@@ -1,11 +1,14 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using System.Runtime.CompilerServices;
 using AutoOrg.Core;
 using AutoOrg.Runtime.Foundry;
 using AutoOrg.Verify;
 using AutoOrg.Visualizer;
 using AutoOrg.Runtime;
 using AutoOrg.Runtime.Maf;
+
+[assembly: InternalsVisibleTo("AutoOrg.Tests")]
 
 namespace AutoOrg.Cli;
 
@@ -15,6 +18,35 @@ namespace AutoOrg.Cli;
 /// </summary>
 public sealed class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
 {
+    internal sealed class PausableTimeProvider : TimeProvider
+    {
+        private readonly object _lock = new();
+        private DateTimeOffset _now = DateTimeOffset.UtcNow;
+        private long? _startedAt;
+
+        public override DateTimeOffset GetUtcNow()
+        {
+            lock (_lock)
+                return _startedAt is { } start ? _now + TimeProvider.System.GetElapsedTime(start) : _now;
+        }
+
+        public void Resume()
+        {
+            lock (_lock)
+                _startedAt ??= TimeProvider.System.GetTimestamp();
+        }
+
+        public void Pause()
+        {
+            lock (_lock)
+            {
+                if (_startedAt is not { } start) return;
+                _now += TimeProvider.System.GetElapsedTime(start);
+                _startedAt = null;
+            }
+        }
+    }
+
     public async Task<TckResponse> InvokeAsync(string op, JsonObject p, CancellationToken ct = default)
     {
         try
@@ -627,9 +659,10 @@ public sealed class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
         int reentrantCompleted = 0;
         bool reentrantDedupPreserved = false;
         string[] completionOrder;
+        var clock = new PausableTimeProvider();
 
         await using (var engine = new OrgFabricEngine(
-            bundle, ProofPolicy.DevBfs, cfg, [barrierTool], new AutoApproveHumanHandler(), actorStateStore: spyStore))
+            bundle, ProofPolicy.DevBfs, cfg, [barrierTool], new AutoApproveHumanHandler(), actorStateStore: spyStore, timeProvider: clock))
         {
             engine.StartReminderScheduler();
 
@@ -667,6 +700,7 @@ public sealed class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
                 new Dictionary<string, object?> { ["ticket_id"] = "TK2" }, "env-tk2-open", ct).ConfigureAwait(false);
             await engine.SubmitExternalAsync("TK2", "Client", "WatchActor", "CloseTicket",
                 new Dictionary<string, object?> { ["ticket_id"] = "TK2" }, "env-tk2-close", ct).ConfigureAwait(false);
+            clock.Resume();
 
             var deadline = DateTime.UtcNow.AddSeconds(5);
             while (DateTime.UtcNow < deadline)
@@ -678,6 +712,7 @@ public sealed class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
             timerHits = Convert.ToInt32(engine.GetActorState("WatchActor", "TK1")?["timer_hits"] ?? 0);
 
             // Schedule durable reminder on TK3, then immediately dispose engine BEFORE it fires!
+            clock.Pause();
             await engine.SubmitExternalAsync("TK3", "Client", "WatchActor", "OpenTicket",
                 new Dictionary<string, object?> { ["ticket_id"] = "TK3" }, "env-tk3-open", ct).ConfigureAwait(false);
         }
@@ -685,9 +720,10 @@ public sealed class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
         // 4. Restart a fresh engine against the same json_dir bindings -> TK3's reminder must survive & fire!
         int restartedRemHits = 0, rescheduledRemHits = 0;
         await using (var restarted = new OrgFabricEngine(
-            bundle, ProofPolicy.DevBfs, cfg, [barrierTool], new AutoApproveHumanHandler()))
+            bundle, ProofPolicy.DevBfs, cfg, [barrierTool], new AutoApproveHumanHandler(), timeProvider: clock))
         {
             restarted.StartReminderScheduler();
+            clock.Resume();
             var deadline2 = DateTime.UtcNow.AddSeconds(5);
             while (DateTime.UtcNow < deadline2)
             {

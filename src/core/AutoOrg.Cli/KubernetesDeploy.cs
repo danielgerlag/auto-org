@@ -47,6 +47,11 @@ public static partial class KubernetesDeploy
           --azure-tenant-id <id>          Else AZURE_TENANT_ID
           --azure-client-id <id>          Else AZURE_CLIENT_ID
           --azure-client-secret <secret>  Else AZURE_CLIENT_SECRET. Passed in a private values file, printed as ***
+          --vertex-api-key <key>          Vertex AI API key, stored in the chart Secret as VERTEX_API_KEY
+          --bedrock-api-key <key>         Amazon Bedrock API key, stored in the chart Secret as AWS_BEARER_TOKEN_BEDROCK.
+                                          Model keys are passed in a private values file, printed as ***, and never
+                                          read from your environment. Pass them on every deploy that should keep them,
+                                          or reference your own Secret with secrets.envFromSecrets
           --service-type <type>           ClusterIP (default), NodePort, or LoadBalancer
           --allowed-cidr <cidr>           Client range for a LoadBalancer service. Repeatable. Required with LoadBalancer
           --ingress-host <host>           Create an Ingress for this host
@@ -110,6 +115,7 @@ public static partial class KubernetesDeploy
         string release = DefaultRelease, ns = DefaultNamespace, timeout = DefaultTimeout;
         string? context = null, kubeconfig = null, image = null, stateStore = null, orleansProvider = null, postgres = null, redis = null;
         string? serverMode = null, modelProvider = null, modelId = null, foundryEndpoint = null, azureTenantId = null, azureClientId = null, azureClientSecret = null;
+        string? vertexApiKey = null, bedrockApiKey = null;
         string? serviceType = null, ingressHost = null, ingressClass = null, tlsSecret = null, chart = null, helm = null, kubectl = null, orgPath = null;
         int? replicas = null;
         var allowedCidrs = new List<string>();
@@ -151,6 +157,8 @@ public static partial class KubernetesDeploy
                     case "--azure-tenant-id": azureTenantId = Next(arg); break;
                     case "--azure-client-id": azureClientId = Next(arg); break;
                     case "--azure-client-secret": azureClientSecret = Next(arg); break;
+                    case "--vertex-api-key": vertexApiKey = Next(arg); break;
+                    case "--bedrock-api-key": bedrockApiKey = Next(arg); break;
                     case "--service-type": serviceType = Next(arg); break;
                     case "--allowed-cidr": allowedCidrs.Add(Next(arg)); break;
                     case "--ingress-host": ingressHost = Next(arg); break;
@@ -247,7 +255,11 @@ public static partial class KubernetesDeploy
             AzureTenantId: azureTenantId, AzureClientId: azureClientId, AzureClientSecret: azureClientSecret,
             ServiceType: serviceType, AllowedCidrs: allowedCidrs, IngressHost: ingressHost, IngressClass: ingressClass, TlsSecret: tlsSecret,
             ValuesFiles: valuesFiles, Sets: sets, ChartDir: chart, HelmPath: helm, KubectlPath: kubectl, Timeout: timeout,
-            NoVerify: noVerify, KeepVolumes: keepVolumes, OrgPath: orgPath));
+            NoVerify: noVerify, KeepVolumes: keepVolumes, OrgPath: orgPath)
+        {
+            VertexApiKey = string.IsNullOrWhiteSpace(vertexApiKey) ? null : vertexApiKey.Trim(),
+            BedrockApiKey = string.IsNullOrWhiteSpace(bedrockApiKey) ? null : bedrockApiKey.Trim()
+        });
     }
 
     [GeneratedRegex(@"^[^\s@]+(@sha256:[a-f0-9]{64})?$")]
@@ -313,7 +325,24 @@ public sealed record KubernetesDeployOptions(
     string Timeout,
     bool NoVerify,
     bool KeepVolumes,
-    string? OrgPath);
+    string? OrgPath)
+{
+    /// <summary>Vertex AI API key, set as VERTEX_API_KEY through the chart Secret.</summary>
+    public string? VertexApiKey { get; init; }
+
+    /// <summary>Amazon Bedrock API key, set as AWS_BEARER_TOKEN_BEDROCK through the chart Secret.</summary>
+    public string? BedrockApiKey { get; init; }
+
+    /// <summary>Keeps secrets out of logs and diagnostics.</summary>
+    private bool PrintMembers(System.Text.StringBuilder builder)
+    {
+        builder.Append("Release = ").Append(Release).Append(", Namespace = ").Append(Namespace)
+            .Append(", AzureClientSecret = ").Append(AzureClientSecret is null ? "" : "***")
+            .Append(", VertexApiKey = ").Append(VertexApiKey is null ? "" : "***")
+            .Append(", BedrockApiKey = ").Append(BedrockApiKey is null ? "" : "***");
+        return true;
+    }
+}
 
 /// <summary>Values the CLI passes to the chart, in two files: install-time defaults and the flags of this run.</summary>
 public sealed record KubernetesValuesPlan(JsonObject Defaults, JsonObject Flags);
@@ -399,6 +428,10 @@ public static class KubernetesDeployPlanner
             Set(flags, "models.foundry.clientId", options.AzureClientId);
         if (!string.IsNullOrEmpty(options.AzureClientSecret))
             Set(flags, "models.foundry.clientSecret", options.AzureClientSecret);
+        if (options.VertexApiKey is not null)
+            Set(flags, "secrets.env.VERTEX_API_KEY", options.VertexApiKey);
+        if (options.BedrockApiKey is not null)
+            Set(flags, "secrets.env.AWS_BEARER_TOKEN_BEDROCK", options.BedrockApiKey);
 
         if (options.ServiceType is not null)
             Set(flags, "service.type", options.ServiceType);

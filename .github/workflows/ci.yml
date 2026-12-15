@@ -6,7 +6,40 @@ on:
   pull_request:
 
 jobs:
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      helm: ${{ steps.scope.outputs.helm }}
+      orleans: ${{ steps.scope.outputs.orleans }}
+      persistence: ${{ steps.scope.outputs.persistence }}
+      dotnet: ${{ steps.scope.outputs.dotnet }}
+      python: ${{ steps.scope.outputs.python }}
+      binaries: ${{ steps.scope.outputs.binaries }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Test CI selection and required-check gate
+        run: python -m unittest discover -s scripts -p 'test_ci_scope.py' -v
+      - name: Select affected jobs
+        id: scope
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            python scripts/ci_scope.py --base "$BASE_SHA" --head "$HEAD_SHA"
+          else
+            python scripts/ci_scope.py --all
+          fi
+
   helm-chart:
+    needs: changes
+    if: needs.changes.outputs.helm == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -30,6 +63,8 @@ jobs:
           fi
 
   orleans-providers:
+    needs: changes
+    if: needs.changes.outputs.orleans == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -40,6 +75,8 @@ jobs:
         run: bash scripts/verify_orleans.sh
 
   persistence-contracts:
+    needs: changes
+    if: needs.changes.outputs.persistence == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -70,6 +107,8 @@ jobs:
           if-no-files-found: warn
 
   dotnet-and-tla:
+    needs: changes
+    if: needs.changes.outputs.dotnet == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -157,6 +196,8 @@ jobs:
           ls -la dist-nuget
 
   python-langgraph:
+    needs: changes
+    if: needs.changes.outputs.python == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -205,6 +246,8 @@ jobs:
           twine check dist-py/*
 
   build-binaries:
+    needs: changes
+    if: needs.changes.outputs.binaries == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -246,3 +289,25 @@ jobs:
           path: dist-binaries/*
           retention-days: 14
           if-no-files-found: error
+
+  ci:
+    name: CI required
+    if: always()
+    needs:
+      - changes
+      - helm-chart
+      - orleans-providers
+      - persistence-contracts
+      - dotnet-and-tla
+      - python-langgraph
+      - build-binaries
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Require all selected jobs to succeed
+        env:
+          NEEDS_JSON: ${{ toJSON(needs) }}
+        run: python scripts/ci_scope.py --check-results

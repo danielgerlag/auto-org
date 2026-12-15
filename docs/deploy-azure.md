@@ -24,16 +24,16 @@ Both ARM templates deploy directly from the Azure Portal with no local Docker bu
 | Parameter | Default | What it does |
 | :--- | :--- | :--- |
 | `imageUri` | `ghcr.io/danielgerlag/aorg-server:latest` | `linux/amd64` server image from `src/maf/AutoOrg.Server/Dockerfile`. |
-| `serverMode` | `appliance` | ACA only. `appliance` hosts one `.aorg`/`.orgir.json` org; `api` runs the multi-org control plane backed by PostgreSQL (`AORG_REGISTRY_POSTGRES`). |
-| `exampleOrg` | `level01` | `level01` runs the zero-LLM expense checker; `level03` runs `03-add-an-agent.aorg`; `url` downloads `orgSourceUrl`. |
-| `orgSourceUrl` | Level 01 expense checker | HTTPS URL (including SAS URLs uploaded by `aorg deploy azure`) of a `.aorg` file or sealed `.orgir.json` bundle. |
-| `orgKind` | `aorg` | `orgir` loads a sealed bundle with `AORG_PROOF_POLICY=dev`. Applies only with `exampleOrg=url`; the `level01` and `level03` examples are `.aorg` sources. |
-| `minReplicas` / `maxReplicas` | `1` / `1` | ACA only. Keep both at 1. The template does not configure a cluster mode (rendezvous or Orleans), so a second replica keeps its own copy of the actors and the two diverge (split brain). Running more than one replica needs a clustered deployment such as the AKS layout in [Horizontal scaling](#6-horizontal-scaling-and-production-hosting-on-aks). |
+| `orgSourceUrl` | empty | Optional HTTPS URL (including SAS URLs uploaded by `aorg deploy azure`) of a `.aorg` spec or sealed `.orgir.json` bundle. Leave empty to run the multi-org control plane (`api` mode) backed by PostgreSQL (`AORG_REGISTRY_POSTGRES`), where orgs are deployed dynamically via `/v1/orgs/*` or `/ui`. When set, boots in single-org `appliance` mode and infers `.orgir.json` vs `.aorg` from the URL path. |
+| `proofPolicy` | empty | Optional `AORG_PROOF_POLICY` override (`dev` or `strict_formal`). Leave empty for server defaults (`strict_formal` for `.orgir.json` bundles; `dev` for `.aorg` specs and `api` mode). |
+| `mockTools` | `false` | Set `true` to enable `AORG_MOCK_TOOLS=true` for testing specs that declare tools without live bindings. |
 | `modelProvider` | `none` | `foundry` writes `[foundry]` bindings using the Container App / VM SystemAssigned Managed Identity; `openrouter` writes `[openrouter]` and stores `openRouterApiKey` as a Container App secret. |
-| `modelId` / `judgeModelId` | empty | Foundry deployment names (e.g. `gpt-5.4-mini` + `Decision-1.1` with `judgeMode = "native_decisions"`) or OpenRouter slugs (e.g. `anthropic/claude-sonnet-4.5` + `openai/gpt-4.1-nano`). |
+| `modelId` / `judgeModelId` | empty | Foundry deployment names (e.g. `gpt-5.4-mini` + `Decision-1.1` with `judgeMode = "native_decisions"`) or OpenRouter slugs (e.g. `anthropic/claude-sonnet-4.5` + `openai/gpt-4.1-nano`). Tier sections are only emitted when non-empty. |
 | `allowedCidr` | required | IPv4 CIDR allowed to reach ACA HTTPS ingress or VM port `8080`. There is no `0.0.0.0/0` default because `adminApiKey` does not authenticate `POST /v1/ingress`. |
-| `adminApiKey` | required (`>= 16` chars) | Stored as an ACA secret (`admin-api-key`) for `/v1/state`, `/v1/flights`, `/openapi.json`, `/docs`, and `/ui` browser login. |
+| `adminApiKey` | required (`>= 16` chars) | Stored as an ACA secret (`admin-api-key`) for `/v1/state`, `/v1/flights`, `/openapi.json`, `/docs`, and `/ui` browser login. Note: the VM template serves plaintext HTTP on port `8080` (dev/sandbox behind `allowedCidr`, or terminate TLS with a reverse proxy). |
 | `postgresAdminPassword` | required (`>= 12` chars) | ACA only. Stored inside the `postgres-conn` ACA secret (`SSL Mode=Require`). |
+
+- **Single replica by design.** The ACA template fixes `minReplicas: 1` and `maxReplicas: 1` because it does not configure a cluster mode (`rendezvous` or Orleans); running more than one non-clustered replica causes actor state divergence (split brain). For multi-replica scaling, use the clustered AKS layout in [Horizontal scaling](#6-horizontal-scaling-and-production-hosting-on-aks).
 
 - **Private PostgreSQL.** On ACA the PostgreSQL Flexible Server uses private access: it is injected into a delegated `postgres` subnet (`10.40.2.0/24`) of the same VNet as the Container Apps environment, public network access is disabled, and there is no firewall rule. A private DNS zone `<server>.private.postgres.database.azure.com` linked to the VNet resolves the server's FQDN to its private address, so the Container App reaches it over the VNet. The server is not reachable from the internet or from other Azure tenants; connect for administration from inside the VNet (for example a jump box or a peered network). A Flexible Server cannot switch from public to private access in place, so a resource group deployed with an earlier version of this template must be redeployed into a new resource group (or the old server deleted first).
 - **Native HTTPS & interactive UI/docs.** Azure Container Apps terminates TLS automatically (`allowInsecure: false`), deploys into a VNet-injected `/23` delegated subnet (`10.40.0.0/23`, compliant with enterprise `ACA-VNetInjection-V1` policies), and exposes `uiUrl` (`https://<fqdn>/ui`, `/ui/login` `HttpOnly` cookie session), `docsUrl` (`https://<fqdn>/docs`), and `openApiUrl` (`https://<fqdn>/openapi.json`).
@@ -63,8 +63,8 @@ aorg deploy azure examples/SimpleSupportDesk/desk.aorg \
   --judge-model-id Decision-1.1 \
   --judge-mode native_decisions
 
-# Deploy the multi-org control plane (--mode api) backed by Azure PostgreSQL 16
-aorg deploy azure --mode api --location westus --resource-group auto-org-cp-rg
+# Deploy the multi-org control plane (default when no spec/bundle is passed) backed by Azure PostgreSQL 16
+aorg deploy azure --location westus --resource-group auto-org-cp-rg
 
 # Tear down the resource group
 aorg undeploy azure --resource-group auto-org-rg
@@ -124,7 +124,7 @@ See [No-Code Server (`aorg-server`)](./server.md) for the full HTTP API, OpenAPI
 
 ## 2. Passwordless auth with Managed Identity
 
-Both `AutoOrg.Runtime.Foundry` (`.NET`) and `autoorg-langgraph` (`Python`) authenticate to Microsoft Foundry through `DefaultAzureCredential` scoped to `https://cognitiveservices.azure.com/.default`:
+By default, both `AutoOrg.Runtime.Foundry` (`.NET`) and `autoorg-langgraph` (`Python`) authenticate to Microsoft Foundry through `DefaultAzureCredential` scoped to `https://cognitiveservices.azure.com/.default`. For direct runtime configuration with a resource key, see [Runtimes](./runtimes.md).
 - **Locally.** Picks up your `az login` session automatically.
 - **In Azure.** Picks up the Container App or AKS Managed Identity automatically, with no API keys in environment variables or Key Vault.
 

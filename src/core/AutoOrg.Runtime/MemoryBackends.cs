@@ -252,7 +252,7 @@ public sealed class JsonFileKvMemoryBackend : IMemoryStoreBackend
     private string Serialize() => JsonSerializer.Serialize(new Store(_data, _staged.Select(p => new Proposal(p.ProposedBy, p.Entry)).ToList()));
     private void Restore(string json)
     {
-        var stored = JsonSerializer.Deserialize<Store>(json)!;
+        var stored = MemoryStoreJson.ParseEnvelope<Store>(StoreName, _filePath, json, JsonValueKind.Object);
         _data.Clear();
         foreach (var (k, v) in stored.Canonical) _data[k] = v;
         _staged.Clear();
@@ -264,6 +264,41 @@ public sealed class JsonFileKvMemoryBackend : IMemoryStoreBackend
         try { AtomicFileIO.WriteAllTextAtomic(_filePath, next); }
         catch { Restore(_committed); throw; }
         _committed = next;
+    }
+}
+
+internal static class MemoryStoreJson
+{
+    public static TStore ParseEnvelope<TStore>(
+        string storeName,
+        string filePath,
+        string json,
+        JsonValueKind expectedCanonicalKind)
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(json);
+            var root = doc.RootElement;
+            if (root.ValueKind != JsonValueKind.Object
+                || !root.TryGetProperty("Canonical", out var canonicalEl)
+                || canonicalEl.ValueKind != expectedCanonicalKind
+                || !root.TryGetProperty("Staged", out var stagedEl)
+                || stagedEl.ValueKind != JsonValueKind.Array)
+            {
+                var canonicalShape = expectedCanonicalKind == JsonValueKind.Object ? "{...}" : "[...]";
+                throw new InvalidDataException(
+                    $"Invalid memory store format for '{storeName}' at '{filePath}': expected JSON object with 'Canonical' ({canonicalShape}) and 'Staged' ([...]).");
+            }
+
+            return root.Deserialize<TStore>()
+                ?? throw new InvalidDataException(
+                    $"Invalid memory store format for '{storeName}' at '{filePath}': failed to deserialize store payload.");
+        }
+        catch (JsonException ex)
+        {
+            throw new InvalidDataException(
+                $"Invalid JSON in memory store '{storeName}' at '{filePath}': {ex.Message}", ex);
+        }
     }
 }
 
@@ -492,7 +527,7 @@ public sealed class ContentAddressedArtifactBackend : IMemoryStoreBackend
     private string Serialize() => JsonSerializer.Serialize(new Store(_index, _staged.Select(p => new Proposal(p.ProposedBy, p.Entry)).ToList()));
     private void Restore(string json)
     {
-        var stored = JsonSerializer.Deserialize<Store>(json)!;
+        var stored = MemoryStoreJson.ParseEnvelope<Store>(StoreName, _indexPath, json, JsonValueKind.Array);
         _index.Clear(); _index.AddRange(stored.Canonical);
         _staged.Clear(); _staged.AddRange(stored.Staged.Select(p => (p.ProposedBy, p.Entry)));
     }
@@ -540,12 +575,9 @@ public sealed class FoundrySemanticMemoryBackend : IMemoryStoreBackend
         Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(filePath))!);
         if (File.Exists(filePath))
         {
-            var loaded = JsonSerializer.Deserialize<PersistedStore>(File.ReadAllText(filePath));
-            if (loaded is not null)
-            {
-                _canonical.AddRange(loaded.Canonical);
-                _staged.AddRange(loaded.Staged);
-            }
+            var loaded = MemoryStoreJson.ParseEnvelope<PersistedStore>(StoreName, _filePath, File.ReadAllText(filePath), JsonValueKind.Array);
+            _canonical.AddRange(loaded.Canonical);
+            _staged.AddRange(loaded.Staged);
         }
         _committed = JsonSerializer.Serialize(new PersistedStore(_canonical, _staged));
     }

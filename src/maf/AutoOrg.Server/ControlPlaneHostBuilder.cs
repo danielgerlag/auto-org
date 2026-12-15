@@ -154,9 +154,11 @@ public static class ControlPlaneHostBuilder
         {
             var policy = options.EffectiveProofPolicy;
             var bundle = OrgBundle.FromManifestJson(rec.BundleJson, policy);
-            var parsedBindings = !string.IsNullOrWhiteSpace(rec.BindingsToml)
-                ? OrgBindingsLoader.Parse(rec.BindingsToml)
-                : baseBindings;
+            var parsedBindings = baseBindings;
+            if (!string.IsNullOrWhiteSpace(rec.BindingsToml))
+            {
+                parsedBindings = ParseDeployedBindings(rec.BindingsToml);
+            }
 
             var cfg = parsedBindings is not null
                 ? ToFoundryConfig(parsedBindings, bundle.Spec, baseBindingsDir)
@@ -507,9 +509,9 @@ public static class ControlPlaneHostBuilder
                 var bindingsToml = obj!["bindingsToml"]?.GetValue<string>();
                 if (!string.IsNullOrWhiteSpace(bindingsToml))
                 {
-                    var parsedBindings = OrgBindingsLoader.Parse(bindingsToml);
-                    OrgBindingsLoader.ValidateAgainstSpec(parsedBindings, bundle.Spec);
+                    var parsedBindings = ParseDeployedBindings(bindingsToml);
                     ValidateApiModeBindings(parsedBindings, baseBindingsDir);
+                    FoundryModelDriver.ValidateAuthentication(ToFoundryConfig(parsedBindings, bundle.Spec, baseBindingsDir));
                 }
 
                 var saved = await registry.SaveAsync(new OrgDeploymentRecord(
@@ -604,9 +606,9 @@ public static class ControlPlaneHostBuilder
                 var bindingsToml = obj["bindingsToml"]?.GetValue<string>() ?? existing.Record.BindingsToml;
                 if (!string.IsNullOrWhiteSpace(bindingsToml))
                 {
-                    var parsedBindings = OrgBindingsLoader.Parse(bindingsToml);
-                    OrgBindingsLoader.ValidateAgainstSpec(parsedBindings, nextBundle.Spec);
+                    var parsedBindings = ParseDeployedBindings(bindingsToml);
                     ValidateApiModeBindings(parsedBindings, baseBindingsDir);
+                    FoundryModelDriver.ValidateAuthentication(ToFoundryConfig(parsedBindings, nextBundle.Spec, baseBindingsDir));
                 }
 
                 // Persist to authoritative registry FIRST, then synchronize locally under mountLocks[orgId]
@@ -1251,6 +1253,20 @@ public static class ControlPlaneHostBuilder
             if (!full.StartsWith(rootWithSep, StringComparison.Ordinal))
                 throw new UnauthorizedAccessException($"[externs.{name}] wasm module path escapes server base directory.");
         }
+    }
+
+    private static readonly HashSet<string> HostOnlyEnvironmentVariables = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "FOUNDRY_API_KEY"
+    };
+
+    private static OrgBindingsConfig ParseDeployedBindings(string toml)
+    {
+        var parsed = OrgBindingsLoader.Parse(toml, fallbackEnv: null, blockedEnvironmentVariables: HostOnlyEnvironmentVariables);
+        if (parsed.Providers.TryGetValue("foundry", out var foundry) && foundry.ContainsKey("api_key"))
+            throw new UnauthorizedAccessException(
+                "[foundry].api_key cannot be set in deployed bindings; configure FOUNDRY_API_KEY and FOUNDRY_ENDPOINT on the server.");
+        return parsed;
     }
 
     private static OrgRuntimeConfig ToFoundryConfig(OrgBindingsConfig parsed, OrgSpec spec, string? baseDir)

@@ -70,6 +70,65 @@ aorg-server --spec examples/learning-curve/05-concurrency-and-extern.aorg --mock
 - Open `http://127.0.0.1:8080/ui` for the live SVG topology, SSE packet stream, quarantine curation buttons, and interactive Approval Inbox.
 - The public port and the admin port listen on `127.0.0.1` unless you set `--host` or `AORG_HOST`. A plain local run can decide an approval with no credential. A container, a cluster, or any other machine that must connect sets `AORG_HOST=0.0.0.0` (or `--host 0.0.0.0`). Both ports use that one address.
 
+### Running repository examples vanilla (no host code, no `--mock-tools`)
+
+Five examples in `examples/` declare no custom C#/Python host code and wire all models, judges, threads, memory backends, and MCP tools declaratively, so they run directly in vanilla `aorg-server` without `--mock-tools`:
+
+```bash
+# 1. Level 01 (offline, zero config — pure actor + decision table)
+aorg-server --spec examples/learning-curve/01-hello-actor.aorg --port 8080 --ui --watch
+
+# 2. RememberingChatBot (needs FOUNDRY_ENDPOINT — KV + vector memory, threads, System-1 judge)
+aorg-server \
+  --spec examples/RememberingChatBot/chatbot.aorg \
+  --bindings examples/RememberingChatBot/bindings/aorg.dev.toml \
+  --port 8080 --ui --watch
+
+# 3. MemoryCompartments (needs FOUNDRY_ENDPOINT — 7 concrete memory backends; starts from existing data/)
+aorg-server \
+  --spec examples/MemoryCompartments/memory-demo.aorg \
+  --bindings examples/MemoryCompartments/bindings/aorg.dev.toml \
+  --port 8080 --ui --watch
+
+# 4. GitKnowledgeDesk (needs FOUNDRY_ENDPOINT, MEMORY_GRAPH_REMOTE, GITHUB_TOKEN)
+aorg-server \
+  --spec examples/GitKnowledgeDesk/knowledge-desk.aorg \
+  --bindings examples/GitKnowledgeDesk/bindings/aorg.dev.toml \
+  --port 8080 --ui --watch
+
+# 5. LiveTreasuryBank (needs FOUNDRY_ENDPOINT + standalone web app running on :3000 via `python3 examples/LiveTreasuryBank/app/server.py`)
+aorg-server \
+  --spec examples/LiveTreasuryBank/treasury.aorg \
+  --bindings examples/LiveTreasuryBank/bindings/aorg.dev.toml \
+  --port 8080 --ui --watch
+```
+
+Send an ingress message with `curl` (or use `http://127.0.0.1:8080/docs`):
+
+```bash
+# Level 01
+curl -sS -X POST http://127.0.0.1:8080/v1/ingress/ExpenseActor/ExpenseClaim \
+  -H "Content-Type: application/json" -H "X-Sender: Employee" \
+  -d '{"correlationId":"CLAIM-1","payload":{"claim_id":"CLAIM-1","amount_usd":25}}'
+
+# RememberingChatBot
+curl -sS -X POST http://127.0.0.1:8080/v1/ingress/ChatGateActor/UserMessage \
+  -H "Content-Type: application/json" -H "X-Sender: User" \
+  -d '{"correlationId":"S1-T1","payload":{"turn_id":"S1-T1","session_id":"S1","text":"Hi! My name is Maya and I build Rust systems."}}'
+
+# MemoryCompartments
+curl -sS -X POST http://127.0.0.1:8080/v1/ingress/IncidentGateActor/AlertEvent \
+  -H "Content-Type: application/json" -H "X-Sender: Monitoring" \
+  -d '{"correlationId":"INC-901","payload":{"alert_id":"INC-901","service":"auth-gateway","summary":"Spike in 401 credential failures on /v1/token"}}'
+
+# GitKnowledgeDesk
+curl -sS -X POST http://127.0.0.1:8080/v1/ingress/ResearcherAgent/ResearchQuestion \
+  -H "Content-Type: application/json" -H "X-Sender: User" \
+  -d '{"correlationId":"REQ-1","payload":{"req_id":"REQ-1","question":"What are our outbox rules for irreversible tools?"}}'
+```
+
+All other examples (`SimpleSupportDesk`, `MiniSoftwareFactory`, `GitHubSoftwareFactory`, `MicroSaaSCompany`, `SalesOrg`, `SocialGraph`, `ExternContractGate`, `SelfTuningFraudDesk`, `TutorialVideoStudio`, `EnterpriseOrderFlow`, and `learning-curve/02..06`) declare `tool` or `extern fn` handlers implemented in C#/Python. Pass `--mock-tools` to run them in vanilla `aorg-server` with stubbed tools/externs, or bind those tools/externs declaratively in TOML (section 3).
+
 ---
 
 ## 2. Production appliance mode (`--bundle`)

@@ -5,6 +5,23 @@ description: Learn auto-org step by step from a 45-line zero-LLM actor to 12 dua
 
 # Progressive examples and live apps
 
+## Flagship live example: `LiveTreasuryBank` (`examples/LiveTreasuryBank/`)
+
+**Zero custom org host code.** A standalone zero-dependency Python web app (`app/server.py`) exposes a live bank UI (`http://127.0.0.1:3000`) and a Streamable HTTP `/mcp` server, while vanilla `aorg-server` runs [`treasury.aorg`](https://github.com/danielgerlag/auto-org/blob/main/examples/LiveTreasuryBank/treasury.aorg). Both `TreasuryAnalystAgent` (LLM) and `TreasuryGateActor` (deterministic state machine) call the **same** live MCP tools (`BankRead`, `BankBoard`) as you watch and transact in real time, while `BankSettlement.execute_transfer` is firewalled to the actor's post-commit outbox (`Idempotency-Key`) behind a `FinanceController` approval gate for transfers `> $10,000` or `risk_score >= 70`.
+
+```bash
+# Terminal 1 — Standalone web UI + /mcp server (http://127.0.0.1:3000)
+python3 examples/LiveTreasuryBank/app/server.py
+
+# Terminal 2 — Vanilla aorg-server (http://127.0.0.1:8080/ui)
+aorg-server --spec examples/LiveTreasuryBank/treasury.aorg \
+  --bindings examples/LiveTreasuryBank/bindings/aorg.dev.toml --port 8080 --ui --watch
+```
+
+See [`examples/LiveTreasuryBank/README.md`](https://github.com/danielgerlag/auto-org/blob/main/examples/LiveTreasuryBank/README.md) for the full message-flow diagram and walkthrough.
+
+---
+
 ## Part 1: 6-level learning curve (`examples/learning-curve/`)
 
 Each spec adds 1 or 2 new `.aorg` concepts on top of the previous level. Every level verifies offline with `aorg verify`; Levels 01, 02, and 05 also run and visualize completely offline with zero LLM credentials.
@@ -77,7 +94,7 @@ Every runnable app below ships side-by-side `.NET 10` (`maf/`) and `Python 3.12`
 
 > **Python setup:** Install `pip install --pre autoorg-langgraph` (or create a local clone venv with `cd src/langgraph && python3.12 -m venv .venv && .venv/bin/pip install -e ".[dev,deepagents]" && source .venv/bin/activate && cd ../..`), then run any `python examples/...` command below.
 >
-> **Foundry apps:** Apps marked **Foundry** read `FOUNDRY_ENDPOINT` from `.env` (or your shell) and authenticate via `az login`. Deployment names in `bindings/aorg.dev.toml` are configurable examples—edit them to match your resource's deployments.
+> **Foundry apps:** Apps marked **Foundry** read `FOUNDRY_ENDPOINT` from `.env` (or your shell). Authenticate via `az login` or [configure a Foundry API key](./runtimes.md). Edit the deployment names in `bindings/aorg.dev.toml` to match your resource.
 >
 > **Other providers:** The .NET and Python hosts both take the model provider from the bindings file. To run an example on Amazon Bedrock, OpenRouter, Vertex AI or GitHub Copilot, set `provider` and the model id on each tier in `bindings/aorg.dev.toml`.
 
@@ -97,6 +114,33 @@ Every runnable app below ships side-by-side `.NET 10` (`maf/`) and `Python 3.12`
 | 12 | `TutorialVideoStudio` | Foundry | Storyboard -> script + Producer gate -> voiceover + animated SVG diagrams + live Playwright recording -> QA -> `ffmpeg` MP4 | `dotnet run --project examples/TutorialVideoStudio/maf` | `python examples/TutorialVideoStudio/langgraph/app.py` |
 
 Plus **`examples/EnterpriseOrderFlow/`** (Offline CLI): covers cost/token `budget`s, multi-domain composition, Monte Carlo `aorg simulate`, and zero-downtime `migrate` upgrades (see [Enterprise-scale composition](/enterprise-scale)).
+
+### Run examples directly in `aorg-server` (no host code)
+
+Five examples wire all models, memory backends, and MCP tools declaratively and run completely vanilla in `aorg-server` (no custom org host code and no `--mock-tools`):
+
+```bash
+# Offline, zero config (pure actor + decision table)
+aorg-server --spec examples/learning-curve/01-hello-actor.aorg --ui --watch
+
+# RememberingChatBot (requires FOUNDRY_ENDPOINT)
+aorg-server --spec examples/RememberingChatBot/chatbot.aorg \
+  --bindings examples/RememberingChatBot/bindings/aorg.dev.toml --ui --watch
+
+# MemoryCompartments (requires FOUNDRY_ENDPOINT; starts from existing data/ without pre-seeding)
+aorg-server --spec examples/MemoryCompartments/memory-demo.aorg \
+  --bindings examples/MemoryCompartments/bindings/aorg.dev.toml --ui --watch
+
+# GitKnowledgeDesk (requires FOUNDRY_ENDPOINT, MEMORY_GRAPH_REMOTE, GITHUB_TOKEN)
+aorg-server --spec examples/GitKnowledgeDesk/knowledge-desk.aorg \
+  --bindings examples/GitKnowledgeDesk/bindings/aorg.dev.toml --ui --watch
+
+# LiveTreasuryBank (requires FOUNDRY_ENDPOINT + `python3 examples/LiveTreasuryBank/app/server.py` for its live UI & /mcp server)
+aorg-server --spec examples/LiveTreasuryBank/treasury.aorg \
+  --bindings examples/LiveTreasuryBank/bindings/aorg.dev.toml --ui --watch
+```
+
+All other examples declare `tool` or `extern fn` handlers implemented in C#/Python — pass `--mock-tools` to stub them in `aorg-server`, or bind them declaratively in TOML. See [No-code server (`aorg-server`)](/server) for `curl` ingress examples and declarative tool bindings.
 
 ### Live demos in action
 

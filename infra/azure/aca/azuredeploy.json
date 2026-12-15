@@ -28,45 +28,30 @@
         "description": "linux/amd64 container image for aorg-server."
       }
     },
-    "serverMode": {
-      "type": "string",
-      "defaultValue": "appliance",
-      "allowedValues": [
-        "appliance",
-        "api"
-      ],
-      "metadata": {
-        "description": "appliance runs one org (--spec or --bundle); api runs the multi-org control plane backed by PostgreSQL."
-      }
-    },
-    "exampleOrg": {
-      "type": "string",
-      "defaultValue": "level01",
-      "allowedValues": [
-        "level01",
-        "level03",
-        "url"
-      ],
-      "metadata": {
-        "description": "level01 runs the zero-LLM expense checker; level03 runs 03-add-an-agent.aorg; url downloads orgSourceUrl."
-      }
-    },
     "orgSourceUrl": {
       "type": "string",
-      "defaultValue": "https://raw.githubusercontent.com/danielgerlag/auto-org/main/examples/learning-curve/01-hello-actor.aorg",
+      "defaultValue": "",
       "metadata": {
-        "description": "HTTPS URL of a .aorg spec or sealed .orgir.json bundle (used when exampleOrg=url)."
+        "description": "Optional HTTPS URL of a .aorg spec or sealed .orgir.json bundle. Leave empty to run the multi-org control plane (api mode), where orgs are deployed via /v1/orgs or /ui."
       }
     },
-    "orgKind": {
+    "proofPolicy": {
       "type": "string",
-      "defaultValue": "aorg",
+      "defaultValue": "",
       "allowedValues": [
-        "aorg",
-        "orgir"
+        "",
+        "dev",
+        "strict_formal"
       ],
       "metadata": {
-        "description": "aorg compiles and BFS-verifies a .aorg source file on boot; orgir loads a sealed .orgir.json bundle (with AORG_PROOF_POLICY=dev). Applies only when exampleOrg=url; the level01 and level03 examples are .aorg sources."
+        "description": "Optional AORG_PROOF_POLICY override. Leave empty for server defaults (strict_formal for .orgir.json bundles; dev for .aorg specs and api mode)."
+      }
+    },
+    "mockTools": {
+      "type": "bool",
+      "defaultValue": false,
+      "metadata": {
+        "description": "Set true to enable AORG_MOCK_TOOLS for testing specs that declare tools without live bindings."
       }
     },
     "modelProvider": {
@@ -127,24 +112,6 @@
         "description": "Required IPv4 CIDR allowed to reach the Container App HTTPS endpoint (e.g. 203.0.113.10/32). No 0.0.0.0/0 default."
       }
     },
-    "minReplicas": {
-      "type": "int",
-      "defaultValue": 1,
-      "minValue": 1,
-      "maxValue": 10,
-      "metadata": {
-        "description": "Minimum Container App replicas. Keep 1 (see maxReplicas); must not exceed maxReplicas."
-      }
-    },
-    "maxReplicas": {
-      "type": "int",
-      "defaultValue": 1,
-      "minValue": 1,
-      "maxValue": 30,
-      "metadata": {
-        "description": "Maximum Container App replicas. Keep 1: this template does not configure a cluster mode (rendezvous or Orleans), so each extra replica holds its own copy of the actors and they diverge (split brain)."
-      }
-    },
     "postgresSkuName": {
       "type": "string",
       "defaultValue": "Standard_B1ms",
@@ -185,11 +152,12 @@
     "pgSubnetName": "postgres",
     "containerAppName": "[format('{0}-{1}', variables('cleanApp'), variables('suffix'))]",
     "pgDbName": "autoorg",
-    "effectiveOrgUrl": "[if(equals(parameters('exampleOrg'), 'level01'), 'https://raw.githubusercontent.com/danielgerlag/auto-org/main/examples/learning-curve/01-hello-actor.aorg', if(equals(parameters('exampleOrg'), 'level03'), 'https://raw.githubusercontent.com/danielgerlag/auto-org/main/examples/learning-curve/03-add-an-agent.aorg', parameters('orgSourceUrl')))]",
-    "useBundle": "[and(equals(parameters('exampleOrg'), 'url'), equals(parameters('orgKind'), 'orgir'))]",
+    "serverMode": "[if(empty(parameters('orgSourceUrl')), 'api', 'appliance')]",
+    "orgUrlPath": "[toLower(first(split(parameters('orgSourceUrl'), '?')))]",
+    "useBundle": "[and(not(empty(parameters('orgSourceUrl'))), endsWith(variables('orgUrlPath'), '.orgir.json'))]",
     "effectiveOrgFile": "[if(variables('useBundle'), '/config/org.orgir.json', '/config/org.aorg')]",
     "effectiveJudgeModel": "[if(empty(parameters('judgeModelId')), parameters('modelId'), parameters('judgeModelId'))]",
-    "initScript": "set -eu; mkdir -p /config; if [ \"$SERVER_MODE\" = \"appliance\" ]; then wget -qO \"$ORG_FILE\" \"$ORG_URL\"; fi; cat > /config/aorg.toml <<'TOML'\n[actors]\nbackend = \"postgres\"\nconnection_string = \"${POSTGRES_CONN}\"\n\n[threads]\nbackend = \"postgres\"\nconnection_string = \"${POSTGRES_CONN}\"\n\n[server]\nadmin_api_key = \"${ADMIN_API_KEY}\"\napproval_mode = \"deferred\"\n\n[ingress]\nsync_wait_sec = 25\nTOML\nif [ \"$MODEL_PROVIDER\" = \"foundry\" ]; then cat >> /config/aorg.toml <<TOML\n\n[foundry]\nendpoint = \"\\${FOUNDRY_ENDPOINT}\"\n\n[models.tiers.\"fast-llm\"]\nprovider = \"foundry\"\ndeployment = \"${MODEL_ID}\"\n\n[models.tiers.\"support-llm\"]\nprovider = \"foundry\"\ndeployment = \"${MODEL_ID}\"\n\n[models.tiers.\"default-llm\"]\nprovider = \"foundry\"\ndeployment = \"${MODEL_ID}\"\n\n[judges.decision_tiers.\"fast-judge\"]\nprovider = \"foundry\"\ndeployment = \"${JUDGE_MODEL_ID}\"\nmode = \"${JUDGE_MODE}\"\nTOML\nelif [ \"$MODEL_PROVIDER\" = \"openrouter\" ]; then cat >> /config/aorg.toml <<TOML\n\n[openrouter]\napi_key = \"\\${OPENROUTER_API_KEY}\"\n\n[models.tiers.\"fast-llm\"]\nprovider = \"openrouter\"\ndeployment = \"${MODEL_ID}\"\n\n[models.tiers.\"support-llm\"]\nprovider = \"openrouter\"\ndeployment = \"${MODEL_ID}\"\n\n[models.tiers.\"default-llm\"]\nprovider = \"openrouter\"\ndeployment = \"${MODEL_ID}\"\n\n[judges.decision_tiers.\"fast-judge\"]\nprovider = \"openrouter\"\ndeployment = \"${JUDGE_MODEL_ID}\"\nmode = \"${JUDGE_MODE}\"\nTOML\nfi",
+    "initScript": "set -eu; mkdir -p /config; if [ \"$SERVER_MODE\" = \"appliance\" ]; then wget -qO \"$ORG_FILE\" \"$ORG_URL\"; fi; cat > /config/aorg.toml <<'TOML'\n[actors]\nbackend = \"postgres\"\nconnection_string = \"${POSTGRES_CONN}\"\n\n[threads]\nbackend = \"postgres\"\nconnection_string = \"${POSTGRES_CONN}\"\n\n[server]\nadmin_api_key = \"${ADMIN_API_KEY}\"\napproval_mode = \"deferred\"\n\n[ingress]\nsync_wait_sec = 25\nTOML\nif [ \"$MODEL_PROVIDER\" = \"foundry\" ]; then\n  cat >> /config/aorg.toml <<'TOML'\n\n[foundry]\nendpoint = \"${FOUNDRY_ENDPOINT}\"\nTOML\n  if [ -n \"$MODEL_ID\" ]; then\n    cat >> /config/aorg.toml <<TOML\n\n[models.tiers.\"fast-llm\"]\nprovider = \"foundry\"\ndeployment = \"${MODEL_ID}\"\n\n[models.tiers.\"support-llm\"]\nprovider = \"foundry\"\ndeployment = \"${MODEL_ID}\"\n\n[models.tiers.\"default-llm\"]\nprovider = \"foundry\"\ndeployment = \"${MODEL_ID}\"\nTOML\n  fi\n  if [ -n \"$JUDGE_MODEL_ID\" ]; then\n    cat >> /config/aorg.toml <<TOML\n\n[judges.decision_tiers.\"fast-judge\"]\nprovider = \"foundry\"\ndeployment = \"${JUDGE_MODEL_ID}\"\nmode = \"${JUDGE_MODE}\"\nTOML\n  fi\nelif [ \"$MODEL_PROVIDER\" = \"openrouter\" ]; then\n  cat >> /config/aorg.toml <<'TOML'\n\n[openrouter]\napi_key = \"${OPENROUTER_API_KEY}\"\nTOML\n  if [ -n \"$MODEL_ID\" ]; then\n    cat >> /config/aorg.toml <<TOML\n\n[models.tiers.\"fast-llm\"]\nprovider = \"openrouter\"\ndeployment = \"${MODEL_ID}\"\n\n[models.tiers.\"support-llm\"]\nprovider = \"openrouter\"\ndeployment = \"${MODEL_ID}\"\n\n[models.tiers.\"default-llm\"]\nprovider = \"openrouter\"\ndeployment = \"${MODEL_ID}\"\nTOML\n  fi\n  if [ -n \"$JUDGE_MODEL_ID\" ]; then\n    cat >> /config/aorg.toml <<TOML\n\n[judges.decision_tiers.\"fast-judge\"]\nprovider = \"openrouter\"\ndeployment = \"${JUDGE_MODEL_ID}\"\nmode = \"${JUDGE_MODE}\"\nTOML\n  fi\nfi",
     "baseEnv": [
       {
         "name": "AORG_HOST",
@@ -197,7 +165,7 @@
       },
       {
         "name": "AORG_MODE",
-        "value": "[parameters('serverMode')]"
+        "value": "[variables('serverMode')]"
       },
       {
         "name": "AORG_BINDINGS",
@@ -213,7 +181,7 @@
       },
       {
         "name": "AORG_MOCK_TOOLS",
-        "value": "true"
+        "value": "[if(parameters('mockTools'), 'true', 'false')]"
       },
       {
         "name": "AORG_APPROVALS",
@@ -232,7 +200,8 @@
         "value": "[parameters('foundryEndpoint')]"
       }
     ],
-    "modeEnv": "[if(equals(parameters('serverMode'), 'api'), createArray(createObject('name', 'AORG_REGISTRY_POSTGRES', 'secretRef', 'postgres-conn')), if(variables('useBundle'), createArray(createObject('name', 'AORG_BUNDLE', 'value', '/config/org.orgir.json'), createObject('name', 'AORG_PROOF_POLICY', 'value', 'dev')), createArray(createObject('name', 'AORG_SPEC', 'value', '/config/org.aorg'))))]",
+    "modeEnv": "[if(equals(variables('serverMode'), 'api'), createArray(createObject('name', 'AORG_REGISTRY_POSTGRES', 'secretRef', 'postgres-conn')), if(variables('useBundle'), createArray(createObject('name', 'AORG_BUNDLE', 'value', '/config/org.orgir.json')), createArray(createObject('name', 'AORG_SPEC', 'value', '/config/org.aorg'))))]",
+    "proofPolicyEnv": "[if(empty(parameters('proofPolicy')), createArray(), createArray(createObject('name', 'AORG_PROOF_POLICY', 'value', parameters('proofPolicy'))))]",
     "openRouterEnv": "[if(empty(parameters('openRouterApiKey')), createArray(), createArray(createObject('name', 'OPENROUTER_API_KEY', 'secretRef', 'openrouter-api-key')))]"
   },
   "resources": [
@@ -440,11 +409,11 @@
               "env": [
                 {
                   "name": "SERVER_MODE",
-                  "value": "[parameters('serverMode')]"
+                  "value": "[variables('serverMode')]"
                 },
                 {
                   "name": "ORG_URL",
-                  "value": "[variables('effectiveOrgUrl')]"
+                  "value": "[parameters('orgSourceUrl')]"
                 },
                 {
                   "name": "ORG_FILE",
@@ -487,7 +456,7 @@
                 "cpu": 0.5,
                 "memory": "1Gi"
               },
-              "env": "[concat(variables('baseEnv'), variables('modeEnv'), variables('openRouterEnv'))]",
+              "env": "[concat(variables('baseEnv'), variables('modeEnv'), variables('proofPolicyEnv'), variables('openRouterEnv'))]",
               "volumeMounts": [
                 {
                   "volumeName": "config",
@@ -517,8 +486,8 @@
             }
           ],
           "scale": {
-            "minReplicas": "[parameters('minReplicas')]",
-            "maxReplicas": "[parameters('maxReplicas')]"
+            "minReplicas": 1,
+            "maxReplicas": 1
           }
         }
       }

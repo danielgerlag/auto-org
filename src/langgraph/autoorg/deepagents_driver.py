@@ -5,9 +5,10 @@ isolated in-memory `StateBackend`, pinned `.aorg` `SKILL.md` injection, and hard
 """
 from __future__ import annotations
 
-import os
 import threading
 from typing import Any, Callable, Optional
+
+from .foundry_drivers import create_foundry_token_provider, resolve_foundry_connection
 
 
 class DeepAgentBudgetExceeded(Exception):
@@ -23,12 +24,7 @@ def _get_foundry_token_provider() -> Callable[[], str]:
     if _CACHED_TOKEN_PROVIDER is None:
         with _TOKEN_PROVIDER_LOCK:
             if _CACHED_TOKEN_PROVIDER is None:
-                from azure.identity import DefaultAzureCredential, get_bearer_token_provider
-
-                _CACHED_TOKEN_PROVIDER = get_bearer_token_provider(
-                    DefaultAzureCredential(),
-                    "https://cognitiveservices.azure.com/.default",
-                )
+                _CACHED_TOKEN_PROVIDER = create_foundry_token_provider()
     return _CACHED_TOKEN_PROVIDER
 
 
@@ -66,11 +62,13 @@ def build_deepagents_model(
     openrouter_settings: Any = None,
     vertex_settings: Any = None,
     github_copilot_settings: Any = None,
+    *,
+    foundry_api_key: str | None = None,
 ) -> Any:
     """
     Creates the underlying LangChain `BaseChatModel` (or model string) for `create_deep_agent`.
-    Defaults to reusing the org's Entra ID `[foundry]` endpoint via `ChatOpenAI` with a cached,
-    auto-refreshing bearer token provider (supporting both `chat_completions` and `responses` protocols).
+    Defaults to reusing the org's `[foundry]` credentials via `ChatOpenAI` (supporting
+    both `chat_completions` and `responses` protocols).
     Supports `bedrock`, `openrouter`, and `vertex` natively, plus LangChain model strings via `backend_provider`.
     """
     from autoorg_core.bindings import resolve_model_provider
@@ -107,15 +105,17 @@ def build_deepagents_model(
 
     from langchain_openai import ChatOpenAI
 
-    endpoint = (os.environ.get("FOUNDRY_ENDPOINT") or foundry_endpoint or "").rstrip("/")
+    endpoint, api_key = resolve_foundry_connection(
+        {"foundry": {"endpoint": foundry_endpoint, "api_key": foundry_api_key}}
+    )
     if not endpoint:
         raise ValueError("Deep Agents tier uses backend_provider='foundry' but [foundry].endpoint is empty.")
 
     protocol = str(tier_cfg.get("protocol") or "chat_completions").lower()
     kwargs: dict[str, Any] = {
         "model": deployment,
-        "base_url": f"{endpoint}/openai/v1",
-        "api_key": _get_foundry_token_provider(),
+        "base_url": f"{endpoint.rstrip('/')}/openai/v1",
+        "api_key": api_key or _get_foundry_token_provider(),
         "use_responses_api": protocol == "responses",
     }
     if tier_cfg.get("reasoning_effort"):
@@ -310,6 +310,7 @@ def run_deep_agent(
     openrouter_settings: Any = None,
     vertex_settings: Any = None,
     github_copilot_settings: Any = None,
+    foundry_api_key: str | None = None,
     instructions: str,
     prior_history: list[dict[str, Any]],
     user_prompt: str,
@@ -329,10 +330,16 @@ def run_deep_agent(
     model = (
         model_override
         if model_override is not None
-        else build_deepagents_model(tier_cfg, foundry_endpoint, bedrock_settings, openrouter_settings, vertex_settings, github_copilot_settings)
+        else build_deepagents_model(
+            tier_cfg, foundry_endpoint, bedrock_settings, openrouter_settings, vertex_settings,
+            github_copilot_settings, foundry_api_key=foundry_api_key,
+        )
     )
     sum_model = (
-        build_deepagents_model(summarizer_tier_cfg, foundry_endpoint, bedrock_settings, openrouter_settings, vertex_settings, github_copilot_settings)
+        build_deepagents_model(
+            summarizer_tier_cfg, foundry_endpoint, bedrock_settings, openrouter_settings, vertex_settings,
+            github_copilot_settings, foundry_api_key=foundry_api_key,
+        )
         if (summarizer_tier_cfg is not None and model_override is None)
         else None
     )

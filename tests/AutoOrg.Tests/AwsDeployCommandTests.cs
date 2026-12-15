@@ -15,6 +15,8 @@ public class AwsDeployCommandTests
             Type: String
           OrgKind:
             Type: String
+          ProofPolicy:
+            Type: String
           OrgBucketName:
             Type: String
           ModelProvider:
@@ -28,8 +30,6 @@ public class AwsDeployCommandTests
           AzureClientId:
             Type: String
           AzureClientSecret:
-            Type: String
-          ExampleOrg:
             Type: String
           AllowedCidr:
             Type: String
@@ -154,11 +154,11 @@ public class AwsDeployCommandTests
         Assert.Contains("DbInstanceClass=(previous value)", text);
         Assert.Equal("***", AwsDeployPlanner.Redact("AzureClientSecret", ""));
         Assert.Equal("***", AwsDeployPlanner.Redact("AzureClientSecret", null));
-        Assert.Equal("url", plan.Parameters.Single(parameter => parameter.Key == "ExampleOrg").Value);
+        Assert.DoesNotContain(plan.Parameters, parameter => parameter.Key == "ExampleOrg");
     }
 
     [Fact]
-    public void Planner_SampleOrg_UsesThePublicSpecUrl()
+    public void Planner_NoOrgPath_DefaultsToApiMode()
     {
         var plan = AwsDeployPlanner.Build(
             SampleOptions(),
@@ -171,7 +171,7 @@ public class AwsDeployCommandTests
             templateUrl: null,
             templateBody: TinyTemplate);
 
-        Assert.Equal(AwsDeploy.DefaultSampleUrl, plan.Parameters.Single(parameter => parameter.Key == "OrgSourceUrl").Value);
+        Assert.Equal("", plan.Parameters.Single(parameter => parameter.Key == "OrgSourceUrl").Value);
         Assert.Equal("aorg", plan.Parameters.Single(parameter => parameter.Key == "OrgKind").Value);
         Assert.Equal(AwsDeploy.DefaultImage, plan.Parameters.Single(parameter => parameter.Key == "ImageUri").Value);
         Assert.Equal("203.0.113.4/32", plan.Parameters.Single(parameter => parameter.Key == "AllowedCidr").Value);
@@ -200,7 +200,7 @@ public class AwsDeployCommandTests
         Assert.Equal("dev", AwsDeploy.RegionProfileName("dev", "prod"));
         Assert.Equal("default", AwsDeploy.RegionProfileName(null, " "));
         Assert.Equal(
-            ["auto-org/db", "auto-org/admin-api-key", "auto-org/cluster-secret", "auto-org/azure-client-secret", "auto-org/orleans-conn", "auto-org/redis-auth"],
+            ["auto-org/db", "auto-org/admin-api-key", "auto-org/cluster-secret", "auto-org/azure-client-secret", "auto-org/bedrock-api-key", "auto-org/orleans-conn", "auto-org/redis-auth"],
             AwsDeploy.SecretIds("auto-org"));
         Assert.False(AwsDeploy.NeedsTemplateUpload(new string('a', 100)));
         Assert.True(AwsDeploy.NeedsTemplateUpload(new string('a', AwsDeploy.TemplateBodyLimit + 1)));
@@ -268,10 +268,54 @@ public class AwsDeployCommandTests
         Assert.Contains("X86_64", embedded);
         Assert.DoesNotContain("AWS::RDS::DBProxy", embedded);
         Assert.Contains("AppUrl:", embedded);
-        Assert.Equal(
-            "https://raw.githubusercontent.com/danielgerlag/auto-org/main/examples/learning-curve/01-hello-actor.aorg",
-            AwsDeploy.DefaultSampleUrl);
-        Assert.Contains(AwsDeploy.DefaultSampleUrl, embedded);
+        Assert.DoesNotContain("ExampleOrg:", embedded);
+        Assert.DoesNotContain("01-hello-actor.aorg", embedded);
+        Assert.DoesNotContain("03-add-an-agent.aorg", embedded);
+        Assert.Contains("OrleansNotInApiMode:", embedded);
+        Assert.Contains("AORG_REGISTRY_DIR", embedded);
+        Assert.Contains("/state/registry", embedded);
+
+        var ec2 = AwsDeploy.ReadEmbeddedTemplate("ec2");
+        Assert.DoesNotContain("ExampleOrg:", ec2);
+        Assert.DoesNotContain("OrgKind:", ec2);
+        Assert.DoesNotContain("01-hello-actor.aorg", ec2);
+        Assert.DoesNotContain("03-add-an-agent.aorg", ec2);
+    }
+
+    [Fact]
+    public void Planner_RecomputesProofPolicy_AndOmitsUsePreviousValueForNewTemplateParameters()
+    {
+        var aorgPlan = AwsDeployPlanner.Build(
+            SampleOptions() with { OrgPath = "desk.aorg" },
+            "us-west-2",
+            TinyTemplate,
+            "embedded",
+            stackExists: true,
+            orgUrl: "s3://b/org.orgir.json",
+            orgBucket: "b",
+            templateUrl: null,
+            templateBody: TinyTemplate);
+        var aorgPolicy = aorgPlan.Parameters.Single(p => p.Key == "ProofPolicy");
+        Assert.False(aorgPolicy.UsePreviousValue);
+        Assert.Equal("dev", aorgPolicy.Value);
+
+        // Deploying a pre-sealed .orgir.json after a .aorg clears ProofPolicy back to "" instead of UsePreviousValue=true
+        var bundlePlan = AwsDeployPlanner.Build(
+            SampleOptions() with { OrgPath = "desk.orgir.json" },
+            "us-west-2",
+            TinyTemplate,
+            "embedded",
+            stackExists: true,
+            orgUrl: "s3://b/org.orgir.json",
+            orgBucket: "b",
+            templateUrl: null,
+            templateBody: TinyTemplate,
+            existingParameterKeys: new HashSet<string>(StringComparer.Ordinal) { "ImageUri", "AllowedCidr" });
+        var bundlePolicy = bundlePlan.Parameters.Single(p => p.Key == "ProofPolicy");
+        Assert.False(bundlePolicy.UsePreviousValue);
+        Assert.Equal("", bundlePolicy.Value);
+        // DbInstanceClass is absent from existingParameterKeys, so it must NOT be sent with UsePreviousValue=true
+        Assert.DoesNotContain(bundlePlan.Parameters, p => p.Key == "DbInstanceClass");
     }
 
     [Fact]

@@ -12,16 +12,28 @@ namespace AutoOrg.Runtime.Foundry;
 
 public sealed class FoundryJudgeDriver
 {
+    private static readonly HttpClient DefaultHttp = new() { Timeout = TimeSpan.FromSeconds(30) };
+    private static readonly HttpClient KeyHttp = new(new HttpClientHandler { AllowAutoRedirect = false })
+    {
+        Timeout = TimeSpan.FromSeconds(30)
+    };
     private readonly OrgRuntimeConfig _config;
     private readonly HttpClient _http;
+    private readonly string? _apiKey;
     private TokenCredential? _credential;
     private AccessToken _cachedToken;
 
     public FoundryJudgeDriver(OrgRuntimeConfig config, TokenCredential? credential = null, HttpClient? httpClient = null)
+        : this(config, credential, httpClient, FoundryAuthentication.ResolveApiKey(config))
+    {
+    }
+
+    internal FoundryJudgeDriver(OrgRuntimeConfig config, TokenCredential? credential, HttpClient? httpClient, string? apiKey)
     {
         _config = config;
         _credential = credential;
-        _http = httpClient ?? new HttpClient { Timeout = TimeSpan.FromSeconds(30) };
+        _apiKey = apiKey;
+        _http = httpClient ?? (apiKey is null ? DefaultHttp : KeyHttp);
     }
 
     private TokenCredential Credential => _credential ??= new DefaultAzureCredential();
@@ -35,7 +47,7 @@ public sealed class FoundryJudgeDriver
         if (_cachedToken.ExpiresOn <= DateTimeOffset.UtcNow.AddMinutes(2))
         {
             _cachedToken = await Credential.GetTokenAsync(
-                new TokenRequestContext(["https://cognitiveservices.azure.com/.default"]), ct);
+                new TokenRequestContext([FoundryAuthentication.Scope]), ct);
         }
         return _cachedToken.Token;
     }
@@ -50,18 +62,18 @@ public sealed class FoundryJudgeDriver
             throw new InvalidOperationException($"Missing DecisionTier binding for '{judge.DecisionTier}'.");
 
         var evidenceText = string.Join("\n---\n", evidenceValues.Select(v => v?.ToString() ?? ""));
-        var token = await GetTokenAsync(ct);
+        var credential = _apiKey ?? await GetTokenAsync(ct);
 
         if (string.Equals(binding.Mode, "native_decisions", StringComparison.OrdinalIgnoreCase)
             || string.Equals(binding.Mode, "systemone", StringComparison.OrdinalIgnoreCase))
-            return await EvaluateNativeMicrosoftDecisionAsync(binding, token, judge, evidenceText, sw, ct);
+            return await EvaluateNativeMicrosoftDecisionAsync(binding, credential, judge, evidenceText, sw, ct);
 
         var output = new Dictionary<string, object?>(StringComparer.Ordinal) { ["status"] = "Ok" };
         var summaries = new List<string>();
         int totalIn = 0, totalOut = 0;
 
         // Evaluate all independent questions in parallel (matching Jev / MS Decision 1.1 / OpenAI Decisions contract!)
-        var tasks = judge.Questions.Select(q => EvaluateSingleQuestionAsync(binding, token, evidenceText, q, ct)).ToList();
+        var tasks = judge.Questions.Select(q => EvaluateSingleQuestionAsync(binding, credential, evidenceText, q, ct)).ToList();
         var results = await Task.WhenAll(tasks);
 
         foreach (var r in results)
@@ -83,7 +95,7 @@ public sealed class FoundryJudgeDriver
     /// </summary>
     private async Task<JudgeExecutionResult> EvaluateNativeMicrosoftDecisionAsync(
         DecisionTierBinding binding,
-        string bearerToken,
+        string credential,
         JudgeDecl judge,
         string evidenceText,
         Stopwatch sw,
@@ -107,7 +119,10 @@ public sealed class FoundryJudgeDriver
         {
             Content = new StringContent(JsonSerializer.Serialize(reqObj), Encoding.UTF8, "application/json")
         };
-        req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", bearerToken);
+        if (_apiKey is not null)
+            req.Headers.Add("api-key", credential);
+        else
+            req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", credential);
 
         using var resp = await _http.SendAsync(req, ct);
         var body = await resp.Content.ReadAsStringAsync(ct);
@@ -177,7 +192,7 @@ public sealed class FoundryJudgeDriver
 
     private async Task<SingleQuestionResult> EvaluateSingleQuestionAsync(
         DecisionTierBinding binding,
-        string bearerToken,
+        string credential,
         string evidence,
         JudgeQuestion question,
         CancellationToken ct)
@@ -238,7 +253,7 @@ public sealed class FoundryJudgeDriver
         {
             Content = new StringContent(JsonSerializer.Serialize(reqObj), Encoding.UTF8, "application/json")
         };
-        req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", bearerToken);
+        req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", credential);
 
         using var resp = await _http.SendAsync(req, ct);
         var body = await resp.Content.ReadAsStringAsync(ct);

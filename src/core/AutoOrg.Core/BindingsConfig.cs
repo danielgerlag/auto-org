@@ -188,7 +188,12 @@ public static class OrgBindingsLoader
     }
 
     public static OrgBindingsConfig Parse(string toml, IReadOnlyDictionary<string, string>? fallbackEnv = null)
+        => Parse(toml, fallbackEnv, blockedEnvironmentVariables: null);
+
+    public static OrgBindingsConfig Parse(
+        string toml, IReadOnlyDictionary<string, string>? fallbackEnv, IReadOnlySet<string>? blockedEnvironmentVariables)
     {
+        string Expand(string value) => ExpandEnvVars(value, fallbackEnv, blockedEnvironmentVariables);
         var providerSections = new Dictionary<string, Dictionary<string, string>>(StringComparer.OrdinalIgnoreCase);
         var modelTiers = new Dictionary<string, ModelTierEntry>(StringComparer.Ordinal);
         var decisionTiers = new Dictionary<string, DecisionTierEntry>(StringComparer.Ordinal);
@@ -219,7 +224,7 @@ public static class OrgBindingsLoader
             {
                 var tierName = Unquote(section["models.tiers.".Length..]);
                 IReadOnlyList<string>? allowBuiltin = currentRawProps.TryGetValue("allow_builtin_tools", out var rawAllow)
-                    ? ParseStringArray(rawAllow, fallbackEnv)
+                    ? ParseStringArray(rawAllow, Expand)
                     : null;
                 double inUsd = currentProps.TryGetValue("input_usd_per_1m", out var iu) && double.TryParse(iu, CultureInfo.InvariantCulture, out var iuv) ? iuv : 0.0;
                 double outUsd = currentProps.TryGetValue("output_usd_per_1m", out var ou) && double.TryParse(ou, CultureInfo.InvariantCulture, out var ouv) ? ouv : 0.0;
@@ -267,7 +272,7 @@ public static class OrgBindingsLoader
                     else if (pk.StartsWith("header.", StringComparison.Ordinal)) headers[pk["header.".Length..]] = pv;
                 }
                 IReadOnlyList<string>? parsedArgs = currentRawProps.TryGetValue("args", out var rawArgs)
-                    ? ParseStringArray(rawArgs, fallbackEnv)
+                    ? ParseStringArray(rawArgs, Expand)
                     : null;
                 int timeout = currentProps.TryGetValue("timeout_sec", out var ts) && int.TryParse(ts, NumberStyles.Integer, CultureInfo.InvariantCulture, out var tval)
                     ? tval : 120;
@@ -468,13 +473,13 @@ public static class OrgBindingsLoader
                     bag = new Dictionary<string, string>(StringComparer.Ordinal);
                     providerSections[section] = bag;
                 }
-                bag[key] = ExpandEnvVars(Unquote(val), fallbackEnv);
+                bag[key] = Expand(Unquote(val));
             }
             else if (section == "tunables")
                 tunables[key] = double.Parse(val, CultureInfo.InvariantCulture);
             else
             {
-                currentProps[key] = ExpandEnvVars(Unquote(val), fallbackEnv);
+                currentProps[key] = Expand(Unquote(val));
                 currentRawProps[key] = val;
             }
         }
@@ -604,7 +609,8 @@ public static class OrgBindingsLoader
         && !section.Contains('.', StringComparison.Ordinal)
         && section is not ("tunables" or "threads" or "actors" or "checkpointer" or "telemetry" or "shadow" or "copilot" or "server" or "ingress");
 
-    private static string ExpandEnvVars(string value, IReadOnlyDictionary<string, string>? fallbackEnv = null)
+    private static string ExpandEnvVars(
+        string value, IReadOnlyDictionary<string, string>? fallbackEnv, IReadOnlySet<string>? blockedEnvironmentVariables)
     {
         if (!value.Contains("${", StringComparison.Ordinal)) return value;
         return System.Text.RegularExpressions.Regex.Replace(
@@ -613,6 +619,8 @@ public static class OrgBindingsLoader
             m =>
             {
                 var k = m.Groups[1].Value;
+                if (blockedEnvironmentVariables?.Contains(k) == true)
+                    throw new OrgBindingsValidationException($"Environment variable '{k}' cannot be referenced in these bindings.");
                 var env = Environment.GetEnvironmentVariable(k);
                 if (!string.IsNullOrEmpty(env)) return env;
                 if (fallbackEnv is not null && fallbackEnv.TryGetValue(k, out var fv)) return fv;
@@ -741,7 +749,7 @@ public static class OrgBindingsLoader
             ? s[1..^1]
             : s;
 
-    private static List<string> ParseStringArray(string raw, IReadOnlyDictionary<string, string>? fallbackEnv = null)
+    private static List<string> ParseStringArray(string raw, Func<string, string> expand)
     {
         var list = new List<string>();
         var s = raw.Trim();
@@ -773,13 +781,13 @@ public static class OrgBindingsLoader
                     else sb.Append(s[i++]);
                 }
                 if (i < s.Length) i++;
-                list.Add(ExpandEnvVars(sb.ToString(), fallbackEnv));
+                list.Add(expand(sb.ToString()));
             }
             else
             {
                 int start = i;
                 while (i < s.Length && s[i] != ',' && !char.IsWhiteSpace(s[i])) i++;
-                list.Add(ExpandEnvVars(s[start..i], fallbackEnv));
+                list.Add(expand(s[start..i]));
             }
         }
         return list;

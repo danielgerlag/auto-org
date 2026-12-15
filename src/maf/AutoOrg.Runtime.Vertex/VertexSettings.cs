@@ -38,12 +38,36 @@ public static class VertexProviders
         => !string.IsNullOrWhiteSpace(finishReason) && BlockedFinishReasons.Contains(finishReason.Trim());
 }
 
-/// <summary>
-/// Resolved <c>[vertex]</c> settings. Credentials come from Google Application Default Credentials
-/// (the attached service account on Cloud Run, GKE, and Compute Engine, or <c>GOOGLE_APPLICATION_CREDENTIALS</c>).
-/// </summary>
-public sealed record VertexSettings(string Project, string Location, string? Endpoint)
+/// <summary>How the Vertex AI client authenticates.</summary>
+public enum VertexAuthMethod
 {
+    /// <summary>Google Application Default Credentials, scoped to a project and location.</summary>
+    ApplicationDefaultCredentials,
+
+    /// <summary>A Vertex AI API key (express mode). Calls go to the global endpoint with no project or location.</summary>
+    ApiKey
+}
+
+/// <summary>
+/// Resolved <c>[vertex]</c> settings.
+/// <para>
+/// Authentication precedence: <c>[vertex].api_key</c>, then <c>VERTEX_API_KEY</c>, then Google Application Default
+/// Credentials (the attached service account on Cloud Run, GKE, and Compute Engine, or
+/// <c>GOOGLE_APPLICATION_CREDENTIALS</c>). With an API key the client runs in express mode and ignores the project
+/// and location.
+/// </para>
+/// </summary>
+public sealed record VertexSettings(string Project, string Location, string? Endpoint, string? ApiKey = null)
+{
+    public const string ApiKeyEnvironmentVariable = "VERTEX_API_KEY";
+
+    public VertexAuthMethod AuthMethod =>
+        string.IsNullOrEmpty(ApiKey) ? VertexAuthMethod.ApplicationDefaultCredentials : VertexAuthMethod.ApiKey;
+
+    /// <summary>Keeps the API key out of logs and diagnostics.</summary>
+    public override string ToString() =>
+        $"VertexSettings {{ Project = {Project}, Location = {Location}, Endpoint = {Endpoint}, AuthMethod = {AuthMethod}, ApiKey = {(ApiKey is null ? "" : "***")} }}";
+
     public static VertexSettings FromConfig(OrgRuntimeConfig config)
     {
         var project = First(
@@ -57,7 +81,10 @@ public sealed record VertexSettings(string Project, string Location, string? End
         var endpoint = First(
             config.ProviderValue(VertexProviders.Name, "endpoint"),
             Environment.GetEnvironmentVariable("VERTEX_ENDPOINT"));
-        return new VertexSettings(project, location, endpoint.Length == 0 ? null : endpoint);
+        var apiKey = First(
+            config.ProviderValue(VertexProviders.Name, "api_key"),
+            Environment.GetEnvironmentVariable(ApiKeyEnvironmentVariable));
+        return new VertexSettings(project, location, endpoint.Length == 0 ? null : endpoint, apiKey.Length == 0 ? null : apiKey);
     }
 
     private static string First(params string?[] values)

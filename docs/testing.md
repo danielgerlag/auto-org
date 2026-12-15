@@ -18,6 +18,28 @@ Because `auto-org` separates deterministic law (`OrgBundle` and the Sans-I/O `Or
 | 3. Trace replay and conformance | None | None | `aorg replay`, `aorg conformance`, `aorg diff` | Production incident regressions, .NET and Python parity drift, breaking contract changes |
 | 4. Dry-runs and simulated worlds | Foundry LLMs (optional for 0-LLM specs) | None (mocked / in-memory) | `aorg run --mock-tools`, `aorg viz --mock-tools`, simulated world agents | Prompt quality, multi-turn negotiation behavior, human-gate UX, end-to-end tool schemas |
 
+## Pull request CI
+
+CI selects jobs using `scripts/ci_scope.py` and the PR's merge-base diff. Markdown
+changes run the Python/documentation-snippet checks, without database containers or
+the five-platform binary builds. Documentation site assets and configuration do
+not trigger runtime checks. Runtime, example, specification, infrastructure, and
+verification-script changes select their affected checks; shared .NET runtime
+changes include provider and cross-runtime coverage. CI configuration changes and
+unclassified paths conservatively run every job.
+
+Pushes to `main` run the entire CI suite; release verification and packaging remain
+unchanged. Configure branch protection to require **CI required**, replacing the
+individual CI job requirements. This gate runs even when jobs are skipped and
+fails if change detection fails or any selected job fails, is cancelled, or is
+unexpectedly skipped.
+
+To check the selection rules and gate locally:
+
+```bash
+python3 -m unittest discover -s scripts -p 'test_ci_scope.py' -v
+```
+
 ## Check the shipped examples
 
 From the repository root, use Python 3.12 and the .NET 10 SDK:

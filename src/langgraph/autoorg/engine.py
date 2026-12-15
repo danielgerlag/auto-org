@@ -66,6 +66,7 @@ from .agent_runner import LangGraphAgentRunner
 from .foundry_drivers import (
     FoundryJudgeDriver,
     create_foundry_openai_client,
+    resolve_foundry_connection,
 )
 from .openrouter_drivers import (
     OpenRouterJudgeDriver,
@@ -162,8 +163,8 @@ class AutoOrgLangGraphEngine:
         base_dir = bpath.parent
         self.base_dir = base_dir
 
-        endpoint = os.environ.get("FOUNDRY_ENDPOINT") or self.bindings.get("foundry", {}).get("endpoint", "")
-        self.openai_client = create_foundry_openai_client(endpoint) if endpoint else None
+        endpoint, foundry_api_key = resolve_foundry_connection(self.bindings)
+        self.openai_client = create_foundry_openai_client(endpoint, foundry_api_key) if endpoint else None
         self.bedrock_settings = resolve_bedrock_settings(self.bindings)
         self.bedrock_client: BedrockConverseClient | None = None
         if bindings_use_bedrock(self.bindings):
@@ -338,7 +339,10 @@ class AutoOrgLangGraphEngine:
 
         model_tiers = self.bindings.get("models", {}).get("tiers", {})
         decision_tiers = self.bindings.get("judges", {}).get("decision_tiers", {})
-        foundry_judge = FoundryJudgeDriver(self.openai_client, decision_tiers, foundry_endpoint=endpoint) if self.openai_client is not None else None
+        foundry_judge = (
+            FoundryJudgeDriver(self.openai_client, decision_tiers, foundry_endpoint=endpoint, api_key=foundry_api_key)
+            if self.openai_client is not None else None
+        )
         bedrock_judge = BedrockJudgeDriver(self.bedrock_client, decision_tiers) if self.bedrock_client is not None else None
         openrouter_judge = OpenRouterJudgeDriver(self.openrouter_client, decision_tiers) if self.openrouter_client is not None else None
         vertex_judge = VertexJudgeDriver(self.vertex_client, decision_tiers) if self.vertex_client is not None else None
@@ -357,6 +361,7 @@ class AutoOrgLangGraphEngine:
             skill_overrides=self.bindings.get("skills") or {},
             base_dir=base_dir,
             foundry_endpoint=endpoint,
+            foundry_api_key=foundry_api_key,
             bindings=self.bindings,
             custom_compactor=compactor,
             budgets=self.budgets,

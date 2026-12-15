@@ -92,7 +92,7 @@ def payment_api_tool(op: str, ctx: dict, args: dict) -> str:
 1. `PythonOrgStepKernel`, matching `.NET` state transitions, `stash_until`, `ensures`, and outbox semantics.
 2. An outer LangGraph `StateGraph` (`dispatch` and `human_gate`) using native `interrupt()` and `Command(resume=...)`.
 3. An inner `LangGraphFoundryAgentRunner` compiling each `.aorg` agent as a LangGraph `StateGraph` supporting both Foundry `/chat/completions` and `/openai/v1/responses` (for reasoning/Responses-API deployments).
-4. `FoundryJudgeDriver` (`calibrated_logprobs` or `native_decisions`) via `DefaultAzureCredential`.
+4. `FoundryJudgeDriver` (`calibrated_logprobs` or `native_decisions`) via `DefaultAzureCredential` or a [Foundry API key](./runtimes.md).
 5. `ScopedMemoryBroker` and `JsonDirThreadStore`, reading the same `bindings/aorg.<env>.toml`.
 
 ```python
@@ -225,7 +225,7 @@ endpoint = "${FOUNDRY_ENDPOINT}"
 
 [models.tiers."builder-llm"]
 provider = "deepagents"          # executes via LangGraph `create_deep_agent(...)`
-backend_provider = "foundry"     # reuses Entra ID [foundry] endpoint (or "bedrock", "openrouter", "vertex", "anthropic", "google_genai")
+backend_provider = "foundry"     # reuses [foundry] endpoint and credentials (or "bedrock", "openrouter", "vertex", "anthropic", "google_genai")
 deployment = "gpt-6.2-sol"       # replace with your deployed reasoning/chat model name
 protocol = "responses"
 # reasoning_effort = "medium"

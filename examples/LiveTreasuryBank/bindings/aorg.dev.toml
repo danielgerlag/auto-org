@@ -1,0 +1,31 @@
+# Declarative bindings for LiveTreasuryBank (runs 100% vanilla in `aorg-server`)
+# All three .aorg tools point at the standalone web app's Streamable HTTP /mcp endpoint.
+
+[foundry]
+endpoint = "${FOUNDRY_ENDPOINT}"
+
+[models.tiers."treasury-llm"]
+provider = "foundry"
+deployment = "gpt-5.4-mini"
+protocol = "chat_completions"
+
+[tools.BankRead]
+backend = "mcp"
+transport = "http"
+url = "http://127.0.0.1:3000/mcp"
+timeout_sec = 15
+
+[tools.BankBoard]
+backend = "mcp"
+transport = "http"
+url = "http://127.0.0.1:3000/mcp"
+timeout_sec = 15
+
+[tools.BankSettlement]
+backend = "mcp"
+transport = "http"
+url = "http://127.0.0.1:3000/mcp"
+timeout_sec = 15
+
+[server]
+approval_mode = "deferred"

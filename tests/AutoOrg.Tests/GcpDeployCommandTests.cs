@@ -132,7 +132,7 @@ public class GcpDeployCommandTests
             ["project_id"] = "p1",
             ["allowed_cidr"] = "198.51.100.0/24",
             ["platform"] = "compute",
-            ["orleans_provider"] = "postgres",
+            ["orleans_provider"] = "none",
             ["instance_count"] = 2,
             ["org_file"] = "/old/org.orgir.json",
             ["project_label"] = "orders",
@@ -143,7 +143,7 @@ public class GcpDeployCommandTests
 
         Assert.Equal("198.51.100.0/24", (string?)vars["allowed_cidr"]);
         Assert.Equal("compute", (string?)vars["platform"]);
-        Assert.Equal("postgres", (string?)vars["orleans_provider"]);
+        Assert.Equal("none", (string?)vars["orleans_provider"]);
         Assert.Equal(3, (int)vars["instance_count"]!);
         Assert.Equal("", (string?)vars["org_file"]);
         Assert.Equal("orders", (string?)vars["project_label"]);
@@ -202,6 +202,7 @@ public class GcpDeployCommandTests
         Assert.Contains("secret_versions", files["compute.tf"]);
         Assert.Contains("azure_client_secret[*].name", files["compute.tf"]);
         Assert.Contains("!local.api_mode || !local.use_orleans", files["main.tf"]);
+        Assert.DoesNotContain("01-hello-actor.aorg", files["variables.tf"]);
 
         var declared = System.Text.RegularExpressions.Regex.Matches(files["variables.tf"], "variable \"([a-z_0-9]+)\"")
             .Select(m => m.Groups[1].Value)
@@ -253,6 +254,30 @@ public class GcpDeployCommandTests
         Assert.Null(saved["azure_client_secret"]);
         Assert.Contains("App URL: http://203.0.113.10", stdout.ToString());
         Assert.Contains("Secret Manager auto-org-admin-api-key", stdout.ToString());
+    }
+
+    [Fact]
+    public async Task Execute_AutomaticAorgProofPolicy_IsNotPersistedToSavedVars_WhileExplicitOverrideIs()
+    {
+        var specPath = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "..", "examples/learning-curve/01-hello-actor.aorg"));
+        var cloud = new FakeCloud();
+        var tf1 = new FakeTerraform();
+        var code1 = await GcpDeployRunner.ExecuteAsync(
+            Options() with { OrgPath = specPath, AllowedCidr = "203.0.113.4/32" },
+            "p1", "us-central1", cloud, tf1, new StringWriter(), new StringWriter(), CancellationToken.None);
+        Assert.Equal(0, code1);
+        Assert.Contains("\"proof_policy\": \"dev\"", tf1.TfVars);
+        var saved1 = JsonNode.Parse(cloud.Objects["p1-aorg-tfstate/auto-org/aorg.tfvars.json"])!;
+        Assert.Null(saved1["proof_policy"]);
+
+        // Explicit --var proof_policy=dev IS persisted across deploys
+        var tf2 = new FakeTerraform();
+        var code2 = await GcpDeployRunner.ExecuteAsync(
+            Options() with { ExtraVariables = new Dictionary<string, JsonNode> { ["proof_policy"] = JsonValue.Create("dev")! } },
+            "p1", "us-central1", cloud, tf2, new StringWriter(), new StringWriter(), CancellationToken.None);
+        Assert.Equal(0, code2);
+        var saved2 = JsonNode.Parse(cloud.Objects["p1-aorg-tfstate/auto-org/aorg.tfvars.json"])!;
+        Assert.Equal("dev", (string?)saved2["proof_policy"]);
     }
 
     [Fact]
@@ -467,6 +492,39 @@ public class GcpDeployCommandTests
         }
         finally
         {
+            Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task ProcessTerraform_OmittedProviderKeyFlags_OverrideKeysInheritedFromTheCallersEnvironment()
+    {
+        if (OperatingSystem.IsWindows())
+            return;
+        var dir = Directory.CreateTempSubdirectory("aorg-tf-").FullName;
+        var saved = new[] { "TF_VAR_vertex_api_key", "TF_VAR_bedrock_api_key" }
+            .ToDictionary(name => name, Environment.GetEnvironmentVariable);
+        try
+        {
+            Environment.SetEnvironmentVariable("TF_VAR_vertex_api_key", "inherited-vertex");
+            Environment.SetEnvironmentVariable("TF_VAR_bedrock_api_key", "inherited-bedrock");
+            var script = WriteScript(dir, "echo \"vertex=[$TF_VAR_vertex_api_key] bedrock=[$TF_VAR_bedrock_api_key]\"");
+            var stdout = new StringWriter();
+            var env = GcpDeployRunner.TerraformEnvironment("p1", null, new Dictionary<string, string>());
+
+            await new ProcessTerraform(script).RunAsync(dir, ["apply"], env, stdout, new StringWriter(), CancellationToken.None);
+
+            Assert.Contains("vertex=[] bedrock=[]", stdout.ToString());
+
+            var supplied = GcpDeployRunner.TerraformEnvironment("p1", null, new Dictionary<string, string> { ["vertex_api_key"] = "from-flag" });
+            stdout = new StringWriter();
+            await new ProcessTerraform(script).RunAsync(dir, ["apply"], supplied, stdout, new StringWriter(), CancellationToken.None);
+            Assert.Contains("vertex=[from-flag] bedrock=[]", stdout.ToString());
+        }
+        finally
+        {
+            foreach (var (name, value) in saved)
+                Environment.SetEnvironmentVariable(name, value);
             Directory.Delete(dir, recursive: true);
         }
     }

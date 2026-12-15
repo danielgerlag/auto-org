@@ -144,6 +144,20 @@ helm upgrade --install auto-org infra/kubernetes/helm/auto-org -n auto-org \
   --set secrets.envFromSecrets[0].key=openrouter
 ```
 
+The same pattern supplies model provider API keys from a Secret you manage:
+
+```bash
+kubectl -n auto-org create secret generic model-keys \
+  --from-literal=vertex="$VERTEX_API_KEY" --from-literal=bedrock="$AWS_BEARER_TOKEN_BEDROCK"
+helm upgrade --install auto-org infra/kubernetes/helm/auto-org -n auto-org \
+  --set secrets.envFromSecrets[0].name=VERTEX_API_KEY \
+  --set secrets.envFromSecrets[0].secretName=model-keys \
+  --set secrets.envFromSecrets[0].key=vertex \
+  --set secrets.envFromSecrets[1].name=AWS_BEARER_TOKEN_BEDROCK \
+  --set secrets.envFromSecrets[1].secretName=model-keys \
+  --set secrets.envFromSecrets[1].key=bedrock
+```
+
 Model settings are in [Runtimes](./runtimes.md). Pods reach model endpoints through the cluster's normal egress.
 
 ## Exposing the server
@@ -188,6 +202,7 @@ aorg undeploy kubernetes
 | `--postgres`, `--redis` | `bundled` when needed | `external` uses `postgresql.external.*` or `redis.external.*` from `--values` or `--set` |
 | `--server-mode` | `appliance` | `api` for the control plane |
 | `--model-provider`, `--model-id`, `--foundry-endpoint`, `--azure-tenant-id`, `--azure-client-id`, `--azure-client-secret` | | Foundry settings. The Foundry values also come from `FOUNDRY_ENDPOINT`, `AZURE_TENANT_ID`, `AZURE_CLIENT_ID`, and `AZURE_CLIENT_SECRET` |
+| `--vertex-api-key`, `--bedrock-api-key` | | A [Vertex AI](./vertex.md#api-keys) or [Amazon Bedrock](./bedrock.md#api-keys) API key, stored in the chart Secret as `VERTEX_API_KEY` or `AWS_BEARER_TOKEN_BEDROCK`. Passed in a private values file, never read from your environment, and printed as `***`. Pass them on every deploy that should keep them, or use `secrets.envFromSecrets` |
 | `--service-type`, `--allowed-cidr` | `ClusterIP` | Service type and LoadBalancer source ranges |
 | `--ingress-host`, `--ingress-class`, `--tls-secret` | | Ingress |
 | `--values`, `--set` | | Any chart value. Repeatable |

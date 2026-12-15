@@ -299,6 +299,30 @@ def test_configured_embedding_invalid_vector_fails_before_persistence(tmp_path, 
     assert store.peek_staged() == [("author", "one")]
 
 
+@pytest.mark.parametrize("kind,content", [
+    ("kv", '{"auth-gateway":{"Value":"v","UpdatedBy":"a","UpdatedAt":"2026-12-10T00:00:00Z"}}'),
+    ("kv", "not json"),
+    ("artifact", '[{"Name":"doc_1","Sha256":"abc","Author":"seed","CreatedAt":"2026-12-10T00:00:00Z"}]'),
+    ("artifact", "not json"),
+    ("semantic", '{"Canonical":{},"Staged":[]}'),
+    ("semantic", "not json"),
+])
+def test_file_memory_backends_reject_malformed_or_wrong_schema_with_clear_error(tmp_path, kind, content):
+    dir_path = tmp_path / f"bad-{kind}"
+    dir_path.mkdir()
+    path = dir_path / ("index.json" if kind == "artifact" else "memory.json")
+    path.write_text(content, encoding="utf-8")
+    with pytest.raises(ValueError) as exc:
+        if kind == "kv":
+            JsonFileKvMemoryBackend("BadStore", path)
+        elif kind == "artifact":
+            ContentAddressedArtifactBackend("BadStore", dir_path)
+        else:
+            FoundrySemanticMemoryBackend("BadStore", path)
+    assert "BadStore" in str(exc.value)
+    assert str(path) in str(exc.value)
+
+
 def test_configured_embedding_exception_never_becomes_offline_fallback(tmp_path):
     def fail(_):
         raise RuntimeError("provider unavailable")

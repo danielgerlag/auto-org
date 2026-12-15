@@ -27,6 +27,26 @@ aorg viz examples/RememberingChatBot/chatbot.aorg \
   --bindings examples/RememberingChatBot/bindings/aorg.dev.toml --mock-tools --port 5183
 ```
 
+## Run Vanilla in `aorg-server` (No Host Code)
+
+`chatbot.aorg` declares no custom `tool` or `extern fn` handlers—its models, System-1 judge, threads, and memory stores are all wired declaratively in `bindings/aorg.dev.toml`, so it runs directly in `aorg-server` without `--mock-tools`:
+
+```bash
+aorg-server \
+  --spec examples/RememberingChatBot/chatbot.aorg \
+  --bindings examples/RememberingChatBot/bindings/aorg.dev.toml \
+  --port 8080 --ui --watch
+```
+
+Send a message via HTTP ingress (or open `http://127.0.0.1:8080/ui` and `/docs`):
+
+```bash
+curl -sS -X POST http://127.0.0.1:8080/v1/ingress/ChatGateActor/UserMessage \
+  -H "Content-Type: application/json" \
+  -H "X-Sender: User" \
+  -d '{"correlationId":"S1-T1","payload":{"turn_id":"S1-T1","session_id":"S1","text":"Hi! My name is Maya and I build Rust systems."}}'
+```
+
 ## Deploy to Azure Container Apps
 
 Use an existing Azure Container Registry and replace the resource names below. These commands incur Azure charges; see the tutorial for identity and registry access setup.

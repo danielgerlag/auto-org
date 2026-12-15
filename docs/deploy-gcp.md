@@ -26,10 +26,9 @@ The process listens on `127.0.0.1` unless `AORG_HOST` or `--host` is set. Every 
 `infra/gcp/cloudrun/deploy.sh` needs only an authenticated `gcloud` and a project with billing.
 
 ```bash
-PROJECT=my-project infra/gcp/cloudrun/deploy.sh                      # Level 01 expense checker
 PROJECT=my-project infra/gcp/cloudrun/deploy.sh path/to/org.aorg     # your spec, compiled on boot
 PROJECT=my-project infra/gcp/cloudrun/deploy.sh org.orgir.json       # a sealed bundle
-PROJECT=my-project PUBLIC=1 infra/gcp/cloudrun/deploy.sh             # allow unauthenticated callers
+PROJECT=my-project PUBLIC=1 infra/gcp/cloudrun/deploy.sh org.aorg    # allow unauthenticated callers
 PROJECT=my-project infra/gcp/cloudrun/teardown.sh
 ```
 
@@ -148,12 +147,13 @@ Internet ──► global external Application Load Balancer :80 (and :443 with 
 | `project_label`, `labels` | `auto-org`, `{}` | Every resource that takes labels gets `project=<project_label>` plus `labels` |
 | `platform` | `cloudrun` | `cloudrun` or `compute` |
 | `image` | `ghcr.io/danielgerlag/aorg-server:latest` | A `ghcr.io` image is pulled through `<name>-ghcr` |
-| `server_mode` | `appliance` | `api` runs the multi-org control plane. See [API mode](#api-mode) |
+| `server_mode` | auto (`api` when no org) | Optional override (`api` or `appliance`). Empty defaults to `api` when `org_file` and `org_url` are empty, or `appliance` when an org is supplied. See [API mode](#api-mode) |
 | `state_store` | `postgres` | `gcs` keeps `json_dir` state in a bucket. See [State in Cloud Storage](#state-in-cloud-storage) |
-| `org_file` | empty | Local `.aorg` or `.orgir.json` to run |
-| `org_url` | Level 01 expense checker | HTTPS URL read at apply time when `org_file` is empty |
+| `org_file` | empty | Optional local `.aorg` or `.orgir.json` to run in `appliance` mode |
+| `org_url` | empty | Optional HTTPS URL read at apply time when `org_file` is empty. Leave both empty for `api` mode |
+| `proof_policy` | empty | Optional `AORG_PROOF_POLICY` override (`dev` or `strict_formal`). Empty uses server defaults |
 | `instance_count` | `1` | Cloud Run minimum instances, or the VM count |
-| `max_instance_count` | `5` | Cloud Run maximum instances |
+| `max_instance_count` | `1` | Cloud Run maximum instances (keep `1` for non-clustered `appliance` mode) |
 | `orleans_provider` | `none` | `postgres` or `redis` runs the VMs as one Orleans silo mesh. Needs `platform = "compute"` |
 | `redis_tier`, `redis_memory_size_gb` | `BASIC`, `1` | Memorystore tier and size when `orleans_provider = "redis"` |
 | `load_balancer` | `true` | `false` serves the run.app URL directly. Needs `platform = "cloudrun"` and `allowed_cidr = "0.0.0.0/0"` |
@@ -167,6 +167,7 @@ Internet ──► global external Application Load Balancer :80 (and :443 with 
 | `enable_admin_port` | `false` | Sets `AORG_ADMIN_PORT=8081`. The load balancer stays on 8080 |
 | `model_provider` | `none` | `foundry` writes `[foundry]` bindings for every tier name the shipped examples use |
 | `model_id`, `foundry_endpoint`, `azure_tenant_id`, `azure_client_id`, `azure_client_secret` | empty | Foundry settings. The client secret is stored in Secret Manager as `<name>-azure-client-secret` |
+| `vertex_api_key`, `bedrock_api_key` | empty | Model provider API keys for orgs that use Vertex AI or Amazon Bedrock tiers. Stored in Secret Manager as `<name>-vertex-api-key` and `<name>-bedrock-api-key`, and set as `VERTEX_API_KEY` and `AWS_BEARER_TOKEN_BEDROCK` |
 
 The module rejects combinations that cannot work: Orleans on Cloud Run, `server_mode = "api"` with an Orleans provider, `state_store = "gcs"` on VMs or with `server_mode = "api"`, a `domain` without the load balancer, and ARM64 on Cloud Run.
 
@@ -299,6 +300,7 @@ aorg undeploy gcp --project my-project
 | `--platform` | `cloudrun` | `compute` for VMs. `--orleans-provider` alone selects `compute` |
 | `--orleans-provider`, `--instance-count`, `--server-mode`, `--image`, `--domain` | | The matching Terraform variables |
 | `--model-provider`, `--model-id`, `--foundry-endpoint`, `--azure-tenant-id`, `--azure-client-id`, `--azure-client-secret` | | Foundry settings. The Foundry values also come from `FOUNDRY_ENDPOINT`, `AZURE_TENANT_ID`, `AZURE_CLIENT_ID`, and `AZURE_CLIENT_SECRET` |
+| `--vertex-api-key`, `--bedrock-api-key` | | A [Vertex AI](./vertex.md#api-keys) or [Amazon Bedrock](./bedrock.md#api-keys) API key. Passed to Terraform in the environment, never saved with the stack variables, never read from your environment, and printed as `***`. Pass them on every deploy that should keep them |
 | `--allowed-cidr` | see below | `allowed_cidr` |
 | `--var key=value` | | Any other variable, such as `--var vpc_egress=all-traffic` or `--var zones=us-central1-a,us-central1-b`. Repeatable |
 | `--label key=value` | `project=auto-org` | Labels. Repeatable. `project` sets `project_label` |
@@ -312,7 +314,7 @@ On the first deploy the CLI creates the state bucket (versioned, uniform access,
 
 Interrupting the CLI with Ctrl+C asks Terraform to stop gracefully. The CLI waits for Terraform to finish the operations in flight and release the state lock, and ends the process only if it has not exited after five minutes.
 
-A `.aorg` argument is verified with `aorg build` and deployed as a `.orgir.json` bundle with `AORG_PROOF_POLICY=dev`. A deploy without a path runs the Level 01 sample. The Foundry client secret reaches Terraform through `TF_VAR_azure_client_secret`, is never written to the saved variables, and is printed as `***`, so pass it (or set `AZURE_CLIENT_SECRET`) on every deploy that should keep it.
+A `.aorg` argument is verified with `aorg build` and deployed as a `.orgir.json` bundle (with `proof_policy = "dev"`). A deploy without a path runs in multi-org `api` mode. The Foundry client secret reaches Terraform through `TF_VAR_azure_client_secret`, is never written to the saved variables, and is printed as `***`, so pass it (or set `AZURE_CLIENT_SECRET`) on every deploy that should keep it.
 
 `--allowed-cidr` sets `allowed_cidr`. When it is omitted on create, the CLI asks `https://checkip.amazonaws.com` four times over separate connections and uses that address with a `/32` prefix. When the answers differ, it stops and asks for `--allowed-cidr`. That default is the egress of the machine running the CLI. Behind a proxy, a VPN, or NAT with rotating egress it often is not the address your browser uses, and Cloud Armor then returns 403. On update, an omitted `--allowed-cidr` keeps the saved value, and an explicit `--var allowed_cidr=<cidr>` skips the lookup as well.
 
@@ -331,6 +333,8 @@ Neither the Cloud Run service definition nor the VM metadata contains a password
 | `<name>-db-password` | `PG_PASSWORD` |
 | `<name>-orleans-conn` | `ORLEANS_STORAGE_CONN` |
 | `<name>-azure-client-secret` | `AZURE_CLIENT_SECRET` |
+| `<name>-vertex-api-key` | `VERTEX_API_KEY` |
+| `<name>-bedrock-api-key` | `AWS_BEARER_TOKEN_BEDROCK` |
 
 The generated `aorg.toml` uses `${VAR}` expansion:
 

@@ -242,6 +242,26 @@ def _curate_json(backend: Any, pred: Callable[[str], bool] | None) -> int:
         return n
 
 
+def _parse_store_envelope(
+    store_name: str, file_path: Path, expected_canonical_type: type
+) -> tuple[Any, list[dict[str, str]]]:
+    canonical_shape = "{...}" if expected_canonical_type is dict else "[...]"
+    try:
+        raw = json.loads(file_path.read_text(encoding="utf-8-sig"))
+    except json.JSONDecodeError as ex:
+        raise ValueError(f"Invalid JSON in memory store '{store_name}' at '{file_path}': {ex}") from ex
+    if (
+        not isinstance(raw, dict)
+        or not isinstance(raw.get("Canonical"), expected_canonical_type)
+        or not isinstance(raw.get("Staged"), list)
+    ):
+        raise ValueError(
+            f"Invalid memory store format for '{store_name}' at '{file_path}': "
+            f"expected JSON object with 'Canonical' ({canonical_shape}) and 'Staged' ([...])."
+        )
+    return raw["Canonical"], raw["Staged"]
+
+
 class JsonFileKvMemoryBackend(MemoryBackendBase):
     capabilities = {**MemoryBackendBase.capabilities, "durability": "atomic-file", "curation": "atomic"}
     def __init__(self, store_name: str, file_path: Path):
@@ -256,10 +276,11 @@ class JsonFileKvMemoryBackend(MemoryBackendBase):
         self._refresh()
 
     def _refresh(self) -> None:
-        raw = (json.loads(self.file_path.read_text(encoding="utf-8-sig"))
-               if self.file_path.exists() else {"Canonical": {}, "Staged": []})
-        self._data = raw["Canonical"]
-        self._staged = raw["Staged"]
+        if not self.file_path.exists():
+            self._data = {}
+            self._staged = []
+            return
+        self._data, self._staged = _parse_store_envelope(self.store_name, self.file_path, dict)
 
     def read_all(self) -> list[str]:
         with self._lock:
@@ -427,10 +448,11 @@ class ContentAddressedArtifactBackend(MemoryBackendBase):
         self._refresh()
 
     def _refresh(self) -> None:
-        raw = (json.loads(self.index_path.read_text(encoding="utf-8-sig"))
-               if self.index_path.exists() else {"Canonical": [], "Staged": []})
-        self._index = raw["Canonical"]
-        self._staged = raw["Staged"]
+        if not self.index_path.exists():
+            self._index = []
+            self._staged = []
+            return
+        self._index, self._staged = _parse_store_envelope(self.store_name, self.index_path, list)
 
     def read_all(self) -> list[str]:
         with self._lock:
@@ -512,15 +534,14 @@ class FoundrySemanticMemoryBackend(MemoryBackendBase):
         self._canonical: list[dict[str, Any]] = []
         self._staged: list[dict[str, str]] = []
         file_path.parent.mkdir(parents=True, exist_ok=True)
-        if file_path.exists():
-            raw = json.loads(file_path.read_text(encoding="utf-8"))
-            self._canonical = raw.get("Canonical", [])
-            self._staged = raw.get("Staged", [])
+        self._refresh()
 
     def _refresh(self) -> None:
-        raw = json.loads(self.file_path.read_text(encoding="utf-8")) if self.file_path.exists() else {}
-        self._canonical = raw.get("Canonical", [])
-        self._staged = raw.get("Staged", [])
+        if not self.file_path.exists():
+            self._canonical = []
+            self._staged = []
+            return
+        self._canonical, self._staged = _parse_store_envelope(self.store_name, self.file_path, list)
 
     def _try_embed(self, text: str) -> list[float] | None:
         if not self._embed_fn:
