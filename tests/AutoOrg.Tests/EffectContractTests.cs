@@ -98,6 +98,21 @@ public sealed class EffectContractTests
         Assert.Contains("EffectViolation", kill.Detail);
     }
 
+    [Fact]
+    public void IndexedEffectEvidenceDoesNotProveOtherPropertiesOnEarlyExit()
+    {
+        var spec = AorgParser.Parse(Source.Replace("Pay.send(id, m.amount)", "Pay.send(\"B\", m.amount)"));
+        var verify = spec.Verifications.Single();
+        var failed = OrgModelChecker.Verify(spec, verify);
+        Assert.Equal(1, failed.ViolatedPropertyIndex);
+        Assert.Equal("Once", OrgModelChecker.ExplainViolation(spec, verify, failed)!.Property);
+        Assert.Collection(ProofCertifier.BoundedResults(verify, failed),
+            p => Assert.Equal(("Matches", "skipped"), (p.Name, p.Result)),
+            p => Assert.Equal(("Once", "violated"), (p.Name, p.Result)));
+        var truncated = OrgModelChecker.Verify(spec, verify, maxStates: 1);
+        Assert.All(ProofCertifier.BoundedResults(verify, truncated), p => Assert.Equal("skipped", p.Result));
+    }
+
     [Theory]
     [InlineData("ticket_id, d.refund_usd)", "ticket_id, 250)", "RefundRequiresApproval")]
     [InlineData("ticket_id, d.refund_usd)", "ticket_id, 41)", "RefundMatchesRecord")]

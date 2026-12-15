@@ -249,14 +249,21 @@ public static partial class OrgModelChecker
     public static ViolationExplanation? ExplainViolation(OrgSpec spec, VerifyDecl verify, VerificationReport report)
     {
         if (report.Passed) return null;
-        if (report.FailureKind == "EffectViolation" && verify.EffectList.FirstOrDefault(e => e.Name == report.ViolatedProperty) is { } effect)
+        if (report.FailureKind == "EffectViolation")
         {
+            var effect = report.ViolatedPropertyIndex is { } effectIndex
+                ? verify.EffectList.ElementAtOrDefault(effectIndex)
+                : verify.EffectList.FirstOrDefault(e => e.Name == report.ViolatedProperty);
+            if (effect is null) return null;
             var rule = effect.Predicate is { } predicate ? AorgSyntax.Print(predicate) : $"at_most_once by {effect.KeyArgument}";
             return new ViolationExplanation(effect.Name, $"{effect.ToolName}.{effect.OpName}: {rule}", AorgSourceMap.Get(effect),
                 report.CounterexampleTrace?.LastOrDefault()?.Principal, new Dictionary<string, string>());
         }
         if (report.FailureKind is not ("SafetyInvariant" or "TemporalLiveness")) return null;
-        var prop = verify.Invariants.Concat(verify.Temporals).FirstOrDefault(p => p.Name == report.ViolatedProperty);
+        var declarations = report.FailureKind == "SafetyInvariant" ? verify.Invariants : verify.Temporals;
+        var prop = report.ViolatedPropertyIndex is { } index
+            ? declarations.ElementAtOrDefault(index)
+            : declarations.FirstOrDefault(p => p.Name == report.ViolatedProperty);
         if (prop is null) return null;
 
         var final = report.CounterexampleTrace is { Count: > 0 } trace && trace[^1].Context is BfsStepContext ctx
