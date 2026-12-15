@@ -84,6 +84,20 @@ public sealed class PersistenceProviderContractTests
     }
 
     [PersistenceProviderFact]
+    public void ConservationPostgresIdentityUsesResolvedDestinationAndSchema()
+    {
+        var settings = new NpgsqlConnectionStringBuilder(Required("AUTOORG_PERSISTENCE_POSTGRES"));
+        string Identity() => ControlPlaneHostBuilder.PostgresActorStoreId(
+            PostgresConnectionSource.ForConnectionString(settings.ConnectionString));
+        settings.SearchPath = "public";
+        var original = Identity();
+        settings.ApplicationName = "conservation-test";
+        Assert.Equal(original, Identity());
+        settings.SearchPath = "pg_catalog";
+        Assert.NotEqual(original, Identity());
+    }
+
+    [PersistenceProviderFact]
     public async Task PostgresOrgRegistryAssignsIncarnations_AndKeepsLegacyRecordsOnTheirOrgId()
     {
         var connection = Required("AUTOORG_PERSISTENCE_POSTGRES");

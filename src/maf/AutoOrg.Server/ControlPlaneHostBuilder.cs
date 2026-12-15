@@ -28,6 +28,23 @@ namespace AutoOrg.Server;
 /// </summary>
 public static class ControlPlaneHostBuilder
 {
+    internal static string PostgresActorStoreId(PostgresConnectionSource source)
+    {
+        using var connection = source.OpenConnection();
+        using var command = connection.CreateCommand();
+        // Resolve the same unqualified table the actor store uses. On first deploy it may not exist yet.
+        command.CommandText = """
+            SELECT current_database(), COALESCE(
+                (SELECT n.nspname FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+                 WHERE c.oid = to_regclass('autoorg_actors')), current_schema())
+            """;
+        using var row = command.ExecuteReader();
+        if (!row.Read() || row.IsDBNull(1))
+            throw new InvalidOperationException("Cannot resolve the PostgreSQL actor store schema.");
+        return ActorStateCodec.Digest("postgres", connection.Host!, connection.Port.ToString(System.Globalization.CultureInfo.InvariantCulture),
+            row.GetString(0), row.GetString(1));
+    }
+
     private sealed class MountedOrg : IAsyncDisposable
     {
         private string _status = "active";
@@ -168,13 +185,15 @@ public static class ControlPlaneHostBuilder
         {
             if (!bundle.Spec.Verifications.Any(v => v.ConservationClaims.Count > 0)) return null;
             var backend = binding?.Backend.ToLowerInvariant() ?? "in_memory";
-            // Changing deployed bindings remounts the engine and therefore replaces an in-memory store.
+            // A remount would replace an in-memory store or load a stale json_dir snapshot.
             if (backend == "in_memory") return ActorStateCodec.Digest(backend, bindingsToml ?? "");
             if (backend == "json_dir")
             {
                 var path = string.IsNullOrWhiteSpace(binding?.Path) ? "data/actors" : binding.Path;
-                return ActorStateCodec.Digest(backend, Path.GetFullPath(path, baseBindingsDir ?? Directory.GetCurrentDirectory()));
+                return ActorStateCodec.Digest(backend, Path.GetFullPath(path, baseBindingsDir ?? Directory.GetCurrentDirectory()), bindingsToml ?? "");
             }
+            if (backend == "postgres")
+                return PostgresActorStoreId(PostgresConnectionSource.ForBinding(binding?.Options, "actors.postgres"));
             var settings = binding?.Options?.OrderBy(p => p.Key, StringComparer.Ordinal)
                 .SelectMany(p => new[] { p.Key, p.Value }) ?? [];
             return ActorStateCodec.Digest([backend, binding?.Path ?? "", .. settings]);
@@ -405,7 +424,7 @@ public static class ControlPlaneHostBuilder
                     var upgPolicy = string.Equals(rec.UpgradePolicyName, nameof(UpgradePolicy.DrainInFlight), StringComparison.OrdinalIgnoreCase)
                         ? UpgradePolicy.DrainInFlight
                         : UpgradePolicy.MigrateInPlace;
-                    if (string.Equals(existing.Record.BindingsToml, rec.BindingsToml, StringComparison.Ordinal)
+                    if (string.Equals(existing.Record.BindingsToml ?? "", rec.BindingsToml ?? "", StringComparison.Ordinal)
                         && nextBundle.CanHotSwapFrom(existing.Engine.ActiveBundle, policy, proofTrust, out _))
                     {
                         await existing.Engine.UpgradeBundleAsync(nextBundle, upgPolicy, syncCt).ConfigureAwait(false);

@@ -584,6 +584,14 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
             if (!nextBundle.CanHotSwapFrom(_bundle, _proofPolicy, _proofTrust, out var reason))
                 throw new OrgBundleIntegrityException(reason);
 
+            // The conservation contract pins the entire IR. A metadata refresh must not migrate
+            // cached actor snapshots over newer commits from another replica.
+            if (nextBundle.Spec.Verifications.Any(v => v.ConservationClaims.Count > 0))
+            {
+                _bundle = nextBundle;
+                return 0;
+            }
+
             var prevBundle = _bundle;
             var prevVersion = _spec.Version;
             var prevKernel = _kernel;

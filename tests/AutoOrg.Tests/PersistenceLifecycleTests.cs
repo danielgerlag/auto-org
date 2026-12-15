@@ -33,6 +33,28 @@ public sealed class PersistenceLifecycleTests
     private static OrgRuntimeConfig Config => new(new Dictionary<string, ModelTierBinding>(), new Dictionary<string, DecisionTierBinding>());
 
     [Fact]
+    public async Task IdenticalConservationRefreshDoesNotOverwriteANewerReplicaCommit()
+    {
+        const string source = """
+            org Replica {
+              actor Account keyed_by(id: Id) { state { sent: Int = 0 received: Int = 0 } }
+              verify V { conservation Balance: sum(Account.sent) == sum(Account.received) }
+            }
+            """;
+        var bundle = OrgBundle.Build(AorgParser.Parse(source), source);
+        var actor = bundle.Spec.Actors.Single();
+        var store = new InMemoryActorStateStore();
+        var state = ActorInstanceState.CreateInitial(actor);
+        await store.CommitAsync(actor.Name, "k", state);
+        await using var engine = new OrgFabricEngine(bundle, ProofPolicy.UnsafeUnverified, Config, [], new AutoApproveHumanHandler(), actorStateStore: store);
+        Assert.Equal(0, engine.GetActorState(actor.Name, "k")!["sent"]);
+        state.Fields["sent"] = state.Fields["received"] = 7;
+        await store.CommitAsync(actor.Name, "k", state);
+        Assert.Equal(0, await engine.UpgradeBundleAsync(bundle));
+        Assert.Equal(7, (await store.LoadOneAsync(actor.Name, "k", actor))!.State.Fields["sent"]);
+    }
+
+    [Fact]
     public async Task RecoveryReplaysTimerAndReminderEffectsFromSharedBatchFormat()
     {
         var bundle = Bundle();

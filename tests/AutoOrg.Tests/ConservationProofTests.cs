@@ -190,10 +190,16 @@ public sealed class ConservationProofTests
             var paused = (await registry.GetAsync("ledger"))!;
             var replacement = new { bundleJson = Build(Source.Replace("1.0.0", "2.0.0")) };
             var moved = new { bundleJson, bindingsToml = "[actors]\nbackend = \"json_dir\"\npath = \"different\"" };
+            var remount = new
+            {
+                bundleJson,
+                bindingsToml = $"[actors]\nbackend = \"json_dir\"\npath = \"{Path.Combine(temp.FullName, "state").Replace('\\', '/')}\""
+            };
             foreach (var change in new[] { "deploy", "upgrade" })
             {
                 Assert.Equal(System.Net.HttpStatusCode.Conflict, (await http.PostAsJsonAsync(change, replacement)).StatusCode);
                 Assert.Equal(System.Net.HttpStatusCode.Conflict, (await http.PostAsJsonAsync(change, moved)).StatusCode);
+                Assert.Equal(System.Net.HttpStatusCode.Conflict, (await http.PostAsJsonAsync(change, remount)).StatusCode);
             }
             Assert.Equal(paused, await registry.GetAsync("ledger"));
             Assert.Equal(InboxStatus.Queued, (await inbox.GetAsync(original, "queued"))!.Status);
@@ -365,6 +371,12 @@ public sealed class ConservationProofTests
         {
             var incomplete = cert with { Properties = cert.Properties.Where(p => p.Kind != kind).ToList() };
             Assert.Throws<OrgBundleIntegrityException>(() => ProofCertifier.Seal(spec, source, incomplete).VerifyIntegrity(ProofPolicy.DevBfs));
+        }
+        foreach (var bad in new[] { cert.Properties[0] with { Result = ProofPropertyResults.Violated },
+            cert.Properties[0] with { Result = ProofPropertyResults.Skipped }, cert.Properties[0] with { Engine = "induction" } })
+        {
+            var inconsistent = cert with { Properties = [bad, .. cert.Properties.Skip(1)] };
+            Assert.Throws<OrgBundleIntegrityException>(() => ProofCertifier.Seal(spec, source, inconsistent).VerifyIntegrity(ProofPolicy.DevBfs));
         }
         foreach (var name in new[] { "Ordered", "Recorded" })
             Assert.Contains(StaticAnalyzer.Analyze(AorgParser.Parse(source.Replace("Balanced:", $"{name}:"))), d => d.Code == "AORG030");

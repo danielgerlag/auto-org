@@ -156,6 +156,7 @@ public sealed class IngressInbox : IAsyncDisposable
     private volatile bool _stopping;
     private volatile bool _scopeDeleted;
     private readonly TaskCompletionSource _admissionsDrained = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private readonly CancellationTokenSource _stopAdmissions = new();
     private int _admissions;
 
     public string Scope { get; }
@@ -221,7 +222,15 @@ public sealed class IngressInbox : IAsyncDisposable
                 throw Reject(503, IngressRejectedException.ShuttingDown, 1, "The server is shutting down; retry on another replica.", activity);
             _admissions++;
         }
-        try { return await AdmitCoreAsync(submission, activity, ct).ConfigureAwait(false); }
+        try
+        {
+            using var admission = CancellationTokenSource.CreateLinkedTokenSource(ct, _stopAdmissions.Token);
+            return await AdmitCoreAsync(submission, activity, admission.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (_stopAdmissions.IsCancellationRequested && !ct.IsCancellationRequested)
+        {
+            throw Reject(503, IngressRejectedException.ShuttingDown, 1, "The server is shutting down; retry on another replica.", activity);
+        }
         finally
         {
             lock (_admissionsDrained)
@@ -379,8 +388,8 @@ public sealed class IngressInbox : IAsyncDisposable
     public async Task<int> DeleteScopeAsync(CancellationToken ct = default)
     {
         Dispatcher.Paused = true;
-        await DrainAdmissionsAsync().WaitAsync(ct).ConfigureAwait(false);
-        await Dispatcher.StopAsync(TimeSpan.Zero).ConfigureAwait(false);
+        await StopAsync(TimeSpan.Zero).ConfigureAwait(false);
+        await _admissionsDrained.Task.WaitAsync(ct).ConfigureAwait(false);
         int ended;
         try { ended = await Store.DeleteScopeAsync(Scope, ct).ConfigureAwait(false); }
         finally
@@ -474,23 +483,25 @@ public sealed class IngressInbox : IAsyncDisposable
     /// <summary>Stops admitting, then stops the dispatcher, releasing leases it could not finish within <paramref name="grace"/>.</summary>
     public async Task StopAsync(TimeSpan grace)
     {
-        await DrainAdmissionsAsync().ConfigureAwait(false);
-        await Dispatcher.StopAsync(grace).ConfigureAwait(false);
-    }
-
-    private Task DrainAdmissionsAsync()
-    {
         lock (_admissionsDrained)
         {
+            if (!_stopping && _admissions > 0) _stopAdmissions.CancelAfter(grace);
             _stopping = true;
             if (_admissions == 0) _admissionsDrained.TrySetResult();
-            return _admissionsDrained.Task;
         }
+        // Start the dispatcher grace period immediately. An uncooperative store must still
+        // finish before deletion or disposal, but cannot hold up the host's stopping callback.
+        var stopping = Dispatcher.StopAsync(grace);
+        if (!_admissionsDrained.Task.IsCompleted)
+            await Task.WhenAny(_admissionsDrained.Task, Task.Delay(grace)).ConfigureAwait(false);
+        await stopping.ConfigureAwait(false);
     }
 
     public async ValueTask DisposeAsync()
     {
         await StopAsync(TimeSpan.FromSeconds(3)).ConfigureAwait(false);
+        await _admissionsDrained.Task.ConfigureAwait(false);
+        _stopAdmissions.Dispose();
         _engine.DeliverExternalOutput -= _outputHook;
         foreach (var w in _waiters.Values) w.TrySetResult();
         if (_ownsStore && Store is IDisposable d) d.Dispose();

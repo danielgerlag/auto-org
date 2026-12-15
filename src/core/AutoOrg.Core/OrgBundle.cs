@@ -350,7 +350,11 @@ public sealed record OrgBundle(
                 evidence.Properties is null || evidence.Properties.Any(p => p is null) ||
                 !evidence.Engines.Any(e => e.Name == "induction" && e.Completed && e.Passed))
                 throw new OrgBundleIntegrityException("Conservation needs an induction certificate for this exact IR.");
-            if (Spec.Verifications.Any(v => v.HasMonitors) && !MatchesBoundedClaims(evidence))
+            if (!MatchesBoundedClaims(evidence) ||
+                !evidence.Engines.Any(e => e is { Name: "bfs", Completed: true, Passed: true, Exhaustive: true }) ||
+                evidence.Properties.Any(p => p.IsBoundedClaim && (p.Engine != "bfs" ||
+                    p.Scope is not (null or ProofScopes.Bounded) ||
+                    p.Result is not (ProofPropertyResults.Proved or ProofPropertyResults.Vacuous))))
                 throw new OrgBundleIntegrityException("Bounded property results do not match the verify claims in the IR.");
             if (!MatchesRankedClaims(evidence))
                 throw new OrgBundleIntegrityException("Ranked response results do not match the verify claims in the IR.");
