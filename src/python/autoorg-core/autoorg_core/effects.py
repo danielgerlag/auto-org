@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Any, Iterable
 from .bundle import _field_type_name
 
 if TYPE_CHECKING:
-    from .kernel import PythonOrgStepKernel, TurnSession
+    from .kernel import TurnSession
 
 
 def decode_effect_ledger(raw: Any) -> set[str]:
@@ -92,21 +92,23 @@ def _bind_predicate(predicate: dict[str, Any], arguments: list[str], fields: set
 
 
 class EffectContracts:
-    def __init__(self, kernel: PythonOrgStepKernel):
+    def __init__(self, ir: dict[str, Any]):
         self.rules: dict[tuple[str, str], list[dict[str, Any]]] = {}
         self.parameters: dict[tuple[str, str], dict[str, str]] = {}
         self.approval_actors: set[str] = set()
+        self.approval_properties: set[tuple[str, str]] = set()
         try:
-            self._bind(kernel)
+            self._bind(ir)
         except (KeyError, TypeError, ValueError, AttributeError) as exc:
             raise ValueError(f"EFFECT_VIOLATION: invalid effect contract: {exc}") from exc
 
-    def _bind(self, kernel: PythonOrgStepKernel) -> None:
-        ir = kernel.ir
+    def _bind(self, ir: dict[str, Any]) -> None:
         blocks = ir.get("verifications") or []
         if not any(v.get("effects") not in (None, []) for v in blocks):
             return
-        if len(kernel.tools) != len(ir["tools"]) or len(kernel.actors) != len(ir["actors"]):
+        tools = {t["name"]: t for t in ir["tools"]}
+        actors = {a["name"]: a for a in ir["actors"]}
+        if len(tools) != len(ir["tools"]) or len(actors) != len(ir["actors"]):
             raise ValueError("ambiguous actor or tool name")
         roles = {r["name"] for r in ir.get("roles", [])}
         constants = roles | {value for enum in ir.get("enums", []) for value in enum["values"]}
@@ -123,7 +125,7 @@ class EffectContracts:
                     raise ValueError(f"ambiguous effect '{block['name']}.{rule['name']}'")
                 names.add(rule["name"])
                 target = (rule["toolName"], rule["opName"])
-                tool = kernel.tools[target[0]]
+                tool = tools[target[0]]
                 ops = [op for op in tool["opDecls"] if op["name"] == target[1]]
                 if len(ops) != 1 or tool["effect"] != "ExternalIrreversible":
                     raise ValueError(f"{target} must be a unique external_irreversible operation")
@@ -131,7 +133,7 @@ class EffectContracts:
                 if (list(params) != rule["arguments"] or len(params) != len(ops[0]["params"]) or "state" in params
                         or not set(params.values()).issubset({"Id", "Str", "Hash", "Int", "Bool"})):
                     raise ValueError(f"{target} requires unique scalar parameters in declaration order; 'state' is reserved")
-                actor = kernel.actors[rule["actorName"]]
+                actor = actors[rule["actorName"]]
                 key = actor.get("keyBy")
                 if actor.get("isStateless") or not key or _field_type_name(key) not in ("Id", "Str"):
                     raise ValueError(f"{actor['name']} must be stateful and keyed by Id or Str")
@@ -145,6 +147,7 @@ class EffectContracts:
                     if params.get(key["name"]) not in ("Id", "Str"):
                         raise ValueError(f"approved_by requires the instance key argument '{key['name']}'")
                     self.approval_actors.add(actor["name"])
+                    self.approval_properties.add((block["name"], rule["name"]))
                 self.rules.setdefault(target, []).append(rule)
                 self.parameters[target] = params
 

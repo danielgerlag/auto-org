@@ -24,6 +24,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable
 
+from .assurance import assurance_blockers
+
 SCHEMA_V1 = "https://auto-org.dev/proof-certificate/v1"
 PAYLOAD_TYPE = "application/vnd.in-toto+json"
 STATEMENT_TYPE = "https://in-toto.io/Statement/v1"
@@ -655,6 +657,11 @@ def certificate_binding_errors(
                 )
             elif compare_semver(cert_parsed, min_parsed) < 0:
                 errors.append(f"verifier version '{cert_raw}' is older than minimum required '{min_raw}'")
+    errors.extend(strict_formal_blockers(cert))
+    if ir.get("assurance") is not None:
+        errors.extend(assurance_blockers(ir, cert))
+        return errors
+
     properties = cert.get("properties")
     for block in ir.get("verifications") or []:
         if not isinstance(block, dict) or not isinstance(block.get("effects", []), (list, type(None))):
@@ -677,5 +684,4 @@ def certificate_binding_errors(
                 for p in properties
             ):
                 errors.append(f"missing bounded effect proof for {block['name']}.{rule['name']}")
-    errors.extend(strict_formal_blockers(cert))
     return errors

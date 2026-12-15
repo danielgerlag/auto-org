@@ -1593,6 +1593,8 @@ public sealed class AorgParser
                 var subTokens = Tokenize(subSource);
                 var subDir = Path.GetDirectoryName(resolved);
                 sub = new AorgParser(subTokens, subDir, _rootDirectory, _importStack, resolved).ParseOrg();
+                if (sub.Assurance is not null)
+                    throw new FormatException($"Domain '{name}' declares assurance; place assurance and its verify blocks in the root org.");
             }
             finally
             {

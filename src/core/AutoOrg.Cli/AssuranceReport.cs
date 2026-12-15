@@ -22,7 +22,7 @@ internal static class AssuranceReport
             output.WriteLine("  Check the mailbox overflow trace and MaxMailboxes; exploration stopped early.");
     }
 
-    public static void Certificate(TextWriter output, OrgSpec spec, ProofCertificate cert)
+    public static void Certificate(TextWriter output, OrgSpec spec, ProofCertificate cert, bool modelsReported = false)
     {
         if (spec.Assurance is { } policy)
         {
@@ -42,9 +42,12 @@ internal static class AssuranceReport
             $"{coverage.ExploredStates} states, {coverage.TransitionsExplored} transitions, {coverage.DecisionsSkipped} skipped decision(s).");
         if (coverage.PropertiesChecked == 0)
             output.WriteLine("  No bounded properties checked; add a verify block with an invariant, temporal or effect property.");
-        foreach (var handler in coverage.UnreachableHandlers ?? [])
-            output.WriteLine($"  Unexercised: {handler}; check world inputs and bounds.");
-        foreach (var bounds in cert.Bounds ?? []) Bounds(output, bounds, live: false);
+        if (!modelsReported)
+        {
+            foreach (var handler in coverage.UnreachableHandlers ?? [])
+                output.WriteLine($"  Unexercised: {handler}; check world inputs and bounds.");
+            foreach (var bounds in cert.Bounds ?? []) Bounds(output, bounds, live: false);
+        }
         DeclaredAssumptions(output, spec);
         foreach (var engine in engines)
         {
@@ -60,7 +63,7 @@ internal static class AssuranceReport
         }
         if (!engines.Any(e => e.Name == "induction") && !properties.Any(p => p.IsUnbounded))
             output.WriteLine("  No unbounded results recorded. Run `aorg prove` for induction.");
-        foreach (var property in properties)
+        foreach (var property in properties.Where(p => !modelsReported || p.IsUnbounded || p.Kind == "decision"))
             Property(output, property, cert.Exhaustive && engines.Any(e =>
                 e.Name == property.Engine && e.Completed && e.Passed && e.Exhaustive));
         if (cert.Tier == ProofTiers.StrictFormal)

@@ -392,12 +392,59 @@ Use `aorg prove <spec.aorg> --check-smt <dir> --alethe`, **not Carcara 1.1.0 alo
 
 ---
 
+## Assurance policies
+
+Declare **one** named `assurance` block in the root org to make requirements mandatory for `aorg verify`, `aorg build` and bundle admission. The name labels diagnostics; there is no profile switch. Omit the block to keep existing behavior. For example, save this as `jobs.aorg`:
+
+```aorg
+org Jobs {
+  msg Start(id: Id)
+  actor Job keyed_by(id: Id) {
+    state { started: Bool = false }
+    on s: Start from Client { started = true }
+  }
+  verify Lifecycle {
+    bounds { Id: {"J1"} }
+    world_emit Client : Start -> Job
+    temporal Starts: eventually forall j in Job: j.started
+  }
+  assurance Production {
+    require verified liveness
+    require no_vacuity
+    require mutation_score >= 95%
+  }
+}
+```
+
+```bash
+aorg verify jobs.aorg
+aorg keygen -o local
+aorg build jobs.aorg --sign-key local.key.pem
+aorg verify-bundle jobs.orgir.json --trusted-key local.pub.pem
+```
+
+Dropping the assignment breaks `Starts`, so the example kills its one mutant. A score measures **test strength, not mathematical proof**. Use `aorg mutate` to inspect survivors and unsupported sites. A requested score runs all mutation operators across all verify blocks, not a filtered sample. The gate compares exact counts, not the rounded display: `100 * killed >= minimum * total`. Empty, incomplete, invalid, unsupported, skipped or inconclusive runs have no score, even at a 0% threshold. Without a score requirement mutation runs only when explicitly requested. `verify --mutate` cannot bypass assurance with filters or `--allow-survivors`.
+
+Each declaration requires `strict_formal` plus at least one of these clauses (semicolons optional):
+
+| Requirement | Evidence required |
+|---|---|
+| `require unbounded safety` | At least one invariant and a proved, fuzz-validated induction result for **each** invariant. Runs induction automatically. Missing solver, global bounded-only properties and unvalidated results block the build. This does not prove liveness or effects unboundedly. |
+| `require verified liveness` | At least one `temporal` goal. Each must start false and pass exhaustive **finite** BFS under its world inputs, bounds and weak fairness assumptions. |
+| `require protected irreversible_effects` | Every declared `external_irreversible` operation must have a matching effect contract across the verify blocks. Calls in either branch must use the contract's actor, tool and operation; no direct agent grants. Each contract needs a bounded proof with positive triggers. Coverage counts committed triggers per contract, not visits to every source line. |
+| `require no_vacuity` | No vacuous property, even an invariant otherwise discharged by induction. Unexercised handlers are reported separately. |
+| `require mutation_score >= 95%` | Complete full-scope mutation evidence meeting a whole percentage from 0 to 100. |
+
+Use unique verify names and unique property names within each block. Check the per-property scope, bounds, limits reached, triggers and unprotected operations in the report. **Effect contracts currently put the entire spec outside the fuzz-validated induction fragment.** Combining protected effects with unbounded safety therefore fails closed. `approved_by` depends on bounded approval history, not an unconditional SMT proof. `aorg prove` and `aorg mutate` remain individual diagnostics, not policy certificates.
+
+The policy is part of the IR, contract and law hashes. Changing it requires redeployment rather than a law-only hot swap. Even development and unsafe admission settings require trusted evidence when a policy is present. Deploy a sealed bundle, not raw source. Both runtimes evaluate the actual signed certificate, not its unsigned copy. .NET can instead use `--reverify` to regenerate **all** required evidence (including induction and mutation when requested); evidence from different attempts is never combined. Python needs a trusted signature. Keep the host's own strict policy for deployments that must reject unsigned bundles even when the incoming org declares no assurance.
+
 ## Proof-carrying bundles: certificates and trust
 
 `aorg build` seals a **proof certificate** into every `OrgBundle`. Under `ProofPolicy.StrictFormal` a runtime never trusts an unsigned tier claim: it accepts a bundle only when either
 
 1. the attestation's DSSE envelope is signed by a **trusted key** and the signed certificate proves *this exact bundle*, or
-2. the runtime **re-verifies on load**: it re-runs the exhaustive BFS model checker on the spec (milliseconds for typical specs) and gets a certificate with zero strict-formal blockers.
+2. the runtime **re-verifies on load**: it re-runs exhaustive BFS and any additional checks the [assurance policy](#assurance-policies) requires and gets a certificate with zero blockers.
 
 `ProofPolicy.DevBfs` still accepts the unsigned summary (`tier`, `passed`) for local development. If an unsigned certificate is present, it must name the bundle's own `contractSha256`/`lawSha256`.
 

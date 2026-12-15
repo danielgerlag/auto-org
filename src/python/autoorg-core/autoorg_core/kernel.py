@@ -424,7 +424,7 @@ class PythonOrgStepKernel:
         self.tools = {t["name"]: t for t in self.ir["tools"]}
         self.messages = {m["name"]: m for m in self.ir["messages"]}
         self.externs = {f["name"]: f for f in (self.ir.get("externFns") or [])}
-        self.effects = EffectContracts(self)
+        self.effects = EffectContracts(self.ir)
 
     def create_initial_state(self, actor_name: str) -> ActorInstanceState:
         actor = self.actors[actor_name]

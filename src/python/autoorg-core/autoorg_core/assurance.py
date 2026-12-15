@@ -1,0 +1,179 @@
+"""Check an explicit IR assurance declaration against one strict, signed proof certificate."""
+from __future__ import annotations
+
+from typing import Any
+
+_FLAGS = {"unboundedSafety", "verifiedLiveness", "protectedIrreversibleEffects", "noVacuity"}
+_KINDS = {"invariants": "invariant", "temporals": "temporal", "effects": "effect"}
+
+
+def _check_policy(policy: Any) -> None:
+    if not isinstance(policy, dict) or policy.keys() != _FLAGS | {"name", "mutationScore"}:
+        raise ValueError("missing or unknown assurance fields")
+    score = policy["mutationScore"]
+    if (not isinstance(policy["name"], str) or not policy["name"].strip()
+            or any(type(policy[k]) is not bool for k in _FLAGS)
+            or (score is not None and (type(score) is not int or not 0 <= score <= 100))
+            or (score is None and not any(policy[k] for k in _FLAGS))):
+        raise ValueError("invalid assurance declaration; specify a name and at least one requirement")
+
+
+def _check_mutation(run: Any, minimum: int) -> None:
+    counts = ("total", "killed", "survived", "inconclusive", "unsupported")
+    if (not isinstance(run, dict) or run.get("complete") is not True or run.get("fullScope") is not True
+            or any(type(run.get(k)) is not int or not 0 <= run[k] < 2**31 for k in counts)
+            or not run["total"] or run["inconclusive"] or run["unsupported"]
+            or run["killed"] + run["survived"] != run["total"]):
+        raise ValueError("mutation_score requires a complete, full-scope, nonempty run with consistent counts")
+    killed, total = run["killed"], run["total"]
+    # Math.Round(double, 1) scales by ten before rounding midpoint ties to even.
+    if type(run.get("score")) not in (int, float) or run["score"] != round(100.0 * killed / total * 10) / 10:
+        raise ValueError("mutation_score disagrees with the signed counts")
+    if 100 * killed < minimum * total:
+        raise ValueError(f"mutation_score {killed}/{total} below {minimum}% by exact counts")
+
+
+def _records(rows: Any, label: str) -> list[dict]:
+    if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+        raise ValueError(f"malformed {label} records")
+    return rows
+
+
+def _index(rows: Any, label: str, field: str = "name") -> dict[str, dict]:
+    result = {}
+    for row in _records(rows, label):
+        name = row.get(field)
+        if not isinstance(name, str) or not name.strip() or name in result:
+            raise ValueError(f"missing or ambiguous {label} name: {name}")
+        result[name] = row
+    return result
+
+
+def _check_protection(ir: dict, blocks: dict[str, dict], bounds: dict[str, dict], rules: dict) -> None:
+    operations = {(t["name"], op["name"]) for t in _records(ir["tools"], "tool")
+                  if t["effect"] == "ExternalIrreversible" for op in _records(t["opDecls"], "operation")}
+    if not operations:
+        raise ValueError("protected irreversible effects require an external_irreversible operation")
+    missing = operations - rules.keys()
+    if missing:
+        raise ValueError("unprotected irreversible operation(s): " + ", ".join(sorted(".".join(op) for op in missing)))
+    for verify, block in blocks.items():
+        protected = {(e["toolName"], e["opName"]) for e in block.get("effects") or []}
+        expected = {f"{tool}.{op}" for tool, op in operations - protected}
+        uncovered = bounds[verify].get("unprotectedOperations")
+        if not isinstance(uncovered, list) or set(uncovered) != expected:
+            raise ValueError(f"{verify}: missing or inconsistent unprotectedOperations")
+
+
+def _declarations(blocks: dict[str, dict]) -> dict[tuple[str, str], str]:
+    expected = {}
+    for verify, block in blocks.items():
+        if block.keys() - {"name", "bounds", "externalEmits", *_KINDS}:
+            raise ValueError(f"{verify}: unsupported verify declaration")
+        for field, kind in _KINDS.items():
+            declarations = block.get(field, [])
+            if field == "effects" and declarations is None:
+                continue
+            for name in _index(declarations, kind):
+                if (verify, name) in expected:
+                    raise ValueError(f"{verify}.{name}: ambiguous property name")
+                expected[verify, name] = kind
+    return expected
+
+
+def _check_inventory(ir: dict, cert: dict, policy: dict) -> None:
+    blocks = _index(ir["verifications"], "verify")
+    bounds = _index(cert["bounds"], "bounds", "verify")
+    if blocks.keys() != bounds.keys():
+        raise ValueError("missing or unexpected bounds for verify blocks")
+    engines = _index(cert["engines"], "engine")
+    bfs = engines.get("bfs", {})
+    if not all(bfs.get(k) is True for k in ("completed", "passed", "exhaustive")):
+        raise ValueError("missing exhaustive BFS run")
+
+    expected = _declarations(blocks)
+    if policy["unboundedSafety"] and "invariant" not in expected.values():
+        raise ValueError("unbounded safety requires at least one invariant")
+    if policy["verifiedLiveness"] and "temporal" not in expected.values():
+        raise ValueError("verified liveness requires at least one temporal property")
+
+    from .effects import EffectContracts
+
+    contracts = EffectContracts(ir)
+    has_effects = "effect" in expected.values()
+    engine = engines.get("induction", {})
+    bounded, induction = {}, {}
+    for result in _records(cert["properties"], "property"):
+        key = result["verify"], result["name"]
+        if result.get("scope") == "unbounded":
+            if (engine.get("completed") is not True or engine.get("passed") is not True
+                    or result.get("engine") != "induction" or result.get("result") != "proved"
+                    or result.get("inductionStatus") not in ("Proved", "ProvedWithLemmas")):
+                raise ValueError(f"{key}: incomplete induction evidence")
+            if has_effects and result.get("fuzzValidated") is True:
+                raise ValueError(f"{key}: effect contracts exclude this spec from fuzz-validated induction")
+            if result["kind"] == "effect":
+                if (result.get("fuzzValidated") is not False or expected.get(key) != "effect"
+                        or key in contracts.approval_properties):
+                    raise ValueError(f"{key}: unsupported unbounded effect claim; approval history is bounded only")
+            elif result["kind"] not in ("assumption", "guarantee") and not (
+                    result["kind"] == "inductive_invariant" and expected.get(key) == "invariant"):
+                raise ValueError(f"{key}: unsupported unbounded claim")
+        if result["kind"] == "inductive_invariant":
+            if key in induction or result.get("scope") != "unbounded":
+                raise ValueError(f"{key}: ambiguous or malformed induction result")
+            induction[key] = result
+        elif result.get("scope") != "unbounded" and result["kind"] != "decision":
+            if (key in bounded or key not in expected or expected[key] != result["kind"] or result["engine"] != "bfs"
+                    or result.get("scope") not in (None, "bounded")):
+                raise ValueError(f"{key}: unexpected or ambiguous bounded property")
+            bounded[key] = result
+    if not expected or bounded.keys() != expected.keys():
+        raise ValueError("incomplete bounded property inventory")
+
+    coverage = cert["coverage"]
+    counts = {"verifyBlocks": len(blocks), "propertiesChecked": len(expected),
+              "propertiesProved": sum(p["result"] == "proved" for p in bounded.values())}
+    if any(type(coverage[k]) is not int or coverage[k] != n for k, n in counts.items()):
+        raise ValueError("inconsistent verify block or property counts")
+    reported = coverage["vacuousProperties"]
+    if not isinstance(reported, list) or not set(reported) <= {f"{v}.{n}" for v, n in expected}:
+        raise ValueError("inconsistent vacuity evidence")
+    vacuous = set(reported)
+    if policy["noVacuity"] and vacuous:
+        raise ValueError("no_vacuity: vacuous properties " + ", ".join(sorted(vacuous)))
+
+    for (verify, name), kind in expected.items():
+        subject = f"{verify}.{name}"
+        result = bounded[verify, name]
+        if (subject in vacuous) != (result["result"] == "vacuous"):
+            raise ValueError(f"{subject}: inconsistent vacuity evidence")
+        rescued = kind == "invariant" and result["result"] == "vacuous"
+        if result["result"] != "proved" and not rescued:
+            raise ValueError(f"{subject}: bounded property not proved")
+        if kind == "invariant" and (policy["unboundedSafety"] or rescued):
+            proof = induction.get((verify, name), {})
+            if proof.get("fuzzValidated") is not True:
+                raise ValueError(f"{subject}: missing fuzz-validated induction proof")
+        if kind == "temporal" and result.get("holdsInitially") is not False:
+            raise ValueError(f"{subject}: temporal goal must start false in the initial state")
+        if kind == "effect":
+            triggers = bounds[verify].get("effectTriggers")
+            if (result.get("scope") != "bounded" or not isinstance(triggers, dict)
+                    or type(triggers.get(name)) is not int or triggers[name] <= 0):
+                raise ValueError(f"{subject}: missing bounded effect proof or triggers")
+    if policy["protectedIrreversibleEffects"]:
+        _check_protection(ir, blocks, bounds, contracts.rules)
+
+
+def assurance_blockers(ir: dict, cert: dict) -> list[str]:
+    """Fail closed on malformed declarations or incomplete evidence at the JSON boundary."""
+    policy = ir["assurance"]
+    try:
+        _check_policy(policy)
+        _check_inventory(ir, cert, policy)
+        if policy["mutationScore"] is not None:
+            _check_mutation(cert.get("mutation"), policy["mutationScore"])
+    except (KeyError, TypeError, AttributeError, ValueError) as exc:
+        return [f"assurance: {exc}"]
+    return []

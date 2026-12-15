@@ -551,6 +551,8 @@ public sealed record OrgBundle(
                 try
                 {
                     var abstraction = ir.TryGetProperty("verifications", out var v) ? CanonicalJson.Sha256(v) : CanonicalJson.Sha256(default);
+                    if (spec.Assurance is not null && abstraction != ComputeAbstractionSha256(spec))
+                        throw new OrgBundleIntegrityException("Assurance requires a supported verify declaration; the abstraction changed during loading.");
                     ManifestIrDigests.AddOrUpdate(spec, new ManifestDigests(CanonicalJson.Sha256(ir), abstraction, ComputeLegacyCrlfIrSha256(ir)));
                 }
                 catch (FormatException ex)

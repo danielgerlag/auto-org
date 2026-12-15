@@ -66,6 +66,152 @@ public sealed class ProofCertificateTests
         return (key, new ProofTrustOptions { TrustedKeys = [ProofVerificationKey.FromPem(key.ExportSubjectPublicKeyInfoPem())] });
     }
 
+    private static string Assured(string requirements) => ProgressSpec
+        .Replace("temporal Finishes: eventually forall j in Job: !j.started || j.done", "invariant Safe: always forall j in Job: !j.done")
+        .Replace("verify Jobs", $"assurance Production {{ {requirements} }}\n  verify Jobs");
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("require optional safety")]
+    [InlineData("require mutation_score >= 101%")]
+    [InlineData("require mutation_score >= 1.5%")]
+    [InlineData("require mutation_score >= 50")]
+    [InlineData("require no_vacuity; require no_vacuity")]
+    [InlineData("require no_vacuity } assurance Other { require verified liveness")]
+    public void InvalidAssuranceIsNotIgnored(string requirements) =>
+        Assert.Throws<FormatException>(() => AorgParser.Parse(Assured(requirements)));
+
+    [Fact]
+    public void AssuranceBindsPolicyAndRequiresActualTrustedEvidenceEvenInDevelopment()
+    {
+        var src = Assured("require verified liveness; require no_vacuity; require mutation_score >= 95%");
+        var spec = AorgParser.Parse(src);
+        var result = ProofCertifier.Certify(spec);
+        Assert.True(result.Passed, string.Join("; ", result.Failures));
+        var cert = result.Certificate!;
+        Assert.Equal(100d, cert.Mutation!.Score);
+        Assert.NotEqual(cert.IrSha256, OrgBundle.ComputeIrSha256(spec with { Assurance = null }));
+        Assert.NotEqual(cert.LawSha256, OrgBundle.ComputeHashes(spec with { Assurance = null }).LawSha256);
+        var (key, trust) = NewKey();
+        using var signingKey = key;
+        var unsigned = ProofCertifier.Seal(spec, src, cert);
+        var signed = ProofCertifier.Seal(spec, src, cert, key);
+        var missing = cert with { Mutation = null };
+        Assert.Throws<OrgBundleIntegrityException>(() => ProofCertifier.Seal(spec, src, missing, key));
+        var misleading = signed with { Attestation = signed.Attestation! with { Certificate = missing } };
+        OrgBundle.FromManifestJson(misleading.ToManifestJson(), ProofPolicy.DevBfs, trust, out var accepted);
+        Assert.Equal(100d, Assert.IsType<AcceptedProof.Signed>(accepted).Certificate.Mutation!.Score);
+        Assert.Throws<OrgBundleIntegrityException>(() => unsigned.VerifyIntegrity(ProofPolicy.UnsafeUnverified, trust));
+        var wrong = signed with { Attestation = signed.Attestation! with { Envelope = ProofSigning.Sign(missing, key) } };
+        var error = Assert.Throws<OrgBundleIntegrityException>(() => wrong.VerifyIntegrity(ProofPolicy.DevBfs, trust));
+        Assert.Contains("mutation_score", error.Message);
+        var badLocal = trust with { Reverifier = _ => missing };
+        Assert.Throws<OrgBundleIntegrityException>(() => wrong.VerifyIntegrity(ProofPolicy.StrictFormal, badLocal));
+        OrgBundle.FromManifestJson(wrong.ToManifestJson(), ProofPolicy.DevBfs, trust.WithReverification(), out var local);
+        Assert.Equal(100d, Assert.IsType<AcceptedProof.Reverified>(local).Certificate.Mutation!.Score);
+        var changed = AorgParser.Parse(src.Replace("95%", "96%"));
+        Assert.False(OrgBundle.Build(changed, src).CanHotSwapFrom(signed, ProofPolicy.DevBfs, trust.WithReverification(), out _));
+    }
+
+    [Fact]
+    public void AssuranceChecksExactUnroundedCountsAndRejectsIncompleteEvidence()
+    {
+        var src = Assured("require mutation_score >= 95%");
+        var spec = AorgParser.Parse(src);
+        var cert = ProofCertifier.Certify(spec).Certificate!;
+        var m = new MutationEvidence(true, true, 20, 19, 1, 0, 0, 95);
+        Assert.Empty(AssurancePolicy.Blockers(spec, cert with { Mutation = m }));
+        MutationEvidence[] invalid =
+        [
+            m with { Total = 10000, Killed = 9499, Survived = 501 },
+            m with { Complete = false }, m with { FullScope = false }, m with { Score = null },
+            m with { Inconclusive = 1 }, m with { Unsupported = 1 }, m with { Total = 21 },
+            m with { Score = 100 }, m with { Total = 0, Killed = 0, Survived = 0, Score = 0 }
+        ];
+        foreach (var bad in invalid)
+            Assert.Contains(AssurancePolicy.Blockers(spec, cert with { Mutation = bad }), b => b.Contains("mutation_score"));
+        var emptyRun = ProofCertifier.Certify(AorgParser.Parse(src
+            .Replace("started = true", "").Replace("temporal Starts: eventually forall j in Job: j.started", "")));
+        Assert.False(emptyRun.Passed);
+        Assert.Null(emptyRun.Certificate);
+        Assert.Null(emptyRun.RejectedEvidence!.Mutation!.Score);
+    }
+
+    [Fact]
+    public void AssuranceInventoryRejectsOmittedOrDuplicatedGoalsAndDoesNotRunUnrequestedMutations()
+    {
+        var spec = AorgParser.Parse(Assured("require verified liveness"));
+        var cert = ProofCertifier.Certify(spec).Certificate!;
+        Assert.Null(cert.Mutation);
+        var invariant = cert.Properties.Single(p => p.Kind == "invariant");
+        var forged = cert with { Properties = [invariant, invariant] };
+        Assert.Empty(forged.StrictFormalBlockers());
+        Assert.Contains(OrgBundle.Build(spec, "").CertificateBindingErrors(forged), b => b.Contains("Jobs.Starts"));
+        var noProgress = spec with { Verifications = [spec.Verifications.Single() with { Temporals = [] }] };
+        Assert.Contains(ProofCertifier.Certify(noProgress).Failures, f => f.Contains("verified liveness"));
+        var vacuous = AorgParser.Parse(ProgressSpec.Replace("verify Jobs", "assurance P { require no_vacuity } verify Jobs"));
+        Assert.Contains(ProofCertifier.Certify(vacuous).Failures, f => f.Contains("no_vacuity"));
+    }
+
+    [SmtSolverFact]
+    public void UnboundedSafetyAutomaticallyRequiresValidatedInductionForEachInvariant()
+    {
+        var src = Assured("require unbounded safety; require verified liveness");
+        var spec = AorgParser.Parse(src);
+        var result = ProofCertifier.Certify(spec);
+        Assert.True(result.Passed, string.Join("; ", result.Failures));
+        var cert = result.Certificate!;
+        var proof = Assert.Single(cert.Properties, p => p.Kind == "inductive_invariant");
+        Assert.True(proof.IsValidatedUnboundedProof);
+        Assert.DoesNotContain(cert.Properties, p => p.Kind == "temporal" && p.IsUnbounded);
+        var unsigned = ProofCertifier.Seal(spec, src, cert);
+        unsigned.VerifyIntegrity(ProofPolicy.DevBfs, ProofTrustOptions.None.WithReverification());
+        foreach (var bad in new[] { proof with { FuzzValidated = false }, proof with { InductionStatus = "Unknown" },
+                     proof with { Result = "skipped" }, proof with { Name = "Starts" }, proof with { Engine = "bfs" } })
+        {
+            var replaced = cert with { Properties = cert.Properties.Select(p => p == proof ? bad : p).ToArray() };
+            Assert.Contains(unsigned.CertificateBindingErrors(replaced), b => b.Contains("Jobs.Safe"));
+        }
+        var rescued = cert with
+        {
+            Properties = cert.Properties.Select(p => p.Kind == "invariant" ? p with { Result = "vacuous" } : p).ToArray(),
+            Coverage = cert.Coverage with { VacuousProperties = ["Jobs.Safe"], PropertiesProved = 1 }
+        };
+        Assert.Empty(unsigned.CertificateBindingErrors(rescued));
+        var strict = spec with { Assurance = spec.Assurance! with { NoVacuity = true } };
+        Assert.Contains(AssurancePolicy.Blockers(strict, rescued), b => b.Contains("no_vacuity"));
+    }
+
+    [Fact]
+    public async Task AssuranceCliRejectsSurvivorsAndShowsScoreWithoutIssuingBundle()
+    {
+        var tmp = Directory.CreateTempSubdirectory("aorg-assurance-");
+        try
+        {
+            var path = Path.Combine(tmp.FullName, "jobs.aorg");
+            var bundle = Path.ChangeExtension(path, ".orgir.json");
+            await File.WriteAllTextAsync(path, Assured("require mutation_score >= 95%")
+                .Replace("temporal Starts: eventually forall j in Job: j.started", ""));
+            foreach (var cmd in new[] { "verify", "build" })
+            {
+                var (code, output, error) = await RunCliAsync([cmd, path]);
+                Assert.Equal(1, code);
+                Assert.Contains("mutation_score 0%", error);
+                Assert.Contains("Test strength, not proof", output + error);
+                Assert.Contains("Jobs.Safe", output + error);
+            }
+            Assert.Equal(1, (await RunCliAsync(["verify", path, "--mutate", "--allow-survivors"])).Code);
+            Assert.False(File.Exists(bundle));
+            await File.WriteAllTextAsync(path, Assured("require mutation_score >= 95%"));
+            Assert.Equal(0, (await RunCliAsync(["verify", path])).Code);
+            Assert.Equal(0, (await RunCliAsync(["build", path])).Code);
+            var admitted = await RunCliAsync(["verify-bundle", bundle, "--reverify"]);
+            Assert.True(admitted.Code == 0, admitted.Stderr);
+            Assert.Contains("100%", admitted.Stdout);
+        }
+        finally { tmp.Delete(recursive: true); }
+    }
+
     private static OrgBundle SignedBundle(ECDsa key, string src = Spec)
     {
         var spec = AorgParser.Parse(src);

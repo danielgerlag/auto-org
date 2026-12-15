@@ -363,8 +363,13 @@ public static class ProofCertifier
 
     /// <summary>Builds a bundle whose attestation carries <paramref name="certificate"/>, signed when a key is given.</summary>
     public static OrgBundle Seal(OrgSpec spec, string rawSource, ProofCertificate certificate, ECDsa? signingKey = null)
-        => OrgBundle.Build(spec, rawSource, ProofAttestation.FromCertificate(
-            certificate, signingKey is null ? null : ProofSigning.Sign(certificate, signingKey)));
+    {
+        var bundle = OrgBundle.Build(spec, rawSource);
+        if (spec.Assurance is not null && bundle.CertificateBindingErrors(certificate) is { Count: > 0 } errors)
+            throw new OrgBundleIntegrityException($"Cannot seal assurance '{spec.Assurance.Name}': {string.Join("; ", errors)}");
+        return bundle with { Attestation = ProofAttestation.FromCertificate(
+            certificate, signingKey is null ? null : ProofSigning.Sign(certificate, signingKey)) };
+    }
 
     private static string BoundValue(object v) => v switch
     {

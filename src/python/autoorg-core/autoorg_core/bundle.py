@@ -17,6 +17,7 @@ from typing import Any, Iterable
 
 from .proof import (
     TrustedProofKey,
+    canonical_sha256,
     certificate_binding_errors,
     coerce_trusted_keys,
     min_verifier_version_from_env,
@@ -69,6 +70,9 @@ def _build_contract_canonical(ir: dict[str, Any], newline: str = "\n") -> str:
         params = ",".join(f"{p['name']}:{_field_type_name(p)}" for p in (fn.get("params") or []))
         lines.append(f"EXTERN:{fn['name']}({params})->{fn.get('returnType', 'Void')}")
 
+    if ir.get("assurance") is not None:
+        lines.append(f"ASSURANCE:{canonical_sha256(ir['assurance'])}")
+
     return newline.join(lines) + newline
 
 
@@ -103,7 +107,8 @@ def verify_bundle_integrity(
       - `strict_formal` requires `attestation.envelope` signed by one of `trusted_keys` (PEM strings or
         `TrustedProofKey`; default `AORG_PROOF_TRUSTED_KEYS`) whose certificate binds this bundle, meets
         `min_verifier_version` (default `AORG_PROOF_MIN_VERIFIER_VERSION`), and has no strict-formal blockers.
-        Unsigned tier fields are ignored.
+        Unsigned tier fields are ignored. An explicit IR assurance declaration requires this policy
+        regardless of the caller's default and adds its own requirements on the same signed certificate.
     """
     policy = _normalize_policy(proof_policy)
     ir = bundle.get("ir")
@@ -111,9 +116,14 @@ def verify_bundle_integrity(
         raise OrgBundleIntegrityError("OrgBundle is missing a valid 'ir' specification object.")
 
     name = str(ir["name"])
+    if ir.get("assurance") is not None:
+        policy = ProofPolicy.STRICT_FORMAL
     claimed_contract = str(bundle.get("contractSha256") or "").strip().lower()
-    expected_lf = compute_contract_sha256(ir, newline="\n")
-    expected_crlf = compute_contract_sha256(ir, newline="\r\n")
+    try:
+        expected_lf = compute_contract_sha256(ir, newline="\n")
+        expected_crlf = compute_contract_sha256(ir, newline="\r\n")
+    except (KeyError, ValueError, TypeError, AttributeError) as exc:
+        raise OrgBundleIntegrityError(f"Malformed IR contract for '{name}': {exc}") from exc
     if claimed_contract not in (expected_lf, expected_crlf):
         raise OrgBundleIntegrityError(
             f"OrgBundle contract_sha256 mismatch for '{name}': expected {expected_lf}, got '{claimed_contract}'."

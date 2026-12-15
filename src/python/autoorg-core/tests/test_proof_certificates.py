@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import base64
 import copy
+import hashlib
 import json
 from pathlib import Path
 
@@ -19,6 +20,8 @@ from autoorg_core.proof import (
     canonical_json,
     canonical_sha256,
     certificate_binding_errors,
+    compute_abstraction_sha256,
+    compute_ir_sha256,
     generate_key_pair,
     load_public_key_pem,
     open_envelope,
@@ -31,6 +34,7 @@ SIGNED = FIXTURES / "cert-desk.signed.orgir.json"
 PUBKEY = FIXTURES / "cert-desk.pub.pem"
 # Byte-for-byte what `aorg build` wrote before proof certificates (shared with ProofCertificateTests).
 PRE_CERTIFICATE = Path(__file__).resolve().parents[4] / "tests/fixtures/bundles/pre-certificate-desk.orgir.json"
+SUPPORT_DESK = Path(__file__).resolve().parents[4] / "examples/SimpleSupportDesk/langgraph/desk.orgir.json"
 
 
 def _signed_bundle() -> dict:
@@ -45,6 +49,270 @@ def _signed_cert(bundle: dict) -> dict:
     cert, err = open_envelope(bundle["attestation"]["envelope"], [load_public_key_pem(_trusted()[0])])
     assert cert is not None, err
     return cert
+
+
+def _assured(bundle: dict | None = None, **requirements) -> tuple[dict, dict]:
+    bundle = bundle or _signed_bundle()
+    bundle["ir"]["assurance"] = {
+        "name": "Production", "unboundedSafety": False, "verifiedLiveness": False,
+        "protectedIrreversibleEffects": False, "noVacuity": True, "mutationScore": None,
+        **requirements,
+    }
+    return bundle, copy.deepcopy(bundle["attestation"]["certificate"])
+
+
+def _sign(bundle: dict, cert: dict) -> list[str]:
+    priv, pub = generate_key_pair()
+    ir = bundle["ir"]
+    bundle["contractSha256"] = compute_contract_sha256(ir)
+    cert.update(contractSha256=bundle["contractSha256"], irSha256=compute_ir_sha256(ir),
+                abstractionSha256=compute_abstraction_sha256(ir))
+    bundle["attestation"]["envelope"] = sign_certificate(cert, priv)
+    return [pub]
+
+
+@pytest.mark.parametrize("policy", list(ProofPolicy))
+def test_assurance_always_requires_opened_envelope(policy):
+    bundle, cert = _assured(mutationScore=80)
+    cert["mutation"] = dict(complete=True, fullScope=True, total=5, killed=4, survived=1,
+                            inconclusive=0, unsupported=0, score=80)
+    keys = _sign(bundle, cert)
+    att = bundle["attestation"]
+    att.update(passed=False, tier="dev_bfs", certificate={})
+    verify_bundle_integrity(bundle, policy, trusted_keys=keys)
+    with pytest.raises(OrgBundleIntegrityError, match="no trusted proof keys"):
+        verify_bundle_integrity(bundle, policy, trusted_keys=[])
+    with pytest.raises(OrgBundleIntegrityError, match="older than minimum"):
+        verify_bundle_integrity(bundle, policy, trusted_keys=keys, min_verifier_version="99.0.0")
+    att.update(passed=True, tier="strict_formal", certificate=copy.deepcopy(cert))
+    del cert["mutation"]
+    keys = _sign(bundle, cert)
+    with pytest.raises(OrgBundleIntegrityError, match="mutation"):
+        verify_bundle_integrity(bundle, policy, trusted_keys=keys)
+    del att["envelope"]
+    with pytest.raises(OrgBundleIntegrityError, match="signature"):
+        verify_bundle_integrity(bundle, policy, trusted_keys=keys)
+
+
+def test_assurance_contract_hash_and_hot_swap():
+    bundle, cert = _assured()
+    ir = bundle["ir"]
+    keys = _sign(bundle, cert)
+    canonical = ("ORG:CertDesk\nMSG:Pay(id:Id,amount:Int)\n"
+                 f"ASSURANCE:{canonical_sha256(ir['assurance'])}\n")
+    assert bundle["contractSha256"] == hashlib.sha256(canonical.encode()).hexdigest()
+    assert can_hot_swap(bundle, bundle, trusted_keys=keys)[0]
+    assert not can_hot_swap(bundle, _signed_bundle())[0]
+    ir["assurance"]["name"] = "Other"
+    with pytest.raises(OrgBundleIntegrityError, match="contract_sha256 mismatch"):
+        verify_bundle_integrity(bundle, trusted_keys=keys)
+
+
+def test_null_assurance_does_not_change_legacy_contract_or_policy():
+    bundle = _signed_bundle()
+    bundle["ir"]["assurance"] = None
+    verify_bundle_integrity(bundle, ProofPolicy.DEV_BFS, trusted_keys=[])
+
+
+@pytest.mark.parametrize("change", [
+    lambda a: a.update(unknown=True), lambda a: a.update(name=" "), lambda a: a.pop("mutationScore"),
+    lambda a: a.update(noVacuity=1), lambda a: a.update(mutationScore=True), lambda a: a.update(mutationScore=-1),
+    lambda a: a.update(mutationScore=101), lambda a: a.update(noVacuity=False), lambda a: a.clear(),
+])
+def test_malformed_or_empty_assurance_rejected(change):
+    bundle, cert = _assured()
+    change(bundle["ir"]["assurance"])
+    with pytest.raises(OrgBundleIntegrityError, match="assurance"):
+        verify_bundle_integrity(bundle, trusted_keys=_sign(bundle, cert))
+
+
+@pytest.mark.parametrize("change", [
+    lambda b, c: b["verifications"].append(copy.deepcopy(b["verifications"][0])),
+    lambda b, c: b["verifications"][0].update(temporals=[{"name": "NonNeg"}]),
+    lambda b, c: b["verifications"][0].update(monitors=[{"name": "Unsupported"}]),
+    lambda b, c: b["verifications"][0]["invariants"].append({"name": "Missing"}),
+    lambda b, c: c["engines"][0].update(exhaustive=False),
+    lambda b, c: c["engines"][0].update(completed=False, required=False),
+    lambda b, c: c["bounds"].clear(), lambda b, c: c["bounds"].append(c["bounds"][0]),
+    lambda b, c: c["coverage"].update(verifyBlocks=2), lambda b, c: c["coverage"].update(propertiesProved=True),
+    lambda b, c: c["coverage"].update(propertiesChecked=2), lambda b, c: c["coverage"].update(vacuousProperties=None),
+    lambda b, c: c["properties"].append(c["properties"][-1]),
+    lambda b, c: c["properties"][-1].update(engine="other"), lambda b, c: c["properties"][-1].update(scope="other"),
+    lambda b, c: c["properties"][-1].update(kind="temporal", holdsInitially=False),
+    lambda b, c: c["properties"].append(dict(c["properties"][-1], kind="monitor")),
+    lambda b, c: c["properties"].append(_unbounded("skipped", None)),
+    lambda b, c: c["properties"][-1].update(verify="Other"), lambda b, c: c["properties"][-1].update(name="Other"),
+])
+def test_assurance_reconciles_bfs_inventory_with_ir(change):
+    bundle, cert = _assured()
+    change(bundle["ir"], cert)
+    with pytest.raises(OrgBundleIntegrityError, match="signed certificate"):
+        verify_bundle_integrity(bundle, trusted_keys=_sign(bundle, cert))
+
+
+def test_assurance_liveness_needs_a_goal_that_starts_false():
+    bundle, cert = _assured(verifiedLiveness=True)
+    with pytest.raises(OrgBundleIntegrityError, match="temporal"):
+        verify_bundle_integrity(bundle, trusted_keys=_sign(bundle, cert))
+    block = bundle["ir"]["verifications"][0]
+    block["temporals"] = block.pop("invariants")
+    goal = cert["properties"][-1]
+    goal.update(kind="temporal", holdsInitially=False)
+    verify_bundle_integrity(bundle, trusted_keys=_sign(bundle, cert))
+    for invalid in (True, None, 0):
+        goal.update(holdsInitially=invalid)
+        with pytest.raises(OrgBundleIntegrityError, match="initial"):
+            verify_bundle_integrity(bundle, trusted_keys=_sign(bundle, cert))
+
+
+def test_assurance_induction_must_cover_every_invariant_and_can_only_rescue_allowed_vacuity():
+    bundle, cert = _assured(unboundedSafety=True)
+    cert["engines"].append(dict(name="induction", completed=True, passed=True, decisionsSkipped=0))
+    proof = dict(_unbounded("proved", True), inductionStatus="ProvedWithLemmas")
+    cert["properties"].append(proof)
+    verify_bundle_integrity(bundle, trusted_keys=_sign(bundle, cert))
+    for change in (dict(fuzzValidated=False), dict(engine="bfs"), dict(inductionStatus=None), dict(result="skipped"),
+                   dict(scope="bounded"), dict(name="Other"), dict(verify="Other")):
+        cert["properties"][-1] = dict(proof, **change)
+        with pytest.raises(OrgBundleIntegrityError):
+            verify_bundle_integrity(bundle, trusted_keys=_sign(bundle, cert))
+    cert["properties"][-1] = proof
+    cert["properties"].append(proof)
+    with pytest.raises(OrgBundleIntegrityError):
+        verify_bundle_integrity(bundle, trusted_keys=_sign(bundle, cert))
+    cert["properties"].pop()
+    cert["coverage"].update(vacuousProperties=["PayProof.NonNeg"])
+    bundle["ir"]["assurance"]["noVacuity"] = False
+    with pytest.raises(OrgBundleIntegrityError, match="inconsistent vacuity"):
+        verify_bundle_integrity(bundle, trusted_keys=_sign(bundle, cert))
+    bundle["ir"]["assurance"]["noVacuity"] = True
+    cert["coverage"].update(vacuousProperties=["PayProof.NonNeg"], propertiesProved=0)
+    cert["properties"][-2]["result"] = "vacuous"
+    with pytest.raises(OrgBundleIntegrityError, match="vacu"):
+        verify_bundle_integrity(bundle, trusted_keys=_sign(bundle, cert))
+    bundle["ir"]["assurance"]["noVacuity"] = False
+    verify_bundle_integrity(bundle, trusted_keys=_sign(bundle, cert))
+    cert["engines"].pop()
+    with pytest.raises(OrgBundleIntegrityError, match="induction"):
+        verify_bundle_integrity(bundle, trusted_keys=_sign(bundle, cert))
+
+
+def test_assurance_induction_requires_nonempty_complete_invariant_inventory():
+    bundle, cert = _assured(unboundedSafety=True)
+    block = bundle["ir"]["verifications"][0]
+    block["temporals"] = block.pop("invariants")
+    cert["properties"][-1].update(kind="temporal", holdsInitially=False)
+    with pytest.raises(OrgBundleIntegrityError, match="at least one invariant"):
+        verify_bundle_integrity(bundle, trusted_keys=_sign(bundle, cert))
+    block["invariants"] = [{"name": "First"}, {"name": "Second"}]
+    cert["coverage"].update(propertiesChecked=3, propertiesProved=3)
+    cert["engines"].append(dict(name="induction", completed=True, passed=True, decisionsSkipped=0))
+    for name in ("First", "Second"):
+        cert["properties"].append(dict(name=name, verify="PayProof", kind="invariant", result="proved", engine="bfs"))
+    cert["properties"].append(dict(_unbounded("proved", True), name="First", inductionStatus="Proved"))
+    with pytest.raises(OrgBundleIntegrityError, match="Second"):
+        verify_bundle_integrity(bundle, trusted_keys=_sign(bundle, cert))
+
+
+def _protected() -> tuple[dict, dict]:
+    return _assured(json.loads(SUPPORT_DESK.read_text(encoding="utf-8")), protectedIrreversibleEffects=True)
+
+
+def test_assurance_protects_operations_across_blocks_and_checks_local_uncovered_lists():
+    bundle, cert = _protected()
+    ir = bundle["ir"]
+    verify_bundle_integrity(bundle, trusted_keys=_sign(bundle, cert))
+    ir["tools"][0]["opDecls"].append(dict(ir["tools"][0]["opDecls"][0], name="other"))
+    cert["bounds"][0]["unprotectedOperations"] = ["PaymentApi.other"]
+    with pytest.raises(OrgBundleIntegrityError, match="unprotected irreversible operation"):
+        verify_bundle_integrity(bundle, trusted_keys=_sign(bundle, cert))
+    other = dict(ir["verifications"][0]["effects"][-1], opName="other")
+    ir["verifications"].append(dict(name="Other", effects=[other]))
+    cert["bounds"].append(dict(verify="Other", effectTriggers={other["name"]: 1},
+                               unprotectedOperations=["PaymentApi.issue_refund"]))
+    cert["properties"].append(dict(cert["properties"][-1], verify="Other"))
+    cert["coverage"].update(verifyBlocks=2, propertiesChecked=5, propertiesProved=5)
+    verify_bundle_integrity(bundle, trusted_keys=_sign(bundle, cert))
+    for bad in (None, [], ["PaymentApi.other"]):
+        cert["bounds"][-1]["unprotectedOperations"] = bad
+        with pytest.raises(OrgBundleIntegrityError, match="unprotectedOperations"):
+            verify_bundle_integrity(bundle, trusted_keys=_sign(bundle, cert))
+
+
+def test_assurance_rejects_unprotected_nested_writer_and_agent_grants():
+    bundle, cert = _protected()
+    ir = bundle["ir"]
+    call = {"$type": "let_call", "toolName": "PaymentApi", "opName": "issue_refund"}
+    branch = {"$type": "if", "thenBranch": [], "elseBranch": [call]}
+    ir["actors"].append({"name": "Other", "handlers": [{"body": [
+        {"$type": "if", "thenBranch": [branch], "elseBranch": []}]}]})
+    with pytest.raises(OrgBundleIntegrityError, match="sole writer"):
+        verify_bundle_integrity(bundle, trusted_keys=_sign(bundle, cert))
+    ir["actors"].pop()
+    for ops in (None, [], ["issue_refund"]):
+        ir["agents"][0]["tools"] = [{"toolName": "PaymentApi", "allowedOps": ops}]
+        with pytest.raises(OrgBundleIntegrityError, match="agent"):
+            verify_bundle_integrity(bundle, trusted_keys=_sign(bundle, cert))
+
+
+def test_assurance_requires_irreversible_operations_and_positive_effect_triggers():
+    bundle, cert = _assured(protectedIrreversibleEffects=True)
+    with pytest.raises(OrgBundleIntegrityError, match="external_irreversible"):
+        verify_bundle_integrity(bundle, trusted_keys=_sign(bundle, cert))
+    bundle, cert = _protected()
+    effect = cert["properties"][-1]
+    for triggers in (0, None, True):
+        cert["bounds"][0]["effectTriggers"][effect["name"]] = triggers
+        with pytest.raises(OrgBundleIntegrityError, match="effect"):
+            verify_bundle_integrity(bundle, trusted_keys=_sign(bundle, cert))
+    cert["bounds"][0]["effectTriggers"][effect["name"]] = 1
+    effect["scope"] = None
+    with pytest.raises(OrgBundleIntegrityError, match="effect"):
+        verify_bundle_integrity(bundle, trusted_keys=_sign(bundle, cert))
+
+
+def test_assurance_does_not_accept_fuzz_claim_for_specs_with_effects():
+    bundle, cert = _protected()
+    bundle["ir"]["assurance"]["unboundedSafety"] = True
+    invariant = next(p for p in cert["properties"] if p["kind"] == "invariant")
+    cert["engines"].append(dict(name="induction", completed=True, passed=True, decisionsSkipped=0))
+    cert["properties"].append(dict(_unbounded("proved", True), verify=invariant["verify"], name=invariant["name"],
+                                   inductionStatus="Proved"))
+    with pytest.raises(OrgBundleIntegrityError, match="fuzz-validated induction"):
+        verify_bundle_integrity(bundle, trusted_keys=_sign(bundle, cert))
+
+
+@pytest.mark.parametrize("validated", [False, True])
+def test_assurance_rejects_unbounded_approval_history_even_alongside_bfs(validated):
+    bundle, cert = _protected()
+    approval = next(p for p in cert["properties"] if p["name"] == "RefundRequiresApproval")
+    cert["engines"].append(dict(name="induction", completed=True, passed=True, decisionsSkipped=0))
+    cert["properties"].append(dict(approval, engine="induction", scope="unbounded",
+                                   inductionStatus="Proved", fuzzValidated=validated))
+    with pytest.raises(OrgBundleIntegrityError, match="bounded only|fuzz-validated"):
+        verify_bundle_integrity(bundle, trusted_keys=_sign(bundle, cert))
+
+
+@pytest.mark.parametrize("change", [
+    dict(complete=False), dict(fullScope=False), dict(total=0, killed=0, survived=0, score=None),
+    dict(killed=True), dict(survived=-1), dict(inconclusive=1, survived=2), dict(unsupported=1, survived=2),
+    dict(total=6), dict(score=81.3), dict(score=None), dict(killed=8099, total=10000, survived=1901, score=81.0),
+])
+def test_assurance_requires_full_consistent_mutation_run_and_exact_threshold(change):
+    bundle, cert = _assured(mutationScore=81)
+    cert["mutation"] = dict(complete=True, fullScope=True, total=16, killed=13, survived=3,
+                            inconclusive=0, unsupported=0, score=81.2)
+    cert["mutation"].update(change)
+    with pytest.raises(OrgBundleIntegrityError, match="mutation"):
+        verify_bundle_integrity(bundle, trusted_keys=_sign(bundle, cert))
+
+
+@pytest.mark.parametrize("killed,total,score", [(13, 16, 81.2), (23, 2000, 1.2), (0, 1, 0)])
+def test_mutation_score_rounds_midpoint_to_even(killed, total, score):
+    bundle, cert = _assured(mutationScore=int(score), noVacuity=False)
+    cert["mutation"] = dict(complete=True, fullScope=True, total=total, killed=killed, survived=total - killed,
+                            inconclusive=0, unsupported=0, score=score)
+    verify_bundle_integrity(bundle, trusted_keys=_sign(bundle, cert))
 
 
 def test_canonical_json_matches_dotnet_golden_vector() -> None:
@@ -132,7 +400,7 @@ def test_signed_certificate_records_bounds_and_engine() -> None:
 
 
 def test_strict_effect_coverage_requires_each_named_bounded_bfs_result():
-    bundle = json.loads((Path(__file__).resolve().parents[4] / "examples/SimpleSupportDesk/langgraph/desk.orgir.json").read_text())
+    bundle = json.loads(SUPPORT_DESK.read_text(encoding="utf-8"))
     cert = bundle["attestation"]["certificate"]
     def errors():
         return certificate_binding_errors(cert, org_name=bundle["orgName"], ir=bundle["ir"],

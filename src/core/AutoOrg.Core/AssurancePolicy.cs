@@ -23,8 +23,26 @@ public static class AssurancePolicy
         var induction = cert.Properties.Where(p => p.Kind == "inductive_invariant").ToLookup(p => (p.Verify, p.Name));
         bool validatedFragmentPossible = !blocks.Any(v => v.EffectList.Count > 0);
         bool ranInduction = cert.Engines.Any(e => e is { Name: "induction", Completed: true, Passed: true });
-        foreach (var p in cert.Properties.Where(p => p.IsUnbounded && p.Result != ProofPropertyResults.Proved))
-            errors.Add($"{p.Verify}.{p.Name}: {p.Kind} {p.Result}; resolve the incomplete obligation before certification");
+        if (cert.Engines.Select(e => e.Name).Distinct().Count() != cert.Engines.Count)
+            errors.Add("duplicate verification engine results");
+        foreach (var p in cert.Properties.Where(p => p.IsUnbounded))
+        {
+            var subject = $"{p.Verify}.{p.Name}";
+            if (!ranInduction || p.Engine != "induction" || p.Result != ProofPropertyResults.Proved ||
+                p.InductionStatus is not ("Proved" or "ProvedWithLemmas"))
+                errors.Add($"{subject}: {p.Kind} {p.Result}; resolve the incomplete induction obligation before certification");
+            if (p.FuzzValidated == true && !validatedFragmentPossible)
+                errors.Add($"{subject}: effect contracts exclude this spec from fuzz-validated induction");
+            bool supported = p.Kind switch
+            {
+                "inductive_invariant" => results[(p.Verify, "invariant", p.Name)].Any() && induction[(p.Verify, p.Name)].Count() == 1,
+                "effect" => p.FuzzValidated == false && blocks.Any(v => v.Name == p.Verify &&
+                    v.EffectList.Any(e => e.Name == p.Name && !EffectContracts.RequiresApproval(e.Predicate))),
+                "assumption" or "guarantee" => true,
+                _ => false
+            };
+            if (!supported) errors.Add($"{subject}: unsupported unbounded {p.Kind} claim; approval history is bounded only");
+        }
         if (!cert.Engines.Any(e => e is { Name: "bfs", Completed: true, Passed: true, Exhaustive: true }))
             errors.Add("missing exhaustive BFS run; rerun verification");
         if (blocks.Select(v => v.Name).Distinct().Count() != blocks.Count)
@@ -83,7 +101,9 @@ public static class AssurancePolicy
         }
         if (coverage.VerifyBlocks != blocks.Count || cert.Bounds.Count != blocks.Count || expected == 0 ||
             coverage.PropertiesChecked != expected || bounded.Count != expected ||
-            coverage.PropertiesProved != bounded.Count(p => p.Result == ProofPropertyResults.Proved))
+            coverage.PropertiesProved != bounded.Count(p => p.Result == ProofPropertyResults.Proved) ||
+            !coverage.VacuousProperties.ToHashSet().SetEquals(bounded.Where(p => p.Result == ProofPropertyResults.Vacuous)
+                .Select(p => $"{p.Verify}.{p.Name}")))
             errors.Add("incomplete or inconsistent property coverage; check all verify blocks and rebuild");
         if (policy.ProtectedIrreversibleEffects) CheckOperations(spec, errors);
         if (policy.MutationScore is int minimum)

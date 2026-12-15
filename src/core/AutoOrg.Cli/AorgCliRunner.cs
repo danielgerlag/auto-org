@@ -550,7 +550,7 @@ public static class AorgCliRunner
         if (assured is not null)
         {
             if ((assured.Certificate ?? assured.RejectedEvidence) is { } evidence)
-                AssuranceReport.Certificate(stdout, spec, evidence);
+                AssuranceReport.Certificate(stdout, spec, evidence, modelsReported: true);
             if (assured.FailedInduction is { } report)
                 ProveCommand.PrintReport(spec, report, ProveCommand.ParseOptions(args, GetOption, stderr), stdout, stderr, t, et);
             foreach (var failure in assured.Failures) stderr.WriteLine(et.Fail(failure));
@@ -718,7 +718,8 @@ public static class AorgCliRunner
         }
 
         var (ir, abstraction) = bundle.GetProofDigests();
-        stdout.WriteLine($"{t.BoldGreen("ACCEPTED")} {bundle.Spec.Name} v{bundle.Spec.Version} under ProofPolicy.{policy}");
+        var effective = bundle.Spec.Assurance is null ? policy : ProofPolicy.StrictFormal;
+        stdout.WriteLine($"{t.BoldGreen("ACCEPTED")} {bundle.Spec.Name} v{bundle.Spec.Version} under ProofPolicy.{effective}");
         stdout.WriteLine($"  {t.Dim("contract_sha256   :")} {bundle.ContractSha256}");
         stdout.WriteLine($"  {t.Dim("law_sha256        :")} {bundle.LawSha256}");
         stdout.WriteLine($"  {t.Dim("ir_sha256         :")} {ir}");
