@@ -177,6 +177,13 @@ public static class RandomRuntimeWalker
             var key = target is not null
                 ? OrgStepKernel.ResolveEntityKey(target, payload)
                 : string.Join(",", msg.Fields.Where(f => f.TypeName == "Id").Select(f => payload[f.Name]?.ToString() ?? ""));
+            // The runtime boundary rejects a payload its declared types can't hold (e.g. an Int beyond int32): no input.
+            try { payload = OrgValueTypes.CoercePayload(payload, msg); }
+            catch (OrgValueTypeException ex)
+            {
+                _trace.Add($"ingress rejects {ext.MsgType}({FormatPayload(payload)}): {ex.Message}");
+                return;
+            }
             var fp = $"{ei}|{string.Join(";", payload.Select(kv => $"{kv.Key}={Format(kv.Value)}"))}";
             if (_firedPerKey.GetValueOrDefault((ei, key)) >= m.MaxWorldPerKey || !_firedPayloads.Add(fp)) return;
             _firedPerKey[(ei, key)] = _firedPerKey.GetValueOrDefault((ei, key)) + 1;
@@ -207,13 +214,16 @@ public static class RandomRuntimeWalker
                 var listed = (m.UserBound(f.Name) ?? []).Concat(m.UserBound(f.TypeName) ?? []).ToList();
                 if (listed.Count > 0) return listed[rng.Next(listed.Count)];
             }
+            // Sometimes an integer beyond int32, which the runtime boundary must reject.
+            if (f.TypeName == "Int" && rng.NextDouble() < 0.03) return rng.NextDouble() < 0.5 ? 3_000_000_000L : (long)int.MinValue - 1;
             return RandomValue(f.TypeName, f.Name);
         }
 
         private RandomWalkViolation? Deliver(OrgEnvelope env)
         {
             var actor = m.Actors[env.Target];
-            // Like the runtime's dispatch: restore declared field types, rejecting a payload they can't hold.
+            // Like the runtime's dispatch: restore declared field types. World inputs were checked at ingress, so a
+            // rejection here is an internal emit the declared types can't hold.
             try { env = OrgValueTypes.CoerceEnvelope(env, m.Msgs); }
             catch (OrgValueTypeException ex)
             {

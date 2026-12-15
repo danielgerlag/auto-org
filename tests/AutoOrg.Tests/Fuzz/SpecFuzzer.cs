@@ -42,6 +42,12 @@ public enum FuzzFeature : long
     IrreversibleCost = 1L << 30,
     ReentrantSet = 1L << 31,
     LargeFloat = 1L << 32,
+
+    // Value-representation block (<see cref="SpecFuzzer.TypeProbe"/>).
+    SubMilliGap = 1L << 33,
+    PlaceholderLiteral = 1L << 34,
+    IntIntoFloat = 1L << 35,
+    WideInt = 1L << 36,
 }
 
 public sealed record FuzzSpec(int Seed, string Source, FuzzFeature Features);
@@ -110,6 +116,8 @@ public static class SpecFuzzer
         // Its own stream, so neither the base generator's draws nor other extensions change when it does.
         var parity = ParityBlock.Generate(new Random(unchecked(seed * 53 + 101)));
         ctx.Features |= parity?.Features ?? FuzzFeature.None;
+        var typeProbe = TypeProbe.Generate(new Random(unchecked(seed * 97 + 13)));
+        ctx.Features |= typeProbe?.Feature ?? FuzzFeature.None;
         foreach (var a in actors)
         {
             a.HasG = ctx.Chance(0.5);
@@ -145,6 +153,7 @@ public static class SpecFuzzer
             sb.AppendLine($"  role {ctx.Role} {{ sla: 1h on_timeout -> default_reject }}");
         if (probe is not null) sb.Append(probe.Decls);
         if (parity is not null) sb.Append(parity.Declarations);
+        if (typeProbe is not null) sb.Append(typeProbe.Declarations);
 
         // World input feeds the first actor; a second world_emit sometimes feeds the agent or the first actor again.
         var worldEmits = new List<string>();
@@ -191,6 +200,7 @@ public static class SpecFuzzer
         foreach (var a in actors)
             sb.Append(a.Body);
         if (parity is not null) sb.Append(parity.Actors);
+        if (typeProbe is not null) sb.Append(typeProbe.Actors);
 
         sb.AppendLine("  verify V {");
         // A domain probe adds a world input with several payload fields; keep its specs to one key so BFS stays small.
@@ -207,10 +217,12 @@ public static class SpecFuzzer
         if (probe is { Bounds.Length: > 0 }) bounds.Add(probe.Bounds);
         if (probe is not null) worldEmits.Add("world_emit EnvD : MD -> A0");
         // `AutoDomains: {false}` applies to the whole verify block, so it would switch the domain probe off.
+        if (typeProbe is { Bounds.Length: > 0 }) bounds.Add(typeProbe.Bounds);
         if (parity is not null) bounds.AddRange(parity.Bounds.Where(b => probe is null || !b.StartsWith("AutoDomains:", StringComparison.Ordinal)));
         sb.AppendLine($"    bounds {{ {string.Join(" ", bounds)} }}");
         foreach (var w in worldEmits) sb.AppendLine($"    {w}");
         if (parity is not null) sb.Append(parity.VerifyLines);
+        if (typeProbe is not null) sb.Append(typeProbe.VerifyLines);
 
         int invariants = rng.Next(1, 3);
         for (int i = 0; i < invariants; i++)
@@ -363,6 +375,58 @@ public static class SpecFuzzer
         }
     }
 
+    /// <summary>
+    /// Values whose representation is easy to get wrong: Float regions narrower than a micro-unit (TLA+ must refuse
+    /// them rather than round), string literals equal to the domains' placeholder names, an Int emitted into a Float
+    /// field (delivered as a double), and an Int bound beyond int32 (rejected at the runtime boundary). Actor T keyed by
+    /// `tk` sets `hit` (checked by `TNoHit`); most conditions are reachable, the rest add an unsatisfiable conjunct.
+    /// </summary>
+    public sealed record TypeProbe(string Declarations, string Actors, string Bounds, string VerifyLines, FuzzFeature Feature)
+    {
+        /// <summary>Features whose values TLA+ cannot represent exactly, so TLC may refuse the spec.</summary>
+        public const FuzzFeature TlaUnrepresentable = FuzzFeature.SubMilliGap | FuzzFeature.IntIntoFloat | FuzzFeature.WideInt;
+
+        public static TypeProbe? Generate(Random r)
+        {
+            if (r.NextDouble() >= 0.3) return null;
+            string Pick(params string[] xs) => xs[r.Next(xs.Length)];
+            bool reachable = r.NextDouble() < 0.75;
+            string If(string cond, string unsat) => $"if {(reachable ? cond : $"{cond} && {unsat}")} {{ hit = true }}";
+            switch (r.Next(10))
+            {
+                case 0 or 1 or 2:
+                {
+                    var bounds = Pick("0.0|0.0000001", "0.0000000001|0.0000000002", "1.0|1.0000001", "0.25|0.2500004").Split('|');
+                    return Build(FuzzFeature.SubMilliGap, "tx: Float", If($"m.tx > {bounds[0]} && m.tx < {bounds[1]}", $"m.tx <= {bounds[0]}"));
+                }
+                case 3 or 4 or 5:
+                    return r.NextDouble() < 0.5
+                        ? Build(FuzzFeature.PlaceholderLiteral, "ts: Str", If(Pick("m.ts != \"ts_val\"", "m.ts != \"ts_val\" && m.ts != \"ts_val_2\""), "m.ts != m.ts"))
+                        : Build(FuzzFeature.PlaceholderLiteral, "ts: Str, tu: Str", If("m.ts != m.tu && m.ts != \"str_a\" && m.ts != \"str_b\"", "m.ts != m.ts"));
+                case 6 or 7 or 8:
+                {
+                    // An Int literal emitted into a Float field arrives as a double, so k + k never overflows int32.
+                    long k = long.Parse(Pick("3", "1500", "2000000000"), System.Globalization.CultureInfo.InvariantCulture);
+                    var threshold = reachable ? $"{k}.5" : $"{2 * k}.5";
+                    var receiver = $"  actor TFlt keyed_by(tk: Id) {{\n    state {{ hitf: Bool = false }}\n    on f: TF from T {{ if f.fx + f.fx > {threshold} {{ hitf = true }} }}\n  }}\n";
+                    return Build(FuzzFeature.IntIntoFloat, "tn: Int", $"if m.tn > 0 {{ emit TF(m.tk, {k}) -> TFlt }}",
+                        extraMsg: "  msg TF(tk: Id, fx: Float)\n", extraActor: receiver,
+                        extraVerify: "    invariant TNoHitF: always forall t in TFlt: !t.hitf\n");
+                }
+                default:
+                    // A bound beyond int32: the runtime rejects such an input, so the checker reports PAYLOAD_TYPE.
+                    return Build(FuzzFeature.WideInt, "tw: Int", If("m.tw != 0", "m.tw != m.tw"), bounds: $"tw: {{{Pick("3000000000", "-2147483649")}}}");
+            }
+        }
+
+        private static TypeProbe Build(FuzzFeature feature, string fields, string body, string bounds = "", string extraMsg = "", string extraActor = "", string extraVerify = "")
+        {
+            var decl = $"  msg TQ(tk: Id, {fields})\n{extraMsg}";
+            var actors = $"  actor T keyed_by(tk: Id) {{\n    state {{ hit: Bool = false }}\n    on m: TQ from WT {{\n      {body}\n    }}\n  }}\n{extraActor}";
+            var verify = $"    world_emit WT : TQ -> T\n    invariant TNoHit: always forall t in T: !t.hit\n{extraVerify}";
+            return new TypeProbe(decl, actors, bounds, verify, feature);
+        }
+    }
     private static void AddInbound(Actor a, string msg, string sender)
     {
         if (!a.Inbound.TryGetValue(msg, out var senders))

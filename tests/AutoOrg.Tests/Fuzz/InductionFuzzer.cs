@@ -455,6 +455,13 @@ internal sealed class FuzzExecutor
                 {
                     var h = _actor.Handlers[r.Next(_actor.Handlers.Count)];
                     env = new OrgEnvelope($"e{envSeq++}", "c1", h.AllowedSources[0], _actor.Name, h.MsgType, Payload(r, h, key));
+                    // Like runtime dispatch: restore declared types; a payload they can't hold never reaches the kernel.
+                    try { env = OrgValueTypes.CoerceEnvelope(env, _msgs); }
+                    catch (OrgValueTypeException ex)
+                    {
+                        trace.Add($"ingress rejects {env.MsgType}{Fmt(env.Payload)}: {ex.Message}");
+                        continue;
+                    }
                     sent.Add(env);
                 }
                 var handler = _actor.Handlers.First(h => h.MsgType == env.MsgType && h.AllowedSources.Contains(env.Sender));
@@ -521,7 +528,8 @@ internal sealed class FuzzExecutor
     {
         switch (type)
         {
-            case "Int": return r.NextDouble() < 0.8 ? Pick(r, IntPool) : r.Next(-300, 300);
+            // Sometimes an integer beyond int32: the runtime boundary must reject it (OrgValueTypes.CoercePayload).
+            case "Int": return r.NextDouble() < 0.08 ? Pick(r, LongPool) : r.NextDouble() < 0.8 ? Pick(r, IntPool) : r.Next(-300, 300);
             case "Float" or "Double" or "Decimal":
                 // The runtime decodes payloads by declared type (OrgValueTypes.CoerceEnvelope before dispatch), so these
                 // fields always reach the kernel as doubles, whole-number values included.

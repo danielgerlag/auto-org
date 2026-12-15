@@ -132,7 +132,9 @@ public static class EngineDifferentialHarness
                 tlc = Tlc(fuzz.Source, workDir);
                 var reference = unreduced ?? bfs;
                 bool depth = unreduced is not null;
-                if (!SameVerdict(reference, tlc, depth)
+                if (tlc.Kind == "TlcError" && (fuzz.Features & SpecFuzzer.TypeProbe.TlaUnrepresentable) != 0 && IsRepresentationRefusal(tlc.Property))
+                    notes.Add($"TLA+ cannot represent this spec's values exactly (BFS {reference}): {tlc.Property}");
+                else if (!SameVerdict(reference, tlc, depth)
                     && ExplainOrderDifference(fuzz.Source, reference, tlc, src => Bfs(src, unreducedLeg: depth), src => Tlc(src, workDir), depth) is null)
                 {
                     problems.Add($"BFS{(depth ? " (unreduced)" : "")} vs TLC: {reference} vs {tlc}");
@@ -183,6 +185,11 @@ public static class EngineDifferentialHarness
         return new(fuzz.Seed, problems.Count == 0 ? FuzzOutcome.Agree : FuzzOutcome.Disagree, fuzz.Features,
             string.Join("\n", problems.Concat(notes)), bfs, unreduced, tlc, replay, bfsReport.ExploredStates, walk);
     }
+
+    /// <summary>TLC's refusal of values it can't hold exactly (sub-milli Floats, integers beyond its 32-bit range).</summary>
+    private static bool IsRepresentationRefusal(string? error) =>
+        error is not null && (error.Contains("exactly", StringComparison.Ordinal) || error.Contains("32-bit", StringComparison.Ordinal)
+            || error.Contains("overflow", StringComparison.OrdinalIgnoreCase));
 
     public static bool SameVerdict(EngineVerdict a, EngineVerdict b, bool compareDepth) =>
         a.Passed == b.Passed

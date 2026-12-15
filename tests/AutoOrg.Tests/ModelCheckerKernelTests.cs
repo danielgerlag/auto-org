@@ -415,4 +415,27 @@ public sealed class ModelCheckerKernelTests
         var rep = VerifySource(src);
         Assert.True(rep.Passed, $"{rep.FailureKind}: {rep.ViolatedProperty}");
     }
+
+    [Fact]
+    public void AnIntBoundBeyondInt32_FailsAsARejectedPayload_InsteadOfBeingClamped()
+    {
+        // The bound used to be clamped to 2147483646 silently; the runtime rejects 3000000000 for an Int field.
+        const string src = """
+            org WideBound version "0.1.0" {
+              msg In(id: Id, n: Int)
+              actor A keyed_by(id: Id) {
+                state { last: Int = 0 }
+                on m: In from W { last = m.n }
+              }
+              verify V {
+                bounds { Id: {"K1"} n: {3000000000} MaxWorldInputsPerKey: {1} }
+                world_emit W : In -> A
+                invariant Any: always forall a in A: a.last == a.last
+              }
+            }
+            """;
+        var rep = VerifySource(src);
+        Assert.Equal("ContractViolation", rep.FailureKind);
+        Assert.StartsWith("PAYLOAD_TYPE:", rep.ViolatedProperty);
+    }
 }

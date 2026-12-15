@@ -301,9 +301,17 @@ public sealed class ValueDomains
                 }
                 reps.Add(p[^1] + 1);
             }
+            var wide = new List<object>();
             foreach (var u in user)
-                if (ExprEvaluator.IsNumeric(u)) reps.Add(ClampToInt(ExprEvaluator.ToDouble(u)));
+            {
+                if (!ExprEvaluator.IsNumeric(u)) continue;
+                var d = ExprEvaluator.ToDouble(u);
+                if (d is >= int.MinValue and <= int.MaxValue) reps.Add((long)d);
+                // A listed value beyond int32 is kept as is: the runtime rejects such a payload, which the checker reports.
+                else if (!wide.Contains(u)) wide.Add(u);
+            }
             vals.AddRange(reps.Where(r => r is >= int.MinValue and <= int.MaxValue).Select(r => (object)(int)r));
+            vals.AddRange(wide);
         }
         else
         {
