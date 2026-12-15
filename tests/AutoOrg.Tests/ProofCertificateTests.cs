@@ -3,6 +3,7 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using AutoOrg.Cli;
 using AutoOrg.Core;
+using AutoOrg.Tests.Fuzz;
 using AutoOrg.Verify;
 using AutoOrg.Verify.Induction;
 using Xunit;
@@ -275,7 +276,7 @@ public sealed class ProofCertificateTests
     [InlineData("  msg Set(id: Id, v: Int)", "  enum Color { Red, Blue }\n  msg Set(id: Id, v: Int)")]
     [InlineData("  msg Set(id: Id, v: Int)", "  msg Set(id: Id, v: Int, tags: List<Str>)")]
     [InlineData("state { n: Int = 0 }", "state { n: Int = 0  seen: Set<Int> = {} }")]
-    [InlineData("      n = s.v\n", "      n = s.v\n      escalate Boss reason \"r\"\n")]
+    [InlineData("  msg Set(id: Id, v: Int)", "  msg Set(id: Id, v: Int, roles: Set<Role>)")]
     [InlineData("on s: Set from Client {\n      require s.v >= 0 && s.v <= 100\n      n = s.v\n    }", "on s: Set from Client {\n      require s.v >= 0 && s.v <= 100\n      n = s.v\n    }\n    on s2: Set from Client {\n      n = 0\n    }")]
     public void FuzzFragment_IsAnAllowListOfWhatTheFuzzerGenerates(string find, string replace)
     {
@@ -283,6 +284,42 @@ public sealed class ProofCertificateTests
         var src = InductiveSpec.Replace("\r\n", "\n").Replace("  msg Set(id: Id, v: Int)", "  msg Set(id: Id, v: Int)\n  role Boss { sla: 1h on_timeout -> default_reject }");
         Assert.Contains(find, src);
         Assert.NotEmpty(InductionFuzzFragment.OutsideReasons(AorgParser.Parse(src.Replace(find, replace))));
+    }
+
+    [SmtSolverFact]
+    public void SupportDesk_ProvedApprovalGate_IsExercisedAndRecordedAsFuzzValidated()
+    {
+        var root = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", ".."));
+        var spec = AorgParser.ParseFile(Path.Combine(root, "examples", "SimpleSupportDesk", "desk.aorg"));
+        var result = ProofCertifier.Certify(spec, "induction");
+        Assert.True(result.Passed, string.Join("\n", result.Failures));
+        var certificate = result.Certificate!;
+        var run = Assert.Single(certificate.Engines, e => e.Name == "induction");
+        Assert.True(run.FuzzValidatedFragment, run.Detail);
+        Assert.Contains(certificate.Properties, p => p is
+        {
+            Verify: "SupportGuarantees", Name: "HighRefundRequiresManager", Engine: "induction",
+            IsValidatedUnboundedProof: true
+        });
+
+        var claims = InductionFuzzer.Claims(spec, InductiveInvariantProver.Prove(spec));
+        Assert.Contains(claims, c => c.Kind == "invariant");
+        var executor = new FuzzExecutor(spec, claims);
+        bool exercised = false;
+        for (int seed = 1; seed <= 100; seed++)
+        {
+            Assert.Null(executor.Run(seed, 14, c =>
+            {
+                if (c.NewState.Fields["refund_usd"] is int and > 100)
+                {
+                    Assert.True(Assert.IsType<bool>(c.NewState.Fields["paid"]));
+                    Assert.Contains("Manager", Assert.IsType<HashSet<string>>(c.NewState.Fields["approvals"]));
+                    Assert.Contains(c.Outbox, e => e is AppendMemoryOutbox { MemoryName: "AuditLog" });
+                    exercised = true;
+                }
+            }));
+        }
+        Assert.True(exercised);
     }
 
     [SmtSolverFact]

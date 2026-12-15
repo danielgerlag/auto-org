@@ -64,6 +64,7 @@ internal sealed record FSpec(
         {
             var keyPart = actor.Keyed ? " keyed_by(id: Id)" : "";
             sb.AppendLine($"  {(actor.Reentrant ? "reentrant " : "")}actor {actor.Name}{keyPart} {{");
+            sb.AppendLine("    memory_groups: [Stores]");
             sb.AppendLine($"    state {{ {actor.StateBlock} }}");
             foreach (var h in actor.Handlers)
             {
@@ -139,6 +140,17 @@ internal sealed class FuzzGenerator(int seed)
     // Numeric-looking strings parse where a number is expected; the others make numeric evaluation fail.
     private static readonly string[] StrLits = ["\"A\"", "\"B\"", "\"\"", "\"k1\"", "\"Boss\"", "\"2.5\"", "\"-0\"", "\"1e400\""];
     private static readonly string[] Cmp = ["<", "<=", ">", ">=", "==", "!="];
+    private static readonly string[] Sizes = ["size", "len", "count"];
+    private static readonly string[] Emptiness = ["is_empty", "non_empty", "not_empty"];
+    private const string RoleDecls = """
+          msg ApprovalGranted(id: Id, role: Str, payload_hash: Hash)
+          role Boss { sla: 4h on_timeout -> default_reject }
+          role Lead { sla: 1h on_timeout -> default_reject }
+          memory LogEntries : log { classification: Internal }
+          memory Notes : kv { classification: Internal }
+          memory_group Stores { LogEntries: append Notes: curate }
+
+        """;
 
     private sealed class Scope
     {
@@ -167,7 +179,8 @@ internal sealed class FuzzGenerator(int seed)
     {
         if (d <= 0 || P(0.35))
         {
-            if (s.Sets.Count > 0 && P(0.10)) return $"size({Pick(s.Sets)})";
+            if (s.Sets.Count > 0 && P(0.10)) return $"{Pick(Sizes)}({Pick(s.Sets)})";
+            if (s.Strs.Count > 0 && P(0.10)) return $"{Pick(Sizes)}({Str(s)})";
             return s.Ints.Count > 0 && P(0.6) ? Pick(s.Ints) : Pick(IntLits);
         }
         string a() => Int(s, d - 1);
@@ -216,10 +229,11 @@ internal sealed class FuzzGenerator(int seed)
                 case 5 when s.Sets.Count > 0:
                 {
                     var st = Pick(s.Sets);
-                    return P(0.45) ? $"is_empty({st})"
+                    return P(0.45) ? $"{Pick(Emptiness)}({st})"
                         : P(0.5) ? $"({st} subset_of {{{Str(s)}, {Str(s)}}})"
                         : $"({{{Str(s)}}} subset_of {st})";
                 }
+                case 6 when s.Strs.Count > 0: return $"{Pick(Emptiness)}({Str(s)})";
                 case 6: return P(0.5) ? "true" : "false";
                 default: return $"({Int(s, 1)} {Pick(Cmp)} {Pick(IntLits)})";
             }
@@ -236,21 +250,51 @@ internal sealed class FuzzGenerator(int seed)
         };
     }
 
+    // Keep a provable family alongside arbitrary programs: every commit exercises set updates, string
+    // length and an outbox branch, even when random guards elsewhere would block or roll back the turn.
+    public FSpec RoleTurns(string size, string empty)
+    {
+        const string state = "roles: Set<Role> = {} tags: Set<Str> = {} s: Str = \"\" width: Int = 0 nr: Int = 0 nt: Int = 0 " +
+                             "seen: Bool = false blank: Bool = true";
+        FStmt[] escalate = [new FSimple("escalate Lead reason \"blank\""), new FSimple("blank = true")];
+        FStmt[] curate = [new FSimple("curate Notes(s)"), new FSimple("blank = false")];
+        var ifEmpty = empty == "is_empty";
+        var handler = new FHandler("message", "g", "ApprovalGranted", "Boss | Lead", P(0.5),
+        [
+            new FSimple("roles += g.role"),
+            new FSimple("append LogEntries(g.role)"),
+            new FSimple("s = g.payload_hash"),
+            new FIf($"{empty}(s)", ifEmpty ? escalate : curate, ifEmpty ? curate : escalate),
+            new FSimple("tags += s"),
+            new FSimple($"width = {size}(s)"),
+            new FSimple($"nr = {size}(roles)"),
+            new FSimple($"nt = {size}(tags)"),
+            new FSimple("seen = true")
+        ]);
+        return new FSpec(seed, RoleDecls, [new FActor("A", true, false, state, [handler])], [], [],
+        [
+            new FInvariant("V", "Members", "A", "a",
+                $"a.seen implies ((Boss in a.roles || Lead in a.roles) && a.s in a.tags && {(ifEmpty ? "!" : "")}{empty}(a.roles))"),
+            new FInvariant("V", "Sizes", "A", "a", "a.width >= 0 && a.nr == size(a.roles) && a.nt == size(a.tags) && a.blank == is_empty(a.s)")
+        ]);
+    }
+
     public FSpec Generate()
     {
+        if (P(0.1)) return RoleTurns(Pick(Sizes), Pick(Emptiness));
         var decls = new StringBuilder();
         decls.AppendLine("  msg M0(id: Id, a: Int, b: Int, f: Float, s: Str, flag: Bool, dv: Double, dc: Decimal)");
         decls.AppendLine("  msg M1(id: Id, a: Int, s: Str, n: Int64)");
         decls.AppendLine("  msg Bridge(id: Id, v: Int, ok: Bool, s: Str)");
         decls.AppendLine("  msg Back(id: Id, v: Int, ok: Bool)");
-        decls.AppendLine("  msg ApprovalGranted(id: Id, role: Str, payload_hash: Hash)");
+        decls.Append(RoleDecls);
         decls.AppendLine("  msg Out(v: Int, ok: Bool)");
-        decls.AppendLine("  role Boss { sla: 4h on_timeout -> default_reject }");
         decls.AppendLine("  tool T0 { effect: read_only op get(x: Int) -> Int }");
         decls.AppendLine("  tool T1 { effect: external_irreversible op fire(x: Int) -> Str }");
         decls.AppendLine($"  extern fn E0(x: Int) -> Int ensures {Pick(new[] { "result >= x", "result >= 0", "result > x || result == 0", "result <= x + 10", "result != x", "result == x" })}");
         decls.AppendLine("  extern fn E1(x: Int) -> Int ensures result >= 0 && result <= 100");
         decls.AppendLine("  judge J0(t: Str) { questions { risk: noul(\"r\") kind: choice { A: \"a\", B: \"b\" } grade: score [\"lo\", \"mid\", \"hi\"] } }");
+        decls.AppendLine("  decision Route(j: Judgment) -> Str by table(first) { when j.risk >= tunable(0.5, 0.0..1.0) => \"A\" when true => \"B\" }");
 
         var pq = new Scope { Ints = ["p", "q"] };
         var d0 = new StringBuilder($"  decision D0(p: Int, q: Int) -> Int by table({(P(0.8) ? "first" : "unique")}) {{");
@@ -328,7 +372,8 @@ internal sealed class FuzzGenerator(int seed)
             var zDefault = P(0.20) ? Pick(new[] { "0", "1" }) : "0.0";
             var wDefault = P(0.15) ? "0" : "0.0";
             var state = $"x: Int = {xDefault} y: Int = {Pick(ints)} z: Float = {zDefault} w: Double = {wDefault} b: Bool = {(P(0.5) ? "true" : "false")} " +
-                        $"s: Str = {(P(0.5) ? "\"\"" : "\"A\"")} tags: Set<Str> = {(P(0.7) ? "{}" : "{\"A\"}")}";
+                        $"s: Str = {(P(0.5) ? "\"\"" : "\"A\"")} tags: Set<Str> = {(P(0.7) ? "{}" : "{\"A\"}")} " +
+                        $"roles: Set<Role> = {(P(0.75) ? "{}" : "{Lead}")}";
 
             var handlers = new List<FHandler>();
             var usedRoutes = new HashSet<(string Msg, string Src)>();
@@ -339,7 +384,7 @@ internal sealed class FuzzGenerator(int seed)
                 Floats = ["z", "w"],
                 Bools = ["b"],
                 Strs = keyed ? ["s", "id"] : ["s"],
-                Sets = ["tags"]
+                Sets = ["tags", "roles"]
             };
 
             // For actor B in a 2-actor spec, always include a handler for Bridge from A (or A | Ext / A | Ag / *).
@@ -368,7 +413,7 @@ internal sealed class FuzzGenerator(int seed)
                 string param, msg, from;
                 if (kind == 2)
                 {
-                    param = "g"; msg = "ApprovalGranted"; from = "Boss";
+                    param = "g"; msg = "ApprovalGranted"; from = P(0.5) ? "Boss" : "Boss | Lead";
                     scope.Strs.AddRange(["g.role", "g.payload_hash", "g.id"]);
                 }
                 else if (kind == 3 && agentName is not null && name == "A")
@@ -395,6 +440,7 @@ internal sealed class FuzzGenerator(int seed)
                 if (handlers.Any(h => h.Kind == "message" && h.Msg == msg && SourcesOverlap(h.From, from))) continue;
                 usedRoutes.Add((msg, from));
                 var body = Body(scope, 0, ctx);
+                if (msg == "ApprovalGranted" && P(0.7)) body.Insert(0, new FSimple("roles += g.role"));
                 // Ensure timers/reminders are actually scheduled in at least one message handler so the runtime fires them.
                 if (i == 0 && hasTimer && P(0.75))
                     body.Add(new FSimple(P(0.5) ? "schedule_timer T0 after 1m" : "schedule_timer T0 after 1m every 5m"));
@@ -423,12 +469,12 @@ internal sealed class FuzzGenerator(int seed)
                 Floats = [$"{qv}.z", $"{qv}.w"],
                 Bools = [$"{qv}.b"],
                 Strs = [$"{qv}.s"],
-                Sets = [$"{qv}.tags"]
+                Sets = [$"{qv}.tags", $"{qv}.roles"]
             };
             int ni = _r.Next(2, numActors == 1 ? 6 : 4);
             for (int i = 0; i < ni; i++)
             {
-                var e = _r.Next(9) switch
+                var e = _r.Next(11) switch
                 {
                     0 => $"{qv}.x >= {Pick(IntLits)}",
                     1 => $"{qv}.x <= {qv}.y",
@@ -438,6 +484,8 @@ internal sealed class FuzzGenerator(int seed)
                     5 => $"{qv}.z >= {Pick(FloatLits)}",
                     6 => $"size({qv}.tags) <= {_r.Next(0, 3)}",
                     7 => $"{qv}.w {Pick(Cmp)} {Pick(FloatLits)}",
+                    8 => $"(Boss in {qv}.roles) implies {qv}.b",
+                    9 => $"{Pick(Sizes)}({qv}.s) {Pick(Cmp)} {Pick(Sizes)}({qv}.roles)",
                     _ => Bool(st, 2)
                 };
                 var vName = twoVerifies && P(0.4) ? "V1" : "V";
@@ -545,11 +593,15 @@ internal sealed class FuzzGenerator(int seed)
         int n = _r.Next(1, depth == 0 ? 7 : 3);
         for (int i = 0; i < n; i++)
         {
-            int k = _r.Next(100);
+            int k = _r.Next(110);
             bool top = depth == 0;
             // Int64 payloads are ints in the int range and longs (computed in doubles) beyond it.
             if (s.Long is not null && P(0.03)) { list.Add(new FSimple($"require {s.Long} {Pick(Cmp)} {Pick(IntLits)}")); continue; }
-            if (k < 13) list.Add(new FSimple($"require {Bool(s, 2)}"));
+            if (k >= 107) list.Add(new FSimple($"append LogEntries({(P(0.8) ? Str(s) : Int(s, 2))})"));
+            else if (k >= 104) list.Add(new FSimple($"curate Notes({(P(0.8) ? Str(s) : Int(s, 2))})"));
+            else if (k >= 102) list.Add(new FSimple("escalate Lead reason \"review\""));
+            else if (k >= 100) list.Add(new FSimple(P(0.7) ? "roles += Boss" : "roles = {Lead}"));
+            else if (k < 13) list.Add(new FSimple($"require {Bool(s, 2)}"));
             else if (k < 20) list.Add(new FSimple($"x = {Int(s, 2)}"));
             else if (k < 27) list.Add(new FSimple($"y = {Int(s, 2)}"));
             else if (k < 29) list.Add(new FSimple($"z = {Float(s, 2)}"));
@@ -576,6 +628,12 @@ internal sealed class FuzzGenerator(int seed)
                 list.Add(new FSimple($"let {v} = judge J0({Str(s)})"));
                 s.Floats.AddRange([$"{v}.risk", $"{v}.kind.confidence", $"{v}.grade.score", $"{v}.grade.confidence"]);
                 s.Strs.AddRange([$"{v}.kind.value", $"{v}.status"]);
+                if (P(0.5))
+                {
+                    var route = Local("route");
+                    list.Add(new FSimple($"let {route} = decide Route({v})"));
+                    s.Strs.Add(route);
+                }
             }
             else if (k < 79 && top) { var v = Local("e"); list.Add(new FSimple($"let {v} = extern {(P(0.6) ? "E0" : "E1")}({Int(s, 1)})")); s.Ints.Add(v); }
             else if (k < 81 && top) { var v = Local("t"); list.Add(new FSimple($"let {v} = call T0.get({Int(s, 1)})")); s.Ints.Add(v); }
@@ -703,7 +761,7 @@ internal sealed class FuzzExecutor
     private sealed record Suspended(string ActorName, string Key, OrgStepKernel.TurnSession Session, NeedPreCommitEffect Need, string Label);
 
     /// <summary>Runs one random execution; returns the first claim it breaks, if any.</summary>
-    public FuzzBreak? Run(int seed, int steps)
+    public FuzzBreak? Run(int seed, int steps, Action<Committed>? onCommit = null)
     {
         var r = new Random(seed);
         var trace = new List<string>();
@@ -777,6 +835,7 @@ internal sealed class FuzzExecutor
                         continue;
                     case Committed c:
                         states[(actor.Name, key)] = c.NewState;
+                        onCommit?.Invoke(c);
                         var emitDescs = c.Outbox.OfType<EmitMessageOutbox>().Select(e => $"{e.MsgType}{Fmt(e.Payload)}->{e.Target}").ToList();
                         trace.Add($"  {label}: COMMITTED {actor.Name}[{key}]={Fmt(c.NewState.Fields)}{(emitDescs.Count > 0 ? " emits " + string.Join("; ", emitDescs) : "")}");
                         foreach (var e in c.UnstashedToReplay) pending.Enqueue(e);
@@ -1151,7 +1210,7 @@ internal static class InductionFuzzer
         for (int i = 0; i < runs; i++)
         {
             executions++;
-            var b = new FuzzExecutor(spec, claims).Run(HashCode.Combine(seed, i), steps);
+            var b = new FuzzExecutor(spec, claims).Run(unchecked(seed * 1_000_003 + i), steps);
             if (b is not null) return b;
         }
         return null;
