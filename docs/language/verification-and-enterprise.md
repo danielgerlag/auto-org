@@ -11,7 +11,7 @@ This page documents the formal verification, closed-loop optimization, cost gove
 
 ## Verification (`verify`)
 
-Declares a bounded model-checking scenario explored exhaustively by `OrgModelChecker`. `TlaEmitter` can also compile scenarios without recurring response or precedence to TLA+ for TLC. See [Formal verification](/verification) for how it is checked.
+Declares a bounded model-checking scenario explored exhaustively by `OrgModelChecker`. `TlaEmitter` can also compile scenarios without effect contracts, recurring response or precedence to TLA+ for TLC. See [Formal verification](/verification) for how it is checked.
 
 ```aorg
 verify EnterpriseSafety {
@@ -37,6 +37,8 @@ verify EnterpriseSafety {
 - **`invariant <Name>: always <expr>`**: Global safety invariant without an actor quantifier, typically over `correlation_cost` or `correlation_tokens`.
 - **`conservation <Name>: <sum> == <sum>`**: Unbounded equality over actor state and pending internal messages. Each side adds one or more `sum(Actor.field)` or `in_transit(Message.field)` terms with `+`. Fields must be declared `Int`, and at least one actor term is required. Use `aorg prove` or `--backend induction`; see [cross-actor conservation](/verification#cross-actor-conservation) for the fragment and delivery assumptions.
 - **`temporal <Name>: eventually forall <var> in <Actor>: <expr>`**: On every fair execution, there must be some state where the expression holds for all instances at once. The initial state counts. `eventually <expr>` checks a global goal without an actor quantifier.
+- **`effect <Name>: always on <Tool>.<op>(<parameters>) from <Actor>: <predicate>`**: Every matching irreversible outbox record must satisfy the predicate. Use the operation's exact parameter names in order, `state.<field>` for the final draft and `approved_by(<Role>, <parameters>)` for a grant covering the complete instruction.
+- **`effect <Name>: at_most_once on <Tool>.<op>(<parameters>) from <Actor> by <parameter>`**: The named argument must equal the writer's instance key. Reject a second commitment for the same operation and key. See [committed effect contracts](/verification#committed-effect-contracts) for restrictions, evidence and restart behavior.
 - **`temporal <Name>: forall <var> in <Actor>: whenever <P> eventually <Q> [within <N> steps]`**: Every state satisfying `P` requires `Q` for that instance, now or later. No simultaneous win across keys is required.
 - **`... whenever <P> eventually <Q> decreases <var>.<IntField> under fair_delivery <Message>`**: Also request a [ranked response proof](/verification#ranked-responses) under reliable, weakly fair delivery of self-messages for each key. Cannot be combined with `within`.
 - **`temporal <Name>: <Message> must_be_preceded_by <Earlier> matching <field>, ...`**: Every emission of `Message` requires one strictly earlier emission of `Earlier` with the same values for all listed fields.
@@ -74,8 +76,9 @@ Precedence observes `world_emit`, agent emits, role approval grants, and committ
 | Global `always` or `eventually` | `correlation_cost`, `correlation_tokens`, `agent_steps` |
 | Domain `assume` or `guarantee` | The quantified variable exposes the declared message fields. An undeclared message is `AORG023`. |
 | Extern `ensures` | The function's parameters and `result` |
+| Effect `always on` | Evaluated operation arguments, `state.<field>`, and `approved_by(Role, arg1, ...)` |
 
-All four accept declared role names, enum values and the built-ins `is_empty`, `non_empty`, `not_empty`, `size`, `len`, `count`, `abs` (one argument), `min` and `max` (two). Quote literal strings. Binding checks names and arity, not operand types or reachability.
+All accept declared role names, enum values and the built-ins `is_empty`, `non_empty`, `not_empty`, `size`, `len`, `count`, `abs` (one argument), `min` and `max` (two). Quote literal strings. Binding checks names and arity, not operand types or reachability.
 
 #### Fairness
 
@@ -112,7 +115,7 @@ Values you list for a message field are **added** to the derived domain; they ca
 | `MaxRepeatTicks` | `2` | Repeating timer/reminder firings. |
 | `MaxStates` | `200000` | State budget; exhausting it fails with `StateLimitExceeded`. |
 | `AutoDomains` | `true` | `{false}` uses only listed bounds for bounded fields. The result then only holds for those values; `aorg verify` says so and the proof certificate records `autoDomains: false`. |
-| `FailOnVacuity` | `false` | `{true}` fails verification when an invariant or temporal property is vacuous (same as `--fail-on-vacuity`). |
+| `FailOnVacuity` | `false` | `{true}` fails verification when an invariant, temporal or effect property is vacuous (same as `--fail-on-vacuity`). |
 
 Count bounds (`MaxWorldInputsPerKey`, `MaxAgentEmitsPerActivation`, `MaxAgentSteps`, ...) are scope limits. When one actually cuts off exploration, `aorg verify` prints a `Bound:` warning so it's never silent.
 

@@ -6,6 +6,7 @@ from pathlib import Path
 import pytest
 
 from autoorg import AutoOrgLangGraphEngine, compute_contract_sha256
+from autoorg_core.kernel import OrgContractViolationError
 
 
 def _make_minimal_bundle() -> dict:
@@ -86,6 +87,11 @@ def test_actor_store_persists_state_and_recovers_outbox(tmp_path: Path, backend:
     bindings_path = tmp_path / "aorg.dev.toml"
     bindings_path.write_text(f'[actors]\nbackend = "{backend}"\npath = "{rel_path}"\n', encoding="utf-8")
     bundle = _make_minimal_bundle()
+    bundle["ir"]["actors"][0]["handlers"][0]["body"].pop(0)  # No application guard against a second payment.
+    bundle["ir"]["verifications"] = [{"name": "Payments", "effects": [{
+        "name": "PayOnce", "toolName": "PayoutApi", "opName": "pay", "actorName": "OrderActor",
+        "arguments": ["order_id", "amount_usd"], "keyArgument": "order_id",
+    }]}]
 
     calls_1: list[tuple[str, int]] = []
     should_crash = {"flag": True}
@@ -128,6 +134,11 @@ def test_actor_store_persists_state_and_recovers_outbox(tmp_path: Path, backend:
     eng2.submit_external("O-1", "Client", "OrderActor", "PayOrder", {"order_id": "O-1", "amount_usd": 85}, envelope_id="env-py-1")
     assert len(calls_2) == 1
     assert any(fl["event_kind"] == "DUPLICATE_IGNORED" for fl in eng2.flight_log)
+
+    with pytest.raises(OrgContractViolationError, match="EFFECT_VIOLATION.*PayOnce"):
+        eng2.submit_external("O-1", "Client", "OrderActor", "PayOrder", {"order_id": "O-1", "amount_usd": 90}, envelope_id="new")
+    assert eng2.get_actor_state("OrderActor", "O-1")["amount"] == 85
+    assert len(calls_2) == 1
 
 
 def test_unknown_thread_backend_and_registered_stores(tmp_path: Path) -> None:

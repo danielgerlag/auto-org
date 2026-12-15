@@ -75,6 +75,7 @@ public sealed class BruteForceDomains : ITlaValueDomains
         }
         foreach (var e in spec.ExternFunctions) Scan(e.Ensures);
         foreach (var p in verify.Invariants.Concat(verify.Temporals)) Scan(p.Predicate);
+        foreach (var effect in verify.EffectList) Scan(effect.Predicate);
     }
 
     /// <summary>

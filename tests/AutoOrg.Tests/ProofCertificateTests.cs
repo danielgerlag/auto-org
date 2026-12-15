@@ -580,6 +580,9 @@ public sealed class ProofCertificateTests
     [InlineData("  msg Set(id: Id, v: Int)", "  enum Color { Red, Blue }\n  msg Set(id: Id, v: Int)")]
     [InlineData("  msg Set(id: Id, v: Int)", "  msg Set(id: Id, v: Int, tags: List<Str>)")]
     [InlineData("state { n: Int = 0 }", "state { n: Int = 0  seen: Set<Int> = {} }")]
+    [InlineData("n = s.v", "if s.v > 0 { require non_empty(effect_hash(\"Box.update\", id, s.v)) } n = s.v")]
+    [InlineData("state { n: Int = 0 }", "state { n: Int = 0 digest: Str = effect_hash(\"initial\") }")]
+    [InlineData("actor Box", "decision Digest(k: Id) -> Str by table(first) { when true => effect_hash(\"op\", k) } actor Box")]
     [InlineData("  msg Set(id: Id, v: Int)", "  msg Set(id: Id, v: Int, roles: Set<Role>)")]
     [InlineData("on s: Set from Client {\n      require s.v >= 0 && s.v <= 100\n      n = s.v\n    }", "on s: Set from Client {\n      require s.v >= 0 && s.v <= 100\n      n = s.v\n    }\n    on s2: Set from Client {\n      n = 0\n    }")]
     public void FuzzFragment_IsAnAllowListOfWhatTheFuzzerGenerates(string find, string replace)
@@ -591,20 +594,39 @@ public sealed class ProofCertificateTests
     }
 
     [SmtSolverFact]
-    public void SupportDesk_ProvedApprovalGate_IsExercisedAndRecordedAsFuzzValidated()
+    public void HashInOrdinaryHandlerCannotRescueVacuousBoundedEvidence()
+    {
+        var spec = AorgParser.Parse(InductiveSpec
+            .Replace("n: Int = 0", "n: Int = 0 digest: Str = \"\"")
+            .Replace("n = s.v", "digest = effect_hash(\"Box.update\", id, s.v) n = s.v")
+            .Replace("b.n >= 0 && b.n <= 100", "b.n > 100 implies b.n > 0"));
+        var result = ProofCertifier.Certify(spec, "induction");
+        Assert.True(result.Passed, string.Join("\n", result.Failures));
+        var cert = result.Certificate!;
+        Assert.Contains("Caps.InRange", cert.Coverage.VacuousProperties);
+        Assert.Contains(cert.Properties, p => p is { IsUnbounded: true, Result: "proved", FuzzValidated: false });
+        Assert.Equal(ProofTiers.DevBfs, cert.Tier);
+    }
+
+    [SmtSolverFact]
+    public void SupportDesk_StateInvariantIsExercisedButEffectHashIsNotFuzzValidated()
     {
         var root = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", ".."));
-        var spec = AorgParser.ParseFile(Path.Combine(root, "examples", "SimpleSupportDesk", "desk.aorg"));
+        var desk = AorgParser.ParseFile(Path.Combine(root, "examples", "SimpleSupportDesk", "desk.aorg"));
+        Assert.Contains("irreversible effect contracts", InductionFuzzFragment.OutsideReasons(desk));
+        // Even without the effect claims, the approval request still uses the ungenerated builtin.
+        var spec = desk with { Verifications = [desk.Verifications.Single() with { Effects = null }] };
+        Assert.Equal(["effect_hash"], InductionFuzzFragment.OutsideReasons(spec));
         var result = ProofCertifier.Certify(spec, "induction");
         Assert.True(result.Passed, string.Join("\n", result.Failures));
         var certificate = result.Certificate!;
         Assert.Equal(ProofTiers.StrictFormal, certificate.Tier);
         var run = Assert.Single(certificate.Engines, e => e.Name == "induction");
-        Assert.True(run.FuzzValidatedFragment, run.Detail);
+        Assert.False(run.FuzzValidatedFragment, run.Detail);
         Assert.Contains(certificate.Properties, p => p is
         {
             Verify: "SupportGuarantees", Name: "HighRefundRequiresManager", Engine: "induction",
-            IsValidatedUnboundedProof: true
+            Result: ProofPropertyResults.Proved, FuzzValidated: false, IsValidatedUnboundedProof: false
         });
 
         var claims = InductionFuzzer.Claims(spec, InductiveInvariantProver.Prove(spec));

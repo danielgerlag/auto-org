@@ -74,7 +74,7 @@
           }
         },
         {
-          "match": "\\b(invariant|temporal)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+          "match": "\\b(invariant|temporal|effect)\\s+([A-Za-z_][A-Za-z0-9_]*)",
           "captures": {
             "1": { "name": "keyword.control.verification.aorg" },
             "2": { "name": "entity.name.function.assertion.aorg" }
@@ -102,7 +102,7 @@
       "patterns": [
         {
           "name": "support.function.builtin.aorg",
-          "match": "\\b(tunable|frozen|tier|decision_tier|noul|predicate|choice|score|box|linear|is_empty|non_empty|hash|classification)\\b"
+          "match": "\\b(tunable|frozen|tier|decision_tier|noul|predicate|choice|score|box|linear|is_empty|non_empty|hash|classification|effect_hash|approved_by|at_most_once)\\b"
         }
       ]
     },

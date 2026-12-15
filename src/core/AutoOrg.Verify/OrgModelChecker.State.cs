@@ -13,11 +13,20 @@ public static partial class OrgModelChecker
         public string RenderedCore => _rendered ??= RenderMessageCore(new StringBuilder(), this, null);
     }
 
-    /// <summary>An actor instance's committed fields; never mutated once part of a state (a turn commits a new one).</summary>
-    private sealed class Instance(Dictionary<string, object?> fields)
+    /// <summary>Committed fields and effect history, shared read-only until a turn replaces the instance.</summary>
+    private sealed class Instance(Dictionary<string, object?> fields, HashSet<string>? effectLedger = null)
     {
         private string? _rendered;
         public Dictionary<string, object?> Fields { get; } = fields;
+        public HashSet<string>? EffectLedger { get; } = effectLedger is { Count: > 0 } ? effectLedger : null;
+        public ActorInstanceState ForTurn() => new(Fields, effectLedger: EffectLedger);
+
+        public void Render(StringBuilder sb, Func<string, string>? map)
+        {
+            AppendMap(sb, Fields, map);
+            if (EffectLedger is not null) AppendValue(sb, EffectLedger, null);
+        }
+
         public string Rendered
         {
             get
@@ -25,7 +34,7 @@ public static partial class OrgModelChecker
                 if (_rendered is null)
                 {
                     var sb = new StringBuilder();
-                    AppendMap(sb, Fields, null);
+                    Render(sb, null);
                     _rendered = sb.ToString();
                 }
                 return _rendered;
@@ -166,7 +175,7 @@ public static partial class OrgModelChecker
                     if (map is null)
                         item.Append(fields.Rendered);
                     else
-                        AppendMap(item, fields.Fields, map);
+                        fields.Render(item, map);
                     items.Add(item.ToString());
                 }
                 AppendSorted(sb, items);
@@ -325,7 +334,8 @@ public static partial class OrgModelChecker
                         kv.Value is IEnumerable<string> hs
                             ? $"{kv.Key}={{{string.Join(",", hs)}}}"
                             : $"{kv.Key}={kv.Value}"));
-                    parts.Add($"{an}[{k}]({fstr})");
+                    var ledger = inst.EffectLedger is null ? "" : $" effects={FormatValue(inst.EffectLedger)}";
+                    parts.Add($"{an}[{k}]({fstr}){ledger}");
                 }
             }
             if (Escalations.Count > 0)

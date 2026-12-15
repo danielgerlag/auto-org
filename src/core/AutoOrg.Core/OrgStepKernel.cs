@@ -14,15 +14,18 @@ public sealed class ActorInstanceState
     public Dictionary<string, object?> Fields { get; }
     public HashSet<string> ProcessedEnvelopeIds { get; }
     public List<OrgEnvelope> StashedEnvelopes { get; }
+    public HashSet<string> EffectLedger { get; }
 
     public ActorInstanceState(
         Dictionary<string, object?> fields,
         HashSet<string>? processedEnvelopeIds = null,
-        List<OrgEnvelope>? stashedEnvelopes = null)
+        List<OrgEnvelope>? stashedEnvelopes = null,
+        HashSet<string>? effectLedger = null)
     {
         Fields = fields;
         ProcessedEnvelopeIds = processedEnvelopeIds ?? new HashSet<string>(StringComparer.Ordinal);
         StashedEnvelopes = stashedEnvelopes ?? [];
+        EffectLedger = effectLedger ?? new HashSet<string>(StringComparer.Ordinal);
     }
 
     public static ActorInstanceState CreateInitial(ActorDecl actor)
@@ -45,7 +48,8 @@ public sealed class ActorInstanceState
         return new ActorInstanceState(
             fieldsCopy,
             new HashSet<string>(ProcessedEnvelopeIds, StringComparer.Ordinal),
-            new List<OrgEnvelope>(StashedEnvelopes));
+            new List<OrgEnvelope>(StashedEnvelopes),
+            new HashSet<string>(EffectLedger, StringComparer.Ordinal));
     }
 
     public Dictionary<string, object?> SnapshotForSerialization()
@@ -57,7 +61,7 @@ public sealed class ActorInstanceState
 
 // --- Phase 1 Pre-Commit Effects (Safe to discard draft on rollback) ---
 public abstract record PreCommitEffect;
-public sealed record EvalJudgeEffect(string JudgeName, IReadOnlyList<object?> Evidence) : PreCommitEffect;
+public sealed record EvalJudgeEffect(string JudgeName, IReadOnlyList<object?> Evidence, JudgeDecl? JudgeDecl = null) : PreCommitEffect;
 public sealed record InvokePreCommitToolEffect(string ToolName, string OpName, IReadOnlyDictionary<string, object?> NamedArgs) : PreCommitEffect;
 public sealed record InvokeExternFnEffect(ExternFnDecl ExternDecl, IReadOnlyDictionary<string, object?> NamedArgs) : PreCommitEffect;
 /// <summary>
@@ -87,7 +91,10 @@ public sealed record DuplicateEnvelopeIgnored(string EnvelopeId) : StepOutcome;
 public sealed record NeedPreCommitEffect(int ContinuationId, PreCommitEffect Effect) : StepOutcome;
 public sealed record GuardBlocked(string Detail) : StepOutcome;
 public sealed record Stashed(ActorInstanceState UpdatedState, OrgEnvelope Envelope, string Detail) : StepOutcome;
-public sealed record ContractViolation(string Code, string Detail) : StepOutcome;
+public sealed record ContractViolation(string Code, string Detail) : StepOutcome
+{
+    public string? EffectName { get; init; }
+}
 public sealed record Committed(
     ActorInstanceState NewState,
     IReadOnlyList<OutboxEffect> Outbox,
@@ -135,10 +142,12 @@ public sealed class OrgStepKernel
     private readonly Dictionary<string, ToolDecl> _tools;
     private readonly Dictionary<string, ExternFnDecl> _externs;
     private readonly Dictionary<string, DecisionDecl> _decisions;
+    private readonly Dictionary<string, JudgeDecl> _judges;
     private readonly Dictionary<string, MsgDecl> _messages;
     private readonly IReadOnlyDictionary<string, double>? _tunableOverrides;
     private readonly bool _decisionsAsEffects;
     private readonly bool _enforceLocalInvariants;
+    private readonly EffectContracts? _effects;
 
     /// <param name="decisionsAsEffects">Yield <see cref="EvalDecisionEffect"/> instead of evaluating `let x = decide ...` inline.</param>
     /// <param name="enforceLocalInvariants">
@@ -155,10 +164,12 @@ public sealed class OrgStepKernel
         _tools = spec.Tools.ToDictionary(t => t.Name, StringComparer.Ordinal);
         _externs = spec.ExternFunctions.ToDictionary(f => f.Name, StringComparer.Ordinal);
         _decisions = spec.Decisions.ToDictionary(d => d.Name, StringComparer.Ordinal);
+        _judges = spec.Judges.ToDictionary(j => j.Name, StringComparer.Ordinal);
         _messages = spec.Messages.ToDictionary(m => m.Name, StringComparer.Ordinal);
         _tunableOverrides = tunableOverrides;
         _decisionsAsEffects = decisionsAsEffects;
         _enforceLocalInvariants = enforceLocalInvariants;
+        if (spec.Verifications.Any(v => v.EffectList.Count > 0)) _effects = new EffectContracts(spec);
     }
 
     public ActorHandler AuthorizeInboundRoute(ActorDecl actor, OrgEnvelope env)
@@ -233,6 +244,7 @@ public sealed class OrgStepKernel
         /// Lets model checkers record branch coverage and guard explanations without a second interpreter.
         /// </summary>
         public Action<ActorStmt, bool, IReadOnlyDictionary<string, object?>>? ConditionObserver { get; set; }
+        public Action<EffectAssertion, bool>? EffectObserver { get; set; }
 
         public ActorDecl Actor => _actor;
         public ActorHandler Handler => _handler;
@@ -267,7 +279,11 @@ public sealed class OrgStepKernel
                         foreach (var kv in em.Payload.OrderBy(k => k.Key, StringComparer.Ordinal)) { sb.Append(kv.Key).Append('='); formatValue(sb, kv.Value); sb.Append(','); }
                         sb.Append(')');
                         break;
-                    case InvokeIrreversibleToolOutbox t: sb.Append("call:").Append(t.ToolName).Append('.').Append(t.OpName); break;
+                    case InvokeIrreversibleToolOutbox t:
+                        sb.Append("call:").Append(t.ToolName).Append('.').Append(t.OpName).Append('(');
+                        foreach (var kv in t.NamedArgs.OrderBy(k => k.Key, StringComparer.Ordinal)) { sb.Append(kv.Key).Append('='); formatValue(sb, kv.Value); sb.Append(','); }
+                        sb.Append(')');
+                        break;
                     case RequestApprovalOutbox ra: sb.Append("approve:").Append(ra.RoleName).Append(':'); formatValue(sb, ra.BoundHash); break;
                     default: sb.Append(o); break;
                 }
@@ -311,6 +327,7 @@ public sealed class OrgStepKernel
             _outboxOpSeq = other._outboxOpSeq;
             _terminalOutcome = other._terminalOutcome;
             ConditionObserver = other.ConditionObserver;
+            EffectObserver = other.EffectObserver;
         }
 
         /// <summary>
@@ -415,7 +432,8 @@ public sealed class OrgStepKernel
                             var cleanStash = new ActorInstanceState(
                                 _committedFieldsSnapshot(),
                                 new HashSet<string>(_draft.ProcessedEnvelopeIds, StringComparer.Ordinal),
-                                new List<OrgEnvelope>(_draft.StashedEnvelopes) { _env });
+                                new List<OrgEnvelope>(_draft.StashedEnvelopes) { _env },
+                                new HashSet<string>(_draft.EffectLedger, StringComparer.Ordinal));
                             return _terminalOutcome = new Stashed(cleanStash, _env, $"stash_until deferred {_env.MsgType} on {_actor.Name}[{_entityKey}]");
                         }
                         break;
@@ -454,7 +472,8 @@ public sealed class OrgStepKernel
                         var cidJ = ++_continuationSeq;
                         _pendingContinuationId = cidJ;
                         _pendingTargetVar = lj.VarName;
-                        return new NeedPreCommitEffect(cidJ, new EvalJudgeEffect(lj.JudgeName, evidence));
+                        _kernel._judges.TryGetValue(lj.JudgeName, out var jdecl);
+                        return new NeedPreCommitEffect(cidJ, new EvalJudgeEffect(lj.JudgeName, evidence, jdecl));
 
                     case LetDecideStmt ld:
                         var dec = _kernel._decisions[ld.DecisionName];
@@ -577,6 +596,9 @@ public sealed class OrgStepKernel
             if (violated is not null)
                 return _terminalOutcome = new ContractViolation("INVARIANT_VIOLATION",
                     $"Live local invariant '{violated}' violated on {_actor.Name}[{_entityKey}] (envelope={_env.EnvelopeId}); turn rolled back.");
+
+            if (_kernel._effects?.Check(_actor, _entityKey, _env, _draft, _outbox, EffectObserver) is { } failure)
+                return _terminalOutcome = failure;
 
             _draft.ProcessedEnvelopeIds.Add(_env.EnvelopeId);
             var toReplay = _draft.StashedEnvelopes.ToList();

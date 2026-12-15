@@ -15,8 +15,8 @@ internal static class ProveCommand
         "  [--emit-smt <new-dir> | --check-smt <dir>] [--alethe]\n" +
         "  Export or replay direct proofs (no lemma search). --alethe requires flat UNSAT refutations checked\n" +
         "  by Carcara (cvc5 also required on PATH for export). SAT checks always use solver replay.\n" +
-        "  Unbounded proofs: per-actor invariants, conservation, ranked responses under fair_delivery, and\n" +
-        "  assume/guarantee message contracts, via an SMT solver (z3/cvc5 on PATH, Python z3-solver, or AORG_SMT_SOLVER).\n" +
+        "  Unbounded proofs: per-actor invariants, conservation, ranked responses under fair_delivery, irreversible effect contracts\n" +
+        "  and assume/guarantee messages via Z3, cvc5, Python z3-solver or AORG_SMT_SOLVER. Use BFS for approved_by.\n" +
         "  CTIs come with solver-checked strengthening lemmas; --propose-cmd pipes CTIs (JSON on stdin) to an external\n" +
         "  proposer (e.g. an LLM script) whose one-expression-per-line output is solver-checked, never trusted.";
 
@@ -57,6 +57,8 @@ internal static class ProveCommand
                     (alethe ? "SAT replay and Carcara-checked Alethe UNSAT proofs." : "solver replay only, not proof checking."));
             else if (report.Obligations.Any(o => o.Kind == "conservation" && !o.Holds))
                 stderr.WriteLine("[SMT] No artifact accepted: conservation requires a direct proof for every handler.");
+            else if (report.Obligations.Any(o => o.Kind == "effect" && o.Status == InductionStatus.Unsupported))
+                stderr.WriteLine("[SMT] Unsupported effect obligation; no standalone package exported or verified. Use BFS for finite evidence.");
             else
                 stderr.WriteLine("[SMT] Direct proof required. Add any strengthening lemmas as explicit invariants.");
         }
@@ -78,6 +80,12 @@ internal static class ProveCommand
         bool conservation = spec.Verifications.Any(v => v.ConservationClaims.Count > 0);
         if (!report.SolverAvailable)
         {
+            if (report.Obligations.Any(o => o.Kind == "binding"))
+            {
+                foreach (var error in report.Obligations)
+                    stderr.WriteLine($"{et.Fail("[PROVE]")}  {error.Subject}: {error.Detail}");
+                return;
+            }
             stderr.WriteLine($"{et.Fail("[PROVE]")}  UNAVAILABLE — {report.Obligations.FirstOrDefault()?.Detail}");
             AssuranceReport.Unavailable(stderr, spec);
             stderr.WriteLine(et.Dim("  Nothing was proven unboundedly (this is not a pass)." +
@@ -93,7 +101,11 @@ internal static class ProveCommand
                 (conservation ? " Conservation has no bounded fallback." : " Check finite scope with `aorg verify`."));
         foreach (var o in report.Obligations)
         {
-            var tag = o.Kind switch { "invariant" => "[INDUCT]", "ranked_response" => "[RANK]  ", "guarantee" => "[GUAR]  ", "assumption" => "[ASSUME]", "conservation" => "[CONSERVE]", _ => "[PROVE] " };
+            var tag = o.Kind switch
+            {
+                "invariant" => "[INDUCT]", "effect" => "[EFFECT]", "ranked_response" => "[RANK]  ",
+                "guarantee" => "[GUAR]  ", "assumption" => "[ASSUME]", "conservation" => "[CONSERVE]", _ => "[PROVE] "
+            };
             var label = AssuranceReport.Label(o.Status);
             var status = o.Status switch
             {

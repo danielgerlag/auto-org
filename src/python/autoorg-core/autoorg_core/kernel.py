@@ -13,6 +13,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from .bundle import check_supported_verifications
+from .effects import EffectContracts, EffectEnvironment, effect_hash
 
 
 TIMER_SENDER = "__timer__"
@@ -78,12 +79,14 @@ class ActorInstanceState:
     fields: dict[str, Any]
     processed_envelope_ids: set[str] = field(default_factory=set)
     stashed_envelopes: list[OrgEnvelope] = field(default_factory=list)
+    effect_ledger: set[str] = field(default_factory=set)
 
     def clone(self) -> ActorInstanceState:
         return ActorInstanceState(
             fields=copy.deepcopy(self.fields),
             processed_envelope_ids=set(self.processed_envelope_ids),
             stashed_envelopes=copy.deepcopy(self.stashed_envelopes),
+            effect_ledger=set(self.effect_ledger),
         )
 
 
@@ -323,6 +326,14 @@ def eval_expr(
     if kind == "call":
         args = [eval_expr(a, env, tunable_overrides, tunable_prefix, tunable_counter) for a in expr["args"]]
         fn = expr["funcName"]
+        if fn == "approved_by":
+            if not isinstance(env, EffectEnvironment):
+                raise ValueError("approved_by is valid only in effect predicates")
+            return isinstance(args[0], str) and args[0] == env.approved_role
+        if fn == "effect_hash":
+            if not args:
+                raise ValueError("effect_hash requires an operation")
+            return effect_hash(*args)
         if fn == "is_empty":
             if not args:
                 return False
@@ -415,6 +426,7 @@ class PythonOrgStepKernel:
         self.tools = {t["name"]: t for t in self.ir["tools"]}
         self.messages = {m["name"]: m for m in self.ir["messages"]}
         self.externs = {f["name"]: f for f in (self.ir.get("externFns") or [])}
+        self.effects = EffectContracts(self)
 
     def create_initial_state(self, actor_name: str) -> ActorInstanceState:
         actor = self.actors[actor_name]
@@ -654,6 +666,11 @@ class TurnSession:
         violated = self.kernel.check_local_invariants(self.actor["name"], self.draft)
         if violated is not None:
             self.terminal = {"outcome": "contract_violation", "code": "INVARIANT_VIOLATION", "invariant": violated}
+            return self.terminal
+
+        violation = self.kernel.effects.check_turn(self)
+        if violation is not None:
+            self.terminal = {"outcome": "contract_violation", "code": "EFFECT_VIOLATION", "detail": violation}
             return self.terminal
 
         self.draft.processed_envelope_ids.add(self.env.envelope_id)

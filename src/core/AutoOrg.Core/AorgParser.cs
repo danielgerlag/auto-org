@@ -1557,6 +1557,8 @@ public sealed class AorgParser
                     throw new FormatException($"Domain '{name}' contains a conservation claim. Declare it in the root org's verify block so it covers all actors.");
                 if (sub.Verifications.Any(v => v.HasMonitors))
                     throw new FormatException($"Domain '{name}' cannot import recurring response or precedence claims. Verify the module directly with BFS.");
+                if (sub.Verifications.Any(v => v.EffectList.Count > 0))
+                    throw new FormatException($"Domain '{name}' cannot import effect contracts. Verify the module directly with BFS.");
             }
             finally
             {
@@ -1810,6 +1812,7 @@ public sealed class AorgParser
         var invariants = new List<NamedAssertion>();
         var temporals = new List<NamedAssertion>();
         var conservations = new List<ConservationDecl>();
+        var effects = new List<EffectAssertion>();
         var responses = new List<ResponseAssertion>();
         var precedences = new List<PrecedenceAssertion>();
 
@@ -1824,6 +1827,8 @@ public sealed class AorgParser
                 Expect("==");
                 conservations.Add(Mark(new ConservationDecl(claim, left, ParseConservationSum()), itemStart));
             }
+            else if (Match("effect"))
+                effects.Add(Mark(ParseEffectAssertion(), itemStart));
             else if (Match("temporal"))
             {
                 var property = ExpectIdent();
@@ -1920,7 +1925,7 @@ public sealed class AorgParser
             else throw new FormatException($"Line {Peek().Line}: Unexpected verify item '{Peek().Text}'.");
         }
         Expect("}");
-        return Mark(new VerifyDecl(name, bounds, extEmits, invariants, temporals)
+        return Mark(new VerifyDecl(name, bounds, extEmits, invariants, temporals, effects.Count == 0 ? null : effects)
         {
             Conservations = conservations.Count == 0 ? null : conservations,
             Responses = responses.Count == 0 ? null : responses,
@@ -1944,6 +1949,30 @@ public sealed class AorgParser
             terms.Add(Mark(new ConservationTerm(owner, field, transit), start));
         } while (Match("+"));
         return terms;
+    }
+
+    private EffectAssertion ParseEffectAssertion()
+    {
+        var name = ExpectIdent();
+        Expect(":");
+        bool once = Match("at_most_once");
+        if (!once) Expect("always");
+        Expect("on");
+        var operation = ExpectQualifiedIdent();
+        int dot = operation.LastIndexOf('.');
+        if (dot <= 0) throw new FormatException($"Line {Peek().Line}: Expected Tool.op in effect '{name}'.");
+        Expect("(");
+        var arguments = new List<string>();
+        if (!Match(")"))
+        {
+            do { arguments.Add(ExpectIdent()); } while (Match(","));
+            Expect(")");
+        }
+        Expect("from");
+        var actor = ExpectIdent();
+        Expect(once ? "by" : ":");
+        return new(name, operation[..dot], operation[(dot + 1)..], actor, arguments,
+            once ? null : ParseExpr(), once ? ExpectIdent() : null);
     }
 
     private (string Variable, string Actor, SourceSpan Target) ParseActorQuantifier(string name)

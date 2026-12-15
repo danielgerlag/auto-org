@@ -15,6 +15,8 @@ internal sealed class ConservationProver(OrgSpec spec, ConservationDecl claim, S
 
     public InductionObligation Prove(string subject)
     {
+        if (spec.Verifications.Any(v => v.EffectList.Count > 0))
+            throw new EncodingUnsupportedException(ConservationDecl.EffectsUnsupported);
         if (spec.Agents.Count != 0 || spec.Roles.Count != 0 || spec.Budgets.Count != 0 || spec.Migrations.Count != 0)
             throw new EncodingUnsupportedException("Conservation requires an actor-only org without roles, budgets or migrations.");
         if (spec.Actors.Select(a => a.Name).Distinct().Count() != spec.Actors.Count)

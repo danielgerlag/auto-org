@@ -1,4 +1,5 @@
 using AutoOrg.Runtime;
+using Microsoft.Extensions.Logging;
 using Orleans;
 using Orleans.Concurrency;
 using Orleans.Placement;
@@ -158,7 +159,8 @@ public sealed class IngressLaneGrain(
     IReminderRegistry reminders,
     IIngressLaneExecutor executor,
     OrleansInboxSettings settings,
-    IngressLaneCapacity capacity)
+    IngressLaneCapacity capacity,
+    ILogger<IngressLaneGrain>? logger = null)
     : Grain, IIngressLaneGrain, IRemindable
 {
     public const string DrainReminder = "ingress-drain";
@@ -640,13 +642,43 @@ public sealed class IngressLaneGrain(
                 OutputsComplete = exec.OutputsComplete, HandedOffAtUtc = now, CompletedAtUtc = now, ExpiresAtUtc = now + o.DedupRetention
             }, null);
         }
-        var ex = run.Exception?.GetBaseException() ?? new OperationCanceledException();
-        if (ex is LaneActivationLostException) return (Dead(head, ex.Message), null);
+        var ex = UnwrapAggregate(run.Exception) ?? new OperationCanceledException();
+        if (ex is OrgConfigurationException or NotSupportedException)
+        {
+            logger?.LogError(ex, "Permanent configuration error on inbox lane {LaneKey} envelope {EnvelopeId} (target={Target}, msgType={MsgType})",
+                LaneKey, head.EnvelopeId, head.Envelope.Target, head.Envelope.MsgType);
+            var now = Now;
+            return (head with
+            {
+                Status = InboxStatus.Failed, Outcome = InboxOutcome.InternalError, LastError = ex.Message,
+                CompletedAtUtc = now, ExpiresAtUtc = now + o.DedupRetention
+            }, null);
+        }
+        if (ex is LaneActivationLostException)
+        {
+            logger?.LogError(ex, "Dead-lettering inbox envelope {EnvelopeId} on lane {LaneKey} after repeated activation loss: {Error}",
+                head.EnvelopeId, LaneKey, ex.Message);
+            return (Dead(head, ex.Message), null);
+        }
         var error = ex is TimeoutException ? $"No answer within {settings.CallTimeout.TotalSeconds:0.###}s." : ex.Message;
-        if (head.Attempts >= o.MaxAttempts) return (Dead(head, error), null);
+        if (head.Attempts >= o.MaxAttempts)
+        {
+            logger?.LogError(ex, "Dead-lettering inbox envelope {EnvelopeId} on lane {LaneKey} after {Attempts} attempts (target={Target}, msgType={MsgType}): {Error}",
+                head.EnvelopeId, LaneKey, head.Attempts, head.Envelope.Target, head.Envelope.MsgType, error);
+            return (Dead(head, error), null);
+        }
+        logger?.LogWarning(ex, "Inbox envelope {EnvelopeId} on lane {LaneKey} attempt {Attempt}/{MaxAttempts} failed (target={Target}, msgType={MsgType}); scheduling retry: {Error}",
+            head.EnvelopeId, LaneKey, head.Attempts, o.MaxAttempts, head.Envelope.Target, head.Envelope.MsgType, error);
         // Full jitter: uniform in [0, min(max, min × 2^(attempt-1))].
         var cap = Math.Min(o.RetryBackoffMax.TotalSeconds, o.RetryBackoffMin.TotalSeconds * Math.Pow(2, Math.Max(0, head.Attempts - 1)));
         return (head with { Status = InboxStatus.Queued, NextAttemptAtUtc = Now + TimeSpan.FromSeconds(Random.Shared.NextDouble() * cap), LastError = error }, null);
+    }
+
+    private static Exception? UnwrapAggregate(AggregateException? agg)
+    {
+        if (agg is null) return null;
+        var flat = agg.Flatten();
+        return flat.InnerExceptions.Count > 0 ? flat.InnerExceptions[0] : flat;
     }
 
     private InboxEntry Dead(InboxEntry head, string error)

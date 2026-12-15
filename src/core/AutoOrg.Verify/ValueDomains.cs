@@ -602,6 +602,7 @@ public sealed class ValueDomains
         public Dictionary<TunableExpr, string>? TunableKeys;
         public string? QuantVar;
         public string? QuantActor;
+        public Dictionary<string, Info>? EffectArguments;
         public string? Extern;
         public HashSet<string> ExternParams = new(StringComparer.Ordinal);
     }
@@ -777,6 +778,16 @@ public sealed class ValueDomains
                 }
                 case LetCallStmt lc:
                     foreach (var arg in lc.Args) Walk(arg, c);
+                    foreach (var effect in _verify.EffectList)
+                    {
+                        if (effect.Predicate is null || effect.ActorName != c.Actor || effect.ToolName != lc.ToolName || effect.OpName != lc.OpName)
+                            continue;
+                        // Keep the actual argument's offset: `amount > 100` on `pay(id, p.value + 5)` splits p.value at 95.
+                        var args = new Dictionary<string, Info>(StringComparer.Ordinal);
+                        for (int i = 0; i < effect.Arguments.Count && i < lc.Args.Count; i++)
+                            args[effect.Arguments[i]] = Collect(lc.Args[i], c);
+                        Walk(effect.Predicate, new Ctx { QuantVar = "state", QuantActor = c.Actor, EffectArguments = args });
+                    }
                     if (lc.VarName is not null)
                     {
                         c.JudgeLocals.Remove(lc.VarName);
@@ -878,6 +889,8 @@ public sealed class ValueDomains
                 if (c.TunableKeys?.TryGetValue(t, out var tk) == true)
                     info.Classes.Add(tk);
                 break;
+            case IdentExpr arg when c.EffectArguments?.TryGetValue(arg.Name, out var actual) == true:
+                return actual;
             case IdentExpr or MemberExpr:
             {
                 if (e is MemberExpr { Member: "status" }) JudgeStatusObserved = true;

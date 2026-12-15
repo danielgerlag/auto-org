@@ -857,6 +857,12 @@ public sealed class IngressDispatcher
             activity?.SetStatus(ActivityStatusCode.Error, ex.Message);
             await FinishAsync(claim, new InboxTransition.Fail(ClassifyViolation(ex.Message), ex.Message, Options.DedupRetention), stopRenewal, renewal).ConfigureAwait(false);
         }
+        catch (Exception ex) when (ex is OrgConfigurationException or NotSupportedException)
+        {
+            activity?.SetStatus(ActivityStatusCode.Error, ex.Message);
+            _engine.RecordIngressEvent(env.CorrelationId, "INGRESS_CONFIG_ERROR", $"{env.EnvelopeId} permanent configuration error: {ex.Message}");
+            await FinishAsync(claim, new InboxTransition.Fail(InboxOutcome.InternalError, ex.Message, Options.DedupRetention), stopRenewal, renewal).ConfigureAwait(false);
+        }
         catch (Exception ex)
         {
             activity?.SetStatus(ActivityStatusCode.Error, ex.Message);

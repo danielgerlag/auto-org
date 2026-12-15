@@ -299,6 +299,53 @@ public sealed class ConservationProofTests
     }
 
     [SmtSolverFact]
+    public async Task EffectProofDoesNotMaskUnsupportedConservationOrPublishPartialEvidence()
+    {
+        var source = Source.Replace("actor Sender", """
+            tool Audit {
+              effect: external_irreversible
+              op record(id: Id, amount: Int) -> Str
+            }
+            actor Sender
+            """)
+            .Replace(Send, $"call Audit.record(id, d.amount) {Send}")
+            .Replace("conservation Balanced:", """
+                effect Positive: always on Audit.record(id, amount) from Sender: amount > 0
+                conservation Balanced:
+                """);
+        var spec = AorgParser.Parse(source);
+        var block = spec.Verifications.Single();
+        Assert.Single(block.EffectList);
+        Assert.Single(block.ConservationClaims);
+        var bounded = OrgModelChecker.Verify(spec, block.BoundedPart());
+        Assert.True(bounded.Passed, bounded.ViolatedProperty);
+        Assert.True(bounded.Coverage!.EffectTriggers!["Positive"] > 0);
+        Assert.Contains(StaticAnalyzer.Analyze(AorgParser.Parse(source.Replace("Positive:", "Balanced:"))),
+            d => d.Code == "AORG030" && d.Message.Contains("ambiguous"));
+        var result = ProofCertifier.Certify(spec, "induction");
+        Assert.Null(result.Certificate);
+        var report = Assert.IsType<InductionReport>(result.FailedInduction);
+        Assert.Contains(report.Obligations, o => o is { Kind: "effect", Subject: "Ledger.Positive", Holds: true, FuzzValidated: false });
+        Assert.Contains(report.Obligations, o => o is { Kind: "conservation", Status: InductionStatus.Unsupported } &&
+            o.Detail.Contains("committed effect"));
+        Assert.Throws<OrgBundleIntegrityException>(() => OrgBundle.Build(spec, source).VerifyIntegrity(ProofPolicy.DevBfs));
+
+        var temp = Directory.CreateTempSubdirectory("aorg-conservation-effects-");
+        try
+        {
+            var path = Path.Combine(temp.FullName, "mixed.aorg");
+            var package = Path.Combine(temp.FullName, "queries");
+            await File.WriteAllTextAsync(path, source);
+            var output = new StringWriter();
+            Assert.Equal(1, await AorgCliRunner.RunAsync(["prove", path, "--emit-smt", package, "--no-color"], output, output));
+            Assert.Contains("[EFFECT] Ledger.Positive: PROVED", output.ToString());
+            Assert.Contains("[CONSERVE] Ledger.Balanced: UNSUPPORTED", output.ToString());
+            Assert.False(Directory.Exists(package));
+        }
+        finally { temp.Delete(true); }
+    }
+
+    [SmtSolverFact]
     public async Task RankedAndConservationProofsKeepSeparateAssumptionsAndReplayQueries()
     {
         const string source = """

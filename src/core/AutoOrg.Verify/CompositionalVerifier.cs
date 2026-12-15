@@ -59,6 +59,11 @@ public static class CompositionalVerifier
             return new(spec.Name, false, [], errors.Select(e => e.ToString()).ToList(), 0, sw.ElapsedMilliseconds);
         if (verify.ConservationClaims.Count > 0)
             return new(spec.Name, false, [], [], 0, sw.ElapsedMilliseconds) { UnsupportedReason = ConservationDecl.RequiresInduction };
+        if (verify.EffectList.Count > 0 || spec.Verifications.Any(v => v.EffectList.Count > 0))
+            return new(spec.Name, false, [], [], 0, sw.ElapsedMilliseconds)
+            {
+                UnsupportedReason = "Domain projection cannot preserve committed effect contracts. Use whole-org BFS."
+            };
         if (verify.HasMonitors)
             return new(spec.Name, false, [], [], 0, sw.ElapsedMilliseconds)
             {

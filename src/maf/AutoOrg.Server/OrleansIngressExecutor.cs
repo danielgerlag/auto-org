@@ -3,6 +3,7 @@ using AutoOrg.Core;
 using AutoOrg.Runtime;
 using AutoOrg.Runtime.Maf;
 using AutoOrg.Runtime.Orleans;
+using Microsoft.Extensions.Logging;
 using Orleans;
 
 namespace AutoOrg.Server;
@@ -18,7 +19,8 @@ public sealed class OrleansIngressExecutor(
     OrgFabricEngine engine,
     string podId,
     OrleansInboxSettings? settings = null,
-    IOrleansEffectHost? effectHost = null) : IIngressLaneExecutor
+    IOrleansEffectHost? effectHost = null,
+    ILogger<OrleansIngressExecutor>? logger = null) : IIngressLaneExecutor
 {
     public async Task<IngressExecution> ExecuteAsync(InboxEntry entry, CancellationToken ct)
     {
@@ -106,6 +108,12 @@ public sealed class OrleansIngressExecutor(
         catch (OrgAclDeniedException ex)
         {
             return IngressExecution.Fail(InboxOutcome.AclDenied, ex.Message);
+        }
+        catch (Exception ex) when (ex is OrgConfigurationException or NotSupportedException)
+        {
+            logger?.LogError(ex, "Permanent configuration error delivering Orleans ingress envelope {EnvelopeId} (correlationId={CorrelationId}, target={Target}, msgType={MsgType})",
+                env.EnvelopeId, env.CorrelationId, env.Target, env.MsgType);
+            return IngressExecution.Fail(InboxOutcome.InternalError, ex.Message);
         }
     }
 

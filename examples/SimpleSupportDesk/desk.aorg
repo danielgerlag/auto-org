@@ -1,5 +1,5 @@
 // ============================================================================
-// SimpleSupportDesk (desk.aorg) — Minimal Explorer Example (~95 lines)
+// SimpleSupportDesk (desk.aorg) — Minimal Explorer Example
 // Covers every core auto-org concept in one readable file:
 //   1. `judge` (System-1)        -> fast prompt-injection screening
 //   2. `decision` (pure tables)  -> tunable routing + deterministic $100 cap
@@ -104,7 +104,7 @@ org SimpleSupportDesk version "0.1.0" {
     }
 
     on d: DraftResolution from SupportAgent {
-      require !resolved && !dropped
+      require !resolved && !dropped && pending_usd == 0
       let tier = decide RefundTier(d.refund_usd)
       if tier == "ReplyOnly" {
         resolved = true
@@ -119,7 +119,7 @@ org SimpleSupportDesk version "0.1.0" {
       } else {
         pending_usd = d.refund_usd
         pending_reply = d.reply
-        request_approval {Manager} on_hash ticket_id
+        request_approval {Manager} on_hash effect_hash("PaymentApi.issue_refund", ticket_id, pending_usd)
       }
     }
 
@@ -150,7 +150,15 @@ org SimpleSupportDesk version "0.1.0" {
 
     world_emit Customer : CustomerTicket -> RefundGateActor
 
-    // Proves NO prompt injection or LLM hallucination can ever pay > $100 without Manager approval!
+    effect RefundRequiresApproval:
+      always on PaymentApi.issue_refund(ticket_id, amount_usd) from RefundGateActor:
+        amount_usd > 100 implies approved_by(Manager, ticket_id, amount_usd)
+    effect RefundMatchesRecord:
+      always on PaymentApi.issue_refund(ticket_id, amount_usd) from RefundGateActor:
+        state.paid && amount_usd > 0 && amount_usd == state.refund_usd
+    effect OneRefundPerTicket:
+      at_most_once on PaymentApi.issue_refund(ticket_id, amount_usd) from RefundGateActor by ticket_id
+
     invariant HighRefundRequiresManager:
       always forall g in RefundGateActor:
         (g.paid && g.refund_usd > 100) implies (Manager in g.approvals)
