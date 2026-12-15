@@ -82,6 +82,7 @@ public sealed class VisualizerCounterexampleTests
                 Assert.Equal(JsonValueKind.Array, step.GetProperty("guards").ValueKind);
                 Assert.True(step.TryGetProperty("node", out _));
             }
+            AssertEventsRoundTrip(trace, report.CounterexampleTrace!);
             Assert.Contains(trace, s => s.GetProperty("changes").EnumerateArray()
                 .Any(c => c.GetProperty("path").GetString() == "PayActor[T1].paid" && c.GetProperty("after").GetString() == "true"));
             Assert.Contains(trace, s => s.GetProperty("node").GetString() == "PayActor"
@@ -100,6 +101,45 @@ public sealed class VisualizerCounterexampleTests
         {
             await app.StopAsync();
             await app.DisposeAsync();
+        }
+    }
+
+    /// <summary>
+    /// Every step's structured event is serialized with its type and values (it used to be written as `{}`), and reads
+    /// back to the same event.
+    /// </summary>
+    private static void AssertEventsRoundTrip(IReadOnlyList<JsonElement> trace, IReadOnlyList<VerificationStep> steps)
+    {
+        Assert.Equal(steps.Count, trace.Count);
+        for (int i = 0; i < steps.Count; i++)
+        {
+            var expected = steps[i].Event;
+            Assert.NotNull(expected);
+            var json = trace[i].GetProperty("event");
+            Assert.True(json.TryGetProperty("type", out _), json.GetRawText());
+            var readBack = JsonSerializer.Deserialize<TraceEvent>(json.GetRawText());
+            Assert.Equal(expected.GetType(), readBack!.GetType());
+            Assert.Equal(TraceEventJson.Write(expected).ToJsonString(), TraceEventJson.Write(readBack).ToJsonString());
+        }
+    }
+
+    [Fact]
+    public void TraceJson_WritesEachStepsEvent_SoItReadsBack()
+    {
+        var spec = AorgParser.Parse(FailingSpec);
+        var report = OrgModelChecker.Verify(spec, spec.Verifications[0]);
+        Assert.False(report.Passed);
+        var path = Path.Combine(Path.GetTempPath(), $"aorg-trace-{Guid.NewGuid():N}.json");
+        try
+        {
+            AutoOrg.Cli.CounterexampleRenderer.WriteTraceJson(path, report, null, null);
+            var trace = JsonDocument.Parse(File.ReadAllText(path)).RootElement
+                .GetProperty("report").GetProperty("counterexampleTrace").EnumerateArray().ToList();
+            AssertEventsRoundTrip(trace, report.CounterexampleTrace!);
+        }
+        finally
+        {
+            File.Delete(path);
         }
     }
 

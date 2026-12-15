@@ -4,6 +4,7 @@ namespace AutoOrg.Verify;
 /// Replayable description of one counterexample transition. <see cref="VerificationStep.Principal"/> and
 /// <see cref="VerificationStep.Action"/> are for people; this is for tools that re-run the step against a runtime.
 /// </summary>
+[System.Text.Json.Serialization.JsonConverter(typeof(TraceEventJsonConverter))]
 public abstract record TraceEvent;
 
 /// <summary>A message as the checker saw it. <c>Payload</c> values are strings, ints, doubles, bools or string sets.</summary>
