@@ -21,6 +21,7 @@ import uuid
 
 from .actor_store import identity_digest
 from .kernel import REMINDER_SENDER, TIMER_SENDER, OrgAclDeniedError, reminder_msg_type, timer_msg_type
+from .value_types import OrgValueTypeError
 
 MAX_BODY_BYTES = 1024 * 1024  # 1 MiB
 
@@ -748,6 +749,9 @@ class OrgHttpIngressServer:
                     self._json(404, {"error": "not_found"})
                 except OrgAclDeniedError as exc:
                     self._json(403, {"error": str(exc)})
+                except OrgValueTypeError as exc:
+                    # A payload its declared types can't hold (e.g. an Int beyond int32) is the client's error.
+                    self._json(400, {"error": str(exc), "code": "invalid_payload"})
                 except Exception as exc:
                     self._json(500, {"error": str(exc)})
 

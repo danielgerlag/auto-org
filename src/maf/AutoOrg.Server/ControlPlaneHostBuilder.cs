@@ -622,6 +622,11 @@ public static class ControlPlaneHostBuilder
             {
                 return Results.Json(new { ok = false, error = ex.Message, orgId, correlationId = corrId }, statusCode: 422);
             }
+            // A payload its declared types can't hold (e.g. an Int beyond int32) is the client's error.
+            catch (OrgValueTypeException ex)
+            {
+                return Results.Json(new { ok = false, code = "invalid_payload", error = ex.Message, orgId, correlationId = corrId }, statusCode: 400);
+            }
             catch (Exception ex) when (ex is not OperationCanceledException || !reqCt.IsCancellationRequested)
             {
                 app.Logger.LogError(ex, "Unhandled ingress error for orgId={OrgId} correlationId={CorrelationId} envelopeId={EnvelopeId} target={Target} msgType={MsgType}",
@@ -691,6 +696,11 @@ public static class ControlPlaneHostBuilder
                 catch (OrgSecurityViolationException ex)
                 {
                     return Results.Json(new { ok = false, error = ex.Message, orgId, correlationId = corrId }, statusCode: 422);
+                }
+                // A payload its declared types can't hold (e.g. an Int beyond int32) is the client's error.
+                catch (OrgValueTypeException ex)
+                {
+                    return Results.Json(new { ok = false, code = "invalid_payload", error = ex.Message, orgId, correlationId = corrId }, statusCode: 400);
                 }
                 catch (Exception ex) when (ex is not OperationCanceledException || !reqCt.IsCancellationRequested)
                 {

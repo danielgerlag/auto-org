@@ -293,6 +293,23 @@ public sealed class ApplianceServerTests
                 Assert.Contains("ENSURES_VIOLATION", errText);
             }
             Assert.Single(payoutCalls); // Still ONLY ORD-LOW-1!
+            // 7b. An Int beyond int32 is the client's error (400 invalid_payload), not a 500, and never reaches the kernel.
+            var wideBody = JsonSerializer.Serialize(new
+            {
+                correlationId = "ORD-WIDE-1",
+                sender = "Gateway",
+                envelopeId = "env-wide-1",
+                payload = new { order_id = "ORD-WIDE-1", amount_usd = 3_000_000_000L }
+            });
+            using (var req = new HttpRequestMessage(HttpMethod.Post, "/v1/ingress/CheckoutActor/PlaceOrder"))
+            {
+                SignIngress(req, wideBody, ingressSecret);
+                req.Content = new StringContent(wideBody, Encoding.UTF8, "application/json");
+                var resp = await http.SendAsync(req);
+                Assert.Equal(HttpStatusCode.BadRequest, resp.StatusCode);
+                Assert.Contains("invalid_payload", await resp.Content.ReadAsStringAsync());
+            }
+            Assert.Single(payoutCalls);
 
             // 8. High-value order ($800 -> net=$720 > $500) parks in Interactive Approval Inbox, rejects unauthorized principal, accepts signed FinanceLead!
             var hiBody = JsonSerializer.Serialize(new

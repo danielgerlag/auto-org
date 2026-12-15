@@ -140,6 +140,15 @@ public sealed class RuntimeValueTypeFidelityTests
     }
 
     [Fact]
+    public void Orleans_RejectsAWideIntEnteringTheGrain_ButStillLoadsAStoredOne()
+    {
+        // A stashed envelope persisted before the int32 rule must not make every later delivery to the actor throw.
+        var spec = AorgParser.Parse(ForwarderSrc);
+        var json = new Dictionary<string, string> { ["id"] = "\"k\"", ["n"] = "3000000000" };
+        Assert.Throws<OrgValueTypeException>(() => AutoOrg.Runtime.Orleans.OrleansWire.DecodePayload(spec, "In", json));
+        Assert.Equal(3_000_000_000L, AutoOrg.Runtime.Orleans.OrleansWire.DecodeStoredPayload(spec, "In", json)["n"]);
+    }
+    [Fact]
     public async Task Ingress_RejectsAnOutOfRangeInt_WithoutRunningTheTurn()
     {
         var spec = AorgParser.Parse(ForwarderSrc);

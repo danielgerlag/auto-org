@@ -72,9 +72,20 @@ public static class OrleansWire
     public static Dictionary<string, object?> Decode(Dictionary<string, string> fieldsJson)
         => fieldsJson.ToDictionary(kv => kv.Key, kv => OrgValueTypes.FromJson(kv.Value, null), StringComparer.Ordinal);
 
+    /// <summary>A payload entering the grain: declared types restored, and rejected when they can't hold it.</summary>
+    /// <exception cref="OrgValueTypeException">A declared `Int` field holds something other than a 32-bit integer.</exception>
     public static Dictionary<string, object?> DecodePayload(OrgSpec spec, string msgType, Dictionary<string, string> payloadJson)
         => spec.Messages.FirstOrDefault(m => m.Name == msgType) is { } msg
             ? OrgValueTypes.CoercePayload(Decode(payloadJson), msg)
+            : Decode(payloadJson);
+
+    /// <summary>
+    /// A payload the grain already persisted (a stashed envelope): types restored without rejecting, so one stored
+    /// message that a newer rule or spec no longer accepts can't block every later delivery to the actor.
+    /// </summary>
+    public static Dictionary<string, object?> DecodeStoredPayload(OrgSpec spec, string msgType, Dictionary<string, string> payloadJson)
+        => spec.Messages.FirstOrDefault(m => m.Name == msgType) is { } msg
+            ? OrgValueTypes.CoerceFields(Decode(payloadJson), msg.Fields)
             : Decode(payloadJson);
 }
 
@@ -460,7 +471,7 @@ public abstract class OrgActorGrainBase(
         var fields = OrgValueTypes.CoerceFields(OrleansWire.Decode(storage.State.FieldsJson), decl.StateFields);
         var stashed = storage.State.StashedEnvelopes.Select(d => new OrgEnvelope(
             d.EnvelopeId, d.CorrelationId, d.Sender, d.Target, d.MsgType,
-            OrleansWire.DecodePayload(_activeBundle.Spec, d.MsgType, d.PayloadJson))).ToList();
+            OrleansWire.DecodeStoredPayload(_activeBundle.Spec, d.MsgType, d.PayloadJson))).ToList();
         return new ActorInstanceState(fields, new HashSet<string>(storage.State.ProcessedEnvelopeIds, StringComparer.Ordinal), stashed);
     }
 
