@@ -817,10 +817,10 @@ internal sealed class FuzzExecutor
             return null;
         }
 
-        // Precompute external/role/agent message sources we can inject.
+        // Precompute external/role message sources we can inject (agent emissions go through agentRoutes).
         var externalHandlers = _spec.Actors
             .SelectMany(a => a.Handlers.Where(h => h.HandlerKind == "message").Select(h => (Actor: a, Handler: h)))
-            .Where(x => x.Handler.AllowedSources.Any(src => src == "*" || !_actors.ContainsKey(src)))
+            .Where(x => x.Handler.AllowedSources.Any(src => src == "*" || !_internalNames.Contains(src)))
             .ToList();
         var agentRoutes = _spec.Agents
             .SelectMany(ag => ag.Emits.SelectMany(er => er.Targets.Select(t => (Agent: ag, MsgType: er.MsgType, Target: t))))
@@ -852,7 +852,9 @@ internal sealed class FuzzExecutor
                 var sender = fireTimer ? OrgStepKernel.TimerSender : OrgStepKernel.ReminderSender;
                 var handler = actor.Handlers.FirstOrDefault(h => h.MsgType == msgType && h.AllowedSources.Contains(sender));
                 if (handler is null) continue;
-                var env = new OrgEnvelope($"t{envSeq++}", "c1", sender, actor.Name, msgType, new Dictionary<string, object?>(StringComparer.Ordinal));
+                var tickPayload = new Dictionary<string, object?>(StringComparer.Ordinal);
+                if (actor.KeyBy is not null) tickPayload[actor.KeyBy.Name] = key;
+                var env = new OrgEnvelope($"t{envSeq++}", "c1", sender, actor.Name, msgType, tickPayload);
                 var label = $"turn {env.EnvelopeId} {actor.Name}[{key}] on {(fireTimer ? "timer" : "reminder")} {tickName}";
                 trace.Add(label);
                 var session = kernel.BeginTurn(actor, key, GetState(actor, key), env);
@@ -862,6 +864,13 @@ internal sealed class FuzzExecutor
             {
                 var env = pending.Dequeue();
                 if (!_actors.TryGetValue(env.Target, out var actor)) continue;
+                // Like runtime dispatch: restore declared types; a payload they can't hold never reaches the kernel.
+                try { env = OrgValueTypes.CoerceEnvelope(env, _msgs); }
+                catch (OrgValueTypeException ex)
+                {
+                    trace.Add($"dispatch rejects {env.Sender}->{env.Target} {env.MsgType}{Fmt(env.Payload)}: {ex.Message}");
+                    continue;
+                }
                 ActorHandler handler;
                 try { handler = kernel.AuthorizeInboundRoute(actor, env); }
                 catch (OrgAclDeniedException) { trace.Add($"ACL denied {env.Sender}->{env.Target}:{env.MsgType}"); continue; }
@@ -912,7 +921,7 @@ internal sealed class FuzzExecutor
             else if (externalHandlers.Count > 0)
             {
                 var (actor, h) = Pick(r, externalHandlers);
-                var extSources = h.AllowedSources.Where(src => !_actors.ContainsKey(src)).ToList();
+                var extSources = h.AllowedSources.Where(src => !_internalNames.Contains(src)).ToList();
                 var sender = Pick(r, extSources);
                 if (sender == "*") sender = "Ext";
                 var env = new OrgEnvelope($"e{envSeq++}", "c1", sender, actor.Name, h.MsgType, PayloadForMsg(r, h.MsgType, actor, defaultKey, sender));
