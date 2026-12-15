@@ -70,16 +70,19 @@ class CapabilityStoreProxy:
         return 1
 
 
-class OrgGraphState(TypedDict, total=False):
+class OrgGraphInput(TypedDict, total=False):
     correlation_id: str
     queue: list[dict[str, Any]]
     actor_states: dict[str, dict[str, Any]]
     processed_ids: dict[str, list[str]]
-    effect_ledgers: dict[str, list[str]]
-    pending_tools: list[dict[str, Any]]
     stashed_envelopes: dict[str, list[dict[str, Any]]]
     external_outputs: list[dict[str, Any]]
     pending_approval: dict[str, Any] | None
+
+
+class OrgGraphState(OrgGraphInput, total=False):
+    effect_ledgers: dict[str, list[str]]
+    pending_tools: list[dict[str, Any]]
 
 
 def assert_embedded_graph_safe(bundle: dict[str, Any]) -> None:
@@ -307,7 +310,7 @@ def materialize_langgraph_org(
             tool_fn(ob["tool"], ob["op"], ob["args"], ob["idempotency_key"])
         return {"pending_tools": []}
 
-    def route_after_dispatch(state: OrgGraphState) -> str:
+    def route(state: OrgGraphState) -> str:
         if state.get("pending_tools"):
             return "deliver_tools"
         if state.get("pending_approval") is not None:
@@ -316,14 +319,13 @@ def materialize_langgraph_org(
             return "dispatch"
         return "done"
 
-    builder = StateGraph(OrgGraphState)
+    builder = StateGraph(OrgGraphState, input_schema=OrgGraphInput)
     builder.add_node("dispatch", dispatch_node)
     builder.add_node("human_gate", human_approval_gate_node)
-    builder.add_edge(START, "dispatch")
     builder.add_node("deliver_tools", deliver_tools)
     routes = {"human_gate": "human_gate", "dispatch": "dispatch", "done": END, "deliver_tools": "deliver_tools"}
-    builder.add_conditional_edges("dispatch", route_after_dispatch, routes)
-    builder.add_conditional_edges("deliver_tools", route_after_dispatch, routes)
+    for source in (START, "dispatch", "deliver_tools"):
+        builder.add_conditional_edges(source, route, routes)
     builder.add_edge("human_gate", "dispatch")
 
     compiled = builder.compile(checkpointer=checkpointer or MemorySaver(), store=backing_store)
