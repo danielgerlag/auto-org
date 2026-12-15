@@ -157,6 +157,46 @@ public sealed partial class IngressInboxTests
         };
     }
 
+    /// <summary>
+    /// Registry incarnations: assigned at first deploy, kept by every later save (whatever the caller passes), new after
+    /// delete and redeploy (the shared contract of every <see cref="IOrgRegistryStore"/>).
+    /// </summary>
+    internal static async Task AssertIncarnations(IOrgRegistryStore registry, string orgId)
+    {
+        var record = new OrgDeploymentRecord(orgId, 0, "active", "N", "1.0.0", "c", "l", "{}", "", null, DateTimeOffset.UtcNow);
+        var first = await registry.SaveAsync(record, "deploy");
+        Assert.StartsWith(orgId + "#", first.InboxScope);
+        Assert.Equal(first.Incarnation, (await registry.GetAsync(orgId))!.Incarnation);
+        var paused = await registry.SaveAsync(first with { Status = "paused", Incarnation = "forged" }, "pause");
+        Assert.Equal((2L, first.Incarnation), (paused.Generation, paused.Incarnation));
+        Assert.Equal(first.Incarnation, (await registry.ListAsync()).Single(r => r.OrgId == orgId).Incarnation);
+        Assert.True(await registry.DeleteAsync(orgId));
+        var redeployed = await registry.SaveAsync(record, "deploy");
+        Assert.NotEqual(first.Incarnation, redeployed.Incarnation);
+        Assert.Equal(redeployed.Incarnation, (await registry.GetAsync(orgId))!.Incarnation);
+    }
+
+    [Fact]
+    public async Task RegistryStores_AssignAnIncarnationAtFirstDeploy_AndANewOneAfterDelete()
+    {
+        await AssertIncarnations(new InMemoryOrgRegistryStore(), "org-i");
+        var dir = Path.Combine(Path.GetTempPath(), $"aorg-registry-{Guid.NewGuid():N}");
+        try
+        {
+            using var jsonDir = new JsonDirOrgRegistryStore(dir);
+            await AssertIncarnations(jsonDir, "org-i");
+
+            // A record written before incarnations existed keeps the bare org id as its scope, across later saves.
+            await File.WriteAllTextAsync(Path.Combine(dir, "org-legacy.org.json"), """
+                {"Current":{"OrgId":"org-legacy","Generation":3,"Status":"active","OrgName":"N","OrgVersion":"1.0.0","ContractSha256":"c","LawSha256":"l","BundleJson":"{}","RawAorgSource":"","BindingsToml":null,"UpdatedAt":"2026-01-01T00:00:00+00:00","UpgradePolicyName":"MigrateInPlace"},"History":[]}
+                """);
+            var legacy = (await jsonDir.GetAsync("org-legacy"))!;
+            Assert.Equal(("org-legacy", (string?)null), (legacy.InboxScope, legacy.Incarnation));
+            Assert.Equal("org-legacy", (await jsonDir.SaveAsync(legacy with { Status = "paused" }, "pause")).InboxScope);
+        }
+        finally { try { Directory.Delete(dir, true); } catch { } }
+    }
+
     [Fact]
     public async Task NamespacedInboxStore_PinsEveryOperationToItsOrg()
     {

@@ -84,6 +84,31 @@ public sealed class PersistenceProviderContractTests
     }
 
     [PersistenceProviderFact]
+    public async Task PostgresOrgRegistryAssignsIncarnations_AndKeepsLegacyRecordsOnTheirOrgId()
+    {
+        var connection = Required("AUTOORG_PERSISTENCE_POSTGRES");
+        var orgId = "inc-" + Guid.NewGuid().ToString("N")[..12];
+        using var registry = new PostgresOrgRegistryStore(connection);
+        try
+        {
+            await IngressInboxTests.AssertIncarnations(registry, orgId);
+
+            await using (var conn = new NpgsqlConnection(connection))
+            {
+                await conn.OpenAsync();
+                await using var cmd = new NpgsqlCommand("UPDATE autoorg_orgs SET incarnation = NULL WHERE org_id = @id", conn);
+                cmd.Parameters.AddWithValue("id", orgId);
+                await cmd.ExecuteNonQueryAsync();
+            }
+            var legacy = (await registry.GetAsync(orgId))!;
+            Assert.Equal((orgId, (string?)null), (legacy.InboxScope, legacy.Incarnation));
+            Assert.Null((await registry.SaveAsync(legacy with { Status = "paused" }, "pause")).Incarnation);
+            Assert.Equal(orgId, (await registry.GetAsync(orgId))!.InboxScope);
+        }
+        finally { await registry.DeleteAsync(orgId); }
+    }
+
+    [PersistenceProviderFact]
     public async Task PostgresInboxStorePassesTheInboxContractAcrossReplicas()
     {
         var connection = Required("AUTOORG_PERSISTENCE_POSTGRES");
