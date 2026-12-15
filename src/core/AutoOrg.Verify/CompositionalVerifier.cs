@@ -9,7 +9,14 @@ public sealed record DomainProofResult(
     int ExploredStates,
     int TransitionsExplored,
     long ElapsedMs,
-    string? ViolatedProperty = null);
+    string? ViolatedProperty = null)
+{
+    public string? FailureKind { get; init; }
+
+    internal static DomainProofResult FromReport(string name, VerificationReport report) =>
+        new(name, report.Passed, report.ExploredStates, report.TransitionsExplored, report.ElapsedMs, report.ViolatedProperty)
+        { FailureKind = report.FailureKind };
+}
 
 public sealed record CompositionalVerificationReport(
     string OrgName,
@@ -37,7 +44,7 @@ public static class CompositionalVerifier
             return new CompositionalVerificationReport(
                 spec.Name,
                 single.Passed,
-                [new DomainProofResult(spec.Name, single.Passed, single.ExploredStates, single.TransitionsExplored, single.ElapsedMs, single.ViolatedProperty)],
+                [DomainProofResult.FromReport(spec.Name, single)],
                 [],
                 single.ExploredStates,
                 sw.ElapsedMilliseconds);
@@ -178,8 +185,7 @@ public static class CompositionalVerifier
             totalWorstCaseCostUsd = Math.Round(totalWorstCaseCostUsd + rep.MaxObservedCostUsd, 6);
             totalWorstCaseTokens += rep.MaxObservedTokens;
             totalWorstCaseAgentSteps += rep.MaxObservedAgentSteps;
-            domainReports.Add(new DomainProofResult(
-                dom.Name, rep.Passed, rep.ExploredStates, rep.TransitionsExplored, rep.ElapsedMs, rep.ViolatedProperty));
+            domainReports.Add(DomainProofResult.FromReport(dom.Name, rep));
         }
 
         // 3. Residual check for any actors/agents NOT assigned to any domain (never silently skip invariants!)
@@ -206,8 +212,7 @@ public static class CompositionalVerifier
                 totalWorstCaseCostUsd = Math.Round(totalWorstCaseCostUsd + uaRep.MaxObservedCostUsd, 6);
                 totalWorstCaseTokens += uaRep.MaxObservedTokens;
                 totalWorstCaseAgentSteps += uaRep.MaxObservedAgentSteps;
-                domainReports.Add(new DomainProofResult(
-                    "__unassigned__", uaRep.Passed, uaRep.ExploredStates, uaRep.TransitionsExplored, uaRep.ElapsedMs, uaRep.ViolatedProperty));
+                domainReports.Add(DomainProofResult.FromReport("__unassigned__", uaRep));
             }
         }
 

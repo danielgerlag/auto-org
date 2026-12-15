@@ -1,0 +1,225 @@
+using System.Text.Json;
+using AutoOrg.Cli;
+using AutoOrg.Core;
+using AutoOrg.Verify;
+using Xunit;
+
+namespace AutoOrg.Tests;
+
+public sealed class ActionMutationTests
+{
+    private static readonly string Desk = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory,
+        "..", "..", "..", "..", "..", "examples", "SimpleSupportDesk", "desk.aorg"));
+
+    [Fact]
+    public void SurvivingCalls_ChangeTheRealOutboxButNotRecordedState()
+    {
+        var spec = AorgParser.ParseFile(Desk);
+        var report = MutationTester.Run(spec, new MutationOptions(
+            Operators: new HashSet<string> { SpecMutator.ChangeToolArgument, SpecMutator.DuplicateToolCall }));
+        Assert.True(report.Complete, report.BaselineFailure);
+        var autoPay = report.Outcomes.Where(o => o.Mutant.Context.EndsWith("on DraftResolution")).ToList();
+        var changed = autoPay.Single(o => o.Mutant.Mutated == "call PaymentApi.issue_refund(ticket_id, 250)");
+        var duplicate = autoPay.Single(o => o.Mutant.Operator == SpecMutator.DuplicateToolCall);
+        Assert.All(new[] { changed, duplicate }, outcome =>
+        {
+            Assert.Equal("survived", outcome.Status);
+            Assert.Same(spec.Verifications, outcome.Mutant.Spec.Verifications);
+            Assert.Equal("effect", outcome.Mutant.Coverage);
+            Assert.Contains("outbox", outcome.Hint);
+            Assert.Equal(Desk, outcome.Mutant.Location?.File);
+            Assert.Equal(outcome.Mutant.Original, File.ReadLines(Desk).ElementAt(outcome.Mutant.Location!.Line - 1).Trim());
+        });
+
+        static InvokeIrreversibleToolOutbox[] Commit(OrgSpec org)
+        {
+            var actor = org.Actors.Single();
+            var envelope = new OrgEnvelope("e", "T1", "SupportAgent", actor.Name, "DraftResolution",
+                new Dictionary<string, object?> { ["ticket_id"] = "T1", ["refund_usd"] = 40, ["reply"] = "ok" });
+            var turn = new OrgStepKernel(org).BeginTurn(actor, "T1", ActorInstanceState.CreateInitial(actor), envelope);
+            var result = Assert.IsType<Committed>(turn.Advance());
+            Assert.Equal(40, result.NewState.Fields["refund_usd"]);
+            return result.Outbox.OfType<InvokeIrreversibleToolOutbox>().ToArray();
+        }
+
+        Assert.Equal(40, Assert.Single(Commit(spec)).NamedArgs["amount_usd"]);
+        Assert.Equal(250, Assert.Single(Commit(changed.Mutant.Spec)).NamedArgs["amount_usd"]);
+        var calls = Commit(duplicate.Mutant.Spec);
+        Assert.Equal(2, calls.Length);
+        Assert.NotEqual(calls[0].IdempotencyKey, calls[1].IdempotencyKey);
+
+        var wrongState = AorgParser.Parse(File.ReadAllText(Desk).Replace("refund_usd = d.refund_usd", "refund_usd = 250"));
+        Assert.Equal("HighRefundRequiresManager", OrgModelChecker.Verify(wrongState, wrongState.Verifications.Single()).ViolatedProperty);
+    }
+
+    private const string Dispatch = """
+        org Dispatch version "1" {
+          msg Task(id: Id, generation: Int, digest: Hash)
+          msg Done(id: Id, value: Int)
+          role Owner { sla: 1h on_timeout -> default_reject }
+          role Reviewer { sla: 1h on_timeout -> default_reject }
+          decision Required(flag: Bool) -> Set<Role> by table(first) {
+            when flag => {Owner}
+            when true => {}
+          }
+          tool Cache { effect: read_only op get(id: Id) -> Int }
+          tool Sink { effect: external_irreversible op write(n: Int, enabled: Bool) -> Str }
+          actor Sender keyed_by(id: Id) {
+            state { seen: Int = 1 current: Str = "" signers: Set<Role> = {} }
+            on m: Task from World {
+              let x = call Cache.get(id)
+              require m.generation == seen && x > 0
+              if m.digest != current {
+                request_approval {Owner, Reviewer} on_hash m.digest
+                escalate Owner reason "changed"
+              } else {
+                require Owner in signers
+                seen = m.generation + 1
+                call Sink.write(seen, true)
+                emit Done(id, seen) -> Receiver
+              }
+            }
+          }
+          actor Receiver keyed_by(id: Id) { on m: Done from Sender { require true } }
+          actor Other keyed_by(id: Id) { on m: Done from Sender { require true } }
+          actor WrongSource keyed_by(id: Id) { on m: Done from World { require true } }
+          verify V { bounds { Id: {"K"} } invariant Valid: always forall s in Sender: s.seen >= 0 }
+        }
+        """;
+
+    [Fact]
+    public void GovernanceRoutingAndOrder_AreLocalTypedEdits()
+    {
+        var spec = AorgParser.Parse(Dispatch);
+        var mutants = SpecMutator.Generate(spec);
+        Assert.All(mutants, m =>
+        {
+            Assert.Same(spec.Verifications, m.Spec.Verifications);
+            Assert.NotNull(m.Location);
+        });
+        string[] Changes(string op) => mutants.Where(m => m.Operator == op).Select(m => m.Mutated).ToArray();
+
+        Assert.Equal(["require true && x > 0", "if false { … } else { … }"], Changes(SpecMutator.StaleRevision));
+        Assert.Equal(["request_approval {Reviewer} on_hash m.digest", "request_approval {Owner} on_hash m.digest",
+            "require true", "{}"], Changes(SpecMutator.DropApprovalRequirement));
+        Assert.Equal(["request_approval {Owner, Reviewer} on_hash \"__mutated__\""], Changes(SpecMutator.ChangeApprovalPayload));
+        Assert.Single(Changes(SpecMutator.DropEscalate));
+        Assert.Equal(["emit Done(id, seen) -> Other", "emit Done(id, seen) -> External"], Changes(SpecMutator.ChangeRecipient));
+        Assert.Equal(["call Sink.write(seen, true); call Sink.write(seen, true)"], Changes(SpecMutator.DuplicateToolCall));
+        Assert.Equal(["call Sink.write(1, true)", "call Sink.write(0, true)", "call Sink.write(seen, false)"],
+            Changes(SpecMutator.ChangeToolArgument));
+        Assert.Equal(["escalate Owner reason \"changed\"; request_approval {Owner, Reviewer} on_hash m.digest",
+            "call Sink.write(seen, true); seen = m.generation + 1", "emit Done(id, seen) -> Receiver; call Sink.write(seen, true)"],
+            Changes(SpecMutator.ReorderActions));
+    }
+
+    [Fact]
+    public void StaleResponsesAndMissingEscalation_AreKilledByDifferentProperties()
+    {
+        var spec = AorgParser.Parse("""
+            org Queue version "1" {
+              msg Result(id: Id, generation: Int)
+              role Lead { sla: 1h on_timeout -> default_reject }
+              actor Gate keyed_by(id: Id) {
+                state { expected: Int = 2 accepted: Int = 2 stale: Bool = false }
+                on r: Result from World {
+                  if r.generation != expected {
+                    stale = true
+                    escalate Lead reason "retry"
+                  } else {
+                    accepted = r.generation
+                  }
+                }
+              }
+              verify V {
+                bounds { Id: {"K"} generation: {1, 2} }
+                world_emit World : Result -> Gate
+                invariant Latest: always forall g in Gate: g.accepted == g.expected
+                invariant Notify: always forall g in Gate: g.stale implies g.escalated
+              }
+            }
+            """);
+        var report = MutationTester.Run(spec, new MutationOptions(
+            Operators: new HashSet<string> { SpecMutator.StaleRevision, SpecMutator.DropEscalate }));
+        Assert.True(report.Complete, report.BaselineFailure);
+        Assert.Equal("V.Latest", report.Outcomes.Single(o => o.Mutant.Operator == SpecMutator.StaleRevision).KilledBy);
+        Assert.Equal("V.Notify", report.Outcomes.Single(o => o.Mutant.Operator == SpecMutator.DropEscalate).KilledBy);
+    }
+
+    [Theory]
+    [InlineData("n = 2147483647 + 1", "ContractViolation", "")]
+    [InlineData("emit Tick(id) -> A emit Tick(id) -> A", "MailboxLimitExceeded", "")]
+    [InlineData("n = n + 1 emit Tick(id) -> A", "StateLimitExceeded", "")]
+    [InlineData("n = n + 1 emit Tick(id) -> A", "StateLimitExceeded", "domain D { actors: [A] }")]
+    public void InvalidOrLimitedMutants_AreNotProtection(string body, string reason, string domain)
+    {
+        var spec = AorgParser.Parse($$"""
+            org Limited version "1" {
+              msg Tick(id: Id)
+              actor A keyed_by(id: Id) {
+                state { n: Int = 0 }
+                on m: Tick from World | A { require false {{body}} }
+              }
+              {{domain}}
+              verify V {
+                bounds { Id: {"K"} MaxMailboxes: {1} }
+                world_emit World : Tick -> A
+                invariant Nonnegative: always forall a in A: a.n >= 0
+              }
+            }
+            """);
+        var report = MutationTester.Run(spec, new MutationOptions(
+            Operators: new HashSet<string> { SpecMutator.DropRequire }, MaxStates: 20));
+        Assert.True(report.BaselinePassed, report.BaselineFailure);
+        var result = Assert.Single(report.Outcomes);
+        Assert.Equal("inconclusive", result.Status);
+        Assert.Contains(reason, result.Detail);
+        Assert.Null(result.KilledBy);
+        Assert.Equal(0, report.Killed);
+        Assert.False(report.Complete);
+        Assert.Null(report.Score);
+    }
+
+    [Fact]
+    public void InvalidDecisionAndEmptySelections_AreUnscored()
+    {
+        var spec = AorgParser.Parse(Dispatch.Replace("table(first)", "table(unique)")
+            .Replace("when flag =>", "when flag == true =>").Replace("when true =>", "when flag == false =>"));
+        var invalid = MutationTester.Run(spec, new MutationOptions(
+            Operators: new HashSet<string> { SpecMutator.RelationalInvert }));
+        Assert.True(invalid.BaselinePassed, invalid.BaselineFailure);
+        var rows = invalid.Outcomes.Where(o => o.Mutant.Context.StartsWith("decision")).ToList();
+        Assert.Equal(2, rows.Count);
+        Assert.All(rows, o => Assert.Equal("inconclusive", o.Status));
+        Assert.Null(invalid.Score);
+
+        var empty = MutationTester.Run(spec, new MutationOptions(Operators: new HashSet<string> { SpecMutator.DropStashUntil }));
+        Assert.True(empty.BaselinePassed);
+        Assert.Empty(empty.Outcomes);
+        Assert.Null(empty.Score);
+    }
+
+    [Fact]
+    public async Task Cli_ExposesSourceAndCoverage_AndCannotPassAnIncompleteRun()
+    {
+        using var stdout = new StringWriter();
+        using var stderr = new StringWriter();
+        string[] args = ["mutate", Desk, "--operators", "duplicate-tool-call", "--json"];
+        Assert.Equal(1, await AorgCliRunner.RunAsync(args, stdout, stderr));
+        using var json = JsonDocument.Parse(stdout.ToString());
+        Assert.True(json.RootElement.GetProperty("complete").GetBoolean());
+        Assert.All(json.RootElement.GetProperty("mutants").EnumerateArray(), mutant =>
+        {
+            Assert.Equal("effect", mutant.GetProperty("coverage").GetString());
+            Assert.Equal(Desk, mutant.GetProperty("location").GetProperty("file").GetString());
+            Assert.Contains("outbox", mutant.GetProperty("hint").GetString());
+        });
+
+        stdout.GetStringBuilder().Clear();
+        Assert.Equal(1, await AorgCliRunner.RunAsync([.. args, "--max-mutants", "1", "--allow-survivors"], stdout, stderr));
+        using var partial = JsonDocument.Parse(stdout.ToString());
+        Assert.False(partial.RootElement.GetProperty("complete").GetBoolean());
+        Assert.Equal(2, partial.RootElement.GetProperty("totalMutants").GetInt32());
+        Assert.Equal(JsonValueKind.Null, partial.RootElement.GetProperty("score").ValueKind);
+    }
+}
