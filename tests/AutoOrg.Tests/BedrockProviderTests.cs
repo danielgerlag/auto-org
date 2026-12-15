@@ -1000,6 +1000,303 @@ public class BedrockProviderTests
         Assert.Contains("EchoAgent", ex.Message, StringComparison.Ordinal);
     }
 
+    [Fact]
+    public void RetrySettings_DefaultToAdaptive_HonorTomlAndEnv_AndValidate()
+    {
+        var keys = new[] { "AWS_RETRY_MODE", "AWS_MAX_ATTEMPTS" };
+        var saved = keys.ToDictionary(k => k, Environment.GetEnvironmentVariable);
+        try
+        {
+            foreach (var key in keys)
+                Environment.SetEnvironmentVariable(key, null);
+
+            var defaultSettings = BedrockSettings.FromConfig(BedrockConfig(("region", "us-west-2")));
+            Assert.Null(defaultSettings.RetryMode);
+            Assert.Null(defaultSettings.MaxRetries);
+            var defaultSdk = AmazonBedrockConverseClient.BuildConfig(defaultSettings);
+            Assert.Equal(Amazon.Runtime.RequestRetryMode.Adaptive, defaultSdk.RetryMode);
+            Assert.Equal(AmazonBedrockConverseClient.DefaultMaxRetries, defaultSdk.MaxErrorRetry);
+
+            Environment.SetEnvironmentVariable("AWS_RETRY_MODE", "standard");
+            Environment.SetEnvironmentVariable("AWS_MAX_ATTEMPTS", "4");
+            var envSettings = BedrockSettings.FromConfig(BedrockConfig(("region", "us-west-2")));
+            Assert.Equal("standard", envSettings.RetryMode);
+            Assert.Equal(3, envSettings.MaxRetries);
+            var envSdk = AmazonBedrockConverseClient.BuildConfig(envSettings);
+            Assert.Equal(Amazon.Runtime.RequestRetryMode.Standard, envSdk.RetryMode);
+            Assert.Equal(3, envSdk.MaxErrorRetry);
+
+            var tomlSettings = BedrockSettings.FromConfig(BedrockConfig(
+                ("region", "us-west-2"), ("retry_mode", "adaptive"), ("max_retries", "7")));
+            Assert.Equal("adaptive", tomlSettings.RetryMode);
+            Assert.Equal(7, tomlSettings.MaxRetries);
+            var tomlSdk = AmazonBedrockConverseClient.BuildConfig(tomlSettings);
+            Assert.Equal(Amazon.Runtime.RequestRetryMode.Adaptive, tomlSdk.RetryMode);
+            Assert.Equal(7, tomlSdk.MaxErrorRetry);
+
+            var badModeCfg = new OrgRuntimeConfig(
+                new Dictionary<string, ModelTierBinding> { ["writer"] = new("amazon.nova-lite-v1:0", "converse", "bedrock") },
+                new Dictionary<string, DecisionTierBinding>(),
+                OrgRuntimeConfig.Section("bedrock", ("region", "us-west-2"), ("retry_mode", "bogus")));
+            Assert.Throws<OrgBindingsValidationException>(() => new BedrockChatDriver(badModeCfg).Validate(badModeCfg));
+
+            var badRetriesCfg = new OrgRuntimeConfig(
+                new Dictionary<string, ModelTierBinding> { ["writer"] = new("amazon.nova-lite-v1:0", "converse", "bedrock") },
+                new Dictionary<string, DecisionTierBinding>(),
+                OrgRuntimeConfig.Section("bedrock", ("region", "us-west-2"), ("max_retries", "-1")));
+            Assert.Throws<OrgBindingsValidationException>(() => new BedrockChatDriver(badRetriesCfg).Validate(badRetriesCfg));
+        }
+        finally
+        {
+            foreach (var (key, value) in saved)
+                Environment.SetEnvironmentVariable(key, value);
+        }
+    }
+
+    [Fact]
+    public async Task Converse_RetriesThrottlingAndServiceUnavailable_ThenSucceeds()
+    {
+        var handler = new SequenceHandler(
+            (HttpStatusCode.TooManyRequests, """{"message":"Too many requests"}""", "ThrottlingException"),
+            (HttpStatusCode.ServiceUnavailable, """{"message":"Service unavailable"}""", "ServiceUnavailableException"),
+            (HttpStatusCode.OK, """{"output":{"message":{"role":"assistant","content":[{"text":"recovered"}]}},"stopReason":"end_turn","usage":{"inputTokens":4,"outputTokens":2}}""", null));
+        var config = AmazonBedrockConverseClient.BuildConfig(new BedrockSettings(
+            "us-west-2", null, "https://bedrock-runtime.test.invalid", "test-bedrock-key", "adaptive", 3));
+        config.HttpClientFactory = new CaptureHttpClientFactory(handler);
+        using var client = new AmazonBedrockConverseClient(new AmazonBedrockRuntimeClient(config), ownsInner: true);
+
+        var result = await client.ConverseAsync(new BedrockConverseCall
+        {
+            ModelId = "us.amazon.nova-micro-v1:0",
+            Messages = [new BedrockMessage("user", [new BedrockTextBlock("hi")])],
+            MaxTokens = 16
+        });
+
+        Assert.Equal("recovered", result.Text);
+        Assert.Equal(3, handler.Calls);
+    }
+
+    [Fact]
+    public async Task ConverseStream_RetriesMidStreamThrottlingWithBackoff_ThenSucceeds()
+    {
+        var config = AmazonBedrockConverseClient.BuildConfig(new BedrockSettings(
+            "us-west-2", null, "https://bedrock-runtime.test.invalid", "test-bedrock-key", "adaptive", 3));
+        using var client = new AmazonBedrockConverseClient(new AmazonBedrockRuntimeClient(config), ownsInner: true);
+        var delays = new List<TimeSpan>();
+        client.NextJitter = () => 1.0;
+        client.DelayAsync = (d, _) => { delays.Add(d); return Task.CompletedTask; };
+
+        var streamCalls = 0;
+        var events = new List<BedrockStreamEvent>();
+        await foreach (var ev in client.ConverseStreamCoreAsync(_ =>
+        {
+            var n = Interlocked.Increment(ref streamCalls);
+            return Task.FromResult<(IDisposable?, IAsyncEnumerable<object>)>((null, FakeStream(n <= 2)));
+        }, maxStreamRetries: 3))
+        {
+            events.Add(ev);
+        }
+
+        Assert.Equal(3, streamCalls);
+        Assert.Equal(2, delays.Count);
+        Assert.True(delays[1] > delays[0], $"Expected exponential backoff, got {delays[0]} then {delays[1]}.");
+        Assert.Contains(events, e => e is BedrockTextDelta { Text: "ok-after-throttle" });
+
+        static async IAsyncEnumerable<object> FakeStream(bool failWithThrottle)
+        {
+            await Task.Yield();
+            if (failWithThrottle)
+                throw new ThrottlingException("Too many requests inside stream");
+            yield return new ContentBlockDeltaEvent { Delta = new ContentBlockDelta { Text = "ok-after-throttle" } };
+            yield return new MessageStopEvent { StopReason = StopReason.End_turn };
+        }
+    }
+
+    [Fact]
+    public async Task Engine_BedrockThrottling_InActorOutbox_LogsRetriesDeadLettersAndEscalates()
+    {
+        const string src = """
+            org BedrockThrottleOrg {
+              msg Ticket(run_id: Id, body: Str)
+              msg Draft(run_id: Id, text: Str)
+              role SupportLead { sla: 1h on_timeout -> default_reject }
+
+              actor TriageDesk keyed_by(run_id: Id) {
+                state { routed: Bool = false }
+                on t: Ticket from External {
+                  require !routed
+                  routed = true
+                  emit Ticket(run_id, t.body) -> SupportAgent
+                }
+              }
+
+              agent SupportAgent {
+                harness { model: tier("support-llm"), max_turns: 3 }
+                memory_groups: []
+                tools: []
+                decisions: []
+                receives: [Ticket]
+                emits: [Draft -> External]
+                escalates_to: SupportLead
+                directive: "draft a reply"
+              }
+            }
+            """;
+        var spec = AorgParser.Parse(src);
+        var bundle = OrgBundle.Build(spec, src);
+        var cfg = new OrgRuntimeConfig(
+            ModelTiers: new Dictionary<string, ModelTierBinding>
+            {
+                ["support-llm"] = new("us.amazon.nova-micro-v1:0", "converse", "bedrock")
+            },
+            DecisionTiers: new Dictionary<string, DecisionTierBinding>(),
+            Providers: OrgRuntimeConfig.Section("bedrock", ("region", "us-west-2")));
+
+        var throttled = true;
+        var emitted = false;
+        var fake = new FakeBedrock
+        {
+            Responder = _ =>
+            {
+                if (throttled)
+                    throw new BedrockConverseException(
+                        "ThrottlingException",
+                        "Too many requests, please wait before trying again.",
+                        contentFiltered: false,
+                        statusCode: 429);
+                if (!emitted)
+                {
+                    emitted = true;
+                    return new BedrockConverseResult(
+                        "",
+                        [new BedrockToolUse("tu-1", "emit_Draft_to_External",
+                            new Dictionary<string, object?> { ["run_id"] = "run-1", ["text"] = "resolved" })],
+                        "tool_use", 12, 4);
+                }
+                return new BedrockConverseResult("done", [], "end_turn", 5, 1);
+            }
+        };
+
+        var logs = new List<string>();
+        await using var engine = new OrgFabricEngine(
+            bundle, ProofPolicy.UnsafeUnverified, cfg, [], new AutoApproveHumanHandler(),
+            modelDrivers: [new BedrockChatDriver(cfg, fake)])
+        {
+            OutboxMaxAttempts = 2,
+            OnErrorLog = line => { lock (logs) logs.Add(line); }
+        };
+
+        // Attempt 1: throttled -> logged, NOT silently dropped/acknowledged, recorded as failed outbox attempt.
+        await Assert.ThrowsAsync<BedrockConverseException>(() =>
+            engine.SubmitExternalAsync("C-THROTTLE-1", "External", "TriageDesk", "Ticket",
+                new Dictionary<string, object?> { ["run_id"] = "run-1", ["body"] = "help" }));
+
+        Assert.Contains(logs, l => l.Contains("[autoorg.agent]", StringComparison.Ordinal)
+            && l.Contains("SupportAgent", StringComparison.Ordinal)
+            && l.Contains("ThrottlingException", StringComparison.Ordinal)
+            && l.Contains("429", StringComparison.Ordinal));
+        Assert.Contains(engine.FlightLog, f => f.CorrelationId == "C-THROTTLE-1" && f.EventKind == "AGENT_ERROR");
+        Assert.Contains(engine.FlightLog, f => f.CorrelationId == "C-THROTTLE-1" && f.EventKind == "OUTBOX_BATCH_RETRY_FAILED");
+        Assert.Empty(await engine.ListDeadOutboxBatchesAsync());
+
+        // Attempt 2 via outbox recovery: reaches OutboxMaxAttempts -> dead-lettered AND escalated to SupportLead.
+        await engine.RecoverPendingOutboxesAsync(isolateFailures: true);
+
+        var dead = await engine.ListDeadOutboxBatchesAsync();
+        var deadBatch = Assert.Single(dead);
+        Assert.Equal("TriageDesk", deadBatch.ActorName);
+        Assert.Equal("run-1", deadBatch.Key);
+        Assert.Contains(engine.FlightLog, f => f.CorrelationId == "C-THROTTLE-1" && f.EventKind == "OUTBOX_BATCH_DEAD");
+        Assert.Contains(engine.FlightLog, f => f.CorrelationId == "C-THROTTLE-1" && f.EventKind == "AGENT_ERROR_ESCALATE");
+        Assert.Contains("SupportLead:C-THROTTLE-1:ModelError:BedrockConverseException", engine.Escalations);
+        Assert.Contains(logs, l => l.Contains("[autoorg.outbox]", StringComparison.Ordinal) && l.Contains("dead-lettered", StringComparison.Ordinal));
+
+        // Requeue once throttling clears -> agent completes and emits Draft.
+        throttled = false;
+        var (changed, found, _, _) = await engine.RequeueDeadOutboxBatchAsync(deadBatch.Batch.BatchId);
+        Assert.True(changed && found);
+        await engine.RecoverPendingOutboxesAsync();
+
+        Assert.Empty(await engine.ListDeadOutboxBatchesAsync());
+        Assert.Contains(engine.GetExternalOutputs("C-THROTTLE-1"), o => o.MsgType == "Draft" && Equals(o.Payload["text"], "resolved"));
+    }
+
+    [Fact]
+    public async Task Engine_BedrockThrottling_DirectAgent_LogsAndEscalates()
+    {
+        const string src = """
+            org DirectThrottleOrg {
+              msg Ping(body: Str)
+              role Admin { sla: 1h on_timeout -> default_reject }
+              agent EchoAgent {
+                harness { model: tier("writer"), max_turns: 2 }
+                memory_groups: []
+                tools: []
+                decisions: []
+                receives: [Ping]
+                emits: []
+                escalates_to: Admin
+                directive: "echo"
+              }
+            }
+            """;
+        var spec = AorgParser.Parse(src);
+        var bundle = OrgBundle.Build(spec, src);
+        var cfg = new OrgRuntimeConfig(
+            ModelTiers: new Dictionary<string, ModelTierBinding>
+            {
+                ["writer"] = new("us.amazon.nova-micro-v1:0", "converse", "bedrock")
+            },
+            DecisionTiers: new Dictionary<string, DecisionTierBinding>(),
+            Providers: OrgRuntimeConfig.Section("bedrock", ("region", "us-west-2")));
+
+        var fake = new FakeBedrock
+        {
+            Responder = _ => throw new BedrockConverseException(
+                "ThrottlingException",
+                "Too many requests",
+                contentFiltered: false,
+                statusCode: 429)
+        };
+
+        var logs = new List<string>();
+        await using var engine = new OrgFabricEngine(
+            bundle, ProofPolicy.UnsafeUnverified, cfg, [], new AutoApproveHumanHandler(),
+            modelDrivers: [new BedrockChatDriver(cfg, fake)])
+        {
+            OnErrorLog = line => { lock (logs) logs.Add(line); }
+        };
+
+        await engine.SubmitExternalAsync("C-DIRECT-THROTTLE", "External", "EchoAgent", "Ping",
+            new Dictionary<string, object?> { ["body"] = "hi" });
+
+        Assert.Contains(logs, l => l.Contains("[autoorg.agent]", StringComparison.Ordinal)
+            && l.Contains("EchoAgent", StringComparison.Ordinal)
+            && l.Contains("ThrottlingException", StringComparison.Ordinal));
+        Assert.Contains(engine.FlightLog, f => f.CorrelationId == "C-DIRECT-THROTTLE" && f.EventKind == "AGENT_ERROR");
+        Assert.Contains(engine.FlightLog, f => f.CorrelationId == "C-DIRECT-THROTTLE" && f.EventKind == "AGENT_ERROR_ESCALATE");
+        Assert.Contains("Admin:C-DIRECT-THROTTLE:ModelError:BedrockConverseException", engine.Escalations);
+    }
+
+    private sealed class SequenceHandler(params (HttpStatusCode Status, string Body, string? ErrorType)[] responses) : HttpMessageHandler
+    {
+        private int _index;
+        public int Calls => _index;
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            var i = Math.Min(Interlocked.Increment(ref _index) - 1, responses.Length - 1);
+            var (status, body, errorType) = responses[i];
+            var resp = new HttpResponseMessage(status)
+            {
+                Content = new StringContent(body, System.Text.Encoding.UTF8, "application/json")
+            };
+            if (!string.IsNullOrEmpty(errorType))
+                resp.Headers.Add("x-amzn-errortype", errorType);
+            return Task.FromResult(resp);
+        }
+    }
+
     private sealed class FakeBedrock : IBedrockConverseClient
     {
         public Func<BedrockConverseCall, BedrockConverseResult>? Responder { get; set; }

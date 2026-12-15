@@ -21,7 +21,13 @@ public enum BedrockAuthMethod
 /// credential chain are not used.
 /// </para>
 /// </summary>
-public sealed record BedrockSettings(string Region, string? Profile, string? EndpointUrl, string? ApiKey = null)
+public sealed record BedrockSettings(
+    string Region,
+    string? Profile,
+    string? EndpointUrl,
+    string? ApiKey = null,
+    string? RetryMode = null,
+    int? MaxRetries = null)
 {
     public const string ApiKeyEnvironmentVariable = "AWS_BEARER_TOKEN_BEDROCK";
 
@@ -37,16 +43,31 @@ public sealed record BedrockSettings(string Region, string? Profile, string? End
         var profile = Clean(config.ProviderValue("bedrock", "profile"));
         var endpoint = First(config.ProviderValue("bedrock", "endpoint_url"), Environment.GetEnvironmentVariable("BEDROCK_ENDPOINT_URL"));
         var apiKey = First(config.ProviderValue("bedrock", "api_key"), Environment.GetEnvironmentVariable(ApiKeyEnvironmentVariable));
+        var retryMode = First(config.ProviderValue("bedrock", "retry_mode"), Environment.GetEnvironmentVariable("AWS_RETRY_MODE"));
+        int? maxRetries = ParseMaxRetries(config.ProviderValue("bedrock", "max_retries"), Environment.GetEnvironmentVariable("AWS_MAX_ATTEMPTS"));
         return new BedrockSettings(
             region,
             profile.Length == 0 ? null : profile,
             endpoint.Length == 0 ? null : endpoint,
-            apiKey.Length == 0 ? null : apiKey);
+            apiKey.Length == 0 ? null : apiKey,
+            retryMode.Length == 0 ? null : retryMode,
+            maxRetries);
+    }
+
+    private static int? ParseMaxRetries(string? configValue, string? envMaxAttempts)
+    {
+        var cleaned = Clean(configValue);
+        if (cleaned.Length > 0 && int.TryParse(cleaned, out var parsed) && parsed >= 0)
+            return parsed;
+        var envCleaned = Clean(envMaxAttempts);
+        if (envCleaned.Length > 0 && int.TryParse(envCleaned, out var attempts) && attempts >= 1)
+            return attempts - 1;
+        return null;
     }
 
     /// <summary>Keeps the API key out of logs and diagnostics.</summary>
     public override string ToString() =>
-        $"BedrockSettings {{ Region = {Region}, Profile = {Profile}, EndpointUrl = {EndpointUrl}, AuthMethod = {AuthMethod}, ApiKey = {(ApiKey is null ? "" : "***")} }}";
+        $"BedrockSettings {{ Region = {Region}, Profile = {Profile}, EndpointUrl = {EndpointUrl}, AuthMethod = {AuthMethod}, ApiKey = {(ApiKey is null ? "" : "***")}, RetryMode = {RetryMode}, MaxRetries = {MaxRetries} }}";
 
     private static string First(params string?[] values)
     {
