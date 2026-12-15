@@ -17,8 +17,13 @@ public sealed record SourceSpan(int Line, int Column, int EndLine, int EndColumn
 public static class AorgSourceMap
 {
     private static readonly ConditionalWeakTable<object, SourceSpan> Spans = new();
+    private static readonly ConditionalWeakTable<NamedAssertion, SourceSpan> Targets = new();
 
     public static void Record(object node, SourceSpan span) => Spans.AddOrUpdate(node, span);
 
     public static SourceSpan? Get(object? node) => node is not null && Spans.TryGetValue(node, out var span) ? span : null;
+
+    internal static void RecordTarget(NamedAssertion assertion, SourceSpan span) => Targets.Add(assertion, span);
+
+    internal static SourceSpan? GetTarget(NamedAssertion assertion) => Targets.TryGetValue(assertion, out var span) ? span : null;
 }

@@ -181,6 +181,11 @@ public static class InductiveInvariantProver
         var boundedOnly = new List<string>();
         var notes = new List<string>();
 
+        foreach (var error in ProofReferenceBinder.Analyze(spec))
+            obligations.Add(new("binding", error.Subject, InductionStatus.Unsupported, error.ToString()));
+        if (obligations.Count > 0)
+            return new(spec.Name, false, "not run", obligations, boundedOnly, notes, sw.ElapsedMilliseconds, 0);
+
         var reason = "";
         var solver = options.Solver ?? SmtSolverLocator.Locate(out reason);
         if (solver is null)
@@ -203,11 +208,6 @@ public static class InductiveInvariantProver
                     if (inv.TargetCollection == "__global__")
                     {
                         boundedOnly.Add($"{v.Name}.{inv.Name}: correlation-scoped global invariant (cost/tokens/agent steps) — bounded model checking only");
-                        continue;
-                    }
-                    if (spec.Actors.All(a => a.Name != inv.TargetCollection))
-                    {
-                        boundedOnly.Add($"{v.Name}.{inv.Name}: quantifies over '{inv.TargetCollection}', which is not an actor — bounded model checking only");
                         continue;
                     }
                     var list = invariantsByActor.TryGetValue(inv.TargetCollection, out var l) ? l : invariantsByActor[inv.TargetCollection] = [];
@@ -1207,7 +1207,15 @@ public static class InductiveInvariantProver
                     foreach (var text in options.CandidateProposer(req) ?? [])
                     {
                         if (string.IsNullOrWhiteSpace(text)) continue;
-                        try { proposed.Add(AorgParser.ParseExpression(text.Trim())); }
+                        try
+                        {
+                            var expr = AorgParser.ParseExpression(text.Trim());
+                            var lemma = new NamedAssertion("proposal", v, actor.Name, expr);
+                            if (ProofReferenceBinder.AnalyzeAssertion(spec, lemma, "lemma").FirstOrDefault() is { } error)
+                                Notes.Add($"{actor.Name}: ignored proposed lemma `{text.Trim()}` ({error})");
+                            else
+                                proposed.Add(expr);
+                        }
                         catch (FormatException ex) { Notes.Add($"{actor.Name}: ignored proposed lemma `{text.Trim()}` ({ex.Message})"); }
                     }
                 }

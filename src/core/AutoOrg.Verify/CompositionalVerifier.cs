@@ -46,6 +46,10 @@ public static class CompositionalVerifier
                 sw.ElapsedMilliseconds);
         }
 
+        // Bind before projection: a misspelled target belongs to no domain, not even the residual one.
+        var errors = ProofReferenceBinder.Analyze(spec, verify);
+        if (errors.Count > 0)
+            return new(spec.Name, false, [], errors.Select(e => e.ToString()).ToList(), 0, sw.ElapsedMilliseconds);
         if (verify.HasMonitors)
             return new(spec.Name, false, [], [], 0, sw.ElapsedMilliseconds)
             {

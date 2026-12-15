@@ -295,7 +295,7 @@ public sealed class RecurringSemanticsTests
         Assert.False(SymbolicBackends.RunApalache(spec, verify).Passed);
         var domain = new DomainDecl("Orders", [], [], [], ["Job"], [], [], []);
         Assert.False(CompositionalVerifier.Verify(spec with { DomainDecls = [domain] }, verify).Passed);
-        Assert.Equal("InvalidProperty", Check(Mixed.Replace("in Job: whenever false", "in Jobs: whenever false")).FailureKind);
+        Assert.Equal("InvalidProofReference", Check(Mixed.Replace("in Job: whenever false", "in Jobs: whenever false")).FailureKind);
     }
 
     [Fact]

@@ -8,20 +8,20 @@ namespace AutoOrg.Verify.Induction;
 /// keyed or singleton actors (optionally reentrant), optional agents as senders, no enums, any number of `verify`
 /// blocks and domains (including multi-domain assume/guarantee contracts), message handlers with non-overlapping
 /// explicit senders (world senders, roles, actors, or agents) plus `timer` and `reminder` handlers, state of type
-/// Int/Float/Double/Bool/Str/Set&lt;Str&gt;, scalar message fields (including Double/Decimal/Int64),
+/// Int/Float/Double/Bool/Str/Set&lt;Str&gt;/Set&lt;Role&gt;, scalar message fields (including Double/Decimal/Int64),
 /// first/unique/utility/collect/protocol decisions, and only these statements: `require`, assignment (and `+=`), `if`,
 /// `decide`, `judge`, `extern`, `call`, `emit`, `stash_until`, `request_approval`, `schedule_timer`, `cancel_timer`,
-/// `schedule_reminder` and `cancel_reminder`.
+/// `schedule_reminder`, `cancel_reminder`, `append`, `curate` and `escalate`.
 /// <para>
 /// Proof certificates only let an unbounded (induction) proof count toward `strict_formal` when the spec lies in this
-/// fragment: outside it the prover's claims have no independent soundness check. The rule is structural and spec-level;
-/// it never looks at example names or domain-specific content. A test asserts every generated fuzz spec is inside it,
-/// so widening the generator is the way to widen the fragment.
+/// fragment. This is a structural, spec-level coverage check, not evidence that a particular program was fuzzed.
+/// Widen the generator and exercise proved claims on the runtime kernel before widening this list. Outbox-only
+/// statements are covered for actor-state preservation, not the behavior of downstream services.
 /// </para>
 /// </summary>
 public static class InductionFuzzFragment
 {
-    private static readonly HashSet<string> StateTypes = new(StringComparer.Ordinal) { "Int", "Float", "Double", "Bool", "Str", "Set<Str>" };
+    private static readonly HashSet<string> StateTypes = new(StringComparer.Ordinal) { "Int", "Float", "Double", "Bool", "Str", "Set<Str>", "Set<Role>" };
     private static readonly HashSet<string> MessageFieldTypes = new(StringComparer.Ordinal) { "Id", "Int", "Float", "Double", "Decimal", "Int64", "Bool", "Str", "Hash" };
 
     /// <summary>Why <paramref name="spec"/> lies outside the fuzz-validated fragment (empty when it is inside).</summary>
@@ -73,7 +73,7 @@ public static class InductionFuzzFragment
             switch (s)
             {
                 case RequireStmt or AssignStmt or LetDecideStmt or LetJudgeStmt or LetExternStmt or LetCallStmt
-                    or EmitStmt or StashUntilStmt or RequestApprovalStmt
+                    or EmitStmt or StashUntilStmt or RequestApprovalStmt or AppendMemoryStmt or CurateMemoryStmt or EscalateStmt
                     or ScheduleTimerStmt or CancelTimerStmt or ScheduleReminderStmt or CancelReminderStmt:
                     break;
                 case IfStmt i:

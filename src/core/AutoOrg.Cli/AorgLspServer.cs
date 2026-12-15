@@ -213,6 +213,11 @@ public sealed class AorgLspServer(Stream input, Stream output)
             var staticDiags = StaticAnalyzer.Analyze(spec);
             foreach (var d in staticDiags)
             {
+                if (SpanRange(d.Location, lines) is { } range)
+                {
+                    diagnostics.Add(Diag(range, d.Severity == "ERROR" ? 1 : 2, d.Code, d.Message, null));
+                    continue;
+                }
                 var lineIdx = FindBestLineForDiagnostic(d.Message, lines, symbols);
                 diagnostics.Add(MakeDiagnostic(lineIdx, 0, Math.Max(1, lines[Math.Min(lineIdx, lines.Length - 1)].TrimEnd('\r').Length),
                     d.Severity == "ERROR" ? 1 : 2, d.Code, d.Message));

@@ -1,6 +1,9 @@
 namespace AutoOrg.Core;
 
-public sealed record StaticDiagnostic(string Severity, string Code, string Message);
+public sealed record StaticDiagnostic(string Severity, string Code, string Message)
+{
+    public SourceSpan? Location { get; init; }
+}
 
 public static class StaticAnalyzer
 {
@@ -231,13 +234,6 @@ public static class StaticAnalyzer
                     diags.Add(new StaticDiagnostic("ERROR", "AORG023",
                         $"Domain '{d.Name}' lists actor '{a}' under `agents:`; list it under `actors:`."));
 
-                foreach (var m in d.ExportsMsgs.Concat(d.ImportsMsgs))
-                {
-                    if (!msgNames.Contains(m))
-                        diags.Add(new StaticDiagnostic("ERROR", "AORG023",
-                            $"Domain '{d.Name}' references undeclared message '{m}' in its interface."));
-                }
-
                 // AORG023: every `assume` must be discharged by a peer domain's `guarantee` (never self-discharged)
                 var peerGuarantees = spec.Domains.Where(p => p.Name != d.Name).SelectMany(p => p.Guarantees).ToHashSet(StringComparer.Ordinal);
                 foreach (var assump in d.Assumes)
@@ -251,10 +247,8 @@ public static class StaticAnalyzer
                 // (Semantic discharge — guarantee proofs and assumption entailment — is done by `aorg prove`.)
                 foreach (var c in d.ContractList)
                 {
-                    if (!msgNames.Contains(c.MsgType))
-                        diags.Add(new StaticDiagnostic("ERROR", "AORG023",
-                            $"Domain '{d.Name}' {c.Kind} '{c.Name}' quantifies over undeclared message '{c.MsgType}'."));
-                    else if (c.Kind == DomainContract.GuaranteeKind && !d.ExportsMsgs.Contains(c.MsgType))
+                    if (!msgNames.Contains(c.MsgType)) continue; // Reported by ProofReferenceBinder.
+                    if (c.Kind == DomainContract.GuaranteeKind && !d.ExportsMsgs.Contains(c.MsgType))
                         diags.Add(new StaticDiagnostic("ERROR", "AORG023",
                             $"Domain '{d.Name}' guarantees '{c.Name}' over '{c.MsgType}', which it does not export."));
                     else if (c.Kind == DomainContract.AssumeKind && !d.ImportsMsgs.Contains(c.MsgType))
@@ -399,9 +393,7 @@ public static class StaticAnalyzer
             }
         }
 
-        foreach (var verify in spec.Verifications)
-            diags.AddRange(TemporalBindings.Validate(spec, verify));
-
+        diags.AddRange(ProofReferenceBinder.Analyze(spec).Select(e => e.Diagnostic));
         return diags;
     }
 
