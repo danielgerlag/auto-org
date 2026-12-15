@@ -11,7 +11,7 @@ This page documents the formal verification, closed-loop optimization, cost gove
 
 ## Verification (`verify`)
 
-Declares a bounded model-checking scenario explored exhaustively by `OrgModelChecker` (and compiled to TLA+ by `TlaEmitter` for TLC and Apalache).
+Declares a bounded model-checking scenario explored exhaustively by `OrgModelChecker` (and compiled to TLA+ by `TlaEmitter` for TLC). See [Formal verification](/verification) for how it is checked.
 
 ```aorg
 verify EnterpriseSafety {
@@ -70,14 +70,14 @@ Values you list for a message field are **added** to the derived domain; they ca
 | `AgentStepCostUsd`, `AgentStepTokens` | `0.25`, `1000` | Cost of one agent step. |
 | `MaxRepeatTicks` | `2` | Repeating timer/reminder firings. |
 | `MaxStates` | `200000` | State budget; exhausting it fails with `StateLimitExceeded`. |
-| `AutoDomains` | `true` | `{false}` uses only listed bounds for bounded fields. The result then only holds for those values, and `aorg verify` says so. |
+| `AutoDomains` | `true` | `{false}` uses only listed bounds for bounded fields. The result then only holds for those values; `aorg verify` says so and the proof certificate records `autoDomains: false`. |
 | `FailOnVacuity` | `false` | `{true}` fails verification when an invariant is vacuous (same as `--fail-on-vacuity`). |
 
 Count bounds (`MaxWorldInputsPerKey`, `MaxAgentEmitsPerActivation`, `MaxAgentSteps`, ...) are scope limits. When one actually cuts off exploration, `aorg verify` prints a `Bound:` warning so it's never silent.
 
 ### Coverage and vacuity
 
-After a complete exploration, `aorg verify` prints a `[COVER]` line and a warning for each handler that never ran or never got past its guards, each `if` branch never taken, each decision row never selected, and each invariant whose `implies` antecedent never held in any reachable state. A vacuous invariant passes trivially, so treat it as a missing test. Use `--fail-on-vacuity` or `FailOnVacuity: {true}` to make it a failure.
+After a complete exploration, `aorg verify` prints a `[COVER]` line and a warning for each handler that never ran or never got past its guards, each `if` branch never taken, each decision row never selected, and each invariant whose `implies` antecedent never held in any reachable state. A vacuous invariant passes trivially, so treat it as a missing test. Use `--fail-on-vacuity` or `FailOnVacuity: {true}` to make it a failure. `aorg build` records vacuous invariants in the proof certificate, where they block `strict_formal` unless the same invariant is proved unboundedly (see [When is a proof `strict_formal`?](/verification#when-is-a-proof-strict-formal)).
 
 `aorg verify` checks these clauses within `bounds`. `aorg prove` (or `aorg verify --backend induction`) proves every `invariant ... forall <var> in <Actor>` **without bounds** — for all keys, all payload values and all interleavings — by induction over actor turns, prints counterexamples to induction with solver-checked strengthening lemmas, and reports real bugs as traces from the initial state. `bounds` and `world_emit` are not needed for it. Global and `temporal` clauses stay bounded-only. See [Unbounded proofs](/verification#unbounded-proofs-aorg-prove).
 
@@ -230,4 +230,4 @@ migrate from "1.0.0" {
 | `init` | `init <new_field> = <expr>` | Evaluates `<expr>` against the actor's v1 state fields and assigns the result to `<new_field>`. |
 | `drop` | `drop <old_field>` | Explicitly discards a removed v1 field (must not still exist in the v2 actor state). |
 
-Fields that keep the same name and type across versions are preserved automatically without needing an explicit operation. Processed envelope deduplication IDs and stashed envelopes are always preserved across migration. See `AORG025` in [Diagnostics](/language/expressions-and-diagnostics#static-diagnostic-code-index-aorg001-aorg025).
+Fields that keep the same name and type across versions are preserved automatically without needing an explicit operation. Processed envelope deduplication IDs and stashed envelopes are always preserved across migration. See `AORG025` in [Diagnostics](/language/expressions-and-diagnostics#static-diagnostic-code-index-aorg001-aorg029).
