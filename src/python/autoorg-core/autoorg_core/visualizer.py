@@ -306,9 +306,10 @@ class AutoOrgVisualizerServer:
     def _create_inbox(self) -> Any:
         if not hasattr(self.engine, "create_ingress_inbox"):
             return None
+        from .bindings import effective_ingress_inbox
         from .inbox_stores import inbox_enabled_for
         bindings = getattr(self.engine, "bindings", None) or {}
-        mode = str((bindings.get("ingress") or {}).get("inbox", "auto")).strip()
+        mode = effective_ingress_inbox(bindings.get("ingress"))
         if not inbox_enabled_for(mode, bindings.get("actors")):
             return None
         from .ingress_inbox import acquire_shared_inbox

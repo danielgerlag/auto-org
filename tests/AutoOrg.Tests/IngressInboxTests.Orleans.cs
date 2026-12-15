@@ -638,7 +638,7 @@ public sealed partial class IngressInboxTests
                 await EventuallyAsync(async () =>
                 {
                     var r = await Body(await http.GetAsync($"/v1/inbox/{syncReceiptId}"));
-                    Assert.False(r.GetProperty("outputsComplete").GetBoolean());
+                    Assert.True(r.GetProperty("outputsComplete").GetBoolean());
                     var outs = r.GetProperty("externalOutputs").EnumerateArray().ToList();
                     if (outs.Count != 1) return false;
                     output = outs[0].Clone();
@@ -662,7 +662,7 @@ public sealed partial class IngressInboxTests
                     poll.Headers.Add("Prefer", "wait=20");
                     var receipt = await Body(await http.SendAsync(poll));
                     Assert.Equal("completed", receipt.GetProperty("status").GetString());
-                    Assert.False(receipt.GetProperty("outputsComplete").GetBoolean());
+                    Assert.True(receipt.GetProperty("outputsComplete").GetBoolean());
                     await EventuallyAsync(async () =>
                     {
                         var r = await Body(await http.GetAsync($"/v1/inbox/{receiptId}"));
@@ -691,5 +691,47 @@ public sealed partial class IngressInboxTests
             finally { await server.App.StopAsync(); }
         }
         finally { try { Directory.Delete(dir, true); } catch { } }
+    }
+
+    [Fact]
+    public async Task OrleansInbox_ReleasesLaneAtCommit_WhileOutboxFlushesAsynchronously()
+    {
+        var flushStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseFlush = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var secondCommitted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var executor = new ScriptedLaneExecutor();
+        executor.Result = entry =>
+        {
+            if (entry.EnvelopeId == "commit-1")
+                return IngressExecution.HandedOff(InboxOutcome.Committed, "silo-1", async _ =>
+                {
+                    flushStarted.TrySetResult();
+                    await releaseFlush.Task.WaitAsync(TimeSpan.FromSeconds(10));
+                });
+            secondCommitted.TrySetResult();
+            return IngressExecution.Completed(InboxOutcome.Committed, "silo-1");
+        };
+
+        await using var silo = await StartSilo(executor, new IngressBindingEntry(Inbox: "on", LaneRelease: "handoff"));
+        await silo.Store.TryAdmitAsync(OrleansEntry("commit-1", "K"), new InboxLimits(10, 100));
+        await silo.Store.TryAdmitAsync(OrleansEntry("commit-2", "K"), new InboxLimits(10, 100));
+
+        // commit-1's deferred flush is blocked, yet commit-2 on the SAME lane must run right after commit-1's handoff!
+        await flushStarted.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        await secondCommitted.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        var mid = await silo.Store.GetAsync("OrlOrg", "commit-1");
+        Assert.Equal(InboxStatus.HandedOff, mid!.Status);
+
+        releaseFlush.TrySetResult();
+        var deadline = DateTime.UtcNow.AddSeconds(10);
+        InboxEntry? done = null;
+        while (DateTime.UtcNow < deadline)
+        {
+            done = await silo.Store.GetAsync("OrlOrg", "commit-1");
+            if (done is { Status: InboxStatus.Completed, OutputsComplete: true }) break;
+            await Task.Delay(25);
+        }
+        Assert.True(done is { Status: InboxStatus.Completed, OutputsComplete: true },
+            $"Expected commit-1 to complete after flush, got status={done?.Status}, outputsComplete={done?.OutputsComplete}");
     }
 }

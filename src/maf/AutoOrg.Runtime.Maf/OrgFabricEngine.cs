@@ -566,13 +566,15 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
         bool ingressRoot,
         bool stashReplay)
     {
+        var id = envelopeId ?? $"env_{Guid.NewGuid():N}"[..16];
         var env = new OrgEnvelope(
-            EnvelopeId: envelopeId ?? $"env_{Guid.NewGuid():N}"[..16],
+            EnvelopeId: id,
             CorrelationId: correlationId,
             Sender: externalSender,
             Target: target,
             MsgType: msgType,
-            Payload: payload);
+            Payload: payload,
+            RootEnvelopeId: _inboxRoot.Value ?? id);
 
         EmitNodeStatus(correlationId, externalSender, "active", msgType);
         EmitPacket(correlationId, externalSender, target, msgType, "external");
@@ -617,7 +619,8 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
         var pending = new List<(ActorDecl Actor, string Key, ActorDeliveryBatch Batch)>();
         var handoff = new HandoffContext(env.EnvelopeId);
         var tally = new DeliveryTally();
-        var root = _inboxRoot.Value ?? env.EnvelopeId;
+        var root = env.RootEnvelopeId ?? _inboxRoot.Value ?? env.EnvelopeId;
+        if (env.RootEnvelopeId is null) env = env with { RootEnvelopeId = root };
         var prev = _activeLocalQueue.Value;
         var prevBatchEmits = _batchAgentEmits.Value;
         var prevHandoff = _handoff.Value;
@@ -735,7 +738,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
                 coerced.Sender,
                 coerced.MsgType,
                 new Dictionary<string, object?>(coerced.Payload, StringComparer.Ordinal),
-                _inboxRoot.Value);
+                coerced.RootEnvelopeId ?? _inboxRoot.Value);
             if (DeliverExternalOutput is { } deliveries)
                 foreach (Func<ExternalOutputEvent, CancellationToken, Task> deliver in deliveries.GetInvocationList())
                     await deliver(extOut, ct).ConfigureAwait(false);
@@ -1618,6 +1621,30 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
                 : corrId)
             : null;
 
+    private async Task<HashSet<string>> LoadAgentProcessedIdsAsync(string ns, string key, CancellationToken ct)
+    {
+        var set = new HashSet<string>(StringComparer.Ordinal);
+        var saved = await Threads.LoadAsync(ns, key, ct).ConfigureAwait(false);
+        if (saved is { ValueKind: JsonValueKind.Array } arr)
+        {
+            foreach (var item in arr.EnumerateArray())
+            {
+                if (item.ValueKind == JsonValueKind.Object && item.TryGetProperty("envelope_id", out var id) && id.ValueKind == JsonValueKind.String)
+                    set.Add(id.GetString()!);
+                else if (item.ValueKind == JsonValueKind.String)
+                    set.Add(item.GetString()!);
+            }
+        }
+        return set;
+    }
+
+    private Task SaveAgentProcessedIdsAsync(string ns, string key, HashSet<string> ids, CancellationToken ct)
+    {
+        var arr = ids.Order(StringComparer.Ordinal).Select(id => new Dictionary<string, string>(StringComparer.Ordinal) { ["envelope_id"] = id }).ToArray();
+        var el = JsonSerializer.SerializeToElement(arr);
+        return Threads.SaveAsync(ns, key, el, ct);
+    }
+
     /// <summary>
     /// Reserves a public ingress root's place in a `thread_by` agent's thread-lock queue before any budget or model work,
     /// so a saturated thread is shed with `429` without side effects. Released once the thread lock is held.
@@ -1855,6 +1882,8 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
 
             if (modelError is null && mafAgent is not null)
             {
+                var processedNs = $"__agent_processed__:{agent.Name}";
+                var processedKey = threadKey ?? inboundEnvelopeId;
                 if (threadKey is not null)
                 {
                     var sem = _threadLocks.GetOrAdd($"{agent.Name}::{threadKey}", _ => new SemaphoreSlim(1, 1));
@@ -1862,6 +1891,22 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
                     ingressThreadWaiter?.Dispose();
                     threadLock = sem;
                     distThreadLock = await Threads.AcquireDistributedLockAsync(agent.Name, threadKey, ct).ConfigureAwait(false);
+                }
+                else
+                {
+                    var sem = _threadLocks.GetOrAdd($"{processedNs}::{processedKey}", _ => new SemaphoreSlim(1, 1));
+                    await sem.WaitAsync(ct);
+                    threadLock = sem;
+                    distThreadLock = await Threads.AcquireDistributedLockAsync(processedNs, processedKey, ct).ConfigureAwait(false);
+                }
+
+                // Durable per-agent/thread processed-id check: prevents a lease takeover or post-retention replay from re-running the model.
+                var priorProcessed = await LoadAgentProcessedIdsAsync(processedNs, processedKey, ct).ConfigureAwait(false);
+                if (priorProcessed.Contains(inboundEnvelopeId))
+                {
+                    RecordFlight(corrId, $"Agent:{agent.Name}", "AGENT_DUPLICATE_IGNORED", $"env={inboundEnvelopeId} thread={threadKey ?? "stateless"}");
+                    ReportOutcome(inboundEnvelopeId, InboxOutcome.DuplicateIgnored);
+                    return;
                 }
 
                 JsonElement? savedThread = threadKey is not null
@@ -1930,6 +1975,11 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
                 {
                     var serialized = await mafAgent.SerializeSessionAsync(session, cancellationToken: ct);
                     await Threads.SaveAsync(agent.Name, threadKey, serialized, ct);
+                }
+                if (completedRun)
+                {
+                    priorProcessed.Add(inboundEnvelopeId);
+                    await SaveAgentProcessedIdsAsync(processedNs, processedKey, priorProcessed, ct).ConfigureAwait(false);
                 }
             }
         }
@@ -2136,7 +2186,8 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
                             Sender: agent.Name,
                             Target: target,
                             MsgType: route.MsgType,
-                            Payload: outMap), ct);
+                            Payload: outMap,
+                            RootEnvelopeId: _inboxRoot.Value ?? inboundEnvelopeId), ct);
                         markEmitted();
                         EmitPacket(corrId, agent.Name, target, route.MsgType, "message");
                         RecordFlight(corrId, $"Agent:{agent.Name}", "AGENT_EMIT", $"{route.MsgType}({FormatMap(outMap)}) -> {target}");

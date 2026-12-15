@@ -1059,12 +1059,15 @@ class PostgresInboxStore:
     def _notify(self, conn: Any, scope: str) -> None:
         conn.execute("SELECT pg_notify(%s, %s)", (self.NOTIFY_CHANNEL, scope))
 
-    def _scope_depth_of(self, conn: Any, scope: str) -> int:
-        """Open entries in the scope, cached for one second plus local admits (soft, like .NET)."""
-        with self._depth_lock:
-            cached = self._scope_depth.get(scope)
-            if cached is not None and time.monotonic() - cached[1] < 1.0:
-                return cached[0]
+    def _scope_depth_of(self, conn: Any, scope: str, exact: bool = False) -> int:
+        """Open entries in the scope: cached for 1s (soft) unless `exact=True`, which takes a per-scope advisory lock."""
+        if exact:
+            conn.execute("SELECT pg_advisory_xact_lock(hashtext('autoorg:inbox_quota:' || %s))", (scope,))
+        else:
+            with self._depth_lock:
+                cached = self._scope_depth.get(scope)
+                if cached is not None and time.monotonic() - cached[1] < 1.0:
+                    return cached[0]
         count = int(conn.execute("SELECT COUNT(*) FROM autoorg_inbox_entries WHERE scope=%s AND status = ANY(%s)",
                                  (scope, self._OPEN)).fetchone()[0])
         with self._depth_lock:
@@ -1076,7 +1079,7 @@ class PostgresInboxStore:
             with self._connect() as conn:
                 head, tail, _, _, _, _ = self._ensure_lane(conn, entry.scope, entry.lane_key)
                 lane_depth = tail - head + 1 if tail >= head else 0
-                scope_depth = self._scope_depth_of(conn, entry.scope)
+                scope_depth = self._scope_depth_of(conn, entry.scope, exact=limits.exact_depth)
                 existing = self._load(conn, entry.scope, entry.envelope_id)
                 if existing is not None:
                     conn.rollback()

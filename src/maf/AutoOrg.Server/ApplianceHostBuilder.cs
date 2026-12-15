@@ -100,6 +100,8 @@ public static class ApplianceHostBuilder
                 DecisionTiers: new Dictionary<string, DecisionTierBinding>(StringComparer.Ordinal),
                 Providers: OrgRuntimeConfig.Section("foundry", ("endpoint", Environment.GetEnvironmentVariable("FOUNDRY_ENDPOINT") ?? "")));
 
+        config = config with { IngressBinding = options.ApplyIngressOverrides(config.IngressBinding) };
+
         var clusterMode = options.ClusterMode.ToLowerInvariant();
         if (clusterMode is not ("none" or "rendezvous" or "orleans"))
             throw new ArgumentException($"Unsupported --cluster '{options.ClusterMode}'. Expected 'none', 'rendezvous', or 'orleans'.");
@@ -945,7 +947,9 @@ public static class ApplianceHostBuilder
             builder.Services.AddSingleton(inboxSettings);
             builder.Services.AddSingleton<IngressLaneCapacity>();
             builder.Services.AddSingleton(sp => new OrleansInboxStore(sp.GetRequiredService<IGrainFactory>(), inboxSettings));
-            builder.Services.AddSingleton<IIngressLaneExecutor>(sp => new OrleansIngressExecutor(sp.GetRequiredService<IGrainFactory>(), engine, options.PodIp));
+            builder.Services.AddSingleton<IIngressLaneExecutor>(sp => new OrleansIngressExecutor(
+                sp.GetRequiredService<IGrainFactory>(), engine, options.PodIp,
+                sp.GetRequiredService<OrleansInboxSettings>(), sp.GetRequiredService<IOrleansEffectHost>()));
         }
         builder.Services.AddSingleton<IOrleansEffectHost>(sp =>
             new DeclarativeOrleansEffectHost(bundle, sp.GetRequiredService<IGrainFactory>(), tools, externs, memory, egressUrl, egressSecret, egressHttp,

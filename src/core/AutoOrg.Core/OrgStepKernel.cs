@@ -6,7 +6,8 @@ public sealed record OrgEnvelope(
     string Sender,
     string Target,
     string MsgType,
-    IReadOnlyDictionary<string, object?> Payload);
+    IReadOnlyDictionary<string, object?> Payload,
+    string? RootEnvelopeId = null);
 
 public sealed class ActorInstanceState
 {
