@@ -566,3 +566,104 @@ class CosmosReminderStore:
 
     def close(self) -> None:
         return
+
+
+class CosmosInboxDocumentStore:
+    """Durable inbox documents in one Cosmos DB container (`inbox_container`, default `autoorg-inbox`; partition key
+    `/pk`), the same items as .NET `CosmosInboxDocumentStore`: `{id, pk, ...fields}`, `_etag` conditions, and
+    transactional batches."""
+
+    _SYSTEM = frozenset(("id", "pk", "_rid", "_self", "_etag", "_attachments", "_ts"))
+
+    def __init__(self, cfg: dict[str, Any], container: Any = None) -> None:
+        if container is not None:
+            self._container = container
+            return
+        inbox_cfg = dict(cfg)
+        if "inbox_container" in cfg:
+            inbox_cfg["container"] = cfg["inbox_container"]
+        else:
+            inbox_cfg.pop("container", None)
+        self._container = _cosmos_container(inbox_cfg, "autoorg-inbox")
+
+    @classmethod
+    def _doc(cls, item: dict[str, Any]) -> Any:
+        from ..inbox_documents import InboxDocument
+        fields = {k: v for k, v in item.items() if k not in cls._SYSTEM}
+        return InboxDocument(item["pk"], item["id"], fields, item.get("_etag"))
+
+    @staticmethod
+    def _body(pk: str, doc_id: str, fields: dict[str, Any]) -> dict[str, Any]:
+        return {"id": doc_id, "pk": pk, **{k: v for k, v in fields.items() if v is not None}}
+
+    def read(self, pk: str, doc_id: str) -> Any:
+        from azure.cosmos.exceptions import CosmosResourceNotFoundError
+        try:
+            return self._doc(self._container.read_item(item=doc_id, partition_key=pk))
+        except CosmosResourceNotFoundError:
+            return None
+
+    def query(self, pk=None, pk_prefix=None, id_from=None, id_to=None, filters=(), take=None) -> list[Any]:
+        clauses: list[str] = []
+        params: list[dict[str, Any]] = []
+
+        def param(value: Any) -> str:
+            name = f"@p{len(params)}"
+            params.append({"name": name, "value": list(value) if isinstance(value, tuple) else value})
+            return name
+
+        if pk is not None:
+            clauses.append(f"c.pk = {param(pk)}")
+        if pk_prefix is not None:
+            clauses.append(f"STARTSWITH(c.pk, {param(pk_prefix)})")
+        if id_from is not None:
+            clauses.append(f"c.id >= {param(id_from)}")
+        if id_to is not None:
+            clauses.append(f"c.id < {param(id_to)}")
+        ops = {"eq": "=", "lt": "<", "le": "<=", "gt": ">", "ge": ">="}
+        for field, op, value in filters:
+            if op == "in":
+                clauses.append(f'ARRAY_CONTAINS({param(value)}, c["{field}"])')
+            else:
+                clauses.append(f'c["{field}"] {ops[op]} {param(value)}')
+        sql = (f"SELECT TOP {int(take)} * FROM c" if take is not None else "SELECT * FROM c")
+        if clauses:
+            sql += " WHERE " + " AND ".join(clauses)
+        if pk is not None:
+            sql += " ORDER BY c.id"
+            items = self._container.query_items(query=sql, parameters=params, partition_key=pk)
+        else:
+            items = self._container.query_items(query=sql, parameters=params, enable_cross_partition_query=True)
+        out = []
+        for item in items:
+            out.append(self._doc(item))
+            if take is not None and len(out) >= take:
+                break
+        return out
+
+    def try_batch(self, pk: str, ops: list[tuple]) -> bool:
+        from azure.cosmos.exceptions import CosmosBatchOperationError
+        batch: list[tuple] = []
+        for op in ops:
+            kind, doc_id = op[0], op[1]
+            if kind == "create":
+                batch.append(("create", (self._body(pk, doc_id, op[2]),)))
+            elif kind == "replace":
+                batch.append(("replace", (doc_id, self._body(pk, doc_id, op[2])), {"if_match_etag": op[3]} if op[3] is not None else {}))
+            elif kind == "upsert":
+                batch.append(("upsert", (self._body(pk, doc_id, op[2]),)))
+            else:
+                batch.append(("delete", (doc_id,), {"if_match_etag": op[2]} if op[2] is not None else {}))
+        try:
+            self._container.execute_item_batch(batch, partition_key=pk)
+            return True
+        except CosmosBatchOperationError as exc:
+            if exc.status_code in (404, 409, 412):
+                return False
+            raise
+
+
+def cosmos_inbox_store(cfg: dict[str, Any]) -> Any:
+    """The `[actors] backend = "cosmos"` inbox store."""
+    from ..inbox_documents import DocumentInboxStore
+    return DocumentInboxStore(CosmosInboxDocumentStore(cfg))

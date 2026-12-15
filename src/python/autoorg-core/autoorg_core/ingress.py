@@ -11,6 +11,7 @@ import hashlib
 import hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import logging
 import re
 import threading
 import time
@@ -28,6 +29,7 @@ from .ingress_inbox import (
 from .kernel import REMINDER_SENDER, TIMER_SENDER, OrgAclDeniedError, OrgEnvelope, reminder_msg_type, timer_msg_type
 
 MAX_BODY_BYTES = 1024 * 1024  # 1 MiB
+_log = logging.getLogger(__name__)
 
 
 def _encode_length_prefixed(*fields: str) -> str:
@@ -571,11 +573,12 @@ class OrgHttpIngressServer:
       - `GET  /approvals/pending`
       - `POST /approvals/{correlation_id}/decide` (fails closed without `approval_verifier`, handles multi-stage interrupts)
 
-    With `[ingress] inbox = "on"` (or `inbox_bindings`), submissions are admitted to the durable inbox
-    (`docs/server.md`, "Durable ingress inbox") and answered per `Prefer` / `mode` / `sync_wait_sec`: the terminal
-    result, or `202` + `Location: /inbox/{receiptId}`. Receipts are read at `GET /inbox/{receiptId}`; `admin_token`
-    (`Authorization: Bearer`) guards `GET /inbox`, `GET /inbox/stats`, `POST /inbox/{envelopeId}/requeue|cancel` and
-    `DELETE /inbox/{envelopeId}`. The inbox follows `[actors]` unless `inbox_store` is given.
+    The durable inbox is on by default (`[ingress] inbox = "auto"`; `inbox_bindings` overrides the engine's bindings):
+    submissions are admitted (`docs/server.md`, "Durable ingress inbox") and answered per `Prefer` / `mode` /
+    `sync_wait_sec`: the terminal result, or `202` + `Location: /inbox/{receiptId}`. Receipts are read at
+    `GET /inbox/{receiptId}`; `admin_token` (`Authorization: Bearer`) guards `GET /inbox`, `GET /inbox/stats`,
+    `POST /inbox/{envelopeId}/requeue|cancel` and `DELETE /inbox/{envelopeId}`. The inbox follows `[actors]` unless
+    `inbox_store` is given. `inbox = "off"` keeps the synchronous path.
     """
 
     ADMIN_UNAUTHORIZED = "Unauthorized. Send the admin token as a bearer credential."
@@ -618,9 +621,13 @@ class OrgHttpIngressServer:
         explicit = cfg is not None
         if not explicit:
             cfg = (getattr(self.engine, "bindings", None) or {}).get("ingress")
-        if str((cfg or {}).get("inbox", "off")).strip() not in ("on", "auto"):
+        mode = str((cfg or {}).get("inbox", "auto")).strip()
+        if mode not in ("on", "auto"):
             return None
         if not explicit and hasattr(self.engine, "create_ingress_inbox"):
+            from .inbox_stores import inbox_enabled_for
+            if store is None and not inbox_enabled_for(mode, (getattr(self.engine, "bindings", None) or {}).get("actors")):
+                return None
             inbox = self.engine.create_ingress_inbox(store)
         else:
             from .inbox_stores import InMemoryInboxStore
@@ -684,6 +691,11 @@ class OrgHttpIngressServer:
                 self.end_headers()
                 self.wfile.write(raw)
 
+            def _internal_error(self) -> None:
+                """Unexpected failures (a store outage, a bug) are logged; their text never reaches the client."""
+                _log.exception("%s %s failed", self.command, self.path.split("?", 1)[0])
+                self._json(500, {"error": "Internal server error."})
+
             def _admin_ok(self) -> bool:
                 token = parent.admin_token
                 return bool(token) and hmac.compare_digest(
@@ -699,7 +711,11 @@ class OrgHttpIngressServer:
                 if route_err is not None:
                     self._json(422, {"ok": False, "error": route_err, "correlationId": corr})
                     return
-                wait, applied = inbox.options.resolve_wait(self.headers.get("Prefer"))
+                # Like .NET `OrgHttpIngressHost`: answer `202` + receipt unless the client asks to wait (`Prefer: wait=N`).
+                respond_async, prefer_wait = inbox.options.parse_prefer(self.headers.get("Prefer"))
+                wait = min(prefer_wait, inbox.options.max_prefer_wait_sec) if prefer_wait is not None else 0.0
+                applied = (f"{'respond-async, ' if respond_async else ''}wait={format_seconds(wait)}" if prefer_wait is not None
+                           else "respond-async" if respond_async else None)
                 try:
                     admitted = inbox.admit(IngressSubmission(
                         env, sha256_hex(raw), inbox.pod_id, "hmac" if parent.ingress_hmac_secret else "none",
@@ -728,7 +744,7 @@ class OrgHttpIngressServer:
                                 "status": entry.status, "outcome": entry.outcome}
                     else:
                         body = {"ok": False, "code": entry.outcome or entry.status,
-                                "error": entry.last_error or f"The message ended {entry.status}.", **common,
+                                "error": IngressInbox.public_error(entry) or f"The message ended {entry.status}.", **common,
                                 "receiptId": receipt_id, "status": entry.status, "outcome": entry.outcome}
                     self._json(status, body, headers)
                     return
@@ -860,16 +876,16 @@ class OrgHttpIngressServer:
                             self._inbox_receipt(inbox, request_path)
                     else:
                         self._json(404, {"error": "not_found"})
-                except Exception as exc:
-                    self._json(500, {"error": str(exc)})
+                except Exception:
+                    self._internal_error()
 
             def do_DELETE(self) -> None:
                 try:
                     path = self.path.split("?", 1)[0].rstrip("/")
                     if parent.inbox is None or not path.startswith("/inbox/") or not self._inbox_admin(parent.inbox, "DELETE", path, {}):
                         self._json(404, {"error": "not_found"})
-                except Exception as exc:
-                    self._json(500, {"error": str(exc)})
+                except Exception:
+                    self._internal_error()
 
             def do_POST(self) -> None:
                 try:
@@ -1009,7 +1025,7 @@ class OrgHttpIngressServer:
                     self._json(404, {"error": "not_found"})
                 except OrgAclDeniedError as exc:
                     self._json(403, {"error": str(exc)})
-                except Exception as exc:
-                    self._json(500, {"error": str(exc)})
+                except Exception:
+                    self._internal_error()
 
         return Handler

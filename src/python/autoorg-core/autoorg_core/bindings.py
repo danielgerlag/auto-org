@@ -203,7 +203,7 @@ def _is_number(raw: Any) -> bool:
 def validate_ingress_bindings(bindings: dict[str, Any]) -> None:
     """`[ingress]` and `[ingress.targets.<Target>]`, matching .NET `IngressBindingEntry` parsing: synchronous-path
     limits (`max_inflight`, `max_waiters_per_key`; 0 = unbounded) and the durable inbox keys (`inbox` defaults to
-    `"off"`)."""
+    `"auto"`: the inbox is on and its store follows `[actors]`; `"off"` is the synchronous path)."""
     if "ingress" not in bindings:
         return
     section = bindings["ingress"]
@@ -255,7 +255,7 @@ def _validate_ingress_targets(targets: Any) -> None:
 
 
 def ingress_inbox_enabled(bindings: dict[str, Any] | None) -> bool:
-    return str(((bindings or {}).get("ingress") or {}).get("inbox", "off")).strip() in ("on", "auto")
+    return str(((bindings or {}).get("ingress") or {}).get("inbox", "auto")).strip() in ("on", "auto")
 
 
 SERVER_TIMEOUT_KEYS = ("cluster_forward_timeout_sec", "orleans_response_timeout_sec")

@@ -148,6 +148,9 @@ connection_string = "Host=${PG_HOST};Port=5432;Database=${PG_DATABASE};Username=
 [server]
 admin_api_key = "${ADMIN_API_KEY}"
 approval_mode = "deferred"
+
+[ingress]
+sync_wait_sec = 25
 ```
 
 The tasks connect to the RDS endpoint directly. Do not put a transaction-mode pooler (RDS Proxy or PgBouncer) in front of these connections. Actor locks are session-level `pg_advisory_lock`, and reminders and the org registry use `LISTEN/NOTIFY`.
@@ -187,6 +190,8 @@ Amazon Nova can be invoked once the model is enabled in the task's region. Anthr
 `TaskNetwork=endpoints` creates the interface endpoint `com.amazonaws.<region>.bedrock-runtime` (see [Private tasks](#private-tasks)). Set the provider endpoint only when private DNS is off. Calling Foundry from a private subnet is not covered by this guide. `ModelProvider=foundry` stores the client secret in Secrets Manager `<stack>/azure-client-secret` and injects `FOUNDRY_ENDPOINT`, `AZURE_TENANT_ID`, `AZURE_CLIENT_ID`, and `AZURE_CLIENT_SECRET`.
 
 `AlbIdleTimeout` defaults to 3600 seconds. The server sends an SSE comment about every 15 seconds (`AORG_SSE_HEARTBEAT_SEC`, `0` disables), so a quiet `/api/stream` stays open through the default timeout. A 60 second idle timeout closes that stream.
+
+The durable ingress inbox is on by default, and a synchronous `POST /v1/ingress/...` waits until its entry completes unless `[ingress] sync_wait_sec` caps the wait. The ECS template writes `sync_wait_sec = 25`: well under the ALB idle timeout (3600 s here, 60 s by AWS default) and under typical client and proxy timeouts, so a slow request gets `202` with a receipt (`Location: /v1/inbox/{receiptId}`) instead of a `504`, while the work continues. Keep it below `AlbIdleTimeout` if you lower that. The EC2 option has no load balancer and keeps the default (`0`, wait until completed). See [Durable ingress inbox](./server.md#durable-ingress-inbox-ingress-inbox).
 
 ---
 

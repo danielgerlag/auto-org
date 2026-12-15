@@ -231,6 +231,7 @@ class AutoOrgVisualizerServer:
         host: str = "127.0.0.1",
         port: int = 5179,
         scenarios: list[dict[str, Any]] | None = None,
+        inbox: Any = None,
     ) -> None:
         self.engine = engine
         self.scenarios = scenarios or []
@@ -241,6 +242,13 @@ class AutoOrgVisualizerServer:
         self._topology = build_topology(engine.bundle, engine.bindings)
         self._default_entry = _derive_default_entry(engine.bundle)
         self._ui_html = (Path(__file__).parent / "viz_ui.html").read_text(encoding="utf-8")
+        # UI dispatches go through the durable inbox (lanes, dedup, visible queue depth) unless `[ingress] inbox = "off"`.
+        self._owns_inbox = inbox is None
+        self.inbox = inbox if inbox is not None else self._create_inbox()
+        if self.inbox is not None:
+            self.inbox.on_interrupt = lambda corr_id, res: self._handle_result(corr_id, res, final_event=False)
+        self._last_queue: tuple[int, float] | None = None
+        self._stopped = threading.Event()
 
         prev_signal = engine.on_signal
 
@@ -270,10 +278,15 @@ class AutoOrgVisualizerServer:
                     pass
 
     def start(self) -> None:
+        if self.inbox is not None:
+            if self._owns_inbox:
+                self.inbox.start()
+            threading.Thread(target=self._queue_loop, name="aorg-viz-queue", daemon=True).start()
         self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
         self._thread.start()
 
     def stop(self) -> None:
+        self._stopped.set()
         with self._lock:
             for q in list(self._subscribers.values()):
                 try:
@@ -282,6 +295,74 @@ class AutoOrgVisualizerServer:
                     pass
         self._server.shutdown()
         self._server.server_close()
+        if self.inbox is not None and self._owns_inbox:
+            self.inbox.close()
+
+    def _create_inbox(self) -> Any:
+        if not hasattr(self.engine, "create_ingress_inbox"):
+            return None
+        from .inbox_stores import inbox_enabled_for
+        bindings = getattr(self.engine, "bindings", None) or {}
+        mode = str((bindings.get("ingress") or {}).get("inbox", "auto")).strip()
+        return self.engine.create_ingress_inbox(pod_id="visualizer") if inbox_enabled_for(mode, bindings.get("actors")) else None
+
+    def publish_queue(self) -> None:
+        """Broadcasts `ingress_queue` (depth and oldest entry age) when it changed since the last broadcast."""
+        try:
+            stats = self.inbox.dispatcher.refresh_stats()
+        except Exception:
+            return
+        current = (stats.depth, round(stats.oldest_age_sec, 1))
+        with self._lock:
+            if current == self._last_queue:
+                return
+            self._last_queue = current
+        self.broadcast("ingress_queue", {"depth": stats.depth, "oldestAge": current[1], "dead": stats.dead, "lanes": stats.lanes})
+
+    def _queue_loop(self) -> None:
+        while not self._stopped.wait(1.0):
+            with self._lock:
+                listening = bool(self._subscribers)
+            if listening:
+                self.publish_queue()
+
+    def _dispatch_through_inbox(self, corr_id: str, sender: str, target: str, msg_type: str, payload: dict[str, Any],
+                                raw: bytes) -> tuple[int, dict[str, Any]]:
+        from .ingress_inbox import IngressRejectedError, IngressSubmission, InboxStatus, sha256_hex, validate_external_route
+        from .kernel import OrgEnvelope
+
+        def refused(status: int, code: str, error: str) -> tuple[int, dict[str, Any]]:
+            self.broadcast("run_completed", {"correlationId": corr_id, "ok": False, "error": error, "code": code})
+            return status, {"ok": False, "correlationId": corr_id, "code": code, "error": error}
+
+        route_err = validate_external_route(self.engine.ir, target, sender, msg_type)
+        if route_err is not None:
+            return refused(422, "route_rejected", route_err)
+        envelope_id = uuid.uuid4().hex
+        try:
+            admitted = self.inbox.admit(IngressSubmission(
+                OrgEnvelope(envelope_id, corr_id, sender, target, msg_type, payload), sha256_hex(raw), self.inbox.pod_id,
+                response_mode="async"))
+        except IngressRejectedError as exc:
+            return refused(exc.status_code, exc.code, str(exc))
+        self.publish_queue()
+
+        def wait() -> None:
+            done = self.inbox.wait_for_terminal(envelope_id, None)
+            with self._lock:
+                parked = any(p["correlationId"] == corr_id for p in self._pending_approvals.values())
+            if not parked:
+                ok = done is not None and done.status == InboxStatus.COMPLETED
+                self.broadcast("run_completed", {
+                    "correlationId": corr_id, "ok": ok, "receiptId": admitted.receipt_id,
+                    "status": done.status if done is not None else None, "outcome": done.outcome if done is not None else None,
+                    "error": None if ok else ((done.last_error if done is not None else None) or "The message did not complete."),
+                })
+            self.publish_queue()
+
+        threading.Thread(target=wait, name="aorg-viz-wait", daemon=True).start()
+        return 202, {"correlationId": corr_id, "envelopeId": envelope_id, "receiptId": admitted.receipt_id,
+                     "status": admitted.entry.status, "lanePosition": admitted.lane_position, "duplicate": admitted.duplicate}
 
     def __enter__(self) -> AutoOrgVisualizerServer:
         self.start()
@@ -290,7 +371,7 @@ class AutoOrgVisualizerServer:
     def __exit__(self, *args: Any) -> None:
         self.stop()
 
-    def _handle_result(self, corr_id: str, res: dict[str, Any]) -> None:
+    def _handle_result(self, corr_id: str, res: dict[str, Any], final_event: bool = True) -> None:
         while "__interrupt__" in res:
             intr = res["__interrupt__"][0]
             req = intr.value if hasattr(intr, "value") else intr
@@ -314,7 +395,8 @@ class AutoOrgVisualizerServer:
                 self._pending_approvals[req_id] = pending_obj
             self.broadcast("approval_pending", pending_obj)
             return
-        self.broadcast("run_completed", {"correlationId": corr_id, "ok": True})
+        if final_event:
+            self.broadcast("run_completed", {"correlationId": corr_id, "ok": True})
 
     def _run_dispatch(self, corr_id: str, sender: str, target: str, msg_type: str, payload: dict[str, Any]) -> None:
         self.broadcast("run_started", {"correlationId": corr_id, "msgType": msg_type, "target": target})
@@ -436,7 +518,8 @@ class AutoOrgVisualizerServer:
                         self._json(413, {"error": "Request body exceeds 1 MiB limit"})
                         return
                     try:
-                        body = json.loads(self.rfile.read(length).decode("utf-8")) if length > 0 else {}
+                        raw = self.rfile.read(length) if length > 0 else b""
+                        body = json.loads(raw.decode("utf-8")) if raw else {}
                     except Exception:
                         self._json(400, {"error": "Malformed JSON body"})
                         return
@@ -468,6 +551,11 @@ class AutoOrgVisualizerServer:
                             else:
                                 corr_id = str(payload[id_field])
 
+                        if parent.inbox is not None:
+                            parent.broadcast("run_started", {"correlationId": corr_id, "msgType": msg_type, "target": target})
+                            status, result = parent._dispatch_through_inbox(corr_id, sender, target, msg_type, payload, raw)
+                            self._json(status, result)
+                            return
                         threading.Thread(
                             target=parent._run_dispatch,
                             args=(corr_id, sender, target, msg_type, payload),

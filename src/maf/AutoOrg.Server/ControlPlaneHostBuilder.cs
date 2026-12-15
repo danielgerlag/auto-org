@@ -90,10 +90,8 @@ public static class ControlPlaneHostBuilder
             ? Path.GetDirectoryName(Path.GetFullPath(options.BindingsPath))
             : Directory.GetCurrentDirectory();
         // [ingress] is host-level: the inbox settings come from the server bindings only (deployed bindings are rejected).
-        var ingressBinding = baseBindings?.Ingress;
-        var inboxEnabled = ingressBinding?.InboxEnabled == true;
-        if (inboxEnabled)
-            InboxStoreFactory.EnsureSupported(baseBindings?.Actors);
+        var ingressBinding = baseBindings?.Ingress ?? IngressBindingEntry.Default;
+        var inboxEnabled = InboxStoreFactory.IsEnabled(ingressBinding, baseBindings?.Actors);
 
         var serverSecurity = new ServerSecurityPolicy(baseBindings?.Server);
         serverSecurity.UseListenerBind(options.BindHost);
@@ -136,7 +134,7 @@ public static class ControlPlaneHostBuilder
             return inboxStores.GetOrAdd(key, _ => new Lazy<IInboxStore>(() => InboxStoreFactory.Create(b, cfg.BaseDirectory))).Value;
         }
         // Owner-side pool for batches handed off by `/internal/orgs/{orgId}/deliver` (receiver-commit forwards).
-        var ownerCascade = new SemaphoreSlim(ingressBinding?.CascadeConcurrency ?? 64);
+        var ownerCascade = new SemaphoreSlim(ingressBinding.CascadeConcurrency);
         disposables.Add(ownerCascade);
 
         OrgClusterRouter? router = null;
@@ -217,9 +215,8 @@ public static class ControlPlaneHostBuilder
             var engine = new OrgFabricEngine(bundle, policy, cfg, tools, handler, externs, actorStateStore: nsActorStore, reminderStore: nsReminderStore);
             mockSpecSource.Attach(engine);
             IngressInbox? inbox = null;
-            if (inboxEnabled)
+            if (inboxEnabled && InboxStoreFactory.IsEnabled(ingressBinding, cfg.ActorBinding))
             {
-                InboxStoreFactory.EnsureSupported(cfg.ActorBinding);
                 inbox = new IngressInbox(engine, new NamespacedInboxStore(rec.OrgId, SharedInboxStore(cfg)), ingressBinding,
                     scope: rec.OrgId, podId: options.PodIp);
             }

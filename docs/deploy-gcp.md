@@ -342,9 +342,14 @@ connection_string = "Host=${PG_HOST};Port=5432;Database=${PG_DATABASE};Username=
 [server]
 admin_api_key = "${ADMIN_API_KEY}"
 approval_mode = "deferred"
+
+[ingress]
+sync_wait_sec = 25
 ```
 
 The servers connect to Cloud SQL's private IP directly. Do not put a transaction-mode pooler in front of these connections: actor locks are session-level `pg_advisory_lock`, and reminders and the org registry use `LISTEN/NOTIFY`. Approval decisions follow [Human gates](./deploy-aws.md#9-human-gates): with `admin_api_key` set and no HMAC secret or JWT issuer, `POST /v1/approvals/{id}/decide` needs the admin key, and without it the request gets 401 and the gate stays parked.
+
+The durable ingress inbox is on by default, and a synchronous `POST /v1/ingress/...` waits until its entry completes unless `[ingress] sync_wait_sec` caps the wait. Both the Terraform template and `infra/gcp/cloudrun/deploy.sh` write `sync_wait_sec = 25`. `lb_timeout_sec` (Cloud Run request timeout and VM backend timeout, 3600 s here; the HTTPS load balancer's own default is 30 s) is far above it, and so are typical client and proxy timeouts, so a slow request gets `202` with a receipt (`Location: /v1/inbox/{receiptId}`) instead of a `504` while the work continues. Keep `sync_wait_sec` below `lb_timeout_sec` if you lower it. See [Durable ingress inbox](./server.md#durable-ingress-inbox-ingress-inbox).
 
 ---
 

@@ -32,7 +32,7 @@ Both runtimes publish ingress admission metrics on a meter named `AutoOrg.Runtim
 | `aorg.ingress.inflight` | up-down counter | | Public ingress requests currently executing |
 | `aorg.ingress.sync_waiters` | observable gauge | | Ingress requests queued behind a busy actor key or `thread_by` thread |
 
-With the durable inbox on (`[ingress] inbox`), the same meter also publishes:
+With the durable inbox on (the default; `[ingress] inbox`), the same meter also publishes:
 
 | Instrument | Type | Extra tags | Meaning |
 | :--- | :--- | :--- | :--- |

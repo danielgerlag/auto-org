@@ -684,13 +684,14 @@ public sealed class OrgHttpIngressHost : IAsyncDisposable
     private Task? _loopTask;
 
     public string BaseUrl { get; }
-    /// <summary>The durable inbox when constructed with an enabled `[ingress]` binding.</summary>
+    /// <summary>The durable inbox, unless constructed with `[ingress] inbox = "off"`.</summary>
     public IngressInbox? Inbox => _inbox;
 
     /// <param name="inboxBinding">
-    /// `[ingress]` settings; with `inbox = "on"`/`"auto"` requests are admitted to a durable inbox and answered `202` with a
-    /// receipt (`GET /inbox/{receiptId}`) unless the client sends `Prefer: wait=N`. The inbox uses <paramref name="inboxStore"/>,
-    /// or a bounded in-memory store when none is given.
+    /// `[ingress]` settings (null = defaults, so the inbox is on): requests are admitted to a durable inbox and answered
+    /// `202` with a receipt (`GET /inbox/{receiptId}`) unless the client sends `Prefer: wait=N`. The inbox uses
+    /// <paramref name="inboxStore"/>, or a bounded in-memory store when none is given. `inbox = "off"` runs requests on
+    /// the synchronous path.
     /// </param>
     public OrgHttpIngressHost(
         IOrgIngressEngine engine,
@@ -703,8 +704,8 @@ public sealed class OrgHttpIngressHost : IAsyncDisposable
     {
         _engine = engine;
         _admission = engine.IngressAdmission ?? new IngressAdmissionController(engine.ActiveBundle.Spec.Name);
-        if (inboxBinding is { InboxEnabled: true })
-            _inbox = new IngressInbox(engine, inboxStore ?? new InMemoryInboxStore(), inboxBinding, ownsStore: inboxStore is null);
+        if ((inboxBinding ?? IngressBindingEntry.Default).InboxEnabled)
+            _inbox = new IngressInbox(engine, inboxStore ?? new InMemoryInboxStore(), inboxBinding ?? IngressBindingEntry.Default, ownsStore: inboxStore is null);
         _ingressHmacSecret = ingressHmacSecret;
         _approvalBroker = approvalBroker;
         _allowedExternalSenders = allowedExternalSenders is not null
@@ -957,7 +958,8 @@ public sealed class OrgHttpIngressHost : IAsyncDisposable
         }
         catch (Exception ex)
         {
-            await WriteJsonAsync(ctx.Response, 500, new { error = ex.Message }).ConfigureAwait(false);
+            Console.Error.WriteLine($"[ingress] {ctx.Request.HttpMethod} {ctx.Request.Url?.AbsolutePath} failed: {ex}");
+            await WriteJsonAsync(ctx.Response, 500, new { error = "Internal server error." }).ConfigureAwait(false);
         }
     }
 
@@ -995,6 +997,8 @@ public sealed class OrgHttpIngressHost : IAsyncDisposable
         }
         if (waitSeconds is not null)
             ctx.Response.Headers["Preference-Applied"] = $"{(respondAsync ? "respond-async, " : "")}wait={wait.TotalSeconds.ToString("0.###", CultureInfo.InvariantCulture)}";
+        else if (respondAsync)
+            ctx.Response.Headers["Preference-Applied"] = "respond-async";
         if (admitted.Duplicate) ctx.Response.Headers["X-AutoOrg-Idempotent-Replay"] = "true";
 
         var entry = admitted.Entry;

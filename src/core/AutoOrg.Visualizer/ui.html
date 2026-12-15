@@ -221,6 +221,7 @@
     <div class="brand">
       <h1 id="org-title">auto-org Network Visualizer</h1>
       <span id="verify-pill" class="pill ok">TLA+ Verified</span>
+      <span id="queue-pill" class="pill" style="display:none" title="Durable ingress inbox: queued entries and the oldest one's age"></span>
       <span id="sse-pill" class="pill live">SSE Connecting...</span>
       <span id="metrics-pill" class="pill">0 events · 0 tok</span>
     </div>
@@ -906,6 +907,12 @@
           renderApprovalBanner();
         } else if (eventType === 'approval_mode') {
           document.getElementById('interactive-toggle').checked = payload.interactive;
+        } else if (eventType === 'ingress_queue') {
+          const pill = document.getElementById('queue-pill');
+          pill.style.display = '';
+          pill.textContent = payload.depth > 0
+            ? `Inbox: ${payload.depth} queued · oldest ${Number(payload.oldestAge).toFixed(1)}s`
+            : 'Inbox: empty';
         }
       };
     }

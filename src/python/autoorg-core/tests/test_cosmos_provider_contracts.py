@@ -1,0 +1,27 @@
+"""Opt-in Cosmos DB provider contracts (`scripts/verify_persistence.py --with-cosmos` runs the emulator and sets
+AUTOORG_PERSISTENCE_COSMOS); kept apart from the required provider set, like .NET `CosmosProviderContractTests`."""
+import os
+import uuid
+
+import pytest
+
+from test_persistence_provider_contracts import document_inbox_contract
+
+
+@pytest.fixture
+def cosmos():
+    value = os.environ.get("AUTOORG_PERSISTENCE_COSMOS")
+    if not value:
+        pytest.skip("Cosmos contracts require AUTOORG_PERSISTENCE_COSMOS pointing at a disposable emulator.")
+    return value
+
+
+def test_cosmos_inbox_store_passes_the_inbox_contract_across_replicas(cosmos):
+    from azure.cosmos import CosmosClient
+    from autoorg_core.backends.cosmos import CosmosInboxDocumentStore
+    container = "inbox-" + uuid.uuid4().hex
+    cfg = {"connection_string": cosmos, "database": "autoorg-contracts", "inbox_container": container}
+    try:
+        document_inbox_contract(lambda: CosmosInboxDocumentStore(cfg), "contracts")
+    finally:
+        CosmosClient.from_connection_string(cosmos).get_database_client("autoorg-contracts").delete_container(container)

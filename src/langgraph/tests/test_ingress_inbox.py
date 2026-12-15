@@ -198,13 +198,13 @@ def test_http_sync_response_is_the_terminal_result_plus_receipt_fields_and_inbox
     with AutoOrgLangGraphEngine(_make_minimal_bundle(), _config(tmp_path, INBOX_ON), tools={"PayoutApi": lambda *a: "ok"}) as engine:
         with OrgHttpIngressServer(engine) as srv:
             status, headers, body = _http("POST", f"{srv.base_url}/ingress/OrderActor/PayOrder", {"order_id": "o1", "amount_usd": 5},
-                                          {"X-Idempotency-Key": "idem-1", "X-Correlation-Id": "corr-1"})
+                                          {"X-Idempotency-Key": "idem-1", "X-Correlation-Id": "corr-1", "Prefer": "wait=10"})
             assert status == 200, body
             assert (body["ok"], body["status"], body["outcome"], body["envelopeId"], body["correlationId"]) == \
                 (True, "completed", "committed", "idem-1", "corr-1")
             assert body["receiptId"].startswith("rcpt_") and body["ingressPod"] == srv.inbox.pod_id
             assert body["externalOutputs"] == [{"sender": "OrderActor", "msgType": "Paid", "payload": {"order_id": "o1", "amount_usd": 5}}]
-            assert headers["X-AutoOrg-Ingress-Pod"] == srv.inbox.pod_id
+            assert (headers["X-AutoOrg-Ingress-Pod"], headers["Preference-Applied"]) == (srv.inbox.pod_id, "wait=10")
 
             again_status, again_headers, again = _http("POST", f"{srv.base_url}/ingress/OrderActor/PayOrder",
                                                        {"order_id": "o1", "amount_usd": 5}, {"X-Idempotency-Key": "idem-1"})
@@ -218,7 +218,7 @@ def test_http_sync_response_is_the_terminal_result_plus_receipt_fields_and_inbox
             health = _http("GET", f"{srv.base_url}/health")[2]
             assert health["ingress"]["inbox"]["enabled"] is True
 
-    with AutoOrgLangGraphEngine(_make_minimal_bundle(), _config(tmp_path), tools={"PayoutApi": lambda *a: "ok"}) as engine:
+    with AutoOrgLangGraphEngine(_make_minimal_bundle(), _config(tmp_path, '[ingress]\ninbox = "off"\n'), tools={"PayoutApi": lambda *a: "ok"}) as engine:
         with OrgHttpIngressServer(engine) as srv:
             assert srv.inbox is None
             status, _, body = _http("POST", f"{srv.base_url}/ingress/OrderActor/PayOrder", {"order_id": "o1", "amount_usd": 5},
@@ -262,7 +262,8 @@ def test_http_receipt_authorization_and_admin_endpoints(tmp_path):
             ts = str(int(time.time()))
             sig = SignedApprovalVerifier.compute_ingress_signature(secret, "POST", "/ingress/OrderActor/PayOrder", "Client", None, "h1", ts, raw)
             req = Request(f"{srv.base_url}/ingress/OrderActor/PayOrder", data=raw, method="POST", headers={
-                "X-Sender": "Client", "X-Idempotency-Key": "h1", "X-AutoOrg-Timestamp": ts, "X-AutoOrg-Signature": sig})
+                "X-Sender": "Client", "X-Idempotency-Key": "h1", "X-AutoOrg-Timestamp": ts, "X-AutoOrg-Signature": sig,
+                "Prefer": "wait=10"})
             with urlopen(req, timeout=15) as resp:
                 receipt_id = json.loads(resp.read())["receiptId"]
             path = f"/inbox/{receipt_id}"
@@ -292,7 +293,41 @@ def test_http_inbox_registers_parked_approval_gates_from_the_dispatcher(tmp_path
     with AutoOrgLangGraphEngine(_approval_bundle(), _config(tmp_path, INBOX_ON)) as engine:
         with OrgHttpIngressServer(engine) as srv:
             status, _, body = _http("POST", f"{srv.base_url}/ingress/OrderActor/PayOrder", {"order_id": "g", "amount_usd": 1},
-                                    {"X-Correlation-Id": "corr-gate"})
+                                    {"X-Correlation-Id": "corr-gate", "Prefer": "wait=10"})
             assert status == 200 and body["status"] == "completed"
             pending = _http("GET", f"{srv.base_url}/approvals/pending")[2]["pending"]
             assert [(p["correlation_id"], p["role"]) for p in pending] == [("corr-gate", "Reviewer")]
+
+
+def test_http_standalone_answers_202_with_a_receipt_unless_the_client_asks_to_wait_like_dotnet(tmp_path):
+    """.NET `StandaloneHost_InboxMode_Answers202WithAReceipt_AndHonorsPreferWait`: `mode`/`sync_wait_sec` belong to
+    `aorg-server`; a standalone host answers `202` at once and waits only on `Prefer: wait=N`."""
+    with AutoOrgLangGraphEngine(_make_minimal_bundle(), _config(tmp_path), tools={"PayoutApi": lambda *a: "ok"}) as engine:
+        with OrgHttpIngressServer(engine) as srv:
+            url = f"{srv.base_url}/ingress/OrderActor/PayOrder"
+            status, headers, body = _http("POST", url, {"order_id": "d1", "amount_usd": 1}, {"X-Idempotency-Key": "d1"})
+            assert status == 202, body
+            assert (body["accepted"], body["envelopeId"], headers["Location"]) == (True, "d1", f"/inbox/{body['receiptId']}")
+            assert "Preference-Applied" not in headers and int(headers["Retry-After"]) >= 1
+            receipt = body["receiptId"]
+            status, headers, _ = _http("POST", url, {"order_id": "d2", "amount_usd": 1}, {"Prefer": "respond-async"})
+            assert (status, headers["Preference-Applied"]) == (202, "respond-async")
+            status, headers, body = _http("POST", url, {"order_id": "d3", "amount_usd": 1}, {"Prefer": "wait=10"})
+            assert (status, headers["Preference-Applied"], body["status"]) == (200, "wait=10", "completed")
+            assert _http("GET", f"{srv.base_url}/inbox/{receipt}", headers={"Prefer": "wait=10"})[2]["status"] == "completed"
+
+
+def test_http_store_failure_answers_a_fixed_message_without_the_exception_text(tmp_path):
+    from autoorg_core.inbox_documents import DocumentInboxStore, InMemoryInboxDocumentStore
+
+    class FailingDocs(InMemoryInboxDocumentStore):
+        def read(self, pk, doc_id):
+            if doc_id == "env":
+                raise RuntimeError("connect failed: AccountKey=hunter2")
+            return super().read(pk, doc_id)
+
+    with AutoOrgLangGraphEngine(_make_minimal_bundle(), _config(tmp_path), tools={"PayoutApi": lambda *a: "ok"}) as engine:
+        with OrgHttpIngressServer(engine, inbox_store=DocumentInboxStore(FailingDocs()), inbox_bindings={"inbox": "on"}) as srv:
+            status, headers, body = _http("POST", f"{srv.base_url}/ingress/OrderActor/PayOrder", {"order_id": "f", "amount_usd": 1})
+            assert (status, body["code"], body["error"]) == (503, "inbox_unavailable", "The inbox store is unavailable.")
+            assert "hunter2" not in json.dumps(body)

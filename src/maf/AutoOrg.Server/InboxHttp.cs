@@ -106,7 +106,7 @@ internal static class InboxHttp
             return Results.Json(Body(extra,
                 ("ok", false),
                 ("code", entry.Outcome ?? entry.Status),
-                ("error", entry.LastError ?? $"The message ended {entry.Status}."),
+                ("error", IngressInbox.PublicError(entry) ?? $"The message ended {entry.Status}."),
                 ("correlationId", corrId),
                 ("envelopeId", entry.EnvelopeId),
                 ("receiptId", receiptId),

@@ -1272,6 +1272,9 @@ Resources:
                   printf '%s\n' '[server]'
                   printf '%s\n' 'admin_api_key = "${!ADMIN_API_KEY}"'
                   printf '%s\n' 'approval_mode = "deferred"'
+                  printf '%s\n' ''
+                  printf '%s\n' '[ingress]'
+                  printf '%s\n' 'sync_wait_sec = 25'
                 } > /config/aorg.toml
                 write_tiers() {
                   local provider="$1" protocol="$2" judge="$3" id="$4" name

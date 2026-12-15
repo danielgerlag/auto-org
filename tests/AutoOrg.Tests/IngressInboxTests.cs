@@ -600,9 +600,9 @@ public sealed partial class IngressInboxTests
         Assert.Equal(2, parsed.Targets!["Slow"].MaxConcurrency);
 
         var defaults = OrgBindingsLoader.Parse("[ingress]").Ingress!;
-        Assert.False(defaults.InboxEnabled);
-        Assert.Equal(("off", "sync", 0.0, "handoff", 1000, 100_000, "skip"), (defaults.Inbox, defaults.Mode, defaults.SyncWaitSeconds, defaults.LaneRelease, defaults.MaxLaneDepth, defaults.MaxDepth, defaults.OnPoison));
-        Assert.True(OrgBindingsLoader.Parse("[ingress]\ninbox = \"auto\"").Ingress!.InboxEnabled);
+        Assert.True(defaults.InboxEnabled);
+        Assert.Equal(("auto", "sync", 0.0, "handoff", 1000, 100_000, "skip"), (defaults.Inbox, defaults.Mode, defaults.SyncWaitSeconds, defaults.LaneRelease, defaults.MaxLaneDepth, defaults.MaxDepth, defaults.OnPoison));
+        Assert.False(OrgBindingsLoader.Parse("[ingress]\ninbox = \"off\"").Ingress!.InboxEnabled);
         Assert.Equal(3, OrgBindingsLoader.Parse("[ingress.targets.X]\nmax_concurrency = 3").Ingress!.Targets!["X"].MaxConcurrency);
 
         foreach (var bad in new[]
@@ -639,8 +639,29 @@ public sealed partial class IngressInboxTests
             Assert.True(Directory.Exists(Path.Combine(dir, "_inbox", "entries")));
         }
         finally { try { Directory.Delete(dir, true); } catch { } }
-        foreach (var backend in new[] { "cosmos", "azure_table" })
-            Assert.Contains("not supported yet", Assert.Throws<NotSupportedException>(() => InboxStoreFactory.Create(new ActorStoreBindingEntry(backend), null)).Message);
+        AutoOrg.Persistence.AzureStorage.AzureStoragePersistence.Register();
+        AutoOrg.Persistence.Cosmos.CosmosPersistence.Register();
+        AutoOrg.Persistence.Postgres.PostgresPersistence.Register();
+        foreach (var backend in new[] { "cosmos", "azure_table", "postgres" })
+            Assert.True(InboxStoreFactory.IsSupported(new ActorStoreBindingEntry(backend)));
+
+        var plugin = new ActorStoreBindingEntry("plugin_without_inbox");
+        Assert.Contains("needs an inbox store", Assert.Throws<NotSupportedException>(() => InboxStoreFactory.Create(plugin, null)).Message);
+        Assert.Throws<NotSupportedException>(() => InboxStoreFactory.IsEnabled(new IngressBindingEntry(Inbox: "on"), plugin));
+        var warnings = new List<string>();
+        Assert.False(InboxStoreFactory.IsEnabled(null, plugin, warnings.Add));
+        Assert.Contains("synchronous ingress path", Assert.Single(warnings));
+        Assert.True(InboxStoreFactory.IsEnabled(null, null));
+        Assert.False(InboxStoreFactory.IsEnabled(new IngressBindingEntry(Inbox: "off"), null));
+    }
+
+    [Fact]
+    public void IngressDefaults_TurnTheInboxOn_WithGenerousLimits()
+    {
+        var parsed = OrgBindingsLoader.Parse("[ingress]\nmax_inflight = 0\n").Ingress!;
+        foreach (var b in new[] { IngressBindingEntry.Default, parsed })
+            Assert.Equal(("auto", true, 1000, 100_000, 0d), (b.Inbox, b.InboxEnabled, b.MaxLaneDepth, b.MaxDepth, b.SyncWaitSeconds));
+        Assert.False(OrgBindingsLoader.Parse("[ingress]\ninbox = \"off\"\n").Ingress!.InboxEnabled);
     }
 
     // ==================== store contracts ====================
@@ -650,6 +671,132 @@ public sealed partial class IngressInboxTests
     {
         var store = new InMemoryInboxStore();
         return InboxStoreContract.AssertAll(store, store, $"mem-{Guid.NewGuid():N}");
+    }
+
+    [Fact]
+    public Task DocumentStore_PassesTheInboxContractAcrossReplicas()
+    {
+        var docs = new InMemoryInboxDocumentStore();
+        return InboxStoreContract.AssertAll(new DocumentInboxStore(docs), new DocumentInboxStore(docs), "docs");
+    }
+
+    [Fact]
+    public async Task DocumentStore_HoldsPayloadsAtTheIngressCap_WithinOneTableEntity()
+    {
+        var docs = new InMemoryInboxDocumentStore();
+        await PersistenceProviderContractTests.AssertLargePayloads(new DocumentInboxStore(docs), new DocumentInboxStore(docs), "big");
+        Assert.Equal(0, docs.Count);
+    }
+
+    private sealed class InterleavingDocs(IInboxDocumentStore inner) : IInboxDocumentStore
+    {
+        public Func<IReadOnlyList<InboxDocumentOp>, Task>? BeforeBatch { get; set; }
+        public Task<InboxDocument?> ReadAsync(string pk, string id, CancellationToken ct = default) => inner.ReadAsync(pk, id, ct);
+        public Task<IReadOnlyList<InboxDocument>> QueryAsync(InboxDocumentQuery query, CancellationToken ct = default) => inner.QueryAsync(query, ct);
+
+        public async Task<bool> TryBatchAsync(string pk, IReadOnlyList<InboxDocumentOp> ops, CancellationToken ct = default)
+        {
+            if (BeforeBatch is { } hook) await hook(ops);
+            return await inner.TryBatchAsync(pk, ops, ct);
+        }
+    }
+
+    [Fact]
+    public async Task DocumentStore_CapacityRejection_KeepsTheIndexOfAConcurrentAdmissionOfTheSameEnvelope()
+    {
+        var docs = new InMemoryInboxDocumentStore();
+        var slow = new InterleavingDocs(docs);
+        var first = new DocumentInboxStore(slow);
+        var second = new DocumentInboxStore(docs);
+        var e = InboxStoreContract.Entry("race", "dup-1", "L");
+        InboxAdmitResult? rejected = null;
+        slow.BeforeBatch = async ops =>
+        {
+            if (rejected is null && ops.Any(o => o.Id == DocumentInboxStore.EntryId("dup-1")))
+                rejected = await second.TryAdmitAsync(e, new InboxLimits(0, 10));
+        };
+
+        Assert.Equal(InboxAdmitDecision.Admitted, (await first.TryAdmitAsync(e, new InboxLimits(10, 10))).Decision);
+        Assert.Equal(InboxAdmitDecision.LaneFull, rejected!.Decision);
+        Assert.NotNull(await second.GetAsync("race", "dup-1"));
+        Assert.NotNull(await second.FindByReceiptAsync("race", e.ReceiptIdSha256));
+        var claim = Assert.Single(await second.ClaimLaneHeadsAsync("race", "o", 1, TimeSpan.FromMinutes(1)));
+        Assert.True(await second.TransitionAsync(claim, new InboxTransition.HandOff(InboxOutcome.Committed, "p")));
+        Assert.True(await second.CompleteAsync("race", "dup-1", true, TimeSpan.FromHours(1)));
+    }
+
+    [Fact]
+    public async Task DocumentStore_CapacityRejection_DropsOnlyTheReservationItCreated()
+    {
+        var docs = new InMemoryInboxDocumentStore();
+        var slow = new InterleavingDocs(docs);
+        var store = new DocumentInboxStore(slow);
+        var e = InboxStoreContract.Entry("own", "own-1", "L");
+        var limits = new InboxLimits(1, 10);
+        var raced = false;
+        slow.BeforeBatch = async ops =>
+        {
+            // Another lane entry lands between this admission's reservation and its lane write, filling the lane.
+            if (!raced && ops.Any(o => o.Id == DocumentInboxStore.EntryId("own-1")))
+            {
+                raced = true;
+                Assert.Equal(InboxAdmitDecision.Admitted, (await new DocumentInboxStore(docs).TryAdmitAsync(InboxStoreContract.Entry("own", "filler", "L"), limits)).Decision);
+            }
+        };
+        Assert.Equal(InboxAdmitDecision.LaneFull, (await store.TryAdmitAsync(e, limits)).Decision);
+        Assert.Null(await docs.ReadAsync(DocumentInboxStore.EnvelopePk("own", "own-1"), "env"));
+        Assert.Null(await docs.ReadAsync(DocumentInboxStore.ReceiptPk("own", e.ReceiptIdSha256), "rcpt"));
+        var corrected = InboxStoreContract.Entry("own", "own-1", "L", body: "corrected");
+        Assert.Equal(InboxAdmitDecision.Admitted, (await store.TryAdmitAsync(corrected, new InboxLimits(10, 10))).Decision);
+    }
+
+    [Fact]
+    public async Task StoreFailure_IsAnsweredWithAFixedMessage_ThatDoesNotEchoTheException()
+    {
+        await using var engine = new OrgFabricEngine(Bundle(CascadeSource), ProofPolicy.DevBfs, Config(), [new BlockingTool()], new AutoApproveHumanHandler());
+        var port = GetFreePort();
+        var store = new DocumentInboxStore(new FailingDocs(new InMemoryInboxDocumentStore()));
+        await using var host = new OrgHttpIngressHost(engine, port, inboxBinding: new IngressBindingEntry(Inbox: "on"), inboxStore: store);
+        host.Start();
+        using var http = new HttpClient();
+        var req = new HttpRequestMessage(HttpMethod.Post, $"{host.BaseUrl}/ingress/Slow/Work") { Content = new StringContent("""{"id":"K"}""", Encoding.UTF8, "application/json") };
+        req.Headers.Add("X-Sender", "Client");
+        var resp = await http.SendAsync(req);
+        var text = await resp.Content.ReadAsStringAsync();
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, resp.StatusCode);
+        Assert.DoesNotContain(FailingDocs.Secret, text);
+        Assert.Equal("The inbox store is unavailable.", JsonDocument.Parse(text).RootElement.GetProperty("error").GetString());
+    }
+
+    private sealed class FailingDocs(IInboxDocumentStore inner) : IInboxDocumentStore
+    {
+        public const string Secret = "AccountKey=hunter2";
+        public Task<InboxDocument?> ReadAsync(string pk, string id, CancellationToken ct = default)
+            => id == "env" ? throw new InvalidOperationException($"connect failed: {Secret}") : inner.ReadAsync(pk, id, ct);
+        public Task<IReadOnlyList<InboxDocument>> QueryAsync(InboxDocumentQuery query, CancellationToken ct = default) => inner.QueryAsync(query, ct);
+        public Task<bool> TryBatchAsync(string pk, IReadOnlyList<InboxDocumentOp> ops, CancellationToken ct = default) => inner.TryBatchAsync(pk, ops, ct);
+    }
+
+    /// <summary>Golden layout shared with Python (`test_document_store_layout_matches_dotnet`), so both runtimes share one Table/Cosmos inbox.</summary>
+    [Fact]
+    public void DocumentStoreLayout_MatchesPython()
+    {
+        const string lk = "5:actor;5:Keyed;1:k";
+        Assert.Equal("b1ee7e9705a211e05e5433549e07f2b4|s07", DocumentInboxStore.LanePk("Org", lk));
+        Assert.Equal("l:76245d6f720d664e636f7be8cecdc225", DocumentInboxStore.LaneId(lk));
+        Assert.Equal("q:76245d6f720d664e636f7be8cecdc225:9223372036854775800", DocumentInboxStore.SlotId(lk, 7));
+        Assert.Equal("e:61ddabbff1eb14c794985b3ff77ff0b7", DocumentInboxStore.EntryId("env-1"));
+        Assert.Equal("b1ee7e9705a211e05e5433549e07f2b4|e|61ddabbff1eb14c794985b3ff77ff0b7", DocumentInboxStore.EnvelopePk("Org", "env-1"));
+        Assert.Equal("b1ee7e9705a211e05e5433549e07f2b4|r|ba7816bf8f01cfea414140de5dae2223", DocumentInboxStore.ReceiptPk("Org", "abc"));
+        Assert.Equal("b1ee7e9705a211e05e5433549e07f2b4|o|84bae4db933bb6e48e3de43849eab73c", DocumentInboxStore.OutputPk("Org", "corr"));
+        Assert.Equal("b1ee7e9705a211e05e5433549e07f2b4|k", DocumentInboxStore.SecretPk("Org"));
+        Assert.True(string.CompareOrdinal(DocumentInboxStore.SlotId(lk, 8), DocumentInboxStore.SlotId(lk, 7)) < 0);
+        Assert.Equal("b1ee7e9705a211e05e5433549e07f2b4|p|61ddabbff1eb14c794985b3ff77ff0b7", DocumentInboxStore.PayloadPk("Org", "env-1"));
+        Assert.Equal("p:ab:0003", DocumentInboxStore.PayloadChunkId("ab", 3));
+        Assert.Equal(["aaa", "😀b"], DocumentInboxStore.SplitUtf16("aaa😀b", 4));
+        var payloadJson = InboxEntryCodec.SerializePayload(new Dictionary<string, object?> { ["t"] = "東<&>'+\"\\😀", ["f"] = 1.0, ["n"] = 2 });
+        Assert.Equal("{\"t\":\"東<&>'+\\\"\\\\\\uD83D\\uDE00\",\"f\":1.0,\"n\":2}", payloadJson);
+        Assert.Equal("99e78cca028929cae68d16ecb2eacbde", DocumentInboxStore.Hash(payloadJson));
     }
 
     [Fact]
@@ -1181,7 +1328,7 @@ public sealed partial class IngressInboxTests
         }
     }
 
-    private static async Task<Appliance> StartAppliance(string toml, bool mockTools = false, bool adminPort = false)
+    private static async Task<Appliance> StartAppliance(string toml, bool mockTools = false, bool adminPort = false, bool ui = false)
     {
         var dir = Path.Combine(Path.GetTempPath(), $"aorg-inbox-host-{Guid.NewGuid():N}");
         Directory.CreateDirectory(dir);
@@ -1193,7 +1340,7 @@ public sealed partial class IngressInboxTests
         int? admin = adminPort ? GetFreePort() : null;
         var server = await ApplianceHostBuilder.BuildAsync(new AutoOrgServerOptions
         {
-            SpecPath = specPath, BindingsPath = tomlPath, MockTools = mockTools, BindHost = "127.0.0.1", Port = port, AdminPort = admin
+            SpecPath = specPath, BindingsPath = tomlPath, MockTools = mockTools, BindHost = "127.0.0.1", Port = port, AdminPort = admin, EnableUi = ui
         });
         await server.App.StartAsync();
         return new Appliance
@@ -1212,6 +1359,57 @@ public sealed partial class IngressInboxTests
         : new { sender = "Client", correlationId = corr, envelopeId, payload = new { id = key } };
 
     private static async Task<JsonElement> Body(HttpResponseMessage resp) => JsonDocument.Parse(await resp.Content.ReadAsStringAsync()).RootElement;
+
+    [Fact]
+    public async Task DefaultBindings_TurnTheInboxOn_AndTheUiDispatchGoesThroughAdmission()
+    {
+        await using var app = await StartAppliance("", mockTools: true, ui: true);
+        Assert.NotNull(app.Server.Inbox);
+
+        // No [ingress] section: synchronous clients still get today's 200 body, plus the receipt fields.
+        var sync = await app.Http.PostAsync("/v1/ingress/Front/Kick", Json(Kick("C0", "K0")));
+        Assert.Equal(HttpStatusCode.OK, sync.StatusCode);
+        var syncBody = await Body(sync);
+        Assert.True(syncBody.GetProperty("ok").GetBoolean());
+        Assert.Equal(("completed", "C0"), (syncBody.GetProperty("status").GetString(), syncBody.GetProperty("correlationId").GetString()));
+        Assert.StartsWith("rcpt_", syncBody.GetProperty("receiptId").GetString());
+
+        var events = new ConcurrentQueue<JsonElement>();
+        using var sseClient = new HttpClient { BaseAddress = app.Http.BaseAddress, Timeout = Timeout.InfiniteTimeSpan };
+        using var sseCts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var stream = await sseClient.GetStreamAsync("/api/stream", sseCts.Token);
+        var reader = Task.Run(async () =>
+        {
+            using var lines = new StreamReader(stream);
+            while (!sseCts.IsCancellationRequested && await lines.ReadLineAsync(sseCts.Token) is { } line)
+                if (line.StartsWith("data: ", StringComparison.Ordinal))
+                    events.Enqueue(JsonDocument.Parse(line[6..]).RootElement.Clone());
+        });
+        await Eventually(() => events.Any(e => e.GetProperty("eventType").GetString() == "connected"), "SSE connection");
+
+        var resp = await app.Http.PostAsync("/api/dispatch", Json(new
+        {
+            correlationId = "UI-1", externalSender = "Client", targetActor = "Front", msgType = "Kick", payload = new { id = "UI-1" }
+        }));
+        Assert.Equal(HttpStatusCode.Accepted, resp.StatusCode);
+        var accepted = await Body(resp);
+        Assert.Equal("UI-1", accepted.GetProperty("correlationId").GetString());
+        Assert.StartsWith("rcpt_", accepted.GetProperty("receiptId").GetString());
+        await Eventually(() => events.Any(e => e.GetProperty("eventType").GetString() == "run_completed"
+            && e.GetProperty("payload").GetProperty("correlationId").GetString() == "UI-1"
+            && e.GetProperty("payload").GetProperty("ok").GetBoolean()), "run_completed for the UI dispatch");
+        await Eventually(() => events.Any(e => e.GetProperty("eventType").GetString() == "ingress_queue"), "an ingress_queue signal");
+        var queue = events.First(e => e.GetProperty("eventType").GetString() == "ingress_queue").GetProperty("payload");
+        Assert.True(queue.TryGetProperty("depth", out _) && queue.TryGetProperty("oldestAge", out _));
+
+        var refused = await app.Http.PostAsync("/api/dispatch", Json(new
+        {
+            correlationId = "UI-2", externalSender = "Client", targetActor = "Slow", msgType = "Kick", payload = new { id = "UI-2" }
+        }));
+        Assert.Equal(HttpStatusCode.UnprocessableEntity, refused.StatusCode);
+        sseCts.Cancel();
+        try { await reader; } catch (OperationCanceledException) { } catch (IOException) { }
+    }
 
     [Fact]
     public async Task Appliance_SyncResponse_IsTodaysBodyPlusReceiptFields_AndInboxOffIsUnchanged()
@@ -1393,26 +1591,36 @@ public sealed partial class IngressInboxTests
     }
 
     [Fact]
-    public async Task UnsupportedBackends_FailFastWhenTheInboxIsEnabled()
+    public async Task PluginActorStoresWithoutAnInboxStore_FailFastWithInboxOn_AndRunSynchronouslyWithAuto()
     {
         var dir = Path.Combine(Path.GetTempPath(), $"aorg-inbox-cp-{Guid.NewGuid():N}");
         Directory.CreateDirectory(dir);
+        ActorStateStoreFactory.Register("plugin_actors_only", (_, _) => new InMemoryActorStateStore());
+        ReminderStoreFactory.Register("plugin_actors_only", (_, _) => new InMemoryReminderStore());
         try
         {
-            var toml = Path.Combine(dir, "server.toml");
             var spec = Path.Combine(dir, "org.aorg");
             await File.WriteAllTextAsync(spec, CascadeSource);
-            await File.WriteAllTextAsync(toml, "[actors]\nbackend = \"cosmos\"\n\n[ingress]\ninbox = \"auto\"\n");
-            var cosmos = await Assert.ThrowsAnyAsync<Exception>(() => ApplianceHostBuilder.BuildAsync(new AutoOrgServerOptions
+            var on = Path.Combine(dir, "on.toml");
+            await File.WriteAllTextAsync(on, "[actors]\nbackend = \"plugin_actors_only\"\n\n[ingress]\ninbox = \"on\"\n");
+            var appliance = await Assert.ThrowsAnyAsync<NotSupportedException>(() => ApplianceHostBuilder.BuildAsync(new AutoOrgServerOptions
             {
-                SpecPath = spec, BindingsPath = toml, MockTools = true, BindHost = "127.0.0.1", Port = GetFreePort()
+                SpecPath = spec, BindingsPath = on, MockTools = true, BindHost = "127.0.0.1", Port = GetFreePort()
             }));
-            Assert.Contains("inbox", cosmos.Message, StringComparison.OrdinalIgnoreCase);
-            var api = await Assert.ThrowsAnyAsync<Exception>(() => ApplianceHostBuilder.BuildAsync(new AutoOrgServerOptions
+            Assert.Contains("needs an inbox store", appliance.Message);
+            var api = await Assert.ThrowsAnyAsync<NotSupportedException>(() => ApplianceHostBuilder.BuildAsync(new AutoOrgServerOptions
             {
-                Mode = "api", BindingsPath = toml, BindHost = "127.0.0.1", Port = GetFreePort()
+                Mode = "api", BindingsPath = on, BindHost = "127.0.0.1", Port = GetFreePort()
             }));
-            Assert.Contains("inbox", api.Message, StringComparison.OrdinalIgnoreCase);
+            Assert.Contains("needs an inbox store", api.Message);
+
+            var auto = Path.Combine(dir, "auto.toml");
+            await File.WriteAllTextAsync(auto, "[actors]\nbackend = \"plugin_actors_only\"\n");
+            await using var server = await ApplianceHostBuilder.BuildAsync(new AutoOrgServerOptions
+            {
+                SpecPath = spec, BindingsPath = auto, MockTools = true, BindHost = "127.0.0.1", Port = GetFreePort()
+            });
+            Assert.Null(server.Inbox);
         }
         finally { try { Directory.Delete(dir, true); } catch { } }
     }
@@ -1547,9 +1755,17 @@ public sealed partial class IngressInboxTests
         var waited = await http.SendAsync(Post("K2", "wait=10"));
         Assert.Equal(HttpStatusCode.OK, waited.StatusCode);
         Assert.Equal("completed", (await Body(waited)).GetProperty("status").GetString());
+        Assert.Equal("wait=10", waited.Headers.GetValues("Preference-Applied").Single());
+        var respondAsync = await http.SendAsync(Post("K3", "respond-async"));
+        Assert.Equal(HttpStatusCode.Accepted, respondAsync.StatusCode);
+        Assert.Equal("respond-async", respondAsync.Headers.GetValues("Preference-Applied").Single());
+        var plain = await http.SendAsync(Post("K4"));
+        Assert.Equal(HttpStatusCode.Accepted, plain.StatusCode);
+        Assert.False(plain.Headers.Contains("Preference-Applied"));
         var read = await Body(await http.GetAsync($"{host.BaseUrl}/inbox/{receipt}"));
         Assert.Contains(read.GetProperty("status").GetString(), new[] { "handed_off", "completed" });
         Assert.Equal(HttpStatusCode.NotFound, (await http.GetAsync($"{host.BaseUrl}/inbox/rcpt_nope")).StatusCode);
         await Eventually(() => engine.GetActorState("Slow", "K")?["done"] is 2, "both K entries to run");
+        await Eventually(() => engine.GetActorState("Slow", "K3") is not null && engine.GetActorState("Slow", "K4") is not null, "K3 and K4 to run");
     }
 }

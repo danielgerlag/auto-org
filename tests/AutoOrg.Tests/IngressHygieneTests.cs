@@ -249,13 +249,18 @@ public sealed class IngressHygieneTests
             Assert.Equal(HttpStatusCode.NotFound, (await http.SendAsync(req)).StatusCode);
         }
 
+        // The inbox is on by default: the first request is durably queued (202); the replay is the same entry, answered
+        // 202 or 200 by that entry's status and marked as an idempotent replay.
         var ts = NowTs();
-        for (var i = 0; i < 2; i++)
+        using (var first = Request("Echo", ts))
+            Assert.Equal(HttpStatusCode.Accepted, (await http.SendAsync(first)).StatusCode);
+        using (var replay = Request("Echo", ts))
         {
-            using var req = Request("Echo", ts);
-            Assert.Equal(HttpStatusCode.Accepted, (await http.SendAsync(req)).StatusCode);
+            var resp = await http.SendAsync(replay);
+            Assert.Contains(resp.StatusCode, new[] { HttpStatusCode.Accepted, HttpStatusCode.OK });
+            Assert.Equal("true", resp.Headers.GetValues("X-AutoOrg-Idempotent-Replay").Single());
         }
-        for (var i = 0; i < 50 && engine.GetActorState("Echo", "S1") is null; i++) await Task.Delay(20);
+        for (var i = 0; i < 500 && engine.GetActorState("Echo", "S1") is null; i++) await Task.Delay(20);
         await Task.Delay(200);
         Assert.Equal(1, engine.GetActorState("Echo", "S1")!["hits"]);
     }

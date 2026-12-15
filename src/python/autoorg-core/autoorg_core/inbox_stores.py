@@ -747,19 +747,44 @@ class SqliteInboxStore(LocalInboxStore):
 
 
 _LOCAL_BACKENDS = ("in_memory", "memory", "", "json_dir", "sqlite")
+_DOCUMENT_BACKENDS = ("postgres", "azure_table", "cosmos")
+
+
+def inbox_supported(actors_cfg: dict[str, Any] | None) -> bool:
+    """True when `[actors]` names a backend with an inbox store (built in or registered by a plugin)."""
+    backend = str((actors_cfg or {}).get("backend", "in_memory")).strip().lower()
+    if backend in _LOCAL_BACKENDS or backend in _DOCUMENT_BACKENDS:
+        return True
+    from .backends import has_inbox_store
+    return has_inbox_store(backend)
 
 
 def ensure_inbox_supported(actors_cfg: dict[str, Any] | None) -> None:
     """Fails fast, before any store is opened, when `[actors]` names a backend without an inbox store."""
+    if inbox_supported(actors_cfg):
+        return
     backend = str((actors_cfg or {}).get("backend", "in_memory")).strip().lower()
-    if backend in _LOCAL_BACKENDS or backend == "postgres":
-        return
-    from .backends import has_inbox_store
-    if has_inbox_store(backend):
-        return
     raise NotImplementedError(
-        f"[ingress] inbox is not supported yet with [actors] backend '{backend}'. Supported backends: in_memory, "
-        "json_dir, sqlite, postgres. Set [ingress] inbox = \"off\" to use the synchronous path.")
+        f"[ingress] inbox = \"on\" needs an inbox store for [actors] backend '{backend}', and none is registered. Built-in "
+        "backends: in_memory, json_dir, sqlite, postgres, azure_table, cosmos. Set [ingress] inbox = \"off\" to use the "
+        "synchronous path.")
+
+
+def inbox_enabled_for(mode: str, actors_cfg: dict[str, Any] | None) -> bool:
+    """Whether the inbox runs for `[ingress] inbox = mode` (default `"auto"`). `"auto"` falls back to the synchronous path,
+    with a warning, only for a plugin actor store without an inbox store; `"on"` fails fast instead."""
+    if mode not in ("on", "auto"):
+        return False
+    if mode == "on":
+        ensure_inbox_supported(actors_cfg)
+        return True
+    if inbox_supported(actors_cfg):
+        return True
+    import logging
+    logging.getLogger(__name__).warning(
+        "[ingress] inbox = \"auto\": [actors] backend '%s' has no inbox store; using the synchronous ingress path.",
+        (actors_cfg or {}).get("backend"))
+    return False
 
 
 def create_inbox_store(actors_cfg: dict[str, Any] | None, base_dir: Path, clock: Callable[[], float] | None = None) -> InboxStore:

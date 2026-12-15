@@ -274,19 +274,19 @@ public static class ApplianceHostBuilder
     {
         var app = builder.Build();
         security.ConfigureMiddleware(app, options);
-        if (config.IngressBinding?.InboxEnabled == true)
-            InboxStoreFactory.EnsureSupported(config.ActorBinding);
+        var ingressBinding = config.IngressBinding ?? IngressBindingEntry.Default;
+        var inboxEnabled = InboxStoreFactory.IsEnabled(ingressBinding, config.ActorBinding);
         var engine = new OrgFabricEngine(bundle, options.EffectiveProofPolicy, config, tools, approvalHandler, externs);
 
         IngressInbox? inbox = null;
-        if (config.IngressBinding is { InboxEnabled: true } inboxBinding)
+        if (inboxEnabled)
         {
             var inboxStore = InboxStoreFactory.Create(config.ActorBinding, config.BaseDirectory);
-            inbox = new IngressInbox(engine, inboxStore, inboxBinding, scope: bundle.Spec.Name, podId: options.PodIp, ownsStore: true);
+            inbox = new IngressInbox(engine, inboxStore, ingressBinding, scope: bundle.Spec.Name, podId: options.PodIp, ownsStore: true);
             disposables.Add(new ActionDisposable(() => inbox.DisposeAsync().AsTask().GetAwaiter().GetResult()));
         }
         // Owner-side pool for batches handed off by `/internal/deliver` (receiver-commit forwards), delivered right after the reply.
-        var ownerCascade = new SemaphoreSlim(config.IngressBinding?.CascadeConcurrency ?? 64);
+        var ownerCascade = new SemaphoreSlim(ingressBinding.CascadeConcurrency);
         disposables.Add(ownerCascade);
 
         if (config.ServerBinding is { } srvCfg && !string.IsNullOrWhiteSpace(srvCfg.EgressWebhookUrl))
@@ -844,7 +844,8 @@ public static class ApplianceHostBuilder
                 AuthorizeRead: security.ReadAuthRequired ? security.AuthorizeRead : null,
                 AuthorizeUnsignedApproval: security.AuthorizeUnsignedApproval,
                 LoginPath: security.HasAdminApiKey ? "/ui/login" : null,
-                SseHeartbeatInterval: options.SseHeartbeatInterval);
+                SseHeartbeatInterval: options.SseHeartbeatInterval,
+                Inbox: inbox);
             security.MapUiLogin(app);
             AutoOrgVisualizerHost.MapVisualizerEndpoints(app, vizOpts, uiPath: "/ui");
             app.MapGet("/", (HttpContext ctx) =>
@@ -919,7 +920,7 @@ public static class ApplianceHostBuilder
             new OrleansApprovalGateway(bundle, sp.GetRequiredService<IGrainFactory>(), config, autoApprove: approvalMode == "auto"));
 
         // Durable ingress inbox on lane/receipt/scope grains. Agent targets still run in this silo's engine.
-        var inboxBinding = config.IngressBinding is { InboxEnabled: true } ib ? ib : null;
+        var inboxBinding = (config.IngressBinding ?? IngressBindingEntry.Default) is { InboxEnabled: true } ib ? ib : null;
         if (inboxBinding is not null)
         {
             var inboxSettings = new OrleansInboxSettings(

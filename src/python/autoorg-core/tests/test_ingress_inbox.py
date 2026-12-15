@@ -1,5 +1,6 @@
 """Durable ingress inbox: lane function, `autoorg.ingress.v1` codec, `[ingress]` bindings, local store contracts, and the
 dispatcher (mirrors .NET `IngressInboxTests`)."""
+from dataclasses import replace
 import json
 from pathlib import Path
 import threading
@@ -8,6 +9,7 @@ import time
 import pytest
 
 from inbox_contract import assert_inbox_contract, entry
+from autoorg_core.ingress_inbox import InboxAdmitDecision
 from autoorg_core.bindings import OrgBindingsValidationError, validate_bindings_config
 from autoorg_core.inbox_stores import (
     InMemoryInboxStore, JsonDirInboxStore, LocalInboxStore, SqliteInboxStore, create_inbox_store,
@@ -138,16 +140,140 @@ def test_prefer_header_resolves_the_wait():
     assert IngressInboxOptions.from_bindings({"inbox": "on", "mode": "async"}).resolve_wait(None) == (0.0, None)
 
 
-def test_store_factory_follows_actors_and_fails_fast_for_unsupported_backends(tmp_path):
+def test_store_factory_follows_actors_and_fails_fast_for_unsupported_backends(tmp_path, caplog):
+    from autoorg_core.inbox_stores import ensure_inbox_supported, inbox_enabled_for
     assert isinstance(create_inbox_store(None, tmp_path), InMemoryInboxStore)
     jd = create_inbox_store({"backend": "json_dir", "path": "actors"}, tmp_path)
     assert isinstance(jd, JsonDirInboxStore) and (tmp_path / "actors" / "_inbox" / "entries").is_dir()
     sq = create_inbox_store({"backend": "sqlite", "path": "actors.db"}, tmp_path)
     assert isinstance(sq, SqliteInboxStore)
     sq.close()
-    for backend in ("cosmos", "azure_table"):
-        with pytest.raises(NotImplementedError, match="not supported yet"):
-            create_inbox_store({"backend": backend}, tmp_path)
+    for backend in ("postgres", "cosmos", "azure_table"):
+        ensure_inbox_supported({"backend": backend})
+    plugin = {"backend": "plugin_without_inbox"}
+    with pytest.raises(NotImplementedError, match="needs an inbox store"):
+        create_inbox_store(plugin, tmp_path)
+    with pytest.raises(NotImplementedError):
+        inbox_enabled_for("on", plugin)
+    assert not inbox_enabled_for("auto", plugin) and "synchronous ingress path" in caplog.text
+    assert inbox_enabled_for("auto", None) and not inbox_enabled_for("off", None)
+
+
+def test_document_store_passes_the_inbox_contract_across_replicas():
+    from autoorg_core.inbox_documents import DocumentInboxStore, InMemoryInboxDocumentStore
+    docs = InMemoryInboxDocumentStore()
+    assert_inbox_contract(DocumentInboxStore(docs), DocumentInboxStore(docs), "docs")
+    a = DocumentInboxStore(docs)
+    for scope in ("gone", "kept"):
+        a.try_admit(entry(scope, "x1", "L"), InboxLimits(10, 10))
+    assert a.delete_scope("gone") == 1 and a.get("gone", "x1") is None and a.get("kept", "x1") is not None
+
+
+def test_document_store_holds_payloads_at_the_ingress_cap_within_one_table_entity():
+    from autoorg_core.inbox_documents import DocumentInboxStore, InMemoryInboxDocumentStore
+    from inbox_contract import assert_large_payloads
+    docs = InMemoryInboxDocumentStore()
+    assert_large_payloads(DocumentInboxStore(docs), DocumentInboxStore(docs), "big")
+    assert docs.query() == []
+
+
+def _interleaving_docs(before_batch):
+    from autoorg_core.inbox_documents import InMemoryInboxDocumentStore
+
+    class Interleaving(InMemoryInboxDocumentStore):
+        def try_batch(self, pk, ops):
+            before_batch(ops)
+            return super().try_batch(pk, ops)
+
+    return Interleaving()
+
+
+def test_document_store_capacity_rejection_keeps_the_index_of_a_concurrent_admission_of_the_same_envelope():
+    """.NET `DocumentStore_CapacityRejection_KeepsTheIndexOfAConcurrentAdmissionOfTheSameEnvelope`."""
+    from autoorg_core.inbox_documents import DocumentInboxStore
+    e = entry("race", "dup-1", "L")
+    rejected = []
+
+    def before(ops):
+        if not rejected and any(op[1] == DocumentInboxStore.entry_id("dup-1") for op in ops):
+            rejected.append(second.try_admit(e, InboxLimits(0, 10)))
+
+    docs = _interleaving_docs(before)
+    first = DocumentInboxStore(docs)
+    second = DocumentInboxStore(_plain_view(docs))
+    assert first.try_admit(e, InboxLimits(10, 10)).decision == InboxAdmitDecision.ADMITTED
+    assert rejected[0].decision == InboxAdmitDecision.LANE_FULL
+    assert second.get("race", "dup-1") is not None
+    assert second.find_by_receipt("race", e.receipt_id_sha256) is not None
+    (claim,) = second.claim_lane_heads("race", "o", 1, 60)
+    assert second.transition(claim, InboxTransition.HandOff(InboxOutcome.COMMITTED, "p"))
+    assert second.complete("race", "dup-1", True, 3600)
+
+
+def _plain_view(docs):
+    """The same documents without the interleaving hook (another replica's connection)."""
+    from autoorg_core.inbox_documents import InMemoryInboxDocumentStore
+
+    class Plain:
+        def read(self, pk, doc_id):
+            return docs.read(pk, doc_id)
+
+        def query(self, *args, **kwargs):
+            return docs.query(*args, **kwargs)
+
+        def try_batch(self, pk, ops):
+            return InMemoryInboxDocumentStore.try_batch(docs, pk, ops)
+
+    return Plain()
+
+
+def test_document_store_capacity_rejection_drops_only_the_reservation_it_created():
+    from autoorg_core.inbox_documents import DocumentInboxStore
+    e = entry("own", "own-1", "L")
+    lim = InboxLimits(1, 10)
+    raced = []
+
+    def before(ops):
+        # Another lane entry lands between this admission's reservation and its lane write, filling the lane.
+        if not raced and any(op[1] == DocumentInboxStore.entry_id("own-1") for op in ops):
+            raced.append(DocumentInboxStore(_plain_view(docs)).try_admit(entry("own", "filler", "L"), lim))
+
+    docs = _interleaving_docs(before)
+    store = DocumentInboxStore(docs)
+    assert store.try_admit(e, lim).decision == InboxAdmitDecision.LANE_FULL
+    assert raced[0].decision == InboxAdmitDecision.ADMITTED
+    assert docs.read(DocumentInboxStore.envelope_pk("own", "own-1"), "env") is None
+    assert docs.read(DocumentInboxStore.receipt_pk("own", e.receipt_id_sha256), "rcpt") is None
+    assert store.try_admit(entry("own", "own-1", "L", body="corrected"), InboxLimits(10, 10)).decision == InboxAdmitDecision.ADMITTED
+
+
+def test_entry_codec_keeps_non_ascii_and_html_characters_unescaped():
+    e = entry("s", "u1", "L")
+    e = replace(e, envelope=replace(e.envelope, payload={"t": "\u6771<&>'+\"\\\U0001F600\u0001"}))
+    text = serialize_entry(e)
+    assert '"t":"\u6771<&>\'+\\"\\\\\\uD83D\\uDE00\\u0001"' in text
+    assert parse_entry(text) == e
+
+
+def test_document_store_layout_matches_dotnet():
+    """Golden layout shared with .NET `DocumentInboxStore` (`IngressInboxTests.DocumentStoreLayout_MatchesPython`)."""
+    from autoorg_core.inbox_documents import DocumentInboxStore as D, split_utf16
+    from autoorg_core.ingress_inbox import serialize_payload
+    lk = "5:actor;5:Keyed;1:k"
+    assert (D.lane_pk("Org", lk), D.lane_id(lk), D.slot_id(lk, 7), D.entry_id("env-1")) == (
+        "b1ee7e9705a211e05e5433549e07f2b4|s07", "l:76245d6f720d664e636f7be8cecdc225",
+        "q:76245d6f720d664e636f7be8cecdc225:9223372036854775800", "e:61ddabbff1eb14c794985b3ff77ff0b7")
+    assert (D.envelope_pk("Org", "env-1"), D.receipt_pk("Org", "abc"), D.output_pk("Org", "corr"), D.secret_pk("Org")) == (
+        "b1ee7e9705a211e05e5433549e07f2b4|e|61ddabbff1eb14c794985b3ff77ff0b7",
+        "b1ee7e9705a211e05e5433549e07f2b4|r|ba7816bf8f01cfea414140de5dae2223",
+        "b1ee7e9705a211e05e5433549e07f2b4|o|84bae4db933bb6e48e3de43849eab73c", "b1ee7e9705a211e05e5433549e07f2b4|k")
+    assert D.slot_id(lk, 8) < D.slot_id(lk, 7)
+    assert (D.payload_pk("Org", "env-1"), D.payload_chunk_id("ab", 3)) == (
+        "b1ee7e9705a211e05e5433549e07f2b4|p|61ddabbff1eb14c794985b3ff77ff0b7", "p:ab:0003")
+    assert split_utf16("aaa\U0001F600b", 4) == ["aaa", "\U0001F600b"]
+    payload_json = serialize_payload({"t": "\u6771<&>'+\"\\\U0001F600", "f": 1.0, "n": 2})
+    assert payload_json == '{"t":"\u6771<&>\'+\\"\\\\\\uD83D\\uDE00","f":1.0,"n":2}'
+    assert sha256_hex(payload_json)[:32] == "99e78cca028929cae68d16ecb2eacbde"
 
 
 # ==================== store contracts ====================

@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using AutoOrg.Core;
@@ -218,17 +219,40 @@ public static class InboxStoreFactory
         return new JsonDirInboxStore(Path.Combine(actorDir, "_inbox"), timeProvider);
     }
 
+    /// <summary>True when `[actors]` names a backend with an inbox store (built in, or registered by a persistence package).</summary>
+    public static bool IsSupported(ActorStoreBindingEntry? binding)
+        => binding is null
+            || string.Equals(binding.Backend, "in_memory", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(binding.Backend, "json_dir", StringComparison.OrdinalIgnoreCase)
+            || Registry.ContainsKey(binding.Backend);
+
     /// <summary>Fails fast, before any store is opened, when `[actors]` names a backend without an inbox store.</summary>
     public static void EnsureSupported(ActorStoreBindingEntry? binding)
     {
-        if (binding is null
-            || string.Equals(binding.Backend, "in_memory", StringComparison.OrdinalIgnoreCase)
-            || string.Equals(binding.Backend, "json_dir", StringComparison.OrdinalIgnoreCase)
-            || Registry.ContainsKey(binding.Backend))
-            return;
+        if (IsSupported(binding)) return;
         throw new NotSupportedException(
-            $"[ingress] inbox is not supported yet with [actors] backend '{binding.Backend}'. " +
-            "Supported backends: in_memory, json_dir, postgres. Set [ingress] inbox = \"off\" to use the synchronous path.");
+            $"[ingress] inbox = \"on\" needs an inbox store for [actors] backend '{binding!.Backend}', and none is registered. " +
+            "Built-in backends: in_memory, json_dir, postgres, azure_table, cosmos (register their persistence package). " +
+            "Set [ingress] inbox = \"off\" to use the synchronous path.");
+    }
+
+    /// <summary>
+    /// Whether the durable inbox runs for this `[ingress]` binding (null = defaults, which is <c>inbox = "auto"</c>).
+    /// <c>"auto"</c> follows `[actors]` and falls back to the synchronous path, with a warning, only for a plugin actor
+    /// store that has no inbox store; <c>"on"</c> fails fast instead.
+    /// </summary>
+    public static bool IsEnabled(IngressBindingEntry? ingress, ActorStoreBindingEntry? actors, Action<string>? warn = null)
+    {
+        var b = ingress ?? IngressBindingEntry.Default;
+        if (!b.InboxEnabled) return false;
+        if (b.Inbox == "on") EnsureSupported(actors);
+        else if (!IsSupported(actors))
+        {
+            (warn ?? Console.Error.WriteLine)(
+                $"[ingress] inbox = \"auto\": [actors] backend '{actors!.Backend}' has no inbox store; using the synchronous ingress path.");
+            return false;
+        }
+        return true;
     }
 }
 
@@ -250,7 +274,21 @@ public static class InboxEntryCodec
     public static DateTimeOffset ParseTimestamp(string s)
         => Truncate(DateTimeOffset.Parse(s, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal));
 
-    public static string Serialize(InboxEntry e) => ToJson(e).ToJsonString();
+    /// <summary>
+    /// Canonical text keeps non-ASCII and HTML-sensitive characters as they are (<see cref="JavaScriptEncoder.UnsafeRelaxedJsonEscaping"/>,
+    /// Python <c>_write_json(relaxed=True)</c>), so stored entries stay close to the size of the admitted body. Nothing hashes this text.
+    /// </summary>
+    private static readonly JsonSerializerOptions Relaxed = new() { Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
+
+    public static string Serialize(InboxEntry e) => ToJson(e).ToJsonString(Relaxed);
+
+    public static string SerializePayload(IReadOnlyDictionary<string, object?> payload) => PayloadToJson(payload).ToJsonString(Relaxed);
+
+    public static Dictionary<string, object?> ParsePayload(string json)
+    {
+        using var doc = JsonDocument.Parse(json);
+        return doc.RootElement.EnumerateObject().ToDictionary(x => x.Name, x => UnwrapValue(x.Value), StringComparer.Ordinal);
+    }
 
     public static JsonObject ToJson(InboxEntry e) => new()
     {
@@ -402,7 +440,7 @@ public static class InboxEntryCodec
         ["msgType"] = o.MsgType,
         ["payload"] = PayloadToJson(o.Payload),
         ["emittedAtUtc"] = FormatTimestamp(o.EmittedAtUtc)
-    }.ToJsonString();
+    }.ToJsonString(Relaxed);
 
     public static InboxOutput ParseOutput(string json)
     {

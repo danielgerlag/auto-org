@@ -1002,9 +1002,16 @@ public static class AorgCliRunner
 
         Func<string, Dictionary<string, object?>, CancellationToken, Task<Dictionary<string, object?>>>? prepare =
             module is null ? null : (msgType, payload, token) => module.PrepareInboundPayloadAsync(msgType, payload, moduleOpts, token);
+        // UI dispatches go through the durable inbox like server ingress (lanes, dedup, visible queue depth) unless `[ingress] inbox = "off"`.
+        await using var inbox = InboxStoreFactory.IsEnabled(foundryConfig.IngressBinding, foundryConfig.ActorBinding, stderr.WriteLine)
+            ? new IngressInbox(engine, InboxStoreFactory.Create(foundryConfig.ActorBinding, foundryConfig.BaseDirectory),
+                foundryConfig.IngressBinding, ownsStore: true)
+            : null;
 
         var app = AutoOrgVisualizerHost.BuildApp(new VisualizerOptions(
-            spec, src, tla, proof, null, engine, foundryConfig, broker, scenarios, port, prepare));
+            spec, src, tla, proof, null, engine, foundryConfig, broker, scenarios, port, prepare,
+            Inbox: inbox));
+        inbox?.Start();
 
         using var reg = ct.Register(() => app.Lifetime.StopApplication());
         stdout.WriteLine($"auto-org visualizer for `{spec.Name}` listening on http://127.0.0.1:{port} (plugin={(module?.GetType().Name ?? "none")}, mockTools={mockTools}, presets={scenarios.Count})");

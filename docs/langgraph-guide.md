@@ -290,14 +290,14 @@ When `cluster_actor_forwarder` is set, `AutoOrgLangGraphEngine` releases `_upgra
 
 ### Durable ingress inbox
 
-With `[ingress] inbox = "on"` (default `"off"`), `OrgHttpIngressServer` admits each request to a durable inbox before any actor runs and answers per `Prefer`, `[ingress] mode` and `sync_wait_sec`: the terminal result (`200` with today's body plus `receiptId`, `status` and `outcome`), or `202` with `Location: /inbox/{receiptId}`. Conflicting replays answer `409`, full lanes `429` and a full inbox `503`, each with `Retry-After`. The inbox store follows `[actors]` (`in_memory`, `json_dir`, `sqlite`, `postgres`); entries, lanes, receipt ids and the Postgres `autoorg_inbox_*` tables are identical to the .NET runtime, so Python and .NET replicas can share one inbox. The contract, keys and status codes are in `docs/server.md` ("Durable ingress inbox") and `docs/persistence.md` ("Durable ingress inbox").
+The durable inbox is on by default (`[ingress] inbox = "auto"`; `"off"` keeps the synchronous path). `OrgHttpIngressServer` admits each request to the inbox before any actor runs and, like .NET `OrgHttpIngressHost`, answers `202` with a `receiptId` and `Location: /inbox/{receiptId}` at once; with `Prefer: wait=N` (capped at `max_prefer_wait_sec`) it waits up to `N` seconds for the terminal result (`200` with today's body plus `receiptId`, `status` and `outcome`). `[ingress] mode` and `sync_wait_sec` apply to `aorg-server` only. A store outage answers `503` `inbox_unavailable` with a fixed message; the exception is logged, never returned. Conflicting replays answer `409`, full lanes `429` and a full inbox `503`, each with `Retry-After`. The inbox store follows `[actors]` (`in_memory`, `json_dir`, `sqlite`, `postgres`, `azure_table`, `cosmos`); entries, lanes, receipt ids, the Postgres `autoorg_inbox_*` tables and the Azure Table / Cosmos documents are identical to the .NET runtime, so Python and .NET replicas can share one inbox. `AutoOrgVisualizerServer` dispatches through the same inbox and streams an `ingress_queue` event with its depth. The contract, keys and status codes are in `docs/server.md` ("Durable ingress inbox") and `docs/persistence.md` ("Durable ingress inbox").
 
 ```python
 import os
 from autoorg_core.ingress import OrgHttpIngressServer
 
-# [ingress]
-# inbox = "on"
+# [ingress]                      # optional: the inbox is on by default
+# max_prefer_wait_sec = 60       # cap for a client's Prefer: wait=N
 # lane_release = "handoff"       # or "completed": hold the lane until the whole cascade drained
 server = OrgHttpIngressServer(engine, port=8080, admin_token=os.environ["AORG_ADMIN_TOKEN"])
 server.start()

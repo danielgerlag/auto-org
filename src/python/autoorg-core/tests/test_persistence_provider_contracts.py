@@ -7,7 +7,7 @@ import uuid
 
 import pytest
 
-from inbox_contract import assert_inbox_contract, entry as inbox_entry
+from inbox_contract import assert_inbox_contract, assert_large_payloads, entry as inbox_entry
 from test_persistence_contracts import assert_actor_contract, assert_memory_queries, batch_for
 from autoorg_core.kernel import ActorInstanceState
 from autoorg_core.backends.postgres import (
@@ -36,6 +36,24 @@ def postgres():
 @pytest.fixture
 def azure():
     return configured("AUTOORG_PERSISTENCE_AZURE")
+
+
+def document_inbox_contract(make_docs, scope):
+    """The shared inbox contract across two replicas plus payloads at the 1 MiB ingress cap on one document store."""
+    from autoorg_core.inbox_documents import DocumentInboxStore
+    replica_a, replica_b = DocumentInboxStore(make_docs()), DocumentInboxStore(make_docs())
+    assert_inbox_contract(replica_a, replica_b, scope)
+    assert_large_payloads(replica_a, replica_b, scope + "-big")
+
+
+def test_azure_table_inbox_store_passes_the_inbox_contract_across_replicas(azure):
+    from azure.data.tables import TableServiceClient
+    from autoorg_core.backends.azure_storage import AzureTableInboxDocumentStore
+    table_name = "Inbox" + uuid.uuid4().hex
+    try:
+        document_inbox_contract(lambda: AzureTableInboxDocumentStore(azure, table_name), "contracts")
+    finally:
+        TableServiceClient.from_connection_string(azure).delete_table(table_name)
 
 
 def test_postgres_actor_current_record_append_ack_and_per_batch_age(postgres):

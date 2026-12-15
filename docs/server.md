@@ -198,10 +198,11 @@ cluster_forward_timeout_sec = 15       # rendezvous peer forward HTTP timeout (d
 
 # Ingress admission control (optional; integers >= 0, 0 = unbounded, the default). See "Ingress admission control" in section 5.
 [ingress]
-max_inflight = 0                       # public ingress requests executing at once, per org per process
-max_waiters_per_key = 0                # ingress requests queued behind one busy actor key or thread_by agent thread
-# Durable inbox (off by default in this release). See "Durable ingress inbox" in section 5.
-# inbox = "on"                         # "off" | "on" | "auto"; the store follows [actors]
+max_inflight = 0                       # public ingress requests executing at once, per org per process (inbox = "off" only)
+max_waiters_per_key = 0                # ingress requests queued behind one busy actor key or thread_by agent thread (inbox = "off" only)
+# Durable inbox (on by default). See "Durable ingress inbox" in section 5.
+# inbox = "auto"                       # "auto" (default; the store follows [actors]) | "on" | "off" (synchronous path)
+# sync_wait_sec = 25                   # behind a load balancer: answer 202 + receipt before its idle timeout
 ```
 
 ---
@@ -379,7 +380,7 @@ Every `aorg-server` instance serves a live, **spec-aware OpenAPI 3.1.0** documen
 | `POST /v1/approvals/{requestId}/decide` | Approve or reject a parked request. Requires `signatureHex` when `approval_hmac_secret` is set, a verified JWT for the gate's role when an OIDC issuer or `jwt_hmac_secret` is set, or `admin_api_key` when neither is set. With none of those configured, the call is accepted only when every listener is bound to localhost; otherwise it returns 401. `deferred` decide submits `ApprovalGranted` to the actor. |
 | `POST /v1/approvals/callback` | Webhook approval callback. Requires a valid approval HMAC signature in the body. |
 | `GET /v1/flights` | Flight log of recent turns, tool calls, and decisions |
-| `GET /v1/inbox/{receiptId}` | Inbox receipt (only with `[ingress] inbox` on). See "Durable ingress inbox" |
+| `GET /v1/inbox/{receiptId}` | Inbox receipt (unless `[ingress] inbox = "off"`). See "Durable ingress inbox" |
 | `GET /v1/inbox`, `GET /v1/inbox/stats`, `POST /v1/inbox/{envelopeId}/requeue`, `POST /v1/inbox/{envelopeId}/cancel`, `DELETE /v1/inbox/{envelopeId}` | Inbox administration (admin credential, admin port) |
 | `GET /ui` | Embedded live SVG Visualizer UI (when `--ui` is enabled) |
 
@@ -416,7 +417,7 @@ envelopeId = "ing_" + first 32 chars of lowercase_hex( SHA-256( UTF8( LP("autoor
 
 ### Ingress admission control (`[ingress]`, `429`)
 
-An ingress request runs its target's turn, and usually the synchronous cascade behind it, before it replies. Two optional `[ingress]` keys bound that work. Both default to `0` (unbounded), which keeps the previous behavior.
+An ingress request on the synchronous path (`[ingress] inbox = "off"`) runs its target's turn, and usually the synchronous cascade behind it, before it replies. Two optional `[ingress]` keys bound that work. Both default to `0` (unbounded).
 
 | Key | Scope | When exceeded |
 | :--- | :--- | :--- |
@@ -430,11 +431,13 @@ An ingress request runs its target's turn, and usually the synchronous cascade b
 - **Orleans:** grain mailboxes are not observable, so `--cluster orleans` applies only `max_inflight`.
 - **API mode:** set `[ingress]` in the server's `--bindings` file. Each mounted org gets its own counters with those limits; deployed bindings that contain `[ingress]` are rejected. `/healthz` reports `inflight` summed across mounted orgs.
 - The standalone hosts apply the same limits from the engine's bindings. `OrgHttpIngressHost` holds the in-flight slot until the submit finishes, even after its `202`.
-- With the durable inbox on, these two keys no longer apply to ingress; the inbox's lane and scope depth limits do.
+- With the durable inbox on (the default), these two keys no longer apply to ingress; the inbox's lane and scope depth limits do.
 
 ### Durable ingress inbox (`[ingress] inbox`)
 
-With `inbox = "on"` (or `"auto"`) every public ingress request is first written to a durable, per-org inbox and then run by a leased dispatcher. The default is `"off"` in this release; it becomes `"auto"` once every `[actors]` backend and host supports it. The inbox store follows `[actors]`: `in_memory`, `json_dir` (under `<path>/_inbox/`), or `postgres`. Supported hosts: the fabric appliance (`--cluster none` and `rendezvous`), `--mode api` (see "Inbox in API mode" below), `--cluster orleans` (grain-backed, see "Inbox on Orleans" below), and the standalone `OrgHttpIngressHost`. `[actors]` backends `cosmos` and `azure_table` refuse to start with the inbox enabled.
+The inbox is **on by default** (`inbox = "auto"`): every public ingress request is first written to a durable, per-org inbox and then run by a leased dispatcher. The inbox store follows `[actors]`, so it is exactly as durable as actor state: `in_memory`, `json_dir` (under `<path>/_inbox/`), `postgres`, `azure_table`, or `cosmos` (`docs/persistence.md`, "Inbox store"). Supported hosts: the fabric appliance (`--cluster none` and `rendezvous`), `--mode api` (see "Inbox in API mode" below), `--cluster orleans` (grain-backed, see "Inbox on Orleans" below), the standalone `OrgHttpIngressHost` / Python `OrgHttpIngressServer`, and the visualizer's dispatch (see "Visualizer" below).
+- `inbox = "off"` is the escape hatch: requests run on the synchronous path, with the `max_inflight` / `max_waiters_per_key` limits above.
+- `inbox = "on"` is like `"auto"` but fails at startup when `[actors]` names a plugin backend that registered no inbox store. With `"auto"` such a backend logs a warning and keeps the synchronous path.
 
 **How an entry flows.**
 1. **Admit.** The usual checks run first (size, HMAC, anti-spoofing, target `404`), then route preflight (`422` when the sender may not send that message to that target). The entry is written to a *lane*, the engine's own serialization key: `actor` + key for a stateful actor, `thread` + thread key for a `thread_by` agent, and a lane of its own for stateless actors and other agents. The lane function and its golden vectors are in `tests/fixtures/ingress/lane-vectors.json`.
@@ -454,9 +457,11 @@ With `inbox = "on"` (or `"auto"`) every public ingress request is first written 
 | Lane full (`max_lane_depth`, exact) | `429` | `code: "lane_full"`, `Retry-After` |
 | Inbox full (`max_depth`, soft), store unavailable, shutting down | `503` | `code: "scope_full" \| "inbox_unavailable" \| "shutting_down"`, `Retry-After` |
 | Finished `failed` within the wait | `422` (ACL, contract, `ensures`, budget), `404` (target removed by an upgrade) | `{ ok: false, code: <outcome>, error, receiptId, status, outcome }` |
-| Dead-lettered within the wait | `500` (`404` with `code: "org_deleted"` when an API-mode org was deleted) | Same shape, `code: "internal_error"` |
+| Dead-lettered within the wait | `500` (`404` with `code: "org_deleted"` when an API-mode org was deleted) | Same shape, `code: "internal_error"`, `error: "Internal server error."` |
 
-The wait: `mode = "sync"` with `sync_wait_sec = 0` (the defaults) waits until the entry completes, so existing clients keep getting `200`. A positive `sync_wait_sec` caps the wait; set it below your load balancer's idle timeout to get `202` instead of a gateway timeout. `mode = "async"` answers `202` right after the durable write. Per request, `Prefer: respond-async` answers at once and `Prefer: wait=N` waits up to `N` seconds (capped at `max_prefer_wait_sec`); the response carries `Preference-Applied`. `Prefer` is not signed: it changes only response timing.
+Errors from route, contract, `ensures`, budget, and removed targets are returned as is. Internal failures (exceptions behind retries and dead letters) read `"Internal server error."` in responses and receipts, as on the synchronous path; the admin listing keeps the detail.
+
+The wait: `mode = "sync"` with `sync_wait_sec = 0` (the defaults) waits until the entry completes, so existing clients keep getting `200`. A positive `sync_wait_sec` caps the wait; set it below your load balancer's idle timeout to get `202` instead of a gateway timeout (see "Behind a load balancer" below). `mode = "async"` answers `202` right after the durable write. Per request, `Prefer: respond-async` answers at once and `Prefer: wait=N` waits up to `N` seconds (capped at `max_prefer_wait_sec`); the response carries `Preference-Applied`. `Prefer` is not signed: it changes only response timing.
 
 `require_idempotency_key = true` returns `400 idempotency_key_required` when a request has no `envelopeId`/`Idempotency-Key`.
 
@@ -471,13 +476,13 @@ The wait: `mode = "sync"` with `sync_wait_sec = 0` (the defaults) waits until th
 
 ```toml
 [ingress]
-inbox = "on"                     # "off" (default) | "on" | "auto"
+inbox = "auto"                   # "auto" (default) | "on" | "off"
 mode = "sync"                    # "sync" | "async"
-sync_wait_sec = 0                # 0 = wait until completed
+sync_wait_sec = 0                # 0 = wait until completed; behind a load balancer, set it below the idle timeout
 max_prefer_wait_sec = 60
 lane_release = "handoff"         # "handoff" | "completed"
 max_lane_depth = 1000            # exact, per lane -> 429
-max_depth = 100000               # per org, soft (Postgres: cached count) -> 503
+max_depth = 100000               # per org, soft (Postgres/Table/Cosmos: cached count) -> 503
 dispatch_concurrency = 16        # lane heads in flight per pod
 cascade_concurrency = 64         # post-handoff cascades per pod; claiming pauses while full
 lease_sec = 30                   # renewed every lease_sec / 3
@@ -493,7 +498,23 @@ accept_while_paused = false      # API mode: true buffers a paused org's request
 max_concurrency = 4              # claims skip this target while 4 of its entries run on this pod
 ```
 
-`lane_concurrency` is reserved; values above `1` are rejected. The standalone `OrgHttpIngressHost` takes the same binding (`inboxBinding:`) and an optional store; without one it uses a bounded in-memory inbox. It answers `202` with `Location: /inbox/{receiptId}` unless the client sends `Prefer: wait=N`, and serves `GET /inbox/{receiptId}`.
+`lane_concurrency` is reserved; values above `1` are rejected. The standalone `OrgHttpIngressHost` takes the same binding (`inboxBinding:`; null means the defaults, so the inbox is on) and an optional store; without one it uses a bounded in-memory inbox. Python `OrgHttpIngressServer` takes `inbox_bindings=` / `inbox_store=` or follows the engine's bindings. Both answer `202` with `Location: /inbox/{receiptId}` unless the client sends `Prefer: wait=N` (capped at `max_prefer_wait_sec`); `mode` and `sync_wait_sec` apply to `aorg-server` only. `Preference-Applied` echoes `wait=N` or `respond-async`. Both serve `GET /inbox/{receiptId}`. Pass `new IngressBindingEntry(Inbox: "off")` (Python: `[ingress] inbox = "off"`) for the synchronous path.
+
+**Behind a load balancer.** With the default `sync_wait_sec = 0` a slow cascade keeps the HTTP request open until it finishes, and a proxy may cut it with a `504` while the work carries on. Set `sync_wait_sec` below the shortest idle or request timeout between the client and the pod; the request then gets `202` and a receipt to poll. The `aorg deploy` templates set `sync_wait_sec = 25`; see the deploy guides for each platform's limit (`docs/deploy-aws.md`, `deploy-azure.md`, `deploy-gcp.md`, `deploy-kubernetes.md`).
+
+**Visualizer.** With the inbox on, the UI's dispatch (`POST /api/dispatch` on `/ui` and in `aorg viz`, and the Python `AutoOrgVisualizerServer`) is admitted like any ingress request: it gets a lane, envelope-id dedup, and the depth limits. It still answers `202` at once with `{ correlationId, envelopeId, receiptId, status, lanePosition }` and reports progress over SSE (`run_started`, then `run_completed` with `ok`, `status`, `outcome`, `receiptId`). Route and limit refusals answer `422`/`429`/`503` and send `run_completed` with `ok: false`. An `ingress_queue` event (`{ depth, oldestAge, dead, lanes }`) is sent whenever the queue depth or oldest age changes; the UI shows it in the header.
+
+**Behavior changes (the inbox is on by default).** Upgrading from a release with the synchronous path:
+1. **Overload returns `429`/`503`** instead of waiting without bound: `429 lane_full` past `max_lane_depth` (1000) entries for one key, `503 scope_full` past `max_depth` (100000) per org, both with `Retry-After`. `503 inbox_unavailable` when the store cannot be written; the body says only "The inbox store is unavailable." and the exception goes to the log, trace (`org.ingress.admit`), and flight recorder (`INGRESS_STORE_ERROR`).
+2. **A disconnected client no longer cancels processing.** The entry runs to completion; poll its receipt.
+3. **Unknown and `External` targets return `404`** before anything is stored (unchanged since phase 0).
+4. **Per-key order is FIFO** by admission, instead of whatever order the actor lock granted.
+5. **About three small store writes per request** (admit, hand off, complete). On an idle lane the admitting pod dispatches inline. Negligible in memory, milliseconds on Postgres, Table, and Cosmos.
+6. **Standalone hosts' `202` means "durably queued"**: `OrgHttpIngressHost` and Python `OrgHttpIngressServer` answer `202` + receipt as soon as the entry is admitted (no more 150 ms race), and wait for the terminal result only on `Prefer: wait=N`.
+7. **Response bodies gain `receiptId`, `status`, and `outcome`**; the `200` body otherwise stays the same. Internal errors keep reading "Internal server error.".
+8. **Behind a load balancer**, set `sync_wait_sec` (see above); the deploy templates do.
+
+`inbox = "off"` restores the previous behavior. During a rolling upgrade old pods execute directly while new pods queue; correctness holds through actor locks and envelope dedup, and per-key FIFO holds once every pod runs the new version. New inbox tables, containers, and lanes are created at startup.
 
 **Rendezvous.** Any pod dispatches any lane; actor turns are forwarded to the key's owner as before. Forwarded deliveries that only need the owner's commit (`receiverCommitOnly`) now return at that commit, report the outcome in `X-AutoOrg-Outcome`, and the owner delivers its own committed batch right away on its cascade pool instead of leaving it to the reaper. An entry is completed only once its cascade really drained, on whichever pod runs it:
 - **`lane_release = "completed"`:** the root and every cascade hop are forwarded with `awaitCascade: true`, so each owner answers only after its own cascade (including hops it forwards on) drained. The lane is held, and the next entry waits, until then.
@@ -501,7 +522,7 @@ max_concurrency = 4              # claims skip this target while 4 of its entrie
 - **`lane_release = "handoff"` with a per-pod store (`in_memory`, `json_dir`):** the owner cannot reach the ingress pod's entries, so a forwarded root is awaited like `"completed"` (the lane is held until the owner's cascade drained).
 - A local root's cascade is delivered with `awaitCascade: true` too, so hops forwarded to other pods finish before the entry completes.
 
-Awaited forwards are bounded by `cluster_forward_timeout_sec`; set it above your longest cascade when the inbox runs on a rendezvous cluster. Outputs emitted on other pods reach a receipt only through a shared store, so use `postgres` for clustered inboxes.
+Awaited forwards are bounded by `cluster_forward_timeout_sec`; set it above your longest cascade when the inbox runs on a rendezvous cluster. Outputs emitted on other pods reach a receipt only through a shared store, so use `postgres`, `azure_table`, or `cosmos` for clustered inboxes.
 
 **Inbox in API mode (`--mode api`).** `[ingress]` is host-level: it comes from the server's `--bindings` file only, and deployed bindings that contain it are rejected (`422`). Every mounted org gets its own inbox and dispatcher, keyed by `orgId` on one store per `[actors]` backend (`NamespacedInboxStore` pins every operation to the org's scope), and disposed with the mount.
 - Submissions use `POST /v1/orgs/{orgId}/ingress/{target}/{msgType}` with the appliance's response contract; bodies also carry `orgId` and `generation`. Receipts are `GET /v1/orgs/{orgId}/inbox/{receiptId}` (`Location` points there) with the same capability, signature, and read-credential rules; a receipt is found only through its own org's route. The admin endpoints live under `/v1/orgs/{orgId}/inbox` on the admin port.
@@ -690,7 +711,7 @@ aorg-server --mode api \
 | `POST /v1/orgs/{orgId}/pause` / `resume` | Admin (`:8081`) | Pause (`503` on ingress, or `202` buffering with the inbox and `accept_while_paused`) or resume an org across the cluster |
 | `DELETE /v1/orgs/{orgId}` | Admin (`:8081`) | Unmount and remove an org from the registry (with the inbox: open entries end `dead(org_deleted)` and its inbox scope is purged) |
 | `POST /v1/orgs/{orgId}/ingress/{target}/{msgType}` | Public (`:8080`) | Per-org external ingress with version fencing, 1 MiB body limit (`413`), anti-spoofing (`403`), and `{orgId}::` Rendezvous forwarding |
-| `GET /v1/orgs/{orgId}/inbox/{receiptId}` | Public (`:8080`) and Admin | Per-org inbox receipt (with `[ingress] inbox` on) |
+| `GET /v1/orgs/{orgId}/inbox/{receiptId}` | Public (`:8080`) and Admin | Per-org inbox receipt (unless `[ingress] inbox = "off"`) |
 | `GET /v1/orgs/{orgId}/inbox`, `/inbox/stats`, `POST .../inbox/{envelopeId}/requeue\|cancel`, `DELETE .../inbox/{envelopeId}` | Admin (`:8081`) | Per-org inbox administration |
 | `POST /internal/orgs/{orgId}/deliver` | Admin (`:8081`) | Internal Rendezvous peer forwarding per org (`X-AutoOrg-Cluster-Secret`) |
 | `GET /v1/orgs/{orgId}/state` / `/state/{actor}/{key}` | Admin (`:8081`) | Inspect namespaced actor state for a single org |

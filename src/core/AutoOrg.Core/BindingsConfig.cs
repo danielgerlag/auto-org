@@ -94,12 +94,13 @@ public sealed record ServerBindingEntry(
     double? OrleansResponseTimeoutSeconds = null);
 /// <summary>
 /// `[ingress]`: synchronous-path admission limits (`max_inflight`, `max_waiters_per_key`; 0 means unbounded) and the
-/// durable inbox (`inbox = "off" | "on" | "auto"`). The inbox keys only take effect when <see cref="InboxEnabled"/>.
+/// durable inbox (`inbox = "auto" | "on" | "off"`). The inbox is on by default: `"auto"` puts its store on the `[actors]`
+/// backend; `"off"` is the synchronous path. The inbox keys only take effect when <see cref="InboxEnabled"/>.
 /// </summary>
 public sealed record IngressBindingEntry(
     int MaxInflight = 0,
     int MaxWaitersPerKey = 0,
-    string Inbox = "off",
+    string Inbox = "auto",
     string Mode = "sync",
     double SyncWaitSeconds = 0,
     double MaxPreferWaitSeconds = 60,
@@ -119,6 +120,9 @@ public sealed record IngressBindingEntry(
     bool AcceptWhilePaused = false,
     IReadOnlyDictionary<string, IngressTargetEntry>? Targets = null)
 {
+    /// <summary>The settings when no `[ingress]` section is present.</summary>
+    public static readonly IngressBindingEntry Default = new();
+
     public bool InboxEnabled => Inbox is "on" or "auto";
 }
 
@@ -553,7 +557,7 @@ public static class OrgBindingsLoader
         return new IngressBindingEntry(
             MaxInflight: Int("max_inflight", 0, 0),
             MaxWaitersPerKey: Int("max_waiters_per_key", 0, 0),
-            Inbox: Choice("inbox", "off", "off", "on", "auto"),
+            Inbox: Choice("inbox", "auto", "off", "on", "auto"),
             Mode: Choice("mode", "sync", "sync", "async"),
             SyncWaitSeconds: Seconds("sync_wait_sec", 0, positive: false),
             MaxPreferWaitSeconds: Seconds("max_prefer_wait_sec", 60, positive: false),

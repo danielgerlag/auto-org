@@ -21,6 +21,9 @@ from autoorg_core.ingress import (
 )
 from autoorg_core.kernel import SINGLETON_KEY, actor_instance_key
 
+# The server tests below cover the synchronous path, which `[ingress] inbox = "off"` keeps.
+SYNC_PATH = {"inbox": "off"}
+
 
 def test_derive_ingress_envelope_id_matches_the_shared_golden_vectors():
     assert derive_ingress_envelope_id(
@@ -139,7 +142,7 @@ def _post(base_url: str, path: str, raw: bytes, secret: str | None, ts: str) -> 
 def test_ingress_server_404s_bad_targets_and_derives_keyless_signed_envelope_ids():
     raw = json.dumps({"id": "K1"}).encode("utf-8")
     engine = _RecordingEngine()
-    with OrgHttpIngressServer(engine, port=0, ingress_hmac_secret="ing-sec") as srv:
+    with OrgHttpIngressServer(engine, port=0, ingress_hmac_secret="ing-sec", inbox_bindings=SYNC_PATH) as srv:
         for target in ("Nope", "External"):
             assert _post(srv.base_url, f"/ingress/{target}/Ping", raw, "ing-sec", str(int(time.time()))) == 404
         assert engine.calls == []
@@ -151,7 +154,7 @@ def test_ingress_server_404s_bad_targets_and_derives_keyless_signed_envelope_ids
     assert [c["envelope_id"] for c in engine.calls] == [expected, expected]
 
     unsigned = _RecordingEngine()
-    with OrgHttpIngressServer(unsigned, port=0) as srv:
+    with OrgHttpIngressServer(unsigned, port=0, inbox_bindings=SYNC_PATH) as srv:
         assert _post(srv.base_url, "/ingress/External/Ping", raw, None, "") == 404
         assert _post(srv.base_url, "/ingress/Echo/Ping", raw, None, "") == 202
     assert [c["envelope_id"] for c in unsigned.calls] == [None]

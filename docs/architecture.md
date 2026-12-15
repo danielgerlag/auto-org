@@ -43,9 +43,9 @@ Every deterministic actor turn runs through the same pure, zero-I/O state machin
 3. **Phase 1 (pre-commit copy-on-write draft).** Yields `NeedPreCommitEffect` only for `judge`, `pure`/`read_only`/`sandboxed_mutating` tools, and `extern fn` calls. If an `extern fn` violates `ensures` or a local invariant fails, the kernel discards the draft without leaking side effects.
 4. **Phase 2 (atomic commit and durable outbox).** Commits `NewState`, `EnvelopeId`, and `PendingOutbox` atomically, then flushes `external_irreversible` calls with deterministic idempotency keys (`"{Org}:{Actor}:{Key}:{EnvelopeId}:{Seq}"`), outbound `emit`s, `request_approval`s, and `append` memory entries.
 
-### 3. Durable ingress inbox (optional)
+### 3. Durable ingress inbox (on by default)
 
-Every hop after the first receiver commit is already durable through the outbox. With `[ingress] inbox` on, the first hop is too: ingress writes each external envelope to an `IInboxStore` lane keyed by the receiver's serialization key (`IngressLane`), and a leased `IngressDispatcher` runs lane heads in FIFO order through `SubmitExternalWithHandoffAsync`, releasing the lane at the receiver's commit while the outbox delivers the rest. Clients get today's synchronous response or a `202` receipt. See `docs/server.md` ("Durable ingress inbox"), `docs/persistence.md` ("Durable ingress inbox"), and `specs/tla/IngressInbox.tla`.
+Every hop after the first receiver commit is already durable through the outbox. With the ingress inbox on (the default; `[ingress] inbox = "off"` turns it off), the first hop is too: ingress writes each external envelope to an `IInboxStore` lane keyed by the receiver's serialization key (`IngressLane`), and a leased `IngressDispatcher` runs lane heads in FIFO order through `SubmitExternalWithHandoffAsync`, releasing the lane at the receiver's commit while the outbox delivers the rest. Clients get today's synchronous response or a `202` receipt. See `docs/server.md` ("Durable ingress inbox"), `docs/persistence.md` ("Durable ingress inbox"), and `specs/tla/IngressInbox.tla`.
 
 ---
 

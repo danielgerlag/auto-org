@@ -383,7 +383,7 @@ public sealed class IngressAdmissionTests
             var specPath = Path.Combine(tmpDir, "org.aorg");
             await File.WriteAllTextAsync(specPath, KeyCapSource);
             var tomlPath = Path.Combine(tmpDir, "aorg.toml");
-            await File.WriteAllTextAsync(tomlPath, "[ingress]\nmax_inflight = 1\nmax_waiters_per_key = 2\n");
+            await File.WriteAllTextAsync(tomlPath, "[ingress]\ninbox = \"off\"\nmax_inflight = 1\nmax_waiters_per_key = 2\n");
             var port = GetFreePort();
             await using var srv = await ApplianceHostBuilder.BuildAsync(new AutoOrgServerOptions
             {
@@ -428,7 +428,7 @@ public sealed class IngressAdmissionTests
             var specPath = Path.Combine(tmpDir, "org.aorg");
             await File.WriteAllTextAsync(specPath, KeyCapSource);
             var tomlPath = Path.Combine(tmpDir, "aorg.toml");
-            await File.WriteAllTextAsync(tomlPath, tool.Bindings("[ingress]\nmax_waiters_per_key = 1"));
+            await File.WriteAllTextAsync(tomlPath, tool.Bindings("[ingress]\ninbox = \"off\"\nmax_waiters_per_key = 1"));
             var port = GetFreePort();
             await using var srv = await ApplianceHostBuilder.BuildAsync(new AutoOrgServerOptions
             {
@@ -470,7 +470,7 @@ public sealed class IngressAdmissionTests
             var specPath = Path.Combine(tmpDir, "org.aorg");
             await File.WriteAllTextAsync(specPath, KeyCapSource);
             var tomlPath = Path.Combine(tmpDir, "aorg.toml");
-            await File.WriteAllTextAsync(tomlPath, tool.Bindings("[ingress]\nmax_waiters_per_key = 1"));
+            await File.WriteAllTextAsync(tomlPath, tool.Bindings("[ingress]\ninbox = \"off\"\nmax_waiters_per_key = 1"));
             var p1 = GetFreePort();
             var p2 = GetFreePort();
             var ring = new[] { new ClusterPeer("node-1", $"http://127.0.0.1:{p1}"), new ClusterPeer("node-2", $"http://127.0.0.1:{p2}") };
@@ -520,7 +520,7 @@ public sealed class IngressAdmissionTests
         try
         {
             var tomlPath = Path.Combine(tmpDir, "server.toml");
-            await File.WriteAllTextAsync(tomlPath, tool.Bindings("[ingress]\nmax_inflight = 1"));
+            await File.WriteAllTextAsync(tomlPath, tool.Bindings("[ingress]\ninbox = \"off\"\nmax_inflight = 1"));
             var port = GetFreePort();
             await using var srv = await ApplianceHostBuilder.BuildAsync(new AutoOrgServerOptions
             {
@@ -561,7 +561,7 @@ public sealed class IngressAdmissionTests
         await using var engine = new OrgFabricEngine(Bundle(KeyCapSource), ProofPolicy.DevBfs,
             Config(new IngressBindingEntry(MaxInflight: 3, MaxWaitersPerKey: 1)), [tool], new AutoApproveHumanHandler());
         var port = GetFreePort();
-        await using var host = new OrgHttpIngressHost(engine, port);
+        await using var host = new OrgHttpIngressHost(engine, port, inboxBinding: new IngressBindingEntry(Inbox: "off"));
         host.Start();
         using var http = new HttpClient();
 

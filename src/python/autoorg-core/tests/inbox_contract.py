@@ -287,3 +287,32 @@ def admit_while_emptying_recreates_the_lane(a, b, scope):
             assert b.transition(after, InboxTransition.Complete(InboxOutcome.COMMITTED, "pod", HOUR))
             last_seq = after.seq
     assert a.stats(scope).lanes == 0
+
+
+def assert_large_payloads(a, b, scope):
+    """Payloads at the 1 MiB ingress cap, ASCII and CJK/HTML/emoji text, admit, drain, and round-trip (.NET
+    `PersistenceProviderContractTests.AssertLargePayloads`)."""
+    from dataclasses import replace as dc_replace
+    cap = 1024 * 1024
+    unit = "\u6771\u4eac<&>'+\"\\\U0001F600"
+    texts = {"ascii": "x" * (cap - 32), "mixed": unit * ((cap - 32) // 19)}
+    lim = InboxLimits(10, 10)
+    for envelope_id, text in texts.items():
+        body_bytes = 11 + len(text.encode("utf-8")) + text.count('"') + text.count("\\")
+        assert body_bytes <= cap, f"{envelope_id} body is {body_bytes} bytes"
+        e = entry(scope, envelope_id, "L")
+        e = dc_replace(e, envelope=dc_replace(e.envelope, payload={"text": text, "n": 1}))
+        assert a.try_admit(e, lim).decision == InboxAdmitDecision.ADMITTED
+        assert b.try_admit(e, lim).decision == InboxAdmitDecision.DUPLICATE
+        assert b.get(scope, envelope_id).envelope.payload["text"] == text
+    assert [x.envelope.payload["text"] for x in b.list_entries(scope, None, None, 10).entries] == list(texts.values())
+    for envelope_id, text in texts.items():
+        (claim,) = b.claim_lane_heads(scope, "drain", 1, 60)
+        assert (claim.entry.envelope_id, claim.entry.envelope.payload["text"]) == (envelope_id, text)
+        assert b.transition(claim, InboxTransition.Complete(InboxOutcome.COMMITTED, "p", HOUR))
+        done = a.get(scope, envelope_id)
+        assert (done.status, done.envelope.payload["text"], done.envelope.payload["n"]) == (InboxStatus.COMPLETED, text, 1)
+    assert a.delete(scope, "ascii")
+    assert b.get(scope, "ascii") is None
+    assert b.delete_scope(scope) == 0
+    assert a.get(scope, "mixed") is None

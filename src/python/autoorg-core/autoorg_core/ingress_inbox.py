@@ -438,8 +438,14 @@ def entry_to_dict(e: InboxEntry) -> dict[str, Any]:
 
 
 def serialize_entry(e: InboxEntry) -> str:
-    """Canonical `autoorg.ingress.v1` JSON, byte-identical to .NET `InboxEntryCodec.Serialize`."""
-    return _write_json(entry_to_dict(e), float_fraction=True)
+    """Canonical `autoorg.ingress.v1` JSON, byte-identical to .NET `InboxEntryCodec.Serialize`: non-ASCII and
+    HTML-sensitive characters stay as they are (`UnsafeRelaxedJsonEscaping`). Nothing hashes this text."""
+    return _write_json(entry_to_dict(e), relaxed=True, float_fraction=True)
+
+
+def serialize_payload(payload: dict[str, Any]) -> str:
+    """.NET `InboxEntryCodec.SerializePayload`."""
+    return _write_json(payload, relaxed=True, float_fraction=True)
 
 
 def _str(o: dict[str, Any], name: str) -> str | None:
@@ -508,7 +514,7 @@ def output_to_dict(o: InboxOutput) -> dict[str, Any]:
 
 
 def serialize_output(o: InboxOutput) -> str:
-    return _write_json(output_to_dict(o), float_fraction=True)
+    return _write_json(output_to_dict(o), relaxed=True, float_fraction=True)
 
 
 def parse_output(data: str | dict[str, Any]) -> InboxOutput:
@@ -637,6 +643,10 @@ class IngressInboxOptions:
 
 # ==================== inbox ====================
 
+STORE_UNAVAILABLE_MESSAGE = "The inbox store is unavailable."
+"""The only text a client sees when the store fails (.NET `IngressInbox.StoreUnavailableMessage`)."""
+
+
 class IngressRejectedError(Exception):
     """An inbox admission was refused; hosts reply `status_code` (409, 429, 503) and `Retry-After` when set."""
     IDEMPOTENCY_CONFLICT = "idempotency_conflict"
@@ -761,18 +771,21 @@ class IngressInbox:
         if self._stopping:
             raise self._reject(503, IngressRejectedError.SHUTTING_DOWN, 1, "The server is shutting down; retry on another replica.")
         lane = ingress_lane(self.engine.ir, env.target, env.payload, env.envelope_id, env.correlation_id)
-        receipt_id = self.receipt_id_for(env.envelope_id)
         bundle = self.engine.bundle
-        entry = InboxEntry(
-            self.scope, env, lane, 0,
-            InboxAdmission(now_ms(self.clock), submission.ingress_pod, submission.body_sha256,
-                           str(bundle.get("lawSha256") or ""), str(bundle.get("contractSha256") or ""), 0,
-                           submission.traceparent, submission.authenticated, submission.response_mode),
-            hash_receipt(receipt_id))
         try:
+            receipt_id = self.receipt_id_for(env.envelope_id)
+            entry = InboxEntry(
+                self.scope, env, lane, 0,
+                InboxAdmission(now_ms(self.clock), submission.ingress_pod, submission.body_sha256,
+                               str(bundle.get("lawSha256") or ""), str(bundle.get("contractSha256") or ""), 0,
+                               submission.traceparent, submission.authenticated, submission.response_mode),
+                hash_receipt(receipt_id))
             result = self.store.try_admit(entry, InboxLimits(self.options.max_lane_depth, self.options.max_depth))
         except Exception as exc:
-            raise self._reject(503, IngressRejectedError.UNAVAILABLE, 1, f"The inbox store is unavailable: {exc}") from exc
+            # The detail (connection strings, hosts, SDK text) stays server-side: log and flight recorder.
+            _log.exception("inbox store admission failed for %s/%s", self.scope, env.envelope_id)
+            self.event(env.correlation_id, "INGRESS_STORE_ERROR", f"{env.envelope_id}: {type(exc).__name__}: {exc}")
+            raise self._reject(503, IngressRejectedError.UNAVAILABLE, 1, STORE_UNAVAILABLE_MESSAGE) from exc
 
         if result.decision == InboxAdmitDecision.ADMITTED:
             self.event(env.correlation_id, "INGRESS_QUEUED", f"{env.msg_type} -> {env.target} lane position {result.lane_position}")
@@ -866,11 +879,22 @@ class IngressInbox:
             "admittedAt": format_timestamp(entry.admission.admitted_at_ms),
             "handedOffAt": _ts(entry.handed_off_at_ms),
             "completedAt": _ts(entry.completed_at_ms),
-            "lastError": entry.last_error,
+            "lastError": self.public_error(entry),
             "lanePosition": self.store.lane_position(self.scope, entry.envelope_id),
             "externalOutputs": [{"sender": o.sender, "msgType": o.msg_type, "payload": o.payload} for o in outputs],
             "outputsComplete": entry.outputs_complete if entry.status == InboxStatus.COMPLETED else None,
         }
+
+    @staticmethod
+    def public_error(entry: InboxEntry) -> str | None:
+        """The error a submitter may see (.NET `IngressInbox.PublicError`): route, contract, and removal errors verbatim;
+        anything internal (exceptions behind retries, dead letters, `internal_error`) as "Internal server error."."""
+        if entry.last_error is None:
+            return None
+        if entry.outcome in (InboxOutcome.ACL_DENIED, InboxOutcome.CONTRACT_VIOLATION, InboxOutcome.ENSURES_VIOLATION,
+                             InboxOutcome.BUDGET_EXCEEDED, InboxOutcome.TARGET_REMOVED, InboxOutcome.ORG_DELETED):
+            return entry.last_error
+        return "Internal server error."
 
     @staticmethod
     def terminal_status_code(entry: InboxEntry) -> int:

@@ -24,3 +24,7 @@ timeout_seconds = 20
 [server]
 admin_api_key = "${ADMIN_API_KEY}"
 approval_mode = "deferred"
+
+# Answer 202 + receipt after 25 s so synchronous clients never hit a proxy timeout in front of the ALB.
+[ingress]
+sync_wait_sec = 25

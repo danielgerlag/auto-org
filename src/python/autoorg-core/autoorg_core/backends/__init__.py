@@ -156,7 +156,7 @@ def has_inbox_store(backend_name: str) -> bool:
 
 
 def resolve_inbox_store(backend_name: str, cfg: dict[str, Any], base_dir: Path) -> Any | None:
-    """The durable ingress inbox store for an `[actors]` backend; Cosmos and Azure Table have none yet."""
+    """The durable ingress inbox store for an `[actors]` backend."""
     _ensure_entry_points_loaded()
     key = backend_name.strip().lower()
     if key in _INBOX_REGISTRY:
@@ -164,6 +164,12 @@ def resolve_inbox_store(backend_name: str, cfg: dict[str, Any], base_dir: Path) 
     if key == "postgres":
         from .postgres import PostgresInboxStore
         return PostgresInboxStore(str(cfg["connection_string"]))
+    if key == "azure_table":
+        from .azure_storage import azure_table_inbox_store
+        return azure_table_inbox_store(cfg)
+    if key == "cosmos":
+        from .cosmos import cosmos_inbox_store
+        return cosmos_inbox_store(cfg)
     return None
 
 

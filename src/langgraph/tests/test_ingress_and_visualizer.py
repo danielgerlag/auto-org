@@ -148,7 +148,15 @@ def test_python_webhook_ingress_hmac_egress_and_signed_approvals(tmp_path: Path)
                 method="POST",
             )
             with urlopen(good_req, timeout=5) as resp:
+                # Like .NET `OrgHttpIngressHost`: the inbox is on by default and answers 202 + receipt at once.
                 assert resp.status == 202
+                accepted = json.loads(resp.read())
+                assert (accepted["accepted"], accepted["correlationId"]) == (True, "PY-250")
+                assert accepted["receiptId"].startswith("rcpt_")
+            for _ in range(250):
+                if notifications:
+                    break
+                time.sleep(0.02)
             assert len(notifications) == 1
             assert paid == []
 
@@ -346,7 +354,9 @@ def test_python_langgraph_visualizer_sse_and_interactive_approval(tmp_path: Path
         }).encode("utf-8")
         with urlopen(Request(f"{viz.base_url}/api/dispatch", data=disp_body, method="POST"), timeout=5) as r:
             assert r.status == 202
-
+            # The inbox is on by default, so the UI's dispatch is admitted like server ingress and gets a receipt.
+            dispatched = json.loads(r.read())
+            assert dispatched["correlationId"] == "VIZ-300" and dispatched["receiptId"].startswith("rcpt_")
         req_id = None
         for _ in range(40):
             pend = [e for e in sse_events if e.get("eventType") == "approval_pending"]
@@ -371,7 +381,10 @@ def test_python_langgraph_visualizer_sse_and_interactive_approval(tmp_path: Path
 
         assert paid == [300]
         event_types = {e["eventType"] for e in sse_events}
-        assert {"connected", "run_started", "flight", "actor_state", "approval_pending", "approval_resolved", "run_completed"}.issubset(event_types)
+        assert {"connected", "run_started", "flight", "actor_state", "approval_pending", "approval_resolved", "run_completed",
+                "ingress_queue"}.issubset(event_types)
+        queue_event = next(e for e in sse_events if e["eventType"] == "ingress_queue")
+        assert set(queue_event["payload"]) >= {"depth", "oldestAge"}
 
 
 def test_visualizer_resolves_the_exact_gate_when_parked_gates_share_actor_role_and_hash(tmp_path: Path) -> None:

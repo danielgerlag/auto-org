@@ -20,6 +20,9 @@ from autoorg_core.ingress_admission import (
     compute_retry_after_sec,
 )
 
+# These tests cover the synchronous path, which `[ingress] inbox = "off"` keeps.
+SYNC_PATH = {"inbox": "off"}
+
 
 def test_ingress_bindings_are_validated():
     validate_bindings_config({"ingress": {"max_inflight": 64, "max_waiters_per_key": 0}})
@@ -134,7 +137,7 @@ def _post(base_url: str, target: str):
 def test_ingress_server_429s_when_saturated_after_target_checks():
     engine = _Engine()
     engine.ingress_admission = IngressAdmissionController("AdmissionOrg", max_inflight=1)
-    with OrgHttpIngressServer(engine, port=0) as srv:
+    with OrgHttpIngressServer(engine, port=0, inbox_bindings=SYNC_PATH) as srv:
         assert srv.ingress_admission is engine.ingress_admission
         lease = srv.ingress_admission.admit()
         assert _post(srv.base_url, "Nope")[0] == 404
@@ -150,7 +153,7 @@ def test_ingress_server_429s_when_saturated_after_target_checks():
 
 
 def test_ingress_server_maps_key_saturation_to_429_and_defaults_are_unbounded():
-    with OrgHttpIngressServer(_Engine(raise_key_saturated=True), port=0) as srv:
+    with OrgHttpIngressServer(_Engine(raise_key_saturated=True), port=0, inbox_bindings=SYNC_PATH) as srv:
         assert (srv.ingress_admission.max_inflight, srv.ingress_admission.max_waiters_per_key) == (0, 0)
         status, headers, body = _post(srv.base_url, "Echo")
         assert (status, headers["Retry-After"], body["code"]) == (429, "4", KEY_SATURATED)

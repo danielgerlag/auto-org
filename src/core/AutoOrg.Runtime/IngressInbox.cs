@@ -125,6 +125,8 @@ public sealed record IngressAdmitted(InboxEntry Entry, string ReceiptId, bool Du
 public sealed class IngressInbox : IAsyncDisposable
 {
     public const string ReceiptPrefix = "rcpt_";
+    /// <summary>The only text a client sees when the store fails; the exception is traced and flight-recorded instead.</summary>
+    public const string StoreUnavailableMessage = "The inbox store is unavailable.";
     public const string ReceiptDomain = "autoorg.inbox_receipt.v1";
 
     private static readonly List<WeakReference<IngressInbox>> Live = [];
@@ -190,19 +192,26 @@ public sealed class IngressInbox : IAsyncDisposable
 
         var lane = IngressLane.For(_engine.ActiveBundle.Spec, env.Target, env.Payload, env.EnvelopeId, env.CorrelationId);
         activity?.SetTag("org.lane", lane);
-        var receiptId = await ReceiptIdForAsync(env.EnvelopeId, ct).ConfigureAwait(false);
         var bundle = _engine.ActiveBundle;
-        var entry = new InboxEntry(
-            Scope, env, lane, 0,
-            new InboxAdmissionInfo(InboxEntryCodec.Truncate(Time.GetUtcNow()), submission.IngressPod, submission.BodySha256,
-                bundle.LawSha256, bundle.ContractSha256, 0, submission.Traceparent ?? activity?.Id, submission.Authenticated, submission.ResponseMode),
-            HashReceipt(receiptId));
-
+        string receiptId;
         InboxAdmitResult result;
-        try { result = await Store.TryAdmitAsync(entry, new InboxLimits(Options.MaxLaneDepth, Options.MaxDepth), ct).ConfigureAwait(false); }
+        try
+        {
+            receiptId = await ReceiptIdForAsync(env.EnvelopeId, ct).ConfigureAwait(false);
+            var entry = new InboxEntry(
+                Scope, env, lane, 0,
+                new InboxAdmissionInfo(InboxEntryCodec.Truncate(Time.GetUtcNow()), submission.IngressPod, submission.BodySha256,
+                    bundle.LawSha256, bundle.ContractSha256, 0, submission.Traceparent ?? activity?.Id, submission.Authenticated, submission.ResponseMode),
+                HashReceipt(receiptId));
+            result = await Store.TryAdmitAsync(entry, new InboxLimits(Options.MaxLaneDepth, Options.MaxDepth), ct).ConfigureAwait(false);
+        }
         catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
         {
-            throw Reject(503, IngressRejectedException.Unavailable, 1, $"The inbox store is unavailable: {ex.Message}", activity);
+            // The detail (connection strings, hosts, SDK text) stays server-side: trace, flight recorder, and stderr.
+            activity?.AddException(ex);
+            _engine.RecordIngressEvent(env.CorrelationId, "INGRESS_STORE_ERROR", $"{env.EnvelopeId}: {ex.GetType().Name}: {ex.Message}");
+            Console.Error.WriteLine($"[ingress] inbox store admission failed for {Scope}/{env.EnvelopeId}: {ex}");
+            throw Reject(503, IngressRejectedException.Unavailable, 1, StoreUnavailableMessage, activity);
         }
         activity?.SetTag("org.ingress.depth", result.ScopeDepth);
 
@@ -354,7 +363,7 @@ public sealed class IngressInbox : IAsyncDisposable
             ["admittedAt"] = InboxEntryCodec.FormatTimestamp(entry.Admission.AdmittedAtUtc),
             ["handedOffAt"] = entry.HandedOffAtUtc is { } h ? InboxEntryCodec.FormatTimestamp(h) : null,
             ["completedAt"] = entry.CompletedAtUtc is { } c ? InboxEntryCodec.FormatTimestamp(c) : null,
-            ["lastError"] = entry.LastError,
+            ["lastError"] = PublicError(entry),
             ["lanePosition"] = position,
             ["externalOutputs"] = outputs.Select(o => new Dictionary<string, object?> { ["sender"] = o.Sender, ["msgType"] = o.MsgType, ["payload"] = o.Payload }).ToList(),
             ["outputsComplete"] = entry.Status == InboxStatus.Completed ? entry.OutputsComplete : (bool?)null
@@ -372,6 +381,17 @@ public sealed class IngressInbox : IAsyncDisposable
             or InboxOutcome.EnsuresViolation or InboxOutcome.BudgetExceeded => 422,
         _ => 500
     };
+
+    /// <summary>
+    /// The error a submitter may see: route, contract, and removal errors verbatim; anything internal (exceptions behind
+    /// retries, dead letters, `internal_error`) as "Internal server error.", like the synchronous path. Admin listings keep the detail.
+    /// </summary>
+    public static string? PublicError(InboxEntry entry)
+        => entry.LastError is null ? null
+            : entry.Outcome is InboxOutcome.AclDenied or InboxOutcome.ContractViolation or InboxOutcome.EnsuresViolation
+                or InboxOutcome.BudgetExceeded or InboxOutcome.TargetRemoved or InboxOutcome.OrgDeleted
+                ? entry.LastError
+                : "Internal server error.";
 
     /// <summary>`Retry-After` for an open receipt: about one dispatch round.</summary>
     public int ReceiptRetryAfterSeconds(long? lanePosition) => Dispatcher.RetryAfterSeconds(Math.Max(1, (lanePosition ?? 0) + 1));
