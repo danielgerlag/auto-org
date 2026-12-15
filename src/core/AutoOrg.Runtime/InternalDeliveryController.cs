@@ -107,24 +107,11 @@ public sealed class PriorityPermitGate
             bool granted = await waiter.Tcs.Task.ConfigureAwait(false);
             if (granted) return new Permit(this);
 
-            bool racedGrant = false;
             lock (_gate)
             {
-                if (waiter.Granted)
-                {
-                    racedGrant = true;
-                }
-                else
-                {
-                    waiter.Cancelled = true;
-                    var list = isRetry ? _retryWaiters : _freshWaiters;
-                    if (node.List == list) list.Remove(node);
-                }
-            }
-            if (racedGrant)
-            {
-                Release();
-                return null;
+                waiter.Cancelled = true;
+                var list = isRetry ? _retryWaiters : _freshWaiters;
+                if (node.List == list) list.Remove(node);
             }
             ct.ThrowIfCancellationRequested();
             return null;
@@ -204,6 +191,7 @@ public sealed class InternalDeliveryController : IAsyncDisposable
     private readonly ConcurrentDictionary<int, Task> _activeRetryTasks = new();
     private readonly CancellationTokenSource _disposeCts = new();
     private int _taskSeq;
+    private int _inFlightRetries;
     private long _deferredCount;
     private long _retryCount;
     private long _maxHopsExceededCount;
@@ -298,6 +286,7 @@ public sealed class InternalDeliveryController : IAsyncDisposable
         double jitteredMs = expMs * (0.5 + Random.Shared.NextDouble() * 0.5);
 
         int id = Interlocked.Increment(ref _taskSeq);
+        Interlocked.Increment(ref _inFlightRetries);
         Task task;
         using (ExecutionContext.SuppressFlow())
         {
@@ -333,10 +322,13 @@ public sealed class InternalDeliveryController : IAsyncDisposable
                 finally
                 {
                     _activeRetryTasks.TryRemove(id, out _);
+                    Interlocked.Decrement(ref _inFlightRetries);
                 }
             });
         }
         _activeRetryTasks[id] = task;
+        if (task.IsCompleted)
+            _activeRetryTasks.TryRemove(id, out _);
     }
 
     /// <summary>
@@ -359,7 +351,7 @@ public sealed class InternalDeliveryController : IAsyncDisposable
     public async Task WaitForDeferredDeliveriesAsync(TimeSpan? timeout = null, CancellationToken ct = default)
     {
         var sw = Stopwatch.StartNew();
-        while (!_activeRetryTasks.IsEmpty || !_scheduledRetries.IsEmpty)
+        while (Volatile.Read(ref _inFlightRetries) > 0 || !_activeRetryTasks.IsEmpty || !_scheduledRetries.IsEmpty)
         {
             ct.ThrowIfCancellationRequested();
             if (timeout is { } limit && sw.Elapsed >= limit) return;

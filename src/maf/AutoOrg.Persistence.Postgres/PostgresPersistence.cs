@@ -877,6 +877,22 @@ public sealed class PostgresActorStateStore : IActorStateStore
         if (deliveredThrough < 0) throw new ArgumentOutOfRangeException(nameof(deliveredThrough));
         await using var conn = _db.CreateConnection();
         await conn.OpenAsync(ct).ConfigureAwait(false);
+        await using var tx = await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
+        // Lock and revalidate the live claim row so no concurrent lease takeover can commit before the cursor update.
+        await using (var lockClaim = new NpgsqlCommand("""
+            SELECT 1 FROM autoorg_outbox_claims
+            WHERE actor_name = @a AND actor_key = @k AND batch_id = @id
+              AND claimed_by = @o AND claimed_until > NOW()
+            FOR UPDATE
+            """, conn, tx))
+        {
+            lockClaim.Parameters.AddWithValue("a", actorName);
+            lockClaim.Parameters.AddWithValue("k", key);
+            lockClaim.Parameters.AddWithValue("id", batchId);
+            lockClaim.Parameters.AddWithValue("o", owner);
+            if (await lockClaim.ExecuteScalarAsync(ct).ConfigureAwait(false) is null)
+                return false;
+        }
         await using var cmd = new NpgsqlCommand("""
             UPDATE autoorg_actors
             SET payload_json = jsonb_set(payload_json, '{pending_batches}',
@@ -887,22 +903,18 @@ public sealed class PostgresActorStateStore : IActorStateStore
                 ) FROM jsonb_array_elements(payload_json->'pending_batches') b), '[]'::jsonb))
             WHERE actor_name = @a AND actor_key = @k
               AND EXISTS (
-                  SELECT 1 FROM autoorg_outbox_claims c
-                  WHERE c.actor_name = @a AND c.actor_key = @k AND c.batch_id = @id
-                    AND c.claimed_by = @o AND c.claimed_until > NOW()
-              )
-              AND EXISTS (
                   SELECT 1 FROM jsonb_array_elements(payload_json->'pending_batches') b
                   WHERE b->>'batch_id' = @id
               )
             RETURNING 1
-            """, conn);
+            """, conn, tx);
         cmd.Parameters.AddWithValue("a", actorName);
         cmd.Parameters.AddWithValue("k", key);
         cmd.Parameters.AddWithValue("id", batchId);
-        cmd.Parameters.AddWithValue("o", owner);
         cmd.Parameters.AddWithValue("cur", deliveredThrough);
-        return await cmd.ExecuteScalarAsync(ct).ConfigureAwait(false) is not null;
+        var updated = await cmd.ExecuteScalarAsync(ct).ConfigureAwait(false) is not null;
+        await tx.CommitAsync(ct).ConfigureAwait(false);
+        return updated;
     }
 }
 

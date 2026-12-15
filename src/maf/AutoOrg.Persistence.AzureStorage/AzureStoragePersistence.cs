@@ -438,18 +438,35 @@ public sealed class AzureTableActorStateStore : IActorStateStore
     public async Task<bool> TryCheckpointBatchAsync(string actorName, string key, string batchId, string owner, int deliveredThrough, CancellationToken ct = default)
     {
         if (deliveredThrough < 0) throw new ArgumentOutOfRangeException(nameof(deliveredThrough));
-        if (!await _leases.IsHeldByAsync(actorName, key, batchId, owner, ct).ConfigureAwait(false))
-            return false;
-        bool updated = false;
-        await MutateAsync(actorName, key, raw =>
+        var pk = AzureTableMemoryBackend.EncodeKey(actorName);
+        var rk = AzureTableMemoryBackend.EncodeKey(key);
+        for (int attempt = 0; attempt < 32; attempt++)
         {
-            if (raw is null) return null;
-            var next = ActorStateCodec.AdvanceBatchCursor(raw, batchId, deliveredThrough);
-            if (next is null) return raw;
-            updated = true;
-            return next;
-        }, ct).ConfigureAwait(false);
-        return updated;
+            var claim = await _leases.ReadAsync(actorName, key, batchId, ct).ConfigureAwait(false);
+            if (claim is null || claim.Owner != owner || claim.Until <= DateTimeOffset.UtcNow)
+                return false;
+            var current = await _table.GetEntityIfExistsAsync<TableEntity>(pk, rk, cancellationToken: ct).ConfigureAwait(false);
+            if (!current.HasValue) return false;
+
+            var nextPayload = ActorStateCodec.AdvanceBatchCursor(current.Value!.GetString("PayloadJson") ?? "", batchId, deliveredThrough);
+            if (nextPayload is null) return false;
+
+            // Atomically condition the cursor update on both the live claim ETag and actor entity ETag in the same partition.
+            var claimEntity = AzureTableBatchLeaseRecords.CreateEntity(actorName, key, batchId, claim.Owner, claim.Until);
+            var actorEntity = new TableEntity(pk, rk) { ["PayloadJson"] = nextPayload };
+            try
+            {
+                await _table.SubmitTransactionAsync(
+                [
+                    new TableTransactionAction(TableTransactionActionType.UpdateReplace, claimEntity, new ETag(claim.ETag)),
+                    new TableTransactionAction(TableTransactionActionType.UpdateReplace, actorEntity, current.Value.ETag),
+                ], ct).ConfigureAwait(false);
+                return true;
+            }
+            catch (TableTransactionFailedException ex) when (ex.Status is 412 or 404) { }
+            catch (RequestFailedException ex) when (ex.Status is 412 or 404) { }
+        }
+        return false;
     }
 }
 
@@ -460,6 +477,9 @@ public sealed class AzureTableActorStateStore : IActorStateStore
 /// </summary>
 internal sealed class AzureTableBatchLeaseRecords(TableClient table) : IBatchLeaseRecords
 {
+    internal static TableEntity CreateEntity(string actorName, string key, string batchId, string owner, DateTimeOffset until)
+        => Entity(actorName, key, batchId, owner, until);
+
     private static (string Pk, string Rk) Keys(string actorName, string key, string batchId)
         => (AzureTableMemoryBackend.EncodeKey(actorName),
             AzureTableMemoryBackend.EncodeKey(key) + "~outbox-claim~" + AzureTableMemoryBackend.EncodeKey(batchId));

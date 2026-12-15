@@ -331,6 +331,51 @@ class CosmosActorStateStore(ConditionalBatchClaims, ActorStateStore):
         except (CosmosAccessConditionFailedError, CosmosResourceNotFoundError):
             pass
 
+    def try_checkpoint_batch(
+        self, actor_name: str, key: str, batch_id: str, owner: str, delivered_through: int
+    ) -> bool:
+        if type(delivered_through) is not int or delivered_through < 0:
+            raise ValueError("delivered_through must be a non-negative integer")
+        from azure.cosmos.exceptions import CosmosBatchOperationError, CosmosResourceNotFoundError
+        doc_id = encode_azure_key(key)
+        claim_id = self._claim_id(key, batch_id)
+        for _ in range(32):
+            claim = self._read_claim(actor_name, key, batch_id)
+            if claim is None or claim[0] != owner or claim[1] <= time.time():
+                return False
+            try:
+                old = self._container.read_item(item=doc_id, partition_key=actor_name)
+            except CosmosResourceNotFoundError:
+                return False
+            entry = _deserialize_entry(json.loads(old["payloadJson"]))
+            found = False
+            for b in entry.pending_batches:
+                if b["batch_id"] == batch_id:
+                    prev = int(b.get("delivered_through", 0) or 0)
+                    if delivered_through > prev:
+                        b["delivered_through"] = delivered_through
+                    found = True
+                    break
+            if not found:
+                return False
+            doc = {"id": doc_id, "pk": actor_name,
+                   "payloadJson": json.dumps(serialize_actor_entry(entry), allow_nan=False)}
+            try:
+                self._container.execute_item_batch(
+                    [
+                        ("replace", (claim_id, self._claim_doc(actor_name, key, batch_id, claim[0], claim[1])),
+                         {"if_match_etag": claim[2]}),
+                        ("replace", (doc_id, doc), {"if_match_etag": old["_etag"]}),
+                    ],
+                    partition_key=actor_name,
+                )
+                return True
+            except CosmosBatchOperationError as exc:
+                if exc.status_code in (404, 412):
+                    continue
+                raise
+        return False
+
 
 class CosmosThreadStore(ThreadStore):
     capabilities = {**ThreadStore.capabilities, "durability": "item"}

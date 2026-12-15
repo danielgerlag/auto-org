@@ -318,12 +318,13 @@ public static class ApplianceHostBuilder
                 var inboxRootEnvelopeId = engine.InboxRootEnvelopeId;
                 var awaitCascade = engine.IsAwaitingForwardedCascade;
                 var stashReplay = engine.IsForwardingStashReplay;
+                var hopCount = engine.CurrentHopCount;
                 var ingress = currentIngressPod.Value ?? options.PodIp;
                 var (forwarded, executedOn) = await router.RouteOrForwardAsync(actorName, key, env, ingress, forwardCt,
                     receiverCommitOnly: receiverCommitOnly, ingressRoot: ingressRoot,
                     onOutcome: outcome => engine.ReportForwardedOutcome(env.EnvelopeId, outcome, null),
                     awaitCascade: awaitCascade, inboxRoot: inboxRoot, inboxRootEnvelopeId: inboxRootEnvelopeId,
-                    stashReplay: stashReplay).ConfigureAwait(false);
+                    stashReplay: stashReplay, hopCount: hopCount).ConfigureAwait(false);
                 if (forwarded) engine.ReportForwardedOutcome(env.EnvelopeId, null, executedOn);
                 return forwarded;
             };

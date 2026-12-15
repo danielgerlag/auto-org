@@ -422,6 +422,52 @@ class AzureTableActorStateStore(ConditionalBatchClaims, ActorStateStore):
         except (ResourceModifiedError, ResourceNotFoundError):
             return False
 
+    def try_checkpoint_batch(
+        self, actor_name: str, key: str, batch_id: str, owner: str, delivered_through: int
+    ) -> bool:
+        if type(delivered_through) is not int or delivered_through < 0:
+            raise ValueError("delivered_through must be a non-negative integer")
+        from azure.core import MatchConditions
+        from azure.core.exceptions import ResourceModifiedError, ResourceNotFoundError
+        from azure.data.tables import TableTransactionError, UpdateMode
+        pk, rk = encode_azure_key(actor_name), encode_azure_key(key)
+        for _ in range(32):
+            claim = self._read_claim(actor_name, key, batch_id)
+            if claim is None or claim[0] != owner or claim[1] <= time.time():
+                return False
+            try:
+                old = self._table.get_entity(pk, rk)
+            except ResourceNotFoundError:
+                return False
+            entry = _deserialize_entry(json.loads(old["PayloadJson"]))
+            found = False
+            for b in entry.pending_batches:
+                if b["batch_id"] == batch_id:
+                    prev = int(b.get("delivered_through", 0) or 0)
+                    if delivered_through > prev:
+                        b["delivered_through"] = delivered_through
+                    found = True
+                    break
+            if not found:
+                return False
+            actor_entity = {"PartitionKey": pk, "RowKey": rk,
+                            "PayloadJson": json.dumps(serialize_actor_entry(entry), allow_nan=False)}
+            claim_entity = self._claim_entity(actor_name, key, batch_id, claim[0], claim[1])
+            try:
+                self._table.submit_transaction([
+                    ("update", claim_entity, {"mode": UpdateMode.REPLACE, "etag": claim[2],
+                                              "match_condition": MatchConditions.IfNotModified}),
+                    ("update", actor_entity, {"mode": UpdateMode.REPLACE, "etag": old.metadata["etag"],
+                                              "match_condition": MatchConditions.IfNotModified}),
+                ])
+                return True
+            except (TableTransactionError, ResourceModifiedError, ResourceNotFoundError) as exc:
+                status = getattr(exc, "status_code", None)
+                if status is None or status in (404, 412):
+                    continue
+                raise
+        return False
+
     def _delete_claim(self, actor_name: str, key: str, batch_id: str, etag: Any | None) -> None:
         from azure.core import MatchConditions
         from azure.core.exceptions import ResourceModifiedError, ResourceNotFoundError

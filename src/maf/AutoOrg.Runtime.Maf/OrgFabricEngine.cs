@@ -52,6 +52,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
     private readonly AsyncLocal<int> _currentHopCount = new();
     private readonly AsyncLocal<bool> _isInternalHop = new();
     private readonly AsyncLocal<bool> _isRetryDelivery = new();
+    private readonly AsyncLocal<bool> _inInternalPool = new();
     // Agent emits made while a persisted batch flushes; drained before that batch is acknowledged.
     private readonly AsyncLocal<Queue<OrgEnvelope>?> _batchAgentEmits = new();
     private readonly AsyncLocal<bool> _forwardingIngressRoot = new();
@@ -127,6 +128,8 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
 
     /// <summary>True while <see cref="ClusterActorForwarder"/> is forwarding a persisted `stash_until` replay envelope.</summary>
     public bool IsForwardingStashReplay => _forwardingStashReplay.Value;
+    /// <summary>Current internal emit hop depth, carried across cluster forwards for `[delivery].max_hops`.</summary>
+    public int CurrentHopCount => _currentHopCount.Value;
     /// <summary>
     /// True while forwarded hops must answer only after the owner's whole cascade drained (the forwarder then passes
     /// <c>receiverCommitOnly = false</c> and asks the owner to keep awaiting). Read it before the forwarder's first await.
@@ -548,7 +551,8 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
         CancellationToken ct,
         bool receiverCommitOnly,
         bool ingressRoot,
-        bool stashReplay)
+        bool stashReplay,
+        int hopCount = 0)
     {
         var env = new OrgEnvelope(
             EnvelopeId: envelopeId ?? $"env_{Guid.NewGuid():N}"[..16],
@@ -566,10 +570,12 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
         // Each call owns its drain so callbacks never wait on their caller's correlation lock.
         var prev = _activeLocalQueue.Value;
         var prevBatchEmits = _batchAgentEmits.Value;
+        var prevHop = _currentHopCount.Value;
         var local = new Queue<Func<Task>>();
         local.Enqueue(() => DispatchEnvelopeAsync(env, ct, receiverCommitOnly ? [] : null, ingressRoot, stashReplay));
         _activeLocalQueue.Value = local;
         _batchAgentEmits.Value = null;
+        _currentHopCount.Value = hopCount;
         try
         {
             while (local.TryDequeue(out var next)) await next().ConfigureAwait(false);
@@ -578,6 +584,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
         {
             _activeLocalQueue.Value = prev;
             _batchAgentEmits.Value = prevBatchEmits;
+            _currentHopCount.Value = prevHop;
         }
     }
 
@@ -591,7 +598,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
     public Task<IngressHandoff> SubmitExternalWithHandoffAsync(OrgEnvelope env, CancellationToken ct = default, bool awaitForwardedCascade = false)
         => SubmitExternalWithHandoffAsync(env, ct, awaitForwardedCascade, stashReplay: false);
 
-    public async Task<IngressHandoff> SubmitExternalWithHandoffAsync(OrgEnvelope env, CancellationToken ct, bool awaitForwardedCascade, bool stashReplay)
+    public async Task<IngressHandoff> SubmitExternalWithHandoffAsync(OrgEnvelope env, CancellationToken ct, bool awaitForwardedCascade, bool stashReplay, int hopCount = 0)
     {
         EmitNodeStatus(env.CorrelationId, env.Sender, "active", env.MsgType);
         EmitPacket(env.CorrelationId, env.Sender, env.Target, env.MsgType, "external");
@@ -606,6 +613,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
         var prevBatchEmits = _batchAgentEmits.Value;
         var prevHandoff = _handoff.Value;
         var prevTally = _deliveryTally.Value;
+        var prevHop = _currentHopCount.Value;
         var local = new Queue<Func<Task>>();
         local.Enqueue(() => DispatchEnvelopeAsync(env, ct, pending, ingressRoot: false, stashReplay: stashReplay));
         _activeLocalQueue.Value = local;
@@ -613,6 +621,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
         _handoff.Value = handoff;
         _deliveryTally.Value = tally;
         _inboxRoot.Value = root;
+        _currentHopCount.Value = hopCount;
         if (awaitForwardedCascade) _awaitForwardedCascade.Value = true;
         try
         {
@@ -624,6 +633,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
             _batchAgentEmits.Value = prevBatchEmits;
             _handoff.Value = prevHandoff;
             _deliveryTally.Value = prevTally;
+            _currentHopCount.Value = prevHop;
         }
         var outcome = handoff.Outcome ?? InboxOutcome.Committed;
         // A redelivered root is ignored here, but the delivery that committed it may still own undelivered batches.
@@ -685,8 +695,6 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
         bool isInternal = _isInternalHop.Value && !ingressRoot;
         if (_actors.TryGetValue(env.Target, out var actor))
         {
-            using var targetPermit = await InternalDelivery.AcquireTargetPermitOrDeferAsync(
-                env.Target, isInternal, _isRetryDelivery.Value, ct).ConfigureAwait(false);
             if (stashReplay)
             {
                 await ReplayStashedEnvelopeAsync(actor, ActorKeyFor(actor, env.Payload), env, ct, descendants).ConfigureAwait(false);
@@ -780,6 +788,8 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
             bool isReentrantTurn = actor.IsReentrant || (candidateHandler?.IsReentrant ?? false);
             bool isInternal = _isInternalHop.Value && !ingressRoot;
 
+            using var targetPermit = await InternalDelivery.AcquireTargetPermitOrDeferAsync(
+                actor.Name, isInternal, _isRetryDelivery.Value, ct).ConfigureAwait(false);
             IDisposable? keyPermit;
             using (ingressRoot ? IngressAdmission.EnterKeyWait(lockKey, keyGate.IsBusy) : null)
                 keyPermit = await InternalDelivery.AcquireKeyLockAsync(lockKey, isInternal, _isRetryDelivery.Value, ct).ConfigureAwait(false);
@@ -1008,7 +1018,8 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
                 throw new OrgSecurityViolationException($"{cv.Code}: {cv.Detail}");
             case Committed committed:
                 var batch = ActorStateCodec.Materialize(_spec.Name, actor, "__stateless__", env,
-                    _bundle.LawSha256, actor.MemoryGroups, committed.NewState, committed.Outbox, committed.UnstashedToReplay);
+                    _bundle.LawSha256, actor.MemoryGroups, committed.NewState, committed.Outbox, committed.UnstashedToReplay,
+                    hopCount: _currentHopCount.Value);
                 await DeliverBatchAsync(actor, "__stateless__", batch, ct).ConfigureAwait(false);
                 ReportOutcome(env.EnvelopeId, InboxOutcome.StatelessCompleted);
                 RecordFlight(corrId, $"{actor.Name}[stateless]", "ACTOR_TURN", $"on {env.MsgType} from {env.Sender}", sw.ElapsedMilliseconds);
@@ -1167,6 +1178,17 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
 
     private async Task DeliverBatchAsync(ActorDecl actor, string key, ActorDeliveryBatch batch, CancellationToken ct, bool isRetry = false)
     {
+        if (!isRetry && !actor.IsStateless && !_inInternalPool.Value)
+        {
+            await InternalDelivery.RunInInternalPoolAsync(async () =>
+            {
+                var prevInPool = _inInternalPool.Value;
+                _inInternalPool.Value = true;
+                try { await DeliverBatchAsync(actor, key, batch, ct, isRetry: false).ConfigureAwait(false); }
+                finally { _inInternalPool.Value = prevInPool; }
+            }, ct).ConfigureAwait(false);
+            return;
+        }
         var previousQueue = _activeLocalQueue.Value;
         var queue = previousQueue ?? new Queue<Func<Task>>();
         _activeLocalQueue.Value = queue;
@@ -1178,7 +1200,9 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
             List<(ActorDecl Actor, string Key, ActorDeliveryBatch Batch)> descendants = [];
             if (actor.IsStateless)
             {
-                _isInternalHop.Value = true;
+                // Stateless actors have no durable store for delivered_through; run their transient sub-batch without
+                // throwing DeliveryDeferredException back into an upstream stateful batch (which would re-run side effects).
+                _isInternalHop.Value = false;
                 _isRetryDelivery.Value = isRetry;
                 await FlushOutboxAsync(batch.CorrelationId, actor, key, batch, ct, descendants, startIndex: 0, onEffectCompleted: null).ConfigureAwait(false);
                 _currentHopCount.Value = batch.HopCount;
@@ -1243,6 +1267,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
                         InternalDelivery.RecordDeferred(ex.Reason);
                         RecordFlight(freshBatch.CorrelationId, $"{actor.Name}[{key}]", "OUTBOX_DEFERRED",
                             $"batch={freshBatch.BatchId} delivered_through={cursor} reason={ex.Reason}");
+                        if (_deliveryTally.Value is { } deferredTally) deferredTally.Skipped = true;
                         deferred = true;
                         deferredBatch = freshBatch with { DeliveredThrough = cursor };
                     }
@@ -1258,21 +1283,33 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
                 }
                 if (deferred && deferredBatch is not null)
                 {
-                    // Lease is now released; schedule deferred retry in the dedicated retry pool.
+                    // Lease is now released; schedule deferred retry in the dedicated retry pool, preserving _inboxRoot.
                     var batchKey = $"{actor.Name}\n{key}\n{deferredBatch.BatchId}";
                     var batchToRetry = deferredBatch;
-                    InternalDelivery.ScheduleDeferredRetry(batchKey, retryCt =>
-                        DeliverBatchAsync(actor, key, batchToRetry, retryCt, isRetry: true));
+                    var capturedInboxRoot = _inboxRoot.Value;
+                    InternalDelivery.ScheduleDeferredRetry(batchKey, async retryCt =>
+                    {
+                        var prevRoot = _inboxRoot.Value;
+                        _inboxRoot.Value = capturedInboxRoot;
+                        try
+                        {
+                            await DeliverBatchAsync(actor, key, batchToRetry, retryCt, isRetry: true).ConfigureAwait(false);
+                        }
+                        finally
+                        {
+                            _inboxRoot.Value = prevRoot;
+                        }
+                    });
                     // Still flush any descendant batches already committed by earlier effects in this batch.
                     foreach (var child in descendants)
-                        queue.Enqueue(() => InternalDelivery.RunInInternalPoolAsync(() => DeliverBatchAsync(child.Actor, child.Key, child.Batch, ct), ct));
+                        queue.Enqueue(() => DeliverBatchAsync(child.Actor, child.Key, child.Batch, ct));
                     if (previousQueue is null)
                         while (queue.TryDequeue(out var next)) await next().ConfigureAwait(false);
                     return;
                 }
             }
             foreach (var child in descendants)
-                queue.Enqueue(() => InternalDelivery.RunInInternalPoolAsync(() => DeliverBatchAsync(child.Actor, child.Key, child.Batch, ct), ct));
+                queue.Enqueue(() => DeliverBatchAsync(child.Actor, child.Key, child.Batch, ct));
             if (previousQueue is null)
                 while (queue.TryDequeue(out var next)) await next().ConfigureAwait(false);
         }

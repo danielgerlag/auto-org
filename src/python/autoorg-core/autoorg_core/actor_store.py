@@ -348,6 +348,15 @@ class BatchLeaseTable:
             held = self._leases.get((actor_name, key, batch_id))
             return held is not None and held[0] == owner and held[1] > now
 
+    def run_if_held_by(
+        self, actor_name: str, key: str, batch_id: str, owner: str, now: float, fn: Callable[[], bool]
+    ) -> bool:
+        with self._lock:
+            held = self._leases.get((actor_name, key, batch_id))
+            if held is None or held[0] != owner or held[1] <= now:
+                return False
+            return fn()
+
     def release(self, actor_name: str, key: str, batch_id: str, owner: str | None = None) -> None:
         with self._lock:
             held = self._leases.get((actor_name, key, batch_id))
@@ -427,26 +436,30 @@ class ActorStateStore:
     def try_checkpoint_batch(
         self, actor_name: str, key: str, batch_id: str, owner: str, delivered_through: int
     ) -> bool:
-        """Lease-fenced conditional cursor write: advances `delivered_through` only while `owner` holds a live lease."""
+        """Lease-fenced conditional cursor write: atomically validates `owner`'s live lease and advances `delivered_through`."""
         if type(delivered_through) is not int or delivered_through < 0:
             raise ValueError("delivered_through must be a non-negative integer")
-        updated = False
 
-        def mutate(current: PersistedActorEntry | None) -> PersistedActorEntry | None:
-            nonlocal updated
-            if current is None or not self._is_batch_claimed_by(actor_name, key, batch_id, owner):
+        def _do_mutate() -> bool:
+            updated = False
+
+            def mutate(current: PersistedActorEntry | None) -> PersistedActorEntry | None:
+                nonlocal updated
+                if current is None:
+                    return current
+                for b in current.pending_batches:
+                    if b["batch_id"] == batch_id:
+                        prev = int(b.get("delivered_through", 0) or 0)
+                        if delivered_through > prev:
+                            b["delivered_through"] = delivered_through
+                        updated = True
+                        break
                 return current
-            for b in current.pending_batches:
-                if b["batch_id"] == batch_id:
-                    prev = int(b.get("delivered_through", 0) or 0)
-                    if delivered_through > prev:
-                        b["delivered_through"] = delivered_through
-                    updated = True
-                    break
-            return current
 
-        self._mutate(actor_name, key, mutate)
-        return updated
+            self._mutate(actor_name, key, mutate)
+            return updated
+
+        return self._batch_lease_table().run_if_held_by(actor_name, key, batch_id, owner, time.time(), _do_mutate)
 
     def load_stale_pending_outboxes(self, min_age_seconds: float = 3.0) -> list[PersistedActorEntry]:
         cutoff = datetime.now(timezone.utc) - timedelta(seconds=max(0, min_age_seconds))

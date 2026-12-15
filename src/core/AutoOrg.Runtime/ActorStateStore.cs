@@ -90,6 +90,17 @@ public sealed class BatchLeaseTable
                    && held.Owner == owner && held.Until > now;
     }
 
+    public bool RunIfHeldBy(string actorName, string key, string batchId, string owner, DateTimeOffset now, Func<bool> action)
+    {
+        lock (_leases)
+        {
+            if (!_leases.TryGetValue((actorName, key, batchId), out var held)
+                || held.Owner != owner || held.Until <= now)
+                return false;
+            return action();
+        }
+    }
+
     public void Release(string actorName, string key, string batchId, string? owner = null)
     {
         lock (_leases)
@@ -150,6 +161,9 @@ public sealed class ConditionalBatchLeases(IBatchLeaseRecords records, TimeProvi
     /// <summary>Drops whatever lease the batch has; called once the batch is acknowledged.</summary>
     public Task ForgetAsync(string actorName, string key, string batchId, CancellationToken ct)
         => records.DeleteAsync(actorName, key, batchId, null, ct);
+
+    public Task<BatchLeaseRecord?> ReadAsync(string actorName, string key, string batchId, CancellationToken ct)
+        => records.ReadAsync(actorName, key, batchId, ct);
 
     public async Task<bool> IsHeldAsync(string actorName, string key, string batchId, CancellationToken ct)
         => await records.ReadAsync(actorName, key, batchId, ct).ConfigureAwait(false) is { } current && current.Until > _time.GetUtcNow();
@@ -214,15 +228,16 @@ public sealed class InMemoryActorStateStore : IActorStateStore
     public Task<bool> TryCheckpointBatchAsync(string actorName, string key, string batchId, string owner, int deliveredThrough, CancellationToken ct = default)
     {
         if (deliveredThrough < 0) throw new ArgumentOutOfRangeException(nameof(deliveredThrough));
-        while (_store.TryGetValue((actorName, key), out var raw))
+        return Task.FromResult(_leases.RunIfHeldBy(actorName, key, batchId, owner, DateTimeOffset.UtcNow, () =>
         {
-            if (!_leases.IsHeldBy(actorName, key, batchId, owner, DateTimeOffset.UtcNow))
-                return Task.FromResult(false);
-            var updated = ActorStateCodec.AdvanceBatchCursor(raw, batchId, deliveredThrough);
-            if (updated is null) return Task.FromResult(false);
-            if (_store.TryUpdate((actorName, key), updated, raw)) return Task.FromResult(true);
-        }
-        return Task.FromResult(false);
+            while (_store.TryGetValue((actorName, key), out var raw))
+            {
+                var updated = ActorStateCodec.AdvanceBatchCursor(raw, batchId, deliveredThrough);
+                if (updated is null) return false;
+                if (_store.TryUpdate((actorName, key), updated, raw)) return true;
+            }
+            return false;
+        }));
     }
 }
 
@@ -286,15 +301,17 @@ public sealed class JsonDirActorStateStore : IActorStateStore
     {
         if (deliveredThrough < 0) throw new ArgumentOutOfRangeException(nameof(deliveredThrough));
         var path = FilePath(actorName, key);
-        lock (Gates.GetOrAdd(path, _ => new()))
+        return Task.FromResult(LeaseTable.RunIfHeldBy(actorName, key, batchId, owner, DateTimeOffset.UtcNow, () =>
         {
-            if (!LeaseTable.IsHeldBy(actorName, key, batchId, owner, DateTimeOffset.UtcNow) || !File.Exists(path))
-                return Task.FromResult(false);
-            var updated = ActorStateCodec.AdvanceBatchCursor(File.ReadAllText(path), batchId, deliveredThrough);
-            if (updated is null) return Task.FromResult(false);
-            AtomicFileIO.WriteAllTextAtomic(path, updated);
-            return Task.FromResult(true);
-        }
+            lock (Gates.GetOrAdd(path, _ => new()))
+            {
+                if (!File.Exists(path)) return false;
+                var updated = ActorStateCodec.AdvanceBatchCursor(File.ReadAllText(path), batchId, deliveredThrough);
+                if (updated is null) return false;
+                AtomicFileIO.WriteAllTextAtomic(path, updated);
+                return true;
+            }
+        }));
     }
     private string FilePath(string actor, string key)
         => Path.Combine(_rootDir, ActorStateCodec.Digest(actor), ActorStateCodec.Digest(actor, key) + ".actor.json");

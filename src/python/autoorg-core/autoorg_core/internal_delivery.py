@@ -183,6 +183,8 @@ class InternalDeliveryController:
         self._idle_cond = threading.Condition(self._guard)
         self._closed = False
         self._timers: set[threading.Timer] = set()
+        self._internal_pool = threading.Semaphore(max(1, self.binding.internal_concurrency))
+        self._internal_local = threading.local()
         self._retry_pool = ThreadPoolExecutor(
             max_workers=max(1, self.binding.retry_concurrency),
             thread_name_prefix="aorg-delivery-retry",
@@ -266,6 +268,18 @@ class InternalDeliveryController:
     def mark_acknowledged(self, batch_key: str) -> None:
         with self._guard:
             self._retry_attempts.pop(batch_key, None)
+
+    def run_in_internal_pool(self, fn: Callable[[], Any]) -> Any:
+        """Executes fresh internal batch delivery inside the separate `internal_concurrency` pool."""
+        if getattr(self._internal_local, "in_pool", False):
+            return fn()
+        self._internal_pool.acquire()
+        self._internal_local.in_pool = True
+        try:
+            return fn()
+        finally:
+            self._internal_local.in_pool = False
+            self._internal_pool.release()
 
     def schedule_deferred_retry(self, batch_key: str, retry_fn: Callable[[], None]) -> None:
         with self._guard:
