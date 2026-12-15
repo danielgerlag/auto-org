@@ -41,7 +41,7 @@ All string values in `bindings/aorg.<env>.toml` support `${ENV_VAR}` expansion s
 
 Every deterministic actor runs inside the pure Sans-I/O kernel (`OrgStepKernel` in .NET, `PythonOrgStepKernel` in Python). Every turn executes in two phases so an actor never fires an irreversible side effect without first recording state:
 
-1. **Phase 1 (Pre-commit).** Evaluate `require` guards, `stash_until`, System-1 `judge` calls, `read_only` tools, and `extern fn` helpers against a cloned draft state. If a guard fails or an exception occurs, the draft is discarded with zero side effects.
+1. **Phase 1 (Pre-commit).** Evaluate `require` guards, `stash_until`, System-1 `judge` calls, `read_only` tools, and `extern fn` helpers against a cloned draft state. If a guard fails or an exception occurs, the draft is discarded with zero side effects. When a later commit replays a legacy `stash_until` envelope persisted before int32 payload enforcement with an out-of-range `Int`, MAF, Orleans, and Python replay it leniently (logging a `LEGACY_UNVERIFIED_REPLAY` flight event / warning) so it cannot poison the triggering submit or block outbox acknowledgement.
 2. **Phase 2A (Durable commit).** Persist the committed actor fields, the envelope's `envelope_id` (for idempotent deduplication), any `stashed` envelopes, and the **pending post-commit outbox** (`InvokeIrreversibleToolOutbox`, `EmitMessageOutbox`, `RequestApprovalOutbox`, `AppendMemoryOutbox`) **before** executing side effects.
 3. **Phase 2B (Delivery & acknowledgement).** Deliver the committed batch using its recorded identities and context, then acknowledge that batch only. Acknowledgement does not write actor state or remove another turn's work.
 
@@ -50,6 +50,8 @@ Each turn appends an immutable, identified batch to the actor's `pending_batches
 Recovery is **at least once**, not exactly once. It reuses recorded envelope IDs and the kernel's existing tool `IdempotencyKey`; receiving actors deduplicate processed input IDs. An external tool without effective idempotency, ordinary memory appends, or a nonpersistent human approval handler can observe retries. Merely enqueueing work in process memory is not durable delivery.
 
 Actor files and database payloads use the same versioned schema in both runtimes, including explicit set-field metadata, processed IDs, stashed envelopes, and pending batches. Unknown schema versions or effect kinds are errors, not empty state. This is an unreleased format: there are no legacy readers or automatic migrations.
+
+**Canonical actor instance keys.** Both runtimes format `keyed_by` values with one shared canonical key function (`OrgStepKernel.ResolveEntityKey` / `IngressLane.CanonicalKey` in .NET, `actor_instance_key` / `canonical_key` in Python; golden vectors in `tests/fixtures/ingress/lane-vectors.json`) across actor state stores, advisory locks, Orleans grain IDs, rendezvous routing, and ingress lanes: booleans serialize as `true`/`false` and floats use invariant .NET round-trip (`"R"`) form (`1.0` -> `1`, `1e20` -> `1E+20`). If an existing database holds pre-unification rows keyed by `True`/`False` or non-canonical float strings (for example `1.0`), update both `actor_key` and the embedded `payload_json.key` in `autoorg_actors` as well as `actor_key` in `autoorg_outbox_claims` and `autoorg_reminders` before upgrading; for `json_dir`, update the embedded `key` inside actor and reminder JSON files and regenerate their hash-qualified filenames using the store's path naming.
 
 ### Standalone MAF (`.NET 10`)
 
@@ -162,7 +164,7 @@ Actor reminders (`schedule_reminder` / `cancel_reminder` / `on reminder`) automa
 
 `ReminderScheduler` avoids busy-polling: it calls `PeekNextDueAsync()` to sleep until the exact next due timestamp, and wakes immediately when `StartWakeupListenerAsync()` delivers a push wakeup (or after `SafetyReconcileInterval` for stores without server-side push). Multi-org `aorg-server --mode api` isolates each tenant's reminders via `NamespacedReminderStore` (`{orgId}::` prefix).
 
-In Python, `claim_due()` leases a due reminder (default 60 s) instead of consuming it; `complete(tick)` deletes a one-shot reminder or advances a repeating one only after the dispatch succeeded. A failed dispatch is logged and redelivered with the same `tick_seq` once the lease expires, so the actor still deduplicates it.
+In both .NET (`IReminderStore.ClaimDueAsync` / `CompleteAsync` for `in_memory`, `json_dir`, and `postgres`) and Python (`claim_due()` / `complete(tick)`), claiming leases a due reminder (default 60 s) by pushing `next_due_at` forward instead of consuming it; completion deletes a one-shot reminder or advances a repeating one only after dispatch succeeds, fenced on `(schedule_id, tick_seq - 1)`. A crash or failed dispatch before completion leaves the row leased until expiry and redelivers it with the same `tick_seq`, so the actor still deduplicates it.
 
 | Reminder backend | Claim concurrency | Wakeup mechanism | Optional `[actors]` config keys |
 | :--- | :--- | :--- | :--- |

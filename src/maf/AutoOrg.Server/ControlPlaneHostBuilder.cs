@@ -236,13 +236,15 @@ public static class ControlPlaneHostBuilder
                     var inboxRoot = engine.IsForwardingInboxRoot;
                     var inboxRootEnvelopeId = engine.InboxRootEnvelopeId;
                     var awaitCascade = engine.IsAwaitingForwardedCascade;
+                    var stashReplay = engine.IsForwardingStashReplay;
                     var ingress = currentIngressPod.Value ?? options.PodIp;
                     var (forwarded, executedOn) = await router.RouteOrForwardAsync(
                         $"{orgId}::{actorName}", key, env, ingress, forwardCt,
                         deliverPath: $"/internal/orgs/{Uri.EscapeDataString(orgId)}/deliver", receiverCommitOnly: receiverCommitOnly,
                         ingressRoot: ingressRoot,
                         onOutcome: outcome => engine.ReportForwardedOutcome(env.EnvelopeId, outcome, null),
-                        awaitCascade: awaitCascade, inboxRoot: inboxRoot, inboxRootEnvelopeId: inboxRootEnvelopeId).ConfigureAwait(false);
+                        awaitCascade: awaitCascade, inboxRoot: inboxRoot, inboxRootEnvelopeId: inboxRootEnvelopeId,
+                        stashReplay: stashReplay).ConfigureAwait(false);
                     if (forwarded) engine.ReportForwardedOutcome(env.EnvelopeId, null, executedOn);
                     return forwarded;
                 };

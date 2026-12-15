@@ -47,6 +47,11 @@ def test_actor_instance_key_falls_back_to_the_singleton_like_dotnet():
     keyed = {"keyBy": {"name": "id"}}
     assert actor_instance_key(keyed, {"id": "k"}) == "k"
     assert actor_instance_key(keyed, {"id": 7}) == "7"
+    assert actor_instance_key(keyed, {"id": True}) == "true"
+    assert actor_instance_key(keyed, {"id": False}) == "false"
+    assert actor_instance_key(keyed, {"id": 1.0}) == "1"
+    assert actor_instance_key(keyed, {"id": 1.5}) == "1.5"
+    assert actor_instance_key(keyed, {"id": 1e20}) == "1E+20"
     assert actor_instance_key(keyed, {}) == SINGLETON_KEY
     assert actor_instance_key(keyed, {"id": None}) == SINGLETON_KEY
     assert actor_instance_key({"keyBy": None}, {"id": "k"}) == SINGLETON_KEY

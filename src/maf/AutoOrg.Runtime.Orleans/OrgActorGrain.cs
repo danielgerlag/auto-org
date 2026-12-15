@@ -230,13 +230,27 @@ public abstract class OrgActorGrainBase(
         ReminderTickSeq = src.ReminderTickSeq
     };
 
-    public async Task<string> ReceiveEnvelopeAsync(OrleansEnvelopeDto dto)
+    public Task<string> ReceiveEnvelopeAsync(OrleansEnvelopeDto dto)
+        => ReceiveEnvelopeCoreAsync(dto, allowLegacyUnverifiedPayload: false);
+
+    private async Task<string> ReceiveEnvelopeCoreAsync(OrleansEnvelopeDto dto, bool allowLegacyUnverifiedPayload)
     {
         var (actorName, entityKey, decl) = ResolveIdentity();
 
+        Dictionary<string, object?> decodedPayload;
+        try
+        {
+            decodedPayload = OrleansWire.DecodePayload(_activeBundle.Spec, dto.MsgType, dto.PayloadJson);
+        }
+        catch (OrgValueTypeException) when (allowLegacyUnverifiedPayload)
+        {
+            await effectHost.OnTurnExecutedAsync(dto.CorrelationId, actorName, entityKey, dto.MsgType, "LegacyUnverifiedReplay");
+            decodedPayload = OrleansWire.DecodeStoredPayload(_activeBundle.Spec, dto.MsgType, dto.PayloadJson);
+        }
+
         var env = new OrgEnvelope(
             dto.EnvelopeId, dto.CorrelationId, dto.Sender, dto.Target, dto.MsgType,
-            OrleansWire.DecodePayload(_activeBundle.Spec, dto.MsgType, dto.PayloadJson));
+            decodedPayload);
 
         string? approvalGateId = null;
         if (dto.MsgType == "ApprovalGranted"
@@ -395,7 +409,7 @@ public abstract class OrgActorGrainBase(
 
                 // Phase 2C: Replay any unstashed envelopes whose condition may now be satisfied!
                 foreach (var unstashed in committed.UnstashedToReplay)
-                    await ReceiveEnvelopeAsync(ToEnvelopeDto(unstashed));
+                    await ReceiveEnvelopeCoreAsync(ToEnvelopeDto(unstashed), allowLegacyUnverifiedPayload: true);
 
                 return "Committed";
 
