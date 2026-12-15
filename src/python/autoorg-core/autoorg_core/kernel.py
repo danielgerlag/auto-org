@@ -19,11 +19,17 @@ SINGLETON_KEY = "__singleton__"
 
 
 def actor_instance_key(actor: dict[str, Any], payload: dict[str, Any]) -> str:
-    """Instance key for an envelope addressed to `actor`. Unkeyed actors, and keyed actors whose key
-    field is missing or null, use `SINGLETON_KEY`, matching .NET `OrgFabricEngine`."""
+    """Canonical instance key for an envelope addressed to `actor` (.NET `OrgStepKernel.ResolveEntityKey`).
+    Unkeyed actors, and keyed actors whose key field is missing or null, use `SINGLETON_KEY`."""
     key_by = actor.get("keyBy")
-    value = payload.get(key_by["name"]) if key_by else None
-    return SINGLETON_KEY if value is None else str(value)
+    if not key_by:
+        return SINGLETON_KEY
+    value = payload.get(key_by["name"])
+    if value is None:
+        return SINGLETON_KEY
+    from .ingress_inbox import canonical_key
+    key = canonical_key(value)
+    return SINGLETON_KEY if key is None else key
 
 
 def timer_msg_type(name: str) -> str:
