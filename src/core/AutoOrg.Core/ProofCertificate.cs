@@ -179,6 +179,11 @@ public sealed record ProofCertificate(
         var b = new List<string>();
         if (!string.Equals(Schema, SchemaV1, StringComparison.Ordinal)) b.Add($"unsupported certificate schema '{Schema}'");
         if (!Passed) b.Add("verification did not pass");
+        if (Engines?.Any(e => e is null) == true)
+        {
+            b.Add("malformed engine record");
+            return b;
+        }
         if (!Exhaustive || !(Engines ?? []).Any(e => e.Completed && e.Passed && e.Exhaustive))
             b.Add("no exhaustive engine covered every verify block");
         if (Coverage is null)

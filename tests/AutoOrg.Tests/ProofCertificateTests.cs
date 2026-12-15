@@ -135,6 +135,23 @@ public sealed class ProofCertificateTests
     }
 
     [Fact]
+    public void NullEngineRejectsTheSignedCandidateWithoutPreventingReverification()
+    {
+        var src = Assured("require verified liveness");
+        var spec = AorgParser.Parse(src);
+        var cert = ProofCertifier.Certify(spec).Certificate!;
+        var malformed = cert with { Engines = [null!, .. cert.Engines] };
+        var (key, trust) = NewKey();
+        using var signingKey = key;
+        var signed = OrgBundle.Build(spec, src, ProofAttestation.FromCertificate(cert, ProofSigning.Sign(malformed, key)));
+        var error = Assert.Throws<OrgBundleIntegrityException>(() => signed.VerifyIntegrity(ProofPolicy.DevBfs, trust));
+        Assert.Contains("malformed engine", error.Message);
+        Assert.NotEmpty(AssurancePolicy.Blockers(spec, malformed));
+        OrgBundle.FromManifestJson(signed.ToManifestJson(), ProofPolicy.DevBfs, trust.WithReverification(), out var accepted);
+        Assert.Contains("malformed engine", Assert.IsType<AcceptedProof.Reverified>(accepted).SignatureFailure);
+    }
+
+    [Fact]
     public void AssuranceChecksExactUnroundedCountsAndRejectsIncompleteEvidence()
     {
         var src = Assured("require mutation_score >= 95%");

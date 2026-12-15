@@ -14,7 +14,7 @@ public static class AssurancePolicy
 
         if (cert.Coverage is not { VacuousProperties: not null } coverage ||
             cert.Properties is null || cert.Engines is null || cert.Bounds is null ||
-            cert.Properties.Any(p => p is null) || cert.Bounds.Any(b => b is null))
+            cert.Properties.Any(p => p is null) || cert.Bounds.Any(b => b is null) || cert.Engines.Any(e => e is null))
             return ["missing assurance evidence; rebuild the certificate"];
 
         var blocks = spec.Verifications;

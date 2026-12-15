@@ -114,12 +114,18 @@ public sealed class EffectContractTests
     }
 
     [Theory]
-    [InlineData(true)]
-    [InlineData(false)]
-    public void AssuranceRejectsUnboundedApprovalHistoryEvenAlongsideBfs(bool validated)
+    [InlineData(true, "approved_by(Manager, ticket_id, amount_usd)")]
+    [InlineData(false, "approved_by(Manager, ticket_id, amount_usd)")]
+    [InlineData(false, "true || approved_by(Manager, ticket_id, amount_usd)")]
+    [InlineData(false, "!(false || !approved_by(Manager, ticket_id, amount_usd))")]
+    public void AssuranceRejectsUnboundedApprovalHistoryEvenAlongsideBfs(bool validated, string guard)
     {
-        var spec = AorgParser.Parse(Desk.Replace("verify SupportGuarantees", "assurance P { require protected irreversible_effects } verify SupportGuarantees"));
-        var cert = ProofCertifier.Certify(spec).Certificate!;
+        var source = Desk.Replace("verify SupportGuarantees", "assurance P { require protected irreversible_effects } verify SupportGuarantees")
+            .Replace("approved_by(Manager, ticket_id, amount_usd)", $"({guard})");
+        var spec = AorgParser.Parse(source);
+        var baseline = ProofCertifier.Certify(spec);
+        Assert.True(baseline.Passed, string.Join("; ", baseline.Failures));
+        var cert = baseline.Certificate!;
         var approval = cert.Properties.Single(p => p.Name == "RefundRequiresApproval");
         var impossible = cert with
         {
@@ -127,7 +133,7 @@ public sealed class EffectContractTests
             Properties = [.. cert.Properties, approval with { Engine = "induction", Scope = ProofScopes.Unbounded,
                 FuzzValidated = validated, InductionStatus = "Proved" }]
         };
-        Assert.Contains(OrgBundle.Build(spec, Desk).CertificateBindingErrors(impossible), b => b.Contains("approval history"));
+        Assert.Contains(OrgBundle.Build(spec, source).CertificateBindingErrors(impossible), b => b.Contains("approval history"));
     }
 
     [Theory]

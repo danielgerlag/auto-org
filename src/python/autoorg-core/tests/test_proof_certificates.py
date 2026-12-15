@@ -133,6 +133,7 @@ def test_malformed_or_empty_assurance_rejected(change):
     lambda b, c: b["verifications"][0]["invariants"].append({"name": "Missing"}),
     lambda b, c: c["engines"][0].update(exhaustive=False),
     lambda b, c: c["engines"][0].update(completed=False, required=False),
+    lambda b, c: c["engines"].insert(0, None),
     lambda b, c: c["bounds"].clear(), lambda b, c: c["bounds"].append(c["bounds"][0]),
     lambda b, c: c["coverage"].update(verifyBlocks=2), lambda b, c: c["coverage"].update(propertiesProved=True),
     lambda b, c: c["coverage"].update(propertiesChecked=2), lambda b, c: c["coverage"].update(vacuousProperties=None),
