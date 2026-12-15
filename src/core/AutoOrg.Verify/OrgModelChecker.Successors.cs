@@ -20,6 +20,10 @@ public static partial class OrgModelChecker
         public required Dictionary<string, RoleDecl> Roles { get; init; }
         public required Dictionary<string, ToolDecl> Tools { get; init; }
         public required ValueDomains Domains { get; init; }
+        public required Dictionary<string, (string DecisionName, int Index, TunableExpr Expr)> TunableByKey { get; init; }
+        public required Dictionary<string, IReadOnlyList<DeadTunableCaller>> DeadTunableRules { get; init; }
+        public required Dictionary<string, IReadOnlyDictionary<string, double>> JudgeInvariantTunables { get; init; }
+        public int MaxStates { get; set; } = int.MaxValue;
         public int MaxMailbox { get; init; }
         public int MaxAgentSteps { get; init; }
         public int MaxRepeatTicks { get; init; }
@@ -117,6 +121,10 @@ public static partial class OrgModelChecker
 
     private static CheckerContext BuildContext(OrgSpec spec, VerifyDecl verify)
     {
+        var msgs = spec.Messages.ToDictionary(m => m.Name, StringComparer.Ordinal);
+        var decisions = spec.Decisions.ToDictionary(d => d.Name, StringComparer.Ordinal);
+        var judges = spec.Judges.ToDictionary(j => j.Name, StringComparer.Ordinal);
+        var domains = ValueDomains.For(spec, verify);
         return new CheckerContext
         {
             Spec = spec,
@@ -124,12 +132,15 @@ public static partial class OrgModelChecker
             Kernel = new OrgStepKernel(spec, decisionsAsEffects: true, enforceLocalInvariants: false),
             Actors = spec.Actors.ToDictionary(a => a.Name, StringComparer.Ordinal),
             Agents = spec.Agents.ToDictionary(a => a.Name, StringComparer.Ordinal),
-            Msgs = spec.Messages.ToDictionary(m => m.Name, StringComparer.Ordinal),
-            Decisions = spec.Decisions.ToDictionary(d => d.Name, StringComparer.Ordinal),
-            Judges = spec.Judges.ToDictionary(j => j.Name, StringComparer.Ordinal),
+            Msgs = msgs,
+            Decisions = decisions,
+            Judges = judges,
             Roles = spec.Roles.ToDictionary(r => r.Name, StringComparer.Ordinal),
             Tools = spec.Tools.ToDictionary(t => t.Name, StringComparer.Ordinal),
-            Domains = ValueDomains.For(spec, verify),
+            Domains = domains,
+            TunableByKey = CollectActiveDecisionTunables(spec).ToDictionary(t => t.Key, t => (t.DecisionName, t.Index, t.Expr), StringComparer.Ordinal),
+            DeadTunableRules = BuildDeadTunableRules(spec, verify, msgs),
+            JudgeInvariantTunables = BuildJudgeInvariantTunables(spec, verify, domains, decisions, judges),
             MaxMailbox = IntBound(verify, "MaxMailboxes", VerificationDefaults.MaxMailboxes),
             MaxAgentSteps = IntBound(verify, "MaxAgentSteps", VerificationDefaults.MaxAgentSteps),
             MaxRepeatTicks = IntBound(verify, "MaxRepeatTicks", VerificationDefaults.MaxRepeatTicks),
@@ -179,7 +190,7 @@ public static partial class OrgModelChecker
             if (!ctx.WorldCandidates.TryGetValue(ei, out var candidates))
             {
                 candidates = [];
-                foreach (var pl in EnumerateMessagePayloads(mdecl, ctx.Domains))
+                foreach (var pl in EnumerateMessagePayloads(mdecl, ctx.Domains, targetActor: ext.TargetActor))
                 {
                     var g = WorldInputKey(ext, mdecl, pl, ctx.Actors);
                     candidates.Add((pl, g, new FiredInput(ei, g, pl)));
@@ -298,7 +309,7 @@ public static partial class OrgModelChecker
             ctx.GuardSink?.Add(DescribeGuard(stmt, held, env));
         };
         var guards = ctx.RecordGuards ? new List<GuardEvaluation>() : null;
-        Drive(ctx, run, session, Observe(ctx, guards, session.Advance), 0.0, [], "", guards, successors);
+        Drive(ctx, run, session, Observe(ctx, guards, session.Advance), 0.0, [], "", guards, run.PreTurn.Tunables, successors);
     }
 
     /// <summary>Runs one kernel call with <paramref name="guards"/> as the guard sink (forks share one observer delegate).</summary>
@@ -322,20 +333,41 @@ public static partial class OrgModelChecker
         List<EffectResult> effects,
         string desc,
         List<GuardEvaluation>? guards,
+        IReadOnlyDictionary<string, double> stateTunables,
         List<Successor> successors)
     {
         switch (step)
         {
             case NeedPreCommitEffect need:
             {
-                var (kind, name, yieldTag, cost, candidates) = ResolveEffect(ctx, session, need);
+                var (kind, name, yieldTag, cost, candidates, budgetExceeded) = ResolveEffect(ctx, session, need, stateTunables);
+                if (budgetExceeded)
+                {
+                    var limited = run.PreTurn.Clone();
+                    limited.Tunables = stateTunables;
+                    successors.Add(new Successor
+                    {
+                        Next = limited,
+                        Principal = $"{run.Actor.Name}[{run.Key}]",
+                        Action = $"{run.ActionPrefix}{desc} [state limit exceeded while branching tunables for {name}]",
+                        Event = MakeTurnEvent(run, effects, TurnOutcome.GuardBlocked),
+                        FairClass = ctx.Fairness.Handler[run.Handler],
+                        Component = run.Key,
+                        Failure = $"StateLimitExceeded (maxStates={ctx.MaxStates})",
+                        FailureKind = "StateLimitExceeded",
+                        Guards = guards
+                    });
+                    break;
+                }
                 if (candidates.Count == 0)
                 {
                     // No value the checker can return lets the turn continue (e.g. every tried extern result breaks
                     // `ensures` for these arguments). Dropping the turn would hide everything after it, so fail closed.
+                    var failed = run.PreTurn.Clone();
+                    failed.Tunables = stateTunables;
                     successors.Add(new Successor
                     {
-                        Next = run.PreTurn,
+                        Next = failed,
                         Principal = $"{run.Actor.Name}[{run.Key}]",
                         Action = $"{run.ActionPrefix}{desc} [no result for {yieldTag}]",
                         Event = MakeTurnEvent(run, effects, TurnOutcome.GuardBlocked),
@@ -350,17 +382,20 @@ public static partial class OrgModelChecker
                 if (run.AllowYield && need.Effect is not EvalDecisionEffect)
                 {
                     var parked = run.PreTurn.Clone();
+                    parked.Tunables = stateTunables;
                     parked.CorrelationCostUsd = Math.Round(parked.CorrelationCostUsd + extraCost + cost, 6);
                     parked.SuspendedTurns = parked.SuspendedTurns.Add(new SuspendedTurn(session.Fork(), need, kind, name));
                     Emit(ctx, run, parked, $"{desc} [reentrant-yield {yieldTag}]", effects, TurnOutcome.Suspended, guards, successors);
                 }
-                foreach (var (value, label, tunables, evalError) in candidates)
+                foreach (var (value, label, tunables, nextStateTunables, evalError) in candidates)
                 {
                     if (evalError is not null)
                     {
+                        var failed = run.PreTurn.Clone();
+                        failed.Tunables = nextStateTunables;
                         successors.Add(new Successor
                         {
-                            Next = run.PreTurn,
+                            Next = failed,
                             Principal = $"{run.Actor.Name}[{run.Key}]",
                             Action = $"{run.ActionPrefix}{desc}{label} [contract violation EVAL_ERROR]",
                             Event = MakeTurnEvent(run, effects, TurnOutcome.GuardBlocked),
@@ -376,7 +411,7 @@ public static partial class OrgModelChecker
                     var forkGuards = guards is null ? null : new List<GuardEvaluation>(guards);
                     var next = Observe(ctx, forkGuards, () => fork.Resume(need.ContinuationId, value));
                     var nextEffects = new List<EffectResult>(effects) { new(kind, name, value, tunables) };
-                    Drive(ctx, run, fork, next, extraCost + cost, nextEffects, desc + label, forkGuards, successors);
+                    Drive(ctx, run, fork, next, extraCost + cost, nextEffects, desc + label, forkGuards, nextStateTunables, successors);
                 }
                 break;
             }
@@ -384,6 +419,8 @@ public static partial class OrgModelChecker
             case GuardBlocked:
             {
                 var blocked = run.PreTurn.Clone();
+                blocked.Tunables = stateTunables;
+                blocked.Tunables = PruneDeadTunables(ctx, blocked);
                 blocked.CorrelationCostUsd = Math.Round(blocked.CorrelationCostUsd + extraCost, 6);
                 Emit(ctx, run, blocked, $"{desc} [guard-blocked]", effects, TurnOutcome.GuardBlocked, guards, successors);
                 break;
@@ -395,9 +432,12 @@ public static partial class OrgModelChecker
                 break;
 
             case ContractViolation cv:
+            {
+                var failed = run.PreTurn.Clone();
+                failed.Tunables = stateTunables;
                 successors.Add(new Successor
                 {
-                    Next = run.PreTurn,
+                    Next = failed,
                     Principal = $"{run.Actor.Name}[{run.Key}]",
                     Action = $"{run.ActionPrefix}{desc} [contract violation {cv.Code}]",
                     Event = MakeTurnEvent(run, effects, TurnOutcome.GuardBlocked),
@@ -408,13 +448,16 @@ public static partial class OrgModelChecker
                     Guards = guards
                 });
                 break;
+            }
 
             case Committed c:
             {
                 var next = run.PreTurn.Clone();
+                next.Tunables = stateTunables;
                 double cost = extraCost;
                 next.ActorStates[run.Actor.Name][run.Key] = new Instance(c.NewState.Fields);
                 ApplyOutbox(ctx, next, run.Actor, run.Key, c.Outbox, ref cost);
+                next.Tunables = PruneDeadTunables(ctx, next);
                 next.CorrelationCostUsd = Math.Round(next.CorrelationCostUsd + cost, 6);
                 Emit(ctx, run, next, desc, effects, TurnOutcome.Committed, guards, successors);
                 break;
@@ -496,26 +539,26 @@ public static partial class OrgModelChecker
     }
 
     /// <summary>The values a pre-commit effect may return under the verified scope, with their trace labels.</summary>
-    private static (string Kind, string Name, string YieldTag, double Cost, List<(object? Value, string Label, IReadOnlyDictionary<string, double>? Tunables, string? EvalError)> Candidates)
-        ResolveEffect(CheckerContext ctx, OrgStepKernel.TurnSession session, NeedPreCommitEffect need)
+    private static (string Kind, string Name, string YieldTag, double Cost, List<(object? Value, string Label, IReadOnlyDictionary<string, double>? Tunables, IReadOnlyDictionary<string, double> NextStateTunables, string? EvalError)> Candidates, bool BudgetExceeded)
+        ResolveEffect(CheckerContext ctx, OrgStepKernel.TurnSession session, NeedPreCommitEffect need, IReadOnlyDictionary<string, double> stateTunables)
     {
-        var candidates = new List<(object? Value, string Label, IReadOnlyDictionary<string, double>? Tunables, string? EvalError)>();
+        var candidates = new List<(object? Value, string Label, IReadOnlyDictionary<string, double>? Tunables, IReadOnlyDictionary<string, double> NextStateTunables, string? EvalError)>();
         switch (need.Effect)
         {
             case EvalJudgeEffect je:
                 foreach (var cell in EnumerateJudgeEquivalenceCells(ctx.Judges[je.JudgeName], ctx.Spec, ctx.Verify))
-                    candidates.Add((cell, $" [judge:{FormatPayload(cell)}]", null, null));
-                return ("judge", je.JudgeName, $"judge:{je.JudgeName}", 0.0, candidates);
+                    candidates.Add((cell, $" [judge:{FormatPayload(cell)}]", null, stateTunables, null));
+                return ("judge", je.JudgeName, $"judge:{je.JudgeName}", 0.0, candidates, false);
 
             case InvokePreCommitToolEffect te:
             {
                 double cost = ctx.Tools.GetValueOrDefault(te.ToolName)?.CostUsd ?? 0.0;
                 if (!session.PendingResultIsBound)
-                    candidates.Add((null, "", null, null));
+                    candidates.Add((null, "", null, stateTunables, null));
                 else
                     foreach (var outcome in ToolReturnOutcomes(ctx.Spec, ctx.Domains, te.ToolName, te.OpName))
-                        candidates.Add((outcome, $" [{te.OpName}=>{outcome}]", null, null));
-                return ("tool", $"{te.ToolName}.{te.OpName}", $"call:{te.ToolName}.{te.OpName}", cost, candidates);
+                        candidates.Add((outcome, $" [{te.OpName}=>{outcome}]", null, stateTunables, null));
+                return ("tool", $"{te.ToolName}.{te.OpName}", $"call:{te.ToolName}.{te.OpName}", cost, candidates, false);
             }
 
             case InvokeExternFnEffect ee:
@@ -530,17 +573,19 @@ public static partial class OrgModelChecker
                         if (!ExprEvaluator.ToBool(ExprEvaluator.Evaluate(decl.Ensures, checkEnv)))
                             continue;
                     }
-                    candidates.Add((v, $" [extern:{decl.Name}=>{v}]", null, null));
+                    candidates.Add((v, $" [extern:{decl.Name}=>{v}]", null, stateTunables, null));
                 }
-                return ("extern", decl.Name, $"extern:{decl.Name}", 0.0, candidates);
+                return ("extern", decl.Name, $"extern:{decl.Name}", 0.0, candidates, false);
             }
 
             case EvalDecisionEffect de:
             {
-                var outputs = EvaluateDecisionAcrossTunableEnvelope(de.Decision, de.Args, ctx.Decisions, ctx.Cov);
-                foreach (var (v, tun, err) in outputs)
-                    candidates.Add((v, err is not null ? $" [decide:{de.Decision.Name}=>ERROR]" : outputs.Count > 1 ? $" [decide:{de.Decision.Name}=>{FormatValue(v)}]" : "", tun, err));
-                return ("decision", de.Decision.Name, "", 0.0, candidates);
+                var (outputs, budgetExceeded) = EvaluateDecisionLazily(ctx, de.Decision, de.Args, stateTunables, ctx.MaxStates);
+                if (budgetExceeded)
+                    return ("decision", de.Decision.Name, "", 0.0, candidates, true);
+                foreach (var (res, decTunables, nextTunables, evalError) in outputs)
+                    candidates.Add((res, evalError is not null ? $" [decide:{de.Decision.Name}=>ERROR]" : decTunables is { Count: > 0 } ? $" [decide:{de.Decision.Name}=>{FormatValue(res)}]" : "", decTunables, nextTunables, evalError));
+                return ("decision", de.Decision.Name, "", 0.0, candidates, false);
             }
 
             default:
@@ -730,9 +775,9 @@ public static partial class OrgModelChecker
         foreach (var route in agent.Emits)
         {
             if (!ctx.Msgs.TryGetValue(route.MsgType, out var outDecl)) continue;
-            foreach (var outPayload in AgentEmitPayloads(ctx, outDecl, env.Payload))
+            foreach (var tgt in route.Targets)
+            foreach (var outPayload in AgentEmitPayloads(ctx, outDecl, env.Payload, tgt))
             {
-                foreach (var tgt in route.Targets)
                 foreach (var toolSpend in toolSpends)
                 foreach (var keepActive in new[] { false, true })
                 {
@@ -783,9 +828,10 @@ public static partial class OrgModelChecker
         });
     }
 
-    private static List<Dictionary<string, object?>> AgentEmitPayloads(CheckerContext ctx, MsgDecl outDecl, Dictionary<string, object?> inbound)
+    private static List<Dictionary<string, object?>> AgentEmitPayloads(CheckerContext ctx, MsgDecl outDecl, Dictionary<string, object?> inbound, string? targetActor)
     {
         var key = new System.Text.StringBuilder(outDecl.Name);
+        if (targetActor is not null) key.Append("->").Append(targetActor);
         if (ctx.PinAgentKeys)
         {
             foreach (var f in outDecl.Fields)
@@ -797,7 +843,7 @@ public static partial class OrgModelChecker
         }
         var k = key.ToString();
         if (!ctx.AgentPayloads.TryGetValue(k, out var list))
-            ctx.AgentPayloads[k] = list = EnumerateMessagePayloads(outDecl, ctx.Domains, ctx.PinAgentKeys ? inbound : null);
+            ctx.AgentPayloads[k] = list = EnumerateMessagePayloads(outDecl, ctx.Domains, ctx.PinAgentKeys ? inbound : null, targetActor);
         return list;
     }
 
@@ -936,11 +982,27 @@ public static partial class OrgModelChecker
             var session0 = susp.Session;
             var actor = session0.Actor;
             var handler = session0.Handler;
-            var (kind, name, _, _, candidates) = ResolveEffect(ctx, session0, susp.Pending);
+            var (kind, name, _, _, candidates, budgetExceeded) = ResolveEffect(ctx, session0, susp.Pending, curr.Tunables);
+            if (budgetExceeded)
+            {
+                successors.Add(new Successor
+                {
+                    Next = curr,
+                    Principal = $"{actor.Name}[{session0.EntityKey}]",
+                    Action = $"resume reentrant {session0.Envelope.MsgType} [state limit exceeded while branching tunables for {name}]",
+                    Event = new ActorResumeEvent(actor.Name, session0.EntityKey, new TraceMessage(session0.Envelope.Sender, actor.Name, session0.Envelope.MsgType, session0.Envelope.Payload), [], TurnOutcome.GuardBlocked),
+                    FairClass = ctx.Fairness.Handler[handler],
+                    Component = session0.EntityKey,
+                    Failure = $"StateLimitExceeded (maxStates={ctx.MaxStates})",
+                    FailureKind = "StateLimitExceeded"
+                });
+                continue;
+            }
 
-            foreach (var (value, label, tunables, _) in candidates)
+            foreach (var (value, label, tunables, nextStateTunables, _) in candidates)
             {
                 var resumed = curr.Clone();
+                resumed.Tunables = nextStateTunables;
                 resumed.SuspendedTurns = resumed.SuspendedTurns.RemoveAt(si);
                 EnsureActorInstance(resumed, actor, session0.EntityKey);
                 var session = session0.Fork();
@@ -959,7 +1021,7 @@ public static partial class OrgModelChecker
                 };
                 var guards = ctx.RecordGuards ? new List<GuardEvaluation>() : null;
                 var first = Observe(ctx, guards, () => session.Resume(susp.Pending.ContinuationId, value));
-                Drive(ctx, run, session, first, 0.0, [new EffectResult(kind, name, value, tunables)], "", guards, successors);
+                Drive(ctx, run, session, first, 0.0, [new EffectResult(kind, name, value, tunables)], "", guards, nextStateTunables, successors);
             }
         }
     }

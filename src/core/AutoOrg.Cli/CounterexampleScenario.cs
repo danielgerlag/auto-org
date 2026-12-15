@@ -23,7 +23,8 @@ public sealed record CounterexampleScenario(
     string? SpecPath = null,
     string? SpecSha256 = null,
     string? SpecSource = null,
-    int? LoopStartIndex = null)
+    int? LoopStartIndex = null,
+    IReadOnlyDictionary<string, double>? Tunables = null)
 {
     public const string Format = "aorg-counterexample-replay";
     public const int FormatVersion = 1;
@@ -45,7 +46,8 @@ public sealed record CounterexampleScenario(
             specPath is null ? null : Path.GetFullPath(specPath),
             specSource is null ? null : Sha256(specSource),
             specSource,
-            report.LoopStartIndex);
+            report.LoopStartIndex,
+            report.CounterexampleTunables);
     }
 
     public static string Sha256(string text) => Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(text)));
@@ -98,6 +100,9 @@ public sealed record CounterexampleScenario(
             ["violatedProperty"] = ViolatedProperty,
             ["failureKind"] = FailureKind,
             ["loopStartIndex"] = LoopStartIndex,
+            ["tunables"] = Tunables is { Count: > 0 }
+                ? new JsonObject(Tunables.OrderBy(kv => kv.Key, StringComparer.Ordinal).Select(kv => new KeyValuePair<string, JsonNode?>(kv.Key, JsonValue.Create(kv.Value))))
+                : null,
             ["spec"] = new JsonObject
             {
                 ["path"] = SpecPath,
@@ -132,6 +137,13 @@ public sealed record CounterexampleScenario(
                 Event = o["event"] is JsonObject ev ? TraceEventJson.Read(ev) : null
             };
         }).ToList();
+        Dictionary<string, double>? tunables = null;
+        if (root["tunables"] is JsonObject tunObj && tunObj.Count > 0)
+        {
+            tunables = new Dictionary<string, double>(StringComparer.Ordinal);
+            foreach (var (tk, tv) in tunObj)
+                if (tv is not null) tunables[tk] = tv.GetValue<double>();
+        }
         return new CounterexampleScenario(
             Str(root, "org") ?? "",
             Str(root, "verify") ?? "",
@@ -141,7 +153,8 @@ public sealed record CounterexampleScenario(
             spec is null ? null : Str(spec, "path"),
             spec is null ? null : Str(spec, "sha256"),
             spec is null ? null : Str(spec, "source"),
-            root["loopStartIndex"]?.GetValue<int>());
+            root["loopStartIndex"]?.GetValue<int>(),
+            tunables);
     }
 
     internal static string? Str(JsonObject o, string name) => o[name]?.GetValue<string>();
