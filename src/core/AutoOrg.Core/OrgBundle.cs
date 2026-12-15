@@ -562,6 +562,15 @@ public sealed record OrgBundle(
 
     private static OrgSpec NormalizeSpec(OrgSpec s)
     {
+        if (s.Verifications is null || s.Verifications.Any(v => v is null))
+            throw new JsonException("Expected a list of verification blocks.");
+        foreach (var claim in s.Verifications.SelectMany(v => v.ConservationClaims))
+        {
+            if (claim is null || string.IsNullOrWhiteSpace(claim.Name) || claim.Left is null || claim.Right is null ||
+                claim.Left.Concat(claim.Right).Any(t => t is null || string.IsNullOrWhiteSpace(t.Owner) || string.IsNullOrWhiteSpace(t.Field)))
+                throw new JsonException("Invalid conservation claim: expected a name and two lists of field references.");
+        }
+
         static object? Unwrap(object? v) => v is JsonElement je ? je.ValueKind switch
         {
             JsonValueKind.String => je.GetString(),

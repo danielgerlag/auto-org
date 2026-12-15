@@ -89,6 +89,16 @@ def _normalize_policy(policy: ProofPolicy | str) -> ProofPolicy:
     )
 
 
+def check_supported_verifications(ir: dict[str, Any]) -> None:
+    verifications = ir.get("verifications", [])
+    if not isinstance(verifications, list) or not all(isinstance(v, dict) for v in verifications):
+        raise OrgBundleIntegrityError("OrgBundle 'ir.verifications' must be a list of objects.")
+    for block in verifications:
+        claims = block.get("conservations", [])
+        if not isinstance(claims, list) or claims:
+            raise OrgBundleIntegrityError("Conservation claims require the .NET induction verifier and kernel.")
+
+
 def verify_bundle_integrity(
     bundle: dict[str, Any],
     proof_policy: ProofPolicy | str = ProofPolicy.DEV_BFS,
@@ -109,8 +119,7 @@ def verify_bundle_integrity(
     ir = bundle.get("ir")
     if not isinstance(ir, dict) or not ir.get("name"):
         raise OrgBundleIntegrityError("OrgBundle is missing a valid 'ir' specification object.")
-    if any(v.get("conservations") for v in ir.get("verifications") or []):
-        raise OrgBundleIntegrityError("Conservation claims require the .NET induction verifier and kernel.")
+    check_supported_verifications(ir)
 
     name = str(ir["name"])
     claimed_contract = str(bundle.get("contractSha256") or "").strip().lower()

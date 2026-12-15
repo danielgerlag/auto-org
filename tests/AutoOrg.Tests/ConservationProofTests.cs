@@ -1,6 +1,8 @@
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using AutoOrg.Cli;
 using AutoOrg.Core;
+using AutoOrg.Server;
 using AutoOrg.Verify;
 using AutoOrg.Verify.Induction;
 
@@ -42,6 +44,48 @@ public sealed class ConservationProofTests
         Assert.Throws<FormatException>(() => AorgParser.Parse(Source.Replace("in_transit(Credit.amount)", "count(Credit)")));
         Assert.Throws<FormatException>(() => AorgParser.Parse(Source.Replace("sum(Sender.debited)", "sum(Sender.debited) - 1")));
         Assert.Throws<FormatException>(() => AorgParser.Parse("""org Root { domain Sub from "./transfer.aorg" }""", Path.GetDirectoryName(Example)));
+    }
+
+    [Fact]
+    public void MalformedConservationEntriesAreIntegrityErrorsBeforeHashing()
+    {
+        var manifest = OrgBundle.Build(AorgParser.Parse(Source), Source).ToManifestJson();
+        foreach (var part in new[] { "claim", "left", "right", "term" })
+        {
+            var node = JsonNode.Parse(manifest)!;
+            var claims = node["ir"]!["verifications"]![0]!["conservations"]!;
+            if (part == "claim") claims[0] = null;
+            else if (part == "term") claims[0]!["left"]![0] = null;
+            else claims[0]![part] = null;
+            var error = Assert.Throws<OrgBundleIntegrityException>(() =>
+                OrgBundle.FromManifestJson(node.ToJsonString(), ProofPolicy.UnsafeUnverified));
+            Assert.Contains("conservation claim", error.Message);
+        }
+    }
+
+    [SmtSolverFact]
+    public async Task CertifiedBundleCanOpenServerUiWithoutPretendingToEmitTla()
+    {
+        var spec = AorgParser.Parse(Source);
+        var cert = ProofCertifier.Certify(spec, "induction").Certificate!;
+        var path = Path.GetTempFileName();
+        try
+        {
+            await File.WriteAllTextAsync(path, ProofCertifier.Seal(spec, Source, cert).ToManifestJson());
+            await using var server = await ApplianceHostBuilder.BuildAsync(new AutoOrgServerOptions
+            {
+                BundlePath = path, ProofPolicyOverride = ProofPolicy.DevBfs, EnableUi = true,
+                BindHost = "127.0.0.1"
+            });
+            server.App.Urls.Clear();
+            server.App.Urls.Add("http://127.0.0.1:0");
+            await server.App.StartAsync();
+            using var http = new HttpClient { BaseAddress = new Uri(server.App.Urls.Single()) };
+            using var bootstrap = JsonDocument.Parse(await http.GetStringAsync("/api/bootstrap"));
+            Assert.Contains("No TLA+ module", bootstrap.RootElement.GetProperty("tlaSource").GetString());
+            await server.App.StopAsync();
+        }
+        finally { File.Delete(path); }
     }
 
     [Fact]

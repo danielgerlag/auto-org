@@ -12,6 +12,8 @@ from decimal import Decimal
 from dataclasses import dataclass, field
 from typing import Any
 
+from .bundle import check_supported_verifications
+
 
 TIMER_SENDER = "__timer__"
 REMINDER_SENDER = "__reminder__"
@@ -404,6 +406,7 @@ class PythonOrgStepKernel:
     def __init__(self, bundle: dict[str, Any], tunable_overrides: dict[str, float] | None = None):
         self.bundle = bundle
         self.ir = bundle["ir"]
+        check_supported_verifications(self.ir)
         self.tunable_overrides = tunable_overrides
         self.actors = {a["name"]: a for a in self.ir["actors"]}
         self.agents = {a["name"]: a for a in self.ir["agents"]}

@@ -842,9 +842,12 @@ public static class ApplianceHostBuilder
 
         if (options.EnableUi)
         {
-            var emittedTla = bundle.Spec.Verifications.Count > 0
-                ? TlaEmitter.EmitTlaModule(bundle.Spec, bundle.Spec.Verifications[0])
-                : "";
+            var emittedTla = bundle.Spec.Verifications.FirstOrDefault() switch
+            {
+                null => "",
+                { ConservationClaims.Count: > 0 } => @"\* No TLA+ module: " + ConservationDecl.RequiresInduction,
+                var block => TlaEmitter.EmitTlaModule(bundle.Spec, block)
+            };
             var vizOpts = new VisualizerOptions(
                 Spec: bundle.Spec,
                 RawAorgSource: rawSource,

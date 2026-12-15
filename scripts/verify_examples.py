@@ -111,7 +111,7 @@ class Verifier:
                 self.run(f"counterexample:{relative}", CLI + ["verify", str(spec)],
                          expected=("HashIntegrityInProd",), code=1)
                 continue
-            backend = ["--backend", "induction"] if re.search(r"\bconservation\s+\w+\s*:", spec.read_text(encoding="utf-8")) else []
+            backend = ["--backend", "induction"] if spec == ROOT / "examples/Conservation/transfer.aorg" else []
             if not self.run(f"verify:{relative}", CLI + ["verify", str(spec), *backend],
                             expected=("[OK]",)):
                 continue

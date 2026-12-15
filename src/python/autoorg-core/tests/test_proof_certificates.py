@@ -15,6 +15,7 @@ from autoorg_core.bundle import (
     compute_contract_sha256,
     verify_bundle_integrity,
 )
+from autoorg_core.kernel import PythonOrgStepKernel
 from autoorg_core.proof import (
     canonical_json,
     canonical_sha256,
@@ -45,6 +46,16 @@ def test_unsupported_conservation_cannot_be_ignored_even_without_proof_policy() 
     bundle["ir"]["verifications"][0]["conservations"] = [{"name": "Balanced"}]
     with pytest.raises(OrgBundleIntegrityError, match="Conservation"):
         verify_bundle_integrity(bundle, ProofPolicy.UNSAFE_UNVERIFIED)
+    with pytest.raises(OrgBundleIntegrityError, match="Conservation"):
+        PythonOrgStepKernel(bundle)
+
+
+@pytest.mark.parametrize("malformed", [None, {}, "bad", [None], [42]])
+def test_malformed_verifications_reject_hot_swap(malformed) -> None:
+    candidate = _signed_bundle()
+    candidate["ir"]["verifications"] = malformed
+    allowed, reason = can_hot_swap(_signed_bundle(), candidate)
+    assert not allowed and "verifications" in reason
 
 
 def _signed_cert(bundle: dict) -> dict:
