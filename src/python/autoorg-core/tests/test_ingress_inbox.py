@@ -329,6 +329,137 @@ def test_json_dir_store_files_match_the_dotnet_layout(tmp_path):
     assert lane == {"scope": "S", "laneKey": "L", "head": 1, "tail": 1, "epoch": 0, "blocked": False}
 
 
+class _FailingWrites(LocalInboxStore):
+    capabilities = "durable;single-writer;push-wakeup;fifo:strict"
+
+    def __init__(self):
+        super().__init__()
+        self.fail: set[str] = set()
+        self.persisted_secret = None
+
+    def _persist_entry(self, e):
+        if "entry" in self.fail:
+            raise OSError("disk full")
+
+    def _persist_output(self, scope, output):
+        if "output" in self.fail:
+            raise OSError("disk full")
+
+    def _persist_secret(self, scope, secret):
+        if "secret" in self.fail:
+            raise OSError("disk full")
+        self.persisted_secret = secret
+
+
+def test_local_store_caches_nothing_whose_write_failed():
+    store = _FailingWrites()
+    store.fail = {"entry"}
+    with pytest.raises(OSError):
+        store.try_admit(entry("S", "e1", "L"), InboxLimits(10, 10))
+    assert store.get("S", "e1") is None
+    assert (store.stats("S").depth, store.stats("S").lanes) == (0, 0)
+    store.fail = set()
+    assert store.try_admit(entry("S", "e1", "L"), InboxLimits(10, 10)).decision == InboxAdmitDecision.ADMITTED
+
+    claim = store.try_claim_lane("S", "L", "o", 60)
+    store.fail = {"entry"}
+    with pytest.raises(OSError):
+        store.transition(claim, InboxTransition.HandOff(InboxOutcome.COMMITTED, "p"))
+    with pytest.raises(OSError):
+        store.transition(claim, InboxTransition.Dead("x", True, 3600))
+    assert store.get("S", "e1").status == InboxStatus.LEASED
+    store.fail = set()
+    assert store.transition(claim, InboxTransition.HandOff(InboxOutcome.COMMITTED, "p"))
+
+    output = InboxOutput("o1", "corr", "S", "Done", {}, 1)
+    store.fail = {"output"}
+    with pytest.raises(OSError):
+        store.append_output("S", output)
+    assert store.list_outputs("S", "corr", 0) == []
+    store.fail = set()
+    store.append_output("S", output)
+    assert len(store.list_outputs("S", "corr", 0)) == 1
+
+    store.fail = {"secret"}
+    with pytest.raises(OSError):
+        store.get_scope_secret("S")
+    store.fail = set()
+    secret = store.get_scope_secret("S")
+    assert secret == store.persisted_secret == store.get_scope_secret("S")
+
+
+@pytest.mark.parametrize("crash_at", ["lane", "entry"])
+def test_json_dir_block_lane_survives_a_crash_between_the_lane_and_entry_writes(tmp_path, crash_at):
+    class CrashOnDeadEntry(JsonDirInboxStore):
+        def _persist_entry(self, e):
+            if crash_at == "entry" and e.status == InboxStatus.DEAD:
+                raise OSError("crash")
+            super()._persist_entry(e)
+
+        def _persist_lane(self, lane):
+            if crash_at == "lane" and lane.blocked:
+                raise OSError("crash")
+            super()._persist_lane(lane)
+
+    store = JsonDirInboxStore(tmp_path)
+    for i in ("p1", "p2"):
+        store.try_admit(entry("S", i, "L"), InboxLimits(10, 10))
+    claim = store.try_claim_lane("S", "L", "o", 300)
+    assert store.transition(claim, InboxTransition.Dead("boom", True, 3600))
+    assert JsonDirInboxStore(tmp_path).try_claim_lane("S", "L", "o2", 300) is None
+
+    crash_dir = tmp_path / "crash"
+    crashing = CrashOnDeadEntry(crash_dir)
+    for i in ("p1", "p2"):
+        crashing.try_admit(entry("S", i, "L"), InboxLimits(10, 10))
+    claim = crashing.try_claim_lane("S", "L", "o", 300)
+    with pytest.raises(OSError):
+        crashing.transition(claim, InboxTransition.Dead("boom", True, 3600))
+    again = JsonDirInboxStore(crash_dir).try_claim_lane("S", "L", "o2", 300)
+    assert (again.entry.envelope_id, again.entry.attempts) == ("p1", 2)
+
+
+class _FailingCommits:
+    def __init__(self, inner):
+        self.inner = inner
+        self.fail = False
+
+    def commit(self):
+        if self.fail:
+            import sqlite3
+            raise sqlite3.OperationalError("disk I/O error")
+        self.inner.commit()
+
+    def __getattr__(self, name):
+        return getattr(self.inner, name)
+
+
+def test_sqlite_store_reloads_its_cache_when_a_transaction_rolls_back(tmp_path):
+    store = SqliteInboxStore(tmp_path / "actors.db")
+    conn = store._conn = _FailingCommits(store._conn)
+    store.try_admit(entry("S", "e1", "L"), InboxLimits(10, 10))
+    claim = store.try_claim_lane("S", "L", "o", 60)
+
+    conn.fail = True
+    for op in (lambda: store.try_admit(entry("S", "e2", "L"), InboxLimits(10, 10)),
+               lambda: store.transition(claim, InboxTransition.HandOff(InboxOutcome.COMMITTED, "p")),
+               lambda: store.append_output("S", InboxOutput("o1", "corr", "S", "Done", {}, 1)),
+               lambda: store.get_scope_secret("other")):
+        with pytest.raises(Exception):
+            op()
+    conn.fail = False
+    assert store.get("S", "e2") is None
+    assert store.get("S", "e1").status == InboxStatus.LEASED
+    assert store.list_outputs("S", "corr", 0) == []
+    assert store.transition(claim, InboxTransition.HandOff(InboxOutcome.COMMITTED, "p"))
+    secret = store.get_scope_secret("other")
+    store.close()
+    reopened = SqliteInboxStore(tmp_path / "actors.db")
+    assert reopened.get("S", "e1").status == InboxStatus.HANDED_OFF and reopened.get("S", "e2") is None
+    assert reopened.get_scope_secret("other") == secret
+    reopened.close()
+
+
 # ==================== dispatcher ====================
 
 class FakeEngine:

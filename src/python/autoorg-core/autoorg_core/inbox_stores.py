@@ -13,6 +13,7 @@ import secrets
 import threading
 import time
 from typing import Any, Callable, Iterator
+import logging
 import uuid
 
 from .ingress_inbox import (
@@ -20,6 +21,8 @@ from .ingress_inbox import (
     InboxStats, InboxStatus, InboxTransition, encode_length_prefixed, now_ms, output_to_dict, parse_entry,
     parse_output, serialize_entry, sha256_hex, write_json,
 )
+
+_log = logging.getLogger(__name__)
 
 
 class InboxStore:
@@ -204,6 +207,11 @@ class LocalInboxStore(InboxStore):
                 if (e.scope, e.lane_key) not in self._lanes:
                     self._lanes[(e.scope, e.lane_key)] = _Lane(e.scope, e.lane_key, head=e.lane_seq)
             for lane in list(self._lanes.values()):
+                # Only a dead head blocks a lane. A crash after the blocked lane was written but before its head was
+                # dead-lettered (or after a requeue or delete wrote the head but not the lane) leaves it blocked otherwise.
+                head = self._head_entry(lane)
+                if lane.blocked and (head is None or head.status != InboxStatus.DEAD):
+                    lane.blocked = False
                 lane.tail = max(lane.tail, self._max_seq(lane.scope, lane.key))
                 while not lane.blocked and lane.head <= lane.tail:
                     head = self._head_entry(lane)
@@ -245,8 +253,9 @@ class LocalInboxStore(InboxStore):
         return e if e is not None and e.lane_key == lane.key else None
 
     def _put(self, e: InboxEntry) -> None:
-        self._entries[(e.scope, e.envelope_id)] = e
+        """Persists first, so a failed write never leaves the cache claiming a state the store does not hold."""
         self._persist_entry(e)
+        self._entries[(e.scope, e.envelope_id)] = e
 
     def _drop_if_empty(self, lane: _Lane) -> bool:
         if lane.head <= lane.tail or lane.blocked or lane.claimed_by is not None:
@@ -293,7 +302,11 @@ class LocalInboxStore(InboxStore):
             if lane.head > lane.tail:
                 lane.head = lane.tail + 1
             stored = replace(entry, lane_seq=lane.tail + 1, status=InboxStatus.QUEUED, attempts=0)
-            self._put(stored)
+            try:
+                self._put(stored)
+            except BaseException:
+                self._drop_if_empty(lane)
+                raise
             self._receipts[(stored.scope, stored.receipt_id_sha256)] = stored.envelope_id
             lane.tail = stored.lane_seq
             self._add_seq(stored)
@@ -394,14 +407,22 @@ class LocalInboxStore(InboxStore):
                 lane.claimed_until = None
                 self._persist_lane(lane)
             elif isinstance(t, InboxTransition.Dead):
-                self._put(replace(head, status=InboxStatus.DEAD, outcome=InboxOutcome.INTERNAL_ERROR, last_error=t.error,
-                                  completed_at_ms=now, expires_at_ms=now + _ms(t.retention_sec)))
+                dead = replace(head, status=InboxStatus.DEAD, outcome=InboxOutcome.INTERNAL_ERROR, last_error=t.error,
+                               completed_at_ms=now, expires_at_ms=now + _ms(t.retention_sec))
                 if t.block_lane:
+                    # The blocked lane is written before the dead entry: a crash in between leaves a blocked lane whose
+                    # head is still open, which `_restore` unblocks so the head is dead-lettered again.
                     lane.blocked = True
+                    try:
+                        self._persist_lane(lane)
+                        self._put(dead)
+                    except BaseException:
+                        lane.blocked = False
+                        raise
                     lane.claimed_by = None
                     lane.claimed_until = None
-                    self._persist_lane(lane)
                 else:
+                    self._put(dead)
                     self._advance(lane)
             else:
                 raise ValueError(f"Unknown inbox transition {transition!r}")
@@ -479,8 +500,8 @@ class LocalInboxStore(InboxStore):
             reset = dict(status=InboxStatus.QUEUED, attempts=0, next_attempt_at_ms=None, outcome=None, completed_at_ms=None,
                          expires_at_ms=None)
             if lane.blocked and lane.head == e.lane_seq:
-                lane.blocked = False
                 self._put(replace(e, **reset))
+                lane.blocked = False
             else:
                 self._remove_seq(e)
                 if lane.head > lane.tail:
@@ -531,8 +552,8 @@ class LocalInboxStore(InboxStore):
         with self._tx():
             if (scope, output.envelope_id) in self._outputs:
                 return
-            self._outputs[(scope, output.envelope_id)] = output
             self._persist_output(scope, output)
+            self._outputs[(scope, output.envelope_id)] = output
 
     def list_outputs(self, scope: str, correlation_id: str, since_ms: int) -> list[InboxOutput]:
         with self._lock:
@@ -574,8 +595,9 @@ class LocalInboxStore(InboxStore):
         with self._tx():
             secret = self._secrets.get(scope)
             if secret is None:
-                secret = self._secrets[scope] = secrets.token_bytes(32)
+                secret = secrets.token_bytes(32)
                 self._persist_secret(scope, secret)
+                self._secrets[scope] = secret
             return secret
 
     def start_wakeup_listener(self, on_ready: Callable[[str], None]) -> Callable[[], None]:
@@ -681,6 +703,9 @@ class SqliteInboxStore(LocalInboxStore):
         path = Path(db_path).resolve()
         path.parent.mkdir(parents=True, exist_ok=True)
         self._conn = sqlite3.connect(str(path), timeout=30.0, check_same_thread=False)
+        # Leases live only in memory; a reload after a rollback keeps those whose head the tables still show leased.
+        self._leases: dict[tuple[str, str], tuple[str, int | None, int]] = {}
+        self._dropped: list[tuple[str, str]] = []
         self._conn.execute("PRAGMA journal_mode=WAL")
         self._conn.executescript(
             """
@@ -694,6 +719,10 @@ class SqliteInboxStore(LocalInboxStore):
             CREATE TABLE IF NOT EXISTS autoorg_inbox_scopes (scope TEXT PRIMARY KEY, secret BLOB NOT NULL);
             """
         )
+        self._load()
+        self._conn.commit()
+
+    def _load(self) -> None:
         c = self._conn
         self._restore(
             [parse_entry(j) for (j,) in c.execute("SELECT entry_json FROM autoorg_inbox_entries")],
@@ -703,15 +732,59 @@ class SqliteInboxStore(LocalInboxStore):
             [(s, bytes(k)) for s, k in c.execute("SELECT scope, secret FROM autoorg_inbox_scopes")],
         )
 
+    def _claim_locked(self, lane: _Lane, owner: str, lease_sec: float, now: int) -> InboxClaim | None:
+        claim = super()._claim_locked(lane, owner, lease_sec, now)
+        if claim is not None:
+            self._leases[(lane.scope, lane.key)] = (owner, lane.claimed_until, lane.epoch)
+        return claim
+
+    def renew(self, claim: InboxClaim, lease_sec: float) -> bool:
+        with self._lock:
+            renewed = super().renew(claim, lease_sec)
+            lane = self._lanes.get((claim.scope, claim.lane_key))
+            if renewed and lane is not None:
+                self._leases[(claim.scope, claim.lane_key)] = (claim.owner, lane.claimed_until, lane.epoch)
+            return renewed
+
+    def _drop_if_empty(self, lane: _Lane) -> bool:
+        dropped = super()._drop_if_empty(lane)
+        if dropped:
+            self._dropped.append((lane.scope, lane.key))
+        return dropped
+
+    def _reload(self) -> None:
+        """Rebuilds the cache from the tables after a rolled-back transaction, keeping the leases still current there."""
+        for cache in (self._entries, self._receipts, self._lanes, self._seqs, self._outputs, self._secrets):
+            cache.clear()
+        self._load()
+        for k, (owner, until, epoch) in list(self._leases.items()):
+            lane = self._lanes.get(k)
+            head = self._head_entry(lane) if lane is not None else None
+            if lane is not None and lane.epoch == epoch and head is not None and head.status == InboxStatus.LEASED:
+                lane.claimed_by, lane.claimed_until = owner, until
+            else:
+                del self._leases[k]
+
     @contextmanager
     def _tx(self) -> Iterator[None]:
+        """Each operation's writes commit in one transaction. The cache changes as the operation runs, so a rollback,
+        including a failed commit, reloads it from the tables."""
         with self._lock:
             try:
                 yield
+                self._conn.commit()
+                for k in self._dropped:
+                    if k not in self._lanes:
+                        self._leases.pop(k, None)
+                self._dropped.clear()
             except BaseException:
-                self._conn.rollback()
+                self._dropped.clear()
+                try:
+                    self._conn.rollback()
+                    self._reload()
+                except Exception:
+                    _log.exception("Reloading the sqlite inbox cache after a rollback failed")
                 raise
-            self._conn.commit()
 
     def _persist_entry(self, entry: InboxEntry) -> None:
         self._conn.execute("INSERT OR REPLACE INTO autoorg_inbox_entries (scope, envelope_id, entry_json) VALUES (?, ?, ?)",
@@ -739,7 +812,7 @@ class SqliteInboxStore(LocalInboxStore):
         self._conn.execute("INSERT OR IGNORE INTO autoorg_inbox_scopes (scope, secret) VALUES (?, ?)", (scope, secret))
 
     def _commit(self) -> None:
-        self._conn.commit()
+        """`_restore` runs inside `_tx` or `__init__`, which commit (or roll back) its lane cleanup."""
 
     def close(self) -> None:
         with self._lock:

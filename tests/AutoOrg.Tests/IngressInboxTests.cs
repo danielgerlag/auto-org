@@ -831,6 +831,78 @@ public sealed partial class IngressInboxTests
         finally { try { Directory.Delete(dir, true); } catch { } }
     }
 
+    private sealed class FailingWritesInboxStore() : LocalInboxStore(null)
+    {
+        public bool FailEntries { get; set; }
+        public bool FailOutputs { get; set; }
+        public bool FailSecrets { get; set; }
+        public byte[]? PersistedSecret { get; private set; }
+        public override string Capabilities => "durable;single-writer;push-wakeup;fifo:strict";
+        protected override void PersistEntry(InboxEntry entry) { if (FailEntries) throw new IOException("disk full"); }
+        protected override void PersistOutput(string scope, InboxOutput output) { if (FailOutputs) throw new IOException("disk full"); }
+        protected override void PersistSecret(string scope, byte[] secret)
+        {
+            if (FailSecrets) throw new IOException("disk full");
+            PersistedSecret = secret;
+        }
+    }
+
+    [Fact]
+    public async Task LocalStore_CachesNothingWhoseWriteFailed()
+    {
+        var store = new FailingWritesInboxStore { FailEntries = true };
+        var limits = new InboxLimits(10, 10);
+        await Assert.ThrowsAsync<IOException>(() => store.TryAdmitAsync(InboxStoreContract.Entry("S", "e1", "L"), limits));
+        Assert.Null(await store.GetAsync("S", "e1"));
+        Assert.Equal((0L, 0L), ((await store.StatsAsync("S")).Depth, (await store.StatsAsync("S")).Lanes));
+        store.FailEntries = false;
+        Assert.Equal(InboxAdmitDecision.Admitted, (await store.TryAdmitAsync(InboxStoreContract.Entry("S", "e1", "L"), limits)).Decision);
+
+        var claim = (await store.TryClaimLaneAsync("S", "L", "o", TimeSpan.FromMinutes(1)))!;
+        store.FailEntries = true;
+        await Assert.ThrowsAsync<IOException>(() => store.TransitionAsync(claim, new InboxTransition.HandOff(InboxOutcome.Committed, "p")));
+        await Assert.ThrowsAsync<IOException>(() => store.TransitionAsync(claim, new InboxTransition.Dead("x", BlockLane: true, TimeSpan.FromHours(1))));
+        Assert.Equal(InboxStatus.Leased, (await store.GetAsync("S", "e1"))!.Status);
+        store.FailEntries = false;
+        Assert.True(await store.TransitionAsync(claim, new InboxTransition.HandOff(InboxOutcome.Committed, "p")));
+
+        var output = new InboxOutput("o1", "corr", "S", "Done", new Dictionary<string, object?>(), InboxEntryCodec.Truncate(DateTimeOffset.UtcNow));
+        store.FailOutputs = true;
+        await Assert.ThrowsAsync<IOException>(() => store.AppendOutputAsync("S", output));
+        Assert.Empty(await store.ListOutputsAsync("S", "corr", DateTimeOffset.MinValue));
+        store.FailOutputs = false;
+        await store.AppendOutputAsync("S", output);
+        Assert.Single(await store.ListOutputsAsync("S", "corr", DateTimeOffset.MinValue));
+
+        store.FailSecrets = true;
+        await Assert.ThrowsAsync<IOException>(() => store.GetScopeSecretAsync("S"));
+        store.FailSecrets = false;
+        var secret = await store.GetScopeSecretAsync("S");
+        Assert.Equal(store.PersistedSecret, secret);
+        Assert.Equal(secret, await store.GetScopeSecretAsync("S"));
+    }
+
+    [Fact]
+    public async Task JsonDirStore_BlockLane_SurvivesACrashBetweenTheLaneAndEntryWrites()
+    {
+        var dir = Path.Combine(Path.GetTempPath(), $"aorg-inbox-{Guid.NewGuid():N}");
+        try
+        {
+            var store = new JsonDirInboxStore(dir);
+            foreach (var id in new[] { "p1", "p2" }) await store.TryAdmitAsync(InboxStoreContract.Entry("S", id, "L"), new InboxLimits(10, 10));
+            var claim = (await store.TryClaimLaneAsync("S", "L", "o", TimeSpan.FromMinutes(5)))!;
+            Assert.True(await store.TransitionAsync(claim, new InboxTransition.Dead("boom", BlockLane: true, TimeSpan.FromHours(1))));
+            Assert.Null(await new JsonDirInboxStore(dir).TryClaimLaneAsync("S", "L", "o2", TimeSpan.FromMinutes(5)));
+
+            // A crash after the blocked lane was written but before the dead entry: the head is still leased on disk.
+            var entryFile = Path.Combine(dir, "entries", InboxEntryCodec.Sha256Hex(IngressLane.EncodeLengthPrefixed("S", "p1"))[..40] + ".json");
+            File.WriteAllText(entryFile, InboxEntryCodec.Serialize(claim.Entry));
+            var again = (await new JsonDirInboxStore(dir).TryClaimLaneAsync("S", "L", "o2", TimeSpan.FromMinutes(5)))!;
+            Assert.Equal(("p1", 2), (again.Entry.EnvelopeId, again.Entry.Attempts));
+        }
+        finally { try { Directory.Delete(dir, true); } catch { } }
+    }
+
     // ==================== engine handoff ====================
 
     [Fact]

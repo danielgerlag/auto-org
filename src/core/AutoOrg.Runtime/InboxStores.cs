@@ -74,6 +74,9 @@ public abstract class LocalInboxStore : IInboxStore
                     _lanes[(e.Scope, e.LaneKey)] = new Lane { Scope = e.Scope, Key = e.LaneKey, Head = e.LaneSeq };
             foreach (var lane in _lanes.Values.ToList())
             {
+                // Only a dead head blocks a lane. A crash after the blocked lane was written but before its head was
+                // dead-lettered (or after a requeue or delete wrote the head but not the lane) leaves it blocked otherwise.
+                if (lane.Blocked && HeadEntry(lane)?.Status != InboxStatus.Dead) lane.Blocked = false;
                 lane.Tail = Math.Max(lane.Tail, MaxSeq(lane.Scope, lane.Key));
                 while (!lane.Blocked && lane.Head <= lane.Tail && !(HeadEntry(lane) is { } head && InboxStatus.IsOpen(head.Status)))
                     lane.Head++;
@@ -114,10 +117,11 @@ public abstract class LocalInboxStore : IInboxStore
         => _seqs.TryGetValue((lane.Scope, lane.Key), out var seqs) && seqs.TryGetValue(lane.Head, out var id)
             && _entries.TryGetValue((lane.Scope, id), out var e) && e.LaneKey == lane.Key ? e : null;
 
+    /// <summary>Persists first, so a failed write never leaves the cache claiming a state the store does not hold.</summary>
     private void Put(InboxEntry e)
     {
-        _entries[(e.Scope, e.EnvelopeId)] = e;
         PersistEntry(e);
+        _entries[(e.Scope, e.EnvelopeId)] = e;
     }
 
     private void SaveLane(Lane lane) => PersistLane(lane.Scope, lane.Key, lane.Head, lane.Tail, lane.Epoch, lane.Blocked);
@@ -176,7 +180,12 @@ public abstract class LocalInboxStore : IInboxStore
             var lane = LaneFor(entry.Scope, entry.LaneKey);
             if (lane.Head > lane.Tail) lane.Head = lane.Tail + 1;
             var stored = entry with { LaneSeq = lane.Tail + 1, Status = InboxStatus.Queued, Attempts = 0 };
-            Put(stored);
+            try { Put(stored); }
+            catch
+            {
+                DropIfEmpty(lane);
+                throw;
+            }
             _receipts[(stored.Scope, stored.ReceiptIdSha256)] = stored.EnvelopeId;
             lane.Tail = stored.LaneSeq;
             AddSeq(stored);
@@ -280,15 +289,30 @@ public abstract class LocalInboxStore : IInboxStore
                     SaveLane(lane);
                     break;
                 case InboxTransition.Dead d:
-                    Put(head with { Status = InboxStatus.Dead, Outcome = InboxOutcome.InternalError, LastError = d.Error, CompletedAtUtc = now, ExpiresAtUtc = now + d.Retention });
+                    var dead = head with { Status = InboxStatus.Dead, Outcome = InboxOutcome.InternalError, LastError = d.Error, CompletedAtUtc = now, ExpiresAtUtc = now + d.Retention };
                     if (d.BlockLane)
                     {
+                        // The blocked lane is written before the dead entry: a crash in between leaves a blocked lane
+                        // whose head is still open, which Restore unblocks so the head is dead-lettered again.
                         lane.Blocked = true;
+                        try
+                        {
+                            SaveLane(lane);
+                            Put(dead);
+                        }
+                        catch
+                        {
+                            lane.Blocked = false;
+                            throw;
+                        }
                         lane.ClaimedBy = null;
                         lane.ClaimedUntil = null;
-                        SaveLane(lane);
                     }
-                    else Advance(lane);
+                    else
+                    {
+                        Put(dead);
+                        Advance(lane);
+                    }
                     break;
                 default:
                     throw new ArgumentOutOfRangeException(nameof(transition));
@@ -384,8 +408,8 @@ public abstract class LocalInboxStore : IInboxStore
             var lane = LaneFor(scope, e.LaneKey);
             if (lane.Blocked && lane.Head == e.LaneSeq)
             {
-                lane.Blocked = false;
                 Put(e with { Status = InboxStatus.Queued, Attempts = 0, NextAttemptAtUtc = null, Outcome = null, CompletedAtUtc = null, ExpiresAtUtc = null });
+                lane.Blocked = false;
             }
             else
             {
@@ -446,8 +470,8 @@ public abstract class LocalInboxStore : IInboxStore
         lock (_gate)
         {
             if (_outputs.ContainsKey((scope, output.EnvelopeId))) return Task.CompletedTask;
-            _outputs[(scope, output.EnvelopeId)] = output;
             PersistOutput(scope, output);
+            _outputs[(scope, output.EnvelopeId)] = output;
         }
         return Task.CompletedTask;
     }
@@ -526,8 +550,9 @@ public abstract class LocalInboxStore : IInboxStore
         {
             if (!_secrets.TryGetValue(scope, out var secret))
             {
-                _secrets[scope] = secret = RandomNumberGenerator.GetBytes(32);
+                secret = RandomNumberGenerator.GetBytes(32);
                 PersistSecret(scope, secret);
+                _secrets[scope] = secret;
             }
             return Task.FromResult(secret);
         }
