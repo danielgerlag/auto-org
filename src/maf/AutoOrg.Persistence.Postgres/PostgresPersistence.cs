@@ -1475,24 +1475,30 @@ public sealed class PostgresReminderStore : IReminderStore, IDisposable
     public async Task CompleteAsync(DueReminderTick tick, CancellationToken ct = default)
     {
         const string where = "WHERE actor_name = @a AND actor_key = @k AND reminder_name = @r AND schedule_id = @sid AND tick_seq = @prevSeq";
-        await using var conn = _db.CreateConnection();
-        await conn.OpenAsync(ct).ConfigureAwait(false);
         if (tick.Period is { } period && period > TimeSpan.Zero)
         {
-            await using var upd = PostgresLeaseStore.Cmd(
-                $"UPDATE autoorg_reminders SET tick_seq = @seq, next_due_at = {PostgresLeaseStore.LeaseUntilMsSql} {where}",
-                conn, null,
-                ("seq", tick.TickSeq),
-                ("ms", PostgresLeaseStore.LeaseMs(period)),
-                ("a", tick.ActorName),
-                ("k", tick.Key),
-                ("r", tick.ReminderName),
-                ("sid", tick.ScheduleId),
-                ("prevSeq", tick.TickSeq - 1));
-            await upd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+            await PostgresLeaseStore.TxAsync(_db, async (conn, tx) =>
+            {
+                await using var upd = PostgresLeaseStore.Cmd(
+                    $"UPDATE autoorg_reminders SET tick_seq = @seq, next_due_at = {PostgresLeaseStore.LeaseUntilMsSql} {where}",
+                    conn, tx,
+                    ("seq", tick.TickSeq),
+                    ("ms", PostgresLeaseStore.LeaseMs(period)),
+                    ("a", tick.ActorName),
+                    ("k", tick.Key),
+                    ("r", tick.ReminderName),
+                    ("sid", tick.ScheduleId),
+                    ("prevSeq", tick.TickSeq - 1));
+                var updated = await upd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+                if (updated > 0)
+                    await PostgresLeaseStore.NotifyAsync(conn, tx, NotifyChannel, tick.ActorName, ct).ConfigureAwait(false);
+                return updated;
+            }, ct).ConfigureAwait(false);
         }
         else
         {
+            await using var conn = _db.CreateConnection();
+            await conn.OpenAsync(ct).ConfigureAwait(false);
             await using var del = PostgresLeaseStore.Cmd(
                 $"DELETE FROM autoorg_reminders {where}",
                 conn, null,

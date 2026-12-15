@@ -409,14 +409,38 @@ public sealed class JsonDirReminderStore : IReminderStore
         return Task.FromResult<IReadOnlyList<DueReminderTick>>(due);
     }
 
+    private (string File, ReminderFileDto Dto)? FindMatchingFileLocked(DueReminderTick tick)
+    {
+        static bool Matches(ReminderFileDto? dto, DueReminderTick t) =>
+            dto is not null
+            && string.Equals(dto.ActorName, t.ActorName, StringComparison.Ordinal)
+            && string.Equals(dto.Key, t.Key, StringComparison.Ordinal)
+            && string.Equals(dto.ReminderName, t.ReminderName, StringComparison.Ordinal)
+            && string.Equals(dto.ScheduleId, t.ScheduleId, StringComparison.Ordinal)
+            && dto.TickSeq == t.TickSeq - 1;
+
+        var canonical = PathFor(tick.ActorName, tick.Key, tick.ReminderName);
+        if (File.Exists(canonical))
+        {
+            var dto = ParseReminderFile(File.ReadAllText(canonical));
+            if (Matches(dto, tick)) return (canonical, dto!);
+        }
+
+        if (!Directory.Exists(_rootDir)) return null;
+        foreach (var file in Directory.EnumerateFiles(_rootDir, "*.reminder.json"))
+        {
+            if (string.Equals(file, canonical, StringComparison.OrdinalIgnoreCase)) continue;
+            var dto = ParseReminderFile(File.ReadAllText(file));
+            if (Matches(dto, tick)) return (file, dto!);
+        }
+        return null;
+    }
+
     public Task CompleteAsync(DueReminderTick tick, CancellationToken ct = default)
     {
         lock (_lock)
         {
-            var file = PathFor(tick.ActorName, tick.Key, tick.ReminderName);
-            if (!File.Exists(file)) return Task.CompletedTask;
-            var dto = ParseReminderFile(File.ReadAllText(file));
-            if (dto is null || !string.Equals(dto.ScheduleId, tick.ScheduleId, StringComparison.Ordinal) || dto.TickSeq != tick.TickSeq - 1)
+            if (FindMatchingFileLocked(tick) is not var (file, dto))
                 return Task.CompletedTask;
             if (dto.PeriodMs is { } pms and > 0)
             {
