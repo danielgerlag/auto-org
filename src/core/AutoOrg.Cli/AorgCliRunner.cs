@@ -184,7 +184,7 @@ public static class AorgCliRunner
         w.WriteLine("      Bounded counterfactual replay tuning strictly inside proven tunable [min..max] bounds.");
         w.WriteLine(Cmd("shadow-report", "<shadow-diff.jsonl> [--json]"));
         w.WriteLine("      Summarize primary vs shadow turn divergences and outbox deltas.");
-        w.WriteLine(Cmd("certify", "(--builtin dotnet | --adapter \"<cmd>\") [--suite <1-11|id>] [--json]"));
+        w.WriteLine(Cmd("certify", "(--builtin dotnet | --adapter \"<cmd>\") [--suite <1-12|id>] [--json]"));
         w.WriteLine("      Run the 12-suite, 51-check Runtime Certification Harness (TCK).");
         w.WriteLine(Cmd("conformance", "<spec.aorg> -o <vectors.json>"));
         w.WriteLine("      Export golden OrgStepKernel conformance vectors for cross-runtime parity.");
@@ -1460,7 +1460,7 @@ public static class AorgCliRunner
 
         if (string.IsNullOrWhiteSpace(builtin) && string.IsNullOrWhiteSpace(adapterCmd))
         {
-            stderr.WriteLine("Usage: aorg certify (--builtin dotnet | --adapter \"<command>\") [--suite <1-11|id>] [--json]");
+            stderr.WriteLine("Usage: aorg certify (--builtin dotnet | --adapter \"<command>\") [--suite <1-12|id>] [--json]");
             return 1;
         }
 
