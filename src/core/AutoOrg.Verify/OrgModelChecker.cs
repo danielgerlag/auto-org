@@ -7,7 +7,7 @@ public sealed partial record VerificationStep(string Principal, string Action, s
 
 /// <summary>
 /// What the explored state space actually exercised. Vacuous invariants never exercised an antecedent or domain;
-/// vacuous temporals were satisfied before any transition.
+/// legacy vacuous temporals were satisfied before any transition. Trigger counts are distinct keys or matching tuples.
 /// </summary>
 public sealed record VerificationCoverage(
     int HandlersTotal,
@@ -21,6 +21,7 @@ public sealed record VerificationCoverage(
     IReadOnlyDictionary<string, int>? ActorKeyCounts = null)
 {
     public IReadOnlyList<TemporalVacuity> VacuousTemporals { get; init; } = [];
+    public IReadOnlyDictionary<string, int> TriggerCounts { get; init; } = new Dictionary<string, int>();
 }
 
 public sealed record TemporalVacuity(int Index, string Name, string? EmptyDomain)
@@ -37,7 +38,7 @@ public sealed record VerificationReport(
     int TransitionsExplored,
     long ElapsedMs,
     string? ViolatedProperty,
-    string? FailureKind, // "SafetyInvariant" | "TemporalLiveness" | "StateLimitExceeded" | "MailboxLimitExceeded" | "Vacuity"
+    string? FailureKind,
     IReadOnlyList<VerificationStep>? CounterexampleTrace,
     double MaxObservedCostUsd = 0.0,
     int MaxObservedTokens = 0,
@@ -47,7 +48,10 @@ public sealed record VerificationReport(
     IReadOnlyDictionary<string, string>? DerivedDomains = null,
     int? LoopStartIndex = null,
     IReadOnlyList<string>? Reductions = null,
-    IReadOnlyDictionary<string, double>? CounterexampleTunables = null);
+    IReadOnlyDictionary<string, double>? CounterexampleTunables = null)
+{
+    public ViolationExplanation? MonitorViolation { get; init; }
+}
 // LoopStartIndex: for a `TemporalLiveness` lasso, the index into CounterexampleTrace of the first step of the loop; the
 // trace's last step returns to the state reached just before that step. Null for terminal (deadlock) witnesses.
 // Reductions: state-space reductions applied in this run (each still exhaustive for the reported verdict).
@@ -74,6 +78,8 @@ public static partial class OrgModelChecker
     /// <param name="maxStatesCap">Hard cap on the budget, applied after `MaxStates` (e.g. an editor that must stay responsive).</param>
     public static VerificationReport Verify(OrgSpec spec, VerifyDecl verify, int maxStates = 200_000, bool failOnVacuity = false, int? maxStatesCap = null)
     {
+        if (verify.HasMonitors && TemporalBindings.Validate(spec, verify).FirstOrDefault() is { } error)
+            return new(verify.Name, false, 0, 0, 0, $"{error.Code}: {error.Message}", "InvalidProperty", null);
         var previous = s_cov;
         var cov = new CoverageTracker(spec, verify);
         s_cov = cov;
@@ -93,16 +99,18 @@ public static partial class OrgModelChecker
         warnings.AddRange(cov.Limits.Select(l => $"Bound: {l}"));
         warnings.AddRange(rep.Warnings ?? []);
         // Coverage only means something when the whole bounded state space was explored.
-        bool exhaustive = rep.Passed || rep.FailureKind == "TemporalLiveness";
+        bool exhaustive = rep.Passed || (rep.FailureKind == "TemporalLiveness"
+            && (rep.MonitorViolation is null || rep.LoopStartIndex is not null));
         if (exhaustive)
             warnings.AddRange(coverage.Findings);
         else
-            coverage = coverage with { Findings = [], VacuousInvariants = [], VacuousTemporals = [] };
+            coverage = coverage with { Findings = [], VacuousInvariants = [], VacuousTemporals = [], TriggerCounts = new Dictionary<string, int>() };
         rep = rep with { Coverage = coverage, Warnings = warnings, DerivedDomains = domains.DerivedDomains };
 
         bool strictVacuity = failOnVacuity
             || (verify.Bounds.TryGetValue(FailOnVacuityBound, out var fv) && fv.Count > 0 && ExprEvaluator.ToBool(fv[0]));
         var vacuity = coverage.VacuousInvariants.FirstOrDefault() ?? coverage.VacuousTemporals.FirstOrDefault()?.Description;
+        vacuity ??= coverage.TriggerCounts.Where(kv => kv.Value == 0).Select(kv => $"{kv.Key} (vacuous: trigger never occurred)").FirstOrDefault();
         if (strictVacuity && rep.Passed && vacuity is not null)
         {
             rep = rep with

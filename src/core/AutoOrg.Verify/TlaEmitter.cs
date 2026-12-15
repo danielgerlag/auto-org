@@ -484,6 +484,7 @@ public static class TlaEmitter
     /// </param>
     public static string EmitTlaModule(OrgSpec spec, VerifyDecl verify, ITlaValueDomains? domains = null, bool snowcatTyped = false)
     {
+        RequireSupportedTemporals(verify);
         domains ??= new DerivedDomains(ValueDomains.For(spec, verify));
         var headerSb = new StringBuilder();
         var sb = new StringBuilder();
@@ -1502,8 +1503,15 @@ public static class TlaEmitter
         return headerSb.ToString();
     }
 
+    private static void RequireSupportedTemporals(VerifyDecl verify)
+    {
+        if (verify.HasMonitors)
+            throw new TlaEmitException($"Verify block '{verify.Name}' uses recurring response or message precedence, unsupported by the TLA+ backend. Use BFS.");
+    }
+
     public static string EmitTlcConfig(OrgSpec spec, VerifyDecl verify)
     {
+        RequireSupportedTemporals(verify);
         var sb = new StringBuilder();
         sb.AppendLine("SPECIFICATION Spec");
         sb.AppendLine("INVARIANT Inv_MailboxLimitExceeded");

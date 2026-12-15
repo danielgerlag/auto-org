@@ -17,7 +17,7 @@ public static class AorgCliRunner
 {
     private static readonly Dictionary<string, string> CommandUsage = new(StringComparer.OrdinalIgnoreCase)
     {
-        ["verify"] = "aorg verify <spec.aorg> [--emit-tla <dir>] [--emit-test <dir>] [--backend bfs|tlc|apalache|z3|induction] [--fail-on-vacuity] [--show-domains] [--trace-json <file>] [--mutate]\n  Run static/taint analysis, tunable interval proofs, assume-guarantee domain composition, and model checking.\n  --emit-test writes each safety/temporal counterexample as <Org>_<Verify>.replay.json plus an xUnit test that replays it against the runtime.\n  `--backend induction` adds unbounded SMT proofs (see `aorg prove`).\n  Counterexamples show each step's guards, state diff, and `.aorg` source line; `--trace-json` writes the structured trace; `--mutate` runs `aorg mutate`.",
+        ["verify"] = "aorg verify <spec.aorg> [--emit-tla <dir>] [--emit-test <dir>] [--backend bfs|tlc|apalache|z3|induction] [--fail-on-vacuity] [--show-domains] [--trace-json <file>] [--mutate]\n  Run static/taint analysis, tunable interval proofs, assume-guarantee domain composition, and model checking.\n  --emit-test writes invariant and one-shot eventually counterexamples as <Org>_<Verify>.replay.json plus an xUnit test that replays them against the runtime.\n  `--backend induction` adds unbounded SMT proofs (see `aorg prove`).\n  Counterexamples show each step's guards, state diff, and `.aorg` source line; `--trace-json` writes the structured trace; `--mutate` runs `aorg mutate`.",
         ["prove"] = ProveCommand.Usage,
         ["mutate"] = "aorg mutate <spec.aorg> [--verify <Name>] [--operators <op,op,...>] [--max-mutants N] [--max-states N] [--json] [--allow-survivors]\n  Spec mutation testing: mutate guards/statements (drop `require`, flip `<=`, off-by-one, ...) and check verification fails for each mutant.\n  Surviving mutants reveal invariants or bounds without teeth. Exits 1 when mutants survive (unless --allow-survivors).",
         ["build"] = "aorg build <spec.aorg> [-o <bundle.orgir.json>] [--backend bfs|tlc|apalache|z3|induction] [--sign-key <key.pem>] [--strict]\n  Verify spec and emit a proof-carrying Plane 1 OrgBundle with a proof certificate (`dev_bfs` or `strict_formal`), DSSE-signed with --sign-key or AORG_PROOF_SIGNING_KEY.",
@@ -401,7 +401,8 @@ public static class AorgCliRunner
                 }
                 if (!comp.Passed)
                 {
-                    stderr.WriteLine($"{et.Fail("FAIL:")} Compositional domain verification failed (unmatched assumptions: {string.Join(", ", comp.UnmatchedAssumptions)}).");
+                    var reason = comp.UnsupportedReason ?? $"unmatched assumptions: {string.Join(", ", comp.UnmatchedAssumptions)}";
+                    stderr.WriteLine($"{et.Fail("FAIL:")} Compositional domain verification failed ({reason}).");
                     return 1;
                 }
                 stdout.WriteLine($"{t.Cyan("[COMP]")}   {t.Pass()} {t.Dim($"({comp.Domains.Count} domains, total_states={comp.TotalExploredStates}, {comp.ElapsedMs}ms)")}");
@@ -415,6 +416,8 @@ public static class AorgCliRunner
                     ? " keys=" + string.Join(",", ak.OrderBy(kv => kv.Key, StringComparer.Ordinal).Select(kv => $"{kv.Key}:{kv.Value}"))
                     : "";
                 stdout.WriteLine($"{t.Cyan("[COVER]")}  handlers={cov.HandlersCompleted}/{cov.HandlersTotal} branches={cov.BranchesTaken}/{cov.BranchesTotal} decision_rows={cov.DecisionRowsHit}/{cov.DecisionRowsTotal} vacuous_invariants={cov.VacuousInvariants.Count} vacuous_temporals={cov.VacuousTemporals.Count}{keysPart}");
+                foreach (var (name, count) in cov.TriggerCounts)
+                    stdout.WriteLine($"{t.Cyan("[TRIGGER]")} {name}: {count} distinct {(v.Responses?.Any(r => r.Name == name) == true ? "actor keys" : "matching tuples")}");
             }
             foreach (var r in rep.Reductions ?? [])
                 stdout.WriteLine($"{t.Cyan("[REDUCE]")} {r}");
@@ -446,9 +449,12 @@ public static class AorgCliRunner
                 catch (TlaEmitException ex)
                 {
                     stdout.WriteLine($"{t.Cyan("[TLA+]")}   {t.Warn("not emitted")}: {ex.Message}");
+                    if (v.HasMonitors && rep.Passed) return 1;
                 }
             }
-            if (emitTestDir is not null && rep.FailureKind is "SafetyInvariant" or "TemporalLiveness" && rep.CounterexampleTrace is { Count: > 0 })
+            if (emitTestDir is not null && rep.MonitorViolation is not null)
+                stderr.WriteLine("Runtime replay does not support recurring response or precedence; use --trace-json for the BFS witness.");
+            else if (emitTestDir is not null && rep.FailureKind is "SafetyInvariant" or "TemporalLiveness" && rep.CounterexampleTrace is { Count: > 0 })
             {
                 var emitted = CounterexampleTestEmitter.Write(emitTestDir, spec, specPath, rep);
                 stdout.WriteLine($"{t.Cyan("[TEST]")}   Emitted {emitted.ScenarioPath} + {emitted.TestPath}");
@@ -1135,7 +1141,7 @@ public static class AorgCliRunner
 
         var broker = new InteractiveApprovalBroker(moduleApproval ?? new AutoApproveHandler(), interactiveByDefault: true);
         await using var engine = new OrgFabricEngine(bundle, vizPolicy, foundryConfig, toolAdapters, broker, externs);
-        var tla = spec.Verifications.Count > 0 ? TlaEmitter.EmitTlaModule(spec, spec.Verifications[0]) : "";
+        var tla = spec.Verifications.FirstOrDefault() is { HasMonitors: false } first ? TlaEmitter.EmitTlaModule(spec, first) : "";
         var scenarios = module is not null ? modulePresets : WorldScenarioDeriver.DeriveFromSpec(spec);
 
         Func<string, Dictionary<string, object?>, CancellationToken, Task<Dictionary<string, object?>>>? prepare =

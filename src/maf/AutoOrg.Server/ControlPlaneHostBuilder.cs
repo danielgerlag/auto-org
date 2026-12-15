@@ -1274,6 +1274,7 @@ public static class ControlPlaneHostBuilder
             totalStates += rep.ExploredStates;
             totalTransitions += rep.TransitionsExplored;
             verifiedProps.AddRange(v.Invariants.Select(i => i.Name));
+            verifiedProps.AddRange(rep.Coverage!.TriggerCounts.Where(kv => kv.Value > 0).Select(kv => kv.Key));
         }
 
         var attest = new ProofAttestation("dev_bfs", true, Math.Max(1, totalStates), Math.Max(1, totalTransitions), verifiedProps, "aorg-server/2.1-api");

@@ -1547,6 +1547,8 @@ public sealed class AorgParser
                 var subTokens = Tokenize(subSource);
                 var subDir = Path.GetDirectoryName(resolved);
                 sub = new AorgParser(subTokens, subDir, _rootDirectory, _importStack, resolved).ParseOrg();
+                if (sub.Verifications.Any(v => v.HasMonitors))
+                    throw new FormatException($"Domain '{name}' cannot import recurring response or precedence claims. Verify the module directly with BFS.");
             }
             finally
             {
@@ -1798,28 +1800,51 @@ public sealed class AorgParser
         var extEmits = new List<ExternalEmitSpec>();
         var invariants = new List<NamedAssertion>();
         var temporals = new List<NamedAssertion>();
+        var responses = new List<ResponseAssertion>();
+        var precedences = new List<PrecedenceAssertion>();
 
         while (Peek().Text != "}")
         {
             var itemStart = Peek();
-            int invBefore = invariants.Count, tempBefore = temporals.Count, extBefore = extEmits.Count;
-            ParseVerifyItem(bounds, extEmits, invariants, temporals);
-            if (invariants.Count > invBefore) Mark(invariants[^1], itemStart);
-            if (temporals.Count > tempBefore) Mark(temporals[^1], itemStart);
-            if (extEmits.Count > extBefore) Mark(extEmits[^1], itemStart);
-        }
-        Expect("}");
-        return Mark(new VerifyDecl(name, bounds, extEmits, invariants, temporals), verifyStart);
-    }
-
-    private void ParseVerifyItem(
-        Dictionary<string, IReadOnlyList<object>> bounds,
-        List<ExternalEmitSpec> extEmits,
-        List<NamedAssertion> invariants,
-        List<NamedAssertion> temporals)
-    {
-        {
-            if (Match("bounds"))
+            if (Match("temporal"))
+            {
+                var property = ExpectIdent();
+                Expect(":");
+                if (Match("eventually"))
+                {
+                    var (variable, actor) = Peek().Text == "forall" ? ParseActorQuantifier() : ("__global__", "__global__");
+                    temporals.Add(Mark(new NamedAssertion(property, variable, actor, ParseExpr()), itemStart));
+                }
+                else if (Peek().Text == "forall")
+                {
+                    var (variable, actor) = ParseActorQuantifier();
+                    Expect("whenever");
+                    var trigger = ParseExpr();
+                    Expect("eventually");
+                    var response = ParseExpr();
+                    int? within = null;
+                    if (Match("within"))
+                    {
+                        var n = Next();
+                        if (n.Kind != "NUMBER" || !int.TryParse(n.Text, NumberStyles.None, CultureInfo.InvariantCulture, out int steps))
+                            throw new FormatException($"Line {n.Line}: Expected a non-negative integer step bound.");
+                        Expect("steps");
+                        within = steps;
+                    }
+                    responses.Add(Mark(new ResponseAssertion(property, variable, actor, trigger, response, within), itemStart));
+                }
+                else
+                {
+                    var message = ExpectIdent();
+                    Expect("must_be_preceded_by");
+                    var prerequisite = ExpectIdent();
+                    Expect("matching");
+                    var fields = new List<string> { ExpectIdent() };
+                    while (Match(",")) fields.Add(ExpectIdent());
+                    precedences.Add(Mark(new PrecedenceAssertion(property, message, prerequisite, fields), itemStart));
+                }
+            }
+            else if (Match("bounds"))
             {
                 Expect("{");
                 while (Peek().Text != "}")
@@ -1853,45 +1878,34 @@ public sealed class AorgParser
                 var msgType = ExpectIdent();
                 Expect("->");
                 var target = ExpectIdent();
-                extEmits.Add(new ExternalEmitSpec(extName, msgType, target));
+                extEmits.Add(Mark(new ExternalEmitSpec(extName, msgType, target), itemStart));
             }
             else if (Match("invariant"))
             {
                 var iname = ExpectIdent();
                 Expect(":");
                 Expect("always");
-                if (Match("forall"))
-                {
-                    var qvar = ExpectIdent();
-                    Expect("in");
-                    var col = ExpectIdent();
-                    Expect(":");
-                    invariants.Add(new NamedAssertion(iname, qvar, col, ParseExpr()));
-                }
-                else
-                {
-                    invariants.Add(new NamedAssertion(iname, "__global__", "__global__", ParseExpr()));
-                }
+                var (variable, actor) = Peek().Text == "forall" ? ParseActorQuantifier() : ("__global__", "__global__");
+                invariants.Add(Mark(new NamedAssertion(iname, variable, actor, ParseExpr()), itemStart));
             }
-            else if (Match("temporal"))
-            {
-                var tname = ExpectIdent();
-                Expect(":");
-                Expect("eventually");
-                if (Match("forall"))
-                {
-                    var qvar = ExpectIdent();
-                    Expect("in");
-                    var col = ExpectIdent();
-                    Expect(":");
-                    temporals.Add(new NamedAssertion(tname, qvar, col, ParseExpr()));
-                }
-                else
-                {
-                    temporals.Add(new NamedAssertion(tname, "__global__", "__global__", ParseExpr()));
-                }
-            }
+            else throw new FormatException($"Line {Peek().Line}: Unexpected verify item '{Peek().Text}'.");
         }
+        Expect("}");
+        return Mark(new VerifyDecl(name, bounds, extEmits, invariants, temporals)
+        {
+            Responses = responses.Count == 0 ? null : responses,
+            Precedences = precedences.Count == 0 ? null : precedences
+        }, verifyStart);
+    }
+
+    private (string Variable, string Actor) ParseActorQuantifier()
+    {
+        Expect("forall");
+        var variable = ExpectIdent();
+        Expect("in");
+        var actor = ExpectIdent();
+        Expect(":");
+        return (variable, actor);
     }
 
     // --- Precedence-Climbing Expression Parser ---

@@ -11,7 +11,7 @@ This page documents the formal verification, closed-loop optimization, cost gove
 
 ## Verification (`verify`)
 
-Declares a bounded model-checking scenario explored exhaustively by `OrgModelChecker` (and compiled to TLA+ by `TlaEmitter` for TLC). See [Formal verification](/verification) for how it is checked.
+Declares a bounded model-checking scenario explored exhaustively by `OrgModelChecker`. `TlaEmitter` can also compile scenarios without recurring response or precedence to TLA+ for TLC. See [Formal verification](/verification) for how it is checked.
 
 ```aorg
 verify EnterpriseSafety {
@@ -36,6 +36,31 @@ verify EnterpriseSafety {
 - **`invariant <Name>: always forall <var> in <Actor>: <expr>`**: Safety invariant checked across every reachable state for every instance of `<Actor>`. Inside `<expr>`, `<var>.escalated` checks whether that instance's key has been escalated.
 - **`invariant <Name>: always <expr>`**: Global safety invariant without an actor quantifier, typically over `correlation_cost` or `correlation_tokens`.
 - **`temporal <Name>: eventually forall <var> in <Actor>: <expr>`**: On every fair execution, there must be some state where the expression holds for all instances at once. The initial state counts. `eventually <expr>` checks a global goal without an actor quantifier.
+- **`temporal <Name>: forall <var> in <Actor>: whenever <P> eventually <Q> [within <N> steps]`**: Every state satisfying `P` requires `Q` for that instance, now or later. No simultaneous win across keys is required.
+- **`temporal <Name>: <Message> must_be_preceded_by <Earlier> matching <field>, ...`**: Every emission of `Message` requires one strictly earlier emission of `Earlier` with the same values for all listed fields.
+
+#### Recurring progress and ordering
+
+```aorg
+temporal EveryOrderSettles:
+  forall o in OrderActor:
+    whenever o.initialized eventually o.settled || o.escalated
+
+temporal BoundedDispatch:
+  forall o in OrderActor:
+    whenever o.paid eventually o.dispatched within 20 steps
+
+temporal ApprovalBeforePayment:
+  PaymentIssued must_be_preceded_by ApprovalGranted matching order_id, amount
+```
+
+`whenever` checks the initial state and every subsequent state, not only a change from false to true. A trigger stays pending even if `P` becomes false. Another trigger cannot extend its deadline. A single `Q` satisfies all outstanding triggers for that key; if `Q` later becomes false while `P` is true, the obligation opens again. `within N steps` counts **all** model transitions, including other keys and world inputs, not wall-clock time or actor turns alone. The deadline is inclusive; `0` requires `Q` immediately. Stopping with an outstanding trigger fails even with time left.
+
+Use Boolean predicates over the quantified actor's scalar state fields, including the usual `escalated` view. Supported operations are `!`, `&&`, `||`, `implies`, compatible equality/inequality, and numeric comparisons. Use declared enum values or literals; functions, arithmetic, collections and nested fields are unsupported. Invalid references are errors (`AORG031`), even in unreachable conditions.
+
+Precedence observes `world_emit`, agent emits, role approval grants, and committed actor outbox messages (including `External`), **not** receipt, physical delivery or tool execution. A blocked turn emits nothing. All emissions in one transition are simultaneous, regardless of source order. An earlier emission can justify multiple later ones. `matching` requires at least one shared field, including every common `Id` field. Names and types must agree; matching is exact on scalar values (`Id`, `Str`, `Hash`, `Bool`, `Int`, `Float`, enums). Supply any other correlation fields explicitly. Values from separate earlier messages cannot be combined.
+
+`[TRIGGER]` counts distinct actor keys or emitted tuples that exercised each claim over the complete exploration, including immediate responses. Zero means **vacuous**, not proved; `--fail-on-vacuity` rejects it. A positive count does not say every key triggered. These forms require whole-model BFS; TLC, Apalache and domain decomposition reject them. Induction does not prove them.
 
 #### Fairness
 

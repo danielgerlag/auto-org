@@ -186,7 +186,7 @@ public static class SymbolicBackends
                 "z3",
                 Passed: false,
                 Available: true,
-                Summary: $"Failed: {(comp.UnmatchedAssumptions.FirstOrDefault() ?? comp.Domains.FirstOrDefault(d => !d.Passed)?.ViolatedProperty ?? "invariant violation")}",
+                Summary: $"Failed: {(comp.UnsupportedReason ?? comp.UnmatchedAssumptions.FirstOrDefault() ?? comp.Domains.FirstOrDefault(d => !d.Passed)?.ViolatedProperty ?? "invariant violation")}",
                 ElapsedMs: sw.ElapsedMilliseconds,
                 UsedExternalSolver: false);
         }

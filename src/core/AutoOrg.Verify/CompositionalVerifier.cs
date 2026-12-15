@@ -17,7 +17,10 @@ public sealed record CompositionalVerificationReport(
     IReadOnlyList<DomainProofResult> Domains,
     IReadOnlyList<string> UnmatchedAssumptions,
     int TotalExploredStates,
-    long ElapsedMs);
+    long ElapsedMs)
+{
+    public string? UnsupportedReason { get; init; }
+}
 
 /// <summary>
 /// Assume-Guarantee Compositional Verifier for multi-domain `.aorg` organizations:
@@ -42,6 +45,12 @@ public static class CompositionalVerifier
                 single.ExploredStates,
                 sw.ElapsedMilliseconds);
         }
+
+        if (verify.HasMonitors)
+            return new(spec.Name, false, [], [], 0, sw.ElapsedMilliseconds)
+            {
+                UnsupportedReason = "Recurring response and message precedence require whole-model BFS; domain composition is unsupported."
+            };
 
         // 1. Check Assume-Guarantee contract discharge AND detect circular assume-guarantee dependencies!
         var unmatched = new List<string>();

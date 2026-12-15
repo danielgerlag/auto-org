@@ -65,7 +65,8 @@ public static class ProofCertifier
                 var comp = CompositionalVerifier.Verify(spec, v);
                 if (!comp.Passed)
                 {
-                    failures.Add($"[COMP FAIL] {v.Name}: unmatched assumptions [{string.Join(", ", comp.UnmatchedAssumptions)}]");
+                    var reason = comp.UnsupportedReason ?? $"unmatched assumptions [{string.Join(", ", comp.UnmatchedAssumptions)}]";
+                    failures.Add($"[COMP FAIL] {v.Name}: {reason}");
                     return new(null, failures);
                 }
                 compStates += comp.TotalExploredStates;
@@ -92,7 +93,11 @@ public static class ProofCertifier
                 DerivedDomains: rep.DerivedDomains is { } dd ? new SortedDictionary<string, string>(dd.ToDictionary(), StringComparer.Ordinal) : null,
                 Reductions: rep.Reductions ?? [],
                 LimitsHit: (rep.Warnings ?? []).Where(w => w.StartsWith("Bound: ", StringComparison.Ordinal)).Select(w => w["Bound: ".Length..]).ToList(),
-                ActorKeyCounts: rep.Coverage?.ActorKeyCounts is { Count: > 0 } ak ? new SortedDictionary<string, int>(ak.ToDictionary(), StringComparer.Ordinal) : null));
+                ActorKeyCounts: rep.Coverage?.ActorKeyCounts is { Count: > 0 } ak ? new SortedDictionary<string, int>(ak.ToDictionary(), StringComparer.Ordinal) : null)
+            {
+                Responses = v.Responses?.Select(r => r.Name).ToList(),
+                Precedences = v.Precedences?.Select(p => p.Name).ToList()
+            });
 
             foreach (var property in BoundedResults(v, rep))
             {
@@ -246,6 +251,18 @@ public static class ProofCertifier
             {
                 HoldsInitially = holdsInitially
             };
+        }
+        foreach (var (name, kind) in (v.Responses ?? []).Select(r => (r.Name, "response"))
+                     .Concat((v.Precedences ?? []).Select(p => (p.Name, "precedence"))))
+        {
+            int? triggers = coverage.TriggerCounts.TryGetValue(name, out var count) ? count : null;
+            var result = triggers switch
+            {
+                > 0 => ProofPropertyResults.Proved,
+                0 => ProofPropertyResults.Vacuous,
+                _ => ProofPropertyResults.Skipped
+            };
+            yield return new(v.Name, name, kind, result, "bfs") { TriggerCount = triggers };
         }
     }
 

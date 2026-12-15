@@ -399,6 +399,9 @@ public static class StaticAnalyzer
             }
         }
 
+        foreach (var verify in spec.Verifications)
+            diags.AddRange(TemporalBindings.Validate(spec, verify));
+
         return diags;
     }
 

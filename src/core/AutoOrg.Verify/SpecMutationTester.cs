@@ -331,6 +331,8 @@ public static class MutationTester
                 if (spec.Domains.Count > 0)
                 {
                     var comp = CompositionalVerifier.Verify(spec, v);
+                    if (comp.UnsupportedReason is { } unsupported)
+                        return ("inconclusive", $"{v.Name}:compositional", unsupported);
                     if (!comp.Passed)
                         return ("killed", $"{v.Name}:compositional", string.Join(", ", comp.UnmatchedAssumptions));
                 }
