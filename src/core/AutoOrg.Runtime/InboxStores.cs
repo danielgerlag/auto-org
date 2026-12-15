@@ -32,7 +32,10 @@ public abstract class LocalInboxStore : IInboxStore
     private readonly Dictionary<(string Scope, string LaneKey), Lane> _lanes = [];
     // Lane sequence numbers still used by stored entries (open or retained terminal), so a recreated lane never reuses one.
     private readonly Dictionary<(string Scope, string LaneKey), SortedDictionary<long, string>> _seqs = [];
+    private readonly Dictionary<(string Scope, string LaneKey), long> _maxSeqs = [];
+    private readonly Dictionary<string, long> _openCounts = new(StringComparer.Ordinal);
     private readonly Dictionary<(string Scope, string EnvelopeId), InboxOutput> _outputs = [];
+    private readonly Dictionary<(string Scope, string CorrelationId), List<InboxOutput>> _outputsByCorr = [];
     private readonly Dictionary<string, byte[]> _secrets = new(StringComparer.Ordinal);
     private readonly List<Action<string>> _listeners = [];
     protected readonly TimeProvider Time;
@@ -65,6 +68,8 @@ public abstract class LocalInboxStore : IInboxStore
             foreach (var e in all)
             {
                 _entries[(e.Scope, e.EnvelopeId)] = e;
+                if (InboxStatus.IsOpen(e.Status))
+                    _openCounts[e.Scope] = _openCounts.GetValueOrDefault(e.Scope) + 1;
                 _receipts[(e.Scope, e.ReceiptIdSha256)] = e.EnvelopeId;
                 AddSeq(e);
             }
@@ -82,25 +87,55 @@ public abstract class LocalInboxStore : IInboxStore
                     lane.Head++;
                 DropIfEmpty(lane);
             }
-            foreach (var (scope, output) in outputs) _outputs[(scope, output.EnvelopeId)] = output;
+            foreach (var (scope, output) in outputs)
+            {
+                _outputs[(scope, output.EnvelopeId)] = output;
+                IndexOutput(scope, output);
+            }
             foreach (var (scope, secret) in secrets) _secrets[scope] = secret;
         }
     }
 
+    private void IndexOutput(string scope, InboxOutput output)
+    {
+        var key = (scope, output.CorrelationId);
+        if (!_outputsByCorr.TryGetValue(key, out var list)) _outputsByCorr[key] = list = [];
+        list.Add(output);
+    }
+
+    private void UnindexOutput(string scope, InboxOutput output)
+    {
+        var key = (scope, output.CorrelationId);
+        if (!_outputsByCorr.TryGetValue(key, out var list)) return;
+        list.RemoveAll(o => o.EnvelopeId == output.EnvelopeId);
+        if (list.Count == 0) _outputsByCorr.Remove(key);
+    }
+
     private void AddSeq(InboxEntry e)
     {
-        if (!_seqs.TryGetValue((e.Scope, e.LaneKey), out var seqs)) _seqs[(e.Scope, e.LaneKey)] = seqs = [];
+        var k = (e.Scope, e.LaneKey);
+        if (!_seqs.TryGetValue(k, out var seqs)) _seqs[k] = seqs = [];
         seqs[e.LaneSeq] = e.EnvelopeId;
+        if (!_maxSeqs.TryGetValue(k, out var cur) || e.LaneSeq > cur) _maxSeqs[k] = e.LaneSeq;
     }
 
     private void RemoveSeq(InboxEntry e)
     {
-        if (!_seqs.TryGetValue((e.Scope, e.LaneKey), out var seqs) || !seqs.TryGetValue(e.LaneSeq, out var id) || id != e.EnvelopeId) return;
+        var k = (e.Scope, e.LaneKey);
+        if (!_seqs.TryGetValue(k, out var seqs) || !seqs.TryGetValue(e.LaneSeq, out var id) || id != e.EnvelopeId) return;
         seqs.Remove(e.LaneSeq);
-        if (seqs.Count == 0) _seqs.Remove((e.Scope, e.LaneKey));
+        if (seqs.Count == 0)
+        {
+            _seqs.Remove(k);
+            _maxSeqs.Remove(k);
+        }
+        else if (_maxSeqs.TryGetValue(k, out var cur) && cur == e.LaneSeq)
+        {
+            _maxSeqs[k] = seqs.Keys.Max();
+        }
     }
 
-    private long MaxSeq(string scope, string key) => _seqs.TryGetValue((scope, key), out var seqs) && seqs.Count > 0 ? seqs.Keys.Max() : 0;
+    private long MaxSeq(string scope, string key) => _maxSeqs.GetValueOrDefault((scope, key));
 
     /// <summary>The lane record, recreated after every sequence number a retained entry still uses when it was deleted.</summary>
     private Lane LaneFor(string scope, string key)
@@ -121,7 +156,11 @@ public abstract class LocalInboxStore : IInboxStore
     private void Put(InboxEntry e)
     {
         PersistEntry(e);
+        var wasOpen = _entries.TryGetValue((e.Scope, e.EnvelopeId), out var prev) && InboxStatus.IsOpen(prev.Status);
+        var isOpen = InboxStatus.IsOpen(e.Status);
         _entries[(e.Scope, e.EnvelopeId)] = e;
+        if (wasOpen != isOpen)
+            _openCounts[e.Scope] = Math.Max(0, _openCounts.GetValueOrDefault(e.Scope) + (isOpen ? 1 : -1));
     }
 
     private void SaveLane(Lane lane) => PersistLane(lane.Scope, lane.Key, lane.Head, lane.Tail, lane.Epoch, lane.Blocked);
@@ -155,7 +194,7 @@ public abstract class LocalInboxStore : IInboxStore
         if (!DropIfEmpty(lane)) SaveLane(lane);
     }
 
-    private long OpenInScope(string scope) => _entries.Values.Count(e => e.Scope == scope && InboxStatus.IsOpen(e.Status));
+    private long OpenInScope(string scope) => _openCounts.GetValueOrDefault(scope);
 
     public Task<InboxAdmitResult> TryAdmitAsync(InboxEntry entry, InboxLimits limits, CancellationToken ct = default)
     {
@@ -469,7 +508,8 @@ public abstract class LocalInboxStore : IInboxStore
 
     private void RemoveLocked(InboxEntry e)
     {
-        _entries.Remove((e.Scope, e.EnvelopeId));
+        if (_entries.Remove((e.Scope, e.EnvelopeId), out var removed) && InboxStatus.IsOpen(removed.Status))
+            _openCounts[e.Scope] = Math.Max(0, _openCounts.GetValueOrDefault(e.Scope) - 1);
         _receipts.Remove((e.Scope, e.ReceiptIdSha256));
         RemoveSeq(e);
         DeleteEntryFile(e.Scope, e.EnvelopeId);
@@ -482,6 +522,7 @@ public abstract class LocalInboxStore : IInboxStore
             if (_outputs.ContainsKey((scope, output.EnvelopeId))) return Task.CompletedTask;
             PersistOutput(scope, output);
             _outputs[(scope, output.EnvelopeId)] = output;
+            IndexOutput(scope, output);
         }
         return Task.CompletedTask;
     }
@@ -490,11 +531,20 @@ public abstract class LocalInboxStore : IInboxStore
     {
         var from = InboxEntryCodec.Truncate(since);
         lock (_gate)
-            return Task.FromResult<IReadOnlyList<InboxOutput>>(_outputs
-                .Where(kv => kv.Key.Scope == scope && kv.Value.CorrelationId == correlationId && kv.Value.EmittedAtUtc >= from)
-                .Select(kv => kv.Value)
-                .OrderBy(o => o.EmittedAtUtc).ThenBy(o => o.EnvelopeId, StringComparer.Ordinal)
-                .ToList());
+        {
+            if (!_outputsByCorr.TryGetValue((scope, correlationId), out var list) || list.Count == 0)
+                return Task.FromResult<IReadOnlyList<InboxOutput>>([]);
+            var matched = new List<InboxOutput>(list.Count);
+            for (int i = 0; i < list.Count; i++)
+                if (list[i].EmittedAtUtc >= from) matched.Add(list[i]);
+            if (matched.Count > 1)
+                matched.Sort((a, b) =>
+                {
+                    var c = a.EmittedAtUtc.CompareTo(b.EmittedAtUtc);
+                    return c != 0 ? c : StringComparer.Ordinal.Compare(a.EnvelopeId, b.EnvelopeId);
+                });
+            return Task.FromResult<IReadOnlyList<InboxOutput>>(matched);
+        }
     }
 
     public Task<int> SweepHandedOffAsync(string scope, TimeSpan olderThan, TimeSpan retention, CancellationToken ct = default)
@@ -521,9 +571,10 @@ public abstract class LocalInboxStore : IInboxStore
                 .Take(max).ToList();
             foreach (var e in expired) RemoveLocked(e);
             var oldOutputs = _outputs.Where(kv => kv.Value.EmittedAtUtc <= now - outputRetention).Take(Math.Max(0, max - expired.Count)).ToList();
-            foreach (var (key, _) in oldOutputs)
+            foreach (var (key, val) in oldOutputs)
             {
                 _outputs.Remove(key);
+                UnindexOutput(key.Scope, val);
                 DeleteOutputFile(key.Scope, key.EnvelopeId);
             }
             return Task.FromResult(expired.Count + oldOutputs.Count);
@@ -538,17 +589,23 @@ public abstract class LocalInboxStore : IInboxStore
             var entries = _entries.Values.Where(e => e.Scope == scope).ToList();
             open = entries.Count(e => InboxStatus.IsOpen(e.Status));
             foreach (var e in entries) RemoveLocked(e);
+            _openCounts.Remove(scope);
             foreach (var lane in _lanes.Values.Where(l => l.Scope == scope).ToList())
             {
                 _lanes.Remove((lane.Scope, lane.Key));
                 DeleteLaneFile(lane.Scope, lane.Key);
             }
-            foreach (var key in _seqs.Keys.Where(k => k.Scope == scope).ToList()) _seqs.Remove(key);
+            foreach (var key in _seqs.Keys.Where(k => k.Scope == scope).ToList())
+            {
+                _seqs.Remove(key);
+                _maxSeqs.Remove(key);
+            }
             foreach (var key in _outputs.Keys.Where(k => k.Scope == scope).ToList())
             {
                 _outputs.Remove(key);
                 DeleteOutputFile(key.Scope, key.EnvelopeId);
             }
+            foreach (var key in _outputsByCorr.Keys.Where(k => k.Scope == scope).ToList()) _outputsByCorr.Remove(key);
             if (_secrets.Remove(scope)) DeleteSecretFile(scope);
         }
         Notify(scope);

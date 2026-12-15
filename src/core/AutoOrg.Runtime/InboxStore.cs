@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Collections.Concurrent;
 using System.Globalization;
 using System.Security.Cryptography;
@@ -293,10 +294,130 @@ public static class InboxEntryCodec
     /// Python <c>_write_json(relaxed=True)</c>), so stored entries stay close to the size of the admitted body. Nothing hashes this text.
     /// </summary>
     private static readonly JsonSerializerOptions Relaxed = new() { Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
+    private static readonly JsonWriterOptions RelaxedWriter = new() { Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
 
-    public static string Serialize(InboxEntry e) => ToJson(e).ToJsonString(Relaxed);
+    public static string Serialize(InboxEntry e)
+    {
+        var buffer = new ArrayBufferWriter<byte>(512);
+        using (var w = new Utf8JsonWriter(buffer, RelaxedWriter))
+        {
+            w.WriteStartObject();
+            w.WriteString("schema", Schema);
+            w.WriteString("scope", e.Scope);
+            w.WritePropertyName("envelope");
+            WriteEnvelope(w, e.Envelope);
+            w.WriteStartObject("lane");
+            w.WriteString("key", e.LaneKey);
+            w.WriteNumber("seq", e.LaneSeq);
+            w.WriteEndObject();
+            w.WriteStartObject("admission");
+            w.WriteString("admittedAtUtc", FormatTimestamp(e.Admission.AdmittedAtUtc));
+            w.WriteString("ingressPod", e.Admission.IngressPod);
+            w.WriteString("bodySha256", e.Admission.BodySha256);
+            w.WriteString("lawSha256", e.Admission.LawSha256);
+            w.WriteString("contractSha256", e.Admission.ContractSha256);
+            w.WriteNumber("generation", e.Admission.Generation);
+            WriteNullableString(w, "traceparent", e.Admission.Traceparent);
+            w.WriteString("authenticated", e.Admission.Authenticated);
+            w.WriteString("responseMode", e.Admission.ResponseMode);
+            w.WriteEndObject();
+            w.WriteString("receiptIdSha256", e.ReceiptIdSha256);
+            w.WriteString("status", e.Status);
+            w.WriteNumber("attempts", e.Attempts);
+            WriteNullableString(w, "nextAttemptAtUtc", Ts(e.NextAttemptAtUtc));
+            WriteNullableString(w, "outcome", e.Outcome);
+            WriteNullableString(w, "lastError", e.LastError);
+            WriteNullableString(w, "executedPod", e.ExecutedPod);
+            w.WriteBoolean("outputsComplete", e.OutputsComplete);
+            WriteNullableString(w, "handedOffAtUtc", Ts(e.HandedOffAtUtc));
+            WriteNullableString(w, "completedAtUtc", Ts(e.CompletedAtUtc));
+            WriteNullableString(w, "expiresAtUtc", Ts(e.ExpiresAtUtc));
+            w.WriteEndObject();
+        }
+        return Encoding.UTF8.GetString(buffer.WrittenSpan);
+    }
 
-    public static string SerializePayload(IReadOnlyDictionary<string, object?> payload) => PayloadToJson(payload).ToJsonString(Relaxed);
+    public static string SerializePayload(IReadOnlyDictionary<string, object?> payload)
+    {
+        var buffer = new ArrayBufferWriter<byte>(128);
+        using (var w = new Utf8JsonWriter(buffer, RelaxedWriter))
+            WritePayload(w, payload);
+        return Encoding.UTF8.GetString(buffer.WrittenSpan);
+    }
+
+    private static void WriteEnvelope(Utf8JsonWriter w, OrgEnvelope e)
+    {
+        w.WriteStartObject();
+        w.WriteString("envelopeId", e.EnvelopeId);
+        w.WriteString("correlationId", e.CorrelationId);
+        w.WriteString("sender", e.Sender);
+        w.WriteString("target", e.Target);
+        w.WriteString("msgType", e.MsgType);
+        w.WritePropertyName("payload");
+        WritePayload(w, e.Payload);
+        if (e.RootEnvelopeId is not null) w.WriteString("rootEnvelopeId", e.RootEnvelopeId);
+        w.WriteEndObject();
+    }
+
+    private static void WritePayload(Utf8JsonWriter w, IReadOnlyDictionary<string, object?> payload)
+    {
+        w.WriteStartObject();
+        foreach (var (k, v) in payload)
+        {
+            w.WritePropertyName(k);
+            WriteValue(w, v);
+        }
+        w.WriteEndObject();
+    }
+
+    private static void WriteValue(Utf8JsonWriter w, object? v)
+    {
+        switch (v)
+        {
+            case null: w.WriteNullValue(); break;
+            case string s: w.WriteStringValue(s); break;
+            case bool b: w.WriteBooleanValue(b); break;
+            case int i: w.WriteNumberValue(i); break;
+            case long l: w.WriteNumberValue(l); break;
+            case double d: WriteFloat(w, d); break;
+            case float f: WriteFloat(w, f); break;
+            case decimal m: WriteFloat(w, (double)m); break;
+            case JsonElement je: je.WriteTo(w); break;
+            case JsonNode n: n.WriteTo(w, Relaxed); break;
+            case IReadOnlyDictionary<string, object?> map: WritePayload(w, map); break;
+            case IDictionary<string, object?> dict:
+                w.WriteStartObject();
+                foreach (var kv in dict) { w.WritePropertyName(kv.Key); WriteValue(w, kv.Value); }
+                w.WriteEndObject();
+                break;
+            case System.Collections.IEnumerable seq:
+                w.WriteStartArray();
+                foreach (var item in seq) WriteValue(w, item);
+                w.WriteEndArray();
+                break;
+            default:
+                JsonSerializer.Serialize(w, v, v.GetType(), Relaxed);
+                break;
+        }
+    }
+
+    private static void WriteFloat(Utf8JsonWriter w, double d)
+    {
+        if (!double.IsFinite(d))
+        {
+            w.WriteStringValue(d.ToString("R", CultureInfo.InvariantCulture));
+            return;
+        }
+        var text = d.ToString("R", CultureInfo.InvariantCulture);
+        if (!text.Contains('.') && !text.Contains('E')) text += ".0";
+        w.WriteRawValue(text, skipInputValidation: true);
+    }
+
+    private static void WriteNullableString(Utf8JsonWriter w, string name, string? value)
+    {
+        if (value is null) w.WriteNull(name);
+        else w.WriteString(name, value);
+    }
 
     public static Dictionary<string, object?> ParsePayload(string json)
     {
@@ -454,16 +575,24 @@ public static class InboxEntryCodec
         _ => el.GetRawText()
     };
 
-    public static string SerializeOutput(InboxOutput o) => new JsonObject
+    public static string SerializeOutput(InboxOutput o)
     {
-        ["envelopeId"] = o.EnvelopeId,
-        ["correlationId"] = o.CorrelationId,
-        ["sender"] = o.Sender,
-        ["msgType"] = o.MsgType,
-        ["payload"] = PayloadToJson(o.Payload),
-        ["emittedAtUtc"] = FormatTimestamp(o.EmittedAtUtc),
-        ["rootEnvelopeId"] = o.RootEnvelopeId
-    }.ToJsonString(Relaxed);
+        var buffer = new ArrayBufferWriter<byte>(256);
+        using (var w = new Utf8JsonWriter(buffer, RelaxedWriter))
+        {
+            w.WriteStartObject();
+            w.WriteString("envelopeId", o.EnvelopeId);
+            w.WriteString("correlationId", o.CorrelationId);
+            w.WriteString("sender", o.Sender);
+            w.WriteString("msgType", o.MsgType);
+            w.WritePropertyName("payload");
+            WritePayload(w, o.Payload);
+            w.WriteString("emittedAtUtc", FormatTimestamp(o.EmittedAtUtc));
+            WriteNullableString(w, "rootEnvelopeId", o.RootEnvelopeId);
+            w.WriteEndObject();
+        }
+        return Encoding.UTF8.GetString(buffer.WrittenSpan);
+    }
 
     public static InboxOutput ParseOutput(string json)
     {

@@ -1,9 +1,11 @@
+using System.Buffers;
 using System.Buffers.Binary;
 using System.Collections.Concurrent;
 using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using AutoOrg.Core;
 
 namespace AutoOrg.Runtime;
@@ -48,6 +50,15 @@ public interface IActorStateStore
     string Capabilities => "single-writer turns; atomic state/batch mutation; at-least-once delivery";
     Task<IReadOnlyList<ActorPersistedEntry>> LoadAllAsync(IReadOnlyDictionary<string, ActorDecl> actors, CancellationToken ct = default);
     Task<ActorPersistedEntry?> LoadOneAsync(string actorName, string key, ActorDecl actor, CancellationToken ct = default);
+    /// <summary>
+    /// Reads a single live (non-dead) pending outbox batch without deserializing the actor's state or processed IDs.
+    /// Stores that can project a single batch override this to avoid full-entry deserialization on every delivery.
+    /// </summary>
+    async Task<ActorDeliveryBatch?> LoadPendingBatchAsync(string actorName, string key, ActorDecl actor, string batchId, CancellationToken ct = default)
+    {
+        var current = await LoadOneAsync(actorName, key, actor, ct).ConfigureAwait(false);
+        return current?.PendingBatches.FirstOrDefault(b => b.BatchId == batchId && !b.Dead);
+    }
     Task<IAsyncDisposable> AcquireDistributedLockAsync(string actorName, string key, CancellationToken ct = default)
         => Task.FromResult<IAsyncDisposable>(NoopAsyncDisposable.Instance);
     async Task<IReadOnlyList<ActorPersistedEntry>> LoadStalePendingOutboxesAsync(
@@ -235,100 +246,175 @@ public sealed class ConditionalBatchLeases(IBatchLeaseRecords records, TimeProvi
 
 public sealed class InMemoryActorStateStore : IActorStateStore
 {
+    private sealed class StoredRecord(ActorInstanceState state, List<ActorDeliveryBatch> pendingBatches)
+    {
+        public ActorInstanceState State { get; set; } = state;
+        public List<ActorDeliveryBatch> PendingBatches { get; } = pendingBatches;
+    }
+
     private readonly object _gate = new();
-    private readonly Dictionary<(string, string), string> _store = new();
+    private readonly Dictionary<(string, string), StoredRecord> _store = new();
     private readonly Dictionary<(string Actor, string Key, string BatchId), DateTimeOffset> _pendingBatches = new();
     private readonly BatchLeaseTable _leases = new();
     public string Capabilities => "volatile; single-writer turns; atomic state/batch mutation; at-least-once delivery";
+
     public Task<IReadOnlyList<ActorPersistedEntry>> LoadAllAsync(IReadOnlyDictionary<string, ActorDecl> actors, CancellationToken ct = default)
     {
-        string[] snapshot;
-        lock (_gate) snapshot = [.. _store.Values];
-        return Task.FromResult<IReadOnlyList<ActorPersistedEntry>>(snapshot.Select(s => ActorStateCodec.DeserializeEntry(s, actors))
-            .OfType<ActorPersistedEntry>().ToArray());
+        var result = new List<ActorPersistedEntry>();
+        lock (_gate)
+        {
+            foreach (var ((actorName, key), rec) in _store)
+            {
+                if (actors.TryGetValue(actorName, out var actor))
+                    result.Add(CloneEntry(actorName, key, rec, actor));
+            }
+        }
+        return Task.FromResult<IReadOnlyList<ActorPersistedEntry>>(result);
     }
+
     public Task<ActorPersistedEntry?> LoadOneAsync(string actorName, string key, ActorDecl actor, CancellationToken ct = default)
-    {
-        string? raw;
-        lock (_gate) _store.TryGetValue((actorName, key), out raw);
-        return Task.FromResult(raw is not null ? ActorStateCodec.DeserializeEntry(raw, actor) : null);
-    }
-    public Task CommitAsync(string actorName, string key, ActorInstanceState state, ActorDeliveryBatch? batch = null, CancellationToken ct = default)
     {
         lock (_gate)
         {
-            _store[(actorName, key)] = _store.TryGetValue((actorName, key), out var raw)
-                ? ActorStateCodec.Merge(raw, actorName, key, state, batch)
-                : ActorStateCodec.SerializeEntry(new(actorName, key, state, batch is null ? [] : [batch]));
-            if (batch is not null)
-                _pendingBatches[(actorName, key, batch.BatchId)] = batch.CreatedAtUtc;
+            return Task.FromResult(_store.TryGetValue((actorName, key), out var rec)
+                ? CloneEntry(actorName, key, rec, actor)
+                : null);
+        }
+    }
+
+    public Task<ActorDeliveryBatch?> LoadPendingBatchAsync(string actorName, string key, ActorDecl actor, string batchId, CancellationToken ct = default)
+    {
+        lock (_gate)
+        {
+            if (!_store.TryGetValue((actorName, key), out var rec)) return Task.FromResult<ActorDeliveryBatch?>(null);
+            for (int i = 0; i < rec.PendingBatches.Count; i++)
+            {
+                var b = rec.PendingBatches[i];
+                if (b.BatchId == batchId && !b.Dead)
+                    return Task.FromResult<ActorDeliveryBatch?>(ActorStateCodec.CloneBatch(b));
+            }
+            return Task.FromResult<ActorDeliveryBatch?>(null);
+        }
+    }
+
+    public Task CommitAsync(string actorName, string key, ActorInstanceState state, ActorDeliveryBatch? batch = null, CancellationToken ct = default)
+    {
+        var clonedState = ActorStateCodec.CloneState(state);
+        var clonedBatch = batch is null ? null : ActorStateCodec.CloneBatch(batch);
+        lock (_gate)
+        {
+            if (_store.TryGetValue((actorName, key), out var rec))
+            {
+                rec.State = clonedState;
+                if (clonedBatch is not null && !rec.PendingBatches.Any(b => b.BatchId == clonedBatch.BatchId))
+                    rec.PendingBatches.Add(clonedBatch);
+            }
+            else
+            {
+                var pending = clonedBatch is null ? new List<ActorDeliveryBatch>() : new List<ActorDeliveryBatch>(1) { clonedBatch };
+                _store[(actorName, key)] = new StoredRecord(clonedState, pending);
+            }
+            if (clonedBatch is not null)
+                _pendingBatches[(actorName, key, clonedBatch.BatchId)] = clonedBatch.CreatedAtUtc;
         }
         return Task.CompletedTask;
     }
+
     public Task AcknowledgeAsync(string actorName, string key, string batchId, CancellationToken ct = default)
     {
         lock (_gate)
         {
-            if (_store.TryGetValue((actorName, key), out var raw))
-                _store[(actorName, key)] = ActorStateCodec.RemoveBatch(raw, batchId);
+            if (_store.TryGetValue((actorName, key), out var rec))
+                rec.PendingBatches.RemoveAll(b => b.BatchId == batchId);
             _pendingBatches.Remove((actorName, key, batchId));
         }
         _leases.Release(actorName, key, batchId);
         return Task.CompletedTask;
     }
+
     public Task<ActorDeliveryBatch?> RecordBatchFailureAsync(
         string actorName, string key, string batchId, string error, int maxAttempts, bool permanent = false, CancellationToken ct = default)
     {
         ActorDeliveryBatch? updated = null;
+        var limit = Math.Max(1, maxAttempts);
+        var trimmed = error.Length > 1024 ? error[..1024] : error;
         lock (_gate)
         {
-            if (_store.TryGetValue((actorName, key), out var raw))
+            if (_store.TryGetValue((actorName, key), out var rec))
             {
-                var next = ActorStateCodec.RecordBatchFailure(raw, batchId, error, maxAttempts, permanent, out updated);
-                if (updated is not null) _store[(actorName, key)] = next;
+                for (int i = 0; i < rec.PendingBatches.Count; i++)
+                {
+                    var b = rec.PendingBatches[i];
+                    if (b.BatchId == batchId)
+                    {
+                        var attempts = b.Attempts + 1;
+                        var dead = permanent || b.Dead || attempts >= limit;
+                        updated = b with { Attempts = attempts, LastError = trimmed, Dead = dead };
+                        rec.PendingBatches[i] = updated;
+                        break;
+                    }
+                }
             }
         }
         if (updated?.Dead == true) _leases.Release(actorName, key, batchId);
-        return Task.FromResult(updated);
+        return Task.FromResult(updated is null ? null : ActorStateCodec.CloneBatch(updated));
     }
+
     public Task<bool> RequeueDeadBatchAsync(string actorName, string key, string batchId, CancellationToken ct = default)
     {
         bool requeued = false;
         lock (_gate)
         {
-            if (_store.TryGetValue((actorName, key), out var raw))
+            if (_store.TryGetValue((actorName, key), out var rec))
             {
-                var next = ActorStateCodec.RequeueDeadBatch(raw, batchId, out requeued);
-                if (requeued) _store[(actorName, key)] = next;
+                for (int i = 0; i < rec.PendingBatches.Count; i++)
+                {
+                    var b = rec.PendingBatches[i];
+                    if (b.BatchId == batchId && b.Dead)
+                    {
+                        rec.PendingBatches[i] = b with { Attempts = 0, LastError = null, Dead = false };
+                        requeued = true;
+                        break;
+                    }
+                }
             }
         }
         return Task.FromResult(requeued);
     }
+
     public Task<bool> DiscardDeadBatchAsync(string actorName, string key, string batchId, CancellationToken ct = default)
     {
         bool discarded = false;
         lock (_gate)
         {
-            if (_store.TryGetValue((actorName, key), out var raw))
+            if (_store.TryGetValue((actorName, key), out var rec))
             {
-                var next = ActorStateCodec.DiscardDeadBatch(raw, batchId, out discarded);
-                if (discarded)
+                for (int i = 0; i < rec.PendingBatches.Count; i++)
                 {
-                    _store[(actorName, key)] = next;
-                    _pendingBatches.Remove((actorName, key, batchId));
+                    var b = rec.PendingBatches[i];
+                    if (b.BatchId == batchId && b.Dead)
+                    {
+                        rec.PendingBatches.RemoveAt(i);
+                        _pendingBatches.Remove((actorName, key, batchId));
+                        discarded = true;
+                        break;
+                    }
                 }
             }
         }
         if (discarded) _leases.Release(actorName, key, batchId);
         return Task.FromResult(discarded);
     }
+
     public Task<bool> TryClaimBatchAsync(string actorName, string key, string batchId, string owner, TimeSpan lease, CancellationToken ct = default)
         => Task.FromResult(_leases.TryClaim(actorName, key, batchId, owner, lease, DateTimeOffset.UtcNow));
+
     public Task ReleaseBatchClaimAsync(string actorName, string key, string batchId, string owner, CancellationToken ct = default)
     {
         _leases.Release(actorName, key, batchId, owner);
         return Task.CompletedTask;
     }
+
     public Task<bool> TryCheckpointBatchAsync(string actorName, string key, string batchId, string owner, int deliveredThrough, CancellationToken ct = default)
     {
         if (deliveredThrough < 0) throw new ArgumentOutOfRangeException(nameof(deliveredThrough));
@@ -336,13 +422,31 @@ public sealed class InMemoryActorStateStore : IActorStateStore
         {
             lock (_gate)
             {
-                if (!_store.TryGetValue((actorName, key), out var raw)) return false;
-                var updated = ActorStateCodec.AdvanceBatchCursor(raw, batchId, deliveredThrough);
-                if (updated is null) return false;
-                _store[(actorName, key)] = updated;
-                return true;
+                if (!_store.TryGetValue((actorName, key), out var rec)) return false;
+                for (int i = 0; i < rec.PendingBatches.Count; i++)
+                {
+                    var b = rec.PendingBatches[i];
+                    if (b.BatchId == batchId)
+                    {
+                        if (deliveredThrough > b.DeliveredThrough)
+                            rec.PendingBatches[i] = b with { DeliveredThrough = deliveredThrough };
+                        return true;
+                    }
+                }
+                return false;
             }
         }));
+    }
+
+    private static ActorPersistedEntry CloneEntry(string actorName, string key, StoredRecord rec, ActorDecl actor)
+    {
+        var cloned = ActorStateCodec.CloneState(rec.State);
+        var typed = OrgValueTypes.CoerceFields(cloned.Fields, actor.StateFields);
+        foreach (var (name, value) in typed) cloned.Fields[name] = value;
+        var batches = rec.PendingBatches.Count == 0
+            ? Array.Empty<ActorDeliveryBatch>()
+            : rec.PendingBatches.Select(ActorStateCodec.CloneBatch).ToArray();
+        return new ActorPersistedEntry(actorName, key, cloned, batches);
     }
     public OutboxBacklogStats GetPendingOutboxStatsSnapshot(string? actorPrefix = null)
     {
@@ -542,24 +646,171 @@ public static class ActorStateCodec
     {
         var id = "batch_" + Digest("autoorg.batch.v1", orgName, actor.Name, key, input.EnvelopeId);
         var rootId = input.RootEnvelopeId;
-        var materialized = effects.Select((effect, index) =>
+        var materialized = new ActorDeliveryEffect[effects.Count];
+        for (int index = 0; index < effects.Count; index++)
         {
+            var effect = effects[index];
             var digest = Digest("autoorg.effect.v1", id, index.ToString(CultureInfo.InvariantCulture));
-            var envelope = effect switch
+            OrgEnvelope? envelope = null;
+            OutboxEffect clonedEffect = effect;
+            switch (effect)
             {
-                EmitMessageOutbox emit => new OrgEnvelope("emit_" + digest, input.CorrelationId, actor.Name, emit.Target, emit.MsgType, emit.Payload, rootId),
-                RequestApprovalOutbox approval => new OrgEnvelope("approval_" + digest, input.CorrelationId, approval.RoleName, actor.Name,
-                    "ApprovalGranted", new Dictionary<string, object?>(StringComparer.Ordinal)
-                    {
-                        [actor.KeyBy?.Name ?? "task_id"] = key, ["role"] = approval.RoleName, ["payload_hash"] = approval.BoundHash
-                    }, rootId),
-                _ => null
+                case EmitMessageOutbox emit:
+                    clonedEffect = new EmitMessageOutbox(emit.Target, emit.MsgType, CloneDict(emit.Payload));
+                    envelope = new OrgEnvelope("emit_" + digest, input.CorrelationId, actor.Name, emit.Target, emit.MsgType, CloneDict(emit.Payload), rootId);
+                    break;
+                case InvokeIrreversibleToolOutbox tool:
+                    clonedEffect = new InvokeIrreversibleToolOutbox(tool.IdempotencyKey, tool.ToolName, tool.OpName, CloneDict(tool.NamedArgs));
+                    break;
+                case RequestApprovalOutbox approval:
+                    envelope = new OrgEnvelope("approval_" + digest, input.CorrelationId, approval.RoleName, actor.Name,
+                        "ApprovalGranted", new Dictionary<string, object?>(StringComparer.Ordinal)
+                        {
+                            [actor.KeyBy?.Name ?? "task_id"] = key, ["role"] = approval.RoleName, ["payload_hash"] = approval.BoundHash
+                        }, rootId);
+                    break;
+            }
+            materialized[index] = new ActorDeliveryEffect("effect_" + digest, clonedEffect, envelope);
+        }
+        var clonedReplays = replays.Count == 0 ? [] : new OrgEnvelope[replays.Count];
+        for (int i = 0; i < replays.Count; i++)
+            clonedReplays[i] = CloneEnvelope(replays[i]);
+
+        return new ActorDeliveryBatch(
+            id,
+            input.EnvelopeId,
+            input.CorrelationId,
+            DateTimeOffset.UtcNow,
+            lawSha256,
+            memoryGroups.Count == 0 ? [] : memoryGroups.ToArray(),
+            CloneDict(state.SnapshotForSerialization()),
+            materialized,
+            clonedReplays,
+            DeliveredThrough: 0,
+            HopCount: hopCount);
+    }
+
+    internal static ActorInstanceState CloneState(ActorInstanceState state)
+    {
+        var fieldsCopy = new Dictionary<string, object?>(state.Fields.Count, StringComparer.Ordinal);
+        foreach (var (k, v) in state.Fields)
+            fieldsCopy[k] = v is HashSet<string> hs ? new HashSet<string>(hs, StringComparer.Ordinal) : CloneValue(v);
+
+        var stashedCopy = new List<OrgEnvelope>(state.StashedEnvelopes.Count);
+        for (int i = 0; i < state.StashedEnvelopes.Count; i++)
+            stashedCopy.Add(CloneEnvelope(state.StashedEnvelopes[i]));
+
+        return new ActorInstanceState(
+            fieldsCopy,
+            new HashSet<string>(state.ProcessedEnvelopeIds, StringComparer.Ordinal),
+            stashedCopy);
+    }
+
+    internal static ActorDeliveryBatch CloneBatch(ActorDeliveryBatch batch)
+    {
+        var effects = new ActorDeliveryEffect[batch.Effects.Count];
+        for (int i = 0; i < batch.Effects.Count; i++)
+        {
+            var delivery = batch.Effects[i];
+            OutboxEffect clonedEffect = delivery.Effect switch
+            {
+                EmitMessageOutbox emit => new EmitMessageOutbox(emit.Target, emit.MsgType, CloneDict(emit.Payload)),
+                InvokeIrreversibleToolOutbox tool => new InvokeIrreversibleToolOutbox(tool.IdempotencyKey, tool.ToolName, tool.OpName, CloneDict(tool.NamedArgs)),
+                var other => other
             };
-            return new ActorDeliveryEffect("effect_" + digest, effect, envelope);
-        }).ToArray();
-        var batch = new ActorDeliveryBatch(id, input.EnvelopeId, input.CorrelationId, DateTimeOffset.UtcNow, lawSha256,
-            memoryGroups, state.SnapshotForSerialization(), materialized, replays, DeliveredThrough: 0, HopCount: hopCount);
-        return DeserializeEntry(SerializeEntry(new(actor.Name, key, state, [batch]))).PendingBatches[0];
+            var clonedEnv = delivery.Envelope is null ? null : CloneEnvelope(delivery.Envelope);
+            effects[i] = new ActorDeliveryEffect(delivery.EffectId, clonedEffect, clonedEnv);
+        }
+
+        var replays = batch.ReplayEnvelopes.Count == 0 ? [] : new OrgEnvelope[batch.ReplayEnvelopes.Count];
+        for (int i = 0; i < batch.ReplayEnvelopes.Count; i++)
+            replays[i] = CloneEnvelope(batch.ReplayEnvelopes[i]);
+
+        return batch with
+        {
+            MemoryGroups = batch.MemoryGroups.Count == 0 ? [] : batch.MemoryGroups.ToArray(),
+            ApprovalFields = CloneDict(batch.ApprovalFields),
+            Effects = effects,
+            ReplayEnvelopes = replays
+        };
+    }
+
+    private static OrgEnvelope CloneEnvelope(OrgEnvelope e)
+        => e with { Payload = CloneDict(e.Payload) };
+
+    private static Dictionary<string, object?> CloneDict(IReadOnlyDictionary<string, object?> src)
+    {
+        var dst = new Dictionary<string, object?>(src.Count, StringComparer.Ordinal);
+        foreach (var (k, v) in src)
+            dst[k] = CloneValue(v);
+        return dst;
+    }
+
+    private static Dictionary<string, object?> CloneNonGenericDict(System.Collections.IDictionary src)
+    {
+        var dst = new Dictionary<string, object?>(src.Count, StringComparer.Ordinal);
+        foreach (System.Collections.DictionaryEntry entry in src)
+            dst[Convert.ToString(entry.Key, CultureInfo.InvariantCulture) ?? ""] = CloneValue(entry.Value);
+        return dst;
+    }
+
+    private static object? CloneValue(object? v) => v switch
+    {
+        null or string or bool or int or long or double or float or decimal
+            or byte or sbyte or short or ushort or uint or ulong or char
+            or Guid or DateTime or DateTimeOffset or TimeSpan => v,
+        JsonElement je => OrgValueTypes.FromJson(je),
+        JsonNode node => node.DeepClone(),
+        HashSet<string> hs => hs.Order(StringComparer.Ordinal).ToArray(),
+        string[] sa => (string[])sa.Clone(),
+        object?[] arr => CloneArray(arr),
+        IReadOnlyDictionary<string, object?> map => CloneDict(map),
+        System.Collections.IDictionary dict => CloneNonGenericDict(dict),
+        IList<object?> list => CloneList(list),
+        Array arr => CloneTypedArray(arr),
+        System.Collections.IEnumerable seq when !IsReadOnlyDictionaryType(seq.GetType()) => CloneEnumerable(seq),
+        _ => v.GetType().IsValueType ? v : OrgValueTypes.FromJson(JsonSerializer.SerializeToElement(v, v.GetType()))
+    };
+
+    private static object CloneTypedArray(Array arr)
+    {
+        var elemType = arr.GetType().GetElementType();
+        if (elemType is not null && (elemType.IsPrimitive || elemType.IsEnum || elemType == typeof(decimal)))
+            return (Array)arr.Clone();
+        var dst = new List<object?>(arr.Length);
+        foreach (var item in arr) dst.Add(CloneValue(item));
+        return dst;
+    }
+
+    private static List<object?> CloneEnumerable(System.Collections.IEnumerable seq)
+    {
+        var dst = new List<object?>();
+        foreach (var item in seq) dst.Add(CloneValue(item));
+        return dst;
+    }
+
+    private static bool IsReadOnlyDictionaryType(Type t)
+    {
+        if (t.IsGenericType && t.GetGenericTypeDefinition() == typeof(IReadOnlyDictionary<,>))
+            return true;
+        foreach (var iface in t.GetInterfaces())
+            if (iface.IsGenericType && iface.GetGenericTypeDefinition() == typeof(IReadOnlyDictionary<,>))
+                return true;
+        return false;
+    }
+
+    private static List<object?> CloneList(IList<object?> src)
+    {
+        var dst = new List<object?>(src.Count);
+        for (int i = 0; i < src.Count; i++) dst.Add(CloneValue(src[i]));
+        return dst;
+    }
+
+    private static object?[] CloneArray(object?[] src)
+    {
+        var dst = new object?[src.Length];
+        for (int i = 0; i < src.Length; i++) dst[i] = CloneValue(src[i]);
+        return dst;
     }
     public static string Merge(string? current, string actor, string key, ActorInstanceState state, ActorDeliveryBatch? batch)
     {
@@ -631,86 +882,255 @@ public static class ActorStateCodec
         return SerializeEntry(entry with { PendingBatches = entry.PendingBatches.Where(b => b.BatchId != batchId).ToArray() });
     }
     public static string SerializeEntry(ActorPersistedEntry entry)
-        => JsonSerializer.Serialize(new
+    {
+        var buffer = new ArrayBufferWriter<byte>(512);
+        using (var w = new Utf8JsonWriter(buffer))
         {
-            schema_version = 1, actor_name = entry.ActorName, key = entry.Key,
-            state = new
+            w.WriteStartObject();
+            w.WriteNumber("schema_version", 1);
+            w.WriteString("actor_name", entry.ActorName);
+            w.WriteString("key", entry.Key);
+
+            w.WriteStartObject("state");
+            w.WriteStartObject("fields");
+            List<string>? setFields = null;
+            foreach (var (k, v) in entry.State.Fields)
             {
-                fields = entry.State.Fields.ToDictionary(p => p.Key, p => p.Value is HashSet<string> set ? (object)set.Order(StringComparer.Ordinal).ToArray() : p.Value),
-                set_fields = entry.State.Fields.Where(p => p.Value is HashSet<string>).Select(p => p.Key).Order(StringComparer.Ordinal).ToArray(),
-                processed_ids = entry.State.ProcessedEnvelopeIds.Order(StringComparer.Ordinal).ToArray(),
-                stashed_envelopes = entry.State.StashedEnvelopes.Select(EnvelopeWire).ToArray()
-            },
-            pending_batches = entry.PendingBatches.Select(BatchWire).ToArray()
-        });
-    private static Dictionary<string, object?> BatchWire(ActorDeliveryBatch b)
-    {
-        var wire = new Dictionary<string, object?>(StringComparer.Ordinal)
-        {
-            ["batch_id"] = b.BatchId,
-            ["input_envelope_id"] = b.InputEnvelopeId,
-            ["correlation_id"] = b.CorrelationId,
-            ["created_at_utc"] = b.CreatedAtUtc.ToUniversalTime().ToString("O", CultureInfo.InvariantCulture),
-            ["law_sha256"] = b.LawSha256,
-            ["memory_groups"] = b.MemoryGroups,
-            ["approval_fields"] = b.ApprovalFields,
-            ["effects"] = b.Effects.Select(EffectWire).ToArray(),
-            ["replay_envelopes"] = b.ReplayEnvelopes.Select(EnvelopeWire).ToArray(),
-        };
-        if (b.Attempts > 0) wire["attempts"] = b.Attempts;
-        if (b.LastError is not null) wire["last_error"] = b.LastError;
-        if (b.Dead) wire["dead"] = true;
-        if (b.DeliveredThrough > 0) wire["delivered_through"] = b.DeliveredThrough;
-        if (b.HopCount > 0) wire["hop_count"] = b.HopCount;
-        return wire;
+                w.WritePropertyName(k);
+                if (v is HashSet<string> set)
+                {
+                    setFields ??= [];
+                    setFields.Add(k);
+                    WriteSortedStrings(w, set);
+                }
+                else
+                {
+                    WriteJsonValue(w, v);
+                }
+            }
+            w.WriteEndObject();
+
+            w.WriteStartArray("set_fields");
+            if (setFields is not null)
+            {
+                setFields.Sort(StringComparer.Ordinal);
+                for (int i = 0; i < setFields.Count; i++) w.WriteStringValue(setFields[i]);
+            }
+            w.WriteEndArray();
+
+            w.WritePropertyName("processed_ids");
+            WriteSortedStrings(w, entry.State.ProcessedEnvelopeIds);
+
+            w.WriteStartArray("stashed_envelopes");
+            for (int i = 0; i < entry.State.StashedEnvelopes.Count; i++)
+                WriteEnvelope(w, entry.State.StashedEnvelopes[i]);
+            w.WriteEndArray();
+            w.WriteEndObject();
+
+            w.WriteStartArray("pending_batches");
+            for (int i = 0; i < entry.PendingBatches.Count; i++)
+                WriteBatch(w, entry.PendingBatches[i]);
+            w.WriteEndArray();
+
+            w.WriteEndObject();
+        }
+        return Encoding.UTF8.GetString(buffer.WrittenSpan);
     }
-    private static object EnvelopeWire(OrgEnvelope e)
+
+    private static void WriteSortedStrings(Utf8JsonWriter w, HashSet<string> set)
     {
-        var wire = new Dictionary<string, object?>(StringComparer.Ordinal)
+        w.WriteStartArray();
+        if (set.Count > 0)
         {
-            ["envelope_id"] = e.EnvelopeId,
-            ["correlation_id"] = e.CorrelationId,
-            ["sender"] = e.Sender,
-            ["target"] = e.Target,
-            ["msg_type"] = e.MsgType,
-            ["payload"] = e.Payload
-        };
-        if (e.RootEnvelopeId is not null) wire["root_envelope_id"] = e.RootEnvelopeId;
-        return wire;
+            var arr = new string[set.Count];
+            set.CopyTo(arr);
+            if (arr.Length > 1) Array.Sort(arr, StringComparer.Ordinal);
+            for (int i = 0; i < arr.Length; i++) w.WriteStringValue(arr[i]);
+        }
+        w.WriteEndArray();
     }
-    private static object EffectWire(ActorDeliveryEffect delivery)
+
+    private static void WriteBatch(Utf8JsonWriter w, ActorDeliveryBatch b)
     {
-        var e = new Dictionary<string, object?> { ["effect_id"] = delivery.EffectId };
+        w.WriteStartObject();
+        w.WriteString("batch_id", b.BatchId);
+        w.WriteString("input_envelope_id", b.InputEnvelopeId);
+        w.WriteString("correlation_id", b.CorrelationId);
+        w.WriteString("created_at_utc", b.CreatedAtUtc.ToUniversalTime().ToString("O", CultureInfo.InvariantCulture));
+        w.WriteString("law_sha256", b.LawSha256);
+
+        w.WriteStartArray("memory_groups");
+        for (int i = 0; i < b.MemoryGroups.Count; i++) w.WriteStringValue(b.MemoryGroups[i]);
+        w.WriteEndArray();
+
+        w.WritePropertyName("approval_fields");
+        WriteDict(w, b.ApprovalFields);
+
+        w.WriteStartArray("effects");
+        for (int i = 0; i < b.Effects.Count; i++) WriteEffect(w, b.Effects[i]);
+        w.WriteEndArray();
+
+        w.WriteStartArray("replay_envelopes");
+        for (int i = 0; i < b.ReplayEnvelopes.Count; i++) WriteEnvelope(w, b.ReplayEnvelopes[i]);
+        w.WriteEndArray();
+
+        if (b.Attempts > 0) w.WriteNumber("attempts", b.Attempts);
+        if (b.LastError is not null) w.WriteString("last_error", b.LastError);
+        if (b.Dead) w.WriteBoolean("dead", true);
+        if (b.DeliveredThrough > 0) w.WriteNumber("delivered_through", b.DeliveredThrough);
+        if (b.HopCount > 0) w.WriteNumber("hop_count", b.HopCount);
+        w.WriteEndObject();
+    }
+
+    private static void WriteEnvelope(Utf8JsonWriter w, OrgEnvelope e)
+    {
+        w.WriteStartObject();
+        w.WriteString("envelope_id", e.EnvelopeId);
+        w.WriteString("correlation_id", e.CorrelationId);
+        w.WriteString("sender", e.Sender);
+        w.WriteString("target", e.Target);
+        w.WriteString("msg_type", e.MsgType);
+        w.WritePropertyName("payload");
+        WriteDict(w, e.Payload);
+        if (e.RootEnvelopeId is not null) w.WriteString("root_envelope_id", e.RootEnvelopeId);
+        w.WriteEndObject();
+    }
+
+    private static void WriteEffect(Utf8JsonWriter w, ActorDeliveryEffect delivery)
+    {
+        w.WriteStartObject();
+        w.WriteString("effect_id", delivery.EffectId);
         switch (delivery.Effect)
         {
             case InvokeIrreversibleToolOutbox tool:
-                e["kind"] = "invoke_tool"; e["idempotency_key"] = tool.IdempotencyKey;
-                e["tool_name"] = tool.ToolName; e["op_name"] = tool.OpName; e["args"] = tool.NamedArgs; break;
+                w.WriteString("kind", "invoke_tool");
+                w.WriteString("idempotency_key", tool.IdempotencyKey);
+                w.WriteString("tool_name", tool.ToolName);
+                w.WriteString("op_name", tool.OpName);
+                w.WritePropertyName("args");
+                WriteDict(w, tool.NamedArgs);
+                break;
             case EmitMessageOutbox:
-                e["kind"] = "emit"; e["envelope"] = EnvelopeWire(delivery.Envelope ?? throw new JsonException("Missing emit envelope.")); break;
+                w.WriteString("kind", "emit");
+                w.WritePropertyName("envelope");
+                WriteEnvelope(w, delivery.Envelope ?? throw new JsonException("Missing emit envelope."));
+                break;
             case RequestApprovalOutbox approval:
-                e["kind"] = "request_approval"; e["role_name"] = approval.RoleName; e["bound_hash"] = approval.BoundHash;
-                e["approved_envelope"] = EnvelopeWire(delivery.Envelope ?? throw new JsonException("Missing approval envelope.")); break;
+                w.WriteString("kind", "request_approval");
+                w.WriteString("role_name", approval.RoleName);
+                w.WriteString("bound_hash", approval.BoundHash);
+                w.WritePropertyName("approved_envelope");
+                WriteEnvelope(w, delivery.Envelope ?? throw new JsonException("Missing approval envelope."));
+                break;
             case EscalateOutbox escalate:
-                e["kind"] = "escalate"; e["role_name"] = escalate.RoleName; e["reason"] = escalate.Reason; break;
+                w.WriteString("kind", "escalate");
+                w.WriteString("role_name", escalate.RoleName);
+                w.WriteString("reason", escalate.Reason);
+                break;
             case AppendMemoryOutbox memory:
-                e["kind"] = "append_memory"; e["memory_name"] = memory.MemoryName; e["entry"] = memory.Entry; break;
+                w.WriteString("kind", "append_memory");
+                w.WriteString("memory_name", memory.MemoryName);
+                w.WriteString("entry", memory.Entry);
+                break;
             case CurateMemoryOutbox memory:
-                e["kind"] = "curate_memory"; e["memory_name"] = memory.MemoryName; e["entry"] = memory.Entry; break;
+                w.WriteString("kind", "curate_memory");
+                w.WriteString("memory_name", memory.MemoryName);
+                w.WriteString("entry", memory.Entry);
+                break;
             case ScheduleTimerOutbox timer:
-                e["kind"] = "schedule_timer"; e["timer_name"] = timer.TimerName;
-                e["after_duration"] = timer.AfterDuration; e["every_duration"] = timer.EveryDuration; break;
+                w.WriteString("kind", "schedule_timer");
+                w.WriteString("timer_name", timer.TimerName);
+                w.WriteString("after_duration", timer.AfterDuration);
+                if (timer.EveryDuration is not null) w.WriteString("every_duration", timer.EveryDuration);
+                else w.WriteNull("every_duration");
+                break;
             case CancelTimerOutbox timer:
-                e["kind"] = "cancel_timer"; e["timer_name"] = timer.TimerName; break;
+                w.WriteString("kind", "cancel_timer");
+                w.WriteString("timer_name", timer.TimerName);
+                break;
             case ScheduleReminderOutbox reminder:
-                e["kind"] = "schedule_reminder"; e["reminder_name"] = reminder.ReminderName;
-                e["after_duration"] = reminder.AfterDuration; e["every_duration"] = reminder.EveryDuration; break;
+                w.WriteString("kind", "schedule_reminder");
+                w.WriteString("reminder_name", reminder.ReminderName);
+                w.WriteString("after_duration", reminder.AfterDuration);
+                if (reminder.EveryDuration is not null) w.WriteString("every_duration", reminder.EveryDuration);
+                else w.WriteNull("every_duration");
+                break;
             case CancelReminderOutbox reminder:
-                e["kind"] = "cancel_reminder"; e["reminder_name"] = reminder.ReminderName; break;
-            default: throw new JsonException("Unknown actor effect.");
+                w.WriteString("kind", "cancel_reminder");
+                w.WriteString("reminder_name", reminder.ReminderName);
+                break;
+            default:
+                throw new JsonException("Unknown actor effect.");
         }
-        return e;
+        w.WriteEndObject();
     }
+
+    private static void WriteDict(Utf8JsonWriter w, IReadOnlyDictionary<string, object?> dict)
+    {
+        w.WriteStartObject();
+        foreach (var (k, v) in dict)
+        {
+            w.WritePropertyName(k);
+            WriteJsonValue(w, v);
+        }
+        w.WriteEndObject();
+    }
+
+    private static void WriteJsonValue(Utf8JsonWriter w, object? v)
+    {
+        switch (v)
+        {
+            case null: w.WriteNullValue(); break;
+            case string s: w.WriteStringValue(s); break;
+            case bool b: w.WriteBooleanValue(b); break;
+            case int i: w.WriteNumberValue(i); break;
+            case long l: w.WriteNumberValue(l); break;
+            case double d: w.WriteNumberValue(d); break;
+            case float f: w.WriteNumberValue(f); break;
+            case decimal m: w.WriteNumberValue(m); break;
+            case JsonElement je: je.WriteTo(w); break;
+            case JsonNode node: node.WriteTo(w); break;
+            case IReadOnlyDictionary<string, object?> map: WriteDict(w, map); break;
+            case System.Collections.IDictionary dict:
+                w.WriteStartObject();
+                foreach (System.Collections.DictionaryEntry entry in dict)
+                {
+                    w.WritePropertyName(Convert.ToString(entry.Key, CultureInfo.InvariantCulture) ?? "");
+                    WriteJsonValue(w, entry.Value);
+                }
+                w.WriteEndObject();
+                break;
+            case string[] sa:
+                w.WriteStartArray();
+                for (int i = 0; i < sa.Length; i++) w.WriteStringValue(sa[i]);
+                w.WriteEndArray();
+                break;
+            case System.Collections.IEnumerable seq when !IsReadOnlyDictionaryType(seq.GetType()):
+                w.WriteStartArray();
+                foreach (var item in seq) WriteJsonValue(w, item);
+                w.WriteEndArray();
+                break;
+            default:
+                JsonSerializer.Serialize(w, v, v.GetType());
+                break;
+        }
+    }
+
+    public static ActorDeliveryBatch DeserializeBatch(string json)
+    {
+        using var doc = JsonDocument.Parse(json);
+        return ParseBatch(doc.RootElement);
+    }
+
+    private static ActorDeliveryBatch ParseBatch(JsonElement b) => new(
+        S(b, "batch_id"), S(b, "input_envelope_id"), S(b, "correlation_id"),
+        DateTimeOffset.Parse(S(b, "created_at_utc"), CultureInfo.InvariantCulture), S(b, "law_sha256"),
+        b.GetProperty("memory_groups").EnumerateArray().Select(s => s.GetString()!).ToArray(),
+        Map(b.GetProperty("approval_fields")), b.GetProperty("effects").EnumerateArray().Select(Effect).ToArray(),
+        b.GetProperty("replay_envelopes").EnumerateArray().Select(Envelope).ToArray(),
+        OptionalNonNegativeInt(b, "attempts"), OptionalNullableString(b, "last_error"), OptionalBool(b, "dead"),
+        OptionalNonNegativeInt(b, "delivered_through"), OptionalNonNegativeInt(b, "hop_count"));
+
     public static ActorPersistedEntry DeserializeEntry(string json)
     {
         using var doc = JsonDocument.Parse(json);
@@ -727,14 +1147,7 @@ public static class ActorStateCodec
         return new(S(root, "actor_name"), S(root, "key"),
             new(fields, state.GetProperty("processed_ids").EnumerateArray().Select(s => s.GetString()!).ToHashSet(StringComparer.Ordinal),
                 state.GetProperty("stashed_envelopes").EnumerateArray().Select(Envelope).ToList()),
-            root.GetProperty("pending_batches").EnumerateArray().Select(b => new ActorDeliveryBatch(
-                S(b, "batch_id"), S(b, "input_envelope_id"), S(b, "correlation_id"),
-                DateTimeOffset.Parse(S(b, "created_at_utc"), CultureInfo.InvariantCulture), S(b, "law_sha256"),
-                b.GetProperty("memory_groups").EnumerateArray().Select(s => s.GetString()!).ToArray(),
-                Map(b.GetProperty("approval_fields")), b.GetProperty("effects").EnumerateArray().Select(Effect).ToArray(),
-                b.GetProperty("replay_envelopes").EnumerateArray().Select(Envelope).ToArray(),
-                OptionalNonNegativeInt(b, "attempts"), OptionalNullableString(b, "last_error"), OptionalBool(b, "dead"),
-                OptionalNonNegativeInt(b, "delivered_through"), OptionalNonNegativeInt(b, "hop_count"))).ToArray());
+            root.GetProperty("pending_batches").EnumerateArray().Select(ParseBatch).ToArray());
     }
     public static ActorPersistedEntry? DeserializeEntry(string json, IReadOnlyDictionary<string, ActorDecl> actors)
     {
