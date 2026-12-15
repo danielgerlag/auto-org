@@ -427,12 +427,19 @@ public static class AorgCliRunner
                 Directory.CreateDirectory(emitTlaDir);
                 var tlaFile = Path.Combine(emitTlaDir, $"{spec.Name}_{v.Name}.tla");
                 var cfgFile = Path.Combine(emitTlaDir, $"{spec.Name}_{v.Name}.cfg");
-                var content = backend == "apalache"
-                    ? SymbolicBackends.EmitTypedTlaModule(spec, v)
-                    : TlaEmitter.EmitTlaModule(spec, v);
-                await File.WriteAllTextAsync(tlaFile, content);
-                await File.WriteAllTextAsync(cfgFile, TlaEmitter.EmitTlcConfig(spec, v));
-                stdout.WriteLine($"{t.Cyan("[TLA+]")}   Emitted {tlaFile} + {cfgFile}");
+                try
+                {
+                    var content = backend == "apalache"
+                        ? SymbolicBackends.EmitTypedTlaModule(spec, v)
+                        : TlaEmitter.EmitTlaModule(spec, v);
+                    await File.WriteAllTextAsync(tlaFile, content);
+                    await File.WriteAllTextAsync(cfgFile, TlaEmitter.EmitTlcConfig(spec, v));
+                    stdout.WriteLine($"{t.Cyan("[TLA+]")}   Emitted {tlaFile} + {cfgFile}");
+                }
+                catch (TlaEmitException ex)
+                {
+                    stdout.WriteLine($"{t.Cyan("[TLA+]")}   {t.Warn("not emitted")}: {ex.Message}");
+                }
             }
             if (emitTestDir is not null && rep.FailureKind is "SafetyInvariant" or "TemporalLiveness" && rep.CounterexampleTrace is { Count: > 0 })
             {
@@ -457,7 +464,14 @@ public static class AorgCliRunner
             if (backend == "tlc")
             {
                 var tlc = await t.RunWithSpinnerAsync($"Running TLA+ TLC on {v.Name}...", () => Task.Run(() => TlcRunner.VerifyOrgSpec(spec, v, emitTlaDir)));
-                stdout.WriteLine($"{t.Cyan("[TLC]")}    {v.Name}: {(tlc.Passed ? t.Pass() : t.Fail())} {t.Dim($"(generated={tlc.StatesGenerated}, distinct={tlc.DistinctStates}, {tlc.ElapsedMs}ms)")}");
+                stdout.WriteLine($"{t.Cyan("[TLC]")}    {v.Name}: {(tlc.Passed ? t.Pass() : tlc.BackendError is not null ? t.Fail("ERROR") : t.Fail())} {t.Dim($"(generated={tlc.StatesGenerated}, distinct={tlc.DistinctStates}, {tlc.ElapsedMs}ms)")}");
+                if (tlc.BackendError is { } backendError)
+                {
+                    // Not a verdict on the spec: TLC could not check it, so no counterexample is shown.
+                    stderr.WriteLine($"{et.Fail("TLC BACKEND ERROR:")} {backendError}");
+                    if (args.Contains("--verbose") && tlc.RawOutput.Length > 0) stderr.WriteLine(tlc.RawOutput);
+                    return 1;
+                }
                 if (!tlc.Passed)
                 {
                     if (tlc.Counterexample is { } cx)

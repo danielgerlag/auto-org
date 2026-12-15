@@ -87,7 +87,15 @@ public static class SymbolicBackends
         Directory.CreateDirectory(dir);
         var tlaPath = Path.Combine(dir, $"{spec.Name}_{verify.Name}.tla");
         var cfgPath = Path.Combine(dir, $"{spec.Name}_{verify.Name}.cfg");
-        var typed = EmitTypedTlaModule(spec, verify);
+        string typed;
+        try { typed = EmitTypedTlaModule(spec, verify); }
+        catch (TlaEmitException ex)
+        {
+            sw.Stop();
+            return new SymbolicBackendResult("apalache", Passed: false, Available: false,
+                Summary: $"The spec cannot be translated to TLA+ exactly: {ex.Message}", ElapsedMs: sw.ElapsedMilliseconds,
+                EmittedPath: null, UsedExternalSolver: false);
+        }
         File.WriteAllText(tlaPath, typed);
         File.WriteAllText(cfgPath, TlaEmitter.EmitTlcConfig(spec, verify));
 

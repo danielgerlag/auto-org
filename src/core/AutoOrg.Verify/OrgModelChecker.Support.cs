@@ -249,7 +249,7 @@ public static partial class OrgModelChecker
         return ws;
     }
 
-    private static IReadOnlyList<string> ResolveBoundedActorKeys(ActorDecl actor, VerifyDecl verify, Dictionary<string, MsgDecl> msgs)
+    internal static IReadOnlyList<string> ResolveBoundedActorKeys(ActorDecl actor, VerifyDecl verify, Dictionary<string, MsgDecl> msgs)
     {
         if (actor.KeyBy is null) return [OrgStepKernel.SingletonKey];
         if (verify.Bounds.TryGetValue(actor.KeyBy.Name, out var byField) && byField.Count > 0)

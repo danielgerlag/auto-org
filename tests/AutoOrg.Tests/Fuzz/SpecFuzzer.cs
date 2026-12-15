@@ -4,34 +4,44 @@ namespace AutoOrg.Tests.Fuzz;
 
 /// <summary>Which optional language features a generated spec uses (for reporting coverage of a fuzz run).</summary>
 [Flags]
-public enum FuzzFeature
+public enum FuzzFeature : long
 {
     None = 0,
-    Agent = 1 << 0,
-    Approval = 1 << 1,
-    Timer = 1 << 2,
-    Reminder = 1 << 3,
-    Stash = 1 << 4,
-    Temporal = 1 << 5,
-    Singleton = 1 << 6,
-    DuplicateEmit = 1 << 7,
-    ExternalEmit = 1 << 8,
-    UnhandledMessage = 1 << 9,
-    AclMiss = 1 << 10,
-    SetState = 1 << 11,
-    TwoKeys = 1 << 12,
-    Escalate = 1 << 13,
-    Reentrant = 1 << 14,
-    ToolCall = 1 << 15,
-    RepeatingTick = 1 << 16,
-    CancelTick = 1 << 17,
-    GlobalInvariant = 1 << 18,
-    OffsetCompare = 1 << 19,
-    LengthCompare = 1 << 20,
-    AbsCompare = 1 << 21,
-    JudgeThreshold = 1 << 22,
-    ExternEnsures = 1 << 23,
-    TypedBounds = 1 << 24,
+    Agent = 1L << 0,
+    Approval = 1L << 1,
+    Timer = 1L << 2,
+    Reminder = 1L << 3,
+    Stash = 1L << 4,
+    Temporal = 1L << 5,
+    Singleton = 1L << 6,
+    DuplicateEmit = 1L << 7,
+    ExternalEmit = 1L << 8,
+    UnhandledMessage = 1L << 9,
+    AclMiss = 1L << 10,
+    SetState = 1L << 11,
+    TwoKeys = 1L << 12,
+    Escalate = 1L << 13,
+    Reentrant = 1L << 14,
+    ToolCall = 1L << 15,
+    RepeatingTick = 1L << 16,
+    CancelTick = 1L << 17,
+    GlobalInvariant = 1L << 18,
+    OffsetCompare = 1L << 19,
+    LengthCompare = 1L << 20,
+    AbsCompare = 1L << 21,
+    JudgeThreshold = 1L << 22,
+    ExternEnsures = 1L << 23,
+    TypedBounds = 1L << 24,
+
+    // TLA+ parity block (<see cref="SpecFuzzer.ParityBlock"/>): constructs the TLA+ backend once translated differently.
+    MixedNumeric = 1L << 25,
+    Tunable = 1L << 26,
+    Utility = 1L << 27,
+    StrOps = 1L << 28,
+    StrKey = 1L << 29,
+    IrreversibleCost = 1L << 30,
+    ReentrantSet = 1L << 31,
+    LargeFloat = 1L << 32,
 }
 
 public sealed record FuzzSpec(int Seed, string Source, FuzzFeature Features);
@@ -97,6 +107,9 @@ public static class SpecFuzzer
             actors[0].ExtraHandler = probe.Handler;
             ctx.Features |= probe.Feature;
         }
+        // Its own stream, so neither the base generator's draws nor other extensions change when it does.
+        var parity = ParityBlock.Generate(new Random(unchecked(seed * 53 + 101)));
+        ctx.Features |= parity?.Features ?? FuzzFeature.None;
         foreach (var a in actors)
         {
             a.HasG = ctx.Chance(0.5);
@@ -131,6 +144,7 @@ public static class SpecFuzzer
         if (ctx.Role is not null)
             sb.AppendLine($"  role {ctx.Role} {{ sla: 1h on_timeout -> default_reject }}");
         if (probe is not null) sb.Append(probe.Decls);
+        if (parity is not null) sb.Append(parity.Declarations);
 
         // World input feeds the first actor; a second world_emit sometimes feeds the agent or the first actor again.
         var worldEmits = new List<string>();
@@ -176,6 +190,7 @@ public static class SpecFuzzer
             sb.AppendLine("  tool T { effect: read_only op probe(n: Int) -> Int }");
         foreach (var a in actors)
             sb.Append(a.Body);
+        if (parity is not null) sb.Append(parity.Actors);
 
         sb.AppendLine("  verify V {");
         // A domain probe adds a world input with several payload fields; keep its specs to one key so BFS stays small.
@@ -191,8 +206,10 @@ public static class SpecFuzzer
         if (tool) bounds.Add("probe: {0, 1}");
         if (probe is { Bounds.Length: > 0 }) bounds.Add(probe.Bounds);
         if (probe is not null) worldEmits.Add("world_emit EnvD : MD -> A0");
+        if (parity is not null) bounds.AddRange(parity.Bounds);
         sb.AppendLine($"    bounds {{ {string.Join(" ", bounds)} }}");
         foreach (var w in worldEmits) sb.AppendLine($"    {w}");
+        if (parity is not null) sb.Append(parity.VerifyLines);
 
         int invariants = rng.Next(1, 3);
         for (int i = 0; i < invariants; i++)
@@ -221,6 +238,128 @@ public static class SpecFuzzer
         sb.AppendLine("  }");
         sb.AppendLine("}");
         return new FuzzSpec(seed, sb.ToString(), ctx.Features);
+    }
+
+    /// <summary>
+    /// A self-contained part of the spec: actor P keyed by a Str field (optionally reentrant) fed by its own world inputs,
+    /// and Q keyed by the same Str field, fed by P with keys outside every bound. P mixes Int and Float arithmetic and
+    /// comparisons, table decisions with tunables, utility scores, string emptiness/length, irreversible tool spend
+    /// before a guard, large Float values, and reentrant set updates interleaving with a second handler.
+    /// </summary>
+    public sealed record ParityBlock(string Declarations, string Actors, IReadOnlyList<string> Bounds, string VerifyLines, FuzzFeature Features)
+    {
+        public static ParityBlock? Generate(Random r)
+        {
+            if (r.NextDouble() >= 0.45) return null;
+            bool Chance(double p) => r.NextDouble() < p;
+            var features = FuzzFeature.StrKey | FuzzFeature.MixedNumeric;
+            bool reentrant = Chance(0.35), irreversible = Chance(0.35), tunable = Chance(0.4), utility = Chance(0.4);
+            bool large = Chance(0.2), strOps = Chance(0.6), q = Chance(0.5), autoDomains = Chance(0.2);
+
+            var decl = new StringBuilder();
+            decl.AppendLine("  msg PIn(pk: Str, pn: Int, px: Float)");
+            if (reentrant) decl.AppendLine("  msg PMark(pk: Str)");
+            if (q) decl.AppendLine("  msg PNext(pk: Str, pn: Int)");
+            if (irreversible)
+            {
+                features |= FuzzFeature.IrreversibleCost;
+                decl.AppendLine("  tool Pay { effect: external_irreversible op pay(pk: Str) -> Str cost_usd: 0.30 }");
+            }
+            if (reentrant)
+            {
+                features |= FuzzFeature.ReentrantSet;
+                decl.AppendLine("  tool Look { effect: read_only op get(pk: Str) -> Int }");
+            }
+            if (tunable)
+            {
+                features |= FuzzFeature.Tunable;
+                decl.AppendLine("  decision PTier(pn: Int, px: Float) -> Str by table(first) {");
+                decl.AppendLine("    when pn > tunable(1, 0..2) => \"Hi\"");
+                decl.AppendLine("    when px >= tunable(0.5, 0.25..1.0) => \"Mid\"");
+                decl.AppendLine("    when true => \"Lo\"");
+                decl.AppendLine("  }");
+            }
+            if (utility)
+            {
+                features |= FuzzFeature.Utility;
+                // Spans dividing the weights keep every score a whole number of milli-units.
+                decl.AppendLine("  decision PScore(pn: Int, px: Float) -> Float by utility {");
+                decl.AppendLine("    require pn >= 0");
+                decl.AppendLine($"    maximize {(Chance(0.5) ? "0.5" : "1.0")} * linear(pn, 0..4) + 1.0 * linear(px, 0.0..{(Chance(0.5) ? "1.0" : "0.5")})");
+                decl.AppendLine("  }");
+            }
+
+            var stmts = new List<string>();
+            var pool = new List<string> { "c = c + m.pn", "v = c", "f = m.px > m.pn", "f = v >= 1", "if m.px > 1 { c = c + 1 }", "if m.pn >= m.px { f = !f }" };
+            if (!large) pool.AddRange(["v = v + m.pn", "v = m.px", "v = m.px + 1", "if min(m.px, m.pn) < 1 { v = v + 1 }"]);
+            if (large)
+            {
+                features |= FuzzFeature.LargeFloat;
+                pool.AddRange(["if m.px > 1999999.5 { f = true }", "if m.px >= 2000000 { c = c + 1 }"]);
+            }
+            if (strOps)
+            {
+                features |= FuzzFeature.StrOps;
+                pool.AddRange(["t = m.pk", "if is_empty(t) { t = \"z\" }", "if len(m.pk) > 1 { c = c + 1 }", "if non_empty(m.pk) && m.pk != \"ab\" { f = !f }", "f = size(t) == 2"]);
+            }
+            // One call per turn: the runtime fixes each tunable once, while the checkers sweep it per `decide`.
+            if (tunable) pool.Add(Chance(0.5) ? "let d = decide PTier(m.pn, m.px)\n      if d == \"Hi\" { f = true }" : "let d2 = decide PTier(c, v)\n      if d2 == \"Lo\" { c = c + 1 }");
+            if (utility) pool.AddRange(["let s = decide PScore(m.pn, m.px)\n      u = s", "let s2 = decide PScore(m.pn, v)\n      if s2 > 1 { f = true }"]);
+            if (q) pool.AddRange(["emit PNext(m.pk, m.pn) -> Q", "emit PNext(\"q\", c) -> Q"]);
+            if (reentrant) pool.Add("tags += m.pk");
+            int count = r.Next(2, 5);
+            for (int i = 0; i < count && pool.Count > 0; i++)
+            {
+                int pick = r.Next(pool.Count);
+                stmts.Add(pool[pick]);
+                pool.RemoveAt(pick);
+            }
+            if (reentrant)
+                stmts.Insert(r.Next(stmts.Count + 1), Chance(0.5) ? "let rr = call Look.get(m.pk)\n      c = c + rr" : "call Look.get(m.pk)");
+            if (irreversible)
+            {
+                // Spend staged in the outbox, then a guard that may block the turn.
+                int at = r.Next(stmts.Count + 1);
+                stmts.Insert(at, "call Pay.pay(m.pk)");
+                stmts.Insert(at + 1, Chance(0.5) ? "require m.px <= 1" : "require !is_empty(m.pk)");
+            }
+            else if (Chance(0.4))
+            {
+                stmts.Insert(r.Next(stmts.Count + 1), Chance(0.5) ? "require m.px <= 1" : "require len(m.pk) != 1");
+            }
+
+            var actors = new StringBuilder();
+            actors.AppendLine($"  {(reentrant ? "reentrant " : "")}actor P keyed_by(pk: Str) {{");
+            actors.AppendLine($"    state {{ c: Int = 0 v: Float = {(Chance(0.5) ? "0" : "0.5")} u: Float = 0 t: Str = \"\" f: Bool = false{(reentrant ? " tags: Set<Str> = {} marked: Bool = false" : "")} }}");
+            actors.AppendLine("    on m: PIn from WP {");
+            foreach (var s in stmts) actors.AppendLine($"      {s}");
+            actors.AppendLine("    }");
+            if (reentrant)
+                actors.AppendLine("    on z: PMark from WP {\n      tags += \"m\"\n      marked = true\n    }");
+            actors.AppendLine("  }");
+            if (q)
+                actors.AppendLine("  actor Q keyed_by(pk: Str) {\n    state { got: Int = 0 }\n    on p: PNext from P { got = got + 1 }\n  }");
+
+            var bounds = new List<string>
+            {
+                $"pk: {{{(Chance(0.7) ? "\"ab\"" : "\"\", \"ab\"")}}}",
+                $"pn: {{{(Chance(0.4) ? "0, 2" : "1")}}}",
+                $"px: {{{(large ? "0.5, 2000000.0" : Chance(0.4) ? "0.5, 2.0" : "1.25")}}}",
+            };
+            if (reentrant) bounds.Add("get: {0, 1}");
+            if (!autoDomains) bounds.Add("AutoDomains: {false}");
+
+            var verify = new StringBuilder();
+            verify.AppendLine("    world_emit WP : PIn -> P");
+            if (reentrant) verify.AppendLine("    world_emit WP : PMark -> P");
+            var invariants = new List<string> { "p.f implies p.c >= 1", "p.v <= 2", "!(p.u > 1.25)", "len(p.t) <= 1", "p.c <= 1 || p.f" };
+            if (reentrant) invariants.Add("p.marked implies \"m\" in p.tags");
+            verify.AppendLine($"    invariant PInv: always forall p in P: {invariants[r.Next(invariants.Count)]}");
+            if (q && Chance(0.5)) verify.AppendLine("    invariant QOnce: always forall q in Q: q.got <= 1");
+            if (irreversible && Chance(0.6)) verify.AppendLine("    invariant PSpend: always correlation_cost <= 0.50");
+            if (Chance(0.25)) verify.AppendLine("    temporal PLive: eventually forall p in P: p.f || p.c >= 1");
+            return new ParityBlock(decl.ToString(), actors.ToString(), bounds, verify.ToString(), features);
+        }
     }
 
     private static void AddInbound(Actor a, string msg, string sender)
