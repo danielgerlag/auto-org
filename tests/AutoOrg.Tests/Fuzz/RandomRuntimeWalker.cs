@@ -172,9 +172,10 @@ public static class RandomRuntimeWalker
             int ei = rng.Next(m.Verify.ExternalEmits.Count);
             var ext = m.Verify.ExternalEmits[ei];
             if (!m.Msgs.TryGetValue(ext.MsgType, out var msg)) return;
-            var payload = msg.Fields.ToDictionary(f => f.Name, f => PayloadValue(f), StringComparer.Ordinal);
-            var key = m.Actors.TryGetValue(ext.TargetActor, out var actor)
-                ? OrgStepKernel.ResolveEntityKey(actor, payload)
+            var keyField = m.Actors.TryGetValue(ext.TargetActor, out var target) ? target.KeyBy?.Name : null;
+            var payload = msg.Fields.ToDictionary(f => f.Name, f => PayloadValue(msg, f, f.Name == keyField), StringComparer.Ordinal);
+            var key = target is not null
+                ? OrgStepKernel.ResolveEntityKey(target, payload)
                 : string.Join(",", msg.Fields.Where(f => f.TypeName == "Id").Select(f => payload[f.Name]?.ToString() ?? ""));
             var fp = $"{ei}|{string.Join(";", payload.Select(kv => $"{kv.Key}={Format(kv.Value)}"))}";
             if (_firedPerKey.GetValueOrDefault((ei, key)) >= m.MaxWorldPerKey || !_firedPayloads.Add(fp)) return;
@@ -192,8 +193,15 @@ public static class RandomRuntimeWalker
 
         private double ToolCost(string tool) => m.Spec.Tools.FirstOrDefault(t => t.Name == tool)?.CostUsd ?? 0.0;
 
-        private object? PayloadValue(FieldDecl f)
+        private object? PayloadValue(MsgDecl msg, FieldDecl f, bool isKey)
         {
+            // Like `Id` universes, the instances a world input can address are part of the verified scope: each new key
+            // gets its own world-input budget. A non-`Id` key ranges over the checker's key universe, its field domain.
+            if (isKey && f.TypeName != "Id")
+            {
+                var keys = ValueDomains.For(m.Spec, m.Verify).MessageFieldDomain(msg, f);
+                return keys[rng.Next(keys.Count)];
+            }
             if (m.BoundsOnly && f.TypeName != "Id")
             {
                 var listed = (m.UserBound(f.Name) ?? []).Concat(m.UserBound(f.TypeName) ?? []).ToList();
