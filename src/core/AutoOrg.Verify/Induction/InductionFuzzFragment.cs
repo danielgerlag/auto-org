@@ -6,9 +6,9 @@ namespace AutoOrg.Verify.Induction;
 /// The fragment of `.aorg` that the differential soundness fuzzer for <see cref="InductiveInvariantProver"/>
 /// (tests/AutoOrg.Tests/Fuzz/InductionFuzzer.cs) exercises, as an allow-list mirroring its generator: one keyed actor
 /// (optionally reentrant), no agents or enums, at most one `verify` block and one domain (guarantees only), message
-/// handlers that each accept one message type from one world sender or role, state of type Int/Float/Bool/Str/Set&lt;Str&gt;,
-/// scalar message fields, table/utility decisions, and only these statements: `require`, assignment (and `+=`), `if`,
-/// `decide`, `judge`, `extern`, `call`, `emit ... -&gt; External`, `stash_until` and `request_approval`.
+/// handlers that each accept one message type from one world sender or role, state of type Int/Float/Double/Bool/Str/Set&lt;Str&gt;,
+/// scalar message fields (including Double/Decimal/Int64), table/utility decisions, and only these statements: `require`,
+/// assignment (and `+=`), `if`, `decide`, `judge`, `extern`, `call`, `emit ... -&gt; External`, `stash_until` and `request_approval`.
 /// <para>
 /// Proof certificates only let an unbounded (induction) proof count toward `strict_formal` when the spec lies in this
 /// fragment: outside it the prover's claims have no independent soundness check. The rule is structural and spec-level;
@@ -18,8 +18,8 @@ namespace AutoOrg.Verify.Induction;
 /// </summary>
 public static class InductionFuzzFragment
 {
-    private static readonly HashSet<string> StateTypes = new(StringComparer.Ordinal) { "Int", "Float", "Bool", "Str", "Set<Str>" };
-    private static readonly HashSet<string> MessageFieldTypes = new(StringComparer.Ordinal) { "Id", "Int", "Float", "Bool", "Str", "Hash" };
+    private static readonly HashSet<string> StateTypes = new(StringComparer.Ordinal) { "Int", "Float", "Double", "Bool", "Str", "Set<Str>" };
+    private static readonly HashSet<string> MessageFieldTypes = new(StringComparer.Ordinal) { "Id", "Int", "Float", "Double", "Decimal", "Int64", "Bool", "Str", "Hash" };
 
     /// <summary>Why <paramref name="spec"/> lies outside the fuzz-validated fragment (empty when it is inside).</summary>
     public static IReadOnlyList<string> OutsideReasons(OrgSpec spec)

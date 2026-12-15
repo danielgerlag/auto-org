@@ -22,7 +22,8 @@ internal sealed record FSpec(
     string StateBlock,
     IReadOnlyList<FHandler> Handlers,
     IReadOnlyList<(string Name, string Expr)> Invariants,
-    string? Guarantee)
+    string? Guarantee,
+    bool ActorListedAsAgent = false)
 {
     public string Render()
     {
@@ -38,8 +39,9 @@ internal sealed record FSpec(
             sb.AppendLine("    }");
         }
         sb.AppendLine("  }");
+        // The actor is sometimes (wrongly) listed under `agents:`: membership is by name, so its emits must still be checked.
         if (Guarantee is not null)
-            sb.AppendLine($"  domain D {{ actors: [A] exports: [Out] guarantee G: forall o in Out: {Guarantee} }}");
+            sb.AppendLine($"  domain D {{ {(ActorListedAsAgent ? "agents" : "actors")}: [A] exports: [Out] guarantee G: forall o in Out: {Guarantee} }}");
         if (Invariants.Count > 0)
         {
             sb.AppendLine("  verify V {");
@@ -82,15 +84,20 @@ internal sealed class FuzzGenerator(int seed)
     private static readonly string[] IntLits =
         ["0", "1", "2", "3", "5", "10", "50", "51", "100", "1000", "2147483647", "2147483646", "-1", "-50", "-2147483647", "(0 - 2147483647 - 1)"];
     private static readonly string[] FloatLits =
-        ["0.0", "0.5", "1.0", "1.5", "-1.5", "0.65", "100.0", "2147483648.0", "10000000000000000.0", "0.000000001", "-2147483648.0"];
-    private static readonly string[] StrLits = ["\"A\"", "\"B\"", "\"\"", "\"k1\"", "\"Boss\""];
+    [
+        "0.0", "0.5", "1.0", "1.5", "-1.5", "0.65", "100.0", "2147483648.0", "10000000000000000.0", "0.000000001", "-2147483648.0",
+        // Near the double range limit: sums overflow to ±∞, which the runtime refuses as a numeric operand.
+        AorgExprPrinter.FormatDouble(1e308), AorgExprPrinter.FormatDouble(double.MaxValue), AorgExprPrinter.FormatDouble(-1e308)
+    ];
+    // Numeric-looking strings parse where a number is expected; the others make numeric evaluation fail.
+    private static readonly string[] StrLits = ["\"A\"", "\"B\"", "\"\"", "\"k1\"", "\"Boss\"", "\"2.5\"", "\"-0\"", "\"1e400\""];
     private static readonly string[] Cmp = ["<", "<=", ">", ">=", "==", "!="];
 
     private sealed class Scope
     {
         public List<string> Ints = [], Floats = [], Bools = [], Strs = [];
-        public string? Tags;
-        public Scope Clone() => new() { Ints = [.. Ints], Floats = [.. Floats], Bools = [.. Bools], Strs = [.. Strs], Tags = Tags };
+        public string? Tags, Long;
+        public Scope Clone() => new() { Ints = [.. Ints], Floats = [.. Floats], Bools = [.. Bools], Strs = [.. Strs], Tags = Tags, Long = Long };
     }
 
     private bool P(double p) => _r.NextDouble() < p;
@@ -120,6 +127,8 @@ internal sealed class FuzzGenerator(int seed)
         if (d <= 0 || P(0.4))
             return s.Floats.Count > 0 && P(0.6) ? Pick(s.Floats) : Pick(FloatLits);
         string a() => Float(s, d - 1);
+        if (P(0.06)) return $"max({Str(s)}, {a()})"; // a string as a number: parses, or fails to evaluate
+        if (P(0.03)) return $"min({(s.Bools.Count > 0 ? Pick(s.Bools) : "true")}, {a()})"; // a bool is never a number
         return _r.Next(6) switch
         {
             0 => $"({a()} + {a()})",
@@ -141,7 +150,7 @@ internal sealed class FuzzGenerator(int seed)
             {
                 case 0 when s.Bools.Count > 0: return Pick(s.Bools);
                 case 1: return $"({Int(s, 1)} {Pick(Cmp)} {Int(s, 1)})";
-                case 2: return $"({Float(s, 1)} {Pick(Cmp)} {Float(s, 1)})";
+                case 2: return $"({(P(0.15) ? Str(s) : Float(s, 1))} {Pick(Cmp)} {Float(s, 1)})";
                 case 3: return $"({Str(s)} {(P(0.5) ? "==" : "!=")} {Str(s)})";
                 case 4 when s.Tags is not null: return $"({Str(s)} in {s.Tags})";
                 case 5 when s.Tags is not null: return P(0.5) ? $"is_empty({s.Tags})" : P(0.5) ? $"({s.Tags} subset_of {{{Str(s)}, {Str(s)}}})" : $"({{{Str(s)}}} subset_of {s.Tags})";
@@ -164,8 +173,8 @@ internal sealed class FuzzGenerator(int seed)
     public FSpec Generate()
     {
         var decls = new StringBuilder();
-        decls.AppendLine("  msg M0(id: Id, a: Int, b: Int, f: Float, s: Str, flag: Bool)");
-        decls.AppendLine("  msg M1(id: Id, a: Int, s: Str)");
+        decls.AppendLine("  msg M0(id: Id, a: Int, b: Int, f: Float, s: Str, flag: Bool, dv: Double, dc: Decimal)");
+        decls.AppendLine("  msg M1(id: Id, a: Int, s: Str, n: Int64)");
         decls.AppendLine("  msg ApprovalGranted(id: Id, role: Str, payload_hash: Hash)");
         decls.AppendLine("  msg Out(v: Int, ok: Bool)");
         decls.AppendLine("  role Boss { sla: 4h on_timeout -> default_reject }");
@@ -190,7 +199,12 @@ internal sealed class FuzzGenerator(int seed)
         decls.AppendLine($"  decision U0(p: Int, q: Float) -> Float by utility {{ {(P(0.5) ? $"require p > {Pick(IntLits)} " : "")}maximize {weight} * linear(p, 0.0..100.0) + 0.5 * linear(q, 0.0..1.0) }}");
 
         var ints = new[] { "0", "0", "1", "-1", "100" };
-        var state = $"x: Int = {Pick(ints)} y: Int = {Pick(ints)} z: Float = 0.0 b: Bool = {(P(0.5) ? "true" : "false")} " +
+        // Defaults are not coerced to the declared type: a whole-number Float/Double default stays an int, and an
+        // Int field with a fractional default starts as a double.
+        var xDefault = P(0.06) ? Pick(new[] { "1.5", "2.0" }) : Pick(ints);
+        var zDefault = P(0.25) ? Pick(new[] { "0", "1" }) : "0.0";
+        var wDefault = P(0.2) ? "0" : "0.0";
+        var state = $"x: Int = {xDefault} y: Int = {Pick(ints)} z: Float = {zDefault} w: Double = {wDefault} b: Bool = {(P(0.5) ? "true" : "false")} " +
                     $"s: Str = {(P(0.5) ? "\"\"" : "\"A\"")} tags: Set<Str> = {(P(0.7) ? "{}" : "{\"A\"}")}";
 
         var handlers = new List<FHandler>();
@@ -200,22 +214,22 @@ internal sealed class FuzzGenerator(int seed)
         for (int i = 0; i < nh; i++)
         {
             var kind = _r.Next(i == 0 ? 2 : 3);
-            var scope = new Scope { Ints = ["x", "y"], Floats = ["z"], Bools = ["b"], Strs = ["s", "id"], Tags = "tags" };
+            var scope = new Scope { Ints = ["x", "y"], Floats = ["z", "w"], Bools = ["b"], Strs = ["s", "id"], Tags = "tags" };
             string param, msg, from;
             if (kind == 2) { param = "g"; msg = "ApprovalGranted"; from = "Boss"; scope.Strs.AddRange(["g.role", "g.payload_hash", "g.id"]); }
-            else if (kind == 0) { param = "m"; msg = "M0"; from = "Ext"; scope.Ints.AddRange(["m.a", "m.b"]); scope.Floats.Add("m.f"); scope.Strs.AddRange(["m.s", "m.id"]); scope.Bools.Add("m.flag"); }
-            else { param = "m"; msg = "M1"; from = "Ext"; scope.Ints.Add("m.a"); scope.Strs.AddRange(["m.s", "m.id"]); }
+            else if (kind == 0) { param = "m"; msg = "M0"; from = "Ext"; scope.Ints.AddRange(["m.a", "m.b"]); scope.Floats.AddRange(["m.f", "m.dv", "m.dc"]); scope.Strs.AddRange(["m.s", "m.id"]); scope.Bools.Add("m.flag"); }
+            else { param = "m"; msg = "M1"; from = "Ext"; scope.Ints.Add("m.a"); scope.Strs.AddRange(["m.s", "m.id"]); scope.Long = "m.n"; }
             if (!used.Add(msg)) continue; // one handler per message type (the kernel routes to the first match)
             var body = Body(scope, 0, ref emits);
             handlers.Add(new FHandler(param, msg, from, P(0.15), body));
         }
 
-        var st = new Scope { Ints = ["a.x", "a.y"], Floats = ["a.z"], Bools = ["a.b"], Strs = ["a.s"], Tags = "a.tags" };
+        var st = new Scope { Ints = ["a.x", "a.y"], Floats = ["a.z", "a.w"], Bools = ["a.b"], Strs = ["a.s"], Tags = "a.tags" };
         var invs = new List<(string, string)>();
         int ni = _r.Next(2, 6);
         for (int i = 0; i < ni; i++)
         {
-            var e = _r.Next(8) switch
+            var e = _r.Next(9) switch
             {
                 0 => $"a.x >= {Pick(IntLits)}",
                 1 => "a.x <= a.y",
@@ -224,6 +238,7 @@ internal sealed class FuzzGenerator(int seed)
                 4 => $"(a.s == \"A\") implies (a.y >= {Pick(IntLits)})",
                 5 => $"a.z >= {Pick(FloatLits)}",
                 6 => $"size(a.tags) <= {_r.Next(0, 3)}",
+                7 => $"a.w {Pick(Cmp)} {Pick(FloatLits)}",
                 _ => Bool(st, 2)
             };
             invs.Add(($"I{i}", e));
@@ -242,7 +257,7 @@ internal sealed class FuzzGenerator(int seed)
                 _ => Bool(o, 1)
             };
         }
-        return new FSpec(seed, decls.ToString(), P(0.2), state, handlers, invs, guarantee);
+        return new FSpec(seed, decls.ToString(), P(0.2), state, handlers, invs, guarantee, guarantee is not null && P(0.2));
     }
 
     private List<FStmt> Body(Scope s, int depth, ref bool emits)
@@ -253,10 +268,13 @@ internal sealed class FuzzGenerator(int seed)
         {
             int k = _r.Next(100);
             bool top = depth == 0;
+            // Int64 payloads are ints in the int range and longs (computed in doubles) beyond it.
+            if (s.Long is not null && P(0.03)) { list.Add(new FSimple($"require {s.Long} {Pick(Cmp)} {Pick(IntLits)}")); continue; }
             if (k < 14) list.Add(new FSimple($"require {Bool(s, 2)}"));
             else if (k < 22) list.Add(new FSimple($"x = {Int(s, 2)}"));
             else if (k < 30) list.Add(new FSimple($"y = {Int(s, 2)}"));
-            else if (k < 34) list.Add(new FSimple($"z = {Float(s, 2)}"));
+            else if (k < 32) list.Add(new FSimple($"z = {Float(s, 2)}"));
+            else if (k < 34) list.Add(new FSimple($"w = {Float(s, 2)}"));
             else if (k < 40) list.Add(new FSimple($"b = {Bool(s, 2)}"));
             else if (k < 43) list.Add(new FSimple($"s = {Str(s)}"));
             else if (k < 49) list.Add(new FSimple($"tags += {Str(s)}"));
@@ -311,8 +329,13 @@ internal sealed class FuzzExecutor
         1000, 1000000, int.MaxValue - 1, int.MaxValue
     ];
     private static readonly double[] FloatPool =
-        [0.0, -0.0, 0.5, 1.0, -1.0, 1.5, -1.5, 0.65, 0.64, 100.0, 2147483647.0, 2147483648.0, -2147483648.0, 1e16, -1e16, 1e-9, 3.25];
-    private static readonly string[] StrPool = ["A", "B", "", "k1", "k2", "Boss", "zz", "True"];
+    [
+        0.0, -0.0, 0.5, 1.0, -1.0, 1.5, -1.5, 0.65, 0.64, 100.0, 2147483647.0, 2147483648.0, -2147483648.0, 1e16, -1e16, 1e-9, 3.25,
+        1e308, -1e308, double.MaxValue, 8.98846567431158e307
+    ];
+    private static readonly long[] LongPool =
+        [0, 1, -1, int.MaxValue, (long)int.MaxValue + 1, int.MinValue, (long)int.MinValue - 1, 1L << 53, (1L << 53) + 1, long.MaxValue, long.MinValue];
+    private static readonly string[] StrPool = ["A", "B", "", "k1", "k2", "Boss", "zz", "True", "2.5", "-0", "1e400", "NaN", "abc"];
 
     private readonly OrgSpec _spec;
     private readonly ActorDecl _actor;
@@ -499,10 +522,11 @@ internal sealed class FuzzExecutor
         switch (type)
         {
             case "Int": return r.NextDouble() < 0.8 ? Pick(r, IntPool) : r.Next(-300, 300);
-            case "Float":
-                // The runtime decodes payloads by declared type (OrgValueTypes.CoerceEnvelope before dispatch), so a
-                // Float field always reaches the kernel as a double, whole-number values included.
-                return Pick(r, FloatPool);
+            case "Float" or "Double" or "Decimal":
+                // The runtime decodes payloads by declared type (OrgValueTypes.CoerceEnvelope before dispatch), so these
+                // fields always reach the kernel as doubles, whole-number values included.
+                return OrgValueTypes.Coerce(type == "Decimal" && r.NextDouble() < 0.3 ? (object)0.1m : Pick(r, FloatPool), type);
+            case "Int64": return OrgValueTypes.Coerce(Pick(r, LongPool), type);
             case "Bool": return r.NextDouble() < 0.5;
             case "Id": return r.NextDouble() < 0.7 ? key : Pick(r, StrPool);
             default: return Pick(r, StrPool);
