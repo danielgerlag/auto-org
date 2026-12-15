@@ -272,14 +272,22 @@ def test_bedrock_driver_rejects_foundry_modes():
         }}}})
 
 
-def test_deepagents_bedrock_tier_is_not_routed_to_foundry():
+@pytest.mark.parametrize("tier_cfg", [
+    {"provider": "bedrock", "deployment": "amazon.nova-lite-v1:0"},
+    {"provider": "deepagents", "backend_provider": "bedrock", "deployment": "amazon.nova-lite-v1:0"},
+])
+def test_deepagents_bedrock_tier_is_not_routed_to_foundry(monkeypatch, tier_cfg):
+    from unittest.mock import Mock
+
     from autoorg.deepagents_driver import build_deepagents_model
-    try:
-        build_deepagents_model({"provider": "bedrock", "deployment": "amazon.nova-lite-v1:0"}, "")
-    except ImportError as exc:
-        assert "bedrock" in str(exc).lower()
-    except ValueError as exc:
-        raise AssertionError(f"Bedrock tier was routed to Foundry: {exc}") from exc
+
+    settings = BedrockSettings(region="us-east-1")
+    model = object()
+    build_bedrock = Mock(return_value=model)
+    monkeypatch.setattr("autoorg.bedrock_drivers.build_chat_bedrock", build_bedrock)
+
+    assert build_deepagents_model(tier_cfg, "", bedrock_settings=settings) is model
+    build_bedrock.assert_called_once_with(tier_cfg, settings)
 
 
 def test_routing_judge_skips_foundry_when_tier_is_bedrock():
