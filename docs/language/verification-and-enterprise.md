@@ -35,6 +35,7 @@ verify EnterpriseSafety {
 - **`world_emit <ExternalName> : <MsgType> -> <TargetActor>`**: Declares an external stimulus injected by the environment during state-space exploration.
 - **`invariant <Name>: always forall <var> in <Actor>: <expr>`**: Safety invariant checked across every reachable state for every instance of `<Actor>`. Inside `<expr>`, `<var>.escalated` checks whether that instance's key has been escalated.
 - **`invariant <Name>: always <expr>`**: Global safety invariant without an actor quantifier, typically over `correlation_cost` or `correlation_tokens`.
+- **`conservation <Name>: <sum> == <sum>`**: Unbounded equality over actor state and pending internal messages. Each side adds one or more `sum(Actor.field)` or `in_transit(Message.field)` terms with `+`. Fields must be declared `Int`, and at least one actor term is required. Use `aorg prove` or `--backend induction`; see [cross-actor conservation](/verification#cross-actor-conservation) for the fragment and delivery assumptions.
 - **`temporal <Name>: eventually forall <var> in <Actor>: <expr>`**: Liveness property checked on terminal states and strongly connected cycles, under weak fairness per class (below).
 
 #### Fairness
@@ -80,7 +81,7 @@ Count bounds (`MaxWorldInputsPerKey`, `MaxAgentEmitsPerActivation`, `MaxAgentSte
 
 After a complete exploration, `aorg verify` prints a `[COVER]` line and a warning for each handler that never ran or never got past its guards, each `if` branch never taken, each decision row never selected, and each invariant whose `implies` antecedent never held in any reachable state. A vacuous invariant passes trivially, so treat it as a missing test. Use `--fail-on-vacuity` or `FailOnVacuity: {true}` to make it a failure. `aorg build` records vacuous invariants in the proof certificate, where they block `strict_formal` unless the same invariant is proved unboundedly (see [When is a proof `strict_formal`?](/verification#when-is-a-proof-strict-formal)).
 
-`aorg verify` checks these clauses within `bounds`. `aorg prove` (or `aorg verify --backend induction`) proves every `invariant ... forall <var> in <Actor>` **without bounds** — for all keys, all payload values and all interleavings — by induction over actor turns, prints counterexamples to induction with solver-checked strengthening lemmas, and reports real bugs as traces from the initial state. `bounds` and `world_emit` are not needed for it. Global and `temporal` clauses stay bounded-only. See [Unbounded proofs](/verification#unbounded-proofs-aorg-prove).
+`aorg verify` checks invariants and temporal clauses within `bounds`. `aorg prove` (or `aorg verify --backend induction`) attempts `invariant ... forall <var> in <Actor>` and `conservation` **without bounds** by induction over actor turns. Declare conservation in the root organization, not a domain module. Global `invariant` and `temporal` clauses stay bounded-only. See [Unbounded proofs](/verification#unbounded-proofs-aorg-prove).
 
 ---
 
@@ -231,4 +232,4 @@ migrate from "1.0.0" {
 | `init` | `init <new_field> = <expr>` | Evaluates `<expr>` against the actor's v1 state fields and assigns the result to `<new_field>`. |
 | `drop` | `drop <old_field>` | Explicitly discards a removed v1 field (must not still exist in the v2 actor state). |
 
-Fields that keep the same name and type across versions are preserved automatically without needing an explicit operation. Processed envelope deduplication IDs and stashed envelopes are always preserved across migration. See `AORG025` in [Diagnostics](/language/expressions-and-diagnostics#static-diagnostic-code-index-aorg001-aorg029).
+Fields that keep the same name and type across versions are preserved automatically without needing an explicit operation. Processed envelope deduplication IDs and stashed envelopes are always preserved across migration. See `AORG025` in [Diagnostics](/language/expressions-and-diagnostics#static-diagnostic-code-index-aorg001-aorg030).

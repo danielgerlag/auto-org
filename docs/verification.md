@@ -286,6 +286,28 @@ domain Fulfillment from "./domains/fulfillment.aorg" {
 
 Legacy tag-only `assumes: [X]` / `guarantees: [X]` keep working for `aorg verify`; `aorg prove` treats `assumes: [X]` as the predicate of a peer `guarantee X: ...` when one exists, and otherwise reports the tag as not semantically checked.
 
+### Cross-actor conservation
+
+`aorg prove examples/Conservation/transfer.aorg` checks this equation after **every logical kernel step**, not just when queues are empty:
+
+```text
+conservation Balanced: sum(Sender.debited) == sum(Receiver.credited) + in_transit(Credit.amount)
+```
+
+`sum` ranges over all materialized instances of one actor. `in_transit` sums one field of all outstanding **internal** envelopes of that message type, across destinations. It is ghost state, not another runtime counter. Each side is a nonempty `+`-separated list of these terms, with at least one actor field in the equation. The sums are mathematical integers. Keys, payload combinations, interleavings, pending counts and execution length have no exploration bound.
+
+**Proof rule.** Begin with no pending envelopes. Each actor's defaults must independently contribute zero to left minus right, since keys can be created in any order. For each handler the solver chooses arbitrary Int32 fields and input, even values no producer can reach. All untouched keys and envelopes cancel. Compare the signed contribution of the old fields and one consumed message with the new fields and every emitted envelope. A guarded emit captures its arguments *at that statement*, once per target, including repeated targets. Forwarding replaces one envelope with another. The encoder uses checked Int32 `+`/`-`, runtime unary negation and short-circuit conditions; it sign-extends individual terms before computing the local sums. Unlike exploring a fixed mailbox, this argument also covers arbitrarily many transfers to the same key.
+
+**Rejection matters.** A failed `require` or arithmetic error rolls back all writes and staged emits. Retaining the input is a stutter; even discarding it must preserve the equation. A receiver that simply adds the amount can overflow and lose a transfer. The example re-emits it instead. That can repeat forever: the claim proves neither settlement nor fairness. A satisfiable local counterexample is `NOT INDUCTIVE`, not necessarily a reachable bug. The proof does not assume other invariants, bounds or domain contracts.
+
+**Supported fragment and assumptions:**
+
+- Fixed actor-only code, serial singleton or `Id`-keyed actors, Int32 state/defaults, `Int` and opaque `Id` message fields. Handlers use state assignments, `require`, `if`/`else`, and typed `emit`. Numeric expressions use integer literals, fields, unary minus, `+` and `-`; guards compare numbers and combine booleans. IDs can be routed or copied, not used to branch. No agents, roles, budgets, migration, reentrancy, timers, stash, effects, or actor-local invariants on tracked receivers.
+- External ingress must enforce sender identity and `OrgValueTypes.CoercePayload`. Any externally callable handler needs a leading numeric `require` per `Int` field (for example `require d.amount > 0`, with the field on the left of `<`, `<=`, `>` or `>=`). A missing or null field aborts the untracked input before it can commit. Tracked types cannot be world inputs or accept external senders; every tracked target must be an authorized actor. A missing route is unsupported, never credited as delivery.
+- One logical envelope per committed outbox entry, no transport loss, fabrication or extra deliveries. A retry of the same logical envelope must be deduplicated; a retained message is counted only once. The theorem is about the .NET kernel model, **not** an exactly-once transport, crash recovery, persisted-state upgrade or distributed transaction proof. Unsupported constructs, solver errors and missing proofs do not pass.
+
+Use `aorg verify` or `aorg build` **with `--backend induction`** to run bounded checks of the other clauses and then discharge conservation. Direct BFS, domain projection, TLA+ and bounded symbolic backends reject the claim. The certificate records it under its verify block as `kind: "conservation"`, `scope: "unbounded"`, `fuzzValidated: false`. It cannot earn `strict_formal`. .NET `DevBfs` requires explicit matching evidence (still unsigned development trust); Python rejects these bundles. The law, IR and abstraction bind the equation, and the contract includes `REQUIRES:conservation-v1:<IR digest>` so older readers cannot silently erase it and different programs cannot hot-swap onto existing state. Specs without claims keep their legacy encoding.
+
 ### What stays bounded
 
 `aorg prove` reports these as bounded-only (covered by layer 3): global `always <expr>` invariants over `correlation_cost`/`correlation_tokens`, `temporal` (`eventually`) liveness properties, and invariants that use constructs the encoding does not support (for example `<var>.escalated`) — those are reported as `UNSUPPORTED`, never as proven.
@@ -330,7 +352,7 @@ The tier is derived, never chosen. A certificate is `strict_formal` only when ev
 `aorg build --backend induction` runs `aorg prove` after the bounded checks and records an `induction` engine run plus one property result per obligation, with `scope: "unbounded"` and `engine: "induction"`. Invariant obligations are recorded under each `verify` block that declares the invariant, so they line up with the bounded results; contracts are recorded under their `Domain.Contract` name with kind `guarantee` or `assumption`.
 
 - A `VIOLATED` obligation (a real bug) fails the build.
-- Unsupported, unknown, not-inductive and undischarged obligations are recorded as `skipped`. They are informational and don't block the tier.
+- Unsupported, unknown, not-inductive and undischarged obligations are recorded as `skipped` for per-actor invariants and contracts. [Conservation](#cross-actor-conservation) is induction-only: a missing or unproved claim fails the build.
 - Proved invariants, guarantees and assumptions carry `fuzzValidated`: whether the spec fits the structural allow-list used by the [differential soundness fuzzer](#prover-soundness-fuzzing). This is **not** a claim that the particular spec was fuzzed or that testing proves the encoder sound. `fuzzValidatedFragment` is true when at least one obligation was proved and every proved obligation qualifies. The engine's `detail` lists exclusions.
 
 `InductionFuzzFragment` covers one or more keyed or singleton actors (optionally reentrant), optional agent senders, any number of `verify` blocks and domains (including assume/guarantee contracts), explicit non-overlapping message sources, and timer and reminder handlers. State types are `Int`, `Float`, `Double`, `Bool`, `Str`, `Set<Str>` and `Set<Role>`. Message fields are scalar (`Id`, `Int`, `Float`, `Double`, `Decimal`, `Int64`, `Bool`, `Str`, `Hash`); set-valued payloads and enums remain outside the fragment. The generator includes `first`, `unique`, `utility`, `collect` and `protocol` decisions. Statements are limited to `require`, assignment, `if`, `decide`, `judge`, `extern`, `call`, `emit`, `stash_until`, `request_approval`, `append`, `curate`, `escalate`, and scheduling or cancelling timers and reminders.

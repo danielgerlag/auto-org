@@ -1,0 +1,224 @@
+using System.Text.Json;
+using AutoOrg.Cli;
+using AutoOrg.Core;
+using AutoOrg.Verify;
+using AutoOrg.Verify.Induction;
+
+namespace AutoOrg.Tests;
+
+public sealed class ConservationProofTests
+{
+    private static readonly string Example = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory,
+        "..", "..", "..", "..", "..", "examples", "Conservation", "transfer.aorg"));
+    private static string Source => File.ReadAllText(Example);
+    private const string Send = "emit Credit(d.destination, d.amount) -> Receiver";
+    private const string Retry = "emit Credit(id, c.amount) -> Receiver";
+    private const string Fits = "c.amount > 0 && credited <= 2147483647 - c.amount";
+
+    private static InductionObligation Prove(string source)
+    {
+        var report = InductiveInvariantProver.Prove(AorgParser.Parse(source), new() { Solver = SmtSolverFactAttribute.Info });
+        return Assert.Single(report.Obligations, o => o.Kind == "conservation");
+    }
+
+    [Fact]
+    public void BindingAndGrammarRejectUnknownOrAmbiguousClaims()
+    {
+        foreach (var bad in new[] { "sum(Missing.debited)", "sum(Sender.none)", "in_transit(Credit.id)", "in_transit(NoMsg.n)" })
+        {
+            var spec = AorgParser.Parse(Source.Replace("sum(Sender.debited)", bad));
+            Assert.Contains(StaticAnalyzer.Analyze(spec), d => d.Code == "AORG030" && d.Message.Contains(bad));
+        }
+        var duplicate = Source.Replace("conservation Balanced:", "invariant Balanced: always true conservation Balanced:");
+        Assert.Contains(StaticAnalyzer.Analyze(AorgParser.Parse(duplicate)), d => d.Code == "AORG030");
+        Assert.Throws<FormatException>(() => AorgParser.Parse(Source.Replace("in_transit(Credit.amount)", "count(Credit)")));
+        Assert.Throws<FormatException>(() => AorgParser.Parse(Source.Replace("sum(Sender.debited)", "sum(Sender.debited) - 1")));
+        Assert.Throws<FormatException>(() => AorgParser.Parse("""org Root { domain Sub from "./transfer.aorg" }""", Path.GetDirectoryName(Example)));
+    }
+
+    [Fact]
+    public async Task OtherEnginesNeverReportSuccessByOmission()
+    {
+        var spec = AorgParser.Parse(Source);
+        var v = Assert.Single(spec.Verifications);
+        Assert.Equal("Unsupported", OrgModelChecker.Verify(spec, v).FailureKind);
+        Assert.False(CompositionalVerifier.Verify(spec, v).Passed);
+        Assert.False(SymbolicBackends.RunZ3Symbolic(spec, v).Passed);
+        Assert.Throws<TlaEmitException>(() => TlaEmitter.EmitTlaModule(spec, v));
+        Assert.Throws<TlaEmitException>(() => TlaEmitter.EmitTlcConfig(spec, v));
+        Assert.False(ProofCertifier.Certify(spec).Passed);
+        var stderr = new StringWriter();
+        Assert.NotEqual(0, await AorgCliRunner.RunAsync(["verify", Example], TextWriter.Null, stderr));
+        Assert.Contains("--backend induction", stderr.ToString());
+    }
+
+    [SmtSolverFact]
+    public async Task CliAndBundleBindTheUnboundedClaimWithoutStrictCredit()
+    {
+        var output = new StringWriter();
+        Assert.Equal(0, await AorgCliRunner.RunAsync(["prove", Example, "--json"], output, TextWriter.Null));
+        using var json = JsonDocument.Parse(output.ToString());
+        Assert.True(json.RootElement.GetProperty("SolverQueries").GetInt32() >= 2);
+        Assert.Equal("Proved", json.RootElement.GetProperty("Obligations")[0].GetProperty("Status").GetString());
+
+        var spec = AorgParser.Parse(Source);
+        var result = ProofCertifier.Certify(spec, "induction");
+        Assert.True(result.Passed, string.Join("; ", result.Failures));
+        var cert = result.Certificate!;
+        var proof = Assert.Single(cert.Properties, p => p.Kind == "conservation");
+        Assert.Equal("Ledger.Balanced", $"{proof.Verify}.{proof.Name}");
+        Assert.True(proof.IsUnbounded);
+        Assert.False(proof.FuzzValidated);
+        Assert.False(Assert.Single(cert.Engines, e => e.Name == "induction").FuzzValidatedFragment);
+        Assert.Contains(cert.StrictFormalBlockers(), b => b.Contains("conservation"));
+        var bundle = ProofCertifier.Seal(spec, Source, cert);
+        var manifest = bundle.ToManifestJson();
+        var loaded = OrgBundle.FromManifestJson(manifest, ProofPolicy.DevBfs);
+        Assert.Equal("Balanced", Assert.Single(loaded.Spec.Verifications[0].ConservationClaims).Name);
+        Assert.Throws<OrgBundleIntegrityException>(() => loaded.VerifyIntegrity(ProofPolicy.StrictFormal));
+        Assert.Throws<OrgBundleIntegrityException>(() => ProofCertifier.Seal(spec, Source, cert with { Properties = [] })
+            .VerifyIntegrity(ProofPolicy.DevBfs));
+
+        var altered = AorgParser.Parse(Source.Replace("in_transit(Credit.amount)", "in_transit(Debit.amount)"));
+        Assert.NotEqual(cert.LawSha256, OrgBundle.ComputeHashes(altered).LawSha256);
+        Assert.NotEqual(cert.AbstractionSha256, OrgBundle.ComputeAbstractionSha256(altered));
+        Assert.NotEqual(cert.IrSha256, OrgBundle.ComputeIrSha256(altered));
+        Assert.Equal("REDEPLOY_REQUIRED", StateMigrator.ClassifyUpgrade(spec, altered).Classification);
+        var old = spec with { Verifications = [spec.Verifications[0] with { Conservations = null }] };
+        Assert.NotEqual(cert.ContractSha256, OrgBundle.ComputeHashes(old).ContractSha256);
+        Assert.DoesNotContain("\"conservations\"", OrgBundle.Build(old, "").ToManifestJson());
+    }
+
+    [SmtSolverFact]
+    public void AnyUnbalancedLocalDeltaFailsEvenBeyondTheBfsBounds()
+    {
+        foreach (var (from, to) in new[]
+        {
+            (Send, ""), (Send, Send + ", Receiver"), (Send, Send + " " + Send),
+            (Send, "emit Credit(d.destination, d.amount - 1) -> Receiver"),
+            (Retry, ""), (Retry, "require false"), (Retry, Retry + " require false"),
+            (Fits, "true"), (Fits, "c.amount > 0"),
+            ("credited = credited + c.amount", "credited = credited + 1"),
+            ("debited: Int = 0", "debited: Int = 1")
+        })
+        {
+            var ob = Prove(Source.Replace(from, to));
+            Assert.True(ob.Status == InductionStatus.NotInductive, $"{from} -> {to}: {ob}");
+            if (from == Fits || to.Contains("require false")) Assert.Contains("rollback", ob.Detail);
+        }
+        var lost = AorgParser.Parse(Source.Replace(Retry, ""));
+        Assert.Contains(ProofCertifier.Certify(lost, "induction").Failures, f => f.Contains("CONSERVATION FAIL"));
+    }
+
+    [SmtSolverFact]
+    public void RejectsOpenTransitAndUnmodeledSteps()
+    {
+        foreach (var (from, to) in new[]
+        {
+            ("from Sender | Receiver", "from Sender | Receiver | Client"),
+            ("from Sender | Receiver", "from Receiver"),
+            ("world_emit Client: Debit -> Sender", "world_emit Client: Credit -> Receiver"),
+            (Send, "emit Credit(d.destination, d.amount) -> External"),
+            ("require d.amount > 0", ""), (Send, "emit Credit(d.destination) -> Receiver"),
+            (Retry, "stash_until false"), ("actor Receiver", "reentrant actor Receiver"),
+            ("conservation Balanced:", "invariant Cap: always forall r in Receiver: r.credited < 42 conservation Balanced:"),
+            ("sum(Sender.debited)", "sum(Sender.missing)"), ("debited: Int = 0", "debited: Int = 0.0")
+        })
+        {
+            var ob = Prove(Source.Replace(from, to));
+            Assert.True(ob.Status == InductionStatus.Unsupported, $"{from} -> {to}: {ob}");
+        }
+    }
+
+    [SmtSolverFact]
+    public void AFullInt32ModulusOfExtraEmissionsIsNotZero()
+    {
+        var source = Source.Replace(Send, """
+            emit Credit(d.destination, 2147483647) -> Receiver, Receiver
+            emit Credit(d.destination, 2) -> Receiver
+            """).Replace("debited = debited + d.amount", "");
+        var spec = AorgParser.Parse(source);
+        var sender = spec.Actors.Single(a => a.Name == "Sender");
+        var envelope = new OrgEnvelope("1", "c", "Client", "Sender", "Debit",
+            new Dictionary<string, object?> { ["id"] = "a", ["destination"] = "x", ["amount"] = 1 });
+        var result = Assert.IsType<Committed>(new OrgStepKernel(spec)
+            .BeginTurn(sender, "a", ActorInstanceState.CreateInitial(sender), envelope).Advance());
+        Assert.Equal(1L << 32, result.Outbox.OfType<EmitMessageOutbox>().Sum(e => (long)(int)e.Payload["amount"]!));
+        Assert.Equal(InductionStatus.NotInductive, Prove(source).Status);
+    }
+
+    [SmtSolverFact]
+    public void SupportsMultipleStagesAndSignedNonzeroDefaultsWithoutAssumingKeysCoincide()
+    {
+        var source = Source.Replace("msg Credit", "msg Hop(id: Id, n: Int) msg Credit")
+            .Replace(Send, "emit Hop(d.destination, d.amount) -> Relay")
+            .Replace("actor Receiver", """
+                actor Relay keyed_by(id: Id) {
+                  state { a: Int = 5 b: Int = 5 }
+                  on h: Hop from Sender { emit Credit(id, h.n) -> Receiver }
+                }
+                actor Receiver
+                """)
+            .Replace("from Sender | Receiver", "from Relay | Receiver")
+            .Replace("sum(Sender.debited)", "sum(Sender.debited) + sum(Relay.a)")
+            .Replace("sum(Receiver.credited)", "sum(Receiver.credited) + sum(Relay.b) + in_transit(Hop.n)");
+        Assert.Equal(InductionStatus.Proved, Prove(source).Status);
+        Assert.Equal(InductionStatus.NotInductive, Prove(source.Replace("id, h.n", "id, -h.n")).Status);
+    }
+
+    [SmtSolverFact]
+    public void ExactGhostTotalsMatchKernelAcrossKeysOverflowRollbackAndReplay()
+    {
+        // Remove the producer's overflow guard: checked overflow after staging an emit discards both.
+        var source = Source.Replace(Send, "").Replace("require debited <= 2147483647 - d.amount", Send);
+        Assert.Equal(InductionStatus.Proved, Prove(source).Status);
+        var spec = AorgParser.Parse(source);
+        var kernel = new OrgStepKernel(spec);
+        var states = new Dictionary<(string Actor, string Key), ActorInstanceState>();
+        var pending = new List<OrgEnvelope>();
+        int seq = 0;
+
+        StepOutcome Deliver(OrgEnvelope env)
+        {
+            var actor = spec.Actors.Single(a => a.Name == env.Target);
+            var msg = spec.Messages.Single(m => m.Name == env.MsgType);
+            env = env with { Payload = OrgValueTypes.CoercePayload(env.Payload, msg) };
+            var key = OrgStepKernel.ResolveEntityKey(actor, env.Payload);
+            var state = states.GetValueOrDefault((actor.Name, key)) ?? ActorInstanceState.CreateInitial(actor);
+            var outcome = kernel.BeginTurn(actor, key, state, env).Advance();
+            if (outcome is Committed commit)
+            {
+                states[(actor.Name, key)] = commit.NewState;
+                foreach (var e in commit.Outbox.OfType<EmitMessageOutbox>())
+                    pending.Add(new OrgEnvelope((++seq).ToString(), "c", actor.Name, e.Target, e.MsgType, e.Payload));
+            }
+            long Total(string name, string field) => states.Where(s => s.Key.Actor == name).Sum(s => (long)(int)s.Value.Fields[field]!);
+            Assert.Equal(Total("Sender", "debited"), Total("Receiver", "credited") + pending.Sum(e => (long)(int)e.Payload["amount"]!));
+            return outcome;
+        }
+
+        StepOutcome Submit(string id, string to, object? amount) => Deliver(new OrgEnvelope((++seq).ToString(), "c",
+            "Client", "Sender", "Debit", new Dictionary<string, object?> { ["id"] = id, ["destination"] = to, ["amount"] = amount }));
+        OrgEnvelope Take(int i)
+        {
+            var e = pending[i];
+            pending.RemoveAt(i);
+            return e;
+        }
+
+        Assert.IsType<Committed>(Submit("a", "x", int.MaxValue));
+        Assert.IsType<ContractViolation>(Submit("a", "x", 1));
+        Assert.IsType<GuardBlocked>(Submit("b", "x", int.MinValue));
+        Assert.IsType<ContractViolation>(Submit("b", "x", null));
+        Assert.Throws<OrgValueTypeException>(() => Submit("b", "x", 1L + int.MaxValue));
+        Assert.IsType<Committed>(Submit("b", "x", 2));
+        Assert.IsType<Committed>(Submit("c", "y", 7));
+        var first = Take(2);
+        Assert.IsType<Committed>(Deliver(first));
+        Assert.IsType<DuplicateEnvelopeIgnored>(Deliver(first));
+        Assert.IsType<Committed>(Deliver(Take(0)));
+        Assert.IsType<Committed>(Deliver(Take(0)));
+        Assert.Equal("Receiver", Assert.Single(pending).Sender);
+        Assert.Equal(2, pending[0].Payload["amount"]);
+    }
+}

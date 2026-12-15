@@ -197,12 +197,52 @@ public sealed record PolicyDecl(string Name, IReadOnlyList<PolicyRule> Rules);
 public sealed record ExternalEmitSpec(string ExternalName, string MsgType, string TargetActor);
 public sealed record NamedAssertion(string Name, string QuantifierVar, string TargetCollection, Expr Predicate);
 
+public sealed record ConservationTerm(string Owner, string Field, bool InTransit)
+{
+    public override string ToString() => $"{(InTransit ? "in_transit" : "sum")}({Owner}.{Field})";
+}
+
+public sealed record ConservationDecl(string Name, IReadOnlyList<ConservationTerm> Left, IReadOnlyList<ConservationTerm> Right)
+{
+    public const string RequiresInduction = "Conservation claims require `aorg prove` or `--backend induction`.";
+
+    public string? BindingError(OrgSpec spec, VerifyDecl block)
+    {
+        if (spec.Verifications.Count(v => v.Name == block.Name) != 1 ||
+            block.ConservationClaims.Count(c => c.Name == Name) != 1 ||
+            block.Invariants.Concat(block.Temporals).Any(p => p.Name == Name))
+            return $"Ambiguous property name '{block.Name}.{Name}'.";
+        if (Left.Count == 0 || Right.Count == 0 || !Left.Concat(Right).Any(t => !t.InTransit))
+            return "Conservation needs two nonempty sums and at least one actor field.";
+        foreach (var t in Left.Concat(Right))
+        {
+            var types = t.InTransit
+                ? spec.Messages.Where(m => m.Name == t.Owner).SelectMany(m => m.Fields).Where(f => f.Name == t.Field).Select(f => f.TypeName)
+                : spec.Actors.Where(a => a.Name == t.Owner).SelectMany(a => a.StateFields).Where(f => f.Name == t.Field).Select(f => f.TypeName);
+            if (types.ToArray() is not ["Int"])
+                return $"{t} must reference a unique declared Int {(t.InTransit ? "message" : "state")} field.";
+        }
+        return null;
+    }
+
+    public override string ToString() => $"{string.Join(" + ", Left)} == {string.Join(" + ", Right)}";
+}
+
 public sealed record VerifyDecl(
     string Name,
     IReadOnlyDictionary<string, IReadOnlyList<object>> Bounds,
     IReadOnlyList<ExternalEmitSpec> ExternalEmits,
     IReadOnlyList<NamedAssertion> Invariants,
-    IReadOnlyList<NamedAssertion> Temporals);
+    IReadOnlyList<NamedAssertion> Temporals)
+{
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public IReadOnlyList<ConservationDecl>? Conservations { get; init; }
+    [JsonIgnore]
+    public IReadOnlyList<ConservationDecl> ConservationClaims => Conservations ?? [];
+
+    /// <summary>For callers that separately discharge or explicitly report the induction-only claims.</summary>
+    public VerifyDecl BoundedPart() => ConservationClaims.Count == 0 ? this : this with { Conservations = null };
+}
 
 public sealed record LearnDecl(
     string Name,

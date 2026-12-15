@@ -101,6 +101,7 @@ public sealed class AorgLspServerTests
                 bounds { Id: {"T1"} amount: {50, 250} MaxMailboxes: {3} MaxAgentSteps: {1} }
                 world_emit Customer : Pay -> PayActor
                 invariant ManagerOver100: always forall p in PayActor: (p.paid && p.amount > 100) implies (Manager in p.approvals)
+                conservation Ledger: sum(PayActor.amount) == in_transit(Pay.amount)
               }
             }
             """;
@@ -123,6 +124,9 @@ public sealed class AorgLspServerTests
         using (var diag = await ReadFrameAsync(rx))
         {
             var diags = diag.RootElement.GetProperty("params").GetProperty("diagnostics").EnumerateArray().ToList();
+            var hint = Assert.Single(diags, d => d.GetProperty("code").GetString() == "AORG_INDUCTION");
+            Assert.Equal(3, hint.GetProperty("severity").GetInt32());
+            Assert.Contains("V.Ledger was not checked", hint.GetProperty("message").GetString());
             var violation = Assert.Single(diags, d => d.GetProperty("code").GetString() == "AORG_VERIFY");
             Assert.Equal(1, violation.GetProperty("severity").GetInt32());
             Assert.Equal(14, violation.GetProperty("range").GetProperty("start").GetProperty("line").GetInt32());

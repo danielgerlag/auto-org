@@ -40,6 +40,13 @@ def _trusted() -> list[str]:
     return [PUBKEY.read_text(encoding="utf-8")]
 
 
+def test_unsupported_conservation_cannot_be_ignored_even_without_proof_policy() -> None:
+    bundle = _signed_bundle()
+    bundle["ir"]["verifications"][0]["conservations"] = [{"name": "Balanced"}]
+    with pytest.raises(OrgBundleIntegrityError, match="Conservation"):
+        verify_bundle_integrity(bundle, ProofPolicy.UNSAFE_UNVERIFIED)
+
+
 def _signed_cert(bundle: dict) -> dict:
     cert, err = open_envelope(bundle["attestation"]["envelope"], [load_public_key_pem(_trusted()[0])])
     assert cert is not None, err

@@ -12,7 +12,7 @@ internal static class ProveCommand
 {
     public const string Usage =
         "aorg prove <spec.aorg> [--depth N] [--no-strengthen] [--propose-cmd \"<command>\"] [--timeout-ms N] [--json]\n" +
-        "  Unbounded proofs: per-actor inductive invariants (all keys, all payload values, all interleavings) and\n" +
+        "  Unbounded proofs: per-actor invariants, cross-actor conservation (including pending messages) and\n" +
         "  assume/guarantee message contracts, via an SMT solver (z3/cvc5 on PATH, Python z3-solver, or AORG_SMT_SOLVER).\n" +
         "  CTIs come with solver-checked strengthening lemmas; --propose-cmd pipes CTIs (JSON on stdin) to an external\n" +
         "  proposer (e.g. an LLM script) whose one-expression-per-line output is solver-checked, never trusted.";
@@ -58,7 +58,7 @@ internal static class ProveCommand
         stdout.WriteLine($"{t.Cyan("[PROVE]")}  {t.Bold(report.OrgName)} — unbounded proofs {t.Dim($"(solver: {report.Solver})")}");
         foreach (var o in report.Obligations)
         {
-            var tag = o.Kind switch { "invariant" => "[INDUCT]", "guarantee" => "[GUAR]  ", "assumption" => "[ASSUME]", _ => "[PROVE] " };
+            var tag = o.Kind switch { "invariant" => "[INDUCT]", "guarantee" => "[GUAR]  ", "assumption" => "[ASSUME]", "conservation" => "[CONSERVE]", _ => "[PROVE] " };
             var status = o.Status switch
             {
                 InductionStatus.Proved => t.Pass("PROVED"),

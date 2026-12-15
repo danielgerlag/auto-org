@@ -34,6 +34,8 @@ public static class ProofCertifier
             throw new ArgumentException($"Unsupported backend '{backend}'. Expected {string.Join(", ", Backends)}.", nameof(backend));
 
         var failures = new List<string>();
+        if (spec.Verifications.Any(v => v.ConservationClaims.Count > 0) && backend != "induction")
+            failures.Add(ConservationDecl.RequiresInduction);
         foreach (var d in StaticAnalyzer.Analyze(spec).Where(d => d.Severity == "ERROR"))
             failures.Add($"[{d.Severity}] {d.Code}: {d.Message}");
         if (failures.Count > 0) return new(null, failures);
@@ -59,10 +61,10 @@ public static class ProofCertifier
 
         foreach (var v in spec.Verifications)
         {
-
+            var bounded = v.BoundedPart();
             if (spec.Domains.Count > 0)
             {
-                var comp = CompositionalVerifier.Verify(spec, v);
+                var comp = CompositionalVerifier.Verify(spec, bounded);
                 if (!comp.Passed)
                 {
                     failures.Add($"[COMP FAIL] {v.Name}: unmatched assumptions [{string.Join(", ", comp.UnmatchedAssumptions)}]");
@@ -72,7 +74,7 @@ public static class ProofCertifier
             }
 
             progress?.Invoke($"Model checking {v.Name} (BFS)...");
-            var rep = OrgModelChecker.Verify(spec, v);
+            var rep = OrgModelChecker.Verify(spec, bounded);
             truncated |= rep.FailureKind == "StateLimitExceeded";
             if (!rep.Passed)
             {
@@ -257,6 +259,16 @@ public static class ProofCertifier
     {
         var report = InductiveInvariantProver.Prove(spec);
         var results = new List<ProofPropertyResult>();
+        foreach (var block in spec.Verifications)
+        {
+            foreach (var claim in block.ConservationClaims)
+            {
+                var subject = $"{block.Name}.{claim.Name}";
+                var proof = report.Obligations.FirstOrDefault(o => o.Kind == "conservation" && o.Subject == subject);
+                if (proof?.Holds != true)
+                    return (null!, results, $"[CONSERVATION FAIL] {subject}: {proof?.Detail ?? "no proof (SMT unavailable)"}");
+            }
+        }
         if (!report.SolverAvailable)
         {
             var why = report.Obligations.FirstOrDefault()?.Detail ?? "no SMT solver";

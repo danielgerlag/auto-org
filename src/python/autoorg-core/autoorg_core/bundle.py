@@ -109,6 +109,8 @@ def verify_bundle_integrity(
     ir = bundle.get("ir")
     if not isinstance(ir, dict) or not ir.get("name"):
         raise OrgBundleIntegrityError("OrgBundle is missing a valid 'ir' specification object.")
+    if any(v.get("conservations") for v in ir.get("verifications") or []):
+        raise OrgBundleIntegrityError("Conservation claims require the .NET induction verifier and kernel.")
 
     name = str(ir["name"])
     claimed_contract = str(bundle.get("contractSha256") or "").strip().lower()

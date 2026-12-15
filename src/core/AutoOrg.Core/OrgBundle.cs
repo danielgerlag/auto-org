@@ -130,6 +130,11 @@ public sealed record OrgBundle(
                 .Append(string.Join(",", fn.Params.Select(p => $"{p.Name}:{p.TypeName}")))
                 .Append(")->").Append(fn.ReturnType).Append(newline);
 
+        // Older readers must fail closed. A different IR also needs a fresh deployment: the proof starts
+        // from defaults and an empty outbox, not the state and in-flight messages of an older program.
+        if (spec.Verifications.Any(v => v.ConservationClaims.Count > 0))
+            contractCanonical.Append("REQUIRES:conservation-v1:").Append(ComputeIrSha256(spec)).Append(newline);
+
         var lawCanonical = new StringBuilder();
         lawCanonical.Append("VERSION:").Append(spec.Version).Append(newline);
         foreach (var m in spec.Memories.OrderBy(x => x.Name, StringComparer.Ordinal))
@@ -173,6 +178,9 @@ public sealed record OrgBundle(
             lawCanonical.Append("VER:").Append(v.Name).Append(':')
                 .Append(string.Join(";", v.Invariants.Select(i => $"{i.Name}:{LawCanonical.Expr(i.Predicate)}")))
                 .Append('|').Append(string.Join(";", v.Temporals.Select(t => $"{t.Name}:{LawCanonical.Expr(t.Predicate)}"))).Append(newline);
+        foreach (var v in spec.Verifications.OrderBy(x => x.Name, StringComparer.Ordinal))
+            foreach (var claim in v.ConservationClaims)
+                lawCanonical.Append("CONSERVATION:").Append(v.Name).Append(':').Append(claim.Name).Append(':').Append(claim).Append(newline);
         foreach (var l in spec.LearnLoops.OrderBy(x => x.Name, StringComparer.Ordinal))
             lawCanonical.Append("LEARN:").Append(l.Name).Append(':')
                 .Append(string.Join(",", l.Targets)).Append(':')
@@ -308,6 +316,23 @@ public sealed record OrgBundle(
 
         if (policy == ProofPolicy.UnsafeUnverified) return;
 
+        if (Spec.Verifications.Any(v => v.ConservationClaims.Count > 0))
+        {
+            if (policy == ProofPolicy.StrictFormal)
+                throw new OrgBundleIntegrityException("Conservation is not eligible for strict_formal.");
+            var (ir, abstraction) = GetProofDigests();
+            if (Attestation?.Certificate is not { Passed: true } evidence ||
+                evidence.IrSha256 != ir || evidence.AbstractionSha256 != abstraction ||
+                evidence.Engines?.Any(e => e.Name == "induction" && e.Completed && e.Passed) != true)
+                throw new OrgBundleIntegrityException("Conservation needs an induction certificate for this exact IR.");
+            foreach (var v in Spec.Verifications)
+                foreach (var claim in v.ConservationClaims)
+                    if (evidence.Properties?.Any(p => p.Verify == v.Name && p.Name == claim.Name &&
+                        p.Kind == "conservation" && p.Engine == "induction" && p.IsUnbounded &&
+                        p.Result == ProofPropertyResults.Proved && p.FuzzValidated == false) != true)
+                        throw new OrgBundleIntegrityException($"Missing conservation proof for {v.Name}.{claim.Name}.");
+        }
+
         if (policy == ProofPolicy.StrictFormal)
         {
             ProofTrustOptions effective;
@@ -406,6 +431,8 @@ public sealed record OrgBundle(
         string? minVerifierVersion)
     {
         var errors = new List<string>();
+        if (Spec.Verifications.Any(v => v.ConservationClaims.Count > 0))
+            errors.Add("Conservation is not eligible for strict_formal.");
         if (!string.Equals(cert.OrgName, Spec.Name, StringComparison.Ordinal)) errors.Add($"issued for org '{cert.OrgName}'");
         if (!string.Equals(cert.ContractSha256, contractSha256, StringComparison.Ordinal)) errors.Add("contract_sha256 mismatch");
         if (!string.Equals(cert.LawSha256, lawSha256, StringComparison.Ordinal)) errors.Add("law_sha256 mismatch");

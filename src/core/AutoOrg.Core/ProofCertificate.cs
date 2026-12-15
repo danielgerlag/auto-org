@@ -147,6 +147,8 @@ public sealed record ProofCertificate(
         if (Coverage.Truncated) b.Add("state-space exploration was truncated");
         if (Coverage.DecisionsSkipped > 0) b.Add($"{Coverage.DecisionsSkipped} decision table(s) were skipped by a solver");
         var props = Properties ?? [];
+        if (props.Any(p => p.Kind == "conservation"))
+            b.Add("conservation proofs are outside the fuzz-validated fragment");
         // A bounded result that held only vacuously is rescued by a fuzz-validated unbounded proof of the same property:
         // the property then holds in every reachable state, not just the (unexercised) bounded ones.
         var unboundedProofs = props.Where(p => p.IsValidatedUnboundedProof).Select(p => $"{p.Verify}.{p.Name}").ToHashSet(StringComparer.Ordinal);

@@ -1547,6 +1547,8 @@ public sealed class AorgParser
                 var subTokens = Tokenize(subSource);
                 var subDir = Path.GetDirectoryName(resolved);
                 sub = new AorgParser(subTokens, subDir, _rootDirectory, _importStack, resolved).ParseOrg();
+                if (sub.Verifications.Any(v => v.ConservationClaims.Count > 0))
+                    throw new FormatException($"Domain '{name}' contains a conservation claim. Declare it in the root org's verify block so it covers all actors.");
             }
             finally
             {
@@ -1798,10 +1800,20 @@ public sealed class AorgParser
         var extEmits = new List<ExternalEmitSpec>();
         var invariants = new List<NamedAssertion>();
         var temporals = new List<NamedAssertion>();
+        var conservations = new List<ConservationDecl>();
 
         while (Peek().Text != "}")
         {
             var itemStart = Peek();
+            if (Match("conservation"))
+            {
+                var claim = ExpectIdent();
+                Expect(":");
+                var left = ParseConservationSum();
+                Expect("==");
+                conservations.Add(Mark(new ConservationDecl(claim, left, ParseConservationSum()), itemStart));
+                continue;
+            }
             int invBefore = invariants.Count, tempBefore = temporals.Count, extBefore = extEmits.Count;
             ParseVerifyItem(bounds, extEmits, invariants, temporals);
             if (invariants.Count > invBefore) Mark(invariants[^1], itemStart);
@@ -1809,7 +1821,26 @@ public sealed class AorgParser
             if (extEmits.Count > extBefore) Mark(extEmits[^1], itemStart);
         }
         Expect("}");
-        return Mark(new VerifyDecl(name, bounds, extEmits, invariants, temporals), verifyStart);
+        return Mark(new VerifyDecl(name, bounds, extEmits, invariants, temporals)
+        {
+            Conservations = conservations.Count == 0 ? null : conservations
+        }, verifyStart);
+    }
+
+    private List<ConservationTerm> ParseConservationSum()
+    {
+        var terms = new List<ConservationTerm>();
+        do
+        {
+            bool transit = Match("in_transit");
+            if (!transit) Expect("sum");
+            Expect("(");
+            var owner = ExpectIdent();
+            Expect(".");
+            terms.Add(new ConservationTerm(owner, ExpectIdent(), transit));
+            Expect(")");
+        } while (Match("+"));
+        return terms;
     }
 
     private void ParseVerifyItem(
@@ -1891,6 +1922,7 @@ public sealed class AorgParser
                     temporals.Add(new NamedAssertion(tname, "__global__", "__global__", ParseExpr()));
                 }
             }
+            else throw new FormatException($"Line {Peek().Line}: Unexpected verify item '{Peek().Text}'");
         }
     }
 

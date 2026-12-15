@@ -381,6 +381,12 @@ public static class AorgCliRunner
         }
         stdout.WriteLine($"{t.Cyan("[STATIC]")} {t.Pass()} {t.Dim($"({diags.Count} warning(s))")}");
 
+        if (spec.Verifications.Any(v => v.ConservationClaims.Count > 0) && backend != "induction")
+        {
+            stderr.WriteLine(ConservationDecl.RequiresInduction);
+            return 1;
+        }
+
         var decProofs = DecisionIntervalProver.VerifyAll(spec);
         foreach (var dp in decProofs)
         {
@@ -391,9 +397,10 @@ public static class AorgCliRunner
 
         foreach (var v in spec.Verifications)
         {
+            var bounded = v.BoundedPart();
             if (spec.Domains.Count > 0)
             {
-                var comp = CompositionalVerifier.Verify(spec, v);
+                var comp = CompositionalVerifier.Verify(spec, bounded);
                 foreach (var dr in comp.Domains)
                 {
                     var dStatus = dr.Passed ? t.Pass() : t.Fail($"FAIL ({dr.ViolatedProperty})");
@@ -407,7 +414,7 @@ public static class AorgCliRunner
                 stdout.WriteLine($"{t.Cyan("[COMP]")}   {t.Pass()} {t.Dim($"({comp.Domains.Count} domains, total_states={comp.TotalExploredStates}, {comp.ElapsedMs}ms)")}");
             }
 
-            var rep = OrgModelChecker.Verify(spec, v, failOnVacuity: failOnVacuity);
+            var rep = OrgModelChecker.Verify(spec, bounded, failOnVacuity: failOnVacuity);
             stdout.WriteLine($"{t.Cyan("[MODEL]")}  {v.Name}: {(rep.Passed ? t.Pass() : t.Fail())} {t.Dim($"(states={rep.ExploredStates}, transitions={rep.TransitionsExplored}, {rep.ElapsedMs}ms)")}");
             if (rep.Coverage is { } cov)
             {
@@ -591,7 +598,9 @@ public static class AorgCliRunner
         stdout.WriteLine($"  {t.Dim("contract_sha256:")} {bundle.ContractSha256}");
         stdout.WriteLine($"  {t.Dim("law_sha256     :")} {bundle.LawSha256}");
         stdout.WriteLine($"  {t.Dim("ir_sha256      :")} {cert.IrSha256}");
-        stdout.WriteLine($"  {t.Dim("attestation    :")} {t.Cyan(cert.Tier)} {t.Dim($"(engine={cert.Engine}, {cert.Coverage.ExploredStates} states, {cert.Coverage.PropertiesChecked} properties, {cert.Coverage.DecisionsTotal} decision table(s))")}");
+        stdout.WriteLine($"  {t.Dim("attestation    :")} {t.Cyan(cert.Tier)} {t.Dim($"(engine={cert.Engine}, {cert.Coverage.ExploredStates} states, {cert.Coverage.PropertiesChecked} bounded properties, {cert.Coverage.DecisionsTotal} decision table(s))")}");
+        foreach (var p in cert.Properties.Where(p => p.Kind == "conservation"))
+            stdout.WriteLine($"  {t.Dim("conservation   :")} {p.Verify}.{p.Name} {p.Result} (unbounded kernel steps, not fuzz-validated)");
         stdout.WriteLine($"  {t.Dim("signature      :")} {(bundle.Attestation?.Envelope is { } env ? $"DSSE ECDSA-P256 keyid={env.Signatures[0].Keyid[..16]}..." : "unsigned (StrictFormal runtimes must re-verify on load)")}");
         if (blockers.Count > 0)
         {
@@ -1103,6 +1112,11 @@ public static class AorgCliRunner
 
         var src = await File.ReadAllTextAsync(specPath, ct);
         var spec = AorgParser.ParseFile(specPath);
+        if (spec.Verifications.Any(v => v.ConservationClaims.Count > 0))
+        {
+            stderr.WriteLine(ConservationDecl.RequiresInduction);
+            return 1;
+        }
         var diags = StaticAnalyzer.Analyze(spec);
         if (diags.Any(d => d.Severity == "ERROR"))
         {

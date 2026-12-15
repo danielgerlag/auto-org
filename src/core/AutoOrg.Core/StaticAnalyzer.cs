@@ -399,6 +399,11 @@ public static class StaticAnalyzer
             }
         }
 
+        foreach (var block in spec.Verifications)
+            foreach (var claim in block.ConservationClaims)
+                if (claim.BindingError(spec, block) is { } error)
+                    diags.Add(new StaticDiagnostic("ERROR", "AORG030", $"{block.Name}.{claim.Name}: {error}"));
+
         return diags;
     }
 

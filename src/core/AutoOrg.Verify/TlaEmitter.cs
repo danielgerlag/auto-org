@@ -484,6 +484,7 @@ public static class TlaEmitter
     /// </param>
     public static string EmitTlaModule(OrgSpec spec, VerifyDecl verify, ITlaValueDomains? domains = null, bool snowcatTyped = false)
     {
+        if (verify.ConservationClaims.Count > 0) throw new TlaEmitException(ConservationDecl.RequiresInduction);
         domains ??= new DerivedDomains(ValueDomains.For(spec, verify));
         var headerSb = new StringBuilder();
         var sb = new StringBuilder();
@@ -1504,6 +1505,7 @@ public static class TlaEmitter
 
     public static string EmitTlcConfig(OrgSpec spec, VerifyDecl verify)
     {
+        if (verify.ConservationClaims.Count > 0) throw new TlaEmitException(ConservationDecl.RequiresInduction);
         var sb = new StringBuilder();
         sb.AppendLine("SPECIFICATION Spec");
         sb.AppendLine("INVARIANT Inv_MailboxLimitExceeded");

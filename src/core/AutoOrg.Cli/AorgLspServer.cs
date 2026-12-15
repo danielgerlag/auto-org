@@ -233,7 +233,13 @@ public sealed class AorgLspServer(Stream input, Stream output)
             if (runModelCheck && decisionsProved && !staticDiags.Any(d => d.Severity == "ERROR"))
             {
                 foreach (var v in spec.Verifications)
-                    diagnostics.AddRange(BuildVerificationDiagnostics(uri, lines, spec, v, OrgModelChecker.Verify(spec, v, EditorMaxStates, maxStatesCap: EditorMaxStates)));
+                {
+                    foreach (var claim in v.ConservationClaims)
+                        diagnostics.Add(Diag(SpanRange(AorgSourceMap.Get(claim), lines)!, 3, "AORG_INDUCTION",
+                            $"{v.Name}.{claim.Name} was not checked in the editor. {ConservationDecl.RequiresInduction}", null));
+                    var report = OrgModelChecker.Verify(spec, v.BoundedPart(), EditorMaxStates, maxStatesCap: EditorMaxStates);
+                    diagnostics.AddRange(BuildVerificationDiagnostics(uri, lines, spec, v, report));
+                }
             }
         }
         catch (Exception ex)

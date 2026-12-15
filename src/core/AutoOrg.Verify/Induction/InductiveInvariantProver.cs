@@ -110,7 +110,7 @@ public sealed record CounterexampleStep(
     IReadOnlyList<ModelBinding> StateAfter);
 
 public sealed record InductionObligation(
-    string Kind,          // "invariant" | "guarantee" | "assumption"
+    string Kind,          // "invariant" | "guarantee" | "assumption" | "conservation"
     string Subject,       // Actor.Invariant | Domain.Guarantee | Domain.Assumption
     InductionStatus Status,
     string Detail,
@@ -259,6 +259,10 @@ public static class InductiveInvariantProver
             // 6. Proofs that used an assumption are only as good as its discharge: propagate failures to a fixpoint
             //    (cyclic A/G is sound when every link holds, by induction over message causality).
             PropagateAssumptionFailures(spec, obligations, ctx.AppliedAssumptions);
+
+            foreach (var block in spec.Verifications)
+                foreach (var claim in block.ConservationClaims)
+                    obligations.Add(ctx.ProveConservation(block, claim));
 
             for (int i = 0; i < obligations.Count; i++)
                 if (obligations[i].Kind == "invariant" && covers.TryGetValue(obligations[i].Subject, out var c))
@@ -467,6 +471,24 @@ public static class InductiveInvariantProver
         }
 
         public void Dispose() => RestartSession();
+
+        public InductionObligation ProveConservation(VerifyDecl block, ConservationDecl claim)
+        {
+            var subject = $"{block.Name}.{claim.Name}";
+            try
+            {
+                return new ConservationProver(spec, claim, Session).Prove(block, subject) with { Covers = [subject] };
+            }
+            catch (EncodingUnsupportedException ex)
+            {
+                return new("conservation", subject, InductionStatus.Unsupported, ex.Message);
+            }
+            catch (SmtSolverException ex)
+            {
+                RestartSession();
+                return new("conservation", subject, InductionStatus.Unknown, "Solver error: " + ex.Message);
+            }
+        }
 
         // ------------------------------------------------------------ encoding of one actor
 

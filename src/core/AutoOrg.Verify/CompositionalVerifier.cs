@@ -29,6 +29,8 @@ public static class CompositionalVerifier
 {
     public static CompositionalVerificationReport Verify(OrgSpec spec, VerifyDecl verify, int maxStatesPerDomain = 100_000)
     {
+        if (verify.ConservationClaims.Count > 0)
+            return new(spec.Name, false, [], [ConservationDecl.RequiresInduction], 0, 0);
         var sw = Stopwatch.StartNew();
         if (spec.Domains.Count == 0)
         {

@@ -272,6 +272,7 @@ internal sealed record SetAdd(string Element, string Condition);
 internal sealed class HandlerRun
 {
     public required SymState Final { get; init; }
+    public required string RolledBack { get; init; }
     public required List<EmitSite> Emits { get; init; }
     public required List<(string Label, SVal Value)> Observables { get; init; }
     /// <summary>True for executions the encoding does not model faithfully; no property is claimed for them.</summary>
@@ -1000,6 +1001,8 @@ internal sealed class SymbolicEncoder
     /// Symbolically executes <paramref name="handler"/> from <paramref name="pre"/>. Rolled-back turns (failed
     /// `require`/`stash_until`/`ensures`, ExternalIrreversible calls binding a result) leave state unchanged, so the
     /// encoding asserts their negation under <paramref name="guard"/> and only committed executions remain.
+    /// <paramref name="includeRollbacks"/> keeps failed requires and evaluation errors as explicit outcomes
+    /// for the conservation fragment (no stash or pre-commit effects).
     /// For reentrant handlers, <paramref name="yieldState"/> supplies the arbitrary committed state the turn is
     /// rebased onto at each suspension point (judge / extern / pre-commit tool call).
     /// </summary>
@@ -1012,7 +1015,8 @@ internal sealed class SymbolicEncoder
         string guard,
         string prefix,
         Func<int, Dictionary<string, SVal>>? yieldState,
-        bool untrustedInput = false)
+        bool untrustedInput = false,
+        bool includeRollbacks = false)
     {
         bool reentrant = actor.IsReentrant || handler.IsReentrant;
         var ctx = new RunCtx(actor, handler, key, payload, guard, prefix, reentrant ? yieldState : null);
@@ -1033,8 +1037,10 @@ internal sealed class SymbolicEncoder
         st = ExecBlock(handler.Body, st, "true", ctx);
         var untrusted = _untrusted;
         _untrusted = null;
-        // Executions that throw (checked overflow, Math.Abs(int.MinValue)) roll the turn back: prune them.
-        foreach (var a in _aborts) _s.Assert(Smt.Not(a));
+        // A rollback stutters on actor state, but can still consume a pending message.
+        var rollback = Smt.Or(_aborts);
+        if (!includeRollbacks)
+            foreach (var a in _aborts) _s.Assert(Smt.Not(a));
         _aborts = null;
         _reach = "true";
         foreach (var (cond, label) in untrusted)
@@ -1042,6 +1048,7 @@ internal sealed class SymbolicEncoder
         return new HandlerRun
         {
             Final = st,
+            RolledBack = rollback,
             Emits = ctx.Emits,
             Observables = ctx.Observables,
             Untrusted = _s.Define($"{prefix}.untrusted", "Bool", Smt.Or(untrusted.Select(u => u.Cond)))
@@ -1088,7 +1095,7 @@ internal sealed class SymbolicEncoder
         switch (stmt)
         {
             case RequireStmt req:
-                Assume(ctx, pc, ToBool(Encode(req.Condition, env)));
+                AbortsWhen(Smt.Not(ToBool(Encode(req.Condition, env))));
                 return st;
 
             case StashUntilStmt su:

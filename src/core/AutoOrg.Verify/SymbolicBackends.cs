@@ -163,6 +163,8 @@ public static class SymbolicBackends
     /// </summary>
     public static SymbolicBackendResult RunZ3Symbolic(OrgSpec spec, VerifyDecl verify)
     {
+        if (verify.ConservationClaims.Count > 0)
+            return new("z3", false, false, ConservationDecl.RequiresInduction, 0);
         var sw = Stopwatch.StartNew();
         var decProofs = DecisionIntervalProver.VerifyAll(spec);
         var failedDec = decProofs.FirstOrDefault(p => !p.Proved);
