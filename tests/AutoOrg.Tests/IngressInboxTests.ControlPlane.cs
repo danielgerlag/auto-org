@@ -184,6 +184,7 @@ public sealed partial class IngressInboxTests
         Assert.True(restored.RequiresFreshState);
         var held = await registry.SaveAsync(restored with { Status = "paused" }, "pause");
         Assert.Equal(isolated.Incarnation, held.Incarnation);
+        await Assert.ThrowsAsync<DeploymentConflictException>(() => registry.DeleteIfCurrentAsync(restored));
         await Assert.ThrowsAsync<DeploymentConflictException>(() => registry.SaveAsync(record, "deploy"));
         await Assert.ThrowsAsync<DeploymentConflictException>(() => registry.SaveAsync(conservation with { ContractSha256 = "different" }, "deploy"));
         await Assert.ThrowsAsync<DeploymentConflictException>(() => registry.SaveAsync(held with { ConservationStoreId = "moved" }, "upgrade:MigrateInPlace"));
@@ -193,9 +194,10 @@ public sealed partial class IngressInboxTests
         await Assert.ThrowsAsync<DeploymentConflictException>(() => registry.SaveAsync(held, "resume"));
         var replacement = await registry.SaveAsync(conservation, "deploy");
         Assert.Equal(restored.Generation, replacement.Generation);
+        await Assert.ThrowsAsync<DeploymentConflictException>(() => registry.DeleteIfCurrentAsync(restored));
         await Assert.ThrowsAsync<DeploymentConflictException>(() => registry.SaveAsync(restored with { Status = "paused" }, "pause"));
         Assert.Equal(replacement.Incarnation, (await registry.GetAsync(orgId))!.Incarnation);
-        Assert.True(await registry.DeleteAsync(orgId));
+        Assert.True(await registry.DeleteIfCurrentAsync(replacement));
         var back = await registry.SaveAsync(record, "deploy");
         Assert.NotEqual(isolated.Incarnation, back.Incarnation);
         Assert.NotEqual(redeployed.Incarnation, back.Incarnation);

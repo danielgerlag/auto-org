@@ -205,13 +205,18 @@ public static class ControlPlaneHostBuilder
         // One inbox store per distinct [actors] backend on this host, shared by every mounted org (each pinned to its
         // deployment incarnation's scope by NamespacedInboxStore). A remount keeps its queue, and one json_dir directory has one writer.
         var inboxStores = new ConcurrentDictionary<string, Lazy<IInboxStore>>(StringComparer.Ordinal);
-        IInboxStore SharedInboxStore(OrgRuntimeConfig cfg)
+        IInboxStore SharedInboxStore(ActorStoreBindingEntry? b, string? baseDirectory)
         {
             if (options.InboxStoreOverride is { } shared) return shared;
-            var b = cfg.ActorBinding;
-            var key = b is null ? "in_memory" : string.Join("|", b.Backend.ToLowerInvariant(), cfg.BaseDirectory ?? "", b.Path ?? "",
+            var key = b is null ? "in_memory" : string.Join("|", b.Backend.ToLowerInvariant(), baseDirectory ?? "", b.Path ?? "",
                 string.Join(";", (b.Options ?? new Dictionary<string, string>()).OrderBy(kv => kv.Key, StringComparer.Ordinal).Select(kv => $"{kv.Key}={kv.Value}")));
-            return inboxStores.GetOrAdd(key, _ => new Lazy<IInboxStore>(() => InboxStoreFactory.Create(b, cfg.BaseDirectory))).Value;
+            var store = inboxStores.GetOrAdd(key, _ => new Lazy<IInboxStore>(() => InboxStoreFactory.Create(b, baseDirectory)));
+            try { return store.Value; }
+            catch
+            {
+                inboxStores.TryRemove(new KeyValuePair<string, Lazy<IInboxStore>>(key, store));
+                throw;
+            }
         }
         // Owner-side pool for batches handed off by `/internal/orgs/{orgId}/deliver` (receiver-commit forwards).
         var ownerCascade = new SemaphoreSlim(ingressBinding.CascadeConcurrency);
@@ -244,12 +249,6 @@ public static class ControlPlaneHostBuilder
                 throw new InvalidOperationException("Conservation with rendezvous or a shared registry requires a PostgreSQL actor store with distributed turn locking.");
             if (router is not null && registry is not PostgresOrgRegistryStore)
                 throw new InvalidOperationException("Rendezvous conservation requires a shared PostgreSQL registry configured on every host.");
-            if (previous is null)
-            {
-                // A failed first mount must not pin the org ID to unusable actor bindings.
-                var store = ActorStateStoreFactory.Create(binding, baseBindingsDir);
-                (store as IDisposable)?.Dispose();
-            }
             return ConservationStoreId(binding, bindingsToml, baseBindingsDir, initialize: previous is null);
         }
 
@@ -336,7 +335,8 @@ public static class ControlPlaneHostBuilder
             IngressInbox? inbox = null;
             if (inboxEnabled && InboxStoreFactory.IsEnabled(ingressBinding, cfg.ActorBinding))
             {
-                inbox = new IngressInbox(engine, new NamespacedInboxStore(rec.OrgId, SharedInboxStore(cfg), rec.InboxScope), ingressBinding,
+                var shared = SharedInboxStore(cfg.ActorBinding, cfg.BaseDirectory);
+                inbox = new IngressInbox(engine, new NamespacedInboxStore(rec.OrgId, shared, rec.InboxScope), ingressBinding,
                     scope: rec.OrgId, podId: options.PodIp);
             }
             if (router is not null)
@@ -415,31 +415,28 @@ public static class ControlPlaneHostBuilder
 
         // Inboxes of deleted incarnations whose purge has not succeeded yet; the reconciliation loop retries them. Each is
         // pinned to its own incarnation's scope, so a late purge can never touch a redeployed org's inbox.
-        var pendingPurges = new ConcurrentDictionary<IngressInbox, string>();
+        var pendingPurges = new ConcurrentDictionary<Func<Task<int>>, string>();
         async Task PurgePendingAsync()
         {
-            foreach (var (inbox, orgId) in pendingPurges)
+            foreach (var (purge, orgId) in pendingPurges)
             {
                 try
                 {
-                    await inbox.DeleteScopeAsync().ConfigureAwait(false);
-                    pendingPurges.TryRemove(inbox, out _);
+                    await purge().ConfigureAwait(false);
+                    pendingPurges.TryRemove(purge, out _);
                 }
                 catch (Exception ex) { app.Logger.LogWarning(ex, "Purging the inbox of deleted org {OrgId} failed; retrying", orgId); }
             }
         }
 
-        // A deleted incarnation: the mount is disposed first (its dispatcher stops and its in-flight work is awaited, then
-        // the engine stops), so nothing it still runs writes into the scope after the purge; then its inbox ends open
-        // entries dead(org_deleted) and purges its incarnation's scope, retried until it succeeds. Only
-        // EnsureOrgUpToDateAsync calls this, under the org's mount gate, after a fresh registry read found no record or
-        // a different incarnation: a stale view (a reconcile list, an ungated read) must never purge.
+        // Under the mount gate, a fresh registry read or conditional deletion must confirm retirement
+        // of this incarnation. Drain local work before purging so a late admission cannot refill the scope.
         async Task PurgeDeletedOrgAsync(string orgId)
         {
             if (!mounted.TryRemove(orgId, out var old)) return;
             await old.DisposeAsync().ConfigureAwait(false);
             if (old.Inbox is null) return;
-            pendingPurges[old.Inbox] = orgId;
+            pendingPurges[() => old.Inbox.DeleteScopeAsync()] = orgId;
             await PurgePendingAsync().ConfigureAwait(false);
         }
 
@@ -710,7 +707,7 @@ public static class ControlPlaneHostBuilder
 
                 var previous = bundle.Spec.Verifications.Any(v => v.ConservationClaims.Count > 0)
                     ? await registry.GetAsync(orgId, reqCt) : null;
-                var saved = await registry.SaveAsync(new OrgDeploymentRecord(
+                var candidate = new OrgDeploymentRecord(
                     OrgId: orgId,
                     Generation: 0,
                     Status: "active",
@@ -724,7 +721,22 @@ public static class ControlPlaneHostBuilder
                     UpdatedAt: DateTimeOffset.UtcNow)
                 {
                     ConservationStoreId = DeploymentStoreId(bundle, parsedBindings?.Actors, bindingsToml, previous)
-                }, "deploy", reqCt);
+                };
+                if (candidate.RequiresFreshState && previous is null)
+                {
+                    // Exercise the real mount configuration under an unpublished, empty scope.
+                    // Do not recover outboxes or start the inbox until the registry assigns its incarnation.
+                    try
+                    {
+                        await using var preview = BuildMountedOrg(candidate with { Incarnation = OrgDeploymentRecord.NewIncarnation(orgId) });
+                    }
+                    catch (Exception ex) when (ex is NotSupportedException or FileNotFoundException or DirectoryNotFoundException)
+                    {
+                        app.Logger.LogWarning(ex, "Invalid mount configuration for org {OrgId}", orgId);
+                        return Results.Json(new { ok = false, error = "Unsupported backend or missing deployment file." }, statusCode: 422);
+                    }
+                }
+                var saved = await registry.SaveAsync(candidate, "deploy", reqCt);
 
                 await EnsureOrgUpToDateAsync(orgId, reqCt);
                 return Results.Json(new
@@ -871,7 +883,32 @@ public static class ControlPlaneHostBuilder
                 return Results.Json(new { ok = false, error = ServerSecurityPolicy.AdminUnauthorizedError }, statusCode: 401);
             if (!OrgIdValidator.IsValid(orgId))
                 return Results.Json(new { ok = false, error = $"Invalid orgId '{orgId}'." }, statusCode: 400);
-            // Mount first so this pod purges the org's inbox scope even if it never served the org.
+            var record = await registry.GetAsync(orgId, reqCt);
+            if (record is null) return Results.NotFound(new { error = $"Org '{orgId}' not found." });
+            if (record.RequiresFreshState && !string.IsNullOrEmpty(record.Incarnation))
+            {
+                // A missing actor store must not prevent retirement. Fence the exact snapshot before
+                // taking the mount gate: in-memory registry listeners run inline and use the same gate.
+                var binding = string.IsNullOrWhiteSpace(record.BindingsToml)
+                    ? baseBindings?.Actors : ParseDeployedBindings(record.BindingsToml).Actors;
+                var hadMount = mounted.TryGetValue(orgId, out var local) && local.Incarnation == record.InboxScope;
+                if (!await registry.DeleteIfCurrentAsync(record, reqCt)) throw new DeploymentConflictException();
+                var gate = mountLocks.GetOrAdd(orgId, _ => new SemaphoreSlim(1, 1));
+                await gate.WaitAsync();
+                try
+                {
+                    if (mounted.TryGetValue(orgId, out local) && local.Incarnation == record.InboxScope)
+                        await PurgeDeletedOrgAsync(orgId);
+                    else if (!hadMount && inboxEnabled && InboxStoreFactory.IsEnabled(ingressBinding, binding))
+                    {
+                        pendingPurges[() => SharedInboxStore(binding, baseBindingsDir).DeleteScopeAsync(record.InboxScope)] = orgId;
+                        await PurgePendingAsync();
+                    }
+                }
+                finally { gate.Release(); }
+                return Results.Json(new { ok = true, deleted = orgId });
+            }
+            // Mount ordinary orgs first so this pod purges the inbox even if it never served the org.
             await EnsureOrgUpToDateAsync(orgId, reqCt);
             bool deleted = await registry.DeleteAsync(orgId, reqCt);
             await EnsureOrgUpToDateAsync(orgId, app.Lifetime.ApplicationStopping);

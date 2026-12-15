@@ -88,6 +88,8 @@ public interface IOrgRegistryStore : IDisposable
     Task<IReadOnlyList<OrgDeploymentHistoryEntry>> GetHistoryAsync(string orgId, CancellationToken ct = default);
     Task<OrgDeploymentRecord> SaveAsync(OrgDeploymentRecord record, string action, CancellationToken ct = default);
     Task<bool> DeleteAsync(string orgId, CancellationToken ct = default);
+    Task<bool> DeleteIfCurrentAsync(OrgDeploymentRecord expected, CancellationToken ct = default)
+        => throw new NotSupportedException("This registry does not support conditional retirement of a conservation deployment.");
     Task StartChangeListenerAsync(Func<string, long, Task> onOrgChanged, CancellationToken ct = default) => Task.CompletedTask;
 }
 
@@ -143,12 +145,19 @@ public sealed class InMemoryOrgRegistryStore : IOrgRegistryStore
         return saved;
     }
 
-    public async Task<bool> DeleteAsync(string orgId, CancellationToken ct = default)
+    public Task<bool> DeleteAsync(string orgId, CancellationToken ct = default) => DeleteCoreAsync(orgId, null);
+    public Task<bool> DeleteIfCurrentAsync(OrgDeploymentRecord expected, CancellationToken ct = default)
+        => DeleteCoreAsync(expected.OrgId, expected);
+
+    private async Task<bool> DeleteCoreAsync(string orgId, OrgDeploymentRecord? expected)
     {
         bool removed;
         List<Func<string, long, Task>> listeners;
         lock (_lock)
         {
+            if (expected is not null && (!_orgs.TryGetValue(orgId, out var current) ||
+                current.Generation != expected.Generation || current.Incarnation != expected.Incarnation))
+                throw new DeploymentConflictException();
             removed = _orgs.Remove(orgId);
             _history.Remove(orgId);
             listeners = _listeners.ToList();
@@ -259,13 +268,27 @@ public sealed class JsonDirOrgRegistryStore : IOrgRegistryStore
         finally { _gate.Release(); }
     }
 
-    public async Task<bool> DeleteAsync(string orgId, CancellationToken ct = default)
+    public Task<bool> DeleteAsync(string orgId, CancellationToken ct = default) => DeleteCoreAsync(orgId, null, ct);
+    public Task<bool> DeleteIfCurrentAsync(OrgDeploymentRecord expected, CancellationToken ct = default)
+        => DeleteCoreAsync(expected.OrgId, expected, ct);
+
+    private async Task<bool> DeleteCoreAsync(string orgId, OrgDeploymentRecord? expected, CancellationToken ct)
     {
         await _gate.WaitAsync(ct).ConfigureAwait(false);
         try
         {
             var path = FileFor(orgId);
-            if (!File.Exists(path)) return false;
+            if (!File.Exists(path))
+            {
+                if (expected is not null) throw new DeploymentConflictException();
+                return false;
+            }
+            if (expected is not null)
+            {
+                var current = JsonSerializer.Deserialize<PersistedEnvelope>(await File.ReadAllTextAsync(path, ct).ConfigureAwait(false));
+                if (current?.Current.Generation != expected.Generation || current.Current.Incarnation != expected.Incarnation)
+                    throw new DeploymentConflictException();
+            }
             File.Delete(path);
             return true;
         }
@@ -443,7 +466,11 @@ public sealed class PostgresOrgRegistryStore : IOrgRegistryStore
         return record with { Generation = nextGen, UpdatedAt = DateTimeOffset.UtcNow, Incarnation = incarnation };
     }
 
-    public async Task<bool> DeleteAsync(string orgId, CancellationToken ct = default)
+    public Task<bool> DeleteAsync(string orgId, CancellationToken ct = default) => DeleteCoreAsync(orgId, null, ct);
+    public Task<bool> DeleteIfCurrentAsync(OrgDeploymentRecord expected, CancellationToken ct = default)
+        => DeleteCoreAsync(expected.OrgId, expected, ct);
+
+    private async Task<bool> DeleteCoreAsync(string orgId, OrgDeploymentRecord? expected, CancellationToken ct)
     {
         OrgIdValidator.ThrowIfInvalid(orgId);
         await using var conn = await _db.OpenConnectionAsync(ct).ConfigureAwait(false);
@@ -452,13 +479,21 @@ public sealed class PostgresOrgRegistryStore : IOrgRegistryStore
         long deletedGen = 0;
         string deletedVer = "", deletedC = "", deletedL = "";
         await using (var cmd = new NpgsqlCommand(
-            "DELETE FROM autoorg_orgs WHERE org_id = @id RETURNING generation, org_version, contract_sha256, law_sha256",
+            """
+            DELETE FROM autoorg_orgs WHERE org_id = @id
+              AND (@unconditional OR (generation = @generation AND incarnation IS NOT DISTINCT FROM @incarnation))
+            RETURNING generation, org_version, contract_sha256, law_sha256
+            """,
             conn, tx))
         {
             cmd.Parameters.AddWithValue("id", orgId);
+            cmd.Parameters.AddWithValue("unconditional", expected is null);
+            cmd.Parameters.AddWithValue("generation", expected?.Generation ?? 0L);
+            cmd.Parameters.AddWithValue("incarnation", NpgsqlTypes.NpgsqlDbType.Text, (object?)expected?.Incarnation ?? DBNull.Value);
             await using var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
             if (!await r.ReadAsync(ct).ConfigureAwait(false))
             {
+                if (expected is not null) throw new DeploymentConflictException();
                 await tx.RollbackAsync(ct).ConfigureAwait(false);
                 return false;
             }

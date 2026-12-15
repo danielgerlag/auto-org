@@ -204,6 +204,16 @@ public sealed class ConservationProofTests
             Assert.Equal(System.Net.HttpStatusCode.UnprocessableEntity, badBindings.StatusCode);
             Assert.Contains("connection_string", await badBindings.Content.ReadAsStringAsync());
             Assert.Null(await registry.GetAsync("ledger"));
+            foreach (var invalid in new[]
+            {
+                "[externs.unused]\nbackend = \"unsupported\"",
+                "[shadow]\nbundle = \"missing.orgir.json\""
+            })
+            {
+                using var rejected = await http.PostAsJsonAsync("deploy", new { bundleJson, bindingsToml = invalid });
+                Assert.Equal(System.Net.HttpStatusCode.UnprocessableEntity, rejected.StatusCode);
+                Assert.Null(await registry.GetAsync("ledger"));
+            }
             (await http.PostAsJsonAsync("deploy", new { bundleJson })).EnsureSuccessStatusCode();
             var original = (await registry.GetAsync("ledger"))!.InboxScope;
             using var receipt = await http.PostAsJsonAsync("ingress/Sender/Debit", new
@@ -268,6 +278,7 @@ public sealed class ConservationProofTests
         {
             var store = Path.Combine(temp.FullName, "actors");
             var registry = Path.Combine(temp.FullName, "registry");
+            var inbox = new InMemoryInboxStore();
             var spec = AorgParser.Parse(Source);
             var bundleJson = ProofCertifier.Seal(spec, Source, ProofCertifier.Certify(spec, "induction").Certificate!).ToManifestJson();
             var bindingsToml = $"[actors]\nbackend = \"json_dir\"\npath = \"{store.Replace('\\', '/')}\"";
@@ -276,7 +287,7 @@ public sealed class ConservationProofTests
                 var server = await ApplianceHostBuilder.BuildAsync(new AutoOrgServerOptions
                 {
                     Mode = "api", RegistryDir = registry, ProofPolicyOverride = ProofPolicy.DevBfs, BindHost = "127.0.0.1",
-                    ClusterMode = "none", IngressInboxOverride = "off"
+                    ClusterMode = "none", IngressInboxOverride = "on", InboxStoreOverride = inbox
                 });
                 server.App.Urls.Clear();
                 server.App.Urls.Add("http://127.0.0.1:0");
@@ -306,6 +317,23 @@ public sealed class ConservationProofTests
                 Directory.Move(original, store);
                 (await http.GetAsync("/v1/orgs/a/state")).EnsureSuccessStatusCode();
                 await restarted.App.StopAsync();
+            }
+            using var records = new JsonDirOrgRegistryStore(registry);
+            var scope = (await records.GetAsync("a"))!.InboxScope;
+            var secret = await inbox.GetScopeSecretAsync(scope);
+            var other = (await records.GetAsync("b"))!.InboxScope;
+            var otherSecret = await inbox.GetScopeSecretAsync(other);
+            File.Delete(Path.Combine(store, ".autoorg-conservation-id"));
+            await using (var unavailable = await Start())
+            {
+                using var http = new HttpClient { BaseAddress = new Uri(unavailable.App.Urls.Single()) };
+                Assert.Equal(System.Net.HttpStatusCode.ServiceUnavailable, (await http.GetAsync("/v1/orgs/a/state")).StatusCode);
+                (await http.DeleteAsync("/v1/orgs/a")).EnsureSuccessStatusCode();
+                Assert.Null(await records.GetAsync("a"));
+                Assert.False(File.Exists(Path.Combine(store, ".autoorg-conservation-id")));
+                Assert.NotEqual(secret, await inbox.GetScopeSecretAsync(scope));
+                Assert.Equal(otherSecret, await inbox.GetScopeSecretAsync(other));
+                await unavailable.App.StopAsync();
             }
         }
         finally { temp.Delete(true); }
