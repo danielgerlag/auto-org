@@ -29,16 +29,17 @@ public static class TlaEmitter
     /// floats, stored as a single 32-bit integer when values fit with arithmetic headroom or as a canonical
     /// <c>&lt;&lt;hi, lo&gt;&gt;</c> pair (with <c>0 &lt;= lo &lt; PairRadix</c>) when range or precision exceeds 32 bits.
     /// </summary>
-    private sealed record FloatEncoding(long Scale, bool UsePairs, long OddScale)
+    private sealed record FloatEncoding(long Scale, bool UsePairs, long OddScale, long RoundingMargin = 0)
     {
         public const long PairRadix = 1_000_000_000L; // 10^9: 2 * PairRadix <= int.MaxValue
         public const long MaxSingleIntScale = 1_000_000_000L;
         public const long MaxPairScale = 1_000_000_000_000L; // 10^12
-        public static readonly FloatEncoding Default = new(1000, false, 125);
+        public static readonly FloatEncoding Default = new(1000, false, 125, 0);
 
         /// <summary>Integer tolerance for `==` matching ExprEvaluator.ValuesEqual (`|a - b| &lt; 1e-9`).</summary>
         public long EqTolerance => Scale / 1_000_000_000L;
         public bool HasNonDyadic => OddScale > 1;
+        public bool HasFloatRoundingRisk => HasNonDyadic || RoundingMargin > 0;
         public string Zero => UsePairs ? "<<0, 0>>" : "0";
 
         public long? ScaleOf(VType t) => t.Kind switch
@@ -75,9 +76,17 @@ public static class TlaEmitter
         {
             if (double.IsNaN(d) || double.IsInfinity(d))
                 throw new TlaEmitException($"{what} {FormatNumber(d)} is not a finite number.");
-            if (!IsExactAt(d, Scale))
+            if (!TryToExactDecimal(d, out var dec))
+                throw new TlaEmitException($"{what} {FormatNumber(d)} cannot be converted to an exact decimal without losing precision; it cannot be represented exactly. Use the BFS checker.");
+            decimal scaled;
+            try { scaled = dec * Scale; }
+            catch (OverflowException)
+            {
+                throw new TlaEmitException($"{what} {FormatNumber(d)} is outside TLC's 32-bit integers; the TLA+ backend cannot check this spec. Use the BFS checker.");
+            }
+            if (scaled != decimal.Truncate(scaled))
                 throw new TlaEmitException($"{what} {FormatNumber(d)} is not a multiple of {FormatNumber(1.0 / Scale)}, the TLA+ backend's precision; it cannot be represented exactly. Use the BFS checker.");
-            return FormatScaled(Math.Round((decimal)d * Scale), $"{what} {FormatNumber(d)}");
+            return FormatScaled(scaled, $"{what} {FormatNumber(d)}");
         }
 
         public string Add(string l, string r) => UsePairs ? $"_ao_FAdd({l}, {r})" : $"({l} + {r})";
@@ -94,8 +103,8 @@ public static class TlaEmitter
                 "<=" => $"_ao_FLe({l}, {r})",
                 ">" => $"_ao_FLt({r}, {l})",
                 ">=" => $"_ao_FLe({r}, {l})",
-                "==" => EqTolerance > 1 ? $"_ao_FEq({l}, {r})" : $"({l} = {r})",
-                "!=" => EqTolerance > 1 ? $"~_ao_FEq({l}, {r})" : $"({l} # {r})",
+                "==" => EqTolerance >= 1 ? $"_ao_FEq({l}, {r})" : $"({l} = {r})",
+                "!=" => EqTolerance >= 1 ? $"~_ao_FEq({l}, {r})" : $"({l} # {r})",
                 _ => $"({l} {MapOp(op)} {r})"
             };
         }
@@ -119,8 +128,12 @@ public static class TlaEmitter
             sb.AppendLine("_ao_FAbs(a) == IF a[1] < 0 THEN _ao_FNeg(a) ELSE a");
             sb.AppendLine("_ao_FLt(a, b) == (a[1] < b[1]) \\/ (a[1] = b[1] /\\ a[2] < b[2])");
             sb.AppendLine("_ao_FLe(a, b) == (a[1] < b[1]) \\/ (a[1] = b[1] /\\ a[2] <= b[2])");
-            if (EqTolerance > 1)
-                sb.AppendLine($"_ao_FEq(a, b) == _ao_FLt(_ao_FAbs(_ao_FSub(a, b)), {FormatPair(EqTolerance, "equality tolerance")})");
+            if (EqTolerance >= 1)
+            {
+                var tol = FormatPair(EqTolerance, "equality tolerance");
+                var eqMsg = Quote(EqBoundaryMsg);
+                sb.AppendLine($"_ao_FEq(a, b) == LET d == _ao_FAbs(_ao_FSub(a, b)) IN IF _ao_FLt(d, {tol}) THEN TRUE ELSE IF d = {tol} THEN Assert(FALSE, {eqMsg}) ELSE FALSE");
+            }
             if (Scale <= PairRadix)
                 sb.AppendLine($"_ao_FOfInt(x) == <<x \\div {PairRadix / Scale}, (x % {PairRadix / Scale}) * {Scale}>>");
             else
@@ -128,10 +141,26 @@ public static class TlaEmitter
             if (Scale % CentsScale == 0)
             {
                 long f = Scale / CentsScale;
-                if (f <= PairRadix)
+                if (f <= PairRadix && PairRadix % f == 0)
+                {
                     sb.AppendLine($"_ao_FOfCents(x) == <<x \\div {PairRadix / f}, (x % {PairRadix / f}) * {f}>>");
+                }
                 else
-                    sb.AppendLine($"_ao_FOfCents(x) == <<x * {f / PairRadix}, 0>>");
+                {
+                    // Exact gcd-reduced quotient/remainder preserving both limbs for positive and negative x.
+                    long q = f / PairRadix;
+                    long rem = f % PairRadix;
+                    if (rem == 0)
+                        sb.AppendLine($"_ao_FOfCents(x) == <<x * {q}, 0>>");
+                    else
+                    {
+                        long g = Gcd(rem, PairRadix);
+                        long rn = rem / g, rd = PairRadix / g;
+                        var prod = rn == 1 ? "x" : $"(x * {rn})";
+                        var hiTerm = q == 0 ? $"({prod} \\div {rd})" : q == 1 ? $"(x + ({prod} \\div {rd}))" : $"(x * {q} + ({prod} \\div {rd}))";
+                        sb.AppendLine($"_ao_FOfCents(x) == <<{hiTerm}, ({prod} % {rd}) * {g}>>");
+                    }
+                }
             }
             sb.AppendLine();
         }
@@ -310,7 +339,8 @@ public static class TlaEmitter
         int IrrCents,
         ImmutableDictionary<string, string> Aliases,
         ImmutableDictionary<string, VType> LocalTypes,
-        ImmutableDictionary<string, FieldWrite> Writes);
+        ImmutableDictionary<string, FieldWrite> Writes,
+        ImmutableHashSet<string> DirtyLocals);
 
     private sealed record YieldResumeSpec(
         TurnInfo Turn,
@@ -320,7 +350,8 @@ public static class TlaEmitter
         IReadOnlyList<string> CapturedLocals,
         ImmutableDictionary<string, VType> LocalTypes,
         IReadOnlyList<string> CapturedExternArgNames,
-        ImmutableDictionary<string, FieldWrite> Writes);
+        ImmutableDictionary<string, FieldWrite> Writes,
+        ImmutableHashSet<string> DirtyLocals);
 
     private sealed record DecisionTunableInfo(IReadOnlyList<TunableExpr> Tunables);
 
@@ -625,7 +656,8 @@ public static class TlaEmitter
                         PreCents: 0, IrrBase: "0", IrrCents: 0,
                         Aliases: ImmutableDictionary.Create<string, string>(StringComparer.Ordinal).Add(h.ParamName, paramAlias),
                         LocalTypes: ImmutableDictionary.Create<string, VType>(StringComparer.Ordinal).Add(h.ParamName, turn.ParamType),
-                        Writes: ImmutableDictionary.Create<string, FieldWrite>(StringComparer.Ordinal));
+                        Writes: ImmutableDictionary.Create<string, FieldWrite>(StringComparer.Ordinal),
+                        DirtyLocals: ImmutableHashSet.Create<string>(StringComparer.Ordinal));
                     var lets = new StringBuilder();
                     lets.AppendLine($"{indent}LET _ao_key == _ao_msg.key");
                     lets.AppendLine($"{indent}    {paramAlias} == _ao_msg.payload");
@@ -721,7 +753,8 @@ public static class TlaEmitter
                 St: "_ao_st0", Mb: "_ao_w0.mb", Ap: "_ao_w0.ap", Es: "_ao_w0.es",
                 Su: "_ao_su0", Ob: "_ao_s.ob", BaseMb: "mailboxes",
                 PreCents: 0, IrrBase: "_ao_s.irr", IrrCents: 0,
-                Aliases: aliases, LocalTypes: rs.LocalTypes.SetItem(turn.ParamName, turn.ParamType), Writes: rs.Writes);
+                Aliases: aliases, LocalTypes: rs.LocalTypes.SetItem(turn.ParamName, turn.ParamType), Writes: rs.Writes,
+                DirtyLocals: rs.DirtyLocals);
             sb.AppendLine(RenderResumeBody(env, rs, path, "       "));
             sb.AppendLine();
         }
@@ -1062,7 +1095,8 @@ public static class TlaEmitter
         foreach (var (k, v) in p.LocalTypes) types[k] = v;
         return new ExprRenderContext(env.RoleNames, env.EnumValues, StateVar: p.St, StateFields: t.StateFields,
             KeyField: t.Actor.KeyBy?.Name, LocalAliases: p.Aliases, Types: types,
-            FloatEnc: env.FloatEnc, DirtyFloatFields: env.DirtyFloatFields.GetValueOrDefault(t.Actor.Name));
+            FloatEnc: env.FloatEnc, DirtyFloatFields: env.DirtyFloatFields.GetValueOrDefault(t.Actor.Name),
+            DirtyLocals: p.DirtyLocals);
     }
 
     /// <summary>`correlationCostCents' = ...` for <paramref name="cents"/> plus a symbolic amount, or null when nothing is charged.</summary>
@@ -1144,14 +1178,16 @@ public static class TlaEmitter
         var remaining = stmts.Skip(index + 1).ToList();
         // A turn parked with the same continuation by another path is the same suspended turn (as in the BFS checker,
         // which keys a continuation by its remaining statements, locals and rebase writes), so it shares the yield id.
+        var dirtyLocals = p.DirtyLocals.Intersect(captured);
         var existing = env.ResumeSpecs.FirstOrDefault(rs =>
             rs.Turn == t && ReferenceEquals(rs.YieldStmt, stmts[index]) && rs.RemainingStmts.SequenceEqual(remaining, ReferenceEqualityComparer.Instance)
             && rs.CapturedLocals.SequenceEqual(captured) && rs.CapturedExternArgNames.SequenceEqual(externArgNames)
             && rs.LocalTypes.Count == localTypes.Count && rs.LocalTypes.All(kv => localTypes.TryGetValue(kv.Key, out var lt) && lt.Equals(kv.Value))
-            && rs.Writes.Count == p.Writes.Count && rs.Writes.All(kv => p.Writes.TryGetValue(kv.Key, out var w) && w.Plain == kv.Value.Plain));
+            && rs.Writes.Count == p.Writes.Count && rs.Writes.All(kv => p.Writes.TryGetValue(kv.Key, out var w) && w.Plain == kv.Value.Plain)
+            && rs.DirtyLocals.SetEquals(dirtyLocals));
         int yid = existing?.YieldId ?? env.ResumeSpecs.Count;
         if (existing is null)
-            env.ResumeSpecs.Add(new YieldResumeSpec(t, yid, remaining, stmts[index], captured, localTypes, externArgNames, p.Writes));
+            env.ResumeSpecs.Add(new YieldResumeSpec(t, yid, remaining, stmts[index], captured, localTypes, externArgNames, p.Writes, dirtyLocals));
 
         static string Rec(IEnumerable<(string Name, string Value)> fields)
         {
@@ -1251,10 +1287,18 @@ public static class TlaEmitter
 
             case AssignStmt a:
             {
-                // SSA-versioned local so `tmp = tmp + 5` never redefines an operator.
+                // SSA-versioned local so `tmp = tmp + 5` never redefines an operator; track Float rounding provenance.
                 var ssa = Fresh($"_ao_l_{SafeId(a.TargetField)}_");
                 var rhs = RenderExpr(a.Value, ctx);
-                var np = p with { Aliases = p.Aliases.SetItem(a.TargetField, ssa), LocalTypes = p.LocalTypes.SetItem(a.TargetField, TypeOf(a.Value, ctx)) };
+                var dirtyLocals = MayHaveFloatRounding(a.Value, ctx)
+                    ? p.DirtyLocals.Add(a.TargetField)
+                    : p.DirtyLocals.Remove(a.TargetField);
+                var np = p with
+                {
+                    Aliases = p.Aliases.SetItem(a.TargetField, ssa),
+                    LocalTypes = p.LocalTypes.SetItem(a.TargetField, TypeOf(a.Value, ctx)),
+                    DirtyLocals = dirtyLocals
+                };
                 return $"{indent}LET {ssa} == {rhs} IN\n{Next(np, indent + "  ")}";
             }
 
@@ -1783,8 +1827,12 @@ public static class TlaEmitter
                 // Clamp pair-encoded raw into 0..span; when span fits in 32-bit int, the clamped offset is a single int.
                 var rawPair = RenderExpr(term.ValueExpr, ctx);
                 var minPair = enc.FormatExact(term.MinVal, $"utility range bound in decision {d.Name}");
-                decimal spanDec = Math.Round((decimal)term.MaxVal * enc.Scale) - Math.Round((decimal)term.MinVal * enc.Scale);
-                decimal weightDec = Math.Round((decimal)term.Weight * enc.Scale);
+                if (!TryToExactDecimal(term.MaxVal, out var maxD) || !TryToExactDecimal(term.MinVal, out var minD) || !TryToExactDecimal(term.Weight, out var weightD))
+                    throw new TlaEmitException($"utility term {i + 1} of decision '{d.Name}' has a bound or weight that cannot be represented exactly; use the BFS checker.");
+                decimal spanDec = maxD * enc.Scale - minD * enc.Scale;
+                decimal weightDec = weightD * enc.Scale;
+                if (spanDec != decimal.Truncate(spanDec) || weightDec != decimal.Truncate(weightDec))
+                    throw new TlaEmitException($"utility term {i + 1} of decision '{d.Name}' is not a whole unit at the TLA+ scale; use the BFS checker.");
                 if (spanDec <= 0 || weightDec == 0) { terms.Add(enc.Zero); continue; }
                 if (spanDec > int.MaxValue || Math.Abs(weightDec) > int.MaxValue)
                     throw new TlaEmitException($"utility term {i + 1} of decision '{d.Name}' exceeds 32-bit integer arithmetic in TLA+; use the BFS checker.");
@@ -1832,6 +1880,23 @@ public static class TlaEmitter
         var score = terms.Count == 0
             ? enc.Zero
             : terms.Aggregate((acc, t) => enc.Add(acc, t));
+        // Runtime ExprEvaluator.EvaluateDecision returns Math.Round(score, 6). When the spec's Float scale is finer
+        // than 6 decimal places, refuse any score that has digits beyond the 6th decimal place rather than diverge.
+        long unit6 = enc.Scale / Gcd(enc.Scale, 1_000_000L);
+        if (unit6 > 1 && terms.Count > 0)
+        {
+            var roundMsg = Quote($"aorg: utility decision {d.Name} score is finer than 6 decimals where runtime Math.Round(score, 6) rounds it; cannot represent it exactly; use the BFS checker");
+            string exact6Pred;
+            if (!enc.UsePairs)
+                exact6Pred = $"(_ao_us % {unit6} = 0)";
+            else if (unit6 <= FloatEncoding.PairRadix && FloatEncoding.PairRadix % unit6 == 0)
+                exact6Pred = $"(_ao_us[2] % {unit6} = 0)";
+            else if (unit6 > FloatEncoding.PairRadix && unit6 % FloatEncoding.PairRadix == 0)
+                exact6Pred = $"(_ao_us[2] = 0 /\\ (_ao_us[1] % {unit6 / FloatEncoding.PairRadix} = 0))";
+            else
+                exact6Pred = "FALSE";
+            score = $"(LET _ao_us == {score} IN IF {exact6Pred} THEN _ao_us ELSE Assert(FALSE, {roundMsg}))";
+        }
         return constraints.Count == 0 ? score : $"IF {string.Join(" /\\ ", constraints)} THEN {score} ELSE {enc.FormatExact(-1.0, $"utility veto in decision {d.Name}")}";
     }
 
@@ -1857,6 +1922,7 @@ public static class TlaEmitter
         IReadOnlyDictionary<string, VType>? Types = null,
         FloatEncoding? FloatEnc = null,
         HashSet<string>? DirtyFloatFields = null,
+        ImmutableHashSet<string>? DirtyLocals = null,
         bool SkipRoundingGuard = false)
     {
         public FloatEncoding FloatEnc { get; init; } = FloatEnc ?? FloatEncoding.Default;
@@ -2017,13 +2083,17 @@ public static class TlaEmitter
         BinaryExpr { Op: "+" or "-" } b => TypeOf(b, ctx).Kind == VKind.Fix,
         UnaryExpr { Op: "-" } u => MayHaveFloatRounding(u.Operand, ctx),
         CallExpr { FuncName: "min" or "max" or "abs" } c => c.Args.Any(a => MayHaveFloatRounding(a, ctx)),
-        IdentExpr id => ctx.DirtyFloatFields is not null && ctx.DirtyFloatFields.Contains(id.Name),
+        IdentExpr id => (ctx.DirtyLocals is not null && ctx.DirtyLocals.Contains(id.Name))
+            || (ctx.DirtyFloatFields is not null && ctx.DirtyFloatFields.Contains(id.Name)),
         MemberExpr m => ctx.DirtyFloatFields is not null && m.Target is IdentExpr q && q.Name == ctx.QuantifierVar && ctx.DirtyFloatFields.Contains(m.Member),
         _ => false
     };
 
     private const string RoundingBoundaryMsg =
-        "aorg: ordered Float comparison hit an exact boundary where IEEE double rounding may differ from TLA+ exact decimal; cannot represent it exactly; use the BFS checker";
+        "aorg: ordered Float comparison hit a boundary where IEEE double rounding may differ from TLA+ exact decimal; cannot represent it exactly; use the BFS checker";
+
+    private const string EqBoundaryMsg =
+        "aorg: Float equality comparison hit the 1e-9 tolerance boundary where IEEE double rounding may differ from TLA+ exact decimal; cannot represent it exactly; use the BFS checker";
 
     private static string RenderBinary(BinaryExpr b, ExprRenderContext ctx)
     {
@@ -2037,10 +2107,28 @@ public static class TlaEmitter
                 bool isFix = lt.Kind == VKind.Fix || rt.Kind == VKind.Fix;
                 if (isFix && enc.UsePairs)
                 {
-                    if (!ctx.SkipRoundingGuard && b.Op is "<" or "<=" or ">" or ">=" && enc.HasNonDyadic && (MayHaveFloatRounding(b.Left, ctx) || MayHaveFloatRounding(b.Right, ctx)))
+                    if (!ctx.SkipRoundingGuard && b.Op is "<" or "<=" or ">" or ">=" && enc.HasFloatRoundingRisk
+                        && (MayHaveFloatRounding(b.Left, ctx) || MayHaveFloatRounding(b.Right, ctx)))
                         return RenderGuardedFloatCompare(b, lt, rt, enc.Scale, ctx);
                     var lx = Rescale(b.Left, lt, enc.Scale, ctx);
                     var rx = Rescale(b.Right, rt, enc.Scale, ctx);
+                    if (!ctx.SkipRoundingGuard && b.Op is "==" or "!=" && enc.RoundingMargin > 0
+                        && (MayHaveFloatRounding(b.Left, ctx) || MayHaveFloatRounding(b.Right, ctx)))
+                    {
+                        var hiBound = FloatEncoding.FormatPair((decimal)enc.EqTolerance + enc.RoundingMargin, "equality rounding bound");
+                        var eqMsg = Quote(EqBoundaryMsg);
+                        string eqExpr;
+                        if (enc.EqTolerance > enc.RoundingMargin)
+                        {
+                            var loBound = FloatEncoding.FormatPair((decimal)enc.EqTolerance - enc.RoundingMargin, "equality rounding bound");
+                            eqExpr = $"(LET _ao_d == _ao_FAbs(_ao_FSub({lx}, {rx})) IN IF _ao_FLt(_ao_d, {loBound}) THEN TRUE ELSE IF _ao_FLe(_ao_d, {hiBound}) THEN Assert(FALSE, {eqMsg}) ELSE FALSE)";
+                        }
+                        else
+                        {
+                            eqExpr = $"(LET _ao_d == _ao_FAbs(_ao_FSub({lx}, {rx})) IN IF _ao_FLe(_ao_d, {hiBound}) THEN Assert(FALSE, {eqMsg}) ELSE FALSE)";
+                        }
+                        return b.Op == "==" ? eqExpr : $"~{eqExpr}";
+                    }
                     return b.Op switch
                     {
                         "+" => enc.Add(lx, rx),
@@ -2049,18 +2137,17 @@ public static class TlaEmitter
                     };
                 }
                 long s = Lcm(ls, rs);
-                if (isFix && !ctx.SkipRoundingGuard && b.Op is "<" or "<=" or ">" or ">=" && enc.HasNonDyadic && (MayHaveFloatRounding(b.Left, ctx) || MayHaveFloatRounding(b.Right, ctx)))
+                if (isFix && !ctx.SkipRoundingGuard && b.Op is "<" or "<=" or ">" or ">=" && enc.HasFloatRoundingRisk
+                    && (MayHaveFloatRounding(b.Left, ctx) || MayHaveFloatRounding(b.Right, ctx)))
                     return RenderGuardedFloatCompare(b, lt, rt, s, ctx);
                 var l = Rescale(b.Left, lt, s, ctx);
                 var r = Rescale(b.Right, rt, s, ctx);
-                if (isFix && b.Op is "==" or "!=" && enc.EqTolerance > 1)
+                if (isFix && b.Op is "==" or "!=" && s >= 1_000_000_000L)
                 {
                     long tol = s / 1_000_000_000L;
-                    if (tol > 1)
-                    {
-                        var eq = $"(LET _ao_d == ({l}) - ({r}) IN (IF _ao_d < 0 THEN -(_ao_d) ELSE _ao_d) < {tol})";
-                        return b.Op == "==" ? eq : $"~{eq}";
-                    }
+                    var eqMsg = Quote(EqBoundaryMsg);
+                    var eq = $"(LET _ao_d == (IF ({l}) - ({r}) < 0 THEN -(({l}) - ({r})) ELSE ({l}) - ({r})) IN IF _ao_d < {tol} THEN TRUE ELSE IF _ao_d = {tol} THEN Assert(FALSE, {eqMsg}) ELSE FALSE)";
+                    return b.Op == "==" ? eq : $"~{eq}";
                 }
                 return $"({l} {MapOp(b.Op)} {r})";
             }
@@ -2074,14 +2161,18 @@ public static class TlaEmitter
     }
 
     /// <summary>
-    /// Guards an ordered Float comparison whose operand involves Float arithmetic in a spec with non-dyadic Floats:
-    /// when both sides are equal in exact decimal (and not trivially exact in binary64, such as +0, x - x, or dyadic ± dyadic),
-    /// IEEE 754 double rounding (`0.1 + 0.2 > 0.3`) can flip the comparison, so TLC stops with an assertion instead of disagreeing.
+    /// Guards an ordered Float comparison whose operand involves Float arithmetic when binary64 rounding can flip the
+    /// result: at an exact decimal tie (for non-dyadic arithmetic) or within <see cref="FloatEncoding.RoundingMargin"/>
+    /// (when operand magnitude exceeds 53-bit precision relative to the spec's scale), TLC stops with an assertion
+    /// instead of silently disagreeing with BFS/runtime.
     /// </summary>
     private static string RenderGuardedFloatCompare(BinaryExpr b, VType lt, VType rt, long scale, ExprRenderContext ctx)
     {
         var enc = ctx.FloatEnc;
         var msg = Quote(RoundingBoundaryMsg);
+        string NearTiePred() => enc.RoundingMargin > 0
+            ? enc.Cmp("<=", enc.Abs(enc.Sub("_ao_cl", "_ao_cr")), enc.FormatScaled(enc.RoundingMargin, "rounding margin"))
+            : "(_ao_cl = _ao_cr)";
         string RenderOneSideArith(BinaryExpr arith, Expr other, VType otherType, bool arithOnLeft)
         {
             var at0 = TypeOf(arith.Left, ctx);
@@ -2093,9 +2184,10 @@ public static class TlaEmitter
             var cl = arithOnLeft ? sum : ov;
             var cr = arithOnLeft ? ov : sum;
             var zero = enc.Zero;
-            var conds = new List<string> { "_ao_cl = _ao_cr", $"_ao_la # {zero}", $"_ao_lb # {zero}" };
+            var conds = new List<string> { NearTiePred(), $"_ao_la # {zero}", $"_ao_lb # {zero}" };
             if (arith.Op == "-") conds.Add("_ao_la # _ao_lb");
-            if (enc.DyadicPred("_ao_la") is { } d0 && enc.DyadicPred("_ao_lb") is { } d1)
+            // When RoundingMargin == 0, every dyadic sum fits within binary64's 53-bit significand exactly.
+            if (enc.RoundingMargin == 0 && enc.DyadicPred("_ao_la") is { } d0 && enc.DyadicPred("_ao_lb") is { } d1)
                 conds.Add($"~({d0} /\\ {d1})");
             var cmp = enc.Cmp(b.Op, "_ao_cl", "_ao_cr");
             return $"(LET _ao_la == {a0} _ao_lb == {a1} _ao_cl == {cl} _ao_cr == {cr} IN IF {string.Join(" /\\ ", conds)} THEN Assert(FALSE, {msg}) ELSE {cmp})";
@@ -2110,7 +2202,7 @@ public static class TlaEmitter
             return RenderOneSideArith(rb, b.Left, lt, arithOnLeft: false);
         var l = Rescale(b.Left, lt, scale, ctx);
         var r = Rescale(b.Right, rt, scale, ctx);
-        return $"(LET _ao_cl == {l} _ao_cr == {r} IN IF _ao_cl = _ao_cr THEN Assert(FALSE, {msg}) ELSE {enc.Cmp(b.Op, "_ao_cl", "_ao_cr")})";
+        return $"(LET _ao_cl == {l} _ao_cr == {r} IN IF {NearTiePred()} THEN Assert(FALSE, {msg}) ELSE {enc.Cmp(b.Op, "_ao_cl", "_ao_cr")})";
     }
 
     private static string RenderCall(CallExpr c, ExprRenderContext ctx)
@@ -2173,13 +2265,26 @@ public static class TlaEmitter
         return (long)v;
     }
 
+    /// <summary>
+    /// Converts <paramref name="d"/> to its shortest round-trip <see cref="decimal"/> representation, preserving all
+    /// 16-17 significant digits of binary64 (unlike <c>(decimal)d</c>, which truncates to 15 digits and collapses
+    /// distinct values such as <c>1000000000000001.0</c> and <c>1000000000000000.0</c>). Returns false on overflow/underflow.
+    /// </summary>
+    private static bool TryToExactDecimal(double d, out decimal dec)
+    {
+        dec = 0m;
+        if (double.IsNaN(d) || double.IsInfinity(d)) return false;
+        if (!decimal.TryParse(d.ToString("R", CultureInfo.InvariantCulture), NumberStyles.Float, CultureInfo.InvariantCulture, out dec))
+            return false;
+        return d == 0.0 || dec != 0m;
+    }
+
     private static bool IsExactAt(double d, long scale)
     {
-        // Decimal arithmetic: the double -> decimal conversion keeps 15 significant digits, which absorbs binary
-        // artifacts (0.1 * 1000), while any genuinely finer digit (1e-10, 2000000.0015) stays visible.
+        if (!TryToExactDecimal(d, out var dec)) return false;
         try
         {
-            var scaled = (decimal)d * scale;
+            var scaled = dec * scale;
             return scaled == decimal.Truncate(scaled);
         }
         catch (OverflowException) { return false; }
@@ -2193,9 +2298,17 @@ public static class TlaEmitter
     {
         if (double.IsNaN(d) || double.IsInfinity(d))
             throw new TlaEmitException($"{what} {FormatNumber(d)} is not a finite number.");
-        if (!IsExactAt(d, scale))
+        if (!TryToExactDecimal(d, out var dec))
+            throw new TlaEmitException($"{what} {FormatNumber(d)} cannot be converted to an exact decimal without losing precision; it cannot be represented exactly. Use the BFS checker.");
+        decimal scaled;
+        try { scaled = dec * scale; }
+        catch (OverflowException)
+        {
+            throw new TlaEmitException($"{what} {FormatNumber(d)} is outside TLC's 32-bit integers; the TLA+ backend cannot check this spec. Use the BFS checker.");
+        }
+        if (scaled != decimal.Truncate(scaled))
             throw new TlaEmitException($"{what} {FormatNumber(d)} is not a multiple of {FormatNumber(1.0 / scale)}, the TLA+ backend's precision; it cannot be represented exactly. Use the BFS checker.");
-        return CheckTlcInt(Math.Round((decimal)d * scale), $"{what} {FormatNumber(d)}");
+        return CheckTlcInt(scaled, $"{what} {FormatNumber(d)}");
     }
 
     private static int ToCents(double usd, string what) => (int)ScaleExact(usd, CentsScale, $"{what} (USD)");
@@ -2214,8 +2327,10 @@ public static class TlaEmitter
         {
             if (double.IsNaN(v) || double.IsInfinity(v))
                 throw new TlaEmitException($"{what} contains {FormatNumber(v)}, which is not a finite number.");
+            if (!TryToExactDecimal(v, out var dec))
+                throw new TlaEmitException($"{what} value {FormatNumber(v)} cannot be converted to an exact decimal without losing precision; the TLA+ backend cannot represent it exactly. Use the BFS checker.");
             decimal r;
-            try { r = Math.Round((decimal)v * enc.Scale); }
+            try { r = Math.Round(dec * enc.Scale); }
             catch (OverflowException)
             {
                 throw new TlaEmitException($"{what} value {FormatNumber(v)} is outside TLC's 32-bit integers; the TLA+ backend cannot check this spec. Use the BFS checker.");
@@ -2242,9 +2357,7 @@ public static class TlaEmitter
     private static bool TryExactDenom(double d, out int pow2, out int pow5)
     {
         pow2 = 0; pow5 = 0;
-        if (double.IsNaN(d) || double.IsInfinity(d)) return false;
-        decimal dec;
-        try { dec = (decimal)d; } catch (OverflowException) { return false; }
+        if (!TryToExactDecimal(d, out var dec)) return false;
         int[] bits = decimal.GetBits(dec);
         int decScale = (bits[3] >> 16) & 0x7F;
         if (decScale == 0) return true;
@@ -2491,6 +2604,20 @@ public static class TlaEmitter
                 maxPow2 = Math.Max(maxPow2, p2);
                 maxPow5 = Math.Max(maxPow5, p5);
             }
+            else if (!double.IsNaN(v) && !double.IsInfinity(v))
+            {
+                // Derived domain midpoints (e.g. (0.999999 + 1.0) / 2 = 0.9999994999999999) may carry binary64
+                // noise in the 16th digit; use the 15-digit decimal as a scale hint (ScaleDomain still checks exactness).
+                try
+                {
+                    if (TryExactDenom((double)(decimal)v, out int hp2, out int hp5) && hp2 <= 12 && hp5 <= 12)
+                    {
+                        maxPow2 = Math.Max(maxPow2, hp2);
+                        maxPow5 = Math.Max(maxPow5, hp5);
+                    }
+                }
+                catch (OverflowException) { }
+            }
         }
 
         long scale;
@@ -2508,11 +2635,11 @@ public static class TlaEmitter
         bool fitsSingle = scale <= FloatEncoding.MaxSingleIntScale;
         if (fitsSingle)
         {
-            try { fitsSingle = (decimal)maxAbs * scale <= int.MaxValue / 8; }
+            try { fitsSingle = TryToExactDecimal(maxAbs, out var maxDec) && maxDec * scale <= int.MaxValue / 8; }
             catch (OverflowException) { fitsSingle = false; }
         }
         if (fitsSingle)
-            return new FloatEncoding(scale, UsePairs: false, OddScale: PowInt(5, maxPow5));
+            return new FloatEncoding(scale, UsePairs: false, OddScale: PowInt(5, maxPow5), RoundingMargin: 0);
 
         // Pair mode requires PairRadix % scale == 0 or scale % PairRadix == 0 for exact Int -> Pair conversion.
         int pairPow2 = maxPow2, pairPow5 = maxPow5;
@@ -2532,10 +2659,23 @@ public static class TlaEmitter
             pairScale = FloatEncoding.MaxPairScale;
             pairPow5 = 12;
         }
-        return new FloatEncoding(pairScale, UsePairs: true, OddScale: PowInt(5, Math.Min(pairPow5, 12)));
+        // Conservative binary64 rounding uncertainty in scaled units when maxAbs * pairScale approaches 2^52 (~4.5e15):
+        // at 1e-14 (~45x ULP), any absorbed increment like `1e8 + 1e-9 <= 1e8` falls within the margin and is refused.
+        long roundingMargin = 0;
+        try
+        {
+            if (TryToExactDecimal(maxAbs, out var maxDec2))
+            {
+                decimal scaledMax = maxDec2 * pairScale;
+                if (scaledMax >= 100_000_000_000_000m)
+                    roundingMargin = (long)Math.Ceiling(scaledMax * 1e-14m);
+            }
+        }
+        catch (OverflowException) { roundingMargin = 1; }
+        return new FloatEncoding(pairScale, UsePairs: true, OddScale: PowInt(5, Math.Min(pairPow5, 12)), RoundingMargin: roundingMargin);
     }
 
-    /// <summary>Per-actor `Float` state fields ever assigned an expression involving `+` or `-`.</summary>
+    /// <summary>Per-actor `Float` state fields ever assigned an expression involving `+` or `-` (including via locals).</summary>
     private static Dictionary<string, HashSet<string>> CollectDirtyFloatFields(OrgSpec spec)
     {
         static bool ContainsAddSub(Expr e) => e switch
@@ -2566,17 +2706,35 @@ public static class TlaEmitter
             do
             {
                 changed = false;
-                void Scan(IEnumerable<ActorStmt> stmts)
+                void Scan(IEnumerable<ActorStmt> stmts, HashSet<string> dirtyLocals)
                 {
                     foreach (var s in stmts)
                     {
-                        if (s is AssignStmt asn && floatFields.Contains(asn.TargetField)
-                            && (ContainsAddSub(asn.Value) || MentionsAny(asn.Value, dirty)))
-                            changed |= dirty.Add(asn.TargetField);
-                        else if (s is IfStmt ifs) { Scan(ifs.ThenBranch); Scan(ifs.ElseBranch); }
+                        if (s is AssignStmt asn)
+                        {
+                            bool rhsDirty = ContainsAddSub(asn.Value) || MentionsAny(asn.Value, dirty) || MentionsAny(asn.Value, dirtyLocals);
+                            if (floatFields.Contains(asn.TargetField))
+                            {
+                                if (rhsDirty) changed |= dirty.Add(asn.TargetField);
+                            }
+                            else if (!a.StateFields.Any(f => f.Name == asn.TargetField))
+                            {
+                                if (rhsDirty) dirtyLocals.Add(asn.TargetField);
+                                else dirtyLocals.Remove(asn.TargetField);
+                            }
+                        }
+                        else if (s is IfStmt ifs)
+                        {
+                            var thenDirty = new HashSet<string>(dirtyLocals, StringComparer.Ordinal);
+                            var elseDirty = new HashSet<string>(dirtyLocals, StringComparer.Ordinal);
+                            Scan(ifs.ThenBranch, thenDirty);
+                            Scan(ifs.ElseBranch, elseDirty);
+                            dirtyLocals.UnionWith(thenDirty);
+                            dirtyLocals.UnionWith(elseDirty);
+                        }
                     }
                 }
-                foreach (var h in a.Handlers) Scan(h.Body);
+                foreach (var h in a.Handlers) Scan(h.Body, new HashSet<string>(StringComparer.Ordinal));
             } while (changed);
             if (dirty.Count > 0) result[a.Name] = dirty;
         }

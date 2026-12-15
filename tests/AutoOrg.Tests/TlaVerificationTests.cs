@@ -518,6 +518,114 @@ public sealed class TlaVerificationTests
         AssertTlcAgreesWithBfs(boundarySrc.Replace("m.x + 0.2 > 0.3", "m.x + 0.2 > 0.25"), expectedPass: false, "NoHit");
         AssertTlcAgreesWithBfs(boundarySrc.Replace("m.x + 0.2 > 0.3", "m.x + 0.2 == 0.3"), expectedPass: false, "NoHit");
         AssertTlcAgreesWithBfs(boundarySrc.Replace("x: {0.1}", "x: {0.5}").Replace("m.x + 0.2 > 0.3", "m.x + 0.25 <= 0.75"), expectedPass: false, "NoHit");
+
+        // SSA local assignment preserves rounding provenance (`tmp = m.x + 0.2; if tmp > 0.3`).
+        var localSpec = AorgParser.Parse(boundarySrc.Replace("if m.x + 0.2 > 0.3 { hit = true }", "tmp = m.x + 0.2\n      if tmp > 0.3 { hit = true }"));
+        Assert.False(OrgModelChecker.Verify(localSpec, localSpec.Verifications[0]).Passed);
+        var localTlc = TlcRunner.VerifyOrgSpec(localSpec, localSpec.Verifications[0]);
+        Assert.False(localTlc.Passed);
+        Assert.NotNull(localTlc.BackendError);
+        Assert.Contains("rounding", localTlc.BackendError, StringComparison.OrdinalIgnoreCase);
+
+        // Magnitude-dependent binary64 precision loss: 1e8 + 1e-9 == 1e8 in binary64, so `<= m.x` is TRUE in BFS.
+        var lossSpec = AorgParser.Parse(boundarySrc.Replace("x: {0.1}", "x: {100000000.0}").Replace("m.x + 0.2 > 0.3", "m.x + 0.000000001 <= m.x"));
+        Assert.False(OrgModelChecker.Verify(lossSpec, lossSpec.Verifications[0]).Passed);
+        var lossTlc = TlcRunner.VerifyOrgSpec(lossSpec, lossSpec.Verifications[0]);
+        Assert.False(lossTlc.Passed);
+        Assert.NotNull(lossTlc.BackendError);
+        Assert.Contains("rounding", lossTlc.BackendError, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public void SixteenDigitDoubles_EqualityToleranceBoundary_CentsPairConversion_AndUtilitySixDecimalRounding()
+    {
+        if (!TlcRunner.IsAvailable()) return;
+
+        // 1. 16-digit distinct doubles (1000000000000001.0 vs 1000000000000000.0) must not collapse via 15-digit decimal cast.
+        AssertTlcAgreesWithBfs("""
+            org Exact16 version "0.1.0" {
+              msg M(id: Id, x: Float)
+              actor A keyed_by(id: Id) {
+                state { hit: Bool = false }
+                on m: M from W { if m.x > 1000000000000000.0 { hit = true } }
+              }
+              verify V {
+                bounds { Id: {"K1"} x: {1000000000000001.0} AutoDomains: {false} MaxMailboxes: {2} MaxAgentSteps: {0} }
+                world_emit W : M -> A
+                invariant NoHit: always forall a in A: !a.hit
+              }
+            }
+            """, expectedPass: false, "NoHit");
+
+        // 2. Binary64 1e-9 equality tolerance boundary: 1.000000002 - 1.000000001 < 1e-9 in double; TLC must refuse, not falsely pass.
+        var eqSpec = AorgParser.Parse("""
+            org EqTol version "0.1.0" {
+              msg M(id: Id, x: Float)
+              actor A keyed_by(id: Id) {
+                state { hit: Bool = false }
+                on m: M from W { if m.x == 1.000000001 { hit = true } }
+              }
+              verify V {
+                bounds { Id: {"K1"} x: {1.000000002} AutoDomains: {false} MaxMailboxes: {2} MaxAgentSteps: {0} }
+                world_emit W : M -> A
+                invariant NoHit: always forall a in A: !a.hit
+              }
+            }
+            """);
+        Assert.False(OrgModelChecker.Verify(eqSpec, eqSpec.Verifications[0]).Passed);
+        var eqTlc = TlcRunner.VerifyOrgSpec(eqSpec, eqSpec.Verifications[0]);
+        Assert.False(eqTlc.Passed);
+        Assert.NotNull(eqTlc.BackendError);
+        Assert.Contains("1e-9", eqTlc.BackendError);
+
+        // 3. Scale 125_000_000_000 (from 0.000000000008): _ao_FOfCents must encode $0.01 exactly (not truncate to $0.008).
+        AssertTlcAgreesWithBfs("""
+            org FineCents version "0.1.0" {
+              msg M(id: Id, x: Float)
+              tool T { effect: read_only cost_usd: 0.01 op run() -> Int }
+              actor A keyed_by(id: Id) {
+                state { done: Bool = false }
+                on m: M from W {
+                  if m.x > 0.000000000008 {
+                    let r = call T.run()
+                    done = true
+                  }
+                }
+              }
+              verify V {
+                bounds { Id: {"K1"} x: {1.0} run: {1} AutoDomains: {false} MaxMailboxes: {2} MaxAgentSteps: {0} }
+                world_emit W : M -> A
+                invariant Budget: always correlation_cost <= 0.009
+              }
+            }
+            """, expectedPass: false, "Budget");
+
+        // 4. Utility score finer than 6 decimals (0.0000001 rounds to 0.0 at runtime via Math.Round(score, 6)): TLC must refuse.
+        var utilSpec = AorgParser.Parse("""
+            org UtilRound6 version "0.1.0" {
+              msg M(id: Id, x: Float)
+              decision Rank(x: Float) -> Float by utility {
+                maximize 1.0 * linear(x, 0.0..1.0)
+              }
+              actor A keyed_by(id: Id) {
+                state { hit: Bool = false }
+                on m: M from W {
+                  let r = decide Rank(m.x)
+                  if r == 0.0 { hit = true }
+                }
+              }
+              verify V {
+                bounds { Id: {"K1"} x: {0.0000001} AutoDomains: {false} MaxMailboxes: {2} MaxAgentSteps: {0} }
+                world_emit W : M -> A
+                invariant NoHit: always forall a in A: !a.hit
+              }
+            }
+            """);
+        Assert.False(OrgModelChecker.Verify(utilSpec, utilSpec.Verifications[0]).Passed);
+        var utilTlc = TlcRunner.VerifyOrgSpec(utilSpec, utilSpec.Verifications[0]);
+        Assert.False(utilTlc.Passed);
+        Assert.NotNull(utilTlc.BackendError);
+        Assert.Contains("6 decimals", utilTlc.BackendError);
     }
 
     [Theory]
