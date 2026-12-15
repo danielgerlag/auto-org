@@ -652,6 +652,31 @@ public sealed class PostgresActorStateStore : IActorStateStore
         return ActorStateCodec.DeserializeEntry(raw, actor);
     }
 
+    public async Task<ActorDeliveryBatch?> LoadPendingBatchAsync(
+        string actorName,
+        string key,
+        ActorDecl actor,
+        string batchId,
+        CancellationToken ct = default)
+    {
+        await using var conn = await _db.OpenConnectionAsync(ct).ConfigureAwait(false);
+        await using var cmd = new NpgsqlCommand("""
+            SELECT b::text
+            FROM autoorg_actors,
+                 jsonb_array_elements(payload_json->'pending_batches') AS b
+            WHERE actor_name = @a AND actor_key = @k
+              AND b->>'batch_id' = @id
+              AND COALESCE((b->>'dead')::boolean, false) = false
+            LIMIT 1
+            """, conn);
+        cmd.Parameters.AddWithValue("a", actorName);
+        cmd.Parameters.AddWithValue("k", key);
+        cmd.Parameters.AddWithValue("id", batchId);
+        var raw = await cmd.ExecuteScalarAsync(ct).ConfigureAwait(false) as string;
+        if (string.IsNullOrWhiteSpace(raw)) return null;
+        return ActorStateCodec.DeserializeBatch(raw);
+    }
+
     public async Task<IAsyncDisposable> AcquireDistributedLockAsync(
         string actorName,
         string key,
@@ -1940,9 +1965,9 @@ public sealed class PostgresInboxStore : IInboxStore, IDisposable
         if (max <= 0) return [];
         return await TxAsync(async (conn, tx) =>
         {
-            var picked = new List<(string Lane, long Head)>();
+            var picked = new List<(string Lane, long Head, string EnvelopeId)>();
             await using (var pick = Cmd($"""
-                SELECT l.lane_key, l.head_seq FROM autoorg_inbox_lanes l
+                SELECT l.lane_key, l.head_seq, e.envelope_id FROM autoorg_inbox_lanes l
                 JOIN autoorg_inbox_entries e ON e.scope = l.scope AND e.lane_key = l.lane_key AND e.lane_seq = l.head_seq
                 WHERE l.scope=@s AND (@lk IS NULL OR l.lane_key=@lk)
                   AND NOT l.blocked AND l.ready_at <= NOW() AND (l.claimed_until IS NULL OR l.claimed_until < NOW())
@@ -1953,10 +1978,10 @@ public sealed class PostgresInboxStore : IInboxStore, IDisposable
                 """, conn, tx, "lk", laneKey, ("s", scope), ("open", OpenStatuses),
                 ("excluded", (excludedTargets ?? []).ToArray()), ("n", max)))
             await using (var r = await pick.ExecuteReaderAsync(ct).ConfigureAwait(false))
-                while (await r.ReadAsync(ct).ConfigureAwait(false)) picked.Add((r.GetString(0), r.GetInt64(1)));
+                while (await r.ReadAsync(ct).ConfigureAwait(false)) picked.Add((r.GetString(0), r.GetInt64(1), r.GetString(2)));
 
-            var result = new List<InboxClaim>();
-            foreach (var (lane, head) in picked)
+            var result = new List<InboxClaim>(picked.Count);
+            foreach (var (lane, head, envelopeId) in picked)
             {
                 long epoch;
                 await using (var upd = Cmd($"""
@@ -1964,10 +1989,6 @@ public sealed class PostgresInboxStore : IInboxStore, IDisposable
                     WHERE scope=@s AND lane_key=@l RETURNING epoch
                     """, conn, tx, ("s", scope), ("l", lane), ("o", owner), ("ms", PostgresLeaseStore.LeaseMs(lease))))
                     epoch = (long)(await upd.ExecuteScalarAsync(ct).ConfigureAwait(false))!;
-                string envelopeId;
-                await using (var find = Cmd("SELECT envelope_id FROM autoorg_inbox_entries WHERE scope=@s AND lane_key=@l AND lane_seq=@seq",
-                    conn, tx, ("s", scope), ("l", lane), ("seq", head)))
-                    envelopeId = (string)(await find.ExecuteScalarAsync(ct).ConfigureAwait(false))!;
                 var entry = (await LoadEntryAsync(conn, tx, scope, envelopeId, forUpdate: true, ct).ConfigureAwait(false))!;
                 var leased = entry with { Status = InboxStatus.Leased, Attempts = entry.Attempts + 1, NextAttemptAtUtc = null };
                 await WriteEntryAsync(conn, tx, leased, ct).ConfigureAwait(false);
