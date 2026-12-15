@@ -1495,6 +1495,18 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
         return (false, false, null, null);
     }
 
+    /// <summary>
+    /// Evaluates a System-1 <c>judge</c> pre-commit effect using this engine's configured decision tiers and model drivers.
+    /// Used by external actor hosts (such as the Microsoft Orleans appliance host) so judge execution, telemetry,
+    /// budget accounting, and flight logging match the in-process fabric engine.
+    /// </summary>
+    public Task<object?> EvaluateJudgeAsync(
+        string correlationId,
+        string actorName,
+        EvalJudgeEffect effect,
+        CancellationToken ct = default)
+        => ExecuteJudgeEffectAsync(correlationId, actorName, effect, _judges, ct);
+
     private async Task<object?> ExecuteJudgeEffectAsync(
         string corrId,
         string actorName,
@@ -1502,7 +1514,8 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
         IReadOnlyDictionary<string, JudgeDecl> judgesMap,
         CancellationToken ct)
     {
-        var jdecl = judgesMap[je.JudgeName];
+        if (!judgesMap.TryGetValue(je.JudgeName, out var jdecl))
+            throw new OrgConfigurationException($"Unknown judge '{je.JudgeName}'.");
         using var activity = OrgTelemetry.Source.StartActivity("org.judge");
         activity?.SetTag("org.name", _spec.Name);
         activity?.SetTag("org.correlation_id", corrId);
@@ -1510,7 +1523,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
         activity?.SetTag("org.judge", jdecl.Name);
         EmitPacket(corrId, actorName, jdecl.Name, "judge", "judge");
         if (!_config.DecisionTiers.TryGetValue(jdecl.DecisionTier, out var judgeTier))
-            throw new InvalidOperationException($"Missing DecisionTier binding for '{jdecl.DecisionTier}'.");
+            throw new OrgConfigurationException($"Missing DecisionTier binding for '{jdecl.DecisionTier}' (required by judge '{jdecl.Name}').");
         var judgeDriver = FindJudgeDriver(judgeTier);
         var judgeProvider = judgeDriver.Name;
         activity?.SetTag("org.provider", judgeProvider);
@@ -1530,7 +1543,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
     private async Task<object?> ExecutePreCommitToolAsync(string corrId, string actorName, InvokePreCommitToolEffect te, CancellationToken ct)
     {
         if (!_tools.TryGetValue(te.ToolName, out var tool))
-            throw new InvalidOperationException($"Missing Plane 3 tool adapter for '{te.ToolName}'.");
+            throw new OrgConfigurationException($"Missing Plane 3 tool adapter for '{te.ToolName}'.");
 
         var budAuth = Budgets.TryAuthorizeStep(corrId);
         if (!budAuth.Allowed)
@@ -1561,7 +1574,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
     private async Task<object?> ExecuteExternFnAsync(string corrId, string actorName, InvokeExternFnEffect ee, CancellationToken ct)
     {
         if (_externDispatcher is null)
-            throw new InvalidOperationException($"Actor '{actorName}' invoked extern fn '{ee.ExternDecl.Name}' but no Plane 3 extern dispatcher was registered.");
+            throw new OrgConfigurationException($"Actor '{actorName}' invoked extern fn '{ee.ExternDecl.Name}' but no Plane 3 extern dispatcher was registered.");
 
         var sw = Stopwatch.StartNew();
         var ctx = new OrgCallContext(corrId, actorName);
@@ -2628,7 +2641,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
     private static string EffectiveProvider(string? provider)
         => string.IsNullOrWhiteSpace(provider) ? "foundry" : provider;
 
-    private static InvalidOperationException MissingDriver(string what) => new(
+    private static OrgConfigurationException MissingDriver(string what) => new(
         $"No model driver is registered for {what}. " +
         "Reference the provider package and call its Register() before starting the host " +
         "(FoundryModelDriver.Register(), BedrockModelDriver.Register(), OpenRouterModelDriver.Register(), VertexModelDriver.Register(), or GitHubCopilotModelDriver.Register()).");

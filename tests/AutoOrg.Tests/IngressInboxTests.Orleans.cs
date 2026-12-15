@@ -7,6 +7,7 @@ using AutoOrg.Runtime;
 using AutoOrg.Runtime.Maf;
 using AutoOrg.Runtime.Orleans;
 using AutoOrg.Server;
+using Microsoft.Extensions.AI;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Orleans;
@@ -733,5 +734,205 @@ public sealed partial class IngressInboxTests
         }
         Assert.True(done is { Status: InboxStatus.Completed, OutputsComplete: true },
             $"Expected commit-1 to complete after flush, got status={done?.Status}, outputsComplete={done?.OutputsComplete}");
+    }
+
+    private const string OrleansJudgeSpecSource = """
+        org OrleansJudgeOrg {
+            msg Ticket(run_id: Id, text: Str)
+            msg Triaged(run_id: Id, urgent: Bool)
+
+            judge ScreenTicket(text: Str) {
+                model: decision_tier("fast-judge")
+                questions {
+                    urgency: choice {
+                        Low: "Routine"
+                        High: "Outage or security"
+                    }
+                }
+            }
+
+            actor TriageDesk keyed_by(run_id: Id) {
+                state {
+                    routed: Bool = false
+                    urgent: Bool = false
+                }
+                on t: Ticket from Client {
+                    require !routed
+                    routed = true
+                    let j = judge ScreenTicket(t.text)
+                    urgent = j.urgency.value == "High"
+                    emit Triaged(t.run_id, urgent) -> External
+                }
+            }
+        }
+        """;
+
+    private sealed class TestOrleansJudgeDriverFactory(string providerName) : IOrgModelDriverFactory
+    {
+        public string Name => providerName;
+        public IOrgModelDriver Create(OrgRuntimeConfig config) => new TestOrleansJudgeDriver(providerName);
+    }
+
+    private sealed class TestOrleansJudgeDriver(string providerName) : IOrgModelDriver
+    {
+        public string Name => providerName;
+        public void Validate(OrgRuntimeConfig config) { }
+        public IChatClient? TryCreateChatClient(ModelTierBinding tier) => null;
+        public bool HandlesJudge(DecisionTierBinding tier)
+            => string.Equals(tier.Provider, providerName, StringComparison.OrdinalIgnoreCase);
+
+        public Task<JudgeExecutionResult> EvaluateJudgeAsync(JudgeDecl judge, IReadOnlyList<object?> evidence, CancellationToken cancellationToken)
+        {
+            var text = evidence.FirstOrDefault()?.ToString() ?? "";
+            var urgency = text.Contains("down", StringComparison.OrdinalIgnoreCase) ? "High" : "Low";
+            var val = new Dictionary<string, object?>(StringComparer.Ordinal)
+            {
+                ["urgency"] = new Dictionary<string, object?>(StringComparer.Ordinal)
+                {
+                    ["value"] = urgency,
+                    ["confidence"] = 0.99
+                }
+            };
+            return Task.FromResult(new JudgeExecutionResult(val, 12, 4, 1, $"urgency={urgency}"));
+        }
+
+        public Task<PreparedModelAgent> PrepareAgentAsync(ModelAgentRequest request)
+            => throw new NotSupportedException("Test judge driver does not prepare agents.");
+
+        public Func<string, string, float[]?>? TryCreateEmbedder() => null;
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+    }
+
+    [Fact]
+    public async Task Orleans_Appliance_ExecutesJudge_ThroughDecisionTier_AndCommitsState()
+    {
+        const string providerName = "orleans_test_judge";
+        OrgModelDriverRegistry.Register(new TestOrleansJudgeDriverFactory(providerName));
+
+        var dir = Path.Combine(Path.GetTempPath(), $"aorg-orleans-judge-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(dir);
+        try
+        {
+            var specPath = Path.Combine(dir, "org.aorg");
+            await File.WriteAllTextAsync(specPath, OrleansJudgeSpecSource);
+            var tomlPath = Path.Combine(dir, "aorg.toml");
+            await File.WriteAllTextAsync(tomlPath,
+                "[server]\norleans_response_timeout_sec = 20\n\n" +
+                "[ingress]\ninbox = \"on\"\n\n" +
+                $"[judges.decision_tiers.\"fast-judge\"]\nprovider = \"{providerName}\"\ndeployment = \"test-judge-v1\"\n");
+
+            var port = GetFreePort();
+            await using var server = await ApplianceHostBuilder.BuildAsync(new AutoOrgServerOptions
+            {
+                SpecPath = specPath, BindingsPath = tomlPath, ProofPolicyOverride = ProofPolicy.UnsafeUnverified,
+                ClusterMode = "orleans", OrleansUseLocalhost = true, Port = port, BindHost = "127.0.0.1", PodIp = "127.0.0.1",
+                OrleansSiloPort = GetFreePort(), OrleansGatewayPort = GetFreePort()
+            });
+            await server.App.StartAsync();
+            try
+            {
+                using var http = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{port}"), Timeout = TimeSpan.FromSeconds(30) };
+
+                var urgentResp = await http.PostAsync("/v1/ingress/TriageDesk/Ticket",
+                    Json(new { sender = "Client", envelopeId = "judge-1", payload = new { run_id = "run-1", text = "db down" } }));
+                Assert.Equal(HttpStatusCode.OK, urgentResp.StatusCode);
+                var urgentBody = await Body(urgentResp);
+                Assert.Equal(("completed", "committed"), (urgentBody.GetProperty("status").GetString(), urgentBody.GetProperty("outcome").GetString()));
+                var urgentReceiptId = urgentBody.GetProperty("receiptId").GetString()!;
+
+                await EventuallyAsync(async () =>
+                {
+                    var r = await Body(await http.GetAsync($"/v1/inbox/{urgentReceiptId}"));
+                    var outs = r.GetProperty("externalOutputs").EnumerateArray().ToList();
+                    return outs.Count == 1 && outs[0].GetProperty("payload").GetProperty("urgent").GetBoolean();
+                }, "urgent Triaged external output to flush");
+
+                var urgentState = (await Body(await http.GetAsync("/v1/state/TriageDesk/run-1"))).GetProperty("fields");
+                Assert.True(urgentState.GetProperty("routed").GetBoolean());
+                Assert.True(urgentState.GetProperty("urgent").GetBoolean());
+
+                var routineResp = await http.PostAsync("/v1/ingress/TriageDesk/Ticket",
+                    Json(new { sender = "Client", envelopeId = "judge-2", payload = new { run_id = "run-2", text = "routine check" } }));
+                Assert.Equal(HttpStatusCode.OK, routineResp.StatusCode);
+                var routineState = (await Body(await http.GetAsync("/v1/state/TriageDesk/run-2"))).GetProperty("fields");
+                Assert.True(routineState.GetProperty("routed").GetBoolean());
+                Assert.False(routineState.GetProperty("urgent").GetBoolean());
+
+                var stats = await Body(await http.GetAsync("/v1/inbox/stats"));
+                Assert.Equal(0, stats.GetProperty("dead").GetInt64());
+            }
+            finally { await server.App.StopAsync(); }
+        }
+        finally { try { Directory.Delete(dir, true); } catch { } }
+    }
+
+    [Fact]
+    public async Task Orleans_Appliance_FailsFastAtStartup_WhenJudgeDecisionTierOrDriverIsMissing()
+    {
+        var dir = Path.Combine(Path.GetTempPath(), $"aorg-orleans-judge-cfg-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(dir);
+        try
+        {
+            var specPath = Path.Combine(dir, "org.aorg");
+            await File.WriteAllTextAsync(specPath, OrleansJudgeSpecSource);
+
+            // Missing [judges.decision_tiers."fast-judge"] altogether
+            var missingTierToml = Path.Combine(dir, "missing-tier.toml");
+            await File.WriteAllTextAsync(missingTierToml, "[ingress]\ninbox = \"on\"\n");
+            var missingTierEx = await Assert.ThrowsAsync<OrgConfigurationException>(() => ApplianceHostBuilder.BuildAsync(new AutoOrgServerOptions
+            {
+                SpecPath = specPath, BindingsPath = missingTierToml, ProofPolicyOverride = ProofPolicy.UnsafeUnverified,
+                ClusterMode = "orleans", OrleansUseLocalhost = true, Port = GetFreePort(), BindHost = "127.0.0.1", PodIp = "127.0.0.1",
+                OrleansSiloPort = GetFreePort(), OrleansGatewayPort = GetFreePort()
+            }));
+            Assert.Contains("fast-judge", missingTierEx.Message, StringComparison.Ordinal);
+
+            // Decision tier bound to an unregistered provider with no judge driver
+            var unsupportedProviderToml = Path.Combine(dir, "unsupported-provider.toml");
+            await File.WriteAllTextAsync(unsupportedProviderToml,
+                "[judges.decision_tiers.\"fast-judge\"]\nprovider = \"unregistered_judge_provider\"\ndeployment = \"custom-judge-v1\"\n");
+            var unsupportedEx = await Assert.ThrowsAsync<OrgConfigurationException>(() => ApplianceHostBuilder.BuildAsync(new AutoOrgServerOptions
+            {
+                SpecPath = specPath, BindingsPath = unsupportedProviderToml, ProofPolicyOverride = ProofPolicy.UnsafeUnverified,
+                ClusterMode = "orleans", OrleansUseLocalhost = true, Port = GetFreePort(), BindHost = "127.0.0.1", PodIp = "127.0.0.1",
+                OrleansSiloPort = GetFreePort(), OrleansGatewayPort = GetFreePort()
+            }));
+            Assert.Contains("fast-judge", unsupportedEx.Message, StringComparison.Ordinal);
+        }
+        finally { try { Directory.Delete(dir, true); } catch { } }
+    }
+
+    [Fact]
+    public async Task OrleansInbox_PermanentConfigurationError_FailsImmediatelyWithoutRetriesOrBlockingLane()
+    {
+        var executor = new ScriptedLaneExecutor
+        {
+            Result = entry => entry.EnvelopeId switch
+            {
+                "cfg-err" => throw new OrgConfigurationException("Missing DecisionTier binding for 'fast-judge'."),
+                "not-sup" => throw new NotSupportedException("Pre-commit effect 'EvalJudgeEffect' is not configured."),
+                _ => IngressExecution.Completed(InboxOutcome.Committed, "silo-1")
+            }
+        };
+
+        await using var silo = await StartSilo(executor, new IngressBindingEntry(Inbox: "on", MaxAttempts: 8, OnPoison: "block"));
+        await silo.Store.TryAdmitAsync(OrleansEntry("cfg-err", "K"), new InboxLimits(10, 100));
+        await silo.Store.TryAdmitAsync(OrleansEntry("not-sup", "K"), new InboxLimits(10, 100));
+        await silo.Store.TryAdmitAsync(OrleansEntry("ok-next", "K"), new InboxLimits(10, 100));
+
+        InboxEntry? cfg = null, notSup = null, ok = null;
+        await EventuallyAsync(async () =>
+        {
+            cfg = await silo.Store.GetAsync("OrlOrg", "cfg-err");
+            notSup = await silo.Store.GetAsync("OrlOrg", "not-sup");
+            ok = await silo.Store.GetAsync("OrlOrg", "ok-next");
+            return cfg is { Status: InboxStatus.Failed }
+                && notSup is { Status: InboxStatus.Failed }
+                && ok is { Status: InboxStatus.Completed };
+        }, "permanent configuration errors to fail immediately and unblock subsequent lane entries");
+
+        Assert.Equal((InboxStatus.Failed, InboxOutcome.InternalError, 1), (cfg!.Status, cfg.Outcome, cfg.Attempts));
+        Assert.Equal((InboxStatus.Failed, InboxOutcome.InternalError, 1), (notSup!.Status, notSup.Outcome, notSup.Attempts));
+        Assert.Equal((InboxStatus.Completed, InboxOutcome.Committed, 1), (ok!.Status, ok.Outcome, ok.Attempts));
     }
 }
