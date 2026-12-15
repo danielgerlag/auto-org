@@ -2,6 +2,7 @@ using System.Reflection;
 using AutoOrg.Core;
 using AutoOrg.Runtime;
 using AutoOrg.Runtime.Foundry;
+using AutoOrg.Verify;
 
 namespace AutoOrg.Server;
 
@@ -27,6 +28,25 @@ public sealed record AutoOrgServerOptions
     public string? BundlePath { get; init; } = Environment.GetEnvironmentVariable("AORG_BUNDLE");
     public string? BindingsPath { get; init; } = Environment.GetEnvironmentVariable("AORG_BINDINGS");
     public ProofPolicy? ProofPolicyOverride { get; init; }
+
+    /// <summary>PEM public keys (files or directories) whose signed proof certificates satisfy StrictFormal.</summary>
+    public IReadOnlyList<string> ProofTrustedKeyPaths { get; init; } = ReadTrustedKeyPathsFromEnv();
+
+    /// <summary>Re-run the exhaustive BFS verifier on load so StrictFormal accepts unsigned bundles that re-prove.</summary>
+    public bool ProofReverify { get; init; } = !string.Equals(Environment.GetEnvironmentVariable("AORG_PROOF_REVERIFY"), "false", StringComparison.OrdinalIgnoreCase)
+        && Environment.GetEnvironmentVariable("AORG_PROOF_REVERIFY") != "0";
+
+    public ProofTrustOptions BuildProofTrust()
+    {
+        var trust = new ProofTrustOptions { TrustedKeys = ProofTrustOptions.LoadKeys(ProofTrustedKeyPaths) };
+        return ProofReverify ? trust.WithReverification() : trust;
+    }
+
+    private static IReadOnlyList<string> ReadTrustedKeyPathsFromEnv()
+    {
+        var raw = Environment.GetEnvironmentVariable(ProofTrustOptions.TrustedKeysEnvVar);
+        return string.IsNullOrWhiteSpace(raw) ? [] : ProofTrustOptions.SplitPathList(raw);
+    }
     public string ClusterMode { get; init; } = Environment.GetEnvironmentVariable("AORG_CLUSTER") ?? "none"; // "none" | "rendezvous" | "orleans"
     public const string DefaultBindHost = "127.0.0.1";
 
@@ -161,6 +181,12 @@ public sealed record AutoOrgServerOptions
                 case "--proof-policy":
                     opts = opts with { ProofPolicyOverride = ParseProofPolicy(NextVal()) };
                     break;
+                case "--trusted-key":
+                    opts = opts with { ProofTrustedKeyPaths = [.. opts.ProofTrustedKeyPaths, NextVal()] };
+                    break;
+                case "--no-proof-reverify":
+                    opts = opts with { ProofReverify = false };
+                    break;
                 case "--cluster":
                     opts = opts with { ClusterMode = NextVal().ToLowerInvariant() };
                     break;
@@ -273,6 +299,8 @@ public sealed record AutoOrgServerOptions
           --registry-dir <dir>                  File-backed multi-org registry directory (api mode)
           --registry-postgres <conn>            PostgreSQL multi-org registry with LISTEN/NOTIFY fan-out (api mode)
           --proof-policy dev|production|strict  Bundle proof policy (default: dev for --spec, production for --bundle)
+          --trusted-key <pub.pem|dir>           Trust proof certificates signed by this ECDSA P-256 key (repeatable; env AORG_PROOF_TRUSTED_KEYS)
+          --no-proof-reverify                   Do not re-run the exhaustive BFS verifier on load under strict policy (env AORG_PROOF_REVERIFY=false)
           --cluster none|rendezvous|orleans     Clustering mode (default: none)
           --host <ip>                           Bind address for the public port and the admin port (default: 127.0.0.1). Use 0.0.0.0 when another machine must connect.
           --port <port>                         Public data-plane HTTP port (default: 8080)

@@ -25,7 +25,7 @@ org FulfillmentModule version "1.0.0" {
     }
 
     on ord: OrderApproved from IntakeActor {
-      require !dispatched
+      require !dispatched && ord.amount >= 0
       dispatched = true
       shipped_amount = ord.amount
       append OrderLedger(ord.order_id)

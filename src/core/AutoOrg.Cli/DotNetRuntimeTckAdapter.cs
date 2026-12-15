@@ -209,7 +209,12 @@ public sealed class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
     {
         var json = p["bundle"]!.ToJsonString();
         var policy = ParsePolicy(p["proofPolicy"]?.GetValue<string>());
-        var b = OrgBundle.FromManifestJson(json, policy);
+        var keys = (p["trustedKeys"]?.AsArray() ?? [])
+            .Select(k => ProofVerificationKey.FromPem(k!.GetValue<string>()))
+            .ToList();
+        var trust = new ProofTrustOptions { TrustedKeys = keys };
+        if (p["reverify"]?.GetValue<bool>() == true) trust = trust.WithReverification();
+        var b = OrgBundle.FromManifestJson(json, policy, trust);
         return new TckResponse(true, new JsonObject
         {
             ["contractSha256"] = b.ContractSha256,

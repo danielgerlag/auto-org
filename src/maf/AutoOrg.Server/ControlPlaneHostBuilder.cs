@@ -153,10 +153,12 @@ public static class ControlPlaneHostBuilder
                 forwardTimeout: baseBindings?.Server?.ClusterForwardTimeoutSeconds is { } fwdSec ? TimeSpan.FromSeconds(fwdSec) : null);
         }
 
+        var proofTrust = options.BuildProofTrust();
+
         MountedOrg BuildMountedOrg(OrgDeploymentRecord rec)
         {
             var policy = options.EffectiveProofPolicy;
-            var bundle = OrgBundle.FromManifestJson(rec.BundleJson, policy);
+            var bundle = OrgBundle.FromManifestJson(rec.BundleJson, policy, proofTrust);
             var parsedBindings = baseBindings;
             if (!string.IsNullOrWhiteSpace(rec.BindingsToml))
             {
@@ -217,7 +219,7 @@ public static class ControlPlaneHostBuilder
             var baseReminderStore = ReminderStoreFactory.Create(cfg.ActorBinding, cfg.BaseDirectory);
             var nsReminderStore = new NamespacedReminderStore(rec.OrgId, baseReminderStore);
 
-            var engine = new OrgFabricEngine(bundle, policy, cfg, tools, handler, externs, actorStateStore: nsActorStore, reminderStore: nsReminderStore);
+            var engine = new OrgFabricEngine(bundle, policy, cfg, tools, handler, externs, actorStateStore: nsActorStore, reminderStore: nsReminderStore, proofTrust: proofTrust);
             mockSpecSource.Attach(engine);
             IngressInbox? inbox = null;
             if (inboxEnabled && InboxStoreFactory.IsEnabled(ingressBinding, cfg.ActorBinding))
@@ -365,12 +367,12 @@ public static class ControlPlaneHostBuilder
 
                     // Try zero-downtime in-place upgrade when bundle is compatible & bindings unchanged!
                     var policy = options.EffectiveProofPolicy;
-                    var nextBundle = OrgBundle.FromManifestJson(rec.BundleJson, policy);
+                    var nextBundle = OrgBundle.FromManifestJson(rec.BundleJson, policy, proofTrust);
                     var upgPolicy = string.Equals(rec.UpgradePolicyName, nameof(UpgradePolicy.DrainInFlight), StringComparison.OrdinalIgnoreCase)
                         ? UpgradePolicy.DrainInFlight
                         : UpgradePolicy.MigrateInPlace;
                     if (string.Equals(existing.Record.BindingsToml, rec.BindingsToml, StringComparison.Ordinal)
-                        && nextBundle.CanHotSwapFrom(existing.Engine.ActiveBundle, policy, out _))
+                        && nextBundle.CanHotSwapFrom(existing.Engine.ActiveBundle, policy, proofTrust, out _))
                     {
                         await existing.Engine.UpgradeBundleAsync(nextBundle, upgPolicy, syncCt).ConfigureAwait(false);
                         existing.Generation = rec.Generation;
@@ -532,7 +534,7 @@ public static class ControlPlaneHostBuilder
 
             try
             {
-                var (bundle, rawAorg) = ParseBundleFromRequest(obj!, options.EffectiveProofPolicy);
+                var (bundle, rawAorg) = ParseBundleFromRequest(obj!, options.EffectiveProofPolicy, proofTrust);
                 var bindingsToml = obj!["bindingsToml"]?.GetValue<string>();
                 if (!string.IsNullOrWhiteSpace(bindingsToml))
                 {
@@ -583,7 +585,7 @@ public static class ControlPlaneHostBuilder
 
             try
             {
-                var (candidate, _) = ParseBundleFromRequest(obj!, options.EffectiveProofPolicy);
+                var (candidate, _) = ParseBundleFromRequest(obj!, options.EffectiveProofPolicy, proofTrust);
                 var current = existing.Engine.ActiveBundle;
                 var diff = StateMigrator.ClassifyUpgrade(current.Spec, candidate.Spec);
                 return Results.Json(new
@@ -623,9 +625,9 @@ public static class ControlPlaneHostBuilder
             try
             {
                 var policy = options.EffectiveProofPolicy;
-                var (nextBundle, rawAorg) = ParseBundleFromRequest(obj!, policy);
+                var (nextBundle, rawAorg) = ParseBundleFromRequest(obj!, policy, proofTrust);
                 var current = existing.Engine.ActiveBundle;
-                if (!nextBundle.CanHotSwapFrom(current, policy, out var reason))
+                if (!nextBundle.CanHotSwapFrom(current, policy, proofTrust, out var reason))
                     return Results.Json(new { ok = false, error = $"Upgrade rejected: {reason}" }, statusCode: 409);
 
                 var policyRaw = (obj!["policy"]?.GetValue<string>() ?? "migrate_in_place").ToLowerInvariant();
@@ -775,6 +777,11 @@ public static class ControlPlaneHostBuilder
             {
                 return Results.Json(new { ok = false, error = ex.Message, orgId, correlationId = corrId }, statusCode: 422);
             }
+            // A payload its declared types can't hold (e.g. an Int beyond int32) is the client's error.
+            catch (OrgValueTypeException ex)
+            {
+                return Results.Json(new { ok = false, code = "invalid_payload", error = ex.Message, orgId, correlationId = corrId }, statusCode: 400);
+            }
             catch (Exception ex) when (ex is not OperationCanceledException || !reqCt.IsCancellationRequested)
             {
                 app.Logger.LogError(ex, "Unhandled ingress error for orgId={OrgId} correlationId={CorrelationId} envelopeId={EnvelopeId} target={Target} msgType={MsgType}",
@@ -866,6 +873,11 @@ public static class ControlPlaneHostBuilder
                 catch (OrgSecurityViolationException ex)
                 {
                     return Results.Json(new { ok = false, error = ex.Message, orgId, correlationId = corrId }, statusCode: 422);
+                }
+                // A payload its declared types can't hold (e.g. an Int beyond int32) is the client's error.
+                catch (OrgValueTypeException ex)
+                {
+                    return Results.Json(new { ok = false, code = "invalid_payload", error = ex.Message, orgId, correlationId = corrId }, statusCode: 400);
                 }
                 catch (Exception ex) when (ex is not OperationCanceledException || !reqCt.IsCancellationRequested)
                 {
@@ -1195,7 +1207,7 @@ public static class ControlPlaneHostBuilder
         return built;
     }
 
-    private static (OrgBundle Bundle, string RawAorg) ParseBundleFromRequest(JsonObject obj, ProofPolicy serverMinPolicy)
+    private static (OrgBundle Bundle, string RawAorg) ParseBundleFromRequest(JsonObject obj, ProofPolicy serverMinPolicy, ProofTrustOptions proofTrust)
     {
         var policyRaw = obj["proofPolicy"]?.GetValue<string>();
         var requested = policyRaw?.ToLowerInvariant() switch
@@ -1211,13 +1223,13 @@ public static class ControlPlaneHostBuilder
         var bundleJson = obj["bundleJson"]?.GetValue<string>();
         if (!string.IsNullOrWhiteSpace(bundleJson))
         {
-            var b = OrgBundle.FromManifestJson(bundleJson, policy);
+            var b = OrgBundle.FromManifestJson(bundleJson, policy, proofTrust);
             return (b, obj["aorgSource"]?.GetValue<string>() ?? "");
         }
 
         if (policy >= ProofPolicy.StrictFormal)
             throw new InvalidOperationException(
-                "Server is running with strict/production proof policy: deploy a pre-sealed 'bundleJson' attested by 'aorg build --backend tlc' instead of raw 'aorgSource'.");
+                "Server is running with strict/production proof policy: deploy a pre-sealed 'bundleJson' built by 'aorg build' (signed with --sign-key, or re-verified on load) instead of raw 'aorgSource'.");
 
         var aorgSource = obj["aorgSource"]?.GetValue<string>();
         if (string.IsNullOrWhiteSpace(aorgSource))

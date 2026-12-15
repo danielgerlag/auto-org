@@ -4,7 +4,8 @@ using System.Text;
 
 namespace AutoOrg.Core;
 
-public sealed record Token(string Kind, string Text, int Line);
+/// <summary>Lexical token. <see cref="Col"/> is 1-based; <see cref="EndLine"/>/<see cref="EndCol"/> point just past the token.</summary>
+public sealed record Token(string Kind, string Text, int Line, int Col = 1, int EndLine = 0, int EndCol = 0);
 
 public sealed class AorgParser
 {
@@ -12,20 +13,42 @@ public sealed class AorgParser
     private readonly string? _baseDirectory;
     private readonly string? _rootDirectory;
     private readonly HashSet<string> _importStack;
+    private readonly string? _sourceFile;
     private int _pos;
 
-    private AorgParser(List<Token> tokens, string? baseDirectory, string? rootDirectory = null, HashSet<string>? importStack = null)
+    private AorgParser(List<Token> tokens, string? baseDirectory, string? rootDirectory = null, HashSet<string>? importStack = null, string? sourceFile = null)
     {
         _tokens = tokens;
         _baseDirectory = baseDirectory;
         _rootDirectory = rootDirectory ?? baseDirectory;
         _importStack = importStack ?? new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        _sourceFile = sourceFile;
+    }
+
+    /// <summary>Records the span from <paramref name="start"/> to the last consumed token in <see cref="AorgSourceMap"/>.</summary>
+    private T Mark<T>(T node, Token start) where T : class
+    {
+        var end = _pos > 0 ? _tokens[Math.Min(_pos, _tokens.Count) - 1] : start;
+        int endLine = end.EndLine > 0 ? end.EndLine : end.Line;
+        int endCol = end.EndCol > 0 ? end.EndCol : end.Col + end.Text.Length;
+        AorgSourceMap.Record(node, new SourceSpan(start.Line, start.Col, endLine, endCol, _sourceFile));
+        return node;
     }
 
     public static OrgSpec Parse(string source, string? baseDirectory = null)
     {
         var tokens = Tokenize(source);
         return new AorgParser(tokens, baseDirectory, baseDirectory).ParseOrg();
+    }
+
+    /// <summary>Parses a standalone `.aorg` expression (e.g. a proposed invariant lemma).</summary>
+    public static Expr ParseExpression(string source)
+    {
+        var parser = new AorgParser(Tokenize(source), null);
+        var expr = parser.ParseExpr();
+        if (parser.Peek().Kind != "EOF")
+            throw new FormatException($"Unexpected trailing input '{parser.Peek().Text}' in expression.");
+        return expr;
     }
 
     public static OrgSpec ParseFile(string filePath)
@@ -35,7 +58,7 @@ public sealed class AorgParser
         var stack = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { fullPath };
         var dir = Path.GetDirectoryName(fullPath);
         var tokens = Tokenize(source);
-        return new AorgParser(tokens, dir, dir, stack).ParseOrg();
+        return new AorgParser(tokens, dir, dir, stack, fullPath).ParseOrg();
     }
 
     /// <summary>
@@ -421,12 +444,12 @@ public sealed class AorgParser
                 case "memory": memories.Add(ParseMemory()); break;
                 case "memory_group": groups.Add(ParseMemoryGroup()); break;
                 case "judge": judges.Add(ParseJudge()); break;
-                case "decision": decisions.Add(ParseDecision()); break;
-                case "role": roles.Add(ParseRole()); break;
+                case "decision": { var t0 = Peek(); decisions.Add(Mark(ParseDecision(), t0)); break; }
+                case "role": { var t0 = Peek(); roles.Add(Mark(ParseRole(), t0)); break; }
                 case "stateless":
                 case "reentrant":
                 case "actor": actors.Add(ParseActor()); break;
-                case "agent": agents.Add(ParseAgent()); break;
+                case "agent": { var t0 = Peek(); agents.Add(Mark(ParseAgent(), t0)); break; }
                 case "policy": policies.Add(ParsePolicy()); break;
                 case "skill": skills.Add(ParseSkill()); break;
                 case "verify": verifies.Add(ParseVerify()); break;
@@ -710,11 +733,12 @@ public sealed class AorgParser
             var rows = new List<DecisionRow>();
             while (Peek().Text != "}")
             {
+                var rowStart = Peek();
                 Expect("when");
                 var cond = ParseExpr();
                 Expect("=>");
                 var res = ParseExpr();
-                rows.Add(new DecisionRow(cond, res));
+                rows.Add(Mark(new DecisionRow(cond, res), rowStart));
             }
             Expect("}");
             return new DecisionDecl(name, pars, retType, hitPolicy, rows);
@@ -877,6 +901,7 @@ public sealed class AorgParser
 
     private ActorDecl ParseActor()
     {
+        var actorStart = Peek();
         bool isStateless = false;
         bool isReentrant = false;
         while (Peek().Text is "stateless" or "reentrant")
@@ -922,6 +947,7 @@ public sealed class AorgParser
             }
             else if (Peek().Text is "reentrant" or "on")
             {
+                var handlerStart = Peek();
                 bool handlerReentrant = Match("reentrant");
                 Expect("on");
                 if (Match("timer"))
@@ -971,6 +997,7 @@ public sealed class AorgParser
                         HandlerKind: "message",
                         IsReentrant: handlerReentrant || isReentrant));
                 }
+                Mark(handlers[^1], handlerStart);
             }
             else
             {
@@ -978,13 +1005,25 @@ public sealed class AorgParser
             }
         }
         Expect("}");
-        return new ActorDecl(name, keyBy, stateFields, memGroups, handlers, isStateless, isReentrant);
+        return Mark(new ActorDecl(name, keyBy, stateFields, memGroups, handlers, isStateless, isReentrant), actorStart);
     }
 
     private List<ActorStmt> ParseActorStmts()
     {
         var list = new List<ActorStmt>();
         while (Peek().Text != "}" && Peek().Kind != "EOF")
+        {
+            var stmtStart = Peek();
+            int countBefore = list.Count;
+            ParseOneActorStmt(list);
+            for (int k = countBefore; k < list.Count; k++)
+                Mark(list[k], stmtStart);
+        }
+        return list;
+    }
+
+    private void ParseOneActorStmt(List<ActorStmt> list)
+    {
         {
             if (Match("require"))
             {
@@ -1134,11 +1173,11 @@ public sealed class AorgParser
                 }
             }
         }
-        return list;
     }
 
     private List<ActorStmt> ParseSingleIfWrapper()
     {
+        var ifStart = Peek();
         Expect("if");
         var cond = ParseExpr();
         Expect("{");
@@ -1150,7 +1189,7 @@ public sealed class AorgParser
             if (Peek().Text == "if") elseB.AddRange(ParseSingleIfWrapper());
             else { Expect("{"); elseB = ParseActorStmts(); Expect("}"); }
         }
-        return [new IfStmt(cond, thenB, elseB)];
+        return [Mark(new IfStmt(cond, thenB, elseB), ifStart)];
     }
 
     private List<Expr> ParseArgExprList()
@@ -1489,6 +1528,7 @@ public sealed class AorgParser
         var domAgents = new List<string>();
         var assumes = new List<string>();
         var guarantees = new List<string>();
+        var contracts = new List<DomainContract>();
 
         if (Match("from"))
         {
@@ -1506,7 +1546,7 @@ public sealed class AorgParser
                 var subSource = File.ReadAllText(resolved);
                 var subTokens = Tokenize(subSource);
                 var subDir = Path.GetDirectoryName(resolved);
-                sub = new AorgParser(subTokens, subDir, _rootDirectory, _importStack).ParseOrg();
+                sub = new AorgParser(subTokens, subDir, _rootDirectory, _importStack, resolved).ParseOrg();
             }
             finally
             {
@@ -1542,9 +1582,11 @@ public sealed class AorgParser
                 exportsMems.AddRange(subDom.ExportsMemories);
                 assumes.AddRange(subDom.Assumes);
                 guarantees.AddRange(subDom.Guarantees);
+                contracts.AddRange(subDom.ContractList);
             }
             if (!Match("{"))
-                return new DomainDecl(name, exportsMsgs, importsMsgs, exportsMems, domActors, domAgents, assumes, guarantees, sourcePath);
+                return new DomainDecl(name, exportsMsgs, importsMsgs, exportsMems, domActors, domAgents, assumes, guarantees, sourcePath,
+                    contracts.Count > 0 ? contracts : null);
         }
         else
         {
@@ -1571,13 +1613,33 @@ public sealed class AorgParser
             else if (Match("exports_memories") || Match("exports_memory")) exportsMems.AddRange(ParseListOfIdOrStr());
             else if (Match("actors")) domActors.AddRange(ParseListOfIdOrStr());
             else if (Match("agents")) domAgents.AddRange(ParseListOfIdOrStr());
+            else if ((Peek().Text is "assume" or "guarantee") && Peek(1).Kind == "IDENT")
+                contracts.Add(ParseDomainContract(guarantees));
             else if (Match("assume") || Match("assumes")) assumes.AddRange(ParseListOfIdOrStr());
             else if (Match("guarantee") || Match("guarantees")) guarantees.AddRange(ParseListOfIdOrStr());
             else throw new FormatException($"Line {Peek().Line}: Unexpected field '{Peek().Text}' inside domain '{name}'");
             Match(",");
         }
         Expect("}");
-        return new DomainDecl(name, exportsMsgs, importsMsgs, exportsMems, domActors, domAgents, assumes, guarantees, sourcePath);
+        return new DomainDecl(name, exportsMsgs, importsMsgs, exportsMems, domActors, domAgents, assumes, guarantees, sourcePath,
+            contracts.Count > 0 ? contracts : null);
+    }
+
+    /// <summary>`guarantee Name: forall m in Msg: <predicate>` / `assume Name: forall m in Msg: <predicate>`.</summary>
+    private DomainContract ParseDomainContract(List<string> guaranteeTags)
+    {
+        var kind = Next().Text == "guarantee" ? DomainContract.GuaranteeKind : DomainContract.AssumeKind;
+        var cname = ExpectIdent();
+        Expect(":");
+        Expect("forall");
+        var qvar = ExpectIdent();
+        Expect("in");
+        var msgType = ExpectIdent();
+        Expect(":");
+        var pred = ParseExpr();
+        // Predicate guarantees are guarantees: keep the legacy tag list in sync for name-based tooling.
+        if (kind == DomainContract.GuaranteeKind && !guaranteeTags.Contains(cname)) guaranteeTags.Add(cname);
+        return new DomainContract(kind, cname, qvar, msgType, pred);
     }
 
     private WorldDecl ParseWorld()
@@ -1728,6 +1790,7 @@ public sealed class AorgParser
 
     private VerifyDecl ParseVerify()
     {
+        var verifyStart = Peek();
         Expect("verify");
         var name = ExpectIdent();
         Expect("{");
@@ -1737,6 +1800,24 @@ public sealed class AorgParser
         var temporals = new List<NamedAssertion>();
 
         while (Peek().Text != "}")
+        {
+            var itemStart = Peek();
+            int invBefore = invariants.Count, tempBefore = temporals.Count, extBefore = extEmits.Count;
+            ParseVerifyItem(bounds, extEmits, invariants, temporals);
+            if (invariants.Count > invBefore) Mark(invariants[^1], itemStart);
+            if (temporals.Count > tempBefore) Mark(temporals[^1], itemStart);
+            if (extEmits.Count > extBefore) Mark(extEmits[^1], itemStart);
+        }
+        Expect("}");
+        return Mark(new VerifyDecl(name, bounds, extEmits, invariants, temporals), verifyStart);
+    }
+
+    private void ParseVerifyItem(
+        Dictionary<string, IReadOnlyList<object>> bounds,
+        List<ExternalEmitSpec> extEmits,
+        List<NamedAssertion> invariants,
+        List<NamedAssertion> temporals)
+    {
         {
             if (Match("bounds"))
             {
@@ -1811,8 +1892,6 @@ public sealed class AorgParser
                 }
             }
         }
-        Expect("}");
-        return new VerifyDecl(name, bounds, extEmits, invariants, temporals);
     }
 
     // --- Precedence-Climbing Expression Parser ---
@@ -1922,12 +2001,16 @@ public sealed class AorgParser
 
     private static List<Token> Tokenize(string src)
     {
+        // Multi-line strings (agent directives) must not depend on the checkout's line endings: they feed law_sha256.
+        src = src.Replace("\r\n", "\n");
         var tokens = new List<Token>();
-        int i = 0, line = 1;
+        int i = 0, line = 1, lineStart = 0;
+        void Add(string kind, string text, int startLine, int startIdx, int startLineStart) =>
+            tokens.Add(new Token(kind, text, startLine, startIdx - startLineStart + 1, line, i - lineStart + 1));
         while (i < src.Length)
         {
             char c = src[i];
-            if (c == '\n') { line++; i++; continue; }
+            if (c == '\n') { line++; i++; lineStart = i; continue; }
             if (char.IsWhiteSpace(c)) { i++; continue; }
             if (c == '/' && i + 1 < src.Length && src[i + 1] == '/')
             {
@@ -1936,6 +2019,7 @@ public sealed class AorgParser
             }
             if (c == '"')
             {
+                int tokStart = i, tokLineStart = lineStart;
                 if (i + 2 < src.Length && src[i + 1] == '"' && src[i + 2] == '"')
                 {
                     i += 3;
@@ -1943,11 +2027,11 @@ public sealed class AorgParser
                     var sb = new StringBuilder();
                     while (i + 2 < src.Length && !(src[i] == '"' && src[i + 1] == '"' && src[i + 2] == '"'))
                     {
-                        if (src[i] == '\n') line++;
+                        if (src[i] == '\n') { line++; lineStart = i + 1; }
                         sb.Append(src[i++]);
                     }
                     i += 3;
-                    tokens.Add(new Token("STRING", sb.ToString().Trim(), startLine));
+                    Add("STRING", sb.ToString().Trim(), startLine, tokStart, tokLineStart);
                     continue;
                 }
                 i++;
@@ -1958,7 +2042,7 @@ public sealed class AorgParser
                     sb1.Append(src[i++]);
                 }
                 i++;
-                tokens.Add(new Token("STRING", sb1.ToString(), line));
+                Add("STRING", sb1.ToString(), line, tokStart, tokLineStart);
                 continue;
             }
             if (char.IsDigit(c))
@@ -1970,14 +2054,14 @@ public sealed class AorgParser
                     i++;
                     while (i < src.Length && char.IsDigit(src[i])) i++;
                 }
-                tokens.Add(new Token("NUMBER", src[start..i].Replace("_", ""), line));
+                Add("NUMBER", src[start..i].Replace("_", ""), line, start, lineStart);
                 continue;
             }
             if (char.IsLetter(c) || c == '_')
             {
                 int start = i;
                 while (i < src.Length && (char.IsLetterOrDigit(src[i]) || src[i] == '_')) i++;
-                tokens.Add(new Token("IDENT", src[start..i], line));
+                Add("IDENT", src[start..i], line, start, lineStart);
                 continue;
             }
 
@@ -1985,13 +2069,15 @@ public sealed class AorgParser
             var matchedTwo = twoChar.FirstOrDefault(op => i + 1 < src.Length && src.Substring(i, 2) == op);
             if (matchedTwo is not null)
             {
-                tokens.Add(new Token("SYM", matchedTwo, line));
+                int start = i;
                 i += 2;
+                Add("SYM", matchedTwo, line, start, lineStart);
                 continue;
             }
 
-            tokens.Add(new Token("SYM", c.ToString(), line));
+            int symStart = i;
             i++;
+            Add("SYM", c.ToString(), line, symStart, lineStart);
         }
         return tokens;
     }

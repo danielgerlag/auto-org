@@ -19,6 +19,7 @@ import warnings
 from typing import Any, Callable
 
 from .kernel import ActorInstanceState, OrgEnvelope
+from .value_types import to_json_value
 
 
 def identity_digest(*parts: str) -> str:
@@ -39,12 +40,16 @@ def _json_fields(fields: dict[str, Any]) -> dict[str, Any]:
     return deepcopy({k: sorted(v) if isinstance(v, set) else v for k, v in fields.items()})
 
 
+def _envelope_wire(e: OrgEnvelope) -> dict[str, Any]:
+    return to_json_value(asdict(e))
+
+
 def _serialize_state(state: ActorInstanceState) -> dict[str, Any]:
     return {
         "fields": _json_fields(state.fields),
         "set_fields": sorted(k for k, v in state.fields.items() if isinstance(v, set)),
         "processed_ids": sorted(state.processed_envelope_ids),
-        "stashed_envelopes": [asdict(e) for e in state.stashed_envelopes],
+        "stashed_envelopes": [_envelope_wire(e) for e in state.stashed_envelopes],
     }
 
 
@@ -179,10 +184,10 @@ def materialize_batch(
         effect: dict[str, Any] = {"effect_id": effect_id, "kind": kind}
         if kind == "irreversible_tool":
             effect.update(kind="invoke_tool", idempotency_key=item["idempotency_key"],
-                          tool_name=item["tool"], op_name=item["op"], args=deepcopy(item["args"]))
+                          tool_name=item["tool"], op_name=item["op"], args=to_json_value(item["args"]))
         elif kind == "emit":
-            effect["envelope"] = asdict(OrgEnvelope("emit_" + digest, envelope.correlation_id,
-                                                   actor_name, item["target"], item["msg_type"], deepcopy(item["payload"])))
+            effect["envelope"] = _envelope_wire(OrgEnvelope("emit_" + digest, envelope.correlation_id,
+                                                            actor_name, item["target"], item["msg_type"], item["payload"]))
         elif kind == "request_approval":
             effect.update(role_name=item["role"], bound_hash=item["bound_hash"],
                           approved_envelope=asdict(OrgEnvelope(
@@ -204,7 +209,7 @@ def materialize_batch(
         "created_at_utc": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
         "law_sha256": law_sha256, "memory_groups": list(memory_groups),
         "approval_fields": _json_fields(state.fields), "effects": effects,
-        "replay_envelopes": [asdict(e) for e in replay],
+        "replay_envelopes": [_envelope_wire(e) for e in replay],
     }
     _validate_batch(batch)
     return batch

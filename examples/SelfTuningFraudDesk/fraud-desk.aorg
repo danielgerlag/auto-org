@@ -75,6 +75,8 @@ org SelfTuningFraudDesk version "1.0.0" {
       MaxAgentSteps: {1}
     }
     world_emit PaymentGateway : TransactionSubmitted -> FraudGateActor
+    // A RiskLead curating the playbook mid-review must not settle anything on its own.
+    world_emit RiskLead : CurationApproved -> FraudGateActor
     invariant HighAmountAlwaysReviewed:
       always forall g in FraudGateActor:
         (g.settled && g.settled_amount > 5000) implies (RiskLead in g.approvals)

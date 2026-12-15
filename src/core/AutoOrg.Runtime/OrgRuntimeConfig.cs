@@ -42,6 +42,13 @@ public sealed record OrgRuntimeConfig(
     ServerBindingEntry? ServerBinding = null,
     IngressBindingEntry? IngressBinding = null)
 {
+    /// <summary>
+    /// When true (default), an agent's <c>emit_*</c> tool pins every outbound <c>Id</c> field to the
+    /// same-named, non-empty field of the inbound message: omitted values are filled in and a different
+    /// value is rejected back to the model. Matches the pinned agent emits the model checker assumes.
+    /// </summary>
+    public bool PinAgentCorrelationKeys { get; init; } = true;
+
     public IReadOnlyDictionary<string, IReadOnlyDictionary<string, string>> ProviderSettings =>
         Providers ?? new Dictionary<string, IReadOnlyDictionary<string, string>>(StringComparer.OrdinalIgnoreCase);
 

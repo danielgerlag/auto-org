@@ -413,7 +413,7 @@ public static class RuntimeCertificationHarness
                    || string.Equals(suiteFilter, id, StringComparison.OrdinalIgnoreCase);
 
             if (ShouldRun(1, "bundle-integrity"))
-                suites.Add(await RunSuite1BundleIntegrityAsync(adapter, bundleV1, ct).ConfigureAwait(false));
+                suites.Add(await RunSuite1BundleIntegrityAsync(adapter, bundleV1, bundleV2, ct).ConfigureAwait(false));
             if (ShouldRun(2, "kernel-conformance"))
                 suites.Add(await RunSuite2KernelConformanceAsync(adapter, bundleV1, ct).ConfigureAwait(false));
             if (ShouldRun(3, "hot-swap"))
@@ -458,7 +458,7 @@ public static class RuntimeCertificationHarness
     private static JsonObject ParseBundleObj(OrgBundle b) => JsonNode.Parse(b.ToManifestJson())!.AsObject();
 
     private static async Task<CertificationSuiteResult> RunSuite1BundleIntegrityAsync(
-        IRuntimeTckAdapter adapter, OrgBundle bundleV1, CancellationToken ct)
+        IRuntimeTckAdapter adapter, OrgBundle bundleV1, OrgBundle bundleV2, CancellationToken ct)
     {
         var checks = new List<CertificationCheckResult>();
 
@@ -493,6 +493,57 @@ public static class RuntimeCertificationHarness
             ["proofPolicy"] = "dev_bfs"
         }, ct);
         checks.Add(new("1.4", "Rejects malformed lawSha256", !r4.Ok, !r4.Ok ? "rejected as required" : "unexpectedly accepted"));
+
+        using var trustedKey = System.Security.Cryptography.ECDsa.Create(System.Security.Cryptography.ECCurve.NamedCurves.nistP256);
+        using var untrustedKey = System.Security.Cryptography.ECDsa.Create(System.Security.Cryptography.ECCurve.NamedCurves.nistP256);
+        var trustedPem = trustedKey.ExportSubjectPublicKeyInfoPem();
+        var cert = ProofCertifier.Certify(bundleV1.Spec).Certificate
+                   ?? throw new InvalidOperationException("TCK spec v1 failed to certify.");
+        if (cert.Tier != ProofTiers.StrictFormal)
+            throw new InvalidOperationException($"TCK spec v1 must certify strict_formal: {string.Join("; ", cert.StrictFormalBlockers())}");
+        var signedV1 = ProofCertifier.Seal(bundleV1.Spec, bundleV1.RawSource, cert, trustedKey);
+
+        Task<TckResponse> VerifyStrict(JsonObject bundle, string trustedPublicPem) => adapter.InvokeAsync("verify_bundle", new JsonObject
+        {
+            ["bundle"] = bundle,
+            ["proofPolicy"] = "strict_formal",
+            ["trustedKeys"] = new JsonArray(trustedPublicPem),
+            ["reverify"] = false
+        }, ct);
+
+        var forged = ParseBundleObj(bundleV1);
+        forged["attestation"]!["tier"] = "strict_formal";
+        var r5 = await VerifyStrict(forged, trustedPem);
+        checks.Add(new("1.5", "Rejects unsigned attestation whose tier was edited to strict_formal", !r5.Ok, !r5.Ok ? "rejected as required" : "unexpectedly accepted"));
+
+        var r6 = await VerifyStrict(ParseBundleObj(signedV1), trustedPem);
+        checks.Add(new("1.6", "Accepts strict_formal certificate DSSE-signed by a trusted key", r6.Ok, r6.Ok ? "ok" : $"{r6.ErrorCode}: {r6.ErrorMessage}"));
+
+        var r7 = await VerifyStrict(ParseBundleObj(signedV1), untrustedKey.ExportSubjectPublicKeyInfoPem());
+        checks.Add(new("1.7", "Rejects signed certificate from an untrusted key", !r7.Ok, !r7.Ok ? "rejected as required" : "unexpectedly accepted"));
+
+        // Attacker swaps in different law (v2 IR) and recomputes both hashes, keeping v1's valid signature.
+        var swapped = ParseBundleObj(signedV1);
+        var v2Obj = ParseBundleObj(bundleV2);
+        swapped["ir"] = v2Obj["ir"]!.DeepClone();
+        swapped["contractSha256"] = bundleV2.ContractSha256;
+        swapped["lawSha256"] = bundleV2.LawSha256;
+        swapped["rawSource"] = bundleV2.RawSource;
+        var r8 = await VerifyStrict(swapped, trustedPem);
+        checks.Add(new("1.8", "Rejects signed bundle whose IR was changed and hashes recomputed", !r8.Ok, !r8.Ok ? "rejected as required" : "unexpectedly accepted"));
+
+        var vacuous = cert with
+        {
+            Tier = ProofTiers.StrictFormal,
+            Coverage = cert.Coverage with { VerifyBlocks = 0, PropertiesChecked = 0, PropertiesProved = 0 },
+            Properties = cert.Properties.Where(p => p.Kind == "decision").ToList()
+        };
+        var r9 = await VerifyStrict(ParseBundleObj(ProofCertifier.Seal(bundleV1.Spec, bundleV1.RawSource, vacuous, trustedKey)), trustedPem);
+        checks.Add(new("1.9", "Rejects signed vacuous certificate (no properties checked)", !r9.Ok, !r9.Ok ? "rejected as required" : "unexpectedly accepted"));
+
+        var skipped = cert with { Tier = ProofTiers.StrictFormal, Coverage = cert.Coverage with { DecisionsSkipped = 1 } };
+        var r10 = await VerifyStrict(ParseBundleObj(ProofCertifier.Seal(bundleV1.Spec, bundleV1.RawSource, skipped, trustedKey)), trustedPem);
+        checks.Add(new("1.10", "Rejects signed certificate with skipped decision tables", !r10.Ok, !r10.Ok ? "rejected as required" : "unexpectedly accepted"));
 
         return new(1, "bundle-integrity", "Bundle Integrity & ProofPolicy", checks.All(c => c.Passed), checks);
     }

@@ -20,5 +20,5 @@ docs/.vitepress/cache/
 
 
 
-# TLC model-checker state directories
+# TLC model-checking scratch state
 specs/tla/states/

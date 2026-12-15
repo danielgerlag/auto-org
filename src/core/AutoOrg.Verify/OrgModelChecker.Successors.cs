@@ -1,0 +1,950 @@
+using System.Globalization;
+using AutoOrg.Core;
+
+namespace AutoOrg.Verify;
+
+public static partial class OrgModelChecker
+{
+    /// <summary>Everything successor generation needs, built once per verification run.</summary>
+    private sealed class CheckerContext
+    {
+        public required OrgSpec Spec { get; init; }
+        public required VerifyDecl Verify { get; init; }
+        /// <summary>The runtime's kernel; decisions come back as effects so the checker can branch over tunables.</summary>
+        public required OrgStepKernel Kernel { get; init; }
+        public required Dictionary<string, ActorDecl> Actors { get; init; }
+        public required Dictionary<string, AgentDecl> Agents { get; init; }
+        public required Dictionary<string, MsgDecl> Msgs { get; init; }
+        public required Dictionary<string, DecisionDecl> Decisions { get; init; }
+        public required Dictionary<string, JudgeDecl> Judges { get; init; }
+        public required Dictionary<string, RoleDecl> Roles { get; init; }
+        public required Dictionary<string, ToolDecl> Tools { get; init; }
+        public required ValueDomains Domains { get; init; }
+        public int MaxMailbox { get; init; }
+        public int MaxAgentSteps { get; init; }
+        public int MaxRepeatTicks { get; init; }
+        public int MaxWorldPerKey { get; init; }
+        public int MaxEmitsPerActivation { get; init; }
+        public bool PinAgentKeys { get; init; }
+        public double AgentStepCostUsd { get; init; }
+        public int AgentStepTokens { get; init; }
+        public required FairnessClasses Fairness { get; init; }
+        public Dictionary<IReadOnlyList<ActorStmt>, int> BlockIds { get; } = new(ReferenceEqualityComparer.Instance);
+        /// <summary>Per `world_emit` declaration: every payload it can send, its key group, and its fired-input marker.</summary>
+        public Dictionary<int, List<(Dictionary<string, object?> Payload, string Group, FiredInput Fired)>> WorldCandidates { get; } = [];
+        /// <summary>Agent emit payloads per message type and pinned correlation-key values.</summary>
+        public Dictionary<string, List<Dictionary<string, object?>>> AgentPayloads { get; } = new(StringComparer.Ordinal);
+        /// <summary>Null while replaying a trace, so reconstruction doesn't count as coverage.</summary>
+        public CoverageTracker? Cov { get; set; }
+        /// <summary>Set while replaying a trace: turns then record the guards they evaluate (see <see cref="Successor.Guards"/>).</summary>
+        public bool RecordGuards { get; set; }
+        /// <summary>Where the kernel's condition observer appends guards for the kernel call currently running.</summary>
+        public List<GuardEvaluation>? GuardSink { get; set; }
+
+        public int BlockId(IReadOnlyList<ActorStmt> block)
+        {
+            if (!BlockIds.TryGetValue(block, out var id)) BlockIds[block] = id = BlockIds.Count;
+            return id;
+        }
+    }
+
+    /// <summary>
+    /// Weak-fairness classes shared with the TLA+ emitter: one per actor handler (message, timer and reminder handlers,
+    /// including resumes of its suspended turns), one per actor for dropping messages it has no handler for, one per
+    /// agent, one per role and one per `world_emit` declaration. Only losing an ephemeral timer is never forced.
+    /// </summary>
+    private sealed class FairnessClasses
+    {
+        public List<string> Names { get; } = [];
+        public Dictionary<ActorHandler, int> Handler { get; } = new(ReferenceEqualityComparer.Instance);
+        public Dictionary<string, int> Drop { get; } = new(StringComparer.Ordinal);
+        public Dictionary<string, int> Agent { get; } = new(StringComparer.Ordinal);
+        public Dictionary<string, int> Role { get; } = new(StringComparer.Ordinal);
+        public List<int> World { get; } = [];
+
+        public FairnessClasses(OrgSpec spec, VerifyDecl verify)
+        {
+            foreach (var a in spec.Actors)
+            {
+                foreach (var h in a.Handlers)
+                {
+                    Handler[h] = Names.Count;
+                    Names.Add($"handler {CoverageTracker.Label(a, h)}");
+                }
+                Drop[a.Name] = Names.Count;
+                Names.Add($"drop unhandled messages to {a.Name}");
+            }
+            foreach (var g in spec.Agents)
+            {
+                Agent[g.Name] = Names.Count;
+                Names.Add($"agent {g.Name}");
+            }
+            foreach (var r in spec.Roles)
+            {
+                Role[r.Name] = Names.Count;
+                Names.Add($"role {r.Name}");
+            }
+            foreach (var w in verify.ExternalEmits)
+            {
+                World.Add(Names.Count);
+                Names.Add($"world_emit {w.ExternalName} : {w.MsgType} -> {w.TargetActor}");
+            }
+        }
+
+        public int ForRole(string role)
+        {
+            if (!Role.TryGetValue(role, out var id)) { Role[role] = id = Names.Count; Names.Add($"role {role}"); }
+            return id;
+        }
+    }
+
+    private sealed class Successor
+    {
+        public required WorldState Next { get; init; }
+        public required string Principal { get; init; }
+        public required string Action { get; init; }
+        public required TraceEvent Event { get; init; }
+        /// <summary>Fairness class of the transition, or -1 when none applies.</summary>
+        public int FairClass { get; init; } = -1;
+        /// <summary>Correlation key the transition belongs to (partial-order reduction), or null when it isn't per-key.</summary>
+        public string? Component { get; init; }
+        /// <summary>A failure detected while taking this transition (the run stops with this step as the last one).</summary>
+        public string? Failure { get; init; }
+        public string? FailureKind { get; init; }
+        /// <summary>Guards the turn evaluated on the way to this successor; only recorded while replaying a trace.</summary>
+        public IReadOnlyList<GuardEvaluation>? Guards { get; init; }
+    }
+
+    private static CheckerContext BuildContext(OrgSpec spec, VerifyDecl verify)
+    {
+        return new CheckerContext
+        {
+            Spec = spec,
+            Verify = verify,
+            Kernel = new OrgStepKernel(spec, decisionsAsEffects: true, enforceLocalInvariants: false),
+            Actors = spec.Actors.ToDictionary(a => a.Name, StringComparer.Ordinal),
+            Agents = spec.Agents.ToDictionary(a => a.Name, StringComparer.Ordinal),
+            Msgs = spec.Messages.ToDictionary(m => m.Name, StringComparer.Ordinal),
+            Decisions = spec.Decisions.ToDictionary(d => d.Name, StringComparer.Ordinal),
+            Judges = spec.Judges.ToDictionary(j => j.Name, StringComparer.Ordinal),
+            Roles = spec.Roles.ToDictionary(r => r.Name, StringComparer.Ordinal),
+            Tools = spec.Tools.ToDictionary(t => t.Name, StringComparer.Ordinal),
+            Domains = ValueDomains.For(spec, verify),
+            MaxMailbox = IntBound(verify, "MaxMailboxes", VerificationDefaults.MaxMailboxes),
+            MaxAgentSteps = IntBound(verify, "MaxAgentSteps", VerificationDefaults.MaxAgentSteps),
+            MaxRepeatTicks = IntBound(verify, "MaxRepeatTicks", VerificationDefaults.MaxRepeatTicks),
+            MaxWorldPerKey = IntBound(verify, MaxWorldInputsPerKeyBound, DefaultMaxWorldInputsPerKey),
+            MaxEmitsPerActivation = IntBound(verify, MaxAgentEmitsPerActivationBound, DefaultMaxAgentEmitsPerActivation),
+            PinAgentKeys = !(verify.Bounds.TryGetValue(AgentKeyPinningBound, out var akp) && akp.Count > 0 && !ExprEvaluator.ToBool(akp[0])),
+            AgentStepCostUsd = verify.Bounds.TryGetValue("AgentStepCostUsd", out var costVals) && costVals.Count > 0
+                ? Convert.ToDouble(costVals[0], CultureInfo.InvariantCulture)
+                : 0.25,
+            AgentStepTokens = verify.Bounds.TryGetValue("AgentStepTokens", out var tokVals) && tokVals.Count > 0
+                ? Convert.ToInt32(tokVals[0], CultureInfo.InvariantCulture)
+                : 1000,
+            Fairness = new FairnessClasses(spec, verify)
+        };
+    }
+
+    /// <summary>Every transition enabled in <paramref name="curr"/>.</summary>
+    private static List<Successor> Expand(CheckerContext ctx, WorldState curr)
+    {
+        var successors = new List<Successor>();
+        ExpandWorldInputs(ctx, curr, successors);
+        for (int mi = 0; mi < curr.Mailbox.Count; mi++)
+        {
+            var env = curr.Mailbox[mi];
+            if (ctx.Actors.TryGetValue(env.Target, out var actor))
+                ExpandActorMessage(ctx, curr, mi, actor, successors);
+            else if (ctx.Agents.TryGetValue(env.Target, out var agent))
+                ExpandAgentMessage(ctx, curr, mi, agent, successors);
+        }
+        ExpandApprovals(ctx, curr, successors);
+        ExpandTimers(ctx, curr, successors);
+        ExpandReminders(ctx, curr, successors);
+        ExpandResumes(ctx, curr, successors);
+        return successors;
+    }
+
+    private static void ExpandWorldInputs(CheckerContext ctx, WorldState curr, List<Successor> successors)
+    {
+        if (curr.PendingCount >= ctx.MaxMailbox) return;
+        var firedPerGroup = new Dictionary<(int, string), int>();
+        foreach (var f in curr.FiredWorldInputs)
+            firedPerGroup[(f.Ext, f.Group)] = firedPerGroup.GetValueOrDefault((f.Ext, f.Group)) + 1;
+        for (int ei = 0; ei < ctx.Verify.ExternalEmits.Count; ei++)
+        {
+            var ext = ctx.Verify.ExternalEmits[ei];
+            if (!ctx.Msgs.TryGetValue(ext.MsgType, out var mdecl)) continue;
+            if (!ctx.WorldCandidates.TryGetValue(ei, out var candidates))
+            {
+                candidates = [];
+                foreach (var pl in EnumerateMessagePayloads(mdecl, ctx.Domains))
+                {
+                    var g = WorldInputKey(ext, mdecl, pl, ctx.Actors);
+                    candidates.Add((pl, g, new FiredInput(ei, g, pl)));
+                }
+                ctx.WorldCandidates[ei] = candidates;
+            }
+            foreach (var (payload, group, fired) in candidates)
+            {
+                if (curr.FiredWorldInputs.Contains(fired)) continue;
+                if (firedPerGroup.GetValueOrDefault((ei, group)) >= ctx.MaxWorldPerKey)
+                {
+                    ctx.Cov?.LimitReached($"World inputs were limited to {ctx.MaxWorldPerKey} per key for `world_emit {ext.ExternalName} : {ext.MsgType} -> {ext.TargetActor}`; raise `{MaxWorldInputsPerKeyBound}` to explore longer input sequences.");
+                    continue;
+                }
+
+                var ns = curr.Clone();
+                ns.FiredWorldInputs = ns.FiredWorldInputs.Add(fired);
+                ns.Mailbox.Add(new MsgEnvelope(ext.ExternalName, ext.TargetActor, ext.MsgType, payload));
+                successors.Add(new Successor
+                {
+                    Next = ns,
+                    Principal = $"World:{ext.ExternalName}",
+                    Action = $"emit {ext.MsgType}({FormatPayload(payload)}) -> {ext.TargetActor}",
+                    Event = new WorldInputEvent(ext.ExternalName, new TraceMessage(ext.ExternalName, ext.TargetActor, ext.MsgType, payload)),
+                    FairClass = ctx.Fairness.World[ei],
+                    Component = group
+                });
+            }
+        }
+    }
+
+    private enum TurnKind { Message, Timer, Reminder, Resume }
+
+    /// <summary>One actor turn being explored: its pre-turn world state and how to describe what it did.</summary>
+    private sealed class TurnRun
+    {
+        public required WorldState PreTurn { get; init; }
+        public required ActorDecl Actor { get; init; }
+        public required string Key { get; init; }
+        public required ActorHandler Handler { get; init; }
+        public required TurnKind Kind { get; init; }
+        public required string ActionPrefix { get; init; }
+        public required OrgEnvelope Envelope { get; init; }
+        public string TickName { get; init; } = "";
+        public bool AllowYield { get; init; }
+    }
+
+    private static void ExpandActorMessage(CheckerContext ctx, WorldState curr, int mi, ActorDecl actor, List<Successor> successors)
+    {
+        var raw = curr.Mailbox[mi];
+        var baseNext = curr.Clone();
+        baseNext.Mailbox.RemoveAt(mi);
+        MsgEnvelope env;
+        // The runtime restores declared field types on dispatch (an Int in a Float field becomes a double) and rejects
+        // a payload its declared types can't hold, so the turn sees the same values it would at runtime.
+        try { env = ctx.Msgs.TryGetValue(raw.MsgType, out var decl) ? raw with { Payload = OrgValueTypes.CoercePayload(raw.Payload, decl) } : raw; }
+        catch (OrgValueTypeException ex)
+        {
+            successors.Add(new Successor
+            {
+                Next = curr,
+                Principal = actor.Name,
+                Action = $"reject {raw.MsgType} from {raw.Sender} [payload type]",
+                Event = new ActorTurnEvent(actor.Name, OrgStepKernel.ResolveEntityKey(actor, raw.Payload), new TraceMessage(raw.Sender, actor.Name, raw.MsgType, raw.Payload), [], TurnOutcome.Dropped),
+                FairClass = ctx.Fairness.Drop[actor.Name],
+                Component = OrgStepKernel.ResolveEntityKey(actor, raw.Payload),
+                Failure = $"PAYLOAD_TYPE: {ex.Message}",
+                FailureKind = "ContractViolation"
+            });
+            return;
+        }
+        string key = OrgStepKernel.ResolveEntityKey(actor, env.Payload);
+        var message = new TraceMessage(env.Sender, actor.Name, env.MsgType, env.Payload);
+
+        var handler = actor.Handlers.FirstOrDefault(h =>
+            h.MsgType == env.MsgType && (h.AllowedSources.Contains(env.Sender) || h.AllowedSources.Contains("*")));
+        if (handler is null)
+        {
+            // The runtime's routing ACL rejects it; nothing else happens.
+            successors.Add(new Successor
+            {
+                Next = baseNext,
+                Principal = actor.Name,
+                Action = $"drop unhandled {env.MsgType}",
+                Event = new ActorTurnEvent(actor.Name, key, message, [], TurnOutcome.Dropped),
+                FairClass = ctx.Fairness.Drop[actor.Name],
+                Component = key
+            });
+            return;
+        }
+
+        EnsureActorInstance(baseNext, actor, key);
+        ctx.Cov?.HandlerInvoked(handler);
+        var orgEnv = new OrgEnvelope("m", "c", env.Sender, actor.Name, env.MsgType, env.Payload);
+        var run = new TurnRun
+        {
+            PreTurn = baseNext,
+            Actor = actor,
+            Key = key,
+            Handler = handler,
+            Kind = TurnKind.Message,
+            ActionPrefix = $"on {env.MsgType} from {env.Sender}",
+            Envelope = orgEnv,
+            AllowYield = (actor.IsReentrant || handler.IsReentrant) && curr.SuspendedTurns.Count < 2
+        };
+        StartTurn(ctx, run, successors);
+    }
+
+    private static void StartTurn(CheckerContext ctx, TurnRun run, List<Successor> successors)
+    {
+        var committed = new ActorInstanceState(run.PreTurn.ActorStates[run.Actor.Name][run.Key].Fields);
+        var session = ctx.Kernel.BeginTurn(run.Actor, run.Key, committed, run.Envelope);
+        session.ConditionObserver = (stmt, held, env) =>
+        {
+            if (stmt is IfStmt ifs) ctx.Cov?.Branch(ifs, held);
+            ctx.GuardSink?.Add(DescribeGuard(stmt, held, env));
+        };
+        var guards = ctx.RecordGuards ? new List<GuardEvaluation>() : null;
+        Drive(ctx, run, session, Observe(ctx, guards, session.Advance), 0.0, [], "", guards, successors);
+    }
+
+    /// <summary>Runs one kernel call with <paramref name="guards"/> as the guard sink (forks share one observer delegate).</summary>
+    private static StepOutcome Observe(CheckerContext ctx, List<GuardEvaluation>? guards, Func<StepOutcome> call)
+    {
+        ctx.GuardSink = guards;
+        try { return call(); }
+        finally { ctx.GuardSink = null; }
+    }
+
+    /// <summary>
+    /// Follows one kernel turn to every outcome: each pre-commit effect branches over every value its domain allows
+    /// (forking the session), and reentrant turns may additionally park at the effect so other turns interleave.
+    /// </summary>
+    private static void Drive(
+        CheckerContext ctx,
+        TurnRun run,
+        OrgStepKernel.TurnSession session,
+        StepOutcome step,
+        double extraCost,
+        List<EffectResult> effects,
+        string desc,
+        List<GuardEvaluation>? guards,
+        List<Successor> successors)
+    {
+        switch (step)
+        {
+            case NeedPreCommitEffect need:
+            {
+                var (kind, name, yieldTag, cost, candidates) = ResolveEffect(ctx, session, need);
+                if (candidates.Count == 0)
+                {
+                    // No value the checker can return lets the turn continue (e.g. every tried extern result breaks
+                    // `ensures` for these arguments). Dropping the turn would hide everything after it, so fail closed.
+                    successors.Add(new Successor
+                    {
+                        Next = run.PreTurn,
+                        Principal = $"{run.Actor.Name}[{run.Key}]",
+                        Action = $"{run.ActionPrefix}{desc} [no result for {yieldTag}]",
+                        Event = MakeTurnEvent(run, effects, TurnOutcome.GuardBlocked),
+                        FairClass = ctx.Fairness.Handler[run.Handler],
+                        Component = run.Key,
+                        Failure = NoEffectResultFailure(need.Effect),
+                        FailureKind = "ContractViolation",
+                        Guards = guards
+                    });
+                    break;
+                }
+                if (run.AllowYield && need.Effect is not EvalDecisionEffect)
+                {
+                    var parked = run.PreTurn.Clone();
+                    parked.CorrelationCostUsd = Math.Round(parked.CorrelationCostUsd + extraCost + cost, 6);
+                    parked.SuspendedTurns = parked.SuspendedTurns.Add(new SuspendedTurn(session.Fork(), need, kind, name));
+                    Emit(ctx, run, parked, $"{desc} [reentrant-yield {yieldTag}]", effects, TurnOutcome.Suspended, guards, successors);
+                }
+                foreach (var (value, label, tunables) in candidates)
+                {
+                    var fork = session.Fork();
+                    var forkGuards = guards is null ? null : new List<GuardEvaluation>(guards);
+                    var next = Observe(ctx, forkGuards, () => fork.Resume(need.ContinuationId, value));
+                    var nextEffects = new List<EffectResult>(effects) { new(kind, name, value, tunables) };
+                    Drive(ctx, run, fork, next, extraCost + cost, nextEffects, desc + label, forkGuards, successors);
+                }
+                break;
+            }
+
+            case GuardBlocked:
+            {
+                var blocked = run.PreTurn.Clone();
+                blocked.CorrelationCostUsd = Math.Round(blocked.CorrelationCostUsd + extraCost, 6);
+                Emit(ctx, run, blocked, $"{desc} [guard-blocked]", effects, TurnOutcome.GuardBlocked, guards, successors);
+                break;
+            }
+
+            case Stashed:
+                // `stash_until` not yet satisfied: the message stays pending (the runtime replays it after the instance's
+                // next commit, the only thing that can change the condition), so this branch has no successor.
+                break;
+
+            case ContractViolation cv:
+                successors.Add(new Successor
+                {
+                    Next = run.PreTurn,
+                    Principal = $"{run.Actor.Name}[{run.Key}]",
+                    Action = $"{run.ActionPrefix}{desc} [contract violation {cv.Code}]",
+                    Event = MakeTurnEvent(run, effects, TurnOutcome.GuardBlocked),
+                    FairClass = ctx.Fairness.Handler[run.Handler],
+                    Component = run.Key,
+                    Failure = $"{cv.Code}: {cv.Detail}",
+                    FailureKind = "ContractViolation",
+                    Guards = guards
+                });
+                break;
+
+            case Committed c:
+            {
+                var next = run.PreTurn.Clone();
+                double cost = extraCost;
+                next.ActorStates[run.Actor.Name][run.Key] = new Instance(c.NewState.Fields);
+                ApplyOutbox(ctx, next, run.Actor, run.Key, c.Outbox, ref cost);
+                next.CorrelationCostUsd = Math.Round(next.CorrelationCostUsd + cost, 6);
+                Emit(ctx, run, next, desc, effects, TurnOutcome.Committed, guards, successors);
+                break;
+            }
+        }
+    }
+
+    private static void ApplyOutbox(CheckerContext ctx, WorldState next, ActorDecl actor, string key, IReadOnlyList<OutboxEffect> outbox, ref double cost)
+    {
+        foreach (var effect in outbox)
+        {
+            switch (effect)
+            {
+                case EmitMessageOutbox em when em.Target != "External":
+                    next.Mailbox.Add(new MsgEnvelope(actor.Name, em.Target, em.MsgType, em.Payload));
+                    break;
+                case RequestApprovalOutbox ra:
+                    var pa = new PendingApproval(actor.Name, key, ra.RoleName, ra.BoundHash);
+                    if (!next.Approvals.Contains(pa)) next.Approvals = next.Approvals.Add(pa);
+                    break;
+                case EscalateOutbox esc:
+                    next.Escalations = next.Escalations.Add(new Escalation(esc.RoleName, key));
+                    break;
+                case InvokeIrreversibleToolOutbox call:
+                    cost += ctx.Tools.GetValueOrDefault(call.ToolName)?.CostUsd ?? 0.0;
+                    break;
+                case ScheduleTimerOutbox st:
+                    next.ActiveTimers = next.ActiveTimers.Except(next.ActiveTimers.Where(t => t.ActorName == actor.Name && t.Key == key && t.Name == st.TimerName));
+                    next.RepeatingTickCounts = next.RepeatingTickCounts.Remove(new TickCounter(false, actor.Name, key, st.TimerName));
+                    next.ActiveTimers = next.ActiveTimers.Add(new ScheduledTick(actor.Name, key, st.TimerName, st.EveryDuration is not null));
+                    break;
+                case CancelTimerOutbox ct:
+                    next.ActiveTimers = next.ActiveTimers.Except(next.ActiveTimers.Where(t => t.ActorName == actor.Name && t.Key == key && t.Name == ct.TimerName));
+                    next.RepeatingTickCounts = next.RepeatingTickCounts.Remove(new TickCounter(false, actor.Name, key, ct.TimerName));
+                    break;
+                case ScheduleReminderOutbox sr:
+                    next.ActiveReminders = next.ActiveReminders.Except(next.ActiveReminders.Where(r => r.ActorName == actor.Name && r.Key == key && r.Name == sr.ReminderName));
+                    next.RepeatingTickCounts = next.RepeatingTickCounts.Remove(new TickCounter(true, actor.Name, key, sr.ReminderName));
+                    next.ActiveReminders = next.ActiveReminders.Add(new ScheduledTick(actor.Name, key, sr.ReminderName, sr.EveryDuration is not null));
+                    break;
+                case CancelReminderOutbox cr:
+                    next.ActiveReminders = next.ActiveReminders.Except(next.ActiveReminders.Where(r => r.ActorName == actor.Name && r.Key == key && r.Name == cr.ReminderName));
+                    next.RepeatingTickCounts = next.RepeatingTickCounts.Remove(new TickCounter(true, actor.Name, key, cr.ReminderName));
+                    break;
+            }
+        }
+    }
+
+    private static void Emit(CheckerContext ctx, TurnRun run, WorldState next, string desc, List<EffectResult> effects, TurnOutcome outcome, List<GuardEvaluation>? guards, List<Successor> successors)
+    {
+        ctx.Cov?.HandlerOutcome(run.Handler, outcome);
+        string? failure = next.PendingCount > ctx.MaxMailbox
+            ? $"MailboxLimitExceeded (maxMailboxes={ctx.MaxMailbox}, produced={next.PendingCount})"
+            : null;
+        successors.Add(new Successor
+        {
+            Next = next,
+            Principal = $"{run.Actor.Name}[{run.Key}]",
+            Action = $"{run.ActionPrefix}{desc}",
+            Event = MakeTurnEvent(run, effects, outcome),
+            FairClass = ctx.Fairness.Handler[run.Handler],
+            Component = run.Key,
+            Failure = failure,
+            FailureKind = failure is null ? null : "MailboxLimitExceeded",
+            Guards = guards
+        });
+    }
+
+    private static TraceEvent MakeTurnEvent(TurnRun run, List<EffectResult> effects, TurnOutcome outcome)
+    {
+        var msg = new TraceMessage(run.Envelope.Sender, run.Actor.Name, run.Envelope.MsgType, run.Envelope.Payload);
+        return run.Kind switch
+        {
+            TurnKind.Timer => new TickEvent(run.Actor.Name, run.Key, run.TickName, false, false, effects, outcome),
+            TurnKind.Reminder => new TickEvent(run.Actor.Name, run.Key, run.TickName, true, false, effects, outcome),
+            TurnKind.Resume => new ActorResumeEvent(run.Actor.Name, run.Key, msg, effects, outcome),
+            _ => new ActorTurnEvent(run.Actor.Name, run.Key, msg, effects, outcome)
+        };
+    }
+
+    /// <summary>The values a pre-commit effect may return under the verified scope, with their trace labels.</summary>
+    private static (string Kind, string Name, string YieldTag, double Cost, List<(object? Value, string Label, IReadOnlyDictionary<string, double>? Tunables)> Candidates)
+        ResolveEffect(CheckerContext ctx, OrgStepKernel.TurnSession session, NeedPreCommitEffect need)
+    {
+        var candidates = new List<(object? Value, string Label, IReadOnlyDictionary<string, double>? Tunables)>();
+        switch (need.Effect)
+        {
+            case EvalJudgeEffect je:
+                foreach (var cell in EnumerateJudgeEquivalenceCells(ctx.Judges[je.JudgeName], ctx.Spec, ctx.Verify))
+                    candidates.Add((cell, $" [judge:{FormatPayload(cell)}]", null));
+                return ("judge", je.JudgeName, $"judge:{je.JudgeName}", 0.0, candidates);
+
+            case InvokePreCommitToolEffect te:
+            {
+                double cost = ctx.Tools.GetValueOrDefault(te.ToolName)?.CostUsd ?? 0.0;
+                if (!session.PendingResultIsBound)
+                    candidates.Add((null, "", null));
+                else
+                    foreach (var outcome in ToolReturnOutcomes(ctx.Spec, ctx.Domains, te.ToolName, te.OpName))
+                        candidates.Add((outcome, $" [{te.OpName}=>{outcome}]", null));
+                return ("tool", $"{te.ToolName}.{te.OpName}", $"call:{te.ToolName}.{te.OpName}", cost, candidates);
+            }
+
+            case InvokeExternFnEffect ee:
+            {
+                var decl = ee.ExternDecl;
+                foreach (var v in ExternReturnCandidates(ctx, decl, ee.NamedArgs))
+                {
+                    // The kernel rejects results that break `ensures`; an extern is assumed to honor its contract.
+                    if (decl.Ensures is not null)
+                    {
+                        var checkEnv = new Dictionary<string, object?>(ee.NamedArgs, StringComparer.Ordinal) { ["result"] = v };
+                        if (!ExprEvaluator.ToBool(ExprEvaluator.Evaluate(decl.Ensures, checkEnv)))
+                            continue;
+                    }
+                    candidates.Add((v, $" [extern:{decl.Name}=>{v}]", null));
+                }
+                return ("extern", decl.Name, $"extern:{decl.Name}", 0.0, candidates);
+            }
+
+            case EvalDecisionEffect de:
+            {
+                var outputs = EvaluateDecisionAcrossTunableEnvelope(de.Decision, de.Args, ctx.Decisions, ctx.Cov);
+                foreach (var (v, tun) in outputs)
+                    candidates.Add((v, outputs.Count > 1 ? $" [decide:{de.Decision.Name}=>{FormatValue(v)}]" : "", tun));
+                return ("decision", de.Decision.Name, "", 0.0, candidates);
+            }
+
+            default:
+                throw new NotSupportedException($"Unknown pre-commit effect: {need.Effect}");
+        }
+    }
+
+    private static string FormatValue(object? v) => v is IEnumerable<string> set
+        ? "{" + string.Join(",", set.OrderBy(x => x, StringComparer.Ordinal)) + "}"
+        : v?.ToString() ?? "null";
+
+    /// <summary>
+    /// Values an extern may return for these arguments: its derived domain plus, unless `bounds` lists its results, the
+    /// points where each `result op expr` comparison in `ensures` flips for the actual arguments (and their neighbours),
+    /// so results just inside the contract are tried even when the arguments sit at the edge of their own domain.
+    /// </summary>
+    private static List<object> ExternReturnCandidates(CheckerContext ctx, ExternFnDecl decl, IReadOnlyDictionary<string, object?> args)
+    {
+        var values = ctx.Domains.ExternReturnDomain(decl, decl.Name).ToList();
+        if (decl.Ensures is null || (ctx.Verify.Bounds.TryGetValue(decl.Name, out var pinned) && pinned.Count > 0))
+            return values;
+        var seen = new HashSet<string>(values.Select(CandidateKey), StringComparer.Ordinal);
+        var env = new Dictionary<string, object?>(args, StringComparer.Ordinal);
+        foreach (var target in EnsuresBoundaries(decl.Ensures, env))
+        {
+            IEnumerable<object> near = target switch
+            {
+                _ when decl.ReturnType == "Int" && ExprEvaluator.IsNumeric(target) =>
+                    NeighbourInts(ExprEvaluator.ToDouble(target)),
+                _ when decl.ReturnType == "Float" && ExprEvaluator.IsNumeric(target) =>
+                    FloatNeighbours(ExprEvaluator.ToDouble(target)),
+                string s when decl.ReturnType is not ("Int" or "Float" or "Bool") => [s],
+                _ => []
+            };
+            foreach (var v in near)
+                if (seen.Add(CandidateKey(v))) values.Add(v);
+        }
+        return values;
+
+        static string CandidateKey(object v) => ExprEvaluator.IsNumeric(v)
+            ? "n:" + ExprEvaluator.ToDouble(v).ToString("R", CultureInfo.InvariantCulture)
+            : "s:" + v;
+
+        // Full precision: rounding would move a flip point below 1e-6 onto its neighbours.
+        static IEnumerable<object> FloatNeighbours(double t) =>
+            new[] { t - 0.01, t, t + 0.01 }.Where(double.IsFinite).Select(v => (object)v);
+
+        static IEnumerable<object> NeighbourInts(double t)
+        {
+            for (var n = (long)Math.Floor(t) - 1; n <= (long)Math.Ceiling(t) + 1; n++)
+                if (n is > int.MinValue and < int.MaxValue) yield return (int)n;
+        }
+    }
+
+    /// <summary>For every comparison in <paramref name="ensures"/> with `result` on one side, the `result` value where it flips.</summary>
+    private static IEnumerable<object?> EnsuresBoundaries(Expr ensures, IReadOnlyDictionary<string, object?> env)
+    {
+        static bool MentionsResult(Expr e) => e switch
+        {
+            IdentExpr id => id.Name == "result",
+            MemberExpr m => MentionsResult(m.Target),
+            UnaryExpr u => MentionsResult(u.Operand),
+            BinaryExpr b => MentionsResult(b.Left) || MentionsResult(b.Right),
+            CallExpr c => c.Args.Any(MentionsResult),
+            SetLiteralExpr s => s.Elements.Any(MentionsResult),
+            _ => false
+        };
+
+        // Values of `result` at which `side` (an affine/abs expression of it) equals `value`.
+        IEnumerable<object?> Invert(Expr side, object? value)
+        {
+            switch (side)
+            {
+                case IdentExpr { Name: "result" }:
+                    yield return value;
+                    yield break;
+                case UnaryExpr { Op: "-" } u when ExprEvaluator.IsNumeric(value):
+                    foreach (var v in Invert(u.Operand, -ExprEvaluator.ToDouble(value))) yield return v;
+                    yield break;
+                case CallExpr { FuncName: "abs", Args.Count: 1 } c when ExprEvaluator.IsNumeric(value):
+                    foreach (var v in Invert(c.Args[0], value)) yield return v;
+                    foreach (var v in Invert(c.Args[0], -ExprEvaluator.ToDouble(value))) yield return v;
+                    yield break;
+                case BinaryExpr { Op: "+" or "-" } b when ExprEvaluator.IsNumeric(value):
+                {
+                    bool left = MentionsResult(b.Left);
+                    if (left == MentionsResult(b.Right)) yield break;
+                    var other = TryEvaluate(left ? b.Right : b.Left, env);
+                    if (!ExprEvaluator.IsNumeric(other)) yield break;
+                    double k = ExprEvaluator.ToDouble(other), x = ExprEvaluator.ToDouble(value);
+                    double inner = b.Op == "+" ? x - k : left ? x + k : k - x;
+                    foreach (var v in Invert(left ? b.Left : b.Right, inner)) yield return v;
+                    yield break;
+                }
+            }
+        }
+
+        switch (ensures)
+        {
+            case BinaryExpr b when b.Op is "<" or "<=" or ">" or ">=" or "==" or "!=":
+            {
+                bool left = MentionsResult(b.Left);
+                if (left == MentionsResult(b.Right)) yield break;
+                var other = TryEvaluate(left ? b.Right : b.Left, env);
+                foreach (var v in Invert(left ? b.Left : b.Right, other)) yield return v;
+                break;
+            }
+            case BinaryExpr b:
+                foreach (var v in EnsuresBoundaries(b.Left, env)) yield return v;
+                foreach (var v in EnsuresBoundaries(b.Right, env)) yield return v;
+                break;
+            case UnaryExpr u:
+                foreach (var v in EnsuresBoundaries(u.Operand, env)) yield return v;
+                break;
+        }
+    }
+
+    private static object? TryEvaluate(Expr e, IReadOnlyDictionary<string, object?> env)
+    {
+        try { return ExprEvaluator.Evaluate(e, env); }
+        catch (Exception ex) when (ex is InvalidOperationException or InvalidCastException or FormatException or KeyNotFoundException or NullReferenceException) { return null; }
+    }
+
+    private static string NoEffectResultFailure(PreCommitEffect effect) => effect switch
+    {
+        InvokeExternFnEffect ee =>
+            $"ENSURES_UNSATISFIED: no return value the checker tried for extern fn '{ee.ExternDecl.Name}' " +
+            $"({string.Join(", ", ee.NamedArgs.OrderBy(kv => kv.Key, StringComparer.Ordinal).Select(kv => $"{kv.Key}={FormatValue(kv.Value)}"))}) " +
+            $"satisfies its `ensures`, so the rest of this turn could not be explored. List the results it can return here in `bounds {{ {ee.ExternDecl.Name}: {{...}} }}`, or fix the contract if no result can satisfy it.",
+        _ => $"NO_EFFECT_RESULT: the checker has no result to explore for {effect}."
+    };
+
+    private static void ExpandAgentMessage(CheckerContext ctx, WorldState curr, int mi, AgentDecl agent, List<Successor> successors)
+    {
+        var env = curr.Mailbox[mi];
+        int cls = ctx.Fairness.Agent[agent.Name];
+        var inbound = new TraceMessage(env.Sender, agent.Name, env.MsgType, env.Payload);
+        var corrKey = env.Payload.Values.FirstOrDefault()?.ToString() ?? "global";
+        var baseNext = curr.Clone();
+        baseNext.Mailbox.RemoveAt(mi);
+
+        // Harness turn/step cap ensures bounded execution -> deterministic escalation.
+        if (curr.AgentStepCount >= ctx.MaxAgentSteps)
+        {
+            baseNext.Escalations = baseNext.Escalations.Add(new Escalation(agent.EscalatesToRole, corrKey));
+            successors.Add(new Successor
+            {
+                Next = baseNext,
+                Principal = $"Harness:{agent.Name}",
+                Action = $"max_turns_reached -> escalate {agent.EscalatesToRole}",
+                Event = new AgentEscalateEvent(agent.Name, inbound, env.AgentTurn, agent.EscalatesToRole, "max_agent_steps"),
+                FairClass = cls,
+                Component = corrKey
+            });
+            return;
+        }
+
+        // Formal budget cap: if the next agent step would breach a declared `budget`, halt/escalate instead.
+        double nextCost = Math.Round(curr.CorrelationCostUsd + ctx.AgentStepCostUsd, 6);
+        int nextTokens = curr.CorrelationTokens + ctx.AgentStepTokens;
+        var breached = ctx.Spec.Budgets.FirstOrDefault(b =>
+            (b.MaxUsdPerCorrelation is double mu && nextCost > mu + 1e-9)
+            || (b.MaxTokensPerCorrelation is int mt && nextTokens > mt));
+        if (breached is not null)
+        {
+            bool escalates = string.Equals(breached.OnExceededAction, "escalate", StringComparison.OrdinalIgnoreCase) && breached.EscalateRole is not null;
+            if (escalates) baseNext.Escalations = baseNext.Escalations.Add(new Escalation(breached.EscalateRole!, corrKey));
+            successors.Add(new Successor
+            {
+                Next = baseNext,
+                Principal = $"Budget:{breached.Name}",
+                Action = $"budget_cap -> {breached.OnExceededAction}({breached.EscalateRole ?? "halt"})",
+                Event = new AgentEscalateEvent(agent.Name, inbound, env.AgentTurn, escalates ? breached.EscalateRole : null, $"budget:{breached.Name}"),
+                FairClass = cls,
+                Component = corrKey
+            });
+            return;
+        }
+
+        // Agent tool calls are nondeterministic too: before its final emit, an activation may spend up to
+        // `max_turns - 1` calls on its priced tools (the runtime records each call against the correlation budget).
+        double maxToolSpend = AgentMaxToolSpendUsd(agent, ctx.Spec);
+        double[] toolSpends = maxToolSpend > 0 ? [0.0, maxToolSpend] : [0.0];
+
+        // Demonic choice A: emit any declared outbound message with any derived payload. Correlation `Id` fields are
+        // pinned to the inbound message's (runtime default); after each emit the activation may end or keep going.
+        foreach (var route in agent.Emits)
+        {
+            if (!ctx.Msgs.TryGetValue(route.MsgType, out var outDecl)) continue;
+            foreach (var outPayload in AgentEmitPayloads(ctx, outDecl, env.Payload))
+            {
+                foreach (var tgt in route.Targets)
+                foreach (var toolSpend in toolSpends)
+                foreach (var keepActive in new[] { false, true })
+                {
+                    if (keepActive && curr.AgentStepCount + 1 >= ctx.MaxAgentSteps) continue;
+                    if (keepActive && env.AgentTurn + 1 >= ctx.MaxEmitsPerActivation)
+                    {
+                        ctx.Cov?.LimitReached($"Agent activations were limited to {ctx.MaxEmitsPerActivation} emits each; raise `{MaxAgentEmitsPerActivationBound}` (runtime limit: the agent's max_turns) to explore longer emit sequences.");
+                        continue;
+                    }
+                    var ns = keepActive ? curr.Clone() : baseNext.Clone();
+                    if (keepActive) ns.Mailbox[mi] = env with { AgentTurn = env.AgentTurn + 1 };
+                    ns.AgentStepCount = curr.AgentStepCount + 1;
+                    ns.CorrelationCostUsd = Math.Round(nextCost + toolSpend, 6);
+                    ns.CorrelationTokens = nextTokens;
+                    if (tgt != "External")
+                        ns.Mailbox.Add(new MsgEnvelope(agent.Name, tgt, route.MsgType, outPayload));
+                    string? failure = ns.PendingCount > ctx.MaxMailbox
+                        ? $"MailboxLimitExceeded (maxMailboxes={ctx.MaxMailbox}, produced={ns.PendingCount})"
+                        : null;
+                    successors.Add(new Successor
+                    {
+                        Next = ns,
+                        Principal = $"Agent:{agent.Name}",
+                        Action = $"nondet emit {route.MsgType}({FormatPayload(outPayload)}) -> {tgt}" +
+                                 (toolSpend > 0 ? $" [tool spend ${toolSpend.ToString(CultureInfo.InvariantCulture)}]" : "") +
+                                 (keepActive ? " [activation continues]" : ""),
+                        Event = new AgentEmitEvent(agent.Name, inbound, new TraceMessage(agent.Name, tgt, route.MsgType, outPayload), env.AgentTurn, toolSpend, keepActive),
+                        FairClass = cls,
+                        Component = corrKey,
+                        Failure = failure,
+                        FailureKind = failure is null ? null : "MailboxLimitExceeded"
+                    });
+                }
+            }
+        }
+
+        // Demonic choice B: the agent escalates to its declared human role.
+        var esc = baseNext.Clone();
+        esc.Escalations = esc.Escalations.Add(new Escalation(agent.EscalatesToRole, corrKey));
+        successors.Add(new Successor
+        {
+            Next = esc,
+            Principal = $"Agent:{agent.Name}",
+            Action = $"escalate -> {agent.EscalatesToRole}",
+            Event = new AgentEscalateEvent(agent.Name, inbound, env.AgentTurn, agent.EscalatesToRole, "voluntary"),
+            FairClass = cls,
+            Component = corrKey
+        });
+    }
+
+    private static List<Dictionary<string, object?>> AgentEmitPayloads(CheckerContext ctx, MsgDecl outDecl, Dictionary<string, object?> inbound)
+    {
+        var key = new System.Text.StringBuilder(outDecl.Name);
+        if (ctx.PinAgentKeys)
+        {
+            foreach (var f in outDecl.Fields)
+            {
+                if (f.TypeName != "Id" || !inbound.TryGetValue(f.Name, out var v) || v is null or "") continue;
+                key.Append('|').Append(f.Name).Append('=');
+                AppendValue(key, v, null);
+            }
+        }
+        var k = key.ToString();
+        if (!ctx.AgentPayloads.TryGetValue(k, out var list))
+            ctx.AgentPayloads[k] = list = EnumerateMessagePayloads(outDecl, ctx.Domains, ctx.PinAgentKeys ? inbound : null);
+        return list;
+    }
+
+    private static void ExpandApprovals(CheckerContext ctx, WorldState curr, List<Successor> successors)
+    {
+        for (int ai = 0; ai < curr.Approvals.Count; ai++)
+        {
+            var pending = curr.Approvals[ai];
+            int cls = ctx.Fairness.ForRole(pending.RoleName);
+
+            // Choice 1: the role approves the bound hash.
+            if (curr.PendingCount < ctx.MaxMailbox)
+            {
+                var approveState = curr.Clone();
+                approveState.Approvals = approveState.Approvals.RemoveAt(ai);
+                approveState.Mailbox.Add(new MsgEnvelope(pending.RoleName, pending.ActorName, "ApprovalGranted", BuildApprovalPayload(pending, ctx.Actors.GetValueOrDefault(pending.ActorName))));
+                successors.Add(new Successor
+                {
+                    Next = approveState,
+                    Principal = $"Role:{pending.RoleName}",
+                    Action = $"approve({pending.Key}, hash={pending.BoundHash})",
+                    Event = new ApprovalEvent(pending.RoleName, pending.ActorName, pending.Key, pending.BoundHash, "approve", null),
+                    FairClass = cls,
+                    Component = pending.Key
+                });
+            }
+
+            // Choice 2: the role rejects or hits its SLA timeout.
+            var timeoutState = curr.Clone();
+            timeoutState.Approvals = timeoutState.Approvals.RemoveAt(ai);
+            if (ctx.Roles.TryGetValue(pending.RoleName, out var rdecl) && rdecl.TimeoutAction == "escalate" && rdecl.EscalateTarget is not null)
+            {
+                timeoutState.Approvals = timeoutState.Approvals.Add(pending with { RoleName = rdecl.EscalateTarget });
+                successors.Add(new Successor
+                {
+                    Next = timeoutState,
+                    Principal = $"Role:{pending.RoleName}",
+                    Action = $"sla_timeout -> escalate({rdecl.EscalateTarget})",
+                    Event = new ApprovalEvent(pending.RoleName, pending.ActorName, pending.Key, pending.BoundHash, "escalate", rdecl.EscalateTarget),
+                    FairClass = cls,
+                    Component = pending.Key
+                });
+            }
+            else
+            {
+                timeoutState.Escalations = timeoutState.Escalations.Add(new Escalation(pending.RoleName, pending.Key));
+                successors.Add(new Successor
+                {
+                    Next = timeoutState,
+                    Principal = $"Role:{pending.RoleName}",
+                    Action = $"reject_or_sla_default_reject({pending.Key})",
+                    Event = new ApprovalEvent(pending.RoleName, pending.ActorName, pending.Key, pending.BoundHash, "reject", null),
+                    FairClass = cls,
+                    Component = pending.Key
+                });
+            }
+        }
+    }
+
+    private static void ExpandTimers(CheckerContext ctx, WorldState curr, List<Successor> successors)
+    {
+        foreach (var tm in curr.ActiveTimers)
+        {
+            if (!ctx.Actors.TryGetValue(tm.ActorName, out var actor)) continue;
+            var handler = actor.Handlers.FirstOrDefault(h => h.HandlerKind == "timer" && h.MsgType == OrgStepKernel.TimerMsgType(tm.Name));
+
+            // Choice A: the timer fires (up to MaxRepeatTicks times for repeating timers).
+            var counter = new TickCounter(false, tm.ActorName, tm.Key, tm.Name);
+            int firedCount = curr.RepeatingTickCounts.GetValueOrDefault(counter);
+            if (handler is not null && (!tm.IsRepeating || firedCount < ctx.MaxRepeatTicks))
+            {
+                var fire = curr.Clone();
+                if (!tm.IsRepeating) fire.ActiveTimers = fire.ActiveTimers.Remove(tm);
+                else fire.RepeatingTickCounts = fire.RepeatingTickCounts.SetItem(counter, firedCount + 1);
+                StartTick(ctx, curr, fire, actor, tm, handler, TurnKind.Timer, successors);
+            }
+
+            // Choice B: the ephemeral timer is silently lost on actor deactivation / pod crash.
+            var drop = curr.Clone();
+            drop.ActiveTimers = drop.ActiveTimers.Remove(tm);
+            successors.Add(new Successor
+            {
+                Next = drop,
+                Principal = $"Timer:{tm.ActorName}[{tm.Key}]",
+                Action = $"timer {tm.Name} lost (ephemeral crash/deactivation)",
+                Event = new TickEvent(tm.ActorName, tm.Key, tm.Name, false, true, [], TurnOutcome.Dropped),
+                Component = tm.Key
+            });
+        }
+    }
+
+    private static void ExpandReminders(CheckerContext ctx, WorldState curr, List<Successor> successors)
+    {
+        // Durable reminders survive crashes and are never dropped.
+        foreach (var rm in curr.ActiveReminders)
+        {
+            if (!ctx.Actors.TryGetValue(rm.ActorName, out var actor)) continue;
+            var handler = actor.Handlers.FirstOrDefault(h => h.HandlerKind == "reminder" && h.MsgType == OrgStepKernel.ReminderMsgType(rm.Name));
+            if (handler is null) continue;
+            var counter = new TickCounter(true, rm.ActorName, rm.Key, rm.Name);
+            int firedCount = curr.RepeatingTickCounts.GetValueOrDefault(counter);
+            if (rm.IsRepeating && firedCount >= ctx.MaxRepeatTicks) continue;
+
+            var fire = curr.Clone();
+            if (!rm.IsRepeating) fire.ActiveReminders = fire.ActiveReminders.Remove(rm);
+            else fire.RepeatingTickCounts = fire.RepeatingTickCounts.SetItem(counter, firedCount + 1);
+            StartTick(ctx, curr, fire, actor, rm, handler, TurnKind.Reminder, successors);
+        }
+    }
+
+    private static void StartTick(CheckerContext ctx, WorldState curr, WorldState fire, ActorDecl actor, ScheduledTick tick, ActorHandler handler, TurnKind kind, List<Successor> successors)
+    {
+        EnsureActorInstance(fire, actor, tick.Key);
+        ctx.Cov?.HandlerInvoked(handler);
+        string sender = kind == TurnKind.Timer ? OrgStepKernel.TimerSender : OrgStepKernel.ReminderSender;
+        var run = new TurnRun
+        {
+            PreTurn = fire,
+            Actor = actor,
+            Key = tick.Key,
+            Handler = handler,
+            Kind = kind,
+            TickName = tick.Name,
+            ActionPrefix = kind == TurnKind.Timer ? $"on timer {tick.Name}" : $"on reminder {tick.Name}",
+            Envelope = new OrgEnvelope("m", "c", sender, actor.Name, handler.MsgType, new Dictionary<string, object?>(StringComparer.Ordinal)),
+            AllowYield = (actor.IsReentrant || handler.IsReentrant) && curr.SuspendedTurns.Count < 2
+        };
+        StartTurn(ctx, run, successors);
+    }
+
+    private static void ExpandResumes(CheckerContext ctx, WorldState curr, List<Successor> successors)
+    {
+        for (int si = 0; si < curr.SuspendedTurns.Count; si++)
+        {
+            var susp = curr.SuspendedTurns[si];
+            var session0 = susp.Session;
+            var actor = session0.Actor;
+            var handler = session0.Handler;
+            var (kind, name, _, _, candidates) = ResolveEffect(ctx, session0, susp.Pending);
+
+            foreach (var (value, label, tunables) in candidates)
+            {
+                var resumed = curr.Clone();
+                resumed.SuspendedTurns = resumed.SuspendedTurns.RemoveAt(si);
+                EnsureActorInstance(resumed, actor, session0.EntityKey);
+                var session = session0.Fork();
+                // The runtime re-acquires the actor lock and rebases the turn onto the latest committed state.
+                session.RebaseState(new ActorInstanceState(resumed.ActorStates[actor.Name][session0.EntityKey].Fields));
+                var run = new TurnRun
+                {
+                    PreTurn = resumed,
+                    Actor = actor,
+                    Key = session0.EntityKey,
+                    Handler = handler,
+                    Kind = TurnKind.Resume,
+                    ActionPrefix = $"resume reentrant {session0.Envelope.MsgType} [{(label.Length > 0 ? label.Trim(' ', '[', ']') : name)}]",
+                    Envelope = session0.Envelope,
+                    AllowYield = (actor.IsReentrant || handler.IsReentrant) && resumed.SuspendedTurns.Count < 2
+                };
+                var guards = ctx.RecordGuards ? new List<GuardEvaluation>() : null;
+                var first = Observe(ctx, guards, () => session.Resume(susp.Pending.ContinuationId, value));
+                Drive(ctx, run, session, first, 0.0, [new EffectResult(kind, name, value, tunables)], "", guards, successors);
+            }
+        }
+    }
+}

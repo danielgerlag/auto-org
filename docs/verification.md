@@ -7,31 +7,73 @@ description: How auto-org proves safety and liveness across LLM agents, judges, 
 
 ## How do you formally verify an LLM organization?
 
-Instead of trying to model billions of floating-point neural weights, `auto-org` models every `agent` as a bounded demonic non-deterministic process:
+Instead of trying to model billions of floating-point neural weights, `auto-org` models every `agent` as a bounded demonic non-deterministic process, matching what the runtime lets it do:
 
-- An `agent` may emit any value in its declared `emits` schemas, invoke any allowed tool op, or hit `max_turns` and escalate to `escalates_to`.
-- A `judge` may return any symbolic threshold-interval cell (`Low` or `High` probability, any `choice` option, low `confidence`, or `Uncertain`).
+- An `agent` activation may emit one or more messages from its declared `emits` routes, with any payload value from the derived domains, or escalate to `escalates_to` (which is also what the runtime does when an agent ends without emitting). Correlation `Id` fields that match a field of the inbound message are pinned to it, because the runtime rejects emits that change them (the `PinAgentCorrelationKeys` / `pin_agent_correlation_keys` runtime option, on by default; model the opt-out with `AgentKeyPinning: {false}`). Before its final emit, an activation may also spend up to `max_turns - 1` calls on its priced tools.
+- A `judge` may return any symbolic threshold-interval cell: every threshold its outputs reach (directly, through locals, or through `decide` parameters) splits the probability range, every `choice` option and `confidence` region is tried, and `status` may be `Ok` or `Uncertain`, which every runtime judge driver returns on provider errors.
 - A human `role` may `approve`, `reject`, or hit its `sla` `on_timeout`.
 
-If a safety `invariant` holds under demonic exploration, no prompt injection, jailbreak, hallucination, or model upgrade within the agent's declared capabilities can violate it. Enforcement lives in deterministic actor topology and `OrgFabric` gates, not in prompt wording.
+If a safety `invariant` holds under this exploration, no prompt injection, jailbreak, hallucination, or model upgrade within the agent's declared capabilities can violate it **within the verified scope**: the derived value domains plus the count bounds (`MaxAgentSteps`, `MaxWorldInputsPerKey`, `MaxAgentEmitsPerActivation`, `MaxMailboxes`, keys in `Id`). Enforcement lives in deterministic actor topology and `OrgFabric` gates, not in prompt wording. [`aorg prove`](#unbounded-proofs-aorg-prove) removes the scope for per-actor invariants.
 
-The model provider is not part of that proof. `contract_sha256` and `law_sha256` hash the `.aorg` spec (including the tier *name* an agent declares). `provider`, `deployment`, region, and judge `mode` live in `bindings/aorg.<env>.toml`. Switching a tier from Foundry to Bedrock does not change the sealed bundle and does not require a new attestation. Bedrock's `constrained_token` judge returns values inside the domain the checker already quantifies over: noul `0` or `1`, one declared choice, or one score index.
+### What a PASS does and doesn't mean
+
+- Value domains are auto-derived from the constants your spec compares against, so `bounds` can't hide a boundary (for example `amount_usd: {25, 500}` no longer skips the `(50, 100]` region). See [Bounds and auto-derived domains](/language/verification-and-enterprise#bounds-and-auto-derived-domains). Arithmetic on derived values (sums, differences) is tracked approximately and reported as a warning. `AutoDomains: {false}` turns derivation off; the result then only holds for the listed values, and `aorg verify` says so.
+- The result is bounded: longer input sequences, more agent steps, or more keys than the declared scope aren't explored. Scope limits that actually cut exploration short are printed as `Bound:` warnings.
+- A property can pass vacuously. `aorg verify` prints a `[COVER]` line and warns about handlers, branches, and decision rows that were never exercised, and invariants whose `implies` antecedent never held. Use `--fail-on-vacuity` in CI. `--show-domains` prints the derived value domains.
+- The built-in BFS checker and the TLA+ emitter share the same domains, agent model, bound defaults, message routing (the runtime's `keyed_by` rule) and [fairness classes](/language/verification-and-enterprise#fairness), but only the BFS checker produces the coverage report.
+
+The model provider is not part of the proof. `contract_sha256` and `law_sha256` hash the `.aorg` spec (including the tier *name* an agent declares). `provider`, `deployment`, region, and judge `mode` live in `bindings/aorg.<env>.toml`. Switching a tier from Foundry to Bedrock does not change the sealed bundle and does not require a new attestation. Bedrock's `constrained_token` judge returns values inside the domain the checker already quantifies over: noul `0` or `1`, one declared choice, or one score index.
 
 ---
 
-## Three verification layers
+## Four verification layers
 
 | Layer | Engine | What it proves |
 | :--- | :--- | :--- |
 | 1. Static and taint analysis | `AutoOrg.Core.StaticAnalyzer` | Policy tool firewalls (`AORG001`), `Restricted` memory non-interference (`AORG003`), two-phase irreversible return bans (`AORG012`), and tool op arity checks (`AORG013`/`AORG014`). |
-| 2. Continuous `tunable` and SMT proofs | `DecisionIntervalProver` (C#) and Z3 SMT (`autoorg.z3_verifier`) | Universal completeness and mutual exclusion across every real value inside `tunable(default, min..max)`, plus unbounded integer monotonicity and symbolic BMC over `(-∞, +∞)`. |
-| 3. Exhaustive state-space model checking | `AutoOrg.Verify.OrgModelChecker` (BFS) and `TlaEmitter` (`.tla` + `.cfg`) | Safety (`invariant`), progress (`temporal`), race conditions, TOCTOU stale-approval slips, and causal `stash_until` ordering, emitting minimal step-by-step counterexample traces. |
+| 2. Continuous `tunable` and SMT proofs | `DecisionIntervalProver` (C#) and Z3 SMT (`--backend z3`, `autoorg.z3_verifier`) | Universal completeness and mutual exclusion of decision tables across every real value inside `tunable(default, min..max)`. |
+| 3. Bounded state-space model checking (`aorg verify`) | `AutoOrg.Verify.OrgModelChecker` (BFS) and `TlaEmitter` (`.tla` + `.cfg`, checked by TLC) | Safety (`invariant`), progress (`temporal`), race conditions, TOCTOU stale-approval slips, and causal `stash_until` ordering **within the verified scope**, with minimal step-by-step counterexample traces and a coverage and vacuity report. |
+| 4. Unbounded inductive proofs (`aorg prove`) | `AutoOrg.Verify.Induction.InductiveInvariantProver` + an SMT solver | Per-actor `invariant`s for **all keys, all payload values and all interleavings** (no `bounds`), assume/guarantee message contracts between domains, counterexamples to induction with solver-checked strengthening lemmas, and real-bug traces from the initial state. |
+
+---
+
+## Bounded model checking (`aorg verify`)
+
+`aorg verify <spec.aorg>` runs layers 1–3 on every `verify` block, then the extra engine named by `--backend`:
+
+```text
+[MODEL]  PayProof: PASS (states=10, transitions=14, 3ms)
+[COVER]  handlers=2/2 branches=2/2 decision_rows=3/3 vacuous_invariants=0
+[REDUCE] partial-order: steps of different `id` correlation keys that commute are not interleaved in every order
+  [WARN] Bound: World inputs were limited to 2 per key for `world_emit Client : Pay -> PayActor`; raise `MaxWorldInputsPerKey` to explore longer input sequences.
+```
+
+`[REDUCE]` lines name the state-space reductions that were applied, and `[WARN]` lines carry domain notes, `Bound:` scope limits and coverage findings. `--show-domains` adds one `[DOMAIN]` line per derived value domain.
+
+| `--backend` | What runs after the BFS checker passes |
+| :--- | :--- |
+| `bfs` (default) | Nothing else. |
+| `tlc` | TLA+ TLC on the emitted module, an exhaustive cross-check (see [External TLA+ and TLC verification](#external-tla-and-tlc-verification-backend-tlc)). |
+| `apalache` | Fails with an explanation (see [Apalache](#apalache-backend-apalache)). |
+| `z3` | Decision interval proofs, the compositional domain check, and an external Z3 check of decision tables when Python `z3-solver` is installed. |
+| `induction` | `aorg prove` (see [Unbounded proofs](#unbounded-proofs-aorg-prove)). |
+
+### How the BFS checker explores
+
+- **One semantics.** Every actor, timer, reminder and resumed reentrant turn runs through `OrgStepKernel`, the same step kernel the .NET runtime uses. Each delivered payload is first restored to its declared field types exactly as runtime dispatch does (`OrgValueTypes.CoerceEnvelope`, so an `Int` emitted into a `Float` field arrives as a double); a payload those types can't hold fails with `ContractViolation` `PAYLOAD_TYPE`. The checker only supplies what the runtime gets from the outside world: each judge cell, tool return, extern result (within its `ensures`) and decision output across the `tunable` envelope. A reentrant turn may also park at a judge, tool or extern call while other turns interleave, then rebase onto the latest state, exactly like the runtime. The kernel's live invariant rollback is switched off so the violating state is reported instead. An invariant that cannot be evaluated on a state (for example one whose operand overflowed to ±∞) counts as violated, as in the kernel's live check. A turn the kernel rejects as a contract violation (for example an evaluation error) fails with `ContractViolation`, and so does a turn for which no extern result the checker tries satisfies `ensures` (`ENSURES_UNSATISFIED`).
+- **Counterexamples are replayable.** Each trace step carries a structured event (`VerificationStep.Event`), which `--emit-test` turns into a runtime test (see [Replaying counterexamples on the runtime](#replaying-counterexamples-on-the-runtime)).
+- **Liveness traces are lassos.** A `temporal` failure either ends in a state where nothing fair is left to do, or shows a prefix plus a loop (`VerificationReport.LoopStartIndex`). The loop is weakly fair: every class enabled throughout it is also taken on it.
+- **Fingerprints and parent pointers.** Visited states are stored as 128-bit fingerprints with a parent pointer; traces are rebuilt by re-running the path.
+- **Reductions.** Each reduction keeps the result exhaustive for the reported verdict, and `VerificationReport.Reductions` lists the ones applied:
+  - *Symmetry*: when nothing in the spec can tell the `Id` values apart (no literal, bound or derived domain names one of them, they have the same length and aren't numeric, and no function builds new strings from them), states that differ only by renaming them are explored once. It applies to invariants, temporals and coverage.
+  - *Partial order*: for verify blocks without `temporal` or global invariants, whose actors all share one `keyed_by` field that every message carries first and every emit copies, a state may explore just one key's steps when they commute with everything else (no agent, world input or approval steps, the pending-message count is unchanged, that key has no pending approval or remaining world input, and nothing closes a cycle). Per-instance invariants, coverage and vacuity are preserved. It's skipped when symmetry applies.
+  - Turn either off with `SymmetryReduction: {false}` or `PartialOrderReduction: {false}` in `bounds`.
 
 ---
 
 ## Example: catching a stale-approval TOCTOU bug in 10 ms
 
-When `MergeGateActor` in `examples/MiniSoftwareFactory/flawed-factory.aorg` forgets to reset `review_ok = false` on a new patch revision, `aorg verify` prints a 5-step counterexample trace:
+When `MergeGateActor` in `examples/MiniSoftwareFactory/flawed-factory.aorg` forgets to reset `review_ok = false` on a new patch revision, `aorg verify` prints a 5-step counterexample trace (guards, state diffs and source lines omitted here):
 
 ```text
 VIOLATION: [SafetyInvariant] HashIntegrityInProd
@@ -44,23 +86,345 @@ VIOLATION: [SafetyInvariant] HashIntegrityInProd
 
 ---
 
-## Cross-language golden conformance
+## Reading a counterexample
 
-To keep the .NET and Python runtimes bit-for-bit identical without maintaining two compilers:
+Every counterexample step is mapped back to the `.aorg` source. For each step `aorg verify` prints the handler's file and line, the guards it evaluated (`require`, `stash_until`, `if`) with the concrete values that satisfied them, and the state diff:
+
+```text
+VIOLATION: [SafetyInvariant] ManagerOver100
+  PayActor[T1] violates (p.paid && p.amount > 100) implies (Manager in p.approvals)  [p.paid=true, p.amount=250, p.approvals={}]  (demo.aorg:15)
+  Step 1: [World:Customer] emit Pay(id=T1, amount=250) -> PayActor  (demo.aorg:14)
+      + mailbox = Customer -> PayActor: Pay(id="T1", amount=250)
+  Step 2: [PayActor[T1]] on Pay from Customer  (demo.aorg:6)
+      ✓ require ev.amount <= 500  [ev.amount=250]  (demo.aorg:7)
+      ~ PayActor[T1].amount: 0 -> 250
+      ~ PayActor[T1].paid: false -> true
+      - mailbox = Customer -> PayActor: Pay(id="T1", amount=250)
+```
+
+Read it bottom-up: the guard on line 7 is the one that let the bad payment through, so either tighten it or add the missing `request_approval`. A `✗ ... BLOCKED` guard explains steps that consumed a message without effect, which is often the cause of a `temporal` (liveness) violation. `if` guards print `→ ... (then)` or `↳ ... (else)`.
+
+The guards come from the same kernel run as the verdict: the checker replays the reported path through `OrgStepKernel` and records each condition through the kernel's condition observer, so exploration itself pays nothing for them.
+
+A liveness lasso (from the BFS checker or TLC) is marked where the loop starts and where it closes:
+
+```text
+  -- loop: steps 3-5 repeat forever --
+  Step 3: ...
+  Step 5: ...
+  -- back to the state before step 3 --
+```
+
+- `--trace-json <file>` writes the same trace as JSON (`{ report, initialState, violation }`, where `report.counterexampleTrace[*]` carries `state`, `changes`, `guards`, `consumed`, `sent`, `node`, `location` and `event`, and `report.loopStartIndex` marks a lasso) for CI artifacts and tools.
+- `aorg viz <spec.aorg>` on a failing spec opens a **Counterexample** tab that animates the trace on the organization graph. Each step lights up the acting node, animates the consumed and sent messages, and shows the guards and state diff. The violating actor turns red on the final step. A lasso is labelled "lasso: steps N–M repeat forever", with a loop marker on its first step and a "back to the state before step N" marker after its last.
+- The VS Code extension (`aorg lsp`) model-checks every `verify` block when a file is opened or saved. The violated invariant gets an error squiggle with every step attached as related information. The guards that let the final step through get an information squiggle showing their values. The editor run is capped at 20,000 states; a larger space gets a warning to run `aorg verify`.
+
+### TLC counterexamples
+
+With `--backend tlc`, TLC's error trace is parsed and mapped to the same `.aorg`-level steps, with state diffs and source lines:
+
+- `World_*`, `Actor_*_H*` (including resumed reentrant turns and timer/reminder ticks), `Agent_*` and `Human_Approval_*` actions become principals and actions; `Actor_<A>_Drop_Step` becomes `drop unhandled <Msg>`.
+- `actor_*` variables and the `mailboxes` bag become structured state. Bag counts expand to one pending message per copy, routing keys (including `__singleton__`) are kept, and pending ticks become the `timers`/`reminders` globals.
+- `Inv_X` becomes invariant `X`, and the property's declaration line is printed.
+- A lasso closed by TLC's `Back to state N: <action>` line (TLC 2.19; older versions print it as a state header) is mapped to a real closing step from the last state back to state N, and `TlcCounterexample.LoopStartIndex` marks where the loop starts; `aorg verify --backend tlc` prints the same loop markers as for BFS traces. A stuttering witness ends with `stuttering: no further step is ever taken`.
+
+TLC traces carry no guard values, because TLC does not report which guard was evaluated. Pass `--verbose` to also print TLC's raw output.
+
+### Replaying counterexamples on the runtime
+
+`aorg verify <spec.aorg> --emit-test <dir>` turns each safety or temporal counterexample into a regression test. For every such failing verify block it writes:
+
+- `<Org>_<Verify>.replay.json`: the violated property, the failure kind, the spec (its path relative to the JSON file, its SHA-256, and its source), and every trace step with its structured event (world input, actor turn and the pre-commit effect results it got, agent emit or escalation, timer or reminder tick, approval decision).
+- `<Org>_<Verify>_CounterexampleTests.cs`: one xUnit test that replays the scenario and asserts the property holds. It fails while the bug reproduces and passes once the spec is fixed. Keep it next to the JSON file in a test project that references `AutoOrg.Cli`.
+
+`aorg replay <scenario.replay.json>` runs the same replay from the terminal and prints a step log. It exits `1` when the violation reproduces and `2` when the replay can't decide.
+
+The replay runs the spec on the real `OrgFabricEngine`, not the checker:
+
+- World inputs and ticks are submitted in trace order, in one correlation. A world input the checker left pending while later steps ran is submitted at the step that delivers it. Inside each cascade the runtime picks its own delivery order.
+- Agents are scripted models behind the runtime's harness. Each activation calls its real `emit_*` tools with the recorded payloads, so key pinning, ACLs, and `max_turns` apply. Tool spend is replayed as calls to the agent's most expensive priced tool, and each emit reports the `AgentStepTokens` bound priced at `AgentStepCostUsd`, so correlation budgets add up the way the checker counts them. A `max_agent_steps` escalation idles until the harness trips `max_turns`.
+- Actor judges, pre-commit tools, and externs return the recorded values in kernel request order. Decision tunables recorded with the trace become the runtime's tunable overrides. Approvals follow the recorded approve, reject, or SLA escalation; an approval the trace grants after later inputs is parked and granted at its own step, the way `aorg-server` resolves a deferred decision. Inputs the checker delivered before a suspended reentrant turn resumed, and that the runtime hasn't received yet, are delivered while that turn waits on its effect.
+- Safety invariants are checked after every committed actor state. When the kernel's live invariant guard rolls back the violating turn, that counts as reproduced. Temporal properties are checked once the runtime goes quiescent.
+
+What it can't reproduce, and reports as a divergence or an inconclusive result:
+
+- Interleavings the runtime doesn't allow. Messages from actors and agents are delivered in the runtime's order; only world inputs and ticks can be interleaved into a suspended reentrant turn.
+- Checker shortcuts the runtime doesn't take. The checker's global `MaxAgentSteps` cap is replayed through the agent's own `max_turns`. A budget escalation happens after the runtime records the step's cost, not before. An agent that escalates after emitting doesn't escalate on the runtime. A dropped message raises an ACL deny that stops the rest of its cascade. A turn that would break another actor-scoped invariant is rolled back by the kernel's live invariant guard, which also stops the rest of its cascade.
+- A lasso (cycle) witness for a temporal property is replayed once; the replay only shows the property is still false when the runtime goes quiescent.
+- `MailboxLimitExceeded`, `StateLimitExceeded`, and `Vacuity` are checker bounds, not runtime properties, so `--emit-test` skips them (and `ContractViolation` failures) and `aorg replay` reports them as inconclusive. So is a trace whose steps carry no structured event.
+
+---
+
+## Spec mutation testing: do your invariants have teeth?
+
+A passing proof only means something if the properties would fail for a wrong implementation. `aorg mutate` checks this by making small, plausible bugs in the spec's *implementation*: actor handler bodies and decision-table rows. `verify` blocks, bounds, and properties are never mutated. Each mutant goes through the same pipeline as `aorg verify`: static analysis, decision proofs, domain composition, and model checking.
 
 ```bash
-# Export golden OrgStepKernel vectors from .NET
-aorg conformance examples/SimpleSupportDesk/desk.aorg -o src/langgraph/tests/fixtures/desk.conformance.json
-
-# Replay and assert identical state fields, outcomes, and idempotency keys in Python
-cd src/langgraph && .venv/bin/pytest -v
+aorg mutate examples/SimpleSupportDesk/desk.aorg
+aorg mutate my-org.aorg --operators drop-require,drop-request-approval --json
+aorg verify my-org.aorg --mutate --allow-survivors   # report only, exit 0
 ```
+
+| Operator | Mutation |
+| :--- | :--- |
+| `drop-require`, `drop-stash-until` | Remove a guard. |
+| `drop-request-approval`, `drop-emit`, `drop-escalate`, `drop-assign` | Remove a governance or effect statement. |
+| `negate-if` | `if c` → `if !(c)`. |
+| `relational-boundary` | `<` ↔ `<=`, `>` ↔ `>=`. |
+| `relational-invert` | `<=` → `>=`, `<` → `>`, `==` ↔ `!=`. |
+| `swap-logical` | `&&` ↔ `\|\|`. |
+| `off-by-one` | Integer literal `n` → `n+1` and `n-1`. |
+
+A mutant is **killed** when any check fails (for example `by V.ManagerOver100`). It **survived** when everything still passes: no property can tell the mutated behavior apart from the original. Each survivor comes with a hint. For example, a surviving `relational-boundary` or `off-by-one` mutant usually means the `bounds` never exercise the boundary value, and a surviving `drop-require` means no invariant depends on that guard. Mutants that exhaust the state budget are reported as **inconclusive**. The score is killed / (killed + survived). The command exits 1 when any mutant survives, so it can run in CI; pass `--allow-survivors` to only report.
+
+---
+
+## Unbounded proofs (`aorg prove`)
+
+Layer 3 is exhaustive but bounded: `bounds { amount: {40, 250} }` checks those amounts plus the derived boundary values, for the declared number of keys and inputs. `aorg prove` removes the bounds.
+
+```bash
+aorg prove examples/SimpleSupportDesk/desk.aorg
+aorg verify examples/EnterpriseOrderFlow/order-flow.aorg --backend induction   # bounded checks, then unbounded proofs
+```
+
+```text
+[PROVE]  SimpleSupportDesk — unbounded proofs (solver: z3 (/usr/local/bin/z3))
+[INDUCT] RefundGateActor.HighRefundRequiresManager: PROVED Inductive: holds for all keys, all message payloads and all interleavings (3 handler(s)).
+[OK]     1/1 obligation(s) proven unboundedly; 0 property(ies) bounded-only (1 solver queries, 570ms).
+```
+
+Options: `--depth N` (real-bug search depth, default 3), `--no-strengthen`, `--propose-cmd "<cmd>"`, `--timeout-ms N` (default 30000) and `--json`.
+
+### How it works
+
+Every keyed actor instance processes one turn at a time, so a state predicate `Inv` over one instance (`invariant N: always forall g in Actor: ...`) holds in every reachable state if
+
+1. it holds in the initial state (field defaults), and
+2. for every handler, `Inv(s) ∧ handler(s, msg) ⇒ Inv(s')`.
+
+Step 2 ranges over values of the declared field types. Defaults are not coerced at runtime, so a default outside its type (for example `n: Int = 1.5`, which starts as a double) makes the actor's obligations `UNSUPPORTED`; a whole-number default in a `Float`/`Double` field (`total: Float = 0`) is fine.
+
+Step 2 is checked by an SMT solver over a symbolic pre-state and a symbolic message. The encoding is generic — it is compiled from the handler bodies (`require`, assignments, `if`, `emit`, `decide`, `judge`, `call`, `extern`, `request_approval`, `escalate`, timers) and contains nothing specific to any example. It over-approximates runtime behaviour:
+
+| Construct | Unbounded model |
+| :--- | :--- |
+| Message payloads (agents, external senders, other actors) | Every field may hold **any** value of its type — agents are demonic. |
+| `ApprovalGranted` from roles | `role` is one of the allowed roles and the key field is the actor key (the runtime materializes signed approvals this way). |
+| `judge` | Every value is unconstrained (drivers do not validate model output): `status` and each `choice.value` are any string; each `noul`, `confidence` and `score` is any double. |
+| `extern fn` | Any result satisfying `ensures` (a failed `ensures` rolls the turn back). |
+| `call Tool.op` | Any result. |
+| `tunable(default, min..max)` inside decisions | The default or any value in `[min, max]` (proofs hold for every tuning `aorg learn` may apply). |
+| `decision ... by utility` | The score is any double (or `-1` when a hard constraint fails); exact IEEE multiplication and division would make queries intractable. |
+| `decision ... by table(first)` without a `when true` row | A run where no row matches yields `null`, which is not modelled: such runs are treated as potential violations, so nothing is claimed about them. |
+| `require` / `stash_until` / evaluation errors | Rolled-back turns leave the state unchanged, so only committed turns are checked. |
+| `reentrant` actors/handlers | The turn is split at every suspension point (`judge`, `extern`, pre-commit `call`) and resumed on an **arbitrary invariant-satisfying state** with the turn's pending writes re-applied, exactly like the kernel's rebase. |
+
+Numbers follow the runtime's types exactly: `Int` values are 32-bit two's-complement bit-vectors (both runtimes reject a message whose declared `Int` field holds anything other than a 32-bit integer when it enters the org, with `OrgValueTypeException` in .NET and `OrgValueTypeError` in Python; `int + int` is checked, and an overflow rolls the turn back; only subexpressions the runtime actually evaluates count, so `||`, `&&`, `implies` and decision rows short-circuit as at runtime), `Float`, `Double` and `Decimal` (all decoded to doubles), judge and tunable values are IEEE-754 doubles with round-to-nearest-even arithmetic, and mixed arithmetic happens in doubles; numeric `==` uses the runtime's `1e-9` tolerance. Arithmetic may overflow to ±∞, but using ±∞ or NaN as a numeric operand is an evaluation error, as is using a bool, set or non-numeric string as a number (string literals parse exactly as the runtime parses them; other strings may or may not parse). Strings are compared only for equality (string contents produced by other functions are arbitrary). `Int64`, nullable and `List<...>` values are not modelled: obligations that read them are `UNSUPPORTED`.
+
+Trust assumptions, stated explicitly:
+
+- Message fields carry values of their declared types (`Int` fields hold 32-bit integers). The runtimes decode message and state values by declared type (sets arrive as sets, whole-number `Float`s as doubles), and agent emits are coerced to the declared schema, but the generic HTTP ingress does not yet reject a value its type can't represent, for example `50.5` for an `Int` field.
+- Judge drivers return every declared question (values are unconstrained), and tool/`extern fn` adapters return values of the declared return type.
+
+Some inputs are handled conservatively instead of trusted:
+
+- Actor `emit`s are type-checked against the message declaration. If any actor emits a message with a missing argument or a mismatched field type, its guarantees are `UNSUPPORTED` and every handler of that message is untrusted.
+- Proofs that read a `Set<...>` message field are `UNSUPPORTED`. The runtimes now deliver these fields as sets, but the prover hasn't been relaxed to rely on that.
+- `ApprovalGranted` from a role carries only the key field, `role` and `payload_hash`; other declared fields are `UNSUPPORTED`, and if an actor or agent shares a role's name, no approval constraints are assumed.
+- `-x` on a `Float` equal to `-2147483648` may yield either sign, as if the value had arrived as an `int`. The runtimes now deliver whole-number Floats as doubles, so this only costs precision.
+- A predicate whose evaluation fails (overflow, a non-finite or non-numeric operand) does not hold.
+- `migrate` blocks are not checked against invariants.
+
+Everything else is an over-approximation of the runtime: turns that the runtime rolls back (failed `require`/`stash_until`/`ensures`, evaluation errors) leave the state unchanged and are pruned or replaced by unconstrained values. Proofs are as strong as the solver: every UNSAT is checked against a satisfiable encoding, and `AORG_SMT_LOG=<file>` records every SMT-LIB2 command so obligations can be re-checked with another solver.
+
+### Counterexamples to induction, strengthening, and real bugs
+
+An invariant can be true but not inductive. `aorg prove` then prints a **counterexample to induction (CTI)**: a pre-state that satisfies every proven invariant, the message, and the violating post-state. It searches for strengthening lemmas (Houdini over candidate predicates built from the actor's fields and constants, minimized with unsat cores) and checks every one with the solver:
+
+```text
+[INDUCT] Machine.FiredOnlyWhenArmed: PROVED (with lemmas) Not inductive as stated, but proven for all reachable states with 1 solver-checked auxiliary lemma(s).
+    counterexample to induction — on g: Disarm from Ext
+      pre-state : armed=true, fired=true, locked=false
+      message   : id="", g.id=""
+      post-state: armed=false, fired=true, locked=false
+    suggested lemmas (solver-checked):
+      invariant FiredOnlyWhenArmed_Lemma1: always forall m in Machine: m.fired implies m.locked
+```
+
+If no strengthening exists, a symbolic bounded search from the initial state (unbounded payload values, `--depth` steps, default 3) decides whether the CTI is a **real bug**:
+
+```text
+[INDUCT] Gate.ApprovalAbove50: VIOLATED Real bug: reachable from the initial state in 1 step(s) with unbounded payload values.
+    reachable trace from the initial state:
+      step 1: on p: Pay from Customer
+        message: id="", p.id="", p.amount=51
+        state  : paid=true, amount=51, pending=0, approvals={}
+```
+
+Otherwise the result is `NOT INDUCTIVE` with the CTI. Optional external proposers (for example an LLM) can add candidates with `--propose-cmd "<command>"`: the command receives the actor, its fields, the invariants and the CTI as JSON on stdin and prints one `.aorg` expression per line. Proposals are parsed, encoded and solver-checked like every other candidate — never trusted.
+
+### Assume/guarantee contracts
+
+Domains can declare message predicates (see [Domains](/language/verification-and-enterprise#domains-domain)):
+
+```aorg
+domain Intake from "./domains/intake.aorg" {
+  exports: [OrderApproved]
+  guarantee OrderValidated: forall m in OrderApproved: m.amount > 0 && m.amount <= 5000
+}
+
+domain Fulfillment from "./domains/fulfillment.aorg" {
+  imports: [OrderApproved]
+  assume PositiveOrders: forall m in OrderApproved: m.amount > 0
+}
+```
+
+- A **guarantee** is proven at every `emit` of the message by the domain's actors (with the actors' proven invariants as hypotheses). If an agent of the domain emits it, the guarantee is reported as violated: LLM payloads are unconstrained.
+- An **assumption** constrains the payloads of imported messages in the consumer's proofs, but only for handlers whose every allowed sender lives in a peer domain that exports the message.
+- An assumption is **discharged** when the proven guarantees of every peer domain exporting the message entail it (checked by the solver). Anything proven under an undischarged assumption is reported as `UNDISCHARGED`, not proven.
+- Circular contracts are allowed: guarantees are per-message safety predicates, so mutual assumptions compose soundly by induction over message causality.
+
+Legacy tag-only `assumes: [X]` / `guarantees: [X]` keep working for `aorg verify`; `aorg prove` treats `assumes: [X]` as the predicate of a peer `guarantee X: ...` when one exists, and otherwise reports the tag as not semantically checked.
+
+### What stays bounded
+
+`aorg prove` reports these as bounded-only (covered by layer 3): global `always <expr>` invariants over `correlation_cost`/`correlation_tokens`, `temporal` (`eventually`) liveness properties, and invariants that use constructs the encoding does not support (for example `<var>.escalated`) — those are reported as `UNSUPPORTED`, never as proven.
+
+### Solver
+
+The .NET verifier has no native dependency: it emits SMT-LIB2 and drives a solver process. It uses, in order, `AORG_SMT_SOLVER` (path to `z3`, `cvc5` or a Python with `z3-solver`; `none` disables), `z3` on `PATH`, `cvc5` on `PATH`, then a Python on `PATH` with `pip install z3-solver`. Without a solver `aorg prove` fails with an explicit `UNAVAILABLE` result — it never reports a pass.
+
+---
+
+## Proof-carrying bundles: certificates and trust
+
+`aorg build` seals a **proof certificate** into every `OrgBundle`. Under `ProofPolicy.StrictFormal` a runtime never trusts an unsigned tier claim: it accepts a bundle only when either
+
+1. the attestation's DSSE envelope is signed by a **trusted key** and the signed certificate proves *this exact bundle*, or
+2. the runtime **re-verifies on load**: it re-runs the exhaustive BFS model checker on the spec (milliseconds for typical specs) and gets a certificate with zero strict-formal blockers.
+
+`ProofPolicy.DevBfs` still accepts the unsigned summary (`tier`, `passed`) for local development. If an unsigned certificate is present, it must name the bundle's own `contractSha256`/`lawSha256`.
+
+`aorg build --backend bfs|tlc|apalache|z3|induction` runs the same pipeline as `aorg verify` (a failing check fails the build) and records each engine in the certificate.
+
+### When is a proof `strict_formal`?
+
+The tier is derived, never chosen. A certificate is `strict_formal` only when every rule below holds. Runtimes re-check these rules from the signed fields (`.NET` `ProofCertificate.StrictFormalBlockers`, Python `strict_formal_blockers`), so a trusted signer can't sign its way past them:
+
+| Rule | Why |
+| :--- | :--- |
+| `passed` and `exhaustive` are true. | Every `verify` block was explored to a fixpoint by an exhaustive engine. The BFS checker fails closed when it hits its state limit, so a truncated run never passes. |
+| `coverage.verifyBlocks > 0` and `coverage.propertiesChecked > 0` | A spec with no `verify` block, or no `invariant`/`temporal`, is a **vacuous** proof. It still builds, but only as `dev_bfs`. |
+| `coverage.truncated == false` | No partial exploration. |
+| `coverage.vacuousProperties` is empty, except for properties with a fuzz-validated unbounded proof | An invariant whose `implies` antecedent never held in the bounded state space is recorded with result `vacuous` and blocks the tier. A proved, fuzz-validated unbounded result for the same property discharges it (below). |
+| `coverage.decisionsSkipped == 0` and no engine has `decisionsSkipped > 0` | `--backend z3` reports every decision table it couldn't encode. A skipped table blocks `strict_formal`. |
+| Every bounded `properties[].result` is `proved` (or a discharged `vacuous`), one result per checked invariant/temporal, and no unbounded result is `violated`. | Per-property results are recorded. Unbounded results never stand in for a missing bounded result. |
+| Every requested engine (`engines[].required`) completed and passed. | `--backend z3` without an installed solver, `--backend induction` without an SMT solver, or a backend with nothing to check doesn't count as having run. |
+
+`coverage.unreachableHandlers` lists handlers the bounded run never exercised. It is informational and doesn't block the tier.
+
+`--backend tlc` adds an exhaustive TLC run. `--backend apalache` currently fails the build (see [Apalache](#apalache-backend-apalache)).
+
+### Unbounded results (`--backend induction`)
+
+`aorg build --backend induction` runs `aorg prove` after the bounded checks and records an `induction` engine run plus one property result per obligation, with `scope: "unbounded"` and `engine: "induction"`. Invariant obligations are recorded under each `verify` block that declares the invariant, so they line up with the bounded results; contracts are recorded under their `Domain.Contract` name with kind `guarantee` or `assumption`.
+
+- A `VIOLATED` obligation (a real bug) fails the build.
+- Unsupported, unknown, not-inductive and undischarged obligations are recorded as `skipped`. They are informational and don't block the tier.
+- Proved obligations carry `fuzzValidated`: whether they lie in the fragment the prover's [differential soundness fuzzer](#prover-soundness-fuzzing) covers (`InductionFuzzFragment`). The fragment is an allow-list that mirrors the fuzzer's generator: one keyed actor (optionally reentrant); no agents or enums; at most one `verify` block and at most one domain, declaring guarantees only; one handler per message type, each accepting one world sender or role; `Int`/`Float`/`Double`/`Bool`/`Str`/`Set<Str>` state and scalar message fields (including `Double`, `Decimal` and `Int64`); `first`/`unique`/`utility` decisions; and only `require`, assignment, `if`, `decide`, `judge`, `extern`, `call`, `emit ... -> External`, `stash_until` and `request_approval` statements. So timers, reminders, `collect`/`protocol` decisions, domain assumptions, agent-emitted payloads and actor-to-actor messages are all outside it. Only invariant and guarantee obligations count, and a test asserts every generated fuzz spec classifies as inside the fragment. The engine run's `fuzzValidatedFragment` is true when every proved obligation is fuzz-validated, and its `detail` lists why a spec is outside the fragment.
+
+Only a proved, fuzz-validated unbounded result counts toward `strict_formal`. Concretely, it discharges bounded vacuity of the same property: a `vacuous` bounded result is accepted when the same property is proved unboundedly inside the fragment. Unbounded results never replace a property's bounded result, and a violated result always blocks.
+
+### Certificate format
+
+The certificate is a JSON object (`predicateType` `https://auto-org.dev/proof-certificate/v1`):
+
+```json
+{
+  "schema": "https://auto-org.dev/proof-certificate/v1",
+  "orgName": "CertDesk", "orgVersion": "1.0.0",
+  "contractSha256": "…", "lawSha256": "…",
+  "irSha256": "…",            // canonical hash of the whole `ir` object
+  "abstractionSha256": "…",   // canonical hash of `ir.verifications` (bounds, world_emits, properties)
+  "tier": "strict_formal", "engine": "bfs+tlc", "exhaustive": true, "passed": true,
+  "verifier": { "tool": "aorg-verify", "version": "0.1.0+<commit>", "assemblySha256": "…" },
+  "bounds": [ { "verify": "PayProof", "bounds": { "amount": ["10", "200"], "MaxMailboxes": ["3"] },
+                "externalEmits": ["Client:Pay->PayActor"], "invariants": ["NonNeg"], "temporals": [],
+                "autoDomains": true, "derivedDomains": { "msg:Pay.amount": "{…}" },
+                "reductions": [], "limitsHit": [] } ],
+  "coverage": { "verifyBlocks": 1, "propertiesChecked": 1, "propertiesProved": 1, "exploredStates": 10,
+                "transitionsExplored": 14, "decisionsTotal": 1, "decisionsProved": 1, "decisionsSkipped": 0,
+                "truncated": false, "vacuousProperties": [], "unreachableHandlers": [] },
+  "properties": [ { "verify": "PayProof", "name": "NonNeg", "kind": "invariant", "result": "proved", "engine": "bfs" },
+                  { "verify": "", "name": "Route.UniversalCompleteness", "kind": "decision", "result": "proved", "engine": "decision-interval" } ],
+  "engines": [ { "name": "bfs", "required": true, "completed": true, "passed": true, "exhaustive": true,
+                 "statesExplored": 10, "transitionsExplored": 14, "decisionsChecked": 0, "decisionsSkipped": 0, "detail": "…" } ],
+  "issuedAt": "2026-12-14T19:00:00.0000000+00:00"
+}
+```
+
+Each `bounds` record states the abstraction its `verify` block was checked under: the declared bounds, `autoDomains` (`false` in bounds-only mode), the `derivedDomains` actually explored, the `reductions` applied, and the scope limits the exploration reached (`limitsHit`, the `Bound:` warnings). With `--backend induction`, `properties` also holds unbounded results such as `{ "verify": "PayProof", "name": "NonNeg", "kind": "inductive_invariant", "result": "proved", "engine": "induction", "scope": "unbounded", "fuzzValidated": true }`, and `engines` an `induction` run with `fuzzValidatedFragment`.
+
+The manifest carries it as `attestation.certificate`, an unsigned, readable copy that `StrictFormal` ignores. It also carries `attestation.envelope`, a [DSSE](https://github.com/secure-systems-lab/dsse) envelope (`payloadType: application/vnd.in-toto+json`) whose payload is an [in-toto Statement v1](https://github.com/in-toto/attestation). The statement's subjects are `<org>@<version>/ir`, `/contract`, and `/law` with their SHA-256 digests, and its `predicate` is the certificate. Signatures are ECDSA P-256 over SHA-256 of the DSSE pre-authentication encoding, DER-encoded. `keyid` is the SHA-256 of the signer's DER SubjectPublicKeyInfo.
+
+### What a runtime checks under `StrictFormal`
+
+1. Recompute `contractSha256` (and, in `.NET`, `lawSha256`) from the IR.
+2. Verify a DSSE signature against a trusted key, then read only the signed payload.
+3. Require the signed certificate's `contractSha256`, `lawSha256`, `irSha256`, and `abstractionSha256` to match the bundle. `irSha256` covers everything the runtime executes, so editing the IR and recomputing `contractSha256`/`lawSha256` still fails. `abstractionSha256` covers the `verify` bounds, which `law_sha256` intentionally excludes. Widening or narrowing a bound invalidates the certificate without changing the law hash used for hot-swap.
+4. Require `tier == "strict_formal"` and zero blockers (table above).
+
+With on-load re-verification instead of a signature (steps 2 and 3), the runtime derives the certificate itself from the spec it is about to execute, after step 1 has checked the claimed hashes against that spec. That certificate binds to hashes recomputed from the spec, not to the manifest's claimed `contractSha256`/`lawSha256` or its original `ir` bytes. So bundles built by earlier versions still re-verify: those with legacy CRLF hashes, and those whose `ir` spells a whole-number double as `0` rather than `0.0`.
+
+A manifest with duplicate top-level properties is rejected so the hashed `ir` is the executed `ir`.
+
+### Canonical hashes
+
+`irSha256` and `abstractionSha256` use a canonical JSON form that both runtimes compute identically:
+
+- Object keys are sorted by UTF-16 code units, and duplicate keys are rejected.
+- Strings use minimal escaping (`\" \\ \b \f \n \r \t`, other control characters as `\u00xx`).
+- Integer literals are written as plain integers.
+- Every other number, including a whole-number float such as `2.0`, is written as `<shortest-round-trip digits>e<exponent>`: `0.1` → `1e-1`, `2.0` → `2e0` (distinct from `2`).
+
+Bundle manifests write every double with a fraction (`2.0`, never `2`), and both runtimes read `2` as an `Int` and `2.0` as a `Float`, so a `Float` literal or bound keeps its type through a bundle. The law hash likewise renders a whole-number `Float` literal as `5.0`. Hashes changed only for specs with whole-number `Float` literals or `Float` bounds.
+
+All hashes are platform-independent. Contract and law canonical lines always end in `\n`, source text is normalized to LF before tokenizing (so multi-line directives don't change `law_sha256` with the checkout's line endings), and manifests use `\n`. Bundles built on Windows before this (legacy CRLF canonical hashes) still load in .NET and Python, and hot-swap in both runtimes compares contract hashes recomputed from each bundle's IR, so a bundle rebuilt on another OS or by a newer `aorg build` is not reported as a contract change.
+
+### Signing and trusting keys
+
+```bash
+aorg keygen -o ci/aorg-proof                 # ci/aorg-proof.key.pem (keep secret), ci/aorg-proof.pub.pem
+aorg build org.aorg --sign-key ci/aorg-proof.key.pem --strict    # or AORG_PROOF_SIGNING_KEY=...
+aorg verify-bundle org.orgir.json --trusted-key ci/aorg-proof.pub.pem
+```
+
+`--strict` fails the build unless the certificate is `strict_formal`, and prints the blockers if it isn't. `aorg verify-bundle` checks a bundle exactly as a runtime would (`--policy dev|strict|unsafe`, default `strict`); `--reverify` re-runs the BFS model checker instead of requiring a signature.
+
+Runtimes trust public keys from `AORG_PROOF_TRUSTED_KEYS`, a path-separator-delimited list of PEM files or directories of `*.pem`. You can also pass them explicitly:
+
+| Runtime | Trusted keys | Re-verify on load |
+| :--- | :--- | :--- |
+| `aorg-server` | `--trusted-key <pem\|dir>` (repeatable) or `AORG_PROOF_TRUSTED_KEYS` | On by default. Disable with `--no-proof-reverify` or `AORG_PROOF_REVERIFY=false`. |
+| `.NET` library | `OrgBundle.FromManifestJson(json, ProofPolicy.StrictFormal, new ProofTrustOptions { TrustedKeys = … })`, `OrgFabricEngine(..., proofTrust: …)` | `ProofTrustOptions.None.WithReverification()` (`AutoOrg.Verify`) |
+| Python | `verify_bundle_integrity(bundle, "strict_formal", trusted_keys=[pem, …])`, `AutoOrgLangGraphEngine(..., proof_trusted_keys=[…])` | Not available. Python runtimes need a signed certificate. |
+
+In tests, build a strict bundle with `ProofCertifier.Seal(spec, src, ProofCertifier.Certify(spec).Certificate!, testKey)` and trust `testKey`'s public key. Don't hand-construct `ProofAttestation("strict_formal", …)`, because `StrictFormal` ignores it.
 
 ---
 
 ## External TLA+ and TLC verification (`--backend tlc`)
 
-The repository pins Temurin 21 in `mise.toml` so you can run the official TLA+ TLC model checker locally or in CI:
+The repository pins Temurin 21 in `mise.toml` so you can run the official TLA+ TLC model checker locally or in CI.
+
+For `--backend tlc`, `TlaEmitter` compiles the spec to a module in which `mailboxes` is a bag (`Bags` module) of `[src, dst, type, key, payload]` records. `key` follows the runtime's routing rule: the string form of the payload's `keyed_by` field, or `"__singleton__"`. Each `actor_<A>` maps instance keys to states and, like the BFS checker, starts with the bounded keys and gains an instance the first time a message, tick or resume addresses a new key, so a message keyed by any value is handled. `Spec == Init /\ [][Next]_vars /\ Fairness`, where `Fairness` is weak fairness per class (see [Fairness](/language/verification-and-enterprise#fairness)). The `.cfg` always checks `Inv_MailboxLimitExceeded`, which is the TLC counterpart of the BFS checker's `MailboxLimitExceeded`. As in the kernel, a failed `require` consumes the message and changes nothing else (only `stash_until` leaves it pending), and an agent escalation marks the first payload field of the agent's inbound message, the key `<var>.escalated` checks.
+
+Turns follow `OrgStepKernel`: pre-commit tool spend is charged whenever a turn ends, while `external_irreversible` calls are staged in the outbox and charged only when the turn commits. A reentrant turn that suspends keeps its outbox, its plain field writes and its set additions in the `suspended` record; on resume they are rebased onto the latest committed state exactly as `RebaseState` does, the outbox is applied only if the resumed turn commits, and a resumed turn may suspend again while fewer than two turns are suspended.
+
+TLA+ numbers are TLC's 32-bit integers, so values are typed statically: `Int` values are kept as is, `Float`, tunable, judge and utility values are milli-units (×1000), and correlation cost is in cents. Mixed `Int`/`Float` comparisons and arithmetic are rescaled to the finer unit, an `Int` stored in a `Float` field is scaled, and `is_empty`/`len`/`size` use string or set operations by the argument's type. Exactness is enforced rather than assumed: a constant that is not a whole number of milli-units (cents for costs) or falls outside TLC's integers makes the emitter refuse the spec, a derived representative (kept at full double precision by the checker) may only be rounded where no spec constant lies between it and its rounded value, and a `utility` term that is not a whole number of milli-units, or TLC arithmetic that overflows, stops TLC. Floating-point rounding of `Float` arithmetic in the runtime is not modeled (`0.1 + 0.2` is exactly `0.3` here). In all these cases `aorg verify` prints `TLC BACKEND ERROR` instead of a verdict: TLC parse, semantic and evaluation errors are never reported as property violations or shown as counterexamples (`TlcRunResult.BackendError`). Use the BFS checker for such specs.
+
+`TlcRunner` runs TLC with `-lncheck final`, so like the BFS checker it reports a reachable safety violation before any temporal one. Both report shortest safety counterexamples (TLC only with `workers: 1`; the BFS checker checks invariants when it first reaches a state). TLC's error trace is mapped back to `.aorg` steps (see [TLC counterexamples](#tlc-counterexamples)). `--emit-tla <dir>` writes the `.tla` and `.cfg` files.
 
 ```bash
 # 1. Install the pinned JDK (one-time) and download tla2tools.jar
@@ -95,3 +459,50 @@ mise exec -- java -cp ~/.aorg/tools/tla2tools.jar tlc2.TLC -workers auto -cleanu
 - `specs/tla/ServerEndpointSecurity.tla` models an active Dolev-Yao network attacker against `aorg-server`'s `--admin-port` isolation, timestamped ingress HMAC replay window, `/internal/deliver` cluster secret, and role-bound JWT/HMAC approvals (`AdminNeverReachableOnPublicPort`, `NoUnauthenticatedMutation`, `NoExpiredReplayAccepted`, `NoDoubleApplyUnderReplay`, `NoUnauthorizedApproval`).
 - `specs/tla/ApprovalBrokerProtocol.tla` proves single-winner mutual exclusion (`SingleWinningOutcome`), stale-hash rejection (`NoStaleHashResolution`), and zero `_pending` map leaks (`NoPendingMapLeak`, `EventualResolutionAndCleanup`) under racing approvers, SLA timeout, and HTTP caller disconnects.
 - `specs/tla/MultiOrgControlPlane.tla` proves strict cross-tenant isolation (`StrictTenantIsolation`), pre-turn and pre-claim version fencing (`NoStaleBundleCommitAfterFence`), pause/delete enforcement for synchronous turns and queued inbox entries (`NoTurnExecutedWhilePausedOrDeleted`), that a paused backlog is never lost (`NoAcceptedLost`) and drains in order on resume (`LaneFifo`, `ResumedBacklogDrains`), that a deleted deployment incarnation's inbox is eventually purged even when purges fail and are retried (`DeletedScopePurged`), that a redeploy after delete never dispatches the old incarnation's entries (`NoStaleIncarnationDispatch`) while a late purge never touches the new one (`NoAcceptedLost`), and eventual cluster convergence (`EventualMultiOrgConvergence`) across Postgres `LISTEN/NOTIFY` drops + background registry polling (71,284 distinct states). `scripts/verify_persistence_tla.py` also requires a counterexample for each fence removed (`no_status_fence`, `no_gen_fence`), for skipping the purge on delete, for dropping the backlog on pause, and for scoping the inbox by the bare org id instead of the incarnation (`org_scope`).
+
+### Apalache (`--backend apalache`)
+
+The Apalache backend is not usable yet. Apalache's type checker (Snowcat) cannot type the bag mailbox, because payload record fields differ per message type. `aorg verify --backend apalache` and `aorg build --backend apalache` therefore fail with a message that names the untyped variables and points to `--backend tlc`, without invoking `apalache-mc`. `aorg verify --emit-tla <dir> --backend apalache` still writes the partially typed module (Snowcat `@type:` annotations where the type is fixed) with a `NOTE` comment listing the untyped variables.
+
+---
+
+## Cross-language golden conformance
+
+To keep the .NET and Python runtimes bit-for-bit identical without maintaining two compilers:
+
+```bash
+# Export golden OrgStepKernel vectors from .NET
+aorg conformance examples/SimpleSupportDesk/desk.aorg -o src/langgraph/tests/fixtures/desk.conformance.json
+
+# Replay and assert identical state fields, outcomes, and idempotency keys in Python
+cd src/langgraph && .venv/bin/pytest -v
+```
+
+---
+
+## Testing the verifiers
+
+### Engine differential fuzzing
+
+`tests/AutoOrg.Tests/Fuzz` generates small random specs (seeded and deterministic) and checks that the BFS checker with and without reductions, TLC, and the runtime replay agree on each: same verdict, same violated property, and the same counterexample length. When two properties are violated, each engine must also fail the other's property checked alone. A safety counterexample that doesn't reproduce on the runtime has to be explained by a documented replay difference (see [Replaying counterexamples on the runtime](#replaying-counterexamples-on-the-runtime): the runtime's delivery order, or an ACL deny that stops a cascade). `EngineDifferentialFuzzTests` runs a fixed set of seeds; set `AORG_FUZZ_SEEDS=<count>` (optionally `AORG_FUZZ_START` and `AORG_FUZZ_REPORT=<absolute path>`) to run more:
+
+```bash
+AORG_FUZZ_SEEDS=1000 dotnet test tests/AutoOrg.Tests --filter FullyQualifiedName~EngineDifferentialFuzzTests.EnvironmentSeeds
+```
+
+TLC explores the same derived value domains as the BFS checker, so agreement between them can't reveal a domain that skips a reachable violation. Many generated specs therefore carry a *domain probe*: a condition built from constructs whose domains are easy to get wrong (two values compared with an offset, `size`/`len`/`count`, `abs`, a judge output compared with a state field, a tight extern `ensures`, Bool/enum/Hash bounds). When BFS passes a spec, `RandomRuntimeWalker` runs random concrete executions on `OrgStepKernel` with values drawn independently of the derived domains (the spec's literals and their neighbours, small and large numbers, strings of many lengths) while staying inside the verified scope; none of them may break an invariant. Walks resolve decisions with each `tunable` fixed at one of its envelope points, charge pre-commit and irreversible tool spend (so `correlation_cost` invariants are checked too), follow guard-blocked turns, and park reentrant turns at a pre-commit effect to resume them later rebased onto the latest state. Under `AutoDomains: {false}` they draw explicitly bounded payload fields from their bounds only. Generated specs may also carry a TLA+ *parity block* (`SpecFuzzer.ParityBlock`): an actor keyed by a `Str` field mixing `Int`/`Float` arithmetic, table decisions with tunables, `utility` scores, string operations, large `Float` values, irreversible spend before a guard, and reentrant set updates. A *type probe* (`SpecFuzzer.TypeProbe`) adds value-representation cases: `Float` regions narrower than a micro-unit, string literals equal to the domains' placeholder names, an `Int` emitted into a `Float` field, and an `Int` bound beyond int32. BFS and TLC must agree on every construct; the only TLC result accepted without a verdict is its refusal (an exactness or 32-bit range error) of a type probe whose values TLA+ can't represent. Walks also send `Int` payloads beyond int32 now and then, which the runtime boundary must reject.
+
+### Prover soundness fuzzing
+
+`tests/AutoOrg.Tests/InductionDifferentialFuzzTests.cs` checks `aorg prove` against the real runtime kernel:
+
+1. It generates random specs inside the fuzz-validated fragment (`InductionFuzzFragment`): a keyed, optionally reentrant actor with guards, `Int` arithmetic at the int32 edges, `Float`/`Double` arithmetic up to overflow to ±∞, `Double`/`Decimal`/`Int64` message fields, strings and bools used as numbers, defaults that don't match their declared type, the actor sometimes listed under its domain's `agents:`, first/unique/utility decisions with tunables, judges, externs with `ensures`, pre-commit and irreversible tool calls, `stash_until`, approvals and guarded emits.
+2. It runs `aorg prove` on each spec.
+3. Every invariant, suggested lemma and guarantee reported as proven is checked against many random executions of `OrgStepKernel`. These use demonic payloads (decoded by declared type through the runtime boundary, which rejects `Int` values beyond int32, as the runtimes do), judge, extern and tool results, random tunable overrides, stash replays, duplicate envelopes, and reentrant interleavings rebased exactly as the engine does. The kernel runs without its own invariant rollback, so proofs cannot lean on it.
+4. A break is a false proof. It is shrunk to a minimal spec and printed with the runtime trace.
+
+The test runs whenever a solver is available. The budget is set with `AORG_FUZZ_SPECS` (default 24), `AORG_FUZZ_SEED`, `AORG_FUZZ_RUNS` (executions per spec, default 150), `AORG_FUZZ_STEPS`, `AORG_FUZZ_PARALLEL` and `AORG_FUZZ_REPORT`:
+
+```bash
+AORG_FUZZ_SPECS=2000 AORG_FUZZ_SEED=11 dotnet test tests/AutoOrg.Tests --filter InductionDifferentialFuzz
+```

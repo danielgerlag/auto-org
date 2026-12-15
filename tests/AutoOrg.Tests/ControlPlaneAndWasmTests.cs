@@ -39,6 +39,8 @@ public sealed class ControlPlaneAndWasmTests
             }
             on o: PlaceOrder from Gateway {
               require !settled
+              // No discount can satisfy `ensures` for a negative amount.
+              require o.amount_usd >= 0
               let disc = extern calc_discount(o.amount_usd)
               net_usd = o.amount_usd - disc
               settled = true
@@ -197,6 +199,7 @@ public sealed class ControlPlaneAndWasmTests
                   actor AccountActor keyed_by(acct_id: Id) {
                     state { balance_usd: Int = 0 }
                     on c: Credit from Gateway {
+                      require c.amount_usd >= 0
                       balance_usd = balance_usd + c.amount_usd
                       emit Credited(c.acct_id, balance_usd) -> External
                     }

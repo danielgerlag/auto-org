@@ -42,7 +42,7 @@ org EnterpriseOrderFlow version "2.0.0" {
     }
 
     on req: OrderSubmitted from Customer {
-      require !approved
+      require !approved && req.amount >= 0
       let gate = decide OrderGate(req.amount, req.risk)
       if gate == "AutoApprove" {
         approved = true
@@ -69,7 +69,7 @@ org EnterpriseOrderFlow version "2.0.0" {
     }
 
     on ord: OrderApproved from IntakeActor {
-      require !dispatched
+      require !dispatched && ord.amount >= 0
       dispatched = true
       shipped_amount = ord.amount
       append OrderLedger(ord.order_id)

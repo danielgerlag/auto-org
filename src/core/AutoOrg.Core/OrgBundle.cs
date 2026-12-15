@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 
 namespace AutoOrg.Core;
 
@@ -12,13 +13,42 @@ public enum ProofPolicy
     StrictFormal
 }
 
+/// <summary>
+/// Proof attestation carried by an <see cref="OrgBundle"/>. The positional fields are an unsigned summary that only
+/// <see cref="ProofPolicy.DevBfs"/> trusts. <see cref="ProofPolicy.StrictFormal"/> ignores them and trusts only a
+/// <see cref="Envelope"/> signed by a trusted key, or a certificate re-derived by a local verifier on load.
+/// </summary>
 public sealed record ProofAttestation(
-    string Tier, // "dev_bfs" | "strict_formal"
+    string Tier, // "dev_bfs" | "strict_formal" (unsigned claim)
     bool Passed,
     int ExploredStates,
     int TransitionsExplored,
     IReadOnlyList<string> PropertiesProved,
-    string VerifierVersion);
+    string VerifierVersion)
+{
+    /// <summary>Readable, unsigned copy of the certificate. Informational; never trusted under StrictFormal.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public ProofCertificate? Certificate { get; init; }
+
+    /// <summary>DSSE envelope whose signed in-toto payload carries the certificate.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public DsseEnvelope? Envelope { get; init; }
+
+    public static ProofAttestation FromCertificate(ProofCertificate certificate, DsseEnvelope? envelope = null)
+        => new(
+            certificate.Tier,
+            certificate.Passed,
+            certificate.Coverage.ExploredStates,
+            certificate.Coverage.TransitionsExplored,
+            certificate.Properties
+                .Where(p => p.Kind is "invariant" or "temporal" && p.Result == ProofPropertyResults.Proved)
+                .Select(p => p.Name).Distinct(StringComparer.Ordinal).ToList(),
+            $"{certificate.Verifier.Tool}/{certificate.Verifier.Version}+{certificate.Engine}")
+        {
+            Certificate = certificate,
+            Envelope = envelope
+        };
+}
 
 public sealed class OrgBundleIntegrityException(string message) : Exception(message);
 
@@ -29,21 +59,63 @@ public sealed record OrgBundle(
     string LawSha256,
     ProofAttestation? Attestation)
 {
+    private static readonly JsonSerializerOptions ManifestJsonOptions = new()
+    {
+        WriteIndented = true,
+        NewLine = "\n", // identical manifests from Windows and Linux builds
+        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+        Converters = { new FloatPreservingDoubleConverter() }
+    };
+
+    /// <summary>
+    /// Writes every double with a fractional part or exponent (<c>2.0</c>, never <c>2</c>), so a `Float` literal reads back
+    /// as a double in both runtimes (.NET <see cref="NormalizeSpec"/> and Python <c>json.loads</c> tell numbers apart by
+    /// spelling). Without it `total: Float = 0.0` would start life as int 0 in a bundle-loaded runtime.
+    /// </summary>
+    private sealed class FloatPreservingDoubleConverter : JsonConverter<double>
+    {
+        public override double Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options) => reader.GetDouble();
+
+        public override void Write(Utf8JsonWriter writer, double value, JsonSerializerOptions options)
+        {
+            if (!double.IsFinite(value)) throw new JsonException("Non-finite numbers cannot be written to an OrgBundle manifest.");
+            var text = value.ToString("R", CultureInfo.InvariantCulture);
+            if (text.IndexOfAny(['.', 'E', 'e']) < 0) text += ".0";
+            writer.WriteRawValue(text, skipInputValidation: true);
+        }
+    }
+
+    // Digests of the exact `ir` JSON a manifest carried, keyed by the OrgSpec instance parsed from it.
+    private sealed record ManifestDigests(string Ir, string Abstraction);
+    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<OrgSpec, ManifestDigests> ManifestIrDigests = new();
+
     public static OrgBundle Build(OrgSpec spec, string rawSource, ProofAttestation? attestation = null)
     {
         var (contractHash, lawHash) = ComputeHashes(spec);
         return new OrgBundle(spec, rawSource, contractHash, lawHash, attestation);
     }
 
-    public static (string ContractSha256, string LawSha256) ComputeHashes(OrgSpec spec)
+    /// <summary>
+    /// Contract and law hashes of <paramref name="spec"/>. Canonical lines always end in <c>\n</c>, whatever the OS, so
+    /// bundles built on Windows and Linux agree (and hot-swap) for the same spec.
+    /// </summary>
+    public static (string ContractSha256, string LawSha256) ComputeHashes(OrgSpec spec) => ComputeHashes(spec, "\n");
+
+    /// <summary>
+    /// Hashes as `aorg build` on Windows wrote them before canonical lines were pinned to <c>\n</c>; still accepted when
+    /// loading such a bundle (Python accepts the same legacy form for contract hashes).
+    /// </summary>
+    internal static (string ContractSha256, string LawSha256) ComputeLegacyCrlfHashes(OrgSpec spec) => ComputeHashes(spec, "\r\n");
+
+    private static (string ContractSha256, string LawSha256) ComputeHashes(OrgSpec spec, string newline)
     {
         var contractCanonical = new StringBuilder();
-        contractCanonical.Append("ORG:").AppendLine(spec.Name);
+        contractCanonical.Append("ORG:").Append(spec.Name).Append(newline);
         foreach (var e in spec.Enums.OrderBy(x => x.Name, StringComparer.Ordinal))
-            contractCanonical.Append("ENUM:").Append(e.Name).Append('=').AppendLine(string.Join(",", e.Values));
+            contractCanonical.Append("ENUM:").Append(e.Name).Append('=').Append(string.Join(",", e.Values)).Append(newline);
         foreach (var m in spec.Messages.OrderBy(x => x.Name, StringComparer.Ordinal))
             contractCanonical.Append("MSG:").Append(m.Name).Append('(')
-                .Append(string.Join(",", m.Fields.Select(f => $"{f.Name}:{f.TypeName}"))).AppendLine(")");
+                .Append(string.Join(",", m.Fields.Select(f => $"{f.Name}:{f.TypeName}"))).Append(")").Append(newline);
         foreach (var t in spec.Tools.OrderBy(x => x.Name, StringComparer.Ordinal))
         {
             contractCanonical.Append("TOOL:").Append(t.Name).Append(':').Append(t.Effect).Append('{');
@@ -51,35 +123,35 @@ public sealed record OrgBundle(
                 contractCanonical.Append(op.Name).Append('(')
                     .Append(string.Join(",", op.Params.Select(p => $"{p.Name}:{p.TypeName}")))
                     .Append(")->").Append(op.ReturnType).Append(';');
-            contractCanonical.AppendLine("}");
+            contractCanonical.Append("}").Append(newline);
         }
         foreach (var fn in spec.ExternFunctions.OrderBy(x => x.Name, StringComparer.Ordinal))
             contractCanonical.Append("EXTERN:").Append(fn.Name).Append('(')
                 .Append(string.Join(",", fn.Params.Select(p => $"{p.Name}:{p.TypeName}")))
-                .Append(")->").AppendLine(fn.ReturnType);
+                .Append(")->").Append(fn.ReturnType).Append(newline);
 
         var lawCanonical = new StringBuilder();
-        lawCanonical.Append("VERSION:").AppendLine(spec.Version);
+        lawCanonical.Append("VERSION:").Append(spec.Version).Append(newline);
         foreach (var m in spec.Memories.OrderBy(x => x.Name, StringComparer.Ordinal))
-            lawCanonical.Append("MEM:").Append(m.Name).Append(':').Append(m.Kind).Append(':').AppendLine(m.Classification);
+            lawCanonical.Append("MEM:").Append(m.Name).Append(':').Append(m.Kind).Append(':').Append(m.Classification).Append(newline);
         foreach (var g in spec.MemoryGroups.OrderBy(x => x.Name, StringComparer.Ordinal))
             lawCanonical.Append("MGRP:").Append(g.Name).Append('{')
                 .Append(string.Join(";", g.Grants.OrderBy(kv => kv.Key, StringComparer.Ordinal)
                     .Select(kv => $"{kv.Key}:{string.Join("|", kv.Value.OrderBy(p => p, StringComparer.Ordinal))}")))
-                .AppendLine("}");
+                .Append("}").Append(newline);
         foreach (var j in spec.Judges.OrderBy(x => x.Name, StringComparer.Ordinal))
             lawCanonical.Append("JUDGE:").Append(j.Name).Append(':').Append(j.DecisionTier).Append(':')
-                .AppendLine(string.Join(",", j.Questions.Select(LawCanonical.Question)));
+                .Append(string.Join(",", j.Questions.Select(LawCanonical.Question))).Append(newline);
         foreach (var d in spec.Decisions.OrderBy(x => x.Name, StringComparer.Ordinal))
             lawCanonical.Append("DEC:").Append(d.Name).Append(':').Append(d.HitPolicy).Append(':')
-                .AppendLine(string.Join(";", d.Rows.Select(r => $"{LawCanonical.Expr(r.Condition)}=>{LawCanonical.Expr(r.Result)}")));
+                .Append(string.Join(";", d.Rows.Select(r => $"{LawCanonical.Expr(r.Condition)}=>{LawCanonical.Expr(r.Result)}"))).Append(newline);
         foreach (var r in spec.Roles.OrderBy(x => x.Name, StringComparer.Ordinal))
-            lawCanonical.Append("ROLE:").Append(r.Name).Append(':').Append(r.TimeoutAction).Append(':').AppendLine(r.EscalateTarget ?? "");
+            lawCanonical.Append("ROLE:").Append(r.Name).Append(':').Append(r.TimeoutAction).Append(':').Append(r.EscalateTarget ?? "").Append(newline);
         foreach (var a in spec.Actors.OrderBy(x => x.Name, StringComparer.Ordinal))
             lawCanonical.Append("ACTOR:").Append(a.Name).Append(':').Append(a.KeyBy is null ? "" : LawCanonical.Field(a.KeyBy))
                 .Append(a.IsStateless ? ":stateless" : "").Append(a.IsReentrant ? ":reentrant" : "")
                 .Append(':').Append(string.Join(",", a.StateFields.Select(LawCanonical.StateField)))
-                .Append(':').AppendLine(string.Join(";", a.Handlers.Select(h => $"{(h.IsReentrant ? "reentrant:" : "")}{h.HandlerKind}:{h.MsgType}<-{string.Join("|", h.AllowedSources)}:{LawCanonical.Stmts(h.Body)}")));
+                .Append(':').Append(string.Join(";", a.Handlers.Select(h => $"{(h.IsReentrant ? "reentrant:" : "")}{h.HandlerKind}:{h.MsgType}<-{string.Join("|", h.AllowedSources)}:{LawCanonical.Stmts(h.Body)}"))).Append(newline);
         foreach (var ag in spec.Agents.OrderBy(x => x.Name, StringComparer.Ordinal))
         {
             lawCanonical.Append("AGENT:").Append(ag.Name).Append(':').Append(ag.ModelTier).Append(':').Append(ag.MaxTurns.ToString(CultureInfo.InvariantCulture));
@@ -89,18 +161,18 @@ public sealed record OrgBundle(
             if (ag.SkillNames.Count > 0)
                 lawCanonical.Append(":skills=").Append(string.Join(",", ag.SkillNames.OrderBy(s => s, StringComparer.Ordinal)));
             lawCanonical.Append(':').Append(string.Join(",", ag.Emits.Select(e => $"{e.MsgType}->{string.Join("|", e.Targets)}")))
-                .Append(':').AppendLine(ag.Directive);
+                .Append(':').Append(ag.Directive).Append(newline);
         }
         foreach (var sk in spec.SkillDecls.OrderBy(x => x.Name, StringComparer.Ordinal))
-            lawCanonical.Append("SKILL:").Append(sk.Name).Append(':').AppendLine(sk.ContentSha256 ?? sk.SourcePath);
+            lawCanonical.Append("SKILL:").Append(sk.Name).Append(':').Append(sk.ContentSha256 ?? sk.SourcePath).Append(newline);
         foreach (var p in spec.Policies.OrderBy(x => x.Name, StringComparer.Ordinal))
-            lawCanonical.Append("POL:").Append(p.Name).Append(':').AppendLine(string.Join(",", p.Rules.Select(LawCanonical.PolicyRule)));
+            lawCanonical.Append("POL:").Append(p.Name).Append(':').Append(string.Join(",", p.Rules.Select(LawCanonical.PolicyRule))).Append(newline);
         foreach (var fn in spec.ExternFunctions.OrderBy(x => x.Name, StringComparer.Ordinal))
-            lawCanonical.Append("ENSURES:").Append(fn.Name).Append(':').AppendLine(fn.Ensures is null ? "" : LawCanonical.Expr(fn.Ensures));
+            lawCanonical.Append("ENSURES:").Append(fn.Name).Append(':').Append(fn.Ensures is null ? "" : LawCanonical.Expr(fn.Ensures)).Append(newline);
         foreach (var v in spec.Verifications.OrderBy(x => x.Name, StringComparer.Ordinal))
             lawCanonical.Append("VER:").Append(v.Name).Append(':')
                 .Append(string.Join(";", v.Invariants.Select(i => $"{i.Name}:{LawCanonical.Expr(i.Predicate)}")))
-                .Append('|').AppendLine(string.Join(";", v.Temporals.Select(t => $"{t.Name}:{LawCanonical.Expr(t.Predicate)}")));
+                .Append('|').Append(string.Join(";", v.Temporals.Select(t => $"{t.Name}:{LawCanonical.Expr(t.Predicate)}"))).Append(newline);
         foreach (var l in spec.LearnLoops.OrderBy(x => x.Name, StringComparer.Ordinal))
             lawCanonical.Append("LEARN:").Append(l.Name).Append(':')
                 .Append(string.Join(",", l.Targets)).Append(':')
@@ -108,31 +180,64 @@ public sealed record OrgBundle(
                 .Append(l.FrozenEvaluatorPath).Append(':')
                 .Append(l.Metric).Append(':')
                 .Append(l.StepSize.ToString("R", CultureInfo.InvariantCulture)).Append(':')
-                .AppendLine(l.RequireApprovalRole ?? "");
+                .Append(l.RequireApprovalRole ?? "").Append(newline);
         foreach (var b in spec.Budgets.OrderBy(x => x.Name, StringComparer.Ordinal))
             lawCanonical.Append("BUDGET:").Append(b.Name).Append(':')
                 .Append(b.MaxUsdPerCorrelation?.ToString("R", CultureInfo.InvariantCulture) ?? "").Append(':')
                 .Append(b.MaxTokensPerCorrelation?.ToString(CultureInfo.InvariantCulture) ?? "").Append(':')
                 .Append(b.MaxLatencyMs?.ToString(CultureInfo.InvariantCulture) ?? "").Append(':')
                 .Append(b.OnExceededAction).Append(':')
-                .AppendLine(b.EscalateRole ?? "");
+                .Append(b.EscalateRole ?? "").Append(newline);
         foreach (var d in spec.Domains.OrderBy(x => x.Name, StringComparer.Ordinal))
             lawCanonical.Append("DOM:").Append(d.Name).Append(':')
                 .Append(string.Join(",", d.ExportsMsgs.OrderBy(x => x, StringComparer.Ordinal))).Append('|')
                 .Append(string.Join(",", d.ImportsMsgs.OrderBy(x => x, StringComparer.Ordinal))).Append('|')
                 .Append(string.Join(",", d.Assumes.OrderBy(x => x, StringComparer.Ordinal))).Append('|')
-                .AppendLine(string.Join(",", d.Guarantees.OrderBy(x => x, StringComparer.Ordinal)));
+                .Append(string.Join(",", d.Guarantees.OrderBy(x => x, StringComparer.Ordinal)))
+                .Append(d.ContractList.Count == 0 ? "" : "|" + string.Join(";", d.ContractList
+                    .OrderBy(c => c.Kind, StringComparer.Ordinal).ThenBy(c => c.Name, StringComparer.Ordinal)
+                    .Select(c => $"{c.Kind}:{c.Name}:{c.QuantifierVar}:{c.MsgType}:{LawCanonical.Expr(c.Predicate)}"))).Append(newline);
         foreach (var m in spec.Migrations.OrderBy(x => x.FromVersion, StringComparer.Ordinal))
             lawCanonical.Append("MIG:").Append(m.FromVersion).Append(':')
-                .AppendLine(string.Join(";", m.ActorRules.OrderBy(r => r.ActorName, StringComparer.Ordinal)
-                    .Select(r => $"{r.ActorName}({string.Join(",", r.Ops.Select(o => $"{o.Kind}:{o.SourceField}->{o.TargetField}={(o.InitExpr is null ? "" : LawCanonical.Expr(o.InitExpr))}"))})")));
+                .Append(string.Join(";", m.ActorRules.OrderBy(r => r.ActorName, StringComparer.Ordinal)
+                    .Select(r => $"{r.ActorName}({string.Join(",", r.Ops.Select(o => $"{o.Kind}:{o.SourceField}->{o.TargetField}={(o.InitExpr is null ? "" : LawCanonical.Expr(o.InitExpr))}"))})"))).Append(newline);
 
         return (Sha256Hex(contractCanonical.ToString()), Sha256Hex(lawCanonical.ToString()));
     }
 
-    public void VerifyIntegrity(ProofPolicy policy)
+    /// <summary>Canonical SHA-256 of the spec's serialized IR (what a manifest's <c>ir</c> field carries).</summary>
+    public static string ComputeIrSha256(OrgSpec spec) => CanonicalJson.Sha256(JsonSerializer.SerializeToElement(spec, ManifestJsonOptions));
+
+    /// <summary>Canonical SHA-256 of the spec's <c>verifications</c> (bounds, world emits, properties): the proof abstraction.</summary>
+    public static string ComputeAbstractionSha256(OrgSpec spec)
+        => CanonicalJson.Sha256(JsonSerializer.SerializeToElement(spec, ManifestJsonOptions).GetProperty("verifications"));
+
+    /// <summary>IR and abstraction digests for this bundle: the manifest bytes it was loaded from when available.</summary>
+    public (string IrSha256, string AbstractionSha256) GetProofDigests()
+    {
+        if (ManifestIrDigests.TryGetValue(Spec, out var d)) return (d.Ir, d.Abstraction);
+        var el = JsonSerializer.SerializeToElement(Spec, ManifestJsonOptions);
+        return (CanonicalJson.Sha256(el), CanonicalJson.Sha256(el.GetProperty("verifications")));
+    }
+
+    public void VerifyIntegrity(ProofPolicy policy) => VerifyIntegrity(policy, null);
+
+    /// <summary>
+    /// Verifies hashes, static checks, and the proof policy. Under <see cref="ProofPolicy.StrictFormal"/> the bundle is
+    /// accepted only if (a) its attestation envelope is signed by a key in <paramref name="trust"/> and the signed
+    /// certificate binds this exact contract, law, IR, and abstraction with zero strict-formal blockers, or (b) the
+    /// trust options' re-verifier re-derives such a certificate from the spec. When <paramref name="trust"/> is null,
+    /// <see cref="ProofTrustOptions.FromEnvironment"/> is used.
+    /// </summary>
+    public void VerifyIntegrity(ProofPolicy policy, ProofTrustOptions? trust)
     {
         var (expectedContract, expectedLaw) = ComputeHashes(Spec);
+        if (!string.Equals(ContractSha256, expectedContract, StringComparison.Ordinal) || !string.Equals(LawSha256, expectedLaw, StringComparison.Ordinal))
+        {
+            var (legacyContract, legacyLaw) = ComputeLegacyCrlfHashes(Spec);
+            if (string.Equals(ContractSha256, legacyContract, StringComparison.Ordinal) && string.Equals(LawSha256, legacyLaw, StringComparison.Ordinal))
+                (expectedContract, expectedLaw) = (legacyContract, legacyLaw);
+        }
         if (!string.Equals(ContractSha256, expectedContract, StringComparison.Ordinal))
             throw new OrgBundleIntegrityException(
                 $"OrgBundle contract_sha256 mismatch for '{Spec.Name}': expected {expectedContract}, got {ContractSha256}.");
@@ -147,28 +252,123 @@ public sealed record OrgBundle(
 
         if (policy == ProofPolicy.UnsafeUnverified) return;
 
+        if (policy == ProofPolicy.StrictFormal)
+        {
+            ProofTrustOptions effective;
+            try { effective = trust ?? ProofTrustOptions.FromEnvironment(); }
+            catch (Exception ex) when (ex is IOException or System.Security.Cryptography.CryptographicException or ArgumentException)
+            {
+                throw new OrgBundleIntegrityException($"OrgBundle '{Spec.Name}' rejected under ProofPolicy.StrictFormal: cannot load {ProofTrustOptions.TrustedKeysEnvVar}: {ex.Message}");
+            }
+            VerifyStrictFormal(effective);
+            return;
+        }
+
         if (Attestation is null || !Attestation.Passed)
             throw new OrgBundleIntegrityException(
                 $"OrgBundle '{Spec.Name}' rejected under ProofPolicy.{policy}: missing or failed proof attestation.");
 
-        if (policy == ProofPolicy.StrictFormal && !string.Equals(Attestation.Tier, "strict_formal", StringComparison.Ordinal))
+        if (Attestation.Certificate is { } cert
+            && (!string.Equals(cert.ContractSha256, ContractSha256, StringComparison.Ordinal)
+                || !string.Equals(cert.LawSha256, LawSha256, StringComparison.Ordinal)))
             throw new OrgBundleIntegrityException(
-                $"OrgBundle '{Spec.Name}' rejected under ProofPolicy.StrictFormal: attestation tier is '{Attestation.Tier}' (requires external TLC/Apalache + Z3 'strict_formal').");
+                $"OrgBundle '{Spec.Name}' rejected under ProofPolicy.{policy}: the attestation certificate was issued for a different contract/law.");
+    }
+
+    private void VerifyStrictFormal(ProofTrustOptions trust)
+    {
+        var reasons = new List<string>();
+
+        if (trust.TrustedKeys.Count > 0 || Attestation?.Envelope is not null)
+        {
+            var signed = ProofSigning.TryOpen(Attestation?.Envelope, trust.TrustedKeys, out var sigError);
+            if (signed is null)
+            {
+                reasons.Add($"signature: {sigError}");
+            }
+            else
+            {
+                var bindErrors = CertificateBindingErrors(signed);
+                if (bindErrors.Count == 0) return;
+                reasons.Add($"signed certificate: {string.Join("; ", bindErrors)}");
+            }
+        }
+
+        if (trust.Reverifier is { } reverify)
+        {
+            ProofCertificate? local = null;
+            try { local = reverify(Spec); }
+            catch (Exception ex) { reasons.Add($"re-verification failed: {ex.Message}"); }
+            if (local is not null)
+            {
+                var bindErrors = ReverifiedCertificateErrors(local);
+                if (bindErrors.Count == 0) return;
+                reasons.Add($"re-verification: {string.Join("; ", bindErrors)}");
+            }
+        }
+
+        if (reasons.Count == 0)
+            reasons.Add("no trusted proof keys are configured and on-load re-verification is disabled");
+
+        var remedy = trust.Reverifier is null
+            ? "sign with `aorg build --sign-key` and trust the public key, or enable on-load re-verification."
+            : "sign with `aorg build --sign-key` and trust the public key, or fix the blockers re-verification reported.";
+        throw new OrgBundleIntegrityException(
+            $"OrgBundle '{Spec.Name}' rejected under ProofPolicy.StrictFormal: {string.Join(" | ", reasons)}. " +
+            $"Unsigned tier claims are never trusted; {remedy}");
+    }
+
+    /// <summary>Checks that a certificate proves exactly this bundle and supports `strict_formal`.</summary>
+    public IReadOnlyList<string> CertificateBindingErrors(ProofCertificate cert)
+    {
+        var (ir, abstraction) = GetProofDigests();
+        return BindingErrors(cert, ContractSha256, LawSha256, ir, abstraction);
+    }
+
+    /// <summary>
+    /// Checks a certificate the trusted re-verifier derived from <see cref="Spec"/> on load. It proves the spec that
+    /// executes, so it binds to hashes recomputed from <see cref="Spec"/>, not to what the manifest claims: a legacy
+    /// CRLF contract/law hash or IR bytes written by an older serializer (<c>0</c> for a double, now <c>0.0</c>) are
+    /// already checked against <see cref="Spec"/> by <see cref="VerifyIntegrity(ProofPolicy, ProofTrustOptions?)"/>.
+    /// </summary>
+    private IReadOnlyList<string> ReverifiedCertificateErrors(ProofCertificate cert)
+    {
+        var (contract, law) = ComputeHashes(Spec);
+        return BindingErrors(cert, contract, law, ComputeIrSha256(Spec), ComputeAbstractionSha256(Spec));
+    }
+
+    private IReadOnlyList<string> BindingErrors(ProofCertificate cert, string contractSha256, string lawSha256, string ir, string abstraction)
+    {
+        var errors = new List<string>();
+        if (!string.Equals(cert.OrgName, Spec.Name, StringComparison.Ordinal)) errors.Add($"issued for org '{cert.OrgName}'");
+        if (!string.Equals(cert.ContractSha256, contractSha256, StringComparison.Ordinal)) errors.Add("contract_sha256 mismatch");
+        if (!string.Equals(cert.LawSha256, lawSha256, StringComparison.Ordinal)) errors.Add("law_sha256 mismatch");
+        if (!string.Equals(cert.IrSha256, ir, StringComparison.Ordinal)) errors.Add("ir_sha256 mismatch (IR was modified after proving)");
+        if (!string.Equals(cert.AbstractionSha256, abstraction, StringComparison.Ordinal)) errors.Add("abstraction_sha256 mismatch (verify bounds changed)");
+        if (!string.Equals(cert.Tier, ProofTiers.StrictFormal, StringComparison.Ordinal)) errors.Add($"tier is '{cert.Tier}'");
+        errors.AddRange(cert.StrictFormalBlockers());
+        return errors;
     }
 
     public bool CanHotSwapFrom(OrgBundle current, ProofPolicy policy, out string reason)
+        => CanHotSwapFrom(current, policy, null, out reason);
+
+    public bool CanHotSwapFrom(OrgBundle current, ProofPolicy policy, ProofTrustOptions? trust, out string reason)
     {
         try
         {
-            VerifyIntegrity(policy);
+            VerifyIntegrity(policy, trust);
         }
+
         catch (OrgBundleIntegrityException ex)
         {
             reason = ex.Message;
             return false;
         }
 
-        if (!string.Equals(ContractSha256, current.ContractSha256, StringComparison.Ordinal))
+        // Compare canonical (newline-independent) hashes: both bundles' claimed hashes were just checked against their IR,
+        // but a bundle built on Windows before hashes were pinned to `\n` claims the legacy CRLF form.
+        if (!string.Equals(ComputeHashes(Spec).ContractSha256, ComputeHashes(current.Spec).ContractSha256, StringComparison.Ordinal))
         {
             reason = $"Hot-swap rejected: contract_sha256 changed ({current.ContractSha256[..12]} -> {ContractSha256[..12]}). Redeploy Plane 3 adapters.";
             return false;
@@ -190,20 +390,66 @@ public sealed record OrgBundle(
             Ir: Spec,
             RawSource: RawSource);
 
-        return JsonSerializer.Serialize(dto, new JsonSerializerOptions { WriteIndented = true, PropertyNamingPolicy = JsonNamingPolicy.CamelCase });
+        return JsonSerializer.Serialize(dto, ManifestJsonOptions);
     }
 
-    public static OrgBundle FromManifestJson(string json, ProofPolicy policy)
+    public static OrgBundle FromManifestJson(string json, ProofPolicy policy) => FromManifestJson(json, policy, null);
+
+    public static OrgBundle FromManifestJson(string json, ProofPolicy policy, ProofTrustOptions? trust)
     {
-        var dto = JsonSerializer.Deserialize<OrgBundleDiskDto>(json, new JsonSerializerOptions { PropertyNameCaseInsensitive = true })
-                  ?? throw new OrgBundleIntegrityException("Invalid OrgBundle manifest JSON.");
-        var spec = dto.Ir is not null
-            ? NormalizeSpec(dto.Ir)
-            : AorgParser.Parse(dto.RawSource);
-        var bundle = new OrgBundle(spec, dto.RawSource, dto.ContractSha256, dto.LawSha256, dto.Attestation);
-        bundle.VerifyIntegrity(policy);
-        return bundle;
+        JsonDocument doc;
+        try { doc = JsonDocument.Parse(json); }
+        catch (JsonException ex) { throw new OrgBundleIntegrityException($"Invalid OrgBundle manifest JSON: {ex.Message}"); }
+        using (doc)
+        {
+            if (doc.RootElement.ValueKind != JsonValueKind.Object)
+                throw new OrgBundleIntegrityException("Invalid OrgBundle manifest JSON.");
+
+            // Property matching is case-insensitive, so an ambiguous manifest could prove one `ir` and run another.
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            JsonElement? irElement = null;
+            foreach (var p in doc.RootElement.EnumerateObject())
+            {
+                if (!seen.Add(p.Name))
+                    throw new OrgBundleIntegrityException($"OrgBundle manifest has duplicate property '{p.Name}'.");
+                if (string.Equals(p.Name, "ir", StringComparison.OrdinalIgnoreCase) && p.Value.ValueKind == JsonValueKind.Object)
+                    irElement = p.Value;
+            }
+
+            OrgBundleDiskDto dto;
+            OrgSpec? normalizedIr;
+            try
+            {
+                dto = doc.RootElement.Deserialize<OrgBundleDiskDto>(new JsonSerializerOptions { PropertyNameCaseInsensitive = true })
+                      ?? throw new OrgBundleIntegrityException("Invalid OrgBundle manifest JSON.");
+                normalizedIr = dto.Ir is null ? null : NormalizeSpec(dto.Ir);
+            }
+            catch (Exception ex) when (ex is JsonException or NotSupportedException or InvalidOperationException or FormatException)
+            {
+                throw new OrgBundleIntegrityException($"Invalid OrgBundle manifest: {ex.Message}");
+            }
+            var spec = normalizedIr ?? AorgParser.Parse(dto.RawSource);
+
+            if (dto.Ir is not null && irElement is { } ir)
+            {
+                try
+                {
+                    var abstraction = ir.TryGetProperty("verifications", out var v) ? CanonicalJson.Sha256(v) : CanonicalJson.Sha256(default);
+                    ManifestIrDigests.AddOrUpdate(spec, new ManifestDigests(CanonicalJson.Sha256(ir), abstraction));
+                }
+                catch (FormatException ex)
+                {
+                    throw new OrgBundleIntegrityException($"OrgBundle '{spec.Name}' IR is not canonicalizable: {ex.Message}");
+                }
+            }
+
+            var bundle = new OrgBundle(spec, dto.RawSource, dto.ContractSha256, dto.LawSha256, dto.Attestation);
+            bundle.VerifyIntegrity(policy, trust);
+            return bundle;
+        }
     }
+
+    private static bool IsFloatSpelling(string raw) => raw.IndexOfAny(['.', 'e', 'E']) >= 0;
 
     private static OrgSpec NormalizeSpec(OrgSpec s)
     {
@@ -213,7 +459,11 @@ public sealed record OrgBundle(
             JsonValueKind.True => true,
             JsonValueKind.False => false,
             JsonValueKind.Null or JsonValueKind.Undefined => null,
-            JsonValueKind.Number => je.TryGetInt32(out var i) ? i : je.GetDouble(),
+            // The spelling carries the literal's type, exactly as Python's json.loads reads it: `2` is an Int, `2.0` / `2e0`
+            // a Float (the manifest writer always spells doubles with a fraction or exponent). CanonicalJson and the law
+            // hash keep the two apart too, so flipping one into the other is caught by the proof certificate binding.
+            JsonValueKind.Number => IsFloatSpelling(je.GetRawText()) ? je.GetDouble()
+                : je.TryGetInt32(out var i) ? (object)i : je.GetDouble(),
             _ => je.ToString()
         } : v;
 
@@ -266,6 +516,10 @@ public sealed record OrgBundle(
                 Temporals = v.Temporals.Select(t => t with { Predicate = NormExpr(t.Predicate) }).ToList()
             }).ToList(),
             ExternFns = s.ExternFns?.Select(f => f with { Ensures = f.Ensures is null ? null : NormExpr(f.Ensures) }).ToList(),
+            DomainDecls = s.DomainDecls?.Select(d => d with
+            {
+                Contracts = d.Contracts?.Select(c => c with { Predicate = NormExpr(c.Predicate) }).ToList()
+            }).ToList(),
             MigrateDecls = s.MigrateDecls?.Select(m => m with
             {
                 ActorRules = m.ActorRules.Select(r => r with
@@ -360,15 +614,15 @@ public sealed record OrgBundle(
 
         private static string Str(string? s) => s is null ? "null" : JsonSerializer.Serialize(s);
 
-        // Integral and floating values render identically when numerically equal (e.g. 5 and 5.0), because a manifest
-        // JSON round-trip may turn one into the other.
+        // Ints and Floats are different literals (int32 vs double arithmetic), so a whole-number Float renders with a
+        // fraction (`5.0`) and never collides with the Int `5`. Manifests preserve the distinction (see NormalizeSpec).
         private static string Value(object? v) => v switch
         {
             null => "null",
             bool b => b ? "true" : "false",
             string s => Str(s),
-            double d => Num(d),
-            float f => Num(f),
+            double d => FloatLiteral(d),
+            float f => FloatLiteral(f),
             decimal m => m.ToString(CultureInfo.InvariantCulture),
             IConvertible c when IsInteger(c) => c.ToString(CultureInfo.InvariantCulture),
             _ => throw new NotSupportedException($"No canonical law encoding for literal type '{v.GetType().Name}'.")
@@ -378,5 +632,11 @@ public sealed record OrgBundle(
             or TypeCode.UInt16 or TypeCode.Int32 or TypeCode.UInt32 or TypeCode.Int64 or TypeCode.UInt64;
 
         private static string Num(double d) => d.ToString("R", CultureInfo.InvariantCulture);
+
+        private static string FloatLiteral(double d)
+        {
+            var text = Num(d);
+            return text.IndexOfAny(['.', 'E', 'e']) < 0 ? text + ".0" : text;
+        }
     }
 }

@@ -545,6 +545,7 @@ public sealed class FormalProofSoundnessTests
               actor A keyed_by(id: Id) {
                 state { DOMAIN: Int = 0 }
                 on key: Go from Ext {
+                  require key.DOMAIN <= 2
                   tmp = key.DOMAIN
                   tmp = tmp + 1
                   DOMAIN = tmp
@@ -675,5 +676,566 @@ public sealed class FormalProofSoundnessTests
         var r3 = CompositionalVerifier.Verify(s3, s3.Verifications[0]);
         Assert.False(r3.Passed);
         Assert.Contains(r3.Domains, d => d.DomainName == "__unassigned__" && !d.Passed);
+    }
+
+    // ---- Tier 0: fail closed (auto-derived domains, judge dataflow + status, agent model, coverage/vacuity) ----
+
+    private const string ExpenseGateTemplate = """
+        org ExpenseGate version "0.1.0" {
+          msg ReceiptParsed(claim_id: Id, amount_usd: Int)
+          msg ApprovalGranted(claim_id: Id, role: Str, payload_hash: Hash)
+          role FinanceLead { sla: 8h on_timeout -> default_reject }
+          agent A {
+            harness { model: tier("fast-llm"), max_turns: 4 }
+            memory_groups: []
+            tools: []
+            decisions: []
+            receives: [ReceiptParsed]
+            emits: [ReceiptParsed -> Gate]
+            escalates_to: FinanceLead
+            directive: "x"
+          }
+          actor Gate keyed_by(claim_id: Id) {
+            state { paid: Bool = false  paid_usd: Int = 0  pending_usd: Int = 0  approvals: Set<Role> = {} }
+            on p: ReceiptParsed from A {
+              require !paid && p.amount_usd > 0
+              if p.amount_usd <= 100 {
+                paid = true
+                paid_usd = p.amount_usd
+              } else {
+                pending_usd = p.amount_usd
+                request_approval {FinanceLead} on_hash claim_id
+              }
+            }
+            on sig: ApprovalGranted from FinanceLead {
+              require !paid && pending_usd > 0
+              approvals += sig.role
+              paid = true
+              paid_usd = pending_usd
+            }
+          }
+          verify V {
+            bounds { Id: {"C1"} __BOUNDS__ MaxMailboxes: {4} MaxAgentSteps: {2} }
+            world_emit Employee : ReceiptParsed -> A
+            invariant Over50NeedsLead: always forall e in Gate: (e.paid && e.paid_usd > 50) implies (FinanceLead in e.approvals)
+          }
+        }
+        """;
+
+    [Fact]
+    public void BoundsCannotHideBoundaryValues_DomainsAreDerivedFromComparedConstants()
+    {
+        // `amount_usd: {25, 500}` skips the (50, 100] region where the gate pays without approval ($75 bug).
+        AssertBfsAndTlc(ExpenseGateTemplate.Replace("__BOUNDS__", "amount_usd: {25, 500}"), expectedSafe: false, expectedViolation: "Over50NeedsLead");
+
+        var spec = AorgParser.Parse(ExpenseGateTemplate.Replace("__BOUNDS__", "amount_usd: {25, 500}"));
+        var rep = OrgModelChecker.Verify(spec, spec.Verifications[0]);
+        Assert.Contains("51", rep.DerivedDomains!["msg:ReceiptParsed.amount_usd"], StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void UnboundedNumericField_GetsDerivedDomain_InsteadOfCrashing()
+    {
+        AssertBfsAndTlc(ExpenseGateTemplate.Replace("__BOUNDS__", ""), expectedSafe: false, expectedViolation: "Over50NeedsLead");
+    }
+
+    [Fact]
+    public void AutoDomainsFalse_RestoresBoundsOnlyDomains_AndSaysSo()
+    {
+        var spec = AorgParser.Parse(ExpenseGateTemplate.Replace("__BOUNDS__", "amount_usd: {25, 500} AutoDomains: {false}"));
+        var rep = OrgModelChecker.Verify(spec, spec.Verifications[0]);
+        Assert.True(rep.Passed);
+        Assert.Contains(rep.Warnings!, w => w.Contains("AutoDomains disabled", StringComparison.Ordinal));
+    }
+
+    private const string JudgeTemplate = """
+        org JudgeFlow version "0.1.0" {
+          msg Doc(doc_id: Id, body: Str)
+          role Lead { sla: 8h on_timeout -> default_reject }
+          judge Screen(body: Str) {
+            model: decision_tier("fast-judge")
+            questions { risk: noul("is risky") }
+          }
+          decision Route(r: Float) -> Str by table(first) {
+            when r > 0.99 => "Block"
+            when true => "Allow"
+          }
+          actor Gate keyed_by(doc_id: Id) {
+            state { blocked: Bool = false  allowed: Bool = false  uncertain_allowed: Bool = false }
+            on d: Doc from World {
+              require !blocked && !allowed
+              let j = judge Screen(d.body)
+              __BODY__
+            }
+          }
+          verify V {
+            bounds { Id: {"D1"} MaxMailboxes: {2} }
+            world_emit World : Doc -> Gate
+            invariant NeverBlocked: always forall g in Gate: !g.blocked
+            invariant NeverUncertainAllow: always forall g in Gate: !g.uncertain_allowed
+          }
+        }
+        """;
+
+    [Fact]
+    public void JudgeThreshold_ReachedThroughDecisionParam_IsPartitioned()
+    {
+        // The `r > 0.99` row only sees the judge output via `decide Route(j.risk)`, not a `.risk` member comparison.
+        var src = JudgeTemplate.Replace("__BODY__", """
+              let route = decide Route(j.risk)
+              if route == "Block" { blocked = true } else { allowed = true }
+            """);
+        AssertBfsAndTlc(src, expectedSafe: false, expectedViolation: "NeverBlocked");
+    }
+
+    [Fact]
+    public void JudgeUncertainStatus_IsExploredLikeRuntimeDrivers()
+    {
+        var src = JudgeTemplate.Replace("__BODY__", """
+              if j.status == "Uncertain" { uncertain_allowed = true } else { allowed = true }
+            """);
+        AssertBfsAndTlc(src, expectedSafe: false, expectedViolation: "NeverUncertainAllow");
+    }
+
+    private const string TriageTemplate = """
+        org TriageMultiEmit version "0.1.0" {
+          msg Alert(alert_id: Id)
+          msg Report(alert_id: Id, exploit: Bool)
+          role Commander { sla: 4h on_timeout -> default_reject }
+          agent Triage {
+            harness { model: tier("ops-llm"), max_turns: 6 }
+            memory_groups: []
+            tools: []
+            decisions: []
+            receives: [Alert]
+            emits: [Report -> Gate]
+            escalates_to: Commander
+            directive: "x"
+          }
+          actor Gate keyed_by(alert_id: Id) {
+            state { closed: Bool = false  needs_security: Bool = false }
+            on a: Alert from Monitoring { require !closed emit Alert(alert_id) -> Triage }
+            on r: Report from Triage {
+              require !closed
+              if r.exploit { needs_security = true } else { closed = true }
+            }
+          }
+          verify V {
+            bounds { Id: {"I1"} MaxMailboxes: {5} MaxAgentSteps: {3} __BOUNDS__ }
+            world_emit Monitoring : Alert -> Gate
+            invariant NeverClosedWhileSecurityPending: always forall g in Gate: g.closed implies !g.needs_security
+          }
+        }
+        """;
+
+    [Fact]
+    public void AgentActivation_MayEmitSeveralMessages_LikeTheRuntime()
+    {
+        // An exploit report followed by a benign report from the SAME activation closes the incident unchecked.
+        AssertBfsAndTlc(TriageTemplate.Replace("__BOUNDS__", ""), expectedSafe: false, expectedViolation: "NeverClosedWhileSecurityPending");
+        // The single-emit scope bound is explicit and reported, never silent.
+        var spec = AorgParser.Parse(TriageTemplate.Replace("__BOUNDS__", "MaxAgentEmitsPerActivation: {1}"));
+        Assert.True(OrgModelChecker.Verify(spec, spec.Verifications[0]).Passed);
+    }
+
+    private const string KeyPinTemplate = """
+        org KeyPinning version "0.1.0" {
+          msg Req(id: Id)
+          msg Done(id: Id)
+          role Lead { sla: 8h on_timeout -> default_reject }
+          agent Worker {
+            harness { model: tier("fast-llm"), max_turns: 3 }
+            memory_groups: []
+            tools: []
+            decisions: []
+            receives: [Req]
+            emits: [Done -> Gate]
+            escalates_to: Lead
+            directive: "x"
+          }
+          actor Gate keyed_by(id: Id) {
+            state { requested: Bool = false  done: Bool = false }
+            on r: Req from World { require !requested requested = true emit Req(id) -> Worker }
+            on d: Done from Worker { done = true }
+          }
+          verify V {
+            bounds { Id: {"K1", "K2"} MaxMailboxes: {4} MaxAgentSteps: {1} __BOUNDS__ }
+            world_emit World : Req -> Gate
+            invariant OnlyRequestedWorkIsDone: always forall g in Gate: g.done implies g.requested
+          }
+        }
+        """;
+
+    [Fact]
+    public void AgentCorrelationKeys_ArePinnedByDefault_AndFreeWhenRuntimePinningIsOff()
+    {
+        AssertBfsAndTlc(KeyPinTemplate.Replace("__BOUNDS__", ""), expectedSafe: true);
+        AssertBfsAndTlc(KeyPinTemplate.Replace("__BOUNDS__", "AgentKeyPinning: {false}"), expectedSafe: false, expectedViolation: "OnlyRequestedWorkIsDone");
+    }
+
+    [Fact]
+    public void AgentPricedToolCalls_CountAgainstCorrelationCost()
+    {
+        const string src = """
+            org AgentToolSpend version "0.1.0" {
+              msg Task(id: Id)
+              msg Result(id: Id)
+              tool Search { effect: read_only op query(q: Str) -> Str cost_usd: 0.30 }
+              role Lead { sla: 8h on_timeout -> default_reject }
+              agent Researcher {
+                harness { model: tier("fast-llm"), max_turns: 3 }
+                memory_groups: []
+                tools: [Search]
+                decisions: []
+                receives: [Task]
+                emits: [Result -> External]
+                escalates_to: Lead
+                directive: "x"
+              }
+              verify V {
+                bounds { Id: {"K1"} MaxMailboxes: {2} MaxAgentSteps: {1} AgentStepCostUsd: {0.10} }
+                world_emit Client : Task -> Researcher
+                invariant CheapCorrelation: always correlation_cost <= 0.5
+              }
+            }
+            """;
+        // One activation may call Search twice (max_turns - 1) before emitting: 0.10 + 2 * 0.30 > 0.5.
+        AssertBfsAndTlc(src, expectedSafe: false, expectedViolation: "CheapCorrelation");
+    }
+
+    [Fact]
+    public void CoverageReport_FlagsVacuousInvariants_UnexercisedHandlers_AndUntakenBranches()
+    {
+        const string src = """
+            org Vacuous version "0.1.0" {
+              msg Pay(id: Id, usd: Int)
+              msg Refund(id: Id)
+              actor Gate keyed_by(id: Id) {
+                state { paid: Bool = false  paid_usd: Int = 0  refunded: Bool = false }
+                on p: Pay from Ext {
+                  require !paid && p.usd > 0 && p.usd <= 50
+                  if p.usd > 100 { refunded = true }
+                  paid = true
+                  paid_usd = p.usd
+                }
+                on r: Refund from Bank { refunded = true }
+              }
+              verify V {
+                bounds { Id: {"K1"} MaxMailboxes: {2} }
+                world_emit Ext : Pay -> Gate
+                invariant BigPaymentsAudited: always forall g in Gate: (g.paid && g.paid_usd > 100) implies g.refunded
+              }
+            }
+            """;
+        var spec = AorgParser.Parse(src);
+        var rep = OrgModelChecker.Verify(spec, spec.Verifications[0]);
+        Assert.True(rep.Passed);
+        var cov = rep.Coverage!;
+        Assert.Contains(cov.VacuousInvariants, v => v.StartsWith("BigPaymentsAudited", StringComparison.Ordinal));
+        Assert.Contains(cov.Findings, f => f.Contains("handler never exercised: Gate.on Refund", StringComparison.Ordinal));
+        Assert.Contains(cov.Findings, f => f.Contains("`if p.usd > 100` was never true", StringComparison.Ordinal));
+        Assert.Equal(1, cov.HandlersCompleted);
+
+        var strict = OrgModelChecker.Verify(spec, spec.Verifications[0], failOnVacuity: true);
+        Assert.False(strict.Passed);
+        Assert.Equal("Vacuity", strict.FailureKind);
+        Assert.StartsWith("BigPaymentsAudited", strict.ViolatedProperty, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void CoverageReport_FlagsDecisionRowsNeverSelected()
+    {
+        const string src = """
+            org DeadRow version "0.1.0" {
+              msg Req(id: Id, usd: Int)
+              decision Tier(usd: Int) -> Str by table(first) {
+                when usd <= 1000 => "Auto"
+                when usd > 5000 => "Board"
+                when true => "Manager"
+              }
+              actor Gate keyed_by(id: Id) {
+                state { tier: Str = "" }
+                on r: Req from Ext {
+                  require r.usd >= 0 && r.usd <= 2000
+                  let t = decide Tier(r.usd)
+                  tier = t
+                }
+              }
+              verify V {
+                bounds { Id: {"K1"} MaxMailboxes: {2} }
+                world_emit Ext : Req -> Gate
+                invariant Known: always forall g in Gate: g.tier != "Unknown"
+              }
+            }
+            """;
+        var spec = AorgParser.Parse(src);
+        var rep = OrgModelChecker.Verify(spec, spec.Verifications[0]);
+        Assert.True(rep.Passed);
+        Assert.Contains(rep.Coverage!.Findings, f => f.Contains("Tier row 2", StringComparison.Ordinal));
+        Assert.DoesNotContain(rep.Coverage.Findings, f => f.Contains("Tier row 1", StringComparison.Ordinal) || f.Contains("Tier row 3", StringComparison.Ordinal));
+    }
+
+    [Theory]
+    // Two Str fields compared with each other must be able to be equal (shared "other" values).
+    [InlineData("""
+        msg Claim(id: Id, claimant: Str)
+        msg Release(id: Id, releaser: Str)
+        actor A keyed_by(id: Id) {
+          state { owner: Str = ""  hit: Bool = false }
+          on c: Claim from Ext { require c.claimant != "" owner = c.claimant }
+          on r: Release from Ext { require owner != "" require owner == r.releaser hit = true }
+        }
+        """, "Claim", "Release")]
+    // Literals added to a set must be tried as `in` elements.
+    [InlineData("""
+        msg Invite(id: Id)
+        msg Post(id: Id, author: Str)
+        actor A keyed_by(id: Id) {
+          state { members: Set<Str> = {}  hit: Bool = false }
+          on i: Invite from Ext { members += "alice" }
+          on p: Post from Ext { require p.author in members hit = true }
+        }
+        """, "Invite", "Post")]
+    // Non-literal (negative) state defaults are boundaries too.
+    [InlineData("""
+        msg M(id: Id, x: Int)
+        msg N(id: Id)
+        actor A keyed_by(id: Id) {
+          state { floor: Int = -5  hit: Bool = false }
+          on m: M from Ext { require m.x <= floor hit = true }
+          on n: N from Ext { hit = hit }
+        }
+        """, "M", "N")]
+    // `k - field` thresholds map to the opposite region of the field.
+    [InlineData("""
+        msg M(id: Id, x: Int)
+        msg N(id: Id)
+        actor A keyed_by(id: Id) {
+          state { hit: Bool = false }
+          on m: M from Ext { require 10 - m.x < 3 hit = true }
+          on n: N from Ext { hit = hit }
+        }
+        """, "M", "N")]
+    public void DerivedDomains_ReachEveryRegionTheSpecDistinguishes(string body, string msg1, string msg2)
+    {
+        var src = $$"""
+            org Regions version "0.1.0" {
+              {{body}}
+              verify V {
+                bounds { Id: {"K1"} MaxMailboxes: {3} MaxAgentSteps: {1} }
+                world_emit Ext : {{msg1}} -> A
+                world_emit Ext : {{msg2}} -> A
+                invariant NeverHit: always forall a in A: !a.hit
+              }
+            }
+            """;
+        AssertBfsAndTlc(src, expectedSafe: false, expectedViolation: "NeverHit");
+    }
+
+    [Fact]
+    public void ContinuingAgentActivation_DoesNotCountAgainstMailboxLimit()
+    {
+        const string src = """
+            org BusyWorker version "0.1.0" {
+              msg Task(id: Id)
+              msg Done(id: Id)
+              role Lead { sla: 8h on_timeout -> default_reject }
+              agent Worker {
+                harness { model: tier("fast-llm"), max_turns: 3 }
+                memory_groups: []
+                tools: []
+                decisions: []
+                receives: [Task]
+                emits: [Done -> Sink]
+                escalates_to: Lead
+                directive: "x"
+              }
+              actor Sink keyed_by(id: Id) {
+                state { done: Int = 0 }
+                on d: Done from Worker { done = done + 1 }
+              }
+              verify V {
+                bounds { Id: {"K1", "K2"} MaxMailboxes: {3} MaxAgentSteps: {3} }
+                world_emit Client : Task -> Worker
+                invariant Bounded: always forall s in Sink: s.done <= 3
+              }
+            }
+            """;
+        AssertBfsAndTlc(src, expectedSafe: true);
+    }
+
+    private static VerificationReport VerifyBfs(string source)
+    {
+        var spec = AorgParser.Parse(source);
+        return OrgModelChecker.Verify(spec, spec.Verifications[0]);
+    }
+
+    /// <summary>One keyed actor fed by a world input; `__STATE__`, `__BODY__` and `__INV__` fill in the scenario.</summary>
+    private static string DomainProbe(string msgFields, string state, string body, string invariant, string extra = "", string bounds = "") => $$"""
+        org DomainProbe version "0.1.0" {
+          enum Tier { Basic, Gold }
+          msg In(pid: Id, {{msgFields}})
+          {{extra}}
+          actor P keyed_by(pid: Id) {
+            state { {{state}} }
+            on m: In from Src { {{body}} }
+          }
+          verify V {
+            bounds { Id: {"K1"} MaxMailboxes: {2} MaxAgentSteps: {0} MaxWorldInputsPerKey: {1} {{bounds}} }
+            world_emit Src : In -> P
+            invariant Prop: always forall p in P: {{invariant}}
+          }
+        }
+        """;
+
+    [Theory]
+    // `a > b + 5` only holds when the two fields are more than 5 apart.
+    [InlineData("a: Int, b: Int", "bad: Bool = false", "if m.a > m.b + 5 { bad = true }", "!p.bad")]
+    [InlineData("a: Int, b: Int", "bad: Bool = false", "if m.a - 5 >= m.b { bad = true }", "!p.bad")]
+    // Opposite signs constrain the sum: `a > 5 - b` means a + b > 5.
+    [InlineData("a: Int, b: Int", "bad: Bool = false", "if m.a > 5 - m.b { bad = true }", "!p.bad")]
+    // The same gap stated as an invariant over state copied from the message.
+    [InlineData("a: Int, b: Int", "a: Int = 0 b: Int = 0", "a = m.a b = m.b", "p.a <= p.b + 5")]
+    public void TwoVariableOffsetComparisons_TryValuesTheOffsetApart(string fields, string state, string body, string invariant)
+    {
+        var rep = VerifyBfs(DomainProbe(fields, state, body, invariant));
+        Assert.False(rep.Passed);
+        Assert.Equal("Prop", rep.ViolatedProperty);
+    }
+
+    [Theory]
+    [InlineData("bad: Bool = false", "if size(m.text) > 280 { bad = true }", "!p.bad")]
+    [InlineData("bad: Bool = false", "if len(m.text) == 3 { bad = true }", "!p.bad")]
+    [InlineData("text: Str = \"\"", "text = m.text", "count(p.text) <= 280")]
+    public void LengthComparisons_TryStringsOfEveryComparedLength(string state, string body, string invariant)
+    {
+        var rep = VerifyBfs(DomainProbe("text: Str", state, body, invariant));
+        Assert.False(rep.Passed);
+        Assert.Equal("Prop", rep.ViolatedProperty);
+    }
+
+    [Theory]
+    // The "any other string" placeholder for `s` is "s_val"; when the spec compares with that very literal, the
+    // domain used to hold only "s_val", so `!=` never held.
+    [InlineData("s: Str", "if m.s != \"s_val\" { bad = true }")]
+    // Fields compared with each other share "str_a"/"str_b"; literals with those names left no third value.
+    [InlineData("a: Str, b: Str", "if m.a != m.b && m.a != \"str_a\" && m.a != \"str_b\" { bad = true }")]
+    public void OtherStringRepresentatives_NeverEqualAComparedLiteral(string fields, string body)
+    {
+        var src = DomainProbe(fields, "bad: Bool = false", body, "!p.bad");
+        var rep = VerifyBfs(src);
+        Assert.False(rep.Passed);
+        Assert.Equal("Prop", rep.ViolatedProperty);
+        AssertBfsAndTlc(src, expectedSafe: false);
+    }
+
+    [Theory]
+    [InlineData("bad: Bool = false", "if abs(m.d) > 5 { if m.d < 0 { bad = true } }", "!p.bad")]
+    [InlineData("d: Int = 0", "d = m.d", "abs(p.d) <= 5 || p.d >= 0")]
+    // The boundary below zero is shifted by the offset inside `abs`: d - 3 == -5 at d == -2.
+    [InlineData("bad: Bool = false", "if abs(m.d - 3) == 5 && m.d < 0 { bad = true }", "!p.bad")]
+    [InlineData("bad: Bool = false", "if abs(m.d) + 1 > 6 && m.d < 0 { bad = true }", "!p.bad")]
+    public void AbsComparisons_TryBothSignsOfTheBoundary(string state, string body, string invariant)
+    {
+        var rep = VerifyBfs(DomainProbe("d: Int", state, body, invariant));
+        Assert.False(rep.Passed);
+        Assert.Equal("Prop", rep.ViolatedProperty);
+    }
+
+    [Theory]
+    // The midpoint of 0 and 1e-7 used to be rounded to 6 decimals, i.e. onto 0.
+    [InlineData("if m.x > 0.0 && m.x < 0.0000001 { bad = true }")]
+    // Constants were rounded to 9 decimals, so 1e-10 and 2e-10 both became 0.
+    [InlineData("if m.x > 0.0000000001 && m.x < 0.0000000002 { bad = true }")]
+    // A judge cut at 0.999999 left no sample above it (its midpoint with 1.0 rounded to 1.0).
+    [InlineData("let j = judge Risk(\"t\")\n if j.danger > 0.999999 { bad = true }")]
+    public void FloatRegionsNarrowerThanAMicroUnit_AreStillExplored(string body)
+    {
+        var src = DomainProbe("x: Float", "bad: Bool = false", body, "!p.bad", extra: """
+            judge Risk(txt: Str) {
+              model: decision_tier("fast-judge")
+              questions { danger: noul("Is it dangerous") }
+            }
+            """);
+        var rep = VerifyBfs(src);
+        Assert.False(rep.Passed);
+        Assert.Equal("Prop", rep.ViolatedProperty);
+        if (!TlcRunner.IsAvailable()) return;
+
+        // Milli-units can't represent these values; TLC must refuse the spec rather than round them away.
+        var spec = AorgParser.Parse(src);
+        var tlc = TlcRunner.VerifyOrgSpec(spec, spec.Verifications[0], workers: 1);
+        Assert.NotNull(tlc.BackendError);
+    }
+
+    [Fact]
+    public void JudgeThreshold_ReachedThroughStateField_IsPartitioned()
+    {
+        // 0.99 only reaches `j.danger` through the `limit` state field; samples {0.02, 0.5, 0.98} never exceed it.
+        var src = DomainProbe("txt: Str", "limit: Float = 0.99  flagged: Bool = false", """
+            let j = judge Risk(m.txt)
+            if j.danger > limit { flagged = true }
+            """, "!p.flagged", extra: """
+            judge Risk(txt: Str) {
+              model: decision_tier("fast-judge")
+              questions { danger: noul("Is it dangerous") }
+            }
+            """);
+        var rep = VerifyBfs(src);
+        Assert.False(rep.Passed);
+        Assert.Equal("Prop", rep.ViolatedProperty);
+    }
+
+    [Fact]
+    public void ExternEnsures_TriesResultsRelativeToItsArguments()
+    {
+        // For the largest `n` in its domain no value of the shared derived domain exceeds it, which used to drop the turn.
+        var src = DomainProbe("n: Int", "bad: Bool = false  got: Int = 0", """
+            let r = extern bump(m.n)
+            got = r
+            if m.n > 10 { bad = true }
+            """, "!p.bad", extra: "extern fn bump(x: Int) -> Int ensures result > x");
+        var rep = VerifyBfs(src);
+        Assert.False(rep.Passed);
+        Assert.Equal("Prop", rep.ViolatedProperty);
+
+        // A result just past the argument must be tried even when the static domain skips over it.
+        var gap = DomainProbe("n: Int", "bad: Bool = false", """
+            let r = extern bump(m.n)
+            if m.n == 5 && r < 10 { bad = true }
+            """, "!p.bad", extra: "extern fn bump(x: Int) -> Int ensures result > x");
+        Assert.Equal("Prop", VerifyBfs(gap).ViolatedProperty);
+    }
+
+    [Fact]
+    public void ExternEnsures_ThatNoResultSatisfies_FailsInsteadOfDroppingTheTurn()
+    {
+        var src = DomainProbe("n: Int", "bad: Bool = false", """
+            let r = extern clamp(m.n)
+            bad = true
+            """, "p.bad implies true", extra: "extern fn clamp(x: Int) -> Int ensures result >= 0 && result <= x");
+        var rep = VerifyBfs(src);
+        Assert.False(rep.Passed);
+        Assert.Equal("ContractViolation", rep.FailureKind);
+        Assert.Contains("ENSURES_UNSATISFIED", rep.ViolatedProperty, StringComparison.Ordinal);
+
+        // Guarding the call so a result always exists makes it pass.
+        var guarded = src.Replace("let r = extern clamp(m.n)", "require m.n >= 0\n    let r = extern clamp(m.n)", StringComparison.Ordinal);
+        Assert.True(VerifyBfs(guarded).Passed);
+    }
+
+    [Theory]
+    [InlineData("tier: Tier, rush: Bool", "if m.tier == Gold && m.rush { bad = true }", "tier: {Basic} rush: {false}")]
+    [InlineData("tier: Tier, rush: Bool", "if m.tier == Gold && m.rush { bad = true }", "Tier: {Basic} Bool: {false}")]
+    [InlineData("h: Hash", "if m.h == \"H2\" { bad = true }", "h: {\"H1\"}")]
+    public void BoundsOnBoolEnumAndHashFields_AddValuesButNeverRemoveThem(string fields, string body, string bounds)
+    {
+        var rep = VerifyBfs(DomainProbe(fields, "bad: Bool = false", body, "!p.bad", bounds: bounds));
+        Assert.False(rep.Passed);
+        Assert.Equal("Prop", rep.ViolatedProperty);
+
+        // `AutoDomains: {false}` keeps the explicit, reported bounds-only scope.
+        var legacy = VerifyBfs(DomainProbe(fields, "bad: Bool = false", body, "!p.bad", bounds: bounds + " AutoDomains: {false}"));
+        Assert.True(legacy.Passed);
     }
 }

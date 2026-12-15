@@ -536,13 +536,10 @@ public sealed class ActorFeaturesTests
             await File.WriteAllTextAsync(tlaPath, tlaText);
             await File.WriteAllTextAsync(cfgPath, cfgText);
 
-            var jarPath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".aorg", "tools", "tla2tools.jar");
-            if (File.Exists(jarPath))
+            var jarPath = TlcRunner.FindTla2ToolsJar();
+            var javaExe = TlcRunner.FindJavaBinary();
+            if (jarPath is not null && javaExe is not null)
             {
-                var javaExe = Environment.GetEnvironmentVariable("JAVA_HOME") is { Length: > 0 } jh
-                    ? Path.Combine(jh, "bin", "java")
-                    : "/Users/danielgerlag/.local/share/mise/installs/java/temurin-21.0.13.1+2.0.LTS/bin/java";
-                if (!File.Exists(javaExe)) javaExe = "java";
                 var psi = new System.Diagnostics.ProcessStartInfo(javaExe, $"-cp \"{jarPath}\" tlc2.TLC -workers 1 -cleanup -deadlock -config \"{cfgPath}\" \"{tlaPath}\"")
                 {
                     RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false, WorkingDirectory = tmpDir

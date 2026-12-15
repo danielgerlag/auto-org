@@ -208,6 +208,26 @@ public class Phase3EnterpriseTests
         Assert.Contains("VARIABLE ", tla);
     }
 
+    [Fact]
+    public void Apalache_FailsClearly_WhileTheBagMailboxCannotBeSnowcatTyped()
+    {
+        var spec = AorgParser.ParseFile(Path.Combine(RepoRoot(), "examples", "EnterpriseOrderFlow", "order-flow.aorg"));
+        var dir = Path.Combine(Path.GetTempPath(), $"aorg-apa-{Guid.NewGuid():N}");
+        try
+        {
+            var r = SymbolicBackends.RunApalache(spec, spec.Verifications[0], dir);
+            Assert.False(r.Passed);
+            Assert.False(r.UsedExternalSolver);
+            Assert.Contains("mailboxes", r.Summary);
+            Assert.Contains("--backend tlc", r.Summary);
+            Assert.Contains("mailboxes", SymbolicBackends.UntypedVariables(File.ReadAllText(r.EmittedPath!)));
+        }
+        finally
+        {
+            try { Directory.Delete(dir, recursive: true); } catch { }
+        }
+    }
+
     // --- Pillar 4: State Migration Static Analysis & Zero-Downtime Upgrade ---
 
     [Fact]

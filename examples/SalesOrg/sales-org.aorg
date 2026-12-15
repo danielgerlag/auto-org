@@ -333,6 +333,8 @@ org SalesOrg version "0.1.0" {
       check_stock: {0, 10}
       MaxMailboxes: {5}
       MaxAgentSteps: {3}
+      // Scope bound: each agent activation is modeled as emitting one message (runtime agents may emit more).
+      MaxAgentEmitsPerActivation: {1}
     }
 
     world_emit MarketingDirector : LaunchCampaign -> CampaignActor

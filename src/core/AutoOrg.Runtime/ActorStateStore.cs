@@ -167,10 +167,10 @@ public sealed class InMemoryActorStateStore : IActorStateStore
     private readonly BatchLeaseTable _leases = new();
     public string Capabilities => "volatile; single-writer turns; atomic state/batch mutation; at-least-once delivery";
     public Task<IReadOnlyList<ActorPersistedEntry>> LoadAllAsync(IReadOnlyDictionary<string, ActorDecl> actors, CancellationToken ct = default)
-        => Task.FromResult<IReadOnlyList<ActorPersistedEntry>>(_store.Values.Select(s => ActorStateCodec.DeserializeEntry(s))
-            .Where(e => actors.ContainsKey(e.ActorName)).ToArray());
+        => Task.FromResult<IReadOnlyList<ActorPersistedEntry>>(_store.Values.Select(s => ActorStateCodec.DeserializeEntry(s, actors))
+            .OfType<ActorPersistedEntry>().ToArray());
     public Task<ActorPersistedEntry?> LoadOneAsync(string actorName, string key, ActorDecl actor, CancellationToken ct = default)
-        => Task.FromResult(_store.TryGetValue((actorName, key), out var raw) ? ActorStateCodec.DeserializeEntry(raw) : null);
+        => Task.FromResult(_store.TryGetValue((actorName, key), out var raw) ? ActorStateCodec.DeserializeEntry(raw, actor) : null);
     public Task CommitAsync(string actorName, string key, ActorInstanceState state, ActorDeliveryBatch? batch = null, CancellationToken ct = default)
     {
         _store.AddOrUpdate((actorName, key),
@@ -214,8 +214,7 @@ public sealed class JsonDirActorStateStore : IActorStateStore
             ct.ThrowIfCancellationRequested();
             lock (Gates.GetOrAdd(file, _ => new()))
             {
-                var entry = ActorStateCodec.DeserializeEntry(File.ReadAllText(file));
-                if (actors.ContainsKey(entry.ActorName)) entries.Add(entry);
+                if (ActorStateCodec.DeserializeEntry(File.ReadAllText(file), actors) is { } entry) entries.Add(entry);
             }
         }
         return Task.FromResult<IReadOnlyList<ActorPersistedEntry>>(entries);
@@ -224,7 +223,7 @@ public sealed class JsonDirActorStateStore : IActorStateStore
     {
         var path = FilePath(actorName, key);
         lock (Gates.GetOrAdd(path, _ => new()))
-            return Task.FromResult(File.Exists(path) ? ActorStateCodec.DeserializeEntry(File.ReadAllText(path)) : null);
+            return Task.FromResult(File.Exists(path) ? ActorStateCodec.DeserializeEntry(File.ReadAllText(path), actor) : null);
     }
     public Task CommitAsync(string actorName, string key, ActorInstanceState state, ActorDeliveryBatch? batch = null, CancellationToken ct = default)
     {
@@ -387,7 +386,15 @@ public static class ActorStateCodec
     public static ActorPersistedEntry? DeserializeEntry(string json, IReadOnlyDictionary<string, ActorDecl> actors)
     {
         var entry = DeserializeEntry(json);
-        return actors.ContainsKey(entry.ActorName) ? entry : null;
+        return actors.TryGetValue(entry.ActorName, out var actor) ? WithDeclaredStateTypes(entry, actor) : null;
+    }
+    /// <summary>Decodes an entry and restores its state fields to the types <paramref name="actor"/> declares.</summary>
+    public static ActorPersistedEntry DeserializeEntry(string json, ActorDecl actor) => WithDeclaredStateTypes(DeserializeEntry(json), actor);
+    private static ActorPersistedEntry WithDeclaredStateTypes(ActorPersistedEntry entry, ActorDecl actor)
+    {
+        var typed = OrgValueTypes.CoerceFields(entry.State.Fields, actor.StateFields);
+        foreach (var (name, value) in typed) entry.State.Fields[name] = value;
+        return entry;
     }
     private static ActorDeliveryEffect Effect(JsonElement e)
     {
@@ -417,12 +424,7 @@ public static class ActorStateCodec
         => new(S(e, "envelope_id"), S(e, "correlation_id"), S(e, "sender"), S(e, "target"), S(e, "msg_type"), Map(e.GetProperty("payload")));
     private static Dictionary<string, object?> Map(JsonElement e)
         => e.EnumerateObject().ToDictionary(p => p.Name, p => Value(p.Value), StringComparer.Ordinal);
-    private static object? Value(JsonElement e) => e.ValueKind switch
-    {
-        JsonValueKind.Object => Map(e), JsonValueKind.Array => e.EnumerateArray().Select(Value).ToList(),
-        JsonValueKind.String => e.GetString(), JsonValueKind.Number => e.TryGetInt32(out var i) ? (object)i : e.TryGetInt64(out var l) ? (object)l : e.GetDouble(),
-        JsonValueKind.True => true, JsonValueKind.False => false, JsonValueKind.Null => null, _ => throw new JsonException("Invalid actor value.")
-    };
+    private static object? Value(JsonElement e) => OrgValueTypes.FromJson(e);
 }
 
 public static class ActorStateStoreFactory

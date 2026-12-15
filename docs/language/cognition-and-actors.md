@@ -132,7 +132,7 @@ agent SupportAgent thread_by(session_id) {
 | `skills: [...]` | No | List of declared `skill` names injected into the agent's instructions (`AORG015`). |
 | `decisions: [...]` | No | Pure `decision` tables exposed to the agent as side-effect-free simulation tools. |
 | `receives: [...]` | Yes | Allowed inbound message types. |
-| `emits: [...]` | Yes | Allowed outbound `MsgType -> Target1 \| Target2` routes (compiled into typed `emit_<Msg>_to_<Target>` tools). |
+| `emits: [...]` | Yes | Allowed outbound `MsgType -> Target1 \| Target2` routes (compiled into typed `emit_<Msg>_to_<Target>` tools). Each outbound `Id` field is pinned to the inbound message's same-named field when that field is present and non-empty: an omitted value is filled in, and a different value is rejected back to the model as a tool result (`Rejected: field '<f>' is pinned to the inbound correlation key '<v>' ...`), is not sent, and is recorded as `AGENT_EMIT_REJECTED`. Disable with `OrgRuntimeConfig.PinAgentCorrelationKeys = false` (.NET) or `AutoOrgLangGraphEngine(..., pin_agent_correlation_keys=False)` (Python). |
 | `escalates_to: <Role>` | Yes | Fallback human role notified if the agent hits `max_turns`/`max_tokens` without emitting a valid message. |
 | `directive: "..."` | Yes | System instructions (single or triple-quoted string). |
 

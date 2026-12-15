@@ -214,9 +214,23 @@ public static class StaticAnalyzer
         {
             var msgNames = spec.Messages.Select(m => m.Name).ToHashSet(StringComparer.Ordinal);
             var memMap = spec.Memories.ToDictionary(m => m.Name, StringComparer.Ordinal);
+            var actorNames = spec.Actors.Select(a => a.Name).ToHashSet(StringComparer.Ordinal);
+            var agentNames = spec.Agents.Select(a => a.Name).ToHashSet(StringComparer.Ordinal);
+
+            // AORG023: domain membership (which domain vouches for a sender's emits) is by name, so it must be unambiguous.
+            foreach (var name in actorNames.Intersect(agentNames, StringComparer.Ordinal))
+                diags.Add(new StaticDiagnostic("ERROR", "AORG023",
+                    $"'{name}' is declared as both an actor and an agent; domain membership and message senders would be ambiguous."));
 
             foreach (var d in spec.Domains)
             {
+                foreach (var a in d.Actors.Where(a => !actorNames.Contains(a) && agentNames.Contains(a)))
+                    diags.Add(new StaticDiagnostic("ERROR", "AORG023",
+                        $"Domain '{d.Name}' lists agent '{a}' under `actors:`; list it under `agents:`."));
+                foreach (var a in d.Agents.Where(a => !agentNames.Contains(a) && actorNames.Contains(a)))
+                    diags.Add(new StaticDiagnostic("ERROR", "AORG023",
+                        $"Domain '{d.Name}' lists actor '{a}' under `agents:`; list it under `actors:`."));
+
                 foreach (var m in d.ExportsMsgs.Concat(d.ImportsMsgs))
                 {
                     if (!msgNames.Contains(m))
@@ -231,6 +245,25 @@ public static class StaticAnalyzer
                     if (!peerGuarantees.Contains(assump))
                         diags.Add(new StaticDiagnostic("ERROR", "AORG023",
                             $"Domain '{d.Name}' assumes '{assump}', which is not guaranteed by any peer domain."));
+                }
+
+                // AORG023: predicate contracts must name a declared message on the right side of the domain interface.
+                // (Semantic discharge — guarantee proofs and assumption entailment — is done by `aorg prove`.)
+                foreach (var c in d.ContractList)
+                {
+                    if (!msgNames.Contains(c.MsgType))
+                        diags.Add(new StaticDiagnostic("ERROR", "AORG023",
+                            $"Domain '{d.Name}' {c.Kind} '{c.Name}' quantifies over undeclared message '{c.MsgType}'."));
+                    else if (c.Kind == DomainContract.GuaranteeKind && !d.ExportsMsgs.Contains(c.MsgType))
+                        diags.Add(new StaticDiagnostic("ERROR", "AORG023",
+                            $"Domain '{d.Name}' guarantees '{c.Name}' over '{c.MsgType}', which it does not export."));
+                    else if (c.Kind == DomainContract.AssumeKind && !d.ImportsMsgs.Contains(c.MsgType))
+                        diags.Add(new StaticDiagnostic("ERROR", "AORG023",
+                            $"Domain '{d.Name}' assumes '{c.Name}' over '{c.MsgType}', which it does not import."));
+                    else if (c.Kind == DomainContract.AssumeKind && !spec.Domains.Any(p => p.Name != d.Name && p.ExportsMsgs.Contains(c.MsgType)
+                                 && p.ContractList.Any(g => g.Kind == DomainContract.GuaranteeKind && g.MsgType == c.MsgType)))
+                        diags.Add(new StaticDiagnostic("ERROR", "AORG023",
+                            $"Domain '{d.Name}' assumes '{c.Name}' over '{c.MsgType}', but no peer domain exporting it declares a predicate guarantee."));
                 }
 
                 // AORG024: Restricted memory cannot be exported across domain boundaries

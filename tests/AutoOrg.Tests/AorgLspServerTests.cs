@@ -83,6 +83,112 @@ public sealed class AorgLspServerTests
     }
 
     [Fact]
+    public async Task LspServer_OnOpen_PublishesCounterexampleOnInvariant_AndGuardThatLetItThrough()
+    {
+        const string spec = """
+            org GuardDemo version "1.0" {
+              msg Pay(id: Id, amount: Int)
+              role Manager { sla: 1h on_timeout -> default_reject }
+              actor PayActor keyed_by(id: Id) {
+                state { paid: Bool = false  amount: Int = 0  approvals: Set<Str> = {} }
+                on ev: Pay from Customer {
+                  require ev.amount <= 500
+                  amount = ev.amount
+                  paid = true
+                }
+              }
+              verify V {
+                bounds { Id: {"T1"} amount: {50, 250} MaxMailboxes: {3} MaxAgentSteps: {1} }
+                world_emit Customer : Pay -> PayActor
+                invariant ManagerOver100: always forall p in PayActor: (p.paid && p.amount > 100) implies (Manager in p.approvals)
+              }
+            }
+            """;
+        var c2s = new Pipe();
+        var s2c = new Pipe();
+        var server = new AorgLspServer(c2s.Reader.AsStream(), s2c.Writer.AsStream());
+        var runTask = Task.Run(() => server.RunAsync());
+        var tx = c2s.Writer.AsStream();
+        var rx = s2c.Reader.AsStream();
+        const string uri = "file:///tmp/guard-demo.aorg";
+
+        await SendFrameAsync(tx, new { jsonrpc = "2.0", id = 1, method = "initialize", @params = new { } });
+        using (await ReadFrameAsync(rx)) { }
+        await SendFrameAsync(tx, new
+        {
+            jsonrpc = "2.0",
+            method = "textDocument/didOpen",
+            @params = new { textDocument = new { uri, languageId = "aorg", version = 1, text = spec } }
+        });
+        using (var diag = await ReadFrameAsync(rx))
+        {
+            var diags = diag.RootElement.GetProperty("params").GetProperty("diagnostics").EnumerateArray().ToList();
+            var violation = Assert.Single(diags, d => d.GetProperty("code").GetString() == "AORG_VERIFY");
+            Assert.Equal(1, violation.GetProperty("severity").GetInt32());
+            Assert.Equal(14, violation.GetProperty("range").GetProperty("start").GetProperty("line").GetInt32());
+            Assert.Contains("PayActor[T1]", violation.GetProperty("message").GetString());
+            var related = violation.GetProperty("relatedInformation").EnumerateArray().ToList();
+            Assert.Equal(2, related.Count);
+            Assert.Equal(5, related[1].GetProperty("location").GetProperty("range").GetProperty("start").GetProperty("line").GetInt32());
+
+            var guard = Assert.Single(diags, d => d.GetProperty("code").GetString() == "AORG_VERIFY_GUARD");
+            Assert.Equal(3, guard.GetProperty("severity").GetInt32());
+            var start = guard.GetProperty("range").GetProperty("start");
+            Assert.Equal((6, 6), (start.GetProperty("line").GetInt32(), start.GetProperty("character").GetInt32()));
+            Assert.Contains("ev.amount=101", guard.GetProperty("message").GetString());
+        }
+
+        await SendFrameAsync(tx, new { jsonrpc = "2.0", method = "exit" });
+        await runTask;
+    }
+
+    [Fact]
+    public async Task LspServer_CapsTheModelCheckAtTheEditorBudget_EvenWhenTheSpecAllowsMore()
+    {
+        // `MaxStates` used to replace the editor budget, so this spec ran 300000 states inside the request loop.
+        const string spec = """
+            org BigSpace version "1.0" {
+              msg Add(id: Id, n: Int)
+              actor A keyed_by(id: Id) {
+                state { c: Int = 0 }
+                on m: Add from W { c = c + m.n }
+              }
+              verify V {
+                bounds { Id: {"K1", "K2", "K3", "K4"} n: {1, 2, 3, 4, 5, 6, 7, 8, 9} MaxWorldInputsPerKey: {6} MaxMailboxes: {6} MaxStates: {300000} SymmetryReduction: {false} PartialOrderReduction: {false} }
+                world_emit W : Add -> A
+                invariant Ok: always forall a in A: a.c == a.c
+              }
+            }
+            """;
+        var c2s = new Pipe();
+        var s2c = new Pipe();
+        var server = new AorgLspServer(c2s.Reader.AsStream(), s2c.Writer.AsStream());
+        var runTask = Task.Run(() => server.RunAsync());
+        var tx = c2s.Writer.AsStream();
+        var rx = s2c.Reader.AsStream();
+
+        await SendFrameAsync(tx, new { jsonrpc = "2.0", id = 1, method = "initialize", @params = new { } });
+        using (await ReadFrameAsync(rx)) { }
+        await SendFrameAsync(tx, new
+        {
+            jsonrpc = "2.0",
+            method = "textDocument/didOpen",
+            @params = new { textDocument = new { uri = "file:///tmp/big.aorg", languageId = "aorg", version = 1, text = spec } }
+        });
+        using (var diag = await ReadFrameAsync(rx))
+        {
+            var diags = diag.RootElement.GetProperty("params").GetProperty("diagnostics").EnumerateArray().ToList();
+            var limit = Assert.Single(diags, d => d.GetProperty("code").GetString() == "AORG_VERIFY_LIMIT");
+            var message = limit.GetProperty("message").GetString();
+            Assert.Contains($"truncated at {AorgLspServer.EditorMaxStates} states", message);
+            Assert.Contains("MaxStates 300000", message);
+        }
+
+        await SendFrameAsync(tx, new { jsonrpc = "2.0", method = "exit" });
+        await runTask;
+    }
+
+    [Fact]
     public async Task LspServer_Diagnostics_Definition_Hover_Outline_And_Completion_WorkEndToEnd()
     {
         var c2s = new Pipe();

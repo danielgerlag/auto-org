@@ -137,6 +137,10 @@ engine.recover_stale_distributed_outboxes(min_age_seconds=3.0)
 
 Scans are discovery; delivery is leased per batch. Before flushing, a deliverer claims the batch with an owner and expiry, renews the claim while delivery runs, and drops it on acknowledgement, and the reaper skips batches under a live claim. `postgres` stores claims in `autoorg_outbox_claims`. `cosmos` and `azure_table` store a claim item/entity beside the actor record (same partition) and only create or replace it with an ETag condition, so two pods racing for a batch cannot both win; expiry uses each pod's clock, so keep pod clocks synchronized well within the 30-second lease. `in_memory` and `json_dir` lease within one process. Downstream idempotency still matters when a lease expires mid-delivery.
 
+### Value types across JSON
+
+JSON cannot distinguish `2.0` from `2` or a set from a list, so both runtimes decode by declaration, not token shape. Persisted actor state is restored to the actor's declared state-field types on load; message payloads (ingress, outbox emits, stash/replay envelopes, recovered batches) are restored to the message's declared field types when delivered to an actor; persisted irreversible-tool arguments are restored to the op's parameter types before the call. `Float` values become floating point even when written without a fraction, `Int` values stay integers, and `Set<T>` values become sets whose members compare the way the kernel's `in`, `+=`, `subset_of`, and `==` expect. Payload fields a message does not declare are passed through unchanged.
+
 ### Backend guarantees and limits
 
 | Actor backend | Survives process restart | Whole-turn coordination | Recovery scope |

@@ -259,7 +259,9 @@ public static class OrgTopologyBuilder
                 verifyReport.Passed,
                 verifyReport.ExploredStates,
                 verifyReport.TransitionsExplored,
-                verifyReport.ElapsedMs
+                verifyReport.ElapsedMs,
+                verifyReport.ViolatedProperty,
+                verifyReport.FailureKind
             },
             nodes,
             edges

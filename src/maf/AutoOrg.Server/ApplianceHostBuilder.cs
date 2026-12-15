@@ -209,7 +209,7 @@ public static class ApplianceHostBuilder
         if (!string.IsNullOrWhiteSpace(options.BundlePath))
         {
             var json = await File.ReadAllTextAsync(options.BundlePath, ct).ConfigureAwait(false);
-            var bundle = OrgBundle.FromManifestJson(json, options.EffectiveProofPolicy);
+            var bundle = OrgBundle.FromManifestJson(json, options.EffectiveProofPolicy, options.BuildProofTrust());
             return (bundle, "", null);
         }
 
@@ -276,7 +276,7 @@ public static class ApplianceHostBuilder
         security.ConfigureMiddleware(app, options);
         var ingressBinding = config.IngressBinding ?? IngressBindingEntry.Default;
         var inboxEnabled = InboxStoreFactory.IsEnabled(ingressBinding, config.ActorBinding);
-        var engine = new OrgFabricEngine(bundle, options.EffectiveProofPolicy, config, tools, approvalHandler, externs);
+        var engine = new OrgFabricEngine(bundle, options.EffectiveProofPolicy, config, tools, approvalHandler, externs, proofTrust: options.BuildProofTrust());
 
         IngressInbox? inbox = null;
         if (inboxEnabled)
@@ -538,6 +538,11 @@ public static class ApplianceHostBuilder
             {
                 return Results.Json(new { ok = false, error = ex.Message, correlationId = corrId }, statusCode: 422);
             }
+            // A payload its declared types can't hold (e.g. an Int beyond int32) is the client's error.
+            catch (OrgValueTypeException ex)
+            {
+                return Results.Json(new { ok = false, code = "invalid_payload", error = ex.Message, correlationId = corrId }, statusCode: 400);
+            }
             catch (Exception ex) when (ex is not OperationCanceledException || !ctx.RequestAborted.IsCancellationRequested)
             {
                 app.Logger.LogError(ex, "Unhandled ingress error for correlationId={CorrelationId} envelopeId={EnvelopeId} target={Target} msgType={MsgType}",
@@ -613,6 +618,11 @@ public static class ApplianceHostBuilder
                 catch (OrgSecurityViolationException ex)
                 {
                     return Results.Json(new { ok = false, error = ex.Message, correlationId = corrId }, statusCode: 422);
+                }
+                // A payload its declared types can't hold (e.g. an Int beyond int32) is the client's error.
+                catch (OrgValueTypeException ex)
+                {
+                    return Results.Json(new { ok = false, code = "invalid_payload", error = ex.Message, correlationId = corrId }, statusCode: 400);
                 }
                 catch (Exception ex) when (ex is not OperationCanceledException || !ctx.RequestAborted.IsCancellationRequested)
                 {
@@ -903,7 +913,8 @@ public static class ApplianceHostBuilder
             approvalBroker,
             externs,
             actorStateStore: new InMemoryActorStateStore(),
-            reminderStore: new InMemoryReminderStore());
+            reminderStore: new InMemoryReminderStore(),
+            proofTrust: options.BuildProofTrust());
         var memory = engine.Memory;
         var egressUrl = config.ServerBinding?.EgressWebhookUrl;
         var egressSecret = config.ServerBinding?.EgressHmacSecret;
@@ -1153,6 +1164,11 @@ public static class ApplianceHostBuilder
             catch (OrgSecurityViolationException ex)
             {
                 return Results.Json(new { ok = false, error = ex.Message, correlationId = corrId }, statusCode: 422);
+            }
+            // A payload its declared types can't hold (e.g. an Int beyond int32) is the client's error.
+            catch (OrgValueTypeException ex)
+            {
+                return Results.Json(new { ok = false, code = "invalid_payload", error = ex.Message, correlationId = corrId }, statusCode: 400);
             }
             catch (Exception ex) when (ex is not OperationCanceledException || !ctx.RequestAborted.IsCancellationRequested)
             {
@@ -1410,7 +1426,8 @@ internal sealed class DeclarativeOrleansEffectHost(
             case "irreversible_tool":
                 if (!_tools.TryGetValue(item.TargetOrTool, out var tool))
                     throw new InvalidOperationException($"No declarative tool binding configured for '{item.TargetOrTool}'.");
-                var args = item.ArgsJson.ToDictionary(kv => kv.Key, kv => ServerJsonHelpers.DeserializeScalar(kv.Value), StringComparer.Ordinal);
+                var args = OrgValueTypes.CoerceToolArgs(bundle.Spec, item.TargetOrTool, item.OpOrMsgType,
+                    item.ArgsJson.ToDictionary(kv => kv.Key, kv => ServerJsonHelpers.DeserializeScalar(kv.Value), StringComparer.Ordinal));
                 await tool.InvokeAsync(item.OpOrMsgType, new OrgCallContext(correlationId, actorName, item.IdempotencyKey), args, ct).ConfigureAwait(false);
                 break;
 
@@ -1518,39 +1535,17 @@ internal static class ServerJsonHelpers
         }
     }
 
+    /// <summary>Shape-only decode of an ingress payload; the engine restores declared field types on delivery.</summary>
     public static Dictionary<string, object?> ConvertPayload(JsonObject? obj)
     {
         var d = new Dictionary<string, object?>(StringComparer.Ordinal);
         if (obj is null) return d;
         foreach (var (k, v) in obj)
-        {
-            if (v is null) { d[k] = null; continue; }
-            var je = v.GetValue<JsonElement>();
-            d[k] = je.ValueKind switch
-            {
-                JsonValueKind.String => je.GetString(),
-                JsonValueKind.True => true,
-                JsonValueKind.False => false,
-                JsonValueKind.Number => je.TryGetInt32(out var iv) ? iv : je.TryGetInt64(out var lv) ? lv : je.GetDouble(),
-                _ => je.ToString()
-            };
-        }
+            d[k] = v is null ? null : OrgValueTypes.FromJson(v.GetValue<JsonElement>());
         return d;
     }
 
-    public static object? DeserializeScalar(string json)
-    {
-        using var doc = JsonDocument.Parse(json);
-        return doc.RootElement.ValueKind switch
-        {
-            JsonValueKind.True => true,
-            JsonValueKind.False => false,
-            JsonValueKind.Number => doc.RootElement.TryGetInt32(out var iv) ? iv : doc.RootElement.TryGetInt64(out var lv) ? lv : doc.RootElement.GetDouble(),
-            JsonValueKind.Array => doc.RootElement.EnumerateArray().Select(e => e.GetString()!).ToArray(),
-            JsonValueKind.Null => null,
-            _ => doc.RootElement.GetString()
-        };
-    }
+    public static object? DeserializeScalar(string json) => OrgValueTypes.FromJson(json, null);
 
     public static object IngressHealth(IngressAdmissionController admission, IngressInbox? inbox = null) => new
     {

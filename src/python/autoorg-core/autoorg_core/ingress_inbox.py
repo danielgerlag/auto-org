@@ -6,7 +6,7 @@ mixed .NET/Python replicas share one inbox. Stores live in `inbox_stores` (local
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from decimal import ROUND_HALF_UP, Decimal
 import hashlib
@@ -26,6 +26,7 @@ import uuid
 import weakref
 
 from .ingress_admission import compute_retry_after_sec
+from .value_types import OrgValueTypeError, coerce_payload
 from .kernel import OrgAclDeniedError, OrgContractViolationError, OrgEnvelope
 
 _log = logging.getLogger(__name__)
@@ -664,12 +665,13 @@ STORE_UNAVAILABLE_MESSAGE = "The inbox store is unavailable."
 
 
 class IngressRejectedError(Exception):
-    """An inbox admission was refused; hosts reply `status_code` (409, 429, 503) and `Retry-After` when set."""
+    """An inbox admission was refused; hosts reply `status_code` (400, 409, 429, 503) and `Retry-After` when set."""
     IDEMPOTENCY_CONFLICT = "idempotency_conflict"
     LANE_FULL = "lane_full"
     SCOPE_FULL = "scope_full"
     UNAVAILABLE = "inbox_unavailable"
     SHUTTING_DOWN = "shutting_down"
+    INVALID_PAYLOAD = "invalid_payload"
 
     def __init__(self, status_code: int, code: str, retry_after_sec: int | None, message: str) -> None:
         super().__init__(message)
@@ -819,6 +821,12 @@ class IngressInbox:
         env = submission.envelope
         if self._stopping:
             raise self._reject(503, IngressRejectedError.SHUTTING_DOWN, 1, "The server is shutting down; retry on another replica.")
+        # A payload its declared types can't hold (e.g. an Int beyond int32) is the client's error: refuse it before it is queued.
+        messages = {m["name"]: m for m in self.engine.ir.get("messages") or []}
+        try:
+            env = replace(env, payload=coerce_payload(messages, env.msg_type, env.payload))
+        except OrgValueTypeError as exc:
+            raise IngressRejectedError(400, IngressRejectedError.INVALID_PAYLOAD, None, str(exc)) from exc
         lane = ingress_lane(self.engine.ir, env.target, env.payload, env.envelope_id, env.correlation_id)
         bundle = self.engine.bundle
         try:

@@ -8,7 +8,7 @@ using AutoOrg.Core;
 
 namespace AutoOrg.Runtime;
 
-/// <summary>An inbox admission was refused. Hosts reply with <see cref="StatusCode"/> (409, 429, 503) and, when set, `Retry-After`.</summary>
+/// <summary>An inbox admission was refused. Hosts reply with <see cref="StatusCode"/> (400, 409, 429, 503) and, when set, `Retry-After`.</summary>
 public sealed class IngressRejectedException(int statusCode, string code, int? retryAfterSeconds, string message) : Exception(message)
 {
     public const string IdempotencyConflict = "idempotency_conflict";
@@ -16,6 +16,7 @@ public sealed class IngressRejectedException(int statusCode, string code, int? r
     public const string ScopeFull = "scope_full";
     public const string Unavailable = "inbox_unavailable";
     public const string ShuttingDown = "shutting_down";
+    public const string InvalidPayload = "invalid_payload";
 
     public int StatusCode { get; } = statusCode;
     public string Code { get; } = code;
@@ -204,6 +205,19 @@ public sealed class IngressInbox : IAsyncDisposable
         activity?.SetTag("org.correlation_id", env.CorrelationId);
         if (_stopping)
             throw Reject(503, IngressRejectedException.ShuttingDown, 1, "The server is shutting down; retry on another replica.", activity);
+
+        // A payload its declared types can't hold (e.g. an Int beyond int32) is the client's error: refuse it before it is queued.
+        var msgDecl = _engine.ActiveBundle.Spec.Messages.FirstOrDefault(m => m.Name == env.MsgType);
+        if (msgDecl is not null)
+        {
+            try { env = env with { Payload = OrgValueTypes.CoercePayload(env.Payload, msgDecl) }; }
+            catch (OrgValueTypeException ex)
+            {
+                activity?.SetTag("org.ingress.decision", "rejected");
+                OrgTelemetry.IngressRejected.Add(1, _orgTag, new("reason", IngressRejectedException.InvalidPayload));
+                throw new IngressRejectedException(400, IngressRejectedException.InvalidPayload, null, ex.Message);
+            }
+        }
 
         var lane = IngressLane.For(_engine.ActiveBundle.Spec, env.Target, env.Payload, env.EnvelopeId, env.CorrelationId);
         activity?.SetTag("org.lane", lane);

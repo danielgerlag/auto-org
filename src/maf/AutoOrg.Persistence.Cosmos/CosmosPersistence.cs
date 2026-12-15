@@ -287,7 +287,7 @@ public sealed class CosmosActorStateStore : IActorStateStore
         try
         {
             var response = await _container.ReadItemAsync<ActorDoc>(CosmosKvMemoryBackend.SanitizeId(key), new PartitionKey(actorName), cancellationToken: ct);
-            return ActorStateCodec.DeserializeEntry(response.Resource.payloadJson);
+            return ActorStateCodec.DeserializeEntry(response.Resource.payloadJson, actor);
         }
         catch (CosmosException ex) when (ex.StatusCode == HttpStatusCode.NotFound) { return null; }
     }

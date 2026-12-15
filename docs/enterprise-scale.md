@@ -43,19 +43,20 @@ Large organizations can split actors, agents, decisions, and memory across separ
 ```aorg
 domain Intake from "./domains/intake.aorg" {
   exports: [OrderApproved]
-  guarantees: [OrderValidated]
+  guarantee OrderValidated: forall m in OrderApproved: m.amount > 0 && m.amount <= 5000
 }
 
 domain Fulfillment from "./domains/fulfillment.aorg" {
   imports: [OrderApproved]
   exports: [ShipmentDispatched]
-  assumes: [OrderValidated]
+  assume PositiveOrders: forall m in OrderApproved: m.amount > 0
   guarantees: [ShipmentCommitted]
 }
 ```
 
 - **Boundary checks (`AORG023` and `AORG024`).** Every `assume` clause must be discharged by a peer domain's `guarantee`. Domains cannot export `Restricted` memory across boundaries.
 - **Assume-guarantee verification (`CompositionalVerifier`).** `aorg verify` proves each domain in isolation by stubbing imported peer messages as bounded external stimuli, preventing cross-domain state-space explosion, and prints per-domain results (`[DOMAIN]` and `[COMP]`).
+- **Unbounded contract proofs (`aorg prove`).** Predicate guarantees are proven at every `emit` of the producing domain for all keys and payload values; predicate assumptions are discharged by solver-checked entailment from the peers' proven guarantees and then constrain imported payloads in the consumer's inductive invariant proofs. See [Unbounded proofs](/verification#unbounded-proofs-aorg-prove).
 - **Visualizer metadata.** `OrgTopologyBuilder` (.NET) and `build_topology` (Python) include `domains` cluster metadata alongside nodes and edges.
 
 ## 3. Symbolic backends and Monte Carlo world simulation (`world` and `aorg simulate`)
@@ -71,7 +72,8 @@ aorg verify examples/EnterpriseOrderFlow/order-flow.aorg --backend apalache
 aorg verify examples/EnterpriseOrderFlow/order-flow.aorg --backend z3
 ```
 
-- `--backend z3` runs continuous tunable interval proofs (`DecisionIntervalProver`), compositional domain verification, and inductive transition checks without requiring a JVM.
+- `--backend z3` runs continuous tunable interval proofs (`DecisionIntervalProver`) and compositional domain verification without requiring a JVM.
+- `--backend induction` runs the bounded checks and then `aorg prove`: unbounded inductive invariant and assume/guarantee proofs over an SMT solver.
 - `--backend apalache` emits Apalache Snowcat-typed TLA+ (`@type:` annotations) and invokes `apalache-mc check` when installed on `PATH`.
 
 ### Stochastic world simulation

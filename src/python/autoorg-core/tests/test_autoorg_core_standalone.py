@@ -107,6 +107,39 @@ def test_kernel_numeric_operands_reject_null_bool_and_non_finite_like_dotnet() -
     assert [o["role"] for o in step["outbox"]] == ["Lead"]
 
 
+def test_kernel_invariant_that_cannot_be_evaluated_rolls_the_turn_back_like_dotnet() -> None:
+    # total + amount overflows to +inf, and `x.total >= 0.0` then has a non-finite operand: the live invariant check
+    # must reject the turn (nothing committed) rather than raise.
+    bundle = _synthetic_bundle(
+        [{"$type": "assign", "targetField": "total", "value": _bin("+", _ident("total"), _member("req", "amount")), "setAdd": False}],
+        [{"name": "total", "typeName": "Float", "defaultValue": _lit(0.0)}],
+    )
+    bundle["ir"]["verifications"] = [{"invariants": [{
+        "name": "NonNeg", "targetCollection": "Gate", "quantifierVar": "x",
+        "predicate": _bin(">=", _member("x", "total"), _lit(0.0)),
+    }]}]
+    kernel = PythonOrgStepKernel(bundle)
+    st = kernel.create_initial_state("Gate")
+    st.fields["total"] = 1.7e308
+    step = _run(bundle, {"amount": 1.7e308}, st)
+    assert step["outcome"] == "contract_violation" and step["code"] == "INVARIANT_VIOLATION" and step["invariant"] == "NonNeg"
+    assert st.fields["total"] == 1.7e308
+
+
+def test_payload_int_outside_int32_is_rejected_at_decode_like_dotnet() -> None:
+    # The kernel computes a wider integer in unchecked floats while the verifiers model Int as int32.
+    from autoorg_core.value_types import OrgValueTypeError, coerce_payload
+    messages = {"In": {"name": "In", "fields": [{"name": "id", "typeName": "Id"}, {"name": "n", "typeName": "Int"}]}}
+    for bad in (3_000_000_000, -(2**31) - 1, 1.5, "7", True):
+        try:
+            coerce_payload(messages, "In", {"id": "k", "n": bad})
+        except OrgValueTypeError as exc:
+            assert exc.field == "n"
+        else:
+            raise AssertionError(f"{bad!r} was accepted")
+    assert coerce_payload(messages, "In", {"id": "k", "n": 2.0})["n"] == 2
+    assert type(coerce_payload(messages, "In", {"id": "k", "n": 2.0})["n"]) is int
+
 def test_kernel_string_rendering_roles_and_eval_errors_match_dotnet() -> None:
     from autoorg_core.kernel import net_str
 
@@ -209,3 +242,29 @@ def test_z3_decision_param_named_like_enum_variant_is_not_aliased() -> None:
     }
     with pytest.raises(KeyError):
         verify_decision_table_z3(dec, {"RiskLevel": ["Low", "High"]})
+
+
+def test_value_types_restore_declared_types_and_batches_persist_set_payloads() -> None:
+    from autoorg_core.actor_store import PersistedActorEntry, _deserialize_entry, materialize_batch, serialize_actor_entry
+    from autoorg_core.kernel import ActorInstanceState, OrgEnvelope
+    from autoorg_core.value_types import coerce, coerce_payload
+
+    assert isinstance(coerce(2, "Float"), float) and isinstance(coerce(2, "Float?"), float)
+    assert coerce(2.0, "Int") == 2 and isinstance(coerce(2.0, "Int"), int)
+    assert coerce(True, "Float") is True
+    assert coerce([1, 2, 2], "Set<Int>") == {"1", "2"}
+    assert coerce([2], "Set<Float>") == {"2"}
+    assert coerce({"a": [1]}, "Str") == '{"a":[1]}'
+    messages = {"M": {"name": "M", "fields": [{"name": "tags", "typeName": "Set<Str>"}, {"name": "x", "typeName": "Float"}]}}
+    assert coerce_payload(messages, "M", {"tags": ["b", "a"], "x": 3, "extra": [1]}) == {"tags": {"a", "b"}, "x": 3.0, "extra": [1]}
+    assert coerce_payload(messages, "__timer__:t", {"k": [1]}) == {"k": [1]}
+
+    env = OrgEnvelope("e1", "c1", "Src", "A", "M", {"tags": {"b", "a"}, "x": 3.0})
+    state = ActorInstanceState(fields={"s": {"x"}}, stashed_envelopes=[env])
+    outbox = [{"kind": "emit", "target": "B", "msg_type": "M", "payload": {"tags": {"b", "a"}, "x": 3.0}},
+              {"kind": "irreversible_tool", "idempotency_key": "i", "tool": "T", "op": "o", "args": {"s": {"z"}}}]
+    batch = materialize_batch("org", "A", "k", env, state, outbox, [env], "law", [], None)
+    wire = json.dumps(serialize_actor_entry(PersistedActorEntry("A", "k", state, [batch])))
+    entry = _deserialize_entry(json.loads(wire))
+    assert entry.pending_batches[0]["effects"][0]["envelope"]["payload"]["tags"] == ["a", "b"]
+    assert coerce_payload(messages, "M", entry.state.stashed_envelopes[0].payload)["tags"] == {"a", "b"}

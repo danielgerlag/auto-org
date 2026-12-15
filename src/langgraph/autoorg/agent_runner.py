@@ -78,6 +78,35 @@ def _coerce_args(args: dict[str, Any], decls: list[dict[str, Any]]) -> dict[str,
     return {d["name"]: _coerce_value(args[d["name"]], d["typeName"]) for d in decls}
 
 
+def _as_key(val: Any) -> str | None:
+    if val is None:
+        return None
+    return str(val) or None
+
+
+def pin_agent_correlation_keys(
+    fields: list[dict[str, Any]], inbound_payload: dict[str, Any] | None, args: dict[str, Any]
+) -> str | None:
+    """Pins each outbound `Id` field to the same-named, non-empty inbound field (matches .NET
+    `OrgFabricEngine.PinAgentCorrelationKeys`). Fills omitted values in `args` in place and returns a
+    rejection message when the model chose a different key."""
+    if not inbound_payload:
+        return None
+    for f in fields:
+        if f["typeName"] != "Id" or f["name"] not in inbound_payload:
+            continue
+        pinned = _as_key(inbound_payload[f["name"]])
+        if pinned is None:
+            continue
+        given = _as_key(args.get(f["name"]))
+        if given is None:
+            args[f["name"]] = pinned
+        elif given != pinned:
+            return (f"Rejected: field '{f['name']}' is pinned to the inbound correlation key '{pinned}' "
+                    f"(got '{given}'). Re-emit with {f['name']}='{pinned}'.")
+    return None
+
+
 def _parse_tool_arguments(raw: Any) -> dict[str, Any]:
     if isinstance(raw, dict):
         return raw
@@ -122,6 +151,7 @@ class LangGraphAgentRunner:
         vertex_settings: Any = None,
         github_copilot: OpenAI | None = None,
         github_copilot_settings: Any = None,
+        pin_agent_correlation_keys: bool = True,
         foundry_api_key: str | None = None,
     ):
         self._bundle = bundle
@@ -145,6 +175,7 @@ class LangGraphAgentRunner:
         self._vertex_settings = vertex_settings
         self._github_copilot = github_copilot
         self._github_copilot_settings = github_copilot_settings
+        self._pin_agent_correlation_keys = pin_agent_correlation_keys
         self._bindings = bindings or {}
         self._custom_compactor = custom_compactor
         self._budgets = budgets
@@ -510,6 +541,13 @@ class LangGraphAgentRunner:
 
                 def make_emit_handler(_route=route, _tgt=tgt, _mdecl=mdecl):
                     def _handle(args: dict[str, Any]) -> str:
+                        if self._pin_agent_correlation_keys:
+                            args = dict(args)
+                            rejection = pin_agent_correlation_keys(_mdecl["fields"], payload, args)
+                            if rejection is not None:
+                                self._record_flight(corr_id, f"Agent:{agent_name}", "AGENT_EMIT_REJECTED",
+                                                    f"{_route['msgType']} -> {_tgt}: {rejection}")
+                                return rejection
                         coerced = _coerce_args(args, _mdecl["fields"])
                         emitted_out.append({
                             "envelope_id": next_emit_envelope_id(),
