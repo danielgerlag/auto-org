@@ -620,6 +620,8 @@ public sealed class NamespacedInboxStore(string orgId, IInboxStore inner) : IInb
 
     public Task<bool> CompleteAsync(string scope, string envelopeId, bool outputsComplete, TimeSpan retention, CancellationToken ct = default)
         => inner.CompleteAsync(orgId, envelopeId, outputsComplete, retention, ct);
+    public Task<bool> RenewHandoffAsync(string scope, string envelopeId, TimeSpan lease, CancellationToken ct = default)
+        => inner.RenewHandoffAsync(orgId, envelopeId, lease, ct);
     public Task<InboxEntry?> GetAsync(string scope, string envelopeId, CancellationToken ct = default) => inner.GetAsync(orgId, envelopeId, ct);
     public Task<InboxEntry?> FindByReceiptAsync(string scope, string receiptIdSha256, CancellationToken ct = default) => inner.FindByReceiptAsync(orgId, receiptIdSha256, ct);
     public Task<long?> LanePositionAsync(string scope, string envelopeId, CancellationToken ct = default) => inner.LanePositionAsync(orgId, envelopeId, ct);

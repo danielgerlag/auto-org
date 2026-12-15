@@ -37,7 +37,8 @@ internal sealed class OrleansIngressExecutor(IGrainFactory grains, OrgFabricEngi
                     Sender = env.Sender,
                     Target = env.Target,
                     MsgType = env.MsgType,
-                    PayloadJson = env.Payload.ToDictionary(k => k.Key, k => JsonSerializer.Serialize(k.Value), StringComparer.Ordinal)
+                    PayloadJson = env.Payload.ToDictionary(k => k.Key, k => JsonSerializer.Serialize(k.Value), StringComparer.Ordinal),
+                    InboxRootEnvelopeId = env.EnvelopeId
                 };
                 var outcome = await OrleansOrgRouter.DeliverAsync(grains, actor, key, dto).ConfigureAwait(false);
                 return IngressExecution.Completed(MapOutcome(outcome, actor), podId);

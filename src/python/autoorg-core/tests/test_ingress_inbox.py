@@ -17,7 +17,7 @@ from autoorg_core.inbox_stores import (
 from autoorg_core.ingress_inbox import (
     IngressHandoff, IngressInbox, IngressInboxOptions, IngressRejectedError, IngressSubmission, InboxLimits, InboxOutcome,
     InboxOutput, InboxStatus, InboxTransition, decode_length_prefixed, derive_receipt_id, format_double_r, hash_receipt,
-    agent_thread_key, ingress_lane, lane_target, parse_entry, serialize_entry, sha256_hex, write_json,
+    agent_thread_key, ingress_lane, lane_target, now_ms, parse_entry, serialize_entry, sha256_hex, write_json,
 )
 from autoorg_core.kernel import OrgAclDeniedError, OrgEnvelope
 
@@ -480,6 +480,7 @@ class FakeEngine:
         self.events: list[str] = []
         self.submits: list[tuple[str, bool]] = []
         self.delivered: list[IngressHandoff] = []
+        self.deliver = None
         self._lock = threading.Lock()
 
     def submit_external_with_handoff(self, env, await_forwarded_cascade=False):
@@ -489,6 +490,8 @@ class FakeEngine:
 
     def deliver_pending(self, handoff, await_forwarded_cascade=False):
         self.delivered.append(handoff)
+        if self.deliver is not None:
+            self.deliver(handoff)
         return []
 
     def record_ingress_event(self, correlation_id, kind, detail):
@@ -705,6 +708,72 @@ def test_dispatcher_fails_non_retryable_violations_without_retrying():
         assert "spoof" not in [s for s, _ in engine.submits]
 
 
+@pytest.mark.parametrize("lane_release, skipped, incomplete", [
+    ("handoff", False, False), ("handoff", True, False), ("handoff", False, True),
+    ("completed", False, False), ("completed", True, False)])
+def test_dispatcher_claims_complete_outputs_only_when_this_call_delivered_the_whole_cascade(lane_release, skipped, incomplete):
+    engine = FakeEngine(lambda env: IngressHandoff(InboxOutcome.COMMITTED, root_envelope_id=env.envelope_id, incomplete=incomplete))
+
+    def deliver(handoff):
+        if skipped:
+            handoff.incomplete = True
+
+    engine.deliver = deliver
+    with IngressInbox(engine, InMemoryInboxStore(), {"inbox": "on", "lane_release": lane_release}) as inbox:
+        admit(inbox, "H-1", "K")
+        inbox.start()
+        eventually(lambda: inbox.store.get(inbox.scope, "H-1").status == InboxStatus.COMPLETED, "completion")
+        assert inbox.store.get(inbox.scope, "H-1").outputs_complete is (not skipped and not incomplete)
+
+
+def test_dispatcher_sweep_leaves_a_live_cascade_and_completes_an_abandoned_one():
+    release = threading.Event()
+    engine = FakeEngine(lambda env: IngressHandoff(InboxOutcome.COMMITTED, root_envelope_id=env.envelope_id))
+
+    def deliver(handoff):
+        if handoff.root_envelope_id != "live":
+            raise RuntimeError("deliverer crashed")
+        release.wait(10)
+
+    engine.deliver = deliver
+    with IngressInbox(engine, InMemoryInboxStore(), {"inbox": "on", "lease_sec": 0.3}) as inbox:
+        inbox.dispatcher.handoff_sweep_age_sec = 0.05
+        inbox.dispatcher.housekeeping_interval_sec = 0.05
+        admit(inbox, "live", "K")
+        admit(inbox, "abandoned", "L")
+        inbox.start()
+        swept = inbox.wait_for_terminal("abandoned", 10)
+        assert (swept.status, swept.outputs_complete) == (InboxStatus.COMPLETED, False)
+        time.sleep(1.0)
+        assert inbox.store.get(inbox.scope, "live").status == InboxStatus.HANDED_OFF
+        release.set()
+        done = inbox.wait_for_terminal("live", 10)
+        assert (done.status, done.outputs_complete) == (InboxStatus.COMPLETED, True)
+
+
+def test_inbox_receipts_return_only_outputs_attributed_to_the_entry():
+    def handler(env):
+        engine.on_external_output({"envelope_id": f"out-{env.envelope_id}", "correlation_id": env.correlation_id,
+                                   "sender": "Keyed", "msg_type": "Done", "payload": {"id": env.payload["id"]},
+                                   "root_envelope_id": env.envelope_id})
+        return IngressHandoff(InboxOutcome.COMMITTED, root_envelope_id=env.envelope_id)
+
+    engine = FakeEngine(handler)
+    with IngressInbox(engine, InMemoryInboxStore(), {"inbox": "on"}) as inbox:
+        inbox.start()
+        admitted = []
+        for i, key in ((1, "A"), (2, "B")):
+            env = OrgEnvelope(f"e-{i}", "shared", "Client", "Keyed", "Ping", {"id": key})
+            admitted.append(inbox.admit(IngressSubmission(env, sha256_hex(key), "pod")))
+            assert inbox.wait_for_terminal(f"e-{i}", 10).status == InboxStatus.COMPLETED
+        for a, key in zip(admitted, ("A", "B")):
+            receipt = inbox.receipt(inbox.find_by_receipt(a.receipt_id), a.receipt_id)
+            assert [o["payload"]["id"] for o in receipt["externalOutputs"]] == [key] and receipt["outputsComplete"] is True
+        inbox.store.append_output(inbox.scope, InboxOutput("reaped", "shared", "Keyed", "Done", {"id": "A"}, now_ms()))
+        receipt = inbox.receipt(inbox.find_by_receipt(admitted[0].receipt_id), admitted[0].receipt_id)
+        assert [o["payload"]["id"] for o in receipt["externalOutputs"]] == ["A"] and receipt["outputsComplete"] is False
+
+
 @pytest.mark.parametrize("lane_release", ["handoff", "completed"])
 def test_dispatcher_fails_a_root_the_receivers_budget_refused(lane_release):
     engine = FakeEngine(lambda env: IngressHandoff(InboxOutcome.BUDGET_EXCEEDED))
@@ -798,7 +867,7 @@ def test_inbox_logs_outputs_from_the_engine_hook_and_rejects_conflicts_and_full_
         assert (scope_full.value.status_code, scope_full.value.code) == (503, "scope_full")
 
         engine.on_external_output({"envelope_id": "out-1", "correlation_id": "c-O-1", "sender": "Keyed", "msg_type": "Done",
-                                   "payload": {"n": 1}})
+                                   "payload": {"n": 1}, "root_envelope_id": "O-1"})
         assert len(calls) == 1
         e = inbox.store.get(inbox.scope, "O-1")
         assert [(o.sender, o.msg_type, o.payload) for o in inbox.outputs_for(e)] == [("Keyed", "Done", {"n": 1})]

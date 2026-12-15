@@ -938,6 +938,8 @@ class PostgresInboxStore:
                     PRIMARY KEY (scope, envelope_id)
                 );
                 CREATE INDEX IF NOT EXISTS autoorg_inbox_outputs_corr ON autoorg_inbox_outputs (scope, correlation_id, emitted_at);
+                ALTER TABLE autoorg_inbox_outputs ADD COLUMN IF NOT EXISTS root_envelope_id TEXT NULL;
+                CREATE INDEX IF NOT EXISTS autoorg_inbox_outputs_root ON autoorg_inbox_outputs (scope, root_envelope_id) WHERE root_envelope_id IS NOT NULL;
                 CREATE TABLE IF NOT EXISTS autoorg_inbox_scopes (
                     scope TEXT PRIMARY KEY,
                     secret BYTEA NOT NULL
@@ -1195,8 +1197,16 @@ class PostgresInboxStore:
             if e is None or e.status != InboxStatus.HANDED_OFF:
                 return False
             now = now_ms()
-            self._write(conn, replace(e, status=InboxStatus.COMPLETED, outputs_complete=outputs_complete, completed_at_ms=now,
-                                      expires_at_ms=now + self._ms(retention_sec)))
+            self._write(conn, replace(e, status=InboxStatus.COMPLETED, outputs_complete=outputs_complete, next_attempt_at_ms=None,
+                                      completed_at_ms=now, expires_at_ms=now + self._ms(retention_sec)))
+            return True
+
+    def renew_handoff(self, scope: str, envelope_id: str, lease_sec: float) -> bool:
+        with self._connect() as conn:
+            e = self._load(conn, scope, envelope_id, for_update=True)
+            if e is None or e.status != InboxStatus.HANDED_OFF:
+                return False
+            self._write(conn, replace(e, next_attempt_at_ms=now_ms() + self._ms(lease_sec)))
             return True
 
     def get(self, scope: str, envelope_id: str) -> InboxEntry | None:
@@ -1307,9 +1317,10 @@ class PostgresInboxStore:
         with self._connect(autocommit=True) as conn:
             conn.execute(
                 """
-                INSERT INTO autoorg_inbox_outputs (scope, envelope_id, correlation_id, output_json, emitted_at)
-                VALUES (%s, %s, %s, %s::jsonb, %s) ON CONFLICT (scope, envelope_id) DO NOTHING
-                """, (scope, output.envelope_id, output.correlation_id, serialize_output(output), self._dt(output.emitted_at_ms)))
+                INSERT INTO autoorg_inbox_outputs (scope, envelope_id, correlation_id, output_json, emitted_at, root_envelope_id)
+                VALUES (%s, %s, %s, %s::jsonb, %s, %s) ON CONFLICT (scope, envelope_id) DO NOTHING
+                """, (scope, output.envelope_id, output.correlation_id, serialize_output(output), self._dt(output.emitted_at_ms),
+                      output.root_envelope_id))
 
     def list_outputs(self, scope: str, correlation_id: str, since_ms: int) -> list[InboxOutput]:
         with self._connect(autocommit=True) as conn:
@@ -1326,13 +1337,14 @@ class PostgresInboxStore:
                 """
                 SELECT envelope_id FROM autoorg_inbox_entries
                 WHERE scope=%s AND status='handed_off' AND handed_off_at <= NOW() - (%s * INTERVAL '1 millisecond')
+                    AND (next_attempt_at IS NULL OR next_attempt_at <= NOW())
                 LIMIT 1000 FOR UPDATE SKIP LOCKED
                 """, (scope, float(older_than_sec) * 1000.0)).fetchall()]
             now = now_ms()
             for envelope_id in ids:
                 e = self._load(conn, scope, envelope_id)
-                self._write(conn, replace(e, status=InboxStatus.COMPLETED, outputs_complete=False, completed_at_ms=now,
-                                          expires_at_ms=now + self._ms(retention_sec)))
+                self._write(conn, replace(e, status=InboxStatus.COMPLETED, outputs_complete=False, next_attempt_at_ms=None,
+                                          completed_at_ms=now, expires_at_ms=now + self._ms(retention_sec)))
             return len(ids)
 
     def purge_expired(self, output_retention_sec: float, max_count: int) -> int:

@@ -659,11 +659,21 @@ class DocumentInboxStore(InboxStore):
             if e is None or e.status != InboxStatus.HANDED_OFF:
                 return False
             now = self._now()
-            done = replace(e, status=InboxStatus.COMPLETED, outputs_complete=outputs_complete, completed_at_ms=now,
-                           expires_at_ms=now + _ms(retention_sec))
+            done = replace(e, status=InboxStatus.COMPLETED, outputs_complete=outputs_complete, next_attempt_at_ms=None,
+                           completed_at_ms=now, expires_at_ms=now + _ms(retention_sec))
             if self._docs.try_batch(self.lane_pk(scope, e.lane_key), [("replace", self.entry_id(envelope_id), self._entry_fields(done), etag)]):
                 return True
         raise self._contended("completion")
+
+    def renew_handoff(self, scope: str, envelope_id: str, lease_sec: float) -> bool:
+        for _ in range(self._MAX_ATTEMPTS):
+            e, etag = self._find(scope, envelope_id)
+            if e is None or e.status != InboxStatus.HANDED_OFF:
+                return False
+            renewed = replace(e, next_attempt_at_ms=self._now() + _ms(lease_sec))
+            if self._docs.try_batch(self.lane_pk(scope, e.lane_key), [("replace", self.entry_id(envelope_id), self._entry_fields(renewed), etag)]):
+                return True
+        raise self._contended("handoff renewal")
 
     def get(self, scope: str, envelope_id: str) -> InboxEntry | None:
         return self._find(scope, envelope_id)[0]
@@ -788,9 +798,9 @@ class DocumentInboxStore(InboxStore):
         swept = 0
         for d in self._entries(scope, (("status", "eq", InboxStatus.HANDED_OFF), ("handedOffAtMs", "le", now - _ms(older_than_sec)))):
             e = self._load(d)
-            if e.status != InboxStatus.HANDED_OFF:
+            if e.status != InboxStatus.HANDED_OFF or (e.next_attempt_at_ms is not None and e.next_attempt_at_ms > now):
                 continue
-            done = replace(e, status=InboxStatus.COMPLETED, outputs_complete=False, completed_at_ms=now,
+            done = replace(e, status=InboxStatus.COMPLETED, outputs_complete=False, next_attempt_at_ms=None, completed_at_ms=now,
                            expires_at_ms=now + _ms(retention_sec))
             if self._docs.try_batch(d.pk, [("replace", d.id, self._entry_fields(done), d.etag)]):
                 swept += 1

@@ -312,7 +312,8 @@ class AutoOrgVisualizerServer:
         if not inbox_enabled_for(mode, bindings.get("actors")):
             return None
         from .ingress_inbox import acquire_shared_inbox
-        return acquire_shared_inbox(self.engine, lambda: self.engine.create_ingress_inbox(pod_id="visualizer"))
+        # The visualizer runs no stale-batch reaper, so the inbox recovers the outbox itself.
+        return acquire_shared_inbox(self.engine, lambda: self.engine.create_ingress_inbox(pod_id="visualizer", recover_outboxes=True))
 
     def publish_queue(self) -> None:
         """Broadcasts `ingress_queue` (depth and oldest entry age) when it changed since the last broadcast."""

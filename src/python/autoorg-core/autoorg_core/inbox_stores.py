@@ -62,6 +62,11 @@ class InboxStore:
         """Idempotent `handed_off -> completed`."""
         raise NotImplementedError
 
+    def renew_handoff(self, scope: str, envelope_id: str, lease_sec: float) -> bool:
+        """Heartbeat of the worker draining a `handed_off` entry's cascade: its `next_attempt_at` becomes the worker's lease
+        deadline, and `sweep_handed_off` leaves the entry alone until that passes. False when not handed off."""
+        raise NotImplementedError
+
     def get(self, scope: str, envelope_id: str) -> InboxEntry | None:
         raise NotImplementedError
 
@@ -95,10 +100,12 @@ class InboxStore:
         raise NotImplementedError
 
     def list_outputs(self, scope: str, correlation_id: str, since_ms: int) -> list[InboxOutput]:
+        """Outputs of one correlation emitted since `since_ms`, attributed or not; callers filter by root."""
         raise NotImplementedError
 
     def sweep_handed_off(self, scope: str, older_than_sec: float, retention_sec: float) -> int:
-        """Completes entries stuck in `handed_off` longer than `older_than_sec` with `outputs_complete = False`."""
+        """Completes entries stuck in `handed_off` longer than `older_than_sec`, whose cascade worker's lease
+        (`renew_handoff`) expired or was never taken, with `outputs_complete = False`."""
         raise NotImplementedError
 
     def purge_expired(self, output_retention_sec: float, max_count: int) -> int:
@@ -447,8 +454,16 @@ class LocalInboxStore(InboxStore):
             if e is None or e.status != InboxStatus.HANDED_OFF:
                 return False
             now = self._now()
-            self._put(replace(e, status=InboxStatus.COMPLETED, outputs_complete=outputs_complete, completed_at_ms=now,
-                              expires_at_ms=now + _ms(retention_sec)))
+            self._put(replace(e, status=InboxStatus.COMPLETED, outputs_complete=outputs_complete, next_attempt_at_ms=None,
+                              completed_at_ms=now, expires_at_ms=now + _ms(retention_sec)))
+            return True
+
+    def renew_handoff(self, scope: str, envelope_id: str, lease_sec: float) -> bool:
+        with self._tx():
+            e = self._entries.get((scope, envelope_id))
+            if e is None or e.status != InboxStatus.HANDED_OFF:
+                return False
+            self._put(replace(e, next_attempt_at_ms=self._now() + _ms(lease_sec)))
             return True
 
     def get(self, scope: str, envelope_id: str) -> InboxEntry | None:
@@ -566,10 +581,11 @@ class LocalInboxStore(InboxStore):
             now = self._now()
             cutoff = now - _ms(older_than_sec)
             stuck = [e for e in self._entries.values() if e.scope == scope and e.status == InboxStatus.HANDED_OFF
-                     and e.handed_off_at_ms is not None and e.handed_off_at_ms <= cutoff]
+                     and e.handed_off_at_ms is not None and e.handed_off_at_ms <= cutoff
+                     and (e.next_attempt_at_ms is None or e.next_attempt_at_ms <= now)]
             for e in stuck:
-                self._put(replace(e, status=InboxStatus.COMPLETED, outputs_complete=False, completed_at_ms=now,
-                                  expires_at_ms=now + _ms(retention_sec)))
+                self._put(replace(e, status=InboxStatus.COMPLETED, outputs_complete=False, next_attempt_at_ms=None,
+                                  completed_at_ms=now, expires_at_ms=now + _ms(retention_sec)))
             return len(stuck)
 
     def purge_expired(self, output_retention_sec: float, max_count: int) -> int:

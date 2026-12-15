@@ -72,6 +72,9 @@ public sealed class OrleansInboxStore(IGrainFactory grains, OrleansInboxSettings
     public Task<bool> CompleteAsync(string scope, string envelopeId, bool outputsComplete, TimeSpan retention, CancellationToken ct = default)
         => Task.FromResult(false);
 
+    public Task<bool> RenewHandoffAsync(string scope, string envelopeId, TimeSpan lease, CancellationToken ct = default)
+        => Task.FromResult(false);
+
     public async Task<InboxEntry?> GetAsync(string scope, string envelopeId, CancellationToken ct = default)
         => Parse(await Receipt(scope, envelopeId).GetAsync().ConfigureAwait(false));
 

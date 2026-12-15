@@ -342,7 +342,17 @@ public abstract class LocalInboxStore : IInboxStore
         {
             if (!_entries.TryGetValue((scope, envelopeId), out var e) || e.Status != InboxStatus.HandedOff) return Task.FromResult(false);
             var now = Now;
-            Put(e with { Status = InboxStatus.Completed, OutputsComplete = outputsComplete, CompletedAtUtc = now, ExpiresAtUtc = now + retention });
+            Put(e with { Status = InboxStatus.Completed, OutputsComplete = outputsComplete, NextAttemptAtUtc = null, CompletedAtUtc = now, ExpiresAtUtc = now + retention });
+            return Task.FromResult(true);
+        }
+    }
+
+    public Task<bool> RenewHandoffAsync(string scope, string envelopeId, TimeSpan lease, CancellationToken ct = default)
+    {
+        lock (_gate)
+        {
+            if (!_entries.TryGetValue((scope, envelopeId), out var e) || e.Status != InboxStatus.HandedOff) return Task.FromResult(false);
+            Put(e with { NextAttemptAtUtc = Now + lease });
             return Task.FromResult(true);
         }
     }
@@ -492,9 +502,10 @@ public abstract class LocalInboxStore : IInboxStore
         lock (_gate)
         {
             var now = Now;
-            var stuck = _entries.Values.Where(e => e.Scope == scope && e.Status == InboxStatus.HandedOff && e.HandedOffAtUtc <= now - olderThan).ToList();
+            var stuck = _entries.Values.Where(e => e.Scope == scope && e.Status == InboxStatus.HandedOff && e.HandedOffAtUtc <= now - olderThan
+                && !(e.NextAttemptAtUtc > now)).ToList();
             foreach (var e in stuck)
-                Put(e with { Status = InboxStatus.Completed, OutputsComplete = false, CompletedAtUtc = now, ExpiresAtUtc = now + retention });
+                Put(e with { Status = InboxStatus.Completed, OutputsComplete = false, NextAttemptAtUtc = null, CompletedAtUtc = now, ExpiresAtUtc = now + retention });
             return Task.FromResult(stuck.Count);
         }
     }

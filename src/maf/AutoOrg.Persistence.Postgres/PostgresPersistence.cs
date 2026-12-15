@@ -1533,6 +1533,8 @@ public sealed class PostgresInboxStore : IInboxStore, IDisposable
                 PRIMARY KEY (scope, envelope_id)
             );
             CREATE INDEX IF NOT EXISTS autoorg_inbox_outputs_corr ON autoorg_inbox_outputs (scope, correlation_id, emitted_at);
+            ALTER TABLE autoorg_inbox_outputs ADD COLUMN IF NOT EXISTS root_envelope_id TEXT NULL;
+            CREATE INDEX IF NOT EXISTS autoorg_inbox_outputs_root ON autoorg_inbox_outputs (scope, root_envelope_id) WHERE root_envelope_id IS NOT NULL;
             CREATE TABLE IF NOT EXISTS autoorg_inbox_scopes (
                 scope TEXT PRIMARY KEY,
                 secret BYTEA NOT NULL
@@ -1861,7 +1863,16 @@ public sealed class PostgresInboxStore : IInboxStore, IDisposable
             var e = await LoadEntryAsync(conn, tx, scope, envelopeId, forUpdate: true, ct).ConfigureAwait(false);
             if (e is null || e.Status != InboxStatus.HandedOff) return false;
             var now = InboxEntryCodec.Truncate(DateTimeOffset.UtcNow);
-            await WriteEntryAsync(conn, tx, e with { Status = InboxStatus.Completed, OutputsComplete = outputsComplete, CompletedAtUtc = now, ExpiresAtUtc = now + retention }, ct).ConfigureAwait(false);
+            await WriteEntryAsync(conn, tx, e with { Status = InboxStatus.Completed, OutputsComplete = outputsComplete, NextAttemptAtUtc = null, CompletedAtUtc = now, ExpiresAtUtc = now + retention }, ct).ConfigureAwait(false);
+            return true;
+        }, ct);
+
+    public Task<bool> RenewHandoffAsync(string scope, string envelopeId, TimeSpan lease, CancellationToken ct = default)
+        => TxAsync(async (conn, tx) =>
+        {
+            var e = await LoadEntryAsync(conn, tx, scope, envelopeId, forUpdate: true, ct).ConfigureAwait(false);
+            if (e is null || e.Status != InboxStatus.HandedOff) return false;
+            await WriteEntryAsync(conn, tx, e with { NextAttemptAtUtc = InboxEntryCodec.Truncate(DateTimeOffset.UtcNow + lease) }, ct).ConfigureAwait(false);
             return true;
         }, ct);
 
@@ -2008,9 +2019,9 @@ public sealed class PostgresInboxStore : IInboxStore, IDisposable
         await using var conn = _db.CreateConnection();
         await conn.OpenAsync(ct).ConfigureAwait(false);
         await using var cmd = Cmd("""
-            INSERT INTO autoorg_inbox_outputs (scope, envelope_id, correlation_id, output_json, emitted_at)
-            VALUES (@s, @e, @c, @j::jsonb, @t) ON CONFLICT (scope, envelope_id) DO NOTHING
-            """, conn, null, ("s", scope), ("e", output.EnvelopeId), ("c", output.CorrelationId),
+            INSERT INTO autoorg_inbox_outputs (scope, envelope_id, correlation_id, output_json, emitted_at, root_envelope_id)
+            VALUES (@s, @e, @c, @j::jsonb, @t, @root) ON CONFLICT (scope, envelope_id) DO NOTHING
+            """, conn, null, "root", output.RootEnvelopeId, ("s", scope), ("e", output.EnvelopeId), ("c", output.CorrelationId),
             ("j", InboxEntryCodec.SerializeOutput(output)), ("t", Ts(output.EmittedAtUtc)));
         await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
     }
@@ -2036,6 +2047,7 @@ public sealed class PostgresInboxStore : IInboxStore, IDisposable
             await using (var pick = Cmd("""
                 SELECT envelope_id FROM autoorg_inbox_entries
                 WHERE scope=@s AND status='handed_off' AND handed_off_at <= NOW() - (@ms * INTERVAL '1 millisecond')
+                    AND (next_attempt_at IS NULL OR next_attempt_at <= NOW())
                 LIMIT 1000 FOR UPDATE SKIP LOCKED
                 """, conn, tx, ("s", scope), ("ms", olderThan.TotalMilliseconds)))
             await using (var r = await pick.ExecuteReaderAsync(ct).ConfigureAwait(false))
@@ -2044,7 +2056,7 @@ public sealed class PostgresInboxStore : IInboxStore, IDisposable
             foreach (var id in ids)
             {
                 var e = (await LoadEntryAsync(conn, tx, scope, id, forUpdate: false, ct).ConfigureAwait(false))!;
-                await WriteEntryAsync(conn, tx, e with { Status = InboxStatus.Completed, OutputsComplete = false, CompletedAtUtc = now, ExpiresAtUtc = now + retention }, ct).ConfigureAwait(false);
+                await WriteEntryAsync(conn, tx, e with { Status = InboxStatus.Completed, OutputsComplete = false, NextAttemptAtUtc = null, CompletedAtUtc = now, ExpiresAtUtc = now + retention }, ct).ConfigureAwait(false);
             }
             return ids.Count;
         }, ct);

@@ -360,9 +360,18 @@ internal static class InboxStoreContract
         Assert.Equal(2, only.Payload["n"]);
         Assert.Equal(1.0, only.Payload["x"]);
         Assert.Empty(await b.ListOutputsAsync(scope, "corr-m", DateTimeOffset.UtcNow.AddMinutes(1)));
+        await a.AppendOutputAsync(scope, output with { EnvelopeId = "out-3", RootEnvelopeId = "m1" });
+        Assert.Equal([null, "m1"], (await b.ListOutputsAsync(scope, "corr-m", since)).OrderBy(o => o.EnvelopeId, StringComparer.Ordinal).Select(o => o.RootEnvelopeId));
 
         var claim = (await a.TryClaimLaneAsync(scope, "M", "o", Lease))!;
+        Assert.False(await a.RenewHandoffAsync(scope, "m1", Lease));
         Assert.True(await a.TransitionAsync(claim, new InboxTransition.HandOff(InboxOutcome.Committed, "pod-a")));
+        await Task.Delay(50);
+        // A cascade worker still renewing its lease keeps the entry; once the lease lapses the sweep completes it.
+        Assert.True(await a.RenewHandoffAsync(scope, "m1", TimeSpan.FromMinutes(5)));
+        Assert.Equal(0, await b.SweepHandedOffAsync(scope, TimeSpan.Zero, TimeSpan.Zero));
+        Assert.Equal(InboxStatus.HandedOff, (await b.GetAsync(scope, "m1"))!.Status);
+        Assert.True(await a.RenewHandoffAsync(scope, "m1", TimeSpan.Zero));
         await Task.Delay(50);
         Assert.Equal(1, await b.SweepHandedOffAsync(scope, TimeSpan.Zero, TimeSpan.Zero));
         var swept = (await a.GetAsync(scope, "m1"))!;
@@ -1086,6 +1095,8 @@ public sealed partial class IngressInboxTests
             Submits.Enqueue((envelope.EnvelopeId, awaitForwardedCascade));
             return Handler(envelope, ct);
         }
+        public Func<IngressHandoff, CancellationToken, Task<bool>> Deliver { get; set; } = (_, _) => Task.FromResult(true);
+        public Task<bool> DeliverPendingAsync(IngressHandoff handoff, CancellationToken ct = default, bool awaitForwardedCascade = false) => Deliver(handoff, ct);
         public void RecordIngressEvent(string correlationId, string kind, string detail) => Events.Enqueue(kind);
     }
 #pragma warning restore CS0067
@@ -1156,6 +1167,7 @@ public sealed partial class IngressInboxTests
         public virtual Task<bool> TransitionAsync(InboxClaim claim, InboxTransition transition, CancellationToken ct = default) => inner.TransitionAsync(claim, transition, ct);
         public virtual Task ReleaseAsync(InboxClaim claim, CancellationToken ct = default) => inner.ReleaseAsync(claim, ct);
         public virtual Task<bool> CompleteAsync(string scope, string envelopeId, bool outputsComplete, TimeSpan retention, CancellationToken ct = default) => inner.CompleteAsync(scope, envelopeId, outputsComplete, retention, ct);
+        public virtual Task<bool> RenewHandoffAsync(string scope, string envelopeId, TimeSpan lease, CancellationToken ct = default) => inner.RenewHandoffAsync(scope, envelopeId, lease, ct);
         public virtual Task<InboxEntry?> GetAsync(string scope, string envelopeId, CancellationToken ct = default) => inner.GetAsync(scope, envelopeId, ct);
         public virtual Task<InboxEntry?> FindByReceiptAsync(string scope, string receiptIdSha256, CancellationToken ct = default) => inner.FindByReceiptAsync(scope, receiptIdSha256, ct);
         public virtual Task<long?> LanePositionAsync(string scope, string envelopeId, CancellationToken ct = default) => inner.LanePositionAsync(scope, envelopeId, ct);
@@ -1348,6 +1360,127 @@ public sealed partial class IngressInboxTests
         Assert.Equal((InboxStatus.Failed, InboxOutcome.BudgetExceeded, 1), (failed.Status, failed.Outcome, failed.Attempts));
         Assert.Equal(422, IngressInbox.TerminalStatusCode(failed));
         Assert.Equal("Budget exceeded for correlation 'c-over' at 'Keyed'.", IngressInbox.PublicError(failed));
+    }
+
+    [Theory]
+    [InlineData("handoff", false, false)]
+    [InlineData("handoff", true, true)]
+    [InlineData("completed", false, false)]
+    [InlineData("completed", true, true)]
+    [InlineData("handoff", true, false)]
+    public async Task Dispatcher_ClaimsCompleteOutputsOnlyWhenThisCallDeliveredTheWholeCascade(string laneRelease, bool delivered, bool incomplete)
+    {
+        var engine = new FakeEngine(Bundle(LaneSource))
+        {
+            Handler = (env, _) => Task.FromResult(new IngressHandoff(InboxOutcome.Committed, [], "", RootEnvelopeId: env.EnvelopeId, Incomplete: incomplete)),
+            Deliver = (_, _) => Task.FromResult(delivered)
+        };
+        await using var inbox = new IngressInbox(engine, new InMemoryInboxStore(), new IngressBindingEntry(Inbox: "on", LaneRelease: laneRelease));
+        await Admit(inbox, "H-1", "K");
+        inbox.Start();
+        await EventuallyAsync(async () => (await inbox.Store.GetAsync(inbox.Scope, "H-1"))?.Status == InboxStatus.Completed, "completion");
+        var done = (await inbox.Store.GetAsync(inbox.Scope, "H-1"))!;
+        Assert.Equal(delivered && !incomplete, done.OutputsComplete);
+    }
+
+    [Fact]
+    public async Task Dispatcher_SweepLeavesALiveCascade_AndCompletesAnAbandonedOne()
+    {
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var engine = new FakeEngine(Bundle(LaneSource))
+        {
+            Handler = (env, _) => Task.FromResult(new IngressHandoff(InboxOutcome.Committed, [], "", RootEnvelopeId: env.EnvelopeId)),
+            Deliver = async (h, ct) =>
+            {
+                if (h.RootEnvelopeId != "live") throw new InvalidOperationException("deliverer crashed");
+                await release.Task.WaitAsync(ct);
+                return true;
+            }
+        };
+        await using var inbox = new IngressInbox(engine, new InMemoryInboxStore(), new IngressBindingEntry(Inbox: "on", LeaseSeconds: 0.3));
+        inbox.Dispatcher.HandoffSweepAge = TimeSpan.FromMilliseconds(50);
+        inbox.Dispatcher.HousekeepingInterval = TimeSpan.FromMilliseconds(50);
+        await Admit(inbox, "live", "K");
+        await Admit(inbox, "abandoned", "L");
+        inbox.Start();
+        var swept = (await inbox.WaitForTerminalAsync("abandoned", TimeSpan.FromSeconds(10)))!;
+        Assert.Equal((InboxStatus.Completed, false), (swept.Status, swept.OutputsComplete));
+        await Task.Delay(1000);
+        Assert.Equal(InboxStatus.HandedOff, (await inbox.Store.GetAsync(inbox.Scope, "live"))!.Status);
+        release.TrySetResult();
+        var done = (await inbox.WaitForTerminalAsync("live", TimeSpan.FromSeconds(10)))!;
+        Assert.Equal((InboxStatus.Completed, true), (done.Status, done.OutputsComplete));
+    }
+
+    [Fact]
+    public async Task Handoff_ReportsSkippedBatches_AndDuplicateReplaysWhoseFirstDeliveryIsPending()
+    {
+        var tool = new BlockingTool();
+        tool.Release.TrySetResult();
+        await using var engine = new OrgFabricEngine(Bundle(CascadeSource), ProofPolicy.DevBfs, Config(), [tool], new AutoApproveHumanHandler());
+        var env = new OrgEnvelope("env-skip", "c-skip", "Client", "Front", "Kick", Id("K"));
+        var handoff = await engine.SubmitExternalWithHandoffAsync(env);
+        Assert.Equal((env.EnvelopeId, false), (handoff.RootEnvelopeId, handoff.Incomplete));
+        var batch = Assert.Single(handoff.Pending).Batch;
+        Assert.True(await engine.ActorStore.TryClaimBatchAsync("Front", "K", batch.BatchId, "other-deliverer", TimeSpan.FromMinutes(1)));
+        Assert.False(await engine.DeliverPendingAsync(handoff));
+
+        var replay = await engine.SubmitExternalWithHandoffAsync(env);
+        Assert.Equal((InboxOutcome.DuplicateIgnored, true), (replay.Outcome, replay.Incomplete));
+
+        await engine.ActorStore.ReleaseBatchClaimAsync("Front", "K", batch.BatchId, "other-deliverer");
+        Assert.True(await engine.DeliverPendingAsync(handoff));
+        Assert.False((await engine.SubmitExternalWithHandoffAsync(env)).Incomplete);
+    }
+
+    [Fact]
+    public async Task Inbox_ReceiptsReturnOnlyTheEntrysOwnOutputs_WhenAnotherClientReusesItsCorrelationId()
+    {
+        var tool = new BlockingTool();
+        tool.Release.TrySetResult();
+        await using var engine = new OrgFabricEngine(Bundle(CascadeSource), ProofPolicy.DevBfs, Config(), [tool], new AutoApproveHumanHandler());
+        await using var inbox = new IngressInbox(engine, new InMemoryInboxStore(), new IngressBindingEntry(Inbox: "on"));
+        inbox.Start();
+        var mine = await inbox.AdmitAsync(new IngressSubmission(new OrgEnvelope("a-1", "shared", "Client", "Front", "Kick", Id("A")), "ha", "pod"));
+        Assert.Equal(InboxStatus.Completed, (await inbox.WaitForTerminalAsync("a-1", TimeSpan.FromSeconds(10)))!.Status);
+        var theirs = await inbox.AdmitAsync(new IngressSubmission(new OrgEnvelope("b-1", "shared", "Client", "Front", "Kick", Id("B")), "hb", "pod"));
+        Assert.Equal(InboxStatus.Completed, (await inbox.WaitForTerminalAsync("b-1", TimeSpan.FromSeconds(10)))!.Status);
+
+        foreach (var (receiptId, id) in new[] { (mine.ReceiptId, "A"), (theirs.ReceiptId, "B") })
+        {
+            var receipt = await inbox.ReceiptAsync((await inbox.FindByReceiptAsync(receiptId))!, receiptId);
+            var output = Assert.Single((IEnumerable<Dictionary<string, object?>>)receipt["externalOutputs"]!);
+            Assert.Equal(id, ((IReadOnlyDictionary<string, object?>)output["payload"]!)["id"]);
+            Assert.Equal(true, receipt["outputsComplete"]);
+        }
+
+        // An output the reaper delivered without an inbox root belongs to no receipt, and no receipt can claim it has all of them.
+        await inbox.Store.AppendOutputAsync(inbox.Scope, new InboxOutput("reaped", "shared", "Slow", "Done", Id("A"), InboxEntryCodec.Truncate(DateTimeOffset.UtcNow)));
+        var after = await inbox.ReceiptAsync((await inbox.FindByReceiptAsync(mine.ReceiptId))!, mine.ReceiptId);
+        Assert.Single((IEnumerable<Dictionary<string, object?>>)after["externalOutputs"]!);
+        Assert.Equal(false, after["outputsComplete"]);
+    }
+
+    private sealed class FailsOnceTool : IOrgToolAdapter
+    {
+        private int _calls;
+        public string ToolName => "SlowApi";
+        public Task<object?> InvokeAsync(string opName, OrgCallContext ctx, IReadOnlyDictionary<string, object?> args, CancellationToken ct = default)
+            => Interlocked.Increment(ref _calls) == 1
+                ? throw new InvalidOperationException("transient tool outage")
+                : Task.FromResult<object?>("OK");
+    }
+
+    [Fact]
+    public async Task Inbox_ThatOwnsRecovery_RedeliversACascadeWhoseDeliveryFailedAfterTheHandoff()
+    {
+        await using var engine = new OrgFabricEngine(Bundle(CascadeSource), ProofPolicy.DevBfs, Config(), [new FailsOnceTool()], new AutoApproveHumanHandler());
+        await using var inbox = new IngressInbox(engine, new InMemoryInboxStore(), new IngressBindingEntry(Inbox: "on"), recoverOutboxes: true);
+        inbox.Start();
+        await inbox.AdmitAsync(new IngressSubmission(new OrgEnvelope("r-1", "c-r", "Client", "Front", "Kick", Id("R")), "hr", "pod"));
+        await EventuallyAsync(async () => (await inbox.Store.GetAsync(inbox.Scope, "r-1"))?.Status == InboxStatus.HandedOff, "the handoff");
+        await Eventually(() => engine.GetActorState("Slow", "R") is { } s && Equals(s["done"], 1), "the reaper to redeliver the cascade", timeoutMs: 20_000);
+        Assert.Single(engine.GetExternalOutputs("c-r"));
     }
 
     [Fact]

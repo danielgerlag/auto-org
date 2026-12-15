@@ -23,6 +23,9 @@ internal static class ClusterDeliverHop
         var forwardedIngressRoot = obj["ingressRoot"]?.GetValue<bool>() ?? false;
         var awaitCascade = obj["awaitCascade"]?.GetValue<bool>() ?? false;
         var inboxRoot = obj["inboxRoot"]?.GetValue<bool>() ?? false;
+        // Outputs of this hop's cascade belong to the inbox entry that started it on another pod.
+        if (obj["inboxRootEnvelopeId"]?.GetValue<string>() is { Length: > 0 } rootEnvelopeId)
+            engine.InboxRootEnvelopeId = rootEnvelopeId;
 
         if (awaitCascade && !forwardedIngressRoot)
         {

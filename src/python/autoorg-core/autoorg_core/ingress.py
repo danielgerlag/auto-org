@@ -629,17 +629,18 @@ class OrgHttpIngressServer:
         mode = str((cfg or {}).get("inbox", "auto")).strip()
         if mode not in ("on", "auto"):
             return None
+        # This host runs no stale-batch reaper, so the inbox recovers the outbox itself.
         if store is not None:
-            return (self.engine.create_ingress_inbox(store, ingress=cfg) if hasattr(self.engine, "create_ingress_inbox")
-                    else IngressInbox(self.engine, store, cfg))
+            return (self.engine.create_ingress_inbox(store, ingress=cfg, recover_outboxes=True)
+                    if hasattr(self.engine, "create_ingress_inbox") else IngressInbox(self.engine, store, cfg, recover_outboxes=True))
         if not hasattr(self.engine, "create_ingress_inbox"):
             from .inbox_stores import InMemoryInboxStore
-            return IngressInbox(self.engine, InMemoryInboxStore(), cfg, owns_store=True)
+            return IngressInbox(self.engine, InMemoryInboxStore(), cfg, owns_store=True, recover_outboxes=True)
         from .inbox_stores import inbox_enabled_for
         if not inbox_enabled_for(mode, bindings.get("actors")):
             return None
         self._shared_inbox = True
-        return acquire_shared_inbox(self.engine, lambda: self.engine.create_ingress_inbox(ingress=cfg))
+        return acquire_shared_inbox(self.engine, lambda: self.engine.create_ingress_inbox(ingress=cfg, recover_outboxes=True))
 
     def start(self) -> None:
         if self.inbox is not None:

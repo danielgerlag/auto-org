@@ -134,7 +134,8 @@ class OrgClusterRouter:
         on_outcome: Callable[[str | None], None] | None = None,
     ) -> tuple[bool, str]:
         """Forwards to the owner's `/internal/deliver`. `await_cascade` asks the owner to answer only after the hop's
-        whole cascade; `inbox_root` lets it complete the shared inbox entry. `on_outcome` receives `X-AutoOrg-Outcome`."""
+        whole cascade; `inbox_root` lets it complete the shared inbox entry, and `inbox_root_envelope_id` attributes the
+        hop's External outputs to the inbox entry whose cascade it belongs to. `on_outcome` receives `X-AutoOrg-Outcome`."""
         last_err: Exception | None = None
         for attempt in range(4):
             owner, is_local, _ = self.resolve_owner(actor_name, entity_key, force_refresh=(attempt > 0))
@@ -152,6 +153,7 @@ class OrgClusterRouter:
                 "ingressRoot": bool(envelope.get("ingress_root", False)),
                 "awaitCascade": bool(envelope.get("await_cascade", False)),
                 "inboxRoot": bool(envelope.get("inbox_root", False)),
+                "inboxRootEnvelopeId": envelope.get("inbox_root_envelope_id"),
                 "ingressPod": ingress_pod,
                 "routedBy": self.self_peer_id,
             }).encode("utf-8")

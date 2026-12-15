@@ -324,6 +324,70 @@ def test_http_server_and_visualizer_share_one_inbox_and_both_see_parked_gates(tm
         assert shared._closed
 
 
+def test_handoff_reports_skipped_batches_and_duplicate_replays_whose_first_delivery_is_pending(tmp_path):
+    with AutoOrgLangGraphEngine(_receiver_bundle(), _config(tmp_path), tools={"PayoutApi": lambda *a: None}) as engine:
+        handoff = engine.submit_external_with_handoff(_pay("env-skip", "c-skip"))
+        assert (handoff.root_envelope_id, handoff.incomplete) == ("env-skip", False)
+        ((_, _, batch),) = handoff.pending
+        assert engine.actor_store.try_claim_batch("OrderActor", "K", batch["batch_id"], "other-deliverer", 60)
+        engine.deliver_pending(handoff)
+        assert handoff.incomplete
+
+        replay = engine.submit_external_with_handoff(_pay("env-skip", "c-skip"))
+        assert (replay.outcome, replay.incomplete) == (InboxOutcome.DUPLICATE_IGNORED, True)
+
+        engine.actor_store.release_batch_claim("OrderActor", "K", batch["batch_id"], "other-deliverer")
+        retry = engine.submit_external_with_handoff(_pay("env-skip", "c-skip"))
+        engine.deliver_pending(handoff)
+        assert engine.get_actor_state("Receiver", "K")["paid"] is True
+        assert not engine.submit_external_with_handoff(_pay("env-skip", "c-skip")).incomplete
+        assert retry.outcome == InboxOutcome.DUPLICATE_IGNORED
+
+
+def test_http_receipts_return_only_the_entrys_own_outputs_when_another_client_reuses_its_correlation_id(tmp_path):
+    with AutoOrgLangGraphEngine(_make_minimal_bundle(), _config(tmp_path, INBOX_ON), tools={"PayoutApi": lambda *a: "ok"}) as engine:
+        with OrgHttpIngressServer(engine) as srv:
+            url = f"{srv.base_url}/ingress/OrderActor/PayOrder"
+            bodies = []
+            for order in ("mine", "theirs"):
+                status, _, body = _http("POST", url, {"order_id": order, "amount_usd": 5},
+                                        {"X-Idempotency-Key": f"k-{order}", "X-Correlation-Id": "shared", "Prefer": "wait=10"})
+                assert status == 200, body
+                assert [o["payload"]["order_id"] for o in body["externalOutputs"]] == [order]
+                bodies.append(body)
+            for order, body in zip(("mine", "theirs"), bodies):
+                receipt = _http("GET", f"{srv.base_url}/inbox/{body['receiptId']}")[2]
+                assert [o["payload"]["order_id"] for o in receipt["externalOutputs"]] == [order]
+                assert receipt["outputsComplete"] is True
+
+            # An output delivered without an inbox root (the reaper) belongs to no receipt, and none can claim them all.
+            from autoorg_core.ingress_inbox import InboxOutput
+            srv.inbox.store.append_output(srv.inbox.scope, InboxOutput("reaped", "shared", "OrderActor", "Paid", {"order_id": "mine"},
+                                                                       srv.inbox.clock() * 1000 // 1))
+            receipt = _http("GET", f"{srv.base_url}/inbox/{bodies[0]['receiptId']}")[2]
+            assert [o["payload"]["order_id"] for o in receipt["externalOutputs"]] == ["mine"]
+            assert receipt["outputsComplete"] is False
+
+
+def test_http_inbox_recovers_a_cascade_whose_delivery_failed_after_the_handoff(tmp_path):
+    calls = []
+
+    def payout(*args):
+        calls.append(args)
+        if len(calls) == 1:
+            raise RuntimeError("transient payout outage")
+        return "ok"
+
+    with AutoOrgLangGraphEngine(_receiver_bundle(), _config(tmp_path, INBOX_ON), tools={"PayoutApi": payout}) as engine:
+        with OrgHttpIngressServer(engine) as srv:
+            status, _, body = _http("POST", f"{srv.base_url}/ingress/OrderActor/PayOrder", {"order_id": "K", "amount_usd": 3},
+                                    {"X-Idempotency-Key": "rec-1", "Prefer": "respond-async"})
+            assert status == 202, body
+            # The receiver committed before its payout failed; the payout stays pending until the reaper retries it.
+            _eventually(lambda: len(calls) == 2, "the inbox's reaper to redeliver the failed payout", timeout=20)
+            _eventually(lambda: engine.actor_store.load_one("Receiver", "K").pending_batches == [], "the batch acknowledgement")
+
+
 def test_http_inbox_registers_parked_approval_gates_from_the_dispatcher(tmp_path):
     with AutoOrgLangGraphEngine(_approval_bundle(), _config(tmp_path, INBOX_ON)) as engine:
         with OrgHttpIngressServer(engine) as srv:

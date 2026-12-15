@@ -705,7 +705,9 @@ public sealed class OrgHttpIngressHost : IAsyncDisposable
         _engine = engine;
         _admission = engine.IngressAdmission ?? new IngressAdmissionController(engine.ActiveBundle.Spec.Name);
         if ((inboxBinding ?? IngressBindingEntry.Default).InboxEnabled)
-            _inbox = new IngressInbox(engine, inboxStore ?? new InMemoryInboxStore(), inboxBinding ?? IngressBindingEntry.Default, ownsStore: inboxStore is null);
+            // A standalone host runs no stale-batch reaper, so the inbox recovers the outbox itself.
+            _inbox = new IngressInbox(engine, inboxStore ?? new InMemoryInboxStore(), inboxBinding ?? IngressBindingEntry.Default,
+                ownsStore: inboxStore is null, recoverOutboxes: true);
         _ingressHmacSecret = ingressHmacSecret;
         _approvalBroker = approvalBroker;
         _allowedExternalSenders = allowedExternalSenders is not null

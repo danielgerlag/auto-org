@@ -315,12 +315,13 @@ public static class ApplianceHostBuilder
             {
                 var ingressRoot = engine.IsForwardingIngressRoot;
                 var inboxRoot = engine.IsForwardingInboxRoot;
+                var inboxRootEnvelopeId = engine.InboxRootEnvelopeId;
                 var awaitCascade = engine.IsAwaitingForwardedCascade;
                 var ingress = currentIngressPod.Value ?? options.PodIp;
                 var (forwarded, executedOn) = await router.RouteOrForwardAsync(actorName, key, env, ingress, forwardCt,
                     receiverCommitOnly: receiverCommitOnly, ingressRoot: ingressRoot,
                     onOutcome: outcome => engine.ReportForwardedOutcome(env.EnvelopeId, outcome, null),
-                    awaitCascade: awaitCascade, inboxRoot: inboxRoot).ConfigureAwait(false);
+                    awaitCascade: awaitCascade, inboxRoot: inboxRoot, inboxRootEnvelopeId: inboxRootEnvelopeId).ConfigureAwait(false);
                 if (forwarded) engine.ReportForwardedOutcome(env.EnvelopeId, null, executedOn);
                 return forwarded;
             };
@@ -1433,7 +1434,8 @@ internal sealed class DeclarativeOrleansEffectHost(
                         Sender = actorName,
                         Target = item.TargetOrTool,
                         MsgType = item.OpOrMsgType,
-                        PayloadJson = new Dictionary<string, string>(item.ArgsJson, StringComparer.Ordinal)
+                        PayloadJson = new Dictionary<string, string>(item.ArgsJson, StringComparer.Ordinal),
+                        InboxRootEnvelopeId = item.InboxRootEnvelopeId
                     };
                     await OrleansOrgRouter.DeliverAsync(grains, targetActor, targetKey, nextDto).ConfigureAwait(false);
                     return;
@@ -1457,7 +1459,8 @@ internal sealed class DeclarativeOrleansEffectHost(
                         correlationId,
                         actorName,
                         item.OpOrMsgType,
-                        payloadMap);
+                        payloadMap,
+                        item.InboxRootEnvelopeId);
                     // The durable inbox output log (idempotent by the emit's envelope id), then the signed egress webhook.
                     if (outputLog is not null)
                         await outputLog(ev, ct).ConfigureAwait(false);

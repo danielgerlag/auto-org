@@ -85,17 +85,22 @@ public sealed record InboxEntry(
     public string EnvelopeId => Envelope.EnvelopeId;
 }
 
-/// <summary>One org output (`emit … -> External`) recorded for receipts and synchronous responses.</summary>
+/// <summary>
+/// One org output (`emit … -> External`) recorded for receipts and synchronous responses. <see cref="RootEnvelopeId"/> is
+/// the inbox entry whose cascade emitted it; only that entry's receipt returns it. Null when the emitting delivery had no
+/// inbox root (a reaper or timer), so no receipt can claim it.
+/// </summary>
 public sealed record InboxOutput(
     string EnvelopeId,
     string CorrelationId,
     string Sender,
     string MsgType,
     IReadOnlyDictionary<string, object?> Payload,
-    DateTimeOffset EmittedAtUtc)
+    DateTimeOffset EmittedAtUtc,
+    string? RootEnvelopeId = null)
 {
     public static InboxOutput From(ExternalOutputEvent ev) => new(
-        ev.EnvelopeId, ev.CorrelationId, ev.Sender, ev.MsgType, ev.Payload, InboxEntryCodec.Truncate(ev.Timestamp));
+        ev.EnvelopeId, ev.CorrelationId, ev.Sender, ev.MsgType, ev.Payload, InboxEntryCodec.Truncate(ev.Timestamp), ev.RootEnvelopeId);
 }
 
 public sealed record InboxLimits(int MaxLaneDepth, int MaxDepth);
@@ -160,6 +165,11 @@ public interface IInboxStore
     Task ReleaseAsync(InboxClaim claim, CancellationToken ct = default);
     /// <summary>Idempotent <c>handed_off → completed</c> once the cascade drained (or a sweep gave up waiting).</summary>
     Task<bool> CompleteAsync(string scope, string envelopeId, bool outputsComplete, TimeSpan retention, CancellationToken ct = default);
+    /// <summary>
+    /// Heartbeat of the worker draining a <c>handed_off</c> entry's cascade: its <c>nextAttemptAtUtc</c> becomes the
+    /// worker's lease deadline, and the handed-off sweep leaves the entry alone until that passes. False when not handed off.
+    /// </summary>
+    Task<bool> RenewHandoffAsync(string scope, string envelopeId, TimeSpan lease, CancellationToken ct = default);
 
     Task<InboxEntry?> GetAsync(string scope, string envelopeId, CancellationToken ct = default);
     Task<InboxEntry?> FindByReceiptAsync(string scope, string receiptIdSha256, CancellationToken ct = default);
@@ -177,9 +187,13 @@ public interface IInboxStore
 
     /// <summary>Idempotent on <c>(scope, output.EnvelopeId)</c>.</summary>
     Task AppendOutputAsync(string scope, InboxOutput output, CancellationToken ct = default);
+    /// <summary>Outputs of one correlation emitted since <paramref name="since"/>, attributed or not; callers filter by root.</summary>
     Task<IReadOnlyList<InboxOutput>> ListOutputsAsync(string scope, string correlationId, DateTimeOffset since, CancellationToken ct = default);
 
-    /// <summary>Marks entries stuck in <c>handed_off</c> longer than <paramref name="olderThan"/> completed with <c>outputsComplete = false</c>.</summary>
+    /// <summary>
+    /// Marks entries stuck in <c>handed_off</c> longer than <paramref name="olderThan"/>, whose cascade worker's lease
+    /// (<see cref="RenewHandoffAsync"/>) expired or was never taken, completed with <c>outputsComplete = false</c>.
+    /// </summary>
     Task<int> SweepHandedOffAsync(string scope, TimeSpan olderThan, TimeSpan retention, CancellationToken ct = default);
     /// <summary>Removes terminal entries past <c>expiresAt</c> (never a lane-blocking head) and outputs older than <paramref name="outputRetention"/>.</summary>
     Task<int> PurgeExpiredAsync(TimeSpan outputRetention, int max, CancellationToken ct = default);
@@ -439,7 +453,8 @@ public static class InboxEntryCodec
         ["sender"] = o.Sender,
         ["msgType"] = o.MsgType,
         ["payload"] = PayloadToJson(o.Payload),
-        ["emittedAtUtc"] = FormatTimestamp(o.EmittedAtUtc)
+        ["emittedAtUtc"] = FormatTimestamp(o.EmittedAtUtc),
+        ["rootEnvelopeId"] = o.RootEnvelopeId
     }.ToJsonString(Relaxed);
 
     public static InboxOutput ParseOutput(string json)
@@ -449,7 +464,8 @@ public static class InboxEntryCodec
         return new InboxOutput(
             Str(r, "envelopeId")!, Str(r, "correlationId")!, Str(r, "sender")!, Str(r, "msgType")!,
             r.GetProperty("payload").EnumerateObject().ToDictionary(x => x.Name, x => UnwrapValue(x.Value), StringComparer.Ordinal),
-            ParseTimestamp(Str(r, "emittedAtUtc")!));
+            ParseTimestamp(Str(r, "emittedAtUtc")!),
+            Str(r, "rootEnvelopeId"));
     }
 
     public static string Sha256Hex(string s) => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(s))).ToLowerInvariant();

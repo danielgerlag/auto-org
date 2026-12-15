@@ -662,11 +662,24 @@ public sealed class DocumentInboxStore : IInboxStore
             var (e, etag, _) = await FindAsync(scope, envelopeId, ct).ConfigureAwait(false);
             if (e is null || e.Status != InboxStatus.HandedOff) return false;
             var now = Now;
-            var done = e with { Status = InboxStatus.Completed, OutputsComplete = outputsComplete, CompletedAtUtc = now, ExpiresAtUtc = now + retention };
+            var done = e with { Status = InboxStatus.Completed, OutputsComplete = outputsComplete, NextAttemptAtUtc = null, CompletedAtUtc = now, ExpiresAtUtc = now + retention };
             if (await _docs.TryBatchAsync(LanePk(scope, e.LaneKey), [InboxDocumentOp.Replace(EntryId(envelopeId), EntryFields(done), etag)], ct).ConfigureAwait(false))
                 return true;
         }
         throw Contended("completion");
+    }
+
+    public async Task<bool> RenewHandoffAsync(string scope, string envelopeId, TimeSpan lease, CancellationToken ct = default)
+    {
+        for (var attempt = 0; attempt < MaxAttempts; attempt++)
+        {
+            var (e, etag, _) = await FindAsync(scope, envelopeId, ct).ConfigureAwait(false);
+            if (e is null || e.Status != InboxStatus.HandedOff) return false;
+            var renewed = e with { NextAttemptAtUtc = Now + lease };
+            if (await _docs.TryBatchAsync(LanePk(scope, e.LaneKey), [InboxDocumentOp.Replace(EntryId(envelopeId), EntryFields(renewed), etag)], ct).ConfigureAwait(false))
+                return true;
+        }
+        throw Contended("handoff renewal");
     }
 
     public async Task<InboxEntry?> GetAsync(string scope, string envelopeId, CancellationToken ct = default)
@@ -830,8 +843,8 @@ public sealed class DocumentInboxStore : IInboxStore
         foreach (var d in stuck)
         {
             var e = await LoadAsync(d, ct).ConfigureAwait(false);
-            if (e.Status != InboxStatus.HandedOff) continue;
-            var done = e with { Status = InboxStatus.Completed, OutputsComplete = false, CompletedAtUtc = now, ExpiresAtUtc = now + retention };
+            if (e.Status != InboxStatus.HandedOff || e.NextAttemptAtUtc > now) continue;
+            var done = e with { Status = InboxStatus.Completed, OutputsComplete = false, NextAttemptAtUtc = null, CompletedAtUtc = now, ExpiresAtUtc = now + retention };
             if (await _docs.TryBatchAsync(d.Pk, [InboxDocumentOp.Replace(d.Id, EntryFields(done), d.ETag)], ct).ConfigureAwait(false)) swept++;
         }
         return swept;

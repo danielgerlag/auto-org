@@ -155,7 +155,8 @@ public sealed class OrgClusterRouter
         bool ingressRoot = false,
         Action<string?>? onOutcome = null,
         bool awaitCascade = false,
-        bool inboxRoot = false)
+        bool inboxRoot = false,
+        string? inboxRootEnvelopeId = null)
     {
         Exception? lastErr = null;
         for (int attempt = 0; attempt < 4; attempt++)
@@ -178,6 +179,7 @@ public sealed class OrgClusterRouter
                     ingressRoot,
                     awaitCascade,
                     inboxRoot,
+                    inboxRootEnvelopeId,
                     ingressPod,
                     routedBy = _selfPeerId
                 });

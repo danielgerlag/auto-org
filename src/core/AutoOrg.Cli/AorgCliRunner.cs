@@ -1005,7 +1005,7 @@ public static class AorgCliRunner
         // UI dispatches go through the durable inbox like server ingress (lanes, dedup, visible queue depth) unless `[ingress] inbox = "off"`.
         await using var inbox = InboxStoreFactory.IsEnabled(foundryConfig.IngressBinding, foundryConfig.ActorBinding, stderr.WriteLine)
             ? new IngressInbox(engine, InboxStoreFactory.Create(foundryConfig.ActorBinding, foundryConfig.BaseDirectory),
-                foundryConfig.IngressBinding, ownsStore: true)
+                foundryConfig.IngressBinding, ownsStore: true, recoverOutboxes: true)
             : null;
 
         var app = AutoOrgVisualizerHost.BuildApp(new VisualizerOptions(

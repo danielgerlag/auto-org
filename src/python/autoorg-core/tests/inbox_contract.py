@@ -182,9 +182,18 @@ def receipts_outputs_sweep_purge_and_secrets(a, b, scope):
     assert only.msg_type == "Done" and only.payload["n"] == 2 and isinstance(only.payload["n"], int)
     assert only.payload["x"] == 1.0 and isinstance(only.payload["x"], float)
     assert b.list_outputs(scope, "corr-m", now_ms() + 60_000) == []
+    a.append_output(scope, InboxOutput("out-3", "corr-m", "Slow", "Done", {}, now_ms(), "m1"))
+    assert [o.root_envelope_id for o in sorted(b.list_outputs(scope, "corr-m", since), key=lambda o: o.envelope_id)] == [None, "m1"]
 
     claim = a.try_claim_lane(scope, "M", "o", LEASE)
+    assert not a.renew_handoff(scope, "m1", LEASE)
     assert a.transition(claim, InboxTransition.HandOff(InboxOutcome.COMMITTED, "pod-a"))
+    time.sleep(0.05)
+    # A cascade worker still renewing its lease keeps the entry; once the lease lapses the sweep completes it.
+    assert a.renew_handoff(scope, "m1", 300)
+    assert b.sweep_handed_off(scope, 0, 0) == 0
+    assert b.get(scope, "m1").status == InboxStatus.HANDED_OFF
+    assert a.renew_handoff(scope, "m1", 0)
     time.sleep(0.05)
     assert b.sweep_handed_off(scope, 0, 0) == 1
     swept = a.get(scope, "m1")

@@ -54,9 +54,16 @@ public interface IOrgIngressEngine
 
     /// <summary>
     /// Delivers the batches a handoff left pending, with the same leases the outbox always uses.
-    /// <paramref name="awaitForwardedCascade"/> waits for hops forwarded to other pods to drain there too.
+    /// <paramref name="awaitForwardedCascade"/> waits for hops forwarded to other pods to drain there too. Returns false
+    /// when a batch was skipped because another deliverer holds or took its lease: the cascade may not be finished.
     /// </summary>
-    Task DeliverPendingAsync(IngressHandoff handoff, CancellationToken ct = default, bool awaitForwardedCascade = false) => Task.CompletedTask;
+    Task<bool> DeliverPendingAsync(IngressHandoff handoff, CancellationToken ct = default, bool awaitForwardedCascade = false) => Task.FromResult(true);
+
+    /// <summary>Replays every persisted undelivered outbox batch (startup recovery), when the engine has an outbox.</summary>
+    Task<int> RecoverPendingOutboxesAsync(CancellationToken ct = default) => Task.FromResult(0);
+
+    /// <summary>Redelivers outbox batches pending longer than <paramref name="minAge"/> (the stale-batch reaper), when the engine has an outbox.</summary>
+    Task<int> RecoverStaleDistributedOutboxesAsync(TimeSpan minAge, CancellationToken ct = default) => Task.FromResult(0);
 
     /// <summary>Records an `INGRESS_*` flight event for the durable inbox.</summary>
     void RecordIngressEvent(string correlationId, string kind, string detail) { }
@@ -66,12 +73,17 @@ public interface IOrgIngressEngine
 /// Result of <see cref="IOrgIngressEngine.SubmitExternalWithHandoffAsync"/>: the root's outcome (<see cref="InboxOutcome"/>)
 /// and its not-yet-delivered descendants. <see cref="CascadeOnOwner"/> is true when another pod committed the root and
 /// answered before its cascade finished; that owner delivers the cascade and completes the inbox entry.
+/// <see cref="RootEnvelopeId"/> attributes the cascade's External outputs to its inbox entry. <see cref="Incomplete"/> is
+/// true when work of this cascade is known to be left to another deliverer (a skipped batch, or a redelivered root whose
+/// original delivery still has batches pending), so its outputs cannot be claimed complete.
 /// </summary>
 public sealed record IngressHandoff(
     string Outcome,
     IReadOnlyList<(ActorDecl Actor, string Key, ActorDeliveryBatch Batch)> Pending,
     string ExecutedPod,
-    bool CascadeOnOwner = false);
+    bool CascadeOnOwner = false,
+    string? RootEnvelopeId = null,
+    bool Incomplete = false);
 
 public sealed class ScopedMemoryBroker
 {

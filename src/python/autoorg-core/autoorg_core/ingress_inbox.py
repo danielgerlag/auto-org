@@ -290,12 +290,15 @@ class InboxEntry:
 
 @dataclass(frozen=True)
 class InboxOutput:
+    """One org output (`emit ... -> External`). `root_envelope_id` is the inbox entry whose cascade emitted it; only that
+    entry's receipt returns it. None when the emitting delivery had no inbox root (a reaper or timer)."""
     envelope_id: str
     correlation_id: str
     sender: str
     msg_type: str
     payload: dict[str, Any]
     emitted_at_ms: int
+    root_envelope_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -522,6 +525,7 @@ def output_to_dict(o: InboxOutput) -> dict[str, Any]:
         "msgType": o.msg_type,
         "payload": o.payload,
         "emittedAtUtc": format_timestamp(o.emitted_at_ms),
+        "rootEnvelopeId": o.root_envelope_id,
     }
 
 
@@ -532,7 +536,7 @@ def serialize_output(o: InboxOutput) -> str:
 def parse_output(data: str | dict[str, Any]) -> InboxOutput:
     r = json.loads(data) if isinstance(data, str) else data
     return InboxOutput(r["envelopeId"], r["correlationId"], r["sender"], r["msgType"], dict(r.get("payload") or {}),
-                       parse_timestamp(r["emittedAtUtc"]))
+                       parse_timestamp(r["emittedAtUtc"]), _str(r, "rootEnvelopeId"))
 
 
 def write_json(value: Any) -> str:
@@ -696,12 +700,23 @@ class IngressAdmitted:
 class IngressHandoff:
     """Result of `submit_external_with_handoff`: the root's outcome and its not-yet-delivered descendants
     (`(actor_name, key, batch)`). `cascade_on_owner` means another pod committed the root and drains its cascade.
-    `interrupts` holds outer-graph results parked on an approval `interrupt()`."""
+    `interrupts` holds outer-graph results parked on an approval `interrupt()`. `root_envelope_id` attributes the
+    cascade's External outputs to its inbox entry; `incomplete` means part of the cascade is known to be left to another
+    deliverer (a skipped batch, or a redelivered root whose first delivery still has batches pending)."""
     outcome: str
     pending: list[tuple[str, str, dict[str, Any]]] = field(default_factory=list)
     executed_pod: str = ""
     cascade_on_owner: bool = False
     interrupts: list[dict[str, Any]] = field(default_factory=list)
+    root_envelope_id: str | None = None
+    incomplete: bool = False
+
+
+@dataclass(frozen=True)
+class InboxEntryOutputs:
+    """The outputs an entry's cascade emitted, and whether that list is known to be whole (.NET `InboxEntryOutputs`)."""
+    outputs: list[InboxOutput]
+    complete: bool
 
 
 def validate_external_route(ir: dict[str, Any], target: str, sender: str, msg_type: str) -> str | None:
@@ -736,7 +751,12 @@ class IngressInbox:
         pod_id: str | None = None,
         clock: Callable[[], float] | None = None,
         owns_store: bool = False,
+        recover_outboxes: bool = False,
     ) -> None:
+        # Hosts without their own stale-batch reaper (standalone ingress, the visualizer) set `recover_outboxes` so a
+        # cascade whose delivery failed after the handoff is still finished: startup recovery, then the reaper's 2 s
+        # tick for batches older than 3 s. Hosts that run the reaper themselves leave it off.
+        self.recover_outboxes = recover_outboxes
         self.engine = engine
         self.store = store
         self.options = options if isinstance(options, IngressInboxOptions) else IngressInboxOptions.from_bindings(options)
@@ -760,7 +780,7 @@ class IngressInbox:
         def hook(ev: dict[str, Any]) -> None:
             self.store.append_output(self.scope, InboxOutput(
                 str(ev.get("envelope_id") or ""), str(ev.get("correlation_id") or ""), str(ev.get("sender") or ""),
-                str(ev.get("msg_type") or ""), dict(ev.get("payload") or {}), now_ms(self.clock)))
+                str(ev.get("msg_type") or ""), dict(ev.get("payload") or {}), now_ms(self.clock), ev.get("root_envelope_id") or None))
             if prev is not None:
                 prev(ev)
         return hook
@@ -868,7 +888,15 @@ class IngressInbox:
         return entry if entry is not None and entry.scope == self.scope else None
 
     def outputs_for(self, entry: InboxEntry) -> list[InboxOutput]:
-        return self.store.list_outputs(self.scope, entry.envelope.correlation_id, entry.admission.admitted_at_ms)
+        """Outputs attributed to `entry`: emitted by its own cascade, never by another entry that reused its correlation id."""
+        return self.entry_outputs(entry).outputs
+
+    def entry_outputs(self, entry: InboxEntry) -> InboxEntryOutputs:
+        """The outputs attributed to `entry` and whether they are known to be all of them: not when the entry finished
+        without its cascade (a sweep, a skipped batch) or its correlation has outputs no entry can claim (a reaper)."""
+        found = self.store.list_outputs(self.scope, entry.envelope.correlation_id, entry.admission.admitted_at_ms)
+        return InboxEntryOutputs([o for o in found if o.root_envelope_id == entry.envelope_id],
+                                 entry.outputs_complete and all(o.root_envelope_id is not None for o in found))
 
     @property
     def shared_store(self) -> bool:
@@ -895,7 +923,8 @@ class IngressInbox:
 
     def receipt(self, entry: InboxEntry, receipt_id: str) -> dict[str, Any]:
         """The receipt document (`GET /inbox/{receiptId}`)."""
-        outputs = self.outputs_for(entry) if entry.status in (InboxStatus.HANDED_OFF, InboxStatus.COMPLETED) else []
+        outputs = (self.entry_outputs(entry) if entry.status in (InboxStatus.HANDED_OFF, InboxStatus.COMPLETED)
+                   else InboxEntryOutputs([], entry.outputs_complete))
         return {
             "receiptId": receipt_id,
             "status": entry.status,
@@ -910,8 +939,8 @@ class IngressInbox:
             "completedAt": _ts(entry.completed_at_ms),
             "lastError": self.public_error(entry),
             "lanePosition": self.store.lane_position(self.scope, entry.envelope_id),
-            "externalOutputs": [{"sender": o.sender, "msgType": o.msg_type, "payload": o.payload} for o in outputs],
-            "outputsComplete": entry.outputs_complete if entry.status == InboxStatus.COMPLETED else None,
+            "externalOutputs": [{"sender": o.sender, "msgType": o.msg_type, "payload": o.payload} for o in outputs.outputs],
+            "outputsComplete": outputs.complete if entry.status == InboxStatus.COMPLETED else None,
         }
 
     @staticmethod
@@ -1013,6 +1042,9 @@ def release_shared_inbox(engine: Any, inbox: IngressInbox) -> None:
 # ==================== dispatcher ====================
 
 _EWMA_ALPHA = 0.2
+# The appliance's stale-batch reaper cadence: a 2 s tick redelivering batches pending at least 3 s.
+OUTBOX_REAP_INTERVAL_SEC = 2.0
+OUTBOX_REAP_MIN_AGE_SEC = 3.0
 
 
 def classify_violation(message: str) -> str:
@@ -1116,6 +1148,23 @@ class IngressDispatcher:
             self._renewer = threading.Thread(target=self._renew_loop, name="aorg-inbox-renew", daemon=True)
             self._loop.start()
             self._renewer.start()
+            if self._inbox.recover_outboxes:
+                threading.Thread(target=self._recover_outboxes, name="aorg-inbox-recovery", daemon=True).start()
+
+    def _recover_outboxes(self) -> None:
+        """Startup recovery, then the stale-batch reaper (.NET `IngressDispatcher.RecoverOutboxesAsync`)."""
+        recover = getattr(self._engine, "recover_pending_outboxes", None)
+        reap = getattr(self._engine, "recover_stale_distributed_outboxes", None)
+        if recover is not None:
+            try:
+                recover()
+            except Exception:
+                _log.exception("Startup outbox recovery failed")
+        while reap is not None and not self._stop_claiming.wait(OUTBOX_REAP_INTERVAL_SEC):
+            try:
+                reap(OUTBOX_REAP_MIN_AGE_SEC)
+            except Exception:
+                _log.exception("Stale outbox recovery failed")
 
     def signal(self) -> None:
         self._wake.set()
@@ -1299,7 +1348,13 @@ class IngressDispatcher:
                 self._cascade(entry, handoff)
             else:
                 self._report_interrupts(env.correlation_id, self._engine.deliver_pending(handoff, await_forwarded_cascade=True))
-                self._finish(run, InboxTransition.Complete(handoff.outcome, pod, self._opts.dedup_retention_sec))
+                if not handoff.incomplete:
+                    self._finish(run, InboxTransition.Complete(handoff.outcome, pod, self._opts.dedup_retention_sec))
+                else:
+                    # Another deliverer owns part of the cascade: release the lane without claiming the cascade finished.
+                    self._finish(run, InboxTransition.HandOff(handoff.outcome, pod))
+                    self._store.complete(self._inbox.scope, env.envelope_id, False, self._opts.dedup_retention_sec)
+                    self._inbox.notify_changed(env.envelope_id)
                 self._inbox.event(env.correlation_id, "INGRESS_HANDOFF", f"{env.envelope_id} {handoff.outcome} on {pod} (completed)")
         except Exception as exc:
             if run.abandoned:
@@ -1346,8 +1401,15 @@ class IngressDispatcher:
                 # The owner pod drains the cascade and completes the shared entry; the handed-off sweep covers its crash.
                 self._inbox.event(corr, "INGRESS_CASCADE_ON_OWNER", f"{entry.envelope_id} on {handoff.executed_pod}")
                 return
-            self._report_interrupts(corr, self._engine.deliver_pending(handoff, await_forwarded_cascade=True))
-            self._store.complete(self._inbox.scope, entry.envelope_id, True, self._opts.dedup_retention_sec)
+            heartbeat = threading.Event()
+            threading.Thread(target=self._renew_handoff, args=(entry.envelope_id, heartbeat), name="aorg-inbox-heartbeat",
+                             daemon=True).start()
+            try:
+                self._report_interrupts(corr, self._engine.deliver_pending(handoff, await_forwarded_cascade=True))
+            finally:
+                heartbeat.set()
+            # Skipped batches, or a redelivered root whose first delivery still owns batches, leave the cascade to others.
+            self._store.complete(self._inbox.scope, entry.envelope_id, not handoff.incomplete, self._opts.dedup_retention_sec)
         except Exception as exc:
             # The pending batches are durable; the stale-batch reaper (or startup recovery) delivers them and the
             # handed-off sweep completes the entry with outputsComplete = false.
@@ -1357,6 +1419,17 @@ class IngressDispatcher:
                 self._cascading -= 1
             self._inbox.notify_changed(entry.envelope_id)
             self.signal()
+
+    def _renew_handoff(self, envelope_id: str, stop: threading.Event) -> None:
+        """Keeps this pod's claim on a handed-off entry whose cascade it drains, so the handed-off sweep, which completes
+        only entries whose worker's lease expired, never mistakes a long cascade for an orphan."""
+        period = max(0.05, self._opts.lease_sec / 3)
+        while not stop.is_set() and not self._hard_stop.is_set():
+            try:
+                self._store.renew_handoff(self._inbox.scope, envelope_id, self._opts.lease_sec)
+            except Exception:
+                pass
+            stop.wait(period)
 
     def _finish(self, run: _Run, transition: Any) -> None:
         run.renewing = False

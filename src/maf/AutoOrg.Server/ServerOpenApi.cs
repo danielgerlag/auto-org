@@ -827,6 +827,7 @@ public static class ServerOpenApi
             ("ingressRoot", BoolProp("Root of a public ingress request; the owner applies `[ingress] max_waiters_per_key` and may reply 429")),
             ("awaitCascade", BoolProp("Durable inbox: answer only after the whole cascade drained, and forward further hops the same way")),
             ("inboxRoot", BoolProp("Durable inbox root forwarded at receiver commit; the owner drains the cascade, then completes the shared inbox entry")),
+            ("inboxRootEnvelopeId", StrProp("Envelope id of the durable inbox entry whose cascade this hop belongs to; the owner attributes its External outputs to it")),
             ("payload", new JsonObject { ["type"] = "object", ["additionalProperties"] = true })),
         ["CurateRequest"] = Obj(
             ("action", new JsonObject { ["type"] = "string", ["enum"] = new JsonArray("promote", "discard"), ["default"] = "promote" }),

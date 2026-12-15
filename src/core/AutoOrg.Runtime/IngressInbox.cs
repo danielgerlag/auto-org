@@ -117,6 +117,12 @@ public sealed record IngressSubmission(
 public sealed record IngressAdmitted(InboxEntry Entry, string ReceiptId, bool Duplicate, long LanePosition);
 
 /// <summary>
+/// The outputs an entry's cascade emitted, and whether that list is known to be whole: false when the entry was finished
+/// without its cascade (a sweep, a skipped batch) or when its correlation has outputs no entry can be attributed (a reaper).
+/// </summary>
+public sealed record InboxEntryOutputs(IReadOnlyList<InboxOutput> Outputs, bool Complete);
+
+/// <summary>
 /// Durable ingress inbox for one org scope: admission (dedup, lane and scope depth, receipts), the output log fed by
 /// the awaited <see cref="IOrgIngressEngine.DeliverExternalOutput"/> hook, completion waits, and the
 /// <see cref="IngressDispatcher"/>. Hosts call <see cref="AdmitAsync"/> after their edge checks, then optionally
@@ -150,9 +156,18 @@ public sealed class IngressInbox : IAsyncDisposable
     /// <summary>Last stats the dispatcher read from the store (refreshed about once a second while it runs).</summary>
     public InboxStats CachedStats => Dispatcher.CachedStats;
 
+    /// <summary>True when this inbox also recovers the engine's outbox (see the constructor's <c>recoverOutboxes</c>).</summary>
+    public bool RecoverOutboxes { get; }
+
+    /// <param name="recoverOutboxes">
+    /// Hosts without their own stale-batch reaper (standalone ingress, `aorg viz`) set this so a cascade whose delivery
+    /// failed after the handoff is still finished: startup recovery, then the reaper's 2 s tick for batches older than
+    /// 3 s. The appliance and control plane leave it off; they run the reaper themselves.
+    /// </param>
     public IngressInbox(IOrgIngressEngine engine, IInboxStore store, IngressBindingEntry? binding, string? scope = null,
-        string? podId = null, TimeProvider? timeProvider = null, bool ownsStore = false)
+        string? podId = null, TimeProvider? timeProvider = null, bool ownsStore = false, bool recoverOutboxes = false)
     {
+        RecoverOutboxes = recoverOutboxes;
         _engine = engine;
         Store = store;
         _ownsStore = ownsStore;
@@ -295,9 +310,21 @@ public sealed class IngressInbox : IAsyncDisposable
         return entry is not null && entry.Scope == Scope ? entry : null;
     }
 
-    /// <summary>Correlation-scoped outputs emitted since the entry was admitted.</summary>
-    public Task<IReadOnlyList<InboxOutput>> OutputsForAsync(InboxEntry entry, CancellationToken ct = default)
-        => Store.ListOutputsAsync(Scope, entry.Envelope.CorrelationId, entry.Admission.AdmittedAtUtc, ct);
+    /// <summary>
+    /// Outputs attributed to <paramref name="entry"/>: emitted by its own cascade, never by another entry that reused its
+    /// correlation id.
+    /// </summary>
+    public async Task<IReadOnlyList<InboxOutput>> OutputsForAsync(InboxEntry entry, CancellationToken ct = default)
+        => (await EntryOutputsAsync(entry, ct).ConfigureAwait(false)).Outputs;
+
+    /// <summary>The outputs attributed to <paramref name="entry"/> and whether they are known to be all of them.</summary>
+    public async Task<InboxEntryOutputs> EntryOutputsAsync(InboxEntry entry, CancellationToken ct = default)
+    {
+        var all = await Store.ListOutputsAsync(Scope, entry.Envelope.CorrelationId, entry.Admission.AdmittedAtUtc, ct).ConfigureAwait(false);
+        return new InboxEntryOutputs(
+            all.Where(o => o.RootEnvelopeId == entry.EnvelopeId).ToList(),
+            entry.OutputsComplete && all.All(o => o.RootEnvelopeId is not null));
+    }
 
     /// <summary>Every replica reads and writes the same entries (`multi-writer`), so a cluster owner pod can complete them.</summary>
     public bool SharedStore => Store.Capabilities.Split(';').Contains("multi-writer");
@@ -347,8 +374,8 @@ public sealed class IngressInbox : IAsyncDisposable
     public async Task<Dictionary<string, object?>> ReceiptAsync(InboxEntry entry, string receiptId, CancellationToken ct = default)
     {
         var outputs = entry.Status is InboxStatus.HandedOff or InboxStatus.Completed
-            ? await OutputsForAsync(entry, ct).ConfigureAwait(false)
-            : [];
+            ? await EntryOutputsAsync(entry, ct).ConfigureAwait(false)
+            : new InboxEntryOutputs([], entry.OutputsComplete);
         var position = await Store.LanePositionAsync(Scope, entry.EnvelopeId, ct).ConfigureAwait(false);
         return new Dictionary<string, object?>
         {
@@ -365,8 +392,8 @@ public sealed class IngressInbox : IAsyncDisposable
             ["completedAt"] = entry.CompletedAtUtc is { } c ? InboxEntryCodec.FormatTimestamp(c) : null,
             ["lastError"] = PublicError(entry),
             ["lanePosition"] = position,
-            ["externalOutputs"] = outputs.Select(o => new Dictionary<string, object?> { ["sender"] = o.Sender, ["msgType"] = o.MsgType, ["payload"] = o.Payload }).ToList(),
-            ["outputsComplete"] = entry.Status == InboxStatus.Completed ? entry.OutputsComplete : (bool?)null
+            ["externalOutputs"] = outputs.Outputs.Select(o => new Dictionary<string, object?> { ["sender"] = o.Sender, ["msgType"] = o.MsgType, ["payload"] = o.Payload }).ToList(),
+            ["outputsComplete"] = entry.Status == InboxStatus.Completed ? outputs.Complete : (bool?)null
         };
     }
 
@@ -482,7 +509,10 @@ public sealed class IngressDispatcher
     /// claim; the host re-mounts the org and the next wakeup claims against the current bundle.
     /// </summary>
     public Func<CancellationToken, Task<bool>>? ClaimFence { get; set; }
-    /// <summary>Entries in `handed_off` longer than this are assumed orphaned by a crash and completed with `outputsComplete = false`.</summary>
+    /// <summary>
+    /// Entries in `handed_off` longer than this, whose cascade worker stopped renewing its lease, are assumed orphaned by a
+    /// crash and completed with `outputsComplete = false`.
+    /// </summary>
     public TimeSpan HandoffSweepAge { get; set; }
     public TimeSpan HousekeepingInterval { get; set; } = TimeSpan.FromSeconds(30);
 
@@ -505,6 +535,7 @@ public sealed class IngressDispatcher
             if (_loop is not null) return;
             _ = Store.StartWakeupListenerAsync(scope => { if (scope == _inbox.Scope) Signal(); }, _stopClaiming.Token);
             _loop = Task.Run(() => LoopAsync(_stopClaiming.Token));
+            if (_inbox.RecoverOutboxes) Track(Task.Run(() => RecoverOutboxesAsync(_stopClaiming.Token)));
         }
     }
 
@@ -516,6 +547,30 @@ public sealed class IngressDispatcher
     /// <summary>`ceil(depth × ewma service time ÷ parallelism)` clamped to [1, 300] s.</summary>
     public int RetryAfterSeconds(long depth, int parallelism = 1)
         => IngressAdmissionController.ComputeRetryAfterSeconds(_ewmaServiceSeconds is { } e ? e / Math.Max(1, parallelism) : null, (int)Math.Min(int.MaxValue, Math.Max(1, depth)));
+
+    /// <summary>The appliance's stale-batch reaper cadence: a 2 s tick redelivering batches pending at least 3 s.</summary>
+    public static readonly TimeSpan OutboxReapInterval = TimeSpan.FromSeconds(2);
+    public static readonly TimeSpan OutboxReapMinAge = TimeSpan.FromSeconds(3);
+
+    /// <summary>Startup recovery, then the stale-batch reaper, for hosts that run no reaper of their own.</summary>
+    private async Task RecoverOutboxesAsync(CancellationToken stop)
+    {
+        try { await _engine.RecoverPendingOutboxesAsync(stop).ConfigureAwait(false); }
+        catch (Exception ex) when (!stop.IsCancellationRequested)
+        {
+            _engine.RecordIngressEvent("system", "INGRESS_RECOVERY_FAILED", $"startup outbox recovery: {ex.Message}");
+        }
+        while (!stop.IsCancellationRequested)
+        {
+            try
+            {
+                await Task.Delay(OutboxReapInterval, _inbox.Time, stop).ConfigureAwait(false);
+                await _engine.RecoverStaleDistributedOutboxesAsync(OutboxReapMinAge, stop).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (stop.IsCancellationRequested) { break; }
+            catch { /* retry next tick */ }
+        }
+    }
 
     private async Task LoopAsync(CancellationToken stop)
     {
@@ -705,8 +760,16 @@ public sealed class IngressDispatcher
             }
             else
             {
-                await _engine.DeliverPendingAsync(handoff, leaseCts.Token, awaitForwardedCascade: true).ConfigureAwait(false);
-                await FinishAsync(claim, new InboxTransition.Complete(handoff.Outcome, pod, Options.DedupRetention), stopRenewal, renewal).ConfigureAwait(false);
+                var delivered = await _engine.DeliverPendingAsync(handoff, leaseCts.Token, awaitForwardedCascade: true).ConfigureAwait(false);
+                if (delivered && !handoff.Incomplete)
+                    await FinishAsync(claim, new InboxTransition.Complete(handoff.Outcome, pod, Options.DedupRetention), stopRenewal, renewal).ConfigureAwait(false);
+                else
+                {
+                    // Another deliverer owns part of the cascade: release the lane without claiming the cascade finished.
+                    await FinishAsync(claim, new InboxTransition.HandOff(handoff.Outcome, pod), stopRenewal, renewal).ConfigureAwait(false);
+                    await Store.CompleteAsync(_inbox.Scope, env.EnvelopeId, outputsComplete: false, Options.DedupRetention, CancellationToken.None).ConfigureAwait(false);
+                    _inbox.NotifyChanged(env.EnvelopeId);
+                }
                 _engine.RecordIngressEvent(env.CorrelationId, "INGRESS_HANDOFF", $"{env.EnvelopeId} {handoff.Outcome} on {pod} (completed)");
                 OrgTelemetry.IngressEndToEnd.Record(Math.Max(0, (_inbox.Time.GetUtcNow() - entry.Admission.AdmittedAtUtc).TotalSeconds), _orgTag);
             }
@@ -784,8 +847,15 @@ public sealed class IngressDispatcher
                 _engine.RecordIngressEvent(entry.Envelope.CorrelationId, "INGRESS_CASCADE_ON_OWNER", $"{entry.EnvelopeId} on {handoff.ExecutedPod}");
                 return;
             }
-            await _engine.DeliverPendingAsync(handoff, _hardStop.Token, awaitForwardedCascade: true).ConfigureAwait(false);
-            await Store.CompleteAsync(_inbox.Scope, entry.EnvelopeId, outputsComplete: true, Options.DedupRetention, CancellationToken.None).ConfigureAwait(false);
+            bool delivered;
+            using (var heartbeat = CancellationTokenSource.CreateLinkedTokenSource(_hardStop.Token))
+            {
+                var renewal = RenewHandoffAsync(entry.EnvelopeId, heartbeat.Token);
+                try { delivered = await _engine.DeliverPendingAsync(handoff, _hardStop.Token, awaitForwardedCascade: true).ConfigureAwait(false); }
+                finally { await StopRenewalAsync(heartbeat, renewal).ConfigureAwait(false); }
+            }
+            // Skipped batches, or a redelivered root whose first delivery still owns batches, leave the cascade to others.
+            await Store.CompleteAsync(_inbox.Scope, entry.EnvelopeId, outputsComplete: delivered && !handoff.Incomplete, Options.DedupRetention, CancellationToken.None).ConfigureAwait(false);
             OrgTelemetry.IngressEndToEnd.Record(Math.Max(0, (_inbox.Time.GetUtcNow() - entry.Admission.AdmittedAtUtc).TotalSeconds), _orgTag);
         }
         catch (Exception ex)
@@ -800,6 +870,26 @@ public sealed class IngressDispatcher
             _inbox.NotifyChanged(entry.EnvelopeId);
             Signal();
         }
+    }
+
+    /// <summary>
+    /// Keeps this pod's claim on a handed-off entry whose cascade it is draining, so the handed-off sweep, which completes
+    /// only entries whose worker's lease expired, never mistakes a long cascade for an orphan.
+    /// </summary>
+    private async Task RenewHandoffAsync(string envelopeId, CancellationToken stop)
+    {
+        var period = TimeSpan.FromTicks(Math.Max(TimeSpan.FromMilliseconds(50).Ticks, Options.Lease.Ticks / 3));
+        try
+        {
+            while (true)
+            {
+                try { await Store.RenewHandoffAsync(_inbox.Scope, envelopeId, Options.Lease, stop).ConfigureAwait(false); }
+                catch (OperationCanceledException) when (stop.IsCancellationRequested) { return; }
+                catch { /* the next beat retries */ }
+                await Task.Delay(period, _inbox.Time, stop).ConfigureAwait(false);
+            }
+        }
+        catch (OperationCanceledException) { }
     }
 
     private async Task FinishAsync(InboxClaim claim, InboxTransition transition, CancellationTokenSource stopRenewal, Task renewal)
