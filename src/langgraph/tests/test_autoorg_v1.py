@@ -138,7 +138,8 @@ def test_langgraph_interrupt_and_quarantined_memory_end_to_end():
     assert resumed["external_outputs"][0]["msg_type"] == "TicketResolved"
 
 
-def test_embedded_effect_commit_precedes_adapter_and_cannot_move_threads():
+@pytest.mark.parametrize("new_input", [False, True])
+def test_embedded_effect_commit_precedes_adapter_and_cannot_move_threads(new_input):
     from autoorg_core.kernel import OrgContractViolationError
 
     bundle = json.loads((BINDINGS_PATH.parents[1] / "langgraph/desk.orgir.json").read_text())
@@ -165,7 +166,11 @@ def test_embedded_effect_commit_precedes_adapter_and_cannot_move_threads():
     assert committed["actor_states"]["RefundGateActor:A"]["paid"]
     assert committed["effect_ledgers"]["RefundGateActor:A"] == ["once:PaymentApi.issue_refund"]
     assert committed["pending_tools"][0]["idempotency_key"] == attempts[0]
-    assert not graph.invoke(None, config=config)["pending_tools"]
+    followup = {"queue": [dict(initial["queue"][0], envelope_id="new-draft")],
+                "pending_tools": [], "effect_ledgers": {}} if new_input else None
+    resumed = graph.invoke(followup, config=config)
+    assert not resumed["pending_tools"]
+    assert resumed["effect_ledgers"] == committed["effect_ledgers"]
     assert attempts == [attempts[0], attempts[0]]
 
 
