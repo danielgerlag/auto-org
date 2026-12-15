@@ -28,6 +28,8 @@ namespace AutoOrg.Server;
 /// </summary>
 public static class ControlPlaneHostBuilder
 {
+    private sealed class StoreIdentityMismatch() : Exception("The conservation actor store no longer matches this deployment.");
+
     internal static string PostgresActorStoreId(PostgresConnectionSource source)
     {
         // Replicas can use identical connection labels for different stores (e.g. localhost).
@@ -50,7 +52,28 @@ public static class ControlPlaneHostBuilder
             row.GetString(0), row.GetString(1), row.GetGuid(2).ToString("N"));
     }
 
-    internal static string ConservationStoreId(ActorStoreBindingEntry? binding, string? bindingsToml, string? baseDirectory)
+    private static string DirectoryStoreId(string directory, bool initialize)
+    {
+        var marker = Path.Combine(directory, ".autoorg-conservation-id");
+        if (initialize && !File.Exists(marker))
+        {
+            Directory.CreateDirectory(directory);
+            var temporary = $"{marker}.{Guid.NewGuid():N}.tmp";
+            try
+            {
+                File.WriteAllText(temporary, Guid.NewGuid().ToString("N"));
+                try { File.Move(temporary, marker); }
+                catch (IOException) when (File.Exists(marker)) { /* Another deployment published the ID first. */ }
+            }
+            finally { File.Delete(temporary); }
+        }
+        if (!File.Exists(marker) || !Guid.TryParseExact(File.ReadAllText(marker), "N", out var id))
+            throw new StoreIdentityMismatch();
+        return id.ToString("N");
+    }
+
+    internal static string ConservationStoreId(ActorStoreBindingEntry? binding, string? bindingsToml, string? baseDirectory,
+        bool initialize = false)
     {
         var backend = binding?.Backend.ToLowerInvariant() ?? "in_memory";
         if (backend == "postgres")
@@ -61,7 +84,8 @@ public static class ControlPlaneHostBuilder
         if (backend == "json_dir")
         {
             var path = string.IsNullOrWhiteSpace(binding?.Path) ? "data/actors" : binding.Path;
-            return ActorStateCodec.Digest(backend, Path.GetFullPath(path, baseDirectory ?? Directory.GetCurrentDirectory()), bindingsToml ?? "");
+            var directory = Path.GetFullPath(path, baseDirectory ?? Directory.GetCurrentDirectory());
+            return ActorStateCodec.Digest(backend, directory, DirectoryStoreId(directory, initialize), bindingsToml ?? "");
         }
         var settings = binding?.Options?.OrderBy(p => p.Key, StringComparer.Ordinal)
             .SelectMany(p => new[] { p.Key, p.Value }) ?? [];
@@ -165,6 +189,10 @@ public static class ControlPlaneHostBuilder
                 ctx.Response.StatusCode = StatusCodes.Status409Conflict;
                 await ctx.Response.WriteAsJsonAsync(new { ok = false, error = ex.Message });
             }
+            catch (StoreIdentityMismatch ex)
+            {
+                await StoreErrorHttp.UnavailableResult(ctx, 5, message: ex.Message).ExecuteAsync(ctx);
+            }
         });
 
         var disposables = new List<IDisposable>();
@@ -204,17 +232,25 @@ public static class ControlPlaneHostBuilder
 
         var proofTrust = options.BuildProofTrust();
 
-        string? DeploymentStoreId(OrgBundle bundle, ActorStoreBindingEntry? binding, string? bindingsToml)
+        string? DeploymentStoreId(OrgBundle bundle, ActorStoreBindingEntry? binding, string? bindingsToml,
+            OrgDeploymentRecord? previous)
         {
             if (!bundle.Spec.Verifications.Any(v => v.ConservationClaims.Count > 0)) return null;
-            if (router is not null)
+            var postgres = string.Equals(binding?.Backend, "postgres", StringComparison.OrdinalIgnoreCase);
+            if (previous is not null && (previous.ContractSha256 != bundle.ContractSha256 ||
+                (!postgres && previous.BindingsToml != bindingsToml)))
+                throw new DeploymentConflictException();
+            if ((router is not null || registry is PostgresOrgRegistryStore) && !postgres)
+                throw new InvalidOperationException("Conservation with rendezvous or a shared registry requires a PostgreSQL actor store with distributed turn locking.");
+            if (router is not null && registry is not PostgresOrgRegistryStore)
+                throw new InvalidOperationException("Rendezvous conservation requires a shared PostgreSQL registry configured on every host.");
+            if (previous is null)
             {
-                if (!string.Equals(binding?.Backend, "postgres", StringComparison.OrdinalIgnoreCase))
-                    throw new InvalidOperationException("Rendezvous conservation requires a shared PostgreSQL actor store with distributed turn locking.");
-                if (registry is not PostgresOrgRegistryStore)
-                    throw new InvalidOperationException("Rendezvous conservation requires a shared PostgreSQL registry configured on every host.");
+                // A failed first mount must not pin the org ID to unusable actor bindings.
+                var store = ActorStateStoreFactory.Create(binding, baseBindingsDir);
+                (store as IDisposable)?.Dispose();
             }
-            return ConservationStoreId(binding, bindingsToml, baseBindingsDir);
+            return ConservationStoreId(binding, bindingsToml, baseBindingsDir, initialize: previous is null);
         }
 
         MountedOrg BuildMountedOrg(OrgDeploymentRecord rec)
@@ -226,9 +262,9 @@ public static class ControlPlaneHostBuilder
             {
                 parsedBindings = ParseDeployedBindings(rec.BindingsToml);
             }
-            if (rec.ConservationStoreId != DeploymentStoreId(bundle, parsedBindings?.Actors, rec.BindingsToml) ||
+            if (rec.ConservationStoreId != DeploymentStoreId(bundle, parsedBindings?.Actors, rec.BindingsToml, rec) ||
                 (rec.RequiresFreshState && string.IsNullOrEmpty(rec.Incarnation)))
-                throw new OrgBundleIntegrityException("Deployment scope does not match the bundle's conservation requirements.");
+                throw new StoreIdentityMismatch();
 
             var cfg = parsedBindings is not null
                 ? ToFoundryConfig(parsedBindings, bundle.Spec, baseBindingsDir)
@@ -481,16 +517,22 @@ public static class ControlPlaneHostBuilder
             }
         }
 
-        // Hydrate all previously deployed orgs on startup
+        async Task ReconcileAsync(string orgId, CancellationToken token)
+        {
+            try { await EnsureOrgUpToDateAsync(orgId, token).ConfigureAwait(false); }
+            catch (Exception ex) when (!token.IsCancellationRequested)
+            {
+                app.Logger.LogError(ex, "Could not mount org {OrgId}; will retry during reconciliation", orgId);
+            }
+        }
+
+        // A single unavailable store must not prevent other organizations from mounting.
         foreach (var rec in await registry.ListAsync(ct).ConfigureAwait(false))
-            await EnsureOrgUpToDateAsync(rec.OrgId, ct).ConfigureAwait(false);
+            await ReconcileAsync(rec.OrgId, ct).ConfigureAwait(false);
 
         // Fast path: Postgres LISTEN/NOTIFY (or in-memory listener)
-        await registry.StartChangeListenerAsync(async (orgId, _) =>
-        {
-            try { await EnsureOrgUpToDateAsync(orgId, app.Lifetime.ApplicationStopping).ConfigureAwait(false); }
-            catch { /* periodic reconciliation catches any transient failure */ }
-        }, app.Lifetime.ApplicationStopping).ConfigureAwait(false);
+        await registry.StartChangeListenerAsync((orgId, _) => ReconcileAsync(orgId, app.Lifetime.ApplicationStopping),
+            app.Lifetime.ApplicationStopping).ConfigureAwait(false);
 
         // Reliable path (`PollRegistry` in MultiOrgControlPlane.tla): 5s periodic reconciliation + 2s outbox reaper
         _ = Task.Run(async () =>
@@ -504,14 +546,14 @@ public static class ControlPlaneHostBuilder
                     var all = await registry.ListAsync(app.Lifetime.ApplicationStopping).ConfigureAwait(false);
                     var liveIds = all.Select(r => r.OrgId).ToHashSet(StringComparer.Ordinal);
                     foreach (var rec in all)
-                        await EnsureOrgUpToDateAsync(rec.OrgId, app.Lifetime.ApplicationStopping).ConfigureAwait(false);
+                        await ReconcileAsync(rec.OrgId, app.Lifetime.ApplicationStopping).ConfigureAwait(false);
                     // The list is a snapshot: an org missing from it may have been deployed since. Re-read each one under its
                     // mount gate; only a confirmed deletion purges its scope.
                     foreach (var staleId in mounted.Keys.Where(id => !liveIds.Contains(id)).ToList())
-                        await EnsureOrgUpToDateAsync(staleId, app.Lifetime.ApplicationStopping).ConfigureAwait(false);
+                        await ReconcileAsync(staleId, app.Lifetime.ApplicationStopping).ConfigureAwait(false);
                 }
-                catch (OperationCanceledException) { break; }
-                catch { }
+                catch (OperationCanceledException) when (app.Lifetime.ApplicationStopping.IsCancellationRequested) { break; }
+                catch (Exception ex) { app.Logger.LogError(ex, "Registry reconciliation failed; will retry"); }
             }
         });
 
@@ -666,6 +708,8 @@ public static class ControlPlaneHostBuilder
                     FoundryModelDriver.ValidateAuthentication(ToFoundryConfig(parsedBindings, bundle.Spec, baseBindingsDir));
                 }
 
+                var previous = bundle.Spec.Verifications.Any(v => v.ConservationClaims.Count > 0)
+                    ? await registry.GetAsync(orgId, reqCt) : null;
                 var saved = await registry.SaveAsync(new OrgDeploymentRecord(
                     OrgId: orgId,
                     Generation: 0,
@@ -679,7 +723,7 @@ public static class ControlPlaneHostBuilder
                     BindingsToml: bindingsToml,
                     UpdatedAt: DateTimeOffset.UtcNow)
                 {
-                    ConservationStoreId = DeploymentStoreId(bundle, parsedBindings?.Actors, bindingsToml)
+                    ConservationStoreId = DeploymentStoreId(bundle, parsedBindings?.Actors, bindingsToml, previous)
                 }, "deploy", reqCt);
 
                 await EnsureOrgUpToDateAsync(orgId, reqCt);
@@ -778,7 +822,7 @@ public static class ControlPlaneHostBuilder
                     BundleJson = nextBundle.ToManifestJson(),
                     RawAorgSource = string.IsNullOrEmpty(rawAorg) ? existing.Record.RawAorgSource : rawAorg,
                     BindingsToml = bindingsToml,
-                    ConservationStoreId = DeploymentStoreId(nextBundle, parsedBindings?.Actors, bindingsToml),
+                    ConservationStoreId = DeploymentStoreId(nextBundle, parsedBindings?.Actors, bindingsToml, existing.Record),
                     UpgradePolicyName = upgPolicy.ToString()
                 }, $"upgrade:{upgPolicy}", reqCt);
 

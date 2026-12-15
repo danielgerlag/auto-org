@@ -74,6 +74,26 @@ public sealed record OrgBundle(
         Converters = { new FloatPreservingDoubleConverter() }
     };
 
+    private static readonly JsonSerializerOptions ConservationIrOptions = new(ManifestJsonOptions)
+    {
+        Converters = { new CanonicalLiteralConverter() }
+    };
+
+    // Object-valued literals and bounds must have their .aorg runtime types before hashing.
+    // JSON would otherwise erase the difference between checked Int32 and a boxed Int64.
+    private sealed class CanonicalLiteralConverter : JsonConverter<object>
+    {
+        public override object Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options) =>
+            throw new NotSupportedException("Only used to write the conservation IR digest.");
+
+        public override void Write(Utf8JsonWriter writer, object value, JsonSerializerOptions options)
+        {
+            if (value is not (int or double or string or bool))
+                throw new OrgBundleIntegrityException($"Noncanonical conservation literal: {value.GetType().Name}.");
+            JsonSerializer.Serialize(writer, value, value.GetType(), options);
+        }
+    }
+
     /// <summary>
     /// Writes every double with a fractional part or exponent (<c>2.0</c>, never <c>2</c>), so a `Float` literal reads back
     /// as a double in both runtimes (.NET <see cref="NormalizeSpec"/> and Python <c>json.loads</c> tell numbers apart by
@@ -238,7 +258,8 @@ public sealed record OrgBundle(
     }
 
     /// <summary>Canonical SHA-256 of the spec's serialized IR (what a manifest's <c>ir</c> field carries).</summary>
-    public static string ComputeIrSha256(OrgSpec spec) => CanonicalJson.Sha256(JsonSerializer.SerializeToElement(spec, ManifestJsonOptions));
+    public static string ComputeIrSha256(OrgSpec spec) => CanonicalJson.Sha256(JsonSerializer.SerializeToElement(spec,
+        spec.Verifications.Any(v => v.ConservationClaims.Count > 0) ? ConservationIrOptions : ManifestJsonOptions));
 
     /// <summary>
     /// Legacy canonical SHA-256 of <paramref name="spec"/>'s IR with CRLF line endings in agent directives, as Windows
@@ -356,11 +377,16 @@ public sealed record OrgBundle(
                 evidence.Properties is null || evidence.Properties.Any(p => p is null) ||
                 !evidence.Engines.Any(e => e.Name == "induction" && e.Completed && e.Passed))
                 throw new OrgBundleIntegrityException("Conservation needs an induction certificate for this exact IR.");
-            if (!MatchesBoundedClaims(evidence) ||
-                !evidence.Engines.Any(e => e is { Name: "bfs", Completed: true, Passed: true, Exhaustive: true }) ||
-                evidence.Properties.Any(p => p.IsBoundedClaim && (p.Engine != "bfs" ||
+            var bounded = evidence.Properties.Where(p => p.IsBoundedClaim).ToArray();
+            if (!evidence.Exhaustive || evidence.Coverage is not { Truncated: false } coverage ||
+                evidence.Engines.Where(e => e.Name == "bfs").ToArray() is not [{ Completed: true, Passed: true, Exhaustive: true } bfs] ||
+                coverage.VerifyBlocks != Spec.Verifications.Count || coverage.ExploredStates < 0 || coverage.TransitionsExplored < 0 ||
+                coverage.ExploredStates != bfs.StatesExplored || coverage.TransitionsExplored != bfs.TransitionsExplored ||
+                coverage.PropertiesChecked != bounded.Length ||
+                coverage.PropertiesProved != bounded.Count(p => p.Result == ProofPropertyResults.Proved) ||
+                !MatchesBoundedClaims(evidence) || bounded.Any(p => p.Engine != "bfs" ||
                     p.Scope is not (null or ProofScopes.Bounded) ||
-                    p.Result is not (ProofPropertyResults.Proved or ProofPropertyResults.Vacuous))))
+                    p.Result is not (ProofPropertyResults.Proved or ProofPropertyResults.Vacuous)))
                 throw new OrgBundleIntegrityException("Bounded property results do not match the verify claims in the IR.");
             if (!MatchesRankedClaims(evidence) || evidence.Properties.Any(p => p.Kind == "ranked_response" &&
                 (!p.IsUnbounded || p.Engine != "induction" || p.TriggerCount is not null || p.HoldsInitially is not null ||

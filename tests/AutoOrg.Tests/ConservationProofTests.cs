@@ -135,6 +135,39 @@ public sealed class ConservationProofTests
     }
 
     [SmtSolverFact]
+    public void BoxedLongCannotReuseProofOfCheckedIntegerRollback()
+    {
+        const string source = """
+            org Arithmetic {
+              msg Step(id: Id)
+              actor Store keyed_by(id: Id) {
+                state { x: Int = 0 y: Int = 0 }
+                on m: Step from Client { if 2147483647 + 1 > 0 { x = 1 } }
+              }
+              verify V { conservation Balance: sum(Store.x) == sum(Store.y) }
+            }
+            """;
+        var spec = AorgParser.Parse(source);
+        var cert = Assert.IsType<ProofCertificate>(ProofCertifier.Certify(spec, "induction").Certificate);
+        var bundle = ProofCertifier.Seal(spec, source, cert);
+        bundle.VerifyIntegrity(ProofPolicy.DevBfs);
+        var actor = spec.Actors.Single();
+        var handler = actor.Handlers.Single();
+        var condition = Assert.IsType<IfStmt>(handler.Body.Single());
+        var comparison = Assert.IsType<BinaryExpr>(condition.Condition);
+        var sum = Assert.IsType<BinaryExpr>(comparison.Left);
+        var changed = condition with { Condition = comparison with { Left = sum with { Right = new LiteralExpr(1L) } } };
+        var altered = spec with { Actors = [actor with { Handlers = [handler with { Body = [changed] }] }] };
+        StepOutcome Run(OrgSpec program) => new OrgStepKernel(program).BeginTurn(program.Actors.Single(), "a",
+            ActorInstanceState.CreateInitial(actor), new OrgEnvelope("e", "c", "Client", "Store", "Step",
+                new Dictionary<string, object?> { ["id"] = "a" })).Advance();
+        Assert.IsType<ContractViolation>(Run(spec));
+        Assert.Equal(1, Assert.IsType<Committed>(Run(altered)).NewState.Fields["x"]);
+        var error = Assert.Throws<OrgBundleIntegrityException>(() => (bundle with { Spec = altered }).VerifyIntegrity(ProofPolicy.DevBfs));
+        Assert.Contains("Int64", error.Message);
+    }
+
+    [SmtSolverFact]
     public async Task ControlPlaneDoesNotReuseAnotherProofsPersistedBalances()
     {
         var temp = Directory.CreateTempSubdirectory("conservation-api-");
@@ -167,6 +200,10 @@ public sealed class ConservationProofTests
                 return ProofCertifier.Seal(spec, source, cert).ToManifestJson();
             }
             var bundleJson = Build(Source);
+            using var badBindings = await http.PostAsJsonAsync("deploy", new { bundleJson, bindingsToml = "[actors]\nbackend = \"azure_table\"" });
+            Assert.Equal(System.Net.HttpStatusCode.UnprocessableEntity, badBindings.StatusCode);
+            Assert.Contains("connection_string", await badBindings.Content.ReadAsStringAsync());
+            Assert.Null(await registry.GetAsync("ledger"));
             (await http.PostAsJsonAsync("deploy", new { bundleJson })).EnsureSuccessStatusCode();
             var original = (await registry.GetAsync("ledger"))!.InboxScope;
             using var receipt = await http.PostAsJsonAsync("ingress/Sender/Debit", new
@@ -210,7 +247,66 @@ public sealed class ConservationProofTests
             Assert.NotEqual(original, current);
             Assert.Equal(System.Net.HttpStatusCode.NotFound, (await http.GetAsync("/v1/orgs/next/" + state)).StatusCode);
 
+            (await http.DeleteAsync("/v1/orgs/ledger")).EnsureSuccessStatusCode();
+            Assert.Null(await registry.GetAsync("ledger"));
+            var archive = new NamespacedActorStateStore(original, new JsonDirActorStateStore(Path.Combine(temp.FullName, "state")));
+            var actors = AorgParser.Parse(Source).Actors.ToDictionary(a => a.Name);
+            var retired = await archive.LoadAllAsync(actors);
+            Assert.Equal(7, Assert.Single(retired, e => e.ActorName == "Sender").State.Fields["debited"]);
+            Assert.Empty(await new NamespacedActorStateStore(current, new JsonDirActorStateStore(Path.Combine(temp.FullName, "state")))
+                .LoadAllAsync(actors));
             await server.App.StopAsync();
+        }
+        finally { temp.Delete(true); }
+    }
+
+    [SmtSolverFact]
+    public async Task ReplacedActorDirectoryLeavesOnlyTheAffectedDeploymentUnavailable()
+    {
+        var temp = Directory.CreateTempSubdirectory("conservation-restart-");
+        try
+        {
+            var store = Path.Combine(temp.FullName, "actors");
+            var registry = Path.Combine(temp.FullName, "registry");
+            var spec = AorgParser.Parse(Source);
+            var bundleJson = ProofCertifier.Seal(spec, Source, ProofCertifier.Certify(spec, "induction").Certificate!).ToManifestJson();
+            var bindingsToml = $"[actors]\nbackend = \"json_dir\"\npath = \"{store.Replace('\\', '/')}\"";
+            async Task<BuiltApplianceServer> Start()
+            {
+                var server = await ApplianceHostBuilder.BuildAsync(new AutoOrgServerOptions
+                {
+                    Mode = "api", RegistryDir = registry, ProofPolicyOverride = ProofPolicy.DevBfs, BindHost = "127.0.0.1",
+                    ClusterMode = "none", IngressInboxOverride = "off"
+                });
+                server.App.Urls.Clear();
+                server.App.Urls.Add("http://127.0.0.1:0");
+                await server.App.StartAsync();
+                return server;
+            }
+
+            await using (var initial = await Start())
+            {
+                using var http = new HttpClient { BaseAddress = new Uri(initial.App.Urls.Single()) };
+                (await http.PostAsJsonAsync("/v1/orgs/a/deploy", new { bundleJson, bindingsToml })).EnsureSuccessStatusCode();
+                (await http.PostAsJsonAsync("/v1/orgs/b/deploy", new { aorgSource = "org Healthy {}" })).EnsureSuccessStatusCode();
+                await initial.App.StopAsync();
+            }
+            var original = Path.Combine(temp.FullName, "original");
+            Directory.Move(store, original);
+            Directory.CreateDirectory(store);
+            await using (var restarted = await Start())
+            {
+                using var http = new HttpClient { BaseAddress = new Uri(restarted.App.Urls.Single()) };
+                Assert.Equal(System.Net.HttpStatusCode.ServiceUnavailable, (await http.GetAsync("/v1/orgs/a/state")).StatusCode);
+                (await http.GetAsync("/v1/orgs/b/state")).EnsureSuccessStatusCode();
+                var health = await http.GetFromJsonAsync<JsonElement>("/healthz");
+                Assert.Equal(1, health.GetProperty("mountedOrgs").GetInt32());
+                Assert.Empty(Directory.GetFileSystemEntries(store));
+                Directory.Delete(store);
+                Directory.Move(original, store);
+                (await http.GetAsync("/v1/orgs/a/state")).EnsureSuccessStatusCode();
+                await restarted.App.StopAsync();
+            }
         }
         finally { temp.Delete(true); }
     }
@@ -479,6 +575,14 @@ public sealed class ConservationProofTests
             var inconsistent = cert with { Properties = [bad, .. cert.Properties.Skip(1)] };
             Assert.Throws<OrgBundleIntegrityException>(() => ProofCertifier.Seal(spec, source, inconsistent).VerifyIntegrity(ProofPolicy.DevBfs));
         }
+        foreach (var incomplete in new[]
+        {
+            cert with { Exhaustive = false },
+            cert with { Coverage = cert.Coverage with { Truncated = true } },
+            cert with { Coverage = cert.Coverage with { PropertiesChecked = 1 } },
+            cert with { Coverage = cert.Coverage with { ExploredStates = cert.Coverage.ExploredStates + 1 } }
+        })
+            Assert.Throws<OrgBundleIntegrityException>(() => ProofCertifier.Seal(spec, source, incomplete).VerifyIntegrity(ProofPolicy.DevBfs));
         foreach (var name in new[] { "Ordered", "Recorded" })
             Assert.Contains(StaticAnalyzer.Analyze(AorgParser.Parse(source.Replace("Balanced:", $"{name}:"))), d => d.Code == "AORG030");
         var failed = ProofCertifier.Certify(AorgParser.Parse(source.Replace("r.credited >= 1", "r.credited < 0")), "induction");

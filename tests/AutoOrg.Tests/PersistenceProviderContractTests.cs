@@ -120,6 +120,42 @@ public sealed class PersistenceProviderContractTests
     }
 
     [PersistenceProviderFact]
+    public async Task SharedRegistryRequiresDistributedConservationEvenWithoutRouting()
+    {
+        var source = await File.ReadAllTextAsync(Path.Combine(AppContext.BaseDirectory,
+            "..", "..", "..", "..", "..", "examples", "Conservation", "transfer.aorg"));
+        var bundleJson = OrgBundle.Build(AorgParser.Parse(source), source).ToManifestJson();
+        var orgId = "local-" + Guid.NewGuid().ToString("N");
+        using var registry = new PostgresOrgRegistryStore(Required("AUTOORG_PERSISTENCE_POSTGRES"));
+        await using var server = await ApplianceHostBuilder.BuildAsync(new AutoOrgServerOptions
+        {
+            Mode = "api", ClusterMode = "none", BindHost = "127.0.0.1", RegistryStoreOverride = registry,
+            ProofPolicyOverride = ProofPolicy.UnsafeUnverified, IngressInboxOverride = "off"
+        });
+        server.App.Urls.Clear();
+        server.App.Urls.Add("http://127.0.0.1:0");
+        await server.App.StartAsync();
+        using var http = new HttpClient { BaseAddress = new Uri(server.App.Urls.Single()) };
+        try
+        {
+            foreach (var backend in new[] { "azure_table", "cosmos", "json_dir", "in_memory" })
+            {
+                var bindingsToml = $"[actors]\nbackend = \"{backend}\"";
+                using var response = await http.PostAsJsonAsync($"/v1/orgs/{orgId}/deploy", new { bundleJson, bindingsToml });
+                Assert.Equal(System.Net.HttpStatusCode.UnprocessableEntity, response.StatusCode);
+                Assert.Contains("distributed turn locking", await response.Content.ReadAsStringAsync());
+                Assert.Null(await registry.GetAsync(orgId));
+            }
+            (await http.PostAsJsonAsync($"/v1/orgs/{orgId}/deploy", new { aorgSource = "org Ordinary {}" })).EnsureSuccessStatusCode();
+        }
+        finally
+        {
+            await server.App.StopAsync();
+            await registry.DeleteAsync(orgId);
+        }
+    }
+
+    [PersistenceProviderFact]
     public async Task RendezvousConservationRequiresCurrentSharedStoreScope()
     {
         var source = await File.ReadAllTextAsync(Path.Combine(AppContext.BaseDirectory,
