@@ -20,11 +20,18 @@ internal sealed class OrleansDeferredApprovalStore(IGrainFactory grains) : IDefe
     public async Task<IReadOnlyList<DeferredApprovalRecord>> ListAsync(string scope, CancellationToken ct)
         => (await Inbox(scope).ListAsync().ConfigureAwait(false)).Select(g => FromDto(scope, g)).ToList();
 
+    // Orleans OrgActorGrain reminders own role SLA enforcement in Orleans cluster mode.
+    public Task<IReadOnlyList<DeferredApprovalRecord>> ListExpiredAsync(string scope, DateTimeOffset now, CancellationToken ct)
+        => Task.FromResult<IReadOnlyList<DeferredApprovalRecord>>([]);
+
     public async Task<DeferredApprovalRecord?> FindAsync(string scope, string requestId, CancellationToken ct)
         => await Inbox(scope).FindAsync(requestId).ConfigureAwait(false) is { } g ? FromDto(scope, g) : null;
 
     public async Task<DeferredApprovalRecord?> TryClaimAsync(string scope, string requestId, bool approved, CancellationToken ct)
         => await Inbox(scope).TryClaimAsync(requestId, approved).ConfigureAwait(false) is { } g ? FromDto(scope, g) : null;
+
+    public Task<DeferredApprovalRecord?> TryClaimExpiredAsync(string scope, string requestId, DateTimeOffset now, CancellationToken ct)
+        => Task.FromResult<DeferredApprovalRecord?>(null);
 
     public Task ReleaseClaimAsync(string scope, string requestId, CancellationToken ct)
         => Inbox(scope).ReleaseClaimAsync(requestId);
@@ -44,7 +51,8 @@ internal sealed class OrleansDeferredApprovalStore(IGrainFactory grains) : IDefe
         ActorStateJson = r.ActorStateSnapshot.ToDictionary(kv => kv.Key, kv => JsonSerializer.Serialize(kv.Value), StringComparer.Ordinal),
         RequestedAt = r.RequestedAt,
         Resolving = r.Resolving,
-        ClaimedDecision = r.ClaimedDecision
+        ClaimedDecision = r.ClaimedDecision,
+        ExpiresAt = r.ExpiresAt
     };
 
     private static DeferredApprovalRecord FromDto(string scope, PendingApprovalGateDto g) => new(
@@ -59,7 +67,8 @@ internal sealed class OrleansDeferredApprovalStore(IGrainFactory grains) : IDefe
         g.ActorStateJson.ToDictionary(kv => kv.Key, kv => ServerJsonHelpers.DeserializeScalar(kv.Value), StringComparer.Ordinal),
         g.RequestedAt,
         g.Resolving,
-        g.ClaimedDecision);
+        g.ClaimedDecision,
+        g.ExpiresAt);
 }
 
 /// <summary>
@@ -79,7 +88,7 @@ internal sealed class OrleansApprovalGateway
         _grains = grains;
         _autoApprove = autoApprove;
         Inbox = new DeferredApprovalInbox(
-            new OrleansDeferredApprovalStore(grains), bundle.Spec.Name, DeferredApprovalInbox.IdKeyFrom(config.ServerBinding));
+            new OrleansDeferredApprovalStore(grains), bundle.Spec.Name, DeferredApprovalInbox.IdKeyFrom(config.ServerBinding), bundle.Spec.Roles);
     }
 
     public DeferredApprovalInbox Inbox { get; }

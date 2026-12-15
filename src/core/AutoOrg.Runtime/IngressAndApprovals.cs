@@ -412,6 +412,8 @@ public sealed class WebhookHumanApprovalBroker : IHumanApprovalHandler, IDisposa
     private readonly string? _notifyWebhookUrl;
     private readonly string _cardFormat; // "generic" | "slack" | "teams"
     private readonly TimeSpan _timeout;
+    private readonly TimeProvider _time;
+    private volatile Dictionary<string, RoleDecl> _roles;
     private readonly HttpClient _http = new() { Timeout = TimeSpan.FromSeconds(15) };
     private readonly ConcurrentDictionary<string, (HumanApprovalRequest Request, TaskCompletionSource<HumanApprovalDecision> Tcs)> _pending = new(StringComparer.Ordinal);
     /// <summary>Gates whose approver notification was delivered: only these are listed as pending.</summary>
@@ -421,12 +423,33 @@ public sealed class WebhookHumanApprovalBroker : IHumanApprovalHandler, IDisposa
         SignedApprovalVerifier verifier,
         string? notifyWebhookUrl = null,
         string cardFormat = "generic",
-        TimeSpan? timeout = null)
+        TimeSpan? timeout = null,
+        IReadOnlyList<RoleDecl>? roles = null,
+        TimeProvider? timeProvider = null)
     {
         _verifier = verifier;
         _notifyWebhookUrl = notifyWebhookUrl;
         _cardFormat = cardFormat;
         _timeout = timeout ?? TimeSpan.FromMinutes(30);
+        _time = timeProvider ?? TimeProvider.System;
+        _roles = BuildRoleMap(roles);
+    }
+
+    public void UpdateRoles(IReadOnlyList<RoleDecl>? roles) => _roles = BuildRoleMap(roles);
+
+    private static Dictionary<string, RoleDecl> BuildRoleMap(IReadOnlyList<RoleDecl>? roles)
+    {
+        var map = new Dictionary<string, RoleDecl>(StringComparer.Ordinal);
+        if (roles is not null)
+            foreach (var r in roles) map[r.Name] = r;
+        return map;
+    }
+
+    private TimeSpan ResolveTimeout(string roleName, out RoleDecl? role)
+    {
+        if (_roles.TryGetValue(roleName, out role) && DurationParser.TryParse(role.SlaDuration, out var sla))
+            return sla;
+        return _timeout;
     }
 
     /// <summary>
@@ -450,79 +473,115 @@ public sealed class WebhookHumanApprovalBroker : IHumanApprovalHandler, IDisposa
 
     public async Task<HumanApprovalDecision> RequestApprovalAsync(HumanApprovalRequest request, CancellationToken ct = default)
     {
-        var tcs = new TaskCompletionSource<HumanApprovalDecision>(TaskCreationOptions.RunContinuationsAsynchronously);
-        var entry = (request, tcs);
-        var gateId = request.GateId;
-        // A redelivered outbox effect asks for the same gate again: wait on the existing request instead of re-notifying.
-        var existing = _pending.GetOrAdd(gateId, entry);
-        if (!ReferenceEquals(existing.Tcs, tcs))
-            return await existing.Tcs.Task.WaitAsync(ct).ConfigureAwait(false);
+        var currentRequest = request;
+        var visitedRoles = new HashSet<string>(StringComparer.Ordinal);
 
-        try
+        while (true)
         {
-            if (!string.IsNullOrWhiteSpace(_notifyWebhookUrl))
+            visitedRoles.Add(currentRequest.RoleName);
+            var effectiveTimeout = ResolveTimeout(currentRequest.RoleName, out var roleDecl);
+            var expiresAt = _time.GetUtcNow() + effectiveTimeout;
+            var timedRequest = currentRequest with { ExpiresAt = expiresAt };
+
+            var tcs = new TaskCompletionSource<HumanApprovalDecision>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var entry = (timedRequest, tcs);
+            var gateId = timedRequest.GateId;
+            // A redelivered outbox effect asks for the same gate again: wait on the existing request instead of re-notifying.
+            var existing = _pending.GetOrAdd(gateId, entry);
+            if (!ReferenceEquals(existing.Tcs, tcs))
+                return await existing.Tcs.Task.WaitAsync(ct).ConfigureAwait(false);
+
+            bool timedOut = false;
+            try
             {
-                object card = _cardFormat.ToLowerInvariant() switch
+                if (!string.IsNullOrWhiteSpace(_notifyWebhookUrl))
                 {
-                    "slack" => new
+                    object card = _cardFormat.ToLowerInvariant() switch
                     {
-                        text = $"Approval required from {request.RoleName} for {request.ActorName}[{request.CorrelationId}] (hash={request.BoundHash})",
-                        request_id = gateId,
-                        blocks = new object[]
+                        "slack" => new
                         {
-                            new { type = "section", text = new { type = "mrkdwn", text = $"*auto-org Governance Gate*\nRole: `{request.RoleName}` | Actor: `{request.ActorName}[{request.ActorKey}]` | Correlation: `{request.CorrelationId}` | Hash: `{request.BoundHash}` | Request: `{gateId}`" } }
-                        }
-                    },
-                    "teams" => new
-                    {
-                        type = "message",
-                        attachments = new object[]
-                        {
-                            new
+                            text = $"Approval required from {timedRequest.RoleName} for {timedRequest.ActorName}[{timedRequest.CorrelationId}] (hash={timedRequest.BoundHash})",
+                            request_id = gateId,
+                            blocks = new object[]
                             {
-                                contentType = "application/vnd.microsoft.card.adaptive",
-                                content = new
+                                new { type = "section", text = new { type = "mrkdwn", text = $"*auto-org Governance Gate*\nRole: `{timedRequest.RoleName}` | Actor: `{timedRequest.ActorName}[{timedRequest.ActorKey}]` | Correlation: `{timedRequest.CorrelationId}` | Hash: `{timedRequest.BoundHash}` | Request: `{gateId}`" } }
+                            }
+                        },
+                        "teams" => new
+                        {
+                            type = "message",
+                            attachments = new object[]
+                            {
+                                new
                                 {
-                                    type = "AdaptiveCard",
-                                    version = "1.4",
-                                    body = new object[]
+                                    contentType = "application/vnd.microsoft.card.adaptive",
+                                    content = new
                                     {
-                                        new { type = "TextBlock", text = $"auto-org Approval Required ({request.RoleName})", weight = "Bolder" },
-                                        new { type = "TextBlock", text = $"Actor: {request.ActorName}[{request.ActorKey}] | Correlation: {request.CorrelationId} | Hash: {request.BoundHash} | Request: {gateId}" }
+                                        type = "AdaptiveCard",
+                                        version = "1.4",
+                                        body = new object[]
+                                        {
+                                            new { type = "TextBlock", text = $"auto-org Approval Required ({timedRequest.RoleName})", weight = "Bolder" },
+                                            new { type = "TextBlock", text = $"Actor: {timedRequest.ActorName}[{timedRequest.ActorKey}] | Correlation: {timedRequest.CorrelationId} | Hash: {timedRequest.BoundHash} | Request: {gateId}" }
+                                        }
                                     }
                                 }
                             }
+                        },
+                        _ => new
+                        {
+                            event_type = "approval_requested",
+                            request_id = gateId,
+                            correlation_id = timedRequest.CorrelationId,
+                            actor = timedRequest.ActorName,
+                            actor_key = timedRequest.ActorKey,
+                            role = timedRequest.RoleName,
+                            bound_hash = timedRequest.BoundHash,
+                            expires_at = timedRequest.ExpiresAt,
+                            actor_state = timedRequest.ActorStateSnapshot
                         }
-                    },
-                    _ => new
+                    };
+                    using var content = new StringContent(JsonSerializer.Serialize(card), Encoding.UTF8, "application/json");
+                    using var resp = await _http.PostAsync(_notifyWebhookUrl, content, ct).ConfigureAwait(false);
+                    resp.EnsureSuccessStatusCode();
+                }
+                _announced[gateId] = tcs;
+
+                using var timeoutCts = new CancellationTokenSource(effectiveTimeout, _time);
+                using var regCancel = ct.Register(() => tcs.TrySetCanceled(ct));
+                using var regTimeout = timeoutCts.Token.Register(() =>
+                {
+                    if (tcs.TrySetResult(new HumanApprovalDecision(false, "sla-timeout",
+                        $"Approval SLA timed out for role '{timedRequest.RoleName}' after {effectiveTimeout.TotalSeconds:0.#}s")
                     {
-                        event_type = "approval_requested",
-                        request_id = gateId,
-                        correlation_id = request.CorrelationId,
-                        actor = request.ActorName,
-                        actor_key = request.ActorKey,
-                        role = request.RoleName,
-                        bound_hash = request.BoundHash,
-                        actor_state = request.ActorStateSnapshot
+                        ResolvedRole = timedRequest.RoleName
+                    }))
+                    {
+                        timedOut = true;
                     }
-                };
-                using var content = new StringContent(JsonSerializer.Serialize(card), Encoding.UTF8, "application/json");
-                using var resp = await _http.PostAsync(_notifyWebhookUrl, content, ct).ConfigureAwait(false);
-                resp.EnsureSuccessStatusCode();
+                });
+
+                var result = await tcs.Task.ConfigureAwait(false);
+                if (!timedOut)
+                    return result with { ResolvedRole = timedRequest.RoleName };
+
+                if (roleDecl is { TimeoutAction: "escalate", EscalateTarget: { Length: > 0 } target }
+                    && !visitedRoles.Contains(target))
+                {
+                    var escalatedEffectId = string.IsNullOrWhiteSpace(request.EffectId)
+                        ? null
+                        : $"{request.EffectId}:esc:{target}";
+                    currentRequest = request with { RoleName = target, EffectId = escalatedEffectId };
+                    continue;
+                }
+
+                return result;
             }
-            _announced[gateId] = tcs;
-
-            using var timeoutCts = new CancellationTokenSource(_timeout);
-            using var regCancel = ct.Register(() => tcs.TrySetCanceled(ct));
-            using var regTimeout = timeoutCts.Token.Register(() =>
-                tcs.TrySetResult(new HumanApprovalDecision(false, "sla-timeout", $"Approval SLA timed out after {_timeout.TotalSeconds:0.#}s")));
-
-            return await tcs.Task.ConfigureAwait(false);
-        }
-        finally
-        {
-            _announced.TryRemove(new KeyValuePair<string, TaskCompletionSource<HumanApprovalDecision>>(gateId, tcs));
-            _pending.TryRemove(new KeyValuePair<string, (HumanApprovalRequest, TaskCompletionSource<HumanApprovalDecision>)>(gateId, entry));
+            finally
+            {
+                _announced.TryRemove(new KeyValuePair<string, TaskCompletionSource<HumanApprovalDecision>>(gateId, tcs));
+                _pending.TryRemove(new KeyValuePair<string, (HumanApprovalRequest, TaskCompletionSource<HumanApprovalDecision>)>(gateId, entry));
+            }
         }
     }
 

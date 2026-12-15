@@ -23,10 +23,18 @@ public sealed record DeferredApprovalRecord(
     IReadOnlyDictionary<string, object?> ActorStateSnapshot,
     DateTimeOffset RequestedAt,
     bool Resolving = false,
-    bool? ClaimedDecision = null)
+    bool? ClaimedDecision = null,
+    DateTimeOffset? ExpiresAt = null,
+    string? EffectId = null)
 {
     public bool CanClaim(bool approved) => !Resolving || ClaimedDecision == approved;
+    public bool IsExpired(DateTimeOffset now) => ExpiresAt is { } exp && now >= exp;
 }
+
+public sealed record DeferredApprovalTimeoutEvent(
+    DeferredApprovalRecord ExpiredGate,
+    string Action,
+    DeferredApprovalRecord? EscalatedGate);
 
 /// <summary>
 /// Durable out-of-band inbox for <c>--approvals deferred</c>.
@@ -41,15 +49,47 @@ public sealed class DeferredApprovalInbox : IHumanApprovalHandler
     private readonly IDeferredApprovalStore _store;
     private readonly string _scope;
     private readonly string? _idKey;
+    private readonly TimeProvider _time;
+    private volatile Dictionary<string, RoleDecl> _roles;
 
-    public DeferredApprovalInbox(IDeferredApprovalStore store, string scope, string? idKey = null)
+    public Action<DeferredApprovalTimeoutEvent>? OnTimeout { get; set; }
+
+    public DeferredApprovalInbox(
+        IDeferredApprovalStore store,
+        string scope,
+        string? idKey = null,
+        IReadOnlyList<RoleDecl>? roles = null,
+        TimeProvider? timeProvider = null)
     {
         _store = store;
         _scope = scope;
         _idKey = string.IsNullOrWhiteSpace(idKey) ? null : idKey;
+        _time = timeProvider ?? TimeProvider.System;
+        _roles = BuildRoleMap(roles);
     }
 
-    public static DeferredApprovalInbox Create(OrgRuntimeConfig config, string scope, string? idKey = null)
+    public void UpdateRoles(IReadOnlyList<RoleDecl>? roles) => _roles = BuildRoleMap(roles);
+
+    private static Dictionary<string, RoleDecl> BuildRoleMap(IReadOnlyList<RoleDecl>? roles)
+    {
+        var map = new Dictionary<string, RoleDecl>(StringComparer.Ordinal);
+        if (roles is not null)
+            foreach (var r in roles) map[r.Name] = r;
+        return map;
+    }
+
+    public DateTimeOffset? ComputeExpiresAt(string roleName, DateTimeOffset requestedAt)
+    {
+        if (!_roles.TryGetValue(roleName, out var role)) return null;
+        return DurationParser.TryParse(role.SlaDuration, out var sla) ? requestedAt + sla : null;
+    }
+
+    public static DeferredApprovalInbox Create(
+        OrgRuntimeConfig config,
+        string scope,
+        string? idKey = null,
+        IReadOnlyList<RoleDecl>? roles = null,
+        TimeProvider? timeProvider = null)
     {
         var binding = config.ActorBinding;
         var backend = binding?.Backend ?? "in_memory";
@@ -70,7 +110,7 @@ public sealed class DeferredApprovalInbox : IHumanApprovalHandler
             if (!string.Equals(backend, "in_memory", StringComparison.OrdinalIgnoreCase))
                 Console.Error.WriteLine($"[aorg-server] WARNING: deferred approval inbox is process-local for actor backend '{backend}'. Use postgres so every replica lists the same parked approvals.");
         }
-        return new DeferredApprovalInbox(store, scope, idKey ?? IdKeyFrom(config.ServerBinding));
+        return new DeferredApprovalInbox(store, scope, idKey ?? IdKeyFrom(config.ServerBinding), roles, timeProvider);
     }
 
     /// <summary>
@@ -86,6 +126,7 @@ public sealed class DeferredApprovalInbox : IHumanApprovalHandler
 
     public async Task<HumanApprovalDecision> RequestApprovalAsync(HumanApprovalRequest request, CancellationToken ct = default)
     {
+        var now = _time.GetUtcNow();
         var record = new DeferredApprovalRecord(
             RequestIdFor(_scope, request.CorrelationId, request.ActorName, request.ActorKey, request.RoleName, request.BoundHash, request.EffectId, _idKey),
             _scope,
@@ -96,13 +137,106 @@ public sealed class DeferredApprovalInbox : IHumanApprovalHandler
             request.RoleName,
             request.BoundHash,
             request.ActorStateSnapshot,
-            DateTimeOffset.UtcNow);
+            now,
+            ExpiresAt: ComputeExpiresAt(request.RoleName, now),
+            EffectId: request.EffectId);
         await _store.UpsertAsync(record, ct).ConfigureAwait(false);
         return new HumanApprovalDecision(false, "deferred", "PARKED") { Parked = true };
     }
 
-    public Task<IReadOnlyList<DeferredApprovalRecord>> ListAsync(CancellationToken ct = default)
-        => _store.ListAsync(_scope, ct);
+    public async Task<IReadOnlyList<DeferredApprovalRecord>> ListAsync(CancellationToken ct = default)
+    {
+        await SweepExpiredAsync(ct: ct).ConfigureAwait(false);
+        return await _store.ListAsync(_scope, ct).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Resolves all parked gates whose role SLA has elapsed: removes <c>default_reject</c> gates and
+    /// replaces <c>escalate(Role)</c> gates with a new pending gate for the target role.
+    /// </summary>
+    public async Task<IReadOnlyList<DeferredApprovalTimeoutEvent>> SweepExpiredAsync(
+        Action<DeferredApprovalTimeoutEvent>? onTimeout = null,
+        CancellationToken ct = default)
+    {
+        var now = _time.GetUtcNow();
+        var expired = await _store.ListExpiredAsync(_scope, now, ct).ConfigureAwait(false);
+        if (expired.Count == 0) return [];
+        var resolved = new List<DeferredApprovalTimeoutEvent>(expired.Count);
+        foreach (var gate in expired)
+        {
+            var ev = await ResolveExpiredGateAsync(gate, now, onTimeout, ct).ConfigureAwait(false);
+            if (ev is not null) resolved.Add(ev);
+        }
+        return resolved;
+    }
+
+    public Task<IReadOnlyList<DeferredApprovalTimeoutEvent>> SweepExpiredAsync(
+        OrgFabricEngine engine,
+        CancellationToken ct = default)
+        => SweepExpiredAsync(
+            ev => engine.RecordApprovalSlaTimeout(
+                ev.ExpiredGate.CorrelationId,
+                ev.ExpiredGate.ActorName,
+                ev.ExpiredGate.ActorKey,
+                ev.ExpiredGate.RoleName,
+                ev.ExpiredGate.BoundHash,
+                ev.EscalatedGate?.RoleName),
+            ct);
+
+    private async Task<DeferredApprovalTimeoutEvent?> ResolveExpiredGateAsync(
+        DeferredApprovalRecord gate,
+        DateTimeOffset now,
+        Action<DeferredApprovalTimeoutEvent>? onTimeout,
+        CancellationToken ct)
+    {
+        var claimed = await _store.TryClaimExpiredAsync(_scope, gate.RequestId, now, ct).ConfigureAwait(false);
+        if (claimed is null) return null;
+
+        _roles.TryGetValue(claimed.RoleName, out var roleDecl);
+        DeferredApprovalTimeoutEvent ev;
+        try
+        {
+            if (roleDecl is { TimeoutAction: "escalate", EscalateTarget: { Length: > 0 } target })
+            {
+                var escalatedId = RequestIdFor(
+                    _scope, claimed.CorrelationId, claimed.ActorName, claimed.ActorKey,
+                    target, claimed.BoundHash, claimed.EffectId, _idKey);
+                var escalated = new DeferredApprovalRecord(
+                    escalatedId,
+                    _scope,
+                    claimed.CorrelationId,
+                    claimed.ActorName,
+                    claimed.ActorKey,
+                    claimed.KeyField,
+                    target,
+                    claimed.BoundHash,
+                    claimed.ActorStateSnapshot,
+                    now,
+                    Resolving: false,
+                    ClaimedDecision: null,
+                    ExpiresAt: ComputeExpiresAt(target, now),
+                    EffectId: claimed.EffectId);
+                await _store.UpsertAsync(escalated, ct).ConfigureAwait(false);
+                if (!string.Equals(escalated.RequestId, claimed.RequestId, StringComparison.Ordinal))
+                    await _store.TryRemoveAsync(_scope, claimed.RequestId, CancellationToken.None).ConfigureAwait(false);
+                ev = new DeferredApprovalTimeoutEvent(claimed, "escalate", escalated);
+            }
+            else
+            {
+                await _store.TryRemoveAsync(_scope, claimed.RequestId, CancellationToken.None).ConfigureAwait(false);
+                ev = new DeferredApprovalTimeoutEvent(claimed, "default_reject", null);
+            }
+        }
+        catch
+        {
+            try { await _store.ReleaseClaimAsync(_scope, claimed.RequestId, CancellationToken.None).ConfigureAwait(false); } catch { }
+            throw;
+        }
+
+        OnTimeout?.Invoke(ev);
+        onTimeout?.Invoke(ev);
+        return ev;
+    }
 
     internal string? IdKey => _idKey;
     internal Task<DeferredApprovalRecord?> ClaimAsync(string requestId, bool approved, CancellationToken ct)
@@ -216,6 +350,19 @@ public sealed class DeferredApprovalInbox : IHumanApprovalHandler
         }
         if (pending is null)
             return Results.NotFound(new { resolved = false, applied = false, error = "Pending approval not found." });
+        var now = _time.GetUtcNow();
+        if (pending.IsExpired(now))
+        {
+            try
+            {
+                await ResolveExpiredGateAsync(pending, now, null, ct).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (StoreErrorHttp.IsTransientStoreError(ex, out var retryAfter))
+            {
+                return TransientUnavailable(retryAfter);
+            }
+            return Results.NotFound(new { resolved = false, applied = false, error = "Pending approval has expired." });
+        }
         SignedApprovalDecision? signedDecision = null;
 
         if (security.JwtEnabled && ctx.User.Identity?.IsAuthenticated == true && string.IsNullOrWhiteSpace(signatureHex))
@@ -375,12 +522,18 @@ public interface IDeferredApprovalStore
 {
     Task UpsertAsync(DeferredApprovalRecord record, CancellationToken ct);
     Task<IReadOnlyList<DeferredApprovalRecord>> ListAsync(string scope, CancellationToken ct);
+    Task<IReadOnlyList<DeferredApprovalRecord>> ListExpiredAsync(string scope, DateTimeOffset now, CancellationToken ct);
     Task<DeferredApprovalRecord?> FindAsync(string scope, string requestId, CancellationToken ct);
     /// <summary>
     /// Marks the gate resolving without deleting it. A later retry of the same decision
     /// claims the same row so a crash before the actor commit can resubmit the deterministic envelope.
     /// </summary>
     Task<DeferredApprovalRecord?> TryClaimAsync(string scope, string requestId, bool approved, CancellationToken ct);
+    /// <summary>
+    /// Atomically claims an un-claimed gate whose <see cref="DeferredApprovalRecord.ExpiresAt"/> is at or before <paramref name="now"/>.
+    /// Returns null if the gate is missing, not yet expired, or already claimed by a decision or another replica.
+    /// </summary>
+    Task<DeferredApprovalRecord?> TryClaimExpiredAsync(string scope, string requestId, DateTimeOffset now, CancellationToken ct);
     Task ReleaseClaimAsync(string scope, string requestId, CancellationToken ct);
     Task<DeferredApprovalRecord?> TryRemoveAsync(string scope, string requestId, CancellationToken ct);
 }
@@ -407,6 +560,17 @@ public sealed class InMemoryDeferredApprovalStore : IDeferredApprovalStore
         return Task.FromResult(rows);
     }
 
+    public Task<IReadOnlyList<DeferredApprovalRecord>> ListExpiredAsync(string scope, DateTimeOffset now, CancellationToken ct)
+    {
+        var prefix = scope + "\n";
+        IReadOnlyList<DeferredApprovalRecord> rows = _rows
+            .Where(kv => kv.Key.StartsWith(prefix, StringComparison.Ordinal) && !kv.Value.Resolving && kv.Value.IsExpired(now))
+            .Select(kv => kv.Value)
+            .OrderBy(r => r.ExpiresAt)
+            .ToArray();
+        return Task.FromResult(rows);
+    }
+
     public Task<DeferredApprovalRecord?> FindAsync(string scope, string requestId, CancellationToken ct)
         => Task.FromResult(_rows.TryGetValue(Key(scope, requestId), out var row) ? row : null);
 
@@ -418,6 +582,20 @@ public sealed class InMemoryDeferredApprovalStore : IDeferredApprovalStore
             if (!current.CanClaim(approved))
                 return Task.FromResult<DeferredApprovalRecord?>(null);
             var next = current with { Resolving = true, ClaimedDecision = approved };
+            if (_rows.TryUpdate(key, next, current))
+                return Task.FromResult<DeferredApprovalRecord?>(next);
+        }
+        return Task.FromResult<DeferredApprovalRecord?>(null);
+    }
+
+    public Task<DeferredApprovalRecord?> TryClaimExpiredAsync(string scope, string requestId, DateTimeOffset now, CancellationToken ct)
+    {
+        var key = Key(scope, requestId);
+        while (_rows.TryGetValue(key, out var current))
+        {
+            if (current.Resolving || !current.IsExpired(now))
+                return Task.FromResult<DeferredApprovalRecord?>(null);
+            var next = current with { Resolving = true, ClaimedDecision = false };
             if (_rows.TryUpdate(key, next, current))
                 return Task.FromResult<DeferredApprovalRecord?>(next);
         }
@@ -476,6 +654,13 @@ public sealed class JsonFileDeferredApprovalStore : IDeferredApprovalStore
             return Task.FromResult<IReadOnlyList<DeferredApprovalRecord>>(Read().Where(r => r.Scope == scope).OrderBy(r => r.RequestedAt).ToArray());
     }
 
+    public Task<IReadOnlyList<DeferredApprovalRecord>> ListExpiredAsync(string scope, DateTimeOffset now, CancellationToken ct)
+    {
+        lock (_gate)
+            return Task.FromResult<IReadOnlyList<DeferredApprovalRecord>>(
+                Read().Where(r => r.Scope == scope && !r.Resolving && r.IsExpired(now)).OrderBy(r => r.ExpiresAt).ToArray());
+    }
+
     public Task<DeferredApprovalRecord?> FindAsync(string scope, string requestId, CancellationToken ct)
     {
         lock (_gate)
@@ -491,6 +676,20 @@ public sealed class JsonFileDeferredApprovalStore : IDeferredApprovalStore
             if (index < 0 || !rows[index].CanClaim(approved))
                 return Task.FromResult<DeferredApprovalRecord?>(null);
             rows[index] = rows[index] with { Resolving = true, ClaimedDecision = approved };
+            Write(rows);
+            return Task.FromResult<DeferredApprovalRecord?>(rows[index]);
+        }
+    }
+
+    public Task<DeferredApprovalRecord?> TryClaimExpiredAsync(string scope, string requestId, DateTimeOffset now, CancellationToken ct)
+    {
+        lock (_gate)
+        {
+            var rows = Read();
+            var index = rows.FindIndex(r => r.Scope == scope && r.RequestId == requestId);
+            if (index < 0 || rows[index].Resolving || !rows[index].IsExpired(now))
+                return Task.FromResult<DeferredApprovalRecord?>(null);
+            rows[index] = rows[index] with { Resolving = true, ClaimedDecision = false };
             Write(rows);
             return Task.FromResult<DeferredApprovalRecord?>(rows[index]);
         }
@@ -574,8 +773,13 @@ public sealed class PostgresDeferredApprovalStore : IDeferredApprovalStore
                 request_id TEXT NOT NULL,
                 payload_json JSONB NOT NULL,
                 requested_at TIMESTAMPTZ NOT NULL,
+                expires_at TIMESTAMPTZ,
                 PRIMARY KEY (scope, request_id)
             );
+            ALTER TABLE autoorg_pending_approvals ADD COLUMN IF NOT EXISTS expires_at TIMESTAMPTZ;
+            CREATE INDEX IF NOT EXISTS ix_autoorg_pending_approvals_expires
+                ON autoorg_pending_approvals (scope, expires_at)
+                WHERE expires_at IS NOT NULL;
             """;
         cmd.ExecuteNonQuery();
     }
@@ -584,16 +788,18 @@ public sealed class PostgresDeferredApprovalStore : IDeferredApprovalStore
     {
         await using var conn = await _db.OpenConnectionAsync(ct).ConfigureAwait(false);
         await using var cmd = new NpgsqlCommand("""
-            INSERT INTO autoorg_pending_approvals (scope, request_id, payload_json, requested_at)
-            VALUES (@scope, @id, @payload::jsonb, @at)
+            INSERT INTO autoorg_pending_approvals (scope, request_id, payload_json, requested_at, expires_at)
+            VALUES (@scope, @id, @payload::jsonb, @at, @exp)
             ON CONFLICT (scope, request_id) DO UPDATE
-              SET payload_json = EXCLUDED.payload_json
+              SET payload_json = EXCLUDED.payload_json,
+                  expires_at = EXCLUDED.expires_at
               WHERE COALESCE((autoorg_pending_approvals.payload_json->>'resolving')::boolean, false) = false
             """, conn);
         cmd.Parameters.AddWithValue("scope", record.Scope);
         cmd.Parameters.AddWithValue("id", record.RequestId);
         cmd.Parameters.AddWithValue("payload", JsonSerializer.Serialize(record, JsonOpts));
         cmd.Parameters.AddWithValue("at", record.RequestedAt);
+        cmd.Parameters.AddWithValue("exp", record.ExpiresAt is { } exp ? exp : DBNull.Value);
         await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
     }
 
@@ -603,6 +809,26 @@ public sealed class PostgresDeferredApprovalStore : IDeferredApprovalStore
         await using var cmd = new NpgsqlCommand(
             "SELECT payload_json::text FROM autoorg_pending_approvals WHERE scope = @scope ORDER BY requested_at", conn);
         cmd.Parameters.AddWithValue("scope", scope);
+        var rows = new List<DeferredApprovalRecord>();
+        await using var reader = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+        while (await reader.ReadAsync(ct).ConfigureAwait(false))
+            rows.Add(JsonSerializer.Deserialize<DeferredApprovalRecord>(reader.GetString(0), JsonOpts)!);
+        return rows;
+    }
+
+    public async Task<IReadOnlyList<DeferredApprovalRecord>> ListExpiredAsync(string scope, DateTimeOffset now, CancellationToken ct)
+    {
+        await using var conn = await _db.OpenConnectionAsync(ct).ConfigureAwait(false);
+        await using var cmd = new NpgsqlCommand("""
+            SELECT payload_json::text FROM autoorg_pending_approvals
+            WHERE scope = @scope
+              AND expires_at IS NOT NULL
+              AND expires_at <= @now
+              AND COALESCE((payload_json->>'resolving')::boolean, false) = false
+            ORDER BY expires_at
+            """, conn);
+        cmd.Parameters.AddWithValue("scope", scope);
+        cmd.Parameters.AddWithValue("now", now);
         var rows = new List<DeferredApprovalRecord>();
         await using var reader = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
         while (await reader.ReadAsync(ct).ConfigureAwait(false))
@@ -642,6 +868,37 @@ public sealed class PostgresDeferredApprovalStore : IDeferredApprovalStore
             return null;
         }
         var next = current with { Resolving = true, ClaimedDecision = approved };
+        await using var update = new NpgsqlCommand(
+            "UPDATE autoorg_pending_approvals SET payload_json = @payload::jsonb WHERE scope = @scope AND request_id = @id", conn, tx);
+        update.Parameters.AddWithValue("payload", JsonSerializer.Serialize(next, JsonOpts));
+        update.Parameters.AddWithValue("scope", scope);
+        update.Parameters.AddWithValue("id", requestId);
+        await update.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+        await tx.CommitAsync(ct).ConfigureAwait(false);
+        return next;
+    }
+
+    public async Task<DeferredApprovalRecord?> TryClaimExpiredAsync(string scope, string requestId, DateTimeOffset now, CancellationToken ct)
+    {
+        await using var conn = await _db.OpenConnectionAsync(ct).ConfigureAwait(false);
+        await using var tx = await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
+        await using var select = new NpgsqlCommand(
+            "SELECT payload_json::text FROM autoorg_pending_approvals WHERE scope = @scope AND request_id = @id FOR UPDATE", conn, tx);
+        select.Parameters.AddWithValue("scope", scope);
+        select.Parameters.AddWithValue("id", requestId);
+        var raw = await select.ExecuteScalarAsync(ct).ConfigureAwait(false) as string;
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            await tx.CommitAsync(ct).ConfigureAwait(false);
+            return null;
+        }
+        var current = JsonSerializer.Deserialize<DeferredApprovalRecord>(raw, JsonOpts);
+        if (current is null || current.Resolving || !current.IsExpired(now))
+        {
+            await tx.CommitAsync(ct).ConfigureAwait(false);
+            return null;
+        }
+        var next = current with { Resolving = true, ClaimedDecision = false };
         await using var update = new NpgsqlCommand(
             "UPDATE autoorg_pending_approvals SET payload_json = @payload::jsonb WHERE scope = @scope AND request_id = @id", conn, tx);
         update.Parameters.AddWithValue("payload", JsonSerializer.Serialize(next, JsonOpts));

@@ -209,8 +209,8 @@ public static class ControlPlaneHostBuilder
                 "auto" => new AutoApproveHumanHandler(),
                 "interactive" => broker,
                 "webhook" when !string.IsNullOrWhiteSpace(srvCfg?.ApprovalWebhookUrl) && verifier is not null =>
-                    whBroker = new WebhookHumanApprovalBroker(verifier, srvCfg.ApprovalWebhookUrl, timeout: TimeSpan.FromMinutes(10)),
-                _ => deferredInbox = DeferredApprovalInbox.Create(cfg, rec.OrgId, DeferredApprovalInbox.IdKeyFrom(srvCfg))
+                    whBroker = new WebhookHumanApprovalBroker(verifier, srvCfg.ApprovalWebhookUrl, timeout: TimeSpan.FromMinutes(10), roles: bundle.Spec.Roles),
+                _ => deferredInbox = DeferredApprovalInbox.Create(cfg, rec.OrgId, DeferredApprovalInbox.IdKeyFrom(srvCfg), roles: bundle.Spec.Roles)
             };
 
             // Strict multi-tenant `{orgId}::` namespacing over actor state, reminders, and distributed locks (backend-agnostic)!
@@ -220,6 +220,16 @@ public static class ControlPlaneHostBuilder
             var nsReminderStore = new NamespacedReminderStore(rec.OrgId, baseReminderStore);
 
             var engine = new OrgFabricEngine(bundle, policy, cfg, tools, handler, externs, actorStateStore: nsActorStore, reminderStore: nsReminderStore, proofTrust: proofTrust);
+            if (deferredInbox is not null)
+            {
+                deferredInbox.OnTimeout = ev => engine.RecordApprovalSlaTimeout(
+                    ev.ExpiredGate.CorrelationId,
+                    ev.ExpiredGate.ActorName,
+                    ev.ExpiredGate.ActorKey,
+                    ev.ExpiredGate.RoleName,
+                    ev.ExpiredGate.BoundHash,
+                    ev.EscalatedGate?.RoleName);
+            }
             mockSpecSource.Attach(engine);
             IngressInbox? inbox = null;
             if (inboxEnabled && InboxStoreFactory.IsEnabled(ingressBinding, cfg.ActorBinding))
@@ -448,6 +458,24 @@ public static class ControlPlaneHostBuilder
                         var stats = await m.Engine.RefreshOutboxStatsAsync(app.Lifetime.ApplicationStopping).ConfigureAwait(false);
                         if (m.Engine.ActorStore.IsDistributed || router is not null || m.Inbox is not null || stats.PendingBatches > 0)
                             await m.Engine.RecoverStaleDistributedOutboxesAsync(TimeSpan.FromSeconds(3), app.Lifetime.ApplicationStopping).ConfigureAwait(false);
+                    }
+                }
+                catch (OperationCanceledException) { break; }
+                catch { }
+            }
+        });
+
+        _ = Task.Run(async () =>
+        {
+            while (!app.Lifetime.ApplicationStopping.IsCancellationRequested)
+            {
+                try
+                {
+                    await Task.Delay(TimeSpan.FromSeconds(1), app.Lifetime.ApplicationStopping).ConfigureAwait(false);
+                    foreach (var m in mounted.Values)
+                    {
+                        if (m.DeferredInbox is not null)
+                            await m.DeferredInbox.SweepExpiredAsync(ct: app.Lifetime.ApplicationStopping).ConfigureAwait(false);
                     }
                 }
                 catch (OperationCanceledException) { break; }
@@ -1039,7 +1067,12 @@ public static class ControlPlaneHostBuilder
                 if (m.DeferredInbox is not null)
                 {
                     foreach (var p in await m.DeferredInbox.ListAsync(reqCt).ConfigureAwait(false))
-                        allPending.Add(new { orgId = m.OrgId, p.RequestId, p.CorrelationId, p.ActorName, p.ActorKey, p.RoleName, p.BoundHash, p.ActorStateSnapshot });
+                        allPending.Add(new { orgId = m.OrgId, p.RequestId, p.CorrelationId, p.ActorName, p.ActorKey, p.RoleName, p.BoundHash, p.ActorStateSnapshot, p.RequestedAt, p.ExpiresAt });
+                }
+                if (m.WebhookBroker is not null)
+                {
+                    foreach (var p in m.WebhookBroker.ListPending())
+                        allPending.Add(new { orgId = m.OrgId, requestId = p.GateId, p.CorrelationId, p.ActorName, p.ActorKey, p.RoleName, p.BoundHash, p.ActorStateSnapshot, p.ExpiresAt });
                 }
             }
             return Results.Json(new { pending = allPending });
@@ -1053,6 +1086,18 @@ public static class ControlPlaneHostBuilder
                 return Results.Json(new { ok = false, error = $"Invalid orgId '{orgId}'." }, statusCode: 400);
             var m = await EnsureOrgUpToDateAsync(orgId, reqCt);
             if (m is null) return Results.NotFound(new { error = $"Org '{orgId}' not found." });
+            if (m.WebhookBroker is not null)
+            {
+                return Results.Json(new
+                {
+                    orgId,
+                    mode = "webhook",
+                    pending = m.WebhookBroker.ListPending().Select(p => new
+                    {
+                        requestId = p.GateId, p.CorrelationId, p.ActorName, p.ActorKey, p.RoleName, p.BoundHash, p.ActorStateSnapshot, p.ExpiresAt
+                    })
+                });
+            }
             if (m.DeferredInbox is not null)
             {
                 var parked = await m.DeferredInbox.ListAsync(reqCt).ConfigureAwait(false);
@@ -1062,7 +1107,7 @@ public static class ControlPlaneHostBuilder
                     mode = "deferred",
                     pending = parked.Select(p => new
                     {
-                        p.RequestId, p.CorrelationId, p.ActorName, p.ActorKey, p.RoleName, p.BoundHash, p.ActorStateSnapshot, p.RequestedAt
+                        p.RequestId, p.CorrelationId, p.ActorName, p.ActorKey, p.RoleName, p.BoundHash, p.ActorStateSnapshot, p.RequestedAt, p.ExpiresAt
                     })
                 });
             }

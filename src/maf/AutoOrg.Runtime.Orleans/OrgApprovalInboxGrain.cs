@@ -17,6 +17,7 @@ public sealed class PendingApprovalGateDto
     [Id(8)] public DateTimeOffset RequestedAt { get; set; }
     [Id(9)] public bool Resolving { get; set; }
     [Id(10)] public bool? ClaimedDecision { get; set; }
+    [Id(11)] public DateTimeOffset? ExpiresAt { get; set; }
 }
 
 [GenerateSerializer]

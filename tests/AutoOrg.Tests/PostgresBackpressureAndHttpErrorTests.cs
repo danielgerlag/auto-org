@@ -505,12 +505,16 @@ public class PostgresBackpressureAndHttpErrorTests
 
         public Task UpsertAsync(DeferredApprovalRecord record, CancellationToken ct) => inner.UpsertAsync(record, ct);
         public Task<IReadOnlyList<DeferredApprovalRecord>> ListAsync(string scope, CancellationToken ct) => inner.ListAsync(scope, ct);
+        public Task<IReadOnlyList<DeferredApprovalRecord>> ListExpiredAsync(string scope, DateTimeOffset now, CancellationToken ct)
+            => inner.ListExpiredAsync(scope, now, ct);
         public Task<DeferredApprovalRecord?> FindAsync(string scope, string requestId, CancellationToken ct)
             => FailFind
                 ? Task.FromException<DeferredApprovalRecord?>(new PostgresException("sorry, too many clients already", "FATAL", "FATAL", "53300"))
                 : inner.FindAsync(scope, requestId, ct);
         public Task<DeferredApprovalRecord?> TryClaimAsync(string scope, string requestId, bool approved, CancellationToken ct)
             => inner.TryClaimAsync(scope, requestId, approved, ct);
+        public Task<DeferredApprovalRecord?> TryClaimExpiredAsync(string scope, string requestId, DateTimeOffset now, CancellationToken ct)
+            => inner.TryClaimExpiredAsync(scope, requestId, now, ct);
         public Task ReleaseClaimAsync(string scope, string requestId, CancellationToken ct)
             => inner.ReleaseClaimAsync(scope, requestId, ct);
         public Task<DeferredApprovalRecord?> TryRemoveAsync(string scope, string requestId, CancellationToken ct)
