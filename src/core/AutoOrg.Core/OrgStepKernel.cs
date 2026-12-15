@@ -170,7 +170,11 @@ public sealed class OrgStepKernel
                 if (!string.Equals(inv.TargetCollection, actor.Name, StringComparison.Ordinal))
                     continue;
                 var env = new Dictionary<string, object?>(StringComparer.Ordinal) { [inv.QuantifierVar] = candidateState.Fields };
-                if (!ExprEvaluator.ToBool(ExprEvaluator.Evaluate(inv.Predicate, env, _tunableOverrides)))
+                bool holds;
+                try { holds = ExprEvaluator.ToBool(ExprEvaluator.Evaluate(inv.Predicate, env, _tunableOverrides)); }
+                // An invariant that cannot be evaluated on the candidate state (e.g. a non-finite operand) does not hold.
+                catch (Exception ex) when (ex is InvalidOperationException or OverflowException) { holds = false; }
+                if (!holds)
                     return inv.Name;
             }
         }

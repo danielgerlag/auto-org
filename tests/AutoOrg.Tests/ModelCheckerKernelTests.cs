@@ -124,6 +124,46 @@ public sealed class ModelCheckerKernelTests
     }
 
     [Fact]
+    public async Task InvariantThatCannotBeEvaluated_IsViolated_ForTheKernelTheCheckerAndTheReplay()
+    {
+        // Two inputs overflow `total` to +inf; `x.total >= 0.0` then has a non-finite operand. With live invariants
+        // enforced the kernel used to throw from Advance(), and the checker crashed evaluating the invariant.
+        var big = new string('9', 308) + ".0";
+        var bigger = new string('8', 308) + ".0";
+        var src = $$"""
+            org InfTotal version "1.0" {
+              msg Add(id: Id, amount: Float)
+              actor Acc keyed_by(id: Id) {
+                state { total: Float = 0.0 }
+                on p: Add from Ext { total = total + p.amount }
+              }
+              verify V {
+                bounds { Id: {"K1"} amount: {{{big}}, {{bigger}}} AutoDomains: {false} MaxWorldInputsPerKey: {2} }
+                world_emit Ext : Add -> Acc
+                invariant NonNeg: always forall x in Acc: x.total >= 0.0
+              }
+            }
+            """;
+        var spec = Parse(src);
+        var actor = spec.Actors[0];
+        var kernel = new OrgStepKernel(spec, enforceLocalInvariants: true);
+        var committed = ActorInstanceState.CreateInitial(actor);
+        committed.Fields["total"] = 1.7e308;
+        var env = new OrgEnvelope("e1", "c1", "Ext", "Acc", "Add", new Dictionary<string, object?> { ["id"] = "K1", ["amount"] = 1.7e308 });
+        var outcome = Assert.IsType<ContractViolation>(kernel.BeginTurn(actor, "K1", committed, env).Advance());
+        Assert.Equal("INVARIANT_VIOLATION", outcome.Code);
+        Assert.Contains("'NonNeg'", outcome.Detail);
+        Assert.Equal(1.7e308, committed.Fields["total"]);
+
+        var rep = OrgModelChecker.Verify(spec, spec.Verifications[0]);
+        Assert.Equal("SafetyInvariant", rep.FailureKind);
+        Assert.Equal("NonNeg", rep.ViolatedProperty);
+
+        var replay = await AutoOrg.Cli.CounterexampleReplayer.ReplayAsync(spec, AutoOrg.Cli.CounterexampleScenario.FromReport(rep, spec.Name, null, src));
+        Assert.True(replay.Reproduced, replay.Describe());
+    }
+
+    [Fact]
     public void ReentrantTurn_KeepsEmitsMadeBeforeItYields_LikeTheRuntimeKernel()
     {
         // The kernel stages `emit` in the turn's outbox and flushes it at commit, even when the turn yielded at the

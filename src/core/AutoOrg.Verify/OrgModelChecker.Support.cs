@@ -215,7 +215,7 @@ public static partial class OrgModelChecker
                 ["correlation_tokens"] = state.CorrelationTokens,
                 ["agent_steps"] = state.AgentStepCount
             };
-            return ExprEvaluator.ToBool(ExprEvaluator.Evaluate(a.Predicate, gEnv)) ? null : (null, gEnv);
+            return Holds(a.Predicate, gEnv) ? null : (null, gEnv);
         }
         if (!state.ActorStates.TryGetValue(a.TargetCollection, out var instances)) return null;
         foreach (var (key, fields) in instances)
@@ -224,10 +224,20 @@ public static partial class OrgModelChecker
             if (!instanceView.ContainsKey("escalated"))
                 instanceView["escalated"] = state.IsEscalated(key);
             var env = new Dictionary<string, object?>(StringComparer.Ordinal) { [a.QuantifierVar] = instanceView };
-            if (!ExprEvaluator.ToBool(ExprEvaluator.Evaluate(a.Predicate, env)))
+            if (!Holds(a.Predicate, env))
                 return (key, env);
         }
         return null;
+    }
+
+    /// <summary>
+    /// Whether <paramref name="predicate"/> holds; one that cannot be evaluated (e.g. a non-finite operand) does not,
+    /// matching the kernel's live invariant check (<see cref="OrgStepKernel.CheckLocalInvariants"/>).
+    /// </summary>
+    private static bool Holds(Expr predicate, IReadOnlyDictionary<string, object?> env)
+    {
+        try { return ExprEvaluator.ToBool(ExprEvaluator.Evaluate(predicate, env)); }
+        catch (Exception ex) when (ex is InvalidOperationException or OverflowException) { return false; }
     }
 
     private static WorldState BuildInitialState(OrgSpec spec, VerifyDecl verify, Dictionary<string, MsgDecl> msgs)

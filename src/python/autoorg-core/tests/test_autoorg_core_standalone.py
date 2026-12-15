@@ -107,6 +107,25 @@ def test_kernel_numeric_operands_reject_null_bool_and_non_finite_like_dotnet() -
     assert [o["role"] for o in step["outbox"]] == ["Lead"]
 
 
+def test_kernel_invariant_that_cannot_be_evaluated_rolls_the_turn_back_like_dotnet() -> None:
+    # total + amount overflows to +inf, and `x.total >= 0.0` then has a non-finite operand: the live invariant check
+    # must reject the turn (nothing committed) rather than raise.
+    bundle = _synthetic_bundle(
+        [{"$type": "assign", "targetField": "total", "value": _bin("+", _ident("total"), _member("req", "amount")), "setAdd": False}],
+        [{"name": "total", "typeName": "Float", "defaultValue": _lit(0.0)}],
+    )
+    bundle["ir"]["verifications"] = [{"invariants": [{
+        "name": "NonNeg", "targetCollection": "Gate", "quantifierVar": "x",
+        "predicate": _bin(">=", _member("x", "total"), _lit(0.0)),
+    }]}]
+    kernel = PythonOrgStepKernel(bundle)
+    st = kernel.create_initial_state("Gate")
+    st.fields["total"] = 1.7e308
+    step = _run(bundle, {"amount": 1.7e308}, st)
+    assert step["outcome"] == "contract_violation" and step["code"] == "INVARIANT_VIOLATION" and step["invariant"] == "NonNeg"
+    assert st.fields["total"] == 1.7e308
+
+
 def test_kernel_string_rendering_roles_and_eval_errors_match_dotnet() -> None:
     from autoorg_core.kernel import net_str
 
