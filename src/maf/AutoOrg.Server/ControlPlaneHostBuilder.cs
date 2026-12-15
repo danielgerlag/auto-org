@@ -445,8 +445,8 @@ public static class ControlPlaneHostBuilder
                     currentIngressPod.Value = options.PodIp;
                     foreach (var m in mounted.Values)
                     {
-                        await m.Engine.RefreshOutboxStatsAsync(app.Lifetime.ApplicationStopping).ConfigureAwait(false);
-                        if (m.Engine.ActorStore.IsDistributed || router is not null || m.Inbox is not null)
+                        var stats = await m.Engine.RefreshOutboxStatsAsync(app.Lifetime.ApplicationStopping).ConfigureAwait(false);
+                        if (m.Engine.ActorStore.IsDistributed || router is not null || m.Inbox is not null || stats.PendingBatches > 0)
                             await m.Engine.RecoverStaleDistributedOutboxesAsync(TimeSpan.FromSeconds(3), app.Lifetime.ApplicationStopping).ConfigureAwait(false);
                     }
                 }

@@ -166,11 +166,19 @@ def test_embedded_effect_commit_precedes_adapter_and_cannot_move_threads(new_inp
     assert committed["actor_states"]["RefundGateActor:A"]["paid"]
     assert committed["effect_ledgers"]["RefundGateActor:A"] == ["once:PaymentApi.issue_refund"]
     assert committed["pending_tools"][0]["idempotency_key"] == attempts[0]
-    followup = {"queue": [dict(initial["queue"][0], envelope_id="new-draft")],
-                "pending_tools": [], "effect_ledgers": {}} if new_input else None
+    followup = {
+        "queue": [dict(initial["queue"][0], envelope_id="new-draft"),
+                  {"envelope_id": "next", "sender": "RefundGateActor", "target": "External",
+                   "msg_type": "TicketResolved", "payload": {"ticket_id": "B", "reply": "next", "refund_usd": 0}}],
+        "pending_tools": [], "pending_queue": [], "effect_ledgers": {},
+    } if new_input else None
     resumed = graph.invoke(followup, config=config)
     assert not resumed["pending_tools"]
     assert resumed["effect_ledgers"] == committed["effect_ledgers"]
+    expected = [("TicketResolved", 40)]
+    if new_input:
+        expected.append(("TicketResolved", 0))
+    assert [(out["msg_type"], out["payload"]["refund_usd"]) for out in resumed["external_outputs"]] == expected
     assert attempts == [attempts[0], attempts[0]]
 
 

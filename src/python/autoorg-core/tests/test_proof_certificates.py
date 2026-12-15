@@ -240,6 +240,32 @@ def test_assurance_rechecks_fuzz_fragment_for_signed_induction(change):
         verify_bundle_integrity(bundle, trusted_keys=_sign(bundle, cert))
 
 
+@pytest.mark.parametrize("site", ["default", "nested", "decision", "extern"])
+def test_effect_hash_without_effect_contract_cannot_support_signed_induction(site):
+    bundle, cert = _assured(unboundedSafety=True)
+    ir = bundle["ir"]
+    call = {"$type": "call", "funcName": "effect_hash", "args": [{"$type": "lit", "value": "op"}]}
+    actor = ir["actors"][0]
+    if site == "default":
+        actor["stateFields"].append(dict(name="digest", typeName="Str", defaultValue=call))
+    elif site == "nested":
+        actor["handlers"][0]["body"].append({"$type": "if", "condition": {"$type": "lit", "value": True},
+                                             "thenBranch": [], "elseBranch": [{"$type": "require", "condition": {
+                                                 "$type": "call", "funcName": "non_empty", "args": [call]}}]})
+    elif site == "decision":
+        ir["decisions"][0]["rows"][0]["result"] = call
+    else:
+        ir["externFns"] = [dict(name="Digest", params=[], returnType="Str", ensures={
+            "$type": "binary", "op": "==", "left": {"$type": "ident", "name": "result"}, "right": call})]
+    cert["engines"].append(dict(name="induction", completed=True, passed=True, decisionsSkipped=0))
+    cert["properties"].append(dict(_unbounded("proved", True), inductionStatus="Proved"))
+    with pytest.raises(OrgBundleIntegrityError, match="effect_hash"):
+        verify_bundle_integrity(bundle, trusted_keys=_sign(bundle, cert))
+    call.update({"$type": "lit", "value": "effect_hash"})
+    del call["funcName"], call["args"]
+    verify_bundle_integrity(bundle, trusted_keys=_sign(bundle, cert))
+
+
 def test_assurance_rejects_signed_induction_for_global_invariant():
     bundle, cert = _assured(unboundedSafety=True)
     invariant = bundle["ir"]["verifications"][0]["invariants"][0]
@@ -558,6 +584,72 @@ def test_mixed_recurring_evidence_round_trips_only_in_signed_payload() -> None:
     bundle["attestation"]["envelope"] = sign_certificate(cert, priv)
     verify_bundle_integrity(json.loads(json.dumps(bundle)), ProofPolicy.STRICT_FORMAL, trusted_keys=[pub])
     assert strict_formal_blockers(cert) == []
+
+
+def test_assured_rank_requires_conditional_and_bounded_evidence():
+    bundle, cert = _recurring_bundle()
+    _assured(bundle, verifiedLiveness=True)
+    ir = bundle["ir"]
+    actor = ir["actors"][0]
+    ir["messages"].append(dict(name="Tick", fields=[actor["keyBy"]]))
+    actor["handlers"].append(dict(msgType="Tick", paramName="t", allowedSources=[actor["name"]],
+                                  handlerKind="message", body=[{"$type": "assign", "targetField": "total",
+                                                               "value": {"$type": "lit", "value": 0}}]))
+    actor["handlers"][0]["body"].append({"$type": "emit", "msgType": "Tick", "targets": [actor["name"]],
+                                         "args": [{"$type": "ident", "name": "id"}]})
+    ranking = {"field": "total", "fairDelivery": "Tick"}
+    rule = ir["verifications"][0]["responses"][0]
+    rule.update(ranking=ranking, withinSteps=None, response={**rule["response"], "op": "=="})
+    cert["engines"].append({**cert["engines"][0], "name": "induction", "exhaustive": False})
+    rank = dict(_unbounded("proved", False), kind="ranked_response", name="Resolves", ranking=ranking,
+                inductionStatus="Proved")
+    cert["properties"].append(rank)
+    verify_bundle_integrity(bundle, trusted_keys=_sign(bundle, cert))
+    for change in (dict(fuzzValidated=True), dict(ranking={**ranking, "fairDelivery": "Other"}),
+                   dict(result="skipped", inductionStatus="NotInductive", fuzzValidated=None)):
+        cert["properties"][-1] = dict(rank, **change)
+        with pytest.raises(OrgBundleIntegrityError):
+            verify_bundle_integrity(bundle, trusted_keys=_sign(bundle, cert))
+    cert["properties"][-1] = rank
+    cert["properties"].append(dict(rank, kind="guarantee", ranking=None))
+    with pytest.raises(OrgBundleIntegrityError, match="undeclared domain contract"):
+        verify_bundle_integrity(bundle, trusted_keys=_sign(bundle, cert))
+    cert["properties"].pop()
+    actor["handlers"][-1]["allowedSources"] = ["Client"]
+    with pytest.raises(OrgBundleIntegrityError, match="self-delivery"):
+        verify_bundle_integrity(bundle, trusted_keys=_sign(bundle, cert))
+    actor["handlers"][-1]["allowedSources"] = [actor["name"]]
+    next(p for p in cert["properties"] if p["kind"] == "response")["triggerCount"] = 0
+    with pytest.raises(OrgBundleIntegrityError, match="vacuous response"):
+        verify_bundle_integrity(bundle, trusted_keys=_sign(bundle, cert))
+
+
+def test_ranked_response_is_unvalidated_evidence_bound_to_the_ir_and_not_a_bfs_substitute() -> None:
+    bundle, cert = _recurring_bundle()
+    ir = bundle["ir"]
+    ranking = {"field": "remaining", "fairDelivery": "Tick"}
+    ir["verifications"][0]["responses"][0].update(ranking=ranking, withinSteps=None)
+    cert.update(irSha256=compute_ir_sha256(ir), abstractionSha256=compute_abstraction_sha256(ir))
+    cert["engines"].append({**cert["engines"][0], "name": "induction", "exhaustive": False})
+    proof = {**_unbounded("proved", False), "kind": "ranked_response", "name": "Resolves", "ranking": ranking}
+    cert["properties"].append(proof)
+    priv, pub = generate_key_pair()
+
+    def verify() -> None:
+        bundle["attestation"]["envelope"] = sign_certificate(cert, priv)
+        verify_bundle_integrity(bundle, ProofPolicy.STRICT_FORMAL, trusted_keys=[pub])
+
+    verify()
+    proof["fuzzValidated"] = True
+    with pytest.raises(OrgBundleIntegrityError, match="invalid ranked response"):
+        verify()
+    proof.update(fuzzValidated=False, ranking={**ranking, "fairDelivery": "Other"})
+    with pytest.raises(OrgBundleIntegrityError, match="ranked response results"):
+        verify()
+    proof.update(ranking=ranking)
+    next(p for p in cert["properties"] if p["kind"] == "response")["triggerCount"] = 0
+    with pytest.raises(OrgBundleIntegrityError, match="vacuous response"):
+        verify()
 
 
 @pytest.mark.parametrize("kind", ["response", "precedence"])

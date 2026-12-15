@@ -24,11 +24,14 @@ public static class AssurancePolicy
         var induction = cert.Properties.Where(p => p.Kind == "inductive_invariant").ToLookup(p => (p.Verify, p.Name));
         var outsideFragment = InductionFragment.OutsideReasons(spec);
         bool ranInduction = cert.Engines.Any(e => e is { Name: "induction", Completed: true, Passed: true });
+        var unbounded = new HashSet<(string Verify, string Kind, string Name)>();
         if (cert.Engines.Select(e => e.Name).Distinct().Count() != cert.Engines.Count)
             errors.Add("duplicate verification engine results");
         foreach (var p in cert.Properties.Where(p => p.IsUnbounded))
         {
             var subject = $"{p.Verify}.{p.Name}";
+            if (!unbounded.Add((p.Verify, p.Kind, p.Name)) || p.Kind != "ranked_response" && p.Ranking is not null)
+                errors.Add($"{subject}: duplicate or inconsistent unbounded {p.Kind} evidence");
             if (!ranInduction || p.Engine != "induction" || p.Result != ProofPropertyResults.Proved ||
                 p.InductionStatus is not ("Proved" or "ProvedWithLemmas"))
                 errors.Add($"{subject}: {p.Kind} {p.Result}; resolve the incomplete induction obligation before certification");
@@ -37,12 +40,17 @@ public static class AssurancePolicy
             bool supported = p.Kind switch
             {
                 "inductive_invariant" => results[(p.Verify, "invariant", p.Name)].Any() && induction[(p.Verify, p.Name)].Count() == 1,
+                "ranked_response" => p.FuzzValidated == false && p.InductionStatus == "Proved" &&
+                    p.Ranking is not null && blocks.Any(v => v.Name == p.Verify &&
+                        (v.Responses ?? []).Any(r => r.Name == p.Name && r.WithinSteps is null && r.Ranking == p.Ranking &&
+                            RankedResponseFragment.UnsupportedReason(spec, r, p.Ranking) is null)),
                 "effect" => p.FuzzValidated == false && blocks.Any(v => v.Name == p.Verify &&
                     v.EffectList.Any(e => e.Name == p.Name && !EffectContracts.RequiresApproval(e.Predicate))),
-                "assumption" or "guarantee" => true,
+                "assumption" or "guarantee" => p.Verify == "" && DeclaresContract(spec, p),
                 _ => false
             };
-            if (!supported) errors.Add($"{subject}: unsupported unbounded {p.Kind} claim; approval history is bounded only");
+            if (!supported) errors.Add($"{subject}: unsupported unbounded {p.Kind} claim" +
+                (p.Kind == "effect" ? "; approval history is bounded only" : ""));
         }
         if (!cert.Engines.Any(e => e is { Name: "bfs", Completed: true, Passed: true, Exhaustive: true }))
             errors.Add("missing exhaustive BFS run; rerun verification");
@@ -118,6 +126,15 @@ public static class AssurancePolicy
                 errors.Add($"mutation_score {m.Score}% ({m.Killed}/{m.Total} killed) below {minimum}% by exact counts; inspect survivors with `aorg mutate`");
         }
         return errors;
+    }
+
+    private static bool DeclaresContract(OrgSpec spec, ProofPropertyResult proof)
+    {
+        var kind = proof.Kind == "assumption" ? DomainContract.AssumeKind : DomainContract.GuaranteeKind;
+        return spec.Domains.Any(d => d.ContractList.Any(c => c.Kind == kind && $"{d.Name}.{c.Name}" == proof.Name) ||
+            kind == DomainContract.AssumeKind && d.Assumes.Any(tag => $"{d.Name}.{tag}" == proof.Name &&
+                spec.Domains.Any(peer => peer.Name != d.Name && peer.ContractList.Any(c =>
+                    c.Kind == DomainContract.GuaranteeKind && c.Name == tag))));
     }
 
     private static IEnumerable<(string Tool, string Op)> Operations(OrgSpec spec) =>

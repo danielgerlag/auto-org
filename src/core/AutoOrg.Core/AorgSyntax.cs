@@ -99,6 +99,73 @@ public static class AorgSyntax
         return sb.Append('"').ToString();
     }
 
+    public static void Walk(Expr e, Action<Expr> visit)
+    {
+        visit(e);
+        switch (e)
+        {
+            case MemberExpr m: Walk(m.Target, visit); break;
+            case SetLiteralExpr s: foreach (var x in s.Elements) Walk(x, visit); break;
+            case UnaryExpr u: Walk(u.Operand, visit); break;
+            case BinaryExpr b: Walk(b.Left, visit); Walk(b.Right, visit); break;
+            case CallExpr c: foreach (var x in c.Args) Walk(x, visit); break;
+        }
+    }
+
+    internal static bool CallsRuntimeFunction(OrgSpec spec, string name)
+    {
+        bool found = false;
+        foreach (var expression in RuntimeExpressions(spec))
+        {
+            Walk(expression, e => found |= e is CallExpr call && call.FuncName == name);
+            if (found) return true;
+        }
+        return false;
+    }
+
+    public static IEnumerable<Expr> RuntimeExpressions(OrgSpec spec)
+    {
+        foreach (var a in spec.Actors)
+        {
+            foreach (var sf in a.StateFields) yield return sf.DefaultValue;
+            foreach (var h in a.Handlers)
+                foreach (var e in StatementExpressions(h.Body)) yield return e;
+        }
+        foreach (var d in spec.Decisions)
+        {
+            foreach (var r in d.Rows) { yield return r.Condition; yield return r.Result; }
+            if (d.Utility is not null)
+            {
+                foreach (var c in d.Utility.HardConstraints) yield return c;
+                foreach (var t in d.Utility.Terms) yield return t.ValueExpr;
+            }
+        }
+        foreach (var f in spec.ExternFunctions)
+            if (f.Ensures is not null) yield return f.Ensures;
+    }
+
+    private static IEnumerable<Expr> StatementExpressions(IReadOnlyList<ActorStmt> stmts)
+    {
+        foreach (var s in StaticAnalyzer.FlattenStmts(stmts))
+        {
+            switch (s)
+            {
+                case RequireStmt r: yield return r.Condition; break;
+                case StashUntilStmt su: yield return su.Condition; break;
+                case AssignStmt a: yield return a.Value; break;
+                case LetJudgeStmt lj: foreach (var x in lj.Args) yield return x; break;
+                case LetDecideStmt ld: foreach (var x in ld.Args) yield return x; break;
+                case LetExternStmt le: foreach (var x in le.Args) yield return x; break;
+                case LetCallStmt lc: foreach (var x in lc.Args) yield return x; break;
+                case AppendMemoryStmt am: yield return am.EntryExpr; break;
+                case CurateMemoryStmt cm: yield return cm.EntryExpr; break;
+                case EmitStmt em: foreach (var x in em.Args) yield return x; break;
+                case RequestApprovalStmt ra: yield return ra.RolesExpr; yield return ra.PayloadHashExpr; break;
+                case IfStmt ifs: yield return ifs.Condition; break;
+            }
+        }
+    }
+
     /// <summary>Collects identifier / member-access paths referenced by an expression (e.g. `amount`, `ev.amount`).</summary>
     public static IReadOnlyList<Expr> ReferencedPaths(Expr e)
     {

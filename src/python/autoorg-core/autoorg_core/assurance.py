@@ -47,6 +47,19 @@ def _records(rows: Any, label: str) -> list[dict]:
     return rows
 
 
+def _calls_effect_hash(ir: dict) -> bool:
+    pending = [ir["actors"], ir["decisions"], ir.get("externFns")]
+    while pending:
+        node = pending.pop()
+        if isinstance(node, list):
+            pending.extend(node)
+        elif isinstance(node, dict):
+            if node.get("$type") == "call" and node.get("funcName") == "effect_hash":
+                return True
+            pending.extend(node.values())
+    return False
+
+
 def _check_induction_fragment(ir: dict) -> None:
     """Mirror AutoOrg.Core.InductionFragment against the executing IR, not the signer's flags."""
     from .effects import _statements
@@ -54,6 +67,8 @@ def _check_induction_fragment(ir: dict) -> None:
     actors = _records(ir["actors"], "actor")
     if not actors or _records(ir["enums"], "enum") or any(v.get("effects") for v in ir["verifications"]):
         raise ValueError("fuzz-validated induction needs actors, no enums and no effect contracts")
+    if _calls_effect_hash(ir):
+        raise ValueError("effect_hash is outside fuzz-validated induction")
     for decision in _records(ir["decisions"], "decision"):
         if decision["hitPolicy"] not in {"first", "unique", "utility", "collect", "protocol"}:
             raise ValueError(f"{decision['name']}: hit policy outside fuzz-validated induction")
@@ -124,6 +139,83 @@ def _declarations(blocks: dict[str, dict]) -> dict[tuple[str, str], str]:
     return expected
 
 
+def _rank_expression(expr: dict, in_turn: bool) -> bool:
+    kind = expr["$type"]
+    if kind == "lit":
+        return type(expr["value"]) is bool or type(expr["value"]) is int and -(2**31) <= expr["value"] < 2**31
+    if kind == "member":
+        return expr["target"]["$type"] == "ident"
+    if kind == "ident":
+        return in_turn
+    if kind == "unary":
+        arg = expr["operand"]
+        if expr["op"] == "-":
+            return arg["$type"] == "lit" and type(arg["value"]) is int and _rank_expression(arg, in_turn)
+        return expr["op"] == "!" and _rank_expression(arg, in_turn)
+    if kind == "binary" and (expr["op"] in {"&&", "||", "implies", "==", "!=", "<", "<=", ">", ">="}
+                             or in_turn and expr["op"] in {"+", "-"}):
+        return _rank_expression(expr["left"], in_turn) and _rank_expression(expr["right"], in_turn)
+    return False
+
+
+def _check_rank(ir: dict, rule: dict) -> None:
+    """Mirror RankedResponseFragment. The signed proof, not this shape check, establishes decrease."""
+    from .effects import _statements
+
+    if len(ir["actors"]) != 1 or ir["agents"] or ir["roles"] or ir.get("domainDecls"):
+        raise ValueError("ranked response requires one actor without agents, roles or domains")
+    actor = ir["actors"][0]
+    key = actor["keyBy"]
+    fields = _index(actor["stateFields"], "state field")
+    rank = rule["ranking"]
+    progress = rank["fairDelivery"]
+    messages = _index(ir["messages"], "message")
+    handlers = _index(actor["handlers"], "handler", "msgType")
+    if (rule["targetCollection"] != actor["name"] or actor.get("isReentrant") or actor.get("isStateless")
+            or key["typeName"] != "Id" or key["name"] in fields or fields[rank["field"]]["typeName"] != "Int"
+            or any(f["typeName"] not in ("Int", "Bool") for f in fields.values())
+            or messages[progress]["fields"] != [key] or handlers[progress]["allowedSources"] != [actor["name"]]):
+        raise ValueError("ranked response requires an Int rank and key-only fair self-delivery")
+    predicates = [i["predicate"] for v in ir["verifications"] for i in v["invariants"]
+                  if i["targetCollection"] == actor["name"]]
+    if not all(_rank_expression(p, False) for p in [rule["trigger"], rule["response"], *predicates]):
+        raise ValueError("unsupported ranked response predicate")
+    for name, handler in handlers.items():
+        payload = _index(messages[name]["fields"], "message field")
+        if (handler["handlerKind"] != "message" or handler.get("isReentrant") or handler["paramName"] in fields
+                or handler["paramName"] == key["name"] or payload.get(key["name"]) != key
+                or any(f != key and f["typeName"] not in ("Int", "Bool") for f in payload.values())):
+            raise ValueError("ranked response requires atomic handlers with typed keyed inputs")
+        for stmt in _statements(handler["body"]):
+            if stmt["$type"] == "if" and _rank_expression(stmt["condition"], True):
+                continue
+            if (stmt["$type"] == "assign" and not stmt.get("setAdd") and stmt["targetField"] in fields
+                    and _rank_expression(stmt["value"], True)):
+                continue
+            if (stmt["$type"] == "emit" and stmt["msgType"] == progress and stmt["targets"] == [actor["name"]]
+                    and len(stmt["args"]) == 1):
+                arg = stmt["args"][0]
+                if (arg["$type"] == "ident" and arg["name"] == key["name"] or
+                        arg["$type"] == "member" and arg["target"]["$type"] == "ident" and arg["member"] == key["name"]):
+                    continue
+            raise ValueError("unsupported ranked response statement")
+
+
+def _declares_contract(ir: dict, proof: dict) -> bool:
+    domains = ir.get("domainDecls") or []
+    kind = "assume" if proof["kind"] == "assumption" else "guarantee"
+    for domain in domains:
+        if any(c["kind"] == kind and f"{domain['name']}.{c['name']}" == proof["name"]
+               for c in domain.get("contracts") or []):
+            return True
+        if kind == "assume" and any(
+                f"{domain['name']}.{tag}" == proof["name"] and c["kind"] == "guarantee" and c["name"] == tag
+                for tag in domain["assumes"] for peer in domains if peer["name"] != domain["name"]
+                for c in peer.get("contracts") or []):
+            return True
+    return False
+
+
 def _check_inventory(ir: dict, cert: dict, policy: dict) -> None:
     blocks = _index(ir["verifications"], "verify")
     bounds = _index(cert["bounds"], "bounds", "verify")
@@ -145,22 +237,37 @@ def _check_inventory(ir: dict, cert: dict, policy: dict) -> None:
     contracts = EffectContracts(ir)
     engine = engines.get("induction", {})
     bounded, induction = {}, {}
+    unbounded = set()
     properties = _records(cert["properties"], "property")
     if any(p.get("scope") == "unbounded" and p.get("fuzzValidated") is True for p in properties):
         _check_induction_fragment(ir)
     for result in properties:
         key = result["verify"], result["name"]
         if result.get("scope") == "unbounded":
+            claim = (*key, result["kind"])
+            if claim in unbounded or result["kind"] != "ranked_response" and result.get("ranking") is not None:
+                raise ValueError(f"{key}: duplicate or inconsistent unbounded evidence")
+            unbounded.add(claim)
             if (engine.get("completed") is not True or engine.get("passed") is not True
                     or result.get("engine") != "induction" or result.get("result") != "proved"
                     or result.get("inductionStatus") not in ("Proved", "ProvedWithLemmas")):
                 raise ValueError(f"{key}: incomplete induction evidence")
-            if result["kind"] == "effect":
+            if result["kind"] == "ranked_response":
+                if (result.get("fuzzValidated") is not False or expected.get(key) != "response"
+                        or result["inductionStatus"] != "Proved"):
+                    raise ValueError(f"{key}: unsupported ranked response evidence")
+                rule = _index(blocks[key[0]]["responses"], "response")[key[1]]
+                if not rule.get("ranking") or rule["ranking"] != result.get("ranking") or rule.get("withinSteps") is not None:
+                    raise ValueError(f"{key}: ranked response results do not match the verify claims in the IR")
+                _check_rank(ir, rule)
+            elif result["kind"] == "effect":
                 if (result.get("fuzzValidated") is not False or expected.get(key) != "effect"
                         or key in contracts.approval_properties):
                     raise ValueError(f"{key}: unsupported unbounded effect claim; approval history is bounded only")
-            elif result["kind"] not in ("assumption", "guarantee") and not (
-                    result["kind"] == "inductive_invariant" and expected.get(key) == "invariant"):
+            elif result["kind"] in ("assumption", "guarantee"):
+                if result["verify"] != "" or not _declares_contract(ir, result):
+                    raise ValueError(f"{key}: undeclared domain contract")
+            elif result["kind"] != "inductive_invariant" or expected.get(key) != "invariant":
                 raise ValueError(f"{key}: unsupported unbounded claim")
         if result["kind"] == "inductive_invariant":
             if key in induction or result.get("scope") != "unbounded":
