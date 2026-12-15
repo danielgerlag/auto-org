@@ -23,8 +23,8 @@ import uuid
 from .actor_store import identity_digest
 from .ingress_admission import IngressAdmissionController, IngressBackpressureError
 from .ingress_inbox import (
-    IngressInbox, IngressRejectedError, IngressSubmission, InboxStatus, format_seconds, format_timestamp, sha256_hex,
-    validate_external_route,
+    IngressInbox, IngressRejectedError, IngressSubmission, InboxStatus, acquire_shared_inbox, format_seconds, format_timestamp,
+    release_shared_inbox, sha256_hex, validate_external_route,
 )
 from .kernel import REMINDER_SENDER, TIMER_SENDER, OrgAclDeniedError, OrgEnvelope, reminder_msg_type, timer_msg_type
 
@@ -611,29 +611,35 @@ class OrgHttpIngressServer:
         # Keyed by gate id (`approval_gate_id`): one correlation may park several gates.
         self._pending: dict[str, dict[str, Any]] = {}
         self._lock = threading.Lock()
+        self._shared_inbox = False
         self.inbox: IngressInbox | None = self._create_inbox(inbox_store, inbox_bindings)
+        self._remove_interrupt_handler = (self.inbox.add_interrupt_handler(self._register_interrupt_if_any)
+                                          if self.inbox is not None else None)
         self._server = ThreadingHTTPServer((host, port), self._make_handler())
         self.port = self._server.server_address[1]
         self.base_url = f"http://{host}:{self.port}"
         self._thread: threading.Thread | None = None
 
     def _create_inbox(self, store: Any, cfg: dict[str, Any] | None) -> IngressInbox | None:
-        explicit = cfg is not None
-        if not explicit:
-            cfg = (getattr(self.engine, "bindings", None) or {}).get("ingress")
+        """`inbox_bindings` replaces only the engine's `[ingress]` options: the store still follows its `[actors]`
+        unless `inbox_store` is given. An inbox following `[actors]` is shared with the other hosts on this engine."""
+        bindings = getattr(self.engine, "bindings", None) or {}
+        if cfg is None:
+            cfg = bindings.get("ingress")
         mode = str((cfg or {}).get("inbox", "auto")).strip()
         if mode not in ("on", "auto"):
             return None
-        if not explicit and hasattr(self.engine, "create_ingress_inbox"):
-            from .inbox_stores import inbox_enabled_for
-            if store is None and not inbox_enabled_for(mode, (getattr(self.engine, "bindings", None) or {}).get("actors")):
-                return None
-            inbox = self.engine.create_ingress_inbox(store)
-        else:
+        if store is not None:
+            return (self.engine.create_ingress_inbox(store, ingress=cfg) if hasattr(self.engine, "create_ingress_inbox")
+                    else IngressInbox(self.engine, store, cfg))
+        if not hasattr(self.engine, "create_ingress_inbox"):
             from .inbox_stores import InMemoryInboxStore
-            inbox = IngressInbox(self.engine, store if store is not None else InMemoryInboxStore(), cfg, owns_store=store is None)
-        inbox.on_interrupt = self._register_interrupt_if_any
-        return inbox
+            return IngressInbox(self.engine, InMemoryInboxStore(), cfg, owns_store=True)
+        from .inbox_stores import inbox_enabled_for
+        if not inbox_enabled_for(mode, bindings.get("actors")):
+            return None
+        self._shared_inbox = True
+        return acquire_shared_inbox(self.engine, lambda: self.engine.create_ingress_inbox(ingress=cfg))
 
     def start(self) -> None:
         if self.inbox is not None:
@@ -645,7 +651,12 @@ class OrgHttpIngressServer:
         self._server.shutdown()
         self._server.server_close()
         if self.inbox is not None:
-            self.inbox.close()
+            if self._remove_interrupt_handler is not None:
+                self._remove_interrupt_handler()
+            if self._shared_inbox:
+                release_shared_inbox(self.engine, self.inbox)
+            else:
+                self.inbox.close()
 
     def __enter__(self) -> OrgHttpIngressServer:
         self.start()

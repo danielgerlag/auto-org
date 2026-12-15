@@ -297,6 +297,33 @@ def test_http_receipt_authorization_and_admin_endpoints(tmp_path):
             assert _http("GET", srv.base_url + path, headers=admin)[0] == 404
 
 
+def test_http_inbox_bindings_keep_the_store_that_follows_actors(tmp_path):
+    from autoorg_core.inbox_stores import JsonDirInboxStore
+    actors = '[actors]\nbackend = "json_dir"\npath = "data/actors"\n'
+    with AutoOrgLangGraphEngine(_make_minimal_bundle(), _config(tmp_path, actors), tools={"PayoutApi": lambda *a: "ok"}) as engine:
+        with OrgHttpIngressServer(engine, inbox_bindings={"inbox": "on", "max_lane_depth": 7}) as srv:
+            assert isinstance(srv.inbox.store, JsonDirInboxStore)
+            assert srv.inbox.options.max_lane_depth == 7
+
+
+def test_http_server_and_visualizer_share_one_inbox_and_both_see_parked_gates(tmp_path):
+    from autoorg_core.visualizer import AutoOrgVisualizerServer
+    actors = '[actors]\nbackend = "sqlite"\npath = "data/actors.db"\n'
+    with AutoOrgLangGraphEngine(_approval_bundle(), _config(tmp_path, actors + INBOX_ON)) as engine:
+        with OrgHttpIngressServer(engine) as srv, AutoOrgVisualizerServer(engine, port=0) as viz:
+            assert viz.inbox is srv.inbox
+            events = []
+            viz.broadcast = lambda event_type, payload: events.append(event_type)
+            status, _, body = _http("POST", f"{srv.base_url}/ingress/OrderActor/PayOrder", {"order_id": "g", "amount_usd": 1},
+                                    {"X-Correlation-Id": "corr-gate", "Prefer": "wait=10"})
+            assert status == 200 and body["status"] == "completed", body
+            pending = _http("GET", f"{srv.base_url}/approvals/pending")[2]["pending"]
+            assert [(p["correlation_id"], p["role"]) for p in pending] == [("corr-gate", "Reviewer")]
+            assert "approval_pending" in events
+            shared = srv.inbox
+        assert shared._closed
+
+
 def test_http_inbox_registers_parked_approval_gates_from_the_dispatcher(tmp_path):
     with AutoOrgLangGraphEngine(_approval_bundle(), _config(tmp_path, INBOX_ON)) as engine:
         with OrgHttpIngressServer(engine) as srv:

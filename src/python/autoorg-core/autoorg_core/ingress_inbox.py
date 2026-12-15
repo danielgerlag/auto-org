@@ -23,6 +23,7 @@ import time
 from typing import Any, Callable
 import unicodedata
 import uuid
+import weakref
 
 from .ingress_admission import compute_retry_after_sec
 from .kernel import OrgAclDeniedError, OrgContractViolationError, OrgEnvelope
@@ -723,8 +724,8 @@ class IngressInbox:
     the output log fed by the engine's `on_external_output` hook, completion waits, and the `IngressDispatcher`.
 
     `engine` provides `ir`, `bundle`, `submit_external_with_handoff`, `deliver_pending`, `on_external_output`, and
-    optionally `record_ingress_event`. `on_interrupt(correlation_id, result)` receives outer-graph results parked on a
-    LangGraph `interrupt()` gate so hosts can register them."""
+    optionally `record_ingress_event`. Handlers added with `add_interrupt_handler` (and `on_interrupt`) receive
+    `(correlation_id, result)` for outer-graph results parked on a LangGraph `interrupt()` gate so hosts can register them."""
 
     def __init__(
         self,
@@ -743,6 +744,7 @@ class IngressInbox:
         self.pod_id = pod_id or socket.gethostname()
         self.clock = clock or time.time
         self.on_interrupt: Callable[[str, dict[str, Any]], None] | None = None
+        self._interrupt_handlers: list[Callable[[str, dict[str, Any]], None]] = []
         self._owns_store = owns_store
         self._secret: bytes | None = None
         self._stopping = False
@@ -762,6 +764,22 @@ class IngressInbox:
             if prev is not None:
                 prev(ev)
         return hook
+
+    def add_interrupt_handler(self, handler: Callable[[str, dict[str, Any]], None]) -> Callable[[], None]:
+        """Subscribes a host (ingress server, visualizer) to parked approval gates; returns an unsubscribe."""
+        with self._changed:
+            self._interrupt_handlers.append(handler)
+
+        def remove() -> None:
+            with self._changed:
+                if handler in self._interrupt_handlers:
+                    self._interrupt_handlers.remove(handler)
+        return remove
+
+    def interrupt_handlers(self) -> list[Callable[[str, dict[str, Any]], None]]:
+        with self._changed:
+            handlers = list(self._interrupt_handlers)
+        return ([self.on_interrupt] if self.on_interrupt is not None else []) + handlers
 
     def event(self, correlation_id: str, kind: str, detail: str) -> None:
         record = getattr(self.engine, "record_ingress_event", None)
@@ -954,6 +972,42 @@ class IngressInbox:
 
     def __exit__(self, *args: Any) -> None:
         self.close()
+
+
+_shared_lock = threading.Lock()
+_shared: weakref.WeakKeyDictionary[Any, list[Any]] = weakref.WeakKeyDictionary()
+
+
+def acquire_shared_inbox(engine: Any, create: Callable[[], IngressInbox | None]) -> IngressInbox | None:
+    """The one inbox every host in this process (ingress server, visualizer) uses for `engine`, created by `create` on
+    first use: json_dir and sqlite stores are single-writer caches, so two inboxes over one store would diverge."""
+    with _shared_lock:
+        try:
+            held = _shared.get(engine)
+        except TypeError:
+            return create()
+        if held is not None and not held[0]._closed:
+            held[1] += 1
+            return held[0]
+        inbox = create()
+        if inbox is not None:
+            _shared[engine] = [inbox, 1]
+        return inbox
+
+
+def release_shared_inbox(engine: Any, inbox: IngressInbox) -> None:
+    """Closes a shared inbox once the last host that acquired it released it."""
+    with _shared_lock:
+        try:
+            held = _shared.get(engine)
+        except TypeError:
+            held = None
+        if held is not None and held[0] is inbox:
+            held[1] -= 1
+            if held[1] > 0:
+                return
+            del _shared[engine]
+    inbox.close()
 
 
 # ==================== dispatcher ====================
@@ -1236,15 +1290,14 @@ class IngressDispatcher:
             free_slot()
 
     def _report_interrupts(self, correlation_id: str, results: list[dict[str, Any]] | None) -> None:
-        callback = self._inbox.on_interrupt
-        if callback is None:
-            return
+        handlers = self._inbox.interrupt_handlers()
         for res in results or []:
             if isinstance(res, dict) and "__interrupt__" in res:
-                try:
-                    callback(correlation_id, res)
-                except Exception:
-                    _log.exception("Registering a parked approval gate for %s failed", correlation_id)
+                for callback in handlers:
+                    try:
+                        callback(correlation_id, res)
+                    except Exception:
+                        _log.exception("Registering a parked approval gate for %s failed", correlation_id)
 
     def _deliver_quietly(self, handoff: IngressHandoff) -> None:
         try:

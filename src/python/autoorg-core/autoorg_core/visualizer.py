@@ -243,10 +243,11 @@ class AutoOrgVisualizerServer:
         self._default_entry = _derive_default_entry(engine.bundle)
         self._ui_html = (Path(__file__).parent / "viz_ui.html").read_text(encoding="utf-8")
         # UI dispatches go through the durable inbox (lanes, dedup, visible queue depth) unless `[ingress] inbox = "off"`.
+        # Without `inbox`, it shares the engine's inbox with an `OrgHttpIngressServer` on the same engine.
         self._owns_inbox = inbox is None
         self.inbox = inbox if inbox is not None else self._create_inbox()
-        if self.inbox is not None:
-            self.inbox.on_interrupt = lambda corr_id, res: self._handle_result(corr_id, res, final_event=False)
+        self._remove_interrupt_handler = (self.inbox.add_interrupt_handler(
+            lambda corr_id, res: self._handle_result(corr_id, res, final_event=False)) if self.inbox is not None else None)
         self._last_queue: tuple[int, float] | None = None
         self._stopped = threading.Event()
 
@@ -295,8 +296,12 @@ class AutoOrgVisualizerServer:
                     pass
         self._server.shutdown()
         self._server.server_close()
-        if self.inbox is not None and self._owns_inbox:
-            self.inbox.close()
+        if self.inbox is not None:
+            if self._remove_interrupt_handler is not None:
+                self._remove_interrupt_handler()
+            if self._owns_inbox:
+                from .ingress_inbox import release_shared_inbox
+                release_shared_inbox(self.engine, self.inbox)
 
     def _create_inbox(self) -> Any:
         if not hasattr(self.engine, "create_ingress_inbox"):
@@ -304,7 +309,10 @@ class AutoOrgVisualizerServer:
         from .inbox_stores import inbox_enabled_for
         bindings = getattr(self.engine, "bindings", None) or {}
         mode = str((bindings.get("ingress") or {}).get("inbox", "auto")).strip()
-        return self.engine.create_ingress_inbox(pod_id="visualizer") if inbox_enabled_for(mode, bindings.get("actors")) else None
+        if not inbox_enabled_for(mode, bindings.get("actors")):
+            return None
+        from .ingress_inbox import acquire_shared_inbox
+        return acquire_shared_inbox(self.engine, lambda: self.engine.create_ingress_inbox(pod_id="visualizer"))
 
     def publish_queue(self) -> None:
         """Broadcasts `ingress_queue` (depth and oldest entry age) when it changed since the last broadcast."""

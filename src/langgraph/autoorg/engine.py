@@ -1462,14 +1462,15 @@ class AutoOrgLangGraphEngine:
                              receiver_commit_only=bool(envelope.get("receiver_commit_only")), ingress_root=ingress_root)
         return None
 
-    def create_ingress_inbox(self, store: Any = None, pod_id: str | None = None) -> Any:
-        """A durable ingress inbox for this engine from `[ingress]`; without `store` it follows `[actors]`."""
+    def create_ingress_inbox(self, store: Any = None, pod_id: str | None = None, ingress: dict[str, Any] | None = None) -> Any:
+        """A durable ingress inbox for this engine from `[ingress]` (or `ingress`); without `store` it follows `[actors]`."""
         from autoorg_core.inbox_stores import create_inbox_store
         from autoorg_core.ingress_inbox import IngressInbox
         owns = store is None
         if owns:
             store = create_inbox_store(self.bindings.get("actors"), self.base_dir, clock=self._clock)
-        return IngressInbox(self, store, self.bindings.get("ingress"), pod_id=pod_id, clock=self._clock, owns_store=owns)
+        return IngressInbox(self, store, ingress if ingress is not None else self.bindings.get("ingress"), pod_id=pod_id,
+                            clock=self._clock, owns_store=owns)
 
     def recover_stale_distributed_outboxes(self, min_age_seconds: float = 3.0) -> int:
         """Recover batches by their original age, including non-actor destinations and approvals."""
