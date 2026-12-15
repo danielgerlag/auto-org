@@ -1,0 +1,44 @@
+{
+  "schema_version": 1,
+  "actor_name": "Worker",
+  "key": "a/b",
+  "state": {
+    "fields": {
+      "record_count": 1
+    },
+    "set_fields": [],
+    "processed_ids": ["input-1"],
+    "stashed_envelopes": []
+  },
+  "pending_batches": [
+    {
+      "batch_id": "batch_30339b3cf6ef9ea388225a47f24a0714542af02d579bbc33dce1288f8c003a6a",
+      "input_envelope_id": "input-1",
+      "correlation_id": "corr-1",
+      "created_at_utc": "2026-01-02T03:04:05.123456Z",
+      "law_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "memory_groups": ["Shared"],
+      "approval_fields": {
+        "record_count": 1
+      },
+      "effects": [
+        {
+          "effect_id": "effect_db4a4e83c9e0434fd2534fa42d630d7f54451f850c28da910281558f7f067c18",
+          "kind": "emit",
+          "envelope": {
+            "envelope_id": "emit_db4a4e83c9e0434fd2534fa42d630d7f54451f850c28da910281558f7f067c18",
+            "correlation_id": "corr-1",
+            "sender": "Worker",
+            "target": "RemovedReceiver",
+            "msg_type": "Ready",
+            "payload": {"key": "a/b", "value": 1}
+          }
+        }
+      ],
+      "replay_envelopes": [],
+      "attempts": 5,
+      "last_error": "Emit target 'RemovedReceiver' does not exist (from 'Worker', msg 'Ready').",
+      "dead": true
+    }
+  ]
+}
