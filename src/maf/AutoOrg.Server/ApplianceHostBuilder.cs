@@ -191,6 +191,8 @@ public static class ApplianceHostBuilder
             if (otlp is not null) disposables.Add(otlp);
         }
 
+        ValidateJudgeBindings(bundle.Spec, config);
+
         if (clusterMode == "orleans")
         {
             return BuildOrleansAppliance(builder, options, bundle, config, security, tools, externs, approvalBroker, approvalMode, approvalVerifier, disposables);
@@ -952,7 +954,8 @@ public static class ApplianceHostBuilder
             builder.Services.AddSingleton(sp => new OrleansInboxStore(sp.GetRequiredService<IGrainFactory>(), inboxSettings));
             builder.Services.AddSingleton<IIngressLaneExecutor>(sp => new OrleansIngressExecutor(
                 sp.GetRequiredService<IGrainFactory>(), engine, options.PodIp,
-                sp.GetRequiredService<OrleansInboxSettings>(), sp.GetRequiredService<IOrleansEffectHost>()));
+                sp.GetRequiredService<OrleansInboxSettings>(), sp.GetRequiredService<IOrleansEffectHost>(),
+                sp.GetService<ILogger<OrleansIngressExecutor>>()));
         }
         builder.Services.AddSingleton<IOrleansEffectHost>(sp =>
             new DeclarativeOrleansEffectHost(bundle, sp.GetRequiredService<IGrainFactory>(), tools, externs, memory, egressUrl, egressSecret, egressHttp,
@@ -1305,6 +1308,20 @@ public static class ApplianceHostBuilder
         return built;
     }
 
+    internal static void ValidateJudgeBindings(OrgSpec spec, OrgRuntimeConfig config)
+    {
+        foreach (var judge in spec.Judges)
+        {
+            if (!config.DecisionTiers.TryGetValue(judge.DecisionTier, out var tier)
+                || string.IsNullOrWhiteSpace(tier.Deployment))
+            {
+                throw new OrgConfigurationException(
+                    $"Judge '{judge.Name}' requires decision tier '{judge.DecisionTier}', " +
+                    $"but no [judges.decision_tiers.\"{judge.DecisionTier}\"] binding is configured.");
+            }
+        }
+    }
+
     private static bool HasApprovalGates(OrgSpec spec)
     {
         static bool Any(IEnumerable<ActorStmt> body) => body.Any(stmt => stmt switch
@@ -1417,13 +1434,18 @@ internal sealed class DeclarativeOrleansEffectHost(
         {
             case InvokePreCommitToolEffect te:
                 if (!_tools.TryGetValue(te.ToolName, out var tool))
-                    throw new InvalidOperationException($"No declarative tool binding configured for '{te.ToolName}'.");
+                    throw new OrgConfigurationException($"No declarative tool binding configured for '{te.ToolName}'.");
                 return await tool.InvokeAsync(te.OpName, new OrgCallContext(correlationId, actorName), te.NamedArgs, ct).ConfigureAwait(false);
 
             case InvokeExternFnEffect ee:
                 if (externs is null)
-                    throw new InvalidOperationException($"No [externs.{ee.ExternDecl.Name}] binding configured.");
+                    throw new OrgConfigurationException($"No [externs.{ee.ExternDecl.Name}] binding configured.");
                 return await externs.InvokeAsync(ee.ExternDecl.Name, new OrgCallContext(correlationId, actorName), ee.NamedArgs, ct).ConfigureAwait(false);
+
+            case EvalJudgeEffect je:
+                if (agentEngine is null)
+                    throw new OrgConfigurationException($"No judge engine is configured for judge '{je.JudgeName}' in Orleans appliance host.");
+                return await agentEngine.EvaluateJudgeAsync(correlationId, actorName, je, ct).ConfigureAwait(false);
 
             default:
                 throw new NotSupportedException($"Pre-commit effect '{effect.GetType().Name}' is not configured in no-code Orleans appliance host.");
@@ -1436,7 +1458,7 @@ internal sealed class DeclarativeOrleansEffectHost(
         {
             case "irreversible_tool":
                 if (!_tools.TryGetValue(item.TargetOrTool, out var tool))
-                    throw new InvalidOperationException($"No declarative tool binding configured for '{item.TargetOrTool}'.");
+                    throw new OrgConfigurationException($"No declarative tool binding configured for '{item.TargetOrTool}'.");
                 var args = OrgValueTypes.CoerceToolArgs(bundle.Spec, item.TargetOrTool, item.OpOrMsgType,
                     item.ArgsJson.ToDictionary(kv => kv.Key, kv => ServerJsonHelpers.DeserializeScalar(kv.Value), StringComparer.Ordinal));
                 await tool.InvokeAsync(item.OpOrMsgType, new OrgCallContext(correlationId, actorName, item.IdempotencyKey), args, ct).ConfigureAwait(false);
@@ -1504,7 +1526,7 @@ internal sealed class DeclarativeOrleansEffectHost(
 
             case "request_approval":
                 if (approvals is null)
-                    throw new InvalidOperationException($"No approval inbox is configured for '{item.TargetOrTool}' gate on {actorName}[{entityKey}].");
+                    throw new OrgConfigurationException($"No approval inbox is configured for '{item.TargetOrTool}' gate on {actorName}[{entityKey}].");
                 await approvals.ParkAsync(new HumanApprovalRequest(
                     correlationId,
                     actorName,
