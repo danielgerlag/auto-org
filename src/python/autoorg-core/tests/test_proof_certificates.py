@@ -240,6 +240,34 @@ def test_mixed_recurring_evidence_round_trips_only_in_signed_payload() -> None:
     assert strict_formal_blockers(cert) == []
 
 
+def test_ranked_response_is_unvalidated_evidence_bound_to_the_ir_and_not_a_bfs_substitute() -> None:
+    bundle, cert = _recurring_bundle()
+    ir = bundle["ir"]
+    ranking = {"field": "remaining", "fairDelivery": "Tick"}
+    ir["verifications"][0]["responses"][0].update(ranking=ranking, withinSteps=None)
+    cert.update(irSha256=compute_ir_sha256(ir), abstractionSha256=compute_abstraction_sha256(ir))
+    cert["engines"].append({**cert["engines"][0], "name": "induction", "exhaustive": False})
+    proof = {**_unbounded("proved", False), "kind": "ranked_response", "name": "Resolves", "ranking": ranking}
+    cert["properties"].append(proof)
+    priv, pub = generate_key_pair()
+
+    def verify() -> None:
+        bundle["attestation"]["envelope"] = sign_certificate(cert, priv)
+        verify_bundle_integrity(bundle, ProofPolicy.STRICT_FORMAL, trusted_keys=[pub])
+
+    verify()
+    proof["fuzzValidated"] = True
+    with pytest.raises(OrgBundleIntegrityError, match="invalid ranked response"):
+        verify()
+    proof.update(fuzzValidated=False, ranking={**ranking, "fairDelivery": "Other"})
+    with pytest.raises(OrgBundleIntegrityError, match="ranked response results"):
+        verify()
+    proof.update(ranking=ranking)
+    next(p for p in cert["properties"] if p["kind"] == "response")["triggerCount"] = 0
+    with pytest.raises(OrgBundleIntegrityError, match="vacuous response"):
+        verify()
+
+
 @pytest.mark.parametrize("kind", ["response", "precedence"])
 def test_recurring_claims_require_positive_bounded_trigger_evidence(kind: str) -> None:
     bundle, cert = _recurring_bundle()

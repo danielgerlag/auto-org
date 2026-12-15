@@ -526,7 +526,8 @@ def _bounded_claims(props: list[Any]) -> list[dict[str, Any]]:
 
 def _is_validated_unbounded_proof(p: dict[str, Any]) -> bool:
     """An unbounded proof that counts toward `strict_formal`: proved, and inside the fuzz-validated fragment."""
-    return p.get("scope") == SCOPE_UNBOUNDED and p.get("fuzzValidated") is True and p.get("result") == "proved"
+    return (p.get("kind") != "ranked_response" and p.get("scope") == SCOPE_UNBOUNDED
+            and p.get("fuzzValidated") is True and p.get("result") == "proved")
 
 
 def _monitor_blockers(cert: dict[str, Any], monitors: list[dict[str, Any]]) -> list[str]:
@@ -599,6 +600,21 @@ def strict_formal_blockers(cert: dict[str, Any]) -> list[str]:
     props = cert["properties"] if isinstance(cert["properties"], list) else []
     monitors = [p for p in props if isinstance(p, dict) and p.get("kind") in _MONITOR_KINDS]
     b.extend(_monitor_blockers(cert, monitors))
+    engines = cert["engines"] if isinstance(cert["engines"], list) else []
+    for p in props:
+        if not isinstance(p, dict) or p.get("kind") != "ranked_response":
+            continue
+        rank = p.get("ranking")
+        if (p.get("scope") != SCOPE_UNBOUNDED or p.get("engine") != "induction"
+                or p.get("result") not in ("proved", "skipped") or p.get("fuzzValidated") is True
+                or (p.get("result") == "proved" and p.get("fuzzValidated") is not False)
+                or not isinstance(rank, dict)
+                or not all(isinstance(rank.get(k), str) and rank[k] for k in ("field", "fairDelivery"))
+                or not any(isinstance(e, dict) and e.get("name") == "induction" and e.get("completed") is True
+                           and e.get("passed") is True for e in engines)
+                or not any(m["kind"] == "response" and m.get("verify") == p.get("verify")
+                           and m.get("name") == p.get("name") for m in monitors)):
+            b.append(f"{p.get('verify')}.{p.get('name')}: invalid ranked response evidence")
     # Induction can discharge an invariant, never a same-named progress obligation.
     unbounded_proofs = {
         f"{p.get('verify')}.{p.get('name')}" for p in props
@@ -670,6 +686,7 @@ def _claim_binding_errors(cert: dict[str, Any], ir: dict[str, Any]) -> list[str]
 
     # Compare to the IR even when the signed bounds and coverage totals agree with the signed results.
     claims: list[tuple[str, str, str]] = []
+    rankings: dict[tuple[str, str], Any] = {}
     for v in blocks:
         if not isinstance(v, dict) or not isinstance(v.get("name"), str):
             return ["malformed verify block in the IR"]
@@ -687,6 +704,10 @@ def _claim_binding_errors(cert: dict[str, Any], ir: dict[str, Any]) -> list[str]
                     return [f"empty or duplicate {kind} claim in the IR: {v['name']}.{entry['name']}"]
                 names.add(entry["name"])
                 claims.append((v["name"], kind, entry["name"]))
+                if kind == "response" and entry.get("ranking") is not None:
+                    if entry.get("withinSteps") is not None:
+                        return ["ranked responses cannot have step deadlines"]
+                    rankings[v["name"], entry["name"]] = entry["ranking"]
     block_counts = Counter(v["name"] for v in blocks)
     if any(block_counts[v["name"]] != 1 for v in monitored):
         return ["duplicate verify block name for response, precedence or effect in the IR"]
@@ -696,6 +717,16 @@ def _claim_binding_errors(cert: dict[str, Any], ir: dict[str, Any]) -> list[str]
     if (not isinstance(coverage, dict) or coverage.get("verifyBlocks") != len(blocks)
             or len(actual) != len(results) or Counter(claims) != Counter(actual)):
         return ["bounded property results do not match the verify claims in the IR"]
+    engines = cert.get("engines")
+    if isinstance(engines, list) and any(isinstance(e, dict) and e.get("name") == "induction"
+                                         and e.get("completed") is True for e in engines):
+        ranked = [p for p in props if isinstance(p, dict) and p.get("kind") == "ranked_response"]
+        for p in ranked:
+            if (not isinstance(p.get("verify"), str) or not isinstance(p.get("name"), str)
+                    or rankings.pop((p["verify"], p["name"]), None) != p.get("ranking")):
+                return ["ranked response results do not match the verify claims in the IR"]
+        if rankings:
+            return ["ranked response results do not match the verify claims in the IR"]
     return []
 
 
