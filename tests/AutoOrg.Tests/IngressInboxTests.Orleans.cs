@@ -476,7 +476,6 @@ public sealed partial class IngressInboxTests
             {
                 var now = running.AddOrUpdate(e.Envelope.Target, 1, (_, n) => n + 1);
                 peak.AddOrUpdate(e.Envelope.Target, now, (_, n) => Math.Max(n, now));
-                Thread.Sleep(50);
                 running.AddOrUpdate(e.Envelope.Target, 0, (_, n) => n - 1);
                 return IngressExecution.Completed(InboxOutcome.Committed, "silo-1");
             }
@@ -487,13 +486,21 @@ public sealed partial class IngressInboxTests
         var ids = new List<string>();
         for (var k = 0; k < 8; k++)
             foreach (var target in new[] { "Front", "Back" })
-            {
-                var id = $"{target}-{k}";
-                ids.Add(id);
-                await silo.Store.TryAdmitAsync(OrleansEntry(id, $"k{k}", target: target), OrleansLimits);
-            }
+                ids.Add($"{target}-{k}");
+        // Hold every execution open so the burst saturates the dispatch limit regardless of runner speed.
+        foreach (var id in ids) executor.Gates[id] = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        foreach (var id in ids)
+            await silo.Store.TryAdmitAsync(OrleansEntry(id, $"k{id.Split('-')[1]}", target: id.Split('-')[0]), OrleansLimits);
+
+        var deadline = DateTime.UtcNow.AddSeconds(30);
+        while (executor.Started.Count < 3 && DateTime.UtcNow < deadline) await Task.Delay(20);
+        await Task.Delay(200);
+        Assert.Equal(3, executor.Started.Count);
+        Assert.Single(executor.Started, id => id.StartsWith("Front-", StringComparison.Ordinal));
+
+        foreach (var gate in executor.Gates.Values) gate.TrySetResult();
         foreach (var id in ids) Assert.Equal(InboxStatus.Completed, (await TerminalAsync(silo.Store, id)).Status);
-        Assert.InRange(executor.MaxRunning, 2, 3);
+        Assert.Equal(3, executor.MaxRunning);
         Assert.Equal(3, silo.Capacity.Usage.MaxRunning);
         Assert.Equal(1, peak["Front"]);
         Assert.Equal(0, silo.Capacity.Usage.Running);
