@@ -155,6 +155,8 @@ public sealed class IngressInbox : IAsyncDisposable
     private byte[]? _secret;
     private volatile bool _stopping;
     private volatile bool _scopeDeleted;
+    private readonly TaskCompletionSource _admissionsDrained = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private int _admissions;
 
     public string Scope { get; }
     public IOrgIngressEngine Engine => _engine;
@@ -213,9 +215,23 @@ public sealed class IngressInbox : IAsyncDisposable
         activity?.SetTag("org.name", Scope);
         activity?.SetTag("org.envelope_id", env.EnvelopeId);
         activity?.SetTag("org.correlation_id", env.CorrelationId);
-        if (_stopping)
-            throw Reject(503, IngressRejectedException.ShuttingDown, 1, "The server is shutting down; retry on another replica.", activity);
+        lock (_admissionsDrained)
+        {
+            if (_stopping)
+                throw Reject(503, IngressRejectedException.ShuttingDown, 1, "The server is shutting down; retry on another replica.", activity);
+            _admissions++;
+        }
+        try { return await AdmitCoreAsync(submission, activity, ct).ConfigureAwait(false); }
+        finally
+        {
+            lock (_admissionsDrained)
+                if (--_admissions == 0 && _stopping) _admissionsDrained.TrySetResult();
+        }
+    }
 
+    private async Task<IngressAdmitted> AdmitCoreAsync(IngressSubmission submission, Activity? activity, CancellationToken ct)
+    {
+        var env = submission.Envelope;
         // A payload its declared types can't hold (e.g. an Int beyond int32) is the client's error: refuse it before it is queued.
         var msgDecl = _engine.ActiveBundle.Spec.Messages.FirstOrDefault(m => m.Name == env.MsgType);
         if (msgDecl is not null)
@@ -362,8 +378,14 @@ public sealed class IngressInbox : IAsyncDisposable
     /// </summary>
     public async Task<int> DeleteScopeAsync(CancellationToken ct = default)
     {
-        _stopping = true;
+        // An admission already inside the store must finish before the retired scope is purged.
+        lock (_admissionsDrained)
+        {
+            _stopping = true;
+            if (_admissions == 0) _admissionsDrained.TrySetResult();
+        }
         Dispatcher.Paused = true;
+        await _admissionsDrained.Task.WaitAsync(ct).ConfigureAwait(false);
         await Dispatcher.StopAsync(TimeSpan.Zero).ConfigureAwait(false);
         int ended;
         try { ended = await Store.DeleteScopeAsync(Scope, ct).ConfigureAwait(false); }

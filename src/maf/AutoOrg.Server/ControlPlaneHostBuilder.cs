@@ -159,6 +159,9 @@ public static class ControlPlaneHostBuilder
         {
             var policy = options.EffectiveProofPolicy;
             var bundle = OrgBundle.FromManifestJson(rec.BundleJson, policy, proofTrust);
+            if (rec.RequiresFreshState != bundle.Spec.Verifications.Any(v => v.ConservationClaims.Count > 0) ||
+                (rec.RequiresFreshState && string.IsNullOrEmpty(rec.Incarnation)))
+                throw new OrgBundleIntegrityException("Deployment scope does not match the bundle's conservation requirements.");
             var parsedBindings = baseBindings;
             if (!string.IsNullOrWhiteSpace(rec.BindingsToml))
             {
@@ -213,10 +216,8 @@ public static class ControlPlaneHostBuilder
                 _ => deferredInbox = DeferredApprovalInbox.Create(cfg, rec.OrgId, DeferredApprovalInbox.IdKeyFrom(srvCfg))
             };
 
-            // A conservation proof cannot inherit another program's balances, pending outbox or ingress.
-            // The incarnation survives restarts; the contract pins the full IR for this proof family.
-            var proofScope = bundle.Spec.Verifications.Any(v => v.ConservationClaims.Count > 0)
-                ? $"{rec.InboxScope}#{bundle.ContractSha256}" : null;
+            // The registry rotates the incarnation on incompatible redeploys, including A -> B -> A.
+            var proofScope = rec.RequiresFreshState ? rec.InboxScope : null;
             var baseActorStore = ActorStateStoreFactory.Create(cfg.ActorBinding, cfg.BaseDirectory);
             var nsActorStore = new NamespacedActorStateStore(proofScope ?? rec.OrgId, baseActorStore);
             var baseReminderStore = ReminderStoreFactory.Create(cfg.ActorBinding, cfg.BaseDirectory);
@@ -227,12 +228,14 @@ public static class ControlPlaneHostBuilder
             IngressInbox? inbox = null;
             if (inboxEnabled && InboxStoreFactory.IsEnabled(ingressBinding, cfg.ActorBinding))
             {
-                inbox = new IngressInbox(engine, new NamespacedInboxStore(rec.OrgId, SharedInboxStore(cfg), proofScope ?? rec.InboxScope), ingressBinding,
+                inbox = new IngressInbox(engine, new NamespacedInboxStore(rec.OrgId, SharedInboxStore(cfg), rec.InboxScope), ingressBinding,
                     scope: rec.OrgId, podId: options.PodIp);
             }
             if (router is not null)
             {
                 var orgId = rec.OrgId;
+                var deliverPath = $"/internal/orgs/{Uri.EscapeDataString(orgId)}/deliver";
+                if (proofScope is not null) deliverPath += $"?proofScope={Uri.EscapeDataString(proofScope)}";
                 engine.ClusterActorForwarder = async (actorName, key, env, receiverCommitOnly, forwardCt) =>
                 {
                     var ingressRoot = engine.IsForwardingIngressRoot;
@@ -244,7 +247,7 @@ public static class ControlPlaneHostBuilder
                     var ingress = currentIngressPod.Value ?? options.PodIp;
                     var (forwarded, executedOn) = await router.RouteOrForwardAsync(
                         $"{orgId}::{actorName}", key, env, ingress, forwardCt,
-                        deliverPath: $"/internal/orgs/{Uri.EscapeDataString(orgId)}/deliver", receiverCommitOnly: receiverCommitOnly,
+                        deliverPath: deliverPath, receiverCommitOnly: receiverCommitOnly,
                         ingressRoot: ingressRoot,
                         onOutcome: outcome => engine.ReportForwardedOutcome(env.EnvelopeId, outcome, null),
                         awaitCascade: awaitCascade, inboxRoot: inboxRoot, inboxRootEnvelopeId: inboxRootEnvelopeId,
@@ -358,7 +361,7 @@ public static class ControlPlaneHostBuilder
                     await PurgeDeletedOrgAsync(orgId).ConfigureAwait(false);
                     return null;
                 }
-                // Deleted and redeployed since this pod mounted it: the old incarnation is gone, whatever the generations say.
+                // Deleted or replaced by an incompatible conservation deployment: retire the old inbox.
                 if (mounted.TryGetValue(orgId, out existing) && existing.Incarnation != rec.InboxScope)
                     await PurgeDeletedOrgAsync(orgId).ConfigureAwait(false);
 
@@ -569,7 +572,10 @@ public static class ControlPlaneHostBuilder
                     BundleJson: bundle.ToManifestJson(),
                     RawAorgSource: rawAorg,
                     BindingsToml: bindingsToml,
-                    UpdatedAt: DateTimeOffset.UtcNow), "deploy", reqCt);
+                    UpdatedAt: DateTimeOffset.UtcNow)
+                {
+                    RequiresFreshState = bundle.Spec.Verifications.Any(v => v.ConservationClaims.Count > 0)
+                }, "deploy", reqCt);
 
                 await EnsureOrgUpToDateAsync(orgId, reqCt);
                 return Results.Json(new
@@ -866,6 +872,9 @@ public static class ControlPlaneHostBuilder
 
                 var m = await EnsureOrgUpToDateAsync(orgId, reqCt);
                 if (m is null) return Results.NotFound(new { ok = false, error = $"Org '{orgId}' not found." });
+                string? proofScope = ctx.Request.Query["proofScope"];
+                if (proofScope != (m.Record.RequiresFreshState ? m.Incarnation : null))
+                    return Results.Json(new { ok = false, error = "Internal delivery belongs to a different deployment." }, statusCode: 409);
                 if (!string.Equals(m.Status, "active", StringComparison.OrdinalIgnoreCase))
                     return Results.Json(new { ok = false, error = $"Org '{orgId}' is currently {m.Status}." }, statusCode: 503);
 

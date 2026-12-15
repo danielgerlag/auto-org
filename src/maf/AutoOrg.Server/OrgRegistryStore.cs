@@ -42,13 +42,18 @@ public sealed record OrgDeploymentRecord(
 {
     /// <summary>
     /// The deployment incarnation's durable scope (its inbox): assigned by the registry at first deploy, kept across
-    /// upgrades, pause, and resume, and new after a delete and redeploy. A record from before incarnations existed has
+    /// compatible updates, pause, and resume, and new after a delete or incompatible conservation redeploy. A legacy record has
     /// none and keeps the bare org id.
     /// </summary>
     [JsonIgnore]
     public string InboxScope => string.IsNullOrEmpty(Incarnation) ? OrgId : Incarnation;
 
-    /// <summary>A fresh incarnation for a first deploy (or a redeploy after delete).</summary>
+    public bool RequiresFreshState { get; init; }
+
+    internal string? IncarnationForSave(OrgDeploymentRecord? previous) =>
+        previous is null || ((RequiresFreshState || previous.RequiresFreshState) && ContractSha256 != previous.ContractSha256)
+            ? NewIncarnation(OrgId) : previous.Incarnation;
+
     public static string NewIncarnation(string orgId) => $"{orgId}#{Guid.NewGuid():N}";
 }
 
@@ -111,7 +116,7 @@ public sealed class InMemoryOrgRegistryStore : IOrgRegistryStore
             saved = record with
             {
                 Generation = found ? existing!.Generation + 1 : 1, UpdatedAt = DateTimeOffset.UtcNow,
-                Incarnation = found ? existing!.Incarnation : OrgDeploymentRecord.NewIncarnation(record.OrgId)
+                Incarnation = record.IncarnationForSave(existing)
             };
             _orgs[record.OrgId] = saved;
             if (!_history.TryGetValue(record.OrgId, out var hist))
@@ -229,7 +234,7 @@ public sealed class JsonDirOrgRegistryStore : IOrgRegistryStore
             var saved = record with
             {
                 Generation = existing is not null ? existing.Current.Generation + 1 : 1, UpdatedAt = DateTimeOffset.UtcNow,
-                Incarnation = existing is not null ? existing.Current.Incarnation : OrgDeploymentRecord.NewIncarnation(record.OrgId)
+                Incarnation = record.IncarnationForSave(existing?.Current)
             };
             var hist = existing?.History ?? [];
             hist.Add(new OrgDeploymentHistoryEntry(saved.Generation, saved.OrgVersion, saved.ContractSha256, saved.LawSha256, action, saved.UpdatedAt));
@@ -295,6 +300,7 @@ public sealed class PostgresOrgRegistryStore : IOrgRegistryStore
             );
             ALTER TABLE autoorg_orgs ADD COLUMN IF NOT EXISTS upgrade_policy TEXT NOT NULL DEFAULT 'MigrateInPlace';
             ALTER TABLE autoorg_orgs ADD COLUMN IF NOT EXISTS incarnation TEXT NULL;
+            ALTER TABLE autoorg_orgs ADD COLUMN IF NOT EXISTS requires_fresh_state BOOLEAN NOT NULL DEFAULT FALSE;
             CREATE TABLE IF NOT EXISTS autoorg_org_history (
                 id BIGSERIAL PRIMARY KEY,
                 org_id TEXT NOT NULL,
@@ -315,7 +321,7 @@ public sealed class PostgresOrgRegistryStore : IOrgRegistryStore
         await using var conn = _db.CreateConnection();
         await conn.OpenAsync(ct).ConfigureAwait(false);
         await using var cmd = new NpgsqlCommand(
-            "SELECT org_id, generation, status, org_name, org_version, contract_sha256, law_sha256, bundle_json, raw_aorg_source, bindings_toml, updated_at, upgrade_policy, incarnation FROM autoorg_orgs ORDER BY org_id",
+            "SELECT org_id, generation, status, org_name, org_version, contract_sha256, law_sha256, bundle_json, raw_aorg_source, bindings_toml, updated_at, upgrade_policy, incarnation, requires_fresh_state FROM autoorg_orgs ORDER BY org_id",
             conn);
         await using var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
         while (await r.ReadAsync(ct).ConfigureAwait(false))
@@ -328,7 +334,7 @@ public sealed class PostgresOrgRegistryStore : IOrgRegistryStore
         await using var conn = _db.CreateConnection();
         await conn.OpenAsync(ct).ConfigureAwait(false);
         await using var cmd = new NpgsqlCommand(
-            "SELECT org_id, generation, status, org_name, org_version, contract_sha256, law_sha256, bundle_json, raw_aorg_source, bindings_toml, updated_at, upgrade_policy, incarnation FROM autoorg_orgs WHERE org_id = @id",
+            "SELECT org_id, generation, status, org_name, org_version, contract_sha256, law_sha256, bundle_json, raw_aorg_source, bindings_toml, updated_at, upgrade_policy, incarnation, requires_fresh_state FROM autoorg_orgs WHERE org_id = @id",
             conn);
         cmd.Parameters.AddWithValue("id", orgId);
         await using var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
@@ -359,12 +365,16 @@ public sealed class PostgresOrgRegistryStore : IOrgRegistryStore
 
         long nextGen;
         string? incarnation;
-        // The incarnation is set only by the insert: an update (upgrade, pause, resume) keeps the existing one.
+        // Decide against the row being replaced, not a preflight read that can race another deployment.
         await using (var cmd = new NpgsqlCommand("""
-            INSERT INTO autoorg_orgs (org_id, generation, status, org_name, org_version, contract_sha256, law_sha256, bundle_json, raw_aorg_source, bindings_toml, upgrade_policy, incarnation, updated_at)
-            VALUES (@id, 1, @st, @name, @ver, @csha, @lsha, @bjson, @raw, @btoml, @upol, @inc, NOW())
+            INSERT INTO autoorg_orgs (org_id, generation, status, org_name, org_version, contract_sha256, law_sha256, bundle_json, raw_aorg_source, bindings_toml, upgrade_policy, incarnation, requires_fresh_state, updated_at)
+            VALUES (@id, 1, @st, @name, @ver, @csha, @lsha, @bjson, @raw, @btoml, @upol, @inc, @fresh, NOW())
             ON CONFLICT (org_id) DO UPDATE SET
                 generation = autoorg_orgs.generation + 1,
+                incarnation = CASE WHEN (autoorg_orgs.requires_fresh_state OR EXCLUDED.requires_fresh_state)
+                                    AND autoorg_orgs.contract_sha256 <> EXCLUDED.contract_sha256
+                                   THEN EXCLUDED.incarnation ELSE autoorg_orgs.incarnation END,
+                requires_fresh_state = EXCLUDED.requires_fresh_state,
                 status = EXCLUDED.status,
                 org_name = EXCLUDED.org_name,
                 org_version = EXCLUDED.org_version,
@@ -389,6 +399,7 @@ public sealed class PostgresOrgRegistryStore : IOrgRegistryStore
             cmd.Parameters.AddWithValue("btoml", (object?)record.BindingsToml ?? DBNull.Value);
             cmd.Parameters.AddWithValue("upol", string.IsNullOrWhiteSpace(record.UpgradePolicyName) ? "MigrateInPlace" : record.UpgradePolicyName);
             cmd.Parameters.AddWithValue("inc", OrgDeploymentRecord.NewIncarnation(record.OrgId));
+            cmd.Parameters.AddWithValue("fresh", record.RequiresFreshState);
             await using var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
             await r.ReadAsync(ct).ConfigureAwait(false);
             nextGen = r.GetInt64(0);
@@ -517,7 +528,8 @@ public sealed class PostgresOrgRegistryStore : IOrgRegistryStore
         BindingsToml: r.IsDBNull(9) ? null : r.GetString(9),
         UpdatedAt: r.GetFieldValue<DateTimeOffset>(10),
         UpgradePolicyName: r.IsDBNull(11) ? "MigrateInPlace" : r.GetString(11),
-        Incarnation: r.IsDBNull(12) ? null : r.GetString(12));
+        Incarnation: r.IsDBNull(12) ? null : r.GetString(12))
+        { RequiresFreshState = r.GetBoolean(13) };
 
     public void Dispose()
     {

@@ -158,8 +158,7 @@ public sealed partial class IngressInboxTests
     }
 
     /// <summary>
-    /// Registry incarnations: assigned at first deploy, kept by every later save (whatever the caller passes), new after
-    /// delete and redeploy (the shared contract of every <see cref="IOrgRegistryStore"/>).
+    /// Registry incarnations survive compatible saves, not deletion or incompatible conservation deployments.
     /// </summary>
     internal static async Task AssertIncarnations(IOrgRegistryStore registry, string orgId)
     {
@@ -174,6 +173,14 @@ public sealed partial class IngressInboxTests
         var redeployed = await registry.SaveAsync(record, "deploy");
         Assert.NotEqual(first.Incarnation, redeployed.Incarnation);
         Assert.Equal(redeployed.Incarnation, (await registry.GetAsync(orgId))!.Incarnation);
+        var isolated = await registry.SaveAsync(record with { RequiresFreshState = true, ContractSha256 = "other" }, "deploy");
+        Assert.NotEqual(redeployed.Incarnation, isolated.Incarnation);
+        var restored = (await registry.GetAsync(orgId))!;
+        Assert.True(restored.RequiresFreshState);
+        Assert.Equal(isolated.Incarnation, (await registry.SaveAsync(restored with { Status = "paused" }, "pause")).Incarnation);
+        var back = await registry.SaveAsync(record, "deploy");
+        Assert.NotEqual(isolated.Incarnation, back.Incarnation);
+        Assert.NotEqual(redeployed.Incarnation, back.Incarnation);
     }
 
     [Fact]

@@ -1255,6 +1255,34 @@ public sealed partial class IngressInboxTests
         public virtual Task StartWakeupListenerAsync(Action<string> onReady, CancellationToken ct = default) => inner.StartWakeupListenerAsync(onReady, ct);
     }
 
+    private sealed class StalledAdmission(IInboxStore inner) : DelegatingInboxStore(inner)
+    {
+        public TaskCompletionSource Entered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource Resume { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public override async Task<InboxAdmitResult> TryAdmitAsync(InboxEntry entry, InboxLimits limits, CancellationToken ct = default)
+        {
+            Entered.TrySetResult();
+            await Resume.Task.WaitAsync(TimeSpan.FromSeconds(10), ct);
+            return await base.TryAdmitAsync(entry, limits, ct);
+        }
+    }
+
+    [Fact]
+    public async Task RetiringScopeWaitsForInflightAdmissionBeforePurging()
+    {
+        var store = new StalledAdmission(new InMemoryInboxStore());
+        await using var inbox = new IngressInbox(new FakeEngine(Bundle(LaneSource)), store, new IngressBindingEntry(Inbox: "on"));
+        var pending = Admit(inbox, "old", "K");
+        await store.Entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var purge = inbox.DeleteScopeAsync();
+        Assert.False(purge.IsCompleted);
+        await Assert.ThrowsAsync<IngressRejectedException>(() => Admit(inbox, "late", "K"));
+        store.Resume.TrySetResult();
+        await pending;
+        await purge;
+        Assert.Null(await store.GetAsync(inbox.Scope, "old"));
+    }
+
     private sealed class StalledRenewals(IInboxStore inner) : DelegatingInboxStore(inner)
     {
         public TaskCompletionSource Resume { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);

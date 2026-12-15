@@ -3,6 +3,7 @@ using System.Text.Json.Nodes;
 using System.Net.Http.Json;
 using AutoOrg.Cli;
 using AutoOrg.Core;
+using AutoOrg.Runtime;
 using AutoOrg.Server;
 using AutoOrg.Verify;
 using AutoOrg.Verify.Induction;
@@ -145,11 +146,16 @@ public sealed class ConservationProofTests
                 backend = "json_dir"
                 path = "{Path.Combine(temp.FullName, "state").Replace('\\', '/')}"
                 [ingress]
-                inbox = "off"
+                inbox = "on"
+                accept_while_paused = true
                 """);
+            using var registry = new JsonDirOrgRegistryStore(Path.Combine(temp.FullName, "registry"));
+            var inbox = new InMemoryInboxStore();
             await using var server = await ApplianceHostBuilder.BuildAsync(new AutoOrgServerOptions
             {
-                Mode = "api", BindingsPath = bindings, ProofPolicyOverride = ProofPolicy.DevBfs, BindHost = "127.0.0.1"
+                Mode = "api", BindingsPath = bindings, ProofPolicyOverride = ProofPolicy.DevBfs, BindHost = "127.0.0.1",
+                RegistryStoreOverride = registry, InboxStoreOverride = inbox, ClusterMode = "rendezvous",
+                PodIp = "127.0.0.1", StaticPeers = [new ClusterPeer("127.0.0.1", "http://127.0.0.1")]
             });
             server.App.Urls.Clear();
             server.App.Urls.Add("http://127.0.0.1:0");
@@ -164,6 +170,7 @@ public sealed class ConservationProofTests
                 response.EnsureSuccessStatusCode();
             }
             await Deploy(Source);
+            var original = (await registry.GetAsync("ledger"))!.InboxScope;
             using var receipt = await http.PostAsJsonAsync("ingress/Sender/Debit", new
             {
                 sender = "Client", envelopeId = "first", payload = new { id = "a", destination = "b", amount = 7 }
@@ -172,9 +179,32 @@ public sealed class ConservationProofTests
             const string state = "state/Sender/a";
             using var before = JsonDocument.Parse(await http.GetStringAsync(state));
             Assert.Equal(7, before.RootElement.GetProperty("fields").GetProperty("debited").GetInt32());
+            (await http.PostAsync("pause", null)).EnsureSuccessStatusCode();
+            (await http.PostAsync("resume", null)).EnsureSuccessStatusCode();
+            Assert.Equal(original, (await registry.GetAsync("ledger"))!.InboxScope);
+            (await http.PostAsync("pause", null)).EnsureSuccessStatusCode();
+            (await http.PostAsJsonAsync("ingress/Sender/Debit", new
+            {
+                sender = "Client", envelopeId = "queued", payload = new { id = "a", destination = "b", amount = 9 }
+            })).EnsureSuccessStatusCode();
+            Assert.Equal(InboxStatus.Queued, (await inbox.GetAsync(original, "queued"))!.Status);
             await Deploy(Source.Replace("1.0.0", "2.0.0"));
+            Assert.Null(await inbox.GetAsync(original, "queued"));
             using var after = await http.GetAsync(state);
             Assert.Equal(System.Net.HttpStatusCode.NotFound, after.StatusCode);
+            await Deploy(Source);
+            var current = (await registry.GetAsync("ledger"))!.InboxScope;
+            Assert.NotEqual(original, current);
+            Assert.Equal(System.Net.HttpStatusCode.NotFound, (await http.GetAsync(state)).StatusCode);
+
+            Task<HttpResponseMessage> Forward(string? scope) => http.PostAsJsonAsync(
+                "/internal/orgs/ledger/deliver" + (scope is null ? "" : $"?proofScope={Uri.EscapeDataString(scope)}"),
+                new { sender = "Sender", target = "Receiver", msgType = "Credit", envelopeId = "late",
+                    correlationId = "old", payload = new { id = "b", amount = 7 } });
+            Assert.Equal(System.Net.HttpStatusCode.Conflict, (await Forward(original)).StatusCode);
+            Assert.Equal(System.Net.HttpStatusCode.Conflict, (await Forward(null)).StatusCode);
+            Assert.Equal(System.Net.HttpStatusCode.NotFound, (await http.GetAsync("state/Receiver/b")).StatusCode);
+            (await Forward(current)).EnsureSuccessStatusCode();
             await server.App.StopAsync();
         }
         finally { temp.Delete(true); }
