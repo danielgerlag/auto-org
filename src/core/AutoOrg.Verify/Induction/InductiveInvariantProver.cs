@@ -228,6 +228,10 @@ public static class InductiveInvariantProver
                 }
                 foreach (var t in v.Temporals)
                     boundedOnly.Add($"{v.Name}.{t.Name}: liveness (`eventually`) property — bounded model checking only");
+                foreach (var r in v.Responses ?? [])
+                    boundedOnly.Add($"{v.Name}.{r.Name}: recurring response — bounded model checking only");
+                foreach (var p in v.Precedences ?? [])
+                    boundedOnly.Add($"{v.Name}.{p.Name}: message precedence — bounded model checking only");
             }
 
             // 2. Assume/guarantee contracts.

@@ -85,7 +85,7 @@ internal static class AssuranceReport
         if (b.EffectiveLimits is { } limits)
             output.WriteLine($"  [LIMITS] {string.Join(" ", limits.Select(kv => $"{kv.Key}={kv.Value}"))}");
         output.WriteLine($"  [ASSUME] world inputs: {(b.ExternalEmits.Count == 0 ? "none" : string.Join(", ", b.ExternalEmits))}" +
-            (b.Temporals.Count > 0 ? "; weak fairness for liveness" : ""));
+            (b.Temporals.Count > 0 || b.Responses is { Count: > 0 } ? "; weak fairness for liveness" : ""));
         if (live) return;
         foreach (var (name, count) in b.EffectTriggers ?? new Dictionary<string, int>())
             output.WriteLine($"  [EFFECT] {b.Verify}.{name}: bounded triggers={count}");
@@ -120,6 +120,8 @@ internal static class AssuranceReport
         var method = p.Kind == "decision" ? p.Engine : $"{p.Kind}, {p.Engine}, {scope}";
         output.WriteLine($"  [PROPERTY] {name} ({method}): {outcome}" +
             (p.Detail is null ? "" : $" — {p.Detail}"));
+        if (p.TriggerCount is int count)
+            output.WriteLine($"  [TRIGGER] {name}: {count} distinct {(p.Kind == "response" ? "actor keys" : "matching tuples")}");
         if (p.Result == ProofPropertyResults.Skipped && p.IsUnbounded)
             output.WriteLine($"    {NextAction(status)}");
     }

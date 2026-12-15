@@ -4,7 +4,8 @@ from __future__ import annotations
 from typing import Any
 
 _FLAGS = {"unboundedSafety", "verifiedLiveness", "protectedIrreversibleEffects", "noVacuity"}
-_KINDS = {"invariants": "invariant", "temporals": "temporal", "effects": "effect"}
+_KINDS = {"invariants": "invariant", "temporals": "temporal", "effects": "effect",
+          "responses": "response", "precedences": "precedence"}
 _STATE_TYPES = {"Int", "Float", "Double", "Bool", "Str", "Set<Str>", "Set<Role>"}
 _MESSAGE_TYPES = {"Id", "Int", "Float", "Double", "Decimal", "Int64", "Bool", "Str", "Hash"}
 _STATEMENTS = {
@@ -114,7 +115,7 @@ def _declarations(blocks: dict[str, dict]) -> dict[tuple[str, str], str]:
             raise ValueError(f"{verify}: unsupported verify declaration")
         for field, kind in _KINDS.items():
             declarations = block.get(field, [])
-            if field == "effects" and declarations is None:
+            if field in ("effects", "responses", "precedences") and declarations is None:
                 continue
             for name in _index(declarations, kind):
                 if (verify, name) in expected:
@@ -136,8 +137,8 @@ def _check_inventory(ir: dict, cert: dict, policy: dict) -> None:
     expected = _declarations(blocks)
     if policy["unboundedSafety"] and "invariant" not in expected.values():
         raise ValueError("unbounded safety requires at least one invariant")
-    if policy["verifiedLiveness"] and "temporal" not in expected.values():
-        raise ValueError("verified liveness requires at least one temporal property")
+    if policy["verifiedLiveness"] and not {"temporal", "response"}.intersection(expected.values()):
+        raise ValueError("verified liveness requires a temporal eventually goal or a recurring response; precedence checks ordering only")
 
     from .effects import EffectContracts
 

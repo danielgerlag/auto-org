@@ -1275,7 +1275,8 @@ public static class ControlPlaneHostBuilder
                 throw new InvalidOperationException($"Verification '{v.Name}' failed: {rep.ViolatedProperty ?? "invariant violated"}");
             totalStates += rep.ExploredStates;
             totalTransitions += rep.TransitionsExplored;
-            verifiedProps.AddRange(v.Invariants.Select(i => i.Name));
+            verifiedProps.AddRange(ProofCertifier.BoundedResults(v, rep)
+                .Where(p => p.Result == ProofPropertyResults.Proved).Select(p => p.Name));
         }
 
         var attest = new ProofAttestation("dev_bfs", true, Math.Max(1, totalStates), Math.Max(1, totalTransitions), verifiedProps, "aorg-server/2.1-api");

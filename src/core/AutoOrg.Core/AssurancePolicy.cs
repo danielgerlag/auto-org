@@ -13,7 +13,8 @@ public static class AssurancePolicy
             errors.Add("invalid assurance declaration; specify at least one requirement and a percentage in 0..100");
 
         if (cert.Coverage is not { VacuousProperties: not null } coverage ||
-            cert.Properties is null || cert.Engines is null || cert.Bounds is null)
+            cert.Properties is null || cert.Engines is null || cert.Bounds is null ||
+            cert.Properties.Any(p => p is null) || cert.Bounds.Any(b => b is null))
             return ["missing assurance evidence; rebuild the certificate"];
 
         var blocks = spec.Verifications;
@@ -49,8 +50,8 @@ public static class AssurancePolicy
             errors.Add("ambiguous verify names; give each verify block a unique name");
         if (policy.UnboundedSafety && !blocks.Any(v => v.Invariants.Count > 0))
             errors.Add("unbounded safety requires at least one invariant");
-        if (policy.VerifiedLiveness && !blocks.Any(v => v.Temporals.Count > 0))
-            errors.Add("verified liveness requires at least one temporal property; add an eventually goal that starts false");
+        if (policy.VerifiedLiveness && !blocks.Any(v => v.Temporals.Count > 0 || v.Responses is { Count: > 0 }))
+            errors.Add("verified liveness requires an eventually goal or a recurring response; precedence checks ordering only");
         if (policy.NoVacuity && coverage.VacuousProperties.Count > 0)
             errors.Add($"no_vacuity: exercise {string.Join(", ", coverage.VacuousProperties)}; check world inputs and bounds");
 
@@ -65,11 +66,8 @@ public static class AssurancePolicy
             foreach (var invariant in v.Invariants.Where(i => i.TargetCollection == "__global__"))
                 if (policy.UnboundedSafety || induction.Contains((v.Name, invariant.Name)))
                     errors.Add($"{v.Name}.{invariant.Name}: global invariants are bounded only; induction requires an actor target");
-            var declarations = v.Invariants.Select(i => ("invariant", i.Name))
-                .Concat(v.Temporals.Select(t => ("temporal", t.Name)))
-                .Concat(v.EffectList.Select(e => ("effect", e.Name)));
             var names = new HashSet<string>(StringComparer.Ordinal);
-            foreach (var (kind, name) in declarations)
+            foreach (var (kind, name) in v.BoundedClaims())
             {
                 expected++;
                 var subject = $"{v.Name}.{name}";

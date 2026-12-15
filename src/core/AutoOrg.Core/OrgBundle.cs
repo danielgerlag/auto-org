@@ -41,7 +41,7 @@ public sealed record ProofAttestation(
             certificate.Coverage.ExploredStates,
             certificate.Coverage.TransitionsExplored,
             certificate.Properties
-                .Where(p => !p.IsUnbounded && p.Kind is "invariant" or "temporal" or "effect" && p.Result == ProofPropertyResults.Proved)
+                .Where(p => p.IsBoundedClaim && p.Result == ProofPropertyResults.Proved)
                 .Select(p => p.Name).Distinct(StringComparer.Ordinal).ToList(),
             $"{certificate.Verifier.Tool}/{certificate.Verifier.Version}+{certificate.Engine}")
         {
@@ -192,6 +192,13 @@ public sealed record OrgBundle(
                 lawCanonical.Append("EFFECT:").Append(e.Name).Append(':').Append(e.ActorName).Append(':')
                     .Append(e.ToolName).Append('.').Append(e.OpName).Append('(').Append(string.Join(",", e.Arguments)).Append("):")
                     .Append(e.Predicate is null ? $"once:{e.KeyArgument}" : $"always:{LawCanonical.Expr(e.Predicate)}").Append(newline);
+            foreach (var r in v.Responses ?? [])
+                lawCanonical.Append("RESPONSE:").Append(r.Name).Append(':').Append(r.QuantifierVar).Append(':').Append(r.TargetCollection)
+                    .Append(':').Append(LawCanonical.Expr(r.Trigger)).Append(':').Append(LawCanonical.Expr(r.Response))
+                    .Append(':').Append(r.WithinSteps?.ToString(CultureInfo.InvariantCulture)).Append(newline);
+            foreach (var p in v.Precedences ?? [])
+                lawCanonical.Append("PRECEDENCE:").Append(p.Name).Append(':').Append(p.Message).Append(':').Append(p.Prerequisite)
+                    .Append(':').Append(string.Join(",", p.Matching)).Append(newline);
         }
         foreach (var l in spec.LearnLoops.OrderBy(x => x.Name, StringComparer.Ordinal))
             lawCanonical.Append("LEARN:").Append(l.Name).Append(':')
@@ -454,12 +461,24 @@ public sealed record OrgBundle(
         }
         foreach (var v in Spec.Verifications)
             foreach (var effect in v.EffectList)
-                if (!(cert.Bounds ?? []).Any(b => b.Verify == v.Name && b.EffectTriggers?.GetValueOrDefault(effect.Name) > 0) ||
-                    !(cert.Properties ?? []).Any(p => p.Verify == v.Name && p.Name == effect.Name && p.Kind == "effect"
+                if (!(cert.Bounds ?? []).Any(b => b?.Verify == v.Name && b.EffectTriggers?.GetValueOrDefault(effect.Name) > 0) ||
+                    !(cert.Properties ?? []).Any(p => p?.Verify == v.Name && p.Name == effect.Name && p.Kind == "effect"
                     && p.Scope == ProofScopes.Bounded && p.Engine == "bfs" && p.Result == ProofPropertyResults.Proved))
                     errors.Add($"missing bounded effect proof for {v.Name}.{effect.Name}");
         errors.AddRange(cert.StrictFormalBlockers());
         errors.AddRange(AssurancePolicy.Blockers(Spec, cert));
+        if (Spec.Verifications.Any(v => v.HasMonitors || v.EffectList.Count > 0) ||
+            (cert.Properties ?? []).Any(p => p?.Kind is "response" or "precedence" or "effect"))
+        {
+            // A signer could omit a result and lower the coverage totals and bounds to agree. Start from the IR.
+            var claims = Spec.Verifications.SelectMany(v => v.BoundedClaims().Select(c => (v.Name, c.Kind, c.Name)));
+            var results = (cert.Properties ?? [])
+                .Where(p => p is { IsBoundedClaim: true })
+                .Select(p => (p.Verify, p.Kind, p.Name));
+            if (cert.Coverage?.VerifyBlocks != Spec.Verifications.Count ||
+                !claims.CountBy(c => c).ToHashSet().SetEquals(results.CountBy(c => c)))
+                errors.Add("bounded property results do not match the verify claims in the IR");
+        }
         return errors;
     }
 
@@ -632,7 +651,8 @@ public sealed record OrgBundle(
                 Bounds = v.Bounds.ToDictionary(kv => kv.Key, kv => (IReadOnlyList<object>)kv.Value.Select(x => Unwrap(x)!).ToList(), StringComparer.Ordinal),
                 Invariants = v.Invariants.Select(inv => inv with { Predicate = NormExpr(inv.Predicate) }).ToList(),
                 Temporals = v.Temporals.Select(t => t with { Predicate = NormExpr(t.Predicate) }).ToList(),
-                Effects = v.Effects?.Select(e => e with { Predicate = e.Predicate is null ? null : NormExpr(e.Predicate) }).ToList()
+                Effects = v.Effects?.Select(e => e with { Predicate = e.Predicate is null ? null : NormExpr(e.Predicate) }).ToList(),
+                Responses = v.Responses?.Select(r => r with { Trigger = NormExpr(r.Trigger), Response = NormExpr(r.Response) }).ToList()
             }).ToList(),
             ExternFns = s.ExternFns?.Select(f => f with { Ensures = f.Ensures is null ? null : NormExpr(f.Ensures) }).ToList(),
             DomainDecls = s.DomainDecls?.Select(d => d with

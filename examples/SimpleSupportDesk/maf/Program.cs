@@ -14,14 +14,11 @@ var deskDir = File.Exists(Path.Combine(Directory.GetCurrentDirectory(), "desk.ao
 
 var aorgSource = await File.ReadAllTextAsync(Path.Combine(deskDir, "desk.aorg"));
 var spec = AorgParser.Parse(aorgSource);
-var proof = OrgModelChecker.Verify(spec, spec.Verifications[0]);
-if (!proof.Passed) throw new Exception($"Spec failed proof: {proof.ViolatedProperty}");
+var proof = ProofCertifier.Certify(spec);
+if (proof.Certificate is not { } certificate) throw new Exception(string.Join("; ", proof.Failures));
+var bundle = ProofCertifier.Seal(spec, aorgSource, certificate);
 
-var bundle = OrgBundle.Build(spec, aorgSource, new ProofAttestation(
-    Tier: "dev_bfs", Passed: true, proof.ExploredStates, proof.TransitionsExplored,
-    [spec.Verifications[0].Invariants[0].Name], "AutoOrg.Verify/0.2.0"));
-
-Console.WriteLine($"Verified `{spec.Name}` ({proof.ExploredStates} states, {proof.ElapsedMs}ms) | contract={bundle.ContractSha256[..10]} | law={bundle.LawSha256[..10]}");
+Console.WriteLine($"Verified `{spec.Name}` ({certificate.Coverage.ExploredStates} states, {certificate.Coverage.PropertiesProved} properties) | contract={bundle.ContractSha256[..10]} | law={bundle.LawSha256[..10]}");
 
 for (int i = 0; i < args.Length - 1; i++)
 {

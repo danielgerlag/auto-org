@@ -108,6 +108,8 @@ public static partial class OrgModelChecker
         public required string Principal { get; init; }
         public required string Action { get; init; }
         public required TraceEvent Event { get; init; }
+        public IReadOnlyList<OutboxEffect>? Outbox { get; init; }
+        public MonitorFailure? MonitorFailure { get; set; }
         /// <summary>Fairness class of the transition, or -1 when none applies.</summary>
         public int FairClass { get; init; } = -1;
         /// <summary>Correlation key the transition belongs to (partial-order reduction), or null when it isn't per-key.</summary>
@@ -174,6 +176,9 @@ public static partial class OrgModelChecker
         ExpandTimers(ctx, curr, successors);
         ExpandReminders(ctx, curr, successors);
         ExpandResumes(ctx, curr, successors);
+        if (ctx.Verify.HasMonitors)
+            foreach (var s in successors)
+                if (s.Failure is null) s.MonitorFailure = AdvanceMonitors(ctx, s.Next, s);
         return successors;
     }
 
@@ -464,7 +469,7 @@ public static partial class OrgModelChecker
                 ApplyOutbox(ctx, next, run.Actor, run.Key, c.Outbox, ref cost);
                 next.Tunables = PruneDeadTunables(ctx, next);
                 next.CorrelationCostUsd = Math.Round(next.CorrelationCostUsd + cost, 6);
-                Emit(ctx, run, next, desc, effects, TurnOutcome.Committed, guards, successors);
+                Emit(ctx, run, next, desc, effects, TurnOutcome.Committed, guards, successors, c.Outbox);
                 break;
             }
         }
@@ -511,7 +516,7 @@ public static partial class OrgModelChecker
         }
     }
 
-    private static void Emit(CheckerContext ctx, TurnRun run, WorldState next, string desc, List<EffectResult> effects, TurnOutcome outcome, List<GuardEvaluation>? guards, List<Successor> successors)
+    private static void Emit(CheckerContext ctx, TurnRun run, WorldState next, string desc, List<EffectResult> effects, TurnOutcome outcome, List<GuardEvaluation>? guards, List<Successor> successors, IReadOnlyList<OutboxEffect>? outbox = null)
     {
         ctx.Cov?.HandlerOutcome(run.Handler, outcome);
         string? failure = next.PendingCount > ctx.MaxMailbox
@@ -523,6 +528,7 @@ public static partial class OrgModelChecker
             Principal = $"{run.Actor.Name}[{run.Key}]",
             Action = $"{run.ActionPrefix}{desc}",
             Event = MakeTurnEvent(run, effects, outcome),
+            Outbox = outbox,
             FairClass = ctx.Fairness.Handler[run.Handler],
             Component = run.Key,
             Failure = failure,
