@@ -1,0 +1,172 @@
+using AutoOrg.Core;
+using AutoOrg.Verify;
+using AutoOrg.Verify.Induction;
+
+namespace AutoOrg.Cli;
+
+internal static class AssuranceReport
+{
+    public static void Model(TextWriter output, VerifyDecl verify, VerificationReport report, bool showDomains = false)
+    {
+        Bounds(output, ProofCertifier.DescribeBounds(verify, report), live: true);
+        var properties = ProofCertifier.BoundedResults(verify, report).ToList();
+        foreach (var property in properties)
+            Property(output, property, exhaustive: report.ExploredAllStates && property.Result != ProofPropertyResults.Skipped);
+        if (!showDomains && report.DerivedDomains?.Count > 0)
+            output.WriteLine("  Use `aorg verify --show-domains` for the explored value domains.");
+        if (verify.ConservationClaims.Count > 0)
+            output.WriteLine($"  {verify.Name}: conservation is checked separately by induction, not BFS.");
+        else if (properties.Count == 0)
+            output.WriteLine($"  {verify.Name}: no properties checked; add a property to the verify block.");
+        if (report.FailureKind == "StateLimitExceeded")
+            output.WriteLine("  Exploration incomplete; raise MaxStates or reduce the model and rerun.");
+        if (report.FailureKind == "MailboxLimitExceeded")
+            output.WriteLine("  Check the mailbox overflow trace and MaxMailboxes; exploration stopped early.");
+    }
+
+    public static void Certificate(TextWriter output, OrgSpec spec, ProofCertificate cert)
+    {
+        var coverage = cert.Coverage;
+        var engines = cert.Engines ?? [];
+        var properties = cert.Properties ?? [];
+        output.WriteLine($"  Coverage: {coverage.PropertiesProved}/{coverage.PropertiesChecked} bounded properties proved, " +
+            $"{coverage.ExploredStates} states, {coverage.TransitionsExplored} transitions, {coverage.DecisionsSkipped} skipped decision(s).");
+        if (coverage.PropertiesChecked == 0 && !properties.Any(p => p.Kind == "conservation"))
+            output.WriteLine("  No bounded properties checked; add a verify block with an invariant or temporal property.");
+        foreach (var handler in coverage.UnreachableHandlers ?? [])
+            output.WriteLine($"  Unexercised: {handler}; check world inputs and bounds.");
+        foreach (var bounds in cert.Bounds ?? []) Bounds(output, bounds, live: false);
+        DeclaredAssumptions(output, spec);
+        foreach (var engine in engines)
+        {
+            if (engine.Name is "bfs" or "decision-interval") continue;
+            var state = !engine.Completed ? "UNAVAILABLE / not completed" : engine.Passed ? "completed" : "failed";
+            output.WriteLine($"  {engine.Name}: {state}. {engine.Detail}");
+            if (engine.Name == "induction")
+            {
+                if (!engine.Completed) Unavailable(output, spec);
+                else InductionAssumptions(output);
+                foreach (var reason in engine.BoundedOnly ?? []) output.WriteLine($"  [BOUNDED] {reason}");
+            }
+        }
+        if (!engines.Any(e => e.Name == "induction") && !properties.Any(p => p.IsUnbounded))
+            output.WriteLine("  No unbounded results recorded. Run `aorg prove` for induction.");
+        foreach (var property in properties)
+            Property(output, property, cert.Exhaustive && engines.Any(e =>
+                e.Name == property.Engine && e.Completed && e.Passed && e.Exhaustive));
+        if (cert.Tier == ProofTiers.StrictFormal)
+        {
+            var eligible = properties.Where(p => p.IsValidatedUnboundedProof).ToList();
+            var rescued = eligible.Where(p => p.Kind == "inductive_invariant" && coverage.VacuousProperties?.Contains($"{p.Verify}.{p.Name}") == true);
+            output.WriteLine("  strict_formal: exhaustive finite verification; not a claim that all properties hold unboundedly." +
+                (properties.Any(p => p.IsUnbounded) ? $" Fuzz-validated unbounded results: {eligible.Count}." : ""));
+            foreach (var p in rescued)
+                output.WriteLine($"  {p.Verify}.{p.Name}: fuzz-validated induction discharges bounded vacuity for strict_formal.");
+        }
+    }
+
+    private static void Bounds(TextWriter output, ProofBoundsRecord b, bool live)
+    {
+        var declared = b.Bounds.Where(kv => b.EffectiveLimits?.ContainsKey(kv.Key) != true && kv.Key != ValueDomains.AutoDomainsBound)
+            .Select(kv => $"{kv.Key}={{{string.Join(",", kv.Value)}}}");
+        output.WriteLine($"  [BOUNDS] {b.Verify}: AutoDomains={b.AutoDomains} {string.Join(" ", declared)}");
+        if (b.EffectiveLimits is { } limits)
+            output.WriteLine($"  [LIMITS] {string.Join(" ", limits.Select(kv => $"{kv.Key}={kv.Value}"))}");
+        output.WriteLine($"  [ASSUME] world inputs: {(b.ExternalEmits.Count == 0 ? "none" : string.Join(", ", b.ExternalEmits))}" +
+            (b.Temporals.Count > 0 ? "; weak fairness for liveness" : ""));
+        if (live) return;
+        if (b.ActorKeyCounts is { Count: > 0 } keys)
+            output.WriteLine($"  Actor keys: {string.Join(", ", keys.Select(kv => $"{kv.Key}={kv.Value}"))}");
+        if (b.DerivedDomains is { } domains)
+            foreach (var (name, values) in domains)
+                output.WriteLine($"  [DOMAIN] {name} = {values}");
+        foreach (var limit in b.LimitsHit ?? [])
+            output.WriteLine($"  Limit reached: {limit}; increase the bound to explore beyond it.");
+        foreach (var reduction in b.Reductions ?? []) output.WriteLine($"  [REDUCE] {reduction}");
+    }
+
+    private static void Property(TextWriter output, ProofPropertyResult p, bool exhaustive)
+    {
+        var name = string.IsNullOrEmpty(p.Verify) ? p.Name : $"{p.Verify}.{p.Name}";
+        var scope = p.IsUnbounded ? "unbounded" : exhaustive ? "exhaustive finite" : "bounded";
+        var outcome = p.Result.ToUpperInvariant();
+        if (p.IsUnbounded && p.Result == ProofPropertyResults.Proved)
+            outcome += Fragment(p.FuzzValidated);
+        else if (p.Result == ProofPropertyResults.Vacuous && p.Detail is null)
+            outcome += " (not exercised; check the trigger, inputs and bounds)";
+        else if (p.Result == ProofPropertyResults.Skipped && !p.IsUnbounded)
+            outcome = "INCONCLUSIVE (run stopped before a verdict)";
+        else if (p.Result == ProofPropertyResults.Violated)
+            outcome += " (inspect the counterexample)";
+        InductionStatus? status = Enum.TryParse<InductionStatus>(p.InductionStatus, out var parsed) ? parsed : null;
+        if (status.HasValue && p.Result == ProofPropertyResults.Skipped)
+            outcome += $" ({Label(status.Value)})";
+        var method = p.Kind == "decision" ? p.Engine : $"{p.Kind}, {p.Engine}, {scope}";
+        output.WriteLine($"  [PROPERTY] {name} ({method}): {outcome}" +
+            (p.Detail is null ? "" : $" — {p.Detail}"));
+        if (p.Result == ProofPropertyResults.Skipped && p.IsUnbounded)
+            output.WriteLine($"    {NextAction(status, p.Kind)}");
+    }
+
+    public static string Fragment(bool? validated) => validated switch
+    {
+        true => " (fuzz-validated fragment)",
+        false => " (outside the fuzz-validated fragment; does not count toward strict_formal)",
+        null => " (fragment coverage not recorded; does not count toward strict_formal)"
+    };
+
+    public static string Label(InductionStatus status) => status switch
+    {
+        InductionStatus.NotInductive => "NOT INDUCTIVE",
+        InductionStatus.ProvedWithLemmas => "PROVED (with lemmas)",
+        _ => status.ToString().ToUpperInvariant()
+    };
+
+    public static string NextAction(InductionStatus? status, string kind) => status switch
+    {
+        InductionStatus.Unsupported when kind == "conservation" => "Use the supported conservation fragment; BFS cannot discharge this claim.",
+        InductionStatus.NotInductive when kind == "conservation" => "Check fresh-key defaults, consumed amounts and committed outbox entries. This is not a reachable trace.",
+        InductionStatus.Unsupported => "Use supported constructs for induction or rely only on the bounded check.",
+        InductionStatus.Unknown => "Check solver diagnostics and retry `aorg prove` with a larger --timeout-ms.",
+        InductionStatus.NotInductive => "Strengthen the invariant or increase --depth to search for a reachable violation.",
+        InductionStatus.Undischarged => "Check the producing domains' guarantees and the assumptions they must establish.",
+        InductionStatus.Violated => "Inspect the counterexample and correct the invariant or handler.",
+        _ => "Run `aorg prove` for obligation diagnostics."
+    };
+
+    public static void Unavailable(TextWriter output, OrgSpec spec)
+    {
+        foreach (var v in spec.Verifications)
+        {
+            foreach (var p in v.Invariants)
+                output.WriteLine($"  {v.Name}.{p.Name}: no unbounded result (solver unavailable).");
+            foreach (var claim in v.ConservationClaims)
+                output.WriteLine($"  {v.Name}.{claim.Name}: no unbounded result (solver unavailable).");
+        }
+        foreach (var d in spec.Domains)
+            foreach (var c in d.ContractList)
+                output.WriteLine($"  {d.Name}.{c.Name}: no unbounded result (solver unavailable).");
+        output.WriteLine("  Configure AORG_SMT_SOLVER with Z3 or cvc5, then rerun `aorg prove`.");
+    }
+
+    public static void InductionAssumptions(TextWriter output)
+    {
+        output.WriteLine("  [ASSUME] Per-actor induction over all keys, typed payloads and interleavings; judge answers are present, extern results respect ensures.");
+    }
+
+    public static void DeclaredAssumptions(TextWriter output, OrgSpec spec)
+    {
+        if (spec.Verifications.Any(v => v.ConservationClaims.Count > 0))
+            output.WriteLine("  [ASSUME] Conservation: fresh keys, empty initial transit, enforced ingress, no logical transport loss, fabrication or duplicate delivery.");
+        foreach (var fn in spec.ExternFunctions)
+            if (fn.Ensures is { } ensures)
+                output.WriteLine($"  [ASSUME] {fn.Name} ensures {AorgSyntax.Print(ensures)}");
+        foreach (var domain in spec.Domains)
+        {
+            foreach (var assumption in domain.Assumes.Where(a => !domain.ContractList.Any(c => c.Kind == DomainContract.AssumeKind && c.Name == a)))
+                output.WriteLine($"  [ASSUME] {domain.Name} declares {assumption}");
+            foreach (var c in domain.ContractList.Where(c => c.Kind == DomainContract.AssumeKind))
+                output.WriteLine($"  [ASSUME] {domain.Name}.{c.Name} declares {c.QuantifierVar}: {c.MsgType} where {AorgSyntax.Print(c.Predicate)}");
+        }
+    }
+}

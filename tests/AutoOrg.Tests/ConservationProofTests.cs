@@ -47,6 +47,22 @@ public sealed class ConservationProofTests
     }
 
     [Fact]
+    public void ConservationDoesNotShiftBoundedDeclarationIndices()
+    {
+        var spec = AorgParser.Parse(Source.Replace("conservation Balanced:", """
+            temporal Goal: eventually agent_steps == 0
+            temporal Goal: eventually agent_steps > 0
+            conservation Balanced:
+            """));
+        var result = ProofCertifier.Certify(spec, "induction");
+        var (verify, report) = result.FailedModel!.Value;
+        Assert.Equal(1, report.ViolatedPropertyIndex);
+        Assert.Collection(ProofCertifier.BoundedResults(verify, report),
+            first => Assert.Equal(ProofPropertyResults.Vacuous, first.Result),
+            second => Assert.Equal(ProofPropertyResults.Violated, second.Result));
+    }
+
+    [Fact]
     public void MalformedConservationEntriesAreIntegrityErrorsBeforeHashing()
     {
         var manifest = OrgBundle.Build(AorgParser.Parse(Source), Source).ToManifestJson();
@@ -112,6 +128,7 @@ public sealed class ConservationProofTests
         using var json = JsonDocument.Parse(output.ToString());
         Assert.True(json.RootElement.GetProperty("SolverQueries").GetInt32() >= 2);
         Assert.Equal("Proved", json.RootElement.GetProperty("Obligations")[0].GetProperty("Status").GetString());
+        Assert.False(json.RootElement.GetProperty("Obligations")[0].GetProperty("FuzzValidated").GetBoolean());
 
         var spec = AorgParser.Parse(Source);
         var result = ProofCertifier.Certify(spec, "induction");
@@ -121,6 +138,8 @@ public sealed class ConservationProofTests
         Assert.Equal("Ledger.Balanced", $"{proof.Verify}.{proof.Name}");
         Assert.True(proof.IsUnbounded);
         Assert.False(proof.FuzzValidated);
+        Assert.Equal("Proved", proof.InductionStatus);
+        Assert.Contains("in_transit(Credit.amount)", proof.Detail);
         Assert.False(Assert.Single(cert.Engines, e => e.Name == "induction").FuzzValidatedFragment);
         Assert.Contains(cert.StrictFormalBlockers(), b => b.Contains("conservation"));
         var bundle = ProofCertifier.Seal(spec, Source, cert);
@@ -159,7 +178,9 @@ public sealed class ConservationProofTests
             if (from == Fits || to.Contains("require false")) Assert.Contains("rollback", ob.Detail);
         }
         var lost = AorgParser.Parse(Source.Replace(Retry, ""));
-        Assert.Contains(ProofCertifier.Certify(lost, "induction").Failures, f => f.Contains("CONSERVATION FAIL"));
+        var failed = ProofCertifier.Certify(lost, "induction");
+        Assert.Contains(failed.Failures, f => f.Contains("CONSERVATION FAIL"));
+        Assert.Equal(InductionStatus.NotInductive, Assert.Single(failed.FailedInduction!.Obligations).Status);
     }
 
     [SmtSolverFact]
