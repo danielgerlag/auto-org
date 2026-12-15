@@ -181,6 +181,14 @@ def test_rendezvous_forwarded_inbox_root_completes_only_after_the_owners_cascade
 
 # ==================== HTTP contract ====================
 
+def test_agent_thread_keys_treat_zero_and_false_as_keys_like_the_lane():
+    from autoorg.agent_runner import LangGraphAgentRunner
+    agent = {"name": "Helper", "threadByField": "t"}
+    keys = [LangGraphAgentRunner._thread_key(None, agent, {"t": v}, "corr") for v in (0, False, 0.0, None, "", "  ", "x")]
+    assert keys == ["0", "False", "0.0", "corr", "corr", "corr", "x"]
+    assert LangGraphAgentRunner._thread_key(None, {"name": "Free"}, {"t": 1}, "corr") is None
+
+
 def _http(method, url, body=None, headers=None):
     data = json.dumps(body).encode("utf-8") if body is not None else (b"" if method == "POST" else None)
     req = Request(url, data=data, method=method, headers={"Content-Type": "application/json", "X-Sender": "Client", **(headers or {})})

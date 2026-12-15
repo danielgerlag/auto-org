@@ -126,12 +126,23 @@ def ingress_lane(ir: dict[str, Any], target: str, payload: dict[str, Any], envel
         return encode_length_prefixed(ACTOR_KIND, target, SINGLETON if key is None else key)
     agent = next((a for a in ir.get("agents") or [] if a.get("name") == target), None)
     if agent is not None:
-        thread_by = agent.get("threadByField")
-        if not thread_by or _is_blank(thread_by):
+        thread = agent_thread_key(agent.get("threadByField"), payload, correlation_id)
+        if thread is None:
             return encode_length_prefixed(FREE_KIND, envelope_id)
-        thread = canonical_key(payload.get(thread_by))
-        return encode_length_prefixed(THREAD_KIND, target, correlation_id if thread is None or _is_blank(thread) else thread)
+        return encode_length_prefixed(THREAD_KIND, target, thread)
     raise ValueError(f"Unknown actor or agent '{target}'.")
+
+
+def agent_thread_key(thread_by: str | None, payload: dict[str, Any], correlation_id: str,
+                     stringify: Callable[[Any], str | None] | None = None) -> str | None:
+    """A `thread_by` agent's thread key (.NET `ThreadKeyFor`): the payload value's text, or the correlation id when the
+    value is missing, null, or blank. `0`, `False` and `0.0` are real keys. None when the agent is not threaded.
+    The lane uses `canonical_key`; the engine's thread locks pass the text the engine keys its threads by."""
+    if not thread_by or _is_blank(thread_by):
+        return None
+    value = payload.get(thread_by)
+    text = None if value is None else (stringify or canonical_key)(value)
+    return correlation_id if text is None or _is_blank(text) else text
 
 
 _INT64_MIN, _INT64_MAX = -(2 ** 63), 2 ** 63 - 1

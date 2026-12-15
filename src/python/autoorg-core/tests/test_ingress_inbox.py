@@ -17,7 +17,7 @@ from autoorg_core.inbox_stores import (
 from autoorg_core.ingress_inbox import (
     IngressHandoff, IngressInbox, IngressInboxOptions, IngressRejectedError, IngressSubmission, InboxLimits, InboxOutcome,
     InboxOutput, InboxStatus, InboxTransition, decode_length_prefixed, derive_receipt_id, format_double_r, hash_receipt,
-    ingress_lane, lane_target, parse_entry, serialize_entry, sha256_hex, write_json,
+    agent_thread_key, ingress_lane, lane_target, parse_entry, serialize_entry, sha256_hex, write_json,
 )
 from autoorg_core.kernel import OrgAclDeniedError, OrgEnvelope
 
@@ -56,6 +56,15 @@ def test_lane_function_matches_the_shared_golden_vectors():
     assert lane_target("4:free;5:env-1") is None
     with pytest.raises(ValueError):
         decode_length_prefixed("9:short")
+
+
+def test_agent_thread_key_falls_back_to_the_correlation_id_only_for_missing_or_blank_values():
+    for value, expected in [(None, "corr"), ("", "corr"), (" \t", "corr"), ("\u00a0", "corr"),
+                            (0, "0"), (False, "false"), (0.0, "0"), ("t-1", "t-1")]:
+        assert agent_thread_key("t", {"t": value}, "corr") == expected
+    assert agent_thread_key("t", {}, "corr") == "corr"
+    assert agent_thread_key(None, {"t": 1}, "corr") is None and agent_thread_key(" ", {"t": 1}, "corr") is None
+    assert [agent_thread_key("t", {"t": v}, "corr", str) for v in (0, False, 0.0, " ")] == ["0", "False", "0.0", "corr"]
 
 
 @pytest.mark.parametrize("value,expected", [
