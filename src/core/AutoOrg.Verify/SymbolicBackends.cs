@@ -70,8 +70,9 @@ public static class SymbolicBackends
     /// <summary>VARIABLEs of the emitted module that carry no Snowcat type (Apalache rejects a module with any).</summary>
     public static IReadOnlyList<string> UntypedVariables(string tlaModule) => tlaModule.Split('\n')
         .Select(l => l.TrimEnd('\r'))
-        .Where(l => l.StartsWith("VARIABLES ", StringComparison.Ordinal))
-        .SelectMany(l => l["VARIABLES ".Length..].Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        .SelectMany(l => l.StartsWith("VARIABLES ", StringComparison.Ordinal)
+            ? l["VARIABLES ".Length..].Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            : l.StartsWith("VARIABLE ", StringComparison.Ordinal) ? [l["VARIABLE ".Length..].Trim()] : [])
         .Where(v => SnowcatType(v) is null)
         .ToList();
 

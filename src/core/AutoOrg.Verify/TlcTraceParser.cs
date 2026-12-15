@@ -9,7 +9,7 @@ namespace AutoOrg.Verify;
 public sealed record TlcCounterexample(
     string? ViolatedProperty,
     string? AorgProperty,
-    string FailureKind, // "SafetyInvariant" | "TemporalLiveness" | "Deadlock" | "Unknown"
+    string FailureKind, // "SafetyInvariant" | "MailboxLimitExceeded" | "TemporalLiveness" | "Deadlock" | "ActionProperty" | "Unknown"
     TraceState? InitialState,
     IReadOnlyList<VerificationStep> Steps,
     int? LoopStartIndex);
@@ -129,7 +129,7 @@ public static partial class TlcTraceParser
         if (inv.Success)
         {
             violated = inv.Groups[1].Value;
-            kind = "SafetyInvariant";
+            kind = violated == "Inv_MailboxLimitExceeded" ? "MailboxLimitExceeded" : "SafetyInvariant";
         }
         else
         {
@@ -193,9 +193,14 @@ public static partial class TlcTraceParser
         if (kind == "TemporalLiveness")
             return verify.Temporals.Count == 1 ? verify.Temporals[0].Name : null;
         if (violated is null) return null;
-        var match = verify.Invariants.Concat(verify.Temporals).FirstOrDefault(p =>
-            violated == $"Inv_{p.Name}" || violated == $"Prop_{p.Name}" || violated == p.Name
-            || violated.EndsWith("_" + p.Name, StringComparison.Ordinal));
+        // The emitter's built-in mailbox bound check; a user invariant with that name is emitted as Inv_u_...
+        if (violated == "Inv_MailboxLimitExceeded") return null;
+        var props = verify.Invariants.Concat(verify.Temporals).ToList();
+        // Exact names first (TlaEmitter prefixes identifiers that collide with reserved names with `u_`), so a property
+        // whose name is a suffix of another's is never reported for it.
+        var match = props.FirstOrDefault(p => violated == $"Inv_{p.Name}" || violated == $"Prop_{p.Name}"
+                        || violated == $"Inv_u_{p.Name}" || violated == $"Prop_u_{p.Name}" || violated == p.Name)
+                    ?? props.FirstOrDefault(p => violated.EndsWith("_" + p.Name, StringComparison.Ordinal));
         return match?.Name ?? violated;
     }
 

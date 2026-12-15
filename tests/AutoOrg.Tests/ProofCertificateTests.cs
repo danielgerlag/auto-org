@@ -4,6 +4,7 @@ using System.Text.Json.Nodes;
 using AutoOrg.Cli;
 using AutoOrg.Core;
 using AutoOrg.Verify;
+using AutoOrg.Verify.Induction;
 using Xunit;
 
 namespace AutoOrg.Tests;
@@ -245,6 +246,20 @@ public sealed class ProofCertificateTests
           }
         }
         """;
+
+    [Theory]
+    [InlineData("  verify Caps {", "  verify Extra { bounds { Id: {\"B2\"} } world_emit Client : Set -> Box invariant Pos: always forall b in Box: b.n >= 0 }\n  verify Caps {")]
+    [InlineData("      n = s.v\n", "      n = s.v\n      emit Set(s.id, s.v) -> Box\n")]
+    [InlineData("on s: Set from Client {", "on s: Set from Box {")]
+    [InlineData("state { n: Int = 0 }", "state { n: Int = 0  seen: Set<Int> = {} }")]
+    [InlineData("      n = s.v\n", "      n = s.v\n      escalate Boss reason \"r\"\n")]
+    public void FuzzFragment_IsAnAllowListOfWhatTheFuzzerGenerates(string find, string replace)
+    {
+        Assert.Empty(InductionFuzzFragment.OutsideReasons(AorgParser.Parse(InductiveSpec)));
+        var src = InductiveSpec.Replace("\r\n", "\n").Replace("  msg Set(id: Id, v: Int)", "  msg Set(id: Id, v: Int)\n  role Boss { sla: 1h on_timeout -> default_reject }");
+        Assert.Contains(find, src);
+        Assert.NotEmpty(InductionFuzzFragment.OutsideReasons(AorgParser.Parse(src.Replace(find, replace))));
+    }
 
     [SmtSolverFact]
     public void InductionBackend_RecordsUnboundedResults_WithFuzzFragmentFlag()

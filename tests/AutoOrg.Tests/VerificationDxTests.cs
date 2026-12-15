@@ -170,6 +170,24 @@ public sealed class VerificationDxTests
     }
 
     [Fact]
+    public void TlcViolations_MapToTheExactProperty_BeforeSuffixMatches()
+    {
+        // `Over100` is declared first and is a `_`-suffix of `Manager_Over100`.
+        var spec = AorgParser.Parse(GuardDemo.Replace(
+            "invariant ManagerOver100:",
+            "invariant Over100: always forall p in PayActor: p.amount >= 0\n    invariant Manager_Over100:"));
+        var verify = spec.Verifications[0];
+        var output = TlcSafetyOutput.Replace("Inv_ManagerOver100", "Inv_Manager_Over100");
+        Assert.Equal("Manager_Over100", TlcTraceParser.Parse(output, spec, verify)!.AorgProperty);
+        var swapped = TlcSafetyOutput.Replace("Inv_ManagerOver100", "Inv_Over100");
+        Assert.Equal("Over100", TlcTraceParser.Parse(swapped, spec, verify)!.AorgProperty);
+
+        var mailbox = TlcTraceParser.Parse(TlcSafetyOutput.Replace("Inv_ManagerOver100", "Inv_MailboxLimitExceeded"), spec, verify)!;
+        Assert.Equal("MailboxLimitExceeded", mailbox.FailureKind);
+        Assert.Null(mailbox.AorgProperty);
+    }
+
+    [Fact]
     public void TlcLivenessLasso_AndNestedValues_AreParsed()
     {
         const string output = """

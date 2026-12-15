@@ -466,7 +466,7 @@ public static class AorgCliRunner
                         stderr.WriteLine($"{et.Fail("TLC VIOLATION:")} [{cx.FailureKind}] {et.Bold(prop ?? "")}");
                         var loc = TraceLocator.LocateProperty(v, cx.AorgProperty);
                         if (loc is not null) stderr.WriteLine(et.Dim($"  property declared at {CounterexampleRenderer.Where(loc)}"));
-                        CounterexampleRenderer.Render(stderr, et, cx.Steps, null);
+                        CounterexampleRenderer.Render(stderr, et, cx.Steps, null, cx.LoopStartIndex);
                         if (args.Contains("--verbose")) stderr.WriteLine(tlc.RawOutput);
                     }
                     else
