@@ -482,6 +482,8 @@ cd src/langgraph && .venv/bin/pytest -v
 AORG_FUZZ_SEEDS=1000 dotnet test tests/AutoOrg.Tests --filter FullyQualifiedName~EngineDifferentialFuzzTests.EnvironmentSeeds
 ```
 
+TLC explores the same derived value domains as the BFS checker, so agreement between them can't reveal a domain that skips a reachable violation. Many generated specs therefore carry a *domain probe*: a condition built from constructs whose domains are easy to get wrong (two values compared with an offset, `size`/`len`/`count`, `abs`, a judge output compared with a state field, a tight extern `ensures`, Bool/enum/Hash bounds). When BFS passes a spec, `RandomRuntimeWalker` runs random concrete executions on `OrgStepKernel` with values drawn independently of the derived domains (the spec's literals and their neighbours, small and large numbers, strings of many lengths) while staying inside the verified scope; none of them may break an invariant. TLC differences on probe features the TLA+ emitter doesn't model yet (`EngineDifferentialHarness.TlaPendingFeatures`) are reported as notes.
+
 ### Prover soundness fuzzing
 
 `tests/AutoOrg.Tests/InductionDifferentialFuzzTests.cs` checks `aorg prove` against the real runtime kernel:

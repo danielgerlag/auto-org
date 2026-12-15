@@ -5,7 +5,8 @@ using AutoOrg.Verify;
 namespace AutoOrg.Tests;
 
 /// <summary>
-/// Differential fuzzing of the BFS checker (with and without reductions), TLC, and the runtime replay on generated specs
+/// Differential fuzzing of the BFS checker (with and without reductions), TLC, the runtime replay, and random concrete
+/// executions (false-pass oracle) on generated specs
 /// (tests/AutoOrg.Tests/Fuzz), plus regression tests for the divergences it found.
 /// Run more seeds with <c>AORG_FUZZ_SEEDS=&lt;count&gt;</c> (optionally <c>AORG_FUZZ_START</c>, and
 /// <c>AORG_FUZZ_REPORT=&lt;absolute path&gt;</c> to write a per-seed report plus the specs that didn't agree or needed an explanation):
@@ -14,8 +15,10 @@ namespace AutoOrg.Tests;
 public sealed class EngineDifferentialFuzzTests
 {
     // 1-30 plus 66 cover every generator feature; the rest once exposed a divergence (see the regression tests). 651 and
-    // 2307 don't reproduce on the runtime because of its delivery order and an ACL deny that stops a cascade.
-    private static readonly int[] FixedSeeds = [.. Enumerable.Range(1, 30), 36, 66, 86, 368, 651, 1713, 2284, 2307, 2668];
+    // 2307 don't reproduce on the runtime because of its delivery order and an ACL deny that stops a cascade. 10, 26, 32,
+    // 34, 69 and 90 carry domain probes (extern ensures, offsets, judge thresholds, typed bounds, abs, lengths) that the
+    // random-execution oracle caught as BFS false passes before ValueDomains handled them.
+    private static readonly int[] FixedSeeds = [.. Enumerable.Range(1, 30), 32, 34, 36, 66, 69, 86, 90, 368, 651, 1713, 2284, 2307, 2668];
 
     private static string WorkDir()
     {
@@ -61,6 +64,23 @@ public sealed class EngineDifferentialFuzzTests
         var covered = FixedSeeds.Aggregate(FuzzFeature.None, (acc, s) => acc | SpecFuzzer.Generate(s).Features);
         foreach (var feature in Enum.GetValues<FuzzFeature>())
             Assert.True(covered.HasFlag(feature), $"fixed seeds never generate {feature}");
+    }
+
+    [Theory]
+    [InlineData(10)]
+    [InlineData(26)]
+    [InlineData(32)]
+    [InlineData(34)]
+    [InlineData(69)]
+    [InlineData(90)]
+    public void RandomExecutionOracle_ReachesEachDomainProbeViolation_AndBfsFindsItToo(int seed)
+    {
+        var source = EngineDifferentialHarness.OnlyProperty(SpecFuzzer.Generate(seed).Source, new EngineVerdict(false, "SafetyInvariant", "NoHit"));
+        var spec = AorgParser.Parse(source);
+        var walk = RandomRuntimeWalker.FindViolation(spec, spec.Verifications[0], seed);
+        Assert.True(walk is not null, source);
+        Assert.Equal("NoHit", walk.Property);
+        Assert.Equal("NoHit", OrgModelChecker.Verify(spec, spec.Verifications[0]).ViolatedProperty);
     }
 
     [Fact]

@@ -48,21 +48,32 @@ public sealed record FuzzCaseResult(
     EngineVerdict? BfsUnreduced = null,
     EngineVerdict? Tlc = null,
     string? Replay = null,
-    int BfsStates = 0)
+    int BfsStates = 0,
+    string? Walk = null)
 {
     public override string ToString() =>
-        $"seed {Seed,5} {Outcome,-9} bfs={Bfs?.ToString() ?? "-"} unreduced={BfsUnreduced?.ToString() ?? "-"} tlc={Tlc?.ToString() ?? "-"} replay={Replay ?? "-"} states={BfsStates} [{Features}] {Detail}";
+        $"seed {Seed,5} {Outcome,-9} bfs={Bfs?.ToString() ?? "-"} unreduced={BfsUnreduced?.ToString() ?? "-"} tlc={Tlc?.ToString() ?? "-"} replay={Replay ?? "-"} walk={Walk ?? "-"} states={BfsStates} [{Features}] {Detail}";
 }
 
 /// <summary>
 /// Runs one generated spec through the BFS checker (with and without reductions), TLC, and — for BFS safety
-/// counterexamples — the runtime replay, and reports whether they agree.
+/// counterexamples — the runtime replay, and reports whether they agree. When BFS passes, random concrete executions
+/// (<see cref="RandomRuntimeWalker"/>) must not break an invariant either: TLC shares the derived value domains, so
+/// only independently drawn values can expose a domain that skipped a reachable violation.
 /// </summary>
 public static class EngineDifferentialHarness
 {
     public const int MaxBfsStates = 20_000;
     private const int MaxUnreducedStates = 150_000;
     private const string NoReductions = "SymmetryReduction: {false} PartialOrderReduction: {false} ";
+
+    /// <summary>
+    /// Domain-probe features the TLA+ emitter doesn't model like the kernel yet (`size`/`len`/`count` of a `Str` is
+    /// rendered as `Cardinality`, extern results that break `ensures` drop the step, Bool/enum/Hash bounds filter the
+    /// type's values). A BFS-vs-TLC difference on a spec using them is reported as a note, not a disagreement; BFS
+    /// itself is still held to the runtime replay and the random-execution oracle. Remove entries as TLA+ catches up.
+    /// </summary>
+    public static readonly FuzzFeature TlaPendingFeatures = FuzzFeature.LengthCompare | FuzzFeature.ExternEnsures | FuzzFeature.TypedBounds;
 
     /// <summary>
     /// Replay verdicts other than Reproduced that the replayer's documented runtime-vs-checker differences explain
@@ -117,12 +128,27 @@ public static class EngineDifferentialHarness
                 bool depth = unreduced is not null;
                 if (!SameVerdict(reference, tlc, depth)
                     && ExplainOrderDifference(fuzz.Source, reference, tlc, src => Bfs(src, unreducedLeg: depth), src => Tlc(src, workDir), depth) is null)
-                    problems.Add($"BFS{(depth ? " (unreduced)" : "")} vs TLC: {reference} vs {tlc}");
+                {
+                    var diff = $"BFS{(depth ? " (unreduced)" : "")} vs TLC: {reference} vs {tlc}";
+                    if ((fuzz.Features & TlaPendingFeatures) != 0)
+                        notes.Add($"TLA+ support pending for {fuzz.Features & TlaPendingFeatures}: {diff}");
+                    else
+                        problems.Add(diff);
+                }
             }
             catch (TimeoutException)
             {
                 problems.Add("TLC timed out");
             }
+        }
+
+        string? walk = null;
+        if (bfs.Passed)
+        {
+            var violation = RandomRuntimeWalker.FindViolation(spec, verify, fuzz.Seed);
+            walk = violation is null ? "ok" : $"violates {violation.Property}";
+            if (violation is not null)
+                problems.Add($"BFS passed but a random runtime execution violates {violation}");
         }
 
         string? replay = null;
@@ -153,7 +179,7 @@ public static class EngineDifferentialHarness
         }
 
         return new(fuzz.Seed, problems.Count == 0 ? FuzzOutcome.Agree : FuzzOutcome.Disagree, fuzz.Features,
-            string.Join("\n", problems.Concat(notes)), bfs, unreduced, tlc, replay, bfsReport.ExploredStates);
+            string.Join("\n", problems.Concat(notes)), bfs, unreduced, tlc, replay, bfsReport.ExploredStates, walk);
     }
 
     public static bool SameVerdict(EngineVerdict a, EngineVerdict b, bool compareDepth) =>
