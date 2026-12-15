@@ -1127,6 +1127,32 @@ public sealed class FormalProofSoundnessTests
         Assert.Equal("Prop", rep.ViolatedProperty);
     }
 
+    [Theory]
+    // The midpoint of 0 and 1e-7 used to be rounded to 6 decimals, i.e. onto 0.
+    [InlineData("if m.x > 0.0 && m.x < 0.0000001 { bad = true }")]
+    // Constants were rounded to 9 decimals, so 1e-10 and 2e-10 both became 0.
+    [InlineData("if m.x > 0.0000000001 && m.x < 0.0000000002 { bad = true }")]
+    // A judge cut at 0.999999 left no sample above it (its midpoint with 1.0 rounded to 1.0).
+    [InlineData("let j = judge Risk(\"t\")\n if j.danger > 0.999999 { bad = true }")]
+    public void FloatRegionsNarrowerThanAMicroUnit_AreStillExplored(string body)
+    {
+        var src = DomainProbe("x: Float", "bad: Bool = false", body, "!p.bad", extra: """
+            judge Risk(txt: Str) {
+              model: decision_tier("fast-judge")
+              questions { danger: noul("Is it dangerous") }
+            }
+            """);
+        var rep = VerifyBfs(src);
+        Assert.False(rep.Passed);
+        Assert.Equal("Prop", rep.ViolatedProperty);
+        if (!TlcRunner.IsAvailable()) return;
+
+        // Milli-units can't represent these values; TLC must refuse the spec rather than round them away.
+        var spec = AorgParser.Parse(src);
+        var tlc = TlcRunner.VerifyOrgSpec(spec, spec.Verifications[0], workers: 1);
+        Assert.NotNull(tlc.BackendError);
+    }
+
     [Fact]
     public void JudgeThreshold_ReachedThroughStateField_IsPartitioned()
     {

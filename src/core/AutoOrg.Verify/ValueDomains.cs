@@ -218,7 +218,8 @@ public sealed class ValueDomains
         var samples = new SortedSet<double>();
         for (int i = 0; i + 1 < sorted.Count; i++)
         {
-            var mid = Math.Round((sorted[i] + sorted[i + 1]) / 2.0, 4);
+            // Full precision: a rounded midpoint can fall on a cut (e.g. between 0.999999 and 1.0).
+            var mid = sorted[i] + (sorted[i + 1] - sorted[i]) / 2.0;
             if (mid > sorted[i] && mid < sorted[i + 1]) samples.Add(mid);
         }
         // Exact threshold values are their own region for `>=` vs `>`; tunable thresholds are already swept at
@@ -258,8 +259,8 @@ public sealed class ValueDomains
             var anchors = new SortedSet<double>(nums) { 0.0 };
             foreach (var c in anchors)
             {
-                foreach (var d in diffs ?? []) nums.Add(Math.Round(c + d, 9));
-                foreach (var s in sums ?? []) nums.Add(Math.Round(s - c, 9));
+                foreach (var d in diffs ?? []) nums.Add(c + d);
+                foreach (var s in sums ?? []) nums.Add(s - c);
             }
             nums.UnionWith(anchors);
         }
@@ -310,14 +311,17 @@ public sealed class ValueDomains
             if (consts.Count == 0) { reps.Add(0.0); reps.Add(1.0); }
             else
             {
+                // Full precision throughout: rounding a representative can move it onto (or past) a constant, e.g. the
+                // midpoint of 0 and 0.0000001.
                 var p = consts.ToList();
-                reps.Add(Math.Round(p[0] - 0.01, 6));
+                if (Below(p[0]) is double lo) reps.Add(lo);
                 for (int i = 0; i < p.Count; i++)
                 {
                     reps.Add(p[i]);
-                    if (i + 1 < p.Count) reps.Add(Math.Round((p[i] + p[i + 1]) / 2.0, 6));
+                    var mid = p[i] + (p[i + 1 < p.Count ? i + 1 : i] - p[i]) / 2.0;
+                    if (i + 1 < p.Count && mid > p[i] && mid < p[i + 1]) reps.Add(mid);
                 }
-                reps.Add(Math.Round(p[^1] + 0.01, 6));
+                if (Above(p[^1]) is double hi) reps.Add(hi);
             }
             foreach (var u in user)
                 if (ExprEvaluator.IsNumeric(u)) reps.Add(ExprEvaluator.ToDouble(u));
@@ -356,6 +360,12 @@ public sealed class ValueDomains
         }
         return set.Cast<object>().ToList();
     }
+
+    /// <summary>A value below <paramref name="c"/> (c - 0.01, or the next double down when that is absorbed); null at -max.</summary>
+    private static double? Below(double c) => c - 0.01 < c ? c - 0.01 : Math.BitDecrement(c) is var d && double.IsFinite(d) ? d : null;
+
+    /// <summary>A value above <paramref name="c"/> (c + 0.01, or the next double up when that is absorbed); null at +max.</summary>
+    private static double? Above(double c) => c + 0.01 > c && double.IsFinite(c + 0.01) ? c + 0.01 : Math.BitIncrement(c) is var u && double.IsFinite(u) ? u : null;
 
     private const int MaxDerivedStringLength = 100_000;
     private const string SharedOtherA = "str_a";
@@ -425,7 +435,7 @@ public sealed class ValueDomains
     private static void AddTo(Dictionary<string, SortedSet<double>> map, string root, double v)
     {
         if (!map.TryGetValue(root, out var set)) map[root] = set = [];
-        set.Add(Math.Round(v, 9));
+        set.Add(v);
     }
 
     private void UnionAll(IEnumerable<string> classes)
@@ -472,7 +482,7 @@ public sealed class ValueDomains
             default:
                 if (!ExprEvaluator.IsNumeric(value)) break;
                 if (!nums.TryGetValue(root, out var ns)) nums[root] = ns = [];
-                ns.Add(Math.Round(ExprEvaluator.ToDouble(value) - offset, 9));
+                ns.Add(ExprEvaluator.ToDouble(value) - offset);
                 break;
         }
     }

@@ -555,7 +555,7 @@ public static partial class OrgModelChecker
                 _ when decl.ReturnType == "Int" && ExprEvaluator.IsNumeric(target) =>
                     NeighbourInts(ExprEvaluator.ToDouble(target)),
                 _ when decl.ReturnType == "Float" && ExprEvaluator.IsNumeric(target) =>
-                    new[] { -0.01, 0.0, 0.01 }.Select(d => (object)Math.Round(ExprEvaluator.ToDouble(target) + d, 6)),
+                    FloatNeighbours(ExprEvaluator.ToDouble(target)),
                 string s when decl.ReturnType is not ("Int" or "Float" or "Bool") => [s],
                 _ => []
             };
@@ -567,6 +567,10 @@ public static partial class OrgModelChecker
         static string CandidateKey(object v) => ExprEvaluator.IsNumeric(v)
             ? "n:" + ExprEvaluator.ToDouble(v).ToString("R", CultureInfo.InvariantCulture)
             : "s:" + v;
+
+        // Full precision: rounding would move a flip point below 1e-6 onto its neighbours.
+        static IEnumerable<object> FloatNeighbours(double t) =>
+            new[] { t - 0.01, t, t + 0.01 }.Where(double.IsFinite).Select(v => (object)v);
 
         static IEnumerable<object> NeighbourInts(double t)
         {

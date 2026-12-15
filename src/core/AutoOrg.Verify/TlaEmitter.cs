@@ -1788,8 +1788,14 @@ public static class TlaEmitter
 
     private static bool IsExactAt(double d, int scale)
     {
-        var scaled = d * scale;
-        return Math.Abs(scaled - Math.Round(scaled)) <= 1e-6 * Math.Max(1.0, Math.Abs(scaled));
+        // Decimal arithmetic: the double -> decimal conversion keeps 15 significant digits, which absorbs binary
+        // artifacts (0.1 * 1000), while any genuinely finer digit (1e-10, 2000000.0015) stays visible.
+        try
+        {
+            var scaled = (decimal)d * scale;
+            return scaled == decimal.Truncate(scaled);
+        }
+        catch (OverflowException) { return false; }
     }
 
     /// <summary>
@@ -1825,7 +1831,9 @@ public static class TlaEmitter
             if (!IsExactAt(v, scale))
             {
                 var asNumber = (double)r / scale;
-                if (constants.Contains(asNumber) || (seen.TryGetValue(r, out var other) && other != v))
+                // Rounding is only exact if no constant the spec compares with lies between the value and its image.
+                double lo = Math.Min(v, asNumber), hi = Math.Max(v, asNumber);
+                if (constants.Any(c => c >= lo && c <= hi) || (seen.TryGetValue(r, out var other) && other != v))
                     throw new TlaEmitException($"{what} value {FormatNumber(v)} is not a multiple of {FormatNumber(1.0 / scale)} and rounds onto {FormatNumber(asNumber)}, which the spec distinguishes from it; the TLA+ backend cannot represent it exactly. Use the BFS checker.");
             }
             else if (seen.TryGetValue(r, out var exactOther) && !IsExactAt(exactOther, scale))
