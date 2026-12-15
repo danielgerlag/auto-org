@@ -444,7 +444,8 @@ public sealed class IngressDispatcher
     private readonly CancellationTokenSource _stopClaiming = new();
     private readonly CancellationTokenSource _hardStop = new();
     private readonly ConcurrentDictionary<Task, byte> _running = new();
-    private readonly ConcurrentDictionary<string, int> _targetInflight = new(StringComparer.Ordinal);
+    // Reserved or running claims per target, guarded by _gate with _dispatching.
+    private readonly Dictionary<string, int> _targetInflight = new(StringComparer.Ordinal);
     private readonly object _gate = new();
     private readonly KeyValuePair<string, object?> _orgTag;
     private Task? _loop;
@@ -457,6 +458,7 @@ public sealed class IngressDispatcher
 
     public string Owner { get; } = $"{Environment.MachineName}:{Environment.ProcessId}:{Guid.NewGuid():N}";
     public bool Running => _loop is { IsCompleted: false } && !_stopClaiming.IsCancellationRequested;
+    /// <summary>Claims reserved or running (the background loop and the inline fast path share these slots).</summary>
     public int Dispatching => Volatile.Read(ref _dispatching);
     public int Cascading => Volatile.Read(ref _cascading);
     public InboxStats CachedStats { get; private set; } = InboxStats.Empty;
@@ -539,12 +541,50 @@ public sealed class IngressDispatcher
         while (!stop.IsCancellationRequested && FreeSlots > 0 && !Paused)
         {
             if (ClaimFence is { } fence && !await fence(stop).ConfigureAwait(false)) return;
-            var excluded = Options.TargetMaxConcurrency
-                .Where(kv => _targetInflight.GetValueOrDefault(kv.Key) >= kv.Value)
-                .Select(kv => kv.Key).ToList();
-            var claims = await Store.ClaimLaneHeadsAsync(_inbox.Scope, Owner, FreeSlots, Options.Lease, excluded, stop).ConfigureAwait(false);
+            if (Reserve(null, out var excluded) is not { } reservation) return;
+            IReadOnlyList<InboxClaim> claims = [];
+            try { claims = await Store.ClaimLaneHeadsAsync(_inbox.Scope, Owner, reservation.Slots, Options.Lease, excluded, stop).ConfigureAwait(false); }
+            finally { Settle(reservation, claims); }
             if (claims.Count == 0) return;
             foreach (var claim in claims) Launch(claim);
+        }
+    }
+
+    /// <summary>Dispatch slots and per-target slots taken before a claim, so concurrent claimers never overrun a cap.</summary>
+    private sealed record Reservation(int Slots, Dictionary<string, int> Targets);
+
+    /// <summary>
+    /// Atomically reserves up to the free dispatch slots for one claim. <paramref name="target"/> reserves one slot for an
+    /// inline claim; null reserves a batch no larger than any capped target's remaining capacity, held for each of them.
+    /// </summary>
+    private Reservation? Reserve(string? target, out List<string> excluded)
+    {
+        lock (_gate)
+        {
+            excluded = Options.TargetMaxConcurrency.Where(kv => _targetInflight.GetValueOrDefault(kv.Key) >= kv.Value).Select(kv => kv.Key).ToList();
+            var slots = Math.Min(target is null ? int.MaxValue : 1, FreeSlots);
+            if (slots <= 0 || (target is not null && excluded.Contains(target))) return null;
+            var capped = target is null
+                ? Options.TargetMaxConcurrency.Where(kv => kv.Value > _targetInflight.GetValueOrDefault(kv.Key)).ToList()
+                : Options.TargetMaxConcurrency.Where(kv => kv.Key == target).ToList();
+            foreach (var (t, max) in capped) slots = Math.Min(slots, max - _targetInflight.GetValueOrDefault(t));
+            var reservation = new Reservation(slots, capped.ToDictionary(kv => kv.Key, _ => slots, StringComparer.Ordinal));
+            _dispatching += slots;
+            foreach (var (t, n) in reservation.Targets) _targetInflight[t] = _targetInflight.GetValueOrDefault(t) + n;
+            return reservation;
+        }
+    }
+
+    /// <summary>Keeps the reserved slots the claims use and returns the rest.</summary>
+    private void Settle(Reservation reservation, IReadOnlyList<InboxClaim> claims)
+    {
+        lock (_gate)
+        {
+            _dispatching -= reservation.Slots - claims.Count;
+            foreach (var (t, n) in reservation.Targets)
+                _targetInflight[t] = _targetInflight.GetValueOrDefault(t) - (n - claims.Count(c => c.Entry.Envelope.Target == t));
+            foreach (var claim in claims.Where(c => !reservation.Targets.ContainsKey(c.Entry.Envelope.Target)))
+                _targetInflight[claim.Entry.Envelope.Target] = _targetInflight.GetValueOrDefault(claim.Entry.Envelope.Target) + 1;
         }
     }
 
@@ -554,27 +594,27 @@ public sealed class IngressDispatcher
     /// </summary>
     public void TryDispatchLane(string laneKey, string? target = null)
     {
-        if (_loop is null || _stopClaiming.IsCancellationRequested || FreeSlots <= 0 || Paused) return;
-        target ??= IngressLane.TargetOf(laneKey);
-        if (target is not null && Options.TargetMaxConcurrency.TryGetValue(target, out var max) && _targetInflight.GetValueOrDefault(target) >= max) return;
+        if (_loop is null || _stopClaiming.IsCancellationRequested || Paused) return;
+        target ??= IngressLane.TargetOf(laneKey) ?? "";
+        if (Reserve(target, out _) is not { } reservation) return;
         Track(Task.Run(async () =>
         {
+            IReadOnlyList<InboxClaim> claims = [];
             try
             {
                 if (ClaimFence is { } fence && !await fence(_stopClaiming.Token).ConfigureAwait(false)) return;
                 if (await Store.TryClaimLaneAsync(_inbox.Scope, laneKey, Owner, Options.Lease, _stopClaiming.Token).ConfigureAwait(false) is { } claim)
-                    Launch(claim);
+                    claims = [claim];
             }
             catch { Signal(); }
+            finally { Settle(reservation, claims); }
+            if (claims.Count == 0) Signal();
+            foreach (var claim in claims) Launch(claim);
         }));
     }
 
-    private void Launch(InboxClaim claim)
-    {
-        Interlocked.Increment(ref _dispatching);
-        _targetInflight.AddOrUpdate(claim.Entry.Envelope.Target, 1, (_, n) => n + 1);
-        Track(RunAsync(claim));
-    }
+    /// <summary>Runs a claim whose dispatch and target slots <see cref="Settle"/> already counted.</summary>
+    private void Launch(InboxClaim claim) => Track(RunAsync(claim));
 
     private void Track(Task task)
     {
@@ -597,8 +637,11 @@ public sealed class IngressDispatcher
         {
             if (!slotHeld) return;
             slotHeld = false;
-            Interlocked.Decrement(ref _dispatching);
-            _targetInflight.AddOrUpdate(env.Target, 0, (_, n) => Math.Max(0, n - 1));
+            lock (_gate)
+            {
+                _dispatching--;
+                _targetInflight[env.Target] = Math.Max(0, _targetInflight.GetValueOrDefault(env.Target) - 1);
+            }
             Signal();
         }
 

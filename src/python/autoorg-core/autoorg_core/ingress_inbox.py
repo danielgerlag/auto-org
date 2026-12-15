@@ -819,7 +819,7 @@ class IngressInbox:
         if result.decision == InboxAdmitDecision.ADMITTED:
             self.event(env.correlation_id, "INGRESS_QUEUED", f"{env.msg_type} -> {env.target} lane position {result.lane_position}")
             if result.lane_position == 0:
-                self.dispatcher.try_dispatch_lane(lane)
+                self.dispatcher.try_dispatch_lane(lane, env.target)
             self.dispatcher.signal()
             return IngressAdmitted(result.entry, receipt_id, False, result.lane_position)
         if result.decision == InboxAdmitDecision.DUPLICATE:
@@ -1106,10 +1106,6 @@ class IngressDispatcher:
     def cascading(self) -> int:
         return self._cascading
 
-    def _free_slots(self) -> int:
-        with self._lock:
-            return min(self._opts.dispatch_concurrency - self._dispatching, self._opts.cascade_concurrency - self._cascading)
-
     def start(self) -> None:
         with self._lock:
             if self._loop is not None:
@@ -1143,39 +1139,77 @@ class IngressDispatcher:
 
     def _claim_and_run(self) -> None:
         while not self._stop_claiming.is_set():
-            free = self._free_slots()
-            if free <= 0:
+            reserved = self._reserve(None)
+            if reserved is None:
                 return
-            with self._lock:
-                excluded = [t for t, m in self._opts.target_max_concurrency.items() if self._target_inflight.get(t, 0) >= m]
-            claims = self._store.claim_lane_heads(self._inbox.scope, self.owner, free, self._opts.lease_sec, excluded)
+            slots, targets, excluded = reserved
+            claims: list[InboxClaim] = []
+            try:
+                claims = self._store.claim_lane_heads(self._inbox.scope, self.owner, slots, self._opts.lease_sec, excluded)
+            finally:
+                self._settle(slots, targets, claims)
             if not claims:
                 return
             for claim in claims:
                 self._launch(claim)
 
-    def try_dispatch_lane(self, lane_key: str) -> None:
-        """Inline fast path: claims and runs the lane head right away when this pod has a free slot."""
-        if self._loop is None or self._stop_claiming.is_set() or self._free_slots() <= 0:
-            return
-        target = lane_target(lane_key)
-        limit = self._opts.target_max_concurrency.get(target) if target is not None else None
+    def _reserve(self, target: str | None) -> tuple[int, dict[str, int], list[str]] | None:
+        """Atomically reserves dispatch slots for one claim (.NET `IngressDispatcher.Reserve`) so the loop and the inline
+        fast path never overrun `dispatch_concurrency` or a target's `max_concurrency`. `target` reserves one slot for an
+        inline claim; None reserves a batch no larger than any capped target's remaining capacity, held for each of them."""
+        caps = self._opts.target_max_concurrency
         with self._lock:
-            if limit is not None and self._target_inflight.get(target, 0) >= limit:
-                return
+            excluded = [t for t, m in caps.items() if self._target_inflight.get(t, 0) >= m]
+            slots = min(1 if target is not None else self._opts.dispatch_concurrency,
+                        self._opts.dispatch_concurrency - self._dispatching, self._opts.cascade_concurrency - self._cascading)
+            if slots <= 0 or (target is not None and target in excluded):
+                return None
+            capped = ([t for t, m in caps.items() if m > self._target_inflight.get(t, 0)] if target is None
+                      else [target] if target in caps else [])
+            for t in capped:
+                slots = min(slots, caps[t] - self._target_inflight.get(t, 0))
+            targets = {t: slots for t in capped}
+            self._dispatching += slots
+            for t, n in targets.items():
+                self._target_inflight[t] = self._target_inflight.get(t, 0) + n
+            return slots, targets, excluded
+
+    def _settle(self, slots: int, targets: dict[str, int], claims: list[InboxClaim]) -> None:
+        """Keeps the reserved slots the claims use and returns the rest."""
+        with self._lock:
+            self._dispatching -= slots - len(claims)
+            for t, n in targets.items():
+                self._target_inflight[t] = self._target_inflight.get(t, 0) - (n - sum(1 for c in claims if c.entry.envelope.target == t))
+            for c in claims:
+                t = c.entry.envelope.target
+                if t not in targets:
+                    self._target_inflight[t] = self._target_inflight.get(t, 0) + 1
+
+    def try_dispatch_lane(self, lane_key: str, target: str | None = None) -> None:
+        """Inline fast path: claims and runs the lane head right away when this pod has a free slot. `target` names the
+        head's target for free lanes, whose key does not, so per-target caps still apply."""
+        if self._loop is None or self._stop_claiming.is_set():
+            return
+        reserved = self._reserve(target or lane_target(lane_key) or "")
+        if reserved is None:
+            return
+        slots, targets, _ = reserved
+        claims: list[InboxClaim] = []
         try:
             claim = self._store.try_claim_lane(self._inbox.scope, lane_key, self.owner, self._opts.lease_sec)
+            if claim is not None:
+                claims.append(claim)
         except Exception:
+            pass
+        finally:
+            self._settle(slots, targets, claims)
+        if not claims:
             self.signal()
-            return
-        if claim is not None:
+        for claim in claims:
             self._launch(claim)
 
     def _launch(self, claim: InboxClaim) -> None:
-        target = claim.entry.envelope.target
-        with self._lock:
-            self._dispatching += 1
-            self._target_inflight[target] = self._target_inflight.get(target, 0) + 1
+        """Runs a claim whose dispatch and target slots `_settle` already counted."""
         self._spawn(lambda: self._run_claim(claim), "aorg-inbox-run")
 
     def _spawn(self, fn: Callable[[], None], name: str) -> None:

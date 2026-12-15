@@ -1144,37 +1144,99 @@ public sealed partial class IngressInboxTests
     }
 
     /// <summary>Holds every lease renewal until released, simulating a dispatcher stalled past its lease.</summary>
-    private sealed class StalledRenewals(IInboxStore inner) : IInboxStore
+    /// <summary>Forwards every call to <c>inner</c>; tests override the calls they slow down or observe.</summary>
+    private class DelegatingInboxStore(IInboxStore inner) : IInboxStore
+    {
+        public virtual string Capabilities => inner.Capabilities;
+        public virtual TimeSpan SafetyReconcileInterval => inner.SafetyReconcileInterval;
+        public virtual Task<InboxAdmitResult> TryAdmitAsync(InboxEntry entry, InboxLimits limits, CancellationToken ct = default) => inner.TryAdmitAsync(entry, limits, ct);
+        public virtual Task<IReadOnlyList<InboxClaim>> ClaimLaneHeadsAsync(string scope, string owner, int max, TimeSpan lease, IReadOnlyCollection<string>? excludedTargets = null, CancellationToken ct = default) => inner.ClaimLaneHeadsAsync(scope, owner, max, lease, excludedTargets, ct);
+        public virtual Task<InboxClaim?> TryClaimLaneAsync(string scope, string laneKey, string owner, TimeSpan lease, CancellationToken ct = default) => inner.TryClaimLaneAsync(scope, laneKey, owner, lease, ct);
+        public virtual Task<bool> RenewAsync(InboxClaim claim, TimeSpan lease, CancellationToken ct = default) => inner.RenewAsync(claim, lease, ct);
+        public virtual Task<bool> TransitionAsync(InboxClaim claim, InboxTransition transition, CancellationToken ct = default) => inner.TransitionAsync(claim, transition, ct);
+        public virtual Task ReleaseAsync(InboxClaim claim, CancellationToken ct = default) => inner.ReleaseAsync(claim, ct);
+        public virtual Task<bool> CompleteAsync(string scope, string envelopeId, bool outputsComplete, TimeSpan retention, CancellationToken ct = default) => inner.CompleteAsync(scope, envelopeId, outputsComplete, retention, ct);
+        public virtual Task<InboxEntry?> GetAsync(string scope, string envelopeId, CancellationToken ct = default) => inner.GetAsync(scope, envelopeId, ct);
+        public virtual Task<InboxEntry?> FindByReceiptAsync(string scope, string receiptIdSha256, CancellationToken ct = default) => inner.FindByReceiptAsync(scope, receiptIdSha256, ct);
+        public virtual Task<long?> LanePositionAsync(string scope, string envelopeId, CancellationToken ct = default) => inner.LanePositionAsync(scope, envelopeId, ct);
+        public virtual Task<InboxStats> StatsAsync(string scope, int topLanes = 10, CancellationToken ct = default) => inner.StatsAsync(scope, topLanes, ct);
+        public virtual Task<InboxPage> ListAsync(string scope, string? status, string? cursor, int limit, CancellationToken ct = default) => inner.ListAsync(scope, status, cursor, limit, ct);
+        public virtual Task<bool> RequeueAsync(string scope, string envelopeId, CancellationToken ct = default) => inner.RequeueAsync(scope, envelopeId, ct);
+        public virtual Task<bool> CancelAsync(string scope, string envelopeId, TimeSpan retention, CancellationToken ct = default) => inner.CancelAsync(scope, envelopeId, retention, ct);
+        public virtual Task<bool> DeleteAsync(string scope, string envelopeId, CancellationToken ct = default) => inner.DeleteAsync(scope, envelopeId, ct);
+        public virtual Task AppendOutputAsync(string scope, InboxOutput output, CancellationToken ct = default) => inner.AppendOutputAsync(scope, output, ct);
+        public virtual Task<IReadOnlyList<InboxOutput>> ListOutputsAsync(string scope, string correlationId, DateTimeOffset since, CancellationToken ct = default) => inner.ListOutputsAsync(scope, correlationId, since, ct);
+        public virtual Task<int> SweepHandedOffAsync(string scope, TimeSpan olderThan, TimeSpan retention, CancellationToken ct = default) => inner.SweepHandedOffAsync(scope, olderThan, retention, ct);
+        public virtual Task<int> PurgeExpiredAsync(TimeSpan outputRetention, int max, CancellationToken ct = default) => inner.PurgeExpiredAsync(outputRetention, max, ct);
+        public virtual Task<int> DeleteScopeAsync(string scope, CancellationToken ct = default) => inner.DeleteScopeAsync(scope, ct);
+        public virtual Task<byte[]> GetScopeSecretAsync(string scope, CancellationToken ct = default) => inner.GetScopeSecretAsync(scope, ct);
+        public virtual Task StartWakeupListenerAsync(Action<string> onReady, CancellationToken ct = default) => inner.StartWakeupListenerAsync(onReady, ct);
+    }
+
+    private sealed class StalledRenewals(IInboxStore inner) : DelegatingInboxStore(inner)
     {
         public TaskCompletionSource Resume { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        public string Capabilities => inner.Capabilities;
-        public TimeSpan SafetyReconcileInterval => inner.SafetyReconcileInterval;
-        public Task<InboxAdmitResult> TryAdmitAsync(InboxEntry entry, InboxLimits limits, CancellationToken ct = default) => inner.TryAdmitAsync(entry, limits, ct);
-        public Task<IReadOnlyList<InboxClaim>> ClaimLaneHeadsAsync(string scope, string owner, int max, TimeSpan lease, IReadOnlyCollection<string>? excludedTargets = null, CancellationToken ct = default) => inner.ClaimLaneHeadsAsync(scope, owner, max, lease, excludedTargets, ct);
-        public Task<InboxClaim?> TryClaimLaneAsync(string scope, string laneKey, string owner, TimeSpan lease, CancellationToken ct = default) => inner.TryClaimLaneAsync(scope, laneKey, owner, lease, ct);
-        public async Task<bool> RenewAsync(InboxClaim claim, TimeSpan lease, CancellationToken ct = default)
+        public override async Task<bool> RenewAsync(InboxClaim claim, TimeSpan lease, CancellationToken ct = default)
         {
             await Resume.Task.WaitAsync(ct);
-            return await inner.RenewAsync(claim, lease, ct);
+            return await base.RenewAsync(claim, lease, ct);
         }
-        public Task<bool> TransitionAsync(InboxClaim claim, InboxTransition transition, CancellationToken ct = default) => inner.TransitionAsync(claim, transition, ct);
-        public Task ReleaseAsync(InboxClaim claim, CancellationToken ct = default) => inner.ReleaseAsync(claim, ct);
-        public Task<bool> CompleteAsync(string scope, string envelopeId, bool outputsComplete, TimeSpan retention, CancellationToken ct = default) => inner.CompleteAsync(scope, envelopeId, outputsComplete, retention, ct);
-        public Task<InboxEntry?> GetAsync(string scope, string envelopeId, CancellationToken ct = default) => inner.GetAsync(scope, envelopeId, ct);
-        public Task<InboxEntry?> FindByReceiptAsync(string scope, string receiptIdSha256, CancellationToken ct = default) => inner.FindByReceiptAsync(scope, receiptIdSha256, ct);
-        public Task<long?> LanePositionAsync(string scope, string envelopeId, CancellationToken ct = default) => inner.LanePositionAsync(scope, envelopeId, ct);
-        public Task<InboxStats> StatsAsync(string scope, int topLanes = 10, CancellationToken ct = default) => inner.StatsAsync(scope, topLanes, ct);
-        public Task<InboxPage> ListAsync(string scope, string? status, string? cursor, int limit, CancellationToken ct = default) => inner.ListAsync(scope, status, cursor, limit, ct);
-        public Task<bool> RequeueAsync(string scope, string envelopeId, CancellationToken ct = default) => inner.RequeueAsync(scope, envelopeId, ct);
-        public Task<bool> CancelAsync(string scope, string envelopeId, TimeSpan retention, CancellationToken ct = default) => inner.CancelAsync(scope, envelopeId, retention, ct);
-        public Task<bool> DeleteAsync(string scope, string envelopeId, CancellationToken ct = default) => inner.DeleteAsync(scope, envelopeId, ct);
-        public Task AppendOutputAsync(string scope, InboxOutput output, CancellationToken ct = default) => inner.AppendOutputAsync(scope, output, ct);
-        public Task<IReadOnlyList<InboxOutput>> ListOutputsAsync(string scope, string correlationId, DateTimeOffset since, CancellationToken ct = default) => inner.ListOutputsAsync(scope, correlationId, since, ct);
-        public Task<int> SweepHandedOffAsync(string scope, TimeSpan olderThan, TimeSpan retention, CancellationToken ct = default) => inner.SweepHandedOffAsync(scope, olderThan, retention, ct);
-        public Task<int> PurgeExpiredAsync(TimeSpan outputRetention, int max, CancellationToken ct = default) => inner.PurgeExpiredAsync(outputRetention, max, ct);
-        public Task<int> DeleteScopeAsync(string scope, CancellationToken ct = default) => inner.DeleteScopeAsync(scope, ct);
-        public Task<byte[]> GetScopeSecretAsync(string scope, CancellationToken ct = default) => inner.GetScopeSecretAsync(scope, ct);
-        public Task StartWakeupListenerAsync(Action<string> onReady, CancellationToken ct = default) => inner.StartWakeupListenerAsync(onReady, ct);
+    }
+
+    private sealed class SlowClaims(IInboxStore inner) : DelegatingInboxStore(inner)
+    {
+        public override async Task<InboxClaim?> TryClaimLaneAsync(string scope, string laneKey, string owner, TimeSpan lease, CancellationToken ct = default)
+        {
+            await Task.Delay(50, ct);
+            return await base.TryClaimLaneAsync(scope, laneKey, owner, lease, ct);
+        }
+        public override async Task<IReadOnlyList<InboxClaim>> ClaimLaneHeadsAsync(string scope, string owner, int max, TimeSpan lease, IReadOnlyCollection<string>? excludedTargets = null, CancellationToken ct = default)
+        {
+            await Task.Delay(50, ct);
+            return await base.ClaimLaneHeadsAsync(scope, owner, max, lease, excludedTargets, ct);
+        }
+    }
+
+    private static FakeEngine ConcurrencyProbe(Action onEnter, Action onExit)
+    {
+        var engine = new FakeEngine(Bundle(LaneSource));
+        engine.Handler = async (_, ct) =>
+        {
+            onEnter();
+            try { await Task.Delay(100, ct); }
+            finally { onExit(); }
+            return new IngressHandoff(InboxOutcome.Committed, [], "");
+        };
+        return engine;
+    }
+
+    [Fact]
+    public async Task Dispatcher_InlineAndLoopClaimsShareTheReservedSlots_UnderConcurrentAdmissions()
+    {
+        int running = 0, max = 0;
+        var engine = ConcurrencyProbe(() => InterlockedMax(ref max, Interlocked.Increment(ref running)), () => Interlocked.Decrement(ref running));
+        await using var inbox = new IngressInbox(engine, new SlowClaims(new InMemoryInboxStore()), new IngressBindingEntry(Inbox: "on", DispatchConcurrency: 1));
+        inbox.Start();
+        await Task.WhenAll(Enumerable.Range(0, 8).Select(i => Task.Run(() => Admit(inbox, $"A-{i}", $"K{i}"))));
+        foreach (var i in Enumerable.Range(0, 8))
+            Assert.Equal(InboxStatus.Completed, (await inbox.WaitForTerminalAsync($"A-{i}", TimeSpan.FromSeconds(20)))!.Status);
+        Assert.Equal(1, max);
+        await Eventually(() => inbox.Dispatcher.Dispatching == 0, "every reserved slot to be returned");
+    }
+
+    [Fact]
+    public async Task Dispatcher_ClaimBatchesNeverExceedATargetsRemainingCapacity()
+    {
+        int running = 0, max = 0;
+        var engine = ConcurrencyProbe(() => InterlockedMax(ref max, Interlocked.Increment(ref running)), () => Interlocked.Decrement(ref running));
+        var binding = new IngressBindingEntry(Inbox: "on", DispatchConcurrency: 16,
+            Targets: new Dictionary<string, IngressTargetEntry> { ["Keyed"] = new(MaxConcurrency: 1) });
+        await using var inbox = new IngressInbox(engine, new InMemoryInboxStore(), binding);
+        foreach (var i in Enumerable.Range(0, 6)) await Admit(inbox, $"B-{i}", $"K{i}");
+        inbox.Start();
+        foreach (var i in Enumerable.Range(0, 6))
+            Assert.Equal(InboxStatus.Completed, (await inbox.WaitForTerminalAsync($"B-{i}", TimeSpan.FromSeconds(20)))!.Status);
+        Assert.Equal(1, max);
     }
 
     [Fact]

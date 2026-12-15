@@ -544,6 +544,73 @@ def test_dispatcher_runs_lanes_in_fifo_order_one_at_a_time_and_lanes_in_parallel
     assert "INGRESS_QUEUED" in engine.events and "INGRESS_HANDOFF" in engine.events
 
 
+class SlowClaims(InMemoryInboxStore):
+    """Claims take a moment, widening the window between a dispatcher's capacity check and its claim."""
+
+    def try_claim_lane(self, scope, lane_key, owner, lease_sec):
+        time.sleep(0.05)
+        return super().try_claim_lane(scope, lane_key, owner, lease_sec)
+
+    def claim_lane_heads(self, scope, owner, max_count, lease_sec, excluded_targets=None):
+        time.sleep(0.05)
+        return super().claim_lane_heads(scope, owner, max_count, lease_sec, excluded_targets)
+
+
+def _concurrency_probe():
+    lock = threading.Lock()
+    state = {"running": 0, "max": 0}
+
+    def handler(env):
+        with lock:
+            state["running"] += 1
+            state["max"] = max(state["max"], state["running"])
+        time.sleep(0.1)
+        with lock:
+            state["running"] -= 1
+        return IngressHandoff(InboxOutcome.COMMITTED)
+
+    return FakeEngine(handler), state
+
+
+def test_dispatcher_inline_and_loop_claims_share_the_reserved_slots_under_concurrent_admissions():
+    engine, state = _concurrency_probe()
+    with IngressInbox(engine, SlowClaims(), {"inbox": "on", "dispatch_concurrency": 1}) as inbox:
+        inbox.start()
+        threads = [threading.Thread(target=admit, args=(inbox, f"A-{i}", f"K{i}")) for i in range(8)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        for i in range(8):
+            assert inbox.wait_for_terminal(f"A-{i}", 20).status == InboxStatus.COMPLETED
+        assert state["max"] == 1
+        eventually(lambda: inbox.dispatcher.dispatching == 0, "every reserved slot to be returned")
+
+
+def test_dispatcher_claim_batches_never_exceed_a_targets_remaining_capacity():
+    engine, state = _concurrency_probe()
+    cfg = {"inbox": "on", "dispatch_concurrency": 16, "targets": {"Keyed": {"max_concurrency": 1}}}
+    with IngressInbox(engine, InMemoryInboxStore(), cfg) as inbox:
+        for i in range(6):
+            admit(inbox, f"B-{i}", f"K{i}")
+        inbox.start()
+        for i in range(6):
+            assert inbox.wait_for_terminal(f"B-{i}", 20).status == InboxStatus.COMPLETED
+    assert state["max"] == 1
+
+
+def test_dispatcher_inline_path_honors_the_cap_of_a_free_lanes_target():
+    engine, state = _concurrency_probe()
+    cfg = {"inbox": "on", "dispatch_concurrency": 16, "targets": {"Free": {"max_concurrency": 1}}}
+    with IngressInbox(engine, InMemoryInboxStore(), cfg) as inbox:
+        inbox.start()
+        for i in range(6):
+            admit(inbox, f"F-{i}", f"F{i}", target="Free")
+        for i in range(6):
+            assert inbox.wait_for_terminal(f"F-{i}", 20).status == InboxStatus.COMPLETED
+    assert state["max"] == 1
+
+
 class StalledRenewals(LocalInboxStore):
     """An in-memory store whose lease renewals block until released, simulating a dispatcher stalled past its lease."""
     capabilities = "single-process;push-wakeup;fifo:strict"
