@@ -14,7 +14,9 @@ public class OrleansSpikeTests
 {
     private sealed class FaultInjectingEffectHost : IOrleansEffectHost
     {
-        public bool FailNextIrreversibleCall { get; set; }
+        public bool FailIrreversibleCalls { get; set; }
+        public int FailedIrreversibleAttempts => Volatile.Read(ref _failedIrreversibleAttempts);
+        private int _failedIrreversibleAttempts;
         public ConcurrentBag<(string Tool, string Op, string IdemKey)> DispatchedIrreversible { get; } = [];
         public ConcurrentBag<(string Role, string Outcome)> SlaTimeouts { get; } = [];
 
@@ -25,9 +27,9 @@ public class OrleansSpikeTests
         {
             if (item.Kind == "irreversible_tool")
             {
-                if (FailNextIrreversibleCall)
+                if (FailIrreversibleCalls)
                 {
-                    FailNextIrreversibleCall = false;
+                    Interlocked.Increment(ref _failedIrreversibleAttempts);
                     throw new IOException("SIMULATED_CRASH_BETWEEN_COMMIT_AND_OUTBOX");
                 }
                 DispatchedIrreversible.Add((item.TargetOrTool, item.OpOrMsgType, item.IdempotencyKey));
@@ -51,7 +53,7 @@ public class OrleansSpikeTests
         var proof = OrgModelChecker.Verify(spec, spec.Verifications[0]);
         var bundle = OrgBundle.Build(spec, deskSrc, new ProofAttestation("dev_bfs", proof.Passed, proof.ExploredStates, proof.TransitionsExplored, ["HighRefundRequiresManager"], "test"));
 
-        var effectHost = new FaultInjectingEffectHost { FailNextIrreversibleCall = true };
+        var effectHost = new FaultInjectingEffectHost { FailIrreversibleCalls = true };
 
         using var host = Host.CreateDefaultBuilder()
             .UseOrleans(silo =>
@@ -89,8 +91,11 @@ public class OrleansSpikeTests
                 }
             };
 
-            // First call commits actor state durably, then CRASHES mid-outbox before PaymentApi runs!
-            await Assert.ThrowsAsync<IOException>(() => grain1.ReceiveEnvelopeAsync(envPay40));
+            // First call commits actor state durably, then the background outbox flush crashes before PaymentApi runs!
+            effectHost.FailIrreversibleCalls = true;
+            var firstStatus = await grain1.ReceiveEnvelopeAsync(envPay40);
+            Assert.Equal("Committed", firstStatus);
+            await EventuallyAsync(() => Task.FromResult(effectHost.FailedIrreversibleAttempts >= 1), "first outbox flush to fail");
             Assert.Empty(effectHost.DispatchedIrreversible);
 
             // Inspect persisted grain state: `paid` is already committed AND `PendingOutbox` survived!
@@ -99,9 +104,15 @@ public class OrleansSpikeTests
             Assert.Contains("env-crash-1", afterCrash.ProcessedEnvelopeIds);
             Assert.NotEmpty(afterCrash.PendingOutbox);
 
-            // Redelivering the SAME envelope deduplicates state mutation AND flushes the survived Outbox exactly once!
+            // Downstream recovers; redelivering the SAME envelope deduplicates state mutation AND flushes the survived Outbox exactly once!
+            effectHost.FailIrreversibleCalls = false;
             var redeliveryStatus = await grain1.ReceiveEnvelopeAsync(envPay40);
             Assert.Equal("DuplicateIgnored", redeliveryStatus);
+            await EventuallyAsync(async () =>
+            {
+                var st = await grain1.InspectStateAsync();
+                return st.PendingOutbox.Count == 0 && effectHost.DispatchedIrreversible.Count == 1;
+            }, "survived outbox to drain exactly once");
             var payout = Assert.Single(effectHost.DispatchedIrreversible);
             Assert.Equal("PaymentApi", payout.Tool);
             Assert.Equal("SimpleSupportDesk:RefundGateActor:T-CRASH:env-crash-1:1", payout.IdemKey);
@@ -265,5 +276,560 @@ public class OrleansSpikeTests
         {
             await host.StopAsync();
         }
+    }
+
+    private sealed class RoutingEffectHost(OrgBundle bundle, IGrainFactory grains) : IOrleansEffectHost
+    {
+        private readonly Dictionary<string, ActorDecl> _actors = bundle.Spec.Actors.ToDictionary(a => a.Name, StringComparer.Ordinal);
+        public bool FailAllOutbox { get; set; }
+        public ConcurrentBag<(string Kind, string Target, string Op)> Dispatched { get; } = [];
+
+        public Task<object?> ExecutePreCommitAsync(string correlationId, string actorName, PreCommitEffect effect, CancellationToken ct = default)
+            => Task.FromResult<object?>(null);
+
+        public async Task DispatchOutboxItemAsync(string correlationId, string actorName, string entityKey, PendingOutboxItemDto item, CancellationToken ct = default)
+        {
+            if (FailAllOutbox)
+                throw new IOException("SIMULATED_OUTBOX_FAILURE");
+
+            if (item.Kind == "emit" && _actors.TryGetValue(item.TargetOrTool, out var targetActor))
+            {
+                var targetKey = targetActor.KeyBy is not null && item.ArgsJson.TryGetValue(targetActor.KeyBy.Name, out var kj)
+                    ? OrgValueTypes.FromJson(kj, null)?.ToString() ?? "__singleton__"
+                    : "__singleton__";
+                await OrleansOrgRouter.DeliverAsync(grains, targetActor, targetKey, new OrleansEnvelopeDto
+                {
+                    EnvelopeId = string.IsNullOrWhiteSpace(item.IdempotencyKey) ? $"em_{Guid.NewGuid():N}"[..16] : item.IdempotencyKey,
+                    CorrelationId = correlationId,
+                    Sender = actorName,
+                    Target = item.TargetOrTool,
+                    MsgType = item.OpOrMsgType,
+                    PayloadJson = new Dictionary<string, string>(item.ArgsJson, StringComparer.Ordinal),
+                    InboxRootEnvelopeId = item.InboxRootEnvelopeId
+                });
+            }
+            Dispatched.Add((item.Kind, item.TargetOrTool, item.OpOrMsgType));
+        }
+
+        public Task RecordSlaEscalationAsync(string correlationId, string actorName, string entityKey, string roleName, string outcome, CancellationToken ct = default)
+            => Task.CompletedTask;
+    }
+
+    private static int GetFreePort()
+    {
+        using var listener = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+        listener.Start();
+        return ((System.Net.IPEndPoint)listener.LocalEndpoint).Port;
+    }
+
+    private static async Task EventuallyAsync(Func<Task<bool>> predicate, string what, int timeoutMs = 5000)
+    {
+        var deadline = DateTime.UtcNow.AddMilliseconds(timeoutMs);
+        while (DateTime.UtcNow < deadline)
+        {
+            if (await predicate()) return;
+            await Task.Delay(30);
+        }
+        Assert.True(await predicate(), $"Timed out waiting for {what}.");
+    }
+
+    [Fact]
+    public async Task Issue48_G4_ActorSelfEmitAndMutualCycle_CompleteWellWithinResponseTimeout()
+    {
+        const string cycleSrc = """
+            org CycleOrg version "1.0.0" {
+              msg SelfKick(id: Id)
+              msg SelfNext(id: Id)
+              msg CycleStart(id: Id)
+              msg Ping(id: Id)
+              msg Pong(id: Id)
+
+              actor LoopA keyed_by(id: Id) {
+                state {
+                  self_count: Int = 0
+                  cycle_count: Int = 0
+                }
+                on s: SelfKick from Client {
+                  self_count = self_count + 1
+                  emit SelfNext(s.id) -> LoopA
+                }
+                on n: SelfNext from LoopA {
+                  self_count = self_count + 1
+                }
+                on c: CycleStart from Client {
+                  cycle_count = cycle_count + 1
+                  emit Ping(c.id) -> LoopB
+                }
+                on p: Pong from LoopB {
+                  cycle_count = cycle_count + 1
+                }
+              }
+
+              actor LoopB keyed_by(id: Id) {
+                state {
+                  ping_count: Int = 0
+                }
+                on p: Ping from LoopA {
+                  ping_count = ping_count + 1
+                  emit Pong(p.id) -> LoopA
+                }
+              }
+            }
+            """;
+
+        var spec = AorgParser.Parse(cycleSrc);
+        var bundle = OrgBundle.Build(spec, cycleSrc, new ProofAttestation("dev_bfs", true, 1, 1, [], "test"));
+        RoutingEffectHost? effectHost = null;
+
+        using var host = Host.CreateDefaultBuilder()
+            .UseOrleans(silo =>
+            {
+                silo.UseLocalhostClustering(siloPort: GetFreePort(), gatewayPort: GetFreePort())
+                    .AddMemoryGrainStorage("AutoOrgStore")
+                    .UseInMemoryReminderService()
+                    .Configure<Orleans.Configuration.SiloMessagingOptions>(o => o.ResponseTimeout = TimeSpan.FromSeconds(3))
+                    .Configure<Orleans.Configuration.ClientMessagingOptions>(o => o.ResponseTimeout = TimeSpan.FromSeconds(3));
+            })
+            .ConfigureServices(services =>
+            {
+                services.AddSingleton(bundle);
+                services.AddSingleton<IOrleansEffectHost>(sp => effectHost = new RoutingEffectHost(bundle, sp.GetRequiredService<IGrainFactory>()));
+            })
+            .Build();
+
+        await host.StartAsync();
+        try
+        {
+            var grains = host.Services.GetRequiredService<IGrainFactory>();
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+
+            // 1. A -> A self-emit
+            var loopA1 = grains.GetGrain<IOrgActorGrain>("LoopA::S1");
+            var selfOutcome = await loopA1.ReceiveEnvelopeAsync(new OrleansEnvelopeDto
+            {
+                EnvelopeId = "self-1",
+                CorrelationId = "S1",
+                Sender = "Client",
+                Target = "LoopA",
+                MsgType = "SelfKick",
+                PayloadJson = new Dictionary<string, string> { ["id"] = JsonSerializer.Serialize("S1") }
+            });
+            Assert.Equal("Committed", selfOutcome);
+
+            await EventuallyAsync(async () =>
+            {
+                var st = await loopA1.InspectStateAsync();
+                return st.FieldsJson.TryGetValue("self_count", out var c) && c == "2" && st.PendingOutbox.Count == 0;
+            }, "A->A self-emit to complete", timeoutMs: 2500);
+
+            // 2. A -> B -> A mutual cycle
+            var loopA2 = grains.GetGrain<IOrgActorGrain>("LoopA::C1");
+            var loopB2 = grains.GetGrain<IOrgActorGrain>("LoopB::C1");
+            var cycleOutcome = await loopA2.ReceiveEnvelopeAsync(new OrleansEnvelopeDto
+            {
+                EnvelopeId = "cycle-1",
+                CorrelationId = "C1",
+                Sender = "Client",
+                Target = "LoopA",
+                MsgType = "CycleStart",
+                PayloadJson = new Dictionary<string, string> { ["id"] = JsonSerializer.Serialize("C1") }
+            });
+            Assert.Equal("Committed", cycleOutcome);
+
+            await EventuallyAsync(async () =>
+            {
+                var stA = await loopA2.InspectStateAsync();
+                var stB = await loopB2.InspectStateAsync();
+                return stA.FieldsJson.TryGetValue("cycle_count", out var ca) && ca == "2"
+                    && stB.FieldsJson.TryGetValue("ping_count", out var cb) && cb == "1"
+                    && stA.PendingOutbox.Count == 0
+                    && stB.PendingOutbox.Count == 0;
+            }, "A->B->A cycle to complete", timeoutMs: 2500);
+
+            sw.Stop();
+            Assert.True(sw.Elapsed < TimeSpan.FromSeconds(2.5), $"Cycles took {sw.Elapsed}, expected well within 3s ResponseTimeout.");
+        }
+        finally
+        {
+            await host.StopAsync();
+        }
+    }
+
+    [Fact]
+    public async Task Issue48_G5_StrandedOutbox_IsDeliveredAfterCrashAndDeactivation_WithoutNewMessage()
+    {
+        const string outboxSrc = """
+            org OutboxOrg version "1.0.0" {
+              msg Kick(id: Id)
+              msg Done(id: Id)
+
+              actor Emitter keyed_by(id: Id) {
+                state { kicked: Bool = false }
+                on k: Kick from Client {
+                  kicked = true
+                  emit Done(k.id) -> External
+                }
+              }
+            }
+            """;
+
+        var spec = AorgParser.Parse(outboxSrc);
+        var bundle = OrgBundle.Build(spec, outboxSrc, new ProofAttestation("dev_bfs", true, 1, 1, [], "test"));
+        RoutingEffectHost? effectHost = null;
+
+        using var host = Host.CreateDefaultBuilder()
+            .UseOrleans(silo =>
+            {
+                silo.UseLocalhostClustering(siloPort: GetFreePort(), gatewayPort: GetFreePort())
+                    .AddMemoryGrainStorage("AutoOrgStore")
+                    .UseInMemoryReminderService();
+            })
+            .ConfigureServices(services =>
+            {
+                services.AddSingleton(bundle);
+                services.AddSingleton<IOrleansEffectHost>(sp =>
+                {
+                    effectHost = new RoutingEffectHost(bundle, sp.GetRequiredService<IGrainFactory>()) { FailAllOutbox = true };
+                    return effectHost;
+                });
+            })
+            .Build();
+
+        await host.StartAsync();
+        try
+        {
+            var grains = host.Services.GetRequiredService<IGrainFactory>();
+            var reminders = host.Services.GetRequiredService<Orleans.IReminderTable>();
+            var mgmt = grains.GetGrain<Orleans.Runtime.IManagementGrain>(0);
+            var grain = grains.GetGrain<IOrgActorGrain>("Emitter::G5");
+
+            try
+            {
+                await grain.ReceiveEnvelopeAsync(new OrleansEnvelopeDto
+                {
+                    EnvelopeId = "g5-1",
+                    CorrelationId = "G5",
+                    Sender = "Client",
+                    Target = "Emitter",
+                    MsgType = "Kick",
+                    PayloadJson = new Dictionary<string, string> { ["id"] = JsonSerializer.Serialize("G5") }
+                });
+            }
+            catch (IOException)
+            {
+                // Pre-fix code throws synchronously during ReceiveEnvelopeAsync.
+            }
+
+            // Durable outbox item and its reminder must be persisted while outbox is failing.
+            var beforeDeactivate = await grain.InspectStateAsync();
+            Assert.Single(beforeDeactivate.PendingOutbox);
+            var remRow = await reminders.ReadRow(grain.GetGrainId(), "aorg-outbox");
+            Assert.NotNull(remRow);
+
+            // Force deactivation of the grain (simulating idle eviction / silo crash).
+            await mgmt.ForceActivationCollection(TimeSpan.Zero);
+            await EventuallyAsync(async () =>
+            {
+                var stats = await mgmt.GetSimpleGrainStatistics();
+                return stats.Where(s => s.GrainType.Contains(nameof(OrgActorGrain), StringComparison.Ordinal)).Sum(s => s.ActivationCount) == 0;
+            }, "OrgActorGrain to deactivate");
+
+            // Downstream recovers; wake the deactivated grain via its durable outbox reminder (no new message!).
+            effectHost!.FailAllOutbox = false;
+            await grain.AsReference<Orleans.IRemindable>().ReceiveReminder("aorg-outbox",
+                new Orleans.Runtime.TickStatus(DateTime.UtcNow, TimeSpan.FromMinutes(1), DateTime.UtcNow));
+
+            await EventuallyAsync(async () =>
+            {
+                var st = await grain.InspectStateAsync();
+                return st.PendingOutbox.Count == 0 && effectHost.Dispatched.Any(d => d.Op == "Done");
+            }, "stranded outbox to drain after deactivation without any new message");
+
+            // Reminder must be unregistered once drained.
+            await EventuallyAsync(async () => await reminders.ReadRow(grain.GetGrainId(), OrgActorGrainBase.OutboxPendingReminder) is null,
+                "outbox pending reminder to unregister after drain");
+
+            // Also verify OnActivateAsync flushes directly on activation (without a reminder tick or new message).
+            effectHost.FailAllOutbox = true;
+            var grain2 = grains.GetGrain<IOrgActorGrain>("Emitter::G5-ACT");
+            Assert.Equal("Committed", await grain2.ReceiveEnvelopeAsync(new OrleansEnvelopeDto
+            {
+                EnvelopeId = "g5-2",
+                CorrelationId = "G5-ACT",
+                Sender = "Client",
+                Target = "Emitter",
+                MsgType = "Kick",
+                PayloadJson = new Dictionary<string, string> { ["id"] = JsonSerializer.Serialize("G5-ACT") }
+            }));
+            Assert.Single((await grain2.InspectStateAsync()).PendingOutbox);
+
+            await mgmt.ForceActivationCollection(TimeSpan.Zero);
+            await EventuallyAsync(async () =>
+            {
+                var stats = await mgmt.GetSimpleGrainStatistics();
+                return stats.Where(s => s.GrainType.Contains(nameof(OrgActorGrain), StringComparison.Ordinal)).Sum(s => s.ActivationCount) == 0;
+            }, "second OrgActorGrain to deactivate");
+
+            effectHost.FailAllOutbox = false;
+            _ = await grain2.InspectStateAsync(); // activates grain only; no new envelope!
+            await EventuallyAsync(async () => (await grain2.InspectStateAsync()).PendingOutbox.Count == 0,
+                "OnActivateAsync to drain pending outbox without any new message");
+            await EventuallyAsync(async () => await reminders.ReadRow(grain2.GetGrainId(), OrgActorGrainBase.OutboxPendingReminder) is null,
+                "second outbox pending reminder to unregister after OnActivateAsync drain");
+        }
+        finally
+        {
+            await host.StopAsync();
+        }
+    }
+
+    private sealed class InterceptingGrainStorage(Orleans.Storage.IGrainStorage inner) : Orleans.Storage.IGrainStorage
+    {
+        public Func<string, Orleans.Runtime.GrainId, object?, Task>? OnBeforeWrite { get; set; }
+
+        public Task ReadStateAsync<T>(string stateName, Orleans.Runtime.GrainId grainId, Orleans.IGrainState<T> grainState)
+            => inner.ReadStateAsync(stateName, grainId, grainState);
+
+        public async Task WriteStateAsync<T>(string stateName, Orleans.Runtime.GrainId grainId, Orleans.IGrainState<T> grainState)
+        {
+            if (OnBeforeWrite is { } hook)
+                await hook(stateName, grainId, grainState.State);
+            await inner.WriteStateAsync(stateName, grainId, grainState);
+        }
+
+        public Task ClearStateAsync<T>(string stateName, Orleans.Runtime.GrainId grainId, Orleans.IGrainState<T> grainState)
+            => inner.ClearStateAsync(stateName, grainId, grainState);
+    }
+
+    [Fact]
+    public async Task Issue48_ReentrantConcurrentReceives_WithDelayedStorage_DoNotOverwriteStateOrProcessedIds()
+    {
+        const string src = """
+            org ReentrantWriteOrg version "1.0.0" {
+              msg Inc(id: Id)
+              reentrant actor Counter keyed_by(id: Id) {
+                state { count: Int = 0 }
+                on m: Inc from Client {
+                  count = count + 1
+                }
+              }
+            }
+            """;
+        var spec = AorgParser.Parse(src);
+        var bundle = OrgBundle.Build(spec, src, new ProofAttestation("dev_bfs", true, 1, 1, [], "test"));
+        InterceptingGrainStorage? storage = null;
+
+        using var host = Host.CreateDefaultBuilder()
+            .UseOrleans(silo =>
+            {
+                silo.UseLocalhostClustering(siloPort: GetFreePort(), gatewayPort: GetFreePort())
+                    .AddMemoryGrainStorage("AutoOrgStoreInner")
+                    .UseInMemoryReminderService();
+            })
+            .ConfigureServices(services =>
+            {
+                services.AddSingleton(bundle);
+                services.AddSingleton<IOrleansEffectHost>(new FaultInjectingEffectHost());
+                services.AddKeyedSingleton<Orleans.Storage.IGrainStorage>("AutoOrgStore", (sp, _) =>
+                {
+                    storage = new InterceptingGrainStorage(sp.GetRequiredKeyedService<Orleans.Storage.IGrainStorage>("AutoOrgStoreInner"))
+                    {
+                        OnBeforeWrite = async (_, _, _) => await Task.Delay(60)
+                    };
+                    return storage;
+                });
+            })
+            .Build();
+
+        await host.StartAsync();
+        try
+        {
+            var grains = host.Services.GetRequiredService<IGrainFactory>();
+            var grain = grains.GetGrain<IOrgReentrantActorGrain>("Counter::R1");
+
+            var tasks = Enumerable.Range(1, 3).Select(i => grain.ReceiveEnvelopeAsync(new OrleansEnvelopeDto
+            {
+                EnvelopeId = $"r-env-{i}",
+                CorrelationId = "R1",
+                Sender = "Client",
+                Target = "Counter",
+                MsgType = "Inc",
+                PayloadJson = new Dictionary<string, string> { ["id"] = JsonSerializer.Serialize("R1") }
+            })).ToArray();
+
+            var outcomes = await Task.WhenAll(tasks);
+            Assert.All(outcomes, o => Assert.Equal("Committed", o));
+
+            var state = await grain.InspectStateAsync();
+            Assert.Equal("3", state.FieldsJson["count"]);
+            Assert.Contains("r-env-1", state.ProcessedEnvelopeIds);
+            Assert.Contains("r-env-2", state.ProcessedEnvelopeIds);
+            Assert.Contains("r-env-3", state.ProcessedEnvelopeIds);
+        }
+        finally
+        {
+            await host.StopAsync();
+        }
+    }
+
+    [Fact]
+    public async Task Issue48_ReminderRegisteredBeforeWrite_AndFailedWriteDoesNotDispatchOutbox()
+    {
+        const string src = """
+            org CrashBoundaryOrg version "1.0.0" {
+              msg Kick(id: Id)
+              msg Done(id: Id)
+              actor Emitter keyed_by(id: Id) {
+                state { count: Int = 0 }
+                on k: Kick from Client {
+                  count = count + 1
+                  emit Done(k.id) -> External
+                }
+              }
+            }
+            """;
+        var spec = AorgParser.Parse(src);
+        var bundle = OrgBundle.Build(spec, src, new ProofAttestation("dev_bfs", true, 1, 1, [], "test"));
+        RoutingEffectHost? effectHost = null;
+        InterceptingGrainStorage? storage = null;
+
+        using var host = Host.CreateDefaultBuilder()
+            .UseOrleans(silo =>
+            {
+                silo.UseLocalhostClustering(siloPort: GetFreePort(), gatewayPort: GetFreePort())
+                    .AddMemoryGrainStorage("AutoOrgStoreInner")
+                    .UseInMemoryReminderService();
+            })
+            .ConfigureServices(services =>
+            {
+                services.AddSingleton(bundle);
+                services.AddSingleton<IOrleansEffectHost>(sp => effectHost = new RoutingEffectHost(bundle, sp.GetRequiredService<IGrainFactory>()));
+                services.AddKeyedSingleton<Orleans.Storage.IGrainStorage>("AutoOrgStore", (sp, _) =>
+                {
+                    storage = new InterceptingGrainStorage(sp.GetRequiredKeyedService<Orleans.Storage.IGrainStorage>("AutoOrgStoreInner"));
+                    return storage;
+                });
+            })
+            .Build();
+
+        await host.StartAsync();
+        try
+        {
+            var grains = host.Services.GetRequiredService<IGrainFactory>();
+            var reminders = host.Services.GetRequiredService<Orleans.IReminderTable>();
+            var interceptingStorage = (InterceptingGrainStorage)host.Services.GetRequiredKeyedService<Orleans.Storage.IGrainStorage>("AutoOrgStore");
+            var grain = grains.GetGrain<IOrgActorGrain>("Emitter::CB1");
+
+            var reminderPresentBeforeFirstWrite = false;
+            var failOnce = true;
+            interceptingStorage.OnBeforeWrite = async (stateName, grainId, stateObj) =>
+            {
+                if (stateName == "orgActor" && stateObj is OrleansActorRecord { PendingOutbox.Count: > 0 })
+                {
+                    var row = await reminders.ReadRow(grainId, OrgActorGrainBase.OutboxPendingReminder);
+                    reminderPresentBeforeFirstWrite = row is not null;
+                    if (failOnce)
+                    {
+                        failOnce = false;
+                        throw new IOException("SIMULATED_STORAGE_WRITE_FAILURE");
+                    }
+                }
+            };
+
+            var dto = new OrleansEnvelopeDto
+            {
+                EnvelopeId = "cb-1",
+                CorrelationId = "CB1",
+                Sender = "Client",
+                Target = "Emitter",
+                MsgType = "Kick",
+                PayloadJson = new Dictionary<string, string> { ["id"] = JsonSerializer.Serialize("CB1") }
+            };
+
+            await Assert.ThrowsAnyAsync<Exception>(() => grain.ReceiveEnvelopeAsync(dto));
+            // Reminder was already durably registered BEFORE WriteStateAsync was attempted.
+            Assert.True(reminderPresentBeforeFirstWrite);
+
+            // Failed write must NOT leave uncommitted outbox items in memory or dispatch them.
+            Assert.Equal(0, await grain.FlushPendingOutboxAsync());
+            Assert.Empty(effectHost!.Dispatched);
+            var afterFail = await grain.InspectStateAsync();
+            Assert.Empty(afterFail.PendingOutbox);
+            Assert.DoesNotContain("cb-1", afterFail.ProcessedEnvelopeIds);
+
+            // Retrying the same envelope now succeeds, dispatches once, and unregisters the reminder.
+            Assert.Equal("Committed", await grain.ReceiveEnvelopeAsync(dto));
+            await EventuallyAsync(async () =>
+            {
+                var st = await grain.InspectStateAsync();
+                return st.PendingOutbox.Count == 0 && effectHost.Dispatched.Count == 1;
+            }, "retried envelope outbox to drain");
+            await EventuallyAsync(async () => await reminders.ReadRow(grain.GetGrainId(), OrgActorGrainBase.OutboxPendingReminder) is null,
+                "outbox reminder to unregister after drain");
+        }
+        finally
+        {
+            await host.StopAsync();
+        }
+    }
+
+    [Fact]
+    public void Issue48_OrleansIngressExecutor_CanReachStatefulActor_CoversTransitiveCascades()
+    {
+        const string src = """
+            org ReachOrg version "1.0.0" {
+              msg Kick(id: Id)
+              msg Step(id: Id)
+              msg Done(id: Id)
+              role Ops { sla: 1h on_timeout -> default_reject }
+
+              stateless actor StatelessToStateful {
+                on k: Kick from Client { emit Step(k.id) -> StatefulSink }
+              }
+
+              stateless actor StatelessOnly {
+                on k: Kick from Client { emit Done(k.id) -> External }
+              }
+
+              actor StatefulSink keyed_by(id: Id) {
+                state { count: Int = 0 }
+                on s: Step from StatelessToStateful {
+                  count = count + 1
+                  emit Done(s.id) -> External
+                }
+                on s: Step from AgentToStateful {
+                  count = count + 1
+                  emit Done(s.id) -> External
+                }
+              }
+
+              agent AgentToStateful {
+                harness { model: tier("m"), max_turns: 2 }
+                tools: []
+                decisions: []
+                receives: [Kick]
+                emits: [Step -> StatefulSink]
+                escalates_to: Ops
+                directive: "forward"
+              }
+
+              agent AgentToStatelessOnly {
+                harness { model: tier("m"), max_turns: 2 }
+                tools: []
+                decisions: []
+                receives: [Kick]
+                emits: [Kick -> StatelessOnly]
+                escalates_to: Ops
+                directive: "forward"
+              }
+            }
+            """;
+        var spec = AorgParser.Parse(src);
+
+        Assert.True(AutoOrg.Server.OrleansIngressExecutor.CanReachStatefulActor(spec, "StatefulSink"));
+        Assert.True(AutoOrg.Server.OrleansIngressExecutor.CanReachStatefulActor(spec, "StatelessToStateful"));
+        Assert.True(AutoOrg.Server.OrleansIngressExecutor.CanReachStatefulActor(spec, "AgentToStateful"));
+        Assert.False(AutoOrg.Server.OrleansIngressExecutor.CanReachStatefulActor(spec, "StatelessOnly"));
+        Assert.False(AutoOrg.Server.OrleansIngressExecutor.CanReachStatefulActor(spec, "AgentToStatelessOnly"));
     }
 }

@@ -633,7 +633,17 @@ public sealed partial class IngressInboxTests
                 Assert.Equal(HttpStatusCode.OK, sync.StatusCode);
                 var syncBody = await Body(sync);
                 Assert.Equal(("completed", "committed"), (syncBody.GetProperty("status").GetString(), syncBody.GetProperty("outcome").GetString()));
-                var output = Assert.Single(syncBody.GetProperty("externalOutputs").EnumerateArray());
+                var syncReceiptId = syncBody.GetProperty("receiptId").GetString()!;
+                JsonElement output = default;
+                await EventuallyAsync(async () =>
+                {
+                    var r = await Body(await http.GetAsync($"/v1/inbox/{syncReceiptId}"));
+                    Assert.False(r.GetProperty("outputsComplete").GetBoolean());
+                    var outs = r.GetProperty("externalOutputs").EnumerateArray().ToList();
+                    if (outs.Count != 1) return false;
+                    output = outs[0].Clone();
+                    return true;
+                }, "sync root external output to flush asynchronously");
                 Assert.Equal(("Front", "Done", 1), (output.GetProperty("sender").GetString(), output.GetProperty("msgType").GetString(),
                     output.GetProperty("payload").GetProperty("n").GetInt32()));
 
@@ -652,7 +662,12 @@ public sealed partial class IngressInboxTests
                     poll.Headers.Add("Prefer", "wait=20");
                     var receipt = await Body(await http.SendAsync(poll));
                     Assert.Equal("completed", receipt.GetProperty("status").GetString());
-                    Assert.Single(receipt.GetProperty("externalOutputs").EnumerateArray());
+                    Assert.False(receipt.GetProperty("outputsComplete").GetBoolean());
+                    await EventuallyAsync(async () =>
+                    {
+                        var r = await Body(await http.GetAsync($"/v1/inbox/{receiptId}"));
+                        return r.GetProperty("externalOutputs").GetArrayLength() == 1;
+                    }, $"receipt {receiptId} external output to flush");
                 }
                 var fields = (await Body(await http.GetAsync("/v1/state/Front/K"))).GetProperty("fields");
                 Assert.Equal((4, 4), (fields.GetProperty("last").GetInt32(), fields.GetProperty("ordered").GetInt32()));
