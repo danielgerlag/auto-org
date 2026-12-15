@@ -530,6 +530,16 @@ def file_gate(path: Path) -> threading.RLock:
         return _FILE_GATES.setdefault(str(path.resolve()), threading.RLock())
 
 
+def fsync_dir(path: Path) -> None:
+    if os.name == "nt":
+        return
+    directory = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+
+
 class JsonDirActorStateStore(ActorStateStore):
     capabilities = {**ActorStateStore.capabilities, "durability": "atomic-file"}
 
@@ -569,11 +579,7 @@ class JsonDirActorStateStore(ActorStateStore):
                     handle.flush()
                     os.fsync(handle.fileno())
                 os.replace(temporary, target)
-                directory = os.open(target.parent, os.O_RDONLY)
-                try:
-                    os.fsync(directory)
-                finally:
-                    os.close(directory)
+                fsync_dir(target.parent)
             finally:
                 temporary.unlink(missing_ok=True)
 
