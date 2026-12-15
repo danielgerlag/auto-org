@@ -113,6 +113,7 @@ public sealed class RankedResponseTests
             Assert.True(rank.Status == expected && rank.Detail.Contains(reason),
                 $"{oldText} -> {newText}: {rank.Status}: {rank.Detail}");
         }
+        Reject("msg Tick(id: Id)", "msg Tick(other: Id)", InductionStatus.Unsupported, "Tick");
         Reject("emit Tick(id) -> Job", "if false { emit Tick(id) -> Job }", InductionStatus.NotInductive, "same-key");
         Reject("if remaining > 0 { emit Tick(id) -> Job }", "", InductionStatus.NotInductive, "same-key");
         Reject("Tick(id) -> Job", "Tick(\"B\") -> Job", InductionStatus.Unsupported, "same-key");

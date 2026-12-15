@@ -22,6 +22,9 @@ internal static class RankedResponseProver
             return (InductionStatus.Unsupported, "Expected one stateful Id-keyed actor with Int/Bool state, one atomic handler per message and no agents, roles or domains.");
 
         var progress = ranking.FairDelivery;
+        if (spec.Messages.Single(m => m.Name == progress).Fields is not [var progressKey] || progressKey != keyField)
+            return (InductionStatus.Unsupported, $"Progress message {progress} must carry only the actor key '{keyField.Name}: Id'.");
+
         var invariants = spec.Verifications.SelectMany(v => v.Invariants).Where(i => i.TargetCollection == actor.Name).ToList();
         var script = new SmtScript();
         var enc = new SymbolicEncoder(spec, script);
@@ -57,7 +60,7 @@ internal static class RankedResponseProver
                 message.Fields.DistinctBy(f => f.Name).Count() != message.Fields.Count ||
                 !message.Fields.Contains(keyField) || message.Fields.Any(f => f != keyField && f.TypeName is not ("Int" or "Bool")) ||
                 handler.ParamName == keyField.Name || actor.StateFields.Any(f => f.Name == handler.ParamName) ||
-                (consumes && (message.Fields.Count != 1 || handler.AllowedSources is not [var sender] || sender != actor.Name)))
+                (consumes && (handler.AllowedSources is not [var sender] || sender != actor.Name)))
                 return (InductionStatus.Unsupported, $"Expected typed keyed inputs and a key-only self-message for {progress}; check {handler.MsgType}.");
 
             CheckBody(handler.Body, actor, progress);
