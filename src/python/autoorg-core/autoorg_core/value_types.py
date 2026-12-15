@@ -73,11 +73,14 @@ def coerce(value: Any, type_name: str | None) -> Any:
 
 
 def _decl_type_name(decl: Mapping[str, Any]) -> str | None:
-    t = decl.get("typeName")
-    if t:
-        return t
-    raw_t = decl.get("type")
-    return raw_t if isinstance(raw_t, str) else (raw_t or {}).get("name")
+    if decl.get("typeName"):
+        return decl["typeName"]
+    raw_type = decl.get("type")
+    if isinstance(raw_type, str):
+        return raw_type
+    if isinstance(raw_type, Mapping):
+        return raw_type.get("name")
+    return None
 
 
 def coerce_fields(values: Mapping[str, Any], decls: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
