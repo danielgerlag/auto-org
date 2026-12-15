@@ -662,7 +662,7 @@ public static partial class OrgModelChecker
         var env = curr.Mailbox[mi];
         int cls = ctx.Fairness.Agent[agent.Name];
         var inbound = new TraceMessage(env.Sender, agent.Name, env.MsgType, env.Payload);
-        var corrKey = env.Payload.Values.FirstOrDefault()?.ToString() ?? "global";
+        var corrKey = OrgStepKernel.InferCorrelationKey(ctx.Msgs.GetValueOrDefault(env.MsgType), env.Payload);
         var baseNext = curr.Clone();
         baseNext.Mailbox.RemoveAt(mi);
 

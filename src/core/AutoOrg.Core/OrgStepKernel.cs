@@ -113,6 +113,17 @@ public sealed class OrgStepKernel
             ? kv.ToString()!
             : SingletonKey;
 
+    public const string GlobalCorrelationKey = "global";
+
+    public static string? CorrelationKeyField(MsgDecl? message) =>
+        message?.Fields.FirstOrDefault(f => f.TypeName == "Id")?.Name;
+
+    /// <summary>Infers a correlation key when there is no runtime correlation ID to use.</summary>
+    public static string InferCorrelationKey(MsgDecl? message, IReadOnlyDictionary<string, object?> payload) =>
+        CorrelationKeyField(message) is { } field && payload.GetValueOrDefault(field) is string { Length: > 0 } key
+            ? key
+            : GlobalCorrelationKey;
+
     private readonly OrgSpec _spec;
     private readonly Dictionary<string, ToolDecl> _tools;
     private readonly Dictionary<string, ExternFnDecl> _externs;

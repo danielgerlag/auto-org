@@ -157,16 +157,19 @@ public sealed class EngineDifferentialFuzzTests
         Assert.Equal(new EngineVerdict(false, "SafetyInvariant", "NeverHandled", 2), tlc);
     }
 
-    [Fact]
-    public void Tla_AgentEscalation_MarksTheInboundCorrelationId_LikeTheBfsChecker()
+    [Theory]
+    [InlineData("priority: Int, id: Id", "3", 1, "", "voluntary")]
+    [InlineData("priority: Int, id: Id", "3", 0, "", "max_agent_steps")]
+    [InlineData("priority: Int, id: Id", "3", 1, "budget Cap { max_tokens_per_correlation: 1 on_exceeded: escalate(R) }", "budget:Cap")]
+    [InlineData("priority: Str", "\"K1\"", 1, "", null)]
+    public void AgentEscalation_UsesTheDeclaredInboundId(string fields, string priority, int maxAgentSteps, string budget, string? reason)
     {
-        // The world feeds the agent directly, so its inbound message routes as "__singleton__"; the escalation must
-        // still mark K1 (the payload's first field), which TLA+ used to miss.
-        const string src = """
+        var src = $$"""
             org AgentEscKey version "1.0" {
-              msg Job(id: Id)
+              msg Job({{fields}})
               msg Done(id: Id)
               role R { sla: 1h on_timeout -> default_reject }
+              {{budget}}
               agent G {
                 harness { model: tier("m"), max_turns: 2 }
                 memory_groups: []
@@ -182,7 +185,7 @@ public sealed class EngineDifferentialFuzzTests
                 on d: Done from G { done = true }
               }
               verify V {
-                bounds { Id: {"K1"} MaxMailboxes: {2} MaxAgentSteps: {1} MaxWorldInputsPerKey: {1} }
+                bounds { Id: {"K1"} priority: { {{priority}} } MaxMailboxes: {2} MaxAgentSteps: { {{maxAgentSteps}} } MaxWorldInputsPerKey: {1} }
                 world_emit Feed : Job -> G
                 invariant NeverEscalated: always forall a in A: !a.escalated
               }
@@ -190,13 +193,18 @@ public sealed class EngineDifferentialFuzzTests
             """;
         var spec = AorgParser.Parse(src);
         var bfs = OrgModelChecker.Verify(spec, spec.Verifications[0]);
-        Assert.False(bfs.Passed);
-        Assert.Equal("NeverEscalated", bfs.ViolatedProperty);
+        Assert.Equal(reason is null, bfs.Passed);
+        if (reason is not null)
+        {
+            Assert.Equal("NeverEscalated", bfs.ViolatedProperty);
+            Assert.Contains(bfs.CounterexampleTrace!, s => s.Event is AgentEscalateEvent e && e.Reason == reason);
+        }
 
         if (!TlcRunner.IsAvailable()) return;
         var tlc = Tlc(spec);
-        Assert.False(tlc.Passed, tlc.RawOutput);
-        Assert.Contains("Inv_NeverEscalated", tlc.ViolatedProperty);
+        Assert.True(tlc.Passed == (reason is null), tlc.RawOutput);
+        if (reason is not null)
+            Assert.Contains("Inv_NeverEscalated", tlc.ViolatedProperty);
     }
 
     [Fact]
