@@ -247,7 +247,10 @@ public static partial class OrgModelChecker
     {
         if (report.MonitorViolation is { } monitor) return monitor;
         if (report.Passed || report.FailureKind is not ("SafetyInvariant" or "TemporalLiveness")) return null;
-        var prop = verify.Invariants.Concat(verify.Temporals).FirstOrDefault(p => p.Name == report.ViolatedProperty);
+        var declarations = report.FailureKind == "SafetyInvariant" ? verify.Invariants : verify.Temporals;
+        var prop = report.ViolatedPropertyIndex is { } index
+            ? declarations.ElementAtOrDefault(index)
+            : declarations.FirstOrDefault(p => p.Name == report.ViolatedProperty);
         if (prop is null) return null;
 
         var final = report.CounterexampleTrace is { Count: > 0 } trace && trace[^1].Context is BfsStepContext ctx

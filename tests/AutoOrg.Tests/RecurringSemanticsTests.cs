@@ -263,6 +263,36 @@ public sealed class RecurringSemanticsTests
         """;
 
     [Fact]
+    public void MutationScoringRecognizesDeadlineAndPrecedenceWitnesses()
+    {
+        var spec = AorgParser.Parse("""
+            org Jobs version "1" {
+              msg Start(id: Id)
+              msg Approved(id: Id)
+              msg Finish(id: Id)
+              msg Paid(id: Id)
+              actor Job keyed_by(id: Id) {
+                state { started: Bool = false ready: Bool = false }
+                on s: Start from Client {
+                  started = true ready = true
+                  emit Approved(s.id) -> External
+                  emit Finish(s.id) -> Job
+                }
+                on f: Finish from Job { emit Paid(f.id) -> External }
+              }
+              verify V {
+                world_emit Client : Start -> Job
+                temporal Ready: forall j in Job: whenever j.started eventually j.ready within 0 steps
+                temporal Order: Paid must_be_preceded_by Approved matching id
+              }
+            }
+            """);
+        var mutations = MutationTester.Run(spec, new MutationOptions(new HashSet<string> { SpecMutator.DropAssign, SpecMutator.DropEmit }));
+        Assert.Contains(mutations.Outcomes, m => m is { Status: "killed", KilledBy: "V.Ready" });
+        Assert.Contains(mutations.Outcomes, m => m is { Status: "killed", KilledBy: "V.Order" });
+    }
+
+    [Fact]
     public void OnlyExhaustiveRunsClassifyNeverTriggeredClaims()
     {
         var spec = AorgParser.Parse(Mixed);
@@ -279,6 +309,43 @@ public sealed class RecurringSemanticsTests
         Assert.Equal("StateLimitExceeded", limited.FailureKind);
         Assert.Empty(limited.Coverage!.TriggerCounts);
         Assert.DoesNotContain(limited.Warnings!, w => w.Contains("never occurred"));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void FailedMonitorDoesNotBorrowTheLegacyTemporalIndex(bool loop)
+    {
+        var source = Mixed.Replace("whenever false eventually j.active", "whenever j.active eventually !j.active");
+        if (loop)
+            source = source.Replace("active = true }", "active = true emit End(s.id) -> Job } on e: End from Job { emit End(e.id) -> Job }");
+        var spec = AorgParser.Parse(source);
+        var verify = spec.Verifications.Single();
+        var report = OrgModelChecker.Verify(spec, verify);
+        Assert.Equal(loop, report.ExploredAllStates);
+        Assert.Null(report.ViolatedPropertyIndex);
+        Assert.Equal("Idle", report.MonitorViolation!.Property);
+        var results = ProofCertifier.BoundedResults(verify, report).ToDictionary(p => p.Name);
+        Assert.Equal("violated", results["Idle"].Result);
+        Assert.Equal(loop ? 2 : (int?)null, results["Idle"].TriggerCount);
+        Assert.Equal(loop ? "proved" : "skipped", results["Started"].Result);
+        Assert.Equal(loop ? false : (bool?)null, results["Started"].HoldsInitially);
+        Assert.Equal(loop ? "proved" : "skipped", results["Order"].Result);
+    }
+
+    [Fact]
+    public void LegacyWitnessSkipsUnexaminedResponseCyclesEvenWithPositiveCoverage()
+    {
+        var spec = AorgParser.Parse(Mixed.Replace("temporal Immediate:", "temporal Started: eventually false temporal Immediate:"));
+        var verify = spec.Verifications.Single();
+        var report = OrgModelChecker.Verify(spec, verify);
+        Assert.Equal(1, report.ViolatedPropertyIndex);
+        Assert.Collection(ProofCertifier.BoundedResults(verify, report),
+            first => Assert.Equal("proved", first.Result),
+            second => Assert.Equal("violated", second.Result),
+            triggered => Assert.True(triggered is { Result: "skipped", TriggerCount: 2 }),
+            idle => Assert.True(idle is { Result: "vacuous", TriggerCount: 0 }),
+            order => Assert.True(order is { Result: "vacuous", TriggerCount: 0 }));
     }
 
     [Fact]

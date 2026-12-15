@@ -15,11 +15,12 @@ public sealed record SpecMutant(
     OrgSpec Spec)
 {
     public string Description => $"{Context}: `{Original}` → `{Mutated}`";
+    public string Coverage => SpecMutator.CoverageFor(Operator);
 }
 
 /// <summary>
-/// Outcome of verifying one mutant. <c>killed</c> = some check failed (the spec's properties have teeth),
-/// <c>survived</c> = every check still passed (weak invariant or bounds), <c>inconclusive</c> = state budget exhausted,
+/// Outcome of verifying one mutant. <c>killed</c> = a property failed,
+/// <c>survived</c> = every check still passed, <c>inconclusive</c> = invalid mutant or incomplete check,
 /// <c>error</c> = the mutant could not be checked.
 /// </summary>
 public sealed record MutantOutcome(SpecMutant Mutant, string Status, string? KilledBy, string? Detail, long ElapsedMs)
@@ -27,6 +28,8 @@ public sealed record MutantOutcome(SpecMutant Mutant, string Status, string? Kil
     /// <summary>Generic guidance for a surviving mutant, keyed by mutation operator.</summary>
     public string? Hint => Status != "survived" ? null : SpecMutator.SurvivorHint(Mutant.Operator);
 }
+
+public sealed record MutationCoverageGap(string Operator, string Context, string Original, SourceSpan? Location, string Reason);
 
 public sealed record MutationReport(
     bool BaselinePassed,
@@ -36,10 +39,13 @@ public sealed record MutationReport(
 {
     public int Killed => Outcomes.Count(o => o.Status == "killed");
     public int Survived => Outcomes.Count(o => o.Status == "survived");
-    public int Inconclusive => Outcomes.Count(o => o.Status is "inconclusive" or "error");
+    public int Inconclusive => Outcomes.Count - Killed - Survived;
+    public int TotalMutants { get; init; } = Outcomes.Count;
+    public IReadOnlyList<MutationCoverageGap> Unsupported { get; init; } = [];
+    public bool Complete => BaselinePassed && TotalMutants > 0 && Outcomes.Count == TotalMutants && Inconclusive == 0 && Unsupported.Count == 0;
 
-    /// <summary>Killed / (killed + survived), in percent. 100 when there is nothing to score.</summary>
-    public double Score => Killed + Survived == 0 ? 100.0 : Math.Round(100.0 * Killed / (Killed + Survived), 1);
+    /// <summary>Only score a complete, nonempty run. Missing evidence is not protection.</summary>
+    public double? Score => Complete ? Math.Round(100.0 * Killed / Outcomes.Count, 1) : null;
 }
 
 public sealed record MutationOptions(
@@ -54,7 +60,7 @@ public sealed record MutationOptions(
 /// decision-table rows); `verify` blocks, bounds, and properties are never touched, so a surviving mutant means the
 /// properties/bounds cannot tell the mutated behavior apart from the original.
 /// </summary>
-public static class SpecMutator
+public static partial class SpecMutator
 {
     public const string DropRequire = "drop-require";
     public const string DropStashUntil = "drop-stash-until";
@@ -67,22 +73,46 @@ public static class SpecMutator
     public const string RelationalInvert = "relational-invert";
     public const string SwapLogical = "swap-logical";
     public const string OffByOne = "off-by-one";
+    public const string ChangeToolArgument = "change-tool-argument";
+    public const string DuplicateToolCall = "duplicate-tool-call";
+    public const string DropApprovalRequirement = "drop-approval-requirement";
+    public const string ChangeApprovalPayload = "change-approval-payload";
+    public const string StaleRevision = "stale-revision";
+    public const string ChangeRecipient = "change-recipient";
+    public const string ReorderActions = "reorder-actions";
 
     public static readonly IReadOnlyList<string> AllOperators =
     [
         DropRequire, DropStashUntil, DropRequestApproval, DropEmit, DropEscalate, DropAssign,
-        NegateIf, RelationalBoundary, RelationalInvert, SwapLogical, OffByOne
+        NegateIf, RelationalBoundary, RelationalInvert, SwapLogical, OffByOne,
+        ChangeToolArgument, DuplicateToolCall, DropApprovalRequirement, ChangeApprovalPayload,
+        StaleRevision, ChangeRecipient, ReorderActions
     ];
+
+    public static string CoverageFor(string op) => op switch
+    {
+        ChangeToolArgument or DuplicateToolCall or ReorderActions => "effect",
+        DropRequestApproval or DropApprovalRequirement or ChangeApprovalPayload or StaleRevision => "approval-or-freshness",
+        DropEmit or ChangeRecipient or DropEscalate => "delivery",
+        _ => "actor-state"
+    };
 
     public static string? SurvivorHint(string op) => op switch
     {
-        DropRequire or DropStashUntil => "No property depends on this guard: add an invariant it protects (or delete the guard if it is truly redundant).",
-        DropRequestApproval => "Nothing requires this approval to happen: add an invariant tying the guarded effect to the role's approval.",
-        DropEmit => "No property observes this message's downstream effect: add a temporal (`eventually`) or invariant over the receiver's state.",
-        DropEscalate => "Escalation is never checked: add a property over `escalated` for the conditions that must escalate.",
-        DropAssign => "No property constrains this field update: assert the field's expected value or relationship.",
+        ChangeToolArgument => "Check the committed tool arguments against the authorized payload in an outbox test. Actor-state invariants do not observe the actual arguments.",
+        DuplicateToolCall => "Check the number of committed calls per operation in an outbox test. Actor state alone cannot establish exactly-once effects.",
+        DropApprovalRequirement => "Exercise the missing-role case and assert the action requires every authorized role for this revision.",
+        ChangeApprovalPayload => "Compare the requested hash with the intended payload in an outbox test; check a returned approval matches the current revision.",
+        StaleRevision => "Exercise two distinct revisions and assert that a stale response cannot authorize the current action.",
+        ChangeRecipient => "Assert delivery at the intended receiver and check the actual destination in an outbox test.",
+        ReorderActions => "Check the dependent values and order in the committed outbox, not just the final actor state.",
+        DropRequire or DropStashUntil => "Exercise the rejected input and add an actor-state invariant the guard protects.",
+        DropRequestApproval => "Check the approval request in the outbox and require progress on the approval path; a safety invariant may pass when the action never occurs.",
+        DropEmit => "Add a temporal (`eventually`) or invariant over the receiver's state, or check external delivery in an outbox test.",
+        DropEscalate => "Exercise the escalation path and assert `escalated` under the conditions that require it.",
+        DropAssign => "Assert the actor field's expected value or relationship.",
         NegateIf => "Both branches look the same to the properties: assert what distinguishes the then/else behavior.",
-        RelationalBoundary or OffByOne => "Bounds never exercise the boundary: add the boundary value and its neighbours (e.g. N-1, N, N+1) to the verify `bounds`.",
+        RelationalBoundary or OffByOne => "Check the property at the boundary and include its neighbours (N-1, N, N+1) in the verify `bounds`.",
         RelationalInvert or SwapLogical => "The properties do not constrain this condition: strengthen an invariant over the behavior it gates.",
         _ => null
     };
@@ -99,7 +129,8 @@ public static class SpecMutator
 
     private sealed record Mutation(string Operator, string Original, string Mutated);
 
-    public static IReadOnlyList<SpecMutant> Generate(OrgSpec spec, IReadOnlySet<string>? operators = null)
+    public static IReadOnlyList<SpecMutant> Generate(OrgSpec spec, IReadOnlySet<string>? operators = null,
+        Action<MutationCoverageGap>? onUnsupported = null)
     {
         bool On(string op) => operators is null || operators.Contains(op);
         var mutants = new List<SpecMutant>();
@@ -113,14 +144,14 @@ public static class SpecMutator
             for (int hi = 0; hi < actor.Handlers.Count; hi++)
             {
                 var handler = actor.Handlers[hi];
-                var context = $"{actor.Name}.on {DisplayMsgType(handler)}";
-                foreach (var (newBody, m, origStmt) in MutateStmts(handler.Body, On))
+                var scope = new HandlerScope(spec, actor, handler, onUnsupported);
+                foreach (var (newBody, m, origStmt) in MutateStmts(handler.Body, On, scope))
                 {
                     var newHandlers = actor.Handlers.ToList();
                     newHandlers[hi] = handler with { Body = newBody };
                     var newActors = spec.Actors.ToList();
                     newActors[ai] = actor with { Handlers = newHandlers };
-                    Add(m, context, AorgSourceMap.Get(origStmt) ?? AorgSourceMap.Get(handler), spec with { Actors = newActors });
+                    Add(m, scope.Context, AorgSourceMap.Get(origStmt) ?? AorgSourceMap.Get(handler), spec with { Actors = newActors });
                 }
             }
         }
@@ -136,6 +167,10 @@ public static class SpecMutator
                     Add(m, context, AorgSourceMap.Get(row), WithRow(spec, di, ri, row with { Condition = cond }));
                 foreach (var (res, m) in MutateExpr(row.Result, On).Where(x => x.M.Operator == OffByOne))
                     Add(m, context, AorgSourceMap.Get(row), WithRow(spec, di, ri, row with { Result = res }));
+                if (On(DropApprovalRequirement) && dec.ReturnType == "Set<Role>" && row.Result is SetLiteralExpr roles)
+                    foreach (var reduced in RemoveRole(roles))
+                        Add(new Mutation(DropApprovalRequirement, AorgSyntax.Print(roles), AorgSyntax.Print(reduced)),
+                            context, AorgSourceMap.Get(row), WithRow(spec, di, ri, row with { Result = reduced }));
             }
         }
         return mutants;
@@ -154,7 +189,7 @@ public static class SpecMutator
     }
 
     private static IEnumerable<(IReadOnlyList<ActorStmt> Body, Mutation M, ActorStmt Origin)> MutateStmts(
-        IReadOnlyList<ActorStmt> body, Func<string, bool> on)
+        IReadOnlyList<ActorStmt> body, Func<string, bool> on, HandlerScope scope)
     {
         for (int i = 0; i < body.Count; i++)
         {
@@ -179,6 +214,25 @@ public static class SpecMutator
             };
             if (dropOp is not null && on(dropOp))
                 yield return (Replace(null), new Mutation(dropOp, AorgSyntax.Print(st), "(removed)"), st);
+
+            foreach (var (op, changed) in scope.MutateAction(st, on))
+                yield return (Replace(changed), new Mutation(op, AorgSyntax.Print(st), AorgSyntax.Print(changed)), st);
+
+            if (on(DuplicateToolCall) && scope.IsIrreversible(st))
+            {
+                var copy = body.ToList();
+                copy.Insert(i + 1, st);
+                var call = AorgSyntax.Print(st);
+                yield return (copy, new Mutation(DuplicateToolCall, call, $"{call}; {call}"), st);
+            }
+            if (on(ReorderActions) && i + 1 < body.Count && scope.Dependent(st, body[i + 1]))
+            {
+                var copy = body.ToList();
+                (copy[i], copy[i + 1]) = (copy[i + 1], copy[i]);
+                var first = AorgSyntax.Print(st);
+                var second = AorgSyntax.Print(body[i + 1]);
+                yield return (copy, new Mutation(ReorderActions, $"{first}; {second}", $"{second}; {first}"), st);
+            }
 
             switch (st)
             {
@@ -214,9 +268,9 @@ public static class SpecMutator
                     }
                     foreach (var (e, m) in MutateExpr(ifs.Condition, on))
                         yield return (Replace(ifs with { Condition = e }), m, st);
-                    foreach (var (thenB, m, origin) in MutateStmts(ifs.ThenBranch, on))
+                    foreach (var (thenB, m, origin) in MutateStmts(ifs.ThenBranch, on, scope))
                         yield return (Replace(ifs with { ThenBranch = thenB }), m, origin);
-                    foreach (var (elseB, m, origin) in MutateStmts(ifs.ElseBranch, on))
+                    foreach (var (elseB, m, origin) in MutateStmts(ifs.ElseBranch, on, scope))
                         yield return (Replace(ifs with { ElseBranch = elseB }), m, origin);
                     break;
             }
@@ -294,13 +348,14 @@ public static class MutationTester
         if (verifies.Count == 0)
             return new MutationReport(false, "Spec has no `verify` blocks to test mutants against.", [], sw.ElapsedMilliseconds);
 
-        var mutants = SpecMutator.Generate(spec, options.Operators).Take(options.MaxMutants).ToList();
+        var unsupported = new List<MutationCoverageGap>();
+        var mutants = SpecMutator.Generate(spec, options.Operators, unsupported.Add);
         var results = new ConcurrentDictionary<int, MutantOutcome>();
         var po = new ParallelOptions
         {
             MaxDegreeOfParallelism = options.MaxDegreeOfParallelism > 0 ? options.MaxDegreeOfParallelism : Environment.ProcessorCount
         };
-        Parallel.ForEach(mutants, po, mutant =>
+        Parallel.ForEach(mutants.Take(options.MaxMutants), po, mutant =>
         {
             var msw = Stopwatch.StartNew();
             var (status, killedBy, detail) = Check(mutant.Spec, verifies, options.MaxStates);
@@ -310,7 +365,11 @@ public static class MutationTester
         });
 
         var ordered = results.Values.OrderBy(o => o.Mutant.Id).ToList();
-        return new MutationReport(true, null, ordered, sw.ElapsedMilliseconds);
+        return new MutationReport(true, null, ordered, sw.ElapsedMilliseconds)
+        {
+            TotalMutants = mutants.Count,
+            Unsupported = unsupported
+        };
     }
 
     /// <summary>Runs the `aorg verify` pipeline; "survived" means everything passed.</summary>
@@ -320,27 +379,35 @@ public static class MutationTester
         {
             var staticErr = StaticAnalyzer.Analyze(spec).FirstOrDefault(d => d.Severity == "ERROR");
             if (staticErr is not null)
-                return ("killed", $"static:{staticErr.Code}", staticErr.Message);
+                return ("inconclusive", null, $"static:{staticErr.Code}: {staticErr.Message}");
 
             var proof = DecisionIntervalProver.VerifyAll(spec).FirstOrDefault(p => !p.Proved);
             if (proof is not null)
-                return ("killed", $"decision:{proof.DecisionName}.{proof.PropertyName}", proof.Counterexample);
+                return ("inconclusive", null, $"decision:{proof.DecisionName}.{proof.PropertyName}: {proof.Counterexample}");
 
             foreach (var v in verifies)
             {
-                if (spec.Domains.Count > 0)
+                var comp = spec.Domains.Count > 0 ? CompositionalVerifier.Verify(spec, v, maxStates) : null;
+                if (comp is { Passed: false })
                 {
-                    var comp = CompositionalVerifier.Verify(spec, v);
                     if (comp.UnsupportedReason is { } unsupported)
-                        return ("inconclusive", $"{v.Name}:compositional", unsupported);
-                    if (!comp.Passed)
-                        return ("killed", $"{v.Name}:compositional", string.Join(", ", comp.UnmatchedAssumptions));
+                        return ("inconclusive", null, $"{v.Name}:compositional: {unsupported}");
+                    foreach (var domain in comp.Domains.Where(d => !d.Passed))
+                    {
+                        if (domain.FailureKind is not ("SafetyInvariant" or "TemporalLiveness"))
+                            return ("inconclusive", null, $"{v.Name}:{domain.DomainName}: {domain.FailureKind}: {domain.ViolatedProperty}");
+                    }
+                    if (comp.Domains.FirstOrDefault(d => !d.Passed) is { } failed)
+                        return ("killed", $"{v.Name}:{failed.DomainName}.{failed.ViolatedProperty}", failed.FailureKind);
                 }
 
+                // Summed domain maxima may not be jointly reachable. Look for a whole-spec witness first.
                 var rep = OrgModelChecker.Verify(spec, v, maxStates);
+                if (rep.Passed && comp is { Passed: false })
+                    return ("inconclusive", null, $"{v.Name}:compositional: {string.Join(", ", comp.UnmatchedAssumptions)}");
                 if (rep.Passed) continue;
-                if (rep.FailureKind == "StateLimitExceeded")
-                    return ("inconclusive", $"{v.Name}", rep.ViolatedProperty);
+                if (rep.FailureKind is not ("SafetyInvariant" or "TemporalLiveness" or "TemporalDeadline" or "TemporalPrecedence"))
+                    return ("inconclusive", null, $"{v.Name}: {rep.FailureKind}: {rep.ViolatedProperty}");
                 var trace = rep.CounterexampleTrace is { Count: > 0 } t ? $" (counterexample: {t.Count} steps)" : "";
                 return ("killed", $"{v.Name}.{rep.ViolatedProperty}", $"{rep.FailureKind}{trace}");
             }

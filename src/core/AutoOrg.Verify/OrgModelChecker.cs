@@ -51,6 +51,11 @@ public sealed record VerificationReport(
     IReadOnlyDictionary<string, double>? CounterexampleTunables = null)
 {
     public ViolationExplanation? MonitorViolation { get; init; }
+    /// <summary>Zero-based index for legacy invariant or eventually failures. Monitor names must be unique.</summary>
+    public int? ViolatedPropertyIndex { get; init; }
+    public IReadOnlyDictionary<string, string>? EffectiveLimits { get; init; }
+    public bool ExploredAllStates => Passed || FailureKind == "Vacuity"
+        || (FailureKind == "TemporalLiveness" && (MonitorViolation is null || LoopStartIndex is not null));
 }
 // LoopStartIndex: for a `TemporalLiveness` lasso, the index into CounterexampleTrace of the first step of the loop; the
 // trace's last step returns to the state reached just before that step. Null for terminal (deadlock) witnesses.
@@ -100,9 +105,7 @@ public static partial class OrgModelChecker
         warnings.AddRange(cov.Limits.Select(l => $"Bound: {l}"));
         warnings.AddRange(rep.Warnings ?? []);
         // Coverage only means something when the whole bounded state space was explored.
-        bool exhaustive = rep.Passed || (rep.FailureKind == "TemporalLiveness"
-            && (rep.MonitorViolation is null || rep.LoopStartIndex is not null));
-        if (exhaustive)
+        if (rep.ExploredAllStates)
             warnings.AddRange(coverage.Findings);
         else
             coverage = coverage with { Findings = [], VacuousInvariants = [], VacuousTemporals = [], TriggerCounts = new Dictionary<string, int>() };

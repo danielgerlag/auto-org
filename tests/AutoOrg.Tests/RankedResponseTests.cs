@@ -33,6 +33,8 @@ public sealed class RankedResponseTests
         Assert.Equal(("Jobs", "Drains", "proved", "unbounded", "induction"),
             (rank.Verify, rank.Name, rank.Result, rank.Scope, rank.Engine));
         Assert.Equal(new ResponseRanking("remaining", "Tick"), rank.Ranking);
+        Assert.Equal("Proved", rank.InductionStatus);
+        Assert.Contains("fair_delivery Tick", rank.Detail);
         Assert.False(rank.FuzzValidated);
         Assert.Equal(ProofTiers.StrictFormal, cert.Tier);
         using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
@@ -122,7 +124,10 @@ public sealed class RankedResponseTests
         var source = Source.Replace("remaining = remaining - 1", "if remaining < 100 { remaining = remaining - 1 }");
         var cert = ProofCertifier.Certify(AorgParser.Parse(source), "induction").Certificate!;
         Assert.Equal("proved", Assert.Single(cert.Properties, p => p.Kind == "response").Result);
-        Assert.Equal("skipped", Assert.Single(cert.Properties, p => p.Kind == "ranked_response").Result);
+        var rank = Assert.Single(cert.Properties, p => p.Kind == "ranked_response");
+        Assert.Equal("skipped", rank.Result);
+        Assert.Equal("NotInductive", rank.InductionStatus);
+        Assert.Contains("strictly decrease", rank.Detail);
         var broken = AorgParser.Parse(source.Replace("{0, 3}", "{100}"));
         var failure = OrgModelChecker.Verify(broken, broken.Verifications.Single());
         Assert.False(failure.Passed);

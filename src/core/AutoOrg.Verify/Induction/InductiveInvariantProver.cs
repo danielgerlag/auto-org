@@ -123,6 +123,7 @@ public sealed record InductionObligation(
     public bool Holds => Status is InductionStatus.Proved or InductionStatus.ProvedWithLemmas;
     [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
     public ResponseRanking? Ranking { get; init; }
+    public bool? FuzzValidated { get; init; }
 }
 
 public sealed record InductionReport(
@@ -136,6 +137,7 @@ public sealed record InductionReport(
     int SolverQueries)
 {
     public bool Passed => SolverAvailable && Obligations.All(o => o.Holds);
+    public IReadOnlyList<string> OutsideFragmentReasons { get; init; } = [];
 }
 
 /// <summary>Context handed to an optional (e.g. LLM-backed) lemma proposer. Proposals are never trusted: each is parsed, encoded and solver-checked.</summary>
@@ -281,7 +283,10 @@ public static class InductiveInvariantProver
         }
 
         sw.Stop();
-        return new InductionReport(spec.Name, true, solver.Description, obligations, boundedOnly, notes, sw.ElapsedMilliseconds, ctx.Queries);
+        var outside = InductionFuzzFragment.OutsideReasons(spec);
+        return new InductionReport(spec.Name, true, solver.Description,
+            obligations.Select(o => o.Holds ? o with { FuzzValidated = InductionFuzzFragment.Covers(spec, o, outside) } : o).ToList(),
+            boundedOnly, notes, sw.ElapsedMilliseconds, ctx.Queries) { OutsideFragmentReasons = outside };
     }
 
     internal static string? DomainOf(OrgSpec spec, string actorOrAgent)
