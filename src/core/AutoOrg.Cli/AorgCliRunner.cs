@@ -348,6 +348,9 @@ public static class AorgCliRunner
     private static async Task<int> CmdVerifyAsync(string[] args, TextWriter stdout, TextWriter stderr, CliTheme t, CliTheme et)
     {
         if (args.Length < 1) { stderr.WriteLine("Usage: aorg verify <spec.aorg> [--emit-tla <dir>] [--emit-test <dir>] [--backend bfs|tlc|apalache|z3|induction] [--fail-on-vacuity] [--show-domains] [--trace-json <file>] [--mutate]"); return 1; }
+        var backend = (GetOption(args, "--backend") ?? "bfs").ToLowerInvariant();
+        if ((backend != "induction" || args.Contains("--mutate")) && args.Any(a => a is "--emit-smt" or "--check-smt" or "--alethe"))
+            throw new ArgumentException("SMT artifacts require aorg prove or aorg verify --backend induction without --mutate.");
         if (args.Contains("--mutate"))
             return AorgMutateCommand.Run(args.Where(a => a != "--mutate").ToArray(), stdout, stderr, t, et);
         var specPath = args[0];
@@ -356,7 +359,6 @@ public static class AorgCliRunner
         var failOnVacuity = args.Contains("--fail-on-vacuity");
         var showDomains = args.Contains("--show-domains");
         var traceJsonPath = GetOption(args, "--trace-json");
-        var backend = (GetOption(args, "--backend") ?? "bfs").ToLowerInvariant();
         if (backend is not ("bfs" or "tlc" or "apalache" or "z3" or "induction"))
         {
             stderr.WriteLine($"Unsupported --backend '{backend}'. Expected bfs, tlc, apalache, z3, or induction.");
@@ -535,7 +537,7 @@ public static class AorgCliRunner
         if (backend == "induction")
         {
             stdout.WriteLine(t.Dim("  Running unbounded inductive proofs..."));
-            if (ProveCommand.Run(spec, ProveCommand.ParseOptions(args, GetOption, stderr), stdout, stderr, t, et, json: false) != 0)
+            if (ProveCommand.Run(spec, args, GetOption, stdout, stderr, t, et, json: false) != 0)
                 return 1;
         }
 
@@ -556,7 +558,7 @@ public static class AorgCliRunner
             stderr.WriteLine($"{et.Fail("FAIL:")} Static analysis errors detected.");
             return 1;
         }
-        return ProveCommand.Run(spec, ProveCommand.ParseOptions(args, GetOption, stderr), stdout, stderr, t, et, json);
+        return ProveCommand.Run(spec, args, GetOption, stdout, stderr, t, et, json);
     }
 
     private static async Task<int> CmdBuildAsync(string[] args, TextWriter stdout, TextWriter stderr, CliTheme t, CliTheme et)
