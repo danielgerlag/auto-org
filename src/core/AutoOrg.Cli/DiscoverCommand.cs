@@ -1,0 +1,52 @@
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using AutoOrg.Core;
+using AutoOrg.Verify;
+
+namespace AutoOrg.Cli;
+
+internal static class DiscoverCommand
+{
+    public const string Usage =
+        "aorg discover <spec.aorg> [--max-states N] [--json]\n" +
+        "  Mine reachable states and check suggested invariants by SMT induction. Never edits or certifies the spec.\n" +
+        "  --max-states caps BFS per verify block (default 10000). --json emits the advisory report.";
+
+    public static int Run(OrgSpec spec, string[] args, TextWriter stdout, TextWriter stderr, bool json)
+    {
+        var maxStates = InvariantDiscovery.DefaultMaxStates;
+        for (int i = 0; i < args.Length; i++)
+        {
+            if (args[i] == "--json") continue;
+            if (args[i] == "--max-states" && i + 1 < args.Length && int.TryParse(args[++i], out maxStates) && maxStates > 0)
+                continue;
+            stderr.WriteLine("Expected --json or --max-states followed by a positive integer.\n" + Usage);
+            return 1;
+        }
+
+        var report = InvariantDiscovery.Discover(spec, maxStates);
+        if (json)
+        {
+            stdout.WriteLine(JsonSerializer.Serialize(report, new JsonSerializerOptions
+            {
+                WriteIndented = true,
+                Converters = { new JsonStringEnumConverter() }
+            }));
+            return 0;
+        }
+
+        stdout.WriteLine($"[DISCOVER] {report.OrgName}: {report.Solver} ({report.SolverQueries} solver queries)");
+        foreach (var s in report.Scenarios)
+            stdout.WriteLine($"  {s.Name}: {s.States} states, {(s.Complete ? "bounded exploration complete" : s.Failure)}");
+        foreach (var note in report.Diagnostics) stdout.WriteLine($"[NOTE] {note}");
+        foreach (var gap in report.EffectGaps)
+            stdout.WriteLine($"[REVIEW {gap.Kind}] {gap.Operation}{(gap.Actor is null ? "" : $" from {gap.Actor}")}: {gap.Advice}");
+        foreach (var item in report.Invariants)
+        {
+            stdout.WriteLine($"[{item.Evidence.ToString().ToUpperInvariant()}] {item.Declaration} ({item.Witnesses} witnesses)");
+            if (item.Evidence != DiscoveryEvidence.Proved) stdout.WriteLine($"  {item.Induction}: {item.Detail}");
+        }
+        stdout.WriteLine("Advisory only. Review declarations together, add desired ones to a verify block and rerun `aorg verify` and `aorg prove`.");
+        return 0;
+    }
+}

@@ -842,8 +842,6 @@ public static partial class OrgModelChecker
             ? $"{kv.Key}={sub.GetValueOrDefault("value") ?? sub.GetValueOrDefault("score")}(c={sub.GetValueOrDefault("confidence")})"
             : $"{kv.Key}={kv.Value}"));
 
-    [ThreadStatic] private static CoverageTracker? s_cov;
-
     /// <summary>
     /// Records which handlers, `if` branches and decision rows the exploration exercised, and which invariant implication
     /// antecedents ever held, so a PASS that only holds vacuously is reported instead of silently accepted.

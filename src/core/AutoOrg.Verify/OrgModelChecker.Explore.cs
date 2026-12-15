@@ -52,15 +52,18 @@ public static partial class OrgModelChecker
         }
     }
 
-    private static VerificationReport VerifyCore(OrgSpec spec, VerifyDecl verify, int maxStates, int? maxStatesCap = null)
+    private static VerificationReport VerifyCore(OrgSpec spec, VerifyDecl verify, int maxStates, int? maxStatesCap,
+        CoverageTracker coverage, Action<WorldState>? observe)
     {
         maxStates = IntBound(verify, "MaxStates", maxStates);
         if (maxStatesCap is int cap) maxStates = Math.Min(maxStates, cap);
         var sw = System.Diagnostics.Stopwatch.StartNew();
         var ctx = BuildContext(spec, verify);
         ctx.MaxStates = maxStates;
-        ctx.Cov = s_cov;
-        var reductions = PlanReductions(ctx);
+        ctx.Cov = coverage;
+        // Discovery observes undeclared predicates. Preserve the original input domains, but don't
+        // quotient away states that a new predicate might distinguish.
+        var reductions = observe is null ? PlanReductions(ctx) : new ReductionPlan();
         var initial = BuildInitialState(spec, verify, ctx.Msgs);
 
         if (verify.Temporals.Count > 64)
@@ -87,6 +90,7 @@ public static partial class OrgModelChecker
         // Invariants are checked when a state is first reached (like TLC), so a violation at depth d is reported before any
         // failing transition out of a depth-d state: the counterexample stays a shortest one.
         ctx.Cov?.ObserveState(initial);
+        observe?.Invoke(initial);
         if (CheckAssertions(initial, verify.Invariants) is { } violatedInitially)
             return Report(false, violatedInitially, "SafetyInvariant", []);
 
@@ -126,7 +130,10 @@ public static partial class OrgModelChecker
                 var fp = Fingerprint(ctx, reductions, s.Next, sb);
                 if (!graph.Index.TryGetValue(fp, out var ni))
                 {
+                    if (observe is not null && graph.Count >= maxStates)
+                        return Report(false, $"StateLimitExceeded (maxStates={maxStates})", "StateLimitExceeded", null);
                     ni = graph.Add(fp, ci, s.FairClass, classWords);
+                    observe?.Invoke(s.Next);
                     if (CheckAssertions(s.Next, verify.Invariants) is { } violated)
                     {
                         ctx.Cov?.ObserveState(s.Next);

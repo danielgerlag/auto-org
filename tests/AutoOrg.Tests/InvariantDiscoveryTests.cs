@@ -1,0 +1,163 @@
+using System.Text.Json;
+using AutoOrg.Cli;
+using AutoOrg.Core;
+using AutoOrg.Verify;
+using AutoOrg.Verify.Induction;
+
+namespace AutoOrg.Tests;
+
+[CollectionDefinition(nameof(DiscoveryEnvironment), DisableParallelization = true)]
+public sealed class DiscoveryEnvironment;
+
+[Collection(nameof(DiscoveryEnvironment))]
+public sealed class InvariantDiscoveryTests
+{
+    private const string Meter = """
+        org Measures version "1.0.0" {
+          msg Sample(id: Id, level: Int)
+          msg Override(id: Id)
+          actor Meter keyed_by(id: Id) {
+            state { last: Int = 0 copy: Int = 0 ready: Bool = false idle: Bool = false }
+            on s: Sample from Station {
+              require s.level > 0 && s.level <= 7
+              last = s.level
+              copy = s.level
+              ready = true
+            }
+          }
+          verify V {
+            bounds { Id: {"K"} level: {1, 6} MaxWorldInputsPerKey: {1} }
+            world_emit Station : Sample -> Meter
+          }
+        }
+        """;
+
+    [SmtSolverFact]
+    public void MinesRelationsGuardsAndThresholds_AndPrintedDeclarationsProve()
+    {
+        var spec = AorgParser.Parse(Meter);
+        var report = InvariantDiscovery.Discover(spec);
+        Assert.True(report.SolverQueries > 0);
+        Assert.Empty(spec.Verifications.Single().Invariants);
+        Assert.DoesNotContain(report.Invariants, i => i.Declaration.Contains("idle"));
+        var proved = report.Invariants.Where(i => i.Evidence == DiscoveryEvidence.Proved).ToList();
+        Assert.Contains(proved, i => i.Declaration.EndsWith("x.last == x.copy"));
+        Assert.Contains(proved, i => i.Declaration.EndsWith("x.ready implies x.last > 0"));
+        Assert.Contains(proved, i => i.Declaration.EndsWith("x.last <= 7"));
+        Assert.All(proved, i => Assert.True(i.Witnesses > 0));
+
+        var edited = AorgParser.Parse(Meter.Insert(Meter.LastIndexOf("  }", StringComparison.Ordinal),
+            string.Join("\n", proved.Select(i => i.Declaration)) + "\n"));
+        Assert.True(OrgModelChecker.Verify(edited, edited.Verifications.Single()).Passed);
+        Assert.True(InductiveInvariantProver.Prove(edited).Passed);
+    }
+
+    [SmtSolverFact]
+    public void SymbolicRefutationDropsAConjectureEvenWhenTheScenarioNeverSendsThatMessage()
+    {
+        var spec = AorgParser.Parse(Meter.Replace("on s:", "on o: Override from Admin { last = -1 }\n    on s:"));
+        var report = InvariantDiscovery.Discover(spec);
+        Assert.True(report.Scenarios.Single().Complete);
+        Assert.Contains(report.Diagnostics, d => d.Contains("refuted"));
+        Assert.DoesNotContain(report.Invariants, i => i.Declaration.EndsWith("x.last == x.copy"));
+        Assert.Contains(report.Invariants, i => i.Declaration.EndsWith("x.copy >= 0") && i.Evidence == DiscoveryEvidence.Proved);
+    }
+
+    [SmtSolverFact]
+    public void AnUndischargedImportIsConditional_NotProved()
+    {
+        var report = InvariantDiscovery.Discover(AorgParser.Parse("""
+            org Queue version "1.0.0" {
+              msg Start(id: Id)
+              msg Task(id: Id, units: Int)
+              actor Sender keyed_by(id: Id) {
+                state { sent: Bool = false }
+                on s: Start from User { sent = true emit Task(id, 2) -> Worker }
+              }
+              actor Worker keyed_by(id: Id) {
+                state { units: Int = 0 busy: Bool = false }
+                on t: Task from Sender { units = t.units busy = true }
+              }
+              domain Front { actors: [Sender] exports: [Task] guarantee Valid: forall m in Task: m.units >= 0 }
+              domain Back { actors: [Worker] imports: [Task] assume Positive: forall m in Task: m.units > 0 }
+              verify V { bounds { Id: {"K"} } world_emit User : Start -> Sender }
+            }
+            """));
+        var item = Assert.Single(report.Invariants, i => i.Declaration.EndsWith("x.busy implies x.units > 0"));
+        Assert.Equal(DiscoveryEvidence.Conditional, item.Evidence);
+        Assert.Contains("Back.Positive", item.Detail);
+    }
+
+    [Fact]
+    public async Task MissingSolverAndIncompleteExplorationAreExplicitInReadOnlyJson()
+    {
+        var previous = Environment.GetEnvironmentVariable(SmtSolverLocator.EnvVar);
+        var path = Path.GetTempFileName();
+        try
+        {
+            Environment.SetEnvironmentVariable(SmtSolverLocator.EnvVar, "none");
+            File.WriteAllText(path, Meter);
+            var output = new StringWriter();
+            var errors = new StringWriter();
+            Assert.Equal(0, await AorgCliRunner.RunAsync(["discover", path, "--json"], output, errors));
+            Assert.Equal(Meter, File.ReadAllText(path));
+            using var json = JsonDocument.Parse(output.ToString());
+            var root = json.RootElement;
+            Assert.Equal("unavailable", root.GetProperty("Solver").GetString());
+            Assert.Contains("AORG_SMT_SOLVER", root.GetProperty("Diagnostics").ToString());
+            var items = root.GetProperty("Invariants").EnumerateArray().ToList();
+            Assert.NotEmpty(items);
+            Assert.All(items, i => Assert.Equal("Bounded", i.GetProperty("Evidence").GetString()));
+            Assert.DoesNotContain(items, i => i.GetProperty("Declaration").GetString()!.EndsWith(": x.last == 0"));
+
+            var truncated = InvariantDiscovery.Discover(AorgParser.Parse(Meter.Insert(Meter.LastIndexOf('}'),
+                "verify Partial { bounds { MaxStates: {1} } }")));
+            Assert.False(truncated.Scenarios.Last().Complete);
+            Assert.NotEmpty(truncated.Invariants);
+            Assert.All(truncated.Invariants, i => Assert.Equal(DiscoveryEvidence.Suggested, i.Evidence));
+            Assert.Empty(InvariantDiscovery.Discover(AorgParser.Parse(Meter), maxStates: 1).Invariants);
+            Assert.Equal(1, await AorgCliRunner.RunAsync(["discover", path, "--max-states", "0"], output, errors));
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable(SmtSolverLocator.EnvVar, previous);
+            File.Delete(path);
+        }
+    }
+
+    [Fact]
+    public void ChecksEffectCoveragePerOperation_AndRecognizesArgumentBoundApproval()
+    {
+        const string source = """
+            org Dispatch version "1.0.0" {
+              msg Send(id: Id, size: Int)
+              role Reviewer { sla: 4h on_timeout -> default_reject }
+              tool Courier {
+                effect: external_irreversible
+                op route(id: Id, size: Int) -> Str
+                op cancel(id: Id) -> Str
+              }
+              actor Desk keyed_by(id: Id) {
+                state { size: Int = 0 }
+                on s: Send from User {
+                  size = s.size
+                  request_approval {Reviewer} on_hash effect_hash("Courier.route", id, size)
+                  if size > 0 { call Courier.route(id, size) }
+                }
+              }
+              verify V {
+                effect Consent: always on Courier.route(id, size) from Desk: size > 5 implies approved_by(Reviewer, id, size)
+              }
+            }
+            """;
+        var report = InvariantDiscovery.Discover(AorgParser.Parse(source));
+        Assert.Equal("Courier.cancel", Assert.Single(report.EffectGaps).Operation);
+        var weak = InvariantDiscovery.Discover(AorgParser.Parse(source.Replace("effect_hash(\"Courier.route\", id, size)", "id")
+            .Replace("approved_by(Reviewer, id, size)", "state.size > 0")));
+        var gap = Assert.Single(weak.EffectGaps, g => g.Operation == "Courier.route");
+        Assert.Equal("ApprovalBinding", gap.Kind);
+        Assert.Contains("effect_hash(\"Courier.route\", id, size)", gap.Advice);
+        Assert.Contains("approved_by(role, id, size)", gap.Advice);
+        Assert.Empty(weak.Invariants);
+    }
+}

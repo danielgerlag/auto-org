@@ -76,22 +76,29 @@ public static partial class OrgModelChecker
     /// <param name="maxStates">Default state budget; the verify block's `MaxStates` bound overrides it.</param>
     /// <param name="maxStatesCap">Hard cap on the budget, applied after `MaxStates` (e.g. an editor that must stay responsive).</param>
     public static VerificationReport Verify(OrgSpec spec, VerifyDecl verify, int maxStates = 200_000, bool failOnVacuity = false, int? maxStatesCap = null)
+        => Verify(spec, verify, maxStates, failOnVacuity, maxStatesCap, null);
+
+    internal static VerificationReport ObserveForDiscovery(OrgSpec spec, VerifyDecl verify, int maxStates,
+        Action<string, IReadOnlyDictionary<string, object?>> observe)
+    {
+        // Committed instances are immutable and shared across world states.
+        var seen = new HashSet<Instance>();
+        return Verify(spec, verify, maxStates, false, maxStates, state =>
+        {
+            foreach (var (actor, instances) in state.ActorStates)
+                foreach (var instance in instances.Values)
+                    if (seen.Add(instance)) observe(actor, instance.Fields);
+        });
+    }
+
+    private static VerificationReport Verify(OrgSpec spec, VerifyDecl verify, int maxStates, bool failOnVacuity,
+        int? maxStatesCap, Action<WorldState>? observe)
     {
         if (ProofReferenceBinder.Analyze(spec, verify).FirstOrDefault() is { } error)
             return new(verify.Name, false, 0, 0, 0, error.ToString(), "InvalidProofReference", null);
 
-        var previous = s_cov;
         var cov = new CoverageTracker(spec, verify);
-        s_cov = cov;
-        VerificationReport rep;
-        try
-        {
-            rep = VerifyCore(spec, verify, maxStates, maxStatesCap);
-        }
-        finally
-        {
-            s_cov = previous;
-        }
+        var rep = VerifyCore(spec, verify, maxStates, maxStatesCap, cov, observe);
 
         var domains = ValueDomains.For(spec, verify);
         var coverage = cov.Build();

@@ -173,6 +173,9 @@ public static class InductiveInvariantProver
 
     private sealed record Assumption(string Domain, DomainContract Contract);
 
+    internal static IEnumerable<Expr> CandidateExpressions(ActorDecl actor, string variable, IEnumerable<Expr> predicates)
+        => ProverContext.BuiltInCandidates(actor, variable, predicates);
+
     public static InductionReport Prove(OrgSpec spec, InductionOptions? options = null)
     {
         options ??= new InductionOptions();
@@ -1142,12 +1145,11 @@ public static class InductiveInvariantProver
 
         // ------------------------------------------------------------ candidate lemmas
 
-        private List<Pred> GenerateCandidates(ActorDecl actor, string v, List<Pred> invariants, CtiReport? cti, ActorInstanceState initial)
+        public static IEnumerable<Expr> BuiltInCandidates(ActorDecl actor, string v, IEnumerable<Expr> predicates)
         {
-            var exprs = new List<Expr>();
             var numbers = new SortedSet<double> { 0 };
             var strings = new SortedSet<string>(StringComparer.Ordinal);
-            foreach (var e in ActorExprs(actor).Concat(invariants.Select(i => i.Expr)))
+            foreach (var e in ActorExprs(actor).Concat(predicates))
             {
                 CollectNumbers(e, numbers);
                 CollectStrings(e, strings);
@@ -1195,14 +1197,18 @@ public static class InductiveInvariantProver
                     atoms.Add((realFields[i], new BinaryExpr("<=", F(realFields[i]), F(realFields[j]))));
                 }
 
-            exprs.AddRange(boolLits.Select(b => b.Lit));
-            exprs.AddRange(atoms.Select(a => a.Atom));
+            foreach (var b in boolLits) yield return b.Lit;
+            foreach (var a in atoms) yield return a.Atom;
             foreach (var (bf, bl) in boolLits)
             {
                 foreach (var (af, a) in atoms.Concat(boolLits.Select(b => (b.Field, b.Lit))))
-                    if (af != bf) exprs.Add(new BinaryExpr("implies", bl, a));
+                    if (af != bf) yield return new BinaryExpr("implies", bl, a);
             }
+        }
 
+        private List<Pred> GenerateCandidates(ActorDecl actor, string v, List<Pred> invariants, CtiReport? cti, ActorInstanceState initial)
+        {
+            var exprs = BuiltInCandidates(actor, v, invariants.Select(i => i.Expr));
             // Optional external (e.g. LLM) proposals: parsed, then solver-checked like every other candidate.
             var proposed = new List<Expr>();
             if (options.CandidateProposer is not null)
