@@ -1,0 +1,125 @@
+namespace AutoOrg.Core;
+
+/// <summary>Additional requirements on one strict certificate. Derive obligations from the executing IR.</summary>
+public static class AssurancePolicy
+{
+    public static IReadOnlyList<string> Blockers(OrgSpec spec, ProofCertificate cert)
+    {
+        if (spec.Assurance is not { } policy) return [];
+        var errors = new List<string>();
+        if (string.IsNullOrWhiteSpace(policy.Name) || policy.MutationScore is < 0 or > 100 ||
+            !(policy.UnboundedSafety || policy.VerifiedLiveness || policy.ProtectedIrreversibleEffects ||
+              policy.NoVacuity || policy.MutationScore.HasValue))
+            errors.Add("invalid assurance declaration; specify at least one requirement and a percentage in 0..100");
+
+        if (cert.Coverage is not { VacuousProperties: not null } coverage ||
+            cert.Properties is null || cert.Engines is null || cert.Bounds is null)
+            return ["missing assurance evidence; rebuild the certificate"];
+
+        var blocks = spec.Verifications;
+        var bounds = cert.Bounds.ToLookup(b => b.Verify);
+        var bounded = cert.Properties.Where(p => !p.IsUnbounded && p.Kind != "decision").ToList();
+        var results = bounded.ToLookup(p => (p.Verify, p.Kind, p.Name));
+        var induction = cert.Properties.Where(p => p.Kind == "inductive_invariant").ToLookup(p => (p.Verify, p.Name));
+        bool validatedFragmentPossible = !blocks.Any(v => v.EffectList.Count > 0);
+        bool ranInduction = cert.Engines.Any(e => e is { Name: "induction", Completed: true, Passed: true });
+        foreach (var p in cert.Properties.Where(p => p.IsUnbounded && p.Result != ProofPropertyResults.Proved))
+            errors.Add($"{p.Verify}.{p.Name}: {p.Kind} {p.Result}; resolve the incomplete obligation before certification");
+        if (!cert.Engines.Any(e => e is { Name: "bfs", Completed: true, Passed: true, Exhaustive: true }))
+            errors.Add("missing exhaustive BFS run; rerun verification");
+        if (blocks.Select(v => v.Name).Distinct().Count() != blocks.Count)
+            errors.Add("ambiguous verify names; give each verify block a unique name");
+        if (policy.UnboundedSafety && !blocks.Any(v => v.Invariants.Count > 0))
+            errors.Add("unbounded safety requires at least one invariant");
+        if (policy.VerifiedLiveness && !blocks.Any(v => v.Temporals.Count > 0))
+            errors.Add("verified liveness requires at least one temporal property; add an eventually goal that starts false");
+        if (policy.NoVacuity && coverage.VacuousProperties.Count > 0)
+            errors.Add($"no_vacuity: exercise {string.Join(", ", coverage.VacuousProperties)}; check world inputs and bounds");
+
+        int expected = 0;
+        foreach (var v in blocks)
+        {
+            if (bounds[v.Name].ToArray() is not [var block])
+            {
+                errors.Add($"{v.Name}: missing or duplicate bounds evidence");
+                continue;
+            }
+            var declarations = v.Invariants.Select(i => ("invariant", i.Name))
+                .Concat(v.Temporals.Select(t => ("temporal", t.Name)))
+                .Concat(v.EffectList.Select(e => ("effect", e.Name)));
+            var names = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var (kind, name) in declarations)
+            {
+                expected++;
+                var subject = $"{v.Name}.{name}";
+                if (!names.Add(name)) errors.Add($"{subject}: ambiguous property name; give each property a unique name");
+                bool validated = kind == "invariant" && ranInduction && validatedFragmentPossible &&
+                    induction[(v.Name, name)].ToArray() is [{ Engine: "induction", IsValidatedUnboundedProof: true,
+                        InductionStatus: "Proved" or "ProvedWithLemmas" }];
+                if (kind == "invariant" && policy.UnboundedSafety && !validated)
+                    errors.Add($"{subject}: unbounded safety needs fuzz-validated induction; run `aorg prove` and check solver and fragment diagnostics");
+                if (results[(v.Name, kind, name)].ToArray() is not [{ Engine: "bfs", Scope: null or ProofScopes.Bounded } p])
+                {
+                    errors.Add($"{subject}: missing or ambiguous bounded {kind} evidence; rebuild the certificate");
+                    continue;
+                }
+                bool vacuous = p.Result == ProofPropertyResults.Vacuous;
+                if (vacuous != coverage.VacuousProperties.Contains(subject))
+                    errors.Add($"{subject}: inconsistent vacuity evidence");
+                if (p.Result != ProofPropertyResults.Proved && !(vacuous && validated && !policy.NoVacuity))
+                    errors.Add($"{subject}: {kind} {p.Result}; exercise the property and complete verification");
+                if (kind == "temporal" && p.HoldsInitially != false)
+                    errors.Add($"{subject}: need evidence that the eventually goal starts false");
+                if (kind == "effect" && (p.Scope != ProofScopes.Bounded || !(block.EffectTriggers?.GetValueOrDefault(name) > 0)))
+                    errors.Add($"{subject}: missing bounded effect triggers; exercise the committed call and its antecedent");
+            }
+            if (policy.ProtectedIrreversibleEffects)
+            {
+                var uncovered = Operations(spec).Where(op => !v.EffectList.Any(e => (e.ToolName, e.OpName) == op))
+                    .Select(op => $"{op.Tool}.{op.Op}");
+                if (block.UnprotectedOperations is null || !uncovered.ToHashSet().SetEquals(block.UnprotectedOperations))
+                    errors.Add($"{v.Name}: missing or inconsistent unprotected operation evidence; rebuild the certificate");
+            }
+        }
+        if (coverage.VerifyBlocks != blocks.Count || cert.Bounds.Count != blocks.Count || expected == 0 ||
+            coverage.PropertiesChecked != expected || bounded.Count != expected ||
+            coverage.PropertiesProved != bounded.Count(p => p.Result == ProofPropertyResults.Proved))
+            errors.Add("incomplete or inconsistent property coverage; check all verify blocks and rebuild");
+        if (policy.ProtectedIrreversibleEffects) CheckOperations(spec, errors);
+        if (policy.MutationScore is int minimum)
+        {
+            var m = cert.Mutation;
+            if (m is not { Complete: true, FullScope: true, Total: > 0, Killed: >= 0, Survived: >= 0,
+                    Inconclusive: 0, Unsupported: 0, Score: not null } ||
+                (long)m.Killed + m.Survived != m.Total || m.Score != Math.Round(100.0 * m.Killed / m.Total, 1))
+                errors.Add("mutation_score requires a complete, unfiltered, nonempty run; inspect `aorg mutate` for unsupported or inconclusive mutations");
+            else if (100L * m.Killed < (long)minimum * m.Total)
+                errors.Add($"mutation_score {m.Score}% ({m.Killed}/{m.Total} killed) below {minimum}% by exact counts; inspect survivors with `aorg mutate`");
+        }
+        return errors;
+    }
+
+    private static IEnumerable<(string Tool, string Op)> Operations(OrgSpec spec) =>
+        from tool in spec.Tools where tool.Effect == EffectKind.ExternalIrreversible
+        from op in tool.OpDecls select (tool.Name, op.Name);
+
+    private static void CheckOperations(OrgSpec spec, List<string> errors)
+    {
+        var operations = Operations(spec).ToHashSet();
+        if (operations.Count == 0) errors.Add("protected irreversible_effects requires an external_irreversible operation");
+        var effects = spec.Verifications.SelectMany(v => v.EffectList).ToList();
+        foreach (var (tool, op) in operations)
+        {
+            if (!effects.Any(e => e.ToolName == tool && e.OpName == op))
+                errors.Add($"unprotected irreversible operation {tool}.{op}; add and exercise a matching effect contract");
+            foreach (var agent in spec.Agents.Where(a => a.Tools.Any(t => t.ToolName == tool &&
+                         (t.AllowedOps is not { Count: > 0 } || t.AllowedOps.Contains(op)))))
+                errors.Add($"{agent.Name}: interpose an actor before granting irreversible {tool}.{op}");
+        }
+        foreach (var actor in spec.Actors)
+        foreach (var call in actor.Handlers.SelectMany(h => StaticAnalyzer.FlattenStmts(h.Body)).OfType<LetCallStmt>())
+            if (operations.Contains((call.ToolName, call.OpName)) &&
+                !effects.Any(e => e.ActorName == actor.Name && e.ToolName == call.ToolName && e.OpName == call.OpName))
+                errors.Add($"{actor.Name}: unprotected call to {call.ToolName}.{call.OpName}; add an effect from this actor");
+    }
+}

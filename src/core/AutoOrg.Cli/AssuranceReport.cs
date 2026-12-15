@@ -24,6 +24,17 @@ internal static class AssuranceReport
 
     public static void Certificate(TextWriter output, OrgSpec spec, ProofCertificate cert)
     {
+        if (spec.Assurance is { } policy)
+        {
+            output.WriteLine($"  [ASSURANCE] {policy.Name}: strict_formal plus declared requirements");
+            if (policy.MutationScore is int minimum)
+            {
+                var m = cert.Mutation;
+                string score = m?.Score is double percent ? $"{percent}%" : "N/A";
+                output.WriteLine($"  [MUTATION] Test strength, not proof: {score} (required >= {minimum}%)" +
+                    (m is null ? "; missing evidence" : $"; {m.Killed}/{m.Total} killed, {m.Survived} survived, {m.Inconclusive} inconclusive, {m.Unsupported} unsupported."));
+            }
+        }
         var coverage = cert.Coverage;
         var engines = cert.Engines ?? [];
         var properties = cert.Properties ?? [];

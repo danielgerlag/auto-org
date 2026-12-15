@@ -194,6 +194,15 @@ public sealed record DenyClassificationExternalRule(string Classification) : Pol
 
 public sealed record PolicyDecl(string Name, IReadOnlyList<PolicyRule> Rules);
 
+[JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
+public sealed record AssuranceDecl(
+    [property: JsonRequired] string Name,
+    [property: JsonRequired] bool UnboundedSafety,
+    [property: JsonRequired] bool VerifiedLiveness,
+    [property: JsonRequired] bool ProtectedIrreversibleEffects,
+    [property: JsonRequired] bool NoVacuity,
+    [property: JsonRequired] int? MutationScore);
+
 public sealed record ExternalEmitSpec(string ExternalName, string MsgType, string TargetActor);
 public sealed record NamedAssertion(string Name, string QuantifierVar, string TargetCollection, Expr Predicate);
 public sealed record EffectAssertion(string Name, string ToolName, string OpName, string ActorName,
@@ -315,6 +324,9 @@ public sealed record OrgSpec(
     IReadOnlyList<WorldDecl>? WorldDecls = null,
     IReadOnlyList<MigrateDecl>? MigrateDecls = null)
 {
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public AssuranceDecl? Assurance { get; init; }
+
     [JsonIgnore]
     public IReadOnlyList<ExternFnDecl> ExternFunctions => ExternFns ?? [];
     [JsonIgnore]

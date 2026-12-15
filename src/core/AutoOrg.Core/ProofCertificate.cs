@@ -93,6 +93,10 @@ public sealed record ProofCoverage(
     IReadOnlyList<string> VacuousProperties,
     IReadOnlyList<string> UnreachableHandlers);
 
+/// <summary>Test strength over generated implementation mutations, not a mathematical proof.</summary>
+public sealed record MutationEvidence(bool Complete, bool FullScope, int Total, int Killed, int Survived,
+    int Inconclusive, int Unsupported, double? Score);
+
 /// <summary>
 /// One property result. <c>Scope</c> is <see cref="ProofScopes.Bounded"/> (null) or <see cref="ProofScopes.Unbounded"/>.
 /// <c>FuzzValidated</c> is set on unbounded results: whether the obligation lies in the fragment the prover's differential
@@ -150,6 +154,9 @@ public sealed record ProofCertificate(
     string IssuedAt)
 {
     public const string SchemaV1 = "https://auto-org.dev/proof-certificate/v1";
+
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public MutationEvidence? Mutation { get; init; }
 
     /// <summary>Reasons this certificate cannot support `strict_formal`, ignoring its own tier claim.</summary>
     public IReadOnlyList<string> StrictFormalBlockers()

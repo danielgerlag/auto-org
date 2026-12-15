@@ -9,7 +9,7 @@ internal static class AorgMutateCommand
 {
     private const string Usage = "Usage: aorg mutate <spec.aorg> [--verify <Name>] [--operators <op,op,...>] [--max-mutants N] [--max-states N] [--json] [--allow-survivors]";
 
-    public static int Run(string[] args, TextWriter stdout, TextWriter stderr, CliTheme t, CliTheme et)
+    public static int Run(string[] args, TextWriter stdout, TextWriter stderr, CliTheme t, CliTheme et, bool verifying = false)
     {
         if (args.Length < 1 || args[0].StartsWith("--", StringComparison.Ordinal)) { stderr.WriteLine(Usage); return 1; }
         var spec = AorgParser.ParseFile(args[0]);
@@ -48,7 +48,19 @@ internal static class AorgMutateCommand
             MaxStates: int.TryParse(Opt(args, "--max-states"), out var ms) ? ms : 50_000,
             MaxMutants: int.TryParse(Opt(args, "--max-mutants"), out var mm) ? mm : int.MaxValue);
 
-        var report = MutationTester.Run(spec, options);
+        ProofCertificationResult? assurance = null;
+        if (verifying && spec.Assurance is not null)
+        {
+            if (args.Any(a => a is "--operators" or "--verify" or "--max-mutants" or "--max-states"))
+            {
+                stderr.WriteLine("Assurance verification requires an unfiltered run. Use `aorg mutate` for scoped diagnostics.");
+                return 1;
+            }
+            assurance = ProofCertifier.Certify(spec, Opt(args, "--backend") ?? "bfs", failOnVacuity: args.Contains("--fail-on-vacuity"));
+            foreach (var failure in assurance.Failures) stderr.WriteLine(et.Fail(failure));
+            if (!assurance.Passed && assurance.Mutations is null) return 1;
+        }
+        var report = assurance?.Mutations ?? MutationTester.Run(spec, options);
 
         if (asJson)
         {
@@ -132,7 +144,7 @@ internal static class AorgMutateCommand
                 stderr.WriteLine($"{et.Fail("FAIL:")} {report.Survived} mutant(s) survived: the verify blocks cannot distinguish them from the original spec.");
             return 1;
         }
-        return 0;
+        return assurance is { Passed: false } ? 1 : 0;
     }
 
     private static string? Opt(string[] args, string flag)

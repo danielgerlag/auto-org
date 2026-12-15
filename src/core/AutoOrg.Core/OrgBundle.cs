@@ -139,6 +139,13 @@ public sealed record OrgBundle(
 
         var lawCanonical = new StringBuilder();
         lawCanonical.Append("VERSION:").Append(spec.Version).Append(newline);
+        if (spec.Assurance is { } assurance)
+        {
+            // Changing the admission floor also requires a new deployment, not a law-only hot swap.
+            var digest = CanonicalJson.Sha256(JsonSerializer.SerializeToElement(assurance, ManifestJsonOptions));
+            contractCanonical.Append("ASSURANCE:").Append(digest).Append(newline);
+            lawCanonical.Append("ASSURANCE:").Append(digest).Append(newline);
+        }
         foreach (var m in spec.Memories.OrderBy(x => x.Name, StringComparer.Ordinal))
             lawCanonical.Append("MEM:").Append(m.Name).Append(':').Append(m.Kind).Append(':').Append(m.Classification).Append(newline);
         foreach (var g in spec.MemoryGroups.OrderBy(x => x.Name, StringComparer.Ordinal))
@@ -322,6 +329,7 @@ public sealed record OrgBundle(
             throw new OrgBundleIntegrityException(
                 $"OrgBundle '{Spec.Name}' failed static checks: {string.Join("; ", staticErrors.Select(e => $"{e.Code}:{e.Message}"))}");
 
+        if (Spec.Assurance is not null) policy = ProofPolicy.StrictFormal;
         if (policy == ProofPolicy.UnsafeUnverified) return null;
 
         if (policy == ProofPolicy.StrictFormal)
@@ -451,6 +459,7 @@ public sealed record OrgBundle(
                     && p.Scope == ProofScopes.Bounded && p.Engine == "bfs" && p.Result == ProofPropertyResults.Proved))
                     errors.Add($"missing bounded effect proof for {v.Name}.{effect.Name}");
         errors.AddRange(cert.StrictFormalBlockers());
+        errors.AddRange(AssurancePolicy.Blockers(Spec, cert));
         return errors;
     }
 
