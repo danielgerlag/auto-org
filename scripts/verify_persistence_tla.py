@@ -96,12 +96,14 @@ def require_result(output: str, returncode: int, expected: str | None, temporal:
         if returncode != 0 or "Model checking completed. No error has been found." not in output:
             raise RuntimeError("TLC did not complete successfully.")
     else:
-        violation = (
-            "Temporal properties were violated"
-            if temporal else f"Invariant {expected} is violated"
+        # TLC releases after 2.19 name the violated temporal property instead of
+        # printing the generic message; broken variants check a single property.
+        violations = (
+            ("Temporal properties were violated", f"Temporal property {expected} was violated")
+            if temporal else (f"Invariant {expected} is violated",)
         )
         trace = "counter-example" in output.lower() or "behavior up to this point" in output.lower()
-        if returncode == 0 or violation not in output or not trace:
+        if returncode == 0 or not any(v in output for v in violations) or not trace:
             raise RuntimeError(f"TLC did not produce the required counterexample for {expected}.")
     return int(counts[2])
 
@@ -124,8 +126,11 @@ def check(java: str, jar: Path, model: str, config: str, label: str, report_dir:
             result = subprocess.run(command, cwd=work, text=True, capture_output=True,
                                     timeout=timeout)
         except subprocess.TimeoutExpired as error:
-            output = (error.stdout or b"") + (error.stderr or b"")
-            log_path.write_bytes(output)
+            output = "".join(
+                part.decode(errors="replace") if isinstance(part, bytes) else part
+                for part in (error.stdout, error.stderr) if part
+            )
+            log_path.write_text(output, encoding="utf-8")
             raise RuntimeError(f"{label}: TLC exceeded {timeout}s; see {log_path}") from error
     output = result.stdout + result.stderr
     log_path.write_text(output, encoding="utf-8")
