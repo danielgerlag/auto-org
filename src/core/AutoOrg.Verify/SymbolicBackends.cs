@@ -22,63 +22,44 @@ public sealed record SymbolicBackendResult(
 public static class SymbolicBackends
 {
     /// <summary>
-    /// Emits the TLA+ module with Snowcat `@type:` annotations on the VARIABLE declarations whose type is fixed
-    /// (counters, `worldFired`, `escalated`, `approvals`). The remaining variables (the `mailboxes` bag of per-message
-    /// payload records, actor state functions, `suspended`) are not annotated: Snowcat cannot type records whose fields
-    /// differ per message type, so the module is not yet a complete Apalache input; see <see cref="UntypedVariables"/>.
+    /// Emits a Snowcat-typed TLA+ module ready for Apalache (and runnable by TLC): per-message-type bag mailboxes,
+    /// top-level <c>turn: Int</c> envelope tracking (no <c>_ao_turn</c> payload patching), per-yield-point typed
+    /// <c>suspended</c> sets, and <c>\* @type:</c> annotations on every <c>VARIABLE</c>.
     /// </summary>
-    public static string EmitTypedTlaModule(OrgSpec spec, VerifyDecl verify)
-    {
-        var raw = TlaEmitter.EmitTlaModule(spec, verify);
-        var lines = raw.Split('\n');
-        var sb = new StringBuilder(raw.Length + 512);
-        var untyped = UntypedVariables(raw);
-        if (untyped.Count > 0)
-            sb.AppendLine($"\\* NOTE: not Apalache-checkable yet; no Snowcat type for: {string.Join(", ", untyped)}");
-        foreach (var line in lines)
-        {
-            var trimmed = line.TrimEnd('\r');
-            if (trimmed.StartsWith("VARIABLES ", StringComparison.Ordinal))
-            {
-                var varNames = trimmed["VARIABLES ".Length..]
-                    .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-                foreach (var v in varNames)
-                {
-                    var snowcatType = SnowcatType(v);
-                    if (snowcatType is not null)
-                        sb.AppendLine($"\\* @type: {snowcatType};");
-                    sb.AppendLine($"VARIABLE {v}");
-                }
-            }
-            else
-            {
-                sb.AppendLine(trimmed);
-            }
-        }
-        return sb.ToString();
-    }
-
-    private static string? SnowcatType(string variable) => variable switch
-    {
-        "agentSteps" or "correlationCostCents" or "correlationTokens" or "stepParity" => "Int",
-        "worldFired" => "Set(Int)",
-        "escalated" => "Set(Str)",
-        "approvals" => "Set([actor: Str, key: Str, role: Str, hash: Str])",
-        _ => null
-    };
-
-    /// <summary>VARIABLEs of the emitted module that carry no Snowcat type (Apalache rejects a module with any).</summary>
-    public static IReadOnlyList<string> UntypedVariables(string tlaModule) => tlaModule.Split('\n')
-        .Select(l => l.TrimEnd('\r'))
-        .SelectMany(l => l.StartsWith("VARIABLES ", StringComparison.Ordinal)
-            ? l["VARIABLES ".Length..].Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
-            : l.StartsWith("VARIABLE ", StringComparison.Ordinal) ? [l["VARIABLE ".Length..].Trim()] : [])
-        .Where(v => SnowcatType(v) is null)
-        .ToList();
+    public static string EmitTypedTlaModule(OrgSpec spec, VerifyDecl verify, ITlaValueDomains? domains = null) =>
+        TlaEmitter.EmitTlaModule(spec, verify, domains, snowcatTyped: true);
 
     /// <summary>
-    /// Emits the typed TLA+ module and invokes `apalache-mc check` when installed on PATH. Fails clearly, without running
-    /// Apalache, while the module still has variables Snowcat cannot type (see <see cref="EmitTypedTlaModule"/>).
+    /// VARIABLEs of the emitted module that carry no preceding Snowcat <c>\* @type: ...;</c> annotation
+    /// (Apalache rejects a module with any untyped variable).
+    /// </summary>
+    public static IReadOnlyList<string> UntypedVariables(string tlaModule)
+    {
+        var lines = tlaModule.Split('\n').Select(l => l.TrimEnd('\r')).ToList();
+        var untyped = new List<string>();
+        for (int i = 0; i < lines.Count; i++)
+        {
+            var trimmed = lines[i].Trim();
+            if (trimmed.StartsWith("VARIABLES ", StringComparison.Ordinal))
+            {
+                untyped.AddRange(trimmed["VARIABLES ".Length..]
+                    .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries));
+            }
+            else if (trimmed.StartsWith("VARIABLE ", StringComparison.Ordinal))
+            {
+                var v = trimmed["VARIABLE ".Length..].Trim();
+                var prev = i > 0 ? lines[i - 1].Trim() : "";
+                bool hasType = prev.StartsWith(@"\* @type:", StringComparison.Ordinal) && prev.EndsWith(';');
+                if (!hasType) untyped.Add(v);
+            }
+        }
+        return untyped;
+    }
+
+    /// <summary>
+    /// Emits the Snowcat-typed TLA+ module and invokes `apalache-mc check` when installed on PATH.
+    /// Apalache performs bounded symbolic model checking (default `--length`), so results are always recorded with
+    /// <see cref="SymbolicBackendResult.Exhaustive"/> = <c>false</c>.
     /// </summary>
     public static SymbolicBackendResult RunApalache(OrgSpec spec, VerifyDecl verify, string? emitDir = null)
     {
@@ -94,7 +75,7 @@ public static class SymbolicBackends
             sw.Stop();
             return new SymbolicBackendResult("apalache", Passed: false, Available: false,
                 Summary: $"The spec cannot be translated to TLA+ exactly: {ex.Message}", ElapsedMs: sw.ElapsedMilliseconds,
-                EmittedPath: null, UsedExternalSolver: false);
+                EmittedPath: null, UsedExternalSolver: false, Exhaustive: false);
         }
         File.WriteAllText(tlaPath, typed);
         File.WriteAllText(cfgPath, TlaEmitter.EmitTlcConfig(spec, verify));
@@ -107,12 +88,11 @@ public static class SymbolicBackends
                 "apalache",
                 Passed: false,
                 Available: false,
-                Summary: $"The Apalache backend does not support this module yet: Snowcat cannot type {string.Join(", ", untyped)} " +
-                         "(the mailbox is a bag of records whose payload fields differ per message type). Use `--backend tlc` for an " +
-                         $"exhaustive check. Emitted the partially typed module to {tlaPath}.",
+                Summary: $"Emitted module has untyped Snowcat variables: {string.Join(", ", untyped)}. Use `--backend tlc` or report a bug. Emitted to {tlaPath}.",
                 ElapsedMs: sw.ElapsedMilliseconds,
                 EmittedPath: tlaPath,
-                UsedExternalSolver: false);
+                UsedExternalSolver: false,
+                Exhaustive: false);
         }
 
         var apalacheExe = FindOnPath("apalache-mc");
@@ -126,7 +106,8 @@ public static class SymbolicBackends
                 Summary: $"Emitted Apalache-ready TLA+ to {tlaPath}, but `apalache-mc` was not found on PATH. Install from https://apalache-mc.org/ or run in CI with Apalache installed.",
                 ElapsedMs: sw.ElapsedMilliseconds,
                 EmittedPath: tlaPath,
-                UsedExternalSolver: false);
+                UsedExternalSolver: false,
+                Exhaustive: false);
         }
 
         var psi = new ProcessStartInfo(apalacheExe)
@@ -156,7 +137,8 @@ public static class SymbolicBackends
                 Summary: "Apalache timed out after 120s.",
                 ElapsedMs: sw.ElapsedMilliseconds,
                 EmittedPath: tlaPath,
-                UsedExternalSolver: true);
+                UsedExternalSolver: true,
+                Exhaustive: false);
         }
         var stdout = stdoutTask.GetAwaiter().GetResult();
         var stderr = stderrTask.GetAwaiter().GetResult();
@@ -167,10 +149,11 @@ public static class SymbolicBackends
             "apalache",
             Passed: ok,
             Available: true,
-            Summary: ok ? $"Apalache symbolic check passed ({Path.GetFileName(tlaPath)})" : $"Apalache failed (exit={proc.ExitCode}): {(stderr.Length > 0 ? stderr : stdout)}",
+            Summary: ok ? $"Apalache bounded symbolic check passed ({Path.GetFileName(tlaPath)})" : $"Apalache failed (exit={proc.ExitCode}): {(stderr.Length > 0 ? stderr : stdout)}",
             ElapsedMs: sw.ElapsedMilliseconds,
             EmittedPath: tlaPath,
-            UsedExternalSolver: true);
+            UsedExternalSolver: true,
+            Exhaustive: false);
     }
 
     /// <summary>

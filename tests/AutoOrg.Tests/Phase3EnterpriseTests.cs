@@ -209,18 +209,40 @@ public class Phase3EnterpriseTests
     }
 
     [Fact]
-    public void Apalache_FailsClearly_WhileTheBagMailboxCannotBeSnowcatTyped()
+    public void Apalache_Emits_Fully_Typed_Snowcat_Module_Without_Untyped_Variables()
     {
         var spec = AorgParser.ParseFile(Path.Combine(RepoRoot(), "examples", "EnterpriseOrderFlow", "order-flow.aorg"));
         var dir = Path.Combine(Path.GetTempPath(), $"aorg-apa-{Guid.NewGuid():N}");
         try
         {
             var r = SymbolicBackends.RunApalache(spec, spec.Verifications[0], dir);
-            Assert.False(r.Passed);
-            Assert.False(r.UsedExternalSolver);
-            Assert.Contains("mailboxes", r.Summary);
-            Assert.Contains("--backend tlc", r.Summary);
-            Assert.Contains("mailboxes", SymbolicBackends.UntypedVariables(File.ReadAllText(r.EmittedPath!)));
+            Assert.False(r.Exhaustive);
+            Assert.NotNull(r.EmittedPath);
+            var emitted = File.ReadAllText(r.EmittedPath!);
+            Assert.Empty(SymbolicBackends.UntypedVariables(emitted));
+            Assert.DoesNotContain("_ao_turn", emitted);
+            Assert.Contains("EmptyMailboxes", emitted);
+            Assert.Contains("turn: Int", emitted);
+
+            if (r.Available)
+            {
+                Assert.True(r.Passed, r.Summary);
+                Assert.True(r.UsedExternalSolver);
+            }
+            else
+            {
+                Assert.False(r.Passed);
+                Assert.False(r.UsedExternalSolver);
+                Assert.Contains("apalache-mc", r.Summary);
+                Assert.DoesNotContain("cannot type", r.Summary, StringComparison.OrdinalIgnoreCase);
+            }
+
+            if (TlcRunner.IsAvailable())
+            {
+                var tlc = TlcRunner.VerifyOrgSpec(spec, spec.Verifications[0], snowcatTyped: true);
+                Assert.Null(tlc.BackendError);
+                Assert.True(tlc.Passed, tlc.RawOutput);
+            }
         }
         finally
         {
