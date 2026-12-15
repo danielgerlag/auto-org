@@ -6,7 +6,7 @@ Mirrors `.NET` `AutoOrg.Core.OrgBundle.VerifyIntegrity` and `CanHotSwapFrom`:
   3. Enforces `ProofPolicy` (`unsafe_unverified`, `dev_bfs`, `strict_formal`) on `bundle["attestation"]`.
      `strict_formal` trusts only a DSSE-signed proof certificate from a trusted key that binds this exact contract,
      law, IR (`irSha256`), and bounded abstraction (`abstractionSha256`) with zero strict-formal blockers.
-  4. Validates `can_hot_swap(current, candidate)` (`contractSha256` match + candidate integrity).
+  4. Validates `can_hot_swap(current, candidate)` (candidate integrity + contract hashes recomputed from both IRs match).
 """
 from __future__ import annotations
 
@@ -186,8 +186,13 @@ def can_hot_swap(
     except OrgBundleIntegrityError as exc:
         return False, str(exc)
 
-    cur_c = str(current_bundle.get("contractSha256") or "").strip().lower()
-    new_c = str(candidate_bundle.get("contractSha256") or "").strip().lower()
+    # Compare hashes recomputed from both IRs (always LF), like .NET `CanHotSwapFrom`: a bundle built on Windows before
+    # canonical lines were pinned to LF claims the legacy CRLF hash for the same contract.
+    cur_ir = current_bundle.get("ir")
+    if not isinstance(cur_ir, dict) or not cur_ir.get("name"):
+        return False, "Active OrgBundle has no valid 'ir' specification object (redeploy required)."
+    cur_c = compute_contract_sha256(cur_ir)
+    new_c = compute_contract_sha256(candidate_bundle["ir"])
     if cur_c != new_c:
         return False, f"Contract mismatch (redeploy required): active={cur_c[:12]} vs candidate={new_c[:12]}."
     return True, "HOT_SWAP_SAFE"
