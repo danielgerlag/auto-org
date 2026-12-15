@@ -22,6 +22,7 @@ public sealed record EngineVerdict(bool Passed, string? Kind, string? Property, 
     public static EngineVerdict FromTlc(TlcRunResult r, string? onlyTemporal)
     {
         if (r.Passed) return new(true, null, null);
+        if (r.BackendError is { } err) return new(false, "TlcError", err);
         var text = r.ViolatedProperty ?? "";
         var inv = Regex.Match(text, @"Invariant (Inv_\w+) is violated");
         if (inv.Success)
@@ -73,6 +74,9 @@ public static class EngineDifferentialHarness
         ("raised an ACL deny that abandoned the rest of the cascade", "acl-deny-stops-cascade"),
         ("OrgFabric Routing ACL Deny", "acl-deny-stops-cascade"),
         ("escalates after emitting", "agent-escalates-after-emit"),
+        // The kernel's live guard rolls back a turn that would break another actor invariant (the checkers report the
+        // state instead), which stops the rest of that cascade before the target property is reached.
+        ("INVARIANT_VIOLATION: Live local invariant", "live-invariant-guard-stops-cascade"),
     ];
 
     public static async Task<FuzzCaseResult> RunAsync(FuzzSpec fuzz, bool runTlc, bool runReplay, string workDir)
