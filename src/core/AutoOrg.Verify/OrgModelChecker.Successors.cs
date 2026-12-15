@@ -354,8 +354,24 @@ public static partial class OrgModelChecker
                     parked.SuspendedTurns = parked.SuspendedTurns.Add(new SuspendedTurn(session.Fork(), need, kind, name));
                     Emit(ctx, run, parked, $"{desc} [reentrant-yield {yieldTag}]", effects, TurnOutcome.Suspended, guards, successors);
                 }
-                foreach (var (value, label, tunables) in candidates)
+                foreach (var (value, label, tunables, evalError) in candidates)
                 {
+                    if (evalError is not null)
+                    {
+                        successors.Add(new Successor
+                        {
+                            Next = run.PreTurn,
+                            Principal = $"{run.Actor.Name}[{run.Key}]",
+                            Action = $"{run.ActionPrefix}{desc}{label} [contract violation EVAL_ERROR]",
+                            Event = MakeTurnEvent(run, effects, TurnOutcome.GuardBlocked),
+                            FairClass = ctx.Fairness.Handler[run.Handler],
+                            Component = run.Key,
+                            Failure = $"EVAL_ERROR: {evalError}",
+                            FailureKind = "ContractViolation",
+                            Guards = guards
+                        });
+                        continue;
+                    }
                     var fork = session.Fork();
                     var forkGuards = guards is null ? null : new List<GuardEvaluation>(guards);
                     var next = Observe(ctx, forkGuards, () => fork.Resume(need.ContinuationId, value));
@@ -480,25 +496,25 @@ public static partial class OrgModelChecker
     }
 
     /// <summary>The values a pre-commit effect may return under the verified scope, with their trace labels.</summary>
-    private static (string Kind, string Name, string YieldTag, double Cost, List<(object? Value, string Label, IReadOnlyDictionary<string, double>? Tunables)> Candidates)
+    private static (string Kind, string Name, string YieldTag, double Cost, List<(object? Value, string Label, IReadOnlyDictionary<string, double>? Tunables, string? EvalError)> Candidates)
         ResolveEffect(CheckerContext ctx, OrgStepKernel.TurnSession session, NeedPreCommitEffect need)
     {
-        var candidates = new List<(object? Value, string Label, IReadOnlyDictionary<string, double>? Tunables)>();
+        var candidates = new List<(object? Value, string Label, IReadOnlyDictionary<string, double>? Tunables, string? EvalError)>();
         switch (need.Effect)
         {
             case EvalJudgeEffect je:
                 foreach (var cell in EnumerateJudgeEquivalenceCells(ctx.Judges[je.JudgeName], ctx.Spec, ctx.Verify))
-                    candidates.Add((cell, $" [judge:{FormatPayload(cell)}]", null));
+                    candidates.Add((cell, $" [judge:{FormatPayload(cell)}]", null, null));
                 return ("judge", je.JudgeName, $"judge:{je.JudgeName}", 0.0, candidates);
 
             case InvokePreCommitToolEffect te:
             {
                 double cost = ctx.Tools.GetValueOrDefault(te.ToolName)?.CostUsd ?? 0.0;
                 if (!session.PendingResultIsBound)
-                    candidates.Add((null, "", null));
+                    candidates.Add((null, "", null, null));
                 else
                     foreach (var outcome in ToolReturnOutcomes(ctx.Spec, ctx.Domains, te.ToolName, te.OpName))
-                        candidates.Add((outcome, $" [{te.OpName}=>{outcome}]", null));
+                        candidates.Add((outcome, $" [{te.OpName}=>{outcome}]", null, null));
                 return ("tool", $"{te.ToolName}.{te.OpName}", $"call:{te.ToolName}.{te.OpName}", cost, candidates);
             }
 
@@ -514,7 +530,7 @@ public static partial class OrgModelChecker
                         if (!ExprEvaluator.ToBool(ExprEvaluator.Evaluate(decl.Ensures, checkEnv)))
                             continue;
                     }
-                    candidates.Add((v, $" [extern:{decl.Name}=>{v}]", null));
+                    candidates.Add((v, $" [extern:{decl.Name}=>{v}]", null, null));
                 }
                 return ("extern", decl.Name, $"extern:{decl.Name}", 0.0, candidates);
             }
@@ -522,8 +538,8 @@ public static partial class OrgModelChecker
             case EvalDecisionEffect de:
             {
                 var outputs = EvaluateDecisionAcrossTunableEnvelope(de.Decision, de.Args, ctx.Decisions, ctx.Cov);
-                foreach (var (v, tun) in outputs)
-                    candidates.Add((v, outputs.Count > 1 ? $" [decide:{de.Decision.Name}=>{FormatValue(v)}]" : "", tun));
+                foreach (var (v, tun, err) in outputs)
+                    candidates.Add((v, err is not null ? $" [decide:{de.Decision.Name}=>ERROR]" : outputs.Count > 1 ? $" [decide:{de.Decision.Name}=>{FormatValue(v)}]" : "", tun, err));
                 return ("decision", de.Decision.Name, "", 0.0, candidates);
             }
 
@@ -922,7 +938,7 @@ public static partial class OrgModelChecker
             var handler = session0.Handler;
             var (kind, name, _, _, candidates) = ResolveEffect(ctx, session0, susp.Pending);
 
-            foreach (var (value, label, tunables) in candidates)
+            foreach (var (value, label, tunables, _) in candidates)
             {
                 var resumed = curr.Clone();
                 resumed.SuspendedTurns = resumed.SuspendedTurns.RemoveAt(si);

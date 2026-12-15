@@ -463,6 +463,7 @@ class TurnSession:
         self.pending_cont_id: int | None = None
         self.pending_var: str | None = None
         self.pending_extern: tuple[dict[str, Any], dict[str, Any]] | None = None
+        self.pending_tool: tuple[str, dict[str, Any]] | None = None
         self.outbox_seq = 0
         self.terminal: dict[str, Any] | None = None
 
@@ -591,6 +592,7 @@ class TurnSession:
                         self.cont_seq += 1
                         self.pending_cont_id = self.cont_seq
                         self.pending_var = stmt.get("varName")
+                        self.pending_tool = (tool["name"], op)
                         return {"outcome": "need_effect", "continuation_id": self.cont_seq, "effect": {"kind": "tool", "tool": tool["name"], "op": op["name"], "args": named}}
                 elif kind == "append_memory":
                     entry = net_str(eval_expr(stmt["entryExpr"], ev, self.kernel.tunable_overrides))
@@ -669,12 +671,30 @@ class TurnSession:
         if self.pending_extern is not None:
             ext, args = self.pending_extern
             self.pending_extern = None
+            from .value_types import OrgValueTypeError, coerce_return_value
+            try:
+                value = coerce_return_value(f"extern fn '{ext['name']}'", str(ext.get("returnType") or ""), value)
+            except OrgValueTypeError as exc:
+                self.pending_var = None
+                self.terminal = {"outcome": "contract_violation", "code": "RETURN_TYPE_VIOLATION", "detail": str(exc)}
+                return self.terminal
             if ext.get("ensures") is not None:
                 check_env = dict(args)
                 check_env["result"] = value
                 if not _to_bool(eval_expr(ext["ensures"], check_env, self.kernel.tunable_overrides)):
+                    self.pending_var = None
                     self.terminal = {"outcome": "contract_violation", "code": "ENSURES_VIOLATION", "extern": ext["name"]}
                     return self.terminal
+        elif self.pending_tool is not None:
+            tool_name, op = self.pending_tool
+            self.pending_tool = None
+            from .value_types import OrgValueTypeError, coerce_return_value
+            try:
+                value = coerce_return_value(f"tool '{tool_name}.{op['name']}'", str(op.get("returnType") or ""), value)
+            except OrgValueTypeError as exc:
+                self.pending_var = None
+                self.terminal = {"outcome": "contract_violation", "code": "RETURN_TYPE_VIOLATION", "detail": str(exc)}
+                return self.terminal
         if self.pending_var is not None:
             self.locals[self.pending_var] = value
             self.pending_var = None

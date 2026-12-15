@@ -132,15 +132,18 @@ public sealed class SmtSession : IDisposable
     private const string Sentinel = "@@AORG_SMT_DONE@@";
     private const string PythonRepl = """
 import sys, z3
-ctx = z3.main_ctx()
+ctx = z3.Context()
 buf = []
 for line in sys.stdin:
     if line.strip() == '@@AORG_SMT_EXEC@@':
+        cmd = ''.join(buf)
+        buf = []
+        if cmd.lstrip().startswith('(reset)'):
+            ctx = z3.Context()
         try:
-            out = z3.Z3_eval_smtlib2_string(ctx.ref(), ''.join(buf))
+            out = z3.Z3_eval_smtlib2_string(ctx.ref(), cmd)
         except Exception as e:
             out = '(error "' + str(e).replace('"', "'").replace('\n', ' ') + '")\n'
-        buf = []
         sys.stdout.write(out)
         if not out.endswith('\n'):
             sys.stdout.write('\n')
@@ -205,14 +208,15 @@ for line in sys.stdin:
     }
 
     /// <summary>Clears all declarations/assertions and re-applies session options.</summary>
-    public void Reset()
+    public void Reset(bool produceUnsatCores = true)
     {
         var sb = new StringBuilder();
         sb.AppendLine("(reset)");
         if (_info.Kind != "cvc5")
         {
             sb.AppendLine("(set-option :produce-models true)");
-            sb.AppendLine("(set-option :produce-unsat-cores true)");
+            if (produceUnsatCores)
+                sb.AppendLine("(set-option :produce-unsat-cores true)");
             sb.AppendLine(FormattableString.Invariant($"(set-option :timeout {_timeoutMs})"));
         }
         else

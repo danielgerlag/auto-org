@@ -86,7 +86,7 @@ public sealed record OrgBundle(
     }
 
     // Digests of the exact `ir` JSON a manifest carried, keyed by the OrgSpec instance parsed from it.
-    private sealed record ManifestDigests(string Ir, string Abstraction);
+    private sealed record ManifestDigests(string Ir, string Abstraction, string? LegacyCrlfIr);
     private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<OrgSpec, ManifestDigests> ManifestIrDigests = new();
 
     public static OrgBundle Build(OrgSpec spec, string rawSource, ProofAttestation? attestation = null)
@@ -208,6 +208,56 @@ public sealed record OrgBundle(
     /// <summary>Canonical SHA-256 of the spec's serialized IR (what a manifest's <c>ir</c> field carries).</summary>
     public static string ComputeIrSha256(OrgSpec spec) => CanonicalJson.Sha256(JsonSerializer.SerializeToElement(spec, ManifestJsonOptions));
 
+    /// <summary>
+    /// Legacy canonical SHA-256 of <paramref name="spec"/>'s IR with CRLF line endings in agent directives, as Windows
+    /// builds computed before parser newline normalization. Returns null when no agent directive contains a newline.
+    /// </summary>
+    internal static string? ComputeLegacyCrlfIrSha256(OrgSpec spec)
+    {
+        if (!spec.Agents.Any(a => a.Directive.Contains('\n'))) return null;
+        var crlfAgents = spec.Agents
+            .Select(a => a with { Directive = NormalizeToCrlf(a.Directive) })
+            .ToList();
+        if (crlfAgents.SequenceEqual(spec.Agents)) return null;
+        return ComputeIrSha256(spec with { Agents = crlfAgents });
+    }
+
+    private static string? ComputeLegacyCrlfIrSha256(JsonElement ir)
+    {
+        if (!ir.TryGetProperty("agents", out var agentsEl) || agentsEl.ValueKind != JsonValueKind.Array)
+            return null;
+        bool needsCrlf = false;
+        foreach (var ag in agentsEl.EnumerateArray())
+        {
+            if (ag.ValueKind == JsonValueKind.Object
+                && ag.TryGetProperty("directive", out var d)
+                && d.ValueKind == JsonValueKind.String
+                && d.GetString() is { } text
+                && NormalizeToCrlf(text) != text)
+            {
+                needsCrlf = true;
+                break;
+            }
+        }
+        if (!needsCrlf) return null;
+        var node = System.Text.Json.Nodes.JsonNode.Parse(ir.GetRawText())?.AsObject();
+        if (node?["agents"] is not System.Text.Json.Nodes.JsonArray arr) return null;
+        foreach (var item in arr)
+        {
+            if (item is System.Text.Json.Nodes.JsonObject obj
+                && obj["directive"] is System.Text.Json.Nodes.JsonValue val
+                && val.TryGetValue<string>(out var text))
+            {
+                var crlf = NormalizeToCrlf(text);
+                if (crlf != text) obj["directive"] = crlf;
+            }
+        }
+        using var doc = JsonDocument.Parse(node.ToJsonString());
+        return CanonicalJson.Sha256(doc.RootElement);
+    }
+
+    private static string NormalizeToCrlf(string text) => text.Replace("\r\n", "\n").Replace("\n", "\r\n");
+
     /// <summary>Canonical SHA-256 of the spec's <c>verifications</c> (bounds, world emits, properties): the proof abstraction.</summary>
     public static string ComputeAbstractionSha256(OrgSpec spec)
         => CanonicalJson.Sha256(JsonSerializer.SerializeToElement(spec, ManifestJsonOptions).GetProperty("verifications"));
@@ -215,9 +265,15 @@ public sealed record OrgBundle(
     /// <summary>IR and abstraction digests for this bundle: the manifest bytes it was loaded from when available.</summary>
     public (string IrSha256, string AbstractionSha256) GetProofDigests()
     {
-        if (ManifestIrDigests.TryGetValue(Spec, out var d)) return (d.Ir, d.Abstraction);
+        var (ir, abstraction, _) = GetProofDigestsWithLegacy();
+        return (ir, abstraction);
+    }
+
+    private (string IrSha256, string AbstractionSha256, string? LegacyCrlfIrSha256) GetProofDigestsWithLegacy()
+    {
+        if (ManifestIrDigests.TryGetValue(Spec, out var d)) return (d.Ir, d.Abstraction, d.LegacyCrlfIr);
         var el = JsonSerializer.SerializeToElement(Spec, ManifestJsonOptions);
-        return (CanonicalJson.Sha256(el), CanonicalJson.Sha256(el.GetProperty("verifications")));
+        return (CanonicalJson.Sha256(el), CanonicalJson.Sha256(el.GetProperty("verifications")), ComputeLegacyCrlfIrSha256(Spec));
     }
 
     public void VerifyIntegrity(ProofPolicy policy) => VerifyIntegrity(policy, null);
@@ -288,7 +344,7 @@ public sealed record OrgBundle(
             }
             else
             {
-                var bindErrors = CertificateBindingErrors(signed);
+                var bindErrors = CertificateBindingErrors(signed, trust.MinVerifierVersion);
                 if (bindErrors.Count == 0) return;
                 reasons.Add($"signed certificate: {string.Join("; ", bindErrors)}");
             }
@@ -301,7 +357,7 @@ public sealed record OrgBundle(
             catch (Exception ex) { reasons.Add($"re-verification failed: {ex.Message}"); }
             if (local is not null)
             {
-                var bindErrors = ReverifiedCertificateErrors(local);
+                var bindErrors = ReverifiedCertificateErrors(local, trust.MinVerifierVersion);
                 if (bindErrors.Count == 0) return;
                 reasons.Add($"re-verification: {string.Join("; ", bindErrors)}");
             }
@@ -319,10 +375,13 @@ public sealed record OrgBundle(
     }
 
     /// <summary>Checks that a certificate proves exactly this bundle and supports `strict_formal`.</summary>
-    public IReadOnlyList<string> CertificateBindingErrors(ProofCertificate cert)
+    public IReadOnlyList<string> CertificateBindingErrors(ProofCertificate cert) => CertificateBindingErrors(cert, null);
+
+    /// <summary>Checks that a certificate proves exactly this bundle, meets <paramref name="minVerifierVersion"/>, and supports `strict_formal`.</summary>
+    public IReadOnlyList<string> CertificateBindingErrors(ProofCertificate cert, string? minVerifierVersion)
     {
-        var (ir, abstraction) = GetProofDigests();
-        return BindingErrors(cert, ContractSha256, LawSha256, ir, abstraction);
+        var (ir, abstraction, legacyCrlfIr) = GetProofDigestsWithLegacy();
+        return BindingErrors(cert, ContractSha256, LawSha256, ir, abstraction, legacyCrlfIr, minVerifierVersion);
     }
 
     /// <summary>
@@ -331,21 +390,44 @@ public sealed record OrgBundle(
     /// CRLF contract/law hash or IR bytes written by an older serializer (<c>0</c> for a double, now <c>0.0</c>) are
     /// already checked against <see cref="Spec"/> by <see cref="VerifyIntegrity(ProofPolicy, ProofTrustOptions?)"/>.
     /// </summary>
-    private IReadOnlyList<string> ReverifiedCertificateErrors(ProofCertificate cert)
+    private IReadOnlyList<string> ReverifiedCertificateErrors(ProofCertificate cert, string? minVerifierVersion)
     {
         var (contract, law) = ComputeHashes(Spec);
-        return BindingErrors(cert, contract, law, ComputeIrSha256(Spec), ComputeAbstractionSha256(Spec));
+        return BindingErrors(cert, contract, law, ComputeIrSha256(Spec), ComputeAbstractionSha256(Spec), null, minVerifierVersion);
     }
 
-    private IReadOnlyList<string> BindingErrors(ProofCertificate cert, string contractSha256, string lawSha256, string ir, string abstraction)
+    private IReadOnlyList<string> BindingErrors(
+        ProofCertificate cert,
+        string contractSha256,
+        string lawSha256,
+        string ir,
+        string abstraction,
+        string? legacyCrlfIr,
+        string? minVerifierVersion)
     {
         var errors = new List<string>();
         if (!string.Equals(cert.OrgName, Spec.Name, StringComparison.Ordinal)) errors.Add($"issued for org '{cert.OrgName}'");
         if (!string.Equals(cert.ContractSha256, contractSha256, StringComparison.Ordinal)) errors.Add("contract_sha256 mismatch");
         if (!string.Equals(cert.LawSha256, lawSha256, StringComparison.Ordinal)) errors.Add("law_sha256 mismatch");
-        if (!string.Equals(cert.IrSha256, ir, StringComparison.Ordinal)) errors.Add("ir_sha256 mismatch (IR was modified after proving)");
+        if (!string.Equals(cert.IrSha256, ir, StringComparison.Ordinal))
+        {
+            if (legacyCrlfIr is not null && string.Equals(cert.IrSha256, legacyCrlfIr, StringComparison.Ordinal))
+                System.Diagnostics.Trace.TraceWarning(
+                    $"OrgBundle '{Spec.Name}' uses a legacy CRLF irSha256 certificate; rebuild with `aorg build`.");
+            else
+                errors.Add("ir_sha256 mismatch (IR was modified after proving)");
+        }
         if (!string.Equals(cert.AbstractionSha256, abstraction, StringComparison.Ordinal)) errors.Add("abstraction_sha256 mismatch (verify bounds changed)");
         if (!string.Equals(cert.Tier, ProofTiers.StrictFormal, StringComparison.Ordinal)) errors.Add($"tier is '{cert.Tier}'");
+        if (!string.IsNullOrWhiteSpace(minVerifierVersion))
+        {
+            if (!ProofVerifierVersion.TryParse(minVerifierVersion, out var minVer))
+                errors.Add($"invalid minimum verifier version '{minVerifierVersion}'");
+            else if (!ProofVerifierVersion.TryParse(cert.Verifier?.Version, out var certVer))
+                errors.Add($"verifier version '{cert.Verifier?.Version ?? ""}' is missing or not valid SemVer (minimum required: '{minVerifierVersion}')");
+            else if (certVer.CompareTo(minVer) < 0)
+                errors.Add($"verifier version '{cert.Verifier!.Version}' is older than minimum required '{minVerifierVersion}'");
+        }
         errors.AddRange(cert.StrictFormalBlockers());
         return errors;
     }
@@ -435,7 +517,7 @@ public sealed record OrgBundle(
                 try
                 {
                     var abstraction = ir.TryGetProperty("verifications", out var v) ? CanonicalJson.Sha256(v) : CanonicalJson.Sha256(default);
-                    ManifestIrDigests.AddOrUpdate(spec, new ManifestDigests(CanonicalJson.Sha256(ir), abstraction));
+                    ManifestIrDigests.AddOrUpdate(spec, new ManifestDigests(CanonicalJson.Sha256(ir), abstraction, ComputeLegacyCrlfIrSha256(ir)));
                 }
                 catch (FormatException ex)
                 {

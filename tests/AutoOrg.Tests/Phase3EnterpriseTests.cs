@@ -221,8 +221,12 @@ public class Phase3EnterpriseTests
             var emitted = File.ReadAllText(r.EmittedPath!);
             Assert.Empty(SymbolicBackends.UntypedVariables(emitted));
             Assert.DoesNotContain("_ao_turn", emitted);
+            Assert.Contains("EXTENDS Integers, Sequences, FiniteSets, TLC", emitted);
+            Assert.DoesNotContain("BagCardinality", emitted);
+            Assert.DoesNotContain("RECURSIVE", emitted);
             Assert.Contains("EmptyMailboxes", emitted);
             Assert.Contains("turn: Int", emitted);
+            Assert.Contains("VARIABLE pendingCount", emitted);
 
             if (r.Available)
             {
@@ -248,6 +252,82 @@ public class Phase3EnterpriseTests
         {
             try { Directory.Delete(dir, recursive: true); } catch { }
         }
+    }
+
+    [Fact]
+    public void Apalache_TypedEmitter_ReentrantHasNoBagsOrRecursive_RejectsNonStringKeyPin_AndParsesTraces()
+    {
+        // 1. Reentrant suspend/resume emits no Bags module and no RECURSIVE ApplyOutbox.
+        const string reentrantSrc = """
+            org ReentrantTyped version "1.0" {
+              msg Req(id: Id)
+              msg Done(id: Id)
+              tool Lookup {
+                effect: read_only
+                op get(id: Id) -> Str
+              }
+              reentrant actor Worker keyed_by(id: Id) {
+                state { count: Int = 0 }
+                on r: Req from Env {
+                  let v = call Lookup.get(r.id)
+                  count = count + 1
+                  emit Done(r.id) -> Sink
+                }
+              }
+              actor Sink keyed_by(id: Id) {
+                state { seen: Int = 0 }
+                on d: Done from Worker {
+                  seen = seen + 1
+                }
+              }
+              verify V {
+                bounds { Id: {"K1"} MaxMailboxes: {2} MaxWorldInputsPerKey: {2} }
+                world_emit Env : Req -> Worker
+                invariant ZeroDone: always forall s in Sink: s.seen == 0
+              }
+            }
+            """;
+        var reentrantSpec = AorgParser.Parse(reentrantSrc);
+        var typed = SymbolicBackends.EmitTypedTlaModule(reentrantSpec, reentrantSpec.Verifications[0]);
+        Assert.Empty(SymbolicBackends.UntypedVariables(typed));
+        Assert.DoesNotContain("Bags", typed);
+        Assert.DoesNotContain("RECURSIVE", typed);
+        Assert.Contains("EmptyOutbox", typed);
+
+        if (TlcRunner.IsAvailable())
+        {
+            // 2. TLC finds the counterexample on the typed module and TlcTraceParser preserves mailbox deltas & entries.
+            var tlc = TlcRunner.VerifyOrgSpec(reentrantSpec, reentrantSpec.Verifications[0], workers: 1, snowcatTyped: true);
+            Assert.Null(tlc.BackendError);
+            Assert.False(tlc.Passed);
+            Assert.NotNull(tlc.Counterexample);
+            Assert.Equal("ZeroDone", tlc.Counterexample!.AorgProperty);
+            Assert.Contains(tlc.Counterexample.Steps, s => s.Action.Contains("emit Done", StringComparison.Ordinal));
+            Assert.Contains(tlc.Counterexample.Steps, s => s.State is not null && s.State.Mailbox.Count > 0);
+        }
+
+        // 3. Pinning an outbound Id field from a non-string inbound field fails closed with TlaEmitException.
+        const string nonStrPinSrc = """
+            org NonStrPin version "1.0" {
+              msg InMsg(k: Int)
+              msg OutMsg(k: Id)
+              agent Bot {
+                emits: [OutMsg -> Sink]
+              }
+              actor Sink keyed_by(k: Id) {
+                state { ok: Bool = false }
+                on m: OutMsg from Bot { ok = true }
+              }
+              verify V {
+                bounds { Id: {"K1"} MaxMailboxes: {2} MaxAgentSteps: {1} }
+                world_emit Env : InMsg -> Bot
+                invariant Safe: always forall s in Sink: !s.ok
+              }
+            }
+            """;
+        var pinSpec = AorgParser.Parse(nonStrPinSrc);
+        var ex = Assert.Throws<TlaEmitException>(() => SymbolicBackends.EmitTypedTlaModule(pinSpec, pinSpec.Verifications[0]));
+        Assert.Contains("non-string inbound field", ex.Message);
     }
 
     // --- Pillar 4: State Migration Static Analysis & Zero-Downtime Upgrade ---

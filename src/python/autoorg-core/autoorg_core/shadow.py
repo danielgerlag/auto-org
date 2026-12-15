@@ -47,6 +47,7 @@ class ShadowEvaluationRunner:
         telemetry: OrgTelemetry,
         proof_policy: ProofPolicy | str = ProofPolicy.DEV_BFS,
         proof_trusted_keys: list[Any] | None = None,
+        proof_min_verifier_version: str | None = None,
     ) -> None:
         self._telemetry = telemetry
         self._lock = threading.Lock()
@@ -56,7 +57,10 @@ class ShadowEvaluationRunner:
         if b_rel:
             b_path = Path(b_rel) if Path(b_rel).is_absolute() else (base_dir / b_rel).resolve()
             self.candidate_bundle = json.loads(b_path.read_text(encoding="utf-8"))
-            verify_bundle_integrity(self.candidate_bundle, proof_policy, proof_trusted_keys)
+            verify_bundle_integrity(
+                self.candidate_bundle, proof_policy, proof_trusted_keys,
+                min_verifier_version=proof_min_verifier_version,
+            )
         else:
             self.candidate_bundle = primary_bundle
 

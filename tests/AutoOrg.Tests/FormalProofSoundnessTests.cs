@@ -1,3 +1,4 @@
+using AutoOrg.Cli;
 using AutoOrg.Core;
 using AutoOrg.Verify;
 using Xunit;
@@ -184,7 +185,7 @@ public sealed class FormalProofSoundnessTests
                 state { bad: Bool = false }
                 on s: Sub from Ext {
                   let j = judge RiskJ(s.txt)
-                  if j.risk > 0.95 || j.sev == 2 || (j.cat.value == "B" && j.cat.confidence < 0.40) { bad = true }
+                  if j.risk > 0.95 || j.sev.score == 2 || (j.cat.value == "B" && j.cat.confidence < 0.40) { bad = true }
                 }
               }
               verify V {
@@ -211,6 +212,80 @@ public sealed class FormalProofSoundnessTests
             }
             """;
         AssertBfsAndTlc(floatArithBug, expectedSafe: false, expectedViolation: "BelowHalf");
+    }
+
+    [Fact]
+    public async Task ScoreJudgeQuestion_ConfidenceAndScoreShape_MatchAcrossBfsTlcAndRuntimeReplay()
+    {
+        const string unsafeProbe = """
+            org ScoreConfidenceProbe version "1.0" {
+              msg Sub(id: Id, txt: Str)
+              judge SevJ(txt: Str) {
+                model: decision_tier("fast")
+                questions {
+                  sev: score ["None", "Low", "Med", "High"]
+                }
+              }
+              actor A keyed_by(id: Id) {
+                state { bad: Bool = false }
+                on s: Sub from Ext {
+                  let j = judge SevJ(s.txt)
+                  if j.sev.score == 2 && j.sev.confidence < 0.35 { bad = true }
+                }
+              }
+              verify V {
+                bounds { Id: {"K1"} MaxMailboxes: {3} MaxAgentSteps: {1} }
+                world_emit Ext : Sub -> A
+                invariant NoBad: always forall a in A: !a.bad
+              }
+            }
+            """;
+        AssertBfsAndTlc(unsafeProbe, expectedSafe: false, expectedViolation: "NoBad");
+
+        var spec = AorgParser.Parse(unsafeProbe);
+        var verify = spec.Verifications[0];
+        var bfs = OrgModelChecker.Verify(spec, verify);
+        Assert.False(bfs.Passed);
+        Assert.NotNull(bfs.CounterexampleTrace);
+        Assert.NotEmpty(bfs.CounterexampleTrace);
+        var scenario = new CounterexampleScenario(
+            spec.Name, verify.Name, bfs.ViolatedProperty!, bfs.FailureKind ?? "SafetyInvariant",
+            bfs.CounterexampleTrace, SpecSource: unsafeProbe);
+        var replay = await CounterexampleReplayer.ReplayAsync(spec, scenario);
+        Assert.True(replay.Reproduced, replay.Describe());
+        Assert.Empty(replay.Divergences);
+
+        const string safeProbe = """
+            org ScoreConfidenceSafe version "1.0" {
+              msg Sub(id: Id, txt: Str)
+              judge SevJ(txt: Str) {
+                model: decision_tier("fast")
+                questions {
+                  sev: score ["None", "Low", "Med", "High"]
+                }
+              }
+              actor A keyed_by(id: Id) {
+                state {
+                  auto_approved: Bool = false
+                  low_conf_seen: Bool = false
+                }
+                on s: Sub from Ext {
+                  let j = judge SevJ(s.txt)
+                  if j.sev.confidence < 0.35 {
+                    low_conf_seen = true
+                  } else {
+                    if j.sev.score >= 2 { auto_approved = true }
+                  }
+                }
+              }
+              verify V {
+                bounds { Id: {"K1"} MaxMailboxes: {3} MaxAgentSteps: {1} }
+                world_emit Ext : Sub -> A
+                invariant NeverAutoApproveOnLowConfidence: always forall a in A: !(a.auto_approved && a.low_conf_seen)
+              }
+            }
+            """;
+        AssertBfsAndTlc(safeProbe, expectedSafe: true);
     }
 
     [Fact]
@@ -1162,10 +1237,12 @@ public sealed class FormalProofSoundnessTests
         Assert.Equal("Prop", rep.ViolatedProperty);
         if (!TlcRunner.IsAvailable()) return;
 
-        // Milli-units can't represent these values; TLC must refuse the spec rather than round them away.
+        // Per-spec scaling and pair encoding represent sub-micro-unit regions faithfully, so TLC agrees with BFS.
         var spec = AorgParser.Parse(src);
         var tlc = TlcRunner.VerifyOrgSpec(spec, spec.Verifications[0], workers: 1);
-        Assert.NotNull(tlc.BackendError);
+        Assert.True(tlc.BackendError is null, tlc.BackendError);
+        Assert.False(tlc.Passed);
+        Assert.Contains("Inv_Prop", tlc.ViolatedProperty ?? tlc.RawOutput);
     }
 
     [Fact]

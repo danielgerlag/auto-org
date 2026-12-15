@@ -169,4 +169,257 @@ public sealed class RuntimeValueTypeFidelityTests
         Assert.Equal(2, ints.Count);
         Assert.Equal(["a", "b"], Assert.IsType<HashSet<string>>(OrgValueTypes.FromJson("[\"b\", \"a\"]", "Set<Str>")).Order());
     }
+
+    [Fact]
+    public async Task ExternalOutputs_CoerceDeclaredFieldTypes()
+    {
+        const string src = """
+            org ExtCoerce version "0.1.0" {
+              msg In(id: Id, count: Int)
+              msg Out(id: Id, amount: Float, tags: Set<Str>)
+              actor Worker keyed_by(id: Id) {
+                state { sent: Int = 0 }
+                on m: In from Client {
+                  sent = sent + 1
+                  emit Out(m.id, m.count + 1, {"a"}) -> External
+                }
+              }
+            }
+            """;
+        var spec = AorgParser.Parse(src);
+        var cfg = new OrgRuntimeConfig(new Dictionary<string, ModelTierBinding>(), new Dictionary<string, DecisionTierBinding>());
+        await using var engine = new OrgFabricEngine(OrgBundle.Build(spec, src), ProofPolicy.UnsafeUnverified, cfg, [], new AutoApproveHumanHandler());
+
+        ExternalOutputEvent? observed = null;
+        engine.OnExternalOutput += ev => observed = ev;
+
+        await engine.SubmitExternalAsync("c1", "Client", "Worker", "In", new Dictionary<string, object?> { ["id"] = "k1", ["count"] = 4 });
+
+        var outputs = engine.GetExternalOutputs("c1");
+        Assert.Single(outputs);
+        Assert.Equal(5.0, Assert.IsType<double>(outputs[0].Payload["amount"]));
+        Assert.IsType<HashSet<string>>(outputs[0].Payload["tags"]);
+        Assert.NotNull(observed);
+        Assert.Equal(5.0, Assert.IsType<double>(observed!.Payload["amount"]));
+    }
+
+    private sealed class DelegateExternDispatcher(Func<string, object?> fn) : IOrgExternDispatcher
+    {
+        public Task<object?> InvokeAsync(string externName, OrgCallContext ctx, IReadOnlyDictionary<string, object?> args, CancellationToken ct = default)
+            => Task.FromResult(fn(externName));
+    }
+
+    private sealed class DelegateToolAdapter(string name, Func<string, object?> fn) : IOrgToolAdapter
+    {
+        public string ToolName => name;
+        public Task<object?> InvokeAsync(string opName, OrgCallContext ctx, IReadOnlyDictionary<string, object?> args, CancellationToken ct = default)
+            => Task.FromResult(fn(opName));
+    }
+
+    [Theory]
+    [InlineData(3_000_000_000L)]
+    [InlineData(-3_000_000_000L)]
+    [InlineData(1.5)]
+    [InlineData("7")]
+    [InlineData(true)]
+    public async Task ExternAndTool_OutOfRangeIntResults_FailTurnAsContractViolation(object badReturn)
+    {
+        const string src = """
+            org ReturnCheck version "0.1.0" {
+              msg RunExtern(id: Id)
+              msg RunTool(id: Id)
+              extern fn calc(x: Int) -> Int
+              tool CalcTool {
+                effect: read_only
+                op compute(x: Int) -> Int
+              }
+              actor Worker keyed_by(id: Id) {
+                state { last: Int = 0 }
+                on m: RunExtern from Client {
+                  let r = extern calc(1)
+                  last = r
+                }
+                on m: RunTool from Client {
+                  let r = call CalcTool.compute(1)
+                  last = r
+                }
+              }
+            }
+            """;
+        var spec = AorgParser.Parse(src);
+        var cfg = new OrgRuntimeConfig(new Dictionary<string, ModelTierBinding>(), new Dictionary<string, DecisionTierBinding>());
+        await using var engine = new OrgFabricEngine(
+            OrgBundle.Build(spec, src),
+            ProofPolicy.UnsafeUnverified,
+            cfg,
+            [new DelegateToolAdapter("CalcTool", _ => badReturn)],
+            new AutoApproveHumanHandler(),
+            externDispatcher: new DelegateExternDispatcher(_ => badReturn));
+
+        var exExt = await Assert.ThrowsAsync<OrgSecurityViolationException>(() =>
+            engine.SubmitExternalAsync("c1", "Client", "Worker", "RunExtern", new Dictionary<string, object?> { ["id"] = "k1" }));
+        Assert.Contains("RETURN_TYPE_VIOLATION", exExt.Message);
+        Assert.Equal(0, engine.GetActorState("Worker", "k1")!["last"]);
+
+        var exTool = await Assert.ThrowsAsync<OrgSecurityViolationException>(() =>
+            engine.SubmitExternalAsync("c2", "Client", "Worker", "RunTool", new Dictionary<string, object?> { ["id"] = "k2" }));
+        Assert.Contains("RETURN_TYPE_VIOLATION", exTool.Message);
+        Assert.Equal(0, engine.GetActorState("Worker", "k2")!["last"]);
+    }
+
+    [Fact]
+    public async Task ExternAndTool_InRangeIntegralResults_CoerceToInt32()
+    {
+        const string src = """
+            org ReturnCoerce version "0.1.0" {
+              msg RunExtern(id: Id)
+              msg RunTool(id: Id)
+              extern fn calc(x: Int) -> Int
+              tool CalcTool {
+                effect: read_only
+                op compute(x: Int) -> Int
+              }
+              actor Worker keyed_by(id: Id) {
+                state { total: Int = 0 }
+                on m: RunExtern from Client {
+                  let r = extern calc(1)
+                  total = total + r
+                }
+                on m: RunTool from Client {
+                  let r = call CalcTool.compute(1)
+                  total = total + r
+                }
+              }
+            }
+            """;
+        var spec = AorgParser.Parse(src);
+        var cfg = new OrgRuntimeConfig(new Dictionary<string, ModelTierBinding>(), new Dictionary<string, DecisionTierBinding>());
+        await using var engine = new OrgFabricEngine(
+            OrgBundle.Build(spec, src),
+            ProofPolicy.UnsafeUnverified,
+            cfg,
+            [new DelegateToolAdapter("CalcTool", _ => 5.0)],
+            new AutoApproveHumanHandler(),
+            externDispatcher: new DelegateExternDispatcher(_ => 7L));
+
+        await engine.SubmitExternalAsync("c1", "Client", "Worker", "RunExtern", new Dictionary<string, object?> { ["id"] = "k1" });
+        await engine.SubmitExternalAsync("c2", "Client", "Worker", "RunTool", new Dictionary<string, object?> { ["id"] = "k1" });
+        Assert.Equal(12, Assert.IsType<int>(engine.GetActorState("Worker", "k1")!["total"]));
+    }
+
+    [Fact]
+    public async Task LegacyStashedEnvelope_WithOutOfRangeInt_ReplaysLenientlyAndMarksNonVerified()
+    {
+        const string src = """
+            org LegacyStash version "0.1.0" {
+              msg Unlock(id: Id)
+              msg Work(id: Id, n: Int)
+              actor Gate keyed_by(id: Id) {
+                state {
+                  unlocked: Bool = false
+                  replayed: Bool = false
+                }
+                on u: Unlock from Client {
+                  unlocked = true
+                }
+                on w: Work from Client {
+                  stash_until unlocked
+                  replayed = w.n > 0
+                }
+              }
+            }
+            """;
+        var dir = Path.Combine(Path.GetTempPath(), $"aorg-legacy-stash-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(dir);
+        try
+        {
+            var spec = AorgParser.Parse(src);
+            var store = new JsonDirActorStateStore(Path.Combine(dir, "actors"));
+            var legacyEnv = new OrgEnvelope("env_legacy_1", "c_legacy", "Client", "Gate", "Work",
+                new Dictionary<string, object?> { ["id"] = "k1", ["n"] = 3_000_000_000L });
+            var stashedState = new ActorInstanceState(
+                new Dictionary<string, object?> { ["unlocked"] = false, ["replayed"] = false },
+                new HashSet<string>(StringComparer.Ordinal),
+                [legacyEnv]);
+            await store.CommitAsync("Gate", "k1", stashedState);
+
+            var cfg = new OrgRuntimeConfig(new Dictionary<string, ModelTierBinding>(), new Dictionary<string, DecisionTierBinding>(),
+                BaseDirectory: dir, ActorBinding: new ActorStoreBindingEntry("json_dir", "actors"));
+            await using var engine = new OrgFabricEngine(OrgBundle.Build(spec, src), ProofPolicy.UnsafeUnverified, cfg, [], new AutoApproveHumanHandler());
+
+            // Valid submit must succeed without throwing OrgValueTypeException when replaying the legacy stash.
+            await engine.SubmitExternalAsync("c2", "Client", "Gate", "Unlock", new Dictionary<string, object?> { ["id"] = "k1" });
+
+            var state = engine.GetActorState("Gate", "k1")!;
+            Assert.Equal(true, state["unlocked"]);
+            Assert.Equal(true, state["replayed"]);
+            Assert.Contains(engine.FlightLog, f => f.EventKind == "LEGACY_UNVERIFIED_REPLAY" && f.Detail.Contains("env_legacy_1"));
+
+            var persisted = await store.LoadOneAsync("Gate", "k1", spec.Actors.Single());
+            Assert.NotNull(persisted);
+            Assert.Empty(persisted!.PendingBatches);
+        }
+        finally
+        {
+            Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task LegacyStashedEnvelope_ForwardedFromNonOwnerPod_PreservesReplayProvenance()
+    {
+        const string src = """
+            org LegacyStashCluster version "0.1.0" {
+              msg Unlock(id: Id)
+              msg Work(id: Id, n: Int)
+              actor Gate keyed_by(id: Id) {
+                state {
+                  unlocked: Bool = false
+                  replayed: Bool = false
+                }
+                on u: Unlock from Client {
+                  unlocked = true
+                }
+                on w: Work from Client {
+                  stash_until unlocked
+                  replayed = w.n > 0
+                }
+              }
+            }
+            """;
+        var spec = AorgParser.Parse(src);
+        var bundle = OrgBundle.Build(spec, src);
+        var cfg = new OrgRuntimeConfig(new Dictionary<string, ModelTierBinding>(), new Dictionary<string, DecisionTierBinding>());
+        var sharedStore = new InMemoryActorStateStore();
+
+        var legacyEnv = new OrgEnvelope("env_legacy_fwd", "c_legacy", "Client", "Gate", "Work",
+            new Dictionary<string, object?> { ["id"] = "k1", ["n"] = 3_000_000_000L });
+        var unlockedState = new ActorInstanceState(
+            new Dictionary<string, object?> { ["unlocked"] = true, ["replayed"] = false },
+            new HashSet<string>(["env_unlock"], StringComparer.Ordinal),
+            []);
+        var unlockEnv = new OrgEnvelope("env_unlock", "c_unlock", "Client", "Gate", "Unlock",
+            new Dictionary<string, object?> { ["id"] = "k1" });
+        var batch = ActorStateCodec.Materialize(spec.Name, spec.Actors.Single(), "k1", unlockEnv,
+            bundle.LawSha256, [], unlockedState, [], [legacyEnv]);
+        await sharedStore.CommitAsync("Gate", "k1", unlockedState, batch);
+
+        await using var owner = new OrgFabricEngine(bundle, ProofPolicy.UnsafeUnverified, cfg, [], new AutoApproveHumanHandler(), actorStateStore: sharedStore);
+        await using var nonOwner = new OrgFabricEngine(bundle, ProofPolicy.UnsafeUnverified, cfg, [], new AutoApproveHumanHandler(), actorStateStore: sharedStore);
+
+        bool sawReplayFlag = false;
+        nonOwner.ClusterActorForwarder = async (_, _, env, _, ct) =>
+        {
+            sawReplayFlag = nonOwner.IsForwardingStashReplay;
+            await owner.SubmitExternalWithHandoffAsync(env, ct, awaitForwardedCascade: false, stashReplay: sawReplayFlag);
+            return true;
+        };
+
+        var recovered = await nonOwner.RecoverPendingOutboxesAsync();
+        Assert.Equal(1, recovered);
+        Assert.True(sawReplayFlag);
+        Assert.Equal(true, owner.GetActorState("Gate", "k1")!["replayed"]);
+        var persisted = await sharedStore.LoadOneAsync("Gate", "k1", spec.Actors.Single());
+        Assert.Empty(persisted!.PendingBatches);
+    }
 }

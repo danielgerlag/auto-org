@@ -533,4 +533,53 @@ public sealed class InductiveProofReviewRegressionTests
         var report = InductiveInvariantProver.Prove(AorgParser.Parse(src));
         Assert.Equal(InductionStatus.Proved, Assert.Single(report.Obligations).Status);
     }
+
+    [ExternalZ3Fact]
+    public void FloatEquality_ReflexivityStillChecksFiniteness()
+    {
+        // Even when both sides of `==` are the same term, NaN/±∞ aborts ToDouble at runtime, so `o.a == o.c` must not
+        // be proved without a finiteness guard.
+        const string src = """
+            org ReflInf version "1.0.0" {
+              msg Put(id: Id, v: Float)
+              msg Out(a: Float, c: Float)
+              actor A keyed_by(id: Id) {
+                state { done: Bool = false }
+                on p: Put from Ext { emit Out(p.v, p.v) -> External }
+              }
+              domain D { actors: [A] exports: [Out] guarantee Refl: forall o in Out: o.a == o.c }
+            }
+            """;
+        var report = InductiveInvariantProver.Prove(AorgParser.Parse(src));
+        Assert.Equal(InductionStatus.Violated, Assert.Single(report.Obligations).Status);
+    }
+
+    [ExternalZ3Fact]
+    public void FloatEquality_SymmetryAndGuardedReflexivity_Prove()
+    {
+        const string src = """
+            org SymRefl version "1.0.0" {
+              msg Put(id: Id, v: Double, w: Double)
+              msg OutSym(a: Double, b: Double)
+              msg OutRefl(a: Double, b: Double)
+              actor A keyed_by(id: Id) {
+                state { done: Bool = false }
+                on p: Put from Ext {
+                  require p.v == p.w
+                  emit OutSym(p.w, p.v) -> External
+                  emit OutRefl(p.v, p.v) -> External
+                }
+              }
+              domain D {
+                actors: [A]
+                exports: [OutSym, OutRefl]
+                guarantee Sym: forall o in OutSym: o.a == o.b
+                guarantee Refl: forall o in OutRefl: o.a == o.b
+              }
+            }
+            """;
+        var report = InductiveInvariantProver.Prove(AorgParser.Parse(src));
+        Assert.Equal(2, report.Obligations.Count);
+        Assert.All(report.Obligations, o => Assert.Equal(InductionStatus.Proved, o.Status));
+    }
 }
