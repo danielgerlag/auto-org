@@ -71,4 +71,19 @@ python examples/MemoryCompartments/langgraph/app.py
 # Interactive topology visualizer via `aorg viz` (http://127.0.0.1:5182)
 aorg viz examples/MemoryCompartments/memory-demo.aorg \
   --bindings examples/MemoryCompartments/bindings/aorg.dev.toml --mock-tools --port 5182
+
+# Vanilla `aorg-server` (no host code, no --mock-tools; starts from existing data/ without pre-seeding)
+aorg-server \
+  --spec examples/MemoryCompartments/memory-demo.aorg \
+  --bindings examples/MemoryCompartments/bindings/aorg.dev.toml \
+  --port 8080 --ui --watch
+```
+
+With `aorg-server` running, submit an `AlertEvent` via HTTP ingress:
+
+```bash
+curl -sS -X POST http://127.0.0.1:8080/v1/ingress/IncidentGateActor/AlertEvent \
+  -H "Content-Type: application/json" \
+  -H "X-Sender: Monitoring" \
+  -d '{"correlationId":"INC-901","payload":{"alert_id":"INC-901","service":"auth-gateway","summary":"Spike in 401 credential failures on /v1/token"}}'
 ```

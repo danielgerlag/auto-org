@@ -98,6 +98,29 @@ Every runnable app below ships side-by-side `.NET 10` (`maf/`) and `Python 3.12`
 
 Plus **`examples/EnterpriseOrderFlow/`** (Offline CLI): covers cost/token `budget`s, multi-domain composition, Monte Carlo `aorg simulate`, and zero-downtime `migrate` upgrades (see [Enterprise-scale composition](/enterprise-scale)).
 
+### Run examples directly in `aorg-server` (no host code)
+
+Four examples declare no custom `tool` or `extern fn` handlers and run completely vanilla in `aorg-server` (no C#/Python host code and no `--mock-tools`):
+
+```bash
+# Offline, zero config (pure actor + decision table)
+aorg-server --spec examples/learning-curve/01-hello-actor.aorg --ui --watch
+
+# RememberingChatBot (requires FOUNDRY_ENDPOINT)
+aorg-server --spec examples/RememberingChatBot/chatbot.aorg \
+  --bindings examples/RememberingChatBot/bindings/aorg.dev.toml --ui --watch
+
+# MemoryCompartments (requires FOUNDRY_ENDPOINT; starts from existing data/ without pre-seeding)
+aorg-server --spec examples/MemoryCompartments/memory-demo.aorg \
+  --bindings examples/MemoryCompartments/bindings/aorg.dev.toml --ui --watch
+
+# GitKnowledgeDesk (requires FOUNDRY_ENDPOINT, MEMORY_GRAPH_REMOTE, GITHUB_TOKEN)
+aorg-server --spec examples/GitKnowledgeDesk/knowledge-desk.aorg \
+  --bindings examples/GitKnowledgeDesk/bindings/aorg.dev.toml --ui --watch
+```
+
+All other examples declare `tool` or `extern fn` handlers implemented in C#/Python — pass `--mock-tools` to stub them in `aorg-server`, or bind them declaratively in TOML. See [No-code server (`aorg-server`)](/server) for `curl` ingress examples and declarative tool bindings.
+
 ### Live demos in action
 
 #### MicroSaaSCompany (`examples/MicroSaaSCompany/`)

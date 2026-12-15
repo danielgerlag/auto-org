@@ -280,6 +280,33 @@ public sealed class PersistenceContractTests : IDisposable
         }
     }
 
+    [Theory]
+    [InlineData("kv", """{"auth-gateway":{"Value":"v","UpdatedBy":"a","UpdatedAt":"2026-12-10T00:00:00Z"}}""")]
+    [InlineData("kv", "not json")]
+    [InlineData("artifact", """[{"Name":"doc_1","Sha256":"abc","Author":"seed","CreatedAt":"2026-12-10T00:00:00Z"}]""")]
+    [InlineData("artifact", "not json")]
+    [InlineData("semantic", """{"Canonical":{},"Staged":[]}""")]
+    [InlineData("semantic", "not json")]
+    public void FileMemoryBackendsRejectMalformedOrWrongSchemaWithClearError(string kind, string content)
+    {
+        var dir = Path.Combine(_directory, $"bad-{kind}-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(dir);
+        var path = Path.Combine(dir, kind == "artifact" ? "index.json" : "memory.json");
+        File.WriteAllText(path, content);
+
+        var ex = Assert.Throws<InvalidDataException>(() =>
+        {
+            IMemoryStoreBackend _ = kind switch
+            {
+                "kv" => new JsonFileKvMemoryBackend("BadStore", path),
+                "artifact" => new ContentAddressedArtifactBackend("BadStore", dir),
+                _ => new FoundrySemanticMemoryBackend("BadStore", path)
+            };
+        });
+        Assert.Contains("BadStore", ex.Message);
+        Assert.Contains(path, ex.Message);
+    }
+
     [Fact]
     public void FirstSemanticPersistenceFailureRollsBackAndCanBeRetried()
     {

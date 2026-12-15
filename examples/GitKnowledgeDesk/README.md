@@ -25,4 +25,19 @@ dotnet run --project examples/GitKnowledgeDesk/maf
 
 # 3. Run Python 3.12 against the exact same GitHub repo and bundle
 python examples/GitKnowledgeDesk/langgraph/app.py
+
+# 4. Or run vanilla in `aorg-server` (no host code, no --mock-tools)
+aorg-server \
+  --spec examples/GitKnowledgeDesk/knowledge-desk.aorg \
+  --bindings examples/GitKnowledgeDesk/bindings/aorg.dev.toml \
+  --port 8080 --ui --watch
+```
+
+With `aorg-server` running, submit a `ResearchQuestion` via HTTP ingress:
+
+```bash
+curl -sS -X POST http://127.0.0.1:8080/v1/ingress/ResearcherAgent/ResearchQuestion \
+  -H "Content-Type: application/json" \
+  -H "X-Sender: User" \
+  -d '{"correlationId":"REQ-1","payload":{"req_id":"REQ-1","question":"What are our outbox rules for irreversible tools?"}}'
 ```
