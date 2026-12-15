@@ -2,6 +2,7 @@ using System.Net;
 using System.Net.Sockets;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using AutoOrg.Core;
 using AutoOrg.Runtime;
 using AutoOrg.Server;
@@ -165,6 +166,120 @@ public sealed class ServerLoggingAndHotPathTests
         Assert.Equal(batch.BatchId, roundTripped.BatchId);
         Assert.Equal(batch.CorrelationId, roundTripped.CorrelationId);
         Assert.Equal(7, Assert.Single(roundTripped.Effects).Envelope!.Payload["count"]);
+    }
+
+    [Fact]
+    public void ActorStateCodec_MaterializeAndSerializeEntry_DeepCloneAndPreserveObjectShape()
+    {
+        var spec = AorgParser.Parse(PingSpec);
+        var actor = spec.Actors.Single();
+        var state = ActorInstanceState.CreateInitial(actor);
+        var intArr = new[] { 1, 2, 3 };
+        var intList = new List<int> { 10, 20 };
+        var strDict = new Dictionary<string, string>(StringComparer.Ordinal) { ["k"] = "v1" };
+        var jsonObj = new JsonObject { ["nested"] = "orig" };
+        var emitPayload = new Dictionary<string, object?>(StringComparer.Ordinal)
+        {
+            ["arr"] = intArr,
+            ["list"] = intList,
+            ["dict"] = strDict,
+            ["node"] = jsonObj
+        };
+        var input = new OrgEnvelope("env-1", "corr-1", "External", "Pinger", "Ping", new Dictionary<string, object?> { ["id"] = "k1" }, "env-1");
+
+        var batch = ActorStateCodec.Materialize(
+            spec.Name, actor, "k1", input, "law-hash", [], state,
+            [new EmitMessageOutbox("External", "Pong", emitPayload)], []);
+
+        // Mutate caller-owned values after Materialize
+        intArr[0] = 99;
+        intList[0] = 99;
+        strDict["k"] = "mutated";
+        jsonObj["nested"] = "mutated";
+
+        var envPayload = Assert.Single(batch.Effects).Envelope!.Payload;
+        Assert.Equal(1, Assert.IsType<int[]>(envPayload["arr"])[0]);
+        Assert.Equal(10, Assert.IsType<List<object?>>(envPayload["list"])[0]);
+        Assert.Equal("v1", Assert.IsType<Dictionary<string, object?>>(envPayload["dict"])["k"]);
+        Assert.Equal("orig", Assert.IsType<JsonObject>(envPayload["node"])["nested"]!.GetValue<string>());
+
+        // SerializeEntry must preserve object shape for Dictionary<string, string> and JsonObject
+        var rawState = new ActorInstanceState(new Dictionary<string, object?>(StringComparer.Ordinal)
+        {
+            ["count"] = 1,
+            ["str_dict"] = new Dictionary<string, string>(StringComparer.Ordinal) { ["a"] = "b" },
+            ["json_obj"] = new JsonObject { ["x"] = 42 }
+        });
+        var serialized = ActorStateCodec.SerializeEntry(new ActorPersistedEntry(actor.Name, "k1", rawState, [batch]));
+        using var doc = JsonDocument.Parse(serialized);
+        var fields = doc.RootElement.GetProperty("state").GetProperty("fields");
+        Assert.Equal(JsonValueKind.Object, fields.GetProperty("str_dict").ValueKind);
+        Assert.Equal("b", fields.GetProperty("str_dict").GetProperty("a").GetString());
+        Assert.Equal(JsonValueKind.Object, fields.GetProperty("json_obj").ValueKind);
+        Assert.Equal(42, fields.GetProperty("json_obj").GetProperty("x").GetInt32());
+
+        var batchEnvPayload = doc.RootElement.GetProperty("pending_batches")[0]
+            .GetProperty("effects")[0].GetProperty("envelope").GetProperty("payload");
+        Assert.Equal(JsonValueKind.Object, batchEnvPayload.GetProperty("dict").ValueKind);
+        Assert.Equal("v1", batchEnvPayload.GetProperty("dict").GetProperty("k").GetString());
+        Assert.Equal(JsonValueKind.Object, batchEnvPayload.GetProperty("node").ValueKind);
+        Assert.Equal("orig", batchEnvPayload.GetProperty("node").GetProperty("nested").GetString());
+    }
+
+    [Fact]
+    public async Task InMemoryActorStateStore_DetachesStateStashedEnvelopesAndBatchesAcrossBoundaries()
+    {
+        var spec = AorgParser.Parse(PingSpec);
+        var actor = spec.Actors.Single();
+        var store = new InMemoryActorStateStore();
+
+        var nestedList = new List<object?> { "init" };
+        var stashedPayload = new Dictionary<string, object?>(StringComparer.Ordinal) { ["id"] = "k1", ["tag"] = "orig" };
+        var state = new ActorInstanceState(
+            new Dictionary<string, object?>(StringComparer.Ordinal) { ["count"] = 1, ["items"] = nestedList },
+            new HashSet<string>(StringComparer.Ordinal) { "env-0" },
+            [new OrgEnvelope("stash-1", "corr-1", "External", "Pinger", "Ping", stashedPayload)]);
+
+        var emitPayload = new Dictionary<string, object?>(StringComparer.Ordinal) { ["id"] = "k1", ["count"] = 1 };
+        var input = new OrgEnvelope("env-1", "corr-1", "External", "Pinger", "Ping", new Dictionary<string, object?> { ["id"] = "k1" }, "env-1");
+        var batch = ActorStateCodec.Materialize(
+            spec.Name, actor, "k1", input, "law-hash", [], state,
+            [new EmitMessageOutbox("External", "Pong", emitPayload)], []);
+
+        await store.CommitAsync(actor.Name, "k1", state, batch);
+
+        // Mutate caller references after CommitAsync
+        nestedList[0] = "caller-mutated";
+        stashedPayload["tag"] = "caller-mutated";
+        ((Dictionary<string, object?>)batch.Effects[0].Envelope!.Payload)["count"] = 999;
+
+        // LoadOneAsync returns detached copies
+        var loaded1 = await store.LoadOneAsync(actor.Name, "k1", actor);
+        Assert.NotNull(loaded1);
+        Assert.Equal("init", Assert.IsType<List<object?>>(loaded1!.State.Fields["items"])[0]);
+        Assert.Equal("orig", loaded1.State.StashedEnvelopes[0].Payload["tag"]);
+        Assert.Equal(1, loaded1.PendingBatches[0].Effects[0].Envelope!.Payload["count"]);
+
+        // Mutating loaded objects must not affect subsequent reads
+        ((List<object?>)loaded1.State.Fields["items"]!)[0] = "loaded-mutated";
+        ((Dictionary<string, object?>)loaded1.State.StashedEnvelopes[0].Payload)["tag"] = "loaded-mutated";
+        ((Dictionary<string, object?>)loaded1.PendingBatches[0].Effects[0].Envelope!.Payload)["count"] = 888;
+
+        var pending = await store.LoadPendingBatchAsync(actor.Name, "k1", actor, batch.BatchId);
+        Assert.NotNull(pending);
+        Assert.Equal(1, pending!.Effects[0].Envelope!.Payload["count"]);
+        ((Dictionary<string, object?>)pending.Effects[0].Envelope!.Payload)["count"] = 777;
+
+        var failed = await store.RecordBatchFailureAsync(actor.Name, "k1", batch.BatchId, "boom", maxAttempts: 3);
+        Assert.NotNull(failed);
+        Assert.Equal(1, failed!.Effects[0].Envelope!.Payload["count"]);
+        ((Dictionary<string, object?>)failed.Effects[0].Envelope!.Payload)["count"] = 666;
+
+        var loaded2 = await store.LoadOneAsync(actor.Name, "k1", actor);
+        Assert.NotNull(loaded2);
+        Assert.Equal("init", Assert.IsType<List<object?>>(loaded2!.State.Fields["items"])[0]);
+        Assert.Equal("orig", loaded2.State.StashedEnvelopes[0].Payload["tag"]);
+        Assert.Equal(1, loaded2.PendingBatches[0].Effects[0].Envelope!.Payload["count"]);
     }
 
     private sealed class CountingInboxStore(IInboxStore inner) : IInboxStore
