@@ -463,14 +463,14 @@ public sealed class IngressLaneGrain(
                         var ok = false;
                         try
                         {
-                            await deferredFlush(CancellationToken.None).ConfigureAwait(false);
+                            await deferredFlush(CancellationToken.None);
                             ok = true;
                         }
                         catch
                         {
                             // Flush failed; outbox remains durable in grain state for retry/reaper.
                         }
-                        try { await receipt.CompleteAsync(ok, retention).ConfigureAwait(false); } catch { }
+                        try { await receipt.CompleteAsync(ok, retention); } catch { }
                     });
                     continue;
                 }

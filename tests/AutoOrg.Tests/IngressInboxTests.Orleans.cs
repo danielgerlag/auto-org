@@ -708,7 +708,15 @@ public sealed partial class IngressInboxTests
         Assert.Equal(InboxStatus.HandedOff, mid!.Status);
 
         releaseFlush.TrySetResult();
-        await Eventually(async () => (await silo.Store.GetAsync("OrlOrg", "commit-1")) is { Status: InboxStatus.Completed, OutputsComplete: true },
-            "commit-1 to complete after flush", timeoutMs: 10_000);
+        var deadline = DateTime.UtcNow.AddSeconds(10);
+        InboxEntry? done = null;
+        while (DateTime.UtcNow < deadline)
+        {
+            done = await silo.Store.GetAsync("OrlOrg", "commit-1");
+            if (done is { Status: InboxStatus.Completed, OutputsComplete: true }) break;
+            await Task.Delay(25);
+        }
+        Assert.True(done is { Status: InboxStatus.Completed, OutputsComplete: true },
+            $"Expected commit-1 to complete after flush, got status={done?.Status}, outputsComplete={done?.OutputsComplete}");
     }
 }

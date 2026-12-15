@@ -2140,15 +2140,14 @@ public sealed partial class IngressInboxTests
     public async Task Issue58_RootEnvelopeId_SurvivesActorMaterializationAndReaperRecovery()
     {
         const string src = """
-            org LineageOrg v1 {
-                external Client
-                msg Start { id: Id }
-                msg Done { id: Id }
-                actor Worker keyed_by id {
+            org LineageOrg version "1.0.0" {
+                msg Start(id: Id)
+                msg Done(id: Id)
+                actor Worker keyed_by(id: Id) {
                     state { count: Int = 0 }
-                    on Start from Client {
-                        state.count = state.count + 1
-                        emit Done { id: msg.id } -> External
+                    on s: Start from Client {
+                        count = count + 1
+                        emit Done(s.id) -> External
                     }
                 }
             }
@@ -2179,16 +2178,15 @@ public sealed partial class IngressInboxTests
     public void Issue58_LaneConcurrency_AllowedForReentrantActorAndStripesDeterministically()
     {
         const string src = """
-            org ReentrantOrg v1 {
-                external Client
-                msg Work { id: Id }
-                reentrant actor Fast keyed_by id {
+            org ReentrantOrg version "1.0.0" {
+                msg Work(id: Id)
+                reentrant actor Fast keyed_by(id: Id) {
                     state { n: Int = 0 }
-                    on Work from Client { state.n = state.n + 1 }
+                    on w: Work from Client { n = n + 1 }
                 }
-                actor Serial keyed_by id {
+                actor Serial keyed_by(id: Id) {
                     state { n: Int = 0 }
-                    on Work from Client { state.n = state.n + 1 }
+                    on w: Work from Client { n = n + 1 }
                 }
             }
             """;
@@ -2223,16 +2221,14 @@ public sealed partial class IngressInboxTests
     public async Task Issue58_ExactDepth_BypassesDocumentStoreCachedGauge()
     {
         var docs = new InMemoryInboxDocumentStore();
-        var clock = new TestClock();
-        var a = new DocumentInboxStore(docs, "mem-doc", clock);
-        var b = new DocumentInboxStore(docs, "mem-doc", clock);
+        var a = new DocumentInboxStore(docs);
+        var b = new DocumentInboxStore(docs);
         var limits = new InboxLimits(MaxLaneDepth: 10, MaxDepth: 1, ExactDepth: true);
 
-        // Prime b's 1s scope-depth cache at 0 before a admits an entry.
-        var first = await a.TryAdmitAsync(Entry("e-1", "K1", "b1", "ExactOrg"), limits);
+        // Admit via a, then with ExactDepth=true b must observe a's admission immediately instead of a stale 0 cache.
+        var first = await a.TryAdmitAsync(InboxStoreContract.Entry("ExactOrg", "e-1", "K1", "b1"), limits);
         Assert.Equal(InboxAdmitDecision.Admitted, first.Decision);
-        // With ExactDepth=true, b must observe a's admission immediately instead of a stale 0 cache.
-        var second = await b.TryAdmitAsync(Entry("e-2", "K2", "b2", "ExactOrg"), limits);
+        var second = await b.TryAdmitAsync(InboxStoreContract.Entry("ExactOrg", "e-2", "K2", "b2"), limits);
         Assert.Equal(InboxAdmitDecision.ScopeFull, second.Decision);
     }
 }
