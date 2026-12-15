@@ -231,7 +231,6 @@ public sealed class InMemoryActorStateStore : IActorStateStore
             if (!requeued) break;
             if (_store.TryUpdate((actorName, key), next, raw)) break;
         }
-        if (requeued) _leases.Release(actorName, key, batchId);
         return Task.FromResult(requeued);
     }
     public Task<bool> DiscardDeadBatchAsync(string actorName, string key, string batchId, CancellationToken ct = default)
@@ -332,7 +331,6 @@ public sealed class JsonDirActorStateStore : IActorStateStore
                 if (requeued) AtomicFileIO.WriteAllTextAtomic(path, next);
             }
         }
-        if (requeued) LeaseTable.Release(actorName, key, batchId);
         return Task.FromResult(requeued);
     }
     public Task<bool> DiscardDeadBatchAsync(string actorName, string key, string batchId, CancellationToken ct = default)

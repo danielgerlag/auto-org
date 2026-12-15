@@ -328,7 +328,7 @@ public static class ApplianceHostBuilder
         }
 
         // Recover pending outboxes AFTER wiring egress webhooks and cluster forwarding so recovered batches deliver cleanly!
-        await engine.RecoverPendingOutboxesAsync(ct).ConfigureAwait(false);
+        await engine.RecoverPendingOutboxesAsync(ct, isolateFailures: true).ConfigureAwait(false);
 
         if (inbox is not null)
         {

@@ -348,8 +348,6 @@ public sealed class CosmosActorStateStore : IActorStateStore
     {
         bool requeued = false;
         await MutateAsync(actorName, key, raw => raw is null ? null : ActorStateCodec.RequeueDeadBatch(raw, batchId, out requeued), ct).ConfigureAwait(false);
-        if (requeued)
-            await _leases.ForgetAsync(actorName, key, batchId, ct).ConfigureAwait(false);
         return requeued;
     }
 

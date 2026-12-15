@@ -328,7 +328,7 @@ public static class ControlPlaneHostBuilder
 
         async Task<MountedOrg> StartMountAsync(MountedOrg m, CancellationToken startCt)
         {
-            await m.Engine.RecoverPendingOutboxesAsync(startCt).ConfigureAwait(false);
+            await m.Engine.RecoverPendingOutboxesAsync(startCt, isolateFailures: true).ConfigureAwait(false);
             m.Inbox?.Start();
             return m;
         }

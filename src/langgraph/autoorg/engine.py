@@ -835,7 +835,7 @@ class AutoOrgLangGraphEngine:
             claimed = self.actor_store.try_claim_batch(actor_name, key, batch_id, self.outbox_lease_owner, self.outbox_lease_sec)
             if claimed:
                 current = self.actor_store.load_one(actor_name, key)
-                if current is not None and any(b["batch_id"] == batch_id for b in current.pending_batches):
+                if current is not None and any(b["batch_id"] == batch_id and not b.get("dead") for b in current.pending_batches):
                     self._ensure_lease_renewer()
                     return True
                 self.actor_store.release_batch_claim(actor_name, key, batch_id, self.outbox_lease_owner)

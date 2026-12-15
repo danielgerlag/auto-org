@@ -467,8 +467,6 @@ class ActorStateStore:
             return current
 
         self._mutate(actor_name, key, mutate)
-        if requeued:
-            self._drop_batch_claim(actor_name, key, batch_id, None)
         return requeued
 
     def discard_dead_batch(self, actor_name: str, key: str, batch_id: str) -> bool:

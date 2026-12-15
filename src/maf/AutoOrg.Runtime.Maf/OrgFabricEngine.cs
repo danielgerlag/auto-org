@@ -248,7 +248,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
     /// Replays any uncommitted post-commit outbox items persisted before a process crash,
     /// then drains any resulting messages and clears each actor's pending outbox.
     /// </summary>
-    public async Task<int> RecoverPendingOutboxesAsync(CancellationToken ct = default)
+    public async Task<int> RecoverPendingOutboxesAsync(CancellationToken ct = default, bool isolateFailures = false)
     {
         var entries = await ActorStore.LoadAllAsync(_actors, ct).ConfigureAwait(false);
         int recovered = 0;
@@ -258,8 +258,20 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IAsyncDisposable
             foreach (var batch in entry.PendingBatches)
             {
                 if (batch.Dead) continue;
-                await DeliverBatchAsync(actor, entry.Key, batch, ct).ConfigureAwait(false);
-                recovered += batch.Effects.Count + batch.ReplayEnvelopes.Count;
+                try
+                {
+                    await DeliverBatchAsync(actor, entry.Key, batch, ct).ConfigureAwait(false);
+                    recovered += batch.Effects.Count + batch.ReplayEnvelopes.Count;
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+                catch (UnknownEmitTargetException)
+                {
+                    // Permanently dead-lettered by DeliverBatchAsync; continue recovering healthy batches.
+                }
+                catch (Exception) when (isolateFailures)
+                {
+                    // Failure and dead-letter transition were already recorded by DeliverBatchAsync.
+                }
             }
         }
         return recovered;
