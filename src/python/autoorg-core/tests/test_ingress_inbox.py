@@ -629,6 +629,18 @@ def test_dispatcher_fails_non_retryable_violations_without_retrying():
         assert "spoof" not in [s for s, _ in engine.submits]
 
 
+@pytest.mark.parametrize("lane_release", ["handoff", "completed"])
+def test_dispatcher_fails_a_root_the_receivers_budget_refused(lane_release):
+    engine = FakeEngine(lambda env: IngressHandoff(InboxOutcome.BUDGET_EXCEEDED))
+    with IngressInbox(engine, InMemoryInboxStore(), {"inbox": "on", "lane_release": lane_release}) as inbox:
+        admit(inbox, "over", "K")
+        inbox.start()
+        failed = inbox.wait_for_terminal("over", 10)
+        assert (failed.status, failed.outcome, failed.attempts) == (InboxStatus.FAILED, InboxOutcome.BUDGET_EXCEEDED, 1)
+        assert IngressInbox.terminal_status_code(failed) == 422
+        assert IngressInbox.public_error(failed) == "Budget exceeded for correlation 'c-over' at 'Keyed'."
+
+
 def test_dispatcher_releases_unfinished_leases_on_shutdown_so_a_peer_takes_over_at_once():
     entered, release = threading.Event(), threading.Event()
 

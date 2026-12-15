@@ -639,6 +639,12 @@ public sealed class IngressDispatcher
             activity?.SetTag("org.ingress.executed_pod", handoff.ExecutedPod);
             var pod = string.IsNullOrEmpty(handoff.ExecutedPod) ? _inbox.PodId : handoff.ExecutedPod;
 
+            if (handoff.Outcome == InboxOutcome.BudgetExceeded)
+            {
+                await FinishAsync(claim, new InboxTransition.Fail(InboxOutcome.BudgetExceeded, BudgetExceededError(env), Options.DedupRetention), stopRenewal, renewal).ConfigureAwait(false);
+                return;
+            }
+
             if (Options.ReleaseAtHandoff)
             {
                 await StopRenewalAsync(stopRenewal, renewal).ConfigureAwait(false);
@@ -834,6 +840,9 @@ public sealed class IngressDispatcher
         if (message.Contains("ensures", StringComparison.OrdinalIgnoreCase)) return InboxOutcome.EnsuresViolation;
         return InboxOutcome.ContractViolation;
     }
+
+    /// <summary>The receiver's budget refused the root: a non-retryable failure (422), never a completion.</summary>
+    public static string BudgetExceededError(OrgEnvelope env) => $"Budget exceeded for correlation '{env.CorrelationId}' at '{env.Target}'.";
 
     /// <summary>A rendezvous owner answered 4xx (other than 429): the entry is not retryable.</summary>
     private static bool IsPeerRejection(Exception ex, out string outcome)

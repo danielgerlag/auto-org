@@ -1270,6 +1270,24 @@ public sealed partial class IngressInboxTests
         Assert.Equal(InboxOutcome.BudgetExceeded, IngressDispatcher.ClassifyViolation("Budget 'b' exceeded before tool call"));
     }
 
+    [Theory]
+    [InlineData("handoff")]
+    [InlineData("completed")]
+    public async Task Dispatcher_FailsARootTheReceiversBudgetRefused(string laneRelease)
+    {
+        var engine = new FakeEngine(Bundle(LaneSource))
+        {
+            Handler = (_, _) => Task.FromResult(new IngressHandoff(InboxOutcome.BudgetExceeded, [], ""))
+        };
+        await using var inbox = new IngressInbox(engine, new InMemoryInboxStore(), new IngressBindingEntry(Inbox: "on", LaneRelease: laneRelease));
+        await Admit(inbox, "over", "K");
+        inbox.Start();
+        var failed = (await inbox.WaitForTerminalAsync("over", TimeSpan.FromSeconds(10)))!;
+        Assert.Equal((InboxStatus.Failed, InboxOutcome.BudgetExceeded, 1), (failed.Status, failed.Outcome, failed.Attempts));
+        Assert.Equal(422, IngressInbox.TerminalStatusCode(failed));
+        Assert.Equal("Budget exceeded for correlation 'c-over' at 'Keyed'.", IngressInbox.PublicError(failed));
+    }
+
     [Fact]
     public async Task Dispatcher_ReleasesUnfinishedLeasesOnShutdown_SoAPeerTakesOverAtOnce()
     {

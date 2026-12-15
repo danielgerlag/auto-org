@@ -960,6 +960,11 @@ def classify_violation(message: str) -> str:
     return InboxOutcome.CONTRACT_VIOLATION
 
 
+def budget_exceeded_error(env: OrgEnvelope) -> str:
+    """The receiver's budget refused the root (.NET `IngressDispatcher.BudgetExceededError`): a non-retryable failure (422)."""
+    return f"Budget exceeded for correlation '{env.correlation_id}' at '{env.target}'."
+
+
 def _non_retryable_outcome(exc: BaseException) -> str | None:
     """Route, contract, `ensures`, and budget failures, and a rendezvous owner's 404/422: retrying would re-run
     pre-commit judges, tools, and externs for nothing."""
@@ -1175,6 +1180,11 @@ class IngressDispatcher:
             with self._lock:
                 self._ewma_sec = service if self._ewma_sec is None else self._ewma_sec + _EWMA_ALPHA * (service - self._ewma_sec)
             pod = handoff.executed_pod or self._inbox.pod_id
+
+            if handoff.outcome == InboxOutcome.BUDGET_EXCEEDED:
+                self._finish(run, InboxTransition.Fail(InboxOutcome.BUDGET_EXCEEDED, budget_exceeded_error(env),
+                                                       self._opts.dedup_retention_sec))
+                return
 
             if self._opts.release_at_handoff:
                 run.renewing = False
