@@ -14,7 +14,9 @@ public static partial class OrgModelChecker
     {
         var ctx = BuildContext(spec, verify);
         var inputs = new List<Successor>();
-        ExpandWorldInputs(ctx, BuildInitialState(spec, verify, ctx.Msgs), inputs);
+        var initial = BuildInitialState(spec, verify, ctx.Msgs);
+        if (AdvanceMonitors(ctx, initial, null) is not null) return false;
+        ExpandWorldInputs(ctx, initial, inputs);
         foreach (var input in inputs)
         {
             var msg = input.Next.Mailbox.Single();
@@ -26,6 +28,7 @@ public static partial class OrgModelChecker
                     "Bool" => msg.Payload[f.Name] is bool,
                     _ => false
                 })) continue;
+            if (AdvanceMonitors(ctx, input.Next, input) is not null) continue;
             var turns = new List<Successor>();
             ExpandActorMessage(ctx, input.Next, 0, actor, turns);
             foreach (var step in turns)

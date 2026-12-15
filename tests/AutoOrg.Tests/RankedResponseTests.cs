@@ -59,7 +59,19 @@ public sealed class RankedResponseTests
     {
         var spec = AorgParser.Parse(Source.Replace(Annotation, annotation));
         Assert.Contains(StaticAnalyzer.Analyze(spec), d => d.Code == "AORG031");
-        Assert.Equal("InvalidProperty", OrgModelChecker.Verify(spec, spec.Verifications.Single()).FailureKind);
+        Assert.Equal("InvalidProofReference", OrgModelChecker.Verify(spec, spec.Verifications.Single()).FailureKind);
+        Assert.Contains(InductiveInvariantProver.Prove(spec).Obligations, o => o.Kind == "binding" && !o.Holds);
+    }
+
+    [SmtSolverFact]
+    public void RankedWitnessIncludesPrecedingWorldEmission()
+    {
+        var source = Source.Replace("temporal Drains",
+            "temporal Ordered: Tick must_be_preceded_by Start matching id temporal Drains");
+        var spec = AorgParser.Parse(source);
+        Assert.True(OrgModelChecker.Verify(spec, spec.Verifications.Single()).Passed);
+        var rank = Rank(source);
+        Assert.True(rank.Holds, rank.Detail);
     }
 
     [SmtSolverFact]

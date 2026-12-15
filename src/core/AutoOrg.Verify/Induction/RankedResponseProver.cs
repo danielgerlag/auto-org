@@ -13,8 +13,6 @@ internal static class RankedResponseProver
     public static (InductionStatus, string) Check(OrgSpec spec, VerifyDecl verify, ResponseAssertion rule,
         ResponseRanking ranking, SmtSession solver)
     {
-        if (TemporalBindings.Validate(spec, verify).FirstOrDefault() is { } error)
-            return (InductionStatus.Unsupported, error.Message);
         if (spec.Actors is not [var actor] || spec.Agents.Count != 0 || spec.Roles.Count != 0 || spec.Domains.Count != 0 ||
             actor.IsReentrant || actor.IsStateless || actor.KeyBy is not { TypeName: "Id" } keyField ||
             actor.Handlers.Any(h => h.HandlerKind != "message" || h.IsReentrant) ||

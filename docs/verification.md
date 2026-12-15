@@ -290,8 +290,11 @@ Legacy tag-only `assumes: [X]` / `guarantees: [X]` keep working for `aorg verify
 ### Ranked responses
 
 ```aorg
-temporal Drains: forall j in Job: whenever j.remaining > 0 eventually j.remaining == 0
-  decreases j.remaining under fair_delivery Tick
+verify Jobs {
+  world_emit Client : Start -> Job
+  temporal Drains: forall j in Job: whenever j.remaining > 0 eventually j.remaining == 0
+    decreases j.remaining under fair_delivery Tick
+}
 ```
 
 Run `aorg verify examples/RankedCountdown/countdown.aorg --backend induction`. The example accepts a positive `Start.count` while idle and queues a `Tick` for its own key. Each tick removes one unit of work and queues another tick if needed. BFS explores two keys and counts 0 and 3. The separate `[RANK]` proof covers **every** well-typed input (including `2147483647`), any number of keys and repeated starts, with no search depth or step deadline. It proves the response, not termination of the entire organization.
