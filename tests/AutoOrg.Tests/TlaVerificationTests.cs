@@ -594,6 +594,36 @@ public sealed class TlaVerificationTests
             """, expectedPass, "NeverBad", sameStateSpace: expectedPass);
     }
 
+    [Theory]
+    [InlineData("extern fn classify(x: Int) -> Verdict", "let v = extern classify(m.x)", "v == Deny", false)]
+    [InlineData("tool Risk { effect: read_only op classify(x: Int) -> Verdict }", "let v = call Risk.classify(m.x)", "v == Deny", false)]
+    [InlineData("extern fn classify(x: Int) -> Hash", "let v = extern classify(m.x)", "v == \"H2\"", false)]
+    [InlineData("extern fn classify(x: Int) -> Verdict", "let v = extern classify(m.x)", "v == Deny && v == Approve", true)]
+    public void EnumAndHashResults_RangeOverTheTypesValues(string decl, string call, string cond, bool expectedPass)
+    {
+        // The checker used to try only a placeholder ("extern_ok", "Passed"/"Failed") for such results, so no branch
+        // testing a real value of the type was ever explored.
+        AssertTlcAgreesWithBfs($$"""
+            org EnumResult version "0.1.0" {
+              enum Verdict { Approve, Deny }
+              msg Req(id: Id, x: Int)
+              {{decl}}
+              actor A keyed_by(id: Id) {
+                state { bad: Bool = false }
+                on m: Req from W {
+                  {{call}}
+                  if {{cond}} { bad = true }
+                }
+              }
+              verify V {
+                bounds { Id: {"K1"} SymmetryReduction: {false} PartialOrderReduction: {false} MaxMailboxes: {2} MaxAgentSteps: {0} }
+                world_emit W : Req -> A
+                invariant NeverBad: always forall a in A: !a.bad
+              }
+            }
+            """, expectedPass, "NeverBad", sameStateSpace: expectedPass);
+    }
+
     [Fact]
     public void ExternWithNoResultSatisfyingEnsures_FailsClosedAsAContractViolation()
     {

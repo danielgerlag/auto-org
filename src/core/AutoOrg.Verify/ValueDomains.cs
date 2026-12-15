@@ -166,7 +166,7 @@ public sealed class ValueDomains
             "Int" or "Float" => Numeric(key, type, []),
             "Bool" => [false, true],
             "Str" => Strings(key, [], "extern_ok"),
-            _ => ["extern_ok"]
+            _ => TypeValues(type) ?? ["extern_ok"]
         };
         Record(key, result);
         return result;
@@ -181,10 +181,27 @@ public sealed class ValueDomains
             "Int" or "Float" => Numeric(key, returnType, []),
             "Bool" => [false, true],
             "Str" => Strings(key, ["Passed", "Failed"], $"{opName}_other"),
-            _ => ["Passed", "Failed"]
+            _ => TypeValues(returnType) ?? ["Passed", "Failed"]
         };
         Record(key, result);
         return result;
+    }
+
+    /// <summary>
+    /// Every value of an enum, `Hash` (`H1`, `H2` plus `Hash` bounds) or `Id` (the verified key universe) type, for
+    /// external results the runtime may receive; null for other types.
+    /// </summary>
+    private IReadOnlyList<object>? TypeValues(string type)
+    {
+        if (_spec.Enums.FirstOrDefault(e => e.Name == type) is { Values.Count: > 0 } en) return en.Values.Cast<object>().ToList();
+        if (type == "Hash")
+        {
+            var merged = new List<object> { "H1", "H2" };
+            foreach (var u in UserBound("Hash") ?? [])
+                if (!merged.Any(m => string.Equals(m.ToString(), u.ToString(), StringComparison.Ordinal))) merged.Add(u);
+            return merged;
+        }
+        return type == "Id" ? UserBound("Id") ?? ["K1"] : null;
     }
 
     private IReadOnlyList<double> ComputeJudgeProbabilitySamples(string judgeName, string path, string legacyMemberName)

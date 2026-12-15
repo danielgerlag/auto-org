@@ -224,8 +224,6 @@ public static class TlaEmitter
         public required Dictionary<string, ExternFnDecl> ExternByName { get; init; }
         public required Dictionary<string, DecisionDecl> DecisionByName { get; init; }
         public required Dictionary<string, DecisionTunableInfo> DecisionTunables { get; init; }
-        public required List<string> IdValues { get; init; }
-        public required List<string> HashValues { get; init; }
         public required List<string> AllVars { get; init; }
         public required ISet<double> SpecConstants { get; init; }
         public List<YieldResumeSpec> ResumeSpecs { get; } = [];
@@ -384,7 +382,7 @@ public static class TlaEmitter
             var mdecl = msgByName[we.MsgType];
             var targetActor = actorByName.GetValueOrDefault(we.TargetActor);
 
-            var payloads = EnumerateTlaPayloads(mdecl, verify, spec, idValues, hashValues);
+            var payloads = EnumerateTlaPayloads(mdecl, verify, spec);
             var steps = new List<(int Wid, string KeyExpr, string Group, Dictionary<string, string> Payload)>();
             // Fairness class world(i): every input step generated for this `world_emit` declaration.
             var worldClass = new List<string>();
@@ -435,8 +433,6 @@ public static class TlaEmitter
             ExternByName = externByName,
             DecisionByName = decisionByName,
             DecisionTunables = decisionTunables,
-            IdValues = idValues,
-            HashValues = hashValues,
             AllVars = vars,
             SpecConstants = SpecNumericConstants(spec, verify)
         };
@@ -673,7 +669,7 @@ public static class TlaEmitter
                         var fieldExprs = new List<(string Name, string Expr)>();
                         foreach (var f in mdecl.Fields)
                         {
-                            var dom = DomainForField(mdecl, f, verify, spec, idValues, hashValues);
+                            var dom = DomainForField(mdecl, f, verify, spec);
                             var sid = SafeId(f.Name);
                             var qv = $"_ao_v_{sid}";
                             if (f.TypeName == "Id" && pinKeys)
@@ -1174,7 +1170,7 @@ public static class TlaEmitter
                     var irrPath = p with { IrrCents = p.IrrCents + callCents };
                     if (lc.VarName is null) return Next(irrPath, indent);
                     var retTypeIrr = toolDecl.OpDecls.FirstOrDefault(o => o.Name == lc.OpName)?.ReturnType ?? "Str";
-                    var domIrr = DomainForToolReturn(lc.ToolName, lc.OpName, retTypeIrr, env.Verify, env.Spec, env.IdValues, env.HashValues);
+                    var domIrr = DomainForToolReturn(lc.ToolName, lc.OpName, retTypeIrr, env.Verify, env.Spec);
                     var ssaIrr = Fresh($"_ao_l_{SafeId(lc.VarName)}_");
                     var npIrr = irrPath with { Aliases = irrPath.Aliases.SetItem(lc.VarName, ssaIrr), LocalTypes = irrPath.LocalTypes.SetItem(lc.VarName, TypeOfDecl(retTypeIrr)) };
                     return $"{indent}\\E {ssaIrr} \\in {{{string.Join(", ", domIrr)}}} :\n{Next(npIrr, indent + "  ")}";
@@ -1186,7 +1182,7 @@ public static class TlaEmitter
                     return Yieldable(env, t, stmts, index, p, callCents, [], [], restNoVar, indent);
                 }
                 var retType = toolDecl?.OpDecls.FirstOrDefault(o => o.Name == lc.OpName)?.ReturnType ?? "Str";
-                var dom = DomainForToolReturn(lc.ToolName, lc.OpName, retType, env.Verify, env.Spec, env.IdValues, env.HashValues);
+                var dom = DomainForToolReturn(lc.ToolName, lc.OpName, retType, env.Verify, env.Spec);
                 var ssa = Fresh($"_ao_l_{SafeId(lc.VarName)}_");
                 var np = spent with { Aliases = spent.Aliases.SetItem(lc.VarName, ssa), LocalTypes = spent.LocalTypes.SetItem(lc.VarName, TypeOfDecl(retType)) };
                 var atomic = $"{yieldInd}\\E {ssa} \\in {{{string.Join(", ", dom)}}} :\n{Next(np, yieldInd + "  ")}";
@@ -1342,7 +1338,7 @@ public static class TlaEmitter
     private static string ExternCandidates(EmitEnv env, ExternFnDecl? extDecl, string fnName, IReadOnlyDictionary<string, string> args)
     {
         var retType = extDecl?.ReturnType ?? "Str";
-        var sets = new List<string> { "{" + string.Join(", ", DomainForExternReturn(extDecl, fnName, retType, env.Verify, env.Spec, env.IdValues, env.HashValues)) + "}" };
+        var sets = new List<string> { "{" + string.Join(", ", DomainForExternReturn(extDecl, fnName, retType, env.Verify, env.Spec)) + "}" };
         if (extDecl?.Ensures is null || (env.Verify.Bounds.TryGetValue(extDecl.Name, out var pinned) && pinned.Count > 0))
             return sets[0];
         var ctx = EnsuresCtx(env, extDecl, "_ao_unused_result", args);
@@ -1458,7 +1454,7 @@ public static class TlaEmitter
             case LetCallStmt lc:
             {
                 var retType = env.ToolByName.GetValueOrDefault(lc.ToolName)?.OpDecls.FirstOrDefault(o => o.Name == lc.OpName)?.ReturnType ?? "Str";
-                var dom = DomainForToolReturn(lc.ToolName, lc.OpName, retType, env.Verify, env.Spec, env.IdValues, env.HashValues);
+                var dom = DomainForToolReturn(lc.ToolName, lc.OpName, retType, env.Verify, env.Spec);
                 var np = Bind(lc.VarName!, TypeOfDecl(retType), out var alias);
                 return $"{indent}\\E {alias} \\in {{{string.Join(", ", dom)}}} :\n{RenderStmts(env, t, stmts, 0, np, indent + "  ")}";
             }
@@ -1916,14 +1912,12 @@ public static class TlaEmitter
     private static List<Dictionary<string, string>> EnumerateTlaPayloads(
         MsgDecl mdecl,
         VerifyDecl verify,
-        OrgSpec spec,
-        List<string> idValues,
-        List<string> hashValues)
+        OrgSpec spec)
     {
         var list = new List<Dictionary<string, string>> { new(StringComparer.Ordinal) };
         foreach (var f in mdecl.Fields)
         {
-            var dom = DomainForField(mdecl, f, verify, spec, idValues, hashValues);
+            var dom = DomainForField(mdecl, f, verify, spec);
             var next = new List<Dictionary<string, string>>();
             foreach (var partial in list)
             {
@@ -1938,49 +1932,21 @@ public static class TlaEmitter
         return list;
     }
 
-    private static bool IsDerivedType(string typeName) => typeName is "Int" or "Float" or "Str" or "Bool";
-
     /// <summary>
     /// Payload field domain: the BFS checker's (derived values, with bounds on Bool/enum/Hash fields merged into the
-    /// type's values); `Id` fields range over the verified key universe.
+    /// type's values; Id fields range over the verified key universe).
     /// </summary>
-    private static List<string> DomainForField(
-        MsgDecl? msg,
-        FieldDecl f,
-        VerifyDecl verify,
-        OrgSpec spec,
-        List<string> idValues,
-        List<string> hashValues)
-    {
-        if (msg is not null && f.TypeName != "Id")
-            return FormatDomain(ValueDomains.For(spec, verify).MessageFieldDomain(msg, f), f.TypeName, $"domain of {msg.Name}.{f.Name}", spec, verify);
-        if (verify.Bounds.TryGetValue(f.Name, out var exact) && exact.Count > 0)
-            return FormatDomain(exact, f.TypeName, $"bounds of {f.Name}", spec, verify);
-        if (f.TypeName == "Id") return idValues;
-        if (f.TypeName == "Hash") return hashValues;
-        if (f.TypeName == "Bool") return ["TRUE", "FALSE"];
-        if (f.TypeName == "Int") return ["1"];
-        if (f.TypeName == "Float") return [FloatScale.ToString(CultureInfo.InvariantCulture)];
-        var en = spec.Enums.FirstOrDefault(e => e.Name == f.TypeName);
-        if (en is not null && en.Values.Count > 0)
-            return en.Values.Select(Quote).ToList();
-        return ["\"v\""];
-    }
+    private static List<string> DomainForField(MsgDecl msg, FieldDecl f, VerifyDecl verify, OrgSpec spec) =>
+        FormatDomain(ValueDomains.For(spec, verify).MessageFieldDomain(msg, f), f.TypeName, $"domain of {msg.Name}.{f.Name}", spec, verify);
 
     private static List<string> DomainForToolReturn(
         string toolName,
         string opName,
         string returnType,
         VerifyDecl verify,
-        OrgSpec spec,
-        List<string> idValues,
-        List<string> hashValues)
+        OrgSpec spec)
     {
-        if (IsDerivedType(returnType))
-            return FormatDomain(ValueDomains.For(spec, verify).ToolReturnDomain(toolName, opName, returnType), returnType, $"domain of {toolName}.{opName}", spec, verify);
-        if (verify.Bounds.TryGetValue(opName, out var exact) && exact.Count > 0)
-            return FormatDomain(exact, returnType, $"bounds of {opName}", spec, verify);
-        return DomainForField(null, new FieldDecl(opName, returnType), verify, spec, idValues, hashValues);
+        return FormatDomain(ValueDomains.For(spec, verify).ToolReturnDomain(toolName, opName, returnType), returnType, $"domain of {toolName}.{opName}", spec, verify);
     }
 
     private static List<string> DomainForExternReturn(
@@ -1988,15 +1954,9 @@ public static class TlaEmitter
         string fnName,
         string returnType,
         VerifyDecl verify,
-        OrgSpec spec,
-        List<string> idValues,
-        List<string> hashValues)
+        OrgSpec spec)
     {
-        if (IsDerivedType(returnType))
-            return FormatDomain(ValueDomains.For(spec, verify).ExternReturnDomain(extDecl, fnName), returnType, $"domain of {fnName}", spec, verify);
-        if (verify.Bounds.TryGetValue(fnName, out var exact) && exact.Count > 0)
-            return FormatDomain(exact, returnType, $"bounds of {fnName}", spec, verify);
-        return DomainForField(null, new FieldDecl(fnName, returnType), verify, spec, idValues, hashValues);
+        return FormatDomain(ValueDomains.For(spec, verify).ExternReturnDomain(extDecl, fnName), returnType, $"domain of {fnName}", spec, verify);
     }
 
     private static List<string> ExtractSetValues(VerifyDecl verify, string key, List<string> fallback)
