@@ -442,17 +442,18 @@ public static class ActorStateCodec
         IReadOnlyList<OutboxEffect> effects, IReadOnlyList<OrgEnvelope> replays, int hopCount = 0)
     {
         var id = "batch_" + Digest("autoorg.batch.v1", orgName, actor.Name, key, input.EnvelopeId);
+        var rootId = input.RootEnvelopeId;
         var materialized = effects.Select((effect, index) =>
         {
             var digest = Digest("autoorg.effect.v1", id, index.ToString(CultureInfo.InvariantCulture));
             var envelope = effect switch
             {
-                EmitMessageOutbox emit => new OrgEnvelope("emit_" + digest, input.CorrelationId, actor.Name, emit.Target, emit.MsgType, emit.Payload),
+                EmitMessageOutbox emit => new OrgEnvelope("emit_" + digest, input.CorrelationId, actor.Name, emit.Target, emit.MsgType, emit.Payload, rootId),
                 RequestApprovalOutbox approval => new OrgEnvelope("approval_" + digest, input.CorrelationId, approval.RoleName, actor.Name,
                     "ApprovalGranted", new Dictionary<string, object?>(StringComparer.Ordinal)
                     {
                         [actor.KeyBy?.Name ?? "task_id"] = key, ["role"] = approval.RoleName, ["payload_hash"] = approval.BoundHash
-                    }),
+                    }, rootId),
                 _ => null
             };
             return new ActorDeliveryEffect("effect_" + digest, effect, envelope);
@@ -564,10 +565,20 @@ public static class ActorStateCodec
         if (b.HopCount > 0) wire["hop_count"] = b.HopCount;
         return wire;
     }
-    private static object EnvelopeWire(OrgEnvelope e) => new
+    private static object EnvelopeWire(OrgEnvelope e)
     {
-        envelope_id = e.EnvelopeId, correlation_id = e.CorrelationId, sender = e.Sender, target = e.Target, msg_type = e.MsgType, payload = e.Payload
-    };
+        var wire = new Dictionary<string, object?>(StringComparer.Ordinal)
+        {
+            ["envelope_id"] = e.EnvelopeId,
+            ["correlation_id"] = e.CorrelationId,
+            ["sender"] = e.Sender,
+            ["target"] = e.Target,
+            ["msg_type"] = e.MsgType,
+            ["payload"] = e.Payload
+        };
+        if (e.RootEnvelopeId is not null) wire["root_envelope_id"] = e.RootEnvelopeId;
+        return wire;
+    }
     private static object EffectWire(ActorDeliveryEffect delivery)
     {
         var e = new Dictionary<string, object?> { ["effect_id"] = delivery.EffectId };
@@ -684,7 +695,8 @@ public static class ActorStateCodec
         return prop.GetBoolean();
     }
     private static OrgEnvelope Envelope(JsonElement e)
-        => new(S(e, "envelope_id"), S(e, "correlation_id"), S(e, "sender"), S(e, "target"), S(e, "msg_type"), Map(e.GetProperty("payload")));
+        => new(S(e, "envelope_id"), S(e, "correlation_id"), S(e, "sender"), S(e, "target"), S(e, "msg_type"), Map(e.GetProperty("payload")),
+            e.TryGetProperty("root_envelope_id", out var r) && r.ValueKind != JsonValueKind.Null ? S(e, "root_envelope_id") : null);
     private static Dictionary<string, object?> Map(JsonElement e)
         => e.EnumerateObject().ToDictionary(p => p.Name, p => Value(p.Value), StringComparer.Ordinal);
     private static object? Value(JsonElement e) => OrgValueTypes.FromJson(e);

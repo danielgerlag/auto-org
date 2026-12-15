@@ -26,8 +26,14 @@ internal static class ClusterDeliverHop
         var stashReplay = obj["stashReplay"]?.GetValue<bool>() ?? false;
         var hopCount = Math.Max(0, obj["hopCount"]?.GetValue<int>() ?? obj["hop_count"]?.GetValue<int>() ?? 0);
         // Outputs of this hop's cascade belong to the inbox entry that started it on another pod.
-        if (obj["inboxRootEnvelopeId"]?.GetValue<string>() is { Length: > 0 } rootEnvelopeId)
+        var rootEnvelopeId = obj["rootEnvelopeId"]?.GetValue<string>() is { Length: > 0 } explicitRoot
+            ? explicitRoot
+            : obj["inboxRootEnvelopeId"]?.GetValue<string>();
+        if (!string.IsNullOrEmpty(rootEnvelopeId))
+        {
             engine.InboxRootEnvelopeId = rootEnvelopeId;
+            if (env.RootEnvelopeId is null) env = env with { RootEnvelopeId = rootEnvelopeId };
+        }
 
         if (awaitCascade && !forwardedIngressRoot)
         {

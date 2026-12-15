@@ -118,7 +118,8 @@ public sealed record IngressBindingEntry(
     double DeadRetentionHours = 168,
     bool RequireIdempotencyKey = false,
     bool AcceptWhilePaused = false,
-    IReadOnlyDictionary<string, IngressTargetEntry>? Targets = null)
+    IReadOnlyDictionary<string, IngressTargetEntry>? Targets = null,
+    bool ExactDepth = false)
 {
     /// <summary>The settings when no `[ingress]` section is present.</summary>
     public static readonly IngressBindingEntry Default = new();
@@ -545,7 +546,7 @@ public static class OrgBindingsLoader
         "max_inflight", "max_waiters_per_key", "inbox", "mode", "sync_wait_sec", "max_prefer_wait_sec", "lane_release",
         "max_lane_depth", "max_depth", "dispatch_concurrency", "cascade_concurrency", "lease_sec", "max_attempts",
         "retry_backoff_sec", "on_poison", "dedup_retention_hours", "dead_retention_hours", "require_idempotency_key",
-        "accept_while_paused"
+        "accept_while_paused", "exact_depth"
     ];
 
     private static IngressBindingEntry ParseIngressSection(Dictionary<string, string> raw, Dictionary<string, string> expanded)
@@ -618,7 +619,8 @@ public static class OrgBindingsLoader
             DedupRetentionHours: Seconds("dedup_retention_hours", 24, positive: true),
             DeadRetentionHours: Seconds("dead_retention_hours", 168, positive: true),
             RequireIdempotencyKey: Bool("require_idempotency_key"),
-            AcceptWhilePaused: Bool("accept_while_paused"));
+            AcceptWhilePaused: Bool("accept_while_paused"),
+            ExactDepth: Bool("exact_depth"));
     }
 
     private static IngressTargetEntry ParseIngressTargetSection(string target, Dictionary<string, string> raw)
@@ -634,8 +636,6 @@ public static class OrgBindingsLoader
             return n;
         }
         var laneConcurrency = Int("lane_concurrency", 1, 1);
-        if (laneConcurrency != 1)
-            throw new OrgBindingsValidationException($"[ingress.targets.{target}].lane_concurrency > 1 is not supported yet; lanes run one entry at a time.");
         return new IngressTargetEntry(MaxConcurrency: Int("max_concurrency", 0, 0), LaneConcurrency: laneConcurrency);
     }
 
@@ -831,6 +831,21 @@ public static class OrgBindingsLoader
             if (val < bounds.MinVal || val > bounds.MaxVal)
                 throw new OrgBindingsValidationException(
                     $"Tunable override '{key}={val}' violates proven bounds [{bounds.MinVal}..{bounds.MaxVal}]! Refusing to violate formal proof envelope.");
+        }
+        ValidateIngressTargets(config.Ingress, spec);
+    }
+
+    public static void ValidateIngressTargets(IngressBindingEntry? ingress, OrgSpec spec)
+    {
+        if (ingress?.Targets is null) return;
+        foreach (var (target, cfg) in ingress.Targets)
+        {
+            if (cfg.LaneConcurrency <= 1) continue;
+            var actor = spec.Actors.FirstOrDefault(a => string.Equals(a.Name, target, StringComparison.Ordinal));
+            var reentrant = actor is not null && (actor.IsReentrant || actor.Handlers.Any(h => h.IsReentrant));
+            if (!reentrant)
+                throw new OrgBindingsValidationException(
+                    $"[ingress.targets.{target}].lane_concurrency > 1 is only supported for reentrant actors.");
         }
     }
 

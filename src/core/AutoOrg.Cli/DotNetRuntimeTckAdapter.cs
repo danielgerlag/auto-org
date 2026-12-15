@@ -247,7 +247,8 @@ public sealed class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
             envObj["sender"]!.GetValue<string>(),
             envObj["target"]!.GetValue<string>(),
             envObj["msgType"]!.GetValue<string>(),
-            payload);
+            payload,
+            envObj["rootEnvelopeId"]?.GetValue<string>());
 
         OrgStepKernel.TurnSession session;
         try
@@ -634,21 +635,27 @@ public sealed class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
                     eo["sender"]!.GetValue<string>(),
                     eo["target"]!.GetValue<string>(),
                     eo["msgType"]!.GetValue<string>(),
-                    DeserializeMap(eo["payload"]?.AsObject())));
+                    DeserializeMap(eo["payload"]?.AsObject()),
+                    eo["rootEnvelopeId"]?.GetValue<string>()));
             }
         }
         return new ActorInstanceState(fields, proc, stashed);
     }
 
-    private static JsonNode SerializeEnvelope(OrgEnvelope e) => new JsonObject
+    private static JsonNode SerializeEnvelope(OrgEnvelope e)
     {
-        ["envelopeId"] = e.EnvelopeId,
-        ["correlationId"] = e.CorrelationId,
-        ["sender"] = e.Sender,
-        ["target"] = e.Target,
-        ["msgType"] = e.MsgType,
-        ["payload"] = JsonSerializer.SerializeToNode(e.Payload)
-    };
+        var obj = new JsonObject
+        {
+            ["envelopeId"] = e.EnvelopeId,
+            ["correlationId"] = e.CorrelationId,
+            ["sender"] = e.Sender,
+            ["target"] = e.Target,
+            ["msgType"] = e.MsgType,
+            ["payload"] = JsonSerializer.SerializeToNode(e.Payload)
+        };
+        if (e.RootEnvelopeId is not null) obj["rootEnvelopeId"] = e.RootEnvelopeId;
+        return obj;
+    }
 
     private static async Task<TckResponse> HandleActorFeaturesTestAsync(JsonObject p, CancellationToken ct)
     {

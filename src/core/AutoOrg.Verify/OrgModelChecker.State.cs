@@ -69,9 +69,15 @@ public static partial class OrgModelChecker
     /// </summary>
     private sealed partial class WorldState
     {
+        public static readonly IReadOnlyDictionary<string, double> EmptyTunables =
+            new Dictionary<string, double>(StringComparer.Ordinal);
+
         // ActorName -> Key -> Field -> Value
         public Dictionary<string, Dictionary<string, Instance>> ActorStates { get; init; } = new(StringComparer.Ordinal);
         public List<MsgEnvelope> Mailbox { get; init; } = [];
+        private IReadOnlyDictionary<string, double> _tunables = EmptyTunables;
+        /// <summary>Fixed tunable assignment chosen so far on this exploration path (lazily populated on first read).</summary>
+        public IReadOnlyDictionary<string, double> Tunables { get => _tunables; set { _tunables = value; _tailRendered = null; } }
         // Immutable, so clones share them until a transition changes one.
         // Setting any of them drops the cached rendering of this part of the state.
         private ImmutableList<PendingApproval> _approvals = [];
@@ -119,6 +125,7 @@ public static partial class OrgModelChecker
             {
                 ActorStates = actorsCopy,
                 Mailbox = new List<MsgEnvelope>(Mailbox),
+                Tunables = Tunables,
                 Approvals = Approvals,
                 ActiveTimers = ActiveTimers,
                 ActiveReminders = ActiveReminders,
@@ -259,6 +266,14 @@ public static partial class OrgModelChecker
                         AppendString(item, e.Key, map);
                         items.Add(item.ToString());
                     }
+                    AppendSorted(tb, items);
+                }
+                if (Tunables.Count > 0)
+                {
+                    tb.Append("|TN:");
+                    items.Clear();
+                    foreach (var (tk, tv) in Tunables)
+                        items.Add($"{tk}={tv.ToString("R", System.Globalization.CultureInfo.InvariantCulture)}");
                     AppendSorted(tb, items);
                 }
                 if (map is null) _tailRendered = tb.ToString();

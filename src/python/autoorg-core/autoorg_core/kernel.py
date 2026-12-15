@@ -68,6 +68,7 @@ class OrgEnvelope:
     target: str
     msg_type: str
     payload: dict[str, Any]
+    root_envelope_id: str | None = None
 
 
 @dataclass

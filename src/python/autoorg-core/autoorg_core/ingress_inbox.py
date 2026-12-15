@@ -28,6 +28,7 @@ import weakref
 from .ingress_admission import compute_retry_after_sec
 from .value_types import OrgValueTypeError, coerce_payload, to_json_value
 from .kernel import OrgAclDeniedError, OrgContractViolationError, OrgEnvelope, actor_instance_key
+from .telemetry import OrgTelemetry, ingress_metrics
 
 _log = logging.getLogger(__name__)
 
@@ -116,14 +117,23 @@ def _is_blank(s: str) -> bool:
     return all(c in _NET_WHITESPACE or unicodedata.category(c) in ("Zs", "Zl", "Zp") for c in s)
 
 
-def ingress_lane(ir: dict[str, Any], target: str, payload: dict[str, Any], envelope_id: str, correlation_id: str) -> str:
+def ingress_lane(ir: dict[str, Any], target: str, payload: dict[str, Any], envelope_id: str, correlation_id: str,
+                 lane_concurrency: int = 1) -> str:
     """Lane for an envelope addressed to `target` (.NET `IngressLane.For`); raises ValueError for an undeclared target.
     Golden vectors: `tests/fixtures/ingress/lane-vectors.json`."""
     actor = next((a for a in ir.get("actors") or [] if a.get("name") == target), None)
     if actor is not None:
         if actor.get("isStateless"):
             return encode_length_prefixed(FREE_KIND, envelope_id)
-        return encode_length_prefixed(ACTOR_KIND, target, actor_instance_key(actor, payload))
+        key = actor_instance_key(actor, payload)
+        is_reentrant = bool(actor.get("isReentrant")) or any(
+            bool(h.get("isReentrant")) for h in (actor.get("handlers") or []) if isinstance(h, dict)
+        )
+        if lane_concurrency > 1 and is_reentrant:
+            digest = hashlib.sha256(envelope_id.encode("utf-8")).digest()
+            slot = int.from_bytes(digest[:4], "big") % lane_concurrency
+            return encode_length_prefixed(ACTOR_KIND, target, key, str(slot))
+        return encode_length_prefixed(ACTOR_KIND, target, key)
     agent = next((a for a in ir.get("agents") or [] if a.get("name") == target), None)
     if agent is not None:
         thread = agent_thread_key(agent.get("threadByField"), payload, correlation_id)
@@ -304,6 +314,7 @@ class InboxOutput:
 class InboxLimits:
     max_lane_depth: int
     max_depth: int
+    exact_depth: bool = False
 
 
 class InboxAdmitDecision:
@@ -414,17 +425,20 @@ def _ts(ms: int | None) -> str | None:
 
 def entry_to_dict(e: InboxEntry) -> dict[str, Any]:
     env, adm = e.envelope, e.admission
+    env_dict: dict[str, Any] = {
+        "envelopeId": env.envelope_id,
+        "correlationId": env.correlation_id,
+        "sender": env.sender,
+        "target": env.target,
+        "msgType": env.msg_type,
+        "payload": env.payload,
+    }
+    if env.root_envelope_id is not None:
+        env_dict["rootEnvelopeId"] = env.root_envelope_id
     return {
         "schema": SCHEMA,
         "scope": e.scope,
-        "envelope": {
-            "envelopeId": env.envelope_id,
-            "correlationId": env.correlation_id,
-            "sender": env.sender,
-            "target": env.target,
-            "msgType": env.msg_type,
-            "payload": env.payload,
-        },
+        "envelope": env_dict,
         "lane": {"key": e.lane_key, "seq": e.lane_seq},
         "admission": {
             "admittedAtUtc": format_timestamp(adm.admitted_at_ms),
@@ -488,7 +502,7 @@ def parse_entry(data: str | dict[str, Any]) -> InboxEntry:
     return InboxEntry(
         scope=root["scope"],
         envelope=OrgEnvelope(env["envelopeId"], env["correlationId"], env["sender"], env["target"], env["msgType"],
-                             dict(payload) if isinstance(payload, dict) else {}),
+                             dict(payload) if isinstance(payload, dict) else {}, _str(env, "rootEnvelopeId")),
         lane_key=lane["key"],
         lane_seq=int(lane["seq"]),
         admission=InboxAdmission(
@@ -587,6 +601,8 @@ class IngressInboxOptions:
     dead_retention_sec: float = 168 * 3600.0
     require_idempotency_key: bool = False
     target_max_concurrency: dict[str, int] = field(default_factory=dict)
+    target_lane_concurrency: dict[str, int] = field(default_factory=dict)
+    exact_depth: bool = False
 
     @classmethod
     def from_bindings(cls, cfg: dict[str, Any] | None) -> IngressInboxOptions:
@@ -598,8 +614,13 @@ class IngressInboxOptions:
         def choice(key: str, default: str) -> str:
             return str(c.get(key, default)).strip()
 
+        env_mode = os.environ.get("AORG_INGRESS_MODE")
+        mode_val = env_mode.strip().lower() if env_mode and env_mode.strip() else choice("mode", "sync")
+        if mode_val not in ("sync", "async"):
+            raise ValueError(f"AORG_INGRESS_MODE must be 'sync' or 'async' (got {mode_val!r}).")
+
         return cls(
-            async_by_default=choice("mode", "sync") == "async",
+            async_by_default=mode_val == "async",
             sync_wait_sec=sync_wait if sync_wait > 0 else None,
             max_prefer_wait_sec=float(c.get("max_prefer_wait_sec", 60)),
             release_at_handoff=choice("lane_release", "handoff") != "completed",
@@ -619,6 +640,11 @@ class IngressInboxOptions:
                 name: int(t["max_concurrency"]) for name, t in (c.get("targets") or {}).items()
                 if isinstance(t, dict) and int(t.get("max_concurrency", 0)) > 0
             },
+            target_lane_concurrency={
+                name: int(t["lane_concurrency"]) for name, t in (c.get("targets") or {}).items()
+                if isinstance(t, dict) and int(t.get("lane_concurrency", 1)) > 1
+            },
+            exact_depth=bool(c.get("exact_depth", False)),
         )
 
     def resolve_wait(self, prefer_header: str | None) -> tuple[float | None, str | None]:
@@ -760,6 +786,12 @@ class IngressInbox:
         self.engine = engine
         self.store = store
         self.options = options if isinstance(options, IngressInboxOptions) else IngressInboxOptions.from_bindings(options)
+        if self.options.target_lane_concurrency:
+            from .bindings import validate_ingress_targets_for_ir
+            validate_ingress_targets_for_ir(
+                {"ingress": {"targets": {k: {"lane_concurrency": v} for k, v in self.options.target_lane_concurrency.items()}}},
+                engine.ir,
+            )
         self.scope = scope or str(engine.ir.get("name") or "")
         self.pod_id = pod_id or socket.gethostname()
         self.clock = clock or time.time
@@ -775,6 +807,9 @@ class IngressInbox:
         self._prev_output_hook = engine.on_external_output
         self._output_hook = self._make_output_hook(self._prev_output_hook)
         engine.on_external_output = self._output_hook
+        self._telemetry: OrgTelemetry = getattr(engine, "telemetry", None) or OrgTelemetry()
+        self._org_attrs: dict[str, str] = {"org.name": self.scope}
+        ingress_metrics().register_inbox(self)
 
     def _make_output_hook(self, prev: Callable[[dict[str, Any]], None] | None) -> Callable[[dict[str, Any]], None]:
         def hook(ev: dict[str, Any]) -> None:
@@ -817,49 +852,73 @@ class IngressInbox:
     def admit(self, submission: IngressSubmission) -> IngressAdmitted:
         """Admits one submission or raises `IngressRejectedError`; never runs the envelope on the caller."""
         env = submission.envelope
-        if self._stopping:
-            raise self._reject(503, IngressRejectedError.SHUTTING_DOWN, 1, "The server is shutting down; retry on another replica.")
-        # A payload its declared types can't hold (e.g. an Int beyond int32) is the client's error: refuse it before it is queued.
-        messages = {m["name"]: m for m in self.engine.ir.get("messages") or []}
-        try:
-            env = replace(env, payload=coerce_payload(messages, env.msg_type, env.payload))
-        except OrgValueTypeError as exc:
-            raise IngressRejectedError(400, IngressRejectedError.INVALID_PAYLOAD, None, str(exc)) from exc
-        lane = ingress_lane(self.engine.ir, env.target, env.payload, env.envelope_id, env.correlation_id)
-        bundle = self.engine.bundle
-        try:
-            receipt_id = self.receipt_id_for(env.envelope_id)
-            entry = InboxEntry(
-                self.scope, env, lane, 0,
-                InboxAdmission(now_ms(self.clock), submission.ingress_pod, submission.body_sha256,
-                               str(bundle.get("lawSha256") or ""), str(bundle.get("contractSha256") or ""), 0,
-                               submission.traceparent, submission.authenticated, submission.response_mode),
-                hash_receipt(receipt_id))
-            result = self.store.try_admit(entry, InboxLimits(self.options.max_lane_depth, self.options.max_depth))
-        except Exception as exc:
-            # The detail (connection strings, hosts, SDK text) stays server-side: log and flight recorder.
-            _log.exception("inbox store admission failed for %s/%s", self.scope, env.envelope_id)
-            self.event(env.correlation_id, "INGRESS_STORE_ERROR", f"{env.envelope_id}: {type(exc).__name__}: {exc}")
-            raise self._reject(503, IngressRejectedError.UNAVAILABLE, 1, STORE_UNAVAILABLE_MESSAGE) from exc
+        with self._telemetry.start_span("org.ingress.admit", {
+            "org.name": self.scope,
+            "org.envelope_id": env.envelope_id,
+            "org.correlation_id": env.correlation_id,
+        }) as span:
+            if self._stopping:
+                span.set_attribute("org.ingress.decision", "rejected")
+                ingress_metrics().rejected({**self._org_attrs, "reason": IngressRejectedError.SHUTTING_DOWN})
+                raise self._reject(503, IngressRejectedError.SHUTTING_DOWN, 1, "The server is shutting down; retry on another replica.")
+            # A payload its declared types can't hold (e.g. an Int beyond int32) is the client's error: refuse it before it is queued.
+            messages = {m["name"]: m for m in self.engine.ir.get("messages") or []}
+            try:
+                env = replace(env, payload=coerce_payload(messages, env.msg_type, env.payload))
+            except OrgValueTypeError as exc:
+                span.set_attribute("org.ingress.decision", "rejected")
+                ingress_metrics().rejected({**self._org_attrs, "reason": IngressRejectedError.INVALID_PAYLOAD})
+                raise IngressRejectedError(400, IngressRejectedError.INVALID_PAYLOAD, None, str(exc)) from exc
+            if env.root_envelope_id is None:
+                env = replace(env, root_envelope_id=env.envelope_id)
+            lc = self.options.target_lane_concurrency.get(env.target, 1)
+            lane = ingress_lane(self.engine.ir, env.target, env.payload, env.envelope_id, env.correlation_id, lane_concurrency=lc)
+            span.set_attribute("org.lane", lane)
+            bundle = self.engine.bundle
+            try:
+                receipt_id = self.receipt_id_for(env.envelope_id)
+                entry = InboxEntry(
+                    self.scope, env, lane, 0,
+                    InboxAdmission(now_ms(self.clock), submission.ingress_pod, submission.body_sha256,
+                                   str(bundle.get("lawSha256") or ""), str(bundle.get("contractSha256") or ""), 0,
+                                   submission.traceparent, submission.authenticated, submission.response_mode),
+                    hash_receipt(receipt_id))
+                result = self.store.try_admit(entry, InboxLimits(self.options.max_lane_depth, self.options.max_depth, self.options.exact_depth))
+            except Exception as exc:
+                # The detail (connection strings, hosts, SDK text) stays server-side: log and flight recorder.
+                _log.exception("inbox store admission failed for %s/%s", self.scope, env.envelope_id)
+                self.event(env.correlation_id, "INGRESS_STORE_ERROR", f"{env.envelope_id}: {type(exc).__name__}: {exc}")
+                span.set_attribute("org.ingress.decision", "rejected")
+                ingress_metrics().rejected({**self._org_attrs, "reason": IngressRejectedError.UNAVAILABLE})
+                raise self._reject(503, IngressRejectedError.UNAVAILABLE, 1, STORE_UNAVAILABLE_MESSAGE) from exc
 
-        if result.decision == InboxAdmitDecision.ADMITTED:
-            self.event(env.correlation_id, "INGRESS_QUEUED", f"{env.msg_type} -> {env.target} lane position {result.lane_position}")
-            if result.lane_position == 0:
-                self.dispatcher.try_dispatch_lane(lane, env.target)
-            self.dispatcher.signal()
-            return IngressAdmitted(result.entry, receipt_id, False, result.lane_position)
-        if result.decision == InboxAdmitDecision.DUPLICATE:
-            self.event(env.correlation_id, "INGRESS_DEDUP", f"duplicate envelope {env.envelope_id} ({result.entry.status})")
-            return IngressAdmitted(result.entry, receipt_id, True, result.lane_position)
-        if result.decision == InboxAdmitDecision.CONFLICT:
-            raise self._reject(409, IngressRejectedError.IDEMPOTENCY_CONFLICT, None,
-                               f"Envelope '{env.envelope_id}' was already admitted with a different body.")
-        if result.decision == InboxAdmitDecision.LANE_FULL:
-            raise self._reject(429, IngressRejectedError.LANE_FULL, self.dispatcher.retry_after_sec(result.lane_depth),
-                               f"The lane for this key is full ({result.lane_depth} of {self.options.max_lane_depth} entries).")
-        raise self._reject(503, IngressRejectedError.SCOPE_FULL,
-                           self.dispatcher.retry_after_sec(result.scope_depth, self.options.dispatch_concurrency),
-                           f"The inbox is full ({result.scope_depth} of {self.options.max_depth} entries).")
+            if result.decision == InboxAdmitDecision.ADMITTED:
+                span.set_attribute("org.ingress.decision", "admitted")
+                ingress_metrics().admitted(self._org_attrs)
+                self.event(env.correlation_id, "INGRESS_QUEUED", f"{env.msg_type} -> {env.target} lane position {result.lane_position}")
+                if result.lane_position == 0:
+                    self.dispatcher.try_dispatch_lane(lane, env.target)
+                self.dispatcher.signal()
+                return IngressAdmitted(result.entry, receipt_id, False, result.lane_position)
+            if result.decision == InboxAdmitDecision.DUPLICATE:
+                span.set_attribute("org.ingress.decision", "duplicate")
+                self.event(env.correlation_id, "INGRESS_DEDUP", f"duplicate envelope {env.envelope_id} ({result.entry.status})")
+                return IngressAdmitted(result.entry, receipt_id, True, result.lane_position)
+            if result.decision == InboxAdmitDecision.CONFLICT:
+                span.set_attribute("org.ingress.decision", "conflict")
+                ingress_metrics().rejected({**self._org_attrs, "reason": IngressRejectedError.IDEMPOTENCY_CONFLICT})
+                raise self._reject(409, IngressRejectedError.IDEMPOTENCY_CONFLICT, None,
+                                   f"Envelope '{env.envelope_id}' was already admitted with a different body.")
+            if result.decision == InboxAdmitDecision.LANE_FULL:
+                span.set_attribute("org.ingress.decision", "rejected")
+                ingress_metrics().rejected({**self._org_attrs, "reason": IngressRejectedError.LANE_FULL})
+                raise self._reject(429, IngressRejectedError.LANE_FULL, self.dispatcher.retry_after_sec(result.lane_depth),
+                                   f"The lane for this key is full ({result.lane_depth} of {self.options.max_lane_depth} entries).")
+            span.set_attribute("org.ingress.decision", "rejected")
+            ingress_metrics().rejected({**self._org_attrs, "reason": IngressRejectedError.SCOPE_FULL})
+            raise self._reject(503, IngressRejectedError.SCOPE_FULL,
+                               self.dispatcher.retry_after_sec(result.scope_depth, self.options.dispatch_concurrency),
+                               f"The inbox is full ({result.scope_depth} of {self.options.max_depth} entries).")
 
     def _reject(self, status: int, code: str, retry_after: int | None, message: str) -> IngressRejectedError:
         self.event("system", "INGRESS_REJECTED", f"{code}: {message}")
@@ -1310,79 +1369,97 @@ class IngressDispatcher:
             self.signal()
 
         started = time.monotonic()
-        try:
-            if entry.attempts > self._opts.max_attempts:
-                self._dead_letter(run, entry.last_error or "The lease expired on every attempt.")
-                return
-            from .ingress import validate_external_ingress, validate_external_ingress_target
-            ir = self._engine.ir
-            target_err = validate_external_ingress_target(ir, env.target)
-            if target_err is not None:
-                self._finish(run, InboxTransition.Fail(InboxOutcome.TARGET_REMOVED, target_err, self._opts.dedup_retention_sec))
-                return
-            route_err = validate_external_ingress(ir, env.sender, env.msg_type) or validate_external_route(ir, env.target, env.sender, env.msg_type)
-            if route_err is not None:
-                self._finish(run, InboxTransition.Fail(InboxOutcome.ACL_DENIED, route_err, self._opts.dedup_retention_sec))
-                return
-
-            # `lane_release = "completed"` holds the lane until the cascade drained everywhere. Handoff mode lets a
-            # cluster owner answer at its commit only when it can complete the entry in a store this pod shares.
-            await_forwarded = not self._opts.release_at_handoff or not self._inbox.shared_store
-            handoff = self._engine.submit_external_with_handoff(env, await_forwarded_cascade=await_forwarded)
-            self._report_interrupts(env.correlation_id, handoff.interrupts)
-            service = time.monotonic() - started
-            with self._lock:
-                self._ewma_sec = service if self._ewma_sec is None else self._ewma_sec + _EWMA_ALPHA * (service - self._ewma_sec)
-            pod = handoff.executed_pod or self._inbox.pod_id
-
-            if handoff.outcome == InboxOutcome.BUDGET_EXCEEDED:
-                self._finish(run, InboxTransition.Fail(InboxOutcome.BUDGET_EXCEEDED, budget_exceeded_error(env),
-                                                       self._opts.dedup_retention_sec))
-                return
-
-            if self._opts.release_at_handoff:
-                run.renewing = False
-                if not self._store.transition(claim, InboxTransition.HandOff(handoff.outcome, pod)):
-                    self._lease_lost(entry)
-                    # The batches are durable and lease-protected; delivering them now only saves the reaper's delay.
-                    self._spawn(lambda: self._deliver_quietly(handoff), "aorg-inbox-cascade")
+        metrics = ingress_metrics()
+        org_attrs = self._inbox._org_attrs
+        metrics.attempt(org_attrs)
+        if entry.attempts == 1:
+            metrics.queue_wait((now_ms(self._inbox.clock) - entry.admission.admitted_at_ms) / 1000.0, org_attrs)
+        with self._inbox._telemetry.start_span("org.ingress.dispatch", {
+            "org.name": self._inbox.scope,
+            "org.envelope_id": env.envelope_id,
+            "org.correlation_id": env.correlation_id,
+            "org.lane": claim.lane_key,
+            "org.attempt": entry.attempts,
+        }) as span:
+            try:
+                if entry.attempts > self._opts.max_attempts:
+                    self._dead_letter(run, entry.last_error or "The lease expired on every attempt.")
                     return
-                self._inbox.event(env.correlation_id, "INGRESS_HANDOFF", f"{env.envelope_id} {handoff.outcome} on {pod}")
+                from .ingress import validate_external_ingress, validate_external_ingress_target
+                ir = self._engine.ir
+                target_err = validate_external_ingress_target(ir, env.target)
+                if target_err is not None:
+                    span.set_attribute("org.outcome", InboxOutcome.TARGET_REMOVED)
+                    self._finish(run, InboxTransition.Fail(InboxOutcome.TARGET_REMOVED, target_err, self._opts.dedup_retention_sec))
+                    return
+                route_err = validate_external_ingress(ir, env.sender, env.msg_type) or validate_external_route(ir, env.target, env.sender, env.msg_type)
+                if route_err is not None:
+                    span.set_attribute("org.outcome", InboxOutcome.ACL_DENIED)
+                    self._finish(run, InboxTransition.Fail(InboxOutcome.ACL_DENIED, route_err, self._opts.dedup_retention_sec))
+                    return
+
+                # `lane_release = "completed"` holds the lane until the cascade drained everywhere. Handoff mode lets a
+                # cluster owner answer at its commit only when it can complete the entry in a store this pod shares.
+                await_forwarded = not self._opts.release_at_handoff or not self._inbox.shared_store
+                handoff = self._engine.submit_external_with_handoff(env, await_forwarded_cascade=await_forwarded)
+                self._report_interrupts(env.correlation_id, handoff.interrupts)
+                service = time.monotonic() - started
+                metrics.handoff_latency(service, org_attrs)
                 with self._lock:
-                    self._cascading += 1
-                free_slot()
-                self._cascade(entry, handoff)
-            else:
-                self._report_interrupts(env.correlation_id, self._engine.deliver_pending(handoff, await_forwarded_cascade=True))
-                if not handoff.incomplete:
-                    self._finish(run, InboxTransition.Complete(handoff.outcome, pod, self._opts.dedup_retention_sec))
+                    self._ewma_sec = service if self._ewma_sec is None else self._ewma_sec + _EWMA_ALPHA * (service - self._ewma_sec)
+                pod = handoff.executed_pod or self._inbox.pod_id
+                span.set_attribute("org.outcome", handoff.outcome)
+
+                if handoff.outcome == InboxOutcome.BUDGET_EXCEEDED:
+                    self._finish(run, InboxTransition.Fail(InboxOutcome.BUDGET_EXCEEDED, budget_exceeded_error(env),
+                                                           self._opts.dedup_retention_sec))
+                    return
+
+                if self._opts.release_at_handoff:
+                    run.renewing = False
+                    if not self._store.transition(claim, InboxTransition.HandOff(handoff.outcome, pod)):
+                        self._lease_lost(entry)
+                        # The batches are durable and lease-protected; delivering them now only saves the reaper's delay.
+                        self._spawn(lambda: self._deliver_quietly(handoff), "aorg-inbox-cascade")
+                        return
+                    self._inbox.event(env.correlation_id, "INGRESS_HANDOFF", f"{env.envelope_id} {handoff.outcome} on {pod}")
+                    with self._lock:
+                        self._cascading += 1
+                    free_slot()
+                    self._cascade(entry, handoff)
                 else:
-                    # Another deliverer owns part of the cascade: release the lane without claiming the cascade finished.
-                    self._finish(run, InboxTransition.HandOff(handoff.outcome, pod))
-                    self._store.complete(self._inbox.scope, env.envelope_id, False, self._opts.dedup_retention_sec)
-                    self._inbox.notify_changed(env.envelope_id)
-                self._inbox.event(env.correlation_id, "INGRESS_HANDOFF", f"{env.envelope_id} {handoff.outcome} on {pod} (completed)")
-        except Exception as exc:
-            if run.abandoned:
-                return
-            outcome = _non_retryable_outcome(exc)
-            if outcome is not None:
-                self._finish(run, InboxTransition.Fail(outcome, str(exc), self._opts.dedup_retention_sec))
-            elif entry.attempts >= self._opts.max_attempts:
-                self._dead_letter(run, str(exc))
-            else:
-                cap = min(self._opts.retry_backoff_max_sec, self._opts.retry_backoff_min_sec * 2 ** max(0, entry.attempts - 1))
-                next_at = now_ms(self._inbox.clock) + int(random.random() * cap * 1000)
+                    self._report_interrupts(env.correlation_id, self._engine.deliver_pending(handoff, await_forwarded_cascade=True))
+                    if not handoff.incomplete:
+                        self._finish(run, InboxTransition.Complete(handoff.outcome, pod, self._opts.dedup_retention_sec))
+                    else:
+                        # Another deliverer owns part of the cascade: release the lane without claiming the cascade finished.
+                        self._finish(run, InboxTransition.HandOff(handoff.outcome, pod))
+                        self._store.complete(self._inbox.scope, env.envelope_id, False, self._opts.dedup_retention_sec)
+                        self._inbox.notify_changed(env.envelope_id)
+                    metrics.end_to_end((now_ms(self._inbox.clock) - entry.admission.admitted_at_ms) / 1000.0, org_attrs)
+                    self._inbox.event(env.correlation_id, "INGRESS_HANDOFF", f"{env.envelope_id} {handoff.outcome} on {pod} (completed)")
+            except Exception as exc:
+                if run.abandoned:
+                    return
+                outcome = _non_retryable_outcome(exc)
+                if outcome is not None:
+                    span.set_attribute("org.outcome", outcome)
+                    self._finish(run, InboxTransition.Fail(outcome, str(exc), self._opts.dedup_retention_sec))
+                elif entry.attempts >= self._opts.max_attempts:
+                    self._dead_letter(run, str(exc))
+                else:
+                    cap = min(self._opts.retry_backoff_max_sec, self._opts.retry_backoff_min_sec * 2 ** max(0, entry.attempts - 1))
+                    next_at = now_ms(self._inbox.clock) + int(random.random() * cap * 1000)
+                    run.renewing = False
+                    if self._store.transition(claim, InboxTransition.Retry(next_at, str(exc))):
+                        self._inbox.event(env.correlation_id, "INGRESS_RETRY", f"{env.envelope_id} attempt {entry.attempts} failed: {exc}")
+                    else:
+                        self._lease_lost(entry)
+            finally:
                 run.renewing = False
-                if self._store.transition(claim, InboxTransition.Retry(next_at, str(exc))):
-                    self._inbox.event(env.correlation_id, "INGRESS_RETRY", f"{env.envelope_id} attempt {entry.attempts} failed: {exc}")
-                else:
-                    self._lease_lost(entry)
-        finally:
-            run.renewing = False
-            with self._lock:
-                self._runs.discard(run)
-            free_slot()
+                with self._lock:
+                    self._runs.discard(run)
+                free_slot()
 
     def _report_interrupts(self, correlation_id: str, results: list[dict[str, Any]] | None) -> None:
         handlers = self._inbox.interrupt_handlers()
@@ -1402,29 +1479,35 @@ class IngressDispatcher:
 
     def _cascade(self, entry: InboxEntry, handoff: IngressHandoff) -> None:
         corr = entry.envelope.correlation_id
-        try:
-            if handoff.cascade_on_owner:
-                # The owner pod drains the cascade and completes the shared entry; the handed-off sweep covers its crash.
-                self._inbox.event(corr, "INGRESS_CASCADE_ON_OWNER", f"{entry.envelope_id} on {handoff.executed_pod}")
-                return
-            heartbeat = threading.Event()
-            threading.Thread(target=self._renew_handoff, args=(entry.envelope_id, heartbeat), name="aorg-inbox-heartbeat",
-                             daemon=True).start()
+        with self._inbox._telemetry.start_span("org.ingress.cascade", {
+            "org.name": self._inbox.scope,
+            "org.envelope_id": entry.envelope_id,
+            "org.correlation_id": corr,
+        }):
             try:
-                self._report_interrupts(corr, self._engine.deliver_pending(handoff, await_forwarded_cascade=True))
+                if handoff.cascade_on_owner:
+                    # The owner pod drains the cascade and completes the shared entry; the handed-off sweep covers its crash.
+                    self._inbox.event(corr, "INGRESS_CASCADE_ON_OWNER", f"{entry.envelope_id} on {handoff.executed_pod}")
+                    return
+                heartbeat = threading.Event()
+                threading.Thread(target=self._renew_handoff, args=(entry.envelope_id, heartbeat), name="aorg-inbox-heartbeat",
+                                 daemon=True).start()
+                try:
+                    self._report_interrupts(corr, self._engine.deliver_pending(handoff, await_forwarded_cascade=True))
+                finally:
+                    heartbeat.set()
+                # Skipped batches, or a redelivered root whose first delivery still owns batches, leave the cascade to others.
+                self._store.complete(self._inbox.scope, entry.envelope_id, not handoff.incomplete, self._opts.dedup_retention_sec)
+                ingress_metrics().end_to_end((now_ms(self._inbox.clock) - entry.admission.admitted_at_ms) / 1000.0, self._inbox._org_attrs)
+            except Exception as exc:
+                # The pending batches are durable; the stale-batch reaper (or startup recovery) delivers them and the
+                # handed-off sweep completes the entry with outputsComplete = false.
+                self._inbox.event(corr, "INGRESS_CASCADE_DEFERRED", f"{entry.envelope_id}: {exc}")
             finally:
-                heartbeat.set()
-            # Skipped batches, or a redelivered root whose first delivery still owns batches, leave the cascade to others.
-            self._store.complete(self._inbox.scope, entry.envelope_id, not handoff.incomplete, self._opts.dedup_retention_sec)
-        except Exception as exc:
-            # The pending batches are durable; the stale-batch reaper (or startup recovery) delivers them and the
-            # handed-off sweep completes the entry with outputsComplete = false.
-            self._inbox.event(corr, "INGRESS_CASCADE_DEFERRED", f"{entry.envelope_id}: {exc}")
-        finally:
-            with self._lock:
-                self._cascading -= 1
-            self._inbox.notify_changed(entry.envelope_id)
-            self.signal()
+                with self._lock:
+                    self._cascading -= 1
+                self._inbox.notify_changed(entry.envelope_id)
+                self.signal()
 
     def _renew_handoff(self, envelope_id: str, stop: threading.Event) -> None:
         """Keeps this pod's claim on a handed-off entry whose cascade it drains, so the handed-off sweep, which completes
@@ -1455,11 +1538,13 @@ class IngressDispatcher:
         if not self._store.transition(claim, InboxTransition.Dead(error, block, self._opts.dead_retention_sec)):
             self._lease_lost(claim.entry)
             return
+        ingress_metrics().dead_lettered(self._inbox._org_attrs)
         self._inbox.event(claim.entry.envelope.correlation_id, "INGRESS_DEAD",
                           f"{claim.entry.envelope_id} after {claim.entry.attempts} attempts{' (lane blocked)' if block else ''}: {error}")
         self._inbox.notify_changed(claim.entry.envelope_id)
 
     def _lease_lost(self, entry: InboxEntry) -> None:
+        ingress_metrics().lease_lost(self._inbox._org_attrs)
         self._inbox.event(entry.envelope.correlation_id, "INGRESS_LEASE_LOST",
                           f"{entry.envelope_id} lane lease was taken over; the new holder redelivers it")
 

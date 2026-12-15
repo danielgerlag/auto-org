@@ -5,6 +5,7 @@ thread compaction. It does not live in either driver.
 """
 from __future__ import annotations
 
+import copy
 import json
 import logging
 import math
@@ -1012,8 +1013,37 @@ class LangGraphAgentRunner:
                 self._record_flight(corr_id, f"Compactor:{agent_name}", "THREAD_COMPACTED", detail)
             return compacted
 
+        def _load_processed_records(p_ns: str, p_key: str) -> dict[str, list[dict[str, Any]]]:
+            raw_ids = self._threads.load(p_ns, p_key)
+            if not isinstance(raw_ids, list):
+                return {}
+            out: dict[str, list[dict[str, Any]]] = {}
+            for item in raw_ids:
+                if isinstance(item, dict) and isinstance(item.get("envelope_id"), str):
+                    em = item.get("emitted")
+                    out[item["envelope_id"]] = list(em) if isinstance(em, list) else []
+                elif isinstance(item, str):
+                    out[item] = []
+            return out
+
+        def _save_processed_records(p_ns: str, p_key: str, records: dict[str, list[dict[str, Any]]]) -> None:
+            self._threads.save(
+                p_ns, p_key,
+                [{"envelope_id": eid, "emitted": ems} for eid, ems in sorted(records.items())],
+            )
+
         def _invoke_and_persist() -> tuple[dict[str, Any], int]:
             t0 = time.monotonic()
+            processed_ns = f"__agent_processed__:{agent_name}"
+            processed_key = thread_key if thread_key is not None else inbound_envelope_id
+            prior_processed: dict[str, list[dict[str, Any]]] | None = None
+            if inbound_envelope_id is not None and processed_key is not None:
+                prior_processed = _load_processed_records(processed_ns, processed_key)
+                if inbound_envelope_id in prior_processed:
+                    emitted_out.extend(copy.deepcopy(prior_processed[inbound_envelope_id]))
+                    self._record_flight(corr_id, f"Agent:{agent_name}", "AGENT_DUPLICATE_IGNORED",
+                                        f"env={inbound_envelope_id} thread={thread_key or 'stateless'} replayed={len(emitted_out)}")
+                    return {"turns_used": 0, "escalated": False, "messages": [], "duplicate": True}, 0
             loaded_prior = self._threads.load(agent_name, thread_key) if thread_key is not None else None
             if loaded_prior is not None:
                 loaded_prior = _apply_compaction(list(loaded_prior))
@@ -1065,6 +1095,9 @@ class LangGraphAgentRunner:
                     compact_history.append({"role": "assistant", "content": last_asst or emitted_summary})
                     compact_history = _apply_compaction(compact_history)
                     self._threads.save(agent_name, thread_key, compact_history)
+                if prior_processed is not None and inbound_envelope_id is not None and processed_key is not None:
+                    prior_processed[inbound_envelope_id] = copy.deepcopy(emitted_out)
+                    _save_processed_records(processed_ns, processed_key, prior_processed)
                 return res_st, elapsed
 
             if loaded_prior is not None:
@@ -1092,6 +1125,9 @@ class LangGraphAgentRunner:
                 compact_history.append({"role": "assistant", "content": last_asst or emitted_summary})
                 compact_history = _apply_compaction(compact_history)
                 self._threads.save(agent_name, thread_key, compact_history)
+            if prior_processed is not None and inbound_envelope_id is not None and processed_key is not None:
+                prior_processed[inbound_envelope_id] = copy.deepcopy(emitted_out)
+                _save_processed_records(processed_ns, processed_key, prior_processed)
             return res_st, elapsed
 
         if thread_key is not None:
@@ -1101,6 +1137,12 @@ class LangGraphAgentRunner:
                 if ingress_thread_waiter is not None:
                     ingress_thread_waiter.release()
                 with self._threads.acquire_distributed_lock(agent_name, thread_key):
+                    final_st, ms = _invoke_and_persist()
+        elif inbound_envelope_id is not None:
+            proc_ns = f"__agent_processed__:{agent_name}"
+            tlk = self._thread_lock(f"{proc_ns}::{inbound_envelope_id}")
+            with tlk:
+                with self._threads.acquire_distributed_lock(proc_ns, inbound_envelope_id):
                     final_st, ms = _invoke_and_persist()
         else:
             final_st, ms = _invoke_and_persist()

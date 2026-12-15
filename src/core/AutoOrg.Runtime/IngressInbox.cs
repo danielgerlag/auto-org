@@ -42,8 +42,13 @@ public sealed record IngressInboxOptions(
     TimeSpan DeadRetention,
     bool RequireIdempotencyKey,
     IReadOnlyDictionary<string, int> TargetMaxConcurrency,
-    bool AcceptWhilePaused = false)
+    bool AcceptWhilePaused = false,
+    IReadOnlyDictionary<string, int>? TargetLaneConcurrency = null,
+    bool ExactDepth = false)
 {
+    public IReadOnlyDictionary<string, int> LaneConcurrency => TargetLaneConcurrency ?? EmptyTargets;
+    private static readonly IReadOnlyDictionary<string, int> EmptyTargets = new Dictionary<string, int>(StringComparer.Ordinal);
+
     public static IngressInboxOptions From(IngressBindingEntry? b)
     {
         b ??= new IngressBindingEntry();
@@ -67,7 +72,11 @@ public sealed record IngressInboxOptions(
             TargetMaxConcurrency: (b.Targets ?? new Dictionary<string, IngressTargetEntry>())
                 .Where(kv => kv.Value.MaxConcurrency > 0)
                 .ToDictionary(kv => kv.Key, kv => kv.Value.MaxConcurrency, StringComparer.Ordinal),
-            AcceptWhilePaused: b.AcceptWhilePaused);
+            AcceptWhilePaused: b.AcceptWhilePaused,
+            TargetLaneConcurrency: (b.Targets ?? new Dictionary<string, IngressTargetEntry>())
+                .Where(kv => kv.Value.LaneConcurrency > 1)
+                .ToDictionary(kv => kv.Key, kv => kv.Value.LaneConcurrency, StringComparer.Ordinal),
+            ExactDepth: b.ExactDepth);
     }
 
     /// <summary>
@@ -174,6 +183,7 @@ public sealed class IngressInbox : IAsyncDisposable
         _ownsStore = ownsStore;
         Scope = scope ?? engine.ActiveBundle.Spec.Name;
         PodId = podId ?? Environment.MachineName;
+        OrgBindingsLoader.ValidateIngressTargets(binding, engine.ActiveBundle.Spec);
         Options = IngressInboxOptions.From(binding);
         Time = timeProvider ?? TimeProvider.System;
         _orgTag = new("org.name", Scope);
@@ -219,7 +229,9 @@ public sealed class IngressInbox : IAsyncDisposable
             }
         }
 
-        var lane = IngressLane.For(_engine.ActiveBundle.Spec, env.Target, env.Payload, env.EnvelopeId, env.CorrelationId);
+        if (env.RootEnvelopeId is null) env = env with { RootEnvelopeId = env.EnvelopeId };
+        var laneConcurrency = Options.LaneConcurrency.GetValueOrDefault(env.Target, 1);
+        var lane = IngressLane.For(_engine.ActiveBundle.Spec, env.Target, env.Payload, env.EnvelopeId, env.CorrelationId, laneConcurrency);
         activity?.SetTag("org.lane", lane);
         var bundle = _engine.ActiveBundle;
         string receiptId;
@@ -232,7 +244,7 @@ public sealed class IngressInbox : IAsyncDisposable
                 new InboxAdmissionInfo(InboxEntryCodec.Truncate(Time.GetUtcNow()), submission.IngressPod, submission.BodySha256,
                     bundle.LawSha256, bundle.ContractSha256, 0, submission.Traceparent ?? activity?.Id, submission.Authenticated, submission.ResponseMode),
                 HashReceipt(receiptId));
-            result = await Store.TryAdmitAsync(entry, new InboxLimits(Options.MaxLaneDepth, Options.MaxDepth), ct).ConfigureAwait(false);
+            result = await Store.TryAdmitAsync(entry, new InboxLimits(Options.MaxLaneDepth, Options.MaxDepth, Options.ExactDepth), ct).ConfigureAwait(false);
         }
         catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
         {

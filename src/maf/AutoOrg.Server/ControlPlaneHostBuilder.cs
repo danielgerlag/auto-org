@@ -92,7 +92,7 @@ public static class ControlPlaneHostBuilder
             ? Path.GetDirectoryName(Path.GetFullPath(options.BindingsPath))
             : Directory.GetCurrentDirectory();
         // [ingress] is host-level: the inbox settings come from the server bindings only (deployed bindings are rejected).
-        var ingressBinding = baseBindings?.Ingress ?? IngressBindingEntry.Default;
+        var ingressBinding = options.ApplyIngressOverrides(baseBindings?.Ingress);
         var inboxEnabled = InboxStoreFactory.IsEnabled(ingressBinding, baseBindings?.Actors);
 
         var serverSecurity = new ServerSecurityPolicy(baseBindings?.Server);

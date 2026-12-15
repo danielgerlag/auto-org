@@ -58,6 +58,7 @@ public static partial class OrgModelChecker
         if (maxStatesCap is int cap) maxStates = Math.Min(maxStates, cap);
         var sw = System.Diagnostics.Stopwatch.StartNew();
         var ctx = BuildContext(spec, verify);
+        ctx.MaxStates = maxStates;
         ctx.Cov = s_cov;
         var reductions = PlanReductions(ctx);
         var initial = BuildInitialState(spec, verify, ctx.Msgs);
@@ -75,15 +76,17 @@ public static partial class OrgModelChecker
         double maxCost = 0.0;
         int maxTokens = 0, maxSteps = 0;
 
-        VerificationReport Report(bool passed, string? property, string? kind, IReadOnlyList<VerificationStep>? trace, int? loopStart = null, IReadOnlyList<string>? extraWarnings = null)
+        VerificationReport Report(bool passed, string? property, string? kind, IReadOnlyList<VerificationStep>? trace, int? loopStart = null, IReadOnlyList<string>? extraWarnings = null, IReadOnlyDictionary<string, double>? tunables = null)
         {
             sw.Stop();
             return new VerificationReport(verify.Name, passed, graph.Count, transitions, sw.ElapsedMilliseconds, property, kind, trace,
-                maxCost, maxTokens, maxSteps, Warnings: extraWarnings, LoopStartIndex: loopStart, Reductions: reductions.Applied);
+                maxCost, maxTokens, maxSteps, Warnings: extraWarnings, LoopStartIndex: loopStart, Reductions: reductions.Applied,
+                CounterexampleTunables: tunables is { Count: > 0 } ? tunables : null);
         }
 
         // Invariants are checked when a state is first reached (like TLC), so a violation at depth d is reported before any
         // failing transition out of a depth-d state: the counterexample stays a shortest one.
+        ctx.Cov?.ObserveState(initial);
         if (CheckAssertions(initial, verify.Invariants) is { } violatedInitially)
             return Report(false, violatedInitially, "SafetyInvariant", []);
 
@@ -108,7 +111,11 @@ public static partial class OrgModelChecker
             {
                 if (s.Failure is null) continue;
                 transitions++;
-                return Report(false, s.Failure, s.FailureKind, ReplayPath(ctx, reductions, graph, initial, graph.PathTo(ci), s));
+                if (s.FailureKind == "StateLimitExceeded")
+                    return Report(false, s.Failure, s.FailureKind, null);
+                ctx.Cov?.ObserveState(s.Next);
+                var (trace, tunables) = ReplayPath(ctx, reductions, graph, initial, graph.PathTo(ci), s);
+                return Report(false, s.Failure, s.FailureKind, trace, tunables: tunables);
             }
 
             var chosen = reductions.Por is { } por ? por.Select(ctx, reductions, curr, successors, graph, sb) : null;
@@ -121,7 +128,11 @@ public static partial class OrgModelChecker
                 {
                     ni = graph.Add(fp, ci, s.FairClass, classWords);
                     if (CheckAssertions(s.Next, verify.Invariants) is { } violated)
-                        return Report(false, violated, "SafetyInvariant", ReplayPath(ctx, reductions, graph, initial, graph.PathTo(ni)));
+                    {
+                        ctx.Cov?.ObserveState(s.Next);
+                        var (trace, tunables) = ReplayPath(ctx, reductions, graph, initial, graph.PathTo(ni));
+                        return Report(false, violated, "SafetyInvariant", trace, tunables: tunables);
+                    }
                     queue.Enqueue((s.Next, ni));
                 }
                 if (graph.KeepEdges)
@@ -142,7 +153,7 @@ public static partial class OrgModelChecker
             {
                 var witness = FindLivenessWitness(ctx, reductions, graph, initial, t);
                 if (witness is not null)
-                    return Report(false, verify.Temporals[t].Name, "TemporalLiveness", witness.Trace, witness.LoopStart, witness.Notes);
+                    return Report(false, verify.Temporals[t].Name, "TemporalLiveness", witness.Trace, witness.LoopStart, witness.Notes, witness.Tunables);
             }
         }
 
@@ -170,7 +181,7 @@ public static partial class OrgModelChecker
         return best;
     }
 
-    private sealed record LivenessWitness(List<VerificationStep> Trace, int? LoopStart, List<string> Notes);
+    private sealed record LivenessWitness(List<VerificationStep> Trace, int? LoopStart, List<string> Notes, IReadOnlyDictionary<string, double>? Tunables = null);
 
     /// <summary>
     /// `eventually P` fails iff some path keeps P false forever under weak fairness: either it reaches a state where no
@@ -209,11 +220,11 @@ public static partial class OrgModelChecker
         foreach (var u in order)
         {
             if (g.Enabled[u].Any(w => w != 0)) continue;
-            var trace = ReplayPath(ctx, plan, g, initial, PrefixTo(u));
+            var (trace, tunables) = ReplayPath(ctx, plan, g, initial, PrefixTo(u));
             var note = g.Edges[u].Count == 0
                 ? $"Liveness: the trace ends in a terminal state where `{ctx.Verify.Temporals[t].Name}` never holds."
                 : $"Liveness: the trace may stop in its last state, where `{ctx.Verify.Temporals[t].Name}` never holds: the only step still enabled there is losing an ephemeral timer, which is never forced.";
-            return new LivenessWitness(trace, null, [note]);
+            return new LivenessWitness(trace, null, [note], tunables);
         }
 
         // Witness (b): a fair cycle of P-false states.
@@ -226,14 +237,14 @@ public static partial class OrgModelChecker
             var loop = FairLoop(g, members, scc.OrderBy(n => order.IndexOf(n)).First());
             if (loop is null) continue;
             var prefix = PrefixTo(loop[0].From);
-            var trace = ReplayPath(ctx, plan, g, initial, [.. prefix, .. loop]);
+            var (trace, tunables) = ReplayPath(ctx, plan, g, initial, [.. prefix, .. loop]);
             var notes = new List<string>
             {
                 $"Liveness: steps {prefix.Count + 1}-{trace.Count} repeat forever and `{ctx.Verify.Temporals[t].Name}` never holds (weak fairness per handler, agent and role is respected by the loop)."
             };
             if (plan.Renamings is not null)
                 notes.Add("Liveness: with symmetry reduction the loop returns to its first state up to a renaming of interchangeable `Id` values.");
-            return new LivenessWitness(trace, prefix.Count, notes);
+            return new LivenessWitness(trace, prefix.Count, notes, tunables);
         }
         return null;
     }
@@ -394,7 +405,7 @@ public static partial class OrgModelChecker
     /// Re-executes a path of state ids from the initial state to recover the concrete steps (states aren't stored).
     /// Each edge is matched by fingerprint and fairness class among the successors of the current concrete state.
     /// </summary>
-    private static List<VerificationStep> ReplayPath(CheckerContext ctx, ReductionPlan plan, StateGraph g, WorldState initial, IEnumerable<(int From, int To, int Class)> path, Successor? failing = null)
+    private static (List<VerificationStep> Steps, IReadOnlyDictionary<string, double> Tunables) ReplayPath(CheckerContext ctx, ReductionPlan plan, StateGraph g, WorldState initial, IEnumerable<(int From, int To, int Class)> path, Successor? failing = null)
     {
         var saved = ctx.Cov;
         ctx.Cov = null;
@@ -403,12 +414,29 @@ public static partial class OrgModelChecker
         {
             var sb = new StringBuilder(1024);
             var steps = new List<VerificationStep>();
+            var allTunables = new Dictionary<string, double>(StringComparer.Ordinal);
+            void CollectStepTunables(Successor s)
+            {
+                foreach (var (tk, tv) in s.Next.Tunables) allTunables[tk] = tv;
+                var effects = s.Event switch
+                {
+                    ActorTurnEvent ate => ate.Effects,
+                    ActorResumeEvent are => are.Effects,
+                    TickEvent tke => tke.Effects,
+                    _ => null
+                };
+                if (effects is not null)
+                    foreach (var e in effects)
+                        if (e.Tunables is not null)
+                            foreach (var (tk, tv) in e.Tunables) allTunables[tk] = tv;
+            }
             var cur = initial;
             foreach (var (_, to, cls) in path)
             {
                 var target = g.Fp[to];
                 var match = Expand(ctx, cur).FirstOrDefault(s => s.Failure is null && s.FairClass == cls && Fingerprint(ctx, plan, s.Next, sb) == target)
                     ?? throw new InvalidOperationException("Counterexample reconstruction diverged from the explored state graph.");
+                CollectStepTunables(match);
                 steps.Add(AttachTraceContext(MakeStep(match), cur, match.Next, match.Guards, ctx.Spec, ctx.Verify));
                 cur = match.Next;
             }
@@ -418,9 +446,11 @@ public static partial class OrgModelChecker
                 var target = Fingerprint(ctx, plan, failing.Next, sb);
                 var match = Expand(ctx, cur).FirstOrDefault(s => s.FailureKind == failing.FailureKind && Fingerprint(ctx, plan, s.Next, sb) == target)
                     ?? throw new InvalidOperationException("Counterexample reconstruction diverged from the explored state graph.");
+                CollectStepTunables(match);
                 steps.Add(AttachTraceContext(MakeStep(match), cur, match.Next, match.Guards, ctx.Spec, ctx.Verify));
+                cur = match.Next;
             }
-            return steps;
+            return (steps, allTunables.Count > 0 ? allTunables : WorldState.EmptyTunables);
         }
         finally
         {

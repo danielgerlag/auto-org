@@ -179,6 +179,8 @@ def validate_bindings_config(bindings: dict[str, Any], bundle: dict[str, Any] | 
 
     validate_ingress_bindings(bindings)
     validate_delivery_bindings(bindings)
+    if bundle is not None:
+        validate_ingress_targets_for_ir(bindings, bundle.get("ir") if isinstance(bundle, dict) else None)
 
     return validate_tunables(bindings, bundle) if bundle is not None else {}
 
@@ -187,7 +189,7 @@ INGRESS_KEYS = (
     "max_inflight", "max_waiters_per_key", "inbox", "mode", "sync_wait_sec", "max_prefer_wait_sec", "lane_release",
     "max_lane_depth", "max_depth", "dispatch_concurrency", "cascade_concurrency", "lease_sec", "max_attempts",
     "retry_backoff_sec", "on_poison", "dedup_retention_hours", "dead_retention_hours", "require_idempotency_key",
-    "accept_while_paused",
+    "accept_while_paused", "exact_depth",
 )
 _INGRESS_INTS = {"max_inflight": 0, "max_waiters_per_key": 0, "max_lane_depth": 1, "max_depth": 1,
                  "dispatch_concurrency": 1, "cascade_concurrency": 1, "max_attempts": 1}
@@ -250,13 +252,42 @@ def _validate_ingress_targets(targets: Any) -> None:
             low = 0 if key == "max_concurrency" else 1
             if isinstance(raw, bool) or not isinstance(raw, int) or raw < low:
                 raise OrgBindingsValidationError(f"[ingress.targets.{target}].{key} must be an integer >= {low} (got '{raw}').")
-            if key == "lane_concurrency" and raw != 1:
+
+
+def validate_ingress_targets_for_ir(bindings: dict[str, Any] | None, ir: dict[str, Any] | None) -> None:
+    if not bindings or not ir:
+        return
+    targets = ((bindings.get("ingress") or {}).get("targets")) if isinstance(bindings.get("ingress"), dict) else None
+    if not isinstance(targets, dict):
+        return
+    actors = {a["name"]: a for a in (ir.get("actors") or []) if isinstance(a, dict) and "name" in a}
+    for target, cfg in targets.items():
+        if not isinstance(cfg, dict):
+            continue
+        lc = cfg.get("lane_concurrency", 1)
+        if isinstance(lc, int) and not isinstance(lc, bool) and lc > 1:
+            actor = actors.get(target)
+            reentrant = actor is not None and (
+                bool(actor.get("isReentrant"))
+                or any(bool(h.get("isReentrant")) for h in (actor.get("handlers") or []) if isinstance(h, dict))
+            )
+            if not reentrant:
                 raise OrgBindingsValidationError(
-                    f"[ingress.targets.{target}].lane_concurrency > 1 is not supported yet; lanes run one entry at a time.")
+                    f"[ingress.targets.{target}].lane_concurrency > 1 is only supported for reentrant actors.")
+
+
+def effective_ingress_inbox(cfg: dict[str, Any] | None) -> str:
+    env_val = os.environ.get("AORG_INGRESS_INBOX")
+    if env_val is not None and env_val.strip():
+        v = env_val.strip().lower()
+        if v not in ("off", "on", "auto"):
+            raise OrgBindingsValidationError(f"AORG_INGRESS_INBOX must be one of \"off\", \"on\", \"auto\" (got {env_val!r}).")
+        return v
+    return str((cfg or {}).get("inbox", "auto")).strip()
 
 
 def ingress_inbox_enabled(bindings: dict[str, Any] | None) -> bool:
-    return str(((bindings or {}).get("ingress") or {}).get("inbox", "auto")).strip() in ("on", "auto")
+    return effective_ingress_inbox((bindings or {}).get("ingress")) in ("on", "auto")
 
 
 DELIVERY_KEYS = (

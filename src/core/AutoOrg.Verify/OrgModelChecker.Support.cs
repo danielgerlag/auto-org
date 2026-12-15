@@ -16,62 +16,541 @@ public static partial class OrgModelChecker
 
 
     /// <summary>
-    /// Distinct outputs of a decision across its tunable envelope, each with a tunable assignment producing it.
-    /// Evaluation errors (such as a `unique` hit-policy violation) are returned via <c>EvalError</c> rather than thrown,
-    /// so the checker reports a <c>ContractViolation</c> (`EVAL_ERROR`) just like <see cref="OrgStepKernel"/>.
+    /// Active decision tunables reachable from actor `decide` statements (including `protocol` inner decisions),
+    /// ordered deterministically by declaration and evaluation order.
     /// </summary>
-    private static List<(object? Value, Dictionary<string, double>? Tunables, string? EvalError)> EvaluateDecisionAcrossTunableEnvelope(
-        DecisionDecl dec,
-        IReadOnlyDictionary<string, object?> dEnv,
-        Dictionary<string, DecisionDecl> allDecisions,
-        CoverageTracker? cov = null)
+    internal static List<(string DecisionName, int Index, string Key, TunableExpr Expr)> CollectActiveDecisionTunables(OrgSpec spec)
     {
-        var tunableExprs = dec.Utility is not null
-            ? dec.Utility.HardConstraints.Concat(dec.Utility.Terms.Select(t => t.ValueExpr))
-            : dec.Rows.SelectMany(r => new[] { r.Condition, r.Result });
-        var tunables = tunableExprs.SelectMany(ExprEvaluator.TunablesInEvaluationOrder).ToList();
-
-        if (tunables.Count == 0)
+        var referenced = new HashSet<string>(StringComparer.Ordinal);
+        void ScanStmts(IReadOnlyList<ActorStmt> stmts)
         {
-            cov?.DecisionEvaluated(dec, dEnv, null);
-            try { return [(ExprEvaluator.EvaluateDecision(dec, dEnv, allDecisions: allDecisions), null, null)]; }
-            catch (Exception ex) when (ex is InvalidOperationException or OverflowException)
+            foreach (var s in stmts)
             {
-                return [(null, null, ex.Message)];
+                switch (s)
+                {
+                    case LetDecideStmt ld: referenced.Add(ld.DecisionName); break;
+                    case IfStmt ifs: ScanStmts(ifs.ThenBranch); ScanStmts(ifs.ElseBranch); break;
+                }
+            }
+        }
+        foreach (var a in spec.Actors)
+            foreach (var h in a.Handlers)
+                ScanStmts(h.Body);
+
+        var decByName = spec.Decisions.ToDictionary(d => d.Name, StringComparer.Ordinal);
+        bool added = true;
+        while (added)
+        {
+            added = false;
+            foreach (var dn in referenced.ToList())
+            {
+                if (decByName.TryGetValue(dn, out var d) && d.Protocol?.ApproversDecisionName is { } inner && referenced.Add(inner))
+                    added = true;
             }
         }
 
-        var maps = new List<Dictionary<string, double>> { new(StringComparer.Ordinal) };
-        for (int i = 0; i < tunables.Count; i++)
+        var result = new List<(string DecisionName, int Index, string Key, TunableExpr Expr)>();
+        foreach (var dec in spec.Decisions)
         {
-            var t = tunables[i];
-            var candidates = new[] { t.MinVal, t.DefaultVal, t.MaxVal }.Distinct().ToList();
-            var next = new List<Dictionary<string, double>>();
-            foreach (var m in maps)
+            if (!referenced.Contains(dec.Name)) continue;
+            var tunableExprs = dec.Utility is not null
+                ? dec.Utility.HardConstraints.Concat(dec.Utility.Terms.Select(t => t.ValueExpr))
+                : dec.Rows.SelectMany(r => new[] { r.Condition, r.Result });
+            int i = 0;
+            foreach (var t in tunableExprs.SelectMany(ExprEvaluator.TunablesInEvaluationOrder))
             {
-                foreach (var c in candidates)
-                    next.Add(new Dictionary<string, double>(m, StringComparer.Ordinal) { [$"{dec.Name}#{i}"] = c });
+                result.Add((dec.Name, i, $"{dec.Name}#{i}", t));
+                i++;
             }
-            maps = next;
         }
+        return result;
+    }
 
-        var distinct = new List<(object? Value, Dictionary<string, double>? Tunables, string? EvalError)>();
-        foreach (var tunMap in maps)
+    private sealed class MissingTunableException(string key) : Exception
+    {
+        public string Key { get; } = key;
+    }
+
+    /// <summary>
+    /// Wraps a state's bound tunables so <see cref="ExprEvaluator.EvaluateDecision"/> stops at the first unbound tunable
+    /// it actually reads; the caller then branches over that tunable's region-complete domain.
+    /// </summary>
+    private sealed class ProbingTunableMap(IReadOnlyDictionary<string, double> inner) : IReadOnlyDictionary<string, double>
+    {
+        public double this[string key] => TryGetValue(key, out var v) ? v : throw new KeyNotFoundException(key);
+        public IEnumerable<string> Keys => inner.Keys;
+        public IEnumerable<double> Values => inner.Values;
+        public int Count => inner.Count;
+        public bool ContainsKey(string key) => inner.ContainsKey(key);
+        public IEnumerator<KeyValuePair<string, double>> GetEnumerator() => inner.GetEnumerator();
+        System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator() => inner.GetEnumerator();
+
+        public bool TryGetValue(string key, out double value)
         {
-            cov?.DecisionEvaluated(dec, dEnv, tunMap);
+            if (inner.TryGetValue(key, out value)) return true;
+            throw new MissingTunableException(key);
+        }
+    }
+
+    private static (List<(object? Value, IReadOnlyDictionary<string, double>? DecisionTunables, IReadOnlyDictionary<string, double> StateTunables, string? EvalError)> Outputs, bool BudgetExceeded)
+        EvaluateDecisionLazily(
+            CheckerContext ctx,
+            DecisionDecl dec,
+            IReadOnlyDictionary<string, object?> args,
+            IReadOnlyDictionary<string, double> stateTunables,
+            int maxCandidates)
+    {
+        if (ctx.JudgeInvariantTunables.TryGetValue(dec.Name, out var fixedTunables))
+        {
+            object? res;
+            string? evalError = null;
             try
             {
-                var res = ExprEvaluator.EvaluateDecision(dec, dEnv, tunableOverrides: tunMap, allDecisions: allDecisions);
-                if (!distinct.Any(prev => prev.EvalError is null && ExprEvaluator.ValuesEqual(prev.Value, res)))
-                    distinct.Add((res, tunMap, null));
+                res = ExprEvaluator.EvaluateDecision(dec, args, tunableOverrides: fixedTunables, allDecisions: ctx.Decisions);
             }
             catch (Exception ex) when (ex is InvalidOperationException or OverflowException)
             {
-                if (!distinct.Any(prev => prev.EvalError is not null))
-                    distinct.Add((null, tunMap, ex.Message));
+                res = null;
+                evalError = ex.Message;
+            }
+            ctx.Cov?.DecisionEvaluated(dec, args, fixedTunables);
+            return ([(res, fixedTunables, stateTunables, evalError)], false);
+        }
+
+        var outputs = new List<(object?, IReadOnlyDictionary<string, double>?, IReadOnlyDictionary<string, double>, string?)>();
+        var stack = new Stack<IReadOnlyDictionary<string, double>>();
+        stack.Push(stateTunables);
+
+        while (stack.Count > 0)
+        {
+            var cur = stack.Pop();
+            object? res;
+            string? evalError = null;
+            try
+            {
+                res = ExprEvaluator.EvaluateDecision(dec, args, tunableOverrides: new ProbingTunableMap(cur), allDecisions: ctx.Decisions);
+            }
+            catch (MissingTunableException missing)
+            {
+                if (!ctx.TunableByKey.TryGetValue(missing.Key, out var info))
+                    throw;
+                var vals = ctx.Domains.TunableDomain(info.DecisionName, info.Index, info.Expr);
+                for (int i = vals.Count - 1; i >= 0; i--)
+                {
+                    var next = new Dictionary<string, double>(cur, StringComparer.Ordinal) { [missing.Key] = vals[i] };
+                    stack.Push(next);
+                }
+                continue;
+            }
+            catch (Exception ex) when (ex is InvalidOperationException or OverflowException)
+            {
+                res = null;
+                evalError = ex.Message;
+            }
+            ctx.Cov?.DecisionEvaluated(dec, args, cur);
+            outputs.Add((res, ExtractDecisionTunables(dec, cur, ctx.Decisions), cur, evalError));
+            if (outputs.Count > maxCandidates)
+                return (outputs, true);
+        }
+        return (outputs, false);
+    }
+
+    /// <summary>
+    /// Sound dead-tunable rule for one decision: if every handler that can call the decision is on a singleton or
+    /// `Id`-keyed actor (with no literal `emit` creating new keys), and each such handler is guarded before its `decide`
+    /// by a monotonic `Bool` state flag (only ever assigned `true`), then once every instance of those actors has at
+    /// least one of its guarding flags `true` (and no suspended turn remains), the decision can never be evaluated again
+    /// and its tunables can be dropped from `WorldState.Tunables` without changing any reachable behavior.
+    /// </summary>
+    private sealed record DeadTunableCaller(string ActorName, ActorHandler Handler, IReadOnlyList<string> MonotonicStopFlags);
+
+    private static Dictionary<string, IReadOnlyList<DeadTunableCaller>> BuildDeadTunableRules(OrgSpec spec, VerifyDecl verify, Dictionary<string, MsgDecl> msgs)
+    {
+        var rules = new Dictionary<string, IReadOnlyList<DeadTunableCaller>>(StringComparer.Ordinal);
+        var activeDecisions = CollectActiveDecisionTunables(spec).Select(t => t.DecisionName).Distinct(StringComparer.Ordinal).ToList();
+        if (activeDecisions.Count == 0) return rules;
+
+        var decByName = spec.Decisions.ToDictionary(d => d.Name, StringComparer.Ordinal);
+        // Map each decision to every decision it can reach (itself + protocol inner chain).
+        HashSet<string> Calls(string decName)
+        {
+            var seen = new HashSet<string>(StringComparer.Ordinal) { decName };
+            var cur = decName;
+            while (decByName.TryGetValue(cur, out var d) && d.Protocol?.ApproversDecisionName is { } inner && seen.Add(inner))
+                cur = inner;
+            return seen;
+        }
+
+        // Actors that might receive a dynamically constructed string literal as their Id key are excluded conservatively.
+        var initialKeysByActor = spec.Actors.ToDictionary(
+            a => a.Name,
+            a => ResolveBoundedActorKeys(a, verify, msgs).ToHashSet(StringComparer.Ordinal),
+            StringComparer.Ordinal);
+        var dynamicKeyActors = new HashSet<string>(StringComparer.Ordinal);
+        void ScanEmits(IReadOnlyList<ActorStmt> stmts)
+        {
+            foreach (var s in stmts)
+            {
+                if (s is IfStmt ifs) { ScanEmits(ifs.ThenBranch); ScanEmits(ifs.ElseBranch); continue; }
+                if (s is not EmitStmt em) continue;
+                foreach (var tgt in em.Targets)
+                {
+                    var ta = spec.Actors.FirstOrDefault(a => a.Name == tgt);
+                    if (ta?.KeyBy is null) continue;
+                    if (!msgs.TryGetValue(em.MsgType, out var md)) { dynamicKeyActors.Add(tgt); continue; }
+                    int ki = md.Fields.ToList().FindIndex(f => f.Name == ta.KeyBy.Name);
+                    if (ki >= 0 && ki < em.Args.Count && em.Args[ki] is LiteralExpr { Value: string lit } && !initialKeysByActor[tgt].Contains(lit))
+                        dynamicKeyActors.Add(tgt);
+                }
             }
         }
-        return distinct;
+        foreach (var a in spec.Actors)
+            foreach (var h in a.Handlers)
+                ScanEmits(h.Body);
+
+        // Per actor: Bool state fields that are never assigned anything other than `true`.
+        var monotonicFlags = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
+        foreach (var a in spec.Actors)
+        {
+            var bools = a.StateFields.Where(f => f.TypeName == "Bool").Select(f => f.Name).ToHashSet(StringComparer.Ordinal);
+            void ScanAssigns(IReadOnlyList<ActorStmt> stmts)
+            {
+                foreach (var s in stmts)
+                {
+                    switch (s)
+                    {
+                        case AssignStmt asgn when bools.Contains(asgn.TargetField) && asgn.Value is not LiteralExpr { Value: true }:
+                            bools.Remove(asgn.TargetField);
+                            break;
+                        case IfStmt ifs:
+                            ScanAssigns(ifs.ThenBranch);
+                            ScanAssigns(ifs.ElseBranch);
+                            break;
+                    }
+                }
+            }
+            foreach (var h in a.Handlers) ScanAssigns(h.Body);
+            monotonicFlags[a.Name] = bools;
+        }
+
+        static bool StmtsCall(IReadOnlyList<ActorStmt> stmts, string targetDec, Func<string, HashSet<string>> calls)
+        {
+            foreach (var s in stmts)
+            {
+                if (s is LetDecideStmt ld && calls(ld.DecisionName).Contains(targetDec)) return true;
+                if (s is IfStmt ifs && (StmtsCall(ifs.ThenBranch, targetDec, calls) || StmtsCall(ifs.ElseBranch, targetDec, calls))) return true;
+            }
+            return false;
+        }
+
+        static void CollectNegatedFlags(Expr e, HashSet<string> mono, List<string> into)
+        {
+            switch (e)
+            {
+                case BinaryExpr { Op: "&&" } b:
+                    CollectNegatedFlags(b.Left, mono, into);
+                    CollectNegatedFlags(b.Right, mono, into);
+                    break;
+                case UnaryExpr { Op: "!", Operand: IdentExpr id } when mono.Contains(id.Name):
+                    into.Add(id.Name);
+                    break;
+                case BinaryExpr { Op: "==", Left: IdentExpr id1, Right: LiteralExpr { Value: false } } when mono.Contains(id1.Name):
+                    into.Add(id1.Name);
+                    break;
+                case BinaryExpr { Op: "==", Left: LiteralExpr { Value: false }, Right: IdentExpr id2 } when mono.Contains(id2.Name):
+                    into.Add(id2.Name);
+                    break;
+            }
+        }
+
+        foreach (var decName in activeDecisions)
+        {
+            var callers = new List<DeadTunableCaller>();
+            bool eligible = true;
+            foreach (var a in spec.Actors)
+            {
+                foreach (var h in a.Handlers)
+                {
+                    if (!StmtsCall(h.Body, decName, Calls)) continue;
+                    if ((a.KeyBy is not null && a.KeyBy.TypeName != "Id") || dynamicKeyActors.Contains(a.Name))
+                    {
+                        eligible = false;
+                        break;
+                    }
+                    // Collect monotonic `!flag` guards appearing at top-level before any call to `decName`.
+                    var stopFlags = new List<string>();
+                    foreach (var s in h.Body)
+                    {
+                        if (s is RequireStmt rq)
+                            CollectNegatedFlags(rq.Condition, monotonicFlags[a.Name], stopFlags);
+                        else if (StmtsCall([s], decName, Calls))
+                            break;
+                    }
+                    if (stopFlags.Count == 0)
+                    {
+                        eligible = false;
+                        break;
+                    }
+                    callers.Add(new DeadTunableCaller(a.Name, h, stopFlags.Distinct(StringComparer.Ordinal).ToList()));
+                }
+                if (!eligible) break;
+            }
+            if (eligible && callers.Count > 0)
+                rules[decName] = callers;
+        }
+        return rules;
+    }
+
+    private static IReadOnlyDictionary<string, double> PruneDeadTunables(CheckerContext ctx, WorldState state)
+    {
+        if (state.Tunables.Count == 0 || ctx.DeadTunableRules.Count == 0)
+            return state.Tunables;
+
+        HashSet<string>? deadDecisions = null;
+        foreach (var (decName, callers) in ctx.DeadTunableRules)
+        {
+            var prefix = decName + "#";
+            bool hasBound = false;
+            foreach (var k in state.Tunables.Keys)
+                if (k.StartsWith(prefix, StringComparison.Ordinal)) { hasBound = true; break; }
+            if (!hasBound) continue;
+
+            bool allDead = true;
+            foreach (var c in callers)
+            {
+                if (state.SuspendedTurns.Any(st => st.Session.Actor.Name == c.ActorName && ReferenceEquals(st.Session.Handler, c.Handler)))
+                {
+                    allDead = false;
+                    break;
+                }
+                if (!state.ActorStates.TryGetValue(c.ActorName, out var byKey) || byKey.Count == 0)
+                {
+                    allDead = false;
+                    break;
+                }
+                foreach (var inst in byKey.Values)
+                {
+                    bool stopped = false;
+                    foreach (var flag in c.MonotonicStopFlags)
+                    {
+                        if (inst.Fields.TryGetValue(flag, out var fv) && fv is true)
+                        {
+                            stopped = true;
+                            break;
+                        }
+                    }
+                    if (!stopped) { allDead = false; break; }
+                }
+                if (!allDead) break;
+            }
+            if (allDead) (deadDecisions ??= new HashSet<string>(StringComparer.Ordinal)).Add(decName);
+        }
+
+        if (deadDecisions is null) return state.Tunables;
+
+        var pruned = new Dictionary<string, double>(StringComparer.Ordinal);
+        foreach (var (k, v) in state.Tunables)
+        {
+            int hash = k.IndexOf('#');
+            if (hash > 0 && deadDecisions.Contains(k[..hash])) continue;
+            pruned[k] = v;
+        }
+        return pruned.Count == 0 ? WorldState.EmptyTunables : pruned;
+    }
+
+    /// <summary>
+    /// Decisions whose tunables are observationally invariant across explorations: every call site passes a single
+    /// freshly evaluated `judge` local that is never referenced elsewhere in the handler, and every tunable assignment
+    /// in the decision's derived tunable domain produces the exact same set of outputs over that judge's equivalence
+    /// cells (with no evaluation errors). The transition systems for all tunable assignments are then isomorphic, so
+    /// evaluating with one canonical assignment preserves both safety and liveness without multiplying intermediate states.
+    /// </summary>
+    private static Dictionary<string, IReadOnlyDictionary<string, double>> BuildJudgeInvariantTunables(
+        OrgSpec spec,
+        VerifyDecl verify,
+        ValueDomains domains,
+        Dictionary<string, DecisionDecl> decisions,
+        Dictionary<string, JudgeDecl> judges)
+    {
+        var result = new Dictionary<string, IReadOnlyDictionary<string, double>>(StringComparer.Ordinal);
+        var activeByDec = CollectActiveDecisionTunables(spec)
+            .GroupBy(t => t.DecisionName, StringComparer.Ordinal)
+            .ToDictionary(g => g.Key, g => g.ToList(), StringComparer.Ordinal);
+        if (activeByDec.Count == 0) return result;
+
+        static int CountIdentInExpr(Expr e, string name) => e switch
+        {
+            IdentExpr id => id.Name == name ? 1 : 0,
+            MemberExpr m => CountIdentInExpr(m.Target, name),
+            UnaryExpr u => CountIdentInExpr(u.Operand, name),
+            BinaryExpr b => CountIdentInExpr(b.Left, name) + CountIdentInExpr(b.Right, name),
+            CallExpr c => c.Args.Sum(a => CountIdentInExpr(a, name)),
+            SetLiteralExpr s => s.Elements.Sum(el => CountIdentInExpr(el, name)),
+            _ => 0
+        };
+
+        static int CountIdentInStmts(IReadOnlyList<ActorStmt> stmts, string name)
+        {
+            int count = 0;
+            foreach (var s in stmts)
+            {
+                count += s switch
+                {
+                    RequireStmt r => CountIdentInExpr(r.Condition, name),
+                    StashUntilStmt st => CountIdentInExpr(st.Condition, name),
+                    AssignStmt a => CountIdentInExpr(a.Value, name),
+                    LetJudgeStmt j => j.Args.Sum(a => CountIdentInExpr(a, name)),
+                    LetDecideStmt d => d.Args.Sum(a => CountIdentInExpr(a, name)),
+                    LetExternStmt ex => ex.Args.Sum(a => CountIdentInExpr(a, name)),
+                    LetCallStmt c => c.Args.Sum(a => CountIdentInExpr(a, name)),
+                    AppendMemoryStmt am => CountIdentInExpr(am.EntryExpr, name),
+                    CurateMemoryStmt cm => CountIdentInExpr(cm.EntryExpr, name),
+                    EmitStmt em => em.Args.Sum(a => CountIdentInExpr(a, name)),
+                    RequestApprovalStmt ra => CountIdentInExpr(ra.RolesExpr, name) + CountIdentInExpr(ra.PayloadHashExpr, name),
+                    IfStmt ifs => CountIdentInExpr(ifs.Condition, name) + CountIdentInStmts(ifs.ThenBranch, name) + CountIdentInStmts(ifs.ElseBranch, name),
+                    _ => 0
+                };
+            }
+            return count;
+        }
+
+        foreach (var (decName, tunables) in activeByDec)
+        {
+            if (!decisions.TryGetValue(decName, out var dec)) continue;
+            if (dec.HitPolicy == "protocol" || dec.Params.Count != 1) continue;
+
+            var feedingJudges = new HashSet<string>(StringComparer.Ordinal);
+            bool eligible = true;
+            foreach (var actor in spec.Actors)
+            {
+                foreach (var h in actor.Handlers)
+                {
+                    var judgeVars = new Dictionary<string, string>(StringComparer.Ordinal);
+                    var judgeVarCount = new Dictionary<string, int>(StringComparer.Ordinal);
+                    void CollectJudges(IReadOnlyList<ActorStmt> stmts)
+                    {
+                        foreach (var s in stmts)
+                        {
+                            if (s is LetJudgeStmt lj)
+                            {
+                                judgeVars[lj.VarName] = lj.JudgeName;
+                                judgeVarCount[lj.VarName] = judgeVarCount.GetValueOrDefault(lj.VarName) + 1;
+                            }
+                            else if (s is IfStmt ifs)
+                            {
+                                CollectJudges(ifs.ThenBranch);
+                                CollectJudges(ifs.ElseBranch);
+                            }
+                        }
+                    }
+                    CollectJudges(h.Body);
+
+                    void CheckCalls(IReadOnlyList<ActorStmt> stmts)
+                    {
+                        foreach (var s in stmts)
+                        {
+                            if (s is LetDecideStmt ld && ld.DecisionName == decName)
+                            {
+                                if (ld.Args.Count != 1
+                                    || ld.Args[0] is not IdentExpr id
+                                    || !judgeVars.TryGetValue(id.Name, out var jName)
+                                    || judgeVarCount.GetValueOrDefault(id.Name) != 1
+                                    || CountIdentInStmts(h.Body, id.Name) != 1)
+                                {
+                                    eligible = false;
+                                    return;
+                                }
+                                feedingJudges.Add(jName);
+                            }
+                            else if (s is IfStmt ifs)
+                            {
+                                CheckCalls(ifs.ThenBranch);
+                                if (!eligible) return;
+                                CheckCalls(ifs.ElseBranch);
+                                if (!eligible) return;
+                            }
+                        }
+                    }
+                    CheckCalls(h.Body);
+                    if (!eligible) break;
+                }
+                if (!eligible) break;
+            }
+            if (!eligible || feedingJudges.Count == 0) continue;
+
+            // Enumerate the decision's tunable assignments (capped at 64 combinations).
+            var assignments = new List<Dictionary<string, double>> { new(StringComparer.Ordinal) };
+            bool tooMany = false;
+            foreach (var t in tunables)
+            {
+                var vals = domains.TunableDomain(t.DecisionName, t.Index, t.Expr);
+                if ((long)assignments.Count * vals.Count > 64) { tooMany = true; break; }
+                var next = new List<Dictionary<string, double>>(assignments.Count * vals.Count);
+                foreach (var a in assignments)
+                    foreach (var v in vals)
+                        next.Add(new Dictionary<string, double>(a, StringComparer.Ordinal) { [t.Key] = v });
+                assignments = next;
+            }
+            if (tooMany || assignments.Count <= 1) continue;
+
+            bool invariantAcrossAll = true;
+            foreach (var jName in feedingJudges)
+            {
+                if (!judges.TryGetValue(jName, out var jDecl)) { invariantAcrossAll = false; break; }
+                var cells = EnumerateJudgeEquivalenceCells(jDecl, spec, verify);
+                HashSet<string>? baseline = null;
+                foreach (var assign in assignments)
+                {
+                    var outputs = new HashSet<string>(StringComparer.Ordinal);
+                    foreach (var cell in cells)
+                    {
+                        var env = new Dictionary<string, object?>(StringComparer.Ordinal) { [dec.Params[0].Name] = cell };
+                        try
+                        {
+                            var val = ExprEvaluator.EvaluateDecision(dec, env, tunableOverrides: assign, allDecisions: decisions);
+                            outputs.Add(FormatValue(val));
+                        }
+                        catch (Exception ex) when (ex is InvalidOperationException or OverflowException)
+                        {
+                            invariantAcrossAll = false;
+                            break;
+                        }
+                    }
+                    if (!invariantAcrossAll) break;
+                    if (baseline is null) baseline = outputs;
+                    else if (!baseline.SetEquals(outputs)) { invariantAcrossAll = false; break; }
+                }
+                if (!invariantAcrossAll) break;
+            }
+
+            if (invariantAcrossAll)
+                result[decName] = assignments[0];
+        }
+        return result;
+    }
+
+    private static IReadOnlyDictionary<string, double>? ExtractDecisionTunables(
+        DecisionDecl dec,
+        IReadOnlyDictionary<string, double> stateTunables,
+        Dictionary<string, DecisionDecl> allDecisions)
+    {
+        if (stateTunables.Count == 0) return null;
+        Dictionary<string, double>? subset = null;
+        void AddFor(DecisionDecl d, int depth)
+        {
+            if (depth > 8) return;
+            var prefix = d.Name + "#";
+            foreach (var (k, v) in stateTunables)
+            {
+                if (k.StartsWith(prefix, StringComparison.Ordinal))
+                    (subset ??= new Dictionary<string, double>(StringComparer.Ordinal))[k] = v;
+            }
+            if (d.HitPolicy == "protocol" && d.Protocol?.ApproversDecisionName is { } innerName
+                && allDecisions.TryGetValue(innerName, out var inner))
+                AddFor(inner, depth + 1);
+        }
+        AddFor(dec, 0);
+        return subset;
     }
 
     /// <summary>
@@ -284,6 +763,8 @@ public static partial class OrgModelChecker
     internal static IReadOnlyList<string> ResolveBoundedActorKeys(ActorDecl actor, VerifyDecl verify, Dictionary<string, MsgDecl> msgs)
     {
         if (actor.KeyBy is null) return [OrgStepKernel.SingletonKey];
+        if (verify.Bounds.TryGetValue(ValueDomains.ActorKeysBound(actor.Name), out var byActor) && byActor.Count > 0)
+            return byActor.Select(v => v.ToString()!).Distinct(StringComparer.Ordinal).ToList();
         if (verify.Bounds.TryGetValue(actor.KeyBy.Name, out var byField) && byField.Count > 0)
             return byField.Select(v => v.ToString()!).Distinct(StringComparer.Ordinal).ToList();
         if (verify.Bounds.TryGetValue("Id", out var byId) && byId.Count > 0)
@@ -321,7 +802,8 @@ public static partial class OrgModelChecker
     private static List<Dictionary<string, object?>> EnumerateMessagePayloads(
         MsgDecl msg,
         ValueDomains domains,
-        Dictionary<string, object?>? pinKeyFrom = null)
+        Dictionary<string, object?>? pinKeyFrom = null,
+        string? targetActor = null)
     {
         var list = new List<Dictionary<string, object?>> { new(StringComparer.Ordinal) };
         foreach (var f in msg.Fields)
@@ -330,7 +812,7 @@ public static partial class OrgModelChecker
             if (pinKeyFrom is not null && f.TypeName == "Id" && pinKeyFrom.TryGetValue(f.Name, out var pinned) && pinned is not null && pinned is not "")
                 domain = [pinned];
             else
-                domain = domains.MessageFieldDomain(msg, f);
+                domain = domains.MessageFieldDomain(msg, f, targetActor);
 
             var next = new List<Dictionary<string, object?>>();
             foreach (var partial in list)
@@ -379,6 +861,7 @@ public static partial class OrgModelChecker
         private readonly List<(NamedAssertion Assertion, Expr Antecedent)> _antecedents = [];
         private readonly HashSet<int> _antecedentHeld = [];
         private readonly List<string> _limits = [];
+        private readonly Dictionary<string, SortedSet<string>> _actorKeys = new(StringComparer.Ordinal);
 
         public IReadOnlyList<string> Limits => _limits;
 
@@ -417,7 +900,7 @@ public static partial class OrgModelChecker
             else _elseTaken.Add(ifs);
         }
 
-        public void DecisionEvaluated(DecisionDecl dec, IReadOnlyDictionary<string, object?> env, Dictionary<string, double>? tunables)
+        public void DecisionEvaluated(DecisionDecl dec, IReadOnlyDictionary<string, object?> env, IReadOnlyDictionary<string, double>? tunables)
         {
             _evaluatedDecisions.Add(dec.Name);
             if (dec.HitPolicy is "utility" or "protocol" || dec.Rows.Count == 0) return;
@@ -444,6 +927,13 @@ public static partial class OrgModelChecker
 
         public void ObserveState(WorldState state)
         {
+            foreach (var (actorName, instances) in state.ActorStates)
+            {
+                if (!_actorKeys.TryGetValue(actorName, out var keys))
+                    _actorKeys[actorName] = keys = new SortedSet<string>(StringComparer.Ordinal);
+                foreach (var k in instances.Keys)
+                    keys.Add(k);
+            }
             for (int i = 0; i < _antecedents.Count; i++)
             {
                 if (_antecedentHeld.Contains(i)) continue;
@@ -544,8 +1034,12 @@ public static partial class OrgModelChecker
             }
             findings.AddRange(vacuous.Select(v => $"Vacuity: invariant {v}"));
 
+            var actorKeyCounts = new SortedDictionary<string, int>(StringComparer.Ordinal);
+            foreach (var actor in _spec.Actors)
+                actorKeyCounts[actor.Name] = _actorKeys.TryGetValue(actor.Name, out var ks) ? ks.Count : 0;
+
             return new VerificationCoverage(
-                handlersTotal, _completed.Count, branchesTotal, branchesTaken, rowsTotal, rowsHit, findings, vacuous);
+                handlersTotal, _completed.Count, branchesTotal, branchesTaken, rowsTotal, rowsHit, findings, vacuous, actorKeyCounts);
         }
 
         internal static string Label(ActorDecl actor, ActorHandler h) => h.HandlerKind switch

@@ -20,21 +20,25 @@ from .memory_backends import OrgSecurityViolationError, ScopedMemoryBroker
 from .visualizer import build_topology
 
 
+def _serialize_envelope(e: OrgEnvelope) -> dict[str, Any]:
+    out: dict[str, Any] = {
+        "envelopeId": e.envelope_id,
+        "correlationId": e.correlation_id,
+        "sender": e.sender,
+        "target": e.target,
+        "msgType": e.msg_type,
+        "payload": e.payload,
+    }
+    if e.root_envelope_id is not None:
+        out["rootEnvelopeId"] = e.root_envelope_id
+    return out
+
+
 def _serialize_state(st: ActorInstanceState) -> dict[str, Any]:
     return {
         "fields": {k: ({"__set__": sorted(v)} if isinstance(v, set) else v) for k, v in st.fields.items()},
         "processedIds": sorted(st.processed_envelope_ids),
-        "stashed": [
-            {
-                "envelopeId": e.envelope_id,
-                "correlationId": e.correlation_id,
-                "sender": e.sender,
-                "target": e.target,
-                "msgType": e.msg_type,
-                "payload": e.payload,
-            }
-            for e in st.stashed_envelopes
-        ],
+        "stashed": [_serialize_envelope(e) for e in st.stashed_envelopes],
     }
 
 
@@ -51,6 +55,7 @@ def _deserialize_state(raw: dict[str, Any]) -> ActorInstanceState:
             target=e["target"],
             msg_type=e["msgType"],
             payload=e.get("payload") or {},
+            root_envelope_id=e.get("rootEnvelopeId"),
         )
         for e in (raw.get("stashed") or [])
     ]
@@ -121,6 +126,7 @@ def handle_tck_request(
             target=eo["target"],
             msg_type=eo["msgType"],
             payload=eo.get("payload") or {},
+            root_envelope_id=eo.get("rootEnvelopeId"),
         )
         try:
             sess = kernel.begin_turn(actor_name, key, st, env)
@@ -142,17 +148,7 @@ def handle_tck_request(
                 "state": _serialize_state(step["state"]),
                 "decisionsEvaluated": step.get("decisions_evaluated") or [],
                 "outbox": [_format_outbox_item(ob) for ob in step["outbox"]],
-                "unstashed": [
-                    {
-                        "envelopeId": u.envelope_id,
-                        "correlationId": u.correlation_id,
-                        "sender": u.sender,
-                        "target": u.target,
-                        "msgType": u.msg_type,
-                        "payload": u.payload,
-                    }
-                    for u in (step.get("unstashed") or [])
-                ],
+                "unstashed": [_serialize_envelope(u) for u in (step.get("unstashed") or [])],
             }
         if out == "stashed":
             return {"outcome": "stashed", "state": _serialize_state(step["state"])}

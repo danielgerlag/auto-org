@@ -605,6 +605,8 @@ class OrgHttpIngressServer:
         inbox_store: Any = None,
         inbox_bindings: dict[str, Any] | None = None,
         admin_token: str | None = None,
+        cluster_secret: str | None = None,
+        pod_id: str | None = None,
     ) -> None:
         self.engine = engine
         self.ingress_hmac_secret = ingress_hmac_secret
@@ -613,6 +615,8 @@ class OrgHttpIngressServer:
         self.notify_webhook_url = notify_webhook_url
         self.card_format = card_format
         self.admin_token = admin_token
+        self.cluster_secret = cluster_secret.strip() if isinstance(cluster_secret, str) and cluster_secret.strip() else None
+        self.pod_id = pod_id or f"{host}:{port}"
         self._allowed_senders = set(allowed_external_senders) if allowed_external_senders is not None else None
         self.ingress_admission: IngressAdmissionController = getattr(engine, "ingress_admission", None) or IngressAdmissionController(
             str((getattr(engine, "bundle", None) or {}).get("orgName") or ""))
@@ -631,10 +635,11 @@ class OrgHttpIngressServer:
     def _create_inbox(self, store: Any, cfg: dict[str, Any] | None) -> IngressInbox | None:
         """`inbox_bindings` replaces only the engine's `[ingress]` options: the store still follows its `[actors]`
         unless `inbox_store` is given. An inbox following `[actors]` is shared with the other hosts on this engine."""
+        from .bindings import effective_ingress_inbox
         bindings = getattr(self.engine, "bindings", None) or {}
         if cfg is None:
             cfg = bindings.get("ingress")
-        mode = str((cfg or {}).get("inbox", "auto")).strip()
+        mode = effective_ingress_inbox(cfg)
         if mode not in ("on", "auto"):
             return None
         # This host runs no stale-batch reaper, so the inbox recovers the outbox itself.
@@ -720,6 +725,68 @@ class OrgHttpIngressServer:
                 token = parent.admin_token
                 return bool(token) and hmac.compare_digest(
                     (self.headers.get("Authorization") or "").encode("utf-8"), f"Bearer {token}".encode("utf-8"))
+
+            def _handle_internal_deliver(self, raw: bytes) -> None:
+                if parent.cluster_secret is None:
+                    self._json(403, {"error": "Internal delivery endpoint is disabled; configure cluster_secret to enable /internal/deliver."})
+                    return
+                supplied = (self.headers.get("X-AutoOrg-Cluster-Secret") or "").encode("utf-8")
+                if not hmac.compare_digest(supplied, parent.cluster_secret.encode("utf-8")):
+                    self._json(403, {"error": "Forbidden: invalid or missing X-AutoOrg-Cluster-Secret."})
+                    return
+                try:
+                    body = json.loads(raw.decode("utf-8"))
+                except Exception:
+                    self._json(400, {"error": "Malformed JSON body"})
+                    return
+                if not isinstance(body, dict):
+                    self._json(400, {"error": "Expected JSON object body"})
+                    return
+                for req_key in ("envelopeId", "correlationId", "sender", "target", "msgType"):
+                    if not isinstance(body.get(req_key), str) or not body[req_key]:
+                        self._json(400, {"error": f"Missing required field '{req_key}'."})
+                        return
+                payload = body.get("payload")
+                if payload is None:
+                    payload = {}
+                elif not isinstance(payload, dict):
+                    self._json(400, {"error": "Field 'payload' must be a JSON object."})
+                    return
+                target_err = validate_external_ingress_target(parent.engine.ir, body["target"])
+                if target_err is not None:
+                    self._json(404, {"error": target_err})
+                    return
+                fwd = {
+                    "envelope_id": body["envelopeId"],
+                    "correlation_id": body["correlationId"],
+                    "sender": body["sender"],
+                    "target": body["target"],
+                    "msg_type": body["msgType"],
+                    "payload": payload,
+                    "root_envelope_id": body.get("rootEnvelopeId") or body.get("inboxRootEnvelopeId"),
+                    "receiver_commit_only": bool(body.get("receiverCommitOnly", False)),
+                    "ingress_root": bool(body.get("ingressRoot", False)),
+                    "await_cascade": bool(body.get("awaitCascade", False)),
+                    "inbox_root": bool(body.get("inboxRoot", False)),
+                    "inbox_root_envelope_id": body.get("inboxRootEnvelopeId") or body.get("rootEnvelopeId"),
+                    "stash_replay": bool(body.get("stashReplay", False)),
+                }
+                try:
+                    outcome = parent.engine.deliver_forwarded(fwd, inbox=parent.inbox)
+                except IngressBackpressureError as exc:
+                    self._json(429, {"ok": False, "code": exc.code, "error": str(exc)},
+                               {"Retry-After": str(exc.retry_after_sec)})
+                    return
+                except (OrgAclDeniedError, PermissionError, RuntimeError) as exc:
+                    self._json(422, {"ok": False, "error": str(exc)})
+                    return
+                except OrgValueTypeError as exc:
+                    self._json(400, {"ok": False, "error": str(exc)})
+                    return
+                headers = {"X-AutoOrg-Executed-Pod": parent.pod_id}
+                if outcome is not None:
+                    headers["X-AutoOrg-Outcome"] = outcome
+                self._json(200, {"status": "delivered", "outcome": outcome, "executedPod": parent.pod_id}, headers)
 
             def _inbox_submit(self, inbox: IngressInbox, env: OrgEnvelope, raw: bytes, explicit_id: bool) -> None:
                 corr = env.correlation_id
@@ -956,6 +1023,10 @@ class OrgHttpIngressServer:
                     raw, err_status = self._read_bounded_body()
                     if err_status is not None or raw is None:
                         self._json(err_status or 400, {"error": "Invalid or oversized request body"})
+                        return
+
+                    if path == "/internal/deliver":
+                        self._handle_internal_deliver(raw)
                         return
 
                     if self._outbox_admin("POST", path):
