@@ -43,46 +43,54 @@ internal static class ProveCommand
             }));
             return report.Passed ? 0 : 1;
         }
-        PrintReport(report, stdout, stderr, t, et);
+        PrintReport(spec, report, options, stdout, stderr, t, et);
         return report.Passed ? 0 : 1;
     }
 
-    public static void PrintReport(InductionReport report, TextWriter stdout, TextWriter stderr, CliTheme t, CliTheme et)
+    public static void PrintReport(OrgSpec spec, InductionReport report, InductionOptions options, TextWriter stdout, TextWriter stderr, CliTheme t, CliTheme et)
     {
         if (!report.SolverAvailable)
         {
             stderr.WriteLine($"{et.Fail("[PROVE]")}  UNAVAILABLE — {report.Obligations.FirstOrDefault()?.Detail}");
+            AssuranceReport.Unavailable(stderr, spec);
             stderr.WriteLine(et.Dim("  Nothing was proven unboundedly (this is not a pass). Bounded checks: `aorg verify`."));
             return;
         }
         stdout.WriteLine($"{t.Cyan("[PROVE]")}  {t.Bold(report.OrgName)} — unbounded proofs {t.Dim($"(solver: {report.Solver})")}");
+        AssuranceReport.InductionAssumptions(stdout);
+        AssuranceReport.DeclaredAssumptions(stdout, spec);
+        stdout.WriteLine($"  Solver timeout={options.TimeoutMs}ms; counterexample search depth={options.BmcDepth} (not a proof bound).");
+        if (report.OutsideFragmentReasons.Count > 0)
+            stdout.WriteLine($"  Outside the fuzz-validated fragment: {string.Join("; ", report.OutsideFragmentReasons)}. Check finite scope with `aorg verify`.");
         foreach (var o in report.Obligations)
         {
             var tag = o.Kind switch { "invariant" => "[INDUCT]", "guarantee" => "[GUAR]  ", "assumption" => "[ASSUME]", _ => "[PROVE] " };
+            var label = AssuranceReport.Label(o.Status);
             var status = o.Status switch
             {
-                InductionStatus.Proved => t.Pass("PROVED"),
-                InductionStatus.ProvedWithLemmas => t.Pass("PROVED") + t.Warn(" (with lemmas)"),
-                InductionStatus.Violated => t.Fail("VIOLATED"),
-                InductionStatus.NotInductive => t.Fail("NOT INDUCTIVE"),
-                InductionStatus.Undischarged => t.Fail("UNDISCHARGED"),
-                InductionStatus.Unsupported => t.Warn("UNSUPPORTED"),
-                InductionStatus.Unknown => t.Warn("UNKNOWN"),
-                _ => t.Fail(o.Status.ToString().ToUpperInvariant())
+                InductionStatus.Proved or InductionStatus.ProvedWithLemmas => t.Pass(label) + AssuranceReport.Fragment(o.FuzzValidated),
+                InductionStatus.Unsupported or InductionStatus.Unknown => t.Warn(label),
+                _ => t.Fail(label)
             };
             stdout.WriteLine($"{t.Cyan(tag)} {t.Bold(o.Subject)}: {status} {t.Dim(o.Detail)}");
+            if (o.Covers is { Count: > 0 }) stdout.WriteLine($"  Declarations: {string.Join(", ", o.Covers)}");
+            if (!o.Holds) stdout.WriteLine($"  {AssuranceReport.NextAction(o.Status)}");
             var extra = InductiveInvariantProver.FormatObligation(o);
             if (extra.Length > 0) stdout.Write(extra);
         }
         foreach (var b in report.BoundedOnly)
             stdout.WriteLine($"{t.Cyan("[BOUNDED]")} {t.Dim(b)}");
+        if (report.BoundedOnly.Count > 0)
+            stdout.WriteLine("  Induction did not check these properties; use `aorg verify` for their finite results.");
         foreach (var n in report.Notes)
             stdout.WriteLine($"{t.Cyan("[NOTE]")}   {t.Dim(n)}");
 
         int proved = report.Obligations.Count(o => o.Holds);
-        var summary = $"{proved}/{report.Obligations.Count} obligation(s) proven unboundedly; {report.BoundedOnly.Count} property(ies) bounded-only " +
+        var summary = $"{proved}/{report.Obligations.Count} obligation(s) proven unboundedly; {report.Obligations.Count(o => o.FuzzValidated == true)} fuzz-validated; {report.BoundedOnly.Count} property(ies) bounded-only " +
                       $"({report.SolverQueries} solver queries, {report.ElapsedMs}ms).";
-        if (report.Passed) stdout.WriteLine($"{t.BoldGreen("[OK]")}     {summary}");
+        if (report.Obligations.Count == 0)
+            stdout.WriteLine($"{t.Warn("[NONE]")}   No unbounded obligations. Add a per-actor invariant or message contract.");
+        else if (report.Passed) stdout.WriteLine($"{t.BoldGreen("[OK]")}     {summary}");
         else stderr.WriteLine($"{et.Fail("FAIL:")} {summary}");
     }
 
