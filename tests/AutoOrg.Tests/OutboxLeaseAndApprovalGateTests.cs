@@ -2,6 +2,9 @@ using AutoOrg.Core;
 using AutoOrg.Runtime;
 using AutoOrg.Runtime.Maf;
 using Microsoft.Agents.AI;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.AI;
 using Xunit;
 
@@ -383,6 +386,48 @@ public sealed class GateBoundApprovalTests
     {
         for (var i = 0; i < 100 && broker.ListPending().Count < count; i++) await Task.Delay(20);
         return broker.ListPending();
+    }
+
+    /// <summary>A gate is listed as pending only once its approver notification was delivered, never while it is in flight.</summary>
+    [Fact]
+    public async Task WebhookBroker_ListsAGateOnlyOnceItsApproverWasNotified()
+    {
+        int port;
+        using (var probe = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0))
+        {
+            probe.Start();
+            port = ((System.Net.IPEndPoint)probe.LocalEndpoint).Port;
+        }
+        var received = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var builder = WebApplication.CreateBuilder();
+        builder.WebHost.UseUrls($"http://127.0.0.1:{port}");
+        await using var app = builder.Build();
+        app.MapPost("/notify", async () =>
+        {
+            received.TrySetResult();
+            await release.Task;
+            return Results.Ok();
+        });
+        await app.StartAsync();
+
+        var verifier = new SignedApprovalVerifier("Org", "secret");
+        using var broker = new WebhookHumanApprovalBroker(verifier, $"http://127.0.0.1:{port}/notify", timeout: TimeSpan.FromSeconds(30));
+        var pending = broker.RequestApprovalAsync(Gate("a", "effect_a"));
+        await received.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Empty(broker.ListPending());
+        Assert.Empty(broker.FindPending("corr"));
+
+        release.SetResult();
+        Assert.Single(await WaitPending(broker, 1));
+        Assert.Single(broker.FindPending("corr"));
+        var exp = DateTimeOffset.UtcNow.AddMinutes(5).ToUnixTimeSeconds();
+        Assert.True(broker.TrySubmitSignedDecision(new SignedApprovalDecision("corr", "Gate", "Lead", "hash", "lead@x", true, "ok",
+            verifier.SignGate("corr", "Gate", "a", "Lead", "hash", "effect_a", "lead@x", true, exp))
+            { RequestId = "effect_a", ActorKey = "a", ExpiresAtUnix = exp }, out var err, out _), err);
+        Assert.True((await pending).Approved);
+        Assert.Empty(broker.ListPending());
+        await app.StopAsync();
     }
 
     [Fact]

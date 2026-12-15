@@ -414,6 +414,8 @@ public sealed class WebhookHumanApprovalBroker : IHumanApprovalHandler, IDisposa
     private readonly TimeSpan _timeout;
     private readonly HttpClient _http = new() { Timeout = TimeSpan.FromSeconds(15) };
     private readonly ConcurrentDictionary<string, (HumanApprovalRequest Request, TaskCompletionSource<HumanApprovalDecision> Tcs)> _pending = new(StringComparer.Ordinal);
+    /// <summary>Gates whose approver notification was delivered: only these are listed as pending.</summary>
+    private readonly ConcurrentDictionary<string, TaskCompletionSource<HumanApprovalDecision>> _announced = new(StringComparer.Ordinal);
 
     public WebhookHumanApprovalBroker(
         SignedApprovalVerifier verifier,
@@ -427,17 +429,24 @@ public sealed class WebhookHumanApprovalBroker : IHumanApprovalHandler, IDisposa
         _timeout = timeout ?? TimeSpan.FromMinutes(30);
     }
 
+    /// <summary>
+    /// Gates awaiting a decision whose approver has been notified. A gate whose notification is still in flight (or
+    /// failed, which ends the request) is not listed yet, so a listed gate is always one the approver was told about.
+    /// </summary>
     public IReadOnlyList<HumanApprovalRequest> ListPending()
-        => _pending.Values.Select(v => v.Request).ToList();
+        => _pending.Values.Where(Announced).Select(v => v.Request).ToList();
+
+    private bool Announced((HumanApprovalRequest Request, TaskCompletionSource<HumanApprovalDecision> Tcs) gate)
+        => _announced.TryGetValue(gate.Request.GateId, out var tcs) && ReferenceEquals(tcs, gate.Tcs);
 
     /// <summary>
     /// Pending gates addressed by <paramref name="id"/>: the gate whose <see cref="HumanApprovalRequest.GateId"/> matches,
     /// otherwise every gate in that correlation (legacy callbacks addressed gates by correlation id).
     /// </summary>
     public IReadOnlyList<HumanApprovalRequest> FindPending(string id)
-        => _pending.TryGetValue(id, out var gate)
+        => _pending.TryGetValue(id, out var gate) && Announced(gate)
             ? [gate.Request]
-            : _pending.Values.Select(v => v.Request).Where(r => r.CorrelationId == id).ToList();
+            : _pending.Values.Where(Announced).Select(v => v.Request).Where(r => r.CorrelationId == id).ToList();
 
     public async Task<HumanApprovalDecision> RequestApprovalAsync(HumanApprovalRequest request, CancellationToken ct = default)
     {
@@ -501,6 +510,7 @@ public sealed class WebhookHumanApprovalBroker : IHumanApprovalHandler, IDisposa
                 using var resp = await _http.PostAsync(_notifyWebhookUrl, content, ct).ConfigureAwait(false);
                 resp.EnsureSuccessStatusCode();
             }
+            _announced[gateId] = tcs;
 
             using var timeoutCts = new CancellationTokenSource(_timeout);
             using var regCancel = ct.Register(() => tcs.TrySetCanceled(ct));
@@ -511,6 +521,7 @@ public sealed class WebhookHumanApprovalBroker : IHumanApprovalHandler, IDisposa
         }
         finally
         {
+            _announced.TryRemove(new KeyValuePair<string, TaskCompletionSource<HumanApprovalDecision>>(gateId, tcs));
             _pending.TryRemove(new KeyValuePair<string, (HumanApprovalRequest, TaskCompletionSource<HumanApprovalDecision>)>(gateId, entry));
         }
     }

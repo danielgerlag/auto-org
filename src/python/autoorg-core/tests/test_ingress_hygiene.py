@@ -158,3 +158,41 @@ def test_ingress_server_404s_bad_targets_and_derives_keyless_signed_envelope_ids
         assert _post(srv.base_url, "/ingress/External/Ping", raw, None, "") == 404
         assert _post(srv.base_url, "/ingress/Echo/Ping", raw, None, "") == 202
     assert [c["envelope_id"] for c in unsigned.calls] == [None]
+
+
+def test_webhook_broker_lists_a_gate_only_once_its_approver_was_notified():
+    """.NET `WebhookBroker_ListsAGateOnlyOnceItsApproverWasNotified`."""
+    from autoorg_core.ingress import WebhookApprovalBroker
+    received, release = threading.Event(), threading.Event()
+
+    class Notify(BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            received.set()
+            release.wait(10)
+            self.send_response(200)
+            self.end_headers()
+
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Notify)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        broker = WebhookApprovalBroker(SignedApprovalVerifier("Org", "secret"),
+                                       f"http://127.0.0.1:{server.server_address[1]}/notify", timeout_sec=1.0)
+        gate = {"correlation_id": "corr", "actor": "Gate", "actor_key": "a", "role": "Lead", "bound_hash": "hash",
+                "request_id": "effect_a"}
+        waiter = threading.Thread(target=broker.request_approval, args=(gate,))
+        waiter.start()
+        assert received.wait(10)
+        assert broker.list_pending() == []
+        release.set()
+        deadline = time.monotonic() + 5
+        while not broker.list_pending() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert [g["request_id"] for g in broker.list_pending()] == ["effect_a"]
+        waiter.join(10)
+        assert broker.list_pending() == []
+    finally:
+        server.shutdown()

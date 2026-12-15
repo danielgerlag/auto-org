@@ -409,10 +409,13 @@ class WebhookApprovalBroker:
         self._timeout_sec = timeout_sec
         self._lock = threading.Lock()
         self._pending: dict[str, tuple[dict[str, Any], threading.Event, dict[str, Any]]] = {}
+        # Gates whose approver notification was delivered: only these are listed as pending.
+        self._announced: dict[str, threading.Event] = {}
 
     def list_pending(self) -> list[dict[str, Any]]:
+        """Gates awaiting a decision whose approver has been notified (never one whose notification is in flight)."""
         with self._lock:
-            return [dict(req) for req, _, _ in self._pending.values()]
+            return [dict(req) for gate_id, (req, ev, _) in self._pending.items() if self._announced.get(gate_id) is ev]
 
     def __call__(self, req: dict[str, Any]) -> dict[str, Any]:
         return self.request_approval(req)
@@ -438,6 +441,8 @@ class WebhookApprovalBroker:
                 r = Request(self._notify_url, data=raw, headers={"Content-Type": "application/json"}, method="POST")
                 with urlopen(r, timeout=15):
                     pass
+            with self._lock:
+                self._announced[gate_id] = ev
 
             signaled = ev.wait(timeout=self._timeout_sec)
             if not signaled or "decision" not in result_box:
@@ -445,6 +450,8 @@ class WebhookApprovalBroker:
             return result_box["decision"]
         finally:
             with self._lock:
+                if self._announced.get(gate_id) is ev:
+                    self._announced.pop(gate_id, None)
                 if self._pending.get(gate_id, (None, None))[1] is ev:
                     self._pending.pop(gate_id, None)
 
