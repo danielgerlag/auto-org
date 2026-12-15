@@ -289,6 +289,83 @@ public sealed class ProofCertificateTests
         Assert.Throws<OrgBundleIntegrityException>(() => noProof.VerifyIntegrity(ProofPolicy.StrictFormal, ProofTrustOptions.None.WithReverification()));
     }
 
+    private static string PreCertificateBundleJson()
+        => File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "..", "tests", "fixtures", "bundles", "pre-certificate-desk.orgir.json"));
+
+    private static (string Contract, string Law) LegacyCrlfHashes(OrgSpec spec)
+        => ((string, string))typeof(OrgBundle).GetMethod("ComputeLegacyCrlfHashes", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!
+            .Invoke(null, [spec])!;
+
+    // What `aorg build` wrote before proof certificates: an unsigned dev_bfs summary.
+    private static string UnsignedDevBundleJson(string src, string? rawSource = null)
+        => OrgBundle.Build(AorgParser.Parse(src), rawSource ?? src, new ProofAttestation("dev_bfs", true, 1, 1, [], "test")).ToManifestJson();
+
+    private static string WithLegacyCrlfHashes(string manifestJson)
+    {
+        var node = JsonNode.Parse(manifestJson)!.AsObject();
+        var (contract, law) = LegacyCrlfHashes(OrgBundle.FromManifestJson(manifestJson, ProofPolicy.UnsafeUnverified).Spec);
+        node["contractSha256"] = contract;
+        node["lawSha256"] = law;
+        return node.ToJsonString();
+    }
+
+    [Fact]
+    public void StrictFormal_ReverifyOnLoad_AcceptsBundlesBuiltBeforeThisVersion()
+    {
+        var reverify = ProofTrustOptions.None.WithReverification();
+        var preCert = PreCertificateBundleJson();
+        // The fixture was written by the old serializer (`"costUsd": 0` for a double), so its `ir` bytes no longer match
+        // what the current serializer writes for the same spec.
+        Assert.Contains("\"costUsd\": 0\n", preCert.Replace("\r\n", "\n"));
+        var dev = OrgBundle.FromManifestJson(preCert, ProofPolicy.DevBfs);
+        Assert.NotEqual(OrgBundle.ComputeIrSha256(dev.Spec), dev.GetProofDigests().IrSha256);
+
+        var loaded = OrgBundle.FromManifestJson(preCert, ProofPolicy.StrictFormal, reverify);
+        var ex = Assert.Throws<OrgBundleIntegrityException>(() => OrgBundle.FromManifestJson(preCert, ProofPolicy.StrictFormal, ProofTrustOptions.None));
+        Assert.Contains("enable on-load re-verification", ex.Message);
+
+        // The same bundle built on Windows (legacy CRLF canonical hashes), and a fresh one with legacy hashes.
+        foreach (var legacyJson in new[] { WithLegacyCrlfHashes(preCert), WithLegacyCrlfHashes(UnsignedDevBundleJson(Spec)) })
+        {
+            var legacy = OrgBundle.FromManifestJson(legacyJson, ProofPolicy.DevBfs);
+            Assert.NotEqual(OrgBundle.ComputeHashes(legacy.Spec).ContractSha256, legacy.ContractSha256);
+            OrgBundle.FromManifestJson(legacyJson, ProofPolicy.StrictFormal, reverify);
+
+            // Upgrade: the same spec rebuilt by the current `aorg build` hot-swaps over the running legacy bundle.
+            var rebuilt = OrgBundle.Build(legacy.Spec, legacy.RawSource);
+            Assert.True(rebuilt.CanHotSwapFrom(legacy, ProofPolicy.StrictFormal, reverify, out var reason), reason);
+        }
+        Assert.True(OrgBundle.Build(loaded.Spec, loaded.RawSource).CanHotSwapFrom(loaded, ProofPolicy.StrictFormal, reverify, out var r), r);
+    }
+
+    [Fact]
+    public void StrictFormal_ReverifyOnLoad_StillRejectsTamperingAndUnprovenOrForeignCertificates()
+    {
+        var reverify = ProofTrustOptions.None.WithReverification();
+        var legacyJson = WithLegacyCrlfHashes(UnsignedDevBundleJson(Spec));
+
+        // IR edited without recomputing hashes (the `require` guard dropped): integrity fails before re-verification runs.
+        var stale = JsonNode.Parse(legacyJson)!.AsObject();
+        stale["ir"]!["actors"]![0]!["handlers"]![0]!["body"]!.AsArray().RemoveAt(0);
+        var ex = Assert.Throws<OrgBundleIntegrityException>(() => OrgBundle.FromManifestJson(stale.ToJsonString(), ProofPolicy.StrictFormal, reverify));
+        Assert.Contains("sha256 mismatch for 'CertDesk'", ex.Message);
+
+        // Verify block stripped from the IR with hashes recomputed, while rawSource still shows it: the executed IR is
+        // what gets re-verified, and it has no proof.
+        var noVerifySrc = Spec[..Spec.IndexOf("  verify PayProof", StringComparison.Ordinal)] + "}\n";
+        var stripped = WithLegacyCrlfHashes(UnsignedDevBundleJson(noVerifySrc, rawSource: Spec));
+        ex = Assert.Throws<OrgBundleIntegrityException>(() => OrgBundle.FromManifestJson(stripped, ProofPolicy.StrictFormal, reverify));
+        Assert.Contains("re-verification: tier is 'dev_bfs'", ex.Message);
+        Assert.DoesNotContain("enable on-load re-verification", ex.Message);
+
+        // A re-verifier's certificate must prove the spec that executes, not some other spec.
+        var other = ProofCertifier.Certify(AorgParser.Parse(Spec.Replace("amount > 100", "amount > 900"))).Certificate!;
+        ex = Assert.Throws<OrgBundleIntegrityException>(() => OrgBundle.FromManifestJson(legacyJson, ProofPolicy.StrictFormal,
+            ProofTrustOptions.None with { Reverifier = _ => other }));
+        Assert.Contains("law_sha256 mismatch", ex.Message);
+        Assert.Contains("ir_sha256 mismatch", ex.Message);
+    }
+
     [Fact]
     public void DevBfs_RejectsCertificateIssuedForDifferentLaw()
     {
@@ -354,8 +431,7 @@ public sealed class ProofCertificateTests
         Assert.Equal(expected, contract);
 
         // A bundle built on Windows before the fix carries CRLF-canonical hashes; it still loads and hot-swaps with LF ones.
-        var legacy = ((string, string))typeof(OrgBundle).GetMethod("ComputeLegacyCrlfHashes", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!
-            .Invoke(null, [spec])!;
+        var legacy = LegacyCrlfHashes(spec);
         Assert.NotEqual(contract, legacy.Item1);
         Assert.NotEqual(law, legacy.Item2);
         var lf = OrgBundle.Build(spec, src);
@@ -432,6 +508,12 @@ public sealed class ProofCertificateTests
             Assert.Contains("REJECTED", errRej);
             var (rcRev, _, errRev) = await RunCliAsync(["verify-bundle", Path.Combine(tmp, "unsigned.orgir.json"), "--reverify"]);
             Assert.True(rcRev == 0, errRev);
+
+            var preCertFile = Path.Combine(tmp, "pre-certificate.orgir.json");
+            await File.WriteAllTextAsync(preCertFile, PreCertificateBundleJson());
+            var (rcPre, outPre, errPre) = await RunCliAsync(["verify-bundle", preCertFile, "--policy", "strict", "--reverify"]);
+            Assert.True(rcPre == 0, errPre);
+            Assert.Contains("ACCEPTED", outPre);
         }
         finally
         {

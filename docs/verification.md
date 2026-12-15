@@ -373,6 +373,8 @@ The manifest carries it as `attestation.certificate`, an unsigned, readable copy
 3. Require the signed certificate's `contractSha256`, `lawSha256`, `irSha256`, and `abstractionSha256` to match the bundle. `irSha256` covers everything the runtime executes, so editing the IR and recomputing `contractSha256`/`lawSha256` still fails. `abstractionSha256` covers the `verify` bounds, which `law_sha256` intentionally excludes. Widening or narrowing a bound invalidates the certificate without changing the law hash used for hot-swap.
 4. Require `tier == "strict_formal"` and zero blockers (table above).
 
+With on-load re-verification instead of a signature (steps 2 and 3), the runtime derives the certificate itself from the spec it is about to execute, after step 1 has checked the claimed hashes against that spec. That certificate binds to hashes recomputed from the spec, not to the manifest's claimed `contractSha256`/`lawSha256` or its original `ir` bytes. So bundles built by earlier versions still re-verify: those with legacy CRLF hashes, and those whose `ir` spells a whole-number double as `0` rather than `0.0`.
+
 A manifest with duplicate top-level properties is rejected so the hashed `ir` is the executed `ir`.
 
 ### Canonical hashes
@@ -386,7 +388,7 @@ A manifest with duplicate top-level properties is rejected so the hashed `ir` is
 
 Bundle manifests write every double with a fraction (`2.0`, never `2`), and both runtimes read `2` as an `Int` and `2.0` as a `Float`, so a `Float` literal or bound keeps its type through a bundle. The law hash likewise renders a whole-number `Float` literal as `5.0`. Hashes changed only for specs with whole-number `Float` literals or `Float` bounds.
 
-All hashes are platform-independent. Contract and law canonical lines always end in `\n`, source text is normalized to LF before tokenizing (so multi-line directives don't change `law_sha256` with the checkout's line endings), and manifests use `\n`. Bundles built on Windows before this (legacy CRLF canonical hashes) still load in .NET and Python, and hot-swap compares canonical hashes, so a bundle rebuilt on another OS is not reported as a contract change.
+All hashes are platform-independent. Contract and law canonical lines always end in `\n`, source text is normalized to LF before tokenizing (so multi-line directives don't change `law_sha256` with the checkout's line endings), and manifests use `\n`. Bundles built on Windows before this (legacy CRLF canonical hashes) still load in .NET and Python, and hot-swap in both runtimes compares contract hashes recomputed from each bundle's IR, so a bundle rebuilt on another OS or by a newer `aorg build` is not reported as a contract change.
 
 ### Signing and trusting keys
 

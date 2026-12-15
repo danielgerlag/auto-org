@@ -301,7 +301,7 @@ public sealed record OrgBundle(
             catch (Exception ex) { reasons.Add($"re-verification failed: {ex.Message}"); }
             if (local is not null)
             {
-                var bindErrors = CertificateBindingErrors(local);
+                var bindErrors = ReverifiedCertificateErrors(local);
                 if (bindErrors.Count == 0) return;
                 reasons.Add($"re-verification: {string.Join("; ", bindErrors)}");
             }
@@ -310,19 +310,39 @@ public sealed record OrgBundle(
         if (reasons.Count == 0)
             reasons.Add("no trusted proof keys are configured and on-load re-verification is disabled");
 
+        var remedy = trust.Reverifier is null
+            ? "sign with `aorg build --sign-key` and trust the public key, or enable on-load re-verification."
+            : "sign with `aorg build --sign-key` and trust the public key, or fix the blockers re-verification reported.";
         throw new OrgBundleIntegrityException(
             $"OrgBundle '{Spec.Name}' rejected under ProofPolicy.StrictFormal: {string.Join(" | ", reasons)}. " +
-            "Unsigned tier claims are never trusted; sign with `aorg build --sign-key` and trust the public key, or enable on-load re-verification.");
+            $"Unsigned tier claims are never trusted; {remedy}");
     }
 
     /// <summary>Checks that a certificate proves exactly this bundle and supports `strict_formal`.</summary>
     public IReadOnlyList<string> CertificateBindingErrors(ProofCertificate cert)
     {
-        var errors = new List<string>();
         var (ir, abstraction) = GetProofDigests();
+        return BindingErrors(cert, ContractSha256, LawSha256, ir, abstraction);
+    }
+
+    /// <summary>
+    /// Checks a certificate the trusted re-verifier derived from <see cref="Spec"/> on load. It proves the spec that
+    /// executes, so it binds to hashes recomputed from <see cref="Spec"/>, not to what the manifest claims: a legacy
+    /// CRLF contract/law hash or IR bytes written by an older serializer (<c>0</c> for a double, now <c>0.0</c>) are
+    /// already checked against <see cref="Spec"/> by <see cref="VerifyIntegrity(ProofPolicy, ProofTrustOptions?)"/>.
+    /// </summary>
+    private IReadOnlyList<string> ReverifiedCertificateErrors(ProofCertificate cert)
+    {
+        var (contract, law) = ComputeHashes(Spec);
+        return BindingErrors(cert, contract, law, ComputeIrSha256(Spec), ComputeAbstractionSha256(Spec));
+    }
+
+    private IReadOnlyList<string> BindingErrors(ProofCertificate cert, string contractSha256, string lawSha256, string ir, string abstraction)
+    {
+        var errors = new List<string>();
         if (!string.Equals(cert.OrgName, Spec.Name, StringComparison.Ordinal)) errors.Add($"issued for org '{cert.OrgName}'");
-        if (!string.Equals(cert.ContractSha256, ContractSha256, StringComparison.Ordinal)) errors.Add("contract_sha256 mismatch");
-        if (!string.Equals(cert.LawSha256, LawSha256, StringComparison.Ordinal)) errors.Add("law_sha256 mismatch");
+        if (!string.Equals(cert.ContractSha256, contractSha256, StringComparison.Ordinal)) errors.Add("contract_sha256 mismatch");
+        if (!string.Equals(cert.LawSha256, lawSha256, StringComparison.Ordinal)) errors.Add("law_sha256 mismatch");
         if (!string.Equals(cert.IrSha256, ir, StringComparison.Ordinal)) errors.Add("ir_sha256 mismatch (IR was modified after proving)");
         if (!string.Equals(cert.AbstractionSha256, abstraction, StringComparison.Ordinal)) errors.Add("abstraction_sha256 mismatch (verify bounds changed)");
         if (!string.Equals(cert.Tier, ProofTiers.StrictFormal, StringComparison.Ordinal)) errors.Add($"tier is '{cert.Tier}'");
