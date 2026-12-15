@@ -49,6 +49,8 @@ public sealed record VerificationReport(
     IReadOnlyList<string>? Reductions = null,
     IReadOnlyDictionary<string, double>? CounterexampleTunables = null)
 {
+    /// <summary>Zero-based index in the failed block's invariants or temporals, according to FailureKind.</summary>
+    public int? ViolatedPropertyIndex { get; init; }
     public IReadOnlyDictionary<string, string>? EffectiveLimits { get; init; }
     public bool ExploredAllStates => Passed || FailureKind is "Vacuity" or "TemporalLiveness";
 }

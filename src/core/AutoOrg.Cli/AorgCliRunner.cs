@@ -584,7 +584,7 @@ public static class AorgCliRunner
         {
             foreach (var f in result.Failures) stderr.WriteLine(et.Fail(f));
             if (result.FailedModel is { } model)
-                AssuranceReport.Model(stderr, spec.Verifications.First(v => v.Name == model.VerifyName), model);
+                AssuranceReport.Model(stderr, model.Verify, model.Report);
             if (result.FailedInduction is { } induction)
             {
                 if (spec.Verifications.Count > 0)

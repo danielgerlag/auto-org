@@ -268,6 +268,59 @@ public sealed class ProofCertificateTests
     }
 
     [Fact]
+    public void BoundedResults_AttributeViolationToSecondSameNamedTemporal()
+    {
+        var spec = AorgParser.Parse(ProgressSpec.Replace("temporal Finishes:", "temporal Starts:")
+            .Replace("!j.started || j.done", "j.done"));
+        var verify = spec.Verifications.Single();
+        var report = OrgModelChecker.Verify(spec, verify);
+        Assert.Equal("TemporalLiveness", report.FailureKind);
+        Assert.Collection(ProofCertifier.BoundedResults(verify, report),
+            first => Assert.Equal("proved", first.Result),
+            second => Assert.Equal("violated", second.Result));
+        Assert.Equal("j.done", OrgModelChecker.ExplainViolation(spec, verify, report)!.Expression);
+    }
+
+    [Theory]
+    [InlineData("a.total > 0")]
+    [InlineData("a.total < 100")]
+    public void BoundedResults_AttributeViolationToSecondSameNamedInvariant(string predicate)
+    {
+        var spec = AorgParser.Parse(Spec.Replace("a.total >= 0",
+            $"a.total >= 0\n    invariant NonNeg: always forall a in PayActor: {predicate}"));
+        var verify = spec.Verifications.Single();
+        var report = OrgModelChecker.Verify(spec, verify);
+        Assert.Equal("SafetyInvariant", report.FailureKind);
+        Assert.Collection(ProofCertifier.BoundedResults(verify, report),
+            first => Assert.Equal("skipped", first.Result),
+            second => Assert.Equal("violated", second.Result));
+        Assert.Equal(predicate, OrgModelChecker.ExplainViolation(spec, verify, report)!.Expression);
+    }
+
+    [Fact]
+    public async Task Cli_BuildReportsTheFailingSameNamedVerifyBlock()
+    {
+        var tmp = Directory.CreateTempSubdirectory("aorg-duplicate-block-");
+        try
+        {
+            var path = Path.Combine(tmp.FullName, "jobs.aorg");
+            await File.WriteAllTextAsync(path, ProgressSpec.Replace("verify Jobs {", """
+                verify Jobs {
+                  bounds { Id: {"First"} }
+                  invariant Ready: always forall j in Job: !j.started
+                }
+                verify Jobs {
+                """).Replace("!j.started || j.done", "j.done"));
+            var result = await RunCliAsync(["build", path]);
+            Assert.Equal(1, result.Code);
+            Assert.Contains("Id={J1}", result.Stderr);
+            Assert.Contains("Jobs.Finishes (temporal, bfs, exhaustive finite): VIOLATED", result.Stderr);
+            Assert.DoesNotContain("Jobs.Ready", result.Stderr);
+        }
+        finally { tmp.Delete(recursive: true); }
+    }
+
+    [Fact]
     public async Task AorgCli_GlobalTemporalInitialWin_WarnsOrFailsAccordingToPolicy()
     {
         var tmp = Directory.CreateTempSubdirectory("aorg-temporal-");

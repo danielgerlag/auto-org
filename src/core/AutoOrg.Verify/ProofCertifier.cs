@@ -9,7 +9,7 @@ namespace AutoOrg.Verify;
 public sealed record ProofCertificationResult(ProofCertificate? Certificate, IReadOnlyList<string> Failures)
 {
     public bool Passed => Certificate is not null && Failures.Count == 0;
-    public VerificationReport? FailedModel { get; init; }
+    public (VerifyDecl Verify, VerificationReport Report)? FailedModel { get; init; }
     public InductionReport? FailedInduction { get; init; }
 }
 
@@ -79,7 +79,7 @@ public static class ProofCertifier
             if (!rep.Passed)
             {
                 failures.Add($"[MODEL FAIL] {v.Name}: [{rep.FailureKind}] {rep.ViolatedProperty}");
-                return new(null, failures) { FailedModel = rep };
+                return new(null, failures) { FailedModel = (v, rep) };
             }
             bfsStates += rep.ExploredStates;
             bfsTrans += rep.TransitionsExplored;
@@ -239,23 +239,24 @@ public static class ProofCertifier
         var coverage = rep.Coverage ?? throw new InvalidOperationException($"Missing BFS coverage for {v.Name}.");
         // Entries read "<Name> (vacuous: ...)"; invariant names are identifiers.
         var vacuous = coverage.VacuousInvariants.Select(entry => entry.Split(' ', 2)[0]).ToHashSet(StringComparer.Ordinal);
-        foreach (var i in v.Invariants)
+        for (int index = 0; index < v.Invariants.Count; index++)
         {
+            var i = v.Invariants[index];
             var result = vacuous.Contains(i.Name) ? ProofPropertyResults.Vacuous
-                : rep.FailureKind == "SafetyInvariant" && rep.ViolatedProperty == i.Name ? ProofPropertyResults.Violated
+                : rep.FailureKind == "SafetyInvariant" && rep.ViolatedPropertyIndex == index ? ProofPropertyResults.Violated
                 : rep.ExploredAllStates ? ProofPropertyResults.Proved
                 : ProofPropertyResults.Skipped;
             yield return new(v.Name, i.Name, "invariant", result, "bfs");
         }
         // Liveness checks run in declaration order after BFS and stop at the first witness.
-        bool checking = rep.ExploredAllStates;
+        bool checking = rep.ExploredAllStates && (rep.FailureKind != "TemporalLiveness" || rep.ViolatedPropertyIndex.HasValue);
         for (int index = 0; index < v.Temporals.Count; index++)
         {
             var t = v.Temporals[index];
             var initial = coverage.VacuousTemporals.FirstOrDefault(x => x.Index == index);
             var result = initial is not null ? ProofPropertyResults.Vacuous
                 : !checking ? ProofPropertyResults.Skipped
-                : rep.FailureKind == "TemporalLiveness" && rep.ViolatedProperty == t.Name ? ProofPropertyResults.Violated
+                : rep.FailureKind == "TemporalLiveness" && rep.ViolatedPropertyIndex == index ? ProofPropertyResults.Violated
                 : ProofPropertyResults.Proved;
             yield return new(v.Name, t.Name, "temporal", result, "bfs")
             {
