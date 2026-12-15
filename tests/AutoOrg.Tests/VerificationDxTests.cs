@@ -216,6 +216,11 @@ public sealed class VerificationDxTests
         Assert.Equal("<<{k: \"K1\"}, {k: \"K2\"}>>", cx.Steps[0].State!.Globals["queue"]);
         Assert.Equal(cx.InitialState.Actors["A"]["K1"]["n"], cx.Steps[1].State!.Actors["A"]["K1"]["n"]);
         Assert.Null(TlcTraceParser.Parse("Model checking completed. No error has been found."));
+
+        // TLC releases since 2026.12 name the violated property; it is still a liveness lasso.
+        var named = TlcTraceParser.Parse(output.Replace("Temporal properties were violated", "Temporal property Prop_Live was violated"))!;
+        Assert.Equal("TemporalLiveness", named.FailureKind);
+        Assert.Equal(0, named.LoopStartIndex);
     }
 
     private const string PingPong = """

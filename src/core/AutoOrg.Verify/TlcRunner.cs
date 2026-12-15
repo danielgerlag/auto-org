@@ -36,7 +36,9 @@ public static partial class TlcRunner
     [GeneratedRegex(@"(\d+)\s+states generated,\s+(\d+)\s+distinct states found")]
     private static partial Regex StatesRegex();
 
-    [GeneratedRegex(@"Error:\s+(Invariant \S+ is violated|Temporal properties were violated|Action property \S+ is violated|Deadlock reached)[^\r\n]*")]
+    // TLC releases since 2026.12 name the property ("Temporal property P was violated") instead of the older
+    // "Temporal properties were violated"; both mean a liveness violation.
+    [GeneratedRegex(@"Error:\s+(Invariant \S+ is violated|Temporal properties were violated|Temporal property \S+ was violated|Action property \S+ is violated|Deadlock reached)[^\r\n]*")]
     private static partial Regex ErrorRegex();
 
     // TLC's exit codes for a property violation (EC.ExitStatus): deadlock, safety, liveness.
