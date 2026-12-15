@@ -281,6 +281,43 @@ public sealed class RecurringSemanticsTests
         Assert.DoesNotContain(limited.Warnings!, w => w.Contains("never occurred"));
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void FailedMonitorDoesNotBorrowTheLegacyTemporalIndex(bool loop)
+    {
+        var source = Mixed.Replace("whenever false eventually j.active", "whenever j.active eventually !j.active");
+        if (loop)
+            source = source.Replace("active = true }", "active = true emit End(s.id) -> Job } on e: End from Job { emit End(e.id) -> Job }");
+        var spec = AorgParser.Parse(source);
+        var verify = spec.Verifications.Single();
+        var report = OrgModelChecker.Verify(spec, verify);
+        Assert.Equal(loop, report.ExploredAllStates);
+        Assert.Null(report.ViolatedPropertyIndex);
+        Assert.Equal("Idle", report.MonitorViolation!.Property);
+        var results = ProofCertifier.BoundedResults(verify, report).ToDictionary(p => p.Name);
+        Assert.Equal("violated", results["Idle"].Result);
+        Assert.Equal(loop ? 2 : (int?)null, results["Idle"].TriggerCount);
+        Assert.Equal(loop ? "proved" : "skipped", results["Started"].Result);
+        Assert.Equal(loop ? false : (bool?)null, results["Started"].HoldsInitially);
+        Assert.Equal(loop ? "proved" : "skipped", results["Order"].Result);
+    }
+
+    [Fact]
+    public void LegacyWitnessSkipsUnexaminedResponseCyclesEvenWithPositiveCoverage()
+    {
+        var spec = AorgParser.Parse(Mixed.Replace("temporal Immediate:", "temporal Started: eventually false temporal Immediate:"));
+        var verify = spec.Verifications.Single();
+        var report = OrgModelChecker.Verify(spec, verify);
+        Assert.Equal(1, report.ViolatedPropertyIndex);
+        Assert.Collection(ProofCertifier.BoundedResults(verify, report),
+            first => Assert.Equal("proved", first.Result),
+            second => Assert.Equal("violated", second.Result),
+            triggered => Assert.True(triggered is { Result: "skipped", TriggerCount: 2 }),
+            idle => Assert.True(idle is { Result: "vacuous", TriggerCount: 0 }),
+            order => Assert.True(order is { Result: "vacuous", TriggerCount: 0 }));
+    }
+
     [Fact]
     public void InitialTriggerAndUnsupportedEnginesCannotDisappear()
     {

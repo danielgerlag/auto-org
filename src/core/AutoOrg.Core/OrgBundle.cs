@@ -52,6 +52,13 @@ public sealed record ProofAttestation(
 
 public sealed class OrgBundleIntegrityException(string message) : Exception(message);
 
+/// <summary>Evidence actually accepted under StrictFormal, not the manifest's unsigned certificate copy.</summary>
+public abstract record AcceptedProof(ProofCertificate Certificate)
+{
+    public sealed record Signed(ProofCertificate Certificate, string KeyId) : AcceptedProof(Certificate);
+    public sealed record Reverified(ProofCertificate Certificate, string? SignatureFailure) : AcceptedProof(Certificate);
+}
+
 public sealed record OrgBundle(
     OrgSpec Spec,
     string RawSource,
@@ -295,6 +302,9 @@ public sealed record OrgBundle(
     /// <see cref="ProofTrustOptions.FromEnvironment"/> is used.
     /// </summary>
     public void VerifyIntegrity(ProofPolicy policy, ProofTrustOptions? trust)
+        => CheckIntegrity(policy, trust);
+
+    private AcceptedProof? CheckIntegrity(ProofPolicy policy, ProofTrustOptions? trust)
     {
         var (expectedContract, expectedLaw) = ComputeHashes(Spec);
         if (!string.Equals(ContractSha256, expectedContract, StringComparison.Ordinal) || !string.Equals(LawSha256, expectedLaw, StringComparison.Ordinal))
@@ -315,7 +325,7 @@ public sealed record OrgBundle(
             throw new OrgBundleIntegrityException(
                 $"OrgBundle '{Spec.Name}' failed static checks: {string.Join("; ", staticErrors.Select(e => $"{e.Code}:{e.Message}"))}");
 
-        if (policy == ProofPolicy.UnsafeUnverified) return;
+        if (policy == ProofPolicy.UnsafeUnverified) return null;
 
         if (policy == ProofPolicy.StrictFormal)
         {
@@ -325,8 +335,7 @@ public sealed record OrgBundle(
             {
                 throw new OrgBundleIntegrityException($"OrgBundle '{Spec.Name}' rejected under ProofPolicy.StrictFormal: cannot load {ProofTrustOptions.TrustedKeysEnvVar}: {ex.Message}");
             }
-            VerifyStrictFormal(effective);
-            return;
+            return VerifyStrictFormal(effective);
         }
 
         if (Attestation is null || !Attestation.Passed)
@@ -338,15 +347,16 @@ public sealed record OrgBundle(
                 || !string.Equals(cert.LawSha256, LawSha256, StringComparison.Ordinal)))
             throw new OrgBundleIntegrityException(
                 $"OrgBundle '{Spec.Name}' rejected under ProofPolicy.{policy}: the attestation certificate was issued for a different contract/law.");
+        return null;
     }
 
-    private void VerifyStrictFormal(ProofTrustOptions trust)
+    private AcceptedProof VerifyStrictFormal(ProofTrustOptions trust)
     {
         var reasons = new List<string>();
 
         if (trust.TrustedKeys.Count > 0 || Attestation?.Envelope is not null)
         {
-            var signed = ProofSigning.TryOpen(Attestation?.Envelope, trust.TrustedKeys, out var sigError);
+            var signed = ProofSigning.TryOpen(Attestation?.Envelope, trust.TrustedKeys, out var sigError, out var keyId);
             if (signed is null)
             {
                 reasons.Add($"signature: {sigError}");
@@ -354,7 +364,7 @@ public sealed record OrgBundle(
             else
             {
                 var bindErrors = CertificateBindingErrors(signed, trust.MinVerifierVersion);
-                if (bindErrors.Count == 0) return;
+                if (bindErrors.Count == 0) return new AcceptedProof.Signed(signed, keyId);
                 reasons.Add($"signed certificate: {string.Join("; ", bindErrors)}");
             }
         }
@@ -367,7 +377,7 @@ public sealed record OrgBundle(
             if (local is not null)
             {
                 var bindErrors = ReverifiedCertificateErrors(local, trust.MinVerifierVersion);
-                if (bindErrors.Count == 0) return;
+                if (bindErrors.Count == 0) return new AcceptedProof.Reverified(local, reasons.FirstOrDefault());
                 reasons.Add($"re-verification: {string.Join("; ", bindErrors)}");
             }
         }
@@ -501,6 +511,9 @@ public sealed record OrgBundle(
     public static OrgBundle FromManifestJson(string json, ProofPolicy policy) => FromManifestJson(json, policy, null);
 
     public static OrgBundle FromManifestJson(string json, ProofPolicy policy, ProofTrustOptions? trust)
+        => FromManifestJson(json, policy, trust, out _);
+
+    public static OrgBundle FromManifestJson(string json, ProofPolicy policy, ProofTrustOptions? trust, out AcceptedProof? accepted)
     {
         JsonDocument doc;
         try { doc = JsonDocument.Parse(json); }
@@ -549,7 +562,7 @@ public sealed record OrgBundle(
             }
 
             var bundle = new OrgBundle(spec, dto.RawSource, dto.ContractSha256, dto.LawSha256, dto.Attestation);
-            bundle.VerifyIntegrity(policy, trust);
+            accepted = bundle.CheckIntegrity(policy, trust);
             return bundle;
         }
     }
