@@ -513,8 +513,10 @@ public class PostgresBackpressureAndHttpErrorTests
                 : inner.FindAsync(scope, requestId, ct);
         public Task<DeferredApprovalRecord?> TryClaimAsync(string scope, string requestId, bool approved, CancellationToken ct)
             => inner.TryClaimAsync(scope, requestId, approved, ct);
-        public Task<DeferredApprovalRecord?> TryClaimExpiredAsync(string scope, string requestId, DateTimeOffset now, CancellationToken ct)
-            => inner.TryClaimExpiredAsync(scope, requestId, now, ct);
+        public Task<DeferredApprovalRecord?> TryResolveExpiredAsync(string scope, string requestId, DateTimeOffset now, DeferredApprovalRecord? replacement, CancellationToken ct)
+            => inner.TryResolveExpiredAsync(scope, requestId, now, replacement, ct);
+        public Task BackfillExpiresAtAsync(string scope, IReadOnlyDictionary<string, TimeSpan> roleSlas, CancellationToken ct)
+            => inner.BackfillExpiresAtAsync(scope, roleSlas, ct);
         public Task ReleaseClaimAsync(string scope, string requestId, CancellationToken ct)
             => inner.ReleaseClaimAsync(scope, requestId, ct);
         public Task<DeferredApprovalRecord?> TryRemoveAsync(string scope, string requestId, CancellationToken ct)

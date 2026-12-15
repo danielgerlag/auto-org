@@ -404,7 +404,8 @@ public static class ApplianceHostBuilder
             {
                 var (nextBundle, nextRaw, _) = await CompileAndVerifySpecAsync(options.SpecPath, reloadCt).ConfigureAwait(false);
                 var current = engine.ActiveBundle;
-                if (nextBundle.LawSha256 == current.LawSha256 && nextBundle.ContractSha256 == current.ContractSha256)
+                bool rolesChanged = !current.Spec.Roles.SequenceEqual(nextBundle.Spec.Roles);
+                if (!rolesChanged && nextBundle.LawSha256 == current.LawSha256 && nextBundle.ContractSha256 == current.ContractSha256)
                     return (false, "No changes detected.");
 
                 if (nextBundle.ContractSha256 == current.ContractSha256)
@@ -1593,7 +1594,7 @@ internal sealed class DeclarativeOrleansEffectHost(
     }
 
     public Task RecordSlaEscalationAsync(string correlationId, string actorName, string entityKey, string roleName, string outcome, CancellationToken ct = default)
-        => Task.CompletedTask;
+        => approvals is null ? Task.CompletedTask : approvals.Inbox.SweepExpiredAsync(ct: ct);
 }
 
 internal static class ServerJsonHelpers

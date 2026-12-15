@@ -20,9 +20,8 @@ internal sealed class OrleansDeferredApprovalStore(IGrainFactory grains) : IDefe
     public async Task<IReadOnlyList<DeferredApprovalRecord>> ListAsync(string scope, CancellationToken ct)
         => (await Inbox(scope).ListAsync().ConfigureAwait(false)).Select(g => FromDto(scope, g)).ToList();
 
-    // Orleans OrgActorGrain reminders own role SLA enforcement in Orleans cluster mode.
-    public Task<IReadOnlyList<DeferredApprovalRecord>> ListExpiredAsync(string scope, DateTimeOffset now, CancellationToken ct)
-        => Task.FromResult<IReadOnlyList<DeferredApprovalRecord>>([]);
+    public async Task<IReadOnlyList<DeferredApprovalRecord>> ListExpiredAsync(string scope, DateTimeOffset now, CancellationToken ct)
+        => (await Inbox(scope).ListExpiredAsync(now).ConfigureAwait(false)).Select(g => FromDto(scope, g)).ToList();
 
     public async Task<DeferredApprovalRecord?> FindAsync(string scope, string requestId, CancellationToken ct)
         => await Inbox(scope).FindAsync(requestId).ConfigureAwait(false) is { } g ? FromDto(scope, g) : null;
@@ -30,8 +29,14 @@ internal sealed class OrleansDeferredApprovalStore(IGrainFactory grains) : IDefe
     public async Task<DeferredApprovalRecord?> TryClaimAsync(string scope, string requestId, bool approved, CancellationToken ct)
         => await Inbox(scope).TryClaimAsync(requestId, approved).ConfigureAwait(false) is { } g ? FromDto(scope, g) : null;
 
-    public Task<DeferredApprovalRecord?> TryClaimExpiredAsync(string scope, string requestId, DateTimeOffset now, CancellationToken ct)
-        => Task.FromResult<DeferredApprovalRecord?>(null);
+    public async Task<DeferredApprovalRecord?> TryResolveExpiredAsync(
+        string scope, string requestId, DateTimeOffset now, DeferredApprovalRecord? replacement, CancellationToken ct)
+        => await Inbox(scope).TryResolveExpiredAsync(requestId, now, replacement is null ? null : ToDto(replacement)).ConfigureAwait(false) is { } g
+            ? FromDto(scope, g)
+            : null;
+
+    public Task BackfillExpiresAtAsync(string scope, IReadOnlyDictionary<string, TimeSpan> roleSlas, CancellationToken ct)
+        => Inbox(scope).BackfillExpiresAtAsync(new Dictionary<string, TimeSpan>(roleSlas, StringComparer.Ordinal));
 
     public Task ReleaseClaimAsync(string scope, string requestId, CancellationToken ct)
         => Inbox(scope).ReleaseClaimAsync(requestId);

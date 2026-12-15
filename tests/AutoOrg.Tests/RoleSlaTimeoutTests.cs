@@ -334,6 +334,116 @@ public sealed class RoleSlaTimeoutTests
         Assert.Contains("BackupDesk", approvals);
     }
 
+    [Fact]
+    public async Task DeferredInbox_PreservesDeadlineOnRedelivery_BackfillsLegacyGates_HandlesSelfEscalation_AndAllowsHumanClaimRetry()
+    {
+        var clock = new ManualTimeProvider(new DateTimeOffset(2026, 12, 15, 18, 0, 0, TimeSpan.Zero));
+        var tmp = NewDir();
+        try
+        {
+            var store = new JsonFileDeferredApprovalStore(tmp);
+            var roles = new[]
+            {
+                new RoleDecl("TimeoutDesk", "default_reject", null, "1m"),
+                new RoleDecl("LoopDesk", "escalate", "LoopDesk", "1m")
+            };
+
+            // 1) Legacy gate persisted with ExpiresAt == null gets backfilled and swept after SLA.
+            var legacyId = DeferredApprovalInbox.RequestIdFor("scope", "c-legacy", "Probe", "k-legacy", "TimeoutDesk", "h-legacy", "e-legacy");
+            await store.UpsertAsync(new DeferredApprovalRecord(
+                legacyId, "scope", "c-legacy", "Probe", "k-legacy", "id", "TimeoutDesk", "h-legacy",
+                new Dictionary<string, object?>(), clock.GetUtcNow() - TimeSpan.FromMinutes(2), ExpiresAt: null, EffectId: "e-legacy"),
+                CancellationToken.None);
+
+            var inbox = new DeferredApprovalInbox(store, "scope", roles: roles, timeProvider: clock);
+            var swept = await inbox.SweepExpiredAsync();
+            Assert.Contains(swept, e => e.ExpiredGate.RequestId == legacyId && e.Action == "default_reject");
+            Assert.Null(await store.FindAsync("scope", legacyId, CancellationToken.None));
+
+            // 2) Redelivery of the same outbox effect preserves the original RequestedAt and ExpiresAt.
+            var req = new HumanApprovalRequest("c-dup", "Probe", "TimeoutDesk", "h-dup", new Dictionary<string, object?>(), "k-dup", "id", "e-dup");
+            await inbox.RequestApprovalAsync(req);
+            var first = Assert.Single(await inbox.ListAsync());
+            var originalExpiry = first.ExpiresAt;
+            clock.Advance(TimeSpan.FromSeconds(30));
+            await inbox.RequestApprovalAsync(req);
+            var afterRedelivery = Assert.Single(await inbox.ListAsync());
+            Assert.Equal(originalExpiry, afterRedelivery.ExpiresAt);
+            Assert.Equal(first.RequestedAt, afterRedelivery.RequestedAt);
+
+            // 3) Human decision claimed before expiry can still retry after expiry and clean up the gate.
+            var claimed = await store.TryClaimAsync("scope", first.RequestId, approved: true, CancellationToken.None);
+            Assert.NotNull(claimed);
+            clock.Advance(TimeSpan.FromMinutes(2));
+            bool delivered = false;
+            var security = new ServerSecurityPolicy(null);
+            security.UseListenerBind("127.0.0.1");
+            var retryRes = await inbox.DecideAsync(
+                (_, _, _, _) => { delivered = true; return Task.CompletedTask; },
+                first.RequestId, approved: true, "op@corp", "retry", "", null, security, new DefaultHttpContext(), "127.0.0.1", CancellationToken.None);
+            Assert.True(delivered);
+            Assert.Null(await store.FindAsync("scope", first.RequestId, CancellationToken.None));
+
+            // 4) Self-escalation renews the gate atomically without leaving it Resolving=true.
+            await inbox.RequestApprovalAsync(new HumanApprovalRequest(
+                "c-self", "Probe", "LoopDesk", "h-self", new Dictionary<string, object?>(), "k-self", "id", "e-self"));
+            var selfBefore = Assert.Single(await inbox.ListAsync());
+            clock.Advance(TimeSpan.FromMinutes(1));
+            var selfAfterList = await inbox.ListAsync();
+            var selfAfter = Assert.Single(selfAfterList);
+            Assert.Equal(selfBefore.RequestId, selfAfter.RequestId);
+            Assert.False(selfAfter.Resolving);
+            Assert.Equal(clock.GetUtcNow() + TimeSpan.FromMinutes(1), selfAfter.ExpiresAt);
+        }
+        finally
+        {
+            TryDelete(tmp);
+        }
+    }
+
+    [Fact]
+    public async Task WebhookBroker_RedeliverySharesFinalDecisionAcrossEscalationChain()
+    {
+        var verifier = new SignedApprovalVerifier("SlaEscalateOrg", "webhook-chain-secret");
+        var roles = new[]
+        {
+            new RoleDecl("PrimaryDesk", "escalate", "BackupDesk", "200ms"),
+            new RoleDecl("BackupDesk", "default_reject", null, "10s")
+        };
+        using var broker = new WebhookHumanApprovalBroker(verifier, timeout: TimeSpan.FromMinutes(30), roles: roles);
+        var req = new HumanApprovalRequest("c-chain", "Gate", "PrimaryDesk", "H-1", new Dictionary<string, object?>(), "K-1", "claim_id", "eff-chain");
+
+        var caller1 = broker.RequestApprovalAsync(req);
+        var caller2 = broker.RequestApprovalAsync(req);
+
+        HumanApprovalRequest? backupGate = null;
+        Assert.True(await PollUntilAsync(() =>
+        {
+            backupGate = broker.ListPending().FirstOrDefault(r => r.RoleName == "BackupDesk");
+            return Task.FromResult(backupGate is not null);
+        }, TimeSpan.FromSeconds(5)));
+
+        // Neither caller should have received PrimaryDesk's intermediate timeout rejection.
+        Assert.False(caller1.IsCompleted);
+        Assert.False(caller2.IsCompleted);
+
+        var sig = verifier.Sign("c-chain", "Gate", "BackupDesk", "H-1", "backup@corp", approved: true);
+        Assert.True(broker.TrySubmitSignedDecision(
+            new SignedApprovalDecision("c-chain", "Gate", "BackupDesk", "H-1", "backup@corp", true, "ok", sig)
+            {
+                RequestId = backupGate!.GateId,
+                ActorKey = backupGate.ActorKey
+            },
+            out var err, out _), err);
+
+        var d1 = await caller1.WaitAsync(TimeSpan.FromSeconds(5));
+        var d2 = await caller2.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.True(d1.Approved);
+        Assert.True(d2.Approved);
+        Assert.Equal("BackupDesk", d1.ResolvedRole);
+        Assert.Equal("BackupDesk", d2.ResolvedRole);
+    }
+
     private static OrgRuntimeConfig EmptyConfig()
         => new(new Dictionary<string, ModelTierBinding>(), new Dictionary<string, DecisionTierBinding>());
 

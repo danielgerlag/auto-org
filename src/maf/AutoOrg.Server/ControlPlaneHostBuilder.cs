@@ -388,6 +388,8 @@ public static class ControlPlaneHostBuilder
                         && nextBundle.CanHotSwapFrom(existing.Engine.ActiveBundle, policy, proofTrust, out _))
                     {
                         await existing.Engine.UpgradeBundleAsync(nextBundle, upgPolicy, syncCt).ConfigureAwait(false);
+                        existing.DeferredInbox?.UpdateRoles(nextBundle.Spec.Roles);
+                        existing.WebhookBroker?.UpdateRoles(nextBundle.Spec.Roles);
                         existing.Generation = rec.Generation;
                         existing.Status = rec.Status;
                         existing.Record = rec;
@@ -472,14 +474,25 @@ public static class ControlPlaneHostBuilder
                 try
                 {
                     await Task.Delay(TimeSpan.FromSeconds(1), app.Lifetime.ApplicationStopping).ConfigureAwait(false);
-                    foreach (var m in mounted.Values)
-                    {
-                        if (m.DeferredInbox is not null)
-                            await m.DeferredInbox.SweepExpiredAsync(ct: app.Lifetime.ApplicationStopping).ConfigureAwait(false);
-                    }
                 }
                 catch (OperationCanceledException) { break; }
-                catch { }
+
+                foreach (var m in mounted.Values)
+                {
+                    if (m.DeferredInbox is null) continue;
+                    try
+                    {
+                        await m.DeferredInbox.SweepExpiredAsync(ct: app.Lifetime.ApplicationStopping).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException) when (app.Lifetime.ApplicationStopping.IsCancellationRequested)
+                    {
+                        return;
+                    }
+                    catch (Exception ex)
+                    {
+                        Console.Error.WriteLine($"[approvals] SLA sweep failed for org '{m.OrgId}': {ex.Message}");
+                    }
+                }
             }
         });
 
