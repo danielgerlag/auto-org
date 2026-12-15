@@ -172,6 +172,46 @@ def test_assured_recurring_progress_needs_triggered_finite_evidence(kind):
         verify_bundle_integrity(bundle, trusted_keys=_sign(bundle, cert))
 
 
+@pytest.mark.parametrize("change", [
+    lambda rule, messages: rule.update(message="Unknown"),
+    lambda rule, messages: rule.update(prerequisite="Unknown"),
+    lambda rule, messages: messages.append(copy.deepcopy(messages[1])),
+    lambda rule, messages: rule.update(matching=[]),
+    lambda rule, messages: rule.update(matching=["id", "id"]),
+    lambda rule, messages: rule.update(matching=["id", "unknown"]),
+    lambda rule, messages: rule.update(matching=["amount"]),
+    lambda rule, messages: messages[1]["fields"].pop(),
+    lambda rule, messages: messages[0]["fields"].append(dict(name="amount", typeName="Int")),
+    lambda rule, messages: messages[1]["fields"][1].update(typeName="Float"),
+])
+def test_signed_precedence_requires_resolved_messages_and_compatible_keys(change):
+    bundle, cert = _recurring_bundle()
+    _assured(bundle, verifiedLiveness=True)
+    ir = bundle["ir"]
+    change(ir["verifications"][0]["precedences"][0], ir["messages"])
+    with pytest.raises(OrgBundleIntegrityError, match="precedence"):
+        verify_bundle_integrity(bundle, trusted_keys=_sign(bundle, cert))
+
+
+def test_signed_precedence_allows_scalar_and_enum_fields_but_not_collections_or_empty_enums():
+    bundle, cert = _recurring_bundle()
+    _assured(bundle, verifiedLiveness=True)
+    ir = bundle["ir"]
+    ir["enums"].append(dict(name="Stage", values=["Ready", "Done"]))
+    rule = ir["verifications"][0]["precedences"][0]
+    rule["matching"].append("stage")
+    for message in ir["messages"]:
+        message["fields"].append(dict(name="stage", typeName="Stage"))
+    verify_bundle_integrity(bundle, trusted_keys=_sign(bundle, cert))
+    ir["enums"][0]["values"].clear()
+    with pytest.raises(OrgBundleIntegrityError, match="precedence"):
+        verify_bundle_integrity(bundle, trusted_keys=_sign(bundle, cert))
+    for message in ir["messages"]:
+        message["fields"][-1]["typeName"] = "Set<Str>"
+    with pytest.raises(OrgBundleIntegrityError, match="precedence"):
+        verify_bundle_integrity(bundle, trusted_keys=_sign(bundle, cert))
+
+
 @pytest.mark.parametrize("kind", ["temporal", "response"])
 def test_signed_progress_requires_a_declared_actor_or_a_global_eventually_goal(kind):
     if kind == "response":
@@ -617,7 +657,7 @@ def _recurring_bundle() -> tuple[dict, dict]:
     predicate = block["invariants"][0]["predicate"]
     block["responses"] = [{"name": "Resolves", "quantifierVar": "a", "targetCollection": "PayActor",
                            "trigger": {**predicate, "op": ">"}, "response": predicate, "withinSteps": 2}]
-    ir["messages"].append({**ir["messages"][0], "name": "Approved"})
+    ir["messages"].append({**copy.deepcopy(ir["messages"][0]), "name": "Approved"})
     block["precedences"] = [{"name": "Order", "message": "Pay", "prerequisite": "Approved", "matching": ["id", "amount"]}]
     bundle["contractSha256"] = cert["contractSha256"] = compute_contract_sha256(ir)
     cert.update(irSha256=compute_ir_sha256(ir), abstractionSha256=compute_abstraction_sha256(ir))

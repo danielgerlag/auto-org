@@ -139,6 +139,35 @@ def _declarations(blocks: dict[str, dict]) -> dict[tuple[str, str], str]:
     return expected
 
 
+def _check_precedences(ir: dict, blocks: dict[str, dict]) -> None:
+    """Bind ordering keys as in .NET TemporalBindings.ValidatePrecedence."""
+    messages = _index(ir["messages"], "precedence message")
+    scalars = {"Id", "Str", "Hash", "Bool", "Int", "Float"}
+    scalars.update(e["name"] for e in _records(ir["enums"], "enum")
+                   if isinstance(e.get("values"), list) and e["values"])
+    for verify, block in blocks.items():
+        for rule in block.get("precedences") or []:
+            subject = f"{verify}.{rule['name']}: precedence"
+            message = messages.get(rule.get("message"))
+            prerequisite = messages.get(rule.get("prerequisite"))
+            if message is None or prerequisite is None:
+                raise ValueError(f"{subject} requires a declared message and prerequisite")
+            left = _index(message["fields"], f"{subject} message field")
+            right = _index(prerequisite["fields"], f"{subject} prerequisite field")
+            matching = rule.get("matching")
+            if (not isinstance(matching, list) or not matching
+                    or not all(isinstance(f, str) and f.strip() for f in matching)
+                    or len(set(matching)) != len(matching)):
+                raise ValueError(f"{subject} requires distinct, nonempty matching fields")
+            for field in matching:
+                field_type = left.get(field, {}).get("typeName")
+                if field_type not in scalars or right.get(field, {}).get("typeName") != field_type:
+                    raise ValueError(f"{subject} field '{field}' needs the same scalar or enum type on both messages")
+            for field in left.keys() & right.keys():
+                if left[field]["typeName"] == right[field]["typeName"] == "Id" and field not in matching:
+                    raise ValueError(f"{subject} matching must include shared Id field '{field}'")
+
+
 def _rank_expression(expr: dict, in_turn: bool) -> bool:
     kind = expr["$type"]
     if kind == "lit":
@@ -227,6 +256,8 @@ def _check_inventory(ir: dict, cert: dict, policy: dict) -> None:
         raise ValueError("missing exhaustive BFS run")
 
     expected = _declarations(blocks)
+    if "precedence" in expected.values():
+        _check_precedences(ir, blocks)
     if policy["unboundedSafety"] and "invariant" not in expected.values():
         raise ValueError("unbounded safety requires at least one invariant")
     if policy["verifiedLiveness"] and not {"temporal", "response"}.intersection(expected.values()):
