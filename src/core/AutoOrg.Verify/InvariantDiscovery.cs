@@ -6,10 +6,11 @@ namespace AutoOrg.Verify;
 public enum DiscoveryEvidence { Proved, Conditional, Bounded, Suggested }
 
 public sealed record DiscoveredInvariant(string Actor, string Declaration, DiscoveryEvidence Evidence,
-    int Witnesses, InductionStatus Induction, string Detail);
+    int Witnesses, InductionStatus Induction, string Detail, bool? FuzzValidated);
 
 public sealed record DiscoveryScenario(string Name, int States, bool Complete, string? Failure,
-    IReadOnlyDictionary<string, string>? Domains, IReadOnlyDictionary<string, int>? EffectTriggers);
+    IReadOnlyDictionary<string, string>? Domains, IReadOnlyDictionary<string, string>? Limits,
+    IReadOnlyDictionary<string, int>? EffectTriggers);
 
 public sealed record EffectGap(string Operation, string? Actor, string Kind, string Advice);
 
@@ -45,7 +46,11 @@ public static class InvariantDiscovery
                 pool.RemoveAll(candidate => !candidate.Observe(fields, env));
             });
             scenarios.Add(new(verify.Name, result.ExploredStates, result.Passed, result.Passed ? null :
-                $"{result.FailureKind}: {result.ViolatedProperty}", result.DerivedDomains, result.Coverage?.EffectTriggers));
+                $"{result.FailureKind}: {result.ViolatedProperty}", result.DerivedDomains, result.EffectiveLimits,
+                result.Coverage?.EffectTriggers));
+            if (result.ExploredAllStates && result.Coverage?.EffectTriggers is { } counts)
+                foreach (var (effect, count) in counts.Where(c => c.Value == 0))
+                    notes.Add($"{verify.Name}.{effect}: effect never triggered. Exercise the call and any approval guard.");
         }
 
         var selected = new List<Candidate>();
@@ -70,6 +75,8 @@ public static class InvariantDiscovery
         var proof = InductiveInvariantProver.Prove(spec with { Verifications = [.. spec.Verifications, synthetic] },
             new InductionOptions { Strengthen = false });
         notes.AddRange(proof.Notes);
+        if (proof.OutsideFragmentReasons.Count > 0)
+            notes.Add($"Outside the fuzz-validated induction fragment: {string.Join("; ", proof.OutsideFragmentReasons)}.");
         var unavailable = proof.Obligations.FirstOrDefault(o => o.Kind == "solver");
         if (unavailable is not null) notes.Add($"{unavailable.Detail} Install z3/cvc5 or configure AORG_SMT_SOLVER.");
         var complete = scenarios.Count > 0 && scenarios.All(s => s.Complete);
@@ -86,7 +93,7 @@ public static class InvariantDiscovery
                 _ => complete ? DiscoveryEvidence.Bounded : DiscoveryEvidence.Suggested
             };
             var declaration = $"invariant {a.Name}: always forall {a.QuantifierVar} in {a.TargetCollection}: {AorgExprPrinter.Print(a.Predicate)}";
-            findings.Add(new(a.TargetCollection, declaration, evidence, candidate.Witnesses, check.Status, check.Detail));
+            findings.Add(new(a.TargetCollection, declaration, evidence, candidate.Witnesses, check.Status, check.Detail, check.FuzzValidated));
         }
         if (selected.Count > findings.Count)
             notes.Add($"Discarded {selected.Count - findings.Count} candidate(s) refuted by symbolic checking.");
@@ -191,25 +198,32 @@ public static class InvariantDiscovery
             foreach (var (actor, body) in writers)
             {
                 var requests = body.OfType<RequestApprovalStmt>().ToList();
-                var approved = contracts.Any(e => e.ActorName == actor.Name && RequiresGrant(e.Predicate));
-                if (requests.Count == 0 && !approved) continue;
-                var hashed = requests.Any(r => r.PayloadHashExpr is CallExpr { FuncName: "effect_hash" } hash &&
-                    hash.Args.Count == op.Params.Count + 1 && hash.Args[0] is LiteralExpr { Value: string name } && name == operation);
-                if (approved && hashed) continue;
+                var roles = contracts.Where(e => e.ActorName == actor.Name).SelectMany(e => RequiredRoles(e.Predicate))
+                    .Distinct(StringComparer.Ordinal).ToList();
+                if (requests.Count == 0 && roles.Count == 0) continue;
+                var calls = body.OfType<LetCallStmt>().Where(c => c.ToolName == tool.Name && c.OpName == op.Name);
+                bool Matches(RequestApprovalStmt request, string role) =>
+                    request.RolesExpr is SetLiteralExpr set && set.Elements.Any(e => e is IdentExpr id && id.Name == role ||
+                        e is LiteralExpr { Value: string text } && text == role) &&
+                    request.PayloadHashExpr is CallExpr { FuncName: "effect_hash" } hash &&
+                    hash.Args.Count == op.Params.Count + 1 && hash.Args[0] is LiteralExpr { Value: string name } && name == operation &&
+                    calls.Any(c => c.Args.Select(AorgExprPrinter.Print).SequenceEqual(hash.Args.Skip(1).Select(AorgExprPrinter.Print)));
+                if (roles.Count > 0 && roles.All(role => requests.Any(r => Matches(r, role)))) continue;
                 var suffix = args.Length > 0 ? $", {args}" : "";
-                var missing = hashed ? "approved_by contract" : approved ? "matching request hash" : "matching request hash and approved_by contract";
+                var missing = roles.Count == 0 ? "No approved_by requirement found." :
+                    "Could not match the requested role and hashed arguments to the contract and call.";
                 yield return new(operation, actor.Name, "ApprovalBinding",
                     $"If approval gates this operation, bind the request to effect_hash(\"{operation}\"{suffix}) " +
-                    $"and require approved_by(role{suffix}) on the committed arguments. Missing: {missing}.");
+                    $"and require approved_by(role{suffix}) on the committed arguments. {missing}");
             }
         }
 
-        static bool RequiresGrant(Expr? predicate) => predicate switch
+        static IEnumerable<string> RequiredRoles(Expr? predicate) => predicate switch
         {
-            CallExpr { FuncName: "approved_by" } => true,
-            BinaryExpr { Op: "implies" } b => RequiresGrant(b.Right),
-            BinaryExpr { Op: "&&" } b => RequiresGrant(b.Left) || RequiresGrant(b.Right),
-            _ => false
+            CallExpr { FuncName: "approved_by", Args: [IdentExpr role, ..] } => [role.Name],
+            BinaryExpr { Op: "implies" } b => RequiredRoles(b.Right),
+            BinaryExpr { Op: "&&" } b => RequiredRoles(b.Left).Concat(RequiredRoles(b.Right)),
+            _ => []
         };
     }
 }

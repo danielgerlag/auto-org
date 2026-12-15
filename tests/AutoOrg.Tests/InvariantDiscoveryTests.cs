@@ -126,12 +126,44 @@ public sealed class InvariantDiscoveryTests
     }
 
     [Fact]
+    public void DiscoveryUsesTheOriginalDomainsAndRuntimeBooleanSemantics()
+    {
+        var spec = AorgParser.Parse("""
+            org Samples version "1.0.0" {
+              msg Input(id: Id, n: Float, flag: Bool)
+              actor Sensor keyed_by(id: Id) {
+                state { value: Float = 0.0 ready: Bool = false ok: Bool = false }
+                on s: Input from World {
+                  require s.n >= 0.0 && s.n <= 2.0
+                  value = abs(s.n + s.n - 2.0) - 0.25
+                  if s.flag { ready = true ok = true } else { ready = 1 ok = false }
+                }
+              }
+              verify V {
+                bounds { Id: {"K"} MaxWorldInputsPerKey: {1} }
+                world_emit World : Input -> Sensor
+              }
+            }
+            """);
+        var baseline = OrgModelChecker.Verify(spec, spec.Verifications.Single());
+        Assert.True(baseline.Passed);
+        var report = InvariantDiscovery.Discover(spec);
+        var scenario = Assert.Single(report.Scenarios);
+        Assert.True(scenario.Complete);
+        Assert.Equal(baseline.DerivedDomains, scenario.Domains);
+        Assert.NotEmpty(report.Invariants);
+        Assert.DoesNotContain(report.Invariants, i => i.Declaration.EndsWith(": x.value >= 0")
+            || i.Declaration.EndsWith(": x.ready implies x.ok"));
+    }
+
+    [Fact]
     public void ChecksEffectCoveragePerOperation_AndRecognizesArgumentBoundApproval()
     {
         const string source = """
             org Dispatch version "1.0.0" {
               msg Send(id: Id, size: Int)
               role Reviewer { sla: 4h on_timeout -> default_reject }
+              role Other { sla: 4h on_timeout -> default_reject }
               tool Courier {
                 effect: external_irreversible
                 op route(id: Id, size: Int) -> Str
@@ -152,6 +184,10 @@ public sealed class InvariantDiscoveryTests
             """;
         var report = InvariantDiscovery.Discover(AorgParser.Parse(source));
         Assert.Equal("Courier.cancel", Assert.Single(report.EffectGaps).Operation);
+        foreach (var mismatch in new[] { source.Replace("{Reviewer}", "{Other}"),
+                     source.Replace("effect_hash(\"Courier.route\", id, size)", "effect_hash(\"Courier.route\", id, 0)") })
+            Assert.Contains(InvariantDiscovery.Discover(AorgParser.Parse(mismatch)).EffectGaps,
+                gap => gap.Operation == "Courier.route" && gap.Kind == "ApprovalBinding");
         var weak = InvariantDiscovery.Discover(AorgParser.Parse(source.Replace("effect_hash(\"Courier.route\", id, size)", "id")
             .Replace("approved_by(Reviewer, id, size)", "state.size > 0")));
         var gap = Assert.Single(weak.EffectGaps, g => g.Operation == "Courier.route");

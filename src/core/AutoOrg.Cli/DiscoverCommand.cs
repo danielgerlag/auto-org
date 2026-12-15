@@ -37,13 +37,19 @@ internal static class DiscoverCommand
 
         stdout.WriteLine($"[DISCOVER] {report.OrgName}: {report.Solver} ({report.SolverQueries} solver queries)");
         foreach (var s in report.Scenarios)
+        {
             stdout.WriteLine($"  {s.Name}: {s.States} states, {(s.Complete ? "bounded exploration complete" : s.Failure)}");
+            if (s.EffectTriggers is not null)
+                foreach (var (effect, count) in s.EffectTriggers)
+                    stdout.WriteLine($"    {effect}: {count} observed triggers");
+        }
         foreach (var note in report.Diagnostics) stdout.WriteLine($"[NOTE] {note}");
         foreach (var gap in report.EffectGaps)
             stdout.WriteLine($"[REVIEW {gap.Kind}] {gap.Operation}{(gap.Actor is null ? "" : $" from {gap.Actor}")}: {gap.Advice}");
         foreach (var item in report.Invariants)
         {
-            stdout.WriteLine($"[{item.Evidence.ToString().ToUpperInvariant()}] {item.Declaration} ({item.Witnesses} witnesses)");
+            stdout.WriteLine($"[{item.Evidence.ToString().ToUpperInvariant()}] {item.Witnesses} witnesses");
+            stdout.WriteLine($"  {item.Declaration}");
             if (item.Evidence != DiscoveryEvidence.Proved) stdout.WriteLine($"  {item.Induction}: {item.Detail}");
         }
         stdout.WriteLine("Advisory only. Review declarations together, add desired ones to a verify block and rerun `aorg verify` and `aorg prove`.");
