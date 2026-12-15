@@ -11,7 +11,7 @@ namespace AutoOrg.Verify.Induction;
 internal static class RankedResponseProver
 {
     public static (InductionStatus, string) Check(OrgSpec spec, VerifyDecl verify, ResponseAssertion rule,
-        ResponseRanking ranking, SmtSession solver)
+        ResponseRanking ranking, SmtSession solver, SmtProofArtifacts? artifacts)
     {
         if (spec.Actors is not [var actor] || spec.Agents.Count != 0 || spec.Roles.Count != 0 || spec.Domains.Count != 0 ||
             actor.IsReentrant || actor.IsStateless || actor.KeyBy is not { TypeName: "Id" } keyField ||
@@ -84,6 +84,8 @@ internal static class RankedResponseProver
             Require(Smt.Implies(after, consumes ? sends : Smt.Or(pending, sends)), $"missing same-key {progress} emission");
         }
 
+        artifacts?.Add("ranked_response", [$"{verify.Name}.{rule.Name}"], actor.Name, script, [],
+            Smt.Or(checks.Select(check => check.Goal)));
         solver.Reset();
         solver.Send(script.Flush());
         if (solver.CheckSat() != SmtSat.Sat)

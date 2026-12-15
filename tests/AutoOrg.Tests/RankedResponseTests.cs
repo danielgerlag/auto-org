@@ -66,6 +66,23 @@ public sealed class RankedResponseTests
     }
 
     [SmtSolverFact]
+    public void RankedChecksExportAndReplayAlongsideInvariants()
+    {
+        var spec = AorgParser.Parse(Source);
+        var root = Directory.CreateTempSubdirectory("aorg-ranked-");
+        try
+        {
+            var path = Path.Combine(root.FullName, "proof");
+            Assert.True(SmtProofArtifacts.Export(spec, path, 30_000).Passed);
+            Assert.True(SmtProofArtifacts.Check(spec, path, 30_000).Passed);
+            var manifest = File.ReadAllText(Path.Combine(path, "manifest.json"));
+            Assert.Contains("ranked_response", manifest);
+            Assert.Contains("Jobs.Drains", manifest);
+        }
+        finally { root.Delete(recursive: true); }
+    }
+
+    [SmtSolverFact]
     public void RankedWitnessUsesTheDeliveredIntPayload()
     {
         var source = Source.Replace("{0, 3}", "{0.0, 3.0}");
