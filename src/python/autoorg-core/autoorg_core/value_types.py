@@ -72,9 +72,17 @@ def coerce(value: Any, type_name: str | None) -> Any:
     return value
 
 
+def _decl_type_name(decl: Mapping[str, Any]) -> str | None:
+    t = decl.get("typeName")
+    if t:
+        return t
+    raw_t = decl.get("type")
+    return raw_t if isinstance(raw_t, str) else (raw_t or {}).get("name")
+
+
 def coerce_fields(values: Mapping[str, Any], decls: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
     """Coerces declared fields (`{"name", "typeName"}` IR decls) to their types; undeclared fields pass through."""
-    types = {d["name"]: d.get("typeName") or (d.get("type") or {}).get("name") for d in decls}
+    types = {d["name"]: _decl_type_name(d) for d in decls}
     return {k: coerce(v, types.get(k)) for k, v in values.items()}
 
 
@@ -102,7 +110,7 @@ def coerce_payload(messages: Mapping[str, Mapping[str, Any]], msg_type: str, pay
         return dict(payload)
     result = coerce_fields(payload, decl["fields"])
     for f in decl["fields"]:
-        type_name = f.get("typeName") or (f.get("type") or {}).get("name") or ""
+        type_name = _decl_type_name(f) or ""
         v = result.get(f["name"])
         if type_name.strip().rstrip("?").rstrip() == "Int" and v is not None and (
                 isinstance(v, bool) or not isinstance(v, int) or not _INT32_MIN <= v <= _INT32_MAX):

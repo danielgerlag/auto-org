@@ -1234,7 +1234,6 @@ class AutoOrgLangGraphEngine:
                         self._flush_batch(raw["actor"], raw["key"], raw["batch"], queue, pending_approvals, is_retry=bool(raw.get("__is_retry")))
                         active_batch[0] = None
                         return bool(pending_approvals)
-                        return bool(pending_approvals)
                     if bool(raw.get("__is_retry")):
                         should_break = _run_fresh_batch()
                     else:
