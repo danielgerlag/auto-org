@@ -351,8 +351,8 @@ public static class ApplianceHostBuilder
                 {
                     await Task.Delay(TimeSpan.FromSeconds(2), app.Lifetime.ApplicationStopping).ConfigureAwait(false);
                     currentIngressPod.Value = options.PodIp;
-                    await engine.RefreshOutboxStatsAsync(app.Lifetime.ApplicationStopping).ConfigureAwait(false);
-                    if (recoverOutboxes)
+                    var stats = await engine.RefreshOutboxStatsAsync(app.Lifetime.ApplicationStopping).ConfigureAwait(false);
+                    if (recoverOutboxes || stats.PendingBatches > 0)
                         await engine.RecoverStaleDistributedOutboxesAsync(TimeSpan.FromSeconds(3), app.Lifetime.ApplicationStopping).ConfigureAwait(false);
                 }
                 catch (OperationCanceledException) { break; }
