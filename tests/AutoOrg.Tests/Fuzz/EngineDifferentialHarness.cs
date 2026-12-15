@@ -86,8 +86,6 @@ public static class EngineDifferentialHarness
     /// </summary>
     private static readonly (string Pattern, string Reason)[] AcceptedReplayDifferences =
     [
-        ("raised an ACL deny that abandoned the rest of the cascade", "acl-deny-stops-cascade"),
-        ("OrgFabric Routing ACL Deny", "acl-deny-stops-cascade"),
         ("escalates after emitting", "agent-escalates-after-emit"),
         // The kernel's live guard rolls back a turn that would break another actor invariant (the checkers report the
         // state instead), which stops the rest of that cascade before the target property is reached.
@@ -176,11 +174,6 @@ public static class EngineDifferentialHarness
             else
             {
                 var accepted = AcceptedReplayDifferences.FirstOrDefault(d => result.Divergences.Any(x => x.Contains(d.Pattern, StringComparison.Ordinal)));
-                // "Inside each cascade the runtime picks its own delivery order": the runtime delivered messages of one
-                // cascade out of trace order. Only deliveries count: inputs are submitted in trace order.
-                var steps = result.Log.Where(e => e.TraceStep is not null && e.Kind is "actor" or "agent" or "approval").ToList();
-                if (accepted.Reason is null && steps.Zip(steps.Skip(1)).Any(p => p.Second.TraceStep < p.First.TraceStep))
-                    accepted.Reason = "runtime-delivery-order";
                 if (accepted.Reason is not null)
                 {
                     replay = $"{result.Verdict}({accepted.Reason})";

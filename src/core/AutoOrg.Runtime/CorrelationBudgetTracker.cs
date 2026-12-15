@@ -73,12 +73,14 @@ public sealed class CorrelationBudgetTracker
         }
     }
 
-    public BudgetDecision TryAuthorizeStep(string correlationId)
+    public BudgetDecision TryAuthorizeStep(string correlationId) => TryAuthorizeStep(correlationId, 0, 0.0);
+
+    public BudgetDecision TryAuthorizeStep(string correlationId, int projectedTokens, double projectedUsd)
     {
         var ledger = _ledgers.GetOrAdd(correlationId, _ => new CorrelationLedger());
         lock (ledger.Gate)
         {
-            EvaluateLocked(ledger);
+            EvaluateLocked(ledger, projectedTokens, projectedUsd);
             return new BudgetDecision(!ledger.Breached, ToSnapshotLocked(correlationId, ledger));
         }
     }
@@ -117,20 +119,22 @@ public sealed class CorrelationBudgetTracker
             return ToSnapshotLocked(correlationId, ledger);
     }
 
-    private void EvaluateLocked(CorrelationLedger ledger)
+    private void EvaluateLocked(CorrelationLedger ledger, int projectedTokens = 0, double projectedUsd = 0.0)
     {
         if (ledger.Breached || _budgets.Count == 0) return;
         long elapsed = ledger.Timer.ElapsedMilliseconds;
+        double checkUsd = Math.Round(ledger.TotalUsd + Math.Max(0.0, projectedUsd), 6);
+        int checkTokens = ledger.TotalTokens + Math.Max(0, projectedTokens);
         foreach (var b in _budgets)
         {
-            if (b.MaxUsdPerCorrelation is double maxUsd && ledger.TotalUsd > maxUsd + 1e-9)
+            if (b.MaxUsdPerCorrelation is double maxUsd && checkUsd > maxUsd + 1e-9)
             {
-                MarkBreached(ledger, b, $"USD cost ${ledger.TotalUsd:0.0000} exceeded max_usd_per_correlation ${maxUsd:0.00}");
+                MarkBreached(ledger, b, $"USD cost ${checkUsd:0.0000} exceeded max_usd_per_correlation ${maxUsd:0.00}");
                 return;
             }
-            if (b.MaxTokensPerCorrelation is int maxTok && ledger.TotalTokens > maxTok)
+            if (b.MaxTokensPerCorrelation is int maxTok && checkTokens > maxTok)
             {
-                MarkBreached(ledger, b, $"Tokens {ledger.TotalTokens} exceeded max_tokens_per_correlation {maxTok}");
+                MarkBreached(ledger, b, $"Tokens {checkTokens} exceeded max_tokens_per_correlation {maxTok}");
                 return;
             }
             if (b.MaxLatencyMs is int maxLat && elapsed > maxLat)
