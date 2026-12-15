@@ -7,12 +7,30 @@ using Npgsql;
 namespace AutoOrg.Persistence.Postgres;
 
 /// <summary>
+/// Raised when the process-local PostgreSQL pool budget is saturated (too many queued opens or
+/// advisory-lock slots exhausted), so HTTP callers can shed early with 503 + Retry-After instead
+/// of piling up behind a 15-second pool timeout.
+/// </summary>
+public sealed class PostgresPoolSaturatedException(string message, int retryAfterSeconds = 1) : Exception(message)
+{
+    public int RetryAfterSeconds { get; } = Math.Max(1, retryAfterSeconds);
+}
+
+/// <summary>
 /// PostgreSQL connection settings assembled with <see cref="NpgsqlConnectionStringBuilder"/>
 /// so passwords that contain ';', '=', or quotes are not spliced into a raw connection string.
 /// A <see cref="PasswordFile"/> is re-read for new physical connections (RDS secret rotation).
 /// </summary>
 public sealed class PostgresConnectionSettings
 {
+    /// <summary>
+    /// Default per-process pool cap when neither <c>connection_string</c> nor <c>max_pool_size</c>
+    /// specifies one. Sized so a single task (and a 2x rolling deploy) stays below RDS
+    /// <c>db.t4g.micro</c>'s ~80-90 usable connections instead of Npgsql's default of 100.
+    /// </summary>
+    public const int DefaultMaxPoolSize = 24;
+    public const int DefaultPoolTimeoutSeconds = 5;
+
     public string? ConnectionString { get; init; }
     public string? Host { get; init; }
     public int? Port { get; init; }
@@ -23,6 +41,13 @@ public sealed class PostgresConnectionSettings
     public TimeSpan PasswordRefresh { get; init; } = TimeSpan.FromSeconds(60);
     public string? SslMode { get; init; }
     public bool? TrustServerCertificate { get; init; }
+    public int? MaxPoolSize { get; init; }
+    public int? PoolTimeoutSeconds { get; init; }
+    public int? MaxPoolWaiters { get; init; }
+
+    public int EffectiveMaxPoolSize => new NpgsqlConnectionStringBuilder(ToConnectionString()).MaxPoolSize;
+    public int EffectivePoolTimeoutSeconds => new NpgsqlConnectionStringBuilder(ToConnectionString()).Timeout;
+    public int EffectiveMaxPoolWaiters => MaxPoolWaiters ?? Math.Max(16, EffectiveMaxPoolSize * 2);
 
     public static PostgresConnectionSettings Resolve(
         IReadOnlyDictionary<string, string>? options,
@@ -34,15 +59,24 @@ public sealed class PostgresConnectionSettings
         string? PasswordOpt(params string[] keys) => OptRaw(options, keys, trim: false);
 
         var connectionString = Opt("connection_string");
-        var host = Opt("host") ?? (connectionString is null ? Env(getenv, "AORG_PG_HOST", "PG_HOST") : null);
-        var portText = Opt("port") ?? (connectionString is null ? Env(getenv, "AORG_PG_PORT", "PG_PORT") : null);
-        var database = Opt("database", "db") ?? (connectionString is null ? Env(getenv, "AORG_PG_DATABASE", "PG_DATABASE") : null);
-        var username = Opt("username", "user") ?? (connectionString is null ? Env(getenv, "AORG_PG_USER", "PG_USER") : null);
-        var password = PasswordOpt("password") ?? (connectionString is null ? EnvRaw(getenv, "AORG_PG_PASSWORD", "PG_PASSWORD") : null);
+        var normalizedConnStr = string.IsNullOrWhiteSpace(connectionString)
+            ? null
+            : PostgresPersistence.NormalizeConnectionString(connectionString);
+        var host = Opt("host") ?? (normalizedConnStr is null ? Env(getenv, "AORG_PG_HOST", "PG_HOST") : null);
+        var portText = Opt("port") ?? (normalizedConnStr is null ? Env(getenv, "AORG_PG_PORT", "PG_PORT") : null);
+        var database = Opt("database", "db") ?? (normalizedConnStr is null ? Env(getenv, "AORG_PG_DATABASE", "PG_DATABASE") : null);
+        var username = Opt("username", "user") ?? (normalizedConnStr is null ? Env(getenv, "AORG_PG_USER", "PG_USER") : null);
+        var password = PasswordOpt("password") ?? (normalizedConnStr is null ? EnvRaw(getenv, "AORG_PG_PASSWORD", "PG_PASSWORD") : null);
         var passwordFile = Opt("password_file") ?? Env(getenv, "AORG_PG_PASSWORD_FILE", "PG_PASSWORD_FILE");
-        var sslMode = Opt("ssl_mode") ?? (connectionString is null ? Env(getenv, "AORG_PG_SSL_MODE", "PG_SSL_MODE") : null);
-        var trustText = Opt("trust_server_certificate") ?? (connectionString is null ? Env(getenv, "AORG_PG_TRUST_SERVER_CERTIFICATE", "PG_TRUST_SERVER_CERTIFICATE") : null);
+        var sslMode = Opt("ssl_mode") ?? (normalizedConnStr is null ? Env(getenv, "AORG_PG_SSL_MODE", "PG_SSL_MODE") : null);
+        var trustText = Opt("trust_server_certificate") ?? (normalizedConnStr is null ? Env(getenv, "AORG_PG_TRUST_SERVER_CERTIFICATE", "PG_TRUST_SERVER_CERTIFICATE") : null);
         var refreshText = Opt("password_refresh_sec") ?? Env(getenv, "AORG_PG_PASSWORD_REFRESH_SEC", "PG_PASSWORD_REFRESH_SEC");
+
+        var connStrHasMaxPool = HasConnectionStringKey(normalizedConnStr, "Max Pool Size", "Maximum Pool Size", "MaxPoolSize");
+        var connStrHasTimeout = HasConnectionStringKey(normalizedConnStr, "Timeout", "Connection Timeout");
+        var maxPoolText = Opt("max_pool_size") ?? (!connStrHasMaxPool ? Env(getenv, "AORG_PG_MAX_POOL_SIZE", "PG_MAX_POOL_SIZE") : null);
+        var poolTimeoutText = Opt("pool_timeout_sec") ?? (!connStrHasTimeout ? Env(getenv, "AORG_PG_POOL_TIMEOUT_SEC", "PG_POOL_TIMEOUT_SEC") : null);
+        var maxWaitersText = Opt("max_pool_waiters") ?? Env(getenv, "AORG_PG_MAX_POOL_WAITERS", "PG_MAX_POOL_WAITERS");
 
         int? port = null;
         if (!string.IsNullOrWhiteSpace(portText))
@@ -68,12 +102,36 @@ public sealed class PostgresConnectionSettings
             refresh = TimeSpan.FromSeconds(seconds);
         }
 
+        int? maxPoolSize = null;
+        if (!string.IsNullOrWhiteSpace(maxPoolText))
+        {
+            if (!int.TryParse(maxPoolText, out var parsedPool) || parsedPool < 1)
+                throw new InvalidOperationException($"Invalid max_pool_size '{maxPoolText}' for {context}. Expected an integer >= 1.");
+            maxPoolSize = parsedPool;
+        }
+
+        int? poolTimeoutSec = null;
+        if (!string.IsNullOrWhiteSpace(poolTimeoutText))
+        {
+            if (!int.TryParse(poolTimeoutText, out var parsedTimeout) || parsedTimeout < 1)
+                throw new InvalidOperationException($"Invalid pool_timeout_sec '{poolTimeoutText}' for {context}. Expected an integer >= 1.");
+            poolTimeoutSec = parsedTimeout;
+        }
+
+        int? maxPoolWaiters = null;
+        if (!string.IsNullOrWhiteSpace(maxWaitersText))
+        {
+            if (!int.TryParse(maxWaitersText, out var parsedWaiters) || parsedWaiters < 0)
+                throw new InvalidOperationException($"Invalid max_pool_waiters '{maxWaitersText}' for {context}. Expected an integer >= 0.");
+            maxPoolWaiters = parsedWaiters;
+        }
+
         if (!string.IsNullOrWhiteSpace(sslMode) && !Enum.TryParse<SslMode>(sslMode, ignoreCase: true, out _))
             throw new InvalidOperationException($"Invalid ssl_mode '{sslMode}' for {context}.");
 
         var settings = new PostgresConnectionSettings
         {
-            ConnectionString = string.IsNullOrWhiteSpace(connectionString) ? null : PostgresPersistence.NormalizeConnectionString(connectionString),
+            ConnectionString = normalizedConnStr,
             Host = host,
             Port = port,
             Database = database,
@@ -82,7 +140,10 @@ public sealed class PostgresConnectionSettings
             PasswordFile = string.IsNullOrWhiteSpace(passwordFile) ? null : passwordFile,
             PasswordRefresh = refresh,
             SslMode = sslMode,
-            TrustServerCertificate = trust
+            TrustServerCertificate = trust,
+            MaxPoolSize = maxPoolSize,
+            PoolTimeoutSeconds = poolTimeoutSec,
+            MaxPoolWaiters = maxPoolWaiters
         };
 
         var built = new NpgsqlConnectionStringBuilder(settings.ToConnectionString());
@@ -116,10 +177,30 @@ public sealed class PostgresConnectionSettings
             builder.SslMode = Npgsql.SslMode.Require;
         else if (TrustServerCertificate is false)
             builder.SslMode = Npgsql.SslMode.VerifyFull;
+
+        if (MaxPoolSize is { } maxPool)
+            builder.MaxPoolSize = maxPool;
+        else if (!HasConnectionStringKey(ConnectionString, "Max Pool Size", "Maximum Pool Size", "MaxPoolSize"))
+            builder.MaxPoolSize = DefaultMaxPoolSize;
+
+        if (PoolTimeoutSeconds is { } poolTimeout)
+            builder.Timeout = poolTimeout;
+        else if (!HasConnectionStringKey(ConnectionString, "Timeout", "Connection Timeout"))
+            builder.Timeout = DefaultPoolTimeoutSeconds;
+
         return builder.ConnectionString;
     }
 
-    public string CacheKey => ToConnectionString() + "\n" + (PasswordFile ?? "") + "\n" + (int)PasswordRefresh.TotalSeconds;
+    public string CacheKey => ToConnectionString() + "\n" + (PasswordFile ?? "") + "\n" + (int)PasswordRefresh.TotalSeconds + "\n" + EffectiveMaxPoolWaiters;
+
+    private static bool HasConnectionStringKey(string? connectionString, params string[] keys)
+    {
+        if (string.IsNullOrWhiteSpace(connectionString)) return false;
+        var parsed = new System.Data.Common.DbConnectionStringBuilder { ConnectionString = connectionString };
+        foreach (var key in keys)
+            if (parsed.ContainsKey(key)) return true;
+        return false;
+    }
 
     public static string ReadPasswordFile(string path)
     {
@@ -195,6 +276,81 @@ public sealed class PostgresConnectionSettings
 }
 
 /// <summary>
+/// Bounded connection-pool gate: sheds early with <see cref="PostgresPoolSaturatedException"/> when too many
+/// callers are concurrently queued to open a connection, and caps long-held advisory-lock connections to half the
+/// pool so short-lived queries, saves, and ingress admits always retain headroom.
+/// </summary>
+public sealed class PostgresPoolBudget
+{
+    private readonly SemaphoreSlim _lockSlots;
+    private int _pendingOpens;
+
+    public int MaxPoolSize { get; }
+    public TimeSpan PoolTimeout { get; }
+    public int MaxPoolWaiters { get; }
+    public int MaxConcurrentLocks { get; }
+    public int PendingOpens => Volatile.Read(ref _pendingOpens);
+    public int AvailableLockSlots => _lockSlots.CurrentCount;
+
+    public PostgresPoolBudget(int maxPoolSize, TimeSpan poolTimeout, int maxPoolWaiters)
+    {
+        if (maxPoolSize < 1) throw new ArgumentOutOfRangeException(nameof(maxPoolSize));
+        if (maxPoolWaiters < 0) throw new ArgumentOutOfRangeException(nameof(maxPoolWaiters));
+        MaxPoolSize = maxPoolSize;
+        PoolTimeout = poolTimeout;
+        MaxPoolWaiters = maxPoolWaiters;
+        MaxConcurrentLocks = Math.Max(1, maxPoolSize / 2);
+        _lockSlots = new SemaphoreSlim(MaxConcurrentLocks, MaxConcurrentLocks);
+    }
+
+    public OpenSlot AcquireOpenSlot()
+    {
+        var count = Interlocked.Increment(ref _pendingOpens);
+        if (MaxPoolWaiters > 0 && count > MaxPoolWaiters)
+        {
+            Interlocked.Decrement(ref _pendingOpens);
+            throw new PostgresPoolSaturatedException(
+                $"PostgreSQL connection pool is saturated (max_pool_size={MaxPoolSize}, max_pool_waiters={MaxPoolWaiters}).",
+                retryAfterSeconds: 1);
+        }
+        return new OpenSlot(this);
+    }
+
+    public async ValueTask<LockSlot> AcquireLockSlotAsync(CancellationToken ct = default)
+    {
+        if (!await _lockSlots.WaitAsync(PoolTimeout, ct).ConfigureAwait(false))
+        {
+            throw new PostgresPoolSaturatedException(
+                $"PostgreSQL advisory-lock budget is saturated (max_concurrent_locks={MaxConcurrentLocks}, max_pool_size={MaxPoolSize}).",
+                retryAfterSeconds: 1);
+        }
+        return new LockSlot(this);
+    }
+
+    public struct OpenSlot : IDisposable
+    {
+        private PostgresPoolBudget? _owner;
+        internal OpenSlot(PostgresPoolBudget owner) => _owner = owner;
+        public void Dispose()
+        {
+            var owner = Interlocked.Exchange(ref _owner, null);
+            if (owner is not null) Interlocked.Decrement(ref owner._pendingOpens);
+        }
+    }
+
+    public sealed class LockSlot : IDisposable
+    {
+        private PostgresPoolBudget? _owner;
+        internal LockSlot(PostgresPoolBudget owner) => _owner = owner;
+        public void Dispose()
+        {
+            var owner = Interlocked.Exchange(ref _owner, null);
+            owner?._lockSlots.Release();
+        }
+    }
+}
+
+/// <summary>
 /// One pooled <see cref="NpgsqlDataSource"/> per distinct settings. When a password file is configured,
 /// Npgsql's periodic password provider re-reads it so new physical connections pick up a rotated secret
 /// without restarting the process. Already-open sessions (including LISTEN) keep their login until they drop.
@@ -204,7 +360,16 @@ public sealed class PostgresConnectionSource
     private static readonly ConcurrentDictionary<string, PostgresConnectionSource> Cache = new(StringComparer.Ordinal);
     private readonly NpgsqlDataSource _dataSource;
 
-    private PostgresConnectionSource(NpgsqlDataSource dataSource) => _dataSource = dataSource;
+    public PostgresPoolBudget Budget { get; }
+    public int MaxPoolSize => Budget.MaxPoolSize;
+    public TimeSpan PoolTimeout => Budget.PoolTimeout;
+    public int MaxPoolWaiters => Budget.MaxPoolWaiters;
+
+    private PostgresConnectionSource(NpgsqlDataSource dataSource, PostgresPoolBudget budget)
+    {
+        _dataSource = dataSource;
+        Budget = budget;
+    }
 
     public static PostgresConnectionSource ForBinding(IReadOnlyDictionary<string, string>? options, string context)
         => Shared(PostgresConnectionSettings.Resolve(options, context));
@@ -216,6 +381,7 @@ public sealed class PostgresConnectionSource
 
     public async ValueTask<NpgsqlConnection> OpenConnectionAsync(CancellationToken ct = default)
     {
+        using var slot = Budget.AcquireOpenSlot();
         long t0 = Stopwatch.GetTimestamp();
         try
         {
@@ -229,6 +395,7 @@ public sealed class PostgresConnectionSource
 
     public NpgsqlConnection OpenConnection()
     {
+        using var slot = Budget.AcquireOpenSlot();
         long t0 = Stopwatch.GetTimestamp();
         try
         {
@@ -240,12 +407,33 @@ public sealed class PostgresConnectionSource
         }
     }
 
+    /// <summary>
+    /// Opens a connection reserved for a session-scoped advisory lock, bounded by
+    /// <see cref="PostgresPoolBudget.MaxConcurrentLocks"/> so locked actor/thread turns never exhaust the pool.
+    /// </summary>
+    public async ValueTask<(NpgsqlConnection Connection, PostgresPoolBudget.LockSlot Slot)> OpenLockConnectionAsync(CancellationToken ct = default)
+    {
+        var lockSlot = await Budget.AcquireLockSlotAsync(ct).ConfigureAwait(false);
+        try
+        {
+            var conn = await OpenConnectionAsync(ct).ConfigureAwait(false);
+            return (conn, lockSlot);
+        }
+        catch
+        {
+            lockSlot.Dispose();
+            throw;
+        }
+    }
+
     private static PostgresConnectionSource Shared(PostgresConnectionSettings settings)
         => Cache.GetOrAdd(settings.CacheKey, _ => Create(settings));
 
     private static PostgresConnectionSource Create(PostgresConnectionSettings settings)
     {
-        var builder = new NpgsqlDataSourceBuilder(settings.ToConnectionString());
+        var connStr = settings.ToConnectionString();
+        var parsed = new NpgsqlConnectionStringBuilder(connStr);
+        var builder = new NpgsqlDataSourceBuilder(connStr);
         if (settings.PasswordFile is { } file)
         {
             var path = file;
@@ -254,6 +442,10 @@ public sealed class PostgresConnectionSource
                 settings.PasswordRefresh,
                 TimeSpan.FromSeconds(Math.Min(5, Math.Max(1, settings.PasswordRefresh.TotalSeconds))));
         }
-        return new PostgresConnectionSource(builder.Build());
+        var budget = new PostgresPoolBudget(
+            parsed.MaxPoolSize,
+            TimeSpan.FromSeconds(Math.Max(1, parsed.Timeout)),
+            settings.EffectiveMaxPoolWaiters);
+        return new PostgresConnectionSource(builder.Build(), budget);
     }
 }

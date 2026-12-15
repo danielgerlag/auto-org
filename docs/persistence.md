@@ -104,6 +104,12 @@ On .NET, a password that contains `;`, `=`, quotes, or spaces must not be interp
 
 `password_file` (or `AORG_PG_PASSWORD_FILE` / `PG_PASSWORD_FILE`) is re-read for every new physical connection. The file is either the raw password or a JSON object with a `password` string (the RDS / Secrets Manager shape). `password_refresh_sec` (default 60, minimum 1) is how long Npgsql keeps the last password before reading the file again. A rotated password therefore applies to new connections without a process restart. Connections that are already open, including a Postgres `LISTEN` socket, keep their login until that session ends and reconnects. A password injected only as an environment variable is fixed for the life of the process; point `password_file` at a file that a secret mount refreshes. When the file is set, it replaces any password embedded in `connection_string`.
 
+To bound per-process database connections and shed load cleanly under saturation, `[actors]` (and any Postgres binding) supports:
+
+- `max_pool_size` (or `AORG_PG_MAX_POOL_SIZE` / `PG_MAX_POOL_SIZE`, default `24`, or an explicit `Maximum Pool Size` in `connection_string`): hard cap on physical connections in the shared `NpgsqlDataSource` (including long-lived `LISTEN` sockets). Advisory locks are capped at `max(1, max_pool_size / 2)` so queries and inbox admits retain headroom.
+- `pool_timeout_sec` (or `AORG_PG_POOL_TIMEOUT_SEC` / `PG_POOL_TIMEOUT_SEC`, default `5`, or an explicit `Timeout` in `connection_string`): seconds a caller waits for a pool slot before failing transiently.
+- `max_pool_waiters` (or `AORG_PG_MAX_POOL_WAITERS` / `PG_MAX_POOL_WAITERS`, default `max(16, 2 * max_pool_size)`; `0` disables the cap): maximum callers concurrently queued to open a connection before new callers shed immediately with `PostgresPoolSaturatedException` (mapped to HTTP `503 store_unavailable` + `Retry-After`).
+
 On startup, `AutoOrgLangGraphEngine` reloads all saved actor states and dedup sets. Call `recover_pending_outboxes()` to replay any interrupted outbox items, and use a context manager (`with AutoOrgLangGraphEngine.from_files(...) as engine:`) so checkpointer and OTLP connections flush cleanly on exit:
 
 ```python

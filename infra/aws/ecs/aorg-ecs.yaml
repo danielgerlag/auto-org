@@ -42,6 +42,7 @@ Metadata:
           - EnableAdminPort
           - TaskNetwork
           - DbInstanceClass
+          - DbMaxPoolSize
           - DbName
           - DbMasterUsername
           - DbDeletionProtection
@@ -127,7 +128,13 @@ Parameters:
     Type: String
     Default: db.t4g.micro
     AllowedPattern: '^db\.[a-z0-9]+\.[a-z0-9]+$'
-    Description: RDS instance class. Default db.t4g.micro.
+    Description: RDS instance class. Default db.t4g.micro (~80-90 usable connections); size with DbMaxPoolSize and DesiredCount.
+  DbMaxPoolSize:
+    Type: Number
+    Default: 24
+    MinValue: 4
+    MaxValue: 200
+    Description: Max PostgreSQL pool size per task (AORG_PG_MAX_POOL_SIZE and Orleans ADO.NET pool). Keep 2 * DesiredCount * DbMaxPoolSize below RDS usable max_connections for rolling deploys.
   DbName:
     Type: String
     Default: aorg
@@ -745,7 +752,7 @@ Resources:
       SecretString: !If
         - OrleansRedis
         - !Sub '${Redis.PrimaryEndPoint.Address}:${Redis.PrimaryEndPoint.Port},password={{resolve:secretsmanager:${RedisAuthSecret}:SecretString}},ssl=true,abortConnect=false'
-        - !Sub 'Host=${Db.Endpoint.Address};Port=5432;Database=${DbName};Username=${DbMasterUsername};Password={{resolve:secretsmanager:${DbSecret}:SecretString:password}};SSL Mode=Require;Trust Server Certificate=true'
+        - !Sub 'Host=${Db.Endpoint.Address};Port=5432;Database=${DbName};Username=${DbMasterUsername};Password={{resolve:secretsmanager:${DbSecret}:SecretString:password}};SSL Mode=Require;Trust Server Certificate=true;Maximum Pool Size=${DbMaxPoolSize};Timeout=5'
       Tags:
         - Key: project
           Value: !Ref ProjectTag
@@ -1183,6 +1190,8 @@ Resources:
               Value: !Ref DbName
             - Name: PG_USER
               Value: !Ref DbMasterUsername
+            - Name: AORG_PG_MAX_POOL_SIZE
+              Value: !Sub '${DbMaxPoolSize}'
             - Name: TOOL_SINK_URL
               Value: !Sub 'http://tool-sink.${NamespaceName}:9000'
             - Name: AORG_BEDROCK_KEY_REVISION
@@ -1292,6 +1301,7 @@ Resources:
                 else
                 echo 'backend = "postgres"'
                 echo 'connection_string = "Host=${!PG_HOST};Port=5432;Database=${!PG_DATABASE};Username=${!PG_USER};Password=${!PG_PASSWORD};SSL Mode=Require;Trust Server Certificate=true"'
+                echo 'max_pool_size = "${!AORG_PG_MAX_POOL_SIZE}"'
                 fi
                 echo
                 echo '[server]'
@@ -1447,6 +1457,8 @@ Resources:
               Value: !Ref DbName
             - Name: PG_USER
               Value: !Ref DbMasterUsername
+            - Name: AORG_PG_MAX_POOL_SIZE
+              Value: !Sub '${DbMaxPoolSize}'
             - Name: TOOL_SINK_URL
               Value: !Sub 'http://tool-sink.${NamespaceName}:9000'
             - !If
