@@ -757,11 +757,13 @@ public static class ActorStateCodec
 
     private static object? CloneValue(object? v) => v switch
     {
-        null or string or bool or int or long or double or float or decimal
+        null or string or bool or int or long or decimal
             or byte or sbyte or short or ushort or uint or ulong or char
             or Guid or DateTime or DateTimeOffset or TimeSpan => v,
+        double d => RequireFinite(d),
+        float f => RequireFinite(f),
         JsonElement je => OrgValueTypes.FromJson(je),
-        JsonNode node => node.DeepClone(),
+        JsonNode node => CloneJsonNode(node),
         HashSet<string> hs => hs.Order(StringComparer.Ordinal).ToArray(),
         string[] sa => (string[])sa.Clone(),
         object?[] arr => CloneArray(arr),
@@ -773,8 +775,47 @@ public static class ActorStateCodec
         _ => v.GetType().IsValueType ? v : OrgValueTypes.FromJson(JsonSerializer.SerializeToElement(v, v.GetType()))
     };
 
+    private static double RequireFinite(double d) =>
+        double.IsFinite(d) ? d : throw new ArgumentException($"Non-finite double value '{d}' cannot be persisted as JSON.");
+
+    private static float RequireFinite(float f) =>
+        float.IsFinite(f) ? f : throw new ArgumentException($"Non-finite float value '{f}' cannot be persisted as JSON.");
+
+    private static JsonNode CloneJsonNode(JsonNode node)
+    {
+        ValidateJsonNodeFinite(node);
+        return node.DeepClone();
+    }
+
+    private static void ValidateJsonNodeFinite(JsonNode? node)
+    {
+        switch (node)
+        {
+            case JsonObject obj:
+                foreach (var kv in obj) ValidateJsonNodeFinite(kv.Value);
+                break;
+            case JsonArray arr:
+                foreach (var item in arr) ValidateJsonNodeFinite(item);
+                break;
+            case JsonValue val:
+                if (val.TryGetValue<double>(out var d)) RequireFinite(d);
+                else if (val.TryGetValue<float>(out var f)) RequireFinite(f);
+                break;
+        }
+    }
+
     private static object CloneTypedArray(Array arr)
     {
+        if (arr is double[] da)
+        {
+            for (int i = 0; i < da.Length; i++) RequireFinite(da[i]);
+            return (double[])da.Clone();
+        }
+        if (arr is float[] fa)
+        {
+            for (int i = 0; i < fa.Length; i++) RequireFinite(fa[i]);
+            return (float[])fa.Clone();
+        }
         var elemType = arr.GetType().GetElementType();
         if (elemType is not null && (elemType.IsPrimitive || elemType.IsEnum || elemType == typeof(decimal)))
             return (Array)arr.Clone();

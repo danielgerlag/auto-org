@@ -115,6 +115,90 @@ public sealed class ServerLoggingAndHotPathTests
     }
 
     [Fact]
+    public void LoggingOverride_InheritedDefaultAndParentCategory_AreRespectedWhenAorgLogLevelUnset()
+    {
+        var defaultDebugBuilder = WebApplication.CreateBuilder();
+        defaultDebugBuilder.Configuration.AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["Logging:LogLevel:Default"] = "Debug"
+        });
+        ServerSecurityPolicy.ConfigureLogging(defaultDebugBuilder, new AutoOrgServerOptions { LogLevel = null });
+        using (var app = defaultDebugBuilder.Build())
+        {
+            var factory = app.Services.GetRequiredService<ILoggerFactory>();
+            Assert.True(factory.CreateLogger("Microsoft.AspNetCore.Hosting.Diagnostics").IsEnabled(LogLevel.Debug));
+            Assert.True(factory.CreateLogger("AutoOrg.Server").IsEnabled(LogLevel.Debug));
+        }
+
+        var parentInfoBuilder = WebApplication.CreateBuilder();
+        parentInfoBuilder.Configuration.AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["Logging:LogLevel:Microsoft"] = "Information"
+        });
+        ServerSecurityPolicy.ConfigureLogging(parentInfoBuilder, new AutoOrgServerOptions { LogLevel = null });
+        using (var app = parentInfoBuilder.Build())
+        {
+            var factory = app.Services.GetRequiredService<ILoggerFactory>();
+            Assert.True(factory.CreateLogger("Microsoft.AspNetCore.Hosting.Diagnostics").IsEnabled(LogLevel.Information));
+        }
+
+        var parentErrorBuilder = WebApplication.CreateBuilder();
+        parentErrorBuilder.Configuration.AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["Logging:LogLevel:Microsoft"] = "Error",
+            ["Logging:EventLog:LogLevel:Microsoft"] = "Error"
+        });
+        ServerSecurityPolicy.ConfigureLogging(parentErrorBuilder, new AutoOrgServerOptions { LogLevel = null });
+        using (var app = parentErrorBuilder.Build())
+        {
+            var factory = app.Services.GetRequiredService<ILoggerFactory>();
+            Assert.False(factory.CreateLogger("Microsoft.AspNetCore.Hosting.Diagnostics").IsEnabled(LogLevel.Warning));
+            Assert.True(factory.CreateLogger("Microsoft.AspNetCore.Hosting.Diagnostics").IsEnabled(LogLevel.Error));
+            Assert.True(factory.CreateLogger("AutoOrg.Server").IsEnabled(LogLevel.Information));
+        }
+    }
+
+    [Fact]
+    public async Task InMemoryActorStateStore_RejectsNonFiniteNumbersInStateAndBatches()
+    {
+        var spec = AorgParser.Parse("""
+            org FloatOrg version "1.0.0" {
+              msg Add(id: Id, delta: Float)
+              actor Acc keyed_by(id: Id) {
+                state {
+                  total: Float = 0.0
+                }
+                on a: Add from External {
+                  total = total + a.delta
+                }
+              }
+            }
+            """);
+        var actor = spec.Actors.Single();
+        var store = new InMemoryActorStateStore();
+
+        var overflowState = ActorInstanceState.CreateInitial(actor);
+        overflowState.Fields["total"] = 1.7e308 + 1.7e308; // +Infinity
+        overflowState.ProcessedEnvelopeIds.Add("env-overflow");
+
+        await Assert.ThrowsAsync<ArgumentException>(() => store.CommitAsync("Acc", "k1", overflowState));
+        Assert.Null(await store.LoadOneAsync("Acc", "k1", actor));
+
+        // Nested non-finite value in batch payload is also rejected without persisting state
+        var okState = ActorInstanceState.CreateInitial(actor);
+        okState.Fields["total"] = 1.0;
+        var badBatch = new ActorDeliveryBatch(
+            "batch-1", "env-2", "corr-2", DateTimeOffset.UtcNow, "law", [],
+            new Dictionary<string, object?> { ["nested"] = new Dictionary<string, object?> { ["x"] = double.NaN } },
+            [new ActorDeliveryEffect("eff-1", new EmitMessageOutbox("External", "Add",
+                new Dictionary<string, object?> { ["vals"] = new double[] { 1.0, double.NegativeInfinity } }))],
+            []);
+
+        await Assert.ThrowsAsync<ArgumentException>(() => store.CommitAsync("Acc", "k2", okState, badBatch));
+        Assert.Null(await store.LoadOneAsync("Acc", "k2", actor));
+    }
+
+    [Fact]
     public void AwsTemplates_ExposeTaskCpuMemoryAndLogLevelParameters()
     {
         var root = RepoRoot();

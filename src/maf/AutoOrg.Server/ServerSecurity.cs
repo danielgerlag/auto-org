@@ -90,6 +90,7 @@ public sealed class ServerSecurityPolicy
     internal static void ConfigureLogging(WebApplicationBuilder builder, AutoOrgServerOptions options)
     {
         var explicitAspNet = builder.Configuration["Logging:LogLevel:Microsoft.AspNetCore"];
+        var explicitMicrosoft = builder.Configuration["Logging:LogLevel:Microsoft"];
         var explicitDefault = builder.Configuration["Logging:LogLevel:Default"];
         LogLevel? parsedOverride = !string.IsNullOrWhiteSpace(options.LogLevel)
             ? AutoOrgServerOptions.ParseLogLevel(options.LogLevel, "--log-level / AORG_LOG_LEVEL")
@@ -102,17 +103,14 @@ public sealed class ServerSecurityPolicy
             if (overrideLevel > LogLevel.Warning)
                 builder.Logging.Services.Configure<LoggerFilterOptions>(o =>
                     o.Rules.Add(new LoggerFilterRule("Microsoft.Extensions.Logging.EventLog.EventLogLoggerProvider", null, overrideLevel, null)));
-            if (string.IsNullOrWhiteSpace(explicitAspNet))
+            if (string.IsNullOrWhiteSpace(explicitAspNet) && string.IsNullOrWhiteSpace(explicitMicrosoft))
                 builder.Logging.AddFilter("Microsoft.AspNetCore", overrideLevel);
         }
-        else if (string.IsNullOrWhiteSpace(explicitAspNet))
+        else if (string.IsNullOrWhiteSpace(explicitAspNet)
+            && string.IsNullOrWhiteSpace(explicitMicrosoft)
+            && string.IsNullOrWhiteSpace(explicitDefault))
         {
-            var defaultLevel = !string.IsNullOrWhiteSpace(explicitDefault)
-                && Enum.TryParse<LogLevel>(explicitDefault.Trim(), ignoreCase: true, out var cfgDefault)
-                && cfgDefault > LogLevel.Warning
-                    ? cfgDefault
-                    : LogLevel.Warning;
-            builder.Logging.AddFilter("Microsoft.AspNetCore", defaultLevel);
+            builder.Logging.AddFilter("Microsoft.AspNetCore", LogLevel.Warning);
         }
     }
 
