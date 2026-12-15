@@ -467,13 +467,14 @@ public static class ControlPlaneHostBuilder
             }
         });
 
+        var controlPlaneSlaStopping = app.Lifetime.ApplicationStopping;
         _ = Task.Run(async () =>
         {
-            while (!app.Lifetime.ApplicationStopping.IsCancellationRequested)
+            while (!controlPlaneSlaStopping.IsCancellationRequested)
             {
                 try
                 {
-                    await Task.Delay(TimeSpan.FromSeconds(1), app.Lifetime.ApplicationStopping).ConfigureAwait(false);
+                    await Task.Delay(TimeSpan.FromSeconds(1), controlPlaneSlaStopping).ConfigureAwait(false);
                 }
                 catch (OperationCanceledException) { break; }
 
@@ -482,9 +483,9 @@ public static class ControlPlaneHostBuilder
                     if (m.DeferredInbox is null) continue;
                     try
                     {
-                        await m.DeferredInbox.SweepExpiredAsync(ct: app.Lifetime.ApplicationStopping).ConfigureAwait(false);
+                        await m.DeferredInbox.SweepExpiredAsync(ct: controlPlaneSlaStopping).ConfigureAwait(false);
                     }
-                    catch (OperationCanceledException) when (app.Lifetime.ApplicationStopping.IsCancellationRequested)
+                    catch (OperationCanceledException) when (controlPlaneSlaStopping.IsCancellationRequested)
                     {
                         return;
                     }

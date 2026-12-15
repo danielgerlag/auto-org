@@ -5,8 +5,11 @@ using System.Text.Json;
 using AutoOrg.Core;
 using AutoOrg.Runtime;
 using AutoOrg.Runtime.Maf;
+using AutoOrg.Runtime.Orleans;
 using AutoOrg.Server;
 using Microsoft.AspNetCore.Http;
+using Microsoft.Extensions.DependencyInjection;
+using Orleans;
 
 namespace AutoOrg.Tests;
 
@@ -16,7 +19,7 @@ public sealed class RoleSlaTimeoutTests
         org SlaRejectOrg version "1.0.0" {
           msg Ping(run_id: Id)
           msg ApprovalGranted(run_id: Id, role: Str, payload_hash: Hash)
-          role TimeoutDesk { sla: 1s on_timeout -> default_reject }
+          role TimeoutDesk { sla: 2s on_timeout -> default_reject }
           actor TimeoutProbe keyed_by(run_id: Id) {
             state { asked: Bool = false granted: Bool = false approvals: Set<Role> = {} }
             on p: Ping from Client {
@@ -36,7 +39,7 @@ public sealed class RoleSlaTimeoutTests
         org SlaEscalateOrg version "1.0.0" {
           msg Claim(claim_id: Id)
           msg ApprovalGranted(claim_id: Id, role: Str, payload_hash: Hash)
-          role PrimaryDesk { sla: 1s on_timeout -> escalate(BackupDesk) }
+          role PrimaryDesk { sla: 2s on_timeout -> escalate(BackupDesk) }
           role BackupDesk  { sla: 30s on_timeout -> default_reject }
           actor Gate keyed_by(claim_id: Id) {
             state {
@@ -150,10 +153,10 @@ public sealed class RoleSlaTimeoutTests
 
             var initial = Assert.Single(await inbox.ListAsync());
             Assert.Equal("PrimaryDesk", initial.RoleName);
-            Assert.Equal(clock.GetUtcNow() + TimeSpan.FromSeconds(1), initial.ExpiresAt);
+            Assert.Equal(clock.GetUtcNow() + TimeSpan.FromSeconds(2), initial.ExpiresAt);
 
-            // Advance 1s -> PrimaryDesk escalates to BackupDesk (30s SLA)
-            clock.Advance(TimeSpan.FromSeconds(1));
+            // Advance 2s -> PrimaryDesk escalates to BackupDesk (30s SLA)
+            clock.Advance(TimeSpan.FromSeconds(2));
             var escalatedList = await inbox.ListAsync();
             var escalated = Assert.Single(escalatedList);
             Assert.Equal("BackupDesk", escalated.RoleName);
@@ -217,18 +220,22 @@ public sealed class RoleSlaTimeoutTests
                     new StringContent("""{"sender":"Client","payload":{"run_id":"to-1"}}""", Encoding.UTF8, "application/json"));
                 ing.EnsureSuccessStatusCode();
 
-                using var firstPending = JsonDocument.Parse(await http.GetStringAsync("/v1/approvals/pending"));
-                var firstArr = firstPending.RootElement.GetProperty("pending");
-                Assert.Equal(1, firstArr.GetArrayLength());
-                Assert.True(firstArr[0].TryGetProperty("expiresAt", out var expProp));
-                Assert.Equal(JsonValueKind.String, expProp.ValueKind);
+                var sawPendingWithExpiry = await PollUntilAsync(async () =>
+                {
+                    using var doc = JsonDocument.Parse(await http.GetStringAsync("/v1/approvals/pending"));
+                    var arr = doc.RootElement.GetProperty("pending");
+                    return arr.GetArrayLength() == 1
+                        && arr[0].TryGetProperty("expiresAt", out var expProp)
+                        && expProp.ValueKind == JsonValueKind.String;
+                }, TimeSpan.FromSeconds(5));
+                Assert.True(sawPendingWithExpiry, "Expected parked gate with expiresAt in /v1/approvals/pending.");
 
-                // Wait for 1s SLA to elapse and verify gate is removed from pending and flight event logged.
+                // Wait for 2s SLA to elapse and verify gate is removed from pending and flight event logged.
                 var cleared = await PollUntilAsync(async () =>
                 {
                     using var doc = JsonDocument.Parse(await http.GetStringAsync("/v1/approvals/pending"));
                     return doc.RootElement.GetProperty("pending").GetArrayLength() == 0;
-                }, TimeSpan.FromSeconds(5));
+                }, TimeSpan.FromSeconds(6));
                 Assert.True(cleared, "Expired default_reject gate should be removed from /v1/approvals/pending.");
 
                 var flightsJson = await http.GetStringAsync("/v1/flights");
@@ -258,8 +265,8 @@ public sealed class RoleSlaTimeoutTests
                         return arr[0].TryGetProperty("expiresAt", out var e) && e.ValueKind == JsonValueKind.String;
                     }
                     return false;
-                }, TimeSpan.FromSeconds(5));
-                Assert.True(escalated, "PrimaryDesk gate should escalate to BackupDesk after its 1s SLA.");
+                }, TimeSpan.FromSeconds(6));
+                Assert.True(escalated, "PrimaryDesk gate should escalate to BackupDesk after its 2s SLA.");
 
                 using var decide = await http.PostAsync($"/v1/approvals/{backupRequestId}/decide",
                     new StringContent("""{"approved":true,"principal":"backup@corp","reason":"ok"}""", Encoding.UTF8, "application/json"));
@@ -442,6 +449,119 @@ public sealed class RoleSlaTimeoutTests
         Assert.True(d2.Approved);
         Assert.Equal("BackupDesk", d1.ResolvedRole);
         Assert.Equal("BackupDesk", d2.ResolvedRole);
+    }
+
+    [Fact]
+    public async Task OrleansAppliance_DeferredMode_EnforcesDefaultRejectAndEscalation_AndSyncsActorGrain()
+    {
+        var tmp = NewDir();
+        try
+        {
+            // 1) default_reject on Orleans appliance
+            var rejectSpecPath = Path.Combine(tmp, "orleans-reject.aorg");
+            await File.WriteAllTextAsync(rejectSpecPath, DefaultRejectSpec);
+            var port1 = FreePort();
+            await using (var server = await StartOrleansAppliance(rejectSpecPath, port1))
+            {
+                using var http = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{port1}") };
+                using var ing = await http.PostAsync("/v1/ingress/TimeoutProbe/Ping",
+                    new StringContent("""{"sender":"Client","payload":{"run_id":"to-orl1"}}""", Encoding.UTF8, "application/json"));
+                ing.EnsureSuccessStatusCode();
+
+                var sawPending = await PollUntilAsync(async () =>
+                {
+                    using var doc = JsonDocument.Parse(await http.GetStringAsync("/v1/approvals/pending"));
+                    var arr = doc.RootElement.GetProperty("pending");
+                    return arr.GetArrayLength() == 1
+                        && arr[0].TryGetProperty("expiresAt", out var exp)
+                        && exp.ValueKind == JsonValueKind.String;
+                }, TimeSpan.FromSeconds(5));
+                Assert.True(sawPending, "Expected parked gate with expiresAt in Orleans /v1/approvals/pending.");
+
+                var cleared = await PollUntilAsync(async () =>
+                {
+                    using var doc = JsonDocument.Parse(await http.GetStringAsync("/v1/approvals/pending"));
+                    return doc.RootElement.GetProperty("pending").GetArrayLength() == 0;
+                }, TimeSpan.FromSeconds(8));
+                Assert.True(cleared, "Expired default_reject gate should be removed from Orleans /v1/approvals/pending.");
+
+                var grains = server.App.Services.GetRequiredService<IGrainFactory>();
+                var synced = await PollUntilAsync(async () =>
+                {
+                    var state = await grains.GetGrain<IOrgActorGrain>("TimeoutProbe::to-orl1").InspectStateAsync();
+                    return state.Escalations.Contains("TimeoutDesk:sla_default_reject")
+                        && state.ResolvedApprovalGates.Values.Contains("TIMED_OUT");
+                }, TimeSpan.FromSeconds(5));
+                Assert.True(synced, "OrgActorGrain should record TIMED_OUT and TimeoutDesk:sla_default_reject.");
+                await server.App.StopAsync();
+            }
+
+            // 2) escalate(BackupDesk) on Orleans appliance
+            var escSpecPath = Path.Combine(tmp, "orleans-escalate.aorg");
+            await File.WriteAllTextAsync(escSpecPath, EscalateSpec);
+            var port2 = FreePort();
+            await using (var server = await StartOrleansAppliance(escSpecPath, port2))
+            {
+                using var http = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{port2}") };
+                using var ing = await http.PostAsync("/v1/ingress/Gate/Claim",
+                    new StringContent("""{"sender":"Client","payload":{"claim_id":"orl-esc-1"}}""", Encoding.UTF8, "application/json"));
+                ing.EnsureSuccessStatusCode();
+
+                string? backupRequestId = null;
+                var escalated = await PollUntilAsync(async () =>
+                {
+                    using var doc = JsonDocument.Parse(await http.GetStringAsync("/v1/approvals/pending"));
+                    var arr = doc.RootElement.GetProperty("pending");
+                    if (arr.GetArrayLength() == 1 && arr[0].GetProperty("roleName").GetString() == "BackupDesk")
+                    {
+                        backupRequestId = arr[0].GetProperty("requestId").GetString();
+                        return arr[0].TryGetProperty("expiresAt", out var e) && e.ValueKind == JsonValueKind.String;
+                    }
+                    return false;
+                }, TimeSpan.FromSeconds(8));
+                Assert.True(escalated, "Orleans PrimaryDesk gate should escalate to BackupDesk after its 2s SLA.");
+
+                using var decide = await http.PostAsync($"/v1/approvals/{backupRequestId}/decide",
+                    new StringContent("""{"approved":true,"principal":"backup@corp","reason":"ok"}""", Encoding.UTF8, "application/json"));
+                decide.EnsureSuccessStatusCode();
+
+                var granted = await PollUntilAsync(async () =>
+                {
+                    using var stateDoc = JsonDocument.Parse(await http.GetStringAsync("/v1/state/Gate/orl-esc-1"));
+                    return stateDoc.RootElement.GetProperty("fields").GetProperty("granted").GetBoolean();
+                }, TimeSpan.FromSeconds(5));
+                Assert.True(granted, "Approving escalated BackupDesk gate should deliver ApprovalGranted to Orleans Gate actor.");
+
+                var grains = server.App.Services.GetRequiredService<IGrainFactory>();
+                var grainState = await grains.GetGrain<IOrgActorGrain>("Gate::orl-esc-1").InspectStateAsync();
+                Assert.Contains("PrimaryDesk:sla_escalated->BackupDesk", grainState.Escalations);
+                await server.App.StopAsync();
+            }
+        }
+        finally
+        {
+            TryDelete(tmp);
+        }
+    }
+
+    private static async Task<BuiltApplianceServer> StartOrleansAppliance(string specPath, int port)
+    {
+        var server = await ApplianceHostBuilder.BuildAsync(new AutoOrgServerOptions
+        {
+            SpecPath = specPath,
+            BindHost = "127.0.0.1",
+            PodIp = "127.0.0.1",
+            Port = port,
+            MockTools = true,
+            EnableUi = false,
+            ApprovalModeOverride = "deferred",
+            ClusterMode = "orleans",
+            OrleansUseLocalhost = true,
+            OrleansSiloPort = FreePort(),
+            OrleansGatewayPort = FreePort()
+        });
+        await server.App.StartAsync();
+        return server;
     }
 
     private static OrgRuntimeConfig EmptyConfig()

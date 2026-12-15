@@ -252,6 +252,37 @@ public sealed class DeferredApprovalInbox : IHumanApprovalHandler
         return ev;
     }
 
+    /// <summary>
+    /// Resolves any unclaimed gate matching <paramref name="correlationId"/>, <paramref name="actorName"/>,
+    /// <paramref name="actorKey"/>, and <paramref name="roleName"/> as timed out (used when an external timer
+    /// such as an Orleans reminder fires ahead of local wall-clock expiry).
+    /// </summary>
+    internal async Task<IReadOnlyList<DeferredApprovalTimeoutEvent>> ResolveTimedOutMatchesAsync(
+        string correlationId,
+        string actorName,
+        string actorKey,
+        string roleName,
+        CancellationToken ct = default)
+    {
+        var results = new List<DeferredApprovalTimeoutEvent>();
+        results.AddRange(await SweepExpiredAsync(ct: ct).ConfigureAwait(false));
+        var remaining = await _store.ListAsync(_scope, ct).ConfigureAwait(false);
+        var now = _time.GetUtcNow();
+        foreach (var gate in remaining)
+        {
+            if (gate.Resolving) continue;
+            if (!string.Equals(gate.CorrelationId, correlationId, StringComparison.Ordinal)
+                || !string.Equals(gate.ActorName, actorName, StringComparison.Ordinal)
+                || !string.Equals(gate.ActorKey, actorKey, StringComparison.Ordinal)
+                || !string.Equals(gate.RoleName, roleName, StringComparison.Ordinal))
+                continue;
+            var effectiveNow = gate.ExpiresAt is { } exp && exp > now ? exp : now;
+            var ev = await ResolveExpiredGateAsync(gate, effectiveNow, null, ct).ConfigureAwait(false);
+            if (ev is not null) results.Add(ev);
+        }
+        return results;
+    }
+
     internal string? IdKey => _idKey;
     internal Task<DeferredApprovalRecord?> ClaimAsync(string requestId, bool approved, CancellationToken ct)
         => _store.TryClaimAsync(_scope, requestId, approved, ct);

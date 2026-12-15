@@ -376,14 +376,15 @@ public static class ApplianceHostBuilder
 
         if (deferredInbox is not null)
         {
+            var slaStopping = app.Lifetime.ApplicationStopping;
             _ = Task.Run(async () =>
             {
-                while (!app.Lifetime.ApplicationStopping.IsCancellationRequested)
+                while (!slaStopping.IsCancellationRequested)
                 {
                     try
                     {
-                        await Task.Delay(TimeSpan.FromSeconds(1), app.Lifetime.ApplicationStopping).ConfigureAwait(false);
-                        await deferredInbox.SweepExpiredAsync(ct: app.Lifetime.ApplicationStopping).ConfigureAwait(false);
+                        await Task.Delay(TimeSpan.FromSeconds(1), slaStopping).ConfigureAwait(false);
+                        await deferredInbox.SweepExpiredAsync(ct: slaStopping).ConfigureAwait(false);
                     }
                     catch (OperationCanceledException) { break; }
                     catch { /* retry next tick */ }
@@ -1304,6 +1305,35 @@ public static class ApplianceHostBuilder
         });
 
         var approvalGateway = app.Services.GetRequiredService<OrleansApprovalGateway>();
+        approvalGateway.Inbox.OnTimeout = ev =>
+        {
+            engine.RecordApprovalSlaTimeout(
+                ev.ExpiredGate.CorrelationId,
+                ev.ExpiredGate.ActorName,
+                ev.ExpiredGate.ActorKey,
+                ev.ExpiredGate.RoleName,
+                ev.ExpiredGate.BoundHash,
+                ev.EscalatedGate?.RoleName);
+            _ = approvalGateway.NotifyActorTimeoutAsync(ev);
+        };
+        var orleansSlaStopping = app.Lifetime.ApplicationStopping;
+        app.Lifetime.ApplicationStarted.Register(() =>
+        {
+            _ = Task.Run(async () =>
+            {
+                while (!orleansSlaStopping.IsCancellationRequested)
+                {
+                    try
+                    {
+                        await Task.Delay(TimeSpan.FromSeconds(1), orleansSlaStopping).ConfigureAwait(false);
+                        await approvalGateway.Inbox.SweepExpiredAsync(ct: orleansSlaStopping).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException) { break; }
+                    catch { /* retry next tick */ }
+                }
+            });
+        });
+
         app.MapGet("/v1/approvals/pending", async (HttpContext ctx, CancellationToken reqCt) =>
         {
             if (!security.AuthorizeRead(ctx))
@@ -1594,7 +1624,7 @@ internal sealed class DeclarativeOrleansEffectHost(
     }
 
     public Task RecordSlaEscalationAsync(string correlationId, string actorName, string entityKey, string roleName, string outcome, CancellationToken ct = default)
-        => approvals is null ? Task.CompletedTask : approvals.Inbox.SweepExpiredAsync(ct: ct);
+        => approvals is null ? Task.CompletedTask : approvals.HandleReminderTimeoutAsync(correlationId, actorName, entityKey, roleName, ct);
 }
 
 internal static class ServerJsonHelpers

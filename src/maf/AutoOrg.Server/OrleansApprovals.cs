@@ -139,4 +139,24 @@ internal sealed class OrleansApprovalGateway
         if (outcome == "ApprovalGateExpired")
             throw new OrgSecurityViolationException($"Approval gate '{gate.RequestId}' already expired by its role SLA.");
     }
+
+    public Task HandleReminderTimeoutAsync(
+        string correlationId, string actorName, string actorKey, string roleName, CancellationToken ct = default)
+        => Inbox.ResolveTimedOutMatchesAsync(correlationId, actorName, actorKey, roleName, ct);
+
+    public async Task NotifyActorTimeoutAsync(DeferredApprovalTimeoutEvent ev)
+    {
+        var actor = _bundle.Spec.Actors.FirstOrDefault(a => a.Name == ev.ExpiredGate.ActorName);
+        if (actor is null || actor.IsStateless) return;
+        try
+        {
+            await OrleansOrgRouter.ResolveSlaTimeoutAsync(
+                _grains, actor, ev.ExpiredGate.ActorKey,
+                ev.ExpiredGate.RoleName, ev.ExpiredGate.CorrelationId, ev.ExpiredGate.BoundHash).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine($"[approvals] Orleans actor SLA sync failed for {ev.ExpiredGate.ActorName}[{ev.ExpiredGate.ActorKey}]: {ex.Message}");
+        }
+    }
 }
