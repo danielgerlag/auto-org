@@ -167,14 +167,26 @@ dotnet add package AutoOrg.Runtime.Orleans --prerelease   # optional, for Orlean
 
 The same verified `*.orgir.json` bundle runs across **Microsoft Agent Framework + Foundry** (`.NET 10`), **Amazon Bedrock Converse** (`.NET 10` and `Python 3.12`), **Google Vertex AI Gemini** (`.NET 10` and `Python 3.12`), **GitHub Copilot SDK** (`.NET 10`), **Microsoft Orleans** (`.NET 10`), **LangGraph** (`Python 3.12`), and **LangChain Deep Agents** (`Python 3.12`) by swapping `bindings/aorg.<env>.toml`. Bedrock uses the AWS credential chain (an ECS task role, no Azure identity); see [`docs/bedrock.md`](./docs/bedrock.md). Vertex AI uses Google Application Default Credentials (a Cloud Run or GKE service account); see [`docs/vertex.md`](./docs/vertex.md).
 
-Start here, or browse the full [6-level learning curve and 12 dual-runtime apps](./docs/examples.md):
+Start here, or browse the full [6-level learning curve and live apps](./docs/examples.md):
 
 | Starter example | Mode | What you learn |
 | :--- | :---: | :--- |
+| **[`LiveTreasuryBank`](./examples/LiveTreasuryBank/README.md)** *(Flagship)* | No-code `aorg-server` + live web app | Zero org host code: an LLM agent and deterministic actor share live `/mcp` tools (`BankRead`, `BankBoard`) on a real-time bank UI while `BankSettlement` is firewalled to the actor's outbox behind a `FinanceController` approval gate |
 | [`examples/learning-curve/01–06`](./docs/examples.md#part-1-6-level-learning-curve-exampleslearning-curve) | Offline (01, 02, 05) · Foundry (03, 04, 06) | Progressive ladder: decision tables → human gates → agents → judges → concurrency → multi-role quorum |
 | [`ExternContractGate`](./examples/ExternContractGate/README.md) | Offline (`.NET` & `Python`) | Host-code `extern fn ... ensures` checks with automatic state rollback |
 | [`SelfTuningFraudDesk`](./examples/SelfTuningFraudDesk/README.md) | Offline (`.NET` & `Python`) | Quarantine curation (`aorg curate`), offline threshold tuning (`aorg learn`), and `[shadow]` diffs |
 | [`SimpleSupportDesk`](./examples/SimpleSupportDesk/README.md) | Foundry (`.NET` & `Python`) | Prompt-injection judge, capability-jailed agent, $100 `Manager` gate, irreversible refund outbox |
+
+Run the flagship **`LiveTreasuryBank`** example in two terminals (zero custom org code, zero Python installs):
+
+```bash
+# Terminal 1 — Standalone web UI + Streamable HTTP /mcp server (http://127.0.0.1:3000)
+python3 examples/LiveTreasuryBank/app/server.py
+
+# Terminal 2 — Vanilla aorg-server (http://127.0.0.1:8080/ui)
+aorg-server --spec examples/LiveTreasuryBank/treasury.aorg \
+  --bindings examples/LiveTreasuryBank/bindings/aorg.dev.toml --port 8080 --ui --watch
+```
 
 ---
 
