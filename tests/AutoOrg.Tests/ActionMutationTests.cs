@@ -77,12 +77,20 @@ public sealed class ActionMutationTests
     }
 
     [Fact]
-    public void SurvivingCalls_ChangeTheRealOutboxButNotRecordedState()
+    public void DeskEffectsKillTheRealOutboxMutantsThatSurviveTheStateInvariantAlone()
     {
-        var spec = AorgParser.ParseFile(Desk);
-        var report = MutationTester.Run(spec, new MutationOptions(
-            Operators: new HashSet<string> { SpecMutator.ChangeToolArgument, SpecMutator.DuplicateToolCall }));
+        var desk = AorgParser.ParseFile(Desk);
+        var options = new MutationOptions(Operators: new HashSet<string> { SpecMutator.ChangeToolArgument, SpecMutator.DuplicateToolCall });
+        var guarded = MutationTester.Run(desk, options);
+        Assert.True(guarded.Complete, guarded.BaselineFailure);
+        Assert.Equal(8, guarded.TotalMutants);
+        Assert.Equal(guarded.TotalMutants, guarded.Killed);
+        Assert.All(guarded.Outcomes, o => Assert.StartsWith("EffectViolation", o.Detail));
+
+        var spec = desk with { Verifications = [desk.Verifications.Single() with { Effects = null }] };
+        var report = MutationTester.Run(spec, options);
         Assert.True(report.Complete, report.BaselineFailure);
+        Assert.Equal(guarded.TotalMutants, report.Survived);
         var autoPay = report.Outcomes.Where(o => o.Mutant.Context.EndsWith("on DraftResolution")).ToList();
         var changed = autoPay.Single(o => o.Mutant.Mutated == "call PaymentApi.issue_refund(ticket_id, 250)");
         var duplicate = autoPay.Single(o => o.Mutant.Operator == SpecMutator.DuplicateToolCall);
@@ -114,7 +122,7 @@ public sealed class ActionMutationTests
         Assert.NotEqual(calls[0].IdempotencyKey, calls[1].IdempotencyKey);
 
         var wrongState = AorgParser.Parse(File.ReadAllText(Desk).Replace("refund_usd = d.refund_usd", "refund_usd = 250"));
-        Assert.Equal("HighRefundRequiresManager", OrgModelChecker.Verify(wrongState, wrongState.Verifications.Single()).ViolatedProperty);
+        Assert.Equal("HighRefundRequiresManager", OrgModelChecker.Verify(wrongState, spec.Verifications.Single()).ViolatedProperty);
     }
 
     private const string Dispatch = """
@@ -316,14 +324,15 @@ public sealed class ActionMutationTests
         using var stdout = new StringWriter();
         using var stderr = new StringWriter();
         string[] args = ["mutate", Desk, "--operators", "duplicate-tool-call", "--json"];
-        Assert.Equal(1, await AorgCliRunner.RunAsync(args, stdout, stderr));
+        Assert.Equal(0, await AorgCliRunner.RunAsync(args, stdout, stderr));
         using var json = JsonDocument.Parse(stdout.ToString());
         Assert.True(json.RootElement.GetProperty("complete").GetBoolean());
         Assert.All(json.RootElement.GetProperty("mutants").EnumerateArray(), mutant =>
         {
             Assert.Equal("effect", mutant.GetProperty("coverage").GetString());
             Assert.Equal(Desk, mutant.GetProperty("location").GetProperty("file").GetString());
-            Assert.Contains("outbox", mutant.GetProperty("hint").GetString());
+            Assert.Equal("killed", mutant.GetProperty("status").GetString());
+            Assert.Equal("SupportGuarantees.OneRefundPerTicket", mutant.GetProperty("killedBy").GetString());
         });
 
         stdout.GetStringBuilder().Clear();

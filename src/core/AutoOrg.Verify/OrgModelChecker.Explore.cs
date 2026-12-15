@@ -54,15 +54,18 @@ public static partial class OrgModelChecker
         }
     }
 
-    private static VerificationReport VerifyCore(OrgSpec spec, VerifyDecl verify, int maxStates, int? maxStatesCap = null)
+    private static VerificationReport VerifyCore(OrgSpec spec, VerifyDecl verify, int maxStates, int? maxStatesCap,
+        CoverageTracker coverage, Action<WorldState>? observe)
     {
         maxStates = IntBound(verify, "MaxStates", maxStates);
         if (maxStatesCap is int cap) maxStates = Math.Min(maxStates, cap);
         var sw = System.Diagnostics.Stopwatch.StartNew();
         var ctx = BuildContext(spec, verify);
         ctx.MaxStates = maxStates;
-        ctx.Cov = s_cov;
-        var reductions = PlanReductions(ctx);
+        ctx.Cov = coverage;
+        // Discovery observes undeclared predicates. Preserve the original input domains, but don't
+        // quotient away states that a new predicate might distinguish.
+        var reductions = observe is null ? PlanReductions(ctx) : new ReductionPlan();
         var initial = BuildInitialState(spec, verify, ctx.Msgs);
 
         if (verify.Temporals.Count > 64)
@@ -112,6 +115,7 @@ public static partial class OrgModelChecker
         // Invariants are checked when a state is first reached (like TLC), so a violation at depth d is reported before any
         // failing transition out of a depth-d state: the counterexample stays a shortest one.
         ctx.Cov?.ObserveState(initial);
+        observe?.Invoke(initial);
         if (FirstViolatedIndex(initial, verify.Invariants) is { } violatedInitially)
             return Report(false, verify.Invariants[violatedInitially].Name, "SafetyInvariant", [], propertyIndex: violatedInitially);
         if (initialFailure is not null) return MonitorReport(initialFailure, []);
@@ -169,7 +173,11 @@ public static partial class OrgModelChecker
                     return Report(false, s.Failure, s.FailureKind, null);
                 ctx.Cov?.ObserveState(s.Next);
                 var (trace, tunables) = ReplayPath(ctx, reductions, graph, initial, graph.PathTo(ci), s);
-                return Report(false, s.Failure, s.FailureKind, trace, tunables: tunables);
+                // The binder requires effect names to be unique within this scenario.
+                int? effectIndex = s.FailureKind == "EffectViolation"
+                    ? Enumerable.Range(0, verify.EffectList.Count).Single(i => verify.EffectList[i].Name == s.Failure)
+                    : null;
+                return Report(false, s.Failure, s.FailureKind, trace, tunables: tunables, propertyIndex: effectIndex);
             }
             if (failedEdge is not null) continue;
 
@@ -181,7 +189,10 @@ public static partial class OrgModelChecker
                 var fp = Fingerprint(ctx, reductions, s.Next, sb);
                 if (!graph.Index.TryGetValue(fp, out var ni))
                 {
+                    if (observe is not null && graph.Count >= maxStates)
+                        return Report(false, $"StateLimitExceeded (maxStates={maxStates})", "StateLimitExceeded", null);
                     ni = graph.Add(fp, ci, s.FairClass, classWords);
+                    observe?.Invoke(s.Next);
                     if (FirstViolatedIndex(s.Next, verify.Invariants) is { } violated)
                     {
                         ctx.Cov?.ObserveState(s.Next);
@@ -512,6 +523,7 @@ public static partial class OrgModelChecker
                 // The failing transition itself, taken from the replayed state (a symmetric image of where it was found).
                 var target = Fingerprint(ctx, plan, failing.Next, sb);
                 var match = Expand(ctx, cur).FirstOrDefault(s => s.FailureKind == failing.FailureKind && s.MonitorFailure == failing.MonitorFailure
+                    && (failing.FailureKind != "EffectViolation" || (s.Failure == failing.Failure && s.Action == failing.Action))
                     && (failing.MonitorFailure is null || s.FairClass == failing.FairClass) && Fingerprint(ctx, plan, s.Next, sb) == target)
                     ?? throw new InvalidOperationException("Counterexample reconstruction diverged from the explored state graph.");
                 CollectStepTunables(match);

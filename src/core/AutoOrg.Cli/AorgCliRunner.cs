@@ -19,6 +19,7 @@ public static class AorgCliRunner
     {
         ["verify"] = "aorg verify <spec.aorg> [--emit-tla <dir>] [--emit-test <dir>] [--backend bfs|tlc|apalache|z3|induction] [--fail-on-vacuity] [--show-domains] [--trace-json <file>] [--mutate]\n  Run static/taint analysis, tunable interval proofs, assume-guarantee domain composition, and model checking.\n  --emit-test writes invariant and one-shot eventually counterexamples as <Org>_<Verify>.replay.json plus an xUnit test that replays them against the runtime.\n  `--backend induction` adds unbounded SMT proofs (see `aorg prove`).\n  Counterexamples show each step's guards, state diff, and `.aorg` source line; `--trace-json` writes the structured trace; `--mutate` runs `aorg mutate`.",
         ["prove"] = ProveCommand.Usage,
+        ["discover"] = DiscoverCommand.Usage,
         ["mutate"] = "aorg mutate <spec.aorg> [--verify <Name>] [--operators <op,op,...>] [--max-mutants N] [--max-states N] [--json] [--allow-survivors]\n  Test guards, decisions, approvals and committed actions against unchanged verify blocks.\n  Exits 1 for incomplete runs or surviving mutants (unless --allow-survivors).\n  Operators: " + string.Join(", ", SpecMutator.AllOperators),
         ["build"] = "aorg build <spec.aorg> [-o <bundle.orgir.json>] [--backend bfs|tlc|apalache|z3|induction] [--sign-key <key.pem>] [--strict]\n  Verify spec and emit a proof-carrying Plane 1 OrgBundle with a proof certificate (`dev_bfs` or `strict_formal`), DSSE-signed with --sign-key or AORG_PROOF_SIGNING_KEY.",
         ["keygen"] = "aorg keygen [-o <prefix>] [--force]\n  Generate an ECDSA P-256 proof signing key pair (<prefix>.key.pem, <prefix>.pub.pem).",
@@ -97,7 +98,7 @@ public static class AorgCliRunner
             int exitCode = cmd switch
             {
                 "verify" => await CmdVerifyAsync(rest, stdout, stderr, theme, errTheme),
-                "prove" => CmdProve(rest, stdout, stderr, theme, errTheme, jsonFlag),
+                "prove" or "discover" => CmdProof(cmd, rest, stdout, stderr, theme, errTheme, jsonFlag),
                 "mutate" => AorgMutateCommand.Run(rest, stdout, stderr, theme, errTheme),
                 "build" => await CmdBuildAsync(rest, stdout, stderr, theme, errTheme),
                 "keygen" => await CmdKeygenAsync(rest, stdout, stderr),
@@ -171,6 +172,8 @@ public static class AorgCliRunner
         w.WriteLine("      Static/taint checks, tunable interval proofs, domain composition, and model checking.");
         w.WriteLine(Cmd("prove", "<spec.aorg> [--depth N] [--no-strengthen] [--propose-cmd \"<cmd>\"] [--json]"));
         w.WriteLine("      Unbounded SMT proofs: inductive actor invariants + assume/guarantee contracts, with CTIs and lemmas.");
+        w.WriteLine(Cmd("discover", "<spec.aorg> [--max-states N] [--json]"));
+        w.WriteLine("      Suggest checked actor invariants and flag gaps in irreversible effect contracts.");
         w.WriteLine(Cmd("build", "<spec.aorg> [-o <bundle.orgir.json>] [--backend bfs|tlc|apalache|z3|induction] [--sign-key <key.pem>] [--strict]"));
         w.WriteLine("      Verify spec and emit a proof-carrying Plane 1 OrgBundle (`dev_bfs` or `strict_formal`).");
         w.WriteLine(Cmd("keygen", "[-o <prefix>]"));
@@ -427,7 +430,10 @@ public static class AorgCliRunner
             foreach (var r in rep.Reductions ?? [])
                 stdout.WriteLine($"{t.Cyan("[REDUCE]")} {r}");
             foreach (var w in rep.Warnings ?? [])
-                stdout.WriteLine($"  [{t.Warn("WARN")}] {w}");
+                if (w.StartsWith("Coverage: effect ", StringComparison.Ordinal))
+                    stdout.WriteLine($"{t.Cyan("[EFFECT]")} bounded {w["Coverage: effect ".Length..]}");
+                else
+                    stdout.WriteLine($"  [{t.Warn("WARN")}] {w}");
             if (showDomains)
             {
                 if (rep.DerivedDomains is { } dd)
@@ -454,7 +460,7 @@ public static class AorgCliRunner
                 catch (TlaEmitException ex)
                 {
                     stdout.WriteLine($"{t.Cyan("[TLA+]")}   {t.Warn("not emitted")}: {ex.Message}");
-                    if (v.HasMonitors && rep.Passed) return 1;
+                    if (rep.Passed && (v.HasMonitors || spec.Verifications.Any(s => s.EffectList.Count > 0))) return 1;
                 }
             }
             if (emitTestDir is not null && rep.MonitorViolation is not null)
@@ -550,9 +556,13 @@ public static class AorgCliRunner
         return 0;
     }
 
-    private static int CmdProve(string[] args, TextWriter stdout, TextWriter stderr, CliTheme t, CliTheme et, bool json)
+    private static int CmdProof(string command, string[] args, TextWriter stdout, TextWriter stderr, CliTheme t, CliTheme et, bool json)
     {
-        if (args.Length < 1) { stderr.WriteLine("Usage: " + ProveCommand.Usage.Split('\n')[0]); return 1; }
+        if (args.Length < 1 || args[0].StartsWith("--", StringComparison.Ordinal))
+        {
+            stderr.WriteLine("Usage: " + CommandUsage[command].Split('\n')[0]);
+            return 1;
+        }
         var spec = AorgParser.ParseFile(args[0]);
         var diags = StaticAnalyzer.Analyze(spec);
         if (diags.Any(d => d.Severity == "ERROR"))
@@ -562,6 +572,7 @@ public static class AorgCliRunner
             stderr.WriteLine($"{et.Fail("FAIL:")} Static analysis errors detected.");
             return 1;
         }
+        if (command == "discover") return DiscoverCommand.Run(spec, args[1..], stdout, stderr, json);
         return ProveCommand.Run(spec, args, GetOption, stdout, stderr, t, et, json);
     }
 
@@ -594,7 +605,9 @@ public static class AorgCliRunner
             if (result.FailedInduction is { } induction)
             {
                 if (spec.Verifications.Count > 0)
-                    stdout.WriteLine("  Finite BFS checks passed, but induction found a violation. No certificate issued.");
+                    stdout.WriteLine(induction.Obligations.Any(o => o.Status == AutoOrg.Verify.Induction.InductionStatus.Violated)
+                        ? "  Finite BFS checks passed, but induction found a violation. No certificate issued."
+                        : "  Finite BFS checks passed, but induction could not prove all effect obligations. No certificate issued.");
                 ProveCommand.PrintReport(spec, induction, new(), stdout, stderr, t, et);
             }
             return 1;
@@ -1179,7 +1192,7 @@ public static class AorgCliRunner
 
         var broker = new InteractiveApprovalBroker(moduleApproval ?? new AutoApproveHandler(), interactiveByDefault: true);
         await using var engine = new OrgFabricEngine(bundle, vizPolicy, foundryConfig, toolAdapters, broker, externs);
-        var tla = spec.Verifications.FirstOrDefault() is { HasMonitors: false } first ? TlaEmitter.EmitTlaModule(spec, first) : "";
+        var tla = TlaEmitter.EmitPreview(spec);
         var scenarios = module is not null ? modulePresets : WorldScenarioDeriver.DeriveFromSpec(spec);
 
         Func<string, Dictionary<string, object?>, CancellationToken, Task<Dictionary<string, object?>>>? prepare =

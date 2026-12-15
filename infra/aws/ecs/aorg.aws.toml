@@ -6,10 +6,13 @@
 [actors]
 backend = "postgres"
 connection_string = "Host=${PG_HOST};Port=5432;Database=${PG_DATABASE};Username=${PG_USER};Password=${PG_PASSWORD};SSL Mode=Require;Trust Server Certificate=true"
+# Sized for RDS db.t4g.micro (~80-90 usable connections) with 2x rolling-deploy headroom.
+max_pool_size = "24"
 
 [memories.OrderAuditLog]
 backend = "postgres_log"
 connection_string = "Host=${PG_HOST};Port=5432;Database=${PG_DATABASE};Username=${PG_USER};Password=${PG_PASSWORD};SSL Mode=Require;Trust Server Certificate=true"
+max_pool_size = "24"
 
 [tools.InventoryApi]
 backend = "http"

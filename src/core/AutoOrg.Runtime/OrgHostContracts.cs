@@ -25,7 +25,8 @@ public sealed record HumanApprovalRequest(
     IReadOnlyDictionary<string, object?> ActorStateSnapshot,
     string ActorKey = "__singleton__",
     string? KeyField = null,
-    string? EffectId = null)
+    string? EffectId = null,
+    DateTimeOffset? ExpiresAt = null)
 {
     /// <summary>
     /// Stable identity of this gate: the outbox effect id when known, otherwise a digest of the gate tuple.
@@ -43,6 +44,11 @@ public sealed record HumanApprovalDecision(bool Approved, string PrincipalId, st
     /// this is not a rejection and does not inject <c>ApprovalGranted</c>.
     /// </summary>
     public bool Parked { get; init; }
+
+    /// <summary>
+    /// The role that ultimately resolved the gate (may differ from the requested role after an SLA escalation).
+    /// </summary>
+    public string? ResolvedRole { get; init; }
 }
 
 public interface IHumanApprovalHandler

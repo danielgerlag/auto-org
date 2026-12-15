@@ -26,8 +26,8 @@ public static partial class OrgModelChecker
     private static ReductionPlan PlanReductions(CheckerContext ctx)
     {
         var plan = new ReductionPlan();
-        // Obligations track concrete keys, payloads and global step counts across transitions.
-        if (ctx.Verify.HasMonitors) return plan;
+        // Obligations track concrete keys, opaque approval hashes, payloads and global step counts.
+        if (ctx.Verify.HasMonitors || ctx.Verify.EffectList.Count > 0) return plan;
         if (!BoundDisabled(ctx.Verify, SymmetryReductionBound) && SymmetricIds(ctx) is { } ids)
         {
             plan.Renamings = Permutations(ids).Skip(1).Select(perm =>
@@ -99,7 +99,8 @@ public static partial class OrgModelChecker
         names.UnionWith(ctx.Spec.Decisions.Where(d => d.Protocol is not null).SelectMany(d => d.Protocol!.StaticApprovers));
         names.UnionWith(JudgeStatuses);
         bool unsafeExpr = false;
-        foreach (var e in AllExpressions(ctx.Spec, ctx.Verify))
+        var assertions = ctx.Verify.Invariants.Concat(ctx.Verify.Temporals).Select(a => a.Predicate);
+        foreach (var e in RuntimeExpressions(ctx.Spec).Concat(assertions))
         {
             Walk(e, x =>
             {
@@ -140,7 +141,18 @@ public static partial class OrgModelChecker
         }
     }
 
-    private static IEnumerable<Expr> AllExpressions(OrgSpec spec, VerifyDecl verify)
+    internal static bool CallsRuntimeFunction(OrgSpec spec, string name)
+    {
+        bool found = false;
+        foreach (var expression in RuntimeExpressions(spec))
+        {
+            Walk(expression, e => found |= e is CallExpr call && call.FuncName == name);
+            if (found) return true;
+        }
+        return false;
+    }
+
+    private static IEnumerable<Expr> RuntimeExpressions(OrgSpec spec)
     {
         foreach (var a in spec.Actors)
         {
@@ -159,7 +171,6 @@ public static partial class OrgModelChecker
         }
         foreach (var f in spec.ExternFunctions)
             if (f.Ensures is not null) yield return f.Ensures;
-        foreach (var a in verify.Invariants.Concat(verify.Temporals)) yield return a.Predicate;
     }
 
     private static IEnumerable<Expr> StatementExpressions(IReadOnlyList<ActorStmt> stmts)

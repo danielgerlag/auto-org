@@ -70,8 +70,46 @@ internal static class InboxHttp
         {
             try { entry = await inbox.WaitForTerminalAsync(entry.EnvelopeId, wait, ctx.RequestAborted).ConfigureAwait(false) ?? entry; }
             catch (OperationCanceledException) when (ctx.RequestAborted.IsCancellationRequested) { return Results.Empty; }
+            catch (Exception ex)
+            {
+                Console.Error.WriteLine($"[ingress] wait failed after admission for {inbox.Scope}/{entry.EnvelopeId}; returning 202 receipt: {ex.Message}");
+                return AcceptedReceiptResult(ctx, inbox, entry, admitted.ReceiptId, admitted.LanePosition, receiptBase, extra);
+            }
         }
-        return await EntryResponseAsync(ctx, inbox, entry, admitted.ReceiptId, ingressPod, receiptBase, extra).ConfigureAwait(false);
+        try
+        {
+            return await EntryResponseAsync(ctx, inbox, entry, admitted.ReceiptId, ingressPod, receiptBase, extra).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (ctx.RequestAborted.IsCancellationRequested)
+        {
+            return Results.Empty;
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine($"[ingress] response read failed after admission for {inbox.Scope}/{entry.EnvelopeId}; returning 202 receipt: {ex.Message}");
+            return AcceptedReceiptResult(ctx, inbox, entry, admitted.ReceiptId, admitted.LanePosition, receiptBase, extra);
+        }
+    }
+
+    private static IResult AcceptedReceiptResult(
+        HttpContext ctx,
+        IngressInbox inbox,
+        InboxEntry entry,
+        string receiptId,
+        long? lanePosition,
+        string receiptBase,
+        IReadOnlyDictionary<string, object?>? extra)
+    {
+        ctx.Response.Headers.Location = $"{receiptBase}/{receiptId}";
+        ctx.Response.Headers.RetryAfter = inbox.ReceiptRetryAfterSeconds(lanePosition).ToString(CultureInfo.InvariantCulture);
+        return Results.Json(Body(extra,
+            ("ok", true),
+            ("accepted", true),
+            ("receiptId", receiptId),
+            ("status", entry.Status),
+            ("correlationId", entry.Envelope.CorrelationId),
+            ("envelopeId", entry.EnvelopeId),
+            ("lanePosition", lanePosition)), statusCode: StatusCodes.Status202Accepted);
     }
 
     private static Dictionary<string, object?> Body(IReadOnlyDictionary<string, object?>? extra, params (string Key, object? Value)[] fields)
@@ -115,16 +153,7 @@ internal static class InboxHttp
         }
 
         var position = await inbox.Store.LanePositionAsync(inbox.Scope, entry.EnvelopeId).ConfigureAwait(false);
-        ctx.Response.Headers.Location = $"{receiptBase}/{receiptId}";
-        ctx.Response.Headers.RetryAfter = inbox.ReceiptRetryAfterSeconds(position).ToString(CultureInfo.InvariantCulture);
-        return Results.Json(Body(extra,
-            ("ok", true),
-            ("accepted", true),
-            ("receiptId", receiptId),
-            ("status", entry.Status),
-            ("correlationId", corrId),
-            ("envelopeId", entry.EnvelopeId),
-            ("lanePosition", position)), statusCode: StatusCodes.Status202Accepted);
+        return AcceptedReceiptResult(ctx, inbox, entry, receiptId, position, receiptBase, extra);
     }
 
     public static IResult Rejected(HttpContext ctx, IngressRejectedException ex, string? correlationId, IReadOnlyDictionary<string, object?>? extra = null)

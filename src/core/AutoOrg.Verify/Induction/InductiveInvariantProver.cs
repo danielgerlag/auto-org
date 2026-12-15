@@ -110,15 +110,15 @@ public sealed record CounterexampleStep(
     IReadOnlyList<ModelBinding> StateAfter);
 
 public sealed record InductionObligation(
-    string Kind,          // "invariant" | "guarantee" | "assumption" | "ranked_response"
-    string Subject,       // Actor.Invariant | Domain.Guarantee | Domain.Assumption
+    string Kind,          // "invariant" | "effect" | "guarantee" | "assumption" | "ranked_response"
+    string Subject,       // Actor.Invariant | Verify.Effect | Verify.Response | Domain.Guarantee | Domain.Assumption
     InductionStatus Status,
     string Detail,
     CtiReport? Cti = null,
     IReadOnlyList<string>? SuggestedLemmas = null,
     IReadOnlyList<CounterexampleStep>? Trace = null,
     IReadOnlyList<ModelBinding>? InitialState = null,
-    IReadOnlyList<string>? Covers = null) // invariant obligations: the `Verify.Invariant` declarations they prove
+    IReadOnlyList<string>? Covers = null) // `Verify.Property` declarations covered by this obligation
 {
     public bool Holds => Status is InductionStatus.Proved or InductionStatus.ProvedWithLemmas;
     [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
@@ -162,7 +162,7 @@ public sealed class InductionOptions
 }
 
 /// <summary>
-/// Unbounded inductive verification of `.aorg` per-actor invariants and assume/guarantee message contracts.
+/// Unbounded inductive verification of `.aorg` per-actor invariants, irreversible effects and message contracts.
 /// <para>
 /// Each keyed actor instance processes one turn at a time, so a state predicate <c>Inv</c> over one instance holds in
 /// every reachable state if (1) it holds in the initial state and (2) <c>Inv(s) ∧ handler(s, msg) ⇒ Inv(s')</c> for
@@ -178,7 +178,23 @@ public static class InductiveInvariantProver
 
     private sealed record Assumption(string Domain, DomainContract Contract);
 
+    internal static IEnumerable<Expr> CandidateExpressions(ActorDecl actor, string variable, IEnumerable<Expr> predicates)
+        => ProverContext.BuiltInCandidates(actor, variable, predicates);
+
+    // A separate context uses no assumed domain contracts or candidate state invariants.
+    internal static (bool Excluded, int Queries) ExcludesGuard(OrgSpec spec, SmtSolverInfo solver,
+        EffectAssertion effect, Expr guard, IReadOnlySet<LetCallStmt> unmatched)
+    {
+        using var ctx = new ProverContext(spec, new InductionOptions(), solver);
+        ctx.CollectIllTypedMessages();
+        var result = ctx.ProveEffect(effect.Name, effect with { Predicate = new UnaryExpr("!", guard) }, unmatched);
+        return (result.Holds, ctx.Queries);
+    }
+
     public static InductionReport Prove(OrgSpec spec, InductionOptions? options = null)
+        => Prove(spec, options, null);
+
+    internal static InductionReport Prove(OrgSpec spec, InductionOptions? options, VerifyDecl? candidates)
     {
         options ??= new InductionOptions();
         var sw = System.Diagnostics.Stopwatch.StartNew();
@@ -186,7 +202,10 @@ public static class InductiveInvariantProver
         var boundedOnly = new List<string>();
         var notes = new List<string>();
 
-        foreach (var error in ProofReferenceBinder.Analyze(spec))
+        // Only ordinary state induction sees conjectures. Ranking proofs must use the original
+        // declared invariants, not a candidate set that Houdini has yet to check.
+        var obligationsSpec = candidates is null ? spec : spec with { Verifications = [.. spec.Verifications, candidates] };
+        foreach (var error in ProofReferenceBinder.Analyze(obligationsSpec))
             obligations.Add(new("binding", error.Subject, InductionStatus.Unsupported, error.ToString()));
         if (obligations.Count > 0)
             return new(spec.Name, false, "not run", obligations, boundedOnly, notes, sw.ElapsedMilliseconds, 0);
@@ -206,7 +225,7 @@ public static class InductiveInvariantProver
             // 1. Collect per-actor invariants; global (correlation-scoped) invariants stay bounded-only.
             var invariantsByActor = new Dictionary<string, List<Pred>>(StringComparer.Ordinal);
             var covers = new Dictionary<string, List<string>>(StringComparer.Ordinal); // "Actor.PredName" -> ["Verify.Invariant"]
-            foreach (var v in spec.Verifications)
+            foreach (var v in obligationsSpec.Verifications)
             {
                 foreach (var inv in v.Invariants)
                 {
@@ -246,7 +265,6 @@ public static class InductiveInvariantProver
             ctx.CollectIllTypedMessages();
 
             // 3. Per-actor induction.
-            var guaranteedMsgs = guarantees.Select(g => g.Contract.MsgType).ToHashSet(StringComparer.Ordinal);
             foreach (var actor in spec.Actors)
             {
                 var invs = invariantsByActor.GetValueOrDefault(actor.Name) ?? [];
@@ -254,6 +272,16 @@ public static class InductiveInvariantProver
                 if (invs.Count == 0 && !emitsGuaranteed) continue;
                 obligations.AddRange(ctx.AnalyzeActor(actor, invs));
             }
+
+            // Effect-only actors also need a transition check, even with no state hypotheses.
+            foreach (var v in spec.Verifications)
+                foreach (var effect in v.EffectList)
+                {
+                    var obligation = ctx.ProveEffect($"{v.Name}.{effect.Name}", effect);
+                    obligations.Add(obligation);
+                    if (obligation.Status == InductionStatus.Unsupported)
+                        boundedOnly.Add($"{obligation.Subject}: effect unsupported by induction; check with BFS");
+                }
 
             // 4. Guarantees: discharged in the producing domain.
             var guaranteeStatus = new Dictionary<(string, string), InductionObligation>();
@@ -311,6 +339,8 @@ public static class InductiveInvariantProver
                 IEnumerable<string> actors = o.Kind switch
                 {
                     "invariant" => [o.Subject.Split('.')[0]],
+                    "effect" => spec.Verifications.SelectMany(v => v.EffectList
+                        .Where(e => $"{v.Name}.{e.Name}" == o.Subject).Select(e => e.ActorName)),
                     "guarantee" => spec.Domains.FirstOrDefault(d => d.Name == o.Subject.Split('.')[0]) is { } gd ? Members(gd) : [],
                     _ => []
                 };
@@ -1179,12 +1209,11 @@ public static class InductiveInvariantProver
 
         // ------------------------------------------------------------ candidate lemmas
 
-        private List<Pred> GenerateCandidates(ActorDecl actor, string v, List<Pred> invariants, CtiReport? cti, ActorInstanceState initial)
+        public static IEnumerable<Expr> BuiltInCandidates(ActorDecl actor, string v, IEnumerable<Expr> predicates)
         {
-            var exprs = new List<Expr>();
             var numbers = new SortedSet<double> { 0 };
             var strings = new SortedSet<string>(StringComparer.Ordinal);
-            foreach (var e in ActorExprs(actor).Concat(invariants.Select(i => i.Expr)))
+            foreach (var e in ActorExprs(actor).Concat(predicates))
             {
                 CollectNumbers(e, numbers);
                 CollectStrings(e, strings);
@@ -1232,14 +1261,18 @@ public static class InductiveInvariantProver
                     atoms.Add((realFields[i], new BinaryExpr("<=", F(realFields[i]), F(realFields[j]))));
                 }
 
-            exprs.AddRange(boolLits.Select(b => b.Lit));
-            exprs.AddRange(atoms.Select(a => a.Atom));
+            foreach (var b in boolLits) yield return b.Lit;
+            foreach (var a in atoms) yield return a.Atom;
             foreach (var (bf, bl) in boolLits)
             {
                 foreach (var (af, a) in atoms.Concat(boolLits.Select(b => (b.Field, b.Lit))))
-                    if (af != bf) exprs.Add(new BinaryExpr("implies", bl, a));
+                    if (af != bf) yield return new BinaryExpr("implies", bl, a);
             }
+        }
 
+        private List<Pred> GenerateCandidates(ActorDecl actor, string v, List<Pred> invariants, CtiReport? cti, ActorInstanceState initial)
+        {
+            var exprs = BuiltInCandidates(actor, v, invariants.Select(i => i.Expr));
             // Optional external (e.g. LLM) proposals: parsed, then solver-checked like every other candidate.
             var proposed = new List<Expr>();
             if (options.CandidateProposer is not null)
@@ -1329,6 +1362,103 @@ public static class InductiveInvariantProver
                         CollectStrings(a, acc);
                     }
                     break;
+            }
+        }
+
+        // ------------------------------------------------------------ irreversible effects
+
+        public InductionObligation ProveEffect(string subject, EffectAssertion effect, IReadOnlySet<LetCallStmt>? onlySites = null)
+        {
+            var actor = spec.Actors.Single(a => a.Name == effect.ActorName);
+            var operation = $"{effect.ToolName}.{effect.OpName}";
+            InductionObligation Result(InductionStatus status, string detail, CtiReport? cti = null)
+                => new("effect", subject, status, detail, Cti: cti, Covers: [subject]);
+
+            if (effect.KeyArgument is not null && (actor.IsReentrant || actor.Handlers.Any(h => h.IsReentrant)))
+                return Result(InductionStatus.Unsupported, "at_most_once needs a non-reentrant writer; use bounded model checking.");
+            // An ill-typed payload can take a branch that its declared sort makes unreachable.
+            foreach (var handler in actor.Handlers)
+                if (_illTyped.TryGetValue(handler.MsgType, out var why))
+                    return Result(InductionStatus.Unsupported, $"Cannot trust {actor.Name}'s input: {why}.");
+            try
+            {
+                var enc = EncodeActor(actor, _inductiveSets.GetValueOrDefault(actor.Name) ?? [], []);
+                bool CanViolate(string site, string violation)
+                {
+                    var status = CheckSatOneShot(enc, enc.Indicators.Values.Append(violation));
+                    if (status == SmtSat.Unknown)
+                        throw new SmtSolverException($"Solver returned unknown for {operation}.");
+                    // Only the successful witness is a proof obligation, not the rejected candidate fields.
+                    if (status == SmtSat.Unsat)
+                        options.Artifacts?.Add("effect", [subject], site, enc.Script, enc.Indicators.Values, violation);
+                    return status == SmtSat.Sat;
+                }
+
+                var calls = new Dictionary<HandlerEnc, string>();
+                int sites = 0;
+                foreach (var h in enc.Handlers)
+                {
+                    var called = "false";
+                    foreach (var site in h.Run.Effects.Where(s => s.Call.ToolName == effect.ToolName && s.Op.Name == effect.OpName))
+                    {
+                        if (onlySites is not null && !onlySites.Contains(site.Call)) continue;
+                        sites++;
+                        var fields = site.Op.Params;
+                        if (!fields.Select(p => SymbolicEncoder.SortOfType(p.TypeName)).SequenceEqual(site.Arguments.Select(a => a.Sort)))
+                            return Result(InductionStatus.Unsupported, $"{Describe(h.Handler)}: arguments do not match {operation}.");
+                        var args = fields.Zip(site.Arguments).ToDictionary(p => p.First.Name, p => p.Second, StringComparer.Ordinal);
+                        var ok = effect.KeyArgument is { } key
+                            ? Smt.And($"(= {args[key].Term} {enc.Key.Term})", Smt.Not(called))
+                            : enc.Encoder.EncodeEffectPredicate(effect.Predicate!, args, h.Run.Final);
+                        if (CanViolate($"{actor.Name}.{operation}:call:{sites}",
+                            Smt.And(h.Guard, site.PathCondition, Smt.Or(h.Run.Untrusted, Smt.Not(ok)))))
+                        {
+                            var universe = Universe(actor);
+                            var cti = new CtiReport(Describe(h.Handler),
+                                ReadValues(enc.Script, enc.Pre.Select(p => (p.Key, p.Value)), universe),
+                                ReadValues(enc.Script, h.Payload.Fields!.Select(p => ($"{h.Handler.ParamName}.{p.Key}", p.Value)), universe),
+                                ReadValues(enc.Script, args.Select(p => ($"{operation}.{p.Key}", p.Value)).Append(("actor key", enc.Key)), universe),
+                                ReadValues(enc.Script, h.Run.Final.Fields.Select(p => (p.Key, p.Value)), universe));
+                            return Result(InductionStatus.NotInductive, effect.KeyArgument is null
+                                ? $"Cannot establish the {operation} predicate against the committed state."
+                                : $"Cannot establish that {operation} uses the actor key and occurs at most once per turn.", cti);
+                        }
+                        called = Smt.Or(called, site.PathCondition);
+                    }
+                    calls.Add(h, called);
+                }
+                if (sites == 0)
+                    return Result(InductionStatus.Unsupported, $"No irreversible {operation} call sites in {actor.Name}.");
+                if (effect.KeyArgument is null)
+                    return Result(InductionStatus.Proved, $"Every committed {operation} intent satisfies the predicate ({sites} call site(s)).");
+
+                // After the first call the witness stays true across every handler, and no call can start true.
+                // This proves uniqueness without assuming that the runtime's own once-ledger rejects duplicates.
+                foreach (var (name, pre) in enc.Pre.Where(f => f.Value.Sort == SSort.Bool))
+                {
+                    var badStep = Smt.Or(calls.Select(entry =>
+                    {
+                        var (h, called) = entry;
+                        var post = h.Run.Final.Fields[name].Term;
+                        return Smt.And(h.Guard, Smt.Or(h.Run.Untrusted,
+                            Smt.And(pre.Term, Smt.Not(post)),
+                            Smt.And(called, Smt.Or(pre.Term, Smt.Not(post)))));
+                    }));
+                    if (!CanViolate($"{actor.Name}.{operation}:witness:{name}", badStep))
+                        return Result(InductionStatus.Proved,
+                            $"{operation} occurs at most once per actor key; solver-checked monotone witness: {actor.Name}.{name}.");
+                }
+                return Result(InductionStatus.NotInductive,
+                    $"No Boolean field permanently records the first {operation} intent. Use bounded model checking.");
+            }
+            catch (EncodingUnsupportedException ex)
+            {
+                return Result(InductionStatus.Unsupported, ex.Message);
+            }
+            catch (SmtSolverException ex)
+            {
+                RestartSession();
+                return Result(InductionStatus.Unknown, ex.Message);
             }
         }
 

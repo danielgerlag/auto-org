@@ -516,7 +516,7 @@ def _as_int(v: Any) -> int:
 
 SCOPE_UNBOUNDED = "unbounded"
 _MONITOR_KINDS = ("response", "precedence")
-_BOUNDED_KINDS = ("invariant", "temporal", *_MONITOR_KINDS)
+_BOUNDED_KINDS = ("invariant", "temporal", "effect", *_MONITOR_KINDS)
 
 
 def _bounded_claims(props: list[Any]) -> list[dict[str, Any]]:
@@ -592,7 +592,7 @@ def strict_formal_blockers(cert: dict[str, Any]) -> list[str]:
         b.append("malformed certificate coverage")
         return b
     if verify_blocks <= 0 or props_checked <= 0:
-        b.append("vacuous proof: no invariant or temporal property was checked")
+        b.append("vacuous proof: no invariant, temporal or effect property was checked")
     if cov["truncated"] is not False:
         b.append("state-space exploration was truncated")
     if decisions_skipped > 0:
@@ -652,7 +652,7 @@ def strict_formal_blockers(cert: dict[str, Any]) -> list[str]:
         b.append("properties not proved: " + ", ".join(
             f"{p.get('verify')}.{p.get('name')}={p.get('result')}" if isinstance(p, dict) else "?" for p in not_proved))
     bounded = _bounded_claims(props)
-    if len(bounded) < props_checked or (monitors and (
+    if len(bounded) < props_checked or ((monitors or any(p["kind"] == "effect" for p in bounded)) and (
             len(bounded) != props_checked or type(cov["propertiesProved"]) is not int
             or sum(p.get("result") == "proved" for p in bounded) != cov["propertiesProved"])):
         b.append("property results do not account for every checked property")
@@ -677,10 +677,10 @@ def _claim_binding_errors(cert: dict[str, Any], ir: dict[str, Any]) -> list[str]
     blocks = ir.get("verifications")
     props = cert.get("properties")
     results = _bounded_claims(props) if isinstance(props, list) else []
-    has_monitors = any(p["kind"] in _MONITOR_KINDS for p in results)
+    has_monitors = any(p["kind"] in (*_MONITOR_KINDS, "effect") for p in results)
     if not isinstance(blocks, list):
         return ["missing verify claims in the IR"] if has_monitors else []
-    monitored = [v for v in blocks if isinstance(v, dict) and (v.get("responses") or v.get("precedences"))]
+    monitored = [v for v in blocks if isinstance(v, dict) and (v.get("responses") or v.get("precedences") or v.get("effects"))]
     if not monitored and not has_monitors:
         return []
 
@@ -700,7 +700,7 @@ def _claim_binding_errors(cert: dict[str, Any], ir: dict[str, Any]) -> list[str]
             for entry in entries:
                 if not isinstance(entry, dict) or not isinstance(entry.get("name"), str):
                     return [f"malformed {kind} claim in the IR"]
-                if kind in _MONITOR_KINDS and (not entry["name"].strip() or entry["name"] in names):
+                if kind in (*_MONITOR_KINDS, "effect") and (not entry["name"].strip() or entry["name"] in names):
                     return [f"empty or duplicate {kind} claim in the IR: {v['name']}.{entry['name']}"]
                 names.add(entry["name"])
                 claims.append((v["name"], kind, entry["name"]))
@@ -710,7 +710,7 @@ def _claim_binding_errors(cert: dict[str, Any], ir: dict[str, Any]) -> list[str]
                     rankings[v["name"], entry["name"]] = entry["ranking"]
     block_counts = Counter(v["name"] for v in blocks)
     if any(block_counts[v["name"]] != 1 for v in monitored):
-        return ["duplicate verify block name for response or precedence in the IR"]
+        return ["duplicate verify block name for response, precedence or effect in the IR"]
     coverage = cert.get("coverage")
     actual = [(p["verify"], p["kind"], p["name"]) for p in results
               if isinstance(p.get("verify"), str) and isinstance(p.get("name"), str)]
@@ -779,6 +779,28 @@ def certificate_binding_errors(
                 )
             elif compare_semver(cert_parsed, min_parsed) < 0:
                 errors.append(f"verifier version '{cert_raw}' is older than minimum required '{min_raw}'")
+    properties = cert.get("properties")
+    for block in ir.get("verifications") or []:
+        if not isinstance(block, dict) or not isinstance(block.get("effects", []), (list, type(None))):
+            errors.append("malformed verify block")
+            continue
+        for rule in block.get("effects") or []:
+            if not isinstance(rule, dict) or not block.get("name") or not rule.get("name"):
+                errors.append("malformed effect assertion")
+                continue
+            bounds = cert.get("bounds")
+            triggered = isinstance(bounds, list) and any(
+                isinstance(b, dict) and b.get("verify") == block["name"] and isinstance(b.get("effectTriggers"), dict)
+                and type(count := b["effectTriggers"].get(rule["name"])) is int and count > 0
+                for b in bounds
+            )
+            if not triggered or not isinstance(properties, list) or not any(
+                isinstance(p, dict) and p.get("verify") == block["name"] and p.get("name") == rule["name"]
+                and p.get("kind") == "effect" and p.get("scope") == "bounded"
+                and p.get("engine") == "bfs" and p.get("result") == "proved"
+                for p in properties
+            ):
+                errors.append(f"missing bounded effect proof for {block['name']}.{rule['name']}")
     errors.extend(strict_formal_blockers(cert))
     errors.extend(_claim_binding_errors(cert, ir))
     return errors

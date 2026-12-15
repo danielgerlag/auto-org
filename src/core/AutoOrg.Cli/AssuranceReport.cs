@@ -30,7 +30,7 @@ internal static class AssuranceReport
         output.WriteLine($"  Coverage: {coverage.PropertiesProved}/{coverage.PropertiesChecked} bounded properties proved, " +
             $"{coverage.ExploredStates} states, {coverage.TransitionsExplored} transitions, {coverage.DecisionsSkipped} skipped decision(s).");
         if (coverage.PropertiesChecked == 0)
-            output.WriteLine("  No bounded properties checked; add a verify block with an invariant or temporal property.");
+            output.WriteLine("  No bounded properties checked; add a verify block with an invariant, temporal or effect property.");
         foreach (var handler in coverage.UnreachableHandlers ?? [])
             output.WriteLine($"  Unexercised: {handler}; check world inputs and bounds.");
         foreach (var bounds in cert.Bounds ?? []) Bounds(output, bounds, live: false);
@@ -73,6 +73,10 @@ internal static class AssuranceReport
         output.WriteLine($"  [ASSUME] world inputs: {(b.ExternalEmits.Count == 0 ? "none" : string.Join(", ", b.ExternalEmits))}" +
             (b.Temporals.Count > 0 || b.Responses is { Count: > 0 } ? "; weak fairness for liveness" : ""));
         if (live) return;
+        foreach (var (name, count) in b.EffectTriggers ?? new Dictionary<string, int>())
+            output.WriteLine($"  [EFFECT] {b.Verify}.{name}: bounded triggers={count}");
+        foreach (var operation in b.UnprotectedOperations ?? [])
+            output.WriteLine($"  [EFFECT] {b.Verify}: unprotected irreversible operation: {operation}");
         if (b.ActorKeyCounts is { Count: > 0 } keys)
             output.WriteLine($"  Actor keys: {string.Join(", ", keys.Select(kv => $"{kv.Key}={kv.Value}"))}");
         if (b.DerivedDomains is { } domains)
@@ -83,7 +87,7 @@ internal static class AssuranceReport
         foreach (var reduction in b.Reductions ?? []) output.WriteLine($"  [REDUCE] {reduction}");
     }
 
-    private static void Property(TextWriter output, ProofPropertyResult p, bool exhaustive)
+    internal static void Property(TextWriter output, ProofPropertyResult p, bool exhaustive)
     {
         var name = string.IsNullOrEmpty(p.Verify) ? p.Name : $"{p.Verify}.{p.Name}";
         var scope = p.IsUnbounded ? "unbounded" : exhaustive ? "exhaustive finite" : "bounded";
@@ -138,8 +142,8 @@ internal static class AssuranceReport
     {
         foreach (var v in spec.Verifications)
         {
-            foreach (var p in v.Invariants)
-                output.WriteLine($"  {v.Name}.{p.Name}: no unbounded result (solver unavailable).");
+            foreach (var name in v.Invariants.Select(i => i.Name).Concat(v.EffectList.Select(e => e.Name)))
+                output.WriteLine($"  {v.Name}.{name}: no unbounded result (solver unavailable).");
             foreach (var r in v.Responses ?? [])
                 if (r.Ranking is not null)
                     output.WriteLine($"  {v.Name}.{r.Name}: no unbounded result (solver unavailable).");

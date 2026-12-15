@@ -114,7 +114,8 @@ public static class StaticAnalyzer
                             diags.Add(new StaticDiagnostic("ERROR", "AORG013",
                                 $"Actor '{actor.Name}' calls undeclared op '{lc.OpName}' on tool '{lc.ToolName}'."));
                         }
-                        else if (opDecl.Params.Count > 0 && lc.Args.Count != opDecl.Params.Count)
+                        else if (lc.Args.Count != opDecl.Params.Count && (opDecl.Params.Count > 0 ||
+                            spec.Verifications.SelectMany(v => v.EffectList).Any(e => e.ToolName == lc.ToolName && e.OpName == lc.OpName)))
                         {
                             diags.Add(new StaticDiagnostic("ERROR", "AORG014",
                                 $"Actor '{actor.Name}' calls '{lc.ToolName}.{lc.OpName}' with {lc.Args.Count} arg(s), expected {opDecl.Params.Count}."));
@@ -397,7 +398,7 @@ public static class StaticAnalyzer
         return diags;
     }
 
-    private static IEnumerable<ActorStmt> FlattenStmts(IEnumerable<ActorStmt> stmts)
+    public static IEnumerable<ActorStmt> FlattenStmts(IEnumerable<ActorStmt> stmts)
     {
         foreach (var s in stmts)
         {

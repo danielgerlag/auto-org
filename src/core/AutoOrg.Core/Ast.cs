@@ -196,6 +196,8 @@ public sealed record PolicyDecl(string Name, IReadOnlyList<PolicyRule> Rules);
 
 public sealed record ExternalEmitSpec(string ExternalName, string MsgType, string TargetActor);
 public sealed record NamedAssertion(string Name, string QuantifierVar, string TargetCollection, Expr Predicate);
+public sealed record EffectAssertion(string Name, string ToolName, string OpName, string ActorName,
+    IReadOnlyList<string> Arguments, Expr? Predicate, string? KeyArgument);
 public sealed record ResponseRanking(string Field, string FairDelivery);
 public sealed record ResponseAssertion(string Name, string QuantifierVar, string TargetCollection, Expr Trigger, Expr Response, int? WithinSteps)
 {
@@ -209,8 +211,11 @@ public sealed record VerifyDecl(
     IReadOnlyDictionary<string, IReadOnlyList<object>> Bounds,
     IReadOnlyList<ExternalEmitSpec> ExternalEmits,
     IReadOnlyList<NamedAssertion> Invariants,
-    IReadOnlyList<NamedAssertion> Temporals)
+    IReadOnlyList<NamedAssertion> Temporals,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] IReadOnlyList<EffectAssertion>? Effects = null)
 {
+    [JsonIgnore]
+    public IReadOnlyList<EffectAssertion> EffectList => Effects ?? [];
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public IReadOnlyList<ResponseAssertion>? Responses { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]

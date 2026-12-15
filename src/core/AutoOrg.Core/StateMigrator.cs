@@ -160,7 +160,8 @@ public static class StateMigrator
         return new ActorInstanceState(
             nextFields,
             new HashSet<string>(oldState.ProcessedEnvelopeIds, StringComparer.Ordinal),
-            oldState.StashedEnvelopes.ToList());
+            oldState.StashedEnvelopes.ToList(),
+            new HashSet<string>(oldState.EffectLedger, StringComparer.Ordinal));
     }
 
     private static object? CloneValue(object? v) => v is HashSet<string> hs ? new HashSet<string>(hs, StringComparer.Ordinal) : v;

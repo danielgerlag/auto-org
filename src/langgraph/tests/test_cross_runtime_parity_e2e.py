@@ -36,6 +36,35 @@ def _load_fraud_bundle() -> dict:
     return json.loads(FRAUD_BUNDLE.read_text(encoding="utf-8"))
 
 
+def test_dotnet_mixed_effect_and_progress_evidence_in_python(tmp_path: Path) -> None:
+    from autoorg_core.proof import generate_key_pair, sign_certificate
+
+    cli = ["dotnet", "run", "--no-build", "--project", str(REPO_ROOT / "src/core/AutoOrg.Cli"), "--"]
+    spec = REPO_ROOT / "tests/fixtures/bundles/mixed-effects-progress.aorg"
+    target = tmp_path / "mixed.orgir.json"
+    prefix = tmp_path / "ci"
+    subprocess.run([*cli, "keygen", "-o", str(prefix)], check=True, capture_output=True)
+    subprocess.run([*cli, "build", str(spec), "--strict", "--sign-key", str(prefix) + ".key.pem", "-o", str(target)],
+                   check=True, capture_output=True)
+    bundle = json.loads(target.read_text(encoding="utf-8"))
+    verify_bundle_integrity(bundle, ProofPolicy.STRICT_FORMAL, trusted_keys=[(tmp_path / "ci.pub.pem").read_text()])
+    evidence = bundle["attestation"]["certificate"]
+    assert evidence["bounds"][0]["effectTriggers"] == {"Matches": 2, "Once": 2}
+    assert {p["name"]: p["triggerCount"] for p in evidence["properties"] if "triggerCount" in p} == {
+        "Resolves": 1, "Order": 2,
+    }
+    priv, pub = generate_key_pair()
+    for family in ("effect", "response", "precedence"):
+        missing = copy.deepcopy(evidence)
+        if family == "effect":
+            del missing["bounds"][0]["effectTriggers"]["Matches"]
+        else:
+            del next(p for p in missing["properties"] if p["kind"] == family)["triggerCount"]
+        bundle["attestation"]["envelope"] = sign_certificate(missing, priv)
+        with pytest.raises(OrgBundleIntegrityError, match="missing bounded effect proof|missing trigger count"):
+            verify_bundle_integrity(bundle, ProofPolicy.STRICT_FORMAL, trusted_keys=[pub])
+
+
 def test_python_bundle_integrity_proof_policy_and_hot_swap(tmp_path: Path) -> None:
     bundle = _load_fraud_bundle()
     # 1. Valid dev_bfs bundle passes DEV_BFS and fails STRICT_FORMAL

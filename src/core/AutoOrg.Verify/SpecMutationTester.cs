@@ -99,8 +99,8 @@ public static partial class SpecMutator
 
     public static string? SurvivorHint(string op) => op switch
     {
-        ChangeToolArgument => "Check the committed tool arguments against the authorized payload in an outbox test. Actor-state invariants do not observe the actual arguments.",
-        DuplicateToolCall => "Check the number of committed calls per operation in an outbox test. Actor state alone cannot establish exactly-once effects.",
+        ChangeToolArgument => "Use an effect predicate to compare committed outbox arguments with the authorized payload and final state.",
+        DuplicateToolCall => "Use an at_most_once effect contract for the outbox operation and business key.",
         DropApprovalRequirement => "Exercise the missing-role case and assert the action requires every authorized role for this revision.",
         ChangeApprovalPayload => "Compare the requested hash with the intended payload in an outbox test; check a returned approval matches the current revision.",
         StaleRevision => "Exercise two distinct revisions and assert that a stale response cannot authorize the current action.",
@@ -372,6 +372,9 @@ public static class MutationTester
         };
     }
 
+    private static bool PropertyFailed(string? failureKind) =>
+        failureKind is "SafetyInvariant" or "TemporalLiveness" or "TemporalDeadline" or "TemporalPrecedence" or "EffectViolation";
+
     /// <summary>Runs the `aorg verify` pipeline; "survived" means everything passed.</summary>
     private static (string Status, string? KilledBy, string? Detail) Check(OrgSpec spec, IReadOnlyList<VerifyDecl> verifies, int maxStates)
     {
@@ -394,7 +397,7 @@ public static class MutationTester
                         return ("inconclusive", null, $"{v.Name}:compositional: {unsupported}");
                     foreach (var domain in comp.Domains.Where(d => !d.Passed))
                     {
-                        if (domain.FailureKind is not ("SafetyInvariant" or "TemporalLiveness"))
+                        if (!PropertyFailed(domain.FailureKind))
                             return ("inconclusive", null, $"{v.Name}:{domain.DomainName}: {domain.FailureKind}: {domain.ViolatedProperty}");
                     }
                     if (comp.Domains.FirstOrDefault(d => !d.Passed) is { } failed)
@@ -406,7 +409,7 @@ public static class MutationTester
                 if (rep.Passed && comp is { Passed: false })
                     return ("inconclusive", null, $"{v.Name}:compositional: {string.Join(", ", comp.UnmatchedAssumptions)}");
                 if (rep.Passed) continue;
-                if (rep.FailureKind is not ("SafetyInvariant" or "TemporalLiveness" or "TemporalDeadline" or "TemporalPrecedence"))
+                if (!PropertyFailed(rep.FailureKind))
                     return ("inconclusive", null, $"{v.Name}: {rep.FailureKind}: {rep.ViolatedProperty}");
                 var trace = rep.CounterexampleTrace is { Count: > 0 } t ? $" (counterexample: {t.Count} steps)" : "";
                 return ("killed", $"{v.Name}.{rep.ViolatedProperty}", $"{rep.FailureKind}{trace}");

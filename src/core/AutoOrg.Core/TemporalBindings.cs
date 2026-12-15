@@ -13,6 +13,7 @@ public static class TemporalBindings
             Error("duplicate verify block name.");
 
         var names = verify.Invariants.Concat(verify.Temporals).Select(p => p.Name).ToHashSet(StringComparer.Ordinal);
+        names.UnionWith(verify.EffectList.Select(e => e.Name));
         void CheckName(string name)
         {
             if (string.IsNullOrWhiteSpace(name) || !names.Add(name))

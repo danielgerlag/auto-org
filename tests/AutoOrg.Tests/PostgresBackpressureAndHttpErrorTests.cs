@@ -1,0 +1,546 @@
+using System.Net;
+using System.Net.Sockets;
+using System.Text;
+using System.Text.Json;
+using AutoOrg.Core;
+using AutoOrg.Persistence.Postgres;
+using AutoOrg.Runtime;
+using AutoOrg.Runtime.Maf;
+using AutoOrg.Server;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Http;
+using Npgsql;
+
+namespace AutoOrg.Tests;
+
+public class PostgresBackpressureAndHttpErrorTests
+{
+    [Fact]
+    public void PostgresConnectionSettings_DefaultsPoolBudget_AndRespectsOverrides()
+    {
+        var defaults = PostgresConnectionSettings.Resolve(
+            new Dictionary<string, string>(StringComparer.Ordinal)
+            {
+                ["host"] = "db.internal",
+                ["database"] = "aorg",
+                ["username"] = "aorgadmin",
+                ["password"] = "secret"
+            },
+            "actors.postgres",
+            _ => null);
+        var defaultConn = new NpgsqlConnectionStringBuilder(defaults.ToConnectionString());
+        Assert.Equal(PostgresConnectionSettings.DefaultMaxPoolSize, defaultConn.MaxPoolSize);
+        Assert.Equal(PostgresConnectionSettings.DefaultPoolTimeoutSeconds, defaultConn.Timeout);
+        Assert.Equal(PostgresConnectionSettings.DefaultMaxPoolSize * 2, defaults.EffectiveMaxPoolWaiters);
+
+        var fromEnv = PostgresConnectionSettings.Resolve(
+            new Dictionary<string, string>(StringComparer.Ordinal)
+            {
+                ["connection_string"] = "Host=db.internal;Database=aorg;Username=aorgadmin;Password=secret"
+            },
+            "actors.postgres",
+            name => name switch
+            {
+                "AORG_PG_MAX_POOL_SIZE" => "18",
+                "AORG_PG_POOL_TIMEOUT_SEC" => "3",
+                "AORG_PG_MAX_POOL_WAITERS" => "30",
+                _ => null
+            });
+        var envConn = new NpgsqlConnectionStringBuilder(fromEnv.ToConnectionString());
+        Assert.Equal(18, envConn.MaxPoolSize);
+        Assert.Equal(3, envConn.Timeout);
+        Assert.Equal(30, fromEnv.EffectiveMaxPoolWaiters);
+
+        // Explicit values in connection_string take precedence over env vars.
+        var explicitConnStr = PostgresConnectionSettings.Resolve(
+            new Dictionary<string, string>(StringComparer.Ordinal)
+            {
+                ["connection_string"] = "Host=db.internal;Database=aorg;Username=aorgadmin;Password=secret;Maximum Pool Size=40;Timeout=9"
+            },
+            "actors.postgres",
+            name => name switch
+            {
+                "AORG_PG_MAX_POOL_SIZE" => "18",
+                "AORG_PG_POOL_TIMEOUT_SEC" => "3",
+                _ => null
+            });
+        var explicitParsed = new NpgsqlConnectionStringBuilder(explicitConnStr.ToConnectionString());
+        Assert.Equal(40, explicitParsed.MaxPoolSize);
+        Assert.Equal(9, explicitParsed.Timeout);
+
+        // Binding options override connection_string and env.
+        var optOverride = PostgresConnectionSettings.Resolve(
+            new Dictionary<string, string>(StringComparer.Ordinal)
+            {
+                ["connection_string"] = "Host=db.internal;Database=aorg;Username=aorgadmin;Password=secret;Maximum Pool Size=40",
+                ["max_pool_size"] = "12",
+                ["pool_timeout_sec"] = "4",
+                ["max_pool_waiters"] = "0"
+            },
+            "actors.postgres",
+            _ => null);
+        Assert.Equal(12, optOverride.EffectiveMaxPoolSize);
+        Assert.Equal(4, optOverride.EffectivePoolTimeoutSeconds);
+        Assert.Equal(0, optOverride.EffectiveMaxPoolWaiters);
+
+        Assert.Throws<InvalidOperationException>(() => PostgresConnectionSettings.Resolve(
+            new Dictionary<string, string>(StringComparer.Ordinal) { ["host"] = "db.internal", ["max_pool_size"] = "0" },
+            "actors.postgres", _ => null));
+        Assert.Throws<InvalidOperationException>(() => PostgresConnectionSettings.Resolve(
+            new Dictionary<string, string>(StringComparer.Ordinal) { ["host"] = "db.internal", ["pool_timeout_sec"] = "0" },
+            "actors.postgres", _ => null));
+        Assert.Throws<InvalidOperationException>(() => PostgresConnectionSettings.Resolve(
+            new Dictionary<string, string>(StringComparer.Ordinal) { ["host"] = "db.internal", ["max_pool_waiters"] = "-1" },
+            "actors.postgres", _ => null));
+
+        // Identical bindings share one PostgresConnectionSource instance.
+        var sharedOpts = new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            ["host"] = "shared-pool-test.internal",
+            ["database"] = "aorg",
+            ["username"] = "aorgadmin",
+            ["password"] = "secret",
+            ["max_pool_size"] = "16"
+        };
+        var s1 = PostgresConnectionSource.ForBinding(sharedOpts, "actors.postgres");
+        var s2 = PostgresConnectionSource.ForBinding(sharedOpts, "inbox.postgres");
+        Assert.Same(s1, s2);
+        Assert.Equal(16, s1.MaxPoolSize);
+    }
+
+    [Fact]
+    public async Task PostgresPoolBudget_ShedsEarlyWhenWaitersExceedCap_AndBoundsAdvisoryLocks()
+    {
+        // With 2 listener slots reserved, pool=4 allows 1 lock (leaving 1 query slot), pool=6 allows 2 locks (leaving 2 query slots).
+        Assert.Equal(1, new PostgresPoolBudget(maxPoolSize: 4, poolTimeout: TimeSpan.FromMilliseconds(50), maxPoolWaiters: 2).MaxConcurrentLocks);
+
+        var budget = new PostgresPoolBudget(maxPoolSize: 6, poolTimeout: TimeSpan.FromMilliseconds(50), maxPoolWaiters: 2);
+        Assert.Equal(2, budget.MaxConcurrentLocks);
+
+        using (var slot1 = budget.AcquireOpenSlot())
+        using (var slot2 = budget.AcquireOpenSlot())
+        {
+            Assert.Equal(2, budget.PendingOpens);
+            var sat = Assert.Throws<PostgresPoolSaturatedException>(() => budget.AcquireOpenSlot());
+            Assert.True(sat.RetryAfterSeconds >= 1);
+            Assert.Equal(2, budget.PendingOpens);
+        }
+        Assert.Equal(0, budget.PendingOpens);
+        using (var recovered = budget.AcquireOpenSlot())
+            Assert.Equal(1, budget.PendingOpens);
+
+        // Advisory locks leave headroom for listeners and queries.
+        using (var l1 = await budget.AcquireLockSlotAsync())
+        using (var l2 = await budget.AcquireLockSlotAsync())
+        {
+            Assert.Equal(0, budget.AvailableLockSlots);
+            await Assert.ThrowsAsync<PostgresPoolSaturatedException>(async () => await budget.AcquireLockSlotAsync());
+        }
+        Assert.Equal(2, budget.AvailableLockSlots);
+    }
+
+    [Fact]
+    public void AwsEcsTemplate_SizesDbPoolWithInstanceClass_AndOrleansConnectionString()
+    {
+        var root = FindRepoRoot();
+        var ecsYaml = File.ReadAllText(Path.Combine(root, "infra", "aws", "ecs", "aorg-ecs.yaml"));
+        Assert.Contains("DbMaxPoolSize:", ecsYaml, StringComparison.Ordinal);
+        Assert.Contains("AORG_PG_MAX_POOL_SIZE", ecsYaml, StringComparison.Ordinal);
+        Assert.Contains("max_pool_size = \"${!AORG_PG_MAX_POOL_SIZE}\"", ecsYaml, StringComparison.Ordinal);
+        Assert.Contains("Maximum Pool Size=${DbMaxPoolSize}", ecsYaml, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void StoreErrorHttp_ClassifiesTransientPostgresAndPoolErrors()
+    {
+        Assert.True(StoreErrorHttp.IsTransientStoreError(new PostgresPoolSaturatedException("busy", retryAfterSeconds: 3), out var retry));
+        Assert.Equal(3, retry);
+
+        var tooMany = new PostgresException("sorry, too many clients already", "FATAL", "FATAL", "53300");
+        Assert.True(StoreErrorHttp.IsTransientStoreError(tooMany, out _));
+        Assert.True(StartupRetry.IsTransient(tooMany));
+
+        var connBroken = new PostgresException("connection failure", "ERROR", "ERROR", "08006");
+        Assert.True(StoreErrorHttp.IsTransientStoreError(connBroken, out _));
+
+        var deadlock = new PostgresException("deadlock detected", "ERROR", "ERROR", "40P01");
+        Assert.True(StoreErrorHttp.IsTransientStoreError(deadlock, out _));
+
+        var poolTimeout = new NpgsqlException("The connection pool has been exhausted", new TimeoutException());
+        Assert.True(StoreErrorHttp.IsTransientStoreError(poolTimeout, out _));
+
+        var uniqueViolation = new PostgresException("duplicate key", "ERROR", "ERROR", "23505");
+        Assert.False(StoreErrorHttp.IsTransientStoreError(uniqueViolation, out _));
+
+        Assert.False(StoreErrorHttp.IsTransientStoreError(new InvalidOperationException("bug"), out _));
+    }
+
+    [Fact]
+    public async Task StructuredErrorMiddleware_Returns503WithRetryAfter_OnTransientStoreError_AndStructured500Otherwise()
+    {
+        var port = FreePort();
+        var builder = WebApplication.CreateBuilder();
+        builder.WebHost.UseUrls($"http://127.0.0.1:{port}");
+        var app = builder.Build();
+        StoreErrorHttp.UseStructuredErrorHandling(app);
+        app.MapGet("/v1/state", () =>
+        {
+            throw new PostgresException("sorry, too many clients already", "FATAL", "FATAL", "53300");
+        });
+        app.MapGet("/v1/approvals/pending", () =>
+        {
+            throw new PostgresPoolSaturatedException("pool saturated", retryAfterSeconds: 2);
+        });
+        app.MapGet("/v1/boom", () =>
+        {
+            throw new InvalidOperationException("internal secret detail");
+        });
+
+        await app.StartAsync();
+        try
+        {
+            using var http = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{port}") };
+
+            using (var r1 = await http.GetAsync("/v1/state"))
+            {
+                Assert.Equal(HttpStatusCode.ServiceUnavailable, r1.StatusCode);
+                Assert.Equal("1", r1.Headers.GetValues("Retry-After").Single());
+                var body = await r1.Content.ReadAsStringAsync();
+                using var doc = JsonDocument.Parse(body);
+                Assert.False(doc.RootElement.GetProperty("ok").GetBoolean());
+                Assert.Equal(StoreErrorHttp.StoreUnavailableCode, doc.RootElement.GetProperty("code").GetString());
+                Assert.DoesNotContain("53300", body, StringComparison.Ordinal);
+            }
+
+            using (var r2 = await http.GetAsync("/v1/approvals/pending"))
+            {
+                Assert.Equal(HttpStatusCode.ServiceUnavailable, r2.StatusCode);
+                Assert.Equal("2", r2.Headers.GetValues("Retry-After").Single());
+                using var doc = JsonDocument.Parse(await r2.Content.ReadAsStringAsync());
+                Assert.Equal(StoreErrorHttp.StoreUnavailableCode, doc.RootElement.GetProperty("code").GetString());
+            }
+
+            using (var r3 = await http.GetAsync("/v1/boom"))
+            {
+                Assert.Equal(HttpStatusCode.InternalServerError, r3.StatusCode);
+                var body = await r3.Content.ReadAsStringAsync();
+                Assert.False(string.IsNullOrWhiteSpace(body));
+                using var doc = JsonDocument.Parse(body);
+                Assert.Equal("internal_error", doc.RootElement.GetProperty("code").GetString());
+                Assert.DoesNotContain("internal secret detail", body, StringComparison.Ordinal);
+            }
+        }
+        finally
+        {
+            await app.StopAsync();
+            await app.DisposeAsync();
+        }
+    }
+
+    [Fact]
+    public async Task InboxHttp_PostAdmissionWaitFailure_Returns202WithReceipt_Not500()
+    {
+        var spec = AorgParser.Parse("""
+            org EchoOrg version "1.0.0" {
+              msg Ping(run_id: Id)
+              actor Echo keyed_by(run_id: Id) {
+                state { n: Int = 0 }
+                on p: Ping from Client { n = n + 1 }
+              }
+            }
+            """);
+        var bundle = OrgBundle.Build(spec, "", new ProofAttestation("dev_bfs", true, 1, 1, [], "test"));
+        var emptyConfig = new OrgRuntimeConfig(
+            new Dictionary<string, ModelTierBinding>(StringComparer.Ordinal),
+            new Dictionary<string, DecisionTierBinding>(StringComparer.Ordinal));
+        await using var engine = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, emptyConfig, [], new AutoApproveHumanHandler());
+        var innerStore = new InMemoryInboxStore();
+        var faultyStore = new FaultyGetInboxStore(innerStore);
+        await using var inbox = new IngressInbox(engine, faultyStore, new IngressBindingEntry(Inbox: "on", Mode: "sync", SyncWaitSeconds: 5));
+        inbox.Start();
+
+        var port = FreePort();
+        var builder = WebApplication.CreateBuilder();
+        builder.WebHost.UseUrls($"http://127.0.0.1:{port}");
+        var app = builder.Build();
+        var security = new ServerSecurityPolicy(null);
+        StoreErrorHttp.UseStructuredErrorHandling(app);
+        app.MapPost("/v1/ingress/{target}/{msgType}", async (string target, string msgType, HttpContext ctx) =>
+        {
+            using var reader = new StreamReader(ctx.Request.Body, Encoding.UTF8);
+            var raw = await reader.ReadToEndAsync(ctx.RequestAborted);
+            var env = new OrgEnvelope("env_post_admit_1", "corr_1", "Client", target, msgType, new Dictionary<string, object?> { ["run_id"] = "R1" });
+            return await InboxHttp.SubmitAsync(ctx, inbox, env, raw, explicitEnvelopeId: true, authenticated: "none", ingressPod: "127.0.0.1");
+        });
+        InboxHttp.MapEndpoints(app, inbox, security);
+
+        await app.StartAsync();
+        try
+        {
+            using var http = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{port}") };
+
+            // Admit succeeds, then WaitForTerminalAsync's GetAsync throws Postgres 53300.
+            // Caller must receive 202 + receipt (not 500) so it can poll the real outcome.
+            faultyStore.FailGet = true;
+            using var resp = await http.PostAsync("/v1/ingress/Echo/Ping",
+                new StringContent("""{"payload":{"run_id":"R1"}}""", Encoding.UTF8, "application/json"));
+            Assert.Equal(HttpStatusCode.Accepted, resp.StatusCode);
+            Assert.True(resp.Headers.Location is not null);
+            Assert.True(resp.Headers.Contains("Retry-After"));
+            using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync());
+            Assert.True(doc.RootElement.GetProperty("ok").GetBoolean());
+            Assert.True(doc.RootElement.GetProperty("accepted").GetBoolean());
+            var receiptId = doc.RootElement.GetProperty("receiptId").GetString();
+            Assert.StartsWith("rcpt_", receiptId, StringComparison.Ordinal);
+
+            // Once store recovers, polling the receipt returns the committed outcome.
+            faultyStore.FailGet = false;
+            using var poll = await http.GetAsync($"/v1/inbox/{receiptId}");
+            Assert.Equal(HttpStatusCode.OK, poll.StatusCode);
+            using var pollDoc = JsonDocument.Parse(await poll.Content.ReadAsStringAsync());
+            Assert.Equal(receiptId, pollDoc.RootElement.GetProperty("receiptId").GetString());
+        }
+        finally
+        {
+            await app.StopAsync();
+            await app.DisposeAsync();
+        }
+    }
+
+    [Fact]
+    public async Task DeferredApprovalDecide_MapsTransientErrorsTo503_AndReportsAppliedOnPostCommitCleanupError()
+    {
+        var inner = new InMemoryDeferredApprovalStore();
+        var faulty = new FaultyDeferredApprovalStore(inner);
+        var inbox = new DeferredApprovalInbox(faulty, "TestOrg");
+        var security = new ServerSecurityPolicy(null);
+        security.UseListenerBind("127.0.0.1");
+
+        var gate = new DeferredApprovalRecord(
+            "apr_test_1", "TestOrg", "corr_1", "Gate", "R1", "run_id", "FinanceLead", "hash1",
+            new Dictionary<string, object?>(), DateTimeOffset.UtcNow);
+        await inner.UpsertAsync(gate, CancellationToken.None);
+
+        var port = FreePort();
+        var builder = WebApplication.CreateBuilder();
+        builder.WebHost.UseUrls($"http://127.0.0.1:{port}");
+        var app = builder.Build();
+        StoreErrorHttp.UseStructuredErrorHandling(app);
+        bool throwOnSubmit = false;
+        int submitCount = 0;
+        app.MapPost("/v1/approvals/{requestId}/decide", (string requestId, HttpContext ctx) =>
+            inbox.DecideAsync(
+                (_, _, _, _) =>
+                {
+                    if (throwOnSubmit) throw new PostgresPoolSaturatedException("saturated", retryAfterSeconds: 2);
+                    submitCount++;
+                    return Task.CompletedTask;
+                },
+                requestId, approved: true, principal: "op@local", reason: "ok", signatureHex: "",
+                verifier: null, security: security, ctx: ctx, ingressPod: "127.0.0.1", ct: ctx.RequestAborted));
+
+        await app.StartAsync();
+        try
+        {
+            using var http = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{port}") };
+
+            // 1. Transient error during FindAsync -> structured 503 + Retry-After + applied=false.
+            faulty.FailFind = true;
+            using (var r1 = await http.PostAsync("/v1/approvals/apr_test_1/decide", new StringContent("{}", Encoding.UTF8, "application/json")))
+            {
+                Assert.Equal(HttpStatusCode.ServiceUnavailable, r1.StatusCode);
+                Assert.Equal("1", r1.Headers.GetValues("Retry-After").Single());
+                using var doc = JsonDocument.Parse(await r1.Content.ReadAsStringAsync());
+                Assert.False(doc.RootElement.GetProperty("resolved").GetBoolean());
+                Assert.False(doc.RootElement.GetProperty("applied").GetBoolean());
+                Assert.Equal(StoreErrorHttp.StoreUnavailableCode, doc.RootElement.GetProperty("code").GetString());
+            }
+            faulty.FailFind = false;
+
+            // 2. Transient error during submitGranted -> releases claim and returns 503 + applied=false.
+            throwOnSubmit = true;
+            using (var r2 = await http.PostAsync("/v1/approvals/apr_test_1/decide", new StringContent("{}", Encoding.UTF8, "application/json")))
+            {
+                Assert.Equal(HttpStatusCode.ServiceUnavailable, r2.StatusCode);
+                Assert.Equal("2", r2.Headers.GetValues("Retry-After").Single());
+                using var doc = JsonDocument.Parse(await r2.Content.ReadAsStringAsync());
+                Assert.False(doc.RootElement.GetProperty("applied").GetBoolean());
+                Assert.Equal(StoreErrorHttp.StoreUnavailableCode, doc.RootElement.GetProperty("code").GetString());
+            }
+            var afterFail = await inner.FindAsync("TestOrg", "apr_test_1", CancellationToken.None);
+            Assert.NotNull(afterFail);
+            Assert.False(afterFail!.Resolving);
+            throwOnSubmit = false;
+
+            // 3. submitGranted succeeds, then post-apply TryRemoveAsync hits transient 53300 -> still returns 200 with applied=true.
+            faulty.FailRemove = true;
+            using (var r3 = await http.PostAsync("/v1/approvals/apr_test_1/decide", new StringContent("{}", Encoding.UTF8, "application/json")))
+            {
+                Assert.Equal(HttpStatusCode.OK, r3.StatusCode);
+                using var doc = JsonDocument.Parse(await r3.Content.ReadAsStringAsync());
+                Assert.True(doc.RootElement.GetProperty("resolved").GetBoolean());
+                Assert.True(doc.RootElement.GetProperty("applied").GetBoolean());
+                Assert.True(doc.RootElement.GetProperty("approved").GetBoolean());
+            }
+            Assert.Equal(1, submitCount);
+        }
+        finally
+        {
+            await app.StopAsync();
+            await app.DisposeAsync();
+        }
+    }
+
+    [Fact]
+    public async Task DeferredApprovalDecide_PostCommitCascadeFailureReportsApplied_AndPreCommitCancelReleasesClaim()
+    {
+        var store = new InMemoryDeferredApprovalStore();
+        var inbox = new DeferredApprovalInbox(store, "TestOrg");
+        var security = new ServerSecurityPolicy(null);
+        security.UseListenerBind("127.0.0.1");
+
+        var gateCancel = new DeferredApprovalRecord(
+            "apr_cancel_1", "TestOrg", "corr_c", "Gate", "RC", "run_id", "FinanceLead", "hashc",
+            new Dictionary<string, object?>(), DateTimeOffset.UtcNow);
+        var gateCascade = new DeferredApprovalRecord(
+            "apr_cascade_1", "TestOrg", "corr_k", "Gate", "RK", "run_id", "FinanceLead", "hashk",
+            new Dictionary<string, object?>(), DateTimeOffset.UtcNow);
+        await store.UpsertAsync(gateCancel, CancellationToken.None);
+        await store.UpsertAsync(gateCascade, CancellationToken.None);
+
+        // 1. Pre-commit cancellation releases the claim so a subsequent opposite decision can claim the gate.
+        using (var cts = new CancellationTokenSource())
+        {
+            var httpCtx = new DefaultHttpContext();
+            httpCtx.Connection.RemoteIpAddress = IPAddress.Loopback;
+            await Assert.ThrowsAsync<OperationCanceledException>(() => inbox.DecideCoreAsync(
+                (_, _, _, ct) =>
+                {
+                    cts.Cancel();
+                    ct.ThrowIfCancellationRequested();
+                    return Task.FromResult<Func<CancellationToken, Task>?>(null);
+                },
+                "apr_cancel_1", approved: true, principal: "op@local", reason: "ok", signatureHex: "",
+                verifier: null, security: security, ctx: httpCtx, ingressPod: "127.0.0.1", ct: cts.Token));
+        }
+        var afterCancel = await store.FindAsync("TestOrg", "apr_cancel_1", CancellationToken.None);
+        Assert.NotNull(afterCancel);
+        Assert.False(afterCancel!.Resolving);
+        Assert.True(afterCancel.CanClaim(approved: false));
+
+        // 2. Post-commit cascade failure still reports applied=true and removes the pending row.
+        var port = FreePort();
+        var builder = WebApplication.CreateBuilder();
+        builder.WebHost.UseUrls($"http://127.0.0.1:{port}");
+        var app = builder.Build();
+        StoreErrorHttp.UseStructuredErrorHandling(app);
+        app.MapPost("/v1/approvals/{requestId}/decide", (string requestId, HttpContext ctx) =>
+            inbox.DecideCoreAsync(
+                (_, _, _, _) => Task.FromResult<Func<CancellationToken, Task>?>(
+                    _ => Task.FromException(new PostgresException("sorry, too many clients already", "FATAL", "FATAL", "53300"))),
+                requestId, approved: true, principal: "op@local", reason: "ok", signatureHex: "",
+                verifier: null, security: security, ctx: ctx, ingressPod: "127.0.0.1", ct: ctx.RequestAborted));
+
+        await app.StartAsync();
+        try
+        {
+            using var http = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{port}") };
+            using var resp = await http.PostAsync("/v1/approvals/apr_cascade_1/decide", new StringContent("{}", Encoding.UTF8, "application/json"));
+            Assert.Equal(HttpStatusCode.OK, resp.StatusCode);
+            using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync());
+            Assert.True(doc.RootElement.GetProperty("resolved").GetBoolean());
+            Assert.True(doc.RootElement.GetProperty("applied").GetBoolean());
+            Assert.True(doc.RootElement.GetProperty("approved").GetBoolean());
+            Assert.Null(await store.FindAsync("TestOrg", "apr_cascade_1", CancellationToken.None));
+        }
+        finally
+        {
+            await app.StopAsync();
+            await app.DisposeAsync();
+        }
+    }
+
+    private sealed class FaultyGetInboxStore(IInboxStore inner) : IInboxStore
+    {
+        public volatile bool FailGet;
+        public string Capabilities => inner.Capabilities;
+        public TimeSpan SafetyReconcileInterval => inner.SafetyReconcileInterval;
+        public Task<InboxAdmitResult> TryAdmitAsync(InboxEntry entry, InboxLimits limits, CancellationToken ct = default) => inner.TryAdmitAsync(entry, limits, ct);
+        public Task<IReadOnlyList<InboxClaim>> ClaimLaneHeadsAsync(string scope, string owner, int max, TimeSpan lease, IReadOnlyCollection<string>? excludedTargets = null, CancellationToken ct = default)
+            => inner.ClaimLaneHeadsAsync(scope, owner, max, lease, excludedTargets, ct);
+        public Task<InboxClaim?> TryClaimLaneAsync(string scope, string laneKey, string owner, TimeSpan lease, CancellationToken ct = default)
+            => inner.TryClaimLaneAsync(scope, laneKey, owner, lease, ct);
+        public Task<bool> RenewAsync(InboxClaim claim, TimeSpan lease, CancellationToken ct = default) => inner.RenewAsync(claim, lease, ct);
+        public Task<bool> TransitionAsync(InboxClaim claim, InboxTransition transition, CancellationToken ct = default) => inner.TransitionAsync(claim, transition, ct);
+        public Task ReleaseAsync(InboxClaim claim, CancellationToken ct = default) => inner.ReleaseAsync(claim, ct);
+        public Task<bool> CompleteAsync(string scope, string envelopeId, bool outputsComplete, TimeSpan retention, CancellationToken ct = default)
+            => inner.CompleteAsync(scope, envelopeId, outputsComplete, retention, ct);
+        public Task<bool> RenewHandoffAsync(string scope, string envelopeId, TimeSpan lease, CancellationToken ct = default)
+            => inner.RenewHandoffAsync(scope, envelopeId, lease, ct);
+        public Task<InboxEntry?> GetAsync(string scope, string envelopeId, CancellationToken ct = default)
+            => FailGet
+                ? Task.FromException<InboxEntry?>(new PostgresException("sorry, too many clients already", "FATAL", "FATAL", "53300"))
+                : inner.GetAsync(scope, envelopeId, ct);
+        public Task<InboxEntry?> FindByReceiptAsync(string scope, string receiptIdSha256, CancellationToken ct = default) => inner.FindByReceiptAsync(scope, receiptIdSha256, ct);
+        public Task<long?> LanePositionAsync(string scope, string envelopeId, CancellationToken ct = default) => inner.LanePositionAsync(scope, envelopeId, ct);
+        public Task<InboxStats> StatsAsync(string scope, int topLanes = 10, CancellationToken ct = default) => inner.StatsAsync(scope, topLanes, ct);
+        public Task<InboxPage> ListAsync(string scope, string? status, string? cursor, int limit, CancellationToken ct = default) => inner.ListAsync(scope, status, cursor, limit, ct);
+        public Task<bool> RequeueAsync(string scope, string envelopeId, CancellationToken ct = default) => inner.RequeueAsync(scope, envelopeId, ct);
+        public Task<bool> CancelAsync(string scope, string envelopeId, TimeSpan retention, CancellationToken ct = default) => inner.CancelAsync(scope, envelopeId, retention, ct);
+        public Task<bool> DeleteAsync(string scope, string envelopeId, CancellationToken ct = default) => inner.DeleteAsync(scope, envelopeId, ct);
+        public Task AppendOutputAsync(string scope, InboxOutput output, CancellationToken ct = default) => inner.AppendOutputAsync(scope, output, ct);
+        public Task<IReadOnlyList<InboxOutput>> ListOutputsAsync(string scope, string correlationId, DateTimeOffset since, CancellationToken ct = default) => inner.ListOutputsAsync(scope, correlationId, since, ct);
+        public Task<int> SweepHandedOffAsync(string scope, TimeSpan olderThan, TimeSpan retention, CancellationToken ct = default) => inner.SweepHandedOffAsync(scope, olderThan, retention, ct);
+        public Task<int> PurgeExpiredAsync(TimeSpan outputRetention, int max, CancellationToken ct = default) => inner.PurgeExpiredAsync(outputRetention, max, ct);
+        public Task<int> DeleteScopeAsync(string scope, CancellationToken ct = default) => inner.DeleteScopeAsync(scope, ct);
+        public Task<byte[]> GetScopeSecretAsync(string scope, CancellationToken ct = default) => inner.GetScopeSecretAsync(scope, ct);
+        public Task StartWakeupListenerAsync(Action<string> onReady, CancellationToken ct = default) => inner.StartWakeupListenerAsync(onReady, ct);
+    }
+
+    private sealed class FaultyDeferredApprovalStore(IDeferredApprovalStore inner) : IDeferredApprovalStore
+    {
+        public volatile bool FailFind;
+        public volatile bool FailRemove;
+
+        public Task UpsertAsync(DeferredApprovalRecord record, CancellationToken ct) => inner.UpsertAsync(record, ct);
+        public Task<IReadOnlyList<DeferredApprovalRecord>> ListAsync(string scope, CancellationToken ct) => inner.ListAsync(scope, ct);
+        public Task<IReadOnlyList<DeferredApprovalRecord>> ListExpiredAsync(string scope, DateTimeOffset now, CancellationToken ct)
+            => inner.ListExpiredAsync(scope, now, ct);
+        public Task<DeferredApprovalRecord?> FindAsync(string scope, string requestId, CancellationToken ct)
+            => FailFind
+                ? Task.FromException<DeferredApprovalRecord?>(new PostgresException("sorry, too many clients already", "FATAL", "FATAL", "53300"))
+                : inner.FindAsync(scope, requestId, ct);
+        public Task<DeferredApprovalRecord?> TryClaimAsync(string scope, string requestId, bool approved, CancellationToken ct)
+            => inner.TryClaimAsync(scope, requestId, approved, ct);
+        public Task<DeferredApprovalRecord?> TryResolveExpiredAsync(string scope, string requestId, DateTimeOffset now, DeferredApprovalRecord? replacement, CancellationToken ct)
+            => inner.TryResolveExpiredAsync(scope, requestId, now, replacement, ct);
+        public Task BackfillExpiresAtAsync(string scope, IReadOnlyDictionary<string, TimeSpan> roleSlas, CancellationToken ct)
+            => inner.BackfillExpiresAtAsync(scope, roleSlas, ct);
+        public Task ReleaseClaimAsync(string scope, string requestId, CancellationToken ct)
+            => inner.ReleaseClaimAsync(scope, requestId, ct);
+        public Task<DeferredApprovalRecord?> TryRemoveAsync(string scope, string requestId, CancellationToken ct)
+            => FailRemove
+                ? Task.FromException<DeferredApprovalRecord?>(new PostgresException("sorry, too many clients already", "FATAL", "FATAL", "53300"))
+                : inner.TryRemoveAsync(scope, requestId, ct);
+    }
+
+    private static int FreePort()
+    {
+        using var l = new TcpListener(IPAddress.Loopback, 0);
+        l.Start();
+        return ((IPEndPoint)l.LocalEndpoint).Port;
+    }
+
+    private static string FindRepoRoot()
+    {
+        var dir = new DirectoryInfo(AppContext.BaseDirectory);
+        while (dir is not null)
+        {
+            if (Directory.Exists(Path.Combine(dir.FullName, "infra", "aws", "ecs")))
+                return dir.FullName;
+            dir = dir.Parent;
+        }
+        throw new DirectoryNotFoundException("Could not locate repository root.");
+    }
+}

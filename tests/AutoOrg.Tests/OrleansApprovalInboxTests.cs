@@ -231,10 +231,12 @@ public sealed class OrleansApprovalInboxTests
             stateName == "approvalShard" ? new InconsistentStateException("shard failover conflict") : null;
 
         var (security, ctx) = AdminContext();
-        var ex = await Assert.ThrowsAsync<TimeoutException>(() => inbox.DecideAsync(
+        var result = await inbox.DecideAsync(
             (_, _, _, _) => throw new TimeoutException("silo stopped mid-delivery"),
-            gate.RequestId, approved: true, "ops@local", "ship", "", verifier: null, security, ctx, "pod-1", CancellationToken.None));
-        Assert.True(OrleansApprovalHttpErrors.IsTransientOrleansFailure(ex));
+            gate.RequestId, approved: true, "ops@local", "ship", "", verifier: null, security, ctx, "pod-1", CancellationToken.None);
+        var (status, retryAfter, _) = await ExecuteResultAsync(result, ctx);
+        Assert.Equal(503, status);
+        Assert.NotNull(retryAfter);
 
         // Clear shard fault; ListAsync must NEVER return a ghost pending gate and lazily prunes the stale shard entry.
         silo.Storage.FaultOnWrite = null;

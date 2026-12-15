@@ -23,6 +23,7 @@ public sealed class PendingApprovalGateDto
     [Id(8)] public DateTimeOffset RequestedAt { get; set; }
     [Id(9)] public bool Resolving { get; set; }
     [Id(10)] public bool? ClaimedDecision { get; set; }
+    [Id(11)] public DateTimeOffset? ExpiresAt { get; set; }
 
     public PendingApprovalGateDto Copy() => new()
     {
@@ -36,7 +37,8 @@ public sealed class PendingApprovalGateDto
         ActorStateJson = new Dictionary<string, string>(ActorStateJson, StringComparer.Ordinal),
         RequestedAt = RequestedAt,
         Resolving = Resolving,
-        ClaimedDecision = ClaimedDecision
+        ClaimedDecision = ClaimedDecision,
+        ExpiresAt = ExpiresAt
     };
 }
 
@@ -158,6 +160,8 @@ public interface IOrgApprovalGateGrain : IGrainWithStringKey
     /// <summary>Returns the gate only while it is still pending (never after a decision has been committed).</summary>
     Task<PendingApprovalGateDto?> GetPendingAsync();
     Task<PendingApprovalGateDto?> TryClaimAsync(bool approved);
+    Task<PendingApprovalGateDto?> TryResolveExpiredAsync(DateTimeOffset now, PendingApprovalGateDto? replacement);
+    Task BackfillExpiresAtAsync(Dictionary<string, TimeSpan> roleSlas);
     Task ReleaseClaimAsync();
     Task<PendingApprovalGateDto?> TryRemoveAsync();
 }
@@ -228,7 +232,8 @@ public sealed class OrgApprovalGateGrain(
         var indexed = await ApprovalStateConflictRetry.RunAsync(storage, s => s.Copy(), s =>
         {
             if (s.Decided) return (false, false);
-            if (s.Gate is { Resolving: true }) return (false, true);
+            // Preserve original RequestedAt/ExpiresAt on outbox redelivery.
+            if (s.Gate is not null) return (false, true);
             s.Gate = gate.Copy();
             return (true, true);
         });
@@ -273,6 +278,59 @@ public sealed class OrgApprovalGateGrain(
 
         return claimed;
     }
+
+    public async Task<PendingApprovalGateDto?> TryResolveExpiredAsync(DateTimeOffset now, PendingApprovalGateDto? replacement)
+    {
+        var sameIdReplacement = replacement is not null && string.Equals(replacement.RequestId, RequestId, StringComparison.Ordinal);
+        var expired = await ApprovalStateConflictRetry.RunAsync(storage, s => s.Copy(), s =>
+        {
+            if (s.Decided || s.Gate is not { Resolving: false, ExpiresAt: { } exp } gate || now < exp)
+                return (false, (PendingApprovalGateDto?)null);
+            var previous = gate.Copy();
+            if (sameIdReplacement)
+            {
+                s.Gate = replacement!.Copy();
+                s.NeedsReindex = false;
+            }
+            else
+            {
+                s.Gate = null;
+                s.Decided = true;
+                s.DeliveryPending = false;
+                s.NeedsReindex = false;
+                s.DecidedAtUtc ??= now;
+            }
+            return (true, previous);
+        });
+
+        if (expired is null) return null;
+
+        if (sameIdReplacement)
+        {
+            await Shard.AddAsync(replacement!.RequestId, replacement.RequestedAt.UtcTicks);
+            return expired;
+        }
+
+        await TryStopReminderAsync(DeliverReminder);
+        await TryRemoveFromShardAsync();
+        if (replacement is not null)
+        {
+            await GrainFactory
+                .GetGrain<IOrgApprovalGateGrain>(OrgApprovalShards.GateKey(Scope, replacement.RequestId))
+                .UpsertAsync(replacement.Copy());
+        }
+        DeactivateOnIdle();
+        return expired;
+    }
+
+    public Task BackfillExpiresAtAsync(Dictionary<string, TimeSpan> roleSlas)
+        => ApprovalStateConflictRetry.RunAsync(storage, s => s.Copy(), s =>
+        {
+            if (s.Decided || s.Gate is not { ExpiresAt: null } gate) return (false, false);
+            if (!roleSlas.TryGetValue(gate.RoleName, out var sla)) return (false, false);
+            gate.ExpiresAt = gate.RequestedAt + sla;
+            return (true, true);
+        });
 
     public async Task ReleaseClaimAsync()
     {

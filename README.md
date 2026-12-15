@@ -71,7 +71,7 @@ aorg viz examples/learning-curve/02-human-gate.aorg --mock-tools --port 5180
 
 ## What a `.aorg` rule looks like
 
-Think of how a real company works: a support rep can draft a reply and recommend a refund, but does not have direct access to the payment API; Finance enforces the $100 cap and requires a Manager above it. In [`examples/SimpleSupportDesk/desk.aorg`](./examples/SimpleSupportDesk/desk.aorg), that policy and invariant are checked offline before any LLM runs:
+In [`SimpleSupportDesk`](./examples/SimpleSupportDesk/desk.aorg), a support agent can recommend a refund but cannot call the payment API. The verifier checks the **actual payment instruction** before any LLM runs. Recording $40 in actor state while instructing the API to pay $250 fails the check.
 
 ```aorg
 // 1. Statically blocks every AI agent from ever calling PaymentApi directly
@@ -90,16 +90,19 @@ decision RefundTier(usd: Int) -> Str by table(first) {
 verify SupportGuarantees {
   bounds { Id: {"T1"} refund_usd: {0, 40, 250} MaxMailboxes: {4} MaxAgentSteps: {2} }
   world_emit Customer : CustomerTicket -> RefundGateActor
-  invariant HighRefundRequiresManager:
-    always forall g in RefundGateActor:
-      (g.paid && g.refund_usd > 100) implies (Manager in g.approvals)
+  effect RefundRequiresApproval:
+    always on PaymentApi.issue_refund(ticket_id, amount_usd) from RefundGateActor:
+      amount_usd > 100 implies approved_by(Manager, ticket_id, amount_usd)
+  effect OneRefundPerTicket:
+    at_most_once on PaymentApi.issue_refund(ticket_id, amount_usd) from RefundGateActor by ticket_id
 }
 ```
 
 - **Static checks** enforce tool and memory walls unconditionally.
 - **SMT proofs** verify `decision` tables across infinite integers and continuous `tunable` ranges.
-- **Bounded model checking** exhaustively tests message interleavings within the declared `bounds` (with optional `--backend tlc` or `--backend z3` in [`docs/verification.md`](./docs/verification.md)).
+- **Bounded model checking** explores message interleavings within the verified scope. The built-in BFS engine checks [effect contracts](./docs/verification.md#committed-effect-contracts) on outbox commitments, not external delivery attempts.
 - **Unbounded proofs** (`aorg prove`) prove actor invariants by induction for all keys, all payload values, and all interleavings, with counterexamples to induction and solver-checked strengthening lemmas.
+- **[Invariant discovery](docs/verification.md#invariant-discovery)** (`aorg discover`) suggests properties from reachable actor states, checks them by induction and flags missing irreversible-effect contracts without editing the spec.
 - **The runtime kernel** enforces those same transitions, post-commit outboxes, and tool jails on every live turn while your C# or Python adapters perform the actual API calls.
 
 **When you probably don't need it:** If you are building a single chatbot or a three-step script, a plain SDK is simpler. `auto-org` pays off once multiple agents touch money, sensitive data, human approvals, or concurrent state.

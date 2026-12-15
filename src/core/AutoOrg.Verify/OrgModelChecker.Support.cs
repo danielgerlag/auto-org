@@ -846,8 +846,6 @@ public static partial class OrgModelChecker
             ? $"{kv.Key}={sub.GetValueOrDefault("value") ?? sub.GetValueOrDefault("score")}(c={sub.GetValueOrDefault("confidence")})"
             : $"{kv.Key}={kv.Value}"));
 
-    [ThreadStatic] private static CoverageTracker? s_cov;
-
     /// <summary>
     /// Records which handlers, `if` branches and decision rows the exploration exercised, and which invariant implication
     /// antecedents ever held, so a PASS that only holds vacuously is reported instead of silently accepted.
@@ -865,6 +863,7 @@ public static partial class OrgModelChecker
         private readonly List<(NamedAssertion Assertion, Expr Antecedent)> _antecedents = [];
         private readonly HashSet<int> _antecedentHeld = [];
         private readonly List<TemporalVacuity> _vacuousTemporals = [];
+        private readonly Dictionary<string, (int Matches, int Triggers)> _effectCounts = new(StringComparer.Ordinal);
         private readonly Dictionary<string, HashSet<string>> _triggers = new(StringComparer.Ordinal);
         private readonly List<string> _limits = [];
         private readonly Dictionary<string, SortedSet<string>> _actorKeys = new(StringComparer.Ordinal);
@@ -891,6 +890,12 @@ public static partial class OrgModelChecker
 
         public void HandlerInvoked(ActorHandler h) => _invoked.Add(h);
         public void Triggered(string property, string key) => _triggers[property].Add(key);
+
+        public void ObserveEffect(EffectAssertion effect, bool triggered)
+        {
+            var (matches, triggers) = _effectCounts.GetValueOrDefault(effect.Name);
+            _effectCounts[effect.Name] = (matches + 1, triggers + (triggered ? 1 : 0));
+        }
 
         public void LimitReached(string note)
         {
@@ -1056,6 +1061,23 @@ public static partial class OrgModelChecker
             foreach (var (property, keys) in _triggers)
                 if (keys.Count == 0) findings.Add($"Vacuity: temporal {property} (vacuous: trigger never occurred)");
 
+            var effectTriggers = new Dictionary<string, int>(StringComparer.Ordinal);
+            foreach (var effect in _verify.EffectList)
+            {
+                var (matches, triggers) = _effectCounts.GetValueOrDefault(effect.Name);
+                effectTriggers[effect.Name] = triggers;
+                findings.Add($"Coverage: effect {effect.Name} on {effect.ToolName}.{effect.OpName} from {effect.ActorName}: matches={matches}, triggers={triggers}");
+                if (triggers == 0)
+                    findings.Add($"Vacuity: effect {effect.Name} " + (matches == 0
+                        ? "never matched a committed call" : "matched calls but the implication antecedent never held"));
+            }
+            var unprotected = (from tool in _spec.Tools
+                               where tool.Effect == EffectKind.ExternalIrreversible
+                               from op in tool.OpDecls
+                               where !_verify.EffectList.Any(e => e.ToolName == tool.Name && e.OpName == op.Name)
+                               select $"{tool.Name}.{op.Name}").ToList();
+            findings.AddRange(unprotected.Select(op => $"Coverage: unprotected irreversible operation: {op}"));
+
             var actorKeyCounts = new SortedDictionary<string, int>(StringComparer.Ordinal);
             foreach (var actor in _spec.Actors)
                 actorKeyCounts[actor.Name] = _actorKeys.TryGetValue(actor.Name, out var ks) ? ks.Count : 0;
@@ -1064,6 +1086,8 @@ public static partial class OrgModelChecker
                 handlersTotal, _completed.Count, branchesTotal, branchesTaken, rowsTotal, rowsHit, findings, vacuous, actorKeyCounts)
             {
                 VacuousTemporals = _vacuousTemporals,
+                EffectTriggers = effectTriggers.Count == 0 ? null : effectTriggers,
+                UnprotectedOperations = unprotected,
                 TriggerCounts = _triggers.ToDictionary(kv => kv.Key, kv => kv.Value.Count, StringComparer.Ordinal)
             };
         }

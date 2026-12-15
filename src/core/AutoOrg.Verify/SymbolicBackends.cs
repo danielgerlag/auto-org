@@ -163,6 +163,10 @@ public static class SymbolicBackends
     /// </summary>
     public static SymbolicBackendResult RunZ3Symbolic(OrgSpec spec, VerifyDecl verify)
     {
+        if (verify.EffectList.Count > 0 || spec.Verifications.Any(v => v.EffectList.Count > 0))
+            return new SymbolicBackendResult("z3", Passed: false, Available: false,
+                Summary: "The decision-only Z3 backend cannot prove committed effect contracts. Use BFS or aorg prove.",
+                ElapsedMs: 0, UsedExternalSolver: false);
         var sw = Stopwatch.StartNew();
         var decProofs = DecisionIntervalProver.VerifyAll(spec);
         var failedDec = decProofs.FirstOrDefault(p => !p.Proved);

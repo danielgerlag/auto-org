@@ -631,18 +631,23 @@ public static class ActorStateCodec
         return SerializeEntry(entry with { PendingBatches = entry.PendingBatches.Where(b => b.BatchId != batchId).ToArray() });
     }
     public static string SerializeEntry(ActorPersistedEntry entry)
-        => JsonSerializer.Serialize(new
+    {
+        var state = new Dictionary<string, object?>
+        {
+            ["fields"] = entry.State.Fields.ToDictionary(p => p.Key, p => p.Value is HashSet<string> set ? (object)set.Order(StringComparer.Ordinal).ToArray() : p.Value),
+            ["set_fields"] = entry.State.Fields.Where(p => p.Value is HashSet<string>).Select(p => p.Key).Order(StringComparer.Ordinal).ToArray(),
+            ["processed_ids"] = entry.State.ProcessedEnvelopeIds.Order(StringComparer.Ordinal).ToArray(),
+            ["stashed_envelopes"] = entry.State.StashedEnvelopes.Select(EnvelopeWire).ToArray()
+        };
+        if (entry.State.EffectLedger.Count > 0)
+            state["effect_ledger"] = entry.State.EffectLedger.Order(StringComparer.Ordinal).ToArray();
+        return JsonSerializer.Serialize(new
         {
             schema_version = 1, actor_name = entry.ActorName, key = entry.Key,
-            state = new
-            {
-                fields = entry.State.Fields.ToDictionary(p => p.Key, p => p.Value is HashSet<string> set ? (object)set.Order(StringComparer.Ordinal).ToArray() : p.Value),
-                set_fields = entry.State.Fields.Where(p => p.Value is HashSet<string>).Select(p => p.Key).Order(StringComparer.Ordinal).ToArray(),
-                processed_ids = entry.State.ProcessedEnvelopeIds.Order(StringComparer.Ordinal).ToArray(),
-                stashed_envelopes = entry.State.StashedEnvelopes.Select(EnvelopeWire).ToArray()
-            },
+            state,
             pending_batches = entry.PendingBatches.Select(BatchWire).ToArray()
         });
+    }
     private static Dictionary<string, object?> BatchWire(ActorDeliveryBatch b)
     {
         var wire = new Dictionary<string, object?>(StringComparer.Ordinal)
@@ -726,7 +731,10 @@ public static class ActorStateCodec
         }
         return new(S(root, "actor_name"), S(root, "key"),
             new(fields, state.GetProperty("processed_ids").EnumerateArray().Select(s => s.GetString()!).ToHashSet(StringComparer.Ordinal),
-                state.GetProperty("stashed_envelopes").EnumerateArray().Select(Envelope).ToList()),
+                state.GetProperty("stashed_envelopes").EnumerateArray().Select(Envelope).ToList(),
+                state.TryGetProperty("effect_ledger", out var ledger)
+                    ? ledger.EnumerateArray().Select(s => s.GetString() ?? throw new JsonException("Invalid effect ledger entry.")).ToHashSet(StringComparer.Ordinal)
+                    : null),
             root.GetProperty("pending_batches").EnumerateArray().Select(b => new ActorDeliveryBatch(
                 S(b, "batch_id"), S(b, "input_envelope_id"), S(b, "correlation_id"),
                 DateTimeOffset.Parse(S(b, "created_at_utc"), CultureInfo.InvariantCulture), S(b, "law_sha256"),

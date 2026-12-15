@@ -7,6 +7,7 @@ Shared by `autoorg-langgraph` and designed to be reused directly by future Pytho
 ## Included modules
 
 - `kernel`: Sans-I/O `PythonOrgStepKernel`, expressions, all 5 decision modes, idempotency keys, invariants.
+- `effects`: Checks `verify` effect assertions against irreversible calls and final actor state before commit. `approved_by` requires the current grant for a prior `effect_hash` request. The actor store commits the gate and `at_most_once` ledger with the outbox; delivery retries still use the original idempotency key.
 - `bundle`: Canonical `contractSha256` verification, `ProofPolicy`, and `can_hot_swap`.
 - `bindings`: TOML loader, `${ENV_VAR}` expansion, and eager section + tunable interval validation.
 - `actor_store`, `thread_store`, `memory_backends`, `backends`: Crash-safe two-phase actor persistence, thread stores with TTL and `delete()`, scoped memory ACLs, `.staged.json` quarantine curation, and optional cloud plugins (`[postgres]`, `[azure]`, `[cosmos]`).

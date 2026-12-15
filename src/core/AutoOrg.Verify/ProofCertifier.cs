@@ -154,6 +154,15 @@ public static class ProofCertifier
                 failures.Add($"[INDUCTION FAIL] {violated.Subject}: {violated.Detail}");
                 return new(null, failures) { FailedInduction = report };
             }
+            foreach (var verify in spec.Verifications)
+                foreach (var effect in verify.EffectList)
+                {
+                    var subject = $"{verify.Name}.{effect.Name}";
+                    var obligation = report.Obligations.FirstOrDefault(o => o.Kind == "effect" && o.Subject == subject);
+                    if (obligation?.Holds == true) continue;
+                    failures.Add($"[INDUCTION FAIL] {subject}: {obligation?.Detail ?? "missing effect obligation"}");
+                    return new(null, failures) { FailedInduction = report };
+                }
             inductionRun = RecordInduction(report, properties);
         }
 
@@ -234,6 +243,8 @@ public static class ProofCertifier
     {
         Responses = v.Responses?.Select(r => r.Name).ToList(),
         Precedences = v.Precedences?.Select(p => p.Name).ToList(),
+        EffectTriggers = rep.Coverage?.EffectTriggers,
+        UnprotectedOperations = rep.Coverage?.UnprotectedOperations,
         EffectiveLimits = rep.EffectiveLimits
     };
 
@@ -268,6 +279,15 @@ public static class ProofCertifier
                 Detail = initial?.Description
             };
             if (result == ProofPropertyResults.Violated) checking = false;
+        }
+        for (int index = 0; index < v.EffectList.Count; index++)
+        {
+            var effect = v.EffectList[index];
+            var result = rep.FailureKind == "EffectViolation" && rep.ViolatedPropertyIndex == index ? ProofPropertyResults.Violated
+                : !rep.ExploredAllStates ? ProofPropertyResults.Skipped
+                : coverage.EffectTriggers?.GetValueOrDefault(effect.Name) > 0 ? ProofPropertyResults.Proved
+                : ProofPropertyResults.Vacuous;
+            yield return new(v.Name, effect.Name, "effect", result, "bfs", ProofScopes.Bounded);
         }
         foreach (var (name, kind, needsCycleCheck) in (v.Responses ?? []).Select(r => (r.Name, "response", r.WithinSteps is null))
                      .Concat((v.Precedences ?? []).Select(p => (p.Name, "precedence", false))))
