@@ -637,12 +637,13 @@ public static class AorgCliRunner
         };
         var keyPaths = GetOptions(args, "--trusted-key");
         var minVer = GetOption(args, "--min-verifier-version");
-        var envTrust = ProofTrustOptions.FromEnvironment();
-        var trust = new ProofTrustOptions
-        {
-            TrustedKeys = keyPaths.Count > 0 ? ProofTrustOptions.LoadKeys(keyPaths) : envTrust.TrustedKeys,
-            MinVerifierVersion = !string.IsNullOrWhiteSpace(minVer) ? minVer.Trim() : envTrust.MinVerifierVersion
-        };
+        var envMinVer = Environment.GetEnvironmentVariable(ProofTrustOptions.MinVerifierVersionEnvVar);
+        var effectiveMinVer = !string.IsNullOrWhiteSpace(minVer)
+            ? minVer.Trim()
+            : (!string.IsNullOrWhiteSpace(envMinVer) ? envMinVer.Trim() : null);
+        var trust = keyPaths.Count > 0
+            ? new ProofTrustOptions { TrustedKeys = ProofTrustOptions.LoadKeys(keyPaths), MinVerifierVersion = effectiveMinVer }
+            : ProofTrustOptions.FromEnvironment() with { MinVerifierVersion = effectiveMinVer };
         if (args.Contains("--reverify")) trust = trust.WithReverification();
 
         var json = await File.ReadAllTextAsync(args[0]);

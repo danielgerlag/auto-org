@@ -213,8 +213,16 @@ public readonly record struct ProofVerifierVersion(int Major, int Minor, int Pat
         if (string.IsNullOrWhiteSpace(raw)) return false;
         var s = raw.Trim();
         if (s.StartsWith('v') || s.StartsWith('V')) s = s[1..];
+
         var plus = s.IndexOf('+');
-        if (plus >= 0) s = s[..plus];
+        if (plus >= 0)
+        {
+            var build = s[(plus + 1)..];
+            s = s[..plus];
+            if (string.IsNullOrEmpty(build)) return false;
+            foreach (var ident in build.Split('.'))
+                if (!IsValidSemVerIdent(ident)) return false;
+        }
 
         string? pre = null;
         var dash = s.IndexOf('-');
@@ -227,16 +235,20 @@ public readonly record struct ProofVerifierVersion(int Major, int Minor, int Pat
 
         var parts = s.Split('.');
         if (parts.Length != 3) return false;
-        if (!TryParseNonNegInt(parts[0], out var major)
-            || !TryParseNonNegInt(parts[1], out var minor)
-            || !TryParseNonNegInt(parts[2], out var patch))
+        if (!TryParseSemVerCoreInt(parts[0], out var major)
+            || !TryParseSemVerCoreInt(parts[1], out var minor)
+            || !TryParseSemVerCoreInt(parts[2], out var patch))
             return false;
 
         string[] preParts = [];
         if (pre is not null)
         {
             preParts = pre.Split('.');
-            if (preParts.Any(string.IsNullOrEmpty)) return false;
+            foreach (var ident in preParts)
+            {
+                if (!IsValidSemVerIdent(ident)) return false;
+                if (IsAllAsciiDigits(ident) && ident.Length > 1 && ident[0] == '0') return false;
+            }
         }
 
         version = new ProofVerifierVersion(major, minor, patch, preParts);
@@ -262,11 +274,12 @@ public readonly record struct ProofVerifierVersion(int Major, int Minor, int Pat
         {
             var a = Prerelease[i];
             var b = other.Prerelease[i];
-            bool aNum = TryParseNonNegInt(a, out var ai);
-            bool bNum = TryParseNonNegInt(b, out var bi);
+            bool aNum = IsAllAsciiDigits(a);
+            bool bNum = IsAllAsciiDigits(b);
             c = (aNum, bNum) switch
             {
-                (true, true) => ai.CompareTo(bi),
+                // Numeric prerelease identifiers have no leading zeros, so length-then-ordinal is exact arbitrary-precision order.
+                (true, true) => a.Length != b.Length ? a.Length.CompareTo(b.Length) : string.CompareOrdinal(a, b),
                 (true, false) => -1,
                 (false, true) => 1,
                 _ => string.CompareOrdinal(a, b)
@@ -276,8 +289,29 @@ public readonly record struct ProofVerifierVersion(int Major, int Minor, int Pat
         return Prerelease.Count.CompareTo(other.Prerelease.Count);
     }
 
-    private static bool TryParseNonNegInt(string s, out int value)
-        => int.TryParse(s, NumberStyles.None, CultureInfo.InvariantCulture, out value);
+    private static bool TryParseSemVerCoreInt(string s, out int value)
+    {
+        value = 0;
+        if (!IsAllAsciiDigits(s) || (s.Length > 1 && s[0] == '0')) return false;
+        return int.TryParse(s, NumberStyles.None, CultureInfo.InvariantCulture, out value);
+    }
+
+    private static bool IsAllAsciiDigits(string s)
+    {
+        if (s.Length == 0) return false;
+        foreach (var ch in s)
+            if (ch is < '0' or > '9') return false;
+        return true;
+    }
+
+    private static bool IsValidSemVerIdent(string s)
+    {
+        if (s.Length == 0) return false;
+        foreach (var ch in s)
+            if (ch is not ((>= '0' and <= '9') or (>= 'A' and <= 'Z') or (>= 'a' and <= 'z') or '-'))
+                return false;
+        return true;
+    }
 }
 
 /// <summary>Runtime trust settings for <see cref="ProofPolicy.StrictFormal"/>.</summary>

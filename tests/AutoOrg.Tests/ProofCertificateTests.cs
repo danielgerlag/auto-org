@@ -522,6 +522,20 @@ public sealed class ProofCertificateTests
             var (rcMinFail, _, errMinFail) = await RunCliAsync(["verify-bundle", bundleFile, "--trusted-key", prefix + ".pub.pem", "--min-verifier-version", "99.0.0"]);
             Assert.Equal(1, rcMinFail);
             Assert.Contains("older than minimum required", errMinFail);
+
+            // Explicit --trusted-key must not fail when AORG_PROOF_TRUSTED_KEYS points to a missing path.
+            var prevEnvKeys = Environment.GetEnvironmentVariable(ProofTrustOptions.TrustedKeysEnvVar);
+            try
+            {
+                Environment.SetEnvironmentVariable(ProofTrustOptions.TrustedKeysEnvVar, Path.Combine(tmp, "does-not-exist.pem"));
+                var (rcOverride, outOverride, errOverride) = await RunCliAsync(["verify-bundle", bundleFile, "--trusted-key", prefix + ".pub.pem"]);
+                Assert.True(rcOverride == 0, errOverride);
+                Assert.Contains("ACCEPTED", outOverride);
+            }
+            finally
+            {
+                Environment.SetEnvironmentVariable(ProofTrustOptions.TrustedKeysEnvVar, prevEnvKeys);
+            }
         }
         finally
         {
@@ -609,10 +623,14 @@ public sealed class ProofCertificateTests
         Assert.True(ProofVerifierVersion.TryParse("0.1.0-preview.10", out var vPre10));
         Assert.True(ProofVerifierVersion.TryParse("0.1.0", out var vRel));
         Assert.True(ProofVerifierVersion.TryParse("v0.2.0", out var vNext));
+        Assert.True(ProofVerifierVersion.TryParse("0.1.0-preview.9999999999", out var vBig9));
+        Assert.True(ProofVerifierVersion.TryParse("0.1.0-preview.10000000000", out var vBig10));
         Assert.True(vPre5.CompareTo(vPre10) < 0);
         Assert.True(vPre10.CompareTo(vRel) < 0);
         Assert.True(vRel.CompareTo(vNext) < 0);
-        Assert.False(ProofVerifierVersion.TryParse("not-a-version", out _));
+        Assert.True(vBig9.CompareTo(vBig10) < 0);
+        foreach (var bad in new[] { "not-a-version", "0.1.0-preview.5/old", "01.0.0", "0.1.0-01", "0.1.0+", "0.1.0+a..b", "0.1.0-" })
+            Assert.False(ProofVerifierVersion.TryParse(bad, out _), $"Expected '{bad}' to be rejected.");
 
         var spec = AorgParser.Parse(Spec);
         var baseCert = ProofCertifier.Certify(spec).Certificate!;

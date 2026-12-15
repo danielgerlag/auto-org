@@ -17,6 +17,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import secrets
 import warnings
 from dataclasses import dataclass
@@ -164,29 +165,22 @@ def compute_abstraction_sha256(ir: dict[str, Any]) -> str:
     return canonical_sha256(ir.get("verifications"))
 
 
+_SEMVER_RE = re.compile(
+    r"^[vV]?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"
+    r"(?:-((?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*))?"
+    r"(?:\+([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$"
+)
+
+
 def parse_semver(raw: Any) -> tuple[int, int, int, tuple[str, ...]] | None:
-    """Parse SemVer 2.0.0 (`major.minor.patch[-prerelease][+build]`, optional leading `v`)."""
+    """Parse strict SemVer 2.0.0 (`major.minor.patch[-prerelease][+build]`, optional leading `v`)."""
     if not isinstance(raw, str):
         return None
-    s = raw.strip()
-    if not s:
+    m = _SEMVER_RE.fullmatch(raw.strip())
+    if m is None:
         return None
-    if s[0] in ("v", "V"):
-        s = s[1:]
-    if "+" in s:
-        s = s.split("+", 1)[0]
-    pre: tuple[str, ...] = ()
-    if "-" in s:
-        s, pre_str = s.split("-", 1)
-        if not pre_str:
-            return None
-        pre = tuple(pre_str.split("."))
-        if any(not p for p in pre):
-            return None
-    parts = s.split(".")
-    if len(parts) != 3 or any(not p.isascii() or not p.isdigit() for p in parts):
-        return None
-    return int(parts[0]), int(parts[1]), int(parts[2]), pre
+    pre = tuple(m.group(4).split(".")) if m.group(4) is not None else ()
+    return int(m.group(1)), int(m.group(2)), int(m.group(3)), pre
 
 
 def compare_semver(a: tuple[int, int, int, tuple[str, ...]], b: tuple[int, int, int, tuple[str, ...]]) -> int:

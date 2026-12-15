@@ -364,4 +364,62 @@ public sealed class RuntimeValueTypeFidelityTests
             Directory.Delete(dir, recursive: true);
         }
     }
+
+    [Fact]
+    public async Task LegacyStashedEnvelope_ForwardedFromNonOwnerPod_PreservesReplayProvenance()
+    {
+        const string src = """
+            org LegacyStashCluster version "0.1.0" {
+              msg Unlock(id: Id)
+              msg Work(id: Id, n: Int)
+              actor Gate keyed_by(id: Id) {
+                state {
+                  unlocked: Bool = false
+                  replayed: Bool = false
+                }
+                on u: Unlock from Client {
+                  unlocked = true
+                }
+                on w: Work from Client {
+                  stash_until unlocked
+                  replayed = w.n > 0
+                }
+              }
+            }
+            """;
+        var spec = AorgParser.Parse(src);
+        var bundle = OrgBundle.Build(spec, src);
+        var cfg = new OrgRuntimeConfig(new Dictionary<string, ModelTierBinding>(), new Dictionary<string, DecisionTierBinding>());
+        var sharedStore = new InMemoryActorStateStore();
+
+        var legacyEnv = new OrgEnvelope("env_legacy_fwd", "c_legacy", "Client", "Gate", "Work",
+            new Dictionary<string, object?> { ["id"] = "k1", ["n"] = 3_000_000_000L });
+        var unlockedState = new ActorInstanceState(
+            new Dictionary<string, object?> { ["unlocked"] = true, ["replayed"] = false },
+            new HashSet<string>(["env_unlock"], StringComparer.Ordinal),
+            []);
+        var unlockEnv = new OrgEnvelope("env_unlock", "c_unlock", "Client", "Gate", "Unlock",
+            new Dictionary<string, object?> { ["id"] = "k1" });
+        var batch = ActorStateCodec.Materialize(spec.Name, spec.Actors.Single(), "k1", unlockEnv,
+            bundle.LawSha256, [], unlockedState, [], [legacyEnv]);
+        await sharedStore.CommitAsync("Gate", "k1", unlockedState, batch);
+
+        await using var owner = new OrgFabricEngine(bundle, ProofPolicy.UnsafeUnverified, cfg, [], new AutoApproveHumanHandler(), actorStateStore: sharedStore);
+        await using var nonOwner = new OrgFabricEngine(bundle, ProofPolicy.UnsafeUnverified, cfg, [], new AutoApproveHumanHandler(), actorStateStore: sharedStore);
+
+        bool sawReplayFlag = false;
+        nonOwner.ClusterActorForwarder = async (_, _, env, _, ct) =>
+        {
+            sawReplayFlag = nonOwner.IsForwardingStashReplay;
+            await owner.SubmitExternalWithHandoffAsync(env, ct, awaitForwardedCascade: false, stashReplay: sawReplayFlag);
+            return true;
+        };
+
+        var recovered = await nonOwner.RecoverPendingOutboxesAsync();
+        Assert.Equal(1, recovered);
+        Assert.True(sawReplayFlag);
+        Assert.Equal(true, owner.GetActorState("Gate", "k1")!["replayed"]);
+        var persisted = await sharedStore.LoadOneAsync("Gate", "k1", spec.Actors.Single());
+        Assert.Empty(persisted!.PendingBatches);
+    }
 }

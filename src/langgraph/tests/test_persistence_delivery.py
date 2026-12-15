@@ -476,6 +476,77 @@ def test_legacy_stashed_envelope_with_out_of_range_int_replays_leniently(tmp_pat
     assert any(f.get("event_kind") == "LEGACY_UNVERIFIED_REPLAY" for f in engine.flight_log)
 
 
+def test_webhook_egress_serializes_coerced_set_external_outputs(tmp_path, monkeypatch):
+    import json
+    from autoorg_core import ingress as ingress_mod
+
+    bundle = _make_minimal_bundle()
+    for m in bundle["ir"]["messages"]:
+        if m["name"] == "Paid":
+            m["fields"].append({"name": "tags", "type": {"name": "Set<Str>"}})
+    emit_stmt = deepcopy(bundle["ir"]["actors"][0]["handlers"][0]["body"][-1])
+    emit_stmt["args"].append({"$type": "set", "elements": [{"$type": "lit", "value": "b"}, {"$type": "lit", "value": "a"}]})
+    bundle["ir"]["actors"][0]["handlers"][0]["body"] = [emit_stmt]
+
+    sent = []
+
+    class _FakeResp:
+        status = 200
+        def __enter__(self): return self
+        def __exit__(self, *args): return False
+
+    def _fake_urlopen(req, timeout=15):
+        sent.append(json.loads(req.data.decode("utf-8")))
+        return _FakeResp()
+
+    monkeypatch.setattr(ingress_mod, "urlopen", _fake_urlopen)
+    engine = AutoOrgLangGraphEngine(_seal(bundle), _config(tmp_path))
+    WebhookEgressDispatcher("https://example.invalid/hook", engine=engine)
+    engine.submit_external("corr", "Client", "OrderActor", "PayOrder",
+                           {"order_id": "key", "amount_usd": 4}, envelope_id="e1")
+    assert isinstance(engine.external_outputs[0]["payload"]["tags"], set)
+    assert len(sent) == 1
+    assert sent[0]["payload"]["tags"] == ["a", "b"]
+
+
+def test_legacy_stashed_envelope_forwarded_from_non_owner_pod_preserves_replay_provenance(tmp_path):
+    from autoorg_core.actor_store import materialize_batch
+    from autoorg_core.kernel import ActorInstanceState, OrgEnvelope
+
+    bundle = _make_minimal_bundle()
+    actor = bundle["ir"]["actors"][0]
+    actor["handlers"][0]["body"] = [
+        {"$type": "stash_until", "condition": {"$type": "ident", "name": "paid"}},
+        {"$type": "assign", "targetField": "amount", "value": {"$type": "lit", "value": 1}},
+    ]
+    bundle = _seal(bundle)
+
+    shared_store = InMemoryActorStateStore()
+    legacy_env = OrgEnvelope("env_legacy_fwd", "legacy-corr", "Client", "OrderActor", "PayOrder",
+                             {"order_id": "key", "amount_usd": 3_000_000_000})
+    unlocked = ActorInstanceState(fields={"paid": True, "amount": 0}, processed_envelope_ids={"wake-1"}, stashed_envelopes=[])
+    wake_env = OrgEnvelope("wake-1", "wake-corr", "Client", "OrderActor", "Wake", {"order_id": "key"})
+    batch = materialize_batch("MiniOrder", "OrderActor", "key", wake_env, unlocked, [], [legacy_env], bundle["lawSha256"], [], "order_id")
+    shared_store.commit("OrderActor", "key", unlocked, batch)
+
+    owner = AutoOrgLangGraphEngine(bundle, _config(tmp_path), actor_store=shared_store)
+    non_owner = AutoOrgLangGraphEngine(bundle, _config(tmp_path), actor_store=shared_store)
+
+    seen_flags = []
+    def _forward(actor_name, key, env):
+        seen_flags.append(bool(env.get("stash_replay")))
+        owner.deliver_forwarded(env)
+        return True
+
+    non_owner.cluster_actor_forwarder = _forward
+    with pytest.warns(DeprecationWarning, match="legacy stashed envelope"):
+        assert non_owner.recover_pending_outboxes() == 1
+    assert seen_flags == [True]
+    row = shared_store.load_one("OrderActor", "key")
+    assert row.state.fields["amount"] == 1
+    assert row.pending_batches == []
+
+
 def test_reaper_skips_batches_leased_by_a_live_deliverer_and_rechecks_after_claim(tmp_path):
     bundle = _approval_bundle()
     store = InMemoryActorStateStore()

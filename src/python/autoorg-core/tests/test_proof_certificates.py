@@ -282,6 +282,11 @@ def test_min_verifier_version_enforced_under_strict_formal(monkeypatch: pytest.M
     with pytest.raises(OrgBundleIntegrityError, match="invalid minimum verifier version"):
         verify_bundle_integrity(bundle, ProofPolicy.STRICT_FORMAL, trusted_keys=_trusted(), min_verifier_version="bad")
 
+    from autoorg_core.proof import compare_semver, parse_semver
+    for bad in ("0.1.0-preview.5/old", "01.0.0", "0.1.0-01", "0.1.0+", "0.1.0+a..b", "0.1.0-"):
+        assert parse_semver(bad) is None
+    assert compare_semver(parse_semver("0.1.0-preview.9999999999"), parse_semver("0.1.0-preview.10000000000")) < 0
+
     monkeypatch.setenv("AORG_PROOF_MIN_VERIFIER_VERSION", "0.1.0")
     with pytest.raises(OrgBundleIntegrityError, match="older than minimum required"):
         verify_bundle_integrity(bundle, ProofPolicy.STRICT_FORMAL, trusted_keys=_trusted())
