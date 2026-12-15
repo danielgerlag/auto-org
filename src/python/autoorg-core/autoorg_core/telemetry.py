@@ -129,6 +129,127 @@ def ingress_metrics() -> IngressMetrics:
         return _ingress_metrics
 
 
+class DeliveryMetrics:
+    """Internal delivery metrics (`aorg.delivery.*`, `aorg.outbox.*`, `aorg.agent.reruns`,
+    `aorg.cluster.forward_*`, `aorg.cascade.depth`, `aorg.db.pool_wait`, `aorg.orleans.flush_failures`)
+    on the `AutoOrg.Runtime` meter (mirrors .NET `OrgTelemetry.Meter`).
+
+    No-ops when `opentelemetry-api` is not installed; otherwise measurements go to the global `MeterProvider`.
+    """
+
+    def __init__(self) -> None:
+        self._outbox_sources: weakref.WeakSet[Any] = weakref.WeakSet()
+        self._receiver_wait: Any = None
+        self._lease_hold: Any = None
+        self._effect_latency: Any = None
+        self._outbox_recovered: Any = None
+        self._waiters: Any = None
+        self._agent_reruns: Any = None
+        self._forward_latency: Any = None
+        self._forward_timeouts: Any = None
+        self._cascade_depth: Any = None
+        self._db_pool_wait: Any = None
+        self._orleans_flush_failures: Any = None
+        try:
+            from opentelemetry import metrics  # type: ignore[import-not-found]
+            from opentelemetry.metrics import Observation  # type: ignore[import-not-found]
+        except Exception:
+            return
+        meter = metrics.get_meter("AutoOrg.Runtime", "0.1.0")
+        self._receiver_wait = meter.create_histogram("aorg.delivery.receiver_wait", unit="s",
+                                                     description="Time a hop waits for the receiver's actor or thread lock.")
+        self._lease_hold = meter.create_histogram("aorg.delivery.lease_hold", unit="s",
+                                                  description="Duration an outbox batch delivery lease is held.")
+        self._effect_latency = meter.create_histogram("aorg.delivery.effect_latency", unit="s",
+                                                      description="Duration of an outbox effect execution, by effect kind.")
+        self._outbox_recovered = meter.create_counter("aorg.outbox.recovered",
+                                                      description="Outbox batches recovered, by reason (reaper, startup, lease_lost).")
+        self._waiters = meter.create_up_down_counter("aorg.delivery.waiters",
+                                                     description="Current actor/thread lock waiters per pod.")
+        self._agent_reruns = meter.create_counter("aorg.agent.reruns",
+                                                  description="Agent runs whose inbound envelope id was already run on this pod.")
+        self._forward_latency = meter.create_histogram("aorg.cluster.forward_latency", unit="s",
+                                                       description="Rendezvous cluster forward HTTP attempt duration.")
+        self._forward_timeouts = meter.create_counter("aorg.cluster.forward_timeouts",
+                                                      description="Rendezvous cluster forward HTTP attempts that timed out.")
+        self._cascade_depth = meter.create_histogram("aorg.cascade.depth",
+                                                     description="Maximum hop depth reached by a delivery cascade.")
+        self._db_pool_wait = meter.create_histogram("aorg.db.pool_wait", unit="s",
+                                                    description="Time waiting to acquire a PostgreSQL connection.")
+        self._orleans_flush_failures = meter.create_counter("aorg.orleans.flush_failures",
+                                                            description="Orleans grain outbox flush failures.")
+
+        def observe_pending(_options: Any) -> list[Any]:
+            return [Observation(s.cached_outbox_stats()[0], {"org.name": s.org_name}) for s in list(self._outbox_sources)]
+
+        def observe_oldest(_options: Any) -> list[Any]:
+            return [Observation(s.cached_outbox_stats()[1], {"org.name": s.org_name}) for s in list(self._outbox_sources)]
+
+        meter.create_observable_gauge("aorg.outbox.pending", callbacks=[observe_pending],
+                                      description="Pending outbox batches awaiting delivery.")
+        meter.create_observable_gauge("aorg.outbox.oldest_pending_age_seconds", callbacks=[observe_oldest], unit="s",
+                                      description="Age of the oldest pending outbox batch.")
+
+    def register_outbox_source(self, source: Any) -> None:
+        self._outbox_sources.add(source)
+
+    def record_receiver_wait(self, seconds: float, org_name: str, target_kind: str) -> None:
+        if self._receiver_wait is not None:
+            self._receiver_wait.record(seconds, {"org.name": org_name, "target.kind": target_kind})
+
+    def record_lease_hold(self, seconds: float, org_name: str) -> None:
+        if self._lease_hold is not None:
+            self._lease_hold.record(seconds, {"org.name": org_name})
+
+    def record_effect_latency(self, seconds: float, org_name: str, effect_kind: str) -> None:
+        if self._effect_latency is not None:
+            self._effect_latency.record(seconds, {"org.name": org_name, "effect.kind": effect_kind})
+
+    def add_outbox_recovered(self, org_name: str, reason: str, count: int = 1) -> None:
+        if self._outbox_recovered is not None:
+            self._outbox_recovered.add(count, {"org.name": org_name, "reason": reason})
+
+    def add_waiters(self, delta: int, org_name: str, target_kind: str) -> None:
+        if self._waiters is not None:
+            self._waiters.add(delta, {"org.name": org_name, "target.kind": target_kind})
+
+    def add_agent_rerun(self, org_name: str, agent_name: str) -> None:
+        if self._agent_reruns is not None:
+            self._agent_reruns.add(1, {"org.name": org_name, "org.agent": agent_name})
+
+    def record_forward_latency(self, seconds: float, outcome: str) -> None:
+        if self._forward_latency is not None:
+            self._forward_latency.record(seconds, {"outcome": outcome})
+
+    def add_forward_timeout(self) -> None:
+        if self._forward_timeouts is not None:
+            self._forward_timeouts.add(1)
+
+    def record_cascade_depth(self, depth: int, org_name: str) -> None:
+        if self._cascade_depth is not None:
+            self._cascade_depth.record(depth, {"org.name": org_name})
+
+    def record_db_pool_wait(self, seconds: float) -> None:
+        if self._db_pool_wait is not None:
+            self._db_pool_wait.record(seconds)
+
+    def add_orleans_flush_failure(self, org_name: str, actor_name: str, effect_kind: str) -> None:
+        if self._orleans_flush_failures is not None:
+            self._orleans_flush_failures.add(1, {"org.name": org_name, "org.actor": actor_name, "effect.kind": effect_kind})
+
+
+_delivery_metrics: DeliveryMetrics | None = None
+_delivery_metrics_lock = threading.Lock()
+
+
+def delivery_metrics() -> DeliveryMetrics:
+    global _delivery_metrics
+    with _delivery_metrics_lock:
+        if _delivery_metrics is None:
+            _delivery_metrics = DeliveryMetrics()
+        return _delivery_metrics
+
+
 class JsonlReplayRecorder:
     """Appends actor turns in exact `aorg replay <bundle.orgir.json> <trace.jsonl>` format."""
 

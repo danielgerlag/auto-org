@@ -361,6 +361,10 @@ class ActorStateStore:
     def acquire_distributed_lock(self, actor_name: str, key: str) -> AbstractContextManager[None]:
         return nullcontext()
 
+    def get_pending_outbox_stats(self) -> tuple[int, float]:
+        """Cheap backlog summary `(pending_batches, oldest_pending_age_seconds)` without full deserialization."""
+        return (0, 0.0)
+
     def _mutate(self, actor_name: str, key: str, mutation: Callable[[PersistedActorEntry | None], PersistedActorEntry | None]) -> None:
         raise NotImplementedError
 
@@ -497,6 +501,20 @@ class InMemoryActorStateStore(ActorStateStore):
             entry = mutation(_deserialize_entry(row) if row else None)
             if entry is not None:
                 self._rows[(actor_name, key)] = serialize_actor_entry(entry)
+
+    def get_pending_outbox_stats(self) -> tuple[int, float]:
+        now = datetime.now(timezone.utc)
+        count = 0
+        oldest: datetime | None = None
+        with self._lock:
+            for row in self._rows.values():
+                for batch in row.get("pending_batches") or ():
+                    count += 1
+                    ts = datetime.fromisoformat(batch["created_at_utc"].replace("Z", "+00:00"))
+                    if oldest is None or ts < oldest:
+                        oldest = ts
+        age = max(0.0, (now - oldest).total_seconds()) if oldest is not None else 0.0
+        return (count, age)
 
 
 _FILE_GATES: dict[str, threading.RLock] = {}

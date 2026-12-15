@@ -44,8 +44,7 @@ public static class PostgresPersistence
 
     public static void ExecuteSchemaDdl(PostgresConnectionSource db, string ddl)
     {
-        using var conn = db.CreateConnection();
-        conn.Open();
+        using var conn = db.OpenConnection();
         using var tx = conn.BeginTransaction();
         using (var lockCmd = new NpgsqlCommand("SELECT pg_advisory_xact_lock(hashtext('autoorg:schema_ddl'))", conn, tx))
             lockCmd.ExecuteNonQuery();
@@ -99,8 +98,7 @@ public sealed class PostgresKvMemoryBackend : IMemoryStoreBackend
 
     private void EnsureSchema()
     {
-        using var conn = _db.CreateConnection();
-        conn.Open();
+        using var conn = _db.OpenConnection();
         using var cmd = conn.CreateCommand();
         cmd.CommandText = """
             CREATE TABLE IF NOT EXISTS autoorg_memory_kv (
@@ -124,8 +122,7 @@ public sealed class PostgresKvMemoryBackend : IMemoryStoreBackend
 
     public IReadOnlyList<string> ReadAll()
     {
-        using var conn = _db.CreateConnection();
-        conn.Open();
+        using var conn = _db.OpenConnection();
         using var cmd = new NpgsqlCommand("SELECT entry_key, content FROM autoorg_memory_kv WHERE store_name = @s ORDER BY entry_key", conn);
         cmd.Parameters.AddWithValue("s", StoreName);
         var list = new List<string>();
@@ -140,8 +137,7 @@ public sealed class PostgresKvMemoryBackend : IMemoryStoreBackend
         if (topK <= 0) return [];
         if (Kind == MemoryKind.Kv)
         {
-            using var conn = _db.CreateConnection();
-            conn.Open();
+            using var conn = _db.OpenConnection();
             using var cmd = new NpgsqlCommand("SELECT content FROM autoorg_memory_kv WHERE store_name=@s AND entry_key=@k", conn);
             cmd.Parameters.AddWithValue("s", StoreName); cmd.Parameters.AddWithValue("k", queryText.Trim());
             if (cmd.ExecuteScalar() is string content) return [$"{queryText.Trim()}={content}"];
@@ -151,8 +147,7 @@ public sealed class PostgresKvMemoryBackend : IMemoryStoreBackend
 
     public void WriteOrAppend(string? key, string content, string author)
     {
-        using var conn = _db.CreateConnection();
-        conn.Open();
+        using var conn = _db.OpenConnection();
         using var cmd = new NpgsqlCommand("""
             INSERT INTO autoorg_memory_kv (store_name, entry_key, content, author, updated_at)
             VALUES (@s, @k, @c, @a, NOW())
@@ -167,8 +162,7 @@ public sealed class PostgresKvMemoryBackend : IMemoryStoreBackend
 
     public void Propose(string content, string author)
     {
-        using var conn = _db.CreateConnection();
-        conn.Open();
+        using var conn = _db.OpenConnection();
         using var cmd = new NpgsqlCommand("INSERT INTO autoorg_memory_staged (store_name, author, content) VALUES (@s, @a, @c)", conn);
         cmd.Parameters.AddWithValue("s", StoreName);
         cmd.Parameters.AddWithValue("a", author);
@@ -178,8 +172,7 @@ public sealed class PostgresKvMemoryBackend : IMemoryStoreBackend
 
     public IReadOnlyList<(string ProposedBy, string Entry)> PeekStaged()
     {
-        using var conn = _db.CreateConnection();
-        conn.Open();
+        using var conn = _db.OpenConnection();
         using var cmd = new NpgsqlCommand("SELECT author, content FROM autoorg_memory_staged WHERE store_name = @s ORDER BY id", conn);
         cmd.Parameters.AddWithValue("s", StoreName);
         var list = new List<(string, string)>();
@@ -190,8 +183,7 @@ public sealed class PostgresKvMemoryBackend : IMemoryStoreBackend
 
     public void ClearStaged()
     {
-        using var conn = _db.CreateConnection();
-        conn.Open();
+        using var conn = _db.OpenConnection();
         using var cmd = new NpgsqlCommand("DELETE FROM autoorg_memory_staged WHERE store_name = @s", conn);
         cmd.Parameters.AddWithValue("s", StoreName);
         cmd.ExecuteNonQuery();
@@ -200,9 +192,8 @@ public sealed class PostgresKvMemoryBackend : IMemoryStoreBackend
     public int CurateStaged(Func<string, bool>? filter = null)
     {
         var staged = new List<(long Id, string Author, string Entry)>();
-        using (var conn = _db.CreateConnection())
+        using (var conn = _db.OpenConnection())
         {
-            conn.Open();
             using var cmd = new NpgsqlCommand("SELECT id, author, content FROM autoorg_memory_staged WHERE store_name = @s ORDER BY id", conn);
             cmd.Parameters.AddWithValue("s", StoreName);
             using var r = cmd.ExecuteReader();
@@ -219,8 +210,7 @@ public sealed class PostgresKvMemoryBackend : IMemoryStoreBackend
 
     private int CurateProposal(long id, bool promote)
     {
-        using var conn = _db.CreateConnection();
-        conn.Open();
+        using var conn = _db.OpenConnection();
         using var tx = conn.BeginTransaction();
         using var select = new NpgsqlCommand("SELECT author,content FROM autoorg_memory_staged WHERE store_name=@s AND id=@id FOR UPDATE", conn, tx);
         select.Parameters.AddWithValue("s", StoreName); select.Parameters.AddWithValue("id", id);
@@ -249,8 +239,7 @@ public sealed class PostgresKvMemoryBackend : IMemoryStoreBackend
     public int CurateStagedAtIndex(int index, bool promote)
     {
         if (index < 0) return 0;
-        using var conn = _db.CreateConnection();
-        conn.Open();
+        using var conn = _db.OpenConnection();
         long? rowId = null;
         using (var sel = new NpgsqlCommand("SELECT id FROM autoorg_memory_staged WHERE store_name = @s ORDER BY id OFFSET @off LIMIT 1", conn))
         {
@@ -265,8 +254,7 @@ public sealed class PostgresKvMemoryBackend : IMemoryStoreBackend
     public int CurateMatchingStaged(string entry, string curator)
     {
         if (string.Equals(entry, "*", StringComparison.Ordinal)) return CurateStaged();
-        using var conn = _db.CreateConnection();
-        conn.Open();
+        using var conn = _db.OpenConnection();
         long? rowId = null;
         using (var sel = new NpgsqlCommand("SELECT id FROM autoorg_memory_staged WHERE store_name = @s AND content = @c ORDER BY id LIMIT 1", conn))
         {
@@ -296,8 +284,7 @@ public sealed class PostgresHashLogMemoryBackend : IMemoryStoreBackend
     {
         StoreName = storeName;
         _db = db;
-        using var conn = _db.CreateConnection();
-        conn.Open();
+        using var conn = _db.OpenConnection();
         using var cmd = conn.CreateCommand();
         cmd.CommandText = """
             CREATE TABLE IF NOT EXISTS autoorg_audit_log (
@@ -315,8 +302,7 @@ public sealed class PostgresHashLogMemoryBackend : IMemoryStoreBackend
 
     public IReadOnlyList<string> ReadAll()
     {
-        using var conn = _db.CreateConnection();
-        conn.Open();
+        using var conn = _db.OpenConnection();
         using var cmd = new NpgsqlCommand("SELECT content FROM autoorg_audit_log WHERE store_name = @s ORDER BY id", conn);
         cmd.Parameters.AddWithValue("s", StoreName);
         var list = new List<string>();
@@ -330,8 +316,7 @@ public sealed class PostgresHashLogMemoryBackend : IMemoryStoreBackend
 
     public void WriteOrAppend(string? key, string content, string author)
     {
-        using var conn = _db.CreateConnection();
-        conn.Open();
+        using var conn = _db.OpenConnection();
         using var tx = conn.BeginTransaction();
         using (var lockCmd = new NpgsqlCommand("SELECT pg_advisory_xact_lock(hashtext(@s))", conn, tx))
         {
@@ -359,8 +344,7 @@ public sealed class PostgresHashLogMemoryBackend : IMemoryStoreBackend
 
     public bool VerifyHashChain()
     {
-        using var conn = _db.CreateConnection();
-        conn.Open();
+        using var conn = _db.OpenConnection();
         using var cmd = new NpgsqlCommand("SELECT author, content, prev_hash, entry_hash FROM autoorg_audit_log WHERE store_name = @s ORDER BY id", conn);
         cmd.Parameters.AddWithValue("s", StoreName);
         string expectedPrev = "GENESIS";
@@ -413,8 +397,7 @@ public sealed class PostgresPgVectorMemoryBackend : IMemoryStoreBackend
 
     private void EnsureSchema()
     {
-        using var conn = _db.CreateConnection();
-        conn.Open();
+        using var conn = _db.OpenConnection();
         using var cmd = conn.CreateCommand();
         cmd.CommandText = """
             CREATE EXTENSION IF NOT EXISTS vector;
@@ -440,8 +423,7 @@ public sealed class PostgresPgVectorMemoryBackend : IMemoryStoreBackend
 
     public IReadOnlyList<string> ReadAll()
     {
-        using var conn = _db.CreateConnection();
-        conn.Open();
+        using var conn = _db.OpenConnection();
         using var cmd = new NpgsqlCommand("SELECT content FROM autoorg_memory_vectors WHERE store_name = @s ORDER BY id", conn);
         cmd.Parameters.AddWithValue("s", StoreName);
         var list = new List<string>();
@@ -455,8 +437,7 @@ public sealed class PostgresPgVectorMemoryBackend : IMemoryStoreBackend
         if (topK <= 0) return [];
         var vec = TryEmbed(queryText) ?? DeterministicLocalVector(queryText, _dims);
         var vecLit = FormatVector(vec);
-        using var conn = _db.CreateConnection();
-        conn.Open();
+        using var conn = _db.OpenConnection();
         using var cmd = new NpgsqlCommand(
             "SELECT content FROM autoorg_memory_vectors WHERE store_name = @s AND embedding IS NOT NULL ORDER BY embedding <=> @v::vector, id LIMIT @k",
             conn);
@@ -472,8 +453,7 @@ public sealed class PostgresPgVectorMemoryBackend : IMemoryStoreBackend
     public void WriteOrAppend(string? key, string content, string author)
     {
         var vec = TryEmbed(content) ?? DeterministicLocalVector(content, _dims);
-        using var conn = _db.CreateConnection();
-        conn.Open();
+        using var conn = _db.OpenConnection();
         using var cmd = new NpgsqlCommand("""
             INSERT INTO autoorg_memory_vectors (store_name, entry_key, content, author, embedding)
             VALUES (@s, @k, @c, @a, @v::vector)
@@ -489,8 +469,7 @@ public sealed class PostgresPgVectorMemoryBackend : IMemoryStoreBackend
 
     public void Propose(string content, string author)
     {
-        using var conn = _db.CreateConnection();
-        conn.Open();
+        using var conn = _db.OpenConnection();
         using var cmd = new NpgsqlCommand("INSERT INTO autoorg_memory_staged (store_name, author, content) VALUES (@s, @a, @c)", conn);
         cmd.Parameters.AddWithValue("s", StoreName);
         cmd.Parameters.AddWithValue("a", author);
@@ -500,8 +479,7 @@ public sealed class PostgresPgVectorMemoryBackend : IMemoryStoreBackend
 
     public IReadOnlyList<(string ProposedBy, string Entry)> PeekStaged()
     {
-        using var conn = _db.CreateConnection();
-        conn.Open();
+        using var conn = _db.OpenConnection();
         using var cmd = new NpgsqlCommand("SELECT author, content FROM autoorg_memory_staged WHERE store_name = @s ORDER BY id", conn);
         cmd.Parameters.AddWithValue("s", StoreName);
         var list = new List<(string, string)>();
@@ -512,8 +490,7 @@ public sealed class PostgresPgVectorMemoryBackend : IMemoryStoreBackend
 
     public void ClearStaged()
     {
-        using var conn = _db.CreateConnection();
-        conn.Open();
+        using var conn = _db.OpenConnection();
         using var cmd = new NpgsqlCommand("DELETE FROM autoorg_memory_staged WHERE store_name = @s", conn);
         cmd.Parameters.AddWithValue("s", StoreName);
         cmd.ExecuteNonQuery();
@@ -522,9 +499,8 @@ public sealed class PostgresPgVectorMemoryBackend : IMemoryStoreBackend
     public int CurateStaged(Func<string, bool>? filter = null)
     {
         var staged = new List<(long Id, string Author, string Entry)>();
-        using (var conn = _db.CreateConnection())
+        using (var conn = _db.OpenConnection())
         {
-            conn.Open();
             using var cmd = new NpgsqlCommand("SELECT id, author, content FROM autoorg_memory_staged WHERE store_name = @s ORDER BY id", conn);
             cmd.Parameters.AddWithValue("s", StoreName);
             using var r = cmd.ExecuteReader();
@@ -544,9 +520,8 @@ public sealed class PostgresPgVectorMemoryBackend : IMemoryStoreBackend
         if (index < 0) return 0;
         long? rowId = null;
         string author = "", entry = "";
-        using (var conn = _db.CreateConnection())
+        using (var conn = _db.OpenConnection())
         {
-            conn.Open();
             using var sel = new NpgsqlCommand("SELECT id, author, content FROM autoorg_memory_staged WHERE store_name = @s ORDER BY id OFFSET @off LIMIT 1", conn);
             sel.Parameters.AddWithValue("s", StoreName);
             sel.Parameters.AddWithValue("off", index);
@@ -561,9 +536,8 @@ public sealed class PostgresPgVectorMemoryBackend : IMemoryStoreBackend
         if (string.Equals(entry, "*", StringComparison.Ordinal)) return CurateStaged();
         long? rowId = null;
         string author = curator;
-        using (var conn = _db.CreateConnection())
+        using (var conn = _db.OpenConnection())
         {
-            conn.Open();
             using var sel = new NpgsqlCommand("SELECT id, author FROM autoorg_memory_staged WHERE store_name = @s AND content = @c ORDER BY id LIMIT 1", conn);
             sel.Parameters.AddWithValue("s", StoreName);
             sel.Parameters.AddWithValue("c", entry);
@@ -578,8 +552,7 @@ public sealed class PostgresPgVectorMemoryBackend : IMemoryStoreBackend
 
     private int CurateProposal(long id, bool promote)
     {
-        using var conn = _db.CreateConnection();
-        conn.Open();
+        using var conn = _db.OpenConnection();
         using var tx = conn.BeginTransaction();
         using var select = new NpgsqlCommand("SELECT author,content FROM autoorg_memory_staged WHERE store_name=@s AND id=@id FOR UPDATE", conn, tx);
         select.Parameters.AddWithValue("s", StoreName); select.Parameters.AddWithValue("id", id);
@@ -669,8 +642,7 @@ public sealed class PostgresActorStateStore : IActorStateStore
         ActorDecl actor,
         CancellationToken ct = default)
     {
-        await using var conn = _db.CreateConnection();
-        await conn.OpenAsync(ct).ConfigureAwait(false);
+        await using var conn = await _db.OpenConnectionAsync(ct).ConfigureAwait(false);
         await using var cmd = new NpgsqlCommand(
             "SELECT payload_json::text FROM autoorg_actors WHERE actor_name = @a AND actor_key = @k", conn);
         cmd.Parameters.AddWithValue("a", actorName);
@@ -725,8 +697,7 @@ public sealed class PostgresActorStateStore : IActorStateStore
         CancellationToken ct = default)
     {
         var list = new List<ActorPersistedEntry>();
-        await using var conn = _db.CreateConnection();
-        await conn.OpenAsync(ct).ConfigureAwait(false);
+        await using var conn = await _db.OpenConnectionAsync(ct).ConfigureAwait(false);
         await using var cmd = new NpgsqlCommand("SELECT payload_json::text FROM autoorg_actors", conn);
         await using var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
         while (await r.ReadAsync(ct).ConfigureAwait(false))
@@ -743,8 +714,7 @@ public sealed class PostgresActorStateStore : IActorStateStore
         CancellationToken ct = default)
     {
         var list = new List<ActorPersistedEntry>();
-        await using var conn = _db.CreateConnection();
-        await conn.OpenAsync(ct).ConfigureAwait(false);
+        await using var conn = await _db.OpenConnectionAsync(ct).ConfigureAwait(false);
         await using var cmd = new NpgsqlCommand("""
             SELECT payload_json::text
             FROM autoorg_actors
@@ -767,6 +737,26 @@ public sealed class PostgresActorStateStore : IActorStateStore
         return list;
     }
 
+    public async Task<OutboxBacklogStats> GetPendingOutboxStatsAsync(CancellationToken ct = default)
+    {
+        await using var conn = await _db.OpenConnectionAsync(ct).ConfigureAwait(false);
+        await using var cmd = new NpgsqlCommand("""
+            SELECT COUNT(*)::bigint,
+                   COALESCE(EXTRACT(EPOCH FROM (NOW() - MIN((b->>'created_at_utc')::timestamptz))), 0)::double precision
+            FROM autoorg_actors,
+                 LATERAL jsonb_array_elements(payload_json->'pending_batches') AS b
+            WHERE jsonb_array_length(payload_json->'pending_batches') > 0
+            """, conn);
+        await using var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+        if (await r.ReadAsync(ct).ConfigureAwait(false))
+        {
+            long count = r.IsDBNull(0) ? 0 : r.GetInt64(0);
+            double age = r.IsDBNull(1) ? 0 : Math.Max(0, r.GetDouble(1));
+            return new OutboxBacklogStats(count, age);
+        }
+        return default;
+    }
+
     public async Task CommitAsync(
         string actorName,
         string key,
@@ -775,8 +765,7 @@ public sealed class PostgresActorStateStore : IActorStateStore
         CancellationToken ct = default)
     {
         var payload = ActorStateCodec.SerializeEntry(new(actorName, key, state, batch is null ? [] : [batch]));
-        await using var conn = _db.CreateConnection();
-        await conn.OpenAsync(ct).ConfigureAwait(false);
+        await using var conn = await _db.OpenConnectionAsync(ct).ConfigureAwait(false);
         await using var cmd = new NpgsqlCommand("""
             INSERT INTO autoorg_actors (actor_name, actor_key, payload_json, updated_at)
             VALUES (@a, @k, @p::jsonb, NOW())
@@ -800,8 +789,7 @@ public sealed class PostgresActorStateStore : IActorStateStore
         string batchId,
         CancellationToken ct = default)
     {
-        await using var conn = _db.CreateConnection();
-        await conn.OpenAsync(ct).ConfigureAwait(false);
+        await using var conn = await _db.OpenConnectionAsync(ct).ConfigureAwait(false);
         await using var cmd = new NpgsqlCommand("""
             WITH acked AS (
                 UPDATE autoorg_actors
@@ -827,8 +815,7 @@ public sealed class PostgresActorStateStore : IActorStateStore
         TimeSpan lease,
         CancellationToken ct = default)
     {
-        await using var conn = _db.CreateConnection();
-        await conn.OpenAsync(ct).ConfigureAwait(false);
+        await using var conn = await _db.OpenConnectionAsync(ct).ConfigureAwait(false);
         await using var cmd = new NpgsqlCommand("""
             INSERT INTO autoorg_outbox_claims (actor_name, actor_key, batch_id, claimed_by, claimed_until)
             VALUES (@a, @k, @id, @o, NOW() + (@sec * INTERVAL '1 second'))
@@ -853,8 +840,7 @@ public sealed class PostgresActorStateStore : IActorStateStore
         string owner,
         CancellationToken ct = default)
     {
-        await using var conn = _db.CreateConnection();
-        await conn.OpenAsync(ct).ConfigureAwait(false);
+        await using var conn = await _db.OpenConnectionAsync(ct).ConfigureAwait(false);
         await using var cmd = new NpgsqlCommand("""
             DELETE FROM autoorg_outbox_claims
             WHERE actor_name = @a AND actor_key = @k AND batch_id = @id AND claimed_by = @o
@@ -881,8 +867,7 @@ public sealed class PostgresAgentThreadStore : IAgentThreadStore
     {
         _db = db;
         _ttl = ttl;
-        using var conn = _db.CreateConnection();
-        conn.Open();
+        using var conn = _db.OpenConnection();
         using var cmd = conn.CreateCommand();
         cmd.CommandText = """
             CREATE TABLE IF NOT EXISTS autoorg_threads (
@@ -898,8 +883,7 @@ public sealed class PostgresAgentThreadStore : IAgentThreadStore
 
     public async Task<JsonElement?> LoadAsync(string agentName, string threadKey, CancellationToken ct = default)
     {
-        await using var conn = _db.CreateConnection();
-        await conn.OpenAsync(ct).ConfigureAwait(false);
+        await using var conn = await _db.OpenConnectionAsync(ct).ConfigureAwait(false);
         await using var cmd = new NpgsqlCommand(
             "SELECT session_json::text, saved_at FROM autoorg_threads WHERE agent_name = @a AND thread_key = @k", conn);
         cmd.Parameters.AddWithValue("a", agentName);
@@ -920,8 +904,7 @@ public sealed class PostgresAgentThreadStore : IAgentThreadStore
 
     public async Task SaveAsync(string agentName, string threadKey, JsonElement serializedSession, CancellationToken ct = default)
     {
-        await using var conn = _db.CreateConnection();
-        await conn.OpenAsync(ct).ConfigureAwait(false);
+        await using var conn = await _db.OpenConnectionAsync(ct).ConfigureAwait(false);
         await using var cmd = new NpgsqlCommand("""
             INSERT INTO autoorg_threads (agent_name, thread_key, session_json, saved_at)
             VALUES (@a, @k, @s::jsonb, NOW())
@@ -935,8 +918,7 @@ public sealed class PostgresAgentThreadStore : IAgentThreadStore
 
     public IReadOnlyList<string> ListThreadKeys(string agentName)
     {
-        using var conn = _db.CreateConnection();
-        conn.Open();
+        using var conn = _db.OpenConnection();
         using var cmd = new NpgsqlCommand("SELECT thread_key, saved_at FROM autoorg_threads WHERE agent_name = @a ORDER BY thread_key", conn);
         cmd.Parameters.AddWithValue("a", agentName);
         var now = DateTimeOffset.UtcNow;
@@ -953,8 +935,7 @@ public sealed class PostgresAgentThreadStore : IAgentThreadStore
 
     public async Task DeleteAsync(string agentName, string threadKey, CancellationToken ct = default)
     {
-        await using var conn = _db.CreateConnection();
-        await conn.OpenAsync(ct).ConfigureAwait(false);
+        await using var conn = await _db.OpenConnectionAsync(ct).ConfigureAwait(false);
         await using var cmd = new NpgsqlCommand("DELETE FROM autoorg_threads WHERE agent_name = @a AND thread_key = @k", conn);
         cmd.Parameters.AddWithValue("a", agentName);
         cmd.Parameters.AddWithValue("k", threadKey);
@@ -1013,8 +994,7 @@ public sealed class PostgresDistributedBudgetLedger : IDistributedBudgetLedger
     public PostgresDistributedBudgetLedger(PostgresConnectionSource db)
     {
         _db = db;
-        using var conn = _db.CreateConnection();
-        conn.Open();
+        using var conn = _db.OpenConnection();
         using var cmd = conn.CreateCommand();
         cmd.CommandText = """
             CREATE TABLE IF NOT EXISTS autoorg_budget_ledger (
@@ -1036,8 +1016,7 @@ public sealed class PostgresDistributedBudgetLedger : IDistributedBudgetLedger
     {
         if (reserveCents < 0 || maxCents < 0)
             throw new ArgumentOutOfRangeException(nameof(reserveCents), "Budget amounts must be non-negative.");
-        await using var conn = _db.CreateConnection();
-        await conn.OpenAsync(ct).ConfigureAwait(false);
+        await using var conn = await _db.OpenConnectionAsync(ct).ConfigureAwait(false);
         await using var tx = await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
 
         await using (var ins = new NpgsqlCommand("INSERT INTO autoorg_budget_ledger (correlation_id, spent_cents) VALUES (@c, 0) ON CONFLICT DO NOTHING", conn, tx))
@@ -1087,8 +1066,7 @@ public sealed class PostgresDistributedBudgetLedger : IDistributedBudgetLedger
     {
         if (actualCents < 0)
             throw new ArgumentOutOfRangeException(nameof(actualCents), "Actual cents must be non-negative.");
-        await using var conn = _db.CreateConnection();
-        await conn.OpenAsync(ct).ConfigureAwait(false);
+        await using var conn = await _db.OpenConnectionAsync(ct).ConfigureAwait(false);
         await using var tx = await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
 
         // Lock parent ledger row FIRST (same lock order as TryReserveAsync: ledger -> reservations) to avoid PG 40P01 deadlocks!
@@ -1120,8 +1098,7 @@ public sealed class PostgresDistributedBudgetLedger : IDistributedBudgetLedger
 
     public async Task<int> ReapExpiredReservationsAsync(CancellationToken ct = default)
     {
-        await using var conn = _db.CreateConnection();
-        await conn.OpenAsync(ct).ConfigureAwait(false);
+        await using var conn = await _db.OpenConnectionAsync(ct).ConfigureAwait(false);
         await using var tx = await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
 
         // Lock affected ledger rows in deterministic correlation_id order FIRST (ledger -> reservations) to prevent 40P01 deadlocks!
@@ -1167,8 +1144,7 @@ public sealed class PostgresDistributedBudgetLedger : IDistributedBudgetLedger
 
     public async Task<(long SpentCents, long ReservedCents)> GetTotalsAsync(string correlationId, CancellationToken ct = default)
     {
-        await using var conn = _db.CreateConnection();
-        await conn.OpenAsync(ct).ConfigureAwait(false);
+        await using var conn = await _db.OpenConnectionAsync(ct).ConfigureAwait(false);
         await using var cmd = new NpgsqlCommand("""
             SELECT COALESCE((SELECT spent_cents FROM autoorg_budget_ledger WHERE correlation_id = @c), 0),
                    COALESCE((SELECT SUM(reserved_cents) FROM autoorg_budget_reservations WHERE correlation_id = @c), 0)
@@ -1228,8 +1204,7 @@ public sealed class PostgresReminderStore : IReminderStore, IDisposable
         CancellationToken ct = default)
     {
         var schedId = Guid.NewGuid().ToString("N")[..8];
-        await using var conn = _db.CreateConnection();
-        await conn.OpenAsync(ct).ConfigureAwait(false);
+        await using var conn = await _db.OpenConnectionAsync(ct).ConfigureAwait(false);
         await using var tx = await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
 
         await using (var cmd = new NpgsqlCommand("""
@@ -1265,8 +1240,7 @@ public sealed class PostgresReminderStore : IReminderStore, IDisposable
 
     public async Task CancelAsync(string actorName, string key, string reminderName, CancellationToken ct = default)
     {
-        await using var conn = _db.CreateConnection();
-        await conn.OpenAsync(ct).ConfigureAwait(false);
+        await using var conn = await _db.OpenConnectionAsync(ct).ConfigureAwait(false);
         await using var cmd = new NpgsqlCommand(
             "DELETE FROM autoorg_reminders WHERE actor_name = @a AND actor_key = @k AND reminder_name = @r", conn);
         cmd.Parameters.AddWithValue("a", actorName);
@@ -1277,8 +1251,7 @@ public sealed class PostgresReminderStore : IReminderStore, IDisposable
 
     public async Task<DateTimeOffset?> PeekNextDueAsync(string? actorPrefix = null, CancellationToken ct = default)
     {
-        await using var conn = _db.CreateConnection();
-        await conn.OpenAsync(ct).ConfigureAwait(false);
+        await using var conn = await _db.OpenConnectionAsync(ct).ConfigureAwait(false);
         var sql = actorPrefix is null
             ? "SELECT MIN(next_due_at) FROM autoorg_reminders"
             : "SELECT MIN(next_due_at) FROM autoorg_reminders WHERE STARTS_WITH(actor_name, @pfx)";
@@ -1325,8 +1298,7 @@ public sealed class PostgresReminderStore : IReminderStore, IDisposable
             {
                 try
                 {
-                    await using var conn = _db.CreateConnection();
-                    await conn.OpenAsync(listenToken).ConfigureAwait(false);
+                    await using var conn = await _db.OpenConnectionAsync(listenToken).ConfigureAwait(false);
                     conn.Notification += (_, _) => FanOut();
                     await using (var listen = new NpgsqlCommand($"LISTEN {NotifyChannel}", conn))
                         await listen.ExecuteNonQueryAsync(listenToken).ConfigureAwait(false);
@@ -1360,8 +1332,7 @@ public sealed class PostgresReminderStore : IReminderStore, IDisposable
     public async Task<IReadOnlyList<DueReminderTick>> ClaimDueAsync(string? actorPrefix = null, CancellationToken ct = default)
     {
         var claimed = new List<(string Actor, string Key, string Name, string Corr, string SchedId, long? PeriodMs, long NextSeq)>();
-        await using var conn = _db.CreateConnection();
-        await conn.OpenAsync(ct).ConfigureAwait(false);
+        await using var conn = await _db.OpenConnectionAsync(ct).ConfigureAwait(false);
         await using var tx = await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
 
         var sql = actorPrefix is null
@@ -1433,8 +1404,7 @@ public sealed class PostgresReminderStore : IReminderStore, IDisposable
     public async Task<IReadOnlyList<ScheduledReminderInfo>> ListActiveAsync(string? actorPrefix = null, CancellationToken ct = default)
     {
         var list = new List<ScheduledReminderInfo>();
-        await using var conn = _db.CreateConnection();
-        await conn.OpenAsync(ct).ConfigureAwait(false);
+        await using var conn = await _db.OpenConnectionAsync(ct).ConfigureAwait(false);
         var sql = actorPrefix is null
             ? "SELECT actor_name, actor_key, reminder_name, correlation_id, next_due_at, period_ms, tick_seq FROM autoorg_reminders ORDER BY next_due_at"
             : "SELECT actor_name, actor_key, reminder_name, correlation_id, next_due_at, period_ms, tick_seq FROM autoorg_reminders WHERE STARTS_WITH(actor_name, @pfx) ORDER BY next_due_at";
@@ -1546,8 +1516,7 @@ public sealed class PostgresInboxStore : IInboxStore, IDisposable
 
     private async Task<T> TxAsync<T>(Func<NpgsqlConnection, NpgsqlTransaction, Task<T>> body, CancellationToken ct)
     {
-        await using var conn = _db.CreateConnection();
-        await conn.OpenAsync(ct).ConfigureAwait(false);
+        await using var conn = await _db.OpenConnectionAsync(ct).ConfigureAwait(false);
         await using var tx = await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
         var result = await body(conn, tx).ConfigureAwait(false);
         await tx.CommitAsync(ct).ConfigureAwait(false);
@@ -1683,8 +1652,7 @@ public sealed class PostgresInboxStore : IInboxStore, IDisposable
     {
         for (var attempt = 0; ; attempt++)
         {
-            await using var conn = _db.CreateConnection();
-            await conn.OpenAsync(ct).ConfigureAwait(false);
+            await using var conn = await _db.OpenConnectionAsync(ct).ConfigureAwait(false);
             await using var tx = await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
             var lane = await EnsureLaneAsync(conn, tx, entry.Scope, entry.LaneKey, ct).ConfigureAwait(false);
             var laneDepth = lane.Tail >= lane.Head ? lane.Tail - lane.Head + 1 : 0;
@@ -1780,8 +1748,7 @@ public sealed class PostgresInboxStore : IInboxStore, IDisposable
 
     public async Task<bool> RenewAsync(InboxClaim claim, TimeSpan lease, CancellationToken ct = default)
     {
-        await using var conn = _db.CreateConnection();
-        await conn.OpenAsync(ct).ConfigureAwait(false);
+        await using var conn = await _db.OpenConnectionAsync(ct).ConfigureAwait(false);
         await using var cmd = Cmd("""
             UPDATE autoorg_inbox_lanes SET claimed_until = NOW() + (@ms * INTERVAL '1 millisecond')
             WHERE scope=@s AND lane_key=@l AND claimed_by=@o AND epoch=@ep AND head_seq=@seq
@@ -1878,23 +1845,20 @@ public sealed class PostgresInboxStore : IInboxStore, IDisposable
 
     public async Task<InboxEntry?> GetAsync(string scope, string envelopeId, CancellationToken ct = default)
     {
-        await using var conn = _db.CreateConnection();
-        await conn.OpenAsync(ct).ConfigureAwait(false);
+        await using var conn = await _db.OpenConnectionAsync(ct).ConfigureAwait(false);
         return await LoadEntryAsync(conn, null, scope, envelopeId, forUpdate: false, ct).ConfigureAwait(false);
     }
 
     public async Task<InboxEntry?> FindByReceiptAsync(string scope, string receiptIdSha256, CancellationToken ct = default)
     {
-        await using var conn = _db.CreateConnection();
-        await conn.OpenAsync(ct).ConfigureAwait(false);
+        await using var conn = await _db.OpenConnectionAsync(ct).ConfigureAwait(false);
         await using var cmd = Cmd("SELECT entry_json::text FROM autoorg_inbox_entries WHERE scope=@s AND receipt_sha256=@r", conn, null, ("s", scope), ("r", receiptIdSha256));
         return await cmd.ExecuteScalarAsync(ct).ConfigureAwait(false) is string json ? InboxEntryCodec.Parse(json) : null;
     }
 
     public async Task<long?> LanePositionAsync(string scope, string envelopeId, CancellationToken ct = default)
     {
-        await using var conn = _db.CreateConnection();
-        await conn.OpenAsync(ct).ConfigureAwait(false);
+        await using var conn = await _db.OpenConnectionAsync(ct).ConfigureAwait(false);
         await using var cmd = Cmd("""
             SELECT e.lane_seq - l.head_seq FROM autoorg_inbox_entries e
             JOIN autoorg_inbox_lanes l ON l.scope = e.scope AND l.lane_key = e.lane_key
@@ -1905,8 +1869,7 @@ public sealed class PostgresInboxStore : IInboxStore, IDisposable
 
     public async Task<InboxStats> StatsAsync(string scope, int topLanes = 10, CancellationToken ct = default)
     {
-        await using var conn = _db.CreateConnection();
-        await conn.OpenAsync(ct).ConfigureAwait(false);
+        await using var conn = await _db.OpenConnectionAsync(ct).ConfigureAwait(false);
         long depth, handedOff, dead;
         double oldest;
         await using (var cmd = Cmd("""
@@ -1939,8 +1902,7 @@ public sealed class PostgresInboxStore : IInboxStore, IDisposable
 
     public async Task<InboxPage> ListAsync(string scope, string? status, string? cursor, int limit, CancellationToken ct = default)
     {
-        await using var conn = _db.CreateConnection();
-        await conn.OpenAsync(ct).ConfigureAwait(false);
+        await using var conn = await _db.OpenConnectionAsync(ct).ConfigureAwait(false);
         await using var cmd = Cmd("""
             SELECT entry_json::text FROM autoorg_inbox_entries
             WHERE scope=@s AND (@st IS NULL OR status=@st) AND (@c IS NULL OR envelope_id COLLATE "C" > @c COLLATE "C")
@@ -2016,8 +1978,7 @@ public sealed class PostgresInboxStore : IInboxStore, IDisposable
 
     public async Task AppendOutputAsync(string scope, InboxOutput output, CancellationToken ct = default)
     {
-        await using var conn = _db.CreateConnection();
-        await conn.OpenAsync(ct).ConfigureAwait(false);
+        await using var conn = await _db.OpenConnectionAsync(ct).ConfigureAwait(false);
         await using var cmd = Cmd("""
             INSERT INTO autoorg_inbox_outputs (scope, envelope_id, correlation_id, output_json, emitted_at, root_envelope_id)
             VALUES (@s, @e, @c, @j::jsonb, @t, @root) ON CONFLICT (scope, envelope_id) DO NOTHING
@@ -2028,8 +1989,7 @@ public sealed class PostgresInboxStore : IInboxStore, IDisposable
 
     public async Task<IReadOnlyList<InboxOutput>> ListOutputsAsync(string scope, string correlationId, DateTimeOffset since, CancellationToken ct = default)
     {
-        await using var conn = _db.CreateConnection();
-        await conn.OpenAsync(ct).ConfigureAwait(false);
+        await using var conn = await _db.OpenConnectionAsync(ct).ConfigureAwait(false);
         await using var cmd = Cmd("""
             SELECT output_json::text FROM autoorg_inbox_outputs
             WHERE scope=@s AND correlation_id=@c AND emitted_at >= @since ORDER BY emitted_at, envelope_id COLLATE "C"
@@ -2063,8 +2023,7 @@ public sealed class PostgresInboxStore : IInboxStore, IDisposable
 
     public async Task<int> PurgeExpiredAsync(TimeSpan outputRetention, int max, CancellationToken ct = default)
     {
-        await using var conn = _db.CreateConnection();
-        await conn.OpenAsync(ct).ConfigureAwait(false);
+        await using var conn = await _db.OpenConnectionAsync(ct).ConfigureAwait(false);
         int removed;
         await using (var entries = Cmd("""
             DELETE FROM autoorg_inbox_entries e WHERE (e.scope, e.envelope_id) IN (
@@ -2101,8 +2060,7 @@ public sealed class PostgresInboxStore : IInboxStore, IDisposable
 
     public async Task<byte[]> GetScopeSecretAsync(string scope, CancellationToken ct = default)
     {
-        await using var conn = _db.CreateConnection();
-        await conn.OpenAsync(ct).ConfigureAwait(false);
+        await using var conn = await _db.OpenConnectionAsync(ct).ConfigureAwait(false);
         await using (var ins = Cmd("INSERT INTO autoorg_inbox_scopes (scope, secret) VALUES (@s, @k) ON CONFLICT (scope) DO NOTHING",
             conn, null, ("s", scope), ("k", RandomNumberGenerator.GetBytes(32))))
             await ins.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
@@ -2138,8 +2096,7 @@ public sealed class PostgresInboxStore : IInboxStore, IDisposable
             {
                 try
                 {
-                    await using var conn = _db.CreateConnection();
-                    await conn.OpenAsync(listenToken).ConfigureAwait(false);
+                    await using var conn = await _db.OpenConnectionAsync(listenToken).ConfigureAwait(false);
                     conn.Notification += (_, e) => FanOut(e.Payload);
                     await using (var listen = new NpgsqlCommand($"LISTEN {NotifyChannel}", conn))
                         await listen.ExecuteNonQueryAsync(listenToken).ConfigureAwait(false);

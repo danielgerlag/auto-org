@@ -146,8 +146,10 @@ app.MapPost("/internal/deliver", async (HttpContext ctx) =>
     var payload = ConvertPayload(obj["payload"]?.AsObject());
 
     currentIngressPod.Value = ingress;
-    await engine.SubmitExternalAsync(corrId, sender, target, msgType, payload, envId, ctx.RequestAborted,
-        receiverCommitOnly: obj["receiverCommitOnly"]?.GetValue<bool>() ?? false);
+    var receiverCommitOnly = obj["receiverCommitOnly"]?.GetValue<bool>() ?? false;
+    await engine.SubmitExternalAsync(corrId, sender, target, msgType, payload, envId,
+        receiverCommitOnly ? app.Lifetime.ApplicationStopping : ctx.RequestAborted,
+        receiverCommitOnly: receiverCommitOnly);
 
     ctx.Response.Headers["X-AutoOrg-Executed-Pod"] = podIp;
     return Results.Json(new { ok = true, executedPod = podIp, executedPodName = podName });

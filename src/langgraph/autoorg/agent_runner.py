@@ -1095,13 +1095,26 @@ class LangGraphAgentRunner:
             return res_st, elapsed
 
         if thread_key is not None:
+            from autoorg_core.telemetry import delivery_metrics
             lk_key = f"{agent_name}::{thread_key}"
             tlk = self._thread_lock(lk_key)
-            with tlk:
-                if ingress_thread_waiter is not None:
-                    ingress_thread_waiter.release()
-                with self._threads.acquire_distributed_lock(agent_name, thread_key):
-                    final_st, ms = _invoke_and_persist()
+            org_name = str(self._ir.get("name") or "")
+            wait_t0 = time.monotonic()
+            delivery_metrics().add_waiters(1, org_name, "agent")
+            wait_recorded = False
+            try:
+                with tlk:
+                    if ingress_thread_waiter is not None:
+                        ingress_thread_waiter.release()
+                    with self._threads.acquire_distributed_lock(agent_name, thread_key):
+                        delivery_metrics().record_receiver_wait(time.monotonic() - wait_t0, org_name, "agent")
+                        delivery_metrics().add_waiters(-1, org_name, "agent")
+                        wait_recorded = True
+                        final_st, ms = _invoke_and_persist()
+            finally:
+                if not wait_recorded:
+                    delivery_metrics().record_receiver_wait(time.monotonic() - wait_t0, org_name, "agent")
+                    delivery_metrics().add_waiters(-1, org_name, "agent")
         else:
             final_st, ms = _invoke_and_persist()
 

@@ -15,6 +15,7 @@ Both `OrgFabricEngine` (`.NET`, via built-in `System.Diagnostics.ActivitySource(
 
 | Span | Key attributes |
 | :--- | :--- |
+| `org.delivery` | `org.name`, `org.correlation_id`, `org.envelope_id`, `org.sender`, `org.target`, `org.target.kind`, `org.msg_type`, `org.cascade.depth` |
 | `org.turn` | `org.name`, `org.law_sha256`, `org.actor`, `org.key`, `org.correlation_id`, `org.envelope_id`, `org.msg_type`, `org.sender`, `org.outcome` |
 | `org.judge` | `org.name`, `org.correlation_id`, `org.actor`, `org.judge`, `org.latency_ms`, `org.summary` |
 | `org.agent` | `org.name`, `org.law_sha256`, `org.correlation_id`, `org.agent`, `org.model`, `org.provider`, `org.msg_type` |
@@ -51,6 +52,38 @@ With the durable inbox on (the default; `[ingress] inbox`), the same meter also 
 Inbox spans: `org.ingress.admit` (`org.lane`, `org.ingress.decision` = `admitted|duplicate|conflict|throttled`, `org.ingress.depth`; its `traceparent` is stored in the entry) and `org.ingress.dispatch` (`org.ingress.attempt`, `org.ingress.queue_ms`, `org.outcome`, `org.ingress.executed_pod`; parented to the admit span for synchronous requests and linked to it for asynchronous ones). Flight events: `INGRESS_QUEUED`, `INGRESS_DEDUP`, `INGRESS_REJECTED`, `INGRESS_HANDOFF`, `INGRESS_RETRY`, `INGRESS_FAILED`, `INGRESS_DEAD`, `INGRESS_LEASE_LOST`, `INGRESS_CASCADE_DEFERRED`. Suggested alerts: `oldest_age_seconds` well above the p99 handoff latency, any `dead_lettered`, and the `rejected{reason=lane_full}` rate. Readiness should never depend on depth; shed with `429` instead.
 
 See `docs/server.md` ("Ingress admission control") for the limits behind these metrics.
+
+### Internal delivery metrics
+
+Both runtimes also publish internal delivery, outbox, and cluster-forwarding metrics on the same `AutoOrg.Runtime` meter (via `OrgTelemetry.Meter` in .NET and optional `autoorg_core.telemetry.delivery_metrics()` in Python):
+
+| Instrument | Type | Tags | Meaning |
+| :--- | :--- | :--- | :--- |
+| `aorg.delivery.receiver_wait` | histogram (s) | `org.name`, `target.kind` (`actor` \| `agent`) | Time a hop waits for the receiver's actor lock or `thread_by` thread lock |
+| `aorg.delivery.lease_hold` | histogram (s) | `org.name` | Duration an outbox batch delivery lease is held |
+| `aorg.delivery.effect_latency` | histogram (s) | `org.name`, `effect.kind` | Execution duration of each outbox effect (`irreversible_tool`, `emit_message`, `request_approval`, etc.) |
+| `aorg.outbox.pending` | observable gauge | `org.name` | Pending outbox batches awaiting delivery (cheap count query, not the reaper's JSON scan) |
+| `aorg.outbox.oldest_pending_age_seconds` | observable gauge (s) | `org.name` | Age of the oldest pending outbox batch |
+| `aorg.outbox.recovered` | counter | `org.name`, `reason` (`reaper` \| `startup` \| `lease_lost`) | Outbox batches recovered or lost to lease takeover |
+| `aorg.delivery.waiters` | up-down counter | `org.name`, `target.kind` (`actor` \| `agent`) | Current actor/thread lock waiters per pod |
+| `aorg.agent.reruns` | counter | `org.name`, `org.agent` | Agent runs whose inbound `envelope_id` was already executed on this pod (bounded per-pod LRU) |
+| `aorg.cluster.forward_latency` | histogram (s) | `outcome` (`ok` \| `timeout` \| `error`) | Rendezvous `/internal/deliver` forward HTTP attempt latency |
+| `aorg.cluster.forward_timeouts` | counter | | Rendezvous forward HTTP attempts that timed out |
+| `aorg.cascade.depth` | histogram | `org.name` | Maximum hop depth reached by a delivery cascade |
+| `aorg.db.pool_wait` | histogram (s) | | Time spent acquiring a PostgreSQL connection from the pool |
+| `aorg.orleans.flush_failures` | counter | `org.name`, `org.actor`, `effect.kind` | Orleans grain outbox flush failures |
+
+Each hop is wrapped in an `org.delivery` span. When a cascade's hop depth exceeds the bundle's verified `MaxMailboxes` bound, the runtime records a `CASCADE_BOUND_EXCEEDED` flight event.
+
+`/healthz` includes a `delivery` block summarizing pod-local delivery pressure and outbox backlog:
+
+```json
+"delivery": {
+  "pendingBatches": 0,
+  "oldestPendingAgeSec": 0,
+  "waiters": 0
+}
+```
 
 ---
 

@@ -115,7 +115,7 @@ class PostgresActorStateStore(ActorStateStore):
 
     def load_stale_pending_outboxes(self, min_age_seconds: float = 3.0) -> list[PersistedActorEntry]:
         entries: list[PersistedActorEntry] = []
-        with self._psycopg.connect(self._conn_str, autocommit=True) as conn:
+        with self._open_conn(autocommit=True) as conn:
             rows = conn.execute(
                 """
                 SELECT jsonb_set(payload_json, '{pending_batches}',
@@ -134,6 +134,29 @@ class PostgresActorStateStore(ActorStateStore):
         for (raw,) in rows:
             entries.append(_deserialize_entry(json.loads(raw)))
         return entries
+
+    def _open_conn(self, autocommit: bool = False) -> Any:
+        from ..telemetry import delivery_metrics
+        t0 = time.monotonic()
+        try:
+            return self._psycopg.connect(self._conn_str, autocommit=autocommit)
+        finally:
+            delivery_metrics().record_db_pool_wait(time.monotonic() - t0)
+
+    def get_pending_outbox_stats(self) -> tuple[int, float]:
+        with self._open_conn(autocommit=True) as conn:
+            row = conn.execute(
+                """
+                SELECT COUNT(*)::bigint,
+                       COALESCE(EXTRACT(EPOCH FROM (NOW() - MIN((b->>'created_at_utc')::timestamptz))), 0)::double precision
+                FROM autoorg_actors,
+                     LATERAL jsonb_array_elements(payload_json->'pending_batches') AS b
+                WHERE jsonb_array_length(payload_json->'pending_batches') > 0
+                """
+            ).fetchone()
+        if not row:
+            return (0, 0.0)
+        return (int(row[0] or 0), max(0.0, float(row[1] or 0.0)))
 
     def commit(self, actor_name: str, key: str, state: ActorInstanceState, batch: dict[str, Any] | None) -> None:
         payload = serialize_actor_entry(PersistedActorEntry(actor_name, key, state, [batch] if batch else []))

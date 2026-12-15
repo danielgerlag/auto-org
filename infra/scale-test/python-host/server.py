@@ -144,7 +144,10 @@ class Handler(BaseHTTPRequestHandler):
         for k, v in (extra_headers or {}).items():
             self.send_header(k, v)
         self.end_headers()
-        self.wfile.write(raw)
+        try:
+            self.wfile.write(raw)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
 
     def _read_json(self) -> dict[str, Any]:
         n = int(self.headers.get("Content-Length", "0"))
@@ -156,7 +159,8 @@ class Handler(BaseHTTPRequestHandler):
             admission = engine.ingress_admission
             self._send_json(200, {"ok": True, "runtime": "python", "podIp": POD_IP, "podName": POD_NAME,
                                   "ingress": {"inflight": admission.inflight, "maxInflight": admission.max_inflight,
-                                              "maxWaitersPerKey": admission.max_waiters_per_key}})
+                                              "maxWaitersPerKey": admission.max_waiters_per_key},
+                                  "delivery": engine.delivery_health()})
             return
         if path == "/ring":
             peers = [p.peer_id for p in router.get_live_peers(force_refresh=True)]
@@ -233,6 +237,7 @@ def _outbox_reaper_loop() -> None:
         time.sleep(2.0)
         try:
             _ingress_local.pod = POD_IP
+            engine.refresh_outbox_stats()
             engine.recover_stale_distributed_outboxes(min_age_seconds=3.0)
         except Exception:
             _logger.exception("Pending outbox recovery failed")

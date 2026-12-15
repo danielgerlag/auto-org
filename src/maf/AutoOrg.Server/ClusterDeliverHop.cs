@@ -37,9 +37,12 @@ internal static class ClusterDeliverHop
         }
         if (receiverCommitOnly && !forwardedIngressRoot)
         {
-            // Return at the owner's commit and deliver its batch right away instead of leaving it to the reaper.
-            var handoff = await engine.SubmitExternalWithHandoffAsync(env, ctx.RequestAborted).ConfigureAwait(false);
-            ctx.Response.Headers["X-AutoOrg-Outcome"] = handoff.Outcome;
+            // Run on the application-stopping token rather than RequestAborted: if the forwarder times out and retries,
+            // letting the owner finish and commit avoids re-running pre-commit work (judges, tools, externs), and the
+            // retry dedups via ProcessedEnvelopeIds.
+            var handoff = await engine.SubmitExternalWithHandoffAsync(env, stopping).ConfigureAwait(false);
+            if (!ctx.RequestAborted.IsCancellationRequested && !ctx.Response.HasStarted)
+                ctx.Response.Headers["X-AutoOrg-Outcome"] = handoff.Outcome;
             // A forwarded inbox root is completed here, once its cascade really drained (the shared store's
             // handed-off sweep covers a crash). A duplicate's cascade belongs to the delivery that committed it.
             var completeInboxEntry = inboxRoot && inbox is not null && handoff.Outcome != InboxOutcome.DuplicateIgnored;
@@ -62,7 +65,8 @@ internal static class ClusterDeliverHop
                 });
             return;
         }
-        await engine.SubmitExternalAsync(env.CorrelationId, env.Sender, env.Target, env.MsgType, payload, env.EnvelopeId, ctx.RequestAborted,
+        await engine.SubmitExternalAsync(env.CorrelationId, env.Sender, env.Target, env.MsgType, payload, env.EnvelopeId,
+            receiverCommitOnly ? stopping : ctx.RequestAborted,
             receiverCommitOnly: receiverCommitOnly, ingressRoot: forwardedIngressRoot).ConfigureAwait(false);
     }
 }

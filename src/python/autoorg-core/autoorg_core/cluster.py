@@ -20,6 +20,7 @@ from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 from .ingress_admission import KEY_SATURATED, MAX_RETRY_AFTER_SEC, MIN_RETRY_AFTER_SEC, IngressBackpressureError
+from .telemetry import delivery_metrics
 
 
 @dataclass(frozen=True)
@@ -166,19 +167,28 @@ class OrgClusterRouter:
                 headers=headers,
                 method="POST",
             )
+            t0 = time.monotonic()
             try:
                 with urlopen(req, timeout=self._forward_timeout) as resp:
+                    delivery_metrics().record_forward_latency(time.monotonic() - t0, "ok")
                     exec_pod = resp.headers.get("X-AutoOrg-Executed-Pod") or owner.peer_id
                     if on_outcome is not None:
                         on_outcome(resp.headers.get("X-AutoOrg-Outcome"))
                     return (True, exec_pod)
             except HTTPError as exc:
+                delivery_metrics().record_forward_latency(time.monotonic() - t0, "error")
                 if exc.code == 429:
                     raise _backpressure_from(exc, owner) from exc
                 if 400 <= exc.code < 500:
                     raise RuntimeError(f"Peer '{owner.peer_id}' rejected envelope ({exc.code}): {exc.read().decode('utf-8', 'replace')}") from exc
                 last_err = exc
             except (URLError, OSError, TimeoutError) as exc:
+                is_timeout = isinstance(exc, (TimeoutError, socket.timeout)) or (
+                    isinstance(exc, URLError) and isinstance(exc.reason, (TimeoutError, socket.timeout))
+                )
+                delivery_metrics().record_forward_latency(time.monotonic() - t0, "timeout" if is_timeout else "error")
+                if is_timeout:
+                    delivery_metrics().add_forward_timeout()
                 last_err = exc
             time.sleep(0.15 * (attempt + 1))
 

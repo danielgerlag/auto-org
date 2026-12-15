@@ -347,6 +347,7 @@ public static class ApplianceHostBuilder
                     {
                         await Task.Delay(TimeSpan.FromSeconds(2), app.Lifetime.ApplicationStopping).ConfigureAwait(false);
                         currentIngressPod.Value = options.PodIp;
+                        await engine.RefreshOutboxStatsAsync(app.Lifetime.ApplicationStopping).ConfigureAwait(false);
                         await engine.RecoverStaleDistributedOutboxesAsync(TimeSpan.FromSeconds(3), app.Lifetime.ApplicationStopping).ConfigureAwait(false);
                     }
                     catch (OperationCanceledException) { break; }
@@ -463,7 +464,8 @@ public static class ApplianceHostBuilder
             lawSha256 = engine.ActiveBundle.LawSha256,
             podIp = options.PodIp,
             podName = options.PodName,
-            ingress = ServerJsonHelpers.IngressHealth(engine.IngressAdmission, inbox)
+            ingress = ServerJsonHelpers.IngressHealth(engine.IngressAdmission, inbox),
+            delivery = ServerJsonHelpers.DeliveryHealth(engine)
         }));
 
         app.MapGet("/ring", async (HttpContext ctx, CancellationToken reqCt) =>
@@ -1065,7 +1067,8 @@ public static class ApplianceHostBuilder
             lawSha256 = bundle.LawSha256,
             podIp = options.PodIp,
             podName = options.PodName,
-            ingress = ServerJsonHelpers.IngressHealth(engine.IngressAdmission, inbox)
+            ingress = ServerJsonHelpers.IngressHealth(engine.IngressAdmission, inbox),
+            delivery = ServerJsonHelpers.DeliveryHealth(engine)
         }));
 
         app.MapGet("/ring", async (HttpContext ctx, IGrainFactory grains) =>
@@ -1554,6 +1557,17 @@ internal static class ServerJsonHelpers
         maxWaitersPerKey = admission.MaxWaitersPerKey,
         inbox = InboxHttp.Health(inbox)
     };
+
+    public static object DeliveryHealth(OrgFabricEngine engine)
+    {
+        var stats = engine.CachedOutboxStats;
+        return new
+        {
+            pendingBatches = stats.PendingBatches,
+            oldestPendingAgeSec = Math.Round(stats.OldestPendingAgeSeconds, 3),
+            waiters = engine.DeliveryWaiters
+        };
+    }
 
     /// <summary>`429` + `Retry-After` for a request shed by `[ingress]` admission control.</summary>
     public static IResult Backpressure(HttpContext ctx, IngressBackpressureException ex, string? correlationId, string? orgId = null)
