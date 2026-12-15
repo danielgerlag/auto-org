@@ -467,6 +467,7 @@ class LangGraphAgentRunner:
         payload: dict[str, Any],
         inbound_envelope_id: str | None = None,
         ingress_thread_waiter: Any = None,
+        on_waiter_delta: Callable[[int, str], None] | None = None,
     ) -> tuple[list[dict[str, Any]], bool]:
         """`inbound_envelope_id` makes emitted envelope ids deterministic, so a redelivered inbound
         message re-emits the same ids and receivers dedup them across restarts and replicas."""
@@ -1131,13 +1132,35 @@ class LangGraphAgentRunner:
             return res_st, elapsed
 
         if thread_key is not None:
+            from autoorg_core.telemetry import delivery_metrics
             lk_key = f"{agent_name}::{thread_key}"
             tlk = self._thread_lock(lk_key)
-            with tlk:
-                if ingress_thread_waiter is not None:
-                    ingress_thread_waiter.release()
-                with self._threads.acquire_distributed_lock(agent_name, thread_key):
-                    final_st, ms = _invoke_and_persist()
+            org_name = str(self._ir.get("name") or "")
+            wait_t0 = time.monotonic()
+            if on_waiter_delta is not None:
+                on_waiter_delta(1, "agent")
+            else:
+                delivery_metrics().add_waiters(1, org_name, "agent")
+            wait_recorded = False
+            try:
+                with tlk:
+                    if ingress_thread_waiter is not None:
+                        ingress_thread_waiter.release()
+                    with self._threads.acquire_distributed_lock(agent_name, thread_key):
+                        delivery_metrics().record_receiver_wait(time.monotonic() - wait_t0, org_name, "agent")
+                        if on_waiter_delta is not None:
+                            on_waiter_delta(-1, "agent")
+                        else:
+                            delivery_metrics().add_waiters(-1, org_name, "agent")
+                        wait_recorded = True
+                        final_st, ms = _invoke_and_persist()
+            finally:
+                if not wait_recorded:
+                    delivery_metrics().record_receiver_wait(time.monotonic() - wait_t0, org_name, "agent")
+                    if on_waiter_delta is not None:
+                        on_waiter_delta(-1, "agent")
+                    else:
+                        delivery_metrics().add_waiters(-1, org_name, "agent")
         elif inbound_envelope_id is not None:
             proc_ns = f"__agent_processed__:{agent_name}"
             tlk = self._thread_lock(f"{proc_ns}::{inbound_envelope_id}")

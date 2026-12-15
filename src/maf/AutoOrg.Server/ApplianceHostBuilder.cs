@@ -341,23 +341,23 @@ public static class ApplianceHostBuilder
         }
 
         // The reaper finishes batches whose deliverer crashed; the inbox relies on it after every handoff.
-        if (engine.ActorStore.IsDistributed || rendezvousEnabled || inbox is not null)
+        bool recoverOutboxes = engine.ActorStore.IsDistributed || rendezvousEnabled || inbox is not null;
+        _ = Task.Run(async () =>
         {
-            _ = Task.Run(async () =>
+            while (!app.Lifetime.ApplicationStopping.IsCancellationRequested)
             {
-                while (!app.Lifetime.ApplicationStopping.IsCancellationRequested)
+                try
                 {
-                    try
-                    {
-                        await Task.Delay(TimeSpan.FromSeconds(2), app.Lifetime.ApplicationStopping).ConfigureAwait(false);
-                        currentIngressPod.Value = options.PodIp;
+                    await Task.Delay(TimeSpan.FromSeconds(2), app.Lifetime.ApplicationStopping).ConfigureAwait(false);
+                    currentIngressPod.Value = options.PodIp;
+                    await engine.RefreshOutboxStatsAsync(app.Lifetime.ApplicationStopping).ConfigureAwait(false);
+                    if (recoverOutboxes)
                         await engine.RecoverStaleDistributedOutboxesAsync(TimeSpan.FromSeconds(3), app.Lifetime.ApplicationStopping).ConfigureAwait(false);
-                    }
-                    catch (OperationCanceledException) { break; }
-                    catch { /* retry next tick */ }
                 }
-            });
-        }
+                catch (OperationCanceledException) { break; }
+                catch { /* retry next tick */ }
+            }
+        });
 
         // Hot-reload watcher for dev `--spec ... --watch`
         var latestRawSource = rawSource;
@@ -467,7 +467,8 @@ public static class ApplianceHostBuilder
             lawSha256 = engine.ActiveBundle.LawSha256,
             podIp = options.PodIp,
             podName = options.PodName,
-            ingress = ServerJsonHelpers.IngressHealth(engine.IngressAdmission, inbox)
+            ingress = ServerJsonHelpers.IngressHealth(engine.IngressAdmission, inbox),
+            delivery = ServerJsonHelpers.DeliveryHealth(engine)
         }));
 
         app.MapGet("/ring", async (HttpContext ctx, CancellationToken reqCt) =>
@@ -1072,7 +1073,9 @@ public static class ApplianceHostBuilder
             lawSha256 = bundle.LawSha256,
             podIp = options.PodIp,
             podName = options.PodName,
-            ingress = ServerJsonHelpers.IngressHealth(engine.IngressAdmission, inbox)
+            ingress = ServerJsonHelpers.IngressHealth(engine.IngressAdmission, inbox),
+            // Orleans actor outboxes live inside per-grain storage rather than the facade engine's ActorStore.
+            delivery = new { pendingBatches = (long?)null, oldestPendingAgeSec = (double?)null, waiters = engine.DeliveryWaiters }
         }));
 
         app.MapGet("/ring", async (HttpContext ctx, IGrainFactory grains) =>
@@ -1564,6 +1567,17 @@ internal static class ServerJsonHelpers
         maxWaitersPerKey = admission.MaxWaitersPerKey,
         inbox = InboxHttp.Health(inbox)
     };
+
+    public static object DeliveryHealth(OrgFabricEngine engine)
+    {
+        var stats = engine.CachedOutboxStats;
+        return new
+        {
+            pendingBatches = stats.PendingBatches,
+            oldestPendingAgeSec = Math.Round(stats.OldestPendingAgeSeconds, 3),
+            waiters = engine.DeliveryWaiters
+        };
+    }
 
     /// <summary>`429` + `Retry-After` for a request shed by `[ingress]` admission control.</summary>
     public static IResult Backpressure(HttpContext ctx, IngressBackpressureException ex, string? correlationId, string? orgId = null)

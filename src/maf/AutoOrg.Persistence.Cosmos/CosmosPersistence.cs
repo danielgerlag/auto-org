@@ -383,6 +383,27 @@ public sealed class CosmosActorStateStore : IActorStateStore
 
     public Task ReleaseBatchClaimAsync(string actorName, string key, string batchId, string owner, CancellationToken ct = default)
         => _leases.ReleaseAsync(actorName, key, batchId, owner, ct);
+
+    public async Task<OutboxBacklogStats> GetPendingOutboxStatsAsync(string? actorPrefix = null, CancellationToken ct = default)
+    {
+        long count = 0;
+        DateTimeOffset? oldest = null;
+        var q = actorPrefix is null
+            ? new QueryDefinition("SELECT c.payloadJson FROM c WHERE IS_DEFINED(c.payloadJson)")
+            : new QueryDefinition("SELECT c.payloadJson FROM c WHERE IS_DEFINED(c.payloadJson) AND STARTSWITH(c.pk, @pfx)")
+                .WithParameter("@pfx", actorPrefix);
+        using var iter = _container.GetItemQueryIterator<ActorDoc>(q);
+        while (iter.HasMoreResults)
+        {
+            foreach (var doc in await iter.ReadNextAsync(ct).ConfigureAwait(false))
+            {
+                if (!string.IsNullOrWhiteSpace(doc.payloadJson))
+                    ActorStateCodec.AccumulatePendingBatchStats(doc.payloadJson, actorPrefix, ref count, ref oldest);
+            }
+        }
+        double age = oldest is { } o ? Math.Max(0, (DateTimeOffset.UtcNow - o).TotalSeconds) : 0;
+        return new OutboxBacklogStats(count, age);
+    }
 }
 
 /// <summary>

@@ -10,12 +10,14 @@ as Microsoft Agent Framework (.NET), orchestrating:
 from __future__ import annotations
 
 from contextlib import nullcontext
+from collections import OrderedDict
 from copy import deepcopy
 from dataclasses import dataclass, field
 import json
 import logging
 import os
 from pathlib import Path
+import sys
 import socket
 import threading
 import time
@@ -327,6 +329,16 @@ class AutoOrgLangGraphEngine:
         self.actor_states: dict[str, dict[str, ActorInstanceState]] = {a["name"]: {} for a in self.ir["actors"]}
         self._draining_bundles: dict[str, tuple[dict[str, Any], PythonOrgStepKernel]] = {}
         self._upgrade_lock = threading.RLock()
+        self._delivery_waiters = 0
+        self._delivery_waiters_lock = threading.Lock()
+        self._cached_outbox_stats: tuple[int, float] = (0, 0.0)
+        self._outbox_stats_refreshed_at: float = 0.0
+        self._outbox_stats_lock = threading.Lock()
+        self._agent_envelope_lru: OrderedDict[str, None] = OrderedDict()
+        self._agent_lru_lock = threading.Lock()
+        self._agent_lru_capacity = 4096
+        self._verified_max_mailboxes = self._extract_verified_max_mailboxes(bundle)
+        delivery_metrics().register_outbox_source(self)
         self.cluster_actor_forwarder: Callable[[str, str, dict[str, Any]], bool] | None = None
         self.ingress_admission = IngressAdmissionController.from_bindings(str(self.ir.get("name") or ""), self.bindings)
         self.on_actor_turn_executed: Callable[[str, str, str, str, str], None] | None = None
@@ -546,6 +558,7 @@ class AutoOrgLangGraphEngine:
 
             self.bundle = next_bundle
             self.ir = next_bundle["ir"]
+            self._verified_max_mailboxes = self._extract_verified_max_mailboxes(next_bundle)
             self.tunable_overrides = next_tunables
             self.kernel = PythonOrgStepKernel(next_bundle, next_tunables or None)
             self.budgets.update_rules(
@@ -567,9 +580,101 @@ class AutoOrgLangGraphEngine:
             )
             return affected
 
+    @property
+    def org_name(self) -> str:
+        return str(self.ir.get("name") or "")
+
+    @property
+    def delivery_waiters(self) -> int:
+        with self._delivery_waiters_lock:
+            return self._delivery_waiters
+
+    def _inc_delivery_waiters(self, delta: int, target_kind: str) -> None:
+        with self._delivery_waiters_lock:
+            self._delivery_waiters = max(0, self._delivery_waiters + delta)
+        delivery_metrics().add_waiters(delta, self.org_name, target_kind)
+
+    def _record_agent_envelope_seen(self, agent_name: str, envelope_id: str) -> bool:
+        """Returns True if first time seen on this pod, False if rerun."""
+        if not envelope_id:
+            return True
+        key = f"{agent_name}\0{envelope_id}"
+        with self._agent_lru_lock:
+            if key in self._agent_envelope_lru:
+                self._agent_envelope_lru.move_to_end(key)
+                return False
+            self._agent_envelope_lru[key] = None
+            if len(self._agent_envelope_lru) > self._agent_lru_capacity:
+                self._agent_envelope_lru.popitem(last=False)
+            return True
+
+    def cached_outbox_stats(self) -> tuple[int, float]:
+        if not getattr(self.actor_store, "is_distributed", False):
+            return self.actor_store.get_pending_outbox_stats()
+        now = time.monotonic()
+        if (now - self._outbox_stats_refreshed_at) >= 1.0:
+            with self._outbox_stats_lock:
+                if (time.monotonic() - self._outbox_stats_refreshed_at) >= 1.0:
+                    try:
+                        self._cached_outbox_stats = self.actor_store.get_pending_outbox_stats()
+                    except Exception:
+                        _log.debug("Failed to refresh distributed outbox stats", exc_info=True)
+                    finally:
+                        self._outbox_stats_refreshed_at = time.monotonic()
+        return self._cached_outbox_stats
+
+    def refresh_outbox_stats(self) -> tuple[int, float]:
+        with self._outbox_stats_lock:
+            self._cached_outbox_stats = self.actor_store.get_pending_outbox_stats()
+            self._outbox_stats_refreshed_at = time.monotonic()
+            return self._cached_outbox_stats
+
+    def delivery_health(self) -> dict[str, Any]:
+        pending, oldest = self.cached_outbox_stats()
+        return {
+            "pendingBatches": pending,
+            "oldestPendingAgeSec": round(oldest, 3),
+            "waiters": self.delivery_waiters,
+        }
+
+    @staticmethod
+    def _extract_verified_max_mailboxes(bundle: dict[str, Any]) -> int | None:
+        default_mb = 4
+        min_bound: int | None = None
+        cert = (bundle.get("attestation") or {}).get("certificate") or {}
+        cert_bounds = cert.get("bounds") or []
+        if cert_bounds:
+            for b in cert_bounds:
+                raw = (b.get("bounds") or {}).get("MaxMailboxes")
+                val = default_mb
+                if isinstance(raw, list) and raw:
+                    try:
+                        parsed = int(raw[0])
+                        if parsed > 0:
+                            val = parsed
+                    except (TypeError, ValueError):
+                        pass
+                min_bound = val if min_bound is None else min(min_bound, val)
+            return min_bound
+        verifies = (bundle.get("ir") or {}).get("verifications") or []
+        if verifies:
+            for v in verifies:
+                raw = (v.get("bounds") or {}).get("MaxMailboxes")
+                val = default_mb
+                if isinstance(raw, list) and raw:
+                    try:
+                        parsed = int(raw[0])
+                        if parsed > 0:
+                            val = parsed
+                    except (TypeError, ValueError):
+                        pass
+                min_bound = val if min_bound is None else min(min_bound, val)
+            return min_bound
+        return None
+
     def recover_pending_outboxes(self) -> int:
         """Replay materialized batches at least once, without holding source turn locks."""
-        return self._recover_entries(self.actor_store.load_all())
+        return self._recover_entries(self.actor_store.load_all(), reason="startup")
 
     def _record_batch_failure(
         self, actor_name: str, key: str, batch_id: str, corr_id: str, error: str, permanent: bool = False,
@@ -633,7 +738,7 @@ class AutoOrgLangGraphEngine:
             return changed, True, entry.actor_name, entry.key
         return False, False, None, None
 
-    def _recover_entries(self, entries: list[Any], catch_per_batch: bool = False) -> int:
+    def _recover_entries(self, entries: list[Any], reason: str = "reaper", catch_per_batch: bool = False) -> int:
         recovered = 0
         for entry in entries:
             for batch in entry.pending_batches:
@@ -664,6 +769,7 @@ class AutoOrgLangGraphEngine:
                         })
                     current = self.actor_store.load_one(entry.actor_name, entry.key)
                     if current is not None and not any(b["batch_id"] == batch["batch_id"] for b in current.pending_batches):
+                        delivery_metrics().add_outbox_recovered(self.org_name, reason)
                         recovered += len(batch["effects"]) + len(batch["replay_envelopes"])
                 except Exception as exc:
                     if not getattr(exc, "_aorg_batch_failure_recorded", False):
@@ -700,75 +806,89 @@ class AutoOrgLangGraphEngine:
         batch: dict[str, Any],
         queue: list[dict[str, Any]],
         pending_approvals: list[dict[str, Any]],
+        parent_depth: int = 1,
     ) -> None:
         corr_id = batch["correlation_id"]
         actor = self.kernel.actors[target]
         key_field = actor["keyBy"]["name"] if actor.get("keyBy") else None
         source = None if actor.get("isStateless") else {"actor": target, "key": ekey, "batch_id": batch["batch_id"]}
         first_queued = len(queue)
+        _effect_kind_map = {
+            "invoke_tool": "irreversible_tool",
+            "emit": "emit_message",
+        }
         for ob in batch["effects"]:
-            if ob["kind"] == "invoke_tool":
-                allowed, bsnap = self.budgets.try_authorize_step(corr_id)
-                if not allowed:
-                    self._record_flight(corr_id, f"Budget:{bsnap.breached_budget_name}", "BUDGET_EXCEEDED", bsnap.breach_reason or "budget exceeded")
-                    if bsnap.on_exceeded_action == "escalate" and bsnap.escalate_role:
-                        self.escalations.append(f"{bsnap.escalate_role}:{corr_id}:BudgetExceeded")
-                    continue
-                with self.telemetry.start_span("org.outbox", {
-                    "org.name": self.ir.get("name"),
-                    "org.correlation_id": corr_id,
-                    "org.actor": target,
-                    "org.outbox.kind": "irreversible_tool",
-                    "org.tool": f"{ob['tool_name']}.{ob['op_name']}",
-                    "org.idempotency_key": ob["idempotency_key"],
-                }):
-                    ctx = {"correlation_id": corr_id, "caller_principal": target, "idempotency_key": ob["idempotency_key"]}
-                    res = self.tools[ob["tool_name"]](ob["op_name"], ctx, coerce_tool_args(self.kernel.tools, ob["tool_name"], ob["op_name"], deepcopy(ob["args"])))
-                    self.budgets.record_tool_call(corr_id, ob["tool_name"])
-                    self._record_flight(corr_id, f"Tool:{ob['tool_name']}.{ob['op_name']}", "OUTBOX_IRREVERSIBLE_CALL", f"idem={ob['idempotency_key']} => {res}")
-            elif ob["kind"] == "append_memory":
-                self.memory.append_direct(target, batch["memory_groups"], ob["memory_name"], ob["entry"])
-                self._record_flight(corr_id, f"Memory:{ob['memory_name']}", "MEMORY_APPEND", ob["entry"])
-            elif ob["kind"] == "curate_memory":
-                promoted = self.memory.curate_direct(target, batch["memory_groups"], ob["memory_name"], ob["entry"])
-                self._record_flight(corr_id, f"Memory:{ob['memory_name']}", "MEMORY_CURATED", f"promoted={promoted} entry={ob['entry']}")
-            elif ob["kind"] == "emit":
-                emitted = deepcopy(ob["envelope"])
-                emitted["receiver_commit_only"] = True
-                queue.append(emitted)
-            elif ob["kind"] == "escalate":
-                self.escalations.append(f"{ob['role_name']}:{ekey}:{ob['reason']}")
-                self._record_flight(corr_id, f"Escalate:{ob['role_name']}", "ESCALATED", ob["reason"])
-            elif ob["kind"] == "schedule_timer":
-                self._schedule_timer(target, ekey, key_field, corr_id, ob["timer_name"], ob["after_duration"], ob.get("every_duration"))
-                self._record_flight(corr_id, f"{target}[{ekey}]", "TIMER_SCHEDULED", ob["timer_name"])
-            elif ob["kind"] == "cancel_timer":
-                self._cancel_timer(target, ekey, ob["timer_name"])
-                self._record_flight(corr_id, f"{target}[{ekey}]", "TIMER_CANCELLED", ob["timer_name"])
-            elif ob["kind"] == "schedule_reminder":
-                self._schedule_reminder(target, ekey, key_field, corr_id, ob["reminder_name"], ob["after_duration"], ob.get("every_duration"))
-                self._record_flight(corr_id, f"{target}[{ekey}]", "REMINDER_SCHEDULED", ob["reminder_name"])
-            elif ob["kind"] == "cancel_reminder":
-                self._cancel_reminder(target, ekey, ob["reminder_name"])
-                self._record_flight(corr_id, f"{target}[{ekey}]", "REMINDER_CANCELLED", ob["reminder_name"])
-            elif ob["kind"] == "request_approval":
-                self._record_flight(corr_id, f"HumanGate:{ob['role_name']}", "APPROVAL_REQUESTED", f"actor={target}[{ekey}] hash={ob['bound_hash']}")
-                pending_approvals.append({
-                    "request_id": ob["effect_id"],
-                    "batch_id": batch["batch_id"],
-                    "correlation_id": corr_id,
-                    "actor": target,
-                    "key": ekey,
-                    "role": ob["role_name"],
-                    "bound_hash": ob["bound_hash"],
-                    "approval_fields": deepcopy(batch["approval_fields"]),
-                    "law_sha256": batch["law_sha256"],
-                    "created_at_utc": batch["created_at_utc"],
-                    "approved_envelope": deepcopy(ob["approved_envelope"]),
-                })
-            else:
-                raise ValueError(f"Unknown actor effect {ob['kind']!r}")
-        queue.extend({**deepcopy(envelope), "receiver_commit_only": True, "__stash_replay": True} for envelope in batch["replay_envelopes"])
+            eff_t0 = time.monotonic()
+            eff_kind = _effect_kind_map.get(ob["kind"], ob["kind"])
+            try:
+                if ob["kind"] == "invoke_tool":
+                    allowed, bsnap = self.budgets.try_authorize_step(corr_id)
+                    if not allowed:
+                        self._record_flight(corr_id, f"Budget:{bsnap.breached_budget_name}", "BUDGET_EXCEEDED", bsnap.breach_reason or "budget exceeded")
+                        if bsnap.on_exceeded_action == "escalate" and bsnap.escalate_role:
+                            self.escalations.append(f"{bsnap.escalate_role}:{corr_id}:BudgetExceeded")
+                        continue
+                    with self.telemetry.start_span("org.outbox", {
+                        "org.name": self.ir.get("name"),
+                        "org.correlation_id": corr_id,
+                        "org.actor": target,
+                        "org.outbox.kind": "irreversible_tool",
+                        "org.tool": f"{ob['tool_name']}.{ob['op_name']}",
+                        "org.idempotency_key": ob["idempotency_key"],
+                    }):
+                        ctx = {"correlation_id": corr_id, "caller_principal": target, "idempotency_key": ob["idempotency_key"]}
+                        res = self.tools[ob["tool_name"]](ob["op_name"], ctx, coerce_tool_args(self.kernel.tools, ob["tool_name"], ob["op_name"], deepcopy(ob["args"])))
+                        self.budgets.record_tool_call(corr_id, ob["tool_name"])
+                        self._record_flight(corr_id, f"Tool:{ob['tool_name']}.{ob['op_name']}", "OUTBOX_IRREVERSIBLE_CALL", f"idem={ob['idempotency_key']} => {res}")
+                elif ob["kind"] == "append_memory":
+                    self.memory.append_direct(target, batch["memory_groups"], ob["memory_name"], ob["entry"])
+                    self._record_flight(corr_id, f"Memory:{ob['memory_name']}", "MEMORY_APPEND", ob["entry"])
+                elif ob["kind"] == "curate_memory":
+                    promoted = self.memory.curate_direct(target, batch["memory_groups"], ob["memory_name"], ob["entry"])
+                    self._record_flight(corr_id, f"Memory:{ob['memory_name']}", "MEMORY_CURATED", f"promoted={promoted} entry={ob['entry']}")
+                elif ob["kind"] == "emit":
+                    emitted = deepcopy(ob["envelope"])
+                    emitted["receiver_commit_only"] = True
+                    emitted["__depth"] = parent_depth + 1
+                    emitted["__emit_effect"] = True
+                    queue.append(emitted)
+                elif ob["kind"] == "escalate":
+                    self.escalations.append(f"{ob['role_name']}:{ekey}:{ob['reason']}")
+                    self._record_flight(corr_id, f"Escalate:{ob['role_name']}", "ESCALATED", ob["reason"])
+                elif ob["kind"] == "schedule_timer":
+                    self._schedule_timer(target, ekey, key_field, corr_id, ob["timer_name"], ob["after_duration"], ob.get("every_duration"))
+                    self._record_flight(corr_id, f"{target}[{ekey}]", "TIMER_SCHEDULED", ob["timer_name"])
+                elif ob["kind"] == "cancel_timer":
+                    self._cancel_timer(target, ekey, ob["timer_name"])
+                    self._record_flight(corr_id, f"{target}[{ekey}]", "TIMER_CANCELLED", ob["timer_name"])
+                elif ob["kind"] == "schedule_reminder":
+                    self._schedule_reminder(target, ekey, key_field, corr_id, ob["reminder_name"], ob["after_duration"], ob.get("every_duration"))
+                    self._record_flight(corr_id, f"{target}[{ekey}]", "REMINDER_SCHEDULED", ob["reminder_name"])
+                elif ob["kind"] == "cancel_reminder":
+                    self._cancel_reminder(target, ekey, ob["reminder_name"])
+                    self._record_flight(corr_id, f"{target}[{ekey}]", "REMINDER_CANCELLED", ob["reminder_name"])
+                elif ob["kind"] == "request_approval":
+                    self._record_flight(corr_id, f"HumanGate:{ob['role_name']}", "APPROVAL_REQUESTED", f"actor={target}[{ekey}] hash={ob['bound_hash']}")
+                    pending_approvals.append({
+                        "request_id": ob["effect_id"],
+                        "batch_id": batch["batch_id"],
+                        "correlation_id": corr_id,
+                        "actor": target,
+                        "key": ekey,
+                        "role": ob["role_name"],
+                        "bound_hash": ob["bound_hash"],
+                        "approval_fields": deepcopy(batch["approval_fields"]),
+                        "law_sha256": batch["law_sha256"],
+                        "created_at_utc": batch["created_at_utc"],
+                        "approved_envelope": deepcopy(ob["approved_envelope"]),
+                    })
+                else:
+                    raise ValueError(f"Unknown actor effect {ob['kind']!r}")
+            finally:
+                # `emit` effect latency is measured around the queued receiver hop in `dispatch_node`.
+                if ob["kind"] != "emit":
+                    delivery_metrics().record_effect_latency(time.monotonic() - eff_t0, self.org_name, eff_kind)
+        queue.extend({**deepcopy(envelope), "receiver_commit_only": True, "__depth": parent_depth + 1, "__stash_replay": True} for envelope in batch["replay_envelopes"])
         if source is not None:
             for item in queue[first_queued:]:
                 item["__batch"] = dict(source)
@@ -839,7 +959,8 @@ class AutoOrgLangGraphEngine:
         batch_id = batch["batch_id"]
         local_id = self._batch_local_id(actor_name, key, batch_id)
         lease = {"actor": actor_name, "key": key, "batch_id": batch_id,
-                 "correlation_id": batch["correlation_id"], "thread_id": thread_id}
+                 "correlation_id": batch["correlation_id"], "thread_id": thread_id,
+                 "acquired_at": time.monotonic()}
         with self._held_leases_guard:
             if local_id in self._held_batch_leases:
                 return False
@@ -864,6 +985,8 @@ class AutoOrgLangGraphEngine:
         return False
 
     def _release_lease(self, lease: dict[str, Any]) -> None:
+        if "acquired_at" in lease:
+            delivery_metrics().record_lease_hold(time.monotonic() - lease["acquired_at"], self.org_name)
         try:
             self.actor_store.release_batch_claim(lease["actor"], lease["key"], lease["batch_id"], self.outbox_lease_owner)
         except Exception:
@@ -880,13 +1003,18 @@ class AutoOrgLangGraphEngine:
     def _acknowledge_batch(self, actor_name: str, key: str, batch_id: str) -> None:
         self.actor_store.acknowledge(actor_name, key, batch_id, owner=self.outbox_lease_owner)
         with self._held_leases_guard:
-            self._held_batch_leases.pop(self._batch_local_id(actor_name, key, batch_id), None)
+            lease = self._held_batch_leases.pop(self._batch_local_id(actor_name, key, batch_id), None)
+        if lease is not None and "acquired_at" in lease:
+            delivery_metrics().record_lease_hold(time.monotonic() - lease["acquired_at"], self.org_name)
 
     def _drop_lost_lease(self, lease: dict[str, Any]) -> None:
         with self._held_leases_guard:
             local_id = self._batch_local_id(lease["actor"], lease["key"], lease["batch_id"])
             if self._held_batch_leases.get(local_id) is lease:
                 del self._held_batch_leases[local_id]
+        if "acquired_at" in lease:
+            delivery_metrics().record_lease_hold(time.monotonic() - lease["acquired_at"], self.org_name)
+        delivery_metrics().add_outbox_recovered(self.org_name, "lease_lost")
         self._record_flight(lease["correlation_id"], f"{lease['actor']}[{lease['key']}]", "OUTBOX_LEASE_LOST",
                             f"batch {lease['batch_id']} lease was taken by another deliverer")
 
@@ -1068,358 +1196,420 @@ class AutoOrgLangGraphEngine:
             pending_approvals = list(state.get("pending_approvals") or [])
             with self._handoffs_guard:
                 hctx = self._handoffs.get(thread_id)
+            cascade_max_depth = 0
+            cascade_exceeded = False
+            hop_span_cm: Any = None
+            hop_emit_t0: float | None = None
 
-            while queue:
-                active_batch[0] = None
-                if pending_approvals and queue[0].get("__ack_batch"):
-                    break
-                raw = queue.pop(0)
-                if raw.get("__ack_batch"):
-                    if self._owns_batch_delivery(raw["actor"], raw["key"], raw["batch_id"], corr_id, thread_id, verify=True):
-                        self._acknowledge_batch(raw["actor"], raw["key"], raw["batch_id"])
-                    else:
-                        if hctx is not None:
-                            hctx.skipped = True
-                        self._record_flight(corr_id, f"{raw['actor']}[{raw['key']}]", "OUTBOX_DELIVERY_ABANDONED",
-                                            f"batch {raw['batch_id']} is delivered by another deliverer")
-                    continue
-                source = raw.get("__batch")
-                if source is not None and not self._owns_batch_delivery(
-                        source["actor"], source["key"], source["batch_id"], corr_id, thread_id):
-                    if hctx is not None:
-                        hctx.skipped = True
-                    continue
-                if raw.get("__deliver_batch"):
-                    if not self._try_lease_batch(raw["actor"], raw["key"], raw["batch"], thread_id):
+            def _close_hop(exc_info: tuple[Any, Any, Any] = (None, None, None)) -> None:
+                nonlocal hop_span_cm, hop_emit_t0
+                if hop_emit_t0 is not None:
+                    delivery_metrics().record_effect_latency(time.monotonic() - hop_emit_t0, self.org_name, "emit_message")
+                    hop_emit_t0 = None
+                if hop_span_cm is not None:
+                    hop_span_cm.__exit__(*exc_info)
+                    hop_span_cm = None
+
+            try:
+                while queue:
+                    active_batch[0] = None
+                    _close_hop()
+                    if pending_approvals and queue[0].get("__ack_batch"):
+                        break
+                    raw = queue.pop(0)
+                    if raw.get("__ack_batch"):
+                        if self._owns_batch_delivery(raw["actor"], raw["key"], raw["batch_id"], corr_id, thread_id, verify=True):
+                            self._acknowledge_batch(raw["actor"], raw["key"], raw["batch_id"])
+                        else:
+                            if hctx is not None:
+                                hctx.skipped = True
+                            self._record_flight(corr_id, f"{raw['actor']}[{raw['key']}]", "OUTBOX_DELIVERY_ABANDONED",
+                                                f"batch {raw['batch_id']} is delivered by another deliverer")
+                        continue
+                    source = raw.get("__batch")
+                    if source is not None and not self._owns_batch_delivery(
+                            source["actor"], source["key"], source["batch_id"], corr_id, thread_id):
                         if hctx is not None:
                             hctx.skipped = True
                         continue
-                    active_batch[0] = ({"actor": raw["actor"], "key": raw["key"], "batch_id": raw["batch"]["batch_id"]},
-                                       raw["batch"]["correlation_id"])
-                    self._flush_batch(raw["actor"], raw["key"], raw["batch"], queue, pending_approvals)
-                    active_batch[0] = None
-                    if pending_approvals:
-                        break
-                    continue
-                corr_id = raw.get("correlation_id", state["correlation_id"])
-                target = raw["target"]
-                is_root = hctx is not None and source is None and raw.get("envelope_id") == hctx.root_envelope_id
-                if source is not None:
-                    active_batch[0] = (source, corr_id)
-
-                if target == "External":
-                    coerced_payload = coerce_payload(self.kernel.messages, raw["msg_type"], raw["payload"])
-                    out_ev = {
-                        "correlation_id": corr_id,
-                        "sender": raw["sender"],
-                        "msg_type": raw["msg_type"],
-                        "payload": coerced_payload,
-                        "envelope_id": raw["envelope_id"],
-                        "root_envelope_id": raw.get("root_envelope_id") or (hctx.inbox_root_id if hctx is not None else None),
-                    }
-                    self.external_outputs.append(out_ev)
-                    self._record_flight(corr_id, raw["sender"], "EXTERNAL_OUT", f"{raw['msg_type']}({coerced_payload})")
-                    if self.on_external_output is not None:
-                        self.on_external_output(out_ev)
-                    continue
-
-                if target in self.kernel.agents:
-                    ag = self.kernel.agents[target]
-                    thread_waiter = (self.agent_runner.enter_ingress_thread_wait(self.ingress_admission, ag, raw, corr_id)
-                                     if raw.get("__ingress_root") else None)
-                    try:
-                        allowed, bsnap = self.budgets.try_authorize_step(corr_id)
-                        if not allowed:
-                            self._record_flight(corr_id, f"Budget:{bsnap.breached_budget_name}", "BUDGET_EXCEEDED", bsnap.breach_reason or "budget exceeded")
-                            if bsnap.on_exceeded_action == "escalate" and bsnap.escalate_role:
-                                self.escalations.append(f"{bsnap.escalate_role}:{corr_id}:BudgetExceeded")
-                            if is_root:
-                                hctx.report(InboxOutcome.BUDGET_EXCEEDED)
+                    if raw.get("__deliver_batch"):
+                        if not self._try_lease_batch(raw["actor"], raw["key"], raw["batch"], thread_id):
+                            if hctx is not None:
+                                hctx.skipped = True
                             continue
-                        with self.telemetry.start_span("org.agent", {
-                            "org.name": self.ir.get("name"),
-                            "org.law_sha256": self.bundle.get("lawSha256"),
-                            "org.correlation_id": corr_id,
-                            "org.agent": ag["name"],
-                            "org.msg_type": raw["msg_type"],
-                            "org.budget.usd": bsnap.total_usd,
-                            "org.budget.tokens": bsnap.total_tokens,
-                        }):
-                            emitted, escalated = self.agent_runner.run_agent(
-                                corr_id, raw["sender"], ag, raw["msg_type"], raw["payload"], inbound_envelope_id=raw["envelope_id"],
-                                ingress_thread_waiter=thread_waiter,
-                            )
-                    finally:
-                        if thread_waiter is not None:
-                            thread_waiter.release()
-                    if escalated and not emitted:
-                        self.escalations.append(f"{ag['escalatesToRole']}:{corr_id}:AgentEscalated")
-                    agent_root_id = raw.get("root_envelope_id") or (hctx.inbox_root_id if hctx is not None else None)
-                    if agent_root_id is not None:
-                        emitted = [{**em, "root_envelope_id": em.get("root_envelope_id") or agent_root_id} for em in emitted]
-                    if source is None:
-                        queue.extend(emitted)
-                    else:
-                        # These emits exist only in this in-memory queue, so they go ahead of the source batch's ack.
-                        at = next((i for i, item in enumerate(queue) if item.get("__ack_batch") and all(
-                            item.get(k) == source[k] for k in ("actor", "key", "batch_id"))), len(queue))
-                        queue[at:at] = [{**em, "receiver_commit_only": True, "__batch": dict(source)} for em in emitted]
-                    continue
+                        active_batch[0] = ({"actor": raw["actor"], "key": raw["key"], "batch_id": raw["batch"]["batch_id"]},
+                                           raw["batch"]["correlation_id"])
+                        self._flush_batch(raw["actor"], raw["key"], raw["batch"], queue, pending_approvals,
+                                          parent_depth=int(raw.get("__depth") or 1))
+                        active_batch[0] = None
+                        if pending_approvals:
+                            break
+                        continue
+                    corr_id = raw.get("correlation_id", state["correlation_id"])
+                    target = raw["target"]
+                    is_root = hctx is not None and source is None and raw.get("envelope_id") == hctx.root_envelope_id
+                    if source is not None:
+                        active_batch[0] = (source, corr_id)
+                    hop_depth = int(raw.get("__depth") or 1)
+                    if hop_depth > cascade_max_depth:
+                        cascade_max_depth = hop_depth
+                    active_max_mb = self._verified_max_mailboxes
+                    if target in self.kernel.actors and self._draining_bundles:
+                        with self._upgrade_lock:
+                            actor_def = self.kernel.actors[target]
+                            pinned_entry = self._draining_bundles.get(f"{target}::{actor_instance_key(actor_def, raw['payload'])}")
+                            if pinned_entry is not None:
+                                active_max_mb = self._extract_verified_max_mailboxes(pinned_entry[0])
+                    if (active_max_mb is not None
+                            and hop_depth > active_max_mb
+                            and not cascade_exceeded):
+                        cascade_exceeded = True
+                        self._record_flight(corr_id, target, "CASCADE_BOUND_EXCEEDED",
+                                            f"depth={hop_depth} exceeds verified MaxMailboxes={active_max_mb}")
+                    target_kind = ("actor" if target in self.kernel.actors
+                                   else "agent" if target in self.kernel.agents
+                                   else "external" if target == "External"
+                                   else "unknown")
+                    hop_emit_t0 = time.monotonic() if raw.get("__emit_effect") else None
+                    hop_span_cm = self.telemetry.start_span("org.delivery", {
+                        "org.name": self.org_name,
+                        "org.correlation_id": corr_id,
+                        "org.envelope_id": raw.get("envelope_id"),
+                        "org.sender": raw.get("sender"),
+                        "org.target": target,
+                        "org.target.kind": target_kind,
+                        "org.msg_type": raw.get("msg_type"),
+                        "org.cascade.depth": hop_depth,
+                    })
+                    hop_span_cm.__enter__()
 
-                if target in self.kernel.actors:
-                    with self._upgrade_lock:
-                        actor_default = self.kernel.actors[target]
-                        ekey = actor_instance_key(actor_default, raw["payload"])
-                        snap_key = f"{target}::{ekey}"
-                        pinned = self._draining_bundles.get(snap_key)
-                        active_bundle = pinned[0] if pinned is not None else self.bundle
-                        active_kernel = pinned[1] if pinned is not None else self.kernel
-                        active_actor = active_kernel.actors[target]
-                        key_field = active_actor["keyBy"]["name"] if active_actor.get("keyBy") else None
+                    if target == "External":
+                        coerced_payload = coerce_payload(self.kernel.messages, raw["msg_type"], raw["payload"])
+                        out_ev = {
+                            "correlation_id": corr_id,
+                            "sender": raw["sender"],
+                            "msg_type": raw["msg_type"],
+                            "payload": coerced_payload,
+                            "envelope_id": raw["envelope_id"],
+                            "root_envelope_id": raw.get("root_envelope_id") or (hctx.inbox_root_id if hctx is not None else None),
+                        }
+                        self.external_outputs.append(out_ev)
+                        self._record_flight(corr_id, raw["sender"], "EXTERNAL_OUT", f"{raw['msg_type']}({coerced_payload})")
+                        if self.on_external_output is not None:
+                            self.on_external_output(out_ev)
+                        continue
 
-                    is_stateless = bool(active_actor.get("isStateless"))
-                    # In multi-node cluster mode, forward stateful actor turn to its deterministic owner pod (stateless runs locally!)
-                    if not is_stateless and self.cluster_actor_forwarder is not None:
-                        # An awaited inbox cascade makes every forwarded hop answer only after the owner's whole cascade;
-                        # otherwise an inbox root forwarded at receiver-commit is drained and completed by the owner.
-                        await_cascade = hctx is not None and hctx.await_cascade
-                        fwd_root_id = raw.get("root_envelope_id") or (hctx.inbox_root_id if hctx is not None else None)
-                        forwarded = self.cluster_actor_forwarder(
-                            target,
-                            ekey,
-                            {
-                                "envelope_id": raw["envelope_id"],
-                                "correlation_id": corr_id,
-                                "sender": raw["sender"],
-                                "target": target,
-                                "msg_type": raw["msg_type"],
-                                "payload": raw["payload"],
-                                "root_envelope_id": fwd_root_id,
-                                "receiver_commit_only": False if await_cascade else raw.get("receiver_commit_only", state.get("receiver_commit_only", False)),
-                                "ingress_root": bool(raw.get("__ingress_root")),
-                                "await_cascade": await_cascade,
-                                "inbox_root": is_root and not await_cascade,
-                                "inbox_root_envelope_id": fwd_root_id,
-                                "stash_replay": bool(raw.get("__stash_replay")),
-                            },
-                        )
-                        if forwarded:
-                            if is_root:
-                                hctx.report(InboxOutcome.COMMITTED)
-                                hctx.cascade_on_owner = not await_cascade
-                            continue
-
-                    committed_batch = None
-                    local_lock = None if is_stateless else self._lock_for_actor(target, ekey)
-                    dist_lock_ctx = None
-                    locks_held = False
-
-                    def _acquire_locks() -> None:
-                        nonlocal dist_lock_ctx, locks_held
-                        if is_stateless or locks_held:
-                            return
-                        assert local_lock is not None
-                        local_lock.acquire()
+                    if target in self.kernel.agents:
+                        ag = self.kernel.agents[target]
+                        if not self._record_agent_envelope_seen(ag["name"], str(raw.get("envelope_id") or "")):
+                            delivery_metrics().add_agent_rerun(self.org_name, ag["name"])
+                        thread_waiter = (self.agent_runner.enter_ingress_thread_wait(self.ingress_admission, ag, raw, corr_id)
+                                         if raw.get("__ingress_root") else None)
                         try:
-                            dist_lock_ctx = self.actor_store.acquire_distributed_lock(target, ekey)
-                            dist_lock_ctx.__enter__()
-                            locks_held = True
-                        except BaseException:
-                            local_lock.release()
-                            raise
-
-                    def _release_locks() -> None:
-                        nonlocal dist_lock_ctx, locks_held
-                        if is_stateless or not locks_held:
-                            return
-                        locks_held = False
-                        try:
-                            if dist_lock_ctx is not None:
-                                dist_lock_ctx.__exit__(None, None, None)
-                                dist_lock_ctx = None
+                            allowed, bsnap = self.budgets.try_authorize_step(corr_id)
+                            if not allowed:
+                                self._record_flight(corr_id, f"Budget:{bsnap.breached_budget_name}", "BUDGET_EXCEEDED", bsnap.breach_reason or "budget exceeded")
+                                if bsnap.on_exceeded_action == "escalate" and bsnap.escalate_role:
+                                    self.escalations.append(f"{bsnap.escalate_role}:{corr_id}:BudgetExceeded")
+                                if is_root:
+                                    hctx.report(InboxOutcome.BUDGET_EXCEEDED)
+                                continue
+                            with self.telemetry.start_span("org.agent", {
+                                "org.name": self.ir.get("name"),
+                                "org.law_sha256": self.bundle.get("lawSha256"),
+                                "org.correlation_id": corr_id,
+                                "org.agent": ag["name"],
+                                "org.msg_type": raw["msg_type"],
+                                "org.budget.usd": bsnap.total_usd,
+                                "org.budget.tokens": bsnap.total_tokens,
+                            }):
+                                emitted, escalated = self.agent_runner.run_agent(
+                                    corr_id, raw["sender"], ag, raw["msg_type"], raw["payload"], inbound_envelope_id=raw["envelope_id"],
+                                    ingress_thread_waiter=thread_waiter,
+                                    on_waiter_delta=self._inc_delivery_waiters,
+                                )
                         finally:
-                            assert local_lock is not None
-                            local_lock.release()
-
-                    key_waiter = (self.ingress_admission.enter_key_wait(f"{target}:{ekey}", local_lock.locked())
-                                  if raw.get("__ingress_root") and local_lock is not None else None)
-                    try:
-                        _acquire_locks()
-                    finally:
-                        if key_waiter is not None:
-                            key_waiter.release()
-                    try:
-                        with self.telemetry.start_span("org.turn", {
-                            "org.name": (active_bundle.get("ir") or {}).get("name"),
-                            "org.law_sha256": active_bundle.get("lawSha256"),
-                            "org.actor": target,
-                            "org.key": ekey,
-                            "org.correlation_id": corr_id,
-                            "org.envelope_id": raw["envelope_id"],
-                            "org.msg_type": raw["msg_type"],
-                            "org.sender": raw["sender"],
-                        }) as turn_span:
-                            if is_stateless:
-                                st = active_kernel.create_initial_state(target)
-                            else:
-                                fresh = self.actor_store.load_one(target, ekey)
-                                if fresh is not None:
-                                    coerce_state_fields(active_actor, fresh.state.fields)
-                                st = fresh.state if fresh is not None else active_kernel.create_initial_state(target)
-                            pre_turn_snapshot = st.clone() if self.shadow_runner is not None else None
-
-                            # Payloads arrive from JSON (ingress, persisted batches, checkpoints); restore declared field types.
-                            try:
-                                coerced_payload = coerce_payload(active_kernel.messages, raw["msg_type"], raw["payload"])
-                            except OrgValueTypeError as exc:
-                                if not raw.get("__stash_replay"):
-                                    raise
-                                self._record_flight(
-                                    corr_id, f"{target}[{ekey}]", "LEGACY_UNVERIFIED_REPLAY",
-                                    f"Replaying legacy stashed {raw['msg_type']} ({raw['envelope_id']}) with non-verified payload: {exc}",
-                                )
-                                warnings.warn(
-                                    f"Replaying legacy stashed envelope {raw['envelope_id']} ({raw['msg_type']}) on {target}[{ekey}] as non-verified: {exc}",
-                                    DeprecationWarning,
-                                    stacklevel=2,
-                                )
-                                coerced_payload = coerce_payload_lenient(active_kernel.messages, raw["msg_type"], raw["payload"])
-                            env = OrgEnvelope(
-                                envelope_id=raw["envelope_id"],
-                                correlation_id=corr_id,
-                                sender=raw["sender"],
-                                target=target,
-                                msg_type=raw["msg_type"],
-                                payload=coerced_payload,
-                                root_envelope_id=raw.get("root_envelope_id") or (hctx.inbox_root_id if hctx is not None else None),
-                            )
-                            sess = active_kernel.begin_turn(target, ekey, st, env)
-                            step = sess.advance()
-                            effect_results: list[Any] = []
-                            while step["outcome"] == "need_effect":
-                                eff = step["effect"]
-                                yield_reentrant = sess.is_reentrant and not is_stateless
-                                if yield_reentrant:
-                                    _release_locks()
-                                try:
-                                    if eff["kind"] == "judge":
-                                        jdecl = active_kernel.judges[eff["judgeName"]]
-                                        with self.telemetry.start_span("org.judge", {
-                                            "org.name": (active_bundle.get("ir") or {}).get("name"),
-                                            "org.correlation_id": corr_id,
-                                            "org.actor": target,
-                                            "org.judge": jdecl["name"],
-                                        }) as jspan:
-                                            jval, jsumm, jms = self.judge_driver.evaluate(jdecl, eff["evidence"])
-                                            jspan.set_attribute("org.latency_ms", jms)
-                                            jspan.set_attribute("org.summary", jsumm)
-                                        self.budgets.record_model_usage(corr_id, jdecl["decisionTier"], 128, 32)
-                                        self._record_flight(corr_id, f"Judge:{jdecl['name']}", "JUDGE_EVAL", f"{jsumm} [{jms}ms]")
-                                        val = jval
-                                    elif eff["kind"] == "tool":
-                                        allowed, bsnap = self.budgets.try_authorize_step(corr_id)
-                                        if not allowed:
-                                            self._record_flight(corr_id, f"Budget:{bsnap.breached_budget_name}", "BUDGET_EXCEEDED", bsnap.breach_reason or "budget exceeded")
-                                            if bsnap.on_exceeded_action == "escalate" and bsnap.escalate_role:
-                                                self.escalations.append(f"{bsnap.escalate_role}:{corr_id}:BudgetExceeded")
-                                            raise PermissionError(f"Budget '{bsnap.breached_budget_name}' exceeded before tool '{eff['tool']}.{eff['op']}': {bsnap.breach_reason}")
-                                        ctx = {"correlation_id": corr_id, "caller_principal": target, "idempotency_key": None}
-                                        val = self.tools[eff["tool"]](eff["op"], ctx, eff["args"])
-                                        self.budgets.record_tool_call(corr_id, eff["tool"])
-                                        self._record_flight(corr_id, f"Tool:{eff['tool']}.{eff['op']}", "ACTOR_TOOL_CALL", f"caller={target} => {val}")
-                                    elif eff["kind"] == "extern":
-                                        val = self.externs[eff["externName"]](eff["args"])
-                                        self._record_flight(corr_id, f"Extern:{eff['externName']}", "ACTOR_EXTERN_CALL", f"caller={target} => {val}")
-                                    else:
-                                        raise ValueError(f"Unsupported pre-commit effect {eff}")
-                                finally:
-                                    if yield_reentrant:
-                                        _acquire_locks()
-                                        fresh_after = self.actor_store.load_one(target, ekey)
-                                        if fresh_after is not None:
-                                            coerce_state_fields(active_actor, fresh_after.state.fields)
-                                            sess.rebase_state(fresh_after.state)
-                                effect_results.append(val)
-                                step = sess.resume(step["continuation_id"], val)
-
-                            turn_span.set_attribute("org.outcome", step["outcome"])
-                            if self.replay_recorder is not None:
-                                self.replay_recorder.record_actor_turn(
-                                    raw["envelope_id"], corr_id, raw["sender"], target, raw["msg_type"], raw["payload"], effect_results
-                                )
-                            if self.shadow_runner is not None and pre_turn_snapshot is not None:
-                                srec = self.shadow_runner.evaluate_turn(
-                                    str(active_bundle.get("lawSha256", "")),
-                                    target,
-                                    ekey,
-                                    pre_turn_snapshot,
-                                    env,
-                                    effect_results,
-                                    step,
-                                )
-                                if srec is not None and srec["Diverged"]:
-                                    self._record_flight(corr_id, f"Shadow:{target}[{ekey}]", "SHADOW_DIVERGED", f"primary={srec['PrimaryOutcome']} shadow={srec['ShadowOutcome']}")
-
-                            if step["outcome"] == "committed":
-                                committed_batch = materialize_batch(
-                                    active_bundle["orgName"], target, ekey, env, step["state"],
-                                    list(step["outbox"]), list(step.get("unstashed", [])),
-                                    active_bundle["lawSha256"], list(active_actor["memoryGroups"]), key_field,
-                                )
-                                if not is_stateless:
-                                    self.actor_store.commit(target, ekey, step["state"], committed_batch)
-                                    self.actor_states[target][ekey] = step["state"]
-                                self._record_flight(corr_id, f"{target}[{ekey}]", "ACTOR_TURN", f"on {raw['msg_type']} from {raw['sender']}")
-                            elif step["outcome"] == "stashed":
-                                self.actor_store.save_state(target, ekey, step["state"])
-                                self.actor_states[target][ekey] = step["state"]
-                            elif step["outcome"] == "guard_blocked":
-                                self._record_flight(corr_id, f"{target}[{ekey}]", "ACTOR_GUARD_BLOCK", f"on {raw['msg_type']}")
-                            elif step["outcome"] == "duplicate":
-                                self._record_flight(corr_id, f"{target}[{ekey}]", "DUPLICATE_IGNORED", f"env={raw['envelope_id']}")
-                            elif step["outcome"] == "contract_violation":
-                                detail = f"{step.get('code')}: {step.get('detail') or step.get('invariant') or step.get('extern')}"
-                                self._record_flight(corr_id, f"{target}[{ekey}]", "CONTRACT_VIOLATION", detail)
-                                raise OrgContractViolationError(f"Org contract violation on {target}[{ekey}]: {detail}")
-                    finally:
-                        _release_locks()
-
-                    if is_root:
-                        hctx.report(InboxOutcome.STATELESS_COMPLETED if is_stateless and step["outcome"] == "committed"
-                                    else _TURN_OUTCOMES.get(step["outcome"]))
-
-                    if self.on_actor_turn_executed is not None:
-                        self.on_actor_turn_executed(corr_id, target, ekey, raw["msg_type"], step["outcome"])
-                    if step["outcome"] == "committed":
-                        self._emit_signal("actor_state", corr_id, {
-                            "actorName": target, "key": ekey,
-                            "state": {k: sorted(v) if isinstance(v, set) else deepcopy(v) for k, v in step["state"].fields.items()},
-                        })
-                        self._emit_signal("packet", corr_id, {"from": raw["sender"], "to": target, "label": raw["msg_type"], "category": "message"})
-                    if committed_batch is not None:
-                        if is_stateless:
-                            immediate: list[dict[str, Any]] = []
-                            self._flush_batch(target, ekey, committed_batch, immediate, pending_approvals)
-                            # Stateless hops have no durable batch to hand off before the source acknowledgement.
-                            queue[0:0] = immediate
+                            if thread_waiter is not None:
+                                thread_waiter.release()
+                        if escalated and not emitted:
+                            self.escalations.append(f"{ag['escalatesToRole']}:{corr_id}:AgentEscalated")
+                        agent_root_id = raw.get("root_envelope_id") or (hctx.inbox_root_id if hctx is not None else None)
+                        if agent_root_id is not None:
+                            emitted = [{**em, "root_envelope_id": em.get("root_envelope_id") or agent_root_id} for em in emitted]
+                        emitted_with_depth = [{**em, "__depth": hop_depth + 1} for em in emitted]
+                        if source is None:
+                            queue.extend(emitted_with_depth)
                         else:
-                            queue.append({"__deliver_batch": True, "actor": target, "key": ekey, "batch": committed_batch})
-                    if state.get("receiver_commit_only") and not is_stateless:
-                        if is_root and committed_batch is not None:
-                            # The durable receiver point: the committed batch is handed to the caller instead of the reaper.
-                            hctx.pending.append((target, ekey, committed_batch))
-                        queue.clear()
-                        break
-                    continue
-                self._record_flight(corr_id, raw["sender"], "EMIT_TARGET_REMOVED",
-                                    f"{raw['msg_type']} -> {target} (target not found)")
-                delivery_metrics().dropped_unknown_target({
-                    "org.name": self.ir.get("name", ""),
-                    "org.sender": raw["sender"],
-                    "org.target": target,
-                    "org.msg_type": raw["msg_type"],
-                })
-                raise UnknownEmitTargetError(target, raw["sender"], raw["msg_type"], corr_id)
+                            # These emits exist only in this in-memory queue, so they go ahead of the source batch's ack.
+                            at = next((i for i, item in enumerate(queue) if item.get("__ack_batch") and all(
+                                item.get(k) == source[k] for k in ("actor", "key", "batch_id"))), len(queue))
+                            queue[at:at] = [{**em, "receiver_commit_only": True, "__batch": dict(source)} for em in emitted_with_depth]
+                        continue
+
+                    if target in self.kernel.actors:
+                        with self._upgrade_lock:
+                            actor_default = self.kernel.actors[target]
+                            ekey = actor_instance_key(actor_default, raw["payload"])
+                            snap_key = f"{target}::{ekey}"
+                            pinned = self._draining_bundles.get(snap_key)
+                            active_bundle = pinned[0] if pinned is not None else self.bundle
+                            active_kernel = pinned[1] if pinned is not None else self.kernel
+                            active_actor = active_kernel.actors[target]
+                            key_field = active_actor["keyBy"]["name"] if active_actor.get("keyBy") else None
+
+                        is_stateless = bool(active_actor.get("isStateless"))
+                        # In multi-node cluster mode, forward stateful actor turn to its deterministic owner pod (stateless runs locally!)
+                        if not is_stateless and self.cluster_actor_forwarder is not None:
+                            # An awaited inbox cascade makes every forwarded hop answer only after the owner's whole cascade;
+                            # otherwise an inbox root forwarded at receiver-commit is drained and completed by the owner.
+                            await_cascade = hctx is not None and hctx.await_cascade
+                            fwd_root_id = raw.get("root_envelope_id") or (hctx.inbox_root_id if hctx is not None else None)
+                            forwarded = self.cluster_actor_forwarder(
+                                target,
+                                ekey,
+                                {
+                                    "envelope_id": raw["envelope_id"],
+                                    "correlation_id": corr_id,
+                                    "sender": raw["sender"],
+                                    "target": target,
+                                    "msg_type": raw["msg_type"],
+                                    "payload": raw["payload"],
+                                    "root_envelope_id": fwd_root_id,
+                                    "receiver_commit_only": False if await_cascade else raw.get("receiver_commit_only", state.get("receiver_commit_only", False)),
+                                    "ingress_root": bool(raw.get("__ingress_root")),
+                                    "await_cascade": await_cascade,
+                                    "inbox_root": is_root and not await_cascade,
+                                    "inbox_root_envelope_id": fwd_root_id,
+                                    "stash_replay": bool(raw.get("__stash_replay")),
+                                },
+                            )
+                            if forwarded:
+                                if is_root:
+                                    hctx.report(InboxOutcome.COMMITTED)
+                                    hctx.cascade_on_owner = not await_cascade
+                                continue
+
+                        committed_batch = None
+                        local_lock = None if is_stateless else self._lock_for_actor(target, ekey)
+                        dist_lock_ctx = None
+                        locks_held = False
+
+                        def _acquire_locks() -> None:
+                            nonlocal dist_lock_ctx, locks_held
+                            if is_stateless or locks_held:
+                                return
+                            assert local_lock is not None
+                            wait_t0 = time.monotonic()
+                            self._inc_delivery_waiters(1, "actor")
+                            try:
+                                local_lock.acquire()
+                                try:
+                                    dist_lock_ctx = self.actor_store.acquire_distributed_lock(target, ekey)
+                                    dist_lock_ctx.__enter__()
+                                    locks_held = True
+                                except BaseException:
+                                    local_lock.release()
+                                    raise
+                            finally:
+                                delivery_metrics().record_receiver_wait(time.monotonic() - wait_t0, self.org_name, "actor")
+                                self._inc_delivery_waiters(-1, "actor")
+
+                        def _release_locks() -> None:
+                            nonlocal dist_lock_ctx, locks_held
+                            if is_stateless or not locks_held:
+                                return
+                            locks_held = False
+                            try:
+                                if dist_lock_ctx is not None:
+                                    dist_lock_ctx.__exit__(None, None, None)
+                                    dist_lock_ctx = None
+                            finally:
+                                assert local_lock is not None
+                                local_lock.release()
+
+                        key_waiter = (self.ingress_admission.enter_key_wait(f"{target}:{ekey}", local_lock.locked())
+                                      if raw.get("__ingress_root") and local_lock is not None else None)
+                        try:
+                            _acquire_locks()
+                        finally:
+                            if key_waiter is not None:
+                                key_waiter.release()
+                        try:
+                            with self.telemetry.start_span("org.turn", {
+                                "org.name": (active_bundle.get("ir") or {}).get("name"),
+                                "org.law_sha256": active_bundle.get("lawSha256"),
+                                "org.actor": target,
+                                "org.key": ekey,
+                                "org.correlation_id": corr_id,
+                                "org.envelope_id": raw["envelope_id"],
+                                "org.msg_type": raw["msg_type"],
+                                "org.sender": raw["sender"],
+                            }) as turn_span:
+                                if is_stateless:
+                                    st = active_kernel.create_initial_state(target)
+                                else:
+                                    fresh = self.actor_store.load_one(target, ekey)
+                                    if fresh is not None:
+                                        coerce_state_fields(active_actor, fresh.state.fields)
+                                    st = fresh.state if fresh is not None else active_kernel.create_initial_state(target)
+                                pre_turn_snapshot = st.clone() if self.shadow_runner is not None else None
+
+                                # Payloads arrive from JSON (ingress, persisted batches, checkpoints); restore declared field types.
+                                try:
+                                    coerced_payload = coerce_payload(active_kernel.messages, raw["msg_type"], raw["payload"])
+                                except OrgValueTypeError as exc:
+                                    if not raw.get("__stash_replay"):
+                                        raise
+                                    self._record_flight(
+                                        corr_id, f"{target}[{ekey}]", "LEGACY_UNVERIFIED_REPLAY",
+                                        f"Replaying legacy stashed {raw['msg_type']} ({raw['envelope_id']}) with non-verified payload: {exc}",
+                                    )
+                                    warnings.warn(
+                                        f"Replaying legacy stashed envelope {raw['envelope_id']} ({raw['msg_type']}) on {target}[{ekey}] as non-verified: {exc}",
+                                        DeprecationWarning,
+                                        stacklevel=2,
+                                    )
+                                    coerced_payload = coerce_payload_lenient(active_kernel.messages, raw["msg_type"], raw["payload"])
+                                env = OrgEnvelope(
+                                    envelope_id=raw["envelope_id"],
+                                    correlation_id=corr_id,
+                                    sender=raw["sender"],
+                                    target=target,
+                                    msg_type=raw["msg_type"],
+                                    payload=coerced_payload,
+                                    root_envelope_id=raw.get("root_envelope_id") or (hctx.inbox_root_id if hctx is not None else None),
+                                )
+                                sess = active_kernel.begin_turn(target, ekey, st, env)
+                                step = sess.advance()
+                                effect_results: list[Any] = []
+                                while step["outcome"] == "need_effect":
+                                    eff = step["effect"]
+                                    yield_reentrant = sess.is_reentrant and not is_stateless
+                                    if yield_reentrant:
+                                        _release_locks()
+                                    try:
+                                        if eff["kind"] == "judge":
+                                            jdecl = active_kernel.judges[eff["judgeName"]]
+                                            with self.telemetry.start_span("org.judge", {
+                                                "org.name": (active_bundle.get("ir") or {}).get("name"),
+                                                "org.correlation_id": corr_id,
+                                                "org.actor": target,
+                                                "org.judge": jdecl["name"],
+                                            }) as jspan:
+                                                jval, jsumm, jms = self.judge_driver.evaluate(jdecl, eff["evidence"])
+                                                jspan.set_attribute("org.latency_ms", jms)
+                                                jspan.set_attribute("org.summary", jsumm)
+                                            self.budgets.record_model_usage(corr_id, jdecl["decisionTier"], 128, 32)
+                                            self._record_flight(corr_id, f"Judge:{jdecl['name']}", "JUDGE_EVAL", f"{jsumm} [{jms}ms]")
+                                            val = jval
+                                        elif eff["kind"] == "tool":
+                                            allowed, bsnap = self.budgets.try_authorize_step(corr_id)
+                                            if not allowed:
+                                                self._record_flight(corr_id, f"Budget:{bsnap.breached_budget_name}", "BUDGET_EXCEEDED", bsnap.breach_reason or "budget exceeded")
+                                                if bsnap.on_exceeded_action == "escalate" and bsnap.escalate_role:
+                                                    self.escalations.append(f"{bsnap.escalate_role}:{corr_id}:BudgetExceeded")
+                                                raise PermissionError(f"Budget '{bsnap.breached_budget_name}' exceeded before tool '{eff['tool']}.{eff['op']}': {bsnap.breach_reason}")
+                                            ctx = {"correlation_id": corr_id, "caller_principal": target, "idempotency_key": None}
+                                            val = self.tools[eff["tool"]](eff["op"], ctx, eff["args"])
+                                            self.budgets.record_tool_call(corr_id, eff["tool"])
+                                            self._record_flight(corr_id, f"Tool:{eff['tool']}.{eff['op']}", "ACTOR_TOOL_CALL", f"caller={target} => {val}")
+                                        elif eff["kind"] == "extern":
+                                            val = self.externs[eff["externName"]](eff["args"])
+                                            self._record_flight(corr_id, f"Extern:{eff['externName']}", "ACTOR_EXTERN_CALL", f"caller={target} => {val}")
+                                        else:
+                                            raise ValueError(f"Unsupported pre-commit effect {eff}")
+                                    finally:
+                                        if yield_reentrant:
+                                            _acquire_locks()
+                                            fresh_after = self.actor_store.load_one(target, ekey)
+                                            if fresh_after is not None:
+                                                coerce_state_fields(active_actor, fresh_after.state.fields)
+                                                sess.rebase_state(fresh_after.state)
+                                    effect_results.append(val)
+                                    step = sess.resume(step["continuation_id"], val)
+
+                                turn_span.set_attribute("org.outcome", step["outcome"])
+                                if self.replay_recorder is not None:
+                                    self.replay_recorder.record_actor_turn(
+                                        raw["envelope_id"], corr_id, raw["sender"], target, raw["msg_type"], raw["payload"], effect_results
+                                    )
+                                if self.shadow_runner is not None and pre_turn_snapshot is not None:
+                                    srec = self.shadow_runner.evaluate_turn(
+                                        str(active_bundle.get("lawSha256", "")),
+                                        target,
+                                        ekey,
+                                        pre_turn_snapshot,
+                                        env,
+                                        effect_results,
+                                        step,
+                                    )
+                                    if srec is not None and srec["Diverged"]:
+                                        self._record_flight(corr_id, f"Shadow:{target}[{ekey}]", "SHADOW_DIVERGED", f"primary={srec['PrimaryOutcome']} shadow={srec['ShadowOutcome']}")
+
+                                if step["outcome"] == "committed":
+                                    committed_batch = materialize_batch(
+                                        active_bundle["orgName"], target, ekey, env, step["state"],
+                                        list(step["outbox"]), list(step.get("unstashed", [])),
+                                        active_bundle["lawSha256"], list(active_actor["memoryGroups"]), key_field,
+                                    )
+                                    if not is_stateless:
+                                        self.actor_store.commit(target, ekey, step["state"], committed_batch)
+                                        self.actor_states[target][ekey] = step["state"]
+                                    self._record_flight(corr_id, f"{target}[{ekey}]", "ACTOR_TURN", f"on {raw['msg_type']} from {raw['sender']}")
+                                elif step["outcome"] == "stashed":
+                                    self.actor_store.save_state(target, ekey, step["state"])
+                                    self.actor_states[target][ekey] = step["state"]
+                                elif step["outcome"] == "guard_blocked":
+                                    self._record_flight(corr_id, f"{target}[{ekey}]", "ACTOR_GUARD_BLOCK", f"on {raw['msg_type']}")
+                                elif step["outcome"] == "duplicate":
+                                    self._record_flight(corr_id, f"{target}[{ekey}]", "DUPLICATE_IGNORED", f"env={raw['envelope_id']}")
+                                elif step["outcome"] == "contract_violation":
+                                    detail = f"{step.get('code')}: {step.get('detail') or step.get('invariant') or step.get('extern')}"
+                                    self._record_flight(corr_id, f"{target}[{ekey}]", "CONTRACT_VIOLATION", detail)
+                                    raise OrgContractViolationError(f"Org contract violation on {target}[{ekey}]: {detail}")
+                        finally:
+                            _release_locks()
+
+                        if is_root:
+                            hctx.report(InboxOutcome.STATELESS_COMPLETED if is_stateless and step["outcome"] == "committed"
+                                        else _TURN_OUTCOMES.get(step["outcome"]))
+
+                        if self.on_actor_turn_executed is not None:
+                            self.on_actor_turn_executed(corr_id, target, ekey, raw["msg_type"], step["outcome"])
+                        if step["outcome"] == "committed":
+                            self._emit_signal("actor_state", corr_id, {
+                                "actorName": target, "key": ekey,
+                                "state": {k: sorted(v) if isinstance(v, set) else deepcopy(v) for k, v in step["state"].fields.items()},
+                            })
+                            self._emit_signal("packet", corr_id, {"from": raw["sender"], "to": target, "label": raw["msg_type"], "category": "message"})
+                        if committed_batch is not None:
+                            if is_stateless:
+                                immediate: list[dict[str, Any]] = []
+                                self._flush_batch(target, ekey, committed_batch, immediate, pending_approvals, parent_depth=hop_depth)
+                                # Stateless hops have no durable batch to hand off before the source acknowledgement.
+                                queue[0:0] = immediate
+                            else:
+                                queue.append({"__deliver_batch": True, "actor": target, "key": ekey, "batch": committed_batch, "__depth": hop_depth})
+                        if state.get("receiver_commit_only") and not is_stateless:
+                            if is_root and committed_batch is not None:
+                                # The durable receiver point: the committed batch is handed to the caller instead of the reaper.
+                                hctx.pending.append((target, ekey, committed_batch))
+                            queue.clear()
+                            break
+                        continue
+                    self._record_flight(corr_id, raw["sender"], "EMIT_TARGET_REMOVED",
+                                        f"{raw['msg_type']} -> {target} (target not found)")
+                    delivery_metrics().dropped_unknown_target({
+                        "org.name": self.ir.get("name", ""),
+                        "org.sender": raw["sender"],
+                        "org.target": target,
+                        "org.msg_type": raw["msg_type"],
+                    })
+                    raise UnknownEmitTargetError(target, raw["sender"], raw["msg_type"], corr_id)
+            finally:
+                _close_hop(sys.exc_info())
+                if cascade_max_depth > 0:
+                    delivery_metrics().record_cascade_depth(cascade_max_depth, self.org_name)
 
             return {"queue": queue, "pending_approvals": pending_approvals}
 
@@ -1621,9 +1811,10 @@ class AutoOrgLangGraphEngine:
 
     def deliver_forwarded(self, envelope: dict[str, Any], inbox: Any = None) -> str | None:
         """Owner side of a cluster forward (the .NET `/internal/deliver` contract) for the `route_or_forward` body fields.
-        `await_cascade` answers after this hop's whole cascade; `receiver_commit_only` answers at the commit and delivers
-        the committed batch right away, completing a forwarded `inbox_root` in the shared `inbox` once its cascade
-        drained. Returns the outcome to send as `X-AutoOrg-Outcome` (None for an ordinary delivery)."""
+        `await_cascade` answers after this hop's whole cascade; `receiver_commit_only` runs the owner turn to completion
+        independent of the forwarder's HTTP timeout (so retries dedup via `processed_envelope_ids`), answers at the commit,
+        and delivers the committed batch right away, completing a forwarded `inbox_root` in the shared `inbox` once its
+        cascade drained. Returns the outcome to send as `X-AutoOrg-Outcome` (None for an ordinary delivery)."""
         root_id = envelope.get("root_envelope_id") or envelope.get("inbox_root_envelope_id") or None
         env = OrgEnvelope(envelope["envelope_id"], envelope["correlation_id"], envelope["sender"], envelope["target"],
                           envelope["msg_type"], dict(envelope.get("payload") or {}), root_id)
@@ -1670,4 +1861,4 @@ class AutoOrgLangGraphEngine:
 
     def recover_stale_distributed_outboxes(self, min_age_seconds: float = 3.0) -> int:
         """Recover batches by their original age, including non-actor destinations and approvals."""
-        return self._recover_entries(self.actor_store.load_stale_pending_outboxes(min_age_seconds), catch_per_batch=True)
+        return self._recover_entries(self.actor_store.load_stale_pending_outboxes(min_age_seconds), reason="reaper", catch_per_batch=True)

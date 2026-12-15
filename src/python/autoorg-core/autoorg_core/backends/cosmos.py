@@ -172,6 +172,13 @@ class CosmosActorStateStore(ConditionalBatchClaims, ActorStateStore):
             query="SELECT * FROM c WHERE IS_DEFINED(c.payloadJson)", enable_cross_partition_query=True))
         return [_deserialize_entry(json.loads(i["payloadJson"])) for i in items]
 
+    def get_pending_outbox_stats(self) -> tuple[int, float]:
+        from ..actor_store import _accumulate_pending_batch_stats
+        items = list(self._container.query_items(
+            query="SELECT c.payloadJson FROM c WHERE IS_DEFINED(c.payloadJson)", enable_cross_partition_query=True))
+        rows = [json.loads(i["payloadJson"]) for i in items if i.get("payloadJson")]
+        return _accumulate_pending_batch_stats(rows)
+
     @staticmethod
     def _lock_id(key: str) -> str:
         return "actor-lock~" + encode_azure_key(key)

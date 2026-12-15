@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
 using System.Security.Cryptography;
@@ -166,6 +167,7 @@ public sealed class OrgClusterRouter
             if (isLocal)
                 return (false, _selfPeerId);
 
+            long attemptStart = Stopwatch.GetTimestamp();
             try
             {
                 var body = JsonSerializer.Serialize(new
@@ -195,12 +197,16 @@ public sealed class OrgClusterRouter
                 using var resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
                 if (resp.IsSuccessStatusCode)
                 {
+                    OrgTelemetry.ClusterForwardLatency.Record(Stopwatch.GetElapsedTime(attemptStart).TotalSeconds,
+                        new KeyValuePair<string, object?>("outcome", "ok"));
                     var execPeer = resp.Headers.TryGetValues("X-AutoOrg-Executed-Pod", out var vals)
                         ? vals.FirstOrDefault() ?? owner.PeerId
                         : owner.PeerId;
                     onOutcome?.Invoke(resp.Headers.TryGetValues("X-AutoOrg-Outcome", out var outcomes) ? outcomes.FirstOrDefault() : null);
                     return (true, execPeer);
                 }
+                OrgTelemetry.ClusterForwardLatency.Record(Stopwatch.GetElapsedTime(attemptStart).TotalSeconds,
+                    new KeyValuePair<string, object?>("outcome", "error"));
                 if (resp.StatusCode == HttpStatusCode.TooManyRequests)
                     throw await BackpressureFromAsync(resp, owner, ct).ConfigureAwait(false);
                 if ((int)resp.StatusCode >= 400 && (int)resp.StatusCode < 500)
@@ -212,6 +218,11 @@ public sealed class OrgClusterRouter
             }
             catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException)
             {
+                bool isTimeout = ex is TaskCanceledException && !ct.IsCancellationRequested;
+                OrgTelemetry.ClusterForwardLatency.Record(Stopwatch.GetElapsedTime(attemptStart).TotalSeconds,
+                    new KeyValuePair<string, object?>("outcome", isTimeout ? "timeout" : "error"));
+                if (isTimeout)
+                    OrgTelemetry.ClusterForwardTimeouts.Add(1);
                 lastErr = ex;
                 await Task.Delay(150 * (attempt + 1), ct).ConfigureAwait(false);
             }

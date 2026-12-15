@@ -41,6 +41,59 @@ public static class OrgTelemetry
     public static readonly Counter<long> DeliveryBatchDeadLettered =
         Meter.CreateCounter<long>("aorg.delivery.batch_dead_lettered", description: "Outbox batches parked as dead after permanent failure or max attempts.");
 
+    public static readonly Histogram<double> DeliveryReceiverWait =
+        Meter.CreateHistogram<double>("aorg.delivery.receiver_wait", unit: "s",
+            description: "Time a hop waits for the receiver's actor or thread lock.");
+    public static readonly Histogram<double> DeliveryLeaseHold =
+        Meter.CreateHistogram<double>("aorg.delivery.lease_hold", unit: "s",
+            description: "Duration an outbox batch delivery lease is held.");
+    public static readonly Histogram<double> DeliveryEffectLatency =
+        Meter.CreateHistogram<double>("aorg.delivery.effect_latency", unit: "s",
+            description: "Duration of an outbox effect execution, by effect kind.");
+    public static readonly Counter<long> OutboxRecovered =
+        Meter.CreateCounter<long>("aorg.outbox.recovered",
+            description: "Outbox batches recovered, by reason (reaper, startup, lease_lost).");
+    public static readonly UpDownCounter<long> DeliveryWaiters =
+        Meter.CreateUpDownCounter<long>("aorg.delivery.waiters",
+            description: "Current actor/thread lock waiters per pod.");
+    public static readonly Counter<long> AgentReruns =
+        Meter.CreateCounter<long>("aorg.agent.reruns",
+            description: "Agent runs whose inbound envelope id was already run on this pod.");
+    public static readonly Histogram<double> ClusterForwardLatency =
+        Meter.CreateHistogram<double>("aorg.cluster.forward_latency", unit: "s",
+            description: "Rendezvous cluster forward HTTP attempt duration.");
+    public static readonly Counter<long> ClusterForwardTimeouts =
+        Meter.CreateCounter<long>("aorg.cluster.forward_timeouts",
+            description: "Rendezvous cluster forward HTTP attempts that timed out.");
+    public static readonly Histogram<long> CascadeDepth =
+        Meter.CreateHistogram<long>("aorg.cascade.depth",
+            description: "Maximum hop depth reached by a delivery cascade.");
+    public static readonly Histogram<double> DbPoolWait =
+        Meter.CreateHistogram<double>("aorg.db.pool_wait", unit: "s",
+            description: "Time waiting to acquire a PostgreSQL connection from the pool.");
+    public static readonly Counter<long> OrleansFlushFailures =
+        Meter.CreateCounter<long>("aorg.orleans.flush_failures",
+            description: "Orleans grain outbox flush failures.");
+
+    private static readonly List<WeakReference<IOutboxStatsSource>> OutboxSources = [];
+
+    public static void RegisterOutboxStatsSource(IOutboxStatsSource source)
+    {
+        lock (OutboxSources) OutboxSources.Add(new WeakReference<IOutboxStatsSource>(source));
+    }
+
+    private static IEnumerable<Measurement<T>> ObserveOutbox<T>(Func<IOutboxStatsSource, Measurement<T>> read) where T : struct
+    {
+        var list = new List<Measurement<T>>();
+        lock (OutboxSources)
+        {
+            OutboxSources.RemoveAll(w => !w.TryGetTarget(out var s) || s.IsDisposed);
+            foreach (var w in OutboxSources)
+                if (w.TryGetTarget(out var s)) list.Add(read(s));
+        }
+        return list;
+    }
+
     static OrgTelemetry()
     {
         Meter.CreateObservableGauge("aorg.ingress.sync_waiters", IngressAdmissionController.ObserveSyncWaiters,
@@ -49,6 +102,13 @@ public static class OrgTelemetry
             description: "Inbox: queued and leased entries per scope.");
         Meter.CreateObservableGauge("aorg.ingress.oldest_age_seconds", IngressInbox.ObserveOldestAge, unit: "s",
             description: "Inbox: age of the oldest queued or leased entry per scope.");
+        Meter.CreateObservableGauge("aorg.outbox.pending",
+            () => ObserveOutbox(s => new Measurement<long>(s.CachedOutboxStats.PendingBatches, new KeyValuePair<string, object?>("org.name", s.OrgName))),
+            description: "Pending outbox batches awaiting delivery.");
+        Meter.CreateObservableGauge("aorg.outbox.oldest_pending_age_seconds",
+            () => ObserveOutbox(s => new Measurement<double>(s.CachedOutboxStats.OldestPendingAgeSeconds, new KeyValuePair<string, object?>("org.name", s.OrgName))),
+            unit: "s",
+            description: "Age of the oldest pending outbox batch.");
     }
 }
 

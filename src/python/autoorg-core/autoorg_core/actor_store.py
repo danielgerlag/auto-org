@@ -414,6 +414,10 @@ class ActorStateStore:
     def acquire_distributed_lock(self, actor_name: str, key: str) -> AbstractContextManager[None]:
         return nullcontext()
 
+    def get_pending_outbox_stats(self) -> tuple[int, float]:
+        """Cheap backlog summary `(pending_batches, oldest_pending_age_seconds)` without full deserialization."""
+        return (0, 0.0)
+
     def _mutate(self, actor_name: str, key: str, mutation: Callable[[PersistedActorEntry | None], PersistedActorEntry | None]) -> None:
         raise NotImplementedError
 
@@ -597,6 +601,25 @@ class ConditionalBatchClaims:
         return current is not None and current[1] > time.time()
 
 
+def _accumulate_pending_batch_stats(
+    rows: Any,
+    now: datetime | None = None,
+) -> tuple[int, float]:
+    now = now or datetime.now(timezone.utc)
+    count = 0
+    oldest: datetime | None = None
+    for row in rows:
+        for batch in (row.get("pending_batches") if isinstance(row, dict) else None) or ():
+            count += 1
+            created = batch.get("created_at_utc")
+            if isinstance(created, str):
+                ts = datetime.fromisoformat(created.replace("Z", "+00:00"))
+                if oldest is None or ts < oldest:
+                    oldest = ts
+    age = max(0.0, (now - oldest).total_seconds()) if oldest is not None else 0.0
+    return (count, age)
+
+
 class InMemoryActorStateStore(ActorStateStore):
     capabilities = {**ActorStateStore.capabilities, "durability": "process"}
 
@@ -619,6 +642,10 @@ class InMemoryActorStateStore(ActorStateStore):
             entry = mutation(_deserialize_entry(row) if row else None)
             if entry is not None:
                 self._rows[(actor_name, key)] = serialize_actor_entry(entry)
+
+    def get_pending_outbox_stats(self) -> tuple[int, float]:
+        with self._lock:
+            return _accumulate_pending_batch_stats(self._rows.values())
 
 
 _FILE_GATES: dict[str, threading.RLock] = {}
@@ -683,6 +710,11 @@ class JsonDirActorStateStore(ActorStateStore):
             finally:
                 temporary.unlink(missing_ok=True)
 
+    def get_pending_outbox_stats(self) -> tuple[int, float]:
+        with self._lock:
+            rows = [json.loads(p.read_text(encoding="utf-8")) for p in sorted(self.root_dir.glob("*/*.actor.json"))]
+        return _accumulate_pending_batch_stats(rows)
+
 
 class SqliteActorStateStore(ActorStateStore):
     capabilities = {**ActorStateStore.capabilities, "durability": "transactional"}
@@ -720,6 +752,11 @@ class SqliteActorStateStore(ActorStateStore):
                 conn.execute("""INSERT INTO actor_states VALUES (?, ?, ?)
                     ON CONFLICT(actor_name,actor_key) DO UPDATE SET payload_json=excluded.payload_json""",
                              (actor_name, key, json.dumps(serialize_actor_entry(entry), allow_nan=False)))
+
+    def get_pending_outbox_stats(self) -> tuple[int, float]:
+        with self._connect() as conn:
+            rows = [json.loads(r[0]) for r in conn.execute("SELECT payload_json FROM actor_states")]
+        return _accumulate_pending_batch_stats(rows)
 
 
 def create_actor_state_store(cfg: dict[str, Any] | None, base_dir: Path) -> ActorStateStore:

@@ -266,6 +266,11 @@ class AzureTableActorStateStore(ConditionalBatchClaims, ActorStateStore):
         return [_deserialize_entry(json.loads(str(e["PayloadJson"])))
                 for e in self._table.list_entities() if "PayloadJson" in e]
 
+    def get_pending_outbox_stats(self) -> tuple[int, float]:
+        from ..actor_store import _accumulate_pending_batch_stats
+        rows = [json.loads(str(e["PayloadJson"])) for e in self._table.list_entities(select=["PayloadJson"]) if "PayloadJson" in e]
+        return _accumulate_pending_batch_stats(rows)
+
     @staticmethod
     def _lock_entity(actor_name: str, key: str, owner: str, expires_at: float) -> dict[str, Any]:
         return {"PartitionKey": encode_azure_key(actor_name), "RowKey": encode_azure_key(key) + "~actor-lock",

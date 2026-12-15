@@ -593,6 +593,9 @@ public sealed class NamespacedActorStateStore(string orgId, IActorStateStore inn
 
     public Task ReleaseBatchClaimAsync(string actorName, string key, string batchId, string owner, CancellationToken ct = default)
         => inner.ReleaseBatchClaimAsync(Prefix(actorName), key, batchId, owner, ct);
+
+    public Task<OutboxBacklogStats> GetPendingOutboxStatsAsync(string? actorPrefix = null, CancellationToken ct = default)
+        => inner.GetPendingOutboxStatsAsync(actorPrefix is null ? _prefix : Prefix(actorPrefix), ct);
 }
 
 public sealed class NamespacedReminderStore(string orgId, IReminderStore inner) : IReminderStore
