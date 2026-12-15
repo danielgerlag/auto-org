@@ -10,13 +10,15 @@ public static partial class SpecMutator
             yield return new SetLiteralExpr(roles.Elements.Where((_, j) => j != i).ToArray());
     }
 
-    private sealed class HandlerScope(OrgSpec spec, ActorDecl actor, ActorHandler handler)
+    private sealed class HandlerScope(OrgSpec spec, ActorDecl actor, ActorHandler handler, Action<MutationCoverageGap>? onUnsupported)
     {
+        public string Context { get; } = $"{actor.Name}.on {DisplayMsgType(handler)}";
+
         private ToolOpDecl? IrreversibleOp(LetCallStmt call)
         {
             if (call.VarName is not null) return null;
             var tool = spec.Tools.FirstOrDefault(t => t.Name == call.ToolName && t.Effect == EffectKind.ExternalIrreversible);
-            return tool?.OpDecls.FirstOrDefault(o => o.Name == call.OpName && o.Params.Count == call.Args.Count);
+            return tool?.OpDecls.FirstOrDefault(o => o.Name == call.OpName);
         }
 
         public bool IsIrreversible(ActorStmt stmt) => stmt is LetCallStmt call && IrreversibleOp(call) is not null;
@@ -26,14 +28,26 @@ public static partial class SpecMutator
             switch (stmt)
             {
                 case LetCallStmt call when on(ChangeToolArgument) && IrreversibleOp(call) is { } op:
+                    void Unsupported(string reason) => onUnsupported?.Invoke(new MutationCoverageGap(
+                        ChangeToolArgument, Context, AorgSyntax.Print(call), AorgSourceMap.Get(call) ?? AorgSourceMap.Get(handler), reason));
+
+                    if (op.Params.Count != call.Args.Count)
+                    {
+                        Unsupported($"No matching parameter types for {call.Args.Count} arguments. Declare a typed `op` signature.");
+                        break;
+                    }
                     for (int i = 0; i < call.Args.Count; i++)
                     {
+                        bool generated = false;
                         foreach (var value in Alternatives(call.Args[i], op.Params[i]))
                         {
+                            generated = true;
                             var args = call.Args.ToArray();
                             args[i] = value;
                             yield return (ChangeToolArgument, call with { Args = args });
                         }
+                        if (!generated)
+                            Unsupported($"No alternate value for parameter '{op.Params[i].Name}' of type '{op.Params[i].TypeName}'.");
                     }
                     break;
                 case RequestApprovalStmt request:

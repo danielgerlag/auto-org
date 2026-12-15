@@ -8,8 +8,73 @@ namespace AutoOrg.Tests;
 
 public sealed class ActionMutationTests
 {
-    private static readonly string Desk = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory,
-        "..", "..", "..", "..", "..", "examples", "SimpleSupportDesk", "desk.aorg"));
+    private static readonly string Examples = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory,
+        "..", "..", "..", "..", "..", "examples"));
+    private static readonly string Desk = Path.Combine(Examples, "SimpleSupportDesk", "desk.aorg");
+
+    [Fact]
+    public void LegacyShipment_CanDuplicateAndReorderWithoutGuessingArgumentTypes()
+    {
+        var spec = AorgParser.ParseFile(Path.Combine(Examples, "EnterpriseOrderFlow", "order-flow.aorg"));
+        const string call = "call ShippingApi.dispatch_shipment(ord.order_id, ord.amount)";
+        var gaps = new List<MutationCoverageGap>();
+        var mutants = SpecMutator.Generate(spec, new HashSet<string>
+            { SpecMutator.ChangeToolArgument, SpecMutator.DuplicateToolCall, SpecMutator.ReorderActions }, gaps.Add);
+        var shipment = mutants.Where(m => m.Original.Contains(call)).ToList();
+        var duplicate = shipment.Single(m => m.Operator == SpecMutator.DuplicateToolCall);
+        Assert.Equal($"{call}; {call}", duplicate.Mutated);
+        Assert.Contains(shipment, m => m.Operator == SpecMutator.ReorderActions && m.Mutated.StartsWith($"{call}; append"));
+        Assert.Contains(shipment, m => m.Operator == SpecMutator.ReorderActions && m.Mutated.StartsWith("emit ShipmentDispatched"));
+        Assert.DoesNotContain(shipment, m => m.Operator == SpecMutator.ChangeToolArgument);
+        var gap = Assert.Single(gaps);
+        Assert.Equal(SpecMutator.ChangeToolArgument, gap.Operator);
+        Assert.Equal(call, gap.Original);
+        Assert.Equal(duplicate.Location, gap.Location);
+        Assert.Equal("fulfillment.aorg", Path.GetFileName(gap.Location?.File));
+    }
+
+    [Fact]
+    public void UnsupportedArguments_PreventScoringOnlyWhenSelected()
+    {
+        var spec = AorgParser.Parse("""
+            org Mixed version "1" {
+              msg Start(id: Id)
+              tool Sink {
+                effect: external_irreversible
+                ops: [legacy]
+                op save(id: Id, members: Set<Role>) -> Str
+                cost_usd: 0.40
+              }
+              actor A keyed_by(id: Id) {
+                on m: Start from World {
+                  call Sink.legacy(id)
+                  call Sink.save(id, {})
+                }
+              }
+              verify V {
+                bounds { Id: {"K"} }
+                world_emit World : Start -> A
+                invariant Cap: always correlation_cost <= 1.00
+              }
+            }
+            """);
+        var calls = MutationTester.Run(spec, new MutationOptions(
+            Operators: new HashSet<string> { SpecMutator.DuplicateToolCall, SpecMutator.ReorderActions }));
+        Assert.True(calls.Complete, calls.BaselineFailure);
+        Assert.Equal(3, calls.TotalMutants);
+        Assert.Equal(2, calls.Killed);
+        Assert.Empty(calls.Unsupported);
+
+        var mixed = MutationTester.Run(spec, new MutationOptions(
+            Operators: new HashSet<string> { SpecMutator.ChangeToolArgument, SpecMutator.DuplicateToolCall }));
+        Assert.True(mixed.BaselinePassed, mixed.BaselineFailure);
+        Assert.Equal(3, mixed.TotalMutants);
+        Assert.Equal(2, mixed.Killed);
+        Assert.Contains(mixed.Unsupported, gap => gap.Original == "call Sink.legacy(id)");
+        Assert.Contains(mixed.Unsupported, gap => gap.Reason.Contains("members"));
+        Assert.False(mixed.Complete);
+        Assert.Null(mixed.Score);
+    }
 
     [Fact]
     public void SurvivingCalls_ChangeTheRealOutboxButNotRecordedState()

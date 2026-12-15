@@ -59,6 +59,7 @@ internal static class AorgMutateCommand
                 baselineFailure = report.BaselineFailure,
                 complete = report.Complete,
                 totalMutants = report.TotalMutants,
+                unsupported = report.Unsupported,
                 score = report.Score,
                 killed = report.Killed,
                 survived = report.Survived,
@@ -91,6 +92,11 @@ internal static class AorgMutateCommand
         {
             var targets = string.Join(", ", spec.Verifications.Where(v => verifies is null || verifies.Contains(v.Name)).Select(v => v.Name));
             stdout.WriteLine($"{t.Cyan("[MUTATE]")} {t.Bold(spec.Name)}: {report.Outcomes.Count}/{report.TotalMutants} mutants against verify {targets}");
+            foreach (var gap in report.Unsupported)
+            {
+                var where = CounterexampleRenderer.Where(gap.Location);
+                stdout.WriteLine($"  {t.Yellow("? unsupported")} {gap.Operator} {gap.Context}: `{gap.Original}` {where} {gap.Reason}");
+            }
             foreach (var o in report.Outcomes)
             {
                 var where = CounterexampleRenderer.Where(o.Mutant.Location);
@@ -117,7 +123,7 @@ internal static class AorgMutateCommand
 
         if (!report.Complete)
         {
-            stderr.WriteLine($"{et.Fail("FAIL:")} incomplete mutation run: {report.Outcomes.Count}/{report.TotalMutants} mutants checked, {report.Inconclusive} inconclusive. No score.");
+            stderr.WriteLine($"{et.Fail("FAIL:")} incomplete mutation run: {report.Outcomes.Count}/{report.TotalMutants} mutants checked, {report.Inconclusive} inconclusive, unsupported sites: {report.Unsupported.Count}. No score.");
             return 1;
         }
         if (report.Survived > 0 && !allowSurvivors)

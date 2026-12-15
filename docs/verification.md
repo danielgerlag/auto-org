@@ -171,7 +171,7 @@ aorg verify my-org.aorg --mutate --allow-survivors   # tolerate survivors, not i
 | :--- | :--- |
 | `drop-require`, `drop-stash-until` | Remove a guard. |
 | `drop-request-approval`, `drop-emit`, `drop-escalate`, `drop-assign` | Remove a governance or effect statement. |
-| `change-tool-argument` | Replace one argument of an `external_irreversible` call using its declared parameter type. Tries numeric upper bounds from the source field, parameter or type, small constants, alternate strings/IDs/hashes, booleans and declared enum values. Skips unsupported types. |
+| `change-tool-argument` | Replace one argument of an `external_irreversible` call using its declared parameter type. Tries numeric upper bounds from the source field, parameter or type, small constants, alternate strings/IDs/hashes, booleans and declared enum values. |
 | `duplicate-tool-call` | Queue the same irreversible call twice in one turn. Each call gets its own outbox idempotency key. |
 | `drop-approval-requirement` | Remove one role from a multi-role request or `Set<Role>` decision result, or bypass an `in`/`subset_of` check against a declared role set. Use `drop-request-approval` to remove a whole request. |
 | `change-approval-payload` | Change the `on_hash` value without changing the requested roles. |
@@ -187,6 +187,8 @@ aorg verify my-org.aorg --mutate --allow-survivors   # tolerate survivors, not i
 A mutant is **killed** only by a safety or temporal property violation (for example `by V.ManagerOver100`). It **survived** if the selected checks passed. The path might be unreachable within the bounds, the edit might be equivalent, or the properties might miss the behavior. Use the source location, before/after text and survivor hint to investigate. JSON `coverage` identifies the concern: `effect`, `approval-or-freshness`, `delivery` or `actor-state`. It is not a claim that a path ran.
 
 For multi-domain specs, summing the separate worst cases can exceed a global cap even if no execution reaches that total. When the domains pass individually but the sum exceeds the cap, `mutate` checks the whole spec for a counterexample. Without one, the result is **inconclusive**, not a kill or a survivor.
+
+Legacy `ops: [...]` declarations support duplication and reordering. They do not declare parameter types. If `change-tool-argument` is selected and such a call passes arguments, the report lists the site under `unsupported` (`MutationReport.Unsupported`) with a source location and reason. The same applies to typed parameters without a supported alternative. These gaps make the run incomplete and unscored without adding fictitious mutants. Declare a typed `op` signature to enable argument changes, or select `--operators duplicate-tool-call,reorder-actions` to check only call count and order.
 
 For CI, require `complete: true` and inspect the individual `mutants` by `operator`, `status` and `location`. `totalMutants` counts generated mutants before `--max-mutants`. Invalid mutants, failed prerequisites, evaluation errors and state or mailbox limits do **not** count as kills. A failing baseline, empty selection, truncated run or inconclusive result means no score (`null` in JSON) and exit 1, even with `--allow-survivors`. Otherwise the score is the percentage killed, and survivors cause exit 1 unless `--allow-survivors` is set. The same results are available from `MutationTester.Run` via `MutationReport.Complete`, `Outcomes` and `Score`.
 

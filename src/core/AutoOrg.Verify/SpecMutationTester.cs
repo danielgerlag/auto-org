@@ -29,6 +29,8 @@ public sealed record MutantOutcome(SpecMutant Mutant, string Status, string? Kil
     public string? Hint => Status != "survived" ? null : SpecMutator.SurvivorHint(Mutant.Operator);
 }
 
+public sealed record MutationCoverageGap(string Operator, string Context, string Original, SourceSpan? Location, string Reason);
+
 public sealed record MutationReport(
     bool BaselinePassed,
     string? BaselineFailure,
@@ -39,7 +41,8 @@ public sealed record MutationReport(
     public int Survived => Outcomes.Count(o => o.Status == "survived");
     public int Inconclusive => Outcomes.Count - Killed - Survived;
     public int TotalMutants { get; init; } = Outcomes.Count;
-    public bool Complete => BaselinePassed && TotalMutants > 0 && Outcomes.Count == TotalMutants && Inconclusive == 0;
+    public IReadOnlyList<MutationCoverageGap> Unsupported { get; init; } = [];
+    public bool Complete => BaselinePassed && TotalMutants > 0 && Outcomes.Count == TotalMutants && Inconclusive == 0 && Unsupported.Count == 0;
 
     /// <summary>Only score a complete, nonempty run. Missing evidence is not protection.</summary>
     public double? Score => Complete ? Math.Round(100.0 * Killed / Outcomes.Count, 1) : null;
@@ -126,7 +129,8 @@ public static partial class SpecMutator
 
     private sealed record Mutation(string Operator, string Original, string Mutated);
 
-    public static IReadOnlyList<SpecMutant> Generate(OrgSpec spec, IReadOnlySet<string>? operators = null)
+    public static IReadOnlyList<SpecMutant> Generate(OrgSpec spec, IReadOnlySet<string>? operators = null,
+        Action<MutationCoverageGap>? onUnsupported = null)
     {
         bool On(string op) => operators is null || operators.Contains(op);
         var mutants = new List<SpecMutant>();
@@ -140,14 +144,14 @@ public static partial class SpecMutator
             for (int hi = 0; hi < actor.Handlers.Count; hi++)
             {
                 var handler = actor.Handlers[hi];
-                var context = $"{actor.Name}.on {DisplayMsgType(handler)}";
-                foreach (var (newBody, m, origStmt) in MutateStmts(handler.Body, On, new HandlerScope(spec, actor, handler)))
+                var scope = new HandlerScope(spec, actor, handler, onUnsupported);
+                foreach (var (newBody, m, origStmt) in MutateStmts(handler.Body, On, scope))
                 {
                     var newHandlers = actor.Handlers.ToList();
                     newHandlers[hi] = handler with { Body = newBody };
                     var newActors = spec.Actors.ToList();
                     newActors[ai] = actor with { Handlers = newHandlers };
-                    Add(m, context, AorgSourceMap.Get(origStmt) ?? AorgSourceMap.Get(handler), spec with { Actors = newActors });
+                    Add(m, scope.Context, AorgSourceMap.Get(origStmt) ?? AorgSourceMap.Get(handler), spec with { Actors = newActors });
                 }
             }
         }
@@ -344,7 +348,8 @@ public static class MutationTester
         if (verifies.Count == 0)
             return new MutationReport(false, "Spec has no `verify` blocks to test mutants against.", [], sw.ElapsedMilliseconds);
 
-        var mutants = SpecMutator.Generate(spec, options.Operators);
+        var unsupported = new List<MutationCoverageGap>();
+        var mutants = SpecMutator.Generate(spec, options.Operators, unsupported.Add);
         var results = new ConcurrentDictionary<int, MutantOutcome>();
         var po = new ParallelOptions
         {
@@ -360,7 +365,11 @@ public static class MutationTester
         });
 
         var ordered = results.Values.OrderBy(o => o.Mutant.Id).ToList();
-        return new MutationReport(true, null, ordered, sw.ElapsedMilliseconds) { TotalMutants = mutants.Count };
+        return new MutationReport(true, null, ordered, sw.ElapsedMilliseconds)
+        {
+            TotalMutants = mutants.Count,
+            Unsupported = unsupported
+        };
     }
 
     /// <summary>Runs the `aorg verify` pipeline; "survived" means everything passed.</summary>
