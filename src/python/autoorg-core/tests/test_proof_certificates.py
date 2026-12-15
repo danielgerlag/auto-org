@@ -197,6 +197,17 @@ def test_assurance_induction_must_cover_every_invariant_and_can_only_rescue_allo
         verify_bundle_integrity(bundle, trusted_keys=_sign(bundle, cert))
 
 
+def test_assurance_rejects_signed_induction_for_global_invariant():
+    bundle, cert = _assured(unboundedSafety=True)
+    invariant = bundle["ir"]["verifications"][0]["invariants"][0]
+    invariant.update(targetCollection="__global__", quantifierVar="__global__",
+                     predicate={"$type": "lit", "value": True})
+    cert["engines"].append(dict(name="induction", completed=True, passed=True, decisionsSkipped=0))
+    cert["properties"].append(dict(_unbounded("proved", True), inductionStatus="Proved"))
+    with pytest.raises(OrgBundleIntegrityError, match="global"):
+        verify_bundle_integrity(bundle, trusted_keys=_sign(bundle, cert))
+
+
 def test_assurance_induction_requires_nonempty_complete_invariant_inventory():
     bundle, cert = _assured(unboundedSafety=True)
     block = bundle["ir"]["verifications"][0]

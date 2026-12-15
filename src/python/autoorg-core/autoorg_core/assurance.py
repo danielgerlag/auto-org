@@ -131,6 +131,13 @@ def _check_inventory(ir: dict, cert: dict, policy: dict) -> None:
     if not expected or bounded.keys() != expected.keys():
         raise ValueError("incomplete bounded property inventory")
 
+    for verify, block in blocks.items():
+        for invariant in block.get("invariants", []):
+            name = invariant["name"]
+            if invariant.get("targetCollection") == "__global__" and (
+                    policy["unboundedSafety"] or (verify, name) in induction):
+                raise ValueError(f"{verify}.{name}: global invariants are bounded only; induction requires an actor target")
+
     coverage = cert["coverage"]
     counts = {"verifyBlocks": len(blocks), "propertiesChecked": len(expected),
               "propertiesProved": sum(p["result"] == "proved" for p in bounded.values())}

@@ -62,6 +62,9 @@ public static class AssurancePolicy
                 errors.Add($"{v.Name}: missing or duplicate bounds evidence");
                 continue;
             }
+            foreach (var invariant in v.Invariants.Where(i => i.TargetCollection == "__global__"))
+                if (policy.UnboundedSafety || induction.Contains((v.Name, invariant.Name)))
+                    errors.Add($"{v.Name}.{invariant.Name}: global invariants are bounded only; induction requires an actor target");
             var declarations = v.Invariants.Select(i => ("invariant", i.Name))
                 .Concat(v.Temporals.Select(t => ("temporal", t.Name)))
                 .Concat(v.EffectList.Select(e => ("effect", e.Name)));

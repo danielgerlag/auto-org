@@ -153,6 +153,29 @@ public sealed class ProofCertificateTests
         Assert.Contains(ProofCertifier.Certify(vacuous).Failures, f => f.Contains("no_vacuity"));
     }
 
+    [Fact]
+    public void AssuranceRejectsSignedInductionForGlobalInvariants()
+    {
+        var source = Assured("require no_vacuity").Replace("forall j in Job: !j.done", "correlation_cost <= 1.00");
+        var bounded = ProofCertifier.Certify(AorgParser.Parse(source)).Certificate!;
+        var src = source.Replace("require no_vacuity", "require unbounded safety");
+        var spec = AorgParser.Parse(src);
+        var bundle = OrgBundle.Build(spec, src);
+        var claimed = bounded with
+        {
+            ContractSha256 = bundle.ContractSha256, LawSha256 = bundle.LawSha256, IrSha256 = OrgBundle.ComputeIrSha256(spec),
+            Engines = [.. bounded.Engines, new("induction", true, true, true, false, 0, 0, 0, 0, "")],
+            Properties = [.. bounded.Properties, new("Jobs", "Safe", "inductive_invariant", "proved", "induction",
+                ProofScopes.Unbounded, true) { InductionStatus = "Proved" }]
+        };
+        var (key, trust) = NewKey();
+        using var signingKey = key;
+        var signed = bundle with { Attestation = ProofAttestation.FromCertificate(claimed, ProofSigning.Sign(claimed, key)) };
+        var error = Assert.Throws<OrgBundleIntegrityException>(() => signed.VerifyIntegrity(ProofPolicy.StrictFormal, trust));
+        Assert.Contains("Jobs.Safe", error.Message);
+        Assert.Contains("global", error.Message);
+    }
+
     [SmtSolverFact]
     public void UnboundedSafetyAutomaticallyRequiresValidatedInductionForEachInvariant()
     {
