@@ -241,6 +241,7 @@ public static class ApplianceHostBuilder
             totalStates += rep.ExploredStates;
             totalTransitions += rep.TransitionsExplored;
             verifiedProps.AddRange(v.Invariants.Select(i => i.Name));
+            verifiedProps.AddRange(rep.Coverage!.TriggerCounts.Where(kv => kv.Value > 0).Select(kv => kv.Key));
         }
 
         var attestation = new ProofAttestation(
@@ -842,8 +843,8 @@ public static class ApplianceHostBuilder
 
         if (options.EnableUi)
         {
-            var emittedTla = bundle.Spec.Verifications.Count > 0
-                ? TlaEmitter.EmitTlaModule(bundle.Spec, bundle.Spec.Verifications[0])
+            var emittedTla = bundle.Spec.Verifications.FirstOrDefault() is { HasMonitors: false } first
+                ? TlaEmitter.EmitTlaModule(bundle.Spec, first)
                 : "";
             var vizOpts = new VisualizerOptions(
                 Spec: bundle.Spec,

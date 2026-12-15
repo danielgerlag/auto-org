@@ -40,6 +40,8 @@ public static class ProofReferenceBinder
                 errors.AddRange(AnalyzeAssertion(spec, inv, $"verify '{verify.Name}' invariant"));
             foreach (var temporal in verify.Temporals)
                 errors.AddRange(AnalyzeAssertion(spec, temporal, $"verify '{verify.Name}' temporal"));
+            foreach (var diagnostic in TemporalBindings.Validate(spec, verify))
+                errors.Add(new(verify.Name, diagnostic));
         }
 
         foreach (var domain in spec.Domains)

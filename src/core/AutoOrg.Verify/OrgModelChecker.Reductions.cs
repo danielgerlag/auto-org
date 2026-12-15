@@ -26,6 +26,8 @@ public static partial class OrgModelChecker
     private static ReductionPlan PlanReductions(CheckerContext ctx)
     {
         var plan = new ReductionPlan();
+        // Obligations track concrete keys, payloads and global step counts across transitions.
+        if (ctx.Verify.HasMonitors) return plan;
         if (!BoundDisabled(ctx.Verify, SymmetryReductionBound) && SymmetricIds(ctx) is { } ids)
         {
             plan.Renamings = Permutations(ids).Skip(1).Select(perm =>

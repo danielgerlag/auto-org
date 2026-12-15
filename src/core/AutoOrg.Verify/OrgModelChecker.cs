@@ -7,7 +7,7 @@ public sealed partial record VerificationStep(string Principal, string Action, s
 
 /// <summary>
 /// What the explored state space actually exercised. Vacuous invariants never exercised an antecedent or domain;
-/// vacuous temporals were satisfied before any transition.
+/// legacy vacuous temporals were satisfied before any transition. Trigger counts are distinct keys or matching tuples.
 /// </summary>
 public sealed record VerificationCoverage(
     int HandlersTotal,
@@ -21,6 +21,7 @@ public sealed record VerificationCoverage(
     IReadOnlyDictionary<string, int>? ActorKeyCounts = null)
 {
     public IReadOnlyList<TemporalVacuity> VacuousTemporals { get; init; } = [];
+    public IReadOnlyDictionary<string, int> TriggerCounts { get; init; } = new Dictionary<string, int>();
 }
 
 public sealed record TemporalVacuity(int Index, string Name, string? EmptyDomain)
@@ -37,7 +38,7 @@ public sealed record VerificationReport(
     int TransitionsExplored,
     long ElapsedMs,
     string? ViolatedProperty,
-    string? FailureKind, // "SafetyInvariant" | "TemporalLiveness" | "StateLimitExceeded" | "MailboxLimitExceeded" | "Vacuity" | "InvalidProofReference"
+    string? FailureKind,
     IReadOnlyList<VerificationStep>? CounterexampleTrace,
     double MaxObservedCostUsd = 0.0,
     int MaxObservedTokens = 0,
@@ -49,10 +50,12 @@ public sealed record VerificationReport(
     IReadOnlyList<string>? Reductions = null,
     IReadOnlyDictionary<string, double>? CounterexampleTunables = null)
 {
-    /// <summary>Zero-based index in the failed block's invariants or temporals, according to FailureKind.</summary>
+    public ViolationExplanation? MonitorViolation { get; init; }
+    /// <summary>Zero-based index for legacy invariant or eventually failures. Monitor names must be unique.</summary>
     public int? ViolatedPropertyIndex { get; init; }
     public IReadOnlyDictionary<string, string>? EffectiveLimits { get; init; }
-    public bool ExploredAllStates => Passed || FailureKind is "Vacuity" or "TemporalLiveness";
+    public bool ExploredAllStates => Passed || FailureKind == "Vacuity"
+        || (FailureKind == "TemporalLiveness" && (MonitorViolation is null || LoopStartIndex is not null));
 }
 // LoopStartIndex: for a `TemporalLiveness` lasso, the index into CounterexampleTrace of the first step of the loop; the
 // trace's last step returns to the state reached just before that step. Null for terminal (deadlock) witnesses.
@@ -105,12 +108,13 @@ public static partial class OrgModelChecker
         if (rep.ExploredAllStates)
             warnings.AddRange(coverage.Findings);
         else
-            coverage = coverage with { Findings = [], VacuousInvariants = [], VacuousTemporals = [] };
+            coverage = coverage with { Findings = [], VacuousInvariants = [], VacuousTemporals = [], TriggerCounts = new Dictionary<string, int>() };
         rep = rep with { Coverage = coverage, Warnings = warnings, DerivedDomains = domains.DerivedDomains };
 
         bool strictVacuity = failOnVacuity
             || (verify.Bounds.TryGetValue(FailOnVacuityBound, out var fv) && fv.Count > 0 && ExprEvaluator.ToBool(fv[0]));
         var vacuity = coverage.VacuousInvariants.FirstOrDefault() ?? coverage.VacuousTemporals.FirstOrDefault()?.Description;
+        vacuity ??= coverage.TriggerCounts.Where(kv => kv.Value == 0).Select(kv => $"{kv.Key} (vacuous: trigger never occurred)").FirstOrDefault();
         if (strictVacuity && rep.Passed && vacuity is not null)
         {
             rep = rep with

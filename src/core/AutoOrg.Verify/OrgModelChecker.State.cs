@@ -98,6 +98,8 @@ public static partial class OrgModelChecker
         public int AgentStepCount { get; set; }
         public double CorrelationCostUsd { get; set; }
         public int CorrelationTokens { get; set; }
+        public ImmutableDictionary<Slot, int?> PendingResponses { get; set; } = ImmutableDictionary<Slot, int?>.Empty;
+        public ImmutableHashSet<Slot> Prerequisites { get; set; } = [];
 
         /// <summary>Messages waiting to be processed; an agent activation that is still emitting is not one of them.</summary>
         public int PendingCount
@@ -133,6 +135,8 @@ public static partial class OrgModelChecker
                 SuspendedTurns = SuspendedTurns,
                 FiredWorldInputs = FiredWorldInputs,
                 Escalations = Escalations,
+                PendingResponses = PendingResponses,
+                Prerequisites = Prerequisites,
                 AgentStepCount = AgentStepCount,
                 CorrelationCostUsd = CorrelationCostUsd,
                 CorrelationTokens = CorrelationTokens
@@ -282,6 +286,16 @@ public static partial class OrgModelChecker
             sb.Append("|S:").Append(AgentStepCount);
             sb.Append("|C:").Append(CorrelationCostUsd.ToString("R", System.Globalization.CultureInfo.InvariantCulture));
             sb.Append("|T:").Append(CorrelationTokens);
+            if (PendingResponses.Count != 0 || Prerequisites.Count != 0)
+            {
+                items.Clear();
+                foreach (var (slot, remaining) in PendingResponses)
+                    items.Add($"R:{slot.Property}:{remaining}:{slot.Key.Length}:{slot.Key}");
+                foreach (var slot in Prerequisites)
+                    items.Add($"P:{slot.Property}:{slot.Key.Length}:{slot.Key}");
+                sb.Append("|Monitors:");
+                AppendSorted(sb, items);
+            }
         }
 
         private static void RenderTicks(StringBuilder sb, string tag, ImmutableHashSet<ScheduledTick> ticks, Func<string, string>? map, List<string> items, StringBuilder item)

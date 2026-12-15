@@ -1521,6 +1521,8 @@ public static class TlaEmitter
     {
         if (ProofReferenceBinder.Analyze(spec, verify).FirstOrDefault() is { } error)
             throw new TlaEmitException(error.ToString());
+        if (verify.HasMonitors)
+            throw new TlaEmitException($"Verify block '{verify.Name}' uses recurring response or message precedence, unsupported by the TLA+ backend. Use BFS.");
     }
 
     private static string RenderForAllInstances(
