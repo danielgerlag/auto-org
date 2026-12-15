@@ -38,6 +38,7 @@ verify EnterpriseSafety {
 - **`conservation <Name>: <sum> == <sum>`**: Unbounded equality over actor state and pending internal messages. Each side adds one or more `sum(Actor.field)` or `in_transit(Message.field)` terms with `+`. Fields must be declared `Int`, and at least one actor term is required. Use `aorg prove` or `--backend induction`; see [cross-actor conservation](/verification#cross-actor-conservation) for the fragment and delivery assumptions.
 - **`temporal <Name>: eventually forall <var> in <Actor>: <expr>`**: On every fair execution, there must be some state where the expression holds for all instances at once. The initial state counts. `eventually <expr>` checks a global goal without an actor quantifier.
 - **`temporal <Name>: forall <var> in <Actor>: whenever <P> eventually <Q> [within <N> steps]`**: Every state satisfying `P` requires `Q` for that instance, now or later. No simultaneous win across keys is required.
+- **`... whenever <P> eventually <Q> decreases <var>.<IntField> under fair_delivery <Message>`**: Also request a [ranked response proof](/verification#ranked-responses) under reliable, weakly fair delivery of self-messages for each key. Cannot be combined with `within`.
 - **`temporal <Name>: <Message> must_be_preceded_by <Earlier> matching <field>, ...`**: Every emission of `Message` requires one strictly earlier emission of `Earlier` with the same values for all listed fields.
 
 #### Recurring progress and ordering
@@ -63,7 +64,7 @@ Use Boolean predicates over the quantified actor's scalar state fields, includin
 
 Precedence observes `world_emit`, agent emits, role approval grants, and committed actor outbox messages (including `External`), **not** receipt, physical delivery or tool execution. A blocked turn emits nothing. All emissions in one transition are simultaneous, regardless of source order. An earlier emission can justify multiple later ones. `matching` requires at least one shared field, including every common `Id` field. Names and types must agree; matching is exact on scalar values (`Id`, `Str`, `Hash`, `Bool`, `Int`, `Float`, enums). Supply any other correlation fields explicitly. Values from separate earlier messages cannot be combined.
 
-`[TRIGGER]` counts distinct actor keys or emitted tuples that exercised each claim over the complete exploration, including immediate responses. Zero means **vacuous**, not proved; `--fail-on-vacuity` rejects it. A positive count does not say every key triggered. These forms require whole-model BFS; TLC, Apalache and domain decomposition reject them. Induction does not prove them.
+`[TRIGGER]` counts distinct actor keys or emitted tuples that exercised each claim over the complete exploration, including immediate responses. Zero means **vacuous**, not proved; `--fail-on-vacuity` rejects it. A positive count does not say every key triggered. These forms require whole-model BFS; TLC, Apalache and domain decomposition reject them. A rank annotation requests a separate induction result; it does not alter BFS fairness or coverage.
 
 `aorg verify`, `aorg prove` and `aorg build` resolve proof references before checking any states, even in short-circuited expressions. An unknown `forall` target is an error (`AORG030`), not an empty collection. This check does not depend on `--fail-on-vacuity`.
 
@@ -121,7 +122,7 @@ After a complete exploration, `aorg verify` prints a `[COVER]` line and warns ab
 
 For example, `eventually forall s in SettlementActor: !s.initialized || s.settled` passes before any work starts, even if settlement later stalls. To check one-shot progress for the bounded orders, use `s.settled` when it starts false. This does not check a new obligation each time an order arrives. Use `--fail-on-vacuity` or `FailOnVacuity: {true}` to reject vacuous passes. See [strict certification](/verification#when-is-a-proof-strict-formal).
 
-`aorg verify` checks invariants and temporal clauses within `bounds`. `aorg prove` (or `aorg verify --backend induction`) attempts `invariant ... forall <var> in <Actor>` and `conservation` **without bounds** by induction over actor turns. Declare conservation in the root organization, not a domain module. Global `invariant` and `temporal` clauses stay bounded-only. See [Unbounded proofs](/verification#unbounded-proofs-aorg-prove).
+`aorg verify` checks invariants and temporal clauses within `bounds`. `aorg prove` (or `aorg verify --backend induction`) checks actor invariants and root-org `conservation` claims by induction over all keys, typed payloads and interleavings. Ranked responses additionally need a concrete `world_emit` witness and the declared delivery fairness. Global invariants and other `temporal` clauses stay bounded-only. See [Unbounded proofs](/verification#unbounded-proofs-aorg-prove).
 
 ---
 

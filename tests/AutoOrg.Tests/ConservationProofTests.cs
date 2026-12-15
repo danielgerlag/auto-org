@@ -260,6 +260,81 @@ public sealed class ConservationProofTests
     }
 
     [SmtSolverFact]
+    public async Task RankedAndConservationProofsKeepSeparateAssumptionsAndReplayQueries()
+    {
+        const string source = """
+            org Work {
+              msg Start(id: Id)
+              msg Tick(id: Id)
+              actor Job keyed_by(id: Id) {
+                state { remaining: Int = 0 reserved: Int = 0 }
+                on s: Start from Client {
+                  if remaining == 0 && reserved == 0 {
+                    remaining = 3 reserved = 3 emit Tick(id) -> Job
+                  }
+                }
+                on t: Tick from Job {
+                  if remaining > 0 && reserved > 0 {
+                    remaining = remaining - 1 reserved = reserved - 1
+                    if remaining > 0 { emit Tick(id) -> Job }
+                  }
+                }
+              }
+              verify Jobs {
+                bounds { Id: {"A"} MaxWorldInputsPerKey: {1} }
+                world_emit Client : Start -> Job
+                invariant Paired: always forall j in Job: j.remaining == j.reserved
+                conservation Balanced: sum(Job.remaining) == sum(Job.reserved)
+                temporal Drains: forall j in Job: whenever j.remaining > 0 eventually j.remaining == 0
+                  decreases j.remaining under fair_delivery Tick
+              }
+            }
+            """;
+        var spec = AorgParser.Parse(source);
+        var result = ProofCertifier.Certify(spec, "induction");
+        Assert.True(result.Passed, string.Join("; ", result.Failures));
+        var cert = result.Certificate!;
+        var rank = Assert.Single(cert.Properties, p => p.Kind == "ranked_response");
+        var balance = Assert.Single(cert.Properties, p => p.Kind == "conservation");
+        Assert.True(rank is { Result: "proved", FuzzValidated: false, Ranking.FairDelivery: "Tick" });
+        Assert.True(balance is { Result: "proved", FuzzValidated: false, Ranking: null });
+        Assert.False((balance with { FuzzValidated = true }).IsValidatedUnboundedProof);
+        Assert.Contains(cert.Properties, p => p is { Kind: "response", Engine: "bfs", TriggerCount: 1 });
+        ProofCertifier.Seal(spec, source, cert).VerifyIntegrity(ProofPolicy.DevBfs);
+        var altered = cert with { Properties = cert.Properties.Where(p => p != rank).ToArray() };
+        Assert.Throws<OrgBundleIntegrityException>(() => ProofCertifier.Seal(spec, source, altered).VerifyIntegrity(ProofPolicy.DevBfs));
+
+        var temp = Directory.CreateTempSubdirectory("aorg-mixed-");
+        try
+        {
+            var path = Path.Combine(temp.FullName, "work.aorg");
+            var dir = Path.Combine(temp.FullName, "proof");
+            await File.WriteAllTextAsync(path, source);
+            var output = new StringWriter();
+            Assert.Equal(0, await AorgCliRunner.RunAsync(["prove", path, "--emit-smt", dir, "--no-color"], output, output));
+            Assert.Contains("[ASSUME] Conservation:", output.ToString());
+            Assert.Contains("[ASSUME] Jobs.Drains ranking only:", output.ToString());
+            Assert.Contains("[CONSERVE] Jobs.Balanced: PROVED", output.ToString());
+            Assert.Contains("[RANK]   Jobs.Drains: PROVED", output.ToString());
+            Assert.True(SmtProofArtifacts.Check(spec, dir, 30_000).Passed);
+            using var manifest = JsonDocument.Parse(await File.ReadAllTextAsync(Path.Combine(dir, "manifest.json")));
+            var queries = manifest.RootElement.GetProperty("queries").EnumerateArray().ToList();
+            Assert.Equal(2, queries.Count(q => q.GetProperty("kind").GetString() == "ranked_response"));
+            Assert.Equal(4, queries.Count(q => q.GetProperty("kind").GetString() == "conservation"));
+
+            var guarded = AorgParser.Parse(source.Replace("remaining = 3", "require true remaining = 3"));
+            var report = InductiveInvariantProver.Prove(guarded);
+            Assert.False(report.Passed);
+            Assert.Contains(report.Obligations, o => o.Kind == "ranked_response" && o.Status == InductionStatus.Unsupported);
+            Assert.Contains(report.Obligations, o => o.Kind == "conservation" && o.Holds);
+            var rejected = Path.Combine(temp.FullName, "rejected");
+            Assert.False(SmtProofArtifacts.Export(guarded, rejected, 30_000).Passed);
+            Assert.False(Directory.Exists(rejected));
+        }
+        finally { temp.Delete(true); }
+    }
+
+    [SmtSolverFact]
     public void MixedMonitorsKeepBfsEvidenceSeparateFromConservation()
     {
         var source = Source.Replace("msg Credit", "msg Settled(id: Id, amount: Int) msg Credit")

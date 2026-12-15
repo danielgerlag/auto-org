@@ -324,7 +324,7 @@ conservation Balanced: sum(Sender.debited) == sum(Receiver.credited) + in_transi
 
 `aorg prove examples/Conservation/transfer.aorg --emit-smt transfer-smt` exports one SAT/UNSAT pair per claim and handler, including the rollback branch. Replay with `--check-smt transfer-smt`. Replay regenerates the concrete default checks; they are not SMT derivations. A claim with no handler queries cannot be exported. See [Checking SMT artifacts](#checking-smt-artifacts) for the difference between solver replay and independent proof checking.
 
-A block may also declare recurring response or message precedence under distinct names. `verify --backend induction` checks those monitors with whole-model BFS and conservation with induction. Only the bounded results carry trigger counts; `prove` lists the monitors as bounded-only. A failed monitor prevents certification even if conservation holds.
+A block may also declare recurring response or message precedence under distinct names. `verify --backend induction` checks those monitors with whole-model BFS and conservation with induction. Only the bounded results carry trigger counts. `prove` lists unranked monitors as bounded-only; a [ranked response](#ranked-responses) has its own unbounded obligation and fairness assumption, which conservation does not use. A failed bounded monitor prevents certification even if conservation holds.
 
 **Supported fragment and assumptions:**
 
@@ -336,9 +336,33 @@ In API mode, conservation bundles scope actor state, outboxes, reminders and ing
 
 Use `aorg verify` or `aorg build` **with `--backend induction`** to run bounded checks of the other clauses and then discharge conservation. Direct BFS, domain projection, TLA+ and bounded symbolic backends reject the claim. The certificate records it under its verify block as `kind: "conservation"`, `scope: "unbounded"`, `fuzzValidated: false`. It cannot earn `strict_formal`. .NET `DevBfs` requires explicit matching evidence (still unsigned development trust); Python rejects these bundles. The law, IR and abstraction bind the equation, and the contract includes `REQUIRES:conservation-v1:<IR digest>` so older readers cannot silently erase it and different programs cannot hot-swap onto existing state. Specs without claims keep their legacy encoding.
 
+### Ranked responses
+
+```aorg
+verify Jobs {
+  world_emit Client : Start -> Job
+  temporal Drains: forall j in Job: whenever j.remaining > 0 eventually j.remaining == 0
+    decreases j.remaining under fair_delivery Tick
+}
+```
+
+Run `aorg verify examples/RankedCountdown/countdown.aorg --backend induction`. The example accepts a positive `Start.count` while idle and queues a `Tick` for its own key. Each tick removes one unit of work and queues another tick if needed. BFS explores two keys and counts 0 and 3. The separate `[RANK]` proof covers **every** well-typed input (including `2147483647`), any number of keys and repeated starts, with no search depth or step deadline. It proves the response, not termination of the entire organization.
+
+**Assumption.** `under fair_delivery Tick` means reliable delivery with weak fairness **per key**: a continuously enabled delivery of a fresh queued `Tick` for that key cannot be postponed forever. Commits atomically enqueue their outbox, envelopes have fresh identities, and undelivered messages persist until consumed. Other keys' deliveries do not count. This is stronger than BFS's per-handler fairness and is not inferred from it. The proof assumes serialized turns, stable code and state, and complete typed payloads. A deployment with message loss, a dropping `max_hops` limit, finite resource failures, or indefinite starvation does not meet this contract. Fairness gives no time or step bound; declare `within N steps` on a separate BFS claim.
+
+**Proof rule.** Write `D = P && !Q`. The solver checks all of the following, independently of the bounded input samples:
+
+1. Defaults satisfy every local invariant (across verify blocks) and `!D`. Every handler preserves the local invariants and `D => rank >= 0`. No turn can abort, including through checked Int32 overflow.
+2. Opening `D` must emit a same-key progress message to the unique accepting self-handler. From `D`, every turn establishes `Q` or preserves `D` without increasing the signed rank. Losing `P` alone cannot erase a pending obligation.
+3. A progress delivery from `D` must establish `Q` or strictly decrease the rank and enqueue another same-key message. No other turn can consume the queued message. Thus while pending there is always an enabled delivery. An infinite pending suffix would force infinitely many strict decreases of a natural number, which is impossible.
+
+For non-vacuity the verifier additionally runs a real kernel turn from defaults using a `world_emit` in the declared bounds. It must reach `D` with a matching queued message. No such one-input witness gives `UNKNOWN`, even if a longer prefix might work. A failed inductive check is `NOT INDUCTIVE`, not a reachable violation. Solver uncertainty is `UNKNOWN`. BFS still checks the original response and can report a concrete violation.
+
+**Fragment.** One stateful, non-reentrant `Id`-keyed actor; no agents, roles or domains. Use `Int`/`Bool` state, scalar Boolean/comparison predicates, and one atomic handler per message. Inputs carry the key plus `Int`/`Bool` fields. The progress message carries only the key and is accepted only from the actor itself. Use field assignments, `if`, checked `+`/`-` and same-key self-emits of that message. `require`, stashing, other effects, timers, reminders, calls, reentrancy and unsupported expressions give `UNSUPPORTED` rather than assuming they succeed.
+
 ### What stays bounded
 
-`aorg prove` reports these as bounded-only (covered by layer 3): global `always <expr>` invariants over `correlation_cost`/`correlation_tokens`, `temporal` (`eventually`) liveness properties, and invariants that use constructs the encoding does not support (for example `<var>.escalated`) — those are reported as `UNSUPPORTED`, never as proven.
+`aorg prove` reports global `always <expr>` invariants over `correlation_cost`/`correlation_tokens`, plain `eventually`, unranked responses, deadlines and message precedence as bounded-only. Invariants with unsupported constructs (for example `<var>.escalated`) are `UNSUPPORTED`, never proven.
 
 ### Solver
 
@@ -355,7 +379,9 @@ AORG_SMT_SOLVER=cvc5 aorg prove examples/EnterpriseOrderFlow/order-flow.aorg --c
 
 This is **solver replay**, or a cross-check when the solvers differ, **not proof checking**. Both commands run direct induction from the supplied definition. The checker regenerates the full package and compares the files byte for byte. It never takes a command, path, SMT input or expected result from the manifest. Use the same verifier build and a trusted tool `PATH`. `manifest.json` (`aorg-smt-v1`) binds the parsed definition's `ir_sha256` to the ordered obligation subjects, sites, expected results and SHA-256 digests. This gives integrity relative to regeneration, not a signature or proof of provenance.
 
-Each invariant group (joint induction per actor), guarantee emit site and assumption/exporter pair has two standalone `.smt2` files. First the premises, including enabled hypotheses or peer guarantees, must be **SAT**. Adding a possible violation must give **UNSAT**. This rejects inconsistent premises even when the implication alone would pass; it does not establish reachability of every handler or emit. For example, run `cvc5 order-smt/0000-sat.smt2` and `cvc5 order-smt/0001-unsat.smt2` on your own export. Individual files do not establish completeness.
+Each invariant group (joint induction per actor), ranked response, guarantee emit site and assumption/exporter pair has two standalone `.smt2` files. First the premises, including enabled hypotheses or peer guarantees, must be **SAT**. Adding a possible violation must give **UNSAT**. This rejects inconsistent premises even when the implication alone would pass; it does not establish reachability of every handler or emit. For example, run `cvc5 order-smt/0000-sat.smt2` and `cvc5 order-smt/0001-unsat.smt2` on your own export. Individual files do not establish completeness.
+
+For a ranked response the violation is the disjunction of all initial and per-handler failures. Export and replay rerun the concrete start witness separately. SMT does not prove the scheduler's fairness or the reliability of a deployment.
 
 Artifact mode disables lemma search and rejects `--propose-cmd`. If an invariant needs strengthening, add the suggested lemmas as explicit invariants first. A failed, unknown, unsupported or query-free induction obligation prevents export; bounded-only properties and tag-only notes are outside the package. The artifact options also work with `verify --backend induction`. They do not change certificate policy or proof tiers. With `--json`, stdout remains the induction report; check the exit code and the `[SMT]` message on stderr for the artifact result.
 
@@ -422,12 +448,14 @@ The tier is derived, never chosen. A certificate is `strict_formal` only when ev
 `aorg build --backend induction` runs `aorg prove` after the bounded checks and records an `induction` engine run plus one property result per obligation, with `scope: "unbounded"` and `engine: "induction"`. Invariant obligations are recorded under each `verify` block that declares the invariant, so they line up with the bounded results; contracts are recorded under their `Domain.Contract` name with kind `guarantee` or `assumption`.
 
 - A `VIOLATED` obligation (a real bug) fails the build.
-- Unsupported, unknown, not-inductive and undischarged obligations are recorded as `skipped` for per-actor invariants and contracts. [Conservation](#cross-actor-conservation) is induction-only: a missing or unproved claim fails the build.
+- Unsupported, unknown, not-inductive and undischarged obligations are recorded as `skipped` for per-actor invariants, ranked responses and contracts. [Conservation](#cross-actor-conservation) is induction-only: a missing or unproved claim fails the build.
 - Proved invariants, guarantees and assumptions carry `fuzzValidated`: whether the spec fits the structural allow-list used by the [differential soundness fuzzer](#prover-soundness-fuzzing). This is **not** a claim that the particular spec was fuzzed or that testing proves the encoder sound. `fuzzValidatedFragment` is true when at least one obligation was proved and every proved obligation qualifies. The engine's `detail` lists exclusions.
 
 `InductionFuzzFragment` covers one or more keyed or singleton actors (optionally reentrant), optional agent senders, any number of `verify` blocks and domains (including assume/guarantee contracts), explicit non-overlapping message sources, and timer and reminder handlers. State types are `Int`, `Float`, `Double`, `Bool`, `Str`, `Set<Str>` and `Set<Role>`. Message fields are scalar (`Id`, `Int`, `Float`, `Double`, `Decimal`, `Int64`, `Bool`, `Str`, `Hash`); set-valued payloads and enums remain outside the fragment. The generator includes `first`, `unique`, `utility`, `collect` and `protocol` decisions. Statements are limited to `require`, assignment, `if`, `decide`, `judge`, `extern`, `call`, `emit`, `stash_until`, `request_approval`, `append`, `curate`, `escalate`, and scheduling or cancelling timers and reminders.
 
 Only a proved, fuzz-validated inductive invariant discharges bounded vacuity of the same invariant. It cannot establish temporal progress. Unbounded results never replace a property's bounded result, and a violated result always blocks.
+
+`ranked_response` results record `ranking: { "field": "remaining", "fairDelivery": "Tick" }` separately from the bounded `response` and its trigger count. Proved ranks carry `fuzzValidated: false`; they are informational, never a substitute for BFS evidence. The law, IR and abstraction hashes bind the annotation. Both runtimes check that completed induction results match the ranked declarations.
 
 **Completed engines are not a list of successful obligations.** `aorg build examples/SimpleSupportDesk/desk.aorg --strict --backend induction` reports both an exhaustive finite proof and a fuzz-validated unbounded proof. The fragment covers `Set<Role>` state and memory appends. Add `enum Kind { A, B }` inside the `org` block in a copy: induction still proves the invariant, but the enum puts the spec outside the fragment. The unbounded proof no longer counts toward `strict_formal`; the finite proof still qualifies.
 

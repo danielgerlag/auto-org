@@ -128,6 +128,8 @@ internal static class AssuranceReport
     {
         InductionStatus.Unsupported when kind == "conservation" => "Use the supported conservation fragment; BFS cannot discharge this claim.",
         InductionStatus.NotInductive when kind == "conservation" => "Check fresh-key defaults, consumed amounts and committed outbox entries. This is not a reachable trace.",
+        InductionStatus.Unknown when kind == "ranked_response" => "Check the solver and look for a world input that opens the response and queues the progress message.",
+        InductionStatus.NotInductive when kind == "ranked_response" => "Check the local invariants, same-key delivery and rank on every pending path.",
         InductionStatus.Unsupported => "Use supported constructs for induction or rely only on the bounded check.",
         InductionStatus.Unknown => "Check solver diagnostics and retry `aorg prove` with a larger --timeout-ms.",
         InductionStatus.NotInductive => "Strengthen the invariant or increase --depth to search for a reachable violation.",
@@ -144,6 +146,9 @@ internal static class AssuranceReport
                 output.WriteLine($"  {v.Name}.{p.Name}: no unbounded result (solver unavailable).");
             foreach (var claim in v.ConservationClaims)
                 output.WriteLine($"  {v.Name}.{claim.Name}: no unbounded result (solver unavailable).");
+            foreach (var r in v.Responses ?? [])
+                if (r.Ranking is not null)
+                    output.WriteLine($"  {v.Name}.{r.Name}: no unbounded result (solver unavailable).");
         }
         foreach (var d in spec.Domains)
             foreach (var c in d.ContractList)
@@ -160,6 +165,10 @@ internal static class AssuranceReport
     {
         if (spec.Verifications.Any(v => v.ConservationClaims.Count > 0))
             output.WriteLine("  [ASSUME] Conservation: fresh keys, empty initial transit, enforced ingress, no logical transport loss, fabrication or duplicate delivery.");
+        foreach (var v in spec.Verifications)
+            foreach (var r in v.Responses ?? [])
+                if (r.Ranking is { } rank)
+                    output.WriteLine($"  [ASSUME] {v.Name}.{r.Name} ranking only: reliable, weakly fair delivery of fresh {rank.FairDelivery} self-messages per key.");
         foreach (var fn in spec.ExternFunctions)
             if (fn.Ensures is { } ensures)
                 output.WriteLine($"  [ASSUME] {fn.Name} ensures {AorgSyntax.Print(ensures)}");

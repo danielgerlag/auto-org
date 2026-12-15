@@ -76,7 +76,7 @@ internal sealed class ConservationProver(OrgSpec spec, ConservationDecl claim, S
         var pre = encoder.FreshState(actor, "pre");
         var payload = encoder.FreshPayload(msg, "input");
         var run = encoder.RunHandler(actor, actor.Handlers[index], pre, encoder.Fresh(SSort.Str, "key"), payload,
-            "true", "turn", null, includeRollbacks: true);
+            "true", "turn", null, pruneAborts: false);
         foreach (var site in run.Emits)
         {
             if (site.IllTyped is { } why) throw new EncodingUnsupportedException(why);
@@ -97,7 +97,7 @@ internal sealed class ConservationProver(OrgSpec spec, ConservationDecl claim, S
         Add(claim.Right, after, before, consumedRight);
         var lost = Smt.Not($"(= {Sum(consumedLeft)} {Sum(consumedRight)})");
         var imbalance = Smt.Not($"(= {Sum(before)} {Sum(after)})");
-        var violation = Smt.Or(run.Untrusted, Smt.Ite(run.RolledBack, lost, imbalance));
+        var violation = Smt.Or(run.Untrusted, Smt.Ite(run.Aborts, lost, imbalance));
         artifacts?.Add("conservation", [subject], $"{actor.Name}/handler{index}", script, [], violation);
         script.Assert(violation);
         solver.Reset(produceUnsatCores: false);
@@ -107,7 +107,7 @@ internal sealed class ConservationProver(OrgSpec spec, ConservationDecl claim, S
         {
             case SmtSat.Unsat: return null;
             case SmtSat.Sat:
-                bool aborted = solver.GetValues([run.RolledBack]).Single().TryGetBool(out var b) && b;
+                bool aborted = solver.GetValues([run.Aborts]).Single().TryGetBool(out var b) && b;
                 var cti = new CtiReport(name, Bind(pre), Bind(payload.Fields!), [], Bind(aborted ? pre : run.Final.Fields));
                 return new("conservation", subject, InductionStatus.NotInductive,
                     $"{name}: {(aborted ? "rollback can discard a nonzero input" : "state and outbox deltas do not balance")} for {claim}.", cti);

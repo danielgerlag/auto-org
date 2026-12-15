@@ -189,9 +189,14 @@ public sealed record OrgBundle(
             foreach (var claim in v.ConservationClaims)
                 lawCanonical.Append("CONSERVATION:").Append(v.Name).Append(':').Append(claim.Name).Append(':').Append(claim).Append(newline);
             foreach (var r in v.Responses ?? [])
+            {
                 lawCanonical.Append("RESPONSE:").Append(r.Name).Append(':').Append(r.QuantifierVar).Append(':').Append(r.TargetCollection)
                     .Append(':').Append(LawCanonical.Expr(r.Trigger)).Append(':').Append(LawCanonical.Expr(r.Response))
-                    .Append(':').Append(r.WithinSteps?.ToString(CultureInfo.InvariantCulture)).Append(newline);
+                    .Append(':').Append(r.WithinSteps?.ToString(CultureInfo.InvariantCulture));
+                if (r.Ranking is { } rank)
+                    lawCanonical.Append(":decreases:").Append(rank.Field).Append(":fair_delivery:").Append(rank.FairDelivery);
+                lawCanonical.Append(newline);
+            }
             foreach (var p in v.Precedences ?? [])
                 lawCanonical.Append("PRECEDENCE:").Append(p.Name).Append(':').Append(p.Message).Append(':').Append(p.Prerequisite)
                     .Append(':').Append(string.Join(",", p.Matching)).Append(newline);
@@ -347,6 +352,8 @@ public sealed record OrgBundle(
                 throw new OrgBundleIntegrityException("Conservation needs an induction certificate for this exact IR.");
             if (Spec.Verifications.Any(v => v.HasMonitors) && !MatchesBoundedClaims(evidence))
                 throw new OrgBundleIntegrityException("Bounded property results do not match the verify claims in the IR.");
+            if (!MatchesRankedClaims(evidence))
+                throw new OrgBundleIntegrityException("Ranked response results do not match the verify claims in the IR.");
             foreach (var v in Spec.Verifications)
                 foreach (var claim in v.ConservationClaims)
                     if (!evidence.Properties.Any(p => p.Verify == v.Name && p.Name == claim.Name &&
@@ -481,7 +488,20 @@ public sealed record OrgBundle(
         if ((Spec.Verifications.Any(v => v.HasMonitors) || (cert.Properties ?? []).Any(p => p?.Kind is "response" or "precedence"))
             && !MatchesBoundedClaims(cert))
             errors.Add("bounded property results do not match the verify claims in the IR");
+        if (Spec.Verifications.Any(v => (v.Responses ?? []).Any(r => r is { Ranking: not null, WithinSteps: not null })))
+            errors.Add("ranked responses cannot have step deadlines");
+        if (((cert.Engines ?? []).Any(e => e is { Name: "induction", Completed: true }) ||
+            (cert.Properties ?? []).Any(p => p?.Kind == "ranked_response")) && !MatchesRankedClaims(cert))
+            errors.Add("ranked response results do not match the verify claims in the IR");
         return errors;
+    }
+
+    private bool MatchesRankedClaims(ProofCertificate cert)
+    {
+        var expected = Spec.Verifications.SelectMany(v => (v.Responses ?? [])
+            .Where(r => r.Ranking is not null).Select(r => (v.Name, r.Name, r.Ranking)));
+        var ranked = (cert.Properties ?? []).Where(p => p?.Kind == "ranked_response").Select(p => (p.Verify, p.Name, p.Ranking));
+        return expected.CountBy(c => c).ToHashSet().SetEquals(ranked.CountBy(c => c));
     }
 
     private bool MatchesBoundedClaims(ProofCertificate cert)

@@ -196,7 +196,12 @@ public sealed record PolicyDecl(string Name, IReadOnlyList<PolicyRule> Rules);
 
 public sealed record ExternalEmitSpec(string ExternalName, string MsgType, string TargetActor);
 public sealed record NamedAssertion(string Name, string QuantifierVar, string TargetCollection, Expr Predicate);
-public sealed record ResponseAssertion(string Name, string QuantifierVar, string TargetCollection, Expr Trigger, Expr Response, int? WithinSteps);
+public sealed record ResponseRanking(string Field, string FairDelivery);
+public sealed record ResponseAssertion(string Name, string QuantifierVar, string TargetCollection, Expr Trigger, Expr Response, int? WithinSteps)
+{
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public ResponseRanking? Ranking { get; init; }
+}
 public sealed record PrecedenceAssertion(string Name, string Message, string Prerequisite, IReadOnlyList<string> Matching);
 
 public sealed record ConservationTerm(string Owner, string Field, bool InTransit)
