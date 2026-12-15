@@ -13,39 +13,86 @@ internal abstract record FStmt;
 internal sealed record FSimple(string Text) : FStmt;
 internal sealed record FIf(string Cond, IReadOnlyList<FStmt> Then, IReadOnlyList<FStmt> Else) : FStmt;
 
-internal sealed record FHandler(string Param, string Msg, string From, bool Reentrant, IReadOnlyList<FStmt> Body);
+/// <summary>A message, timer (`Kind == "timer"`), or reminder (`Kind == "reminder"`) handler.</summary>
+internal sealed record FHandler(string Kind, string Param, string Msg, string From, bool Reentrant, IReadOnlyList<FStmt> Body);
+
+internal sealed record FActor(
+    string Name,
+    bool Keyed,
+    bool Reentrant,
+    string StateBlock,
+    IReadOnlyList<FHandler> Handlers);
+
+internal sealed record FAgent(
+    string Name,
+    IReadOnlyList<string> Receives,
+    IReadOnlyList<(string Msg, IReadOnlyList<string> Targets)> Emits);
+
+internal sealed record FContract(string Kind, string Name, string Msg, string QuantVar, string Expr);
+
+internal sealed record FDomain(
+    string Name,
+    IReadOnlyList<string> Actors,
+    IReadOnlyList<string> Agents,
+    IReadOnlyList<string> Imports,
+    IReadOnlyList<string> Exports,
+    IReadOnlyList<FContract> Contracts);
+
+internal sealed record FInvariant(string VerifyName, string Name, string Actor, string QuantVar, string Expr);
 
 internal sealed record FSpec(
     int Seed,
     string Decls,
-    bool ActorReentrant,
-    string StateBlock,
-    IReadOnlyList<FHandler> Handlers,
-    IReadOnlyList<(string Name, string Expr)> Invariants,
-    string? Guarantee,
-    bool ActorListedAsAgent = false)
+    IReadOnlyList<FActor> Actors,
+    IReadOnlyList<FAgent> Agents,
+    IReadOnlyList<FDomain> Domains,
+    IReadOnlyList<FInvariant> Invariants)
 {
     public string Render()
     {
         var sb = new StringBuilder();
         sb.AppendLine($"org Fuzz{(uint)Seed} version \"1.0.0\" {{");
         sb.Append(Decls);
-        sb.AppendLine($"  {(ActorReentrant ? "reentrant " : "")}actor A keyed_by(id: Id) {{");
-        sb.AppendLine($"    state {{ {StateBlock} }}");
-        foreach (var h in Handlers)
+        foreach (var ag in Agents)
         {
-            sb.AppendLine($"    {(h.Reentrant ? "reentrant " : "")}on {h.Param}: {h.Msg} from {h.From} {{");
-            RenderBody(sb, h.Body, 6);
-            sb.AppendLine("    }");
+            sb.Append($"  agent {ag.Name} {{ ");
+            if (ag.Receives.Count > 0) sb.Append($"receives: [{string.Join(", ", ag.Receives)}] ");
+            if (ag.Emits.Count > 0) sb.Append($"emits: [{string.Join(", ", ag.Emits.Select(e => $"{e.Msg} -> {string.Join(" | ", e.Targets)}"))}] ");
+            sb.AppendLine("}");
         }
-        sb.AppendLine("  }");
-        // The actor is sometimes (wrongly) listed under `agents:`: membership is by name, so its emits must still be checked.
-        if (Guarantee is not null)
-            sb.AppendLine($"  domain D {{ {(ActorListedAsAgent ? "agents" : "actors")}: [A] exports: [Out] guarantee G: forall o in Out: {Guarantee} }}");
-        if (Invariants.Count > 0)
+        foreach (var actor in Actors)
         {
-            sb.AppendLine("  verify V {");
-            foreach (var (n, e) in Invariants) sb.AppendLine($"    invariant {n}: always forall a in A: {e}");
+            var keyPart = actor.Keyed ? " keyed_by(id: Id)" : "";
+            sb.AppendLine($"  {(actor.Reentrant ? "reentrant " : "")}actor {actor.Name}{keyPart} {{");
+            sb.AppendLine($"    state {{ {actor.StateBlock} }}");
+            foreach (var h in actor.Handlers)
+            {
+                var re = h.Reentrant ? "reentrant " : "";
+                if (h.Kind is "timer" or "reminder")
+                    sb.AppendLine($"    {re}on {h.Kind} {h.Msg} {{");
+                else
+                    sb.AppendLine($"    {re}on {h.Param}: {h.Msg} from {h.From} {{");
+                RenderBody(sb, h.Body, 6);
+                sb.AppendLine("    }");
+            }
+            sb.AppendLine("  }");
+        }
+        foreach (var d in Domains)
+        {
+            sb.Append($"  domain {d.Name} {{");
+            if (d.Actors.Count > 0) sb.Append($" actors: [{string.Join(", ", d.Actors)}]");
+            if (d.Agents.Count > 0) sb.Append($" agents: [{string.Join(", ", d.Agents)}]");
+            if (d.Imports.Count > 0) sb.Append($" imports: [{string.Join(", ", d.Imports)}]");
+            if (d.Exports.Count > 0) sb.Append($" exports: [{string.Join(", ", d.Exports)}]");
+            foreach (var c in d.Contracts)
+                sb.Append($" {c.Kind} {c.Name}: forall {c.QuantVar} in {c.Msg}: {c.Expr}");
+            sb.AppendLine(" }");
+        }
+        foreach (var grp in Invariants.GroupBy(i => i.VerifyName, StringComparer.Ordinal))
+        {
+            sb.AppendLine($"  verify {grp.Key} {{");
+            foreach (var inv in grp)
+                sb.AppendLine($"    invariant {inv.Name}: always forall {inv.QuantVar} in {inv.Actor}: {inv.Expr}");
             sb.AppendLine("  }");
         }
         sb.AppendLine("}");
@@ -95,9 +142,22 @@ internal sealed class FuzzGenerator(int seed)
 
     private sealed class Scope
     {
-        public List<string> Ints = [], Floats = [], Bools = [], Strs = [];
-        public string? Tags, Long;
-        public Scope Clone() => new() { Ints = [.. Ints], Floats = [.. Floats], Bools = [.. Bools], Strs = [.. Strs], Tags = Tags, Long = Long };
+        public List<string> Ints = [], Floats = [], Bools = [], Strs = [], Sets = [];
+        public string? Long;
+        public Scope Clone() => new() { Ints = [.. Ints], Floats = [.. Floats], Bools = [.. Bools], Strs = [.. Strs], Sets = [.. Sets], Long = Long };
+    }
+
+    private sealed class GenCtx
+    {
+        public required string ActorName { get; init; }
+        public required bool Keyed { get; init; }
+        public required IReadOnlyList<string> PeerActors { get; init; }
+        public string? AgentName { get; init; }
+        public bool HasTimer { get; init; }
+        public bool HasReminder { get; init; }
+        public bool EmitsOut { get; set; }
+        public bool EmitsBridge { get; set; }
+        public bool EmitsBack { get; set; }
     }
 
     private bool P(double p) => _r.NextDouble() < p;
@@ -107,7 +167,7 @@ internal sealed class FuzzGenerator(int seed)
     {
         if (d <= 0 || P(0.35))
         {
-            if (s.Tags is not null && P(0.08)) return $"size({s.Tags})";
+            if (s.Sets.Count > 0 && P(0.10)) return $"size({Pick(s.Sets)})";
             return s.Ints.Count > 0 && P(0.6) ? Pick(s.Ints) : Pick(IntLits);
         }
         string a() => Int(s, d - 1);
@@ -152,8 +212,14 @@ internal sealed class FuzzGenerator(int seed)
                 case 1: return $"({Int(s, 1)} {Pick(Cmp)} {Int(s, 1)})";
                 case 2: return $"({(P(0.15) ? Str(s) : Float(s, 1))} {Pick(Cmp)} {Float(s, 1)})";
                 case 3: return $"({Str(s)} {(P(0.5) ? "==" : "!=")} {Str(s)})";
-                case 4 when s.Tags is not null: return $"({Str(s)} in {s.Tags})";
-                case 5 when s.Tags is not null: return P(0.5) ? $"is_empty({s.Tags})" : P(0.5) ? $"({s.Tags} subset_of {{{Str(s)}, {Str(s)}}})" : $"({{{Str(s)}}} subset_of {s.Tags})";
+                case 4 when s.Sets.Count > 0: return $"({Str(s)} in {Pick(s.Sets)})";
+                case 5 when s.Sets.Count > 0:
+                {
+                    var st = Pick(s.Sets);
+                    return P(0.45) ? $"is_empty({st})"
+                        : P(0.5) ? $"({st} subset_of {{{Str(s)}, {Str(s)}}})"
+                        : $"({{{Str(s)}}} subset_of {st})";
+                }
                 case 6: return P(0.5) ? "true" : "false";
                 default: return $"({Int(s, 1)} {Pick(Cmp)} {Pick(IntLits)})";
             }
@@ -175,6 +241,8 @@ internal sealed class FuzzGenerator(int seed)
         var decls = new StringBuilder();
         decls.AppendLine("  msg M0(id: Id, a: Int, b: Int, f: Float, s: Str, flag: Bool, dv: Double, dc: Decimal)");
         decls.AppendLine("  msg M1(id: Id, a: Int, s: Str, n: Int64)");
+        decls.AppendLine("  msg Bridge(id: Id, v: Int, ok: Bool, s: Str)");
+        decls.AppendLine("  msg Back(id: Id, v: Int, ok: Bool)");
         decls.AppendLine("  msg ApprovalGranted(id: Id, role: Str, payload_hash: Hash)");
         decls.AppendLine("  msg Out(v: Int, ok: Bool)");
         decls.AppendLine("  role Boss { sla: 4h on_timeout -> default_reject }");
@@ -198,69 +266,280 @@ internal sealed class FuzzGenerator(int seed)
         var weight = Pick(new[] { "0.5", "1.0", "1000000000.0", "10000000000000000.0" });
         decls.AppendLine($"  decision U0(p: Int, q: Float) -> Float by utility {{ {(P(0.5) ? $"require p > {Pick(IntLits)} " : "")}maximize {weight} * linear(p, 0.0..100.0) + 0.5 * linear(q, 0.0..1.0) }}");
 
-        var ints = new[] { "0", "0", "1", "-1", "100" };
-        // Defaults are not coerced to the declared type: a whole-number Float/Double default stays an int, and an
-        // Int field with a fractional default starts as a double.
-        var xDefault = P(0.06) ? Pick(new[] { "1.5", "2.0" }) : Pick(ints);
-        var zDefault = P(0.25) ? Pick(new[] { "0", "1" }) : "0.0";
-        var wDefault = P(0.2) ? "0" : "0.0";
-        var state = $"x: Int = {xDefault} y: Int = {Pick(ints)} z: Float = {zDefault} w: Double = {wDefault} b: Bool = {(P(0.5) ? "true" : "false")} " +
-                    $"s: Str = {(P(0.5) ? "\"\"" : "\"A\"")} tags: Set<Str> = {(P(0.7) ? "{}" : "{\"A\"}")}";
-
-        var handlers = new List<FHandler>();
-        bool emits = false;
-        var used = new HashSet<string>(StringComparer.Ordinal);
-        int nh = _r.Next(1, 4);
-        for (int i = 0; i < nh; i++)
+        // `collect` decision returning Set<Str>, with set literals, scalar strings, and optional tunables.
+        var c0 = new StringBuilder("  decision C0(p: Int, q: Int) -> Set<Str> by table(collect) {");
+        int crows = _r.Next(2, 5);
+        for (int i = 0; i < crows; i++)
         {
-            var kind = _r.Next(i == 0 ? 2 : 3);
-            var scope = new Scope { Ints = ["x", "y"], Floats = ["z", "w"], Bools = ["b"], Strs = ["s", "id"], Tags = "tags" };
-            string param, msg, from;
-            if (kind == 2) { param = "g"; msg = "ApprovalGranted"; from = "Boss"; scope.Strs.AddRange(["g.role", "g.payload_hash", "g.id"]); }
-            else if (kind == 0) { param = "m"; msg = "M0"; from = "Ext"; scope.Ints.AddRange(["m.a", "m.b"]); scope.Floats.AddRange(["m.f", "m.dv", "m.dc"]); scope.Strs.AddRange(["m.s", "m.id"]); scope.Bools.Add("m.flag"); }
-            else { param = "m"; msg = "M1"; from = "Ext"; scope.Ints.Add("m.a"); scope.Strs.AddRange(["m.s", "m.id"]); scope.Long = "m.n"; }
-            if (!used.Add(msg)) continue; // one handler per message type (the kernel routes to the first match)
-            var body = Body(scope, 0, ref emits);
-            handlers.Add(new FHandler(param, msg, from, P(0.15), body));
-        }
-
-        var st = new Scope { Ints = ["a.x", "a.y"], Floats = ["a.z", "a.w"], Bools = ["a.b"], Strs = ["a.s"], Tags = "a.tags" };
-        var invs = new List<(string, string)>();
-        int ni = _r.Next(2, 6);
-        for (int i = 0; i < ni; i++)
-        {
-            var e = _r.Next(9) switch
+            var cond = P(0.25) ? $"p > tunable({Pick(new[] { "10.0", "50.0", "150.0" })}, 0.0..100.0)" : Bool(pq, 1);
+            var res = _r.Next(4) switch
             {
-                0 => $"a.x >= {Pick(IntLits)}",
-                1 => "a.x <= a.y",
-                2 => $"a.b implies (a.x > {Pick(IntLits)})",
-                3 => "(\"A\" in a.tags) implies a.b",
-                4 => $"(a.s == \"A\") implies (a.y >= {Pick(IntLits)})",
-                5 => $"a.z >= {Pick(FloatLits)}",
-                6 => $"size(a.tags) <= {_r.Next(0, 3)}",
-                7 => $"a.w {Pick(Cmp)} {Pick(FloatLits)}",
-                _ => Bool(st, 2)
+                0 => $"{{{Pick(StrLits)}}}",
+                1 => $"{{{Pick(StrLits)}, {Pick(StrLits)}}}",
+                2 => Pick(StrLits),
+                _ => Int(pq, 0)
             };
-            invs.Add(($"I{i}", e));
+            c0.Append($" when {cond} => {res}");
+        }
+        decls.AppendLine(c0.Append(" }").ToString());
+
+        // `protocol` decisions: one delegating to C0 (or occasionally D1), one with static approvers.
+        var p0Target = P(0.85) ? "C0(p, q)" : "D1(p)";
+        decls.AppendLine($"  decision P0(p: Int, q: Int) -> Set<Str> by protocol({(P(0.5) ? "all_of" : "any_of")}) {{ approvers: decide {p0Target} }}");
+        decls.AppendLine($"  decision P1(p: Int) -> Set<Str> by protocol({(P(0.5) ? "all_of" : "any_of")}) {{ approvers: {{{(P(0.5) ? "Boss" : "Boss, A")}}} }}");
+
+        // 1 or 2 actors (majority multi-actor so multi-actor & multi-domain A/G are heavily fuzzed).
+        int numActors = P(0.35) ? 1 : 2;
+        var actorNames = numActors == 1 ? new[] { "A" } : new[] { "A", "B" };
+
+        // Optional agent (~45% of specs).
+        var agents = new List<FAgent>();
+        string? agentName = null;
+        if (P(0.45))
+        {
+            agentName = "Ag";
+            var agEmits = new List<(string, IReadOnlyList<string>)> { ("M1", ["A"]) };
+            if (numActors == 2 && P(0.65)) agEmits.Add(("Bridge", ["B"]));
+            if (P(0.35)) agEmits.Add(("Out", ["External"]));
+            agents.Add(new FAgent(agentName, ["M0"], agEmits));
         }
 
-        string? guarantee = null;
-        if (emits)
+        var actors = new List<FActor>();
+        var ctxByActor = new Dictionary<string, GenCtx>(StringComparer.Ordinal);
+        foreach (var name in actorNames)
         {
-            var o = new Scope { Ints = ["o.v"], Bools = ["o.ok"] };
-            guarantee = _r.Next(5) switch
+            bool keyed = P(0.85);
+            bool hasTimer = P(0.45);
+            bool hasReminder = P(0.35);
+            var peers = actorNames.Where(n => n != name).ToList();
+            var ctx = new GenCtx
             {
-                0 => $"o.v >= {Pick(IntLits)}",
-                1 => $"o.ok implies (o.v > {Pick(IntLits)})",
-                2 => "o.v != 2147483647",
-                3 => "(o.v + 1) > o.v",
-                _ => Bool(o, 1)
+                ActorName = name,
+                Keyed = keyed,
+                PeerActors = peers,
+                AgentName = agentName,
+                HasTimer = hasTimer,
+                HasReminder = hasReminder
+            };
+            ctxByActor[name] = ctx;
+
+            var ints = new[] { "0", "0", "1", "-1", "100" };
+            var xDefault = P(0.05) ? Pick(new[] { "1.5", "2.0" }) : Pick(ints);
+            var zDefault = P(0.20) ? Pick(new[] { "0", "1" }) : "0.0";
+            var wDefault = P(0.15) ? "0" : "0.0";
+            var state = $"x: Int = {xDefault} y: Int = {Pick(ints)} z: Float = {zDefault} w: Double = {wDefault} b: Bool = {(P(0.5) ? "true" : "false")} " +
+                        $"s: Str = {(P(0.5) ? "\"\"" : "\"A\"")} tags: Set<Str> = {(P(0.7) ? "{}" : "{\"A\"}")}";
+
+            var handlers = new List<FHandler>();
+            var usedRoutes = new HashSet<(string Msg, string Src)>();
+
+            Scope BaseScope() => new()
+            {
+                Ints = ["x", "y"],
+                Floats = ["z", "w"],
+                Bools = ["b"],
+                Strs = keyed ? ["s", "id"] : ["s"],
+                Sets = ["tags"]
+            };
+
+            // For actor B in a 2-actor spec, always include a handler for Bridge from A (or A | Ext / A | Ag / *).
+            if (name == "B")
+            {
+                var scope = BaseScope();
+                scope.Ints.Add("m.v");
+                scope.Bools.Add("m.ok");
+                scope.Strs.AddRange(["m.s", "m.id"]);
+                var src = _r.Next(10) switch
+                {
+                    < 6 => "A",
+                    < 8 => agentName is not null ? $"A | {agentName}" : "A | Ext",
+                    8 => "A | Ext",
+                    _ => agentName is not null ? $"{agentName} | Ext" : "Ext"
+                };
+                usedRoutes.Add(("Bridge", src));
+                handlers.Add(new FHandler("message", "m", "Bridge", src, P(0.15), Body(scope, 0, ctx)));
+            }
+
+            int nh = _r.Next(1, 4);
+            for (int i = 0; i < nh; i++)
+            {
+                int kind = _r.Next(i == 0 ? 2 : 5);
+                var scope = BaseScope();
+                string param, msg, from;
+                if (kind == 2)
+                {
+                    param = "g"; msg = "ApprovalGranted"; from = "Boss";
+                    scope.Strs.AddRange(["g.role", "g.payload_hash", "g.id"]);
+                }
+                else if (kind == 3 && agentName is not null && name == "A")
+                {
+                    param = "m"; msg = "M1"; from = P(0.7) ? agentName : $"{agentName} | Ext";
+                    scope.Ints.Add("m.a"); scope.Strs.AddRange(["m.s", "m.id"]); scope.Long = "m.n";
+                }
+                else if (kind == 4 && name == "A" && numActors == 2)
+                {
+                    param = "m"; msg = "Back"; from = P(0.8) ? "B" : "B | Ext";
+                    scope.Ints.Add("m.v"); scope.Bools.Add("m.ok"); scope.Strs.Add("m.id");
+                }
+                else if (kind == 0)
+                {
+                    param = "m"; msg = "M0"; from = "Ext";
+                    scope.Ints.AddRange(["m.a", "m.b"]); scope.Floats.AddRange(["m.f", "m.dv", "m.dc"]);
+                    scope.Strs.AddRange(["m.s", "m.id"]); scope.Bools.Add("m.flag");
+                }
+                else
+                {
+                    param = "m"; msg = "M1"; from = "Ext";
+                    scope.Ints.Add("m.a"); scope.Strs.AddRange(["m.s", "m.id"]); scope.Long = "m.n";
+                }
+                if (handlers.Any(h => h.Kind == "message" && h.Msg == msg && SourcesOverlap(h.From, from))) continue;
+                usedRoutes.Add((msg, from));
+                var body = Body(scope, 0, ctx);
+                // Ensure timers/reminders are actually scheduled in at least one message handler so the runtime fires them.
+                if (i == 0 && hasTimer && P(0.75))
+                    body.Add(new FSimple(P(0.5) ? "schedule_timer T0 after 1m" : "schedule_timer T0 after 1m every 5m"));
+                if (i == 0 && hasReminder && P(0.75))
+                    body.Add(new FSimple(P(0.5) ? "schedule_reminder R0 after 1m" : "schedule_reminder R0 after 1m every 5m"));
+                handlers.Add(new FHandler("message", param, msg, from, P(0.15), body));
+            }
+
+            if (hasTimer)
+                handlers.Add(new FHandler("timer", "_tick", "T0", OrgStepKernel.TimerSender, P(0.15), Body(BaseScope(), 0, ctx)));
+            if (hasReminder)
+                handlers.Add(new FHandler("reminder", "_tick", "R0", OrgStepKernel.ReminderSender, P(0.15), Body(BaseScope(), 0, ctx)));
+
+            actors.Add(new FActor(name, keyed, P(0.2), state, handlers));
+        }
+
+        // Invariants across all actors, occasionally split across 2 verify blocks.
+        var invs = new List<FInvariant>();
+        bool twoVerifies = P(0.15);
+        foreach (var actor in actors)
+        {
+            var qv = actor.Name.ToLowerInvariant();
+            var st = new Scope
+            {
+                Ints = [$"{qv}.x", $"{qv}.y"],
+                Floats = [$"{qv}.z", $"{qv}.w"],
+                Bools = [$"{qv}.b"],
+                Strs = [$"{qv}.s"],
+                Sets = [$"{qv}.tags"]
+            };
+            int ni = _r.Next(2, numActors == 1 ? 6 : 4);
+            for (int i = 0; i < ni; i++)
+            {
+                var e = _r.Next(9) switch
+                {
+                    0 => $"{qv}.x >= {Pick(IntLits)}",
+                    1 => $"{qv}.x <= {qv}.y",
+                    2 => $"{qv}.b implies ({qv}.x > {Pick(IntLits)})",
+                    3 => $"(\"A\" in {qv}.tags) implies {qv}.b",
+                    4 => $"({qv}.s == \"A\") implies ({qv}.y >= {Pick(IntLits)})",
+                    5 => $"{qv}.z >= {Pick(FloatLits)}",
+                    6 => $"size({qv}.tags) <= {_r.Next(0, 3)}",
+                    7 => $"{qv}.w {Pick(Cmp)} {Pick(FloatLits)}",
+                    _ => Bool(st, 2)
+                };
+                var vName = twoVerifies && P(0.4) ? "V1" : "V";
+                invs.Add(new FInvariant(vName, $"I{actor.Name}{i}", actor.Name, qv, e));
+            }
+        }
+
+        // Domains and assume/guarantee contracts.
+        var domains = new List<FDomain>();
+        string MsgPred(string msgVar, bool hasStr)
+        {
+            var s = new Scope { Ints = [$"{msgVar}.v"], Bools = [$"{msgVar}.ok"], Strs = hasStr ? [$"{msgVar}.s"] : [] };
+            return _r.Next(6) switch
+            {
+                0 => $"{msgVar}.v >= {Pick(IntLits)}",
+                1 => $"{msgVar}.ok implies ({msgVar}.v > {Pick(IntLits)})",
+                2 => $"{msgVar}.v != 2147483647",
+                3 => $"({msgVar}.v + 1) > {msgVar}.v",
+                4 when hasStr => $"({msgVar}.s == \"A\") implies ({msgVar}.v >= 0)",
+                _ => Bool(s, 1)
             };
         }
-        return new FSpec(seed, decls.ToString(), P(0.2), state, handlers, invs, guarantee, guarantee is not null && P(0.2));
+
+        if (numActors == 1)
+        {
+            if (ctxByActor["A"].EmitsOut || (agentName is not null && P(0.3)))
+            {
+                bool asAgent = P(0.15);
+                var dActors = asAgent ? Array.Empty<string>() : new[] { "A" };
+                var dAgents = new List<string>();
+                if (asAgent) dAgents.Add("A");
+                if (agentName is not null && P(0.35)) dAgents.Add(agentName);
+                domains.Add(new FDomain("D0", dActors, dAgents, [], ["Out"],
+                    [new FContract("guarantee", "G0", "Out", "o", MsgPred("o", false))]));
+            }
+        }
+        else
+        {
+            // Two-domain assume/guarantee setup.
+            var d0Exports = new List<string>();
+            var d0Imports = new List<string>();
+            var d0Contracts = new List<FContract>();
+            var d1Exports = new List<string>();
+            var d1Imports = new List<string>();
+            var d1Contracts = new List<FContract>();
+
+            if (ctxByActor["A"].EmitsBridge || P(0.5))
+            {
+                d0Exports.Add("Bridge");
+                var gBridge = MsgPred("m", true);
+                d0Contracts.Add(new FContract("guarantee", "GBridge", "Bridge", "m", gBridge));
+
+                d1Imports.Add("Bridge");
+                var aBridge = P(0.55) ? gBridge : P(0.5) ? $"({gBridge}) || false" : MsgPred("m", true);
+                d1Contracts.Add(new FContract("assume", "ABridge", "Bridge", "m", aBridge));
+            }
+
+            if (ctxByActor["B"].EmitsBack && P(0.6))
+            {
+                d1Exports.Add("Back");
+                var gBack = MsgPred("m", false);
+                d1Contracts.Add(new FContract("guarantee", "GBack", "Back", "m", gBack));
+
+                d0Imports.Add("Back");
+                var aBack = P(0.6) ? gBack : MsgPred("m", false);
+                d0Contracts.Add(new FContract("assume", "ABack", "Back", "m", aBack));
+            }
+
+            if (ctxByActor["B"].EmitsOut)
+            {
+                d1Exports.Add("Out");
+                d1Contracts.Add(new FContract("guarantee", "GOut", "Out", "o", MsgPred("o", false)));
+            }
+            if (ctxByActor["A"].EmitsOut)
+            {
+                d0Exports.Add("Out");
+                d0Contracts.Add(new FContract("guarantee", "GOutA", "Out", "o", MsgPred("o", false)));
+            }
+
+            if (d0Contracts.Count > 0 || d1Contracts.Count > 0)
+            {
+                bool aAsAgent = P(0.1);
+                var d0Actors = aAsAgent ? Array.Empty<string>() : new[] { "A" };
+                var d0Agents = new List<string>();
+                if (aAsAgent) d0Agents.Add("A");
+                if (agentName is not null && P(0.25)) d0Agents.Add(agentName);
+                domains.Add(new FDomain("D0", d0Actors, d0Agents, d0Imports, d0Exports, d0Contracts));
+                domains.Add(new FDomain("D1", ["B"], [], d1Imports, d1Exports, d1Contracts));
+            }
+        }
+
+        return new FSpec(seed, decls.ToString(), actors, agents, domains, invs);
     }
 
-    private List<FStmt> Body(Scope s, int depth, ref bool emits)
+    private static bool SourcesOverlap(string a, string b)
+    {
+        var sa = a.Split('|', StringSplitOptions.TrimEntries);
+        var sb = b.Split('|', StringSplitOptions.TrimEntries);
+        return sa.Contains("*") || sb.Contains("*") || sa.Intersect(sb, StringComparer.Ordinal).Any();
+    }
+
+    private List<FStmt> Body(Scope s, int depth, GenCtx ctx)
     {
         var list = new List<FStmt>();
         int n = _r.Next(1, depth == 0 ? 7 : 3);
@@ -270,24 +549,27 @@ internal sealed class FuzzGenerator(int seed)
             bool top = depth == 0;
             // Int64 payloads are ints in the int range and longs (computed in doubles) beyond it.
             if (s.Long is not null && P(0.03)) { list.Add(new FSimple($"require {s.Long} {Pick(Cmp)} {Pick(IntLits)}")); continue; }
-            if (k < 14) list.Add(new FSimple($"require {Bool(s, 2)}"));
-            else if (k < 22) list.Add(new FSimple($"x = {Int(s, 2)}"));
-            else if (k < 30) list.Add(new FSimple($"y = {Int(s, 2)}"));
-            else if (k < 32) list.Add(new FSimple($"z = {Float(s, 2)}"));
-            else if (k < 34) list.Add(new FSimple($"w = {Float(s, 2)}"));
-            else if (k < 40) list.Add(new FSimple($"b = {Bool(s, 2)}"));
-            else if (k < 43) list.Add(new FSimple($"s = {Str(s)}"));
-            else if (k < 49) list.Add(new FSimple($"tags += {Str(s)}"));
-            else if (k < 60 && depth < 2)
+            if (k < 13) list.Add(new FSimple($"require {Bool(s, 2)}"));
+            else if (k < 20) list.Add(new FSimple($"x = {Int(s, 2)}"));
+            else if (k < 27) list.Add(new FSimple($"y = {Int(s, 2)}"));
+            else if (k < 29) list.Add(new FSimple($"z = {Float(s, 2)}"));
+            else if (k < 31) list.Add(new FSimple($"w = {Float(s, 2)}"));
+            else if (k < 36) list.Add(new FSimple($"b = {Bool(s, 2)}"));
+            else if (k < 39) list.Add(new FSimple($"s = {Str(s)}"));
+            else if (k < 44) list.Add(new FSimple($"tags += {Str(s)}"));
+            else if (k < 47 && s.Sets.Count > 1) list.Add(new FSimple($"tags = {Pick(s.Sets.Where(x => x != "tags").ToList())}"));
+            else if (k < 56 && depth < 2)
             {
                 var cond = Bool(s, 2);
-                var t = Body(s.Clone(), depth + 1, ref emits);
-                var e = P(0.6) ? Body(s.Clone(), depth + 1, ref emits) : [];
+                var t = Body(s.Clone(), depth + 1, ctx);
+                var e = P(0.6) ? Body(s.Clone(), depth + 1, ctx) : [];
                 list.Add(new FIf(cond, t, e));
             }
-            else if (k < 65 && top) { var v = Local("d"); list.Add(new FSimple($"let {v} = decide D0({Int(s, 1)}, {Int(s, 1)}{(P(0.15) ? $", {Int(s, 1)}" : "")})")); s.Ints.Add(v); }
-            else if (k < 68 && top) { var v = Local("c"); list.Add(new FSimple($"let {v} = decide D1({Int(s, 1)})")); s.Strs.Add(v); }
-            else if (k < 70 && top) { var v = Local("u"); list.Add(new FSimple($"let {v} = decide U0({Int(s, 1)}, {Float(s, 1)})")); s.Floats.Add(v); }
+            else if (k < 60 && top) { var v = Local("d"); list.Add(new FSimple($"let {v} = decide D0({Int(s, 1)}, {Int(s, 1)}{(P(0.15) ? $", {Int(s, 1)}" : "")})")); s.Ints.Add(v); }
+            else if (k < 62 && top) { var v = Local("c"); list.Add(new FSimple($"let {v} = decide D1({Int(s, 1)})")); s.Strs.Add(v); }
+            else if (k < 64 && top) { var v = Local("u"); list.Add(new FSimple($"let {v} = decide U0({Int(s, 1)}, {Float(s, 1)})")); s.Floats.Add(v); }
+            else if (k < 68 && top) { var v = Local("cs"); list.Add(new FSimple($"let {v} = decide C0({Int(s, 1)}, {Int(s, 1)})")); s.Sets.Add(v); }
+            else if (k < 71 && top) { var v = Local("ps"); list.Add(new FSimple($"let {v} = decide {(P(0.6) ? $"P0({Int(s, 1)}, {Int(s, 1)})" : $"P1({Int(s, 1)})")}")); s.Sets.Add(v); }
             else if (k < 75 && top)
             {
                 var v = Local("j");
@@ -295,12 +577,48 @@ internal sealed class FuzzGenerator(int seed)
                 s.Floats.AddRange([$"{v}.risk", $"{v}.kind.confidence", $"{v}.grade.score", $"{v}.grade.confidence"]);
                 s.Strs.AddRange([$"{v}.kind.value", $"{v}.status"]);
             }
-            else if (k < 81 && top) { var v = Local("e"); list.Add(new FSimple($"let {v} = extern {(P(0.6) ? "E0" : "E1")}({Int(s, 1)})")); s.Ints.Add(v); }
-            else if (k < 84 && top) { var v = Local("t"); list.Add(new FSimple($"let {v} = call T0.get({Int(s, 1)})")); s.Ints.Add(v); }
-            else if (k < 86) list.Add(new FSimple($"call T1.fire({Int(s, 1)})"));
-            else if (k < 93) { emits = true; list.Add(new FSimple($"emit Out({Int(s, 2)}, {Bool(s, 1)}) -> External")); }
-            else if (k < 96) list.Add(new FSimple($"stash_until {Bool(s, 1)}"));
-            else list.Add(new FSimple("request_approval {Boss} on_hash id"));
+            else if (k < 79 && top) { var v = Local("e"); list.Add(new FSimple($"let {v} = extern {(P(0.6) ? "E0" : "E1")}({Int(s, 1)})")); s.Ints.Add(v); }
+            else if (k < 81 && top) { var v = Local("t"); list.Add(new FSimple($"let {v} = call T0.get({Int(s, 1)})")); s.Ints.Add(v); }
+            else if (k < 83) list.Add(new FSimple($"call T1.fire({Int(s, 1)})"));
+            else if (k < 91)
+            {
+                var idExpr = ctx.Keyed ? "id" : "\"k1\"";
+                if (ctx.ActorName == "A" && ctx.PeerActors.Contains("B") && P(0.55))
+                {
+                    ctx.EmitsBridge = true;
+                    // Occasionally emit an ill-typed Bridge payload (wrong type or missing arg) to test CollectIllTypedMessages.
+                    if (P(0.04)) list.Add(new FSimple($"emit Bridge({idExpr}, {Str(s)}, {Bool(s, 1)}, {Str(s)}) -> B"));
+                    else if (P(0.03)) list.Add(new FSimple($"emit Bridge({idExpr}, {Int(s, 1)}) -> B"));
+                    else list.Add(new FSimple($"emit Bridge({idExpr}, {Int(s, 2)}, {Bool(s, 1)}, {Str(s)}) -> B"));
+                }
+                else if (ctx.ActorName == "B" && ctx.PeerActors.Contains("A") && P(0.35))
+                {
+                    ctx.EmitsBack = true;
+                    list.Add(new FSimple($"emit Back({idExpr}, {Int(s, 2)}, {Bool(s, 1)}) -> A"));
+                }
+                else if (ctx.AgentName is not null && P(0.20))
+                {
+                    list.Add(new FSimple($"emit M0({idExpr}, {Int(s, 1)}, {Int(s, 1)}, {Float(s, 1)}, {Str(s)}, {Bool(s, 1)}, {Float(s, 1)}, {Float(s, 1)}) -> {ctx.AgentName}"));
+                }
+                else
+                {
+                    ctx.EmitsOut = true;
+                    list.Add(new FSimple($"emit Out({Int(s, 2)}, {Bool(s, 1)}) -> External"));
+                }
+            }
+            else if (k < 95 && (ctx.HasTimer || ctx.HasReminder))
+            {
+                if (ctx.HasTimer && (!ctx.HasReminder || P(0.5)))
+                    list.Add(new FSimple(P(0.7) ? (P(0.5) ? "schedule_timer T0 after 1m" : "schedule_timer T0 after 1m every 5m") : "cancel_timer T0"));
+                else
+                    list.Add(new FSimple(P(0.7) ? (P(0.5) ? "schedule_reminder R0 after 1m" : "schedule_reminder R0 after 1m every 5m") : "cancel_reminder R0"));
+            }
+            else if (k < 97) list.Add(new FSimple($"stash_until {Bool(s, 1)}"));
+            else
+            {
+                var rolesExpr = s.Sets.Count > 1 && P(0.4) ? Pick(s.Sets) : "{Boss}";
+                list.Add(new FSimple($"request_approval {rolesExpr} on_hash {(ctx.Keyed ? "id" : "\"k1\"")}"));
+            }
         }
         return list;
     }
@@ -312,14 +630,21 @@ internal sealed class FuzzGenerator(int seed)
 // Concrete executor over the real OrgStepKernel
 // ======================================================================================================
 
-internal sealed record FuzzClaim(string Kind, string Subject, string QuantVar, Expr Predicate);
+/// <summary>
+/// A proved claim to check against concrete executions:
+/// - `invariant` / `lemma`: checked on <see cref="Owner"/> (actor name) state after initial and every committed/stashed turn.
+/// - `guarantee`: checked on <see cref="MsgType"/> emitted by any member of <see cref="Owner"/> (domain name).
+/// - `assumption`: checked on <see cref="MsgType"/> emitted by any member of a peer domain exporting <see cref="MsgType"/>.
+/// </summary>
+internal sealed record FuzzClaim(string Kind, string Subject, string Owner, string? MsgType, string QuantVar, Expr Predicate);
 
 internal sealed record FuzzBreak(FuzzClaim Claim, string Detail, IReadOnlyList<string> Trace);
 
 /// <summary>
-/// Executes random message sequences through <see cref="OrgStepKernel"/> the way OrgFabricEngine does: one turn at a
-/// time per key, except reentrant turns, which release the actor across pre-commit effects and are rebased onto the
-/// latest committed state before resuming. Payloads, judge/extern/tool results and tunable overrides are demonic.
+/// Executes random multi-actor, timer/reminder, and demonic-agent sequences through <see cref="OrgStepKernel"/> the way
+/// OrgFabricEngine does: one turn at a time per (actor, key), except reentrant turns, which release the actor across
+/// pre-commit effects and are rebased onto the latest committed state before resuming. Payloads, judge/extern/tool
+/// results, agent emissions and tunable overrides are demonic.
 /// </summary>
 internal sealed class FuzzExecutor
 {
@@ -338,19 +663,32 @@ internal sealed class FuzzExecutor
     private static readonly string[] StrPool = ["A", "B", "", "k1", "k2", "Boss", "zz", "True", "2.5", "-0", "1e400", "NaN", "abc"];
 
     private readonly OrgSpec _spec;
-    private readonly ActorDecl _actor;
+    private readonly Dictionary<string, ActorDecl> _actors;
+    private readonly Dictionary<string, AgentDecl> _agents;
     private readonly IReadOnlyList<FuzzClaim> _claims;
     private readonly Dictionary<string, MsgDecl> _msgs;
     private readonly Dictionary<string, JudgeDecl> _judges;
+    private readonly Dictionary<string, string> _domainOf;
+    private readonly Dictionary<string, HashSet<string>> _domainExports;
     private readonly List<(string Key, double Min, double Max)> _tunables = [];
+    private readonly HashSet<string> _internalNames;
 
     public FuzzExecutor(OrgSpec spec, IReadOnlyList<FuzzClaim> claims)
     {
         _spec = spec with { Verifications = [] }; // no runtime invariant rollback: proofs must not depend on it
-        _actor = spec.Actors.Single();
+        _actors = spec.Actors.ToDictionary(a => a.Name, StringComparer.Ordinal);
+        _agents = spec.Agents.ToDictionary(a => a.Name, StringComparer.Ordinal);
+        _internalNames = _actors.Keys.Concat(_agents.Keys).ToHashSet(StringComparer.Ordinal);
         _claims = claims;
         _msgs = spec.Messages.ToDictionary(m => m.Name, StringComparer.Ordinal);
         _judges = spec.Judges.ToDictionary(j => j.Name, StringComparer.Ordinal);
+        _domainOf = new(StringComparer.Ordinal);
+        _domainExports = new(StringComparer.Ordinal);
+        foreach (var d in spec.Domains)
+        {
+            _domainExports[d.Name] = d.ExportsMsgs.ToHashSet(StringComparer.Ordinal);
+            foreach (var m in d.Actors.Concat(d.Agents)) _domainOf.TryAdd(m, d.Name);
+        }
         foreach (var d in spec.Decisions)
         {
             var exprs = d.Utility is not null
@@ -362,7 +700,7 @@ internal sealed class FuzzExecutor
         }
     }
 
-    private sealed record Suspended(OrgStepKernel.TurnSession Session, NeedPreCommitEffect Need, string Label);
+    private sealed record Suspended(string ActorName, string Key, OrgStepKernel.TurnSession Session, NeedPreCommitEffect Need, string Label);
 
     /// <summary>Runs one random execution; returns the first claim it breaks, if any.</summary>
     public FuzzBreak? Run(int seed, int steps)
@@ -378,17 +716,37 @@ internal sealed class FuzzExecutor
             trace.Add("tunables " + string.Join(", ", overrides.Select(kv => $"{kv.Key}={Fmt(kv.Value)}")));
         }
         var kernel = new OrgStepKernel(_spec, overrides);
-        var key = r.NextDouble() < 0.5 ? "k1" : "k2";
-        var state = ActorInstanceState.CreateInitial(_actor);
-        var initialBreak = CheckState(state, "initial state", trace);
-        if (initialBreak is not null) return initialBreak;
+        var defaultKey = r.NextDouble() < 0.5 ? "k1" : "k2";
+
+        var states = new Dictionary<(string Actor, string Key), ActorInstanceState>();
+        ActorInstanceState GetState(ActorDecl actor, string key)
+        {
+            var k = (actor.Name, key);
+            if (!states.TryGetValue(k, out var st))
+            {
+                st = ActorInstanceState.CreateInitial(actor);
+                states[k] = st;
+            }
+            return st;
+        }
+
+        // Check initial state of every actor.
+        foreach (var actor in _spec.Actors)
+        {
+            var initKey = actor.KeyBy is null ? OrgStepKernel.SingletonKey : defaultKey;
+            var initState = GetState(actor, initKey);
+            var initialBreak = CheckState(actor.Name, initState, $"initial state of {actor.Name}", trace);
+            if (initialBreak is not null) return initialBreak;
+        }
 
         var suspended = new List<Suspended>();
         var pending = new Queue<OrgEnvelope>();
         var sent = new List<OrgEnvelope>();
+        var activeTimers = new Dictionary<(string Actor, string Key, string Name), bool>();
+        var activeReminders = new Dictionary<(string Actor, string Key, string Name), bool>();
         int envSeq = 0;
 
-        FuzzBreak? Drive(OrgStepKernel.TurnSession session, Func<StepOutcome> first, string label, bool reentrant)
+        FuzzBreak? Drive(ActorDecl actor, string key, OrgStepKernel.TurnSession session, Func<StepOutcome> first, string label, bool reentrant)
         {
             // Evaluation errors that escape the kernel (e.g. an overflowing `ensures`) fail the turn, as in the engine.
             StepOutcome? Step(Func<StepOutcome> f)
@@ -408,24 +766,49 @@ internal sealed class FuzzExecutor
                     case NeedPreCommitEffect need:
                         if (reentrant && r.NextDouble() < 0.7)
                         {
-                            suspended.Add(new Suspended(session, need, label));
+                            suspended.Add(new Suspended(actor.Name, key, session, need, label));
                             trace.Add($"  {label}: suspended at {Describe(need.Effect)}");
                             return null;
                         }
                         var res = EffectResult(r, need.Effect);
                         trace.Add($"  {label}: {Describe(need.Effect)} -> {Fmt(res)}");
-                        if (reentrant) session.RebaseState(state);
+                        if (reentrant) session.RebaseState(GetState(actor, key));
                         outcome = Step(() => session.Resume(need.ContinuationId, res));
                         continue;
                     case Committed c:
-                        state = c.NewState;
-                        trace.Add($"  {label}: COMMITTED {Fmt(state.Fields)}{(c.Outbox.OfType<EmitMessageOutbox>().Any() ? " emits " + string.Join("; ", c.Outbox.OfType<EmitMessageOutbox>().Select(e => Fmt(e.Payload))) : "")}");
+                        states[(actor.Name, key)] = c.NewState;
+                        var emitDescs = c.Outbox.OfType<EmitMessageOutbox>().Select(e => $"{e.MsgType}{Fmt(e.Payload)}->{e.Target}").ToList();
+                        trace.Add($"  {label}: COMMITTED {actor.Name}[{key}]={Fmt(c.NewState.Fields)}{(emitDescs.Count > 0 ? " emits " + string.Join("; ", emitDescs) : "")}");
                         foreach (var e in c.UnstashedToReplay) pending.Enqueue(e);
-                        return CheckState(state, label, trace) ?? CheckEmits(c.Outbox, label, trace);
+                        foreach (var eff in c.Outbox)
+                        {
+                            switch (eff)
+                            {
+                                case EmitMessageOutbox em:
+                                    var brEmit = CheckEmit(actor.Name, em.MsgType, em.Payload, label, trace);
+                                    if (brEmit is not null) return brEmit;
+                                    if (_actors.ContainsKey(em.Target))
+                                        pending.Enqueue(new OrgEnvelope($"e{envSeq++}", "c1", actor.Name, em.Target, em.MsgType, new Dictionary<string, object?>(em.Payload, StringComparer.Ordinal)));
+                                    break;
+                                case ScheduleTimerOutbox st:
+                                    activeTimers[(actor.Name, key, st.TimerName)] = st.EveryDuration is not null;
+                                    break;
+                                case CancelTimerOutbox ct:
+                                    activeTimers.Remove((actor.Name, key, ct.TimerName));
+                                    break;
+                                case ScheduleReminderOutbox sr:
+                                    activeReminders[(actor.Name, key, sr.ReminderName)] = sr.EveryDuration is not null;
+                                    break;
+                                case CancelReminderOutbox cr:
+                                    activeReminders.Remove((actor.Name, key, cr.ReminderName));
+                                    break;
+                            }
+                        }
+                        return CheckState(actor.Name, c.NewState, label, trace);
                     case Stashed s:
-                        state = s.UpdatedState;
+                        states[(actor.Name, key)] = s.UpdatedState;
                         trace.Add($"  {label}: stashed");
-                        return CheckState(state, label, trace);
+                        return CheckState(actor.Name, s.UpdatedState, label, trace);
                     default:
                         trace.Add($"  {label}: {outcome.GetType().Name}{(outcome is ContractViolation cv ? $" {cv.Code}" : "")}");
                         return null;
@@ -434,61 +817,159 @@ internal sealed class FuzzExecutor
             return null;
         }
 
+        // Precompute external/role message sources we can inject (agent emissions go through agentRoutes).
+        var externalHandlers = _spec.Actors
+            .SelectMany(a => a.Handlers.Where(h => h.HandlerKind == "message").Select(h => (Actor: a, Handler: h)))
+            .Where(x => x.Handler.AllowedSources.Any(src => src == "*" || !_internalNames.Contains(src)))
+            .ToList();
+        var agentRoutes = _spec.Agents
+            .SelectMany(ag => ag.Emits.SelectMany(er => er.Targets.Select(t => (Agent: ag, MsgType: er.MsgType, Target: t))))
+            .ToList();
+
         for (int step = 0; step < steps * 4 && (step < steps || suspended.Count > 0); step++)
         {
-            FuzzBreak? br;
+            FuzzBreak? br = null;
             if (suspended.Count > 0 && (step >= steps || r.NextDouble() < 0.45))
             {
                 var f = suspended[r.Next(suspended.Count)];
                 suspended.Remove(f);
+                var actor = _actors[f.ActorName];
                 var res = EffectResult(r, f.Need.Effect);
-                trace.Add($"  {f.Label}: resume {Describe(f.Need.Effect)} -> {Fmt(res)} (rebased onto {Fmt(state.Fields)})");
-                f.Session.RebaseState(state);
-                br = Drive(f.Session, () => f.Session.Resume(f.Need.ContinuationId, res), f.Label, reentrant: true);
+                var cur = GetState(actor, f.Key);
+                trace.Add($"  {f.Label}: resume {Describe(f.Need.Effect)} -> {Fmt(res)} (rebased onto {Fmt(cur.Fields)})");
+                f.Session.RebaseState(cur);
+                br = Drive(actor, f.Key, f.Session, () => f.Session.Resume(f.Need.ContinuationId, res), f.Label, reentrant: true);
             }
-            else
+            else if ((activeTimers.Count > 0 || activeReminders.Count > 0) && r.NextDouble() < 0.25)
             {
-                OrgEnvelope env;
-                if (pending.Count > 0 && r.NextDouble() < 0.6) env = pending.Dequeue();
-                else if (sent.Count > 0 && r.NextDouble() < 0.05) env = sent[r.Next(sent.Count)];
-                else
-                {
-                    var h = _actor.Handlers[r.Next(_actor.Handlers.Count)];
-                    env = new OrgEnvelope($"e{envSeq++}", "c1", h.AllowedSources[0], _actor.Name, h.MsgType, Payload(r, h, key));
-                    // Like runtime dispatch: restore declared types; a payload they can't hold never reaches the kernel.
-                    try { env = OrgValueTypes.CoerceEnvelope(env, _msgs); }
-                    catch (OrgValueTypeException ex)
-                    {
-                        trace.Add($"ingress rejects {env.MsgType}{Fmt(env.Payload)}: {ex.Message}");
-                        continue;
-                    }
-                    sent.Add(env);
-                }
-                var handler = _actor.Handlers.First(h => h.MsgType == env.MsgType && h.AllowedSources.Contains(env.Sender));
-                var label = $"turn {env.EnvelopeId} {env.MsgType}{Fmt(env.Payload)}";
+                bool fireTimer = activeTimers.Count > 0 && (activeReminders.Count == 0 || r.NextDouble() < 0.5);
+                var dict = fireTimer ? activeTimers : activeReminders;
+                var picked = dict.ElementAt(r.Next(dict.Count));
+                var (aname, key, tickName) = picked.Key;
+                if (!picked.Value) dict.Remove(picked.Key); // non-repeating
+                var actor = _actors[aname];
+                var msgType = fireTimer ? OrgStepKernel.TimerMsgType(tickName) : OrgStepKernel.ReminderMsgType(tickName);
+                var sender = fireTimer ? OrgStepKernel.TimerSender : OrgStepKernel.ReminderSender;
+                var handler = actor.Handlers.FirstOrDefault(h => h.MsgType == msgType && h.AllowedSources.Contains(sender));
+                if (handler is null) continue;
+                var tickPayload = new Dictionary<string, object?>(StringComparer.Ordinal);
+                if (actor.KeyBy is not null) tickPayload[actor.KeyBy.Name] = key;
+                var env = new OrgEnvelope($"t{envSeq++}", "c1", sender, actor.Name, msgType, tickPayload);
+                var label = $"turn {env.EnvelopeId} {actor.Name}[{key}] on {(fireTimer ? "timer" : "reminder")} {tickName}";
                 trace.Add(label);
-                var session = kernel.BeginTurn(_actor, key, state, env);
-                br = Drive(session, session.Advance, label, _actor.IsReentrant || handler.IsReentrant);
+                var session = kernel.BeginTurn(actor, key, GetState(actor, key), env);
+                br = Drive(actor, key, session, session.Advance, label, actor.IsReentrant || handler.IsReentrant);
+            }
+            else if (pending.Count > 0 && r.NextDouble() < 0.65)
+            {
+                var env = pending.Dequeue();
+                if (!_actors.TryGetValue(env.Target, out var actor)) continue;
+                // Like runtime dispatch: restore declared types; a payload they can't hold never reaches the kernel.
+                try { env = OrgValueTypes.CoerceEnvelope(env, _msgs); }
+                catch (OrgValueTypeException ex)
+                {
+                    trace.Add($"dispatch rejects {env.Sender}->{env.Target} {env.MsgType}{Fmt(env.Payload)}: {ex.Message}");
+                    continue;
+                }
+                ActorHandler handler;
+                try { handler = kernel.AuthorizeInboundRoute(actor, env); }
+                catch (OrgAclDeniedException) { trace.Add($"ACL denied {env.Sender}->{env.Target}:{env.MsgType}"); continue; }
+                var key = OrgStepKernel.ResolveEntityKey(actor, env.Payload);
+                var label = $"turn {env.EnvelopeId} {env.Sender}->{actor.Name}[{key}] {env.MsgType}{Fmt(env.Payload)}";
+                trace.Add(label);
+                var session = kernel.BeginTurn(actor, key, GetState(actor, key), env);
+                br = Drive(actor, key, session, session.Advance, label, actor.IsReentrant || handler.IsReentrant);
+            }
+            else if (agentRoutes.Count > 0 && r.NextDouble() < 0.25)
+            {
+                var (ag, msgType, target) = Pick(r, agentRoutes);
+                var targetActor = _actors.GetValueOrDefault(target);
+                var payload = PayloadForMsg(r, msgType, targetActor, defaultKey, ag.Name);
+                var env = new OrgEnvelope($"a{envSeq++}", "c1", ag.Name, target, msgType, payload);
+                // Agent payloads are coerced to the declared schema by the runtime boundary.
+                try { env = OrgValueTypes.CoerceEnvelope(env, _msgs); }
+                catch (OrgValueTypeException ex)
+                {
+                    trace.Add($"agent {ag.Name} emit rejected {env.MsgType}{Fmt(env.Payload)}: {ex.Message}");
+                    continue;
+                }
+                var label = $"agent {ag.Name}->{target} {env.MsgType}{Fmt(env.Payload)}";
+                trace.Add(label);
+                br = CheckEmit(ag.Name, env.MsgType, env.Payload, label, trace);
+                if (br is not null) return br;
+                if (targetActor is not null)
+                {
+                    ActorHandler handler;
+                    try { handler = kernel.AuthorizeInboundRoute(targetActor, env); }
+                    catch (OrgAclDeniedException) { continue; }
+                    var key = OrgStepKernel.ResolveEntityKey(targetActor, env.Payload);
+                    var session = kernel.BeginTurn(targetActor, key, GetState(targetActor, key), env);
+                    br = Drive(targetActor, key, session, session.Advance, label, targetActor.IsReentrant || handler.IsReentrant);
+                }
+            }
+            else if (sent.Count > 0 && r.NextDouble() < 0.05)
+            {
+                var env = sent[r.Next(sent.Count)];
+                var actor = _actors[env.Target];
+                var handler = kernel.AuthorizeInboundRoute(actor, env);
+                var key = OrgStepKernel.ResolveEntityKey(actor, env.Payload);
+                var label = $"replay {env.EnvelopeId} {env.Sender}->{actor.Name}[{key}] {env.MsgType}{Fmt(env.Payload)}";
+                trace.Add(label);
+                var session = kernel.BeginTurn(actor, key, GetState(actor, key), env);
+                br = Drive(actor, key, session, session.Advance, label, actor.IsReentrant || handler.IsReentrant);
+            }
+            else if (externalHandlers.Count > 0)
+            {
+                var (actor, h) = Pick(r, externalHandlers);
+                var extSources = h.AllowedSources.Where(src => !_internalNames.Contains(src)).ToList();
+                var sender = Pick(r, extSources);
+                if (sender == "*") sender = "Ext";
+                var env = new OrgEnvelope($"e{envSeq++}", "c1", sender, actor.Name, h.MsgType, PayloadForMsg(r, h.MsgType, actor, defaultKey, sender));
+                // Like runtime dispatch: restore declared types; a payload they can't hold never reaches the kernel.
+                try { env = OrgValueTypes.CoerceEnvelope(env, _msgs); }
+                catch (OrgValueTypeException ex)
+                {
+                    trace.Add($"ingress rejects {env.MsgType}{Fmt(env.Payload)}: {ex.Message}");
+                    continue;
+                }
+                sent.Add(env);
+                var handler = kernel.AuthorizeInboundRoute(actor, env);
+                var key = OrgStepKernel.ResolveEntityKey(actor, env.Payload);
+                var label = $"turn {env.EnvelopeId} {sender}->{actor.Name}[{key}] {env.MsgType}{Fmt(env.Payload)}";
+                trace.Add(label);
+                var session = kernel.BeginTurn(actor, key, GetState(actor, key), env);
+                br = Drive(actor, key, session, session.Advance, label, actor.IsReentrant || handler.IsReentrant);
             }
             if (br is not null) return br;
         }
         return null;
     }
 
-    private FuzzBreak? CheckState(ActorInstanceState state, string at, List<string> trace)
+    private FuzzBreak? CheckState(string actorName, ActorInstanceState state, string at, List<string> trace)
     {
-        foreach (var c in _claims.Where(c => c.Kind != "guarantee"))
+        foreach (var c in _claims.Where(c => c.Kind is "invariant" or "lemma" && c.Owner == actorName))
             if (!Holds(c, state.Fields, out var why))
                 return new FuzzBreak(c, $"{c.Subject} breaks after {at}: {why}", [.. trace]);
         return null;
     }
 
-    private FuzzBreak? CheckEmits(IReadOnlyList<OutboxEffect> outbox, string at, List<string> trace)
+    private FuzzBreak? CheckEmit(string senderName, string msgType, IReadOnlyDictionary<string, object?> payload, string at, List<string> trace)
     {
-        foreach (var c in _claims.Where(c => c.Kind == "guarantee"))
-            foreach (var e in outbox.OfType<EmitMessageOutbox>().Where(e => e.MsgType == "Out"))
-                if (!Holds(c, e.Payload, out var why))
-                    return new FuzzBreak(c, $"{c.Subject} breaks on emitted Out{Fmt(e.Payload)} in {at}: {why}", [.. trace]);
+        if (!_domainOf.TryGetValue(senderName, out var senderDomain)) return null;
+        foreach (var c in _claims)
+        {
+            if (c.Kind == "guarantee" && c.Owner == senderDomain && c.MsgType == msgType)
+            {
+                if (!Holds(c, payload, out var why))
+                    return new FuzzBreak(c, $"{c.Subject} breaks on emitted {msgType}{Fmt(payload)} by {senderName} in {at}: {why}", [.. trace]);
+            }
+            else if (c.Kind == "assumption" && c.Owner != senderDomain && c.MsgType == msgType
+                     && _domainExports.TryGetValue(senderDomain, out var exps) && exps.Contains(msgType))
+            {
+                if (!Holds(c, payload, out var why))
+                    return new FuzzBreak(c, $"{c.Subject} breaks on peer-exported {msgType}{Fmt(payload)} by {senderName} ({senderDomain}) in {at}: {why}", [.. trace]);
+            }
+        }
         return null;
     }
 
@@ -508,18 +989,18 @@ internal sealed class FuzzExecutor
         }
     }
 
-    private Dictionary<string, object?> Payload(Random r, ActorHandler h, string key)
+    private Dictionary<string, object?> PayloadForMsg(Random r, string msgType, ActorDecl? targetActor, string key, string sender)
     {
         var p = new Dictionary<string, object?>(StringComparer.Ordinal);
-        if (h.MsgType == ExternalIngressGuard.ApprovalGrantedMsgType)
+        if (msgType == ExternalIngressGuard.ApprovalGrantedMsgType && !_internalNames.Contains(sender))
         {
             // Exactly what ActorStateCodec.Materialize delivers for a role approval.
-            p[_actor.KeyBy?.Name ?? "task_id"] = key;
-            p["role"] = h.AllowedSources[0];
+            p[targetActor?.KeyBy?.Name ?? "task_id"] = key;
+            p["role"] = sender;
             p["payload_hash"] = Pick(r, StrPool);
             return p;
         }
-        foreach (var f in _msgs[h.MsgType].Fields)
+        foreach (var f in _msgs[msgType].Fields)
             p[f.Name] = Value(r, f.TypeName, key);
         return p;
     }
@@ -611,12 +1092,12 @@ internal sealed record FuzzFailure(int Seed, FuzzBreak Break, string MinimizedSp
 
 internal sealed class FuzzStats
 {
-    public int Specs, HarnessErrors, ParseErrors, ProverErrors, ProvedInvariants, ProvedGuarantees, ProvedLemmas, Executions;
+    public int Specs, HarnessErrors, ParseErrors, ProverErrors, ProvedInvariants, ProvedGuarantees, ProvedAssumptions, ProvedLemmas, Executions;
     public Dictionary<string, int> Statuses { get; } = new(StringComparer.Ordinal);
 
     public override string ToString()
         => $"specs={Specs} harnessErrors={HarnessErrors} parseErrors={ParseErrors} proverErrors={ProverErrors} provedInvariants={ProvedInvariants} " +
-           $"provedLemmas={ProvedLemmas} provedGuarantees={ProvedGuarantees} executions={Executions} " +
+           $"provedLemmas={ProvedLemmas} provedGuarantees={ProvedGuarantees} provedAssumptions={ProvedAssumptions} executions={Executions} " +
            $"statuses=[{string.Join(", ", Statuses.OrderBy(kv => kv.Key).Select(kv => $"{kv.Key}:{kv.Value}"))}]";
 }
 
@@ -630,26 +1111,36 @@ internal static class InductionFuzzer
         TimeoutMs = 8_000
     };
 
-    /// <summary>What the prover claims for <paramref name="spec"/>: proven invariants, their lemmas, and guarantees.</summary>
+    /// <summary>What the prover claims for <paramref name="spec"/>: proven invariants, their lemmas, guarantees, and assumptions.</summary>
     public static List<FuzzClaim> Claims(OrgSpec spec, InductionReport report)
     {
         var claims = new List<FuzzClaim>();
-        var invs = spec.Verifications.SelectMany(v => v.Invariants).ToDictionary(i => $"A.{i.Name}", StringComparer.Ordinal);
+        var invByVerify = spec.Verifications
+            .SelectMany(v => v.Invariants.Select(i => (Key: $"{v.Name}.{i.Name}", Inv: i)))
+            .ToDictionary(x => x.Key, x => x.Inv, StringComparer.Ordinal);
+        var contractsByKey = spec.Domains
+            .SelectMany(d => d.ContractList.Select(c => (Key: $"{d.Name}.{c.Name}", Domain: d.Name, Contract: c)))
+            .ToDictionary(x => x.Key, x => (x.Domain, x.Contract), StringComparer.Ordinal);
+
         foreach (var o in report.Obligations.Where(o => o.Holds))
         {
-            if (o.Kind == "invariant" && invs.TryGetValue(o.Subject, out var inv))
+            if (o.Kind == "invariant" && o.Covers is { Count: > 0 } && invByVerify.TryGetValue(o.Covers[0], out var inv))
             {
-                claims.Add(new FuzzClaim("invariant", o.Subject, inv.QuantifierVar, inv.Predicate));
+                claims.Add(new FuzzClaim("invariant", o.Subject, inv.TargetCollection, null, inv.QuantifierVar, inv.Predicate));
                 foreach (var l in o.SuggestedLemmas ?? [])
                 {
-                    var parts = l.Split(' ', 5); // "forall <v> in A: <expr>"
-                    claims.Add(new FuzzClaim("lemma", $"{o.Subject} lemma `{l}`", parts[1], AorgParser.ParseExpression(parts[4])));
+                    var parts = l.Split(' ', 5); // "forall <v> in <Actor>: <expr>"
+                    claims.Add(new FuzzClaim("lemma", $"{o.Subject} lemma `{l}`", parts[3].TrimEnd(':'), null, parts[1], AorgParser.ParseExpression(parts[4])));
                 }
             }
-            else if (o.Kind == "guarantee")
+            else if (o.Kind is "guarantee" or "assumption" && contractsByKey.TryGetValue(o.Subject, out var dc))
             {
-                var g = spec.Domains.SelectMany(d => d.ContractList).First(c => c.Kind == DomainContract.GuaranteeKind);
-                claims.Add(new FuzzClaim("guarantee", o.Subject, g.QuantifierVar, g.Predicate));
+                claims.Add(new FuzzClaim(o.Kind, o.Subject, dc.Domain, dc.Contract.MsgType, dc.Contract.QuantifierVar, dc.Contract.Predicate));
+                foreach (var l in o.SuggestedLemmas ?? [])
+                {
+                    var parts = l.Split(' ', 5); // "forall <v> in <Actor>: <expr>"
+                    claims.Add(new FuzzClaim("lemma", $"{o.Subject} lemma `{l}`", parts[3].TrimEnd(':'), null, parts[1], AorgParser.ParseExpression(parts[4])));
+                }
             }
         }
         return claims;
@@ -697,6 +1188,7 @@ internal static class InductionFuzzer
                 stats.ProvedInvariants += result.Claims.Count(c => c.Kind == "invariant");
                 stats.ProvedLemmas += result.Claims.Count(c => c.Kind == "lemma");
                 stats.ProvedGuarantees += result.Claims.Count(c => c.Kind == "guarantee");
+                stats.ProvedAssumptions += result.Claims.Count(c => c.Kind == "assumption");
             }
             if (result.Break is not null)
             {
@@ -730,7 +1222,7 @@ internal static class InductionFuzzer
 
     // ---------------------------------------------------------------- shrinking
 
-    /// <summary>Greedily removes handlers, invariants and statements while the prover still claims and the runtime still breaks.</summary>
+    /// <summary>Greedily removes agents, domains, actors, handlers, invariants and statements while the prover still claims and the runtime still breaks.</summary>
     public static (FSpec Spec, FuzzBreak Break) Shrink(SmtSolverInfo solver, FSpec spec, FuzzClaim claim, int runs, int steps, int maxAttempts = 400)
     {
         var current = spec;
@@ -755,21 +1247,48 @@ internal static class InductionFuzzer
 
     private static IEnumerable<FSpec> Candidates(FSpec s, FuzzClaim claim)
     {
-        for (int h = 0; h < s.Handlers.Count && s.Handlers.Count > 1; h++)
-            yield return s with { Handlers = s.Handlers.Where((_, i) => i != h).ToList() };
-        var target = claim.Kind == "guarantee" ? null : claim.Subject[2..].Split(' ')[0];
-        for (int i = 0; i < s.Invariants.Count; i++)
-            if (s.Invariants[i].Name != target)
-                yield return s with { Invariants = s.Invariants.Where((_, j) => j != i).ToList() };
-        if (s.Guarantee is not null && claim.Kind != "guarantee")
-            yield return s with { Guarantee = null };
-        if (s.ActorReentrant) yield return s with { ActorReentrant = false };
-        for (int h = 0; h < s.Handlers.Count; h++)
+        for (int a = 0; a < s.Agents.Count; a++)
+            yield return s with { Agents = s.Agents.Where((_, i) => i != a).ToList() };
+
+        for (int d = 0; d < s.Domains.Count; d++)
         {
-            var hd = s.Handlers[h];
-            if (hd.Reentrant) yield return s with { Handlers = Replace(s.Handlers, h, hd with { Reentrant = false }) };
-            foreach (var body in ShrinkList(hd.Body))
-                yield return s with { Handlers = Replace(s.Handlers, h, hd with { Body = body }) };
+            var dom = s.Domains[d];
+            if (claim.Kind is not ("guarantee" or "assumption") || dom.Name != claim.Owner)
+                yield return s with { Domains = s.Domains.Where((_, i) => i != d).ToList() };
+            for (int c = 0; c < dom.Contracts.Count; c++)
+                if ($"{dom.Name}.{dom.Contracts[c].Name}" != claim.Subject)
+                    yield return s with { Domains = Replace(s.Domains, d, dom with { Contracts = dom.Contracts.Where((_, j) => j != c).ToList() }) };
+        }
+
+        var targetInv = claim.Kind is "invariant" or "lemma" ? claim.Subject.Split(' ')[0] : null;
+        for (int i = 0; i < s.Invariants.Count; i++)
+        {
+            var inv = s.Invariants[i];
+            if ($"{inv.Actor}.{inv.Name}" != targetInv && $"{inv.Actor}.{inv.Name}@{inv.VerifyName}" != targetInv)
+                yield return s with { Invariants = s.Invariants.Where((_, j) => j != i).ToList() };
+        }
+
+        for (int a = 0; a < s.Actors.Count; a++)
+        {
+            var actor = s.Actors[a];
+            if (s.Actors.Count > 1 && (claim.Kind is not ("invariant" or "lemma") || actor.Name != claim.Owner))
+                yield return s with
+                {
+                    Actors = s.Actors.Where((_, i) => i != a).ToList(),
+                    Invariants = s.Invariants.Where(inv => inv.Actor != actor.Name).ToList()
+                };
+            if (actor.Reentrant)
+                yield return s with { Actors = Replace(s.Actors, a, actor with { Reentrant = false }) };
+            for (int h = 0; h < actor.Handlers.Count; h++)
+            {
+                if (actor.Handlers.Count > 1)
+                    yield return s with { Actors = Replace(s.Actors, a, actor with { Handlers = actor.Handlers.Where((_, j) => j != h).ToList() }) };
+                var hd = actor.Handlers[h];
+                if (hd.Reentrant)
+                    yield return s with { Actors = Replace(s.Actors, a, actor with { Handlers = Replace(actor.Handlers, h, hd with { Reentrant = false }) }) };
+                foreach (var body in ShrinkList(hd.Body))
+                    yield return s with { Actors = Replace(s.Actors, a, actor with { Handlers = Replace(actor.Handlers, h, hd with { Body = body }) }) };
+            }
         }
     }
 
