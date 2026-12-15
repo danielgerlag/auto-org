@@ -1,6 +1,7 @@
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -14,35 +15,68 @@ SCRIPT = Path(__file__).with_name("ci_scope.py").resolve()
 
 class ScopeTests(unittest.TestCase):
     def test_documentation_keeps_snippets_without_expensive_jobs(self):
-        self.assertEqual({"python"}, select_jobs(["README.md", "docs/testing.md"]))
+        self.assertEqual({"snippets"}, select_jobs(["README.md", "docs/testing.md"]))
         self.assertEqual(set(), select_jobs(["docs/public/logo.svg", "docs/package.json"]))
 
     def test_runtime_and_harness_dependencies(self):
         cases = {
             "src/core/AutoOrg.Core/OrgStepKernel.cs": set(JOBS) - {"helm", "tlaps"},
+            "src/core/AutoOrg.Runtime/OrgActor.cs": set(JOBS) - {"helm", "tlaps"},
             "src/maf/AutoOrg.Server/Program.cs":
-                {"dotnet", "orleans", "persistence", "binaries", "python"},
+                {"dotnet", "orleans", "persistence", "persistence_tla", "binaries"},
             "src/maf/AutoOrg.Runtime.Maf/TypedContractAdapters.cs":
-                {"dotnet", "orleans", "persistence", "binaries", "python"},
+                set(JOBS) - {"helm", "tlaps"},
+            "src/core/AutoOrg.Verify/TlaEmitter.cs":
+                {"dotnet", "dotnet_examples", "python", "snippets", "binaries"},
+            "src/maf/AutoOrg.Runtime.Orleans/OrgGrain.cs":
+                {"dotnet", "orleans", "persistence_tla", "binaries"},
+            "src/maf/AutoOrg.Persistence.Postgres/PostgresActorStateStore.cs":
+                {"dotnet", "persistence", "persistence_tla", "binaries"},
+            "src/maf/AutoOrg.Runtime.Bedrock/BedrockModelDriver.cs":
+                {"dotnet", "dotnet_examples", "python", "snippets", "binaries"},
             "src/python/autoorg-core/autoorg_core/kernel.py":
-                {"python", "persistence", "dotnet"},
-            "src/langgraph/autoorg/engine.py": {"python", "persistence"},
+                {"python", "persistence", "dotnet", "snippets"},
+            "src/python/autoorg-core/pyproject.toml":
+                {"python", "persistence", "dotnet", "snippets"},
+            "src/langgraph/autoorg/engine.py": {"python", "persistence", "snippets"},
             "tests/AutoOrg.Tests/OrleansProviderTests.cs":
-                {"dotnet", "orleans", "persistence", "python"},
+                {"dotnet", "orleans"},
+            "tests/AutoOrg.Tests/PersistenceContractTests.cs": {"dotnet", "persistence"},
+            "tests/AutoOrg.Tests/PersistenceProviderContractTests.cs": {"dotnet", "persistence"},
+            "tests/AutoOrg.Tests/IngressInboxTests.Orleans.cs":
+                {"dotnet", "orleans", "persistence"},
+            "tests/AutoOrg.Tests/InductiveProofTests.cs": {"dotnet"},
+            "tests/fixtures/bundles/mixed-effects-progress.aorg": {"dotnet", "python"},
+            "src/python/autoorg-core/tests/test_kernel.py": {"python"},
+            "src/langgraph/tests/test_cross_runtime_parity_e2e.py": {"python"},
+            "src/python/autoorg-core/tests/test_persistence_provider_contracts.py":
+                {"python", "persistence"},
+            "src/python/autoorg-core/tests/test_persistence_contracts.py":
+                {"python", "persistence"},
+            "src/python/autoorg-core/tests/inbox_contract.py":
+                {"python", "persistence"},
+            "src/langgraph/tests/test_persistence_provider_contracts.py":
+                {"python", "persistence"},
+            "src/langgraph/tests/conftest.py": {"python", "persistence"},
             "infra/kubernetes/helm/auto-org/templates/service.yaml":
                 {"helm", "dotnet", "binaries"},
             "infra/scale-test/python-host/server.py":
                 {"dotnet", "python", "persistence"},
             "infra/aws/ecs/aorg-ecs.yaml": {"dotnet", "binaries"},
-            "examples/ExternContractGate/refund-calculator.aorg": {"dotnet", "python"},
-            "specs/tla/PersistenceBatches.tla": {"dotnet", "python"},
+            "examples/ExternContractGate/refund-calculator.aorg":
+                {"dotnet", "dotnet_examples", "python", "snippets"},
+            "examples/ExternContractGate/maf/Program.cs":
+                {"dotnet", "dotnet_examples", "snippets"},
+            "examples/ExternContractGate/langgraph/app.py": {"python", "dotnet_examples"},
+            "specs/tla/PersistenceBatches.tla": {"dotnet", "persistence_tla"},
             "specs/tla/proofs/PerKeyInduction.tla": {"tlaps"},
             "scripts/check_tla_proofs.sh": {"tlaps"},
             "scripts/verify_orleans.sh": {"orleans"},
             "scripts/test_verify_persistence.py": {"persistence"},
             "scripts/verify_memory_interop.cs": {"persistence"},
-            "scripts/test_verify_persistence_tla.py": {"dotnet"},
-            "scripts/test_verify_examples.py": {"dotnet", "python"},
+            "scripts/verify_inbox_interop.py": {"persistence"},
+            "scripts/test_verify_persistence_tla.py": {"persistence_tla"},
+            "scripts/test_verify_examples.py": {"dotnet_examples", "python", "snippets"},
             "scripts/publish_binaries.sh": {"binaries"},
         }
         for path, expected in cases.items():
@@ -52,14 +86,34 @@ class ScopeTests(unittest.TestCase):
     def test_ci_shared_configuration_and_unknown_inputs_run_everything(self):
         for path in (".github/workflows/ci.yml", "scripts/ci_scope.py",
                      "scripts/test_ci_scope.py", "src/Directory.Build.props",
-                     "AutoOrg.slnx", "global.json", "new-runtime/kernel.rs"):
+                     "AutoOrg.slnx", "global.json", "new-runtime/kernel.rs",
+                     "src/maf/AutoOrg.NewAdapter/Adapter.cs",
+                     "tests/AutoOrg.Tests/RequestCaptureServer.cs"):
             with self.subTest(path=path):
                 self.assertEqual(set(JOBS), select_jobs([path]))
 
     def test_changes_are_combined(self):
-        self.assertEqual({"python", "orleans"}, select_jobs([
+        self.assertEqual({"snippets", "orleans"}, select_jobs([
             "docs/testing.md", "scripts/verify_orleans.sh",
         ]))
+
+    def test_workflow_requires_every_selectable_job(self):
+        workflow = (SCRIPT.parent.parent / ".github/workflows/ci.yml").read_text()
+        outputs = set(re.findall(r"steps\.scope\.outputs\.(\w+)", workflow))
+        jobs = set(re.findall(
+            r"^  ([a-z][a-z-]+):$", workflow.split("\njobs:\n", 1)[1], re.MULTILINE,
+        ))
+        gate = workflow.split("\n  ci:\n", 1)[1]
+        required = set(re.findall(r"^      - ([a-z][a-z-]+)$", gate, re.MULTILINE))
+        self.assertEqual(set(JOBS), outputs)
+        self.assertEqual(set(JOBS.values()) | {"changes", "ci"}, jobs)
+        self.assertEqual(set(JOBS.values()) | {"changes"}, required)
+        for key, job in JOBS.items():
+            with self.subTest(job=job):
+                section = re.split(
+                    r"\n  [a-z][a-z-]+:\n", workflow.split(f"\n  {job}:\n", 1)[1], maxsplit=1,
+                )[0]
+                self.assertIn(f"if: needs.changes.outputs.{key} == 'true'", section)
 
     def test_git_diff_includes_deleted_and_renamed_paths_not_base_branch_changes(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -92,7 +146,7 @@ class ScopeTests(unittest.TestCase):
                 cwd=root, env=env, text=True, capture_output=True, check=True,
             )
             expected = "".join(
-                f"{key}={str(key in {'orleans', 'python'}).lower()}\n" for key in JOBS
+                f"{key}={str(key in {'orleans', 'snippets'}).lower()}\n" for key in JOBS
             )
             self.assertEqual(expected, result.stdout)
             self.assertEqual(expected, output_file.read_text())
@@ -117,11 +171,13 @@ class GateTests(unittest.TestCase):
         self.assertEqual([], gate_errors(self.needs()))
 
     def test_rejects_failure_cancellation_and_unexpected_skip(self):
-        for result in ("failure", "cancelled", "skipped"):
-            needs = self.needs()
-            needs["python-langgraph"]["result"] = result
-            with self.subTest(result=result):
-                self.assertTrue(gate_errors(needs))
+        for key, job in JOBS.items():
+            for result in ("failure", "cancelled", "skipped"):
+                needs = self.needs()
+                needs["changes"]["outputs"][key] = "true"
+                needs[job]["result"] = result
+                with self.subTest(job=job, result=result):
+                    self.assertTrue(gate_errors(needs))
 
     def test_rejects_detector_failure_missing_output_and_unselected_failure(self):
         needs = self.needs()

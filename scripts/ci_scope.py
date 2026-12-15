@@ -15,28 +15,63 @@ JOBS = {
     "helm": "helm-chart",
     "orleans": "orleans-providers",
     "persistence": "persistence-contracts",
+    "persistence_tla": "persistence-tla",
     "dotnet": "dotnet-and-tla",
+    "dotnet_examples": "dotnet-examples",
     "python": "python-langgraph",
+    "snippets": "documentation-snippets",
     "binaries": "build-binaries",
     "tlaps": "tlaps-proofs",
 }
-DOTNET = {"dotnet", "orleans", "persistence", "binaries"}
+DOTNET = {"dotnet", "dotnet_examples", "snippets", "binaries"}
+SHARED_RUNTIME = DOTNET | {"python", "orleans", "persistence", "persistence_tla"}
 RULES = (
-    (("src/core/*",), DOTNET | {"python"}),
-    (("src/maf/*",), DOTNET | {"python"}),
-    (("src/python/*",), {"python", "persistence", "dotnet"}),
-    (("src/langgraph/*",), {"python", "persistence"}),
-    (("tests/*",), {"dotnet", "orleans", "persistence", "python"}),
+    (("src/core/AutoOrg.Core/*", "src/core/AutoOrg.Runtime/*",
+      "src/maf/AutoOrg.Runtime.Maf/*"), SHARED_RUNTIME),
+    (("src/core/AutoOrg.Cli/*", "src/core/AutoOrg.Verify/*",
+      "src/core/AutoOrg.Visualizer/*"), DOTNET | {"python"}),
+    (("src/maf/AutoOrg.Server/*",),
+     {"dotnet", "orleans", "persistence", "persistence_tla", "binaries"}),
+    (("src/maf/AutoOrg.Runtime.Orleans/*",),
+     {"dotnet", "orleans", "persistence_tla", "binaries"}),
+    (("src/maf/AutoOrg.Persistence.*/*",),
+     {"dotnet", "persistence", "persistence_tla", "binaries"}),
+    (("src/maf/AutoOrg.Runtime.Foundry/*",), SHARED_RUNTIME),
+    (("src/maf/AutoOrg.Runtime.Bedrock/*", "src/maf/AutoOrg.Runtime.OpenRouter/*",
+      "src/maf/AutoOrg.Runtime.Vertex/*", "src/maf/AutoOrg.Runtime.GitHubCopilot/*",
+      "src/maf/AutoOrg.Contracts.Generator/*", "src/maf/AutoOrg.Telemetry.Otlp/*"),
+     DOTNET | {"python"}),
+    (("src/python/autoorg-core/tests/test_persistence_provider_contracts.py",
+      "src/python/autoorg-core/tests/test_cosmos_provider_contracts.py",
+      "src/python/autoorg-core/tests/test_persistence_contracts.py",
+      "src/python/autoorg-core/tests/inbox_contract.py",
+      "src/langgraph/tests/test_persistence_provider_contracts.py",
+      "src/python/autoorg-core/tests/conftest.py", "src/langgraph/tests/conftest.py"),
+     {"python", "persistence"}),
+    (("src/python/autoorg-core/tests/*", "src/langgraph/tests/*"), {"python"}),
+    (("src/python/autoorg-core/*",), {"python", "persistence", "dotnet", "snippets"}),
+    (("src/langgraph/*",), {"python", "persistence", "snippets"}),
+    (("tests/AutoOrg.Tests/OrleansProviderTests.cs",), {"dotnet", "orleans"}),
+    (("tests/AutoOrg.Tests/Persistence*Tests.cs",), {"dotnet", "persistence"}),
+    (("tests/AutoOrg.Tests/IngressInboxTests*.cs",),
+     {"dotnet", "orleans", "persistence"}),
+    (("tests/AutoOrg.Tests/*Tests.cs", "tests/AutoOrg.Tests/Fuzz/*"), {"dotnet"}),
+    (("tests/fixtures/*",), {"dotnet", "python"}),
     (("specs/tla/proofs/*", "scripts/check_tla_proofs.sh"), {"tlaps"}),
-    (("examples/*", "specs/*"), {"dotnet", "python"}),
+    (("specs/tla/*",), {"dotnet", "persistence_tla"}),
+    (("examples/*/maf/*",), {"dotnet", "dotnet_examples", "snippets"}),
+    (("examples/*/langgraph/*",), {"python", "dotnet_examples"}),
+    (("examples/*",), {"dotnet", "dotnet_examples", "python", "snippets"}),
+    (("specs/*",), {"dotnet", "dotnet_examples", "python"}),
     (("infra/kubernetes/*",), {"helm", "dotnet", "binaries"}),
     (("infra/scale-test/*",), {"dotnet", "python", "persistence"}),
     (("infra/*",), {"dotnet", "binaries"}),
     (("scripts/verify_orleans.sh",), {"orleans"}),
-    (("scripts/*verify_persistence.py", "scripts/verify_memory_interop.*"),
+    (("scripts/*verify_persistence.py", "scripts/verify_memory_interop.*",
+      "scripts/verify_inbox_interop.*"),
      {"persistence"}),
-    (("scripts/*verify_persistence_tla.py",), {"dotnet"}),
-    (("scripts/*verify_examples.py",), {"dotnet", "python"}),
+    (("scripts/*verify_persistence_tla.py",), {"persistence_tla"}),
+    (("scripts/*verify_examples.py",), {"dotnet_examples", "python", "snippets"}),
     (("scripts/publish_binaries.sh",), {"binaries"}),
 )
 
@@ -49,7 +84,7 @@ def select_jobs(paths: list[str]) -> set[str]:
         ):
             return set(JOBS)
         if path.endswith(".md"):
-            selected.add("python")
+            selected.add("snippets")
             continue
         if path.startswith("docs/"):
             continue

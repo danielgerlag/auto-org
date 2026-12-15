@@ -15,7 +15,7 @@ It bundles the `.aorg` compiler and verifier, `OrgFabricEngine`, Microsoft Orlea
 
 **Option A: Prebuilt standalone binary (no `.NET SDK` required)**
 
-Self-contained single-file `aorg-server` binaries for `linux-x64`, `linux-arm64`, `osx-arm64`, `osx-x64`, and `win-x64` are published on [GitHub Releases](https://github.com/danielgerlag/auto-org/releases) with `SHA256SUMS.txt` (and as `binaries-<rid>` artifacts on every [CI run](https://github.com/danielgerlag/auto-org/actions/workflows/ci.yml)).
+Self-contained single-file `aorg-server` binaries for `linux-x64`, `linux-arm64`, `osx-arm64`, `osx-x64`, and `win-x64` are published on [GitHub Releases](https://github.com/danielgerlag/auto-org/releases) with `SHA256SUMS.txt` (and as `binaries-<rid>` artifacts on [CI runs on `main`](https://github.com/danielgerlag/auto-org/actions/workflows/ci.yml)). Selected pull request checks build and smoke-test `linux-x64` only.
 
 ```bash
 # macOS / Linux (set RID to osx-arm64, osx-x64, linux-x64, or linux-arm64)
