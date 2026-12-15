@@ -181,6 +181,30 @@ public sealed class ProofCertificateTests
     }
 
     [Fact]
+    public void Apalache_IsRecordedAsNonExhaustive_AndNeverMintsStrictFormalAlone()
+    {
+        var spec = AorgParser.Parse(Spec);
+        var cert = ProofCertifier.Certify(spec).Certificate!;
+        var apalacheOnly = new ProofEngineRun("apalache", true, true, true, false, 0, 0, 0, 0,
+            "bounded symbolic model checking (apalache-mc check default --length); not exhaustive");
+
+        // Even if the top-level Exhaustive flag were set to true, a certificate backed only by bounded Apalache cannot mint strict_formal.
+        var apalacheCert = cert with { Engine = "apalache", Exhaustive = true, Engines = [apalacheOnly] };
+        var blockers = apalacheCert.StrictFormalBlockers();
+        Assert.Contains(blockers, b => b.Contains("exhaustive", StringComparison.OrdinalIgnoreCase));
+        Assert.Equal(ProofTiers.DevBfs, ProofCertificate.ClassifyTier(blockers));
+
+        // Direct RunApalache results always report Exhaustive = false.
+        var run = SymbolicBackends.RunApalache(spec, spec.Verifications[0]);
+        Assert.False(run.Exhaustive);
+        if (run.EmittedPath is not null)
+        {
+            var dir = Path.GetDirectoryName(run.EmittedPath);
+            if (dir is not null) try { Directory.Delete(dir, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
     public void Certificate_CarriesBfsCoverage_VacuityBlocksStrict_AndAbstractionDetails()
     {
         var src = Spec.Replace(
@@ -248,11 +272,11 @@ public sealed class ProofCertificateTests
         """;
 
     [Theory]
-    [InlineData("  verify Caps {", "  verify Extra { bounds { Id: {\"B2\"} } world_emit Client : Set -> Box invariant Pos: always forall b in Box: b.n >= 0 }\n  verify Caps {")]
-    [InlineData("      n = s.v\n", "      n = s.v\n      emit Set(s.id, s.v) -> Box\n")]
-    [InlineData("on s: Set from Client {", "on s: Set from Box {")]
+    [InlineData("  msg Set(id: Id, v: Int)", "  enum Color { Red, Blue }\n  msg Set(id: Id, v: Int)")]
+    [InlineData("  msg Set(id: Id, v: Int)", "  msg Set(id: Id, v: Int, tags: List<Str>)")]
     [InlineData("state { n: Int = 0 }", "state { n: Int = 0  seen: Set<Int> = {} }")]
     [InlineData("      n = s.v\n", "      n = s.v\n      escalate Boss reason \"r\"\n")]
+    [InlineData("on s: Set from Client {\n      require s.v >= 0 && s.v <= 100\n      n = s.v\n    }", "on s: Set from Client {\n      require s.v >= 0 && s.v <= 100\n      n = s.v\n    }\n    on s2: Set from Client {\n      n = 0\n    }")]
     public void FuzzFragment_IsAnAllowListOfWhatTheFuzzerGenerates(string find, string replace)
     {
         Assert.Empty(InductionFuzzFragment.OutsideReasons(AorgParser.Parse(InductiveSpec)));
@@ -270,9 +294,13 @@ public sealed class ProofCertificateTests
         Assert.Contains(cert.Properties, p => p is { Verify: "Caps", Name: "InRange", Engine: "induction", Scope: ProofScopes.Unbounded, FuzzValidated: true, Result: ProofPropertyResults.Proved });
         Assert.Equal(ProofTiers.StrictFormal, cert.Tier);
 
-        // A second actor puts the spec outside the fragment the differential fuzzer covers.
+        // Multi-actor specs are inside the fuzz-validated fragment.
         var twoActors = InductiveSpec.Replace("  verify Caps {", "  actor Other { state { k: Int = 0 } on s: Set from Client { k = 1 } }\n  verify Caps {");
-        var outside = ProofCertifier.Certify(AorgParser.Parse(twoActors), "induction").Certificate!;
+        Assert.Empty(InductionFuzzFragment.OutsideReasons(AorgParser.Parse(twoActors)));
+
+        // An enum puts the spec outside the fragment the differential fuzzer covers.
+        var withEnum = InductiveSpec.Replace("  msg Set(id: Id, v: Int)", "  enum Kind { A, B }\n  msg Set(id: Id, v: Int)");
+        var outside = ProofCertifier.Certify(AorgParser.Parse(withEnum), "induction").Certificate!;
         Assert.Contains(outside.Properties, p => p is { Name: "InRange", Engine: "induction", FuzzValidated: false });
         Assert.False(outside.Engines.Single(e => e.Name == "induction").FuzzValidatedFragment);
     }

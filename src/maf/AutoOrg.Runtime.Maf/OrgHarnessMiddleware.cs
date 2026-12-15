@@ -19,7 +19,8 @@ public sealed class OrgHarnessEnforcingChatClient(
     IChatClient innerClient,
     string agentName,
     int maxTurns,
-    int maxTotalTokens = 250_000) : DelegatingChatClient(innerClient)
+    int maxTotalTokens = 250_000,
+    Action<int, int>? onTurnUsage = null) : DelegatingChatClient(innerClient)
 {
     private int _turnsUsed;
     private long _tokensUsed;
@@ -48,6 +49,7 @@ public sealed class OrgHarnessEnforcingChatClient(
         long outDelta = response.Usage?.OutputTokenCount ?? 0;
         if (inDelta > 0) Interlocked.Add(ref _inputTokens, inDelta);
         if (outDelta > 0) Interlocked.Add(ref _outputTokens, outDelta);
+        if (inDelta > 0 || outDelta > 0) onTurnUsage?.Invoke((int)inDelta, (int)outDelta);
         long delta = inDelta + outDelta;
         if (Interlocked.Add(ref _tokensUsed, delta) > maxTotalTokens)
             throw new OrgHarnessBudgetExceededException(agentName, $"exceeded hard token budget={maxTotalTokens} (used={_tokensUsed})");
