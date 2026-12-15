@@ -283,14 +283,16 @@ def _check_inventory(ir: dict, cert: dict, policy: dict) -> None:
 
     actors = _index(ir["actors"], "actor")
     for verify, block in blocks.items():
-        for invariant in block.get("invariants", []):
-            name = invariant["name"]
-            target = invariant.get("targetCollection")
-            if target == "__global__" and invariant.get("quantifierVar") == "__global__":
-                if policy["unboundedSafety"] or (verify, name) in induction:
-                    raise ValueError(f"{verify}.{name}: global invariants are bounded only; induction requires an actor target")
-            elif not isinstance(target, str) or target == "__global__" or target not in actors:
-                raise ValueError(f"{verify}.{name}: invariant requires a declared actor target, got {target!r}")
+        for field in ("invariants", "temporals", "responses"):
+            kind = _KINDS[field]
+            for claim in block.get(field) or []:
+                name = claim["name"]
+                target = claim.get("targetCollection")
+                if kind != "response" and target == "__global__" and claim.get("quantifierVar") == "__global__":
+                    if kind == "invariant" and (policy["unboundedSafety"] or (verify, name) in induction):
+                        raise ValueError(f"{verify}.{name}: global invariants are bounded only; induction requires an actor target")
+                elif not isinstance(target, str) or target == "__global__" or target not in actors:
+                    raise ValueError(f"{verify}.{name}: {kind} requires a declared actor target, got {target!r}")
 
     coverage = cert["coverage"]
     counts = {"verifyBlocks": len(blocks), "propertiesChecked": len(expected),

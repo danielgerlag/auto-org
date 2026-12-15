@@ -172,6 +172,38 @@ def test_assured_recurring_progress_needs_triggered_finite_evidence(kind):
         verify_bundle_integrity(bundle, trusted_keys=_sign(bundle, cert))
 
 
+@pytest.mark.parametrize("kind", ["temporal", "response"])
+def test_signed_progress_requires_a_declared_actor_or_a_global_eventually_goal(kind):
+    if kind == "response":
+        bundle, cert = _recurring_bundle()
+        _assured(bundle, verifiedLiveness=True)
+        goal = bundle["ir"]["verifications"][0]["responses"][0]
+    else:
+        bundle, cert = _assured(verifiedLiveness=True)
+        block = bundle["ir"]["verifications"][0]
+        block["temporals"] = block.pop("invariants")
+        goal = block["temporals"][0]
+        cert["properties"][-1].update(kind="temporal", holdsInitially=False)
+
+    verify_bundle_integrity(bundle, trusted_keys=_sign(bundle, cert))
+    del goal["targetCollection"]
+    with pytest.raises(OrgBundleIntegrityError, match="actor target"):
+        verify_bundle_integrity(bundle, trusted_keys=_sign(bundle, cert))
+    for target in ("NotDeclared", "__global__", None):
+        goal["targetCollection"] = target
+        with pytest.raises(OrgBundleIntegrityError, match="actor target"):
+            verify_bundle_integrity(bundle, trusted_keys=_sign(bundle, cert))
+
+    goal.update(targetCollection="__global__", quantifierVar="__global__")
+    if kind == "response":
+        with pytest.raises(OrgBundleIntegrityError, match="actor target"):
+            verify_bundle_integrity(bundle, trusted_keys=_sign(bundle, cert))
+    else:
+        goal["predicate"] = {"$type": "binary", "op": ">", "left": {"$type": "ident", "name": "agent_steps"},
+                             "right": {"$type": "lit", "value": 0}}
+        verify_bundle_integrity(bundle, trusted_keys=_sign(bundle, cert))
+
+
 def test_assurance_liveness_needs_a_goal_that_starts_false():
     bundle, cert = _assured(verifiedLiveness=True)
     with pytest.raises(OrgBundleIntegrityError, match="temporal"):
