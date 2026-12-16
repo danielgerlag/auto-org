@@ -119,6 +119,10 @@ resource "google_compute_health_check" "server" {
     port         = 8080
     request_path = "/healthz"
   }
+
+  lifecycle {
+    create_before_destroy = true
+  }
 }
 
 resource "google_compute_region_instance_group_manager" "server" {
@@ -150,5 +154,9 @@ resource "google_compute_region_instance_group_manager" "server" {
     minimal_action        = "REPLACE"
     max_surge_fixed       = 4
     max_unavailable_fixed = 0
+  }
+
+  lifecycle {
+    create_before_destroy = true
   }
 }
