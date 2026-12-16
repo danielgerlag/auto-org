@@ -1,7 +1,10 @@
 using System.Collections.Concurrent;
 using System.Text.Json;
 using AutoOrg.Core;
+using AutoOrg.Runtime;
+using AutoOrg.Runtime.Maf;
 using AutoOrg.Runtime.Orleans;
+using AutoOrg.Server;
 using AutoOrg.Verify;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
@@ -288,6 +291,7 @@ public class OrleansSpikeTests
     {
         private readonly Dictionary<string, ActorDecl> _actors = bundle.Spec.Actors.ToDictionary(a => a.Name, StringComparer.Ordinal);
         public bool FailAllOutbox { get; set; }
+        public bool FailIrreversibleTools { get; set; }
         public ConcurrentBag<(string Kind, string Target, string Op)> Dispatched { get; } = [];
 
         public Task<object?> ExecutePreCommitAsync(string correlationId, string actorName, PreCommitEffect effect, CancellationToken ct = default)
@@ -295,7 +299,7 @@ public class OrleansSpikeTests
 
         public async Task DispatchOutboxItemAsync(string correlationId, string actorName, string entityKey, PendingOutboxItemDto item, CancellationToken ct = default)
         {
-            if (FailAllOutbox)
+            if (FailAllOutbox || (FailIrreversibleTools && item.Kind == "irreversible_tool"))
                 throw new IOException("SIMULATED_OUTBOX_FAILURE");
 
             if (item.Kind == "emit" && _actors.TryGetValue(item.TargetOrTool, out var targetActor))
@@ -533,9 +537,9 @@ public class OrleansSpikeTests
             Assert.NotNull(remRow);
 
             // Force deactivation of the grain (simulating idle eviction / silo crash).
-            await mgmt.ForceActivationCollection(TimeSpan.Zero);
             await EventuallyAsync(async () =>
             {
+                await mgmt.ForceActivationCollection(TimeSpan.Zero);
                 var stats = await mgmt.GetSimpleGrainStatistics();
                 return stats.Where(s => s.GrainType.Contains(nameof(OrgActorGrain), StringComparison.Ordinal)).Sum(s => s.ActivationCount) == 0;
             }, "OrgActorGrain to deactivate");
@@ -569,9 +573,10 @@ public class OrleansSpikeTests
             }));
             Assert.Single((await grain2.InspectStateAsync()).PendingOutbox);
 
-            await mgmt.ForceActivationCollection(TimeSpan.Zero);
             await EventuallyAsync(async () =>
             {
+                // A background retry can be active during the first collection request.
+                await mgmt.ForceActivationCollection(TimeSpan.Zero);
                 var stats = await mgmt.GetSimpleGrainStatistics();
                 return stats.Where(s => s.GrainType.Contains(nameof(OrgActorGrain), StringComparison.Ordinal)).Sum(s => s.ActivationCount) == 0;
             }, "second OrgActorGrain to deactivate");
@@ -785,12 +790,22 @@ public class OrleansSpikeTests
         const string src = """
             org OutboxDeadLetterOrg version "1.0.0" {
               msg Kick(id: Id)
+              msg Unrelated(id: Id)
               msg Done(id: Id)
+              msg UnrelatedDone(id: Id)
+              tool Ledger {
+                effect: external_irreversible
+                op charge(id: Id) -> Str
+              }
               actor Emitter keyed_by(id: Id) {
                 state { kicked: Bool = false }
                 on k: Kick from Client {
                   kicked = true
+                  call Ledger.charge(k.id)
                   emit Done(k.id) -> External
+                }
+                on u: Unrelated from Client {
+                  emit UnrelatedDone(u.id) -> External
                 }
               }
             }
@@ -808,34 +823,56 @@ public class OrleansSpikeTests
             {
                 services.AddSingleton(bundle);
                 services.AddSingleton<IOrleansEffectHost>(sp =>
-                    effectHost = new RoutingEffectHost(bundle, sp.GetRequiredService<IGrainFactory>()) { FailAllOutbox = true });
+                    effectHost = new RoutingEffectHost(bundle, sp.GetRequiredService<IGrainFactory>()) { FailIrreversibleTools = true });
             })
             .Build();
 
         await host.StartAsync();
         try
         {
-            var grain = host.Services.GetRequiredService<IGrainFactory>().GetGrain<IOrgActorGrain>("Emitter::DLQ");
-            var commit = await grain.CommitEnvelopeAsync(new OrleansEnvelopeDto
+            var grains = host.Services.GetRequiredService<IGrainFactory>();
+            var grain = grains.GetGrain<IOrgActorGrain>("Emitter::DLQ");
+            await using var engine = new OrgFabricEngine(bundle, ProofPolicy.DevBfs,
+                new OrgRuntimeConfig(new Dictionary<string, ModelTierBinding>(), new Dictionary<string, DecisionTierBinding>()),
+                [], new AutoApproveHumanHandler());
+            var executor = new OrleansIngressExecutor(grains, engine, "silo-1", effectHost: effectHost);
+            var entry = new InboxEntry(spec.Name,
+                new OrgEnvelope("outbox-dead-1", "DLQ", "Client", "Emitter", "Kick",
+                    new Dictionary<string, object?> { ["id"] = "DLQ" }),
+                "emitter-dlq", 0, new InboxAdmissionInfo(DateTimeOffset.UtcNow, "silo-1", "b"), "r");
+            var handoff = await executor.ExecuteAsync(entry, CancellationToken.None);
+            Assert.Equal(InboxOutcome.Committed, handoff.Outcome);
+            Assert.False(handoff.OutputsComplete);
+            await Assert.ThrowsAsync<IOException>(() => handoff.DeferredFlush!(CancellationToken.None));
+
+            var pending = (await grain.InspectStateAsync()).PendingOutbox[0];
+            Assert.Equal(("irreversible_tool", 1, "SIMULATED_OUTBOX_FAILURE"), (pending.Kind, pending.Attempts, pending.LastError));
+
+            var unrelated = await grain.CommitEnvelopeAsync(new OrleansEnvelopeDto
             {
-                EnvelopeId = "outbox-dead-1",
+                EnvelopeId = "outbox-unrelated-1",
                 CorrelationId = "DLQ",
                 Sender = "Client",
                 Target = "Emitter",
-                MsgType = "Kick",
+                MsgType = "Unrelated",
                 PayloadJson = new Dictionary<string, string> { ["id"] = JsonSerializer.Serialize("DLQ") }
             });
-            Assert.Equal("Committed", commit.Outcome);
+            Assert.Equal("Committed", unrelated.Outcome);
 
-            for (var attempt = 1; attempt < 8; attempt++)
-                await Assert.ThrowsAnyAsync<Exception>(() => grain.FlushPendingOutboxAsync());
+            for (var attempt = 2; attempt < 8; attempt++)
+                await Assert.ThrowsAsync<IOException>(() => grain.FlushPendingOutboxAsync());
             await grain.FlushPendingOutboxAsync();
 
             var state = await grain.InspectStateAsync();
             Assert.Empty(state.PendingOutbox);
-            var dead = Assert.Single(state.DeadOutbox);
-            Assert.Equal(("emit", 8, "SIMULATED_OUTBOX_FAILURE"), (dead.Kind, dead.Attempts, dead.LastError));
-            Assert.Empty(effectHost!.Dispatched);
+            Assert.Collection(state.DeadOutbox,
+                dead => Assert.Equal(("irreversible_tool", 8, "SIMULATED_OUTBOX_FAILURE"), (dead.Kind, dead.Attempts, dead.LastError)),
+                skipped =>
+                {
+                    Assert.Equal(("emit", "Done", 0), (skipped.Kind, skipped.OpOrMsgType, skipped.Attempts));
+                    Assert.Contains("Not dispatched", skipped.LastError);
+                });
+            Assert.Equal(("emit", "External", "UnrelatedDone"), Assert.Single(effectHost!.Dispatched));
         }
         finally
         {

@@ -33,6 +33,8 @@ public sealed class PendingOutboxItemDto
     [Id(6)] public string? InboxRootEnvelopeId { get; set; }
     [Id(7)] public int Attempts { get; set; }
     [Id(8)] public string? LastError { get; set; }
+    [Id(9)] public string? TurnEnvelopeId { get; set; }
+    [Id(10)] public Guid ItemId { get; set; }
 }
 
 [GenerateSerializer]
@@ -65,7 +67,8 @@ public interface IOrgActorGrain : IGrainWithStringKey
     Task<string> ReceiveEnvelopeAsync(OrleansEnvelopeDto envelope);
     Task<OrleansCommitResult> CommitEnvelopeAsync(OrleansEnvelopeDto envelope);
     Task FlushAndReplayAsync(List<OrleansEnvelopeDto> unstashedToReplay);
-    Task AcknowledgeOutboxItemsAsync(List<string> idempotencyKeys);
+    Task AcknowledgeOutboxItemAsync(Guid itemId);
+    Task RecordOutboxDispatchFailureAsync(Guid itemId, string error, bool permanent);
     [AlwaysInterleave] Task<int> FlushPendingOutboxAsync();
     Task<OrleansActorRecord> InspectStateAsync();
     Task TriggerReminderForTestAsync(string reminderName);
@@ -132,25 +135,15 @@ public static class OrleansOrgRouter
     }
 
     public static Task<OrleansCommitResult> CommitAsync(IGrainFactory grains, ActorDecl actor, string entityKey, OrleansEnvelopeDto dto)
-    {
-        if (actor.IsReentrant)
-            return grains.GetGrain<IOrgReentrantActorGrain>($"{actor.Name}::{entityKey}").CommitEnvelopeAsync(dto);
-        return grains.GetGrain<IOrgActorGrain>($"{actor.Name}::{entityKey}").CommitEnvelopeAsync(dto);
-    }
+        => GetStatefulActor(grains, actor, entityKey).CommitEnvelopeAsync(dto);
 
     public static Task FlushAndReplayAsync(IGrainFactory grains, ActorDecl actor, string entityKey, List<OrleansEnvelopeDto> unstashedToReplay)
-    {
-        if (actor.IsReentrant)
-            return grains.GetGrain<IOrgReentrantActorGrain>($"{actor.Name}::{entityKey}").FlushAndReplayAsync(unstashedToReplay);
-        return grains.GetGrain<IOrgActorGrain>($"{actor.Name}::{entityKey}").FlushAndReplayAsync(unstashedToReplay);
-    }
+        => GetStatefulActor(grains, actor, entityKey).FlushAndReplayAsync(unstashedToReplay);
 
-    public static Task AcknowledgeOutboxItemsAsync(IGrainFactory grains, ActorDecl actor, string entityKey, List<string> idempotencyKeys)
-    {
-        if (actor.IsReentrant)
-            return grains.GetGrain<IOrgReentrantActorGrain>($"{actor.Name}::{entityKey}").AcknowledgeOutboxItemsAsync(idempotencyKeys);
-        return grains.GetGrain<IOrgActorGrain>($"{actor.Name}::{entityKey}").AcknowledgeOutboxItemsAsync(idempotencyKeys);
-    }
+    public static IOrgActorGrain GetStatefulActor(IGrainFactory grains, ActorDecl actor, string entityKey)
+        => actor.IsReentrant
+            ? grains.GetGrain<IOrgReentrantActorGrain>($"{actor.Name}::{entityKey}")
+            : grains.GetGrain<IOrgActorGrain>($"{actor.Name}::{entityKey}");
 }
 
 public interface IOrleansEffectHost
@@ -275,12 +268,13 @@ public abstract class OrgActorGrainBase(
         FieldsJson = new Dictionary<string, string>(src.FieldsJson, StringComparer.Ordinal),
         ProcessedEnvelopeIds = new HashSet<string>(src.ProcessedEnvelopeIds, StringComparer.Ordinal),
         EffectLedger = new HashSet<string>(src.EffectLedger, StringComparer.Ordinal),
-        PendingOutbox = src.PendingOutbox.Select(CloneOutboxItem).ToList(),
+        // Keep item identity across rollback while an interleaved dispatch awaits its result.
+        PendingOutbox = [.. src.PendingOutbox],
         Escalations = [.. src.Escalations],
         StashedEnvelopes = [.. src.StashedEnvelopes],
         ActiveBundleJson = src.ActiveBundleJson,
         ResolvedApprovalGates = new Dictionary<string, string>(src.ResolvedApprovalGates, StringComparer.Ordinal),
-        DeadOutbox = src.DeadOutbox.Select(CloneOutboxItem).ToList(),
+        DeadOutbox = [.. src.DeadOutbox],
         ReminderTickSeq = src.ReminderTickSeq
     };
 
@@ -294,7 +288,9 @@ public abstract class OrgActorGrainBase(
         CorrelationId = item.CorrelationId,
         InboxRootEnvelopeId = item.InboxRootEnvelopeId,
         Attempts = item.Attempts,
-        LastError = item.LastError
+        LastError = item.LastError,
+        TurnEnvelopeId = item.TurnEnvelopeId,
+        ItemId = item.ItemId
     };
 
     public Task<string> ReceiveEnvelopeAsync(OrleansEnvelopeDto dto)
@@ -513,22 +509,19 @@ public abstract class OrgActorGrainBase(
             await ReceiveEnvelopeCoreAsync(unstashed, allowLegacyUnverifiedPayload: true);
     }
 
-    public async Task AcknowledgeOutboxItemsAsync(List<string> idempotencyKeys)
+    public async Task AcknowledgeOutboxItemAsync(Guid itemId)
     {
-        if (idempotencyKeys.Count == 0) return;
+        if (itemId == Guid.Empty) throw new ArgumentException("Outbox item ID is required.", nameof(itemId));
         await _stateLock.WaitAsync();
         try
         {
-            if (storage.State.PendingOutbox.Count == 0) return;
-            var set = new HashSet<string>(idempotencyKeys, StringComparer.Ordinal);
+            var index = storage.State.PendingOutbox.FindIndex(item => item.ItemId == itemId);
+            if (index < 0) return;
             var before = CloneRecord(storage.State);
-            var removed = storage.State.PendingOutbox.RemoveAll(item => set.Contains(item.IdempotencyKey));
-            if (removed > 0)
-            {
-                await PersistStateOrRestoreAsync(before);
-                if (storage.State.PendingOutbox.Count == 0)
-                    await StopOutboxReminderAsync();
-            }
+            storage.State.PendingOutbox.RemoveAt(index);
+            await PersistStateOrRestoreAsync(before);
+            if (storage.State.PendingOutbox.Count == 0)
+                await StopOutboxReminderAsync();
         }
         finally { _stateLock.Release(); }
     }
@@ -670,94 +663,97 @@ public abstract class OrgActorGrainBase(
                 }
                 else
                 {
-                    try
-                    {
-                        await effectHost.DispatchOutboxItemAsync(corr, actorName, entityKey, next);
-                    }
-                    catch (UnknownEmitTargetException ex)
-                    {
-                        await RecordOutboxFailureAsync(next, ex.Message, permanent: true);
-                        OrgTelemetry.DeliveryBatchDeadLettered.Add(1,
-                            new KeyValuePair<string, object?>("org.actor", actorName),
-                            new KeyValuePair<string, object?>("org.permanent", true));
-                        _logger?.LogError(ex,
-                            "Dead-lettered Orleans outbox item {IdempotencyKey} for {Actor}[{EntityKey}] (correlationId={CorrelationId})",
-                            next.IdempotencyKey, actorName, entityKey, next.CorrelationId);
-                        continue;
-                    }
+                    await effectHost.DispatchOutboxItemAsync(corr, actorName, entityKey, next);
                 }
-
-                await _stateLock.WaitAsync();
-                try
-                {
-                    if (storage.State.PendingOutbox.Count > 0 && ReferenceEquals(storage.State.PendingOutbox[0], next))
-                    {
-                        var before = CloneRecord(storage.State);
-                        storage.State.PendingOutbox.RemoveAt(0);
-                        await PersistStateOrRestoreAsync(before);
-                    }
-                }
-                finally { _stateLock.Release(); }
-                flushed++;
             }
             catch (Exception ex)
             {
-                OrgTelemetry.OrleansFlushFailures.Add(1,
-                    new KeyValuePair<string, object?>("org.name", _activeBundle.Spec.Name),
-                    new KeyValuePair<string, object?>("org.actor", actorName),
-                    new KeyValuePair<string, object?>("effect.kind", next.Kind));
-                var dead = await RecordOutboxFailureAsync(next, ex.Message, permanent: false);
-                if (dead)
-                {
-                    OrgTelemetry.DeliveryBatchDeadLettered.Add(1,
-                        new KeyValuePair<string, object?>("org.actor", actorName),
-                        new KeyValuePair<string, object?>("org.permanent", false));
-                    _logger?.LogError(ex,
-                        "Dead-lettered Orleans outbox item {IdempotencyKey} for {Actor}[{EntityKey}] after {Attempts} attempts (correlationId={CorrelationId})",
-                        next.IdempotencyKey, actorName, entityKey, OutboxMaxAttempts, next.CorrelationId);
+                if (await RecordOutboxFailureAsync(next, next.ItemId, ex.Message, ex is UnknownEmitTargetException))
                     continue;
-                }
-                _logger?.LogWarning(ex,
-                    "Orleans outbox item {IdempotencyKey} for {Actor}[{EntityKey}] failed on attempt {Attempt}/{MaxAttempts} (correlationId={CorrelationId}); retrying",
-                    next.IdempotencyKey, actorName, entityKey, next.Attempts + 1, OutboxMaxAttempts, next.CorrelationId);
                 throw;
             }
+
+            await _stateLock.WaitAsync();
+            try
+            {
+                if (storage.State.PendingOutbox.Count > 0 && ReferenceEquals(storage.State.PendingOutbox[0], next))
+                {
+                    var before = CloneRecord(storage.State);
+                    storage.State.PendingOutbox.RemoveAt(0);
+                    await PersistStateOrRestoreAsync(before);
+                }
+            }
+            finally { _stateLock.Release(); }
+            flushed++;
         }
     }
 
-    private async Task<bool> RecordOutboxFailureAsync(PendingOutboxItemDto item, string error, bool permanent)
+    public async Task RecordOutboxDispatchFailureAsync(Guid itemId, string error, bool permanent)
+    {
+        if (itemId == Guid.Empty) throw new ArgumentException("Outbox item ID is required.", nameof(itemId));
+        await RecordOutboxFailureAsync(null, itemId, error, permanent);
+    }
+
+    private async Task<bool> RecordOutboxFailureAsync(PendingOutboxItemDto? item, Guid itemId, string error, bool permanent)
     {
         await _stateLock.WaitAsync();
         try
         {
             var index = storage.State.PendingOutbox.FindIndex(candidate =>
-                ReferenceEquals(candidate, item)
-                || (!string.IsNullOrEmpty(item.IdempotencyKey)
-                    && candidate.IdempotencyKey == item.IdempotencyKey)
-                || (string.IsNullOrEmpty(item.IdempotencyKey)
-                    && candidate.Kind == item.Kind
-                    && candidate.TargetOrTool == item.TargetOrTool
-                    && candidate.OpOrMsgType == item.OpOrMsgType
-                    && candidate.CorrelationId == item.CorrelationId
-                    && candidate.ArgsJson.Count == item.ArgsJson.Count
-                    && candidate.ArgsJson.All(kv => item.ArgsJson.TryGetValue(kv.Key, out var value) && value == kv.Value)));
-            if (index < 0) return false;
+                ReferenceEquals(candidate, item) || (itemId != Guid.Empty && candidate.ItemId == itemId));
+            if (index < 0) return true;
 
             var failed = CloneOutboxItem(storage.State.PendingOutbox[index]);
             failed.Attempts++;
             failed.LastError = error;
-            var dead = permanent || failed.Attempts >= OutboxMaxAttempts;
+            // Legacy rows lack a turn ID: retry an irreversible effect rather than release an unidentifiable suffix.
+            var dead = permanent || (failed.Attempts >= OutboxMaxAttempts
+                && (failed.Kind != "irreversible_tool" || failed.TurnEnvelopeId is not null));
             var before = CloneRecord(storage.State);
             if (dead)
             {
                 storage.State.PendingOutbox.RemoveAt(index);
                 storage.State.DeadOutbox.Add(failed);
+                if (failed.Kind == "irreversible_tool" && failed.TurnEnvelopeId is not null)
+                {
+                    for (var i = index; i < storage.State.PendingOutbox.Count;)
+                    {
+                        var pending = storage.State.PendingOutbox[i];
+                        if (pending.TurnEnvelopeId != failed.TurnEnvelopeId)
+                        {
+                            i++;
+                            continue;
+                        }
+                        var skipped = CloneOutboxItem(pending);
+                        skipped.LastError = $"Not dispatched because an irreversible effect from turn '{failed.TurnEnvelopeId}' failed.";
+                        storage.State.PendingOutbox.RemoveAt(i);
+                        storage.State.DeadOutbox.Add(skipped);
+                    }
+                }
             }
             else
             {
                 storage.State.PendingOutbox[index] = failed;
             }
             await PersistStateOrRestoreAsync(before);
+            var (actorName, entityKey, _) = ResolveIdentity();
+            OrgTelemetry.OrleansFlushFailures.Add(1,
+                new KeyValuePair<string, object?>("org.name", _activeBundle.Spec.Name),
+                new KeyValuePair<string, object?>("org.actor", actorName),
+                new KeyValuePair<string, object?>("effect.kind", failed.Kind));
+            if (dead)
+            {
+                OrgTelemetry.DeliveryBatchDeadLettered.Add(1,
+                    new KeyValuePair<string, object?>("org.actor", actorName),
+                    new KeyValuePair<string, object?>("org.permanent", permanent));
+                _logger?.LogError(
+                    "Dead-lettered Orleans outbox item {ItemId} for {Actor}[{EntityKey}] after {Attempts} attempts (correlationId={CorrelationId}): {Error}",
+                    failed.ItemId, actorName, entityKey, failed.Attempts, failed.CorrelationId, error);
+            }
+            else
+                _logger?.LogWarning(
+                    "Orleans outbox item {ItemId} for {Actor}[{EntityKey}] failed on attempt {Attempt} (correlationId={CorrelationId}); retrying: {Error}",
+                    failed.ItemId, actorName, entityKey, failed.Attempts, failed.CorrelationId, error);
             if (dead && storage.State.PendingOutbox.Count == 0)
                 await StopOutboxReminderAsync();
             return dead;
@@ -978,6 +974,8 @@ public abstract class OrgActorGrainBase(
     private static PendingOutboxItemDto WithRoot(PendingOutboxItemDto item, OrleansEnvelopeDto source)
     {
         item.InboxRootEnvelopeId = source.InboxRootEnvelopeId;
+        item.TurnEnvelopeId = source.EnvelopeId;
+        item.ItemId = Guid.NewGuid();
         return item;
     }
 

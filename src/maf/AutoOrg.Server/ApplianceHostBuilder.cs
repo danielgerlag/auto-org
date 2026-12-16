@@ -1277,6 +1277,8 @@ public static class ApplianceHostBuilder
             var fields = rec.FieldsJson.ToDictionary(kv => kv.Key, kv => ServerJsonHelpers.DeserializeScalar(kv.Value), StringComparer.Ordinal);
             static object OutboxView(PendingOutboxItemDto item) => new
             {
+                item.ItemId,
+                item.TurnEnvelopeId,
                 item.Kind,
                 item.IdempotencyKey,
                 item.TargetOrTool,
