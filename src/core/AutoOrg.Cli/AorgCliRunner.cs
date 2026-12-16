@@ -28,6 +28,7 @@ public static class AorgCliRunner
         ["simulate"] = "aorg simulate <spec.aorg> [--world <Name>] [--runs N] [--seed N] [--bindings <aorg.dev.toml>] [--json]\n  Run deterministic seeded Monte Carlo world simulation against OrgStepKernel.",
         ["fetch"] = "aorg fetch <spec.aorg> [--update]\n  Resolve remote `github:` / `https:` imports and skills, pin digests in `aorg.lock`, and populate `.aorg/cache/`.",
         ["skill"] = "aorg skill add <github:...|https://...> [--dir <org-dir>] [--name <SkillName>]\n  Fetch and pin a single remote skill into `aorg.lock` and print its `.aorg` snippet.",
+        ["mcp"] = McpImportCommand.Usage,
         ["contracts"] = "aorg contracts <spec.aorg> --lang <csharp|python> [-o <output-file>]\n  Project Plane 2 zero-logic DTOs and typed tool/extern interfaces.",
         ["diff"] = "aorg diff <old.aorg> <new.aorg>\n  Compare contract_sha256 & law_sha256 to classify safe hot-swap vs breaking contract redeploy.",
         ["conformance"] = "aorg conformance <spec.aorg> -o <vectors.json>\n  Export golden .NET OrgStepKernel conformance vectors for cross-language runtime parity.",
@@ -90,7 +91,7 @@ public static class AorgCliRunner
             var cmd = filteredArgs[0].ToLowerInvariant();
             var rest = filteredArgs[1..];
 
-            if (cmd is not ("deploy" or "undeploy") && CommandUsage.TryGetValue(cmd, out var cmdHelp) && rest.Any(a => a is "-h" or "--help"))
+            if (cmd is not ("deploy" or "undeploy" or "mcp") && CommandUsage.TryGetValue(cmd, out var cmdHelp) && rest.Any(a => a is "-h" or "--help"))
             {
                 stdout.WriteLine(cmdHelp);
                 return 0;
@@ -106,6 +107,7 @@ public static class AorgCliRunner
                 "verify-bundle" => await CmdVerifyBundleAsync(rest, stdout, stderr, theme, errTheme),
                 "fetch" => await CmdFetchAsync(rest, stdout, stderr, theme, ct),
                 "skill" => await CmdSkillAsync(rest, stdout, stderr, ct),
+                "mcp" => await McpImportCommand.RunAsync(rest, stdout, stderr, ct),
                 "contracts" => await CmdContractsAsync(rest, stdout, stderr),
                 "diff" => await CmdDiffAsync(rest, stdout, stderr),
                 "conformance" => await CmdConformanceAsync(rest, stdout, stderr),
@@ -217,6 +219,8 @@ public static class AorgCliRunner
         w.WriteLine("      Resolve and pin remote `github:` / `https:` imports & skills in `aorg.lock`.");
         w.WriteLine(Cmd("skill", "add <github:...|https://...> [--dir <org-dir>] [--name <SkillName>]"));
         w.WriteLine("      Fetch and pin a single remote skill into `aorg.lock`.");
+        w.WriteLine(Cmd("mcp", "import (--url <url> | --cmd <cmd> | --stdio \"<cmd>\" | --bindings <toml> --tool <Name> | --mcp-json <json>) [-o <file.aorg>] [--emit-bindings <toml>]"));
+        w.WriteLine("      Introspect an MCP server (`tools/list`) and generate `.aorg` tool definitions and TOML bindings.");
         w.WriteLine(Cmd("lsp", ""));
         w.WriteLine("      Start the stdio JSON-RPC 2.0 Language Server for VS Code.");
         w.WriteLine(Cmd("upgrade", "[--check] [--version <tag>] [--prerelease | --stable]"));
