@@ -545,11 +545,6 @@ def _monitor_blockers(cert: dict[str, Any], monitors: list[dict[str, Any]]) -> l
             b.append(f"{name}: invalid trigger count for {p['kind']}")
         elif count <= 0:
             b.append(f"{name}: vacuous {p['kind']}; trigger count must be positive")
-    engines = cert["engines"] if isinstance(cert["engines"], list) else []
-    if monitors and not any(isinstance(e, dict) and e.get("name") == "bfs" and e.get("completed") is True
-                            and e.get("passed") is True and e.get("exhaustive") is True for e in engines):
-        b.append("response and precedence claims require an exhaustive BFS run")
-
     declared: list[tuple[str, str, str]] = []
     for bound in cert["bounds"] if isinstance(cert["bounds"], list) else []:
         if not isinstance(bound, dict):
@@ -589,6 +584,9 @@ def strict_formal_blockers(cert: dict[str, Any]) -> list[str]:
     try:
         verify_blocks = _as_int(cov["verifyBlocks"])
         props_checked = _as_int(cov["propertiesChecked"])
+        props_proved = _as_int(cov["propertiesProved"])
+        decisions_total = _as_int(cov["decisionsTotal"])
+        decisions_proved = _as_int(cov["decisionsProved"])
         decisions_skipped = _as_int(cov["decisionsSkipped"])
     except ValueError:
         b.append("malformed certificate coverage")
@@ -598,13 +596,32 @@ def strict_formal_blockers(cert: dict[str, Any]) -> list[str]:
     if cov["truncated"] is not False:
         b.append("state-space exploration was truncated")
     if decisions_skipped > 0:
-        b.append(f"{decisions_skipped} decision table(s) were skipped by a solver")
+        b.append(f"{decisions_skipped} decision table(s) lack a universal proof (skipped)")
+    if decisions_skipped < 0 or decisions_proved < 0 or decisions_total != decisions_proved + decisions_skipped:
+        b.append("inconsistent decision coverage; rebuild the certificate")
     props = cert["properties"] if isinstance(cert["properties"], list) else []
     if any(isinstance(p, dict) and p.get("kind") == "conservation" for p in props):
         b.append("conservation proofs are outside the fuzz-validated fragment")
     monitors = [p for p in props if isinstance(p, dict) and p.get("kind") in _MONITOR_KINDS]
     b.extend(_monitor_blockers(cert, monitors))
     engines = cert["engines"] if isinstance(cert["engines"], list) else []
+    bfs = [e for e in engines if isinstance(e, dict) and e.get("name") == "bfs"]
+    if (len(bfs) != 1 or not all(bfs[0].get(k) is True for k in ("completed", "passed", "exhaustive"))
+            or any(type(cov[k]) is not int or cov[k] < 0 or type(bfs[0].get(field)) is not int
+                   or bfs[0][field] != cov[k] for k, field in (("exploredStates", "statesExplored"),
+                                                              ("transitionsExplored", "transitionsExplored")))):
+        b.append("missing or inconsistent exhaustive BFS coverage; rebuild the certificate")
+    decisions = [p for p in props if isinstance(p, dict) and p.get("kind") == "decision"]
+    if (any(p.get("verify") != "" or p.get("engine") != "decision-interval" or p.get("scope") is not None
+            or not isinstance(p.get("name"), str) for p in decisions)
+            or sum(p["name"].endswith(".UniversalCompleteness") for p in decisions) != decisions_total):
+        b.append("missing or inconsistent universal decision results; rebuild the certificate")
+    interval = [e for e in engines if isinstance(e, dict) and e.get("name") == "decision-interval"]
+    if (decisions_total or interval) and (
+            len(interval) != 1 or interval[0].get("completed") is not True or interval[0].get("passed") is not True
+            or type(interval[0].get("decisionsChecked")) is not int or interval[0]["decisionsChecked"] != decisions_proved
+            or interval[0].get("decisionsSkipped") != decisions_skipped):
+        b.append("missing or inconsistent decision-interval coverage; rebuild the certificate")
     for p in props:
         if not isinstance(p, dict) or p.get("kind") != "ranked_response":
             continue
@@ -622,7 +639,8 @@ def strict_formal_blockers(cert: dict[str, Any]) -> list[str]:
     # Induction can discharge an invariant, never a same-named progress obligation.
     unbounded_proofs = {
         f"{p.get('verify')}.{p.get('name')}" for p in props
-        if isinstance(p, dict) and p.get("kind") == "inductive_invariant" and _is_validated_unbounded_proof(p)
+        if isinstance(p, dict) and p.get("kind") == "inductive_invariant" and p.get("engine") == "induction"
+        and _is_validated_unbounded_proof(p)
     }
     unbounded_proofs.difference_update(f"{p.get('verify')}.{p.get('name')}" for p in monitors)
     for p in props:
@@ -654,13 +672,20 @@ def strict_formal_blockers(cert: dict[str, Any]) -> list[str]:
     not_proved = [p for p in props if _not_proved(p)]
     if not_proved:
         b.append("properties not proved: " + ", ".join(
-            f"{p.get('verify')}.{p.get('name')}={p.get('result')}" if isinstance(p, dict) else "?" for p in not_proved))
+            f"{p.get('verify')}.{p.get('name')}={p.get('result')}".lstrip(".") if isinstance(p, dict) else "?" for p in not_proved))
     bounded = _bounded_claims(props)
-    if len(bounded) < props_checked or ((monitors or any(p["kind"] == "effect" for p in bounded)) and (
-            len(bounded) != props_checked or type(cov["propertiesProved"]) is not int
-            or sum(p.get("result") == "proved" for p in bounded) != cov["propertiesProved"])):
+    if (any(p.get("engine") != "bfs" or p.get("scope") not in (None, "bounded") for p in bounded)
+            or any(isinstance(p, dict) and p.get("scope") != SCOPE_UNBOUNDED
+                   and p.get("kind") not in (*_BOUNDED_KINDS, "decision") for p in props)):
+        b.append("bounded claims require bounded BFS evidence")
+    if len(bounded) != props_checked or sum(p.get("result") == "proved" for p in bounded) != props_proved:
         b.append("property results do not account for every checked property")
-    for e in cert["engines"] if isinstance(cert["engines"], list) else []:
+    reported = cov["vacuousProperties"]
+    if (not isinstance(reported, list) or not all(isinstance(v, str) for v in reported)
+            or Counter(reported) != Counter(f"{p.get('verify')}.{p.get('name')}" for p in bounded
+                                            if p.get("result") == "vacuous")):
+        b.append("inconsistent vacuity evidence; rebuild the certificate")
+    for e in engines:
         if not isinstance(e, dict):
             b.append("malformed engine record")
             continue
@@ -674,19 +699,19 @@ def strict_formal_blockers(cert: dict[str, Any]) -> list[str]:
             b.append(f"engine '{name}' has malformed decision counts")
         elif skipped > 0:
             b.append(f"engine '{name}' skipped {skipped} decision table(s)")
+        elif skipped < 0 or (name == "z3" and e.get("completed") is True and (
+                type(e.get("decisionsChecked")) is not int or e["decisionsChecked"] != decisions_total)):
+            b.append(f"engine '{name}' has inconsistent decision counts")
     return list(dict.fromkeys(b))
 
 
 def _claim_binding_errors(cert: dict[str, Any], ir: dict[str, Any]) -> list[str]:
     blocks = ir.get("verifications")
-    props = cert.get("properties")
-    results = _bounded_claims(props) if isinstance(props, list) else []
-    has_monitors = any(p["kind"] in (*_MONITOR_KINDS, "effect") for p in results)
+    props = cert["properties"] if isinstance(cert.get("properties"), list) else []
+    results = _bounded_claims(props)
     if not isinstance(blocks, list):
-        return ["missing verify claims in the IR"] if has_monitors else []
+        return ["missing verify claims in the IR"]
     monitored = [v for v in blocks if isinstance(v, dict) and (v.get("responses") or v.get("precedences") or v.get("effects"))]
-    if not monitored and not has_monitors:
-        return []
 
     # Compare to the IR even when the signed bounds and coverage totals agree with the signed results.
     claims: list[tuple[str, str, str]] = []
@@ -718,9 +743,21 @@ def _claim_binding_errors(cert: dict[str, Any], ir: dict[str, Any]) -> list[str]
     coverage = cert.get("coverage")
     actual = [(p["verify"], p["kind"], p["name"]) for p in results
               if isinstance(p.get("verify"), str) and isinstance(p.get("name"), str)]
+    bounds = cert.get("bounds")
     if (not isinstance(coverage, dict) or coverage.get("verifyBlocks") != len(blocks)
+            or not isinstance(bounds, list) or not all(isinstance(b, dict) and isinstance(b.get("verify"), str) for b in bounds)
+            or Counter(b["verify"] for b in bounds) != block_counts
             or len(actual) != len(results) or Counter(claims) != Counter(actual)):
-        return ["bounded property results do not match the verify claims in the IR"]
+        return ["bounded property results do not match the verify claims in the IR; rebuild the certificate"]
+    listed: list[tuple[str, str, str]] = []
+    for bound in bounds:
+        for kind in ("invariant", "temporal"):
+            labels = bound.get(kind + "s", [])
+            if not isinstance(labels, list) or not all(isinstance(n, str) for n in labels):
+                return [f"malformed {kind} bounds; rebuild the certificate"]
+            listed.extend((bound["verify"], kind, n) for n in labels)
+    if Counter(listed) != Counter(c for c in claims if c[1] in ("invariant", "temporal")):
+        return ["certificate bounds do not match the verify claims in the IR; rebuild the certificate"]
     engines = cert.get("engines")
     if isinstance(engines, list) and any(isinstance(e, dict) and e.get("name") == "induction"
                                          and e.get("completed") is True for e in engines):
@@ -732,6 +769,42 @@ def _claim_binding_errors(cert: dict[str, Any], ir: dict[str, Any]) -> list[str]
         if rankings:
             return ["ranked response results do not match the verify claims in the IR"]
     return []
+
+
+def _decision_binding_errors(cert: dict[str, Any], ir: dict[str, Any]) -> list[str]:
+    tables = ir.get("decisions")
+    if not isinstance(tables, list):
+        return ["missing decision declarations in the IR"]
+    expected: list[str] = []
+    total = 0
+    errors: list[str] = []
+    for table in tables:
+        if not isinstance(table, dict) or not isinstance(table.get("name"), str):
+            return ["malformed decision declaration in the IR"]
+        if table.get("hitPolicy") not in ("first", "unique"):
+            continue
+        total += 1
+        name = table["name"]
+        expected.append(f"{name}.UniversalCompleteness")
+        if table["hitPolicy"] == "unique":
+            expected.append(f"{name}.UniversalMutualExclusion")
+        params = table.get("params")
+        if not isinstance(params, list) or not all(isinstance(p, dict) and isinstance(p.get("typeName"), str) for p in params):
+            return [f"{name}: malformed decision parameters in the IR"]
+        if any(p["typeName"] == "Judgment" or p["typeName"].startswith("Judgment<") for p in params):
+            rows = table.get("rows")
+            if (not isinstance(rows, list) or not any(
+                    isinstance(row, dict) and isinstance(cond := row.get("condition"), dict)
+                    and cond.get("$type") == "lit" and cond.get("value") is True for row in rows)
+                    or table["hitPolicy"] == "unique" and len(rows) > 1):
+                errors.append(f"{name}: unsupported Judgment obligation; bounded calls are not universal evidence")
+    props = cert.get("properties")
+    coverage = cert.get("coverage")
+    actual = [p.get("name") for p in props if isinstance(p, dict) and p.get("kind") == "decision"] if isinstance(props, list) else []
+    if (not isinstance(coverage, dict) or coverage.get("decisionsTotal") != total
+            or not all(isinstance(n, str) for n in actual) or Counter(actual) != Counter(expected)):
+        errors.append("missing or inconsistent universal decision evidence for the tables in the IR; rebuild the certificate")
+    return errors
 
 
 def certificate_binding_errors(
@@ -809,6 +882,7 @@ def certificate_binding_errors(
                 errors.append(f"missing bounded effect proof for {block['name']}.{rule['name']}")
     errors.extend(strict_formal_blockers(cert))
     errors.extend(_claim_binding_errors(cert, ir))
+    errors.extend(_decision_binding_errors(cert, ir))
     if ir.get("assurance") is not None:
         errors.extend(assurance_blockers(ir, cert))
     return errors

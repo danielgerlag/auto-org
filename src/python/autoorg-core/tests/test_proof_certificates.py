@@ -324,6 +324,7 @@ def test_signed_progress_requires_a_declared_actor_or_a_global_eventually_goal(k
         bundle, cert = _assured(verifiedLiveness=True)
         block = bundle["ir"]["verifications"][0]
         block["temporals"] = block.pop("invariants")
+        cert["bounds"][0].update(invariants=[], temporals=["NonNeg"])
         goal = block["temporals"][0]
         cert["properties"][-1].update(kind="temporal", holdsInitially=False)
 
@@ -355,6 +356,7 @@ def test_signed_assertions_require_a_bound_predicate(kind, global_goal):
     claim = block["invariants"][0]
     if kind == "temporal":
         block["temporals"] = block.pop("invariants")
+        cert["bounds"][0].update(invariants=[], temporals=["NonNeg"])
         cert["properties"][-1].update(kind="temporal", holdsInitially=False)
     if global_goal:
         claim.update(targetCollection="__global__", quantifierVar="__global__")
@@ -407,6 +409,7 @@ def test_assurance_liveness_needs_a_goal_that_starts_false():
         verify_bundle_integrity(bundle, trusted_keys=_sign(bundle, cert))
     block = bundle["ir"]["verifications"][0]
     block["temporals"] = block.pop("invariants")
+    cert["bounds"][0].update(invariants=[], temporals=["NonNeg"])
     goal = cert["properties"][-1]
     goal.update(kind="temporal", holdsInitially=False)
     verify_bundle_integrity(bundle, trusted_keys=_sign(bundle, cert))
@@ -529,10 +532,12 @@ def test_assurance_induction_requires_nonempty_complete_invariant_inventory():
     bundle, cert = _assured(unboundedSafety=True)
     block = bundle["ir"]["verifications"][0]
     block["temporals"] = block.pop("invariants")
+    cert["bounds"][0].update(invariants=[], temporals=["NonNeg"])
     cert["properties"][-1].update(kind="temporal", holdsInitially=False)
     with pytest.raises(OrgBundleIntegrityError, match="at least one invariant"):
         verify_bundle_integrity(bundle, trusted_keys=_sign(bundle, cert))
     block["invariants"] = [dict(block["temporals"][0], name=name) for name in ("First", "Second")]
+    cert["bounds"][0].update(invariants=["First", "Second"])
     cert["coverage"].update(propertiesChecked=3, propertiesProved=3)
     cert["engines"].append(dict(name="induction", completed=True, passed=True, decisionsSkipped=0))
     for name in ("First", "Second"):
@@ -725,6 +730,69 @@ def test_signed_certificate_records_bounds_and_engine() -> None:
     assert any(e["name"] == "bfs" and e["exhaustive"] for e in cert["engines"])
     assert cert["verifier"]["tool"] == "aorg-verify"
     assert strict_formal_blockers(cert) == []
+
+
+@pytest.mark.parametrize("kind", ["invariant", "temporal"])
+def test_strict_requires_the_full_ir_inventory_without_assurance(kind):
+    bundle = _signed_bundle()
+    cert = _signed_cert(bundle)
+    block = bundle["ir"]["verifications"][0]
+    extra = dict(block["invariants"][0], name="Missing")
+    block.setdefault(kind + "s", []).append(extra)
+    with pytest.raises(OrgBundleIntegrityError, match="verify claims in the IR"):
+        verify_bundle_integrity(bundle, ProofPolicy.STRICT_FORMAL, trusted_keys=_sign(bundle, cert))
+    cert["coverage"].update(propertiesChecked=2, propertiesProved=2)
+    cert["properties"].append(cert["properties"][-1])
+    cert["bounds"][0]["invariants"].append("NonNeg")
+    with pytest.raises(OrgBundleIntegrityError, match="verify claims in the IR"):
+        verify_bundle_integrity(bundle, ProofPolicy.STRICT_FORMAL, trusted_keys=_sign(bundle, cert))
+
+
+@pytest.mark.parametrize("change", [
+    lambda c: c["coverage"].update(propertiesProved=0),
+    lambda c: c["coverage"].update(propertiesProved=True),
+    lambda c: c["coverage"].update(exploredStates=0),
+    lambda c: c["properties"][-1].update(scope="other"),
+    lambda c: c["properties"][-1].update(engine="other"),
+    lambda c: c["properties"].append(c["properties"][-1]),
+    lambda c: c["coverage"].update(decisionsProved=0),
+    lambda c: c["coverage"].update(decisionsSkipped=-1),
+    lambda c: c["properties"][0].update(scope="unbounded", result="skipped"),
+    lambda c: c["engines"][1].update(decisionsChecked=0),
+])
+def test_strict_rejects_inconsistent_evidence_without_assurance(change):
+    cert = _signed_cert(_signed_bundle())
+    change(cert)
+    assert strict_formal_blockers(cert)
+
+
+def test_unique_requires_both_universal_results_and_checks_judgment_structure():
+    bundle = _signed_bundle()
+    cert = _signed_cert(bundle)
+    decision = bundle["ir"]["decisions"][0]
+    decision["hitPolicy"] = "unique"
+    decision["rows"][1]["condition"] = dict(decision["rows"][0]["condition"], op="<=")
+    with pytest.raises(OrgBundleIntegrityError, match="universal decision evidence"):
+        verify_bundle_integrity(bundle, ProofPolicy.STRICT_FORMAL, trusted_keys=_sign(bundle, cert))
+    cert["properties"].append(dict(cert["properties"][0], name="Route.UniversalMutualExclusion"))
+    verify_bundle_integrity(bundle, ProofPolicy.STRICT_FORMAL, trusted_keys=_sign(bundle, cert))
+    decision["params"][0]["typeName"] = "Judgment<Screen>"
+    with pytest.raises(OrgBundleIntegrityError, match="unsupported Judgment"):
+        verify_bundle_integrity(bundle, ProofPolicy.STRICT_FORMAL, trusted_keys=_sign(bundle, cert))
+    decision["rows"][1]["condition"] = {"$type": "lit", "value": True}
+    with pytest.raises(OrgBundleIntegrityError, match="unsupported Judgment"):
+        verify_bundle_integrity(bundle, ProofPolicy.STRICT_FORMAL, trusted_keys=_sign(bundle, cert))
+
+
+def test_signed_legacy_omission_of_judgment_fallback_needs_rebuild():
+    bundle = json.loads(SUPPORT_DESK.read_text(encoding="utf-8"))
+    cert = bundle["attestation"]["certificate"]
+    verify_bundle_integrity(bundle, ProofPolicy.STRICT_FORMAL, trusted_keys=_sign(bundle, cert))
+    cert["properties"] = [p for p in cert["properties"] if p["name"] != "ScreenRoute.UniversalCompleteness"]
+    cert["coverage"].update(decisionsTotal=1, decisionsProved=1)
+    next(e for e in cert["engines"] if e["name"] == "decision-interval")["decisionsChecked"] = 1
+    with pytest.raises(OrgBundleIntegrityError, match="universal decision evidence.*rebuild"):
+        verify_bundle_integrity(bundle, ProofPolicy.STRICT_FORMAL, trusted_keys=_sign(bundle, cert))
 
 
 def test_strict_effect_coverage_requires_each_named_bounded_bfs_result():
@@ -953,7 +1021,7 @@ def test_unbounded_results_count_only_inside_the_fuzz_validated_fragment() -> No
     """Mirrors ProofCertificateTests.UnboundedResults_CountTowardStrictOnlyInsideTheFuzzValidatedFragment."""
     cert = _signed_cert(_signed_bundle())
     vacuous = copy.deepcopy(cert)
-    vacuous["coverage"]["vacuousProperties"] = ["PayProof.NonNeg"]
+    vacuous["coverage"].update(vacuousProperties=["PayProof.NonNeg"], propertiesProved=0)
     for p in vacuous["properties"]:
         if p["name"] == "NonNeg":
             p["result"] = "vacuous"

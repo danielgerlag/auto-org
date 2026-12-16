@@ -172,7 +172,7 @@ public static class SymbolicBackends
                 ElapsedMs: 0, UsedExternalSolver: false);
         var sw = Stopwatch.StartNew();
         var decProofs = DecisionIntervalProver.VerifyAll(spec);
-        var failedDec = decProofs.FirstOrDefault(p => !p.Proved);
+        var failedDec = decProofs.FirstOrDefault(p => p.Failed);
         if (failedDec is not null)
         {
             sw.Stop();
@@ -214,13 +214,15 @@ public static class SymbolicBackends
                 DecisionsSkipped: z3Skipped);
         }
 
+        int proved = decProofs.Count(p => p.Proved);
+        var summary = $"Interval proofs ({proved} proved, {decProofs.Count - proved} skipped) + compositional check ({comp.TotalExploredStates} states across {comp.Domains.Count} domain(s))";
         return new SymbolicBackendResult(
             "z3",
             Passed: true,
             Available: true,
-            Summary: usedRealZ3
-                ? $"External Z3 SMT ({z3Note}) + interval proofs ({decProofs.Count} proved) + compositional check ({comp.TotalExploredStates} states across {comp.Domains.Count} domain(s)) passed"
-                : $"Interval proofs ({decProofs.Count} proved) + compositional check ({comp.TotalExploredStates} states across {comp.Domains.Count} domain(s)) passed (built-in prover; install Python `z3-solver` for external SMT attestation)",
+            Summary: usedRealZ3 ? $"External Z3 SMT ({z3Note}) + {summary}"
+                : z3Skipped > 0 ? $"{summary}; external Z3 skipped {z3Skipped} unsupported decision(s)"
+                : $"{summary} (built-in prover; install Python `z3-solver` for external SMT attestation)",
             ElapsedMs: sw.ElapsedMilliseconds,
             UsedExternalSolver: usedRealZ3,
             DecisionsChecked: z3Checked,

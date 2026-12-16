@@ -7,15 +7,15 @@
   "attestation": {
     "tier": "strict_formal",
     "passed": true,
-    "exploredStates": 184,
-    "transitionsExplored": 399,
+    "exploredStates": 1104,
+    "transitionsExplored": 4102,
     "propertiesProved": [
       "HighRefundRequiresManager",
       "RefundRequiresApproval",
       "RefundMatchesRecord",
       "OneRefundPerTicket"
     ],
-    "verifierVersion": "aorg-verify/0.1.0-preview.5\u002Bd4a90ddb5d8542fa655a971d75a8fd9d325f826d\u002Bbfs",
+    "verifierVersion": "aorg-verify/0.1.0-preview.5\u002Ba82fe5c3ce5a0ec4c2eaab1bdab4d6005604c473\u002Bbfs",
     "certificate": {
       "schema": "https://auto-org.dev/proof-certificate/v1",
       "orgName": "SimpleSupportDesk",
@@ -30,8 +30,8 @@
       "passed": true,
       "verifier": {
         "tool": "aorg-verify",
-        "version": "0.1.0-preview.5\u002Bd4a90ddb5d8542fa655a971d75a8fd9d325f826d",
-        "assemblySha256": "21e7e4130527c40be7f1fa42c8912d0880aa748d16152e98d811376b0ffaabde"
+        "version": "0.1.0-preview.5\u002Ba82fe5c3ce5a0ec4c2eaab1bdab4d6005604c473",
+        "assemblySha256": "12e9eb8aca32dd81e6a955afa46964aadb8c6a2c6affb32739f3f32a09beb105"
       },
       "bounds": [
         {
@@ -61,15 +61,17 @@
           "temporals": [],
           "autoDomains": true,
           "derivedDomains": {
-            "judge:ScreenTicket.prompt_injection": "{0.25, 0.575, 0.75, 0.925}",
+            "judge:ScreenTicket.prompt_injection": "{0.25, 0.5, 0.575, 0.65, 0.75, 0.85, 0.925}",
             "msg:CustomerTicket.body": "{\u0022body_val\u0022}",
             "msg:CustomerTicket.ticket_id": "{\u0022T1\u0022}",
             "msg:DraftResolution.refund_usd": "{-1, 0, 1, 40, 100, 101, 250}",
             "msg:DraftResolution.reply": "{\u0022reply_val\u0022}",
-            "tun:ScreenRoute#0": "{0.5, 0.675, 0.85}"
+            "tun:ScreenRoute#0": "{0.5, 0.575, 0.65, 0.75, 0.85}"
           },
           "reductions": [],
-          "limitsHit": [],
+          "limitsHit": [
+            "World inputs were limited to 2 per key for \u0060world_emit Customer : CustomerTicket -\u003E RefundGateActor\u0060; raise \u0060MaxWorldInputsPerKey\u0060 to explore longer input sequences."
+          ],
           "actorKeyCounts": {
             "RefundGateActor": 1
           },
@@ -84,10 +86,17 @@
             "AgentStepCostUsd": "0.25",
             "AgentStepTokens": "1000"
           },
+          "assumptions": {
+            "delivery": "reliable unordered mailbox; fresh inputs, no transport loss or duplication; ephemeral timers may be lost",
+            "fairness": "not used for safety",
+            "worldInputs": [
+              "Customer:CustomerTicket-\u003ERefundGateActor (fair)"
+            ]
+          },
           "effectTriggers": {
-            "RefundRequiresApproval": 22,
-            "RefundMatchesRecord": 55,
-            "OneRefundPerTicket": 55
+            "RefundRequiresApproval": 140,
+            "RefundMatchesRecord": 317,
+            "OneRefundPerTicket": 317
           },
           "unprotectedOperations": []
         }
@@ -96,16 +105,28 @@
         "verifyBlocks": 1,
         "propertiesChecked": 4,
         "propertiesProved": 4,
-        "exploredStates": 184,
-        "transitionsExplored": 399,
-        "decisionsTotal": 1,
-        "decisionsProved": 1,
+        "exploredStates": 1104,
+        "transitionsExplored": 4102,
+        "decisionsTotal": 2,
+        "decisionsProved": 2,
         "decisionsSkipped": 0,
         "truncated": false,
         "vacuousProperties": [],
         "unreachableHandlers": []
       },
       "properties": [
+        {
+          "verify": "",
+          "name": "ScreenRoute.UniversalCompleteness",
+          "kind": "decision",
+          "result": "proved",
+          "engine": "decision-interval",
+          "scope": null,
+          "fuzzValidated": null,
+          "detail": "Literal true covers all inputs; this does not prove error-free evaluation of guards or results.",
+          "isUnbounded": false,
+          "isValidatedUnboundedProof": false
+        },
         {
           "verify": "",
           "name": "RefundTier.UniversalCompleteness",
@@ -169,8 +190,8 @@
           "completed": true,
           "passed": true,
           "exhaustive": true,
-          "statesExplored": 184,
-          "transitionsExplored": 399,
+          "statesExplored": 1104,
+          "transitionsExplored": 4102,
           "decisionsChecked": 0,
           "decisionsSkipped": 0,
           "detail": "Exhaustive breadth-first exploration of the declared bounded abstraction (fails closed on state-limit truncation).",
@@ -184,13 +205,13 @@
           "exhaustive": false,
           "statesExplored": 0,
           "transitionsExplored": 0,
-          "decisionsChecked": 1,
+          "decisionsChecked": 2,
           "decisionsSkipped": 0,
-          "detail": "Threshold-interval completeness and mutual exclusion for unique/first decision tables.",
+          "detail": "Universal completeness and mutual exclusion by threshold intervals or structural proof.",
           "fuzzValidatedFragment": null
         }
       ],
-      "issuedAt": "2026-12-15T20:13:15.0522132\u002B00:00"
+      "issuedAt": "2026-12-16T04:49:30.0084478\u002B00:00"
     }
   },
   "ir": {

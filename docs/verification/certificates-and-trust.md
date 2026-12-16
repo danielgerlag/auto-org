@@ -81,11 +81,19 @@ The tier is derived, never chosen. A certificate is `strict_formal` only when ev
 | `coverage.vacuousProperties` is empty, except for invariants with a fuzz-validated unbounded proof | Vacuous results count toward `propertiesChecked`, not `propertiesProved`. Only an invariant can be discharged by induction (below). |
 | Every legacy `temporal` result has `holdsInitially: false` | An `eventually` goal true at step zero is recorded as `vacuous`, even if later false. Older temporal certificates without this evidence must be rebuilt or reverified on load. |
 | Each `response` or `precedence` result has `triggerCount > 0` | Strict admission requires exhaustive bounded BFS evidence matching the declared IR claims and certificate bounds. Never-triggered properties are vacuous; an inductive invariant cannot discharge them. |
-| `coverage.decisionsSkipped == 0` and no engine has `decisionsSkipped > 0` | `--backend z3` reports every decision table it couldn't encode. A skipped table blocks `strict_formal`. |
-| Every bounded `properties[].result` is `proved` (or a discharged `vacuous`), one result per checked invariant/temporal, and no unbounded result is `violated`. | Per-property results are recorded. Unbounded results never stand in for a missing bounded result. |
+| `coverage.decisionsProved == coverage.decisionsTotal`, `coverage.decisionsSkipped == 0`, and no engine skipped a table | Every declared `first` or `unique` table requires universal completeness. `unique` also requires universal mutual exclusion. An additional engine such as Z3 reports its own skips; these also block `strict_formal`. |
+| Every bounded property is `proved` (or a discharged `vacuous`), and no unbounded result is `violated`. | Both runtimes derive the full list from the executing IR, even without `assurance`. Each invariant, `eventually`, response, precedence and effect needs its own bounded BFS result matching the block, kind and name, including multiplicity. The checked, proved and vacuous counts must agree. Unbounded results never replace missing bounded evidence. |
 | Every requested engine (`engines[].required`) completed and passed. | `--backend z3` without an installed solver, `--backend induction` without an SMT solver, or a backend with nothing to check doesn't count as having run. |
 
 `coverage.unreachableHandlers` lists handlers the bounded run never exercised. It is informational and doesn't block the tier.
+
+Decision coverage counts **tables**, not rows, calls or individual obligations. A table counts as proved only when all of its obligations are proved. For `Judgment` and `Judgment<T>` parameters, a literal `when true` establishes row coverage for all inputs; it does not prove that evaluating predicates or results is error-free. Only a table with at most one row establishes exclusion structurally. Other Judgment obligations are reported as `skipped` (bounded only), not as counterexamples. For example, calling a table only when `j.risk < 0.6` cannot rule out a gap at `0.6`. A passing bounded run can still produce a `dev_bfs` bundle, but `build --strict` and `assurance` reject it.
+
+Older certificates that omitted a claim or a decision table must be rebuilt and signed again, or reverified on load in .NET. Reducing the coverage totals or changing the certificate bounds cannot remove an obligation from the IR.
+
+**After a verifier soundness fix, rebuild and re-sign affected bundles** with the corrected verifier (`aorg build org.aorg --strict --sign-key local.key.pem`). Even a complete claim list can pass structural checks while carrying an old, incorrect result. Use `--min-verifier-version` only with a genuinely newer release containing the fix: SemVer ignores `+commit` build metadata.
+
+In .NET, `--reverify` is a fallback: a qualifying trusted signature wins first. To force a fresh local check without rebuilding, run `aorg verify-bundle org.orgir.json --reverify` with `AORG_PROOF_TRUSTED_KEYS` unset and no `--trusted-key` arguments. This checks the bundle but does not replace its certificate.
 
 `--backend tlc` adds an exhaustive TLC run. `--backend apalache` runs bounded symbolic model checking (`apalache-mc check`, recorded with `exhaustive: false` so Apalache alone never mints `strict_formal`; see [Apalache](/verification/external-and-assurance#apalache-backend-apalache)).
 
@@ -118,7 +126,7 @@ The certificate is a JSON object (`predicateType` `https://auto-org.dev/proof-ce
   "contractSha256": "…", "lawSha256": "…",
   "irSha256": "…",            // canonical hash of the whole `ir` object
   "abstractionSha256": "…",   // canonical hash of `ir.verifications` (bounds, world_emits, properties)
-  "tier": "strict_formal", "engine": "bfs+tlc", "exhaustive": true, "passed": true,
+  "tier": "strict_formal", "engine": "bfs", "exhaustive": true, "passed": true,
   "verifier": { "tool": "aorg-verify", "version": "0.1.0+<commit>", "assemblySha256": "…" },
   "bounds": [ { "verify": "PayProof", "bounds": { "amount": ["10", "200"], "MaxMailboxes": ["3"] },
                 "externalEmits": ["Client:Pay->PayActor"], "invariants": ["NonNeg"], "temporals": [],
@@ -133,7 +141,9 @@ The certificate is a JSON object (`predicateType` `https://auto-org.dev/proof-ce
   "properties": [ { "verify": "PayProof", "name": "NonNeg", "kind": "invariant", "result": "proved", "engine": "bfs" },
                   { "verify": "", "name": "Route.UniversalCompleteness", "kind": "decision", "result": "proved", "engine": "decision-interval" } ],
   "engines": [ { "name": "bfs", "required": true, "completed": true, "passed": true, "exhaustive": true,
-                 "statesExplored": 10, "transitionsExplored": 14, "decisionsChecked": 0, "decisionsSkipped": 0, "detail": "…" } ],
+                 "statesExplored": 10, "transitionsExplored": 14, "decisionsChecked": 0, "decisionsSkipped": 0, "detail": "…" },
+               { "name": "decision-interval", "required": false, "completed": true, "passed": true, "exhaustive": false,
+                 "statesExplored": 0, "transitionsExplored": 0, "decisionsChecked": 1, "decisionsSkipped": 0, "detail": "…" } ],
   "issuedAt": "2026-12-14T19:00:00.0000000+00:00"
 }
 ```

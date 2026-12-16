@@ -234,11 +234,11 @@ public sealed class AorgLspServer(Stream input, Stream output)
             {
                 if (!dp.Proved)
                 {
-                    decisionsProved = false;
+                    if (dp.Failed) decisionsProved = false;
                     var sym = symbols.FirstOrDefault(s => s.Name == dp.DecisionName);
                     int lineIdx = sym?.Line ?? 0;
-                    diagnostics.Add(MakeDiagnostic(lineIdx, sym?.Col ?? 0, sym?.EndCol ?? 20, 1, "AORG_SMT",
-                        $"Decision '{dp.DecisionName}' failed {dp.PropertyName}: {dp.Counterexample}"));
+                    diagnostics.Add(MakeDiagnostic(lineIdx, sym?.Col ?? 0, sym?.EndCol ?? 20, dp.Failed ? 1 : 2, "AORG_SMT",
+                        $"Decision '{dp.DecisionName}' {(dp.Failed ? "failed" : "skipped")} {dp.PropertyName}: {dp.SkipReason ?? dp.Counterexample}"));
                 }
             }
 

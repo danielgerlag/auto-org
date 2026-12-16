@@ -6,7 +6,12 @@ public sealed record DecisionProofResult(
     string DecisionName,
     string PropertyName,
     bool Proved,
-    string? Counterexample);
+    string? Counterexample)
+{
+    public string? SkipReason { get; init; }
+    public string? ProofDetail { get; init; }
+    public bool Failed => !Proved && SkipReason is null;
+}
 
 /// <summary>
 /// Solver-free decision proofs over runtime comparison cells and independent tunable intervals.
@@ -35,9 +40,22 @@ public static class DecisionIntervalProver
             return Unprovable(dec,
                 "Compound arithmetic (+ / -) in condition is outside the scalar threshold fragment");
 
-        // Structured Judgment<J> tables are verified via OrgModelChecker threshold cells
-        if (dec.Params.Any(p => IsJudgmentType(p.TypeName)))
+        // Reachable calls in the model cannot establish a universal statement about all judgments.
+        if (dec.HasJudgmentParameter())
+        {
+            foreach (var obligation in dec.UniversalObligations())
+            {
+                bool proved = dec.HasStructuralProof(obligation);
+                results.Add(new(dec.Name, obligation, proved, null)
+                {
+                    ProofDetail = !proved ? null : obligation == "UniversalCompleteness"
+                        ? "Literal true covers all inputs; this does not prove error-free evaluation of guards or results."
+                        : "At most one row can match because the table has at most one row.",
+                    SkipReason = proved ? null : "Unsupported Judgment predicates; bounded call-site checks are not a universal proof."
+                });
+            }
             return results;
+        }
 
         var analysis = DecisionTableAnalysis.Check(dec, enums);
         if (analysis.Unsupported is { } reason) return Unprovable(dec, reason);
@@ -46,9 +64,6 @@ public static class DecisionIntervalProver
             results.Add(new DecisionProofResult(dec.Name, "UniversalMutualExclusion", analysis.Overlap is null, analysis.Overlap));
         return results;
     }
-
-    private static bool IsJudgmentType(string typeName) =>
-        typeName == "Judgment" || typeName.StartsWith("Judgment<", StringComparison.Ordinal);
 
     private static List<DecisionProofResult> Unprovable(DecisionDecl dec, string reason)
     {
