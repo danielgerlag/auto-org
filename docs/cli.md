@@ -89,7 +89,9 @@ Or run from source with `dotnet run --project src/core/AutoOrg.Cli -- <command>`
 
 ### SMT proof artifacts
 
-With `aorg prove <spec.aorg>` or `aorg verify <spec.aorg> --backend induction`, use `--emit-smt <new-dir>` to export standalone SAT/UNSAT queries, or `--check-smt <dir>` to regenerate and replay them against the definition. Both require direct induction without lemma search. Add `--alethe` to both commands to require flat, independently checked UNSAT refutations, not just solver replay. See [Checking SMT artifacts](/verification/unbounded-proofs#checking-smt-artifacts) for tool requirements and scope restrictions.
+With `aorg prove <spec.aorg>` or `aorg verify <spec.aorg> --backend induction`, use `--emit-smt <new-dir>` to export standalone SAT/UNSAT queries, or `--check-smt <dir>` to regenerate and replay them against the definition. Both require direct induction without lemma search.
+
+Add `--sat-witness` for independently checked SAT premises over Booleans and uninterpreted string equality, `--alethe` for independently checked flat UNSAT refutations, or both. Use the same flags on export and check. Unsupported evidence fails rather than falling back to replay. See [Checking SMT artifacts](/verification/unbounded-proofs#checking-smt-artifacts) for tool requirements and scope restrictions.
 
 ---
 

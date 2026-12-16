@@ -357,7 +357,7 @@ public static class AorgCliRunner
     {
         if (args.Length < 1) { stderr.WriteLine("Usage: aorg verify <spec.aorg> [--emit-tla <dir>] [--emit-test <dir>] [--backend bfs|tlc|apalache|z3|induction] [--fail-on-vacuity] [--show-domains] [--trace-json <file>] [--mutate]"); return 1; }
         var backend = (GetOption(args, "--backend") ?? "bfs").ToLowerInvariant();
-        if ((backend != "induction" || args.Contains("--mutate")) && args.Any(a => a is "--emit-smt" or "--check-smt" or "--alethe"))
+        if ((backend != "induction" || args.Contains("--mutate")) && ProveCommand.HasArtifactOptions(args))
             throw new ArgumentException("SMT artifacts require aorg prove or aorg verify --backend induction without --mutate.");
         if (args.Contains("--mutate"))
             return AorgMutateCommand.Run(args.Where(a => a != "--mutate").ToArray(), stdout, stderr, t, et, verifying: true);
@@ -578,7 +578,7 @@ public static class AorgCliRunner
             foreach (var failure in assured.Failures) stderr.WriteLine(et.Fail(failure));
             if (!assured.Passed) return 1;
         }
-        if (backend == "induction" && (assured is null || args.Any(a => a is "--emit-smt" or "--check-smt" or "--alethe")))
+        if (backend == "induction" && (assured is null || ProveCommand.HasArtifactOptions(args)))
         {
             stdout.WriteLine(t.Dim("  Running unbounded inductive proofs..."));
             if (ProveCommand.Run(spec, args, GetOption, stdout, stderr, t, et, json: false) != 0)

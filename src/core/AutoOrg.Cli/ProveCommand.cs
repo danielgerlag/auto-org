@@ -12,13 +12,17 @@ internal static class ProveCommand
 {
     public const string Usage =
         "aorg prove <spec.aorg> [--depth N] [--no-strengthen] [--propose-cmd \"<command>\"] [--timeout-ms N] [--json]\n" +
-        "  [--emit-smt <new-dir> | --check-smt <dir>] [--alethe]\n" +
+        "  [--emit-smt <new-dir> | --check-smt <dir>] [--alethe] [--sat-witness]\n" +
         "  Export or replay direct proofs (no lemma search). --alethe requires flat UNSAT refutations checked\n" +
-        "  by Carcara (cvc5 also required on PATH for export). SAT checks always use solver replay.\n" +
+        "  by Carcara (cvc5 also required on PATH for export). --sat-witness independently checks SAT\n" +
+        "  premises over Booleans and AStr equality. Both flags are optional and additional to replay.\n" +
         "  Unbounded proofs: per-actor invariants, conservation, ranked responses under fair_delivery, irreversible effect contracts\n" +
         "  and assume/guarantee messages via Z3, cvc5, Python z3-solver or AORG_SMT_SOLVER. Use BFS for approved_by.\n" +
         "  CTIs come with solver-checked strengthening lemmas; --propose-cmd pipes CTIs (JSON on stdin) to an external\n" +
         "  proposer (e.g. an LLM script) whose one-expression-per-line output is solver-checked, never trusted.";
+
+    public static bool HasArtifactOptions(string[] args) =>
+        args.Any(a => a is "--emit-smt" or "--check-smt" or "--alethe" or "--sat-witness");
 
     public static InductionOptions ParseOptions(string[] args, Func<string[], string, string?> getOption, TextWriter stderr)
     {
@@ -40,8 +44,9 @@ internal static class ProveCommand
         var options = ParseOptions(args, getOption, stderr);
         var flags = args.Where(a => a is "--emit-smt" or "--check-smt").ToArray();
         var alethe = args.Contains("--alethe");
+        var satWitness = args.Contains("--sat-witness");
         InductionReport report;
-        if (flags.Length == 0 && !alethe)
+        if (!HasArtifactOptions(args))
             report = InductiveInvariantProver.Prove(spec, options);
         else
         {
@@ -50,11 +55,17 @@ internal static class ProveCommand
                 throw new ArgumentException("Use exactly one of --emit-smt <new-dir> or --check-smt <dir>, without --propose-cmd.");
             var export = flags[0] == "--emit-smt";
             report = export
-                ? SmtProofArtifacts.Export(spec, dir, options.TimeoutMs, alethe, options.BmcDepth)
-                : SmtProofArtifacts.Check(spec, dir, options.TimeoutMs, alethe, options.BmcDepth);
+                ? SmtProofArtifacts.Export(spec, dir, options.TimeoutMs, alethe, options.BmcDepth, satWitness)
+                : SmtProofArtifacts.Check(spec, dir, options.TimeoutMs, alethe, options.BmcDepth, satWitness);
             if (report.Passed)
                 stderr.WriteLine($"[SMT] {(export ? "Exported" : "Checked")} {dir}: " +
-                    (alethe ? "SAT replay and Carcara-checked Alethe UNSAT proofs." : "solver replay only, not proof checking."));
+                    ((alethe, satWitness) switch
+                    {
+                        (true, true) => "independently checked SAT witnesses and Carcara-checked Alethe UNSAT proofs.",
+                        (false, true) => "independently checked SAT witnesses; UNSAT solver replay only.",
+                        (true, false) => "SAT replay and Carcara-checked Alethe UNSAT proofs.",
+                        _ => "solver replay only, not proof checking."
+                    }));
             else if (report.Obligations.Any(o => o.Kind == "conservation" && !o.Holds))
                 stderr.WriteLine("[SMT] No artifact accepted: conservation requires a direct proof for every handler.");
             else if (report.Obligations.Any(o => o.Kind == "effect" && o.Status == InductionStatus.Unsupported))
