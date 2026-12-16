@@ -97,6 +97,16 @@ export default defineConfig({
         ]
       },
       {
+        text: 'Verification',
+        items: [
+          { text: 'Overview & Verification Layers', link: '/verification' },
+          { text: 'Bounded Model Checking & Testing', link: '/verification/model-checking' },
+          { text: 'Unbounded Proofs (aorg prove)', link: '/verification/unbounded-proofs' },
+          { text: 'Assurance Policies & Certificates', link: '/verification/certificates-and-trust' },
+          { text: 'External Verifiers & Assurance', link: '/verification/external-and-assurance' }
+        ]
+      },
+      {
         text: 'Reference',
         items: [
           { text: 'Memory & Bindings', link: '/memory' },
@@ -104,7 +114,6 @@ export default defineConfig({
           { text: 'OpenTelemetry & Replay', link: '/observability' },
           { text: 'Learning, Curation & Shadow Mode', link: '/learning-and-curation' },
           { text: 'Enterprise-Scale Composition', link: '/enterprise-scale' },
-          { text: 'Formal Verification', link: '/verification' },
           { text: 'Testing & Simulation', link: '/testing' },
           { text: 'Runtimes Overview', link: '/runtimes' },
           { text: 'Amazon Bedrock', link: '/bedrock' },
@@ -158,6 +167,17 @@ export default defineConfig({
         ]
       },
       {
+        text: 'Formal Verification',
+        collapsed: false,
+        items: [
+          { text: 'Overview & Layers', link: '/verification' },
+          { text: 'Bounded Model Checking & Testing', link: '/verification/model-checking' },
+          { text: 'Unbounded Proofs (aorg prove)', link: '/verification/unbounded-proofs' },
+          { text: 'Assurance Policies & Certificates', link: '/verification/certificates-and-trust' },
+          { text: 'External Verifiers & Assurance', link: '/verification/external-and-assurance' }
+        ]
+      },
+      {
         text: 'Core Concepts',
         collapsed: false,
         items: [
@@ -167,7 +187,6 @@ export default defineConfig({
           { text: 'OpenTelemetry & Replay', link: '/observability' },
           { text: 'Learning, Curation & Shadow Mode', link: '/learning-and-curation' },
           { text: 'Enterprise-Scale Composition', link: '/enterprise-scale' },
-          { text: 'Formal Verification', link: '/verification' },
           { text: 'Testing & Simulation', link: '/testing' }
         ]
       },

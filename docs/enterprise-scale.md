@@ -56,7 +56,7 @@ domain Fulfillment from "./domains/fulfillment.aorg" {
 
 - **Boundary checks (`AORG023` and `AORG024`).** Every `assume` clause must be discharged by a peer domain's `guarantee`. Domains cannot export `Restricted` memory across boundaries.
 - **Assume-guarantee verification (`CompositionalVerifier`).** `aorg verify` proves each domain in isolation by stubbing imported peer messages as bounded external stimuli, preventing cross-domain state-space explosion, and prints per-domain results (`[DOMAIN]` and `[COMP]`).
-- **Unbounded contract proofs (`aorg prove`).** Predicate guarantees are proven at every `emit` of the producing domain for all keys and payload values; predicate assumptions are discharged by solver-checked entailment from the peers' proven guarantees and then constrain imported payloads in the consumer's inductive invariant proofs. See [Unbounded proofs](/verification#unbounded-proofs-aorg-prove).
+- **Unbounded contract proofs (`aorg prove`).** Predicate guarantees are proven at every `emit` of the producing domain for all keys and payload values; predicate assumptions are discharged by solver-checked entailment from the peers' proven guarantees and then constrain imported payloads in the consumer's inductive invariant proofs. See [Unbounded proofs](/verification/unbounded-proofs).
 - **Visualizer metadata.** `OrgTopologyBuilder` (.NET) and `build_topology` (Python) include `domains` cluster metadata alongside nodes and edges.
 
 ## 3. Symbolic backends and Monte Carlo world simulation (`world` and `aorg simulate`)

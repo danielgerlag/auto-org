@@ -1,0 +1,187 @@
+---
+title: Assurance Policies & Proof Certificates
+description: Opt-in assurance policies, proof-carrying OrgBundle certificates, StrictFormal admission checks, canonical hashes, and DSSE signing.
+---
+
+# Assurance policies & proof certificates
+
+## Assurance policies
+
+Declare **one** named `assurance` block in the root org to make requirements mandatory for `aorg verify`, `aorg build` and bundle admission. The name labels diagnostics; there is no profile switch. Omit the block to keep existing behavior. For example, save this as `jobs.aorg`:
+
+```aorg
+org Jobs {
+  msg Start(id: Id)
+  actor Job keyed_by(id: Id) {
+    state { started: Bool = false }
+    on s: Start from Client { started = true }
+  }
+  verify Lifecycle {
+    bounds { Id: {"J1"} }
+    world_emit Client : Start -> Job
+    temporal Starts: eventually forall j in Job: j.started
+  }
+  assurance Production {
+    require verified liveness
+    require no_vacuity
+    require mutation_score >= 95%
+  }
+}
+```
+
+```bash
+aorg verify jobs.aorg
+aorg keygen -o local
+aorg build jobs.aorg --sign-key local.key.pem
+aorg verify-bundle jobs.orgir.json --trusted-key local.pub.pem
+```
+
+Dropping the assignment breaks `Starts`, so the example kills its one mutant. A score measures **test strength, not mathematical proof**. Use `aorg mutate` to inspect survivors and unsupported sites. A requested score runs all mutation operators across all verify blocks, not a filtered sample. The gate compares exact counts, not the rounded display: `100 * killed >= minimum * total`. Empty, incomplete, invalid, unsupported, skipped or inconclusive runs have no score, even at a 0% threshold. Without a score requirement mutation runs only when explicitly requested. `verify --mutate` cannot bypass assurance with filters or `--allow-survivors`.
+
+Each declaration requires `strict_formal` plus at least one of these clauses (semicolons optional):
+
+| Requirement | Evidence required |
+|---|---|
+| `require unbounded safety` | At least one invariant and a proved, fuzz-validated induction result for **each** invariant. Runs induction automatically. Missing solver, global bounded-only properties and unvalidated results block the build. This does not prove liveness or effects unboundedly. |
+| `require verified liveness` | At least one `eventually` goal that starts false or a triggered `whenever ... eventually` response. All progress checks require exhaustive **finite** BFS under the declared bounds and fairness assumptions. A precedence check proves ordering, not progress. |
+| `require protected irreversible_effects` | Every declared `external_irreversible` operation must have a matching effect contract across the verify blocks. Calls in either branch must use the contract's actor, tool and operation; no direct agent grants. Each contract needs a bounded proof with positive triggers. Coverage counts committed triggers per contract, not visits to every source line. |
+| `require no_vacuity` | No vacuous property, even an invariant otherwise discharged by induction. Unexercised handlers are reported separately. |
+| `require mutation_score >= 95%` | Complete full-scope mutation evidence meeting a whole percentage from 0 to 100. |
+
+Use unique verify names and unique property names within each block. Check the per-property scope, bounds, limits reached, triggers and unprotected operations in the report. **Effect contracts currently put the entire spec outside the fuzz-validated induction fragment.** Combining protected effects with unbounded safety therefore fails closed. `approved_by` depends on bounded approval history, not an unconditional SMT proof. `aorg prove` and `aorg mutate` remain individual diagnostics, not policy certificates.
+
+The report gives the number of distinct triggering actor keys for each recurring response and distinct matching tuples for each precedence property. Both need a positive trigger count and a proved finite result. Neither can be discharged by an unbounded invariant, even one with the same name.
+
+A ranking annotation provides additional evidence when induction runs. Its conclusion depends on reliable, weakly fair delivery of fresh self-messages **per key**. It is outside the fuzz-validated fragment, cannot replace the bounded response, and does not satisfy `unbounded safety`. With assurance enabled, a skipped or inconclusive requested rank blocks certification; a BFS-only run makes no rank claim. Both runtimes recheck the induction fragment against the IR, including `effect_hash` calls in executable expressions even when no effect contracts are declared.
+
+**Conservation and assurance cannot be combined.** A [conservation claim](/verification/unbounded-proofs#cross-actor-conservation) makes the whole spec ineligible for `strict_formal`, even if every bounded property passes. `verify` and `build` reject this combination rather than dropping the equation or lowering the admission policy. Use `aorg prove` to inspect the conditional kernel result separately. Python does not admit conservation bundles.
+
+The policy is part of the IR, contract and law hashes. Changing it requires redeployment rather than a law-only hot swap. Even development and unsafe admission settings require trusted evidence when a policy is present. Deploy a sealed bundle, not raw source. Both runtimes evaluate the actual signed certificate, not its unsigned copy. .NET can instead use `--reverify` to regenerate **all** required evidence (including induction and mutation when requested); evidence from different attempts is never combined. Python needs a trusted signature. Keep the host's own strict policy for deployments that must reject unsigned bundles even when the incoming org declares no assurance.
+
+## Proof-carrying bundles: certificates and trust
+
+`aorg build` seals a **proof certificate** into every `OrgBundle`. Under `ProofPolicy.StrictFormal` a runtime never trusts an unsigned tier claim: it accepts a bundle only when either
+
+1. the attestation's DSSE envelope is signed by a **trusted key** and the signed certificate proves *this exact bundle*, or
+2. the runtime **re-verifies on load**: it re-runs exhaustive BFS and any additional checks the [assurance policy](/verification/certificates-and-trust#assurance-policies) requires and gets a certificate with zero blockers.
+
+`ProofPolicy.DevBfs` still accepts the unsigned summary (`tier`, `passed`) for local development. If an unsigned certificate is present, it must name the bundle's own `contractSha256`/`lawSha256`.
+
+`aorg build --backend bfs|tlc|apalache|z3|induction` runs the same pipeline as `aorg verify` (a failing check fails the build) and records each engine in the certificate.
+
+### When is a proof `strict_formal`?
+
+The tier is derived, never chosen. A certificate is `strict_formal` only when every rule below holds. Runtimes re-check these rules from the signed fields (`.NET` `ProofCertificate.StrictFormalBlockers`, Python `strict_formal_blockers`), so a trusted signer can't sign its way past them:
+
+| Rule | Why |
+| :--- | :--- |
+| `passed` and `exhaustive` are true. | Every `verify` block was explored to a fixpoint by an exhaustive engine. The BFS checker fails closed when it hits its state limit, so a truncated run never passes. |
+| `coverage.verifyBlocks > 0` and `coverage.propertiesChecked > 0` | A spec with no `verify` block, or no `invariant`/`temporal`, is a **vacuous** proof. It still builds, but only as `dev_bfs`. |
+| `coverage.truncated == false` | No partial exploration. |
+| `coverage.vacuousProperties` is empty, except for invariants with a fuzz-validated unbounded proof | Vacuous results count toward `propertiesChecked`, not `propertiesProved`. Only an invariant can be discharged by induction (below). |
+| Every legacy `temporal` result has `holdsInitially: false` | An `eventually` goal true at step zero is recorded as `vacuous`, even if later false. Older temporal certificates without this evidence must be rebuilt or reverified on load. |
+| Each `response` or `precedence` result has `triggerCount > 0` | Strict admission requires exhaustive bounded BFS evidence matching the declared IR claims and certificate bounds. Never-triggered properties are vacuous; an inductive invariant cannot discharge them. |
+| `coverage.decisionsSkipped == 0` and no engine has `decisionsSkipped > 0` | `--backend z3` reports every decision table it couldn't encode. A skipped table blocks `strict_formal`. |
+| Every bounded `properties[].result` is `proved` (or a discharged `vacuous`), one result per checked invariant/temporal, and no unbounded result is `violated`. | Per-property results are recorded. Unbounded results never stand in for a missing bounded result. |
+| Every requested engine (`engines[].required`) completed and passed. | `--backend z3` without an installed solver, `--backend induction` without an SMT solver, or a backend with nothing to check doesn't count as having run. |
+
+`coverage.unreachableHandlers` lists handlers the bounded run never exercised. It is informational and doesn't block the tier.
+
+`--backend tlc` adds an exhaustive TLC run. `--backend apalache` runs bounded symbolic model checking (`apalache-mc check`, recorded with `exhaustive: false` so Apalache alone never mints `strict_formal`; see [Apalache](/verification/external-and-assurance#apalache-backend-apalache)).
+
+### Unbounded results (`--backend induction`)
+
+`aorg build --backend induction` runs `aorg prove` after the bounded checks and records an `induction` engine run plus one property result per obligation, with `scope: "unbounded"` and `engine: "induction"`. Invariant obligations are recorded under each `verify` block that declares the invariant, so they line up with the bounded results; contracts are recorded under their `Domain.Contract` name with kind `guarantee` or `assumption`.
+
+- A `VIOLATED` obligation (a real bug) fails the build.
+- Unsupported, unknown, not-inductive and undischarged state, ranked response or message obligations are recorded as `skipped`. With induction requested, an unproved `effect` obligation prevents certification. [Conservation](/verification/unbounded-proofs#cross-actor-conservation) is induction-only: a missing or unproved claim fails the build.
+- Proved invariants, guarantees and assumptions carry `fuzzValidated`: whether the spec fits the structural allow-list used by the [differential soundness fuzzer](/verification/external-and-assurance#prover-soundness-fuzzing). This is **not** a claim that the particular spec was fuzzed or that testing proves the encoder sound. `fuzzValidatedFragment` is true when at least one obligation was proved and every proved obligation qualifies. The engine's `detail` lists exclusions.
+
+`InductionFuzzFragment` covers one or more keyed or singleton actors (optionally reentrant), optional agent senders, any number of `verify` blocks and domains (including assume/guarantee contracts), explicit non-overlapping message sources, and timer and reminder handlers. State types are `Int`, `Float`, `Double`, `Bool`, `Str`, `Set<Str>` and `Set<Role>`. Message fields are scalar (`Id`, `Int`, `Float`, `Double`, `Decimal`, `Int64`, `Bool`, `Str`, `Hash`); set-valued payloads and enums remain outside the fragment. The generator includes `first`, `unique`, `utility`, `collect` and `protocol` decisions. Statements are limited to `require`, assignment, `if`, `decide`, `judge`, `extern`, `call`, `emit`, `stash_until`, `request_approval`, `append`, `curate`, `escalate`, and scheduling or cancelling timers and reminders.
+
+Only a proved, fuzz-validated inductive invariant discharges bounded vacuity of the same invariant. It cannot establish temporal progress. Unbounded results never replace a property's bounded result, and a violated result always blocks.
+
+`ranked_response` results record `ranking: { "field": "remaining", "fairDelivery": "Tick" }` separately from the bounded `response` and its trigger count. Proved ranks carry `fuzzValidated: false`; they are informational, never a substitute for BFS evidence. The law, IR and abstraction hashes bind the annotation. Both runtimes check that completed induction results match the ranked declarations.
+
+**Completed engines are not a list of successful obligations.** The fragment covers `Set<Role>` state and memory appends but excludes effect contracts and any use of `effect_hash`, even in a handler without an `effect` declaration. `aorg build examples/SimpleSupportDesk/desk.aorg --strict` qualifies through exhaustive finite verification. Adding `--backend induction` fails because `approved_by` needs committed approval history. The other three obligations are proved unboundedly, but none is fuzz-validated for this spec.
+
+For an invariant-only spec, an unused enum can put an otherwise successful proof outside the fragment. An `Int64` state field instead makes the invariant unsupported: `aorg prove` exits nonzero, but a strict build can still report `bfs+induction` with **zero unbounded proofs** if BFS qualifies. The certificate records `result: "skipped"` with `inductionStatus` and `detail` for diagnosis. A missing solver is different: the requested engine did not complete, so a strict build fails.
+
+### Certificate format
+
+The certificate is a JSON object (`predicateType` `https://auto-org.dev/proof-certificate/v1`):
+
+```json
+{
+  "schema": "https://auto-org.dev/proof-certificate/v1",
+  "orgName": "CertDesk", "orgVersion": "1.0.0",
+  "contractSha256": "…", "lawSha256": "…",
+  "irSha256": "…",            // canonical hash of the whole `ir` object
+  "abstractionSha256": "…",   // canonical hash of `ir.verifications` (bounds, world_emits, properties)
+  "tier": "strict_formal", "engine": "bfs+tlc", "exhaustive": true, "passed": true,
+  "verifier": { "tool": "aorg-verify", "version": "0.1.0+<commit>", "assemblySha256": "…" },
+  "bounds": [ { "verify": "PayProof", "bounds": { "amount": ["10", "200"], "MaxMailboxes": ["3"] },
+                "externalEmits": ["Client:Pay->PayActor"], "invariants": ["NonNeg"], "temporals": [],
+                "autoDomains": true, "derivedDomains": { "msg:Pay.amount": "{…}" },
+                "reductions": [], "limitsHit": [] } ],
+  "coverage": { "verifyBlocks": 1, "propertiesChecked": 1, "propertiesProved": 1, "exploredStates": 10,
+                "transitionsExplored": 14, "decisionsTotal": 1, "decisionsProved": 1, "decisionsSkipped": 0,
+                "truncated": false, "vacuousProperties": [], "unreachableHandlers": [] },
+  "properties": [ { "verify": "PayProof", "name": "NonNeg", "kind": "invariant", "result": "proved", "engine": "bfs" },
+                  { "verify": "", "name": "Route.UniversalCompleteness", "kind": "decision", "result": "proved", "engine": "decision-interval" } ],
+  "engines": [ { "name": "bfs", "required": true, "completed": true, "passed": true, "exhaustive": true,
+                 "statesExplored": 10, "transitionsExplored": 14, "decisionsChecked": 0, "decisionsSkipped": 0, "detail": "…" } ],
+  "issuedAt": "2026-12-14T19:00:00.0000000+00:00"
+}
+```
+
+Each `bounds` record states the abstraction its `verify` block was checked under: the declared bounds, `autoDomains` (`false` in bounds-only mode), the `derivedDomains` actually explored, the `actorKeyCounts` (instances explored per actor), the `reductions` applied, and the scope limits the exploration reached (`limitsHit`, the `Bound:` warnings). With `--backend induction`, `properties` also holds unbounded results such as `{ "verify": "PayProof", "name": "NonNeg", "kind": "inductive_invariant", "result": "proved", "engine": "induction", "scope": "unbounded", "fuzzValidated": true }`, and `engines` an `induction` run with `fuzzValidatedFragment`.
+
+The manifest carries it as `attestation.certificate`, an unsigned, readable copy that `StrictFormal` ignores. It also carries `attestation.envelope`, a [DSSE](https://github.com/secure-systems-lab/dsse) envelope (`payloadType: application/vnd.in-toto+json`) whose payload is an [in-toto Statement v1](https://github.com/in-toto/attestation). The statement's subjects are `<org>@<version>/ir`, `/contract`, and `/law` with their SHA-256 digests, and its `predicate` is the certificate. Signatures are ECDSA P-256 over SHA-256 of the DSSE pre-authentication encoding, DER-encoded. `keyid` is the SHA-256 of the signer's DER SubjectPublicKeyInfo.
+
+### What a runtime checks under `StrictFormal`
+
+1. Recompute `contractSha256` (and, in `.NET`, `lawSha256`) from the IR.
+2. Verify a DSSE signature against a trusted key, then read only the signed payload.
+3. Require the signed certificate's `contractSha256`, `lawSha256`, `irSha256`, and `abstractionSha256` to match the bundle. `irSha256` covers everything the runtime executes, so editing the IR and recomputing `contractSha256`/`lawSha256` still fails. `abstractionSha256` covers the `verify` bounds, which `law_sha256` intentionally excludes. Widening or narrowing a bound invalidates the certificate without changing the law hash used for hot-swap.
+4. Require `tier == "strict_formal"` and zero blockers (table above).
+
+With on-load re-verification instead of a signature (steps 2 and 3), the runtime derives the certificate itself from the spec it is about to execute, after step 1 has checked the claimed hashes against that spec. That certificate binds to hashes recomputed from the spec, not to the manifest's claimed `contractSha256`/`lawSha256` or its original `ir` bytes. So bundles built by earlier versions still re-verify: those with legacy CRLF hashes, and those whose `ir` spells a whole-number double as `0` rather than `0.0`.
+
+A manifest with duplicate top-level properties is rejected so the hashed `ir` is the executed `ir`.
+
+### Canonical hashes
+
+`irSha256` and `abstractionSha256` use a canonical JSON form that both runtimes compute identically:
+
+- Object keys are sorted by UTF-16 code units, and duplicate keys are rejected.
+- Strings use minimal escaping (`\" \\ \b \f \n \r \t`, other control characters as `\u00xx`).
+- Integer literals are written as plain integers.
+- Every other number, including a whole-number float such as `2.0`, is written as `<shortest-round-trip digits>e<exponent>`: `0.1` → `1e-1`, `2.0` → `2e0` (distinct from `2`).
+
+Bundle manifests write every double with a fraction (`2.0`, never `2`), and both runtimes read `2` as an `Int` and `2.0` as a `Float`, so a `Float` literal or bound keeps its type through a bundle. The law hash likewise renders a whole-number `Float` literal as `5.0`. Hashes changed only for specs with whole-number `Float` literals or `Float` bounds.
+
+All hashes are platform-independent. Contract and law canonical lines always end in `\n`, source text is normalized to LF before tokenizing (so multi-line directives do not change `law_sha256` across checkouts), and manifests use `\n`. Older Windows bundles with CRLF canonical hashes or pre-normalization `irSha256` certificates still load in .NET and Python. Legacy CRLF `irSha256` certificates log a deprecation warning and should be rebuilt with `aorg build`. Hot-swap compares contract hashes recomputed from each bundle's IR, so rebuilding a bundle on another OS or with a newer `aorg build` never triggers a false contract change.
+
+### Signing, trusting keys, and minimum verifier version
+
+```bash
+aorg keygen -o ci/aorg-proof                 # ci/aorg-proof.key.pem (keep secret), ci/aorg-proof.pub.pem
+aorg build org.aorg --sign-key ci/aorg-proof.key.pem --strict    # or AORG_PROOF_SIGNING_KEY=...
+aorg verify-bundle org.orgir.json --trusted-key ci/aorg-proof.pub.pem --min-verifier-version 0.1.0
+```
+
+`--strict` fails the build unless the certificate is `strict_formal`, and prints the blockers if it isn't. `aorg verify-bundle` checks a bundle exactly as a runtime would (`--policy dev|strict|unsafe`, default `strict`). Under strict policy the supplied certificate copy is informational. The property report comes from the payload of a trusted signature that passed binding and policy checks. `--reverify` allows a fallback to a newly computed local BFS certificate if no signature qualifies. In that case the report describes **only the local evidence**; it does not inherit induction results from the bundle. Older certificates may omit effective limits or detailed induction outcomes.
+
+Runtimes trust public keys from `AORG_PROOF_TRUSTED_KEYS`, a path-separator-delimited list of PEM files or directories of `*.pem`, and can reject certificates from older verifiers by setting a minimum SemVer version (`AORG_PROOF_MIN_VERIFIER_VERSION`). You can also pass them explicitly:
+
+| Runtime | Trusted keys | Minimum verifier version | Re-verify on load |
+| :--- | :--- | :--- | :--- |
+| `aorg-server` | `--trusted-key <pem\|dir>` (repeatable) or `AORG_PROOF_TRUSTED_KEYS` | `--min-verifier-version <semver>` or `AORG_PROOF_MIN_VERIFIER_VERSION` | On by default. Disable with `--no-proof-reverify` or `AORG_PROOF_REVERIFY=false`. |
+| `.NET` library | `OrgBundle.FromManifestJson(json, ProofPolicy.StrictFormal, new ProofTrustOptions { TrustedKeys = … })`, `OrgFabricEngine(..., proofTrust: …)` | `ProofTrustOptions.MinVerifierVersion` or `AORG_PROOF_MIN_VERIFIER_VERSION` | `ProofTrustOptions.None.WithReverification()` (`AutoOrg.Verify`) |
+| Python | `verify_bundle_integrity(bundle, "strict_formal", trusted_keys=[pem, …])`, `AutoOrgLangGraphEngine(..., proof_trusted_keys=[…])` | `min_verifier_version="…"` / `proof_min_verifier_version="…"` or `AORG_PROOF_MIN_VERIFIER_VERSION` | Not available. Python runtimes need a signed certificate. |
+
+In tests, build a strict bundle with `ProofCertifier.Seal(spec, src, ProofCertifier.Certify(spec).Certificate!, testKey)` and trust `testKey`'s public key. Don't hand-construct `ProofAttestation("strict_formal", …)`, because `StrictFormal` ignores it.
+
+---
+

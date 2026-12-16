@@ -35,7 +35,7 @@ Reject the bundle if:
   - has `contractSha256` and `lawSha256` equal to the bundle's, `irSha256` equal to the canonical hash of `bundle.ir`, and `abstractionSha256` equal to the canonical hash of `bundle.ir.verifications`;
   - has `tier == "strict_formal"` and passes every strict-formal rule (exhaustive, non-vacuous, zero skipped decisions, all properties proved, every required engine completed).
 
-  A runtime that embeds the verifier may instead re-derive the certificate on load. See [Proof-carrying bundles](./verification.md#proof-carrying-bundles-certificates-and-trust) for the certificate format, canonical JSON rules, and trust model.
+  A runtime that embeds the verifier may instead re-derive the certificate on load. See [Proof-carrying bundles](/verification/certificates-and-trust#proof-carrying-bundles-certificates-and-trust) for the certificate format, canonical JSON rules, and trust model.
 
 ### Zero-downtime hot-swap (`lawSha256`)
 

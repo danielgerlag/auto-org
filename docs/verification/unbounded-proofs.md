@@ -1,0 +1,269 @@
+---
+title: Unbounded Proofs (aorg prove)
+description: Inductive proofs over all keys and payloads, assume/guarantee contracts, cross-actor conservation, ranked responses, and standalone SMT proof artifacts.
+---
+
+# Unbounded proofs (`aorg prove`)
+
+
+Layer 3 is exhaustive but bounded: `bounds { amount: {40, 250} }` checks those amounts plus the derived boundary values, for the declared number of keys and inputs. `aorg prove` removes the bounds for supported obligations.
+
+```bash
+aorg prove examples/SimpleSupportDesk/desk.aorg
+aorg verify examples/EnterpriseOrderFlow/order-flow.aorg --backend induction   # bounded checks, then unbounded proofs
+```
+
+```text
+[PROVE]  SimpleSupportDesk — unbounded proofs (solver: z3 (/usr/local/bin/z3))
+[INDUCT] RefundGateActor.HighRefundRequiresManager: PROVED (outside the fuzz-validated fragment; does not count toward strict_formal) ...
+  Declarations: SupportGuarantees.HighRefundRequiresManager
+[EFFECT] SupportGuarantees.RefundRequiresApproval: UNSUPPORTED approved_by requires the committed approval ledger; use bounded model checking.
+[EFFECT] SupportGuarantees.RefundMatchesRecord: PROVED (outside the fuzz-validated fragment; does not count toward strict_formal) ...
+[EFFECT] SupportGuarantees.OneRefundPerTicket: PROVED (outside the fuzz-validated fragment; does not count toward strict_formal) ...
+FAIL: 3/4 obligation(s) proven unboundedly; 0 fuzz-validated; 1 property(ies) bounded-only ...
+```
+
+This example exits nonzero: the approval rule has a bounded proof, not an unbounded one. The symbolic checker retains each call's path and argument values through handler completion. For `at_most_once` it requires a non-reentrant writer, checks the actual key and same-turn exclusion, and proves a Boolean field permanently marks a spent instance across every handler. Unsupported or inconclusive obligations do not count as proof. Effect induction is outside the differential fuzzer's allow-list and cannot rescue a vacuous bounded certificate.
+
+Options: `--depth N` (real-bug search depth, default 3), `--no-strengthen`, `--propose-cmd "<cmd>"`, `--timeout-ms N` (default 30000) and `--json`.
+
+`prove --json` retains the obligation status, details and `Covers` declarations. `FuzzValidated` is true or false for proved obligations and null otherwise. `OutsideFragmentReasons` lists structural exclusions when the solver ran. Fragment membership describes the independent differential tests of the prover, not a score or a claim that this particular spec was fuzzed.
+
+### How it works
+
+Every keyed actor instance processes one turn at a time, so a state predicate `Inv` over one instance (`invariant N: always forall g in Actor: ...`) holds in every reachable state if
+
+1. it holds in the initial state (field defaults), and
+2. for every handler, `Inv(s) ∧ handler(s, msg) ⇒ Inv(s')`.
+
+Step 2 ranges over values of the declared field types. Defaults are not coerced at runtime, so a default outside its type (for example `n: Int = 1.5`, which starts as a double) makes the actor's obligations `UNSUPPORTED`; a whole-number default in a `Float`/`Double` field (`total: Float = 0`) is fine.
+
+Step 2 is checked by an SMT solver over a symbolic pre-state and a symbolic message. The encoding is generic, compiled directly from the handler bodies (`require`, assignments, `if`, `emit`, `decide`, `judge`, `call`, `extern`, `request_approval`, `escalate`, timers) with nothing specific to any example. It conservatively over-approximates runtime behaviour:
+
+| Construct | Unbounded model |
+| :--- | :--- |
+| Message payloads (agents, external senders, other actors) | Every field can hold **any** value of its type, assuming agents emit the worst possible payload. |
+| `ApprovalGranted` from roles | `role` is one of the allowed roles and the key field is the actor key (matching how the runtime materializes signed approvals). |
+| `judge` | Every value is unconstrained because drivers do not validate model output: `status` and each `choice.value` can be any string, and each `noul`, `confidence`, and `score` can be any double. |
+| `extern fn` | Any result satisfying `ensures` (a failed `ensures` rolls the turn back). |
+| `call Tool.op` | Any result. |
+| `tunable(default, min..max)` inside decisions | The default or any value in `[min, max]`, so proofs hold for every tuning `aorg learn` can apply. |
+| `decision ... by utility` | Any double (or `-1` when a hard constraint fails). Exact IEEE multiplication and division would make queries intractable. |
+| `decision ... by table(first)` without a `when true` row | A run where no row matches yields `null`, which is not modelled. Those runs count as potential violations. |
+| `require` / `stash_until` / evaluation errors | Rolled-back turns leave the state unchanged, so only committed turns are checked. |
+| `reentrant` actors/handlers | The turn splits at every suspension point (`judge`, `extern`, pre-commit `call`) and resumes on an **arbitrary invariant-satisfying state** with its pending writes re-applied, matching the kernel's rebase. |
+
+### Numeric and type semantics
+
+- **`Int` values** are 32-bit two's-complement bit-vectors. Both runtimes reject any incoming `Int` field that is not a 32-bit integer (`OrgValueTypeException` in .NET, `OrgValueTypeError` in Python). `int + int` is checked and overflows roll the turn back. Only subexpressions the runtime actually evaluates count, so `||`, `&&`, `implies`, and decision rows short-circuit as at runtime.
+- **`Float`, `Double`, `Decimal`, judge, and tunable values** are IEEE-754 doubles with round-to-nearest-even arithmetic. Mixed arithmetic promotes to doubles, and numeric `==` uses the runtime's `1e-9` tolerance.
+- **Non-finite and type errors.** Arithmetic can overflow to ±∞, but using ±∞ or NaN as a numeric operand is an evaluation error. Using a bool, set, or non-numeric string as a number is also an error. String literals parse the same way they do at runtime; other strings may or may not parse.
+- **Strings and unsupported types.** Strings are compared only for equality (contents produced by other functions are arbitrary). `Int64`, nullable, and `List<...>` values are not modelled, so obligations that read them are `UNSUPPORTED`.
+
+Trust assumptions, stated explicitly:
+
+- Message fields carry values of their declared types (`Int` fields hold 32-bit integers). The runtimes decode message and state values by declared type (sets arrive as sets, whole-number `Float`s as doubles), coerce messages emitted to `External` as well as actor-to-actor deliveries, and coerce agent emits to the declared schema.
+- Judge drivers return every declared question (values are unconstrained). Both runtimes coerce and range-check `extern fn` and pre-commit `call Tool.op` return values against their declared return type; an out-of-range or non-integer result for a declared `Int` fails the turn as a `RETURN_TYPE_VIOLATION` contract violation.
+
+Some inputs are handled conservatively instead of trusted:
+
+- Actor `emit`s are type-checked against the message declaration. If any actor emits a message with a missing argument or a mismatched field type, its guarantees are `UNSUPPORTED` and every handler of that message is untrusted.
+- Proofs that read a `Set<...>` message field are `UNSUPPORTED`. The runtimes now deliver these fields as sets, but the prover hasn't been relaxed to rely on that.
+- `ApprovalGranted` from a role carries only the key field, `role` and `payload_hash`; other declared fields are `UNSUPPORTED`, and if an actor or agent shares a role's name, no approval constraints are assumed.
+- `-x` on a `Float` equal to `-2147483648` may yield either sign, as if the value had arrived as an `int`. The runtimes now deliver whole-number Floats as doubles, so this only costs precision.
+- A predicate whose evaluation fails (overflow, a non-finite or non-numeric operand) does not hold.
+- `migrate` blocks are not checked against invariants.
+
+Everything else is an over-approximation of the runtime: turns that the runtime rolls back (failed `require`/`stash_until`/`ensures`, evaluation errors) leave the state unchanged and are pruned or replaced by unconstrained values. `AORG_SMT_LOG=<file>` records the raw interactive SMT-LIB2 session for debugging. For standalone problems with expected results, see [Checking SMT artifacts](/verification/unbounded-proofs#checking-smt-artifacts).
+
+### Counterexamples to induction, strengthening, and real bugs
+
+An invariant can be true but not inductive. `aorg prove` then prints a **counterexample to induction (CTI)**: a pre-state that satisfies every proven invariant, the message, and the violating post-state. It searches for strengthening lemmas (Houdini over candidate predicates built from the actor's fields and constants, minimized with unsat cores) and checks every one with the solver:
+
+```text
+[INDUCT] Machine.FiredOnlyWhenArmed: PROVED (with lemmas) Not inductive as stated, but proven for all reachable states with 1 solver-checked auxiliary lemma(s).
+    counterexample to induction — on g: Disarm from Ext
+      pre-state : armed=true, fired=true, locked=false
+      message   : id="", g.id=""
+      post-state: armed=false, fired=true, locked=false
+    suggested lemmas (solver-checked):
+      invariant FiredOnlyWhenArmed_Lemma1: always forall m in Machine: m.fired implies m.locked
+```
+
+If no strengthening exists, a symbolic bounded search from the initial state (unbounded payload values, `--depth` steps, default 3) decides whether the CTI is a **real bug**:
+
+```text
+[INDUCT] Gate.ApprovalAbove50: VIOLATED Real bug: reachable from the initial state in 1 step(s) with unbounded payload values.
+    reachable trace from the initial state:
+      step 1: on p: Pay from Customer
+        message: id="", p.id="", p.amount=51
+        state  : paid=true, amount=51, pending=0, approvals={}
+```
+
+Otherwise the result is `NOT INDUCTIVE` with the CTI. Optional external proposers (for example an LLM) can add candidates with `--propose-cmd "<command>"`: the command receives the actor, its fields, the invariants and the CTI as JSON on stdin and prints one `.aorg` expression per line. The prover ignores proposals with syntax errors or unbound [proof references](/language/verification-and-enterprise#clauses-inside-verify) and reports why. It encodes and solver-checks the remaining proposals like every other candidate.
+
+### Assume/guarantee contracts
+
+Domains can declare message predicates (see [Domains](/language/verification-and-enterprise#domains-domain)):
+
+```aorg
+domain Intake from "./domains/intake.aorg" {
+  exports: [OrderApproved]
+  guarantee OrderValidated: forall m in OrderApproved: m.amount > 0 && m.amount <= 5000
+}
+
+domain Fulfillment from "./domains/fulfillment.aorg" {
+  imports: [OrderApproved]
+  assume PositiveOrders: forall m in OrderApproved: m.amount > 0
+}
+```
+
+- A **guarantee** is proven at every `emit` of the message by the domain's actors (with the actors' proven invariants as hypotheses). If an agent of the domain emits it, the guarantee is reported as violated: LLM payloads are unconstrained.
+- An **assumption** constrains the payloads of imported messages in the consumer's proofs, but only for handlers whose every allowed sender lives in a peer domain that exports the message.
+- An assumption is **discharged** when the proven guarantees of every peer domain exporting the message entail it (checked by the solver). Anything proven under an undischarged assumption is reported as `UNDISCHARGED`, not proven.
+- Circular contracts are allowed: guarantees are per-message safety predicates, so mutual assumptions compose soundly by induction over message causality (machine-checked in `specs/tla/proofs/AssumeGuarantee.tla`; see [What is machine-proven about the verifier itself](/verification/external-and-assurance#what-is-machine-proven-about-the-verifier-itself)).
+
+Legacy tag-only `assumes: [X]` / `guarantees: [X]` keep working for `aorg verify`; `aorg prove` treats `assumes: [X]` as the predicate of a peer `guarantee X: ...` when one exists, and otherwise reports the tag as not semantically checked.
+
+### Cross-actor conservation
+
+`aorg prove examples/Conservation/transfer.aorg` checks this equation after **every logical kernel step**, not just when queues are empty:
+
+```text
+conservation Balanced: sum(Sender.debited) == sum(Receiver.credited) + in_transit(Credit.amount)
+```
+
+`sum` ranges over all materialized instances of one actor. `in_transit` sums one field of all outstanding **internal** envelopes of that message type, across destinations. It is ghost state, not another runtime counter. Each side is a nonempty `+`-separated list of these terms, with at least one actor field in the equation. The sums are mathematical integers. Keys, payload combinations, interleavings, pending counts and execution length have no exploration bound.
+
+**Proof rule.** Begin with no pending envelopes. Each actor's defaults must independently contribute zero to left minus right, since keys can be created in any order. For each handler the solver chooses arbitrary Int32 fields and input, even values no producer can reach. All untouched keys and envelopes cancel. Compare the signed contribution of the old fields and one consumed message with the new fields and every emitted envelope. A guarded emit captures its arguments *at that statement*, once per target, including repeated targets. Forwarding replaces one envelope with another. The encoder uses checked Int32 `+`/`-`, runtime unary negation and short-circuit conditions; it sign-extends individual terms before computing the local sums. Unlike exploring a fixed mailbox, this argument also covers arbitrarily many transfers to the same key.
+
+**Rejection matters.** A failed `require` or arithmetic error rolls back all writes and staged emits. Retaining the input is a stutter; even discarding it must preserve the equation. A receiver that simply adds the amount can overflow and lose a transfer. The example re-emits it instead. That can repeat forever: the claim proves neither settlement nor fairness. A satisfiable local counterexample is `NOT INDUCTIVE`, not necessarily a reachable bug. The proof does not assume other invariants, bounds or domain contracts.
+
+`aorg prove examples/Conservation/transfer.aorg --emit-smt transfer-smt` exports one SAT/UNSAT pair per claim and handler, including the rollback branch. Replay with `--check-smt transfer-smt`. Replay regenerates the concrete default checks; they are not SMT derivations. A claim with no handler queries cannot be exported. See [Checking SMT artifacts](/verification/unbounded-proofs#checking-smt-artifacts) for the difference between solver replay and independent proof checking.
+
+A block may also declare recurring response or message precedence under distinct names. `verify --backend induction` checks those monitors with whole-model BFS and conservation with induction. Only the bounded results carry trigger counts. `prove` lists unranked monitors as bounded-only; a [ranked response](/verification/unbounded-proofs#ranked-responses) has its own unbounded obligation and fairness assumption, which conservation does not use. A failed bounded monitor prevents certification even if conservation holds.
+
+**Committed effects are outside the conservation fragment.** An `effect` contract anywhere in the organization can reject a turn at commit. `aorg prove` reports the effect obligation separately and marks conservation `UNSUPPORTED`; it cannot issue a partial SMT package or a passing conservation certificate. An effect intent is not a pending message. An effect proof does not establish transport reliability.
+
+**Supported fragment and assumptions:**
+
+- Fixed actor-only code, serial singleton or `Id`-keyed actors, Int32 state/defaults, `Int` and opaque `Id` message fields. Handlers use state assignments, `require`, `if`/`else`, and typed `emit`. Numeric expressions use integer literals, fields, unary minus, `+` and `-`; guards compare numbers and combine booleans. IDs can be routed or copied, not used to branch. No agents, roles, budgets, migration, reentrancy, timers, stash, effects, or actor-local invariants on tracked receivers.
+- External ingress must enforce sender identity and `OrgValueTypes.CoercePayload`. Any externally callable handler needs a leading numeric `require` per `Int` field (for example `require d.amount > 0`, with the field on the left of `<`, `<=`, `>` or `>=`). A missing or null field aborts the untracked input before it can commit. Tracked types cannot be world inputs or accept external senders; every tracked target must be an authorized actor. A missing route is unsupported, never credited as delivery.
+- One logical envelope per committed outbox entry, no transport loss, fabrication or extra deliveries. A retry of the same logical envelope must be deduplicated; a retained message is counted only once. The theorem is about the .NET kernel model, **not** an exactly-once transport, crash recovery, persisted-state upgrade or distributed transaction proof. Unsupported constructs, solver errors and missing proofs do not pass.
+
+**Upgrade every registry writer before the first conservation deployment.** Finish the rollout on all API replicas and upgrade or stop older administrative tools and custom writers, including those that only deploy ordinary bundles. Older writers can replace a protected record without checking compatibility. Do not roll a writer back while the registry contains conservation deployments.
+
+In API mode, conservation bundles scope actor state, outboxes, reminders and ingress to a persistent deployment incarnation. **Use a fresh org ID** when changing a conservation program or its actor store, or switching between ordinary and conservation bundles. `/deploy` and `/upgrade` reject incompatible replacements with HTTP 409 before modifying the registry, so the old deployment retains its balances, queue and receipts. Single-writer backends (including `in_memory`, `json_dir`, Azure Table and Cosmos) also require a fresh ID for changes to deployed bindings. Restarts and pause/resume preserve the registry incarnation; internal cluster deliveries must match it. Drain outstanding work before deleting the old org.
+
+Standalone conservation requires `--cluster none` and fresh storage when changing programs. Standalone rendezvous and Orleans do not scope deliveries and persisted state to a compatible deployment. In API mode, `--cluster rendezvous` requires the same shared PostgreSQL registry on every host. A PostgreSQL registry requires a shared PostgreSQL actor store with distributed turn locking **even with `--cluster none`**: disabling routing does not prevent another host from mounting a deployment. Setting only the deployment's actor bindings does not configure a shared registry. Memory and JSON registries are single-host only.
+
+The control plane pins the resolved PostgreSQL host, port, database, creation schema and a persistent UUID in `autoorg_conservation_store`, not credentials. For `json_dir` it pins the full path and a UUID in `.autoorg-conservation-id` in the actor directory. Back up and restore the marker with the store. Do not clone an identity into an independent store, swap live storage or restore a marker without its data. A missing or mismatched identity on restart leaves that deployment unavailable; other orgs still mount. Restore the original store for reconciliation to retry. The proof assumes reliable logical transport; it does not prove the cluster protocol.
+
+The control plane validates the first mount and changed conservation bindings before saving them, for both `/deploy` and `/upgrade`. Correct invalid bindings and retry under the same ID. If a saved actor store later becomes unavailable, `DELETE /v1/orgs/{orgId}` can retire the saved generation and incarnation without mounting the actor store. A concurrent generation or incarnation change returns HTTP 409 on registries supporting conditional deletion.
+
+Custom registry adapters are treated as potentially shared, even without routing. For conservation they must opt in to both `SupportsConditionalDelete` and `SupportsAtomicConservationSave`. `DeleteIfCurrentAsync` must compare generation and incarnation atomically with removal. Every `SaveAsync`, including ordinary deployments and racing first deployments, must compare the contract and store identity against the current record atomically with publication, rejecting incompatible replacements and preserving the incarnation. Non-deploy updates must also match the current generation and conservation incarnation. Legacy adapters can still serve ordinary orgs.
+
+The JSON registry serializes writes with `.registry-writer.lock`. Separately, one API host holds `.conservation-owner.lock` exclusively until shutdown for the entire registry directory. Other processes cannot mount or mutate conservation deployments (HTTP 503) but can serve ordinary orgs. Use a local filesystem that enforces exclusive file sharing. Never delete either lock file while a server is running.
+
+Shared registries require PostgreSQL actor storage. An enabled conservation inbox must come from that pinned actor binding, not `InboxStoreOverride`. Purging the incarnation clears its receipt secret and keeps a permanent `retired` marker in `autoorg_inbox_scopes`. Admissions and output appends lock the same row through commit: a racing write either precedes the purge and is removed, or is refused or skipped even on a replica with a cached secret.
+
+The registry also pins a credential-free inbox locator. JSON deployments record the absolute actor directory even when inherited from host bindings. Other derived providers use the backend name and pinned store identity; supply credentials for the original destination. Local inbox overrides are identified by a digest of a reserved non-org scope's secret. Actor plugins without an inbox provider record `none`. Custom registries must persist `ConservationInboxLocator` unchanged with the incarnation.
+
+Deletion retires the pinned inbox even if the deleting host has `--ingress-inbox off`. If a required override or inherited remote binding no longer matches, restore the original configuration before retrying `DELETE`; the record stays in the registry. A missing or replaced JSON directory or a file deletion failure instead returns HTTP 202 with `inboxPurgePending: true` after removing the registry record. Restore the original directory or correct the file error while the deleting host is running so it can retry. It will not purge a replacement directory.
+
+**Crash boundary:** the fence takes effect at inbox retirement, not at the earlier registry write. As in [API mode generally](/server), failed purges retry in memory on each replica. If all replicas restart before the purge commits, the old inbox may remain unpurged. A redeployment gets a distinct scope; it cannot drain the old one. Neither atomic cross-store deletion nor crash recovery of cleanup jobs is part of the proof.
+
+**Archiving a retired deployment.** Durable balances, pending outboxes and reminders remain under the retired incarnation until the operator removes them from storage. Before deleting, stop new ingress, drain work, pause the org and quiesce all writers. Save `OrgDeploymentRecord.InboxScope` from `IOrgRegistryStore.GetAsync(orgId)` and the original bundle; the registry record disappears on deletion. Take a consistent provider snapshot. In-memory stores do not survive shutdown.
+
+To export from a durable snapshot, use the saved scope (not the bare org ID or a redeployment's scope) with the existing .NET store adapters. Here `actorStore` and `reminderStore` read the snapshot, `bundle` is the original bundle, and `archive` is a protected `TextWriter` for the actor JSON lines:
+
+```csharp
+var actors = bundle.Spec.Actors.ToDictionary(a => a.Name);
+var retired = new NamespacedActorStateStore(scope, actorStore);
+foreach (var entry in await retired.LoadAllAsync(actors))
+    await archive.WriteLineAsync(ActorStateCodec.SerializeEntry(entry));
+var reminders = await new NamespacedReminderStore(scope, reminderStore).ListActiveAsync();
+```
+
+Keep the scope, reminders and actor export together. Each actor entry includes its pending batches. For a provider-native export, match the exact `scope + "::"` prefix of the stored actor name (for example, `autoorg_actors.actor_name` in PostgreSQL). Never replay archived batches into a new deployment.
+
+Use `aorg verify` or `aorg build` **with `--backend induction`** to run bounded checks of the other clauses and then discharge conservation. Direct BFS, domain projection, TLA+ and bounded symbolic backends reject the claim. The certificate records it under its verify block as `kind: "conservation"`, `scope: "unbounded"`, `fuzzValidated: false`. It cannot earn `strict_formal`. .NET `DevBfs` requires explicit matching evidence (still unsigned development trust); Python rejects these bundles. The law, IR and abstraction bind the equation, and the contract includes `REQUIRES:conservation-v1:<IR digest>` so older readers cannot silently erase it and different programs cannot hot-swap onto existing state. Specs without claims keep their legacy encoding.
+
+### Ranked responses
+
+```aorg
+verify Jobs {
+  world_emit Client : Start -> Job
+  temporal Drains: forall j in Job: whenever j.remaining > 0 eventually j.remaining == 0
+    decreases j.remaining under fair_delivery Tick
+}
+```
+
+Run `aorg verify examples/RankedCountdown/countdown.aorg --backend induction`. The example accepts a positive `Start.count` while idle and queues a `Tick` for its own key. Each tick removes one unit of work and queues another tick if needed. BFS explores two keys and counts 0 and 3. The separate `[RANK]` proof covers **every** well-typed input (including `2147483647`), any number of keys and repeated starts, with no search depth or step deadline. It proves the response, not termination of the entire organization.
+
+**Assumption.** `under fair_delivery Tick` means reliable delivery with weak fairness **per key**: a continuously enabled delivery of a fresh queued `Tick` for that key cannot be postponed forever. Commits atomically enqueue their outbox, envelopes have fresh identities, and undelivered messages persist until consumed. Other keys' deliveries do not count. This is stronger than BFS's per-handler fairness and is not inferred from it. The proof assumes serialized turns, stable code and state, and complete typed payloads. A deployment with message loss, a dropping `max_hops` limit, finite resource failures, or indefinite starvation does not meet this contract. Fairness gives no time or step bound; declare `within N steps` on a separate BFS claim.
+
+**Proof rule.** Write `D = P && !Q`. The solver checks all of the following, independently of the bounded input samples:
+
+1. Defaults satisfy every local invariant (across verify blocks) and `!D`. Every handler preserves the local invariants and `D => rank >= 0`. No turn can abort, including through checked Int32 overflow.
+2. Opening `D` must emit a same-key progress message to the unique accepting self-handler. From `D`, every turn establishes `Q` or preserves `D` without increasing the signed rank. Losing `P` alone cannot erase a pending obligation.
+3. A progress delivery from `D` must establish `Q` or strictly decrease the rank and enqueue another same-key message. No other turn can consume the queued message. Thus while pending there is always an enabled delivery. An infinite pending suffix would force infinitely many strict decreases of a natural number, which is impossible.
+
+For non-vacuity the verifier additionally runs a real kernel turn from defaults using a `world_emit` in the declared bounds. It must reach `D` with a matching queued message. No such one-input witness gives `UNKNOWN`, even if a longer prefix might work. A failed inductive check is `NOT INDUCTIVE`, not a reachable violation. Solver uncertainty is `UNKNOWN`. BFS still checks the original response and can report a concrete violation.
+
+**Fragment.** One stateful, non-reentrant `Id`-keyed actor; no agents, roles or domains. Use `Int`/`Bool` state, scalar Boolean/comparison predicates, and one atomic handler per message. Inputs carry the key plus `Int`/`Bool` fields. The progress message carries only the key and is accepted only from the actor itself. Use field assignments, `if`, checked `+`/`-` and same-key self-emits of that message. `require`, stashing, other effects, timers, reminders, calls, reentrancy and unsupported expressions give `UNSUPPORTED` rather than assuming they succeed.
+
+### What stays bounded
+
+`aorg prove` reports global `always <expr>` invariants over `correlation_cost`/`correlation_tokens`, plain `eventually`, unranked responses, deadlines and message precedence as bounded-only. Invariants with unsupported constructs (for example `<var>.escalated`) are `UNSUPPORTED`, never proven.
+
+### Solver
+
+The .NET verifier has no native dependency. It emits SMT-LIB2 and drives an external solver process, checking in order: `AORG_SMT_SOLVER` (path to `z3`, `cvc5`, or a Python with `z3-solver`; `none` disables), `z3` on `PATH`, `cvc5` on `PATH`, then a Python on `PATH` with `pip install z3-solver`. Without a solver, `aorg prove` fails with `UNAVAILABLE` and never reports a pass.
+
+### Checking SMT artifacts
+
+Use a **new directory** for each export. For example, with Z3 and cvc5 on `PATH`:
+
+```sh
+AORG_SMT_SOLVER=z3 aorg prove examples/EnterpriseOrderFlow/order-flow.aorg --emit-smt order-smt
+AORG_SMT_SOLVER=cvc5 aorg prove examples/EnterpriseOrderFlow/order-flow.aorg --check-smt order-smt
+```
+
+This is **solver replay**, or a cross-check when the solvers differ, **not proof checking**. Both commands run direct induction from the supplied definition. The checker regenerates the full package and compares the files byte for byte. It never takes a command, path, SMT input or expected result from the manifest. Use the same verifier build and a trusted tool `PATH`. `manifest.json` (`aorg-smt-v1`) binds the parsed definition's `ir_sha256` to the ordered obligation subjects, sites, expected results and SHA-256 digests. This gives integrity relative to regeneration, not a signature or proof of provenance.
+
+Each invariant group (joint induction per actor), ranked response, guarantee emit site, assumption/exporter pair and supported effect call site has two standalone `.smt2` files. An `at_most_once` proof adds another pair for the successful monotone-state witness across all handlers. First the premises, including enabled hypotheses or peer guarantees, must be **SAT**. Adding a possible violation must give **UNSAT**. This rejects inconsistent premises even when the implication alone would pass; it does not establish reachability of every handler or emit. For example, run `cvc5 order-smt/0000-sat.smt2` and `cvc5 order-smt/0001-unsat.smt2` on your own export. Individual files do not establish completeness.
+
+An `approved_by` obligation needs committed approval history. It prevents export or successful replay of the entire package, even when the other properties have direct proofs. Use `aorg verify` for that finite evidence.
+
+For a ranked response the violation is the disjunction of all initial and per-handler failures. Export and replay rerun the concrete start witness separately. SMT does not prove the scheduler's fairness or the reliability of a deployment.
+
+Artifact mode disables lemma search and rejects `--propose-cmd`. If an invariant needs strengthening, add the suggested lemmas as explicit invariants first. A failed, unknown, unsupported or query-free induction obligation prevents export; bounded-only properties and tag-only notes are outside the package. The artifact options also work with `verify --backend induction`. They do not change certificate policy or proof tiers. With `--json`, stdout remains the induction report; check the exit code and the `[SMT]` message on stderr for the artifact result.
+
+**Independent UNSAT proof checking.** Put `cvc5` and `carcara` on `PATH` (tested with [cvc5 1.5.0](https://github.com/cvc5/cvc5/releases/tag/cvc5-1.5.0) and [Carcara 1.1.0](https://github.com/ufmg-smite/carcara/releases/tag/carcara-1.1.0) **with the `aorg` root check below**). Save this Boolean example as `latch.aorg`:
+
+```aorg
+org Latch version "1.0.0" {
+  msg Close(id: Id, locked: Bool)
+  actor Gate keyed_by(id: Id) {
+    state { closed: Bool = true }
+    on m: Close from Client { require m.locked closed = m.locked }
+  }
+  verify V {
+    world_emit Client : Close -> Gate
+    invariant Safe: always forall g in Gate: g.closed
+  }
+}
+```
+
+```sh
+aorg prove latch.aorg --emit-smt latch-smt --alethe
+aorg prove latch.aorg --check-smt latch-smt --alethe
+```
+
+Use `aorg prove <spec.aorg> --check-smt <dir> --alethe`, **not Carcara 1.1.0 alone**. Even `--strict` in that release can count a contradiction local to a subproof as a refutation of the input. On both export and check, `aorg` accepts only flat `assume` and `step` commands, and requires the final command to conclude the empty clause at the root (`(step ID (cl) :rule ...)`). Anchors, quoted symbols, strings, comments, non-ASCII text and other commands are unsupported. Even valid nested derivations are rejected.
+
+`--alethe` adds cvc5 proof production at export. Both commands require Carcara to exit zero and print exactly `valid` for each proof against the regenerated problem. A missing tool or proof, `holey` (even with exit zero), unsupported rule, timeout or mismatch fails; there is no fallback to replay. Many arithmetic, floating-point, array and even Boolean rewrites may not have complete Alethe support. Checking an existing proof requires Carcara and a replay solver, not necessarily cvc5. SAT is always solver-checked. Carcara checks the UNSAT derivations, not the `.aorg` encoding, concrete initial-state evaluation, induction argument or runtime semantics.
+
+---
+
