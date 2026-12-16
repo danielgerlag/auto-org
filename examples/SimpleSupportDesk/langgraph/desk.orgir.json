@@ -15,7 +15,7 @@
       "RefundMatchesRecord",
       "OneRefundPerTicket"
     ],
-    "verifierVersion": "aorg-verify/0.1.0-preview.5\u002Bd4a90ddb5d8542fa655a971d75a8fd9d325f826d\u002Bbfs",
+    "verifierVersion": "aorg-verify/0.1.0-preview.5\u002B5f3279a322a16d779027bd6a185501b9662fcdd6\u002Bbfs",
     "certificate": {
       "schema": "https://auto-org.dev/proof-certificate/v1",
       "orgName": "SimpleSupportDesk",
@@ -30,8 +30,8 @@
       "passed": true,
       "verifier": {
         "tool": "aorg-verify",
-        "version": "0.1.0-preview.5\u002Bd4a90ddb5d8542fa655a971d75a8fd9d325f826d",
-        "assemblySha256": "21e7e4130527c40be7f1fa42c8912d0880aa748d16152e98d811376b0ffaabde"
+        "version": "0.1.0-preview.5\u002B5f3279a322a16d779027bd6a185501b9662fcdd6",
+        "assemblySha256": "baa1ddf166e6ff605d86b2ebb39262416768b1929c2cac8c57b9727deca47cac"
       },
       "bounds": [
         {
@@ -98,14 +98,26 @@
         "propertiesProved": 4,
         "exploredStates": 184,
         "transitionsExplored": 399,
-        "decisionsTotal": 1,
-        "decisionsProved": 1,
+        "decisionsTotal": 2,
+        "decisionsProved": 2,
         "decisionsSkipped": 0,
         "truncated": false,
         "vacuousProperties": [],
         "unreachableHandlers": []
       },
       "properties": [
+        {
+          "verify": "",
+          "name": "ScreenRoute.UniversalCompleteness",
+          "kind": "decision",
+          "result": "proved",
+          "engine": "decision-interval",
+          "scope": null,
+          "fuzzValidated": null,
+          "detail": "Literal true covers all inputs; this does not prove error-free evaluation of guards or results.",
+          "isUnbounded": false,
+          "isValidatedUnboundedProof": false
+        },
         {
           "verify": "",
           "name": "RefundTier.UniversalCompleteness",
@@ -184,13 +196,13 @@
           "exhaustive": false,
           "statesExplored": 0,
           "transitionsExplored": 0,
-          "decisionsChecked": 1,
+          "decisionsChecked": 2,
           "decisionsSkipped": 0,
-          "detail": "Threshold-interval completeness and mutual exclusion for unique/first decision tables.",
+          "detail": "Universal completeness and mutual exclusion by threshold intervals or structural proof.",
           "fuzzValidatedFragment": null
         }
       ],
-      "issuedAt": "2026-12-15T20:13:15.0522132\u002B00:00"
+      "issuedAt": "2026-12-16T02:30:00.5788683\u002B00:00"
     }
   },
   "ir": {

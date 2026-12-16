@@ -546,10 +546,17 @@ public sealed record OrgBundle(
                     errors.Add($"missing bounded effect proof for {v.Name}.{effect.Name}");
         errors.AddRange(cert.StrictFormalBlockers());
         errors.AddRange(AssurancePolicy.Blockers(Spec, cert));
-        if ((Spec.Verifications.Any(v => v.HasMonitors || v.EffectList.Count > 0) ||
-            (cert.Properties ?? []).Any(p => p?.Kind is "response" or "precedence" or "effect"))
-            && !MatchesBoundedClaims(cert))
-            errors.Add("bounded property results do not match the verify claims in the IR");
+        if (!MatchesBoundedClaims(cert))
+            errors.Add("bounded property results do not match the verify claims in the IR; rebuild the certificate");
+        var decisions = Spec.Decisions.Where(d => d.HitPolicy is "unique" or "first").ToList();
+        var expected = decisions.SelectMany(d => d.UniversalObligations().Select(o => $"{d.Name}.{o}"));
+        var actual = (cert.Properties ?? []).Where(p => p?.Kind == "decision").Select(p => p.Name);
+        if (cert.Coverage?.DecisionsTotal != decisions.Count ||
+            !expected.Order(StringComparer.Ordinal).SequenceEqual(actual.Order(StringComparer.Ordinal)))
+            errors.Add("missing or inconsistent universal decision evidence for the tables in the IR; rebuild the certificate");
+        foreach (var d in decisions.Where(d => d.HasJudgmentParameter()))
+            foreach (var obligation in d.UniversalObligations().Where(o => !d.HasStructuralProof(o)))
+                errors.Add($"{d.Name}.{obligation}: unsupported Judgment obligation; bounded calls are not universal evidence");
         if (Spec.Verifications.Any(v => (v.Responses ?? []).Any(r => r is { Ranking: not null, WithinSteps: not null })))
             errors.Add("ranked responses cannot have step deadlines");
         if (((cert.Engines ?? []).Any(e => e is { Name: "induction", Completed: true }) ||
@@ -573,7 +580,12 @@ public sealed record OrgBundle(
         var results = (cert.Properties ?? [])
             .Where(p => p is { IsBoundedClaim: true })
             .Select(p => (p.Verify, p.Kind, p.Name));
+        var bounds = (cert.Bounds ?? []).Where(b => b is not null).ToList();
+        var listed = bounds.SelectMany(b => (b.Invariants ?? []).Select(n => (b.Verify, "invariant", n))
+            .Concat((b.Temporals ?? []).Select(n => (b.Verify, "temporal", n))));
         return cert.Coverage?.VerifyBlocks == Spec.Verifications.Count &&
+            Spec.Verifications.Select(v => v.Name).Order(StringComparer.Ordinal).SequenceEqual(bounds.Select(b => b.Verify).Order(StringComparer.Ordinal)) &&
+            claims.Where(c => c.Kind is "invariant" or "temporal").CountBy(c => c).ToHashSet().SetEquals(listed.CountBy(c => c)) &&
             claims.CountBy(c => c).ToHashSet().SetEquals(results.CountBy(c => c));
     }
 

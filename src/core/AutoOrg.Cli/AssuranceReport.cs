@@ -41,7 +41,8 @@ internal static class AssuranceReport
         var engines = cert.Engines ?? [];
         var properties = cert.Properties ?? [];
         output.WriteLine($"  Coverage: {coverage.PropertiesProved}/{coverage.PropertiesChecked} bounded properties proved, " +
-            $"{coverage.ExploredStates} states, {coverage.TransitionsExplored} transitions, {coverage.DecisionsSkipped} skipped decision(s).");
+            $"{coverage.ExploredStates} states, {coverage.TransitionsExplored} transitions, " +
+            $"{coverage.DecisionsProved}/{coverage.DecisionsTotal} decision table(s) universally proved, {coverage.DecisionsSkipped} skipped decision(s).");
         if (coverage.PropertiesChecked == 0 && !properties.Any(p => p.Kind == "conservation"))
             output.WriteLine("  No bounded properties checked; add a verify block with an invariant, temporal or effect property.");
         if (!modelsReported)
@@ -118,6 +119,8 @@ internal static class AssuranceReport
             outcome += Fragment(p.FuzzValidated);
         else if (p.Result == ProofPropertyResults.Vacuous && p.Detail is null)
             outcome += " (not exercised; check the trigger, inputs and bounds)";
+        else if (p.Result == ProofPropertyResults.Skipped && p.Kind == "decision")
+            outcome = "SKIPPED (bounded only)";
         else if (p.Result == ProofPropertyResults.Skipped && !p.IsUnbounded)
             outcome = "INCONCLUSIVE (run stopped before a verdict)";
         else if (p.Result == ProofPropertyResults.Violated)

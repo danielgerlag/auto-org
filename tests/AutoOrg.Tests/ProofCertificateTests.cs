@@ -81,6 +81,32 @@ public sealed class ProofCertificateTests
         }
         """;
 
+    private const string JudgmentSpec = """
+        org Guarded {
+          msg Check(id: Id)
+          judge Screen(body: Str) {
+            model: decision_tier("fast")
+            questions { risk: noul("is risky") }
+          }
+          decision D(j: Judgment) -> Bool by table(unique) {
+            when j.risk < 0.6 => false
+            when j.risk > 0.6 => true
+          }
+          actor Gate keyed_by(id: Id) {
+            state { blocked: Bool = false }
+            on c: Check from Client {
+              let j = judge Screen(c.id)
+              if j.risk < 0.6 { let result = decide D(j) blocked = result }
+            }
+          }
+          verify V {
+            bounds { Id: {"A"} MaxWorldInputsPerKey: {1} }
+            world_emit Client : Check -> Gate
+            invariant Safe: always forall g in Gate: !g.blocked
+          }
+        }
+        """;
+
     private static (ECDsa Key, ProofTrustOptions Trust) NewKey()
     {
         var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
@@ -690,6 +716,126 @@ public sealed class ProofCertificateTests
         {
             tmp.Delete(recursive: true);
         }
+    }
+
+    [Fact]
+    public void StrictBindingDerivesAllBoundedClaimsWithoutAssurance()
+    {
+        var src = ProgressSpec.Replace("temporal Finishes: eventually forall j in Job: !j.started || j.done",
+            "invariant Safe: always forall j in Job: !j.done");
+        var (key, trust) = NewKey();
+        using var _ = key;
+        var bundle = SignedBundle(key, src);
+        var cert = bundle.Attestation!.Certificate!;
+        var invariant = Assert.Single(cert.Properties, p => p.Kind == "invariant");
+        var omitted = cert with
+        {
+            Properties = [invariant],
+            Bounds = [cert.Bounds.Single() with { Temporals = [] }],
+            Coverage = cert.Coverage with { PropertiesChecked = 1, PropertiesProved = 1 }
+        };
+        foreach (var bad in new[] { omitted, cert with { Properties = [invariant, invariant] } })
+        {
+            var signed = ProofCertifier.Seal(bundle.Spec, src, bad, key);
+            var ex = Assert.Throws<OrgBundleIntegrityException>(() => signed.VerifyIntegrity(ProofPolicy.StrictFormal, trust));
+            Assert.Contains("verify claims in the IR", ex.Message);
+            Assert.Throws<OrgBundleIntegrityException>(() => signed.VerifyIntegrity(ProofPolicy.StrictFormal,
+                new ProofTrustOptions { Reverifier = _ => bad }));
+        }
+        var plain = SignedBundle(key).Attestation!.Certificate!;
+        Assert.NotEmpty((plain with { Coverage = plain.Coverage with { PropertiesChecked = 0 } }).StrictFormalBlockers());
+        Assert.NotEmpty((plain with { Coverage = plain.Coverage with { PropertiesProved = 0 } }).StrictFormalBlockers());
+        Assert.NotEmpty((cert with { Coverage = cert.Coverage with { PropertiesChecked = 1 } }).StrictFormalBlockers());
+        Assert.NotEmpty((cert with { Properties = [invariant with { Engine = "other" }, cert.Properties.Single(p => p.Kind == "temporal")] }).StrictFormalBlockers());
+    }
+
+    [Fact]
+    public async Task GuardedJudgmentCallsAreNotUniversalDecisionProofs()
+    {
+        var spec = AorgParser.Parse(JudgmentSpec);
+        var result = ProofCertifier.Certify(spec);
+        Assert.True(result.Passed, string.Join("; ", result.Failures));
+        var cert = result.Certificate!;
+        Assert.Equal(ProofTiers.DevBfs, cert.Tier);
+        Assert.Equal((1, 0, 1), (cert.Coverage.DecisionsTotal, cert.Coverage.DecisionsProved, cert.Coverage.DecisionsSkipped));
+        var interval = Assert.Single(cert.Engines, e => e.Name == "decision-interval");
+        Assert.Equal((0, 1), (interval.DecisionsChecked, interval.DecisionsSkipped));
+        var skipped = cert.Properties.Where(p => p.Kind == "decision").ToList();
+        Assert.Equal(["D.UniversalCompleteness", "D.UniversalMutualExclusion"], skipped.Select(p => p.Name));
+        Assert.All(skipped, p => Assert.Equal("skipped", p.Result));
+        Assert.Contains(cert.Properties, p => p is { Kind: "invariant", Result: "proved" });
+        var promoted = cert with
+        {
+            Tier = ProofTiers.StrictFormal,
+            Properties = cert.Properties.Select(p => p with { Result = "proved" }).ToList(),
+            Coverage = cert.Coverage with { DecisionsProved = 1, DecisionsSkipped = 0 },
+            Engines = cert.Engines.Select(e => e == interval ? e with { DecisionsChecked = 1, DecisionsSkipped = 0 } : e).ToList()
+        };
+        Assert.Contains(OrgBundle.Build(spec, JudgmentSpec).CertificateBindingErrors(promoted), b => b.Contains("unsupported Judgment"));
+        var assured = AorgParser.Parse(JudgmentSpec.Replace("verify V", "assurance P { require no_vacuity } verify V"));
+        Assert.False(ProofCertifier.Certify(assured).Passed);
+
+        var tmp = Directory.CreateTempSubdirectory("aorg-judgment-");
+        try
+        {
+            var path = Path.Combine(tmp.FullName, "guarded.aorg");
+            await File.WriteAllTextAsync(path, JudgmentSpec);
+            var verify = await RunCliAsync(["verify", path]);
+            Assert.Equal(0, verify.Code);
+            Assert.Contains("D.UniversalCompleteness: SKIPPED (bounded only)", verify.Stdout);
+            var build = await RunCliAsync(["build", path, "--strict"]);
+            Assert.Equal(1, build.Code);
+            Assert.Contains("0/1 decision table(s) universally proved", build.Stderr);
+            Assert.Contains("D.UniversalMutualExclusion (decision-interval): SKIPPED", build.Stderr);
+            Assert.False(File.Exists(Path.ChangeExtension(path, ".orgir.json")));
+        }
+        finally { tmp.Delete(recursive: true); }
+    }
+
+    [Fact]
+    public void JudgmentFallbackProvesCompletenessButNotExclusionAndLegacyOmissionsRequireRebuild()
+    {
+        var fallback = JudgmentSpec.Replace("when j.risk > 0.6 => true", "when true => false")
+            .Replace("when j.risk < 0.6 => false", "when j.risk > 0.6 => true");
+        var result = ProofCertifier.Certify(AorgParser.Parse(fallback));
+        Assert.True(result.Passed, string.Join("; ", result.Failures));
+        var partial = result.Certificate!;
+        Assert.Contains(partial.Properties, p => p is { Name: "D.UniversalCompleteness", Result: "proved" });
+        Assert.Contains(partial.Properties, p => p is { Name: "D.UniversalMutualExclusion", Result: "skipped" });
+        Assert.Equal(ProofTiers.DevBfs, partial.Tier);
+
+        var src = fallback.Replace("table(unique)", "table(first)");
+        var (key, trust) = NewKey();
+        using var _ = key;
+        var bundle = SignedBundle(key, src);
+        OrgBundle.FromManifestJson(bundle.ToManifestJson(), ProofPolicy.StrictFormal, trust);
+        var cert = bundle.Attestation!.Certificate!;
+        Assert.Equal(1, cert.Coverage.DecisionsProved);
+        var legacy = cert with
+        {
+            Coverage = cert.Coverage with { DecisionsTotal = 0, DecisionsProved = 0 },
+            Properties = cert.Properties.Where(p => p.Kind != "decision").ToList(),
+            Engines = cert.Engines.Select(e => e with { DecisionsChecked = 0 }).ToList()
+        };
+        var signed = ProofCertifier.Seal(bundle.Spec, src, legacy, key);
+        var ex = Assert.Throws<OrgBundleIntegrityException>(() => signed.VerifyIntegrity(ProofPolicy.StrictFormal, trust));
+        Assert.Contains("universal decision evidence", ex.Message);
+        Assert.Contains("rebuild", ex.Message);
+        signed.VerifyIntegrity(ProofPolicy.StrictFormal, trust.WithReverification());
+    }
+
+    [Fact]
+    public void StrictBindingRequiresBothUniqueObligationsEvenForUnusedTables()
+    {
+        var src = Spec.Replace("table(first)", "table(unique)").Replace("when true", "when amount <= 100");
+        var spec = AorgParser.Parse(src);
+        var cert = ProofCertifier.Certify(spec).Certificate!;
+        var bundle = OrgBundle.Build(spec, src);
+        Assert.Empty(bundle.CertificateBindingErrors(cert));
+        var omitted = cert with { Properties = cert.Properties.Where(p => p.Name != "Route.UniversalMutualExclusion").ToList() };
+        Assert.Contains(bundle.CertificateBindingErrors(omitted), b => b.Contains("universal decision evidence"));
+        var duplicate = cert with { Properties = [.. cert.Properties, cert.Properties.First(p => p.Kind == "decision")] };
+        Assert.NotEmpty(bundle.CertificateBindingErrors(duplicate));
     }
 
     [Fact]

@@ -55,7 +55,24 @@ public sealed record DecisionDecl(
     string HitPolicy, // "unique" | "first" | "collect" | "utility" | "protocol"
     IReadOnlyList<DecisionRow> Rows,
     UtilitySpec? Utility = null,
-    ProtocolSpec? Protocol = null);
+    ProtocolSpec? Protocol = null)
+{
+    public IEnumerable<string> UniversalObligations()
+    {
+        if (HitPolicy is "unique" or "first") yield return "UniversalCompleteness";
+        if (HitPolicy == "unique") yield return "UniversalMutualExclusion";
+    }
+
+    public bool HasJudgmentParameter() =>
+        Params.Any(p => p.TypeName == "Judgment" || p.TypeName.StartsWith("Judgment<", StringComparison.Ordinal));
+
+    public bool HasStructuralProof(string obligation) => obligation switch
+    {
+        "UniversalCompleteness" => Rows.Any(r => r.Condition is LiteralExpr { Value: true }),
+        "UniversalMutualExclusion" => Rows.Count <= 1,
+        _ => false
+    };
+}
 
 public sealed record RoleDecl(
     string Name,
