@@ -281,6 +281,108 @@ public class GcpDeployCommandTests
     }
 
     [Fact]
+    public void EmbeddedModule_KeysOrgObjectAndConfigHashOnStableIrHash()
+    {
+        var files = GcpDeployRunner.EmbeddedModuleFiles().ToDictionary(f => f.RelativePath, f => f.Content);
+        var main = files["main.tf"];
+        var config = files["config.tf"];
+        var compute = files["compute.tf"];
+
+        Assert.Contains("attestation.certificate.irSha256", main);
+        Assert.Contains("attestation.envelope", main);
+        Assert.Contains("org-${local.org_hash}.orgir.json", main);
+        Assert.Contains("org-${local.org_hash}.aorg", main);
+        Assert.Contains("AORG_BUNDLE = \"/config/${local.org_object}\"", main);
+        Assert.Contains("AORG_SPEC = \"/config/${local.org_object}\"", main);
+
+        Assert.Contains("create_before_destroy = true", config);
+        Assert.Contains("ignore_changes        = [content]", config);
+
+        Assert.Contains("config_hash = sha256(join(\"\\n\", [local.bindings, local.org_hash, local.secret_versions]))", compute);
+        Assert.DoesNotContain("sha256(local.org_content)", compute);
+    }
+
+    [Theory]
+    [InlineData("postgres")]
+    [InlineData("gcs")]
+    public async Task Execute_RedeployingUnchangedAorgSpec_KeepsStableBundleHashAndTerraformVars(string stateStore)
+    {
+        var specPath = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "..", "examples/learning-curve/01-hello-actor.aorg"));
+        var cloud = new FakeCloud();
+        var extra = new Dictionary<string, JsonNode> { ["state_store"] = JsonValue.Create(stateStore)! };
+
+        var tf1 = new FakeTerraform();
+        var code1 = await GcpDeployRunner.ExecuteAsync(
+            Options() with { OrgPath = specPath, AllowedCidr = "203.0.113.4/32", ExtraVariables = extra },
+            "p1", "us-central1", cloud, tf1, new StringWriter(), new StringWriter(), CancellationToken.None);
+        Assert.Equal(0, code1);
+        Assert.NotNull(tf1.OrgBundleBytes);
+
+        await Task.Delay(25);
+
+        var tf2 = new FakeTerraform();
+        var code2 = await GcpDeployRunner.ExecuteAsync(
+            Options() with { OrgPath = specPath, DryRun = true, AllowedCidr = "203.0.113.4/32", ExtraVariables = extra },
+            "p1", "us-central1", cloud, tf2, new StringWriter(), new StringWriter(), CancellationToken.None);
+        Assert.Equal(0, code2);
+        Assert.NotNull(tf2.OrgBundleBytes);
+
+        // Two builds of the same .aorg spec differ only in attestation.certificate.issuedAt.
+        Assert.NotEqual(tf1.OrgBundleBytes, tf2.OrgBundleBytes);
+
+        using var doc1 = System.Text.Json.JsonDocument.Parse(tf1.OrgBundleBytes!);
+        using var doc2 = System.Text.Json.JsonDocument.Parse(tf2.OrgBundleBytes!);
+        var cert1 = doc1.RootElement.GetProperty("attestation").GetProperty("certificate");
+        var cert2 = doc2.RootElement.GetProperty("attestation").GetProperty("certificate");
+        Assert.NotEqual(cert1.GetProperty("issuedAt").GetString(), cert2.GetProperty("issuedAt").GetString());
+        Assert.Equal(cert1.GetProperty("irSha256").GetString(), cert2.GetProperty("irSha256").GetString());
+        Assert.Equal(AwsDeploy.OrgContentSha256(tf1.OrgBundleBytes!), AwsDeploy.OrgContentSha256(tf2.OrgBundleBytes!));
+        Assert.Equal(cert1.GetProperty("irSha256").GetString(), AwsDeploy.OrgContentSha256(tf1.OrgBundleBytes!));
+
+        // All Terraform variables other than the temp org_file path stay identical across redeploys.
+        var vars1 = JsonNode.Parse(tf1.TfVars)!.AsObject()
+            .Where(kv => kv.Key != "org_file")
+            .OrderBy(kv => kv.Key, StringComparer.Ordinal)
+            .ToDictionary(kv => kv.Key, kv => kv.Value?.ToJsonString());
+        var vars2 = JsonNode.Parse(tf2.TfVars)!.AsObject()
+            .Where(kv => kv.Key != "org_file")
+            .OrderBy(kv => kv.Key, StringComparer.Ordinal)
+            .ToDictionary(kv => kv.Key, kv => kv.Value?.ToJsonString());
+        Assert.Equal(vars1, vars2);
+    }
+
+    [Fact]
+    public async Task Execute_DamagedOrgIrBundle_FailsBeforeTerraform()
+    {
+        var specPath = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "..", "examples/learning-curve/01-hello-actor.aorg"));
+        var bundlePath = Path.Combine(Path.GetTempPath(), $"aorg-gcp-damaged-{Guid.NewGuid():N}.orgir.json");
+        try
+        {
+            var (buildCode, validBytes) = await AwsDeployRunner.PrepareOrgAsync(
+                specPath, new StringWriter(), new StringWriter(), CancellationToken.None);
+            Assert.Equal(0, buildCode);
+
+            var node = JsonNode.Parse(validBytes!)!.AsObject();
+            node["contractSha256"] = new string('0', 64);
+            await File.WriteAllTextAsync(bundlePath, node.ToJsonString());
+
+            var terraform = new FakeTerraform();
+            var stderr = new StringWriter();
+            var code = await GcpDeployRunner.ExecuteAsync(
+                Options() with { OrgPath = bundlePath, AllowedCidr = "203.0.113.4/32" },
+                "p1", "us-central1", new FakeCloud(), terraform, new StringWriter(), stderr, CancellationToken.None);
+
+            Assert.Equal(1, code);
+            Assert.Contains("contract_sha256 mismatch", stderr.ToString());
+            Assert.Empty(terraform.Commands);
+        }
+        finally
+        {
+            if (File.Exists(bundlePath)) File.Delete(bundlePath);
+        }
+    }
+
+    [Fact]
     public void Parse_RejectsApiModeWithAnOrleansProvider()
     {
         var error = Assert.IsType<GcpDeployParseResult.Error>(GcpDeploy.Parse(["gcp", "--server-mode", "api", "--orleans-provider", "postgres"], forceDestroy: false));
@@ -655,6 +757,7 @@ public class GcpDeployCommandTests
         public List<string> InitArgs { get; } = [];
         public bool SawBackend { get; private set; }
         public string TfVars { get; private set; } = "";
+        public byte[]? OrgBundleBytes { get; private set; }
         public IReadOnlyDictionary<string, string> Env { get; private set; } = new Dictionary<string, string>();
         public string? FailCommand { get; init; }
         public Action<IReadOnlyList<string>>? Before { get; set; }
@@ -674,6 +777,9 @@ public class GcpDeployCommandTests
             SawBackend = File.Exists(Path.Combine(workDir, "aorg_backend.tf"));
             Assert.True(File.Exists(Path.Combine(workDir, "main.tf")));
             TfVars = File.ReadAllText(Path.Combine(workDir, "terraform.tfvars.json"));
+            var orgBundlePath = Path.Combine(workDir, "org.orgir.json");
+            if (File.Exists(orgBundlePath))
+                OrgBundleBytes = File.ReadAllBytes(orgBundlePath);
             Env = env;
             if (ct.IsCancellationRequested)
             {

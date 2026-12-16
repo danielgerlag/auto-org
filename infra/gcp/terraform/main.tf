@@ -23,9 +23,28 @@ locals {
   ghcr  = startswith(var.image, "ghcr.io/")
   image = local.ghcr ? "${var.region}-docker.pkg.dev/${var.project_id}/${google_artifact_registry_repository.ghcr[0].repository_id}/${trimprefix(var.image, "ghcr.io/")}" : var.image
 
-  org_bundle  = endswith(lower(split("?", local.org_source)[0]), ".orgir.json")
-  org_object  = local.org_bundle ? "org.orgir.json" : "org.aorg"
-  org_content = var.org_file != "" ? file(var.org_file) : try(data.http.org[0].response_body, "")
+  org_bundle      = endswith(lower(split("?", local.org_source)[0]), ".orgir.json")
+  org_content     = var.org_file != "" ? file(var.org_file) : try(data.http.org[0].response_body, "")
+  org_json        = local.org_bundle ? try(jsondecode(local.org_content), null) : null
+  org_cert_ir_sha = try(local.org_json.attestation.certificate.irSha256, null)
+  org_envelope    = try(local.org_json.attestation.envelope, null)
+  # Key bundle identity on the canonical IR hash (independent of certificate issuedAt) so redeploying
+  # an unchanged .aorg spec produces an empty plan, matching `aorg deploy aws`.
+  org_ir_hash = (
+    local.org_cert_ir_sha != null && can(regex("^[0-9a-fA-F]{64}$", local.org_cert_ir_sha))
+    ? lower(local.org_cert_ir_sha)
+    : (
+      can(keys(local.org_json.ir))
+      ? sha256(jsonencode(local.org_json.ir))
+      : ""
+    )
+  )
+  org_hash = local.api_mode ? "" : (
+    local.org_ir_hash != ""
+    ? (local.org_envelope != null ? sha256("${local.org_ir_hash}\n${jsonencode(local.org_envelope)}") : local.org_ir_hash)
+    : sha256(local.org_content)
+  )
+  org_object = local.org_bundle ? "org-${local.org_hash}.orgir.json" : "org-${local.org_hash}.aorg"
 
   model_id = var.model_id != "" ? var.model_id : "gpt-5.4-mini"
   tiers = [
@@ -53,9 +72,9 @@ locals {
       AORG_ADMIN_PORT = var.enable_admin_port ? "8081" : ""
     },
     local.api_mode ? {} : (local.org_bundle ? {
-      AORG_BUNDLE = "/config/org.orgir.json"
+      AORG_BUNDLE = "/config/${local.org_object}"
       } : {
-      AORG_SPEC = "/config/org.aorg"
+      AORG_SPEC = "/config/${local.org_object}"
     }),
     var.proof_policy != "" ? { AORG_PROOF_POLICY = var.proof_policy } : {},
     local.need_sql ? {
