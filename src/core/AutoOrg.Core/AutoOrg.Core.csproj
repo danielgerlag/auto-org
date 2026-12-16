@@ -9,6 +9,7 @@
 
   <ItemGroup>
     <InternalsVisibleTo Include="AutoOrg.Verify" />
+    <InternalsVisibleTo Include="AutoOrg.Tests" />
   </ItemGroup>
 
 </Project>
