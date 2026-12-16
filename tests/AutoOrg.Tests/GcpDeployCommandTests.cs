@@ -75,13 +75,55 @@ public class GcpDeployCommandTests
     }
 
     [Fact]
+    public void Parse_ParityFlags_VertexMockToolsCloudRunSizingAndDbPool()
+    {
+        var parsed = GcpDeploy.Parse(
+            ["gcp", "--model-provider", "Vertex", "--model-id", "gemini-3.5-flash", "--vertex-location", "us-central1",
+             "--mock-tools", "--cpu", "2", "--memory", "4Gi", "--concurrency", "250", "--db-max-pool-size", "100",
+             "--allowed-cidr", "203.0.113.4/32"],
+            forceDestroy: false);
+
+        var ok = Assert.IsType<GcpDeployParseResult.Ok>(parsed).Options;
+        Assert.Equal("vertex", ok.ModelProvider);
+        Assert.Equal("gemini-3.5-flash", ok.ModelId);
+        Assert.Equal("us-central1", ok.VertexLocation);
+        Assert.True(ok.MockTools);
+        Assert.Equal("2", ok.CloudRunCpu);
+        Assert.Equal("4Gi", ok.CloudRunMemory);
+        Assert.Equal(250, ok.CloudRunConcurrency);
+        Assert.Equal(100, ok.DbMaxPoolSize);
+
+        var disabled = Assert.IsType<GcpDeployParseResult.Ok>(GcpDeploy.Parse(["gcp", "--no-mock-tools", "--db-max-pool-size", "0"], forceDestroy: false)).Options;
+        Assert.False(disabled.MockTools);
+        Assert.Equal(0, disabled.DbMaxPoolSize);
+    }
+
+    [Fact]
+    public void Parse_RejectsInvalidParityFlagValues()
+    {
+        Assert.IsType<GcpDeployParseResult.Error>(GcpDeploy.Parse(["gcp", "--cpu", "3"], forceDestroy: false));
+        Assert.IsType<GcpDeployParseResult.Error>(GcpDeploy.Parse(["gcp", "--cpu", "0.5"], forceDestroy: false));
+        Assert.IsType<GcpDeployParseResult.Error>(GcpDeploy.Parse(["gcp", "--memory", "1GB"], forceDestroy: false));
+        Assert.IsType<GcpDeployParseResult.Error>(GcpDeploy.Parse(["gcp", "--memory", "0Mi"], forceDestroy: false));
+        Assert.IsType<GcpDeployParseResult.Error>(GcpDeploy.Parse(["gcp", "--memory", "big"], forceDestroy: false));
+        Assert.IsType<GcpDeployParseResult.Error>(GcpDeploy.Parse(["gcp", "--concurrency", "0"], forceDestroy: false));
+        Assert.IsType<GcpDeployParseResult.Error>(GcpDeploy.Parse(["gcp", "--concurrency", "1001"], forceDestroy: false));
+        Assert.IsType<GcpDeployParseResult.Error>(GcpDeploy.Parse(["gcp", "--db-max-pool-size", "3"], forceDestroy: false));
+        Assert.IsType<GcpDeployParseResult.Error>(GcpDeploy.Parse(["gcp", "--db-max-pool-size", "201"], forceDestroy: false));
+    }
+
+    [Fact]
     public void Parse_VarValuesAreTyped()
     {
         var ok = Assert.IsType<GcpDeployParseResult.Ok>(GcpDeploy.Parse(
-            ["gcp", "--var", "lb_timeout_sec=600", "--var", "load_balancer=false", "--var", "db_tier=db-g1-small", "--var", "db_max_pool_size=16", "--var", "zones=us-central1-a, us-central1-b"],
+            ["gcp", "--var", "lb_timeout_sec=600", "--var", "load_balancer=false", "--var", "mock_tools=true",
+             "--var", "cloudrun_concurrency=250", "--var", "db_tier=db-g1-small", "--var", "db_max_pool_size=16",
+             "--var", "zones=us-central1-a, us-central1-b"],
             forceDestroy: false)).Options;
         Assert.Equal(600, ok.ExtraVariables["lb_timeout_sec"].GetValue<long>());
         Assert.False(ok.ExtraVariables["load_balancer"].GetValue<bool>());
+        Assert.True(ok.ExtraVariables["mock_tools"].GetValue<bool>());
+        Assert.Equal(250, ok.ExtraVariables["cloudrun_concurrency"].GetValue<long>());
         Assert.Equal("db-g1-small", ok.ExtraVariables["db_tier"].GetValue<string>());
         Assert.Equal(16, ok.ExtraVariables["db_max_pool_size"].GetValue<long>());
         Assert.Equal(2, ok.ExtraVariables["zones"].AsArray().Count);
@@ -204,9 +246,27 @@ public class GcpDeployCommandTests
         // Cloud Run must not run two revisions against one json_dir bucket, secret rotation must roll the servers,
         // and api mode cannot join an Orleans mesh.
         Assert.Contains("replace_triggered_by", files["cloudrun.tf"]);
+        Assert.Contains("var.cloudrun_cpu", files["cloudrun.tf"]);
+        Assert.Contains("var.cloudrun_memory", files["cloudrun.tf"]);
+        Assert.Contains("var.cloudrun_concurrency", files["cloudrun.tf"]);
+        Assert.Contains("google_project_iam_member.runtime_vertex", files["cloudrun.tf"]);
+        Assert.Contains("google_project_iam_member.runtime_vertex", files["compute.tf"]);
         Assert.Contains("secret_versions", files["compute.tf"]);
         Assert.Contains("azure_client_secret[*].name", files["compute.tf"]);
         Assert.Contains("!local.api_mode || !local.use_orleans", files["main.tf"]);
+        Assert.Contains("roles/aiplatform.user", files["main.tf"]);
+        Assert.Contains("aiplatform.googleapis.com", files["main.tf"]);
+        Assert.Contains("GOOGLE_CLOUD_PROJECT", files["main.tf"]);
+        Assert.Contains("GOOGLE_CLOUD_LOCATION", files["main.tf"]);
+        Assert.Contains("AORG_MOCK_TOOLS", files["main.tf"]);
+        Assert.Contains("AORG_PG_MAX_POOL_SIZE", files["main.tf"]);
+        Assert.Contains("cloudrun_memory_bounds", files["main.tf"]);
+        Assert.Contains("cloudrun_memory_mib", files["main.tf"]);
+        Assert.Contains("[vertex]", files["templates/aorg.toml.tftpl"]);
+        Assert.Contains("provider = \"vertex\"", files["templates/aorg.toml.tftpl"]);
+        Assert.Contains("protocol = \"generate_content\"", files["templates/aorg.toml.tftpl"]);
+        Assert.Contains("mode = \"constrained_token\"", files["templates/aorg.toml.tftpl"]);
+        Assert.Contains("max_pool_size = \"$${AORG_PG_MAX_POOL_SIZE}\"", files["templates/aorg.toml.tftpl"]);
         Assert.DoesNotContain("01-hello-actor.aorg", files["variables.tf"]);
 
         var declared = System.Text.RegularExpressions.Regex.Matches(files["variables.tf"], "variable \"([a-z_0-9]+)\"")
@@ -219,8 +279,14 @@ public class GcpDeployCommandTests
             Image = "img",
             ServerMode = "api",
             OrleansProvider = "none",
-            ModelProvider = "foundry",
-            ModelId = "m",
+            ModelProvider = "vertex",
+            ModelId = "gemini-3.5-flash",
+            VertexLocation = "us-central1",
+            MockTools = true,
+            CloudRunCpu = "2",
+            CloudRunMemory = "4Gi",
+            CloudRunConcurrency = 250,
+            DbMaxPoolSize = 100,
             FoundryEndpoint = "https://f",
             AzureTenantId = "t",
             AzureClientId = "c",
@@ -250,6 +316,88 @@ public class GcpDeployCommandTests
         // Bindings template and Orleans Postgres connection string both enforce the pool budget.
         Assert.Contains("max_pool_size = \"$${AORG_PG_MAX_POOL_SIZE}\"", files["templates/aorg.toml.tftpl"]);
         Assert.Contains("Maximum Pool Size=${local.db_max_pool_size};Timeout=5", files["secrets.tf"]);
+    }
+
+    [Fact]
+    public void Planner_ParitySettings_WriteAndUpdateVariables()
+    {
+        var created = GcpDeployPlanner.Build(
+            Options() with
+            {
+                AllowedCidr = "203.0.113.4/32",
+                ModelProvider = "vertex",
+                ModelId = "gemini-3.5-flash",
+                VertexLocation = "us-central1",
+                MockTools = true,
+                CloudRunCpu = "2",
+                CloudRunMemory = "4Gi",
+                CloudRunConcurrency = 250,
+                DbMaxPoolSize = 100
+            },
+            "p1", "us-central1", previous: null, orgFile: null);
+
+        Assert.Equal("vertex", (string?)created["model_provider"]);
+        Assert.Equal("gemini-3.5-flash", (string?)created["model_id"]);
+        Assert.Equal("us-central1", (string?)created["vertex_location"]);
+        Assert.True((bool?)created["mock_tools"]);
+        Assert.Equal("2", (string?)created["cloudrun_cpu"]);
+        Assert.Equal("4Gi", (string?)created["cloudrun_memory"]);
+        Assert.Equal(250, (int?)created["cloudrun_concurrency"]);
+        Assert.Equal(100, (int?)created["db_max_pool_size"]);
+
+        // Updating without flags preserves saved values; --no-mock-tools disables mock_tools.
+        var updated = GcpDeployPlanner.Build(
+            Options() with { MockTools = false },
+            "p1", "us-central1", previous: created, orgFile: null);
+
+        Assert.Equal("vertex", (string?)updated["model_provider"]);
+        Assert.Equal("2", (string?)updated["cloudrun_cpu"]);
+        Assert.Equal("4Gi", (string?)updated["cloudrun_memory"]);
+        Assert.Equal(250, (int?)updated["cloudrun_concurrency"]);
+        Assert.Equal(100, (int?)updated["db_max_pool_size"]);
+        Assert.False((bool?)updated["mock_tools"]);
+    }
+
+    [Theory]
+    [InlineData("4", null)]        // default 1Gi is below 2Gi min for 4 vCPU
+    [InlineData(null, "8Gi")]      // default 1 vCPU is below 2 vCPU min for 8Gi
+    [InlineData("1", "256Mi")]     // below 512Mi Gen2 minimum
+    [InlineData("8", "2Gi")]       // below 4Gi min for 8 vCPU
+    [InlineData("2", "16Gi")]      // above 8Gi max for 2 vCPU
+    public void Planner_RejectsInvalidCloudRunCpuMemoryPairs(string? cpu, string? memory)
+    {
+        var ex = Assert.Throws<InvalidOperationException>(() => GcpDeployPlanner.Build(
+            Options() with { AllowedCidr = "203.0.113.4/32", CloudRunCpu = cpu, CloudRunMemory = memory },
+            "p1", "us-central1", previous: null, orgFile: null));
+        Assert.Contains("cloudrun_memory", ex.Message);
+    }
+
+    [Fact]
+    public void Planner_CloudRunCpuMemoryCheck_HandlesSavedStateAndSkipsCompute()
+    {
+        var previous = new JsonObject
+        {
+            ["project_id"] = "p1",
+            ["allowed_cidr"] = "203.0.113.4/32",
+            ["cloudrun_cpu"] = "4",
+            ["cloudrun_memory"] = "4Gi"
+        };
+        // Updating memory to 1Gi while saved CPU is 4 must fail on cloudrun
+        Assert.Throws<InvalidOperationException>(() => GcpDeployPlanner.Build(
+            Options() with { CloudRunMemory = "1Gi" },
+            "p1", "us-central1", previous: previous, orgFile: null));
+
+        // Valid pair succeeds
+        var valid = GcpDeployPlanner.Build(
+            Options() with { CloudRunMemory = "2Gi" },
+            "p1", "us-central1", previous: previous, orgFile: null);
+        Assert.Equal("2Gi", (string?)valid["cloudrun_memory"]);
+
+        // Compute platform ignores Cloud Run CPU/memory limits
+        var compute = GcpDeployPlanner.Build(
+            Options() with { AllowedCidr = "203.0.113.4/32", Platform = "compute", CloudRunCpu = "4", CloudRunMemory = "1Gi" },
+            "p1", "us-central1", previous: null, orgFile: null);
+        Assert.Equal("compute", (string?)compute["platform"]);
     }
 
     [Fact]

@@ -32,3 +32,21 @@ provider = "foundry"
 mode = "native_decisions"
 deployment = "${model_id}"
 %{ endif ~}
+%{ if model_provider == "vertex" ~}
+
+[vertex]
+project = "$${GOOGLE_CLOUD_PROJECT}"
+location = "$${GOOGLE_CLOUD_LOCATION}"
+%{ for name in tiers ~}
+
+[models.tiers."${name}"]
+provider = "vertex"
+protocol = "generate_content"
+deployment = "${model_id}"
+%{ endfor ~}
+
+[judges.decision_tiers."fast-judge"]
+provider = "vertex"
+mode = "constrained_token"
+deployment = "${model_id}"
+%{ endif ~}

@@ -135,6 +135,9 @@ The module configures the `google` provider itself (project, region, and `defaul
 | `proof_policy` | empty | Optional `AORG_PROOF_POLICY` override (`dev` or `strict_formal`). Empty uses server defaults |
 | `instance_count` | `1` | Cloud Run minimum instances, or the VM count |
 | `max_instance_count` | `1` | Cloud Run maximum instances (keep `1` for non-clustered `appliance` mode) |
+| `cloudrun_cpu`, `cloudrun_memory` | `1`, `1Gi` | Cloud Run container vCPU (`1`, `2`, `4`, `6`, or `8`) and memory limit (`cloudrun` only) |
+| `cloudrun_concurrency` | `250` | Cloud Run `max_instance_request_concurrency`, from `1` to `1000` (`cloudrun` only) |
+| `mock_tools` | `false` | Set `true` to enable `AORG_MOCK_TOOLS=true` for testing specs that declare tools without live bindings |
 | `orleans_provider` | `none` | `postgres` or `redis` runs the VMs as one Orleans silo mesh. Needs `platform = "compute"` |
 | `redis_tier`, `redis_memory_size_gb` | `BASIC`, `1` | Memorystore tier and size when `orleans_provider = "redis"` |
 | `load_balancer` | `true` | `false` serves the run.app URL directly. Needs `platform = "cloudrun"` and `allowed_cidr = "0.0.0.0/0"` |
@@ -147,8 +150,10 @@ The module configures the `google` provider itself (project, region, and `defaul
 | `db_deletion_protection` | `false` | `false` deletes the database on destroy |
 | `cpu_architecture`, `machine_type`, `zones` | `X86_64`, `e2-small`, all zones | VM settings for `platform = "compute"` |
 | `enable_admin_port` | `false` | Sets `AORG_ADMIN_PORT=8081`. The load balancer stays on 8080 |
-| `model_provider` | `none` | `foundry` writes `[foundry]` bindings for every tier name the shipped examples use |
-| `model_id`, `foundry_endpoint`, `azure_tenant_id`, `azure_client_id`, `azure_client_secret` | empty | Foundry settings. The client secret is stored in Secret Manager as `<name>-azure-client-secret` |
+| `model_provider` | `none` | `foundry` or `vertex` writes provider bindings for every tier name the shipped examples use |
+| `model_id` | empty | Model id (`gpt-5.4-mini` for `foundry`, `gemini-3.5-flash` for `vertex` when empty) |
+| `vertex_location` | `global` | Vertex AI location written to `[vertex]` and `GOOGLE_CLOUD_LOCATION` when `model_provider = "vertex"` |
+| `foundry_endpoint`, `azure_tenant_id`, `azure_client_id`, `azure_client_secret` | empty | Foundry settings. The client secret is stored in Secret Manager as `<name>-azure-client-secret` |
 | `vertex_api_key`, `bedrock_api_key` | empty | Model provider API keys for orgs that use Vertex AI or Amazon Bedrock tiers. Stored in Secret Manager as `<name>-vertex-api-key` and `<name>-bedrock-api-key`, and set as `VERTEX_API_KEY` and `AWS_BEARER_TOKEN_BEDROCK` |
 
 The module rejects combinations that cannot work: Orleans on Cloud Run, `server_mode = "api"` with an Orleans provider, `state_store = "gcs"` on VMs or with `server_mode = "api"`, a `domain` without the load balancer, and ARM64 on Cloud Run.
@@ -264,6 +269,8 @@ jq -n --rawfile src org.aorg '{aorgSource: $src}' |
 
 ### Models
 
+`model_provider = "vertex"` enables `aiplatform.googleapis.com`, grants the runtime service account `roles/aiplatform.user`, sets `GOOGLE_CLOUD_PROJECT` and `GOOGLE_CLOUD_LOCATION` (from `vertex_location`, default `global`), and writes `[vertex]` plus `[models.tiers]` (`protocol = "generate_content"`) and `[judges.decision_tiers."fast-judge"]` (`mode = "constrained_token"`) using `model_id` (default `gemini-3.5-flash`). Calls authenticate with Application Default Credentials through the attached service account unless `--vertex-api-key` is also supplied. See [Google Vertex AI](./vertex.md).
+
 `model_provider = "foundry"` writes `[foundry]` and the same deployment for every tier name the shipped examples use, and injects `FOUNDRY_ENDPOINT`, `AZURE_TENANT_ID`, `AZURE_CLIENT_ID`, and `AZURE_CLIENT_SECRET` from Secret Manager. Model settings are in [Runtimes](./runtimes.md). With `vpc_egress = "private-ranges-only"`, Cloud Run reaches the model endpoint directly. Changing the client secret writes a new Secret Manager version and rolls the Cloud Run revision or the VMs, so running servers pick it up.
 
 ### Teardown
@@ -297,7 +304,11 @@ aorg undeploy gcp --project my-project
 | `--region` | `GOOGLE_CLOUD_REGION`, `CLOUDSDK_COMPUTE_REGION`, or `us-central1` | Region |
 | `--platform` | `cloudrun` | `compute` for VMs. `--orleans-provider` alone selects `compute` |
 | `--orleans-provider`, `--instance-count`, `--server-mode`, `--image`, `--domain` | | The matching Terraform variables |
-| `--model-provider`, `--model-id`, `--foundry-endpoint`, `--azure-tenant-id`, `--azure-client-id`, `--azure-client-secret` | | Foundry settings. The Foundry values also come from `FOUNDRY_ENDPOINT`, `AZURE_TENANT_ID`, `AZURE_CLIENT_ID`, and `AZURE_CLIENT_SECRET` |
+| `--cpu`, `--memory`, `--concurrency` | `1`, `1Gi`, `250` | Cloud Run container vCPU, memory, and `max_instance_request_concurrency` (`cloudrun_cpu`, `cloudrun_memory`, `cloudrun_concurrency`) |
+| `--db-max-pool-size` | `0` (auto) | Max PostgreSQL pool size per instance: `0` (auto by `db_tier`) or `4`–`200` (`db_max_pool_size` / `AORG_PG_MAX_POOL_SIZE`) |
+| `--mock-tools`, `--no-mock-tools` | `false` | Enable or disable `AORG_MOCK_TOOLS=true` (`mock_tools`) |
+| `--model-provider`, `--model-id`, `--vertex-location` | `none`, auto, `global` | Model provider (`none`, `foundry`, or `vertex`), model id, and Vertex AI location |
+| `--foundry-endpoint`, `--azure-tenant-id`, `--azure-client-id`, `--azure-client-secret` | | Foundry settings. Also read from `FOUNDRY_ENDPOINT`, `AZURE_TENANT_ID`, `AZURE_CLIENT_ID`, and `AZURE_CLIENT_SECRET` |
 | `--vertex-api-key`, `--bedrock-api-key` | | A [Vertex AI](./vertex.md#api-keys) or [Amazon Bedrock](./bedrock.md#api-keys) API key. Passed to Terraform in the environment, never saved with the stack variables, never read from your environment, and printed as `***`. Pass them on every deploy that should keep them |
 | `--allowed-cidr` | see below | `allowed_cidr` |
 | `--var key=value` | | Any other variable, such as `--var vpc_egress=all-traffic` or `--var zones=us-central1-a,us-central1-b`. Repeatable |
