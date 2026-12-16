@@ -171,7 +171,7 @@ public static class AorgCliRunner
         w.WriteLine(Cmd("verify", "<spec.aorg> [--emit-tla <dir>] [--emit-test <dir>] [--backend bfs|tlc|apalache|z3|induction] [--trace-json <file>] [--mutate]"));
         w.WriteLine(Cmd("mutate", "<spec.aorg> [--verify <Name>] [--operators <ops>] [--json] [--allow-survivors]"));
         w.WriteLine("      Static/taint checks, tunable interval proofs, domain composition, and model checking.");
-        w.WriteLine(Cmd("prove", "<spec.aorg> [--depth N] [--no-strengthen] [--propose-cmd \"<cmd>\"] [--json]"));
+        w.WriteLine(Cmd("prove", "<spec.aorg> [--depth N] [--no-strengthen] [--learn-clauses] [--propose-cmd \"<cmd>\"] [--json]"));
         w.WriteLine("      Unbounded SMT proofs: inductive actor invariants + assume/guarantee contracts, with CTIs and lemmas.");
         w.WriteLine(Cmd("discover", "<spec.aorg> [--max-states N] [--json]"));
         w.WriteLine("      Suggest checked actor invariants and flag gaps in irreversible effect contracts.");
