@@ -3,6 +3,14 @@ locals {
 
   is_run      = var.platform == "cloudrun"
   is_vm       = var.platform == "compute"
+  cloudrun_memory_mib = endswith(var.cloudrun_memory, "Gi") ? tonumber(trimsuffix(var.cloudrun_memory, "Gi")) * 1024 : tonumber(trimsuffix(var.cloudrun_memory, "Mi"))
+  cloudrun_memory_bounds = {
+    "1" = { min = 512, max = 4096 }
+    "2" = { min = 512, max = 8192 }
+    "4" = { min = 2048, max = 16384 }
+    "6" = { min = 4096, max = 24576 }
+    "8" = { min = 4096, max = 32768 }
+  }
   org_source  = var.org_file != "" ? var.org_file : var.org_url
   server_mode = var.server_mode != "" ? var.server_mode : (local.org_source == "" ? "api" : "appliance")
   api_mode    = local.server_mode == "api"
@@ -130,6 +138,10 @@ resource "terraform_data" "checks" {
     precondition {
       condition     = !(local.is_run && var.cpu_architecture == "ARM64")
       error_message = "Cloud Run runs x86_64 only. Use platform=compute for ARM64."
+    }
+    precondition {
+      condition     = !local.is_run || (local.cloudrun_memory_mib >= local.cloudrun_memory_bounds[var.cloudrun_cpu].min && local.cloudrun_memory_mib <= local.cloudrun_memory_bounds[var.cloudrun_cpu].max)
+      error_message = "cloudrun_memory (${var.cloudrun_memory}) is out of range for cloudrun_cpu=${var.cloudrun_cpu} on Cloud Run Gen2 (allowed: ${local.cloudrun_memory_bounds[var.cloudrun_cpu].min}Mi to ${local.cloudrun_memory_bounds[var.cloudrun_cpu].max / 1024}Gi)."
     }
   }
 }

@@ -103,6 +103,7 @@ public class GcpDeployCommandTests
         Assert.IsType<GcpDeployParseResult.Error>(GcpDeploy.Parse(["gcp", "--cpu", "3"], forceDestroy: false));
         Assert.IsType<GcpDeployParseResult.Error>(GcpDeploy.Parse(["gcp", "--cpu", "0.5"], forceDestroy: false));
         Assert.IsType<GcpDeployParseResult.Error>(GcpDeploy.Parse(["gcp", "--memory", "1GB"], forceDestroy: false));
+        Assert.IsType<GcpDeployParseResult.Error>(GcpDeploy.Parse(["gcp", "--memory", "0Mi"], forceDestroy: false));
         Assert.IsType<GcpDeployParseResult.Error>(GcpDeploy.Parse(["gcp", "--memory", "big"], forceDestroy: false));
         Assert.IsType<GcpDeployParseResult.Error>(GcpDeploy.Parse(["gcp", "--concurrency", "0"], forceDestroy: false));
         Assert.IsType<GcpDeployParseResult.Error>(GcpDeploy.Parse(["gcp", "--concurrency", "1001"], forceDestroy: false));
@@ -254,6 +255,8 @@ public class GcpDeployCommandTests
         Assert.Contains("GOOGLE_CLOUD_LOCATION", files["main.tf"]);
         Assert.Contains("AORG_MOCK_TOOLS", files["main.tf"]);
         Assert.Contains("AORG_PG_MAX_POOL_SIZE", files["main.tf"]);
+        Assert.Contains("cloudrun_memory_bounds", files["main.tf"]);
+        Assert.Contains("cloudrun_memory_mib", files["main.tf"]);
         Assert.Contains("[vertex]", files["templates/aorg.toml.tftpl"]);
         Assert.Contains("provider = \"vertex\"", files["templates/aorg.toml.tftpl"]);
         Assert.Contains("protocol = \"generate_content\"", files["templates/aorg.toml.tftpl"]);
@@ -328,6 +331,48 @@ public class GcpDeployCommandTests
         Assert.Equal(250, (int?)updated["cloudrun_concurrency"]);
         Assert.Equal(100, (int?)updated["db_max_pool_size"]);
         Assert.False((bool?)updated["mock_tools"]);
+    }
+
+    [Theory]
+    [InlineData("4", null)]        // default 1Gi is below 2Gi min for 4 vCPU
+    [InlineData(null, "8Gi")]      // default 1 vCPU is below 2 vCPU min for 8Gi
+    [InlineData("1", "256Mi")]     // below 512Mi Gen2 minimum
+    [InlineData("8", "2Gi")]       // below 4Gi min for 8 vCPU
+    [InlineData("2", "16Gi")]      // above 8Gi max for 2 vCPU
+    public void Planner_RejectsInvalidCloudRunCpuMemoryPairs(string? cpu, string? memory)
+    {
+        var ex = Assert.Throws<InvalidOperationException>(() => GcpDeployPlanner.Build(
+            Options() with { AllowedCidr = "203.0.113.4/32", CloudRunCpu = cpu, CloudRunMemory = memory },
+            "p1", "us-central1", previous: null, orgFile: null));
+        Assert.Contains("cloudrun_memory", ex.Message);
+    }
+
+    [Fact]
+    public void Planner_CloudRunCpuMemoryCheck_HandlesSavedStateAndSkipsCompute()
+    {
+        var previous = new JsonObject
+        {
+            ["project_id"] = "p1",
+            ["allowed_cidr"] = "203.0.113.4/32",
+            ["cloudrun_cpu"] = "4",
+            ["cloudrun_memory"] = "4Gi"
+        };
+        // Updating memory to 1Gi while saved CPU is 4 must fail on cloudrun
+        Assert.Throws<InvalidOperationException>(() => GcpDeployPlanner.Build(
+            Options() with { CloudRunMemory = "1Gi" },
+            "p1", "us-central1", previous: previous, orgFile: null));
+
+        // Valid pair succeeds
+        var valid = GcpDeployPlanner.Build(
+            Options() with { CloudRunMemory = "2Gi" },
+            "p1", "us-central1", previous: previous, orgFile: null);
+        Assert.Equal("2Gi", (string?)valid["cloudrun_memory"]);
+
+        // Compute platform ignores Cloud Run CPU/memory limits
+        var compute = GcpDeployPlanner.Build(
+            Options() with { AllowedCidr = "203.0.113.4/32", Platform = "compute", CloudRunCpu = "4", CloudRunMemory = "1Gi" },
+            "p1", "us-central1", previous: null, orgFile: null);
+        Assert.Equal("compute", (string?)compute["platform"]);
     }
 
     [Fact]

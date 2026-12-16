@@ -193,8 +193,8 @@ public static class GcpDeploy
                         break;
                     case "--memory":
                         cloudRunMemory = Next(arg);
-                        if (!Regex.IsMatch(cloudRunMemory, "^[0-9]+(Mi|Gi)$"))
-                            return new GcpDeployParseResult.Error($"--memory must be a Cloud Run memory size such as 512Mi, 1Gi, or 4Gi, got '{cloudRunMemory}'.");
+                        if (!Regex.IsMatch(cloudRunMemory, "^[1-9][0-9]*(Mi|Gi)$"))
+                            return new GcpDeployParseResult.Error($"--memory must be a positive Cloud Run memory size such as 512Mi, 1Gi, or 4Gi, got '{cloudRunMemory}'.");
                         break;
                     case "--concurrency":
                         var rawConcurrency = Next(arg);
@@ -490,7 +490,35 @@ public static class GcpDeployPlanner
         var mode = !string.IsNullOrWhiteSpace(explicitMode) ? explicitMode : (hasOrg ? "appliance" : "api");
         if (mode == "api" && orleans is "postgres" or "redis")
             throw new InvalidOperationException(GcpDeploy.OrleansApiMessage.Replace("--server-mode", "server_mode").Replace("--orleans-provider", "orleans_provider"));
+        var effectivePlatform = (string?)vars["platform"] ?? "cloudrun";
+        if (effectivePlatform == "cloudrun")
+        {
+            var effectiveCpu = (string?)vars["cloudrun_cpu"] ?? "1";
+            var effectiveMemory = (string?)vars["cloudrun_memory"] ?? "1Gi";
+            ValidateCloudRunResources(effectiveCpu, effectiveMemory);
+        }
         return vars;
+    }
+
+    private static void ValidateCloudRunResources(string cpu, string memory)
+    {
+        var bounds = cpu switch
+        {
+            "1" => (Min: 512L, Max: 4096L),
+            "2" => (Min: 512L, Max: 8192L),
+            "4" => (Min: 2048L, Max: 16384L),
+            "6" => (Min: 4096L, Max: 24576L),
+            "8" => (Min: 4096L, Max: 32768L),
+            _ => throw new InvalidOperationException($"cloudrun_cpu must be 1, 2, 4, 6, or 8, got '{cpu}'.")
+        };
+        if (!Regex.IsMatch(memory, "^[1-9][0-9]*(Mi|Gi)$"))
+            throw new InvalidOperationException($"cloudrun_memory must be a positive Kubernetes quantity such as 512Mi, 1Gi, or 4Gi, got '{memory}'.");
+        var isGi = memory.EndsWith("Gi", StringComparison.Ordinal);
+        var amount = long.Parse(memory[..^2], CultureInfo.InvariantCulture);
+        var mib = isGi ? amount * 1024L : amount;
+        if (mib < bounds.Min || mib > bounds.Max)
+            throw new InvalidOperationException(
+                $"cloudrun_memory ({memory}) is out of range for cloudrun_cpu={cpu} on Cloud Run Gen2 (allowed: {bounds.Min}Mi to {bounds.Max / 1024}Gi).");
     }
 
     public static string Format(string stack, string project, string region, string stateLabel, string moduleLabel, JsonObject vars, bool secretSet, IEnumerable<string>? secretVariables = null)

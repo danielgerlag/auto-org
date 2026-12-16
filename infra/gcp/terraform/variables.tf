@@ -196,8 +196,8 @@ variable "cloudrun_memory" {
   description = "Cloud Run container memory limit (cloudrun only), such as 512Mi, 1Gi, 2Gi, 4Gi, or 8Gi."
 
   validation {
-    condition     = can(regex("^[0-9]+(Mi|Gi)$", var.cloudrun_memory))
-    error_message = "cloudrun_memory must be a Kubernetes quantity such as 512Mi, 1Gi, or 4Gi."
+    condition     = can(regex("^[1-9][0-9]*(Mi|Gi)$", var.cloudrun_memory))
+    error_message = "cloudrun_memory must be a positive Kubernetes quantity such as 512Mi, 1Gi, or 4Gi."
   }
 }
 
