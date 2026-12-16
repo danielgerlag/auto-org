@@ -224,6 +224,11 @@ public sealed class AorgLspServer(Stream input, Stream output)
                     d.Severity == "ERROR" ? 1 : 2, d.Code, d.Message));
             }
 
+            foreach (var v in spec.Verifications)
+                foreach (var claim in v.ConservationClaims)
+                    diagnostics.Add(Diag(SpanRange(AorgSourceMap.Get(claim), lines)!, 3, "AORG_INDUCTION",
+                        $"{v.Name}.{claim.Name} was not checked in the editor. {ConservationDecl.RequiresInduction}", null));
+
             bool decisionsProved = true;
             foreach (var dp in DecisionIntervalProver.VerifyAll(spec))
             {
@@ -241,9 +246,6 @@ public sealed class AorgLspServer(Stream input, Stream output)
             {
                 foreach (var v in spec.Verifications)
                 {
-                    foreach (var claim in v.ConservationClaims)
-                        diagnostics.Add(Diag(SpanRange(AorgSourceMap.Get(claim), lines)!, 3, "AORG_INDUCTION",
-                            $"{v.Name}.{claim.Name} was not checked in the editor. {ConservationDecl.RequiresInduction}", null));
                     var report = OrgModelChecker.Verify(spec, v.BoundedPart(), EditorMaxStates, maxStatesCap: EditorMaxStates);
                     diagnostics.AddRange(BuildVerificationDiagnostics(uri, lines, spec, v, report));
                 }

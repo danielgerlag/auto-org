@@ -73,6 +73,13 @@ public sealed partial class IngressInboxTests
     private sealed class StaleListRegistry(InMemoryOrgRegistryStore inner) : IOrgRegistryStore
     {
         private int _lists;
+        public bool SupportsConditionalDelete => true;
+        public Func<OrgDeploymentRecord, Task>? BeforeDelete { get; set; }
+        public async Task<bool> DeleteIfCurrentAsync(OrgDeploymentRecord expected, CancellationToken ct = default)
+        {
+            if (BeforeDelete is not null) await BeforeDelete(expected);
+            return await inner.DeleteIfCurrentAsync(expected, ct);
+        }
         public IReadOnlyList<OrgDeploymentRecord>? Frozen { get; set; }
         public int Lists => Volatile.Read(ref _lists);
         public string BackendDescription => inner.BackendDescription;
@@ -201,6 +208,52 @@ public sealed partial class IngressInboxTests
         var back = await registry.SaveAsync(record, "deploy");
         Assert.NotEqual(isolated.Incarnation, back.Incarnation);
         Assert.NotEqual(redeployed.Incarnation, back.Incarnation);
+    }
+
+    [Fact]
+    public async Task ApiMode_OrdinaryDeleteCannotRemoveANewConservationIncarnation()
+    {
+        using var inner = new InMemoryOrgRegistryStore();
+        var registry = new StaleListRegistry(inner);
+        await using var cp = await StartControlPlane("", registry: registry);
+        await cp.DeployAsync("replace", CpSource);
+        var original = (await inner.GetAsync("replace"))!;
+        registry.BeforeDelete = async expected =>
+        {
+            Assert.Equal(original.Incarnation, expected.Incarnation);
+            Assert.True(await inner.DeleteAsync("replace"));
+            await inner.SaveAsync(original with { ConservationStoreId = "new-store" }, "deploy");
+        };
+        using var response = await cp.Admin.DeleteAsync("/v1/orgs/replace");
+        Assert.Equal(HttpStatusCode.Conflict, response.StatusCode);
+        var replacement = (await inner.GetAsync("replace"))!;
+        Assert.Equal(original.Generation, replacement.Generation);
+        Assert.NotEqual(original.Incarnation, replacement.Incarnation);
+        Assert.True(replacement.RequiresFreshState);
+    }
+
+    [SmtSolverFact]
+    public async Task ApiMode_LegacyRegistryCanServeOrdinaryButNotConservationDeployments()
+    {
+        using var inner = new InMemoryOrgRegistryStore();
+        await using var cp = await StartControlPlane("", registry: new SilentRegistry(inner));
+        const string source = """
+            org Ledger {
+              msg Add(n: Int)
+              actor A { state { x: Int = 0 } on m: Add from W { require m.n > 0 x = x + m.n } }
+              verify V { conservation Balanced: sum(A.x) == sum(A.x) }
+            }
+            """;
+        var spec = AorgParser.Parse(source);
+        var bundleJson = AutoOrg.Verify.ProofCertifier.Seal(spec, source,
+            AutoOrg.Verify.ProofCertifier.Certify(spec, "induction").Certificate!).ToManifestJson();
+        using var rejected = await cp.Admin.PostAsync("/v1/orgs/legacy/deploy", Json(new { bundleJson }));
+        Assert.Equal(HttpStatusCode.UnprocessableEntity, rejected.StatusCode);
+        Assert.Contains("conditional deletion", await rejected.Content.ReadAsStringAsync());
+        Assert.Null(await inner.GetAsync("legacy"));
+        await cp.DeployAsync("legacy", CpSource);
+        (await cp.Admin.DeleteAsync("/v1/orgs/legacy")).EnsureSuccessStatusCode();
+        Assert.Null(await inner.GetAsync("legacy"));
     }
 
     [Fact]

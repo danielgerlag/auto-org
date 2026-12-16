@@ -83,6 +83,7 @@ public sealed record OrgDeploymentHistoryEntry(
 public interface IOrgRegistryStore : IDisposable
 {
     string BackendDescription { get; }
+    bool SupportsConditionalDelete => false;
     Task<IReadOnlyList<OrgDeploymentRecord>> ListAsync(CancellationToken ct = default);
     Task<OrgDeploymentRecord?> GetAsync(string orgId, CancellationToken ct = default);
     Task<IReadOnlyList<OrgDeploymentHistoryEntry>> GetHistoryAsync(string orgId, CancellationToken ct = default);
@@ -101,6 +102,7 @@ public sealed class InMemoryOrgRegistryStore : IOrgRegistryStore
     private readonly List<Func<string, long, Task>> _listeners = [];
 
     public string BackendDescription => "in_memory";
+    public bool SupportsConditionalDelete => true;
 
     public Task<IReadOnlyList<OrgDeploymentRecord>> ListAsync(CancellationToken ct = default)
     {
@@ -188,6 +190,7 @@ public sealed class JsonDirOrgRegistryStore : IOrgRegistryStore
     private readonly SemaphoreSlim _gate = new(1, 1);
 
     public string BackendDescription => $"json_dir ({_dir})";
+    public bool SupportsConditionalDelete => true;
 
     public JsonDirOrgRegistryStore(string directory)
     {
@@ -309,6 +312,7 @@ public sealed class PostgresOrgRegistryStore : IOrgRegistryStore
     private CancellationTokenSource? _listenCts;
 
     public string BackendDescription => "postgres (LISTEN/NOTIFY)";
+    public bool SupportsConditionalDelete => true;
 
     public PostgresOrgRegistryStore(string connectionString)
         : this(PostgresConnectionSource.ForConnectionString(connectionString)) { }
@@ -705,9 +709,10 @@ public sealed class NamespacedReminderStore(string orgId, IReminderStore inner) 
 /// so a mounted org can never admit into, claim from, read, or purge another org's inbox, or another incarnation of its
 /// own, on the shared host-level store. Entries and claims it returns carry <c>orgId</c> as their scope.
 /// </summary>
-public sealed class NamespacedInboxStore(string orgId, IInboxStore inner, string? incarnation = null) : IInboxStore
+public sealed class NamespacedInboxStore(string orgId, IInboxStore inner, string? incarnation = null, bool retireOnDelete = false) : IInboxStore
 {
     private readonly string _scope = incarnation ?? orgId;
+    private readonly PostgresInboxStore? _fenced = retireOnDelete ? inner as PostgresInboxStore : null;
 
     public string Capabilities => inner.Capabilities;
     public TimeSpan SafetyReconcileInterval => inner.SafetyReconcileInterval;
@@ -721,7 +726,9 @@ public sealed class NamespacedInboxStore(string orgId, IInboxStore inner, string
 
     public async Task<InboxAdmitResult> TryAdmitAsync(InboxEntry entry, InboxLimits limits, CancellationToken ct = default)
     {
-        var result = await inner.TryAdmitAsync(Pin(entry), limits, ct).ConfigureAwait(false);
+        var result = _fenced is null
+            ? await inner.TryAdmitAsync(Pin(entry), limits, ct).ConfigureAwait(false)
+            : await _fenced.TryAdmitToActiveScopeAsync(Pin(entry), limits, ct).ConfigureAwait(false);
         return result with { Entry = Unpin(result.Entry) };
     }
 
@@ -761,7 +768,8 @@ public sealed class NamespacedInboxStore(string orgId, IInboxStore inner, string
         => inner.SweepHandedOffAsync(_scope, olderThan, retention, ct);
     /// <summary>Retention is not scope-specific; every mounted org's dispatcher sweeps the shared store.</summary>
     public Task<int> PurgeExpiredAsync(TimeSpan outputRetention, int max, CancellationToken ct = default) => inner.PurgeExpiredAsync(outputRetention, max, ct);
-    public Task<int> DeleteScopeAsync(string scope, CancellationToken ct = default) => inner.DeleteScopeAsync(_scope, ct);
+    public Task<int> DeleteScopeAsync(string scope, CancellationToken ct = default)
+        => _fenced?.RetireScopeAsync(_scope, ct) ?? inner.DeleteScopeAsync(_scope, ct);
     public Task<byte[]> GetScopeSecretAsync(string scope, CancellationToken ct = default) => inner.GetScopeSecretAsync(_scope, ct);
 
     public Task StartWakeupListenerAsync(Action<string> onReady, CancellationToken ct = default)

@@ -1781,6 +1781,7 @@ public sealed class PostgresInboxStore : IInboxStore, IDisposable
                 scope TEXT PRIMARY KEY,
                 secret BYTEA NOT NULL
             );
+            ALTER TABLE autoorg_inbox_scopes ADD COLUMN IF NOT EXISTS retired BOOLEAN NOT NULL DEFAULT FALSE;
             """);
     }
 
@@ -1911,12 +1912,27 @@ public sealed class PostgresInboxStore : IInboxStore, IDisposable
                 _scopeDepth[scope] = (cached.Count + 1, cached.At);
     }
 
-    public async Task<InboxAdmitResult> TryAdmitAsync(InboxEntry entry, InboxLimits limits, CancellationToken ct = default)
+    public Task<InboxAdmitResult> TryAdmitAsync(InboxEntry entry, InboxLimits limits, CancellationToken ct = default)
+        => AdmitAsync(entry, limits, requireActiveScope: false, ct);
+
+    public Task<InboxAdmitResult> TryAdmitToActiveScopeAsync(InboxEntry entry, InboxLimits limits, CancellationToken ct = default)
+        => AdmitAsync(entry, limits, requireActiveScope: true, ct);
+
+    private async Task<InboxAdmitResult> AdmitAsync(InboxEntry entry, InboxLimits limits, bool requireActiveScope, CancellationToken ct)
     {
         for (var attempt = 0; ; attempt++)
         {
             await using var conn = await _db.OpenConnectionAsync(ct).ConfigureAwait(false);
             await using var tx = await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
+            if (requireActiveScope)
+            {
+                // Receipt issuance creates the row. Hold a shared lock through commit even when
+                // this replica cached its secret: retirement must precede or purge this admission.
+                await using var active = Cmd("SELECT NOT retired FROM autoorg_inbox_scopes WHERE scope=@s FOR SHARE",
+                    conn, tx, ("s", entry.Scope));
+                if (await active.ExecuteScalarAsync(ct).ConfigureAwait(false) is not true)
+                    throw new InvalidOperationException("Inbox scope is missing or retired.");
+            }
             var lane = await EnsureLaneAsync(conn, tx, entry.Scope, entry.LaneKey, ct).ConfigureAwait(false);
             var laneDepth = lane.Tail >= lane.Head ? lane.Tail - lane.Head + 1 : 0;
             var scopeDepth = await ScopeDepthAsync(conn, tx, entry.Scope, ct, limits.ExactDepth).ConfigureAwait(false);
@@ -2301,16 +2317,35 @@ public sealed class PostgresInboxStore : IInboxStore, IDisposable
     }
 
     public Task<int> DeleteScopeAsync(string scope, CancellationToken ct = default)
+        => PurgeScopeAsync(scope, retire: false, ct);
+
+    public Task<int> RetireScopeAsync(string scope, CancellationToken ct = default)
+        => PurgeScopeAsync(scope, retire: true, ct);
+
+    private Task<int> PurgeScopeAsync(string scope, bool retire, CancellationToken ct)
         => TxAsync(async (conn, tx) =>
         {
+            if (retire)
+            {
+                await using var mark = Cmd("""
+                    INSERT INTO autoorg_inbox_scopes (scope, secret, retired) VALUES (@s, ''::bytea, TRUE)
+                    ON CONFLICT (scope) DO UPDATE SET secret = EXCLUDED.secret, retired = TRUE
+                    """, conn, tx, ("s", scope));
+                await mark.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+            }
             int open;
             await using (var count = Cmd("SELECT COUNT(*) FROM autoorg_inbox_entries WHERE scope=@s AND status = ANY(@open)",
                 conn, tx, ("s", scope), ("open", OpenStatuses)))
                 open = Convert.ToInt32(await count.ExecuteScalarAsync(ct).ConfigureAwait(false));
-            foreach (var table in new[] { "autoorg_inbox_entries", "autoorg_inbox_lanes", "autoorg_inbox_outputs", "autoorg_inbox_scopes" })
+            foreach (var table in new[] { "autoorg_inbox_entries", "autoorg_inbox_lanes", "autoorg_inbox_outputs" })
             {
                 await using var del = Cmd($"DELETE FROM {table} WHERE scope=@s", conn, tx, ("s", scope));
                 await del.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+            }
+            if (!retire)
+            {
+                await using var clear = Cmd("DELETE FROM autoorg_inbox_scopes WHERE scope=@s AND NOT retired", conn, tx, ("s", scope));
+                await clear.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
             }
             lock (_scopeDepth) _scopeDepth.Remove(scope);
             await NotifyAsync(conn, tx, scope, ct).ConfigureAwait(false);
@@ -2323,8 +2358,9 @@ public sealed class PostgresInboxStore : IInboxStore, IDisposable
         await using (var ins = Cmd("INSERT INTO autoorg_inbox_scopes (scope, secret) VALUES (@s, @k) ON CONFLICT (scope) DO NOTHING",
             conn, null, ("s", scope), ("k", RandomNumberGenerator.GetBytes(32))))
             await ins.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
-        await using var sel = Cmd("SELECT secret FROM autoorg_inbox_scopes WHERE scope=@s", conn, null, ("s", scope));
-        return (byte[])(await sel.ExecuteScalarAsync(ct).ConfigureAwait(false))!;
+        await using var sel = Cmd("SELECT secret FROM autoorg_inbox_scopes WHERE scope=@s AND NOT retired", conn, null, ("s", scope));
+        return await sel.ExecuteScalarAsync(ct).ConfigureAwait(false) as byte[]
+            ?? throw new InvalidOperationException("Inbox scope is missing or retired.");
     }
 
     public Task StartWakeupListenerAsync(Action<string> onReady, CancellationToken ct = default)

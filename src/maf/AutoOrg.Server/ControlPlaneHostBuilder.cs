@@ -241,6 +241,8 @@ public static class ControlPlaneHostBuilder
             OrgDeploymentRecord? previous)
         {
             if (!bundle.Spec.Verifications.Any(v => v.ConservationClaims.Count > 0)) return null;
+            if (!registry.SupportsConditionalDelete)
+                throw new InvalidOperationException("Conservation requires a registry with conditional deletion by generation and incarnation.");
             var postgres = string.Equals(binding?.Backend, "postgres", StringComparison.OrdinalIgnoreCase);
             if (previous is not null && (previous.ContractSha256 != bundle.ContractSha256 ||
                 (!postgres && previous.BindingsToml != bindingsToml)))
@@ -249,6 +251,9 @@ public static class ControlPlaneHostBuilder
                 throw new InvalidOperationException("Conservation with rendezvous or a shared registry requires a PostgreSQL actor store with distributed turn locking.");
             if (router is not null && registry is not PostgresOrgRegistryStore)
                 throw new InvalidOperationException("Rendezvous conservation requires a shared PostgreSQL registry configured on every host.");
+            if (registry is PostgresOrgRegistryStore && inboxEnabled && InboxStoreFactory.IsEnabled(ingressBinding, binding) &&
+                SharedInboxStore(binding, baseBindingsDir) is not PostgresInboxStore)
+                throw new InvalidOperationException("Conservation with a shared registry requires a PostgreSQL inbox with atomic scope retirement.");
             return ConservationStoreId(binding, bindingsToml, baseBindingsDir, initialize: previous is null);
         }
 
@@ -336,7 +341,7 @@ public static class ControlPlaneHostBuilder
             if (inboxEnabled && InboxStoreFactory.IsEnabled(ingressBinding, cfg.ActorBinding))
             {
                 var shared = SharedInboxStore(cfg.ActorBinding, cfg.BaseDirectory);
-                inbox = new IngressInbox(engine, new NamespacedInboxStore(rec.OrgId, shared, rec.InboxScope), ingressBinding,
+                inbox = new IngressInbox(engine, new NamespacedInboxStore(rec.OrgId, shared, rec.InboxScope, rec.RequiresFreshState), ingressBinding,
                     scope: rec.OrgId, podId: options.PodIp);
             }
             if (router is not null)
@@ -390,6 +395,26 @@ public static class ControlPlaneHostBuilder
             if (inbox is not null)
                 inbox.Dispatcher.ClaimFence = fenceCt => ClaimFenceAsync(m, fenceCt);
             return m;
+        }
+
+        async Task ValidateMountAsync(OrgDeploymentRecord candidate, OrgDeploymentRecord? previous)
+        {
+            if (!candidate.RequiresFreshState) return;
+            if (previous is not null)
+            {
+                candidate.ValidateSave(previous, "deploy");
+                if (candidate.BindingsToml == previous.BindingsToml) return;
+            }
+            // Validate the actual mount without publishing it, recovering outboxes or starting ingress.
+            try
+            {
+                await using var preview = BuildMountedOrg(candidate with { Incarnation = OrgDeploymentRecord.NewIncarnation(candidate.OrgId) });
+            }
+            catch (Exception ex) when (ex is NotSupportedException or FileNotFoundException or DirectoryNotFoundException)
+            {
+                app.Logger.LogWarning(ex, "Invalid mount configuration for org {OrgId}", candidate.OrgId);
+                throw new InvalidOperationException("Unsupported backend or missing deployment file.", ex);
+            }
         }
 
         // Generation fencing for the inbox dispatcher (`FencedClaim` in MultiOrgControlPlane.tla): before every claim
@@ -722,20 +747,7 @@ public static class ControlPlaneHostBuilder
                 {
                     ConservationStoreId = DeploymentStoreId(bundle, parsedBindings?.Actors, bindingsToml, previous)
                 };
-                if (candidate.RequiresFreshState && previous is null)
-                {
-                    // Exercise the real mount configuration under an unpublished, empty scope.
-                    // Do not recover outboxes or start the inbox until the registry assigns its incarnation.
-                    try
-                    {
-                        await using var preview = BuildMountedOrg(candidate with { Incarnation = OrgDeploymentRecord.NewIncarnation(orgId) });
-                    }
-                    catch (Exception ex) when (ex is NotSupportedException or FileNotFoundException or DirectoryNotFoundException)
-                    {
-                        app.Logger.LogWarning(ex, "Invalid mount configuration for org {OrgId}", orgId);
-                        return Results.Json(new { ok = false, error = "Unsupported backend or missing deployment file." }, statusCode: 422);
-                    }
-                }
+                await ValidateMountAsync(candidate, previous);
                 var saved = await registry.SaveAsync(candidate, "deploy", reqCt);
 
                 await EnsureOrgUpToDateAsync(orgId, reqCt);
@@ -814,7 +826,8 @@ public static class ControlPlaneHostBuilder
 
                 var policyRaw = (obj!["policy"]?.GetValue<string>() ?? "migrate_in_place").ToLowerInvariant();
                 var upgPolicy = policyRaw is "drain" or "drain_in_flight" ? UpgradePolicy.DrainInFlight : UpgradePolicy.MigrateInPlace;
-                var bindingsToml = obj["bindingsToml"]?.GetValue<string>() ?? existing.Record.BindingsToml;
+                var previous = existing.Record;
+                var bindingsToml = obj["bindingsToml"]?.GetValue<string>() ?? previous.BindingsToml;
                 var parsedBindings = baseBindings;
                 if (!string.IsNullOrWhiteSpace(bindingsToml))
                 {
@@ -823,20 +836,20 @@ public static class ControlPlaneHostBuilder
                     FoundryModelDriver.ValidateAuthentication(ToFoundryConfig(parsedBindings, nextBundle.Spec, baseBindingsDir));
                 }
 
-                // Persist to authoritative registry FIRST, then synchronize locally under mountLocks[orgId]
-                // so registry and mounted runtime never diverge on failure and bindings changes remount cleanly.
-                var saved = await registry.SaveAsync(existing.Record with
+                var candidate = previous with
                 {
                     OrgName = nextBundle.Spec.Name,
                     OrgVersion = nextBundle.Spec.Version,
                     ContractSha256 = nextBundle.ContractSha256,
                     LawSha256 = nextBundle.LawSha256,
                     BundleJson = nextBundle.ToManifestJson(),
-                    RawAorgSource = string.IsNullOrEmpty(rawAorg) ? existing.Record.RawAorgSource : rawAorg,
+                    RawAorgSource = string.IsNullOrEmpty(rawAorg) ? previous.RawAorgSource : rawAorg,
                     BindingsToml = bindingsToml,
-                    ConservationStoreId = DeploymentStoreId(nextBundle, parsedBindings?.Actors, bindingsToml, existing.Record),
+                    ConservationStoreId = DeploymentStoreId(nextBundle, parsedBindings?.Actors, bindingsToml, previous),
                     UpgradePolicyName = upgPolicy.ToString()
-                }, $"upgrade:{upgPolicy}", reqCt);
+                };
+                await ValidateMountAsync(candidate, previous);
+                var saved = await registry.SaveAsync(candidate, $"upgrade:{upgPolicy}", reqCt);
 
                 await EnsureOrgUpToDateAsync(orgId, reqCt);
                 return Results.Json(new
@@ -901,7 +914,8 @@ public static class ControlPlaneHostBuilder
                         await PurgeDeletedOrgAsync(orgId);
                     else if (!hadMount && inboxEnabled && InboxStoreFactory.IsEnabled(ingressBinding, binding))
                     {
-                        pendingPurges[() => SharedInboxStore(binding, baseBindingsDir).DeleteScopeAsync(record.InboxScope)] = orgId;
+                        pendingPurges[() => new NamespacedInboxStore(orgId, SharedInboxStore(binding, baseBindingsDir),
+                            record.InboxScope, retireOnDelete: true).DeleteScopeAsync(orgId)] = orgId;
                         await PurgePendingAsync();
                     }
                 }
@@ -910,7 +924,10 @@ public static class ControlPlaneHostBuilder
             }
             // Mount ordinary orgs first so this pod purges the inbox even if it never served the org.
             await EnsureOrgUpToDateAsync(orgId, reqCt);
-            bool deleted = await registry.DeleteAsync(orgId, reqCt);
+            bool deleted = registry.SupportsConditionalDelete
+                ? await registry.DeleteIfCurrentAsync(record, reqCt)
+                : await registry.DeleteAsync(orgId, reqCt);
+            if (!deleted && registry.SupportsConditionalDelete) throw new DeploymentConflictException();
             await EnsureOrgUpToDateAsync(orgId, app.Lifetime.ApplicationStopping);
             return deleted ? Results.Json(new { ok = true, deleted = orgId }) : Results.NotFound(new { error = $"Org '{orgId}' not found." });
         });

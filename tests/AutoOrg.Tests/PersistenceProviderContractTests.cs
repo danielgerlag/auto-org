@@ -130,7 +130,8 @@ public sealed class PersistenceProviderContractTests
         await using var server = await ApplianceHostBuilder.BuildAsync(new AutoOrgServerOptions
         {
             Mode = "api", ClusterMode = "none", BindHost = "127.0.0.1", RegistryStoreOverride = registry,
-            ProofPolicyOverride = ProofPolicy.UnsafeUnverified, IngressInboxOverride = "off"
+            ProofPolicyOverride = ProofPolicy.UnsafeUnverified, IngressInboxOverride = "on",
+            InboxStoreOverride = new InMemoryInboxStore()
         });
         server.App.Urls.Clear();
         server.App.Urls.Add("http://127.0.0.1:0");
@@ -146,6 +147,14 @@ public sealed class PersistenceProviderContractTests
                 Assert.Contains("distributed turn locking", await response.Content.ReadAsStringAsync());
                 Assert.Null(await registry.GetAsync(orgId));
             }
+            using var localInbox = await http.PostAsJsonAsync($"/v1/orgs/{orgId}/deploy", new
+            {
+                bundleJson,
+                bindingsToml = $"[actors]\nbackend = \"postgres\"\nconnection_string = \"{Required("AUTOORG_PERSISTENCE_POSTGRES")}\""
+            });
+            Assert.Equal(System.Net.HttpStatusCode.UnprocessableEntity, localInbox.StatusCode);
+            Assert.Contains("atomic scope retirement", await localInbox.Content.ReadAsStringAsync());
+            Assert.Null(await registry.GetAsync(orgId));
             (await http.PostAsJsonAsync($"/v1/orgs/{orgId}/deploy", new { aorgSource = "org Ordinary {}" })).EnsureSuccessStatusCode();
         }
         finally
@@ -187,6 +196,16 @@ public sealed class PersistenceProviderContractTests
         (await http.PostAsJsonAsync($"/v1/orgs/{orgId}/deploy", new { bundleJson, bindingsToml })).EnsureSuccessStatusCode();
         var current = (await registry.GetAsync(orgId))!.InboxScope;
         Assert.Equal(current, (await peerRegistry.GetAsync(orgId))!.InboxScope);
+        var before = await registry.GetAsync(orgId);
+        foreach (var route in new[] { "deploy", "upgrade" })
+        {
+            using var rejected = await http.PostAsJsonAsync($"/v1/orgs/{orgId}/{route}", new
+            {
+                bundleJson, bindingsToml = bindingsToml + "\n[shadow]\nbundle = \"missing-shadow.orgir.json\""
+            });
+            Assert.Equal(System.Net.HttpStatusCode.UnprocessableEntity, rejected.StatusCode);
+            Assert.Equal(before, await registry.GetAsync(orgId));
+        }
         string KeyFor(string actor, string owner) => Enumerable.Range(0, 100).Select(n => $"key-{n}")
             .First(key => OrgClusterRouter.PickOwner($"{orgId}::{actor}", key, ring).PeerId == owner);
         var sender = KeyFor("Sender", "first");
@@ -292,6 +311,66 @@ public sealed class PersistenceProviderContractTests
             await conn.OpenAsync();
             await using var cleanup = new NpgsqlCommand("DELETE FROM autoorg_reminders WHERE actor_name = @a", conn);
             cleanup.Parameters.AddWithValue("a", actor);
+            await cleanup.ExecuteNonQueryAsync();
+        }
+    }
+
+    [PersistenceProviderFact]
+    public async Task PostgresConservationRetirementFencesAnInFlightAndACachedReplicaAdmission()
+    {
+        var db = Required("AUTOORG_PERSISTENCE_POSTGRES");
+        const string orgId = "ledger";
+        var scope = OrgDeploymentRecord.NewIncarnation(orgId);
+        using var writer = new PostgresInboxStore(db);
+        using var retiring = new PostgresInboxStore(db);
+        var stale = new NamespacedInboxStore(orgId, writer, scope, retireOnDelete: true);
+        var owner = new NamespacedInboxStore(orgId, retiring, scope, retireOnDelete: true);
+        var limits = new InboxLimits(10, 10, ExactDepth: true);
+        await using var conn = new NpgsqlConnection(db);
+        await conn.OpenAsync();
+        try
+        {
+            await stale.GetScopeSecretAsync(orgId);
+            await using var tx = await conn.BeginTransactionAsync();
+            // Hold admission at the quota check, after it has locked the active scope but before it writes.
+            await using var quota = new NpgsqlCommand(
+                "SELECT pg_advisory_xact_lock(hashtext('autoorg:inbox_quota:' || @s))", conn, tx);
+            quota.Parameters.AddWithValue("s", scope);
+            await quota.ExecuteNonQueryAsync();
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+            async Task<int> WaitingOn(int blocker)
+            {
+                await using var cmd = new NpgsqlCommand(
+                    "SELECT pid FROM pg_locks WHERE NOT granted AND @blocker = ANY(pg_blocking_pids(pid)) LIMIT 1", conn, tx);
+                cmd.Parameters.AddWithValue("blocker", blocker);
+                while (true)
+                {
+                    if (await cmd.ExecuteScalarAsync(timeout.Token) is int pid) return pid;
+                    await Task.Delay(10, timeout.Token);
+                }
+            }
+            var admit = stale.TryAdmitAsync(InboxStoreContract.Entry(orgId, "first", "A"), limits, timeout.Token);
+            int admitting = await WaitingOn(conn.ProcessID);
+            var purge = owner.DeleteScopeAsync(orgId, timeout.Token);
+            await WaitingOn(admitting);
+            await tx.CommitAsync();
+            Assert.Equal(InboxAdmitDecision.Admitted, (await admit).Decision);
+            Assert.Equal(1, await purge);
+            Assert.Null(await stale.GetAsync(orgId, "first"));
+            await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                stale.TryAdmitAsync(InboxStoreContract.Entry(orgId, "late", "B"), limits));
+            await Assert.ThrowsAsync<InvalidOperationException>(() => stale.GetScopeSecretAsync(orgId));
+            Assert.Null(await stale.GetAsync(orgId, "late"));
+            Assert.Equal(0, await owner.DeleteScopeAsync(orgId));
+        }
+        finally
+        {
+            await using var cleanup = new NpgsqlCommand("""
+                DELETE FROM autoorg_inbox_entries WHERE scope=@s;
+                DELETE FROM autoorg_inbox_lanes WHERE scope=@s;
+                DELETE FROM autoorg_inbox_scopes WHERE scope=@s;
+                """, conn);
+            cleanup.Parameters.AddWithValue("s", scope);
             await cleanup.ExecuteNonQueryAsync();
         }
     }

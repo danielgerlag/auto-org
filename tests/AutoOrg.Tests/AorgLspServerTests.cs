@@ -147,6 +147,41 @@ public sealed class AorgLspServerTests
     }
 
     [Fact]
+    public async Task LspServer_ReportsUncheckedConservationOnOpenAndEditWithoutModelChecking()
+    {
+        const string spec = """
+            org Ledger {
+              actor A { state { x: Int = 0 } }
+              verify V { conservation Balance: sum(A.x) == sum(A.x) }
+            }
+            """;
+        const string uri = "file:///tmp/editor-ledger.aorg";
+        var c2s = new Pipe();
+        var s2c = new Pipe();
+        var server = new AorgLspServer(c2s.Reader.AsStream(), s2c.Writer.AsStream());
+        var run = Task.Run(() => server.RunAsync());
+        var tx = c2s.Writer.AsStream();
+        var rx = s2c.Reader.AsStream();
+        await SendFrameAsync(tx, new { jsonrpc = "2.0", id = 1, method = "initialize",
+            @params = new { initializationOptions = new { verifyOnSave = false } } });
+        using (await ReadFrameAsync(rx)) { }
+        await SendFrameAsync(tx, new { jsonrpc = "2.0", method = "textDocument/didOpen",
+            @params = new { textDocument = new { uri, version = 1, text = spec } } });
+        await SendFrameAsync(tx, new { jsonrpc = "2.0", method = "textDocument/didChange",
+            @params = new { textDocument = new { uri, version = 2 },
+                contentChanges = new[] { new { text = spec.Replace("Balance", "Edited") } } } });
+        foreach (var name in new[] { "Balance", "Edited" })
+        {
+            using var frame = await ReadFrameAsync(rx);
+            var diagnostics = frame.RootElement.GetProperty("params").GetProperty("diagnostics").EnumerateArray();
+            var hint = Assert.Single(diagnostics, d => d.GetProperty("code").GetString() == "AORG_INDUCTION");
+            Assert.Contains($"V.{name} was not checked", hint.GetProperty("message").GetString());
+        }
+        await SendFrameAsync(tx, new { jsonrpc = "2.0", method = "exit" });
+        await run;
+    }
+
+    [Fact]
     public async Task LspServer_CapsTheModelCheckAtTheEditorBudget_EvenWhenTheSpecAllowsMore()
     {
         // `MaxStates` used to replace the editor budget, so this spec ran 300000 states inside the request loop.
