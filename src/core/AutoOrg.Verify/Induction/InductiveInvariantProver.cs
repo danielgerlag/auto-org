@@ -154,6 +154,8 @@ public sealed class InductionOptions
     public int BmcDepth { get; init; } = 3;
     public bool Strengthen { get; init; } = true;
     public int MaxCandidates { get; init; } = 1500;
+    /// <summary>Per-actor SMT query budget for optional Boolean clause discovery, excluding final proof checks.</summary>
+    public int MaxBlockingQueries { get; init; }
     public int TimeoutMs { get; init; } = 30_000;
     public SmtSolverInfo? Solver { get; init; }
     internal SmtProofArtifacts? Artifacts { get; init; }
@@ -429,6 +431,7 @@ public static class InductiveInvariantProver
 
         /// <summary>Messages some actor emits with arguments that do not match the declared fields.</summary>
         private readonly Dictionary<string, string> _illTyped = new(StringComparer.Ordinal);
+        private readonly HashSet<(string Message, string Field)> _boxedEmits = [];
 
         /// <summary>
         /// Every consumer proof assumes incoming payloads match their declared field types. That holds for agent emits
@@ -448,8 +451,12 @@ public static class InductiveInvariantProver
                         var pre = enc.FreshState(actor, "p");
                         var payload = enc.FreshPayload(_messages.GetValueOrDefault(h.MsgType), "m");
                         var run = enc.RunHandler(actor, h, pre, enc.Fresh(SSort.Str, "k"), payload, "true", "x", _ => enc.FreshState(actor, "y"));
-                        foreach (var e in run.Emits.Where(e => e.IllTyped is not null))
-                            _illTyped.TryAdd(e.MsgType, $"{actor.Name}: {e.IllTyped}");
+                        foreach (var e in run.Emits)
+                        {
+                            if (e.IllTyped is not null) _illTyped.TryAdd(e.MsgType, $"{actor.Name}: {e.IllTyped}");
+                            foreach (var (field, value) in e.Payload)
+                                if (value.Sort == SSort.Real && value.MayBeInt) _boxedEmits.Add((e.MsgType, field));
+                        }
                     }
                     catch (EncodingUnsupportedException ex)
                     {
@@ -639,13 +646,7 @@ public static class InductiveInvariantProver
                 var run = enc.RunHandler(actor, h, pre, key, payload, guard, $"h{i}", YieldState, _illTyped.ContainsKey(h.MsgType));
                 var he = new HandlerEnc { Index = i, Handler = h, Guard = guard, Payload = payload, Run = run };
                 foreach (var p in ok)
-                {
-                    var post = enc.EncodeStatePredicate(p.Expr, p.QuantVar, run.Final.Fields);
-                    var goal = script.Fresh($"goal_h{i}_{p.Name}", "Bool");
-                    // Untrusted (unmodelled) executions count as potential violations: nothing is claimed about them.
-                    DefineGoal(script, goal, guard, post, run.Untrusted);
-                    he.Goals[p.Name] = goal;
-                }
+                    he.Goals[p.Name] = PredicateGoal(enc, he, p);
                 handlers.Add(he);
             }
 
@@ -678,6 +679,15 @@ public static class InductiveInvariantProver
                 actorEnc.BaseSanityChecked = true;
             }
             return actorEnc;
+        }
+
+        private static string PredicateGoal(SymbolicEncoder enc, HandlerEnc handler, Pred p)
+        {
+            var post = enc.EncodeStatePredicate(p.Expr, p.QuantVar, handler.Run.Final.Fields);
+            var goal = enc.Script.Fresh($"goal_h{handler.Index}_{p.Name}", "Bool");
+            // Untrusted (unmodelled) executions count as potential violations: nothing is claimed about them.
+            DefineGoal(enc.Script, goal, handler.Guard, post, handler.Run.Untrusted);
+            return goal;
         }
 
         private static void DefineGoal(SmtScript script, string goal, string guard, string post, string untrusted)
@@ -932,6 +942,8 @@ public static class InductiveInvariantProver
                         if (!strong.Unknown && strong.Error is null)
                         {
                             survivors = strong.Survivors;
+                            if (options.MaxBlockingQueries > 0 && options.Artifacts is null)
+                                LearnBlockingClauses(actor, initial, survivors, failing);
                             _strengthenedSets[actor.Name] = survivors;
                             var nowProved = failing.Where(f => survivors.Any(s => s.Name == f.Name)).ToList();
                             if (nowProved.Count > 0)
@@ -1226,6 +1238,140 @@ public static class InductiveInvariantProver
             {
                 note = "Bounded search from the initial state skipped: " + ex.Message;
                 return null;
+            }
+        }
+
+        // ------------------------------------------------------------ Boolean clause discovery
+
+        private void LearnBlockingClauses(ActorDecl actor, ActorInstanceState initial, List<Pred> survivors, List<Pred> failing)
+        {
+            var targets = failing.ExceptBy(survivors.Select(p => p.Name), p => p.Name).ToList();
+            if (targets.Count == 0) return;
+            if (actor.StateFields.Count is < 1 or > 12 || actor.StateFields.Any(f => f.TypeName != "Bool") ||
+                actor.IsReentrant || actor.Handlers.Any(h => h.IsReentrant))
+            {
+                Notes.Add($"{actor.Name}: clause learning requires 1-12 Boolean state fields and non-reentrant handlers.");
+                return;
+            }
+
+            int remaining = options.MaxBlockingQueries;
+            foreach (var target in targets)
+            {
+                if (remaining == 0) return;
+                try
+                {
+                    int start = Queries;
+                    var trial = BlockPredecessors(actor, initial, survivors, target, remaining);
+                    remaining -= Queries - start;
+                    if (trial is null) continue;
+
+                    // No trial clause is evidence. Rebuild the encoding and require the entire conjunction
+                    // (including the target and all mutually supporting clauses) to survive ordinary Houdini.
+                    var checkedSet = Houdini(actor, trial);
+                    if (checkedSet.Error is not null || checkedSet.Unknown || checkedSet.Survivors.Count != trial.Count)
+                    {
+                        Notes.Add($"{actor.Name}.{target.Name}: clause validation failed ({checkedSet.Error ?? "not inductive"}).");
+                        return;
+                    }
+                    survivors.AddRange(trial.Skip(survivors.Count));
+                }
+                catch (SmtSolverException ex)
+                {
+                    RestartSession();
+                    Notes.Add($"{actor.Name}: clause learning abandoned ({ex.Message}).");
+                    return;
+                }
+                catch (EncodingUnsupportedException ex)
+                {
+                    Notes.Add($"{actor.Name}: clause learning unsupported ({ex.Message}).");
+                    return;
+                }
+            }
+        }
+
+        // Single-frame, PDR-style search. Each model is a predecessor of either a property violation
+        // or a pending cube. Excluding it creates a new obligation, not an assumption we can trust.
+        private List<Pred>? BlockPredecessors(ActorDecl actor, ActorInstanceState initial, List<Pred> survivors, Pred target, int budget)
+        {
+            List<Pred> trial = [.. survivors, target];
+            int start = Queries;
+            var enc = EncodeActor(actor, trial, [], allowOneShot: false);
+            if (enc.Indicators.Count != trial.Count)
+                throw new EncodingUnsupportedException("could not encode every frame predicate distinctly");
+            var frame = trial.Select(p => enc.Indicators[p.Name]).ToList();
+            var goals = enc.Handlers.Select(h => h.Goals[target.Name]).ToList();
+
+            SmtSat Check(List<string> assumptions)
+            {
+                if (Queries - start >= budget)
+                {
+                    Notes.Add($"{actor.Name}.{target.Name}: clause learning query budget exhausted.");
+                    return SmtSat.Unknown;
+                }
+                if (enc.Script.Flush() is { Length: > 0 } commands) Session.Send(commands);
+                var result = Session.CheckSat(assumptions);
+                if (result == SmtSat.Unknown)
+                    Notes.Add($"{actor.Name}.{target.Name}: clause learning inconclusive (solver returned unknown).");
+                return result;
+            }
+
+            (string Pre, string Goal) EncodeClause(Pred clause)
+            {
+                var pre = enc.Encoder.EncodeStatePredicate(clause.Expr, clause.QuantVar, enc.Pre);
+                var violations = enc.Handlers.Select(h => PredicateGoal(enc.Encoder, h, clause));
+                return (enc.Script.Define("block", "Bool", pre), enc.Script.Define("incoming", "Bool", Smt.Or(violations)));
+            }
+
+            for (int round = 0; ; round++)
+            {
+                var bad = enc.Script.Define("bad", "Bool", Smt.Or(goals));
+                List<string> prefix = [.. frame, bad];
+                var step = Check(prefix);
+                if (step == SmtSat.Unknown) return null;
+                if (step == SmtSat.Unsat) return trial;
+                if (round == 16)
+                {
+                    Notes.Add($"{actor.Name}.{target.Name}: clause learning reached the 16-clause limit.");
+                    return null;
+                }
+
+                // Choose the lexicographically first predecessor (declaration order, false first)
+                // independently of solver model choices. Build its complement as a disjunction.
+                var literals = new List<Expr>();
+                foreach (var field in actor.StateFields)
+                {
+                    var bit = enc.Pre[field.Name].Term;
+                    var zero = Check([.. prefix, Smt.Not(bit)]);
+                    if (zero == SmtSat.Unknown) return null;
+                    prefix.Add(zero == SmtSat.Sat ? Smt.Not(bit) : bit);
+                    var member = new MemberExpr(new IdentExpr(target.QuantVar), field.Name);
+                    literals.Add(zero == SmtSat.Sat ? member : new UnaryExpr("!", member));
+                }
+
+                Pred Clause(IEnumerable<Expr> terms) => new($"@block{trial.Count}", target.QuantVar,
+                    terms.Aggregate((a, b) => new BinaryExpr("||", a, b)), false);
+                var clause = Clause(literals);
+                if (!EvalOnInitial(clause, initial)) return null;
+
+                // Drop a literal only if the broader cube misses the initial state and has no incoming
+                // transition from outside itself in the current frame. Keep exact cubes pending otherwise.
+                (string Pre, string Goal)? generalized = null;
+                for (int i = literals.Count - 1; i >= 0 && literals.Count > 1; i--)
+                {
+                    var stronger = Clause(literals.Where((_, j) => j != i));
+                    if (!EvalOnInitial(stronger, initial)) continue;
+                    var probe = EncodeClause(stronger);
+                    var incoming = Check([.. frame, probe.Pre, probe.Goal]);
+                    if (incoming == SmtSat.Unknown) return null;
+                    if (incoming == SmtSat.Sat) continue;
+                    literals.RemoveAt(i);
+                    clause = stronger;
+                    generalized = probe;
+                }
+                var block = generalized ?? EncodeClause(clause);
+                frame.Add(block.Pre);
+                goals.Add(block.Goal);
+                trial.Add(clause);
             }
         }
 
@@ -1700,7 +1846,8 @@ public static class InductiveInvariantProver
                     Session.Reset(produceUnsatCores: false);
                     var script = new SmtScript();
                     var enc = new SymbolicEncoder(spec, script, UseArrayMaps);
-                    var msg = enc.FreshPayload(_messages.GetValueOrDefault(m), "m");
+                    // Contracts cover raw exports as well as delivered payloads; handlers see only the latter.
+                    var msg = enc.FreshPayload(_messages.GetValueOrDefault(m), "m", _boxedEmits);
                     foreach (var g in gs) script.Assert(enc.EncodeMessagePredicate(g.Contract.Predicate, g.Contract.QuantifierVar, msg));
                     var violation = Smt.Not(enc.EncodeMessagePredicate(a.Contract.Predicate, a.Contract.QuantifierVar, msg));
                     options.Artifacts?.Add("assumption", [subject], p.Name, script, [], violation);

@@ -417,7 +417,8 @@ public static partial class OrgModelChecker
         foreach (var (decName, tunables) in activeByDec)
         {
             if (!decisions.TryGetValue(decName, out var dec)) continue;
-            if (dec.HitPolicy == "protocol" || dec.Params.Count != 1) continue;
+            if (dec.HitPolicy == "protocol" || dec.Params.Count != 1
+                || decisions.Values.Any(d => d.Protocol?.ApproversDecisionName == decName)) continue;
 
             var feedingJudges = new HashSet<string>(StringComparer.Ordinal);
             bool eligible = true;
@@ -425,42 +426,24 @@ public static partial class OrgModelChecker
             {
                 foreach (var h in actor.Handlers)
                 {
-                    var judgeVars = new Dictionary<string, string>(StringComparer.Ordinal);
-                    var judgeVarCount = new Dictionary<string, int>(StringComparer.Ordinal);
-                    void CollectJudges(IReadOnlyList<ActorStmt> stmts)
-                    {
-                        foreach (var s in stmts)
-                        {
-                            if (s is LetJudgeStmt lj)
-                            {
-                                judgeVars[lj.VarName] = lj.JudgeName;
-                                judgeVarCount[lj.VarName] = judgeVarCount.GetValueOrDefault(lj.VarName) + 1;
-                            }
-                            else if (s is IfStmt ifs)
-                            {
-                                CollectJudges(ifs.ThenBranch);
-                                CollectJudges(ifs.ElseBranch);
-                            }
-                        }
-                    }
-                    CollectJudges(h.Body);
-
                     void CheckCalls(IReadOnlyList<ActorStmt> stmts)
                     {
-                        foreach (var s in stmts)
+                        for (int i = 0; i < stmts.Count; i++)
                         {
+                            var s = stmts[i];
                             if (s is LetDecideStmt ld && ld.DecisionName == decName)
                             {
+                                // A judge in another branch or before a rebinding does not establish
+                                // that this argument ranges over the judge cells.
                                 if (ld.Args.Count != 1
                                     || ld.Args[0] is not IdentExpr id
-                                    || !judgeVars.TryGetValue(id.Name, out var jName)
-                                    || judgeVarCount.GetValueOrDefault(id.Name) != 1
+                                    || i == 0 || stmts[i - 1] is not LetJudgeStmt judge || judge.VarName != id.Name
                                     || CountIdentInStmts(h.Body, id.Name) != 1)
                                 {
                                     eligible = false;
                                     return;
                                 }
-                                feedingJudges.Add(jName);
+                                feedingJudges.Add(judge.JudgeName);
                             }
                             else if (s is IfStmt ifs)
                             {
@@ -508,7 +491,9 @@ public static partial class OrgModelChecker
                         try
                         {
                             var val = ExprEvaluator.EvaluateDecision(dec, env, tunableOverrides: assign, allDecisions: decisions);
-                            outputs.Add(FormatValue(val));
+                            var canonical = new StringBuilder();
+                            AppendValue(canonical, val, null);
+                            outputs.Add(canonical.ToString());
                         }
                         catch (Exception ex) when (ex is InvalidOperationException or OverflowException)
                         {
@@ -833,12 +818,11 @@ public static partial class OrgModelChecker
     }
 
     /// <summary>Correlation key a world input addresses: the target actor's key, else the payload's `Id` fields.</summary>
-    internal static string WorldInputKey(ExternalEmitSpec ext, MsgDecl mdecl, IReadOnlyDictionary<string, object?> payload, Dictionary<string, ActorDecl> actors)
+    private static string[] WorldInputKeys(ExternalEmitSpec ext, MsgDecl mdecl, IReadOnlyDictionary<string, object?> payload, Dictionary<string, ActorDecl> actors)
     {
         if (actors.TryGetValue(ext.TargetActor, out var actor))
-            return OrgStepKernel.ResolveEntityKey(actor, payload);
-        var ids = mdecl.Fields.Where(f => f.TypeName == "Id").Select(f => payload.GetValueOrDefault(f.Name)?.ToString() ?? "").ToList();
-        return ids.Count > 0 ? string.Join(",", ids) : "global";
+            return [OrgStepKernel.ResolveEntityKey(actor, payload)];
+        return mdecl.Fields.Where(f => f.TypeName == "Id").Select(f => payload.GetValueOrDefault(f.Name)?.ToString() ?? "").ToArray();
     }
 
     private static string FormatPayload(Dictionary<string, object?> p) =>

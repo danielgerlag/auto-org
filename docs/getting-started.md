@@ -72,7 +72,7 @@ $ aorg verify examples/learning-curve/01-hello-actor.aorg
 
 > **Try breaking it (instant "aha!"):** Open `examples/learning-curve/01-hello-actor.aorg`, change `<= 50` to `< 50` in `CheckLimit`, and run `aorg verify` again. The verifier immediately fails with the exact uncovered value:
 > ```text
-> [SMT]    CheckLimit.UniversalCompleteness: COUNTEREXAMPLE (amount_usd=50)
+> [ERROR] AORG010: Decision 'CheckLimit' (unique) is incomplete: 0 rows match input (amount_usd=50).
 > ```
 > Revert the line before continuing.
 
@@ -113,14 +113,7 @@ Open `http://127.0.0.1:5180` (or `http://127.0.0.1:8080/ui` with `aorg-server`) 
 
 `examples/SimpleSupportDesk/desk.aorg` (158 lines) combines a pre-LLM prompt-injection `judge` (`ScreenTicket`), an LLM `agent` (`SupportAgent`), a deterministic `actor` (`RefundGateActor`), a `Manager` gate for refunds over `$100`, and an irreversible `PaymentApi` tool:
 
-```text
-CustomerTicket ─► ScreenTicket (judge) ─► SupportAgent (LLM, blocked from PaymentApi)
-                                                │ DraftResolution(refund_usd)
-                                                ▼
-                  RefundGateActor (deterministic state machine)
-                    ├── <= $100 ──► PaymentApi.issue_refund
-                    └──  > $100 ──► Manager approval gate ──► PaymentApi.issue_refund
-```
+![SimpleSupportDesk architecture: CustomerTicket through ScreenTicket judge, SupportAgent, RefundGateActor, Manager approval gate, and PaymentApi outbox](/diagrams/support-desk-flow.svg)
 
 1. **Verify and build the portable bundle (offline):**
    ```bash

@@ -130,7 +130,7 @@ Single-character delimiters and operators: `{`, `}`, `(`, `)`, `[`, `]`, `,`, `:
 | `true` | Boolean true literal | Expressions |
 | `version` | Semantic version string on `org` or `lib` | `org Name version "1.0.0"` |
 | `when` | Guarded rule row in a decision table | `decision ... by table(...)` |
-| `world_emit` | External world stimulus in verification | `verify` |
+| `world_emit`, `fair`, `optional` | External world stimulus and its scheduling assumption (default `fair`) | `verify` |
 
 ### Section and property keywords
 
@@ -150,7 +150,7 @@ Single-character delimiters and operators: `{`, `}`, `(`, `)`, `[`, `]`, `,`, `:
 | `world` | `arrivals`, `seed`, `judge_latency_ms`, `approval_latency_min`, `approval_rate`, `profile`, `uniform`, `normal`, `choice`, `const` |
 | `learn` | `targets`, `evaluator`, `frozen`, `metric`, `step_size`, `require_approval` |
 | `migrate` | `from`, `actor`, `map`, `init`, `drop` |
-| `verify` | `bounds`, `world_emit`, `invariant`, `temporal`, `correlation_cost`, `correlation_tokens` |
+| `verify` | `bounds`, `world_emit`, `fair`, `optional`, `invariant`, `temporal`, `correlation_cost`, `correlation_tokens` |
 
 ### Mode, effect, memory, and classification constants
 

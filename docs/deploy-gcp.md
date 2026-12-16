@@ -100,26 +100,7 @@ The module configures the `google` provider itself (project, region, and `defaul
 
 ### Architecture
 
-```text
-Internet ──► global external Application Load Balancer :80 (and :443 with domain)
-             Cloud Armor: allow allowed_cidr, deny everything else (403)
-                         │
-           ┌─────────────┴──────────────┐
-           ▼                            ▼
-  platform = "cloudrun"          platform = "compute"
-  Cloud Run service              regional managed instance group
-  ingress: load balancer only    Container-Optimized OS, no public IP
-  Direct VPC egress              aorg-server in Docker, host network
-           │                            │   Orleans silo port 11111, gateway 30000
-           └─────────────┬──────────────┘
-                         ▼
-        VPC "<name>-vpc", subnet 10.42.0.0/20, Private Google Access
-          ├──► Cloud SQL for PostgreSQL 16, private IP only, TLS required
-          ├──► Memorystore for Redis 7.2, private service access (orleans_provider = "redis")
-          └──► Cloud NAT (compute, or vpc_egress = "all-traffic")
-        Secret Manager: admin API key, cluster secret, database password, Orleans connection string
-        Cloud Storage: org and aorg.toml (mounted on Cloud Run, downloaded by the VMs)
-```
+![Google Cloud Terraform architecture: Internet through Global ALB and Cloud Armor to Cloud Run or Compute Engine Orleans MIG, into VPC with Cloud SQL, Memorystore Redis, Cloud NAT, Secret Manager, and Cloud Storage](/diagrams/deploy-gcp.svg)
 
 | AWS piece | Google Cloud piece | Notes |
 | :--- | :--- | :--- |

@@ -12,7 +12,7 @@ public sealed class ModelCheckerKernelTests
 {
     private static OrgSpec Parse(string src) => AorgParser.Parse(src);
 
-    private const string Pipeline = """
+    private static string Pipeline(int cap = 1) => $$"""
         org KeyPipeline version "0.1.0" {
           msg Start(id: Id, amount: Int)
           msg Step(id: Id, amount: Int)
@@ -40,7 +40,7 @@ public sealed class ModelCheckerKernelTests
               Id: {"K1", "K2", "K3"}
               amount: {1, 2}
               MaxMailboxes: {6}
-              MaxWorldInputsPerKey: {1}
+              MaxWorldInputsPerKey: { {{cap}} }
               __EXTRA__
             }
             world_emit Client : Start -> Intake
@@ -49,10 +49,28 @@ public sealed class ModelCheckerKernelTests
         }
         """;
 
-    private static VerificationReport RunPipeline(string limit, string extraBounds)
+    private static VerificationReport RunPipeline(string limit, string extraBounds, int cap = 1)
     {
-        var spec = Parse(Pipeline.Replace("__LIMIT__", limit).Replace("__EXTRA__", extraBounds));
+        var spec = Parse(Pipeline(cap).Replace("__LIMIT__", limit).Replace("__EXTRA__", extraBounds));
         return OrgModelChecker.Verify(spec, spec.Verifications[0]);
+    }
+
+    [Fact]
+    public void RepeatedWorldInputs_PreservePerKeyViolationsUnderBothReductions()
+    {
+        var full = RunPipeline("1", "SymmetryReduction: {false} PartialOrderReduction: {false}", 2);
+        var symmetric = RunPipeline("1", "PartialOrderReduction: {false}", 2);
+        var por = RunPipeline("1", "SymmetryReduction: {false}", 2);
+        Assert.Empty(full.Reductions!);
+        Assert.Contains(symmetric.Reductions!, r => r.StartsWith("symmetry", StringComparison.Ordinal));
+        Assert.Contains(por.Reductions!, r => r.StartsWith("partial-order", StringComparison.Ordinal));
+        foreach (var report in new[] { full, symmetric, por })
+        {
+            Assert.Equal("OneDeliveryPerKey", report.ViolatedProperty);
+            var inputs = report.CounterexampleTrace!.Select(s => s.Event).OfType<WorldInputEvent>().ToArray();
+            Assert.Equal(2, inputs.Length);
+            Assert.Equal(inputs[0].Message.Payload, inputs[1].Message.Payload);
+        }
     }
 
     [Theory]
@@ -107,7 +125,7 @@ public sealed class ModelCheckerKernelTests
     public void Reductions_AreOff_WhenTheModelCanTellIdsApart_OrHasTemporals()
     {
         // A literal naming one Id breaks symmetry; a key-changing emit breaks the per-key split.
-        var asymmetric = Pipeline.Replace("seen = seen + 1", "require s.id != \"K2\"\n              seen = seen + 1")
+        var asymmetric = Pipeline().Replace("seen = seen + 1", "require s.id != \"K2\"\n              seen = seen + 1")
             .Replace("emit Done(s.id, s.amount) -> Sink", "emit Done(\"K1\", s.amount) -> Sink")
             .Replace("__LIMIT__", "3").Replace("__EXTRA__", "");
         var spec = Parse(asymmetric);
@@ -115,7 +133,7 @@ public sealed class ModelCheckerKernelTests
         Assert.True(rep.Passed, $"{rep.FailureKind}: {rep.ViolatedProperty}");
         Assert.Empty(rep.Reductions ?? []);
 
-        var withTemporal = Pipeline.Replace("__LIMIT__", "1").Replace("__EXTRA__", "SymmetryReduction: {false}")
+        var withTemporal = Pipeline().Replace("__LIMIT__", "1").Replace("__EXTRA__", "SymmetryReduction: {false}")
             .Replace("invariant OneDeliveryPerKey", "temporal Settles: eventually forall s in Sink: s.deliveries >= 0\n            invariant OneDeliveryPerKey");
         spec = Parse(withTemporal);
         rep = OrgModelChecker.Verify(spec, spec.Verifications[0]);

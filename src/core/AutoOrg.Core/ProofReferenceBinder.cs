@@ -29,6 +29,9 @@ public static class ProofReferenceBinder
             errors.Add(new Site(duplicate.First(), duplicate.Key, $"message '{duplicate.Key}'").Error("duplicate message declaration."));
         foreach (var verify in scenario is null ? spec.Verifications : [scenario])
         {
+            if (verify.Bounds.TryGetValue(VerifyDecl.FairDeliveryPerKeyBound, out var delivery) && delivery is not [bool])
+                errors.Add(new Site(verify, verify.Name, $"verify '{verify.Name}'")
+                    .Error($"'{VerifyDecl.FairDeliveryPerKeyBound}' requires exactly one Boolean (true or false)."));
             foreach (var emit in verify.ExternalEmits)
             {
                 var site = new Site(emit, $"{verify.Name}.{emit.ExternalName}", $"verify '{verify.Name}' world_emit '{emit.ExternalName}'");

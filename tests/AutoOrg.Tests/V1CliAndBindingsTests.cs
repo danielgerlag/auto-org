@@ -126,6 +126,71 @@ public class V1CliAndBindingsTests
     }
 
     [Fact]
+    public void DecisionIntervalProver_UsesRuntimeEqualityOnBothSidesOfAnOrderCut()
+    {
+        var spec = AorgParser.Parse("""
+            org Tolerant {
+              decision D(x: Float) -> Str by table(unique) {
+                when x < 1.0 => "small"
+                when x == 1.0 => "same"
+                when x > 1.0 => "large"
+              }
+            }
+            """);
+        foreach (double x in new[] { 0.9999999995, 1.0000000005 })
+            Assert.Throws<InvalidOperationException>(() => ExprEvaluator.EvaluateDecision(
+                spec.Decisions.Single(), new Dictionary<string, object?> { ["x"] = x }));
+
+        var proofs = DecisionIntervalProver.VerifyAll(spec);
+        Assert.True(Assert.Single(proofs, p => p.PropertyName == "UniversalCompleteness").Proved);
+        Assert.False(Assert.Single(proofs, p => p.PropertyName == "UniversalMutualExclusion").Proved);
+        Assert.Contains(StaticAnalyzer.Analyze(spec), d => d.Code == "AORG011");
+    }
+
+    [Theory]
+    [InlineData("x != 0.7 || x != tunable(0.5, 0.0..1.0)")]
+    [InlineData("x == 0.7 implies tunable(0.5, 0.0..1.0) != x")]
+    [InlineData("!(tunable(0.5, 0.0..1.0) == 0.7)")]
+    [InlineData("x != 1.0 || x <= 1.0000000009")]
+    [InlineData("x != 0.0 || x >= -0.0000000009")]
+    [InlineData("x <= 1000000000000000.0")]
+    public void DecisionIntervalProver_ReportsInteriorGapsInStaticDiagnosticsAndProofs(string condition)
+    {
+        var spec = AorgParser.Parse($$"""
+            org Gap {
+              decision D(x: Float) -> Str by table(first) { when {{condition}} => "ok" }
+            }
+            """);
+        var proof = Assert.Single(DecisionIntervalProver.VerifyAll(spec));
+        Assert.False(proof.Proved);
+        var diagnostic = Assert.Single(StaticAnalyzer.Analyze(spec), d => d.Code == "AORG010");
+        Assert.Contains(proof.Counterexample!, diagnostic.Message);
+        if (condition.Contains("tunable")) Assert.Contains("D#0=", proof.Counterexample);
+    }
+
+    [Theory]
+    [InlineData("Float", "x == 0.7", "x != 0.7")]
+    [InlineData("Float", "x < 1.0", "x >= 1.0")]
+    [InlineData("Float", "x == 0.0", "x >= 0.000000001 || x <= -0.000000001")]
+    [InlineData("Int", "x == 1.0", "x < 1.0 || x > 1.0")]
+    [InlineData("Int", "x < tunable(0.3, 0.1..0.9)", "x >= 1")]
+    public void DecisionIntervalProver_ProvesValidRuntimePartitions(string type, string first, string second)
+    {
+        var spec = AorgParser.Parse($$"""
+            org Partition {
+              decision D(x: {{type}}) -> Str by table(unique) {
+                when {{first}} => "a"
+                when {{second}} => "b"
+              }
+            }
+            """);
+        var proofs = DecisionIntervalProver.VerifyAll(spec);
+        Assert.Equal(2, proofs.Count);
+        Assert.All(proofs, p => Assert.True(p.Proved, p.Counterexample));
+        Assert.DoesNotContain(StaticAnalyzer.Analyze(spec), d => d.Code is "AORG010" or "AORG011");
+    }
+
+    [Fact]
     public void DecisionIntervalProver_NumbersResultTunablesLikeRuntime()
     {
         var spec = AorgParser.Parse("""

@@ -220,7 +220,12 @@ public sealed record AssuranceDecl(
     [property: JsonRequired] bool NoVacuity,
     [property: JsonRequired] int? MutationScore);
 
-public sealed record ExternalEmitSpec(string ExternalName, string MsgType, string TargetActor);
+public sealed record ExternalEmitSpec(string ExternalName, string MsgType, string TargetActor)
+{
+    // Omitted and explicitly fair inputs retain the original IR and proof digests.
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool Optional { get; init; }
+}
 public sealed record NamedAssertion(string Name, string QuantifierVar, string TargetCollection, Expr Predicate);
 public sealed record EffectAssertion(string Name, string ToolName, string OpName, string ActorName,
     IReadOnlyList<string> Arguments, Expr? Predicate, string? KeyArgument);
@@ -268,6 +273,12 @@ public sealed record VerifyDecl(
     public IReadOnlyList<PrecedenceAssertion>? Precedences { get; init; }
     [JsonIgnore]
     public bool HasMonitors => Responses is { Count: > 0 } || Precedences is { Count: > 0 };
+    [JsonIgnore]
+    public bool ChecksFairCycles => Temporals.Count > 0 || Responses?.Any(r => r.WithinSteps is null) == true;
+
+    public const string FairDeliveryPerKeyBound = "FairDeliveryPerKey";
+    [JsonIgnore]
+    public bool FairDeliveryPerKey => ChecksFairCycles && Bounds.TryGetValue(FairDeliveryPerKeyBound, out var values) && values is [true];
 
     internal IEnumerable<(string Kind, string Name)> BoundedClaims() =>
         Invariants.Select(i => ("invariant", i.Name))

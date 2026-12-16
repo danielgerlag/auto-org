@@ -131,6 +131,199 @@ public sealed class FormalProofSoundnessTests
     }
 
     [Fact]
+    public async Task RepeatedWorldInput_UsesFreshEnvelopesUpToTheCap_InBfsTlcAndReplay()
+    {
+        foreach (int cap in new[] { 1, 2 })
+        {
+            var source = $$"""
+                org Repeat version "1.0" {
+                  msg Ping(id: Id)
+                  actor A keyed_by(id: Id) {
+                    state { n: Int = 0 }
+                    on p: Ping from Client { n = n + 1 }
+                  }
+                  verify V {
+                    bounds { Id: {"K"} MaxWorldInputsPerKey: { {{cap}} } }
+                    world_emit Client : Ping -> A
+                    invariant Once: always forall a in A: a.n <= 1
+                  }
+                }
+                """;
+            var spec = AorgParser.Parse(source);
+            var verify = spec.Verifications.Single();
+            var bfs = OrgModelChecker.Verify(spec, verify);
+            Assert.Equal(cap == 1, bfs.Passed);
+            if (cap == 2)
+            {
+                Assert.Equal("Once", bfs.ViolatedProperty);
+                var inputs = bfs.CounterexampleTrace!.Select(s => s.Event).OfType<WorldInputEvent>().ToList();
+                Assert.Equal(2, inputs.Count);
+                Assert.All(inputs, w => Assert.Equal("K", w.Message.Payload["id"]));
+                var scenario = CounterexampleScenario.FromReport(bfs, spec.Name, null, source);
+                var replay = await CounterexampleReplayer.ReplayAsync(spec, CounterexampleScenario.FromJson(scenario.ToJson()));
+                Assert.True(replay.Reproduced, replay.Describe());
+                Assert.Empty(replay.Divergences);
+            }
+
+            if (!TlcRunner.IsAvailable()) continue;
+            foreach (bool typed in new[] { false, true })
+            {
+                var tlc = TlcRunner.VerifyOrgSpec(spec, verify, workers: 1, snowcatTyped: typed);
+                Assert.Null(tlc.BackendError);
+                Assert.Equal(bfs.Passed, tlc.Passed);
+                if (cap == 2)
+                {
+                    Assert.Equal("Once", tlc.Counterexample?.AorgProperty);
+                    Assert.Equal(2, tlc.Counterexample!.Steps.Count(s => s.Principal == "World:Client"));
+                }
+            }
+        }
+    }
+
+    [Fact]
+    public void WorldFairness_ExhaustsEachDeclarationAndKey_ButDoesNotForceDistinctValues()
+    {
+        const string src = """
+            org Inputs version "1.0" {
+              msg Ping(id: Id, mark: Bool)
+              actor A keyed_by(id: Id) {
+                state { n: Int = 0 marked: Bool = false }
+                on p: Ping from Client | Other { n = n + 1 if p.mark { marked = true } }
+              }
+              verify V {
+                bounds { Id: {"K1", "K2"} MaxWorldInputsPerKey: {2} MaxMailboxes: {1} }
+                world_emit Client : Ping -> A
+                world_emit Other : Ping -> A
+                invariant Cap: always forall a in A: a.n <= 4
+                temporal Full: eventually forall a in A: a.n == 4
+              }
+            }
+            """;
+        AssertBfsAndTlc(src, expectedSafe: true);
+        var spec = AorgParser.Parse(src.Replace("a.n == 4", "a.marked"));
+        var verify = spec.Verifications.Single();
+        var report = OrgModelChecker.Verify(spec, verify);
+        Assert.Equal("TemporalLiveness", report.FailureKind);
+        Assert.Equal("Full", report.ViolatedProperty);
+        if (TlcRunner.IsAvailable())
+            Assert.Equal("Full", TlcRunner.VerifyOrgSpec(spec, verify).Counterexample?.AorgProperty);
+    }
+
+    [Fact]
+    public void OptionalWorldInputsStillExploreEverySafetyTransition()
+    {
+        const string source = """
+            org Inputs version "1" {
+              msg Ping(id: Id)
+              actor A keyed_by(id: Id) {
+                state { n: Int = 0 }
+                on p: Ping from Client { n = n + 1 }
+              }
+              verify V {
+                bounds { Id: {"A", "B"} }
+                world_emit Client : Ping -> A optional
+                invariant Once: always forall a in A: a.n <= 1
+              }
+            }
+            """;
+        AssertBfsAndTlc(source, expectedSafe: false, "Once");
+        var spec = AorgParser.Parse(source.Replace("a.n <= 1", "a.n <= 2"));
+        var verify = spec.Verifications.Single();
+        var optional = OrgModelChecker.Verify(spec, verify);
+        var fair = OrgModelChecker.Verify(spec, verify with { ExternalEmits = [verify.ExternalEmits.Single() with { Optional = false }] });
+        Assert.True(optional.Passed && fair.Passed);
+        Assert.Equal((fair.ExploredStates, fair.TransitionsExplored), (optional.ExploredStates, optional.TransitionsExplored));
+        Assert.Equal(fair.Reductions, optional.Reductions);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void OptionalWorldInputPermitsSilenceAtAStopOrOnAFairCycle(bool spin)
+    {
+        string source = $$"""
+            org Jobs version "1" {
+              msg Begin(id: Id)
+              msg Spin(id: Id)
+              msg Finish(id: Id)
+              actor Job keyed_by(id: Id) {
+                state { started: Bool = false done: Bool = false }
+                on b: Begin from Client { started = true {{(spin ? "emit Spin(b.id) -> Job" : "")}} }
+                on s: Spin from Job { emit Spin(s.id) -> Job }
+                on f: Finish from Client { done = true }
+              }
+              verify V {
+                bounds { Id: {"A"} MaxWorldInputsPerKey: {1} }
+                world_emit Client : Begin -> Job fair
+                world_emit Client : Finish -> Job optional
+                temporal Completes: eventually forall j in Job: j.done
+              }
+            }
+            """;
+        foreach (bool optional in new[] { false, true })
+        {
+            var text = optional ? source : source.Replace("optional", "fair");
+            var spec = AorgParser.Parse(text);
+            var verify = spec.Verifications.Single();
+            var bfs = OrgModelChecker.Verify(spec, verify, failOnVacuity: true);
+            Assert.Equal(!optional, bfs.Passed);
+            if (optional)
+            {
+                Assert.Equal("Completes", bfs.ViolatedProperty);
+                Assert.Equal(spin, bfs.LoopStartIndex.HasValue);
+                Assert.Equal("Begin", Assert.Single(bfs.CounterexampleTrace!.Select(s => s.Event).OfType<WorldInputEvent>()).Message.MsgType);
+                if (!spin) Assert.Contains(bfs.Warnings!, w => w.Contains("only optional steps"));
+            }
+            if (TlcRunner.IsAvailable())
+            {
+                var tlc = TlcRunner.VerifyOrgSpec(spec, verify, workers: 1, snowcatTyped: spin);
+                Assert.Null(tlc.BackendError);
+                Assert.Equal(bfs.Passed, tlc.Passed);
+                if (optional) Assert.Equal("Completes", tlc.Counterexample?.AorgProperty);
+            }
+
+            var response = AorgParser.Parse(text.Replace("eventually forall j in Job: j.done", "forall j in Job: whenever j.started eventually j.done"));
+            var pending = OrgModelChecker.Verify(response, response.Verifications.Single(), failOnVacuity: true);
+            Assert.Equal(!optional, pending.Passed);
+            if (optional)
+            {
+                Assert.Equal("Job[A]", pending.MonitorViolation!.Instance);
+                Assert.Equal(spin, pending.LoopStartIndex.HasValue);
+                if (!spin) Assert.Contains(pending.Warnings!, w => w.Contains("only optional steps"));
+            }
+            else Assert.Equal(1, pending.Coverage!.TriggerCounts["Completes"]);
+        }
+    }
+
+    [Fact]
+    public void RepeatedWorldInput_TwoIdenticalParkedTurnsMustBothResume()
+    {
+        var spec = AorgParser.Parse("""
+            org Parked version "1.0" {
+              msg Ping(id: Id)
+              tool Probe { effect: read_only op check(id: Id) -> Bool }
+              reentrant actor A keyed_by(id: Id) {
+                state { n: Int = 0 }
+                on p: Ping from Client { call Probe.check(p.id) n = n + 1 }
+              }
+              verify V {
+                bounds { Id: {"K"} MaxWorldInputsPerKey: {2} }
+                world_emit Client : Ping -> A
+                temporal Both: eventually forall a in A: a.n == 2
+              }
+            }
+            """);
+        var verify = spec.Verifications.Single();
+        Assert.True(OrgModelChecker.Verify(spec, verify).Passed);
+        if (!TlcRunner.IsAvailable()) return;
+        foreach (bool typed in new[] { false, true })
+        {
+            var tlc = TlcRunner.VerifyOrgSpec(spec, verify, snowcatTyped: typed);
+            Assert.True(tlc.Passed, tlc.BackendError ?? tlc.RawOutput);
+        }
+    }
+
+    [Fact]
     public void WorldEmitExploresAllPayloadsAndKeys_CatchingMultiKeyBudgetAndRaceBugs()
     {
         const string multiKeyCostBug = """
@@ -255,7 +448,7 @@ public sealed class FormalProofSoundnessTests
         Assert.True(replay.Reproduced, replay.Describe());
         Assert.Empty(replay.Divergences);
 
-        const string safeProbe = """
+        const string stickyFlags = """
             org ScoreConfidenceSafe version "1.0" {
               msg Sub(id: Id, txt: Str)
               judge SevJ(txt: Str) {
@@ -285,7 +478,9 @@ public sealed class FormalProofSoundnessTests
               }
             }
             """;
-        AssertBfsAndTlc(safeProbe, expectedSafe: true);
+        // Two answers for the same submission can otherwise set both sticky flags.
+        AssertBfsAndTlc(stickyFlags, expectedSafe: false, expectedViolation: "NeverAutoApproveOnLowConfidence");
+        AssertBfsAndTlc(stickyFlags.Replace("let j = judge", "require !auto_approved && !low_conf_seen let j = judge"), expectedSafe: true);
     }
 
     [Fact]
@@ -298,6 +493,7 @@ public sealed class FormalProofSoundnessTests
               actor A keyed_by(id: Id) {
                 state { tags: Set<Str> = {} }
                 on g: Go from Ext {
+                  tags = {}
                   tags += "a"
                   emit Snap(g.id, tags) -> B
                   tags += "b"
@@ -635,12 +831,12 @@ public sealed class FormalProofSoundnessTests
               }
             }
             """;
-        AssertBfsAndTlc(src, expectedSafe: true);
+        AssertBfsAndTlc(src, expectedSafe: false, expectedViolation: "SafeS");
+        AssertBfsAndTlc(src.Replace("hits = hits + 1", "require hits == 0 hits = hits + 1"), expectedSafe: true);
 
         var spec = AorgParser.Parse(src);
         var typed = SymbolicBackends.EmitTypedTlaModule(spec, spec.Verifications[0]);
-        Assert.Contains("@type: Set(Int);", typed);
-        Assert.DoesNotContain("@type: Set(Str);\nVARIABLE worldFired", typed);
+        Assert.Contains("@type: Int -> Int;\nVARIABLE worldFired", typed.ReplaceLineEndings("\n"));
     }
 
     [Fact]
@@ -853,6 +1049,94 @@ public sealed class FormalProofSoundnessTests
         """;
 
     [Fact]
+    public void UnrelatedTunableCannotSuppressAnExactJudgeBoundary()
+    {
+        var src = JudgeTemplate.Replace("__BODY__", "blocked = j.risk == 0.6");
+        var withTunable = src.Replace("decision Route", """
+            decision Unrelated(x: Float) -> Bool by table(first) {
+              when x > tunable(0.6, 0.4..0.8) => true
+              when true => false
+            }
+            decision Route
+            """);
+        foreach (var source in new[] { src, withTunable })
+        {
+            var spec = AorgParser.Parse(source);
+            var verify = spec.Verifications.Single();
+            Assert.Contains(0.6, ValueDomains.For(spec, verify).JudgeProbabilitySamples("Screen", "risk", "risk"));
+            Assert.Contains("Judge_Screen_Cells", TlaEmitter.EmitTlaModule(spec, verify));
+            AssertBfsAndTlc(source, expectedSafe: false, expectedViolation: "NeverBlocked");
+        }
+    }
+
+    [Theory]
+    [InlineData("bad = m.x > 0.6 && m.x == 0.6")]
+    [InlineData("let j = judge Risk(\"t\")\n bad = j.danger < 0.6 && j.danger == 0.6")]
+    [InlineData("let j = judge Risk(\"t\")\n let r = decide Gate(j.danger)\n bad = r")]
+    public void NumericEqualityCellsIncludeTheInteriorOnEitherSideOfAnOrderBoundary(string body)
+    {
+        var src = DomainProbe("x: Float", "bad: Bool = false", body, "!p.bad", extra: """
+            judge Risk(txt: Str) {
+              model: decision_tier("fast-judge")
+              questions { danger: noul("Is it dangerous") }
+            }
+            decision Gate(p: Float) -> Bool by table(first) {
+              when p > 0.6 && p == 0.6 => true
+              when true => false
+            }
+            """);
+        AssertBfsAndTlc(src, expectedSafe: false, expectedViolation: "Prop");
+    }
+
+    [Fact]
+    public void ReturnedTunable_InheritsEqualityCutsFromTheCaller()
+    {
+        var src = DomainProbe("x: Int", "bad: Bool = false", """
+            let p = decide Limit(m.x)
+            bad = p > 0.7 && p == 0.7
+            """, "!p.bad", extra: """
+            decision Limit(x: Int) -> Float by table(first) {
+              when true => tunable(0.5, 0.0..1.0)
+            }
+            """);
+        AssertBfsAndTlc(src, expectedSafe: false, expectedViolation: "Prop");
+    }
+
+    [Fact]
+    public void JudgeDecision_CanMatchItsOwnTunableExactly()
+    {
+        var src = DomainProbe("txt: Str", "bad: Bool = false", """
+            let j = judge Risk(m.txt)
+            let r = decide Gate(j)
+            bad = r
+            """, "!p.bad", extra: """
+            judge Risk(txt: Str) {
+              model: decision_tier("fast-judge")
+              questions { danger: noul("Is it dangerous") }
+            }
+            decision Gate(j: Judgment) -> Bool by table(first) {
+              when j.danger == tunable(0.6, 0.4..0.8) => true
+              when true => false
+            }
+            """);
+        var rep = VerifyBfs(src);
+        Assert.Equal("Prop", rep.ViolatedProperty);
+        var spec = AorgParser.Parse(src);
+        var verify = spec.Verifications.Single();
+        var samples = ValueDomains.For(spec, verify).JudgeProbabilitySamples("Risk", "danger", "danger");
+        foreach (var cut in new[] { 0.4, 0.6, 0.8 }) Assert.Contains(cut, samples);
+    }
+
+    [Fact]
+    public void UnrepresentableJudgeEqualityCell_IsNotRoundedToASafeVerdict()
+    {
+        var src = JudgeTemplate.Replace("__BODY__", "blocked = j.risk > 0.6 && j.risk < 0.6000000000001 && j.risk == 0.6");
+        Assert.Equal("NeverBlocked", VerifyBfs(src).ViolatedProperty);
+        var spec = AorgParser.Parse(src);
+        Assert.Throws<TlaEmitException>(() => TlaEmitter.EmitTlaModule(spec, spec.Verifications.Single()));
+    }
+
+    [Fact]
     public void JudgeThreshold_ReachedThroughDecisionParam_IsPartitioned()
     {
         // The `r > 0.99` row only sees the judge output via `decide Route(j.risk)`, not a `.risk` member comparison.
@@ -888,8 +1172,8 @@ public sealed class FormalProofSoundnessTests
             directive: "x"
           }
           actor Gate keyed_by(alert_id: Id) {
-            state { closed: Bool = false  needs_security: Bool = false }
-            on a: Alert from Monitoring { require !closed emit Alert(alert_id) -> Triage }
+            state { closed: Bool = false  needs_security: Bool = false  requested: Bool = false }
+            on a: Alert from Monitoring { require !closed && !requested requested = true emit Alert(alert_id) -> Triage }
             on r: Report from Triage {
               require !closed
               if r.exploit { needs_security = true } else { closed = true }
@@ -908,9 +1192,10 @@ public sealed class FormalProofSoundnessTests
     {
         // An exploit report followed by a benign report from the SAME activation closes the incident unchecked.
         AssertBfsAndTlc(TriageTemplate.Replace("__BOUNDS__", ""), expectedSafe: false, expectedViolation: "NeverClosedWhileSecurityPending");
-        // The single-emit scope bound is explicit and reported, never silent.
-        var spec = AorgParser.Parse(TriageTemplate.Replace("__BOUNDS__", "MaxAgentEmitsPerActivation: {1}"));
-        Assert.True(OrgModelChecker.Verify(spec, spec.Verifications[0]).Passed);
+        // A single emit is sufficient only if repeated alerts cannot start another activation.
+        var single = TriageTemplate.Replace("__BOUNDS__", "MaxAgentEmitsPerActivation: {1}");
+        Assert.True(VerifyBfs(single).Passed);
+        Assert.Equal("NeverClosedWhileSecurityPending", VerifyBfs(single.Replace(" && !requested", "")).ViolatedProperty);
     }
 
     private const string KeyPinTemplate = """
@@ -1136,7 +1421,10 @@ public sealed class FormalProofSoundnessTests
               }
             }
             """;
-        AssertBfsAndTlc(src, expectedSafe: true);
+        // Four tasks across two keys can fill three slots before a continuing activation emits again.
+        AssertBfsAndTlc(src, expectedSafe: false, expectedViolation: "MailboxLimitExceeded");
+        // At most five real pending messages, even with two additional in-progress activations.
+        AssertBfsAndTlc(src.Replace("MaxMailboxes: {3}", "MaxMailboxes: {5}"), expectedSafe: true);
     }
 
     private static VerificationReport VerifyBfs(string source)
@@ -1488,6 +1776,23 @@ public sealed class FormalProofSoundnessTests
         var replay = await AutoOrg.Cli.CounterexampleReplayer.ReplayAsync(spec, roundtripped);
         Assert.True(replay.Reproduced, replay.Describe());
         Assert.Empty(replay.Divergences);
+    }
+
+    [Fact]
+    public void Tunable_CanSeparateTwoInputsInsideTheSameOrderedInterval()
+    {
+        var src = DomainProbe("x: Float, y: Float", "bad: Bool = false", """
+            require m.x > 0.0 && m.y < 1.0
+            let a = decide Gate(m.x)
+            let b = decide Gate(m.y)
+            bad = !a && b
+            """, "!p.bad", extra: """
+            decision Gate(x: Float) -> Bool by table(first) {
+              when x > tunable(0.7, 0.0..1.0) => true
+              when true => false
+            }
+            """);
+        AssertBfsAndTlc(src, expectedSafe: false, expectedViolation: "Prop");
     }
 
     [Fact]

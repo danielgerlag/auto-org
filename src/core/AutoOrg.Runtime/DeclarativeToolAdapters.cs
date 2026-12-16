@@ -6,6 +6,23 @@ using AutoOrg.Core;
 
 namespace AutoOrg.Runtime;
 
+public sealed record McpToolAnnotations(
+    bool? ReadOnlyHint = null,
+    bool? DestructiveHint = null,
+    bool? IdempotentHint = null,
+    bool? OpenWorldHint = null);
+
+public sealed record McpToolDescriptor(
+    string Name,
+    string? Description,
+    JsonElement? InputSchema,
+    McpToolAnnotations? Annotations = null);
+
+public sealed record McpServerCatalog(
+    string? ServerName,
+    string? ServerVersion,
+    IReadOnlyList<McpToolDescriptor> Tools);
+
 /// <summary>
 /// Generic declarative MCP (Model Context Protocol) tool adapter supporting stdio and Streamable HTTP JSON-RPC 2.0.
 /// Enforces `.aorg` capability jailing: only ops declared on the `.aorg` tool and mapped via `[tools.&lt;Name&gt;]` can be called.
@@ -21,8 +38,110 @@ public sealed class McpToolAdapter(string toolName, ToolBindingEntry binding, st
     private StreamReader? _stdout;
     private HttpClient? _http;
     private string? _httpSessionId;
+    private string? _serverName;
+    private string? _serverVersion;
     private int _nextId;
     private bool _initialized;
+
+    public async Task<McpServerCatalog> ListToolsAsync(CancellationToken ct = default)
+    {
+        var transport = (binding.Transport ?? (string.IsNullOrWhiteSpace(binding.Url) ? "stdio" : "http")).ToLowerInvariant();
+        await _gate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            if (transport == "http")
+                await EnsureHttpInitializedAsync(ct).ConfigureAwait(false);
+            else
+                await EnsureStdioInitializedAsync(ct).ConfigureAwait(false);
+
+            var tools = new List<McpToolDescriptor>();
+            string? cursor = null;
+            var seenCursors = new HashSet<string>(StringComparer.Ordinal);
+
+            for (int page = 0; page < 100; page++)
+            {
+                var id = Interlocked.Increment(ref _nextId);
+                object payload = cursor is null
+                    ? new { jsonrpc = "2.0", id, method = "tools/list", @params = new { } }
+                    : new { jsonrpc = "2.0", id, method = "tools/list", @params = new { cursor } };
+
+                var resp = transport == "http"
+                    ? await SendHttpRpcAsync(payload, ctx: null, expectedId: id, ct).ConfigureAwait(false)
+                    : await SendStdioRequestAsync(payload, id, ct).ConfigureAwait(false);
+
+                if (resp.TryGetProperty("error", out var err))
+                    throw new InvalidOperationException($"MCP server '{toolName}' tools/list error: {err}");
+
+                if (!resp.TryGetProperty("result", out var result) || result.ValueKind != JsonValueKind.Object)
+                    break;
+
+                if (result.TryGetProperty("tools", out var toolsEl) && toolsEl.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (var item in toolsEl.EnumerateArray())
+                    {
+                        if (item.ValueKind != JsonValueKind.Object) continue;
+                        if (!item.TryGetProperty("name", out var nameEl) || nameEl.ValueKind != JsonValueKind.String) continue;
+                        var name = nameEl.GetString();
+                        if (string.IsNullOrWhiteSpace(name)) continue;
+
+                        string? desc = item.TryGetProperty("description", out var descEl) && descEl.ValueKind == JsonValueKind.String
+                            ? descEl.GetString()
+                            : null;
+                        JsonElement? schema = item.TryGetProperty("inputSchema", out var schemaEl) && schemaEl.ValueKind == JsonValueKind.Object
+                            ? schemaEl.Clone()
+                            : null;
+                        McpToolAnnotations? annotations = null;
+                        if (item.TryGetProperty("annotations", out var annEl) && annEl.ValueKind == JsonValueKind.Object)
+                        {
+                            annotations = new McpToolAnnotations(
+                                ReadOnlyHint: ReadOptionalBool(annEl, "readOnlyHint"),
+                                DestructiveHint: ReadOptionalBool(annEl, "destructiveHint"),
+                                IdempotentHint: ReadOptionalBool(annEl, "idempotentHint"),
+                                OpenWorldHint: ReadOptionalBool(annEl, "openWorldHint"));
+                        }
+                        tools.Add(new McpToolDescriptor(name, desc, schema, annotations));
+                    }
+                }
+
+                if (result.TryGetProperty("nextCursor", out var nextEl) && nextEl.ValueKind == JsonValueKind.String)
+                {
+                    var next = nextEl.GetString();
+                    if (string.IsNullOrWhiteSpace(next) || !seenCursors.Add(next))
+                        break;
+                    cursor = next;
+                }
+                else
+                {
+                    break;
+                }
+            }
+
+            return new McpServerCatalog(_serverName, _serverVersion, tools);
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
+    private static bool? ReadOptionalBool(JsonElement obj, string propName)
+        => obj.TryGetProperty(propName, out var el) && el.ValueKind is JsonValueKind.True or JsonValueKind.False
+            ? el.GetBoolean()
+            : null;
+
+    private void CaptureServerInfo(JsonElement initResp)
+    {
+        if (initResp.TryGetProperty("result", out var res)
+            && res.ValueKind == JsonValueKind.Object
+            && res.TryGetProperty("serverInfo", out var info)
+            && info.ValueKind == JsonValueKind.Object)
+        {
+            if (info.TryGetProperty("name", out var n) && n.ValueKind == JsonValueKind.String)
+                _serverName = n.GetString();
+            if (info.TryGetProperty("version", out var v) && v.ValueKind == JsonValueKind.String)
+                _serverVersion = v.GetString();
+        }
+    }
 
     public async Task<object?> InvokeAsync(
         string opName,
@@ -106,7 +225,10 @@ public sealed class McpToolAdapter(string toolName, ToolBindingEntry binding, st
                 clientInfo = new { name = "auto-org-maf", version = "1.0.0" }
             }
         };
-        await SendStdioRequestAsync(initReq, initId, ct).ConfigureAwait(false);
+        var initResp = await SendStdioRequestAsync(initReq, initId, ct).ConfigureAwait(false);
+        if (initResp.TryGetProperty("error", out var initErr))
+            throw new InvalidOperationException($"MCP stdio server '{toolName}' initialize error: {initErr}");
+        CaptureServerInfo(initResp);
         await _stdin.WriteLineAsync(JsonSerializer.Serialize(new
         {
             jsonrpc = "2.0",
@@ -136,30 +258,44 @@ public sealed class McpToolAdapter(string toolName, ToolBindingEntry binding, st
         }
     }
 
-    private async Task<string> InvokeHttpAsync(string remoteName, OrgCallContext ctx, IReadOnlyDictionary<string, object?> args, CancellationToken ct)
+    private async Task EnsureHttpInitializedAsync(CancellationToken ct)
     {
         if (string.IsNullOrWhiteSpace(binding.Url))
             throw new InvalidOperationException($"MCP http tool '{toolName}' requires 'url' in bindings.");
 
         _http ??= new HttpClient { Timeout = TimeSpan.FromSeconds(Math.Max(5, binding.TimeoutSeconds)) };
 
-        if (!_initialized)
+        if (_initialized) return;
+
+        var initId = Interlocked.Increment(ref _nextId);
+        var initResp = await SendHttpRpcAsync(new
         {
-            var initId = Interlocked.Increment(ref _nextId);
-            await SendHttpRpcAsync(new
+            jsonrpc = "2.0",
+            id = initId,
+            method = "initialize",
+            @params = new
             {
-                jsonrpc = "2.0",
-                id = initId,
-                method = "initialize",
-                @params = new
-                {
-                    protocolVersion = "2024-11-05",
-                    capabilities = new { },
-                    clientInfo = new { name = "auto-org-maf", version = "1.0.0" }
-                }
-            }, ctx: null, ct).ConfigureAwait(false);
-            _initialized = true;
-        }
+                protocolVersion = "2024-11-05",
+                capabilities = new { },
+                clientInfo = new { name = "auto-org-maf", version = "1.0.0" }
+            }
+        }, ctx: null, expectedId: initId, ct).ConfigureAwait(false);
+        if (initResp.TryGetProperty("error", out var initErr))
+            throw new InvalidOperationException($"MCP http server '{toolName}' initialize error: {initErr}");
+        CaptureServerInfo(initResp);
+
+        await SendHttpNotificationBestEffortAsync(new
+        {
+            jsonrpc = "2.0",
+            method = "notifications/initialized"
+        }, ct).ConfigureAwait(false);
+
+        _initialized = true;
+    }
+
+    private async Task<string> InvokeHttpAsync(string remoteName, OrgCallContext ctx, IReadOnlyDictionary<string, object?> args, CancellationToken ct)
+    {
+        await EnsureHttpInitializedAsync(ct).ConfigureAwait(false);
 
         var id = Interlocked.Increment(ref _nextId);
         var resp = await SendHttpRpcAsync(new
@@ -168,13 +304,32 @@ public sealed class McpToolAdapter(string toolName, ToolBindingEntry binding, st
             id,
             method = "tools/call",
             @params = new { name = remoteName, arguments = CleanArgs(args) }
-        }, ctx, ct).ConfigureAwait(false);
+        }, ctx, expectedId: id, ct).ConfigureAwait(false);
         return ExtractToolResult(resp, remoteName);
     }
 
-    private async Task<JsonElement> SendHttpRpcAsync(object payload, OrgCallContext? ctx, CancellationToken ct)
+    private async Task SendHttpNotificationBestEffortAsync(object payload, CancellationToken ct)
     {
-        using var req = new HttpRequestMessage(HttpMethod.Post, binding.Url);
+        try
+        {
+            using var req = BuildHttpRequest(payload, ctx: null);
+            using var resp = await _http!.SendAsync(req, ct).ConfigureAwait(false);
+            if (resp.Headers.TryGetValues("Mcp-Session-Id", out var vals))
+                _httpSessionId = vals.FirstOrDefault();
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch
+        {
+            // Older/minimal HTTP MCP servers may not implement notifications/initialized.
+        }
+    }
+
+    private HttpRequestMessage BuildHttpRequest(object payload, OrgCallContext? ctx)
+    {
+        var req = new HttpRequestMessage(HttpMethod.Post, binding.Url);
         req.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
         req.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("text/event-stream"));
         if (!string.IsNullOrWhiteSpace(_httpSessionId))
@@ -189,20 +344,64 @@ public sealed class McpToolAdapter(string toolName, ToolBindingEntry binding, st
             foreach (var (hk, hv) in binding.Headers)
                 req.Headers.TryAddWithoutValidation(hk, hv);
         req.Content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json");
+        return req;
+    }
 
+    private async Task<JsonElement> SendHttpRpcAsync(object payload, OrgCallContext? ctx, int? expectedId, CancellationToken ct)
+    {
+        using var req = BuildHttpRequest(payload, ctx);
         using var resp = await _http!.SendAsync(req, ct).ConfigureAwait(false);
         resp.EnsureSuccessStatusCode();
         if (resp.Headers.TryGetValues("Mcp-Session-Id", out var vals))
             _httpSessionId = vals.FirstOrDefault();
 
         var body = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
-        // Handle either plain JSON or SSE (`data: {...}`)
-        var jsonText = body.TrimStart().StartsWith('{')
-            ? body
-            : body.Split('\n').Select(l => l.Trim()).LastOrDefault(l => l.StartsWith("data:", StringComparison.Ordinal))?["data:".Length..].Trim() ?? body;
+        return ParseHttpRpcBody(body, expectedId);
+    }
 
-        using var doc = JsonDocument.Parse(jsonText);
-        return doc.RootElement.Clone();
+    private static JsonElement ParseHttpRpcBody(string body, int? expectedId)
+    {
+        var trimmed = body.TrimStart();
+        if (trimmed.StartsWith('{'))
+        {
+            using var doc = JsonDocument.Parse(trimmed);
+            return doc.RootElement.Clone();
+        }
+
+        // Streamable HTTP SSE: scan `data:` lines for the matching JSON-RPC response.
+        JsonElement? fallback = null;
+        foreach (var rawLine in body.Split('\n'))
+        {
+            var line = rawLine.Trim();
+            if (!line.StartsWith("data:", StringComparison.Ordinal)) continue;
+            var data = line["data:".Length..].Trim();
+            if (!data.StartsWith('{')) continue;
+
+            try
+            {
+                using var doc = JsonDocument.Parse(data);
+                var root = doc.RootElement;
+                if (expectedId.HasValue
+                    && root.TryGetProperty("id", out var idProp)
+                    && idProp.ValueKind == JsonValueKind.Number
+                    && idProp.TryGetInt32(out var gotId)
+                    && gotId == expectedId.Value)
+                {
+                    return root.Clone();
+                }
+                fallback = root.Clone();
+            }
+            catch (JsonException)
+            {
+                // Ignore non-JSON SSE data payloads.
+            }
+        }
+
+        if (fallback.HasValue)
+            return fallback.Value;
+
+        using var rawDoc = JsonDocument.Parse(body);
+        return rawDoc.RootElement.Clone();
     }
 
     private static Dictionary<string, object?> CleanArgs(IReadOnlyDictionary<string, object?> args)

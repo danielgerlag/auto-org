@@ -87,8 +87,14 @@ internal static class AssuranceReport
         output.WriteLine($"  [BOUNDS] {b.Verify}: AutoDomains={b.AutoDomains} {string.Join(" ", declared)}");
         if (b.EffectiveLimits is { } limits)
             output.WriteLine($"  [LIMITS] {string.Join(" ", limits.Select(kv => $"{kv.Key}={kv.Value}"))}");
-        output.WriteLine($"  [ASSUME] world inputs: {(b.ExternalEmits.Count == 0 ? "none" : string.Join(", ", b.ExternalEmits))}" +
-            (b.Temporals.Count > 0 || b.Responses is { Count: > 0 } ? "; weak fairness for liveness" : ""));
+        var inputs = b.Assumptions?.WorldInputs ?? b.ExternalEmits;
+        output.WriteLine($"  [ASSUME] world inputs: {(inputs.Count == 0 ? "none" : string.Join(", ", inputs))}");
+        if (b.Assumptions is { } model)
+        {
+            output.WriteLine($"  [ASSUME] delivery: {model.Delivery}");
+            output.WriteLine($"  [ASSUME] scheduling: {model.Fairness}");
+        }
+        else output.WriteLine("  [ASSUME] delivery and fairness not recorded in this certificate.");
         if (live) return;
         foreach (var (name, count) in b.EffectTriggers ?? new Dictionary<string, int>())
             output.WriteLine($"  [EFFECT] {b.Verify}.{name}: bounded triggers={count}");

@@ -299,7 +299,8 @@ public static class ProofCertifier
         Precedences = v.Precedences?.Select(p => p.Name).ToList(),
         EffectTriggers = rep.Coverage?.EffectTriggers,
         UnprotectedOperations = rep.Coverage?.UnprotectedOperations,
-        EffectiveLimits = rep.EffectiveLimits
+        EffectiveLimits = rep.EffectiveLimits,
+        Assumptions = rep.Assumptions
     };
 
     public static IEnumerable<ProofPropertyResult> BoundedResults(VerifyDecl v, VerificationReport rep)

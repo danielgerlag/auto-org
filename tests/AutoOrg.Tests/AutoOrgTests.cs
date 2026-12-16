@@ -120,13 +120,14 @@ public class AutoOrgTests
         var report = OrgModelChecker.Verify(spec, spec.Verifications.Single());
         Assert.Equal("NoTaskWedgedSilently", report.ViolatedProperty);
         Assert.Equal("MergeGateActor[T1]", report.MonitorViolation!.Instance);
-        Assert.Equal("3", report.MonitorViolation.Bindings["trigger step"]);
+        Assert.Equal("5", report.MonitorViolation.Bindings["trigger step"]);
         Assert.Null(report.LoopStartIndex);
         var trace = report.CounterexampleTrace!;
-        Assert.Equal(6, trace.Count);
-        var patch = Assert.IsType<AgentEmitEvent>(trace[4].Event);
+        Assert.Equal(8, trace.Count);
+        Assert.Equal(2, trace.Count(s => s.Event is WorldInputEvent));
+        var patch = Assert.IsType<AgentEmitEvent>(trace[^2].Event);
         Assert.Equal("T2", patch.Emitted.Payload["task_id"]);
-        Assert.Equal(TurnOutcome.GuardBlocked, Assert.IsType<ActorTurnEvent>(trace[5].Event).Outcome);
+        Assert.Equal(TurnOutcome.GuardBlocked, Assert.IsType<ActorTurnEvent>(trace[^1].Event).Outcome);
     }
 
     [Fact]

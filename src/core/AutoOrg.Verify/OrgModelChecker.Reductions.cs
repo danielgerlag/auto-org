@@ -26,8 +26,8 @@ public static partial class OrgModelChecker
     private static ReductionPlan PlanReductions(CheckerContext ctx)
     {
         var plan = new ReductionPlan();
-        // Obligations track concrete keys, opaque approval hashes, payloads and global step counts.
-        if (ctx.Verify.HasMonitors || ctx.Verify.EffectList.Count > 0) return plan;
+        // Renaming keys on a loop can change which concrete delivery classes remain enabled or are taken.
+        if (ctx.Verify.FairDeliveryPerKey || ctx.Verify.HasMonitors || ctx.Verify.EffectList.Count > 0) return plan;
         if (!BoundDisabled(ctx.Verify, SymmetryReductionBound) && SymmetricIds(ctx) is { } ids)
         {
             plan.Renamings = Permutations(ids).Skip(1).Select(perm =>
@@ -255,16 +255,13 @@ public static partial class OrgModelChecker
 
         private bool WorldInputStillPossible(CheckerContext ctx, WorldState curr, string k)
         {
-            var firedPerGroup = new Dictionary<(int, string), int>();
-            foreach (var f in curr.FiredWorldInputs)
-                firedPerGroup[(f.Ext, f.Group)] = firedPerGroup.GetValueOrDefault((f.Ext, f.Group)) + 1;
             for (int ei = 0; ei < ctx.Verify.ExternalEmits.Count; ei++)
             {
                 if (!ctx.WorldCandidates.TryGetValue(ei, out var candidates)) return true;
-                foreach (var (payload, group, fired) in candidates)
+                foreach (var (payload, group) in candidates)
                 {
                     if (payload.GetValueOrDefault(KeyField)?.ToString() != k) continue;
-                    if (!curr.FiredWorldInputs.Contains(fired) && firedPerGroup.GetValueOrDefault((ei, group)) < ctx.MaxWorldPerKey)
+                    if (curr.WorldCounts.GetValueOrDefault(group) < ctx.MaxWorldPerKey)
                         return true;
                 }
             }

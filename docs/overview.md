@@ -33,15 +33,7 @@ Around those five pieces sit **memory** (isolated private agent scratchpads, sha
 
 From writing a spec to running it in production takes four steps:
 
-```text
-  1. Write law           2. Prove & forecast         3. Compile bundle         4. Run & evolve
-  -----------            -------------------         -----------------         -------------
-  org.aorg        --->   aorg verify          --->   aorg build         --->   .NET (MAF / Orleans)
-  (topology,             (static checks, Z3,         (*.orgir.json             or Python (LangGraph)
-   permissions,           BFS / TLA+ / TLC)           signed with               + your tool code
-   invariants)           aorg simulate                contract & law            + aorg.<env>.toml
-                         (latency, queue, USD)        SHA-256 hashes)
-```
+![Four-step auto-org workflow: Write law, Prove and forecast, Compile bundle, Run and evolve](/diagrams/overview-workflow.svg)
 
 ### 1. Describe the organization in `.aorg`
 

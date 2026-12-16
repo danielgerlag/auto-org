@@ -145,6 +145,7 @@ The fuzzers above test the engines against each other and against the runtime. T
 
 | Rule | Used by | Theorem |
 | :--- | :--- | :--- |
+| Given exact threshold and equality-band boundaries, sampling each scalar cell preserves all matching-row patterns for Boolean combinations of those comparisons | `NumericPartition.Complete` in `DecisionTableAnalysis.Floats` | `NumericPartition.Completeness`, `NumericPartition.RowPatterns` |
 | Per-key induction: if every turn, split at its suspension points and resumed on an arbitrary invariant state with its writes rebased, preserves `Inv`, every interleaving does | `aorg prove` | `PerKeyInduction.Soundness`, plus `RebaseIdempotent`, `RebaseFrame` and `RebaseNoLostAdd` for `TurnSession.RebaseState` |
 | Circular assume/guarantee, under exactly the prover's gate (every allowed sender is an actor or agent of a peer domain exporting the message), agent check and discharge | `aorg prove` | `AssumeGuarantee.Soundness` |
 | Ample sets per correlation key (safety only, pending-count-neutral steps only, cycle proviso) preserve verdicts | BFS checker | `PartialOrderReduction.VerdictPreserved` |
@@ -157,6 +158,6 @@ What remains trusted:
 
 - **The step from C# to model.** Each assumption names the code that establishes it, for example `Select`'s checks for partial-order reduction or `SymmetricIds`' syntactic checks for symmetry. The C# itself is not proven to meet them.
 - **The symbolic encoding.** That `SymbolicEncoder` encodes handler semantics faithfully is tested by prover soundness fuzzing, not proven.
-- **Derived value domains.** `ValueDomains` is tested by the random runtime walker and the brute-force TLC oracle, not proven. A proof of the region-coverage argument behind it is not attempted.
+- **Derived value domains.** The scalar proof covers one finite ordered interval with supplied cuts. It does not prove cut discovery, binary64 equality-boundary computation, integer sampling, tunable optimization or `ValueDomains` as a whole. The random runtime walker and the brute-force TLC oracle test domain derivation independently.
 - **Runtime facts the contracts rest on.** Sender names are authentic, agents emit only their declared routes, and payloads carry values of their declared types.
 - **The tools themselves.** The SMT solver, TLC and `tlapm` are trusted, and 128-bit state fingerprints are assumed not to collide.

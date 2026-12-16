@@ -493,9 +493,12 @@ public sealed class IngressLaneGrain(
                             await deferredFlush(CancellationToken.None);
                             ok = true;
                         }
-                        catch
+                        catch (Exception ex)
                         {
                             // Flush failed; outbox remains durable in grain state for retry/reaper.
+                            logger?.LogWarning(ex,
+                                "Deferred outbox flush failed for inbox envelope {EnvelopeId} on lane {LaneKey}; the durable outbox will retry",
+                                envelopeId, LaneKey);
                         }
                         for (var attempt = 1; attempt <= 3; attempt++)
                         {
