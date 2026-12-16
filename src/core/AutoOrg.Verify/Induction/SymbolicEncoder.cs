@@ -15,6 +15,8 @@ internal sealed class SVal
     public string Term { get; }
     public string? Card { get; }
     public IReadOnlyDictionary<string, SVal>? Fields { get; }
+    // A floating-point term can also stand for a boxed Int32 when the kernel has not coerced it.
+    public bool MayBeInt { get; private init; }
 
     private SVal(SSort sort, string term, string? card, IReadOnlyDictionary<string, SVal>? fields)
     {
@@ -25,8 +27,8 @@ internal sealed class SVal
     }
 
     public static SVal Bool(string term) => new(SSort.Bool, term, null, null);
-    public static SVal Int(string term) => new(SSort.Int, term, null, null);
-    public static SVal Real(string term) => new(SSort.Real, term, null, null);
+    public static SVal Int(string term) => new SVal(SSort.Int, term, null, null) { MayBeInt = true };
+    public static SVal Real(string term, bool mayBeInt = false) => new SVal(SSort.Real, term, null, null) { MayBeInt = mayBeInt };
     public static SVal Str(string term) => new(SSort.Str, term, null, null);
     public static SVal Set(string arr, string card) => new(SSort.Set, arr, card, null);
     public static SVal Record(IReadOnlyDictionary<string, SVal> fields) => new(SSort.Record, "<record>", null, fields);
@@ -335,8 +337,8 @@ internal sealed class SymbolicEncoder
 
     /// <summary>
     /// Runtime value types: `Int` values are 32-bit ints (int + int is `checked`; overflow aborts the turn), `Float`
-    /// (and `Double`/`Decimal`, which <see cref="OrgValueTypes.Coerce"/> also decodes to doubles), judge outputs and
-    /// tunables are IEEE-754 doubles, and int/double mixes are computed in doubles — as in <see cref="ExprEvaluator"/>.
+    /// (and `Double`/`Decimal`) decodes to double, but state defaults and assignments are not coerced. Track possible
+    /// boxed Int32 values separately because <see cref="ExprEvaluator"/> dispatches on runtime representation.
     /// Messages are assumed to carry values of their declared field types. Types whose runtime values the encoding
     /// cannot represent (<see cref="UnsupportedTypeReason"/>) are <see cref="SSort.Unsupported"/>, never strings.
     /// </summary>
@@ -359,10 +361,6 @@ internal sealed class SymbolicEncoder
         if (t.StartsWith("List<", StringComparison.Ordinal)) return $"list type {t} (not modelled)";
         return null;
     }
-
-    private const long IntMin = int.MinValue;
-    private const long IntMax = int.MaxValue;
-
 
     public SVal Fresh(SSort sort, string hint)
     {
@@ -391,14 +389,18 @@ internal sealed class SymbolicEncoder
         return Fresh(SortOfType(typeName), hint);
     }
 
-    public SVal FreshPayload(MsgDecl? msg, string hint)
+    public SVal FreshPayload(MsgDecl? msg, string hint, IReadOnlySet<(string Message, string Field)>? boxedEmits = null)
     {
         var fields = new Dictionary<string, SVal>(StringComparer.Ordinal);
         if (msg is not null)
             foreach (var f in msg.Fields)
-                fields[f.Name] = SortOfType(f.TypeName) == SSort.Set
-                    ? SVal.Unsupported($"set-typed message field '{msg.Name}.{f.Name}' (delivered as a JSON list, not a set)")
-                    : FreshOfType(f.TypeName, $"{hint}.{f.Name}");
+                fields[f.Name] = SortOfType(f.TypeName) switch
+                {
+                    SSort.Set => SVal.Unsupported($"set-typed message field '{msg.Name}.{f.Name}' (delivered as a JSON list, not a set)"),
+                    SSort.Real when boxedEmits?.Contains((msg.Name, f.Name)) == true =>
+                        SVal.Real(_s.Fresh($"{hint}.{f.Name}", Smt.Fp), mayBeInt: true),
+                    _ => FreshOfType(f.TypeName, $"{hint}.{f.Name}")
+                };
         return SVal.Record(fields);
     }
 
@@ -409,7 +411,9 @@ internal sealed class SymbolicEncoder
         {
             if (UnsupportedTypeReason(f.TypeName) is { } why)
                 throw new EncodingUnsupportedException($"state field {actor.Name}.{f.Name} has {why}");
-            st[f.Name] = FreshOfType(f.TypeName, $"{hint}.{f.Name}");
+            st[f.Name] = SortOfType(f.TypeName) == SSort.Real && EvaluateDefault(actor, f) is int
+                ? SVal.Real(_s.Fresh($"{hint}.{f.Name}", Smt.Fp), mayBeInt: true)
+                : FreshOfType(f.TypeName, $"{hint}.{f.Name}");
         }
         return st;
     }
@@ -422,19 +426,19 @@ internal sealed class SymbolicEncoder
     /// </summary>
     public Dictionary<string, SVal> InitialState(ActorDecl actor)
     {
-        var empty = new Dictionary<string, object?>(StringComparer.Ordinal);
         var st = new Dictionary<string, SVal>(StringComparer.Ordinal);
         foreach (var f in actor.StateFields)
-        {
-            object? v;
-            try { v = ExprEvaluator.Evaluate(f.DefaultValue, empty); }
-            catch (Exception ex) when (ex is InvalidOperationException or OverflowException)
-            {
-                throw new EncodingUnsupportedException($"default of {actor.Name}.{f.Name} fails to evaluate ({ex.Message})");
-            }
-            st[f.Name] = Constant(v, f.TypeName, $"{actor.Name}.{f.Name} default");
-        }
+            st[f.Name] = Constant(EvaluateDefault(actor, f), f.TypeName, $"{actor.Name}.{f.Name} default");
         return st;
+    }
+
+    private static object? EvaluateDefault(ActorDecl actor, StateFieldDecl f)
+    {
+        try { return ExprEvaluator.Evaluate(f.DefaultValue, new Dictionary<string, object?>(StringComparer.Ordinal)); }
+        catch (Exception ex) when (ex is InvalidOperationException or OverflowException)
+        {
+            throw new EncodingUnsupportedException($"default of {actor.Name}.{f.Name} fails to evaluate ({ex.Message})");
+        }
     }
 
     private SVal Constant(object? v, string typeName, string what)
@@ -445,9 +449,7 @@ internal sealed class SymbolicEncoder
         {
             case SSort.Bool when v is bool b: return SVal.Bool(b ? "true" : "false");
             case SSort.Int when v is int i: return SVal.Int(Smt.Int(i));
-            // An int in a double-typed field behaves like the same whole double, except that int arithmetic is checked
-            // (overflow aborts) and `-int.MinValue` stays negative — both already over-approximated for doubles.
-            case SSort.Real when v is int i: return SVal.Real(Smt.Num(i));
+            case SSort.Real when v is int i: return SVal.Real(Smt.Num(i), mayBeInt: true);
             case SSort.Real when v is double or float or decimal: return SVal.Real(Smt.Num(Convert.ToDouble(v, CultureInfo.InvariantCulture)));
             case SSort.Str when v is string s: return SVal.Str(_s.Lit(s));
             case SSort.Set when v is IEnumerable<string> items:
@@ -572,6 +574,8 @@ internal sealed class SymbolicEncoder
                 : $"(and (not (= {sa} {sb})) (not (= {sa} {st})))");
             return SVal.Int(t);
         }
+        if (l.MayBeInt && r.MayBeInt)
+            throw new EncodingUnsupportedException($"'{op}' may use checked Int32 arithmetic on a floating-point field; use a double literal to force promotion");
         return SVal.Real($"({(op == "+" ? "fp.add" : "fp.sub")} RNE {ToDouble(l)} {ToDouble(r)})");
     }
 
@@ -602,7 +606,6 @@ internal sealed class SymbolicEncoder
                     string s => SVal.Str(_s.Lit(s)),
                     null => throw new EncodingUnsupportedException("null literal"),
                     int i => SVal.Int(Smt.Int(i)),
-                    long l when l >= IntMin && l <= IntMax => SVal.Int(Smt.Int(l)),
                     // A non-finite literal (e.g. `1e999`) is a value like any other; using it numerically aborts.
                     var n when ExprEvaluator.IsNumeric(n) => SVal.Real(Smt.Num(Convert.ToDouble(n, CultureInfo.InvariantCulture))),
                     var o => throw new EncodingUnsupportedException($"literal '{o}'")
@@ -643,11 +646,10 @@ internal sealed class SymbolicEncoder
                 // `-oi` is unchecked in C#: -int.MinValue == int.MinValue.
                 if (v.Sort == SSort.Int)
                     return SVal.Int($"(bvneg {v.Term})");
-                // A whole-number Float can be delivered as an int (JSON decoding), and -int.MinValue == int.MinValue.
+                // Keep both signs possible at int.MinValue without excluding NaN on an unevaluated path.
                 var d = ToDouble(v);
-                var neg = Fresh(SSort.Real, "neg").Term;
-                _s.Assert($"(or (fp.eq {neg} (fp.neg {d})) (and (fp.eq {d} {Smt.Num(int.MinValue)}) (fp.eq {neg} {d})))");
-                return SVal.Real(neg);
+                var wrap = Smt.And($"(fp.eq {d} {Smt.Num(int.MinValue)})", _s.Fresh("wrap", "Bool"));
+                return SVal.Real(Smt.Ite(wrap, d, $"(fp.neg {d})"), v.MayBeInt);
             }
 
             case BinaryExpr bin:
@@ -751,16 +753,19 @@ internal sealed class SymbolicEncoder
                 if (a.Sort == SSort.Int && b.Sort == SSort.Int)
                     return SVal.Int($"(ite ({(call.FuncName == "min" ? "bvsle" : "bvsge")} {a.Term} {b.Term}) {a.Term} {b.Term})");
                 var (da, db) = (ToDouble(a), ToDouble(b));
-                return SVal.Real($"(ite ({(call.FuncName == "min" ? "fp.leq" : "fp.geq")} {da} {db}) {da} {db})");
+                return SVal.Real($"(ite ({(call.FuncName == "min" ? "fp.leq" : "fp.geq")} {da} {db}) {da} {db})",
+                    a.MayBeInt && b.MayBeInt);
             }
             case "abs" when args.Count == 1:
             {
                 var a = args[0];
                 if (a.Sort == SSort.Int)
                 {
-                    AbortsWhen($"(= {a.Term} {Smt.Int(IntMin)})"); // Math.Abs(int.MinValue) throws
+                    AbortsWhen($"(= {a.Term} {Smt.Int(int.MinValue)})"); // Math.Abs(int.MinValue) throws
                     return SVal.Int($"(ite (bvslt {a.Term} {Smt.Zero}) (bvneg {a.Term}) {a.Term})");
                 }
+                if (a.MayBeInt)
+                    throw new EncodingUnsupportedException("abs may overflow on a boxed Int32 in a floating-point field");
                 return SVal.Real($"(fp.abs {ToDouble(a)})");
             }
             default:
@@ -984,7 +989,13 @@ internal sealed class SymbolicEncoder
                 return SVal.Record(a.Fields.ToDictionary(kv => kv.Key, kv => MergeVal(c, kv.Value, b.Fields[kv.Key], hint + "." + kv.Key), StringComparer.Ordinal));
             default:
                 var term = _s.Define(hint, Smt.SortName(a.Sort), Smt.Ite(c, a.Term, b.Term));
-                return a.Sort switch { SSort.Bool => SVal.Bool(term), SSort.Int => SVal.Int(term), SSort.Real => SVal.Real(term), _ => SVal.Str(term) };
+                return a.Sort switch
+                {
+                    SSort.Bool => SVal.Bool(term),
+                    SSort.Int => SVal.Int(term),
+                    SSort.Real => SVal.Real(term, a.MayBeInt || b.MayBeInt),
+                    _ => SVal.Str(term)
+                };
         }
     }
 
@@ -1068,6 +1079,10 @@ internal sealed class SymbolicEncoder
             }
         }
         st = ExecBlock(handler.Body, st, "true", ctx);
+        // A subsequent turn starts from FreshState. It cannot forget a representation introduced by a write.
+        foreach (var (field, value) in st.Fields)
+            if (value.MayBeInt && !pre[field].MayBeInt)
+                throw new EncodingUnsupportedException($"assignment may store a boxed Int32 in double-only state field '{field}'");
         var untrusted = _untrusted;
         _untrusted = null;
         // Rollback preserves local state, but can consume a pending message or block progress.
@@ -1262,9 +1277,10 @@ internal sealed class SymbolicEncoder
                         payload[f.Name] = SVal.Unsupported($"field '{em.MsgType}.{f.Name}' has {UnsupportedTypeReason(f.TypeName)}");
                         continue;
                     }
-                    // An Int value in a Float field is fine: int32 behaviour is covered by the double model.
-                    bool ok = v.Sort == declared || (declared == SSort.Real && v.Sort == SSort.Int);
-                    if (!ok) illTyped ??= $"emit {em.MsgType}: field '{f.Name}' is declared {f.TypeName} but receives a {v.Sort} value";
+                    // Contracts must cover the raw outbox value and the double delivered by CoercePayload.
+                    if (declared == SSort.Real && v.Sort == SSort.Int)
+                        v = SVal.Real(ToDouble(v), mayBeInt: true);
+                    if (v.Sort != declared) illTyped ??= $"emit {em.MsgType}: field '{f.Name}' is declared {f.TypeName} but receives a {v.Sort} value";
                     payload[f.Name] = v;
                 }
                 ctx.Emits.Add(new EmitSite(em.MsgType, payload, pc, em.Targets, ctx.Emits.Count, illTyped));
