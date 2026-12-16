@@ -375,6 +375,70 @@ domain Fulfillment from "./domains/fulfillment.aorg" {
 
 Legacy tag-only `assumes: [X]` / `guarantees: [X]` keep working for `aorg verify`; `aorg prove` treats `assumes: [X]` as the predicate of a peer `guarantee X: ...` when one exists, and otherwise reports the tag as not semantically checked.
 
+### Cross-actor conservation
+
+`aorg prove examples/Conservation/transfer.aorg` checks this equation after **every logical kernel step**, not just when queues are empty:
+
+```text
+conservation Balanced: sum(Sender.debited) == sum(Receiver.credited) + in_transit(Credit.amount)
+```
+
+`sum` ranges over all materialized instances of one actor. `in_transit` sums one field of all outstanding **internal** envelopes of that message type, across destinations. It is ghost state, not another runtime counter. Each side is a nonempty `+`-separated list of these terms, with at least one actor field in the equation. The sums are mathematical integers. Keys, payload combinations, interleavings, pending counts and execution length have no exploration bound.
+
+**Proof rule.** Begin with no pending envelopes. Each actor's defaults must independently contribute zero to left minus right, since keys can be created in any order. For each handler the solver chooses arbitrary Int32 fields and input, even values no producer can reach. All untouched keys and envelopes cancel. Compare the signed contribution of the old fields and one consumed message with the new fields and every emitted envelope. A guarded emit captures its arguments *at that statement*, once per target, including repeated targets. Forwarding replaces one envelope with another. The encoder uses checked Int32 `+`/`-`, runtime unary negation and short-circuit conditions; it sign-extends individual terms before computing the local sums. Unlike exploring a fixed mailbox, this argument also covers arbitrarily many transfers to the same key.
+
+**Rejection matters.** A failed `require` or arithmetic error rolls back all writes and staged emits. Retaining the input is a stutter; even discarding it must preserve the equation. A receiver that simply adds the amount can overflow and lose a transfer. The example re-emits it instead. That can repeat forever: the claim proves neither settlement nor fairness. A satisfiable local counterexample is `NOT INDUCTIVE`, not necessarily a reachable bug. The proof does not assume other invariants, bounds or domain contracts.
+
+`aorg prove examples/Conservation/transfer.aorg --emit-smt transfer-smt` exports one SAT/UNSAT pair per claim and handler, including the rollback branch. Replay with `--check-smt transfer-smt`. Replay regenerates the concrete default checks; they are not SMT derivations. A claim with no handler queries cannot be exported. See [Checking SMT artifacts](#checking-smt-artifacts) for the difference between solver replay and independent proof checking.
+
+A block may also declare recurring response or message precedence under distinct names. `verify --backend induction` checks those monitors with whole-model BFS and conservation with induction. Only the bounded results carry trigger counts. `prove` lists unranked monitors as bounded-only; a [ranked response](#ranked-responses) has its own unbounded obligation and fairness assumption, which conservation does not use. A failed bounded monitor prevents certification even if conservation holds.
+
+**Committed effects are outside the conservation fragment.** An `effect` contract anywhere in the organization can reject a turn at commit. `aorg prove` reports the effect obligation separately and marks conservation `UNSUPPORTED`; it cannot issue a partial SMT package or a passing conservation certificate. An effect intent is not a pending message. An effect proof does not establish transport reliability.
+
+**Supported fragment and assumptions:**
+
+- Fixed actor-only code, serial singleton or `Id`-keyed actors, Int32 state/defaults, `Int` and opaque `Id` message fields. Handlers use state assignments, `require`, `if`/`else`, and typed `emit`. Numeric expressions use integer literals, fields, unary minus, `+` and `-`; guards compare numbers and combine booleans. IDs can be routed or copied, not used to branch. No agents, roles, budgets, migration, reentrancy, timers, stash, effects, or actor-local invariants on tracked receivers.
+- External ingress must enforce sender identity and `OrgValueTypes.CoercePayload`. Any externally callable handler needs a leading numeric `require` per `Int` field (for example `require d.amount > 0`, with the field on the left of `<`, `<=`, `>` or `>=`). A missing or null field aborts the untracked input before it can commit. Tracked types cannot be world inputs or accept external senders; every tracked target must be an authorized actor. A missing route is unsupported, never credited as delivery.
+- One logical envelope per committed outbox entry, no transport loss, fabrication or extra deliveries. A retry of the same logical envelope must be deduplicated; a retained message is counted only once. The theorem is about the .NET kernel model, **not** an exactly-once transport, crash recovery, persisted-state upgrade or distributed transaction proof. Unsupported constructs, solver errors and missing proofs do not pass.
+
+**Upgrade every registry writer before the first conservation deployment.** Finish the rollout on all API replicas and upgrade or stop older administrative tools and custom writers, including those that only deploy ordinary bundles. Older writers can replace a protected record without checking compatibility. Do not roll a writer back while the registry contains conservation deployments.
+
+In API mode, conservation bundles scope actor state, outboxes, reminders and ingress to a persistent deployment incarnation. **Use a fresh org ID** when changing a conservation program or its actor store, or switching between ordinary and conservation bundles. `/deploy` and `/upgrade` reject incompatible replacements with HTTP 409 before modifying the registry, so the old deployment retains its balances, queue and receipts. Single-writer backends (including `in_memory`, `json_dir`, Azure Table and Cosmos) also require a fresh ID for changes to deployed bindings. Restarts and pause/resume preserve the registry incarnation; internal cluster deliveries must match it. Drain outstanding work before deleting the old org.
+
+Standalone conservation requires `--cluster none` and fresh storage when changing programs. Standalone rendezvous and Orleans do not scope deliveries and persisted state to a compatible deployment. In API mode, `--cluster rendezvous` requires the same shared PostgreSQL registry on every host. A PostgreSQL registry requires a shared PostgreSQL actor store with distributed turn locking **even with `--cluster none`**: disabling routing does not prevent another host from mounting a deployment. Setting only the deployment's actor bindings does not configure a shared registry. Memory and JSON registries are single-host only.
+
+The control plane pins the resolved PostgreSQL host, port, database, creation schema and a persistent UUID in `autoorg_conservation_store`, not credentials. For `json_dir` it pins the full path and a UUID in `.autoorg-conservation-id` in the actor directory. Back up and restore the marker with the store. Do not clone an identity into an independent store, swap live storage or restore a marker without its data. A missing or mismatched identity on restart leaves that deployment unavailable; other orgs still mount. Restore the original store for reconciliation to retry. The proof assumes reliable logical transport; it does not prove the cluster protocol.
+
+The control plane validates the first mount and changed conservation bindings before saving them, for both `/deploy` and `/upgrade`. Correct invalid bindings and retry under the same ID. If a saved actor store later becomes unavailable, `DELETE /v1/orgs/{orgId}` can retire the saved generation and incarnation without mounting the actor store. A concurrent generation or incarnation change returns HTTP 409 on registries supporting conditional deletion.
+
+Custom registry adapters are treated as potentially shared, even without routing. For conservation they must opt in to both `SupportsConditionalDelete` and `SupportsAtomicConservationSave`. `DeleteIfCurrentAsync` must compare generation and incarnation atomically with removal. Every `SaveAsync`, including ordinary deployments and racing first deployments, must compare the contract and store identity against the current record atomically with publication, rejecting incompatible replacements and preserving the incarnation. Non-deploy updates must also match the current generation and conservation incarnation. Legacy adapters can still serve ordinary orgs.
+
+The JSON registry serializes writes with `.registry-writer.lock`. Separately, one API host holds `.conservation-owner.lock` exclusively until shutdown for the entire registry directory. Other processes cannot mount or mutate conservation deployments (HTTP 503) but can serve ordinary orgs. Use a local filesystem that enforces exclusive file sharing. Never delete either lock file while a server is running.
+
+Shared registries require PostgreSQL actor storage. An enabled conservation inbox must come from that pinned actor binding, not `InboxStoreOverride`. Purging the incarnation clears its receipt secret and keeps a permanent `retired` marker in `autoorg_inbox_scopes`. Admissions and output appends lock the same row through commit: a racing write either precedes the purge and is removed, or is refused or skipped even on a replica with a cached secret.
+
+The registry also pins a credential-free inbox locator. JSON deployments record the absolute actor directory even when inherited from host bindings. Other derived providers use the backend name and pinned store identity; supply credentials for the original destination. Local inbox overrides are identified by a digest of a reserved non-org scope's secret. Actor plugins without an inbox provider record `none`. Custom registries must persist `ConservationInboxLocator` unchanged with the incarnation.
+
+Deletion retires the pinned inbox even if the deleting host has `--ingress-inbox off`. If a required override or inherited remote binding no longer matches, restore the original configuration before retrying `DELETE`; the record stays in the registry. A missing or replaced JSON directory or a file deletion failure instead returns HTTP 202 with `inboxPurgePending: true` after removing the registry record. Restore the original directory or correct the file error while the deleting host is running so it can retry. It will not purge a replacement directory.
+
+**Crash boundary:** the fence takes effect at inbox retirement, not at the earlier registry write. As in [API mode generally](server.md), failed purges retry in memory on each replica. If all replicas restart before the purge commits, the old inbox may remain unpurged. A redeployment gets a distinct scope; it cannot drain the old one. Neither atomic cross-store deletion nor crash recovery of cleanup jobs is part of the proof.
+
+**Archiving a retired deployment.** Durable balances, pending outboxes and reminders remain under the retired incarnation until the operator removes them from storage. Before deleting, stop new ingress, drain work, pause the org and quiesce all writers. Save `OrgDeploymentRecord.InboxScope` from `IOrgRegistryStore.GetAsync(orgId)` and the original bundle; the registry record disappears on deletion. Take a consistent provider snapshot. In-memory stores do not survive shutdown.
+
+To export from a durable snapshot, use the saved scope (not the bare org ID or a redeployment's scope) with the existing .NET store adapters. Here `actorStore` and `reminderStore` read the snapshot, `bundle` is the original bundle, and `archive` is a protected `TextWriter` for the actor JSON lines:
+
+```csharp
+var actors = bundle.Spec.Actors.ToDictionary(a => a.Name);
+var retired = new NamespacedActorStateStore(scope, actorStore);
+foreach (var entry in await retired.LoadAllAsync(actors))
+    await archive.WriteLineAsync(ActorStateCodec.SerializeEntry(entry));
+var reminders = await new NamespacedReminderStore(scope, reminderStore).ListActiveAsync();
+```
+
+Keep the scope, reminders and actor export together. Each actor entry includes its pending batches. For a provider-native export, match the exact `scope + "::"` prefix of the stored actor name (for example, `autoorg_actors.actor_name` in PostgreSQL). Never replay archived batches into a new deployment.
+
+Use `aorg verify` or `aorg build` **with `--backend induction`** to run bounded checks of the other clauses and then discharge conservation. Direct BFS, domain projection, TLA+ and bounded symbolic backends reject the claim. The certificate records it under its verify block as `kind: "conservation"`, `scope: "unbounded"`, `fuzzValidated: false`. It cannot earn `strict_formal`. .NET `DevBfs` requires explicit matching evidence (still unsigned development trust); Python rejects these bundles. The law, IR and abstraction bind the equation, and the contract includes `REQUIRES:conservation-v1:<IR digest>` so older readers cannot silently erase it and different programs cannot hot-swap onto existing state. Specs without claims keep their legacy encoding.
+
 ### Ranked responses
 
 ```aorg
@@ -489,7 +553,7 @@ The tier is derived, never chosen. A certificate is `strict_formal` only when ev
 `aorg build --backend induction` runs `aorg prove` after the bounded checks and records an `induction` engine run plus one property result per obligation, with `scope: "unbounded"` and `engine: "induction"`. Invariant obligations are recorded under each `verify` block that declares the invariant, so they line up with the bounded results; contracts are recorded under their `Domain.Contract` name with kind `guarantee` or `assumption`.
 
 - A `VIOLATED` obligation (a real bug) fails the build.
-- Unsupported, unknown, not-inductive and undischarged state or message obligations are recorded as `skipped`. They are informational and don't block the tier. When induction is requested, an unproved `effect` obligation prevents certificate issuance.
+- Unsupported, unknown, not-inductive and undischarged state, ranked response or message obligations are recorded as `skipped`. With induction requested, an unproved `effect` obligation prevents certification. [Conservation](#cross-actor-conservation) is induction-only: a missing or unproved claim fails the build.
 - Proved invariants, guarantees and assumptions carry `fuzzValidated`: whether the spec fits the structural allow-list used by the [differential soundness fuzzer](#prover-soundness-fuzzing). This is **not** a claim that the particular spec was fuzzed or that testing proves the encoder sound. `fuzzValidatedFragment` is true when at least one obligation was proved and every proved obligation qualifies. The engine's `detail` lists exclusions.
 
 `InductionFuzzFragment` covers one or more keyed or singleton actors (optionally reentrant), optional agent senders, any number of `verify` blocks and domains (including assume/guarantee contracts), explicit non-overlapping message sources, and timer and reminder handlers. State types are `Int`, `Float`, `Double`, `Bool`, `Str`, `Set<Str>` and `Set<Role>`. Message fields are scalar (`Id`, `Int`, `Float`, `Double`, `Decimal`, `Int64`, `Bool`, `Str`, `Hash`); set-valued payloads and enums remain outside the fragment. The generator includes `first`, `unique`, `utility`, `collect` and `protocol` decisions. Statements are limited to `require`, assignment, `if`, `decide`, `judge`, `extern`, `call`, `emit`, `stash_until`, `request_approval`, `append`, `curate`, `escalate`, and scheduling or cancelling timers and reminders.

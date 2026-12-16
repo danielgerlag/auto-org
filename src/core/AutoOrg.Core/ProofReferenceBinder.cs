@@ -25,6 +25,8 @@ public static class ProofReferenceBinder
     public static IReadOnlyList<ProofReferenceError> Analyze(OrgSpec spec, VerifyDecl? scenario = null)
     {
         var errors = new List<ProofReferenceError>();
+        foreach (var duplicate in spec.Messages.GroupBy(m => m.Name, StringComparer.Ordinal).Where(g => g.Count() > 1))
+            errors.Add(new Site(duplicate.First(), duplicate.Key, $"message '{duplicate.Key}'").Error("duplicate message declaration."));
         foreach (var verify in scenario is null ? spec.Verifications : [scenario])
         {
             foreach (var emit in verify.ExternalEmits)
@@ -40,6 +42,8 @@ public static class ProofReferenceBinder
                 errors.AddRange(AnalyzeAssertion(spec, inv, $"verify '{verify.Name}' invariant"));
             foreach (var temporal in verify.Temporals)
                 errors.AddRange(AnalyzeAssertion(spec, temporal, $"verify '{verify.Name}' temporal"));
+            foreach (var claim in verify.ConservationClaims)
+                errors.AddRange(BindConservation(spec, verify, claim));
             foreach (var effect in verify.EffectList)
                 errors.AddRange(AnalyzeEffect(spec, verify, effect));
             foreach (var diagnostic in TemporalBindings.Validate(spec, verify))
@@ -126,6 +130,35 @@ public static class ProofReferenceBinder
                     fn.Params.Select(p => p.Name).Append("result")));
 
         return errors;
+    }
+
+    private static IEnumerable<ProofReferenceError> BindConservation(OrgSpec spec, VerifyDecl verify, ConservationDecl claim)
+    {
+        var site = new Site(claim, $"{verify.Name}.{claim.Name}", $"verify '{verify.Name}' conservation '{claim.Name}'");
+        if (string.IsNullOrWhiteSpace(verify.Name) || verify.Name.Contains('.') ||
+            string.IsNullOrWhiteSpace(claim.Name) || claim.Name.Contains('.') ||
+            spec.Verifications.Count(v => v.Name == verify.Name) > 1 ||
+            verify.ConservationClaims.Count(c => c.Name == claim.Name) != 1 ||
+            verify.EffectList.Any(e => e.Name == claim.Name) ||
+            verify.Invariants.Concat(verify.Temporals).Any(p => p.Name == claim.Name) ||
+            (verify.Responses ?? []).Any(p => p.Name == claim.Name) ||
+            (verify.Precedences ?? []).Any(p => p.Name == claim.Name))
+            yield return site.Error("ambiguous block or property name.");
+
+        var terms = claim.Left.Concat(claim.Right);
+        if (claim.Left.Count == 0 || claim.Right.Count == 0 || !terms.Any(t => !t.InTransit))
+            yield return site.Error("expected two nonempty sums and at least one actor field.");
+        foreach (var t in terms)
+        {
+            bool bound = t.InTransit
+                ? spec.Messages.Where(m => m.Name == t.Owner).ToArray() is [var msg] &&
+                    msg.Fields.Where(f => f.Name == t.Field).ToArray() is [{ TypeName: "Int" }]
+                : spec.Actors.Where(a => a.Name == t.Owner).ToArray() is [var actor] &&
+                    actor.StateFields.Where(f => f.Name == t.Field).ToArray() is [{ TypeName: "Int" }];
+            if (!bound)
+                yield return (site with { Declaration = t }).Error(
+                    $"{t} must reference a unique declared Int {(t.InTransit ? "message" : "state")} field.");
+        }
     }
 
     /// <summary>Resolve a standalone assertion, including a candidate not yet part of a verify block.</summary>

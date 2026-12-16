@@ -155,6 +155,9 @@ public sealed class IngressInbox : IAsyncDisposable
     private byte[]? _secret;
     private volatile bool _stopping;
     private volatile bool _scopeDeleted;
+    private readonly TaskCompletionSource _admissionsDrained = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private readonly CancellationTokenSource _stopAdmissions = new();
+    private int _admissions;
 
     public string Scope { get; }
     public IOrgIngressEngine Engine => _engine;
@@ -213,9 +216,31 @@ public sealed class IngressInbox : IAsyncDisposable
         activity?.SetTag("org.name", Scope);
         activity?.SetTag("org.envelope_id", env.EnvelopeId);
         activity?.SetTag("org.correlation_id", env.CorrelationId);
-        if (_stopping)
+        lock (_admissionsDrained)
+        {
+            if (_stopping)
+                throw Reject(503, IngressRejectedException.ShuttingDown, 1, "The server is shutting down; retry on another replica.", activity);
+            _admissions++;
+        }
+        try
+        {
+            using var admission = CancellationTokenSource.CreateLinkedTokenSource(ct, _stopAdmissions.Token);
+            return await AdmitCoreAsync(submission, activity, admission.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (_stopAdmissions.IsCancellationRequested && !ct.IsCancellationRequested)
+        {
             throw Reject(503, IngressRejectedException.ShuttingDown, 1, "The server is shutting down; retry on another replica.", activity);
+        }
+        finally
+        {
+            lock (_admissionsDrained)
+                if (--_admissions == 0 && _stopping) _admissionsDrained.TrySetResult();
+        }
+    }
 
+    private async Task<IngressAdmitted> AdmitCoreAsync(IngressSubmission submission, Activity? activity, CancellationToken ct)
+    {
+        var env = submission.Envelope;
         // A payload its declared types can't hold (e.g. an Int beyond int32) is the client's error: refuse it before it is queued.
         var msgDecl = _engine.ActiveBundle.Spec.Messages.FirstOrDefault(m => m.Name == env.MsgType);
         if (msgDecl is not null)
@@ -367,9 +392,9 @@ public sealed class IngressInbox : IAsyncDisposable
     /// </summary>
     public async Task<int> DeleteScopeAsync(CancellationToken ct = default)
     {
-        _stopping = true;
         Dispatcher.Paused = true;
-        await Dispatcher.StopAsync(TimeSpan.Zero).ConfigureAwait(false);
+        await StopAsync(TimeSpan.Zero).ConfigureAwait(false);
+        await _admissionsDrained.Task.WaitAsync(ct).ConfigureAwait(false);
         int ended;
         try { ended = await Store.DeleteScopeAsync(Scope, ct).ConfigureAwait(false); }
         finally
@@ -463,13 +488,25 @@ public sealed class IngressInbox : IAsyncDisposable
     /// <summary>Stops admitting, then stops the dispatcher, releasing leases it could not finish within <paramref name="grace"/>.</summary>
     public async Task StopAsync(TimeSpan grace)
     {
-        _stopping = true;
-        await Dispatcher.StopAsync(grace).ConfigureAwait(false);
+        lock (_admissionsDrained)
+        {
+            if (!_stopping && _admissions > 0) _stopAdmissions.CancelAfter(grace);
+            _stopping = true;
+            if (_admissions == 0) _admissionsDrained.TrySetResult();
+        }
+        // Start the dispatcher grace period immediately. An uncooperative store must still
+        // finish before deletion or disposal, but cannot hold up the host's stopping callback.
+        var stopping = Dispatcher.StopAsync(grace);
+        if (!_admissionsDrained.Task.IsCompleted)
+            await Task.WhenAny(_admissionsDrained.Task, Task.Delay(grace)).ConfigureAwait(false);
+        await stopping.ConfigureAwait(false);
     }
 
     public async ValueTask DisposeAsync()
     {
         await StopAsync(TimeSpan.FromSeconds(3)).ConfigureAwait(false);
+        await _admissionsDrained.Task.ConfigureAwait(false);
+        _stopAdmissions.Dispose();
         _engine.DeliverExternalOutput -= _outputHook;
         foreach (var w in _waiters.Values) w.TrySetResult(null);
         if (_ownsStore && Store is IDisposable d) d.Dispose();

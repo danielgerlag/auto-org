@@ -783,7 +783,7 @@ aorg-server --mode api \
 | `POST /v1/orgs/{orgId}/diff` | Admin (`:8081`) | Classify a candidate `.aorg` / bundle against the active version (`NO_SEMANTIC_CHANGE`, `HOT_SWAP_SAFE`, `MIGRATION_SAFE`, `REDEPLOY_REQUIRED`) |
 | `POST /v1/orgs/{orgId}/upgrade` | Admin (`:8081`) | Zero-downtime live upgrade (`policy: "migrate_in_place"` or `"drain_in_flight"`), bumping `generation` and notifying peers (`409` on incompatible contract) |
 | `POST /v1/orgs/{orgId}/pause` / `resume` | Admin (`:8081`) | Pause (`503` on ingress, or `202` buffering with the inbox and `accept_while_paused`) or resume an org across the cluster |
-| `DELETE /v1/orgs/{orgId}` | Admin (`:8081`) | Unmount and remove an org from the registry (with the inbox: open entries end `dead(org_deleted)` and its inbox scope is purged) |
+| `DELETE /v1/orgs/{orgId}` | Admin (`:8081`) | Unmount and remove an org from the registry. Open inbox entries end `dead(org_deleted)` and the scope is purged. For [conservation deployments](verification.md#cross-actor-conservation), HTTP 202 with `inboxPurgePending: true` means the record was removed but inbox cleanup still needs to finish. |
 | `POST /v1/orgs/{orgId}/ingress/{target}/{msgType}` | Public (`:8080`) | Per-org external ingress with version fencing, 1 MiB body limit (`413`), anti-spoofing (`403`), and `{orgId}::` Rendezvous forwarding |
 | `GET /v1/orgs/{orgId}/inbox/{receiptId}` | Public (`:8080`) and Admin | Per-org inbox receipt (unless `[ingress] inbox = "off"`) |
 | `GET /v1/orgs/{orgId}/inbox`, `/inbox/stats`, `POST .../inbox/{envelopeId}/requeue\|cancel`, `DELETE .../inbox/{envelopeId}` | Admin (`:8081`) | Per-org inbox administration |

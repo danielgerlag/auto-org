@@ -1553,6 +1553,8 @@ public sealed class AorgParser
                 var subTokens = Tokenize(subSource);
                 var subDir = Path.GetDirectoryName(resolved);
                 sub = new AorgParser(subTokens, subDir, _rootDirectory, _importStack, resolved).ParseOrg();
+                if (sub.Verifications.Any(v => v.ConservationClaims.Count > 0))
+                    throw new FormatException($"Domain '{name}' contains a conservation claim. Declare it in the root org's verify block so it covers all actors.");
                 if (sub.Verifications.Any(v => v.HasMonitors))
                     throw new FormatException($"Domain '{name}' cannot import recurring response or precedence claims. Verify the module directly with BFS.");
                 if (sub.Verifications.Any(v => v.EffectList.Count > 0))
@@ -1809,6 +1811,7 @@ public sealed class AorgParser
         var extEmits = new List<ExternalEmitSpec>();
         var invariants = new List<NamedAssertion>();
         var temporals = new List<NamedAssertion>();
+        var conservations = new List<ConservationDecl>();
         var effects = new List<EffectAssertion>();
         var responses = new List<ResponseAssertion>();
         var precedences = new List<PrecedenceAssertion>();
@@ -1816,7 +1819,15 @@ public sealed class AorgParser
         while (Peek().Text != "}")
         {
             var itemStart = Peek();
-            if (Match("effect"))
+            if (Match("conservation"))
+            {
+                var claim = ExpectIdent();
+                Expect(":");
+                var left = ParseConservationSum();
+                Expect("==");
+                conservations.Add(Mark(new ConservationDecl(claim, left, ParseConservationSum()), itemStart));
+            }
+            else if (Match("effect"))
                 effects.Add(Mark(ParseEffectAssertion(), itemStart));
             else if (Match("temporal"))
             {
@@ -1916,9 +1927,28 @@ public sealed class AorgParser
         Expect("}");
         return Mark(new VerifyDecl(name, bounds, extEmits, invariants, temporals, effects.Count == 0 ? null : effects)
         {
+            Conservations = conservations.Count == 0 ? null : conservations,
             Responses = responses.Count == 0 ? null : responses,
             Precedences = precedences.Count == 0 ? null : precedences
         }, verifyStart);
+    }
+
+    private List<ConservationTerm> ParseConservationSum()
+    {
+        var terms = new List<ConservationTerm>();
+        do
+        {
+            var start = Peek();
+            bool transit = Match("in_transit");
+            if (!transit) Expect("sum");
+            Expect("(");
+            var owner = ExpectIdent();
+            Expect(".");
+            var field = ExpectIdent();
+            Expect(")");
+            terms.Add(Mark(new ConservationTerm(owner, field, transit), start));
+        } while (Match("+"));
+        return terms;
     }
 
     private EffectAssertion ParseEffectAssertion()

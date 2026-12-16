@@ -15,6 +15,7 @@ from autoorg_core.bundle import (
     compute_contract_sha256,
     verify_bundle_integrity,
 )
+from autoorg_core.kernel import PythonOrgStepKernel
 from autoorg_core.proof import (
     canonical_json,
     canonical_sha256,
@@ -41,6 +42,37 @@ def _signed_bundle() -> dict:
 
 def _trusted() -> list[str]:
     return [PUBKEY.read_text(encoding="utf-8")]
+
+
+def test_unsupported_conservation_cannot_be_ignored_even_without_proof_policy() -> None:
+    bundle = _signed_bundle()
+    bundle["ir"]["verifications"][0]["conservations"] = [{"name": "Balanced"}]
+    with pytest.raises(OrgBundleIntegrityError, match="Conservation"):
+        verify_bundle_integrity(bundle, ProofPolicy.UNSAFE_UNVERIFIED)
+    with pytest.raises(OrgBundleIntegrityError, match="Conservation"):
+        PythonOrgStepKernel(bundle)
+    allowed, reason = can_hot_swap(bundle, _signed_bundle())
+    assert not allowed and "Conservation" in reason
+
+
+@pytest.mark.parametrize("key", ["verifications", "conservations"])
+def test_direct_kernel_rejects_noncanonical_claim_keys(key: str) -> None:
+    bundle = _signed_bundle()
+    ir = bundle["ir"]
+    block = ir["verifications"][0]
+    block["conservations"] = [{"name": "Balanced"}]
+    obj = ir if key == "verifications" else block
+    obj[key.upper()] = obj.pop(key)
+    with pytest.raises(OrgBundleIntegrityError, match=key):
+        PythonOrgStepKernel(bundle)
+
+
+@pytest.mark.parametrize("malformed", [None, {}, "bad", [None], [42]])
+def test_malformed_verifications_reject_hot_swap(malformed) -> None:
+    candidate = _signed_bundle()
+    candidate["ir"]["verifications"] = malformed
+    allowed, reason = can_hot_swap(_signed_bundle(), candidate)
+    assert not allowed and "verifications" in reason
 
 
 def _signed_cert(bundle: dict) -> dict:

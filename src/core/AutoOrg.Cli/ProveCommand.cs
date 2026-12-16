@@ -15,7 +15,7 @@ internal static class ProveCommand
         "  [--emit-smt <new-dir> | --check-smt <dir>] [--alethe]\n" +
         "  Export or replay direct proofs (no lemma search). --alethe requires flat UNSAT refutations checked\n" +
         "  by Carcara (cvc5 also required on PATH for export). SAT checks always use solver replay.\n" +
-        "  Unbounded proofs: per-actor invariants, ranked responses under fair_delivery, irreversible effect contracts\n" +
+        "  Unbounded proofs: per-actor invariants, conservation, ranked responses under fair_delivery, irreversible effect contracts\n" +
         "  and assume/guarantee messages via Z3, cvc5, Python z3-solver or AORG_SMT_SOLVER. Use BFS for approved_by.\n" +
         "  CTIs come with solver-checked strengthening lemmas; --propose-cmd pipes CTIs (JSON on stdin) to an external\n" +
         "  proposer (e.g. an LLM script) whose one-expression-per-line output is solver-checked, never trusted.";
@@ -55,6 +55,8 @@ internal static class ProveCommand
             if (report.Passed)
                 stderr.WriteLine($"[SMT] {(export ? "Exported" : "Checked")} {dir}: " +
                     (alethe ? "SAT replay and Carcara-checked Alethe UNSAT proofs." : "solver replay only, not proof checking."));
+            else if (report.Obligations.Any(o => o.Kind == "conservation" && !o.Holds))
+                stderr.WriteLine("[SMT] No artifact accepted: conservation requires a direct proof for every handler.");
             else if (report.Obligations.Any(o => o.Kind == "effect" && o.Status == InductionStatus.Unsupported))
                 stderr.WriteLine("[SMT] Unsupported effect obligation; no standalone package exported or verified. Use BFS for finite evidence.");
             else
@@ -75,6 +77,7 @@ internal static class ProveCommand
 
     public static void PrintReport(OrgSpec spec, InductionReport report, InductionOptions options, TextWriter stdout, TextWriter stderr, CliTheme t, CliTheme et)
     {
+        bool conservation = spec.Verifications.Any(v => v.ConservationClaims.Count > 0);
         if (!report.SolverAvailable)
         {
             if (report.Obligations.Any(o => o.Kind == "binding"))
@@ -85,7 +88,8 @@ internal static class ProveCommand
             }
             stderr.WriteLine($"{et.Fail("[PROVE]")}  UNAVAILABLE — {report.Obligations.FirstOrDefault()?.Detail}");
             AssuranceReport.Unavailable(stderr, spec);
-            stderr.WriteLine(et.Dim("  Nothing was proven unboundedly (this is not a pass). Bounded checks: `aorg verify`."));
+            stderr.WriteLine(et.Dim("  Nothing was proven unboundedly (this is not a pass)." +
+                (conservation ? " Conservation has no bounded fallback." : " Bounded checks: `aorg verify`.")));
             return;
         }
         stdout.WriteLine($"{t.Cyan("[PROVE]")}  {t.Bold(report.OrgName)} — unbounded proofs {t.Dim($"(solver: {report.Solver})")}");
@@ -93,10 +97,15 @@ internal static class ProveCommand
         AssuranceReport.DeclaredAssumptions(stdout, spec);
         stdout.WriteLine($"  Solver timeout={options.TimeoutMs}ms; counterexample search depth={options.BmcDepth} (not a proof bound).");
         if (report.OutsideFragmentReasons.Count > 0)
-            stdout.WriteLine($"  Outside the fuzz-validated fragment: {string.Join("; ", report.OutsideFragmentReasons)}. Check finite scope with `aorg verify`.");
+            stdout.WriteLine($"  Outside the fuzz-validated fragment: {string.Join("; ", report.OutsideFragmentReasons)}." +
+                (conservation ? " Conservation has no bounded fallback." : " Check finite scope with `aorg verify`."));
         foreach (var o in report.Obligations)
         {
-            var tag = o.Kind switch { "invariant" => "[INDUCT]", "effect" => "[EFFECT]", "ranked_response" => "[RANK]  ", "guarantee" => "[GUAR]  ", "assumption" => "[ASSUME]", _ => "[PROVE] " };
+            var tag = o.Kind switch
+            {
+                "invariant" => "[INDUCT]", "effect" => "[EFFECT]", "ranked_response" => "[RANK]  ",
+                "guarantee" => "[GUAR]  ", "assumption" => "[ASSUME]", "conservation" => "[CONSERVE]", _ => "[PROVE] "
+            };
             var label = AssuranceReport.Label(o.Status);
             var status = o.Status switch
             {
@@ -106,14 +115,14 @@ internal static class ProveCommand
             };
             stdout.WriteLine($"{t.Cyan(tag)} {t.Bold(o.Subject)}: {status} {t.Dim(o.Detail)}");
             if (o.Covers is { Count: > 0 }) stdout.WriteLine($"  Declarations: {string.Join(", ", o.Covers)}");
-            if (!o.Holds) stdout.WriteLine($"  {AssuranceReport.NextAction(o.Status, o.Ranking)}");
+            if (!o.Holds) stdout.WriteLine($"  {AssuranceReport.NextAction(o.Status, o.Kind)}");
             var extra = InductiveInvariantProver.FormatObligation(o);
             if (extra.Length > 0) stdout.Write(extra);
         }
         foreach (var b in report.BoundedOnly)
             stdout.WriteLine($"{t.Cyan("[BOUNDED]")} {t.Dim(b)}");
         if (report.BoundedOnly.Count > 0)
-            stdout.WriteLine("  Induction did not check these properties; use `aorg verify` for their finite results.");
+            stdout.WriteLine($"  Induction did not check these properties; use `aorg verify{(conservation ? " --backend induction" : "")}` for their finite results.");
         foreach (var n in report.Notes)
             stdout.WriteLine($"{t.Cyan("[NOTE]")}   {t.Dim(n)}");
 

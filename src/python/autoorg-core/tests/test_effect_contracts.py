@@ -1,6 +1,7 @@
 """Effect assertions are checked against committed requests and the final candidate turn."""
 import pytest
 
+from autoorg_core.bundle import OrgBundleIntegrityError
 from autoorg_core.kernel import OrgEnvelope, PythonOrgStepKernel, effect_hash, eval_expr
 from autoorg_core.migration import migrate_actor_state
 from autoorg_core.tck_adapter import handle_tck_request
@@ -45,6 +46,13 @@ def turn(kernel, state, msg="Direct", *, sender="Role", key="T1", envelope_id="e
 def rejected(step):
     assert step["outcome"] == "contract_violation" and step["code"] == "EFFECT_VIOLATION", step
     assert "outbox" not in step and "state" not in step
+
+
+def test_effect_support_does_not_silently_enable_conservation():
+    bundle = contracts()
+    bundle["ir"]["verifications"][0]["conservations"] = [{"name": "Balance"}]
+    with pytest.raises(OrgBundleIntegrityError, match="Conservation"):
+        PythonOrgStepKernel(bundle)
 
 
 def test_hash_vector_utf8_framing_and_types():

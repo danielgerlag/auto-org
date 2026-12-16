@@ -36,6 +36,8 @@ public static class ProofCertifier
             throw new ArgumentException($"Unsupported backend '{backend}'. Expected {string.Join(", ", Backends)}.", nameof(backend));
 
         var failures = new List<string>();
+        if (spec.Verifications.Any(v => v.ConservationClaims.Count > 0) && backend != "induction")
+            failures.Add(ConservationDecl.RequiresInduction);
         foreach (var d in StaticAnalyzer.Analyze(spec).Where(d => d.Severity == "ERROR"))
             failures.Add($"[{d.Severity}] {d.Code}: {d.Message}");
         if (failures.Count > 0) return new(null, failures);
@@ -61,10 +63,10 @@ public static class ProofCertifier
 
         foreach (var v in spec.Verifications)
         {
-
+            var bounded = v.BoundedPart();
             if (spec.Domains.Count > 0)
             {
-                var comp = CompositionalVerifier.Verify(spec, v);
+                var comp = CompositionalVerifier.Verify(spec, bounded);
                 if (!comp.Passed)
                 {
                     var reason = comp.UnsupportedReason ?? $"unmatched assumptions [{string.Join(", ", comp.UnmatchedAssumptions)}]";
@@ -75,7 +77,7 @@ public static class ProofCertifier
             }
 
             progress?.Invoke($"Model checking {v.Name} (BFS)...");
-            var rep = OrgModelChecker.Verify(spec, v);
+            var rep = OrgModelChecker.Verify(spec, bounded);
             truncated |= rep.FailureKind == "StateLimitExceeded";
             if (!rep.Passed)
             {
@@ -154,15 +156,24 @@ public static class ProofCertifier
                 failures.Add($"[INDUCTION FAIL] {violated.Subject}: {violated.Detail}");
                 return new(null, failures) { FailedInduction = report };
             }
-            foreach (var verify in spec.Verifications)
-                foreach (var effect in verify.EffectList)
+            foreach (var block in spec.Verifications)
+            {
+                foreach (var claim in block.ConservationClaims)
                 {
-                    var subject = $"{verify.Name}.{effect.Name}";
+                    var subject = $"{block.Name}.{claim.Name}";
+                    var proof = report.Obligations.FirstOrDefault(o => o.Kind == "conservation" && o.Subject == subject);
+                    if (proof?.Holds != true)
+                        failures.Add($"[CONSERVATION FAIL] {subject}: {proof?.Detail ?? "no proof (SMT unavailable)"}");
+                }
+                foreach (var effect in block.EffectList)
+                {
+                    var subject = $"{block.Name}.{effect.Name}";
                     var obligation = report.Obligations.FirstOrDefault(o => o.Kind == "effect" && o.Subject == subject);
                     if (obligation?.Holds == true) continue;
                     failures.Add($"[INDUCTION FAIL] {subject}: {obligation?.Detail ?? "missing effect obligation"}");
-                    return new(null, failures) { FailedInduction = report };
                 }
+            }
+            if (failures.Count > 0) return new(null, failures) { FailedInduction = report };
             inductionRun = RecordInduction(report, properties);
         }
 

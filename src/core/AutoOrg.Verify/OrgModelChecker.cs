@@ -105,6 +105,8 @@ public static partial class OrgModelChecker
     {
         if (ProofReferenceBinder.Analyze(spec, verify).FirstOrDefault() is { } error)
             return new(verify.Name, false, 0, 0, 0, error.ToString(), "InvalidProofReference", null);
+        if (verify.ConservationClaims.Count > 0)
+            return new(verify.Name, false, 0, 0, 0, ConservationDecl.RequiresInduction, "Unsupported", null);
 
         var cov = new CoverageTracker(spec, verify);
         var rep = VerifyCore(spec, verify, maxStates, maxStatesCap, cov, observe);

@@ -115,11 +115,12 @@ class Verifier:
                 self.run(f"counterexample:{relative}", self.cli + ["verify", str(spec)],
                          expected=("HashIntegrityInProd",), code=1)
                 continue
-            if not self.run(f"verify:{relative}", self.cli + ["verify", str(spec)],
+            backend = ["--backend", "induction"] if spec == ROOT / "examples/Conservation/transfer.aorg" else []
+            if not self.run(f"verify:{relative}", self.cli + ["verify", str(spec), *backend],
                             expected=("[OK]",)):
                 continue
             output = self.work / f"{spec.parent.name}-{spec.stem}.orgir.json"
-            if not self.run(f"bundle:{relative}", self.cli + ["build", str(spec), "-o", str(output)]):
+            if not self.run(f"bundle:{relative}", self.cli + ["build", str(spec), "-o", str(output), *backend]):
                 continue
             built = json.loads(output.read_text())
             shipped = list(spec.parent.rglob(f"{spec.stem}.orgir.json"))

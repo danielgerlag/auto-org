@@ -1034,6 +1034,8 @@ internal sealed class SymbolicEncoder
     /// Symbolically executes <paramref name="handler"/> from <paramref name="pre"/>. Rolled-back turns (failed
     /// `require`/`stash_until`/`ensures`, ExternalIrreversible calls binding a result) leave state unchanged, so the
     /// encoding asserts their negation under <paramref name="guard"/> and only committed executions remain.
+    /// With <paramref name="pruneAborts"/> false, failed requires and evaluation errors remain explicit
+    /// for progress and conservation checks (neither fragment permits stash or pre-commit effects).
     /// For reentrant handlers, <paramref name="yieldState"/> supplies the arbitrary committed state the turn is
     /// rebased onto at each suspension point (judge / extern / pre-commit tool call).
     /// </summary>
@@ -1068,7 +1070,7 @@ internal sealed class SymbolicEncoder
         st = ExecBlock(handler.Body, st, "true", ctx);
         var untrusted = _untrusted;
         _untrusted = null;
-        // Rollback preserves safety, but a progress proof must rule it out, not prune it.
+        // Rollback preserves local state, but can consume a pending message or block progress.
         var aborts = Smt.Or(_aborts);
         if (pruneAborts)
             foreach (var a in _aborts) _s.Assert(Smt.Not(a));
@@ -1128,7 +1130,7 @@ internal sealed class SymbolicEncoder
         switch (stmt)
         {
             case RequireStmt req:
-                Assume(ctx, pc, ToBool(Encode(req.Condition, env)));
+                AbortsWhen(Smt.Not(ToBool(Encode(req.Condition, env))));
                 return st;
 
             case StashUntilStmt su:

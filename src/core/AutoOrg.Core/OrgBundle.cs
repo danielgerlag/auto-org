@@ -74,6 +74,26 @@ public sealed record OrgBundle(
         Converters = { new FloatPreservingDoubleConverter() }
     };
 
+    private static readonly JsonSerializerOptions ConservationIrOptions = new(ManifestJsonOptions)
+    {
+        Converters = { new CanonicalLiteralConverter() }
+    };
+
+    // Object-valued literals and bounds must have their .aorg runtime types before hashing.
+    // JSON would otherwise erase the difference between checked Int32 and a boxed Int64.
+    private sealed class CanonicalLiteralConverter : JsonConverter<object>
+    {
+        public override object Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options) =>
+            throw new NotSupportedException("Only used to write the conservation IR digest.");
+
+        public override void Write(Utf8JsonWriter writer, object value, JsonSerializerOptions options)
+        {
+            if (value is not (int or double or string or bool))
+                throw new OrgBundleIntegrityException($"Noncanonical conservation literal: {value.GetType().Name}.");
+            JsonSerializer.Serialize(writer, value, value.GetType(), options);
+        }
+    }
+
     /// <summary>
     /// Writes every double with a fractional part or exponent (<c>2.0</c>, never <c>2</c>), so a `Float` literal reads back
     /// as a double in both runtimes (.NET <see cref="NormalizeSpec"/> and Python <c>json.loads</c> tell numbers apart by
@@ -137,6 +157,11 @@ public sealed record OrgBundle(
                 .Append(string.Join(",", fn.Params.Select(p => $"{p.Name}:{p.TypeName}")))
                 .Append(")->").Append(fn.ReturnType).Append(newline);
 
+        // Older readers must fail closed. A different IR also needs a fresh deployment: the proof starts
+        // from defaults and an empty outbox, not the state and in-flight messages of an older program.
+        if (spec.Verifications.Any(v => v.ConservationClaims.Count > 0))
+            contractCanonical.Append("REQUIRES:conservation-v1:").Append(ComputeIrSha256(spec)).Append(newline);
+
         var lawCanonical = new StringBuilder();
         lawCanonical.Append("VERSION:").Append(spec.Version).Append(newline);
         foreach (var m in spec.Memories.OrderBy(x => x.Name, StringComparer.Ordinal))
@@ -181,6 +206,8 @@ public sealed record OrgBundle(
             lawCanonical.Append("VER:").Append(v.Name).Append(':')
                 .Append(string.Join(";", v.Invariants.Select(i => $"{i.Name}:{LawCanonical.Expr(i.Predicate)}")))
                 .Append('|').Append(string.Join(";", v.Temporals.Select(t => $"{t.Name}:{LawCanonical.Expr(t.Predicate)}"))).Append(newline);
+            foreach (var claim in v.ConservationClaims)
+                lawCanonical.Append("CONSERVATION:").Append(v.Name).Append(':').Append(claim.Name).Append(':').Append(claim).Append(newline);
             foreach (var e in v.EffectList)
                 lawCanonical.Append("EFFECT:").Append(e.Name).Append(':').Append(e.ActorName).Append(':')
                     .Append(e.ToolName).Append('.').Append(e.OpName).Append('(').Append(string.Join(",", e.Arguments)).Append("):")
@@ -231,7 +258,8 @@ public sealed record OrgBundle(
     }
 
     /// <summary>Canonical SHA-256 of the spec's serialized IR (what a manifest's <c>ir</c> field carries).</summary>
-    public static string ComputeIrSha256(OrgSpec spec) => CanonicalJson.Sha256(JsonSerializer.SerializeToElement(spec, ManifestJsonOptions));
+    public static string ComputeIrSha256(OrgSpec spec) => CanonicalJson.Sha256(JsonSerializer.SerializeToElement(spec,
+        spec.Verifications.Any(v => v.ConservationClaims.Count > 0) ? ConservationIrOptions : ManifestJsonOptions));
 
     /// <summary>
     /// Legacy canonical SHA-256 of <paramref name="spec"/>'s IR with CRLF line endings in agent directives, as Windows
@@ -336,6 +364,48 @@ public sealed record OrgBundle(
 
         if (policy == ProofPolicy.UnsafeUnverified) return null;
 
+        if (Spec.Verifications.Any(v => v.ConservationClaims.Count > 0))
+        {
+            if (Spec.Verifications.Any(v => v.EffectList.Count > 0))
+                throw new OrgBundleIntegrityException(ConservationDecl.EffectsUnsupported);
+            if (policy == ProofPolicy.StrictFormal)
+                throw new OrgBundleIntegrityException("Conservation is not eligible for strict_formal.");
+            var (ir, abstraction) = GetProofDigests();
+            if (Attestation?.Certificate is not { Passed: true } evidence ||
+                evidence.IrSha256 != ir || evidence.AbstractionSha256 != abstraction ||
+                evidence.Engines is null || evidence.Engines.Any(e => e is null) ||
+                evidence.Properties is null || evidence.Properties.Any(p => p is null) ||
+                evidence.Engines.Where(e => e.Name == "induction").ToArray() is not
+                    [{ Completed: true, Passed: true, FuzzValidatedFragment: false }])
+                throw new OrgBundleIntegrityException("Conservation needs an induction certificate for this exact IR.");
+            var bounded = evidence.Properties.Where(p => p.IsBoundedClaim).ToArray();
+            if (!evidence.Exhaustive || evidence.Coverage is not { Truncated: false } coverage ||
+                evidence.Engines.Where(e => e.Name == "bfs").ToArray() is not [{ Completed: true, Passed: true, Exhaustive: true } bfs] ||
+                coverage.VerifyBlocks != Spec.Verifications.Count || coverage.ExploredStates < 0 || coverage.TransitionsExplored < 0 ||
+                coverage.ExploredStates != bfs.StatesExplored || coverage.TransitionsExplored != bfs.TransitionsExplored ||
+                coverage.PropertiesChecked != bounded.Length ||
+                coverage.PropertiesProved != bounded.Count(p => p.Result == ProofPropertyResults.Proved) ||
+                !MatchesBoundedClaims(evidence) || bounded.Any(p => p.Engine != "bfs" ||
+                    p.Scope is not (null or ProofScopes.Bounded) ||
+                    p.Result is not (ProofPropertyResults.Proved or ProofPropertyResults.Vacuous)))
+                throw new OrgBundleIntegrityException("Bounded property results do not match the verify claims in the IR.");
+            if (!MatchesRankedClaims(evidence) || evidence.Properties.Any(p => p.Kind == "ranked_response" &&
+                (!p.IsUnbounded || p.Engine != "induction" || p.TriggerCount is not null || p.HoldsInitially is not null ||
+                 p is not ({ Result: ProofPropertyResults.Proved, InductionStatus: "Proved", FuzzValidated: false } or
+                     { Result: ProofPropertyResults.Skipped, InductionStatus: "Unknown" or "Unsupported" or "NotInductive", FuzzValidated: null }))))
+                throw new OrgBundleIntegrityException("Ranked response results do not match the verify claims in the IR.");
+            var outstanding = Spec.Verifications.SelectMany(v => v.ConservationClaims.Select(c => (v.Name, c.Name))).ToHashSet();
+            foreach (var proof in evidence.Properties.Where(p => p.Kind == "conservation"))
+            {
+                if (!outstanding.Remove((proof.Verify, proof.Name)) ||
+                    proof is not { Engine: "induction", IsUnbounded: true, Result: ProofPropertyResults.Proved,
+                        FuzzValidated: false, InductionStatus: "Proved", Ranking: null, TriggerCount: null, HoldsInitially: null })
+                    throw new OrgBundleIntegrityException($"Invalid or duplicate conservation proof for {proof.Verify}.{proof.Name}.");
+            }
+            if (outstanding.Count > 0)
+                throw new OrgBundleIntegrityException("Missing conservation proof for a declared claim.");
+        }
+
         if (policy == ProofPolicy.StrictFormal)
         {
             ProofTrustOptions effective;
@@ -434,6 +504,8 @@ public sealed record OrgBundle(
         string? minVerifierVersion)
     {
         var errors = new List<string>();
+        if (Spec.Verifications.Any(v => v.ConservationClaims.Count > 0))
+            errors.Add("Conservation is not eligible for strict_formal.");
         if (!string.Equals(cert.OrgName, Spec.Name, StringComparison.Ordinal)) errors.Add($"issued for org '{cert.OrgName}'");
         if (!string.Equals(cert.ContractSha256, contractSha256, StringComparison.Ordinal)) errors.Add("contract_sha256 mismatch");
         if (!string.Equals(cert.LawSha256, lawSha256, StringComparison.Ordinal)) errors.Add("law_sha256 mismatch");
@@ -463,34 +535,39 @@ public sealed record OrgBundle(
                     && p.Scope == ProofScopes.Bounded && p.Engine == "bfs" && p.Result == ProofPropertyResults.Proved))
                     errors.Add($"missing bounded effect proof for {v.Name}.{effect.Name}");
         errors.AddRange(cert.StrictFormalBlockers());
+        if ((Spec.Verifications.Any(v => v.HasMonitors || v.EffectList.Count > 0) ||
+            (cert.Properties ?? []).Any(p => p?.Kind is "response" or "precedence" or "effect"))
+            && !MatchesBoundedClaims(cert))
+            errors.Add("bounded property results do not match the verify claims in the IR");
         if (Spec.Verifications.Any(v => (v.Responses ?? []).Any(r => r is { Ranking: not null, WithinSteps: not null })))
             errors.Add("ranked responses cannot have step deadlines");
-        if ((cert.Engines ?? []).Any(e => e is { Name: "induction", Completed: true }) ||
-            (cert.Properties ?? []).Any(p => p?.Kind == "ranked_response"))
-        {
-            var expected = Spec.Verifications.SelectMany(v => (v.Responses ?? [])
-                .Where(r => r.Ranking is not null).Select(r => (v.Name, r.Name, r.Ranking)));
-            var ranked = (cert.Properties ?? []).Where(p => p?.Kind == "ranked_response").Select(p => (p.Verify, p.Name, p.Ranking));
-            if (!expected.CountBy(c => c).ToHashSet().SetEquals(ranked.CountBy(c => c)))
-                errors.Add("ranked response results do not match the verify claims in the IR");
-        }
-        if (Spec.Verifications.Any(v => v.HasMonitors || v.EffectList.Count > 0) ||
-            (cert.Properties ?? []).Any(p => p?.Kind is "response" or "precedence" or "effect"))
-        {
-            // A signer could omit a result and lower the coverage totals and bounds to agree. Start from the IR.
-            var claims = Spec.Verifications.SelectMany(v => v.Invariants.Select(i => (v.Name, "invariant", i.Name))
-                .Concat(v.Temporals.Select(t => (v.Name, "temporal", t.Name)))
-                .Concat(v.EffectList.Select(e => (v.Name, "effect", e.Name)))
-                .Concat((v.Responses ?? []).Select(r => (v.Name, "response", r.Name)))
-                .Concat((v.Precedences ?? []).Select(p => (v.Name, "precedence", p.Name))));
-            var results = (cert.Properties ?? [])
-                .Where(p => p is { IsBoundedClaim: true })
-                .Select(p => (p.Verify, p.Kind, p.Name));
-            if (cert.Coverage?.VerifyBlocks != Spec.Verifications.Count ||
-                !claims.CountBy(c => c).ToHashSet().SetEquals(results.CountBy(c => c)))
-                errors.Add("bounded property results do not match the verify claims in the IR");
-        }
+        if (((cert.Engines ?? []).Any(e => e is { Name: "induction", Completed: true }) ||
+            (cert.Properties ?? []).Any(p => p?.Kind == "ranked_response")) && !MatchesRankedClaims(cert))
+            errors.Add("ranked response results do not match the verify claims in the IR");
         return errors;
+    }
+
+    private bool MatchesRankedClaims(ProofCertificate cert)
+    {
+        var expected = Spec.Verifications.SelectMany(v => (v.Responses ?? [])
+            .Where(r => r.Ranking is not null).Select(r => (v.Name, r.Name, r.Ranking)));
+        var ranked = (cert.Properties ?? []).Where(p => p?.Kind == "ranked_response").Select(p => (p.Verify, p.Name, p.Ranking));
+        return expected.CountBy(c => c).ToHashSet().SetEquals(ranked.CountBy(c => c));
+    }
+
+    private bool MatchesBoundedClaims(ProofCertificate cert)
+    {
+        // A signer could omit a result and lower the coverage totals and bounds to agree. Start from the IR.
+        var claims = Spec.Verifications.SelectMany(v => v.Invariants.Select(i => (v.Name, "invariant", i.Name))
+            .Concat(v.Temporals.Select(t => (v.Name, "temporal", t.Name)))
+            .Concat(v.EffectList.Select(e => (v.Name, "effect", e.Name)))
+            .Concat((v.Responses ?? []).Select(r => (v.Name, "response", r.Name)))
+            .Concat((v.Precedences ?? []).Select(p => (v.Name, "precedence", p.Name))));
+        var results = (cert.Properties ?? [])
+            .Where(p => p is { IsBoundedClaim: true })
+            .Select(p => (p.Verify, p.Kind, p.Name));
+        return cert.Coverage?.VerifyBlocks == Spec.Verifications.Count &&
+            claims.CountBy(c => c).ToHashSet().SetEquals(results.CountBy(c => c));
     }
 
     public bool CanHotSwapFrom(OrgBundle current, ProofPolicy policy, out string reason)
@@ -599,6 +676,15 @@ public sealed record OrgBundle(
 
     private static OrgSpec NormalizeSpec(OrgSpec s)
     {
+        if (s.Verifications is null || s.Verifications.Any(v => v is null))
+            throw new JsonException("Expected a list of verification blocks.");
+        foreach (var claim in s.Verifications.SelectMany(v => v.ConservationClaims))
+        {
+            if (claim is null || string.IsNullOrWhiteSpace(claim.Name) || claim.Left is null || claim.Right is null ||
+                claim.Left.Concat(claim.Right).Any(t => t is null || string.IsNullOrWhiteSpace(t.Owner) || string.IsNullOrWhiteSpace(t.Field)))
+                throw new JsonException("Invalid conservation claim: expected a name and two lists of field references.");
+        }
+
         static object? Unwrap(object? v) => v is JsonElement je ? je.ValueKind switch
         {
             JsonValueKind.String => je.GetString(),

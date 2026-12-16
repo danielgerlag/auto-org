@@ -1517,14 +1517,19 @@ public static class TlaEmitter
         return sb.ToString();
     }
 
-    public static string EmitPreview(OrgSpec spec) =>
-        spec.Verifications.FirstOrDefault() is { HasMonitors: false } first && !spec.Verifications.Any(v => v.EffectList.Count > 0)
+    public static string EmitPreview(OrgSpec spec)
+    {
+        if (spec.Verifications.Any(v => v.ConservationClaims.Count > 0))
+            return @"\* No TLA+ module: " + ConservationDecl.RequiresInduction;
+        return spec.Verifications.FirstOrDefault() is { HasMonitors: false } first && !spec.Verifications.Any(v => v.EffectList.Count > 0)
             ? EmitTlaModule(spec, first) : "";
+    }
 
     private static void CheckProofReferences(OrgSpec spec, VerifyDecl verify)
     {
         if (ProofReferenceBinder.Analyze(spec, verify).FirstOrDefault() is { } error)
             throw new TlaEmitException(error.ToString());
+        if (verify.ConservationClaims.Count > 0) throw new TlaEmitException(ConservationDecl.RequiresInduction);
         if (verify.EffectList.Count > 0 || spec.Verifications.Any(v => v.EffectList.Count > 0))
             throw new TlaEmitException("TLA+ does not model committed effect contracts. Use the BFS backend.");
         if (verify.HasMonitors)

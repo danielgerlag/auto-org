@@ -1255,6 +1255,56 @@ public sealed partial class IngressInboxTests
         public virtual Task StartWakeupListenerAsync(Action<string> onReady, CancellationToken ct = default) => inner.StartWakeupListenerAsync(onReady, ct);
     }
 
+    private sealed class StalledAdmission(IInboxStore inner, bool ignoreCancellation = false) : DelegatingInboxStore(inner)
+    {
+        public TaskCompletionSource Entered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource Resume { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public override async Task<InboxAdmitResult> TryAdmitAsync(InboxEntry entry, InboxLimits limits, CancellationToken ct = default)
+        {
+            Entered.TrySetResult();
+            var token = ignoreCancellation ? CancellationToken.None : ct;
+            await Resume.Task.WaitAsync(TimeSpan.FromSeconds(10), token);
+            return await base.TryAdmitAsync(entry, limits, token);
+        }
+    }
+
+    [Fact]
+    public async Task ShutdownStopsClaimingAndCancelsAStalledAdmissionAtGrace()
+    {
+        var store = new StalledAdmission(new InMemoryInboxStore());
+        await using var inbox = new IngressInbox(new FakeEngine(Bundle(LaneSource)), store, new IngressBindingEntry(Inbox: "on"));
+        inbox.Start();
+        var pending = Admit(inbox, "old", "K");
+        await store.Entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var stopped = inbox.StopAsync(TimeSpan.FromMilliseconds(100));
+        Assert.False(inbox.Dispatcher.Running);
+        await stopped.WaitAsync(TimeSpan.FromSeconds(5));
+        var rejected = await Assert.ThrowsAsync<IngressRejectedException>(() => pending.WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.Equal(IngressRejectedException.ShuttingDown, rejected.Code);
+        Assert.Null(await store.GetAsync(inbox.Scope, "old"));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RetiringScopeWaitsForInflightAdmissionBeforeRemountOrPurge(bool purge)
+    {
+        var store = new StalledAdmission(new InMemoryInboxStore(), ignoreCancellation: true);
+        await using var inbox = new IngressInbox(new FakeEngine(Bundle(LaneSource)), store, new IngressBindingEntry(Inbox: "on"));
+        var pending = Admit(inbox, "old", "K");
+        await store.Entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await inbox.StopAsync(TimeSpan.Zero).WaitAsync(TimeSpan.FromSeconds(5));
+        var stopped = purge ? inbox.DeleteScopeAsync() : inbox.DisposeAsync().AsTask();
+        Assert.False(stopped.IsCompleted);
+        await Assert.ThrowsAsync<IngressRejectedException>(() => Admit(inbox, "late", "K"));
+        store.Resume.TrySetResult();
+        await pending;
+        await stopped;
+        var entry = await store.GetAsync(inbox.Scope, "old");
+        if (purge) Assert.Null(entry);
+        else Assert.Equal(InboxStatus.Queued, entry!.Status);
+    }
+
     private sealed class StalledRenewals(IInboxStore inner) : DelegatingInboxStore(inner)
     {
         public TaskCompletionSource Resume { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);

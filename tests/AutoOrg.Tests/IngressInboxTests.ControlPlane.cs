@@ -73,6 +73,14 @@ public sealed partial class IngressInboxTests
     private sealed class StaleListRegistry(InMemoryOrgRegistryStore inner) : IOrgRegistryStore
     {
         private int _lists;
+        public bool SupportsConditionalDelete => true;
+        public bool SupportsAtomicConservationSave { get; init; }
+        public Func<OrgDeploymentRecord, Task>? BeforeDelete { get; set; }
+        public async Task<bool> DeleteIfCurrentAsync(OrgDeploymentRecord expected, CancellationToken ct = default)
+        {
+            if (BeforeDelete is not null) await BeforeDelete(expected);
+            return await inner.DeleteIfCurrentAsync(expected, ct);
+        }
         public IReadOnlyList<OrgDeploymentRecord>? Frozen { get; set; }
         public int Lists => Volatile.Read(ref _lists);
         public string BackendDescription => inner.BackendDescription;
@@ -158,8 +166,7 @@ public sealed partial class IngressInboxTests
     }
 
     /// <summary>
-    /// Registry incarnations: assigned at first deploy, kept by every later save (whatever the caller passes), new after
-    /// delete and redeploy (the shared contract of every <see cref="IOrgRegistryStore"/>).
+    /// Registry incarnations survive compatible saves. Incompatible conservation deployments require a new org ID.
     /// </summary>
     internal static async Task AssertIncarnations(IOrgRegistryStore registry, string orgId)
     {
@@ -174,6 +181,122 @@ public sealed partial class IngressInboxTests
         var redeployed = await registry.SaveAsync(record, "deploy");
         Assert.NotEqual(first.Incarnation, redeployed.Incarnation);
         Assert.Equal(redeployed.Incarnation, (await registry.GetAsync(orgId))!.Incarnation);
+        var conservation = record with { ConservationStoreId = "store", ConservationInboxLocator = "actors:postgres", ContractSha256 = "other" };
+        await Assert.ThrowsAsync<DeploymentConflictException>(() => registry.SaveAsync(conservation, "deploy"));
+        Assert.Equal(redeployed.InboxScope, (await registry.GetAsync(orgId))!.InboxScope);
+        Assert.Equal(redeployed.Generation, (await registry.GetAsync(orgId))!.Generation);
+        Assert.True(await registry.DeleteAsync(orgId));
+        var isolated = await registry.SaveAsync(conservation, "deploy");
+        Assert.NotEqual(redeployed.Incarnation, isolated.Incarnation);
+        var restored = (await registry.GetAsync(orgId))!;
+        Assert.True(restored.RequiresFreshState);
+        Assert.Equal(conservation.ConservationInboxLocator, restored.ConservationInboxLocator);
+        await Assert.ThrowsAsync<DeploymentConflictException>(() => registry.SaveAsync(restored with { ConservationInboxLocator = "none" }, "deploy"));
+        var held = await registry.SaveAsync(restored with { Status = "paused" }, "pause");
+        Assert.Equal(isolated.Incarnation, held.Incarnation);
+        await Assert.ThrowsAsync<DeploymentConflictException>(() => registry.DeleteIfCurrentAsync(restored));
+        await Assert.ThrowsAsync<DeploymentConflictException>(() => registry.SaveAsync(record, "deploy"));
+        await Assert.ThrowsAsync<DeploymentConflictException>(() => registry.SaveAsync(conservation with { ContractSha256 = "different" }, "deploy"));
+        await Assert.ThrowsAsync<DeploymentConflictException>(() => registry.SaveAsync(held with { ConservationStoreId = "moved" }, "upgrade:MigrateInPlace"));
+        await Assert.ThrowsAsync<DeploymentConflictException>(() => registry.SaveAsync(restored, "resume"));
+        Assert.Equal(held.Generation, (await registry.GetAsync(orgId))!.Generation);
+        Assert.True(await registry.DeleteAsync(orgId));
+        await Assert.ThrowsAsync<DeploymentConflictException>(() => registry.SaveAsync(held, "resume"));
+        var replacement = await registry.SaveAsync(conservation, "deploy");
+        Assert.Equal(restored.Generation, replacement.Generation);
+        await Assert.ThrowsAsync<DeploymentConflictException>(() => registry.DeleteIfCurrentAsync(restored));
+        await Assert.ThrowsAsync<DeploymentConflictException>(() => registry.SaveAsync(restored with { Status = "paused" }, "pause"));
+        Assert.Equal(replacement.Incarnation, (await registry.GetAsync(orgId))!.Incarnation);
+        Assert.True(await registry.DeleteIfCurrentAsync(replacement));
+        var back = await registry.SaveAsync(record, "deploy");
+        Assert.NotEqual(isolated.Incarnation, back.Incarnation);
+        Assert.NotEqual(redeployed.Incarnation, back.Incarnation);
+    }
+
+    [Fact]
+    public async Task ApiMode_OrdinaryDeleteCannotRemoveANewConservationIncarnation()
+    {
+        using var inner = new InMemoryOrgRegistryStore();
+        var registry = new StaleListRegistry(inner);
+        await using var cp = await StartControlPlane("", registry: registry);
+        await cp.DeployAsync("replace", CpSource);
+        var original = (await inner.GetAsync("replace"))!;
+        registry.BeforeDelete = async expected =>
+        {
+            Assert.Equal(original.Incarnation, expected.Incarnation);
+            Assert.True(await inner.DeleteAsync("replace"));
+            await inner.SaveAsync(original with { ConservationStoreId = "new-store" }, "deploy");
+        };
+        using var response = await cp.Admin.DeleteAsync("/v1/orgs/replace");
+        Assert.Equal(HttpStatusCode.Conflict, response.StatusCode);
+        var replacement = (await inner.GetAsync("replace"))!;
+        Assert.Equal(original.Generation, replacement.Generation);
+        Assert.NotEqual(original.Incarnation, replacement.Incarnation);
+        Assert.True(replacement.RequiresFreshState);
+    }
+
+    [SmtSolverFact]
+    public async Task ApiMode_LegacyRegistryCanServeOrdinaryButNotConservationDeployments()
+    {
+        using var inner = new InMemoryOrgRegistryStore();
+        await using var cp = await StartControlPlane("", registry: new SilentRegistry(inner));
+        const string source = """
+            org Ledger {
+              msg Add(n: Int)
+              actor A { state { x: Int = 0 } on m: Add from W { require m.n > 0 x = x + m.n } }
+              verify V { conservation Balanced: sum(A.x) == sum(A.x) }
+            }
+            """;
+        var spec = AorgParser.Parse(source);
+        var bundleJson = AutoOrg.Verify.ProofCertifier.Seal(spec, source,
+            AutoOrg.Verify.ProofCertifier.Certify(spec, "induction").Certificate!).ToManifestJson();
+        using var rejected = await cp.Admin.PostAsync("/v1/orgs/legacy/deploy", Json(new { bundleJson }));
+        Assert.Equal(HttpStatusCode.UnprocessableEntity, rejected.StatusCode);
+        Assert.Contains("conditional deletion", await rejected.Content.ReadAsStringAsync());
+        Assert.Null(await inner.GetAsync("legacy"));
+        await cp.DeployAsync("legacy", CpSource);
+        (await cp.Admin.DeleteAsync("/v1/orgs/legacy")).EnsureSuccessStatusCode();
+        Assert.Null(await inner.GetAsync("legacy"));
+
+        foreach (var atomic in new[] { false, true })
+        {
+            var adapter = new StaleListRegistry(inner) { SupportsAtomicConservationSave = atomic };
+            await using var custom = await StartControlPlane("", registry: adapter);
+            using var response = await custom.Admin.PostAsync("/v1/orgs/custom/deploy", Json(new { bundleJson }));
+            Assert.Equal(HttpStatusCode.UnprocessableEntity, response.StatusCode);
+            Assert.Contains(atomic ? "distributed turn locking" : "atomic save compatibility", await response.Content.ReadAsStringAsync());
+            Assert.Null(await inner.GetAsync("custom"));
+        }
+    }
+
+    [Fact]
+    public async Task ApiMode_JsonRegistryInstancesSerializeConservationChanges()
+    {
+        var dir = Directory.CreateTempSubdirectory("registry-writers-");
+        try
+        {
+            using var first = new JsonDirOrgRegistryStore(dir.FullName);
+            using var second = new JsonDirOrgRegistryStore(dir.FullName);
+            var record = new OrgDeploymentRecord("org", 0, "active", "N", "1", "contract", "law", "{}", "", null,
+                DateTimeOffset.UtcNow) { ConservationStoreId = "one" };
+            async Task<bool> Attempt(Func<Task> change)
+            {
+                try { await change(); return true; }
+                catch (DeploymentConflictException) { return false; }
+            }
+            var competing = await Task.WhenAll(
+                Attempt(() => first.SaveAsync(record, "deploy")),
+                Attempt(() => second.SaveAsync(record with { ConservationStoreId = "two" }, "deploy")));
+            Assert.Single(competing, succeeded => succeeded);
+            var saved = (await first.GetAsync("org"))!;
+            var paused = saved with { Status = "paused" };
+            var updates = await Task.WhenAll(
+                Attempt(() => first.SaveAsync(paused, "pause")),
+                Attempt(() => second.DeleteIfCurrentAsync(saved)));
+            Assert.Single(updates, succeeded => succeeded);
+            Assert.Equal(updates[0] ? "paused" : null, (await first.GetAsync("org"))?.Status);
+        }
+        finally { dir.Delete(true); }
     }
 
     [Fact]

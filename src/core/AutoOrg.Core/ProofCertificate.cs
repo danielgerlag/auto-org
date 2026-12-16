@@ -136,7 +136,7 @@ public sealed record ProofPropertyResult(
 
     /// <summary>An unbounded proof that counts toward `strict_formal`: proved, and inside the fuzz-validated fragment.</summary>
     public bool IsValidatedUnboundedProof =>
-        Kind != "ranked_response" && IsUnbounded && FuzzValidated == true && string.Equals(Result, ProofPropertyResults.Proved, StringComparison.Ordinal);
+        Kind is not ("ranked_response" or "conservation") && IsUnbounded && FuzzValidated == true && string.Equals(Result, ProofPropertyResults.Proved, StringComparison.Ordinal);
 }
 
 /// <summary>
@@ -189,6 +189,8 @@ public sealed record ProofCertificate(
             b.Add("malformed property results or bounds");
             return b;
         }
+        if (props.Any(p => p.Kind == "conservation"))
+            b.Add("conservation proofs are outside the fuzz-validated fragment");
         // Induction can discharge an invariant, never a same-named progress obligation.
         var unboundedProofs = props.Where(p => p.Kind == "inductive_invariant" && p.IsValidatedUnboundedProof)
             .Select(p => $"{p.Verify}.{p.Name}").ToHashSet(StringComparer.Ordinal);

@@ -888,9 +888,7 @@ public sealed class PostgresDeferredApprovalStore : IDeferredApprovalStore
     public PostgresDeferredApprovalStore(PostgresConnectionSource db)
     {
         _db = db;
-        using var conn = _db.OpenConnection();
-        using var cmd = conn.CreateCommand();
-        cmd.CommandText = """
+        PostgresPersistence.ExecuteSchemaDdl(_db, """
             CREATE TABLE IF NOT EXISTS autoorg_pending_approvals (
                 scope TEXT NOT NULL,
                 request_id TEXT NOT NULL,
@@ -903,8 +901,7 @@ public sealed class PostgresDeferredApprovalStore : IDeferredApprovalStore
             CREATE INDEX IF NOT EXISTS ix_autoorg_pending_approvals_expires
                 ON autoorg_pending_approvals (scope, expires_at)
                 WHERE expires_at IS NOT NULL;
-            """;
-        cmd.ExecuteNonQuery();
+            """);
     }
 
     public async Task UpsertAsync(DeferredApprovalRecord record, CancellationToken ct)

@@ -105,6 +105,8 @@ public static class ApplianceHostBuilder
         var clusterMode = options.ClusterMode.ToLowerInvariant();
         if (clusterMode is not ("none" or "rendezvous" or "orleans"))
             throw new ArgumentException($"Unsupported --cluster '{options.ClusterMode}'. Expected 'none', 'rendezvous', or 'orleans'.");
+        if (clusterMode != "none" && bundle.Spec.Verifications.Any(v => v.ConservationClaims.Count > 0))
+            throw new NotSupportedException("Standalone clusters cannot scope conservation state and deliveries to a deployment. Use --cluster none or API mode with shared PostgreSQL.");
 
         var tools = DeclarativeToolFactory.CreateFromBindings(config).ToList();
         var externs = CompositeExternDispatcher.CreateFromBindings(config, bundle.Spec);
