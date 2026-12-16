@@ -287,9 +287,10 @@ public class GcpDeployCommandTests
         var main = files["main.tf"];
         var config = files["config.tf"];
         var compute = files["compute.tf"];
+        var variables = files["variables.tf"];
 
-        Assert.Contains("attestation.certificate.irSha256", main);
-        Assert.Contains("attestation.envelope", main);
+        Assert.Contains("variable \"org_hash\"", variables);
+        Assert.Contains("var.org_hash != \"\" ? var.org_hash : sha256(local.org_content)", main);
         Assert.Contains("org-${local.org_hash}.orgir.json", main);
         Assert.Contains("org-${local.org_hash}.aorg", main);
         Assert.Contains("AORG_BUNDLE = \"/config/${local.org_object}\"", main);
@@ -300,6 +301,47 @@ public class GcpDeployCommandTests
 
         Assert.Contains("config_hash = sha256(join(\"\\n\", [local.bindings, local.org_hash, local.secret_versions]))", compute);
         Assert.DoesNotContain("sha256(local.org_content)", compute);
+    }
+
+    [Fact]
+    public void OrgContentSha256_HashesActualIrPreservingNumericTypes_AndIgnoresStaleCertificateIrSha()
+    {
+        var staleCertA = System.Text.Encoding.UTF8.GetBytes("""
+            {
+              "bundleVersion": "1.0",
+              "attestation": { "certificate": { "irSha256": "0000000000000000000000000000000000000000000000000000000000000000", "issuedAt": "2026-12-16T00:00:01Z" } },
+              "ir": { "name": "Demo", "value": 0 }
+            }
+            """);
+        var staleCertSameIr = System.Text.Encoding.UTF8.GetBytes("""
+            {
+              "bundleVersion": "1.0",
+              "attestation": { "certificate": { "irSha256": "0000000000000000000000000000000000000000000000000000000000000000", "issuedAt": "2026-12-16T00:00:09Z" } },
+              "ir": { "value": 0, "name": "Demo" }
+            }
+            """);
+        var staleCertFloatIr = System.Text.Encoding.UTF8.GetBytes("""
+            {
+              "bundleVersion": "1.0",
+              "attestation": { "certificate": { "irSha256": "0000000000000000000000000000000000000000000000000000000000000000", "issuedAt": "2026-12-16T00:00:09Z" } },
+              "ir": { "name": "Demo", "value": 0.0 }
+            }
+            """);
+        var signedSameIr = System.Text.Encoding.UTF8.GetBytes("""
+            {
+              "bundleVersion": "1.0",
+              "attestation": {
+                "certificate": { "issuedAt": "2026-12-16T00:00:09Z" },
+                "envelope": { "payloadType": "application/vnd.in-toto+json", "payload": "abc", "signatures": [] }
+              },
+              "ir": { "name": "Demo", "value": 0 }
+            }
+            """);
+
+        Assert.Equal(GcpDeploy.OrgContentSha256(staleCertA), GcpDeploy.OrgContentSha256(staleCertSameIr));
+        Assert.NotEqual(new string('0', 64), GcpDeploy.OrgContentSha256(staleCertA));
+        Assert.NotEqual(GcpDeploy.OrgContentSha256(staleCertA), GcpDeploy.OrgContentSha256(staleCertFloatIr));
+        Assert.NotEqual(GcpDeploy.OrgContentSha256(staleCertA), GcpDeploy.OrgContentSha256(signedSameIr));
     }
 
     [Theory]
@@ -336,10 +378,10 @@ public class GcpDeployCommandTests
         var cert2 = doc2.RootElement.GetProperty("attestation").GetProperty("certificate");
         Assert.NotEqual(cert1.GetProperty("issuedAt").GetString(), cert2.GetProperty("issuedAt").GetString());
         Assert.Equal(cert1.GetProperty("irSha256").GetString(), cert2.GetProperty("irSha256").GetString());
-        Assert.Equal(AwsDeploy.OrgContentSha256(tf1.OrgBundleBytes!), AwsDeploy.OrgContentSha256(tf2.OrgBundleBytes!));
-        Assert.Equal(cert1.GetProperty("irSha256").GetString(), AwsDeploy.OrgContentSha256(tf1.OrgBundleBytes!));
+        Assert.Equal(GcpDeploy.OrgContentSha256(tf1.OrgBundleBytes!), GcpDeploy.OrgContentSha256(tf2.OrgBundleBytes!));
+        Assert.Equal(cert1.GetProperty("irSha256").GetString(), GcpDeploy.OrgContentSha256(tf1.OrgBundleBytes!));
 
-        // All Terraform variables other than the temp org_file path stay identical across redeploys.
+        // All Terraform variables other than the temp org_file path (including org_hash) stay identical across redeploys.
         var vars1 = JsonNode.Parse(tf1.TfVars)!.AsObject()
             .Where(kv => kv.Key != "org_file")
             .OrderBy(kv => kv.Key, StringComparer.Ordinal)
@@ -349,6 +391,9 @@ public class GcpDeployCommandTests
             .OrderBy(kv => kv.Key, StringComparer.Ordinal)
             .ToDictionary(kv => kv.Key, kv => kv.Value?.ToJsonString());
         Assert.Equal(vars1, vars2);
+        Assert.Equal($"\"{cert1.GetProperty("irSha256").GetString()}\"", vars1["org_hash"]);
+        var saved = JsonNode.Parse(cloud.Objects["p1-aorg-tfstate/auto-org/aorg.tfvars.json"])!;
+        Assert.Equal("", (string?)saved["org_hash"]);
     }
 
     [Fact]
