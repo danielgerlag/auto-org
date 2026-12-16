@@ -381,11 +381,18 @@ public static class ApplianceHostBuilder
             var slaStopping = app.Lifetime.ApplicationStopping;
             _ = Task.Run(async () =>
             {
+                var nextDecisionRecovery = DateTimeOffset.MinValue;
                 while (!slaStopping.IsCancellationRequested)
                 {
                     try
                     {
                         await Task.Delay(TimeSpan.FromSeconds(1), slaStopping).ConfigureAwait(false);
+                        var now = DateTimeOffset.UtcNow;
+                        if (now >= nextDecisionRecovery)
+                        {
+                            nextDecisionRecovery = now + TimeSpan.FromMinutes(1);
+                            await deferredInbox.RecoverStalledDecisionsAsync(engine, ct: slaStopping).ConfigureAwait(false);
+                        }
                         await deferredInbox.SweepExpiredAsync(ct: slaStopping).ConfigureAwait(false);
                     }
                     catch (OperationCanceledException) { break; }
@@ -800,7 +807,9 @@ public static class ApplianceHostBuilder
                         r.BoundHash,
                         r.ActorStateSnapshot,
                         r.RequestedAt,
-                        r.ExpiresAt
+                        r.ExpiresAt,
+                        r.Resolving,
+                        r.ClaimedDecision
                     })
                 });
             }
@@ -1350,7 +1359,7 @@ public static class ApplianceHostBuilder
                     interactive = false,
                     pending = parked.Select(r => new
                     {
-                        r.RequestId, r.CorrelationId, r.ActorName, r.ActorKey, r.RoleName, r.BoundHash, r.ActorStateSnapshot, r.RequestedAt, r.ExpiresAt
+                        r.RequestId, r.CorrelationId, r.ActorName, r.ActorKey, r.RoleName, r.BoundHash, r.ActorStateSnapshot, r.RequestedAt, r.ExpiresAt, r.Resolving, r.ClaimedDecision
                     })
                 });
             }

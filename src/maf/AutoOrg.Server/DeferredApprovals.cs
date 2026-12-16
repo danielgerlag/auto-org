@@ -25,7 +25,8 @@ public sealed record DeferredApprovalRecord(
     bool Resolving = false,
     bool? ClaimedDecision = null,
     DateTimeOffset? ExpiresAt = null,
-    string? EffectId = null)
+    string? EffectId = null,
+    DateTimeOffset? ResolvingSince = null)
 {
     public bool CanClaim(bool approved) => !Resolving || ClaimedDecision == approved;
     public bool IsExpired(DateTimeOffset now) => ExpiresAt is { } exp && now >= exp;
@@ -196,6 +197,55 @@ public sealed class DeferredApprovalInbox : IHumanApprovalHandler
             if (ev is not null) resolved.Add(ev);
         }
         return resolved;
+    }
+
+    public async Task<int> RecoverStalledDecisionsAsync(
+        OrgFabricEngine engine,
+        TimeSpan? minimumAge = null,
+        CancellationToken ct = default)
+    {
+        var staleBefore = _time.GetUtcNow() - (minimumAge ?? TimeSpan.FromMinutes(1));
+        var rows = await _store.ListAsync(_scope, ct).ConfigureAwait(false);
+        var stale = rows
+            .Where(r => r.Resolving
+                && (r.ResolvingSince ?? r.ExpiresAt) is { } since
+                && since <= staleBefore)
+            .ToArray();
+        var recovered = 0;
+        foreach (var gate in stale)
+        {
+            ct.ThrowIfCancellationRequested();
+            try
+            {
+                if (gate.ClaimedDecision != true)
+                {
+                    await _store.TryRemoveAsync(_scope, gate.RequestId, CancellationToken.None).ConfigureAwait(false);
+                    recovered++;
+                    continue;
+                }
+
+                var envelope = new OrgEnvelope(
+                    GrantedEnvelopeId(gate.RequestId),
+                    gate.CorrelationId,
+                    gate.RoleName,
+                    gate.ActorName,
+                    "ApprovalGranted",
+                    GrantedPayload(gate));
+                var handoff = await engine.SubmitExternalWithHandoffAsync(envelope, ct).ConfigureAwait(false);
+                await engine.DeliverPendingAsync(handoff, ct).ConfigureAwait(false);
+                await _store.TryRemoveAsync(_scope, gate.RequestId, CancellationToken.None).ConfigureAwait(false);
+                recovered++;
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                Console.Error.WriteLine($"[approvals] stale decision recovery failed for {_scope}/{gate.RequestId}: {ex.Message}");
+            }
+        }
+        return recovered;
     }
 
     public Task<IReadOnlyList<DeferredApprovalTimeoutEvent>> SweepExpiredAsync(
@@ -655,7 +705,12 @@ public sealed class InMemoryDeferredApprovalStore : IDeferredApprovalStore
         {
             if (!current.CanClaim(approved))
                 return Task.FromResult<DeferredApprovalRecord?>(null);
-            var next = current with { Resolving = true, ClaimedDecision = approved };
+            var next = current with
+            {
+                Resolving = true,
+                ClaimedDecision = approved,
+                ResolvingSince = current.ResolvingSince ?? DateTimeOffset.UtcNow
+            };
             if (_rows.TryUpdate(key, next, current))
                 return Task.FromResult<DeferredApprovalRecord?>(next);
         }
@@ -703,7 +758,7 @@ public sealed class InMemoryDeferredApprovalStore : IDeferredApprovalStore
         var key = Key(scope, requestId);
         while (_rows.TryGetValue(key, out var current))
         {
-            var next = current with { Resolving = false, ClaimedDecision = null };
+            var next = current with { Resolving = false, ClaimedDecision = null, ResolvingSince = null };
             if (_rows.TryUpdate(key, next, current)) break;
         }
         return Task.CompletedTask;
@@ -768,7 +823,12 @@ public sealed class JsonFileDeferredApprovalStore : IDeferredApprovalStore
             var index = rows.FindIndex(r => r.Scope == scope && r.RequestId == requestId);
             if (index < 0 || !rows[index].CanClaim(approved))
                 return Task.FromResult<DeferredApprovalRecord?>(null);
-            rows[index] = rows[index] with { Resolving = true, ClaimedDecision = approved };
+            rows[index] = rows[index] with
+            {
+                Resolving = true,
+                ClaimedDecision = approved,
+                ResolvingSince = rows[index].ResolvingSince ?? DateTimeOffset.UtcNow
+            };
             Write(rows);
             return Task.FromResult<DeferredApprovalRecord?>(rows[index]);
         }
@@ -826,7 +886,7 @@ public sealed class JsonFileDeferredApprovalStore : IDeferredApprovalStore
             var index = rows.FindIndex(r => r.Scope == scope && r.RequestId == requestId);
             if (index >= 0)
             {
-                rows[index] = rows[index] with { Resolving = false, ClaimedDecision = null };
+                rows[index] = rows[index] with { Resolving = false, ClaimedDecision = null, ResolvingSince = null };
                 Write(rows);
             }
         }
@@ -984,7 +1044,12 @@ public sealed class PostgresDeferredApprovalStore : IDeferredApprovalStore
             await tx.CommitAsync(ct).ConfigureAwait(false);
             return null;
         }
-        var next = current with { Resolving = true, ClaimedDecision = approved };
+        var next = current with
+        {
+            Resolving = true,
+            ClaimedDecision = approved,
+            ResolvingSince = current.ResolvingSince ?? DateTimeOffset.UtcNow
+        };
         await using var update = new NpgsqlCommand(
             "UPDATE autoorg_pending_approvals SET payload_json = @payload::jsonb WHERE scope = @scope AND request_id = @id", conn, tx);
         update.Parameters.AddWithValue("payload", JsonSerializer.Serialize(next, JsonOpts));
@@ -1095,7 +1160,7 @@ public sealed class PostgresDeferredApprovalStore : IDeferredApprovalStore
     {
         var current = await FindAsync(scope, requestId, ct).ConfigureAwait(false);
         if (current is null) return;
-        var released = current with { Resolving = false, ClaimedDecision = null };
+        var released = current with { Resolving = false, ClaimedDecision = null, ResolvingSince = null };
         await using var conn = await _db.OpenConnectionAsync(ct).ConfigureAwait(false);
         await using var cmd = new NpgsqlCommand(
             "UPDATE autoorg_pending_approvals SET payload_json = @payload::jsonb WHERE scope = @scope AND request_id = @id", conn);

@@ -204,6 +204,42 @@ public sealed class RoleSlaTimeoutTests
     }
 
     [Fact]
+    public async Task DeferredInbox_RecoversStalledApprovedDecisionAfterSlaExpiry()
+    {
+        var clock = new ManualTimeProvider(TimeProvider.System.GetUtcNow());
+        var spec = AorgParser.Parse(DefaultRejectSpec);
+        var bundle = OrgBundle.Build(spec, DefaultRejectSpec, new ProofAttestation("dev_bfs", true, 1, 1, [], "test"));
+        var store = new InMemoryDeferredApprovalStore();
+        var inbox = new DeferredApprovalInbox(store, spec.Name, roles: spec.Roles, timeProvider: clock);
+        await using var engine = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, EmptyConfig(), [], inbox);
+
+        await engine.SubmitExternalAsync("corr-recovery", "Client", "TimeoutProbe", "Ping",
+            new Dictionary<string, object?> { ["run_id"] = "run-recovery" });
+        var pending = Assert.Single(await inbox.ListAsync());
+        var claimed = await store.TryClaimAsync(spec.Name, pending.RequestId, approved: true, CancellationToken.None);
+        Assert.NotNull(claimed);
+
+        var envelope = new OrgEnvelope(
+            DeferredApprovalInbox.GrantedEnvelopeId(pending.RequestId),
+            pending.CorrelationId,
+            pending.RoleName,
+            pending.ActorName,
+            "ApprovalGranted",
+            DeferredApprovalInbox.GrantedPayload(pending));
+        var handoff = await engine.SubmitExternalWithHandoffAsync(envelope, CancellationToken.None);
+        await engine.DeliverPendingAsync(handoff, CancellationToken.None);
+
+        clock.Advance(TimeSpan.FromMinutes(2));
+        var recovered = await inbox.RecoverStalledDecisionsAsync(engine, minimumAge: TimeSpan.FromMinutes(1));
+
+        Assert.Equal(1, recovered);
+        Assert.Null(await store.FindAsync(spec.Name, pending.RequestId, CancellationToken.None));
+        var state = engine.GetActorState("TimeoutProbe", "run-recovery");
+        Assert.NotNull(state);
+        Assert.Equal(true, state!["granted"]);
+    }
+
+    [Fact]
     public async Task ApplianceServer_DeferredMode_ExposesExpiresAt_AndEnforcesDefaultRejectAndEscalation()
     {
         var tmp = NewDir();
