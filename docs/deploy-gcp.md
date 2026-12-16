@@ -174,13 +174,13 @@ Every `aorg-server` instance shares one pooled `NpgsqlDataSource` across actors,
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | `db-f1-micro` | 0.6 GB | 25 | ~18–20 | `12` | Light trials only (single instance, low concurrency; memory saturates quickly under load) |
 | `db-g1-small` (default) | 1.7 GB | 50 | ~40–45 | `20` | Default single-instance stack, including 2× rolling deploy headroom |
-| `db-custom-1-3840` | 3.75 GB | 100 | ~90 | `24` | Multi-instance or Orleans-on-Postgres stacks |
-| `db-custom-2-7680` | 7.5 GB | 200 | ~190 | `24` | Higher concurrency or larger replica counts |
+| `db-custom-1-3840` | 3.75 GB | 100 | ~90 | `24` | Multi-instance stacks, or Orleans on Postgres with a lower `db_max_pool_size` |
+| `db-custom-2-7680` | 7.5 GB | 200 | ~190 | `24` | Higher concurrency, larger replica counts, or Orleans on Postgres |
 
 - **Appliance mode (`orleans_provider = "none"`):** up to `db_max_pool_size` connections per instance, including 2 long-lived `LISTEN` connections (reminders + inbox) and at most `max(1, (db_max_pool_size - 2) / 2)` concurrent advisory-lock connections so queries and inbox writes retain headroom.
 - **API mode (`server_mode = "api"`):** same shared pool, with 1 shared inbox `LISTEN` connection, 1 org-registry `LISTEN` connection, plus 1 reminder `LISTEN` connection per mounted org. Size `db_max_pool_size` well above `2 + mounted_orgs` so listeners cannot exhaust the pool before request load arrives.
-- **Rolling deploys and `instance_count > 1`:** Cloud Run revisions and Compute Engine MIG rollouts briefly run up to `2 × instance_count` instances. Keep `2 × instance_count × db_max_pool_size` below the tier's usable `max_connections`, either by raising `db_tier` or lowering `db_max_pool_size`.
-- **`orleans_provider = "postgres"`:** Orleans opens its own ADO.NET Npgsql pool (`Maximum Pool Size=${db_max_pool_size}` in `<name>-orleans-conn`) in addition to the app's pool. Budget up to `2 × db_max_pool_size` connections per VM and size `db_tier` accordingly (for example, `db-custom-1-3840` or larger for `instance_count >= 2`).
+- **Rolling deploys and multiple replicas:** budget for peak live replicas during a rollout — up to `2 × max(instance_count, max_instance_count)` instances on Cloud Run, or `instance_count + min(instance_count, 4)` VMs on Compute Engine (the MIG uses `max_surge_fixed = 4`). Keep `peak_replicas × db_max_pool_size` below the tier's usable `max_connections` by raising `db_tier` or lowering `db_max_pool_size`.
+- **`orleans_provider = "postgres"`:** Orleans opens its own ADO.NET Npgsql pool (`Maximum Pool Size=${db_max_pool_size}` in `<name>-orleans-conn`) in addition to the app's pool. Budget `peak_replicas × 2 × db_max_pool_size` connections — for example, with `instance_count = 2` (4 VMs during rollout), use `db-custom-1-3840` with `db_max_pool_size = 10` (80 connections) or `db-custom-2-7680` with `db_max_pool_size = 20` (160 connections).
 
 ### Health and access
 
