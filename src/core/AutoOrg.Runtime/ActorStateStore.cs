@@ -44,6 +44,18 @@ public sealed class NoopAsyncDisposable : IAsyncDisposable
     public ValueTask DisposeAsync() => ValueTask.CompletedTask;
 }
 
+public interface IActorTurn : IAsyncDisposable
+{
+    Task CommitAsync(ActorInstanceState state, ActorDeliveryBatch? batch = null, CancellationToken ct = default);
+}
+
+internal sealed class ActorTurn(IActorStateStore store, string name, string key, IAsyncDisposable handle) : IActorTurn
+{
+    public Task CommitAsync(ActorInstanceState state, ActorDeliveryBatch? batch, CancellationToken ct)
+        => store.CommitAsync(name, key, state, batch, ct);
+    public ValueTask DisposeAsync() => handle.DisposeAsync();
+}
+
 public interface IActorStateStore
 {
     bool IsDistributed => false;
@@ -61,6 +73,11 @@ public interface IActorStateStore
     }
     Task<IAsyncDisposable> AcquireDistributedLockAsync(string actorName, string key, CancellationToken ct = default)
         => Task.FromResult<IAsyncDisposable>(NoopAsyncDisposable.Instance);
+    async Task<IActorTurn> OpenTurnAsync(string actorName, string key, CancellationToken ct = default)
+    {
+        var handle = await AcquireDistributedLockAsync(actorName, key, ct).ConfigureAwait(false);
+        return handle as IActorTurn ?? new ActorTurn(this, actorName, key, handle);
+    }
     async Task<IReadOnlyList<ActorPersistedEntry>> LoadStalePendingOutboxesAsync(
         IReadOnlyDictionary<string, ActorDecl> actors, TimeSpan minAge, CancellationToken ct = default)
     {
@@ -704,7 +721,8 @@ public static class ActorStateCodec
             fieldsCopy,
             new HashSet<string>(state.ProcessedEnvelopeIds, StringComparer.Ordinal),
             stashedCopy,
-            state.EffectLedger.Count == 0 ? null : new HashSet<string>(state.EffectLedger, StringComparer.Ordinal));
+            state.EffectLedger.Count == 0 ? null : new HashSet<string>(state.EffectLedger, StringComparer.Ordinal))
+            { ActorVersion = state.ActorVersion };
     }
 
     internal static ActorDeliveryBatch CloneBatch(ActorDeliveryBatch batch)
@@ -934,6 +952,7 @@ public static class ActorStateCodec
             w.WriteString("key", entry.Key);
 
             w.WriteStartObject("state");
+            if (entry.State.ActorVersion is { } version) w.WriteString("actor_version", version);
             w.WriteStartObject("fields");
             List<string>? setFields = null;
             foreach (var (k, v) in entry.State.Fields)
@@ -1197,7 +1216,7 @@ public static class ActorStateCodec
                 state.GetProperty("stashed_envelopes").EnumerateArray().Select(Envelope).ToList(),
                 state.TryGetProperty("effect_ledger", out var ledger)
                     ? ledger.EnumerateArray().Select(s => s.GetString() ?? throw new JsonException("Invalid effect ledger entry.")).ToHashSet(StringComparer.Ordinal)
-                    : null),
+                    : null) { ActorVersion = state.TryGetProperty("actor_version", out var version) ? version.GetString() : null },
             root.GetProperty("pending_batches").EnumerateArray().Select(ParseBatch).ToArray());
     }
     public static ActorPersistedEntry? DeserializeEntry(string json, IReadOnlyDictionary<string, ActorDecl> actors)
@@ -1207,7 +1226,7 @@ public static class ActorStateCodec
     }
     /// <summary>Decodes an entry and restores its state fields to the types <paramref name="actor"/> declares.</summary>
     public static ActorPersistedEntry DeserializeEntry(string json, ActorDecl actor) => WithDeclaredStateTypes(DeserializeEntry(json), actor);
-    private static ActorPersistedEntry WithDeclaredStateTypes(ActorPersistedEntry entry, ActorDecl actor)
+    public static ActorPersistedEntry WithDeclaredStateTypes(ActorPersistedEntry entry, ActorDecl actor)
     {
         var typed = OrgValueTypes.CoerceFields(entry.State.Fields, actor.StateFields);
         foreach (var (name, value) in typed) entry.State.Fields[name] = value;

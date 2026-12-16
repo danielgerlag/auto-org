@@ -84,6 +84,92 @@ def test_postgres_actor_current_record_append_ack_and_per_batch_age(postgres):
             conn.execute("DELETE FROM autoorg_actors WHERE actor_name=%s", (actor,))
 
 
+@pytest.mark.parametrize("kind", ["actor", "thread"])
+def test_postgres_lost_turn_cannot_overwrite_successor(postgres, kind, monkeypatch):
+    import psycopg
+    from autoorg_core.telemetry import delivery_metrics
+
+    name = "turn_" + uuid.uuid4().hex
+    processed = f"__agent_processed__:{name}"
+    store = PostgresActorStateStore if kind == "actor" else PostgresThreadStore
+    first = store(psycopg.conninfo.make_conninfo(postgres, application_name=name))
+    second = store(postgres)
+    timings = []
+    metrics = delivery_metrics()
+    monkeypatch.setattr(metrics, "record_db_lock_wait", lambda s, k: timings.append(("wait", k, s)))
+    monkeypatch.setattr(metrics, "record_db_lock_hold", lambda s, k: timings.append(("hold", k, s)))
+    with psycopg.connect(postgres, autocommit=True) as admin:
+        try:
+            with first.acquire_distributed_lock(name, "k"):
+                assert admin.execute(
+                    "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name = %s "
+                    "AND pid IN (SELECT pid FROM pg_locks WHERE locktype = 'advisory' AND granted)", (name,)
+                ).fetchall() == [(True,)]
+                with second.acquire_distributed_lock(name, "k"):
+                    if kind == "actor":
+                        second.commit(name, "k", ActorInstanceState({"count": 2}), batch_for(name, "k", "winner"))
+                    else:
+                        second.save(name, "k", [{"winner": True}])
+                        second.save(processed, "k", [{"winner": True}])
+                if kind == "actor":
+                    with pytest.raises(psycopg.OperationalError):
+                        first.commit(name, "k", ActorInstanceState({"count": 3}), batch_for(name, "k", "lost"))
+                else:
+                    for ns in (name, processed):
+                        with pytest.raises(psycopg.OperationalError):
+                            first.save(ns, "k", [{"winner": False}])
+            if kind == "actor":
+                current = first.load_one(name, "k")
+                assert current.state.fields == {"count": 2}
+                assert [b["input_envelope_id"] for b in current.pending_batches] == ["winner"]
+            else:
+                for ns in (name, processed):
+                    assert first.load(ns, "k") == [{"winner": True}]
+            assert [(event, k) for event, k, _ in timings] == [(event, kind) for event in ("wait", "wait", "hold", "hold")]
+            assert all(seconds >= 0 for _, _, seconds in timings)
+        finally:
+            if kind == "actor":
+                admin.execute("DELETE FROM autoorg_actors WHERE actor_name = %s", (name,))
+            else:
+                admin.execute("DELETE FROM autoorg_threads WHERE agent_name IN (%s, %s)", (name, processed))
+
+
+def test_postgres_thread_pair_rolls_back_if_processed_write_fails(postgres):
+    import psycopg
+
+    store = PostgresThreadStore(postgres)
+    agent = "pair_" + uuid.uuid4().hex
+    processed = f"__agent_processed__:{agent}"
+    old, new = [{"value": 1}], [{"value": 2}]
+    try:
+        with store.acquire_distributed_lock(agent, "key"):
+            store.save_with_processed(agent, "key", old, old)
+            with pytest.raises(psycopg.errors.UntranslatableCharacter):
+                store.save_with_processed(agent, "key", new, [{"id": "\0"}])
+            assert store.load(agent, "key") == store.load(processed, "key") == old
+            store.save_with_processed(agent, "key", new, new)
+        assert store.load(agent, "key") == store.load(processed, "key") == new
+    finally:
+        store.delete(agent, "key")
+        store.delete(processed, "key")
+
+
+def test_postgres_metric_failure_does_not_prevent_release(postgres, monkeypatch):
+    from autoorg_core.telemetry import delivery_metrics
+
+    def fail(*args):
+        raise RuntimeError("test metric fault")
+
+    store = PostgresActorStateStore(postgres)
+    for method in ("record_db_pool_wait", "record_db_lock_wait", "record_db_lock_hold"):
+        monkeypatch.setattr(delivery_metrics(), method, fail)
+    name = "metrics_" + uuid.uuid4().hex
+    with store.acquire_distributed_lock(name, "k"):
+        assert store.load_one(name, "k") is None
+    with store._psycopg.connect(postgres) as conn:
+        assert conn.execute("SELECT pg_try_advisory_xact_lock(hashtext(%s))", (f"autoorg:actor:{name}:k",)).fetchone() == (True,)
+
+
 def test_postgres_thread_lock_fresh_load_model_tool_save_and_failure_release(postgres):
     first, second = PostgresThreadStore(postgres), PostgresThreadStore(postgres)
     agent = "ThreadContract_" + uuid.uuid4().hex

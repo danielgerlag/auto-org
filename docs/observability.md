@@ -71,6 +71,8 @@ Both runtimes also publish internal delivery, outbox, and cluster-forwarding met
 | `aorg.cluster.forward_timeouts` | counter | | Rendezvous forward HTTP attempts that timed out |
 | `aorg.cascade.depth` | histogram | `org.name` | Maximum hop depth reached by a delivery cascade |
 | `aorg.db.pool_wait` | histogram (s) | | Time spent acquiring a PostgreSQL connection from the pool |
+| `aorg.db.lock_wait` | histogram (s) | `lock.kind` | PostgreSQL advisory lock acquisition attempts, including connection admission and failed waits |
+| `aorg.db.lock_hold` | histogram (s) | `lock.kind` | Time from successful acquisition through local release, including model calls for threaded agents |
 | `aorg.orleans.flush_failures` | counter | `org.name`, `org.actor`, `effect.kind` | Orleans grain outbox flush failures |
 
 Each hop is wrapped in an `org.delivery` span. When a cascade's hop depth exceeds the bundle's verified `MaxMailboxes` bound, the runtime records a `CASCADE_BOUND_EXCEEDED` flight event.

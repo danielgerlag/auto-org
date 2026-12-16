@@ -6,6 +6,24 @@ using AutoOrg.Core;
 
 namespace AutoOrg.Runtime;
 
+public interface IThreadTurn : IAsyncDisposable
+{
+    Task<JsonElement?> LoadAsync(string name, CancellationToken ct);
+    Task SaveAsync(string name, JsonElement session, CancellationToken ct);
+    async Task SaveWithProcessedAsync(string agent, JsonElement session, JsonElement processed, CancellationToken ct)
+    {
+        await SaveAsync(agent, session, ct).ConfigureAwait(false);
+        await SaveAsync($"__agent_processed__:{agent}", processed, ct).ConfigureAwait(false);
+    }
+}
+
+internal sealed class ThreadTurn(IAgentThreadStore store, string key, IAsyncDisposable handle) : IThreadTurn
+{
+    public Task<JsonElement?> LoadAsync(string name, CancellationToken ct) => store.LoadAsync(name, key, ct);
+    public Task SaveAsync(string name, JsonElement session, CancellationToken ct) => store.SaveAsync(name, key, session, ct);
+    public ValueTask DisposeAsync() => handle.DisposeAsync();
+}
+
 /// <summary>
 /// Pluggable persistence backend for Microsoft Agent Framework `AgentSession` conversation threads
 /// on agents declaring `thread_by(&lt;field&gt;)`.
@@ -20,6 +38,11 @@ public interface IAgentThreadStore
     Task DeleteAsync(string agentName, string threadKey, CancellationToken ct = default);
     Task<IAsyncDisposable> AcquireDistributedLockAsync(string agentName, string threadKey, CancellationToken ct = default)
         => Task.FromResult<IAsyncDisposable>(NoopAsyncDisposable.Instance);
+    async Task<IThreadTurn> OpenTurnAsync(string agentName, string threadKey, CancellationToken ct = default)
+    {
+        var handle = await AcquireDistributedLockAsync(agentName, threadKey, ct).ConfigureAwait(false);
+        return handle as IThreadTurn ?? new ThreadTurn(this, threadKey, handle);
+    }
 }
 
 public sealed class InMemoryAgentThreadStore : IAgentThreadStore

@@ -201,6 +201,8 @@ class DeliveryMetrics:
         self._forward_timeouts: Any = None
         self._cascade_depth: Any = None
         self._db_pool_wait: Any = None
+        self._db_lock_wait: Any = None
+        self._db_lock_hold: Any = None
         self._orleans_flush_failures: Any = None
         try:
             from opentelemetry import metrics  # type: ignore[import-not-found]
@@ -236,6 +238,10 @@ class DeliveryMetrics:
                                                      description="Maximum hop depth reached by a delivery cascade.")
         self._db_pool_wait = meter.create_histogram("aorg.db.pool_wait", unit="s",
                                                     description="Time waiting to acquire a PostgreSQL connection.")
+        self._db_lock_wait = meter.create_histogram("aorg.db.lock_wait", unit="s",
+                                                    description="PostgreSQL advisory lock acquisition including connection admission.")
+        self._db_lock_hold = meter.create_histogram("aorg.db.lock_hold", unit="s",
+                                                    description="PostgreSQL advisory lock lifetime through release.")
         self._orleans_flush_failures = meter.create_counter("aorg.orleans.flush_failures",
                                                             description="Orleans grain outbox flush failures.")
 
@@ -300,6 +306,14 @@ class DeliveryMetrics:
     def record_db_pool_wait(self, seconds: float) -> None:
         if self._db_pool_wait is not None:
             self._db_pool_wait.record(seconds)
+
+    def record_db_lock_wait(self, seconds: float, kind: str) -> None:
+        if self._db_lock_wait is not None:
+            self._db_lock_wait.record(seconds, {"lock.kind": kind})
+
+    def record_db_lock_hold(self, seconds: float, kind: str) -> None:
+        if self._db_lock_hold is not None:
+            self._db_lock_hold.record(seconds, {"lock.kind": kind})
 
     def add_orleans_flush_failure(self, org_name: str, actor_name: str, effect_kind: str) -> None:
         if self._orleans_flush_failures is not None:
