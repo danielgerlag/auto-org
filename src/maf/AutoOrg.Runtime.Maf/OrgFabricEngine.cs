@@ -642,6 +642,13 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
             else
             {
                 var nextActorsMap = nextBundle.Spec.Actors.ToDictionary(a => a.Name, StringComparer.Ordinal);
+                if (ActorStore.IsDistributed)
+                {
+                    // Include keys first written by another replica since this engine started.
+                    foreach (var entry in await ActorStore.LoadAllAsync(prevActors, ct).ConfigureAwait(false))
+                        if (_actorStates.TryGetValue(entry.ActorName, out var instances))
+                            instances.TryAdd(entry.Key, entry.State);
+                }
                 foreach (var (actorName, byKey) in _actorStates)
                 {
                     if (!nextActorsMap.TryGetValue(actorName, out var nextDecl)) continue;
@@ -657,8 +664,24 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
                         using var keyLock = await keyGate.AcquireUnboundedAsync(isRetry: true, ct).ConfigureAwait(false);
                         if (byKey.TryGetValue(key, out var oldState))
                         {
+                            await using var turn = await ActorStore.OpenTurnAsync(actorName, key, ct).ConfigureAwait(false);
+                            if (ActorStore.IsDistributed)
+                            {
+                                var previous = pinned?.Actor ?? prevActors.GetValueOrDefault(actorName) ?? nextDecl;
+                                // A peer may already have changed the field types. Read the version before coercion.
+                                var fresh = await ActorStore.LoadOneAsync(actorName, key, previous with { StateFields = [] }, ct).ConfigureAwait(false);
+                                if (fresh is not null && fresh.State.ActorVersion == nextBundle.Spec.Version)
+                                {
+                                    byKey[key] = ActorStateCodec.WithDeclaredStateTypes(fresh, nextDecl).State;
+                                    continue;
+                                }
+                                if (fresh?.State.ActorVersion is { } stored && stored != srcVersion)
+                                    throw new InvalidOperationException($"Cannot migrate {actorName} from {srcVersion}: persisted version is {stored}.");
+                                if (fresh is not null) oldState = ActorStateCodec.WithDeclaredStateTypes(fresh, previous).State;
+                            }
                             var migrated = StateMigrator.MigrateActorState(nextDecl, oldState, mig);
-                            await ActorStore.CommitAsync(actorName, key, migrated, ct: ct).ConfigureAwait(false);
+                            if (ActorStore.IsDistributed) migrated.ActorVersion = nextBundle.Spec.Version;
+                            await turn.CommitAsync(migrated, ct: ct).ConfigureAwait(false);
                             byKey[key] = migrated;
                             affected++;
                         }
@@ -1155,7 +1178,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
             using var targetPermit = await InternalDelivery.AcquireTargetPermitOrDeferAsync(
                 actor.Name, isInternal, _isRetryDelivery.Value, ct).ConfigureAwait(false);
             IDisposable? keyPermit = null;
-            IAsyncDisposable? distLock = null;
+            IActorTurn? distLock = null;
             Interlocked.Increment(ref _deliveryWaiters);
             OrgTelemetry.DeliveryWaiters.Add(1,
                 new KeyValuePair<string, object?>("org.name", _spec.Name),
@@ -1167,7 +1190,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
                 {
                     using (ingressRoot ? IngressAdmission.EnterKeyWait(lockKey, keyGate.IsBusy) : null)
                         keyPermit = await InternalDelivery.AcquireKeyLockAsync(lockKey, isInternal, _isRetryDelivery.Value, ct).ConfigureAwait(false);
-                    distLock = await ActorStore.AcquireDistributedLockAsync(actor.Name, key, ct).ConfigureAwait(false);
+                    distLock = await ActorStore.OpenTurnAsync(actor.Name, key, ct).ConfigureAwait(false);
                 }
                 finally
                 {
@@ -1197,7 +1220,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
                 if (ActorStore.IsDistributed)
                 {
                     var fresh = await ActorStore.LoadOneAsync(activeActor.Name, key, activeActor, ct).ConfigureAwait(false);
-                    committedState = fresh?.State ?? ActorInstanceState.CreateInitial(activeActor);
+                    committedState = StateForVersion(fresh, activeActor, activeBundle.Spec.Version);
                     _actorStates[activeActor.Name][key] = committedState;
                 }
                 else
@@ -1254,13 +1277,13 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
                     if (isReentrantTurn && keyPermit is null)
                     {
                         keyPermit = await keyGate.AcquireUnboundedAsync(isRetry: true, ct).ConfigureAwait(false);
-                        distLock = await ActorStore.AcquireDistributedLockAsync(actor.Name, key, ct).ConfigureAwait(false);
+                        distLock = await ActorStore.OpenTurnAsync(actor.Name, key, ct).ConfigureAwait(false);
                         // Rebase onto latest committed state so interleaved turns' field writes, ProcessedEnvelopeIds, and StashedEnvelopes are never lost!
                         ActorInstanceState rebasedState;
                         if (ActorStore.IsDistributed)
                         {
                             var reloaded = await ActorStore.LoadOneAsync(activeActor.Name, key, activeActor, ct).ConfigureAwait(false);
-                            rebasedState = reloaded?.State ?? ActorInstanceState.CreateInitial(activeActor);
+                            rebasedState = StateForVersion(reloaded, activeActor, activeBundle.Spec.Version);
                             _actorStates[activeActor.Name][key] = rebasedState;
                         }
                         else
@@ -1272,6 +1295,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
                     step = session.Resume(need.ContinuationId, effectResult);
                 }
 
+                var turn = distLock ?? throw new InvalidOperationException("Actor turn resumed without its lock.");
                 sw.Stop();
                 ReplayRecorder?.RecordActorTurn(env, effectResults);
                 if (ShadowRunner is not null && preTurnSnapshot is not null)
@@ -1298,7 +1322,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
                         break;
 
                     case Stashed stashed:
-                        await ActorStore.CommitAsync(activeActor.Name, key, stashed.UpdatedState, ct: ct);
+                        await turn.CommitAsync(stashed.UpdatedState, ct: ct);
                         _actorStates[activeActor.Name][key] = stashed.UpdatedState;
                         ReportOutcome(env.EnvelopeId, InboxOutcome.Stashed);
                         EmitNodeStatus(corrId, activeActor.Name, "waiting_human", $"stashed {env.MsgType}");
@@ -1324,7 +1348,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
                                 activeBundle.LawSha256, activeActor.MemoryGroups, committed.NewState,
                                 committed.Outbox, committed.UnstashedToReplay, hopCount: _currentHopCount.Value)
                             : null;
-                        await ActorStore.CommitAsync(activeActor.Name, key, committed.NewState, deliveryBatch, ct);
+                        await turn.CommitAsync(committed.NewState, deliveryBatch, ct);
                         _actorStates[activeActor.Name][key] = committed.NewState;
                         ReportOutcome(env.EnvelopeId, InboxOutcome.Committed);
                         deferredOutboxActor = activeActor;
@@ -2214,10 +2238,19 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
                 : corrId)
             : null;
 
-    private async Task<HashSet<string>> LoadAgentProcessedIdsAsync(string ns, string key, CancellationToken ct)
+    private static ActorInstanceState StateForVersion(ActorPersistedEntry? entry, ActorDecl actor, string version)
+    {
+        var state = entry?.State ?? ActorInstanceState.CreateInitial(actor);
+        if (state.ActorVersion is { } stored && stored != version)
+            throw new InvalidOperationException($"Cannot run {actor.Name} at version {version}: persisted version is {stored}.");
+        state.ActorVersion = version;
+        return state;
+    }
+
+    private static async Task<HashSet<string>> LoadAgentProcessedIdsAsync(IThreadTurn turn, string ns, CancellationToken ct)
     {
         var set = new HashSet<string>(StringComparer.Ordinal);
-        var saved = await Threads.LoadAsync(ns, key, ct).ConfigureAwait(false);
+        var saved = await turn.LoadAsync(ns, ct).ConfigureAwait(false);
         if (saved is { ValueKind: JsonValueKind.Array } arr)
         {
             foreach (var item in arr.EnumerateArray())
@@ -2231,11 +2264,10 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
         return set;
     }
 
-    private Task SaveAgentProcessedIdsAsync(string ns, string key, HashSet<string> ids, CancellationToken ct)
+    private static JsonElement SerializeAgentProcessedIds(HashSet<string> ids)
     {
         var arr = ids.Order(StringComparer.Ordinal).Select(id => new Dictionary<string, string>(StringComparer.Ordinal) { ["envelope_id"] = id }).ToArray();
-        var el = JsonSerializer.SerializeToElement(arr);
-        return Threads.SaveAsync(ns, key, el, ct);
+        return JsonSerializer.SerializeToElement(arr);
     }
 
     /// <summary>
@@ -2438,7 +2470,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
         AIAgent? mafAgent = null;
         OrgHarnessEnforcingChatClient? harnessClient = null;
         SemaphoreSlim? threadLock = null;
-        IAsyncDisposable? distThreadLock = null;
+        IThreadTurn? distThreadLock = null;
 
         void RecordIncrementalUsage(int inDelta, int outDelta)
         {
@@ -2519,7 +2551,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
                         await sem.WaitAsync(ct);
                         ingressThreadWaiter?.Dispose();
                         threadLock = sem;
-                        distThreadLock = await Threads.AcquireDistributedLockAsync(agent.Name, threadKey, ct).ConfigureAwait(false);
+                        distThreadLock = await Threads.OpenTurnAsync(agent.Name, threadKey, ct).ConfigureAwait(false);
                     }
                     finally
                     {
@@ -2537,11 +2569,11 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
                     var sem = _threadLocks.GetOrAdd($"{processedNs}::{processedKey}", _ => new SemaphoreSlim(1, 1));
                     await sem.WaitAsync(ct);
                     threadLock = sem;
-                    distThreadLock = await Threads.AcquireDistributedLockAsync(processedNs, processedKey, ct).ConfigureAwait(false);
+                    distThreadLock = await Threads.OpenTurnAsync(processedNs, processedKey, ct).ConfigureAwait(false);
                 }
 
                 // Durable per-agent/thread processed-id check: prevents a lease takeover or post-retention replay from re-running the model.
-                var priorProcessed = await LoadAgentProcessedIdsAsync(processedNs, processedKey, ct).ConfigureAwait(false);
+                var priorProcessed = await LoadAgentProcessedIdsAsync(distThreadLock, processedNs, ct).ConfigureAwait(false);
                 if (priorProcessed.Contains(inboundEnvelopeId))
                 {
                     RecordFlight(corrId, $"Agent:{agent.Name}", "AGENT_DUPLICATE_IGNORED", $"env={inboundEnvelopeId} thread={threadKey ?? "stateless"}");
@@ -2550,7 +2582,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
                 }
 
                 JsonElement? savedThread = threadKey is not null
-                    ? await Threads.LoadAsync(agent.Name, threadKey, ct)
+                    ? await distThreadLock.LoadAsync(agent.Name, ct)
                     : null;
 
                 AgentSession? session = null;
@@ -2612,15 +2644,17 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
                     agentActivity?.SetTag("error.type", ex.GetType().FullName ?? ex.GetType().Name);
                 }
 
-                if (completedRun && threadKey is not null && session is not null)
-                {
-                    var serialized = await mafAgent.SerializeSessionAsync(session, cancellationToken: ct);
-                    await Threads.SaveAsync(agent.Name, threadKey, serialized, ct);
-                }
                 if (completedRun)
                 {
                     priorProcessed.Add(inboundEnvelopeId);
-                    await SaveAgentProcessedIdsAsync(processedNs, processedKey, priorProcessed, ct).ConfigureAwait(false);
+                    var processed = SerializeAgentProcessedIds(priorProcessed);
+                    if (threadKey is not null && session is not null)
+                    {
+                        var serialized = await mafAgent.SerializeSessionAsync(session, cancellationToken: ct);
+                        await distThreadLock.SaveWithProcessedAsync(agent.Name, serialized, processed, ct).ConfigureAwait(false);
+                    }
+                    else
+                        await distThreadLock.SaveAsync(processedNs, processed, ct).ConfigureAwait(false);
                 }
             }
         }

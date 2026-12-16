@@ -58,6 +58,23 @@ services:
     volumes:
       - ./mcp-servers:/app:ro
 
+  llm-mock:
+    image: ghcr.io/axium-lab/llm-mock:0.8.1@sha256:73576248ae97a5cc920052af5646cf7e249ba524216414f7fda51efcd40e4d56
+
+  llm-mock-gateway:
+    image: python:3.12-alpine
+    command: python3 /app/llm_mock_gateway.py
+    depends_on: [llm-mock]
+    volumes:
+      - ./e2e/llm_mock_gateway.py:/app/llm_mock_gateway.py:ro
+    ports:
+      - "127.0.0.1:18130:3000"
+    healthcheck:
+      test: ["CMD", "python3", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:3000/health', timeout=2).close()"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+
   cosmos:
     profiles: ["cosmos"]
     image: mcr.microsoft.com/cosmosdb/linux/azure-cosmos-emulator:vnext-preview

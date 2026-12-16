@@ -313,4 +313,4 @@ server.start()
 
 - **Stateless agents** (no `thread_by`) execute on whichever pod dispatches the turn, sharing `[memories.*]` through Postgres, Cosmos DB, Foundry, or `git_memory_graph`.
 - **Stateful agents (`thread_by(key_field)`)** persist conversation history externally via `[threads]` (`postgres`, `azure_table`, or `cosmos`), so subsequent turns transparently resume on whichever pod handles them.
-- **Concurrent same-key caveat:** `cluster_actor_forwarder` routes deterministic actors only; AI agent turns execute locally on the calling pod. If two requests for the same `(AgentName, threadKey)` can arrive concurrently on different pods, route `thread_by` agent traffic through `OrgClusterRouter` or add a distributed lock around thread load/save.
+- **Concurrent same-key turns:** Agents run on the calling pod. The PostgreSQL thread store serializes each `(AgentName, threadKey)` across pods and [fences writes](./persistence.md) on the lock session. For stores without distributed coordination, route each thread to a single writer.

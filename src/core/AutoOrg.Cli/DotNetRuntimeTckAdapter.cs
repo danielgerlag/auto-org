@@ -806,6 +806,17 @@ public sealed class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
         public bool IsDistributed => inner.IsDistributed;
         public string Capabilities => inner.Capabilities;
         public Task<IAsyncDisposable> AcquireDistributedLockAsync(string actorName, string key, CancellationToken ct = default) => inner.AcquireDistributedLockAsync(actorName, key, ct);
+        public async Task<IActorTurn> OpenTurnAsync(string actorName, string key, CancellationToken ct = default)
+            => new SpyTurn(this, actorName, await inner.OpenTurnAsync(actorName, key, ct));
+        private sealed class SpyTurn(SpyPersistActorStateStore spy, string actorName, IActorTurn turn) : IActorTurn
+        {
+            public Task CommitAsync(ActorInstanceState state, ActorDeliveryBatch? batch, CancellationToken ct)
+            {
+                spy.WrittenActors.Add(actorName);
+                return turn.CommitAsync(state, batch, ct);
+            }
+            public ValueTask DisposeAsync() => turn.DisposeAsync();
+        }
         public Task<IReadOnlyList<ActorPersistedEntry>> LoadAllAsync(IReadOnlyDictionary<string, ActorDecl> actors, CancellationToken ct = default) => inner.LoadAllAsync(actors, ct);
         public Task<ActorPersistedEntry?> LoadOneAsync(string actorName, string key, ActorDecl actor, CancellationToken ct = default) => inner.LoadOneAsync(actorName, key, actor, ct);
         public Task<IReadOnlyList<ActorPersistedEntry>> LoadStalePendingOutboxesAsync(IReadOnlyDictionary<string, ActorDecl> actors, TimeSpan minAge, CancellationToken ct = default) => inner.LoadStalePendingOutboxesAsync(actors, minAge, ct);

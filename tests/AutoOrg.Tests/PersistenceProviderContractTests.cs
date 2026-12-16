@@ -1,7 +1,8 @@
+using System.Diagnostics.Metrics;
 using System.Security.Cryptography;
 using System.Net.Http.Json;
-using System.Text.Json;
 using System.Text;
+using System.Text.Json;
 using System.Text.RegularExpressions;
 using AutoOrg.Core;
 using AutoOrg.Persistence.AzureStorage;
@@ -11,6 +12,7 @@ using AutoOrg.Persistence.Postgres;
 using AutoOrg.Runtime;
 using AutoOrg.Server;
 using AutoOrg.Runtime.Foundry;
+using AutoOrg.Runtime.Maf;
 using Azure;
 using Azure.Data.Tables;
 using Azure.Storage.Blobs;
@@ -215,6 +217,46 @@ public sealed class PersistenceProviderContractTests
     }
 
     [PersistenceProviderFact]
+    public async Task PostgresReplicasApplyNonIdempotentMigrationOnce()
+    {
+        var scope = "upgrade_" + Guid.NewGuid().ToString("N");
+        var connection = Required("AUTOORG_PERSISTENCE_POSTGRES");
+        var store = new NamespacedActorStateStore(scope, new PostgresActorStateStore(connection));
+        static OrgBundle Bundle(string source) => OrgBundle.Build(AorgParser.Parse(source), source,
+            new ProofAttestation("dev_bfs", true, 1, 1, [], "test"));
+        var before = Bundle("""org Swap version "1" { actor Gate { state { a: Int = 1 b: Int = 2 } } }""");
+        var after = Bundle("""
+            org Swap version "2" {
+              actor Gate { state { a: Int = 1 b: Int = 2 c: Int = 0 } }
+              migrate from "1" { actor Gate { map a -> b map b -> a init c = 0 } }
+            }
+            """);
+        OrgFabricEngine Replica() => new(before, ProofPolicy.DevBfs,
+            new OrgRuntimeConfig(new Dictionary<string, ModelTierBinding>(), new Dictionary<string, DecisionTierBinding>()),
+            [], new AutoApproveHumanHandler(), actorStateStore: store);
+        try
+        {
+            await using var first = Replica();
+            await using var second = Replica();
+            await store.CommitAsync("Gate", "k", ActorInstanceState.CreateInitial(before.Spec.Actors[0]));
+            Assert.Equal(1, await first.UpgradeBundleAsync(after));
+            Assert.Equal(0, await second.UpgradeBundleAsync(after));
+            Assert.Equal(2, second.GetActorState("Gate", "k")!["a"]);
+            var current = await store.LoadOneAsync("Gate", "k", after.Spec.Actors[0]);
+            Assert.Equal(1, current!.State.Fields["b"]);
+            Assert.Equal("2", current.State.ActorVersion);
+        }
+        finally
+        {
+            await using var conn = new NpgsqlConnection(connection);
+            await conn.OpenAsync();
+            await using var cleanup = new NpgsqlCommand("DELETE FROM autoorg_actors WHERE actor_name=@a", conn);
+            cleanup.Parameters.AddWithValue("a", $"{scope}::Gate");
+            await cleanup.ExecuteNonQueryAsync();
+        }
+    }
+
+    [PersistenceProviderFact]
     public async Task RendezvousConservationRequiresCurrentSharedStoreScope()
     {
         var source = await File.ReadAllTextAsync(Path.Combine(AppContext.BaseDirectory,
@@ -299,6 +341,121 @@ public sealed class PersistenceProviderContractTests
         delete.Parameters.AddWithValue("debit", current + "::Sender");
         delete.Parameters.AddWithValue("credit", current + "::Receiver");
         Assert.Equal(2, await delete.ExecuteNonQueryAsync());
+    }
+
+    [PersistenceProviderFact]
+    public async Task PostgresFailingMetricListenerCannotStrandLockOrSlot()
+    {
+        var name = "metrics_" + Guid.NewGuid().ToString("N");
+        var db = PostgresConnectionSource.ForConnectionString(new NpgsqlConnectionStringBuilder(
+            Required("AUTOORG_PERSISTENCE_POSTGRES")) { ApplicationName = name }.ConnectionString);
+        var store = new PostgresActorStateStore(db);
+        using var listener = new MeterListener();
+        var observed = new System.Collections.Concurrent.ConcurrentBag<string>();
+        var active = new AsyncLocal<bool> { Value = true };
+        listener.SetMeasurementEventCallback<double>((instrument, _, _, _) =>
+        {
+            if (!active.Value) return;
+            observed.Add(instrument.Name);
+            throw new InvalidOperationException("test metric fault");
+        });
+        foreach (var metric in new[] { OrgTelemetry.DbPoolWait, OrgTelemetry.DbLockWait, OrgTelemetry.DbLockHold })
+            listener.EnableMeasurementEvents(metric);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        for (var i = 0; i < 2; i++)
+        {
+            await using var handle = await store.AcquireDistributedLockAsync(name, "k", timeout.Token);
+        }
+        Assert.Equal(db.Budget.MaxConcurrentLocks, db.Budget.AvailableLockSlots);
+        Assert.Contains("aorg.db.pool_wait", observed);
+        Assert.Contains("aorg.db.lock_wait", observed);
+        Assert.Contains("aorg.db.lock_hold", observed);
+    }
+
+    [PersistenceProviderFact]
+    public async Task PostgresThreadRollsBackHistoryWhenProcessedWriteFails()
+    {
+        IAgentThreadStore store = new PostgresAgentThreadStore(Required("AUTOORG_PERSISTENCE_POSTGRES"));
+        var agent = "pair_" + Guid.NewGuid().ToString("N");
+        var processed = $"__agent_processed__:{agent}";
+        try
+        {
+            await using var turn = await store.OpenTurnAsync(agent, "k");
+            var old = JsonSerializer.SerializeToElement(1);
+            var next = JsonSerializer.SerializeToElement(2);
+            await turn.SaveWithProcessedAsync(agent, old, old, default);
+            // PostgreSQL jsonb rejects a zero code point in the second write.
+            await Assert.ThrowsAsync<PostgresException>(() =>
+                turn.SaveWithProcessedAsync(agent, next, JsonSerializer.SerializeToElement("\0"), default));
+            Assert.Equal(1, (await store.LoadAsync(agent, "k"))?.GetInt32());
+            Assert.Equal(1, (await store.LoadAsync(processed, "k"))?.GetInt32());
+            await turn.SaveWithProcessedAsync(agent, next, next, default);
+            Assert.Equal(2, (await store.LoadAsync(agent, "k"))?.GetInt32());
+            Assert.Equal(2, (await store.LoadAsync(processed, "k"))?.GetInt32());
+        }
+        finally
+        {
+            await store.DeleteAsync(agent, "k");
+            await store.DeleteAsync(processed, "k");
+        }
+    }
+
+    [PersistenceProviderFact]
+    public async Task PostgresLostTurnCannotOverwriteSuccessorStateOutboxOrThread()
+    {
+        var connection = Required("AUTOORG_PERSISTENCE_POSTGRES");
+        var scope = "turn_" + Guid.NewGuid().ToString("N");
+        var isolated = new NpgsqlConnectionStringBuilder(connection) { ApplicationName = scope }.ConnectionString;
+        await using var admin = new NpgsqlConnection(connection);
+        await admin.OpenAsync();
+        async Task DisconnectHolder()
+        {
+            await using var cmd = new NpgsqlCommand("""
+                SELECT pg_terminate_backend(pid) FROM pg_stat_activity
+                WHERE application_name = @scope AND pid IN
+                    (SELECT pid FROM pg_locks WHERE locktype = 'advisory' AND granted)
+                """, admin);
+            cmd.Parameters.AddWithValue("scope", scope);
+            Assert.Equal(true, await cmd.ExecuteScalarAsync());
+        }
+
+        try
+        {
+            IActorStateStore actors = new NamespacedActorStateStore(scope, new PostgresActorStateStore(isolated));
+            await using var stale = await actors.OpenTurnAsync("Counter", "k");
+            await stale.CommitAsync(PersistenceContractTests.State(1));
+            await DisconnectHolder();
+            await using (var owner = await actors.OpenTurnAsync("Counter", "k"))
+                await owner.CommitAsync(PersistenceContractTests.State(2), PersistenceContractTests.Batch("winner"));
+            await Assert.ThrowsAnyAsync<NpgsqlException>(() =>
+                stale.CommitAsync(PersistenceContractTests.State(3), PersistenceContractTests.Batch("lost")));
+            var current = await actors.LoadOneAsync("Counter", "k", PersistenceContractTests.Actor);
+            Assert.Equal(2, current!.State.Fields["count"]);
+            Assert.Equal("winner", Assert.Single(current.PendingBatches).InputEnvelopeId);
+
+            IAgentThreadStore threads = new PostgresAgentThreadStore(isolated);
+            var processed = $"__agent_processed__:{scope}";
+            await using var old = await threads.OpenTurnAsync(scope, "k");
+            await DisconnectHolder();
+            await using (var owner = await threads.OpenTurnAsync(scope, "k"))
+            {
+                await owner.SaveAsync(scope, JsonSerializer.SerializeToElement(2), default);
+                await owner.SaveAsync(processed, JsonSerializer.SerializeToElement(2), default);
+            }
+            await Assert.ThrowsAnyAsync<NpgsqlException>(() => old.SaveAsync(scope, JsonSerializer.SerializeToElement(3), default));
+            await Assert.ThrowsAsync<InvalidOperationException>(() => old.SaveAsync(processed, JsonSerializer.SerializeToElement(3), default));
+            Assert.Equal(2, (await threads.LoadAsync(scope, "k"))?.GetInt32());
+            Assert.Equal(2, (await threads.LoadAsync(processed, "k"))?.GetInt32());
+        }
+        finally
+        {
+            await using var cleanup = new NpgsqlCommand("""
+                DELETE FROM autoorg_actors WHERE actor_name = @scope || '::Counter';
+                DELETE FROM autoorg_threads WHERE agent_name IN (@scope, '__agent_processed__:' || @scope)
+                """, admin);
+            cleanup.Parameters.AddWithValue("scope", scope);
+            await cleanup.ExecuteNonQueryAsync();
+        }
     }
 
     [PersistenceProviderFact]

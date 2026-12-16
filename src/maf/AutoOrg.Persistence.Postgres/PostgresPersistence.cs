@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Globalization;
 using System.Buffers.Binary;
 using System.Security.Cryptography;
@@ -605,6 +606,66 @@ public sealed class PostgresPgVectorMemoryBackend : IMemoryStoreBackend
         => "[" + string.Join(",", v.Select(x => x.ToString("G7", CultureInfo.InvariantCulture))) + "]";
 }
 
+// The physical session is the fence. Never reopen a connection for a protected write.
+internal sealed class PostgresTurnLock(
+    NpgsqlConnection connection, PostgresPoolBudget.LockSlot slot, string lockKey, string kind, long acquired)
+    : IAsyncDisposable
+{
+    public NpgsqlConnection Connection => connection;
+
+    public static async Task<PostgresTurnLock> AcquireAsync(
+        PostgresConnectionSource db, string kind, string name, string key, CancellationToken ct)
+    {
+        var started = Stopwatch.GetTimestamp();
+        var lockKey = $"autoorg:{kind}:{name}:{key}";
+        try
+        {
+            var (conn, slot) = await db.OpenLockConnectionAsync(ct).ConfigureAwait(false);
+            try
+            {
+                await using var cmd = new NpgsqlCommand("SELECT pg_advisory_lock(hashtext(@k))", conn);
+                cmd.Parameters.AddWithValue("k", lockKey);
+                await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+                return new(conn, slot, lockKey, kind, Stopwatch.GetTimestamp());
+            }
+            catch
+            {
+                try { await conn.DisposeAsync().ConfigureAwait(false); }
+                finally { slot.Dispose(); }
+                throw;
+            }
+        }
+        finally
+        {
+            PostgresConnectionSource.RecordDuration(OrgTelemetry.DbLockWait, started, kind);
+        }
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        try
+        {
+            await using var cmd = new NpgsqlCommand("SELECT pg_advisory_unlock(hashtext(@k))", connection);
+            cmd.Parameters.AddWithValue("k", lockKey);
+            await cmd.ExecuteNonQueryAsync().ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is NpgsqlException or InvalidOperationException)
+        {
+            // A broken session cannot unlock; never return a possibly locked session to the pool.
+            if (connection.State == System.Data.ConnectionState.Open) NpgsqlConnection.ClearPool(connection);
+        }
+        finally
+        {
+            try { await connection.DisposeAsync().ConfigureAwait(false); }
+            finally
+            {
+                slot.Dispose();
+                PostgresConnectionSource.RecordDuration(OrgTelemetry.DbLockHold, acquired, kind);
+            }
+        }
+    }
+}
+
 public sealed class PostgresActorStateStore : IActorStateStore
 {
     private readonly PostgresConnectionSource _db;
@@ -682,40 +743,15 @@ public sealed class PostgresActorStateStore : IActorStateStore
         string key,
         CancellationToken ct = default)
     {
-        var lockKey = $"autoorg:actor:{actorName}:{key}";
-        var (conn, slot) = await _db.OpenLockConnectionAsync(ct).ConfigureAwait(false);
-        try
-        {
-            await using var cmd = new NpgsqlCommand("SELECT pg_advisory_lock(hashtext(@k))", conn);
-            cmd.Parameters.AddWithValue("k", lockKey);
-            await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
-            return new PgAdvisoryLockHandle(conn, slot, lockKey);
-        }
-        catch
-        {
-            await conn.DisposeAsync().ConfigureAwait(false);
-            slot.Dispose();
-            throw;
-        }
+        var handle = await PostgresTurnLock.AcquireAsync(_db, "actor", actorName, key, ct).ConfigureAwait(false);
+        return new LockedActor(handle, actorName, key);
     }
 
-    private sealed class PgAdvisoryLockHandle(NpgsqlConnection conn, PostgresPoolBudget.LockSlot slot, string lockKey) : IAsyncDisposable
+    private sealed class LockedActor(PostgresTurnLock handle, string actorName, string key) : IActorTurn
     {
-        public async ValueTask DisposeAsync()
-        {
-            try
-            {
-                await using var cmd = new NpgsqlCommand("SELECT pg_advisory_unlock(hashtext(@k))", conn);
-                cmd.Parameters.AddWithValue("k", lockKey);
-                await cmd.ExecuteNonQueryAsync().ConfigureAwait(false);
-            }
-            catch { /* connection close releases session advisory lock automatically */ }
-            finally
-            {
-                await conn.DisposeAsync().ConfigureAwait(false);
-                slot.Dispose();
-            }
-        }
+        public Task CommitAsync(ActorInstanceState state, ActorDeliveryBatch? batch, CancellationToken ct)
+            => PostgresActorStateStore.CommitAsync(handle.Connection, actorName, key, state, batch, ct);
+        public ValueTask DisposeAsync() => handle.DisposeAsync();
     }
 
     public async Task<IReadOnlyList<ActorPersistedEntry>> LoadAllAsync(
@@ -803,8 +839,14 @@ public sealed class PostgresActorStateStore : IActorStateStore
         ActorDeliveryBatch? batch = null,
         CancellationToken ct = default)
     {
-        var payload = ActorStateCodec.SerializeEntry(new(actorName, key, state, batch is null ? [] : [batch]));
         await using var conn = await _db.OpenConnectionAsync(ct).ConfigureAwait(false);
+        await CommitAsync(conn, actorName, key, state, batch, ct).ConfigureAwait(false);
+    }
+
+    private static async Task CommitAsync(NpgsqlConnection conn, string actorName, string key,
+        ActorInstanceState state, ActorDeliveryBatch? batch, CancellationToken ct)
+    {
+        var payload = ActorStateCodec.SerializeEntry(new(actorName, key, state, batch is null ? [] : [batch]));
         await using var cmd = new NpgsqlCommand("""
             INSERT INTO autoorg_actors (actor_name, actor_key, payload_json, updated_at)
             VALUES (@a, @k, @p::jsonb, NOW())
@@ -1076,6 +1118,11 @@ public sealed class PostgresAgentThreadStore : IAgentThreadStore
     public async Task<JsonElement?> LoadAsync(string agentName, string threadKey, CancellationToken ct = default)
     {
         await using var conn = await _db.OpenConnectionAsync(ct).ConfigureAwait(false);
+        return await LoadAsync(conn, agentName, threadKey, ct).ConfigureAwait(false);
+    }
+
+    private async Task<JsonElement?> LoadAsync(NpgsqlConnection conn, string agentName, string threadKey, CancellationToken ct)
+    {
         await using var cmd = new NpgsqlCommand(
             "SELECT session_json::text, saved_at FROM autoorg_threads WHERE agent_name = @a AND thread_key = @k", conn);
         cmd.Parameters.AddWithValue("a", agentName);
@@ -1087,7 +1134,7 @@ public sealed class PostgresAgentThreadStore : IAgentThreadStore
         if (_ttl is { } ttl && DateTimeOffset.UtcNow - savedAt > ttl)
         {
             await r.DisposeAsync().ConfigureAwait(false);
-            await DeleteAsync(agentName, threadKey, ct).ConfigureAwait(false);
+            await DeleteAsync(conn, agentName, threadKey, ct).ConfigureAwait(false);
             return null;
         }
         using var doc = JsonDocument.Parse(json);
@@ -1097,6 +1144,11 @@ public sealed class PostgresAgentThreadStore : IAgentThreadStore
     public async Task SaveAsync(string agentName, string threadKey, JsonElement serializedSession, CancellationToken ct = default)
     {
         await using var conn = await _db.OpenConnectionAsync(ct).ConfigureAwait(false);
+        await SaveAsync(conn, agentName, threadKey, serializedSession, ct).ConfigureAwait(false);
+    }
+
+    private static async Task SaveAsync(NpgsqlConnection conn, string agentName, string threadKey, JsonElement serializedSession, CancellationToken ct)
+    {
         await using var cmd = new NpgsqlCommand("""
             INSERT INTO autoorg_threads (agent_name, thread_key, session_json, saved_at)
             VALUES (@a, @k, @s::jsonb, NOW())
@@ -1128,6 +1180,11 @@ public sealed class PostgresAgentThreadStore : IAgentThreadStore
     public async Task DeleteAsync(string agentName, string threadKey, CancellationToken ct = default)
     {
         await using var conn = await _db.OpenConnectionAsync(ct).ConfigureAwait(false);
+        await DeleteAsync(conn, agentName, threadKey, ct).ConfigureAwait(false);
+    }
+
+    private static async Task DeleteAsync(NpgsqlConnection conn, string agentName, string threadKey, CancellationToken ct)
+    {
         await using var cmd = new NpgsqlCommand("DELETE FROM autoorg_threads WHERE agent_name = @a AND thread_key = @k", conn);
         cmd.Parameters.AddWithValue("a", agentName);
         cmd.Parameters.AddWithValue("k", threadKey);
@@ -1136,40 +1193,26 @@ public sealed class PostgresAgentThreadStore : IAgentThreadStore
 
     public async Task<IAsyncDisposable> AcquireDistributedLockAsync(string agentName, string threadKey, CancellationToken ct = default)
     {
-        var lockKey = $"autoorg:thread:{agentName}:{threadKey}";
-        var (conn, slot) = await _db.OpenLockConnectionAsync(ct).ConfigureAwait(false);
-        try
-        {
-            await using var cmd = new NpgsqlCommand("SELECT pg_advisory_lock(hashtext(@k))", conn);
-            cmd.Parameters.AddWithValue("k", lockKey);
-            await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
-            return new PgThreadAdvisoryLockHandle(conn, slot, lockKey);
-        }
-        catch
-        {
-            await conn.DisposeAsync().ConfigureAwait(false);
-            slot.Dispose();
-            throw;
-        }
+        var handle = await PostgresTurnLock.AcquireAsync(_db, "thread", agentName, threadKey, ct).ConfigureAwait(false);
+        return new LockedThread(this, handle, agentName, threadKey);
     }
 
-    private sealed class PgThreadAdvisoryLockHandle(NpgsqlConnection conn, PostgresPoolBudget.LockSlot slot, string lockKey) : IAsyncDisposable
+    private sealed class LockedThread(PostgresAgentThreadStore store, PostgresTurnLock handle, string agent, string key) : IThreadTurn
     {
-        public async ValueTask DisposeAsync()
+        private string Namespace(string name) => name == agent || name == $"__agent_processed__:{agent}"
+            ? name : throw new InvalidOperationException("Thread namespace does not belong to this turn.");
+        public Task<JsonElement?> LoadAsync(string name, CancellationToken ct)
+            => store.LoadAsync(handle.Connection, Namespace(name), key, ct);
+        public Task SaveAsync(string name, JsonElement session, CancellationToken ct)
+            => PostgresAgentThreadStore.SaveAsync(handle.Connection, Namespace(name), key, session, ct);
+        public async Task SaveWithProcessedAsync(string name, JsonElement session, JsonElement processed, CancellationToken ct)
         {
-            try
-            {
-                await using var cmd = new NpgsqlCommand("SELECT pg_advisory_unlock(hashtext(@k))", conn);
-                cmd.Parameters.AddWithValue("k", lockKey);
-                await cmd.ExecuteNonQueryAsync().ConfigureAwait(false);
-            }
-            catch { /* connection close releases session advisory lock automatically */ }
-            finally
-            {
-                await conn.DisposeAsync().ConfigureAwait(false);
-                slot.Dispose();
-            }
+            await using var tx = await handle.Connection.BeginTransactionAsync(ct).ConfigureAwait(false);
+            await SaveAsync(name, session, ct).ConfigureAwait(false);
+            await SaveAsync($"__agent_processed__:{name}", processed, ct).ConfigureAwait(false);
+            await tx.CommitAsync(ct).ConfigureAwait(false);
         }
+        public ValueTask DisposeAsync() => handle.DisposeAsync();
     }
 }
 

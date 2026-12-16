@@ -27,6 +27,11 @@ class ThreadStore:
     def save(self, agent_name: str, thread_key: str, history: list[dict[str, Any]]) -> None:
         raise NotImplementedError
 
+    def save_with_processed(self, agent_name: str, thread_key: str, history: list[dict[str, Any]],
+                            processed: list[dict[str, Any]]) -> None:
+        self.save(agent_name, thread_key, history)
+        self.save(f"__agent_processed__:{agent_name}", thread_key, processed)
+
     def delete(self, agent_name: str, thread_key: str) -> None:
         raise NotImplementedError
 
