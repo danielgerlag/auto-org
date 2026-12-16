@@ -119,11 +119,15 @@ resource "google_compute_health_check" "server" {
     port         = 8080
     request_path = "/healthz"
   }
+
+  lifecycle {
+    create_before_destroy = true
+  }
 }
 
 resource "google_compute_region_instance_group_manager" "server" {
   count              = local.is_vm ? 1 : 0
-  name               = "${var.name}-mig"
+  name               = length(var.zones) > 0 ? "${var.name}-mig-${substr(sha1(jsonencode(sort(var.zones))), 0, 8)}" : "${var.name}-mig"
   region             = var.region
   base_instance_name = var.name
   target_size        = var.instance_count
@@ -150,5 +154,9 @@ resource "google_compute_region_instance_group_manager" "server" {
     minimal_action        = "REPLACE"
     max_surge_fixed       = 4
     max_unavailable_fixed = 0
+  }
+
+  lifecycle {
+    create_before_destroy = true
   }
 }

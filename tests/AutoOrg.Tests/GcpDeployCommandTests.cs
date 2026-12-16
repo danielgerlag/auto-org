@@ -253,6 +253,49 @@ public class GcpDeployCommandTests
     }
 
     [Fact]
+    public void EmbeddedModule_PlatformSwitch_OrdersBackendReplacementBeforeBackendDestruction()
+    {
+        var files = GcpDeployRunner.EmbeddedModuleFiles().ToDictionary(f => f.RelativePath, f => f.Content);
+
+        static string ResourceBlock(string hcl, string type, string name)
+        {
+            var header = $"resource \"{type}\" \"{name}\" {{";
+            var start = hcl.IndexOf(header, StringComparison.Ordinal);
+            Assert.True(start >= 0, $"Missing {header}");
+            var depth = 0;
+            for (var i = start; i < hcl.Length; i++)
+            {
+                if (hcl[i] == '{') depth++;
+                else if (hcl[i] == '}' && --depth == 0)
+                    return string.Join('\n', hcl[start..(i + 1)].Split('\n').Where(line => !line.TrimStart().StartsWith('#')));
+            }
+            throw new InvalidOperationException($"Unterminated block {header}");
+        }
+
+        var neg = ResourceBlock(files["lb.tf"], "google_compute_region_network_endpoint_group", "run");
+        Assert.Contains("create_before_destroy = true", neg);
+        Assert.Contains("service = var.name", neg);
+        // Must not depend on google_cloud_run_v2_service.server so create_before_destroy does not propagate to it
+        // and break single-writer destroy-before-create replacement for state_store = "gcs".
+        Assert.DoesNotContain("google_cloud_run_v2_service.server", neg);
+
+        var backend = ResourceBlock(files["lb.tf"], "google_compute_backend_service", "server");
+        Assert.Contains("name                  = \"${var.name}-backend-${var.platform}\"", backend);
+        Assert.Contains("create_before_destroy = true", backend);
+
+        var urlMap = ResourceBlock(files["lb.tf"], "google_compute_url_map", "server");
+        Assert.Contains("depends_on = [google_cloud_run_v2_service.server]", urlMap);
+        Assert.DoesNotContain("create_before_destroy", urlMap);
+
+        var healthCheck = ResourceBlock(files["compute.tf"], "google_compute_health_check", "server");
+        Assert.Contains("create_before_destroy = true", healthCheck);
+
+        var mig = ResourceBlock(files["compute.tf"], "google_compute_region_instance_group_manager", "server");
+        Assert.Contains("create_before_destroy = true", mig);
+        Assert.Contains("sha1(jsonencode(sort(var.zones)))", mig);
+    }
+
+    [Fact]
     public async Task Execute_Create_ResolvesCallerCidrSavesVariablesAndApplies()
     {
         var cloud = new FakeCloud();
