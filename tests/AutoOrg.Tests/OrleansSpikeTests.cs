@@ -780,6 +780,70 @@ public class OrleansSpikeTests
     }
 
     [Fact]
+    public async Task OrleansOutbox_TransientFailuresAreRetriedThenDeadLetteredForInspection()
+    {
+        const string src = """
+            org OutboxDeadLetterOrg version "1.0.0" {
+              msg Kick(id: Id)
+              msg Done(id: Id)
+              actor Emitter keyed_by(id: Id) {
+                state { kicked: Bool = false }
+                on k: Kick from Client {
+                  kicked = true
+                  emit Done(k.id) -> External
+                }
+              }
+            }
+            """;
+        var spec = AorgParser.Parse(src);
+        var bundle = OrgBundle.Build(spec, src, new ProofAttestation("dev_bfs", true, 1, 1, [], "test"));
+        RoutingEffectHost? effectHost = null;
+
+        using var host = Host.CreateDefaultBuilder()
+            .UseOrleans(silo => silo
+                .UseLocalhostClustering(siloPort: GetFreePort(), gatewayPort: GetFreePort())
+                .AddMemoryGrainStorage("AutoOrgStore")
+                .UseInMemoryReminderService())
+            .ConfigureServices(services =>
+            {
+                services.AddSingleton(bundle);
+                services.AddSingleton<IOrleansEffectHost>(sp =>
+                    effectHost = new RoutingEffectHost(bundle, sp.GetRequiredService<IGrainFactory>()) { FailAllOutbox = true });
+            })
+            .Build();
+
+        await host.StartAsync();
+        try
+        {
+            var grain = host.Services.GetRequiredService<IGrainFactory>().GetGrain<IOrgActorGrain>("Emitter::DLQ");
+            var commit = await grain.CommitEnvelopeAsync(new OrleansEnvelopeDto
+            {
+                EnvelopeId = "outbox-dead-1",
+                CorrelationId = "DLQ",
+                Sender = "Client",
+                Target = "Emitter",
+                MsgType = "Kick",
+                PayloadJson = new Dictionary<string, string> { ["id"] = JsonSerializer.Serialize("DLQ") }
+            });
+            Assert.Equal("Committed", commit.Outcome);
+
+            for (var attempt = 1; attempt < 8; attempt++)
+                await Assert.ThrowsAnyAsync<Exception>(() => grain.FlushPendingOutboxAsync());
+            await grain.FlushPendingOutboxAsync();
+
+            var state = await grain.InspectStateAsync();
+            Assert.Empty(state.PendingOutbox);
+            var dead = Assert.Single(state.DeadOutbox);
+            Assert.Equal(("emit", 8, "SIMULATED_OUTBOX_FAILURE"), (dead.Kind, dead.Attempts, dead.LastError));
+            Assert.Empty(effectHost!.Dispatched);
+        }
+        finally
+        {
+            await host.StopAsync();
+        }
+    }
+
+    [Fact]
     public void Issue48_OrleansIngressExecutor_CanReachStatefulActor_CoversTransitiveCascades()
     {
         const string src = """
