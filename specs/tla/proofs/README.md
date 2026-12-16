@@ -137,7 +137,7 @@ The models follow the TLA+ that `TlaEmitter` produces. That module flips `stepPa
 Assumptions:
 
 - The BFS completed (no `StateLimitExceeded`), so the graph is finite.
-- The BFS and `TlaEmitter`'s `Fairness` have the same fairness classes: one per handler, drop, agent, role and world input.
+- On the shared fragment, BFS and `TlaEmitter` use the same classes: one per handler, drop, agent, role and fair world declaration. Optional inputs and timer losses are unlabelled by a fair class. BFS-only per-key message fairness uses concrete labels without symmetry; the emitter rejects it.
 - P is a state predicate.
 
 ## Related model-checked spec

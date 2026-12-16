@@ -722,9 +722,9 @@ public static class TlaEmitter
 
             var payloads = EnumerateTlaPayloads(mdecl, verify, spec, domains, floatEnc, we.TargetActor);
             var groupIds = new Dictionary<string, int>(StringComparer.Ordinal);
-            // Fairness class world(i): every input step generated for this `world_emit` declaration.
+            // Optional declarations still contribute every step to Next, but none to Fairness.
             var worldClass = new List<string>();
-            worldFairnessClasses.Add(worldClass);
+            if (!we.Optional) worldFairnessClasses.Add(worldClass);
             foreach (var pl in payloads)
             {
                 var keyExpr = targetActor is not null ? RuntimeKeyExpr(targetActor, mdecl, pl) : Quote(OrgStepKernel.SingletonKey);
@@ -1363,7 +1363,7 @@ public static class TlaEmitter
         sb.AppendLine();
 
         // Weak fairness per class, the same classes the BFS checker uses: handler(A,i) (delivery + resume steps), drop(A),
-        // agent(G), role(R) and world(i) (all inputs of one `world_emit`). Only losing an ephemeral timer is unfair.
+        // agent(G), role(R) and world(i) (all inputs of one fair `world_emit`).
         var fairness = new List<string>();
         fairness.AddRange(handlerFairnessClasses.Values.Select(steps => $"WF_vars({string.Join(" \\/ ", steps)})"));
         fairness.AddRange(dropSteps.Select(step => $"WF_vars({step})"));
@@ -1518,7 +1518,7 @@ public static class TlaEmitter
     {
         if (spec.Verifications.Any(v => v.ConservationClaims.Count > 0))
             return @"\* No TLA+ module: " + ConservationDecl.RequiresInduction;
-        return spec.Verifications.FirstOrDefault() is { HasMonitors: false } first && !spec.Verifications.Any(v => v.EffectList.Count > 0)
+        return spec.Verifications.FirstOrDefault() is { HasMonitors: false, FairDeliveryPerKey: false } first && !spec.Verifications.Any(v => v.EffectList.Count > 0)
             ? EmitTlaModule(spec, first) : "";
     }
 
@@ -1531,6 +1531,8 @@ public static class TlaEmitter
             throw new TlaEmitException("TLA+ does not model committed effect contracts. Use the BFS backend.");
         if (verify.HasMonitors)
             throw new TlaEmitException($"Verify block '{verify.Name}' uses recurring response or message precedence, unsupported by the TLA+ backend. Use BFS.");
+        if (verify.FairDeliveryPerKey)
+            throw new TlaEmitException($"Verify block '{verify.Name}' uses {VerifyDecl.FairDeliveryPerKeyBound}. TLA+ cannot enumerate all dynamically addressed keys for fairness. Use BFS.");
     }
 
     private static string RenderForAllInstances(

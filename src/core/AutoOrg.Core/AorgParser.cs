@@ -1955,7 +1955,9 @@ public sealed class AorgParser
                 var msgType = ExpectIdent();
                 Expect("->");
                 var target = ExpectIdent();
-                extEmits.Add(Mark(new ExternalEmitSpec(extName, msgType, target), itemStart));
+                bool optional = Match("optional");
+                if (!optional) Match("fair");
+                extEmits.Add(Mark(new ExternalEmitSpec(extName, msgType, target) { Optional = optional }, itemStart));
             }
             else if (Match("invariant"))
             {
