@@ -91,6 +91,10 @@ Decision coverage counts **tables**, not rows, calls or individual obligations. 
 
 Older certificates that omitted a claim or a decision table must be rebuilt and signed again, or reverified on load in .NET. Reducing the coverage totals or changing the certificate bounds cannot remove an obligation from the IR.
 
+**After a verifier soundness fix, rebuild and re-sign affected bundles** with the corrected verifier (`aorg build org.aorg --strict --sign-key local.key.pem`). Even a complete claim list can pass structural checks while carrying an old, incorrect result. Use `--min-verifier-version` only with a genuinely newer release containing the fix: SemVer ignores `+commit` build metadata.
+
+In .NET, `--reverify` is a fallback: a qualifying trusted signature wins first. To force a fresh local check without rebuilding, run `aorg verify-bundle org.orgir.json --reverify` with `AORG_PROOF_TRUSTED_KEYS` unset and no `--trusted-key` arguments. This checks the bundle but does not replace its certificate.
+
 `--backend tlc` adds an exhaustive TLC run. `--backend apalache` runs bounded symbolic model checking (`apalache-mc check`, recorded with `exhaustive: false` so Apalache alone never mints `strict_formal`; see [Apalache](/verification/external-and-assurance#apalache-backend-apalache)).
 
 ### Unbounded results (`--backend induction`)
