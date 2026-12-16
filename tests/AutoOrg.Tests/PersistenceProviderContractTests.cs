@@ -125,6 +125,50 @@ public sealed class PersistenceProviderContractTests
     }
 
     [PersistenceProviderFact]
+    public async Task ConservationInboxCacheSeparatesConnectionSettingsFromBindingOptions()
+    {
+        var db = Required("AUTOORG_PERSISTENCE_POSTGRES");
+        var schema = "inbox_" + Guid.NewGuid().ToString("N");
+        await using var conn = new NpgsqlConnection(db);
+        await conn.OpenAsync();
+        await using (var create = new NpgsqlCommand($"CREATE SCHEMA {schema}", conn))
+            await create.ExecuteNonQueryAsync();
+        using var registry = new InMemoryOrgRegistryStore();
+        try
+        {
+            await using var server = await ApplianceHostBuilder.BuildAsync(new AutoOrgServerOptions
+            {
+                Mode = "api", ClusterMode = "none", BindHost = "127.0.0.1", RegistryStoreOverride = registry,
+                ProofPolicyOverride = ProofPolicy.UnsafeUnverified, IngressInboxOverride = "on"
+            });
+            server.App.Urls.Clear();
+            server.App.Urls.Add("http://127.0.0.1:0");
+            await server.App.StartAsync();
+            using var http = new HttpClient { BaseAddress = new Uri(server.App.Urls.Single()) };
+            var source = await File.ReadAllTextAsync(Path.Combine(AppContext.BaseDirectory,
+                "..", "..", "..", "..", "..", "examples", "Conservation", "transfer.aorg"));
+            var bundleJson = OrgBundle.Build(AorgParser.Parse(source), source).ToManifestJson();
+            var prefix = $"[actors]\nbackend = \"postgres\"\nconnection_string = \"{db}";
+            (await http.PostAsJsonAsync("/v1/orgs/first/deploy", new
+                { bundleJson, bindingsToml = prefix + $"\"\nsearchpath = \"{schema}\"" })).EnsureSuccessStatusCode();
+            (await http.PostAsJsonAsync("/v1/orgs/second/deploy", new
+                { bundleJson, bindingsToml = prefix + $";searchpath={schema}\"" })).EnsureSuccessStatusCode();
+            var second = (await registry.GetAsync("second"))!;
+            Assert.Equal("actors:postgres", second.ConservationInboxLocator);
+            (await http.DeleteAsync("/v1/orgs/second")).EnsureSuccessStatusCode();
+            await using var marker = new NpgsqlCommand($"SELECT retired FROM {schema}.autoorg_inbox_scopes WHERE scope=@s", conn);
+            marker.Parameters.AddWithValue("s", second.InboxScope);
+            Assert.Equal(true, await marker.ExecuteScalarAsync());
+            await server.App.StopAsync();
+        }
+        finally
+        {
+            await using var drop = new NpgsqlCommand($"DROP SCHEMA {schema} CASCADE", conn);
+            await drop.ExecuteNonQueryAsync();
+        }
+    }
+
+    [PersistenceProviderFact]
     public async Task SharedRegistryRequiresDistributedConservationEvenWithoutRouting()
     {
         var source = await File.ReadAllTextAsync(Path.Combine(AppContext.BaseDirectory,
@@ -203,6 +247,7 @@ public sealed class PersistenceProviderContractTests
         var current = (await registry.GetAsync(orgId))!.InboxScope;
         Assert.Equal(current, (await peerRegistry.GetAsync(orgId))!.InboxScope);
         var before = await registry.GetAsync(orgId);
+        Assert.Equal("actors:postgres", before!.ConservationInboxLocator);
         foreach (var route in new[] { "deploy", "upgrade" })
         {
             using var rejected = await http.PostAsJsonAsync($"/v1/orgs/{orgId}/{route}", new

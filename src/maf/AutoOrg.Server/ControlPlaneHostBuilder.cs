@@ -74,6 +74,10 @@ public static class ControlPlaneHostBuilder
         return id.ToString("N");
     }
 
+    private static string ActorDirectory(ActorStoreBindingEntry? binding, string? baseDirectory)
+        => Path.GetFullPath(string.IsNullOrWhiteSpace(binding?.Path) ? "data/actors" : binding.Path,
+            baseDirectory ?? Directory.GetCurrentDirectory());
+
     internal static string ConservationStoreId(ActorStoreBindingEntry? binding, string? bindingsToml, string? baseDirectory,
         bool initialize = false)
     {
@@ -85,8 +89,7 @@ public static class ControlPlaneHostBuilder
         if (backend == "in_memory") return ActorStateCodec.Digest(backend, bindingsToml ?? "");
         if (backend == "json_dir")
         {
-            var path = string.IsNullOrWhiteSpace(binding?.Path) ? "data/actors" : binding.Path;
-            var directory = Path.GetFullPath(path, baseDirectory ?? Directory.GetCurrentDirectory());
+            var directory = ActorDirectory(binding, baseDirectory);
             return ActorStateCodec.Digest(backend, directory, DirectoryStoreId(directory, initialize), bindingsToml ?? "");
         }
         var settings = binding?.Options?.OrderBy(p => p.Key, StringComparer.Ordinal)
@@ -226,8 +229,9 @@ public static class ControlPlaneHostBuilder
         IInboxStore SharedInboxStore(ActorStoreBindingEntry? b, string? baseDirectory, bool useOverride = true)
         {
             if (useOverride && options.InboxStoreOverride is { } shared) return shared;
-            var key = b is null ? "in_memory" : string.Join("|", b.Backend.ToLowerInvariant(), baseDirectory ?? "", b.Path ?? "",
-                string.Join(";", (b.Options ?? new Dictionary<string, string>()).OrderBy(kv => kv.Key, StringComparer.Ordinal).Select(kv => $"{kv.Key}={kv.Value}")));
+            var settings = b?.Options?.OrderBy(p => p.Key, StringComparer.Ordinal)
+                .SelectMany(p => new[] { p.Key, p.Value }) ?? [];
+            var key = ActorStateCodec.Digest([b?.Backend.ToLowerInvariant() ?? "in_memory", baseDirectory ?? "", b?.Path ?? "", .. settings]);
             var store = inboxStores.GetOrAdd(key, _ => new Lazy<IInboxStore>(() => InboxStoreFactory.Create(b, baseDirectory)));
             try { return store.Value; }
             catch
@@ -278,7 +282,21 @@ public static class ControlPlaneHostBuilder
             return ConservationStoreId(binding, bindingsToml, baseBindingsDir, initialize: previous is null);
         }
 
-        MountedOrg BuildMountedOrg(OrgDeploymentRecord rec)
+        async Task<string> InboxLocatorAsync(ActorStoreBindingEntry? binding, CancellationToken token)
+        {
+            if (!InboxStoreFactory.IsSupported(binding)) return "none";
+            if (!sharedRegistry && options.InboxStoreOverride is { } custom)
+            {
+                // A reserved non-org scope gives an opaque adapter a stable identity without storing credentials.
+                var identity = await custom.GetScopeSecretAsync("autoorg:conservation-inbox:v1", token).ConfigureAwait(false);
+                return "override:" + InboxEntryCodec.Sha256Hex(identity);
+            }
+            if (string.Equals(binding?.Backend, "json_dir", StringComparison.OrdinalIgnoreCase))
+                return "json_dir:" + ActorDirectory(binding, baseBindingsDir);
+            return "actors:" + (binding?.Backend.ToLowerInvariant() ?? "in_memory");
+        }
+
+        async Task<MountedOrg> BuildMountedOrgAsync(OrgDeploymentRecord rec, CancellationToken token)
         {
             var policy = options.EffectiveProofPolicy;
             var bundle = OrgBundle.FromManifestJson(rec.BundleJson, policy, proofTrust);
@@ -290,6 +308,9 @@ public static class ControlPlaneHostBuilder
             if (rec.ConservationStoreId != DeploymentStoreId(bundle, parsedBindings?.Actors, rec.BindingsToml, rec) ||
                 (rec.RequiresFreshState && string.IsNullOrEmpty(rec.Incarnation)))
                 throw new ConservationUnavailable();
+            if (rec.ConservationInboxLocator is { } locator &&
+                locator != await InboxLocatorAsync(parsedBindings?.Actors, token).ConfigureAwait(false))
+                throw new ConservationUnavailable("The configured inbox does not match this conservation deployment.");
 
             var cfg = parsedBindings is not null
                 ? ToFoundryConfig(parsedBindings, bundle.Spec, baseBindingsDir)
@@ -418,7 +439,7 @@ public static class ControlPlaneHostBuilder
             return m;
         }
 
-        async Task ValidateMountAsync(OrgDeploymentRecord candidate, OrgDeploymentRecord? previous)
+        async Task ValidateMountAsync(OrgDeploymentRecord candidate, OrgDeploymentRecord? previous, CancellationToken token)
         {
             if (!candidate.RequiresFreshState) return;
             if (previous is not null)
@@ -429,7 +450,8 @@ public static class ControlPlaneHostBuilder
             // Validate the actual mount without publishing it, recovering outboxes or starting ingress.
             try
             {
-                await using var preview = BuildMountedOrg(candidate with { Incarnation = OrgDeploymentRecord.NewIncarnation(candidate.OrgId) });
+                await using var preview = await BuildMountedOrgAsync(candidate with
+                    { Incarnation = OrgDeploymentRecord.NewIncarnation(candidate.OrgId) }, token).ConfigureAwait(false);
             }
             catch (Exception ex) when (ex is NotSupportedException or FileNotFoundException or DirectoryNotFoundException)
             {
@@ -462,19 +484,37 @@ public static class ControlPlaneHostBuilder
         // Inboxes of deleted incarnations whose purge has not succeeded yet; the reconciliation loop retries them. Each is
         // pinned to its own incarnation's scope, so a late purge can never touch a redeployed org's inbox.
         var pendingPurges = new ConcurrentDictionary<string, Func<Task<int>>>(StringComparer.Ordinal);
-        Task<int> PurgeConservationInboxAsync(OrgDeploymentRecord record, IngressInbox? inbox)
+        async Task<(ActorStoreBindingEntry? Binding, bool UseOverride)> RetirementBindingAsync(OrgDeploymentRecord record, CancellationToken token)
         {
+            var locator = record.ConservationInboxLocator;
+            if (locator?.StartsWith("json_dir:", StringComparison.Ordinal) == true)
+                return (new ActorStoreBindingEntry("json_dir", locator["json_dir:".Length..]), false);
+            if (locator?.StartsWith("override:", StringComparison.Ordinal) == true)
+            {
+                if (options.InboxStoreOverride is null || locator != await InboxLocatorAsync(null, token).ConfigureAwait(false))
+                    throw new ConservationUnavailable("Restore the original conservation inbox override before retirement.");
+                return (null, true);
+            }
             var binding = string.IsNullOrWhiteSpace(record.BindingsToml)
                 ? baseBindings?.Actors : ParseDeployedBindings(record.BindingsToml).Actors;
-            // An explicit local override is independent of the actor directory. For derived stores,
-            // recheck the destination on every retry, before touching even a cached inbox.
-            if ((sharedRegistry || options.InboxStoreOverride is null) &&
+            if (locator is not null && (locator != "actors:" + (binding?.Backend.ToLowerInvariant() ?? "in_memory") ||
+                !InboxStoreFactory.IsSupported(binding) ||
+                record.ConservationStoreId != ConservationStoreId(binding, record.BindingsToml, baseBindingsDir)))
+                throw new ConservationUnavailable("Restore the original actor binding before retiring its inbox.");
+            return (binding, locator is null && !sharedRegistry && options.InboxStoreOverride is not null);
+        }
+
+        async Task<int> PurgeConservationInboxAsync(OrgDeploymentRecord record, IngressInbox? inbox)
+        {
+            if (record.ConservationInboxLocator == "none") return 0;
+            var (binding, useOverride) = await RetirementBindingAsync(record, CancellationToken.None).ConfigureAwait(false);
+            if (!useOverride && (record.ConservationInboxLocator is null || binding?.Backend == "json_dir") &&
                 record.ConservationStoreId != ConservationStoreId(binding, record.BindingsToml, baseBindingsDir))
                 throw new ConservationUnavailable();
-            if (inbox is not null) return inbox.DeleteScopeAsync();
-            var store = SharedInboxStore(binding, baseBindingsDir, useOverride: !sharedRegistry);
-            return new NamespacedInboxStore(record.OrgId, store, record.InboxScope, retireOnDelete: true)
-                .DeleteScopeAsync(record.OrgId);
+            if (inbox is not null) return await inbox.DeleteScopeAsync().ConfigureAwait(false);
+            var store = SharedInboxStore(binding, baseBindingsDir, useOverride);
+            return await new NamespacedInboxStore(record.OrgId, store, record.InboxScope, retireOnDelete: true)
+                .DeleteScopeAsync(record.OrgId).ConfigureAwait(false);
         }
 
         async Task PurgePendingAsync()
@@ -504,8 +544,9 @@ public static class ControlPlaneHostBuilder
             await PurgePendingAsync().ConfigureAwait(false);
         }
 
-        async Task<MountedOrg> StartMountAsync(MountedOrg m, CancellationToken startCt)
+        async Task<MountedOrg> StartMountAsync(OrgDeploymentRecord record, CancellationToken startCt)
         {
+            var m = await BuildMountedOrgAsync(record, startCt).ConfigureAwait(false);
             await m.Engine.RecoverPendingOutboxesAsync(startCt, isolateFailures: true).ConfigureAwait(false);
             m.Inbox?.Start();
             return m;
@@ -562,13 +603,13 @@ public static class ControlPlaneHostBuilder
                     }
 
                     // Otherwise remount cleanly with new bindings/bundle
-                    var replacement = await StartMountAsync(BuildMountedOrg(rec), syncCt).ConfigureAwait(false);
+                    var replacement = await StartMountAsync(rec, syncCt).ConfigureAwait(false);
                     mounted[orgId] = replacement;
                     await existing.DisposeAsync().ConfigureAwait(false);
                     return replacement;
                 }
 
-                var created = await StartMountAsync(BuildMountedOrg(rec), syncCt).ConfigureAwait(false);
+                var created = await StartMountAsync(rec, syncCt).ConfigureAwait(false);
                 mounted[orgId] = created;
                 return created;
             }
@@ -786,7 +827,9 @@ public static class ControlPlaneHostBuilder
                 {
                     ConservationStoreId = DeploymentStoreId(bundle, parsedBindings?.Actors, bindingsToml, previous)
                 };
-                await ValidateMountAsync(candidate, previous);
+                if (candidate.RequiresFreshState && previous is not { ConservationInboxLocator: null })
+                    candidate = candidate with { ConservationInboxLocator = await InboxLocatorAsync(parsedBindings?.Actors, reqCt) };
+                await ValidateMountAsync(candidate, previous, reqCt);
                 var saved = await registry.SaveAsync(candidate, "deploy", reqCt);
 
                 await EnsureOrgUpToDateAsync(orgId, reqCt);
@@ -887,7 +930,7 @@ public static class ControlPlaneHostBuilder
                     ConservationStoreId = DeploymentStoreId(nextBundle, parsedBindings?.Actors, bindingsToml, previous),
                     UpgradePolicyName = upgPolicy.ToString()
                 };
-                await ValidateMountAsync(candidate, previous);
+                await ValidateMountAsync(candidate, previous, reqCt);
                 var saved = await registry.SaveAsync(candidate, $"upgrade:{upgPolicy}", reqCt);
 
                 await EnsureOrgUpToDateAsync(orgId, reqCt);
@@ -944,6 +987,8 @@ public static class ControlPlaneHostBuilder
                 // A missing actor store must not prevent retirement. Fence the exact snapshot before
                 // taking the mount gate: in-memory registry listeners run inline and use the same gate.
                 RequireConservationOwner();
+                if (record.ConservationInboxLocator is not (null or "none"))
+                    await RetirementBindingAsync(record, reqCt);
                 var hadMount = mounted.TryGetValue(orgId, out var local) && local.Incarnation == record.InboxScope;
                 if (!await registry.DeleteIfCurrentAsync(record, reqCt)) throw new DeploymentConflictException();
                 var gate = mountLocks.GetOrAdd(orgId, _ => new SemaphoreSlim(1, 1));

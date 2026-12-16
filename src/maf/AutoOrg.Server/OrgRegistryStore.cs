@@ -52,6 +52,8 @@ public sealed record OrgDeploymentRecord(
     public string InboxScope => string.IsNullOrEmpty(Incarnation) ? OrgId : Incarnation;
 
     public string? ConservationStoreId { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? ConservationInboxLocator { get; init; }
     [JsonIgnore]
     public bool RequiresFreshState => ConservationStoreId is not null;
 
@@ -61,6 +63,7 @@ public sealed record OrgDeploymentRecord(
             throw new DeploymentConflictException();
         if (previous is null || !(RequiresFreshState || previous.RequiresFreshState)) return;
         if (ContractSha256 != previous.ContractSha256 || ConservationStoreId != previous.ConservationStoreId ||
+            ConservationInboxLocator != previous.ConservationInboxLocator ||
             (action != "deploy" && Incarnation != previous.Incarnation))
             throw new DeploymentConflictException();
     }
@@ -366,6 +369,7 @@ public sealed class PostgresOrgRegistryStore : IOrgRegistryStore
             ALTER TABLE autoorg_orgs ADD COLUMN IF NOT EXISTS upgrade_policy TEXT NOT NULL DEFAULT 'MigrateInPlace';
             ALTER TABLE autoorg_orgs ADD COLUMN IF NOT EXISTS incarnation TEXT NULL;
             ALTER TABLE autoorg_orgs ADD COLUMN IF NOT EXISTS conservation_store_id TEXT NULL;
+            ALTER TABLE autoorg_orgs ADD COLUMN IF NOT EXISTS conservation_inbox_locator TEXT NULL;
             CREATE TABLE IF NOT EXISTS autoorg_org_history (
                 id BIGSERIAL PRIMARY KEY,
                 org_id TEXT NOT NULL,
@@ -385,7 +389,7 @@ public sealed class PostgresOrgRegistryStore : IOrgRegistryStore
         var list = new List<OrgDeploymentRecord>();
         await using var conn = await _db.OpenConnectionAsync(ct).ConfigureAwait(false);
         await using var cmd = new NpgsqlCommand(
-            "SELECT org_id, generation, status, org_name, org_version, contract_sha256, law_sha256, bundle_json, raw_aorg_source, bindings_toml, updated_at, upgrade_policy, incarnation, conservation_store_id FROM autoorg_orgs ORDER BY org_id",
+            "SELECT org_id, generation, status, org_name, org_version, contract_sha256, law_sha256, bundle_json, raw_aorg_source, bindings_toml, updated_at, upgrade_policy, incarnation, conservation_store_id, conservation_inbox_locator FROM autoorg_orgs ORDER BY org_id",
             conn);
         await using var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
         while (await r.ReadAsync(ct).ConfigureAwait(false))
@@ -397,7 +401,7 @@ public sealed class PostgresOrgRegistryStore : IOrgRegistryStore
     {
         await using var conn = await _db.OpenConnectionAsync(ct).ConfigureAwait(false);
         await using var cmd = new NpgsqlCommand(
-            "SELECT org_id, generation, status, org_name, org_version, contract_sha256, law_sha256, bundle_json, raw_aorg_source, bindings_toml, updated_at, upgrade_policy, incarnation, conservation_store_id FROM autoorg_orgs WHERE org_id = @id",
+            "SELECT org_id, generation, status, org_name, org_version, contract_sha256, law_sha256, bundle_json, raw_aorg_source, bindings_toml, updated_at, upgrade_policy, incarnation, conservation_store_id, conservation_inbox_locator FROM autoorg_orgs WHERE org_id = @id",
             conn);
         cmd.Parameters.AddWithValue("id", orgId);
         await using var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
@@ -428,8 +432,8 @@ public sealed class PostgresOrgRegistryStore : IOrgRegistryStore
         string? incarnation;
         // Decide against the row being replaced, not a preflight read that can race another deployment.
         await using (var cmd = new NpgsqlCommand("""
-            INSERT INTO autoorg_orgs (org_id, generation, status, org_name, org_version, contract_sha256, law_sha256, bundle_json, raw_aorg_source, bindings_toml, upgrade_policy, incarnation, conservation_store_id, updated_at)
-            SELECT @id, 1, @st, @name, @ver, @csha, @lsha, @bjson, @raw, @btoml, @upol, @inc, @store, NOW()
+            INSERT INTO autoorg_orgs (org_id, generation, status, org_name, org_version, contract_sha256, law_sha256, bundle_json, raw_aorg_source, bindings_toml, upgrade_policy, incarnation, conservation_store_id, conservation_inbox_locator, updated_at)
+            SELECT @id, 1, @st, @name, @ver, @csha, @lsha, @bjson, @raw, @btoml, @upol, @inc, @store, @inbox, NOW()
             WHERE @deploy OR EXISTS (SELECT 1 FROM autoorg_orgs WHERE org_id = @id AND generation = @generation FOR UPDATE)
             ON CONFLICT (org_id) DO UPDATE SET
                 generation = autoorg_orgs.generation + 1,
@@ -445,6 +449,7 @@ public sealed class PostgresOrgRegistryStore : IOrgRegistryStore
                 updated_at = NOW()
             WHERE (autoorg_orgs.conservation_store_id IS NULL AND EXCLUDED.conservation_store_id IS NULL)
                OR (autoorg_orgs.conservation_store_id = EXCLUDED.conservation_store_id
+                   AND autoorg_orgs.conservation_inbox_locator IS NOT DISTINCT FROM EXCLUDED.conservation_inbox_locator
                    AND autoorg_orgs.contract_sha256 = EXCLUDED.contract_sha256
                    AND (@deploy OR autoorg_orgs.incarnation = @expected_inc))
             RETURNING generation, incarnation
@@ -462,6 +467,7 @@ public sealed class PostgresOrgRegistryStore : IOrgRegistryStore
             cmd.Parameters.AddWithValue("upol", string.IsNullOrWhiteSpace(record.UpgradePolicyName) ? "MigrateInPlace" : record.UpgradePolicyName);
             cmd.Parameters.AddWithValue("inc", OrgDeploymentRecord.NewIncarnation(record.OrgId));
             cmd.Parameters.AddWithValue("store", (object?)record.ConservationStoreId ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("inbox", (object?)record.ConservationInboxLocator ?? DBNull.Value);
             cmd.Parameters.AddWithValue("deploy", action == "deploy");
             cmd.Parameters.AddWithValue("generation", record.Generation);
             cmd.Parameters.AddWithValue("expected_inc", (object?)record.Incarnation ?? DBNull.Value);
@@ -604,7 +610,10 @@ public sealed class PostgresOrgRegistryStore : IOrgRegistryStore
         UpdatedAt: r.GetFieldValue<DateTimeOffset>(10),
         UpgradePolicyName: r.IsDBNull(11) ? "MigrateInPlace" : r.GetString(11),
         Incarnation: r.IsDBNull(12) ? null : r.GetString(12))
-        { ConservationStoreId = r.IsDBNull(13) ? null : r.GetString(13) };
+        {
+            ConservationStoreId = r.IsDBNull(13) ? null : r.GetString(13),
+            ConservationInboxLocator = r.IsDBNull(14) ? null : r.GetString(14)
+        };
 
     public void Dispose()
     {

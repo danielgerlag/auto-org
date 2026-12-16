@@ -282,12 +282,12 @@ public sealed class ConservationProofTests
             var spec = AorgParser.Parse(Source);
             var bundleJson = ProofCertifier.Seal(spec, Source, ProofCertifier.Certify(spec, "induction").Certificate!).ToManifestJson();
             var bindingsToml = $"[actors]\nbackend = \"json_dir\"\npath = \"{store.Replace('\\', '/')}\"";
-            async Task<BuiltApplianceServer> Start()
+            async Task<BuiltApplianceServer> Start(IInboxStore? configured)
             {
                 var server = await ApplianceHostBuilder.BuildAsync(new AutoOrgServerOptions
                 {
                     Mode = "api", RegistryDir = registry, ProofPolicyOverride = ProofPolicy.DevBfs, BindHost = "127.0.0.1",
-                    ClusterMode = "none", IngressInboxOverride = "on", InboxStoreOverride = inbox
+                    ClusterMode = "none", IngressInboxOverride = "on", InboxStoreOverride = configured
                 });
                 server.App.Urls.Clear();
                 server.App.Urls.Add("http://127.0.0.1:0");
@@ -295,12 +295,12 @@ public sealed class ConservationProofTests
                 return server;
             }
 
-            await using (var initial = await Start())
+            await using (var initial = await Start(inbox))
             {
                 using var http = new HttpClient { BaseAddress = new Uri(initial.App.Urls.Single()) };
                 (await http.PostAsJsonAsync("/v1/orgs/a/deploy", new { bundleJson, bindingsToml })).EnsureSuccessStatusCode();
                 (await http.PostAsJsonAsync("/v1/orgs/b/deploy", new { aorgSource = "org Healthy {}" })).EnsureSuccessStatusCode();
-                await using var peer = await Start();
+                await using var peer = await Start(inbox);
                 using var second = new HttpClient { BaseAddress = new Uri(peer.App.Urls.Single()) };
                 (await second.GetAsync("/v1/orgs/b/state")).EnsureSuccessStatusCode();
                 Assert.Equal(System.Net.HttpStatusCode.ServiceUnavailable, (await second.GetAsync("/v1/orgs/a/state")).StatusCode);
@@ -312,7 +312,7 @@ public sealed class ConservationProofTests
             var original = Path.Combine(temp.FullName, "original");
             Directory.Move(store, original);
             Directory.CreateDirectory(store);
-            await using (var restarted = await Start())
+            await using (var restarted = await Start(inbox))
             {
                 using var http = new HttpClient { BaseAddress = new Uri(restarted.App.Urls.Single()) };
                 Assert.Equal(System.Net.HttpStatusCode.ServiceUnavailable, (await http.GetAsync("/v1/orgs/a/state")).StatusCode);
@@ -330,8 +330,17 @@ public sealed class ConservationProofTests
             var secret = await inbox.GetScopeSecretAsync(scope);
             var other = (await records.GetAsync("b"))!.InboxScope;
             var otherSecret = await inbox.GetScopeSecretAsync(other);
+            foreach (var configured in new IInboxStore?[] { null, new InMemoryInboxStore() })
+            {
+                await using var changed = await Start(configured);
+                using var http = new HttpClient { BaseAddress = new Uri(changed.App.Urls.Single()) };
+                Assert.Equal(System.Net.HttpStatusCode.ServiceUnavailable, (await http.DeleteAsync("/v1/orgs/a")).StatusCode);
+                Assert.Equal(scope, (await records.GetAsync("a"))!.InboxScope);
+                Assert.Equal(secret, await inbox.GetScopeSecretAsync(scope));
+                await changed.App.StopAsync();
+            }
             File.Delete(Path.Combine(store, ".autoorg-conservation-id"));
-            await using (var unavailable = await Start())
+            await using (var unavailable = await Start(inbox))
             {
                 using var http = new HttpClient { BaseAddress = new Uri(unavailable.App.Urls.Single()) };
                 Assert.Equal(System.Net.HttpStatusCode.ServiceUnavailable, (await http.GetAsync("/v1/orgs/a/state")).StatusCode);
@@ -346,8 +355,11 @@ public sealed class ConservationProofTests
         finally { temp.Delete(true); }
     }
 
-    [Fact]
-    public async Task RetiredConservationInboxWaitsForThePinnedJsonDirectory()
+    [Theory]
+    [InlineData(null)]
+    [InlineData("entries")]
+    [InlineData("secrets")]
+    public async Task RetiredConservationInboxWaitsForThePinnedJsonDirectory(string? obstruct)
     {
         var temp = Directory.CreateTempSubdirectory("retired-inbox-");
         try
@@ -355,9 +367,11 @@ public sealed class ConservationProofTests
             var store = Path.Combine(temp.FullName, "actors");
             var registry = Path.Combine(temp.FullName, "registry");
             var original = Path.Combine(temp.FullName, "original");
+            var bindings = Path.Combine(temp.FullName, "host.toml");
+            await File.WriteAllTextAsync(bindings, "[actors]\nbackend = \"json_dir\"\npath = \"actors\"");
             var options = new AutoOrgServerOptions
             {
-                Mode = "api", RegistryDir = registry, ProofPolicyOverride = ProofPolicy.UnsafeUnverified,
+                Mode = "api", RegistryDir = registry, BindingsPath = bindings, ProofPolicyOverride = ProofPolicy.UnsafeUnverified,
                 BindHost = "127.0.0.1", ClusterMode = "none", IngressInboxOverride = "on"
             };
             async Task<BuiltApplianceServer> Start()
@@ -373,26 +387,47 @@ public sealed class ConservationProofTests
             {
                 using var http = new HttpClient { BaseAddress = new Uri(first.App.Urls.Single()) };
                 var bundleJson = OrgBundle.Build(AorgParser.Parse(Source), Source).ToManifestJson();
-                var bindingsToml = $"[actors]\nbackend = \"json_dir\"\npath = \"{store.Replace('\\', '/')}\"";
-                (await http.PostAsJsonAsync("/v1/orgs/a/deploy", new { bundleJson, bindingsToml })).EnsureSuccessStatusCode();
+                (await http.PostAsJsonAsync("/v1/orgs/a/deploy", new { bundleJson })).EnsureSuccessStatusCode();
                 await first.App.StopAsync();
             }
-            var scope = (await records.GetAsync("a"))!.InboxScope;
+            var record = (await records.GetAsync("a"))!;
+            await records.SaveAsync(record with { Status = "paused" }, "pause");
+            var scope = record.InboxScope;
             var inboxPath = Path.Combine(store, "_inbox");
             var saved = new JsonDirInboxStore(inboxPath);
             var secret = await saved.GetScopeSecretAsync(scope);
             await saved.TryAdmitAsync(InboxStoreContract.Entry(scope, "pending", "L"), new InboxLimits(10, 10));
-            Directory.Move(store, original);
-            Directory.CreateDirectory(store);
+            if (obstruct is null)
+            {
+                Directory.Move(store, original);
+                Directory.CreateDirectory(store);
+                await File.WriteAllTextAsync(bindings, "[actors]\nbackend = \"json_dir\"\npath = \"other\"");
+            }
             await using var restarted = await Start();
             using var admin = new HttpClient { BaseAddress = new Uri(restarted.App.Urls.Single()) };
+            string? blocked = null;
+            if (obstruct is not null)
+            {
+                blocked = Assert.Single(Directory.GetFiles(Path.Combine(inboxPath, obstruct)));
+                File.Move(blocked, original);
+                Directory.CreateDirectory(blocked);
+            }
             using var response = await admin.DeleteAsync("/v1/orgs/a");
             Assert.Equal(System.Net.HttpStatusCode.Accepted, response.StatusCode);
             Assert.True((await response.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("inboxPurgePending").GetBoolean());
             Assert.Null(await records.GetAsync("a"));
-            Assert.Empty(Directory.GetFileSystemEntries(store));
-            Directory.Delete(store);
-            Directory.Move(original, store);
+            if (blocked is null)
+            {
+                Assert.Empty(Directory.GetFileSystemEntries(store));
+                Assert.False(Directory.Exists(Path.Combine(temp.FullName, "other", "_inbox")));
+                Directory.Delete(store);
+                Directory.Move(original, store);
+            }
+            else
+            {
+                Directory.Delete(blocked);
+                File.Move(original, blocked);
+            }
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
             while (Directory.EnumerateFiles(Path.Combine(inboxPath, "secrets")).Any())
                 await Task.Delay(50, timeout.Token);
@@ -402,6 +437,29 @@ public sealed class ConservationProofTests
             await restarted.App.StopAsync();
         }
         finally { temp.Delete(true); }
+    }
+
+    [Fact]
+    public async Task ConservationActorPluginWithoutInboxRetiresWithoutSchedulingCleanup()
+    {
+        const string backend = "test_actor_only_conservation";
+        ActorStateStoreFactory.Register(backend, (_, _) => new InMemoryActorStateStore());
+        using var registry = new InMemoryOrgRegistryStore();
+        await using var server = await ApplianceHostBuilder.BuildAsync(new AutoOrgServerOptions
+        {
+            Mode = "api", ClusterMode = "none", RegistryStoreOverride = registry, BindHost = "127.0.0.1",
+            ProofPolicyOverride = ProofPolicy.UnsafeUnverified, IngressInboxOverride = "auto"
+        });
+        server.App.Urls.Clear();
+        server.App.Urls.Add("http://127.0.0.1:0");
+        await server.App.StartAsync();
+        using var http = new HttpClient { BaseAddress = new Uri(server.App.Urls.Single()) };
+        var bundleJson = OrgBundle.Build(AorgParser.Parse(Source), Source).ToManifestJson();
+        var bindingsToml = $"[actors]\nbackend = \"{backend}\"";
+        (await http.PostAsJsonAsync("/v1/orgs/test/deploy", new { bundleJson, bindingsToml })).EnsureSuccessStatusCode();
+        Assert.Equal("none", (await registry.GetAsync("test"))!.ConservationInboxLocator);
+        Assert.Equal(System.Net.HttpStatusCode.OK, (await http.DeleteAsync("/v1/orgs/test")).StatusCode);
+        await server.App.StopAsync();
     }
 
     [Theory]

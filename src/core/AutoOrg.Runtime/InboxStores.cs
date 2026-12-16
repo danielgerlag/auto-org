@@ -508,11 +508,16 @@ public abstract class LocalInboxStore : IInboxStore
 
     private void RemoveLocked(InboxEntry e)
     {
+        UnindexEntry(e);
+        DeleteEntryFile(e.Scope, e.EnvelopeId);
+    }
+
+    private void UnindexEntry(InboxEntry e)
+    {
         if (_entries.Remove((e.Scope, e.EnvelopeId), out var removed) && InboxStatus.IsOpen(removed.Status))
             _openCounts[e.Scope] = Math.Max(0, _openCounts.GetValueOrDefault(e.Scope) - 1);
         _receipts.Remove((e.Scope, e.ReceiptIdSha256));
         RemoveSeq(e);
-        DeleteEntryFile(e.Scope, e.EnvelopeId);
     }
 
     public Task AppendOutputAsync(string scope, InboxOutput output, CancellationToken ct = default)
@@ -581,32 +586,37 @@ public abstract class LocalInboxStore : IInboxStore
         }
     }
 
+    protected virtual void DeleteScopeFiles(string scope, IEnumerable<string> entries, IEnumerable<string> lanes,
+        IEnumerable<string> outputs)
+    {
+        foreach (var id in entries) DeleteEntryFile(scope, id);
+        foreach (var key in lanes) DeleteLaneFile(scope, key);
+        foreach (var id in outputs) DeleteOutputFile(scope, id);
+        if (_secrets.ContainsKey(scope)) DeleteSecretFile(scope);
+    }
+
     public Task<int> DeleteScopeAsync(string scope, CancellationToken ct = default)
     {
         int open;
         lock (_gate)
         {
             var entries = _entries.Values.Where(e => e.Scope == scope).ToList();
+            var lanes = _lanes.Keys.Where(k => k.Scope == scope).ToList();
+            var outputs = _outputs.Keys.Where(k => k.Scope == scope).ToList();
+            // Keep every key indexed until all durable deletes succeed. Retrying a partial purge is idempotent.
+            DeleteScopeFiles(scope, entries.Select(e => e.EnvelopeId), lanes.Select(k => k.LaneKey), outputs.Select(k => k.EnvelopeId));
             open = entries.Count(e => InboxStatus.IsOpen(e.Status));
-            foreach (var e in entries) RemoveLocked(e);
+            foreach (var e in entries) UnindexEntry(e);
             _openCounts.Remove(scope);
-            foreach (var lane in _lanes.Values.Where(l => l.Scope == scope).ToList())
-            {
-                _lanes.Remove((lane.Scope, lane.Key));
-                DeleteLaneFile(lane.Scope, lane.Key);
-            }
+            foreach (var key in lanes) _lanes.Remove(key);
             foreach (var key in _seqs.Keys.Where(k => k.Scope == scope).ToList())
             {
                 _seqs.Remove(key);
                 _maxSeqs.Remove(key);
             }
-            foreach (var key in _outputs.Keys.Where(k => k.Scope == scope).ToList())
-            {
-                _outputs.Remove(key);
-                DeleteOutputFile(key.Scope, key.EnvelopeId);
-            }
+            foreach (var key in outputs) _outputs.Remove(key);
             foreach (var key in _outputsByCorr.Keys.Where(k => k.Scope == scope).ToList()) _outputsByCorr.Remove(key);
-            if (_secrets.Remove(scope)) DeleteSecretFile(scope);
+            _secrets.Remove(scope);
         }
         Notify(scope);
         return Task.FromResult(open);
@@ -691,6 +701,15 @@ public sealed class JsonDirInboxStore : LocalInboxStore
 
     private string FileFor(string kind, params string[] identity)
         => Path.Combine(_root, kind, InboxEntryCodec.Sha256Hex(Core.IngressLane.EncodeLengthPrefixed(identity))[..40] + ".json");
+
+    protected override void DeleteScopeFiles(string scope, IEnumerable<string> entries, IEnumerable<string> lanes,
+        IEnumerable<string> outputs)
+    {
+        foreach (var id in entries) File.Delete(FileFor("entries", scope, id));
+        foreach (var key in lanes) File.Delete(FileFor("lanes", scope, key));
+        foreach (var id in outputs) File.Delete(FileFor("outputs", scope, id));
+        File.Delete(FileFor("secrets", scope));
+    }
 
     private static void WriteAtomic(string path, string json)
     {

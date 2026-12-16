@@ -181,7 +181,7 @@ public sealed partial class IngressInboxTests
         var redeployed = await registry.SaveAsync(record, "deploy");
         Assert.NotEqual(first.Incarnation, redeployed.Incarnation);
         Assert.Equal(redeployed.Incarnation, (await registry.GetAsync(orgId))!.Incarnation);
-        var conservation = record with { ConservationStoreId = "store", ContractSha256 = "other" };
+        var conservation = record with { ConservationStoreId = "store", ConservationInboxLocator = "actors:postgres", ContractSha256 = "other" };
         await Assert.ThrowsAsync<DeploymentConflictException>(() => registry.SaveAsync(conservation, "deploy"));
         Assert.Equal(redeployed.InboxScope, (await registry.GetAsync(orgId))!.InboxScope);
         Assert.Equal(redeployed.Generation, (await registry.GetAsync(orgId))!.Generation);
@@ -190,6 +190,8 @@ public sealed partial class IngressInboxTests
         Assert.NotEqual(redeployed.Incarnation, isolated.Incarnation);
         var restored = (await registry.GetAsync(orgId))!;
         Assert.True(restored.RequiresFreshState);
+        Assert.Equal(conservation.ConservationInboxLocator, restored.ConservationInboxLocator);
+        await Assert.ThrowsAsync<DeploymentConflictException>(() => registry.SaveAsync(restored with { ConservationInboxLocator = "none" }, "deploy"));
         var held = await registry.SaveAsync(restored with { Status = "paused" }, "pause");
         Assert.Equal(isolated.Incarnation, held.Incarnation);
         await Assert.ThrowsAsync<DeploymentConflictException>(() => registry.DeleteIfCurrentAsync(restored));
