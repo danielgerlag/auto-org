@@ -4,6 +4,8 @@ from __future__ import annotations
 import math
 from typing import Any
 
+from ._proof_references import bind_predicate
+
 _FLAGS = {"unboundedSafety", "verifiedLiveness", "protectedIrreversibleEffects", "noVacuity"}
 _KINDS = {"invariants": "invariant", "temporals": "temporal", "effects": "effect",
           "responses": "response", "precedences": "precedence"}
@@ -382,19 +384,35 @@ def _check_inventory(ir: dict, cert: dict, policy: dict) -> None:
         raise ValueError("incomplete bounded property inventory")
 
     actors = _index(ir["actors"], "actor")
+    roles = {r["name"] for r in _records(ir["roles"], "role")}
+    constants = roles.union(*enums.values())
+    globals_ = constants | {"correlation_cost", "correlation_tokens", "agent_steps"}
     for verify, block in blocks.items():
         for field in ("invariants", "temporals", "responses"):
             kind = _KINDS[field]
             for claim in block.get(field) or []:
                 name = claim["name"]
                 target = claim.get("targetCollection")
-                if kind != "response" and target == "__global__" and claim.get("quantifierVar") == "__global__":
+                variable = claim.get("quantifierVar")
+                if kind != "response" and target == "__global__" and variable == "__global__":
                     if kind == "invariant" and (policy["unboundedSafety"] or (verify, name) in induction):
                         raise ValueError(f"{verify}.{name}: global invariants are bounded only; induction requires an actor target")
+                    variable = None
+                    fields = set()
                 elif not isinstance(target, str) or target == "__global__" or target not in actors:
                     raise ValueError(f"{verify}.{name}: {kind} requires a declared actor target, got {target!r}")
                 elif kind == "response":
                     _check_response(f"{verify}.{name}", claim, actors[target], enums)
+                    continue
+                else:
+                    if not isinstance(variable, str) or not variable.strip():
+                        raise ValueError(f"{verify}.{name}: missing {kind} quantifier")
+                    fields = set(_index(actors[target]["stateFields"], f"{verify}.{name} state field")) | {"escalated"}
+                try:
+                    bind_predicate(claim["predicate"], variable=variable, fields=fields, roles=roles,
+                                   constants=globals_ if variable is None else constants)
+                except (KeyError, TypeError, ValueError) as exc:
+                    raise ValueError(f"{verify}.{name}: invalid {kind} predicate: {exc}") from exc
 
     coverage = cert["coverage"]
     counts = {"verifyBlocks": len(blocks), "propertiesChecked": len(expected),

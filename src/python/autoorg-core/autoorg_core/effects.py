@@ -5,6 +5,7 @@ from collections import Counter
 import hashlib
 from typing import TYPE_CHECKING, Any, Iterable
 
+from ._proof_references import bind_predicate
 from .bundle import _field_type_name
 
 if TYPE_CHECKING:
@@ -47,48 +48,6 @@ def _statements(body: list[dict[str, Any]]) -> Iterable[dict[str, Any]]:
         if stmt["$type"] == "if":
             yield from _statements(stmt["thenBranch"])
             yield from _statements(stmt["elseBranch"])
-
-
-def _bind_predicate(predicate: dict[str, Any], arguments: list[str], fields: set[str], roles: set[str],
-                    constants: set[str]) -> bool:
-    """Return whether this predicate needs approval evidence. Bind even short-circuited branches."""
-    pending = [predicate]
-    approval = False
-    while pending:
-        expr = pending.pop()
-        kind = expr["$type"]
-        if kind == "lit":
-            continue
-        if kind == "ident":
-            name = expr["name"]
-            if name == "state" or (name not in arguments and name not in constants):
-                raise ValueError(f"unbound identifier '{name}'")
-        elif kind == "member":
-            target = expr["target"]
-            if target["$type"] != "ident" or target["name"] != "state" or expr["member"] not in fields:
-                raise ValueError(f"unknown state field '{expr['member']}'")
-        elif kind == "call":
-            fn, args = expr["funcName"], expr["args"]
-            if fn == "approved_by":
-                names = [a["name"] if a["$type"] == "ident" else None for a in args]
-                if not names or names[0] == "state" or names[0] not in roles or names[0] in arguments or names[1:] != arguments:
-                    raise ValueError("approved_by requires a declared role and every argument in declaration order")
-                approval = True
-            else:
-                arity = {"min": 2, "max": 2, "abs": 1, "size": 1, "len": 1, "count": 1,
-                         "is_empty": 1, "non_empty": 1, "not_empty": 1}
-                if arity.get(fn) != len(args):
-                    raise ValueError(f"unsupported proof call '{fn}'")
-                pending.extend(args)
-        elif kind == "binary":
-            pending.extend((expr["left"], expr["right"]))
-        elif kind == "unary":
-            pending.append(expr["operand"])
-        elif kind == "set":
-            pending.extend(expr["elements"])
-        else:
-            raise ValueError(f"unsupported effect expression '{kind}'")
-    return approval
 
 
 class EffectContracts:
@@ -144,7 +103,8 @@ class EffectContracts:
                 if by is not None:
                     if params.get(by) not in ("Id", "Str"):
                         raise ValueError("at_most_once requires an Id or Str argument")
-                elif _bind_predicate(predicate, rule["arguments"], {f["name"] for f in actor["stateFields"]}, roles, constants):
+                elif bind_predicate(predicate, variable="state", fields={f["name"] for f in actor["stateFields"]},
+                                    roles=roles, constants=constants, effect_args=rule["arguments"]):
                     if params.get(key["name"]) not in ("Id", "Str"):
                         raise ValueError(f"approved_by requires the instance key argument '{key['name']}'")
                     self.approval_actors.add(actor["name"])

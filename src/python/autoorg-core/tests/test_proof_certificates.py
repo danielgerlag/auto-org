@@ -292,6 +292,61 @@ def test_signed_progress_requires_a_declared_actor_or_a_global_eventually_goal(k
         verify_bundle_integrity(bundle, trusted_keys=_sign(bundle, cert))
 
 
+@pytest.mark.parametrize("kind", ["invariant", "temporal"])
+@pytest.mark.parametrize("global_goal", [False, True])
+def test_signed_assertions_require_a_bound_predicate(kind, global_goal):
+    bundle, cert = _assured(verifiedLiveness=kind == "temporal")
+    ir = bundle["ir"]
+    block = ir["verifications"][0]
+    claim = block["invariants"][0]
+    if kind == "temporal":
+        block["temporals"] = block.pop("invariants")
+        cert["properties"][-1].update(kind="temporal", holdsInitially=False)
+    if global_goal:
+        claim.update(targetCollection="__global__", quantifierVar="__global__")
+        claim["predicate"] = {"$type": "binary", "op": ">", "left": {"$type": "ident", "name": "agent_steps"},
+                              "right": {"$type": "lit", "value": 0}}
+    verify_bundle_integrity(bundle, trusted_keys=_sign(bundle, cert))
+    del claim["predicate"]
+    with pytest.raises(OrgBundleIntegrityError, match="PayProof.NonNeg"):
+        verify_bundle_integrity(bundle, trusted_keys=_sign(bundle, cert))
+    for invalid in (None, {}, {"$type": "lit"}, {"$type": "ident", "name": "correlation_costs"},
+                    {"$type": "member", "target": {"$type": "ident", "name": "other"}, "member": "total"},
+                    {"$type": "member", "target": {"$type": "ident", "name": "a"}, "member": "typo"},
+                    {"$type": "call", "funcName": "min", "args": [{"$type": "lit", "value": 1}]},
+                    {"$type": "call", "funcName": "approved_by", "args": []},
+                    {"$type": "binary", "op": "||", "left": {"$type": "lit", "value": True},
+                     "right": {"$type": "call", "funcName": "unknown", "args": []}}):
+        claim["predicate"] = invalid
+        with pytest.raises(OrgBundleIntegrityError, match="PayProof.NonNeg"):
+            verify_bundle_integrity(bundle, trusted_keys=_sign(bundle, cert))
+    claim["predicate"] = {"$type": "lit", "value": True}
+    del claim["quantifierVar"]
+    with pytest.raises(OrgBundleIntegrityError, match="PayProof.NonNeg"):
+        verify_bundle_integrity(bundle, trusted_keys=_sign(bundle, cert))
+
+
+def test_signed_predicates_preserve_global_counters_and_actor_only_scope():
+    bundle, cert = _assured()
+    ir = bundle["ir"]
+    ir["roles"].append(dict(name="Manager"))
+    ir["enums"].append(dict(name="Status", values=["Ready"]))
+    claim = ir["verifications"][0]["invariants"][0]
+    items = [{"$type": "ident", "name": name} for name in ("Ready", "Manager")]
+    claim["predicate"] = {"$type": "binary", "op": "||",
+                          "left": {"$type": "member", "target": {"$type": "ident", "name": "a"}, "member": "escalated"},
+                          "right": {"$type": "call", "funcName": "non_empty", "args": [{"$type": "set", "elements": items}]}}
+    verify_bundle_integrity(bundle, trusted_keys=_sign(bundle, cert))
+    for counter in ("correlation_cost", "correlation_tokens", "agent_steps"):
+        claim["predicate"] = {"$type": "binary", "op": ">=", "left": {"$type": "ident", "name": counter},
+                              "right": {"$type": "lit", "value": 0}}
+        with pytest.raises(OrgBundleIntegrityError, match="PayProof.NonNeg"):
+            verify_bundle_integrity(bundle, trusted_keys=_sign(bundle, cert))
+        claim.update(targetCollection="__global__", quantifierVar="__global__")
+        verify_bundle_integrity(bundle, trusted_keys=_sign(bundle, cert))
+        claim.update(targetCollection="PayActor", quantifierVar="a")
+
+
 def test_assurance_liveness_needs_a_goal_that_starts_false():
     bundle, cert = _assured(verifiedLiveness=True)
     with pytest.raises(OrgBundleIntegrityError, match="temporal"):
@@ -702,9 +757,9 @@ def _recurring_bundle() -> tuple[dict, dict]:
     cert = _signed_cert(bundle)
     ir = bundle["ir"]
     block = ir["verifications"][0]
-    predicate = block["invariants"][0]["predicate"]
+    predicate = copy.deepcopy(block["invariants"][0]["predicate"])
     block["responses"] = [{"name": "Resolves", "quantifierVar": "a", "targetCollection": "PayActor",
-                           "trigger": {**predicate, "op": ">"}, "response": predicate, "withinSteps": 2}]
+                           "trigger": {**copy.deepcopy(predicate), "op": ">"}, "response": predicate, "withinSteps": 2}]
     ir["messages"].append({**copy.deepcopy(ir["messages"][0]), "name": "Approved"})
     block["precedences"] = [{"name": "Order", "message": "Pay", "prerequisite": "Approved", "matching": ["id", "amount"]}]
     bundle["contractSha256"] = cert["contractSha256"] = compute_contract_sha256(ir)
