@@ -92,6 +92,9 @@ resource "google_compute_url_map" "server" {
   count           = var.load_balancer ? 1 : 0
   name            = "${var.name}-urlmap"
   default_service = google_compute_backend_service.server[0].id
+  # Wait for Cloud Run provisioning before cutting over the URL map on compute -> cloudrun
+  # without propagating create_before_destroy to google_cloud_run_v2_service.server.
+  depends_on = [google_cloud_run_v2_service.server]
 }
 
 resource "google_compute_url_map" "redirect" {

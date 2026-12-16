@@ -242,28 +242,32 @@ public class GcpDeployCommandTests
             {
                 if (hcl[i] == '{') depth++;
                 else if (hcl[i] == '}' && --depth == 0)
-                    return hcl[start..(i + 1)];
+                    return string.Join('\n', hcl[start..(i + 1)].Split('\n').Where(line => !line.TrimStart().StartsWith('#')));
             }
             throw new InvalidOperationException($"Unterminated block {header}");
         }
 
         var neg = ResourceBlock(files["lb.tf"], "google_compute_region_network_endpoint_group", "run");
-        var negCode = string.Join('\n', neg.Split('\n').Where(line => !line.TrimStart().StartsWith('#')));
-        Assert.Contains("create_before_destroy = true", negCode);
-        Assert.Contains("service = var.name", negCode);
+        Assert.Contains("create_before_destroy = true", neg);
+        Assert.Contains("service = var.name", neg);
         // Must not depend on google_cloud_run_v2_service.server so create_before_destroy does not propagate to it
         // and break single-writer destroy-before-create replacement for state_store = "gcs".
-        Assert.DoesNotContain("google_cloud_run_v2_service.server", negCode);
+        Assert.DoesNotContain("google_cloud_run_v2_service.server", neg);
 
         var backend = ResourceBlock(files["lb.tf"], "google_compute_backend_service", "server");
         Assert.Contains("name                  = \"${var.name}-backend-${var.platform}\"", backend);
         Assert.Contains("create_before_destroy = true", backend);
+
+        var urlMap = ResourceBlock(files["lb.tf"], "google_compute_url_map", "server");
+        Assert.Contains("depends_on = [google_cloud_run_v2_service.server]", urlMap);
+        Assert.DoesNotContain("create_before_destroy", urlMap);
 
         var healthCheck = ResourceBlock(files["compute.tf"], "google_compute_health_check", "server");
         Assert.Contains("create_before_destroy = true", healthCheck);
 
         var mig = ResourceBlock(files["compute.tf"], "google_compute_region_instance_group_manager", "server");
         Assert.Contains("create_before_destroy = true", mig);
+        Assert.Contains("sha1(jsonencode(sort(var.zones)))", mig);
     }
 
     [Fact]
