@@ -146,9 +146,11 @@ public static class GcpDeployRunner
                 await File.WriteAllTextAsync(Path.Combine(workDir, "aorg_backend.tf"), "terraform {\n  backend \"gcs\" {}\n}\n", ct).ConfigureAwait(false);
 
             string? orgFile = null;
+            string? orgHash = null;
             if (orgBytes is not null)
             {
                 orgFile = Path.Combine(workDir, "org.orgir.json");
+                orgHash = GcpDeploy.OrgContentSha256(orgBytes);
                 await File.WriteAllBytesAsync(orgFile, orgBytes, ct).ConfigureAwait(false);
             }
 
@@ -157,6 +159,7 @@ public static class GcpDeployRunner
             {
                 vars = previous!;
                 vars["org_file"] = "";
+                vars["org_hash"] = "";
             }
             else
             {
@@ -168,7 +171,7 @@ public static class GcpDeployRunner
                     options = options with { AllowedCidr = await resolve(ct).ConfigureAwait(false) };
                     stdout.WriteLine($"allowed_cidr={options.AllowedCidr} from the caller address.");
                 }
-                vars = GcpDeployPlanner.Build(options, project, region, previous, orgFile);
+                vars = GcpDeployPlanner.Build(options, project, region, previous, orgFile, orgHash);
             }
 
             var secretSet = !string.IsNullOrEmpty(options.AzureClientSecret);
@@ -229,6 +232,7 @@ public static class GcpDeployRunner
             // Keep automatic .aorg proof_policy fallbacks out of saved variables; only persist explicit overrides.
             var persisted = (JsonObject)vars.DeepClone();
             persisted["org_file"] = "";
+            persisted["org_hash"] = "";
             if (!options.ExtraVariables.ContainsKey("proof_policy") && previous?["proof_policy"] is null)
                 persisted.Remove("proof_policy");
             await cloud.WriteObjectAsync(bucket, varsKey, persisted.ToJsonString(new JsonSerializerOptions { WriteIndented = true }), ct).ConfigureAwait(false);

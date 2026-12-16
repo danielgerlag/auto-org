@@ -1,8 +1,10 @@
 using System.Globalization;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
+using AutoOrg.Core;
 
 namespace AutoOrg.Cli;
 
@@ -96,6 +98,57 @@ public static class GcpDeploy
     }
 
     public static string VarsObjectKey(string stack) => $"{stack}/{VarsFileName}";
+
+    /// <summary>
+    /// Computes a stable, type-preserving content hash for an org bundle, independent of certificate
+    /// <c>issuedAt</c>. Hashes the actual <c>ir</c> element via <see cref="CanonicalJson"/> (preserving numeric
+    /// types such as <c>0</c> vs <c>0.0</c> and never trusting an unverified <c>certificate.irSha256</c>),
+    /// incorporates <c>attestation.envelope</c> when DSSE-signed, and falls back to raw byte SHA-256.
+    /// </summary>
+    internal static string OrgContentSha256(byte[] body)
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(body);
+            if (doc.RootElement.ValueKind == JsonValueKind.Object
+                && TryGetPropertyIgnoreCase(doc.RootElement, "ir", out var ir)
+                && ir.ValueKind == JsonValueKind.Object)
+            {
+                var irHash = CanonicalJson.Sha256(ir);
+                if (TryGetPropertyIgnoreCase(doc.RootElement, "attestation", out var attestation)
+                    && attestation.ValueKind == JsonValueKind.Object
+                    && TryGetPropertyIgnoreCase(attestation, "envelope", out var envelope)
+                    && envelope.ValueKind != JsonValueKind.Null
+                    && envelope.ValueKind != JsonValueKind.Undefined)
+                {
+                    var envHash = CanonicalJson.Sha256(envelope);
+                    return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes($"{irHash}\n{envHash}"))).ToLowerInvariant();
+                }
+                return irHash;
+            }
+        }
+        catch (Exception ex) when (ex is JsonException or FormatException)
+        {
+        }
+
+        return Convert.ToHexString(SHA256.HashData(body)).ToLowerInvariant();
+    }
+
+    private static bool TryGetPropertyIgnoreCase(JsonElement obj, string name, out JsonElement value)
+    {
+        if (obj.TryGetProperty(name, out value))
+            return true;
+        foreach (var prop in obj.EnumerateObject())
+        {
+            if (string.Equals(prop.Name, name, StringComparison.OrdinalIgnoreCase))
+            {
+                value = prop.Value;
+                return true;
+            }
+        }
+        value = default;
+        return false;
+    }
 
     public static string? ResolveProject(string? flag, string? googleCloudProject, string? cloudSdkProject, string? credentialProject)
     {
@@ -420,7 +473,7 @@ public static class GcpDeployPlanner
     /// Builds the Terraform variables for a deploy. Saved variables from the previous deploy are the base,
     /// flags override them, and org_file always reflects this run, so a deploy without a path runs the sample org.
     /// </summary>
-    public static JsonObject Build(GcpDeployOptions options, string project, string region, JsonObject? previous, string? orgFile)
+    public static JsonObject Build(GcpDeployOptions options, string project, string region, JsonObject? previous, string? orgFile, string? orgHash = null)
     {
         var vars = previous is null ? new JsonObject() : (JsonObject)previous.DeepClone();
         vars.Remove("azure_client_secret");
@@ -459,6 +512,7 @@ public static class GcpDeployPlanner
         if (options.DbMaxPoolSize is int dbMaxPoolSize)
             vars["db_max_pool_size"] = dbMaxPoolSize;
         vars["org_file"] = orgFile ?? "";
+        vars["org_hash"] = orgHash ?? "";
         if (vars["proof_policy"] is null
             && options.OrgPath is not null
             && options.OrgPath.EndsWith(".aorg", StringComparison.OrdinalIgnoreCase))

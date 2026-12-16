@@ -12,7 +12,7 @@ locals {
     google_secret_manager_secret_version.azure_client_secret[*].name,
     [for version in google_secret_manager_secret_version.provider_key : version.name],
   ))
-  config_hash = sha256(join("\n", [local.bindings, local.api_mode ? "" : sha256(local.org_content), local.secret_versions]))
+  config_hash = sha256(join("\n", [local.bindings, local.org_hash, local.secret_versions]))
 
   vm_env     = join("\n", [for k, v in merge(local.server_env, { AORG_CONFIG_HASH = local.config_hash }) : "${k}=${v}"])
   vm_secrets = join("\n", [for k, v in local.server_secrets : "${k}=${v}"])
@@ -120,11 +120,15 @@ resource "google_compute_health_check" "server" {
     port         = 8080
     request_path = "/healthz"
   }
+
+  lifecycle {
+    create_before_destroy = true
+  }
 }
 
 resource "google_compute_region_instance_group_manager" "server" {
   count              = local.is_vm ? 1 : 0
-  name               = "${var.name}-mig"
+  name               = length(var.zones) > 0 ? "${var.name}-mig-${substr(sha1(jsonencode(sort(var.zones))), 0, 8)}" : "${var.name}-mig"
   region             = var.region
   base_instance_name = var.name
   target_size        = var.instance_count
@@ -151,5 +155,9 @@ resource "google_compute_region_instance_group_manager" "server" {
     minimal_action        = "REPLACE"
     max_surge_fixed       = 4
     max_unavailable_fixed = 0
+  }
+
+  lifecycle {
+    create_before_destroy = true
   }
 }
