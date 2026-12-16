@@ -274,7 +274,20 @@ aorg prove latch.aorg --check-smt latch-smt --alethe
 
 Use `aorg prove <spec.aorg> --check-smt <dir> --alethe`, **not Carcara 1.1.0 alone**. Even `--strict` in that release can count a contradiction local to a subproof as a refutation of the input. On both export and check, `aorg` accepts only flat `assume` and `step` commands, and requires the final command to conclude the empty clause at the root (`(step ID (cl) :rule ...)`). Anchors, quoted symbols, strings, comments, non-ASCII text and other commands are unsupported. Even valid nested derivations are rejected.
 
-`--alethe` adds cvc5 proof production at export. Both commands require Carcara to exit zero and print exactly `valid` for each proof against the regenerated problem. A missing tool or proof, `holey` (even with exit zero), unsupported rule, timeout or mismatch fails; there is no fallback to replay. Many arithmetic, floating-point, array and even Boolean rewrites may not have complete Alethe support. Checking an existing proof requires Carcara and a replay solver, not necessarily cvc5. SAT is always solver-checked. Carcara checks the UNSAT derivations, not the `.aorg` encoding, concrete initial-state evaluation, induction argument or runtime semantics.
+`--alethe` adds cvc5 proof production at export. Both commands require Carcara to exit zero and print exactly `valid` for each proof against the regenerated problem. A missing tool or proof, `holey` (even with exit zero), unsupported rule, timeout or mismatch fails; there is no fallback to replay. Many arithmetic, floating-point, array and even Boolean rewrites may not have complete Alethe support. Checking an existing proof requires Carcara and a replay solver, not necessarily cvc5. With `--alethe` alone, SAT is still solver replay only.
+
+**Independent SAT witness checking.** Add `--sat-witness` to both commands to require a satisfying assignment for **every** regenerated premise query. For example, require independent evidence for both halves of the latch proof:
+
+```sh
+aorg prove latch.aorg --emit-smt latch-evidence --sat-witness --alethe
+aorg prove latch.aorg --check-smt latch-evidence --sat-witness --alethe
+```
+
+Omit `--alethe` from both commands to check SAT witnesses without Carcara; UNSAT then relies on solver replay. All modes still run direct induction and replay with an SMT solver. The `[SMT]` line reports which evidence was checked. Neither independent check verifies the `.aorg` encoding, concrete initial-state evaluation, induction argument or runtime semantics, or changes proof tiers.
+
+On export the solver proposes values for declared constants, not truth values for assertions. On both export and check, a local evaluator interprets the assignment against every regenerated assertion, including enabled hypotheses. It accepts Boolean literals, `not`, `and`, `or`, binary implication (`=>`), same-sort binary equality and `ite` over `Bool` and `AStr` (opaque values such as IDs). It checks both branches and limits nesting to 256 levels. Other declarations or operations, including numbers, arrays, functions and quantifiers, fail the entire package even if unused or in a dead branch. This restriction applies to the SAT premises, not to the additional violation assertion in the UNSAT query.
+
+The `aorg-smt-v1` manifest uses mode `sat-witness` or `alethe+sat-witness`. Each SAT entry's `proof` and `proof_sha256` bind a file such as `0000-sat.witness.json` (`aorg-sat-witness-v1`) to the package. The witness records the IR digest, query filename and query digest, plus exactly one value per declared constant: JSON `booleans` and nonnegative integer labels in `atoms` for `AStr` equality classes. Checking does not compare against the replay solver's choice of model. Missing, duplicate, extra, ill-typed, stale or unsatisfying evidence fails, even if the manifest digest is recomputed.
 
 ---
 
