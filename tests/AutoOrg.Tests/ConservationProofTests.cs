@@ -745,6 +745,10 @@ public sealed class ConservationProofTests
         var spec = AorgParser.Parse(source);
         var block = spec.Verifications.Single();
         Assert.False(ProofCertifier.Certify(spec, "bfs").Passed);
+        var scenario = Assert.Single(InvariantDiscovery.Discover(spec).Scenarios);
+        Assert.False(scenario.Complete);
+        Assert.Contains(ConservationDecl.RequiresInduction, scenario.Failure);
+        Assert.Empty(scenario.Monitors);
         Assert.Throws<TlaEmitException>(() => TlaEmitter.EmitTlaModule(spec, block));
         Assert.Throws<TlaEmitException>(() => TlaEmitter.EmitTlcConfig(spec, block.BoundedPart()));
         var result = ProofCertifier.Certify(spec, "induction");

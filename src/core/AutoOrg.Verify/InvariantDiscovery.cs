@@ -54,7 +54,8 @@ public static class InvariantDiscovery
                 var env = new Dictionary<string, object?> { [pool[0].Assertion.QuantifierVar] = fields };
                 pool.RemoveAll(candidate => !candidate.Observe(fields, env));
             });
-            var monitors = verify.HasMonitors ? ProofCertifier.BoundedResults(verify, result)
+            // Induction-only claims can stop BFS before it produces any monitor coverage.
+            var monitors = verify.HasMonitors && result.Coverage is not null ? ProofCertifier.BoundedResults(verify, result)
                 .Where(p => p.Kind is "response" or "precedence")
                 .Select(p => p with { Scope = ProofScopes.Bounded }).ToList() : [];
             scenarios.Add(new(verify.Name, result.ExploredStates, result.Passed, result.Passed ? null :
