@@ -5,6 +5,7 @@ using System.Text.Json;
 using AutoOrg.Core;
 using AutoOrg.Persistence.Postgres;
 using AutoOrg.Runtime;
+using AutoOrg.Runtime.Bedrock;
 using AutoOrg.Runtime.Maf;
 using AutoOrg.Server;
 using Microsoft.AspNetCore.Builder;
@@ -305,6 +306,142 @@ public class PostgresBackpressureAndHttpErrorTests
         {
             await app.StopAsync();
             await app.DisposeAsync();
+        }
+    }
+
+    [PersistenceProviderFact]
+    public Task PostgresAcceptedCascade_RecoversAfterDownstreamPoolSaturation()
+        => AssertPostgresAcceptedCascadeAsync(recover: true);
+
+    [PersistenceProviderFact]
+    public Task PostgresAcceptedCascade_DeadLettersWhenDownstreamPoolStaysSaturated()
+        => AssertPostgresAcceptedCascadeAsync(recover: false);
+
+    private static async Task AssertPostgresAcceptedCascadeAsync(bool recover)
+    {
+        const string src = """
+            org PostgresCascadeOrg version "1.0.0" {
+              msg Ticket(run_id: Id)
+              msg Draft(run_id: Id)
+              role SupportLead { sla: 1h on_timeout -> default_reject }
+              actor TriageDesk keyed_by(run_id: Id) {
+                state { routed: Bool = false }
+                on t: Ticket from Client {
+                  routed = true
+                  emit Ticket(t.run_id) -> SupportAgent
+                }
+              }
+              agent SupportAgent thread_by(run_id) {
+                harness { model: tier("support"), max_turns: 3 }
+                memory_groups: []
+                tools: []
+                decisions: []
+                receives: [Ticket]
+                emits: [Draft -> ResolutionGate]
+                escalates_to: SupportLead
+                directive: "Draft a reply"
+              }
+              actor ResolutionGate keyed_by(run_id: Id) {
+                state { drafted: Bool = false }
+                on d: Draft from SupportAgent { drafted = true }
+              }
+            }
+            """;
+        var run = Guid.NewGuid().ToString("N");
+        var connection = Environment.GetEnvironmentVariable("AUTOORG_PERSISTENCE_POSTGRES")
+            ?? throw new InvalidOperationException("Set AUTOORG_PERSISTENCE_POSTGRES to a disposable PostgreSQL instance.");
+        PostgresPersistence.Register();
+        // Isolate the downstream thread pool so saturation cannot prevent the upstream actor commit.
+        var threadOptions = new Dictionary<string, string>
+        {
+            ["connection_string"] = new NpgsqlConnectionStringBuilder(connection) { ApplicationName = $"cascade-thread-{run}" }.ConnectionString,
+            ["max_pool_waiters"] = "1"
+        };
+        var threadSource = PostgresConnectionSource.ForBinding(threadOptions, "threads.postgres");
+        var spec = AorgParser.Parse(src);
+        var bundle = OrgBundle.Build(spec, src);
+        var config = new OrgRuntimeConfig(
+            new Dictionary<string, ModelTierBinding> { ["support"] = new("fake-model", "converse", "bedrock") },
+            new Dictionary<string, DecisionTierBinding>(),
+            ThreadBinding: new ThreadStoreBindingEntry("postgres", Options: threadOptions),
+            Providers: OrgRuntimeConfig.Section("bedrock", ("region", "us-west-2")));
+        var modelCalls = 0;
+        var fake = new BedrockProviderTests.FakeBedrock
+        {
+            Responder = _ => Interlocked.Increment(ref modelCalls) == 1
+                ? new BedrockConverseResult("", [new BedrockToolUse("draft-1", "emit_Draft_to_ResolutionGate",
+                    new Dictionary<string, object?> { ["run_id"] = run })], "tool_use", 12, 4)
+                : new BedrockConverseResult("done", [], "end_turn", 5, 1)
+        };
+        var actors = new PostgresActorStateStore(connection);
+        await using var engine = new OrgFabricEngine(bundle, ProofPolicy.UnsafeUnverified, config, [], new AutoApproveHumanHandler(),
+            actorStateStore: actors, modelDrivers: [new BedrockChatDriver(config, fake)]) { OutboxMaxAttempts = 2 };
+        using IDisposable saturation = threadSource.Budget.AcquireOpenSlot();
+        using var store = new PostgresInboxStore(connection);
+        var faultyStore = new FaultyGetInboxStore(store) { FailGet = true };
+        await using var inbox = new IngressInbox(engine, faultyStore,
+            new IngressBindingEntry(Inbox: "on", Mode: "sync", SyncWaitSeconds: 5), scope: run);
+        inbox.Start();
+
+        var port = FreePort();
+        var builder = WebApplication.CreateBuilder();
+        builder.WebHost.UseUrls($"http://127.0.0.1:{port}");
+        await using var app = builder.Build();
+        var envelope = new OrgEnvelope(run, run, "Client", "TriageDesk", "Ticket", new Dictionary<string, object?> { ["run_id"] = run });
+        const string payload = "{}";
+        app.MapPost("/ingress", Task<IResult> (HttpContext ctx, CancellationToken _) =>
+            InboxHttp.SubmitAsync(ctx, inbox, envelope, payload, explicitEnvelopeId: true, authenticated: "none", ingressPod: "local"));
+        var adminKey = Guid.NewGuid().ToString("N");
+        OutboxHttp.MapEndpoints(app, engine, new ServerSecurityPolicy(new ServerBindingEntry(AdminApiKey: adminKey)));
+        await app.StartAsync();
+        using var http = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{port}") };
+        using var response = await http.PostAsync("/ingress", new StringContent(payload, Encoding.UTF8, "application/json"));
+        Assert.Equal(HttpStatusCode.Accepted, response.StatusCode);
+        Assert.NotNull(response.Headers.Location);
+        faultyStore.FailGet = false;
+
+        var triage = spec.Actors.Single(a => a.Name == "TriageDesk");
+        var gate = spec.Actors.Single(a => a.Name == "ResolutionGate");
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        ActorPersistedEntry? upstream;
+        do
+        {
+            await Task.Delay(25, deadline.Token);
+            upstream = await actors.LoadOneAsync(triage.Name, run, triage, deadline.Token);
+        } while (upstream?.PendingBatches.SingleOrDefault()?.Attempts != 1);
+
+        Assert.Contains(run, upstream.State.ProcessedEnvelopeIds);
+        var failed = Assert.Single(upstream.PendingBatches);
+        Assert.Equal(run, failed.InputEnvelopeId);
+        Assert.Contains("PostgreSQL connection pool is saturated", failed.LastError);
+        Assert.Equal(0, Volatile.Read(ref modelCalls));
+        Assert.Null(await actors.LoadOneAsync(gate.Name, run, gate));
+
+        if (recover) saturation.Dispose();
+        // Run the appliance's stale-batch recovery without waiting for its production timer.
+        await engine.RecoverStaleDistributedOutboxesAsync(TimeSpan.Zero, deadline.Token);
+        using var deadRequest = new HttpRequestMessage(HttpMethod.Get, OutboxHttp.OutboxRoute);
+        deadRequest.Headers.Add("X-AutoOrg-Api-Key", adminKey);
+        using var deadResponse = await http.SendAsync(deadRequest, deadline.Token);
+        deadResponse.EnsureSuccessStatusCode();
+        using var deadBody = JsonDocument.Parse(await deadResponse.Content.ReadAsStringAsync(deadline.Token));
+        var dead = deadBody.RootElement.GetProperty("batches").EnumerateArray()
+            .Where(b => b.GetProperty("inputEnvelopeId").GetString() == run);
+        var downstream = await actors.LoadOneAsync(gate.Name, run, gate);
+        if (recover)
+        {
+            Assert.NotNull(downstream);
+            Assert.True(Assert.IsType<bool>(downstream.State.Fields["drafted"]));
+            Assert.Empty(dead);
+            Assert.Empty((await actors.LoadOneAsync(triage.Name, run, triage))!.PendingBatches);
+        }
+        else
+        {
+            Assert.Null(downstream);
+            var batch = Assert.Single(dead);
+            Assert.Equal(run, batch.GetProperty("correlationId").GetString());
+            Assert.Equal(2, batch.GetProperty("attempts").GetInt32());
+            Assert.Contains("PostgreSQL connection pool is saturated", batch.GetProperty("lastError").GetString());
         }
     }
 

@@ -1297,7 +1297,7 @@ public class BedrockProviderTests
         }
     }
 
-    private sealed class FakeBedrock : IBedrockConverseClient
+    internal sealed class FakeBedrock : IBedrockConverseClient
     {
         public Func<BedrockConverseCall, BedrockConverseResult>? Responder { get; set; }
         public IReadOnlyList<BedrockStreamEvent> StreamEvents { get; init; } = [];
