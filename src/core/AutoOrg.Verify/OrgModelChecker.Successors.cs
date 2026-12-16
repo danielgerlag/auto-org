@@ -34,8 +34,8 @@ public static partial class OrgModelChecker
         public int AgentStepTokens { get; init; }
         public required FairnessClasses Fairness { get; init; }
         public Dictionary<IReadOnlyList<ActorStmt>, int> BlockIds { get; } = new(ReferenceEqualityComparer.Instance);
-        /// <summary>Per `world_emit` declaration: every payload it can send, its key group, and its fired-input marker.</summary>
-        public Dictionary<int, List<(Dictionary<string, object?> Payload, string Group, FiredInput Fired)>> WorldCandidates { get; } = [];
+        /// <summary>Each payload remains a choice until its declaration's budget for this key runs out.</summary>
+        public Dictionary<int, List<(Dictionary<string, object?> Payload, WorldInputGroup Group)>> WorldCandidates { get; } = [];
         /// <summary>Agent emit payloads per message type and pinned correlation-key values.</summary>
         public Dictionary<string, List<Dictionary<string, object?>>> AgentPayloads { get; } = new(StringComparer.Ordinal);
         /// <summary>Null while replaying a trace, so reconstruction doesn't count as coverage.</summary>
@@ -185,9 +185,6 @@ public static partial class OrgModelChecker
     private static void ExpandWorldInputs(CheckerContext ctx, WorldState curr, List<Successor> successors)
     {
         if (curr.PendingCount >= ctx.MaxMailbox) return;
-        var firedPerGroup = new Dictionary<(int, string), int>();
-        foreach (var f in curr.FiredWorldInputs)
-            firedPerGroup[(f.Ext, f.Group)] = firedPerGroup.GetValueOrDefault((f.Ext, f.Group)) + 1;
         for (int ei = 0; ei < ctx.Verify.ExternalEmits.Count; ei++)
         {
             var ext = ctx.Verify.ExternalEmits[ei];
@@ -196,23 +193,20 @@ public static partial class OrgModelChecker
             {
                 candidates = [];
                 foreach (var pl in EnumerateMessagePayloads(mdecl, ctx.Domains, targetActor: ext.TargetActor))
-                {
-                    var g = WorldInputKey(ext, mdecl, pl, ctx.Actors);
-                    candidates.Add((pl, g, new FiredInput(ei, g, pl)));
-                }
+                    candidates.Add((pl, new WorldInputGroup(ei, WorldInputKeys(ext, mdecl, pl, ctx.Actors))));
                 ctx.WorldCandidates[ei] = candidates;
             }
-            foreach (var (payload, group, fired) in candidates)
+            foreach (var (payload, group) in candidates)
             {
-                if (curr.FiredWorldInputs.Contains(fired)) continue;
-                if (firedPerGroup.GetValueOrDefault((ei, group)) >= ctx.MaxWorldPerKey)
+                int count = curr.WorldCounts.GetValueOrDefault(group);
+                if (count >= ctx.MaxWorldPerKey)
                 {
                     ctx.Cov?.LimitReached($"World inputs were limited to {ctx.MaxWorldPerKey} per key for `world_emit {ext.ExternalName} : {ext.MsgType} -> {ext.TargetActor}`; raise `{MaxWorldInputsPerKeyBound}` to explore longer input sequences.");
                     continue;
                 }
 
                 var ns = curr.Clone();
-                ns.FiredWorldInputs = ns.FiredWorldInputs.Add(fired);
+                ns.WorldCounts = ns.WorldCounts.SetItem(group, count + 1);
                 ns.Mailbox.Add(new MsgEnvelope(ext.ExternalName, ext.TargetActor, ext.MsgType, payload));
                 successors.Add(new Successor
                 {
@@ -221,7 +215,7 @@ public static partial class OrgModelChecker
                     Action = $"emit {ext.MsgType}({FormatPayload(payload)}) -> {ext.TargetActor}",
                     Event = new WorldInputEvent(ext.ExternalName, new TraceMessage(ext.ExternalName, ext.TargetActor, ext.MsgType, payload)),
                     FairClass = ctx.Fairness.World[ei],
-                    Component = group
+                    Component = group.Keys.FirstOrDefault()
                 });
             }
         }
@@ -239,6 +233,7 @@ public static partial class OrgModelChecker
         public required TurnKind Kind { get; init; }
         public required string ActionPrefix { get; init; }
         public required OrgEnvelope Envelope { get; init; }
+        public int? SuspendedIndex { get; init; }
         public string TickName { get; init; } = "";
         public bool AllowYield { get; init; }
     }
@@ -544,7 +539,7 @@ public static partial class OrgModelChecker
         {
             TurnKind.Timer => new TickEvent(run.Actor.Name, run.Key, run.TickName, false, false, effects, outcome),
             TurnKind.Reminder => new TickEvent(run.Actor.Name, run.Key, run.TickName, true, false, effects, outcome),
-            TurnKind.Resume => new ActorResumeEvent(run.Actor.Name, run.Key, msg, effects, outcome),
+            TurnKind.Resume => new ActorResumeEvent(run.Actor.Name, run.Key, msg, effects, outcome) { SuspendedIndex = run.SuspendedIndex },
             _ => new ActorTurnEvent(run.Actor.Name, run.Key, msg, effects, outcome)
         };
     }
@@ -1026,6 +1021,7 @@ public static partial class OrgModelChecker
                     Key = session0.EntityKey,
                     Handler = handler,
                     Kind = TurnKind.Resume,
+                    SuspendedIndex = si,
                     ActionPrefix = $"resume reentrant {session0.Envelope.MsgType} [{(label.Length > 0 ? label.Trim(' ', '[', ']') : name)}]",
                     Envelope = session0.Envelope,
                     AllowYield = (actor.IsReentrant || handler.IsReentrant) && resumed.SuspendedTurns.Count < 2

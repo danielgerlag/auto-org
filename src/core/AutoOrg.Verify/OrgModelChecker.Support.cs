@@ -833,12 +833,11 @@ public static partial class OrgModelChecker
     }
 
     /// <summary>Correlation key a world input addresses: the target actor's key, else the payload's `Id` fields.</summary>
-    internal static string WorldInputKey(ExternalEmitSpec ext, MsgDecl mdecl, IReadOnlyDictionary<string, object?> payload, Dictionary<string, ActorDecl> actors)
+    private static string[] WorldInputKeys(ExternalEmitSpec ext, MsgDecl mdecl, IReadOnlyDictionary<string, object?> payload, Dictionary<string, ActorDecl> actors)
     {
         if (actors.TryGetValue(ext.TargetActor, out var actor))
-            return OrgStepKernel.ResolveEntityKey(actor, payload);
-        var ids = mdecl.Fields.Where(f => f.TypeName == "Id").Select(f => payload.GetValueOrDefault(f.Name)?.ToString() ?? "").ToList();
-        return ids.Count > 0 ? string.Join(",", ids) : "global";
+            return [OrgStepKernel.ResolveEntityKey(actor, payload)];
+        return mdecl.Fields.Where(f => f.TypeName == "Id").Select(f => payload.GetValueOrDefault(f.Name)?.ToString() ?? "").ToArray();
     }
 
     private static string FormatPayload(Dictionary<string, object?> p) =>

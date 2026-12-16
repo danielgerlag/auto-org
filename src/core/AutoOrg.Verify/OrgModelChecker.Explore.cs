@@ -243,15 +243,16 @@ public static partial class OrgModelChecker
 
     private static Fp128 Fingerprint(CheckerContext ctx, ReductionPlan plan, WorldState state, StringBuilder sb)
     {
+        bool preserveSuspensionOrder = ctx.Verify.Temporals.Count > 0;
         sb.Clear();
-        state.Render(sb, null, ctx.BlockId);
+        state.Render(sb, null, ctx.BlockId, preserveSuspensionOrder);
         var best = Fp128.Of(sb);
         if (plan.Renamings is { } renamings)
         {
             foreach (var map in renamings)
             {
                 sb.Clear();
-                state.Render(sb, map, ctx.BlockId);
+                state.Render(sb, map, ctx.BlockId, preserveSuspensionOrder);
                 var fp = Fp128.Of(sb);
                 if (fp.CompareTo(best) < 0) best = fp;
             }

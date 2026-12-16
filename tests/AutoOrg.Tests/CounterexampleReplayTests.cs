@@ -547,6 +547,50 @@ public sealed class CounterexampleReplayTests
     }
 
     [Fact]
+    public async Task LassoWithTwoParkedTurns_ReplaysAfterOneTurnRequeuesItself()
+    {
+        // With one mailbox slot both jobs must park before Seal can arrive. The same handler
+        // can fairly resume and requeue the first job forever, leaving the other one parked.
+        const string src = """
+            org ParkedLoop version "1.0" {
+              msg First(id: Id)
+              msg Second(id: Id)
+              msg Seal(id: Id)
+              msg Job(id: Id, repeat: Bool)
+              tool Probe { effect: read_only op check(id: Id) -> Bool }
+              reentrant actor A keyed_by(id: Id) {
+                state { sent: Int = 0 ready: Bool = false done: Bool = false }
+                on f: First from Env { sent = sent + 1 emit Job(id, true) -> A }
+                on s: Second from Env { sent = sent + 1 emit Job(id, false) -> A }
+                on s: Seal from Env {
+                  if sent == 2 { ready = true } else { done = true }
+                }
+                on j: Job from A {
+                  call Probe.check(id)
+                  if ready && j.repeat { emit Job(id, true) -> A } else { done = true }
+                }
+              }
+              verify V {
+                bounds { Id: {"K"} MaxMailboxes: {1} MaxWorldInputsPerKey: {1} }
+                world_emit Env : First -> A
+                world_emit Env : Second -> A
+                world_emit Env : Seal -> A
+                temporal Finishes: eventually forall a in A: a.done
+              }
+            }
+            """;
+        var spec = AorgParser.Parse(src);
+        var report = OrgModelChecker.Verify(spec, spec.Verifications.Single());
+        Assert.Equal("TemporalLiveness", report.FailureKind);
+        Assert.NotNull(report.LoopStartIndex);
+        var scenario = CounterexampleScenario.FromReport(report, spec.Name, null, src);
+        var result = await CounterexampleReplayer.ReplayAsync(spec, scenario);
+        Assert.True(result.Reproduced, result.Describe());
+        Assert.Empty(result.Divergences);
+        Assert.Empty(result.UnmatchedTraceSteps);
+    }
+
+    [Fact]
     public async Task LassoLivenessTrace_ReplaysTheLoopForTwoIterations()
     {
         const string src = """
@@ -764,8 +808,8 @@ public sealed class CounterexampleReplayTests
               msg Ping(id: Id)
               msg Pong(id: Id)
               actor A keyed_by(id: Id) {
-                state { done: Bool = false }
-                on s: Start from Env { emit Ping(s.id) -> B }
+                state { done: Bool = false started: Bool = false }
+                on s: Start from Env { require !started started = true emit Ping(s.id) -> B }
                 on p: Pong from B {
                   done = false
                   emit Ping(p.id) -> B
@@ -831,8 +875,8 @@ public sealed class CounterexampleReplayTests
               msg Ping(id: Id)
               msg Pong(id: Id)
               actor A keyed_by(id: Id) {
-                state { done: Bool = false n: Int = 0 }
-                on s: Start from Env { emit Ping(s.id) -> B }
+                state { done: Bool = false n: Int = 0 started: Bool = false }
+                on s: Start from Env { require !started started = true emit Ping(s.id) -> B }
                 on p: Pong from B {
                   if n < 1 {
                     n = n + 1
@@ -859,11 +903,12 @@ public sealed class CounterexampleReplayTests
         Assert.Contains(stopsResult.Divergences, d => d.Contains("missing expected delivery"));
     }
 
-    [Fact]
-    public async Task CrossingReentrantWaits_ResumeInExactCheckerOrder()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task CrossingReentrantWaits_ResumeInExactCheckerOrder(bool identical)
     {
-        // T1 starts & waits, T2 starts & waits, then T1 resumes FIRST (order=1), then T2 resumes SECOND (order=12).
-        // Under LIFO recursive interleaving T2 would commit before T1 (order=21) and miss the counterexample.
+        // The first turn must resume first, even if both inputs have identical payloads.
         const string src = """
             org CrossingReentrant version "1.0" {
               msg SetVal(id: Id, v: Int)
@@ -886,18 +931,19 @@ public sealed class CounterexampleReplayTests
             }
             """;
         var m1 = Msg("Client", "A", "SetVal", ("id", "K1"), ("v", 1));
-        var m2 = Msg("Client", "A", "SetVal", ("id", "K1"), ("v", 2));
+        var m2 = identical ? m1 : Msg("Client", "A", "SetVal", ("id", "K1"), ("v", 2));
         var scenario = new CounterexampleScenario("CrossingReentrant", "V", "NeverThree", "SafetyInvariant",
         [
             Step("World:Client", "emit SetVal(1)", new WorldInputEvent("Client", m1)),
-            Step("World:Client", "emit SetVal(2)", new WorldInputEvent("Client", m2)),
+            Step("World:Client", "emit second SetVal", new WorldInputEvent("Client", m2)),
             Step("A[K1]", "on SetVal(1) yields", new ActorTurnEvent("A", "K1", m1, [], TurnOutcome.Suspended)),
-            Step("A[K1]", "on SetVal(2) yields", new ActorTurnEvent("A", "K1", m2, [], TurnOutcome.Suspended)),
-            Step("A[K1]", "resume SetVal(1)", new ActorResumeEvent("A", "K1", m1, [new EffectResult("tool", "T.probe", 1)], TurnOutcome.Committed)),
-            Step("A[K1]", "resume SetVal(2)", new ActorResumeEvent("A", "K1", m2, [new EffectResult("tool", "T.probe", 2)], TurnOutcome.Committed)),
+            Step("A[K1]", "second SetVal yields", new ActorTurnEvent("A", "K1", m2, [], TurnOutcome.Suspended)),
+            Step("A[K1]", "resume SetVal(1)", new ActorResumeEvent("A", "K1", m1, [new EffectResult("tool", "T.probe", 1)], TurnOutcome.Committed)
+                { SuspendedIndex = identical ? 0 : null }),
+            Step("A[K1]", "resume second SetVal", new ActorResumeEvent("A", "K1", m2, [new EffectResult("tool", "T.probe", 2)], TurnOutcome.Committed)),
         ], SpecSource: src);
 
-        var result = await CounterexampleReplayer.ReplayAsync(AorgParser.Parse(src), scenario);
+        var result = await CounterexampleReplayer.ReplayAsync(AorgParser.Parse(src), CounterexampleScenario.FromJson(scenario.ToJson()));
 
         Assert.True(result.Reproduced, result.Describe());
         Assert.Empty(result.UnmatchedTraceSteps);
@@ -905,7 +951,7 @@ public sealed class CounterexampleReplayTests
         var turns = result.Log.Where(e => e.Kind == "actor").ToList();
         Assert.Equal(2, turns.Count);
         Assert.Equal(3, turns[0].TraceStep); // T1 (started at step 3) finishes first
-        Assert.Equal(4, turns[1].TraceStep); // T2 (started at step 4) finishes second and trips Never12
+        Assert.Equal(4, turns[1].TraceStep); // T2 (started at step 4) finishes second and trips NeverThree
     }
 
     [Fact]

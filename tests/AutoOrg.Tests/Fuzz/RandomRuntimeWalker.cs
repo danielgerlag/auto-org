@@ -118,7 +118,6 @@ public static class RandomRuntimeWalker
         private readonly HashSet<string> _escalated = new(StringComparer.Ordinal);
         private readonly List<OrgEnvelope> _mailbox = [];
         private readonly Dictionary<(int, string), int> _firedPerKey = [];
-        private readonly HashSet<string> _firedPayloads = new(StringComparer.Ordinal);
         private readonly List<string> _trace = [];
         // Reentrant turns parked at a pre-commit effect (at most two, like the checkers), resumed later on the latest state.
         private readonly List<(OrgStepKernel.TurnSession Session, NeedPreCommitEffect Need, string Label)> _parked = [];
@@ -176,7 +175,7 @@ public static class RandomRuntimeWalker
             var payload = msg.Fields.ToDictionary(f => f.Name, f => PayloadValue(msg, f, f.Name == keyField, ext.TargetActor), StringComparer.Ordinal);
             var key = target is not null
                 ? OrgStepKernel.ResolveEntityKey(target, payload)
-                : string.Join(",", msg.Fields.Where(f => f.TypeName == "Id").Select(f => payload[f.Name]?.ToString() ?? ""));
+                : System.Text.Json.JsonSerializer.Serialize(msg.Fields.Where(f => f.TypeName == "Id").Select(f => payload[f.Name]?.ToString() ?? ""));
             // The runtime boundary rejects a payload its declared types can't hold (e.g. an Int beyond int32): no input.
             try { payload = OrgValueTypes.CoercePayload(payload, msg); }
             catch (OrgValueTypeException ex)
@@ -184,9 +183,10 @@ public static class RandomRuntimeWalker
                 _trace.Add($"ingress rejects {ext.MsgType}({FormatPayload(payload)}): {ex.Message}");
                 return;
             }
-            var fp = $"{ei}|{string.Join(";", payload.Select(kv => $"{kv.Key}={Format(kv.Value)}"))}";
-            if (_firedPerKey.GetValueOrDefault((ei, key)) >= m.MaxWorldPerKey || !_firedPayloads.Add(fp)) return;
-            _firedPerKey[(ei, key)] = _firedPerKey.GetValueOrDefault((ei, key)) + 1;
+            // Equal payloads are fresh inputs, not retries of the same envelope.
+            var fired = _firedPerKey.GetValueOrDefault((ei, key));
+            if (fired >= m.MaxWorldPerKey) return;
+            _firedPerKey[(ei, key)] = fired + 1;
             _mailbox.Add(new OrgEnvelope($"e{++_envelopes}", "walk", ext.ExternalName, ext.TargetActor, ext.MsgType, payload));
             _trace.Add($"world {ext.ExternalName}: {ext.MsgType}({FormatPayload(payload)}) -> {ext.TargetActor}");
         }

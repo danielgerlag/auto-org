@@ -301,8 +301,11 @@ internal sealed partial class ReplaySession
                     AddTurn(e, step.TraceIndex, t.Actor, t.Key, t.Message, t.Effects, t.Outcome);
                     break;
                 case ActorResumeEvent r:
-                    var suspended = _turns.LastOrDefault(s => s.Expected == TurnOutcome.Suspended && s.Actor == r.Actor && s.Key == r.Key
-                        && SameMessage(s.Message, r.Message));
+                    // A resumed turn that yields again goes to the back of the checker's suspended list.
+                    var parked = _turns.Where(s => s.Expected == TurnOutcome.Suspended);
+                    if (r.SuspendedIndex is int index)
+                        parked = parked.OrderBy(s => s.ExecIndices[^1]).Where((_, i) => i == index);
+                    var suspended = parked.LastOrDefault(s => s.Actor == r.Actor && s.Key == r.Key && SameMessage(s.Message, r.Message));
                     if (suspended is null)
                     {
                         Divergence(step.TraceIndex + 1, $"resume of {r.Actor}[{r.Key}] on {r.Message.MsgType} has no suspended turn before it; replaying it as a fresh turn");
@@ -316,7 +319,7 @@ internal sealed partial class ReplaySession
                     suspended.Expected = r.Outcome;
                     break;
                 case AgentEmitEvent em:
-                    var open = em.Turn > 0 ? FindOpenActivation(em.Agent, em.Inbound) : null;
+                    var open = em.Turn > 0 ? FindOpenActivation(em.Agent, em.Inbound, em.Turn) : null;
                     if (open is null)
                     {
                         open = new ActivationScript(em.Agent, em.Inbound);
@@ -326,7 +329,7 @@ internal sealed partial class ReplaySession
                     open.Open = em.ActivationContinues;
                     break;
                 case AgentEscalateEvent x:
-                    var act = x.Turn > 0 ? FindOpenActivation(x.Agent, x.Inbound) : null;
+                    var act = x.Turn > 0 ? FindOpenActivation(x.Agent, x.Inbound, x.Turn) : null;
                     if (act is null)
                     {
                         act = new ActivationScript(x.Agent, x.Inbound);
@@ -742,8 +745,8 @@ internal sealed partial class ReplaySession
         }
     }
 
-    private ActivationScript? FindOpenActivation(string agent, TraceMessage inbound) =>
-        _activations.LastOrDefault(a => a.Open && a.Agent == agent && SameMessage(a.Inbound, inbound));
+    private ActivationScript? FindOpenActivation(string agent, TraceMessage inbound, int turn) =>
+        _activations.LastOrDefault(a => a.Open && a.Emits.Count == turn && a.Agent == agent && SameMessage(a.Inbound, inbound));
 
     private void AddTurn(int execIndex, int traceIndex, string actor, string key, TraceMessage msg, IReadOnlyList<EffectResult> effects, TurnOutcome outcome)
     {
