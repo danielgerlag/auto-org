@@ -26,8 +26,8 @@ public static partial class OrgModelChecker
     private static ReductionPlan PlanReductions(CheckerContext ctx)
     {
         var plan = new ReductionPlan();
-        // Obligations track concrete keys, opaque approval hashes, payloads and global step counts.
-        if (ctx.Verify.HasMonitors || ctx.Verify.EffectList.Count > 0) return plan;
+        // Renaming keys on a loop can change which concrete delivery classes remain enabled or are taken.
+        if (ctx.Verify.FairDeliveryPerKey || ctx.Verify.HasMonitors || ctx.Verify.EffectList.Count > 0) return plan;
         if (!BoundDisabled(ctx.Verify, SymmetryReductionBound) && SymmetricIds(ctx) is { } ids)
         {
             plan.Renamings = Permutations(ids).Skip(1).Select(perm =>

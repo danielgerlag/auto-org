@@ -170,7 +170,7 @@ public static partial class OrgModelChecker
     }
 
     // Each product state already has a shortest prefix. Restrict only the loop, not the
-    // prefix or the enabled masks, to states still owing this exact property/key pair.
+    // prefix or the enabled classes, to states still owing this exact property/key pair.
     private sealed record PendingWitness(MonitorFailure Failure, List<(int From, int To, int Class)> Path, int LoopStart);
 
     private static PendingWitness? FindPendingWitness(StateGraph graph)

@@ -57,6 +57,7 @@ public sealed record VerificationReport(
     /// <summary>Zero-based index for invariant, eventually or effect failures. Monitor names must be unique.</summary>
     public int? ViolatedPropertyIndex { get; init; }
     public IReadOnlyDictionary<string, string>? EffectiveLimits { get; init; }
+    public ProofModelAssumptions? Assumptions { get; init; }
     public bool ExploredAllStates => Passed || FailureKind == "Vacuity"
         || (FailureKind == "TemporalLiveness" && (MonitorViolation is null || LoopStartIndex is not null));
 }
@@ -76,6 +77,20 @@ public static partial class OrgModelChecker
     public const string MaxAgentEmitsPerActivationBound = "MaxAgentEmitsPerActivation";
     internal const int DefaultMaxWorldInputsPerKey = 2;
     internal const int DefaultMaxAgentEmitsPerActivation = 2;
+
+    private static ProofModelAssumptions DescribeAssumptions(VerifyDecl verify)
+    {
+        var inputs = verify.ExternalEmits.Select(e =>
+            $"{e.ExternalName}:{e.MsgType}->{e.TargetActor} ({(e.Optional ? "optional" : "fair")})").ToList();
+        var handlers = verify.FairDeliveryPerKey ? "per message handler and key" : "per message handler across keys";
+        var fairness = verify.ChecksFairCycles
+            ? $"weak fairness {handlers} (including resumes), per timer/reminder handler, actor drop, agent, role and fair world declaration; not per payload or envelope"
+            : verify.Responses is { Count: > 0 }
+                ? "no delay bound assumed; pending responses fail at stops even if optional steps remain"
+                : "not used for safety";
+        return new("reliable unordered mailbox; fresh inputs, no transport loss or duplication; ephemeral timers may be lost",
+            fairness, inputs);
+    }
 
     internal static int IntBound(VerifyDecl verify, string key, int fallback) =>
         verify.Bounds.TryGetValue(key, out var v) && v.Count > 0

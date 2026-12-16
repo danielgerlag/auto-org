@@ -343,6 +343,55 @@ public sealed class ProofCertificateTests
     }
 
     [Fact]
+    public async Task BoundedFairnessIsReportedAndRoundTripsInSignedEvidence()
+    {
+        const string start = "world_emit Client : Start -> Job";
+        var legacy = AorgParser.Parse(ProgressSpec);
+        var explicitFair = AorgParser.Parse(ProgressSpec.Replace(start, start + " fair"));
+        Assert.Equal(OrgBundle.ComputeIrSha256(legacy), OrgBundle.ComputeIrSha256(explicitFair));
+        Assert.DoesNotContain("\"optional\"", OrgBundle.Build(legacy, ProgressSpec).ToManifestJson());
+        var optional = AorgParser.Parse(ProgressSpec.Replace(start, start + " optional"));
+        Assert.NotEqual(OrgBundle.ComputeAbstractionSha256(legacy), OrgBundle.ComputeAbstractionSha256(optional));
+        var silent = OrgModelChecker.Verify(optional, optional.Verifications.Single());
+        Assert.Equal("Starts", silent.ViolatedProperty);
+        Assert.Empty(silent.CounterexampleTrace!);
+
+        var source = ProgressSpec.Replace(start, $"{start} fair\n    {start} optional")
+            .Replace("started = true", "started = true done = true")
+            .Replace("!j.started || j.done", "j.done")
+            .Replace("bounds {", "bounds { FairDeliveryPerKey: {true}");
+        var (key, trust) = NewKey();
+        using var _ = key;
+        var signed = SignedBundle(key, source);
+        var loaded = OrgBundle.FromManifestJson(signed.ToManifestJson(), ProofPolicy.StrictFormal, trust);
+        loaded.VerifyIntegrity(ProofPolicy.StrictFormal, ProofTrustOptions.None.WithReverification());
+        var cert = loaded.Attestation!.Certificate!;
+        var assumptions = Assert.Single(cert.Bounds).Assumptions!;
+        Assert.Equal(["Client:Start->Job (fair)", "Client:Start->Job (optional)"], assumptions.WorldInputs);
+        Assert.Contains("reliable unordered mailbox", assumptions.Delivery);
+        Assert.Contains("per message handler and key", assumptions.Fairness);
+        Assert.NotEqual(cert.AbstractionSha256,
+            OrgBundle.ComputeAbstractionSha256(AorgParser.Parse(source.Replace("FairDeliveryPerKey: {true}", ""))));
+
+        var dir = Directory.CreateTempSubdirectory("aorg-fairness-");
+        try
+        {
+            var path = Path.Combine(dir.FullName, "jobs.aorg");
+            await File.WriteAllTextAsync(path, source);
+            var result = await RunCliAsync(["verify", path, "--fail-on-vacuity"]);
+            Assert.Equal(0, result.Code);
+            Assert.Contains(string.Join(", ", assumptions.WorldInputs), result.Stdout);
+            Assert.Contains(assumptions.Delivery, result.Stdout);
+            Assert.Contains(assumptions.Fairness, result.Stdout);
+            var unsupported = await RunCliAsync(["verify", path, "--emit-tla", dir.FullName]);
+            Assert.Equal(1, unsupported.Code);
+            Assert.Contains("not emitted", unsupported.Stdout);
+            Assert.Empty(dir.GetFiles("*.tla"));
+        }
+        finally { dir.Delete(recursive: true); }
+    }
+
+    [Fact]
     public void StrictFormal_RejectsForgedUnsignedTier_FromApiOrEditedManifest()
     {
         var (key, trust) = NewKey();

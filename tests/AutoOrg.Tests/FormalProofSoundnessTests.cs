@@ -210,6 +210,92 @@ public sealed class FormalProofSoundnessTests
     }
 
     [Fact]
+    public void OptionalWorldInputsStillExploreEverySafetyTransition()
+    {
+        const string source = """
+            org Inputs version "1" {
+              msg Ping(id: Id)
+              actor A keyed_by(id: Id) {
+                state { n: Int = 0 }
+                on p: Ping from Client { n = n + 1 }
+              }
+              verify V {
+                bounds { Id: {"A", "B"} }
+                world_emit Client : Ping -> A optional
+                invariant Once: always forall a in A: a.n <= 1
+              }
+            }
+            """;
+        AssertBfsAndTlc(source, expectedSafe: false, "Once");
+        var spec = AorgParser.Parse(source.Replace("a.n <= 1", "a.n <= 2"));
+        var verify = spec.Verifications.Single();
+        var optional = OrgModelChecker.Verify(spec, verify);
+        var fair = OrgModelChecker.Verify(spec, verify with { ExternalEmits = [verify.ExternalEmits.Single() with { Optional = false }] });
+        Assert.True(optional.Passed && fair.Passed);
+        Assert.Equal((fair.ExploredStates, fair.TransitionsExplored), (optional.ExploredStates, optional.TransitionsExplored));
+        Assert.Equal(fair.Reductions, optional.Reductions);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void OptionalWorldInputPermitsSilenceAtAStopOrOnAFairCycle(bool spin)
+    {
+        string source = $$"""
+            org Jobs version "1" {
+              msg Begin(id: Id)
+              msg Spin(id: Id)
+              msg Finish(id: Id)
+              actor Job keyed_by(id: Id) {
+                state { started: Bool = false done: Bool = false }
+                on b: Begin from Client { started = true {{(spin ? "emit Spin(b.id) -> Job" : "")}} }
+                on s: Spin from Job { emit Spin(s.id) -> Job }
+                on f: Finish from Client { done = true }
+              }
+              verify V {
+                bounds { Id: {"A"} MaxWorldInputsPerKey: {1} }
+                world_emit Client : Begin -> Job fair
+                world_emit Client : Finish -> Job optional
+                temporal Completes: eventually forall j in Job: j.done
+              }
+            }
+            """;
+        foreach (bool optional in new[] { false, true })
+        {
+            var text = optional ? source : source.Replace("optional", "fair");
+            var spec = AorgParser.Parse(text);
+            var verify = spec.Verifications.Single();
+            var bfs = OrgModelChecker.Verify(spec, verify, failOnVacuity: true);
+            Assert.Equal(!optional, bfs.Passed);
+            if (optional)
+            {
+                Assert.Equal("Completes", bfs.ViolatedProperty);
+                Assert.Equal(spin, bfs.LoopStartIndex.HasValue);
+                Assert.Equal("Begin", Assert.Single(bfs.CounterexampleTrace!.Select(s => s.Event).OfType<WorldInputEvent>()).Message.MsgType);
+                if (!spin) Assert.Contains(bfs.Warnings!, w => w.Contains("only optional steps"));
+            }
+            if (TlcRunner.IsAvailable())
+            {
+                var tlc = TlcRunner.VerifyOrgSpec(spec, verify, workers: 1, snowcatTyped: spin);
+                Assert.Null(tlc.BackendError);
+                Assert.Equal(bfs.Passed, tlc.Passed);
+                if (optional) Assert.Equal("Completes", tlc.Counterexample?.AorgProperty);
+            }
+
+            var response = AorgParser.Parse(text.Replace("eventually forall j in Job: j.done", "forall j in Job: whenever j.started eventually j.done"));
+            var pending = OrgModelChecker.Verify(response, response.Verifications.Single(), failOnVacuity: true);
+            Assert.Equal(!optional, pending.Passed);
+            if (optional)
+            {
+                Assert.Equal("Job[A]", pending.MonitorViolation!.Instance);
+                Assert.Equal(spin, pending.LoopStartIndex.HasValue);
+                if (!spin) Assert.Contains(pending.Warnings!, w => w.Contains("only optional steps"));
+            }
+            else Assert.Equal(1, pending.Coverage!.TriggerCounts["Completes"]);
+        }
+    }
+
+    [Fact]
     public void RepeatedWorldInput_TwoIdenticalParkedTurnsMustBothResume()
     {
         var spec = AorgParser.Parse("""

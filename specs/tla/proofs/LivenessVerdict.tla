@@ -8,7 +8,7 @@
 (* the representative of the successor's orbit.  Every edge is real: the  *)
 (* emitted TLA+ flips `stepParity` on every step, so no Next step          *)
 (* stutters, and Explore.cs counts every edge as enabling and taking its   *)
-(* class (graph.Enabled, FairLoop) -- FairSccLiveness with all flags TRUE. *)
+(* class (graph.Edges, FairLoop) -- FairSccLiveness with all flags TRUE.   *)
 (*                                                                         *)
 (* THEOREM Verdict: Q!BfsCheck (FindLivenessWitness reports a violation of *)
 (* `eventually P`) iff the full state graph has a weakly fair behaviour, in *)

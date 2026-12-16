@@ -480,7 +480,7 @@ public static class AorgCliRunner
                 catch (TlaEmitException ex)
                 {
                     stdout.WriteLine($"{t.Cyan("[TLA+]")}   {t.Warn("not emitted")}: {ex.Message}");
-                    if (rep.Passed && (v.HasMonitors || v.ConservationClaims.Count > 0 ||
+                    if (rep.Passed && (v.HasMonitors || v.FairDeliveryPerKey || v.ConservationClaims.Count > 0 ||
                         spec.Verifications.Any(s => s.EffectList.Count > 0))) return 1;
                 }
             }
