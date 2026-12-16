@@ -12,7 +12,7 @@ locals {
     google_secret_manager_secret_version.azure_client_secret[*].name,
     [for version in google_secret_manager_secret_version.provider_key : version.name],
   ))
-  config_hash = sha256(join("\n", [local.bindings, local.api_mode ? "" : sha256(local.org_content), local.secret_versions]))
+  config_hash = sha256(join("\n", [local.bindings, local.org_hash, local.secret_versions]))
 
   vm_env     = join("\n", [for k, v in merge(local.server_env, { AORG_CONFIG_HASH = local.config_hash }) : "${k}=${v}"])
   vm_secrets = join("\n", [for k, v in local.server_secrets : "${k}=${v}"])

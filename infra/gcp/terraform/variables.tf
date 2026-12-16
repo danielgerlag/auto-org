@@ -83,6 +83,17 @@ variable "org_url" {
   description = "Optional HTTPS URL of a .aorg file or .orgir.json bundle, read at apply time when org_file is empty. Leave both empty to run api mode."
 }
 
+variable "org_hash" {
+  type        = string
+  default     = ""
+  description = "Optional canonical content hash for org_file, set by aorg deploy gcp so unchanged .aorg rebuilds keep the same object name and config hash. Empty hashes org_content directly."
+
+  validation {
+    condition     = var.org_hash == "" || can(regex("^[0-9a-f]{64}$", var.org_hash))
+    error_message = "org_hash must be empty or a 64-character lowercase hex SHA-256 digest."
+  }
+}
+
 variable "proof_policy" {
   type        = string
   default     = ""

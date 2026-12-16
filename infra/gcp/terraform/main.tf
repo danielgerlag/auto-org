@@ -24,8 +24,12 @@ locals {
   image = local.ghcr ? "${var.region}-docker.pkg.dev/${var.project_id}/${google_artifact_registry_repository.ghcr[0].repository_id}/${trimprefix(var.image, "ghcr.io/")}" : var.image
 
   org_bundle  = endswith(lower(split("?", local.org_source)[0]), ".orgir.json")
-  org_object  = local.org_bundle ? "org.orgir.json" : "org.aorg"
   org_content = var.org_file != "" ? file(var.org_file) : try(data.http.org[0].response_body, "")
+  # Use the CLI-supplied canonical IR hash when present (independent of certificate issuedAt),
+  # otherwise hash raw org_content directly so direct Terraform runs never trust unverified
+  # certificate metadata or lose JSON numeric types.
+  org_hash   = local.api_mode ? "" : (var.org_hash != "" ? var.org_hash : sha256(local.org_content))
+  org_object = local.org_bundle ? "org-${local.org_hash}.orgir.json" : "org-${local.org_hash}.aorg"
 
   model_id = var.model_id != "" ? var.model_id : "gpt-5.4-mini"
   tiers = [
@@ -65,9 +69,9 @@ locals {
       AORG_ADMIN_PORT = var.enable_admin_port ? "8081" : ""
     },
     local.api_mode ? {} : (local.org_bundle ? {
-      AORG_BUNDLE = "/config/org.orgir.json"
+      AORG_BUNDLE = "/config/${local.org_object}"
       } : {
-      AORG_SPEC = "/config/org.aorg"
+      AORG_SPEC = "/config/${local.org_object}"
     }),
     var.proof_policy != "" ? { AORG_PROOF_POLICY = var.proof_policy } : {},
     local.need_sql ? {
