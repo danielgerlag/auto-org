@@ -79,6 +79,7 @@ class ActorInstanceState:
     processed_envelope_ids: set[str] = field(default_factory=set)
     stashed_envelopes: list[OrgEnvelope] = field(default_factory=list)
     effect_ledger: set[str] = field(default_factory=set)
+    actor_version: str | None = None
 
     def clone(self) -> ActorInstanceState:
         return ActorInstanceState(
@@ -86,6 +87,7 @@ class ActorInstanceState:
             processed_envelope_ids=set(self.processed_envelope_ids),
             stashed_envelopes=copy.deepcopy(self.stashed_envelopes),
             effect_ledger=set(self.effect_ledger),
+            actor_version=self.actor_version,
         )
 
 

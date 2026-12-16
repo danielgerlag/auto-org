@@ -533,7 +533,12 @@ class AutoOrgLangGraphEngine:
                             self._draining_bundles[ck] = (prev_bundle, prev_kernel)
                             affected += 1
             elif policy == "migrate_in_place":
+                target_version = str(next_bundle["ir"]["version"])
                 next_actors = {a["name"]: a for a in (next_bundle.get("ir") or {}).get("actors") or []}
+                if getattr(self.actor_store, "is_distributed", False):
+                    for entry in self.actor_store.load_all():
+                        if entry.actor_name in self.actor_states:
+                            self.actor_states[entry.actor_name].setdefault(entry.key, entry.state)
                 for aname, by_key in self.actor_states.items():
                     next_decl = next_actors.get(aname)
                     if next_decl is None:
@@ -548,9 +553,20 @@ class AutoOrgLangGraphEngine:
                         mig = find_migration(next_bundle, src_version)
                         with self._lock_for_actor(aname, akey).acquire_unbounded(is_retry=True), self.actor_store.acquire_distributed_lock(aname, akey):
                             fresh = self.actor_store.load_one(aname, akey)
-                            if fresh is not None and aname in self.kernel.actors:
-                                coerce_state_fields(self.kernel.actors[aname], fresh.state.fields)
+                            if fresh is not None:
+                                stored = fresh.state.actor_version
+                                if stored == target_version:
+                                    coerce_state_fields(next_decl, fresh.state.fields)
+                                    by_key[akey] = fresh.state
+                                    continue
+                                if stored is not None and stored != src_version:
+                                    raise RuntimeError(f"Cannot migrate {aname} from {src_version}: persisted version is {stored}")
+                                source = self._draining_bundles[ck][1] if ck in self._draining_bundles else prev_kernel
+                                if aname in source.actors:
+                                    coerce_state_fields(source.actors[aname], fresh.state.fields)
                             migrated = migrate_actor_state(next_decl, fresh.state if fresh else by_key[akey], mig)
+                            if getattr(self.actor_store, "is_distributed", False):
+                                migrated.actor_version = target_version
                             self.actor_store.save_state(aname, akey, migrated)
                             by_key[akey] = migrated
                             affected += 1
@@ -1617,16 +1633,22 @@ class AutoOrgLangGraphEngine:
                         key_waiter = (self.ingress_admission.enter_key_wait(f"{target}:{ekey}", local_lock.is_busy)
                                       if raw.get("__ingress_root") and local_lock is not None else None)
                         try:
-                            _acquire_locks(initial=True)
+                            try:
+                                _acquire_locks(initial=True)
+                            finally:
+                                if key_waiter is not None:
+                                    key_waiter.release()
                         except DeliveryDeferredError as ex:
                             if target_permit is not None:
                                 target_permit.release()
                             assert source is not None
                             _defer_source_batch(source, int(raw.get("__effect_index", 0)), ex.reason)
                             continue
-                        finally:
-                            if key_waiter is not None:
-                                key_waiter.release()
+                        except BaseException:
+                            _release_locks()
+                            if target_permit is not None:
+                                target_permit.release()
+                            raise
                         try:
                             with self.telemetry.start_span("org.turn", {
                                 "org.name": (active_bundle.get("ir") or {}).get("name"),
@@ -1638,13 +1660,19 @@ class AutoOrgLangGraphEngine:
                                 "org.msg_type": raw["msg_type"],
                                 "org.sender": raw["sender"],
                             }) as turn_span:
-                                if is_stateless:
-                                    st = active_kernel.create_initial_state(target)
-                                else:
+                                def load_turn_state() -> ActorInstanceState:
                                     fresh = self.actor_store.load_one(target, ekey)
+                                    state = fresh.state if fresh is not None else active_kernel.create_initial_state(target)
+                                    if getattr(self.actor_store, "is_distributed", False):
+                                        version = str(active_bundle["ir"]["version"])
+                                        if state.actor_version is not None and state.actor_version != version:
+                                            raise RuntimeError(f"Cannot run {target} at version {version}: persisted version is {state.actor_version}")
+                                        state.actor_version = version
                                     if fresh is not None:
-                                        coerce_state_fields(active_actor, fresh.state.fields)
-                                    st = fresh.state if fresh is not None else active_kernel.create_initial_state(target)
+                                        coerce_state_fields(active_actor, state.fields)
+                                    return state
+
+                                st = active_kernel.create_initial_state(target) if is_stateless else load_turn_state()
                                 pre_turn_snapshot = st.clone() if self.shadow_runner is not None else None
 
                                 # Payloads arrive from JSON (ingress, persisted batches, checkpoints); restore declared field types.
@@ -1714,10 +1742,7 @@ class AutoOrgLangGraphEngine:
                                     finally:
                                         if yield_reentrant:
                                             _acquire_locks()
-                                            fresh_after = self.actor_store.load_one(target, ekey)
-                                            if fresh_after is not None:
-                                                coerce_state_fields(active_actor, fresh_after.state.fields)
-                                                sess.rebase_state(fresh_after.state)
+                                            sess.rebase_state(load_turn_state())
                                     effect_results.append(val)
                                     step = sess.resume(step["continuation_id"], val)
 

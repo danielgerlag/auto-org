@@ -15,6 +15,7 @@ public sealed class ActorInstanceState
     public HashSet<string> ProcessedEnvelopeIds { get; }
     public List<OrgEnvelope> StashedEnvelopes { get; }
     public HashSet<string> EffectLedger { get; }
+    public string? ActorVersion { get; set; }
 
     public ActorInstanceState(
         Dictionary<string, object?> fields,
@@ -49,7 +50,7 @@ public sealed class ActorInstanceState
             fieldsCopy,
             new HashSet<string>(ProcessedEnvelopeIds, StringComparer.Ordinal),
             new List<OrgEnvelope>(StashedEnvelopes),
-            new HashSet<string>(EffectLedger, StringComparer.Ordinal));
+            new HashSet<string>(EffectLedger, StringComparer.Ordinal)) { ActorVersion = ActorVersion };
     }
 
     public Dictionary<string, object?> SnapshotForSerialization()
@@ -433,7 +434,7 @@ public sealed class OrgStepKernel
                                 _committedFieldsSnapshot(),
                                 new HashSet<string>(_draft.ProcessedEnvelopeIds, StringComparer.Ordinal),
                                 new List<OrgEnvelope>(_draft.StashedEnvelopes) { _env },
-                                new HashSet<string>(_draft.EffectLedger, StringComparer.Ordinal));
+                                new HashSet<string>(_draft.EffectLedger, StringComparer.Ordinal)) { ActorVersion = _draft.ActorVersion };
                             return _terminalOutcome = new Stashed(cleanStash, _env, $"stash_until deferred {_env.MsgType} on {_actor.Name}[{_entityKey}]");
                         }
                         break;

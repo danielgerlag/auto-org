@@ -77,6 +77,12 @@ public static class OrgTelemetry
     public static readonly Histogram<double> DbPoolWait =
         Meter.CreateHistogram<double>("aorg.db.pool_wait", unit: "s",
             description: "Time waiting to acquire a PostgreSQL connection from the pool.");
+    public static readonly Histogram<double> DbLockWait =
+        Meter.CreateHistogram<double>("aorg.db.lock_wait", unit: "s",
+            description: "PostgreSQL advisory lock acquisition time, including connection admission.");
+    public static readonly Histogram<double> DbLockHold =
+        Meter.CreateHistogram<double>("aorg.db.lock_hold", unit: "s",
+            description: "PostgreSQL advisory lock lifetime from acquisition through release.");
     public static readonly Counter<long> OrleansFlushFailures =
         Meter.CreateCounter<long>("aorg.orleans.flush_failures",
             description: "Orleans grain outbox flush failures.");
