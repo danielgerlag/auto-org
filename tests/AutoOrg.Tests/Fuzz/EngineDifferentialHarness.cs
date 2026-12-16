@@ -104,7 +104,7 @@ public static class EngineDifferentialHarness
             if (fuzz.ExpectedError is { } expected)
             {
                 if (errors.FirstOrDefault(d => d.Code == expected) is not { } probe)
-                    return new(fuzz.Seed, FuzzOutcome.Rejected, fuzz.Features, $"static: missing expected {expected}");
+                    return new(fuzz.Seed, FuzzOutcome.Disagree, fuzz.Features, $"static: missing expected {expected}");
                 errors.Remove(probe);
             }
             if (errors.Count > 0)
@@ -204,7 +204,7 @@ public static class EngineDifferentialHarness
         }
 
         string? replay = null;
-        if (runReplay && bfsReport.FailureKind == "SafetyInvariant" && fuzz.ExpectedError is { } code)
+        if (runReplay && fuzz.ExpectedError is { } code && bfsReport.FailureKind is "SafetyInvariant" or "ContractViolation")
         {
             // Invalid tables can still be model checked, but the runtime must refuse to load them.
             var scenario = CounterexampleScenario.FromReport(bfsReport, spec.Name, null, fuzz.Source);

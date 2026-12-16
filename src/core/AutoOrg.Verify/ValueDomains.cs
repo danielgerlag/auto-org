@@ -41,6 +41,8 @@ public sealed class ValueDomains
     // compared against another class, because then equality between the two can hinge on them.
     private readonly Dictionary<string, SortedSet<double>> _flowNums = new(StringComparer.Ordinal);
     private readonly Dictionary<string, SortedSet<string>> _flowStrs = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, SortedSet<double>> _tunableDefaults = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, int> _comparisonCounts = new(StringComparer.Ordinal);
     private readonly HashSet<string> _relational = new(StringComparer.Ordinal);
     // Per relational class: constant differences `d` (from `x op y + d`) and sums `s` (from `x op -y + s`) between two
     // of its members, which its domain must straddle (see ConstsOf).
@@ -222,6 +224,7 @@ public sealed class ValueDomains
         // class constants including flowed literals of relational classes.
         var key = $"judge:{judgeName}.{path}";
         var thresholds = ConstsOf(key).Nums;
+        if (_tunableDefaults.TryGetValue(Find(key), out var defaults)) thresholds.UnionWith(defaults);
         foreach (var c in thresholds)
             if (c is >= 0.0 and <= 1.0) consts.Add(c);
 
@@ -282,7 +285,7 @@ public sealed class ValueDomains
         var reps = new SortedSet<double>(pts);
         for (int i = 0; i + 1 < p.Count; i++)
         {
-            var mid = p[i] + (p[i + 1] - p[i]) / 2.0;
+            var mid = InteriorSample(root, p[i], p[i + 1]);
             if (mid > p[i] && mid < p[i + 1]) reps.Add(mid);
         }
         reps.Add(tunable.DefaultVal);
@@ -323,6 +326,13 @@ public sealed class ValueDomains
     private static List<object> Concat(IReadOnlyList<object>? a, IReadOnlyList<object>? b) =>
         (a ?? []).Concat(b ?? []).ToList();
 
+    // For an isolated ordered comparison the default can represent its open cell. With
+    // other comparisons, two inputs inside that cell may need to straddle the default.
+    private double InteriorSample(string root, double lo, double hi) =>
+        _tunableDefaults.TryGetValue(root, out var defaults) && defaults.Count == 1 && defaults.Min > lo && defaults.Min < hi
+            ? defaults.Min
+            : lo + (hi - lo) / 2.0;
+
     /// <summary>Constants that split a class's value space (compared literals, plus flowed literals when relational).</summary>
     private (SortedSet<double> Nums, SortedSet<string> Strs) ConstsOf(string key)
     {
@@ -338,6 +348,9 @@ public sealed class ValueDomains
         // class, x == c + d (or s - c) is that boundary; Numeric then adds a representative on each side of it.
         var diffs = _diffs.GetValueOrDefault(root);
         var sums = _sums.GetValueOrDefault(root);
+        if (_tunableDefaults.TryGetValue(root, out var defaults)
+            && (_comparisonCounts.GetValueOrDefault(root) != 1 || _approx.Contains(root)))
+            nums.UnionWith(defaults);
         if (diffs is not null || sums is not null)
         {
             var anchors = new SortedSet<double>(nums) { 0.0 };
@@ -366,6 +379,7 @@ public sealed class ValueDomains
         var vals = new List<object>();
         if (type == "Int")
         {
+            if (_tunableDefaults.TryGetValue(root, out var defaults)) consts.UnionWith(defaults);
             var pts = new SortedSet<long>();
             foreach (var c in consts)
             {
@@ -410,8 +424,9 @@ public sealed class ValueDomains
                 for (int i = 0; i < p.Count; i++)
                 {
                     reps.Add(p[i]);
-                    var mid = p[i] + (p[i + 1 < p.Count ? i + 1 : i] - p[i]) / 2.0;
-                    if (i + 1 < p.Count && mid > p[i] && mid < p[i + 1]) reps.Add(mid);
+                    if (i + 1 == p.Count) break;
+                    var mid = InteriorSample(root, p[i], p[i + 1]);
+                    if (mid > p[i] && mid < p[i + 1]) reps.Add(mid);
                 }
                 if (Above(p[^1]) is double hi) reps.Add(hi);
             }
@@ -518,6 +533,8 @@ public sealed class ValueDomains
         if (_nums.Remove(rb, out var nb)) { if (!_nums.TryGetValue(ra, out var na)) _nums[ra] = nb; else na.UnionWith(nb); }
         if (_strs.Remove(rb, out var sb)) { if (!_strs.TryGetValue(ra, out var sa)) _strs[ra] = sb; else sa.UnionWith(sb); }
         if (_flowNums.Remove(rb, out var fnb)) { if (!_flowNums.TryGetValue(ra, out var fna)) _flowNums[ra] = fnb; else fna.UnionWith(fnb); }
+        if (_tunableDefaults.Remove(rb, out var tb)) { if (!_tunableDefaults.TryGetValue(ra, out var ta)) _tunableDefaults[ra] = tb; else ta.UnionWith(tb); }
+        if (_comparisonCounts.Remove(rb, out var count)) _comparisonCounts[ra] = _comparisonCounts.GetValueOrDefault(ra) + count;
         if (_flowStrs.Remove(rb, out var fsb)) { if (!_flowStrs.TryGetValue(ra, out var fsa)) _flowStrs[ra] = fsb; else fsa.UnionWith(fsb); }
         if (_approx.Remove(rb)) _approx.Add(ra);
         if (_relational.Remove(rb)) _relational.Add(ra);
@@ -878,7 +895,7 @@ public sealed class ValueDomains
     private static bool IsComparison(string op) => op is "<" or "<=" or ">" or ">=" or "==" or "!=";
 
     /// <summary>Value-flow summary of an expression: which classes it carries and which literal constants it contains.</summary>
-    private Info Collect(Expr e, Ctx c)
+    private Info Collect(Expr e, Ctx c, bool orderedThreshold = false)
     {
         var info = new Info();
         switch (e)
@@ -888,13 +905,17 @@ public sealed class ValueDomains
                 break;
             case TunableExpr t:
                 info.Consts.Add(t.MinVal);
-                info.Consts.Add(t.DefaultVal);
                 info.Consts.Add(t.MaxVal);
                 if (c.TunableKeys?.TryGetValue(t, out var tk) == true)
                 {
                     info.Classes.Add(tk);
+                    if (orderedThreshold && t.MinVal < t.DefaultVal && t.DefaultVal < t.MaxVal)
+                        AddTo(_tunableDefaults, Find(tk), t.DefaultVal);
+                    else
+                        info.Consts.Add(t.DefaultVal);
                     foreach (var v in info.Consts) AddConst(tk, v, flow: true);
                 }
+                else info.Consts.Add(t.DefaultVal);
                 break;
             case IdentExpr arg when c.EffectArguments?.TryGetValue(arg.Name, out var actual) == true:
                 return actual;
@@ -1030,11 +1051,16 @@ public sealed class ValueDomains
         {
             case BinaryExpr b when IsComparison(b.Op):
             {
-                var l = Collect(b.Left, c);
-                var r = Collect(b.Right, c);
+                bool ordered = b.Op is "<" or "<=" or ">" or ">=";
+                var l = Collect(b.Left, c, ordered && b.Right is IdentExpr);
+                var r = Collect(b.Right, c, ordered && b.Left is IdentExpr);
                 UnionAll(l.Classes.Concat(r.Classes));
-                if (b.Op is "==" or "!=" && l.Classes.Concat(r.Classes).FirstOrDefault() is { } compared)
-                    _equality.Add(Find(compared));
+                if (l.Classes.Concat(r.Classes).FirstOrDefault() is { } compared)
+                {
+                    var root = Find(compared);
+                    _comparisonCounts[root] = _comparisonCounts.GetValueOrDefault(root) + 1;
+                    if (b.Op is "==" or "!=") _equality.Add(root);
+                }
                 if (l.Classes.Count > 0 && r.Classes.Count > 0)
                 {
                     var root = Find(l.Classes[0]);
