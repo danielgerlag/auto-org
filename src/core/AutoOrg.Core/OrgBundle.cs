@@ -164,6 +164,13 @@ public sealed record OrgBundle(
 
         var lawCanonical = new StringBuilder();
         lawCanonical.Append("VERSION:").Append(spec.Version).Append(newline);
+        if (spec.Assurance is { } assurance)
+        {
+            // Changing the admission floor also requires a new deployment, not a law-only hot swap.
+            var digest = CanonicalJson.Sha256(JsonSerializer.SerializeToElement(assurance, ManifestJsonOptions));
+            contractCanonical.Append("ASSURANCE:").Append(digest).Append(newline);
+            lawCanonical.Append("ASSURANCE:").Append(digest).Append(newline);
+        }
         foreach (var m in spec.Memories.OrderBy(x => x.Name, StringComparer.Ordinal))
             lawCanonical.Append("MEM:").Append(m.Name).Append(':').Append(m.Kind).Append(':').Append(m.Classification).Append(newline);
         foreach (var g in spec.MemoryGroups.OrderBy(x => x.Name, StringComparer.Ordinal))
@@ -362,12 +369,15 @@ public sealed record OrgBundle(
             throw new OrgBundleIntegrityException(
                 $"OrgBundle '{Spec.Name}' failed static checks: {string.Join("; ", staticErrors.Select(e => $"{e.Code}:{e.Message}"))}");
 
+        if (Spec.Assurance is not null) policy = ProofPolicy.StrictFormal;
         if (policy == ProofPolicy.UnsafeUnverified) return null;
 
         if (Spec.Verifications.Any(v => v.ConservationClaims.Count > 0))
         {
             if (Spec.Verifications.Any(v => v.EffectList.Count > 0))
                 throw new OrgBundleIntegrityException(ConservationDecl.EffectsUnsupported);
+            if (Spec.Assurance is not null)
+                throw new OrgBundleIntegrityException(AssurancePolicy.ConservationUnsupported);
             if (policy == ProofPolicy.StrictFormal)
                 throw new OrgBundleIntegrityException("Conservation is not eligible for strict_formal.");
             var (ir, abstraction) = GetProofDigests();
@@ -535,6 +545,7 @@ public sealed record OrgBundle(
                     && p.Scope == ProofScopes.Bounded && p.Engine == "bfs" && p.Result == ProofPropertyResults.Proved))
                     errors.Add($"missing bounded effect proof for {v.Name}.{effect.Name}");
         errors.AddRange(cert.StrictFormalBlockers());
+        errors.AddRange(AssurancePolicy.Blockers(Spec, cert));
         if ((Spec.Verifications.Any(v => v.HasMonitors || v.EffectList.Count > 0) ||
             (cert.Properties ?? []).Any(p => p?.Kind is "response" or "precedence" or "effect"))
             && !MatchesBoundedClaims(cert))
@@ -558,11 +569,7 @@ public sealed record OrgBundle(
     private bool MatchesBoundedClaims(ProofCertificate cert)
     {
         // A signer could omit a result and lower the coverage totals and bounds to agree. Start from the IR.
-        var claims = Spec.Verifications.SelectMany(v => v.Invariants.Select(i => (v.Name, "invariant", i.Name))
-            .Concat(v.Temporals.Select(t => (v.Name, "temporal", t.Name)))
-            .Concat(v.EffectList.Select(e => (v.Name, "effect", e.Name)))
-            .Concat((v.Responses ?? []).Select(r => (v.Name, "response", r.Name)))
-            .Concat((v.Precedences ?? []).Select(p => (v.Name, "precedence", p.Name))));
+        var claims = Spec.Verifications.SelectMany(v => v.BoundedClaims().Select(c => (v.Name, c.Kind, c.Name)));
         var results = (cert.Properties ?? [])
             .Where(p => p is { IsBoundedClaim: true })
             .Select(p => (p.Verify, p.Kind, p.Name));
@@ -658,6 +665,8 @@ public sealed record OrgBundle(
                 try
                 {
                     var abstraction = ir.TryGetProperty("verifications", out var v) ? CanonicalJson.Sha256(v) : CanonicalJson.Sha256(default);
+                    if (spec.Assurance is not null && abstraction != ComputeAbstractionSha256(spec))
+                        throw new OrgBundleIntegrityException("Assurance requires a supported verify declaration; the abstraction changed during loading.");
                     ManifestIrDigests.AddOrUpdate(spec, new ManifestDigests(CanonicalJson.Sha256(ir), abstraction, ComputeLegacyCrlfIrSha256(ir)));
                 }
                 catch (FormatException ex)

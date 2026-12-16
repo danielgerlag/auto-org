@@ -20,7 +20,7 @@ internal static class ProveCommand
         "  CTIs come with solver-checked strengthening lemmas; --propose-cmd pipes CTIs (JSON on stdin) to an external\n" +
         "  proposer (e.g. an LLM script) whose one-expression-per-line output is solver-checked, never trusted.";
 
-    private static InductionOptions ParseOptions(string[] args, Func<string[], string, string?> getOption, TextWriter stderr)
+    public static InductionOptions ParseOptions(string[] args, Func<string[], string, string?> getOption, TextWriter stderr)
     {
         var depth = int.TryParse(getOption(args, "--depth"), NumberStyles.Integer, CultureInfo.InvariantCulture, out var d) && d > 0 ? d : 3;
         var timeout = int.TryParse(getOption(args, "--timeout-ms"), NumberStyles.Integer, CultureInfo.InvariantCulture, out var tm) && tm > 0 ? tm : 30_000;

@@ -100,9 +100,9 @@ public static partial class OrgModelChecker
         names.UnionWith(JudgeStatuses);
         bool unsafeExpr = false;
         var assertions = ctx.Verify.Invariants.Concat(ctx.Verify.Temporals).Select(a => a.Predicate);
-        foreach (var e in RuntimeExpressions(ctx.Spec).Concat(assertions))
+        foreach (var e in AorgSyntax.RuntimeExpressions(ctx.Spec).Concat(assertions))
         {
-            Walk(e, x =>
+            AorgSyntax.Walk(e, x =>
             {
                 switch (x)
                 {
@@ -127,77 +127,6 @@ public static partial class OrgModelChecker
         ("min" or "max", 2) => true,
         _ => false
     };
-
-    private static void Walk(Expr e, Action<Expr> visit)
-    {
-        visit(e);
-        switch (e)
-        {
-            case MemberExpr m: Walk(m.Target, visit); break;
-            case SetLiteralExpr s: foreach (var x in s.Elements) Walk(x, visit); break;
-            case UnaryExpr u: Walk(u.Operand, visit); break;
-            case BinaryExpr b: Walk(b.Left, visit); Walk(b.Right, visit); break;
-            case CallExpr c: foreach (var x in c.Args) Walk(x, visit); break;
-        }
-    }
-
-    internal static bool CallsRuntimeFunction(OrgSpec spec, string name)
-    {
-        bool found = false;
-        foreach (var expression in RuntimeExpressions(spec))
-        {
-            Walk(expression, e => found |= e is CallExpr call && call.FuncName == name);
-            if (found) return true;
-        }
-        return false;
-    }
-
-    private static IEnumerable<Expr> RuntimeExpressions(OrgSpec spec)
-    {
-        foreach (var a in spec.Actors)
-        {
-            foreach (var sf in a.StateFields) yield return sf.DefaultValue;
-            foreach (var h in a.Handlers)
-                foreach (var e in StatementExpressions(h.Body)) yield return e;
-        }
-        foreach (var d in spec.Decisions)
-        {
-            foreach (var r in d.Rows) { yield return r.Condition; yield return r.Result; }
-            if (d.Utility is not null)
-            {
-                foreach (var c in d.Utility.HardConstraints) yield return c;
-                foreach (var t in d.Utility.Terms) yield return t.ValueExpr;
-            }
-        }
-        foreach (var f in spec.ExternFunctions)
-            if (f.Ensures is not null) yield return f.Ensures;
-    }
-
-    private static IEnumerable<Expr> StatementExpressions(IReadOnlyList<ActorStmt> stmts)
-    {
-        foreach (var s in stmts)
-        {
-            switch (s)
-            {
-                case RequireStmt r: yield return r.Condition; break;
-                case StashUntilStmt su: yield return su.Condition; break;
-                case AssignStmt a: yield return a.Value; break;
-                case LetJudgeStmt lj: foreach (var x in lj.Args) yield return x; break;
-                case LetDecideStmt ld: foreach (var x in ld.Args) yield return x; break;
-                case LetExternStmt le: foreach (var x in le.Args) yield return x; break;
-                case LetCallStmt lc: foreach (var x in lc.Args) yield return x; break;
-                case AppendMemoryStmt am: yield return am.EntryExpr; break;
-                case CurateMemoryStmt cm: yield return cm.EntryExpr; break;
-                case EmitStmt em: foreach (var x in em.Args) yield return x; break;
-                case RequestApprovalStmt ra: yield return ra.RolesExpr; yield return ra.PayloadHashExpr; break;
-                case IfStmt ifs:
-                    yield return ifs.Condition;
-                    foreach (var x in StatementExpressions(ifs.ThenBranch)) yield return x;
-                    foreach (var x in StatementExpressions(ifs.ElseBranch)) yield return x;
-                    break;
-            }
-        }
-    }
 
     /// <summary>
     /// Ample-set partial-order reduction across correlation keys, for safety checking only.

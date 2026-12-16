@@ -22,6 +22,45 @@ public sealed class RankedResponseTests
     }
 
     [SmtSolverFact]
+    public void AssuredRankIsConditionalAndCannotReplaceTheTriggeredResponse()
+    {
+        var src = Source.Replace("verify Jobs", "assurance P { require verified liveness; require no_vacuity } verify Jobs");
+        var spec = AorgParser.Parse(src);
+        var finite = ProofCertifier.Certify(spec).Certificate!;
+        Assert.DoesNotContain(finite.Properties, p => p.Kind == "ranked_response");
+        var result = ProofCertifier.Certify(spec, "induction");
+        Assert.True(result.Passed, string.Join("; ", result.Failures));
+        var cert = result.Certificate!;
+        using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        var trust = new ProofTrustOptions { TrustedKeys = [ProofVerificationKey.FromPem(key.ExportSubjectPublicKeyInfoPem())] };
+        var bundle = ProofCertifier.Seal(spec, src, cert, key);
+        OrgBundle.FromManifestJson(bundle.ToManifestJson(), ProofPolicy.DevBfs, trust, out var accepted);
+        var properties = Assert.IsType<AcceptedProof.Signed>(accepted).Certificate.Properties;
+        var rank = Assert.Single(properties, p => p.Kind == "ranked_response");
+        var response = Assert.Single(properties, p => p.Kind == "response");
+        Assert.Equal(2, response.TriggerCount);
+        Assert.False(rank.FuzzValidated);
+        Assert.Equal(new ResponseRanking("remaining", "Tick"), rank.Ranking);
+        foreach (var invalid in new[] { rank with { FuzzValidated = true }, rank with { Ranking = new("remaining", "Other") },
+                     rank with { Result = "skipped", InductionStatus = "NotInductive", FuzzValidated = null },
+                     rank with { Ranking = null },
+                     response with { TriggerCount = 0 }, response with { Result = "skipped" } })
+        {
+            var changed = cert with { Properties = cert.Properties.Select(p => p.Kind == invalid.Kind ? invalid : p).ToArray() };
+            var signed = bundle with { Attestation = bundle.Attestation! with { Envelope = ProofSigning.Sign(changed, key) } };
+            Assert.Throws<OrgBundleIntegrityException>(() => signed.VerifyIntegrity(ProofPolicy.DevBfs, trust));
+        }
+        var extra = cert with { Properties = [.. cert.Properties, rank with { Kind = "guarantee", Ranking = null }] };
+        Assert.Contains(bundle.CertificateBindingErrors(extra), b => b.Contains("unsupported unbounded guarantee"));
+        var unsupported = AorgParser.Parse(src.Replace("remaining = remaining - 1", "require true remaining = remaining - 1"));
+        Assert.True(ProofCertifier.Certify(unsupported).Passed);
+        Assert.Contains(AssurancePolicy.Blockers(unsupported, cert), b => b.Contains("unsupported unbounded ranked_response"));
+        var failed = ProofCertifier.Certify(unsupported, "induction");
+        Assert.False(failed.Passed);
+        Assert.Contains(failed.Failures, b => b.Contains("Jobs.Drains") && b.Contains("skipped"));
+    }
+
+    [SmtSolverFact]
     public void RankedResultIsSeparateFromBoundedCoverageAndBindsTheFairnessAssumption()
     {
         var spec = AorgParser.Parse(Source);

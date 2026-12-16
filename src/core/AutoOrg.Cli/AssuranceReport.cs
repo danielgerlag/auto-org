@@ -24,8 +24,19 @@ internal static class AssuranceReport
             output.WriteLine("  Check the mailbox overflow trace and MaxMailboxes; exploration stopped early.");
     }
 
-    public static void Certificate(TextWriter output, OrgSpec spec, ProofCertificate cert)
+    public static void Certificate(TextWriter output, OrgSpec spec, ProofCertificate cert, bool modelsReported = false)
     {
+        if (spec.Assurance is { } policy)
+        {
+            output.WriteLine($"  [ASSURANCE] {policy.Name}: strict_formal plus declared requirements");
+            if (policy.MutationScore is int minimum)
+            {
+                var m = cert.Mutation;
+                string score = m?.Score is double percent ? $"{percent}%" : "N/A";
+                output.WriteLine($"  [MUTATION] Test strength, not proof: {score} (required >= {minimum}%)" +
+                    (m is null ? "; missing evidence" : $"; {m.Killed}/{m.Total} killed, {m.Survived} survived, {m.Inconclusive} inconclusive, {m.Unsupported} unsupported."));
+            }
+        }
         var coverage = cert.Coverage;
         var engines = cert.Engines ?? [];
         var properties = cert.Properties ?? [];
@@ -33,9 +44,12 @@ internal static class AssuranceReport
             $"{coverage.ExploredStates} states, {coverage.TransitionsExplored} transitions, {coverage.DecisionsSkipped} skipped decision(s).");
         if (coverage.PropertiesChecked == 0 && !properties.Any(p => p.Kind == "conservation"))
             output.WriteLine("  No bounded properties checked; add a verify block with an invariant, temporal or effect property.");
-        foreach (var handler in coverage.UnreachableHandlers ?? [])
-            output.WriteLine($"  Unexercised: {handler}; check world inputs and bounds.");
-        foreach (var bounds in cert.Bounds ?? []) Bounds(output, bounds, live: false);
+        if (!modelsReported)
+        {
+            foreach (var handler in coverage.UnreachableHandlers ?? [])
+                output.WriteLine($"  Unexercised: {handler}; check world inputs and bounds.");
+            foreach (var bounds in cert.Bounds ?? []) Bounds(output, bounds, live: false);
+        }
         DeclaredAssumptions(output, spec);
         foreach (var engine in engines)
         {
@@ -51,7 +65,7 @@ internal static class AssuranceReport
         }
         if (!engines.Any(e => e.Name == "induction") && !properties.Any(p => p.IsUnbounded))
             output.WriteLine("  No unbounded results recorded. Run `aorg prove` for induction.");
-        foreach (var property in properties)
+        foreach (var property in properties.Where(p => !modelsReported || p.IsUnbounded || p.Kind == "decision"))
             Property(output, property, cert.Exhaustive && engines.Any(e =>
                 e.Name == property.Engine && e.Completed && e.Passed && e.Exhaustive));
         if (cert.Tier == ProofTiers.StrictFormal)
@@ -92,7 +106,13 @@ internal static class AssuranceReport
     internal static void Property(TextWriter output, ProofPropertyResult p, bool exhaustive)
     {
         var name = string.IsNullOrEmpty(p.Verify) ? p.Name : $"{p.Verify}.{p.Name}";
-        var scope = p.IsUnbounded ? "unbounded" : exhaustive ? "exhaustive finite" : "bounded";
+        var scope = p switch
+        {
+            { Kind: "ranked_response", Ranking: { } rank } =>
+                $"conditional on reliable per-key fair_delivery {rank.FairDelivery}, decreases {rank.Field}",
+            { Kind: "conservation" } => "conditional on fresh state, enforced ingress and reliable logical delivery",
+            _ => p.IsUnbounded ? "unbounded" : exhaustive ? "exhaustive finite" : "bounded"
+        };
         var outcome = p.Result.ToUpperInvariant();
         if (p.IsUnbounded && p.Result == ProofPropertyResults.Proved)
             outcome += Fragment(p.FuzzValidated);

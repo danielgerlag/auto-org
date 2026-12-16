@@ -99,6 +99,10 @@ public sealed record ProofCoverage(
     IReadOnlyList<string> VacuousProperties,
     IReadOnlyList<string> UnreachableHandlers);
 
+/// <summary>Test strength over generated implementation mutations, not a mathematical proof.</summary>
+public sealed record MutationEvidence(bool Complete, bool FullScope, int Total, int Killed, int Survived,
+    int Inconclusive, int Unsupported, double? Score);
+
 /// <summary>
 /// One property result. <c>Scope</c> is <see cref="ProofScopes.Bounded"/> (null) or <see cref="ProofScopes.Unbounded"/>.
 /// <c>FuzzValidated</c> is set on unbounded results: whether the obligation lies in the fragment the prover's differential
@@ -166,12 +170,20 @@ public sealed record ProofCertificate(
 {
     public const string SchemaV1 = "https://auto-org.dev/proof-certificate/v1";
 
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public MutationEvidence? Mutation { get; init; }
+
     /// <summary>Reasons this certificate cannot support `strict_formal`, ignoring its own tier claim.</summary>
     public IReadOnlyList<string> StrictFormalBlockers()
     {
         var b = new List<string>();
         if (!string.Equals(Schema, SchemaV1, StringComparison.Ordinal)) b.Add($"unsupported certificate schema '{Schema}'");
         if (!Passed) b.Add("verification did not pass");
+        if (Engines?.Any(e => e is null) == true)
+        {
+            b.Add("malformed engine record");
+            return b;
+        }
         if (!Exhaustive || !(Engines ?? []).Any(e => e.Completed && e.Passed && e.Exhaustive))
             b.Add("no exhaustive engine covered every verify block");
         if (Coverage is null)

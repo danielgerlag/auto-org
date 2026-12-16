@@ -129,6 +129,10 @@ For example, `eventually forall s in SettlementActor: !s.initialized || s.settle
 
 ---
 
+## Assurance (`assurance`)
+
+A root org can require stronger evidence for all its `verify` blocks. For example, `assurance Release { require verified liveness; require no_vacuity }` requires non-vacuous bounded progress and makes strict admission mandatory. See [Assurance policies](/verification#assurance-policies) for all five clauses, their scope and signing requirements.
+
 ## Learn loops (`learn`)
 
 Declares a bounded offline counterfactual optimization loop over declared `tunable` parameters (`aorg learn` / `autoorg.optimize_tunables`).

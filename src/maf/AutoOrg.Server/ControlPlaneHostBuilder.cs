@@ -1594,6 +1594,8 @@ public static class ControlPlaneHostBuilder
             throw new ArgumentException("Request must provide either 'aorgSource' or 'bundleJson'.");
 
         var spec = AorgParser.Parse(aorgSource);
+        if (spec.Assurance is not null)
+            throw new InvalidOperationException("An assurance declaration requires a pre-sealed 'bundleJson' from `aorg build`, not raw 'aorgSource'.");
         var diags = StaticAnalyzer.Analyze(spec);
         var errors = diags.Where(d => string.Equals(d.Severity, "Error", StringComparison.OrdinalIgnoreCase)).ToList();
         if (errors.Count > 0)

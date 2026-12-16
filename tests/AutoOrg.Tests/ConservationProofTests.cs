@@ -26,6 +26,50 @@ public sealed class ConservationProofTests
     }
 
     [Fact]
+    public async Task AssuranceCannotOmitConservationOrDowngradeToDevelopmentTrust()
+    {
+        var source = Source.Replace("verify Ledger", "assurance P { require no_vacuity } verify Ledger")
+            .Replace("conservation Balanced:", "invariant Nonnegative: always forall s in Sender: s.debited >= 0 conservation Balanced:");
+        var spec = AorgParser.Parse(source);
+        Assert.Contains("conservation claims", InductionFuzzFragment.OutsideReasons(spec));
+        var plain = spec with { Verifications = [spec.Verifications.Single().BoundedPart()] };
+        Assert.Empty(InductionFuzzFragment.OutsideReasons(plain));
+        var baseline = ProofCertifier.Certify(plain);
+        Assert.True(baseline.Passed, string.Join("; ", baseline.Failures));
+        var bundle = OrgBundle.Build(spec, source);
+        var omitted = baseline.Certificate! with
+        {
+            ContractSha256 = bundle.ContractSha256, LawSha256 = bundle.LawSha256,
+            IrSha256 = OrgBundle.ComputeIrSha256(spec), AbstractionSha256 = OrgBundle.ComputeAbstractionSha256(spec)
+        };
+        Assert.Empty(omitted.StrictFormalBlockers());
+        Assert.Contains(AssurancePolicy.ConservationUnsupported, AssurancePolicy.Blockers(spec, omitted));
+        Assert.Throws<OrgBundleIntegrityException>(() => ProofCertifier.Seal(spec, source, omitted));
+        var candidate = bundle with { Attestation = ProofAttestation.FromCertificate(omitted) };
+        foreach (var policy in Enum.GetValues<ProofPolicy>())
+        {
+            var error = Assert.Throws<OrgBundleIntegrityException>(() =>
+                candidate.VerifyIntegrity(policy, ProofTrustOptions.None with { Reverifier = _ => omitted }));
+            Assert.Contains(AssurancePolicy.ConservationUnsupported, error.Message);
+        }
+        var temp = Directory.CreateTempSubdirectory("aorg-assured-conservation-");
+        try
+        {
+            var path = Path.Combine(temp.FullName, "transfer.aorg");
+            await File.WriteAllTextAsync(path, source);
+            foreach (var backend in new[] { "bfs", "induction" })
+            foreach (var command in new[] { "verify", "build" })
+            {
+                var error = new StringWriter();
+                Assert.Equal(1, await AorgCliRunner.RunAsync([command, path, "--backend", backend], TextWriter.Null, error));
+                Assert.Contains(AssurancePolicy.ConservationUnsupported, error.ToString());
+            }
+            Assert.False(File.Exists(Path.ChangeExtension(path, ".orgir.json")));
+        }
+        finally { temp.Delete(recursive: true); }
+    }
+
+    [Fact]
     public void BindingAndGrammarRejectUnknownOrAmbiguousClaims()
     {
         foreach (var bad in new[] { "sum(Missing.debited)", "sum(Sender.none)", "in_transit(Credit.id)", "in_transit(NoMsg.n)" })
@@ -701,6 +745,10 @@ public sealed class ConservationProofTests
         var spec = AorgParser.Parse(source);
         var block = spec.Verifications.Single();
         Assert.False(ProofCertifier.Certify(spec, "bfs").Passed);
+        var scenario = Assert.Single(InvariantDiscovery.Discover(spec).Scenarios);
+        Assert.False(scenario.Complete);
+        Assert.Contains(ConservationDecl.RequiresInduction, scenario.Failure);
+        Assert.Empty(scenario.Monitors);
         Assert.Throws<TlaEmitException>(() => TlaEmitter.EmitTlaModule(spec, block));
         Assert.Throws<TlaEmitException>(() => TlaEmitter.EmitTlcConfig(spec, block.BoundedPart()));
         var result = ProofCertifier.Certify(spec, "induction");

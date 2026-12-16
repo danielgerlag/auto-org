@@ -25,6 +25,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable
 
+from .assurance import assurance_blockers
+
 SCHEMA_V1 = "https://auto-org.dev/proof-certificate/v1"
 PAYLOAD_TYPE = "application/vnd.in-toto+json"
 STATEMENT_TYPE = "https://in-toto.io/Statement/v1"
@@ -526,7 +528,7 @@ def _bounded_claims(props: list[Any]) -> list[dict[str, Any]]:
 
 def _is_validated_unbounded_proof(p: dict[str, Any]) -> bool:
     """An unbounded proof that counts toward `strict_formal`: proved, and inside the fuzz-validated fragment."""
-    return (p.get("kind") != "ranked_response" and p.get("scope") == SCOPE_UNBOUNDED
+    return (p.get("kind") not in ("ranked_response", "conservation") and p.get("scope") == SCOPE_UNBOUNDED
             and p.get("fuzzValidated") is True and p.get("result") == "proved")
 
 
@@ -598,6 +600,8 @@ def strict_formal_blockers(cert: dict[str, Any]) -> list[str]:
     if decisions_skipped > 0:
         b.append(f"{decisions_skipped} decision table(s) were skipped by a solver")
     props = cert["properties"] if isinstance(cert["properties"], list) else []
+    if any(isinstance(p, dict) and p.get("kind") == "conservation" for p in props):
+        b.append("conservation proofs are outside the fuzz-validated fragment")
     monitors = [p for p in props if isinstance(p, dict) and p.get("kind") in _MONITOR_KINDS]
     b.extend(_monitor_blockers(cert, monitors))
     engines = cert["engines"] if isinstance(cert["engines"], list) else []
@@ -741,6 +745,8 @@ def certificate_binding_errors(
 ) -> list[str]:
     """Check that a certificate proves exactly this bundle, meets `min_verifier_version`, and supports `strict_formal`."""
     errors: list[str] = []
+    if any(isinstance(v, dict) and v.get("conservations") for v in ir.get("verifications") or []):
+        errors.append("Conservation is not eligible for strict_formal.")
     if cert.get("orgName") != org_name:
         errors.append(f"issued for org '{cert.get('orgName')}'")
     if cert.get("contractSha256") != contract_sha256:
@@ -803,4 +809,6 @@ def certificate_binding_errors(
                 errors.append(f"missing bounded effect proof for {block['name']}.{rule['name']}")
     errors.extend(strict_formal_blockers(cert))
     errors.extend(_claim_binding_errors(cert, ir))
+    if ir.get("assurance") is not None:
+        errors.extend(assurance_blockers(ir, cert))
     return errors

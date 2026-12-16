@@ -428,6 +428,7 @@ public sealed class AorgParser
         var agents = new List<AgentDecl>();
         var policies = new List<PolicyDecl>();
         var verifies = new List<VerifyDecl>();
+        AssuranceDecl? assurance = null;
         var learns = new List<LearnDecl>();
         var budgets = new List<BudgetDecl>();
         var domains = new List<DomainDecl>();
@@ -457,6 +458,10 @@ public sealed class AorgParser
                 case "policy": policies.Add(ParsePolicy()); break;
                 case "skill": skills.Add(ParseSkill()); break;
                 case "verify": verifies.Add(ParseVerify()); break;
+                case "assurance":
+                    if (assurance is not null) throw new FormatException($"Line {Peek().Line}: duplicate assurance declaration.");
+                    assurance = ParseAssurance();
+                    break;
                 case "learn": learns.Add(ParseLearn()); break;
                 case "budget": budgets.Add(ParseBudget()); break;
                 case "world": worlds.Add(ParseWorld()); break;
@@ -483,7 +488,42 @@ public sealed class AorgParser
             budgets.Count > 0 ? budgets : null,
             domains.Count > 0 ? domains : null,
             worlds.Count > 0 ? worlds : null,
-            migrations.Count > 0 ? migrations : null);
+            migrations.Count > 0 ? migrations : null) { Assurance = assurance };
+    }
+
+    private AssuranceDecl ParseAssurance()
+    {
+        Expect("assurance");
+        var name = ExpectIdent();
+        Expect("{");
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        int? threshold = null;
+        while (!Match("}"))
+        {
+            Expect("require");
+            var requirement = ExpectIdent();
+            if (!seen.Add(requirement))
+                throw new FormatException($"Line {Peek().Line}: duplicate assurance requirement '{requirement}'.");
+            switch (requirement)
+            {
+                case "unbounded": Expect("safety"); break;
+                case "verified": Expect("liveness"); break;
+                case "protected": Expect("irreversible_effects"); break;
+                case "no_vacuity": break;
+                case "mutation_score":
+                    Expect(">=");
+                    var token = Next();
+                    if (token.Kind != "NUMBER" || !int.TryParse(token.Text, NumberStyles.None, CultureInfo.InvariantCulture, out var percent) || percent > 100)
+                        throw new FormatException($"Line {token.Line}: mutation_score requires a whole percentage from 0 to 100.");
+                    Expect("%");
+                    threshold = percent;
+                    break;
+                default: throw new FormatException($"Line {Peek().Line}: unknown assurance requirement '{requirement}'.");
+            }
+            Match(";");
+        }
+        if (seen.Count == 0) throw new FormatException($"Assurance '{name}' needs at least one requirement.");
+        return new(name, seen.Contains("unbounded"), seen.Contains("verified"), seen.Contains("protected"), seen.Contains("no_vacuity"), threshold);
     }
 
     private static void CheckNoDuplicates(string kind, IEnumerable<string> names)
@@ -1553,6 +1593,8 @@ public sealed class AorgParser
                 var subTokens = Tokenize(subSource);
                 var subDir = Path.GetDirectoryName(resolved);
                 sub = new AorgParser(subTokens, subDir, _rootDirectory, _importStack, resolved).ParseOrg();
+                if (sub.Assurance is not null)
+                    throw new FormatException($"Domain '{name}' declares assurance; place assurance and its verify blocks in the root org.");
                 if (sub.Verifications.Any(v => v.ConservationClaims.Count > 0))
                     throw new FormatException($"Domain '{name}' contains a conservation claim. Declare it in the root org's verify block so it covers all actors.");
                 if (sub.Verifications.Any(v => v.HasMonitors))

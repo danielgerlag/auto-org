@@ -11,6 +11,8 @@ public sealed record ProofCertificationResult(ProofCertificate? Certificate, IRe
     public bool Passed => Certificate is not null && Failures.Count == 0;
     public (VerifyDecl Verify, VerificationReport Report)? FailedModel { get; init; }
     public InductionReport? FailedInduction { get; init; }
+    public ProofCertificate? RejectedEvidence { get; init; }
+    public MutationReport? Mutations { get; init; }
 }
 
 /// <summary>
@@ -29,15 +31,22 @@ public static class ProofCertifier
 
     public static ProofVerifierBuild VerifierBuild { get; } = ComputeVerifierBuild();
 
-    public static ProofCertificationResult Certify(OrgSpec spec, string backend = "bfs", string? emitDir = null, Action<string>? progress = null)
+    public static ProofCertificationResult Certify(OrgSpec spec, string backend = "bfs", string? emitDir = null,
+        Action<string>? progress = null, InductionOptions? inductionOptions = null, bool failOnVacuity = false,
+        Action<VerifyDecl, VerificationReport>? onModel = null)
     {
         backend = backend.ToLowerInvariant();
         if (!Backends.Contains(backend))
             throw new ArgumentException($"Unsupported backend '{backend}'. Expected {string.Join(", ", Backends)}.", nameof(backend));
 
         var failures = new List<string>();
-        if (spec.Verifications.Any(v => v.ConservationClaims.Count > 0) && backend != "induction")
-            failures.Add(ConservationDecl.RequiresInduction);
+        if (spec.Verifications.Any(v => v.ConservationClaims.Count > 0))
+        {
+            if (spec.Assurance is { } policy)
+                failures.Add($"[ASSURANCE {policy.Name}] {AssurancePolicy.ConservationUnsupported}");
+            else if (backend != "induction")
+                failures.Add(ConservationDecl.RequiresInduction);
+        }
         foreach (var d in StaticAnalyzer.Analyze(spec).Where(d => d.Severity == "ERROR"))
             failures.Add($"[{d.Severity}] {d.Code}: {d.Message}");
         if (failures.Count > 0) return new(null, failures);
@@ -77,7 +86,8 @@ public static class ProofCertifier
             }
 
             progress?.Invoke($"Model checking {v.Name} (BFS)...");
-            var rep = OrgModelChecker.Verify(spec, bounded);
+            var rep = OrgModelChecker.Verify(spec, bounded, failOnVacuity: failOnVacuity);
+            onModel?.Invoke(v, rep);
             truncated |= rep.FailureKind == "StateLimitExceeded";
             if (!rep.Passed)
             {
@@ -147,10 +157,10 @@ public static class ProofCertifier
         }
 
         ProofEngineRun? inductionRun = null;
-        if (backend == "induction")
+        if (backend == "induction" || spec.Assurance?.UnboundedSafety == true)
         {
             progress?.Invoke("Running unbounded inductive proofs...");
-            var report = InductiveInvariantProver.Prove(spec);
+            var report = InductiveInvariantProver.Prove(spec, inductionOptions);
             if (report.Obligations.FirstOrDefault(o => o.Status == InductionStatus.Violated) is { } violated)
             {
                 failures.Add($"[INDUCTION FAIL] {violated.Subject}: {violated.Detail}");
@@ -234,7 +244,24 @@ public static class ProofCertifier
             Engines: engines,
             IssuedAt: DateTimeOffset.UtcNow.ToString("O", CultureInfo.InvariantCulture));
         cert = cert with { Tier = ProofCertificate.ClassifyTier(cert.StrictFormalBlockers()) };
-        return new(cert, failures);
+        MutationReport? mutations = null;
+        if (spec.Assurance is { } assurance)
+        {
+            if (assurance.MutationScore.HasValue)
+            {
+                progress?.Invoke("Testing all implementation mutations...");
+                mutations = MutationTester.Run(spec);
+                cert = cert with
+                {
+                    Mutation = new MutationEvidence(mutations.Complete, true, mutations.TotalMutants, mutations.Killed, mutations.Survived,
+                        mutations.Inconclusive, mutations.Unsupported.Count, mutations.Score)
+                };
+            }
+            var blockers = cert.StrictFormalBlockers().Concat(AssurancePolicy.Blockers(spec, cert));
+            failures.AddRange(blockers.Select(b => $"[ASSURANCE {assurance.Name}] {b}"));
+            if (failures.Count > 0) return new(null, failures) { RejectedEvidence = cert, Mutations = mutations };
+        }
+        return new(cert, failures) { Mutations = mutations };
     }
 
     private const string HandlerNeverExercised = "Coverage: handler never exercised: ";
@@ -358,7 +385,7 @@ public static class ProofCertifier
             FuzzValidatedFragment: proved > 0 && validated == proved) { BoundedOnly = report.BoundedOnly };
     }
 
-    /// <summary>Re-derives a certificate on load with the in-process exhaustive BFS engine.</summary>
+    /// <summary>Re-derives BFS and any additional evidence the specification requires.</summary>
     public static ProofCertificate Reverify(OrgSpec spec)
     {
         var r = Certify(spec);
@@ -370,8 +397,13 @@ public static class ProofCertifier
 
     /// <summary>Builds a bundle whose attestation carries <paramref name="certificate"/>, signed when a key is given.</summary>
     public static OrgBundle Seal(OrgSpec spec, string rawSource, ProofCertificate certificate, ECDsa? signingKey = null)
-        => OrgBundle.Build(spec, rawSource, ProofAttestation.FromCertificate(
-            certificate, signingKey is null ? null : ProofSigning.Sign(certificate, signingKey)));
+    {
+        var bundle = OrgBundle.Build(spec, rawSource);
+        if (spec.Assurance is not null && bundle.CertificateBindingErrors(certificate) is { Count: > 0 } errors)
+            throw new OrgBundleIntegrityException($"Cannot seal assurance '{spec.Assurance.Name}': {string.Join("; ", errors)}");
+        return bundle with { Attestation = ProofAttestation.FromCertificate(
+            certificate, signingKey is null ? null : ProofSigning.Sign(certificate, signingKey)) };
+    }
 
     private static string BoundValue(object v) => v switch
     {

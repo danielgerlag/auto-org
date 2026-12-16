@@ -356,7 +356,7 @@ public static class AorgCliRunner
         if ((backend != "induction" || args.Contains("--mutate")) && args.Any(a => a is "--emit-smt" or "--check-smt" or "--alethe"))
             throw new ArgumentException("SMT artifacts require aorg prove or aorg verify --backend induction without --mutate.");
         if (args.Contains("--mutate"))
-            return AorgMutateCommand.Run(args.Where(a => a != "--mutate").ToArray(), stdout, stderr, t, et);
+            return AorgMutateCommand.Run(args.Where(a => a != "--mutate").ToArray(), stdout, stderr, t, et, verifying: true);
         var specPath = args[0];
         var emitTlaDir = GetOption(args, "--emit-tla");
         var emitTestDir = GetOption(args, "--emit-test");
@@ -386,16 +386,23 @@ public static class AorgCliRunner
             return 1;
         }
         stdout.WriteLine($"{t.Cyan("[STATIC]")} {t.Pass()} {t.Dim($"({diags.Count} warning(s))")}");
-        if (backend != "induction") AssuranceReport.DeclaredAssumptions(stdout, spec);
+        ProofCertificationResult? assured = null;
+        var models = new Dictionary<VerifyDecl, VerificationReport>();
+        if (spec.Assurance is not null)
+        {
+            assured = ProofCertifier.Certify(spec, backend, emitTlaDir,
+                inductionOptions: ProveCommand.ParseOptions(args, GetOption, stderr), failOnVacuity: failOnVacuity,
+                onModel: (v, report) => models.Add(v, report));
+        }
+        else if (backend != "induction") AssuranceReport.DeclaredAssumptions(stdout, spec);
 
-        if (spec.Verifications.Any(v => v.ConservationClaims.Count > 0) && backend != "induction")
+        if (assured is null && spec.Verifications.Any(v => v.ConservationClaims.Count > 0) && backend != "induction")
         {
             stderr.WriteLine(ConservationDecl.RequiresInduction);
             return 1;
         }
 
-        var decProofs = DecisionIntervalProver.VerifyAll(spec);
-        foreach (var dp in decProofs)
+        foreach (var dp in assured is null ? DecisionIntervalProver.VerifyAll(spec) : [])
         {
             var outcome = dp.Proved ? t.Pass("PROVED") : t.Fail($"COUNTEREXAMPLE {dp.Counterexample}");
             stdout.WriteLine($"{t.Cyan("[SMT]")}    {dp.DecisionName}.{dp.PropertyName}: {outcome}");
@@ -404,8 +411,9 @@ public static class AorgCliRunner
 
         foreach (var v in spec.Verifications)
         {
+            if (assured is not null && !models.ContainsKey(v)) break;
             var bounded = v.BoundedPart();
-            if (spec.Domains.Count > 0)
+            if (assured is null && spec.Domains.Count > 0)
             {
                 var comp = CompositionalVerifier.Verify(spec, bounded);
                 foreach (var dr in comp.Domains)
@@ -422,7 +430,7 @@ public static class AorgCliRunner
                 stdout.WriteLine($"{t.Cyan("[COMP]")}   {t.Pass()} {t.Dim($"({comp.Domains.Count} domains, total_states={comp.TotalExploredStates}, {comp.ElapsedMs}ms)")}");
             }
 
-            var rep = OrgModelChecker.Verify(spec, bounded, failOnVacuity: failOnVacuity);
+            var rep = assured is null ? OrgModelChecker.Verify(spec, bounded, failOnVacuity: failOnVacuity) : models[v];
             stdout.WriteLine($"{t.Cyan("[MODEL]")}  {v.Name}: {(rep.Passed ? t.Pass() : t.Fail())} {t.Dim($"(states={rep.ExploredStates}, transitions={rep.TransitionsExplored}, {rep.ElapsedMs}ms)")}");
             AssuranceReport.Model(stdout, v, rep, showDomains);
             if (rep.Coverage is { } cov)
@@ -503,6 +511,7 @@ public static class AorgCliRunner
                 }
                 return 1;
             }
+            if (assured is not null) continue;
             if (backend == "tlc")
             {
                 var tlc = await t.RunWithSpinnerAsync($"Running TLA+ TLC on {v.Name}...", () => Task.Run(() => TlcRunner.VerifyOrgSpec(spec, v, emitTlaDir)));
@@ -556,7 +565,16 @@ public static class AorgCliRunner
 
         if (spec.Verifications.Count == 0)
             stdout.WriteLine("  No verify blocks: no bounded properties checked. Add a verify block to check invariants or liveness.");
-        if (backend == "induction")
+        if (assured is not null)
+        {
+            if ((assured.Certificate ?? assured.RejectedEvidence) is { } evidence)
+                AssuranceReport.Certificate(stdout, spec, evidence, modelsReported: true);
+            if (assured.FailedInduction is { } report)
+                ProveCommand.PrintReport(spec, report, ProveCommand.ParseOptions(args, GetOption, stderr), stdout, stderr, t, et);
+            foreach (var failure in assured.Failures) stderr.WriteLine(et.Fail(failure));
+            if (!assured.Passed) return 1;
+        }
+        if (backend == "induction" && (assured is null || args.Any(a => a is "--emit-smt" or "--check-smt" or "--alethe")))
         {
             stdout.WriteLine(t.Dim("  Running unbounded inductive proofs..."));
             if (ProveCommand.Run(spec, args, GetOption, stdout, stderr, t, et, json: false) != 0)
@@ -612,6 +630,8 @@ public static class AorgCliRunner
         if (!result.Passed)
         {
             foreach (var f in result.Failures) stderr.WriteLine(et.Fail(f));
+            if (result.RejectedEvidence is { } evidence)
+                AssuranceReport.Certificate(stderr, spec, evidence);
             if (result.FailedModel is { } model)
                 AssuranceReport.Model(stderr, model.Verify, model.Report);
             if (result.FailedInduction is { } induction)
@@ -723,7 +743,8 @@ public static class AorgCliRunner
         }
 
         var (ir, abstraction) = bundle.GetProofDigests();
-        stdout.WriteLine($"{t.BoldGreen("ACCEPTED")} {bundle.Spec.Name} v{bundle.Spec.Version} under ProofPolicy.{policy}");
+        var effective = bundle.Spec.Assurance is null ? policy : ProofPolicy.StrictFormal;
+        stdout.WriteLine($"{t.BoldGreen("ACCEPTED")} {bundle.Spec.Name} v{bundle.Spec.Version} under ProofPolicy.{effective}");
         stdout.WriteLine($"  {t.Dim("contract_sha256   :")} {bundle.ContractSha256}");
         stdout.WriteLine($"  {t.Dim("law_sha256        :")} {bundle.LawSha256}");
         stdout.WriteLine($"  {t.Dim("ir_sha256         :")} {ir}");
@@ -1141,7 +1162,8 @@ public static class AorgCliRunner
         var (module, toolAdapters, externs, moduleApproval, modulePresets) = LoadToolModule(spec, toolsAssembly, moduleOpts, mockTools);
         IHumanApprovalHandler approvals = moduleApproval ?? (autoApprove ? new AutoApproveHandler() : new AutoRejectHandler());
 
-        await using var engine = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, foundryConfig, toolAdapters, approvals, externs);
+        await using var engine = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, foundryConfig, toolAdapters, approvals, externs,
+            proofTrust: spec.Assurance is null ? null : ProofTrustOptions.FromEnvironment().WithReverification());
         var scenarios = modulePresets.Count > 0 ? modulePresets : WorldScenarioDeriver.DeriveFromSpec(spec);
 
         stdout.WriteLine($"Running `{spec.Name}` v{spec.Version} ({scenarios.Count} scenario(s), mockTools={mockTools}, plugin={(module?.GetType().Name ?? "none")})");
@@ -1215,7 +1237,8 @@ public static class AorgCliRunner
         var (module, toolAdapters, externs, moduleApproval, modulePresets) = LoadToolModule(spec, toolsAssembly, moduleOpts, mockTools);
 
         var broker = new InteractiveApprovalBroker(moduleApproval ?? new AutoApproveHandler(), interactiveByDefault: true);
-        await using var engine = new OrgFabricEngine(bundle, vizPolicy, foundryConfig, toolAdapters, broker, externs);
+        await using var engine = new OrgFabricEngine(bundle, vizPolicy, foundryConfig, toolAdapters, broker, externs,
+            proofTrust: spec.Assurance is null ? null : ProofTrustOptions.FromEnvironment().WithReverification());
         var tla = TlaEmitter.EmitPreview(spec);
         var scenarios = module is not null ? modulePresets : WorldScenarioDeriver.DeriveFromSpec(spec);
 

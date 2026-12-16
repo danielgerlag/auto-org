@@ -95,6 +95,47 @@ public sealed class EffectContractTests
         }
         """;
 
+    [Fact]
+    public void AssuranceNeedsEveryIrreversibleOperationAndPositiveBoundedTriggers()
+    {
+        var src = Source.Replace("verify V", "assurance P { require protected irreversible_effects } verify V");
+        var uncovered = ProofCertifier.Certify(AorgParser.Parse(src.Replace("total = m.amount",
+            "if m.amount < 0 { call Pay.cancel(id) } total = m.amount")));
+        Assert.Contains(uncovered.Failures, f => f.Contains("Pay.cancel"));
+        var spec = AorgParser.Parse(src.Replace("op cancel(id: Id) -> Str", ""));
+        var result = ProofCertifier.Certify(spec);
+        Assert.True(result.Passed, string.Join("; ", result.Failures));
+        var cert = result.Certificate!;
+        Assert.All(cert.Properties, p => Assert.False(p.IsUnbounded));
+        var block = cert.Bounds.Single();
+        var missing = cert with { Bounds = [block with { EffectTriggers = new Dictionary<string, int> { ["Once"] = 1 } }] };
+        Assert.Contains(AssurancePolicy.Blockers(spec, missing), b => b.Contains("V.Matches"));
+        Assert.NotEmpty(AssurancePolicy.Blockers(spec, cert with { Bounds = [block with { UnprotectedOperations = null }] }));
+    }
+
+    [Theory]
+    [InlineData(true, "approved_by(Manager, ticket_id, amount_usd)")]
+    [InlineData(false, "approved_by(Manager, ticket_id, amount_usd)")]
+    [InlineData(false, "true || approved_by(Manager, ticket_id, amount_usd)")]
+    [InlineData(false, "!(false || !approved_by(Manager, ticket_id, amount_usd))")]
+    public void AssuranceRejectsUnboundedApprovalHistoryEvenAlongsideBfs(bool validated, string guard)
+    {
+        var source = Desk.Replace("verify SupportGuarantees", "assurance P { require protected irreversible_effects } verify SupportGuarantees")
+            .Replace("approved_by(Manager, ticket_id, amount_usd)", $"({guard})");
+        var spec = AorgParser.Parse(source);
+        var baseline = ProofCertifier.Certify(spec);
+        Assert.True(baseline.Passed, string.Join("; ", baseline.Failures));
+        var cert = baseline.Certificate!;
+        var approval = cert.Properties.Single(p => p.Name == "RefundRequiresApproval");
+        var impossible = cert with
+        {
+            Engines = [.. cert.Engines, new("induction", true, true, true, false, 0, 0, 0, 0, "")],
+            Properties = [.. cert.Properties, approval with { Engine = "induction", Scope = ProofScopes.Unbounded,
+                FuzzValidated = validated, InductionStatus = "Proved" }]
+        };
+        Assert.Contains(OrgBundle.Build(spec, source).CertificateBindingErrors(impossible), b => b.Contains("approval history"));
+    }
+
     [Theory]
     [InlineData("effect Matches:", "effect Once:")]
     [InlineData("verify V {", "verify V {} verify V {")]

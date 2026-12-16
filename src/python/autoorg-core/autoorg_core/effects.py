@@ -5,10 +5,11 @@ from collections import Counter
 import hashlib
 from typing import TYPE_CHECKING, Any, Iterable
 
+from ._proof_references import bind_predicate
 from .bundle import _field_type_name
 
 if TYPE_CHECKING:
-    from .kernel import PythonOrgStepKernel, TurnSession
+    from .kernel import TurnSession
 
 
 def decode_effect_ledger(raw: Any) -> set[str]:
@@ -49,64 +50,24 @@ def _statements(body: list[dict[str, Any]]) -> Iterable[dict[str, Any]]:
             yield from _statements(stmt["elseBranch"])
 
 
-def _bind_predicate(predicate: dict[str, Any], arguments: list[str], fields: set[str], roles: set[str],
-                    constants: set[str]) -> bool:
-    """Return whether this predicate needs approval evidence. Bind even short-circuited branches."""
-    pending = [predicate]
-    approval = False
-    while pending:
-        expr = pending.pop()
-        kind = expr["$type"]
-        if kind == "lit":
-            continue
-        if kind == "ident":
-            name = expr["name"]
-            if name == "state" or (name not in arguments and name not in constants):
-                raise ValueError(f"unbound identifier '{name}'")
-        elif kind == "member":
-            target = expr["target"]
-            if target["$type"] != "ident" or target["name"] != "state" or expr["member"] not in fields:
-                raise ValueError(f"unknown state field '{expr['member']}'")
-        elif kind == "call":
-            fn, args = expr["funcName"], expr["args"]
-            if fn == "approved_by":
-                names = [a["name"] if a["$type"] == "ident" else None for a in args]
-                if not names or names[0] == "state" or names[0] not in roles or names[0] in arguments or names[1:] != arguments:
-                    raise ValueError("approved_by requires a declared role and every argument in declaration order")
-                approval = True
-            else:
-                arity = {"min": 2, "max": 2, "abs": 1, "size": 1, "len": 1, "count": 1,
-                         "is_empty": 1, "non_empty": 1, "not_empty": 1}
-                if arity.get(fn) != len(args):
-                    raise ValueError(f"unsupported proof call '{fn}'")
-                pending.extend(args)
-        elif kind == "binary":
-            pending.extend((expr["left"], expr["right"]))
-        elif kind == "unary":
-            pending.append(expr["operand"])
-        elif kind == "set":
-            pending.extend(expr["elements"])
-        else:
-            raise ValueError(f"unsupported effect expression '{kind}'")
-    return approval
-
-
 class EffectContracts:
-    def __init__(self, kernel: PythonOrgStepKernel):
+    def __init__(self, ir: dict[str, Any]):
         self.rules: dict[tuple[str, str], list[dict[str, Any]]] = {}
         self.parameters: dict[tuple[str, str], dict[str, str]] = {}
         self.approval_actors: set[str] = set()
+        self.approval_properties: set[tuple[str, str]] = set()
         try:
-            self._bind(kernel)
+            self._bind(ir)
         except (KeyError, TypeError, ValueError, AttributeError) as exc:
             raise ValueError(f"EFFECT_VIOLATION: invalid effect contract: {exc}") from exc
 
-    def _bind(self, kernel: PythonOrgStepKernel) -> None:
-        ir = kernel.ir
+    def _bind(self, ir: dict[str, Any]) -> None:
         blocks = ir.get("verifications") or []
         if not any(v.get("effects") not in (None, []) for v in blocks):
             return
-        if len(kernel.tools) != len(ir["tools"]) or len(kernel.actors) != len(ir["actors"]):
+        tools = {t["name"]: t for t in ir["tools"]}
+        actors = {a["name"]: a for a in ir["actors"]}
+        if len(tools) != len(ir["tools"]) or len(actors) != len(ir["actors"]):
             raise ValueError("ambiguous actor or tool name")
         roles = {r["name"] for r in ir.get("roles", [])}
         constants = roles | {value for enum in ir.get("enums", []) for value in enum["values"]}
@@ -124,7 +85,7 @@ class EffectContracts:
                     raise ValueError(f"ambiguous effect '{block['name']}.{rule['name']}'")
                 names.add(rule["name"])
                 target = (rule["toolName"], rule["opName"])
-                tool = kernel.tools[target[0]]
+                tool = tools[target[0]]
                 ops = [op for op in tool["opDecls"] if op["name"] == target[1]]
                 if len(ops) != 1 or tool["effect"] != "ExternalIrreversible":
                     raise ValueError(f"{target} must be a unique external_irreversible operation")
@@ -132,7 +93,7 @@ class EffectContracts:
                 if (list(params) != rule["arguments"] or len(params) != len(ops[0]["params"]) or "state" in params
                         or not set(params.values()).issubset({"Id", "Str", "Hash", "Int", "Bool"})):
                     raise ValueError(f"{target} requires unique scalar parameters in declaration order; 'state' is reserved")
-                actor = kernel.actors[rule["actorName"]]
+                actor = actors[rule["actorName"]]
                 key = actor.get("keyBy")
                 if actor.get("isStateless") or not key or _field_type_name(key) not in ("Id", "Str"):
                     raise ValueError(f"{actor['name']} must be stateful and keyed by Id or Str")
@@ -142,10 +103,12 @@ class EffectContracts:
                 if by is not None:
                     if params.get(by) not in ("Id", "Str"):
                         raise ValueError("at_most_once requires an Id or Str argument")
-                elif _bind_predicate(predicate, rule["arguments"], {f["name"] for f in actor["stateFields"]}, roles, constants):
+                elif bind_predicate(predicate, variable="state", fields={f["name"] for f in actor["stateFields"]},
+                                    roles=roles, constants=constants, effect_args=rule["arguments"]):
                     if params.get(key["name"]) not in ("Id", "Str"):
                         raise ValueError(f"approved_by requires the instance key argument '{key['name']}'")
                     self.approval_actors.add(actor["name"])
+                    self.approval_properties.add((block["name"], rule["name"]))
                 self.rules.setdefault(target, []).append(rule)
                 self.parameters[target] = params
 

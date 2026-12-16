@@ -82,6 +82,10 @@ Or run from source with `dotnet run --project src/core/AutoOrg.Cli -- <command>`
 
 `aorg deploy aws` uses the AWS SDK for .NET credential chain (`--profile`, `--region`, or the environment). `aorg deploy azure` uses `Azure.Identity.DefaultAzureCredential` (`az login`, Managed Identity, or service principal env vars). `aorg deploy gcp` uses Google application default credentials (`gcloud auth application-default login` or `GOOGLE_APPLICATION_CREDENTIALS`) and a local `terraform`. All three mask secret parameters as `***` and require an explicit client IPv4 CIDR (`--allowed-cidr`) because `admin_api_key` does not authenticate `POST /v1/ingress`. `aorg deploy kubernetes` uses your kubeconfig and keeps the service `ClusterIP` unless you add an Ingress or a LoadBalancer, which needs `--allowed-cidr`. Hosting details are in [Deploying to AWS](./deploy-aws.md), [Deploying to Azure](./deploy-azure.md), [Deploying to Google Cloud](./deploy-gcp.md), and [Deploying to Kubernetes](./deploy-kubernetes.md).
 
+### Assurance policies
+
+`verify` and `build` enforce an org's [assurance declaration](./verification.md#assurance-policies) without extra flags. `verify-bundle` checks it on the accepted signature or fresh re-verification, even with `--policy dev` or `--policy unsafe`. For an assured org, use `mutate` rather than `verify --mutate` for filtered diagnostics.
+
 ### SMT proof artifacts
 
 With `aorg prove <spec.aorg>` or `aorg verify <spec.aorg> --backend induction`, use `--emit-smt <new-dir>` to export standalone SAT/UNSAT queries, or `--check-smt <dir>` to regenerate and replay them against the definition. Both require direct induction without lemma search. Add `--alethe` to both commands to require flat, independently checked UNSAT refutations, not just solver replay. See [Checking SMT artifacts](./verification.md#checking-smt-artifacts) for tool requirements and scope restrictions.
