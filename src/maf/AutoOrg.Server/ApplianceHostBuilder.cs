@@ -379,6 +379,8 @@ public static class ApplianceHostBuilder
         if (deferredInbox is not null)
         {
             var slaStopping = app.Lifetime.ApplicationStopping;
+            _ = Task.Run(() => DeferredApprovalInbox.RunDecisionRecoveryAsync(
+                () => [(deferredInbox, engine)], slaStopping));
             _ = Task.Run(async () =>
             {
                 while (!slaStopping.IsCancellationRequested)
@@ -800,7 +802,9 @@ public static class ApplianceHostBuilder
                         r.BoundHash,
                         r.ActorStateSnapshot,
                         r.RequestedAt,
-                        r.ExpiresAt
+                        r.ExpiresAt,
+                        r.Resolving,
+                        r.ClaimedDecision
                     })
                 });
             }
@@ -1275,7 +1279,28 @@ public static class ApplianceHostBuilder
             var rec = await grain.InspectStateAsync();
             if (!rec.Initialized) return Results.NotFound(new { error = $"No state for {actor}::{key}." });
             var fields = rec.FieldsJson.ToDictionary(kv => kv.Key, kv => ServerJsonHelpers.DeserializeScalar(kv.Value), StringComparer.Ordinal);
-            return Results.Json(new { actor, key, fields, processedCount = rec.ProcessedEnvelopeIds.Count });
+            static object OutboxView(PendingOutboxItemDto item) => new
+            {
+                item.ItemId,
+                item.TurnEnvelopeId,
+                item.Kind,
+                item.IdempotencyKey,
+                item.TargetOrTool,
+                item.OpOrMsgType,
+                item.CorrelationId,
+                item.InboxRootEnvelopeId,
+                item.Attempts,
+                item.LastError
+            };
+            return Results.Json(new
+            {
+                actor,
+                key,
+                fields,
+                processedCount = rec.ProcessedEnvelopeIds.Count,
+                pendingOutbox = rec.PendingOutbox.Select(OutboxView),
+                deadOutbox = rec.DeadOutbox.Select(OutboxView)
+            });
         });
 
         app.MapGet("/v1/memories/{storeName}", (string storeName, HttpContext ctx) =>
@@ -1350,7 +1375,7 @@ public static class ApplianceHostBuilder
                     interactive = false,
                     pending = parked.Select(r => new
                     {
-                        r.RequestId, r.CorrelationId, r.ActorName, r.ActorKey, r.RoleName, r.BoundHash, r.ActorStateSnapshot, r.RequestedAt, r.ExpiresAt
+                        r.RequestId, r.CorrelationId, r.ActorName, r.ActorKey, r.RoleName, r.BoundHash, r.ActorStateSnapshot, r.RequestedAt, r.ExpiresAt, r.Resolving, r.ClaimedDecision
                     })
                 });
             }

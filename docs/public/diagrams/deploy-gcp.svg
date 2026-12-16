@@ -1,0 +1,112 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 510" width="920" height="510" role="img" aria-label="Google Cloud Terraform architecture: Internet through Global ALB and Cloud Armor to Cloud Run or Compute Engine Orleans MIG, into VPC with Cloud SQL, Memorystore Redis, Cloud NAT, Secret Manager, and Cloud Storage">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#080d18"/>
+      <stop offset="100%" stop-color="#0e1629"/>
+    </linearGradient>
+    <linearGradient id="card" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#131d35"/>
+      <stop offset="100%" stop-color="#0d1526"/>
+    </linearGradient>
+    <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#38bdf8"/>
+    </marker>
+    <style>
+      text { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif; }
+      .mono { font-family: ui-monospace, 'SFMono-Regular', Menlo, Monaco, Consolas, monospace; }
+      .tag { font-size: 10px; font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase; }
+      .title { font-size: 14px; font-weight: 700; fill: #eef4ff; }
+      .sub { font-size: 11.5px; fill: #94a3b8; }
+    </style>
+  </defs>
+
+  <rect width="920" height="510" rx="14" fill="url(#bg)" stroke="#1e293b"/>
+
+  <!-- Row 1: Internet -> Global ALB + Cloud Armor -->
+  <g transform="translate(28, 24)">
+    <rect width="160" height="72" rx="10" fill="url(#card)" stroke="#64748b" stroke-opacity="0.6"/>
+    <text x="16" y="23" class="tag" fill="#94a3b8">Ingress</text>
+    <text x="16" y="45" class="title">Internet</text>
+    <text x="16" y="61" class="sub">HTTP :80 / HTTPS :443</text>
+  </g>
+
+  <line x1="188" y1="60" x2="236" y2="60" stroke="#38bdf8" stroke-width="2" marker-end="url(#arrow)"/>
+
+  <g transform="translate(240, 24)">
+    <rect width="652" height="72" rx="10" fill="url(#card)" stroke="#38bdf8" stroke-opacity="0.65"/>
+    <rect width="652" height="3" rx="1.5" fill="#38bdf8"/>
+    <text x="18" y="24" class="tag" fill="#38bdf8">Global Edge &amp; WAF</text>
+    <text x="18" y="45" class="title">Global External Application Load Balancer + Cloud Armor</text>
+    <text x="18" y="62" class="sub">Allows <tspan class="mono">allowed_cidr</tspan>, denies everything else (403) · Optional managed TLS cert</text>
+  </g>
+
+  <!-- Split to Cloud Run vs Compute Engine -->
+  <path d="M 460 96 L 460 118" stroke="#38bdf8" stroke-width="2"/>
+  <path d="M 244 118 L 676 118" stroke="#38bdf8" stroke-width="2"/>
+  <line x1="244" y1="118" x2="244" y2="140" stroke="#38bdf8" stroke-width="2" marker-end="url(#arrow)"/>
+  <line x1="676" y1="118" x2="676" y2="140" stroke="#38bdf8" stroke-width="2" marker-end="url(#arrow)"/>
+
+  <!-- Row 2: Cloud Run | Compute Engine -->
+  <g transform="translate(28, 144)">
+    <rect width="414" height="106" rx="10" fill="url(#card)" stroke="#818cf8" stroke-opacity="0.7"/>
+    <rect width="414" height="3" rx="1.5" fill="#818cf8"/>
+    <text x="16" y="25" class="tag" fill="#818cf8">platform = "cloudrun"</text>
+    <text x="16" y="47" class="title">Cloud Run Service</text>
+    <text x="16" y="68" class="sub">• Ingress: load balancer only</text>
+    <text x="16" y="86" class="sub">• Direct VPC egress into private subnet</text>
+  </g>
+
+  <g transform="translate(478, 144)">
+    <rect width="414" height="106" rx="10" fill="url(#card)" stroke="#a78bfa" stroke-opacity="0.7"/>
+    <rect width="414" height="3" rx="1.5" fill="#a78bfa"/>
+    <text x="16" y="25" class="tag" fill="#a78bfa">platform = "compute"</text>
+    <text x="16" y="47" class="title">Regional Managed Instance Group</text>
+    <text x="16" y="68" class="sub">• Container-Optimized OS · No public IP · Docker host net</text>
+    <text x="16" y="86" class="sub">• Orleans silo port <tspan class="mono">11111</tspan>, gateway <tspan class="mono">30000</tspan></text>
+  </g>
+
+  <!-- Merge into VPC -->
+  <path d="M 244 250 L 244 270 L 676 270 L 676 250" fill="none" stroke="#38bdf8" stroke-width="2"/>
+  <line x1="460" y1="270" x2="460" y2="292" stroke="#38bdf8" stroke-width="2" marker-end="url(#arrow)"/>
+
+  <!-- Row 3: VPC Box -->
+  <g transform="translate(28, 296)">
+    <rect width="864" height="190" rx="12" fill="#0b1222" stroke="#34d399" stroke-opacity="0.55" stroke-dasharray="6 4"/>
+    <text x="18" y="24" class="tag" fill="#34d399">VPC "&lt;name&gt;-vpc" · Subnet 10.42.0.0/20 · Private Google Access</text>
+
+    <!-- 3 VPC services -->
+    <g transform="translate(16, 38)">
+      <rect width="268" height="72" rx="8" fill="url(#card)" stroke="#34d399" stroke-opacity="0.5"/>
+      <text x="14" y="22" class="tag" fill="#34d399">Database</text>
+      <text x="14" y="42" class="title">Cloud SQL PostgreSQL 16</text>
+      <text x="14" y="59" class="sub">Private IP only · TLS required</text>
+    </g>
+
+    <g transform="translate(298, 38)">
+      <rect width="268" height="72" rx="8" fill="url(#card)" stroke="#f87171" stroke-opacity="0.5"/>
+      <text x="14" y="22" class="tag" fill="#f87171">Orleans Option</text>
+      <text x="14" y="42" class="title">Memorystore Redis 7.2</text>
+      <text x="14" y="59" class="sub">Private service access (redis)</text>
+    </g>
+
+    <g transform="translate(580, 38)">
+      <rect width="268" height="72" rx="8" fill="url(#card)" stroke="#fbbf24" stroke-opacity="0.5"/>
+      <text x="14" y="22" class="tag" fill="#fbbf24">Outbound Egress</text>
+      <text x="14" y="42" class="title">Cloud NAT</text>
+      <text x="14" y="59" class="sub">Compute or all-traffic VPC egress</text>
+    </g>
+
+    <!-- Bottom bar: Secret Manager & Cloud Storage -->
+    <g transform="translate(16, 124)">
+      <rect width="408" height="50" rx="8" fill="url(#card)" stroke="#64748b" stroke-opacity="0.5"/>
+      <text x="14" y="20" class="tag" fill="#cbd5e1">Secret Manager</text>
+      <text x="14" y="38" class="sub">Admin API key, cluster secret, DB password, Orleans conn</text>
+    </g>
+
+    <g transform="translate(440, 124)">
+      <rect width="408" height="50" rx="8" fill="url(#card)" stroke="#64748b" stroke-opacity="0.5"/>
+      <text x="14" y="20" class="tag" fill="#cbd5e1">Cloud Storage</text>
+      <text x="14" y="38" class="sub">Org &amp; aorg.toml (mounted on Cloud Run, fetched by VMs)</text>
+    </g>
+  </g>
+</svg>

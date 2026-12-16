@@ -78,11 +78,7 @@ export default defineConfig({
           { text: 'GitHub Software Factory', link: '/github-factory-tutorial' },
           { text: 'Self-Learning Loop Tutorial', link: '/self-learning-tutorial' },
           { text: 'MAF (.NET) Integration', link: '/maf-guide' },
-          { text: 'LangGraph (Python) Integration', link: '/langgraph-guide' },
-          { text: 'Deploying to Azure', link: '/deploy-azure' },
-          { text: 'Deploying to AWS', link: '/deploy-aws' },
-          { text: 'Deploying to Google Cloud', link: '/deploy-gcp' },
-          { text: 'Deploying to Kubernetes', link: '/deploy-kubernetes' }
+          { text: 'LangGraph (Python) Integration', link: '/langgraph-guide' }
         ]
       },
       {
@@ -107,6 +103,16 @@ export default defineConfig({
         ]
       },
       {
+        text: 'Deployment',
+        items: [
+          { text: 'No-Code Server (aorg-server)', link: '/server' },
+          { text: 'Deploying to Azure', link: '/deploy-azure' },
+          { text: 'Deploying to AWS', link: '/deploy-aws' },
+          { text: 'Deploying to Google Cloud', link: '/deploy-gcp' },
+          { text: 'Deploying to Kubernetes', link: '/deploy-kubernetes' }
+        ]
+      },
+      {
         text: 'Reference',
         items: [
           { text: 'Memory & Bindings', link: '/memory' },
@@ -120,7 +126,6 @@ export default defineConfig({
           { text: 'OpenRouter', link: '/openrouter' },
           { text: 'Google Vertex AI', link: '/vertex' },
           { text: 'GitHub Copilot', link: '/copilot' },
-          { text: 'No-Code Server (aorg-server)', link: '/server' },
           { text: 'Runtime Target Spec', link: '/runtime-target-spec' },
           { text: 'CLI & Authoring Skills', link: '/cli' }
         ]
@@ -147,11 +152,7 @@ export default defineConfig({
           { text: 'GitHub Software Factory', link: '/github-factory-tutorial' },
           { text: 'Self-Learning Loop Tutorial', link: '/self-learning-tutorial' },
           { text: 'MAF (.NET) Integration', link: '/maf-guide' },
-          { text: 'LangGraph (Python) Integration', link: '/langgraph-guide' },
-          { text: 'Deploying to Azure', link: '/deploy-azure' },
-          { text: 'Deploying to AWS', link: '/deploy-aws' },
-          { text: 'Deploying to Google Cloud', link: '/deploy-gcp' },
-          { text: 'Deploying to Kubernetes', link: '/deploy-kubernetes' }
+          { text: 'LangGraph (Python) Integration', link: '/langgraph-guide' }
         ]
       },
       {
@@ -191,6 +192,17 @@ export default defineConfig({
         ]
       },
       {
+        text: 'Deployment',
+        collapsed: false,
+        items: [
+          { text: 'No-Code Server (aorg-server)', link: '/server' },
+          { text: 'Deploying to Azure', link: '/deploy-azure' },
+          { text: 'Deploying to AWS', link: '/deploy-aws' },
+          { text: 'Deploying to Google Cloud', link: '/deploy-gcp' },
+          { text: 'Deploying to Kubernetes', link: '/deploy-kubernetes' }
+        ]
+      },
+      {
         text: 'Reference',
         collapsed: false,
         items: [
@@ -199,7 +211,6 @@ export default defineConfig({
           { text: 'OpenRouter', link: '/openrouter' },
           { text: 'Google Vertex AI', link: '/vertex' },
           { text: 'GitHub Copilot', link: '/copilot' },
-          { text: 'No-Code Server (aorg-server)', link: '/server' },
           { text: 'Runtime Target Spec', link: '/runtime-target-spec' },
           { text: 'CLI & Authoring Skills', link: '/cli' },
           { text: 'Roadmap', link: '/roadmap' }

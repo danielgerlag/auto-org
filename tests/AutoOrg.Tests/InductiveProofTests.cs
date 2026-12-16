@@ -155,6 +155,117 @@ public sealed class InductiveProofTests
         Assert.Equal(InductionStatus.NotInductive, Single(raw, "Machine.FiredOnlyWhenArmed").Status);
     }
 
+    private const string BooleanTriples = """
+        org Triples version "1.0.0" {
+          msg Load(id: Id, x: Bool, y: Bool, z: Bool, extra: Bool)
+          msg Check(id: Id)
+          actor Register keyed_by(id: Id) {
+            state { a: Bool = true b: Bool = false c: Bool = false noise: Bool = false failed: Bool = false }
+            on m: Load from Ext {
+              require !(m.x && m.y && m.z)
+              a = m.x b = m.y c = m.z noise = m.extra
+            }
+            on m: Check from Ext { require a && b && c failed = true }
+          }
+          verify V { invariant Safe: always forall r in Register: !r.failed }
+        }
+        """;
+
+    [SmtSolverFact]
+    public void ClauseLearning_GeneralizesBeyondPairwiseTemplates_AndReplaysDirectly()
+    {
+        // Every valuation of every pair of a, b, c is reachable. No literal or binary implication suffices.
+        Assert.Equal(InductionStatus.NotInductive, Single(Prove(BooleanTriples), "Register.Safe").Status);
+        var report = Prove(BooleanTriples, new() { MaxBlockingQueries = 256 });
+        var ob = Single(report, "Register.Safe");
+        Assert.Equal(InductionStatus.ProvedWithLemmas, ob.Status);
+        Assert.NotNull(ob.Cti);
+        var clause = Assert.Single(ob.SuggestedLemmas!);
+        Assert.Equal("forall r in Register: !r.a || !r.b || !r.c", clause);
+        var direct = BooleanTriples.Replace("invariant Safe:", $"invariant Block: always {clause} invariant Safe:");
+        Assert.All(Prove(direct, new() { Strengthen = false }).Obligations, o => Assert.Equal(InductionStatus.Proved, o.Status));
+
+        var outside = BooleanTriples.Replace("msg Load", "enum Tier { Basic, Gold } msg Load");
+        var unvalidated = Single(Prove(outside, new() { MaxBlockingQueries = 256 }), "Register.Safe");
+        Assert.Equal(InductionStatus.ProvedWithLemmas, unvalidated.Status);
+        Assert.False(unvalidated.FuzzValidated);
+    }
+
+    [SmtSolverFact]
+    public void ClauseLearning_BlocksPredecessors_ButNeverBlocksTheInitialState()
+    {
+        // 000 can reach 111, so simply excluding the first CTI cannot prove safety.
+        const string chain = """
+            org Chain version "1.0.0" {
+              msg Load(id: Id, x: Bool, y: Bool, z: Bool)
+              msg Check(id: Id)
+              actor Register keyed_by(id: Id) {
+                state { a: Bool = true b: Bool = false c: Bool = false failed: Bool = false }
+                on m: Load from Ext {
+                  require m.x || m.y || m.z
+                  require !(m.x && m.y && m.z)
+                  a = m.x b = m.y c = m.z
+                }
+                on m: Check from Ext {
+                  if a && b && c { failed = true }
+                  if !a && !b && !c { a = true b = true c = true }
+                }
+              }
+              verify V { invariant Safe: always forall r in Register: !r.failed }
+            }
+            """;
+        var ob = Single(Prove(chain, new() { MaxBlockingQueries = 256 }), "Register.Safe");
+        Assert.Equal(InductionStatus.ProvedWithLemmas, ob.Status);
+        Assert.Equal(2, ob.SuggestedLemmas!.Count);
+        Assert.Contains("forall r in Register: r.a || r.b || r.c", ob.SuggestedLemmas);
+
+        var reachable = chain.Replace("a: Bool = true", "a: Bool = false");
+        var violation = Single(Prove(reachable, new() { MaxBlockingQueries = 256, BmcDepth = 2 }), "Register.Safe");
+        Assert.Equal(InductionStatus.Violated, violation.Status);
+        Assert.Equal(2, violation.Trace!.Count);
+        Assert.Null(violation.SuggestedLemmas);
+    }
+
+    [SmtSolverFact]
+    public void ClauseLearning_DiscardsPartialSearch_AndSkipsMixedState()
+    {
+        var baseline = Prove(BooleanTriples, new() { MaxCandidates = 0 });
+        // The cube is generalized but the final predecessor check hasn't run yet.
+        var limited = Prove(BooleanTriples, new() { MaxCandidates = 0, MaxBlockingQueries = 12 });
+        Assert.Equal(InductionStatus.NotInductive, Single(limited, "Register.Safe").Status);
+        Assert.Equal(baseline.SolverQueries + 12, limited.SolverQueries);
+        Assert.Contains(limited.Notes, n => n.Contains("budget exhausted"));
+
+        var mixed = BooleanTriples.Replace("state {", "state { count: Int = 0");
+        var skipped = Prove(mixed, new() { MaxBlockingQueries = 256 });
+        Assert.Equal(InductionStatus.NotInductive, Single(skipped, "Register.Safe").Status);
+        Assert.Contains(skipped.Notes, n => n.Contains("Boolean state fields"));
+    }
+
+    [SmtSolverFact]
+    public async Task ClauseLearning_CliOptIn_DoesNotOverrideDirectProofModes()
+    {
+        var temp = Directory.CreateTempSubdirectory();
+        try
+        {
+            var spec = Path.Combine(temp.FullName, "triples.aorg");
+            File.WriteAllText(spec, BooleanTriples);
+            Task<int> Run(params string[] flags) =>
+                AorgCliRunner.RunAsync(["prove", spec, "--learn-clauses", .. flags], TextWriter.Null, TextWriter.Null);
+            Assert.Equal(0, await Run());
+            Assert.Equal(1, await Run("--no-strengthen"));
+            var dir = Path.Combine(temp.FullName, "proof");
+            Assert.Equal(1, await Run("--emit-smt", dir));
+            Assert.Equal(1, await Run("--emit-smt", dir, "--sat-witness"));
+            Assert.False(Directory.Exists(dir));
+            File.WriteAllText(spec, BooleanTriples.Replace("invariant Safe:",
+                "invariant Block: always forall r in Register: !r.a || !r.b || !r.c invariant Safe:"));
+            Assert.Equal(0, await Run("--emit-smt", dir, "--sat-witness"));
+            Assert.Equal(0, await Run("--check-smt", dir, "--sat-witness"));
+        }
+        finally { temp.Delete(true); }
+    }
+
     [ExternalZ3Fact]
     public void ExternalLemmaProposals_AreSolverChecked_NeverTrusted()
     {

@@ -94,31 +94,7 @@ See [No-Code Server (`aorg-server`)](./server.md) for the full HTTP API, OpenAPI
 
 ## 1. Azure reference architecture
 
-```text
-                       ┌─────────────────────────────────────────────┐
-  External World       │            Azure Ingress / Egress           │
-  (Customers, GitHub,  │  Azure API Management / Service Bus / HTTP  │
-   Monitoring, Slack)  └──────────────────────┬──────────────────────┘
-                                              │
-                       ┌──────────────────────▼──────────────────────┐
-                       │     Azure Container Apps (or AKS)           │
-                       │  Option A: .NET 10 MAF + Orleans Silo Mesh  │
-                       │  Option B: Python 3.12 LangGraph + FastAPI  │
-                       │  (Runs verified Plane 1 OrgBundle)          │
-                       └───────┬──────────────────┬──────────────────┘
-                               │ Managed Identity │ (Zero API Keys!)
-                ┌──────────────▼───────┐   ┌──────▼──────────────────────────┐
-                │  Microsoft Foundry   │   │      Azure State & Memory       │
-                │  • gpt-6.2-sol       │   │  • Checkpoints/Orleans: Cosmos  │
-                │    (/responses)      │   │    DB or Azure Postgres         │
-                │  • gpt-5.4-mini      │   │  • kv: Cosmos DB                │
-                │  • DeepSeek-V4-Flash │   │  • semantic: Foundry IQ /       │
-                │  • Decision-1.1 /    │   │    Azure AI Search              │
-                │    gpt-4.1-nano      │   │  • artifact: Azure Blob Storage │
-                │  • text-embedding-3  │   │  • log: Confidential Ledger /   │
-                └──────────────────────┘   │    Immutable Append Blob        │
-                                           └─────────────────────────────────┘
-```
+![Azure reference architecture: External World through Azure Ingress to Azure Container Apps or AKS, connecting via Managed Identity to Microsoft Foundry and Azure State and Memory](/diagrams/deploy-azure.svg)
 
 ---
 

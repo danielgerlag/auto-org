@@ -680,6 +680,9 @@ public static class ControlPlaneHostBuilder
         });
 
         var controlPlaneSlaStopping = app.Lifetime.ApplicationStopping;
+        _ = Task.Run(() => DeferredApprovalInbox.RunDecisionRecoveryAsync(
+            () => mounted.Values.Where(m => m.DeferredInbox is not null).Select(m => (m.DeferredInbox!, m.Engine)),
+            controlPlaneSlaStopping));
         _ = Task.Run(async () =>
         {
             while (!controlPlaneSlaStopping.IsCancellationRequested)
@@ -1342,7 +1345,7 @@ public static class ControlPlaneHostBuilder
                 if (m.DeferredInbox is not null)
                 {
                     foreach (var p in await m.DeferredInbox.ListAsync(reqCt).ConfigureAwait(false))
-                        allPending.Add(new { orgId = m.OrgId, p.RequestId, p.CorrelationId, p.ActorName, p.ActorKey, p.RoleName, p.BoundHash, p.ActorStateSnapshot, p.RequestedAt, p.ExpiresAt });
+                        allPending.Add(new { orgId = m.OrgId, p.RequestId, p.CorrelationId, p.ActorName, p.ActorKey, p.RoleName, p.BoundHash, p.ActorStateSnapshot, p.RequestedAt, p.ExpiresAt, p.Resolving, p.ClaimedDecision });
                 }
                 if (m.WebhookBroker is not null)
                 {
@@ -1382,7 +1385,7 @@ public static class ControlPlaneHostBuilder
                     mode = "deferred",
                     pending = parked.Select(p => new
                     {
-                        p.RequestId, p.CorrelationId, p.ActorName, p.ActorKey, p.RoleName, p.BoundHash, p.ActorStateSnapshot, p.RequestedAt, p.ExpiresAt
+                        p.RequestId, p.CorrelationId, p.ActorName, p.ActorKey, p.RoleName, p.BoundHash, p.ActorStateSnapshot, p.RequestedAt, p.ExpiresAt, p.Resolving, p.ClaimedDecision
                     })
                 });
             }
