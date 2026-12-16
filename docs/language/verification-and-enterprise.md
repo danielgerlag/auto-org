@@ -91,11 +91,23 @@ Weak fairness means that if a **class** stays enabled, some step in that class m
 - `world(i)`: all inputs of one **fair** `world_emit` declaration. If there is continuously mailbox space and budget, the environment must send again. This can exhaust every key's budget, but does not force distinct payloads or a particular order.
 
 ```aorg
-world_emit Client : Begin -> Job fair
-world_emit Client : Finish -> Job optional
+org Jobs version "1" {
+  msg Begin(id: Id)
+  msg Finish(id: Id)
+  actor Job keyed_by(id: Id) {
+    state { started: Bool = false done: Bool = false }
+    on b: Begin from Client { started = true }
+    on f: Finish from Client { done = true }
+  }
+  verify JobProgress {
+    world_emit Client : Begin -> Job fair
+    world_emit Client : Finish -> Job optional
+    temporal Completes: eventually forall j in Job: j.started && j.done
+  }
+}
 ```
 
-If only `Finish` can set `done`, `eventually forall j in Job: j.done` can fail because the client never sends it. Changing `optional` to `fair` assumes the client will send while continuously enabled. Both modes explore the same inputs for safety. A trace can stop with only optional inputs or ephemeral timer losses enabled, even with a response pending and time left. A fair loop can omit optional inputs forever. Losing a timer is never forced, but remains possible.
+`Completes` fails because the client can send `Begin` but never send `Finish`. Changing `optional` to `fair` makes the check pass by assuming the client will send while continuously enabled. Both modes explore the same inputs for safety. A trace can stop with only optional inputs or ephemeral timer losses enabled, even with a response pending and time left. A fair loop can omit optional inputs forever. Losing a timer is never forced, but remains possible.
 
 **Delivery is separate from input.** The bounded model uses an unordered mailbox with no transport loss or duplication. By default a handler looping on key A can starve the same handler on key B. `bounds { FairDeliveryPerKey: {true} }` splits each actor message handler's class by actual instance key, including keys first addressed by internal emits. Resumes share that handler/key class. This is not fairness per envelope, sender or payload, and it does not change timers, reminders, drops, agents, roles, or world inputs.
 
