@@ -5,6 +5,7 @@ path = "/state/actors"
 %{ else ~}
 backend = "postgres"
 connection_string = "Host=$${PG_HOST};Port=5432;Database=$${PG_DATABASE};Username=$${PG_USER};Password=$${PG_PASSWORD};SSL Mode=Require;Trust Server Certificate=true"
+max_pool_size = "$${AORG_PG_MAX_POOL_SIZE}"
 %{ endif ~}
 
 [server]
