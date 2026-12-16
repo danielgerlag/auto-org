@@ -203,6 +203,84 @@ public sealed class RoleSlaTimeoutTests
         Assert.Equal(1, sweeps.Sum(s => s.Count));
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task DeferredInbox_RecoversStalledApprovedDecision(bool legacyWithoutSla)
+    {
+        var clock = new ManualTimeProvider(TimeProvider.System.GetUtcNow());
+        var spec = AorgParser.Parse(DefaultRejectSpec);
+        var bundle = OrgBundle.Build(spec, DefaultRejectSpec, new ProofAttestation("dev_bfs", true, 1, 1, [], "test"));
+        var store = new InMemoryDeferredApprovalStore();
+        var inbox = new DeferredApprovalInbox(store, spec.Name, roles: spec.Roles, timeProvider: clock);
+        await using var engine = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, EmptyConfig(), [], inbox);
+
+        await engine.SubmitExternalAsync("corr-recovery", "Client", "TimeoutProbe", "Ping",
+            new Dictionary<string, object?> { ["run_id"] = "run-recovery" });
+        var pending = Assert.Single(await inbox.ListAsync());
+        if (legacyWithoutSla)
+        {
+            await store.TryRemoveAsync(spec.Name, pending.RequestId, CancellationToken.None);
+            await store.UpsertAsync(pending with { Resolving = true, ClaimedDecision = true, ExpiresAt = null }, CancellationToken.None);
+        }
+        else
+        {
+            Assert.NotNull(await store.TryClaimAsync(spec.Name, pending.RequestId, approved: true, CancellationToken.None));
+        }
+
+        var envelope = new OrgEnvelope(
+            DeferredApprovalInbox.GrantedEnvelopeId(pending.RequestId),
+            pending.CorrelationId,
+            pending.RoleName,
+            pending.ActorName,
+            "ApprovalGranted",
+            DeferredApprovalInbox.GrantedPayload(pending));
+        var handoff = await engine.SubmitExternalWithHandoffAsync(envelope, CancellationToken.None);
+        await engine.DeliverPendingAsync(handoff, CancellationToken.None);
+
+        clock.Advance(TimeSpan.FromMinutes(2));
+        var recovered = await inbox.RecoverStalledDecisionsAsync(engine, minimumAge: TimeSpan.FromMinutes(1));
+
+        Assert.Equal(1, recovered);
+        Assert.Null(await store.FindAsync(spec.Name, pending.RequestId, CancellationToken.None));
+        var state = engine.GetActorState("TimeoutProbe", "run-recovery");
+        Assert.NotNull(state);
+        Assert.Equal(true, state!["granted"]);
+    }
+
+    [Theory]
+    [InlineData("in_memory")]
+    [InlineData("json_dir")]
+    public async Task DeferredInbox_RecoveryPinsOnlyACurrentStaleDecision(string backend)
+    {
+        var tmp = backend == "json_dir" ? NewDir() : null;
+        try
+        {
+            IDeferredApprovalStore store = tmp is null
+                ? new InMemoryDeferredApprovalStore()
+                : new JsonFileDeferredApprovalStore(tmp);
+            var cutoff = DateTimeOffset.UtcNow - TimeSpan.FromMinutes(1);
+            var approval = new DeferredApprovalRecord("apr_stale", "scope", "corr", "Gate", "key", "id",
+                "Lead", "hash", new Dictionary<string, object?>(), cutoff, Resolving: true, ClaimedDecision: true);
+            await store.UpsertAsync(approval, CancellationToken.None);
+            await store.ReleaseClaimAsync(approval.Scope, approval.RequestId, CancellationToken.None);
+            Assert.NotNull(await store.TryClaimAsync(approval.Scope, approval.RequestId, false, CancellationToken.None));
+            Assert.Null(await store.TryStartRecoveryAsync(approval, cutoff, CancellationToken.None));
+            await store.TryRemoveAsync(approval.Scope, approval.RequestId, CancellationToken.None);
+            Assert.Null(await store.TryStartRecoveryAsync(approval, cutoff, CancellationToken.None));
+
+            await store.UpsertAsync(approval, CancellationToken.None);
+            Assert.NotNull(await store.TryStartRecoveryAsync(approval, cutoff, CancellationToken.None));
+            await store.ReleaseClaimAsync(approval.Scope, approval.RequestId, CancellationToken.None);
+            Assert.Null(await store.TryClaimAsync(approval.Scope, approval.RequestId, false, CancellationToken.None));
+            Assert.NotNull(await store.TryStartRecoveryAsync(approval, cutoff, CancellationToken.None));
+        }
+        finally
+        {
+            if (tmp is not null) TryDelete(tmp);
+        }
+    }
+
     [Fact]
     public async Task ApplianceServer_DeferredMode_ExposesExpiresAt_AndEnforcesDefaultRejectAndEscalation()
     {

@@ -379,6 +379,8 @@ public static class ApplianceHostBuilder
         if (deferredInbox is not null)
         {
             var slaStopping = app.Lifetime.ApplicationStopping;
+            _ = Task.Run(() => DeferredApprovalInbox.RunDecisionRecoveryAsync(
+                () => [(deferredInbox, engine)], slaStopping));
             _ = Task.Run(async () =>
             {
                 while (!slaStopping.IsCancellationRequested)
@@ -800,7 +802,9 @@ public static class ApplianceHostBuilder
                         r.BoundHash,
                         r.ActorStateSnapshot,
                         r.RequestedAt,
-                        r.ExpiresAt
+                        r.ExpiresAt,
+                        r.Resolving,
+                        r.ClaimedDecision
                     })
                 });
             }
@@ -1371,7 +1375,7 @@ public static class ApplianceHostBuilder
                     interactive = false,
                     pending = parked.Select(r => new
                     {
-                        r.RequestId, r.CorrelationId, r.ActorName, r.ActorKey, r.RoleName, r.BoundHash, r.ActorStateSnapshot, r.RequestedAt, r.ExpiresAt
+                        r.RequestId, r.CorrelationId, r.ActorName, r.ActorKey, r.RoleName, r.BoundHash, r.ActorStateSnapshot, r.RequestedAt, r.ExpiresAt, r.Resolving, r.ClaimedDecision
                     })
                 });
             }
