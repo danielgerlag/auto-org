@@ -25,6 +25,9 @@ public static partial class OrgIdValidator
     }
 }
 
+public sealed class DeploymentConflictException() : Exception(
+    "The deployment changed or is incompatible. Refresh before retrying; use a fresh org ID for a different conservation program or actor store.");
+
 public sealed record OrgDeploymentRecord(
     string OrgId,
     long Generation,
@@ -42,13 +45,29 @@ public sealed record OrgDeploymentRecord(
 {
     /// <summary>
     /// The deployment incarnation's durable scope (its inbox): assigned by the registry at first deploy, kept across
-    /// upgrades, pause, and resume, and new after a delete and redeploy. A record from before incarnations existed has
+    /// compatible updates, pause, and resume, and new after a delete and redeploy. A legacy record has
     /// none and keeps the bare org id.
     /// </summary>
     [JsonIgnore]
     public string InboxScope => string.IsNullOrEmpty(Incarnation) ? OrgId : Incarnation;
 
-    /// <summary>A fresh incarnation for a first deploy (or a redeploy after delete).</summary>
+    public string? ConservationStoreId { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? ConservationInboxLocator { get; init; }
+    [JsonIgnore]
+    public bool RequiresFreshState => ConservationStoreId is not null;
+
+    internal void ValidateSave(OrgDeploymentRecord? previous, string action)
+    {
+        if (action != "deploy" && (previous is null || Generation != previous.Generation))
+            throw new DeploymentConflictException();
+        if (previous is null || !(RequiresFreshState || previous.RequiresFreshState)) return;
+        if (ContractSha256 != previous.ContractSha256 || ConservationStoreId != previous.ConservationStoreId ||
+            ConservationInboxLocator != previous.ConservationInboxLocator ||
+            (action != "deploy" && Incarnation != previous.Incarnation))
+            throw new DeploymentConflictException();
+    }
+
     public static string NewIncarnation(string orgId) => $"{orgId}#{Guid.NewGuid():N}";
 }
 
@@ -67,11 +86,17 @@ public sealed record OrgDeploymentHistoryEntry(
 public interface IOrgRegistryStore : IDisposable
 {
     string BackendDescription { get; }
+    bool SupportsConditionalDelete => false;
+    /// <summary>Every save checks conservation compatibility against the current row atomically with publication,
+    /// including ordinary replacements, and preserves the incarnation until deletion.</summary>
+    bool SupportsAtomicConservationSave => false;
     Task<IReadOnlyList<OrgDeploymentRecord>> ListAsync(CancellationToken ct = default);
     Task<OrgDeploymentRecord?> GetAsync(string orgId, CancellationToken ct = default);
     Task<IReadOnlyList<OrgDeploymentHistoryEntry>> GetHistoryAsync(string orgId, CancellationToken ct = default);
     Task<OrgDeploymentRecord> SaveAsync(OrgDeploymentRecord record, string action, CancellationToken ct = default);
     Task<bool> DeleteAsync(string orgId, CancellationToken ct = default);
+    Task<bool> DeleteIfCurrentAsync(OrgDeploymentRecord expected, CancellationToken ct = default)
+        => throw new NotSupportedException("This registry does not support conditional retirement of a conservation deployment.");
     Task StartChangeListenerAsync(Func<string, long, Task> onOrgChanged, CancellationToken ct = default) => Task.CompletedTask;
 }
 
@@ -83,6 +108,8 @@ public sealed class InMemoryOrgRegistryStore : IOrgRegistryStore
     private readonly List<Func<string, long, Task>> _listeners = [];
 
     public string BackendDescription => "in_memory";
+    public bool SupportsConditionalDelete => true;
+    public bool SupportsAtomicConservationSave => true;
 
     public Task<IReadOnlyList<OrgDeploymentRecord>> ListAsync(CancellationToken ct = default)
     {
@@ -108,6 +135,7 @@ public sealed class InMemoryOrgRegistryStore : IOrgRegistryStore
         lock (_lock)
         {
             var found = _orgs.TryGetValue(record.OrgId, out var existing);
+            record.ValidateSave(existing, action);
             saved = record with
             {
                 Generation = found ? existing!.Generation + 1 : 1, UpdatedAt = DateTimeOffset.UtcNow,
@@ -126,12 +154,19 @@ public sealed class InMemoryOrgRegistryStore : IOrgRegistryStore
         return saved;
     }
 
-    public async Task<bool> DeleteAsync(string orgId, CancellationToken ct = default)
+    public Task<bool> DeleteAsync(string orgId, CancellationToken ct = default) => DeleteCoreAsync(orgId, null);
+    public Task<bool> DeleteIfCurrentAsync(OrgDeploymentRecord expected, CancellationToken ct = default)
+        => DeleteCoreAsync(expected.OrgId, expected);
+
+    private async Task<bool> DeleteCoreAsync(string orgId, OrgDeploymentRecord? expected)
     {
         bool removed;
         List<Func<string, long, Task>> listeners;
         lock (_lock)
         {
+            if (expected is not null && (!_orgs.TryGetValue(orgId, out var current) ||
+                current.Generation != expected.Generation || current.Incarnation != expected.Incarnation))
+                throw new DeploymentConflictException();
             removed = _orgs.Remove(orgId);
             _history.Remove(orgId);
             listeners = _listeners.ToList();
@@ -162,6 +197,8 @@ public sealed class JsonDirOrgRegistryStore : IOrgRegistryStore
     private readonly SemaphoreSlim _gate = new(1, 1);
 
     public string BackendDescription => $"json_dir ({_dir})";
+    public bool SupportsConditionalDelete => true;
+    public bool SupportsAtomicConservationSave => true;
 
     public JsonDirOrgRegistryStore(string directory)
     {
@@ -169,10 +206,28 @@ public sealed class JsonDirOrgRegistryStore : IOrgRegistryStore
         Directory.CreateDirectory(_dir);
     }
 
+    internal FileStream AcquireConservationOwner()
+        => new(Path.Combine(_dir, ".conservation-owner.lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+
     private string FileFor(string orgId)
     {
         OrgIdValidator.ThrowIfInvalid(orgId);
         return Path.Combine(_dir, $"{orgId}.org.json");
+    }
+
+    private async Task<FileStream> AcquireWriterAsync(CancellationToken ct)
+    {
+        // Lock a stable file: atomic replacement changes the identity of the record itself.
+        var path = Path.Combine(_dir, ".registry-writer.lock");
+        for (int retry = 0; ; retry++)
+        {
+            ct.ThrowIfCancellationRequested();
+            try { return new FileStream(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None); }
+            catch (IOException ex) when (retry < 100 && (ex.HResult & 0xffff) is 32 or 11)
+            {
+                await Task.Delay(20, ct).ConfigureAwait(false);
+            }
+        }
     }
 
     public async Task<IReadOnlyList<OrgDeploymentRecord>> ListAsync(CancellationToken ct = default)
@@ -223,9 +278,11 @@ public sealed class JsonDirOrgRegistryStore : IOrgRegistryStore
         try
         {
             var path = FileFor(record.OrgId);
+            using var writer = await AcquireWriterAsync(ct).ConfigureAwait(false);
             PersistedEnvelope? existing = File.Exists(path)
                 ? JsonSerializer.Deserialize<PersistedEnvelope>(await File.ReadAllTextAsync(path, ct).ConfigureAwait(false))
                 : null;
+            record.ValidateSave(existing?.Current, action);
             var saved = record with
             {
                 Generation = existing is not null ? existing.Current.Generation + 1 : 1, UpdatedAt = DateTimeOffset.UtcNow,
@@ -241,13 +298,28 @@ public sealed class JsonDirOrgRegistryStore : IOrgRegistryStore
         finally { _gate.Release(); }
     }
 
-    public async Task<bool> DeleteAsync(string orgId, CancellationToken ct = default)
+    public Task<bool> DeleteAsync(string orgId, CancellationToken ct = default) => DeleteCoreAsync(orgId, null, ct);
+    public Task<bool> DeleteIfCurrentAsync(OrgDeploymentRecord expected, CancellationToken ct = default)
+        => DeleteCoreAsync(expected.OrgId, expected, ct);
+
+    private async Task<bool> DeleteCoreAsync(string orgId, OrgDeploymentRecord? expected, CancellationToken ct)
     {
         await _gate.WaitAsync(ct).ConfigureAwait(false);
         try
         {
             var path = FileFor(orgId);
-            if (!File.Exists(path)) return false;
+            using var writer = await AcquireWriterAsync(ct).ConfigureAwait(false);
+            if (!File.Exists(path))
+            {
+                if (expected is not null) throw new DeploymentConflictException();
+                return false;
+            }
+            if (expected is not null)
+            {
+                var current = JsonSerializer.Deserialize<PersistedEnvelope>(await File.ReadAllTextAsync(path, ct).ConfigureAwait(false));
+                if (current?.Current.Generation != expected.Generation || current.Current.Incarnation != expected.Incarnation)
+                    throw new DeploymentConflictException();
+            }
             File.Delete(path);
             return true;
         }
@@ -268,6 +340,8 @@ public sealed class PostgresOrgRegistryStore : IOrgRegistryStore
     private CancellationTokenSource? _listenCts;
 
     public string BackendDescription => "postgres (LISTEN/NOTIFY)";
+    public bool SupportsConditionalDelete => true;
+    public bool SupportsAtomicConservationSave => true;
 
     public PostgresOrgRegistryStore(string connectionString)
         : this(PostgresConnectionSource.ForConnectionString(connectionString)) { }
@@ -294,6 +368,8 @@ public sealed class PostgresOrgRegistryStore : IOrgRegistryStore
             );
             ALTER TABLE autoorg_orgs ADD COLUMN IF NOT EXISTS upgrade_policy TEXT NOT NULL DEFAULT 'MigrateInPlace';
             ALTER TABLE autoorg_orgs ADD COLUMN IF NOT EXISTS incarnation TEXT NULL;
+            ALTER TABLE autoorg_orgs ADD COLUMN IF NOT EXISTS conservation_store_id TEXT NULL;
+            ALTER TABLE autoorg_orgs ADD COLUMN IF NOT EXISTS conservation_inbox_locator TEXT NULL;
             CREATE TABLE IF NOT EXISTS autoorg_org_history (
                 id BIGSERIAL PRIMARY KEY,
                 org_id TEXT NOT NULL,
@@ -313,7 +389,7 @@ public sealed class PostgresOrgRegistryStore : IOrgRegistryStore
         var list = new List<OrgDeploymentRecord>();
         await using var conn = await _db.OpenConnectionAsync(ct).ConfigureAwait(false);
         await using var cmd = new NpgsqlCommand(
-            "SELECT org_id, generation, status, org_name, org_version, contract_sha256, law_sha256, bundle_json, raw_aorg_source, bindings_toml, updated_at, upgrade_policy, incarnation FROM autoorg_orgs ORDER BY org_id",
+            "SELECT org_id, generation, status, org_name, org_version, contract_sha256, law_sha256, bundle_json, raw_aorg_source, bindings_toml, updated_at, upgrade_policy, incarnation, conservation_store_id, conservation_inbox_locator FROM autoorg_orgs ORDER BY org_id",
             conn);
         await using var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
         while (await r.ReadAsync(ct).ConfigureAwait(false))
@@ -325,7 +401,7 @@ public sealed class PostgresOrgRegistryStore : IOrgRegistryStore
     {
         await using var conn = await _db.OpenConnectionAsync(ct).ConfigureAwait(false);
         await using var cmd = new NpgsqlCommand(
-            "SELECT org_id, generation, status, org_name, org_version, contract_sha256, law_sha256, bundle_json, raw_aorg_source, bindings_toml, updated_at, upgrade_policy, incarnation FROM autoorg_orgs WHERE org_id = @id",
+            "SELECT org_id, generation, status, org_name, org_version, contract_sha256, law_sha256, bundle_json, raw_aorg_source, bindings_toml, updated_at, upgrade_policy, incarnation, conservation_store_id, conservation_inbox_locator FROM autoorg_orgs WHERE org_id = @id",
             conn);
         cmd.Parameters.AddWithValue("id", orgId);
         await using var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
@@ -354,10 +430,11 @@ public sealed class PostgresOrgRegistryStore : IOrgRegistryStore
 
         long nextGen;
         string? incarnation;
-        // The incarnation is set only by the insert: an update (upgrade, pause, resume) keeps the existing one.
+        // Decide against the row being replaced, not a preflight read that can race another deployment.
         await using (var cmd = new NpgsqlCommand("""
-            INSERT INTO autoorg_orgs (org_id, generation, status, org_name, org_version, contract_sha256, law_sha256, bundle_json, raw_aorg_source, bindings_toml, upgrade_policy, incarnation, updated_at)
-            VALUES (@id, 1, @st, @name, @ver, @csha, @lsha, @bjson, @raw, @btoml, @upol, @inc, NOW())
+            INSERT INTO autoorg_orgs (org_id, generation, status, org_name, org_version, contract_sha256, law_sha256, bundle_json, raw_aorg_source, bindings_toml, upgrade_policy, incarnation, conservation_store_id, conservation_inbox_locator, updated_at)
+            SELECT @id, 1, @st, @name, @ver, @csha, @lsha, @bjson, @raw, @btoml, @upol, @inc, @store, @inbox, NOW()
+            WHERE @deploy OR EXISTS (SELECT 1 FROM autoorg_orgs WHERE org_id = @id AND generation = @generation FOR UPDATE)
             ON CONFLICT (org_id) DO UPDATE SET
                 generation = autoorg_orgs.generation + 1,
                 status = EXCLUDED.status,
@@ -370,6 +447,11 @@ public sealed class PostgresOrgRegistryStore : IOrgRegistryStore
                 bindings_toml = EXCLUDED.bindings_toml,
                 upgrade_policy = EXCLUDED.upgrade_policy,
                 updated_at = NOW()
+            WHERE (autoorg_orgs.conservation_store_id IS NULL AND EXCLUDED.conservation_store_id IS NULL)
+               OR (autoorg_orgs.conservation_store_id = EXCLUDED.conservation_store_id
+                   AND autoorg_orgs.conservation_inbox_locator IS NOT DISTINCT FROM EXCLUDED.conservation_inbox_locator
+                   AND autoorg_orgs.contract_sha256 = EXCLUDED.contract_sha256
+                   AND (@deploy OR autoorg_orgs.incarnation = @expected_inc))
             RETURNING generation, incarnation
             """, conn, tx))
         {
@@ -384,8 +466,13 @@ public sealed class PostgresOrgRegistryStore : IOrgRegistryStore
             cmd.Parameters.AddWithValue("btoml", (object?)record.BindingsToml ?? DBNull.Value);
             cmd.Parameters.AddWithValue("upol", string.IsNullOrWhiteSpace(record.UpgradePolicyName) ? "MigrateInPlace" : record.UpgradePolicyName);
             cmd.Parameters.AddWithValue("inc", OrgDeploymentRecord.NewIncarnation(record.OrgId));
+            cmd.Parameters.AddWithValue("store", (object?)record.ConservationStoreId ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("inbox", (object?)record.ConservationInboxLocator ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("deploy", action == "deploy");
+            cmd.Parameters.AddWithValue("generation", record.Generation);
+            cmd.Parameters.AddWithValue("expected_inc", (object?)record.Incarnation ?? DBNull.Value);
             await using var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
-            await r.ReadAsync(ct).ConfigureAwait(false);
+            if (!await r.ReadAsync(ct).ConfigureAwait(false)) throw new DeploymentConflictException();
             nextGen = r.GetInt64(0);
             incarnation = r.IsDBNull(1) ? null : r.GetString(1);
         }
@@ -415,7 +502,11 @@ public sealed class PostgresOrgRegistryStore : IOrgRegistryStore
         return record with { Generation = nextGen, UpdatedAt = DateTimeOffset.UtcNow, Incarnation = incarnation };
     }
 
-    public async Task<bool> DeleteAsync(string orgId, CancellationToken ct = default)
+    public Task<bool> DeleteAsync(string orgId, CancellationToken ct = default) => DeleteCoreAsync(orgId, null, ct);
+    public Task<bool> DeleteIfCurrentAsync(OrgDeploymentRecord expected, CancellationToken ct = default)
+        => DeleteCoreAsync(expected.OrgId, expected, ct);
+
+    private async Task<bool> DeleteCoreAsync(string orgId, OrgDeploymentRecord? expected, CancellationToken ct)
     {
         OrgIdValidator.ThrowIfInvalid(orgId);
         await using var conn = await _db.OpenConnectionAsync(ct).ConfigureAwait(false);
@@ -424,13 +515,21 @@ public sealed class PostgresOrgRegistryStore : IOrgRegistryStore
         long deletedGen = 0;
         string deletedVer = "", deletedC = "", deletedL = "";
         await using (var cmd = new NpgsqlCommand(
-            "DELETE FROM autoorg_orgs WHERE org_id = @id RETURNING generation, org_version, contract_sha256, law_sha256",
+            """
+            DELETE FROM autoorg_orgs WHERE org_id = @id
+              AND (@unconditional OR (generation = @generation AND incarnation IS NOT DISTINCT FROM @incarnation))
+            RETURNING generation, org_version, contract_sha256, law_sha256
+            """,
             conn, tx))
         {
             cmd.Parameters.AddWithValue("id", orgId);
+            cmd.Parameters.AddWithValue("unconditional", expected is null);
+            cmd.Parameters.AddWithValue("generation", expected?.Generation ?? 0L);
+            cmd.Parameters.AddWithValue("incarnation", NpgsqlTypes.NpgsqlDbType.Text, (object?)expected?.Incarnation ?? DBNull.Value);
             await using var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
             if (!await r.ReadAsync(ct).ConfigureAwait(false))
             {
+                if (expected is not null) throw new DeploymentConflictException();
                 await tx.RollbackAsync(ct).ConfigureAwait(false);
                 return false;
             }
@@ -510,7 +609,11 @@ public sealed class PostgresOrgRegistryStore : IOrgRegistryStore
         BindingsToml: r.IsDBNull(9) ? null : r.GetString(9),
         UpdatedAt: r.GetFieldValue<DateTimeOffset>(10),
         UpgradePolicyName: r.IsDBNull(11) ? "MigrateInPlace" : r.GetString(11),
-        Incarnation: r.IsDBNull(12) ? null : r.GetString(12));
+        Incarnation: r.IsDBNull(12) ? null : r.GetString(12))
+        {
+            ConservationStoreId = r.IsDBNull(13) ? null : r.GetString(13),
+            ConservationInboxLocator = r.IsDBNull(14) ? null : r.GetString(14)
+        };
 
     public void Dispose()
     {
@@ -641,9 +744,10 @@ public sealed class NamespacedReminderStore(string orgId, IReminderStore inner) 
 /// so a mounted org can never admit into, claim from, read, or purge another org's inbox, or another incarnation of its
 /// own, on the shared host-level store. Entries and claims it returns carry <c>orgId</c> as their scope.
 /// </summary>
-public sealed class NamespacedInboxStore(string orgId, IInboxStore inner, string? incarnation = null) : IInboxStore
+public sealed class NamespacedInboxStore(string orgId, IInboxStore inner, string? incarnation = null, bool retireOnDelete = false) : IInboxStore
 {
     private readonly string _scope = incarnation ?? orgId;
+    private readonly PostgresInboxStore? _fenced = retireOnDelete ? inner as PostgresInboxStore : null;
 
     public string Capabilities => inner.Capabilities;
     public TimeSpan SafetyReconcileInterval => inner.SafetyReconcileInterval;
@@ -657,7 +761,9 @@ public sealed class NamespacedInboxStore(string orgId, IInboxStore inner, string
 
     public async Task<InboxAdmitResult> TryAdmitAsync(InboxEntry entry, InboxLimits limits, CancellationToken ct = default)
     {
-        var result = await inner.TryAdmitAsync(Pin(entry), limits, ct).ConfigureAwait(false);
+        var result = _fenced is null
+            ? await inner.TryAdmitAsync(Pin(entry), limits, ct).ConfigureAwait(false)
+            : await _fenced.TryAdmitToActiveScopeAsync(Pin(entry), limits, ct).ConfigureAwait(false);
         return result with { Entry = Unpin(result.Entry) };
     }
 
@@ -690,14 +796,16 @@ public sealed class NamespacedInboxStore(string orgId, IInboxStore inner, string
     public Task<bool> RequeueAsync(string scope, string envelopeId, CancellationToken ct = default) => inner.RequeueAsync(_scope, envelopeId, ct);
     public Task<bool> CancelAsync(string scope, string envelopeId, TimeSpan retention, CancellationToken ct = default) => inner.CancelAsync(_scope, envelopeId, retention, ct);
     public Task<bool> DeleteAsync(string scope, string envelopeId, CancellationToken ct = default) => inner.DeleteAsync(_scope, envelopeId, ct);
-    public Task AppendOutputAsync(string scope, InboxOutput output, CancellationToken ct = default) => inner.AppendOutputAsync(_scope, output, ct);
+    public Task AppendOutputAsync(string scope, InboxOutput output, CancellationToken ct = default)
+        => _fenced?.AppendOutputToActiveScopeAsync(_scope, output, ct) ?? inner.AppendOutputAsync(_scope, output, ct);
     public Task<IReadOnlyList<InboxOutput>> ListOutputsAsync(string scope, string correlationId, DateTimeOffset since, CancellationToken ct = default)
         => inner.ListOutputsAsync(_scope, correlationId, since, ct);
     public Task<int> SweepHandedOffAsync(string scope, TimeSpan olderThan, TimeSpan retention, CancellationToken ct = default)
         => inner.SweepHandedOffAsync(_scope, olderThan, retention, ct);
     /// <summary>Retention is not scope-specific; every mounted org's dispatcher sweeps the shared store.</summary>
     public Task<int> PurgeExpiredAsync(TimeSpan outputRetention, int max, CancellationToken ct = default) => inner.PurgeExpiredAsync(outputRetention, max, ct);
-    public Task<int> DeleteScopeAsync(string scope, CancellationToken ct = default) => inner.DeleteScopeAsync(_scope, ct);
+    public Task<int> DeleteScopeAsync(string scope, CancellationToken ct = default)
+        => _fenced?.RetireScopeAsync(_scope, ct) ?? inner.DeleteScopeAsync(_scope, ct);
     public Task<byte[]> GetScopeSecretAsync(string scope, CancellationToken ct = default) => inner.GetScopeSecretAsync(_scope, ct);
 
     public Task StartWakeupListenerAsync(Action<string> onReady, CancellationToken ct = default)

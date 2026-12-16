@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Globalization;
 using System.Buffers.Binary;
 using System.Security.Cryptography;
@@ -605,6 +606,66 @@ public sealed class PostgresPgVectorMemoryBackend : IMemoryStoreBackend
         => "[" + string.Join(",", v.Select(x => x.ToString("G7", CultureInfo.InvariantCulture))) + "]";
 }
 
+// The physical session is the fence. Never reopen a connection for a protected write.
+internal sealed class PostgresTurnLock(
+    NpgsqlConnection connection, PostgresPoolBudget.LockSlot slot, string lockKey, string kind, long acquired)
+    : IAsyncDisposable
+{
+    public NpgsqlConnection Connection => connection;
+
+    public static async Task<PostgresTurnLock> AcquireAsync(
+        PostgresConnectionSource db, string kind, string name, string key, CancellationToken ct)
+    {
+        var started = Stopwatch.GetTimestamp();
+        var lockKey = $"autoorg:{kind}:{name}:{key}";
+        try
+        {
+            var (conn, slot) = await db.OpenLockConnectionAsync(ct).ConfigureAwait(false);
+            try
+            {
+                await using var cmd = new NpgsqlCommand("SELECT pg_advisory_lock(hashtext(@k))", conn);
+                cmd.Parameters.AddWithValue("k", lockKey);
+                await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+                return new(conn, slot, lockKey, kind, Stopwatch.GetTimestamp());
+            }
+            catch
+            {
+                try { await conn.DisposeAsync().ConfigureAwait(false); }
+                finally { slot.Dispose(); }
+                throw;
+            }
+        }
+        finally
+        {
+            PostgresConnectionSource.RecordDuration(OrgTelemetry.DbLockWait, started, kind);
+        }
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        try
+        {
+            await using var cmd = new NpgsqlCommand("SELECT pg_advisory_unlock(hashtext(@k))", connection);
+            cmd.Parameters.AddWithValue("k", lockKey);
+            await cmd.ExecuteNonQueryAsync().ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is NpgsqlException or InvalidOperationException)
+        {
+            // A broken session cannot unlock; never return a possibly locked session to the pool.
+            if (connection.State == System.Data.ConnectionState.Open) NpgsqlConnection.ClearPool(connection);
+        }
+        finally
+        {
+            try { await connection.DisposeAsync().ConfigureAwait(false); }
+            finally
+            {
+                slot.Dispose();
+                PostgresConnectionSource.RecordDuration(OrgTelemetry.DbLockHold, acquired, kind);
+            }
+        }
+    }
+}
+
 public sealed class PostgresActorStateStore : IActorStateStore
 {
     private readonly PostgresConnectionSource _db;
@@ -652,45 +713,45 @@ public sealed class PostgresActorStateStore : IActorStateStore
         return ActorStateCodec.DeserializeEntry(raw, actor);
     }
 
+    public async Task<ActorDeliveryBatch?> LoadPendingBatchAsync(
+        string actorName,
+        string key,
+        ActorDecl actor,
+        string batchId,
+        CancellationToken ct = default)
+    {
+        await using var conn = await _db.OpenConnectionAsync(ct).ConfigureAwait(false);
+        await using var cmd = new NpgsqlCommand("""
+            SELECT b::text
+            FROM autoorg_actors,
+                 jsonb_array_elements(payload_json->'pending_batches') AS b
+            WHERE actor_name = @a AND actor_key = @k
+              AND b->>'batch_id' = @id
+              AND COALESCE((b->>'dead')::boolean, false) = false
+            LIMIT 1
+            """, conn);
+        cmd.Parameters.AddWithValue("a", actorName);
+        cmd.Parameters.AddWithValue("k", key);
+        cmd.Parameters.AddWithValue("id", batchId);
+        var raw = await cmd.ExecuteScalarAsync(ct).ConfigureAwait(false) as string;
+        if (string.IsNullOrWhiteSpace(raw)) return null;
+        return ActorStateCodec.DeserializeBatch(raw);
+    }
+
     public async Task<IAsyncDisposable> AcquireDistributedLockAsync(
         string actorName,
         string key,
         CancellationToken ct = default)
     {
-        var lockKey = $"autoorg:actor:{actorName}:{key}";
-        var (conn, slot) = await _db.OpenLockConnectionAsync(ct).ConfigureAwait(false);
-        try
-        {
-            await using var cmd = new NpgsqlCommand("SELECT pg_advisory_lock(hashtext(@k))", conn);
-            cmd.Parameters.AddWithValue("k", lockKey);
-            await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
-            return new PgAdvisoryLockHandle(conn, slot, lockKey);
-        }
-        catch
-        {
-            await conn.DisposeAsync().ConfigureAwait(false);
-            slot.Dispose();
-            throw;
-        }
+        var handle = await PostgresTurnLock.AcquireAsync(_db, "actor", actorName, key, ct).ConfigureAwait(false);
+        return new LockedActor(handle, actorName, key);
     }
 
-    private sealed class PgAdvisoryLockHandle(NpgsqlConnection conn, PostgresPoolBudget.LockSlot slot, string lockKey) : IAsyncDisposable
+    private sealed class LockedActor(PostgresTurnLock handle, string actorName, string key) : IActorTurn
     {
-        public async ValueTask DisposeAsync()
-        {
-            try
-            {
-                await using var cmd = new NpgsqlCommand("SELECT pg_advisory_unlock(hashtext(@k))", conn);
-                cmd.Parameters.AddWithValue("k", lockKey);
-                await cmd.ExecuteNonQueryAsync().ConfigureAwait(false);
-            }
-            catch { /* connection close releases session advisory lock automatically */ }
-            finally
-            {
-                await conn.DisposeAsync().ConfigureAwait(false);
-                slot.Dispose();
-            }
-        }
+        public Task CommitAsync(ActorInstanceState state, ActorDeliveryBatch? batch, CancellationToken ct)
+            => PostgresActorStateStore.CommitAsync(handle.Connection, actorName, key, state, batch, ct);
+        public ValueTask DisposeAsync() => handle.DisposeAsync();
     }
 
     public async Task<IReadOnlyList<ActorPersistedEntry>> LoadAllAsync(
@@ -699,7 +760,8 @@ public sealed class PostgresActorStateStore : IActorStateStore
     {
         var list = new List<ActorPersistedEntry>();
         await using var conn = await _db.OpenConnectionAsync(ct).ConfigureAwait(false);
-        await using var cmd = new NpgsqlCommand("SELECT payload_json::text FROM autoorg_actors", conn);
+        await using var cmd = new NpgsqlCommand("SELECT payload_json::text FROM autoorg_actors WHERE actor_name = ANY(@actors)", conn);
+        cmd.Parameters.AddWithValue("actors", actors.Keys.ToArray());
         await using var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
         while (await r.ReadAsync(ct).ConfigureAwait(false))
         {
@@ -777,8 +839,14 @@ public sealed class PostgresActorStateStore : IActorStateStore
         ActorDeliveryBatch? batch = null,
         CancellationToken ct = default)
     {
-        var payload = ActorStateCodec.SerializeEntry(new(actorName, key, state, batch is null ? [] : [batch]));
         await using var conn = await _db.OpenConnectionAsync(ct).ConfigureAwait(false);
+        await CommitAsync(conn, actorName, key, state, batch, ct).ConfigureAwait(false);
+    }
+
+    private static async Task CommitAsync(NpgsqlConnection conn, string actorName, string key,
+        ActorInstanceState state, ActorDeliveryBatch? batch, CancellationToken ct)
+    {
+        var payload = ActorStateCodec.SerializeEntry(new(actorName, key, state, batch is null ? [] : [batch]));
         await using var cmd = new NpgsqlCommand("""
             INSERT INTO autoorg_actors (actor_name, actor_key, payload_json, updated_at)
             VALUES (@a, @k, @p::jsonb, NOW())
@@ -1050,6 +1118,11 @@ public sealed class PostgresAgentThreadStore : IAgentThreadStore
     public async Task<JsonElement?> LoadAsync(string agentName, string threadKey, CancellationToken ct = default)
     {
         await using var conn = await _db.OpenConnectionAsync(ct).ConfigureAwait(false);
+        return await LoadAsync(conn, agentName, threadKey, ct).ConfigureAwait(false);
+    }
+
+    private async Task<JsonElement?> LoadAsync(NpgsqlConnection conn, string agentName, string threadKey, CancellationToken ct)
+    {
         await using var cmd = new NpgsqlCommand(
             "SELECT session_json::text, saved_at FROM autoorg_threads WHERE agent_name = @a AND thread_key = @k", conn);
         cmd.Parameters.AddWithValue("a", agentName);
@@ -1061,7 +1134,7 @@ public sealed class PostgresAgentThreadStore : IAgentThreadStore
         if (_ttl is { } ttl && DateTimeOffset.UtcNow - savedAt > ttl)
         {
             await r.DisposeAsync().ConfigureAwait(false);
-            await DeleteAsync(agentName, threadKey, ct).ConfigureAwait(false);
+            await DeleteAsync(conn, agentName, threadKey, ct).ConfigureAwait(false);
             return null;
         }
         using var doc = JsonDocument.Parse(json);
@@ -1071,6 +1144,11 @@ public sealed class PostgresAgentThreadStore : IAgentThreadStore
     public async Task SaveAsync(string agentName, string threadKey, JsonElement serializedSession, CancellationToken ct = default)
     {
         await using var conn = await _db.OpenConnectionAsync(ct).ConfigureAwait(false);
+        await SaveAsync(conn, agentName, threadKey, serializedSession, ct).ConfigureAwait(false);
+    }
+
+    private static async Task SaveAsync(NpgsqlConnection conn, string agentName, string threadKey, JsonElement serializedSession, CancellationToken ct)
+    {
         await using var cmd = new NpgsqlCommand("""
             INSERT INTO autoorg_threads (agent_name, thread_key, session_json, saved_at)
             VALUES (@a, @k, @s::jsonb, NOW())
@@ -1102,6 +1180,11 @@ public sealed class PostgresAgentThreadStore : IAgentThreadStore
     public async Task DeleteAsync(string agentName, string threadKey, CancellationToken ct = default)
     {
         await using var conn = await _db.OpenConnectionAsync(ct).ConfigureAwait(false);
+        await DeleteAsync(conn, agentName, threadKey, ct).ConfigureAwait(false);
+    }
+
+    private static async Task DeleteAsync(NpgsqlConnection conn, string agentName, string threadKey, CancellationToken ct)
+    {
         await using var cmd = new NpgsqlCommand("DELETE FROM autoorg_threads WHERE agent_name = @a AND thread_key = @k", conn);
         cmd.Parameters.AddWithValue("a", agentName);
         cmd.Parameters.AddWithValue("k", threadKey);
@@ -1110,40 +1193,26 @@ public sealed class PostgresAgentThreadStore : IAgentThreadStore
 
     public async Task<IAsyncDisposable> AcquireDistributedLockAsync(string agentName, string threadKey, CancellationToken ct = default)
     {
-        var lockKey = $"autoorg:thread:{agentName}:{threadKey}";
-        var (conn, slot) = await _db.OpenLockConnectionAsync(ct).ConfigureAwait(false);
-        try
-        {
-            await using var cmd = new NpgsqlCommand("SELECT pg_advisory_lock(hashtext(@k))", conn);
-            cmd.Parameters.AddWithValue("k", lockKey);
-            await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
-            return new PgThreadAdvisoryLockHandle(conn, slot, lockKey);
-        }
-        catch
-        {
-            await conn.DisposeAsync().ConfigureAwait(false);
-            slot.Dispose();
-            throw;
-        }
+        var handle = await PostgresTurnLock.AcquireAsync(_db, "thread", agentName, threadKey, ct).ConfigureAwait(false);
+        return new LockedThread(this, handle, agentName, threadKey);
     }
 
-    private sealed class PgThreadAdvisoryLockHandle(NpgsqlConnection conn, PostgresPoolBudget.LockSlot slot, string lockKey) : IAsyncDisposable
+    private sealed class LockedThread(PostgresAgentThreadStore store, PostgresTurnLock handle, string agent, string key) : IThreadTurn
     {
-        public async ValueTask DisposeAsync()
+        private string Namespace(string name) => name == agent || name == $"__agent_processed__:{agent}"
+            ? name : throw new InvalidOperationException("Thread namespace does not belong to this turn.");
+        public Task<JsonElement?> LoadAsync(string name, CancellationToken ct)
+            => store.LoadAsync(handle.Connection, Namespace(name), key, ct);
+        public Task SaveAsync(string name, JsonElement session, CancellationToken ct)
+            => PostgresAgentThreadStore.SaveAsync(handle.Connection, Namespace(name), key, session, ct);
+        public async Task SaveWithProcessedAsync(string name, JsonElement session, JsonElement processed, CancellationToken ct)
         {
-            try
-            {
-                await using var cmd = new NpgsqlCommand("SELECT pg_advisory_unlock(hashtext(@k))", conn);
-                cmd.Parameters.AddWithValue("k", lockKey);
-                await cmd.ExecuteNonQueryAsync().ConfigureAwait(false);
-            }
-            catch { /* connection close releases session advisory lock automatically */ }
-            finally
-            {
-                await conn.DisposeAsync().ConfigureAwait(false);
-                slot.Dispose();
-            }
+            await using var tx = await handle.Connection.BeginTransactionAsync(ct).ConfigureAwait(false);
+            await SaveAsync(name, session, ct).ConfigureAwait(false);
+            await SaveAsync($"__agent_processed__:{name}", processed, ct).ConfigureAwait(false);
+            await tx.CommitAsync(ct).ConfigureAwait(false);
         }
+        public ValueTask DisposeAsync() => handle.DisposeAsync();
     }
 }
 
@@ -1756,6 +1825,7 @@ public sealed class PostgresInboxStore : IInboxStore, IDisposable
                 scope TEXT PRIMARY KEY,
                 secret BYTEA NOT NULL
             );
+            ALTER TABLE autoorg_inbox_scopes ADD COLUMN IF NOT EXISTS retired BOOLEAN NOT NULL DEFAULT FALSE;
             """);
     }
 
@@ -1886,12 +1956,28 @@ public sealed class PostgresInboxStore : IInboxStore, IDisposable
                 _scopeDepth[scope] = (cached.Count + 1, cached.At);
     }
 
-    public async Task<InboxAdmitResult> TryAdmitAsync(InboxEntry entry, InboxLimits limits, CancellationToken ct = default)
+    private static async Task<bool> LockActiveScopeAsync(NpgsqlConnection conn, NpgsqlTransaction tx, string scope, CancellationToken ct)
+    {
+        // Concurrent writers share the lock until commit. Retirement updates the row before purging.
+        await using var active = Cmd("SELECT NOT retired FROM autoorg_inbox_scopes WHERE scope=@s FOR SHARE",
+            conn, tx, ("s", scope));
+        return await active.ExecuteScalarAsync(ct).ConfigureAwait(false) is true;
+    }
+
+    public Task<InboxAdmitResult> TryAdmitAsync(InboxEntry entry, InboxLimits limits, CancellationToken ct = default)
+        => AdmitAsync(entry, limits, requireActiveScope: false, ct);
+
+    public Task<InboxAdmitResult> TryAdmitToActiveScopeAsync(InboxEntry entry, InboxLimits limits, CancellationToken ct = default)
+        => AdmitAsync(entry, limits, requireActiveScope: true, ct);
+
+    private async Task<InboxAdmitResult> AdmitAsync(InboxEntry entry, InboxLimits limits, bool requireActiveScope, CancellationToken ct)
     {
         for (var attempt = 0; ; attempt++)
         {
             await using var conn = await _db.OpenConnectionAsync(ct).ConfigureAwait(false);
             await using var tx = await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
+            if (requireActiveScope && !await LockActiveScopeAsync(conn, tx, entry.Scope, ct).ConfigureAwait(false))
+                throw new InvalidOperationException("Inbox scope is missing or retired.");
             var lane = await EnsureLaneAsync(conn, tx, entry.Scope, entry.LaneKey, ct).ConfigureAwait(false);
             var laneDepth = lane.Tail >= lane.Head ? lane.Tail - lane.Head + 1 : 0;
             var scopeDepth = await ScopeDepthAsync(conn, tx, entry.Scope, ct, limits.ExactDepth).ConfigureAwait(false);
@@ -1940,9 +2026,9 @@ public sealed class PostgresInboxStore : IInboxStore, IDisposable
         if (max <= 0) return [];
         return await TxAsync(async (conn, tx) =>
         {
-            var picked = new List<(string Lane, long Head)>();
+            var picked = new List<(string Lane, long Head, string EnvelopeId)>();
             await using (var pick = Cmd($"""
-                SELECT l.lane_key, l.head_seq FROM autoorg_inbox_lanes l
+                SELECT l.lane_key, l.head_seq, e.envelope_id FROM autoorg_inbox_lanes l
                 JOIN autoorg_inbox_entries e ON e.scope = l.scope AND e.lane_key = l.lane_key AND e.lane_seq = l.head_seq
                 WHERE l.scope=@s AND (@lk IS NULL OR l.lane_key=@lk)
                   AND NOT l.blocked AND l.ready_at <= NOW() AND (l.claimed_until IS NULL OR l.claimed_until < NOW())
@@ -1953,10 +2039,10 @@ public sealed class PostgresInboxStore : IInboxStore, IDisposable
                 """, conn, tx, "lk", laneKey, ("s", scope), ("open", OpenStatuses),
                 ("excluded", (excludedTargets ?? []).ToArray()), ("n", max)))
             await using (var r = await pick.ExecuteReaderAsync(ct).ConfigureAwait(false))
-                while (await r.ReadAsync(ct).ConfigureAwait(false)) picked.Add((r.GetString(0), r.GetInt64(1)));
+                while (await r.ReadAsync(ct).ConfigureAwait(false)) picked.Add((r.GetString(0), r.GetInt64(1), r.GetString(2)));
 
-            var result = new List<InboxClaim>();
-            foreach (var (lane, head) in picked)
+            var result = new List<InboxClaim>(picked.Count);
+            foreach (var (lane, head, envelopeId) in picked)
             {
                 long epoch;
                 await using (var upd = Cmd($"""
@@ -1964,10 +2050,6 @@ public sealed class PostgresInboxStore : IInboxStore, IDisposable
                     WHERE scope=@s AND lane_key=@l RETURNING epoch
                     """, conn, tx, ("s", scope), ("l", lane), ("o", owner), ("ms", PostgresLeaseStore.LeaseMs(lease))))
                     epoch = (long)(await upd.ExecuteScalarAsync(ct).ConfigureAwait(false))!;
-                string envelopeId;
-                await using (var find = Cmd("SELECT envelope_id FROM autoorg_inbox_entries WHERE scope=@s AND lane_key=@l AND lane_seq=@seq",
-                    conn, tx, ("s", scope), ("l", lane), ("seq", head)))
-                    envelopeId = (string)(await find.ExecuteScalarAsync(ct).ConfigureAwait(false))!;
                 var entry = (await LoadEntryAsync(conn, tx, scope, envelopeId, forUpdate: true, ct).ConfigureAwait(false))!;
                 var leased = entry with { Status = InboxStatus.Leased, Attempts = entry.Attempts + 1, NextAttemptAtUtc = null };
                 await WriteEntryAsync(conn, tx, leased, ct).ConfigureAwait(false);
@@ -2217,10 +2299,25 @@ public sealed class PostgresInboxStore : IInboxStore, IDisposable
     public async Task AppendOutputAsync(string scope, InboxOutput output, CancellationToken ct = default)
     {
         await using var conn = await _db.OpenConnectionAsync(ct).ConfigureAwait(false);
+        await InsertOutputAsync(conn, null, scope, output, ct).ConfigureAwait(false);
+    }
+
+    public Task AppendOutputToActiveScopeAsync(string scope, InboxOutput output, CancellationToken ct = default)
+        => TxAsync(async (conn, tx) =>
+        {
+            // Recovery can emit before this incarnation has issued its first receipt.
+            await EnsureScopeAsync(conn, tx, scope, ct).ConfigureAwait(false);
+            if (!await LockActiveScopeAsync(conn, tx, scope, ct).ConfigureAwait(false)) return false;
+            await InsertOutputAsync(conn, tx, scope, output, ct).ConfigureAwait(false);
+            return true;
+        }, ct);
+
+    private static async Task InsertOutputAsync(NpgsqlConnection conn, NpgsqlTransaction? tx, string scope, InboxOutput output, CancellationToken ct)
+    {
         await using var cmd = Cmd("""
             INSERT INTO autoorg_inbox_outputs (scope, envelope_id, correlation_id, output_json, emitted_at, root_envelope_id)
             VALUES (@s, @e, @c, @j::jsonb, @t, @root) ON CONFLICT (scope, envelope_id) DO NOTHING
-            """, conn, null, "root", output.RootEnvelopeId, ("s", scope), ("e", output.EnvelopeId), ("c", output.CorrelationId),
+            """, conn, tx, "root", output.RootEnvelopeId, ("s", scope), ("e", output.EnvelopeId), ("c", output.CorrelationId),
             ("j", InboxEntryCodec.SerializeOutput(output)), ("t", Ts(output.EmittedAtUtc)));
         await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
     }
@@ -2280,30 +2377,55 @@ public sealed class PostgresInboxStore : IInboxStore, IDisposable
     }
 
     public Task<int> DeleteScopeAsync(string scope, CancellationToken ct = default)
+        => PurgeScopeAsync(scope, retire: false, ct);
+
+    public Task<int> RetireScopeAsync(string scope, CancellationToken ct = default)
+        => PurgeScopeAsync(scope, retire: true, ct);
+
+    private Task<int> PurgeScopeAsync(string scope, bool retire, CancellationToken ct)
         => TxAsync(async (conn, tx) =>
         {
+            if (retire)
+            {
+                await using var mark = Cmd("""
+                    INSERT INTO autoorg_inbox_scopes (scope, secret, retired) VALUES (@s, ''::bytea, TRUE)
+                    ON CONFLICT (scope) DO UPDATE SET secret = EXCLUDED.secret, retired = TRUE
+                    """, conn, tx, ("s", scope));
+                await mark.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+            }
             int open;
             await using (var count = Cmd("SELECT COUNT(*) FROM autoorg_inbox_entries WHERE scope=@s AND status = ANY(@open)",
                 conn, tx, ("s", scope), ("open", OpenStatuses)))
                 open = Convert.ToInt32(await count.ExecuteScalarAsync(ct).ConfigureAwait(false));
-            foreach (var table in new[] { "autoorg_inbox_entries", "autoorg_inbox_lanes", "autoorg_inbox_outputs", "autoorg_inbox_scopes" })
+            foreach (var table in new[] { "autoorg_inbox_entries", "autoorg_inbox_lanes", "autoorg_inbox_outputs" })
             {
                 await using var del = Cmd($"DELETE FROM {table} WHERE scope=@s", conn, tx, ("s", scope));
                 await del.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+            }
+            if (!retire)
+            {
+                await using var clear = Cmd("DELETE FROM autoorg_inbox_scopes WHERE scope=@s AND NOT retired", conn, tx, ("s", scope));
+                await clear.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
             }
             lock (_scopeDepth) _scopeDepth.Remove(scope);
             await NotifyAsync(conn, tx, scope, ct).ConfigureAwait(false);
             return open;
         }, ct);
 
+    private static async Task EnsureScopeAsync(NpgsqlConnection conn, NpgsqlTransaction? tx, string scope, CancellationToken ct)
+    {
+        await using var ins = Cmd("INSERT INTO autoorg_inbox_scopes (scope, secret) VALUES (@s, @k) ON CONFLICT (scope) DO NOTHING",
+            conn, tx, ("s", scope), ("k", RandomNumberGenerator.GetBytes(32)));
+        await ins.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+    }
+
     public async Task<byte[]> GetScopeSecretAsync(string scope, CancellationToken ct = default)
     {
         await using var conn = await _db.OpenConnectionAsync(ct).ConfigureAwait(false);
-        await using (var ins = Cmd("INSERT INTO autoorg_inbox_scopes (scope, secret) VALUES (@s, @k) ON CONFLICT (scope) DO NOTHING",
-            conn, null, ("s", scope), ("k", RandomNumberGenerator.GetBytes(32))))
-            await ins.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
-        await using var sel = Cmd("SELECT secret FROM autoorg_inbox_scopes WHERE scope=@s", conn, null, ("s", scope));
-        return (byte[])(await sel.ExecuteScalarAsync(ct).ConfigureAwait(false))!;
+        await EnsureScopeAsync(conn, null, scope, ct).ConfigureAwait(false);
+        await using var sel = Cmd("SELECT secret FROM autoorg_inbox_scopes WHERE scope=@s AND NOT retired", conn, null, ("s", scope));
+        return await sel.ExecuteScalarAsync(ct).ConfigureAwait(false) as byte[]
+            ?? throw new InvalidOperationException("Inbox scope is missing or retired.");
     }
 
     public Task StartWakeupListenerAsync(Action<string> onReady, CancellationToken ct = default)

@@ -417,4 +417,4 @@ See `infra/scale-test/orleans-host/Program.cs` for a complete clustered AKS host
 
 - **Stateless agents** (no `thread_by`) have no per-instance state and run on whichever pod handles the turn, reading and writing shared `[memories.*]`.
 - **Stateful agents (`thread_by(key_field)`)** load and save conversation history in `[threads]` (`PostgresAgentThreadStore`, `AzureTable`, or `Cosmos`) on every turn, so subsequent turns move freely across pods.
-- **Concurrent same-key caveat:** `ClusterActorForwarder` routes deterministic actors, while AI agent turns execute locally on the calling pod (with process-local `_threadLocks`). If two requests for the exact same `(AgentName, threadKey)` arrive simultaneously on different pods, route `thread_by` agent traffic through `OrgClusterRouter` or serialize on a shared lock to prevent concurrent thread overwrites.
+- **Concurrent same-key turns:** Agents run on the calling pod. The PostgreSQL thread store serializes each `(AgentName, threadKey)` across pods and [fences writes](./persistence.md) on the lock session. For stores without distributed coordination, route each thread to a single writer.

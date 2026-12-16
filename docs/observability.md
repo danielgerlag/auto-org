@@ -71,6 +71,8 @@ Both runtimes also publish internal delivery, outbox, and cluster-forwarding met
 | `aorg.cluster.forward_timeouts` | counter | | Rendezvous forward HTTP attempts that timed out |
 | `aorg.cascade.depth` | histogram | `org.name` | Maximum hop depth reached by a delivery cascade |
 | `aorg.db.pool_wait` | histogram (s) | | Time spent acquiring a PostgreSQL connection from the pool |
+| `aorg.db.lock_wait` | histogram (s) | `lock.kind` | PostgreSQL advisory lock acquisition attempts, including connection admission and failed waits |
+| `aorg.db.lock_hold` | histogram (s) | `lock.kind` | Time from successful acquisition through local release, including model calls for threaded agents |
 | `aorg.orleans.flush_failures` | counter | `org.name`, `org.actor`, `effect.kind` | Orleans grain outbox flush failures |
 
 Each hop is wrapped in an `org.delivery` span. When a cascade's hop depth exceeds the bundle's verified `MaxMailboxes` bound, the runtime records a `CASCADE_BOUND_EXCEEDED` flight event.
@@ -164,4 +166,16 @@ Stop and remove containers when finished:
 
 ```bash
 docker compose -f infra/docker-compose.emulators.yml --profile cosmos down -v
+```
+
+### Foundry model integration with llm-mock
+
+The emulator suite runs the same Foundry-backed agent in .NET and Python using a pinned, local [llm-mock](https://llm-mock.dev/) container. Its test-only gateway requests a tool call on the first model request and lets the follow-up complete normally. The agent's tool emits a message to an actor, and both tests check the actor's output. No hosted LLM or real API key is needed.
+
+Run just these tests from the repository root:
+
+```bash
+docker compose -f infra/docker-compose.emulators.yml up -d --wait llm-mock-gateway
+AUTOORG_RUN_EMULATORS=1 dotnet test tests/AutoOrg.Tests/AutoOrg.Tests.csproj --filter FullyQualifiedName~LlmMockIntegrationTests
+AUTOORG_RUN_EMULATORS=1 python -m pytest src/langgraph/tests/test_llm_mock_integration.py
 ```

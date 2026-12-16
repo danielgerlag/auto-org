@@ -1,0 +1,31 @@
+org Transfer version "1.0.0" {
+  msg Debit(id: Id, destination: Id, amount: Int)
+  msg Credit(id: Id, amount: Int)
+
+  actor Sender keyed_by(id: Id) {
+    state { debited: Int = 0 }
+    on d: Debit from Client {
+      require d.amount > 0
+      require debited <= 2147483647 - d.amount
+      debited = debited + d.amount
+      emit Credit(d.destination, d.amount) -> Receiver
+    }
+  }
+
+  actor Receiver keyed_by(id: Id) {
+    state { credited: Int = 0 }
+    on c: Credit from Sender | Receiver {
+      if c.amount > 0 && credited <= 2147483647 - c.amount {
+        credited = credited + c.amount
+      } else {
+        emit Credit(id, c.amount) -> Receiver
+      }
+    }
+  }
+
+  verify Ledger {
+    bounds { AutoDomains: {false} Id: {"one", "two"} Int: {1, 2} MaxWorldInputsPerKey: {1} }
+    world_emit Client: Debit -> Sender
+    conservation Balanced: sum(Sender.debited) == sum(Receiver.credited) + in_transit(Credit.amount)
+  }
+}

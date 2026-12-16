@@ -1,11 +1,13 @@
 """PostgreSQL and pgvector persistence backends for `autoorg-langgraph` (`[postgres]` extra)."""
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
+import logging
 import math
 import re
 import time
@@ -30,13 +32,63 @@ def _import_psycopg():
         raise ImportError("PostgreSQL backend requires [postgres] extra: pip install 'autoorg-langgraph[postgres]'") from exc
 
 
+def _record_duration(record: Callable[..., None], started: float, *tags: str) -> None:
+    try:
+        record(time.monotonic() - started, *tags)
+    except Exception:
+        logging.getLogger(__name__).warning("PostgreSQL metric listener failed", exc_info=True)
+
+
 def _open_pg_conn(psycopg_mod: Any, conn_str: str, autocommit: bool = False) -> Any:
     from ..telemetry import delivery_metrics
+    metrics = delivery_metrics()
     t0 = time.monotonic()
     try:
         return psycopg_mod.connect(conn_str, autocommit=autocommit)
     finally:
-        delivery_metrics().record_db_pool_wait(time.monotonic() - t0)
+        _record_duration(metrics.record_db_pool_wait, t0)
+
+
+class _TurnSessions:
+    def __init__(self, kind: str, driver: Any, dsn: str) -> None:
+        self._kind = kind
+        self._driver = driver
+        self._dsn = dsn
+        self._held: ContextVar[dict[tuple[str, str], Any]] = ContextVar("postgres_turns", default={})
+
+    @contextmanager
+    def acquire(self, name: str, key: str):
+        from ..telemetry import delivery_metrics
+        metrics = delivery_metrics()
+        started = time.monotonic()
+        conn = None
+        acquired = None
+        try:
+            try:
+                conn = _open_pg_conn(self._driver, self._dsn, autocommit=True)
+                conn.execute("SELECT pg_advisory_lock(hashtext(%s))", (f"autoorg:{self._kind}:{name}:{key}",))
+                acquired = time.monotonic()
+            finally:
+                _record_duration(metrics.record_db_lock_wait, started, self._kind)
+            held = {**self._held.get(), (name, key): conn}
+            if self._kind == "thread":
+                held[(f"__agent_processed__:{name}", key)] = conn
+            token = self._held.set(held)
+            try:
+                yield
+            finally:
+                self._held.reset(token)
+        finally:
+            # These are unpooled psycopg sessions: close releases the lock even on failure.
+            if conn is not None:
+                conn.close()
+            if acquired is not None:
+                _record_duration(metrics.record_db_lock_hold, acquired, self._kind)
+
+    def connection(self, name: str, key: str):
+        conn = self._held.get().get((name, key))
+        # A broken session must fail the write, never reconnect behind the lock holder.
+        return nullcontext(conn) if conn is not None else _open_pg_conn(self._driver, self._dsn, autocommit=True)
 
 
 def _deterministic_local_vector(text: str, dims: int) -> list[float]:
@@ -65,6 +117,7 @@ class PostgresActorStateStore(ActorStateStore):
     def __init__(self, connection_string: str) -> None:
         self._psycopg = _import_psycopg()
         self._conn_str = connection_string
+        self._turns = _TurnSessions("actor", self._psycopg, connection_string)
         with _open_pg_conn(self._psycopg, self._conn_str, autocommit=True) as conn:
             conn.execute(
                 """
@@ -97,7 +150,7 @@ class PostgresActorStateStore(ActorStateStore):
         return [_deserialize_entry(json.loads(raw_json)) for (raw_json,) in rows]
 
     def load_one(self, actor_name: str, key: str) -> PersistedActorEntry | None:
-        with _open_pg_conn(self._psycopg, self._conn_str) as conn:
+        with self._turns.connection(actor_name, key) as conn:
             row = conn.execute(
                 "SELECT payload_json::text FROM autoorg_actors WHERE actor_name = %s AND actor_key = %s",
                 (actor_name, key),
@@ -106,21 +159,8 @@ class PostgresActorStateStore(ActorStateStore):
             return None
         return _deserialize_entry(json.loads(row[0]))
 
-    @contextmanager
     def acquire_distributed_lock(self, actor_name: str, key: str):
-        lock_key = f"autoorg:actor:{actor_name}:{key}"
-        conn = _open_pg_conn(self._psycopg, self._conn_str, autocommit=True)
-        try:
-            conn.execute("SELECT pg_advisory_lock(hashtext(%s))", (lock_key,))
-            try:
-                yield
-            finally:
-                try:
-                    conn.execute("SELECT pg_advisory_unlock(hashtext(%s))", (lock_key,))
-                except Exception:
-                    pass
-        finally:
-            conn.close()
+        return self._turns.acquire(actor_name, key)
 
     def load_stale_pending_outboxes(self, min_age_seconds: float = 3.0) -> list[PersistedActorEntry]:
         entries: list[PersistedActorEntry] = []
@@ -166,7 +206,7 @@ class PostgresActorStateStore(ActorStateStore):
 
     def commit(self, actor_name: str, key: str, state: ActorInstanceState, batch: dict[str, Any] | None) -> None:
         payload = serialize_actor_entry(PersistedActorEntry(actor_name, key, state, [batch] if batch else []))
-        with _open_pg_conn(self._psycopg, self._conn_str) as conn:
+        with self._turns.connection(actor_name, key) as conn:
             conn.execute(
                 """
                 INSERT INTO autoorg_actors (actor_name, actor_key, payload_json, updated_at)
@@ -286,6 +326,7 @@ class PostgresThreadStore(ThreadStore):
     def __init__(self, connection_string: str, ttl_hours: float | None = None) -> None:
         self._psycopg = _import_psycopg()
         self._conn_str = connection_string
+        self._turns = _TurnSessions("thread", self._psycopg, connection_string)
         self._ttl = timedelta(hours=ttl_hours) if ttl_hours else None
         self.backend_description = f"postgres (ttl={ttl_hours}h)" if ttl_hours else "postgres"
         with _open_pg_conn(self._psycopg, self._conn_str, autocommit=True) as conn:
@@ -301,18 +342,11 @@ class PostgresThreadStore(ThreadStore):
                 """
             )
 
-    @contextmanager
     def acquire_distributed_lock(self, agent_name: str, thread_key: str):
-        lock_key = f"autoorg:thread:{agent_name}:{thread_key}"
-        with _open_pg_conn(self._psycopg, self._conn_str, autocommit=True) as conn:
-            conn.execute("SELECT pg_advisory_lock(hashtext(%s))", (lock_key,))
-            try:
-                yield
-            finally:
-                conn.execute("SELECT pg_advisory_unlock(hashtext(%s))", (lock_key,))
+        return self._turns.acquire(agent_name, thread_key)
 
     def load(self, agent_name: str, thread_key: str) -> list[dict[str, Any]] | None:
-        with _open_pg_conn(self._psycopg, self._conn_str, autocommit=True) as conn:
+        with self._turns.connection(agent_name, thread_key) as conn:
             row = conn.execute(
                 "SELECT session_json::text, saved_at FROM autoorg_threads WHERE agent_name = %s AND thread_key = %s",
                 (agent_name, thread_key),
@@ -327,21 +361,30 @@ class PostgresThreadStore(ThreadStore):
             return parsed["history"] if isinstance(parsed, dict) and "history" in parsed else parsed
 
     def save(self, agent_name: str, thread_key: str, history: list[dict[str, Any]]) -> None:
-        payload = json.dumps({"history": history})
-        with _open_pg_conn(self._psycopg, self._conn_str, autocommit=True) as conn:
-            conn.execute(
-                """
-                INSERT INTO autoorg_threads (agent_name, thread_key, session_json, saved_at)
-                VALUES (%s, %s, %s::jsonb, NOW())
-                ON CONFLICT (agent_name, thread_key) DO UPDATE SET
-                    session_json = EXCLUDED.session_json,
-                    saved_at = NOW()
-                """,
-                (agent_name, thread_key, payload),
-            )
+        with self._turns.connection(agent_name, thread_key) as conn:
+            self._save(conn, agent_name, thread_key, history)
+
+    def save_with_processed(self, agent_name: str, thread_key: str, history: list[dict[str, Any]],
+                            processed: list[dict[str, Any]]) -> None:
+        with self._turns.connection(agent_name, thread_key) as conn, conn.transaction():
+            self._save(conn, agent_name, thread_key, history)
+            self._save(conn, f"__agent_processed__:{agent_name}", thread_key, processed)
+
+    @staticmethod
+    def _save(conn: Any, agent_name: str, thread_key: str, history: list[dict[str, Any]]) -> None:
+        conn.execute(
+            """
+            INSERT INTO autoorg_threads (agent_name, thread_key, session_json, saved_at)
+            VALUES (%s, %s, %s::jsonb, NOW())
+            ON CONFLICT (agent_name, thread_key) DO UPDATE SET
+                session_json = EXCLUDED.session_json,
+                saved_at = NOW()
+            """,
+            (agent_name, thread_key, json.dumps({"history": history})),
+        )
 
     def delete(self, agent_name: str, thread_key: str) -> None:
-        with _open_pg_conn(self._psycopg, self._conn_str, autocommit=True) as conn:
+        with self._turns.connection(agent_name, thread_key) as conn:
             conn.execute(
                 "DELETE FROM autoorg_threads WHERE agent_name = %s AND thread_key = %s",
                 (agent_name, thread_key),

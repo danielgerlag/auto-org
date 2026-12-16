@@ -101,6 +101,7 @@ public sealed class AorgLspServerTests
                 bounds { Id: {"T1"} amount: {50, 250} MaxMailboxes: {3} MaxAgentSteps: {1} }
                 world_emit Customer : Pay -> PayActor
                 invariant ManagerOver100: always forall p in PayActor: (p.paid && p.amount > 100) implies (Manager in p.approvals)
+                conservation Ledger: sum(PayActor.amount) == in_transit(Pay.amount)
               }
             }
             """;
@@ -123,6 +124,9 @@ public sealed class AorgLspServerTests
         using (var diag = await ReadFrameAsync(rx))
         {
             var diags = diag.RootElement.GetProperty("params").GetProperty("diagnostics").EnumerateArray().ToList();
+            var hint = Assert.Single(diags, d => d.GetProperty("code").GetString() == "AORG_INDUCTION");
+            Assert.Equal(3, hint.GetProperty("severity").GetInt32());
+            Assert.Contains("V.Ledger was not checked", hint.GetProperty("message").GetString());
             var violation = Assert.Single(diags, d => d.GetProperty("code").GetString() == "AORG_VERIFY");
             Assert.Equal(1, violation.GetProperty("severity").GetInt32());
             Assert.Equal(14, violation.GetProperty("range").GetProperty("start").GetProperty("line").GetInt32());
@@ -143,6 +147,41 @@ public sealed class AorgLspServerTests
     }
 
     [Fact]
+    public async Task LspServer_ReportsUncheckedConservationOnOpenAndEditWithoutModelChecking()
+    {
+        const string spec = """
+            org Ledger {
+              actor A { state { x: Int = 0 } }
+              verify V { conservation Balance: sum(A.x) == sum(A.x) }
+            }
+            """;
+        const string uri = "file:///tmp/editor-ledger.aorg";
+        var c2s = new Pipe();
+        var s2c = new Pipe();
+        var server = new AorgLspServer(c2s.Reader.AsStream(), s2c.Writer.AsStream());
+        var run = Task.Run(() => server.RunAsync());
+        var tx = c2s.Writer.AsStream();
+        var rx = s2c.Reader.AsStream();
+        await SendFrameAsync(tx, new { jsonrpc = "2.0", id = 1, method = "initialize",
+            @params = new { initializationOptions = new { verifyOnSave = false } } });
+        using (await ReadFrameAsync(rx)) { }
+        await SendFrameAsync(tx, new { jsonrpc = "2.0", method = "textDocument/didOpen",
+            @params = new { textDocument = new { uri, version = 1, text = spec } } });
+        await SendFrameAsync(tx, new { jsonrpc = "2.0", method = "textDocument/didChange",
+            @params = new { textDocument = new { uri, version = 2 },
+                contentChanges = new[] { new { text = spec.Replace("Balance", "Edited") } } } });
+        foreach (var name in new[] { "Balance", "Edited" })
+        {
+            using var frame = await ReadFrameAsync(rx);
+            var diagnostics = frame.RootElement.GetProperty("params").GetProperty("diagnostics").EnumerateArray();
+            var hint = Assert.Single(diagnostics, d => d.GetProperty("code").GetString() == "AORG_INDUCTION");
+            Assert.Contains($"V.{name} was not checked", hint.GetProperty("message").GetString());
+        }
+        await SendFrameAsync(tx, new { jsonrpc = "2.0", method = "exit" });
+        await run;
+    }
+
+    [Fact]
     public async Task LspServer_CapsTheModelCheckAtTheEditorBudget_EvenWhenTheSpecAllowsMore()
     {
         // `MaxStates` used to replace the editor budget, so this spec ran 300000 states inside the request loop.
@@ -158,6 +197,7 @@ public sealed class AorgLspServerTests
                 world_emit W : Add -> A
                 invariant Ok: always forall a in A: a.c == a.c
               }
+              verify Ledger { conservation Balanced: sum(A.c) == sum(A.c) }
             }
             """;
         var c2s = new Pipe();
@@ -182,6 +222,7 @@ public sealed class AorgLspServerTests
             var message = limit.GetProperty("message").GetString();
             Assert.Contains($"truncated at {AorgLspServer.EditorMaxStates} states", message);
             Assert.Contains("MaxStates 300000", message);
+            Assert.Contains("aorg verify <spec.aorg> --backend induction", message);
         }
 
         await SendFrameAsync(tx, new { jsonrpc = "2.0", method = "exit" });

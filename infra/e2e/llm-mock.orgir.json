@@ -1,0 +1,267 @@
+{
+  "bundleVersion": "1.0",
+  "orgName": "LlmMockE2E",
+  "orgVersion": "0.1.0",
+  "contractSha256": "54a5fd44ce14a0808e8386ac9122d04bf2a5a40126413b4397be015dd7bf16fe",
+  "lawSha256": "901fc9a57c5aca9de278f594da68d396d81712a85fce2d8248bb944020f1b9e6",
+  "attestation": {
+    "tier": "dev_bfs",
+    "passed": true,
+    "exploredStates": 5,
+    "transitionsExplored": 4,
+    "propertiesProved": [],
+    "verifierVersion": "aorg-verify/0.1.0-preview.5\u002Be69de4f6edb3e443a549b83e347ba278ed574930\u002Bbfs",
+    "certificate": {
+      "schema": "https://auto-org.dev/proof-certificate/v1",
+      "orgName": "LlmMockE2E",
+      "orgVersion": "0.1.0",
+      "contractSha256": "54a5fd44ce14a0808e8386ac9122d04bf2a5a40126413b4397be015dd7bf16fe",
+      "lawSha256": "901fc9a57c5aca9de278f594da68d396d81712a85fce2d8248bb944020f1b9e6",
+      "irSha256": "54707187782bcceb4db2567ee47df03d8387fc5023c4c9895f4f38aab5e7af53",
+      "abstractionSha256": "8d71737da5a5c1c14795e2b5f832fab16ee58c0d13da4dff29bd7ed78578b0f9",
+      "tier": "dev_bfs",
+      "engine": "bfs",
+      "exhaustive": true,
+      "passed": true,
+      "verifier": {
+        "tool": "aorg-verify",
+        "version": "0.1.0-preview.5\u002Be69de4f6edb3e443a549b83e347ba278ed574930",
+        "assemblySha256": "7d2bd664b914a78841eb65e3a32e33359b1ae18a5611eb2257e7783ec230a1f3"
+      },
+      "bounds": [
+        {
+          "verify": "LlmMockFlow",
+          "bounds": {
+            "MaxAgentSteps": [
+              "1"
+            ],
+            "MaxMailboxes": [
+              "2"
+            ],
+            "prompt": [
+              "hello"
+            ],
+            "reply": [
+              "mock"
+            ]
+          },
+          "externalEmits": [
+            "Client:Ask-\u003EReplyAgent"
+          ],
+          "invariants": [],
+          "temporals": [],
+          "autoDomains": true,
+          "derivedDomains": {
+            "msg:Ask.prompt": "{\u0022hello\u0022}",
+            "msg:ModelReply.reply": "{\u0022mock\u0022}"
+          },
+          "reductions": [],
+          "limitsHit": [],
+          "actorKeyCounts": {
+            "ResultActor": 1
+          },
+          "effectiveLimits": {
+            "MaxStates": "200000",
+            "MaxMailboxes": "2",
+            "MaxAgentSteps": "1",
+            "MaxRepeatTicks": "2",
+            "MaxWorldInputsPerKey": "2",
+            "MaxAgentEmitsPerActivation": "2",
+            "AgentKeyPinning": "True",
+            "AgentStepCostUsd": "0.25",
+            "AgentStepTokens": "1000"
+          },
+          "unprotectedOperations": []
+        }
+      ],
+      "coverage": {
+        "verifyBlocks": 1,
+        "propertiesChecked": 0,
+        "propertiesProved": 0,
+        "exploredStates": 5,
+        "transitionsExplored": 4,
+        "decisionsTotal": 0,
+        "decisionsProved": 0,
+        "decisionsSkipped": 0,
+        "truncated": false,
+        "vacuousProperties": [],
+        "unreachableHandlers": []
+      },
+      "properties": [],
+      "engines": [
+        {
+          "name": "bfs",
+          "required": true,
+          "completed": true,
+          "passed": true,
+          "exhaustive": true,
+          "statesExplored": 5,
+          "transitionsExplored": 4,
+          "decisionsChecked": 0,
+          "decisionsSkipped": 0,
+          "detail": "Exhaustive breadth-first exploration of the declared bounded abstraction (fails closed on state-limit truncation).",
+          "fuzzValidatedFragment": null
+        },
+        {
+          "name": "decision-interval",
+          "required": false,
+          "completed": true,
+          "passed": true,
+          "exhaustive": false,
+          "statesExplored": 0,
+          "transitionsExplored": 0,
+          "decisionsChecked": 0,
+          "decisionsSkipped": 0,
+          "detail": "Threshold-interval completeness and mutual exclusion for unique/first decision tables.",
+          "fuzzValidatedFragment": null
+        }
+      ],
+      "issuedAt": "2026-12-15T23:07:21.4675360\u002B00:00"
+    }
+  },
+  "ir": {
+    "name": "LlmMockE2E",
+    "version": "0.1.0",
+    "enums": [],
+    "messages": [
+      {
+        "name": "Ask",
+        "fields": [
+          {
+            "name": "prompt",
+            "typeName": "Str"
+          }
+        ]
+      },
+      {
+        "name": "ModelReply",
+        "fields": [
+          {
+            "name": "reply",
+            "typeName": "Str"
+          }
+        ]
+      },
+      {
+        "name": "Completed",
+        "fields": [
+          {
+            "name": "reply",
+            "typeName": "Str"
+          }
+        ]
+      }
+    ],
+    "tools": [],
+    "memories": [],
+    "memoryGroups": [],
+    "judges": [],
+    "decisions": [],
+    "roles": [],
+    "actors": [
+      {
+        "name": "ResultActor",
+        "keyBy": null,
+        "stateFields": [],
+        "memoryGroups": [],
+        "handlers": [
+          {
+            "paramName": "r",
+            "msgType": "ModelReply",
+            "allowedSources": [
+              "ReplyAgent"
+            ],
+            "body": [
+              {
+                "$type": "emit",
+                "msgType": "Completed",
+                "args": [
+                  {
+                    "$type": "member",
+                    "target": {
+                      "$type": "ident",
+                      "name": "r"
+                    },
+                    "member": "reply"
+                  }
+                ],
+                "targets": [
+                  "External"
+                ]
+              }
+            ],
+            "handlerKind": "message",
+            "isReentrant": false
+          }
+        ],
+        "isStateless": false,
+        "isReentrant": false
+      }
+    ],
+    "agents": [
+      {
+        "name": "ReplyAgent",
+        "modelTier": "reply",
+        "maxTurns": 4,
+        "memoryGroups": [],
+        "tools": [],
+        "decisions": [],
+        "receives": [
+          "Ask"
+        ],
+        "emits": [
+          {
+            "msgType": "ModelReply",
+            "targets": [
+              "ResultActor"
+            ]
+          }
+        ],
+        "escalatesToRole": "Admin",
+        "directive": "Answer the request by emitting ModelReply.",
+        "privateMemories": [],
+        "threadByField": null,
+        "maxTokens": null,
+        "skills": []
+      }
+    ],
+    "policies": [],
+    "verifications": [
+      {
+        "name": "LlmMockFlow",
+        "bounds": {
+          "prompt": [
+            "hello"
+          ],
+          "reply": [
+            "mock"
+          ],
+          "MaxMailboxes": [
+            2
+          ],
+          "MaxAgentSteps": [
+            1
+          ]
+        },
+        "externalEmits": [
+          {
+            "externalName": "Client",
+            "msgType": "Ask",
+            "targetActor": "ReplyAgent"
+          }
+        ],
+        "invariants": [],
+        "temporals": []
+      }
+    ],
+    "externFns": [],
+    "skills": [],
+    "imports": [],
+    "learnDecls": null,
+    "budgetDecls": null,
+    "domainDecls": null,
+    "worldDecls": null,
+    "migrateDecls": null
+  },
+  "rawSource": "org LlmMockE2E version \u00220.1.0\u0022 {\r\n  msg Ask(prompt: Str)\r\n  msg ModelReply(reply: Str)\r\n  msg Completed(reply: Str)\r\n\r\n  agent ReplyAgent {\r\n    harness { model: tier(\u0022reply\u0022), max_turns: 4 }\r\n    receives: [Ask]\r\n    emits: [ModelReply -\u003E ResultActor]\r\n    directive: \u0022Answer the request by emitting ModelReply.\u0022\r\n  }\r\n\r\n  actor ResultActor {\r\n    on r: ModelReply from ReplyAgent {\r\n      emit Completed(r.reply) -\u003E External\r\n    }\r\n  }\r\n\r\n  verify LlmMockFlow {\r\n    bounds { prompt: {\u0022hello\u0022} reply: {\u0022mock\u0022} MaxMailboxes: {2} MaxAgentSteps: {1} }\r\n    world_emit Client : Ask -\u003E ReplyAgent\r\n  }\r\n}\r\n"
+}

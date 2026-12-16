@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
+using System.Diagnostics.Metrics;
 using System.Text.Json;
 using AutoOrg.Runtime;
 using Npgsql;
@@ -362,15 +363,17 @@ public sealed class PostgresConnectionSource
 {
     private static readonly ConcurrentDictionary<string, PostgresConnectionSource> Cache = new(StringComparer.Ordinal);
     private readonly NpgsqlDataSource _dataSource;
+    private readonly bool _multiplexing;
 
     public PostgresPoolBudget Budget { get; }
     public int MaxPoolSize => Budget.MaxPoolSize;
     public TimeSpan PoolTimeout => Budget.PoolTimeout;
     public int MaxPoolWaiters => Budget.MaxPoolWaiters;
 
-    private PostgresConnectionSource(NpgsqlDataSource dataSource, PostgresPoolBudget budget)
+    private PostgresConnectionSource(NpgsqlDataSource dataSource, PostgresPoolBudget budget, bool multiplexing)
     {
         _dataSource = dataSource;
+        _multiplexing = multiplexing;
         Budget = budget;
     }
 
@@ -382,6 +385,21 @@ public sealed class PostgresConnectionSource
 
     public NpgsqlConnection CreateConnection() => _dataSource.CreateConnection();
 
+    internal static void RecordDuration(Histogram<double> metric, long start, string? kind = null)
+    {
+        // MeterListener callbacks run synchronously, including during connection and lock handoff.
+        try
+        {
+            double seconds = Stopwatch.GetElapsedTime(start).TotalSeconds;
+            if (kind is null) metric.Record(seconds);
+            else metric.Record(seconds, new KeyValuePair<string, object?>("lock.kind", kind));
+        }
+        catch (Exception ex)
+        {
+            Trace.TraceWarning("PostgreSQL metric {0} failed: {1}", metric.Name, ex.Message);
+        }
+    }
+
     public async ValueTask<NpgsqlConnection> OpenConnectionAsync(CancellationToken ct = default)
     {
         using var slot = Budget.AcquireOpenSlot();
@@ -392,7 +410,7 @@ public sealed class PostgresConnectionSource
         }
         finally
         {
-            OrgTelemetry.DbPoolWait.Record(Stopwatch.GetElapsedTime(t0).TotalSeconds);
+            RecordDuration(OrgTelemetry.DbPoolWait, t0);
         }
     }
 
@@ -406,7 +424,7 @@ public sealed class PostgresConnectionSource
         }
         finally
         {
-            OrgTelemetry.DbPoolWait.Record(Stopwatch.GetElapsedTime(t0).TotalSeconds);
+            RecordDuration(OrgTelemetry.DbPoolWait, t0);
         }
     }
 
@@ -416,6 +434,8 @@ public sealed class PostgresConnectionSource
     /// </summary>
     public async ValueTask<(NpgsqlConnection Connection, PostgresPoolBudget.LockSlot Slot)> OpenLockConnectionAsync(CancellationToken ct = default)
     {
+        if (_multiplexing)
+            throw new InvalidOperationException("PostgreSQL advisory locks require a pinned session. Disable Multiplexing.");
         var lockSlot = await Budget.AcquireLockSlotAsync(ct).ConfigureAwait(false);
         try
         {
@@ -449,6 +469,6 @@ public sealed class PostgresConnectionSource
             parsed.MaxPoolSize,
             TimeSpan.FromSeconds(Math.Max(1, parsed.Timeout)),
             settings.EffectiveMaxPoolWaiters);
-        return new PostgresConnectionSource(builder.Build(), budget);
+        return new PostgresConnectionSource(builder.Build(), budget, parsed.Multiplexing);
     }
 }

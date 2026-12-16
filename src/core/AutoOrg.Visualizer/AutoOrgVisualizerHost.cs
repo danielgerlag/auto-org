@@ -99,6 +99,7 @@ public static class AutoOrgVisualizerHost
 
         void BroadcastSse(string eventType, object payload)
         {
+            if (sseSubscribers.IsEmpty) return;
             var json = JsonSerializer.Serialize(new { eventType, payload }, jsonOpts);
             foreach (var (_, ch) in sseSubscribers)
                 ch.Writer.TryWrite(json);

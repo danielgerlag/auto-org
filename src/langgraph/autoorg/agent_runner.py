@@ -1027,12 +1027,6 @@ class LangGraphAgentRunner:
                     out[item] = []
             return out
 
-        def _save_processed_records(p_ns: str, p_key: str, records: dict[str, list[dict[str, Any]]]) -> None:
-            self._threads.save(
-                p_ns, p_key,
-                [{"envelope_id": eid, "emitted": ems} for eid, ems in sorted(records.items())],
-            )
-
         def _invoke_and_persist() -> tuple[dict[str, Any], int]:
             t0 = time.monotonic()
             processed_ns = f"__agent_processed__:{agent_name}"
@@ -1048,6 +1042,26 @@ class LangGraphAgentRunner:
             loaded_prior = self._threads.load(agent_name, thread_key) if thread_key is not None else None
             if loaded_prior is not None:
                 loaded_prior = _apply_compaction(list(loaded_prior))
+
+            def persist(last_asst: str) -> None:
+                processed = None
+                if prior_processed is not None and inbound_envelope_id is not None:
+                    prior_processed[inbound_envelope_id] = copy.deepcopy(emitted_out)
+                    processed = [{"envelope_id": eid, "emitted": ems} for eid, ems in sorted(prior_processed.items())]
+                if thread_key is None:
+                    if processed is not None and processed_key is not None:
+                        self._threads.save(processed_ns, processed_key, processed)
+                    return
+                history = list(loaded_prior or [])
+                history.append({"role": "user", "content": user_prompt})
+                emitted_summary = "; ".join(f"{e['msg_type']}({json.dumps(e['payload'])})" for e in emitted_out)
+                history.append({"role": "assistant", "content": last_asst or emitted_summary})
+                history = _apply_compaction(history)
+                if processed is None:
+                    self._threads.save(agent_name, thread_key, history)
+                else:
+                    self._threads.save_with_processed(agent_name, thread_key, history, processed)
+
             if provider_kind == "deepagents":
                 from .deepagents_driver import run_deep_agent
 
@@ -1089,16 +1103,7 @@ class LangGraphAgentRunner:
                     )
                 res_st = {"turns_used": turns_used, "escalated": esc, "messages": []}
                 elapsed = int((time.monotonic() - t0) * 1000)
-                if thread_key is not None:
-                    compact_history = list(loaded_prior or [])
-                    compact_history.append({"role": "user", "content": user_prompt})
-                    emitted_summary = "; ".join(f"{e['msg_type']}({json.dumps(e['payload'])})" for e in emitted_out)
-                    compact_history.append({"role": "assistant", "content": last_asst or emitted_summary})
-                    compact_history = _apply_compaction(compact_history)
-                    self._threads.save(agent_name, thread_key, compact_history)
-                if prior_processed is not None and inbound_envelope_id is not None and processed_key is not None:
-                    prior_processed[inbound_envelope_id] = copy.deepcopy(emitted_out)
-                    _save_processed_records(processed_ns, processed_key, prior_processed)
+                persist(last_asst)
                 return res_st, elapsed
 
             if loaded_prior is not None:
@@ -1116,19 +1121,8 @@ class LangGraphAgentRunner:
                 "escalation_reason": "",
             })
             elapsed = int((time.monotonic() - t0) * 1000)
-            if thread_key is not None:
-                compact_history = list(loaded_prior or [])
-                compact_history.append({"role": "user", "content": user_prompt})
-                emitted_summary = "; ".join(f"{e['msg_type']}({json.dumps(e['payload'])})" for e in emitted_out)
-                # Search ONLY current-turn messages so old replies are never duplicated!
-                current_turn_msgs = res_st["messages"][init_len:]
-                last_asst = next((m.get("content", "") for m in reversed(current_turn_msgs) if m.get("role") == "assistant" and m.get("content")), "")
-                compact_history.append({"role": "assistant", "content": last_asst or emitted_summary})
-                compact_history = _apply_compaction(compact_history)
-                self._threads.save(agent_name, thread_key, compact_history)
-            if prior_processed is not None and inbound_envelope_id is not None and processed_key is not None:
-                prior_processed[inbound_envelope_id] = copy.deepcopy(emitted_out)
-                _save_processed_records(processed_ns, processed_key, prior_processed)
+            current_turn_msgs = res_st["messages"][init_len:] if thread_key is not None else []
+            persist(next((m["content"] for m in reversed(current_turn_msgs) if m.get("role") == "assistant" and m.get("content")), ""))
             return res_st, elapsed
 
         if thread_key is not None:

@@ -16,6 +16,7 @@ from autoorg_core.bundle import (
     compute_contract_sha256,
     verify_bundle_integrity,
 )
+from autoorg_core.kernel import PythonOrgStepKernel
 from autoorg_core.proof import (
     canonical_json,
     canonical_sha256,
@@ -45,6 +46,37 @@ def _trusted() -> list[str]:
     return [PUBKEY.read_text(encoding="utf-8")]
 
 
+def test_unsupported_conservation_cannot_be_ignored_even_without_proof_policy() -> None:
+    bundle = _signed_bundle()
+    bundle["ir"]["verifications"][0]["conservations"] = [{"name": "Balanced"}]
+    with pytest.raises(OrgBundleIntegrityError, match="Conservation"):
+        verify_bundle_integrity(bundle, ProofPolicy.UNSAFE_UNVERIFIED)
+    with pytest.raises(OrgBundleIntegrityError, match="Conservation"):
+        PythonOrgStepKernel(bundle)
+    allowed, reason = can_hot_swap(bundle, _signed_bundle())
+    assert not allowed and "Conservation" in reason
+
+
+@pytest.mark.parametrize("key", ["verifications", "conservations"])
+def test_direct_kernel_rejects_noncanonical_claim_keys(key: str) -> None:
+    bundle = _signed_bundle()
+    ir = bundle["ir"]
+    block = ir["verifications"][0]
+    block["conservations"] = [{"name": "Balanced"}]
+    obj = ir if key == "verifications" else block
+    obj[key.upper()] = obj.pop(key)
+    with pytest.raises(OrgBundleIntegrityError, match=key):
+        PythonOrgStepKernel(bundle)
+
+
+@pytest.mark.parametrize("malformed", [None, {}, "bad", [None], [42]])
+def test_malformed_verifications_reject_hot_swap(malformed) -> None:
+    candidate = _signed_bundle()
+    candidate["ir"]["verifications"] = malformed
+    allowed, reason = can_hot_swap(_signed_bundle(), candidate)
+    assert not allowed and "verifications" in reason
+
+
 def _signed_cert(bundle: dict) -> dict:
     cert, err = open_envelope(bundle["attestation"]["envelope"], [load_public_key_pem(_trusted()[0])])
     assert cert is not None, err
@@ -69,6 +101,28 @@ def _sign(bundle: dict, cert: dict) -> list[str]:
                 abstractionSha256=compute_abstraction_sha256(ir))
     bundle["attestation"]["envelope"] = sign_certificate(cert, priv)
     return [pub]
+
+
+def test_conservation_cannot_be_omitted_or_promoted_by_a_trusted_signer():
+    bundle, cert = _assured(unboundedSafety=True)
+    cert["engines"].append(dict(name="induction", completed=True, passed=True, decisionsSkipped=0))
+    cert["properties"].append(dict(_unbounded("proved", True), inductionStatus="Proved"))
+    verify_bundle_integrity(bundle, trusted_keys=_sign(bundle, cert))
+    extra = dict(_unbounded("proved", True), kind="conservation", name="Balanced", inductionStatus="Proved")
+    cert["properties"].append(extra)
+    with pytest.raises(OrgBundleIntegrityError, match="conservation"):
+        verify_bundle_integrity(bundle, trusted_keys=_sign(bundle, cert))
+    cert["properties"].pop()
+    ir = bundle["ir"]
+    term = dict(owner="PayActor", field="total", inTransit=False)
+    ir["verifications"][0]["conservations"] = [dict(name="Balanced", left=[term], right=[term])]
+    keys = _sign(bundle, cert)
+    for policy in ProofPolicy:
+        with pytest.raises(OrgBundleIntegrityError, match="Conservation"):
+            verify_bundle_integrity(bundle, policy, trusted_keys=keys)
+    errors = certificate_binding_errors(cert, org_name=ir["name"], ir=ir, contract_sha256=bundle["contractSha256"],
+                                        law_sha256=bundle["lawSha256"])
+    assert any("not eligible for strict_formal" in error for error in errors)
 
 
 @pytest.mark.parametrize("policy", list(ProofPolicy))

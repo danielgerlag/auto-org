@@ -33,8 +33,11 @@ The form is enough. No local image build.
 | `OrgKind` | `aorg` | ECS only (used when `OrgSourceUrl` is set). `aorg` compiles on boot; `orgir` loads a sealed `.orgir.json` bundle. EC2 infers this from the URL path automatically. |
 | `ProofPolicy` | empty | Optional `AORG_PROOF_POLICY` override (`dev` or `strict_formal`). Empty uses server defaults (`strict_formal` for `.orgir.json` bundles; `dev` for `.aorg` specs and `api` mode). |
 | `MockTools` | `false` | Set `true` to enable `AORG_MOCK_TOOLS` for testing specs that declare tools without live bindings. |
+| `LogLevel` | empty | Optional `AORG_LOG_LEVEL` override (`Trace`, `Debug`, `Information`, `Warning`, `Error`, `Critical`, `None`). Empty uses server defaults (`Microsoft.AspNetCore` at `Warning`). |
 | `ModelProvider` | `none` | `bedrock` writes `[bedrock]` bindings and attaches `bedrock:InvokeModel`. `aorg-server` registers the Bedrock driver. `foundry` writes `[foundry]` and injects `FOUNDRY_ENDPOINT` plus `AZURE_TENANT_ID`, `AZURE_CLIENT_ID`, and `AZURE_CLIENT_SECRET`. The same model id is written for every tier name the shipped examples use. |
 | `DesiredCount` | `1` | ECS task count. With `ClusterMode=none`, `GET /v1/state` is the replica that handled the request. |
+| `TaskCpu` | `512` | ECS only. Fargate task CPU units (`256`, `512`, `1024`, `2048`, `4096`, `8192`, `16384`). Must pair with a valid `TaskMemory` size. |
+| `TaskMemory` | `1024` | ECS only. Fargate task memory in MiB (e.g. `1024`, `2048`, `4096`). Must pair with `TaskCpu`. |
 | `OrleansProvider` | `none` | `postgres` or `redis` runs the tasks as an Orleans silo mesh (`AORG_CLUSTER=orleans`). See [Orleans clustering](#orleans-clustering). |
 | `RedisNodeType` | `cache.t4g.micro` | ElastiCache node type when `OrleansProvider=redis`. |
 | `AllowedCidr` | required | IPv4 CIDR that may open the ALB (port 80) or the EC2 port 8080. There is no `0.0.0.0/0` default. |

@@ -115,6 +115,33 @@ def test_python_upgrade_bundle_migrate_in_place_and_drain_in_flight(tmp_path: Pa
         assert st2["settled_amount"] == 750
 
 
+def test_second_replica_adopts_migrated_state_without_reinitializing_fields(tmp_path: Path):
+    from autoorg_core.actor_store import InMemoryActorStateStore
+    from autoorg_core.kernel import ActorInstanceState
+
+    class SharedStore(InMemoryActorStateStore):
+        is_distributed = True
+
+    root = REPO_ROOT / "examples/EnterpriseOrderFlow"
+    before = _build_bundle(root / "order-flow.aorg", tmp_path / "before.json")
+    after = _build_bundle(root / "order-flow-v2.aorg", tmp_path / "after.json")
+    store = SharedStore()
+    store.save_state("IntakeActor", "k", ActorInstanceState({"approved_amount": 1200, "legacy_checked": True}))
+
+    def replica():
+        return AutoOrgLangGraphEngine(before, root / "bindings/aorg.dev.toml", actor_store=store,
+                                     tools={"ShippingApi": lambda *args: "ok"}, proof_policy=ProofPolicy.DEV_BFS)
+
+    with replica() as first, replica() as second:
+        assert first.upgrade_bundle(after) == 1
+        state = store.load_one("IntakeActor", "k").state.clone()
+        state.fields["fulfillment_tier"] = "Standard"
+        store.save_state("IntakeActor", "k", state)
+        assert second.upgrade_bundle(after) == 0
+        assert second.actor_states["IntakeActor"]["k"].fields["fulfillment_tier"] == "Standard"
+        assert store.load_one("IntakeActor", "k").state.fields["settled_amount"] == 1200
+
+
 def test_python_pricing_validation_and_judge_simulation_and_budget_preservation(tmp_path: Path):
     from autoorg_core.bindings import OrgBindingsValidationError, validate_bindings_config
 

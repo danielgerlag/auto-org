@@ -215,6 +215,19 @@ public sealed record ResponseAssertion(string Name, string QuantifierVar, string
 }
 public sealed record PrecedenceAssertion(string Name, string Message, string Prerequisite, IReadOnlyList<string> Matching);
 
+public sealed record ConservationTerm(string Owner, string Field, bool InTransit)
+{
+    public override string ToString() => $"{(InTransit ? "in_transit" : "sum")}({Owner}.{Field})";
+}
+
+public sealed record ConservationDecl(string Name, IReadOnlyList<ConservationTerm> Left, IReadOnlyList<ConservationTerm> Right)
+{
+    public const string RequiresInduction = "Conservation claims require `aorg prove` or `--backend induction`.";
+    public const string EffectsUnsupported = "Conservation does not model committed effect contracts or their rollback conditions.";
+
+    public override string ToString() => $"{string.Join(" + ", Left)} == {string.Join(" + ", Right)}";
+}
+
 public sealed record VerifyDecl(
     string Name,
     IReadOnlyDictionary<string, IReadOnlyList<object>> Bounds,
@@ -225,6 +238,13 @@ public sealed record VerifyDecl(
 {
     [JsonIgnore]
     public IReadOnlyList<EffectAssertion> EffectList => Effects ?? [];
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public IReadOnlyList<ConservationDecl>? Conservations { get; init; }
+    [JsonIgnore]
+    public IReadOnlyList<ConservationDecl> ConservationClaims => Conservations ?? [];
+
+    /// <summary>For callers that separately discharge or explicitly report the induction-only claims.</summary>
+    public VerifyDecl BoundedPart() => ConservationClaims.Count == 0 ? this : this with { Conservations = null };
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public IReadOnlyList<ResponseAssertion>? Responses { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]

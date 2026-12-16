@@ -16,6 +16,7 @@ Metadata:
           - OrgSourceUrl
           - ProofPolicy
           - MockTools
+          - LogLevel
           - OrgBucketName
           - ModelProvider
           - ModelId
@@ -106,6 +107,11 @@ Parameters:
     Default: 'false'
     AllowedValues: ['false', 'true']
     Description: Set true to enable AORG_MOCK_TOOLS for testing specs that declare tools without live bindings.
+  LogLevel:
+    Type: String
+    Default: ''
+    AllowedValues: ['', Trace, Debug, Information, Warning, Error, Critical, None]
+    Description: Optional AORG_LOG_LEVEL override. Empty uses server defaults (Microsoft.AspNetCore at Warning).
   OrgBucketName:
     Type: String
     Default: ''
@@ -420,6 +426,7 @@ Resources:
                       AORG_BINDINGS: /config/aorg.toml
                       AORG_APPROVALS: deferred
                       AORG_UI: "true"
+                      AORG_LOG_LEVEL: "${LogLevel}"
                       PG_PASSWORD: "${!PG_PASSWORD}"
                       ADMIN_API_KEY: "${!ADMIN_API_KEY}"
                       AWS_BEARER_TOKEN_BEDROCK: "${!AWS_BEARER_TOKEN_BEDROCK}"
@@ -564,6 +571,9 @@ Resources:
                   fi
                   if [ -n '${ProofPolicy}' ]; then
                     printf '      AORG_PROOF_POLICY: %s\n' '${ProofPolicy}'
+                  fi
+                  if [ -n '${LogLevel}' ]; then
+                    printf '      AORG_LOG_LEVEL: %s\n' '${LogLevel}'
                   fi
                   cat <<'EOF'
                       AORG_BINDINGS: /config/aorg.toml

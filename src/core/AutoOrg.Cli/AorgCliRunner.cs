@@ -9,6 +9,7 @@ using AutoOrg.Runtime.Maf;
 using AutoOrg.Runtime.OpenRouter;
 using AutoOrg.Runtime.Vertex;
 using AutoOrg.Verify;
+using AutoOrg.Verify.Induction;
 using AutoOrg.Visualizer;
 
 namespace AutoOrg.Cli;
@@ -395,6 +396,12 @@ public static class AorgCliRunner
         }
         else if (backend != "induction") AssuranceReport.DeclaredAssumptions(stdout, spec);
 
+        if (assured is null && spec.Verifications.Any(v => v.ConservationClaims.Count > 0) && backend != "induction")
+        {
+            stderr.WriteLine(ConservationDecl.RequiresInduction);
+            return 1;
+        }
+
         foreach (var dp in assured is null ? DecisionIntervalProver.VerifyAll(spec) : [])
         {
             var outcome = dp.Proved ? t.Pass("PROVED") : t.Fail($"COUNTEREXAMPLE {dp.Counterexample}");
@@ -405,9 +412,10 @@ public static class AorgCliRunner
         foreach (var v in spec.Verifications)
         {
             if (assured is not null && !models.ContainsKey(v)) break;
+            var bounded = v.BoundedPart();
             if (assured is null && spec.Domains.Count > 0)
             {
-                var comp = CompositionalVerifier.Verify(spec, v);
+                var comp = CompositionalVerifier.Verify(spec, bounded);
                 foreach (var dr in comp.Domains)
                 {
                     var dStatus = dr.Passed ? t.Pass() : t.Fail($"FAIL ({dr.ViolatedProperty})");
@@ -422,7 +430,7 @@ public static class AorgCliRunner
                 stdout.WriteLine($"{t.Cyan("[COMP]")}   {t.Pass()} {t.Dim($"({comp.Domains.Count} domains, total_states={comp.TotalExploredStates}, {comp.ElapsedMs}ms)")}");
             }
 
-            var rep = assured is null ? OrgModelChecker.Verify(spec, v, failOnVacuity: failOnVacuity) : models[v];
+            var rep = assured is null ? OrgModelChecker.Verify(spec, bounded, failOnVacuity: failOnVacuity) : models[v];
             stdout.WriteLine($"{t.Cyan("[MODEL]")}  {v.Name}: {(rep.Passed ? t.Pass() : t.Fail())} {t.Dim($"(states={rep.ExploredStates}, transitions={rep.TransitionsExplored}, {rep.ElapsedMs}ms)")}");
             AssuranceReport.Model(stdout, v, rep, showDomains);
             if (rep.Coverage is { } cov)
@@ -468,7 +476,8 @@ public static class AorgCliRunner
                 catch (TlaEmitException ex)
                 {
                     stdout.WriteLine($"{t.Cyan("[TLA+]")}   {t.Warn("not emitted")}: {ex.Message}");
-                    if (rep.Passed && (v.HasMonitors || spec.Verifications.Any(s => s.EffectList.Count > 0))) return 1;
+                    if (rep.Passed && (v.HasMonitors || v.ConservationClaims.Count > 0 ||
+                        spec.Verifications.Any(s => s.EffectList.Count > 0))) return 1;
                 }
             }
             if (emitTestDir is not null && rep.MonitorViolation is not null)
@@ -495,7 +504,10 @@ public static class AorgCliRunner
                 if (traceJsonPath is not null)
                 {
                     CounterexampleRenderer.WriteTraceJson(traceJsonPath, rep, why, OrgModelChecker.InitialTraceState(spec, v));
-                    stderr.WriteLine(et.Dim($"  counterexample written to {traceJsonPath} (open the spec with `aorg viz` to animate it)"));
+                    var hint = spec.Verifications.Any(block => block.ConservationClaims.Count > 0)
+                        ? "inspect the bounded trace in JSON; `aorg viz` does not verify conservation"
+                        : "open the spec with `aorg viz` to animate it";
+                    stderr.WriteLine(et.Dim($"  counterexample written to {traceJsonPath} ({hint})"));
                 }
                 return 1;
             }
@@ -625,9 +637,11 @@ public static class AorgCliRunner
             if (result.FailedInduction is { } induction)
             {
                 if (spec.Verifications.Count > 0)
-                    stdout.WriteLine(induction.Obligations.Any(o => o.Status == AutoOrg.Verify.Induction.InductionStatus.Violated)
+                    stdout.WriteLine(induction.Obligations.Any(o => o.Status == InductionStatus.Violated)
                         ? "  Finite BFS checks passed, but induction found a violation. No certificate issued."
-                        : "  Finite BFS checks passed, but induction could not prove all effect obligations. No certificate issued.");
+                        : spec.Verifications.Any(v => v.ConservationClaims.Count > 0)
+                            ? "  Finite BFS checks passed, but conservation was not proved. No certificate issued."
+                            : "  Finite BFS checks passed, but induction could not prove all effect obligations. No certificate issued.");
                 ProveCommand.PrintReport(spec, induction, new(), stdout, stderr, t, et);
             }
             return 1;
@@ -740,9 +754,13 @@ public static class AorgCliRunner
             $"{bundle.Attestation?.Envelope?.Signatures?.Count ?? 0} DSSE signature(s)");
         if (accepted is null)
         {
-            stdout.WriteLine(policy == ProofPolicy.DevBfs
-                ? "  Accepted on attestation only; no trusted signature or local proof required."
-                : "  Integrity checks only; proof policy disabled.");
+            stdout.WriteLine(policy switch
+            {
+                ProofPolicy.DevBfs when bundle.Spec.Verifications.Any(v => v.ConservationClaims.Count > 0)
+                    => "  Accepted on attestation and matching conservation evidence; no trusted signature or local proof required.",
+                ProofPolicy.DevBfs => "  Accepted on attestation only; no trusted signature or local proof required.",
+                _ => "  Integrity checks only; proof policy disabled."
+            });
             return 0;
         }
         if (accepted is AcceptedProof.Signed signed)
@@ -1182,6 +1200,12 @@ public static class AorgCliRunner
 
         var src = await File.ReadAllTextAsync(specPath, ct);
         var spec = AorgParser.ParseFile(specPath);
+        if (spec.Verifications.Any(v => v.ConservationClaims.Count > 0))
+        {
+            stderr.WriteLine("`aorg viz` cannot verify conservation. Use `aorg build <spec.aorg> --backend induction` " +
+                "then `aorg-server --bundle <bundle.orgir.json> --proof-policy dev --ui`.");
+            return 1;
+        }
         var diags = StaticAnalyzer.Analyze(spec);
         if (diags.Any(d => d.Severity == "ERROR"))
         {

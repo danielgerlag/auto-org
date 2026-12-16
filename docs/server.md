@@ -15,7 +15,7 @@ It bundles the `.aorg` compiler and verifier, `OrgFabricEngine`, Microsoft Orlea
 
 **Option A: Prebuilt standalone binary (no `.NET SDK` required)**
 
-Self-contained single-file `aorg-server` binaries for `linux-x64`, `linux-arm64`, `osx-arm64`, `osx-x64`, and `win-x64` are published on [GitHub Releases](https://github.com/danielgerlag/auto-org/releases) with `SHA256SUMS.txt` (and as `binaries-<rid>` artifacts on every [CI run](https://github.com/danielgerlag/auto-org/actions/workflows/ci.yml)).
+Self-contained single-file `aorg-server` binaries for `linux-x64`, `linux-arm64`, `osx-arm64`, `osx-x64`, and `win-x64` are published on [GitHub Releases](https://github.com/danielgerlag/auto-org/releases) with `SHA256SUMS.txt` (and as `binaries-<rid>` artifacts on [CI runs on `main`](https://github.com/danielgerlag/auto-org/actions/workflows/ci.yml)). Selected pull request checks build and smoke-test `linux-x64` only.
 
 ```bash
 # macOS / Linux (set RID to osx-arm64, osx-x64, linux-x64, or linux-arm64)
@@ -150,7 +150,7 @@ aorg-server \
 ```
 
 - `--bundle` defaults to `--proof-policy strict-formal`, rejecting unverified or dev-only bundles at boot (pass `--proof-policy dev` only for staging/dev bundles). The unsigned `tier` field is never trusted. Strict policy accepts a bundle when its [proof certificate](./verification.md#proof-carrying-bundles-certificates-and-trust) is signed by a `--trusted-key` (repeatable, or `AORG_PROOF_TRUSTED_KEYS`) and meets `--min-verifier-version` (or `AORG_PROOF_MIN_VERIFIER_VERSION`) when configured. It also accepts a bundle when the server re-runs the exhaustive BFS model checker on load and gets a `strict_formal` result. That re-verification is on by default. Disable it with `--no-proof-reverify` (or `AORG_PROOF_REVERIFY=false`) to require signatures.
-- All CLI options also accept environment variables (`AORG_MODE`, `AORG_SPEC`, `AORG_BUNDLE`, `AORG_BINDINGS`, `AORG_PROOF_POLICY`, `AORG_CLUSTER`, `AORG_CLUSTER_SECRET`, `AORG_HOST`, `AORG_PORT`, `AORG_ADMIN_PORT`, `AORG_UI`, `AORG_WATCH`, `AORG_MOCK_TOOLS`, `AORG_APPROVALS`, `AORG_ORLEANS_LOCALHOST`, `AORG_SSE_HEARTBEAT_SEC`, `AORG_HEALTHCHECK_URL`, `POD_IP`, `POD_NAME`, `CLUSTER_HEADLESS_HOST`, `ECS_CONTAINER_METADATA_URI_V4`, `ORLEANS_PROVIDER`, `ORLEANS_STORAGE_CONN`, `ORLEANS_TABLE_URI`, `ORLEANS_SILO_PORT`, `ORLEANS_GATEWAY_PORT`).
+- All CLI options also accept environment variables (`AORG_MODE`, `AORG_SPEC`, `AORG_BUNDLE`, `AORG_BINDINGS`, `AORG_PROOF_POLICY`, `AORG_CLUSTER`, `AORG_CLUSTER_SECRET`, `AORG_HOST`, `AORG_PORT`, `AORG_ADMIN_PORT`, `AORG_UI`, `AORG_WATCH`, `AORG_MOCK_TOOLS`, `AORG_APPROVALS`, `AORG_LOG_LEVEL`, `AORG_ORLEANS_LOCALHOST`, `AORG_SSE_HEARTBEAT_SEC`, `AORG_HEALTHCHECK_URL`, `POD_IP`, `POD_NAME`, `CLUSTER_HEADLESS_HOST`, `ECS_CONTAINER_METADATA_URI_V4`, `ORLEANS_PROVIDER`, `ORLEANS_STORAGE_CONN`, `ORLEANS_TABLE_URI`, `ORLEANS_SILO_PORT`, `ORLEANS_GATEWAY_PORT`). `Microsoft.AspNetCore` defaults to `Warning` so per-request Information logs are suppressed; override with `--log-level` / `AORG_LOG_LEVEL` or standard `Logging__LogLevel__*` variables.
 - Startup logs the advertised cluster address and where it came from: `--pod-ip`, then `POD_IP`, then the ECS container metadata endpoint `ECS_CONTAINER_METADATA_URI_V4` (`Networks[0].IPv4Addresses[0]`), then the first routable IPv4 on the host. The last resort is `127.0.0.1`. Set `--pod-ip` or `POD_IP` when the automatic choice is not the address peers should dial.
 
 ### Minimal container image
@@ -783,7 +783,7 @@ aorg-server --mode api \
 | `POST /v1/orgs/{orgId}/diff` | Admin (`:8081`) | Classify a candidate `.aorg` / bundle against the active version (`NO_SEMANTIC_CHANGE`, `HOT_SWAP_SAFE`, `MIGRATION_SAFE`, `REDEPLOY_REQUIRED`) |
 | `POST /v1/orgs/{orgId}/upgrade` | Admin (`:8081`) | Zero-downtime live upgrade (`policy: "migrate_in_place"` or `"drain_in_flight"`), bumping `generation` and notifying peers (`409` on incompatible contract) |
 | `POST /v1/orgs/{orgId}/pause` / `resume` | Admin (`:8081`) | Pause (`503` on ingress, or `202` buffering with the inbox and `accept_while_paused`) or resume an org across the cluster |
-| `DELETE /v1/orgs/{orgId}` | Admin (`:8081`) | Unmount and remove an org from the registry (with the inbox: open entries end `dead(org_deleted)` and its inbox scope is purged) |
+| `DELETE /v1/orgs/{orgId}` | Admin (`:8081`) | Unmount and remove an org from the registry. Open inbox entries end `dead(org_deleted)` and the scope is purged. For [conservation deployments](verification.md#cross-actor-conservation), HTTP 202 with `inboxPurgePending: true` means the record was removed but inbox cleanup still needs to finish. |
 | `POST /v1/orgs/{orgId}/ingress/{target}/{msgType}` | Public (`:8080`) | Per-org external ingress with version fencing, 1 MiB body limit (`413`), anti-spoofing (`403`), and `{orgId}::` Rendezvous forwarding |
 | `GET /v1/orgs/{orgId}/inbox/{receiptId}` | Public (`:8080`) and Admin | Per-org inbox receipt (unless `[ingress] inbox = "off"`) |
 | `GET /v1/orgs/{orgId}/inbox`, `/inbox/stats`, `POST .../inbox/{envelopeId}/requeue\|cancel`, `DELETE .../inbox/{envelopeId}` | Admin (`:8081`) | Per-org inbox administration |

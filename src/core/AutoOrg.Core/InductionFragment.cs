@@ -26,6 +26,8 @@ public static class InductionFragment
     public static IReadOnlyList<string> OutsideReasons(OrgSpec spec)
     {
         var reasons = new List<string>();
+        if (spec.Verifications.Any(v => v.ConservationClaims.Count > 0))
+            reasons.Add("conservation claims");
         if (spec.Actors.Count == 0)
             reasons.Add("0 actors (the fuzzer covers specs with at least one actor)");
         if (spec.Enums.Count > 0)

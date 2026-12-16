@@ -105,6 +105,8 @@ public static class ApplianceHostBuilder
         var clusterMode = options.ClusterMode.ToLowerInvariant();
         if (clusterMode is not ("none" or "rendezvous" or "orleans"))
             throw new ArgumentException($"Unsupported --cluster '{options.ClusterMode}'. Expected 'none', 'rendezvous', or 'orleans'.");
+        if (clusterMode != "none" && bundle.Spec.Verifications.Any(v => v.ConservationClaims.Count > 0))
+            throw new NotSupportedException("Standalone clusters cannot scope conservation state and deliveries to a deployment. Use --cluster none or API mode with shared PostgreSQL.");
 
         var tools = DeclarativeToolFactory.CreateFromBindings(config).ToList();
         var externs = CompositeExternDispatcher.CreateFromBindings(config, bundle.Spec);
@@ -150,7 +152,7 @@ public static class ApplianceHostBuilder
                 approvalHandler = approvalBroker;
                 break;
             case "deferred":
-                deferredInbox = DeferredApprovalInbox.Create(config, bundle.Spec.Name);
+                deferredInbox = DeferredApprovalInbox.Create(config, bundle.Spec.Name, roles: bundle.Spec.Roles);
                 approvalHandler = deferredInbox;
                 break;
             case "webhook":
@@ -161,7 +163,8 @@ public static class ApplianceHostBuilder
                 webhookBroker = new WebhookHumanApprovalBroker(
                     approvalVerifier,
                     serverCfg.ApprovalWebhookUrl,
-                    timeout: TimeSpan.FromMinutes(10));
+                    timeout: TimeSpan.FromMinutes(10),
+                    roles: bundle.Spec.Roles);
                 approvalHandler = webhookBroker;
                 break;
             default:
@@ -282,6 +285,16 @@ public static class ApplianceHostBuilder
         var ingressBinding = config.IngressBinding ?? IngressBindingEntry.Default;
         var inboxEnabled = InboxStoreFactory.IsEnabled(ingressBinding, config.ActorBinding);
         var engine = new OrgFabricEngine(bundle, options.EffectiveProofPolicy, config, tools, approvalHandler, externs, proofTrust: options.BuildProofTrust());
+        if (deferredInbox is not null)
+        {
+            deferredInbox.OnTimeout = ev => engine.RecordApprovalSlaTimeout(
+                ev.ExpiredGate.CorrelationId,
+                ev.ExpiredGate.ActorName,
+                ev.ExpiredGate.ActorKey,
+                ev.ExpiredGate.RoleName,
+                ev.ExpiredGate.BoundHash,
+                ev.EscalatedGate?.RoleName);
+        }
 
         IngressInbox? inbox = null;
         if (inboxEnabled)
@@ -363,6 +376,24 @@ public static class ApplianceHostBuilder
             }
         });
 
+        if (deferredInbox is not null)
+        {
+            var slaStopping = app.Lifetime.ApplicationStopping;
+            _ = Task.Run(async () =>
+            {
+                while (!slaStopping.IsCancellationRequested)
+                {
+                    try
+                    {
+                        await Task.Delay(TimeSpan.FromSeconds(1), slaStopping).ConfigureAwait(false);
+                        await deferredInbox.SweepExpiredAsync(ct: slaStopping).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException) { break; }
+                    catch { /* retry next tick */ }
+                }
+            });
+        }
+
         // Hot-reload watcher for dev `--spec ... --watch`
         var latestRawSource = rawSource;
         var reloadLock = new SemaphoreSlim(1, 1);
@@ -376,18 +407,23 @@ public static class ApplianceHostBuilder
             {
                 var (nextBundle, nextRaw, _) = await CompileAndVerifySpecAsync(options.SpecPath, reloadCt).ConfigureAwait(false);
                 var current = engine.ActiveBundle;
-                if (nextBundle.LawSha256 == current.LawSha256 && nextBundle.ContractSha256 == current.ContractSha256)
+                bool rolesChanged = !current.Spec.Roles.SequenceEqual(nextBundle.Spec.Roles);
+                if (!rolesChanged && nextBundle.LawSha256 == current.LawSha256 && nextBundle.ContractSha256 == current.ContractSha256)
                     return (false, "No changes detected.");
 
                 if (nextBundle.ContractSha256 == current.ContractSha256)
                 {
                     engine.HotSwapBundle(nextBundle);
+                    deferredInbox?.UpdateRoles(nextBundle.Spec.Roles);
+                    webhookBroker?.UpdateRoles(nextBundle.Spec.Roles);
                     Volatile.Write(ref latestRawSource, nextRaw);
                     return (true, $"Hot-swapped law {current.LawSha256[..8]} -> {nextBundle.LawSha256[..8]}");
                 }
                 if (nextBundle.CanHotSwapFrom(current, ProofPolicy.DevBfs, out var reason))
                 {
                     await engine.UpgradeBundleAsync(nextBundle, UpgradePolicy.MigrateInPlace, reloadCt).ConfigureAwait(false);
+                    deferredInbox?.UpdateRoles(nextBundle.Spec.Roles);
+                    webhookBroker?.UpdateRoles(nextBundle.Spec.Roles);
                     Volatile.Write(ref latestRawSource, nextRaw);
                     return (true, $"Migrated in-place to v{nextBundle.Spec.Version} ({nextBundle.LawSha256[..8]})");
                 }
@@ -742,7 +778,8 @@ public static class ApplianceHostBuilder
                         actorKey = r.ActorKey,
                         roleName = r.RoleName,
                         boundHash = r.BoundHash,
-                        actorStateSnapshot = r.ActorStateSnapshot
+                        actorStateSnapshot = r.ActorStateSnapshot,
+                        expiresAt = r.ExpiresAt
                     })
                 });
             }
@@ -762,7 +799,8 @@ public static class ApplianceHostBuilder
                         r.RoleName,
                         r.BoundHash,
                         r.ActorStateSnapshot,
-                        r.RequestedAt
+                        r.RequestedAt,
+                        r.ExpiresAt
                     })
                 });
             }
@@ -952,6 +990,7 @@ public static class ApplianceHostBuilder
         builder.Services.AddSingleton(memory);
         builder.Services.AddSingleton(sp =>
             new OrleansApprovalGateway(bundle, sp.GetRequiredService<IGrainFactory>(), config, autoApprove: approvalMode == "auto"));
+        builder.Services.AddSingleton<IOrleansApprovalDeliverer>(sp => sp.GetRequiredService<OrleansApprovalGateway>());
 
         // Durable ingress inbox on lane/receipt/scope grains. Agent targets still run in this silo's engine.
         var inboxBinding = (config.IngressBinding ?? IngressBindingEntry.Default) is { InboxEnabled: true } ib ? ib : null;
@@ -1269,20 +1308,56 @@ public static class ApplianceHostBuilder
         });
 
         var approvalGateway = app.Services.GetRequiredService<OrleansApprovalGateway>();
+        approvalGateway.Inbox.OnTimeout = ev =>
+        {
+            engine.RecordApprovalSlaTimeout(
+                ev.ExpiredGate.CorrelationId,
+                ev.ExpiredGate.ActorName,
+                ev.ExpiredGate.ActorKey,
+                ev.ExpiredGate.RoleName,
+                ev.ExpiredGate.BoundHash,
+                ev.EscalatedGate?.RoleName);
+            _ = approvalGateway.NotifyActorTimeoutAsync(ev);
+        };
+        var orleansSlaStopping = app.Lifetime.ApplicationStopping;
+        app.Lifetime.ApplicationStarted.Register(() =>
+        {
+            _ = Task.Run(async () =>
+            {
+                while (!orleansSlaStopping.IsCancellationRequested)
+                {
+                    try
+                    {
+                        await Task.Delay(TimeSpan.FromSeconds(1), orleansSlaStopping).ConfigureAwait(false);
+                        await approvalGateway.Inbox.SweepExpiredAsync(ct: orleansSlaStopping).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException) { break; }
+                    catch { /* retry next tick */ }
+                }
+            });
+        });
+
         app.MapGet("/v1/approvals/pending", async (HttpContext ctx, CancellationToken reqCt) =>
         {
             if (!security.AuthorizeRead(ctx))
                 return Results.Json(new { ok = false, error = "Unauthorized." }, statusCode: 401);
-            var parked = await approvalGateway.Inbox.ListAsync(reqCt).ConfigureAwait(false);
-            return Results.Json(new
+            try
             {
-                mode = "deferred",
-                interactive = false,
-                pending = parked.Select(r => new
+                var parked = await approvalGateway.Inbox.ListAsync(reqCt).ConfigureAwait(false);
+                return Results.Json(new
                 {
-                    r.RequestId, r.CorrelationId, r.ActorName, r.ActorKey, r.RoleName, r.BoundHash, r.ActorStateSnapshot, r.RequestedAt
-                })
-            });
+                    mode = "deferred",
+                    interactive = false,
+                    pending = parked.Select(r => new
+                    {
+                        r.RequestId, r.CorrelationId, r.ActorName, r.ActorKey, r.RoleName, r.BoundHash, r.ActorStateSnapshot, r.RequestedAt, r.ExpiresAt
+                    })
+                });
+            }
+            catch (Exception ex) when (OrleansApprovalHttpErrors.IsTransientOrleansFailure(ex))
+            {
+                return OrleansApprovalHttpErrors.ServiceUnavailable(ctx, forDecide: false, ex);
+            }
         });
 
         app.MapPost("/v1/approvals/{requestId}/decide", async (string requestId, HttpContext ctx) =>
@@ -1302,9 +1377,16 @@ public static class ApplianceHostBuilder
                 if (denied is not null)
                     return denied;
             }
-            return await approvalGateway.Inbox.DecideAsync(
-                approvalGateway.SubmitGrantedAsync, requestId, approved, principal, reason, sig, approvalVerifier, security, ctx,
-                options.PodIp, ctx.RequestAborted, ApprovalDecisionBinding.ExpiresAt(obj));
+            try
+            {
+                return await approvalGateway.Inbox.DecideAsync(
+                    approvalGateway.SubmitGrantedAsync, requestId, approved, principal, reason, sig, approvalVerifier, security, ctx,
+                    options.PodIp, ctx.RequestAborted, ApprovalDecisionBinding.ExpiresAt(obj));
+            }
+            catch (Exception ex) when (OrleansApprovalHttpErrors.IsTransientOrleansFailure(ex))
+            {
+                return OrleansApprovalHttpErrors.ServiceUnavailable(ctx, forDecide: true, ex);
+            }
         });
 
         app.MapGet("/openapi.json", (HttpContext ctx) =>
@@ -1559,7 +1641,7 @@ internal sealed class DeclarativeOrleansEffectHost(
     }
 
     public Task RecordSlaEscalationAsync(string correlationId, string actorName, string entityKey, string roleName, string outcome, CancellationToken ct = default)
-        => Task.CompletedTask;
+        => approvals is null ? Task.CompletedTask : approvals.HandleReminderTimeoutAsync(correlationId, actorName, entityKey, roleName, ct);
 }
 
 internal static class ServerJsonHelpers

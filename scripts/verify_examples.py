@@ -19,7 +19,6 @@ import tomllib
 
 
 ROOT = Path(__file__).resolve().parents[1]
-CLI = ["dotnet", "run", "--no-build", "--project", str(ROOT / "src/core/AutoOrg.Cli"), "--"]
 OFFLINE_APPS = ("ExternContractGate", "SelfTuningFraudDesk")
 
 
@@ -63,10 +62,15 @@ def documentation_blocks(root: Path) -> list[dict]:
 
 
 class Verifier:
-    def __init__(self, work: Path, python: str, timeout: int):
+    def __init__(self, work: Path, python: str, timeout: int, configuration: str = "Debug"):
         self.work = work.resolve()
         self.python = python
         self.timeout = timeout
+        self.configuration = configuration
+        self.cli = [
+            "dotnet", "run", "--no-build", "--configuration", configuration,
+            "--project", str(ROOT / "src/core/AutoOrg.Cli"), "--",
+        ]
         self.results: list[Result] = []
 
     def run(self, name: str, command: list[str], *, expected: tuple[str, ...] = (), code: int = 0) -> bool:
@@ -108,14 +112,15 @@ class Verifier:
         for spec in (ROOT / name for name in tracked.stdout.splitlines()):
             relative = str(spec.relative_to(ROOT))
             if spec.name == "flawed-factory.aorg":
-                self.run(f"counterexample:{relative}", CLI + ["verify", str(spec)],
+                self.run(f"counterexample:{relative}", self.cli + ["verify", str(spec)],
                          expected=("HashIntegrityInProd",), code=1)
                 continue
-            if not self.run(f"verify:{relative}", CLI + ["verify", str(spec)],
+            backend = ["--backend", "induction"] if spec == ROOT / "examples/Conservation/transfer.aorg" else []
+            if not self.run(f"verify:{relative}", self.cli + ["verify", str(spec), *backend],
                             expected=("[OK]",)):
                 continue
             output = self.work / f"{spec.parent.name}-{spec.stem}.orgir.json"
-            if not self.run(f"bundle:{relative}", CLI + ["build", str(spec), "-o", str(output)]):
+            if not self.run(f"bundle:{relative}", self.cli + ["build", str(spec), "-o", str(output), *backend]):
                 continue
             built = json.loads(output.read_text())
             shipped = list(spec.parent.rglob(f"{spec.stem}.orgir.json"))
@@ -129,7 +134,7 @@ class Verifier:
                     f"Different hashes: {differences}" if differences else "Contract and law hashes match the rebuilt spec.",
                 ))
             for language in ("python", "csharp"):
-                self.run(f"contracts:{relative}:{language}", CLI + [
+                self.run(f"contracts:{relative}:{language}", self.cli + [
                     "contracts", str(spec), "--lang", language,
                     "-o", str(self.work / f"{spec.parent.name}-{spec.stem}.{language}"),
                 ])
@@ -142,7 +147,7 @@ class Verifier:
             ("05", ("EXTERN_FN_CALL", "OUTBOX_IRREVERSIBLE_CALL", "MOCK_OK(RefundApi.refund_card")),
         ):
             spec = next(levels.glob(f"{prefix}-*.aorg"))
-            self.run(f"offline-run:level-{prefix}", CLI + [
+            self.run(f"offline-run:level-{prefix}", self.cli + [
                 "run", str(spec), "--mock-tools", "--auto-approve",
             ], expected=expected)
         for prefix, before, after, expected in (
@@ -155,17 +160,19 @@ class Verifier:
                 raise ValueError(f"Level {prefix} no longer contains documented mutation {before!r}")
             mutated = self.work / f"broken-{prefix}.aorg"
             mutated.write_text(source.replace(before, after, 1))
-            self.run(f"try-breaking-it:level-{prefix}", CLI + ["verify", str(mutated)],
+            self.run(f"try-breaking-it:level-{prefix}", self.cli + ["verify", str(mutated)],
                      expected=expected, code=1)
 
     def build_apps(self) -> None:
         for project in sorted((ROOT / "examples").glob("*/maf/*.csproj")):
             self.run(f"build:{project.parent.parent.name}",
-                     ["dotnet", "build", str(project), "--nologo", "--verbosity", "quiet"])
+                     ["dotnet", "build", str(project), "--configuration", self.configuration,
+                      "--nologo", "--verbosity", "quiet"])
 
     def app_command(self, name: str, runtime: str) -> list[str]:
         if runtime == "dotnet":
-            return ["dotnet", "run", "--no-build", "--project", str(ROOT / "examples" / name / "maf")]
+            return ["dotnet", "run", "--no-build", "--configuration", self.configuration,
+                    "--project", str(ROOT / "examples" / name / "maf")]
         return [self.python, str(ROOT / "examples" / name / "langgraph/app.py")]
 
     def offline_apps(self, runtime: str) -> None:
@@ -184,16 +191,16 @@ class Verifier:
         if not self.run(f"fraud-baseline:{runtime}", app + ["--bindings", bindings],
                         expected=("Charges settled (primary only): 6 | Quarantine staged: 2",)):
             return
-        self.run(f"replay:{runtime}", CLI + [
+        self.run(f"replay:{runtime}", self.cli + [
             "replay", str(example / "langgraph/fraud-desk.orgir.json"),
             str(example / "data/flight.jsonl"),
         ], expected=("0 invariant violations",))
-        curate = CLI + ["curate", spec, "--bindings", bindings, "--store", "FraudPlaybook"]
+        curate = self.cli + ["curate", spec, "--bindings", bindings, "--store", "FraudPlaybook"]
         self.run(f"curate-list:{runtime}", curate + ["--list"], expected=("2 staged",))
         self.run(f"curate-approve:{runtime}", curate + ["--approve", "0"])
         self.run(f"curate-reject:{runtime}", curate + ["--reject", "0"])
         self.run(f"curate-empty:{runtime}", curate + ["--list"], expected=("0 staged",))
-        learn = CLI + [
+        learn = self.cli + [
             "learn", spec, "--trace", str(example / "data/flight.jsonl"),
             "--bindings", bindings,
         ]
@@ -204,7 +211,7 @@ class Verifier:
         self.run(f"shadow:{runtime}", app + [
             "--bindings", str(example / "bindings/aorg.shadow.toml"),
         ], expected=("shadow=DIVERGED", "Charges settled (primary only): 6"))
-        self.run(f"shadow-report:{runtime}", CLI + [
+        self.run(f"shadow-report:{runtime}", self.cli + [
             "shadow-report", str(example / "data/shadow-diff.jsonl"),
         ], expected=("25.0%",))
         self.run(f"learn-approval-required:{runtime}", learn + ["--apply"],
@@ -216,23 +223,23 @@ class Verifier:
 
     def cli_workflows(self) -> None:
         enterprise = ROOT / "examples/EnterpriseOrderFlow"
-        self.run("enterprise-simulate", CLI + [
+        self.run("enterprise-simulate", self.cli + [
             "simulate", str(enterprise / "order-flow.aorg"),
             "--bindings", str(enterprise / "bindings/aorg.dev.toml"),
         ], expected=("200",))
-        self.run("enterprise-migrate", CLI + [
+        self.run("enterprise-migrate", self.cli + [
             "diff", str(enterprise / "order-flow.aorg"), str(enterprise / "order-flow-v2.aorg"),
         ], expected=("MIGRATION_SAFE",))
         for target in ("foundry", "langgraph"):
             scaffold = self.work / target
-            if self.run(f"init:{target}", CLI + ["init", str(scaffold), "--target", target]):
-                self.run(f"init-verify:{target}", CLI + ["verify", str(scaffold / "specs/org.aorg")],
+            if self.run(f"init:{target}", self.cli + ["init", str(scaffold), "--target", target]):
+                self.run(f"init-verify:{target}", self.cli + ["verify", str(scaffold / "specs/org.aorg")],
                          expected=("[OK]",))
-        self.run("conformance-export", CLI + [
+        self.run("conformance-export", self.cli + [
             "conformance", str(ROOT / "examples/SimpleSupportDesk/desk.aorg"),
             "-o", str(self.work / "desk.conformance.json"),
         ])
-        self.run("tck-dotnet", CLI + ["certify", "--builtin", "dotnet"])
+        self.run("tck-dotnet", self.cli + ["certify", "--builtin", "dotnet"])
 
     def kernel_snippet(self, blocks: list[dict]) -> bool:
         snippet = next(block["code"] for block in blocks
@@ -247,7 +254,9 @@ class Verifier:
         ]):
             return False
         (project / "Program.cs").write_text("using AutoOrg.Core;\nusing AutoOrg.Runtime;\nusing Xunit;\n" + snippet)
-        return self.run("kernel-snippet:docs/testing.md", ["dotnet", "run", "--project", str(project)])
+        return self.run("kernel-snippet:docs/testing.md", [
+            "dotnet", "run", "--configuration", self.configuration, "--project", str(project),
+        ])
 
     def adapter_snippets(self, blocks: list[dict]) -> None:
         selected = [
@@ -323,7 +332,9 @@ sealed class ApprovalInbox : IApprovalInbox
 """
         classes = "\n".join(re.sub(r"^using [^\n]+\n", "", block["code"], flags=re.MULTILINE) for block in selected)
         (project / "Program.cs").write_text(harness + classes)
-        passed = self.run("csharp-documentation-adapters", ["dotnet", "run", "--project", str(project)])
+        passed = self.run("csharp-documentation-adapters", [
+            "dotnet", "run", "--configuration", self.configuration, "--project", str(project),
+        ])
         for block in selected:
             block["status"] = "executed" if passed else "failed"
             block["execution_context"] = "Generated support-desk contracts, recording HTTP handler, local signed-inbox fixture."
@@ -367,7 +378,7 @@ sealed class ApprovalInbox : IApprovalInbox
                 code = "org DocumentationSnippet {\n" + code + "\n}"
             spec = self.work / f"snippet-{index}.aorg"
             spec.write_text(code)
-            passed = self.run(f"snippet-parse:{source}", CLI + [
+            passed = self.run(f"snippet-parse:{source}", self.cli + [
                 "contracts", str(spec), "--lang", "python", "-o", str(self.work / f"snippet-{index}.py"),
             ])
             block["status"] = "parse-only" if passed else "failed"
@@ -398,13 +409,18 @@ def main() -> int:
     parser.add_argument("--python", default=str(local_python) if local_python.exists() else sys.executable)
     parser.add_argument("--report", type=Path, help="Write results and the documentation block inventory as JSON.")
     parser.add_argument("--timeout", type=int, default=180)
+    parser.add_argument("--configuration", choices=("Debug", "Release"), default="Debug")
+    parser.add_argument("--skip-cli-build", action="store_true",
+                        help="Reuse a CLI already built in --configuration; missing outputs fail the checks.")
     args = parser.parse_args()
     blocks = documentation_blocks(ROOT)
     with tempfile.TemporaryDirectory(prefix="autoorg-examples-") as directory:
-        verifier = Verifier(Path(directory), args.python, args.timeout)
+        verifier = Verifier(Path(directory), args.python, args.timeout, args.configuration)
         if args.group in ("all", "dotnet", "python", "snippets"):
-            if not verifier.run("build-cli", ["dotnet", "build", str(ROOT / "src/core/AutoOrg.Cli"),
-                                              "--nologo", "--verbosity", "quiet"]):
+            if not args.skip_cli_build and not verifier.run("build-cli", [
+                "dotnet", "build", str(ROOT / "src/core/AutoOrg.Cli"),
+                "--configuration", args.configuration, "--nologo", "--verbosity", "quiet",
+            ]):
                 groups = ()
             else:
                 groups = ("dotnet", "python", "snippets") if args.group == "all" else (args.group,)
@@ -417,7 +433,7 @@ def main() -> int:
             if "python" in groups:
                 if verifier.run("python-dependencies", [args.python, "-c", "import autoorg, langgraph"]):
                     verifier.offline_apps("python")
-                    verifier.run("tck-python", CLI + [
+                    verifier.run("tck-python", verifier.cli + [
                         "certify", "--adapter", f"{args.python} -m autoorg.tck_adapter",
                     ])
                 for app in sorted((ROOT / "examples").glob("*/langgraph/*.py")):

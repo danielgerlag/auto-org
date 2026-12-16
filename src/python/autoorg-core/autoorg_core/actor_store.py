@@ -58,6 +58,7 @@ def _envelope_wire(e: OrgEnvelope) -> dict[str, Any]:
 def _serialize_state(state: ActorInstanceState) -> dict[str, Any]:
     return {
         "fields": _json_fields(state.fields),
+        **({"actor_version": state.actor_version} if state.actor_version is not None else {}),
         "set_fields": sorted(k for k, v in state.fields.items() if isinstance(v, set)),
         "processed_ids": sorted(state.processed_envelope_ids),
         **({"effect_ledger": sorted(state.effect_ledger)} if state.effect_ledger else {}),
@@ -66,6 +67,8 @@ def _serialize_state(state: ActorInstanceState) -> dict[str, Any]:
 
 
 def _deserialize_state(raw: dict[str, Any]) -> ActorInstanceState:
+    if "actor_version" in raw and not isinstance(raw["actor_version"], str):
+        raise ValueError("Actor version must be a string")
     fields = deepcopy(raw["fields"])
     if not isinstance(fields, dict):
         raise ValueError("Actor fields must be an object")
@@ -81,6 +84,7 @@ def _deserialize_state(raw: dict[str, Any]) -> ActorInstanceState:
         fields[name] = set(values)
     return ActorInstanceState(
         fields=fields,
+        actor_version=raw.get("actor_version"),
         processed_envelope_ids=set(raw["processed_ids"]),
         effect_ledger=decode_effect_ledger(raw.get("effect_ledger", [])),
         stashed_envelopes=[_decode_envelope(e) for e in raw["stashed_envelopes"]],

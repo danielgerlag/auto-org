@@ -7,10 +7,63 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from verify_examples import Verifier, documentation_blocks
+from verify_examples import Result, Verifier, documentation_blocks, main
 
 
 class VerificationTests(unittest.TestCase):
+    def test_cli_build_is_reused_with_the_selected_configuration(self):
+        for configuration, skip_build in (("Debug", False), ("Release", False), ("Release", True)):
+            args = ["verify_examples.py", "--group", "python", "--configuration", configuration]
+            if skip_build:
+                args.append("--skip-cli-build")
+            with self.subTest(configuration=configuration, skip_build=skip_build), \
+                    patch.object(sys, "argv", args), \
+                    patch("verify_examples.documentation_blocks", return_value=[]), \
+                    patch.object(Verifier, "offline_apps"), \
+                    patch.object(Verifier, "run", autospec=True, return_value=True) as run, \
+                    contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(0, main())
+                builds = [call.args[2] for call in run.call_args_list if call.args[1] == "build-cli"]
+                self.assertEqual(0 if skip_build else 1, len(builds))
+                commands = builds + [
+                    call.args[2] for call in run.call_args_list if call.args[1] == "tck-python"
+                ]
+                for command in commands:
+                    self.assertEqual(configuration, command[command.index("--configuration") + 1])
+                self.assertIn("--no-build", commands[-1])
+
+    def test_reusing_a_missing_cli_fails_without_rebuilding(self):
+        def run(verifier, name, command, **kwargs):
+            if name == "tck-python":
+                verifier.results.append(Result(name, "failed", command, "CLI output is missing"))
+                return False
+            return True
+
+        with patch.object(sys, "argv", [
+                "verify_examples.py", "--group", "python", "--skip-cli-build",
+        ]), patch("verify_examples.documentation_blocks", return_value=[]), \
+                patch.object(Verifier, "offline_apps"), \
+                patch.object(Verifier, "run", autospec=True, side_effect=run) as commands, \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(1, main())
+            self.assertNotIn("build-cli", [call.args[1] for call in commands.call_args_list])
+
+    def test_dotnet_examples_build_and_run_the_same_configuration(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            project = root / "examples/Sample/maf/Sample.csproj"
+            project.parent.mkdir(parents=True)
+            project.touch()
+            with patch("verify_examples.ROOT", root), \
+                    patch.object(Verifier, "run", autospec=True, return_value=True) as run:
+                verifier = Verifier(root, sys.executable, 10, "Release")
+                verifier.build_apps()
+                build = run.call_args.args[2]
+                app = verifier.app_command("Sample", "dotnet")
+                for command in (build, app, verifier.cli):
+                    self.assertEqual("Release", command[command.index("--configuration") + 1])
+                self.assertIn("--no-build", app)
+
     def test_expected_failure_requires_the_diagnostic(self):
         with tempfile.TemporaryDirectory() as directory, contextlib.redirect_stdout(io.StringIO()):
             verifier = Verifier(Path(directory), sys.executable, 10)

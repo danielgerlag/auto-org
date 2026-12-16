@@ -14,7 +14,9 @@ internal static class AssuranceReport
             Property(output, property, exhaustive: report.ExploredAllStates && property.Result != ProofPropertyResults.Skipped);
         if (!showDomains && report.DerivedDomains?.Count > 0)
             output.WriteLine("  Use `aorg verify --show-domains` for the explored value domains.");
-        if (properties.Count == 0)
+        if (verify.ConservationClaims.Count > 0)
+            output.WriteLine($"  {verify.Name}: conservation is checked separately by induction, not BFS.");
+        else if (properties.Count == 0)
             output.WriteLine($"  {verify.Name}: no properties checked; add a property to the verify block.");
         if (report.FailureKind == "StateLimitExceeded")
             output.WriteLine("  Exploration incomplete; raise MaxStates or reduce the model and rerun.");
@@ -40,7 +42,7 @@ internal static class AssuranceReport
         var properties = cert.Properties ?? [];
         output.WriteLine($"  Coverage: {coverage.PropertiesProved}/{coverage.PropertiesChecked} bounded properties proved, " +
             $"{coverage.ExploredStates} states, {coverage.TransitionsExplored} transitions, {coverage.DecisionsSkipped} skipped decision(s).");
-        if (coverage.PropertiesChecked == 0)
+        if (coverage.PropertiesChecked == 0 && !properties.Any(p => p.Kind == "conservation"))
             output.WriteLine("  No bounded properties checked; add a verify block with an invariant, temporal or effect property.");
         if (!modelsReported)
         {
@@ -104,9 +106,13 @@ internal static class AssuranceReport
     internal static void Property(TextWriter output, ProofPropertyResult p, bool exhaustive)
     {
         var name = string.IsNullOrEmpty(p.Verify) ? p.Name : $"{p.Verify}.{p.Name}";
-        var scope = p is { Kind: "ranked_response", Ranking: { } rank }
-            ? $"conditional on reliable per-key fair_delivery {rank.FairDelivery}, decreases {rank.Field}"
-            : p.IsUnbounded ? "unbounded" : exhaustive ? "exhaustive finite" : "bounded";
+        var scope = p switch
+        {
+            { Kind: "ranked_response", Ranking: { } rank } =>
+                $"conditional on reliable per-key fair_delivery {rank.FairDelivery}, decreases {rank.Field}",
+            { Kind: "conservation" } => "conditional on fresh state, enforced ingress and reliable logical delivery",
+            _ => p.IsUnbounded ? "unbounded" : exhaustive ? "exhaustive finite" : "bounded"
+        };
         var outcome = p.Result.ToUpperInvariant();
         if (p.IsUnbounded && p.Result == ProofPropertyResults.Proved)
             outcome += Fragment(p.FuzzValidated);
@@ -125,7 +131,7 @@ internal static class AssuranceReport
         if (p.TriggerCount is int count)
             output.WriteLine($"  [TRIGGER] {name}: {count} distinct {(p.Kind == "response" ? "actor keys" : "matching tuples")}");
         if (p.Result == ProofPropertyResults.Skipped && p.IsUnbounded)
-            output.WriteLine($"    {NextAction(status, p.Ranking)}");
+            output.WriteLine($"    {NextAction(status, p.Kind)}");
     }
 
     public static string Fragment(bool? validated) => validated switch
@@ -142,10 +148,12 @@ internal static class AssuranceReport
         _ => status.ToString().ToUpperInvariant()
     };
 
-    public static string NextAction(InductionStatus? status, ResponseRanking? ranking = null) => status switch
+    public static string NextAction(InductionStatus? status, string kind) => status switch
     {
-        InductionStatus.Unknown when ranking is not null => "Check the solver and look for a world input that opens the response and queues the progress message.",
-        InductionStatus.NotInductive when ranking is not null => "Check the local invariants, same-key delivery and rank on every pending path.",
+        InductionStatus.Unsupported when kind == "conservation" => "Use the supported conservation fragment; BFS cannot discharge this claim.",
+        InductionStatus.NotInductive when kind == "conservation" => "Check fresh-key defaults, consumed amounts and committed outbox entries. This is not a reachable trace.",
+        InductionStatus.Unknown when kind == "ranked_response" => "Check the solver and look for a world input that opens the response and queues the progress message.",
+        InductionStatus.NotInductive when kind == "ranked_response" => "Check the local invariants, same-key delivery and rank on every pending path.",
         InductionStatus.Unsupported => "Use supported constructs for induction or rely only on the bounded check.",
         InductionStatus.Unknown => "Check solver diagnostics and retry `aorg prove` with a larger --timeout-ms.",
         InductionStatus.NotInductive => "Strengthen the invariant or increase --depth to search for a reachable violation.",
@@ -158,7 +166,8 @@ internal static class AssuranceReport
     {
         foreach (var v in spec.Verifications)
         {
-            foreach (var name in v.Invariants.Select(i => i.Name).Concat(v.EffectList.Select(e => e.Name)))
+            foreach (var name in v.Invariants.Select(i => i.Name).Concat(v.EffectList.Select(e => e.Name))
+                         .Concat(v.ConservationClaims.Select(c => c.Name)))
                 output.WriteLine($"  {v.Name}.{name}: no unbounded result (solver unavailable).");
             foreach (var r in v.Responses ?? [])
                 if (r.Ranking is not null)
@@ -177,6 +186,8 @@ internal static class AssuranceReport
 
     public static void DeclaredAssumptions(TextWriter output, OrgSpec spec)
     {
+        if (spec.Verifications.Any(v => v.ConservationClaims.Count > 0))
+            output.WriteLine("  [ASSUME] Conservation: fresh keys, empty initial transit, enforced ingress, no logical transport loss, fabrication or duplicate delivery.");
         foreach (var v in spec.Verifications)
             foreach (var r in v.Responses ?? [])
                 if (r.Ranking is { } rank)

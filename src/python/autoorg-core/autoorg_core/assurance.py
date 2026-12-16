@@ -69,6 +69,8 @@ def _check_induction_fragment(ir: dict) -> None:
     from .effects import _statements
 
     actors = _records(ir["actors"], "actor")
+    if any(v.get("conservations") for v in ir["verifications"]):
+        raise ValueError("conservation claims are outside fuzz-validated induction")
     if not actors or _records(ir["enums"], "enum") or any(v.get("effects") for v in ir["verifications"]):
         raise ValueError("fuzz-validated induction needs actors, no enums and no effect contracts")
     if _calls_effect_hash(ir):
@@ -130,6 +132,8 @@ def _check_protection(ir: dict, blocks: dict[str, dict], bounds: dict[str, dict]
 def _declarations(blocks: dict[str, dict]) -> dict[tuple[str, str], str]:
     expected = {}
     for verify, block in blocks.items():
+        if block.get("conservations"):
+            raise ValueError(f"{verify}: conservation is not eligible for strict_formal assurance")
         if block.keys() - {"name", "bounds", "externalEmits", *_KINDS}:
             raise ValueError(f"{verify}: unsupported verify declaration")
         for field, kind in _KINDS.items():
