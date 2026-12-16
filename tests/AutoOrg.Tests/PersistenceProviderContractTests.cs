@@ -234,11 +234,22 @@ public sealed class PersistenceProviderContractTests
         Assert.Equal(7, first.GetProperty("Sender").GetProperty(sender).GetProperty("debited").GetInt32());
         Assert.Equal(7, second.GetProperty("Receiver").GetProperty(receiver).GetProperty("credited").GetInt32());
         Assert.False(first.GetProperty("Receiver").TryGetProperty(receiver, out _));
+        using var inbox = new PostgresInboxStore(db);
+        await inbox.GetScopeSecretAsync(current);
+        await inbox.TryAdmitAsync(InboxStoreContract.Entry(current, "pending", "lane"), new InboxLimits(10, 10));
+        (await remote.DeleteAsync($"/v1/orgs/{orgId}")).EnsureSuccessStatusCode();
+        Assert.Null(await registry.GetAsync(orgId));
+        Assert.Null(await inbox.GetAsync(current, "pending"));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => inbox.GetScopeSecretAsync(current));
         await peer.App.StopAsync();
         await server.App.StopAsync();
-        await registry.DeleteAsync(orgId);
         await using var cleanup = new NpgsqlConnection(db);
         await cleanup.OpenAsync();
+        await using (var scopeCleanup = new NpgsqlCommand("DELETE FROM autoorg_inbox_scopes WHERE scope=@scope", cleanup))
+        {
+            scopeCleanup.Parameters.AddWithValue("scope", current);
+            await scopeCleanup.ExecuteNonQueryAsync();
+        }
         await using var delete = new NpgsqlCommand("DELETE FROM autoorg_actors WHERE actor_name IN (@debit, @credit)", cleanup);
         delete.Parameters.AddWithValue("debit", current + "::Sender");
         delete.Parameters.AddWithValue("credit", current + "::Receiver");

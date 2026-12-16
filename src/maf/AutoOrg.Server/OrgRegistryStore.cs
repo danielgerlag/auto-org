@@ -203,6 +203,9 @@ public sealed class JsonDirOrgRegistryStore : IOrgRegistryStore
         Directory.CreateDirectory(_dir);
     }
 
+    internal FileStream AcquireConservationOwner()
+        => new(Path.Combine(_dir, ".conservation-owner.lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+
     private string FileFor(string orgId)
     {
         OrgIdValidator.ThrowIfInvalid(orgId);

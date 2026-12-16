@@ -300,6 +300,13 @@ public sealed class ConservationProofTests
                 using var http = new HttpClient { BaseAddress = new Uri(initial.App.Urls.Single()) };
                 (await http.PostAsJsonAsync("/v1/orgs/a/deploy", new { bundleJson, bindingsToml })).EnsureSuccessStatusCode();
                 (await http.PostAsJsonAsync("/v1/orgs/b/deploy", new { aorgSource = "org Healthy {}" })).EnsureSuccessStatusCode();
+                await using var peer = await Start();
+                using var second = new HttpClient { BaseAddress = new Uri(peer.App.Urls.Single()) };
+                (await second.GetAsync("/v1/orgs/b/state")).EnsureSuccessStatusCode();
+                Assert.Equal(System.Net.HttpStatusCode.ServiceUnavailable, (await second.GetAsync("/v1/orgs/a/state")).StatusCode);
+                Assert.Equal(System.Net.HttpStatusCode.ServiceUnavailable, (await second.DeleteAsync("/v1/orgs/a")).StatusCode);
+                (await http.GetAsync("/v1/orgs/a/state")).EnsureSuccessStatusCode();
+                await peer.App.StopAsync();
                 await initial.App.StopAsync();
             }
             var original = Path.Combine(temp.FullName, "original");
@@ -335,6 +342,64 @@ public sealed class ConservationProofTests
                 Assert.Equal(otherSecret, await inbox.GetScopeSecretAsync(other));
                 await unavailable.App.StopAsync();
             }
+        }
+        finally { temp.Delete(true); }
+    }
+
+    [Fact]
+    public async Task RetiredConservationInboxWaitsForThePinnedJsonDirectory()
+    {
+        var temp = Directory.CreateTempSubdirectory("retired-inbox-");
+        try
+        {
+            var store = Path.Combine(temp.FullName, "actors");
+            var registry = Path.Combine(temp.FullName, "registry");
+            var original = Path.Combine(temp.FullName, "original");
+            var options = new AutoOrgServerOptions
+            {
+                Mode = "api", RegistryDir = registry, ProofPolicyOverride = ProofPolicy.UnsafeUnverified,
+                BindHost = "127.0.0.1", ClusterMode = "none", IngressInboxOverride = "on"
+            };
+            async Task<BuiltApplianceServer> Start()
+            {
+                var server = await ApplianceHostBuilder.BuildAsync(options);
+                server.App.Urls.Clear();
+                server.App.Urls.Add("http://127.0.0.1:0");
+                await server.App.StartAsync();
+                return server;
+            }
+            using var records = new JsonDirOrgRegistryStore(registry);
+            await using (var first = await Start())
+            {
+                using var http = new HttpClient { BaseAddress = new Uri(first.App.Urls.Single()) };
+                var bundleJson = OrgBundle.Build(AorgParser.Parse(Source), Source).ToManifestJson();
+                var bindingsToml = $"[actors]\nbackend = \"json_dir\"\npath = \"{store.Replace('\\', '/')}\"";
+                (await http.PostAsJsonAsync("/v1/orgs/a/deploy", new { bundleJson, bindingsToml })).EnsureSuccessStatusCode();
+                await first.App.StopAsync();
+            }
+            var scope = (await records.GetAsync("a"))!.InboxScope;
+            var inboxPath = Path.Combine(store, "_inbox");
+            var saved = new JsonDirInboxStore(inboxPath);
+            var secret = await saved.GetScopeSecretAsync(scope);
+            await saved.TryAdmitAsync(InboxStoreContract.Entry(scope, "pending", "L"), new InboxLimits(10, 10));
+            Directory.Move(store, original);
+            Directory.CreateDirectory(store);
+            await using var restarted = await Start();
+            using var admin = new HttpClient { BaseAddress = new Uri(restarted.App.Urls.Single()) };
+            using var response = await admin.DeleteAsync("/v1/orgs/a");
+            Assert.Equal(System.Net.HttpStatusCode.Accepted, response.StatusCode);
+            Assert.True((await response.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("inboxPurgePending").GetBoolean());
+            Assert.Null(await records.GetAsync("a"));
+            Assert.Empty(Directory.GetFileSystemEntries(store));
+            Directory.Delete(store);
+            Directory.Move(original, store);
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+            while (Directory.EnumerateFiles(Path.Combine(inboxPath, "secrets")).Any())
+                await Task.Delay(50, timeout.Token);
+            var restored = new JsonDirInboxStore(inboxPath);
+            Assert.Null(await restored.GetAsync(scope, "pending"));
+            Assert.NotEqual(secret, await restored.GetScopeSecretAsync(scope));
+            await restarted.App.StopAsync();
         }
         finally { temp.Delete(true); }
     }

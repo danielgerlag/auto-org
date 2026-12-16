@@ -28,7 +28,9 @@ namespace AutoOrg.Server;
 /// </summary>
 public static class ControlPlaneHostBuilder
 {
-    private sealed class StoreIdentityMismatch() : Exception("The conservation actor store no longer matches this deployment.");
+    private sealed class ConservationUnavailable(
+        string message = "The conservation actor store no longer matches this deployment.", Exception? inner = null)
+        : Exception(message, inner);
 
     internal static string PostgresActorStoreId(PostgresConnectionSource source)
     {
@@ -68,7 +70,7 @@ public static class ControlPlaneHostBuilder
             finally { File.Delete(temporary); }
         }
         if (!File.Exists(marker) || !Guid.TryParseExact(File.ReadAllText(marker), "N", out var id))
-            throw new StoreIdentityMismatch();
+            throw new ConservationUnavailable();
         return id.ToString("N");
     }
 
@@ -189,7 +191,7 @@ public static class ControlPlaneHostBuilder
                 ctx.Response.StatusCode = StatusCodes.Status409Conflict;
                 await ctx.Response.WriteAsJsonAsync(new { ok = false, error = ex.Message });
             }
-            catch (StoreIdentityMismatch ex)
+            catch (ConservationUnavailable ex)
             {
                 await StoreErrorHttp.UnavailableResult(ctx, 5, message: ex.Message).ExecuteAsync(ctx);
             }
@@ -206,6 +208,21 @@ public static class ControlPlaneHostBuilder
         // deployment incarnation's scope by NamespacedInboxStore). A remount keeps its queue, and one json_dir directory has one writer.
         var inboxStores = new ConcurrentDictionary<string, Lazy<IInboxStore>>(StringComparer.Ordinal);
         var sharedRegistry = registry is not (InMemoryOrgRegistryStore or JsonDirOrgRegistryStore);
+        var ownerGate = new object();
+        FileStream? owner = null;
+        void RequireConservationOwner()
+        {
+            if (registry is not JsonDirOrgRegistryStore json) return;
+            lock (ownerGate)
+            {
+                try { owner ??= json.AcquireConservationOwner(); }
+                catch (IOException ex)
+                {
+                    throw new ConservationUnavailable("Could not acquire exclusive conservation ownership of the JSON registry.", ex);
+                }
+            }
+        }
+
         IInboxStore SharedInboxStore(ActorStoreBindingEntry? b, string? baseDirectory, bool useOverride = true)
         {
             if (useOverride && options.InboxStoreOverride is { } shared) return shared;
@@ -257,6 +274,7 @@ public static class ControlPlaneHostBuilder
             if (sharedRegistry && inboxEnabled && InboxStoreFactory.IsEnabled(ingressBinding, binding) &&
                 (options.InboxStoreOverride is not null || SharedInboxStore(binding, baseBindingsDir) is not PostgresInboxStore))
                 throw new InvalidOperationException("Conservation with a shared registry requires the PostgreSQL inbox derived from the actor binding for atomic scope retirement.");
+            RequireConservationOwner();
             return ConservationStoreId(binding, bindingsToml, baseBindingsDir, initialize: previous is null);
         }
 
@@ -271,7 +289,7 @@ public static class ControlPlaneHostBuilder
             }
             if (rec.ConservationStoreId != DeploymentStoreId(bundle, parsedBindings?.Actors, rec.BindingsToml, rec) ||
                 (rec.RequiresFreshState && string.IsNullOrEmpty(rec.Incarnation)))
-                throw new StoreIdentityMismatch();
+                throw new ConservationUnavailable();
 
             var cfg = parsedBindings is not null
                 ? ToFoundryConfig(parsedBindings, bundle.Spec, baseBindingsDir)
@@ -443,17 +461,32 @@ public static class ControlPlaneHostBuilder
 
         // Inboxes of deleted incarnations whose purge has not succeeded yet; the reconciliation loop retries them. Each is
         // pinned to its own incarnation's scope, so a late purge can never touch a redeployed org's inbox.
-        var pendingPurges = new ConcurrentDictionary<Func<Task<int>>, string>();
+        var pendingPurges = new ConcurrentDictionary<string, Func<Task<int>>>(StringComparer.Ordinal);
+        Task<int> PurgeConservationInboxAsync(OrgDeploymentRecord record, IngressInbox? inbox)
+        {
+            var binding = string.IsNullOrWhiteSpace(record.BindingsToml)
+                ? baseBindings?.Actors : ParseDeployedBindings(record.BindingsToml).Actors;
+            // An explicit local override is independent of the actor directory. For derived stores,
+            // recheck the destination on every retry, before touching even a cached inbox.
+            if ((sharedRegistry || options.InboxStoreOverride is null) &&
+                record.ConservationStoreId != ConservationStoreId(binding, record.BindingsToml, baseBindingsDir))
+                throw new ConservationUnavailable();
+            if (inbox is not null) return inbox.DeleteScopeAsync();
+            var store = SharedInboxStore(binding, baseBindingsDir, useOverride: !sharedRegistry);
+            return new NamespacedInboxStore(record.OrgId, store, record.InboxScope, retireOnDelete: true)
+                .DeleteScopeAsync(record.OrgId);
+        }
+
         async Task PurgePendingAsync()
         {
-            foreach (var (purge, orgId) in pendingPurges)
+            foreach (var pending in pendingPurges)
             {
                 try
                 {
-                    await purge().ConfigureAwait(false);
-                    pendingPurges.TryRemove(purge, out _);
+                    await pending.Value().ConfigureAwait(false);
+                    pendingPurges.TryRemove(pending);
                 }
-                catch (Exception ex) { app.Logger.LogWarning(ex, "Purging the inbox of deleted org {OrgId} failed; retrying", orgId); }
+                catch (Exception ex) { app.Logger.LogWarning(ex, "Purging retired inbox scope {Scope} failed; retrying", pending.Key); }
             }
         }
 
@@ -463,8 +496,11 @@ public static class ControlPlaneHostBuilder
         {
             if (!mounted.TryRemove(orgId, out var old)) return;
             await old.DisposeAsync().ConfigureAwait(false);
-            if (old.Inbox is null) return;
-            pendingPurges[() => old.Inbox.DeleteScopeAsync()] = orgId;
+            if (old.Record.RequiresFreshState)
+                pendingPurges[old.Incarnation] = () => PurgeConservationInboxAsync(old.Record, old.Inbox);
+            else if (old.Inbox is not null)
+                pendingPurges[old.Incarnation] = () => old.Inbox.DeleteScopeAsync();
+            else return;
             await PurgePendingAsync().ConfigureAwait(false);
         }
 
@@ -875,6 +911,7 @@ public static class ControlPlaneHostBuilder
                 return Results.Json(new { ok = false, error = $"Invalid orgId '{orgId}'." }, statusCode: 400);
             var rec = await registry.GetAsync(orgId, reqCt);
             if (rec is null) return Results.NotFound(new { error = $"Org '{orgId}' not found." });
+            if (rec.RequiresFreshState) RequireConservationOwner();
             var saved = await registry.SaveAsync(rec with { Status = "paused" }, "pause", reqCt);
             await EnsureOrgUpToDateAsync(orgId, reqCt);
             return Results.Json(new { ok = true, saved.OrgId, saved.Generation, saved.Status });
@@ -888,6 +925,7 @@ public static class ControlPlaneHostBuilder
                 return Results.Json(new { ok = false, error = $"Invalid orgId '{orgId}'." }, statusCode: 400);
             var rec = await registry.GetAsync(orgId, reqCt);
             if (rec is null) return Results.NotFound(new { error = $"Org '{orgId}' not found." });
+            if (rec.RequiresFreshState) RequireConservationOwner();
             var saved = await registry.SaveAsync(rec with { Status = "active" }, "resume", reqCt);
             await EnsureOrgUpToDateAsync(orgId, reqCt);
             return Results.Json(new { ok = true, saved.OrgId, saved.Generation, saved.Status });
@@ -905,8 +943,7 @@ public static class ControlPlaneHostBuilder
             {
                 // A missing actor store must not prevent retirement. Fence the exact snapshot before
                 // taking the mount gate: in-memory registry listeners run inline and use the same gate.
-                var binding = string.IsNullOrWhiteSpace(record.BindingsToml)
-                    ? baseBindings?.Actors : ParseDeployedBindings(record.BindingsToml).Actors;
+                RequireConservationOwner();
                 var hadMount = mounted.TryGetValue(orgId, out var local) && local.Incarnation == record.InboxScope;
                 if (!await registry.DeleteIfCurrentAsync(record, reqCt)) throw new DeploymentConflictException();
                 var gate = mountLocks.GetOrAdd(orgId, _ => new SemaphoreSlim(1, 1));
@@ -915,14 +952,15 @@ public static class ControlPlaneHostBuilder
                 {
                     if (mounted.TryGetValue(orgId, out local) && local.Incarnation == record.InboxScope)
                         await PurgeDeletedOrgAsync(orgId);
-                    else if (!hadMount && inboxEnabled && InboxStoreFactory.IsEnabled(ingressBinding, binding))
+                    else if (!hadMount)
                     {
-                        pendingPurges[() => new NamespacedInboxStore(orgId, SharedInboxStore(binding, baseBindingsDir, useOverride: !sharedRegistry),
-                            record.InboxScope, retireOnDelete: true).DeleteScopeAsync(orgId)] = orgId;
+                        pendingPurges[record.InboxScope] = () => PurgeConservationInboxAsync(record, null);
                         await PurgePendingAsync();
                     }
                 }
                 finally { gate.Release(); }
+                if (pendingPurges.ContainsKey(record.InboxScope))
+                    return Results.Json(new { ok = true, deleted = orgId, inboxPurgePending = true }, statusCode: 202);
                 return Results.Json(new { ok = true, deleted = orgId });
             }
             // Mount ordinary orgs first so this pod purges the inbox even if it never served the org.
@@ -1468,6 +1506,7 @@ public static class ControlPlaneHostBuilder
             foreach (var g in mountLocks.Values) g.Dispose();
             foreach (var s in inboxStores.Values)
                 if (s.IsValueCreated && s.Value is IDisposable d) d.Dispose();
+            lock (ownerGate) owner?.Dispose();
         }));
 
         var built = new BuiltApplianceServer
