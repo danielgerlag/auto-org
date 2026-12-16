@@ -638,7 +638,13 @@ public sealed class ConservationProofTests
         Assert.False(proof.FuzzValidated);
         Assert.Equal("Proved", proof.InductionStatus);
         Assert.Contains("in_transit(Credit.amount)", proof.Detail);
-        Assert.False(Assert.Single(cert.Engines, e => e.Name == "induction").FuzzValidatedFragment);
+        var induction = Assert.Single(cert.Engines, e => e.Name == "induction");
+        Assert.False(induction.FuzzValidatedFragment);
+        foreach (var extra in new[] { induction, induction with { Passed = false }, induction with { Completed = false } })
+        {
+            var conflicting = cert with { Engines = [.. cert.Engines, extra] };
+            Assert.Throws<OrgBundleIntegrityException>(() => ProofCertifier.Seal(spec, Source, conflicting).VerifyIntegrity(ProofPolicy.DevBfs));
+        }
         Assert.Contains(cert.StrictFormalBlockers(), b => b.Contains("conservation"));
         var bundle = ProofCertifier.Seal(spec, Source, cert);
         var manifest = bundle.ToManifestJson();

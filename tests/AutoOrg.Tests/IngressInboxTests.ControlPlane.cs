@@ -74,6 +74,7 @@ public sealed partial class IngressInboxTests
     {
         private int _lists;
         public bool SupportsConditionalDelete => true;
+        public bool SupportsAtomicConservationSave { get; init; }
         public Func<OrgDeploymentRecord, Task>? BeforeDelete { get; set; }
         public async Task<bool> DeleteIfCurrentAsync(OrgDeploymentRecord expected, CancellationToken ct = default)
         {
@@ -254,6 +255,46 @@ public sealed partial class IngressInboxTests
         await cp.DeployAsync("legacy", CpSource);
         (await cp.Admin.DeleteAsync("/v1/orgs/legacy")).EnsureSuccessStatusCode();
         Assert.Null(await inner.GetAsync("legacy"));
+
+        foreach (var atomic in new[] { false, true })
+        {
+            var adapter = new StaleListRegistry(inner) { SupportsAtomicConservationSave = atomic };
+            await using var custom = await StartControlPlane("", registry: adapter);
+            using var response = await custom.Admin.PostAsync("/v1/orgs/custom/deploy", Json(new { bundleJson }));
+            Assert.Equal(HttpStatusCode.UnprocessableEntity, response.StatusCode);
+            Assert.Contains(atomic ? "distributed turn locking" : "atomic save compatibility", await response.Content.ReadAsStringAsync());
+            Assert.Null(await inner.GetAsync("custom"));
+        }
+    }
+
+    [Fact]
+    public async Task ApiMode_JsonRegistryInstancesSerializeConservationChanges()
+    {
+        var dir = Directory.CreateTempSubdirectory("registry-writers-");
+        try
+        {
+            using var first = new JsonDirOrgRegistryStore(dir.FullName);
+            using var second = new JsonDirOrgRegistryStore(dir.FullName);
+            var record = new OrgDeploymentRecord("org", 0, "active", "N", "1", "contract", "law", "{}", "", null,
+                DateTimeOffset.UtcNow) { ConservationStoreId = "one" };
+            async Task<bool> Attempt(Func<Task> change)
+            {
+                try { await change(); return true; }
+                catch (DeploymentConflictException) { return false; }
+            }
+            var competing = await Task.WhenAll(
+                Attempt(() => first.SaveAsync(record, "deploy")),
+                Attempt(() => second.SaveAsync(record with { ConservationStoreId = "two" }, "deploy")));
+            Assert.Single(competing, succeeded => succeeded);
+            var saved = (await first.GetAsync("org"))!;
+            var paused = saved with { Status = "paused" };
+            var updates = await Task.WhenAll(
+                Attempt(() => first.SaveAsync(paused, "pause")),
+                Attempt(() => second.DeleteIfCurrentAsync(saved)));
+            Assert.Single(updates, succeeded => succeeded);
+            Assert.Equal(updates[0] ? "paused" : null, (await first.GetAsync("org"))?.Status);
+        }
+        finally { dir.Delete(true); }
     }
 
     [Fact]

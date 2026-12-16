@@ -724,7 +724,8 @@ public sealed class PostgresActorStateStore : IActorStateStore
     {
         var list = new List<ActorPersistedEntry>();
         await using var conn = await _db.OpenConnectionAsync(ct).ConfigureAwait(false);
-        await using var cmd = new NpgsqlCommand("SELECT payload_json::text FROM autoorg_actors", conn);
+        await using var cmd = new NpgsqlCommand("SELECT payload_json::text FROM autoorg_actors WHERE actor_name = ANY(@actors)", conn);
+        cmd.Parameters.AddWithValue("actors", actors.Keys.ToArray());
         await using var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
         while (await r.ReadAsync(ct).ConfigureAwait(false))
         {
@@ -1912,6 +1913,14 @@ public sealed class PostgresInboxStore : IInboxStore, IDisposable
                 _scopeDepth[scope] = (cached.Count + 1, cached.At);
     }
 
+    private static async Task<bool> LockActiveScopeAsync(NpgsqlConnection conn, NpgsqlTransaction tx, string scope, CancellationToken ct)
+    {
+        // Concurrent writers share the lock until commit. Retirement updates the row before purging.
+        await using var active = Cmd("SELECT NOT retired FROM autoorg_inbox_scopes WHERE scope=@s FOR SHARE",
+            conn, tx, ("s", scope));
+        return await active.ExecuteScalarAsync(ct).ConfigureAwait(false) is true;
+    }
+
     public Task<InboxAdmitResult> TryAdmitAsync(InboxEntry entry, InboxLimits limits, CancellationToken ct = default)
         => AdmitAsync(entry, limits, requireActiveScope: false, ct);
 
@@ -1924,15 +1933,8 @@ public sealed class PostgresInboxStore : IInboxStore, IDisposable
         {
             await using var conn = await _db.OpenConnectionAsync(ct).ConfigureAwait(false);
             await using var tx = await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
-            if (requireActiveScope)
-            {
-                // Receipt issuance creates the row. Hold a shared lock through commit even when
-                // this replica cached its secret: retirement must precede or purge this admission.
-                await using var active = Cmd("SELECT NOT retired FROM autoorg_inbox_scopes WHERE scope=@s FOR SHARE",
-                    conn, tx, ("s", entry.Scope));
-                if (await active.ExecuteScalarAsync(ct).ConfigureAwait(false) is not true)
-                    throw new InvalidOperationException("Inbox scope is missing or retired.");
-            }
+            if (requireActiveScope && !await LockActiveScopeAsync(conn, tx, entry.Scope, ct).ConfigureAwait(false))
+                throw new InvalidOperationException("Inbox scope is missing or retired.");
             var lane = await EnsureLaneAsync(conn, tx, entry.Scope, entry.LaneKey, ct).ConfigureAwait(false);
             var laneDepth = lane.Tail >= lane.Head ? lane.Tail - lane.Head + 1 : 0;
             var scopeDepth = await ScopeDepthAsync(conn, tx, entry.Scope, ct, limits.ExactDepth).ConfigureAwait(false);
@@ -2254,10 +2256,25 @@ public sealed class PostgresInboxStore : IInboxStore, IDisposable
     public async Task AppendOutputAsync(string scope, InboxOutput output, CancellationToken ct = default)
     {
         await using var conn = await _db.OpenConnectionAsync(ct).ConfigureAwait(false);
+        await InsertOutputAsync(conn, null, scope, output, ct).ConfigureAwait(false);
+    }
+
+    public Task AppendOutputToActiveScopeAsync(string scope, InboxOutput output, CancellationToken ct = default)
+        => TxAsync(async (conn, tx) =>
+        {
+            // Recovery can emit before this incarnation has issued its first receipt.
+            await EnsureScopeAsync(conn, tx, scope, ct).ConfigureAwait(false);
+            if (!await LockActiveScopeAsync(conn, tx, scope, ct).ConfigureAwait(false)) return false;
+            await InsertOutputAsync(conn, tx, scope, output, ct).ConfigureAwait(false);
+            return true;
+        }, ct);
+
+    private static async Task InsertOutputAsync(NpgsqlConnection conn, NpgsqlTransaction? tx, string scope, InboxOutput output, CancellationToken ct)
+    {
         await using var cmd = Cmd("""
             INSERT INTO autoorg_inbox_outputs (scope, envelope_id, correlation_id, output_json, emitted_at, root_envelope_id)
             VALUES (@s, @e, @c, @j::jsonb, @t, @root) ON CONFLICT (scope, envelope_id) DO NOTHING
-            """, conn, null, "root", output.RootEnvelopeId, ("s", scope), ("e", output.EnvelopeId), ("c", output.CorrelationId),
+            """, conn, tx, "root", output.RootEnvelopeId, ("s", scope), ("e", output.EnvelopeId), ("c", output.CorrelationId),
             ("j", InboxEntryCodec.SerializeOutput(output)), ("t", Ts(output.EmittedAtUtc)));
         await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
     }
@@ -2352,12 +2369,17 @@ public sealed class PostgresInboxStore : IInboxStore, IDisposable
             return open;
         }, ct);
 
+    private static async Task EnsureScopeAsync(NpgsqlConnection conn, NpgsqlTransaction? tx, string scope, CancellationToken ct)
+    {
+        await using var ins = Cmd("INSERT INTO autoorg_inbox_scopes (scope, secret) VALUES (@s, @k) ON CONFLICT (scope) DO NOTHING",
+            conn, tx, ("s", scope), ("k", RandomNumberGenerator.GetBytes(32)));
+        await ins.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+    }
+
     public async Task<byte[]> GetScopeSecretAsync(string scope, CancellationToken ct = default)
     {
         await using var conn = await _db.OpenConnectionAsync(ct).ConfigureAwait(false);
-        await using (var ins = Cmd("INSERT INTO autoorg_inbox_scopes (scope, secret) VALUES (@s, @k) ON CONFLICT (scope) DO NOTHING",
-            conn, null, ("s", scope), ("k", RandomNumberGenerator.GetBytes(32))))
-            await ins.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+        await EnsureScopeAsync(conn, null, scope, ct).ConfigureAwait(false);
         await using var sel = Cmd("SELECT secret FROM autoorg_inbox_scopes WHERE scope=@s AND NOT retired", conn, null, ("s", scope));
         return await sel.ExecuteScalarAsync(ct).ConfigureAwait(false) as byte[]
             ?? throw new InvalidOperationException("Inbox scope is missing or retired.");

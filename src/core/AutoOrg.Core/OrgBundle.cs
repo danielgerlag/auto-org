@@ -375,7 +375,8 @@ public sealed record OrgBundle(
                 evidence.IrSha256 != ir || evidence.AbstractionSha256 != abstraction ||
                 evidence.Engines is null || evidence.Engines.Any(e => e is null) ||
                 evidence.Properties is null || evidence.Properties.Any(p => p is null) ||
-                !evidence.Engines.Any(e => e.Name == "induction" && e.Completed && e.Passed))
+                evidence.Engines.Where(e => e.Name == "induction").ToArray() is not
+                    [{ Completed: true, Passed: true, FuzzValidatedFragment: false }])
                 throw new OrgBundleIntegrityException("Conservation needs an induction certificate for this exact IR.");
             var bounded = evidence.Properties.Where(p => p.IsBoundedClaim).ToArray();
             if (!evidence.Exhaustive || evidence.Coverage is not { Truncated: false } coverage ||

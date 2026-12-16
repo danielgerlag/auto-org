@@ -84,6 +84,9 @@ public interface IOrgRegistryStore : IDisposable
 {
     string BackendDescription { get; }
     bool SupportsConditionalDelete => false;
+    /// <summary>Every save checks conservation compatibility against the current row atomically with publication,
+    /// including ordinary replacements, and preserves the incarnation until deletion.</summary>
+    bool SupportsAtomicConservationSave => false;
     Task<IReadOnlyList<OrgDeploymentRecord>> ListAsync(CancellationToken ct = default);
     Task<OrgDeploymentRecord?> GetAsync(string orgId, CancellationToken ct = default);
     Task<IReadOnlyList<OrgDeploymentHistoryEntry>> GetHistoryAsync(string orgId, CancellationToken ct = default);
@@ -103,6 +106,7 @@ public sealed class InMemoryOrgRegistryStore : IOrgRegistryStore
 
     public string BackendDescription => "in_memory";
     public bool SupportsConditionalDelete => true;
+    public bool SupportsAtomicConservationSave => true;
 
     public Task<IReadOnlyList<OrgDeploymentRecord>> ListAsync(CancellationToken ct = default)
     {
@@ -191,6 +195,7 @@ public sealed class JsonDirOrgRegistryStore : IOrgRegistryStore
 
     public string BackendDescription => $"json_dir ({_dir})";
     public bool SupportsConditionalDelete => true;
+    public bool SupportsAtomicConservationSave => true;
 
     public JsonDirOrgRegistryStore(string directory)
     {
@@ -202,6 +207,21 @@ public sealed class JsonDirOrgRegistryStore : IOrgRegistryStore
     {
         OrgIdValidator.ThrowIfInvalid(orgId);
         return Path.Combine(_dir, $"{orgId}.org.json");
+    }
+
+    private async Task<FileStream> AcquireWriterAsync(CancellationToken ct)
+    {
+        // Lock a stable file: atomic replacement changes the identity of the record itself.
+        var path = Path.Combine(_dir, ".registry-writer.lock");
+        for (int retry = 0; ; retry++)
+        {
+            ct.ThrowIfCancellationRequested();
+            try { return new FileStream(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None); }
+            catch (IOException ex) when (retry < 100 && (ex.HResult & 0xffff) is 32 or 11)
+            {
+                await Task.Delay(20, ct).ConfigureAwait(false);
+            }
+        }
     }
 
     public async Task<IReadOnlyList<OrgDeploymentRecord>> ListAsync(CancellationToken ct = default)
@@ -252,6 +272,7 @@ public sealed class JsonDirOrgRegistryStore : IOrgRegistryStore
         try
         {
             var path = FileFor(record.OrgId);
+            using var writer = await AcquireWriterAsync(ct).ConfigureAwait(false);
             PersistedEnvelope? existing = File.Exists(path)
                 ? JsonSerializer.Deserialize<PersistedEnvelope>(await File.ReadAllTextAsync(path, ct).ConfigureAwait(false))
                 : null;
@@ -281,6 +302,7 @@ public sealed class JsonDirOrgRegistryStore : IOrgRegistryStore
         try
         {
             var path = FileFor(orgId);
+            using var writer = await AcquireWriterAsync(ct).ConfigureAwait(false);
             if (!File.Exists(path))
             {
                 if (expected is not null) throw new DeploymentConflictException();
@@ -313,6 +335,7 @@ public sealed class PostgresOrgRegistryStore : IOrgRegistryStore
 
     public string BackendDescription => "postgres (LISTEN/NOTIFY)";
     public bool SupportsConditionalDelete => true;
+    public bool SupportsAtomicConservationSave => true;
 
     public PostgresOrgRegistryStore(string connectionString)
         : this(PostgresConnectionSource.ForConnectionString(connectionString)) { }
@@ -761,7 +784,8 @@ public sealed class NamespacedInboxStore(string orgId, IInboxStore inner, string
     public Task<bool> RequeueAsync(string scope, string envelopeId, CancellationToken ct = default) => inner.RequeueAsync(_scope, envelopeId, ct);
     public Task<bool> CancelAsync(string scope, string envelopeId, TimeSpan retention, CancellationToken ct = default) => inner.CancelAsync(_scope, envelopeId, retention, ct);
     public Task<bool> DeleteAsync(string scope, string envelopeId, CancellationToken ct = default) => inner.DeleteAsync(_scope, envelopeId, ct);
-    public Task AppendOutputAsync(string scope, InboxOutput output, CancellationToken ct = default) => inner.AppendOutputAsync(_scope, output, ct);
+    public Task AppendOutputAsync(string scope, InboxOutput output, CancellationToken ct = default)
+        => _fenced?.AppendOutputToActiveScopeAsync(_scope, output, ct) ?? inner.AppendOutputAsync(_scope, output, ct);
     public Task<IReadOnlyList<InboxOutput>> ListOutputsAsync(string scope, string correlationId, DateTimeOffset since, CancellationToken ct = default)
         => inner.ListOutputsAsync(_scope, correlationId, since, ct);
     public Task<int> SweepHandedOffAsync(string scope, TimeSpan olderThan, TimeSpan retention, CancellationToken ct = default)

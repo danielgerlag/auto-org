@@ -86,7 +86,7 @@ public sealed class PersistenceProviderContractTests
     }
 
     [PersistenceProviderFact]
-    public void ConservationPostgresIdentityUsesResolvedDestinationAndSchema()
+    public async Task ConservationPostgresIdentityUsesResolvedDestinationAndSchema()
     {
         var settings = new NpgsqlConnectionStringBuilder(Required("AUTOORG_PERSISTENCE_POSTGRES"));
         string Identity() => ControlPlaneHostBuilder.PostgresActorStoreId(
@@ -105,8 +105,13 @@ public sealed class PersistenceProviderContractTests
             settings.SearchPath = $"{tenant}, public";
             var beforeCreation = Identity();
             Assert.NotEqual(original, beforeCreation);
-            _ = new PostgresActorStateStore(settings.ConnectionString);
+            var store = new PostgresActorStateStore(settings.ConnectionString);
             Assert.Equal(beforeCreation, Identity());
+            // An unrelated retired row must never reach the decoder for a fresh scope.
+            using (var insert = new NpgsqlCommand($"INSERT INTO {tenant}.autoorg_actors (actor_name, actor_key, payload_json) VALUES ('old::A', 'k', '{{}}')", connection))
+                await insert.ExecuteNonQueryAsync();
+            var actor = new ActorDecl("A", null, [], [], []);
+            Assert.Empty(await store.LoadAllAsync(new Dictionary<string, ActorDecl> { ["new::A"] = actor }));
             // Replace the physical schema without changing any connection labels.
             using var replace = new NpgsqlCommand($"DROP SCHEMA {tenant} CASCADE; CREATE SCHEMA {tenant}", connection);
             replace.ExecuteNonQuery();
@@ -127,11 +132,12 @@ public sealed class PersistenceProviderContractTests
         var bundleJson = OrgBundle.Build(AorgParser.Parse(source), source).ToManifestJson();
         var orgId = "local-" + Guid.NewGuid().ToString("N");
         using var registry = new PostgresOrgRegistryStore(Required("AUTOORG_PERSISTENCE_POSTGRES"));
+        using var overrideStore = new PostgresInboxStore(Required("AUTOORG_PERSISTENCE_POSTGRES"));
         await using var server = await ApplianceHostBuilder.BuildAsync(new AutoOrgServerOptions
         {
             Mode = "api", ClusterMode = "none", BindHost = "127.0.0.1", RegistryStoreOverride = registry,
             ProofPolicyOverride = ProofPolicy.UnsafeUnverified, IngressInboxOverride = "on",
-            InboxStoreOverride = new InMemoryInboxStore()
+            InboxStoreOverride = overrideStore
         });
         server.App.Urls.Clear();
         server.App.Urls.Add("http://127.0.0.1:0");
@@ -330,6 +336,9 @@ public sealed class PersistenceProviderContractTests
         await conn.OpenAsync();
         try
         {
+            var output = new InboxOutput("early", "corr", "sender", "notice", new Dictionary<string, object?>(), DateTimeOffset.UtcNow);
+            await stale.AppendOutputAsync(orgId, output);
+            Assert.Single(await owner.ListOutputsAsync(orgId, "corr", DateTimeOffset.UnixEpoch));
             await stale.GetScopeSecretAsync(orgId);
             await using var tx = await conn.BeginTransactionAsync();
             // Hold admission at the quota check, after it has locked the active scope but before it writes.
@@ -361,6 +370,8 @@ public sealed class PersistenceProviderContractTests
                 stale.TryAdmitAsync(InboxStoreContract.Entry(orgId, "late", "B"), limits));
             await Assert.ThrowsAsync<InvalidOperationException>(() => stale.GetScopeSecretAsync(orgId));
             Assert.Null(await stale.GetAsync(orgId, "late"));
+            await stale.AppendOutputAsync(orgId, output with { EnvelopeId = "late" });
+            Assert.Empty(await owner.ListOutputsAsync(orgId, "corr", DateTimeOffset.UnixEpoch));
             Assert.Equal(0, await owner.DeleteScopeAsync(orgId));
         }
         finally
@@ -368,6 +379,7 @@ public sealed class PersistenceProviderContractTests
             await using var cleanup = new NpgsqlCommand("""
                 DELETE FROM autoorg_inbox_entries WHERE scope=@s;
                 DELETE FROM autoorg_inbox_lanes WHERE scope=@s;
+                DELETE FROM autoorg_inbox_outputs WHERE scope=@s;
                 DELETE FROM autoorg_inbox_scopes WHERE scope=@s;
                 """, conn);
             cleanup.Parameters.AddWithValue("s", scope);

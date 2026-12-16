@@ -205,9 +205,10 @@ public static class ControlPlaneHostBuilder
         // One inbox store per distinct [actors] backend on this host, shared by every mounted org (each pinned to its
         // deployment incarnation's scope by NamespacedInboxStore). A remount keeps its queue, and one json_dir directory has one writer.
         var inboxStores = new ConcurrentDictionary<string, Lazy<IInboxStore>>(StringComparer.Ordinal);
-        IInboxStore SharedInboxStore(ActorStoreBindingEntry? b, string? baseDirectory)
+        var sharedRegistry = registry is not (InMemoryOrgRegistryStore or JsonDirOrgRegistryStore);
+        IInboxStore SharedInboxStore(ActorStoreBindingEntry? b, string? baseDirectory, bool useOverride = true)
         {
-            if (options.InboxStoreOverride is { } shared) return shared;
+            if (useOverride && options.InboxStoreOverride is { } shared) return shared;
             var key = b is null ? "in_memory" : string.Join("|", b.Backend.ToLowerInvariant(), baseDirectory ?? "", b.Path ?? "",
                 string.Join(";", (b.Options ?? new Dictionary<string, string>()).OrderBy(kv => kv.Key, StringComparer.Ordinal).Select(kv => $"{kv.Key}={kv.Value}")));
             var store = inboxStores.GetOrAdd(key, _ => new Lazy<IInboxStore>(() => InboxStoreFactory.Create(b, baseDirectory)));
@@ -243,17 +244,19 @@ public static class ControlPlaneHostBuilder
             if (!bundle.Spec.Verifications.Any(v => v.ConservationClaims.Count > 0)) return null;
             if (!registry.SupportsConditionalDelete)
                 throw new InvalidOperationException("Conservation requires a registry with conditional deletion by generation and incarnation.");
+            if (!registry.SupportsAtomicConservationSave)
+                throw new InvalidOperationException("Conservation requires atomic save compatibility checks on every registry write.");
             var postgres = string.Equals(binding?.Backend, "postgres", StringComparison.OrdinalIgnoreCase);
             if (previous is not null && (previous.ContractSha256 != bundle.ContractSha256 ||
                 (!postgres && previous.BindingsToml != bindingsToml)))
                 throw new DeploymentConflictException();
-            if ((router is not null || registry is PostgresOrgRegistryStore) && !postgres)
+            if ((router is not null || sharedRegistry) && !postgres)
                 throw new InvalidOperationException("Conservation with rendezvous or a shared registry requires a PostgreSQL actor store with distributed turn locking.");
             if (router is not null && registry is not PostgresOrgRegistryStore)
                 throw new InvalidOperationException("Rendezvous conservation requires a shared PostgreSQL registry configured on every host.");
-            if (registry is PostgresOrgRegistryStore && inboxEnabled && InboxStoreFactory.IsEnabled(ingressBinding, binding) &&
-                SharedInboxStore(binding, baseBindingsDir) is not PostgresInboxStore)
-                throw new InvalidOperationException("Conservation with a shared registry requires a PostgreSQL inbox with atomic scope retirement.");
+            if (sharedRegistry && inboxEnabled && InboxStoreFactory.IsEnabled(ingressBinding, binding) &&
+                (options.InboxStoreOverride is not null || SharedInboxStore(binding, baseBindingsDir) is not PostgresInboxStore))
+                throw new InvalidOperationException("Conservation with a shared registry requires the PostgreSQL inbox derived from the actor binding for atomic scope retirement.");
             return ConservationStoreId(binding, bindingsToml, baseBindingsDir, initialize: previous is null);
         }
 
@@ -914,7 +917,7 @@ public static class ControlPlaneHostBuilder
                         await PurgeDeletedOrgAsync(orgId);
                     else if (!hadMount && inboxEnabled && InboxStoreFactory.IsEnabled(ingressBinding, binding))
                     {
-                        pendingPurges[() => new NamespacedInboxStore(orgId, SharedInboxStore(binding, baseBindingsDir),
+                        pendingPurges[() => new NamespacedInboxStore(orgId, SharedInboxStore(binding, baseBindingsDir, useOverride: !sharedRegistry),
                             record.InboxScope, retireOnDelete: true).DeleteScopeAsync(orgId)] = orgId;
                         await PurgePendingAsync();
                     }
