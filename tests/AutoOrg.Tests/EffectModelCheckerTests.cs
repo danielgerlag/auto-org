@@ -63,14 +63,22 @@ public sealed class EffectModelCheckerTests
     [InlineData("total + 1", false)]
     public void Approval_RequiresTheExactCurrentGrant(string amount, bool expected)
     {
-        var spec = Payments("""
+        const string request = """
             total = p.value
             request_approval {Lead} on_hash effect_hash("Bank.pay", p.id, total)
-            """, Approval, handlers: $"on g: ApprovalGranted from Lead {{ call Bank.pay(g.id, {amount}) }}");
+            """;
+        var grant = $"on g: ApprovalGranted from Lead {{ call Bank.pay(g.id, {amount}) }}";
+        var spec = Payments("require total == 0 " + request, Approval, handlers: grant);
         var report = OrgModelChecker.Verify(spec, spec.Verifications.Single(), failOnVacuity: true);
         Assert.Equal(expected, report.Passed);
         if (expected)
-            Assert.Equal(1, report.Coverage!.EffectTriggers!["Approval"]);
+        {
+            // The grant can commit before the second Pay, while it is pending or after its guard blocks it.
+            Assert.Equal(3, report.Coverage!.EffectTriggers!["Approval"]);
+            // Without the guard two identical requests can overlap, but only one grant can spend the gate.
+            var overlap = Payments(request, Approval, handlers: grant);
+            Assert.Equal("Approval", OrgModelChecker.Verify(overlap, overlap.Verifications.Single()).ViolatedProperty);
+        }
         else
         {
             Assert.Equal("Approval", report.ViolatedProperty);
@@ -108,7 +116,11 @@ public sealed class EffectModelCheckerTests
     [Fact]
     public void Once_IsPerInstanceAndReductionsStayOff()
     {
-        var spec = Payments("call Bank.pay(p.id, p.value)", Once, """Id: {"K1", "K2"} AutoDomains: {false} value: {5}""");
+        const string bounds = """Id: {"K1", "K2"} AutoDomains: {false} value: {5}""";
+        var unguarded = Payments("call Bank.pay(p.id, p.value)", Once, bounds);
+        Assert.Equal("Once", OrgModelChecker.Verify(unguarded, unguarded.Verifications.Single()).ViolatedProperty);
+
+        var spec = Payments("require total == 0 total = p.value call Bank.pay(p.id, total)", Once, bounds);
         var report = OrgModelChecker.Verify(spec, spec.Verifications.Single(), failOnVacuity: true);
         Assert.True(report.Passed, report.ViolatedProperty);
         Assert.Empty(report.Reductions!);
@@ -125,7 +137,8 @@ public sealed class EffectModelCheckerTests
     }
 
     [Theory]
-    [InlineData("call Bank.pay(p.id, p.value)", 1)]
+    // One delivery with only the first input, either of two in flight, and the last remaining copy.
+    [InlineData("call Bank.pay(p.id, p.value)", 4)]
     [InlineData("call Bank.pay(p.id, p.value) require false", 0)]
     public void Coverage_SeparatesCommittedMatchesFromTriggers(string body, int matches)
     {

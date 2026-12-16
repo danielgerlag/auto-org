@@ -46,7 +46,10 @@ public sealed class ActionMutationTests
                 cost_usd: 0.40
               }
               actor A keyed_by(id: Id) {
+                state { saved: Bool = false }
                 on m: Start from World {
+                  require !saved
+                  saved = true
                   call Sink.legacy(id)
                   call Sink.save(id, {})
                 }

@@ -245,6 +245,7 @@ public sealed class ActorPersistenceTests
               actor ActorA keyed_by(order_id: Id) {
                 state { hops: Int = 0 }
                 on s: Start from Gateway {
+                  require hops == 0
                   hops = hops + 1
                   emit HopB(s.order_id) -> ActorB
                 }
@@ -271,7 +272,7 @@ public sealed class ActorPersistenceTests
 
         var spec = AorgParser.Parse(chainSpec);
         var rep = OrgModelChecker.Verify(spec, spec.Verifications[0]);
-        Assert.True(rep.Passed);
+        Assert.True(rep.Passed, rep.ViolatedProperty);
         var bundle = OrgBundle.Build(spec, chainSpec, new ProofAttestation(
             "dev_bfs", true, rep.ExploredStates, rep.TransitionsExplored, ["BoundedHops"], "test"));
         var cfg = new OrgRuntimeConfig(

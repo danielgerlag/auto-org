@@ -8,8 +8,7 @@ public static partial class OrgModelChecker
 {
     /// <summary>
     /// Explored state graph. States are numbered in BFS order; each keeps a parent pointer and the step that first reached
-    /// it instead of a copy of the whole trace. Edges, enabled fairness classes and temporal truth values are only kept
-    /// when the verify block has `temporal` properties.
+    /// it instead of a copy of the whole trace. Only fair-cycle checks need edges and temporal truth values.
     /// </summary>
     private sealed class StateGraph(bool keepEdges)
     {
@@ -22,13 +21,12 @@ public static partial class OrgModelChecker
         public Dictionary<Fp128, int> Index { get; } = [];
         public bool KeepEdges { get; } = keepEdges;
         public List<List<Edge>> Edges { get; } = [];
-        public List<ulong[]> Enabled { get; } = [];
         public List<ulong> Holds { get; } = [];
         public Dictionary<Slot, List<int>> Pending { get; } = [];
 
         public int Count => Parent.Count;
 
-        public int Add(Fp128 fp, int parent, int parentClass, int classWords)
+        public int Add(Fp128 fp, int parent, int parentClass)
         {
             int id = Parent.Count;
             Parent.Add(parent);
@@ -38,7 +36,6 @@ public static partial class OrgModelChecker
             if (KeepEdges)
             {
                 Edges.Add([]);
-                Enabled.Add(new ulong[classWords]);
                 Holds.Add(0);
             }
             return id;
@@ -70,11 +67,10 @@ public static partial class OrgModelChecker
 
         if (verify.Temporals.Count > 64)
             throw new NotSupportedException("At most 64 `temporal` properties per verify block are supported.");
-        int classWords = (ctx.Fairness.Names.Count + 63) / 64 + 1;
-        var graph = new StateGraph(verify.Temporals.Count > 0 || verify.Responses?.Any(r => r.WithinSteps is null) == true);
+        var graph = new StateGraph(verify.ChecksFairCycles);
         var initialFailure = verify.HasMonitors ? AdvanceMonitors(ctx, initial, null) : null;
         var sb = new StringBuilder(1024);
-        graph.Add(Fingerprint(ctx, reductions, initial, sb), -1, -1, classWords);
+        graph.Add(Fingerprint(ctx, reductions, initial, sb), -1, -1);
         var queue = new Queue<(WorldState State, int Id)>();
         queue.Enqueue((initial, 0));
 
@@ -90,6 +86,7 @@ public static partial class OrgModelChecker
                 CounterexampleTunables: tunables is { Count: > 0 } ? tunables : null)
             {
                 ViolatedPropertyIndex = propertyIndex,
+                Assumptions = DescribeAssumptions(verify),
                 EffectiveLimits = new Dictionary<string, string>
                 {
                     ["MaxStates"] = ctx.MaxStates.ToString(CultureInfo.InvariantCulture),
@@ -157,7 +154,7 @@ public static partial class OrgModelChecker
             if (curr.PendingResponses.Count > 0 && successors.All(s => s.FairClass < 0 && s.Failure is null))
             {
                 var (trace, tunables) = ReplayPath(ctx, reductions, graph, initial, graph.PathTo(ci));
-                var reason = successors.Count == 0 ? "terminal state" : "only optional timer loss remains";
+                var reason = successors.Count == 0 ? "terminal state" : "only optional steps remain (world inputs or timer loss)";
                 return MonitorReport(new(curr.PendingResponses.Keys.First(), "TemporalLiveness",
                     $"response still pending ({reason})"), trace, tunables: tunables);
             }
@@ -193,7 +190,7 @@ public static partial class OrgModelChecker
                 {
                     if (observe is not null && graph.Count >= maxStates)
                         return Report(false, $"StateLimitExceeded (maxStates={maxStates})", "StateLimitExceeded", null);
-                    ni = graph.Add(fp, ci, s.FairClass, classWords);
+                    ni = graph.Add(fp, ci, s.FairClass);
                     observe?.Invoke(s.Next);
                     if (FirstViolatedIndex(s.Next, verify.Invariants) is { } violated)
                     {
@@ -204,10 +201,7 @@ public static partial class OrgModelChecker
                     queue.Enqueue((s.Next, ni));
                 }
                 if (graph.KeepEdges)
-                {
                     graph.Edges[ci].Add(new StateGraph.Edge(ni, s.FairClass));
-                    if (s.FairClass >= 0) graph.Enabled[ci][s.FairClass / 64] |= 1UL << (s.FairClass % 64);
-                }
             }
         }
 
@@ -245,15 +239,16 @@ public static partial class OrgModelChecker
 
     private static Fp128 Fingerprint(CheckerContext ctx, ReductionPlan plan, WorldState state, StringBuilder sb)
     {
+        bool preserveSuspensionOrder = ctx.Verify.Temporals.Count > 0;
         sb.Clear();
-        state.Render(sb, null, ctx.BlockId);
+        state.Render(sb, null, ctx.BlockId, preserveSuspensionOrder);
         var best = Fp128.Of(sb);
         if (plan.Renamings is { } renamings)
         {
             foreach (var map in renamings)
             {
                 sb.Clear();
-                state.Render(sb, map, ctx.BlockId);
+                state.Render(sb, map, ctx.BlockId, preserveSuspensionOrder);
                 var fp = Fp128.Of(sb);
                 if (fp.CompareTo(best) < 0) best = fp;
             }
@@ -299,11 +294,11 @@ public static partial class OrgModelChecker
         // Witness (a): the path may stop in a state with no fairly scheduled step enabled.
         foreach (var u in order)
         {
-            if (g.Enabled[u].Any(w => w != 0)) continue;
+            if (g.Edges[u].Any(e => e.Class >= 0)) continue;
             var (trace, tunables) = ReplayPath(ctx, plan, g, initial, PrefixTo(u));
             var note = g.Edges[u].Count == 0
                 ? $"Liveness: the trace ends in a terminal state where `{ctx.Verify.Temporals[t].Name}` never holds."
-                : $"Liveness: the trace may stop in its last state, where `{ctx.Verify.Temporals[t].Name}` never holds: the only step still enabled there is losing an ephemeral timer, which is never forced.";
+                : $"Liveness: the trace may stop where `{ctx.Verify.Temporals[t].Name}` never holds: only optional steps remain (world inputs or timer loss).";
             return new LivenessWitness(trace, null, [note], tunables);
         }
 
@@ -320,7 +315,7 @@ public static partial class OrgModelChecker
             var (trace, tunables) = ReplayPath(ctx, plan, g, initial, [.. prefix, .. loop]);
             var notes = new List<string>
             {
-                $"Liveness: steps {prefix.Count + 1}-{trace.Count} repeat forever and `{ctx.Verify.Temporals[t].Name}` never holds (weak fairness per handler, agent and role is respected by the loop)."
+                $"Liveness: steps {prefix.Count + 1}-{trace.Count} repeat forever and `{ctx.Verify.Temporals[t].Name}` never holds (the loop respects all weak fairness assumptions)."
             };
             if (plan.Renamings is not null)
                 notes.Add("Liveness: with symmetry reduction the loop returns to its first state up to a renaming of interchangeable `Id` values.");
@@ -336,31 +331,31 @@ public static partial class OrgModelChecker
     /// </summary>
     private static List<(int From, int To, int Class)>? FairLoop(StateGraph g, HashSet<int> members, int entry)
     {
-        var requirements = new List<(int Class, bool TakeEdge)>();
-        int words = g.Enabled[entry].Length;
-        for (int w = 0; w < words; w++)
+        // Class IDs can grow with newly reached keys. Use the sparse outgoing edges, including exits for
+        // enabledness, but count only internal edges as taken on the loop.
+        var somewhere = new HashSet<int>();
+        var everywhere = g.Edges[entry].Select(e => e.Class).Where(c => c >= 0).ToHashSet();
+        var taken = new HashSet<int>();
+        var enabled = new HashSet<int>();
+        foreach (int u in members)
         {
-            ulong somewhere = 0, everywhere = ulong.MaxValue;
-            foreach (var u in members)
+            enabled.Clear();
+            foreach (var edge in g.Edges[u])
             {
-                somewhere |= g.Enabled[u][w];
-                everywhere &= g.Enabled[u][w];
+                if (edge.Class < 0) continue;
+                enabled.Add(edge.Class);
+                if (members.Contains(edge.To)) taken.Add(edge.Class);
             }
-            for (int b = 0; b < 64; b++)
-            {
-                if ((somewhere & (1UL << b)) == 0) continue;
-                int cls = w * 64 + b;
-                bool taken = members.Any(u => g.Edges[u].Any(e => e.Class == cls && members.Contains(e.To)));
-                if (!taken && (everywhere & (1UL << b)) != 0) return null;
-                requirements.Add((cls, taken));
-            }
+            somewhere.UnionWith(enabled);
+            everywhere.IntersectWith(enabled);
         }
+        if (!everywhere.IsSubsetOf(taken)) return null;
 
         var loop = new List<(int From, int To, int Class)>();
         int cur = entry;
-        foreach (var (cls, takeEdge) in requirements)
+        foreach (int cls in somewhere.Order())
         {
-            if (takeEdge)
+            if (taken.Contains(cls))
             {
                 var seg = PathWithin(g, members, cur, u => g.Edges[u].Any(e => e.Class == cls && members.Contains(e.To)));
                 loop.AddRange(seg);
@@ -371,8 +366,7 @@ public static partial class OrgModelChecker
             }
             else
             {
-                if ((g.Enabled[cur][cls / 64] & (1UL << (cls % 64))) == 0) continue;
-                var seg = PathWithin(g, members, cur, u => (g.Enabled[u][cls / 64] & (1UL << (cls % 64))) == 0);
+                var seg = PathWithin(g, members, cur, u => !g.Edges[u].Any(e => e.Class == cls));
                 loop.AddRange(seg);
                 if (seg.Count > 0) cur = seg[^1].To;
             }

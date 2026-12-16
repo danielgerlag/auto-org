@@ -122,6 +122,9 @@ The certificate is a JSON object (`predicateType` `https://auto-org.dev/proof-ce
   "verifier": { "tool": "aorg-verify", "version": "0.1.0+<commit>", "assemblySha256": "…" },
   "bounds": [ { "verify": "PayProof", "bounds": { "amount": ["10", "200"], "MaxMailboxes": ["3"] },
                 "externalEmits": ["Client:Pay->PayActor"], "invariants": ["NonNeg"], "temporals": [],
+                "assumptions": { "worldInputs": ["Client:Pay->PayActor (fair)"],
+                  "delivery": "reliable unordered mailbox; fresh inputs, no transport loss or duplication; ephemeral timers may be lost",
+                  "fairness": "not used for safety" },
                 "autoDomains": true, "derivedDomains": { "msg:Pay.amount": "{…}" },
                 "reductions": [], "limitsHit": [] } ],
   "coverage": { "verifyBlocks": 1, "propertiesChecked": 1, "propertiesProved": 1, "exploredStates": 10,
@@ -135,7 +138,9 @@ The certificate is a JSON object (`predicateType` `https://auto-org.dev/proof-ce
 }
 ```
 
-Each `bounds` record states the abstraction its `verify` block was checked under: the declared bounds, `autoDomains` (`false` in bounds-only mode), the `derivedDomains` actually explored, the `actorKeyCounts` (instances explored per actor), the `reductions` applied, and the scope limits the exploration reached (`limitsHit`, the `Bound:` warnings). With `--backend induction`, `properties` also holds unbounded results such as `{ "verify": "PayProof", "name": "NonNeg", "kind": "inductive_invariant", "result": "proved", "engine": "induction", "scope": "unbounded", "fuzzValidated": true }`, and `engines` an `induction` run with `fuzzValidatedFragment`.
+Each `bounds` record states the abstraction its `verify` block was checked under: the declared bounds, `autoDomains` (`false` in bounds-only mode), the `derivedDomains` actually explored, the `actorKeyCounts` (instances explored per actor), the `reductions` applied, and the scope limits the exploration reached (`limitsHit`, the `Bound:` warnings). `assumptions` records delivery, scheduling granularity and each input's mode in declaration order. Older certificates omit this field. Explicit `fair` and an omitted suffix produce identical IR; `optional` and `FairDeliveryPerKey` are bound by the IR and abstraction hashes.
+
+With `--backend induction`, `properties` also holds unbounded results such as `{ "verify": "PayProof", "name": "NonNeg", "kind": "inductive_invariant", "result": "proved", "engine": "induction", "scope": "unbounded", "fuzzValidated": true }`, and `engines` an `induction` run with `fuzzValidatedFragment`.
 
 The manifest carries it as `attestation.certificate`, an unsigned, readable copy that `StrictFormal` ignores. It also carries `attestation.envelope`, a [DSSE](https://github.com/secure-systems-lab/dsse) envelope (`payloadType: application/vnd.in-toto+json`) whose payload is an [in-toto Statement v1](https://github.com/in-toto/attestation). The statement's subjects are `<org>@<version>/ir`, `/contract`, and `/law` with their SHA-256 digests, and its `predicate` is the certificate. Signatures are ECDSA P-256 over SHA-256 of the DSSE pre-authentication encoding, DER-encoded. `keyid` is the SHA-256 of the signer's DER SubjectPublicKeyInfo.
 

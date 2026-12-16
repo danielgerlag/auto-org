@@ -710,9 +710,10 @@ public static class TlaEmitter
 
         var nextDisjuncts = new List<string>();
         var worldFairnessClasses = new List<List<string>>();
-        sb.AppendLine(@"\* --- World External Input Steps (one step per derived payload, at most MaxWorldInputsPerKey per key) ---");
+        sb.AppendLine(@"\* --- World External Input Steps (repeatable payloads; one counter per declaration and key) ---");
         int maxWorldPerKey = OrgModelChecker.IntBound(verify, OrgModelChecker.MaxWorldInputsPerKeyBound, OrgModelChecker.DefaultMaxWorldInputsPerKey);
         int worldInputId = 0;
+        int worldGroupCount = 0;
         for (int wi = 0; wi < verify.ExternalEmits.Count; wi++)
         {
             var we = verify.ExternalEmits[wi];
@@ -720,10 +721,10 @@ public static class TlaEmitter
             var targetActor = actorByName.GetValueOrDefault(we.TargetActor);
 
             var payloads = EnumerateTlaPayloads(mdecl, verify, spec, domains, floatEnc, we.TargetActor);
-            var steps = new List<(int Wid, string KeyExpr, string Group, Dictionary<string, string> Payload)>();
-            // Fairness class world(i): every input step generated for this `world_emit` declaration.
+            var groupIds = new Dictionary<string, int>(StringComparer.Ordinal);
+            // Optional declarations still contribute every step to Next, but none to Fairness.
             var worldClass = new List<string>();
-            worldFairnessClasses.Add(worldClass);
+            if (!we.Optional) worldFairnessClasses.Add(worldClass);
             foreach (var pl in payloads)
             {
                 var keyExpr = targetActor is not null ? RuntimeKeyExpr(targetActor, mdecl, pl) : Quote(OrgStepKernel.SingletonKey);
@@ -731,26 +732,21 @@ public static class TlaEmitter
                 var group = targetActor is not null
                     ? keyExpr
                     : string.Join(",", mdecl.Fields.Where(f => f.TypeName == "Id").Select(f => pl[f.Name]));
-                steps.Add((worldInputId++, keyExpr, group, pl));
-            }
+                if (!groupIds.TryGetValue(group, out int groupId))
+                    groupIds[group] = groupId = ++worldGroupCount;
 
-            foreach (var (wid, keyExpr, group, pl) in steps)
-            {
-                var stepName = $"World_{wid}_{SafeId(we.ExternalName)}_{SafeId(we.MsgType)}_Step";
+                var stepName = $"World_{worldInputId++}_{SafeId(we.ExternalName)}_{SafeId(we.MsgType)}_Step";
                 nextDisjuncts.Add(stepName);
                 worldClass.Add(stepName);
-                var groupIds = steps.Where(s => s.Group == group).Select(s => s.Wid).ToList();
 
                 var payloadStr = mdecl.Fields.Count == 0
                     ? "[_empty |-> TRUE]"
                     : "[" + string.Join(", ", mdecl.Fields.Select(f => $"{SafeId(f.Name)} |-> {pl[f.Name]}")) + "]";
 
                 sb.AppendLine($"{stepName} ==");
-                sb.AppendLine($"  /\\ {wid} \\notin worldFired");
-                if (groupIds.Count > maxWorldPerKey)
-                    sb.AppendLine($"  /\\ Cardinality(worldFired \\cap {{{string.Join(", ", groupIds)}}}) < {maxWorldPerKey}");
+                sb.AppendLine($"  /\\ worldFired[{groupId}] < {maxWorldPerKey}");
                 sb.AppendLine(snowcatTyped ? "  /\\ pendingCount < MaxMailboxes" : "  /\\ PendingCount(mailboxes) < MaxMailboxes");
-                sb.AppendLine($"  /\\ worldFired' = worldFired \\cup {{{wid}}}");
+                sb.AppendLine($"  /\\ worldFired' = [worldFired EXCEPT ![{groupId}] = @ + 1]");
                 var worldEnvMsg = MsgEnvelope(Quote(we.ExternalName), Quote(we.TargetActor), Quote(we.MsgType), keyExpr, payloadStr, snowcatTyped);
                 sb.AppendLine($"  /\\ mailboxes' = {AddToMailbox("mailboxes", snowcatTyped ? MsgChannelField(we.MsgType) : null, [worldEnvMsg], snowcatTyped)}");
                 if (snowcatTyped)
@@ -1356,7 +1352,7 @@ public static class TlaEmitter
         sb.AppendLine(snowcatTyped ? "  /\\ mailboxes = EmptyMailboxes" : "  /\\ mailboxes = EmptyBag");
         sb.AppendLine("  /\\ approvals = {}");
         sb.AppendLine("  /\\ escalated = {}");
-        sb.AppendLine("  /\\ worldFired = {}");
+        sb.AppendLine($"  /\\ worldFired = [_ao_g \\in 1..{worldGroupCount} |-> 0]");
         sb.AppendLine("  /\\ agentSteps = 0");
         sb.AppendLine("  /\\ correlationCostCents = 0");
         sb.AppendLine("  /\\ correlationTokens = 0");
@@ -1379,7 +1375,7 @@ public static class TlaEmitter
         sb.AppendLine();
 
         // Weak fairness per class, the same classes the BFS checker uses: handler(A,i) (delivery + resume steps), drop(A),
-        // agent(G), role(R) and world(i) (all inputs of one `world_emit`). Only losing an ephemeral timer is unfair.
+        // agent(G), role(R) and world(i) (all inputs of one fair `world_emit`).
         var fairness = new List<string>();
         fairness.AddRange(handlerFairnessClasses.Values.Select(steps => $"WF_vars({string.Join(" \\/ ", steps)})"));
         fairness.AddRange(dropSteps.Select(step => $"WF_vars({step})"));
@@ -1455,7 +1451,7 @@ public static class TlaEmitter
                 if (v == "mailboxes") return mailboxesSnowcatType;
                 if (v is "agentSteps" or "correlationCostCents" or "correlationTokens" or "stepParity" or "pendingCount") return "Int";
                 if (v == ContractViolationVar) return "Str";
-                if (v == "worldFired") return "Set(Int)";
+                if (v == "worldFired") return "Int -> Int";
                 if (v == "escalated") return "Set(Str)";
                 if (v == "approvals") return "Set([actor: Str, key: Str, role: Str, hash: Str])";
                 if (v == "tunables")
@@ -1473,6 +1469,7 @@ public static class TlaEmitter
                         var elemFields = new List<string>
                         {
                             "key: Str",
+                            "slot: Int",
                             $"payload: {SnowcatVType(rs.Turn.ParamType, floatEnc.UsePairs)}",
                             $"locals: {SnowcatRecType(rs.CapturedLocals, k => rs.LocalTypes.GetValueOrDefault(k, VType.Str), floatEnc.UsePairs)}",
                             $"wr: {SnowcatRecType(plainWrites, k => rs.Turn.StateTypes.GetValueOrDefault(k, VType.Str), floatEnc.UsePairs)}",
@@ -1533,7 +1530,7 @@ public static class TlaEmitter
     {
         if (spec.Verifications.Any(v => v.ConservationClaims.Count > 0))
             return @"\* No TLA+ module: " + ConservationDecl.RequiresInduction;
-        return spec.Verifications.FirstOrDefault() is { HasMonitors: false } first && !spec.Verifications.Any(v => v.EffectList.Count > 0)
+        return spec.Verifications.FirstOrDefault() is { HasMonitors: false, FairDeliveryPerKey: false } first && !spec.Verifications.Any(v => v.EffectList.Count > 0)
             ? EmitTlaModule(spec, first) : "";
     }
 
@@ -1546,6 +1543,8 @@ public static class TlaEmitter
             throw new TlaEmitException("TLA+ does not model committed effect contracts. Use the BFS backend.");
         if (verify.HasMonitors)
             throw new TlaEmitException($"Verify block '{verify.Name}' uses recurring response or message precedence, unsupported by the TLA+ backend. Use BFS.");
+        if (verify.FairDeliveryPerKey)
+            throw new TlaEmitException($"Verify block '{verify.Name}' uses {VerifyDecl.FairDeliveryPerKeyBound}. TLA+ cannot enumerate all dynamically addressed keys for fairness. Use BFS.");
     }
 
     private static string RenderForAllInstances(
@@ -1692,8 +1691,7 @@ public static class TlaEmitter
         var localTypes = p.LocalTypes.RemoveRange(p.LocalTypes.Keys.Where(k => k != t.ParamName && !captured.Contains(k)));
         var extArgTypeMap = externArgNames.Zip(externArgTypes).ToImmutableDictionary(x => x.First, x => x.Second, StringComparer.Ordinal);
         var remaining = stmts.Skip(index + 1).ToList();
-        // A turn parked with the same continuation by another path is the same suspended turn (as in the BFS checker,
-        // which keys a continuation by its remaining statements, locals and rebase writes), so it shares the yield id.
+        // Equivalent continuations share a yield point, but two copies can be parked there at once.
         var dirtyLocals = p.DirtyLocals.Intersect(captured);
         var existing = env.ResumeSpecs.FirstOrDefault(rs =>
             rs.Turn == t && ReferenceEquals(rs.YieldStmt, stmts[index]) && rs.RemainingStmts.SequenceEqual(remaining, ReferenceEqualityComparer.Instance)
@@ -1722,6 +1720,9 @@ public static class TlaEmitter
         {
             parts.Add("key |-> _ao_key");
         }
+        // Suspensions are sets. With at most two parked turns, the free slot distinguishes identical copies.
+        var parked = env.SnowcatTyped ? $"{p.Su}.y{yid}" : p.Su;
+        parts.Add($"slot |-> IF (\\E _ao_other \\in {parked} : _ao_other.slot = 0) THEN 1 ELSE 0");
         parts.Add($"payload |-> {p.Aliases[t.ParamName]}");
         parts.Add($"locals |-> {Rec(captured.Select(k => (k, p.Aliases[k])))}");
         parts.Add($"wr |-> {Rec(p.Writes.Where(w => w.Value.Plain).OrderBy(w => w.Key, StringComparer.Ordinal).Select(w => (w.Key, $"{p.St}.{SafeId(w.Key)}")))}");

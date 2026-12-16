@@ -13,25 +13,7 @@ This tutorial walks through `examples/GitHubSoftwareFactory`, an autonomous soft
 
 ## Architecture at a glance
 
-```text
-  GitHub Issue ──► TriageActor ──► ScreenIssue (fast-judge)
-                      │
-        ┌─────────────┼─────────────────┐
-        ▼             ▼                 ▼
-   triage:blocked  triage:bug      triage:feature
-   (stop & comment)   │                 │
-                      ▼                 ▼
-                BugFixerAgent   FeatureBuilderAgent   (builder-llm · GitWorkspace R/W)
-                      └────────┬────────┘
-                               ▼
-                         PRGateActor ──► TestRunner.run_tests(diff_hash)
-                               │ (Passed)
-                               ▼
-                        ReviewerAgent  (reviewer-llm · GitWorkspace Read-Only)
-                               │ (approved on exact diff_hash)
-                               ▼
-                  GitHubApi.push_branch_and_open_pr()  (Post-Commit Outbox Only!)
-```
+![GitHub Software Factory architecture: GitHub Issue through TriageActor, ScreenIssue, BugFixerAgent and FeatureBuilderAgent, PRGateActor, TestRunner, ReviewerAgent, and GitHubApi outbox](/diagrams/github-factory-flow.svg)
 
 ---
 

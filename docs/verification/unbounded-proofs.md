@@ -25,7 +25,7 @@ FAIL: 3/4 obligation(s) proven unboundedly; 0 fuzz-validated; 1 property(ies) bo
 
 This example exits nonzero: the approval rule has a bounded proof, not an unbounded one. The symbolic checker retains each call's path and argument values through handler completion. For `at_most_once` it requires a non-reentrant writer, checks the actual key and same-turn exclusion, and proves a Boolean field permanently marks a spent instance across every handler. Unsupported or inconclusive obligations do not count as proof. Effect induction is outside the differential fuzzer's allow-list and cannot rescue a vacuous bounded certificate.
 
-Options: `--depth N` (real-bug search depth, default 3), `--no-strengthen`, `--propose-cmd "<cmd>"`, `--timeout-ms N` (default 30000) and `--json`.
+Options: `--depth N` (real-bug search depth, default 3), `--no-strengthen`, `--learn-clauses`, `--propose-cmd "<cmd>"`, `--timeout-ms N` (default 30000) and `--json`.
 
 `prove --json` retains the obligation status, details and `Covers` declarations. `FuzzValidated` is true or false for proved obligations and null otherwise. `OutsideFragmentReasons` lists structural exclusions when the solver ran. Fragment membership describes the independent differential tests of the prover, not a score or a claim that this particular spec was fuzzed.
 
@@ -36,7 +36,7 @@ Every keyed actor instance processes one turn at a time, so a state predicate `I
 1. it holds in the initial state (field defaults), and
 2. for every handler, `Inv(s) ∧ handler(s, msg) ⇒ Inv(s')`.
 
-Step 2 ranges over values of the declared field types. Defaults are not coerced at runtime, so a default outside its type (for example `n: Int = 1.5`, which starts as a double) makes the actor's obligations `UNSUPPORTED`; a whole-number default in a `Float`/`Double` field (`total: Float = 0`) is fine.
+Step 2 ranges over values of the declared field types. The kernel does not coerce state defaults or assignments. A default outside the encoded state space (for example `n: Int = 1.5`, which starts as a double) makes the actor's obligations `UNSUPPORTED`. An integer default in a floating-point field has special [numeric semantics](#numeric-and-type-semantics).
 
 Step 2 is checked by an SMT solver over a symbolic pre-state and a symbolic message. The encoding is generic, compiled directly from the handler bodies (`require`, assignments, `if`, `emit`, `decide`, `judge`, `call`, `extern`, `request_approval`, `escalate`, timers) with nothing specific to any example. It conservatively over-approximates runtime behaviour:
 
@@ -56,13 +56,14 @@ Step 2 is checked by an SMT solver over a symbolic pre-state and a symbolic mess
 ### Numeric and type semantics
 
 - **`Int` values** are 32-bit two's-complement bit-vectors. Both runtimes reject any incoming `Int` field that is not a 32-bit integer (`OrgValueTypeException` in .NET, `OrgValueTypeError` in Python). `int + int` is checked and overflows roll the turn back. Only subexpressions the runtime actually evaluates count, so `||`, `&&`, `implies`, and decision rows short-circuit as at runtime.
-- **`Float`, `Double`, `Decimal`, judge, and tunable values** are IEEE-754 doubles with round-to-nearest-even arithmetic. Mixed arithmetic promotes to doubles, and numeric `==` uses the runtime's `1e-9` tolerance.
+- **`Float`, `Double`, `Decimal` message fields, judge outputs, and tunables** use IEEE-754 doubles with round-to-nearest-even arithmetic. Mixed arithmetic promotes to doubles, and numeric `==` uses the runtime's `1e-9` tolerance.
+- **Integer defaults in floating-point state.** `total: Float = 0` starts as an `Int32`, unlike `total: Float = 0.0`. This also applies to `Double`, `Decimal`, and computed defaults. Comparisons and `total + 1.0` are supported. If `+` or `-` could instead use checked `Int32` arithmetic (for example `total + 1`), or `abs` could throw on `Int32.MinValue`, induction reports `UNSUPPORTED` rather than assuming double arithmetic. The same restriction follows the value through branches, decisions, `min`/`max`, and negation. Writes that could introduce an integer into a double-only state field are also unsupported.
 - **Non-finite and type errors.** Arithmetic can overflow to ±∞, but using ±∞ or NaN as a numeric operand is an evaluation error. Using a bool, set, or non-numeric string as a number is also an error. String literals parse the same way they do at runtime; other strings may or may not parse.
 - **Strings and unsupported types.** Strings are compared only for equality (contents produced by other functions are arbitrary). `Int64`, nullable, and `List<...>` values are not modelled, so obligations that read them are `UNSUPPORTED`.
 
 Trust assumptions, stated explicitly:
 
-- Message fields carry values of their declared types (`Int` fields hold 32-bit integers). The runtimes decode message and state values by declared type (sets arrive as sets, whole-number `Float`s as doubles), coerce messages emitted to `External` as well as actor-to-actor deliveries, and coerce agent emits to the declared schema.
+- Message fields carry values of their declared types (`Int` fields hold 32-bit integers). The runtimes decode messages and persisted state by declared type (sets arrive as sets, whole-number `Float`s as doubles), coerce messages emitted to `External` as well as actor-to-actor deliveries, and coerce agent emits to the declared schema. Message contracts cover both the raw integer in an actor's outbox and its floating-point representation on delivery.
 - Judge drivers return every declared question (values are unconstrained). Both runtimes coerce and range-check `extern fn` and pre-commit `call Tool.op` return values against their declared return type; an out-of-range or non-integer result for a declared `Int` fails the turn as a `RETURN_TYPE_VIOLATION` contract violation.
 
 Some inputs are handled conservatively instead of trusted:
@@ -101,6 +102,16 @@ If no strengthening exists, a symbolic bounded search from the initial state (un
 ```
 
 Otherwise the result is `NOT INDUCTIVE` with the CTI. Optional external proposers (for example an LLM) can add candidates with `--propose-cmd "<command>"`: the command receives the actor, its fields, the invariants and the CTI as JSON on stdin and prints one `.aorg` expression per line. The prover ignores proposals with syntax errors or unbound [proof references](/language/verification-and-enterprise#clauses-inside-verify) and reports why. It encodes and solver-checks the remaining proposals like every other candidate.
+
+### Boolean clause learning
+
+Use `aorg prove <spec.aorg> --learn-clauses` (or `aorg verify <spec.aorg> --backend induction --learn-clauses`) when template search leaves a state invariant unproved. For example, if every pair of Boolean values is reachable but three flags can never be set together, pairwise implications cannot express the missing lemma. The search can learn `!r.a || !r.b || !r.c` without enumerating triples as templates.
+
+This is a **single-frame, PDR-style heuristic**, not complete IC3. The solver looks for a transition into a violation of the target or an already excluded state. It chooses a predecessor in field declaration order, preferring `false`, and proposes excluding that combination of field values (a *cube*). It tries dropping each literal in reverse order, accepting a broader exclusion only if it holds initially and has no incoming transition from outside the cube under the current hypotheses. If an exact cube still has predecessors, the next query must account for them too.
+
+Only non-reentrant actors with **1–12 state fields, all `Bool`**, and no reentrant handlers qualify. Payloads and handlers use the ordinary induction encoding. The CLI allows **16 clauses per target** and **256 discovery queries per actor**, shared across remaining targets in declaration order. This includes encoding sanity checks and predecessor selection, not final proof checks, unsat-core minimization or bug search. `InductionOptions.MaxBlockingQueries` sets the discovery budget in .NET (default `0`, disabled). `--timeout-ms` is per solver check, not a total time limit.
+
+The prover evaluates each proposed clause on the concrete defaults, then requires the target and the entire strengthened set to survive a fresh Houdini preservation check. An initial-state conflict, unsupported search, exhausted budget, timeout or unknown result supplies no proof from that attempt. Ordinary bounded bug search still runs for unproved targets. The fuzz-validated fragment is unchanged. `--no-strengthen` disables learning, and `--emit-smt` / `--check-smt` still require direct proofs: add the suggested clauses as explicit invariants first.
 
 ### Assume/guarantee contracts
 
@@ -201,7 +212,7 @@ verify Jobs {
 
 Run `aorg verify examples/RankedCountdown/countdown.aorg --backend induction`. The example accepts a positive `Start.count` while idle and queues a `Tick` for its own key. Each tick removes one unit of work and queues another tick if needed. BFS explores two keys and counts 0 and 3. The separate `[RANK]` proof covers **every** well-typed input (including `2147483647`), any number of keys and repeated starts, with no search depth or step deadline. It proves the response, not termination of the entire organization.
 
-**Assumption.** `under fair_delivery Tick` means reliable delivery with weak fairness **per key**: a continuously enabled delivery of a fresh queued `Tick` for that key cannot be postponed forever. Commits atomically enqueue their outbox, envelopes have fresh identities, and undelivered messages persist until consumed. Other keys' deliveries do not count. This is stronger than BFS's per-handler fairness and is not inferred from it. The proof assumes serialized turns, stable code and state, and complete typed payloads. A deployment with message loss, a dropping `max_hops` limit, finite resource failures, or indefinite starvation does not meet this contract. Fairness gives no time or step bound; declare `within N steps` on a separate BFS claim.
+**Assumption.** `under fair_delivery Tick` means reliable delivery with weak fairness **per key**: a continuously enabled delivery of a fresh queued `Tick` for that key cannot be postponed forever. Commits atomically enqueue their outbox, envelopes have fresh identities, and undelivered messages persist until consumed. Other keys' deliveries do not count. This is stronger than BFS's default per-handler fairness. The ranking does not enable `FairDeliveryPerKey` in BFS, and that bounded setting does not establish the ranking's assumption. The proof assumes serialized turns, stable code and state, and complete typed payloads. A deployment with message loss, a dropping `max_hops` limit, finite resource failures, or indefinite starvation does not meet this contract. Fairness gives no time or step bound; declare `within N steps` on a separate BFS claim.
 
 **Proof rule.** Write `D = P && !Q`. The solver checks all of the following, independently of the bounded input samples:
 

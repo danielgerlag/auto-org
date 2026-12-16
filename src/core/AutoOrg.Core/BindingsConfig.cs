@@ -214,12 +214,18 @@ public static class OrgBindingsLoader
     }
 
     public static OrgBindingsConfig Parse(string toml, IReadOnlyDictionary<string, string>? fallbackEnv = null)
-        => Parse(toml, fallbackEnv, blockedEnvironmentVariables: null);
+        => Parse(toml, fallbackEnv, blockedEnvironmentVariables: null, expandEnvironmentVariables: true);
+
+    public static OrgBindingsConfig ParseRaw(string toml)
+        => Parse(toml, fallbackEnv: null, blockedEnvironmentVariables: null, expandEnvironmentVariables: false);
 
     public static OrgBindingsConfig Parse(
-        string toml, IReadOnlyDictionary<string, string>? fallbackEnv, IReadOnlySet<string>? blockedEnvironmentVariables)
+        string toml, IReadOnlyDictionary<string, string>? fallbackEnv, IReadOnlySet<string>? blockedEnvironmentVariables,
+        bool expandEnvironmentVariables = true)
     {
-        string Expand(string value) => ExpandEnvVars(value, fallbackEnv, blockedEnvironmentVariables);
+        string Expand(string value) => expandEnvironmentVariables
+            ? ExpandEnvVars(value, fallbackEnv, blockedEnvironmentVariables)
+            : value;
         var providerSections = new Dictionary<string, Dictionary<string, string>>(StringComparer.OrdinalIgnoreCase);
         var modelTiers = new Dictionary<string, ModelTierEntry>(StringComparer.Ordinal);
         var decisionTiers = new Dictionary<string, DecisionTierEntry>(StringComparer.Ordinal);

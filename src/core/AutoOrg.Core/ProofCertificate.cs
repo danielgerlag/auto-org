@@ -33,6 +33,9 @@ public static class ProofScopes
 /// <summary>Identity of the verifier build that produced a certificate.</summary>
 public sealed record ProofVerifierBuild(string Tool, string Version, string? AssemblySha256);
 
+/// <summary>Effective bounded delivery and scheduling assumptions, with world inputs in declaration order.</summary>
+public sealed record ProofModelAssumptions(string Delivery, string Fairness, IReadOnlyList<string> WorldInputs);
+
 /// <summary>
 /// The bounded abstraction one `verify` block was checked under: its declared bounds plus what the checker derived and
 /// applied. <c>AutoDomains</c> is false in bounds-only mode (`AutoDomains: {false}`); <c>DerivedDomains</c> are the value
@@ -59,6 +62,8 @@ public sealed record ProofBoundsRecord(
 
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public IReadOnlyDictionary<string, string>? EffectiveLimits { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public ProofModelAssumptions? Assumptions { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public IReadOnlyDictionary<string, int>? EffectTriggers { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
