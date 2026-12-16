@@ -2927,8 +2927,7 @@ public static class TlaEmitter
 
     /// <summary>
     /// Representative values (derived domains, judge samples) formatted at <paramref name="enc"/>'s scale. They may be
-    /// rounded, but only where no spec constant can tell the rounded value from the exact one: a value never rounds onto
-    /// a constant (constants are exact multiples, so that is the only way a comparison could flip) or onto another representative.
+    /// rounded, but never across an order or equality boundary or onto another representative.
     /// </summary>
     private static List<string> ScaleDomain(IEnumerable<double> values, FloatEncoding enc, string what, OrgSpec spec, VerifyDecl verify)
     {
@@ -2951,9 +2950,10 @@ public static class TlaEmitter
             if (!IsExactAt(v, enc.Scale))
             {
                 var asNumber = (double)(r / enc.Scale);
-                // Rounding is only exact if no constant the spec compares with lies between the value and its image.
+                // A tolerance edge can be crossed even when the constant itself is outside [lo, hi].
                 double lo = Math.Min(v, asNumber), hi = Math.Max(v, asNumber);
-                if (constants.Any(c => c >= lo && c <= hi) || (seen.TryGetValue(r, out var other) && other != v))
+                if (constants.Any(c => c >= lo && c <= hi || ExprEvaluator.ValuesEqual(c, v) != ExprEvaluator.ValuesEqual(c, asNumber))
+                    || (seen.TryGetValue(r, out var other) && other != v))
                     throw new TlaEmitException($"{what} value {FormatNumber(v)} is not a multiple of {FormatNumber(1.0 / enc.Scale)} and rounds onto {FormatNumber(asNumber)}, which the spec distinguishes from it; the TLA+ backend cannot represent it exactly. Use the BFS checker.");
             }
             else if (seen.TryGetValue(r, out var exactOther) && !IsExactAt(exactOther, enc.Scale))
@@ -3191,11 +3191,18 @@ public static class TlaEmitter
                 {
                     NoulQuestion nq => domains.JudgeProbabilitySamples(j.Name, nq.Name, nq.Name),
                     ChoiceQuestion cq => domains.JudgeProbabilitySamples(j.Name, $"{cq.Name}.confidence", "confidence"),
+                    ScoreQuestion sq => domains.JudgeProbabilitySamples(j.Name, $"{sq.Name}.confidence", "confidence"),
                     _ => []
                 };
                 foreach (var s in samples) { domainValues.Add(s); NoteAbs(s); }
             }
         }
+        foreach (var t in OrgModelChecker.CollectActiveDecisionTunables(spec))
+            foreach (var v in domains.TunableDomain(t.DecisionName, t.Index, t.Expr))
+            {
+                domainValues.Add(v);
+                NoteAbs(v);
+            }
 
         int maxPow2 = 0, maxPow5 = 0;
         if (hasUtility) { maxPow2 = Math.Max(maxPow2, 3); maxPow5 = Math.Max(maxPow5, 3); }

@@ -129,7 +129,7 @@ public static class StaticAnalyzer
         var enums = spec.Enums.ToDictionary(e => e.Name, e => e.Values, StringComparer.Ordinal);
         foreach (var dec in spec.Decisions)
         {
-            if (dec.HitPolicy is "unique" or "first" or "collect")
+            if (dec.HitPolicy is "unique" or "first")
                 VerifyDecisionTable(dec, enums, diags);
         }
 
@@ -416,7 +416,20 @@ public static class StaticAnalyzer
         Dictionary<string, IReadOnlyList<string>> enums,
         List<StaticDiagnostic> diags)
     {
-        // Enumerate finite domain points if parameters are Bool or Enum
+        if (dec.Params.Any(p => p.TypeName is "Int" or "Float")
+            || dec.Rows.Any(r => ExprEvaluator.TunablesInEvaluationOrder(r.Condition).Any()))
+        {
+            var analysis = DecisionTableAnalysis.Check(dec, enums);
+            if (analysis.Gap is { } gap)
+                diags.Add(new StaticDiagnostic("ERROR", "AORG010",
+                    $"Decision '{dec.Name}' ({dec.HitPolicy}) is incomplete: 0 rows match input {gap}."));
+            if (analysis.Overlap is { } overlap)
+                diags.Add(new StaticDiagnostic("ERROR", "AORG011",
+                    $"Decision '{dec.Name}' (unique) has overlapping rules: {analysis.OverlapCount} rows match input {overlap}."));
+            return;
+        }
+
+        // Finite, untuned tables can use the full expression evaluator, including calls.
         var paramDomains = new List<(string Name, List<object?> Values)>();
         foreach (var p in dec.Params)
         {
@@ -428,64 +441,24 @@ public static class StaticAnalyzer
                 return; // Structured Judgment<J> tables are verified via threshold-interval partitioning in AutoOrg.Verify
         }
 
-        var tunableCornerMaps = BuildTunableCornerMaps(dec);
-        foreach (var tunMap in tunableCornerMaps)
+        foreach (var env in CartesianEnvs(paramDomains))
         {
-            foreach (var env in CartesianEnvs(paramDomains))
+            int matchCount = dec.Rows.Count(row => ExprEvaluator.ToBool(ExprEvaluator.Evaluate(row.Condition, env)));
+            if (matchCount == 0)
             {
-                int matchCount = 0;
-                int tunableIdx = 0;
-                Func<int> nextIdx = () => tunableIdx++;
-                foreach (var row in dec.Rows)
-                {
-                    if (ExprEvaluator.ToBool(ExprEvaluator.Evaluate(row.Condition, env, tunMap, dec.Name, nextIdx)))
-                        matchCount++;
-                    ExprEvaluator.SkipTunables(row.Result, nextIdx);
-                }
-
-                if (dec.HitPolicy is "unique" or "first" && matchCount == 0)
-                {
-                    var inputs = string.Join(", ", env.Select(kv => $"{kv.Key}={kv.Value}"));
-                    diags.Add(new StaticDiagnostic("ERROR", "AORG010",
-                        $"Decision '{dec.Name}' ({dec.HitPolicy}) is incomplete: 0 rows match input ({inputs})."));
-                    return;
-                }
-                if (dec.HitPolicy == "unique" && matchCount > 1)
-                {
-                    var inputs = string.Join(", ", env.Select(kv => $"{kv.Key}={kv.Value}"));
-                    diags.Add(new StaticDiagnostic("ERROR", "AORG011",
-                        $"Decision '{dec.Name}' (unique) has overlapping rules: {matchCount} rows match input ({inputs})."));
-                    return;
-                }
+                var inputs = string.Join(", ", env.Select(kv => $"{kv.Key}={kv.Value}"));
+                diags.Add(new StaticDiagnostic("ERROR", "AORG010",
+                    $"Decision '{dec.Name}' ({dec.HitPolicy}) is incomplete: 0 rows match input ({inputs})."));
+                return;
+            }
+            if (dec.HitPolicy == "unique" && matchCount > 1)
+            {
+                var inputs = string.Join(", ", env.Select(kv => $"{kv.Key}={kv.Value}"));
+                diags.Add(new StaticDiagnostic("ERROR", "AORG011",
+                    $"Decision '{dec.Name}' (unique) has overlapping rules: {matchCount} rows match input ({inputs})."));
+                return;
             }
         }
-    }
-
-    private static List<Dictionary<string, double>> BuildTunableCornerMaps(DecisionDecl dec)
-    {
-        var tunables = new List<(string Key, TunableExpr Expr)>();
-        int idx = 0;
-        foreach (var r in dec.Rows)
-            foreach (var t in ExprEvaluator.TunablesInEvaluationOrder(r.Condition).Concat(ExprEvaluator.TunablesInEvaluationOrder(r.Result)))
-                tunables.Add(($"{dec.Name}#{idx++}", t));
-
-        if (tunables.Count == 0) return [new Dictionary<string, double>()];
-
-        var results = new List<Dictionary<string, double>> { new() };
-        foreach (var (key, t) in tunables)
-        {
-            var next = new List<Dictionary<string, double>>();
-            foreach (var partial in results)
-            {
-                foreach (var v in new[] { t.MinVal, t.DefaultVal, t.MaxVal }.Distinct())
-                {
-                    var copy = new Dictionary<string, double>(partial) { [key] = v };
-                    next.Add(copy);
-                }
-            }
-            results = next;
-        }
-        return results;
     }
 
     private static IEnumerable<Dictionary<string, object?>> CartesianEnvs(List<(string Name, List<object?> Values)> domains)

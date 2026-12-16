@@ -100,6 +100,13 @@ public static class EngineDifferentialHarness
         {
             spec = AorgParser.Parse(fuzz.Source);
             var errors = StaticAnalyzer.Analyze(spec).Where(d => d.Severity == "ERROR").ToList();
+            // Keep exercising runtime/backend hit-policy violations on deliberately invalid unique tables.
+            if (fuzz.ExpectedError is { } expected)
+            {
+                if (errors.FirstOrDefault(d => d.Code == expected) is not { } probe)
+                    return new(fuzz.Seed, FuzzOutcome.Rejected, fuzz.Features, $"static: missing expected {expected}");
+                errors.Remove(probe);
+            }
             if (errors.Count > 0)
                 return new(fuzz.Seed, FuzzOutcome.Rejected, fuzz.Features, $"static: {errors[0].Code} {errors[0].Message}");
         }
@@ -197,7 +204,21 @@ public static class EngineDifferentialHarness
         }
 
         string? replay = null;
-        if (runReplay && bfsReport.FailureKind == "SafetyInvariant")
+        if (runReplay && bfsReport.FailureKind == "SafetyInvariant" && fuzz.ExpectedError is { } code)
+        {
+            // Invalid tables can still be model checked, but the runtime must refuse to load them.
+            var scenario = CounterexampleScenario.FromReport(bfsReport, spec.Name, null, fuzz.Source);
+            try
+            {
+                await CounterexampleReplayer.ReplayAsync(spec, scenario);
+                problems.Add($"runtime accepted a table rejected by {code}");
+            }
+            catch (OrgBundleIntegrityException ex) when (ex.Message.Contains(code, StringComparison.Ordinal))
+            {
+                replay = $"Rejected({code})";
+            }
+        }
+        else if (runReplay && bfsReport.FailureKind == "SafetyInvariant")
         {
             var scenario = CounterexampleScenario.FromReport(bfsReport, spec.Name, null, fuzz.Source);
             var result = await CounterexampleReplayer.ReplayAsync(spec, scenario);

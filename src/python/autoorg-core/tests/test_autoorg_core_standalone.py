@@ -244,6 +244,84 @@ def test_z3_decision_param_named_like_enum_variant_is_not_aliased() -> None:
         verify_decision_table_z3(dec, {"RiskLevel": ["Low", "High"]})
 
 
+def _numeric_table(*conditions, type_name="Float"):
+    return {
+        "name": "D", "hitPolicy": "unique", "params": [{"name": "x", "typeName": type_name}],
+        "rows": [{"condition": condition, "result": _lit("ok")} for condition in conditions],
+    }
+
+
+def _verify_table(dec):
+    import pytest
+
+    pytest.importorskip("z3")
+    from autoorg_core.z3_verifier import verify_decision_table_z3
+
+    return verify_decision_table_z3(dec, {})
+
+
+def test_z3_float_equality_overlaps_strict_order_at_runtime() -> None:
+    import pytest
+    from autoorg_core.kernel import OrgContractViolationError, eval_decision
+
+    dec = _numeric_table(*(_bin(op, _ident("x"), _lit(1.0)) for op in ("<", "==", ">")))
+    with pytest.raises(OrgContractViolationError, match="matched 2 rows"):
+        eval_decision(dec, {"x": 1.0000000005}, {})
+    complete, exclusive = _verify_table(dec)
+    assert complete.proved and not exclusive.proved
+
+
+def test_z3_tunable_inequality_gap_includes_nondefault_interior_values() -> None:
+    import pytest
+    from autoorg_core.kernel import OrgContractViolationError, eval_decision
+
+    for low, default, override in [(0.0, 0.5, 0.7), (0.7000000005, 0.9, 0.7000000006)]:
+        t = {"$type": "tunable", "defaultVal": default, "minVal": low, "maxVal": 1.0}
+        dec = _numeric_table(_bin("||", _bin("!=", _ident("x"), _lit(0.7)), _bin("!=", _ident("x"), t)))
+        with pytest.raises(OrgContractViolationError, match="matched 0 rows"):
+            eval_decision(dec, {"x": 0.7}, {}, {"D#0": override})
+        complete, exclusive = _verify_table(dec)
+        assert not complete.proved and exclusive.proved
+
+
+def test_z3_tunable_is_independent_of_similarly_named_input() -> None:
+    t = {"$type": "tunable", "defaultVal": 0.5, "minVal": 0.0, "maxVal": 1.0}
+    dec = _numeric_table(_bin("==", _ident("D_tunable_0"), t))
+    dec["params"][0]["name"] = "D_tunable_0"
+    complete, _ = _verify_table(dec)
+    assert not complete.proved
+
+
+def test_z3_equality_matches_binary64_subtraction_at_epsilon_boundary() -> None:
+    import math
+    from autoorg_core.kernel import eval_expr
+
+    half_ulp = math.ulp(1e-9) / 2
+    for a, b in [(1.0, 0.999999999), (1e-9, 0), (1e-9, half_ulp), (1e-9, math.nextafter(half_ulp, 0))]:
+        condition = _bin("==", _lit(a), _lit(b))
+        complete, _ = _verify_table(_numeric_table(condition))
+        assert complete.proved == eval_expr(condition, {}), (a, b)
+
+
+def test_z3_numeric_partitions_remain_provable() -> None:
+    for type_name, ops in [("Float", ("==", "!=")), ("Float", ("<", ">=")), ("Int", ("<", "==", ">"))]:
+        dec = _numeric_table(*(_bin(op, _ident("x"), _lit(1)) for op in ops), type_name=type_name)
+        assert all(r.proved for r in _verify_table(dec))
+
+
+def test_z3_rejects_unmodeled_rounding_and_possible_checked_overflow() -> None:
+    import pytest
+    from autoorg_core.kernel import eval_expr
+
+    condition = _bin(">", _bin("+", _ident("x"), _lit(1)), _ident("x"))
+    assert not eval_expr(condition, {"x": float(2**53)})
+    with pytest.raises(OverflowError):
+        eval_expr(condition, {"x": 2**31 - 1})
+    for type_name in ("Float", "Int"):
+        with pytest.raises(ValueError, match="Unsupported"):
+            _verify_table(_numeric_table(condition, type_name=type_name))
+
+
 def test_value_types_restore_declared_types_and_batches_persist_set_payloads() -> None:
     from autoorg_core.actor_store import PersistedActorEntry, _deserialize_entry, materialize_batch, serialize_actor_entry
     from autoorg_core.kernel import ActorInstanceState, OrgEnvelope

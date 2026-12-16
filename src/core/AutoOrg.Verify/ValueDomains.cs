@@ -48,7 +48,7 @@ public sealed class ValueDomains
     private readonly Dictionary<string, SortedSet<double>> _sums = new(StringComparer.Ordinal);
     // Per class root: the class of its `size`/`len`/`count`, whose constants become string lengths.
     private readonly Dictionary<string, string> _lenClass = new(StringComparer.Ordinal);
-    private readonly HashSet<double> _tunableValues = [];
+    private readonly HashSet<string> _equality = new(StringComparer.Ordinal);
     private readonly HashSet<string> _approx = new(StringComparer.Ordinal);
     private readonly Dictionary<(string Decision, string Param), SortedSet<string>> _paramJudges = new();
     private readonly Dictionary<string, DecisionDecl> _decisions;
@@ -113,8 +113,8 @@ public sealed class ValueDomains
         Memo($"tool|{toolName}|{opName}|{returnType}", () => ComputeToolReturnDomain(toolName, opName, returnType));
 
     /// <summary>
-    /// Representative probabilities for a judge output (`question` or `question.confidence`): every interior threshold
-    /// reachable through dataflow (locals, decision params, state fields) plus the midpoint of every region between them.
+    /// Representative probabilities for a judge output (`question` or `question.confidence`): exact thresholds
+    /// reachable through dataflow, intervening regions and any additional tolerant equality cells.
     /// </summary>
     public IReadOnlyList<double> JudgeProbabilitySamples(string judgeName, string path, string legacyMemberName) =>
         Memo($"judge|{judgeName}|{path}|{legacyMemberName}", () => ComputeJudgeProbabilitySamples(judgeName, path, legacyMemberName));
@@ -220,7 +220,9 @@ public sealed class ValueDomains
         foreach (var c in OrgModelChecker.CollectProbabilityCuts(legacyMemberName, _spec)) consts.Add(c);
         // Thresholds reach the judge output through dataflow too (e.g. a state field compared with it), so read the
         // class constants including flowed literals of relational classes.
-        foreach (var c in ConstsOf($"judge:{judgeName}.{path}").Nums)
+        var key = $"judge:{judgeName}.{path}";
+        var thresholds = ConstsOf(key).Nums;
+        foreach (var c in thresholds)
             if (c is >= 0.0 and <= 1.0) consts.Add(c);
 
         var cuts = new SortedSet<double>(consts) { 0.0, 1.0 };
@@ -232,12 +234,13 @@ public sealed class ValueDomains
             var mid = sorted[i] + (sorted[i + 1] - sorted[i]) / 2.0;
             if (mid > sorted[i] && mid < sorted[i + 1]) samples.Add(mid);
         }
-        // Exact threshold values are their own region for `>=` vs `>`; tunable thresholds are already swept at
-        // min/default/max by the decision envelope, so only literal thresholds add an exact sample.
-        foreach (var c in consts)
-            if (!_tunableValues.Contains(c)) samples.Add(c);
-        var result = samples.Count >= 2 ? samples.ToList() : [0.02, 0.50, 0.98];
-        Record($"judge:{judgeName}.{path}", result.Cast<object>().ToList());
+        // The judge and its threshold vary independently. Even a tunable cut needs an exact judge sample.
+        samples.UnionWith(consts);
+        if (samples.Count < 2) samples.UnionWith([0.02, 0.50, 0.98]);
+        if (_equality.Contains(Find(key)))
+            NumericPartition.Complete(samples, thresholds.Union(consts), true, 0, 1);
+        var result = samples.ToList();
+        Record(key, result.Cast<object>().ToList());
         return result;
     }
 
@@ -251,10 +254,11 @@ public sealed class ValueDomains
         var key = $"tun:{decisionName}#{index}";
         var root = Find(key);
         var pts = new SortedSet<double> { tunable.MinVal, tunable.MaxVal };
+        var thresholds = ConstsOf(key).Nums;
 
         // Include every constant and flowed literal in this tunable's equivalence class that lies in (min, max),
         // plus any user bounds on message fields in the same class, so cross-call splits are never missed.
-        foreach (var c in ConstsOf(key).Nums)
+        foreach (var c in thresholds)
             if (c > tunable.MinVal && c < tunable.MaxVal) pts.Add(c);
         if (_flowNums.TryGetValue(root, out var fnums))
             foreach (var c in fnums)
@@ -281,8 +285,9 @@ public sealed class ValueDomains
             var mid = p[i] + (p[i + 1] - p[i]) / 2.0;
             if (mid > p[i] && mid < p[i + 1]) reps.Add(mid);
         }
-        if (tunable.DefaultVal < tunable.MinVal || tunable.DefaultVal > tunable.MaxVal)
-            reps.Add(tunable.DefaultVal);
+        reps.Add(tunable.DefaultVal);
+        if (_equality.Contains(root) && tunable.MinVal <= tunable.MaxVal)
+            NumericPartition.Complete(reps, thresholds.Union(pts), true, tunable.MinVal, tunable.MaxVal);
 
         var result = reps.ToList();
         Record(key, result.Cast<object>().ToList());
@@ -410,6 +415,8 @@ public sealed class ValueDomains
                 }
                 if (Above(p[^1]) is double hi) reps.Add(hi);
             }
+            if (_equality.Contains(root) && consts.Count > 0)
+                NumericPartition.Complete(reps, consts, true);
             foreach (var u in user)
                 if (ExprEvaluator.IsNumeric(u)) reps.Add(ExprEvaluator.ToDouble(u));
             vals.AddRange(reps.Select(r => (object)r));
@@ -514,6 +521,7 @@ public sealed class ValueDomains
         if (_flowStrs.Remove(rb, out var fsb)) { if (!_flowStrs.TryGetValue(ra, out var fsa)) _flowStrs[ra] = fsb; else fsa.UnionWith(fsb); }
         if (_approx.Remove(rb)) _approx.Add(ra);
         if (_relational.Remove(rb)) _relational.Add(ra);
+        if (_equality.Remove(rb)) _equality.Add(ra);
         if (_diffs.Remove(rb, out var db)) { if (!_diffs.TryGetValue(ra, out var da)) _diffs[ra] = db; else da.UnionWith(db); }
         if (_sums.Remove(rb, out var smb)) { if (!_sums.TryGetValue(ra, out var sma)) _sums[ra] = smb; else sma.UnionWith(smb); }
         if (_lenClass.Remove(rb, out var lb))
@@ -666,7 +674,7 @@ public sealed class ValueDomains
             foreach (var row in dec.Rows)
             {
                 Walk(row.Condition, ctx);
-                foreach (var c in Collect(row.Result, ctx).Consts) AddConst($"dres:{dec.Name}", c, flow: true);
+                Flow($"dres:{dec.Name}", Collect(row.Result, ctx));
             }
             if (dec.Utility is not null)
             {
@@ -880,14 +888,13 @@ public sealed class ValueDomains
                 break;
             case TunableExpr t:
                 info.Consts.Add(t.MinVal);
+                info.Consts.Add(t.DefaultVal);
                 info.Consts.Add(t.MaxVal);
-                if (t.DefaultVal < t.MinVal || t.DefaultVal > t.MaxVal)
-                    info.Consts.Add(t.DefaultVal);
-                _tunableValues.Add(Math.Clamp(t.MinVal, 0, 1));
-                _tunableValues.Add(Math.Clamp(t.DefaultVal, 0, 1));
-                _tunableValues.Add(Math.Clamp(t.MaxVal, 0, 1));
                 if (c.TunableKeys?.TryGetValue(t, out var tk) == true)
+                {
                     info.Classes.Add(tk);
+                    foreach (var v in info.Consts) AddConst(tk, v, flow: true);
+                }
                 break;
             case IdentExpr arg when c.EffectArguments?.TryGetValue(arg.Name, out var actual) == true:
                 return actual;
@@ -1026,6 +1033,8 @@ public sealed class ValueDomains
                 var l = Collect(b.Left, c);
                 var r = Collect(b.Right, c);
                 UnionAll(l.Classes.Concat(r.Classes));
+                if (b.Op is "==" or "!=" && l.Classes.Concat(r.Classes).FirstOrDefault() is { } compared)
+                    _equality.Add(Find(compared));
                 if (l.Classes.Count > 0 && r.Classes.Count > 0)
                 {
                     var root = Find(l.Classes[0]);

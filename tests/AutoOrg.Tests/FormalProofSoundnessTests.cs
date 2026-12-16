@@ -853,6 +853,94 @@ public sealed class FormalProofSoundnessTests
         """;
 
     [Fact]
+    public void UnrelatedTunableCannotSuppressAnExactJudgeBoundary()
+    {
+        var src = JudgeTemplate.Replace("__BODY__", "blocked = j.risk == 0.6");
+        var withTunable = src.Replace("decision Route", """
+            decision Unrelated(x: Float) -> Bool by table(first) {
+              when x > tunable(0.6, 0.4..0.8) => true
+              when true => false
+            }
+            decision Route
+            """);
+        foreach (var source in new[] { src, withTunable })
+        {
+            var spec = AorgParser.Parse(source);
+            var verify = spec.Verifications.Single();
+            Assert.Contains(0.6, ValueDomains.For(spec, verify).JudgeProbabilitySamples("Screen", "risk", "risk"));
+            Assert.Contains("Judge_Screen_Cells", TlaEmitter.EmitTlaModule(spec, verify));
+            AssertBfsAndTlc(source, expectedSafe: false, expectedViolation: "NeverBlocked");
+        }
+    }
+
+    [Theory]
+    [InlineData("bad = m.x > 0.6 && m.x == 0.6")]
+    [InlineData("let j = judge Risk(\"t\")\n bad = j.danger < 0.6 && j.danger == 0.6")]
+    [InlineData("let j = judge Risk(\"t\")\n let r = decide Gate(j.danger)\n bad = r")]
+    public void NumericEqualityCellsIncludeTheInteriorOnEitherSideOfAnOrderBoundary(string body)
+    {
+        var src = DomainProbe("x: Float", "bad: Bool = false", body, "!p.bad", extra: """
+            judge Risk(txt: Str) {
+              model: decision_tier("fast-judge")
+              questions { danger: noul("Is it dangerous") }
+            }
+            decision Gate(p: Float) -> Bool by table(first) {
+              when p > 0.6 && p == 0.6 => true
+              when true => false
+            }
+            """);
+        AssertBfsAndTlc(src, expectedSafe: false, expectedViolation: "Prop");
+    }
+
+    [Fact]
+    public void ReturnedTunable_InheritsEqualityCutsFromTheCaller()
+    {
+        var src = DomainProbe("x: Int", "bad: Bool = false", """
+            let p = decide Limit(m.x)
+            bad = p > 0.7 && p == 0.7
+            """, "!p.bad", extra: """
+            decision Limit(x: Int) -> Float by table(first) {
+              when true => tunable(0.5, 0.0..1.0)
+            }
+            """);
+        AssertBfsAndTlc(src, expectedSafe: false, expectedViolation: "Prop");
+    }
+
+    [Fact]
+    public void JudgeDecision_CanMatchItsOwnTunableExactly()
+    {
+        var src = DomainProbe("txt: Str", "bad: Bool = false", """
+            let j = judge Risk(m.txt)
+            let r = decide Gate(j)
+            bad = r
+            """, "!p.bad", extra: """
+            judge Risk(txt: Str) {
+              model: decision_tier("fast-judge")
+              questions { danger: noul("Is it dangerous") }
+            }
+            decision Gate(j: Judgment) -> Bool by table(first) {
+              when j.danger == tunable(0.6, 0.4..0.8) => true
+              when true => false
+            }
+            """);
+        var rep = VerifyBfs(src);
+        Assert.Equal("Prop", rep.ViolatedProperty);
+        var spec = AorgParser.Parse(src);
+        var verify = spec.Verifications.Single();
+        var samples = ValueDomains.For(spec, verify).JudgeProbabilitySamples("Risk", "danger", "danger");
+        foreach (var cut in new[] { 0.4, 0.6, 0.8 }) Assert.Contains(cut, samples);
+    }
+
+    [Fact]
+    public void UnrepresentableJudgeEqualityCell_IsNotRoundedToASafeVerdict()
+    {
+        var src = JudgeTemplate.Replace("__BODY__", "blocked = j.risk > 0.6 && j.risk < 0.6000000000001 && j.risk == 0.6");
+        Assert.Equal("NeverBlocked", VerifyBfs(src).ViolatedProperty);
+        var spec = AorgParser.Parse(src);
+        Assert.Throws<TlaEmitException>(() => TlaEmitter.EmitTlaModule(spec, spec.Verifications.Single()));
+    }
+
+    [Fact]
     public void JudgeThreshold_ReachedThroughDecisionParam_IsPartitioned()
     {
         // The `r > 0.99` row only sees the judge output via `decide Route(j.risk)`, not a `.risk` member comparison.

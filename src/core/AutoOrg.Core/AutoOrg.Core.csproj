@@ -7,4 +7,8 @@
     <Description>Core parser, AST, Sans-I/O OrgStepKernel, proof-carrying OrgBundle, and bindings loader for auto-org (.aorg).</Description>
   </PropertyGroup>
 
+  <ItemGroup>
+    <InternalsVisibleTo Include="AutoOrg.Verify" />
+  </ItemGroup>
+
 </Project>

@@ -64,14 +64,16 @@ public sealed class EngineDifferentialFuzzTests
     }
 
     [Fact]
-    public void Generator_IsDeterministic_AndProducesSpecsTheAnalyzerAccepts()
+    public void Generator_IsDeterministic_AndOnlyTriggersExpectedDiagnostics()
     {
         foreach (var seed in FixedSeeds)
         {
             var spec = SpecFuzzer.Generate(seed);
             Assert.Equal(spec.Source, SpecFuzzer.Generate(seed).Source);
             var parsed = AorgParser.Parse(spec.Source);
-            Assert.DoesNotContain(StaticAnalyzer.Analyze(parsed), d => d.Severity == "ERROR");
+            var errors = StaticAnalyzer.Analyze(parsed).Where(d => d.Severity == "ERROR");
+            if (spec.ExpectedError is { } expected) Assert.Equal(expected, Assert.Single(errors).Code);
+            else Assert.Empty(errors);
         }
         var covered = FixedSeeds.Aggregate(FuzzFeature.None, (acc, s) => acc | SpecFuzzer.Generate(s).Features);
         foreach (var feature in Enum.GetValues<FuzzFeature>())
