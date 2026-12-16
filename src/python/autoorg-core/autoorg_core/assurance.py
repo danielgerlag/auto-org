@@ -1,6 +1,7 @@
 """Check an explicit IR assurance declaration against one strict, signed proof certificate."""
 from __future__ import annotations
 
+import math
 from typing import Any
 
 _FLAGS = {"unboundedSafety", "verifiedLiveness", "protectedIrreversibleEffects", "noVacuity"}
@@ -8,6 +9,7 @@ _KINDS = {"invariants": "invariant", "temporals": "temporal", "effects": "effect
           "responses": "response", "precedences": "precedence"}
 _STATE_TYPES = {"Int", "Float", "Double", "Bool", "Str", "Set<Str>", "Set<Role>"}
 _MESSAGE_TYPES = {"Id", "Int", "Float", "Double", "Decimal", "Int64", "Bool", "Str", "Hash"}
+_MONITOR_SCALARS = {"Id", "Str", "Hash", "Bool", "Int", "Float"}
 _STATEMENTS = {
     "require", "assign", "if", "let_decide", "let_judge", "let_extern", "let_call", "emit", "stash_until",
     "request_approval", "append_memory", "curate_memory", "escalate", "schedule_timer", "cancel_timer",
@@ -139,12 +141,77 @@ def _declarations(blocks: dict[str, dict]) -> dict[tuple[str, str], str]:
     return expected
 
 
-def _check_precedences(ir: dict, blocks: dict[str, dict]) -> None:
+def _check_response(subject: str, rule: dict, actor: dict, enums: dict[str, set[str]]) -> None:
+    """Type-check both sides of every expression, even if runtime evaluation would short-circuit."""
+    variable = rule.get("quantifierVar")
+    if not isinstance(variable, str) or not variable.strip() or variable in {"true", "false", "tunable"}:
+        raise ValueError(f"{subject}: invalid response quantifier")
+    deadline = rule.get("withinSteps")
+    if deadline is not None and (type(deadline) is not int or not 0 <= deadline < 2**31):
+        raise ValueError(f"{subject}: withinSteps requires a nonnegative Int")
+    fields = _index(actor["stateFields"], f"{subject} state field")
+
+    def matches_string(expr: dict, other: str) -> bool:
+        value = expr.get("value")
+        return (expr.get("$type") == "lit" and isinstance(value, str)
+                and (other in {"Id", "Hash"} or value in enums.get(other, ())))
+
+    def type_of(expr: dict) -> str:
+        kind = expr.get("$type")
+        if kind == "lit":
+            value = expr.get("value")
+            if type(value) is bool:
+                return "Bool"
+            if type(value) is int and -(2**31) <= value < 2**31:
+                return "Int"
+            if type(value) is float and math.isfinite(value):
+                return "Float"
+            if isinstance(value, str):
+                return "Str"
+        elif kind == "member":
+            target, field = expr["target"], expr["member"]
+            if target.get("$type") != "ident" or target.get("name") != variable:
+                raise ValueError(f"{subject}: expected response variable '{variable}'")
+            if field == "escalated" and field not in fields:
+                return "Bool"
+            state_type = fields.get(field, {}).get("typeName")
+            if state_type not in _MONITOR_SCALARS and state_type not in enums:
+                raise ValueError(f"{subject}: unknown or unsupported state field '{field}'")
+            return state_type
+        elif kind == "unary":
+            arg = expr["operand"]
+            operand = type_of(arg)
+            if expr["op"] == "!" and operand == "Bool":
+                return "Bool"
+            if expr["op"] == "-" and arg["$type"] == "lit" and operand in {"Int", "Float"}:
+                return operand
+        elif kind == "binary":
+            op, left, right = expr["op"], expr["left"], expr["right"]
+            if op in {"==", "!="} and (left["$type"] == "ident" or right["$type"] == "ident"):
+                symbol, operand = (left, right) if left["$type"] == "ident" else (right, left)
+                if symbol["name"] != variable and symbol["name"] in enums.get(type_of(operand), ()):
+                    return "Bool"
+                raise ValueError(f"{subject}: invalid enum symbol '{symbol['name']}'")
+            a, b = type_of(left), type_of(right)
+            numeric = {a, b} <= {"Int", "Float"}
+            if op in {"&&", "||", "implies"} and a == b == "Bool":
+                return "Bool"
+            if op in {"<", "<=", ">", ">="} and numeric:
+                return "Bool"
+            if op in {"==", "!="} and (a == b or numeric or matches_string(left, b) or matches_string(right, a)):
+                return "Bool"
+        raise ValueError(f"{subject}: invalid response expression or operand types ({kind})")
+
+    for part in ("trigger", "response"):
+        predicate = rule.get(part)
+        if not isinstance(predicate, dict) or type_of(predicate) != "Bool":
+            raise ValueError(f"{subject}: {part} must be a Bool predicate")
+
+
+def _check_precedences(ir: dict, blocks: dict[str, dict], enums: dict[str, set[str]]) -> None:
     """Bind ordering keys as in .NET TemporalBindings.ValidatePrecedence."""
     messages = _index(ir["messages"], "precedence message")
-    scalars = {"Id", "Str", "Hash", "Bool", "Int", "Float"}
-    scalars.update(e["name"] for e in _records(ir["enums"], "enum")
-                   if isinstance(e.get("values"), list) and e["values"])
+    scalars = _MONITOR_SCALARS | enums.keys()
     for verify, block in blocks.items():
         for rule in block.get("precedences") or []:
             subject = f"{verify}.{rule['name']}: precedence"
@@ -256,8 +323,10 @@ def _check_inventory(ir: dict, cert: dict, policy: dict) -> None:
         raise ValueError("missing exhaustive BFS run")
 
     expected = _declarations(blocks)
+    enums = {e["name"]: set(e["values"]) for e in _records(ir["enums"], "enum")
+             if e["name"] not in _MONITOR_SCALARS and isinstance(e.get("values"), list) and e["values"]}
     if "precedence" in expected.values():
-        _check_precedences(ir, blocks)
+        _check_precedences(ir, blocks, enums)
     if policy["unboundedSafety"] and "invariant" not in expected.values():
         raise ValueError("unbounded safety requires at least one invariant")
     if policy["verifiedLiveness"] and not {"temporal", "response"}.intersection(expected.values()):
@@ -324,6 +393,8 @@ def _check_inventory(ir: dict, cert: dict, policy: dict) -> None:
                         raise ValueError(f"{verify}.{name}: global invariants are bounded only; induction requires an actor target")
                 elif not isinstance(target, str) or target == "__global__" or target not in actors:
                     raise ValueError(f"{verify}.{name}: {kind} requires a declared actor target, got {target!r}")
+                elif kind == "response":
+                    _check_response(f"{verify}.{name}", claim, actors[target], enums)
 
     coverage = cert["coverage"]
     counts = {"verifyBlocks": len(blocks), "propertiesChecked": len(expected),

@@ -212,6 +212,54 @@ def test_signed_precedence_allows_scalar_and_enum_fields_but_not_collections_or_
         verify_bundle_integrity(bundle, trusted_keys=_sign(bundle, cert))
 
 
+@pytest.mark.parametrize("change", [
+    lambda r: r.pop("trigger"),
+    lambda r: r.pop("response"),
+    lambda r: r.update(quantifierVar=""),
+    lambda r: r.update(quantifierVar="true"),
+    lambda r: r.update(withinSteps=-1),
+    lambda r: r.update(withinSteps=True),
+    lambda r: r.update(withinSteps=2**31),
+    lambda r: r.update(trigger=r["trigger"]["left"]),
+    lambda r: r.update(response={"$type": "lit", "value": 1}),
+    lambda r: r["response"]["left"]["target"].update(name="other"),
+    lambda r: r["trigger"]["left"].update(member="unknown"),
+    lambda r: r["trigger"].update(op="+"),
+    lambda r: r["response"].update(right={"$type": "lit", "value": True}),
+    lambda r: r.update(trigger={"$type": "binary", "op": "||", "left": {"$type": "lit", "value": True},
+                                "right": {"$type": "call", "funcName": "unknown", "args": []}}),
+])
+def test_signed_response_rejects_invalid_predicates_and_deadlines(change):
+    bundle, cert = _recurring_bundle()
+    _assured(bundle, verifiedLiveness=True)
+    change(bundle["ir"]["verifications"][0]["responses"][0])
+    with pytest.raises(OrgBundleIntegrityError, match="Resolves"):
+        verify_bundle_integrity(bundle, trusted_keys=_sign(bundle, cert))
+
+
+def test_signed_response_binds_enum_and_virtual_escalated_even_with_zero_deadline():
+    bundle, cert = _recurring_bundle()
+    _assured(bundle, verifiedLiveness=True)
+    ir = bundle["ir"]
+    ir["enums"].append(dict(name="Stage", values=["Ready", "Done"]))
+    fields = ir["actors"][0]["stateFields"]
+    fields.append(dict(name="stage", typeName="Stage", defaultValue={"$type": "ident", "name": "Ready"}))
+    rule = ir["verifications"][0]["responses"][0]
+    field = {"$type": "member", "target": {"$type": "ident", "name": "a"}, "member": "stage"}
+    rule.update(trigger={"$type": "binary", "op": "==", "left": {"$type": "ident", "name": "Ready"}, "right": field},
+                response={"$type": "binary", "op": "||", "left": {**field, "member": "escalated"},
+                          "right": {"$type": "binary", "op": "==", "left": field, "right": {"$type": "lit", "value": "Done"}}},
+                withinSteps=0)
+    verify_bundle_integrity(bundle, trusted_keys=_sign(bundle, cert))
+    rule["trigger"]["left"]["name"] = "Unknown"
+    with pytest.raises(OrgBundleIntegrityError, match="Resolves"):
+        verify_bundle_integrity(bundle, trusted_keys=_sign(bundle, cert))
+    rule["trigger"]["left"]["name"] = "Ready"
+    fields.append(dict(name="escalated", typeName="Int", defaultValue={"$type": "lit", "value": 0}))
+    with pytest.raises(OrgBundleIntegrityError, match="Resolves"):
+        verify_bundle_integrity(bundle, trusted_keys=_sign(bundle, cert))
+
+
 @pytest.mark.parametrize("kind", ["temporal", "response"])
 def test_signed_progress_requires_a_declared_actor_or_a_global_eventually_goal(kind):
     if kind == "response":
