@@ -6,9 +6,9 @@ namespace AutoOrg.Verify;
 
 public static partial class OrgModelChecker
 {
-    private sealed record MsgEnvelope(string Sender, string Target, string MsgType, Dictionary<string, object?> Payload, int AgentTurn = 0)
+    private sealed record MsgEnvelope(string Sender, string Target, string MsgType, Dictionary<string, object?> Payload, int AgentTurn = 0, int AgentToolCalls = 0)
     {
-        // `with { AgentTurn = ... }` copies this, which is fine: it covers everything but AgentTurn.
+        // The cached core excludes both activation counters, which change on continuation.
         private string? _rendered;
         public string RenderedCore => _rendered ??= RenderMessageCore(new StringBuilder(), this, null);
     }
@@ -188,12 +188,12 @@ public static partial class OrgModelChecker
             {
                 if (map is null)
                 {
-                    items.Add(m.AgentTurn > 0 ? $"{m.RenderedCore}#{m.AgentTurn}" : m.RenderedCore);
+                    items.Add(m.AgentTurn > 0 ? $"{m.RenderedCore}#{m.AgentTurn}:{m.AgentToolCalls}" : m.RenderedCore);
                     continue;
                 }
                 item.Clear();
                 RenderMessageCore(item, m, map);
-                if (m.AgentTurn > 0) item.Append('#').Append(m.AgentTurn);
+                if (m.AgentTurn > 0) item.Append('#').Append(m.AgentTurn).Append(':').Append(m.AgentToolCalls);
                 items.Add(item.ToString());
             }
             AppendSorted(sb, items);

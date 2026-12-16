@@ -38,6 +38,7 @@ public static partial class OrgModelChecker
         public Dictionary<int, List<(Dictionary<string, object?> Payload, string Group, FiredInput Fired)>> WorldCandidates { get; } = [];
         /// <summary>Agent emit payloads per message type and pinned correlation-key values.</summary>
         public Dictionary<string, List<Dictionary<string, object?>>> AgentPayloads { get; } = new(StringComparer.Ordinal);
+        public Dictionary<string, List<AgentSpend>> AgentSpends { get; } = new(StringComparer.Ordinal);
         /// <summary>Null while replaying a trace, so reconstruction doesn't count as coverage.</summary>
         public CoverageTracker? Cov { get; set; }
         /// <summary>Set while replaying a trace: turns then record the guards they evaluate (see <see cref="Successor.Guards"/>).</summary>
@@ -776,10 +777,9 @@ public static partial class OrgModelChecker
             return;
         }
 
-        // Agent tool calls are nondeterministic too: before its final emit, an activation may spend up to
-        // `max_turns - 1` calls on its priced tools (the runtime records each call against the correlation budget).
-        double maxToolSpend = AgentMaxToolSpendUsd(agent, ctx.Spec);
-        double[] toolSpends = maxToolSpend > 0 ? [0.0, maxToolSpend] : [0.0];
+        if (!ctx.AgentSpends.TryGetValue(agent.Name, out var toolSpends))
+            ctx.AgentSpends[agent.Name] = toolSpends = AgentToolSpends(agent, ctx.Spec, ctx.MaxStates);
+        int remaining = agent.MaxTurns - env.AgentTurn - env.AgentToolCalls;
 
         // Demonic choice A: emit any declared outbound message with any derived payload. Correlation `Id` fields are
         // pinned to the inbound message's (runtime default); after each emit the activation may end or keep going.
@@ -789,17 +789,20 @@ public static partial class OrgModelChecker
             foreach (var tgt in route.Targets)
             foreach (var outPayload in AgentEmitPayloads(ctx, outDecl, env.Payload, tgt))
             {
-                foreach (var toolSpend in toolSpends)
+                foreach (var spend in toolSpends.TakeWhile(s => s.Calls < remaining))
                 foreach (var keepActive in new[] { false, true })
                 {
-                    if (keepActive && curr.AgentStepCount + 1 >= ctx.MaxAgentSteps) continue;
+                    if (keepActive && (spend.Calls + 1 >= remaining || curr.AgentStepCount + 1 >= ctx.MaxAgentSteps)) continue;
                     if (keepActive && env.AgentTurn + 1 >= ctx.MaxEmitsPerActivation)
                     {
                         ctx.Cov?.LimitReached($"Agent activations were limited to {ctx.MaxEmitsPerActivation} emits each; raise `{MaxAgentEmitsPerActivationBound}` (runtime limit: the agent's max_turns) to explore longer emit sequences.");
                         continue;
                     }
+                    if (toolSpends.Count > 1 && successors.Count >= ctx.MaxStates)
+                        throw new AgentSpendException($"Agent '{agent.Name}' tool spend branching exceeded MaxStates={ctx.MaxStates}.");
+                    double toolSpend = spend.Usd;
                     var ns = keepActive ? curr.Clone() : baseNext.Clone();
-                    if (keepActive) ns.Mailbox[mi] = env with { AgentTurn = env.AgentTurn + 1 };
+                    if (keepActive) ns.Mailbox[mi] = env with { AgentTurn = env.AgentTurn + 1, AgentToolCalls = env.AgentToolCalls + spend.Calls };
                     ns.AgentStepCount = curr.AgentStepCount + 1;
                     ns.CorrelationCostUsd = Math.Round(nextCost + toolSpend, 6);
                     ns.CorrelationTokens = nextTokens;

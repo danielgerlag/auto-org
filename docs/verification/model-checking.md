@@ -103,6 +103,12 @@ With `--backend tlc`, TLC's error trace is parsed and mapped to the same `.aorg`
 
 TLC traces carry no guard values, because TLC does not report which guard was evaluated. Pass `--verbose` to also print TLC's raw output.
 
+### Agent tool spend
+
+The checker adds `AgentStepCostUsd` and the chosen tool spend at each emit. With `max_turns: 3`, a $0.10 step and a $0.30 tool, the first emit can bring `correlation_cost` from zero to $0.10, $0.40 or $0.70. Two emits in that activation leave room for just one tool call in total. The model uses the declared `cost_usd` of tools with an allowed operation; it does not model separate tool-only transitions, provider batching or binding price overrides.
+
+BFS requires tool prices representable to six decimal places. TLA+ requires every spend to be exactly representable in cents, even when the maximum alone would fit. If the spend search exceeds `MaxStates`, 10,000 distinct totals per agent or 1,000,000 attempts to extend those totals by one call, verification fails rather than sampling a subset.
+
 ### Replaying counterexamples on the runtime
 
 `aorg verify <spec.aorg> --emit-test <dir>` turns invariant or legacy `eventually` counterexamples into regression tests. For every such failing verify block it writes:
@@ -115,7 +121,7 @@ TLC traces carry no guard values, because TLC does not report which guard was ev
 The replay runs the spec on the real `OrgFabricEngine`, not the checker:
 
 - A delivery scheduler hook (`OrgFabricEngine.OnEnvelopeScheduled`) holds outbound envelopes from actor outboxes, unstashed replays, approval grants, and agent emits so the replay delivers every world input, tick, approval, and internal message in the checker's exact trace order, in one correlation. An unhandled message raises an ACL deny on its own delivery step (matching the checker's `Dropped` outcome) without aborting the rest of the sender's outbox or cascade.
-- Agents are scripted models behind the runtime's harness. Each activation calls its real `emit_*` tools with the recorded payloads, so key pinning, ACLs, and `max_turns` apply. The engine enforces the `verify` block's `MaxAgentSteps` bound via `MaxAgentStepsPerCorrelation` and projects `AgentStepTokens` / `AgentStepCostUsd` before authorizing each step, so step-cap and budget escalations fire at the same step as the checker without overcharging the correlation budget. Tool spend is replayed as calls to the agent's most expensive priced tool.
+- Agents are scripted models behind the runtime's harness. Each activation calls its real `emit_*` tools with the recorded payloads, so key pinning, ACLs, and `max_turns` apply. The engine enforces the `verify` block's `MaxAgentSteps` bound via `MaxAgentStepsPerCorrelation` and projects `AgentStepTokens` / `AgentStepCostUsd` before authorizing each step, so step-cap and budget escalations fire at the same step as the checker without overcharging the correlation budget. Replay uses a shortest sequence of allowed calls that costs exactly the recorded amount. If none fits, it reports a divergence.
 - Actor judges, pre-commit tools, and externs return the recorded values in kernel request order. Decision tunables recorded with the trace become the runtime's tunable overrides. Approvals are parked and resolved (approved, rejected, or escalated) at their exact trace step, the way `aorg-server` resolves a deferred decision. While a suspended reentrant turn waits on its pre-commit effect, the scheduler runs every trace step up to its resume.
 - Safety invariants are checked after every committed actor state and after every trace step. When the kernel's live invariant guard rolls back the violating turn, that counts as reproduced. Temporal properties are checked at the end of the replay; lasso (cycle) witnesses replay the loop for two iterations and verify the property remains false across both.
 

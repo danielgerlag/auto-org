@@ -1049,31 +1049,26 @@ internal sealed partial class ReplaySession
         return plan;
     }
 
-    /// <summary>The checker models agent tool spend as calls to the agent's most expensive priced tool.</summary>
     private IEnumerable<AgentAction> ToolSpend(AgentDecl agent, int execIndex, int traceIndex, double spendUsd)
     {
-        if (spendUsd <= 0) yield break;
-        var priced = agent.Tools
-            .Select(tb => (Binding: tb, Decl: _spec.Tools.FirstOrDefault(t => t.Name == tb.ToolName)))
-            .Where(x => x.Decl is { CostUsd: > 0 })
-            .OrderByDescending(x => x.Decl!.CostUsd)
-            .FirstOrDefault();
-        var op = priced.Decl?.OpDecls.FirstOrDefault(o => priced.Binding.AllowedOps is null || priced.Binding.AllowedOps.Contains(o.Name));
-        if (op is null)
+        if (spendUsd == 0) yield break;
+        var calls = OrgModelChecker.ResolveAgentToolSpend(agent, _spec, spendUsd);
+        if (calls is null)
         {
-            Divergence(traceIndex + 1, $"{agent.Name} spends ${spendUsd.ToString(CultureInfo.InvariantCulture)} on tools but has no priced tool op to call");
+            Divergence(traceIndex + 1, $"{agent.Name} cannot reproduce ${spendUsd.ToString(CultureInfo.InvariantCulture)} with its allowed priced tools within max_turns");
             yield break;
         }
-        int calls = (int)Math.Round(spendUsd / priced.Decl!.CostUsd);
-        var args = op.Params.ToDictionary(p => p.Name, p => (object?)ToJsonArgument(p.TypeName switch
+        foreach (var (tool, op) in calls)
         {
-            "Int" => 0,
-            "Float" => 0.0,
-            "Bool" => false,
-            _ => ""
-        }), StringComparer.Ordinal);
-        for (int i = 0; i < calls; i++)
-            yield return new AgentAction("spend", $"{priced.Binding.ToolName.Replace('.', '_')}_{op.Name}", args, execIndex, traceIndex);
+            var args = op.Params.ToDictionary(p => p.Name, p => (object?)ToJsonArgument(p.TypeName switch
+            {
+                "Int" => 0,
+                "Float" => 0.0,
+                "Bool" => false,
+                _ => ""
+            }), StringComparer.Ordinal);
+            yield return new AgentAction("spend", $"{tool.Replace('.', '_')}_{op.Name}", args, execIndex, traceIndex);
+        }
     }
 
     private static JsonElement ToJsonArgument(object? value) => value switch
