@@ -242,8 +242,19 @@ variable "subnet_cidr" {
 
 variable "db_tier" {
   type        = string
-  default     = "db-f1-micro"
-  description = "Cloud SQL machine tier (Enterprise edition)."
+  default     = "db-g1-small"
+  description = "Cloud SQL machine tier (Enterprise edition). Size with db_max_pool_size and instance_count; db-f1-micro (25 max_connections) is for light trials only."
+}
+
+variable "db_max_pool_size" {
+  type        = number
+  default     = 0
+  description = "Max PostgreSQL pool size per instance (AORG_PG_MAX_POOL_SIZE). 0 sizes the pool to db_tier (12 for db-f1-micro, 20 for db-g1-small, 24 for larger tiers)."
+
+  validation {
+    condition     = floor(var.db_max_pool_size) == var.db_max_pool_size && (var.db_max_pool_size == 0 || (var.db_max_pool_size >= 4 && var.db_max_pool_size <= 200))
+    error_message = "db_max_pool_size must be 0 (auto) or an integer between 4 and 200."
+  }
 }
 
 variable "db_name" {

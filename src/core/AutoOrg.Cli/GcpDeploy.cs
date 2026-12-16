@@ -67,7 +67,7 @@ public static class GcpDeploy
 
     private static readonly HashSet<string> NumberVars = new(StringComparer.Ordinal)
     {
-        "instance_count", "max_instance_count", "redis_memory_size_gb", "lb_timeout_sec"
+        "instance_count", "max_instance_count", "redis_memory_size_gb", "lb_timeout_sec", "db_max_pool_size"
     };
 
     private static readonly HashSet<string> BoolVars = new(StringComparer.Ordinal)

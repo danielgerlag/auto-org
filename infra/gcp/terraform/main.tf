@@ -41,6 +41,18 @@ locals {
     tiers          = local.tiers
   })
 
+  # Cloud SQL PostgreSQL default max_connections scales with RAM:
+  # db-f1-micro (0.6 GB) allows 25 (~18-20 usable), db-g1-small (1.7 GB) allows 50 (~40-45 usable),
+  # and db-custom-1-3840 (3.75 GB) allows 100 (~90 usable). Auto-sizing keeps a single instance
+  # (and a 2x rolling deploy on db-g1-small+) below usable max_connections so the server sheds
+  # load cleanly with 503 instead of exhausting Cloud SQL connection slots.
+  default_db_max_pool_size = (
+    var.db_tier == "db-f1-micro" ? 12 :
+    var.db_tier == "db-g1-small" ? 20 :
+    24
+  )
+  db_max_pool_size = var.db_max_pool_size > 0 ? var.db_max_pool_size : local.default_db_max_pool_size
+
   # Environment shared by both platforms. Secret values are added per platform.
   server_env = merge(
     {
@@ -59,9 +71,10 @@ locals {
     }),
     var.proof_policy != "" ? { AORG_PROOF_POLICY = var.proof_policy } : {},
     local.need_sql ? {
-      PG_HOST     = google_sql_database_instance.db[0].private_ip_address
-      PG_DATABASE = var.db_name
-      PG_USER     = var.db_user
+      PG_HOST               = google_sql_database_instance.db[0].private_ip_address
+      PG_DATABASE           = var.db_name
+      PG_USER               = var.db_user
+      AORG_PG_MAX_POOL_SIZE = tostring(local.db_max_pool_size)
     } : {},
     local.use_orleans ? { ORLEANS_PROVIDER = var.orleans_provider } : {},
     local.foundry ? {
