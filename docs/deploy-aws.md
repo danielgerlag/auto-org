@@ -103,19 +103,7 @@ Pass the new key with the same flag on a later deploy: `aorg deploy aws --bedroc
 
 ## 1. AWS reference architecture
 
-```text
-Internet ──► Application Load Balancer :80
-             idle timeout 3600s by default; the server sends an SSE comment about every 15s
-             target group: IP mode, port 8080, health check GET /healthz
-                         │
-                         ▼
-             ECS service "aorg-server" on Fargate
-             AORG_CLUSTER=none
-             secrets from Secrets Manager, logs to CloudWatch
-                 ├──► RDS for PostgreSQL 16 (private subnets, TLS)
-                 ├──► tool sink on Cloud Map (order-mesh HTTP tools)
-                 └──► Amazon Bedrock, task role, public endpoint (optional)
-```
+![AWS reference architecture: Internet through Application Load Balancer to ECS Fargate aorg-server, connecting to RDS PostgreSQL 16, Cloud Map tool sink, and Amazon Bedrock](/diagrams/deploy-aws.svg)
 
 | Azure piece | AWS piece | Notes |
 | :--- | :--- | :--- |
