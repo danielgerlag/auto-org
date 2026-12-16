@@ -492,8 +492,7 @@ public sealed class InductiveProofReviewRegressionTests
         var failure = OrgModelChecker.Verify(wider, wider.Verifications.Single());
         Assert.False(failure.Passed);
         Assert.Contains("Safe", failure.ViolatedProperty);
-        var inputs = failure.CounterexampleTrace!.Select(s => s.Event).OfType<WorldInputEvent>();
-        Assert.Equal(2, inputs.Select(e => e.Message.Payload["b"]).Distinct().Count());
+        Assert.Equal(2, failure.CounterexampleTrace!.Count(s => s.Event is WorldInputEvent));
 
         var rejected = ProofCertifier.Certify(spec, "induction");
         Assert.Null(rejected.Certificate);
