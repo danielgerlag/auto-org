@@ -431,7 +431,7 @@ public sealed class ValueDomains
                 else if (!wide.Contains(u)) wide.Add(u);
             }
             vals.AddRange(reps.Select(r => r is >= int.MinValue and <= int.MaxValue ? (object)(int)r : r));
-            if (_checkedEdges.TryGetValue(key, out var edges))
+            if (_checkedEdges.TryGetValue(root, out var edges))
                 foreach (var edge in edges.Order()) if (!reps.Contains(edge)) vals.Add(edge);
             vals.AddRange(wide);
         }
@@ -610,6 +610,11 @@ public sealed class ValueDomains
         if (_approx.Remove(rb)) _approx.Add(ra);
         if (_relational.Remove(rb)) _relational.Add(ra);
         if (_equality.Remove(rb)) _equality.Add(ra);
+        if (_checkedEdges.Remove(rb, out var edges))
+        {
+            if (_checkedEdges.TryGetValue(ra, out var existing)) existing.UnionWith(edges);
+            else _checkedEdges[ra] = edges;
+        }
         if (_diffs.Remove(rb, out var db)) { if (!_diffs.TryGetValue(ra, out var da)) _diffs[ra] = db; else da.UnionWith(db); }
         if (_sums.Remove(rb, out var smb)) { if (!_sums.TryGetValue(ra, out var sma)) _sums[ra] = smb; else sma.UnionWith(smb); }
         if (_lenClass.Remove(rb, out var lb))
@@ -896,11 +901,17 @@ public sealed class ValueDomains
                 case EmitStmt em:
                 {
                     var mdecl = _spec.Messages.FirstOrDefault(m => m.Name == em.MsgType);
+                    // External sinks do not feed values back into the model. Keep evaluating
+                    // their arguments and preserve flows observed by precedence monitors.
+                    bool delivered = em.Targets.Any(t => t != "External");
                     for (int i = 0; i < em.Args.Count; i++)
                     {
                         Walk(em.Args[i], c);
-                        if (mdecl is not null && i < mdecl.Fields.Count)
-                            Flow($"msg:{mdecl.Name}.{mdecl.Fields[i].Name}", Collect(em.Args[i], c));
+                        if (mdecl is null || i >= mdecl.Fields.Count) continue;
+                        var field = mdecl.Fields[i].Name;
+                        if (delivered || _verify.Precedences?.Any(p =>
+                            (p.Message == em.MsgType || p.Prerequisite == em.MsgType) && p.Matching.Contains(field)) == true)
+                            Flow($"msg:{mdecl.Name}.{field}", Collect(em.Args[i], c));
                     }
                     break;
                 }
@@ -1150,7 +1161,8 @@ public sealed class ValueDomains
                 {
                     foreach (var offset in l.Offsets.Concat(r.Offsets).Where(o => o != 0 && double.IsInteger(o)))
                     {
-                        if (!_checkedEdges.TryGetValue(cls, out var edges)) _checkedEdges[cls] = edges = [];
+                        var root = Find(cls);
+                        if (!_checkedEdges.TryGetValue(root, out var edges)) _checkedEdges[root] = edges = [];
                         edges.Add(offset > 0 ? int.MaxValue : int.MinValue);
                     }
                 }

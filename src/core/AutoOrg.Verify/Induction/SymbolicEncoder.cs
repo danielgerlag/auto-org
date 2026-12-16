@@ -847,6 +847,9 @@ internal sealed class SymbolicEncoder
         public bool TryResolve(TunableExpr t, out string term) => _map.TryGetValue(t, out term!);
     }
 
+    private readonly Dictionary<string, SVal> _decisionTunables = new(StringComparer.Ordinal);
+    public IReadOnlyDictionary<string, SVal> DecisionTunables => _decisionTunables;
+
     private TunableBinding BindDecisionTunables(DecisionDecl dec)
     {
         var exprs = dec.Utility is not null
@@ -859,7 +862,10 @@ internal sealed class SymbolicEncoder
             var name = $"tunable!{DecisionId(dec.Name)}!{idx}";
             // Without an override the runtime uses the default (even if outside the range); overrides stay in [min, max].
             if (_s.DeclareGlobal(name, Smt.Fp))
+            {
                 _s.Assert($"(or (fp.eq {name} {Smt.Num(t.DefaultVal)}) (and (fp.geq {name} {Smt.Num(t.MinVal)}) (fp.leq {name} {Smt.Num(t.MaxVal)})))");
+                _decisionTunables.Add($"{dec.Name}#{idx}", SVal.Real(name));
+            }
             binding.Add(t, name);
             idx++;
         }

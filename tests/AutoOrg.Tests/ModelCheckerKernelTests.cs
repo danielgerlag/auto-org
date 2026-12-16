@@ -202,6 +202,55 @@ public sealed class ModelCheckerKernelTests
     }
 
     [Fact]
+    public void ExternalOnlyOutputs_DoNotJoinUnrelatedInputDomains()
+    {
+        var spec = Parse("""
+            org Reports {
+              msg Input(id: Id, text: Str, first: Str, second: Str, third: Str)
+              msg Report(id: Id, detail: Str)
+              actor A keyed_by(id: Id) {
+                state { seen: Bool = false }
+                on m: Input from Env {
+                  emit Report(m.id, m.text) -> External
+                  emit Report(m.id, m.first) -> External
+                  seen = m.first != m.second && m.second != m.third && m.first != m.third
+                }
+              }
+              verify V {
+                bounds { MaxStates: {40} MaxWorldInputsPerKey: {1} }
+                world_emit Env : Input -> A
+                invariant Never: always forall a in A: !a.seen
+              }
+            }
+            """);
+        var result = OrgModelChecker.Verify(spec, spec.Verifications.Single());
+        Assert.Equal("Never", result.ViolatedProperty);
+    }
+
+    [Theory]
+    [InlineData("y + 1 < y", "2147483647")]
+    [InlineData("y - 1 > y", "-2147483648")]
+    public void CheckedOverflow_ReachesTheInputThroughLocalAliases(string condition, string edge)
+    {
+        var spec = Parse($$"""
+            org Aliases {
+              msg Input(id: Id, x: Int)
+              actor A keyed_by(id: Id) {
+                state { hit: Bool = false }
+                on m: Input from Env { let y = m.x hit = {{condition}} let alias = y }
+              }
+              verify V {
+                world_emit Env : Input -> A
+                invariant Safe: always forall a in A: !a.hit
+              }
+            }
+            """);
+        var result = OrgModelChecker.Verify(spec, spec.Verifications.Single());
+        Assert.StartsWith("EVAL_ERROR", result.ViolatedProperty);
+        Assert.Contains(edge, result.CounterexampleTrace![0].Action);
+    }
+
+    [Fact]
     public void StateBudget_AppliesWithinOneWorldExpansion()
     {
         var spec = Probe(string.Join(", ", Enumerable.Range(1, 16).Select(i => $"b{i}: Bool")), "m.b1", "MaxStates: {100}");
@@ -218,6 +267,35 @@ public sealed class ModelCheckerKernelTests
         var report = OrgModelChecker.Verify(spec, spec.Verifications.Single(), maxStatesCap: 4);
         Assert.Equal("StateLimitExceeded", report.FailureKind);
         Assert.Equal(4, report.ExploredStates);
+    }
+
+    [Fact]
+    public void StateBudget_ChecksChoiceAndScoreProductsBeforeBuildingCells()
+    {
+        foreach (var question in new[] { "choice { A: \"a\", B: \"b\" }", "score [\"low\", \"high\"]" })
+        {
+            var spec = Parse($$"""
+                org Questions {
+                  msg Check(id: Id)
+                  judge Review(text: Str) {
+                    model: decision_tier("fast")
+                    questions { rating: {{question}} }
+                  }
+                  actor A keyed_by(id: Id) {
+                    state { done: Bool = false }
+                    on m: Check from Env { let j = judge Review(m.id) done = true }
+                  }
+                  verify V {
+                    bounds { MaxStates: {5} MaxWorldInputsPerKey: {1} }
+                    world_emit Env : Check -> A
+                    invariant Idle: always forall a in A: !a.done
+                  }
+                }
+                """);
+            var report = OrgModelChecker.Verify(spec, spec.Verifications.Single());
+            Assert.Equal("StateLimitExceeded", report.FailureKind);
+            Assert.Contains("Review.rating", report.ViolatedProperty);
+        }
     }
 
     [Fact]

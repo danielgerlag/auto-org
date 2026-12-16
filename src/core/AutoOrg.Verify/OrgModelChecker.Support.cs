@@ -627,7 +627,7 @@ public static partial class OrgModelChecker
                     break;
                 case ChoiceQuestion cq:
                     var confSamples = domains.JudgeProbabilitySamples(judge.Name, $"{cq.Name}.confidence", "confidence");
-                    var choiceCells = new List<object?>();
+                    var choiceCells = new List<object?>(CheckedProduct($"{judge.Name}.{cq.Name}", cq.Options.Count, confSamples.Count, maxStates));
                     foreach (var opt in cq.Options.Keys)
                     {
                         foreach (var conf in confSamples)
@@ -637,8 +637,9 @@ public static partial class OrgModelChecker
                     break;
                 case ScoreQuestion sq:
                     var scoreConfSamples = domains.JudgeProbabilitySamples(judge.Name, $"{sq.Name}.confidence", "confidence");
-                    var scoreCells = new List<object?>();
-                    for (int i = 0; i < Math.Max(1, sq.Levels.Count); i++)
+                    var levels = Math.Max(1, sq.Levels.Count);
+                    var scoreCells = new List<object?>(CheckedProduct($"{judge.Name}.{sq.Name}", levels, scoreConfSamples.Count, maxStates));
+                    for (int i = 0; i < levels; i++)
                     {
                         foreach (var conf in scoreConfSamples)
                             scoreCells.Add(new Dictionary<string, object?>(StringComparer.Ordinal) { ["score"] = (double)i, ["confidence"] = conf });
@@ -789,6 +790,13 @@ public static partial class OrgModelChecker
         return EnumerateProduct(msg.Name, dims, ctx.MaxStates);
     }
 
+    private static int CheckedProduct(string name, int count, int width, int limit)
+    {
+        if ((long)count * width > limit)
+            throw new ExpansionException($"Payload branching for '{name}' exceeded MaxStates={limit}.");
+        return count * width;
+    }
+
     private static IEnumerable<Dictionary<string, object?>> EnumerateProduct(string name,
         IReadOnlyList<(string Name, IReadOnlyList<object?> Values)> dims, int limit)
     {
@@ -796,9 +804,7 @@ public static partial class OrgModelChecker
         foreach (var (_, values) in dims)
         {
             if (values.Count == 0) yield break;
-            if (product > limit / values.Count)
-                throw new ExpansionException($"Payload branching for '{name}' exceeded MaxStates={limit}.");
-            product *= values.Count;
+            product = CheckedProduct(name, product, values.Count, limit);
         }
 
         // Iterate the product in declaration order without building all the intermediate prefixes.

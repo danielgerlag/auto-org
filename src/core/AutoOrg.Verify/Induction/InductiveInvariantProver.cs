@@ -1228,7 +1228,7 @@ public static class InductiveInvariantProver
                             throw new EncodingUnsupportedException("cannot decode the selected handler");
                         if (si >= 0) selected.Add(stepInfo[t].Runs[si].Enc);
                     }
-                    return ReplayWitness(actor, target, selected, script, key);
+                    return ReplayWitness(actor, target, selected, enc, key);
                 }
                 note = "The symbolic witness could not be reproduced on the runtime kernel; reachability is inconclusive.";
                 var trace = ReplayModel();
@@ -1273,9 +1273,9 @@ public static class InductiveInvariantProver
 
         // A model of the over-approximation need not describe a real execution. Only report
         // the concrete prefix that actually breaks the predicate, never a symbolic post-state.
-        private List<CounterexampleStep>? ReplayWitness(ActorDecl actor, Pred target, List<HandlerEnc> steps, SmtScript script, SVal key)
+        private List<CounterexampleStep>? ReplayWitness(ActorDecl actor, Pred target, List<HandlerEnc> steps, SymbolicEncoder enc, SVal key)
         {
-            var kernel = new OrgStepKernel(spec, enforceLocalInvariants: false);
+            var script = enc.Script;
             var state = ActorInstanceState.CreateInitial(actor);
             var trace = new List<CounterexampleStep>();
             var literals = script.Literals.ToList();
@@ -1312,6 +1312,10 @@ public static class InductiveInvariantProver
                 throw new EncodingUnsupportedException($"cannot concretize {v.Sort} witness value {model.Render()}");
             }
 
+            // Every turn in the trace uses the same decision configuration, including
+            // after a numeric-string refinement has selected a different solver model.
+            var overrides = enc.DecisionTunables.ToDictionary(kv => kv.Key, kv => (double)Concrete(kv.Value), StringComparer.Ordinal);
+            var kernel = new OrgStepKernel(spec, overrides, enforceLocalInvariants: false);
             string? instance = actor.KeyBy is null ? OrgStepKernel.SingletonKey : null;
             foreach (var step in steps)
             {

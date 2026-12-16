@@ -12,6 +12,33 @@ namespace AutoOrg.Tests;
 public sealed class InductiveProofReviewRegressionTests
 {
     [SmtSolverFact]
+    public void WitnessReplay_UsesTheSameSolverSelectedTunableOnEveryTurn()
+    {
+        var spec = AorgParser.Parse("""
+            org Tuning {
+              msg Input(id: Id)
+              decision Level(enabled: Bool) -> Float by table(first) {
+                when !enabled => tunable(0.0, 0.0..0.1)
+                when true => tunable(0.0, 0.0..1.0)
+              }
+              actor A keyed_by(id: Id) {
+                state { armed: Bool = false hit: Bool = false }
+                on m: Input from Env {
+                  let r = decide Level(true)
+                  hit = armed && r > 0.5
+                  armed = r > 0.5
+                }
+              }
+              verify V { invariant Safe: always forall a in A: !a.hit }
+            }
+            """);
+        var result = Assert.Single(InductiveInvariantProver.Prove(spec, new() { BmcDepth = 2 }).Obligations);
+        Assert.True(result.Status == InductionStatus.Violated, result.Detail);
+        Assert.Equal(2, result.Trace!.Count);
+        Assert.Contains(result.Trace[1].StateAfter, field => field.Name == "hit" && field.Value == "true");
+    }
+
+    [SmtSolverFact]
     public void ReplayFillsUnusedUnsupportedFields_WithoutLosingTheViolation()
     {
         var spec = AorgParser.Parse(ModelCheckerKernelTests.FilteredTags);
