@@ -1275,7 +1275,28 @@ public static class ApplianceHostBuilder
             var rec = await grain.InspectStateAsync();
             if (!rec.Initialized) return Results.NotFound(new { error = $"No state for {actor}::{key}." });
             var fields = rec.FieldsJson.ToDictionary(kv => kv.Key, kv => ServerJsonHelpers.DeserializeScalar(kv.Value), StringComparer.Ordinal);
-            return Results.Json(new { actor, key, fields, processedCount = rec.ProcessedEnvelopeIds.Count });
+            static object OutboxView(PendingOutboxItemDto item) => new
+            {
+                item.ItemId,
+                item.TurnEnvelopeId,
+                item.Kind,
+                item.IdempotencyKey,
+                item.TargetOrTool,
+                item.OpOrMsgType,
+                item.CorrelationId,
+                item.InboxRootEnvelopeId,
+                item.Attempts,
+                item.LastError
+            };
+            return Results.Json(new
+            {
+                actor,
+                key,
+                fields,
+                processedCount = rec.ProcessedEnvelopeIds.Count,
+                pendingOutbox = rec.PendingOutbox.Select(OutboxView),
+                deadOutbox = rec.DeadOutbox.Select(OutboxView)
+            });
         });
 
         app.MapGet("/v1/memories/{storeName}", (string storeName, HttpContext ctx) =>

@@ -66,18 +66,29 @@ public sealed class OrleansIngressExecutor(
                                 // same-key commits on a non-reentrant OrgActorGrain.
                                 var canDispatchOffGrain = effectHost is not null
                                     && outbox.Count > 0
-                                    && outbox.All(i => i.Kind is not ("schedule_reminder" or "cancel_reminder"));
+                                    && outbox.All(i => i.ItemId != Guid.Empty && i.Kind is not ("schedule_reminder" or "cancel_reminder"));
                                 if (canDispatchOffGrain)
                                 {
-                                    var ackKeys = new List<string>(outbox.Count);
+                                    var grain = OrleansOrgRouter.GetStatefulActor(grains, actor, key);
                                     foreach (var item in outbox)
                                     {
                                         var corr = string.IsNullOrEmpty(item.CorrelationId) ? key : item.CorrelationId;
-                                        await effectHost!.DispatchOutboxItemAsync(corr, actor.Name, key, item, flushCt).ConfigureAwait(false);
-                                        if (!string.IsNullOrEmpty(item.IdempotencyKey))
-                                            ackKeys.Add(item.IdempotencyKey);
+                                        try
+                                        {
+                                            await effectHost!.DispatchOutboxItemAsync(corr, actor.Name, key, item, flushCt).ConfigureAwait(false);
+                                        }
+                                        catch (UnknownEmitTargetException ex)
+                                        {
+                                            await grain.RecordOutboxDispatchFailureAsync(item.ItemId, ex.Message, permanent: true).ConfigureAwait(false);
+                                            continue;
+                                        }
+                                        catch (Exception ex) when (ex is not OperationCanceledException || !flushCt.IsCancellationRequested)
+                                        {
+                                            await grain.RecordOutboxDispatchFailureAsync(item.ItemId, ex.Message, permanent: false).ConfigureAwait(false);
+                                            throw;
+                                        }
+                                        await grain.AcknowledgeOutboxItemAsync(item.ItemId).ConfigureAwait(false);
                                     }
-                                    await OrleansOrgRouter.AcknowledgeOutboxItemsAsync(grains, actor, key, ackKeys).ConfigureAwait(false);
                                     if (replay.Count > 0)
                                         await OrleansOrgRouter.FlushAndReplayAsync(grains, actor, key, replay).ConfigureAwait(false);
                                 }
