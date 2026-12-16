@@ -1579,6 +1579,23 @@ public sealed class FormalProofSoundnessTests
     }
 
     [Fact]
+    public void Tunable_CanSeparateTwoInputsInsideTheSameOrderedInterval()
+    {
+        var src = DomainProbe("x: Float, y: Float", "bad: Bool = false", """
+            require m.x > 0.0 && m.y < 1.0
+            let a = decide Gate(m.x)
+            let b = decide Gate(m.y)
+            bad = !a && b
+            """, "!p.bad", extra: """
+            decision Gate(x: Float) -> Bool by table(first) {
+              when x > tunable(0.7, 0.0..1.0) => true
+              when true => false
+            }
+            """);
+        AssertBfsAndTlc(src, expectedSafe: false, expectedViolation: "Prop");
+    }
+
+    [Fact]
     public async Task Tunable_CrossCallIntermediateValue_IsExploredInBfsTlcAndReplay()
     {
         const string src = """

@@ -54,7 +54,7 @@ aorg verify examples/learning-curve/01-hello-actor.aorg
 **Try breaking it:** In `examples/learning-curve/01-hello-actor.aorg`, change `<= 50` to `< 50` on the first rule row and re-run `aorg verify`:
 
 ```text
-[SMT]    CheckLimit.UniversalCompleteness: COUNTEREXAMPLE (amount_usd=50)
+[ERROR] AORG010: Decision 'CheckLimit' (unique) is incomplete: 0 rows match input (amount_usd=50).
 ```
 
 Now watch a human approval gate run **100% offline with zero LLMs** (`examples/learning-curve/02-human-gate.aorg`):

@@ -81,6 +81,39 @@ public sealed class EngineDifferentialFuzzTests
     }
 
     [Theory]
+    [InlineData("when x > 5 => \"A\"", "AORG010")]
+    [InlineData("when x >= 0 => \"A\" when x <= 2 => \"B\"", "AORG011")]
+    public async Task InvalidUniqueProbe_RequiresBothDiagnosticAndRuntimeRejection(string rows, string expected)
+    {
+        var source = $$"""
+            org InvalidTable {
+              msg M(id: Id, n: Int)
+              decision D(x: Int) -> Str by table(unique) { {{rows}} }
+              actor A keyed_by(id: Id) {
+                state { done: Bool = false }
+                on m: M from W { let r = decide D(m.n) done = true }
+              }
+              verify V {
+                bounds { n: {1} AutoDomains: {false} MaxWorldInputsPerKey: {1} }
+                world_emit W : M -> A
+                invariant Ok: always forall a in A: a.done || !a.done
+              }
+            }
+            """;
+        var probe = new FuzzSpec(1, source, FuzzFeature.UniqueDecision, expected);
+        var result = await EngineDifferentialHarness.RunAsync(probe, false, true, WorkDir());
+        Assert.Equal(FuzzOutcome.Agree, result.Outcome);
+        Assert.Equal("ContractViolation", result.Bfs?.Kind);
+        Assert.Equal("EVAL_ERROR", result.Bfs?.Property);
+        Assert.Equal($"Rejected({expected})", result.Replay);
+
+        var valid = probe with { Source = source.Replace(rows, "when true => \"A\"") };
+        var missing = await EngineDifferentialHarness.RunAsync(valid, false, true, WorkDir());
+        Assert.Equal(FuzzOutcome.Disagree, missing.Outcome);
+        Assert.Contains($"missing expected {expected}", missing.Detail);
+    }
+
+    [Theory]
     [InlineData(10)]
     [InlineData(26)]
     [InlineData(32)]
