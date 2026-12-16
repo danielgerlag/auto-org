@@ -63,7 +63,7 @@ resource "google_secret_manager_secret_version" "orleans_conn" {
   secret = google_secret_manager_secret.orleans_conn[0].id
   secret_data = (local.use_redis
     ? "${google_redis_instance.orleans[0].host}:${google_redis_instance.orleans[0].port},password=${google_redis_instance.orleans[0].auth_string},ssl=false,abortConnect=false"
-  : "Host=${google_sql_database_instance.db[0].private_ip_address};Port=5432;Database=${var.db_name};Username=${var.db_user};Password=${random_password.db[0].result};SSL Mode=Require")
+  : "Host=${google_sql_database_instance.db[0].private_ip_address};Port=5432;Database=${var.db_name};Username=${var.db_user};Password=${random_password.db[0].result};SSL Mode=Require;Maximum Pool Size=${local.db_max_pool_size};Timeout=5")
 }
 
 resource "google_secret_manager_secret" "azure_client_secret" {

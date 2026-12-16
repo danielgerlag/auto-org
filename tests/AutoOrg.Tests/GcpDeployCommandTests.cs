@@ -93,8 +93,9 @@ public class GcpDeployCommandTests
         Assert.Equal(250, ok.CloudRunConcurrency);
         Assert.Equal(100, ok.DbMaxPoolSize);
 
-        var disabled = Assert.IsType<GcpDeployParseResult.Ok>(GcpDeploy.Parse(["gcp", "--no-mock-tools"], forceDestroy: false)).Options;
+        var disabled = Assert.IsType<GcpDeployParseResult.Ok>(GcpDeploy.Parse(["gcp", "--no-mock-tools", "--db-max-pool-size", "0"], forceDestroy: false)).Options;
         Assert.False(disabled.MockTools);
+        Assert.Equal(0, disabled.DbMaxPoolSize);
     }
 
     [Fact]
@@ -107,7 +108,7 @@ public class GcpDeployCommandTests
         Assert.IsType<GcpDeployParseResult.Error>(GcpDeploy.Parse(["gcp", "--memory", "big"], forceDestroy: false));
         Assert.IsType<GcpDeployParseResult.Error>(GcpDeploy.Parse(["gcp", "--concurrency", "0"], forceDestroy: false));
         Assert.IsType<GcpDeployParseResult.Error>(GcpDeploy.Parse(["gcp", "--concurrency", "1001"], forceDestroy: false));
-        Assert.IsType<GcpDeployParseResult.Error>(GcpDeploy.Parse(["gcp", "--db-max-pool-size", "7"], forceDestroy: false));
+        Assert.IsType<GcpDeployParseResult.Error>(GcpDeploy.Parse(["gcp", "--db-max-pool-size", "3"], forceDestroy: false));
         Assert.IsType<GcpDeployParseResult.Error>(GcpDeploy.Parse(["gcp", "--db-max-pool-size", "201"], forceDestroy: false));
     }
 
@@ -116,16 +117,20 @@ public class GcpDeployCommandTests
     {
         var ok = Assert.IsType<GcpDeployParseResult.Ok>(GcpDeploy.Parse(
             ["gcp", "--var", "lb_timeout_sec=600", "--var", "load_balancer=false", "--var", "mock_tools=true",
-             "--var", "cloudrun_concurrency=250", "--var", "db_max_pool_size=64",
-             "--var", "db_tier=db-g1-small", "--var", "zones=us-central1-a, us-central1-b"],
+             "--var", "cloudrun_concurrency=250", "--var", "db_tier=db-g1-small", "--var", "db_max_pool_size=16",
+             "--var", "zones=us-central1-a, us-central1-b"],
             forceDestroy: false)).Options;
         Assert.Equal(600, ok.ExtraVariables["lb_timeout_sec"].GetValue<long>());
         Assert.False(ok.ExtraVariables["load_balancer"].GetValue<bool>());
         Assert.True(ok.ExtraVariables["mock_tools"].GetValue<bool>());
         Assert.Equal(250, ok.ExtraVariables["cloudrun_concurrency"].GetValue<long>());
-        Assert.Equal(64, ok.ExtraVariables["db_max_pool_size"].GetValue<long>());
         Assert.Equal("db-g1-small", ok.ExtraVariables["db_tier"].GetValue<string>());
+        Assert.Equal(16, ok.ExtraVariables["db_max_pool_size"].GetValue<long>());
         Assert.Equal(2, ok.ExtraVariables["zones"].AsArray().Count);
+
+        var badPool = Assert.IsType<GcpDeployParseResult.Error>(GcpDeploy.Parse(
+            ["gcp", "--var", "db_max_pool_size=sixteen"], forceDestroy: false));
+        Assert.Contains("db_max_pool_size", badPool.Message);
     }
 
     [Fact]
@@ -291,6 +296,26 @@ public class GcpDeployCommandTests
         foreach (var (key, _) in GcpDeployPlanner.Build(options, "p1", "us-central1", null, "/tmp/o"))
             Assert.Contains(key, declared);
         Assert.Contains("azure_client_secret", declared);
+        Assert.Contains("db_max_pool_size", declared);
+    }
+
+    [Fact]
+    public void EmbeddedModule_SizesDefaultDbTierAndPostgresPoolSafely()
+    {
+        var files = GcpDeployRunner.EmbeddedModuleFiles().ToDictionary(f => f.RelativePath, f => f.Content);
+
+        // Default tier must exceed the default pool's connection count (db-f1-micro only allows 25).
+        Assert.Matches(@"variable ""db_tier""\s*\{[^}]*default\s*=\s*""db-g1-small""", files["variables.tf"]);
+        Assert.Matches(@"variable ""db_max_pool_size""\s*\{[^}]*default\s*=\s*0", files["variables.tf"]);
+
+        // Pool auto-sizing keeps db-f1-micro and db-g1-small below their usable Cloud SQL max_connections.
+        Assert.Contains("var.db_tier == \"db-f1-micro\" ? 12", files["main.tf"]);
+        Assert.Contains("var.db_tier == \"db-g1-small\" ? 20", files["main.tf"]);
+        Assert.Contains("AORG_PG_MAX_POOL_SIZE = tostring(local.db_max_pool_size)", files["main.tf"]);
+
+        // Bindings template and Orleans Postgres connection string both enforce the pool budget.
+        Assert.Contains("max_pool_size = \"$${AORG_PG_MAX_POOL_SIZE}\"", files["templates/aorg.toml.tftpl"]);
+        Assert.Contains("Maximum Pool Size=${local.db_max_pool_size};Timeout=5", files["secrets.tf"]);
     }
 
     [Fact]

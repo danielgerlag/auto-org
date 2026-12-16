@@ -35,7 +35,7 @@ public static class GcpDeploy
           --cpu <vcpu>                   Cloud Run container vCPU limit: 1, 2, 4, 6, or 8 (default 1, cloudrun only)
           --memory <size>                Cloud Run container memory limit, e.g. 512Mi, 1Gi, 4Gi (default 1Gi, cloudrun only)
           --concurrency <n>              Cloud Run max concurrent requests per instance, 1-1000 (default 250, cloudrun only)
-          --db-max-pool-size <n>         Max PostgreSQL pool size per instance, 8-200 (default 24)
+          --db-max-pool-size <n>         Max PostgreSQL pool size per instance: 0 (auto) or 4-200 (default 0)
           --mock-tools                   Enable AORG_MOCK_TOOLS=true (default false; use --no-mock-tools to disable)
           --orleans-provider <name>      none, postgres, or redis. postgres and redis need --platform compute
           --server-mode <name>           api (default when no spec/bundle) or appliance
@@ -204,8 +204,8 @@ public static class GcpDeploy
                         break;
                     case "--db-max-pool-size":
                         var rawPool = Next(arg);
-                        if (!int.TryParse(rawPool, NumberStyles.None, CultureInfo.InvariantCulture, out var poolSize) || poolSize < 8 || poolSize > 200)
-                            return new GcpDeployParseResult.Error($"--db-max-pool-size must be an integer from 8 to 200, got '{rawPool}'.");
+                        if (!int.TryParse(rawPool, NumberStyles.None, CultureInfo.InvariantCulture, out var poolSize) || (poolSize != 0 && (poolSize < 4 || poolSize > 200)))
+                            return new GcpDeployParseResult.Error($"--db-max-pool-size must be 0 (auto) or an integer from 4 to 200, got '{rawPool}'.");
                         dbMaxPoolSize = poolSize;
                         break;
                     case "--foundry-endpoint": foundryEndpoint = Next(arg); break;
