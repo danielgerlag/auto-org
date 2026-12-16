@@ -151,7 +151,7 @@ class Verifier:
                 "run", str(spec), "--mock-tools", "--auto-approve",
             ], expected=expected)
         for prefix, before, after, expected in (
-            ("01", "<= 50", "< 50", ("COUNTEREXAMPLE", "50")),
+            ("01", "<= 50", "< 50", ("AORG010", "CheckLimit", "amount_usd=50")),
             ("02", "call PayoutApi.transfer(", "let r = call PayoutApi.transfer(", ("AORG012",)),
             ("05", "      stash_until initialized\n", "      require initialized\n", ("EveryCancellationSettles",)),
         ):

@@ -1,7 +1,8 @@
 """
 Z3 SMT checks for decision tables, consuming structured `OrgBundle` JSON directly:
 universal completeness and overlap freedom of `table(first|unique)` decisions across
-CONTINUOUS `tunable(default, min..max)` intervals (`z3.Real`).
+CONTINUOUS `tunable(default, min..max)` intervals (`z3.Real`). Real inputs overapproximate
+finite binary64 values, so a counterexample need not itself be representable.
 
 Unbounded proofs of actor invariants and assume/guarantee contracts are generic and live in
 the .NET verifier (`aorg prove`, `AutoOrg.Verify.Induction`), which encodes every handler body
@@ -9,8 +10,12 @@ into SMT-LIB2 — nothing here is specific to any example spec.
 """
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
+from fractions import Fraction
 from typing import Any
+
+from .kernel import _INT32_MAX, _INT32_MIN, _is_i32, _skip_tunables
 
 try:
     import z3  # type: ignore
@@ -33,6 +38,21 @@ class SmtCheckResult:
     counterexample: dict[str, Any] | None = None
 
 
+# The kernel compares abs(roundToBinary64(a - b)) < 1e-9. The exact difference at the
+# midpoint rounds to the predecessor (its significand is even), so the bound is inclusive.
+_EQUALITY_LIMIT = (Fraction(1e-9) + Fraction(math.nextafter(1e-9, 0.0))) / 2
+
+
+def _binary64(value: int | float) -> Fraction:
+    """Represent the runtime double exactly, not its shortest decimal spelling."""
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        try:
+            return Fraction(float(value))
+        except (ValueError, OverflowError):
+            pass
+    raise ValueError(f"Unsupported SMT numeric value: {value!r}")
+
+
 def _compile_expr_to_z3(
     expr: dict[str, Any],
     vars_map: dict[str, Any],
@@ -46,29 +66,30 @@ def _compile_expr_to_z3(
         v = expr.get("value")
         if isinstance(v, bool):
             return z3.BoolVal(v)
-        if isinstance(v, int):
+        if _is_i32(v):
             return z3.IntVal(v)
-        if isinstance(v, float):
-            return z3.RealVal(v)
+        if isinstance(v, (int, float)):
+            return z3.RealVal(_binary64(v))
         return z3.StringVal(str(v))
     if k == "tunable":
-        t = z3.Real(f"{tunable_prefix}_tunable_{tunable_counter[0]}")
+        lo, hi = _binary64(expr["minVal"]), _binary64(expr["maxVal"])
+        if lo > hi or ("defaultVal" in expr and not lo <= _binary64(expr["defaultVal"]) <= hi):
+            raise ValueError("Unsupported SMT tunable: invalid bounds or default")
+        t = z3.Real(f"{tunable_prefix}#{tunable_counter[0]}")
         tunable_counter[0] += 1
-        tunable_constraints.append(z3.And(t >= z3.RealVal(expr["minVal"]), t <= z3.RealVal(expr["maxVal"])))
+        tunable_constraints.append(z3.And(t >= z3.RealVal(lo), t <= z3.RealVal(hi)))
         return t
     if k == "ident":
         return vars_map[expr["name"]]
     if k == "member":
-        # Flatten member access like `j.prompt_injection` -> symbolic variable `j_prompt_injection`
+        # The decision alone cannot establish probability bounds for an arbitrary numeric member.
         if expr["target"].get("$type") != "ident":
             raise ValueError("Unsupported SMT expr: nested member access")
         base = expr["target"]["name"]
         mem = expr["member"]
         key = f"{base}.{mem}"
         if key not in vars_map:
-            v = z3.Real(key)
-            vars_map[key] = v
-            tunable_constraints.append(z3.And(v >= 0, v <= 1))  # probabilities in [0, 1]
+            vars_map[key] = z3.Real(key)
         return vars_map[key]
     if k == "unary":
         if expr["op"] == "!":
@@ -78,21 +99,23 @@ def _compile_expr_to_z3(
         op = expr["op"]
         l = _compile_expr_to_z3(expr["left"], vars_map, tunable_constraints, tunable_prefix, tunable_counter)
         r = _compile_expr_to_z3(expr["right"], vars_map, tunable_constraints, tunable_prefix, tunable_counter)
-        # Promote Int <-> Real automatically for Z3 arithmetic comparisons
-        if z3.is_int(l) and z3.is_real(r):
-            l = z3.ToReal(l)
-        elif z3.is_real(l) and z3.is_int(r):
-            r = z3.ToReal(r)
         if op == "&&":
             return z3.And(l, r)
         if op == "||":
             return z3.Or(l, r)
         if op == "implies":
             return z3.Implies(l, r)
-        if op == "==":
-            return l == r
-        if op == "!=":
-            return l != r
+        if op in ("==", "!="):
+            if z3.is_arith(l) and z3.is_arith(r) and (z3.is_real(l) or z3.is_real(r)):
+                equal = z3.Abs(l - r) <= z3.RealVal(_EQUALITY_LIMIT)
+            elif l.sort() == r.sort():
+                # Int32 values convert exactly and distinct integers differ by at least one.
+                equal = l == r
+            else:
+                raise ValueError("Unsupported SMT equality between different types")
+            return equal if op == "==" else z3.Not(equal)
+        if not (z3.is_arith(l) and z3.is_arith(r)):
+            raise ValueError(f"Unsupported SMT operands for {op}")
         if op == "<":
             return l < r
         if op == "<=":
@@ -101,10 +124,15 @@ def _compile_expr_to_z3(
             return l > r
         if op == ">=":
             return l >= r
-        if op == "+":
-            return l + r
-        if op == "-":
-            return l - r
+        if op in ("+", "-"):
+            if not (z3.is_int(l) and z3.is_int(r)):
+                raise ValueError(f"Unsupported SMT floating-point arithmetic: {op}")
+            value = l + r if op == "+" else l - r
+            overflow = z3.Solver()
+            overflow.add(*tunable_constraints, z3.Or(value < _INT32_MIN, value > _INT32_MAX))
+            if overflow.check() != z3.unsat:
+                raise ValueError(f"Unsupported SMT arithmetic: possible Int32 overflow in {op}")
+            return value
         raise ValueError(f"Unsupported SMT op {op}")
     raise ValueError(f"Unsupported SMT expr {k}")
 
@@ -123,7 +151,9 @@ def verify_decision_table_z3(dec: dict[str, Any], enums: dict[str, list[str]]) -
     for p in dec["params"]:
         pt = p["typeName"]
         if pt == "Int":
-            vars_map[p["name"]] = z3.Int(p["name"])
+            iv = z3.Int(p["name"])
+            vars_map[p["name"]] = iv
+            domain_constraints.append(z3.And(iv >= _INT32_MIN, iv <= _INT32_MAX))
         elif pt == "Bool":
             vars_map[p["name"]] = z3.Bool(p["name"])
         elif pt == "Float":
@@ -137,6 +167,7 @@ def verify_decision_table_z3(dec: dict[str, Any], enums: dict[str, list[str]]) -
     counter = [0]
     for row in dec["rows"]:
         row_conds.append(_compile_expr_to_z3(row["condition"], vars_map, domain_constraints, dec["name"], counter))
+        _skip_tunables(row.get("result", {}), counter)
 
     # 1. Universal Completeness across ALL inputs AND ALL continuous tunable values in [min, max]!
     if dec["hitPolicy"] in ("unique", "first"):

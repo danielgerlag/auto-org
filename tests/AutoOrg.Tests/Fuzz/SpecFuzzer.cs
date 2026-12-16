@@ -55,7 +55,7 @@ public enum FuzzFeature : long
     UniqueDecision = 1L << 39,
 }
 
-public sealed record FuzzSpec(int Seed, string Source, FuzzFeature Features);
+public sealed record FuzzSpec(int Seed, string Source, FuzzFeature Features, string? ExpectedError = null);
 
 /// <summary>
 /// Deterministic, seedable generator of small well-formed <c>.aorg</c> specs for differential testing of the BFS
@@ -261,7 +261,7 @@ public static class SpecFuzzer
         }
         sb.AppendLine("  }");
         sb.AppendLine("}");
-        return new FuzzSpec(seed, sb.ToString(), ctx.Features);
+        return new FuzzSpec(seed, sb.ToString(), ctx.Features, numericProbe?.ExpectedError);
     }
 
     /// <summary>
@@ -447,7 +447,7 @@ public static class SpecFuzzer
     /// encoding), IEEE double rounding boundaries (`0.1 + 0.2 > 0.3` vs safe non-boundary/dyadic comparisons), and
     /// `table(unique)` overlap, incompleteness, and valid disjoint tables.
     /// </summary>
-    public sealed record NumericProbe(string Declarations, string Actors, string Bounds, string VerifyLines, FuzzFeature Feature)
+    public sealed record NumericProbe(string Declarations, string Actors, string Bounds, string VerifyLines, FuzzFeature Feature, string? ExpectedError = null)
     {
         public static NumericProbe? Generate(Random r)
         {
@@ -477,14 +477,14 @@ public static class SpecFuzzer
                 }
                 default:
                 {
-                    var (rows, body, bnd) = r.Next(3) switch
+                    var (rows, body, bnd, error) = r.Next(3) switch
                     {
-                        0 => ("when x >= 0 => \"A\"\n    when x <= 2 => \"B\"", "let r = decide ND(m.nu)\n      if r == \"Z\" { hit = true }", "nu: {1}"),
-                        1 => ("when x > 5 => \"A\"", "let r = decide ND(m.nu)\n      if r == \"A\" { hit = true }", "nu: {1}"),
-                        _ => ("when x < 2 => \"A\"\n    when x >= 2 => \"B\"", reachable ? "let r = decide ND(m.nu)\n      if r == \"B\" { hit = true }" : "let r = decide ND(m.nu)\n      if r == \"Z\" { hit = true }", "nu: {1, 2}")
+                        0 => ("when x >= 0 => \"A\"\n    when x <= 2 => \"B\"", "let r = decide ND(m.nu)\n      if r == \"Z\" { hit = true }", "nu: {1}", "AORG011"),
+                        1 => ("when x > 5 => \"A\"", "let r = decide ND(m.nu)\n      if r == \"A\" { hit = true }", "nu: {1}", "AORG010"),
+                        _ => ("when x < 2 => \"A\"\n    when x >= 2 => \"B\"", reachable ? "let r = decide ND(m.nu)\n      if r == \"B\" { hit = true }" : "let r = decide ND(m.nu)\n      if r == \"Z\" { hit = true }", "nu: {1, 2}", null)
                     };
                     var extraDecl = $"  decision ND(x: Int) -> Str by table(unique) {{\n    {rows}\n  }}\n";
-                    return Build(FuzzFeature.UniqueDecision, "nu: Int", body, bounds: bnd, extraDecl: extraDecl);
+                    return Build(FuzzFeature.UniqueDecision, "nu: Int", body, bounds: bnd, extraDecl: extraDecl) with { ExpectedError = error };
                 }
             }
         }

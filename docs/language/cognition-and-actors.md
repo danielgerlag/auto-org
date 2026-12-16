@@ -63,9 +63,13 @@ decision RefundRoute(usd: Int, risk: Float) -> Str by table(first) {
 
 ### Continuous `tunable(default, min..max)`
 
-Any numeric threshold in a decision expression may be declared as `tunable(default, min..max)`. `DecisionIntervalProver` proves table completeness and uniqueness across the entire continuous interval `[min, max]`, so TOML `[tunables]` overrides and `aorg learn` updates remain formally safe without re-running model checking. Tunable keys are addressed as `"<DecisionName>#<0-based-index>"` (for example `"RefundRoute#0"`). Indices count every tunable in row order, conditions and results alike.
+Any numeric threshold in a decision expression may be declared as `tunable(default, min..max)`. Tunable keys are addressed as `"<DecisionName>#<0-based-index>"` (for example `"RefundRoute#0"`). Each occurrence is independent, even if two defaults and bounds are identical. Indices count every tunable in row order, conditions and results alike.
 
-The interval prover only proves conditions that compare a single `Int`/`Float` parameter against constants (literals, negated literals, tunables), combined with `&&`, `||`, `!`, `implies`, and equality or `in` tests over `Bool`/enum parameters. Anything else (`abs(x)`, `-x`, `x + y`, comparisons between two numeric parameters, unknown parameter types) is reported as unprovable rather than proved; use the Z3 verifier for those tables.
+For supported scalar tables, `DecisionIntervalProver` checks completeness and, for `unique`, mutual exclusion for every runtime value in each interval, not just the endpoints and default. For each input region it chooses tunable values that minimize or maximize the number of matching rows. Equality can hold in the interior: for example, `x != 0.7 || x != tunable(0.5, 0.0..1.0)` is false at `x = 0.7` with override `0.7`. A table proof concerns row matches, not the safety of every downstream use of the results.
+
+Each numeric comparison may involve at most one `Int` or `Float` parameter, with literals, negated literals or tunables. The prover also supports `&&`, `||`, `!`, `implies`, and equality or `in` tests over `Bool`/enum parameters. Runtime numeric `==` uses `abs(a - b) < 1e-9`, while order comparisons are strict or inclusive as written. For example, both `x > 1.0` and `x == 1.0` match `1.0000000005`. The prover splits at the actual binary64 equality boundaries. It reports unsupported scalar conditions (`abs(x)`, `-x`, `x + y`, comparisons between two numeric parameters) as unprovable.
+
+The optional Python Z3 check uses exact binary64 constants and models the rounding of the subtraction in numeric equality. Its real variables include values between representable doubles, so a reported counterexample may need confirmation at runtime. It rejects unsupported floating-point arithmetic and potential checked integer overflow.
 
 ### Mode 2: Multi-objective utility (`by utility`)
 
