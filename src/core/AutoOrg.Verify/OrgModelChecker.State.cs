@@ -154,7 +154,7 @@ public static partial class OrgModelChecker
         /// interchangeable `Id` values); everything order-independent (mailbox multiset, instances, sets) is sorted after
         /// renaming so renamed states render identically.
         /// </summary>
-        public void Render(StringBuilder sb, Func<string, string>? map, Func<IReadOnlyList<ActorStmt>, int> blockId)
+        public void Render(StringBuilder sb, Func<string, string>? map, Func<IReadOnlyList<ActorStmt>, int> blockId, bool preserveSuspensionOrder)
         {
             var items = s_items ??= [];
             var item = s_item ??= new StringBuilder();
@@ -245,9 +245,11 @@ public static partial class OrgModelChecker
                         AppendMap(item, env.Payload, map);
                         item.Append(s.PendingKind).Append(':').Append(s.PendingName);
                         s.Session.DescribeContinuation(item, blockId, (b, v) => AppendValue(b, v, map));
-                        items.Add(item.ToString());
+                        // A lasso reuses the same resume indices on every iteration, so it must close in order.
+                        if (preserveSuspensionOrder) tb.Append(item).Append(';');
+                        else items.Add(item.ToString());
                     }
-                    AppendSorted(tb, items);
+                    if (!preserveSuspensionOrder) AppendSorted(tb, items);
                 }
                 if (WorldCounts.Count > 0)
                 {
