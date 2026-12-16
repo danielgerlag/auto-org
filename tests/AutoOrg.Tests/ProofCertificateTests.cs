@@ -1419,6 +1419,7 @@ public sealed class ProofCertificateTests
                 if (outsideReason is not null)
                     Assert.Contains($"outside the fuzz-validated fragment: {outsideReason}", report);
                 Assert.Contains($"Fuzz-validated unbounded results: {validatedCount}.", report);
+                Assert.Equal(validatedCount == 0, report.Contains("FINITE ONLY", StringComparison.Ordinal));
             }
         }
         finally { dir.Delete(recursive: true); }

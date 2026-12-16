@@ -115,7 +115,11 @@ The split applies to BFS cycle checks (`eventually` and responses without `withi
 
 ### Bounds and auto-derived domains
 
-You don't have to list values for `Int`, `Float`, or `Str` fields. The checker derives each domain from the spec: it follows dataflow through assignments, `emit` arguments, `decide` arguments, judge outputs, and locals, collects every literal and `tunable` endpoint the value is compared against (guards, `if`s, decision rows, invariants, extern `ensures`), and tries one representative per region plus each boundary. For example, if `p.amount_usd <= 100` gates a payment and an invariant talks about `paid_usd > 50`, the domain includes `51` and `101` even if you never wrote them.
+The checker derives finite domains for `Int`, `Int64`, `Float`, `Double`, `Decimal` and `Str`. It follows assignments, `emit` and `decide` arguments, judge outputs and locals to collect comparison boundaries. For example, if `p.amount_usd <= 100` gates a payment and an invariant talks about `paid_usd > 50`, the domain includes `51` and `101` even if you never wrote them. Fractional bounds for integer fields are errors, not rounded inputs. TLC cannot check integers outside its supported range.
+
+Direct comparisons between fields get multiple representatives per region so two values can be ordered within the same interval or unequal at the same string length. Set cardinality is separate from string length: `size(r.tags) <= 4` calls for five distinct candidate tags, not a five-character tag. Compared literals such as `""` in a `non_empty` guard do not count toward the fresh tags. Automatic set expansion is limited to 256 fresh values and warns above that threshold. The checker also samples checked integer edges for comparisons of a value with an offset of itself. These are finite approximations: inspect `--show-domains`, add critical joint inputs, and use induction for all-payload safety.
+
+Numeric bound validation applies to the world and agent payloads the scenario enumerates, not to same-named fields on deterministic actor outputs. An explicit `Keys_<Actor>` domain overrides field and type bounds for that actor's key. A runtime evaluation error in an extern's `ensures` is reported as `EVAL_ERROR`; an expression skipped by short-circuit evaluation does not produce an error.
 
 Numeric equality creates a narrow region on either side of a threshold because `==` uses a `1e-9` tolerance. The shared BFS and TLA+ domains include representatives for those regions. Judge probabilities keep the exact threshold itself even if it is also a tunable default or endpoint. These finite domains are distinct from the [scalar decision proof](/language/cognition-and-actors), which checks the full interval for supported tables.
 
@@ -137,7 +141,7 @@ Values you list for a message field are **added** to the derived domain; they ca
 | `AgentKeyPinning` | `true` | Set `{false}` if your runtime disables correlation-key pinning; agents may then emit any `Id`. |
 | `AgentStepCostUsd`, `AgentStepTokens` | `0.25`, `1000` | Cost of one agent step. |
 | `MaxRepeatTicks` | `2` | Repeating timer/reminder firings. |
-| `MaxStates` | `200000` | State budget; exhausting it fails with `StateLimitExceeded`. |
+| `MaxStates` | `200000` | BFS bounds stored states, each message or judge input product, and successors per expansion. Exceeding a budget returns `StateLimitExceeded` (inconclusive), not a pass. |
 | `AutoDomains` | `true` | `{false}` uses only listed bounds for bounded fields. The result then only holds for those values; `aorg verify` says so and the proof certificate records `autoDomains: false`. |
 | `FailOnVacuity` | `false` | `{true}` fails verification when an invariant, temporal or effect property is vacuous (same as `--fail-on-vacuity`). |
 

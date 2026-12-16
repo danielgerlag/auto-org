@@ -211,14 +211,8 @@ public static class TlaEmitter
     private static string RemoveFromMailbox(string mbExpr, string? channelField, string msgExpr, bool snowcatTyped) =>
         snowcatTyped ? $"[{mbExpr} EXCEPT !.{channelField} = _ao_BagRemoveOne(@, {msgExpr})]" : RemoveOneCopy(mbExpr, msgExpr);
 
-    private static string SnowcatFieldType(string typeName, bool floatPairs = false) => typeName switch
-    {
-        "Int" => "Int",
-        "Float" => floatPairs ? "<<Int, Int>>" : "Int",
-        "Bool" => "Bool",
-        _ when typeName.StartsWith("Set", StringComparison.Ordinal) || typeName.StartsWith("List", StringComparison.Ordinal) => "Set(Str)",
-        _ => "Str"
-    };
+    private static string SnowcatFieldType(string typeName, bool floatPairs = false) =>
+        SnowcatVType(TypeOfDecl(typeName), floatPairs);
 
     private static string SnowcatVType(VType t, bool floatPairs = false) => t.Kind switch
     {
@@ -301,11 +295,11 @@ public static class TlaEmitter
         if (actor.KeyBy is null || !payloadFieldExprs.TryGetValue(actor.KeyBy.Name, out var k))
             return Quote(OrgStepKernel.SingletonKey);
         var typeName = msg?.Fields.FirstOrDefault(f => f.Name == actor.KeyBy.Name)?.TypeName ?? actor.KeyBy.TypeName;
-        return typeName switch
+        return TypeOfDecl(typeName).Kind switch
         {
-            "Int" => $"ToString({k})",
+            VKind.Int => $"ToString({k})",
             // The runtime keys by `value.ToString()`, which TLA+ cannot reproduce for scaled floats or booleans.
-            "Float" or "Bool" => throw new TlaEmitException(
+            VKind.Fix or VKind.Bool => throw new TlaEmitException(
                 $"actor '{actor.Name}' is addressed by the {typeName} field '{actor.KeyBy.Name}' of '{msg?.Name}'; the TLA+ backend only supports Id, Str, enum and Int instance keys."),
             _ => k
         };
@@ -1048,7 +1042,7 @@ public static class TlaEmitter
             var spendSet = $"Agent_{ag.Name}_Spends";
             List<OrgModelChecker.AgentSpend> spends;
             try { spends = maxAgentSteps > 0 ? OrgModelChecker.AgentToolSpends(ag, spec, OrgModelChecker.IntBound(verify, "MaxStates", int.MaxValue)) : []; }
-            catch (OrgModelChecker.AgentSpendException ex) { throw new TlaEmitException(ex.Message); }
+            catch (OrgModelChecker.ExpansionException ex) { throw new TlaEmitException(ex.Message); }
             bool priced = spends.Count > 1;
             if (priced)
             {
@@ -2193,12 +2187,12 @@ public static class TlaEmitter
         var ctx = EnsuresCtx(env, extDecl, "_ao_unused_result", args);
         foreach (var (v, type) in EnsuresBoundaries(extDecl.Ensures, ctx))
         {
-            switch (retType)
+            switch (TypeOfDecl(retType).Kind)
             {
-                case "Int" when enc.ScaleOf(type) is 1:
+                case VKind.Int when enc.ScaleOf(type) is 1:
                     sets.Add($"{{{v} - 1, {v}, {v} + 1}}");
                     break;
-                case "Int" when enc.ScaleOf(type) is long s:
+                case VKind.Int when enc.ScaleOf(type) is long s:
                     if (type.Kind == VKind.Fix && enc.UsePairs)
                     {
                         if (FloatEncoding.PairRadix % s == 0)
@@ -2221,7 +2215,7 @@ public static class TlaEmitter
                         sets.Add($"(({v}) \\div {s} - 1)..(-((-({v})) \\div {s}) + 1)");
                     }
                     break;
-                case "Float" when enc.ScaleOf(type) is long s:
+                case VKind.Fix when enc.ScaleOf(type) is long s:
                 {
                     if (enc.Scale % CentsScale != 0 || enc.Scale % s != 0)
                         throw new TlaEmitException($"the `ensures` of extern '{extDecl.Name}' compares its Float result with a {type} value, which the TLA+ backend cannot represent exactly.");
@@ -2230,7 +2224,7 @@ public static class TlaEmitter
                     sets.Add($"{{{enc.Sub(x, step)}, {x}, {enc.Add(x, step)}}}");
                     break;
                 }
-                case not ("Int" or "Float" or "Bool") when type.Kind == VKind.Str:
+                case VKind.Str when type.Kind == VKind.Str:
                     sets.Add($"{{{v}}}");
                     break;
             }
@@ -2558,8 +2552,8 @@ public static class TlaEmitter
     /// <summary>The TLA+ representation of a value of a declared `.aorg` type.</summary>
     private static VType TypeOfDecl(string typeName) => typeName switch
     {
-        "Int" => VType.Int,
-        "Float" => VType.Fix,
+        "Int" or "Int64" => VType.Int,
+        "Float" or "Double" or "Decimal" => VType.Fix,
         "Bool" => VType.Bool,
         _ when typeName.StartsWith("Set", StringComparison.Ordinal) || typeName.StartsWith("List", StringComparison.Ordinal) => VType.Set,
         _ => VType.Str
@@ -3052,12 +3046,12 @@ public static class TlaEmitter
         var floatFieldNames = new HashSet<string>(StringComparer.Ordinal);
         foreach (var m in spec.Messages)
             foreach (var f in m.Fields)
-                if (f.TypeName == "Float") floatFieldNames.Add(f.Name);
+                if (TypeOfDecl(f.TypeName).Kind == VKind.Fix) floatFieldNames.Add(f.Name);
         foreach (var e in spec.ExternFunctions)
-            if (e.ReturnType == "Float") floatFieldNames.Add(e.Name);
+            if (TypeOfDecl(e.ReturnType).Kind == VKind.Fix) floatFieldNames.Add(e.Name);
         foreach (var t in spec.Tools)
             foreach (var op in t.OpDecls)
-                if (op.ReturnType == "Float") floatFieldNames.Add(op.Name);
+                if (TypeOfDecl(op.ReturnType).Kind == VKind.Fix) floatFieldNames.Add(op.Name);
 
         void NoteIntPromoted(Expr e)
         {
@@ -3069,7 +3063,7 @@ public static class TlaEmitter
 
         void WalkStmts(ActorDecl actor, IEnumerable<ActorStmt> stmts)
         {
-            var floatState = actor.StateFields.Where(f => f.TypeName == "Float").Select(f => f.Name).ToHashSet(StringComparer.Ordinal);
+            var floatState = actor.StateFields.Where(f => TypeOfDecl(f.TypeName).Kind == VKind.Fix).Select(f => f.Name).ToHashSet(StringComparer.Ordinal);
             foreach (var s in stmts)
             {
                 switch (s)
@@ -3085,7 +3079,7 @@ public static class TlaEmitter
                         for (int i = 0; i < ld.Args.Count; i++)
                         {
                             WalkExpr(ld.Args[i]);
-                            if (decByName.TryGetValue(ld.DecisionName, out var dec) && i < dec.Params.Count && dec.Params[i].TypeName == "Float")
+                            if (decByName.TryGetValue(ld.DecisionName, out var dec) && i < dec.Params.Count && TypeOfDecl(dec.Params[i].TypeName).Kind == VKind.Fix)
                                 NoteIntPromoted(ld.Args[i]);
                         }
                         break;
@@ -3093,7 +3087,7 @@ public static class TlaEmitter
                         for (int i = 0; i < le.Args.Count; i++)
                         {
                             WalkExpr(le.Args[i]);
-                            if (extByName.TryGetValue(le.ExternName, out var ext) && i < ext.Params.Count && ext.Params[i].TypeName == "Float")
+                            if (extByName.TryGetValue(le.ExternName, out var ext) && i < ext.Params.Count && TypeOfDecl(ext.Params[i].TypeName).Kind == VKind.Fix)
                                 NoteIntPromoted(le.Args[i]);
                         }
                         break;
@@ -3102,7 +3096,7 @@ public static class TlaEmitter
                         for (int i = 0; i < em.Args.Count; i++)
                         {
                             WalkExpr(em.Args[i]);
-                            if (msgByName.TryGetValue(em.MsgType, out var md) && i < md.Fields.Count && md.Fields[i].TypeName == "Float")
+                            if (msgByName.TryGetValue(em.MsgType, out var md) && i < md.Fields.Count && TypeOfDecl(md.Fields[i].TypeName).Kind == VKind.Fix)
                                 NoteIntPromoted(em.Args[i]);
                         }
                         break;
@@ -3120,7 +3114,7 @@ public static class TlaEmitter
             foreach (var sf in a.StateFields)
             {
                 WalkExpr(sf.DefaultValue);
-                if (sf.TypeName == "Float") NoteIntPromoted(sf.DefaultValue);
+                if (TypeOfDecl(sf.TypeName).Kind == VKind.Fix) NoteIntPromoted(sf.DefaultValue);
             }
             foreach (var h in a.Handlers) WalkStmts(a, h.Body);
         }
@@ -3144,7 +3138,7 @@ public static class TlaEmitter
         foreach (var e in spec.ExternFunctions)
         {
             WalkExpr(e.Ensures);
-            if (e.ReturnType == "Float")
+            if (TypeOfDecl(e.ReturnType).Kind == VKind.Fix)
             {
                 if (e.Ensures is not null && (!verify.Bounds.TryGetValue(e.Name, out var pinned) || pinned.Count == 0))
                     needCentsMultiple = true;
@@ -3154,7 +3148,7 @@ public static class TlaEmitter
         }
         foreach (var t in spec.Tools)
             foreach (var op in t.OpDecls)
-                if (op.ReturnType == "Float")
+                if (TypeOfDecl(op.ReturnType).Kind == VKind.Fix)
                     foreach (var v in domains.ToolReturnDomain(t.Name, op.Name, op.ReturnType))
                         if (ExprEvaluator.IsNumeric(v)) { var d = ExprEvaluator.ToDouble(v); domainValues.Add(d); NoteAbs(d); }
 
@@ -3166,7 +3160,7 @@ public static class TlaEmitter
         }
         foreach (var (k, vals) in verify.Bounds)
         {
-            bool isFloatBound = k == "Float" || floatFieldNames.Contains(k);
+            bool isFloatBound = TypeOfDecl(k).Kind == VKind.Fix || floatFieldNames.Contains(k);
             foreach (var v in vals)
             {
                 if (v is double or float)
@@ -3182,17 +3176,13 @@ public static class TlaEmitter
             }
         }
 
-        // Message field domains for world_emit and agent emits.
-        var usedMsgs = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var we in verify.ExternalEmits) usedMsgs.Add(we.MsgType);
-        foreach (var ag in spec.Agents) foreach (var r in ag.Emits) usedMsgs.Add(r.MsgType);
-        foreach (var mn in usedMsgs)
+        foreach (var (mn, target) in verify.InputRoutes(spec))
         {
             if (!msgByName.TryGetValue(mn, out var md)) continue;
             foreach (var f in md.Fields)
             {
-                if (f.TypeName != "Float") continue;
-                foreach (var v in domains.MessageFieldDomain(md, f))
+                if (TypeOfDecl(f.TypeName).Kind != VKind.Fix) continue;
+                foreach (var v in domains.MessageFieldDomain(md, f, target))
                     if (ExprEvaluator.IsNumeric(v)) { var d = ExprEvaluator.ToDouble(v); domainValues.Add(d); NoteAbs(d); }
             }
         }
@@ -3331,7 +3321,7 @@ public static class TlaEmitter
         var result = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
         foreach (var a in spec.Actors)
         {
-            var floatFields = a.StateFields.Where(f => f.TypeName == "Float").Select(f => f.Name).ToHashSet(StringComparer.Ordinal);
+            var floatFields = a.StateFields.Where(f => TypeOfDecl(f.TypeName).Kind == VKind.Fix).Select(f => f.Name).ToHashSet(StringComparer.Ordinal);
             if (floatFields.Count == 0) continue;
             var dirty = new HashSet<string>(StringComparer.Ordinal);
             bool changed;
@@ -3504,9 +3494,9 @@ public static class TlaEmitter
     private static List<string> FormatDomain(IEnumerable<object> values, string typeName, string what, OrgSpec spec, VerifyDecl verify, FloatEncoding enc)
     {
         var list = values.ToList();
-        if (typeName == "Float" && list.All(ExprEvaluator.IsNumeric))
+        if (TypeOfDecl(typeName).Kind == VKind.Fix && list.All(ExprEvaluator.IsNumeric))
             return ScaleDomain(list.Select(ExprEvaluator.ToDouble), enc, what, spec, verify);
-        if (typeName == "Int")
+        if (TypeOfDecl(typeName).Kind == VKind.Int)
             return list.Select(v => v is double or float && ExprEvaluator.ToDouble(v) is var d && d != Math.Floor(d)
                 ? throw new TlaEmitException($"{what} contains {FormatNumber(d)}, which is not an Int.")
                 : FormatBoundValueForType(v, typeName, enc)).ToList();
@@ -3516,9 +3506,9 @@ public static class TlaEmitter
     private static string FormatBoundValueForType(object v, string typeName, FloatEncoding enc) => v switch
     {
         bool b => b ? "TRUE" : "FALSE",
-        int or long when typeName == "Float" => enc.FormatExact(Convert.ToDouble(v, CultureInfo.InvariantCulture), "bound value"),
+        int or long when TypeOfDecl(typeName).Kind == VKind.Fix => enc.FormatExact(Convert.ToDouble(v, CultureInfo.InvariantCulture), "bound value"),
         int or long => CheckTlcInt(Convert.ToInt64(v, CultureInfo.InvariantCulture), $"bound value {v}").ToString(CultureInfo.InvariantCulture),
-        double or float when typeName == "Int" => CheckTlcInt((decimal)Convert.ToDouble(v, CultureInfo.InvariantCulture), $"bound value {v}").ToString(CultureInfo.InvariantCulture),
+        double or float when TypeOfDecl(typeName).Kind == VKind.Int => CheckTlcInt((decimal)Convert.ToDouble(v, CultureInfo.InvariantCulture), $"bound value {v}").ToString(CultureInfo.InvariantCulture),
         double or float => enc.FormatExact(Convert.ToDouble(v, CultureInfo.InvariantCulture), "bound value"),
         string s => Quote(s),
         _ => Quote(v.ToString() ?? "")

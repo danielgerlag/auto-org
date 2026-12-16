@@ -11,6 +11,144 @@ namespace AutoOrg.Tests;
 /// </summary>
 public sealed class InductiveProofReviewRegressionTests
 {
+    [SmtSolverFact]
+    public void WitnessReplay_UsesTheSameSolverSelectedTunableOnEveryTurn()
+    {
+        var spec = AorgParser.Parse("""
+            org Tuning {
+              msg Input(id: Id)
+              decision Level(enabled: Bool) -> Float by table(first) {
+                when !enabled => tunable(0.0, 0.0..0.1)
+                when true => tunable(0.0, 0.0..1.0)
+              }
+              actor A keyed_by(id: Id) {
+                state { armed: Bool = false hit: Bool = false }
+                on m: Input from Env {
+                  let r = decide Level(true)
+                  hit = armed && r > 0.5
+                  armed = r > 0.5
+                }
+              }
+              verify V { invariant Safe: always forall a in A: !a.hit }
+            }
+            """);
+        var result = Assert.Single(InductiveInvariantProver.Prove(spec, new() { BmcDepth = 2 }).Obligations);
+        Assert.True(result.Status == InductionStatus.Violated, result.Detail);
+        Assert.Equal(2, result.Trace!.Count);
+        Assert.Contains(result.Trace[1].StateAfter, field => field.Name == "hit" && field.Value == "true");
+    }
+
+    [SmtSolverFact]
+    public void ReplayFillsUnusedUnsupportedFields_WithoutLosingTheViolation()
+    {
+        var spec = AorgParser.Parse(ModelCheckerKernelTests.FilteredTags);
+        var result = Assert.Single(InductiveInvariantProver.Prove(spec).Obligations);
+        Assert.Equal(InductionStatus.Violated, result.Status);
+        Assert.Equal(3, result.Trace!.Count);
+        Assert.All(result.Trace, step => Assert.Contains(step.Message, m => m.Name == "m.serial" && long.TryParse(m.Value, out _)));
+        // With only one bounded tag, certification must still reject the unbounded violation.
+        var narrow = AorgParser.Parse(ModelCheckerKernelTests.FilteredTags.Replace(
+            "bounds {", "bounds { AutoDomains: {false} tag: {\"one\"}"));
+        Assert.True(OrgModelChecker.Verify(narrow, narrow.Verifications.Single()).Passed);
+        Assert.NotNull(ProofCertifier.Certify(narrow, "induction").FailedInduction);
+    }
+
+    [SmtSolverFact]
+    public void NumericStrings_ProduceConcreteWitnessesWithinTheRequestedLength()
+    {
+        var spec = AorgParser.Parse("""
+            org Numeric {
+              msg Input(id: Id, x: Str)
+              actor A keyed_by(id: Id) {
+                state { hit: Bool = false }
+                on m: Input from Env { hit = len(m.x) == 1 && m.x > 7 }
+              }
+              verify V {
+                bounds { AutoDomains: {false} x: {"0"} }
+                world_emit Env : Input -> A
+                invariant Safe: always forall a in A: !a.hit
+              }
+            }
+            """);
+        var result = Assert.Single(InductiveInvariantProver.Prove(spec).Obligations);
+        Assert.Equal(InductionStatus.Violated, result.Status);
+        var x = Assert.Single(result.Trace!).Message.Single(m => m.Name == "m.x").Value.Trim('"');
+        Assert.Single(x);
+        Assert.True(ExprEvaluator.ToDouble(x) > 7);
+        Assert.False(ProofCertifier.Certify(spec, "induction").Passed);
+    }
+
+    [SmtSolverFact]
+    public void StringLengths_AreConsistentAcrossCallsAndLiteralEquality()
+    {
+        var spec = AorgParser.Parse("""
+            org Lengths {
+              msg Input(id: Id, text: Str)
+              actor A keyed_by(id: Id) {
+                state { hit: Bool = false }
+                on m: Input from Env {
+                  hit = (m.text == "ok" && len(m.text) != 2) ||
+                        (is_empty(m.text) && size(m.text) != 0) ||
+                        (m.text != "" && count(m.text) == 0) ||
+                        len(m.text) != size(m.text)
+                }
+              }
+              verify V { invariant Safe: always forall a in A: !a.hit }
+            }
+            """);
+        var result = Assert.Single(InductiveInvariantProver.Prove(spec).Obligations);
+        Assert.True(result.Holds, result.Detail);
+    }
+
+    [SmtSolverFact]
+    public void WitnessReplay_UsesOnlyTheTakenExternBranchAndConcreteStrings()
+    {
+        var spec = AorgParser.Parse("""
+            org Concrete {
+              msg Input(id: Id, text: Str)
+              extern fn read(x: Int) -> Int ensures result == x
+              actor A keyed_by(id: Id) {
+                state { hit: Bool = false }
+                on m: Input from Env {
+                  if len(m.text) == 3 {
+                    let answer = extern read(7)
+                    hit = answer == 7
+                  } else {
+                    let other = extern read(8)
+                    hit = other == 7
+                  }
+                }
+              }
+              verify V { invariant Safe: always forall a in A: !a.hit }
+            }
+            """);
+        var result = Assert.Single(InductiveInvariantProver.Prove(spec, new() { BmcDepth = 1 }).Obligations);
+        Assert.Equal(InductionStatus.Violated, result.Status);
+        var step = Assert.Single(result.Trace!);
+        Assert.Equal("7", Assert.Single(step.Effects).Value);
+        Assert.Equal(3, step.Message.Single(m => m.Name == "m.text").Value.Trim('"').Length);
+        Assert.Equal("true", Assert.Single(step.StateAfter).Value);
+    }
+
+    [SmtSolverFact]
+    public void AbstractStringParsingWitness_IsNotReportedAsARealBug()
+    {
+        var spec = AorgParser.Parse("""
+            org Parsing {
+              msg Input(id: Id, text: Str)
+              actor A keyed_by(id: Id) {
+                state { hit: Bool = false }
+                on m: Input from Env { hit = len(m.text) == 1 && m.text > 100 }
+              }
+              verify V { invariant Safe: always forall a in A: !a.hit }
+            }
+            """);
+        var result = Assert.Single(InductiveInvariantProver.Prove(spec).Obligations);
+        Assert.False(result.Holds);
+        Assert.NotEqual(InductionStatus.Violated, result.Status);
+        Assert.Null(result.Trace);
+    }
+
     public static TheoryData<string, string, string> FalseProofs => new()
     {
         {

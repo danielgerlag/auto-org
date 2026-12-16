@@ -5,14 +5,14 @@ using AutoOrg.Core;
 namespace AutoOrg.Verify;
 
 /// <summary>
-/// Auto-derives finite, region-complete value domains for every nondeterministic input the verifiers enumerate
+/// Auto-derives finite representative domains for every nondeterministic input the verifiers enumerate
 /// (message payload fields, judge outputs, extern and tool returns).
 /// <para>
 /// A dataflow pass over the whole spec (handlers, decisions, invariants, temporals, extern `ensures`) groups values
 /// that flow into each other (assignments, emit arguments, decision arguments, judge outputs, comparisons, arithmetic)
 /// into equivalence classes and collects every literal and tunable endpoint each class is compared against.
-/// Each domain then contains one representative per region between those constants plus the constants themselves,
-/// so no comparison in the spec can distinguish a value the checker did not try. Comparisons between two values with a
+/// Domains include the constants and representatives of the regions between them. Joint predicates and arithmetic
+/// remain approximations, not universal proofs. Comparisons between two values with a
 /// constant offset (`a > b + 5`) add the points where their difference (or sum) crosses it, `abs` comparisons add both
 /// signs of the boundary, and `size`/`len`/`count` comparisons add strings of each compared length and its neighbours.
 /// Values listed in `verify.bounds` are merged in for every field type (they can add representatives but never remove
@@ -23,7 +23,7 @@ namespace AutoOrg.Verify;
 public sealed class ValueDomains
 {
     public const string AutoDomainsBound = "AutoDomains";
-    public const string ActorKeysBoundPrefix = "Keys_";
+    public const string ActorKeysBoundPrefix = VerifyDecl.ActorKeysBoundPrefix;
     public static string ActorKeysBound(string actorName) => $"{ActorKeysBoundPrefix}{actorName}";
 
     private static readonly ConditionalWeakTable<OrgSpec, ConditionalWeakTable<VerifyDecl, ValueDomains>> Cache = new();
@@ -44,6 +44,9 @@ public sealed class ValueDomains
     private readonly Dictionary<string, SortedSet<double>> _tunableDefaults = new(StringComparer.Ordinal);
     private readonly Dictionary<string, int> _comparisonCounts = new(StringComparer.Ordinal);
     private readonly HashSet<string> _relational = new(StringComparer.Ordinal);
+    private readonly HashSet<string> _comparedValues = new(StringComparer.Ordinal);
+    private readonly HashSet<string> _setFields = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, HashSet<int>> _checkedEdges = new(StringComparer.Ordinal);
     // Per relational class: constant differences `d` (from `x op y + d`) and sums `s` (from `x op -y + s`) between two
     // of its members, which its domain must straddle (see ConstsOf).
     private readonly Dictionary<string, SortedSet<double>> _diffs = new(StringComparer.Ordinal);
@@ -135,7 +138,10 @@ public sealed class ValueDomains
         switch (f.TypeName)
         {
             case "Int":
+            case "Int64":
             case "Float":
+            case "Double":
+            case "Decimal":
                 result = Numeric(key, f.TypeName, Concat(byName, byType));
                 break;
             case "Str":
@@ -175,7 +181,7 @@ public sealed class ValueDomains
         var type = ext?.ReturnType ?? "Str";
         IReadOnlyList<object> result = user ?? type switch
         {
-            "Int" or "Float" => Numeric(key, type, []),
+            "Int" or "Int64" or "Float" or "Double" or "Decimal" => Numeric(key, type, []),
             "Bool" => [false, true],
             "Str" => Strings(key, [], "extern_ok"),
             _ => TypeValues(type) ?? ["extern_ok"]
@@ -190,7 +196,7 @@ public sealed class ValueDomains
         var user = UserBound(opName);
         IReadOnlyList<object> result = user ?? returnType switch
         {
-            "Int" or "Float" => Numeric(key, returnType, []),
+            "Int" or "Int64" or "Float" or "Double" or "Decimal" => Numeric(key, returnType, []),
             "Bool" => [false, true],
             "Str" => Strings(key, ["Passed", "Failed"], $"{opName}_other"),
             _ => TypeValues(returnType) ?? ["Passed", "Failed"]
@@ -270,7 +276,7 @@ public sealed class ValueDomains
         {
             foreach (var f in msg.Fields)
             {
-                if (f.TypeName is not ("Int" or "Float")) continue;
+                if (f.TypeName is not ("Int" or "Int64" or "Float" or "Double" or "Decimal")) continue;
                 if (Find($"msg:{msg.Name}.{f.Name}") != root) continue;
                 foreach (var u in Concat(UserBound(f.Name), UserBound(f.TypeName)))
                 {
@@ -299,13 +305,9 @@ public sealed class ValueDomains
 
     private IReadOnlyList<object>? ExplicitActorKeyBound(FieldDecl f, string? targetActor)
     {
-        if (targetActor is null) return null;
-        var actor = _spec.Actors.FirstOrDefault(a => a.Name == targetActor);
-        if (actor?.KeyBy is not { } k || k.Name != f.Name || k.TypeName != f.TypeName) return null;
-        var bound = UserBound(ActorKeysBound(actor.Name));
-        if (bound is null) return null;
+        if (_verify.ExplicitKeyBound(_spec, f, targetActor) is not { } name) return null;
         var result = new List<object>();
-        foreach (var raw in bound)
+        foreach (var raw in _verify.Bounds[name])
         {
             var coerced = CoerceKeyValue(raw, f.TypeName);
             if (!result.Any(existing => Equals(existing, coerced)))
@@ -316,9 +318,8 @@ public sealed class ValueDomains
 
     private static object CoerceKeyValue(object raw, string typeName) => typeName switch
     {
-        "Int" when ExprEvaluator.IsNumeric(raw) =>
-            ExprEvaluator.ToDouble(raw) is >= int.MinValue and <= int.MaxValue ? (object)(int)ExprEvaluator.ToDouble(raw) : raw,
-        "Float" when ExprEvaluator.IsNumeric(raw) => ExprEvaluator.ToDouble(raw),
+        "Int" or "Int64" or "Float" or "Double" or "Decimal" when ExprEvaluator.IsNumeric(raw) =>
+            OrgValueTypes.Coerce(raw, typeName)!,
         "Bool" => ExprEvaluator.ToBool(raw),
         _ => raw.ToString() ?? ""
     };
@@ -364,9 +365,12 @@ public sealed class ValueDomains
         return (nums, strs);
     }
 
-    /// <summary>Lengths a string/set class is compared against through `size`/`len`/`count`.</summary>
+    /// <summary>String lengths compared through `size`/`len`/`count`. Set sizes have their own class.</summary>
     private SortedSet<double> LengthConstsOf(string key) =>
         _lenClass.TryGetValue(Find(key), out var lenKey) ? ConstsOf(lenKey).Nums : [];
+
+    // Distinct values may have to coexist in the same open interval (e.g. a < b < c).
+    private int RegionWidth(string root) => Math.Max(1, _comparedValues.Count(k => Find(k) == root));
 
     private IReadOnlyList<object> Numeric(string key, string type, IReadOnlyList<object> user)
     {
@@ -377,58 +381,91 @@ public sealed class ValueDomains
             AddNote($"Domain for '{key}' flows through arithmetic; its boundary representatives are approximate. Add `bounds` values for critical sums/differences if they matter.");
 
         var vals = new List<object>();
-        if (type == "Int")
+        int width = RegionWidth(root);
+        if (type is "Int" or "Int64")
         {
+            long min = type == "Int" ? int.MinValue : long.MinValue;
+            long max = type == "Int" ? int.MaxValue : long.MaxValue;
+            long Clamp(double d) => d <= min ? min : d >= max ? max : (long)d;
             if (_tunableDefaults.TryGetValue(root, out var defaults)) consts.UnionWith(defaults);
             var pts = new SortedSet<long>();
             foreach (var c in consts)
             {
-                pts.Add(ClampToInt(Math.Floor(c)));
-                pts.Add(ClampToInt(Math.Ceiling(c)));
+                pts.Add(Clamp(Math.Floor(c)));
+                pts.Add(Clamp(Math.Ceiling(c)));
+                // Above 2^53 consecutive Int64 inputs can compare equal after ToDouble.
+                if (type == "Int64" && Math.Abs(c) >= (1L << 53))
+                {
+                    pts.Add(Clamp(Math.BitDecrement(c)));
+                    pts.Add(Clamp(Math.BitIncrement(c)));
+                }
             }
             var reps = new SortedSet<long>();
-            if (pts.Count == 0) { reps.Add(0); reps.Add(1); }
+            if (pts.Count == 0)
+                for (int i = 0; i < Math.Max(2, width); i++) reps.Add(i);
             else
             {
                 var p = pts.ToList();
-                reps.Add(p[0] - 1);
+                for (int j = 1; j <= width && p[0] >= min + j; j++) reps.Add(p[0] - j);
                 for (int i = 0; i < p.Count; i++)
                 {
                     reps.Add(p[i]);
-                    if (i + 1 < p.Count && p[i] + 1 < p[i + 1]) reps.Add(p[i] + 1);
+                    for (int j = 1; j <= width && p[i] <= max - j; j++)
+                    {
+                        if (i + 1 < p.Count && p[i] + j >= p[i + 1]) break;
+                        reps.Add(p[i] + j);
+                    }
+                    // For complementary boundaries x + y == c, the two inputs may
+                    // need opposite sides of their respective cuts.
+                    if (_sums.ContainsKey(root) && p[i] > min) reps.Add(p[i] - 1);
                 }
-                reps.Add(p[^1] + 1);
             }
             var wide = new List<object>();
             foreach (var u in user)
             {
                 if (!ExprEvaluator.IsNumeric(u)) continue;
-                var d = ExprEvaluator.ToDouble(u);
-                if (d is >= int.MinValue and <= int.MaxValue) reps.Add((long)d);
+                var value = OrgValueTypes.Coerce(u, type);
+                if (value is int n) reps.Add(n);
+                else if (type == "Int64" && value is long l) reps.Add(l);
                 // A listed value beyond int32 is kept as is: the runtime rejects such a payload, which the checker reports.
                 else if (!wide.Contains(u)) wide.Add(u);
             }
-            vals.AddRange(reps.Where(r => r is >= int.MinValue and <= int.MaxValue).Select(r => (object)(int)r));
+            vals.AddRange(reps.Select(r => r is >= int.MinValue and <= int.MaxValue ? (object)(int)r : r));
+            if (_checkedEdges.TryGetValue(root, out var edges))
+                foreach (var edge in edges.Order()) if (!reps.Contains(edge)) vals.Add(edge);
             vals.AddRange(wide);
         }
         else
         {
             var reps = new SortedSet<double>();
-            if (consts.Count == 0) { reps.Add(0.0); reps.Add(1.0); }
+            if (consts.Count == 0)
+                for (int i = 0; i < Math.Max(2, width); i++) reps.Add(i);
             else
             {
                 // Full precision throughout: rounding a representative can move it onto (or past) a constant, e.g. the
                 // midpoint of 0 and 0.0000001.
                 var p = consts.ToList();
-                if (Below(p[0]) is double lo) reps.Add(lo);
+                var lo = p[0];
+                var hi = p[^1];
+                for (int j = 0; j < width; j++)
+                {
+                    lo = Below(lo) ?? lo;
+                    hi = Above(hi) ?? hi;
+                    reps.Add(lo);
+                    reps.Add(hi);
+                }
                 for (int i = 0; i < p.Count; i++)
                 {
                     reps.Add(p[i]);
                     if (i + 1 == p.Count) break;
                     var mid = InteriorSample(root, p[i], p[i + 1]);
                     if (mid > p[i] && mid < p[i + 1]) reps.Add(mid);
+                    for (int j = 1; j < width; j++)
+                    {
+                        mid = p[i] + (mid - p[i]) / 2;
+                        if (mid > p[i] && mid < p[i + 1]) reps.Add(mid);
+                    }
                 }
-                if (Above(p[^1]) is double hi) reps.Add(hi);
             }
             if (_equality.Contains(root) && consts.Count > 0)
                 NumericPartition.Complete(reps, consts, true);
@@ -446,28 +483,64 @@ public sealed class ValueDomains
         var set = new SortedSet<string>(consts, StringComparer.Ordinal);
         foreach (var u in user) set.Add(u.ToString() ?? "");
         var lengths = LengthConstsOf(key);
+        var root = Find(key);
+        var width = RegionWidth(root);
+        foreach (var field in _setFields.Where(f => Find(f) == root))
+        {
+            var sizes = ConstsOf($"card:{field}").Nums;
+            if (sizes.Count == 0) continue;
+            var needed = Math.Floor(sizes.Max) + 1;
+            const int maxFresh = 256;
+            if (needed > maxFresh)
+                AddNote($"Set cardinality for '{key}' needs {needed} distinct values; automatic generation is limited to {maxFresh}. Add explicit bounds.");
+            if (needed > width) width = (int)Math.Min(needed, maxFresh);
+        }
         if (lengths.Count > 0)
         {
-            // One string per length region: each compared length, its neighbours, and the empty string.
+            // Equal lengths do not imply equal strings. Preserve enough distinct alternatives
+            // at each nonempty length, even if a compared literal already has that length.
             set.Add("");
             foreach (var k in lengths)
                 for (var n = (long)Math.Floor(k) - 1; n <= (long)Math.Ceiling(k) + 1; n++)
-                    if (n is >= 0 and <= MaxDerivedStringLength) set.Add(new string('x', (int)n));
+                    if (n is > 0 and <= MaxDerivedStringLength)
+                    {
+                        int remaining = width;
+                        foreach (var candidate in FreshStrings((int)n, consts))
+                        {
+                            set.Add(candidate);
+                            if (--remaining == 0) break;
+                        }
+                        if (remaining > 0) AddNote($"Not enough distinct length-{n} representatives for '{key}'. Add explicit bounds.");
+                    }
             if (lengths.Any(k => k > MaxDerivedStringLength))
                 AddNote($"Domain for '{key}' is compared against a length above {MaxDerivedStringLength}; longer strings were not tried.");
         }
-        if (_relational.Contains(Find(key)))
+        if (_relational.Contains(root))
         {
             // Values compared with each other need shared "other" values so both equal and unequal pairs exist.
             set.Add(Absent(SharedOtherA, set));
             set.Add(Absent(SharedOtherB, set));
+            for (int i = 2; i < width; i++) set.Add(Absent($"str_{i}", set));
         }
         else if (set.All(consts.Contains))
         {
             // Always keep one value that no comparison in the spec singles out ("any other string").
             set.Add(Absent(otherValue, set));
         }
+        // Compared literals (including "" for non_empty) may all be rejected by a
+        // guard. They are boundary cases, not fresh values for building a set.
+        for (int i = 0; set.Count - consts.Count < width; i++) set.Add($"str_{i}");
         return set.Cast<object>().ToList();
+    }
+
+    internal static IEnumerable<string> FreshStrings(int length, ISet<string> excluded)
+    {
+        const string alphabet = "xabcdefghijklmnopqrstuvwyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+        foreach (var ch in alphabet)
+        {
+            var value = new string(ch, length);
+            if (!excluded.Contains(value)) yield return value;
+        }
     }
 
     /// <summary>A value below <paramref name="c"/> (c - 0.01, or the next double down when that is absorbed); null at -max.</summary>
@@ -487,11 +560,9 @@ public sealed class ValueDomains
         return candidate;
     }
 
-    private const int MaxDerivedStringLength = 100_000;
+    internal const int MaxDerivedStringLength = 100_000;
     private const string SharedOtherA = "str_a";
     private const string SharedOtherB = "str_b";
-
-    private static long ClampToInt(double d) => (long)Math.Clamp(d, int.MinValue + 1.0, int.MaxValue - 1.0);
 
     private void Record(string key, IReadOnlyList<object> values)
     {
@@ -539,6 +610,11 @@ public sealed class ValueDomains
         if (_approx.Remove(rb)) _approx.Add(ra);
         if (_relational.Remove(rb)) _relational.Add(ra);
         if (_equality.Remove(rb)) _equality.Add(ra);
+        if (_checkedEdges.Remove(rb, out var edges))
+        {
+            if (_checkedEdges.TryGetValue(ra, out var existing)) existing.UnionWith(edges);
+            else _checkedEdges[ra] = edges;
+        }
         if (_diffs.Remove(rb, out var db)) { if (!_diffs.TryGetValue(ra, out var da)) _diffs[ra] = db; else da.UnionWith(db); }
         if (_sums.Remove(rb, out var smb)) { if (!_sums.TryGetValue(ra, out var sma)) _sums[ra] = smb; else sma.UnionWith(smb); }
         if (_lenClass.Remove(rb, out var lb))
@@ -650,6 +726,9 @@ public sealed class ValueDomains
 
     private void Analyze()
     {
+        foreach (var actor in _spec.Actors)
+            foreach (var f in actor.StateFields.Where(f => f.TypeName.StartsWith("Set<", StringComparison.Ordinal)))
+                _setFields.Add($"state:{actor.Name}.{f.Name}");
         foreach (var actor in _spec.Actors)
         {
             foreach (var sf in actor.StateFields)
@@ -822,11 +901,17 @@ public sealed class ValueDomains
                 case EmitStmt em:
                 {
                     var mdecl = _spec.Messages.FirstOrDefault(m => m.Name == em.MsgType);
+                    // External sinks do not feed values back into the model. Keep evaluating
+                    // their arguments and preserve flows observed by precedence monitors.
+                    bool delivered = em.Targets.Any(t => t != "External");
                     for (int i = 0; i < em.Args.Count; i++)
                     {
                         Walk(em.Args[i], c);
-                        if (mdecl is not null && i < mdecl.Fields.Count)
-                            Flow($"msg:{mdecl.Name}.{mdecl.Fields[i].Name}", Collect(em.Args[i], c));
+                        if (mdecl is null || i >= mdecl.Fields.Count) continue;
+                        var field = mdecl.Fields[i].Name;
+                        if (delivered || _verify.Precedences?.Any(p =>
+                            (p.Message == em.MsgType || p.Prerequisite == em.MsgType) && p.Matching.Contains(field)) == true)
+                            Flow($"msg:{mdecl.Name}.{field}", Collect(em.Args[i], c));
                     }
                     break;
                 }
@@ -1021,8 +1106,9 @@ public sealed class ValueDomains
                         break;
                     }
                     case "size" or "len" or "count" when args.Count == 1:
-                        // A length is its own value class; its compared constants become string lengths (see Strings).
-                        foreach (var cls in args[0].Classes) info.Classes.Add(LenClass(cls));
+                        // Set elements flow into the set's class; do not mistake cardinality for element length.
+                        foreach (var cls in args[0].Classes)
+                            info.Classes.Add(_setFields.Contains(cls) ? $"card:{cls}" : LenClass(cls));
                         if (args[0].Classes.Count == 0)
                             info.Consts.AddRange(args[0].Consts.OfType<string>().Select(s => (object)s.Length));
                         break;
@@ -1044,6 +1130,19 @@ public sealed class ValueDomains
         return info;
     }
 
+    private void RecordSum(Expr expr, Info sum, Info threshold)
+    {
+        if (expr is not BinaryExpr { Op: "+", Left: IdentExpr or MemberExpr, Right: IdentExpr or MemberExpr } ||
+            sum.Classes.Count != 2 || threshold.Classes.Count != 0) return;
+        var root = Find(sum.Classes[0]);
+        foreach (var value in threshold.Consts.Where(ExprEvaluator.IsNumeric))
+        {
+            var total = ExprEvaluator.ToDouble(value);
+            AddTo(_sums, root, total);
+            AddConst(root, total / 2);
+        }
+    }
+
     /// <summary>Visits every comparison inside a boolean/value expression and records its constants per class.</summary>
     private void Walk(Expr e, Ctx c)
     {
@@ -1054,6 +1153,20 @@ public sealed class ValueDomains
                 bool ordered = b.Op is "<" or "<=" or ">" or ">=";
                 var l = Collect(b.Left, c, ordered && b.Right is IdentExpr);
                 var r = Collect(b.Right, c, ordered && b.Left is IdentExpr);
+                RecordSum(b.Left, l, r);
+                RecordSum(b.Right, r, l);
+                // An affine comparison of a field with itself has no ordinary threshold at
+                // which the result changes, but evaluating the offset can still overflow.
+                foreach (var cls in l.Classes.Intersect(r.Classes))
+                {
+                    foreach (var offset in l.Offsets.Concat(r.Offsets).Where(o => o != 0 && double.IsInteger(o)))
+                    {
+                        var root = Find(cls);
+                        if (!_checkedEdges.TryGetValue(root, out var edges)) _checkedEdges[root] = edges = [];
+                        edges.Add(offset > 0 ? int.MaxValue : int.MinValue);
+                    }
+                }
+
                 UnionAll(l.Classes.Concat(r.Classes));
                 if (l.Classes.Concat(r.Classes).FirstOrDefault() is { } compared)
                 {
@@ -1065,6 +1178,8 @@ public sealed class ValueDomains
                 {
                     var root = Find(l.Classes[0]);
                     _relational.Add(root);
+                    if (b.Left is IdentExpr or MemberExpr && b.Right is IdentExpr or MemberExpr)
+                        _comparedValues.UnionWith(l.Classes.Concat(r.Classes));
                     if (l.Abs || r.Abs) _approx.Add(root);
                     else if (!l.Approx && !r.Approx)
                     {

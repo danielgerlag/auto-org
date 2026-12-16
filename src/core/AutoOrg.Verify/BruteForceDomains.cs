@@ -188,6 +188,7 @@ public sealed class BruteForceDomains : ITlaValueDomains
         switch (type)
         {
             case "Int":
+            case "Int64":
             {
                 int r = MaxLevel - Level;
                 var set = new SortedSet<long>();
@@ -195,12 +196,16 @@ public sealed class BruteForceDomains : ITlaValueDomains
                 foreach (var c in _numLits)
                     foreach (var b in new[] { Math.Floor(c), Math.Ceiling(c) })
                         for (long d = -1; d <= 1; d++)
-                            if (b + d is >= int.MinValue and <= int.MaxValue) set.Add((long)(b + d));
+                            if (b + d is >= int.MinValue and <= int.MaxValue ||
+                                type == "Int64" && b + d >= long.MinValue && b + d < (double)long.MaxValue)
+                                set.Add((long)(b + d));
                 // TLC can't parse the literal -2147483648, so the lower edge stops one above int.MinValue.
                 if (Level == 0 && Int32Edges) set.UnionWith([int.MinValue + 1L, int.MinValue + 2L, int.MaxValue - 1L, int.MaxValue]);
-                return set.Select(v => (object)(int)v).ToList();
+                return set.Select(v => v is >= int.MinValue and <= int.MaxValue ? (object)(int)v : v).ToList();
             }
             case "Float":
+            case "Double":
+            case "Decimal":
             {
                 var (step, max) = Level switch { 0 => (0.25, 2.0), 1 => (0.5, 2.0), 2 => (0.5, 1.0), _ => (1.0, 0.0) };
                 var set = new SortedSet<double>();
@@ -249,8 +254,8 @@ public sealed class BruteForceDomains : ITlaValueDomains
     /// <summary>Listed values TLA+ can hold exactly (others are left out: a subset of the verified scope stays sound).</summary>
     private static List<object> Representable(IEnumerable<object> values, string type) => values.Where(v => type switch
     {
-        "Int" => ExprEvaluator.IsNumeric(v) && ExprEvaluator.ToDouble(v) is var d && d == Math.Floor(d) && d is >= int.MinValue and <= int.MaxValue,
-        "Float" => ExprEvaluator.IsNumeric(v) && ExactMilli(ExprEvaluator.ToDouble(v)) is not null,
+        "Int" or "Int64" => ExprEvaluator.IsNumeric(v) && ExprEvaluator.ToDouble(v) is var d && d == Math.Floor(d) && d is >= int.MinValue and <= int.MaxValue,
+        "Float" or "Double" or "Decimal" => ExprEvaluator.IsNumeric(v) && ExactMilli(ExprEvaluator.ToDouble(v)) is not null,
         _ => true
     }).ToList();
 

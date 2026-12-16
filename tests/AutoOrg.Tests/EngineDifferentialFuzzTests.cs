@@ -316,8 +316,18 @@ public sealed class EngineDifferentialFuzzTests
         // The brute-force oracle runs on these seeds with a short TLC budget (`AORG_FUZZ_BRUTEFORCE=0` turns it off).
         var results = await RunSeedsAsync(FixedSeeds, TlcRunner.IsAvailable(), Math.Max(1, Environment.ProcessorCount / 3), !BruteForceOracle.Disabled, oracleTimeoutSeconds: 10);
         var report = Report(results);
-        Assert.True(results.All(r => r.Outcome == FuzzOutcome.Agree), report);
+        Assert.True(results.All(r => r.Outcome is FuzzOutcome.Agree or FuzzOutcome.Unrepresentable), report);
+        Assert.Contains(results, r => r.Outcome == FuzzOutcome.Agree);
         Assert.Contains(results, r => r.Replay == "Reproduced");
+    }
+
+    [Fact]
+    public async Task ScaledNumericRefusal_IsNotAnEngineVerdict()
+    {
+        var result = await EngineDifferentialHarness.RunAsync(SpecFuzzer.Generate(3182), false, true, WorkDir());
+        Assert.Equal(FuzzOutcome.Unrepresentable, result.Outcome);
+        Assert.Contains("32-bit", result.Detail);
+        Assert.Equal("Reproduced", result.Replay);
     }
 
     [Fact]

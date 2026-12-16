@@ -66,6 +66,7 @@ internal static class Smt
     /// </summary>
     public const string Parses = "num!parses";
     public const string Parsed = "num!parsed";
+    public const string Length = "str!length";
 
     /// <summary>Runtime numbers are IEEE-754 doubles (int32 arithmetic is exact in them; overflow aborts the turn).</summary>
     public const string Fp = "(_ FloatingPoint 11 53)";
@@ -149,7 +150,8 @@ internal sealed class SmtScript
     private readonly StringBuilder _history = new();
     private readonly HashSet<string> _globals = new(StringComparer.Ordinal);
     private readonly Dictionary<string, string> _literals = new(StringComparer.Ordinal);
-    private bool _strNumDeclared;
+    private readonly HashSet<string> _numericStrings = new(StringComparer.Ordinal);
+    private bool _lengthDeclared;
     private int _counter;
 
     /// <summary>True once the script references IEEE-754 floating-point values or operations.</summary>
@@ -159,12 +161,13 @@ internal sealed class SmtScript
 
     /// <summary>String literals and their (pairwise distinct) constants.</summary>
     public IReadOnlyDictionary<string, string> Literals => _literals;
+    public bool UsesStringLength => _lengthDeclared;
+    public IReadOnlySet<string> NumericStrings => _numericStrings;
 
     /// <summary>Lazily declares string-to-double parsing UFs and emits axioms for all string literals seen so far.</summary>
-    public void EnsureStrNum()
+    public void EnsureStrNum(string term)
     {
-        if (_strNumDeclared) return;
-        _strNumDeclared = true;
+        if (!_numericStrings.Add(term) || _numericStrings.Count != 1) return;
         UsesFp = true;
         _pending.Append($"(declare-fun {Smt.Parses} ({Smt.StrSort}) Bool)\n(declare-fun {Smt.Parsed} ({Smt.StrSort}) {Smt.Fp})\n");
         foreach (var (value, name) in _literals)
@@ -178,6 +181,21 @@ internal sealed class SmtScript
             : $"(assert (not ({Smt.Parses} {name})))\n");
     }
 
+    public string StringLength(string term)
+    {
+        if (!_lengthDeclared)
+        {
+            _lengthDeclared = true;
+            _pending.AppendLine($"(declare-fun {Smt.Length} ({Smt.StrSort}) {Smt.Bv})");
+            foreach (var (value, name) in _literals)
+                Assert($"(= ({Smt.Length} {name}) {Smt.Int(value.Length)})");
+        }
+        var length = $"({Smt.Length} {term})";
+        Assert($"(bvsge {length} {Smt.Zero})");
+        Assert($"(= (= {length} {Smt.Zero}) (= {term} {Lit("")}))");
+        return length;
+    }
+
     public string Lit(string value)
     {
         if (_literals.TryGetValue(value, out var name)) return name;
@@ -185,8 +203,10 @@ internal sealed class SmtScript
         _pending.Append($"(declare-const {name} {Smt.StrSort})\n");
         foreach (var other in _literals.Values)
             _pending.Append($"(assert (not (= {name} {other})))\n");
-        if (_strNumDeclared)
+        if (_numericStrings.Count > 0)
             AppendStrNumAxiom(value, name);
+        if (_lengthDeclared)
+            Assert($"(= ({Smt.Length} {name}) {Smt.Int(value.Length)})");
         _literals[value] = name;
         return name;
     }
@@ -260,6 +280,7 @@ internal sealed class SmtScript
 /// <param name="IllTyped">Why the emitted payload does not match the declared message fields (null when it does).</param>
 internal sealed record EmitSite(string MsgType, IReadOnlyDictionary<string, SVal> Payload, string PathCondition, IReadOnlyList<string> Targets, int Ordinal, string? IllTyped = null);
 internal sealed record EffectSite(LetCallStmt Call, ToolOpDecl Op, IReadOnlyList<SVal> Arguments, string PathCondition);
+internal sealed record ReplayInput(string Path, ActorStmt Statement, SVal? Result);
 
 internal sealed class SymState
 {
@@ -289,6 +310,7 @@ internal sealed class HandlerRun
     public required List<EmitSite> Emits { get; init; }
     public required List<EffectSite> Effects { get; init; }
     public required List<(string Label, SVal Value)> Observables { get; init; }
+    public required List<ReplayInput> ReplayInputs { get; init; }
     /// <summary>True for executions the encoding does not model faithfully; no property is claimed for them.</summary>
     public required string Untrusted { get; init; }
     public required string Aborts { get; init; }
@@ -493,7 +515,7 @@ internal sealed class SymbolicEncoder
             }
             case SSort.Str:
             {
-                _s.EnsureStrNum();
+                _s.EnsureStrNum(v.Term);
                 var parsed = $"({Smt.Parsed} {v.Term})";
                 _s.Assert(Smt.IsFinite(parsed));
                 AbortsWhen($"(not ({Smt.Parses} {v.Term}))");
@@ -741,11 +763,8 @@ internal sealed class SymbolicEncoder
                 switch (args[0].Sort)
                 {
                     case SSort.Set: return SVal.Int(args[0].Card!);
-                    case SSort.Str:
-                        var n = Fresh(SSort.Int, "len"); // string contents are not modelled
-                        _s.Assert($"(bvsge {n.Term} {Smt.Zero})");
-                        return n;
-                    default: return SVal.Int("0");
+                    case SSort.Str: return SVal.Int(_s.StringLength(args[0].Term));
+                    default: return SVal.Int(Smt.Zero);
                 }
             case "min" or "max" when args.Count == 2:
             {
@@ -828,6 +847,9 @@ internal sealed class SymbolicEncoder
         public bool TryResolve(TunableExpr t, out string term) => _map.TryGetValue(t, out term!);
     }
 
+    private readonly Dictionary<string, SVal> _decisionTunables = new(StringComparer.Ordinal);
+    public IReadOnlyDictionary<string, SVal> DecisionTunables => _decisionTunables;
+
     private TunableBinding BindDecisionTunables(DecisionDecl dec)
     {
         var exprs = dec.Utility is not null
@@ -840,7 +862,10 @@ internal sealed class SymbolicEncoder
             var name = $"tunable!{DecisionId(dec.Name)}!{idx}";
             // Without an override the runtime uses the default (even if outside the range); overrides stay in [min, max].
             if (_s.DeclareGlobal(name, Smt.Fp))
+            {
                 _s.Assert($"(or (fp.eq {name} {Smt.Num(t.DefaultVal)}) (and (fp.geq {name} {Smt.Num(t.MinVal)}) (fp.leq {name} {Smt.Num(t.MaxVal)})))");
+                _decisionTunables.Add($"{dec.Name}#{idx}", SVal.Real(name));
+            }
             binding.Add(t, name);
             idx++;
         }
@@ -1100,6 +1125,7 @@ internal sealed class SymbolicEncoder
             Emits = ctx.Emits,
             Effects = ctx.Effects,
             Observables = ctx.Observables,
+            ReplayInputs = ctx.ReplayInputs,
             Untrusted = _s.Define($"{prefix}.untrusted", "Bool", Smt.Or(untrusted.Select(u => u.Cond)))
         };
     }
@@ -1117,6 +1143,7 @@ internal sealed class SymbolicEncoder
         public List<EmitSite> Emits { get; } = [];
         public List<EffectSite> Effects { get; } = [];
         public List<(string, SVal)> Observables { get; } = [];
+        public List<ReplayInput> ReplayInputs { get; } = [];
         public int Counter { get; set; }
     }
 
@@ -1196,6 +1223,7 @@ internal sealed class SymbolicEncoder
                 var j = FreshJudgment(jd, $"{ctx.Prefix}.{lj.VarName}");
                 next.Locals[lj.VarName] = j;
                 ctx.Observables.Add(($"judge {lj.JudgeName} -> {lj.VarName}", j));
+                ctx.ReplayInputs.Add(new(pc, lj, j));
                 return next;
             }
 
@@ -1228,6 +1256,7 @@ internal sealed class SymbolicEncoder
                 }
                 next.Locals[le.VarName] = result;
                 ctx.Observables.Add(($"extern {le.ExternName} -> {le.VarName}", result));
+                ctx.ReplayInputs.Add(new(pc, le, result));
                 return next;
             }
 
@@ -1250,7 +1279,9 @@ internal sealed class SymbolicEncoder
                     var result = FreshOfType(op.ReturnType, $"{ctx.Prefix}.{lc.VarName}");
                     next.Locals[lc.VarName] = result;
                     ctx.Observables.Add(($"call {lc.ToolName}.{lc.OpName} -> {lc.VarName}", result));
+                    ctx.ReplayInputs.Add(new(pc, lc, result));
                 }
+                else ctx.ReplayInputs.Add(new(pc, lc, null));
                 return next;
             }
 

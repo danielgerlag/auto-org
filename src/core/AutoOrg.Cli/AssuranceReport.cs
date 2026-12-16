@@ -40,6 +40,14 @@ internal static class AssuranceReport
         var coverage = cert.Coverage;
         var engines = cert.Engines ?? [];
         var properties = cert.Properties ?? [];
+        var invariants = properties.Count(p => p.Kind == "invariant" && !p.IsUnbounded);
+        var validated = properties.Count(p => p.Kind == "inductive_invariant" && p.IsValidatedUnboundedProof);
+        if (cert.Tier == ProofTiers.StrictFormal && invariants > 0 && validated < invariants)
+        {
+            var scope = validated == 0 ? "FINITE ONLY" : "PARTIAL UNBOUNDED SAFETY";
+            output.WriteLine($"  [SCOPE] {scope}: {validated}/{invariants} invariant(s) have fuzz-validated unbounded proofs. " +
+                "Use `require unbounded safety` in assurance to require all of them.");
+        }
         output.WriteLine($"  Coverage: {coverage.PropertiesProved}/{coverage.PropertiesChecked} bounded properties proved, " +
             $"{coverage.ExploredStates} states, {coverage.TransitionsExplored} transitions, " +
             $"{coverage.DecisionsProved}/{coverage.DecisionsTotal} decision table(s) universally proved, {coverage.DecisionsSkipped} skipped decision(s).");

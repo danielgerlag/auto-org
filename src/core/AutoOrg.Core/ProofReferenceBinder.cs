@@ -32,6 +32,21 @@ public static class ProofReferenceBinder
             if (verify.Bounds.TryGetValue(VerifyDecl.FairDeliveryPerKeyBound, out var delivery) && delivery is not [bool])
                 errors.Add(new Site(verify, verify.Name, $"verify '{verify.Name}'")
                     .Error($"'{VerifyDecl.FairDeliveryPerKeyBound}' requires exactly one Boolean (true or false)."));
+            var inputs = verify.InputRoutes(spec).ToLookup(e => e.MsgType, e => e.Target, StringComparer.Ordinal);
+            foreach (var message in spec.Messages.Where(m => inputs.Contains(m.Name)))
+            foreach (var field in message.Fields.Where(f => f.TypeName is "Int" or "Int64" or "Float" or "Double" or "Decimal"))
+            {
+                var names = inputs[message.Name].SelectMany(target =>
+                    verify.ExplicitKeyBound(spec, field, target) is { } keys ? new[] { keys } : new[] { field.Name, field.TypeName });
+                foreach (var name in names.Distinct(StringComparer.Ordinal))
+                {
+                    if (!verify.Bounds.TryGetValue(name, out var values)) continue;
+                    if (values.Any(value => !ExprEvaluator.IsNumeric(value) ||
+                        field.TypeName is "Int" or "Int64" && !double.IsInteger(ExprEvaluator.ToDouble(value))))
+                        errors.Add(new Site(verify, verify.Name, $"verify '{verify.Name}'")
+                            .Error($"bound '{name}' for {message.Name}.{field.Name} requires {field.TypeName} values."));
+                }
+            }
             foreach (var emit in verify.ExternalEmits)
             {
                 var site = new Site(emit, $"{verify.Name}.{emit.ExternalName}", $"verify '{verify.Name}' world_emit '{emit.ExternalName}'");

@@ -56,9 +56,10 @@ public static partial class OrgModelChecker
     {
         maxStates = IntBound(verify, "MaxStates", maxStates);
         if (maxStatesCap is int cap) maxStates = Math.Min(maxStates, cap);
+        if (maxStates <= 0)
+            return new VerificationReport(verify.Name, false, 0, 0, 0, $"StateLimitExceeded (maxStates={maxStates})", "StateLimitExceeded", null);
         var sw = System.Diagnostics.Stopwatch.StartNew();
-        var ctx = BuildContext(spec, verify);
-        ctx.MaxStates = maxStates;
+        var ctx = BuildContext(spec, verify, maxStates);
         ctx.Cov = coverage;
         // Discovery observes undeclared predicates. Preserve the original input domains, but don't
         // quotient away states that a new predicate might distinguish.
@@ -149,7 +150,7 @@ public static partial class OrgModelChecker
 
             List<Successor> successors;
             try { successors = Expand(ctx, curr); }
-            catch (AgentSpendException ex) { return Report(false, ex.Message, ex.Kind, null); }
+            catch (ExpansionException ex) { return Report(false, ex.Message, ex.Kind, null); }
             // A stop here is shorter than a missed deadline on an edge out of this BFS layer.
             if (curr.PendingResponses.Count > 0 && successors.All(s => s.FairClass < 0 && s.Failure is null))
             {
@@ -188,7 +189,7 @@ public static partial class OrgModelChecker
                 var fp = Fingerprint(ctx, reductions, s.Next, sb);
                 if (!graph.Index.TryGetValue(fp, out var ni))
                 {
-                    if (observe is not null && graph.Count >= maxStates)
+                    if (graph.Count >= maxStates)
                         return Report(false, $"StateLimitExceeded (maxStates={maxStates})", "StateLimitExceeded", null);
                     ni = graph.Add(fp, ci, s.FairClass);
                     observe?.Invoke(s.Next);

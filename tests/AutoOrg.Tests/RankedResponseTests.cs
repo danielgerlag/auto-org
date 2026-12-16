@@ -155,7 +155,10 @@ public sealed class RankedResponseTests
         Assert.True(OrgModelChecker.Verify(spec, spec.Verifications.Single()).Passed);
         var rank = Rank(source);
         Assert.True(rank.Holds, rank.Detail);
-        Assert.Equal(InductionStatus.Unknown, Rank(Source.Replace("{0, 3}", "{3.5}")).Status);
+        var invalid = AorgParser.Parse(Source.Replace("{0, 3}", "{3.5}"));
+        var error = Assert.Single(InductiveInvariantProver.Prove(invalid).Obligations);
+        Assert.Equal(("binding", InductionStatus.Unsupported), (error.Kind, error.Status));
+        Assert.Contains("Start.count", error.Detail);
     }
 
     [SmtSolverFact]

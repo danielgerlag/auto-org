@@ -59,7 +59,7 @@ Step 2 is checked by an SMT solver over a symbolic pre-state and a symbolic mess
 - **`Float`, `Double`, `Decimal` message fields, judge outputs, and tunables** use IEEE-754 doubles with round-to-nearest-even arithmetic. Mixed arithmetic promotes to doubles, and numeric `==` uses the runtime's `1e-9` tolerance.
 - **Integer defaults in floating-point state.** `total: Float = 0` starts as an `Int32`, unlike `total: Float = 0.0`. This also applies to `Double`, `Decimal`, and computed defaults. Comparisons and `total + 1.0` are supported. If `+` or `-` could instead use checked `Int32` arithmetic (for example `total + 1`), or `abs` could throw on `Int32.MinValue`, induction reports `UNSUPPORTED` rather than assuming double arithmetic. The same restriction follows the value through branches, decisions, `min`/`max`, and negation. Writes that could introduce an integer into a double-only state field are also unsupported.
 - **Non-finite and type errors.** Arithmetic can overflow to ±∞, but using ±∞ or NaN as a numeric operand is an evaluation error. Using a bool, set, or non-numeric string as a number is also an error. String literals parse the same way they do at runtime; other strings may or may not parse.
-- **Strings and unsupported types.** Strings are compared only for equality (contents produced by other functions are arbitrary). `Int64`, nullable, and `List<...>` values are not modelled, so obligations that read them are `UNSUPPORTED`.
+- **Strings and unsupported types.** Equal strings have equal `len`/`size`/`count`, only the empty string has length zero, and literal lengths count UTF-16 code units as in the .NET kernel. Other string contents can be abstract. `Int64`, nullable, and `List<...>` values are not modelled by induction, so obligations that read them are `UNSUPPORTED`.
 
 Trust assumptions, stated explicitly:
 
@@ -91,7 +91,9 @@ An invariant can be true but not inductive. `aorg prove` then prints a **counter
       invariant FiredOnlyWhenArmed_Lemma1: always forall m in Machine: m.fired implies m.locked
 ```
 
-If no strengthening exists, a symbolic bounded search from the initial state (unbounded payload values, `--depth` steps, default 3) decides whether the CTI is a **real bug**:
+If strengthening fails, the prover searches from the initial state (unbounded payload values, `--depth` steps, default 3). For actor invariants, it replays a candidate trace on `OrgStepKernel`, using concrete inputs and simulated effect results, without calling providers. Replay supplies type-correct values for unused fields outside the encoding. If an abstract numeric string fails replay, the prover retries with concrete spellings constrained by the comparisons and lengths. This limited retry can find a witness, never prove safety.
+
+Only a reproduced violation is reported as a **real bug**. This checks local actor turns, not end-to-end scheduling or whether a particular producer will send those messages. A symbolic trace that cannot be reproduced leaves reachability inconclusive, not proved:
 
 ```text
 [INDUCT] Gate.ApprovalAbove50: VIOLATED Real bug: reachable from the initial state in 1 step(s) with unbounded payload values.
