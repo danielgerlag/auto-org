@@ -36,7 +36,7 @@ Every keyed actor instance processes one turn at a time, so a state predicate `I
 1. it holds in the initial state (field defaults), and
 2. for every handler, `Inv(s) ∧ handler(s, msg) ⇒ Inv(s')`.
 
-Step 2 ranges over values of the declared field types. Defaults are not coerced at runtime, so a default outside its type (for example `n: Int = 1.5`, which starts as a double) makes the actor's obligations `UNSUPPORTED`; a whole-number default in a `Float`/`Double` field (`total: Float = 0`) is fine.
+Step 2 ranges over values of the declared field types. The kernel does not coerce state defaults or assignments. A default outside the encoded state space (for example `n: Int = 1.5`, which starts as a double) makes the actor's obligations `UNSUPPORTED`. An integer default in a floating-point field has special [numeric semantics](#numeric-and-type-semantics).
 
 Step 2 is checked by an SMT solver over a symbolic pre-state and a symbolic message. The encoding is generic, compiled directly from the handler bodies (`require`, assignments, `if`, `emit`, `decide`, `judge`, `call`, `extern`, `request_approval`, `escalate`, timers) with nothing specific to any example. It conservatively over-approximates runtime behaviour:
 
@@ -56,13 +56,14 @@ Step 2 is checked by an SMT solver over a symbolic pre-state and a symbolic mess
 ### Numeric and type semantics
 
 - **`Int` values** are 32-bit two's-complement bit-vectors. Both runtimes reject any incoming `Int` field that is not a 32-bit integer (`OrgValueTypeException` in .NET, `OrgValueTypeError` in Python). `int + int` is checked and overflows roll the turn back. Only subexpressions the runtime actually evaluates count, so `||`, `&&`, `implies`, and decision rows short-circuit as at runtime.
-- **`Float`, `Double`, `Decimal`, judge, and tunable values** are IEEE-754 doubles with round-to-nearest-even arithmetic. Mixed arithmetic promotes to doubles, and numeric `==` uses the runtime's `1e-9` tolerance.
+- **`Float`, `Double`, `Decimal` message fields, judge outputs, and tunables** use IEEE-754 doubles with round-to-nearest-even arithmetic. Mixed arithmetic promotes to doubles, and numeric `==` uses the runtime's `1e-9` tolerance.
+- **Integer defaults in floating-point state.** `total: Float = 0` starts as an `Int32`, unlike `total: Float = 0.0`. This also applies to `Double`, `Decimal`, and computed defaults. Comparisons and `total + 1.0` are supported. If `+` or `-` could instead use checked `Int32` arithmetic (for example `total + 1`), or `abs` could throw on `Int32.MinValue`, induction reports `UNSUPPORTED` rather than assuming double arithmetic. The same restriction follows the value through branches, decisions, `min`/`max`, and negation. Writes that could introduce an integer into a double-only state field are also unsupported.
 - **Non-finite and type errors.** Arithmetic can overflow to ±∞, but using ±∞ or NaN as a numeric operand is an evaluation error. Using a bool, set, or non-numeric string as a number is also an error. String literals parse the same way they do at runtime; other strings may or may not parse.
 - **Strings and unsupported types.** Strings are compared only for equality (contents produced by other functions are arbitrary). `Int64`, nullable, and `List<...>` values are not modelled, so obligations that read them are `UNSUPPORTED`.
 
 Trust assumptions, stated explicitly:
 
-- Message fields carry values of their declared types (`Int` fields hold 32-bit integers). The runtimes decode message and state values by declared type (sets arrive as sets, whole-number `Float`s as doubles), coerce messages emitted to `External` as well as actor-to-actor deliveries, and coerce agent emits to the declared schema.
+- Message fields carry values of their declared types (`Int` fields hold 32-bit integers). The runtimes decode messages and persisted state by declared type (sets arrive as sets, whole-number `Float`s as doubles), coerce messages emitted to `External` as well as actor-to-actor deliveries, and coerce agent emits to the declared schema. Message contracts cover both the raw integer in an actor's outbox and its floating-point representation on delivery.
 - Judge drivers return every declared question (values are unconstrained). Both runtimes coerce and range-check `extern fn` and pre-commit `call Tool.op` return values against their declared return type; an out-of-range or non-integer result for a declared `Int` fails the turn as a `RETURN_TYPE_VIOLATION` contract violation.
 
 Some inputs are handled conservatively instead of trusted:

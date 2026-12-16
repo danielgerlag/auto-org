@@ -429,6 +429,7 @@ public static class InductiveInvariantProver
 
         /// <summary>Messages some actor emits with arguments that do not match the declared fields.</summary>
         private readonly Dictionary<string, string> _illTyped = new(StringComparer.Ordinal);
+        private readonly HashSet<(string Message, string Field)> _boxedEmits = [];
 
         /// <summary>
         /// Every consumer proof assumes incoming payloads match their declared field types. That holds for agent emits
@@ -448,8 +449,12 @@ public static class InductiveInvariantProver
                         var pre = enc.FreshState(actor, "p");
                         var payload = enc.FreshPayload(_messages.GetValueOrDefault(h.MsgType), "m");
                         var run = enc.RunHandler(actor, h, pre, enc.Fresh(SSort.Str, "k"), payload, "true", "x", _ => enc.FreshState(actor, "y"));
-                        foreach (var e in run.Emits.Where(e => e.IllTyped is not null))
-                            _illTyped.TryAdd(e.MsgType, $"{actor.Name}: {e.IllTyped}");
+                        foreach (var e in run.Emits)
+                        {
+                            if (e.IllTyped is not null) _illTyped.TryAdd(e.MsgType, $"{actor.Name}: {e.IllTyped}");
+                            foreach (var (field, value) in e.Payload)
+                                if (value.Sort == SSort.Real && value.MayBeInt) _boxedEmits.Add((e.MsgType, field));
+                        }
                     }
                     catch (EncodingUnsupportedException ex)
                     {
@@ -1700,7 +1705,8 @@ public static class InductiveInvariantProver
                     Session.Reset(produceUnsatCores: false);
                     var script = new SmtScript();
                     var enc = new SymbolicEncoder(spec, script, UseArrayMaps);
-                    var msg = enc.FreshPayload(_messages.GetValueOrDefault(m), "m");
+                    // Contracts cover raw exports as well as delivered payloads; handlers see only the latter.
+                    var msg = enc.FreshPayload(_messages.GetValueOrDefault(m), "m", _boxedEmits);
                     foreach (var g in gs) script.Assert(enc.EncodeMessagePredicate(g.Contract.Predicate, g.Contract.QuantifierVar, msg));
                     var violation = Smt.Not(enc.EncodeMessagePredicate(a.Contract.Predicate, a.Contract.QuantifierVar, msg));
                     options.Artifacts?.Add("assumption", [subject], p.Name, script, [], violation);
