@@ -395,10 +395,12 @@ public static class RandomRuntimeWalker
                     else
                     {
                         for (int i = 0; i < 24; i++) candidates.Add(RandomValue(decl.ReturnType, decl.Name));
-                        if (decl.ReturnType is "Int" or "Float")
+                        if (decl.ReturnType is "Int" or "Int64" or "Float" or "Double" or "Decimal")
                             foreach (var arg in ee.NamedArgs.Values.Where(a => a is not null && ExprEvaluator.IsNumeric(a)))
                                 for (int d = -3; d <= 3; d++)
-                                    candidates.Add(decl.ReturnType == "Int" ? (int)(ExprEvaluator.ToDouble(arg) + d) : ExprEvaluator.ToDouble(arg) + d * 0.01);
+                                    candidates.Add(decl.ReturnType is "Int" or "Int64"
+                                        ? OrgValueTypes.Coerce(Math.Round(ExprEvaluator.ToDouble(arg)) + d, decl.ReturnType)
+                                        : ExprEvaluator.ToDouble(arg) + d * 0.01);
                     }
                     var ok = candidates.Where(v =>
                     {
@@ -458,13 +460,21 @@ public static class RandomRuntimeWalker
                     return ids[rng.Next(ids.Count)].ToString();
                 }
                 case "Int":
+                case "Int64":
                 {
                     if (r < 0.3) return rng.Next(-3, 4);
-                    if (r < 0.7 && m.NumPool.Count > 0) return (int)Math.Round(m.NumPool[rng.Next(m.NumPool.Count)]) + rng.Next(-2, 3);
+                    if (r < 0.7 && m.NumPool.Count > 0)
+                    {
+                        var near = Math.Round(m.NumPool[rng.Next(m.NumPool.Count)]) + rng.Next(-2, 3);
+                        if (type == "Int64" && near >= long.MinValue && near < (double)long.MaxValue) return (long)near;
+                        return (int)Math.Clamp(near, int.MinValue, int.MaxValue);
+                    }
                     if (r < 0.85) return rng.Next(-30, 31);
                     return rng.Next(-500, 501);
                 }
                 case "Float":
+                case "Double":
+                case "Decimal":
                 {
                     if (r < 0.5 && m.NumPool.Count > 0)
                         return Math.Round(m.NumPool[rng.Next(m.NumPool.Count)] + (rng.Next(5) - 2) * 0.005, 4);

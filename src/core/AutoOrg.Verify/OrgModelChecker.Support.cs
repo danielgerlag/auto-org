@@ -370,7 +370,8 @@ public static partial class OrgModelChecker
         VerifyDecl verify,
         ValueDomains domains,
         Dictionary<string, DecisionDecl> decisions,
-        Dictionary<string, JudgeDecl> judges)
+        Dictionary<string, JudgeDecl> judges,
+        int maxStates)
     {
         var result = new Dictionary<string, IReadOnlyDictionary<string, double>>(StringComparer.Ordinal);
         var activeByDec = CollectActiveDecisionTunables(spec)
@@ -480,7 +481,14 @@ public static partial class OrgModelChecker
             foreach (var jName in feedingJudges)
             {
                 if (!judges.TryGetValue(jName, out var jDecl)) { invariantAcrossAll = false; break; }
-                var cells = EnumerateJudgeEquivalenceCells(jDecl, spec, verify);
+                List<Dictionary<string, object?>> cells;
+                try { cells = EnumerateJudgeEquivalenceCells(jDecl, spec, verify, maxStates).ToList(); }
+                catch (ExpansionException)
+                {
+                    // Disable the optimization. Only a reachable call should consume the expansion budget.
+                    invariantAcrossAll = false;
+                    break;
+                }
                 HashSet<string>? baseline = null;
                 foreach (var assign in assignments)
                 {
@@ -606,10 +614,10 @@ public static partial class OrgModelChecker
     /// fallback values) when a provider call fails or a question cannot be answered, so each value cell is explored
     /// with both `status = "Ok"` and `status = "Uncertain"`.
     /// </summary>
-    internal static List<Dictionary<string, object?>> EnumerateJudgeEquivalenceCells(JudgeDecl judge, OrgSpec spec, VerifyDecl verify)
+    private static IEnumerable<Dictionary<string, object?>> EnumerateJudgeEquivalenceCells(JudgeDecl judge, OrgSpec spec, VerifyDecl verify, int maxStates)
     {
         var domains = ValueDomains.For(spec, verify);
-        var dims = new List<(string Name, List<object?> Values)>();
+        var dims = new List<(string Name, IReadOnlyList<object?> Values)> { ("status", JudgeStatusesFor(spec, verify)) };
         foreach (var q in judge.Questions)
         {
             switch (q)
@@ -640,21 +648,7 @@ public static partial class OrgModelChecker
             }
         }
 
-        var cells = JudgeStatusesFor(spec, verify).Select(s => new Dictionary<string, object?>(StringComparer.Ordinal) { ["status"] = s }).ToList();
-        foreach (var (name, vals) in dims)
-        {
-            var next = new List<Dictionary<string, object?>>();
-            foreach (var c in cells)
-            {
-                foreach (var v in vals)
-                {
-                    var copy = new Dictionary<string, object?>(c, StringComparer.Ordinal) { [name] = v };
-                    next.Add(copy);
-                }
-            }
-            cells = next;
-        }
-        return cells;
+        return EnumerateProduct(judge.Name, dims, maxStates);
     }
 
     /// <summary>Every `status` a runtime judge driver can return.</summary>
@@ -778,33 +772,46 @@ public static partial class OrgModelChecker
         }
     }
 
-    private static List<Dictionary<string, object?>> EnumerateMessagePayloads(
+    private static IEnumerable<Dictionary<string, object?>> EnumerateMessagePayloads(
         MsgDecl msg,
-        ValueDomains domains,
+        CheckerContext ctx,
         Dictionary<string, object?>? pinKeyFrom = null,
         string? targetActor = null)
     {
-        var list = new List<Dictionary<string, object?>> { new(StringComparer.Ordinal) };
+        var dims = new List<(string Name, IReadOnlyList<object?> Values)>();
         foreach (var f in msg.Fields)
         {
-            IReadOnlyList<object> domain;
             if (pinKeyFrom is not null && f.TypeName == "Id" && pinKeyFrom.TryGetValue(f.Name, out var pinned) && pinned is not null && pinned is not "")
-                domain = [pinned];
+                dims.Add((f.Name, [pinned]));
             else
-                domain = domains.MessageFieldDomain(msg, f, targetActor);
-
-            var next = new List<Dictionary<string, object?>>();
-            foreach (var partial in list)
-            {
-                foreach (var v in domain)
-                {
-                    var copy = new Dictionary<string, object?>(partial, StringComparer.Ordinal) { [f.Name] = v };
-                    next.Add(copy);
-                }
-            }
-            list = next;
+                dims.Add((f.Name, ctx.Domains.MessageFieldDomain(msg, f, targetActor)));
         }
-        return list;
+        return EnumerateProduct(msg.Name, dims, ctx.MaxStates);
+    }
+
+    private static IEnumerable<Dictionary<string, object?>> EnumerateProduct(string name,
+        IReadOnlyList<(string Name, IReadOnlyList<object?> Values)> dims, int limit)
+    {
+        int product = 1;
+        foreach (var (_, values) in dims)
+        {
+            if (values.Count == 0) yield break;
+            if (product > limit / values.Count)
+                throw new ExpansionException($"Payload branching for '{name}' exceeded MaxStates={limit}.");
+            product *= values.Count;
+        }
+
+        // Iterate the product in declaration order without building all the intermediate prefixes.
+        var indices = new int[dims.Count];
+        for (int n = 0; n < product; n++)
+        {
+            var payload = new Dictionary<string, object?>(dims.Count, StringComparer.Ordinal);
+            for (int i = 0; i < dims.Count; i++)
+                payload[dims[i].Name] = dims[i].Values[indices[i]];
+            yield return payload;
+            for (int i = indices.Length - 1; i >= 0 && ++indices[i] == dims[i].Values.Count; i--)
+                indices[i] = 0;
+        }
     }
 
     /// <summary>Correlation key a world input addresses: the target actor's key, else the payload's `Id` fields.</summary>

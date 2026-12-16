@@ -12,6 +12,241 @@ public sealed class ModelCheckerKernelTests
 {
     private static OrgSpec Parse(string src) => AorgParser.Parse(src);
 
+    internal const string FilteredTags = """
+        org Registry {
+          msg Add(id: Id, tag: Str, serial: Int64)
+          actor A keyed_by(id: Id) {
+            state { tags: Set<Str> = {} }
+            on m: Add from Env { require non_empty(m.tag) tags += m.tag }
+          }
+          verify V {
+            bounds { MaxWorldInputsPerKey: {3} MaxMailboxes: {3} }
+            world_emit Env : Add -> A
+            invariant Capacity: always forall a in A: size(a.tags) <= 2
+          }
+        }
+        """;
+
+    [Theory]
+    [InlineData("non_empty(m.tag)")]
+    [InlineData("m.tag != \"reserved\" && m.tag != \"str_0\"")]
+    public void SetCapacity_RequiresEnoughDistinctValuesAfterFiltering(string guard)
+    {
+        var spec = Parse(FilteredTags.Replace("non_empty(m.tag)", guard));
+        var verify = spec.Verifications.Single();
+        var result = OrgModelChecker.Verify(spec, verify, failOnVacuity: true);
+        Assert.Equal("Capacity", result.ViolatedProperty);
+        Assert.Equal(6, result.CounterexampleTrace!.Count);
+        Assert.False(ProofCertifier.Certify(spec).Passed);
+        if (TlcRunner.IsAvailable())
+            Assert.Equal("Capacity", TlcRunner.VerifyOrgSpec(spec, verify, workers: 1).Counterexample?.AorgProperty);
+    }
+
+    [Fact]
+    public void Bounds_IgnoreSameNamedFieldsOnDeterministicOutputs()
+    {
+        var spec = Parse("""
+            org Collision {
+              msg Input(id: Id, value: Str)
+              msg Output(id: Id, value: Int)
+              actor A keyed_by(id: Id) {
+                state { hit: Bool = false }
+                on m: Input from Env { hit = m.value == "" emit Output(m.id, 42) -> External }
+              }
+              verify V {
+                bounds { AutoDomains: {false} value: {"known"} }
+                world_emit Env : Input -> A
+                invariant Safe: always forall a in A: !a.hit
+              }
+            }
+            """);
+        Assert.DoesNotContain(StaticAnalyzer.Analyze(spec), d => d.Severity == "ERROR");
+        Assert.True(OrgModelChecker.Verify(spec, spec.Verifications.Single()).Passed);
+    }
+
+    [Theory]
+    [InlineData("value: {1.5} Keys_A: {2}", true)]
+    [InlineData("value: {2} Keys_A: {1.5}", false)]
+    public void NumericKeyValidation_UsesTheTargetActorOverride(string bounds, bool valid)
+    {
+        var spec = Parse($$"""
+            org Keys {
+              msg Input(value: Int)
+              actor A keyed_by(value: Int) {
+                state { hit: Bool = false }
+                on m: Input from Env { hit = m.value != 2 }
+              }
+              verify V {
+                bounds { {{bounds}} }
+                world_emit Env : Input -> A
+                invariant Safe: always forall a in A: !a.hit
+              }
+            }
+            """);
+        var result = OrgModelChecker.Verify(spec, spec.Verifications.Single());
+        Assert.Equal(valid, result.Passed);
+        if (!valid) Assert.Contains("Keys_A", result.ViolatedProperty);
+    }
+
+    [Theory]
+    [InlineData("result == x + 1", false)]
+    [InlineData("x == 2147483647 || result == x + 1", true)]
+    public void ExternOverflow_OnlyFailsWhenThePostconditionEvaluatesTheOffset(string ensures, bool safe)
+    {
+        var spec = Parse($$"""
+            org Boundary {
+              msg Input(id: Id, x: Int)
+              extern fn next(x: Int) -> Int ensures {{ensures}}
+              actor A keyed_by(id: Id) {
+                state { hit: Bool = false }
+                on m: Input from Env { let r = extern next(m.x) hit = m.x != 2147483647 && m.x + 1 < m.x }
+              }
+              verify V {
+                bounds { MaxWorldInputsPerKey: {1} }
+                world_emit Env : Input -> A
+                invariant Safe: always forall a in A: !a.hit
+              }
+            }
+            """);
+        var result = OrgModelChecker.Verify(spec, spec.Verifications.Single());
+        Assert.Equal(safe, result.Passed);
+        if (safe) return;
+        Assert.Equal("ContractViolation", result.FailureKind);
+        Assert.StartsWith("EVAL_ERROR:", result.ViolatedProperty);
+        Assert.Contains("next", result.ViolatedProperty);
+        Assert.Equal(2, result.CounterexampleTrace!.Count);
+    }
+
+    private static OrgSpec Probe(string fields, string condition, string bounds = "") => Parse($$"""
+        org Probe {
+          msg Input(id: Id, {{fields}})
+          actor A keyed_by(id: Id) {
+            state { hit: Bool = false }
+            on m: Input from Env { hit = {{condition}} }
+          }
+          verify V {
+            bounds { Id: {"K1"} MaxWorldInputsPerKey: {1} {{bounds}} }
+            world_emit Env : Input -> A
+            invariant Safe: always forall a in A: !a.hit
+          }
+        }
+        """);
+
+    [Theory]
+    [InlineData("x: Int, y: Int", "0 < m.x && m.x < m.y && m.y < 10")]
+    [InlineData("x: Int, y: Int, z: Int", "m.x < m.y && m.y < m.z")]
+    [InlineData("x: Float, y: Float", "0 < m.x && m.x < m.y && m.y < 10")]
+    [InlineData("x: Str, y: Str", "len(m.x) == 1 && len(m.y) == 1 && m.x != m.y")]
+    [InlineData("x: Int, y: Int", "m.x > 0 && m.y > 0 && m.x + m.y == 10")]
+    [InlineData("x: Int, y: Int", "m.x > 2 && m.y > 2 && m.x + m.y == 10")]
+    [InlineData("x: Double", "m.x == 42")]
+    [InlineData("x: Decimal", "m.x > 10")]
+    [InlineData("x: Int64", "m.x == 42")]
+    [InlineData("x: Int64", "m.x > 3000000000.0", false)]
+    public void DerivedInputs_ReachJointAndTypedWitnesses(string fields, string condition, bool tlcRepresentable = true)
+    {
+        var spec = Probe(fields, condition);
+        var verify = spec.Verifications.Single();
+        var report = OrgModelChecker.Verify(spec, verify);
+        Assert.Equal("Safe", report.ViolatedProperty);
+        Assert.Equal(2, report.CounterexampleTrace!.Count);
+        if (fields is "x: Double" or "x: Decimal" or "x: Int64")
+        {
+            var input = spec.Messages.Single();
+            Assert.All(new BruteForceDomains(spec, verify).MessageFieldDomain(input, input.Fields[1]),
+                value => Assert.True(ExprEvaluator.IsNumeric(value)));
+        }
+        if (!TlcRunner.IsAvailable()) return;
+        var tlc = TlcRunner.VerifyOrgSpec(spec, verify, workers: 1);
+        if (!tlcRepresentable)
+            Assert.Contains("32-bit", tlc.BackendError);
+        else
+        {
+            Assert.Null(tlc.BackendError);
+            Assert.Equal("Safe", tlc.Counterexample?.AorgProperty);
+        }
+    }
+
+    [Fact]
+    public void DerivedInputs_CrossSetCardinalityWithRepeatedDistinctValues()
+    {
+        var spec = Parse("""
+            org Tags {
+              msg Add(id: Id, tag: Str)
+              actor Registry keyed_by(id: Id) {
+                state { tags: Set<Str> = {} }
+                on m: Add from Env { tags += m.tag }
+              }
+              verify V {
+                bounds { MaxWorldInputsPerKey: {5} MaxMailboxes: {5} }
+                world_emit Env : Add -> Registry
+                invariant Capacity: always forall r in Registry: size(r.tags) <= 4
+              }
+            }
+            """);
+        var report = OrgModelChecker.Verify(spec, spec.Verifications.Single());
+        Assert.Equal("Capacity", report.ViolatedProperty);
+        Assert.Equal(10, report.CounterexampleTrace!.Count);
+        if (TlcRunner.IsAvailable())
+            Assert.Equal("Capacity", TlcRunner.VerifyOrgSpec(spec, spec.Verifications.Single(), workers: 1).Counterexample?.AorgProperty);
+    }
+
+    [Fact]
+    public void DerivedInputs_CheckOverflowWithoutSilentlyTruncatingFractionalBounds()
+    {
+        var spec = Probe("x: Int", "m.x + 1 < m.x");
+        Assert.StartsWith("EVAL_ERROR", OrgModelChecker.Verify(spec, spec.Verifications.Single()).ViolatedProperty);
+        var invalid = Probe("x: Int", "m.x != m.x", "x: {1.5}");
+        Assert.Contains(StaticAnalyzer.Analyze(invalid), d => d.Severity == "ERROR" && d.Message.Contains("Input.x"));
+        Assert.False(OrgModelChecker.Verify(invalid, invalid.Verifications.Single()).Passed);
+    }
+
+    [Fact]
+    public void StateBudget_AppliesWithinOneWorldExpansion()
+    {
+        var spec = Probe(string.Join(", ", Enumerable.Range(1, 16).Select(i => $"b{i}: Bool")), "m.b1", "MaxStates: {100}");
+        var report = OrgModelChecker.Verify(spec, spec.Verifications.Single());
+        Assert.Equal("StateLimitExceeded", report.FailureKind);
+        Assert.InRange(report.ExploredStates, 1, 100);
+        Assert.False(report.ExploredAllStates);
+    }
+
+    [Fact]
+    public void StateBudget_StopsAtTheLimitAcrossSmallerExpansions()
+    {
+        var spec = Probe("b1: Bool, b2: Bool", "m.b1 && !m.b1");
+        var report = OrgModelChecker.Verify(spec, spec.Verifications.Single(), maxStatesCap: 4);
+        Assert.Equal("StateLimitExceeded", report.FailureKind);
+        Assert.Equal(4, report.ExploredStates);
+    }
+
+    [Fact]
+    public void StateBudget_RejectsOversizedJudgeProductBeforeEvaluatingIt()
+    {
+        var spec = Parse("""
+            org Questions {
+              msg Check(id: Id)
+              judge Review(text: Str) {
+                model: decision_tier("fast")
+                questions { first: noul("first") second: noul("second") third: noul("third") }
+              }
+              actor A keyed_by(id: Id) {
+                state { done: Bool = false }
+                on m: Check from Env { let j = judge Review(m.id) done = true }
+              }
+              verify V {
+                bounds { MaxStates: {5} MaxWorldInputsPerKey: {1} }
+                world_emit Env : Check -> A
+                invariant Idle: always forall a in A: !a.done
+              }
+            }
+            """);
+        var report = OrgModelChecker.Verify(spec, spec.Verifications.Single());
+        Assert.Equal("StateLimitExceeded", report.FailureKind);
+        Assert.Contains("Review", report.ViolatedProperty);
+        Assert.Null(report.CounterexampleTrace);
+    }
+
     private static string Pipeline(int cap = 1) => $$"""
         org KeyPipeline version "0.1.0" {
           msg Start(id: Id, amount: Int)

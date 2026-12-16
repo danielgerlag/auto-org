@@ -71,6 +71,8 @@ The policy is part of the IR, contract and law hashes. Changing it requires rede
 
 ### When is a proof `strict_formal`?
 
+`--strict` requires exhaustive **finite** evidence. Even with `--backend induction`, a completed solver run can leave an invariant unproved. The CLI marks invariant coverage `FINITE ONLY` when none has a validated unbounded proof and `PARTIAL UNBOUNDED SAFETY` when only some do. Use `assurance Production { require unbounded safety }` to reject both cases.
+
 The tier is derived, never chosen. A certificate is `strict_formal` only when every rule below holds. Runtimes re-check these rules from the signed fields (`.NET` `ProofCertificate.StrictFormalBlockers`, Python `strict_formal_blockers`), so a trusted signer can't sign its way past them:
 
 | Rule | Why |

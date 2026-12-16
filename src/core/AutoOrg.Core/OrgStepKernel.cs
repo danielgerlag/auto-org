@@ -607,6 +607,28 @@ public sealed class OrgStepKernel
             return _terminalOutcome = new Committed(_draft, _outbox, _decisionTraces, toReplay);
         }
 
+        internal ContractViolation? CheckExternResult(ExternFnDecl decl, ref object? result)
+        {
+            try
+            {
+                result = OrgValueTypes.CoerceReturnValue($"extern fn '{decl.Name}'", decl.ReturnType, result);
+                if (decl.Ensures is null) return null;
+                var env = new Dictionary<string, object?>(_pendingExternArgs!, StringComparer.Ordinal) { ["result"] = result };
+                return ExprEvaluator.ToBool(ExprEvaluator.Evaluate(decl.Ensures, env, _kernel._tunableOverrides))
+                    ? null
+                    : new ContractViolation("ENSURES_VIOLATION",
+                        $"extern fn '{decl.Name}' violated ensures postcondition with result='{result}'; draft state rolled back.");
+            }
+            catch (OrgValueTypeException ex)
+            {
+                return new ContractViolation("RETURN_TYPE_VIOLATION", ex.Message);
+            }
+            catch (Exception ex) when (ex is InvalidOperationException or OverflowException)
+            {
+                return new ContractViolation("EVAL_ERROR", $"Error evaluating `ensures` for extern fn '{decl.Name}': {ex.Message}");
+            }
+        }
+
         public StepOutcome Resume(int continuationId, object? effectResult)
         {
             if (_pendingContinuationId != continuationId)
@@ -614,28 +636,10 @@ public sealed class OrgStepKernel
 
             if (_pendingExternCheck is { } extDecl)
             {
-                try
-                {
-                    effectResult = OrgValueTypes.CoerceReturnValue($"extern fn '{extDecl.Name}'", extDecl.ReturnType, effectResult);
-                }
-                catch (OrgValueTypeException ex)
+                if (CheckExternResult(extDecl, ref effectResult) is { } failure)
                 {
                     ClearPending();
-                    return _terminalOutcome = new ContractViolation("RETURN_TYPE_VIOLATION", ex.Message);
-                }
-
-                if (extDecl.Ensures is not null)
-                {
-                    var checkEnv = new Dictionary<string, object?>(_pendingExternArgs!, StringComparer.Ordinal)
-                    {
-                        ["result"] = effectResult
-                    };
-                    if (!ExprEvaluator.ToBool(ExprEvaluator.Evaluate(extDecl.Ensures, checkEnv, _kernel._tunableOverrides)))
-                    {
-                        ClearPending();
-                        return _terminalOutcome = new ContractViolation("ENSURES_VIOLATION",
-                            $"extern fn '{extDecl.Name}' violated ensures postcondition with result='{effectResult}'; draft state rolled back.");
-                    }
+                    return _terminalOutcome = failure;
                 }
             }
             else if (_pendingToolCheck is { } toolCheck)

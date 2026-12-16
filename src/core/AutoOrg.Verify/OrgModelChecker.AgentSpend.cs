@@ -4,11 +4,6 @@ namespace AutoOrg.Verify;
 
 public static partial class OrgModelChecker
 {
-    internal sealed class AgentSpendException(string message, string kind = "StateLimitExceeded") : Exception(message)
-    {
-        public string Kind { get; } = kind;
-    }
-
     internal readonly record struct AgentSpend(decimal Total, int Calls, int Parent, string Tool, ToolOpDecl? Op)
     {
         public double Usd => (double)Total;
@@ -34,7 +29,7 @@ public static partial class OrgModelChecker
             if (op is null) continue;
             if (!double.IsFinite(tool.CostUsd) || tool.CostUsd >= (double)decimal.MaxValue
                 || Math.Round(tool.CostUsd, 6) != tool.CostUsd || (double)(decimal)tool.CostUsd != tool.CostUsd)
-                throw new AgentSpendException($"Agent '{agent.Name}' tool '{tool.Name}' cost cannot be represented exactly at six decimal places.", "Unsupported");
+                throw new ExpansionException($"Agent '{agent.Name}' tool '{tool.Name}' cost cannot be represented exactly at six decimal places.", "Unsupported");
             prices.TryAdd((decimal)tool.CostUsd, (tool.Name, op));
         }
 
@@ -46,16 +41,16 @@ public static partial class OrgModelChecker
             foreach (var (price, call) in prices)
             {
                 if (++extensions > maxExtensions)
-                    throw new AgentSpendException($"Agent '{agent.Name}' tool spend exceeded {maxExtensions} price combinations.");
+                    throw new ExpansionException($"Agent '{agent.Name}' tool spend exceeded {maxExtensions} price combinations.");
                 if (price > decimal.MaxValue - parent.Total)
-                    throw new AgentSpendException($"Agent '{agent.Name}' tool spend is outside the supported numeric range.", "Unsupported");
+                    throw new ExpansionException($"Agent '{agent.Name}' tool spend is outside the supported numeric range.", "Unsupported");
                 decimal total = parent.Total + price;
                 if (total - price != parent.Total || total - parent.Total != price
                     || (double)total >= (double)decimal.MaxValue || (decimal)(double)total != total)
-                    throw new AgentSpendException($"Agent '{agent.Name}' tool spend cannot be represented exactly.", "Unsupported");
+                    throw new ExpansionException($"Agent '{agent.Name}' tool spend cannot be represented exactly.", "Unsupported");
                 if (!seen.Add(total)) continue;
                 if (spends.Count >= limit)
-                    throw new AgentSpendException($"Agent '{agent.Name}' tool spend exceeded {limit} distinct totals.");
+                    throw new ExpansionException($"Agent '{agent.Name}' tool spend exceeded {limit} distinct totals.");
                 spends.Add(new(total, parent.Calls + 1, i, call.Tool, call.Op));
             }
         }
@@ -67,7 +62,7 @@ public static partial class OrgModelChecker
     {
         List<AgentSpend> spends;
         try { spends = AgentToolSpends(agent, spec, int.MaxValue); }
-        catch (AgentSpendException) { return null; }
+        catch (ExpansionException) { return null; }
         int i = spends.FindIndex(s => s.Usd == usd);
         if (i < 0) return null;
         var calls = new List<(string Tool, ToolOpDecl Op)>();
