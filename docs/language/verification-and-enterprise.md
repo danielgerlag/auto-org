@@ -88,7 +88,7 @@ Both the BFS checker and the TLA+ emitter assume weak fairness for the same clas
 - `drop(A)`: discarding a message addressed to `A` that none of its handlers accept.
 - `agent(G)`: a step of agent `G`.
 - `role(R)`: resolving (approve, reject or SLA-escalate) a pending approval assigned to role `R`.
-- `world(i)`: the inputs of the `i`-th `world_emit` declaration; the per-key caps keep them finite.
+- `world(i)`: the inputs of the `i`-th `world_emit` declaration. While the mailbox has room and the declaration has budget, it can send again. Fairness applies to the declaration, not to individual payloads: the same value can use the entire budget.
 
 Losing an ephemeral timer is not fair, so a property that needs a timer to fire can fail. Use a reminder when it must fire.
 
@@ -106,7 +106,7 @@ Values you list for a message field are **added** to the derived domain; they ca
 | `<tool op>` / `<extern fn>` | derived | Exact return values for that tool op or extern function. |
 | `MaxMailboxes` | `4` | Pending messages (a multiset: identical messages count separately). World inputs and approvals wait while it's full; an actor, timer, reminder or agent step that exceeds it fails with `MailboxLimitExceeded`. |
 | `MaxAgentSteps` | `4` | Agent steps per correlation before the harness escalates. |
-| `MaxWorldInputsPerKey` | `2` | `world_emit` inputs one correlation key can receive per `world_emit`. |
+| `MaxWorldInputsPerKey` | `2` | Total inputs per `world_emit` declaration and key, including repeats. The key is the target actor's instance key or, for an agent, the tuple of `Id` fields (one shared budget if there are none). |
 | `MaxAgentEmitsPerActivation` | `2` | Messages one agent activation may emit before it finishes. |
 | `SymmetryReduction` | `true` | Explore states that differ only by renaming interchangeable `Id` values once (applied only when sound). |
 | `PartialOrderReduction` | `true` | Skip redundant interleavings of independent correlation keys in safety-only checks (applied only when sound). |

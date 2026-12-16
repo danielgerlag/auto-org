@@ -49,27 +49,22 @@ public static partial class OrgModelChecker
     /// <summary>A reentrant actor turn parked at a pre-commit effect while other turns interleave.</summary>
     private sealed record SuspendedTurn(OrgStepKernel.TurnSession Session, NeedPreCommitEffect Pending, string PendingKind, string PendingName);
 
-    /// <summary>A `world_emit` input that already fired: which declaration, the key group it counts against, its payload.</summary>
-    private sealed class FiredInput : IEquatable<FiredInput>
+    /// <summary>One input budget. Keep agent Id tuples ordered and individually renameable under symmetry.</summary>
+    private sealed class WorldInputGroup(int declaration, string[] keys) : IEquatable<WorldInputGroup>
     {
-        public int Ext { get; }
-        public string Group { get; }
-        public Dictionary<string, object?> Payload { get; }
-        private readonly string _tag;
+        public int Declaration { get; } = declaration;
+        public string[] Keys { get; } = keys;
 
-        public FiredInput(int ext, string group, Dictionary<string, object?> payload)
+        public bool Equals(WorldInputGroup? other) =>
+            other is not null && Declaration == other.Declaration && Keys.AsSpan().SequenceEqual(other.Keys);
+        public override bool Equals(object? obj) => Equals(obj as WorldInputGroup);
+        public override int GetHashCode()
         {
-            Ext = ext;
-            Group = group;
-            Payload = payload;
-            var sb = new StringBuilder();
-            AppendMap(sb, payload, null);
-            _tag = sb.ToString();
+            var hash = new HashCode();
+            hash.Add(Declaration);
+            foreach (var key in Keys) hash.Add(key);
+            return hash.ToHashCode();
         }
-
-        public bool Equals(FiredInput? other) => other is not null && other.Ext == Ext && other._tag == _tag;
-        public override bool Equals(object? obj) => Equals(obj as FiredInput);
-        public override int GetHashCode() => HashCode.Combine(Ext, _tag);
     }
 
     /// <summary>
@@ -94,7 +89,7 @@ public static partial class OrgModelChecker
         private ImmutableHashSet<ScheduledTick> _reminders = [];
         private ImmutableDictionary<TickCounter, int> _tickCounts = ImmutableDictionary<TickCounter, int>.Empty;
         private ImmutableList<SuspendedTurn> _suspended = [];
-        private ImmutableHashSet<FiredInput> _fired = [];
+        private ImmutableDictionary<WorldInputGroup, int> _worldCounts = ImmutableDictionary<WorldInputGroup, int>.Empty;
         private ImmutableHashSet<Escalation> _escalations = [];
         private string? _tailRendered;
         public ImmutableList<PendingApproval> Approvals { get => _approvals; set { _approvals = value; _tailRendered = null; } }
@@ -102,7 +97,7 @@ public static partial class OrgModelChecker
         public ImmutableHashSet<ScheduledTick> ActiveReminders { get => _reminders; set { _reminders = value; _tailRendered = null; } }
         public ImmutableDictionary<TickCounter, int> RepeatingTickCounts { get => _tickCounts; set { _tickCounts = value; _tailRendered = null; } }
         public ImmutableList<SuspendedTurn> SuspendedTurns { get => _suspended; set { _suspended = value; _tailRendered = null; } }
-        public ImmutableHashSet<FiredInput> FiredWorldInputs { get => _fired; set { _fired = value; _tailRendered = null; } }
+        public ImmutableDictionary<WorldInputGroup, int> WorldCounts { get => _worldCounts; set { _worldCounts = value; _tailRendered = null; } }
         public ImmutableHashSet<Escalation> Escalations { get => _escalations; set { _escalations = value; _tailRendered = null; } }
         public int AgentStepCount { get; set; }
         public double CorrelationCostUsd { get; set; }
@@ -142,7 +137,7 @@ public static partial class OrgModelChecker
                 ActiveReminders = ActiveReminders,
                 RepeatingTickCounts = RepeatingTickCounts,
                 SuspendedTurns = SuspendedTurns,
-                FiredWorldInputs = FiredWorldInputs,
+                WorldCounts = WorldCounts,
                 Escalations = Escalations,
                 PendingResponses = PendingResponses,
                 Prerequisites = Prerequisites,
@@ -254,16 +249,16 @@ public static partial class OrgModelChecker
                     }
                     AppendSorted(tb, items);
                 }
-                if (FiredWorldInputs.Count > 0)
+                if (WorldCounts.Count > 0)
                 {
                     tb.Append("|W:");
                     items.Clear();
-                    foreach (var f in FiredWorldInputs)
+                    foreach (var (group, count) in WorldCounts)
                     {
                         item.Clear();
-                        item.Append(f.Ext).Append('@');
-                        AppendString(item, f.Group, map);
-                        AppendMap(item, f.Payload, map);
+                        item.Append(group.Declaration).Append('@');
+                        foreach (var key in group.Keys) AppendString(item, key, map);
+                        item.Append('=').Append(count);
                         items.Add(item.ToString());
                     }
                     AppendSorted(tb, items);

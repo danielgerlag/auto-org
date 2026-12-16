@@ -131,6 +131,113 @@ public sealed class FormalProofSoundnessTests
     }
 
     [Fact]
+    public async Task RepeatedWorldInput_UsesFreshEnvelopesUpToTheCap_InBfsTlcAndReplay()
+    {
+        foreach (int cap in new[] { 1, 2 })
+        {
+            var source = $$"""
+                org Repeat version "1.0" {
+                  msg Ping(id: Id)
+                  actor A keyed_by(id: Id) {
+                    state { n: Int = 0 }
+                    on p: Ping from Client { n = n + 1 }
+                  }
+                  verify V {
+                    bounds { Id: {"K"} MaxWorldInputsPerKey: { {{cap}} } }
+                    world_emit Client : Ping -> A
+                    invariant Once: always forall a in A: a.n <= 1
+                  }
+                }
+                """;
+            var spec = AorgParser.Parse(source);
+            var verify = spec.Verifications.Single();
+            var bfs = OrgModelChecker.Verify(spec, verify);
+            Assert.Equal(cap == 1, bfs.Passed);
+            if (cap == 2)
+            {
+                Assert.Equal("Once", bfs.ViolatedProperty);
+                var inputs = bfs.CounterexampleTrace!.Select(s => s.Event).OfType<WorldInputEvent>().ToList();
+                Assert.Equal(2, inputs.Count);
+                Assert.All(inputs, w => Assert.Equal("K", w.Message.Payload["id"]));
+                var scenario = CounterexampleScenario.FromReport(bfs, spec.Name, null, source);
+                var replay = await CounterexampleReplayer.ReplayAsync(spec, CounterexampleScenario.FromJson(scenario.ToJson()));
+                Assert.True(replay.Reproduced, replay.Describe());
+                Assert.Empty(replay.Divergences);
+            }
+
+            if (!TlcRunner.IsAvailable()) continue;
+            foreach (bool typed in new[] { false, true })
+            {
+                var tlc = TlcRunner.VerifyOrgSpec(spec, verify, workers: 1, snowcatTyped: typed);
+                Assert.Null(tlc.BackendError);
+                Assert.Equal(bfs.Passed, tlc.Passed);
+                if (cap == 2)
+                {
+                    Assert.Equal("Once", tlc.Counterexample?.AorgProperty);
+                    Assert.Equal(2, tlc.Counterexample!.Steps.Count(s => s.Principal == "World:Client"));
+                }
+            }
+        }
+    }
+
+    [Fact]
+    public void WorldFairness_ExhaustsEachDeclarationAndKey_ButDoesNotForceDistinctValues()
+    {
+        const string src = """
+            org Inputs version "1.0" {
+              msg Ping(id: Id, mark: Bool)
+              actor A keyed_by(id: Id) {
+                state { n: Int = 0 marked: Bool = false }
+                on p: Ping from Client | Other { n = n + 1 if p.mark { marked = true } }
+              }
+              verify V {
+                bounds { Id: {"K1", "K2"} MaxWorldInputsPerKey: {2} MaxMailboxes: {1} }
+                world_emit Client : Ping -> A
+                world_emit Other : Ping -> A
+                invariant Cap: always forall a in A: a.n <= 4
+                temporal Full: eventually forall a in A: a.n == 4
+              }
+            }
+            """;
+        AssertBfsAndTlc(src, expectedSafe: true);
+        var spec = AorgParser.Parse(src.Replace("a.n == 4", "a.marked"));
+        var verify = spec.Verifications.Single();
+        var report = OrgModelChecker.Verify(spec, verify);
+        Assert.Equal("TemporalLiveness", report.FailureKind);
+        Assert.Equal("Full", report.ViolatedProperty);
+        if (TlcRunner.IsAvailable())
+            Assert.Equal("Full", TlcRunner.VerifyOrgSpec(spec, verify).Counterexample?.AorgProperty);
+    }
+
+    [Fact]
+    public void RepeatedWorldInput_TwoIdenticalParkedTurnsMustBothResume()
+    {
+        var spec = AorgParser.Parse("""
+            org Parked version "1.0" {
+              msg Ping(id: Id)
+              tool Probe { effect: read_only op check(id: Id) -> Bool }
+              reentrant actor A keyed_by(id: Id) {
+                state { n: Int = 0 }
+                on p: Ping from Client { call Probe.check(p.id) n = n + 1 }
+              }
+              verify V {
+                bounds { Id: {"K"} MaxWorldInputsPerKey: {2} }
+                world_emit Client : Ping -> A
+                temporal Both: eventually forall a in A: a.n == 2
+              }
+            }
+            """);
+        var verify = spec.Verifications.Single();
+        Assert.True(OrgModelChecker.Verify(spec, verify).Passed);
+        if (!TlcRunner.IsAvailable()) return;
+        foreach (bool typed in new[] { false, true })
+        {
+            var tlc = TlcRunner.VerifyOrgSpec(spec, verify, snowcatTyped: typed);
+            Assert.True(tlc.Passed, tlc.BackendError ?? tlc.RawOutput);
+        }
+    }
+
+    [Fact]
     public void WorldEmitExploresAllPayloadsAndKeys_CatchingMultiKeyBudgetAndRaceBugs()
     {
         const string multiKeyCostBug = """
@@ -255,7 +362,7 @@ public sealed class FormalProofSoundnessTests
         Assert.True(replay.Reproduced, replay.Describe());
         Assert.Empty(replay.Divergences);
 
-        const string safeProbe = """
+        const string stickyFlags = """
             org ScoreConfidenceSafe version "1.0" {
               msg Sub(id: Id, txt: Str)
               judge SevJ(txt: Str) {
@@ -285,7 +392,9 @@ public sealed class FormalProofSoundnessTests
               }
             }
             """;
-        AssertBfsAndTlc(safeProbe, expectedSafe: true);
+        // Two answers for the same submission can otherwise set both sticky flags.
+        AssertBfsAndTlc(stickyFlags, expectedSafe: false, expectedViolation: "NeverAutoApproveOnLowConfidence");
+        AssertBfsAndTlc(stickyFlags.Replace("let j = judge", "require !auto_approved && !low_conf_seen let j = judge"), expectedSafe: true);
     }
 
     [Fact]
@@ -298,6 +407,7 @@ public sealed class FormalProofSoundnessTests
               actor A keyed_by(id: Id) {
                 state { tags: Set<Str> = {} }
                 on g: Go from Ext {
+                  tags = {}
                   tags += "a"
                   emit Snap(g.id, tags) -> B
                   tags += "b"
@@ -635,12 +745,12 @@ public sealed class FormalProofSoundnessTests
               }
             }
             """;
-        AssertBfsAndTlc(src, expectedSafe: true);
+        AssertBfsAndTlc(src, expectedSafe: false, expectedViolation: "SafeS");
+        AssertBfsAndTlc(src.Replace("hits = hits + 1", "require hits == 0 hits = hits + 1"), expectedSafe: true);
 
         var spec = AorgParser.Parse(src);
         var typed = SymbolicBackends.EmitTypedTlaModule(spec, spec.Verifications[0]);
-        Assert.Contains("@type: Set(Int);", typed);
-        Assert.DoesNotContain("@type: Set(Str);\nVARIABLE worldFired", typed);
+        Assert.Contains("@type: Int -> Int;\nVARIABLE worldFired", typed.ReplaceLineEndings("\n"));
     }
 
     [Fact]
@@ -888,8 +998,8 @@ public sealed class FormalProofSoundnessTests
             directive: "x"
           }
           actor Gate keyed_by(alert_id: Id) {
-            state { closed: Bool = false  needs_security: Bool = false }
-            on a: Alert from Monitoring { require !closed emit Alert(alert_id) -> Triage }
+            state { closed: Bool = false  needs_security: Bool = false  requested: Bool = false }
+            on a: Alert from Monitoring { require !closed && !requested requested = true emit Alert(alert_id) -> Triage }
             on r: Report from Triage {
               require !closed
               if r.exploit { needs_security = true } else { closed = true }
@@ -908,9 +1018,10 @@ public sealed class FormalProofSoundnessTests
     {
         // An exploit report followed by a benign report from the SAME activation closes the incident unchecked.
         AssertBfsAndTlc(TriageTemplate.Replace("__BOUNDS__", ""), expectedSafe: false, expectedViolation: "NeverClosedWhileSecurityPending");
-        // The single-emit scope bound is explicit and reported, never silent.
-        var spec = AorgParser.Parse(TriageTemplate.Replace("__BOUNDS__", "MaxAgentEmitsPerActivation: {1}"));
-        Assert.True(OrgModelChecker.Verify(spec, spec.Verifications[0]).Passed);
+        // A single emit is sufficient only if repeated alerts cannot start another activation.
+        var single = TriageTemplate.Replace("__BOUNDS__", "MaxAgentEmitsPerActivation: {1}");
+        Assert.True(VerifyBfs(single).Passed);
+        Assert.Equal("NeverClosedWhileSecurityPending", VerifyBfs(single.Replace(" && !requested", "")).ViolatedProperty);
     }
 
     private const string KeyPinTemplate = """
@@ -1136,7 +1247,10 @@ public sealed class FormalProofSoundnessTests
               }
             }
             """;
-        AssertBfsAndTlc(src, expectedSafe: true);
+        // Four tasks across two keys can fill three slots before a continuing activation emits again.
+        AssertBfsAndTlc(src, expectedSafe: false, expectedViolation: "MailboxLimitExceeded");
+        // At most five real pending messages, even with two additional in-progress activations.
+        AssertBfsAndTlc(src.Replace("MaxMailboxes: {3}", "MaxMailboxes: {5}"), expectedSafe: true);
     }
 
     private static VerificationReport VerifyBfs(string source)

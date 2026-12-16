@@ -28,7 +28,11 @@ public sealed record WorldInputEvent(string ExternalName, TraceMessage Message) 
 public sealed record ActorTurnEvent(string Actor, string Key, TraceMessage Message, IReadOnlyList<EffectResult> Effects, TurnOutcome Outcome) : TraceEvent;
 
 /// <summary>A suspended reentrant turn resumed; <c>Effects</c> starts with the result of the effect it was waiting for.</summary>
-public sealed record ActorResumeEvent(string Actor, string Key, TraceMessage Message, IReadOnlyList<EffectResult> Effects, TurnOutcome Outcome) : TraceEvent;
+public sealed record ActorResumeEvent(string Actor, string Key, TraceMessage Message, IReadOnlyList<EffectResult> Effects, TurnOutcome Outcome) : TraceEvent
+{
+    /// <summary>Zero-based position in suspension order, to distinguish concurrent copies of the same input.</summary>
+    public int? SuspendedIndex { get; init; }
+}
 
 /// <summary>A timer or reminder fired (or, for an ephemeral timer, was lost: <c>Lost</c> with no effects).</summary>
 public sealed record TickEvent(string Actor, string Key, string Name, bool IsReminder, bool Lost, IReadOnlyList<EffectResult> Effects, TurnOutcome Outcome) : TraceEvent;

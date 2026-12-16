@@ -95,6 +95,33 @@ public sealed class EngineDifferentialFuzzTests
         Assert.Equal("NoHit", OrgModelChecker.Verify(spec, spec.Verifications[0]).ViolatedProperty);
     }
 
+    [Fact]
+    public void RandomExecutionOracle_AdmitsIdenticalWorldInputsUpToThePerKeyLimit()
+    {
+        static RandomWalkViolation? Walk(int limit)
+        {
+            var spec = AorgParser.Parse($$"""
+                org Repeat version "1.0" {
+                  msg Ping(id: Id)
+                  actor Counter keyed_by(id: Id) {
+                    state { n: Int = 0 }
+                    on p: Ping from Env { n = n + 1 }
+                  }
+                  verify V {
+                    bounds { Id: {"K1"} MaxMailboxes: {1} MaxWorldInputsPerKey: { {{limit}} } }
+                    world_emit Env : Ping -> Counter
+                    invariant AtMostOnce: always forall c in Counter: c.n <= 1
+                  }
+                }
+                """);
+            // A single mailbox slot forces input, delivery, input, delivery.
+            return RandomRuntimeWalker.FindViolation(spec, spec.Verifications[0], seed: 1, walks: 1, maxSteps: 4);
+        }
+
+        Assert.Null(Walk(1));
+        Assert.Equal("AtMostOnce", Walk(2)?.Property);
+    }
+
     private const string OffsetProbe = """
         org OffsetProbe version "1.0" {
           msg MD(id: Id, dn: Int, dx: Int)
@@ -437,21 +464,24 @@ public sealed class EngineDifferentialFuzzTests
     [Fact]
     public void Tla_FailedRequire_ConsumesTheMessage_LikeTheKernel()
     {
-        // A guard-blocked Go(ok=false) is consumed by the kernel, freeing the one mailbox slot for Go(ok=true). TLA+
-        // used to disable the step instead, leaving the message pending forever and starving the world input.
+        // Both Go inputs may pick false. A separate declaration must be able to send Finish after
+        // a blocked Go frees the only mailbox slot; disabling the handler instead would starve it.
         const string src = """
             org GuardConsumes version "1.0" {
               msg Go(id: Id, ok: Bool)
+              msg Finish(id: Id)
               actor A keyed_by(id: Id) {
                 state { c: Int = 0 }
                 on m: Go from Env {
                   require m.ok
                   c = c + 1
                 }
+                on f: Finish from Env { c = c + 1 }
               }
               verify V {
                 bounds { Id: {"K1"} MaxMailboxes: {1} MaxWorldInputsPerKey: {2} MaxAgentSteps: {1} }
                 world_emit Env : Go -> A
+                world_emit Env : Finish -> A
                 temporal Handled: eventually forall a in A: a.c >= 1
               }
             }

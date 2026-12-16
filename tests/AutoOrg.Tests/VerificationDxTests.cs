@@ -84,7 +84,7 @@ public sealed class VerificationDxTests
         var blocked = rep.CounterexampleTrace!.Last(s => s.Node == "PayActor");
         var guard = Assert.Single(blocked.Guards!);
         Assert.False(guard.Passed);
-        Assert.Equal("250", guard.Bindings["ev.amount"]);
+        Assert.Equal("101", guard.Bindings["ev.amount"]); // The first blocked value can now be sent twice.
         Assert.DoesNotContain(blocked.Changes!, c => c.Path.StartsWith("PayActor[", StringComparison.Ordinal));
     }
 
@@ -388,7 +388,12 @@ public sealed class VerificationDxTests
         var bfs = OrgModelChecker.Verify(spec, verify);
         Assert.Equal("TemporalLiveness", bfs.FailureKind);
         Assert.NotNull(bfs.LoopStartIndex);
-        Assert.Equal(bfs.CounterexampleTrace![^1].State!.Mailbox.Single().ToString(), closing.State.Mailbox.Single().ToString());
+        var trace = bfs.CounterexampleTrace!;
+        // The historical TLC trace has one ping stream; both fresh starts must now fire before a fair loop.
+        Assert.Equal(2, trace.Count(s => s.Event is WorldInputEvent { Message.MsgType: "Ping" }));
+        Assert.Equal(2, trace[^1].State!.Mailbox.Count);
+        Assert.Equal(trace[bfs.LoopStartIndex.Value].PreviousState!.Mailbox.Select(m => m.ToString()).Order(),
+            trace[^1].State!.Mailbox.Select(m => m.ToString()).Order());
     }
 
     private const string MutationDemo = """
