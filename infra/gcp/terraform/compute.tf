@@ -103,6 +103,7 @@ resource "google_compute_instance_template" "server" {
     google_sql_database.aorg,
     google_compute_router_nat.nat,
     google_project_iam_member.runtime_logs,
+    google_project_iam_member.runtime_vertex,
     google_artifact_registry_repository_iam_member.runtime_pull,
   ]
 }

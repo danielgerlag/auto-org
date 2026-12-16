@@ -5,6 +5,7 @@ path = "/state/actors"
 %{ else ~}
 backend = "postgres"
 connection_string = "Host=$${PG_HOST};Port=5432;Database=$${PG_DATABASE};Username=$${PG_USER};Password=$${PG_PASSWORD};SSL Mode=Require;Trust Server Certificate=true"
+max_pool_size = "$${AORG_PG_MAX_POOL_SIZE}"
 %{ endif ~}
 
 [server]
@@ -29,5 +30,23 @@ deployment = "${model_id}"
 [judges.decision_tiers."fast-judge"]
 provider = "foundry"
 mode = "native_decisions"
+deployment = "${model_id}"
+%{ endif ~}
+%{ if model_provider == "vertex" ~}
+
+[vertex]
+project = "$${GOOGLE_CLOUD_PROJECT}"
+location = "$${GOOGLE_CLOUD_LOCATION}"
+%{ for name in tiers ~}
+
+[models.tiers."${name}"]
+provider = "vertex"
+protocol = "generate_content"
+deployment = "${model_id}"
+%{ endfor ~}
+
+[judges.decision_tiers."fast-judge"]
+provider = "vertex"
+mode = "constrained_token"
 deployment = "${model_id}"
 %{ endif ~}

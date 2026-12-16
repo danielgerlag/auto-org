@@ -97,18 +97,30 @@ variable "proof_policy" {
 variable "model_provider" {
   type        = string
   default     = "none"
-  description = "none or foundry. foundry writes [foundry] bindings and injects FOUNDRY_ENDPOINT and the Azure client credentials."
+  description = "none, foundry, or vertex. foundry writes [foundry] bindings and injects FOUNDRY_ENDPOINT and Azure client credentials. vertex writes [vertex] bindings, enables Vertex AI, grants the runtime service account roles/aiplatform.user, and sets GOOGLE_CLOUD_PROJECT and GOOGLE_CLOUD_LOCATION."
 
   validation {
-    condition     = contains(["none", "foundry"], var.model_provider)
-    error_message = "model_provider must be none or foundry."
+    condition     = contains(["none", "foundry", "vertex"], var.model_provider)
+    error_message = "model_provider must be none, foundry, or vertex."
   }
 }
 
 variable "model_id" {
   type        = string
   default     = ""
-  description = "Foundry deployment written for every tier name the shipped examples use. Empty uses gpt-5.4-mini."
+  description = "Model id written for every tier name the shipped examples use. Empty uses gpt-5.4-mini for foundry and gemini-3.5-flash for vertex."
+}
+
+variable "vertex_location" {
+  type        = string
+  default     = "global"
+  description = "Vertex AI location written to [vertex] and GOOGLE_CLOUD_LOCATION when model_provider is vertex (default global, or a region such as us-central1)."
+}
+
+variable "mock_tools" {
+  type        = bool
+  default     = false
+  description = "Set true to enable AORG_MOCK_TOOLS=true for testing specs that declare tools without live bindings."
 }
 
 variable "foundry_endpoint" {
@@ -165,6 +177,39 @@ variable "max_instance_count" {
   type        = number
   default     = 1
   description = "Cloud Run maximum instances. Ignored on compute. Keep 1 for non-clustered appliance mode; state_store=gcs always uses 1."
+}
+
+variable "cloudrun_cpu" {
+  type        = string
+  default     = "1"
+  description = "Cloud Run container vCPU limit (cloudrun only). Always-allocated CPU supports 1, 2, 4, 6, or 8."
+
+  validation {
+    condition     = contains(["1", "2", "4", "6", "8"], var.cloudrun_cpu)
+    error_message = "cloudrun_cpu must be 1, 2, 4, 6, or 8."
+  }
+}
+
+variable "cloudrun_memory" {
+  type        = string
+  default     = "1Gi"
+  description = "Cloud Run container memory limit (cloudrun only), such as 512Mi, 1Gi, 2Gi, 4Gi, or 8Gi."
+
+  validation {
+    condition     = can(regex("^[0-9]+(Mi|Gi)$", var.cloudrun_memory))
+    error_message = "cloudrun_memory must be a Kubernetes quantity such as 512Mi, 1Gi, or 4Gi."
+  }
+}
+
+variable "cloudrun_concurrency" {
+  type        = number
+  default     = 250
+  description = "Cloud Run max_instance_request_concurrency (cloudrun only), from 1 to 1000."
+
+  validation {
+    condition     = var.cloudrun_concurrency >= 1 && var.cloudrun_concurrency <= 1000 && floor(var.cloudrun_concurrency) == var.cloudrun_concurrency
+    error_message = "cloudrun_concurrency must be an integer between 1 and 1000."
+  }
 }
 
 variable "orleans_provider" {
@@ -244,6 +289,17 @@ variable "db_tier" {
   type        = string
   default     = "db-f1-micro"
   description = "Cloud SQL machine tier (Enterprise edition)."
+}
+
+variable "db_max_pool_size" {
+  type        = number
+  default     = 24
+  description = "Maximum PostgreSQL connection pool size per instance (AORG_PG_MAX_POOL_SIZE). Size with db_tier and instance_count."
+
+  validation {
+    condition     = var.db_max_pool_size >= 8 && var.db_max_pool_size <= 200 && floor(var.db_max_pool_size) == var.db_max_pool_size
+    error_message = "db_max_pool_size must be an integer between 8 and 200."
+  }
 }
 
 variable "db_name" {

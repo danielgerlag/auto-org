@@ -10,8 +10,9 @@ locals {
   use_redis   = var.orleans_provider == "redis"
   need_sql    = var.state_store == "postgres" || var.orleans_provider == "postgres" || local.api_mode
   use_nat     = local.is_vm || var.vpc_egress == "all-traffic"
-  use_https   = var.load_balancer && var.domain != ""
-  foundry     = var.model_provider == "foundry"
+  use_https    = var.load_balancer && var.domain != ""
+  foundry      = var.model_provider == "foundry"
+  vertex       = var.model_provider == "vertex"
   azure_secret = local.foundry && nonsensitive(var.azure_client_secret != "")
 
   # Model provider API keys: environment variable name => Secret Manager secret suffix, for keys that are set.
@@ -27,7 +28,7 @@ locals {
   org_object  = local.org_bundle ? "org.orgir.json" : "org.aorg"
   org_content = var.org_file != "" ? file(var.org_file) : try(data.http.org[0].response_body, "")
 
-  model_id = var.model_id != "" ? var.model_id : "gpt-5.4-mini"
+  model_id = var.model_id != "" ? var.model_id : (local.vertex ? "gemini-3.5-flash" : "gpt-5.4-mini")
   tiers = [
     "fast-llm", "sales-llm", "legal-llm", "default-llm", "support-llm", "org-llm", "chat-llm", "ops-llm",
     "builder-llm", "reviewer-llm", "coding-frontier", "adversarial-alt-family", "writer-llm", "director-llm",
@@ -58,16 +59,22 @@ locals {
       AORG_SPEC = "/config/org.aorg"
     }),
     var.proof_policy != "" ? { AORG_PROOF_POLICY = var.proof_policy } : {},
+    var.mock_tools ? { AORG_MOCK_TOOLS = "true" } : {},
     local.need_sql ? {
-      PG_HOST     = google_sql_database_instance.db[0].private_ip_address
-      PG_DATABASE = var.db_name
-      PG_USER     = var.db_user
+      PG_HOST               = google_sql_database_instance.db[0].private_ip_address
+      PG_DATABASE           = var.db_name
+      PG_USER               = var.db_user
+      AORG_PG_MAX_POOL_SIZE = tostring(var.db_max_pool_size)
     } : {},
     local.use_orleans ? { ORLEANS_PROVIDER = var.orleans_provider } : {},
     local.foundry ? {
       FOUNDRY_ENDPOINT = var.foundry_endpoint
       AZURE_TENANT_ID  = var.azure_tenant_id
       AZURE_CLIENT_ID  = var.azure_client_id
+    } : {},
+    local.vertex ? {
+      GOOGLE_CLOUD_PROJECT  = var.project_id
+      GOOGLE_CLOUD_LOCATION = var.vertex_location
     } : {},
   )
 
@@ -143,6 +150,7 @@ resource "google_project_service" "apis" {
     local.is_run ? ["run.googleapis.com"] : ["logging.googleapis.com"],
     local.need_sql ? ["sqladmin.googleapis.com", "servicenetworking.googleapis.com"] : [],
     local.use_redis ? ["redis.googleapis.com", "servicenetworking.googleapis.com"] : [],
+    local.vertex ? ["aiplatform.googleapis.com"] : [],
   ))
   service            = each.value
   disable_on_destroy = false
@@ -186,4 +194,12 @@ resource "google_service_account" "runtime" {
   account_id   = "${var.name}-run"
   display_name = "aorg-server runtime (${var.name})"
   depends_on   = [google_project_service.apis]
+}
+
+resource "google_project_iam_member" "runtime_vertex" {
+  count      = local.vertex ? 1 : 0
+  project    = var.project_id
+  role       = "roles/aiplatform.user"
+  member     = "serviceAccount:${google_service_account.runtime.email}"
+  depends_on = [google_project_service.apis]
 }

@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
 
 namespace AutoOrg.Cli;
 
@@ -31,10 +32,16 @@ public static class GcpDeploy
           --platform <cloudrun|compute>  cloudrun: one Cloud Run service (default). compute: Container-Optimized OS VMs
           --image <uri>                  aorg-server image (default ghcr.io/danielgerlag/aorg-server:latest)
           --instance-count <n>           Cloud Run minimum instances, or the VM count
+          --cpu <vcpu>                   Cloud Run container vCPU limit: 1, 2, 4, 6, or 8 (default 1, cloudrun only)
+          --memory <size>                Cloud Run container memory limit, e.g. 512Mi, 1Gi, 4Gi (default 1Gi, cloudrun only)
+          --concurrency <n>              Cloud Run max concurrent requests per instance, 1-1000 (default 250, cloudrun only)
+          --db-max-pool-size <n>         Max PostgreSQL pool size per instance, 8-200 (default 24)
+          --mock-tools                   Enable AORG_MOCK_TOOLS=true (default false; use --no-mock-tools to disable)
           --orleans-provider <name>      none, postgres, or redis. postgres and redis need --platform compute
           --server-mode <name>           api (default when no spec/bundle) or appliance
-          --model-provider <name>        none or foundry (default none)
-          --model-id <id>                Foundry deployment
+          --model-provider <name>        none, foundry, or vertex (default none)
+          --model-id <id>                Foundry deployment or Vertex AI model id
+          --vertex-location <location>   Vertex AI location when --model-provider is vertex (default global)
           --foundry-endpoint <url>       Foundry endpoint. Else FOUNDRY_ENDPOINT
           --azure-tenant-id <id>         Else AZURE_TENANT_ID
           --azure-client-id <id>         Else AZURE_CLIENT_ID
@@ -67,12 +74,17 @@ public static class GcpDeploy
 
     private static readonly HashSet<string> NumberVars = new(StringComparer.Ordinal)
     {
-        "instance_count", "max_instance_count", "redis_memory_size_gb", "lb_timeout_sec"
+        "instance_count", "max_instance_count", "cloudrun_concurrency", "db_max_pool_size", "redis_memory_size_gb", "lb_timeout_sec"
     };
 
     private static readonly HashSet<string> BoolVars = new(StringComparer.Ordinal)
     {
-        "load_balancer", "db_deletion_protection", "enable_admin_port"
+        "load_balancer", "db_deletion_protection", "enable_admin_port", "mock_tools"
+    };
+
+    private static readonly HashSet<string> AllowedCloudRunCpus = new(StringComparer.Ordinal)
+    {
+        "1", "2", "4", "6", "8"
     };
 
     public static string DefaultStateBucket(string project)
@@ -136,10 +148,12 @@ public static class GcpDeploy
         var dryRun = false;
         var stack = DefaultStack;
         string? project = null, region = null, platform = null, image = null, orleansProvider = null, serverMode = null;
-        string? modelProvider = null, modelId = null, foundryEndpoint = null, azureTenantId = null, azureClientId = null, azureClientSecret = null;
+        string? modelProvider = null, modelId = null, vertexLocation = null, foundryEndpoint = null, azureTenantId = null, azureClientId = null, azureClientSecret = null;
         string? vertexApiKey = null, bedrockApiKey = null;
+        string? cloudRunCpu = null, cloudRunMemory = null;
         string? allowedCidr = null, domain = null, stateBucket = null, module = null, terraform = null, orgPath = null;
-        int? instanceCount = null;
+        int? instanceCount = null, cloudRunConcurrency = null, dbMaxPoolSize = null;
+        bool? mockTools = null;
         var extra = new Dictionary<string, JsonNode>(StringComparer.Ordinal);
         var labels = new Dictionary<string, string>(StringComparer.Ordinal) { ["project"] = "auto-org" };
         var labelsSet = false;
@@ -169,6 +183,31 @@ public static class GcpDeploy
                     case "--server-mode": serverMode = Next(arg).ToLowerInvariant(); break;
                     case "--model-provider": modelProvider = Next(arg).ToLowerInvariant(); break;
                     case "--model-id": modelId = Next(arg); break;
+                    case "--vertex-location": vertexLocation = Next(arg); break;
+                    case "--mock-tools": mockTools = true; break;
+                    case "--no-mock-tools": mockTools = false; break;
+                    case "--cpu":
+                        cloudRunCpu = Next(arg);
+                        if (!AllowedCloudRunCpus.Contains(cloudRunCpu))
+                            return new GcpDeployParseResult.Error($"--cpu must be 1, 2, 4, 6, or 8, got '{cloudRunCpu}'.");
+                        break;
+                    case "--memory":
+                        cloudRunMemory = Next(arg);
+                        if (!Regex.IsMatch(cloudRunMemory, "^[0-9]+(Mi|Gi)$"))
+                            return new GcpDeployParseResult.Error($"--memory must be a Cloud Run memory size such as 512Mi, 1Gi, or 4Gi, got '{cloudRunMemory}'.");
+                        break;
+                    case "--concurrency":
+                        var rawConcurrency = Next(arg);
+                        if (!int.TryParse(rawConcurrency, NumberStyles.None, CultureInfo.InvariantCulture, out var concurrency) || concurrency < 1 || concurrency > 1000)
+                            return new GcpDeployParseResult.Error($"--concurrency must be an integer from 1 to 1000, got '{rawConcurrency}'.");
+                        cloudRunConcurrency = concurrency;
+                        break;
+                    case "--db-max-pool-size":
+                        var rawPool = Next(arg);
+                        if (!int.TryParse(rawPool, NumberStyles.None, CultureInfo.InvariantCulture, out var poolSize) || poolSize < 8 || poolSize > 200)
+                            return new GcpDeployParseResult.Error($"--db-max-pool-size must be an integer from 8 to 200, got '{rawPool}'.");
+                        dbMaxPoolSize = poolSize;
+                        break;
                     case "--foundry-endpoint": foundryEndpoint = Next(arg); break;
                     case "--azure-tenant-id": azureTenantId = Next(arg); break;
                     case "--azure-client-id": azureClientId = Next(arg); break;
@@ -234,8 +273,8 @@ public static class GcpDeploy
             return new GcpDeployParseResult.Error("--server-mode must be appliance or api.");
         if (serverMode == "api" && orleansProvider is "postgres" or "redis")
             return new GcpDeployParseResult.Error(OrleansApiMessage);
-        if (modelProvider is not (null or "none" or "foundry"))
-            return new GcpDeployParseResult.Error("--model-provider must be none or foundry.");
+        if (modelProvider is not (null or "none" or "foundry" or "vertex"))
+            return new GcpDeployParseResult.Error("--model-provider must be none, foundry, or vertex.");
         if (string.IsNullOrWhiteSpace(stack) || stack.Length < 2 || stack.Length > 20
             || !char.IsAsciiLetterLower(stack[0]) || stack[^1] == '-'
             || stack.Any(ch => !char.IsAsciiLetterLower(ch) && !char.IsAsciiDigit(ch) && ch != '-'))
@@ -281,7 +320,13 @@ public static class GcpDeploy
         {
             LabelsSet = labelsSet,
             VertexApiKey = vertexApiKey,
-            BedrockApiKey = bedrockApiKey
+            BedrockApiKey = bedrockApiKey,
+            VertexLocation = vertexLocation,
+            MockTools = mockTools,
+            CloudRunCpu = cloudRunCpu,
+            CloudRunMemory = cloudRunMemory,
+            CloudRunConcurrency = cloudRunConcurrency,
+            DbMaxPoolSize = dbMaxPoolSize
         });
     }
 }
@@ -327,6 +372,24 @@ public sealed record GcpDeployOptions(
 
     /// <summary>Amazon Bedrock API key for the bedrock_api_key variable. Passed to Terraform in the environment only.</summary>
     public string? BedrockApiKey { get; init; }
+
+    /// <summary>Vertex AI location for the vertex_location variable.</summary>
+    public string? VertexLocation { get; init; }
+
+    /// <summary>Optional override for the mock_tools variable (AORG_MOCK_TOOLS).</summary>
+    public bool? MockTools { get; init; }
+
+    /// <summary>Cloud Run container vCPU limit (cloudrun_cpu).</summary>
+    public string? CloudRunCpu { get; init; }
+
+    /// <summary>Cloud Run container memory limit (cloudrun_memory).</summary>
+    public string? CloudRunMemory { get; init; }
+
+    /// <summary>Cloud Run max concurrent requests per instance (cloudrun_concurrency).</summary>
+    public int? CloudRunConcurrency { get; init; }
+
+    /// <summary>Maximum PostgreSQL connection pool size per instance (db_max_pool_size).</summary>
+    public int? DbMaxPoolSize { get; init; }
 
     /// <summary>Terraform variables that carry model provider API keys. Only the flags may set them.</summary>
     public static readonly string[] ProviderApiKeyVariables = ["vertex_api_key", "bedrock_api_key"];
@@ -379,6 +442,7 @@ public static class GcpDeployPlanner
         Set("orleans_provider", options.OrleansProvider);
         Set("model_provider", options.ModelProvider);
         Set("model_id", options.ModelId);
+        Set("vertex_location", options.VertexLocation);
         Set("foundry_endpoint", options.FoundryEndpoint);
         Set("azure_tenant_id", options.AzureTenantId);
         Set("azure_client_id", options.AzureClientId);
@@ -386,6 +450,14 @@ public static class GcpDeployPlanner
         Set("domain", options.Domain);
         if (options.InstanceCount is int count)
             vars["instance_count"] = count;
+        if (options.MockTools is bool mockTools)
+            vars["mock_tools"] = mockTools;
+        Set("cloudrun_cpu", options.CloudRunCpu);
+        Set("cloudrun_memory", options.CloudRunMemory);
+        if (options.CloudRunConcurrency is int concurrency)
+            vars["cloudrun_concurrency"] = concurrency;
+        if (options.DbMaxPoolSize is int dbMaxPoolSize)
+            vars["db_max_pool_size"] = dbMaxPoolSize;
         vars["org_file"] = orgFile ?? "";
         if (vars["proof_policy"] is null
             && options.OrgPath is not null
