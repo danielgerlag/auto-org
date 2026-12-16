@@ -11,12 +11,13 @@ namespace AutoOrg.Cli;
 internal static class ProveCommand
 {
     public const string Usage =
-        "aorg prove <spec.aorg> [--depth N] [--no-strengthen] [--propose-cmd \"<command>\"] [--timeout-ms N] [--json]\n" +
+        "aorg prove <spec.aorg> [--depth N] [--no-strengthen] [--learn-clauses] [--propose-cmd \"<command>\"] [--timeout-ms N] [--json]\n" +
         "  [--emit-smt <new-dir> | --check-smt <dir>] [--alethe]\n" +
         "  Export or replay direct proofs (no lemma search). --alethe requires flat UNSAT refutations checked\n" +
         "  by Carcara (cvc5 also required on PATH for export). SAT checks always use solver replay.\n" +
         "  Unbounded proofs: per-actor invariants, conservation, ranked responses under fair_delivery, irreversible effect contracts\n" +
         "  and assume/guarantee messages via Z3, cvc5, Python z3-solver or AORG_SMT_SOLVER. Use BFS for approved_by.\n" +
+        "  --learn-clauses enables Boolean predecessor blocking after template search (256 queries per actor).\n" +
         "  CTIs come with solver-checked strengthening lemmas; --propose-cmd pipes CTIs (JSON on stdin) to an external\n" +
         "  proposer (e.g. an LLM script) whose one-expression-per-line output is solver-checked, never trusted.";
 
@@ -30,6 +31,7 @@ internal static class ProveCommand
             BmcDepth = depth,
             TimeoutMs = timeout,
             Strengthen = !args.Contains("--no-strengthen"),
+            MaxBlockingQueries = args.Contains("--learn-clauses") && !args.Any(a => a is "--emit-smt" or "--check-smt") ? 256 : 0,
             CandidateProposer = proposeCmd is null ? null : req => RunProposer(proposeCmd, req, stderr)
         };
     }

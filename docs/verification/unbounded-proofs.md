@@ -25,7 +25,7 @@ FAIL: 3/4 obligation(s) proven unboundedly; 0 fuzz-validated; 1 property(ies) bo
 
 This example exits nonzero: the approval rule has a bounded proof, not an unbounded one. The symbolic checker retains each call's path and argument values through handler completion. For `at_most_once` it requires a non-reentrant writer, checks the actual key and same-turn exclusion, and proves a Boolean field permanently marks a spent instance across every handler. Unsupported or inconclusive obligations do not count as proof. Effect induction is outside the differential fuzzer's allow-list and cannot rescue a vacuous bounded certificate.
 
-Options: `--depth N` (real-bug search depth, default 3), `--no-strengthen`, `--propose-cmd "<cmd>"`, `--timeout-ms N` (default 30000) and `--json`.
+Options: `--depth N` (real-bug search depth, default 3), `--no-strengthen`, `--learn-clauses`, `--propose-cmd "<cmd>"`, `--timeout-ms N` (default 30000) and `--json`.
 
 `prove --json` retains the obligation status, details and `Covers` declarations. `FuzzValidated` is true or false for proved obligations and null otherwise. `OutsideFragmentReasons` lists structural exclusions when the solver ran. Fragment membership describes the independent differential tests of the prover, not a score or a claim that this particular spec was fuzzed.
 
@@ -102,6 +102,16 @@ If no strengthening exists, a symbolic bounded search from the initial state (un
 ```
 
 Otherwise the result is `NOT INDUCTIVE` with the CTI. Optional external proposers (for example an LLM) can add candidates with `--propose-cmd "<command>"`: the command receives the actor, its fields, the invariants and the CTI as JSON on stdin and prints one `.aorg` expression per line. The prover ignores proposals with syntax errors or unbound [proof references](/language/verification-and-enterprise#clauses-inside-verify) and reports why. It encodes and solver-checks the remaining proposals like every other candidate.
+
+### Boolean clause learning
+
+Use `aorg prove <spec.aorg> --learn-clauses` (or `aorg verify <spec.aorg> --backend induction --learn-clauses`) when template search leaves a state invariant unproved. For example, if every pair of Boolean values is reachable but three flags can never be set together, pairwise implications cannot express the missing lemma. The search can learn `!r.a || !r.b || !r.c` without enumerating triples as templates.
+
+This is a **single-frame, PDR-style heuristic**, not complete IC3. The solver looks for a transition into a violation of the target or an already excluded state. It chooses a predecessor in field declaration order, preferring `false`, and proposes excluding that combination of field values (a *cube*). It tries dropping each literal in reverse order, accepting a broader exclusion only if it holds initially and has no incoming transition from outside the cube under the current hypotheses. If an exact cube still has predecessors, the next query must account for them too.
+
+Only non-reentrant actors with **1–12 state fields, all `Bool`**, and no reentrant handlers qualify. Payloads and handlers use the ordinary induction encoding. The CLI allows **16 clauses per target** and **256 discovery queries per actor**, shared across remaining targets in declaration order. This includes encoding sanity checks and predecessor selection, not final proof checks, unsat-core minimization or bug search. `InductionOptions.MaxBlockingQueries` sets the discovery budget in .NET (default `0`, disabled). `--timeout-ms` is per solver check, not a total time limit.
+
+The prover evaluates each proposed clause on the concrete defaults, then requires the target and the entire strengthened set to survive a fresh Houdini preservation check. An initial-state conflict, unsupported search, exhausted budget, timeout or unknown result supplies no proof from that attempt. Ordinary bounded bug search still runs for unproved targets. The fuzz-validated fragment is unchanged. `--no-strengthen` disables learning, and `--emit-smt` / `--check-smt` still require direct proofs: add the suggested clauses as explicit invariants first.
 
 ### Assume/guarantee contracts
 
