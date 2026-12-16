@@ -680,9 +680,11 @@ public static class ControlPlaneHostBuilder
         });
 
         var controlPlaneSlaStopping = app.Lifetime.ApplicationStopping;
+        _ = Task.Run(() => DeferredApprovalInbox.RunDecisionRecoveryAsync(
+            () => mounted.Values.Where(m => m.DeferredInbox is not null).Select(m => (m.DeferredInbox!, m.Engine)),
+            controlPlaneSlaStopping));
         _ = Task.Run(async () =>
         {
-            var nextDecisionRecovery = DateTimeOffset.MinValue;
             while (!controlPlaneSlaStopping.IsCancellationRequested)
             {
                 try
@@ -691,16 +693,11 @@ public static class ControlPlaneHostBuilder
                 }
                 catch (OperationCanceledException) { break; }
 
-                var recoverStalledDecisions = DateTimeOffset.UtcNow >= nextDecisionRecovery;
-                if (recoverStalledDecisions)
-                    nextDecisionRecovery = DateTimeOffset.UtcNow + TimeSpan.FromMinutes(1);
                 foreach (var m in mounted.Values)
                 {
                     if (m.DeferredInbox is null) continue;
                     try
                     {
-                        if (recoverStalledDecisions)
-                            await m.DeferredInbox.RecoverStalledDecisionsAsync(m.Engine, ct: controlPlaneSlaStopping).ConfigureAwait(false);
                         await m.DeferredInbox.SweepExpiredAsync(ct: controlPlaneSlaStopping).ConfigureAwait(false);
                     }
                     catch (OperationCanceledException) when (controlPlaneSlaStopping.IsCancellationRequested)

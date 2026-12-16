@@ -379,20 +379,15 @@ public static class ApplianceHostBuilder
         if (deferredInbox is not null)
         {
             var slaStopping = app.Lifetime.ApplicationStopping;
+            _ = Task.Run(() => DeferredApprovalInbox.RunDecisionRecoveryAsync(
+                () => [(deferredInbox, engine)], slaStopping));
             _ = Task.Run(async () =>
             {
-                var nextDecisionRecovery = DateTimeOffset.MinValue;
                 while (!slaStopping.IsCancellationRequested)
                 {
                     try
                     {
                         await Task.Delay(TimeSpan.FromSeconds(1), slaStopping).ConfigureAwait(false);
-                        var now = DateTimeOffset.UtcNow;
-                        if (now >= nextDecisionRecovery)
-                        {
-                            nextDecisionRecovery = now + TimeSpan.FromMinutes(1);
-                            await deferredInbox.RecoverStalledDecisionsAsync(engine, ct: slaStopping).ConfigureAwait(false);
-                        }
                         await deferredInbox.SweepExpiredAsync(ct: slaStopping).ConfigureAwait(false);
                     }
                     catch (OperationCanceledException) { break; }
