@@ -547,6 +547,50 @@ public sealed class CounterexampleReplayTests
     }
 
     [Fact]
+    public async Task LassoWithTwoParkedTurns_ReplaysAfterOneTurnRequeuesItself()
+    {
+        // With one mailbox slot both jobs must park before Seal can arrive. The same handler
+        // can fairly resume and requeue the first job forever, leaving the other one parked.
+        const string src = """
+            org ParkedLoop version "1.0" {
+              msg First(id: Id)
+              msg Second(id: Id)
+              msg Seal(id: Id)
+              msg Job(id: Id, repeat: Bool)
+              tool Probe { effect: read_only op check(id: Id) -> Bool }
+              reentrant actor A keyed_by(id: Id) {
+                state { sent: Int = 0 ready: Bool = false done: Bool = false }
+                on f: First from Env { sent = sent + 1 emit Job(id, true) -> A }
+                on s: Second from Env { sent = sent + 1 emit Job(id, false) -> A }
+                on s: Seal from Env {
+                  if sent == 2 { ready = true } else { done = true }
+                }
+                on j: Job from A {
+                  call Probe.check(id)
+                  if ready && j.repeat { emit Job(id, true) -> A } else { done = true }
+                }
+              }
+              verify V {
+                bounds { Id: {"K"} MaxMailboxes: {1} MaxWorldInputsPerKey: {1} }
+                world_emit Env : First -> A
+                world_emit Env : Second -> A
+                world_emit Env : Seal -> A
+                temporal Finishes: eventually forall a in A: a.done
+              }
+            }
+            """;
+        var spec = AorgParser.Parse(src);
+        var report = OrgModelChecker.Verify(spec, spec.Verifications.Single());
+        Assert.Equal("TemporalLiveness", report.FailureKind);
+        Assert.NotNull(report.LoopStartIndex);
+        var scenario = CounterexampleScenario.FromReport(report, spec.Name, null, src);
+        var result = await CounterexampleReplayer.ReplayAsync(spec, scenario);
+        Assert.True(result.Reproduced, result.Describe());
+        Assert.Empty(result.Divergences);
+        Assert.Empty(result.UnmatchedTraceSteps);
+    }
+
+    [Fact]
     public async Task LassoLivenessTrace_ReplaysTheLoopForTwoIterations()
     {
         const string src = """
