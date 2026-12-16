@@ -670,16 +670,6 @@ public static partial class OrgModelChecker
         return domains.ToolReturnDomain(toolName, opName, retType);
     }
 
-    /// <summary>Upper bound of what one agent activation can spend on priced tool calls before its final emit.</summary>
-    internal static double AgentMaxToolSpendUsd(AgentDecl agent, OrgSpec spec)
-    {
-        var maxCall = agent.Tools
-            .Select(tb => spec.Tools.FirstOrDefault(t => t.Name == tb.ToolName)?.CostUsd ?? 0.0)
-            .DefaultIfEmpty(0.0)
-            .Max();
-        return Math.Round(maxCall * Math.Max(0, agent.MaxTurns - 1), 6);
-    }
-
     private static int? FirstViolatedIndex(WorldState state, IReadOnlyList<NamedAssertion> assertions)
     {
         for (int index = 0; index < assertions.Count; index++)

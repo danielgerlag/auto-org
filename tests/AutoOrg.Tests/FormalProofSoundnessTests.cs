@@ -1233,34 +1233,115 @@ public sealed class FormalProofSoundnessTests
         AssertBfsAndTlc(KeyPinTemplate.Replace("__BOUNDS__", "AgentKeyPinning: {false}"), expectedSafe: false, expectedViolation: "OnlyRequestedWorkIsDone");
     }
 
+    private const string AgentToolSpend = """
+        org AgentToolSpend version "0.1.0" {
+          msg Task(id: Id)
+          msg Result(id: Id)
+          tool Search { effect: read_only op query(q: Str) -> Str cost_usd: 0.30 }
+          role Lead { sla: 8h on_timeout -> default_reject }
+          agent Researcher {
+            harness { model: tier("fast-llm"), max_turns: 3 }
+            memory_groups: []
+            tools: [Search]
+            decisions: []
+            receives: [Task]
+            emits: [Result -> External]
+            escalates_to: Lead
+            directive: "x"
+          }
+          verify V {
+            bounds { Id: {"K1"} MaxMailboxes: {2} MaxWorldInputsPerKey: {1} MaxAgentSteps: {1} AgentStepCostUsd: {0.10} }
+            world_emit Client : Task -> Researcher
+            invariant CheapCorrelation: always correlation_cost <= 0.5
+          }
+        }
+        """;
+
     [Fact]
     public void AgentPricedToolCalls_CountAgainstCorrelationCost()
     {
-        const string src = """
-            org AgentToolSpend version "0.1.0" {
-              msg Task(id: Id)
-              msg Result(id: Id)
-              tool Search { effect: read_only op query(q: Str) -> Str cost_usd: 0.30 }
-              role Lead { sla: 8h on_timeout -> default_reject }
-              agent Researcher {
-                harness { model: tier("fast-llm"), max_turns: 3 }
-                memory_groups: []
-                tools: [Search]
-                decisions: []
-                receives: [Task]
-                emits: [Result -> External]
-                escalates_to: Lead
-                directive: "x"
-              }
-              verify V {
-                bounds { Id: {"K1"} MaxMailboxes: {2} MaxAgentSteps: {1} AgentStepCostUsd: {0.10} }
-                world_emit Client : Task -> Researcher
-                invariant CheapCorrelation: always correlation_cost <= 0.5
-              }
-            }
-            """;
         // One activation may call Search twice (max_turns - 1) before emitting: 0.10 + 2 * 0.30 > 0.5.
+        AssertBfsAndTlc(AgentToolSpend, expectedSafe: false, expectedViolation: "CheapCorrelation");
+    }
+
+    [Theory]
+    [InlineData(2)]
+    [InlineData(3)]
+    public void AgentPricedToolCalls_RaisingMaxTurnsCannotHideOneCall(int turns)
+    {
+        var src = AgentToolSpend.Replace("max_turns: 3", $"max_turns: {turns}").Replace("<= 0.5", "!= 0.40");
+        var result = ProofCertifier.Certify(AorgParser.Parse(src));
+        Assert.Null(result.Certificate);
+        Assert.Equal("CheapCorrelation", result.FailedModel?.Report.ViolatedProperty);
         AssertBfsAndTlc(src, expectedSafe: false, expectedViolation: "CheapCorrelation");
+    }
+
+    [Theory]
+    [InlineData("0.17", 0.07)]
+    [InlineData("0.47", 0.37)]
+    public async Task AgentPricedToolCalls_MixedSpendReplaysOnRuntime(string total, double spend)
+    {
+        var src = AgentToolSpend
+            .Replace("role Lead", "tool Read { effect: read_only op fetch() -> Str cost_usd: 0.07 } role Lead")
+            .Replace("tools: [Search]", "tools: [Search, Read]")
+            .Replace("<= 0.5", $"!= {total}");
+        AssertBfsAndTlc(src, expectedSafe: false, expectedViolation: "CheapCorrelation");
+        var spec = AorgParser.Parse(src);
+        var report = OrgModelChecker.Verify(spec, spec.Verifications[0]);
+        var emit = Assert.IsType<AgentEmitEvent>(report.CounterexampleTrace![^1].Event);
+        Assert.Equal(spend, emit.ToolSpendUsd);
+        var scenario = CounterexampleScenario.FromReport(report, spec.Name, null, src);
+        var replay = await CounterexampleReplayer.ReplayAsync(spec, scenario);
+        Assert.True(replay.Reproduced, replay.Describe());
+        Assert.Empty(replay.Divergences);
+    }
+
+    [Fact]
+    public void AgentPricedToolCalls_EmitsAndCallsShareOneActivationBudget()
+    {
+        var src = AgentToolSpend.Replace("MaxAgentSteps: {1}", "MaxAgentSteps: {2}")
+            .Replace("correlation_cost <= 0.5", "agent_steps == 2 implies correlation_cost <= 0.50");
+        // With two emits only one call fits. A fourth turn admits a second call.
+        AssertBfsAndTlc(src, expectedSafe: true);
+        var fourTurns = src.Replace("max_turns: 3", "max_turns: 4");
+        AssertBfsAndTlc(fourTurns, expectedSafe: false, expectedViolation: "CheapCorrelation");
+        if (TlcRunner.IsAvailable())
+        {
+            var spec = AorgParser.Parse(fourTurns);
+            var typed = TlcRunner.VerifyOrgSpec(spec, spec.Verifications[0], snowcatTyped: true);
+            Assert.True(typed.BackendError is null, typed.BackendError);
+            Assert.Contains("CheapCorrelation", typed.ViolatedProperty);
+        }
+    }
+
+    [Fact]
+    public void AgentPricedToolCalls_ExcessiveSpendDomainFailsClosed()
+    {
+        var src = AgentToolSpend.Replace("max_turns: 3", "max_turns: 2147483647")
+            .Replace("<= 0.5", ">= 0.0");
+        var spec = AorgParser.Parse(src);
+        var result = ProofCertifier.Certify(spec);
+        Assert.Null(result.Certificate);
+        Assert.Equal("StateLimitExceeded", result.FailedModel?.Report.FailureKind);
+        Assert.Contains("Researcher", Assert.Throws<TlaEmitException>(() => TlaEmitter.EmitTlaModule(spec, spec.Verifications[0])).Message);
+    }
+
+    [Fact]
+    public void AgentPricedToolCalls_TlaRefusesSubCentIntermediateEvenWhenMaximumIsExact()
+    {
+        var spec = AorgParser.Parse(AgentToolSpend.Replace("0.30", "0.005").Replace("<= 0.5", "!= 0.105"));
+        Assert.Equal("CheapCorrelation", OrgModelChecker.Verify(spec, spec.Verifications[0]).ViolatedProperty);
+        Assert.Contains("tool spend", Assert.Throws<TlaEmitException>(() => TlaEmitter.EmitTlaModule(spec, spec.Verifications[0])).Message);
+    }
+
+    [Fact]
+    public void AgentPricedToolCalls_UnrepresentablePricesDoNotSilentlyRoundToZero()
+    {
+        var spec = AorgParser.Parse(AgentToolSpend.Replace("0.30", "0.0000004").Replace("<= 0.5", ">= 0.0"));
+        var result = ProofCertifier.Certify(spec);
+        Assert.Null(result.Certificate);
+        Assert.Equal("Unsupported", result.FailedModel?.Report.FailureKind);
+        Assert.Contains("Search", result.FailedModel?.Report.ViolatedProperty);
     }
 
     [Fact]

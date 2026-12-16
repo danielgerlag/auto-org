@@ -147,7 +147,9 @@ public static partial class OrgModelChecker
                 }
             }
 
-            var successors = Expand(ctx, curr);
+            List<Successor> successors;
+            try { successors = Expand(ctx, curr); }
+            catch (AgentSpendException ex) { return Report(false, ex.Message, ex.Kind, null); }
             // A stop here is shorter than a missed deadline on an edge out of this BFS layer.
             if (curr.PendingResponses.Count > 0 && successors.All(s => s.FairClass < 0 && s.Failure is null))
             {

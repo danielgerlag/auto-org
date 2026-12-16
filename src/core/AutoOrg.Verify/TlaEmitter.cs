@@ -199,8 +199,8 @@ public static class TlaEmitter
 
     private static string MsgEnvelope(string src, string dst, string type, string key, string payload, bool snowcatTyped) =>
         snowcatTyped
-            ? $"[src |-> {src}, dst |-> {dst}, type |-> {type}, key |-> {key}, turn |-> 0, payload |-> {payload}]"
-            : $"[src |-> {src}, dst |-> {dst}, type |-> {type}, key |-> {key}, payload |-> {payload}]";
+            ? $"[src |-> {src}, dst |-> {dst}, type |-> {type}, key |-> {key}, turn |-> 0, toolCalls |-> 0, payload |-> {payload}]"
+            : $"[src |-> {src}, dst |-> {dst}, type |-> {type}, key |-> {key}, toolCalls |-> 0, payload |-> {payload}]";
 
     private static string TypedBagOf(IEnumerable<string> msgs) =>
         msgs.Select(m => $"_ao_BagSingle({m})").Aggregate((acc, x) => $"_ao_BagAdd({acc}, {x})");
@@ -1045,7 +1045,16 @@ public static class TlaEmitter
             nextDisjuncts.Add(stepName);
 
             bool pinKeys = !(verify.Bounds.TryGetValue(OrgModelChecker.AgentKeyPinningBound, out var pk) && pk.Count > 0 && !ExprEvaluator.ToBool(pk[0]));
-            int toolSpendCents = ToCents(OrgModelChecker.AgentMaxToolSpendUsd(ag, spec), $"tool spend of agent {ag.Name}");
+            var spendSet = $"Agent_{ag.Name}_Spends";
+            List<OrgModelChecker.AgentSpend> spends;
+            try { spends = maxAgentSteps > 0 ? OrgModelChecker.AgentToolSpends(ag, spec, OrgModelChecker.IntBound(verify, "MaxStates", int.MaxValue)) : []; }
+            catch (OrgModelChecker.AgentSpendException ex) { throw new TlaEmitException(ex.Message); }
+            bool priced = spends.Count > 1;
+            if (priced)
+            {
+                var choices = spends.Select(s => $"[cents |-> {ToCents(s.Usd, $"tool spend of agent {ag.Name}")}, calls |-> {s.Calls}]");
+                sb.AppendLine($"{spendSet} == {{{string.Join(", ", choices)}}}");
+            }
             int maxEmits = OrgModelChecker.IntBound(verify, OrgModelChecker.MaxAgentEmitsPerActivationBound, OrgModelChecker.DefaultMaxAgentEmitsPerActivation);
 
             string RenderAgentBody(MsgDecl? inMsg, string indent)
@@ -1123,13 +1132,15 @@ public static class TlaEmitter
                     asb.AppendLine($"{indent}                  {FormatUnchanged("escalated", "mailboxes")})");
                 }
 
-                // A continuing activation keeps its inbound message, tagged with how many emits it has made so far.
+                // Both emits and priced calls consume the same activation's turn budget.
                 string turnExpr = snowcatTyped
                     ? "_ao_msg.turn"
                     : "(IF \"_ao_turn\" \\in DOMAIN _ao_msg.payload THEN _ao_msg.payload[\"_ao_turn\"] ELSE 0)";
+                string turnsUsed = priced ? $"{turnExpr} + _ao_msg.toolCalls + _ao_tc.calls + 1" : $"{turnExpr} + 1";
+                string updateCalls = priced ? ", !.toolCalls = @ + _ao_tc.calls" : "";
                 string continued = snowcatTyped
-                    ? "[_ao_msg EXCEPT !.turn = @ + 1]"
-                    : $"[_ao_msg EXCEPT !.payload = (\"_ao_turn\" :> {turnExpr} + 1) @@ _ao_msg.payload]";
+                    ? $"[_ao_msg EXCEPT !.turn = @ + 1{updateCalls}]"
+                    : $"[_ao_msg EXCEPT !.payload = (\"_ao_turn\" :> {turnExpr} + 1) @@ _ao_msg.payload{updateCalls}]";
 
                 foreach (var route in ag.Emits)
                 {
@@ -1139,7 +1150,7 @@ public static class TlaEmitter
                         // Same choices as the BFS checker: optional priced tool spend, and whether the activation keeps going
                         // after this emit (`_ao_cont`, only while another agent step remains).
                         var quantifiers = new List<string>();
-                        if (toolSpendCents > 0) quantifiers.Add($"_ao_tc \\in {{0, {toolSpendCents}}}");
+                        if (priced) quantifiers.Add($"_ao_tc \\in {spendSet}");
                         quantifiers.Add("_ao_cont \\in BOOLEAN");
                         string remaining = snowcatTyped
                             ? $"(IF _ao_cont THEN [mailboxes EXCEPT !.{inCh} = _ao_BagAdd(_ao_BagRemoveOne(@, _ao_msg), _ao_BagSingle({continued}))] ELSE {consumedMsg})"
@@ -1221,9 +1232,10 @@ public static class TlaEmitter
                         }
 
                         asb.AppendLine($"{indent}              \\/ (\\E {string.Join(", ", quantifiers)} :");
-                        asb.AppendLine($"{indent}                    /\\ (_ao_cont => (agentSteps + 1 < MaxAgentSteps /\\ {turnExpr} + 1 < {maxEmits}))");
+                        asb.AppendLine($"{indent}                    /\\ {turnsUsed} <= {ag.MaxTurns}");
+                        asb.AppendLine($"{indent}                    /\\ (_ao_cont => (agentSteps + 1 < MaxAgentSteps /\\ {turnExpr} + 1 < {maxEmits} /\\ {turnsUsed} < {ag.MaxTurns}))");
                         asb.AppendLine($"{indent}                    /\\ agentSteps' = agentSteps + 1");
-                        asb.AppendLine($"{indent}                    /\\ correlationCostCents' = correlationCostCents + {agentStepCostCents}{(toolSpendCents > 0 ? " + _ao_tc" : "")}");
+                        asb.AppendLine($"{indent}                    /\\ correlationCostCents' = correlationCostCents + {agentStepCostCents}{(priced ? " + _ao_tc.cents" : "")}");
                         asb.AppendLine($"{indent}                    /\\ correlationTokens' = correlationTokens + {agentStepTokens}");
                         asb.AppendLine($"{indent}                    /\\ mailboxes' = {mailboxUpdate}");
                         if (snowcatTyped)
@@ -1425,7 +1437,7 @@ public static class TlaEmitter
         if (snowcatTyped)
         {
             var mailboxesSnowcatType = "[" + string.Join(", ", channels.Select(c =>
-                $"{c.FieldName}: [src: Str, dst: Str, type: Str, key: Str, turn: Int, payload: {c.PayloadSnowcatType}] -> Int")) + "]";
+                $"{c.FieldName}: [src: Str, dst: Str, type: Str, key: Str, turn: Int, toolCalls: Int, payload: {c.PayloadSnowcatType}] -> Int")) + "]";
             var outboxSnowcatType = $"[mb: {mailboxesSnowcatType}, drops: Set(Str), ap: Set([actor: Str, key: Str, role: Str, hash: Str]), esc: Bool, pc: Int]";
 
             if (hasReentrant && env.ResumeSpecs.Count > 0)
