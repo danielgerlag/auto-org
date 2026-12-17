@@ -880,9 +880,9 @@ public static class AorgCliRunner
         var slaPct = (report.SlaBreachRate * 100.0).ToString("0.0", CultureInfo.InvariantCulture) + "%";
         stdout.WriteLine($"[SIMULATE] {report.OrgName} | world={report.WorldName} | runs={report.Runs} | seed={report.Seed} | {report.ElapsedMs}ms");
         stdout.WriteLine($"  Latency (ms)   : p50={report.LatencyP50Ms.ToString("0.0", CultureInfo.InvariantCulture)} | p95={report.LatencyP95Ms.ToString("0.0", CultureInfo.InvariantCulture)} | p99={report.LatencyP99Ms.ToString("0.0", CultureInfo.InvariantCulture)}");
-        stdout.WriteLine($"  Cost & Breaches: mean=${report.MeanCostUsd.ToString("0.0000", CultureInfo.InvariantCulture)} | approvals={report.TotalApprovalsRequested} | sla_breaches={report.SlaBreaches} ({slaPct}) | budget_breaches={report.BudgetBreaches}");
-        if (report.HumanEscalationsByRole.Count > 0)
-            stdout.WriteLine($"  Human Queue    : {string.Join(", ", report.HumanEscalationsByRole.Select(kv => $"{kv.Key}={kv.Value}"))}");
+        stdout.WriteLine($"  Cost & Breaches: mean=${report.MeanCostUsd.ToString("0.0000", CultureInfo.InvariantCulture)} | role_tasks={report.TotalRoleTasksAssigned} | sla_breaches={report.SlaBreaches} ({slaPct}) | budget_breaches={report.BudgetBreaches}");
+        if (report.EscalationsByRole.Count > 0)
+            stdout.WriteLine($"  Role Queue     : {string.Join(", ", report.EscalationsByRole.Select(kv => $"{kv.Key}={kv.Value}"))}");
         if (report.DecisionCounts.Count > 0)
             stdout.WriteLine($"  Decisions      : {string.Join(", ", report.DecisionCounts.Select(kv => $"{kv.Key}:{kv.Value}"))}");
         return Task.FromResult(0);
@@ -1021,8 +1021,16 @@ public static class AorgCliRunner
             org StarterOrg version "0.1.0" {
               msg WorkRequest(req_id: Id, body: Str, amount: Int)
               msg WorkProposal(req_id: Id, summary: Str, amount: Int)
-              msg ApprovalGranted(req_id: Id, role: Str, payload_hash: Hash)
               msg WorkDone(req_id: Id, amount: Int)
+
+              role_task ApproveWork(summary: Str, amount: Int) {
+                prompt: "Approve this work request?"
+                response {
+                  approved: Bool
+                  optional reason: Str = ""
+                }
+                authorizes when approved
+              }
 
               tool ActionApi {
                 effect: external_irreversible
@@ -1034,10 +1042,10 @@ public static class AorgCliRunner
 
               decision PolicyTier(amount: Int) -> Str by table(first) {
                 when amount <= 100 => "Auto"
-                when true          => "HumanReview"
+                when true          => "RoleReview"
               }
 
-              role Lead { sla: 4h on_timeout -> default_reject }
+              role Lead { sla: 4h on_timeout -> expire }
 
               agent WorkerAgent {
                 harness { model: tier("default-llm"), max_turns: 4 }
@@ -1066,16 +1074,18 @@ public static class AorgCliRunner
                     emit WorkDone(req_id, p.amount) -> External
                   } else {
                     pending_amount = p.amount
-                    request_approval {Lead} on_hash req_id
+                    assign ApproveWork(p.summary, p.amount) -> {Lead} on_hash req_id
                   }
                 }
-                on sig: ApprovalGranted from Lead {
+                on sig: ApproveWork from Lead {
                   require !done && pending_amount > 0
-                  approvals += sig.role
-                  done = true
-                  amount = pending_amount
-                  call ActionApi.execute_action(req_id, pending_amount)
-                  emit WorkDone(req_id, pending_amount) -> External
+                  if sig.approved {
+                    approvals += sig.role
+                    done = true
+                    amount = pending_amount
+                    call ActionApi.execute_action(req_id, pending_amount)
+                    emit WorkDone(req_id, pending_amount) -> External
+                  }
                 }
               }
 
@@ -1114,18 +1124,18 @@ public static class AorgCliRunner
         return 0;
     }
 
-    private sealed class AutoApproveHandler : IHumanApprovalHandler
+    private sealed class AutoApproveHandler(OrgSpec spec) : IRoleTaskHandler
     {
-        public Task<HumanApprovalDecision> RequestApprovalAsync(HumanApprovalRequest req, CancellationToken ct = default)
-            => Task.FromResult(new HumanApprovalDecision(true, $"auto-{req.RoleName.ToLowerInvariant()}@local",
-                $"Auto-approved {req.RoleName} gate on hash={req.BoundHash}"));
+        public Task<RoleTaskResponse> AssignRoleTaskAsync(RoleTaskRequest req, CancellationToken ct = default)
+            => new AutoRespondRoleTaskHandler(spec, preferAuthorize: true, principal: $"auto-{req.RoleName.ToLowerInvariant()}@local")
+                .AssignRoleTaskAsync(req, ct);
     }
 
-    private sealed class AutoRejectHandler : IHumanApprovalHandler
+    private sealed class AutoRejectHandler(OrgSpec spec) : IRoleTaskHandler
     {
-        public Task<HumanApprovalDecision> RequestApprovalAsync(HumanApprovalRequest req, CancellationToken ct = default)
-            => Task.FromResult(new HumanApprovalDecision(false, $"auto-{req.RoleName.ToLowerInvariant()}@local",
-                $"Rejected (pass --auto-approve or use `aorg viz` for interactive approval)"));
+        public Task<RoleTaskResponse> AssignRoleTaskAsync(RoleTaskRequest req, CancellationToken ct = default)
+            => new AutoRespondRoleTaskHandler(spec, preferAuthorize: false, principal: $"auto-{req.RoleName.ToLowerInvariant()}@local")
+                .AssignRoleTaskAsync(req, ct);
     }
 
     private static bool CheckDecisions(OrgSpec spec, TextWriter stderr)
@@ -1172,10 +1182,10 @@ public static class AorgCliRunner
         var bundle = OrgBundle.Build(spec, src, attest);
         var foundryConfig = BuildRuntimeConfig(spec, bindingsPath);
 
-        var (module, toolAdapters, externs, moduleApproval, modulePresets) = LoadToolModule(spec, toolsAssembly, moduleOpts, mockTools);
-        IHumanApprovalHandler approvals = moduleApproval ?? (autoApprove ? new AutoApproveHandler() : new AutoRejectHandler());
+        var (module, toolAdapters, externs, moduleRoleTasks, modulePresets) = LoadToolModule(spec, toolsAssembly, moduleOpts, mockTools);
+        IRoleTaskHandler roleTasks = moduleRoleTasks ?? (autoApprove ? new AutoApproveHandler(spec) : new AutoRejectHandler(spec));
 
-        await using var engine = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, foundryConfig, toolAdapters, approvals, externs,
+        await using var engine = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, foundryConfig, toolAdapters, roleTasks, externs,
             proofTrust: spec.Assurance is null ? null : ProofTrustOptions.FromEnvironment().WithReverification());
         var scenarios = modulePresets.Count > 0 ? modulePresets : WorldScenarioDeriver.DeriveFromSpec(spec);
 
@@ -1241,9 +1251,9 @@ public static class AorgCliRunner
         if (proof is { Passed: false })
             stderr.WriteLine($"[MODEL] {proof.VerifyName}: FAIL ({proof.ViolatedProperty}) — opening the counterexample player in unverified dev mode.");
 
-        var (module, toolAdapters, externs, moduleApproval, modulePresets) = LoadToolModule(spec, toolsAssembly, moduleOpts, mockTools);
+        var (module, toolAdapters, externs, moduleRoleTasks, modulePresets) = LoadToolModule(spec, toolsAssembly, moduleOpts, mockTools);
 
-        var broker = new InteractiveApprovalBroker(moduleApproval ?? new AutoApproveHandler(), interactiveByDefault: true);
+        var broker = new InteractiveRoleTaskBroker(moduleRoleTasks ?? new AutoApproveHandler(spec), interactiveByDefault: true);
         await using var engine = new OrgFabricEngine(bundle, vizPolicy, foundryConfig, toolAdapters, broker, externs,
             proofTrust: spec.Assurance is null ? null : ProofTrustOptions.FromEnvironment().WithReverification());
         var tla = TlaEmitter.EmitPreview(spec);
@@ -1273,14 +1283,14 @@ public static class AorgCliRunner
         IOrgToolModule? Module,
         IOrgToolAdapter[] Tools,
         IOrgExternDispatcher? Externs,
-        IHumanApprovalHandler? Approval,
+        IRoleTaskHandler? RoleTasks,
         IReadOnlyList<VisualizerScenario> Presets)
         LoadToolModule(OrgSpec spec, string? assemblyPath, Dictionary<string, string> opts, bool mockFallback)
     {
         IOrgToolModule? module = null;
         var toolsByName = new Dictionary<string, IOrgToolAdapter>(StringComparer.Ordinal);
         IOrgExternDispatcher? externs = null;
-        IHumanApprovalHandler? approval = null;
+        IRoleTaskHandler? roleTasks = null;
         var presets = new List<VisualizerScenario>();
 
         if (!string.IsNullOrWhiteSpace(assemblyPath))
@@ -1293,7 +1303,7 @@ public static class AorgCliRunner
             foreach (var t in module.CreateTools(opts))
                 toolsByName[t.ToolName] = t;
             externs = module.CreateExterns(opts);
-            approval = module.CreateApprovalHandler(opts);
+            roleTasks = module.CreateRoleTaskHandler(opts);
             foreach (var pr in module.GetPresets(opts))
                 presets.Add(new VisualizerScenario(pr.Id, pr.Title, pr.Description, pr.ExternalSender, pr.TargetActor, pr.MsgType, pr.Payload));
         }
@@ -1305,7 +1315,7 @@ public static class AorgCliRunner
             externs ??= spec.ExternFunctions.Count > 0 ? new ContractSatisfyingMockExternDispatcher(spec) : null;
         }
 
-        return (module, toolsByName.Values.ToArray(), externs, approval, presets);
+        return (module, toolsByName.Values.ToArray(), externs, roleTasks, presets);
     }
 
     private static Dictionary<string, string> ParseKeyValueOptions(string[] args, string flag)

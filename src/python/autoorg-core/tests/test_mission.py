@@ -29,7 +29,7 @@ def test_mission_discovery(host):
         "protocolVersion": 1,
         "runtime": "Python",
         "mode": "visualizer",
-        "capabilities": ["bootstrap", "approvals", "approvalQueue", "state", "flights", "dispatch", "memories", "stream"],
+        "capabilities": ["bootstrap", "roleTasks", "roleTaskQueue", "state", "flights", "dispatch", "memories", "stream"],
         "cluster": "Standalone",
     }
     assert node["id"] == str(os.getpid())
@@ -46,13 +46,13 @@ def test_pending_approvals_match_bootstrap():
             with urlopen(server.base_url + path, timeout=5) as response:
                 return json.load(response)
 
-        assert get("/api/approvals/pending") == {"pending": []}
+        assert get("/api/role-tasks/pending") == {"pending": []}
         server._handle_result("c1", {"__interrupt__": [
-            {"actor": "Desk", "role": "Manager", "bound_hash": "hash", "request_id": "gate1"}
+            {"actor": "Desk", "role": "Manager", "task": "Approve", "bound_hash": "hash", "task_id": "gate1"}
         ]})
-        pending = get("/api/bootstrap")["pendingApprovals"]
+        pending = get("/api/bootstrap")["pendingRoleTasks"]
         assert len(pending) == 1
-        assert get("/api/approvals/pending") == {"pending": pending}
+        assert get("/api/role-tasks/pending") == {"pending": pending}
 
 
 def test_mission_assets_and_visualizer(host):
@@ -88,11 +88,12 @@ def test_bootstrap_dispatch_schema_tracks_external_routes_after_reload():
             {"msgType": "Private", "allowedSources": ["Desk"]},
             {"msgType": "Missing", "allowedSources": ["Client"]},
         ]}],
-        "agents": [{"name": "Bot", "modelTier": "small", "receives": ["Ask", "ApprovalGranted"]}],
+        "agents": [{"name": "Bot", "modelTier": "small", "receives": ["Ask", "ApproveTask"]}],
+        "roleTasks": [{"name": "ApproveTask", "prompt": "Approve?", "contextParams": [], "responseFields": [{"name": "approved", "typeName": "Bool", "optional": False}], "authorizesWhen": {"kind": "ident", "name": "approved"}}],
         "messages": [
             {"name": "Open", "fields": [{"name": "id", "typeName": "Id"},
                                         {"name": "priority", "type": {"name": "Priority"}}]},
-            {"name": "Update"}, {"name": "Ask"}, {"name": "Private"}, {"name": "ApprovalGranted"},
+            {"name": "Update"}, {"name": "Ask"}, {"name": "Private"},
         ],
         "enums": [{"name": "Priority", "values": ["Low", "High"]}],
     }

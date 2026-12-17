@@ -35,7 +35,7 @@ def test_autoorg_core_verifies_bundle_runs_kernel_and_builds_topology() -> None:
     step = kernel.begin_turn("FraudGateActor", "TX-1", st0, env).advance()
     assert step["outcome"] == "committed"
     assert step["decisions_evaluated"] == [{"decision": "FraudRoute", "result": "HumanReview"}]
-    assert any(o["kind"] == "request_approval" and o["role"] == "RiskLead" for o in step["outbox"])
+    assert any(o["kind"] == "assign_role_task" and o["role"] == "RiskLead" for o in step["outbox"])
 
     topo = build_topology(bundle)
     assert topo["orgName"] == "SelfTuningFraudDesk"
@@ -73,6 +73,13 @@ def _synthetic_bundle(body, state_fields=None, tools=None, decisions=None, reent
         "judges": [],
         "decisions": decisions or [],
         "agents": [],
+        "roleTasks": [{
+            "name": "Approve",
+            "contextParams": [],
+            "prompt": "Approve?",
+            "responseFields": [{"name": "approved", "typeName": "Bool", "optional": False, "defaultValue": None}],
+            "authorizesWhen": None,
+        }],
         "verifications": [],
         "externFns": [],
         "actors": [{
@@ -96,7 +103,7 @@ def test_kernel_numeric_operands_reject_null_bool_and_non_finite_like_dotnet() -
     bundle = _synthetic_bundle([{
         "$type": "if",
         "condition": _bin(">", _member("req", "amount"), _lit(1000)),
-        "thenBranch": [{"$type": "request_approval", "rolesExpr": _lit("Lead"), "payloadHashExpr": _lit("h")}],
+        "thenBranch": [{"$type": "assign_role_task", "taskName": "Approve", "contextArgs": [], "rolesExpr": _lit("Lead"), "payloadHashExpr": _lit("h")}],
         "elseBranch": [],
     }])
     for bad in ({}, {"amount": None}, {"amount": float("nan")}, {"amount": "NaN"}, {"amount": float("inf")}, {"amount": "Infinity"}, {"amount": True}, {"amount": "1_000"}):
@@ -147,15 +154,15 @@ def test_kernel_string_rendering_roles_and_eval_errors_match_dotnet() -> None:
         "", "2", "0.1", "1E+17", "1E-05", "True", "False", "12345678901", "-0",
     ]
     body = [
-        {"$type": "request_approval", "rolesExpr": _member("req", "roles"), "payloadHashExpr": {"$type": "call", "funcName": "hash", "args": [_member("req", "a"), _member("req", "b"), _member("req", "c")]}},
+        {"$type": "assign_role_task", "taskName": "Approve", "contextArgs": [], "rolesExpr": _member("req", "roles"), "payloadHashExpr": {"$type": "call", "funcName": "hash", "args": [_member("req", "a"), _member("req", "b"), _member("req", "c")]}},
         {"$type": "append_memory", "memoryName": "M", "entryExpr": _member("req", "a")},
     ]
     step = _run(_synthetic_bundle(body), {"roles": None, "a": 2.0, "b": True, "c": None})
     assert step["outcome"] == "committed"
-    assert [o for o in step["outbox"] if o["kind"] == "request_approval"] == []
+    assert [o for o in step["outbox"] if o["kind"] == "assign_role_task"] == []
     assert step["outbox"] == [{"kind": "append_memory", "memory": "M", "entry": "2"}]
     step = _run(_synthetic_bundle(body), {"roles": "Lead", "a": 2.0, "b": True, "c": None})
-    assert step["outbox"][0] == {"kind": "request_approval", "role": "Lead", "bound_hash": "2:True:"}
+    assert step["outbox"][0] == {"kind": "assign_role_task", "role": "Lead", "task": "Approve", "context_args": {}, "bound_hash": "2:True:"}
 
     subset = [{"$type": "assign", "targetField": "ok", "value": _bin("subset_of", _member("req", "a"), _member("req", "b")), "setAdd": False}]
     fields = [{"name": "ok", "typeName": "Bool", "defaultValue": _lit(False)}]

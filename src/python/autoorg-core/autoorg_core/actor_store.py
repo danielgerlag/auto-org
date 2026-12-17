@@ -122,7 +122,7 @@ class PersistedActorEntry:
 _EFFECT_FIELDS = {
     "invoke_tool": ("idempotency_key", "tool_name", "op_name", "args"),
     "emit": ("envelope",),
-    "request_approval": ("role_name", "bound_hash", "approved_envelope"),
+    "assign_role_task": ("role_name", "task_name", "context_args", "bound_hash", "response_envelope"),
     "escalate": ("role_name", "reason"),
     "append_memory": ("memory_name", "entry"),
     "curate_memory": ("memory_name", "entry"),
@@ -192,11 +192,11 @@ def _validate_batch(batch: dict[str, Any]) -> None:
             raise ValueError("Effect identity must be a string")
         for name in _EFFECT_FIELDS[kind]:
             value = effect[name]
-            if name in ("envelope", "approved_envelope"):
+            if name in ("envelope", "response_envelope"):
                 _decode_envelope(value)
-            elif name == "args":
+            elif name in ("args", "context_args"):
                 if not isinstance(value, dict):
-                    raise ValueError("Tool arguments must be an object")
+                    raise ValueError(f"Effect {name} must be an object")
             elif name == "every_duration" and value is None:
                 continue
             elif not isinstance(value, str):
@@ -253,11 +253,16 @@ def materialize_batch(
         elif kind == "emit":
             effect["envelope"] = _envelope_wire(OrgEnvelope("emit_" + digest, envelope.correlation_id,
                                                             actor_name, item["target"], item["msg_type"], item["payload"], root_id))
-        elif kind == "request_approval":
-            effect.update(role_name=item["role"], bound_hash=item["bound_hash"],
-                          approved_envelope=_envelope_wire(OrgEnvelope(
-                              "approval_" + digest, envelope.correlation_id, item["role"], actor_name,
-                              "ApprovalGranted", {key_field or "task_id": key, "role": item["role"], "payload_hash": item["bound_hash"]}, root_id)))
+        elif kind == "assign_role_task":
+            effect.update(
+                role_name=item["role"],
+                task_name=item["task"],
+                context_args=to_json_value(item.get("context_args") or {}),
+                bound_hash=item.get("bound_hash") or "",
+                response_envelope=_envelope_wire(OrgEnvelope(
+                    "rt_" + digest, envelope.correlation_id, item["role"], actor_name,
+                    item["task"], {key_field or "task_id": key, "role": item["role"], "hash": item.get("bound_hash") or ""}, root_id)),
+            )
         elif kind == "escalate":
             effect.update(role_name=item["role"], reason=item["reason"])
         elif kind in ("append_memory", "curate_memory"):

@@ -160,8 +160,8 @@ def send_order(pub_base: str, order_id: str, amount: int, out_of_order: bool, or
 def approve_order(pub_base: str, order_id: str, org_id: str | None = None, admin_base: str | None = None) -> tuple[str, str]:
     """Approve a parked FinanceLead gate via the signed approvals endpoint.
 
-    Listing is admin-port (`GET /v1/approvals/pending`). The decision
-    (`POST /v1/approvals/{id}/decide`) is on the public port and requires the admin
+    Listing is admin-port (`GET /v1/role-tasks/pending`). The decision
+    (`POST /v1/role-tasks/{id}/respond`) is on the public port and requires the admin
     API key, because this stack sets no approval HMAC secret and no JWT issuer.
     `ApprovalGranted` on `/v1/ingress` is rejected.
     """
@@ -170,7 +170,7 @@ def approve_order(pub_base: str, order_id: str, org_id: str | None = None, admin
     deadline = time.time() + 20
     match: dict[str, Any] | None = None
     while time.time() < deadline:
-        code, data = http_json(f"{admin}{prefix}/approvals/pending", admin=True)
+        code, data = http_json(f"{admin}{prefix}/role-tasks/pending", admin=True)
         if code == 200:
             match = next(
                 (
@@ -184,25 +184,25 @@ def approve_order(pub_base: str, order_id: str, org_id: str | None = None, admin
         time.sleep(0.4)
     if match is None:
         raise AssertionError(f"No parked FinanceLead approval for {order_id}")
-    req_id = quote(str(match["requestId"]), safe="")
+    task_id = quote(str(match["taskId"]), safe="")
     decided = must_json(
-        f"{pub_base}{prefix}/approvals/{req_id}/decide",
-        {"approved": True, "principal": "finance-lead@scale-test", "reason": "scale-test approval"},
+        f"{pub_base}{prefix}/role-tasks/{task_id}/respond",
+        {"response": {"approved": True}, "principal": "finance-lead@scale-test", "reason": "scale-test approval"},
         admin=True,
     )
-    return decided.get("ingressPod", ""), str(match["requestId"])
+    return decided.get("ingressPod", ""), str(match["taskId"])
 
 
-def replay_resolved_approval(pub_base: str, request_id: str, org_id: str | None = None) -> None:
-    """Replay a decide that already removed the gate. The actor committed on the first call."""
+def replay_resolved_approval(pub_base: str, task_id: str, org_id: str | None = None) -> None:
+    """Replay a response that already removed the task. The actor committed on the first call."""
     prefix = f"/v1/orgs/{org_id}" if org_id else "/v1"
     code, data = http_json(
-        f"{pub_base}{prefix}/approvals/{quote(request_id, safe='')}/decide",
-        {"approved": True, "principal": "finance-lead@scale-test", "reason": "scale-test replay"},
+        f"{pub_base}{prefix}/role-tasks/{quote(task_id, safe='')}/respond",
+        {"response": {"approved": True}, "principal": "finance-lead@scale-test", "reason": "scale-test replay"},
         admin=True,
     )
     if code != 404:
-        raise AssertionError(f"Expected 404 replaying resolved approval {request_id}, got {code}: {data}")
+        raise AssertionError(f"Expected 404 replaying resolved role task {task_id}, got {code}: {data}")
 
 
 def wait_for_metrics(admin_url: str, expected_orders: int, expected_rev: int, org_id: str | None = None, timeout_s: float = 35.0) -> dict[str, Any]:
@@ -225,7 +225,7 @@ def run_appliance_test(pub_url: str, admin_url: str, sink_url: str) -> None:
     print(" k3s TEST 1: aorg-server --mode appliance (3 -> 5 -> 2+SIGKILL -> 3)")
     print("==================================================================")
     must_json(f"{sink_url}/reset", {})
-    psql("aorg_appliance", "TRUNCATE autoorg_actors, autoorg_audit_log, autoorg_pending_approvals RESTART IDENTITY;")
+    psql("aorg_appliance", "TRUNCATE autoorg_actors, autoorg_audit_log, autoorg_pending_role_tasks RESTART IDENTITY;")
 
     # Verify --admin-port isolation on public port :8080!
     c_pub, _ = http_json(f"{pub_url}/v1/state")

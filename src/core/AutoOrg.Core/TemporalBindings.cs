@@ -64,16 +64,31 @@ public static class TemporalBindings
 
     private static void ValidatePrecedence(OrgSpec spec, PrecedenceAssertion claim, Action<string> error)
     {
-        MsgDecl? Message(string name)
+        IReadOnlyList<FieldDecl>? PayloadFields(string name)
         {
-            if (spec.Messages.Where(m => m.Name == name).ToList() is [var msg]) return msg;
-            error($"unknown or ambiguous message '{name}'.");
+            if (spec.Messages.Where(m => m.Name == name).ToList() is [var msg]) return msg.Fields;
+            if (spec.RoleTaskDecls.Where(rt => rt.Name == name).ToList() is [var rt])
+            {
+                var fields = new List<FieldDecl>
+                {
+                    new("role", "Str"),
+                    new("principal", "Str"),
+                    new("hash", "Hash")
+                };
+                foreach (var rf in rt.ResponseFields) fields.Add(new(rf.Name, rf.TypeName));
+                // Include key fields from actors that handle this role_task
+                foreach (var actor in spec.Actors.Where(a => a.KeyBy is not null && a.Handlers.Any(h => h.MsgType == rt.Name)))
+                    if (!fields.Any(f => f.Name == actor.KeyBy!.Name))
+                        fields.Add(actor.KeyBy!);
+                return fields;
+            }
+            error($"unknown or ambiguous message or role_task '{name}'.");
             return null;
         }
 
-        var message = Message(claim.Message);
-        var prerequisite = Message(claim.Prerequisite);
-        if (message is null || prerequisite is null) return;
+        var messageFields = PayloadFields(claim.Message);
+        var prerequisiteFields = PayloadFields(claim.Prerequisite);
+        if (messageFields is null || prerequisiteFields is null) return;
         if (claim.Matching.Count == 0)
             error("matching requires at least one field.");
         var matching = new HashSet<string>(StringComparer.Ordinal);
@@ -81,17 +96,17 @@ public static class TemporalBindings
         {
             if (string.IsNullOrWhiteSpace(field) || !matching.Add(field))
                 error($"empty or duplicate matching field '{field}'.");
-            else if (message.Fields.Where(f => f.Name == field).ToList() is not [var left] ||
-                     prerequisite.Fields.Where(f => f.Name == field).ToList() is not [var right])
-                error($"matching field '{field}' must be declared exactly once on both '{message.Name}' and '{prerequisite.Name}'.");
+            else if (messageFields.Where(f => f.Name == field).ToList() is not [var left] ||
+                     prerequisiteFields.Where(f => f.Name == field).ToList() is not [var right])
+                error($"matching field '{field}' must be declared exactly once on both '{claim.Message}' and '{claim.Prerequisite}'.");
             else if (left.TypeName != right.TypeName)
                 error($"matching field '{field}' has different types '{left.TypeName}' and '{right.TypeName}'.");
             else if (!IsScalar(spec, left.TypeName))
                 error($"matching field '{field}' has unsupported type '{left.TypeName}'; expected a scalar or enum.");
         }
 
-        foreach (var id in message.Fields.Where(f => f.TypeName == "Id"))
-            if (prerequisite.Fields.Contains(id) && !matching.Contains(id.Name))
+        foreach (var id in messageFields.Where(f => f.TypeName == "Id"))
+            if (prerequisiteFields.Contains(id) && !matching.Contains(id.Name))
                 error($"matching must include shared Id field '{id.Name}'.");
     }
 

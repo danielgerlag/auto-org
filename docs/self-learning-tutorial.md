@@ -220,11 +220,11 @@ Shadow Divergence Report (examples/SelfTuningFraudDesk/data/shadow-diff.jsonl)
   [DIVERGED] corr=TX-103 actor=FraudGateActor msg=TransactionSubmitted
     outcome  : Committed -> Committed
     decisions: [FraudRoute=AutoApprove] -> [FraudRoute=HumanReview]
-    outbox   : [irreversible_tool:CardLedgerApi.settle_charge, emit:External:TransactionSettled] -> [request_approval:RiskLead:TX-103]
+    outbox   : [irreversible_tool:CardLedgerApi.settle_charge, emit:External:TransactionSettled] -> [assign_role_task:RiskLead:ReviewCharge:TX-103]
   [DIVERGED] corr=TX-104 actor=FraudGateActor msg=TransactionSubmitted
     outcome  : Committed -> Committed
     decisions: [FraudRoute=AutoApprove] -> [FraudRoute=HumanReview]
-    outbox   : [irreversible_tool:CardLedgerApi.settle_charge, emit:External:TransactionSettled] -> [request_approval:RiskLead:TX-104]
+    outbox   : [irreversible_tool:CardLedgerApi.settle_charge, emit:External:TransactionSettled] -> [assign_role_task:RiskLead:ReviewCharge:TX-104]
 ```
 
 ---

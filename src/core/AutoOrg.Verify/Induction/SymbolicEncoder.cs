@@ -1326,7 +1326,7 @@ internal sealed class SymbolicEncoder
                 return Merge(c, t, e);
             }
 
-            case AppendMemoryStmt or CurateMemoryStmt or RequestApprovalStmt or EscalateStmt
+            case AppendMemoryStmt or CurateMemoryStmt or AssignRoleTaskStmt or EscalateStmt
                 or ScheduleTimerStmt or CancelTimerStmt or ScheduleReminderStmt or CancelReminderStmt:
                 return st; // outbox-only effects: no actor-state change
 

@@ -132,8 +132,9 @@ public sealed class ActionMutationTests
         org Dispatch version "1" {
           msg Task(id: Id, generation: Int, digest: Hash)
           msg Done(id: Id, value: Int)
-          role Owner { sla: 1h on_timeout -> default_reject }
-          role Reviewer { sla: 1h on_timeout -> default_reject }
+          role Owner { sla: 1h on_timeout -> expire }
+          role Reviewer { sla: 1h on_timeout -> expire }
+          role_task ApproveTask(id: Id) { prompt: "Approve?" response { approved: Bool } authorizes when approved }
           decision Required(flag: Bool) -> Set<Role> by table(first) {
             when flag => {Owner}
             when true => {}
@@ -146,7 +147,7 @@ public sealed class ActionMutationTests
               let x = call Cache.get(id)
               require m.generation == seen && x > 0
               if m.digest != current {
-                request_approval {Owner, Reviewer} on_hash m.digest
+                assign ApproveTask(id) -> {Owner, Reviewer} on_hash m.digest
                 escalate Owner reason "changed"
               } else {
                 require Owner in signers
@@ -176,15 +177,15 @@ public sealed class ActionMutationTests
         string[] Changes(string op) => mutants.Where(m => m.Operator == op).Select(m => m.Mutated).ToArray();
 
         Assert.Equal(["require true && x > 0", "if false { … } else { … }"], Changes(SpecMutator.StaleRevision));
-        Assert.Equal(["request_approval {Reviewer} on_hash m.digest", "request_approval {Owner} on_hash m.digest",
+        Assert.Equal(["assign ApproveTask(id) -> {Reviewer} on_hash m.digest", "assign ApproveTask(id) -> {Owner} on_hash m.digest",
             "require true", "{}"], Changes(SpecMutator.DropApprovalRequirement));
-        Assert.Equal(["request_approval {Owner, Reviewer} on_hash \"__mutated__\""], Changes(SpecMutator.ChangeApprovalPayload));
+        Assert.Equal(["assign ApproveTask(id) -> {Owner, Reviewer} on_hash \"__mutated__\""], Changes(SpecMutator.ChangeApprovalPayload));
         Assert.Single(Changes(SpecMutator.DropEscalate));
         Assert.Equal(["emit Done(id, seen) -> Other", "emit Done(id, seen) -> External"], Changes(SpecMutator.ChangeRecipient));
         Assert.Equal(["call Sink.write(seen, true); call Sink.write(seen, true)"], Changes(SpecMutator.DuplicateToolCall));
         Assert.Equal(["call Sink.write(1, true)", "call Sink.write(0, true)", "call Sink.write(seen, false)"],
             Changes(SpecMutator.ChangeToolArgument));
-        Assert.Equal(["escalate Owner reason \"changed\"; request_approval {Owner, Reviewer} on_hash m.digest",
+        Assert.Equal(["escalate Owner reason \"changed\"; assign ApproveTask(id) -> {Owner, Reviewer} on_hash m.digest",
             "call Sink.write(seen, true); seen = m.generation + 1", "emit Done(id, seen) -> Receiver; call Sink.write(seen, true)"],
             Changes(SpecMutator.ReorderActions));
     }
@@ -195,7 +196,7 @@ public sealed class ActionMutationTests
         var spec = AorgParser.Parse("""
             org Queue version "1" {
               msg Result(id: Id, generation: Int)
-              role Lead { sla: 1h on_timeout -> default_reject }
+              role Lead { sla: 1h on_timeout -> expire }
               actor Gate keyed_by(id: Id) {
                 state { expected: Int = 2 accepted: Int = 2 stale: Bool = false }
                 on r: Result from World {

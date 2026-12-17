@@ -252,7 +252,7 @@
 .mc-node .mc-kind { font-size: 11px; letter-spacing: .1em; text-transform: uppercase; }
 .mc-node .mc-status { font-size: 11px; fill: var(--tone); }
 .mc-node:is([data-status=active],[data-status=success]) { --tone: var(--green); }
-.mc-node:is([data-status=blocked],[data-status=waiting_human]) { --tone: var(--amber); }
+.mc-node:is([data-status=blocked],[data-status=waiting_role]) { --tone: var(--amber); }
 .mc-node[data-status=error] { --tone: var(--red); }
 .mc-traffic { color: var(--green); fill: var(--green); }
 .mc-node .mc-traffic { fill: var(--green); }

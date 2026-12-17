@@ -34,7 +34,7 @@ connection_string = "Host=postgres;Port=5432;Database=aorg;Username=aorg;Passwor
 
 [server]
 admin_api_key = "$(secret admin-api-key)"
-approval_mode = "deferred"
+role_task_mode = "deferred"
 EOF
 kubectl -n aorg create secret generic aorg-config --from-file=aorg.toml="$bindings" --from-file=org.aorg="$ORG" \
   --dry-run=client -o yaml | kubectl apply -f -

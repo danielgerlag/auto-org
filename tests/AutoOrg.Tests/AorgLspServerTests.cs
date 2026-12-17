@@ -18,7 +18,7 @@ public sealed class AorgLspServerTests
             op pay(order_id: Id, amount_usd: Int) -> Str
           }
 
-          role Manager { sla: 4h on_timeout -> default_reject }
+          role Manager { sla: 4h on_timeout -> expire }
 
           actor OrderActor keyed_by(order_id: Id) {
             state { paid: Bool = false }
@@ -39,7 +39,7 @@ public sealed class AorgLspServerTests
             effect: external_irreversible
             op pay(order_id: Id) -> Str
           }
-          role Manager { sla: 4h on_timeout -> default_reject }
+          role Manager { sla: 4h on_timeout -> expire }
           agent RogueAgent {
             harness { model: tier("m"), max_turns: 2 }
             tools: [PaymentApi]
@@ -88,7 +88,7 @@ public sealed class AorgLspServerTests
         const string spec = """
             org GuardDemo version "1.0" {
               msg Pay(id: Id, amount: Int)
-              role Manager { sla: 1h on_timeout -> default_reject }
+              role Manager { sla: 1h on_timeout -> expire }
               actor PayActor keyed_by(id: Id) {
                 state { paid: Bool = false  amount: Int = 0  approvals: Set<Str> = {} }
                 on ev: Pay from Customer {

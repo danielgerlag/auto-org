@@ -10,7 +10,7 @@ max_pool_size = "$${AORG_PG_MAX_POOL_SIZE}"
 
 [server]
 admin_api_key = "$${ADMIN_API_KEY}"
-approval_mode = "deferred"
+role_task_mode = "deferred"
 
 # Synchronous ingress answers 202 + receipt after 25 s, below the timeouts of clients and proxies in front of the LB.
 [ingress]

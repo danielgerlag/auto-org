@@ -164,28 +164,28 @@
 
     async function pollApprovals() {
       try {
-        const r = await fetch('/api/approvals');
+        const r = await fetch('/api/role-tasks');
         const data = await r.json();
-        const items = data.pending || data.approvals || (Array.isArray(data) ? data : []);
+        const items = data.pending || (Array.isArray(data) ? data : []);
         const card = document.getElementById('approvalsCard');
         card.style.display = items.length ? 'block' : 'none';
         document.getElementById('approvals').innerHTML = items.map(p => {
-          const reqId = p.requestId || p.RequestId || p.id;
+          const taskId = p.taskId || p.TaskId || p.id;
           const corr = p.correlationId || p.CorrelationId || '';
-          const role = p.role || p.Role || 'FinanceController';
+          const role = p.roleName || p.role || 'FinanceController';
           return `<div class="approval">
-            <div><b>${esc(role)}</b> gate for <code>${esc(corr)}</code><div class="sub">requestId: ${esc(reqId)}</div></div>
+            <div><b>${esc(role)}</b> task for <code>${esc(corr)}</code><div class="sub">taskId: ${esc(taskId)}</div></div>
             <div class="btns">
-              <button onclick="decide('${esc(reqId)}', true)">Approve</button>
-              <button class="reject" onclick="decide('${esc(reqId)}', false)">Reject</button>
+              <button onclick="decide('${esc(taskId)}', true)">Approve</button>
+              <button class="reject" onclick="decide('${esc(taskId)}', false)">Reject</button>
             </div>
           </div>`;
         }).join('');
       } catch {}
     }
 
-    async function decide(requestId, approved) {
-      await fetch(`/api/approvals/${encodeURIComponent(requestId)}/decide`, {
+    async function decide(taskId, approved) {
+      await fetch(`/api/role-tasks/${encodeURIComponent(taskId)}/respond`, {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ approved })
       });

@@ -36,7 +36,7 @@ The lexer recognizes 11 two-character operator tokens before falling back to sin
 
 | Token | Meaning | Where used |
 | :--- | :--- | :--- |
-| `->` | Return type, message target, timeout action, or field rename | `decision ... -> Str`, `emit M(...) -> Target`, `on_timeout -> default_reject`, `map old -> new`, `deny agent(*) -> tool(T)` |
+| `->` | Return type, message target, timeout action, or field rename | `decision ... -> Str`, `emit M(...) -> Target`, `assign T(...) -> {Role}`, `on_timeout -> expire`, `map old -> new`, `deny agent(*) -> tool(T)` |
 | `=>` | Rule table arm separator | `when cond => result` |
 | `~>` | Information-flow taint edge | `deny classification(Restricted) ~> external` |
 | `..` | Inclusive range separator | `tunable(0.7, 0.5..0.9)`, `linear(x, 0..100)` |
@@ -117,11 +117,13 @@ Single-character delimiters and operators: `{`, `}`, `(`, `)`, `[`, `]`, `,`, `:
 | `let` | Binds a local variable from `judge`, `decide`, `extern`, or `call` | Actor handler statement |
 | `map` | Renames a state field during migration | `migrate { actor ... { map old -> new } }` |
 | `on` | Declares an actor message handler | `actor { on m: Msg from Sender { ... } }` |
-| `on_hash` | Binds a human approval request to a payload hash | `request_approval {Role} on_hash expr` |
+| `on_hash` | Binds a role task assignment to a payload/effect hash | `assign Task(...) -> {Role} on_hash expr` |
+| `role_task` | Declares a typed task assignable to external roles | Top-level declaration |
+| `assign` | Assigns a `role_task` to one or more roles | Actor handler statement |
+| `timeout` | Handles role task SLA expiration | `on timeout [t:] TaskName { ... }` |
 | `on_timeout` | Specifies SLA expiration action | `role { sla: 4h on_timeout -> ... }` |
 | `op` | Declares a typed tool operation signature | `tool` |
 | `reason` | Human-readable escalation reason string | `escalate Role reason "..."` |
-| `request_approval` | Parks execution for human role sign-off | Actor handler statement |
 | `require` | Guard precondition (blocks turn in actor; disqualifies candidate in utility) | Actor handler / `decision ... by utility` |
 | `stash_until` | Defers an out-of-order envelope until predicate holds | Actor handler statement |
 | `subset_of` | Set inclusion (`required subset_of approvals`) | Expressions |
@@ -141,13 +143,14 @@ Single-character delimiters and operators: `{`, `}`, `(`, `)`, `[`, `]`, `,`, `:
 | `skill` | `source`, `description` |
 | `judge` | `model`, `decision_tier`, `questions`, `noul`, `choice`, `score` |
 | `decision` | `table`, `unique`, `first`, `collect`, `utility`, `maximize`, `linear`, `protocol`, `daci`, `signoff`, `consent`, `quorum_vote`, `approvers`, `vetoers`, `consult` |
-| `role` | `sla`, `on_timeout`, `default_reject`, `escalate` |
+| `role` | `sla`, `on_timeout`, `expire`, `escalate` |
+| `role_task` | `prompt`, `response`, `optional`, `authorizes`, `when` |
 | `actor` | `keyed_by`, `memory_groups`, `state` |
 | `agent` | `thread_by`, `harness`, `model`, `tier`, `max_turns`, `max_tokens`, `private_memory`, `memory_groups`, `tools`, `skills`, `decisions`, `receives`, `emits`, `escalates_to`, `directive` |
 | `policy` | `deny`, `agent`, `tool`, `classification`, `external` |
 | `budget` | `max_usd_per_correlation`, `max_tokens_per_correlation`, `max_latency_ms`, `on_exceeded`, `halt`, `escalate` |
 | `domain` | `from`, `exports`, `exports_msgs`, `imports`, `imports_msgs`, `exports_memory`, `exports_memories`, `actors`, `agents`, `assume`, `assumes`, `guarantee`, `guarantees` |
-| `world` | `arrivals`, `seed`, `judge_latency_ms`, `approval_latency_min`, `approval_rate`, `profile`, `uniform`, `normal`, `choice`, `const` |
+| `world` | `arrivals`, `seed`, `judge_latency_ms`, `role_task_latency_min`, `role_task_rate`, `profile`, `uniform`, `normal`, `choice`, `const` |
 | `learn` | `targets`, `evaluator`, `frozen`, `metric`, `step_size`, `require_approval` |
 | `migrate` | `from`, `actor`, `map`, `init`, `drop` |
 | `verify` | `bounds`, `world_emit`, `fair`, `optional`, `invariant`, `temporal`, `correlation_cost`, `correlation_tokens` |
@@ -162,7 +165,7 @@ Single-character delimiters and operators: `{`, `}`, `(`, `)`, `[`, `]`, `,`, `:
 | Data classifications | `Public`, `Internal`, `Confidential`, `Restricted` |
 | Decision hit policies | `unique`, `first`, `collect` |
 | Governance protocols | `daci`, `signoff`, `consent`, `quorum_vote` |
-| Role timeout actions | `default_reject`, `escalate(<Role>)` |
+| Role timeout actions | `expire`, `escalate(<Role>)` |
 | Budget breach actions | `halt`, `escalate(<Role>)` |
 
 ### Built-in functions
@@ -193,7 +196,7 @@ Single-character delimiters and operators: `{`, `}`, `(`, `)`, `[`, `]`, `,`, `:
 | Type | Runtime representation (.NET / Python) | Default / domain notes |
 | :--- | :--- | :--- |
 | `Id` | `string` / `str` | Entity correlation key used in `keyed_by(field: Id)` and message payloads. |
-| `Hash` | `string` / `str` | Content or payload digest bound to `request_approval ... on_hash <expr>`. |
+| `Hash` | `string` / `str` | Content or payload digest bound to `assign <Task>(...) -> <roles> on_hash <expr>`. |
 | `Str` | `string` / `str` | UTF-8 string. |
 | `Int` | `int` / `int` | Signed 32-bit integer (checked arithmetic for `+` and `-`). |
 | `Float` | `double` / `float` | IEEE-754 double-precision floating-point number. |
@@ -210,6 +213,6 @@ Single-character delimiters and operators: `{`, `}`, `(`, `)`, `[`, `]`, `,`, `:
 ### Built-in runtime identifiers
 
 - **`External`**: Reserved virtual target in `emit Msg(...) -> External` (routes message out of the organization to `OnExternalOutput` / `WebhookEgressDispatcher`). Never declare an actor or agent named `External`.
-- **`ApprovalGranted`**: Reserved inbound message delivered by the runtime when a human `role` approves a `request_approval` gate. Payload contains the actor's `keyed_by` field (if keyed), `role` (`Str`), and `payload_hash` (`Hash`).
+- **`role_task` response envelope**: Delivered by the runtime when a `role` responds to an `assign <Task>(...)` statement. Payload contains the actor's `keyed_by` field (if keyed), `role` (`Str`), `principal` (`Str`), `hash` (`Hash`), and every declared `response { ... }` field (with declared defaults applied to omitted `optional` fields). If a role task's SLA expires with `on_timeout -> expire`, the runtime delivers `on timeout [t:] <Task>` (`t.role`, `t.task`, `t.hash`) when declared, or marks the actor `escalated`.
 - **`result`**: Implicit identifier bound to the return value inside `extern fn ... ensures <expr>`.
 - **`correlation_cost` / `correlation_tokens`**: Built-in global state variables accessible inside unquantified `verify` invariants (`invariant Cap: always correlation_cost <= 2.0`).

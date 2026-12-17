@@ -178,7 +178,7 @@ public static class TlaEmitter
         "WF", "WITH", "WITNESS", "ACTION",
         // Top-level emitter variables & constants
         "Init", "Next", "Spec", "vars", "Ids", "Hashes", "MaxAgentSteps", "MaxMailboxes", "MaxRepeatTicks",
-        "mailboxes", "approvals", "escalated", "worldFired", "agentSteps",
+        "mailboxes", "roleTasks", "escalated", "worldFired", "agentSteps",
         "correlationCostCents", "correlationTokens", "stepParity", "suspended", "tunables", "TunableSpace",
         "Fairness", "PendingMessages", "PendingCount", "DropTicks", "DropTickSet", "MailboxLimitExceeded", "ApplyOutbox",
         "EmptyMailboxes", "EmptyOutbox", "AddMailboxes", "SuspendedCount", "pendingCount",
@@ -195,7 +195,7 @@ public static class TlaEmitter
 
     private static string RemoveOneCopy(string bag, string msg) => $"({bag} (-) SetToBag({{{msg}}}))";
 
-    private sealed record MailChannel(string FieldName, string PayloadSnowcatType, bool IsTick, string? MsgType, string? ApprovalActor);
+    private sealed record MailChannel(string FieldName, string PayloadSnowcatType, bool IsTick, string? MsgType, string? RoleTaskActor);
 
     private static string MsgEnvelope(string src, string dst, string type, string key, string payload, bool snowcatTyped) =>
         snowcatTyped
@@ -236,7 +236,8 @@ public static class TlaEmitter
     }
 
     private static string MsgChannelField(string msgName) => $"c_msg_{SafeId(msgName)}";
-    private static string ApprovalChannelField(string actorName) => $"c_appr_{SafeId(actorName)}";
+    private static string RoleTaskChannelField(string actorName, string taskName) => $"c_rt_{SafeId(actorName)}_{SafeId(taskName)}";
+    private static string RoleTaskTimeoutChannelField(string actorName, string taskName) => $"c_rtto_{SafeId(actorName)}_{SafeId(taskName)}";
     private const string TickChannelField = "c_tick";
 
     private static bool ContainsTimerOrReminder(IEnumerable<ActorStmt> stmts) => stmts.Any(s => s switch
@@ -305,12 +306,22 @@ public static class TlaEmitter
         };
     }
 
-    /// <summary>
-    /// The runtime's `ApprovalGranted` payload (ActorStateCodec.Materialize): the requesting actor's key field (or
-    /// `task_id` when unkeyed) holding its instance key, the approving role and the bound payload hash.
-    /// </summary>
-    private static string ApprovalPayloadRecord(ActorDecl actor) =>
-        $"[{SafeId(actor.KeyBy?.Name ?? "task_id")} |-> _ao_pa.key, {SafeId("role")} |-> _ao_pa.role, {SafeId("payload_hash")} |-> _ao_pa.hash]";
+    private static string RoleTaskPayloadRecord(ActorDecl actor, RoleTaskDecl task, Dictionary<string, string> respFields)
+    {
+        var entries = new List<string>
+        {
+            $"{SafeId(actor.KeyBy?.Name ?? "task_id")} |-> _ao_pa.key",
+            $"{SafeId("role")} |-> _ao_pa.role",
+            $"{SafeId("principal")} |-> \"role\"",
+            $"{SafeId("hash")} |-> _ao_pa.hash"
+        };
+        foreach (var rf in task.ResponseFields)
+            entries.Add($"{SafeId(rf.Name)} |-> {respFields[rf.Name]}");
+        return "[" + string.Join(", ", entries) + "]";
+    }
+
+    private static string RoleTaskTimeoutPayloadRecord(ActorDecl actor, string taskName) =>
+        $"[{SafeId(actor.KeyBy?.Name ?? "task_id")} |-> _ao_pa.key, {SafeId("role")} |-> _ao_pa.role, {SafeId("task")} |-> {Quote(taskName)}, {SafeId("hash")} |-> _ao_pa.hash]";
 
     /// <summary>
     /// The frame condition closing every step: variables not in <paramref name="modified"/> stay unchanged, and
@@ -330,12 +341,18 @@ public static class TlaEmitter
             ? $"(_ao_msg.type = {Quote(h.MsgType)})"
             : $"(_ao_msg.type = {Quote(h.MsgType)} /\\ _ao_msg.src \\in {{{string.Join(", ", h.AllowedSources.Select(Quote))}}})";
 
-    private static bool ContainsApprovalRequest(IEnumerable<ActorStmt> stmts) => stmts.Any(s => s switch
+    private static IEnumerable<string> AssignedRoleTaskNames(IEnumerable<ActorStmt> stmts)
     {
-        RequestApprovalStmt => true,
-        IfStmt ifs => ContainsApprovalRequest(ifs.ThenBranch) || ContainsApprovalRequest(ifs.ElseBranch),
-        _ => false
-    });
+        foreach (var s in stmts)
+        {
+            if (s is AssignRoleTaskStmt rt) yield return rt.TaskName;
+            else if (s is IfStmt ifs)
+            {
+                foreach (var n in AssignedRoleTaskNames(ifs.ThenBranch)) yield return n;
+                foreach (var n in AssignedRoleTaskNames(ifs.ElseBranch)) yield return n;
+            }
+        }
+    }
 
     private static string SafeId(string name)
     {
@@ -458,6 +475,7 @@ public static class TlaEmitter
     private sealed class DerivedDomains(ValueDomains d) : ITlaValueDomains
     {
         public IReadOnlyList<object> MessageFieldDomain(MsgDecl msg, FieldDecl f, string? targetActor = null) => d.MessageFieldDomain(msg, f, targetActor);
+        public IReadOnlyList<object> RoleTaskFieldDomain(RoleTaskDecl task, RoleTaskResponseFieldDecl f) => d.RoleTaskFieldDomain(task, f);
         public IReadOnlyList<object> ExternReturnDomain(ExternFnDecl? ext, string fnName) => d.ExternReturnDomain(ext, fnName);
         public IReadOnlyList<object> ToolReturnDomain(string toolName, string opName, string returnType) => d.ToolReturnDomain(toolName, opName, returnType);
         public IReadOnlyList<double> JudgeProbabilitySamples(string judgeName, string path, string legacyMemberName) =>
@@ -508,7 +526,13 @@ public static class TlaEmitter
         // Every step flips `stepParity`, so a step that leaves the org state unchanged (e.g. a handler that consumes a
         // message and re-emits an identical one) still counts as its fairness class being taken, as in the BFS checker.
         bool useStepParity = verify.Temporals.Count > 0;
-        var approvingActors = spec.Actors.Where(a => a.Handlers.Any(h => ContainsApprovalRequest(h.Body))).ToList();
+        var roleTaskByName = spec.RoleTaskDecls.ToDictionary(rt => rt.Name, StringComparer.Ordinal);
+        var assignedPairs = spec.Actors
+            .SelectMany(a => a.Handlers.SelectMany(h => AssignedRoleTaskNames(h.Body))
+                .Distinct(StringComparer.Ordinal)
+                .Where(roleTaskByName.ContainsKey)
+                .Select(tn => (Actor: a, Task: roleTaskByName[tn])))
+            .ToList();
         bool hasTicks = spec.Actors.Any(a => a.Handlers.Any(h => h.HandlerKind is "timer" or "reminder" || ContainsTimerOrReminder(h.Body)));
 
         var channels = new List<MailChannel>();
@@ -519,17 +543,31 @@ public static class TlaEmitter
                 var pType = m.Fields.Count == 0
                     ? "[_empty: Bool]"
                     : "[" + string.Join(", ", m.Fields.Select(f => $"{SafeId(f.Name)}: {SnowcatFieldType(f.TypeName, floatEnc.UsePairs)}")) + "]";
-                channels.Add(new MailChannel(MsgChannelField(m.Name), pType, IsTick: false, MsgType: m.Name, ApprovalActor: null));
+                channels.Add(new MailChannel(MsgChannelField(m.Name), pType, IsTick: false, MsgType: m.Name, RoleTaskActor: null));
             }
-            foreach (var a in approvingActors)
+            foreach (var (a, rt) in assignedPairs)
             {
-                var pType = $"[{SafeId(a.KeyBy?.Name ?? "task_id")}: Str, {SafeId("role")}: Str, {SafeId("payload_hash")}: Str]";
-                channels.Add(new MailChannel(ApprovalChannelField(a.Name), pType, IsTick: false, MsgType: "ApprovalGranted", ApprovalActor: a.Name));
+                var fieldTypes = new List<string>
+                {
+                    $"{SafeId(a.KeyBy?.Name ?? "task_id")}: Str",
+                    $"{SafeId("role")}: Str",
+                    $"{SafeId("principal")}: Str",
+                    $"{SafeId("hash")}: Str"
+                };
+                foreach (var rf in rt.ResponseFields)
+                    fieldTypes.Add($"{SafeId(rf.Name)}: {SnowcatFieldType(rf.TypeName, floatEnc.UsePairs)}");
+                channels.Add(new MailChannel(RoleTaskChannelField(a.Name, rt.Name), "[" + string.Join(", ", fieldTypes) + "]", IsTick: false, MsgType: rt.Name, RoleTaskActor: a.Name));
+                var timeoutType = OrgStepKernel.RoleTaskTimeoutMsgType(rt.Name);
+                if (a.Handlers.Any(h => h.HandlerKind == "role_task_timeout" && h.MsgType == timeoutType))
+                {
+                    var tpType = $"[{SafeId(a.KeyBy?.Name ?? "task_id")}: Str, {SafeId("role")}: Str, {SafeId("task")}: Str, {SafeId("hash")}: Str]";
+                    channels.Add(new MailChannel(RoleTaskTimeoutChannelField(a.Name, rt.Name), tpType, IsTick: false, MsgType: timeoutType, RoleTaskActor: a.Name));
+                }
             }
             if (hasTicks)
-                channels.Add(new MailChannel(TickChannelField, "[tick: Int, rep: Bool]", IsTick: true, MsgType: null, ApprovalActor: null));
+                channels.Add(new MailChannel(TickChannelField, "[tick: Int, rep: Bool]", IsTick: true, MsgType: null, RoleTaskActor: null));
             if (channels.Count == 0)
-                channels.Add(new MailChannel("c_empty", "[_empty: Bool]", IsTick: true, MsgType: null, ApprovalActor: null));
+                channels.Add(new MailChannel("c_empty", "[_empty: Bool]", IsTick: true, MsgType: null, RoleTaskActor: null));
         }
 
         headerSb.AppendLine($"---- MODULE {spec.Name}_{verify.Name} ----");
@@ -562,10 +600,10 @@ public static class TlaEmitter
                     ? $"DropTickSet(B, d, k, ts) == [B EXCEPT !.{TickChannelField} = [_ao_m \\in {{_ao_x \\in DOMAIN @ : ~(_ao_x.dst = d /\\ _ao_x.key = k /\\ _ao_x.type \\in ts)}} |-> @[_ao_m]]]"
                     : "DropTickSet(B, d, k, ts) == B");
                 headerSb.AppendLine("AddMailboxes(M1, M2) == [" + string.Join(", ", channels.Select(c => $"{c.FieldName} |-> _ao_BagAdd(M1.{c.FieldName}, M2.{c.FieldName})")) + "]");
-                headerSb.AppendLine("EmptyOutbox == [mb |-> EmptyMailboxes, drops |-> {}, ap |-> {}, esc |-> FALSE, pc |-> 0]");
+                headerSb.AppendLine("EmptyOutbox == [mb |-> EmptyMailboxes, drops |-> {}, ap |-> _ao_EmptyBag, esc |-> FALSE, pc |-> 0]");
                 headerSb.AppendLine("ApplyOutbox(w, d, k, ob) ==");
                 headerSb.AppendLine("  [mb |-> AddMailboxes(DropTickSet(w.mb, d, k, ob.drops), ob.mb),");
-                headerSb.AppendLine("   ap |-> w.ap \\cup ob.ap,");
+                headerSb.AppendLine("   ap |-> _ao_BagAdd(w.ap, ob.ap),");
                 headerSb.AppendLine("   es |-> IF ob.esc THEN w.es \\cup {k} ELSE w.es,");
                 headerSb.AppendLine("   pc |-> w.pc + ob.pc]");
             }
@@ -589,7 +627,7 @@ public static class TlaEmitter
                 headerSb.AppendLine("  LET o == Head(ops)");
                 headerSb.AppendLine("      w2 == CASE o.op = \"add\" -> [w EXCEPT !.mb = @ (+) o.bag]");
                 headerSb.AppendLine("              [] o.op = \"drop\" -> [w EXCEPT !.mb = DropTicks(@, o.dst, k, o.type)]");
-                headerSb.AppendLine("              [] o.op = \"appr\" -> [w EXCEPT !.ap = @ \\cup o.set]");
+                headerSb.AppendLine("              [] o.op = \"appr\" -> [w EXCEPT !.ap = @ (+) SetToBag(o.set)]");
                 headerSb.AppendLine("              [] OTHER -> [w EXCEPT !.es = @ \\cup {k}]");
                 headerSb.AppendLine("  IN ApplyOutbox(w2, k, Tail(ops))");
             }
@@ -597,7 +635,7 @@ public static class TlaEmitter
         }
         floatEnc.EmitHelpers(headerSb);
 
-        var vars = new List<string> { "mailboxes", "approvals", "escalated", "worldFired", "agentSteps", "correlationCostCents", "correlationTokens" };
+        var vars = new List<string> { "mailboxes", "roleTasks", "escalated", "worldFired", "agentSteps", "correlationCostCents", "correlationTokens" };
         if (snowcatTyped) vars.Add("pendingCount");
         if (hasTunables) vars.Add("tunables");
         if (hasReentrant) vars.Add("suspended");
@@ -821,7 +859,7 @@ public static class TlaEmitter
                     {
                         var pcBase = !snowcatTyped ? null : isTickHandler ? "pendingCount" : "_ao_pcB";
                         var path = new TurnPath(
-                            St: "_ao_st0", Mb: "_ao_mbB", Ap: "approvals", Es: "escalated",
+                            St: "_ao_st0", Mb: "_ao_mbB", Ap: "roleTasks", Es: "escalated",
                             Su: hasReentrant ? "_ao_su0" : null,
                             Ob: turn.CanYield ? (snowcatTyped ? "EmptyOutbox" : "<<>>") : null,
                             BaseMb: "_ao_mbB",
@@ -859,7 +897,7 @@ public static class TlaEmitter
                 sb.AppendLine($"{stepName} ==");
                 if (!snowcatTyped)
                 {
-                    sb.AppendLine(RenderHandlerForChannel(null, HandlerParamType(h, a, msgByName), "  "));
+                    sb.AppendLine(RenderHandlerForChannel(null, HandlerParamType(h, a, msgByName, roleTaskByName), "  "));
                 }
                 else
                 {
@@ -869,12 +907,29 @@ public static class TlaEmitter
                         if (hasTicks)
                             matching.Add((TickChannelField, VType.Record([new("tick", VType.Int), new("rep", VType.Bool)])));
                     }
-                    else if (h.MsgType == "ApprovalGranted")
+                    else if (h.HandlerKind == "role_task_timeout")
                     {
-                        if (approvingActors.Any(x => x.Name == a.Name))
-                            matching.Add((ApprovalChannelField(a.Name), VType.Record([new(a.KeyBy?.Name ?? "task_id", VType.Str), new("role", VType.Str), new("payload_hash", VType.Str)])));
-                        if (msgByName.TryGetValue("ApprovalGranted", out var agMsg))
-                            matching.Add((MsgChannelField("ApprovalGranted"), VType.Record(agMsg.Fields.Select(f => new KeyValuePair<string, VType>(f.Name, TypeOfDecl(f.TypeName))))));
+                        var tName = h.MsgType.StartsWith(OrgStepKernel.RoleTaskTimeoutSender + ":", StringComparison.Ordinal)
+                            ? h.MsgType[(OrgStepKernel.RoleTaskTimeoutSender.Length + 1)..]
+                            : h.MsgType;
+                        if (assignedPairs.Any(p => p.Actor.Name == a.Name && p.Task.Name == tName))
+                            matching.Add((RoleTaskTimeoutChannelField(a.Name, tName),
+                                VType.Record([new(a.KeyBy?.Name ?? "task_id", VType.Str), new("role", VType.Str), new("task", VType.Str), new("hash", VType.Str)])));
+                    }
+                    else if (roleTaskByName.TryGetValue(h.MsgType, out var rtDecl))
+                    {
+                        if (assignedPairs.Any(p => p.Actor.Name == a.Name && p.Task.Name == rtDecl.Name))
+                        {
+                            var fields = new List<KeyValuePair<string, VType>>
+                            {
+                                new(a.KeyBy?.Name ?? "task_id", VType.Str),
+                                new("role", VType.Str),
+                                new("principal", VType.Str),
+                                new("hash", VType.Str)
+                            };
+                            foreach (var rf in rtDecl.ResponseFields) fields.Add(new(rf.Name, TypeOfDecl(rf.TypeName)));
+                            matching.Add((RoleTaskChannelField(a.Name, rtDecl.Name), VType.Record(fields)));
+                        }
                     }
                     else if (msgByName.TryGetValue(h.MsgType, out var m))
                     {
@@ -916,7 +971,7 @@ public static class TlaEmitter
                 var dropBranches = new List<string>();
                 foreach (var ch in channels.Where(c => !c.IsTick && c.MsgType is not null))
                 {
-                    if (ch.ApprovalActor is not null && ch.ApprovalActor != a.Name) continue;
+                    if (ch.RoleTaskActor is not null && ch.RoleTaskActor != a.Name) continue;
                     var matchingHandlers = a.Handlers.Where(h => h.MsgType == ch.MsgType).ToList();
                     if (matchingHandlers.Any(h => h.AllowedSources.Contains("*"))) continue;
                     var allowed = matchingHandlers.SelectMany(h => h.AllowedSources).Distinct(StringComparer.Ordinal).ToList();
@@ -976,7 +1031,7 @@ public static class TlaEmitter
                 sb.AppendLine($"           _ao_fresh == ActorAt_{actorName}(_ao_key)");
                 sb.AppendLine($"           _ao_st0 == {rebased}");
                 sb.AppendLine($"           _ao_su0 == [suspended EXCEPT !.y{rs.YieldId} = @ \\ {{_ao_s}}]");
-                sb.AppendLine($"           _ao_w0 == ApplyOutbox([mb |-> mailboxes, ap |-> approvals, es |-> escalated, pc |-> pendingCount], {Quote(actorName)}, _ao_key, _ao_s.ob)");
+                sb.AppendLine($"           _ao_w0 == ApplyOutbox([mb |-> mailboxes, ap |-> roleTasks, es |-> escalated, pc |-> pendingCount], {Quote(actorName)}, _ao_key, _ao_s.ob)");
                 sb.Append(lets);
                 sb.AppendLine("       IN");
             }
@@ -991,7 +1046,7 @@ public static class TlaEmitter
                 sb.AppendLine($"           _ao_fresh == ActorAt_{actorName}(_ao_key)");
                 sb.AppendLine($"           _ao_st0 == {rebased}");
                 sb.AppendLine("           _ao_su0 == suspended \\ {_ao_s}");
-                sb.AppendLine("           _ao_w0 == ApplyOutbox([mb |-> mailboxes, ap |-> approvals, es |-> escalated], _ao_key, _ao_s.ob)");
+                sb.AppendLine("           _ao_w0 == ApplyOutbox([mb |-> mailboxes, ap |-> roleTasks, es |-> escalated], _ao_key, _ao_s.ob)");
                 sb.Append(lets);
                 sb.AppendLine("       IN");
             }
@@ -1266,75 +1321,130 @@ public static class TlaEmitter
         }
 
         var roleFairness = new List<string>();
-        if (approvingActors.Count > 0 || msgByName.ContainsKey("ApprovalGranted"))
+        if (assignedPairs.Count > 0)
         {
-            nextDisjuncts.Add("Human_Approval_Step");
-            // The runtime routes ApprovalGranted back to the requesting instance with a fixed payload shape per actor.
-            var approvalPayload = approvingActors.Count == 1
-                ? ApprovalPayloadRecord(approvingActors[0])
-                : "(CASE " + string.Join(" [] ", approvingActors.Select(a => $"_ao_pa.actor = {Quote(a.Name)} -> {ApprovalPayloadRecord(a)}")) + ")";
+            nextDisjuncts.Add("Role_Task_Step");
 
             var escalatableRoles = spec.Roles
                 .Where(r => r.TimeoutAction == "escalate" && !string.IsNullOrWhiteSpace(r.EscalateTarget))
                 .ToList();
 
-            // Approve (only while the mailbox has room, as in the BFS checker), reject, or SLA-escalate one pending approval.
+            List<Dictionary<string, string>> EnumerateTlaRoleTaskResponses(RoleTaskDecl rt)
+            {
+                var list = new List<Dictionary<string, string>> { new(StringComparer.Ordinal) };
+                foreach (var rf in rt.ResponseFields)
+                {
+                    var dom = FormatDomain(domains.RoleTaskFieldDomain(rt, rf), rf.TypeName, $"domain of {rt.Name}.{rf.Name}", spec, verify, floatEnc);
+                    var next = new List<Dictionary<string, string>>();
+                    foreach (var p in list)
+                    {
+                        foreach (var v in dom)
+                        {
+                            var copy = new Dictionary<string, string>(p, StringComparer.Ordinal) { [rf.Name] = v };
+                            next.Add(copy);
+                        }
+                    }
+                    list = next;
+                }
+                return list;
+            }
+
             void AppendResolution(string? role)
             {
                 var branches = new List<string>();
-                if (approvingActors.Count > 0)
+                foreach (var (aa, rt) in assignedPairs)
                 {
-                    if (snowcatTyped)
+                    foreach (var resp in EnumerateTlaRoleTaskResponses(rt))
                     {
-                        foreach (var aa in approvingActors)
+                        var payloadRec = RoleTaskPayloadRecord(aa, rt, resp);
+                        if (snowcatTyped)
                         {
-                            var apprMsg = MsgEnvelope("_ao_pa.role", "_ao_pa.actor", "\"ApprovalGranted\"", "_ao_pa.key", ApprovalPayloadRecord(aa), snowcatTyped: true);
+                            var respMsg = MsgEnvelope("_ao_pa.role", "_ao_pa.actor", Quote(rt.Name), "_ao_pa.key", payloadRec, snowcatTyped: true);
                             branches.Add(
-                                $"(/\\ _ao_pa.actor = {Quote(aa.Name)}\n" +
+                                $"(/\\ _ao_pa.actor = {Quote(aa.Name)} /\\ _ao_pa.task = {Quote(rt.Name)}\n" +
                                 "            /\\ pendingCount < MaxMailboxes\n" +
-                                "            /\\ approvals' = approvals \\ {_ao_pa}\n" +
-                                $"            /\\ mailboxes' = {AddToMailbox("mailboxes", ApprovalChannelField(aa.Name), [apprMsg], snowcatTyped: true)}\n" +
+                                "            /\\ roleTasks' = _ao_BagRemoveOne(roleTasks, _ao_pa)\n" +
+                                $"            /\\ mailboxes' = {AddToMailbox("mailboxes", RoleTaskChannelField(aa.Name, rt.Name), [respMsg], snowcatTyped: true)}\n" +
                                 "            /\\ pendingCount' = pendingCount + 1\n" +
-                                $"            {FormatUnchanged("approvals", "mailboxes", "pendingCount")})");
+                                $"            {FormatUnchanged("roleTasks", "mailboxes", "pendingCount")})");
+                        }
+                        else
+                        {
+                            branches.Add(
+                                $"(/\\ _ao_pa.actor = {Quote(aa.Name)} /\\ _ao_pa.task = {Quote(rt.Name)}\n" +
+                                "            /\\ PendingCount(mailboxes) < MaxMailboxes\n" +
+                                "            /\\ roleTasks' = roleTasks (-) SetToBag({_ao_pa})\n" +
+                                $"            /\\ mailboxes' = {AddToBag("mailboxes", [$"[src |-> _ao_pa.role, dst |-> _ao_pa.actor, type |-> {Quote(rt.Name)}, key |-> _ao_pa.key, payload |-> {payloadRec}]"])}\n" +
+                                $"            {FormatUnchanged("roleTasks", "mailboxes")})");
+                        }
+                    }
+                }
+                // Timeout/Escalation branch: honor `on_timeout -> escalate(TargetRole)` chains!
+                foreach (var er in escalatableRoles)
+                {
+                    var escExpr = snowcatTyped
+                        ? $"_ao_BagAdd(_ao_BagRemoveOne(roleTasks, _ao_pa), _ao_BagSingle([_ao_pa EXCEPT !.role = {Quote(er.EscalateTarget!)}]))"
+                        : $"(roleTasks (-) SetToBag({{_ao_pa}})) (+) SetToBag({{[_ao_pa EXCEPT !.role = {Quote(er.EscalateTarget!)}]}}) ";
+                    branches.Add(
+                        $"(/\\ _ao_pa.role = {Quote(er.Name)}\n" +
+                        $"            /\\ roleTasks' = {escExpr.TrimEnd()}\n" +
+                        $"            {FormatUnchanged("roleTasks")})");
+                }
+                var nonEscGuard = escalatableRoles.Count > 0
+                    ? $"_ao_pa.role \\notin {{{string.Join(", ", escalatableRoles.Select(r => Quote(r.Name)))}}}\n            /\\ "
+                    : "";
+                foreach (var (aa, rt) in assignedPairs)
+                {
+                    var timeoutMsgType = OrgStepKernel.RoleTaskTimeoutMsgType(rt.Name);
+                    bool hasTimeoutHandler = aa.Handlers.Any(h => h.HandlerKind == "role_task_timeout" && h.MsgType == timeoutMsgType);
+                    if (hasTimeoutHandler)
+                    {
+                        var tpRec = RoleTaskTimeoutPayloadRecord(aa, rt.Name);
+                        if (snowcatTyped)
+                        {
+                            var toMsg = MsgEnvelope(Quote(OrgStepKernel.RoleTaskTimeoutSender), "_ao_pa.actor", Quote(timeoutMsgType), "_ao_pa.key", tpRec, snowcatTyped: true);
+                            branches.Add(
+                                $"(/\\ {nonEscGuard}_ao_pa.actor = {Quote(aa.Name)} /\\ _ao_pa.task = {Quote(rt.Name)}\n" +
+                                "            /\\ pendingCount < MaxMailboxes\n" +
+                                "            /\\ roleTasks' = _ao_BagRemoveOne(roleTasks, _ao_pa)\n" +
+                                $"            /\\ mailboxes' = {AddToMailbox("mailboxes", RoleTaskTimeoutChannelField(aa.Name, rt.Name), [toMsg], snowcatTyped: true)}\n" +
+                                "            /\\ pendingCount' = pendingCount + 1\n" +
+                                $"            {FormatUnchanged("roleTasks", "mailboxes", "pendingCount")})");
+                        }
+                        else
+                        {
+                            branches.Add(
+                                $"(/\\ {nonEscGuard}_ao_pa.actor = {Quote(aa.Name)} /\\ _ao_pa.task = {Quote(rt.Name)}\n" +
+                                "            /\\ PendingCount(mailboxes) < MaxMailboxes\n" +
+                                "            /\\ roleTasks' = roleTasks (-) SetToBag({_ao_pa})\n" +
+                                $"            /\\ mailboxes' = {AddToBag("mailboxes", [$"[src |-> {Quote(OrgStepKernel.RoleTaskTimeoutSender)}, dst |-> _ao_pa.actor, type |-> {Quote(timeoutMsgType)}, key |-> _ao_pa.key, payload |-> {tpRec}]"])}\n" +
+                                $"            {FormatUnchanged("roleTasks", "mailboxes")})");
                         }
                     }
                     else
                     {
+                        var removeExpr = snowcatTyped ? "_ao_BagRemoveOne(roleTasks, _ao_pa)" : "roleTasks (-) SetToBag({_ao_pa})";
                         branches.Add(
-                            "(/\\ PendingCount(mailboxes) < MaxMailboxes\n" +
-                            "            /\\ approvals' = approvals \\ {_ao_pa}\n" +
-                            $"            /\\ mailboxes' = {AddToBag("mailboxes", [$"[src |-> _ao_pa.role, dst |-> _ao_pa.actor, type |-> \"ApprovalGranted\", key |-> _ao_pa.key, payload |-> {approvalPayload}]"])}\n" +
-                            $"            {FormatUnchanged("approvals", "mailboxes")})");
+                            $"(/\\ {nonEscGuard}_ao_pa.actor = {Quote(aa.Name)} /\\ _ao_pa.task = {Quote(rt.Name)}\n" +
+                            $"            /\\ roleTasks' = {removeExpr}\n" +
+                            "            /\\ escalated' = escalated \\cup {_ao_pa.key}\n" +
+                            $"            {FormatUnchanged("roleTasks", "escalated")})");
                     }
                 }
-                // Timeout/Reject branch: honor `on_timeout -> escalate(TargetRole)` chains!
-                foreach (var er in escalatableRoles)
-                {
-                    branches.Add(
-                        $"(/\\ _ao_pa.role = {Quote(er.Name)}\n" +
-                        $"            /\\ approvals' = (approvals \\ {{_ao_pa}}) \\cup {{[_ao_pa EXCEPT !.role = {Quote(er.EscalateTarget!)}]}}\n" +
-                        $"            {FormatUnchanged("approvals")})");
-                }
-                branches.Add(
-                    (escalatableRoles.Count > 0
-                        ? $"(/\\ _ao_pa.role \\notin {{{string.Join(", ", escalatableRoles.Select(r => Quote(r.Name)))}}}\n            /\\ approvals' = approvals \\ {{_ao_pa}}\n"
-                        : "(/\\ approvals' = approvals \\ {_ao_pa}\n") +
-                    "            /\\ escalated' = escalated \\cup {_ao_pa.key}\n" +
-                    $"            {FormatUnchanged("approvals", "escalated")})");
 
-                sb.AppendLine("  \\E _ao_pa \\in approvals :");
+                sb.AppendLine("  \\E _ao_pa \\in DOMAIN roleTasks :");
                 if (role is not null) sb.AppendLine($"    /\\ _ao_pa.role = {Quote(role)}");
                 sb.AppendLine("    /\\ (\\/ " + string.Join("\n        \\/ ", branches) + ")");
                 sb.AppendLine();
             }
 
-            sb.AppendLine(@"\* --- Human Role Approval & SLA Timeout/Escalation Steps ---");
-            sb.AppendLine("Human_Approval_Step ==");
+            sb.AppendLine(@"\* --- Role Task Response & SLA Timeout/Escalation Steps ---");
+            sb.AppendLine("Role_Task_Step ==");
             AppendResolution(null);
-            // Fairness class role(R): resolve some pending approval currently assigned to R.
+            // Fairness class role(R): resolve some pending role task currently assigned to R.
             foreach (var r in spec.Roles)
             {
-                var opName = $"Human_Approval_Role_{SafeId(r.Name)}";
+                var opName = $"Role_Task_Role_{SafeId(r.Name)}";
                 sb.AppendLine($"{opName} ==");
                 AppendResolution(r.Name);
                 roleFairness.Add(opName);
@@ -1344,7 +1454,7 @@ public static class TlaEmitter
         sb.AppendLine(@"\* --- Specification (Init / Next / Fairness) ---");
         sb.AppendLine("Init ==");
         sb.AppendLine(snowcatTyped ? "  /\\ mailboxes = EmptyMailboxes" : "  /\\ mailboxes = EmptyBag");
-        sb.AppendLine("  /\\ approvals = {}");
+        sb.AppendLine(snowcatTyped ? "  /\\ roleTasks = _ao_EmptyBag" : "  /\\ roleTasks = EmptyBag");
         sb.AppendLine("  /\\ escalated = {}");
         sb.AppendLine($"  /\\ worldFired = [_ao_g \\in 1..{worldGroupCount} |-> 0]");
         sb.AppendLine("  /\\ agentSteps = 0");
@@ -1432,7 +1542,7 @@ public static class TlaEmitter
         {
             var mailboxesSnowcatType = "[" + string.Join(", ", channels.Select(c =>
                 $"{c.FieldName}: [src: Str, dst: Str, type: Str, key: Str, turn: Int, toolCalls: Int, payload: {c.PayloadSnowcatType}] -> Int")) + "]";
-            var outboxSnowcatType = $"[mb: {mailboxesSnowcatType}, drops: Set(Str), ap: Set([actor: Str, key: Str, role: Str, hash: Str]), esc: Bool, pc: Int]";
+            var outboxSnowcatType = $"[mb: {mailboxesSnowcatType}, drops: Set(Str), ap: [actor: Str, key: Str, role: Str, task: Str, hash: Str] -> Int, esc: Bool, pc: Int]";
 
             if (hasReentrant && env.ResumeSpecs.Count > 0)
             {
@@ -1447,7 +1557,7 @@ public static class TlaEmitter
                 if (v == ContractViolationVar) return "Str";
                 if (v == "worldFired") return "Int -> Int";
                 if (v == "escalated") return "Set(Str)";
-                if (v == "approvals") return "Set([actor: Str, key: Str, role: Str, hash: Str])";
+                if (v == "roleTasks") return "[actor: Str, key: Str, role: Str, task: Str, hash: Str] -> Int";
                 if (v == "tunables")
                 {
                     var tType = floatEnc.UsePairs ? "<<Int, Int>>" : "Int";
@@ -1557,14 +1667,26 @@ public static class TlaEmitter
         return $"\\A _ao_k \\in DOMAIN actor_{actorName} : LET {qAlias} == actor_{actorName}[_ao_k] IN {RenderExpr(predicate, ctx)}";
     }
 
-    private static VType HandlerParamType(ActorHandler h, ActorDecl actor, Dictionary<string, MsgDecl> msgByName)
+    private static VType HandlerParamType(ActorHandler h, ActorDecl actor, Dictionary<string, MsgDecl> msgByName, Dictionary<string, RoleTaskDecl> roleTaskByName)
     {
         if (h.HandlerKind is "timer" or "reminder")
             return VType.Record([new("tick", VType.Int), new("rep", VType.Bool)]);
+        if (h.HandlerKind == "role_task_timeout")
+            return VType.Record([new(actor.KeyBy?.Name ?? "task_id", VType.Str), new("role", VType.Str), new("task", VType.Str), new("hash", VType.Str)]);
         if (msgByName.TryGetValue(h.MsgType, out var m))
             return VType.Record(m.Fields.Select(f => new KeyValuePair<string, VType>(f.Name, TypeOfDecl(f.TypeName))));
-        if (h.MsgType == "ApprovalGranted")
-            return VType.Record([new(actor.KeyBy?.Name ?? "task_id", VType.Str), new("role", VType.Str), new("payload_hash", VType.Str)]);
+        if (roleTaskByName.TryGetValue(h.MsgType, out var rt))
+        {
+            var fields = new List<KeyValuePair<string, VType>>
+            {
+                new(actor.KeyBy?.Name ?? "task_id", VType.Str),
+                new("role", VType.Str),
+                new("principal", VType.Str),
+                new("hash", VType.Str)
+            };
+            foreach (var rf in rt.ResponseFields) fields.Add(new(rf.Name, TypeOfDecl(rf.TypeName)));
+            return VType.Record(fields);
+        }
         return VType.Unknown;
     }
 
@@ -1623,12 +1745,12 @@ public static class TlaEmitter
     private static string RenderCommit(EmitEnv env, TurnInfo t, TurnPath p, string indent)
     {
         var actorVar = $"actor_{t.Actor.Name}";
-        var mod = new List<string> { actorVar, "mailboxes", "approvals", "escalated" };
+        var mod = new List<string> { actorVar, "mailboxes", "roleTasks", "escalated" };
         var items = new List<string>
         {
             $"{actorVar}' = (_ao_key :> {p.St}) @@ {actorVar}",
             $"mailboxes' = {p.Mb}",
-            $"approvals' = {p.Ap}",
+            $"roleTasks' = {p.Ap}",
             $"escalated' = {p.Es}"
         };
         if (p.Pc is not null)
@@ -1968,26 +2090,30 @@ public static class TlaEmitter
                 }
             }
 
-            case RequestApprovalStmt ra:
+            case AssignRoleTaskStmt rt:
             {
-                // The kernel requests one approval per role: a set of roles, or a single role value.
-                var rolesType = TypeOf(ra.RolesExpr, ctx);
-                var rolesTla = RenderExpr(ra.RolesExpr, ctx);
-                if (rolesType.Kind is not (VKind.Set or VKind.Unknown)) rolesTla = $"{{{ToStr(rolesTla, rolesType, "request_approval roles")}}}";
-                var hashTla = ToStr(RenderExpr(ra.PayloadHashExpr, ctx), TypeOf(ra.PayloadHashExpr, ctx), "request_approval on_hash");
+                // The kernel assigns one role_task per role: a set of roles, or a single role value.
+                var rolesType = TypeOf(rt.RolesExpr, ctx);
+                var rolesTla = RenderExpr(rt.RolesExpr, ctx);
+                if (rolesType.Kind is not (VKind.Set or VKind.Unknown)) rolesTla = $"{{{ToStr(rolesTla, rolesType, "assign roles")}}}";
+                var hashTla = rt.PayloadHashExpr is null
+                    ? "\"\""
+                    : ToStr(RenderExpr(rt.PayloadHashExpr, ctx), TypeOf(rt.PayloadHashExpr, ctx), "assign on_hash");
                 var reqs = Fresh("_ao_rq");
                 var roleVar = Fresh("_ao_r");
                 var nextAp = Fresh("_ao_ap");
                 if (env.SnowcatTyped)
                 {
+                    var reqBag = Fresh("_ao_rqb");
                     var lets = new StringBuilder();
-                    lets.AppendLine($"{indent}LET {reqs} == {{[actor |-> {Quote(t.Actor.Name)}, key |-> _ao_key, role |-> {roleVar}, hash |-> {hashTla}] : {roleVar} \\in {rolesTla}}}");
-                    lets.AppendLine($"{indent}    {nextAp} == {p.Ap} \\cup {reqs}");
+                    lets.AppendLine($"{indent}LET {reqs} == {{[actor |-> {Quote(t.Actor.Name)}, key |-> _ao_key, role |-> {roleVar}, task |-> {Quote(rt.TaskName)}, hash |-> {hashTla}] : {roleVar} \\in {rolesTla}}}");
+                    lets.AppendLine($"{indent}    {reqBag} == [_ao_e \\in {reqs} |-> 1]");
+                    lets.AppendLine($"{indent}    {nextAp} == _ao_BagAdd({p.Ap}, {reqBag})");
                     var np = p with { Ap = nextAp };
                     if (p.Ob is not null)
                     {
                         var nextOb = Fresh("_ao_ob");
-                        lets.AppendLine($"{indent}    {nextOb} == [{p.Ob} EXCEPT !.ap = @ \\cup {reqs}]");
+                        lets.AppendLine($"{indent}    {nextOb} == [{p.Ob} EXCEPT !.ap = _ao_BagAdd(@, {reqBag})]");
                         np = np with { Ob = nextOb };
                     }
                     lets.AppendLine($"{indent}IN");
@@ -1995,7 +2121,7 @@ public static class TlaEmitter
                     return lets.ToString();
                 }
                 var npUntyped = WithOp(p with { Ap = nextAp }, $"[op |-> \"appr\", set |-> {reqs}]");
-                return $"{indent}LET {reqs} == {{[actor |-> {Quote(t.Actor.Name)}, key |-> _ao_key, role |-> {roleVar}, hash |-> {hashTla}] : {roleVar} \\in {rolesTla}}}\n{indent}    {nextAp} == {p.Ap} \\cup {reqs} IN\n{Next(npUntyped, indent + "  ")}";
+                return $"{indent}LET {reqs} == {{[actor |-> {Quote(t.Actor.Name)}, key |-> _ao_key, role |-> {roleVar}, task |-> {Quote(rt.TaskName)}, hash |-> {hashTla}] : {roleVar} \\in {rolesTla}}}\n{indent}    {nextAp} == {p.Ap} (+) SetToBag({reqs}) IN\n{Next(npUntyped, indent + "  ")}";
             }
 
             case EscalateStmt:

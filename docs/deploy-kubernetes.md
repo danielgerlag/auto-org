@@ -31,7 +31,7 @@ With no org specified, the release runs the Level 01 expense checker bundled in 
 | Mode | Key Helm values | Notes |
 | :--- | :--- | :--- |
 | Single replica, file state (default) | `state.store=file` | `json_dir` on a `/state` PVC. Requires `replicaCount=1`. |
-| Multi-replica, PostgreSQL | `state.store=postgres` | Shared `autoorg_pending_approvals` table and Postgres actor store. |
+| Multi-replica, PostgreSQL | `state.store=postgres` | Shared `autoorg_pending_role_tasks` table and Postgres actor store. |
 | Orleans silo mesh | `cluster.mode=orleans`, `cluster.orleans.provider=postgres` or `redis` | N silos form an Orleans cluster via the membership table (no DNS discovery needed). Does not serve `/ui`. |
 | Multi-org control plane | `server.mode=api`, `state.store=postgres` | Deploy and manage multiple orgs via `/v1/orgs/*` and `/mission`. |
 

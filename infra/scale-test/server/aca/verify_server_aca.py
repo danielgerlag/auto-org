@@ -131,7 +131,7 @@ def approve_order(base_url: str, order_id: str, org_id: str | None = None, admin
     """Approve a parked FinanceLead gate via the signed approvals endpoint.
 
     `ApprovalGranted` is rejected on `/v1/ingress`. Deferred mode records the gate in
-    `GET /v1/approvals/pending` (admin auth) and accepts `POST /v1/approvals/{id}/decide`
+    `GET /v1/role-tasks/pending` (admin auth) and accepts `POST /v1/role-tasks/{id}/respond`
     when the request carries the admin API key. This stack sets no approval HMAC
     secret and no JWT issuer, so decide requires that key.
     """
@@ -140,7 +140,7 @@ def approve_order(base_url: str, order_id: str, org_id: str | None = None, admin
     deadline = time.time() + 20
     match: dict[str, Any] | None = None
     while time.time() < deadline:
-        code, data = http_json(f"{admin}{prefix}/approvals/pending", admin=True)
+        code, data = http_json(f"{admin}{prefix}/role-tasks/pending", admin=True)
         if code == 200:
             match = next(
                 (
@@ -154,25 +154,25 @@ def approve_order(base_url: str, order_id: str, org_id: str | None = None, admin
         time.sleep(0.4)
     if match is None:
         raise AssertionError(f"No parked FinanceLead approval for {order_id}")
-    req_id = quote(str(match["requestId"]), safe="")
+    task_id = quote(str(match["taskId"]), safe="")
     decided = must_json(
-        f"{base_url}{prefix}/approvals/{req_id}/decide",
-        {"approved": True, "principal": "finance-lead@scale-test", "reason": "scale-test approval"},
+        f"{base_url}{prefix}/role-tasks/{task_id}/respond",
+        {"response": {"approved": True}, "principal": "finance-lead@scale-test", "reason": "scale-test approval"},
         admin=True,
     )
-    return decided.get("ingressPod", ""), str(match["requestId"])
+    return decided.get("ingressPod", ""), str(match["taskId"])
 
 
-def replay_resolved_approval(base_url: str, request_id: str, org_id: str | None = None) -> None:
-    """Replay a decide that already removed the gate. The actor committed on the first call."""
+def replay_resolved_approval(base_url: str, task_id: str, org_id: str | None = None) -> None:
+    """Replay a response that already removed the task. The actor committed on the first call."""
     prefix = f"/v1/orgs/{org_id}" if org_id else "/v1"
     code, data = http_json(
-        f"{base_url}{prefix}/approvals/{quote(request_id, safe='')}/decide",
-        {"approved": True, "principal": "finance-lead@scale-test", "reason": "scale-test replay"},
+        f"{base_url}{prefix}/role-tasks/{quote(task_id, safe='')}/respond",
+        {"response": {"approved": True}, "principal": "finance-lead@scale-test", "reason": "scale-test replay"},
         admin=True,
     )
     if code != 404:
-        raise AssertionError(f"Expected 404 replaying resolved approval {request_id}, got {code}: {data}")
+        raise AssertionError(f"Expected 404 replaying resolved role task {task_id}, got {code}: {data}")
 
 
 def wait_for_metrics(base_url: str, expected_orders: int, expected_rev: int, org_id: str | None = None, timeout_s: float = 45.0) -> dict[str, Any]:

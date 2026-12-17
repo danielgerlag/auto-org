@@ -108,7 +108,7 @@ IOrgToolAdapter[] tools =
     TypedContractBridge.AdaptTool<IGitHubApiTool>(new GitHubApiToolAdapter(clonePool))
 ];
 
-var engine = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, foundry, tools, new AutoApproveHumanHandler());
+var engine = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, foundry, tools, new AutoRespondRoleTaskHandler(spec));
 await engine.SubmitExternalAsync("GH-1", "GitHubWebhook", GitHubSoftwareFactoryNames.Actors.TriageActor,
     nameof(GitHubIssueEvent), new GitHubIssueEvent("GH-1", 1, title, body).ToPayload());
 ```

@@ -102,10 +102,10 @@ curl -sS -X POST http://127.0.0.1:8080/v1/ingress/Intake/PayoutRequested \
   }'
 ```
 
-Because `PayoutGate` parked waiting for `FinanceLead`, `externalOutputs` is empty. List pending approvals to get the `requestId`:
+Because `PayoutGate` parked waiting for `FinanceLead`, `externalOutputs` is empty. List pending role tasks to get the `taskId`:
 
 ```sh
-curl -sS http://127.0.0.1:8080/v1/approvals/pending
+curl -sS http://127.0.0.1:8080/v1/role-tasks/pending
 ```
 
 ```json
@@ -114,11 +114,12 @@ curl -sS http://127.0.0.1:8080/v1/approvals/pending
   "interactive": false,
   "pending": [
     {
-      "requestId": "apr_c451df4aa983af91f74fa511d17bed45",
+      "taskId": "rt_c451df4aa983af91f74fa511d17bed45",
       "correlationId": "ORD-200",
       "actorName": "PayoutGate",
       "actorKey": "ORD-200",
       "roleName": "FinanceLead",
+      "taskName": "ApprovePayout",
       "boundHash": "ORD-200",
       "actorStateSnapshot": { "paid": false, "pending_usd": 2000, "paid_usd": 0 }
     }
@@ -126,20 +127,20 @@ curl -sS http://127.0.0.1:8080/v1/approvals/pending
 }
 ```
 
-Approve the request using its `requestId`:
+Respond to the task using its `taskId`:
 
 ```sh
-curl -sS -X POST http://127.0.0.1:8080/v1/approvals/apr_c451df4aa983af91f74fa511d17bed45/decide \
+curl -sS -X POST http://127.0.0.1:8080/v1/role-tasks/rt_c451df4aa983af91f74fa511d17bed45/respond \
   -H "Content-Type: application/json" \
-  -d '{ "approved": true, "reason": "Verified invoice" }'
+  -d '{ "response": { "approved": true }, "reason": "Verified invoice" }'
 ```
 
 ```json
-{ "resolved": true, "applied": true, "approved": true, "ingressPod": "10.0.0.162" }
+{ "resolved": true, "applied": true, "ingressPod": "10.0.0.162" }
 ```
 
-::: tip Authenticating approval roles in production
-Unauthenticated `/decide` calls are allowed only when every listener is bound to localhost (`127.0.0.1`). In production, configure OIDC/JWT (`oidc_authority` / `jwt_hmac_secret` + `approval_role.<Role>`), signed HMAC callbacks (`approval_hmac_secret`), or `admin_api_key`. See the [Endpoint security matrix](/server#endpoint-security-matrix) for exact rules.
+::: tip Authenticating roles in production
+Unauthenticated `/respond` calls are allowed only when every listener is bound to localhost (`127.0.0.1`). In production, configure OIDC/JWT (`oidc_authority` / `jwt_hmac_secret` + `role_principal.<Role>`), signed HMAC callbacks (`role_task_hmac_secret`), or `admin_api_key`. See the [Endpoint security matrix](/server#endpoint-security-matrix) for exact rules.
 :::
 
 Check `PayoutGate[ORD-200]` again to confirm the payout settled:

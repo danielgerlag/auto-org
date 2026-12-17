@@ -11,10 +11,10 @@ public sealed record WorldSimulationReport(
     double LatencyP50Ms,
     double LatencyP95Ms,
     double LatencyP99Ms,
-    int TotalApprovalsRequested,
+    int TotalRoleTasksAssigned,
     int SlaBreaches,
     double SlaBreachRate,
-    IReadOnlyDictionary<string, int> HumanEscalationsByRole,
+    IReadOnlyDictionary<string, int> EscalationsByRole,
     IReadOnlyDictionary<string, int> DecisionCounts,
     double MeanCostUsd,
     int BudgetBreaches,
@@ -23,7 +23,7 @@ public sealed record WorldSimulationReport(
 /// <summary>
 /// Deterministic Monte Carlo World Simulator (`aorg simulate`):
 /// Executes N stochastic arrival episodes directly through the pure Sans-I/O `OrgStepKernel`,
-/// measuring p50/p95/p99 latency, SLA breach rates, human-escalation queue load, and cost curves
+/// measuring p50/p95/p99 latency, SLA breach rates, role-task queue load, and cost curves
 /// before deploying an autonomous organization.
 /// </summary>
 public static class WorldSimulator
@@ -46,11 +46,12 @@ public static class WorldSimulator
         var actors = spec.Actors.ToDictionary(a => a.Name, StringComparer.Ordinal);
         var msgs = spec.Messages.ToDictionary(m => m.Name, StringComparer.Ordinal);
         var roles = spec.Roles.ToDictionary(r => r.Name, StringComparer.Ordinal);
+        var roleTasks = spec.RoleTaskDecls.ToDictionary(rt => rt.Name, StringComparer.Ordinal);
 
         var latenciesMs = new List<double>(runs);
         var escalationsByRole = new Dictionary<string, int>(StringComparer.Ordinal);
         var decisionCounts = new Dictionary<string, int>(StringComparer.Ordinal);
-        int totalApprovals = 0;
+        int totalRoleTasks = 0;
         int slaBreaches = 0;
         int budgetBreaches = 0;
         double totalCostUsd = 0.0;
@@ -152,28 +153,44 @@ public static class WorldSimulator
                             corrLatencyMs += 40.0;
                             corrCostUsd += toolCosts is not null && toolCosts.TryGetValue(irr.ToolName, out var tc) ? tc : 0.002;
                         }
-                        else if (ob is RequestApprovalOutbox ra)
+                        else if (ob is RoleTaskOutbox rt)
                         {
-                            totalApprovals++;
-                            escalationsByRole[ra.RoleName] = escalationsByRole.GetValueOrDefault(ra.RoleName) + 1;
-                            double waitMin = SampleExponential(rng, w.ApprovalLatencyMeanMin);
-                            corrLatencyMs += waitMin * 60_000.0;
-                            double slaMin = roles.TryGetValue(ra.RoleName, out var rdecl) ? ParseSlaMinutes(rdecl.SlaDuration) : 60.0;
-                            if (waitMin > slaMin)
+                            totalRoleTasks++;
+                            var currentRole = rt.RoleName;
+                            var visitedRoles = new HashSet<string>(StringComparer.Ordinal);
+                            while (true)
                             {
-                                slaBreaches++;
-                            }
-                            else
-                            {
-                                double approveProb = w.ApprovalRates is not null && w.ApprovalRates.TryGetValue(ra.RoleName, out var p) ? p : 0.85;
-                                if (rng.NextDouble() <= approveProb)
+                                visitedRoles.Add(currentRole);
+                                escalationsByRole[currentRole] = escalationsByRole.GetValueOrDefault(currentRole) + 1;
+                                double waitMin = SampleExponential(rng, w.RoleTaskLatencyMeanMin);
+                                corrLatencyMs += waitMin * 60_000.0;
+                                double slaMin = roles.TryGetValue(currentRole, out var rdecl) ? ParseSlaMinutes(rdecl.SlaDuration) : 60.0;
+                                if (waitMin > slaMin)
                                 {
-                                    var apprPayload = new Dictionary<string, object?>(StringComparer.Ordinal);
-                                    if (actor.KeyBy is not null) apprPayload[actor.KeyBy.Name] = key;
-                                    apprPayload["role"] = ra.RoleName;
-                                    apprPayload["payload_hash"] = ra.BoundHash;
-                                    queue.Enqueue(new OrgEnvelope($"sim-{i}-appr-{safetySteps}", corrId, ra.RoleName, actor.Name, "ApprovalGranted", apprPayload));
+                                    slaBreaches++;
+                                    if (rdecl is { TimeoutAction: "escalate", EscalateTarget: { Length: > 0 } target } && !visitedRoles.Contains(target))
+                                    {
+                                        currentRole = target;
+                                        continue;
+                                    }
+                                    var timeoutMsgType = OrgStepKernel.RoleTaskTimeoutMsgType(rt.TaskName);
+                                    if (actor.Handlers.Any(h => h.HandlerKind == "role_task_timeout" && h.MsgType == timeoutMsgType))
+                                    {
+                                        var tp = RoleTaskCodec.MaterializeTimeoutPayload(actor, key, currentRole, rt.TaskName, rt.BoundHash);
+                                        queue.Enqueue(new OrgEnvelope($"sim-{i}-rtto-{safetySteps}", corrId, OrgStepKernel.RoleTaskTimeoutSender, actor.Name, timeoutMsgType, tp));
+                                    }
+                                    break;
                                 }
+                                if (roleTasks.TryGetValue(rt.TaskName, out var taskDecl))
+                                {
+                                    double positiveProb = w.RoleTaskRates is not null && w.RoleTaskRates.TryGetValue(currentRole, out var p) ? p : 0.85;
+                                    var preferAuth = rng.NextDouble() <= positiveProb;
+                                    var resp = RoleTaskCodec.BuildDefaultResponse(spec, taskDecl, preferAuthorize: preferAuth);
+                                    var respPayload = RoleTaskCodec.MaterializeResponsePayload(
+                                        actor, key, currentRole, $"sim-{currentRole}@local", rt.BoundHash, resp);
+                                    queue.Enqueue(new OrgEnvelope($"sim-{i}-rt-{safetySteps}", corrId, currentRole, actor.Name, rt.TaskName, respPayload));
+                                }
+                                break;
                             }
                         }
                         else if (ob is EscalateOutbox esc)
@@ -217,9 +234,9 @@ public static class WorldSimulator
             Percentile(0.50),
             Percentile(0.95),
             Percentile(0.99),
-            totalApprovals,
+            totalRoleTasks,
             slaBreaches,
-            totalApprovals > 0 ? Math.Round((double)slaBreaches / totalApprovals, 4) : 0.0,
+            totalRoleTasks > 0 ? Math.Round((double)slaBreaches / totalRoleTasks, 4) : 0.0,
             escalationsByRole,
             decisionCounts,
             runs > 0 ? Math.Round(totalCostUsd / runs, 5) : 0.0,

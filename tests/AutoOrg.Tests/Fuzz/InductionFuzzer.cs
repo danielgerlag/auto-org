@@ -144,9 +144,13 @@ internal sealed class FuzzGenerator(int seed)
     private static readonly string[] Sizes = ["size", "len", "count"];
     private static readonly string[] Emptiness = ["is_empty", "non_empty", "not_empty"];
     private const string RoleDecls = """
-          msg ApprovalGranted(id: Id, role: Str, payload_hash: Hash)
-          role Boss { sla: 4h on_timeout -> default_reject }
-          role Lead { sla: 1h on_timeout -> default_reject }
+          role_task Approve(id: Id) {
+            prompt: "Approve task"
+            response { approved: Bool }
+            authorizes when approved
+          }
+          role Boss { sla: 4h on_timeout -> expire }
+          role Lead { sla: 1h on_timeout -> expire }
           memory LogEntries : log { classification: Internal }
           memory Notes : kv { classification: Internal }
           memory_group Stores { LogEntries: append Notes: curate }
@@ -260,11 +264,11 @@ internal sealed class FuzzGenerator(int seed)
         FStmt[] escalate = [new FSimple("escalate Lead reason \"blank\""), new FSimple("blank = true")];
         FStmt[] curate = [new FSimple("curate Notes(s)"), new FSimple("blank = false")];
         var ifEmpty = empty == "is_empty";
-        var handler = new FHandler("message", "g", "ApprovalGranted", "Boss | Lead", P(0.5),
+        var handler = new FHandler("message", "g", "Approve", "Boss | Lead", P(0.5),
         [
             new FSimple("roles += g.role"),
             new FSimple("append LogEntries(g.role)"),
-            new FSimple("s = g.payload_hash"),
+            new FSimple("s = g.hash"),
             new FIf($"{empty}(s)", ifEmpty ? escalate : curate, ifEmpty ? curate : escalate),
             new FSimple("tags += s"),
             new FSimple($"width = {size}(s)"),
@@ -414,8 +418,8 @@ internal sealed class FuzzGenerator(int seed)
                 string param, msg, from;
                 if (kind == 2)
                 {
-                    param = "g"; msg = "ApprovalGranted"; from = P(0.5) ? "Boss" : "Boss | Lead";
-                    scope.Strs.AddRange(["g.role", "g.payload_hash", "g.id"]);
+                    param = "g"; msg = "Approve"; from = P(0.5) ? "Boss" : "Boss | Lead";
+                    scope.Strs.AddRange(["g.role", "g.hash", "g.id"]);
                 }
                 else if (kind == 3 && agentName is not null && name == "A")
                 {
@@ -441,7 +445,7 @@ internal sealed class FuzzGenerator(int seed)
                 if (handlers.Any(h => h.Kind == "message" && h.Msg == msg && SourcesOverlap(h.From, from))) continue;
                 usedRoutes.Add((msg, from));
                 var body = Body(scope, 0, ctx);
-                if (msg == "ApprovalGranted" && P(0.7)) body.Insert(0, new FSimple("roles += g.role"));
+                if (msg == "Approve" && P(0.7)) body.Insert(0, new FSimple("roles += g.role"));
                 // Ensure timers/reminders are actually scheduled in at least one message handler so the runtime fires them.
                 if (i == 0 && hasTimer && P(0.75))
                     body.Add(new FSimple(P(0.5) ? "schedule_timer T0 after 1m" : "schedule_timer T0 after 1m every 5m"));
@@ -676,7 +680,8 @@ internal sealed class FuzzGenerator(int seed)
             else
             {
                 var rolesExpr = s.Sets.Count > 1 && P(0.4) ? Pick(s.Sets) : "{Boss}";
-                list.Add(new FSimple($"request_approval {rolesExpr} on_hash {(ctx.Keyed ? "id" : "\"k1\"")}"));
+                var keyExpr = ctx.Keyed ? "id" : "\"k1\"";
+                list.Add(new FSimple($"assign Approve({keyExpr}) -> {rolesExpr} on_hash {keyExpr}"));
             }
         }
         return list;
@@ -985,8 +990,8 @@ internal sealed class FuzzExecutor
                 var sender = Pick(r, extSources);
                 if (sender == "*") sender = "Ext";
                 var id = $"e{envSeq++}";
-                var env = h.MsgType == ExternalIngressGuard.ApprovalGrantedMsgType
-                    ? Approval(actor, defaultKey, sender, Pick(r, StrPool), id)
+                var env = _spec.RoleTaskDecls.Any(t => t.Name == h.MsgType)
+                    ? RoleTaskResponseEnvelope(actor, defaultKey, sender, h.MsgType, Pick(r, StrPool), id)
                     : new OrgEnvelope(id, "c1", sender, actor.Name, h.MsgType, PayloadForMsg(r, h.MsgType, defaultKey));
                 // Like runtime dispatch: restore declared types; a payload they can't hold never reaches the kernel.
                 try { env = OrgValueTypes.CoerceEnvelope(env, _msgs); }
@@ -1052,13 +1057,12 @@ internal sealed class FuzzExecutor
         }
     }
 
-    private OrgEnvelope Approval(ActorDecl actor, string key, string role, string hash, string id)
+    private OrgEnvelope RoleTaskResponseEnvelope(ActorDecl actor, string key, string role, string taskName, string hash, string id)
     {
-        // Sample arbitrary requests, but let the runtime supply the actual sender, key and approval payload.
-        var input = new OrgEnvelope(id, "c1", "Ext", actor.Name, "Request", new Dictionary<string, object?>());
-        var batch = ActorStateCodec.Materialize(_spec.Name, actor, key, input, "law", actor.MemoryGroups,
-            ActorInstanceState.CreateInitial(actor), [new RequestApprovalOutbox(role, hash)], []);
-        return batch.Effects.Single().Envelope ?? throw new InvalidOperationException("Missing materialized approval.");
+        var task = _spec.RoleTaskDecls.First(t => t.Name == taskName);
+        var resp = RoleTaskCodec.BuildDefaultResponse(_spec, task, preferAuthorize: true);
+        var payload = RoleTaskCodec.MaterializeResponsePayload(actor, key, role, $"role:{role}", hash, resp);
+        return new OrgEnvelope(id, "c1", role, actor.Name, taskName, payload);
     }
 
     private Dictionary<string, object?> PayloadForMsg(Random r, string msgType, string key)

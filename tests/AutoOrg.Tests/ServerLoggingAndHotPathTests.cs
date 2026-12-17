@@ -418,7 +418,7 @@ public sealed class ServerLoggingAndHotPathTests
                 EnableUi = true,
                 IngressInboxOverride = "on",
                 InboxStoreOverride = countingStore,
-                ApprovalModeOverride = "deferred"
+                RoleTaskModeOverride = "deferred"
             });
             await server.App.StartAsync();
             try

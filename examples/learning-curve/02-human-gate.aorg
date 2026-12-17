@@ -1,11 +1,15 @@
 // ============================================================================
 // Level 02: Human Governance Role & Post-Commit Irreversible Tool Outbox
-// New Concepts: role + sla, request_approval, ApprovalGranted, tool(external_irreversible)
+// New Concepts: role + sla, role_task, assign, tool(external_irreversible)
 // ============================================================================
 
 org Level02HumanGate version "0.1.0" {
   msg ExpenseClaim(claim_id: Id, amount_usd: Int)
-  msg ApprovalGranted(claim_id: Id, role: Str, payload_hash: Hash)
+  role_task ApproveExpense(claim_id: Id, amount_usd: Int) {
+    prompt: "Approve expense claim over $50"
+    response { approved: Bool }
+    authorizes when approved
+  }
   msg ExpensePaid(claim_id: Id, amount_usd: Int)
 
   // Irreversible tool: runs ONLY in the post-commit durable Outbox with deterministic IdempotencyKey
@@ -15,7 +19,7 @@ org Level02HumanGate version "0.1.0" {
   }
 
   role FinanceLead {
-    sla: 8h on_timeout -> default_reject
+    sla: 8h on_timeout -> expire
   }
 
   decision ApprovalTier(amount_usd: Int) -> Str by table(first) {
@@ -41,12 +45,12 @@ org Level02HumanGate version "0.1.0" {
         emit ExpensePaid(claim_id, c.amount_usd) -> External
       } else {
         pending_usd = c.amount_usd
-        request_approval {FinanceLead} on_hash claim_id
+        assign ApproveExpense(claim_id, pending_usd) -> {FinanceLead} on_hash claim_id
       }
     }
 
-    on sig: ApprovalGranted from FinanceLead {
-      require !paid && pending_usd > 0
+    on sig: ApproveExpense from FinanceLead {
+      require !paid && pending_usd > 0 && sig.approved
       approvals += sig.role
       paid = true
       paid_usd = pending_usd

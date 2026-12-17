@@ -223,7 +223,7 @@ public static partial class OrgModelChecker
             WorldInputEvent w => w.Message.Payload.GetValueOrDefault(KeyField)?.ToString(),
             AgentEmitEvent a => a.Inbound.Payload.GetValueOrDefault(KeyField)?.ToString(),
             AgentEscalateEvent a => a.Inbound.Payload.GetValueOrDefault(KeyField)?.ToString(),
-            ApprovalEvent a => a.Key,
+            RoleTaskEvent rt => rt.Key,
             _ => null
         };
 
@@ -243,9 +243,9 @@ public static partial class OrgModelChecker
             int pending = curr.PendingCount;
             foreach (var (k, group) in groups.OrderBy(g => g.Value.Count).ThenBy(g => g.Key, StringComparer.Ordinal))
             {
-                if (group.Any(s => s.Event is AgentEmitEvent or AgentEscalateEvent or WorldInputEvent or ApprovalEvent)) continue;
+                if (group.Any(s => s.Event is AgentEmitEvent or AgentEscalateEvent or WorldInputEvent or RoleTaskEvent)) continue;
                 if (group.Any(s => s.Next.PendingCount != pending)) continue;
-                if (curr.Approvals.Any(a => a.Key == k)) continue;
+                if (curr.RoleTasks.Any(a => a.Key == k)) continue;
                 if (WorldInputStillPossible(ctx, curr, k)) continue;
                 if (group.Any(s => graph.Index.ContainsKey(Fingerprint(ctx, plan, s.Next, sb)))) continue;
                 return new HashSet<Successor>(group, ReferenceEqualityComparer.Instance);

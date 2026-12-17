@@ -11,7 +11,7 @@ public sealed class VerificationDxTests
     private const string GuardDemo = """
         org GuardDemo version "1.0" {
           msg Pay(id: Id, amount: Int)
-          role Manager { sla: 1h on_timeout -> default_reject }
+          role Manager { sla: 1h on_timeout -> expire }
           actor PayActor keyed_by(id: Id) {
             state { paid: Bool = false  amount: Int = 0  approvals: Set<Str> = {} }
             on ev: Pay from Customer {

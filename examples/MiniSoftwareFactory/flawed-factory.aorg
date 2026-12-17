@@ -13,7 +13,7 @@ org FlawedSoftwareFactory version "0.1.0" {
 
   tool CISuiteRunner { effect: sandboxed_mutating ops: [run_dotnet_tests] }
 
-  role TechLead { sla: 8h on_timeout -> default_reject }
+  role TechLead { sla: 8h on_timeout -> expire }
 
   agent CoderAgent {
     harness { model: tier("coding-frontier"), max_turns: 4 }

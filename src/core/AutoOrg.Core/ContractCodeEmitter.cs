@@ -35,6 +35,11 @@ public static class ContractCodeEmitter
             sb.AppendLine("    class Roles:");
             foreach (var r in spec.Roles) sb.AppendLine($"        {r.Name} = \"{r.Name}\"");
         }
+        if (spec.RoleTaskDecls.Count > 0)
+        {
+            sb.AppendLine("    class RoleTasks:");
+            foreach (var rt in spec.RoleTaskDecls) sb.AppendLine($"        {SafeIdent(rt.Name)} = \"{rt.Name}\"");
+        }
         if (spec.Memories.Count > 0)
         {
             sb.AppendLine("    class Memories:");
@@ -64,6 +69,22 @@ public static class ContractCodeEmitter
             else
                 foreach (var f in m.Fields)
                     sb.AppendLine($"    {f.Name}: {MapPyType(f.TypeName, enumNames)}");
+            sb.AppendLine();
+        }
+
+        foreach (var rt in spec.RoleTaskDecls)
+        {
+            sb.AppendLine($"class {SafeIdent(rt.Name)}Context(TypedDict):");
+            if (rt.Params.Count == 0)
+                sb.AppendLine("    pass");
+            else
+                foreach (var p in rt.Params)
+                    sb.AppendLine($"    {p.Name}: {MapPyType(p.TypeName, enumNames)}");
+            sb.AppendLine();
+
+            sb.AppendLine($"class {SafeIdent(rt.Name)}Response(TypedDict):");
+            foreach (var rf in rt.ResponseFields)
+                sb.AppendLine($"    {rf.Name}: {MapPyType(rf.TypeName, enumNames)}");
             sb.AppendLine();
         }
 
@@ -123,6 +144,13 @@ public static class ContractCodeEmitter
         {
             var ctor = string.Join(", ", m.Fields.Select(f => $"{MapCsType(f.TypeName, enumNames)} {ToPascal(f.Name)}"));
             sb.AppendLine($"public sealed record {SafeIdent(m.Name)}({ctor});");
+        }
+        foreach (var rt in spec.RoleTaskDecls)
+        {
+            var ctxCtor = string.Join(", ", rt.Params.Select(p => $"{MapCsType(p.TypeName, enumNames)} {ToPascal(p.Name)}"));
+            sb.AppendLine($"public sealed record {SafeIdent(rt.Name)}Context({ctxCtor});");
+            var resCtor = string.Join(", ", rt.ResponseFields.Select(rf => $"{MapCsType(rf.TypeName, enumNames)} {ToPascal(rf.Name)}"));
+            sb.AppendLine($"public sealed record {SafeIdent(rt.Name)}Response({resCtor});");
         }
         sb.AppendLine();
 

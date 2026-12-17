@@ -2,13 +2,17 @@ org TreasuryOps version "1.0.0" {
 
   msg WireRequested(wire_id: Id, account: Str, amount_usd: Int, corridor: Str)
   msg WireValidated(wire_id: Id, account: Str, amount_usd: Int, corridor: Str)
-  msg ScreeningCompleted(wire_id: Id, amount_usd: Int, risk_level: Str)
+  msg ScreeningCompleted(wire_id: Id, amount_usd: Int, risk_score: Int)
   msg SettlementApproved(wire_id: Id, amount_usd: Int)
   msg WireSettled(wire_id: Id, amount_usd: Int, rail_ref: Str)
-  msg ApprovalGranted(wire_id: Id, role: Str, payload_hash: Hash)
+  role_task ApproveWire(wire_id: Id, amount_usd: Int) {
+    prompt: "Approve screened wire transfer"
+    response { approved: Bool }
+    authorizes when approved
+  }
 
-  role TreasuryApprover { sla: 2h on_timeout -> default_reject }
-  role RiskCommittee { sla: 4h on_timeout -> default_reject }
+  role TreasuryApprover { sla: 2h on_timeout -> expire }
+  role RiskCommittee { sla: 4h on_timeout -> expire }
 
   tool SwiftRail {
     effect: external_irreversible
@@ -39,10 +43,10 @@ org TreasuryOps version "1.0.0" {
     WireJournal: read
   }
 
-  decision WireApprovalPolicy(amount_usd: Int, risk_level: Str) -> Str by table(first) {
-    when risk_level == "high" => "risk_committee"
-    when amount_usd >= 25000  => "treasury_approver"
-    when true                 => "auto_settle"
+  decision WireApprovalPolicy(amount_usd: Int, risk_score: Int) -> Str by table(first) {
+    when risk_score >= 70    => "risk_committee"
+    when amount_usd >= 25000 => "treasury_approver"
+    when true                => "auto_settle"
   }
 
   judge AmlJudge(corridor: Str) {
@@ -77,7 +81,7 @@ org TreasuryOps version "1.0.0" {
       require !screened
       call SanctionsApi.screen(wire_id, m.account)
       screened = true
-      emit ScreeningCompleted(wire_id, m.amount_usd, "low") -> ApprovalGate
+      emit ScreeningCompleted(wire_id, m.amount_usd, 15) -> ApprovalGate
     }
   }
 
@@ -99,13 +103,13 @@ org TreasuryOps version "1.0.0" {
     }
     on m: ScreeningCompleted from SanctionsScreener {
       require !approved
-      let pol = decide WireApprovalPolicy(m.amount_usd, m.risk_level)
+      let pol = decide WireApprovalPolicy(m.amount_usd, m.risk_score)
       amount_usd = m.amount_usd
       policy = pol
       if pol == "risk_committee" {
-        request_approval {RiskCommittee} on_hash wire_id
+        assign ApproveWire(wire_id, amount_usd) -> {RiskCommittee} on_hash wire_id
       } else if pol == "treasury_approver" {
-        request_approval {TreasuryApprover} on_hash wire_id
+        assign ApproveWire(wire_id, amount_usd) -> {TreasuryApprover} on_hash wire_id
       } else {
         approved = true
         emit SettlementApproved(wire_id, m.amount_usd) -> SettlementExecutor
@@ -117,13 +121,13 @@ org TreasuryOps version "1.0.0" {
       approved = true
       emit SettlementApproved(wire_id, m.amount_usd) -> SettlementExecutor
     }
-    on a: ApprovalGranted from TreasuryApprover {
-      require !approved
+    on a: ApproveWire from TreasuryApprover {
+      require !approved && a.approved
       approved = true
       emit SettlementApproved(wire_id, amount_usd) -> SettlementExecutor
     }
-    on a: ApprovalGranted from RiskCommittee {
-      require !approved
+    on a: ApproveWire from RiskCommittee {
+      require !approved && a.approved
       approved = true
       emit SettlementApproved(wire_id, amount_usd) -> SettlementExecutor
     }

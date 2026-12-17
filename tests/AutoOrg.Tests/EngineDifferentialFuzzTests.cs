@@ -191,6 +191,8 @@ public sealed class EngineDifferentialFuzzTests
             _d.JudgeProbabilitySamples(judgeName, path, legacyMemberName);
         public IReadOnlyList<double> TunableDomain(string decisionName, int index, TunableExpr tunable) =>
             _d.TunableDomain(decisionName, index, tunable);
+        public IReadOnlyList<object> RoleTaskFieldDomain(RoleTaskDecl task, RoleTaskResponseFieldDecl field) =>
+            _d.RoleTaskFieldDomain(task, field);
     }
 
     [Fact]
@@ -406,7 +408,7 @@ public sealed class EngineDifferentialFuzzTests
             org AgentEscKey version "1.0" {
               msg Job({{fields}})
               msg Done(id: Id)
-              role R { sla: 1h on_timeout -> default_reject }
+              role R { sla: 1h on_timeout -> expire }
               {{budget}}
               agent G {
                 harness { model: tier("m"), max_turns: 2 }
@@ -454,7 +456,7 @@ public sealed class EngineDifferentialFuzzTests
             org Fuzz1329 version "1.0" {
               msg M0(id: Id)
               msg M1(id: Id, n: Int, b: Bool)
-              role R { sla: 1h on_timeout -> default_reject }
+              role R { sla: 1h on_timeout -> expire }
               agent G {
                 harness { model: tier("m"), max_turns: 3 }
                 memory_groups: []

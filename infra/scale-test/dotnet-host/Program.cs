@@ -76,7 +76,7 @@ var engine = new OrgFabricEngine(
     ProofPolicy.DevBfs,
     config,
     toolAdapters: [new InventoryTool(), new PostgresPaymentTool(connStr, podIp)],
-    approvalHandler: new DeferOutOfBandApprovalHandler());
+    roleTaskHandler: new DeferOutOfBandRoleTaskHandler());
 
 engine.ClusterActorForwarder = async (actorName, key, env, receiverCommitOnly, ct) =>
 {
@@ -191,10 +191,10 @@ static Dictionary<string, object?> ConvertPayload(JsonObject? obj)
     return d;
 }
 
-sealed class DeferOutOfBandApprovalHandler : IHumanApprovalHandler
+sealed class DeferOutOfBandRoleTaskHandler : IRoleTaskHandler
 {
-    public Task<HumanApprovalDecision> RequestApprovalAsync(HumanApprovalRequest req, CancellationToken ct = default)
-        => Task.FromResult(new HumanApprovalDecision(false, "deferred", "DEFERRED_OUT_OF_BAND"));
+    public Task<RoleTaskResponse> AssignRoleTaskAsync(RoleTaskRequest req, CancellationToken ct = default)
+        => Task.FromResult(new RoleTaskResponse(new Dictionary<string, object?>(), "deferred", "DEFERRED_OUT_OF_BAND", Deferred: true));
 }
 
 sealed class InventoryTool : IOrgToolAdapter

@@ -89,7 +89,7 @@ public sealed class ActorPersistenceTests
             var cfg = OrgRuntimeConfig.FromBindingsFile(bindingsPath, bundle.Spec);
 
             var tool1 = new FlakyPayoutTool(failFirst: false);
-            await using (var engine1 = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, cfg, [tool1], new AutoApproveHumanHandler()))
+            await using (var engine1 = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, cfg, [tool1], new AutoRespondRoleTaskHandler()))
             {
                 await engine1.SubmitExternalAsync("O-1", "Client", "OrderActor", "PayOrder",
                     new() { ["order_id"] = "O-1", ["amount_usd"] = 75 }, envelopeId: "env-fixed-1");
@@ -98,7 +98,7 @@ public sealed class ActorPersistenceTests
 
             // Restart with brand new engine pointing at the same json_dir store
             var tool2 = new FlakyPayoutTool(failFirst: false);
-            await using (var engine2 = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, cfg, [tool2], new AutoApproveHumanHandler()))
+            await using (var engine2 = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, cfg, [tool2], new AutoRespondRoleTaskHandler()))
             {
                 var snap = engine2.GetActorState("OrderActor", "O-1");
                 Assert.NotNull(snap);
@@ -131,7 +131,7 @@ public sealed class ActorPersistenceTests
 
             // Engine 1 crashes during Phase 2B after Phase 2A already durably persisted state + pending outbox
             var flaky = new FlakyPayoutTool(failFirst: true);
-            await using (var engine1 = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, cfg, [flaky], new AutoApproveHumanHandler()))
+            await using (var engine1 = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, cfg, [flaky], new AutoRespondRoleTaskHandler()))
             {
                 await Assert.ThrowsAsync<IOException>(() =>
                     engine1.SubmitExternalAsync("O-2", "Client", "OrderActor", "PayOrder",
@@ -141,7 +141,7 @@ public sealed class ActorPersistenceTests
 
             // Engine 2 starts up and recovers the persisted pending outbox!
             var healthy = new FlakyPayoutTool(failFirst: false);
-            await using (var engine2 = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, cfg, [healthy], new AutoApproveHumanHandler()))
+            await using (var engine2 = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, cfg, [healthy], new AutoRespondRoleTaskHandler()))
             {
                 var recovered = await engine2.RecoverPendingOutboxesAsync();
                 Assert.Equal(2, recovered); // PayoutApi.pay + emit Paid -> External
@@ -278,8 +278,8 @@ public sealed class ActorPersistenceTests
         var cfg = new OrgRuntimeConfig(
             new Dictionary<string, ModelTierBinding>(),
             new Dictionary<string, DecisionTierBinding>());
-        await using var podA = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, cfg, [], new AutoApproveHumanHandler());
-        await using var podB = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, cfg, [], new AutoApproveHumanHandler());
+        await using var podA = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, cfg, [], new AutoRespondRoleTaskHandler());
+        await using var podB = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, cfg, [], new AutoRespondRoleTaskHandler());
         var executed = new List<string>();
 
         podA.ClusterActorForwarder = async (actorName, _, env, _, ct) =>

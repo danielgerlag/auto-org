@@ -37,7 +37,7 @@ const aorgKeywords = new Set([
   'memory', 'memory_group', 'classification', 'decision', 'by', 'table', 'when', 'judge', 'model',
   'decision_tier', 'questions', 'noul', 'agent', 'harness', 'tier', 'max_turns', 'memory_groups', 'tools',
   'decisions', 'receives', 'emits', 'escalates_to', 'directive', 'actor', 'keyed_by', 'state', 'on',
-  'require', 'guard', 'let', 'if', 'else', 'decide', 'call', 'emit', 'append', 'request_approval', 'on_hash',
+  'require', 'guard', 'let', 'if', 'else', 'decide', 'call', 'emit', 'append', 'assign', 'role_task', 'prompt', 'response', 'optional', 'authorizes', 'timeout', 'expire', 'on_hash',
   'policy', 'deny', 'allow', 'budget', 'world', 'verify', 'bounds', 'invariant', 'always', 'forall',
   'exists', 'in', 'true', 'false', 'tunable', 'actors', 'agents', 'assurance', 'migration', 'learn',
 ]);

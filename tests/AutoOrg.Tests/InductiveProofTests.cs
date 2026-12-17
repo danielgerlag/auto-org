@@ -50,8 +50,8 @@ public sealed class InductiveProofTests
     private static string PayDesk(int autoPayLimit) => $$"""
         org PayDesk version "1.0.0" {
           msg Pay(id: Id, amount: Int)
-          msg ApprovalGranted(id: Id, role: Str, payload_hash: Hash)
-          role Manager { sla: 4h on_timeout -> default_reject }
+          role_task ApprovePay(id: Id) { prompt: "Approve?" response { approved: Bool } authorizes when approved }
+          role Manager { sla: 4h on_timeout -> expire }
           actor Gate keyed_by(id: Id) {
             state { paid: Bool = false amount: Int = 0 pending: Int = 0 approvals: Set<Role> = {} }
             on p: Pay from Customer {
@@ -61,11 +61,11 @@ public sealed class InductiveProofTests
                 amount = p.amount
               } else {
                 pending = p.amount
-                request_approval {Manager} on_hash id
+                assign ApprovePay(id) -> {Manager} on_hash id
               }
             }
-            on a: ApprovalGranted from Manager {
-              require !paid && pending > 0
+            on a: ApprovePay from Manager {
+              require !paid && pending > 0 && a.approved
               approvals += a.role
               paid = true
               amount = pending

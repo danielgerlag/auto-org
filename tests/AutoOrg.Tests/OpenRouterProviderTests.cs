@@ -286,7 +286,7 @@ public class OpenRouterProviderTests
             ProofPolicy.DevBfs,
             cfg,
             toolAdapters: [],
-            approvalHandler: new AutoApproveHumanHandler(),
+            roleTaskHandler: new AutoRespondRoleTaskHandler(),
             modelDrivers: [orDriver]);
 
         await engine.SubmitExternalAsync("T-OR-1", "Customer", "IntakeActor", "Ticket",

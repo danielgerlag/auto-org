@@ -74,7 +74,7 @@ spec:
             - { name: AORG_SPEC, value: /config/org.aorg }
             - { name: AORG_BINDINGS, value: /config/aorg.toml }
             - { name: AORG_CLUSTER, value: rendezvous }
-            - { name: AORG_APPROVALS, value: deferred }
+            - { name: AORG_ROLE_TASKS, value: deferred }
             - { name: AORG_ADMIN_PORT, value: "8081" }
             - { name: CLUSTER_HEADLESS_HOST, value: aorg-headless.aorg.svc.cluster.local }
             - name: AORG_CLUSTER_SECRET

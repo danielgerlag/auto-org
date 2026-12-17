@@ -21,9 +21,9 @@ def main() -> None:
     books = CompanyBooks()
     tools, externs = build_sales_org_tools(books)
 
-    def sales_vp_approval(req: dict) -> dict:
+    def sales_vp_role_task(req: dict) -> dict:
         return {
-            "approved": True,
+            "response": {"approved": True},
             "principal": "vp.sales@acme.example",
             "reason": f"VP approved enterprise discount via LangGraph interrupt() for {req['correlation_id']}",
         }
@@ -33,7 +33,7 @@ def main() -> None:
         bindings_path=HERE.parent / "bindings" / "aorg.dev.toml",
         tools=tools,
         externs=externs,
-        approval_handler=sales_vp_approval,
+        role_task_handler=sales_vp_role_task,
     )
 
     engine.memory.seed_kv(SalesOrgNames.Memories.ProductCatalog, "CLOUD-PRO", "Cloud Pro Analytics Seat — $500/unit, instant provisioning, 99.9% SLA.")

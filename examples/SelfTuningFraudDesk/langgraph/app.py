@@ -23,14 +23,14 @@ def main() -> None:
         charges.append(rec)
         return rec
 
-    def risk_lead_approval(req: dict) -> dict:
-        return {"approved": True, "principal": "risk-lead@example.com", "reason": f"Approved {req['correlation_id']}"}
+    def risk_lead_role_task(req: dict) -> dict:
+        return {"response": {"approved": True}, "principal": "risk-lead@example.com", "reason": f"Approved {req['correlation_id']}"}
 
     with AutoOrgLangGraphEngine.from_files(
         bundle_path=here / "fraud-desk.orgir.json",
         bindings_path=bindings_path,
         tools={"CardLedgerApi": card_ledger},
-        approval_handler=risk_lead_approval,
+        role_task_handler=risk_lead_role_task,
     ) as engine:
         engine.memory.seed_canonical(
             SelfTuningFraudDeskNames.Memories.FraudPlaybook,

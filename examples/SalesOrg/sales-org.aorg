@@ -15,7 +15,11 @@ org SalesOrg version "0.1.0" {
   msg CustomerReply(deal_id: Id, message: Str, accepted: Bool, requested_discount_pct: Int)
   msg SalesPrompt(deal_id: Id, sku: Str, qty: Int, unit_price_usd: Int, lead_name: Str, customer_message: Str, requested_discount_pct: Int, turn: Int)
   msg SalesOffer(deal_id: Id, reply: Str, offered_discount_pct: Int, ready_to_close: Bool)
-  msg ApprovalGranted(deal_id: Id, role: Str, payload_hash: Hash)
+  role_task ApproveDiscount(deal_id: Id, discount_pct: Int) {
+    prompt: "Approve sales discount between 15% and 30%"
+    response { approved: Bool }
+    authorizes when approved
+  }
   msg OrderClosed(deal_id: Id, sku: Str, qty: Int, total_usd: Int, discount_pct: Int, lead_name: Str)
   msg FinanceCheckRequest(deal_id: Id, sku: Str, qty: Int, total_usd: Int, discount_pct: Int, available_stock: Int)
   msg FinanceVerification(deal_id: Id, approved: Bool, ledger_memo: Str)
@@ -88,7 +92,7 @@ org SalesOrg version "0.1.0" {
   }
 
   role SalesVP {
-    sla: 4h on_timeout -> default_reject
+    sla: 4h on_timeout -> expire
   }
 
   // 1. Marketing Agent
@@ -241,7 +245,7 @@ org SalesOrg version "0.1.0" {
           let net = extern calc_net_total(qty, unit_price_usd, cr.requested_discount_pct)
           discount_pct = cr.requested_discount_pct
           pending_total_usd = net
-          request_approval {SalesVP} on_hash deal_id
+          assign ApproveDiscount(deal_id, discount_pct) -> {SalesVP} on_hash deal_id
         } else {
           // Discount > 30% forbidden: send back to SalesAgent if turns remain
           if turns < 3 {
@@ -264,8 +268,8 @@ org SalesOrg version "0.1.0" {
       emit SalesOffer(deal_id, o.reply, o.offered_discount_pct, o.ready_to_close) -> SimulatedCustomerAgent
     }
 
-    on sig: ApprovalGranted from SalesVP {
-      require initialized && !deal_closed && discount_pct > 15 && discount_pct <= 30
+    on sig: ApproveDiscount from SalesVP {
+      require initialized && !deal_closed && discount_pct > 15 && discount_pct <= 30 && sig.approved
       approvals += sig.role
       deal_closed = true
       emit OrderClosed(deal_id, sku, qty, pending_total_usd, discount_pct, lead_name) -> FinanceOrderActor

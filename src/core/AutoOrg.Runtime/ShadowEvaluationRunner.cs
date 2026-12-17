@@ -175,7 +175,7 @@ public sealed class ShadowEvaluationRunner
     {
         InvokeIrreversibleToolOutbox irr => $"irreversible_tool:{irr.ToolName}.{irr.OpName}",
         EmitMessageOutbox em => $"emit:{em.Target}:{em.MsgType}",
-        RequestApprovalOutbox ra => $"request_approval:{ra.RoleName}:{ra.BoundHash}",
+        RoleTaskOutbox rt => $"assign_role_task:{rt.RoleName}:{rt.TaskName}:{rt.BoundHash}",
         EscalateOutbox esc => $"escalate:{esc.RoleName}",
         AppendMemoryOutbox am => $"append_memory:{am.MemoryName}",
         CurateMemoryOutbox cm => $"curate_memory:{cm.MemoryName}",

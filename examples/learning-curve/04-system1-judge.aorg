@@ -6,7 +6,11 @@
 org Level04System1Judge version "0.1.0" {
   msg ReceiptSubmitted(claim_id: Id, raw_receipt: Str)
   msg ReceiptParsed(claim_id: Id, amount_usd: Int)
-  msg ApprovalGranted(claim_id: Id, role: Str, payload_hash: Hash)
+  role_task ApproveExpense(claim_id: Id, amount_usd: Int) {
+    prompt: "Approve expense claim over $50"
+    response { approved: Bool }
+    authorizes when approved
+  }
   msg ExpensePaid(claim_id: Id, amount_usd: Int)
 
   tool PayoutApi {
@@ -14,7 +18,7 @@ org Level04System1Judge version "0.1.0" {
     op transfer(claim_id: Id, amount_usd: Int) -> Str
   }
 
-  role FinanceLead { sla: 8h on_timeout -> default_reject }
+  role FinanceLead { sla: 8h on_timeout -> expire }
 
   // Fast (~120 ms) non-generative System-1 Judge shields the generative agent from attacks
   judge ScreenReceipt(raw_receipt: Str) {
@@ -79,12 +83,12 @@ org Level04System1Judge version "0.1.0" {
         emit ExpensePaid(claim_id, p.amount_usd) -> External
       } else {
         pending_usd = p.amount_usd
-        request_approval {FinanceLead} on_hash claim_id
+        assign ApproveExpense(claim_id, pending_usd) -> {FinanceLead} on_hash claim_id
       }
     }
 
-    on sig: ApprovalGranted from FinanceLead {
-      require !dropped && !paid && pending_usd > 0
+    on sig: ApproveExpense from FinanceLead {
+      require !dropped && !paid && pending_usd > 0 && sig.approved
       approvals += sig.role
       paid = true
       paid_usd = pending_usd

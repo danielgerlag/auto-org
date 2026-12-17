@@ -109,11 +109,21 @@ class Verifier:
         tracked = subprocess.run(
             ["git", "ls-files", "examples/**/*.aorg"], cwd=ROOT, text=True, capture_output=True, check=True,
         )
+        negative_specs = {
+            "examples/MiniSoftwareFactory/flawed-factory.aorg": ("HashIntegrityInProd",),
+            "examples/MissionControlShowcase/samples/bad-invariant-violation.aorg": ("WalletSafety",),
+            "examples/MissionControlShowcase/samples/bad-irreversible-return.aorg": ("AORG012",),
+            "examples/MissionControlShowcase/samples/bad-policy-violation.aorg": ("AORG001",),
+            "examples/MissionControlShowcase/samples/bad-syntax.aorg": ("Expected",),
+            "examples/VerificationWalkthrough/01-static-firewall-fail.aorg": ("AORG001",),
+            "examples/VerificationWalkthrough/03-invariant-fail.aorg": ("WalletSafety",),
+            "examples/VerificationWalkthrough/06-outbox-return-fail.aorg": ("AORG012",),
+        }
         for spec in (ROOT / name for name in tracked.stdout.splitlines()):
             relative = str(spec.relative_to(ROOT))
-            if spec.name == "flawed-factory.aorg":
+            if relative in negative_specs:
                 self.run(f"counterexample:{relative}", self.cli + ["verify", str(spec)],
-                         expected=("HashIntegrityInProd",), code=1)
+                         expected=negative_specs[relative], code=1)
                 continue
             backend = ["--backend", "induction"] if spec == ROOT / "examples/Conservation/transfer.aorg" else []
             if not self.run(f"verify:{relative}", self.cli + ["verify", str(spec), *backend],
@@ -143,7 +153,7 @@ class Verifier:
         levels = ROOT / "examples/learning-curve"
         for prefix, expected in (
             ("01", ("EXTERNAL_OUT",)),
-            ("02", ("APPROVAL_GRANTED", "OUTBOX_IRREVERSIBLE_CALL", "MOCK_OK(PayoutApi.transfer")),
+            ("02", ("ROLE_TASK_RESPONDED", "OUTBOX_IRREVERSIBLE_CALL", "MOCK_OK(PayoutApi.transfer")),
             ("05", ("EXTERN_FN_CALL", "OUTBOX_IRREVERSIBLE_CALL", "MOCK_OK(RefundApi.refund_card")),
         ):
             spec = next(levels.glob(f"{prefix}-*.aorg"))
@@ -262,7 +272,7 @@ class Verifier:
         selected = [
             block for block in blocks if block["language"] == "csharp"
             and any(f"class {name}" in block["code"] for name in (
-                "StripePaymentApiTool", "BillingExterns", "TeamsOrWebhookApprovalHandler", "ProrationExternDispatcher",
+                "StripePaymentApiTool", "BillingExterns", "TeamsOrWebhookRoleTaskHandler", "ProrationExternDispatcher",
             ))
         ]
         project = self.work / "adapter-snippets"
@@ -297,10 +307,11 @@ using var http = new HttpClient(handler) { BaseAddress = new Uri("https://paymen
 var tool = TypedContractBridge.AdaptTool<IPaymentApiTool>(new StripePaymentApiTool(http));
 await tool.InvokeAsync("issue_refund", ctx, new Dictionary<string, object?> { ["ticket_id"] = "T-DOC", ["amount_usd"] = 80 });
 Assert.Equal(1, handler.Calls);
-var approval = await new TeamsOrWebhookApprovalHandler(new ApprovalInbox()).RequestApprovalAsync(
-    new HumanApprovalRequest("T-DOC", "RefundDesk", "Manager", "hash", new Dictionary<string, object?>()));
-Assert.True(approval.Approved);
-Assert.Equal("manager@example.com", approval.PrincipalId);
+var roleTask = await new TeamsOrWebhookRoleTaskHandler(new RoleTaskInbox()).AssignRoleTaskAsync(
+    new RoleTaskRequest("T-DOC", "RefundDesk", "Manager", "ApproveRefund", "hash",
+        new Dictionary<string, object?>()));
+Assert.Equal(true, roleTask.Response["approved"]);
+Assert.Equal("manager@example.com", roleTask.PrincipalId);
 
 sealed class PaymentHandler : HttpMessageHandler
 {
@@ -314,19 +325,22 @@ sealed class PaymentHandler : HttpMessageHandler
         return new HttpResponseMessage(HttpStatusCode.OK);
     }
 }
-public interface IApprovalInbox
+public interface IRoleTaskInbox
 {
-    Task<SignedDecision> WaitForSignedDecisionAsync(string role, string correlationId, string boundHash, CancellationToken ct);
+    Task<SignedRoleTaskReply> WaitForSignedResponseAsync(string role, string taskName, string correlationId, string boundHash, CancellationToken ct);
 }
-public record SignedDecision(bool Approved, string EntraUserPrincipalName, string Comment);
-sealed class ApprovalInbox : IApprovalInbox
+public record SignedRoleTaskReply(IReadOnlyDictionary<string, object?> Fields, string EntraUserPrincipalName, string Comment);
+sealed class RoleTaskInbox : IRoleTaskInbox
 {
-    public Task<SignedDecision> WaitForSignedDecisionAsync(string role, string correlationId, string boundHash, CancellationToken ct)
+    public Task<SignedRoleTaskReply> WaitForSignedResponseAsync(string role, string taskName, string correlationId, string boundHash, CancellationToken ct)
     {
         Assert.Equal("Manager", role);
+        Assert.Equal("ApproveRefund", taskName);
         Assert.Equal("T-DOC", correlationId);
         Assert.Equal("hash", boundHash);
-        return Task.FromResult(new SignedDecision(true, "manager@example.com", "Approved"));
+        return Task.FromResult(new SignedRoleTaskReply(
+            new Dictionary<string, object?> { ["approved"] = true },
+            "manager@example.com", "Approved"));
     }
 }
 """
@@ -371,9 +385,12 @@ sealed class ApprovalInbox : IApprovalInbox
                 library.write_text(code)
                 code = 'import "./controls.aorg"\norg DocumentationSnippet {}'
             if not re.search(r"^\s*(org|lib) ", code, re.MULTILINE):
-                if code.lstrip().startswith("let "):
+                stripped = code.lstrip()
+                if stripped.startswith(("let ", "if ")):
                     code = "actor Demo keyed_by(id: Id) { on req: Request from Client {\n" + code + "\n} }"
-                elif code.lstrip().startswith("invariant "):
+                elif stripped.startswith("on "):
+                    code = "actor Demo keyed_by(id: Id) {\n" + code + "\n}"
+                elif stripped.startswith("invariant "):
                     code = "verify Demo {\n" + code + "\n}"
                 code = "org DocumentationSnippet {\n" + code + "\n}"
             spec = self.work / f"snippet-{index}.aorg"

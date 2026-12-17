@@ -45,7 +45,7 @@ if (phase == "admit")
     File.WriteAllText(bindings, "[ingress]\ninbox = \"on\"\n");
 }
 var config = OrgRuntimeConfig.FromBindingsFile(bindings, bundle.Spec);
-await using var engine = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, config, [], new AutoApproveHumanHandler());
+await using var engine = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, config, [], new AutoRespondRoleTaskHandler(bundle.Spec));
 using var cosmosClient = backend == "cosmos"
     ? new CosmosClient(Env("AUTOORG_PERSISTENCE_COSMOS"), new CosmosClientOptions { ConnectionMode = ConnectionMode.Gateway, LimitToEndpoint = true })
     : null;

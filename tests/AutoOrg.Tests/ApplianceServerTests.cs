@@ -51,7 +51,7 @@ public sealed class ApplianceServerTests
         var path = req.RequestUri!.IsAbsoluteUri ? req.RequestUri.AbsolutePath : req.RequestUri.OriginalString;
         var ts = DateTimeOffset.UtcNow.ToUnixTimeSeconds().ToString();
         req.Headers.Add("X-AutoOrg-Timestamp", ts);
-        req.Headers.Add("X-AutoOrg-Signature", SignedApprovalVerifier.ComputeIngressSignature(
+        req.Headers.Add("X-AutoOrg-Signature", SignedRoleTaskVerifier.ComputeIngressSignature(
             secret, req.Method.Method, path, Field("sender") ?? "External", Field("correlationId"), Field("envelopeId"), ts, Encoding.UTF8.GetBytes(body)));
     }
 
@@ -59,10 +59,14 @@ public sealed class ApplianceServerTests
         org ApplianceShop version "1.0.0" {
           msg PlaceOrder(order_id: Id, amount_usd: Int)
           msg OrderSettled(order_id: Id, net_usd: Int)
-          msg ApprovalGranted(order_id: Id, role: Str, payload_hash: Hash)
+          role_task ApproveOrder(order_id: Id) {
+            prompt: "Approve order over $500"
+            response { approved: Bool }
+            authorizes when approved
+          }
 
           role FinanceLead {
-            sla: 4h on_timeout -> default_reject
+            sla: 4h on_timeout -> expire
           }
 
           tool PayoutApi {
@@ -99,7 +103,7 @@ public sealed class ApplianceServerTests
               net_usd = net
               if net > 500 {
                 awaiting_approval = true
-                request_approval {FinanceLead} on_hash o.order_id
+                assign ApproveOrder(o.order_id) -> {FinanceLead} on_hash o.order_id
               } else {
                 settled = true
                 call PayoutApi.pay(o.order_id, net)
@@ -108,9 +112,10 @@ public sealed class ApplianceServerTests
               }
             }
 
-            on a: ApprovalGranted from FinanceLead {
+            on a: ApproveOrder from FinanceLead {
               require awaiting_approval
               require !settled
+              require a.approved
               approvals += a.role
               if {FinanceLead} subset_of approvals {
                 awaiting_approval = false
@@ -203,9 +208,9 @@ public sealed class ApplianceServerTests
                 [server]
                 ingress_hmac_secret = "{ingressSecret}"
                 egress_webhook_url = "http://127.0.0.1:{extPort}/egress"
-                approval_mode = "interactive"
-                approval_hmac_secret = "{approvalSecret}"
-                approval_role.FinanceLead = "*@finance.corp"
+                role_task_mode = "interactive"
+                role_task_hmac_secret = "{approvalSecret}"
+                role_principal.FinanceLead = "*@finance.corp"
                 """);
 
             // 3. Boot aorg-server in Appliance Mode with --ui enabled!
@@ -334,26 +339,31 @@ public sealed class ApplianceServerTests
             string? reqId = null;
             for (int i = 0; i < 40 && reqId is null; i++)
             {
-                var pend = JsonDocument.Parse(await http.GetStringAsync("/v1/approvals/pending")).RootElement.GetProperty("pending");
+                var pend = JsonDocument.Parse(await http.GetStringAsync("/v1/role-tasks/pending")).RootElement.GetProperty("pending");
                 if (pend.GetArrayLength() > 0)
-                    reqId = pend[0].GetProperty("requestId").GetString();
+                    reqId = pend[0].GetProperty("taskId").GetString();
                 else
                     await Task.Delay(50);
             }
             Assert.NotNull(reqId);
 
             // Unauthorized principal must fail with 403
-            var verifier = new SignedApprovalVerifier("ApplianceShop", approvalSecret);
-            var badSig = verifier.Sign("ORD-HI-1", "CheckoutActor", "FinanceLead", "ORD-HI-1", "intern@other.org", true);
-            var denyResp = await http.PostAsync($"/v1/approvals/{reqId}/decide", new StringContent(
-                JsonSerializer.Serialize(new { approved = true, principal = "intern@other.org", signatureHex = badSig }),
+            var verifier = new SignedRoleTaskVerifier("ApplianceShop", approvalSecret);
+            var apprBody = new Dictionary<string, object?> { ["approved"] = true };
+            var apprSha = RoleTaskCodec.ComputeResponseSha256(
+                new RoleTaskDecl("ApproveOrder", [], "Approve", [new RoleTaskResponseFieldDecl("approved", "Bool", false, null)], new IdentExpr("approved")),
+                apprBody);
+            var exp = DateTimeOffset.UtcNow.AddMinutes(5).ToUnixTimeSeconds();
+            var badSig = verifier.Sign("ORD-HI-1", "CheckoutActor", "ORD-HI-1", "FinanceLead", "ApproveOrder", "ORD-HI-1", reqId!, "intern@other.org", apprSha, exp);
+            var denyResp = await http.PostAsync($"/v1/role-tasks/{reqId}/respond", new StringContent(
+                JsonSerializer.Serialize(new { response = apprBody, principal = "intern@other.org", expiresAt = exp, signatureHex = badSig }),
                 Encoding.UTF8, "application/json"));
             Assert.Equal(HttpStatusCode.Forbidden, denyResp.StatusCode);
 
-            // Valid signed FinanceLead decision unblocks & settles ORD-HI-1!
-            var goodSig = verifier.Sign("ORD-HI-1", "CheckoutActor", "FinanceLead", "ORD-HI-1", "cfo@finance.corp", true);
-            var okResp = await http.PostAsync($"/v1/approvals/{reqId}/decide", new StringContent(
-                JsonSerializer.Serialize(new { approved = true, principal = "cfo@finance.corp", signatureHex = goodSig }),
+            // Valid signed FinanceLead response unblocks & settles ORD-HI-1!
+            var goodSig = verifier.Sign("ORD-HI-1", "CheckoutActor", "ORD-HI-1", "FinanceLead", "ApproveOrder", "ORD-HI-1", reqId!, "cfo@finance.corp", apprSha, exp);
+            var okResp = await http.PostAsync($"/v1/role-tasks/{reqId}/respond", new StringContent(
+                JsonSerializer.Serialize(new { response = apprBody, principal = "cfo@finance.corp", expiresAt = exp, signatureHex = goodSig }),
                 Encoding.UTF8, "application/json"));
             okResp.EnsureSuccessStatusCode();
 
@@ -606,8 +616,8 @@ public sealed class ApplianceServerTests
             var badWebhookToml = Path.Combine(tmpDir, "bad-webhook.toml");
             await File.WriteAllTextAsync(badWebhookToml, """
                 [server]
-                approval_mode = "webhook"
-                approval_webhook_url = "http://127.0.0.1:9999/notify"
+                role_task_mode = "webhook"
+                role_task_webhook_url = "http://127.0.0.1:9999/notify"
                 """);
             await Assert.ThrowsAsync<InvalidOperationException>(async () =>
                 await ApplianceHostBuilder.BuildAsync(new AutoOrgServerOptions
@@ -648,10 +658,10 @@ public sealed class ApplianceServerTests
                 admin_api_key = "{whAdminKey}"
                 egress_webhook_url = "http://127.0.0.1:{whPort}/egress"
                 egress_hmac_secret = "{egSecret}"
-                approval_mode = "webhook"
-                approval_webhook_url = "http://127.0.0.1:{whPort}/approve-notify"
-                approval_hmac_secret = "{apprSecret}"
-                approval_role.FinanceLead = "*@finance.corp"
+                role_task_mode = "webhook"
+                role_task_webhook_url = "http://127.0.0.1:{whPort}/approve-notify"
+                role_task_hmac_secret = "{apprSecret}"
+                role_principal.FinanceLead = "*@finance.corp"
                 """);
 
             var srvPort = GetFreePort();
@@ -698,7 +708,7 @@ public sealed class ApplianceServerTests
                 Assert.Equal(HttpStatusCode.BadRequest, resp.StatusCode);
             }
 
-            // 3e. Webhook approval end-to-end: send $800 order -> notifies webhook -> lists in /v1/approvals/pending -> resolves via /v1/approvals/callback!
+            // 3e. Webhook approval end-to-end: send $800 order -> notifies webhook -> lists in /v1/role-tasks/pending -> resolves via /v1/role-tasks/callback!
             var hiBody = JsonSerializer.Serialize(new
             {
                 correlationId = "WH-ORD-1",
@@ -717,22 +727,29 @@ public sealed class ApplianceServerTests
             bool seenPending = false;
             for (int i = 0; i < 40 && !seenPending; i++)
             {
-                var pDoc = JsonDocument.Parse(await http.GetStringAsync("/v1/approvals/pending")).RootElement;
+                var pDoc = JsonDocument.Parse(await http.GetStringAsync("/v1/role-tasks/pending")).RootElement;
                 if (pDoc.GetProperty("pending").GetArrayLength() > 0) seenPending = true;
                 else await Task.Delay(50);
             }
             Assert.True(seenPending);
             Assert.NotEmpty(whNotifications);
 
-            var verifier = new SignedApprovalVerifier("ApplianceShop", apprSecret);
-            var badCbResp = await http.PostAsync("/v1/approvals/callback", new StringContent(
-                JsonSerializer.Serialize(new { correlationId = "WH-ORD-1", approved = true, principal = "cfo@finance.corp", signatureHex = "deadbeef" }),
+            var whPending = JsonDocument.Parse(await http.GetStringAsync("/v1/role-tasks/pending")).RootElement.GetProperty("pending")[0];
+            var whTaskId = whPending.GetProperty("taskId").GetString()!;
+            var verifier = new SignedRoleTaskVerifier("ApplianceShop", apprSecret);
+            var whBody = new Dictionary<string, object?> { ["approved"] = true };
+            var whSha = RoleTaskCodec.ComputeResponseSha256(
+                new RoleTaskDecl("ApproveOrder", [], "Approve", [new RoleTaskResponseFieldDecl("approved", "Bool", false, null)], new IdentExpr("approved")),
+                whBody);
+            var whExp = DateTimeOffset.UtcNow.AddMinutes(5).ToUnixTimeSeconds();
+            var badCbResp = await http.PostAsync("/v1/role-tasks/callback", new StringContent(
+                JsonSerializer.Serialize(new { taskId = whTaskId, correlationId = "WH-ORD-1", response = whBody, principal = "cfo@finance.corp", expiresAt = whExp, signatureHex = "deadbeef" }),
                 Encoding.UTF8, "application/json"));
             Assert.Equal(HttpStatusCode.Forbidden, badCbResp.StatusCode);
 
-            var validSig = verifier.Sign("WH-ORD-1", "CheckoutActor", "FinanceLead", "WH-ORD-1", "cfo@finance.corp", true);
-            var cbResp = await http.PostAsync("/v1/approvals/callback", new StringContent(
-                JsonSerializer.Serialize(new { correlationId = "WH-ORD-1", approved = true, principal = "cfo@finance.corp", signatureHex = validSig }),
+            var validSig = verifier.Sign("WH-ORD-1", "CheckoutActor", "WH-ORD-1", "FinanceLead", "ApproveOrder", "WH-ORD-1", whTaskId, "cfo@finance.corp", whSha, whExp);
+            var cbResp = await http.PostAsync("/v1/role-tasks/callback", new StringContent(
+                JsonSerializer.Serialize(new { taskId = whTaskId, correlationId = "WH-ORD-1", response = whBody, principal = "cfo@finance.corp", expiresAt = whExp, signatureHex = validSig }),
                 Encoding.UTF8, "application/json"));
             cbResp.EnsureSuccessStatusCode();
 
@@ -788,7 +805,7 @@ public sealed class ApplianceServerTests
             using var orlDiscovery = JsonDocument.Parse(await orlHttp.GetStringAsync("/mission/discovery"));
             Assert.Equal("orleans", orlDiscovery.RootElement.GetProperty("cluster").GetString());
             var capabilities = orlDiscovery.RootElement.GetProperty("capabilities").EnumerateArray().Select(c => c.GetString()).ToArray();
-            Assert.Contains("approvals", capabilities);
+            Assert.Contains("roleTasks", capabilities);
             Assert.DoesNotContain("stream", capabilities);
             Assert.DoesNotContain("bootstrap", capabilities);
             Assert.DoesNotContain("flights", capabilities);
@@ -928,9 +945,9 @@ public sealed class ApplianceServerTests
             var resp413 = await http.PostAsync("/v1/ingress/CheckoutActor/PlaceOrder", new StringContent(hugeBody, Encoding.UTF8, "application/json"));
             Assert.Equal(HttpStatusCode.RequestEntityTooLarge, resp413.StatusCode);
 
-            // 3. Anti-spoofing: ApprovalGranted and internal Role/Actor senders MUST return 403 Forbidden!
-            var spoofAppr = await http.PostAsync("/v1/ingress/CheckoutActor/ApprovalGranted",
-                new StringContent("""{"correlationId":"S1","sender":"Gateway","payload":{"order_id":"S1","role":"FinanceLead","payload_hash":"H1"}}""", Encoding.UTF8, "application/json"));
+            // 3. Anti-spoofing: declared role_task response and internal Role/Actor senders MUST return 403 Forbidden!
+            var spoofAppr = await http.PostAsync("/v1/ingress/CheckoutActor/ApproveOrder",
+                new StringContent("""{"correlationId":"S1","sender":"Gateway","payload":{"order_id":"S1","role":"FinanceLead","principal":"x","hash":"H1","approved":true}}""", Encoding.UTF8, "application/json"));
             Assert.Equal(HttpStatusCode.Forbidden, spoofAppr.StatusCode);
 
             var spoofRole = await http.PostAsync("/v1/ingress/CheckoutActor/PlaceOrder",
@@ -1072,8 +1089,8 @@ public sealed class ApplianceServerTests
                 jwt_hmac_secret = "{jwtSecret}"
                 jwt_issuer = "{jwtIssuer}"
                 jwt_audience = "{jwtAud}"
-                approval_mode = "interactive"
-                approval_role.FinanceLead = "*@finance.corp"
+                role_task_mode = "interactive"
+                role_principal.FinanceLead = "*@finance.corp"
                 """);
 
             var pubPort = GetFreePort();
@@ -1100,7 +1117,7 @@ public sealed class ApplianceServerTests
             // 1. /healthz works on both ports; admin/internal endpoints MUST return 404 on the public port!
             Assert.Equal(HttpStatusCode.OK, (await pubHttp.GetAsync("/healthz")).StatusCode);
             Assert.Equal(HttpStatusCode.OK, (await adminHttp.GetAsync("/healthz")).StatusCode);
-            foreach (var adminPath in new[] { "/v1/state", "/v1/flights", "/ring", "/v1/approvals/pending", "/ui", "/api/bootstrap", "/openapi.json", "/docs" })
+            foreach (var adminPath in new[] { "/v1/state", "/v1/flights", "/ring", "/v1/role-tasks/pending", "/ui", "/api/bootstrap", "/openapi.json", "/docs" })
                 Assert.Equal(HttpStatusCode.NotFound, (await pubHttp.GetAsync(adminPath)).StatusCode);
             Assert.Equal(HttpStatusCode.NotFound, (await pubHttp.PostAsync("/internal/deliver", new StringContent("{}", Encoding.UTF8, "application/json"))).StatusCode);
 
@@ -1147,7 +1164,7 @@ public sealed class ApplianceServerTests
 
             // 3b. Stale timestamp (10 min ago) MUST fail with 401 (replay protection!)
             var staleTs = (DateTimeOffset.UtcNow.ToUnixTimeSeconds() - 600).ToString();
-            var staleSig = SignedApprovalVerifier.ComputeIngressSignature(ingSecret, "POST", "/v1/ingress/CheckoutActor/PlaceOrder", "Gateway", "TS-ORD-1", "env-ts-1", staleTs, orderBytes);
+            var staleSig = SignedRoleTaskVerifier.ComputeIngressSignature(ingSecret, "POST", "/v1/ingress/CheckoutActor/PlaceOrder", "Gateway", "TS-ORD-1", "env-ts-1", staleTs, orderBytes);
             using (var staleReq = new HttpRequestMessage(HttpMethod.Post, "/v1/ingress/CheckoutActor/PlaceOrder"))
             {
                 staleReq.Headers.Add("X-AutoOrg-Timestamp", staleTs);
@@ -1158,7 +1175,7 @@ public sealed class ApplianceServerTests
 
             // 3c. Fresh timestamped signature succeeds and parks high-value order on FinanceLead gate!
             var freshTs = DateTimeOffset.UtcNow.ToUnixTimeSeconds().ToString();
-            var freshSig = SignedApprovalVerifier.ComputeIngressSignature(ingSecret, "POST", "/v1/ingress/CheckoutActor/PlaceOrder", "Gateway", "TS-ORD-1", "env-ts-1", freshTs, orderBytes);
+            var freshSig = SignedRoleTaskVerifier.ComputeIngressSignature(ingSecret, "POST", "/v1/ingress/CheckoutActor/PlaceOrder", "Gateway", "TS-ORD-1", "env-ts-1", freshTs, orderBytes);
             var ingressTask = Task.Run(async () =>
             {
                 using var freshReq = new HttpRequestMessage(HttpMethod.Post, "/v1/ingress/CheckoutActor/PlaceOrder");
@@ -1175,33 +1192,33 @@ public sealed class ApplianceServerTests
             string? reqId = null;
             for (int i = 0; i < 40 && reqId is null; i++)
             {
-                using var pendReq = new HttpRequestMessage(HttpMethod.Get, "/v1/approvals/pending");
+                using var pendReq = new HttpRequestMessage(HttpMethod.Get, "/v1/role-tasks/pending");
                 pendReq.Headers.Authorization = new AuthenticationHeaderValue("Bearer", cfoJwt);
                 var pResp = await adminHttp.SendAsync(pendReq);
                 pResp.EnsureSuccessStatusCode();
                 var pend = JsonDocument.Parse(await pResp.Content.ReadAsStringAsync()).RootElement.GetProperty("pending");
-                if (pend.GetArrayLength() > 0) reqId = pend[0].GetProperty("requestId").GetString();
+                if (pend.GetArrayLength() > 0) reqId = pend[0].GetProperty("taskId").GetString();
                 else await Task.Delay(50);
             }
             Assert.NotNull(reqId);
 
             // 4a. Unauthenticated approval decision -> 401
-            Assert.Equal(HttpStatusCode.Unauthorized, (await pubHttp.PostAsync($"/v1/approvals/{reqId}/decide",
-                new StringContent("""{"approved":true}""", Encoding.UTF8, "application/json"))).StatusCode);
+            Assert.Equal(HttpStatusCode.Unauthorized, (await pubHttp.PostAsync($"/v1/role-tasks/{reqId}/respond",
+                new StringContent("""{"response":{"approved":true}}""", Encoding.UTF8, "application/json"))).StatusCode);
 
             // 4b. Authenticated Intern JWT (wrong role & domain) -> 403
-            using (var denyReq = new HttpRequestMessage(HttpMethod.Post, $"/v1/approvals/{reqId}/decide"))
+            using (var denyReq = new HttpRequestMessage(HttpMethod.Post, $"/v1/role-tasks/{reqId}/respond"))
             {
                 denyReq.Headers.Authorization = new AuthenticationHeaderValue("Bearer", internJwt);
-                denyReq.Content = new StringContent("""{"approved":true}""", Encoding.UTF8, "application/json");
+                denyReq.Content = new StringContent("""{"response":{"approved":true}}""", Encoding.UTF8, "application/json");
                 Assert.Equal(HttpStatusCode.Forbidden, (await pubHttp.SendAsync(denyReq)).StatusCode);
             }
 
             // 4c. Authenticated FinanceLead JWT approves cleanly -> settles TS-ORD-1!
-            using (var allowReq = new HttpRequestMessage(HttpMethod.Post, $"/v1/approvals/{reqId}/decide"))
+            using (var allowReq = new HttpRequestMessage(HttpMethod.Post, $"/v1/role-tasks/{reqId}/respond"))
             {
                 allowReq.Headers.Authorization = new AuthenticationHeaderValue("Bearer", cfoJwt);
-                allowReq.Content = new StringContent("""{"approved":true,"reason":"Approved via Entra JWT"}""", Encoding.UTF8, "application/json");
+                allowReq.Content = new StringContent("""{"response":{"approved":true},"reason":"Approved via Entra JWT"}""", Encoding.UTF8, "application/json");
                 var allowResp = await pubHttp.SendAsync(allowReq);
                 allowResp.EnsureSuccessStatusCode();
             }

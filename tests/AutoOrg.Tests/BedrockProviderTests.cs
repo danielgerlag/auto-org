@@ -107,7 +107,7 @@ public class BedrockProviderTests
         const string src = """
             org ProofBoundary {
               msg Ping(body: Str)
-              role Admin { sla: 1h on_timeout -> default_reject }
+              role Admin { sla: 1h on_timeout -> expire }
               agent EchoAgent {
                 harness { model: tier("writer"), max_turns: 2 }
                 memory_groups: []
@@ -365,7 +365,7 @@ public class BedrockProviderTests
             org BedrockWire {
               msg Ping(body: Str)
               msg Pong(body: Str)
-              role Admin { sla: 1h on_timeout -> default_reject }
+              role Admin { sla: 1h on_timeout -> expire }
               agent EchoAgent {
                 harness { model: tier("writer"), max_turns: 3 }
                 memory_groups: []
@@ -407,7 +407,7 @@ public class BedrockProviderTests
         };
 
         await using var engine = new OrgFabricEngine(
-            bundle, ProofPolicy.UnsafeUnverified, cfg, [], new AutoApproveHumanHandler(),
+            bundle, ProofPolicy.UnsafeUnverified, cfg, [], new AutoRespondRoleTaskHandler(),
             modelDrivers: [new BedrockChatDriver(cfg, fake)]);
         await engine.SubmitExternalAsync("C1", "User", "EchoAgent", "Ping", new Dictionary<string, object?> { ["body"] = "ping" });
 
@@ -554,7 +554,7 @@ public class BedrockProviderTests
             const string src = """
                 org BedrockWire {
                   msg Ping(body: Str)
-                  role Admin { sla: 1h on_timeout -> default_reject }
+                  role Admin { sla: 1h on_timeout -> expire }
                   agent EchoAgent {
                     harness { model: tier("writer"), max_turns: 2 }
                     memory_groups: []
@@ -573,7 +573,7 @@ public class BedrockProviderTests
                 new Dictionary<string, ModelTierBinding> { ["writer"] = new("amazon.nova-lite-v1:0", "converse", "bedrock") },
                 new Dictionary<string, DecisionTierBinding>());
             var ex = Assert.Throws<OrgBindingsValidationException>(() =>
-                new OrgFabricEngine(bundle, ProofPolicy.UnsafeUnverified, cfg, [], new AutoApproveHumanHandler()));
+                new OrgFabricEngine(bundle, ProofPolicy.UnsafeUnverified, cfg, [], new AutoRespondRoleTaskHandler()));
             Assert.Contains("region", ex.Message, StringComparison.OrdinalIgnoreCase);
         }
         finally
@@ -693,7 +693,7 @@ public class BedrockProviderTests
               msg IssueIn(issue_id: Id, body: Str)
               msg TaskAssigned(issue_id: Id, body: Str)
               msg PatchDone(issue_id: Id, summary: Str)
-              role Maintainer { sla: 1h on_timeout -> default_reject }
+              role Maintainer { sla: 1h on_timeout -> expire }
 
               actor TriageActor keyed_by(issue_id: Id) {
                 state { triaged: Bool = false }
@@ -749,7 +749,7 @@ public class BedrockProviderTests
         };
 
         await using var engine = new OrgFabricEngine(
-            bundle, ProofPolicy.UnsafeUnverified, cfg, [], new AutoApproveHumanHandler(),
+            bundle, ProofPolicy.UnsafeUnverified, cfg, [], new AutoRespondRoleTaskHandler(),
             modelDrivers: [new BedrockChatDriver(cfg, fake)]);
 
         // 1. Failing turn: must not escape, must record AGENT_ERROR + AGENT_ERROR_ESCALATE, and escalate to Maintainer.
@@ -780,7 +780,7 @@ public class BedrockProviderTests
         const string src = """
             org BedrockCancelOrg {
               msg Ping(body: Str)
-              role Admin { sla: 1h on_timeout -> default_reject }
+              role Admin { sla: 1h on_timeout -> expire }
               agent EchoAgent {
                 harness { model: tier("writer"), max_turns: 2 }
                 memory_groups: []
@@ -814,7 +814,7 @@ public class BedrockProviderTests
         };
 
         await using var engine = new OrgFabricEngine(
-            bundle, ProofPolicy.UnsafeUnverified, cfg, [], new AutoApproveHumanHandler(),
+            bundle, ProofPolicy.UnsafeUnverified, cfg, [], new AutoRespondRoleTaskHandler(),
             modelDrivers: [new BedrockChatDriver(cfg, fake)]);
 
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
@@ -830,7 +830,7 @@ public class BedrockProviderTests
             org BedrockPartialUsageOrg {
               msg Ping(body: Str)
               msg Pong(body: Str)
-              role Admin { sla: 1h on_timeout -> default_reject }
+              role Admin { sla: 1h on_timeout -> expire }
               budget RunCap {
                 max_usd_per_correlation: 5.00
                 on_exceeded: escalate Admin
@@ -880,7 +880,7 @@ public class BedrockProviderTests
 
         var ledger = new InMemoryDistributedBudgetLedger();
         await using var engine = new OrgFabricEngine(
-            bundle, ProofPolicy.UnsafeUnverified, cfg, [], new AutoApproveHumanHandler(),
+            bundle, ProofPolicy.UnsafeUnverified, cfg, [], new AutoRespondRoleTaskHandler(),
             modelDrivers: [new BedrockChatDriver(cfg, fake)])
         {
             DistributedBudgetLedger = ledger
@@ -975,7 +975,7 @@ public class BedrockProviderTests
         const string src = """
             org NoDriver {
               msg Ping(body: Str)
-              role Admin { sla: 1h on_timeout -> default_reject }
+              role Admin { sla: 1h on_timeout -> expire }
               agent EchoAgent {
                 harness { model: tier("writer"), max_turns: 2 }
                 memory_groups: []
@@ -995,7 +995,7 @@ public class BedrockProviderTests
             new Dictionary<string, DecisionTierBinding>());
 
         var ex = Assert.Throws<InvalidOperationException>(() =>
-            new OrgFabricEngine(bundle, ProofPolicy.UnsafeUnverified, cfg, [], new AutoApproveHumanHandler(), modelDrivers: []));
+            new OrgFabricEngine(bundle, ProofPolicy.UnsafeUnverified, cfg, [], new AutoRespondRoleTaskHandler(), modelDrivers: []));
         Assert.Contains("provider 'bedrock'", ex.Message, StringComparison.Ordinal);
         Assert.Contains("EchoAgent", ex.Message, StringComparison.Ordinal);
     }
@@ -1119,7 +1119,7 @@ public class BedrockProviderTests
             org BedrockThrottleOrg {
               msg Ticket(run_id: Id, body: Str)
               msg Draft(run_id: Id, text: Str)
-              role SupportLead { sla: 1h on_timeout -> default_reject }
+              role SupportLead { sla: 1h on_timeout -> expire }
 
               actor TriageDesk keyed_by(run_id: Id) {
                 state { routed: Bool = false }
@@ -1179,7 +1179,7 @@ public class BedrockProviderTests
 
         var logs = new List<string>();
         await using var engine = new OrgFabricEngine(
-            bundle, ProofPolicy.UnsafeUnverified, cfg, [], new AutoApproveHumanHandler(),
+            bundle, ProofPolicy.UnsafeUnverified, cfg, [], new AutoRespondRoleTaskHandler(),
             modelDrivers: [new BedrockChatDriver(cfg, fake)])
         {
             OutboxMaxAttempts = 2,
@@ -1227,7 +1227,7 @@ public class BedrockProviderTests
         const string src = """
             org DirectThrottleOrg {
               msg Ping(body: Str)
-              role Admin { sla: 1h on_timeout -> default_reject }
+              role Admin { sla: 1h on_timeout -> expire }
               agent EchoAgent {
                 harness { model: tier("writer"), max_turns: 2 }
                 memory_groups: []
@@ -1261,7 +1261,7 @@ public class BedrockProviderTests
 
         var logs = new List<string>();
         await using var engine = new OrgFabricEngine(
-            bundle, ProofPolicy.UnsafeUnverified, cfg, [], new AutoApproveHumanHandler(),
+            bundle, ProofPolicy.UnsafeUnverified, cfg, [], new AutoRespondRoleTaskHandler(),
             modelDrivers: [new BedrockChatDriver(cfg, fake)])
         {
             OnErrorLog = line => { lock (logs) logs.Add(line); }

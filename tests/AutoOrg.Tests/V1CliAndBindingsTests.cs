@@ -308,10 +308,10 @@ public class V1CliAndBindingsTests
         Assert.True(rc1 == 0, err1);
         Assert.Contains("EXTERNAL_OUT", out1);
 
-        // Level 02: human gate + post-commit Outbox idempotent PayoutApi
+        // Level 02: role gate + post-commit Outbox idempotent PayoutApi
         var (rc2, out2, err2) = await RunCliAsync(["run", Path.Combine(dir, "02-human-gate.aorg"), "--mock-tools", "--auto-approve"]);
         Assert.True(rc2 == 0, err2);
-        Assert.Contains("APPROVAL_GRANTED", out2);
+        Assert.Contains("ROLE_TASK_RESPONDED", out2);
         Assert.Contains("OUTBOX_IRREVERSIBLE_CALL", out2);
         Assert.Contains("MOCK_OK(PayoutApi.transfer", out2);
 

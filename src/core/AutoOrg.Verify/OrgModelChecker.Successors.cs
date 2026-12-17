@@ -37,6 +37,7 @@ public static partial class OrgModelChecker
         public required Dictionary<string, DecisionDecl> Decisions { get; init; }
         public required Dictionary<string, JudgeDecl> Judges { get; init; }
         public required Dictionary<string, RoleDecl> Roles { get; init; }
+        public required Dictionary<string, RoleTaskDecl> RoleTaskDecls { get; init; }
         public required Dictionary<string, ToolDecl> Tools { get; init; }
         public required ValueDomains Domains { get; init; }
         public required Dictionary<string, (string DecisionName, int Index, TunableExpr Expr)> TunableByKey { get; init; }
@@ -157,6 +158,7 @@ public static partial class OrgModelChecker
             Decisions = decisions,
             Judges = judges,
             Roles = spec.Roles.ToDictionary(r => r.Name, StringComparer.Ordinal),
+            RoleTaskDecls = spec.RoleTaskDecls.ToDictionary(rt => rt.Name, StringComparer.Ordinal),
             Tools = spec.Tools.ToDictionary(t => t.Name, StringComparer.Ordinal),
             Domains = domains,
             TunableByKey = CollectActiveDecisionTunables(spec).ToDictionary(t => t.Key, t => (t.DecisionName, t.Index, t.Expr), StringComparer.Ordinal),
@@ -192,7 +194,7 @@ public static partial class OrgModelChecker
             else if (ctx.Agents.TryGetValue(env.Target, out var agent))
                 ExpandAgentMessage(ctx, curr, mi, agent, successors);
         }
-        ExpandApprovals(ctx, curr, successors);
+        ExpandRoleTasks(ctx, curr, successors);
         ExpandTimers(ctx, curr, successors);
         ExpandReminders(ctx, curr, successors);
         ExpandResumes(ctx, curr, successors);
@@ -501,9 +503,9 @@ public static partial class OrgModelChecker
                 case EmitMessageOutbox em when em.Target != "External":
                     next.Mailbox.Add(new MsgEnvelope(actor.Name, em.Target, em.MsgType, em.Payload));
                     break;
-                case RequestApprovalOutbox ra:
-                    var pa = new PendingApproval(actor.Name, key, ra.RoleName, ra.BoundHash);
-                    if (!next.Approvals.Contains(pa)) next.Approvals = next.Approvals.Add(pa);
+                case RoleTaskOutbox rt:
+                    var prt = new PendingRoleTask(actor.Name, key, rt.RoleName, rt.TaskName, rt.BoundHash);
+                    next.RoleTasks = next.RoleTasks.Add(prt);
                     break;
                 case EscalateOutbox esc:
                     next.Escalations = next.Escalations.Add(new Escalation(esc.RoleName, key));
@@ -881,60 +883,113 @@ public static partial class OrgModelChecker
         return list;
     }
 
-    private static void ExpandApprovals(CheckerContext ctx, WorldState curr, SuccessorBatch successors)
+    private static void ExpandRoleTasks(CheckerContext ctx, WorldState curr, SuccessorBatch successors)
     {
-        for (int ai = 0; ai < curr.Approvals.Count; ai++)
+        HashSet<PendingRoleTask>? expanded = curr.RoleTasks.Count > 1 ? new HashSet<PendingRoleTask>() : null;
+        for (int ai = 0; ai < curr.RoleTasks.Count; ai++)
         {
-            var pending = curr.Approvals[ai];
+            var pending = curr.RoleTasks[ai];
+            if (expanded is not null && !expanded.Add(pending)) continue;
             int cls = ctx.Fairness.ForRole(pending.RoleName);
+            var actor = ctx.Actors.GetValueOrDefault(pending.ActorName);
 
-            // Choice 1: the role approves the bound hash.
-            if (curr.PendingCount < ctx.MaxMailbox)
+            // Choice 1: the role responds with any valid typed response from the task's finite domain.
+            if (curr.PendingCount < ctx.MaxMailbox && ctx.RoleTaskDecls.TryGetValue(pending.TaskName, out var taskDecl))
             {
-                var approveState = curr.Clone();
-                approveState.Approvals = approveState.Approvals.RemoveAt(ai);
-                approveState.Mailbox.Add(new MsgEnvelope(pending.RoleName, pending.ActorName, "ApprovalGranted", BuildApprovalPayload(pending, ctx.Actors.GetValueOrDefault(pending.ActorName))));
-                successors.Add(new Successor
+                foreach (var resp in EnumerateRoleTaskResponses(taskDecl, ctx))
                 {
-                    Next = approveState,
-                    Principal = $"Role:{pending.RoleName}",
-                    Action = $"approve({pending.Key}, hash={pending.BoundHash})",
-                    Event = new ApprovalEvent(pending.RoleName, pending.ActorName, pending.Key, pending.BoundHash, "approve", null),
-                    FairClass = cls,
-                    Component = pending.Key
-                });
+                    var respState = curr.Clone();
+                    respState.RoleTasks = respState.RoleTasks.RemoveAt(ai);
+                    var payload = RoleTaskCodec.MaterializeResponsePayload(
+                        actor, pending.Key, pending.RoleName, $"role:{pending.RoleName}", pending.BoundHash, resp);
+                    respState.Mailbox.Add(new MsgEnvelope(pending.RoleName, pending.ActorName, pending.TaskName, payload));
+                    successors.Add(new Successor
+                    {
+                        Next = respState,
+                        Principal = $"Role:{pending.RoleName}",
+                        Action = $"respond {pending.TaskName}({FormatPayload(resp)})[{pending.Key}]" + (string.IsNullOrEmpty(pending.BoundHash) ? "" : $" hash={pending.BoundHash}"),
+                        Event = new RoleTaskEvent(pending.RoleName, pending.ActorName, pending.Key, pending.TaskName, pending.BoundHash, "respond", null, resp),
+                        FairClass = cls,
+                        Component = pending.Key
+                    });
+                }
             }
 
-            // Choice 2: the role rejects or hits its SLA timeout.
+            // Choice 2: the role hits its SLA timeout (escalate or expire).
             var timeoutState = curr.Clone();
-            timeoutState.Approvals = timeoutState.Approvals.RemoveAt(ai);
+            timeoutState.RoleTasks = timeoutState.RoleTasks.RemoveAt(ai);
             if (ctx.Roles.TryGetValue(pending.RoleName, out var rdecl) && rdecl.TimeoutAction == "escalate" && rdecl.EscalateTarget is not null)
             {
-                timeoutState.Approvals = timeoutState.Approvals.Add(pending with { RoleName = rdecl.EscalateTarget });
+                timeoutState.RoleTasks = timeoutState.RoleTasks.Add(pending with { RoleName = rdecl.EscalateTarget });
                 successors.Add(new Successor
                 {
                     Next = timeoutState,
                     Principal = $"Role:{pending.RoleName}",
                     Action = $"sla_timeout -> escalate({rdecl.EscalateTarget})",
-                    Event = new ApprovalEvent(pending.RoleName, pending.ActorName, pending.Key, pending.BoundHash, "escalate", rdecl.EscalateTarget),
+                    Event = new RoleTaskEvent(pending.RoleName, pending.ActorName, pending.Key, pending.TaskName, pending.BoundHash, "escalate", rdecl.EscalateTarget),
                     FairClass = cls,
                     Component = pending.Key
                 });
             }
             else
             {
-                timeoutState.Escalations = timeoutState.Escalations.Add(new Escalation(pending.RoleName, pending.Key));
-                successors.Add(new Successor
+                var timeoutMsgType = OrgStepKernel.RoleTaskTimeoutMsgType(pending.TaskName);
+                bool hasTimeoutHandler = actor is not null && actor.Handlers.Any(h =>
+                    h.HandlerKind == "role_task_timeout" && h.MsgType == timeoutMsgType);
+                if (hasTimeoutHandler)
                 {
-                    Next = timeoutState,
-                    Principal = $"Role:{pending.RoleName}",
-                    Action = $"reject_or_sla_default_reject({pending.Key})",
-                    Event = new ApprovalEvent(pending.RoleName, pending.ActorName, pending.Key, pending.BoundHash, "reject", null),
-                    FairClass = cls,
-                    Component = pending.Key
-                });
+                    if (curr.PendingCount < ctx.MaxMailbox)
+                    {
+                        var tPayload = RoleTaskCodec.MaterializeTimeoutPayload(actor, pending.Key, pending.RoleName, pending.TaskName, pending.BoundHash);
+                        timeoutState.Mailbox.Add(new MsgEnvelope(OrgStepKernel.RoleTaskTimeoutSender, pending.ActorName, timeoutMsgType, tPayload));
+                        successors.Add(new Successor
+                        {
+                            Next = timeoutState,
+                            Principal = $"Role:{pending.RoleName}",
+                            Action = $"sla_expire({pending.TaskName}, {pending.Key})",
+                            Event = new RoleTaskEvent(pending.RoleName, pending.ActorName, pending.Key, pending.TaskName, pending.BoundHash, "expire", null),
+                            FairClass = cls,
+                            Component = pending.Key
+                        });
+                    }
+                }
+                else
+                {
+                    timeoutState.Escalations = timeoutState.Escalations.Add(new Escalation(pending.RoleName, pending.Key));
+                    successors.Add(new Successor
+                    {
+                        Next = timeoutState,
+                        Principal = $"Role:{pending.RoleName}",
+                        Action = $"sla_expire({pending.TaskName}, {pending.Key})",
+                        Event = new RoleTaskEvent(pending.RoleName, pending.ActorName, pending.Key, pending.TaskName, pending.BoundHash, "expire", null),
+                        FairClass = cls,
+                        Component = pending.Key
+                    });
+                }
             }
         }
+    }
+
+    private static List<Dictionary<string, object?>> EnumerateRoleTaskResponses(RoleTaskDecl task, CheckerContext ctx)
+    {
+        var list = new List<Dictionary<string, object?>> { new(StringComparer.Ordinal) };
+        foreach (var rf in task.ResponseFields)
+        {
+            var dom = ctx.Domains.RoleTaskFieldDomain(task, rf);
+            var next = new List<Dictionary<string, object?>>();
+            foreach (var p in list)
+            {
+                foreach (var v in dom)
+                {
+                    if (next.Count >= ctx.MaxStates)
+                        throw new ExpansionException($"Role task '{task.Name}' response domain exceeded MaxStates={ctx.MaxStates}.");
+                    var copy = new Dictionary<string, object?>(p, StringComparer.Ordinal) { [rf.Name] = v };
+                    next.Add(copy);
+                }
+            }
+            list = next;
+        }
+        return list;
     }
 
     private static void ExpandTimers(CheckerContext ctx, WorldState curr, SuccessorBatch successors)

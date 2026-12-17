@@ -70,6 +70,14 @@ def _build_contract_canonical(ir: dict[str, Any], newline: str = "\n") -> str:
         params = ",".join(f"{p['name']}:{_field_type_name(p)}" for p in (fn.get("params") or []))
         lines.append(f"EXTERN:{fn['name']}({params})->{fn.get('returnType', 'Void')}")
 
+    for rt in sorted(ir.get("roleTasks") or [], key=lambda x: x["name"]):
+        params = ",".join(f"{p['name']}:{_field_type_name(p)}" for p in (rt.get("params") or []))
+        rfields = ",".join(
+            f"{'?' if rf.get('isOptional') else ''}{rf['name']}:{_field_type_name(rf)}"
+            for rf in (rt.get("responseFields") or [])
+        )
+        lines.append(f"ROLETASK:{rt['name']}({params})->{{{rfields}}}")
+
     if ir.get("assurance") is not None:
         lines.append(f"ASSURANCE:{canonical_sha256(ir['assurance'])}")
 

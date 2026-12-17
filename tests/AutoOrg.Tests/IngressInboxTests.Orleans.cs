@@ -407,7 +407,7 @@ public sealed partial class IngressInboxTests
     private const string BudgetAgentSource = """
         org BudgetAgentOrg version "1.0.0" {
           msg Ask(topic: Str)
-          role Ops { sla: 1h on_timeout -> default_reject }
+          role Ops { sla: 1h on_timeout -> expire }
           budget Cap {
             max_tokens_per_correlation: 10
             on_exceeded: halt
@@ -428,7 +428,7 @@ public sealed partial class IngressInboxTests
     [Fact]
     public async Task Orleans_AnAgentHeadTheBudgetRefused_Fails()
     {
-        await using var engine = new OrgFabricEngine(Bundle(BudgetAgentSource), ProofPolicy.DevBfs, Config(), [], new AutoApproveHumanHandler());
+        await using var engine = new OrgFabricEngine(Bundle(BudgetAgentSource), ProofPolicy.DevBfs, Config(), [], new AutoRespondRoleTaskHandler());
         engine.Budgets.RecordUsage("c-over", 1_000, 0);
         var executor = new OrleansIngressExecutor(null!, engine, "silo-1");
         var entry = new InboxEntry("BudgetAgentOrg",

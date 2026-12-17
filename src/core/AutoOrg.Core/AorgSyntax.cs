@@ -72,7 +72,9 @@ public static class AorgSyntax
         AppendMemoryStmt am => $"append {am.MemoryName}({Print(am.EntryExpr)})",
         CurateMemoryStmt cm => $"curate {cm.MemoryName}({Print(cm.EntryExpr)})",
         EmitStmt em => $"emit {em.MsgType}({Args(em.Args)}) -> {string.Join(", ", em.Targets)}",
-        RequestApprovalStmt ra => $"request_approval {Print(ra.RolesExpr)} on_hash {Print(ra.PayloadHashExpr)}",
+        AssignRoleTaskStmt rt => rt.PayloadHashExpr is null
+            ? $"assign {rt.TaskName}({Args(rt.Args)}) -> {Print(rt.RolesExpr)}"
+            : $"assign {rt.TaskName}({Args(rt.Args)}) -> {Print(rt.RolesExpr)} on_hash {Print(rt.PayloadHashExpr)}",
         EscalateStmt es => $"escalate {es.RoleName} reason {Literal(es.Reason)}",
         IfStmt i => $"if {Print(i.Condition)} {{ … }}" + (i.ElseBranch.Count > 0 ? " else { … }" : ""),
         ScheduleTimerStmt t => $"schedule_timer {t.TimerName} after {t.AfterDuration}" + (t.EveryDuration is null ? "" : $" every {t.EveryDuration}"),
@@ -151,6 +153,12 @@ public static class AorgSyntax
         }
         foreach (var f in spec.ExternFunctions)
             if (f.Ensures is not null) yield return f.Ensures;
+        foreach (var rt in spec.RoleTaskDecls)
+        {
+            foreach (var rf in rt.ResponseFields)
+                if (rf.DefaultValue is not null) yield return rf.DefaultValue;
+            if (rt.AuthorizesWhen is not null) yield return rt.AuthorizesWhen;
+        }
     }
 
     private static IEnumerable<Expr> StatementExpressions(IReadOnlyList<ActorStmt> stmts)
@@ -169,7 +177,11 @@ public static class AorgSyntax
                 case AppendMemoryStmt am: yield return am.EntryExpr; break;
                 case CurateMemoryStmt cm: yield return cm.EntryExpr; break;
                 case EmitStmt em: foreach (var x in em.Args) yield return x; break;
-                case RequestApprovalStmt ra: yield return ra.RolesExpr; yield return ra.PayloadHashExpr; break;
+                case AssignRoleTaskStmt rt:
+                    foreach (var x in rt.Args) yield return x;
+                    yield return rt.RolesExpr;
+                    if (rt.PayloadHashExpr is not null) yield return rt.PayloadHashExpr;
+                    break;
                 case IfStmt ifs: yield return ifs.Condition; break;
             }
         }

@@ -7,7 +7,7 @@ namespace AutoOrg.Runtime;
 
 /// <summary>
 /// Built-in zero-dependency W3C OpenTelemetry ActivitySource for auto-org runtime spans:
-/// `org.turn`, `org.judge`, `org.agent`, `org.outbox`, `org.human_gate`.
+/// `org.turn`, `org.judge`, `org.agent`, `org.outbox`, `org.role_task`.
 /// Wire any OTel SDK exporter (or `AutoOrg.Telemetry.Otlp`) to subscribe to `ActivitySourceName`.
 /// Ingress metrics (`aorg.ingress.*`) are published on the `Meter` named <see cref="MeterName"/>.
 /// </summary>

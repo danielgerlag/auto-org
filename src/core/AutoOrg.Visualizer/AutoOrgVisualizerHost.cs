@@ -23,15 +23,15 @@ public sealed record VisualizerOptions(
     VerificationReport? CounterexampleDemoReport,
     OrgFabricEngine Engine,
     OrgRuntimeConfig FoundryConfig,
-    InteractiveApprovalBroker ApprovalBroker,
+    InteractiveRoleTaskBroker RoleTaskBroker,
     IReadOnlyList<VisualizerScenario> PresetScenarios,
     int Port = 5179,
     Func<string, Dictionary<string, object?>, CancellationToken, Task<Dictionary<string, object?>>>? PrepareInboundPayload = null,
     Func<string>? GetRawAorgSource = null,
     Func<HttpContext, string, bool>? AuthorizeWrite = null,
-    SignedApprovalVerifier? ApprovalVerifier = null,
+    SignedRoleTaskVerifier? RoleTaskVerifier = null,
     Func<HttpContext, bool>? AuthorizeRead = null,
-    Func<HttpContext, string?, (bool Allowed, int StatusCode, string? Error, string? Principal)>? AuthorizeUnsignedApproval = null,
+    Func<HttpContext, string?, (bool Allowed, int StatusCode, string? Error, string? Principal)>? AuthorizeUnsignedRoleTask = null,
     string? LoginPath = null,
     TimeSpan? SseHeartbeatInterval = null,
     IngressInbox? Inbox = null);
@@ -49,11 +49,11 @@ public static class AutoOrgVisualizerHost
 
         var app = builder.Build();
         MapVisualizerEndpoints(app, options, uiPath: "/");
-        app.MapGet("/api/approvals/pending", (HttpContext ctx) =>
+        app.MapGet("/api/role-tasks/pending", (HttpContext ctx) =>
         {
             if (options.AuthorizeRead is not null && !options.AuthorizeRead(ctx))
                 return Results.Json(new { ok = false, error = "Unauthorized." }, statusCode: 401);
-            return Results.Json(new { pending = options.ApprovalBroker.GetPending() }, SnapshotJson);
+            return Results.Json(new { pending = options.RoleTaskBroker.GetPending() }, SnapshotJson);
         });
         app.MapGet("/api/telemetry", (HttpContext ctx) =>
             options.AuthorizeRead is not null && !options.AuthorizeRead(ctx)
@@ -72,7 +72,7 @@ public static class AutoOrgVisualizerHost
                 ? Results.Json(new { ok = false, error = "Unauthorized." }, statusCode: 401)
                 : MissionHost.QueryActorKeys(ctx, options.Engine, actor));
         MissionHost.Map(app, "visualizer", "none", Environment.MachineName,
-            ["bootstrap", "dispatch", "approvals", "approvalQueue", "state", "stateKeys", "flights", "correlations", "telemetry", "memories", "stream"], options.AuthorizeRead, options.LoginPath);
+            ["bootstrap", "dispatch", "roleTasks", "roleTaskQueue", "state", "stateKeys", "flights", "correlations", "telemetry", "memories", "stream"], options.AuthorizeRead, options.LoginPath);
         return app;
     }
 
@@ -114,7 +114,7 @@ public static class AutoOrgVisualizerHost
         var stoppingToken = app.Lifetime.ApplicationStopping;
         var stream = new MissionStream(app, options.AuthorizeRead, options.SseHeartbeatInterval ?? TimeSpan.FromSeconds(15));
         const string orgId = "local";
-        stoppingToken.Register(stream.Attach(orgId, options.Engine, options.ApprovalBroker, notifyHotSwap: true));
+        stoppingToken.Register(stream.Attach(orgId, options.Engine, options.RoleTaskBroker, notifyHotSwap: true));
 
         void BroadcastSse(string eventType, object payload) => stream.Publish(orgId, eventType, payload);
         var queueGate = new object();
@@ -169,8 +169,8 @@ public static class AutoOrgVisualizerHost
                 counterexampleDemo = options.CounterexampleDemoReport,
                 counterexample = BuildCounterexamplePayload(activeSpec, report, options.CounterexampleDemoReport),
                 scenarios,
-                interactiveApprovals = options.ApprovalBroker.InteractiveMode,
-                pendingApprovals = options.ApprovalBroker.GetPending(),
+                interactiveRoleTasks = options.RoleTaskBroker.InteractiveMode,
+                pendingRoleTasks = options.RoleTaskBroker.GetPending(),
                 actorStates = options.Engine.GetAllActorStates(),
                 memories,
                 flights = options.Engine.FlightLog
@@ -330,56 +330,67 @@ public static class AutoOrgVisualizerHost
             }, stoppingToken);
         }
 
-        app.MapPost("/api/approvals/{requestId}/resolve", async (string requestId, HttpContext ctx) =>
+        app.MapPost("/api/role-tasks/{taskId}/respond", async (string taskId, HttpContext ctx) =>
         {
             var (denied, rawBody) = await ReadAuthorizedWriteAsync(ctx);
             if (denied is not null)
                 return denied;
             if (JsonNode.Parse(rawBody) is not JsonObject body)
                 return Results.Json(new { resolved = false, error = "Expected a JSON object." }, statusCode: 400);
-            bool approved = body["approved"] is null || body["approved"]!.GetValue<bool>();
-            string principal = body["principal"]?.GetValue<string>() is { Length: > 0 } p ? p : "human.operator@local";
-            string reason = body["reason"]?.GetValue<string>() is { Length: > 0 } r ? r : (approved ? "Approved in Live Visualizer" : "Rejected in Live Visualizer");
+            var pending = options.RoleTaskBroker.GetPending().FirstOrDefault(x => x.TaskId == taskId);
+            if (pending is null) return Results.NotFound(new { resolved = false });
 
-            if (options.ApprovalVerifier is not null)
+            string principal = body["principal"]?.GetValue<string>() is { Length: > 0 } p ? p : "operator@local";
+            string? reason = body["reason"]?.GetValue<string>();
+            var respDict = RoleTaskResponseBinding.ReadResponseObject(body);
+            var activeSpec = options.Engine.ActiveBundle.Spec;
+            var taskDecl = activeSpec.RoleTaskDecls.FirstOrDefault(t => t.Name == pending.TaskName);
+            if (taskDecl is null)
+                return Results.Json(new { resolved = false, error = $"Unknown role_task '{pending.TaskName}'." }, statusCode: 400);
+            if (!RoleTaskCodec.TryValidateResponse(activeSpec, taskDecl, respDict, out var coerced, out var verr))
+                return Results.Json(new { resolved = false, error = verr }, statusCode: 400);
+            respDict = coerced;
+            var respSha = RoleTaskCodec.ComputeResponseSha256(taskDecl, coerced);
+            var suppliedSha = body["responseSha256"]?.GetValue<string>();
+            if (!string.IsNullOrWhiteSpace(suppliedSha) && !string.Equals(suppliedSha, respSha, StringComparison.OrdinalIgnoreCase))
+                return Results.Json(new { resolved = false, error = "Response payload does not match responseSha256." }, statusCode: 400);
+
+            if (options.RoleTaskVerifier is not null)
             {
-                var pending = options.ApprovalBroker.GetPending().FirstOrDefault(x => x.RequestId == requestId);
-                if (pending is null) return Results.NotFound(new { resolved = false });
-                var decision = ApprovalDecisionBinding.Bind(
-                    new SignedApprovalDecision(
-                        pending.CorrelationId, pending.ActorName, pending.RoleName,
-                        pending.BoundHash, principal, approved, reason, body["signatureHex"]?.GetValue<string>() ?? ""),
-                    body, requestId, pending.ActorKey);
-                if (!options.ApprovalVerifier.TryAccept(decision, out var err, out var reused))
+                var submission = new SignedRoleTaskResponse(
+                    pending.CorrelationId, pending.ActorName, pending.ActorKey, pending.RoleName, pending.TaskName,
+                    pending.BoundHash, taskId, principal, respDict,
+                    respSha,
+                    RoleTaskResponseBinding.ExpiresAt(body),
+                    body["signatureHex"]?.GetValue<string>() ?? "", reason);
+                if (!options.RoleTaskVerifier.TryAccept(submission, out var err, out var reused))
                     return Results.Json(new { resolved = false, error = err }, statusCode: reused ? 409 : 403);
             }
-            else if (options.AuthorizeUnsignedApproval is not null)
+            else if (options.AuthorizeUnsignedRoleTask is not null)
             {
-                var early = options.AuthorizeUnsignedApproval(ctx, null);
+                var early = options.AuthorizeUnsignedRoleTask(ctx, null);
                 if (!early.Allowed)
                     return Results.Json(new { resolved = false, error = early.Error }, statusCode: early.StatusCode);
-                var pending = options.ApprovalBroker.GetPending().FirstOrDefault(x => x.RequestId == requestId);
-                if (pending is null) return Results.NotFound(new { resolved = false });
-                var late = options.AuthorizeUnsignedApproval(ctx, pending.RoleName);
+                var late = options.AuthorizeUnsignedRoleTask(ctx, pending.RoleName);
                 if (!late.Allowed)
                     return Results.Json(new { resolved = false, error = late.Error }, statusCode: late.StatusCode);
                 if (!string.IsNullOrWhiteSpace(late.Principal))
                     principal = late.Principal;
             }
 
-            bool resolved = options.ApprovalBroker.TryResolve(requestId, approved, principal, reason);
+            bool resolved = options.RoleTaskBroker.TryResolve(taskId, respDict, principal, reason);
             return resolved ? Results.Ok(new { resolved = true }) : Results.NotFound(new { resolved = false });
         });
 
-        app.MapPost("/api/approvals/mode", async (HttpContext ctx) =>
+        app.MapPost("/api/role-tasks/mode", async (HttpContext ctx) =>
         {
             var (denied, rawBody) = await ReadAuthorizedWriteAsync(ctx);
             if (denied is not null)
                 return denied;
             using var doc = JsonDocument.Parse(rawBody);
             bool interactive = doc.RootElement.GetProperty("interactive").GetBoolean();
-            options.ApprovalBroker.InteractiveMode = interactive;
-            BroadcastSse("approval_mode", new { interactive });
+            options.RoleTaskBroker.InteractiveMode = interactive;
+            BroadcastSse("role_task_mode", new { interactive });
             return Results.Ok(new { interactive });
         });
 
@@ -395,7 +406,7 @@ public static class AutoOrgVisualizerHost
             if (body["index"] is JsonValue index && index.GetValueKind() == JsonValueKind.Number && !index.TryGetValue<int>(out _))
                 return Results.BadRequest(new { error = "Expected an integer index." });
             var action = body["action"]?.GetValue<string>() ?? "promote";
-            if (MemoryCuration.Apply(options.Engine.Memory, storeName, "HumanCurator", body, action, out var count) is { } error)
+            if (MemoryCuration.Apply(options.Engine.Memory, storeName, "Curator", body, action, out var count) is { } error)
                 return error;
 
             options.Engine.BroadcastMemorySnapshot(storeName, "curator");

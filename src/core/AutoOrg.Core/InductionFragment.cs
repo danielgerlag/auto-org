@@ -8,7 +8,7 @@ namespace AutoOrg.Core;
 /// explicit senders (world senders, roles, actors, or agents) plus `timer` and `reminder` handlers, state of type
 /// Int/Float/Double/Bool/Str/Set&lt;Str&gt;/Set&lt;Role&gt;, scalar message fields (including Double/Decimal/Int64),
 /// first/unique/utility/collect/protocol decisions, and only these statements: `require`, assignment (and `+=`), `if`,
-/// `decide`, `judge`, `extern`, `call`, `emit`, `stash_until`, `request_approval`, `schedule_timer`, `cancel_timer`,
+/// `decide`, `judge`, `extern`, `call`, `emit`, `stash_until`, `assign`, `schedule_timer`, `cancel_timer`,
 /// `schedule_reminder`, `cancel_reminder`, `append`, `curate` and `escalate`.
 /// <para>
 /// Proof certificates only let an unbounded (induction) proof count toward `strict_formal` when the spec lies in this
@@ -73,7 +73,7 @@ public static class InductionFragment
             switch (s)
             {
                 case RequireStmt or AssignStmt or LetDecideStmt or LetJudgeStmt or LetExternStmt or LetCallStmt
-                    or EmitStmt or StashUntilStmt or RequestApprovalStmt or AppendMemoryStmt or CurateMemoryStmt or EscalateStmt
+                    or EmitStmt or StashUntilStmt or AssignRoleTaskStmt or AppendMemoryStmt or CurateMemoryStmt or EscalateStmt
                     or ScheduleTimerStmt or CancelTimerStmt or ScheduleReminderStmt or CancelReminderStmt:
                     break;
                 case IfStmt i:

@@ -39,7 +39,7 @@ Instead of generating a grain class per `.aorg` actor, one domain-agnostic grain
 
 - Persists `FieldsJson`, `ProcessedEnvelopeIds`, and `PendingOutbox` together in a single `WriteStateAsync()` grain-storage commit before flushing external outbox effects.
 - Survives crashes between state commit and outbox flush by replaying pending irreversible tool calls with their deterministic `IdempotencyKey`.
-- Registers Orleans Reminders for human `role` SLAs (`on_timeout -> default_reject | escalate`).
+- Registers Orleans Reminders for `role` SLAs (`on_timeout -> expire | escalate`).
 
 ---
 

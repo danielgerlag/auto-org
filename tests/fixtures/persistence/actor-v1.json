@@ -64,19 +64,21 @@
         },
         {
           "effect_id": "effect_462f677bf28f5530ba1c786850c89e5379fa2d4a35505daa98287060a4ee93f4",
-          "kind": "request_approval",
+          "kind": "assign_role_task",
           "role_name": "Reviewer",
+          "task_name": "ApproveWork",
+          "context_args": {},
           "bound_hash": "bound-input-hash",
-          "approved_envelope": {
-            "envelope_id": "approval_462f677bf28f5530ba1c786850c89e5379fa2d4a35505daa98287060a4ee93f4",
+          "response_envelope": {
+            "envelope_id": "role_task_462f677bf28f5530ba1c786850c89e5379fa2d4a35505daa98287060a4ee93f4",
             "correlation_id": "corr-1",
             "sender": "Reviewer",
             "target": "Worker",
-            "msg_type": "ApprovalGranted",
+            "msg_type": "ApproveWork",
             "payload": {
               "key": "a/b",
               "role": "Reviewer",
-              "payload_hash": "bound-input-hash"
+              "hash": "bound-input-hash"
             }
           }
         },

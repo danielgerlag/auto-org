@@ -100,8 +100,8 @@ _CORRELATION_METADATA_KEY = "autoorg_correlation_id"
 _log = logging.getLogger(__name__)
 
 
-class ApprovalGateNotFoundError(LookupError):
-    """No parked `interrupt()` approval gate matches the requested correlation/decision."""
+class RoleTaskNotFoundError(LookupError):
+    """No parked `interrupt()` role task matches the requested correlation/response."""
 
 
 def _has_embedding_memory(bindings: dict[str, Any] | None) -> bool:
@@ -116,7 +116,7 @@ def _has_embedding_memory(bindings: dict[str, Any] | None) -> bool:
 class _OuterOrgState(TypedDict):
     correlation_id: str
     queue: list[dict[str, Any]]
-    pending_approvals: list[dict[str, Any]]
+    pending_role_tasks: list[dict[str, Any]]
     receiver_commit_only: bool
 
 
@@ -153,7 +153,7 @@ class AutoOrgLangGraphEngine:
         bundle: dict[str, Any],
         bindings_path: str | Path,
         tools: dict[str, Callable[[str, dict[str, Any], dict[str, Any]], Any]] | None = None,
-        approval_handler: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+        role_task_handler: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
         externs: dict[str, Callable[[dict[str, Any]], Any]] | None = None,
         on_external_output: Callable[[dict[str, Any]], None] | None = None,
         checkpointer: Any = None,
@@ -323,7 +323,7 @@ class AutoOrgLangGraphEngine:
         self.externs = externs or {}
         self.on_external_output = on_external_output
         self.on_signal = on_signal
-        self.approval_handler = approval_handler
+        self.role_task_handler = role_task_handler
         self.flight_log: list[dict[str, Any]] = []
         self.external_outputs: list[dict[str, Any]] = []
         self.escalations: list[str] = []
@@ -465,7 +465,7 @@ class AutoOrgLangGraphEngine:
         bundle_path: str | Path,
         bindings_path: str | Path,
         tools: dict[str, Callable[[str, dict[str, Any], dict[str, Any]], Any]] | None = None,
-        approval_handler: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+        role_task_handler: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
         externs: dict[str, Callable[[dict[str, Any]], Any]] | None = None,
         on_external_output: Callable[[dict[str, Any]], None] | None = None,
         checkpointer: Any = None,
@@ -480,7 +480,7 @@ class AutoOrgLangGraphEngine:
             bundle,
             bindings_path,
             tools=tools,
-            approval_handler=approval_handler,
+            role_task_handler=role_task_handler,
             externs=externs,
             on_external_output=on_external_output,
             checkpointer=checkpointer,
@@ -782,7 +782,7 @@ class AutoOrgLangGraphEngine:
                         self._invoke_outer(corr_id, thread_id, {
                             "correlation_id": corr_id,
                             "queue": queue,
-                            "pending_approvals": approvals,
+                            "pending_role_tasks": approvals,
                             "receiver_commit_only": False,
                         })
                     current = self.actor_store.load_one(entry.actor_name, entry.key)
@@ -802,15 +802,15 @@ class AutoOrgLangGraphEngine:
     def _resume_parked_batch(self, actor_name: str, key: str, batch: dict[str, Any], thread_id: str, snap: Any) -> bool:
         """Takes over a gate parked with this batch whose deliverer is gone (its lease expired or was never
         re-established after a restart): re-leases the batch to the parked thread, re-surfaces the gate, and
-        resumes it through `approval_handler` when one is configured. Gates a live deliverer owns are left alone."""
+        resumes it through `role_task_handler` when one is configured. Gates a live deliverer owns are left alone."""
         corr_id = batch["correlation_id"]
         if not self._try_lease_batch(actor_name, key, batch, thread_id):
             return False
         self._track_gate(corr_id, thread_id, True)
-        if self.approval_handler is None:
+        if self.role_task_handler is None:
             return True
         try:
-            decision = self.approval_handler(snap.interrupts[0].value)
+            decision = self.role_task_handler(snap.interrupts[0].value)
         except BaseException:
             self._release_thread_leases(thread_id)
             raise
@@ -823,7 +823,7 @@ class AutoOrgLangGraphEngine:
         ekey: str,
         batch: dict[str, Any],
         queue: list[dict[str, Any]],
-        pending_approvals: list[dict[str, Any]],
+        pending_role_tasks: list[dict[str, Any]],
         start_index: int | None = None,
         is_retry: bool = False,
         parent_depth: int = 1,
@@ -929,20 +929,27 @@ class AutoOrgLangGraphEngine:
                 elif ob["kind"] == "cancel_reminder":
                     self._cancel_reminder(target, ekey, ob["reminder_name"])
                     self._record_flight(corr_id, f"{target}[{ekey}]", "REMINDER_CANCELLED", ob["reminder_name"])
-                elif ob["kind"] == "request_approval":
-                    self._record_flight(corr_id, f"HumanGate:{ob['role_name']}", "APPROVAL_REQUESTED", f"actor={target}[{ekey}] hash={ob['bound_hash']}")
-                    pending_approvals.append({
-                        "request_id": ob["effect_id"],
+                elif ob["kind"] == "assign_role_task":
+                    from autoorg_core.role_tasks import build_role_task_schema
+                    tname = ob["task_name"]
+                    tdecl = self.kernel.role_tasks.get(tname)
+                    schema = build_role_task_schema(self.ir, tdecl) if tdecl is not None else None
+                    self._record_flight(corr_id, f"RoleTask:{ob['role_name']}", "ROLE_TASK_REQUESTED", f"actor={target}[{ekey}] task={tname} hash={ob['bound_hash']}")
+                    pending_role_tasks.append({
+                        "task_id": ob["effect_id"],
                         "batch_id": batch["batch_id"],
                         "correlation_id": corr_id,
                         "actor": target,
                         "key": ekey,
                         "role": ob["role_name"],
+                        "task": tname,
                         "bound_hash": ob["bound_hash"],
-                        "approval_fields": deepcopy(batch["approval_fields"]),
+                        "context_args": deepcopy(ob.get("context_args") or {}),
+                        "schema": schema,
+                        "actor_state": deepcopy(batch["approval_fields"]),
                         "law_sha256": batch["law_sha256"],
                         "created_at_utc": batch["created_at_utc"],
-                        "approved_envelope": deepcopy(ob["approved_envelope"]),
+                        "response_envelope": deepcopy(ob["response_envelope"]),
                     })
                 else:
                     raise ValueError(f"Unknown actor effect {ob['kind']!r}")
@@ -1117,7 +1124,7 @@ class AutoOrgLangGraphEngine:
         graph_input = {
             "correlation_id": corr_id,
             "queue": queue,
-            "pending_approvals": approvals,
+            "pending_role_tasks": approvals,
             "receiver_commit_only": False,
         }
         if inbox_root_id is not None:
@@ -1242,10 +1249,10 @@ class AutoOrgLangGraphEngine:
         cfg = self._thread_config(thread_id, correlation_id)
         try:
             result = self._outer_graph.invoke(graph_input, config=cfg)
-            # If paused on a native LangGraph interrupt() and an approval_handler is provided, resolve & resume!
-            while "__interrupt__" in result and self.approval_handler is not None:
+            # If paused on a native LangGraph interrupt() and an role_task_handler is provided, resolve & resume!
+            while "__interrupt__" in result and self.role_task_handler is not None:
                 intr = result["__interrupt__"][0]
-                decision = self.approval_handler(intr.value if hasattr(intr, "value") else intr)
+                decision = self.role_task_handler(intr.value if hasattr(intr, "value") else intr)
                 result = self._outer_graph.invoke(Command(resume=decision), config=cfg)
         except BaseException:
             self._release_thread_leases(thread_id)
@@ -1310,7 +1317,7 @@ class AutoOrgLangGraphEngine:
             thread_id = config["configurable"]["thread_id"]
             corr_id = state["correlation_id"]
             queue = list(state["queue"])
-            pending_approvals = list(state.get("pending_approvals") or [])
+            pending_role_tasks = list(state.get("pending_role_tasks") or [])
             with self._handoffs_guard:
                 hctx = self._handoffs.get(thread_id)
             cascade_max_depth = 0
@@ -1357,7 +1364,7 @@ class AutoOrgLangGraphEngine:
                 while queue:
                     active_batch[0] = None
                     _close_hop()
-                    if pending_approvals and queue[0].get("__ack_batch"):
+                    if pending_role_tasks and queue[0].get("__ack_batch"):
                         break
                     raw = queue.pop(0)
                     if raw.get("__ack_batch"):
@@ -1379,12 +1386,12 @@ class AutoOrgLangGraphEngine:
                         active_batch[0] = ({"actor": raw["actor"], "key": raw["key"], "batch_id": raw["batch"]["batch_id"]},
                                            raw["batch"]["correlation_id"])
                         self._flush_batch(
-                            raw["actor"], raw["key"], raw["batch"], queue, pending_approvals,
+                            raw["actor"], raw["key"], raw["batch"], queue, pending_role_tasks,
                             start_index=int(raw["start_index"]), is_retry=bool(raw.get("__is_retry")),
                             parent_depth=int(raw.get("__depth") or 1),
                         )
                         active_batch[0] = None
-                        if pending_approvals:
+                        if pending_role_tasks:
                             break
                         continue
                     if raw.get("__deliver_batch"):
@@ -1396,12 +1403,12 @@ class AutoOrgLangGraphEngine:
                             active_batch[0] = ({"actor": raw["actor"], "key": raw["key"], "batch_id": raw["batch"]["batch_id"]},
                                                raw["batch"]["correlation_id"])
                             self._flush_batch(
-                                raw["actor"], raw["key"], raw["batch"], queue, pending_approvals,
+                                raw["actor"], raw["key"], raw["batch"], queue, pending_role_tasks,
                                 is_retry=bool(raw.get("__is_retry")),
                                 parent_depth=int(raw.get("__depth") or 1),
                             )
                             active_batch[0] = None
-                            return bool(pending_approvals)
+                            return bool(pending_role_tasks)
                         if bool(raw.get("__is_retry")):
                             should_break = _run_fresh_batch()
                         else:
@@ -1807,7 +1814,7 @@ class AutoOrgLangGraphEngine:
                         if committed_batch is not None:
                             if is_stateless:
                                 immediate: list[dict[str, Any]] = []
-                                self._flush_batch(target, ekey, committed_batch, immediate, pending_approvals, parent_depth=hop_depth)
+                                self._flush_batch(target, ekey, committed_batch, immediate, pending_role_tasks, parent_depth=hop_depth)
                                 # Stateless hops have no durable batch to hand off before the source acknowledgement.
                                 queue[0:0] = immediate
                             else:
@@ -1833,77 +1840,108 @@ class AutoOrgLangGraphEngine:
                 if cascade_max_depth > 0:
                     delivery_metrics().record_cascade_depth(cascade_max_depth, self.org_name)
 
-            return {"queue": queue, "pending_approvals": pending_approvals}
+            return {"queue": queue, "pending_role_tasks": pending_role_tasks}
 
-        def human_gate_node(state: dict[str, Any], config: RunnableConfig) -> dict[str, Any]:
-            pending = list(state.get("pending_approvals") or [])
+        def role_task_node(state: dict[str, Any], config: RunnableConfig) -> dict[str, Any]:
+            from autoorg_core.kernel import ROLE_TASK_TIMEOUT_SENDER, role_task_timeout_msg_type
+            from autoorg_core.role_tasks import (
+                materialize_response_payload,
+                materialize_timeout_payload,
+                validate_role_task_response,
+            )
+            pending = list(state.get("pending_role_tasks") or [])
             req = pending.pop(0)
-            decision = interrupt(req)
+            submission = interrupt(req)
             batch_id = req.get("batch_id")
             if batch_id is not None and not self._owns_batch_delivery(
                     req["actor"], req["key"], batch_id, req["correlation_id"], config["configurable"]["thread_id"], verify=True):
-                # Another deliverer owns this batch now and re-surfaces its gates; drop this copy of its work.
-                self._record_flight(req["correlation_id"], f"HumanGate:{req['role']}", "APPROVAL_ABANDONED",
+                self._record_flight(req["correlation_id"], f"RoleTask:{req['role']}", "ROLE_TASK_ABANDONED",
                                     f"batch {batch_id} is delivered by another deliverer")
                 def foreign(item: dict[str, Any]) -> bool:
                     src = item if item.get("__ack_batch") else item.get("__batch") or {}
                     return (src.get("actor"), src.get("key"), src.get("batch_id")) == (req["actor"], req["key"], batch_id)
                 return {"queue": [i for i in state["queue"] if not foreign(i)],
-                        "pending_approvals": [a for a in pending if (a["actor"], a["key"], a.get("batch_id")) != (req["actor"], req["key"], batch_id)]}
-            with self.telemetry.start_span("org.human_gate", {
+                        "pending_role_tasks": [a for a in pending if (a["actor"], a["key"], a.get("batch_id")) != (req["actor"], req["key"], batch_id)]}
+            timed_out = bool(submission.get("timed_out"))
+            principal = str(submission.get("principal") or "operator")
+            with self.telemetry.start_span("org.role_task", {
                 "org.name": self.ir.get("name"),
                 "org.correlation_id": req["correlation_id"],
                 "org.actor": req["actor"],
                 "org.role": req["role"],
+                "org.task": req["task"],
                 "org.bound_hash": req["bound_hash"],
-                "org.approved": bool(decision.get("approved")),
-                "org.principal": decision.get("principal", "human"),
+                "org.timed_out": timed_out,
+                "org.principal": principal,
             }):
                 pass
             queue = list(state["queue"])
-            if decision.get("approved"):
-                self._record_flight(req["correlation_id"], f"Role:{req['role']}", "APPROVAL_GRANTED", f"by={decision.get('principal', 'human')} reason={decision.get('reason', '')}")
-                queue.insert(0, deepcopy(req["approved_envelope"]))
+            actor_decl = self.kernel.actors.get(req["actor"])
+            if timed_out:
+                self._record_flight(req["correlation_id"], f"Role:{req['role']}", "ROLE_TASK_EXPIRED",
+                                    f"task={req['task']} reason={submission.get('reason', 'expired')}")
+                to_type = role_task_timeout_msg_type(req["task"])
+                if actor_decl and any(h.get("handlerKind") == "role_task_timeout" and h.get("msgType") == to_type for h in actor_decl.get("handlers") or []):
+                    tp = materialize_timeout_payload(actor_decl, req["key"], req["role"], req["task"], req["bound_hash"])
+                    queue.insert(0, {
+                        "envelope_id": f"rtto_{req['task_id']}",
+                        "correlation_id": req["correlation_id"],
+                        "sender": ROLE_TASK_TIMEOUT_SENDER,
+                        "target": req["actor"],
+                        "msg_type": to_type,
+                        "payload": tp,
+                    })
             else:
-                self._record_flight(req["correlation_id"], f"Role:{req['role']}", "APPROVAL_REJECTED", decision.get("reason", "rejected"))
-            return {"queue": queue, "pending_approvals": pending}
+                raw_resp = submission.get("response") if isinstance(submission.get("response"), dict) else {}
+                tdecl = self.kernel.role_tasks.get(req["task"])
+                validated = dict(raw_resp)
+                if tdecl is not None:
+                    vok, coerced, verr = validate_role_task_response(self.ir, tdecl, raw_resp)
+                    if not vok:
+                        raise ValueError(f"Invalid response for role_task '{req['task']}': {verr}")
+                    validated = coerced
+                self._record_flight(req["correlation_id"], f"Role:{req['role']}", "ROLE_TASK_RESPONDED",
+                                    f"task={req['task']} by={principal}")
+                payload = materialize_response_payload(actor_decl, req["key"], req["role"], principal, req["bound_hash"], validated)
+                env_out = deepcopy(req["response_envelope"])
+                env_out["sender"] = req["role"]
+                env_out["msg_type"] = req["task"]
+                env_out["payload"] = payload
+                queue.insert(0, env_out)
+            return {"queue": queue, "pending_role_tasks": pending}
 
         def route(state: dict[str, Any]) -> str:
-            if state.get("pending_approvals"):
-                return "human_gate"
+            if state.get("pending_role_tasks"):
+                return "role_task"
             if state.get("queue"):
                 return "dispatch"
             return "done"
 
         gb = StateGraph(_OuterOrgState)
         gb.add_node("dispatch", dispatch_node)
-        gb.add_node("human_gate", human_gate_node)
-        gb.add_conditional_edges(START, route, {"human_gate": "human_gate", "dispatch": "dispatch", "done": END})
-        gb.add_conditional_edges("dispatch", route, {"human_gate": "human_gate", "dispatch": "dispatch", "done": END})
-        gb.add_edge("human_gate", "dispatch")
+        gb.add_node("role_task", role_task_node)
+        gb.add_conditional_edges(START, route, {"role_task": "role_task", "dispatch": "dispatch", "done": END})
+        gb.add_conditional_edges("dispatch", route, {"role_task": "role_task", "dispatch": "dispatch", "done": END})
+        gb.add_edge("role_task", "dispatch")
         return gb.compile(checkpointer=self._checkpointer)
 
-    def pending_approval_requests(self, correlation_id: str) -> list[dict[str, Any]]:
-        """Approval requests currently parked on `interrupt()` gates for `correlation_id`."""
+    def pending_role_task_requests(self, correlation_id: str) -> list[dict[str, Any]]:
+        """Role task requests currently parked on `interrupt()` gates for `correlation_id`."""
         return [i.value for _, snap in self._parked_gates(correlation_id) for i in snap.interrupts]
 
-    def resume_approval(
+    def resume_role_task(
         self,
         correlation_id: str,
-        decision: dict[str, Any],
+        response: dict[str, Any],
         match: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """Resume a parked native LangGraph `interrupt()` human gate for `correlation_id`.
-
-        `match` optionally selects the gate whose request has the given `actor`/`role`/`bound_hash`.
-        Raises `ApprovalGateNotFoundError` when no such gate is parked, so callers never report a
-        decision as applied when it was not."""
+        """Resume a parked native LangGraph `interrupt()` role task for `correlation_id`."""
         for thread_id, snap in self._parked_gates(correlation_id):
             req = snap.interrupts[0].value
             if match and any(req.get(k) != v for k, v in match.items()):
                 continue
-            return self._invoke_outer(correlation_id, thread_id, Command(resume=decision))
-        raise ApprovalGateNotFoundError(f"No pending approval gate for correlation '{correlation_id}'.")
+            return self._invoke_outer(correlation_id, thread_id, Command(resume=response))
+        raise RoleTaskNotFoundError(f"No pending role task for correlation '{correlation_id}'.")
 
     def submit_external(
         self,
@@ -1942,7 +1980,7 @@ class AutoOrgLangGraphEngine:
         return self._invoke_outer(correlation_id, thread_id, {
             "correlation_id": correlation_id,
             "queue": [root],
-            "pending_approvals": [],
+            "pending_role_tasks": [],
             "receiver_commit_only": receiver_commit_only,
         })
 
@@ -1986,7 +2024,7 @@ class AutoOrgLangGraphEngine:
         result = self._invoke_with_handoff(env.correlation_id, thread_id, {
             "correlation_id": env.correlation_id,
             "queue": [root],
-            "pending_approvals": [],
+            "pending_role_tasks": [],
             "receiver_commit_only": commit_only,
         }, ctx)
         outcome = ctx.outcome or default
@@ -2015,7 +2053,7 @@ class AutoOrgLangGraphEngine:
             graph_input = {
                 "correlation_id": corr,
                 "queue": [{"__deliver_batch": True, "actor": actor_name, "key": key, "batch": batch}],
-                "pending_approvals": [],
+                "pending_role_tasks": [],
                 "receiver_commit_only": False,
             }
             ctx = _HandoffContext("", await_forwarded_cascade, inbox_root_id=handoff.root_envelope_id)

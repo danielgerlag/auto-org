@@ -102,11 +102,11 @@ from contracts import CustomerTicket, SimpleSupportDeskNames
 
 here = Path(__file__).parent
 
-def manager_approval_handler(req: dict) -> dict:
+def manager_role_task_handler(req: dict) -> dict:
     # Called when LangGraph pauses at native interrupt(req)
-    print(f"Approval requested from {req['role']} for hash={req['bound_hash']}")
+    print(f"Role task {req['task']} assigned to {req['role']} for hash={req['bound_hash']}")
     return {
-        "approved": True,
+        "response": {"approved": True, "reason": f"Approved {req['correlation_id']}"},
         "principal": "manager@example.com",
         "reason": f"Approved {req['correlation_id']}",
     }
@@ -115,7 +115,7 @@ engine = AutoOrgLangGraphEngine.from_files(
     bundle_path=here / "desk.orgir.json",
     bindings_path=here.parent / "bindings" / "aorg.dev.toml",
     tools={"PaymentApi": payment_api_tool},
-    approval_handler=manager_approval_handler,
+    role_task_handler=manager_role_task_handler,
 )
 
 # Submit external message (Ingress)
@@ -137,7 +137,7 @@ for ev in engine.get_external_outputs("T-250"):
 
 ## 5. Async pause and resume over HTTP (FastAPI and native `interrupt()`)
 
-In a web API where a human manager approves hours later instead of synchronously in-process, omit `approval_handler` (or use `materialize_langgraph_org` with a persistent checkpointer like `PostgresSaver`). The graph returns `__interrupt__` right away and resumes on a later HTTP request:
+In a web API where a role fulfills a task hours later instead of synchronously in-process, omit `role_task_handler` (or use `materialize_langgraph_org` with a persistent checkpointer like `PostgresSaver`). The graph returns `__interrupt__` right away and resumes on a later HTTP request:
 
 Install `fastapi`, `uvicorn`, and `autoorg-langgraph[postgres]`. Add this to `bindings/aorg.prod.toml` and set `POSTGRES_URL` to your PostgreSQL connection string:
 
@@ -160,7 +160,7 @@ async def lifespan(app: FastAPI):
         bundle_path="desk.orgir.json",
         bindings_path="../bindings/aorg.prod.toml",
         tools={"PaymentApi": payment_api_tool},
-        approval_handler=None,
+        role_task_handler=None,
     ) as engine:
         app.state.engine = engine
         yield
@@ -175,13 +175,13 @@ def submit_ticket(ticket_id: str, body: str):
         {"ticket_id": ticket_id, "body": body},
     )
     if "__interrupt__" in result:
-        return {"status": "awaiting_human_approval", "interrupt": result["__interrupt__"]}
+        return {"status": "awaiting_role_task", "interrupt": result["__interrupt__"]}
     return {"status": "completed", "outputs": engine.get_external_outputs(ticket_id)}
 
-@app.post("/api/approvals/{ticket_id}")
-def approve_ticket(ticket_id: str, approved: bool, principal: str, reason: str = ""):
+@app.post("/api/role-tasks/{ticket_id}")
+def respond_role_task(ticket_id: str, approved: bool, principal: str, reason: str = ""):
     engine = app.state.engine
-    engine.resume_approval(ticket_id, {"approved": approved, "principal": principal, "reason": reason})
+    engine.resume_role_task(ticket_id, {"response": {"approved": approved, "reason": reason}, "principal": principal, "reason": reason})
     return {"status": "resumed", "outputs": engine.get_external_outputs(ticket_id)}
 ```
 

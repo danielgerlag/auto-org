@@ -109,7 +109,7 @@ path = "/state/actors"
 
 [server]
 admin_api_key = "${ADMIN_API_KEY}"
-approval_mode = "deferred"
+role_task_mode = "deferred"
 
 [ingress]
 sync_wait_sec = 25
@@ -118,7 +118,7 @@ g storage rm "gs://$config_bucket/**" >/dev/null 2>&1 || true
 g storage cp "$work/aorg.toml" "$work/$org_file" "gs://$config_bucket/" >/dev/null
 config_hash="$(cat "$work/aorg.toml" "$work/$org_file" | sha256sum | cut -c1-16)"
 
-env_vars="AORG_HOST=0.0.0.0,AORG_MODE=appliance,AORG_BINDINGS=/config/aorg.toml,AORG_APPROVALS=deferred,AORG_CLUSTER=none,AORG_UI=true,AORG_CONFIG_HASH=${config_hash}"
+env_vars="AORG_HOST=0.0.0.0,AORG_MODE=appliance,AORG_BINDINGS=/config/aorg.toml,AORG_ROLE_TASKS=deferred,AORG_CLUSTER=none,AORG_UI=true,AORG_CONFIG_HASH=${config_hash}"
 if [[ "$org_file" == org.orgir.json ]]; then
   env_vars="${env_vars},AORG_BUNDLE=/config/org.orgir.json,AORG_PROOF_POLICY=dev"
 else

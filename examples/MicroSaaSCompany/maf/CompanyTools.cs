@@ -79,12 +79,12 @@ public sealed class AdPlatformApiTool(CompanyState state) : IAdPlatformApiTool
     }
 }
 
-public sealed class ExecutiveApprovalHandler : IHumanApprovalHandler
+public sealed class ExecutiveRoleTaskHandler : IRoleTaskHandler
 {
-    public Task<HumanApprovalDecision> RequestApprovalAsync(HumanApprovalRequest req, CancellationToken ct = default)
+    public Task<RoleTaskResponse> AssignRoleTaskAsync(RoleTaskRequest req, CancellationToken ct = default)
     {
         var principal = req.RoleName == "TechLead" ? "techlead@microsaas.example" : "founder@microsaas.example";
-        return Task.FromResult(new HumanApprovalDecision(true, principal, $"{req.RoleName} approved hash {req.BoundHash} for {req.CorrelationId}"));
+        return Task.FromResult(new RoleTaskResponse(new Dictionary<string, object?> { ["approved"] = true }, principal, Reason: $"{req.RoleName} approved hash {req.BoundHash} for {req.CorrelationId}"));
     }
 }
 
@@ -102,7 +102,7 @@ public sealed class MicroSaaSToolModule : IOrgToolModule
         TypedContractBridge.AdaptTool<IAdPlatformApiTool>(new AdPlatformApiTool(_state))
     ];
 
-    public IHumanApprovalHandler CreateApprovalHandler(IReadOnlyDictionary<string, string> options) => new ExecutiveApprovalHandler();
+    public IRoleTaskHandler CreateRoleTaskHandler(IReadOnlyDictionary<string, string> options) => new ExecutiveRoleTaskHandler();
 
     public IReadOnlyList<OrgPayloadPreset> GetPresets(IReadOnlyDictionary<string, string> options) =>
     [

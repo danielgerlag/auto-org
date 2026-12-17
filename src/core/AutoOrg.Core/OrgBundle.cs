@@ -156,6 +156,12 @@ public sealed record OrgBundle(
             contractCanonical.Append("EXTERN:").Append(fn.Name).Append('(')
                 .Append(string.Join(",", fn.Params.Select(p => $"{p.Name}:{p.TypeName}")))
                 .Append(")->").Append(fn.ReturnType).Append(newline);
+        foreach (var rt in spec.RoleTaskDecls.OrderBy(x => x.Name, StringComparer.Ordinal))
+            contractCanonical.Append("ROLETASK:").Append(rt.Name).Append('(')
+                .Append(string.Join(",", rt.Params.Select(p => $"{p.Name}:{p.TypeName}")))
+                .Append(")->{")
+                .Append(string.Join(",", rt.ResponseFields.Select(f => $"{(f.IsOptional ? "?" : "")}{f.Name}:{f.TypeName}")))
+                .Append("}").Append(newline);
 
         // Older readers must fail closed. A different IR also needs a fresh deployment: the proof starts
         // from defaults and an empty outbox, not the state and in-flight messages of an older program.
@@ -186,6 +192,10 @@ public sealed record OrgBundle(
                 .Append(string.Join(";", d.Rows.Select(r => $"{LawCanonical.Expr(r.Condition)}=>{LawCanonical.Expr(r.Result)}"))).Append(newline);
         foreach (var r in spec.Roles.OrderBy(x => x.Name, StringComparer.Ordinal))
             lawCanonical.Append("ROLE:").Append(r.Name).Append(':').Append(r.TimeoutAction).Append(':').Append(r.EscalateTarget ?? "").Append(newline);
+        foreach (var rt in spec.RoleTaskDecls.OrderBy(x => x.Name, StringComparer.Ordinal))
+            lawCanonical.Append("ROLETASK:").Append(rt.Name).Append(':').Append(LawCanonical.StrValue(rt.Prompt)).Append(':')
+                .Append(string.Join(",", rt.ResponseFields.Select(f => $"{(f.IsOptional ? "?" : "")}{f.Name}:{f.TypeName}={(f.DefaultValue is null ? "" : LawCanonical.Expr(f.DefaultValue))}")))
+                .Append(':').Append(rt.AuthorizesWhen is null ? "" : LawCanonical.Expr(rt.AuthorizesWhen)).Append(newline);
         foreach (var a in spec.Actors.OrderBy(x => x.Name, StringComparer.Ordinal))
             lawCanonical.Append("ACTOR:").Append(a.Name).Append(':').Append(a.KeyBy is null ? "" : LawCanonical.Field(a.KeyBy))
                 .Append(a.IsStateless ? ":stateless" : "").Append(a.IsReentrant ? ":reentrant" : "")
@@ -743,7 +753,7 @@ public sealed record OrgBundle(
             AppendMemoryStmt am => new AppendMemoryStmt(am.MemoryName, NormExpr(am.EntryExpr)),
             CurateMemoryStmt cm => new CurateMemoryStmt(cm.MemoryName, NormExpr(cm.EntryExpr)),
             EmitStmt em => new EmitStmt(em.MsgType, em.Args.Select(NormExpr).ToList(), em.Targets),
-            RequestApprovalStmt ra => new RequestApprovalStmt(NormExpr(ra.RolesExpr), NormExpr(ra.PayloadHashExpr)),
+            AssignRoleTaskStmt rt => new AssignRoleTaskStmt(rt.TaskName, rt.Args.Select(NormExpr).ToList(), NormExpr(rt.RolesExpr), rt.PayloadHashExpr is null ? null : NormExpr(rt.PayloadHashExpr)),
             IfStmt i => new IfStmt(NormExpr(i.Condition), i.ThenBranch.Select(NormStmt).ToList(), i.ElseBranch.Select(NormStmt).ToList()),
             _ => st
         };
@@ -784,6 +794,14 @@ public sealed record OrgBundle(
                         InitExpr = o.InitExpr is null ? null : NormExpr(o.InitExpr)
                     }).ToList()
                 }).ToList()
+            }).ToList(),
+            RoleTasks = s.RoleTasks?.Select(rt => rt with
+            {
+                ResponseFields = rt.ResponseFields.Select(rf => rf with
+                {
+                    DefaultValue = rf.DefaultValue is null ? null : NormExpr(rf.DefaultValue)
+                }).ToList(),
+                AuthorizesWhen = rt.AuthorizesWhen is null ? null : NormExpr(rt.AuthorizesWhen)
             }).ToList()
         };
     }
@@ -834,7 +852,7 @@ public sealed record OrgBundle(
             AppendMemoryStmt am => "append_memory(" + Str(am.MemoryName) + "," + Expr(am.EntryExpr) + ")",
             CurateMemoryStmt cm => "curate_memory(" + Str(cm.MemoryName) + "," + Expr(cm.EntryExpr) + ")",
             EmitStmt em => "emit(" + Str(em.MsgType) + "," + List(em.Args, Expr) + "," + List(em.Targets, Str) + ")",
-            RequestApprovalStmt ra => "request_approval(" + Expr(ra.RolesExpr) + "," + Expr(ra.PayloadHashExpr) + ")",
+            AssignRoleTaskStmt rt => "assign_role_task(" + Str(rt.TaskName) + "," + List(rt.Args, Expr) + "," + Expr(rt.RolesExpr) + "," + (rt.PayloadHashExpr is null ? "null" : Expr(rt.PayloadHashExpr)) + ")",
             EscalateStmt es => "escalate(" + Str(es.RoleName) + "," + Str(es.Reason) + ")",
             IfStmt i => "if(" + Expr(i.Condition) + "," + Stmts(i.ThenBranch) + "," + Stmts(i.ElseBranch) + ")",
             ScheduleTimerStmt t => "schedule_timer(" + Str(t.TimerName) + "," + Str(t.AfterDuration) + "," + Str(t.EveryDuration) + ")",
@@ -867,6 +885,7 @@ public sealed record OrgBundle(
         private static string List<T>(IReadOnlyList<T> items, Func<T, string> render)
             => "[" + string.Join(",", items.Select(render)) + "]";
 
+        public static string StrValue(string? s) => Str(s);
         private static string Str(string? s) => s is null ? "null" : JsonSerializer.Serialize(s);
 
         // Ints and Floats are different literals (int32 vs double arithmetic), so a whole-number Float renders with a

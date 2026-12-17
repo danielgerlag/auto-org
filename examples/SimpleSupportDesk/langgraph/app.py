@@ -17,14 +17,18 @@ def main() -> None:
         payouts.setdefault(key, (args["ticket_id"], args["amount_usd"]))
         return f"Refunded ${args['amount_usd']} for {args['ticket_id']} (idempotencyKey={key})"
 
-    def manager_approval(req: dict) -> dict:
-        return {"approved": True, "principal": "manager@example.com", "reason": f"Approved via LangGraph interrupt() for {req['correlation_id']}"}
+    def manager_role_task(req: dict) -> dict:
+        return {
+            "response": {"approved": True, "reason": f"Approved via LangGraph interrupt() for {req['correlation_id']}"},
+            "principal": "manager@example.com",
+            "reason": f"Approved via LangGraph interrupt() for {req['correlation_id']}",
+        }
 
     engine = AutoOrgLangGraphEngine.from_files(
         bundle_path=here / "desk.orgir.json",
         bindings_path=here.parent / "bindings" / "aorg.dev.toml",
         tools={"PaymentApi": payment_api},
-        approval_handler=manager_approval,
+        role_task_handler=manager_role_task,
     )
     engine.memory.seed_canonical(
         SimpleSupportDeskNames.Memories.SupportPolicy,

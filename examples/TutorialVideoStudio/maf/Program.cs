@@ -38,7 +38,7 @@ IOrgToolAdapter[] tools =
 ];
 
 var config = OrgRuntimeConfig.FromBindingsFile(Path.Combine(exampleDir, "bindings", "aorg.dev.toml"), spec);
-var engine = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, config, tools, new AutoApproveHumanHandler());
+var engine = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, config, tools, new AutoRespondRoleTaskHandler());
 
 engine.Memory.SeedCanonical(TutorialVideoStudioNames.Memories.StyleGuide,
     "Visual palette: deep navy #0b101d background, cyan #38bdf8 accents, emerald #34d399 verified badges, purple #a78bfa agent nodes, crisp sans typography.",
@@ -242,8 +242,8 @@ app.MapPost("/api/projects/{id}/approve", (string id, ApproveRequest req) =>
 {
     pendingPrompts.TryRemove(id, out _);
     RunInBackground(id, ct => engine.SubmitExternalAsync(
-        id, "Producer", TutorialVideoStudioNames.Actors.StudioPipelineActor, nameof(ApprovalGranted),
-        new ApprovalGranted(id, "Producer", req.ScriptHash).ToPayload(), ct: ct));
+        id, "Producer", TutorialVideoStudioNames.Actors.StudioPipelineActor, nameof(ScriptApproved),
+        new ScriptApproved(id, "Producer", req.ScriptHash).ToPayload(), ct: ct));
     return Results.Accepted(value: new { ok = true });
 });
 

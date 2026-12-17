@@ -27,8 +27,8 @@ def _format_intent(ob: dict[str, Any]) -> str:
         return f"irreversible_tool:{ob['tool']}.{ob['op']}"
     if k == "emit":
         return f"emit:{ob['target']}:{ob['msg_type']}"
-    if k == "request_approval":
-        return f"request_approval:{ob['role']}:{ob['bound_hash']}"
+    if k == "assign_role_task":
+        return f"assign_role_task:{ob['role']}:{ob['task']}:{ob.get('bound_hash', '')}"
     if k == "escalate":
         return f"escalate:{ob['role']}"
     if k == "append_memory":

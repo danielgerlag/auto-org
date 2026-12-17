@@ -42,7 +42,7 @@ policy SettlementFirewall {
 }
 ```
 
-In `bindings/aorg.dev.toml`, all three tool blocks bind declaratively to the same MCP endpoint, alongside the model tier for `TreasuryAnalystAgent` and `approval_mode = "deferred"`:
+In `bindings/aorg.dev.toml`, all three tool blocks bind declaratively to the same MCP endpoint, alongside the model tier for `TreasuryAnalystAgent` and `role_task_mode = "deferred"`:
 
 ```toml
 [foundry]
@@ -101,7 +101,7 @@ url = "http://127.0.0.1:3000/mcp"
 timeout_sec = 15
 
 [server]
-approval_mode = "deferred"
+role_task_mode = "deferred"
 ```
 
 Because `treasury.aorg` only references `tier("treasury-llm")`, you can swap `[foundry]` and `[models.tiers."treasury-llm"]` to run the exact same org on [Amazon Bedrock](/bedrock), [OpenRouter](/openrouter), [Google Vertex AI](/vertex), or [GitHub Copilot](/copilot) without editing `.aorg` or `app/server.py`.
@@ -172,24 +172,30 @@ decision TransferPolicy(amount_usd: Int, risk_score: Int) -> Str by table(first)
 
 ### 2. Human approval gate (`$15,000`)
 
-Click **Preset: $15,000 Approval Gate** and submit. Because `$15,000 > $10,000`, `TransferPolicy` returns `NeedsController`. `TreasuryGateActor` parks at `AWAITING_APPROVAL` and the bank UI surfaces **Approve** / **Reject** controls backed by `GET /v1/approvals/pending` and `POST /v1/approvals/{requestId}/decide`.
+Click **Preset: $15,000 Approval Gate** and submit. Because `$15,000 > $10,000`, `TransferPolicy` returns `NeedsController`. `TreasuryGateActor` parks at `AWAITING_APPROVAL` and the bank UI surfaces **Approve** / **Reject** controls backed by `GET /v1/role-tasks/pending` and `POST /v1/role-tasks/{taskId}/respond`.
 
 ```aorg
 // In TreasuryGateActor on RiskAssessment:
 } else {
   pending_hash = transfer_id
   let ack = call BankBoard.set_status(transfer_id, "AWAITING_APPROVAL", r.summary)
-  request_approval {FinanceController} on_hash transfer_id
+  assign ApproveTransfer(transfer_id, amount) -> {FinanceController} on_hash transfer_id
 }
 
-// Resumes when FinanceController approves:
-on g: ApprovalGranted from FinanceController {
-  require reviewed && !settled && !rejected && g.payload_hash == pending_hash
-  approved = true
-  settled = true
-  let ack = call BankBoard.set_status(transfer_id, "APPROVED_SETTLING", "Approved by FinanceController")
-  call BankSettlement.execute_transfer(transfer_id, from_acct, to_acct, amount, memo)
-  emit TransferOutcome(transfer_id, "SETTLED", "Approved by FinanceController") -> External
+// Resumes when FinanceController responds:
+on g: ApproveTransfer from FinanceController {
+  require reviewed && !settled && !rejected && g.hash == pending_hash
+  if g.approved {
+    approved = true
+    settled = true
+    let ack = call BankBoard.set_status(transfer_id, "APPROVED_SETTLING", "Approved by FinanceController")
+    call BankSettlement.execute_transfer(transfer_id, from_acct, to_acct, amount, memo)
+    emit TransferOutcome(transfer_id, "SETTLED", "Approved by FinanceController") -> External
+  } else {
+    rejected = true
+    let ack = call BankBoard.set_status(transfer_id, "REJECTED", "Rejected by FinanceController")
+    emit TransferOutcome(transfer_id, "REJECTED", "Rejected by FinanceController") -> External
+  }
 }
 ```
 

@@ -13,8 +13,8 @@ public sealed class EffectModelCheckerTests
         org Payments version "1.0" {
           msg Pay(id: Id, value: Int)
           msg Retry(id: Id)
-          msg ApprovalGranted(id: Id, role: Str, payload_hash: Hash)
-          role Lead { sla: 1h on_timeout -> default_reject }
+          role_task ApprovePay(id: Id) { prompt: "Approve?" response { approved: Bool } authorizes when approved }
+          role Lead { sla: 1h on_timeout -> expire }
           tool Bank { effect: external_irreversible op pay(id: Id, amount: Int) -> Str op refund(id: Id) -> Str }
           tool Api { effect: read_only op check(id: Id) -> Bool }
           {{(reentrant ? "reentrant " : "")}}actor Desk keyed_by(id: Id) {
@@ -65,9 +65,9 @@ public sealed class EffectModelCheckerTests
     {
         const string request = """
             total = p.value
-            request_approval {Lead} on_hash effect_hash("Bank.pay", p.id, total)
+            assign ApprovePay(p.id) -> {Lead} on_hash effect_hash("Bank.pay", p.id, total)
             """;
-        var grant = $"on g: ApprovalGranted from Lead {{ call Bank.pay(g.id, {amount}) }}";
+        var grant = $"on g: ApprovePay from Lead {{ require g.approved call Bank.pay(g.id, {amount}) }}";
         var spec = Payments("require total == 0 " + request, Approval, handlers: grant);
         var report = OrgModelChecker.Verify(spec, spec.Verifications.Single(), failOnVacuity: true);
         Assert.Equal(expected, report.Passed);

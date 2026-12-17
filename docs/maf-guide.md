@@ -132,34 +132,35 @@ public sealed class BillingExterns : IOrgExternDispatcher
 
 ---
 
-## 4. Wire human approvals (`IHumanApprovalHandler`)
+## 4. Wire role tasks (`IRoleTaskHandler`)
 
-When an actor executes `request_approval {Manager} on_hash current_hash`, `OrgFabricEngine` calls your `IHumanApprovalHandler`:
+When an actor executes `assign ApproveRefund(ticket_id, pending_usd) -> {Manager} on_hash current_hash`, `OrgFabricEngine` calls your `IRoleTaskHandler`:
 
 ```csharp
-public sealed class TeamsOrWebhookApprovalHandler(IApprovalInbox inbox) : IHumanApprovalHandler
+public sealed class TeamsOrWebhookRoleTaskHandler(IRoleTaskInbox inbox) : IRoleTaskHandler
 {
-    public async Task<HumanApprovalDecision> RequestApprovalAsync(
-        HumanApprovalRequest req,
+    public async Task<RoleTaskResponse> AssignRoleTaskAsync(
+        RoleTaskRequest req,
         CancellationToken ct = default)
     {
-        // 1. Send an Adaptive Card / Slack / Email link containing req.CorrelationId & req.BoundHash
-        // 2. Await the signed decision from an authenticated Entra ID member of req.RoleName
-        var decision = await inbox.WaitForSignedDecisionAsync(
+        // 1. Send an Adaptive Card / Slack / Email link using req.Schema, req.ContextArgs, and req.BoundHash
+        // 2. Await the signed typed response from an authenticated member of req.RoleName
+        var reply = await inbox.WaitForSignedResponseAsync(
             role: req.RoleName,
+            taskName: req.TaskName,
             correlationId: req.CorrelationId,
             boundHash: req.BoundHash,
             ct);
 
-        return new HumanApprovalDecision(
-            Approved: decision.Approved,
-            PrincipalId: decision.EntraUserPrincipalName,
-            Reason: decision.Comment);
+        return new RoleTaskResponse(
+            Response: reply.Fields,
+            PrincipalId: reply.EntraUserPrincipalName,
+            Reason: reply.Comment);
     }
 }
 ```
 
-For local interactive development, drop in `InteractiveApprovalBroker` from `AutoOrg.Visualizer` to approve or reject requests live in your browser.
+For local interactive development, drop in `InteractiveRoleTaskBroker` from `AutoOrg.Visualizer` to respond to role tasks live in your browser.
 
 ---
 
@@ -185,7 +186,7 @@ var engine = new OrgFabricEngine(
     ProofPolicy.DevBfs,
     config,
     toolAdapters: [TypedContractBridge.AdaptTool<IPaymentApiTool>(new StripePaymentApiTool(new HttpClient()))],
-    approvalHandler: approvalHandler);
+    roleTaskHandler: roleTaskHandler);
 
 // Egress: subscribe to every `emit ... -> External` from any actor
 var latestReplies = new ConcurrentDictionary<string, ExternalOutputEvent>();
@@ -368,7 +369,7 @@ When replicas scale up or down, headless DNS updates the peer ring. Rendezvous h
 
 ### Option B: Microsoft Orleans (`AutoOrg.Runtime.Orleans`)
 
-For native virtual-actor placement, single-activation cluster guarantees without DB row locks, and multi-day human SLA timers (`sla: 8h on_timeout -> default_reject`), host deterministic actors on the generic `OrgActorGrain`.
+For native virtual-actor placement, single-activation cluster guarantees without DB row locks, and multi-day role SLA timers (`sla: 8h on_timeout -> expire`), host deterministic actors on the generic `OrgActorGrain`.
 
 `OrgActorGrain` binds to `[PersistentState("orgActor", "AutoOrgStore")] IPersistentState<OrleansActorRecord>`, so **any** official Orleans persistence provider works with zero grain code changes (`AddAzureTableGrainStorage`, `AddAzureBlobGrainStorage`, `AddCosmosGrainStorage`, `AddAdoNetGrainStorage`, or `AddMemoryGrainStorage`):
 
@@ -397,7 +398,7 @@ public sealed class MyOrleansEffectHost(
 
     public async Task DispatchOutboxItemAsync(string corrId, string actor, string key, PendingOutboxItemDto item, CancellationToken ct = default)
     {
-        // Switch on item.Kind: "irreversible_tool", "append_memory", "emit", "request_approval"
+        // Switch on item.Kind: "irreversible_tool", "append_memory", "emit", "assign_role_task"
         // For "emit" targeting another actor, call grains.GetGrain<IOrgActorGrain>($"{target}::{targetKey}").ReceiveEnvelopeAsync(...)
     }
 
@@ -409,7 +410,7 @@ public sealed class MyOrleansEffectHost(
 Every keyed `.aorg` actor maps to grain key `"{ActorName}::{EntityKey}"` (for example, `RefundGateActor::T-250`, or `MetricsActor::__singleton__` for unkeyed actors):
 1. `OrgActorGrain` runs `OrgStepKernel` in memory, writes `{FieldsJson, ProcessedEnvelopeIds, StashedEnvelopes, PendingOutbox}` atomically via `storage.WriteStateAsync()`, and only then flushes irreversible tool calls and downstream emits.
 2. Shared/private `[memories.*]` and AI agent `[threads]` stay on `auto-org`'s own `IMemoryStoreBackend` / `IAgentThreadStore` backends; `"AutoOrgStore"` stores only per-actor grain state.
-3. `request_approval` registers an Orleans Reminder for the role's `sla` duration so `on_timeout` fires reliably across restarts and silo migrations.
+3. `assign` registers an Orleans Reminder for the role's `sla` duration so `on_timeout` fires reliably across restarts and silo migrations.
 
 See `infra/scale-test/orleans-host/Program.cs` for a complete clustered AKS host.
 
@@ -425,12 +426,12 @@ You can attach the same [Mission Control](/server#mission-control) SPA (`/missio
 
 ### Standalone loopback port
 
-The quickest way to expose Mission Control alongside your `OrgFabricEngine` is `AutoOrgVisualizerHost.BuildApp`, which mounts `/mission`, `/api/stream` (SSE), `/api/bootstrap`, `/api/telemetry`, `/api/flights`, `/api/correlations`, `/api/state/{actor}/keys`, and `/api/approvals/*`:
+The quickest way to expose Mission Control alongside your `OrgFabricEngine` is `AutoOrgVisualizerHost.BuildApp`, which mounts `/mission`, `/api/stream` (SSE), `/api/bootstrap`, `/api/telemetry`, `/api/flights`, `/api/correlations`, `/api/state/{actor}/keys`, and `/api/role-tasks/*`:
 
 ```csharp
 using AutoOrg.Visualizer;
 
-var approvalBroker = new InteractiveApprovalBroker(); // pass as IHumanApprovalHandler to OrgFabricEngine
+var roleTaskBroker = new InteractiveRoleTaskBroker(); // pass as IRoleTaskHandler to OrgFabricEngine
 var vizApp = AutoOrgVisualizerHost.BuildApp(new VisualizerOptions(
     Spec: bundle.Spec,
     RawAorgSource: File.ReadAllText("org.aorg"),
@@ -439,7 +440,7 @@ var vizApp = AutoOrgVisualizerHost.BuildApp(new VisualizerOptions(
     CounterexampleDemoReport: null,
     Engine: engine,
     FoundryConfig: config,
-    ApprovalBroker: approvalBroker,
+    RoleTaskBroker: roleTaskBroker,
     PresetScenarios: [],
     Port: 5179));
 

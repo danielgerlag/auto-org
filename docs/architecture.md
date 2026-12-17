@@ -41,7 +41,7 @@ Every deterministic actor turn runs through the same pure, zero-I/O state machin
 1. **At-least-once deduplication.** Checks `ProcessedEnvelopeIds` before running a handler so duplicate deliveries over Orleans Streams, Service Bus, NATS, or Dapr cannot double-increment counters.
 2. **Causal ordering (`stash_until`).** When a `stash_until <cond>` guard evaluates to false, returns `Stashed` and defers the envelope until a later commit replays it.
 3. **Phase 1 (pre-commit copy-on-write draft).** Yields `NeedPreCommitEffect` only for `judge`, `pure`/`read_only`/`sandboxed_mutating` tools, and `extern fn` calls. If an `extern fn` violates `ensures` or a local invariant fails, the kernel discards the draft without leaking side effects.
-4. **Phase 2 (atomic commit and durable outbox).** Commits `NewState`, `EnvelopeId`, and `PendingOutbox` atomically, then flushes `external_irreversible` calls with deterministic idempotency keys (`"{Org}:{Actor}:{Key}:{EnvelopeId}:{Seq}"`), outbound `emit`s, `request_approval`s, and `append` memory entries.
+4. **Phase 2 (atomic commit and durable outbox).** Commits `NewState`, `EnvelopeId`, and `PendingOutbox` atomically, then flushes `external_irreversible` calls with deterministic idempotency keys (`"{Org}:{Actor}:{Key}:{EnvelopeId}:{Seq}"`), outbound `emit`s, `assign` role tasks, and `append` memory entries.
 
 ### 3. Durable ingress inbox (on by default)
 

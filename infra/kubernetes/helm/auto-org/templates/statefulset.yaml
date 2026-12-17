@@ -121,7 +121,7 @@ spec:
               value: {{ .Values.server.mode | quote }}
             - name: AORG_BINDINGS
               value: /config/aorg.toml
-            - name: AORG_APPROVALS
+            - name: AORG_ROLE_TASKS
               value: {{ .Values.server.approvals | quote }}
             - name: AORG_CLUSTER
               value: {{ ternary "orleans" "none" (not (empty $orleans)) | quote }}

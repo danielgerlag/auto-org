@@ -1,6 +1,6 @@
 import { renderOrganizations } from './organizations.js';
 import { liveFlights, readFlights } from './evidence.js';
-import { approvalChanged, memoryChanges, queueChanged } from './inbox.js';
+import { roleTaskChanged, memoryChanges, queueChanged } from './inbox.js';
 import { button, el, metric } from './ui.js';
 
 const history = new Map();
@@ -171,7 +171,7 @@ function fleet({ api, orgs, org }) {
         item.status != null || api.info.mode === 'control'
           ? el('span', `badge ${item.status === 'active' ? 'op-ok' : 'muted'}`, item.status ?? 'Unknown') : null,
         api.has('topology') || api.has('bootstrap') ? link('map', 'Map', item.id) : null,
-        api.has('approvals') || api.has('inbox') ? link('inbox', 'Inbox', item.id) : null,
+        api.has('roleTasks') || api.has('inbox') ? link('inbox', 'Inbox', item.id) : null,
         api.has('flights') ? link('flights', 'Flights', item.id) : null)));
   }
   if (!orgs.length) list.append(el('p', 'empty', 'No organizations registered.'));
@@ -197,14 +197,14 @@ function attention({ api, orgs, org }, health, { pending, staged }) {
       const id = control ? record.orgId : org?.id;
       totals.set(id, (totals.get(id) ?? 0) + 1);
     }
-    for (const [id, total] of totals) item(`${id} · ${total} pending approval${total === 1 ? '' : 's'}`, 'inbox', id, 'Review');
-  } else if (api.has('approvals')) list.append(note('Pending approvals unavailable.'));
+    for (const [id, total] of totals) item(`${id} · ${total} pending role task${total === 1 ? '' : 's'}`, 'inbox', id, 'Review');
+  } else if (api.has('roleTasks')) list.append(note('Pending role tasks unavailable.'));
   if (staged > 0) item(`Staged memory proposals · ${count(staged)}`, 'inbox', org?.id, 'Review');
   for (const record of orgs) {
     if (record.status === 'paused') item(`${record.id} · Paused`, 'orgs', record.id, 'Manage');
   }
-  if (!list.childElementCount) list.append(el('p', 'muted', api.has('approvals') ? 'No pending approvals or reported issues.' : 'No issues reported.'));
-  return el('section', 'card', heading('Needs attention', control ? note('Mounted org approvals') : null), list);
+  if (!list.childElementCount) list.append(el('p', 'muted', api.has('roleTasks') ? 'No pending role tasks or reported issues.' : 'No issues reported.'));
+  return el('section', 'card', heading('Needs attention', control ? note('Mounted org role tasks') : null), list);
 }
 
 function summarize(data, flights) {
@@ -241,16 +241,16 @@ async function activity(ctx, read) {
   const control = api.info.mode === 'control';
   const bootstrap = org && api.has('bootstrap');
   const stores = org && control && api.has('topology') && api.has('memories');
-  const [snapshot, log, approvals] = await Promise.all([
+  const [snapshot, log, roleTasks] = await Promise.all([
     bootstrap || stores ? read('Activity', api.snapshot(org.id, signal)) : null,
     org && api.has('flights') && !bootstrap ? read('Flights', readFlights(ctx)) : null,
-    api.has('approvals') && !visualizer && !bootstrap ? read('Approvals', api.get('/v1/approvals/pending', signal)) : null,
+    api.has('roleTasks') && !visualizer && !bootstrap ? read('Role tasks', api.get('/v1/role-tasks/pending', signal)) : null,
   ]);
   if (snapshot) {
     data.nodes = snapshot.topology?.nodes?.length;
     if (snapshot.memories) setStores(data, snapshot.memories);
   }
-  data.pending = bootstrap ? snapshot?.pendingApprovals : approvals?.pending;
+  data.pending = bootstrap ? snapshot?.pendingRoleTasks : roleTasks?.pending;
   const flights = bootstrap ? snapshot?.flights : log;
   if (flights) {
     summarize(data, flights);
@@ -261,10 +261,10 @@ async function activity(ctx, read) {
 
 function summary({ api, orgs }, health, activity) {
   const control = api.info.mode === 'control';
-  const approvals = metric('Pending approvals', count(activity.pending?.length), control ? 'Mounted organizations' : null);
+  const roleTasksMetric = metric('Pending role tasks', count(activity.pending?.length), control ? 'Mounted organizations' : null);
   if (api.info.mode === 'visualizer') return el('div', 'metrics',
     metric('Map nodes', count(activity.nodes)), metric('Recorded flights', count(activity.flights)),
-    approvals, metric('Staged proposals', count(activity.staged)),
+    roleTasksMetric, metric('Staged proposals', count(activity.staged)),
     activity.queue ? metric('Inbox depth', count(activity.queue.depth), `${count(activity.queue.dead)} dead letters`) : null);
   const inbox = health?.ingress?.inbox;
   return el('div', 'metrics',
@@ -272,7 +272,7 @@ function summary({ api, orgs }, health, activity) {
     metric('In flight', count(health?.ingress?.inflight)),
     metric('Pending batches', count(health?.delivery?.pendingBatches)),
     inbox?.enabled ? metric('Inbox depth', count(inbox.depth), `${count(inbox.dead)} dead letters`) : null,
-    approvals, activity.stores ? metric('Staged proposals', count(activity.staged)) : null);
+    roleTasksMetric, activity.stores ? metric('Staged proposals', count(activity.staged)) : null);
 }
 
 async function scaling({ api, signal, refresh, notify, confirmAction }) {
@@ -345,20 +345,20 @@ export async function render(context) {
     const all = initial || events.some(e => e.eventType === 'resync');
     const sampleHost = all || events.some(e => e.eventType === 'sample');
     const queue = events.some(queueChanged);
-    const approvals = overview && api.has('approvals') && events.some(approvalChanged);
+    const roleTasks = overview && api.has('roleTasks') && events.some(roleTaskChanged);
     const selected = overview ? events.filter(e => e.orgId == null || e.orgId === org?.id) : [];
     const memories = api.has('memories') ? memoryChanges(selected) : [];
     const flights = selected.filter(e => e.eventType === 'flight' && e.payload?.data);
-    const snapshot = overview && (all || (approvals && ((api.info.mode === 'visualizer' && !api.has('approvalQueue')) || !data)) ||
+    const snapshot = overview && (all || (roleTasks && ((api.info.mode === 'visualizer' && !api.has('roleTaskQueue')) || !data)) ||
       memories.some(m => !Array.isArray(m?.staged) || !data?.stores?.has(m.storeName ?? m.store)));
     const refreshHealth = sampleHost || (queue && api.has('health'));
-    if (!refreshHealth && !snapshot && !approvals && !memories.length && !flights.length && !queue) return true;
+    if (!refreshHealth && !snapshot && !roleTasks && !memories.length && !flights.length && !queue) return true;
     const [info, nextHost, nextRing, nextData, pending, scale] = await Promise.all([
       sampleHost && !initial ? read('Discovery', api.get('/mission/discovery', signal)) : null,
       refreshHealth && api.has('health') ? read('Health', api.health(signal)) : host,
       sampleHost && api.has('ring') ? read('Membership', api.ring(signal)) : membership,
       snapshot ? activity(ctx, read) : data,
-      approvals && !snapshot ? read('Approvals', api.get(api.has('approvalQueue') ? '/api/approvals/pending' : '/v1/approvals/pending', signal)) : null,
+      roleTasks && !snapshot ? read('Role tasks', api.get(api.has('roleTaskQueue') ? '/api/role-tasks/pending' : '/v1/role-tasks/pending', signal)) : null,
       initial && !overview && api.has('scale') ? read('Deployment', scaling(ctx)) : null,
     ]);
     if (signal.aborted) return true;
@@ -382,7 +382,7 @@ export async function render(context) {
       const ingress = selected.findLast(e => e.eventType === 'ingress_queue');
       if (ingress) data.queue = ingress.payload;
       if (!snapshot && data) {
-        if (approvals) data.pending = pending?.pending;
+        if (roleTasks) data.pending = pending?.pending;
         for (const m of memories) {
           if (!data.stores) continue;
           const key = m.storeName ?? m.store;
@@ -393,7 +393,7 @@ export async function render(context) {
         if (signal.aborted) return true;
       }
       card(root, 'summary', summary(ctx, health, data));
-      if (refreshHealth || snapshot || approvals || memories.length)
+      if (refreshHealth || snapshot || roleTasks || memories.length)
         card(columns, 'attention', attention(ctx, health, data));
     } else {
       card(columns, 'members', members(ctx, health, ring, peers, self));

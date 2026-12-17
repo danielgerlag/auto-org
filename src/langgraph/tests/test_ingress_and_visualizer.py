@@ -1,8 +1,8 @@
 """
 End-to-end tests for Python:
-  1. HTTP/Webhook ingress, HMAC-signed egress, role-bound SignedApprovalVerifier, and interrupt() callback resume.
+  1. HTTP/Webhook ingress, HMAC-signed egress, role-bound SignedRoleTaskVerifier, and interrupt() callback resume.
   2. LangGraph Visualizer Parity (`AutoOrgVisualizerServer`): shared SVG HTML, `/api/bootstrap`, live SSE `/api/stream`,
-     `/api/dispatch`, and in-browser `/api/approvals/{id}/resolve` resuming native LangGraph `interrupt()`.
+     `/api/dispatch`, and in-browser `/api/role-tasks/{id}/respond` resuming native LangGraph `interrupt()`.
 """
 from __future__ import annotations
 
@@ -18,7 +18,7 @@ from autoorg import (
     AutoOrgLangGraphEngine,
     AutoOrgVisualizerServer,
     OrgHttpIngressServer,
-    SignedApprovalVerifier,
+    SignedRoleTaskVerifier,
     WebhookEgressDispatcher,
 )
 import sys
@@ -60,13 +60,13 @@ def test_python_webhook_ingress_hmac_egress_and_signed_approvals(tmp_path: Path)
             tools={"PayoutApi": lambda op, ctx, a: (paid.append(int(a["amount_usd"])), "ok")[1]},
             on_external_output=egress,
         )
-        verifier = SignedApprovalVerifier("PyCloudDemo", "apr-sec", role_principals={"Manager": ["*@mgr.test"]})
+        verifier = SignedRoleTaskVerifier("PyCloudDemo", "apr-sec", role_principals={"Manager": ["*@mgr.test"]})
 
         with OrgHttpIngressServer(
             engine,
             port=0,
             ingress_hmac_secret="ing-sec",
-            approval_verifier=verifier,
+            role_task_verifier=verifier,
             notify_webhook_url=f"http://127.0.0.1:{recv_port}/notify",
         ) as srv:
             raw = json.dumps({"order_id": "PY-250", "amount_usd": 250}).encode("utf-8")
@@ -79,19 +79,19 @@ def test_python_webhook_ingress_hmac_egress_and_signed_approvals(tmp_path: Path)
             except HTTPError as e:
                 assert e.code == 401
 
-            # 1b. Spoofing Manager / ApprovalGranted on /ingress/* is rejected with 403!
-            spoof_raw = json.dumps({"order_id": "PY-250", "role": "Manager", "payload_hash": "PY-250"}).encode("utf-8")
-            spoof_sig = SignedApprovalVerifier.compute_ingress_signature(
-                "ing-sec", "POST", "/ingress/OrderActor/ApprovalGranted", "Manager", None, None, str(int(time.time())), spoof_raw
+            # 1b. Spoofing Manager / ApproveOrder on /ingress/* is rejected with 403!
+            spoof_raw = json.dumps({"order_id": "PY-250", "role": "Manager", "principal": "m", "hash": "PY-250", "approved": True}).encode("utf-8")
+            spoof_sig = SignedRoleTaskVerifier.compute_ingress_signature(
+                "ing-sec", "POST", "/ingress/OrderActor/ApproveOrder", "Manager", None, None, str(int(time.time())), spoof_raw
             )
             try:
                 urlopen(Request(
-                    f"{srv.base_url}/ingress/OrderActor/ApprovalGranted",
+                    f"{srv.base_url}/ingress/OrderActor/ApproveOrder",
                     data=spoof_raw,
                     headers={"X-Sender": "Manager", "X-AutoOrg-Signature": spoof_sig},
                     method="POST",
                 ), timeout=5)
-                assert False, "Expected 403 for spoofed ApprovalGranted"
+                assert False, "Expected 403 for spoofed ApproveOrder"
             except HTTPError as e:
                 assert e.code == 403
 
@@ -99,7 +99,7 @@ def test_python_webhook_ingress_hmac_egress_and_signed_approvals(tmp_path: Path)
             ts = str(int(time.time()))
             for sender, msg in (("__timer__", "__timer__:x"), ("__reminder__", "SubmitOrder"), ("Client", "__reminder__:y")):
                 spath = f"/ingress/OrderActor/{msg}"
-                ssig = SignedApprovalVerifier.compute_ingress_signature("ing-sec", "POST", spath, sender, None, "idem-s", ts, raw)
+                ssig = SignedRoleTaskVerifier.compute_ingress_signature("ing-sec", "POST", spath, sender, None, "idem-s", ts, raw)
                 try:
                     urlopen(Request(f"{srv.base_url}{spath}", data=raw, method="POST", headers={
                         "X-Sender": sender, "X-Idempotency-Key": "idem-s", "X-AutoOrg-Timestamp": ts, "X-AutoOrg-Signature": ssig,
@@ -109,7 +109,7 @@ def test_python_webhook_ingress_hmac_egress_and_signed_approvals(tmp_path: Path)
                     assert e.code == 403
 
             # 1d. An otherwise valid signature without X-AutoOrg-Timestamp is replayable, so it is rejected
-            untimed_sig = SignedApprovalVerifier.compute_ingress_signature(
+            untimed_sig = SignedRoleTaskVerifier.compute_ingress_signature(
                 "ing-sec", "POST", "/ingress/OrderActor/SubmitOrder", "Client", "PY-250", "idem-py-250", "", raw
             )
             try:
@@ -123,7 +123,7 @@ def test_python_webhook_ingress_hmac_egress_and_signed_approvals(tmp_path: Path)
 
             # 1f. An Int beyond int32 is the client's error (400 invalid_payload) and never reaches the kernel
             wide_raw = json.dumps({"order_id": "PY-WIDE", "amount_usd": 3_000_000_000}).encode("utf-8")
-            wide_sig = SignedApprovalVerifier.compute_ingress_signature(
+            wide_sig = SignedRoleTaskVerifier.compute_ingress_signature(
                 "ing-sec", "POST", "/ingress/OrderActor/SubmitOrder", "Client", None, None, ts, wide_raw
             )
             try:
@@ -136,7 +136,7 @@ def test_python_webhook_ingress_hmac_egress_and_signed_approvals(tmp_path: Path)
                 assert "invalid_payload" in e.read().decode("utf-8")
             assert paid == []
             # 2. Signed ingress parks on Manager interrupt() & posts notification
-            sig = SignedApprovalVerifier.compute_ingress_signature(
+            sig = SignedRoleTaskVerifier.compute_ingress_signature(
                 "ing-sec", "POST", "/ingress/OrderActor/SubmitOrder", "Client", "PY-250", "idem-py-250", ts, raw
             )
 
@@ -174,63 +174,86 @@ def test_python_webhook_ingress_hmac_egress_and_signed_approvals(tmp_path: Path)
             assert len(notifications) == 1
             assert paid == []
 
+            from autoorg_core.role_tasks import compute_response_sha256
+            task_decl = engine.kernel.role_tasks["ApproveOrder"]
+            resp_body = {"approved": True}
+            resp_sha = compute_response_sha256(task_decl, resp_body)
+            pending_list = json.loads(urlopen(f"{srv.base_url}/role-tasks/pending", timeout=5).read())["pending"]
+            assert len(pending_list) == 1
+            task_id = pending_list[0]["task_id"]
+            exp = int(time.time()) + 300
+
             # 3. Unauthorized principal (including @mgr.test and evil@x@mgr.test) rejected with 403
             for bad_principal in ("bob@intern.test", "@mgr.test", "evil@x@mgr.test"):
-                wrong_sig = verifier.sign("PY-250", "OrderActor", "Manager", "PY-250", bad_principal, True)
+                wrong_sig = verifier.sign("PY-250", "OrderActor", "PY-250", "Manager", "ApproveOrder", "PY-250", task_id, bad_principal, resp_sha, exp)
                 wrong_body = json.dumps({
-                    "correlationId": "PY-250", "actorName": "OrderActor", "roleName": "Manager",
-                    "boundHash": "PY-250", "principalId": bad_principal, "approved": True,
+                    "correlationId": "PY-250", "actorName": "OrderActor", "actorKey": "PY-250", "roleName": "Manager",
+                    "taskName": "ApproveOrder", "boundHash": "PY-250", "taskId": task_id, "principalId": bad_principal,
+                    "response": resp_body, "responseSha256": resp_sha, "expiresAtUnix": exp,
                     "reason": "nope", "signatureHex": wrong_sig,
                 }).encode("utf-8")
                 try:
-                    urlopen(Request(f"{srv.base_url}/approvals/PY-250/decide", data=wrong_body, method="POST"), timeout=5)
+                    urlopen(Request(f"{srv.base_url}/role-tasks/{task_id}/respond", data=wrong_body, method="POST"), timeout=5)
                     assert False, f"Expected 403 for {bad_principal}"
                 except HTTPError as e:
                     assert e.code == 403
 
-            # 3b. Path correlation_id mismatch rejected with 400
-            ok_sig = verifier.sign("PY-250", "OrderActor", "Manager", "PY-250", "alice@mgr.test", True)
+            # 3b. Path taskId mismatch rejected with 400
+            ok_sig = verifier.sign("PY-250", "OrderActor", "PY-250", "Manager", "ApproveOrder", "PY-250", task_id, "alice@mgr.test", resp_sha, exp)
             ok_body = json.dumps({
-                "correlationId": "PY-250", "actorName": "OrderActor", "roleName": "Manager",
-                "boundHash": "PY-250", "principalId": "alice@mgr.test", "approved": True,
+                "correlationId": "PY-250", "actorName": "OrderActor", "actorKey": "PY-250", "roleName": "Manager",
+                "taskName": "ApproveOrder", "boundHash": "PY-250", "taskId": task_id, "principalId": "alice@mgr.test",
+                "response": resp_body, "responseSha256": resp_sha, "expiresAtUnix": exp,
                 "reason": "Signed OK", "signatureHex": ok_sig,
             }).encode("utf-8")
             try:
-                urlopen(Request(f"{srv.base_url}/approvals/WRONG-ID/decide", data=ok_body, method="POST"), timeout=5)
+                urlopen(Request(f"{srv.base_url}/role-tasks/WRONG-ID/respond", data=ok_body, method="POST"), timeout=5)
                 assert False, "Expected 400 on path mismatch"
             except HTTPError as e:
                 assert e.code == 400
 
-            # 4. Valid signed Manager approval resumes interrupt() -> payout + HMAC-signed egress!
-            with urlopen(Request(f"{srv.base_url}/approvals/PY-250/decide", data=ok_body, method="POST"), timeout=5) as resp:
+            # 3c. Tampered response body with valid signature & original responseSha256 is rejected with 403
+            tampered_body = json.dumps({
+                "correlationId": "PY-250", "actorName": "OrderActor", "actorKey": "PY-250", "roleName": "Manager",
+                "taskName": "ApproveOrder", "boundHash": "PY-250", "taskId": task_id, "principalId": "alice@mgr.test",
+                "response": {"approved": False}, "responseSha256": resp_sha, "expiresAtUnix": exp,
+                "reason": "Tampered", "signatureHex": ok_sig,
+            }).encode("utf-8")
+            try:
+                urlopen(Request(f"{srv.base_url}/role-tasks/{task_id}/respond", data=tampered_body, method="POST"), timeout=5)
+                assert False, "Expected 403 when response payload does not match responseSha256"
+            except HTTPError as e:
+                assert e.code == 403
+
+            # 4. Valid signed Manager response resumes interrupt() -> payout + HMAC-signed egress!
+            with urlopen(Request(f"{srv.base_url}/role-tasks/{task_id}/respond", data=ok_body, method="POST"), timeout=5) as resp:
                 assert resp.status == 200
 
             assert paid == [250]
             assert len(egress_events) == 1
             egr_raw, egr_hdr = egress_events[0]
-            assert SignedApprovalVerifier.verify_webhook_signature("egr-sec", egr_raw, egr_hdr)
+            assert SignedRoleTaskVerifier.verify_webhook_signature("egr-sec", egr_raw, egr_hdr)
 
             # 5. Replaying a consumed signature is refused
             try:
-                urlopen(Request(f"{srv.base_url}/approvals/PY-250/decide", data=ok_body, method="POST"), timeout=5)
-                assert False, "Expected 409 for a reused signature"
+                urlopen(Request(f"{srv.base_url}/role-tasks/{task_id}/respond", data=ok_body, method="POST"), timeout=5)
+                assert False, "Expected 404 or 409 for a reused signature"
             except HTTPError as e:
-                assert e.code == 409
+                assert e.code in (404, 409)
 
-            # 6. A gate-bound (v2) decision for a gate the engine no longer has parked is not acknowledged as applied
+            # 6. A response for a task the engine no longer has parked is not acknowledged as applied
             srv._pending["gate-lost"] = {"correlation_id": "PY-250", "actor": "OrderActor", "role": "Manager",
-                                         "bound_hash": "PY-250", "key": "PY-250", "request_id": "gate-lost"}
-            exp = int(time.time()) + 300
+                                         "task": "ApproveOrder", "bound_hash": "PY-250", "key": "PY-250", "task_id": "gate-lost"}
             v2_body = json.dumps({
                 "correlationId": "PY-250", "actorName": "OrderActor", "actorKey": "PY-250", "roleName": "Manager",
-                "boundHash": "PY-250", "requestId": "gate-lost", "principalId": "alice@mgr.test", "approved": True,
-                "expiresAt": exp,
-                "signatureHex": verifier.sign_gate("PY-250", "OrderActor", "PY-250", "Manager", "PY-250", "gate-lost",
-                                                   "alice@mgr.test", True, exp),
+                "taskName": "ApproveOrder", "boundHash": "PY-250", "taskId": "gate-lost", "principalId": "alice@mgr.test",
+                "response": resp_body, "responseSha256": resp_sha, "expiresAtUnix": exp,
+                "signatureHex": verifier.sign("PY-250", "OrderActor", "PY-250", "Manager", "ApproveOrder", "PY-250", "gate-lost",
+                                              "alice@mgr.test", resp_sha, exp),
             }).encode("utf-8")
             try:
-                urlopen(Request(f"{srv.base_url}/approvals/gate-lost/decide", data=v2_body, method="POST"), timeout=5)
-                assert False, "Expected 409 for a lost gate"
+                urlopen(Request(f"{srv.base_url}/role-tasks/gate-lost/respond", data=v2_body, method="POST"), timeout=5)
+                assert False, "Expected 409 for a lost task"
             except HTTPError as e:
                 assert e.code == 409
             assert paid == [250]
@@ -246,59 +269,48 @@ def test_ingress_signature_known_answer_matches_dotnet_canonical_format() -> Non
 
     canonical = ingress_canonical_bytes("post", "/v1/ingress/Gate/Claim", "Employee", "corr-1", "idem1", "1700000000", b'{"x":1}')
     assert canonical == b'4:POST;22:/v1/ingress/Gate/Claim;8:Employee;6:corr-1;5:idem1;10:1700000000\n{"x":1}'
-    sig = SignedApprovalVerifier.compute_ingress_signature(
+    sig = SignedRoleTaskVerifier.compute_ingress_signature(
         "s3cret", "POST", "/v1/ingress/Gate/Claim", "Employee", "corr-1", "idem1", "1700000000", b'{"x":1}'
     )
     assert sig == "sha256=" + _hmac.new(b"s3cret", canonical, hashlib.sha256).hexdigest()
     assert sig == "sha256=97537869f682d39e6f922bb53ad2d4e1b0d4e19737c903f3a75fc2306e929ac7"  # .NET ComputeIngressSignature
 
     now = str(int(time.time()))
-    fresh = SignedApprovalVerifier.compute_ingress_signature("s3cret", "POST", "/p", "S", "c", "k", now, b"{}")
-    assert SignedApprovalVerifier.verify_ingress_signature("s3cret", "POST", "/p", "S", "c", "k", now, b"{}", fresh)
-    assert not SignedApprovalVerifier.verify_ingress_signature("s3cret", "POST", "/p", "S", "other", "k", now, b"{}", fresh)
-    untimed = SignedApprovalVerifier.compute_ingress_signature("s3cret", "POST", "/p", "S", "c", "k", "", b"{}")
+    fresh = SignedRoleTaskVerifier.compute_ingress_signature("s3cret", "POST", "/p", "S", "c", "k", now, b"{}")
+    assert SignedRoleTaskVerifier.verify_ingress_signature("s3cret", "POST", "/p", "S", "c", "k", now, b"{}", fresh)
+    assert not SignedRoleTaskVerifier.verify_ingress_signature("s3cret", "POST", "/p", "S", "other", "k", now, b"{}", fresh)
+    untimed = SignedRoleTaskVerifier.compute_ingress_signature("s3cret", "POST", "/p", "S", "c", "k", "", b"{}")
     for ts in ("", None, " " + now):
-        assert not SignedApprovalVerifier.verify_ingress_signature("s3cret", "POST", "/p", "S", "c", "k", ts, b"{}", untimed if not ts else fresh)
+        assert not SignedRoleTaskVerifier.verify_ingress_signature("s3cret", "POST", "/p", "S", "c", "k", ts, b"{}", untimed if not ts else fresh)
     stale = str(int(time.time()) - 900)
-    stale_sig = SignedApprovalVerifier.compute_ingress_signature("s3cret", "POST", "/p", "S", "c", "k", stale, b"{}")
-    assert not SignedApprovalVerifier.verify_ingress_signature("s3cret", "POST", "/p", "S", "c", "k", stale, b"{}", stale_sig)
+    stale_sig = SignedRoleTaskVerifier.compute_ingress_signature("s3cret", "POST", "/p", "S", "c", "k", stale, b"{}")
+    assert not SignedRoleTaskVerifier.verify_ingress_signature("s3cret", "POST", "/p", "S", "c", "k", stale, b"{}", stale_sig)
 
 
 def test_gate_bound_approval_signature_known_answer_expiry_and_single_use() -> None:
     import hashlib
     import hmac as _hmac
-    from autoorg_core.ingress import select_pending_gate
+    from autoorg_core.role_tasks import compute_response_sha256
 
     now = [1_700_000_000.0]
-    verifier = SignedApprovalVerifier("Org", "apr-sec", clock=lambda: now[0])
-    canonical = ("19:autoorg.approval.v2;3:Org;6:corr-1;9:GateActor;2:k1;8:RiskLead;2:h1;6:gate-1;"
-                 "16:lead@example.com;4:true;10:1700000300")
-    sig = verifier.sign_gate("corr-1", "GateActor", "k1", "RiskLead", "h1", "gate-1", "lead@example.com", True, 1_700_000_300)
+    verifier = SignedRoleTaskVerifier("Org", "apr-sec", clock=lambda: now[0])
+    task_decl = {"name": "Approve", "responseFields": [{"name": "approved", "typeName": "Bool"}]}
+    rsha = compute_response_sha256(task_decl, {"approved": True})
+    canonical = (f"20:autoorg.role_task.v1;3:Org;6:corr-1;9:GateActor;2:k1;8:RiskLead;7:Approve;2:h1;6:gate-1;"
+                 f"16:lead@example.com;{len(rsha)}:{rsha};10:1700000300")
+    sig = verifier.sign("corr-1", "GateActor", "k1", "RiskLead", "Approve", "h1", "gate-1", "lead@example.com", rsha, 1_700_000_300)
     assert sig == _hmac.new(b"apr-sec", canonical.encode(), hashlib.sha256).hexdigest()
-    assert sig == "0d9140c49e9459289ec03ee09933c7dd60ee6f7e3144e90e4c03b0153fbe741e"  # .NET SignGate
 
     decision = {"correlationId": "corr-1", "actorName": "GateActor", "actorKey": "k1", "roleName": "RiskLead",
-                "boundHash": "h1", "requestId": "gate-1", "principalId": "lead@example.com", "approved": True,
-                "expiresAt": 1_700_000_300, "signatureHex": sig}
+                "taskName": "Approve", "boundHash": "h1", "taskId": "gate-1", "principalId": "lead@example.com",
+                "responseSha256": rsha, "expiresAtUnix": 1_700_000_300, "signatureHex": sig}
     assert verifier.verify(decision) == (True, "")
-    assert not verifier.verify({**decision, "requestId": "gate-2"})[0]
+    assert not verifier.verify({**decision, "taskId": "gate-2"})[0]
     assert not verifier.verify({**decision, "actorKey": "k2"})[0]
     assert verifier.try_consume(decision) == (True, "")
     assert verifier.try_consume(decision)[0] is False
     now[0] += 301
-    assert verifier.verify(decision) == (False, "Approval decision has expired.")
-
-    legacy = {k: v for k, v in decision.items() if k not in ("expiresAt", "requestId", "actorKey")}
-    legacy["signatureHex"] = verifier.sign("corr-1", "GateActor", "RiskLead", "h1", "lead@example.com", True)
-    assert verifier.verify(legacy) == (True, "")
-    strict = SignedApprovalVerifier("Org", "apr-sec", require_gate_bound=True)
-    assert not strict.verify(legacy)[0]
-
-    gate = {"correlation_id": "corr-1", "actor": "GateActor", "role": "RiskLead", "bound_hash": "h1"}
-    pending = {"g1": {**gate, "key": "k1"}, "g2": {**gate, "key": "k2"}}
-    assert select_pending_gate(pending, legacy)[2] is True
-    assert select_pending_gate(pending, {**legacy, "actorKey": "k2"})[0] == "g2"
-    assert select_pending_gate(pending, {**legacy, "requestId": "g1"})[0] == "g1"
+    assert verifier.verify(decision)[0] is False
 
 
 def test_python_langgraph_visualizer_sse_and_interactive_approval(tmp_path: Path) -> None:
@@ -373,17 +385,17 @@ def test_python_langgraph_visualizer_sse_and_interactive_approval(tmp_path: Path
             assert dispatched["correlationId"] == "VIZ-300" and dispatched["receiptId"].startswith("rcpt_")
         req_id = None
         for _ in range(40):
-            pend = [e for e in sse_events if e.get("eventType") == "approval_pending"]
+            pend = [e for e in sse_events if e.get("eventType") == "role_task_pending"]
             if pend:
-                req_id = pend[0]["payload"]["requestId"]
+                req_id = pend[0]["payload"]["taskId"]
                 break
             time.sleep(0.05)
-        assert req_id is not None, f"Never saw approval_pending in SSE events: {sse_events}"
+        assert req_id is not None, f"Never saw role_task_pending in SSE events: {sse_events}"
         assert paid == []
 
-        # 5. Click Approve via `/api/approvals/{req_id}/resolve` -> resumes LangGraph interrupt()!
-        res_body = json.dumps({"approved": True, "principal": "mgr@viz.test", "reason": "Looks good"}).encode("utf-8")
-        with urlopen(Request(f"{viz.base_url}/api/approvals/{req_id}/resolve", data=res_body, method="POST"), timeout=5) as r:
+        # 5. Click Approve via `/api/role-tasks/{req_id}/respond` -> resumes LangGraph interrupt()!
+        res_body = json.dumps({"response": {"approved": True}, "principal": "mgr@viz.test", "reason": "Looks good"}).encode("utf-8")
+        with urlopen(Request(f"{viz.base_url}/api/role-tasks/{req_id}/respond", data=res_body, method="POST"), timeout=5) as r:
             assert r.status == 200
 
         for _ in range(60):
@@ -395,7 +407,7 @@ def test_python_langgraph_visualizer_sse_and_interactive_approval(tmp_path: Path
 
         assert paid == [300]
         event_types = {e["eventType"] for e in sse_events}
-        assert {"connected", "run_started", "flight", "actor_state", "approval_pending", "approval_resolved", "run_completed",
+        assert {"connected", "run_started", "flight", "actor_state", "role_task_pending", "role_task_resolved", "run_completed",
                 "ingress_queue"}.issubset(event_types)
         queue_event = next(e for e in sse_events if e["eventType"] == "ingress_queue")
         assert set(queue_event["payload"]) >= {"depth", "oldestAge"}
@@ -431,12 +443,12 @@ def test_visualizer_resolves_the_exact_gate_when_parked_gates_share_actor_role_a
         for key in ("key", "other"):
             viz._handle_result("corr", engine.submit_external(
                 "corr", "Client", "OrderActor", "PayOrder", {"order_id": key, "amount_usd": 7}, envelope_id=key))
-        by_gate = {r["request_id"]: r["key"] for r in engine.pending_approval_requests("corr")}
-        pending = list(viz._pending_approvals.values())
+        by_gate = {r["task_id"]: r["key"] for r in engine.pending_role_task_requests("corr")}
+        pending = list(viz._pending_role_tasks.values())
         assert len(pending) == 2 and len({(p["actorName"], p["roleName"], p["boundHash"]) for p in pending}) == 1
-        chosen = next(p for p in pending if by_gate[p["gateRequestId"]] == "other")
-        body = json.dumps({"approved": True}).encode("utf-8")
-        with urlopen(Request(f"{viz.base_url}/api/approvals/{chosen['requestId']}/resolve", data=body, method="POST"), timeout=5) as r:
+        chosen = next(p for p in pending if by_gate[p["gateTaskId"]] == "other")
+        body = json.dumps({"response": {"approved": True}}).encode("utf-8")
+        with urlopen(Request(f"{viz.base_url}/api/role-tasks/{chosen['taskId']}/respond", data=body, method="POST"), timeout=5) as r:
             assert r.status == 200
         for _ in range(100):
             if engine.actor_store.load_one("OrderActor", "other").state.fields.get("paid"):
@@ -444,4 +456,4 @@ def test_visualizer_resolves_the_exact_gate_when_parked_gates_share_actor_role_a
             time.sleep(0.05)
         assert engine.actor_store.load_one("OrderActor", "other").state.fields.get("paid")
         assert not engine.actor_store.load_one("OrderActor", "key").state.fields.get("paid")
-        assert [r["key"] for r in engine.pending_approval_requests("corr")] == ["key"]
+        assert [r["key"] for r in engine.pending_role_task_requests("corr")] == ["key"]

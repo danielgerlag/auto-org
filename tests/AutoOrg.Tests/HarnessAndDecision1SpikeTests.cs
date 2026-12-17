@@ -144,10 +144,10 @@ public class HarnessAndDecision1SpikeTests
             => throw new NotImplementedException();
     }
 
-    private sealed class DummyApproval : IHumanApprovalHandler
+    private sealed class DummyApproval : IRoleTaskHandler
     {
-        public Task<HumanApprovalDecision> RequestApprovalAsync(HumanApprovalRequest request, CancellationToken ct = default)
-            => Task.FromResult(new HumanApprovalDecision(true, "test", "ok"));
+        public Task<RoleTaskResponse> AssignRoleTaskAsync(RoleTaskRequest request, CancellationToken ct = default)
+            => Task.FromResult(new RoleTaskResponse(new Dictionary<string, object?> { ["approved"] = true }, "test", Reason: "ok"));
     }
 
     [Fact]
@@ -160,7 +160,7 @@ public class HarnessAndDecision1SpikeTests
             const string src = """
                 org ThreadOrg {
                   msg Ping(turn_id: Id, session_id: Str, text: Str)
-                  role Admin { sla: 1h on_timeout -> default_reject }
+                  role Admin { sla: 1h on_timeout -> expire }
 
                   agent ThreadedAgent thread_by(session_id) {
                     harness { model: tier("m"), max_turns: 2 }
@@ -244,7 +244,7 @@ public class HarnessAndDecision1SpikeTests
         const string baseSrc = """
             org TokenCapDemo version "1.0.0" {
               msg Ping(id: Id)
-              role Ops { sla: 1h on_timeout -> default_reject }
+              role Ops { sla: 1h on_timeout -> expire }
               agent Worker {
                 harness { model: tier("m"), max_turns: 45, max_tokens: 750000 }
                 tools: []

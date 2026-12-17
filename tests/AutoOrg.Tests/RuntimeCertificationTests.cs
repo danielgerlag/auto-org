@@ -70,7 +70,7 @@ public sealed class RuntimeCertificationTests
         var bundle = OrgBundle.Build(spec, source, new ProofAttestation("dev_bfs", true, report.ExploredStates, report.TransitionsExplored, ["NonNeg"], "test"));
         var clock = new DotNetRuntimeTckAdapter.PausableTimeProvider();
         var cfg = new OrgRuntimeConfig(new Dictionary<string, ModelTierBinding>(), new Dictionary<string, DecisionTierBinding>());
-        await using var engine = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, cfg, [], new AutoApproveHumanHandler(), timeProvider: clock);
+        await using var engine = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, cfg, [], new AutoRespondRoleTaskHandler(), timeProvider: clock);
 
         await engine.SubmitExternalAsync("A", "Client", "Watch", "Open", new Dictionary<string, object?> { ["id"] = "A" }, "open-a");
         await Task.Delay(350);

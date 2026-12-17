@@ -4,7 +4,7 @@ import { eventReadings, flightTiming, formatMs, formatUsd, identity, parseTrace,
 import { camera } from './map-camera.js';
 import { videoExport } from './replay-video.js';
 import { organizationMap } from './organization-map.js';
-import { approvalChanged, readApprovals, renderInbox } from './inbox.js';
+import { roleTaskChanged, readRoleTasks, renderInbox } from './inbox.js';
 
 const boxWidth = 178, boxHeight = 76;
 
@@ -44,7 +44,7 @@ function route(a, b, offset) {
 
 const kinds = new Map([
   ['World', 'external'], ['Agent', 'agent'], ['Harness', 'agent'], ['Role', 'role'],
-  ['HumanGate', 'role'], ['Escalate', 'role'], ['Tool', 'tool'], ['Judge', 'judge'],
+  ['RoleTask', 'role'], ['Escalate', 'role'], ['Tool', 'tool'], ['Judge', 'judge'],
   ['Decision', 'decision'], ['Memory', 'memory'],
 ]);
 
@@ -67,9 +67,9 @@ function recordedRoute(flight, id) {
   } else if (kind === 'EXTERNAL_OUT') {
     const match = /^(\S+?)\(/.exec(flight.detail);
     if (match) return [id, 'External', match[1]];
-  } else if (kind === 'APPROVAL_REQUESTED') {
+  } else if (kind === 'ROLE_TASK_REQUESTED') {
     const actor = /^actor=([^\s[]+)/.exec(flight.detail);
-    if (actor) return [actor[1], id, 'request_approval'];
+    if (actor) return [actor[1], id, 'assign'];
   } else if (kind === 'ACTOR_TOOL_CALL' || kind === 'AGENT_TOOL_CALL') {
     const caller = /^caller=(\S+)/.exec(flight.detail);
     const op = /^Tool:[^.]+\.(.+)$/.exec(flight.principal);
@@ -604,13 +604,13 @@ function diagram(ctx, nodes, connected, visits, select, getOverlay = () => 'traf
   const buttons = new Map();
   const paint = new Map();
   const badges = new Map();
-  function showApprovals(counts) {
+  function showRoleTasks(counts) {
     for (const [id, { badge, text, status }] of badges) {
       const count = counts.get(id) ?? 0;
       badge.setAttribute('display', count ? 'inline' : 'none');
       status.setAttribute('display', count ? 'none' : 'inline');
       text.textContent = `${count} pending →`;
-      badge.setAttribute('aria-label', `Review ${count} pending approval${count === 1 ? '' : 's'} for ${id}`);
+      badge.setAttribute('aria-label', `Review ${count} pending role task${count === 1 ? '' : 's'} for ${id}`);
     }
   }
   let selected;
@@ -679,7 +679,7 @@ function diagram(ctx, nodes, connected, visits, select, getOverlay = () => 'traf
     };
     buttons.set(id, group);
     if (!visits) graph.append(group);
-    if (!visits && kind === 'role' && ctx.api.has('approvals')) {
+    if (!visits && kind === 'role' && ctx.api.has('roleTasks')) {
       const query = new URLSearchParams({ org: ctx.org.id, role: id });
       const badge = svg('a', { class: 'mc-approvals', href: `#inbox?${query}`, transform: `translate(${x + 9} ${y + 50})` });
       const text = svg('text', { x: 80, y: 14, 'text-anchor': 'middle' });
@@ -689,7 +689,7 @@ function diagram(ctx, nodes, connected, visits, select, getOverlay = () => 'traf
     }
   }
   const { canvas, controls, setHeight, follow } = camera(graph, width, height, () => buttons.get(selected), Boolean(visits));
-  return { buttons, mark, highlight, showApprovals, paint, follow,
+  return { buttons, mark, highlight, showRoleTasks, paint, follow,
     scene: visits && { nodes, positions, visits, width, boxWidth, boxHeight, edges: connected, lines },
     stage: el('div', 'mc-stage', canvas, hint, controls),
     update(changes, reset) {
@@ -838,25 +838,25 @@ function topology(ctx, data, correlation, composer, exit, initialTelemetry) {
     }
     drawing = allNodesDiagram;
     for (const [key, paint] of drawing.paint) paint(stats.get(key));
-    drawing.showApprovals(counts);
+    drawing.showRoleTasks(counts);
     drawing.mark(selected);
     detail.hidden = true;
     return allNodesDiagram.stage;
   }
   const counts = new Map(), overdue = new Map();
-  function showApprovals(pending = []) {
+  function showRoleTasks(pending = []) {
     counts.clear();
     overdue.clear();
-    if (!correlation && ctx.api.has('approvals')) {
+    if (!correlation && ctx.api.has('roleTasks')) {
       const now = Date.now();
       for (const { roleName, expiresAt } of pending) {
         counts.set(roleName, (counts.get(roleName) ?? 0) + 1);
         if (Date.parse(expiresAt) <= now) overdue.set(roleName, (overdue.get(roleName) ?? 0) + 1);
       }
     }
-    drawing?.showApprovals(counts);
+    drawing?.showRoleTasks(counts);
   }
-  showApprovals(data.pendingApprovals);
+  showRoleTasks(data.pendingRoleTasks);
   function inspect() {
     inspection?.update(stats.get(selected), states.get(selected)?.size ?? 0);
   }
@@ -872,7 +872,7 @@ function topology(ctx, data, correlation, composer, exit, initialTelemetry) {
         const ids = new Set([id, ...visible.flatMap(edge => [edge.source, edge.target])]);
         drawing = diagram(ctx, small ? nodes : [...ids].map(key => byId.get(key)), visible, null, select, () => overlay);
         for (const [key, paint] of drawing.paint) paint(stats.get(key));
-        drawing.showApprovals(counts);
+        drawing.showRoleTasks(counts);
         detail.replaceChildren(el('summary', '', small ? 'Route diagram' : `Local routes · ${visible.length} of ${related.length}`),
           drawing.stage);
       }
@@ -981,7 +981,7 @@ function topology(ctx, data, correlation, composer, exit, initialTelemetry) {
     const dirty = new Set(), packets = new Set();
     const previous = total;
     if (snapshot) {
-      showApprovals(snapshot.pendingApprovals);
+      showRoleTasks(snapshot.pendingRoleTasks);
       ({ stats, routes } = traffic(nodes, snapshot.flights));
       executions = nodeExecutions(snapshot.flights, stats);
       history(snapshot.flights);
@@ -1044,9 +1044,9 @@ function topology(ctx, data, correlation, composer, exit, initialTelemetry) {
     });
     drawing?.update(snapshot ? packets : routes, Boolean(snapshot));
     if (dirty.has(selected)) inspect();
-    if (!snapshot && ctx.api.has('approvals') && events.some(approvalChanged)) {
-      const { pendingApprovals } = await readApprovals(ctx);
-      if (!ctx.signal.aborted) showApprovals(pendingApprovals);
+    if (!snapshot && ctx.api.has('roleTasks') && events.some(roleTaskChanged)) {
+      const { pendingRoleTasks } = await readRoleTasks(ctx);
+      if (!ctx.signal.aborted) showRoleTasks(pendingRoleTasks);
     }
     if (!snapshot && events.some(e => e.eventType === 'telemetry_tick') && ctx.api.has('telemetry') && typeof ctx.api.telemetry === 'function') {
       const rollup = await ctx.api.telemetry(ctx.org.id, ctx.signal);

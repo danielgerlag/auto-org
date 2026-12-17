@@ -15,7 +15,7 @@ Reusable libraries declare a `lib` header and can export `enum`, `msg`, `tool`, 
 // shared/controls.aorg
 lib SharedControls version "1.0.0" {
   role SecurityLead {
-    sla: 2h on_timeout -> default_reject
+    sla: 2h on_timeout -> expire
   }
 
   policy StrictTaint {
@@ -60,10 +60,17 @@ Declares a strongly typed immutable message envelope. Messages are part of `cont
 ```aorg
 msg OrderSubmitted(order_id: Id, amount: Int, risk: Float)
 msg OrderApproved(order_id: Id, amount: Int)
-msg ApprovalGranted(order_id: Id, role: Str, payload_hash: Hash)
+role_task ApproveOrder(order_id: Id, amount_usd: Int) {
+  prompt: "Review and approve high-value order"
+  response {
+    approved: Bool
+    optional reason: Str = ""
+  }
+  authorizes when approved
+}
 ```
 
-When an actor handles `ApprovalGranted`, declare `msg ApprovalGranted(<key_field>: Id, role: Str, payload_hash: Hash)` matching the actor's `keyed_by` field name.
+Use `role_task` to define any typed work item assigned to a `role` — binary sign-offs (`Bool`), multiple-choice decisions (`enum`), open-ended questions (`Str`), or structured multi-field forms (with optional fields `optional name: T = <default>`). Include `authorizes when <expr>` when the task authorizes an `approved_by(...)` effect contract.
 
 ---
 
@@ -233,7 +240,7 @@ Declares a human governance authority with an SLA duration and deterministic tim
 
 ```aorg
 role Manager {
-  sla: 4h on_timeout -> default_reject
+  sla: 4h on_timeout -> expire
 }
 
 role VPFinance {
@@ -241,12 +248,12 @@ role VPFinance {
 }
 
 role CFO {
-  sla: 24h on_timeout -> default_reject
+  sla: 24h on_timeout -> expire
 }
 ```
 
 - Duration units: `s` (seconds), `m` (minutes), `h` (hours), `d` (days).
-- Timeout actions: `default_reject` or `escalate(<TargetRole>)`.
+- Timeout actions: `expire` or `escalate(<TargetRole>)`.
 
 ---
 

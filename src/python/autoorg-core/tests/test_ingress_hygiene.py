@@ -15,7 +15,7 @@ from autoorg_core.bindings import OrgBindingsValidationError, server_timeout_sec
 from autoorg_core.cluster import ClusterPeer, OrgClusterRouter, pick_owner
 from autoorg_core.ingress import (
     OrgHttpIngressServer,
-    SignedApprovalVerifier,
+    SignedRoleTaskVerifier,
     derive_ingress_envelope_id,
     validate_external_ingress_target,
 )
@@ -135,7 +135,7 @@ def _post(base_url: str, path: str, raw: bytes, secret: str | None, ts: str) -> 
     headers = {"X-Sender": "Client"}
     if secret is not None:
         headers["X-AutoOrg-Timestamp"] = ts
-        headers["X-AutoOrg-Signature"] = SignedApprovalVerifier.compute_ingress_signature(
+        headers["X-AutoOrg-Signature"] = SignedRoleTaskVerifier.compute_ingress_signature(
             secret, "POST", path, "Client", None, None, ts, raw)
     try:
         with urlopen(Request(f"{base_url}{path}", data=raw, headers=headers, method="POST"), timeout=5) as resp:
@@ -167,7 +167,7 @@ def test_ingress_server_404s_bad_targets_and_derives_keyless_signed_envelope_ids
 
 def test_webhook_broker_lists_a_gate_only_once_its_approver_was_notified():
     """.NET `WebhookBroker_ListsAGateOnlyOnceItsApproverWasNotified`."""
-    from autoorg_core.ingress import WebhookApprovalBroker
+    from autoorg_core.ingress import WebhookRoleTaskBroker
     received, release = threading.Event(), threading.Event()
 
     class Notify(BaseHTTPRequestHandler):
@@ -184,11 +184,11 @@ def test_webhook_broker_lists_a_gate_only_once_its_approver_was_notified():
     server = ThreadingHTTPServer(("127.0.0.1", 0), Notify)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     try:
-        broker = WebhookApprovalBroker(SignedApprovalVerifier("Org", "secret"),
+        broker = WebhookRoleTaskBroker(SignedRoleTaskVerifier("Org", "secret"),
                                        f"http://127.0.0.1:{server.server_address[1]}/notify", timeout_sec=1.0)
-        gate = {"correlation_id": "corr", "actor": "Gate", "actor_key": "a", "role": "Lead", "bound_hash": "hash",
-                "request_id": "effect_a"}
-        waiter = threading.Thread(target=broker.request_approval, args=(gate,))
+        gate = {"correlation_id": "corr", "actor": "Gate", "actor_key": "a", "role": "Lead", "task": "Approve",
+                "bound_hash": "hash", "task_id": "effect_a"}
+        waiter = threading.Thread(target=broker.assign_role_task, args=(gate,))
         waiter.start()
         assert received.wait(10)
         assert broker.list_pending() == []
@@ -196,8 +196,51 @@ def test_webhook_broker_lists_a_gate_only_once_its_approver_was_notified():
         deadline = time.monotonic() + 5
         while not broker.list_pending() and time.monotonic() < deadline:
             time.sleep(0.01)
-        assert [g["request_id"] for g in broker.list_pending()] == ["effect_a"]
+        assert [g["task_id"] for g in broker.list_pending()] == ["effect_a"]
         waiter.join(10)
         assert broker.list_pending() == []
     finally:
         server.shutdown()
+
+
+def test_webhook_role_task_broker_fails_closed_without_ir():
+    from autoorg_core.ingress import SignedRoleTaskVerifier, WebhookRoleTaskBroker
+    verifier = SignedRoleTaskVerifier("Org", "secret")
+    broker = WebhookRoleTaskBroker(verifier, timeout_sec=2.0)
+    gate = {
+        "correlation_id": "corr-1",
+        "actor": "Gate",
+        "key": "k1",
+        "role": "Lead",
+        "task": "Approve",
+        "bound_hash": "h1",
+        "task_id": "rt_fail_closed",
+    }
+    waiter = threading.Thread(target=broker.assign_role_task, args=(gate,))
+    waiter.start()
+    try:
+        deadline = time.monotonic() + 2
+        while not broker.list_pending() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert broker.list_pending()
+        exp = int(time.time()) + 300
+        fake_sha = "a" * 64
+        sig = verifier.sign("corr-1", "Gate", "k1", "Lead", "Approve", "h1", "rt_fail_closed", "lead@corp", fake_sha, exp)
+        ok, err, conflict = broker.try_submit_signed_response({
+            "correlationId": "corr-1",
+            "actorName": "Gate",
+            "actorKey": "k1",
+            "roleName": "Lead",
+            "taskName": "Approve",
+            "boundHash": "h1",
+            "taskId": "rt_fail_closed",
+            "principalId": "lead@corp",
+            "response": {"approved": True},
+            "responseSha256": fake_sha,
+            "expiresAt": exp,
+            "signatureHex": sig,
+        })
+        assert not ok and not conflict
+        assert "unavailable" in err.lower()
+    finally:
+        waiter.join(5)

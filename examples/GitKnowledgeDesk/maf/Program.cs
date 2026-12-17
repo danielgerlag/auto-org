@@ -17,7 +17,7 @@ var bundle = OrgBundle.Build(spec, specSource, new ProofAttestation(
     "dev_bfs", true, proof.ExploredStates, proof.TransitionsExplored, ["NonNegativePublished"], "demo"));
 var config = OrgRuntimeConfig.FromBindingsFile(bindingsPath, spec);
 
-await using var engine = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, config, [], new AutoApproveHumanHandler());
+await using var engine = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, config, [], new AutoRespondRoleTaskHandler());
 var mg = (GitMemoryGraphBackend)engine.Memory.GetSharedBackend("OrgKnowledge");
 
 Console.WriteLine($"Backend      : {mg.BackendDescription}");

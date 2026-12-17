@@ -56,10 +56,30 @@ class EffectContracts:
         self.parameters: dict[tuple[str, str], dict[str, str]] = {}
         self.approval_actors: set[str] = set()
         self.approval_properties: set[tuple[str, str]] = set()
+        self.role_tasks: dict[str, dict[str, Any]] = {rt["name"]: rt for rt in (ir.get("roleTasks") or [])}
+        self.escalated_from: dict[str, set[str]] = self._build_escalation_ancestors(ir.get("roles") or [])
         try:
             self._bind(ir)
         except (KeyError, TypeError, ValueError, AttributeError) as exc:
             raise ValueError(f"EFFECT_VIOLATION: invalid effect contract: {exc}") from exc
+
+    @staticmethod
+    def _build_escalation_ancestors(roles: list[dict[str, Any]]) -> dict[str, set[str]]:
+        nxt = {
+            r["name"]: r["escalateTarget"]
+            for r in roles
+            if r.get("timeoutAction") == "escalate" and r.get("escalateTarget")
+        }
+        anc: dict[str, set[str]] = {}
+        for r in roles:
+            cur = r["name"]
+            seen = {cur}
+            while cur in nxt and nxt[cur] not in seen:
+                tgt = nxt[cur]
+                seen.add(tgt)
+                anc.setdefault(tgt, set()).add(r["name"])
+                cur = tgt
+        return anc
 
     def _bind(self, ir: dict[str, Any]) -> None:
         blocks = ir.get("verifications") or []
@@ -129,22 +149,49 @@ class EffectContracts:
                         rules = self.rules.get((stmt["toolName"], stmt["opName"]), [])
                         if any(r["actorName"] != actor["name"] for r in rules):
                             raise ValueError(f"'{actor['name']}' violates the sole writer requirement")
-        if self.approval_actors and any(e["msgType"] == "ApprovalGranted" for e in emits):
-            raise ValueError("ApprovalGranted is reserved for the approval broker")
+        if self.approval_actors:
+            rt_names = set(self.role_tasks)
+            if any(e["msgType"] in rt_names for e in emits):
+                raise ValueError("Declared role_task responses are reserved for the role-task broker")
+            if not any(rt.get("authorizesWhen") is not None for rt in self.role_tasks.values()):
+                raise ValueError("approved_by requires at least one role_task with authorizes when")
 
     def check_turn(self, turn: TurnSession) -> str | None:
         if not self.rules:
             return None
         from .kernel import _is_i32, _to_bool, eval_expr, net_str
+        from .role_tasks import evaluates_authorizes_when
 
         actor, key, env = turn.actor["name"], turn.entity_key, turn.env
         ledger = turn.draft.effect_ledger
         grants = actor in self.approval_actors
-        digest = env.payload.get("payload_hash")
-        gate = f"gate:{env.sender}:{digest}"
-        granted = (grants and env.msg_type == "ApprovalGranted" and env.target == actor
-                   and env.payload.get("role") == env.sender and isinstance(digest, str)
-                   and env.payload.get(turn.actor["keyBy"]["name"]) == key and gate in ledger)
+        digest = env.payload.get("hash")
+        task_decl = self.role_tasks.get(env.msg_type)
+        matched_gate: str | None = None
+        matched_gate_role: str | None = None
+        granted = False
+        if (
+            grants
+            and task_decl is not None
+            and isinstance(digest, str)
+            and digest != ""
+            and env.target == actor
+            and env.payload.get("role") == env.sender
+            and env.payload.get(turn.actor["keyBy"]["name"]) == key
+        ):
+            direct_gate = f"gate:{env.sender}:{task_decl['name']}:{digest}"
+            if direct_gate in ledger:
+                matched_gate = direct_gate
+                matched_gate_role = env.sender
+            else:
+                for src_role in self.escalated_from.get(env.sender, ()):
+                    anc_gate = f"gate:{src_role}:{task_decl['name']}:{digest}"
+                    if anc_gate in ledger:
+                        matched_gate = anc_gate
+                        matched_gate_role = src_role
+                        break
+            if matched_gate is not None and task_decl.get("authorizesWhen") is not None:
+                granted = evaluates_authorizes_when(task_decl, env.payload)
         for call in turn.outbox:
             if call["kind"] != "irreversible_tool":
                 continue
@@ -182,7 +229,8 @@ class EffectContracts:
                     if bindings is None:
                         approved = (granted and args.get(turn.actor["keyBy"]["name"]) == key
                                     and effect_hash(operation, *(args[name] for name in params)) == digest)
-                        bindings = EffectEnvironment(args, turn.draft.fields, env.sender if approved else None)
+                        approved_roles = {env.sender, matched_gate_role} - {None} if approved else set()
+                        bindings = EffectEnvironment(args, turn.draft.fields, approved_roles)
                     predicate = rule["predicate"]
                     if predicate["$type"] == "binary" and predicate["op"] == "implies":
                         if not _to_bool(eval_expr(predicate["left"], bindings)):
@@ -194,8 +242,12 @@ class EffectContracts:
                     return fail(rule, str(exc))
             if reserve:
                 ledger.add(once)
-        if granted:
-            ledger.remove(gate)
+        if matched_gate is not None:
+            ledger.remove(matched_gate)
         if grants:
-            ledger.update(f"gate:{ob['role']}:{ob['bound_hash']}" for ob in turn.outbox if ob["kind"] == "request_approval")
+            for ob in turn.outbox:
+                if ob["kind"] == "assign_role_task" and ob.get("bound_hash"):
+                    req_task = self.role_tasks.get(ob["task"])
+                    if req_task is not None and req_task.get("authorizesWhen") is not None:
+                        ledger.add(f"gate:{ob['role']}:{ob['task']}:{ob['bound_hash']}")
         return None

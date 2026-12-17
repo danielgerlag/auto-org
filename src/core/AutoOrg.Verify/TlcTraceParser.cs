@@ -94,8 +94,8 @@ public static partial class TlcTraceParser
     [GeneratedRegex(@"^Actor_(.+)_Drop_Step$")]
     private static partial Regex DropStepRegex();
 
-    [GeneratedRegex(@"^Human_Approval_(Step|Role_.+)$")]
-    private static partial Regex ApprovalStepRegex();
+    [GeneratedRegex(@"^Role_Task_(Step|Role_.+)$")]
+    private static partial Regex RoleTaskStepRegex();
 
     [GeneratedRegex(@"^World_\d+_.+_Step$")]
     private static partial Regex WorldStepRegex();
@@ -336,10 +336,10 @@ public static partial class TlcTraceParser
                 globals["timers"] = "{" + string.Join(", ", timers.OrderBy(x => x, StringComparer.Ordinal)) + "}";
                 globals["reminders"] = "{" + string.Join(", ", reminders.OrderBy(x => x, StringComparer.Ordinal)) + "}";
             }
-            else if (name == "approvals")
+            else if (name == "roleTasks")
             {
-                globals["approvals"] = "{" + string.Join(", ", value.Elements()
-                    .Select(a => $"{a.Field("role")?.Raw()}@{a.Field("actor")?.Raw()}[{a.Field("key")?.Raw()}]#{a.Field("hash")?.Raw()}")
+                globals["roleTasks"] = "{" + string.Join(", ", BagElements(value)
+                    .Select(a => $"{a.Field("role")?.Raw()}@{a.Field("actor")?.Raw()}[{a.Field("key")?.Raw()}].{a.Field("task")?.Raw()}#{a.Field("hash")?.Raw()}")
                     .OrderBy(x => x, StringComparer.Ordinal)) + "}";
             }
             else if (name is "worldFired" or "stepParity" or "pendingCount")
@@ -474,18 +474,19 @@ public static partial class TlcTraceParser
                     ? "escalate"
                     : "consume message (no emit)";
         }
-        else if (ApprovalStepRegex().IsMatch(actionName))
+        else if (RoleTaskStepRegex().IsMatch(actionName))
         {
-            var (removed, added) = SetDelta(before, after, "approvals");
+            var (removed, added) = SetDelta(before, after, "roleTasks");
             var pending = removed.FirstOrDefault();
             principal = $"Role:{pending?.Field("role")?.Raw() ?? "?"}";
             var key = pending?.Field("key")?.Raw();
-            if (sentMsgs.Any(s => s.Field("type")?.Raw() == "ApprovalGranted"))
-                action = $"approve({key}, hash={pending?.Field("hash")?.Raw()})";
+            var taskName = pending?.Field("task")?.Raw() ?? "";
+            if (sentMsgs.FirstOrDefault(s => s.Field("type")?.Raw() == taskName) is { } respMsg)
+                action = $"respond {taskName}({Payload(respMsg)})[{key}]";
             else if (added.FirstOrDefault() is { } reassigned)
                 action = $"sla_timeout -> escalate({reassigned.Field("role")?.Raw()})";
             else
-                action = $"reject_or_sla_default_reject({key})";
+                action = $"sla_expire({taskName}, {key})";
         }
         else
         {
@@ -508,7 +509,7 @@ public static partial class TlcTraceParser
     private static string InferActionName(string actionName, TlaValue? consumed, RawState before, RawState after, OrgSpec? spec)
     {
         if (WorldStepRegex().IsMatch(actionName) || ActorStepRegex().IsMatch(actionName) || DropStepRegex().IsMatch(actionName)
-            || AgentStepRegex().IsMatch(actionName) || ApprovalStepRegex().IsMatch(actionName) || spec is null)
+            || AgentStepRegex().IsMatch(actionName) || RoleTaskStepRegex().IsMatch(actionName) || spec is null)
             return actionName;
         var dst = consumed?.Field("dst")?.Raw();
         var type = consumed?.Field("type")?.Raw();
@@ -521,9 +522,9 @@ public static partial class TlcTraceParser
         }
         if (dst is not null && spec.Agents.Any(a => a.Name == dst))
             return $"Agent_{dst}_Step";
-        var (removedApprovals, _) = SetDelta(before, after, "approvals");
-        if (removedApprovals.Count > 0)
-            return "Human_Approval_Step";
+        var (removedTasks, _) = SetDelta(before, after, "roleTasks");
+        if (removedTasks.Count > 0)
+            return "Role_Task_Step";
         return actionName;
     }
 

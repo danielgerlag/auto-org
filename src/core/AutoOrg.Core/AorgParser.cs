@@ -156,6 +156,7 @@ public sealed class AorgParser
         List<JudgeDecl> Judges,
         List<DecisionDecl> Decisions,
         List<RoleDecl> Roles,
+        List<RoleTaskDecl> RoleTasks,
         List<PolicyDecl> Policies,
         List<SkillDecl> Skills);
 
@@ -174,10 +175,11 @@ public sealed class AorgParser
         var judges = new List<JudgeDecl>();
         var decisions = new List<DecisionDecl>();
         var roles = new List<RoleDecl>();
+        var roleTasks = new List<RoleTaskDecl>();
         var policies = new List<PolicyDecl>();
         var skills = new List<SkillDecl>();
 
-        ResolveImportsInto(imports, enums, msgs, tools, externs, judges, decisions, roles, policies, skills);
+        ResolveImportsInto(imports, enums, msgs, tools, externs, judges, decisions, roles, roleTasks, policies, skills);
 
         while (Peek().Text != "}" && Peek().Kind != "EOF")
         {
@@ -190,6 +192,7 @@ public sealed class AorgParser
                 case "judge": judges.Add(ParseJudge()); break;
                 case "decision": decisions.Add(ParseDecision()); break;
                 case "role": roles.Add(ParseRole()); break;
+                case "role_task": { var t0 = Peek(); roleTasks.Add(Mark(ParseRoleTask(), t0)); break; }
                 case "policy": policies.Add(ParsePolicy()); break;
                 case "skill": skills.Add(ParseSkill()); break;
                 default:
@@ -197,7 +200,7 @@ public sealed class AorgParser
             }
         }
         Expect("}");
-        return new ParsedLib(name, version, enums, msgs, tools, externs, judges, decisions, roles, policies, skills);
+        return new ParsedLib(name, version, enums, msgs, tools, externs, judges, decisions, roles, roleTasks, policies, skills);
     }
 
     private void ResolveImportsInto(
@@ -209,6 +212,7 @@ public sealed class AorgParser
         List<JudgeDecl> judges,
         List<DecisionDecl> decisions,
         List<RoleDecl> roles,
+        List<RoleTaskDecl> roleTasks,
         List<PolicyDecl> policies,
         List<SkillDecl> skills)
     {
@@ -273,6 +277,23 @@ public sealed class AorgParser
                 foreach (var d in lib.Decisions) decisions.Add(q.Decision(d));
                 foreach (var r in lib.Roles)
                     roles.Add(r with { Name = Qualify(r.Name), EscalateTarget = r.EscalateTarget is null ? null : q.Ref(r.EscalateTarget) });
+                foreach (var rt in lib.RoleTasks)
+                {
+                    var bound = rt.ResponseFields.Select(f => f.Name).ToList();
+                    var qualifiedRt = rt with
+                    {
+                        Name = Qualify(rt.Name),
+                        Params = q.Fields(rt.Params),
+                        ResponseFields = rt.ResponseFields.Select(rf => rf with
+                        {
+                            TypeName = q.Type(rf.TypeName),
+                            DefaultValue = rf.DefaultValue is null ? null : q.Expr(rf.DefaultValue, [])
+                        }).ToList(),
+                        AuthorizesWhen = rt.AuthorizesWhen is null ? null : q.Expr(rt.AuthorizesWhen, bound)
+                    };
+                    if (AorgSourceMap.Get(rt) is { } span) AorgSourceMap.Record(qualifiedRt, span);
+                    roleTasks.Add(qualifiedRt);
+                }
                 foreach (var p in lib.Policies)
                 {
                     var remappedRules = p.Rules.Select(rule => rule is DenyAgentToolRule dat
@@ -308,6 +329,7 @@ public sealed class AorgParser
                          .Concat(lib.Judges.Select(j => j.Name))
                          .Concat(lib.Decisions.Select(d => d.Name))
                          .Concat(lib.Roles.Select(r => r.Name))
+                         .Concat(lib.RoleTasks.Select(rt => rt.Name))
                          .Concat(lib.Policies.Select(p => p.Name))
                          .Concat(lib.Skills.Select(s => s.Name)))
                 _localNames.Add(n);
@@ -424,6 +446,7 @@ public sealed class AorgParser
         var judges = new List<JudgeDecl>();
         var decisions = new List<DecisionDecl>();
         var roles = new List<RoleDecl>();
+        var roleTasks = new List<RoleTaskDecl>();
         var actors = new List<ActorDecl>();
         var agents = new List<AgentDecl>();
         var policies = new List<PolicyDecl>();
@@ -436,7 +459,7 @@ public sealed class AorgParser
         var migrations = new List<MigrateDecl>();
         var skills = new List<SkillDecl>();
 
-        ResolveImportsInto(imports, enums, msgs, tools, externs, judges, decisions, roles, policies, skills);
+        ResolveImportsInto(imports, enums, msgs, tools, externs, judges, decisions, roles, roleTasks, policies, skills);
 
         while (Peek().Text != "}" && Peek().Kind != "EOF")
         {
@@ -451,6 +474,7 @@ public sealed class AorgParser
                 case "judge": judges.Add(ParseJudge()); break;
                 case "decision": { var t0 = Peek(); decisions.Add(Mark(ParseDecision(), t0)); break; }
                 case "role": { var t0 = Peek(); roles.Add(Mark(ParseRole(), t0)); break; }
+                case "role_task": { var t0 = Peek(); roleTasks.Add(Mark(ParseRoleTask(), t0)); break; }
                 case "stateless":
                 case "reentrant":
                 case "actor": actors.Add(ParseActor()); break;
@@ -468,7 +492,7 @@ public sealed class AorgParser
                 case "migrate": migrations.Add(ParseMigrate()); break;
                 case "domain":
                     var start = Peek();
-                    var dom = ParseDomain(enums, msgs, tools, externs, memories, groups, judges, decisions, roles, actors, agents, policies, budgets, skills);
+                    var dom = ParseDomain(enums, msgs, tools, externs, memories, groups, judges, decisions, roles, roleTasks, actors, agents, policies, budgets, skills);
                     domains.Add(Mark(dom, start));
                     break;
                 default:
@@ -480,6 +504,7 @@ public sealed class AorgParser
         CheckNoDuplicates("tool", tools.Select(t => t.Name));
         CheckNoDuplicates("skill", skills.Select(s => s.Name));
         CheckNoDuplicates("msg", msgs.Select(m => m.Name));
+        CheckNoDuplicates("role_task", roleTasks.Select(rt => rt.Name));
 
         return new OrgSpec(
             name, version, enums, msgs, tools, memories, groups, judges, decisions, roles, actors, agents, policies, verifies,
@@ -488,7 +513,8 @@ public sealed class AorgParser
             budgets.Count > 0 ? budgets : null,
             domains.Count > 0 ? domains : null,
             worlds.Count > 0 ? worlds : null,
-            migrations.Count > 0 ? migrations : null) { Assurance = assurance };
+            migrations.Count > 0 ? migrations : null,
+            roleTasks.Count > 0 ? roleTasks : null) { Assurance = assurance };
     }
 
     private AssuranceDecl ParseAssurance()
@@ -887,7 +913,7 @@ public sealed class AorgParser
         Expect("role");
         var name = ExpectIdent();
         Expect("{");
-        var timeoutAction = "default_reject";
+        var timeoutAction = "expire";
         string? escalateTarget = null;
         string? slaDuration = null;
         while (Peek().Text != "}")
@@ -906,7 +932,7 @@ public sealed class AorgParser
                 if (act == "escalate")
                 {
                     Expect("(");
-                    escalateTarget = ExpectIdent();
+                    escalateTarget = ExpectQualifiedIdent();
                     Expect(")");
                 }
             }
@@ -921,6 +947,55 @@ public sealed class AorgParser
         }
         Expect("}");
         return new RoleDecl(name, timeoutAction, escalateTarget, slaDuration);
+    }
+
+    private RoleTaskDecl ParseRoleTask()
+    {
+        Expect("role_task");
+        var name = ExpectIdent();
+        var pars = Peek().Text == "(" ? ParseParamList() : [];
+        Expect("{");
+        var prompt = "";
+        var responseFields = new List<RoleTaskResponseFieldDecl>();
+        Expr? authorizesWhen = null;
+
+        while (Peek().Text != "}" && Peek().Kind != "EOF")
+        {
+            if (Match("prompt"))
+            {
+                Expect(":");
+                prompt = ExpectString();
+            }
+            else if (Match("response"))
+            {
+                Expect("{");
+                while (Peek().Text != "}" && Peek().Kind != "EOF")
+                {
+                    bool isOptional = Match("optional");
+                    var fname = ExpectIdent();
+                    Expect(":");
+                    var ftype = ParseTypeName();
+                    Expr? defVal = null;
+                    if (Match("="))
+                        defVal = ParseExpr();
+                    responseFields.Add(new RoleTaskResponseFieldDecl(fname, ftype, isOptional, defVal));
+                    Match(",");
+                }
+                Expect("}");
+            }
+            else if (Match("authorizes"))
+            {
+                Expect("when");
+                authorizesWhen = ParseExpr();
+            }
+            else
+            {
+                throw new FormatException($"Line {Peek().Line}: Unexpected field '{Peek().Text}' inside role_task '{name}'.");
+            }
+            Match(",");
+        }
+        Expect("}");
+        return new RoleTaskDecl(name, pars, prompt, responseFields, authorizesWhen);
     }
 
     private void SkipBalancedBlock()
@@ -1024,14 +1099,39 @@ public sealed class AorgParser
                         HandlerKind: "reminder",
                         IsReentrant: handlerReentrant || isReentrant));
                 }
+                else if (Match("timeout"))
+                {
+                    string pName = "_timeout";
+                    string taskName;
+                    if (Peek(1).Text == ":")
+                    {
+                        pName = ExpectIdent();
+                        Expect(":");
+                        taskName = ExpectQualifiedIdent();
+                    }
+                    else
+                    {
+                        taskName = ExpectQualifiedIdent();
+                    }
+                    Expect("{");
+                    var body = ParseActorStmts();
+                    Expect("}");
+                    handlers.Add(new ActorHandler(
+                        pName,
+                        OrgStepKernel.RoleTaskTimeoutMsgType(taskName),
+                        [OrgStepKernel.RoleTaskTimeoutSender],
+                        body,
+                        HandlerKind: "role_task_timeout",
+                        IsReentrant: handlerReentrant || isReentrant));
+                }
                 else
                 {
                     var pName = ExpectIdent();
                     Expect(":");
-                    var msgType = ExpectIdent();
+                    var msgType = ExpectQualifiedIdent();
                     Expect("from");
-                    var sources = new List<string> { ExpectIdent() };
-                    while (Match("|")) sources.Add(ExpectIdent());
+                    var sources = new List<string> { ExpectQualifiedIdent() };
+                    while (Match("|")) sources.Add(ExpectQualifiedIdent());
                     Expect("{");
                     var body = ParseActorStmts();
                     Expect("}");
@@ -1170,12 +1270,15 @@ public sealed class AorgParser
                 while (Match(",")) targets.Add(ExpectIdent());
                 list.Add(new EmitStmt(msgType, args, targets));
             }
-            else if (Match("request_approval"))
+            else if (Peek().Text == "assign" && Peek(1).Text is not ("=" or "+="))
             {
+                Expect("assign");
+                var taskName = ExpectQualifiedIdent();
+                var args = Peek().Text == "(" ? ParseArgExprList() : [];
+                Expect("->");
                 var rolesExpr = ParseExpr();
-                Expect("on_hash");
-                var hashExpr = ParseExpr();
-                list.Add(new RequestApprovalStmt(rolesExpr, hashExpr));
+                Expr? hashExpr = Match("on_hash") ? ParseExpr() : null;
+                list.Add(new AssignRoleTaskStmt(taskName, args, rolesExpr, hashExpr));
             }
             else if (Match("escalate"))
             {
@@ -1558,6 +1661,7 @@ public sealed class AorgParser
         List<JudgeDecl> judges,
         List<DecisionDecl> decisions,
         List<RoleDecl> roles,
+        List<RoleTaskDecl> roleTasks,
         List<ActorDecl> actors,
         List<AgentDecl> agents,
         List<PolicyDecl> policies,
@@ -1621,6 +1725,7 @@ public sealed class AorgParser
             MergeUnique(judges, sub.Judges, x => x.Name);
             MergeUnique(decisions, sub.Decisions, x => x.Name);
             MergeUnique(roles, sub.Roles, x => x.Name);
+            MergeUnique(roleTasks, sub.RoleTaskDecls, x => x.Name);
             MergeUnique(actors, sub.Actors, x => x.Name);
             MergeUnique(agents, sub.Agents, x => x.Name);
             MergeUnique(policies, sub.Policies, x => x.Name);
@@ -1704,8 +1809,8 @@ public sealed class AorgParser
         Expect("{");
         int arrivals = 100;
         int seed = 42;
-        double judgeMean = 120.0, judgeStd = 30.0, apprLatMin = 15.0;
-        var approvalRates = new Dictionary<string, double>(StringComparer.Ordinal);
+        double judgeMean = 120.0, judgeStd = 30.0, taskLatMin = 15.0;
+        var roleTaskRates = new Dictionary<string, double>(StringComparer.Ordinal);
         var profiles = new List<WorldProfileDecl>();
 
         while (Peek().Text != "}" && Peek().Kind != "EOF")
@@ -1718,17 +1823,17 @@ public sealed class AorgParser
                 if (Match("normal")) { Expect("("); judgeMean = double.Parse(Next().Text, CultureInfo.InvariantCulture); Expect(","); judgeStd = double.Parse(Next().Text, CultureInfo.InvariantCulture); Expect(")"); }
                 else judgeMean = double.Parse(Next().Text, CultureInfo.InvariantCulture);
             }
-            else if (Match("approval_latency_min"))
+            else if (Match("role_task_latency_min"))
             {
                 Expect(":");
-                if (Match("exp") || Match("normal")) { Expect("("); apprLatMin = double.Parse(Next().Text, CultureInfo.InvariantCulture); if (Match(",")) Next(); Expect(")"); }
-                else apprLatMin = double.Parse(Next().Text, CultureInfo.InvariantCulture);
+                if (Match("exp") || Match("normal")) { Expect("("); taskLatMin = double.Parse(Next().Text, CultureInfo.InvariantCulture); if (Match(",")) Next(); Expect(")"); }
+                else taskLatMin = double.Parse(Next().Text, CultureInfo.InvariantCulture);
             }
-            else if (Match("approval_rate"))
+            else if (Match("role_task_rate"))
             {
                 var role = ExpectIdent();
                 Expect(":");
-                approvalRates[role] = double.Parse(Next().Text, CultureInfo.InvariantCulture);
+                roleTaskRates[role] = double.Parse(Next().Text, CultureInfo.InvariantCulture);
             }
             else if (Match("profile"))
             {
@@ -1793,7 +1898,7 @@ public sealed class AorgParser
             Match(",");
         }
         Expect("}");
-        return new WorldDecl(name, arrivals, seed, profiles, judgeMean, judgeStd, approvalRates.Count > 0 ? approvalRates : null, apprLatMin);
+        return new WorldDecl(name, arrivals, seed, profiles, judgeMean, judgeStd, roleTaskRates.Count > 0 ? roleTaskRates : null, taskLatMin);
     }
 
     private MigrateDecl ParseMigrate()

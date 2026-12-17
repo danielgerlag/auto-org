@@ -10,6 +10,8 @@ class SimpleSupportDeskNames:
         SupportAgent = "SupportAgent"
     class Roles:
         Manager = "Manager"
+    class RoleTasks:
+        ApproveRefund = "ApproveRefund"
     class Memories:
         SupportPolicy = "SupportPolicy"
         FaqLessons = "FaqLessons"
@@ -29,15 +31,18 @@ class DraftResolution(TypedDict):
     reply: str
     refund_usd: int
 
-class ApprovalGranted(TypedDict):
-    ticket_id: str
-    role: str
-    payload_hash: str
-
 class TicketResolved(TypedDict):
     ticket_id: str
     reply: str
     refund_usd: int
+
+class ApproveRefundContext(TypedDict):
+    ticket_id: str
+    amount_usd: int
+
+class ApproveRefundResponse(TypedDict):
+    approved: bool
+    reason: str
 
 class PaymentApiTool(Protocol):
     async def issue_refund(self, ctx: OrgCallContext, ticket_id: str, amount_usd: int) -> str: ...

@@ -18,7 +18,7 @@ public sealed class LibrarySkillAndDeclarativeToolTests
             File.WriteAllText(Path.Combine(tmp, "sec.aorg"), """
                 lib SecLib version "1.0.0" {
                   enum Risk { Low, High }
-                  role TechLead { sla: 8h on_timeout -> default_reject }
+                  role TechLead { sla: 8h on_timeout -> expire }
                   decision Signoffs(risk: Risk) -> Set<Role> by table(unique) {
                     when risk == Low  => {}
                     when risk == High => {TechLead}
@@ -84,7 +84,7 @@ public sealed class LibrarySkillAndDeclarativeToolTests
 
                 org DemoOrg version "1.0.0" {
                   msg Go(id: Id, url: Str)
-                  role Ops { sla: 1h on_timeout -> default_reject }
+                  role Ops { sla: 1h on_timeout -> expire }
                   agent Worker {
                     harness { model: tier("m"), max_turns: 4 }
                     skills: [pw.CaptureGuide]
@@ -154,7 +154,7 @@ public sealed class LibrarySkillAndDeclarativeToolTests
             var badSpec = AorgParser.Parse("""
                 org MissingSkill version "1.0.0" {
                   msg Go(id: Id)
-                  role Ops { sla: 1h on_timeout -> default_reject }
+                  role Ops { sla: 1h on_timeout -> expire }
                   agent Worker {
                     harness { model: tier("m"), max_turns: 2 }
                     skills: [GhostSkill]
@@ -259,7 +259,7 @@ public sealed class LibrarySkillAndDeclarativeToolTests
 
                 org RemoteStudio version "1.0.0" {
                   msg Go(id: Id)
-                  role Ops { sla: 1h on_timeout -> default_reject }
+                  role Ops { sla: 1h on_timeout -> expire }
                   skill SecReview {
                     source: "{{httpsSkillUri}}"
                   }

@@ -37,7 +37,7 @@ public sealed class BuiltApplianceServer : IAsyncDisposable
 {
     public required WebApplication App { get; init; }
     public OrgFabricEngine? Engine { get; init; }
-    public required InteractiveApprovalBroker ApprovalBroker { get; init; }
+    public required InteractiveRoleTaskBroker RoleTaskBroker { get; init; }
     public OrgClusterRouter? Router { get; init; }
     public Func<CancellationToken, Task<(bool Reloaded, string Detail)>>? TryReloadSpecAsync { get; init; }
     /// <summary>The durable ingress inbox when `[ingress] inbox` is enabled (fabric appliance and Orleans; API mode keeps one per mounted org).</summary>
@@ -127,48 +127,49 @@ public static class ApplianceHostBuilder
         }
 
         var serverCfg = config.ServerBinding;
-        var approvalMode = (options.ApprovalModeOverride
-            ?? serverCfg?.ApprovalMode
+        var roleTaskMode = (options.RoleTaskModeOverride
+            ?? serverCfg?.RoleTaskMode
             ?? "deferred").ToLowerInvariant();
 
-        SignedApprovalVerifier? approvalVerifier = !string.IsNullOrWhiteSpace(serverCfg?.ApprovalHmacSecret)
-            ? new SignedApprovalVerifier(
+        SignedRoleTaskVerifier? roleTaskVerifier = !string.IsNullOrWhiteSpace(serverCfg?.RoleTaskHmacSecret)
+            ? new SignedRoleTaskVerifier(
                 bundle.Spec.Name,
-                serverCfg.ApprovalHmacSecret,
-                serverCfg.ApprovalRolePrincipals?.ToDictionary(kv => kv.Key, kv => (IEnumerable<string>)kv.Value, StringComparer.Ordinal),
-                consumedSignatures: ApprovalSignatureLedgers.Create(config, bundle.Spec.Name))
+                serverCfg.RoleTaskHmacSecret,
+                serverCfg.RolePrincipals?.ToDictionary(kv => kv.Key, kv => (IEnumerable<string>)kv.Value, StringComparer.Ordinal),
+                consumedSignatures: RoleTaskSignatureLedgers.Create(config, bundle.Spec.Name))
             : null;
 
-        var approvalBroker = new InteractiveApprovalBroker { InteractiveMode = approvalMode == "interactive" };
-        WebhookHumanApprovalBroker? webhookBroker = null;
-        DeferredApprovalInbox? deferredInbox = null;
-        IHumanApprovalHandler approvalHandler;
-        switch (approvalMode)
+        var roleTaskBroker = new InteractiveRoleTaskBroker { InteractiveMode = roleTaskMode == "interactive" };
+        WebhookRoleTaskBroker? webhookBroker = null;
+        DeferredRoleTaskInbox? deferredInbox = null;
+        IRoleTaskHandler roleTaskHandler;
+        switch (roleTaskMode)
         {
             case "auto":
-                approvalHandler = new AutoApproveHumanHandler();
+                roleTaskHandler = new AutoRespondRoleTaskHandler(bundle.Spec);
                 break;
             case "interactive":
-                approvalHandler = approvalBroker;
+                roleTaskHandler = roleTaskBroker;
                 break;
             case "deferred":
-                deferredInbox = DeferredApprovalInbox.Create(config, bundle.Spec.Name, roles: bundle.Spec.Roles);
-                approvalHandler = deferredInbox;
+                deferredInbox = DeferredRoleTaskInbox.Create(config, bundle.Spec.Name, roles: bundle.Spec.Roles);
+                roleTaskHandler = deferredInbox;
                 break;
             case "webhook":
-                if (string.IsNullOrWhiteSpace(serverCfg?.ApprovalWebhookUrl))
-                    throw new InvalidOperationException("--approvals webhook requires [server].approval_webhook_url in bindings.");
-                if (approvalVerifier is null)
-                    throw new InvalidOperationException("--approvals webhook requires [server].approval_hmac_secret in bindings.");
-                webhookBroker = new WebhookHumanApprovalBroker(
-                    approvalVerifier,
-                    serverCfg.ApprovalWebhookUrl,
+                if (string.IsNullOrWhiteSpace(serverCfg?.RoleTaskWebhookUrl))
+                    throw new InvalidOperationException("--role-tasks webhook requires [server].role_task_webhook_url in bindings.");
+                if (roleTaskVerifier is null)
+                    throw new InvalidOperationException("--role-tasks webhook requires [server].role_task_hmac_secret in bindings.");
+                webhookBroker = new WebhookRoleTaskBroker(
+                    roleTaskVerifier,
+                    serverCfg.RoleTaskWebhookUrl,
                     timeout: TimeSpan.FromMinutes(10),
-                    roles: bundle.Spec.Roles);
-                approvalHandler = webhookBroker;
+                    roles: bundle.Spec.Roles,
+                    spec: bundle.Spec);
+                roleTaskHandler = webhookBroker;
                 break;
             default:
-                throw new ArgumentException($"Unsupported --approvals '{approvalMode}'. Expected interactive|auto|deferred|webhook.");
+                throw new ArgumentException($"Unsupported --role-tasks '{roleTaskMode}'. Expected interactive|auto|deferred|webhook.");
         }
 
         if (options.Port < 1 || options.Port > 65535)
@@ -186,7 +187,7 @@ public static class ApplianceHostBuilder
         foreach (var t in tools)
             if (t is IDisposable d) disposables.Add(d);
         if (externs is IDisposable ed) disposables.Add(ed);
-        if (approvalHandler is IDisposable ad) disposables.Add(ad);
+        if (roleTaskHandler is IDisposable ad) disposables.Add(ad);
 
         if (config.TelemetryBinding is { } telCfg && !string.IsNullOrWhiteSpace(telCfg.OtlpEndpoint))
         {
@@ -198,12 +199,12 @@ public static class ApplianceHostBuilder
 
         if (clusterMode == "orleans")
         {
-            return BuildOrleansAppliance(builder, options, bundle, config, security, tools, externs, approvalBroker, approvalMode, approvalVerifier, disposables);
+            return BuildOrleansAppliance(builder, options, bundle, config, security, tools, externs, roleTaskBroker, roleTaskMode, roleTaskVerifier, disposables);
         }
 
         var fabric = await BuildFabricApplianceAsync(
             builder, options, bundle, rawSource, verifyReport, config, security, tools, externs,
-            approvalBroker, webhookBroker, deferredInbox, approvalHandler, approvalVerifier, clusterMode == "rendezvous", disposables, ct).ConfigureAwait(false);
+            roleTaskBroker, webhookBroker, deferredInbox, roleTaskHandler, roleTaskVerifier, clusterMode == "rendezvous", disposables, ct).ConfigureAwait(false);
         if (fabric.Engine is not null)
             mockSpecSource.Attach(fabric.Engine);
         return fabric;
@@ -271,11 +272,11 @@ public static class ApplianceHostBuilder
         ServerSecurityPolicy security,
         IReadOnlyList<IOrgToolAdapter> tools,
         IOrgExternDispatcher? externs,
-        InteractiveApprovalBroker approvalBroker,
-        WebhookHumanApprovalBroker? webhookBroker,
-        DeferredApprovalInbox? deferredInbox,
-        IHumanApprovalHandler approvalHandler,
-        SignedApprovalVerifier? approvalVerifier,
+        InteractiveRoleTaskBroker roleTaskBroker,
+        WebhookRoleTaskBroker? webhookBroker,
+        DeferredRoleTaskInbox? deferredInbox,
+        IRoleTaskHandler roleTaskHandler,
+        SignedRoleTaskVerifier? roleTaskVerifier,
         bool rendezvousEnabled,
         List<IDisposable> disposables,
         CancellationToken ct)
@@ -284,16 +285,19 @@ public static class ApplianceHostBuilder
         security.ConfigureMiddleware(app, options);
         var ingressBinding = config.IngressBinding ?? IngressBindingEntry.Default;
         var inboxEnabled = InboxStoreFactory.IsEnabled(ingressBinding, config.ActorBinding);
-        var engine = new OrgFabricEngine(bundle, options.EffectiveProofPolicy, config, tools, approvalHandler, externs, proofTrust: options.BuildProofTrust());
+        var engine = new OrgFabricEngine(bundle, options.EffectiveProofPolicy, config, tools, roleTaskHandler, externs, proofTrust: options.BuildProofTrust());
         if (deferredInbox is not null)
         {
-            deferredInbox.OnTimeout = ev => engine.RecordApprovalSlaTimeout(
-                ev.ExpiredGate.CorrelationId,
-                ev.ExpiredGate.ActorName,
-                ev.ExpiredGate.ActorKey,
-                ev.ExpiredGate.RoleName,
-                ev.ExpiredGate.BoundHash,
-                ev.EscalatedGate?.RoleName);
+            deferredInbox.OnTimeoutAsync = (ev, ct) => engine.RecordRoleTaskSlaTimeoutAsync(
+                ev.ExpiredTask.CorrelationId,
+                ev.ExpiredTask.ActorName,
+                ev.ExpiredTask.ActorKey,
+                ev.ExpiredTask.RoleName,
+                ev.ExpiredTask.TaskName,
+                ev.ExpiredTask.BoundHash,
+                ev.EscalatedTask?.RoleName,
+                $"rtto_{ev.ExpiredTask.TaskId}",
+                ct);
         }
 
         IngressInbox? inbox = null;
@@ -379,7 +383,7 @@ public static class ApplianceHostBuilder
         if (deferredInbox is not null)
         {
             var slaStopping = app.Lifetime.ApplicationStopping;
-            _ = Task.Run(() => DeferredApprovalInbox.RunDecisionRecoveryAsync(
+            _ = Task.Run(() => DeferredRoleTaskInbox.RunResponseRecoveryAsync(
                 () => [(deferredInbox, engine)], slaStopping));
             _ = Task.Run(async () =>
             {
@@ -759,7 +763,7 @@ public static class ApplianceHostBuilder
             return Results.Json(new { ok = true, storeName, action, promoted = count });
         });
 
-        app.MapGet("/v1/approvals/pending", async (HttpContext ctx, CancellationToken reqCt) =>
+        app.MapGet("/v1/role-tasks/pending", async (HttpContext ctx, CancellationToken reqCt) =>
         {
             if (!security.AuthorizeRead(ctx))
                 return Results.Json(new { ok = false, error = "Unauthorized." }, statusCode: 401);
@@ -770,12 +774,15 @@ public static class ApplianceHostBuilder
                     mode = "webhook",
                     pending = webhookBroker.ListPending().Select(r => new
                     {
-                        requestId = r.GateId,
+                        taskId = r.GateId,
                         correlationId = r.CorrelationId,
                         actorName = r.ActorName,
                         actorKey = r.ActorKey,
                         roleName = r.RoleName,
+                        taskName = r.TaskName,
                         boundHash = r.BoundHash,
+                        contextArgs = r.ContextArgs,
+                        schema = r.Schema,
                         actorStateSnapshot = r.ActorStateSnapshot,
                         expiresAt = r.ExpiresAt
                     })
@@ -790,91 +797,103 @@ public static class ApplianceHostBuilder
                     interactive = false,
                     pending = parked.Select(r => new
                     {
-                        r.RequestId,
+                        r.TaskId,
                         r.CorrelationId,
                         r.ActorName,
                         r.ActorKey,
                         r.RoleName,
+                        r.TaskName,
                         r.BoundHash,
+                        r.ContextArgs,
+                        r.Schema,
                         r.ActorStateSnapshot,
                         r.RequestedAt,
                         r.ExpiresAt,
-                        r.Resolving,
-                        r.ClaimedDecision
+                        r.Resolving
                     })
                 });
             }
             return Results.Json(new
             {
-                mode = approvalBroker.InteractiveMode ? "interactive" : "deferred",
-                interactive = approvalBroker.InteractiveMode,
-                pending = approvalBroker.GetPending()
+                mode = roleTaskBroker.InteractiveMode ? "interactive" : "deferred",
+                interactive = roleTaskBroker.InteractiveMode,
+                pending = roleTaskBroker.GetPending()
             });
         });
 
-        async Task<IResult> HandleApprovalDecisionAsync(string? requestId, HttpContext ctx)
+        async Task<IResult> HandleRoleTaskResponseAsync(string? taskId, HttpContext ctx)
         {
             using var reader = new StreamReader(ctx.Request.Body, Encoding.UTF8);
             var rawBody = await reader.ReadToEndAsync(ctx.RequestAborted);
             if (!ServerJsonHelpers.TryParseJsonObject(rawBody, out var obj, out var parseErr))
                 return Results.Json(new { resolved = false, error = parseErr }, statusCode: 400);
 
-            bool approved = obj!["approved"] is null || obj["approved"]!.GetValue<bool>();
-            string principal = obj["principal"]?.GetValue<string>() is { Length: > 0 } p ? p : "operator@local";
-            string reason = obj["reason"]?.GetValue<string>() is { Length: > 0 } r ? r : (approved ? "Approved via aorg-server" : "Rejected via aorg-server");
+            string principal = obj!["principal"]?.GetValue<string>() is { Length: > 0 } p ? p : "operator@local";
+            string? reason = obj["reason"]?.GetValue<string>();
             string sig = obj["signatureHex"]?.GetValue<string>() ?? "";
+            var rawResponse = RoleTaskResponseBinding.ReadResponseObject(obj);
+            var expiresAtUnix = RoleTaskResponseBinding.ExpiresAt(obj);
 
             if (webhookBroker is not null)
-                return WebhookApprovalDecisions.SubmitWebhookDecision(webhookBroker, requestId, obj, principal, approved, reason, sig);
+                return WebhookRoleTaskResponses.SubmitWebhookResponse(webhookBroker, engine.ActiveBundle.Spec, taskId, obj, principal, reason, sig);
 
-            if (string.IsNullOrWhiteSpace(requestId))
-                return Results.Json(new { resolved = false, error = "Missing requestId." }, statusCode: 400);
+            if (string.IsNullOrWhiteSpace(taskId))
+                return Results.Json(new { resolved = false, error = "Missing taskId." }, statusCode: 400);
 
-            if (approvalVerifier is null)
+            if (roleTaskVerifier is null)
             {
-                var denied = security.UnsignedApprovalFailure(ctx);
+                var denied = security.UnsignedRoleTaskFailure(ctx);
                 if (denied is not null)
                     return denied;
             }
 
-            if (deferredInbox is not null && approvalBroker.GetPending().All(x => x.RequestId != requestId))
+            if (deferredInbox is not null && roleTaskBroker.GetPending().All(x => x.TaskId != taskId))
             {
-                return await deferredInbox.DecideAsync(
-                    engine, requestId, approved, principal, reason, sig, approvalVerifier, security, ctx, options.PodIp, ctx.RequestAborted,
-                    ApprovalDecisionBinding.ExpiresAt(obj));
+                return await deferredInbox.RespondAsync(
+                    engine, taskId, rawResponse, principal, reason, sig, expiresAtUnix, roleTaskVerifier, security, ctx, options.PodIp, ctx.RequestAborted);
             }
 
-            var pendingUi = approvalBroker.GetPending().FirstOrDefault(x => x.RequestId == requestId);
-            if (pendingUi is null) return Results.NotFound(new { resolved = false, error = "Pending approval not found." });
+            var pendingUi = roleTaskBroker.GetPending().FirstOrDefault(x => x.TaskId == taskId);
+            if (pendingUi is null) return Results.NotFound(new { resolved = false, error = "Pending role task not found." });
 
-            // Allow verified OIDC/Entra JWT callers to approve directly via JWT role/principal claims!
+            var activeSpec = engine.ActiveBundle.Spec;
+            var taskDecl = activeSpec.RoleTaskDecls.FirstOrDefault(t => t.Name == pendingUi.TaskName);
+            if (taskDecl is null)
+                return Results.Json(new { resolved = false, error = $"Unknown role_task '{pendingUi.TaskName}'." }, statusCode: 400);
+            if (!RoleTaskCodec.TryValidateResponse(activeSpec, taskDecl, rawResponse, out var validated, out var verr))
+                return Results.Json(new { resolved = false, error = verr }, statusCode: 400);
+            var respSha = RoleTaskCodec.ComputeResponseSha256(taskDecl, validated);
+            var suppliedSha = obj["responseSha256"]?.GetValue<string>();
+            if (!string.IsNullOrWhiteSpace(suppliedSha) && !string.Equals(suppliedSha, respSha, StringComparison.OrdinalIgnoreCase))
+                return Results.Json(new { resolved = false, error = "Response payload does not match responseSha256." }, statusCode: 400);
+
             if (security.JwtEnabled && ctx.User.Identity?.IsAuthenticated == true && string.IsNullOrWhiteSpace(sig))
             {
-                if (!security.TryAuthorizeJwtApproval(ctx, pendingUi.RoleName, out var jwtPrincipal, out var jwtErr))
+                if (!security.TryAuthorizeJwtRoleTask(ctx, pendingUi.RoleName, out var jwtPrincipal, out var jwtErr))
                     return Results.Json(new { resolved = false, error = jwtErr }, statusCode: 403);
                 principal = jwtPrincipal;
             }
-            else if (approvalVerifier is not null)
+            else if (roleTaskVerifier is not null)
             {
-                var decision = ApprovalDecisionBinding.Bind(new SignedApprovalDecision(
-                    pendingUi.CorrelationId, pendingUi.ActorName, pendingUi.RoleName,
-                    pendingUi.BoundHash, principal, approved, reason, sig), obj, requestId, pendingUi.ActorKey);
-                if (!approvalVerifier.TryAccept(decision, out var err, out var reused))
+                var submission = new SignedRoleTaskResponse(
+                    pendingUi.CorrelationId, pendingUi.ActorName, pendingUi.ActorKey, pendingUi.RoleName, pendingUi.TaskName,
+                    pendingUi.BoundHash, taskId, principal, validated, respSha, expiresAtUnix, sig, reason);
+                if (!roleTaskVerifier.TryAccept(submission, out var err, out var reused))
                     return Results.Json(new { resolved = false, error = err }, statusCode: reused ? 409 : 403);
             }
             else if (security.JwtEnabled)
             {
-                return Results.Json(new { resolved = false, error = "Bearer JWT authentication is required to decide approvals." }, statusCode: 401);
+                return Results.Json(new { resolved = false, error = "Bearer JWT authentication is required to respond to role tasks." }, statusCode: 401);
             }
 
-            bool ok = approvalBroker.TryResolve(requestId, approved, principal, reason);
+            bool ok = roleTaskBroker.TryResolve(taskId, validated, principal, reason);
             return ok
-                ? Results.Json(new { resolved = true, applied = true, approved, ingressPod = options.PodIp })
+                ? Results.Json(new { resolved = true, applied = true, taskId, response = validated, ingressPod = options.PodIp })
                 : Results.NotFound(new { resolved = false, applied = false });
         }
 
-        app.MapPost("/v1/approvals/{requestId}/decide", (string requestId, HttpContext ctx) => HandleApprovalDecisionAsync(requestId, ctx));
-        app.MapPost("/v1/approvals/callback", (Delegate)((HttpContext ctx) => HandleApprovalDecisionAsync(null, ctx)));
+        app.MapPost("/v1/role-tasks/{taskId}/respond", (string taskId, HttpContext ctx) => HandleRoleTaskResponseAsync(taskId, ctx));
+        app.MapPost("/v1/role-tasks/callback", (Delegate)((HttpContext ctx) => HandleRoleTaskResponseAsync(null, ctx)));
 
         app.MapGet("/v1/flights", (HttpContext ctx) =>
             !security.AuthorizeRead(ctx)
@@ -916,21 +935,21 @@ public static class ApplianceHostBuilder
                 CounterexampleDemoReport: null,
                 Engine: engine,
                 FoundryConfig: config,
-                ApprovalBroker: approvalBroker,
+                RoleTaskBroker: roleTaskBroker,
                 PresetScenarios: [],
                 Port: options.Port,
                 GetRawAorgSource: () => Volatile.Read(ref latestRawSource),
                 AuthorizeWrite: IsAuthorizedWrite,
-                ApprovalVerifier: approvalVerifier,
+                RoleTaskVerifier: roleTaskVerifier,
                 AuthorizeRead: security.ReadAuthRequired ? security.AuthorizeRead : null,
-                AuthorizeUnsignedApproval: security.AuthorizeUnsignedApproval,
+                AuthorizeUnsignedRoleTask: security.AuthorizeUnsignedRoleTask,
                 LoginPath: security.HasAdminApiKey ? "/ui/login" : null,
                 SseHeartbeatInterval: options.SseHeartbeatInterval,
                 Inbox: inbox);
             security.MapUiLogin(app);
             AutoOrgVisualizerHost.MapVisualizerEndpoints(app, vizOpts, uiPath: "/ui");
             MissionHost.Map(app, "appliance", options.ClusterMode.ToLowerInvariant(), options.PodIp,
-                ["bootstrap", "dispatch", "ring", "health", "approvals", "state", "stateKeys", "flights", "correlations", "telemetry", "memories", "stream",
+                ["bootstrap", "dispatch", "ring", "health", "roleTasks", "state", "stateKeys", "flights", "correlations", "telemetry", "memories", "stream",
                     .. inbox is null ? Array.Empty<string>() : ["inbox"],
                     .. KubernetesScale.MapIfConfigured(app, security)], security.AuthorizeRead, vizOpts.LoginPath,
                 authorizeMutation: security.AuthorizeControlPlaneMutation);
@@ -951,7 +970,7 @@ public static class ApplianceHostBuilder
         {
             App = app,
             Engine = engine,
-            ApprovalBroker = approvalBroker,
+            RoleTaskBroker = roleTaskBroker,
             Router = router,
             TryReloadSpecAsync = TryReloadSpecAsync,
             Inbox = inbox
@@ -968,22 +987,22 @@ public static class ApplianceHostBuilder
         ServerSecurityPolicy security,
         IReadOnlyList<IOrgToolAdapter> tools,
         IOrgExternDispatcher? externs,
-        InteractiveApprovalBroker approvalBroker,
-        string approvalMode,
-        SignedApprovalVerifier? approvalVerifier,
+        InteractiveRoleTaskBroker roleTaskBroker,
+        string roleTaskMode,
+        SignedRoleTaskVerifier? roleTaskVerifier,
         List<IDisposable> disposables)
     {
         if (options.Watch)
             throw new NotSupportedException("--watch is not supported with --cluster orleans (use rolling deploys or OrgActorGrain.MigrateStateAsync).");
-        if (approvalMode == "webhook" && HasApprovalGates(bundle.Spec))
-            throw new NotSupportedException("--approvals webhook is not supported with --cluster orleans; use --approvals deferred (GET /v1/approvals/pending, POST /v1/approvals/{requestId}/decide).");
+        if (roleTaskMode == "webhook" && HasRoleTaskAssignments(bundle.Spec))
+            throw new NotSupportedException("--role-tasks webhook is not supported with --cluster orleans; use --role-tasks deferred (GET /v1/role-tasks/pending, POST /v1/role-tasks/{taskId}/respond).");
 
         var engine = new OrgFabricEngine(
             bundle,
             options.EffectiveProofPolicy,
             config,
             tools,
-            approvalBroker,
+            roleTaskBroker,
             externs,
             actorStateStore: new InMemoryActorStateStore(),
             reminderStore: new InMemoryReminderStore(),
@@ -1002,8 +1021,8 @@ public static class ApplianceHostBuilder
         builder.Services.AddSingleton(bundle);
         builder.Services.AddSingleton(memory);
         builder.Services.AddSingleton(sp =>
-            new OrleansApprovalGateway(bundle, sp.GetRequiredService<IGrainFactory>(), config, autoApprove: approvalMode == "auto"));
-        builder.Services.AddSingleton<IOrleansApprovalDeliverer>(sp => sp.GetRequiredService<OrleansApprovalGateway>());
+            new OrleansRoleTaskGateway(bundle, sp.GetRequiredService<IGrainFactory>(), config, autoRespond: roleTaskMode == "auto"));
+        builder.Services.AddSingleton<IOrleansRoleTaskDeliverer>(sp => sp.GetRequiredService<OrleansRoleTaskGateway>());
 
         // Durable ingress inbox on lane/receipt/scope grains. Agent targets still run in this silo's engine.
         var inboxBinding = (config.IngressBinding ?? IngressBindingEntry.Default) is { InboxEnabled: true } ib ? ib : null;
@@ -1023,7 +1042,7 @@ public static class ApplianceHostBuilder
         }
         builder.Services.AddSingleton<IOrleansEffectHost>(sp =>
             new DeclarativeOrleansEffectHost(bundle, sp.GetRequiredService<IGrainFactory>(), tools, externs, memory, egressUrl, egressSecret, egressHttp,
-                sp.GetRequiredService<OrleansApprovalGateway>(), engine,
+                sp.GetRequiredService<OrleansRoleTaskGateway>(), engine,
                 outputLog: inboxBinding is null ? null
                     : (ev, outCt) => sp.GetRequiredService<OrleansInboxStore>().AppendOutputAsync(bundle.Spec.Name, InboxOutput.From(ev), outCt)));
 
@@ -1106,7 +1125,7 @@ public static class ApplianceHostBuilder
         {
             security.MapUiLogin(app);
             MissionHost.Map(app, "appliance", "orleans", options.PodIp,
-                ["ring", "health", "keyedState", "approvals", "memories", .. inbox is null ? Array.Empty<string>() : ["inbox"],
+                ["ring", "health", "keyedState", "roleTasks", "memories", .. inbox is null ? Array.Empty<string>() : ["inbox"],
                     .. KubernetesScale.MapIfConfigured(app, security)],
                 security.AuthorizeRead, security.HasAdminApiKey ? "/ui/login" : null,
                 authorizeMutation: security.AuthorizeControlPlaneMutation);
@@ -1355,17 +1374,19 @@ public static class ApplianceHostBuilder
             return Results.Json(new { ok = true, storeName, action, promoted = count });
         });
 
-        var approvalGateway = app.Services.GetRequiredService<OrleansApprovalGateway>();
-        approvalGateway.Inbox.OnTimeout = ev =>
+        var roleTaskGateway = app.Services.GetRequiredService<OrleansRoleTaskGateway>();
+        roleTaskGateway.Inbox.OnTimeout = ev =>
         {
-            engine.RecordApprovalSlaTimeout(
-                ev.ExpiredGate.CorrelationId,
-                ev.ExpiredGate.ActorName,
-                ev.ExpiredGate.ActorKey,
-                ev.ExpiredGate.RoleName,
-                ev.ExpiredGate.BoundHash,
-                ev.EscalatedGate?.RoleName);
-            _ = approvalGateway.NotifyActorTimeoutAsync(ev);
+            _ = engine.RecordRoleTaskSlaTimeoutAsync(
+                ev.ExpiredTask.CorrelationId,
+                ev.ExpiredTask.ActorName,
+                ev.ExpiredTask.ActorKey,
+                ev.ExpiredTask.RoleName,
+                ev.ExpiredTask.TaskName,
+                ev.ExpiredTask.BoundHash,
+                ev.EscalatedTask?.RoleName,
+                $"rtto_{ev.ExpiredTask.TaskId}");
+            _ = roleTaskGateway.NotifyActorTimeoutAsync(ev);
         };
         var orleansSlaStopping = app.Lifetime.ApplicationStopping;
         app.Lifetime.ApplicationStarted.Register(() =>
@@ -1377,7 +1398,7 @@ public static class ApplianceHostBuilder
                     try
                     {
                         await Task.Delay(TimeSpan.FromSeconds(1), orleansSlaStopping).ConfigureAwait(false);
-                        await approvalGateway.Inbox.SweepExpiredAsync(ct: orleansSlaStopping).ConfigureAwait(false);
+                        await roleTaskGateway.Inbox.SweepExpiredAsync(ct: orleansSlaStopping).ConfigureAwait(false);
                     }
                     catch (OperationCanceledException) { break; }
                     catch { /* retry next tick */ }
@@ -1385,55 +1406,56 @@ public static class ApplianceHostBuilder
             });
         });
 
-        app.MapGet("/v1/approvals/pending", async (HttpContext ctx, CancellationToken reqCt) =>
+        app.MapGet("/v1/role-tasks/pending", async (HttpContext ctx, CancellationToken reqCt) =>
         {
             if (!security.AuthorizeRead(ctx))
                 return Results.Json(new { ok = false, error = "Unauthorized." }, statusCode: 401);
             try
             {
-                var parked = await approvalGateway.Inbox.ListAsync(reqCt).ConfigureAwait(false);
+                var parked = await roleTaskGateway.Inbox.ListAsync(reqCt).ConfigureAwait(false);
                 return Results.Json(new
                 {
                     mode = "deferred",
                     interactive = false,
                     pending = parked.Select(r => new
                     {
-                        r.RequestId, r.CorrelationId, r.ActorName, r.ActorKey, r.RoleName, r.BoundHash, r.ActorStateSnapshot, r.RequestedAt, r.ExpiresAt, r.Resolving, r.ClaimedDecision
+                        r.TaskId, r.CorrelationId, r.ActorName, r.ActorKey, r.RoleName, r.TaskName, r.BoundHash, r.ContextArgs, r.Schema, r.ActorStateSnapshot, r.RequestedAt, r.ExpiresAt, r.Resolving
                     })
                 });
             }
-            catch (Exception ex) when (OrleansApprovalHttpErrors.IsTransientOrleansFailure(ex))
+            catch (Exception ex) when (OrleansRoleTaskHttpErrors.IsTransientOrleansFailure(ex))
             {
-                return OrleansApprovalHttpErrors.ServiceUnavailable(ctx, forDecide: false, ex);
+                return OrleansRoleTaskHttpErrors.ServiceUnavailable(ctx, forRespond: false, ex);
             }
         });
 
-        app.MapPost("/v1/approvals/{requestId}/decide", async (string requestId, HttpContext ctx) =>
+        app.MapPost("/v1/role-tasks/{taskId}/respond", async (string taskId, HttpContext ctx) =>
         {
             using var reader = new StreamReader(ctx.Request.Body, Encoding.UTF8);
             var rawBody = await reader.ReadToEndAsync(ctx.RequestAborted);
             if (!ServerJsonHelpers.TryParseJsonObject(rawBody, out var obj, out var parseErr))
                 return Results.Json(new { resolved = false, error = parseErr }, statusCode: 400);
 
-            bool approved = obj!["approved"] is null || obj["approved"]!.GetValue<bool>();
-            string principal = obj["principal"]?.GetValue<string>() is { Length: > 0 } p ? p : "operator@local";
-            string reason = obj["reason"]?.GetValue<string>() is { Length: > 0 } r ? r : (approved ? "Approved via aorg-server" : "Rejected via aorg-server");
+            string principal = obj!["principal"]?.GetValue<string>() is { Length: > 0 } p ? p : "operator@local";
+            string? reason = obj["reason"]?.GetValue<string>();
             string sig = obj["signatureHex"]?.GetValue<string>() ?? "";
-            if (approvalVerifier is null)
+            var rawResponse = RoleTaskResponseBinding.ReadResponseObject(obj);
+            var expiresAtUnix = RoleTaskResponseBinding.ExpiresAt(obj);
+            if (roleTaskVerifier is null)
             {
-                var denied = security.UnsignedApprovalFailure(ctx);
+                var denied = security.UnsignedRoleTaskFailure(ctx);
                 if (denied is not null)
                     return denied;
             }
             try
             {
-                return await approvalGateway.Inbox.DecideAsync(
-                    approvalGateway.SubmitGrantedAsync, requestId, approved, principal, reason, sig, approvalVerifier, security, ctx,
-                    options.PodIp, ctx.RequestAborted, ApprovalDecisionBinding.ExpiresAt(obj));
+                return await roleTaskGateway.Inbox.RespondAsync(
+                    bundle.Spec, roleTaskGateway.SubmitResponseAsync, taskId, rawResponse, principal, reason, sig, expiresAtUnix, roleTaskVerifier, security, ctx,
+                    options.PodIp, ctx.RequestAborted);
             }
-            catch (Exception ex) when (OrleansApprovalHttpErrors.IsTransientOrleansFailure(ex))
+            catch (Exception ex) when (OrleansRoleTaskHttpErrors.IsTransientOrleansFailure(ex))
             {
-                return OrleansApprovalHttpErrors.ServiceUnavailable(ctx, forDecide: true, ex);
+                return OrleansRoleTaskHttpErrors.ServiceUnavailable(ctx, forRespond: true, ex);
             }
         });
 
@@ -1451,7 +1473,7 @@ public static class ApplianceHostBuilder
                     ServerOpenApi.BuildDocsHtml($"aorg-server (Orleans) — {bundle.Spec.Name}", "/openapi.json"),
                     "text/html; charset=utf-8"));
 
-        var built = new BuiltApplianceServer { App = app, Engine = engine, ApprovalBroker = approvalBroker, Inbox = inbox };
+        var built = new BuiltApplianceServer { App = app, Engine = engine, RoleTaskBroker = roleTaskBroker, Inbox = inbox };
         foreach (var d in disposables) built.TrackDisposable(d);
         return built;
     }
@@ -1470,11 +1492,11 @@ public static class ApplianceHostBuilder
         }
     }
 
-    private static bool HasApprovalGates(OrgSpec spec)
+    private static bool HasRoleTaskAssignments(OrgSpec spec)
     {
         static bool Any(IEnumerable<ActorStmt> body) => body.Any(stmt => stmt switch
         {
-            RequestApprovalStmt => true,
+            AssignRoleTaskStmt => true,
             IfStmt branch => Any(branch.ThenBranch) || Any(branch.ElseBranch),
             _ => false
         });
@@ -1562,7 +1584,7 @@ internal sealed class DeclarativeOrleansEffectHost(
     string? egressUrl = null,
     string? egressSecret = null,
     HttpClient? egressHttp = null,
-    OrleansApprovalGateway? approvals = null,
+    OrleansRoleTaskGateway? roleTasks = null,
     OrgFabricEngine? agentEngine = null,
     Func<ExternalOutputEvent, CancellationToken, Task>? outputLog = null) : IOrleansEffectHost
 {
@@ -1666,15 +1688,22 @@ internal sealed class DeclarativeOrleansEffectHost(
                 agentEngine?.RecordEmitTargetRemoved(correlationId, actorName, item.TargetOrTool, item.OpOrMsgType, recordMetric: false);
                 throw new UnknownEmitTargetException(item.TargetOrTool, actorName, item.OpOrMsgType, correlationId);
 
-            case "request_approval":
-                if (approvals is null)
-                    throw new OrgConfigurationException($"No approval inbox is configured for '{item.TargetOrTool}' gate on {actorName}[{entityKey}].");
-                await approvals.ParkAsync(new HumanApprovalRequest(
+            case "assign_role_task":
+                if (roleTasks is null)
+                    throw new OrgConfigurationException($"No role task inbox is configured for '{item.TargetOrTool}' on {actorName}[{entityKey}].");
+                var pipeIdx = item.OpOrMsgType.IndexOf('|');
+                var taskName = pipeIdx >= 0 ? item.OpOrMsgType[..pipeIdx] : item.OpOrMsgType;
+                var boundHash = pipeIdx >= 0 ? item.OpOrMsgType[(pipeIdx + 1)..] : "";
+                var rtDecl = bundle.Spec.RoleTaskDecls.FirstOrDefault(t => t.Name == taskName);
+                var rtSchema = rtDecl is null ? null : RoleTaskCodec.BuildSchema(bundle.Spec, rtDecl);
+                await roleTasks.ParkAsync(new RoleTaskRequest(
                     correlationId,
                     actorName,
                     item.TargetOrTool,
-                    item.OpOrMsgType,
+                    taskName,
+                    boundHash,
                     item.ArgsJson.ToDictionary(kv => kv.Key, kv => ServerJsonHelpers.DeserializeScalar(kv.Value), StringComparer.Ordinal),
+                    rtSchema,
                     entityKey,
                     _actors.TryGetValue(actorName, out var gated) ? gated.KeyBy?.Name : null,
                     string.IsNullOrWhiteSpace(item.IdempotencyKey) ? null : item.IdempotencyKey), ct).ConfigureAwait(false);
@@ -1683,7 +1712,7 @@ internal sealed class DeclarativeOrleansEffectHost(
     }
 
     public Task RecordSlaEscalationAsync(string correlationId, string actorName, string entityKey, string roleName, string outcome, CancellationToken ct = default)
-        => approvals is null ? Task.CompletedTask : approvals.HandleReminderTimeoutAsync(correlationId, actorName, entityKey, roleName, ct);
+        => roleTasks is null ? Task.CompletedTask : roleTasks.HandleReminderTimeoutAsync(correlationId, actorName, entityKey, roleName, null, ct);
 }
 
 internal static class ServerJsonHelpers

@@ -65,7 +65,7 @@ function overview({ api, org }, record) {
   const links = [
     [map, 'Map', 'map'],
     [api.has('state') || api.has('keyedState'), 'State', 'state'],
-    [api.has('inbox') || api.has('approvals') || api.has('memories'), 'Inbox', 'inbox'],
+    [api.has('inbox') || api.has('roleTasks') || api.has('memories'), 'Inbox', 'inbox'],
     [api.has('flights'), 'Flights', 'flights'],
     [map || org.contractSha256 || org.lawSha256, 'Assurance', 'assurance'],
   ].filter(([available]) => available).map(([, label, page]) => link(label, page, org.id));

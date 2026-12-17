@@ -276,7 +276,7 @@ public sealed class InductiveProofReviewRegressionTests
               msg Go(id: Id)
               msg ApprovalGranted(id: Id, role: Str, payload_hash: Hash)
               msg Out(role: Str)
-              role Lead { sla: 4h on_timeout -> default_reject }
+              role Lead { sla: 4h on_timeout -> expire }
               actor Lead keyed_by(id: Id) {
                 state { done: Bool = false }
                 on g: Go from Ext { emit ApprovalGranted(g.id, "Intruder", "h") -> Gate }
@@ -391,7 +391,7 @@ public sealed class InductiveProofReviewRegressionTests
             org Collide2 version "1.0.0" {
               msg Go(id: Id, v: Int)
               msg Mid(id: Id, v: Int)
-              role Boss { sla: 4h on_timeout -> default_reject }
+              role Boss { sla: 4h on_timeout -> expire }
               actor P keyed_by(id: Id) {
                 state { done: Bool = false }
                 on g: Go from Ext { emit Mid(g.id, 1) -> C }
@@ -575,7 +575,7 @@ public sealed class InductiveProofReviewRegressionTests
         const string src = """
             org Members version "1.0.0" {
               msg Go(id: Id)
-              role Boss { sla: 4h on_timeout -> default_reject }
+              role Boss { sla: 4h on_timeout -> expire }
               actor P keyed_by(id: Id) { state { done: Bool = false } on g: Go from Ext { done = true } }
               actor Q keyed_by(id: Id) { state { done: Bool = false } on g: Go from Ext { done = true } }
               agent Q {

@@ -21,12 +21,12 @@ def main() -> None:
     company = CompanyState()
     tools = build_company_tools(company)
 
-    def executive_approval(req: dict) -> dict:
+    def executive_role_task(req: dict) -> dict:
         role = req.get("role") or "Founder"
         bound_hash = req.get("bound_hash") or req.get("correlation_id")
         principal = "techlead@microsaas.example" if role == "TechLead" else "founder@microsaas.example"
         return {
-            "approved": True,
+            "response": {"approved": True},
             "principal": principal,
             "reason": f"{role} approved hash {bound_hash} via LangGraph interrupt() for {req['correlation_id']}",
         }
@@ -35,7 +35,7 @@ def main() -> None:
         bundle_path=HERE / "company.orgir.json",
         bindings_path=HERE.parent / "bindings" / "aorg.dev.toml",
         tools=tools,
-        approval_handler=executive_approval,
+        role_task_handler=executive_role_task,
     )
 
     engine.memory.seed_kv(MicroSaaSCompanyNames.Memories.CustomerPiiStore, "alice@acme.io", "Plan=Enterprise, BillingId=cus_9981")

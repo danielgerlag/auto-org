@@ -18,6 +18,8 @@ public sealed class PersistenceLifecycleTests
         org PersistenceLifecycle version "1.0" {
           msg Increment(id: Id)
           msg Open(id: Id)
+          role Reviewer { sla: 1h on_timeout -> expire }
+          role_task Approve() { prompt: "Approve?" response { approved: Bool } authorizes when approved }
           actor Counter keyed_by(id: Id) {
             state { ready: Bool = false count: Int = 0 }
             on m: Increment from Caller {
@@ -25,6 +27,7 @@ public sealed class PersistenceLifecycleTests
               count = count + 1
             }
             on m: Open from Caller { ready = true }
+            on r: Approve from Reviewer { require r.approved }
           }
         }
         """;
@@ -46,7 +49,7 @@ public sealed class PersistenceLifecycleTests
         var store = new InMemoryActorStateStore();
         var state = ActorInstanceState.CreateInitial(actor);
         await store.CommitAsync(actor.Name, "k", state);
-        await using var engine = new OrgFabricEngine(bundle, ProofPolicy.UnsafeUnverified, Config, [], new AutoApproveHumanHandler(), actorStateStore: store);
+        await using var engine = new OrgFabricEngine(bundle, ProofPolicy.UnsafeUnverified, Config, [], new AutoRespondRoleTaskHandler(), actorStateStore: store);
         Assert.Equal(0, engine.GetActorState(actor.Name, "k")!["sent"]);
         state.Fields["sent"] = state.Fields["received"] = 7;
         await store.CommitAsync(actor.Name, "k", state);
@@ -69,7 +72,7 @@ public sealed class PersistenceLifecycleTests
         await store.CommitAsync(actor.Name, "k", state, batch);
         var reminders = new InMemoryReminderStore();
         await reminders.ScheduleAsync(actor.Name, "k", "cancelled", "old-correlation", TimeSpan.FromHours(1));
-        await using var engine = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, Config, [], new AutoApproveHumanHandler(), actorStateStore: store, reminderStore: reminders);
+        await using var engine = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, Config, [], new AutoRespondRoleTaskHandler(), actorStateStore: store, reminderStore: reminders);
         Assert.Equal(4, await engine.RecoverPendingOutboxesAsync());
         var active = Assert.Single(await reminders.ListActiveAsync());
         Assert.Equal("follow", active.ReminderName);
@@ -84,7 +87,7 @@ public sealed class PersistenceLifecycleTests
     {
         var bundle = Bundle();
         var store = new InMemoryActorStateStore();
-        await using (var engine = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, Config, [], new AutoApproveHumanHandler(),
+        await using (var engine = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, Config, [], new AutoRespondRoleTaskHandler(),
             actorStateStore: new CrashAfterReplayCommit(store)))
         {
             await engine.SubmitExternalAsync("original-correlation", "Caller", "Counter", "Increment", new() { ["id"] = "k" }, "original-stash");
@@ -96,7 +99,7 @@ public sealed class PersistenceLifecycleTests
         Assert.Equal("original-stash", Assert.Single(batch.ReplayEnvelopes).EnvelopeId);
         Assert.Equal("original-correlation", batch.ReplayEnvelopes[0].CorrelationId);
         Assert.Empty(persisted.State.StashedEnvelopes);
-        await using var recovered = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, Config, [], new AutoApproveHumanHandler(), actorStateStore: store);
+        await using var recovered = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, Config, [], new AutoRespondRoleTaskHandler(), actorStateStore: store);
         Assert.Equal(1, await recovered.RecoverPendingOutboxesAsync());
         Assert.Equal(1, recovered.GetActorState("Counter", "k")!["count"]);
         Assert.Empty((await store.LoadOneAsync("Counter", "k", bundle.Spec.Actors[0]))!.PendingBatches);
@@ -113,7 +116,7 @@ public sealed class PersistenceLifecycleTests
         state.Fields["count"] = 1;
         var batch = ActorStateCodec.Materialize(bundle.Spec.Name, actor, "k",
             new("approval-input", "original-correlation", "Caller", "Counter", "Open", new Dictionary<string, object?>()),
-            "original-law", ["original-group"], state, [new RequestApprovalOutbox("Reviewer", "original-bound-hash")], []);
+            "original-law", ["original-group"], state, [new RoleTaskOutbox("Reviewer", "Approve", new Dictionary<string, object?>(), "original-bound-hash")], []);
         await store.CommitAsync("Counter", "k", state, batch);
         state.Fields["count"] = 2;
         await store.CommitAsync("Counter", "k", state);
@@ -124,7 +127,7 @@ public sealed class PersistenceLifecycleTests
         Assert.Equal(batch.BatchId, Assert.Single((await store.LoadOneAsync("Counter", "k", actor))!.PendingBatches).BatchId);
         approval.Suspend = false;
         Assert.Equal(1, await engine.RecoverPendingOutboxesAsync());
-        Assert.Equal(1, approval.Seen!.ActorStateSnapshot["count"]);
+        Assert.Equal(1, approval.Seen!.ActorStateSnapshot!["count"]);
         Assert.Equal("original-correlation", approval.Seen.CorrelationId);
         Assert.Equal("original-bound-hash", approval.Seen.BoundHash);
         Assert.Equal(2, (await store.LoadOneAsync("Counter", "k", actor))!.State.Fields["count"]);
@@ -150,8 +153,8 @@ public sealed class PersistenceLifecycleTests
             """;
         var bundle = OrgBundle.Build(AorgParser.Parse(source), source, new ProofAttestation("dev_bfs", true, 1, 1, [], "test"));
         var store = new InMemoryActorStateStore();
-        await using var sender = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, Config, [], new AutoApproveHumanHandler());
-        await using var receiver = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, Config, [], new AutoApproveHumanHandler(), actorStateStore: store);
+        await using var sender = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, Config, [], new AutoRespondRoleTaskHandler());
+        await using var receiver = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, Config, [], new AutoRespondRoleTaskHandler(), actorStateStore: store);
         sender.ClusterActorForwarder = async (name, _, envelope, commitOnly, ct) =>
         {
             if (name != "B") return false;
@@ -168,7 +171,7 @@ public sealed class PersistenceLifecycleTests
         Assert.Equal(1, await receiver.RecoverStaleDistributedOutboxesAsync(TimeSpan.Zero));
         Assert.Single(receiver.GetExternalOutputs("corr"));
 
-        await using var local = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, Config, [], new AutoApproveHumanHandler());
+        await using var local = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, Config, [], new AutoRespondRoleTaskHandler());
         local.DeliverExternalOutput += (_, _) => throw new IOException("descendant external delivery failed");
         await Assert.ThrowsAsync<IOException>(() => local.SubmitExternalAsync("local", "Caller", "A", "Start", new() { ["id"] = "k" }));
         Assert.Empty((await local.ActorStore.LoadOneAsync("A", "k", bundle.Spec.Actors[0]))!.PendingBatches);
@@ -193,7 +196,7 @@ public sealed class PersistenceLifecycleTests
             }
             """;
         var bundle = OrgBundle.Build(AorgParser.Parse(source), source, new ProofAttestation("dev_bfs", true, 1, 1, [], "test"));
-        await using var engine = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, Config, [], new AutoApproveHumanHandler());
+        await using var engine = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, Config, [], new AutoRespondRoleTaskHandler());
         engine.OnActorTurnExecuted = (_, _, _, _, _) => System.Runtime.CompilerServices.RuntimeHelpers.EnsureSufficientExecutionStack();
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(120));
         await engine.SubmitExternalAsync("chain", "Caller", "Counter", "Start", new() { ["id"] = "k" }, ct: timeout.Token);
@@ -243,7 +246,7 @@ public sealed class PersistenceLifecycleTests
             await engine!.SubmitExternalAsync(context.CorrelationId, "CallbackService", "Counter", "Callback",
                 new() { ["id"] = args["id"] }, "callback", ct);
         });
-        await using var runtime = new OrgFabricEngine(ToolBundle(), ProofPolicy.DevBfs, Config, [tool], new AutoApproveHumanHandler());
+        await using var runtime = new OrgFabricEngine(ToolBundle(), ProofPolicy.DevBfs, Config, [tool], new AutoRespondRoleTaskHandler());
         engine = runtime;
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
         await runtime.SubmitExternalAsync("same-correlation", "Caller", "Counter", "Increment", new() { ["id"] = "k" }, "start", timeout.Token);
@@ -264,7 +267,7 @@ public sealed class PersistenceLifecycleTests
             await release.Task.WaitAsync(ct);
         });
         var bundle = ToolBundle();
-        await using var engine = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, Config, [tool], new AutoApproveHumanHandler());
+        await using var engine = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, Config, [tool], new AutoRespondRoleTaskHandler());
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
         var first = engine.SubmitExternalAsync("same-correlation", "Caller", "Counter", "Increment", new() { ["id"] = "k" }, "first", timeout.Token);
         await entered.Task.WaitAsync(timeout.Token);
@@ -307,7 +310,7 @@ public sealed class PersistenceLifecycleTests
         var store = new InMemoryActorStateStore();
         var batch = PersistenceContractTests.Batch("webhook");
         await store.CommitAsync("Counter", "k", PersistenceContractTests.State(1), batch);
-        await using var engine = new OrgFabricEngine(Bundle(), ProofPolicy.DevBfs, Config, [], new AutoApproveHumanHandler(), actorStateStore: store);
+        await using var engine = new OrgFabricEngine(Bundle(), ProofPolicy.DevBfs, Config, [], new AutoRespondRoleTaskHandler(), actorStateStore: store);
         using var webhook = new WebhookEgressDispatcher(engine, $"http://127.0.0.1:{port}/", maxRetries: 1);
         await Assert.ThrowsAsync<HttpRequestException>(() => engine.RecoverPendingOutboxesAsync(timeout.Token));
         Assert.Single((await store.LoadOneAsync("Counter", "k", PersistenceContractTests.Actor))!.PendingBatches);
@@ -328,15 +331,15 @@ public sealed class PersistenceLifecycleTests
         }
     }
 
-    private sealed class CapturingApproval : IHumanApprovalHandler
+    private sealed class CapturingApproval : IRoleTaskHandler
     {
-        public HumanApprovalRequest? Seen { get; private set; }
+        public RoleTaskRequest? Seen { get; private set; }
         public bool Suspend { get; set; }
-        public Task<HumanApprovalDecision> RequestApprovalAsync(HumanApprovalRequest request, CancellationToken ct = default)
+        public Task<RoleTaskResponse> AssignRoleTaskAsync(RoleTaskRequest request, CancellationToken ct = default)
         {
             Seen = request;
-            if (Suspend) throw new IOException("approval suspended");
-            return Task.FromResult(new HumanApprovalDecision(false, "reviewer", "rejected"));
+            if (Suspend) throw new IOException("role task suspended");
+            return Task.FromResult(new RoleTaskResponse(new Dictionary<string, object?> { ["approved"] = false }, "reviewer", Reason: "rejected"));
         }
     }
 

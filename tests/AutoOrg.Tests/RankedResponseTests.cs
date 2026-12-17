@@ -239,7 +239,7 @@ public sealed class RankedResponseTests
         var cfg = new OrgRuntimeConfig(new Dictionary<string, ModelTierBinding>(), new Dictionary<string, DecisionTierBinding>(),
             DeliveryBinding: new DeliveryBindingEntry(MaxHops: maxHops));
         await using var engine = new OrgFabricEngine(OrgBundle.Build(AorgParser.Parse(Source), Source),
-            ProofPolicy.UnsafeUnverified, cfg, [], new AutoApproveHumanHandler());
+            ProofPolicy.UnsafeUnverified, cfg, [], new AutoRespondRoleTaskHandler());
         int ticks = 0;
         engine.OnActorTurnExecuted = (_, _, key, type, outcome) =>
         {

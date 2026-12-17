@@ -353,12 +353,12 @@ public sealed class EffectContractTests
         var small = Assert.IsType<Committed>(Draft(40));
         Assert.Equal(40, Assert.Single(small.Outbox.OfType<InvokeIrreversibleToolOutbox>()).NamedArgs["amount_usd"]);
         var pending = Assert.IsType<Committed>(Draft(250));
-        var request = Assert.Single(pending.Outbox.OfType<RequestApprovalOutbox>());
+        var request = Assert.Single(pending.Outbox.OfType<RoleTaskOutbox>());
         var saved = ActorStateCodec.SerializeEntry(new(actor.Name, "A", pending.NewState, []));
         var restored = ActorStateCodec.DeserializeEntry(saved, actor).State;
         StepOutcome Grant(string hash, string key = "A", string role = "Manager") => kernel.BeginTurn(actor, "A", restored,
-            new("grant", "c", "Manager", actor.Name, "ApprovalGranted", new Dictionary<string, object?>
-                { ["ticket_id"] = key, ["role"] = role, ["payload_hash"] = hash })).Advance();
+            new("grant", "c", "Manager", actor.Name, "ApproveRefund", new Dictionary<string, object?>
+                { ["ticket_id"] = key, ["role"] = role, ["principal"] = "role:Manager", ["hash"] = hash, ["approved"] = true, ["reason"] = "" })).Advance();
         static string Hash(string op, string id, int amount) => (string)ExprEvaluator.Evaluate(
             new CallExpr("effect_hash", [new LiteralExpr(op), new LiteralExpr(id), new LiteralExpr(amount)]), new Dictionary<string, object?>())!;
         Assert.Equal(Hash("PaymentApi.issue_refund", "A", 250), request.BoundHash);
@@ -398,7 +398,7 @@ public sealed class EffectContractTests
         var config = new OrgRuntimeConfig(new Dictionary<string, ModelTierBinding>(), new Dictionary<string, DecisionTierBinding>());
         var bundle = OrgBundle.Build(AorgParser.Parse(Source), Source);
         var recorder = new Recorder();
-        OrgFabricEngine Open() => new(bundle, ProofPolicy.UnsafeUnverified, config, [recorder], new AutoApproveHumanHandler(),
+        OrgFabricEngine Open() => new(bundle, ProofPolicy.UnsafeUnverified, config, [recorder], new AutoRespondRoleTaskHandler(),
             actorStateStore: new JsonDirActorStateStore(directory));
         static Task Send(OrgFabricEngine engine, string key, int amount, string envelope) => engine.SubmitExternalAsync(
             key, "Client", "Gate", "Start", new() { ["id"] = key, ["amount"] = amount }, envelope);

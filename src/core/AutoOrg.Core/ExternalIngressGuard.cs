@@ -1,25 +1,26 @@
 namespace AutoOrg.Core;
 
 /// <summary>
-/// Rejects envelopes an external caller must never be able to submit: reserved timer/reminder
-/// senders and message types, <c>ApprovalGranted</c>, and senders that name an internal
+/// Rejects envelopes an external caller must never be able to submit: reserved timer/reminder/timeout
+/// senders and message types, declared <c>role_task</c> responses, and senders that name an internal
 /// role, actor, or agent of the org. Every external entry point (HTTP ingress, the
 /// visualizer dispatch endpoint, and the in-process ingress server) runs this check.
 /// </summary>
 public static class ExternalIngressGuard
 {
-    public const string ApprovalGrantedMsgType = "ApprovalGranted";
-
     public static bool IsReservedInternalEnvelope(string? sender, string? msgType)
         => string.Equals(sender, OrgStepKernel.TimerSender, StringComparison.Ordinal)
             || string.Equals(sender, OrgStepKernel.ReminderSender, StringComparison.Ordinal)
+            || string.Equals(sender, OrgStepKernel.RoleTaskTimeoutSender, StringComparison.Ordinal)
             || (msgType is not null && (msgType.StartsWith(OrgStepKernel.TimerSender + ":", StringComparison.Ordinal)
-                || msgType.StartsWith(OrgStepKernel.ReminderSender + ":", StringComparison.Ordinal)));
+                || msgType.StartsWith(OrgStepKernel.ReminderSender + ":", StringComparison.Ordinal)
+                || msgType.StartsWith(OrgStepKernel.RoleTaskTimeoutSender + ":", StringComparison.Ordinal)));
 
     public static bool IsInternalPrincipal(OrgSpec spec, string? sender)
         => !string.IsNullOrEmpty(sender) && (
             string.Equals(sender, OrgStepKernel.TimerSender, StringComparison.Ordinal)
             || string.Equals(sender, OrgStepKernel.ReminderSender, StringComparison.Ordinal)
+            || string.Equals(sender, OrgStepKernel.RoleTaskTimeoutSender, StringComparison.Ordinal)
             || spec.Roles.Any(r => string.Equals(r.Name, sender, StringComparison.Ordinal))
             || spec.Actors.Any(a => string.Equals(a.Name, sender, StringComparison.Ordinal))
             || spec.Agents.Any(ag => string.Equals(ag.Name, sender, StringComparison.Ordinal)));
@@ -79,12 +80,12 @@ public static class ExternalIngressGuard
     {
         if (IsReservedInternalEnvelope(sender, msgType))
         {
-            error = "Reserved internal timer/reminder envelopes cannot be submitted via external ingress.";
+            error = "Reserved internal timer/reminder/timeout envelopes cannot be submitted via external ingress.";
             return false;
         }
-        if (string.Equals(msgType, ApprovalGrantedMsgType, StringComparison.Ordinal))
+        if (!string.IsNullOrEmpty(msgType) && spec.RoleTaskDecls.Any(t => string.Equals(t.Name, msgType, StringComparison.Ordinal)))
         {
-            error = "ApprovalGranted cannot be submitted via external ingress; use the signed approvals endpoint.";
+            error = $"Role task '{msgType}' cannot be submitted via external ingress; use the signed role-tasks endpoint.";
             return false;
         }
         if (IsInternalPrincipal(spec, sender))

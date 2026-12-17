@@ -20,8 +20,11 @@ public sealed class PaymentApiTool : IPaymentApiTool
     }
 }
 
-public sealed class AutoManagerApproval : IHumanApprovalHandler
+public sealed class AutoManagerRoleTaskHandler : IRoleTaskHandler
 {
-    public Task<HumanApprovalDecision> RequestApprovalAsync(HumanApprovalRequest req, CancellationToken ct = default)
-        => Task.FromResult(new HumanApprovalDecision(true, "manager@example.com", $"Approved refund for {req.CorrelationId}"));
+    public Task<RoleTaskResponse> AssignRoleTaskAsync(RoleTaskRequest req, CancellationToken ct = default)
+        => Task.FromResult(new RoleTaskResponse(
+            new Dictionary<string, object?> { ["approved"] = true, ["reason"] = $"Approved refund for {req.CorrelationId}" },
+            "manager@example.com",
+            Reason: $"Approved refund for {req.CorrelationId}"));
 }

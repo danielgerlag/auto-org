@@ -20,7 +20,7 @@ Each spec adds 1 or 2 new `.aorg` concepts on top of the previous level. Every l
 | Level | Spec | Mode (`run` / `viz`) | New concepts introduced | Try it |
 | :---: | :--- | :---: | :--- | :--- |
 | 01 | `examples/learning-curve/01-hello-actor.aorg` | Offline | `enum`, `msg`, `decision by table(unique)`, deterministic `actor`, safety `invariant` (zero LLMs) | `aorg-server --spec examples/learning-curve/01-hello-actor.aorg --ui --watch` |
-| 02 | `examples/learning-curve/02-human-gate.aorg` | Offline | Human `role` and `sla on_timeout`, `request_approval`, `ApprovalGranted`, `tool(external_irreversible)` post-commit outbox | `aorg-server --spec examples/learning-curve/02-human-gate.aorg --mock-tools --ui --watch` |
+| 02 | `examples/learning-curve/02-human-gate.aorg` | Offline | `role` and `sla on_timeout`, `role_task`, `assign`, `tool(external_irreversible)` post-commit outbox | `aorg-server --spec examples/learning-curve/02-human-gate.aorg --mock-tools --ui --watch` |
 | 03 | `examples/learning-curve/03-add-an-agent.aorg` | Foundry | Generative `agent` harness, `memory` and `memory_group` (`read \| propose` quarantine), `policy` firewall, adversarial-agent check | `aorg verify examples/learning-curve/03-add-an-agent.aorg` |
 | 04 | `examples/learning-curve/04-system1-judge.aorg` | Foundry | Fast non-generative `judge` (`noul` and `choice`), `tunable(default, min..max)` continuous interval proofs, pre-LLM prompt-injection drop | `aorg verify examples/learning-curve/04-system1-judge.aorg` |
 | 05 | `examples/learning-curve/05-concurrency-and-extern.aorg` | Offline | Parallel actor fan-out, `stash_until`, `extern fn ... ensures` postcondition rollback, `temporal` liveness check | `aorg-server --spec examples/learning-curve/05-concurrency-and-extern.aorg --mock-tools --ui --watch` |
@@ -49,7 +49,7 @@ decision CheckLimit(amount_usd: Int) -> Verdict by table(unique) {
 Adds a money transfer (`effect: external_irreversible`) and a human `FinanceLead` role for claims over `$50`. The runtime step kernel commits actor state first, then flushes `PayoutApi.transfer` from the durable outbox with a deterministic `IdempotencyKey`.
 
 ```aorg
-role FinanceLead { sla: 8h on_timeout -> default_reject }
+role FinanceLead { sla: 8h on_timeout -> expire }
 ```
 > **Try breaking it.** Change `call PayoutApi.transfer(...)` to `let r = call PayoutApi.transfer(...)`. Static analysis blocks it (`AORG012`) because irreversible side effects cannot run before state commits.
 

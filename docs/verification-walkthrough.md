@@ -227,11 +227,11 @@ actor PayoutGate keyed_by(order_id: Id) {
       emit PayoutSettled(order_id, m.amount_usd) -> External
     } else {
       pending_usd = m.amount_usd
-      request_approval {FinanceLead} on_hash order_id
+      assign ApprovePayout(order_id, pending_usd) -> {FinanceLead} on_hash order_id
     }
   }
-  on a: ApprovalGranted from FinanceLead {
-    require !paid && pending_usd > 0
+  on a: ApprovePayout from FinanceLead {
+    require !paid && pending_usd > 0 && a.approved
     paid = true
     paid_usd = pending_usd
     call BankApi.pay(order_id, pending_usd)
@@ -263,7 +263,7 @@ aorg verify 05-approval-gate-pass.aorg
 ```
 
 The `[COVER]` line confirms that the search exercised the whole workflow rather than passing trivially:
-- `handlers=3/3`: `Intake.PayoutRequested`, `PayoutGate.PayoutReviewed`, and `PayoutGate.ApprovalGranted` all ran.
+- `handlers=3/3`: `Intake.PayoutRequested`, `PayoutGate.PayoutReviewed`, and `PayoutGate.ApprovePayout` all ran.
 - `branches=2/2`: both the `AutoPay` and `NeedsFinance` branches were taken.
 - `decision_rows=2/2`: both rows of `PayoutTier` matched at least once.
 - `vacuous_invariants=0`: both invariants were evaluated on real reachable states.

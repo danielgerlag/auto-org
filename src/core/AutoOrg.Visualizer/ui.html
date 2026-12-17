@@ -131,7 +131,7 @@
     .node-group:hover .node-card { stroke-width: 2.6; }
     .node-group.selected .node-card { stroke-width: 3; filter: drop-shadow(0 0 10px rgba(255,255,255,0.22)); }
     .node-group.status-active .node-card { stroke-width: 3; filter: drop-shadow(0 0 14px currentColor); }
-    .node-group.status-waiting_human .node-card { stroke: var(--gold) !important; stroke-width: 3.2; filter: drop-shadow(0 0 16px rgba(251,191,36,0.65)); }
+    .node-group.status-waiting_role .node-card { stroke: var(--gold) !important; stroke-width: 3.2; filter: drop-shadow(0 0 16px rgba(251,191,36,0.65)); }
     .node-group.status-error .node-card { stroke: var(--rose) !important; filter: drop-shadow(0 0 12px rgba(251,113,133,0.5)); }
 
     .node-kind-tag { font-size: 9px; font-weight: 800; letter-spacing: 0.08em; text-transform: uppercase; }
@@ -287,12 +287,9 @@
   <main id="main-layout">
     <div id="canvas-wrap">
       <div id="approval-banner">
-        <h3 id="apr-title">Human Governance Sign-Off Required</h3>
+        <h3 id="apr-title">Role Task Response Required</h3>
         <p id="apr-desc"></p>
-        <div style="display:flex; gap:8px; justify-content:flex-end;">
-          <button class="btn reject" id="apr-reject-btn">Reject Patch</button>
-          <button class="btn approve" id="apr-approve-btn">Verify Hash &amp; Approve</button>
-        </div>
+        <div id="apr-controls" style="display:flex; flex-direction:column; gap:8px;"></div>
       </div>
 
       <svg id="network-svg" viewBox="0 0 1320 780">
@@ -380,7 +377,7 @@
       actorStates: {},
       memories: {},
       flights: [],
-      pendingApprovals: [],
+      pendingRoleTasks: [],
       selectedNodeId: null,
       activeTimers: new Map()
     };
@@ -686,7 +683,7 @@
       const b = document.getElementById(`badge-${nodeId}`);
       if (!g || !b) return;
 
-      g.classList.remove('status-active', 'status-waiting_human', 'status-error');
+      g.classList.remove('status-active', 'status-waiting_role', 'status-error');
       if (state.activeTimers.has(nodeId)) {
         clearInterval(state.activeTimers.get(nodeId));
         state.activeTimers.delete(nodeId);
@@ -702,8 +699,8 @@
           b.textContent = `● ${base} (${sec}s)`;
         }, 100);
         state.activeTimers.set(nodeId, iv);
-      } else if (status === 'waiting_human') {
-        g.classList.add('status-waiting_human');
+      } else if (status === 'waiting_role') {
+        g.classList.add('status-waiting_role');
         b.textContent = `⏸ ${badgeText || 'awaiting role'}`;
       } else if (status === 'error' || status === 'blocked') {
         g.classList.add('status-error');
@@ -789,26 +786,106 @@
       });
     };
 
-    function renderApprovalBanner() {
+    function renderRoleTaskBanner() {
       const banner = document.getElementById('approval-banner');
-      const cur = state.pendingApprovals[0];
+      const cur = state.pendingRoleTasks[0];
       if (!cur) { banner.classList.remove('visible'); return; }
       banner.classList.add('visible');
-      document.getElementById('apr-title').textContent = `Role Sign-Off Required: ${cur.roleName} on ${cur.actorName}[${cur.correlationId}]`;
-      document.getElementById('apr-desc').textContent = `Pinned Artifact SHA-256: ${cur.boundHash}  (${state.pendingApprovals.length} pending)`;
-      document.getElementById('apr-approve-btn').onclick = () => resolveApproval(cur.requestId, true);
-      document.getElementById('apr-reject-btn').onclick = () => resolveApproval(cur.requestId, false);
+      document.getElementById('apr-title').textContent = `Role Task: ${cur.taskName} -> ${cur.roleName} (${cur.actorName}[${cur.correlationId}])`;
+      const promptText = cur.schema && cur.schema.prompt ? `${cur.schema.prompt} · ` : '';
+      const hashText = cur.boundHash ? `Hash: ${cur.boundHash} · ` : '';
+      document.getElementById('apr-desc').textContent = `${promptText}${hashText}(${state.pendingRoleTasks.length} pending)`;
+      const controls = document.getElementById('apr-controls');
+      controls.replaceChildren();
+      const fields = (cur.schema && cur.schema.responseFields) || [{ name: 'approved', type: 'Bool', optional: false }];
+      const req = fields.filter(f => !f.optional);
+      if (req.length === 1 && req[0].type === 'Bool' && fields.length <= 2) {
+        const bn = req[0].name;
+        const row = document.createElement('div');
+        row.style.cssText = 'display:flex; gap:8px; justify-content:flex-end;';
+        const rej = document.createElement('button'); rej.className = 'btn reject'; rej.textContent = 'Reject';
+        rej.onclick = () => respondRoleTask(cur.taskId, { [bn]: false });
+        const app = document.createElement('button'); app.className = 'btn approve'; app.textContent = 'Approve';
+        app.onclick = () => respondRoleTask(cur.taskId, { [bn]: true });
+        row.append(rej, app);
+        controls.append(row);
+      } else if (req.length === 1 && Array.isArray(req[0].options) && req[0].options.length <= 5 && fields.length <= 2) {
+        const row = document.createElement('div');
+        row.style.cssText = 'display:flex; gap:8px; flex-wrap:wrap; justify-content:flex-end;';
+        for (const opt of req[0].options) {
+          const b = document.createElement('button'); b.className = 'btn approve'; b.textContent = opt;
+          b.onclick = () => respondRoleTask(cur.taskId, { [req[0].name]: opt });
+          row.append(b);
+        }
+        controls.append(row);
+      } else {
+        const getters = [];
+        for (const f of fields) {
+          const lbl = document.createElement('label');
+          lbl.style.cssText = 'display:flex; flex-direction:column; gap:3px; font-size:11px;';
+          lbl.textContent = `${f.name} (${f.type}${f.optional ? ', optional' : ''})`;
+          let inp;
+          if (Array.isArray(f.options) && f.options.length) {
+            inp = document.createElement('select');
+            for (const opt of f.options) { const o = document.createElement('option'); o.value = opt; o.textContent = opt; inp.append(o); }
+            if (f.defaultValue != null) inp.value = String(f.defaultValue);
+            getters.push(() => [f.name, inp.value]);
+          } else if (f.type === 'Bool') {
+            inp = document.createElement('select');
+            for (const opt of ['true', 'false']) { const o = document.createElement('option'); o.value = opt; o.textContent = opt; inp.append(o); }
+            if (f.defaultValue != null) inp.value = String(f.defaultValue);
+            getters.push(() => [f.name, inp.value === 'true']);
+          } else if (f.type === 'Int' || f.type === 'Float' || f.type === 'Double' || f.type === 'Decimal') {
+            inp = document.createElement('input'); inp.type = 'number'; inp.step = f.type === 'Int' ? '1' : 'any';
+            if (f.defaultValue != null) inp.value = String(f.defaultValue);
+            getters.push(() => {
+              const raw = inp.value.trim();
+              if (raw === '') {
+                if (f.optional) return [f.name, f.defaultValue ?? 0];
+                throw new Error(`Field '${f.name}' is required.`);
+              }
+              const n = Number(raw);
+              if (!Number.isFinite(n) || (f.type === 'Int' && !Number.isInteger(n))) {
+                throw new Error(`Field '${f.name}' must be a valid ${f.type}.`);
+              }
+              return [f.name, n];
+            });
+          } else {
+            inp = document.createElement('input'); inp.type = 'text';
+            if (f.defaultValue != null) inp.value = String(f.defaultValue);
+            getters.push(() => {
+              if (!inp.value && !f.optional) throw new Error(`Field '${f.name}' is required.`);
+              return [f.name, inp.value];
+            });
+          }
+          lbl.append(inp);
+          controls.append(lbl);
+        }
+        const errEl = document.createElement('div');
+        errEl.style.cssText = 'color:#f85149; font-size:11px; display:none;';
+        const sub = document.createElement('button'); sub.className = 'btn approve'; sub.textContent = 'Submit Response';
+        sub.onclick = () => {
+          errEl.style.display = 'none';
+          try {
+            respondRoleTask(cur.taskId, Object.fromEntries(getters.map(g => g())));
+          } catch (err) {
+            errEl.textContent = err.message || String(err);
+            errEl.style.display = 'block';
+          }
+        };
+        controls.append(errEl, sub);
+      }
     }
 
-    async function resolveApproval(requestId, approved) {
-      await fetch(`/api/approvals/${requestId}/resolve`, {
+    async function respondRoleTask(taskId, response) {
+      await fetch(`/api/role-tasks/${taskId}/respond`, {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ approved, principal: 'human.operator@local', reason: approved ? 'Approved in Live Visualizer' : 'Rejected in Live Visualizer' })
+        body: JSON.stringify({ response, principal: 'operator@local' })
       });
     }
 
     document.getElementById('interactive-toggle').onchange = async e => {
-      await fetch('/api/approvals/mode', {
+      await fetch('/api/role-tasks/mode', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ interactive: e.target.checked })
       });
@@ -1142,7 +1219,7 @@
         verifyPill.textContent =
           `Verified: ${v.exploredStates} states · ${v.transitionsExplored} edges · ${v.elapsedMs}ms`;
       }
-      document.getElementById('interactive-toggle').checked = data.interactiveApprovals;
+      document.getElementById('interactive-toggle').checked = data.interactiveRoleTasks;
 
       for (const n of data.topology.nodes) state.nodes.set(n.id, { ...n });
       state.edges = data.topology.edges;
@@ -1156,11 +1233,11 @@
       }
       state.actorStates = data.actorStates || {};
       state.memories = data.memories || {};
-      state.pendingApprovals = data.pendingApprovals || [];
+      state.pendingRoleTasks = data.pendingRoleTasks || [];
 
       renderGraph();
       renderStatesAndMemories();
-      renderApprovalBanner();
+      renderRoleTaskBanner();
 
       (data.flights || []).forEach(appendFlight);
 
@@ -1231,13 +1308,13 @@
           }
         } else if (eventType === 'flight') {
           appendFlight(payload.data);
-        } else if (eventType === 'approval_pending') {
-          state.pendingApprovals.push(payload);
-          renderApprovalBanner();
-        } else if (eventType === 'approval_resolved') {
-          state.pendingApprovals = state.pendingApprovals.filter(x => x.requestId !== payload.requestId);
-          renderApprovalBanner();
-        } else if (eventType === 'approval_mode') {
+        } else if (eventType === 'role_task_pending') {
+          state.pendingRoleTasks.push(payload);
+          renderRoleTaskBanner();
+        } else if (eventType === 'role_task_resolved') {
+          state.pendingRoleTasks = state.pendingRoleTasks.filter(x => x.taskId !== payload.taskId);
+          renderRoleTaskBanner();
+        } else if (eventType === 'role_task_mode') {
           document.getElementById('interactive-toggle').checked = payload.interactive;
         } else if (eventType === 'ingress_queue') {
           const pill = document.getElementById('queue-pill');

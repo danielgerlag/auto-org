@@ -6,7 +6,7 @@ OrderAuditLog row count.
 
 Orders above $500 park for FinanceLead. The script checks the auto-captured
 totals first (16 / $3200, then 24 / $4800), lists the 12 parked gates on
-GET /v1/approvals/pending, checks that an unauthenticated decide is refused,
+GET /v1/role-tasks/pending, checks that an unauthenticated decide is refused,
 decides each gate with the admin key, and expects 36 / $13800.
 
 Usage:
@@ -181,18 +181,18 @@ if __name__ == "__main__":
         )
     scale(2)
     final = metrics(24, 4800, timeout=120)
-    pending_code, pending = http_json(f"{URL}/v1/approvals/pending", admin=True)
+    pending_code, pending = http_json(f"{URL}/v1/role-tasks/pending", admin=True)
     parked = pending.get("pending") or []
-    print(f"  [approvals] /v1/approvals/pending -> {pending_code}, {len(parked)} parked")
+    print(f"  [approvals] /v1/role-tasks/pending -> {pending_code}, {len(parked)} parked")
     if len(parked) != 12:
         raise AssertionError(f"expected 12 parked FinanceLead gates, got {len(parked)}")
-    code, _ = http_json(f"{URL}/v1/approvals/{parked[0]['requestId']}/decide", {"approved": True})
-    print(f"  [approvals] decide without credentials -> {code}")
+    code, _ = http_json(f"{URL}/v1/role-tasks/{parked[0]['taskId']}/respond", {"response": {"approved": True}})
+    print(f"  [approvals] respond without credentials -> {code}")
     if code != 401:
-        raise AssertionError(f"expected 401 for an unauthenticated decide, got {code}")
+        raise AssertionError(f"expected 401 for an unauthenticated respond, got {code}")
     for gate in parked:
-        must(f"{URL}/v1/approvals/{gate['requestId']}/decide",
-             {"approved": True, "principal": "finance-lead@example.com"}, admin=True)
+        must(f"{URL}/v1/role-tasks/{gate['taskId']}/respond",
+             {"response": {"approved": True}, "principal": "finance-lead@example.com"}, admin=True)
     final = metrics(36, 13800, timeout=120)
     memory = must(f"{URL}/v1/memories/OrderAuditLog", admin=True)
     rows = len(memory.get("canonical") or [])

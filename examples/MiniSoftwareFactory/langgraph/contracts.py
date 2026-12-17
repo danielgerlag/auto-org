@@ -14,6 +14,8 @@ class MiniSoftwareFactoryNames:
         AdversarialReviewerAgent = "AdversarialReviewerAgent"
     class Roles:
         TechLead = "TechLead"
+    class RoleTasks:
+        ApprovePatch = "ApprovePatch"
     class Memories:
         ArchitectureRules = "ArchitectureRules"
         EngineeringLessons = "EngineeringLessons"
@@ -61,11 +63,6 @@ class RetryRequested(TypedDict):
     task_id: str
     notes: str
 
-class ApprovalGranted(TypedDict):
-    task_id: str
-    role: str
-    payload_hash: str
-
 class MergeReady(TypedDict):
     task_id: str
     diff_hash: str
@@ -74,6 +71,14 @@ class MergeReady(TypedDict):
 class ProdDeployed(TypedDict):
     task_id: str
     diff_hash: str
+
+class ApprovePatchContext(TypedDict):
+    task_id: str
+    diff_hash: str
+
+class ApprovePatchResponse(TypedDict):
+    approved: bool
+    reason: str
 
 class WorkspaceSandboxTool(Protocol):
     async def read_code(self, ctx: OrgCallContext, path: str) -> str: ...

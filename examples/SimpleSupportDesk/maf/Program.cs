@@ -40,7 +40,7 @@ var engine = new OrgFabricEngine(
     ProofPolicy.DevBfs,
     config,
     toolAdapters: [TypedContractBridge.AdaptTool<IPaymentApiTool>(payments)],
-    approvalHandler: new AutoManagerApproval());
+    roleTaskHandler: new AutoManagerRoleTaskHandler());
 
 engine.Memory.SeedCanonical(SimpleSupportDeskNames.Memories.SupportPolicy,
     "Refunds for duplicate charges or service outages are valid. Refunds <= $100 are paid automatically; refunds > $100 require Manager approval.");

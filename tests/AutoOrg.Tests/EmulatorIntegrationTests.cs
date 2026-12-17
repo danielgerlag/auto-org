@@ -30,8 +30,12 @@ public sealed class EmulatorIntegrationTests
     private const string CloudSpec = """
         org CloudDemo version "0.1.0" {
           msg SubmitOrder(order_id: Id, amount_usd: Int)
-          msg ApprovalGranted(order_id: Id, role: Str, payload_hash: Hash)
           msg OrderDone(order_id: Id, amount_usd: Int)
+          role_task ApproveOrder(order_id: Id, amount_usd: Int) {
+            prompt: "Approve high-value order?"
+            response { approved: Bool }
+            authorizes when approved
+          }
 
           tool PayoutApi {
             effect: external_irreversible
@@ -47,7 +51,7 @@ public sealed class EmulatorIntegrationTests
             Audit: read | append
           }
 
-          role Manager { sla: 4h on_timeout -> default_reject }
+          role Manager { sla: 4h on_timeout -> expire }
 
           actor OrderActor keyed_by(order_id: Id) {
             memory_groups: [AuditGroup]
@@ -61,7 +65,7 @@ public sealed class EmulatorIntegrationTests
               require !paid && amount == 0
               amount = s.amount_usd
               if s.amount_usd > 100 {
-                request_approval {Manager} on_hash order_id
+                assign ApproveOrder(order_id, s.amount_usd) -> {Manager} on_hash order_id
               } else {
                 paid = true
                 call PayoutApi.pay(order_id, s.amount_usd)
@@ -70,8 +74,8 @@ public sealed class EmulatorIntegrationTests
               }
             }
 
-            on a: ApprovalGranted from Manager {
-              require !paid && amount > 100
+            on a: ApproveOrder from Manager {
+              require !paid && amount > 100 && a.approved
               approvals += a.role
               paid = true
               call PayoutApi.pay(order_id, amount)
@@ -148,7 +152,7 @@ public sealed class EmulatorIntegrationTests
                 Assert.Equal("unit-replay-svc", cfg.TelemetryBinding?.ServiceName);
 
                 var payout = new RecordingPayoutTool();
-                await using (var engine = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, cfg, [payout], new AutoApproveHumanHandler()))
+                await using (var engine = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, cfg, [payout], new AutoRespondRoleTaskHandler()))
                 {
                     await engine.SubmitExternalAsync("O-200", "Client", "OrderActor", "SubmitOrder",
                         new() { ["order_id"] = "O-200", ["amount_usd"] = 200 });
@@ -233,7 +237,7 @@ public sealed class EmulatorIntegrationTests
 
             var azCfg = OrgRuntimeConfig.FromBindingsFile(azToml, bundle.Spec);
             var flakyAz = new RecordingPayoutTool(failOnce: true);
-            await using (var eng1 = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, azCfg, [flakyAz], new AutoApproveHumanHandler()))
+            await using (var eng1 = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, azCfg, [flakyAz], new AutoRespondRoleTaskHandler()))
             {
                 eng1.Memory.SeedKeyValue("Notes", "k1", "azurite-kv-ok");
                 eng1.Memory.SeedCanonical("Docs", "content-addressed-blob-doc");
@@ -251,7 +255,7 @@ public sealed class EmulatorIntegrationTests
             }
 
             var healthyAz = new RecordingPayoutTool();
-            await using (var eng2 = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, azCfg, [healthyAz], new AutoApproveHumanHandler()))
+            await using (var eng2 = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, azCfg, [healthyAz], new AutoRespondRoleTaskHandler()))
             {
                 Assert.Contains("k1=azurite-kv-ok", eng2.Memory.PeekCanonical("Notes"));
                 Assert.True(eng2.Memory.PeekCanonical("Docs").Count >= 2);
@@ -299,7 +303,7 @@ public sealed class EmulatorIntegrationTests
             Assert.NotNull(tracerProvider);
 
             var pgPayout = new RecordingPayoutTool();
-            await using (var pgEng = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, pgCfg, [pgPayout], new AutoApproveHumanHandler()))
+            await using (var pgEng = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, pgCfg, [pgPayout], new AutoRespondRoleTaskHandler()))
             {
                 pgEng.Memory.SeedKeyValue("Notes", $"pg-{runId}", "postgres-ok");
                 pgEng.Memory.SeedCanonical("Vectors", "kubernetes helm chart deployment guide", "quarterly finance ledger reconciliation");
@@ -397,7 +401,7 @@ public sealed class EmulatorIntegrationTests
 
             var cfg = OrgRuntimeConfig.FromBindingsFile(toml, bundle.Spec);
             var payout = new RecordingPayoutTool();
-            await using var eng = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, cfg, [payout], new AutoApproveHumanHandler());
+            await using var eng = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, cfg, [payout], new AutoRespondRoleTaskHandler());
             eng.Memory.SeedKeyValue("Notes", $"c-{runId}", "cosmos-ok");
             Assert.Contains($"c-{runId}=cosmos-ok", eng.Memory.PeekCanonical("Notes"));
             await eng.SubmitExternalAsync($"CS-{runId}", "Client", "OrderActor", "SubmitOrder",

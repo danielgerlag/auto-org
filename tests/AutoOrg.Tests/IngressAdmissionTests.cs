@@ -45,7 +45,7 @@ public sealed class IngressAdmissionTests
     private const string ThreadCapSource = """
         org ThreadCapOrg version "1.0.0" {
           msg Ask(topic: Str)
-          role Ops { sla: 1h on_timeout -> default_reject }
+          role Ops { sla: 1h on_timeout -> expire }
           agent Helper thread_by(topic) {
             harness { model: tier("m"), max_turns: 2 }
             memory_groups: []
@@ -258,7 +258,7 @@ public sealed class IngressAdmissionTests
     {
         var tool = new BlockingTool();
         await using var engine = new OrgFabricEngine(Bundle(KeyCapSource), ProofPolicy.DevBfs,
-            Config(new IngressBindingEntry(MaxWaitersPerKey: 1)), [tool], new AutoApproveHumanHandler());
+            Config(new IngressBindingEntry(MaxWaitersPerKey: 1)), [tool], new AutoRespondRoleTaskHandler());
 
         var holder = engine.SubmitExternalAsync("c-a", "Client", "Slow", "Work", Id("K"), ingressRoot: true);
         await Eventually(() => tool.Entered == 1, "the first turn to hold the key");
@@ -288,7 +288,7 @@ public sealed class IngressAdmissionTests
     public async Task Defaults_NeverShed_ConcurrentIngressRootsOnOneKey()
     {
         var tool = new BlockingTool();
-        await using var engine = new OrgFabricEngine(Bundle(KeyCapSource), ProofPolicy.DevBfs, Config(), [tool], new AutoApproveHumanHandler());
+        await using var engine = new OrgFabricEngine(Bundle(KeyCapSource), ProofPolicy.DevBfs, Config(), [tool], new AutoRespondRoleTaskHandler());
         Assert.Equal(0, engine.IngressAdmission.MaxInflight);
         Assert.Equal(0, engine.IngressAdmission.MaxWaitersPerKey);
 
@@ -306,7 +306,7 @@ public sealed class IngressAdmissionTests
     {
         var chat = new BlockingChatClient();
         await using var engine = new OrgFabricEngine(Bundle(ThreadCapSource), ProofPolicy.DevBfs,
-            Config(new IngressBindingEntry(MaxWaitersPerKey: 1)), [], new AutoApproveHumanHandler());
+            Config(new IngressBindingEntry(MaxWaitersPerKey: 1)), [], new AutoRespondRoleTaskHandler());
         engine.RegisterExternalAgent("Helper", shell => new ChatClientAgent(chat, instructions: shell.CompiledInstructions, name: shell.AgentName));
         Dictionary<string, object?> Topic(string t) => new() { ["topic"] = t };
 
@@ -332,7 +332,7 @@ public sealed class IngressAdmissionTests
     [Fact]
     public async Task ClusterForwarder_SeesTheIngressRootFlag_OnlyForTheRoot()
     {
-        await using var engine = new OrgFabricEngine(Bundle(KeyCapSource), ProofPolicy.DevBfs, Config(), [new BlockingTool()], new AutoApproveHumanHandler());
+        await using var engine = new OrgFabricEngine(Bundle(KeyCapSource), ProofPolicy.DevBfs, Config(), [new BlockingTool()], new AutoRespondRoleTaskHandler());
         var seen = new ConcurrentQueue<(string Actor, bool Root)>();
         engine.ClusterActorForwarder = (actor, _, _, _, _) =>
         {
@@ -559,7 +559,7 @@ public sealed class IngressAdmissionTests
     {
         var tool = new BlockingTool();
         await using var engine = new OrgFabricEngine(Bundle(KeyCapSource), ProofPolicy.DevBfs,
-            Config(new IngressBindingEntry(MaxInflight: 3, MaxWaitersPerKey: 1)), [tool], new AutoApproveHumanHandler());
+            Config(new IngressBindingEntry(MaxInflight: 3, MaxWaitersPerKey: 1)), [tool], new AutoRespondRoleTaskHandler());
         var port = GetFreePort();
         await using var host = new OrgHttpIngressHost(engine, port, inboxBinding: new IngressBindingEntry(Inbox: "off"));
         host.Start();

@@ -81,7 +81,7 @@ class OrgGraphInput(TypedDict, total=False):
 
 class OrgGraphState(OrgGraphInput, total=False):
     effect_ledgers: dict[str, list[str]]
-    pending_approval: dict[str, Any] | None
+    pending_role_task: dict[str, Any] | None
     pending_tools: list[dict[str, Any]]
     pending_queue: list[dict[str, Any]]
 
@@ -122,7 +122,7 @@ def materialize_langgraph_org(
         pending_tools = []
         stashed_map = {k: list(v) for k, v in state.get("stashed_envelopes", {}).items()}
         ext_out = list(state["external_outputs"])
-        pending_approval = None
+        pending_role_task = None
 
         while queue:
             raw_env = queue.pop(0)
@@ -244,13 +244,18 @@ def materialize_langgraph_org(
                                 "msg_type": ob["msg_type"],
                                 "payload": ob["payload"],
                             })
-                        elif ob["kind"] == "request_approval":
-                            pending_approval = {
+                        elif ob["kind"] == "assign_role_task":
+                            from autoorg_core.role_tasks import build_role_task_schema
+                            tdecl = kernel.role_tasks.get(ob["task"])
+                            pending_role_task = {
                                 "actor": target,
                                 "key": ekey,
                                 "key_field": key_field,
                                 "role": ob["role"],
-                                "bound_hash": ob["bound_hash"],
+                                "task": ob["task"],
+                                "context_args": ob.get("context_args") or {},
+                                "schema": build_role_task_schema(kernel.ir, tdecl) if tdecl else None,
+                                "bound_hash": ob.get("bound_hash") or "",
                             }
                     for unstashed in step.get("unstashed", []):
                         queue.append({
@@ -260,7 +265,7 @@ def materialize_langgraph_org(
                             "msg_type": unstashed.msg_type,
                             "payload": unstashed.payload,
                         })
-                    if pending_approval is not None or pending_tools:
+                    if pending_role_task is not None or pending_tools:
                         break
                 elif step["outcome"] == "contract_violation" and step["code"] == "EFFECT_VIOLATION":
                     raise OrgContractViolationError(f"EFFECT_VIOLATION: {step['detail']}")
@@ -291,28 +296,52 @@ def materialize_langgraph_org(
             "pending_tools": pending_tools,
             "stashed_envelopes": stashed_map,
             "external_outputs": ext_out,
-            "pending_approval": pending_approval,
+            "pending_role_task": pending_role_task,
         }
 
-    def human_approval_gate_node(state: OrgGraphState) -> dict[str, Any]:
-        req = state["pending_approval"]
+    def role_task_node(state: OrgGraphState) -> dict[str, Any]:
+        from autoorg_core.kernel import ROLE_TASK_TIMEOUT_SENDER, role_task_timeout_msg_type
+        from autoorg_core.role_tasks import (
+            materialize_response_payload,
+            materialize_timeout_payload,
+            validate_role_task_response,
+        )
+        req = state["pending_role_task"]
         assert req is not None
-        # Native LangGraph interrupt() pauses graph & persists checkpoint until resumed via Command(resume=...)!
-        decision = interrupt(req)
+        submission = interrupt(req)
         queue = list(state["queue"])
-        if decision.get("approved"):
+        actor_decl = kernel.actors.get(req["actor"])
+        if submission.get("timed_out"):
+            to_type = role_task_timeout_msg_type(req["task"])
+            if actor_decl and any(h.get("handlerKind") == "role_task_timeout" and h.get("msgType") == to_type for h in actor_decl.get("handlers") or []):
+                tp = materialize_timeout_payload(actor_decl, req["key"], req["role"], req["task"], req["bound_hash"])
+                queue.append({
+                    "envelope_id": f"rtto_{req['role']}_{req['task']}_{req['bound_hash']}",
+                    "sender": ROLE_TASK_TIMEOUT_SENDER,
+                    "target": req["actor"],
+                    "msg_type": to_type,
+                    "payload": tp,
+                })
+        else:
+            raw_resp = submission.get("response") if isinstance(submission.get("response"), dict) else {}
+            tdecl = kernel.role_tasks.get(req["task"])
+            validated = dict(raw_resp)
+            if tdecl is not None:
+                vok, coerced, verr = validate_role_task_response(kernel.ir, tdecl, raw_resp)
+                if not vok:
+                    raise ValueError(f"Invalid response for role_task '{req['task']}': {verr}")
+                validated = coerced
+            payload = materialize_response_payload(
+                actor_decl, req["key"], req["role"], str(submission.get("principal") or "operator"), req["bound_hash"], validated
+            )
             queue.append({
-                "envelope_id": f"apr_{req['role']}_{req['bound_hash']}",
+                "envelope_id": f"rtr_{req['role']}_{req['task']}_{req['bound_hash']}",
                 "sender": req["role"],
                 "target": req["actor"],
-                "msg_type": "ApprovalGranted",
-                "payload": {
-                    **({req["key_field"]: req["key"]} if req["key_field"] else {}),
-                    "role": req["role"],
-                    "payload_hash": req["bound_hash"],
-                },
+                "msg_type": req["task"],
+                "payload": payload,
             })
-        return {"queue": queue, "pending_approval": None}
+        return {"queue": queue, "pending_role_task": None}
 
     def deliver_tools(state: OrgGraphState) -> dict[str, Any]:
         # Persist intents and the ledger in the same graph step before calling adapters.
@@ -323,20 +352,20 @@ def materialize_langgraph_org(
     def route(state: OrgGraphState) -> str:
         if state.get("pending_tools"):
             return "deliver_tools"
-        if state.get("pending_approval") is not None:
-            return "human_gate"
+        if state.get("pending_role_task") is not None:
+            return "role_task"
         if state.get("pending_queue") or state.get("queue"):
             return "dispatch"
         return "done"
 
     builder = StateGraph(OrgGraphState, input_schema=OrgGraphInput)
     builder.add_node("dispatch", dispatch_node)
-    builder.add_node("human_gate", human_approval_gate_node)
+    builder.add_node("role_task", role_task_node)
     builder.add_node("deliver_tools", deliver_tools)
-    routes = {"human_gate": "human_gate", "dispatch": "dispatch", "done": END, "deliver_tools": "deliver_tools"}
+    routes = {"role_task": "role_task", "dispatch": "dispatch", "done": END, "deliver_tools": "deliver_tools"}
     for source in (START, "dispatch", "deliver_tools"):
         builder.add_conditional_edges(source, route, routes)
-    builder.add_edge("human_gate", "dispatch")
+    builder.add_edge("role_task", "dispatch")
 
     compiled = builder.compile(checkpointer=checkpointer or MemorySaver(), store=backing_store)
     return compiled, memory_proxy, backing_store

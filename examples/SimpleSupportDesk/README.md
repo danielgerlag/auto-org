@@ -62,7 +62,7 @@ public sealed class PaymentApiTool : IPaymentApiTool
 var engine = new OrgFabricEngine(
     bundle, ProofPolicy.DevBfs, foundryConfig,
     toolAdapters: [TypedContractBridge.AdaptTool<IPaymentApiTool>(new PaymentApiTool())],
-    approvalHandler: approvalHandler);
+    roleTaskHandler: roleTaskHandler);
 ```
 
 ## Run It

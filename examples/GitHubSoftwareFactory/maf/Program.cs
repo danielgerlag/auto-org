@@ -45,7 +45,7 @@ IOrgToolAdapter[] tools =
 ];
 
 var config = OrgRuntimeConfig.FromBindingsFile(bindingsFile, spec);
-await using var engine = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, config, tools, new AutoApproveHumanHandler());
+await using var engine = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, config, tools, new AutoRespondRoleTaskHandler());
 Console.WriteLine($"Bindings: {Path.GetFileName(bindingsFile)} (builder-llm={config.ModelTiers["builder-llm"].Provider}/{config.ModelTiers["builder-llm"].Deployment})");
 
 // 3. Fetch real GitHub issues via `gh` CLI (either requested --issue numbers or all open issues)

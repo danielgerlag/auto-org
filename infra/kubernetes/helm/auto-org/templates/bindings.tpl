@@ -11,7 +11,7 @@ connection_string = "Host=${PG_HOST};Port=${PG_PORT};Database=${PG_DATABASE};Use
 {{ end }}
 [server]
 admin_api_key = "${ADMIN_API_KEY}"
-approval_mode = "{{ .Values.server.approvals }}"
+role_task_mode = "{{ .Values.server.approvals }}"
 
 [ingress]
 sync_wait_sec = {{ .Values.server.ingressSyncWaitSeconds | int }}

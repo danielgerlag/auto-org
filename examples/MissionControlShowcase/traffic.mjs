@@ -125,7 +125,7 @@ function nextRequest() {
 
 const BINDINGS_BY_ORG = {
   'commerce-platform': `[server]
-approval_mode = "deferred"
+role_task_mode = "deferred"
 
 [tools.PaymentGateway]
 cost_usd_per_call = 0.02
@@ -140,7 +140,7 @@ cost_usd_per_call = 0.001
 cost_usd_per_call = 0.002
 `,
   'incident-response': `[server]
-approval_mode = "deferred"
+role_task_mode = "deferred"
 
 [tools.ClusterOps]
 cost_usd_per_call = 0.015
@@ -152,7 +152,7 @@ cost_usd_per_call = 0.004
 cost_usd_per_call = 0.002
 `,
   'treasury-ops': `[server]
-approval_mode = "deferred"
+role_task_mode = "deferred"
 
 [tools.SwiftRail]
 cost_usd_per_call = 0.05
@@ -168,7 +168,7 @@ cost_usd_per_call = 0.003
 async function deployOrgs(baseUrl) {
   for (const org of ORGS) {
     const source = await readFile(join(here, 'orgs', org.file), 'utf8');
-    const bindingsToml = BINDINGS_BY_ORG[org.id] ?? '[server]\napproval_mode = "deferred"\n';
+    const bindingsToml = BINDINGS_BY_ORG[org.id] ?? '[server]\nrole_task_mode = "deferred"\n';
     const resp = await fetch(`${baseUrl}/v1/orgs/${org.id}/deploy`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -188,19 +188,19 @@ async function deployOrgs(baseUrl) {
 async function resolveSomeApprovals(baseUrl, ratio) {
   if (ratio <= 0) return;
   try {
-    const resp = await fetch(`${baseUrl}/v1/approvals/pending`);
+    const resp = await fetch(`${baseUrl}/v1/role-tasks/pending`);
     if (!resp.ok) return;
     const data = await resp.json();
     const pending = data.pending ?? [];
     for (const item of pending.slice(0, 10)) {
       if (Math.random() > ratio) continue;
       const orgId = item.orgId;
-      const requestId = item.requestId;
-      if (!orgId || !requestId) continue;
-      await fetch(`${baseUrl}/v1/orgs/${encodeURIComponent(orgId)}/approvals/${encodeURIComponent(requestId)}/decide`, {
+      const taskId = item.taskId;
+      if (!orgId || !taskId) continue;
+      await fetch(`${baseUrl}/v1/orgs/${encodeURIComponent(orgId)}/role-tasks/${encodeURIComponent(taskId)}/respond`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ approved: Math.random() < 0.85, reason: 'showcase traffic auto-decision' }),
+        body: JSON.stringify({ response: { approved: Math.random() < 0.85 }, reason: 'showcase traffic auto-response' }),
       }).catch(() => {});
     }
   } catch {

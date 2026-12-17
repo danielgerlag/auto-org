@@ -186,7 +186,7 @@ public sealed class InternalDeliveryFlowControlTests
             RetryBackoffMaxMs: 60,
             Targets: new Dictionary<string, DeliveryTargetEntry>(StringComparer.Ordinal) { ["Sink"] = new(MaxConcurrency: 2) });
         var cfg = new OrgRuntimeConfig(new Dictionary<string, ModelTierBinding>(), new Dictionary<string, DecisionTierBinding>(), DeliveryBinding: delivery);
-        await using var engine = new OrgFabricEngine(bundle, ProofPolicy.UnsafeUnverified, cfg, [], new AutoApproveHumanHandler());
+        await using var engine = new OrgFabricEngine(bundle, ProofPolicy.UnsafeUnverified, cfg, [], new AutoRespondRoleTaskHandler());
 
         const int fanIn = 50;
         var tasks = Enumerable.Range(1, fanIn).Select(i =>
@@ -227,7 +227,7 @@ public sealed class InternalDeliveryFlowControlTests
                 ["NodeB"] = new(MaxConcurrency: 1),
             });
         var cfg = new OrgRuntimeConfig(new Dictionary<string, ModelTierBinding>(), new Dictionary<string, DecisionTierBinding>(), DeliveryBinding: delivery);
-        await using var engine = new OrgFabricEngine(bundle, ProofPolicy.UnsafeUnverified, cfg, [], new AutoApproveHumanHandler());
+        await using var engine = new OrgFabricEngine(bundle, ProofPolicy.UnsafeUnverified, cfg, [], new AutoRespondRoleTaskHandler());
 
         var tasks = Enumerable.Range(0, 4).Select(i =>
             engine.SubmitExternalAsync($"cyc-{i}", "Client", "NodeA", "Kick",

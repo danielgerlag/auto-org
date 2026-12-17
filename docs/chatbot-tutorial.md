@@ -122,7 +122,7 @@ The web backend needs one ingress call (`POST /api/chat`) and one memory state e
 var spec = AorgParser.Parse(await File.ReadAllTextAsync(aorgPath));
 var proof = OrgModelChecker.Verify(spec, spec.Verifications[0]);
 var bundle = OrgBundle.Build(spec, aorgSource, new ProofAttestation("dev_bfs", proof.Passed, ...));
-var engine = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, foundry, [], new AutoApproveHumanHandler());
+var engine = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, foundry, [], new AutoRespondRoleTaskHandler(spec));
 
 app.MapGet("/healthz", () => Results.Ok(new { status = "ok" }));
 app.MapGet("/", async () => Results.Content(await File.ReadAllTextAsync(webUiPath), "text/html"));

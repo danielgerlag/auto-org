@@ -449,7 +449,7 @@ public static class InductiveInvariantProver
                     try
                     {
                         var pre = enc.FreshState(actor, "p");
-                        var payload = enc.FreshPayload(_messages.GetValueOrDefault(h.MsgType), "m");
+                        var payload = enc.FreshPayload(HandlerMessageDecl(actor, h), "m");
                         var run = enc.RunHandler(actor, h, pre, enc.Fresh(SSort.Str, "k"), payload, "true", "x", _ => enc.FreshState(actor, "y"));
                         foreach (var e in run.Emits)
                         {
@@ -476,30 +476,48 @@ public static class InductiveInvariantProver
             _ => []
         });
 
-        /// <summary>
-        /// `ApprovalGranted` from role principals is materialized by the runtime (ActorStateCodec.Materialize) with only
-        /// the key field, `role` and `payload_hash`; any other declared field is absent. This only describes approvals
-        /// when no actor or agent shares a role's name (such a principal could send an arbitrary payload).
-        /// </summary>
-        private bool IsRoleApproval(ActorHandler h, bool requireAllRoles)
+        private MsgDecl? HandlerMessageDecl(ActorDecl actor, ActorHandler h)
         {
-            if (h.MsgType != ExternalIngressGuard.ApprovalGrantedMsgType || h.AllowedSources.Count == 0) return false;
+            if (_messages.TryGetValue(h.MsgType, out var md)) return md;
+            var rt = spec.RoleTaskDecls.FirstOrDefault(t => t.Name == h.MsgType);
+            if (rt is not null)
+            {
+                var fields = new List<FieldDecl>
+                {
+                    new("role", "Str"),
+                    new("principal", "Str"),
+                    new("hash", "Hash")
+                };
+                if (actor.KeyBy is not null) fields.Add(actor.KeyBy);
+                foreach (var rf in rt.ResponseFields) fields.Add(new(rf.Name, rf.TypeName));
+                return new MsgDecl(rt.Name, fields);
+            }
+            if (h.HandlerKind == "role_task_timeout")
+            {
+                var fields = new List<FieldDecl>
+                {
+                    new("role", "Str"),
+                    new("task", "Str"),
+                    new("hash", "Hash")
+                };
+                if (actor.KeyBy is not null) fields.Add(actor.KeyBy);
+                return new MsgDecl(h.MsgType, fields);
+            }
+            return null;
+        }
+
+        /// <summary>
+        /// Declared `role_task` responses from role principals are materialized by the runtime (RoleTaskCodec)
+        /// with the key field, `role`, `principal`, `hash`, and all typed response fields.
+        /// </summary>
+        private bool IsRoleTaskResponse(ActorHandler h, bool requireAllRoles)
+        {
+            if (!spec.RoleTaskDecls.Any(rt => rt.Name == h.MsgType) || h.AllowedSources.Count == 0) return false;
             bool IsPureRole(string s) => _roles.Contains(s) && spec.Actors.All(a => a.Name != s) && spec.Agents.All(a => a.Name != s);
             return requireAllRoles ? h.AllowedSources.All(IsPureRole) : h.AllowedSources.Any(IsPureRole);
         }
 
-        private SVal ShapePayload(ActorDecl actor, ActorHandler h, SVal payload)
-        {
-            if (!IsRoleApproval(h, requireAllRoles: false)) return payload;
-            var keyName = actor.KeyBy?.Name ?? "task_id";
-            var shaped = payload.Fields!.ToDictionary(
-                kv => kv.Key,
-                kv => (kv.Key == keyName || kv.Key is "role" or "payload_hash") && kv.Value.Sort == SSort.Str
-                    ? kv.Value
-                    : SVal.Unsupported($"field '{h.MsgType}.{kv.Key}' is not set (or not a string) on runtime-materialized approvals"),
-                StringComparer.Ordinal);
-            return SVal.Record(shaped);
-        }
+        private SVal ShapePayload(ActorDecl actor, ActorHandler h, SVal payload) => payload;
         public List<string> Notes { get; } = [];
         /// <summary>Actor name → assumption subjects (Domain.Name) its proofs used to constrain incoming payloads.</summary>
         public Dictionary<string, HashSet<string>> AppliedAssumptions { get; } = new(StringComparer.Ordinal);
@@ -632,7 +650,7 @@ public static class InductiveInvariantProver
             {
                 var h = actor.Handlers[i];
                 var guard = script.Fresh($"guard_h{i}", "Bool");
-                var payload = ShapePayload(actor, h, enc.FreshPayload(_messages.GetValueOrDefault(h.MsgType), $"h{i}.{h.ParamName}"));
+                var payload = ShapePayload(actor, h, enc.FreshPayload(HandlerMessageDecl(actor, h), $"h{i}.{h.ParamName}"));
                 foreach (var c in PayloadConstraints(actor, h, payload, key, enc))
                     script.Assert($"(=> {guard} {c})");
                 int hi = i;
@@ -726,13 +744,22 @@ public static class InductiveInvariantProver
         private IEnumerable<string> PayloadConstraints(ActorDecl actor, ActorHandler h, SVal payload, SVal key, SymbolicEncoder enc)
         {
             var fields = payload.Fields!;
-            // Signed approvals are materialized by the runtime with role = approving role, key = actor key.
-            if (IsRoleApproval(h, requireAllRoles: true))
+            // Signed role_task responses are materialized by the runtime with role = responding role, key = actor key, and valid enum variants.
+            if (IsRoleTaskResponse(h, requireAllRoles: true))
             {
                 if (fields.TryGetValue("role", out var role) && role.Sort == SSort.Str)
                     yield return Smt.Or(h.AllowedSources.Select(r => $"(= {role.Term} {enc.Script.Lit(r)})"));
                 if (actor.KeyBy is not null && fields.TryGetValue(actor.KeyBy.Name, out var kf) && kf.Sort == SSort.Str)
                     yield return $"(= {kf.Term} {key.Term})";
+                if (spec.RoleTaskDecls.FirstOrDefault(rt => rt.Name == h.MsgType) is { } taskDecl)
+                {
+                    foreach (var rf in taskDecl.ResponseFields)
+                    {
+                        var en = spec.Enums.FirstOrDefault(e => e.Name == rf.TypeName);
+                        if (en is not null && fields.TryGetValue(rf.Name, out var fv) && fv.Sort == SSort.Str)
+                            yield return Smt.Or(en.Values.Select(v => $"(= {fv.Term} {enc.Script.Lit(v)})"));
+                    }
+                }
             }
             foreach (var a in ApplicableAssumptions(actor, h))
             {
@@ -1088,7 +1115,7 @@ public static class InductiveInvariantProver
         {
             var lits = new SortedSet<string>(StringComparer.Ordinal);
             foreach (var e in ActorExprs(actor)) CollectStrings(e, lits);
-            foreach (var h in actor.Handlers.Where(h => h.MsgType == ExternalIngressGuard.ApprovalGrantedMsgType))
+            foreach (var h in actor.Handlers.Where(h => spec.RoleTaskDecls.Any(rt => rt.Name == h.MsgType)))
                 foreach (var s in h.AllowedSources) lits.Add(s);
             return lits.Take(16).ToList();
         }
@@ -1190,7 +1217,7 @@ public static class InductiveInvariantProver
                     {
                         var h = actor.Handlers[i];
                         var guard = script.Define($"g{t}_{i}", "Bool", $"(= {sel} {i})");
-                        var payload = ShapePayload(actor, h, enc.FreshPayload(_messages.GetValueOrDefault(h.MsgType), $"s{t}.h{i}.{h.ParamName}"));
+                        var payload = ShapePayload(actor, h, enc.FreshPayload(HandlerMessageDecl(actor, h), $"s{t}.h{i}.{h.ParamName}"));
                         if (actor.KeyBy is { } by && payload.Fields!.GetValueOrDefault(by.Name) is { Sort: SSort.Str } id)
                             script.Assert(Smt.Implies(guard, $"(= {key.Term} {id.Term})"));
                         foreach (var c in PayloadConstraints(actor, h, payload, key, enc))
@@ -1322,11 +1349,9 @@ public static class InductiveInvariantProver
                 var h = step.Handler;
                 var payload = step.Payload.Fields!.Where(f => f.Value.Sort != SSort.Unsupported)
                     .ToDictionary(f => f.Key, f => (object?)Concrete(f.Value), StringComparer.Ordinal);
-                if (_messages.TryGetValue(h.MsgType, out var decl))
+                if (HandlerMessageDecl(actor, h) is { } decl)
                 {
-                    // Reading an unsupported field already rejects the encoding. Complete
-                    // unused fields only for replay; materialized approvals intentionally omit them.
-                    if (decl.Fields.Count != payload.Count && !IsRoleApproval(h, requireAllRoles: true))
+                    if (decl.Fields.Count != payload.Count && !IsRoleTaskResponse(h, requireAllRoles: true))
                     {
                         foreach (var field in decl.Fields.Where(f => !payload.ContainsKey(f.Name)))
                             payload[field.Name] = field.TypeName switch
@@ -1351,7 +1376,7 @@ public static class InductiveInvariantProver
                     try { if (!ExprEvaluator.ToBool(ExprEvaluator.Evaluate(contract.Predicate, args))) return null; }
                     catch (Exception ex) when (ex is InvalidOperationException or OverflowException) { return null; }
                 }
-                var sender = IsRoleApproval(h, requireAllRoles: true) ? payload.GetValueOrDefault("role") as string : h.AllowedSources.FirstOrDefault();
+                var sender = IsRoleTaskResponse(h, requireAllRoles: true) ? payload.GetValueOrDefault("role") as string : h.AllowedSources.FirstOrDefault();
                 if (sender is null || !h.AllowedSources.Contains(sender)) return null;
                 var env = new OrgEnvelope($"bmc-{trace.Count}", instance, sender, actor.Name, h.MsgType, payload);
                 if (!ReferenceEquals(kernel.AuthorizeInboundRoute(actor, env), h)) return null;
@@ -1531,8 +1556,9 @@ public static class InductiveInvariantProver
                 CollectNumbers(e, numbers);
                 CollectStrings(e, strings);
             }
-            foreach (var h in actor.Handlers.Where(h => h.MsgType == ExternalIngressGuard.ApprovalGrantedMsgType))
-                foreach (var s in h.AllowedSources) strings.Add(s);
+            foreach (var h in actor.Handlers.Where(h => h.HandlerKind == "message"))
+                foreach (var s in h.AllowedSources)
+                    if (s != "*") strings.Add(s);
             var nums = numbers.Take(10).ToList();
             var strs = strings.Take(10).ToList();
 
@@ -1640,7 +1666,7 @@ public static class InductiveInvariantProver
                 LetExternStmt le => le.Args,
                 LetCallStmt lc => lc.Args,
                 EmitStmt em => em.Args,
-                RequestApprovalStmt ra => [ra.RolesExpr],
+                AssignRoleTaskStmt rt => rt.Args.Append(rt.RolesExpr).Concat(rt.PayloadHashExpr is null ? [] : [rt.PayloadHashExpr]),
                 IfStmt i => i.ThenBranch.SelectMany(Stmt).Concat(i.ElseBranch.SelectMany(Stmt)).Prepend(i.Condition),
                 _ => []
             };
@@ -1894,7 +1920,9 @@ public static class InductiveInvariantProver
                 LetExternStmt le => le.Args.Any(a => ExprReads(a, fields)),
                 LetCallStmt lc => lc.Args.Any(a => ExprReads(a, fields)),
                 EmitStmt em => em.Args.Any(a => ExprReads(a, fields)),
-                RequestApprovalStmt ra => ExprReads(ra.RolesExpr, fields),
+                AssignRoleTaskStmt rt => rt.Args.Any(a => ExprReads(a, fields))
+                    || ExprReads(rt.RolesExpr, fields)
+                    || (rt.PayloadHashExpr is not null && ExprReads(rt.PayloadHashExpr, fields)),
                 IfStmt i => ExprReads(i.Condition, fields) || StmtsRead(i.ThenBranch, fields) || StmtsRead(i.ElseBranch, fields),
                 _ => false
             });

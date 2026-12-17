@@ -43,6 +43,13 @@ def reminder_msg_type(name: str) -> str:
     return f"__reminder__:{name}"
 
 
+ROLE_TASK_TIMEOUT_SENDER = "__role_task_timeout__"
+
+
+def role_task_timeout_msg_type(task_name: str) -> str:
+    return f"__role_task_timeout__:{task_name}"
+
+
 def parse_duration_seconds(raw: str) -> float:
     s = raw.strip().lower()
     if s.endswith("ms"):
@@ -331,7 +338,11 @@ def eval_expr(
         if fn == "approved_by":
             if not isinstance(env, EffectEnvironment):
                 raise ValueError("approved_by is valid only in effect predicates")
-            return isinstance(args[0], str) and args[0] == env.approved_role
+            return isinstance(args[0], str) and (
+                args[0] in env.approved_role
+                if isinstance(env.approved_role, (set, frozenset))
+                else args[0] == env.approved_role
+            )
         if fn == "effect_hash":
             if not args:
                 raise ValueError("effect_hash requires an operation")
@@ -427,6 +438,7 @@ class PythonOrgStepKernel:
         self.judges = {j["name"]: j for j in self.ir["judges"]}
         self.tools = {t["name"]: t for t in self.ir["tools"]}
         self.messages = {m["name"]: m for m in self.ir["messages"]}
+        self.role_tasks = {rt["name"]: rt for rt in (self.ir.get("roleTasks") or [])}
         self.externs = {f["name"]: f for f in (self.ir.get("externFns") or [])}
         self.effects = EffectContracts(self.ir)
 
@@ -623,15 +635,30 @@ class TurnSession:
                     payload = {mdecl["fields"][i]["name"]: eval_expr(stmt["args"][i], ev, self.kernel.tunable_overrides) for i in range(min(len(mdecl["fields"]), len(stmt["args"])))}
                     for tgt in stmt["targets"]:
                         self.outbox.append({"kind": "emit", "target": tgt, "msg_type": stmt["msgType"], "payload": copy.deepcopy(payload)})
-                elif kind == "request_approval":
+                elif kind == "assign_role_task":
+                    task_name = stmt["taskName"]
+                    rt_decl = self.kernel.role_tasks[task_name]
+                    params = rt_decl.get("params") or []
+                    args = stmt.get("args") or []
+                    ctx_args = {
+                        params[i]["name"]: eval_expr(args[i], ev, self.kernel.tunable_overrides)
+                        for i in range(min(len(params), len(args)))
+                    }
                     roles = eval_expr(stmt["rolesExpr"], ev, self.kernel.tunable_overrides)
-                    bhash = net_str(eval_expr(stmt["payloadHashExpr"], ev, self.kernel.tunable_overrides))
+                    hash_expr = stmt.get("payloadHashExpr")
+                    bhash = "" if hash_expr is None else net_str(eval_expr(hash_expr, ev, self.kernel.tunable_overrides))
                     if _is_str_collection(roles):
                         role_names = [net_str(r) for r in roles]
                     else:
                         role_names = [] if roles is None else [net_str(roles)]
                     for r in role_names:
-                        self.outbox.append({"kind": "request_approval", "role": r, "bound_hash": bhash})
+                        self.outbox.append({
+                            "kind": "assign_role_task",
+                            "role": r,
+                            "task": task_name,
+                            "context_args": copy.deepcopy(ctx_args),
+                            "bound_hash": bhash,
+                        })
                 elif kind == "escalate":
                     self.outbox.append({"kind": "escalate", "role": stmt["roleName"], "reason": stmt["reason"]})
                 elif kind == "schedule_timer":

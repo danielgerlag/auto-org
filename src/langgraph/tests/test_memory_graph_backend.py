@@ -65,7 +65,7 @@ org PyGraphOrg version "1.0.0" {
   }
 
   role Steward {
-    sla: 2h on_timeout -> default_reject
+    sla: 2h on_timeout -> expire
   }
 
   actor CuratorActor {
@@ -281,7 +281,7 @@ org PyOptInGraphOrg version "1.0.0" {
   memory Knowledge : graph { classification: Internal }
   memory_group ReaderGrp { Knowledge: read | propose }
   memory_group WriterGrp { Knowledge: read | write }
-  role Admin { sla: 1h on_timeout -> default_reject }
+  role Admin { sla: 1h on_timeout -> expire }
   agent ReaderAgent {
     harness { model: tier("fast"), max_turns: 2 }
     memory_groups: [ReaderGrp]

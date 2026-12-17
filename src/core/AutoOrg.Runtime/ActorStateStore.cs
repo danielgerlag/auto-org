@@ -679,11 +679,12 @@ public static class ActorStateCodec
                 case InvokeIrreversibleToolOutbox tool:
                     clonedEffect = new InvokeIrreversibleToolOutbox(tool.IdempotencyKey, tool.ToolName, tool.OpName, CloneDict(tool.NamedArgs));
                     break;
-                case RequestApprovalOutbox approval:
-                    envelope = new OrgEnvelope("approval_" + digest, input.CorrelationId, approval.RoleName, actor.Name,
-                        "ApprovalGranted", new Dictionary<string, object?>(StringComparer.Ordinal)
+                case RoleTaskOutbox rt:
+                    clonedEffect = new RoleTaskOutbox(rt.RoleName, rt.TaskName, CloneDict(rt.ContextArgs), rt.BoundHash);
+                    envelope = new OrgEnvelope("rt_" + digest, input.CorrelationId, rt.RoleName, actor.Name,
+                        rt.TaskName, new Dictionary<string, object?>(StringComparer.Ordinal)
                         {
-                            [actor.KeyBy?.Name ?? "task_id"] = key, ["role"] = approval.RoleName, ["payload_hash"] = approval.BoundHash
+                            [actor.KeyBy?.Name ?? "task_id"] = key, ["role"] = rt.RoleName, ["hash"] = rt.BoundHash
                         }, rootId);
                     break;
             }
@@ -735,6 +736,7 @@ public static class ActorStateCodec
             {
                 EmitMessageOutbox emit => new EmitMessageOutbox(emit.Target, emit.MsgType, CloneDict(emit.Payload)),
                 InvokeIrreversibleToolOutbox tool => new InvokeIrreversibleToolOutbox(tool.IdempotencyKey, tool.ToolName, tool.OpName, CloneDict(tool.NamedArgs)),
+                RoleTaskOutbox rt => new RoleTaskOutbox(rt.RoleName, rt.TaskName, CloneDict(rt.ContextArgs), rt.BoundHash),
                 var other => other
             };
             var clonedEnv = delivery.Envelope is null ? null : CloneEnvelope(delivery.Envelope);
@@ -1082,12 +1084,15 @@ public static class ActorStateCodec
                 w.WritePropertyName("envelope");
                 WriteEnvelope(w, delivery.Envelope ?? throw new JsonException("Missing emit envelope."));
                 break;
-            case RequestApprovalOutbox approval:
-                w.WriteString("kind", "request_approval");
-                w.WriteString("role_name", approval.RoleName);
-                w.WriteString("bound_hash", approval.BoundHash);
-                w.WritePropertyName("approved_envelope");
-                WriteEnvelope(w, delivery.Envelope ?? throw new JsonException("Missing approval envelope."));
+            case RoleTaskOutbox rt:
+                w.WriteString("kind", "assign_role_task");
+                w.WriteString("role_name", rt.RoleName);
+                w.WriteString("task_name", rt.TaskName);
+                w.WriteString("bound_hash", rt.BoundHash);
+                w.WritePropertyName("context_args");
+                WriteDict(w, rt.ContextArgs);
+                w.WritePropertyName("response_envelope");
+                WriteEnvelope(w, delivery.Envelope ?? throw new JsonException("Missing role_task envelope."));
                 break;
             case EscalateOutbox escalate:
                 w.WriteString("kind", "escalate");
@@ -1239,7 +1244,7 @@ public static class ActorStateCodec
         {
             "invoke_tool" => new InvokeIrreversibleToolOutbox(S(e, "idempotency_key"), S(e, "tool_name"), S(e, "op_name"), Map(e.GetProperty("args"))),
             "emit" => Emit(envelope = Envelope(e.GetProperty("envelope"))),
-            "request_approval" => Approval(e, envelope = Envelope(e.GetProperty("approved_envelope"))),
+            "assign_role_task" => RoleTask(e, envelope = Envelope(e.GetProperty("response_envelope"))),
             "escalate" => new EscalateOutbox(S(e, "role_name"), S(e, "reason")),
             "append_memory" => new AppendMemoryOutbox(S(e, "memory_name"), S(e, "entry")),
             "curate_memory" => new CurateMemoryOutbox(S(e, "memory_name"), S(e, "entry")),
@@ -1252,7 +1257,8 @@ public static class ActorStateCodec
         return new(S(e, "effect_id"), effect, envelope);
     }
     private static OutboxEffect Emit(OrgEnvelope e) => new EmitMessageOutbox(e.Target, e.MsgType, new(e.Payload, StringComparer.Ordinal));
-    private static OutboxEffect Approval(JsonElement e, OrgEnvelope _) => new RequestApprovalOutbox(S(e, "role_name"), S(e, "bound_hash"));
+    private static OutboxEffect RoleTask(JsonElement e, OrgEnvelope _) => new RoleTaskOutbox(
+        S(e, "role_name"), S(e, "task_name"), Map(e.GetProperty("context_args")), S(e, "bound_hash"));
     private static string S(JsonElement e, string name) => e.GetProperty(name).GetString() ?? throw new JsonException($"Missing string {name}.");
     private static string? OptionalString(JsonElement e, string name)
         => e.GetProperty(name).ValueKind == JsonValueKind.Null ? null : S(e, name);

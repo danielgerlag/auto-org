@@ -86,10 +86,10 @@ public sealed class SalesExterns : IOrgExternDispatcher
     }
 }
 
-public sealed class SalesVpApprovalHandler : IHumanApprovalHandler
+public sealed class SalesVpRoleTaskHandler : IRoleTaskHandler
 {
-    public Task<HumanApprovalDecision> RequestApprovalAsync(HumanApprovalRequest req, CancellationToken ct = default)
-        => Task.FromResult(new HumanApprovalDecision(true, "vp.sales@acme.example", $"VP approved enterprise discount for {req.CorrelationId}"));
+    public Task<RoleTaskResponse> AssignRoleTaskAsync(RoleTaskRequest req, CancellationToken ct = default)
+        => Task.FromResult(new RoleTaskResponse(new Dictionary<string, object?> { ["approved"] = true }, "vp.sales@acme.example", Reason: $"VP approved enterprise discount for {req.CorrelationId}"));
 }
 
 /// <summary>
@@ -108,5 +108,5 @@ public sealed class SalesOrgToolModule : IOrgToolModule
     ];
 
     public IOrgExternDispatcher CreateExterns(IReadOnlyDictionary<string, string> options) => new SalesExterns();
-    public IHumanApprovalHandler CreateApprovalHandler(IReadOnlyDictionary<string, string> options) => new SalesVpApprovalHandler();
+    public IRoleTaskHandler CreateRoleTaskHandler(IReadOnlyDictionary<string, string> options) => new SalesVpRoleTaskHandler();
 }

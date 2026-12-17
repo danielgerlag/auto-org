@@ -50,7 +50,7 @@ public sealed class IngressHygieneTests
     {
         var req = new HttpRequestMessage(HttpMethod.Post, path) { Content = new StringContent(body, Encoding.UTF8, "application/json") };
         req.Headers.Add("X-AutoOrg-Timestamp", ts);
-        req.Headers.Add("X-AutoOrg-Signature", SignedApprovalVerifier.ComputeIngressSignature(
+        req.Headers.Add("X-AutoOrg-Signature", SignedRoleTaskVerifier.ComputeIngressSignature(
             secret, "POST", path, sender, correlationId, idempotencyKey, ts, Encoding.UTF8.GetBytes(body)));
         return req;
     }
@@ -60,10 +60,10 @@ public sealed class IngressHygieneTests
     [Fact]
     public void DeriveIngressEnvelopeId_MatchesTheSharedGoldenVectors()
     {
-        Assert.Equal("ing_b8e858a28ee8651c04ef96f7114270bd", SignedApprovalVerifier.DeriveIngressEnvelopeId(
+        Assert.Equal("ing_b8e858a28ee8651c04ef96f7114270bd", SignedRoleTaskVerifier.DeriveIngressEnvelopeId(
             "Acme", "post", "/v1/ingress/Intake/Submit", "Partner", null, "1700000000",
             Encoding.UTF8.GetBytes("""{"payload":{"id":"k-1"}}""")));
-        Assert.Equal("ing_d0d87270be62f1d7a59baa16d8337b2b", SignedApprovalVerifier.DeriveIngressEnvelopeId(
+        Assert.Equal("ing_d0d87270be62f1d7a59baa16d8337b2b", SignedRoleTaskVerifier.DeriveIngressEnvelopeId(
             "org-über", "POST", "/v1/orgs/org-über/ingress/Intake/Submit", "Grüße", "corr-7", "1700000123",
             Encoding.UTF8.GetBytes("""{"payload":{"note":"hé"}}""")));
     }
@@ -113,7 +113,7 @@ public sealed class IngressHygieneTests
             }
 
             var ts = NowTs();
-            var expected = SignedApprovalVerifier.DeriveIngressEnvelopeId(
+            var expected = SignedRoleTaskVerifier.DeriveIngressEnvelopeId(
                 "HygieneOrg", "POST", "/v1/ingress/Echo/Ping", "Client", "", ts, Encoding.UTF8.GetBytes(body));
             for (var i = 0; i < 2; i++)
             {
@@ -182,7 +182,7 @@ public sealed class IngressHygieneTests
                 var resp = await http.SendAsync(req);
                 resp.EnsureSuccessStatusCode();
                 Assert.Equal(
-                    SignedApprovalVerifier.DeriveIngressEnvelopeId("hyg", "POST", "/v1/orgs/hyg/ingress/Echo/Ping", "Client", "KL", ts, Encoding.UTF8.GetBytes(keylessBody)),
+                    SignedRoleTaskVerifier.DeriveIngressEnvelopeId("hyg", "POST", "/v1/orgs/hyg/ingress/Echo/Ping", "Client", "KL", ts, Encoding.UTF8.GetBytes(keylessBody)),
                     JsonDocument.Parse(await resp.Content.ReadAsStringAsync()).RootElement.GetProperty("envelopeId").GetString());
             }
 
@@ -226,7 +226,7 @@ public sealed class IngressHygieneTests
     public async Task StandaloneIngressHost_404sBadTargets_AndDedupsAKeylessSignedReplay()
     {
         const string secret = "standalone-secret";
-        await using var engine = new OrgFabricEngine(Bundle(EchoSource), ProofPolicy.DevBfs, EmptyConfig, [], new AutoApproveHumanHandler());
+        await using var engine = new OrgFabricEngine(Bundle(EchoSource), ProofPolicy.DevBfs, EmptyConfig, [], new AutoRespondRoleTaskHandler());
         var port = GetFreePort();
         await using var host = new OrgHttpIngressHost(engine, port, secret);
         host.Start();
@@ -239,7 +239,7 @@ public sealed class IngressHygieneTests
             var req = new HttpRequestMessage(HttpMethod.Post, host.BaseUrl + path) { Content = new ByteArrayContent(raw) };
             req.Headers.Add("X-Sender", "Client");
             req.Headers.Add("X-AutoOrg-Timestamp", ts);
-            req.Headers.Add("X-AutoOrg-Signature", SignedApprovalVerifier.ComputeIngressSignature(secret, "POST", path, "Client", null, null, ts, raw));
+            req.Headers.Add("X-AutoOrg-Signature", SignedRoleTaskVerifier.ComputeIngressSignature(secret, "POST", path, "Client", null, null, ts, raw));
             return req;
         }
 
@@ -268,7 +268,7 @@ public sealed class IngressHygieneTests
     [Fact]
     public async Task KeyedActor_WithoutItsKeyField_UsesTheSingletonInstance()
     {
-        await using var engine = new OrgFabricEngine(Bundle(EchoSource), ProofPolicy.DevBfs, EmptyConfig, [], new AutoApproveHumanHandler());
+        await using var engine = new OrgFabricEngine(Bundle(EchoSource), ProofPolicy.DevBfs, EmptyConfig, [], new AutoRespondRoleTaskHandler());
         await engine.SubmitExternalAsync("corr", "Client", "Echo", "Ping", new());
         Assert.Equal(1, engine.GetActorState("Echo", "__singleton__")!["hits"]);
     }
@@ -278,7 +278,7 @@ public sealed class IngressHygieneTests
           msg Start(id: Id)
           msg Job(id: Id)
           msg Result(id: Id)
-          role Ops { sla: 1h on_timeout -> default_reject }
+          role Ops { sla: 1h on_timeout -> expire }
           actor Front keyed_by(id: Id) {
             state { started: Int = 0 }
             on s: Start from Caller {
@@ -358,7 +358,7 @@ public sealed class IngressHygieneTests
         var cfg = new OrgRuntimeConfig(
             new Dictionary<string, ModelTierBinding> { ["m"] = new("fake") },
             new Dictionary<string, DecisionTierBinding>());
-        var engine = new OrgFabricEngine(Bundle(AgentChainSource), ProofPolicy.DevBfs, cfg, [], new AutoApproveHumanHandler(), actorStateStore: store);
+        var engine = new OrgFabricEngine(Bundle(AgentChainSource), ProofPolicy.DevBfs, cfg, [], new AutoRespondRoleTaskHandler(), actorStateStore: store);
         engine.RegisterExternalAgent("Worker", shell =>
             new ChatClientAgent(new EmitResultChatClient(), instructions: shell.CompiledInstructions, name: shell.AgentName, tools: shell.BoundTools));
         return engine;

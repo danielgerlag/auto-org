@@ -216,7 +216,7 @@ public sealed class OrleansProviderTests
                 SpecPath = specPath,
                 BindingsPath = bindingsPath,
                 MockTools = true,
-                ApprovalModeOverride = "deferred",
+                RoleTaskModeOverride = "deferred",
                 ClusterMode = "orleans",
                 OrleansUseLocalhost = true,
                 Port = FreePort(),
@@ -323,18 +323,18 @@ public sealed class OrleansProviderTests
                 string requestId = "";
                 await WaitUntilAsync(async () =>
                 {
-                    using var pendingDoc = JsonDocument.Parse(await http.GetStringAsync(Url("/v1/approvals/pending")));
+                    using var pendingDoc = JsonDocument.Parse(await http.GetStringAsync(Url("/v1/role-tasks/pending")));
                     var items = pendingDoc.RootElement.GetProperty("pending").EnumerateArray().ToList();
                     if (items.Count != 1) return false;
                     Assert.Equal("FinanceLead", items[0].GetProperty("roleName").GetString());
                     Assert.Equal("C-500", items[0].GetProperty("actorKey").GetString());
-                    requestId = items[0].GetProperty("requestId").GetString()!;
+                    requestId = items[0].GetProperty("taskId").GetString()!;
                     return true;
-                }, "FinanceLead approval gate to park");
+                }, "FinanceLead role task to park");
 
-                using (var decideResp = await http.PostAsJsonAsync(Url($"/v1/approvals/{requestId}/decide"), new
+                using (var decideResp = await http.PostAsJsonAsync(Url($"/v1/role-tasks/{requestId}/respond"), new
                 {
-                    approved = true,
+                    response = new { approved = true },
                     principal = "cfo@company.com",
                     reason = "Approved"
                 }))
@@ -387,7 +387,7 @@ public sealed class OrleansProviderTests
               msg RawItem(id: Id, note: Str)
               msg WorkItem(id: Id, note: Str)
               msg DoneItem(id: Id, score: Int)
-              role OpsLead { sla: 1h on_timeout -> default_reject }
+              role OpsLead { sla: 1h on_timeout -> expire }
 
               actor IntakeActor keyed_by(id: Id) {
                 state { seen: Bool = false }
@@ -494,7 +494,7 @@ public sealed class OrleansProviderTests
               msg Analyze(id: Id)
               msg Analyzed(id: Id, score: Int)
               msg Finished(id: Id, score: Int)
-              role OpsLead { sla: 1h on_timeout -> default_reject }
+              role OpsLead { sla: 1h on_timeout -> expire }
 
               actor Coordinator keyed_by(id: Id) {
                 state { started: Bool = false score: Int = 0 }
@@ -608,7 +608,8 @@ public sealed class OrleansProviderTests
               msg Trigger(id: Id)
               msg CheckApproval(id: Id)
               msg Restricted(id: Id)
-              role Reviewer { sla: 1h on_timeout -> default_reject }
+              role_task ApproveCheck(id: Id) { prompt: "Approve?" response { approved: Bool } authorizes when approved }
+              role Reviewer { sla: 1h on_timeout -> expire }
 
               agent IntakeAgent {
                 harness { model: tier("fast-llm"), max_turns: 2 }
@@ -622,7 +623,7 @@ public sealed class OrleansProviderTests
 
               stateless actor GateWorker {
                 on c: CheckApproval from IntakeAgent {
-                  request_approval {Reviewer} on_hash c.id
+                  assign ApproveCheck(c.id) -> {Reviewer} on_hash c.id
                 }
               }
 
@@ -647,7 +648,7 @@ public sealed class OrleansProviderTests
             {
                 SpecPath = specPath,
                 BindingsPath = bindingsPath,
-                ApprovalModeOverride = "deferred",
+                RoleTaskModeOverride = "deferred",
                 ProofPolicyOverride = ProofPolicy.UnsafeUnverified,
                 ClusterMode = "orleans",
                 OrleansUseLocalhost = true,
@@ -694,7 +695,7 @@ public sealed class OrleansProviderTests
                     resp.EnsureSuccessStatusCode();
                 }
 
-                using (var pendingDoc = JsonDocument.Parse(await http.GetStringAsync(Url("/v1/approvals/pending"))))
+                using (var pendingDoc = JsonDocument.Parse(await http.GetStringAsync(Url("/v1/role-tasks/pending"))))
                 {
                     var gate = Assert.Single(pendingDoc.RootElement.GetProperty("pending").EnumerateArray());
                     Assert.Equal("GateWorker", gate.GetProperty("actorName").GetString());

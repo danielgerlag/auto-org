@@ -181,7 +181,7 @@ public class Phase3EnterpriseTests
         Assert.Equal(50, repA.Runs);
         Assert.Equal(repA.LatencyP95Ms, repB.LatencyP95Ms);
         Assert.Equal(repA.MeanCostUsd, repB.MeanCostUsd);
-        Assert.Equal(repA.TotalApprovalsRequested, repB.TotalApprovalsRequested);
+        Assert.Equal(repA.TotalRoleTasksAssigned, repB.TotalRoleTasksAssigned);
 
         // 4. aorg diff v1 -> v2 reports MIGRATION_SAFE
         var sw4 = new StringWriter();
@@ -372,7 +372,7 @@ public class Phase3EnterpriseTests
         var cfg = OrgRuntimeConfig.FromBindingsFile(bindingsPath, s1);
 
         var shippingTool = new RecordingMockToolAdapter(s1.Tools.First(t => t.Name == "ShippingApi"));
-        await using var engine = new OrgFabricEngine(b1, ProofPolicy.DevBfs, cfg, [shippingTool], new AutoApproveHumanHandler());
+        await using var engine = new OrgFabricEngine(b1, ProofPolicy.DevBfs, cfg, [shippingTool], new AutoRespondRoleTaskHandler());
 
         // Submit ORD-1 on v1 (amount 1200 -> AutoApprove -> approved_amount=1200, legacy_checked=true)
         await engine.SubmitExternalAsync("ORD-1", "Customer", "IntakeActor", "OrderSubmitted",
@@ -563,7 +563,7 @@ public class Phase3EnterpriseTests
         var cfg = OrgRuntimeConfig.FromBindingsFile(bindingsPath, s1);
 
         var shippingTool = new RecordingMockToolAdapter(s1.Tools.First(t => t.Name == "ShippingApi"));
-        await using var engine = new OrgFabricEngine(b1, ProofPolicy.DevBfs, cfg, [shippingTool], new AutoApproveHumanHandler());
+        await using var engine = new OrgFabricEngine(b1, ProofPolicy.DevBfs, cfg, [shippingTool], new AutoRespondRoleTaskHandler());
 
         // Trigger ORD-1 on v1 -> incurs $0.04 ShippingApi cost
         await engine.SubmitExternalAsync("ORD-1", "Customer", "IntakeActor", "OrderSubmitted",

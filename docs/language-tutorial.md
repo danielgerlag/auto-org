@@ -10,7 +10,14 @@ Every `.aorg` file declares an `org` block with a name and version. Inside it, `
 org RefundDesk version "1.0.0" {
   msg RefundRequested(ticket_id: Id, amount_usd: Int, reason: Str)
   msg RefundApproved(ticket_id: Id, amount_usd: Int)
-  msg ApprovalGranted(ticket_id: Id, role: Str, payload_hash: Hash)
+  role_task ApproveRefund(ticket_id: Id, amount_usd: Int) {
+    prompt: "Approve refund over $500?"
+    response {
+      approved: Bool
+      optional reason: Str = ""
+    }
+    authorizes when approved
+  }
 }
 ```
 
@@ -53,26 +60,26 @@ decision RefundTier(amount_usd: Int) -> Str by table(first) {
 
 Inside an actor handler, call a decision with `let tier = decide RefundTier(m.amount_usd)`. See [Judges, Decisions, Agents & Actors](/language/cognition-and-actors) for `utility` and `protocol` decisions and tunable thresholds.
 
-## 4. Human Roles and Approval Gates
+## 4. Roles and Role Tasks
 
-A `role` declares a human authority with an SLA and timeout policy. Actors pause work for human sign-off with `request_approval` and resume when an `ApprovalGranted` message arrives from that role.
+A `role` declares an external authority (human or external automated fulfiller) with an SLA and timeout policy. Actors assign typed `role_task` work items with `assign` (supporting binary sign-offs, multiple-choice `enum` decisions, open-ended `Str` responses, or structured forms) and resume when a validated response arrives from that role.
 
 ```aorg
 role Manager {
-  sla: 4h on_timeout -> default_reject
+  sla: 4h on_timeout -> expire
 }
 ```
 
 ```aorg
 if tier == "NeedsManager" {
   pending_usd = m.amount_usd
-  request_approval {Manager} on_hash ticket_id
+  assign ApproveRefund(ticket_id, pending_usd) -> {Manager} on_hash ticket_id
 }
 ```
 
 ```aorg
-on a: ApprovalGranted from Manager {
-  require !settled && pending_usd > 0
+on a: ApproveRefund from Manager {
+  require !settled && pending_usd > 0 && a.approved
   settled = true
   call PaymentApi.refund(ticket_id, pending_usd)
   emit RefundApproved(ticket_id, pending_usd) -> External

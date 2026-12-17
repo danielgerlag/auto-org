@@ -36,7 +36,7 @@ public class AutoOrgTests
               tool WireTool { effect: external_irreversible ops: [send] }
               memory Vault : kv { classification: Restricted }
               memory_group VaultGroup { Vault: read }
-              role Admin { sla: 1h on_timeout -> default_reject }
+              role Admin { sla: 1h on_timeout -> expire }
 
               agent LeakyAgent {
                 harness { model: tier("fast"), max_turns: 2 }
@@ -159,7 +159,7 @@ public class AutoOrgTests
         const string src = """
             org DedupOrg {
               msg Retry(task_id: Id)
-              role Lead { sla: 1h on_timeout -> default_reject }
+              role Lead { sla: 1h on_timeout -> expire }
               actor CounterActor keyed_by(task_id: Id) {
                 state { count: Int = 0 }
                 on r: Retry from Gate {
@@ -412,8 +412,8 @@ public class AutoOrgTests
     {
         const string src = """
             org DecisionModesOrg {
-              role CFO { sla: 4h on_timeout -> default_reject }
-              role GC  { sla: 4h on_timeout -> default_reject }
+              role CFO { sla: 4h on_timeout -> expire }
+              role GC  { sla: 4h on_timeout -> expire }
 
               decision RankBrief(arr: Int, margin: Int, weeks: Int) -> Float by utility {
                 require margin >= 65
@@ -460,10 +460,10 @@ public class AutoOrgTests
         Assert.Contains("\"protocolKind\": \"daci\"", manifest);
     }
 
-    private sealed class NoopApprovalHandler : IHumanApprovalHandler
+    private sealed class NoopApprovalHandler : IRoleTaskHandler
     {
-        public Task<HumanApprovalDecision> RequestApprovalAsync(HumanApprovalRequest request, CancellationToken ct = default)
-            => Task.FromResult(new HumanApprovalDecision(false, "noop", "unused"));
+        public Task<RoleTaskResponse> AssignRoleTaskAsync(RoleTaskRequest request, CancellationToken ct = default)
+            => Task.FromResult(new RoleTaskResponse(new Dictionary<string, object?> { ["approved"] = false }, "noop", Reason: "unused"));
     }
 
     [Fact]

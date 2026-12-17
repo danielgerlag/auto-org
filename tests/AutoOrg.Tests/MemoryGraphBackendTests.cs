@@ -55,7 +55,7 @@ public sealed class MemoryGraphBackendTests
           }
 
           role Steward {
-            sla: 2h on_timeout -> default_reject
+            sla: 2h on_timeout -> expire
           }
 
           actor CuratorActor {
@@ -258,7 +258,7 @@ public sealed class MemoryGraphBackendTests
             var bundle = OrgBundle.Build(spec, GraphSpec, new ProofAttestation("dev_bfs", proof.Passed, proof.ExploredStates, proof.TransitionsExplored, ["NonNegativeCurated"], "test"));
             var cfg = OrgRuntimeConfig.FromBindingsFile(bindingsPath, spec);
 
-            await using var engine = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, cfg, [], new AutoApproveHumanHandler());
+            await using var engine = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, cfg, [], new AutoRespondRoleTaskHandler());
             var mg = Assert.IsType<GitMemoryGraphBackend>(engine.Memory.GetSharedBackend("OrgKnowledge"));
 
             // 1. Create two real Git-committed Markdown nodes, link, unlink, supersede, and review
@@ -376,7 +376,7 @@ public sealed class MemoryGraphBackendTests
               memory Knowledge : graph { classification: Internal }
               memory_group ReaderGrp { Knowledge: read | propose }
               memory_group WriterGrp { Knowledge: read | write }
-              role Admin { sla: 1h on_timeout -> default_reject }
+              role Admin { sla: 1h on_timeout -> expire }
               agent ReaderAgent {
                 harness { model: tier("fast"), max_turns: 2 }
                 memory_groups: [ReaderGrp]
@@ -403,7 +403,7 @@ public sealed class MemoryGraphBackendTests
 
         // 1. Default in_memory backend opts into NO graph capabilities -> zero graph_* tools exposed
         var inMemCfg = new OrgRuntimeConfig(tiers, decTiers, OrgRuntimeConfig.Section("foundry", ("endpoint", "https://localhost.invalid")));
-        await using (var engInMem = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, inMemCfg, [], new AutoApproveHumanHandler()))
+        await using (var engInMem = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, inMemCfg, [], new AutoRespondRoleTaskHandler()))
         {
             var writerTools = engInMem.GetAgentCapabilityToolNames("WriterAgent");
             Assert.Contains("query_memory_Knowledge", writerTools);
@@ -422,7 +422,7 @@ public sealed class MemoryGraphBackendTests
         var partialCfg = new OrgRuntimeConfig(
             tiers, decTiers,
             MemoryBindings: new Dictionary<string, MemoryBindingEntry> { ["Knowledge"] = new("test_traversal_only_graph") });
-        await using (var engPartial = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, partialCfg, [], new AutoApproveHumanHandler()))
+        await using (var engPartial = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, partialCfg, [], new AutoRespondRoleTaskHandler()))
         {
             var writerTools = engPartial.GetAgentCapabilityToolNames("WriterAgent");
             Assert.Contains("graph_neighbors_Knowledge", writerTools);
@@ -446,7 +446,7 @@ public sealed class MemoryGraphBackendTests
                     ["Knowledge"] = new("git_memory_graph", Path.Combine(tmp, "store"), null,
                         new Dictionary<string, string> { ["script"] = dummyScript, ["python"] = "python3" })
                 });
-            await using var engFull = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, fullCfg, [], new AutoApproveHumanHandler());
+            await using var engFull = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, fullCfg, [], new AutoRespondRoleTaskHandler());
 
             var readerTools = engFull.GetAgentCapabilityToolNames("ReaderAgent");
             Assert.Contains("query_memory_Knowledge", readerTools);

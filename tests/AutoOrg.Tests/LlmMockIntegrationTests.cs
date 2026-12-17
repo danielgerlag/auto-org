@@ -27,7 +27,7 @@ public sealed class LlmMockIntegrationTests
             OrgRuntimeConfig.Section("foundry", ("endpoint", "http://127.0.0.1:18130"), ("api_key", "sk-mock-key-01")));
 
         await using var engine = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, config, [],
-            new AutoApproveHumanHandler(), modelDrivers: [new FoundryChatDriverFactory().Create(config)]);
+            new AutoRespondRoleTaskHandler(), modelDrivers: [new FoundryChatDriverFactory().Create(config)]);
         await engine.SubmitExternalAsync("mock-turn", "Client", "ReplyAgent", "Ask", new() { ["prompt"] = "hello" });
 
         Assert.Contains(engine.FlightLog, e => e.CorrelationId == "mock-turn" && e.EventKind == "AGENT_RUN");

@@ -26,7 +26,7 @@ await using var engine = new OrgFabricEngine(
     ProofPolicy.DevBfs,
     config,
     toolAdapters: [paymentTool],
-    approvalHandler: new AutoApproveHumanHandler(),
+    roleTaskHandler: new AutoRespondRoleTaskHandler(),
     externDispatcher: externDispatcher);
 
 Console.WriteLine("=== Scenario 1: Async extern lookup returns valid prorated refund ($120 of $200) ===");

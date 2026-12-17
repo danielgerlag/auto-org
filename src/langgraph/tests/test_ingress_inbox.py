@@ -13,7 +13,7 @@ import pytest
 from autoorg import AutoOrgLangGraphEngine
 from autoorg_core.actor_store import SqliteActorStateStore
 from autoorg_core.inbox_stores import InMemoryInboxStore
-from autoorg_core.ingress import OrgHttpIngressServer, SignedApprovalVerifier
+from autoorg_core.ingress import OrgHttpIngressServer, SignedRoleTaskVerifier
 from autoorg_core.ingress_inbox import IngressSubmission, InboxOutcome, InboxStatus
 from autoorg_core.kernel import OrgEnvelope
 from test_actor_persistence import _make_minimal_bundle
@@ -51,7 +51,7 @@ def test_handoff_returns_at_the_receiver_commit_while_the_descendant_is_still_pe
         assert pending[:2] == ("OrderActor", "K")
         assert calls == [] and engine.get_actor_state("Receiver", "K") is None
 
-        assert engine.deliver_pending(handoff) == [{"correlation_id": "c-1", "queue": [], "pending_approvals": [],
+        assert engine.deliver_pending(handoff) == [{"correlation_id": "c-1", "queue": [], "pending_role_tasks": [],
                                                      "receiver_commit_only": False}]
         assert len(calls) == 1 and engine.get_actor_state("Receiver", "K")["paid"] is True
         assert engine.actor_store.load_one("OrderActor", "K").pending_batches == []
@@ -268,7 +268,7 @@ def test_http_receipt_authorization_and_admin_endpoints(tmp_path):
         with OrgHttpIngressServer(engine, ingress_hmac_secret=secret, admin_token="admin-t") as srv:
             raw = json.dumps({"order_id": "z", "amount_usd": 1}).encode("utf-8")
             ts = str(int(time.time()))
-            sig = SignedApprovalVerifier.compute_ingress_signature(secret, "POST", "/ingress/OrderActor/PayOrder", "Client", None, "h1", ts, raw)
+            sig = SignedRoleTaskVerifier.compute_ingress_signature(secret, "POST", "/ingress/OrderActor/PayOrder", "Client", None, "h1", ts, raw)
             req = Request(f"{srv.base_url}/ingress/OrderActor/PayOrder", data=raw, method="POST", headers={
                 "X-Sender": "Client", "X-Idempotency-Key": "h1", "X-AutoOrg-Timestamp": ts, "X-AutoOrg-Signature": sig,
                 "Prefer": "wait=10"})
@@ -276,7 +276,7 @@ def test_http_receipt_authorization_and_admin_endpoints(tmp_path):
                 receipt_id = json.loads(resp.read())["receiptId"]
             path = f"/inbox/{receipt_id}"
             assert _http("GET", srv.base_url + path)[0] == 401
-            get_sig = SignedApprovalVerifier.compute_ingress_signature(secret, "GET", path, "Client", None, None, ts, b"")
+            get_sig = SignedRoleTaskVerifier.compute_ingress_signature(secret, "GET", path, "Client", None, None, ts, b"")
             signed = _http("GET", srv.base_url + path, headers={"X-AutoOrg-Timestamp": ts, "X-AutoOrg-Signature": get_sig})
             assert signed[0] == 200 and signed[2]["status"] == "completed"
             admin = {"Authorization": "Bearer admin-t"}
@@ -317,9 +317,9 @@ def test_http_server_and_visualizer_share_one_inbox_and_both_see_parked_gates(tm
             status, _, body = _http("POST", f"{srv.base_url}/ingress/OrderActor/PayOrder", {"order_id": "g", "amount_usd": 1},
                                     {"X-Correlation-Id": "corr-gate", "Prefer": "wait=10"})
             assert status == 200 and body["status"] == "completed", body
-            pending = _http("GET", f"{srv.base_url}/approvals/pending")[2]["pending"]
+            pending = _http("GET", f"{srv.base_url}/role-tasks/pending")[2]["pending"]
             assert [(p["correlation_id"], p["role"]) for p in pending] == [("corr-gate", "Reviewer")]
-            assert "approval_pending" in events
+            assert "role_task_pending" in events
             shared = srv.inbox
         assert shared._closed
 
@@ -394,7 +394,7 @@ def test_http_inbox_registers_parked_approval_gates_from_the_dispatcher(tmp_path
             status, _, body = _http("POST", f"{srv.base_url}/ingress/OrderActor/PayOrder", {"order_id": "g", "amount_usd": 1},
                                     {"X-Correlation-Id": "corr-gate", "Prefer": "wait=10"})
             assert status == 200 and body["status"] == "completed"
-            pending = _http("GET", f"{srv.base_url}/approvals/pending")[2]["pending"]
+            pending = _http("GET", f"{srv.base_url}/role-tasks/pending")[2]["pending"]
             assert [(p["correlation_id"], p["role"]) for p in pending] == [("corr-gate", "Reviewer")]
 
 

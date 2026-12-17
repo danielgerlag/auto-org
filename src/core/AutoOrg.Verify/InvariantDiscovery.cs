@@ -241,11 +241,11 @@ public static class InvariantDiscovery
                     $"Uniqueness alone does not constrain the arguments. Check {operation}({args}) against final state.");
             foreach (var (actor, body) in writers)
             {
-                var requests = body.OfType<RequestApprovalStmt>().ToList();
+                var requests = body.OfType<AssignRoleTaskStmt>().ToList();
                 var approvals = contracts.Where(e => e.ActorName == actor.Name && AorgSyntax.ContainsApproval(e.Predicate)).ToList();
                 if (requests.Count == 0 && approvals.Count == 0) continue;
                 var calls = body.OfType<LetCallStmt>().Where(c => c.ToolName == tool.Name && c.OpName == op.Name);
-                bool Matches(RequestApprovalStmt request, string role, LetCallStmt call) =>
+                bool Matches(AssignRoleTaskStmt request, string role, LetCallStmt call) =>
                     request.RolesExpr is SetLiteralExpr set && set.Elements.Any(e => e is IdentExpr id && id.Name == role ||
                         e is LiteralExpr { Value: string text } && text == role) &&
                     request.PayloadHashExpr is CallExpr { FuncName: "effect_hash" } hash &&
