@@ -1,0 +1,160 @@
+---
+title: Live Treasury Bank
+description: Vanilla aorg-server running treasury.aorg alongside a live Python web app and Streamable HTTP MCP server with capability-jailed tools and human approval gates.
+---
+
+# Live Treasury Bank
+
+`examples/LiveTreasuryBank/` is an end-to-end financial example with **zero custom org host code**. Vanilla `aorg-server` runs [`treasury.aorg`](https://github.com/danielgerlag/auto-org/blob/main/examples/LiveTreasuryBank/treasury.aorg) on port `8080`, while a zero-dependency Python 3 web app (`app/server.py`) serves a live bank UI and a Streamable HTTP `/mcp` server on port `3000`.
+
+![LiveTreasuryBank architecture: Browser UI on port 3000 sends TransferRequested to aorg-server on port 8080, where TreasuryGateActor and TreasuryAnalystAgent share BankRead and BankBoard MCP tools, FinanceController gates large or risky transfers, and only TreasuryGateActor invokes BankSettlement from its post-commit outbox](/diagrams/live-treasury-flow.svg)
+
+## One `/mcp` Server, Three Capability-Jailed Surfaces
+
+All three `tool` declarations in `treasury.aorg` bind to `http://127.0.0.1:3000/mcp` in `bindings/aorg.dev.toml`, split by effect class:
+
+| Tool | Effect class | Allowed callers | Purpose |
+| :--- | :--- | :--- | :--- |
+| `BankRead` | `read_only` | Agent and Actor | `get_account`, `list_transfers` (reads live balances and history) |
+| `BankBoard` | `sandboxed_mutating` | Agent and Actor | `post_note` (agent) and `set_status` (actor) on the live UI board |
+| `BankSettlement` | `external_irreversible` | Actor only (`policy SettlementFirewall` denies all agents) | `execute_transfer` in the post-commit durable outbox with deterministic `Idempotency-Key` |
+
+```aorg
+tool BankRead {
+  effect: read_only
+  op get_account(account_id: Str) -> Str
+  op list_transfers(account_id: Str) -> Str
+}
+
+tool BankBoard {
+  effect: sandboxed_mutating
+  op post_note(transfer_id: Id, author: Str, note: Str) -> Str
+  op set_status(transfer_id: Id, status: Str, detail: Str) -> Str
+}
+
+tool BankSettlement {
+  effect: external_irreversible
+  op execute_transfer(transfer_id: Id, from_account: Str, to_account: Str, amount_usd: Int, memo: Str) -> Str
+}
+
+policy SettlementFirewall {
+  deny agent(*) -> tool(BankSettlement)
+}
+```
+
+## Verified Guarantees (`verify TreasurySafety`)
+
+Before `aorg-server` starts (and on every `--watch` hot reload), the BFS model checker explores reachable interleavings while treating `TreasuryAnalystAgent` as adversarial, proving:
+
+- `LargeOrRiskyRequiresController`: no transfer with `amount > 10000` or `risk_score >= 70` can settle without `FinanceController` approval.
+- `NeverBothSettledAndRejected`: a transfer can never end up both settled and rejected.
+
+```aorg
+verify TreasurySafety {
+  bounds {
+    Id: {"TX-1"}
+    amount_usd: {0, 2500, 15000}
+    risk_score: {20, 80}
+    MaxMailboxes: {5}
+    MaxAgentSteps: {2}
+  }
+  world_emit User : TransferRequested -> TreasuryGateActor
+
+  invariant LargeOrRiskyRequiresController:
+    always forall t in TreasuryGateActor:
+      (t.settled && (t.amount > 10000 || t.risk_score >= 70)) implies t.approved
+
+  invariant NeverBothSettledAndRejected:
+    always forall t in TreasuryGateActor:
+      !(t.settled && t.rejected)
+}
+```
+
+## Run It
+
+Requires `FOUNDRY_ENDPOINT` and Azure login (`az login`) for `TreasuryAnalystAgent`.
+
+**Terminal 1: Start the standalone web app and `/mcp` server (`http://127.0.0.1:3000`)**
+
+```bash
+python3 examples/LiveTreasuryBank/app/server.py
+```
+
+**Terminal 2: Start vanilla `aorg-server` (`http://127.0.0.1:8080`)**
+
+```bash
+aorg-server \
+  --spec examples/LiveTreasuryBank/treasury.aorg \
+  --bindings examples/LiveTreasuryBank/bindings/aorg.dev.toml \
+  --port 8080 --ui --watch
+```
+
+## Walkthrough
+
+### 1. Auto-settled transfer (`$2,500`)
+
+Open `http://127.0.0.1:3000`, click **Preset: $2,500 Auto-Settle**, and submit. `TreasuryGateActor` marks the transfer `UNDER_REVIEW`, `TreasuryAnalystAgent` inspects accounts over MCP and posts its review note to the board, `TransferPolicy` returns `AutoSettle`, and `BankSettlement.execute_transfer` settles the transfer from the outbox.
+
+```aorg
+decision TransferPolicy(amount_usd: Int, risk_score: Int) -> Str by table(first) {
+  when amount_usd <= 0     => "Reject"
+  when risk_score >= 70    => "NeedsController"
+  when amount_usd > 10000  => "NeedsController"
+  when true                => "AutoSettle"
+}
+```
+
+![LiveTreasuryBank web UI after auto-settling a $2,500 transfer](/screenshots/live-treasury-autosettle.png)
+
+### 2. Human approval gate (`$15,000`)
+
+Click **Preset: $15,000 Approval Gate** and submit. Because `$15,000 > $10,000`, `TransferPolicy` returns `NeedsController`. `TreasuryGateActor` parks at `AWAITING_APPROVAL` and the bank UI surfaces **Approve** / **Reject** controls backed by `GET /v1/approvals/pending` and `POST /v1/approvals/{requestId}/decide`.
+
+```aorg
+// In TreasuryGateActor on RiskAssessment:
+} else {
+  pending_hash = transfer_id
+  let ack = call BankBoard.set_status(transfer_id, "AWAITING_APPROVAL", r.summary)
+  request_approval {FinanceController} on_hash transfer_id
+}
+
+// Resumes when FinanceController approves:
+on g: ApprovalGranted from FinanceController {
+  require reviewed && !settled && !rejected && g.payload_hash == pending_hash
+  approved = true
+  settled = true
+  let ack = call BankBoard.set_status(transfer_id, "APPROVED_SETTLING", "Approved by FinanceController")
+  call BankSettlement.execute_transfer(transfer_id, from_acct, to_acct, amount, memo)
+  emit TransferOutcome(transfer_id, "SETTLED", "Approved by FinanceController") -> External
+}
+```
+
+![LiveTreasuryBank web UI showing a $15,000 transfer parked at AWAITING_APPROVAL](/screenshots/live-treasury-approval.png)
+
+### 3. Live topology and pending gate in Mission Control
+
+Open `http://127.0.0.1:8080/mission` to inspect the live topology: `TreasuryGateActor`, `TreasuryAnalystAgent`, `TransferPolicy`, all three MCP tool surfaces (`BankRead`, `BankBoard`, `BankSettlement`), and the `1 pending ->` badge on `FinanceController`.
+
+![Mission Control Live Map showing LiveTreasuryBank topology and pending FinanceController approval](/screenshots/live-treasury-mission-map.png)
+
+### 4. Approve and inspect flights
+
+Click **Approve** in either the bank UI or Mission Control **Inbox**. `TreasuryGateActor` verifies `payload_hash == pending_hash` and flushes `BankSettlement.execute_transfer`. Open **Flights** in Mission Control to inspect the full timeline, including real LLM latency (`Model`), actor/tool execution (`Execution`), and human approval wait time (`Queue / wait`).
+
+![Mission Control Flight Recorder showing real LLM latency, tool execution, and approval wait time](/screenshots/live-treasury-mission-flights.png)
+
+## Exported Flight Replays
+
+Both transfers below were recorded directly from Mission Control's **Export video** feature (1280x720 WebM, 2x speed):
+
+### Auto-settle replay (`$2,500`)
+
+<video controls muted loop playsinline style="width: 100%; border-radius: 10px;">
+  <source src="/demos/live-treasury-autosettle.webm" type="video/webm" />
+</video>
+
+### Approval gate replay (`$15,000`)
+
+<video controls muted loop playsinline style="width: 100%; border-radius: 10px;">
+  <source src="/demos/live-treasury-approval.webm" type="video/webm" />
+</video>

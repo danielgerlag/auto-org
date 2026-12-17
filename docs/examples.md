@@ -5,20 +5,11 @@ description: Learn auto-org step by step from a 45-line zero-LLM actor to 12 dua
 
 # Progressive examples and live apps
 
-## Flagship live example: `LiveTreasuryBank` (`examples/LiveTreasuryBank/`)
+## Flagship live example: Live Treasury Bank
 
-**Zero custom org host code.** A standalone zero-dependency Python web app (`app/server.py`) exposes a live bank UI (`http://127.0.0.1:3000`) and a Streamable HTTP `/mcp` server, while vanilla `aorg-server` runs [`treasury.aorg`](https://github.com/danielgerlag/auto-org/blob/main/examples/LiveTreasuryBank/treasury.aorg). Both `TreasuryAnalystAgent` (LLM) and `TreasuryGateActor` (deterministic state machine) call the **same** live MCP tools (`BankRead`, `BankBoard`) as you watch and transact in real time, while `BankSettlement.execute_transfer` is firewalled to the actor's post-commit outbox (`Idempotency-Key`) behind a `FinanceController` approval gate for transfers `> $10,000` or `risk_score >= 70`.
+**Zero custom org host code.** A standalone Python web app (`examples/LiveTreasuryBank/app/server.py`) serves a live bank UI and `/mcp` server while vanilla `aorg-server` runs `treasury.aorg` with capability-jailed MCP tools (`BankRead`, `BankBoard`, `BankSettlement`) and a `FinanceController` approval gate.
 
-```bash
-# Terminal 1 — Standalone web UI + /mcp server (http://127.0.0.1:3000)
-python3 examples/LiveTreasuryBank/app/server.py
-
-# Terminal 2 — Vanilla aorg-server (http://127.0.0.1:8080/ui)
-aorg-server --spec examples/LiveTreasuryBank/treasury.aorg \
-  --bindings examples/LiveTreasuryBank/bindings/aorg.dev.toml --port 8080 --ui --watch
-```
-
-See [`examples/LiveTreasuryBank/README.md`](https://github.com/danielgerlag/auto-org/blob/main/examples/LiveTreasuryBank/README.md) for the full message-flow diagram and walkthrough.
+See the dedicated [Live Treasury Bank walkthrough](/live-treasury-bank) for architecture, commands, and live screenshots.
 
 ---
 

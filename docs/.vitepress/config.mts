@@ -122,42 +122,48 @@ export default defineConfig({
         ]
       },
       {
-        text: 'Deployment',
-        items: [
-          { text: 'No-Code Server (aorg-server)', link: '/server' },
-          { text: 'Deploying to Azure', link: '/deploy-azure' },
-          { text: 'Deploying to AWS', link: '/deploy-aws' },
-          { text: 'Deploying to Google Cloud', link: '/deploy-gcp' },
-          { text: 'Deploying to Kubernetes', link: '/deploy-kubernetes' }
-        ]
-      },
-      {
         text: 'Reference',
         items: [
-          { text: 'Memory & Bindings', link: '/memory' },
-          { text: 'Persistence & Recovery', link: '/persistence' },
-          { text: 'OpenTelemetry & Replay', link: '/observability' },
-          { text: 'Learning, Curation & Shadow Mode', link: '/learning-and-curation' },
-          { text: 'Enterprise-Scale Composition', link: '/enterprise-scale' },
-          { text: 'Testing & Simulation', link: '/testing' },
-          { text: 'Runtimes Overview', link: '/runtimes' },
-          { text: 'Amazon Bedrock', link: '/bedrock' },
-          { text: 'OpenRouter', link: '/openrouter' },
-          { text: 'Google Vertex AI', link: '/vertex' },
-          { text: 'GitHub Copilot', link: '/copilot' },
-          { text: 'Runtime Target Spec', link: '/runtime-target-spec' },
-          { text: 'CLI & Authoring Skills', link: '/cli' }
+          {
+            text: 'Deployment',
+            items: [
+              { text: 'No-Code Server (aorg-server)', link: '/server' },
+              { text: 'Deploying Custom SDK Apps', link: '/deploy-sdk' },
+              { text: 'Deploying to Azure', link: '/deploy-azure' },
+              { text: 'Deploying to AWS', link: '/deploy-aws' },
+              { text: 'Deploying to Google Cloud', link: '/deploy-gcp' },
+              { text: 'Deploying to Kubernetes', link: '/deploy-kubernetes' }
+            ]
+          },
+          {
+            text: 'Platform & Runtimes',
+            items: [
+              { text: 'Memory & Bindings', link: '/memory' },
+              { text: 'Persistence & Recovery', link: '/persistence' },
+              { text: 'OpenTelemetry & Replay', link: '/observability' },
+              { text: 'Learning, Curation & Shadow Mode', link: '/learning-and-curation' },
+              { text: 'Enterprise-Scale Composition', link: '/enterprise-scale' },
+              { text: 'Testing & Simulation', link: '/testing' },
+              { text: 'Runtimes Overview', link: '/runtimes' },
+              { text: 'Amazon Bedrock', link: '/bedrock' },
+              { text: 'OpenRouter', link: '/openrouter' },
+              { text: 'Google Vertex AI', link: '/vertex' },
+              { text: 'GitHub Copilot', link: '/copilot' },
+              { text: 'Runtime Target Spec', link: '/runtime-target-spec' },
+              { text: 'CLI & Authoring Skills', link: '/cli' }
+            ]
+          }
         ]
       },
       {
         text: 'Examples',
         items: [
           { text: 'Progressive Examples', link: '/examples' },
+          { text: 'Live Treasury Bank', link: '/live-treasury-bank' },
           { text: 'Remembering Chatbot App', link: '/chatbot-tutorial' },
           { text: 'GitHub Software Factory', link: '/github-factory-tutorial' }
         ]
-      },
-      { text: 'Roadmap', link: '/roadmap' }
+      }
     ],
 
     sidebar: [
@@ -186,20 +192,9 @@ export default defineConfig({
         collapsed: false,
         items: [
           { text: 'Progressive Examples', link: '/examples' },
+          { text: 'Live Treasury Bank', link: '/live-treasury-bank' },
           { text: 'Remembering Chatbot App', link: '/chatbot-tutorial' },
           { text: 'GitHub Software Factory', link: '/github-factory-tutorial' }
-        ]
-      },
-      {
-        text: 'Language Reference',
-        collapsed: false,
-        items: [
-          { text: 'Index & Declaration Map', link: '/language' },
-          { text: 'Lexical Grammar & Reserved Words', link: '/language/lexical-and-keywords' },
-          { text: 'Core Declarations', link: '/language/declarations' },
-          { text: 'Judges, Decisions, Agents & Actors', link: '/language/cognition-and-actors' },
-          { text: 'Verification, Learning & Enterprise', link: '/language/verification-and-enterprise' },
-          { text: 'Expressions & Diagnostics', link: '/language/expressions-and-diagnostics' }
         ]
       },
       {
@@ -228,28 +223,40 @@ export default defineConfig({
         ]
       },
       {
-        text: 'Deployment',
-        collapsed: false,
-        items: [
-          { text: 'No-Code Server (aorg-server)', link: '/server' },
-          { text: 'Deploying to Azure', link: '/deploy-azure' },
-          { text: 'Deploying to AWS', link: '/deploy-aws' },
-          { text: 'Deploying to Google Cloud', link: '/deploy-gcp' },
-          { text: 'Deploying to Kubernetes', link: '/deploy-kubernetes' }
-        ]
-      },
-      {
         text: 'Reference',
         collapsed: false,
         items: [
+          {
+            text: 'Language Reference',
+            collapsed: false,
+            items: [
+              { text: 'Index & Declaration Map', link: '/language' },
+              { text: 'Lexical Grammar & Reserved Words', link: '/language/lexical-and-keywords' },
+              { text: 'Core Declarations', link: '/language/declarations' },
+              { text: 'Judges, Decisions, Agents & Actors', link: '/language/cognition-and-actors' },
+              { text: 'Verification, Learning & Enterprise', link: '/language/verification-and-enterprise' },
+              { text: 'Expressions & Diagnostics', link: '/language/expressions-and-diagnostics' }
+            ]
+          },
+          {
+            text: 'Deployment',
+            collapsed: false,
+            items: [
+              { text: 'No-Code Server (aorg-server)', link: '/server' },
+              { text: 'Deploying Custom SDK Apps', link: '/deploy-sdk' },
+              { text: 'Deploying to Azure', link: '/deploy-azure' },
+              { text: 'Deploying to AWS', link: '/deploy-aws' },
+              { text: 'Deploying to Google Cloud', link: '/deploy-gcp' },
+              { text: 'Deploying to Kubernetes', link: '/deploy-kubernetes' }
+            ]
+          },
           { text: 'Runtimes Overview', link: '/runtimes' },
           { text: 'Amazon Bedrock', link: '/bedrock' },
           { text: 'OpenRouter', link: '/openrouter' },
           { text: 'Google Vertex AI', link: '/vertex' },
           { text: 'GitHub Copilot', link: '/copilot' },
           { text: 'Runtime Target Spec', link: '/runtime-target-spec' },
-          { text: 'CLI & Authoring Skills', link: '/cli' },
-          { text: 'Roadmap', link: '/roadmap' }
+          { text: 'CLI & Authoring Skills', link: '/cli' }
         ]
       }
     ]
