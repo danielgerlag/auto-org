@@ -123,10 +123,52 @@ function nextRequest() {
   };
 }
 
+const BINDINGS_BY_ORG = {
+  'commerce-platform': `[server]
+approval_mode = "deferred"
+
+[tools.PaymentGateway]
+cost_usd_per_call = 0.02
+
+[tools.WarehouseApi]
+cost_usd_per_call = 0.005
+
+[tools.NotificationApi]
+cost_usd_per_call = 0.001
+
+[tools.LedgerApi]
+cost_usd_per_call = 0.002
+`,
+  'incident-response': `[server]
+approval_mode = "deferred"
+
+[tools.ClusterOps]
+cost_usd_per_call = 0.015
+
+[tools.PagerApi]
+cost_usd_per_call = 0.004
+
+[tools.WikiApi]
+cost_usd_per_call = 0.002
+`,
+  'treasury-ops': `[server]
+approval_mode = "deferred"
+
+[tools.SwiftRail]
+cost_usd_per_call = 0.05
+
+[tools.SanctionsApi]
+cost_usd_per_call = 0.01
+
+[tools.TreasuryLedger]
+cost_usd_per_call = 0.003
+`,
+};
+
 async function deployOrgs(baseUrl) {
-  const bindingsToml = '[server]\napproval_mode = "deferred"\n';
   for (const org of ORGS) {
     const source = await readFile(join(here, 'orgs', org.file), 'utf8');
+    const bindingsToml = BINDINGS_BY_ORG[org.id] ?? '[server]\napproval_mode = "deferred"\n';
     const resp = await fetch(`${baseUrl}/v1/orgs/${org.id}/deploy`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -242,7 +284,8 @@ async function main() {
         const r = await fetch(`${opts.url}/v1/orgs/${o.id}/telemetry`);
         if (!r.ok) return `${o.id}:?`;
         const j = await r.json();
-        return `${o.id}=${j.totalEvents}`;
+        const spend = j.totalCostUsd != null ? ` ($${j.totalCostUsd.toFixed(2)})` : '';
+        return `${o.id}=${j.totalEvents}${spend}`;
       }));
       serverEvents = ` | server events: ${counts.join(', ')}`;
     } catch {}

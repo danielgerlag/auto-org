@@ -314,3 +314,29 @@ server.start()
 - **Stateless agents** (no `thread_by`) execute on whichever pod dispatches the turn, sharing `[memories.*]` through Postgres, Cosmos DB, Foundry, or `git_memory_graph`.
 - **Stateful agents (`thread_by(key_field)`)** persist conversation history externally via `[threads]` (`postgres`, `azure_table`, or `cosmos`), so subsequent turns transparently resume on whichever pod handles them.
 - **Concurrent same-key turns:** Agents run on the calling pod. The PostgreSQL thread store serializes each `(AgentName, threadKey)` across pods and [fences writes](./persistence.md) on the lock session. For stores without distributed coordination, route each thread to a single writer.
+
+## 9. Attach Mission Control UI
+
+`AutoOrgVisualizerServer` serves the same [Mission Control](/server#mission-control) SPA at `/mission` directly against an `AutoOrgLangGraphEngine`, with live SSE updates (`/api/stream`), Map, State, Flights, and interactive Inbox approvals wired to LangGraph `interrupt()` checkpoints.
+
+```python
+from autoorg import AutoOrgVisualizerServer
+
+# Start Mission Control on a background thread alongside your app (for example, FastAPI/Uvicorn)
+viz = AutoOrgVisualizerServer(engine, host="127.0.0.1", port=5179)
+viz.start()
+# Open http://127.0.0.1:5179/mission
+
+# On shutdown:
+viz.stop()
+```
+
+You can also use it as a context manager (`with AutoOrgVisualizerServer(engine, port=5179) as viz: ...`) or launch it directly from a compiled bundle on the command line:
+
+```sh
+python -m autoorg.visualizer dist/org.orgir.json \
+  --bindings bindings/aorg.dev.toml \
+  --port 5179
+```
+
+To aggregate multiple Python SDK apps, .NET SDK apps, or `aorg-server` hosts in a single read-only Fleet view, run `aorg ui --connect http://127.0.0.1:5179 --connect http://127.0.0.1:8080`.

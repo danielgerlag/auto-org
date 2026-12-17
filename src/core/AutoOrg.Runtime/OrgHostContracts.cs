@@ -96,7 +96,8 @@ public sealed record FlightEvent(
     string Detail,
     long LatencyMs = 0,
     int InputTokens = 0,
-    int OutputTokens = 0);
+    int OutputTokens = 0,
+    double? CostUsd = null);
 
 /// <summary>An `emit … -> External`. <see cref="RootEnvelopeId"/> is the durable inbox entry whose cascade emitted it, when known.</summary>
 public sealed record ExternalOutputEvent(

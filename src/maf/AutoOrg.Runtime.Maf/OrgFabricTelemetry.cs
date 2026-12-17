@@ -13,6 +13,8 @@ public sealed record NodeTelemetryRollup(
     long? MaxMs,
     long? Tokens,
     int TokensCount,
+    double? CostUsd,
+    int CostCount,
     DateTimeOffset? LastEventAt);
 
 public sealed record EdgeTelemetryRollup(
@@ -25,6 +27,7 @@ public sealed record EdgeTelemetryRollup(
 public sealed record OrgTelemetrySnapshot(
     long TotalEvents,
     int RetainedEvents,
+    double? TotalCostUsd,
     IReadOnlyDictionary<string, NodeTelemetryRollup> Nodes,
     IReadOnlyList<EdgeTelemetryRollup> Edges);
 
@@ -39,6 +42,7 @@ public sealed record CorrelationSummary(
     long ExecutionMs,
     long? MaxLatencyMs,
     long? Tokens,
+    double? CostUsd,
     IReadOnlyList<string> Participants);
 
 public sealed record CorrelationQueryPage(int Total, IReadOnlyList<CorrelationSummary> Items);
@@ -86,6 +90,8 @@ internal sealed partial class OrgTelemetryTracker
         public int LatencyCursor;
         public long Tokens;
         public int TokensCount;
+        public double CostUsd;
+        public int CostCount;
         public DateTimeOffset LastEventAt;
     }
 
@@ -106,6 +112,8 @@ internal sealed partial class OrgTelemetryTracker
         public long? MaxLatencyMs;
         public long Tokens;
         public int TokensCount;
+        public double CostUsd;
+        public int CostCount;
         public readonly List<string> Participants = [];
     }
 
@@ -123,6 +131,7 @@ internal sealed partial class OrgTelemetryTracker
         long? tokens = ev.InputTokens >= 0 && ev.OutputTokens >= 0 && totalTok > 0
             ? totalTok
             : null;
+        double? costUsd = ev.CostUsd is double c && double.IsFinite(c) && c >= 0.0 ? c : null;
 
         if (!string.IsNullOrEmpty(nodeId) && (_nodes.ContainsKey(nodeId) || _nodes.Count < MaxTrackedNodes))
         {
@@ -141,6 +150,11 @@ internal sealed partial class OrgTelemetryTracker
                 {
                     bucket.Tokens += tok;
                     bucket.TokensCount++;
+                }
+                if (costUsd is double usd)
+                {
+                    bucket.CostUsd += usd;
+                    bucket.CostCount++;
                 }
                 bucket.LastEventAt = ev.Timestamp;
             }
@@ -188,6 +202,11 @@ internal sealed partial class OrgTelemetryTracker
                     corr.Tokens += tok;
                     corr.TokensCount++;
                 }
+                if (costUsd is double usd)
+                {
+                    corr.CostUsd += usd;
+                    corr.CostCount++;
+                }
                 if (!string.IsNullOrEmpty(nodeId)
                     && corr.Participants.Count < MaxParticipantsPerCorrelation
                     && !corr.Participants.Contains(nodeId, StringComparer.Ordinal))
@@ -201,6 +220,8 @@ internal sealed partial class OrgTelemetryTracker
     public OrgTelemetrySnapshot GetSnapshot(int retainedEvents)
     {
         var nodes = new Dictionary<string, NodeTelemetryRollup>(StringComparer.Ordinal);
+        double totalCost = 0.0;
+        int totalCostCount = 0;
         foreach (var (id, bucket) in _nodes)
         {
             lock (bucket.Gate)
@@ -215,6 +236,11 @@ internal sealed partial class OrgTelemetryTracker
                     p95 = copy[(int)Math.Ceiling(copy.Length * 0.95) - 1];
                     max = copy[^1];
                 }
+                if (bucket.CostCount > 0)
+                {
+                    totalCost += bucket.CostUsd;
+                    totalCostCount += bucket.CostCount;
+                }
                 nodes[id] = new NodeTelemetryRollup(
                     bucket.Events,
                     bucket.Failures,
@@ -224,6 +250,8 @@ internal sealed partial class OrgTelemetryTracker
                     max,
                     bucket.TokensCount > 0 ? bucket.Tokens : null,
                     bucket.TokensCount,
+                    bucket.CostCount > 0 ? Math.Round(bucket.CostUsd, 6) : null,
+                    bucket.CostCount,
                     bucket.Events > 0 ? bucket.LastEventAt : null);
             }
         }
@@ -243,6 +271,7 @@ internal sealed partial class OrgTelemetryTracker
         return new OrgTelemetrySnapshot(
             Interlocked.Read(ref _totalEvents),
             retainedEvents,
+            totalCostCount > 0 ? Math.Round(totalCost, 6) : null,
             nodes,
             edges);
     }
@@ -292,6 +321,7 @@ internal sealed partial class OrgTelemetryTracker
                     c.ExecutionMs,
                     c.MaxLatencyMs,
                     c.TokensCount > 0 ? c.Tokens : null,
+                    c.CostCount > 0 ? Math.Round(c.CostUsd, 6) : null,
                     c.Participants.ToArray()));
             }
         }

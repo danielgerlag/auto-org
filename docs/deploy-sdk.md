@@ -73,6 +73,15 @@ Do not scale past 1 replica against `json_dir`, Azure Table Storage, or Cosmos D
   - **No NAT mismatch on `POD_IP`:** Each silo must advertise the exact IP that peers can reach over TCP `11111`.
   - **Use a `StatefulSet` with a `PodDisruptionBudget`:** Roll one silo at a time to avoid membership churn during deploys.
 
+## 6. Optional: attach Mission Control UI
+
+Custom SDK apps can serve the same Mission Control SPA (`/mission`) as `aorg-server`:
+
+- **.NET (MAF):** Reference `AutoOrg.Visualizer` and use `AutoOrgVisualizerHost.BuildApp` or `MapVisualizerEndpoints` + `MissionHost.Map` ([.NET SDK Mission Control setup](/maf-guide#_8-attach-mission-control-ui)).
+- **Python (LangGraph):** Start `AutoOrgVisualizerServer(engine, host="127.0.0.1", port=5179)` ([Python SDK Mission Control setup](/langgraph-guide#_9-attach-mission-control-ui)).
+
+Bind standalone visualizer listeners to loopback (`127.0.0.1`), or place `/mission` and `/api/*` behind HTTPS and administrator authentication (`AuthorizeRead` / `AuthorizeWrite` in .NET or an authenticating reverse proxy).
+
 ## Related Docs
 
 - [.NET SDK (MAF)](/maf-guide)

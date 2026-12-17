@@ -418,3 +418,48 @@ See `infra/scale-test/orleans-host/Program.cs` for a complete clustered AKS host
 - **Stateless agents** (no `thread_by`) have no per-instance state and run on whichever pod handles the turn, reading and writing shared `[memories.*]`.
 - **Stateful agents (`thread_by(key_field)`)** load and save conversation history in `[threads]` (`PostgresAgentThreadStore`, `AzureTable`, or `Cosmos`) on every turn, so subsequent turns move freely across pods.
 - **Concurrent same-key turns:** Agents run on the calling pod. The PostgreSQL thread store serializes each `(AgentName, threadKey)` across pods and [fences writes](./persistence.md) on the lock session. For stores without distributed coordination, route each thread to a single writer.
+
+## 8. Attach Mission Control UI
+
+You can attach the same [Mission Control](/server#mission-control) SPA (`/mission`) used by `aorg-server` directly to a custom .NET SDK app by referencing `AutoOrg.Visualizer`.
+
+### Standalone loopback port
+
+The quickest way to expose Mission Control alongside your `OrgFabricEngine` is `AutoOrgVisualizerHost.BuildApp`, which mounts `/mission`, `/api/stream` (SSE), `/api/bootstrap`, `/api/telemetry`, `/api/flights`, `/api/correlations`, `/api/state/{actor}/keys`, and `/api/approvals/*`:
+
+```csharp
+using AutoOrg.Visualizer;
+
+var approvalBroker = new InteractiveApprovalBroker(); // pass as IHumanApprovalHandler to OrgFabricEngine
+var vizApp = AutoOrgVisualizerHost.BuildApp(new VisualizerOptions(
+    Spec: bundle.Spec,
+    RawAorgSource: File.ReadAllText("org.aorg"),
+    EmittedTlaSource: "",
+    VerifyReport: null,
+    CounterexampleDemoReport: null,
+    Engine: engine,
+    FoundryConfig: config,
+    ApprovalBroker: approvalBroker,
+    PresetScenarios: [],
+    Port: 5179));
+
+await vizApp.StartAsync();
+// Open http://127.0.0.1:5179/mission
+```
+
+### Mounting onto an existing ASP.NET Core app
+
+To serve Mission Control on your existing `WebApplication` instead of a second port, call `AutoOrgVisualizerHost.MapVisualizerEndpoints` and `MissionHost.Map` (passing `AuthorizeRead` and `AuthorizeWrite` when exposed beyond loopback):
+
+```csharp
+AutoOrgVisualizerHost.MapVisualizerEndpoints(app, vizOptions, uiPath: "/ui");
+MissionHost.Map(
+    app,
+    mode: "visualizer",
+    authMode: "none",
+    nodeName: Environment.MachineName,
+    capabilities: ["bootstrap", "dispatch", "approvals", "approvalQueue", "state", "flights", "memories", "stream"],
+    authorizeRead: vizOptions.AuthorizeRead);
+```
+
+To compare multiple custom SDK services or `aorg-server` instances in one read-only Fleet view, run `aorg ui --connect http://127.0.0.1:5179 --connect http://127.0.0.1:8080`.

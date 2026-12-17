@@ -10,12 +10,15 @@ public sealed record ModelTierBinding(
     IReadOnlyList<string>? AllowBuiltinTools = null,
     string? SystemMessageMode = null,
     double InputUsdPer1M = 0.0,
-    double OutputUsdPer1M = 0.0);
+    double OutputUsdPer1M = 0.0,
+    double CachedInputUsdPer1M = 0.0);
 
 public sealed record DecisionTierBinding(
     string Deployment,
     string Mode = "",
-    string Provider = "foundry");
+    string Provider = "foundry",
+    double InputUsdPer1M = 0.0,
+    double OutputUsdPer1M = 0.0);
 
 /// <summary>
 /// Provider-neutral runtime bindings. Model vendors read their own section from <see cref="Providers"/>
@@ -113,11 +116,12 @@ public sealed record OrgRuntimeConfig(
                     kv.Value.AllowBuiltinTools,
                     kv.Value.SystemMessageMode,
                     kv.Value.InputUsdPer1M,
-                    kv.Value.OutputUsdPer1M),
+                    kv.Value.OutputUsdPer1M,
+                    kv.Value.CachedInputUsdPer1M),
                 StringComparer.Ordinal),
             DecisionTiers: parsed.DecisionTiers.ToDictionary(
                 kv => kv.Key,
-                kv => new DecisionTierBinding(kv.Value.Deployment, kv.Value.Mode, kv.Value.Provider),
+                kv => new DecisionTierBinding(kv.Value.Deployment, kv.Value.Mode, kv.Value.Provider, kv.Value.InputUsdPer1M, kv.Value.OutputUsdPer1M),
                 StringComparer.Ordinal),
             Providers: parsed.Providers,
             TunableOverrides: parsed.Tunables.Count > 0 ? parsed.Tunables : null,

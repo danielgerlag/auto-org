@@ -10,8 +10,14 @@ public sealed record ModelTierEntry(
     IReadOnlyList<string>? AllowBuiltinTools = null,
     string? SystemMessageMode = null,
     double InputUsdPer1M = 0.0,
+    double OutputUsdPer1M = 0.0,
+    double CachedInputUsdPer1M = 0.0);
+public sealed record DecisionTierEntry(
+    string Deployment,
+    string Mode = "calibrated_logprobs",
+    string Provider = "foundry",
+    double InputUsdPer1M = 0.0,
     double OutputUsdPer1M = 0.0);
-public sealed record DecisionTierEntry(string Deployment, string Mode = "calibrated_logprobs", string Provider = "foundry");
 public sealed record MemoryBindingEntry(
     string Backend,
     string? Path = null,
@@ -262,7 +268,8 @@ public static class OrgBindingsLoader
                     : null;
                 double inUsd = currentProps.TryGetValue("input_usd_per_1m", out var iu) && double.TryParse(iu, CultureInfo.InvariantCulture, out var iuv) ? iuv : 0.0;
                 double outUsd = currentProps.TryGetValue("output_usd_per_1m", out var ou) && double.TryParse(ou, CultureInfo.InvariantCulture, out var ouv) ? ouv : 0.0;
-                if (!double.IsFinite(inUsd) || inUsd < 0 || !double.IsFinite(outUsd) || outUsd < 0)
+                double cachedInUsd = currentProps.TryGetValue("cached_input_usd_per_1m", out var ciu) && double.TryParse(ciu, CultureInfo.InvariantCulture, out var ciuv) ? ciuv : 0.0;
+                if (!double.IsFinite(inUsd) || inUsd < 0 || !double.IsFinite(outUsd) || outUsd < 0 || !double.IsFinite(cachedInUsd) || cachedInUsd < 0)
                     throw new OrgBindingsValidationException($"Pricing in [models.tiers.\"{tierName}\"] must be finite and >= 0.");
                 modelTiers[tierName] = new ModelTierEntry(
                     Deployment: currentProps.GetValueOrDefault("deployment", ""),
@@ -272,15 +279,22 @@ public static class OrgBindingsLoader
                     AllowBuiltinTools: allowBuiltin,
                     SystemMessageMode: currentProps.GetValueOrDefault("system_message_mode"),
                     InputUsdPer1M: inUsd,
-                    OutputUsdPer1M: outUsd);
+                    OutputUsdPer1M: outUsd,
+                    CachedInputUsdPer1M: cachedInUsd);
             }
             else if (section.StartsWith("judges.decision_tiers.", StringComparison.Ordinal))
             {
                 var tierName = Unquote(section["judges.decision_tiers.".Length..]);
+                double jInUsd = currentProps.TryGetValue("input_usd_per_1m", out var jiu) && double.TryParse(jiu, CultureInfo.InvariantCulture, out var jiuv) ? jiuv : 0.0;
+                double jOutUsd = currentProps.TryGetValue("output_usd_per_1m", out var jou) && double.TryParse(jou, CultureInfo.InvariantCulture, out var jouv) ? jouv : 0.0;
+                if (!double.IsFinite(jInUsd) || jInUsd < 0 || !double.IsFinite(jOutUsd) || jOutUsd < 0)
+                    throw new OrgBindingsValidationException($"Pricing in [judges.decision_tiers.\"{tierName}\"] must be finite and >= 0.");
                 decisionTiers[tierName] = new DecisionTierEntry(
                     Deployment: currentProps.GetValueOrDefault("deployment", ""),
                     Mode: currentProps.GetValueOrDefault("mode", ""),
-                    Provider: currentProps.GetValueOrDefault("provider", "foundry"));
+                    Provider: currentProps.GetValueOrDefault("provider", "foundry"),
+                    InputUsdPer1M: jInUsd,
+                    OutputUsdPer1M: jOutUsd);
             }
             else if (section.StartsWith("memories.", StringComparison.Ordinal))
             {

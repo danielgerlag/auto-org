@@ -854,9 +854,40 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
 
     private const int MaxInMemoryLogEntries = 10_000;
 
-    private void RecordFlight(string corrId, string principal, string kind, string detail, long ms = 0, int inTok = 0, int outTok = 0)
+    private double? ComputeModelCostUsd(string tierName, int inTok, int outTok, bool isJudge = false)
     {
-        var ev = new FlightEvent(DateTimeOffset.UtcNow, corrId, principal, kind, detail, ms, inTok, outTok);
+        if (inTok <= 0 && outTok <= 0) return null;
+        double inRate = 0.0, outRate = 0.0;
+        if (isJudge)
+        {
+            if (_config.DecisionTiers.TryGetValue(tierName, out var dt))
+            {
+                inRate = dt.InputUsdPer1M;
+                outRate = dt.OutputUsdPer1M;
+            }
+        }
+        else if (_config.ModelTiers.TryGetValue(tierName, out var mt))
+        {
+            inRate = mt.InputUsdPer1M;
+            outRate = mt.OutputUsdPer1M;
+        }
+        if (inRate <= 0.0 && outRate <= 0.0) return null;
+        return Math.Round((Math.Max(0, inTok) / 1_000_000.0) * inRate + (Math.Max(0, outTok) / 1_000_000.0) * outRate, 8);
+    }
+
+    private double? ComputeToolCostUsd(string toolName)
+    {
+        if (_config.ToolBindings is not null && _config.ToolBindings.TryGetValue(toolName, out var tb) && tb.CostUsdPerCall > 0.0)
+            return tb.CostUsdPerCall;
+        var decl = _spec.Tools.FirstOrDefault(t => string.Equals(t.Name, toolName, StringComparison.Ordinal));
+        if (decl is { CostUsd: > 0.0 })
+            return decl.CostUsd;
+        return null;
+    }
+
+    private void RecordFlight(string corrId, string principal, string kind, string detail, long ms = 0, int inTok = 0, int outTok = 0, double? costUsd = null)
+    {
+        var ev = new FlightEvent(DateTimeOffset.UtcNow, corrId, principal, kind, detail, ms, inTok, outTok, costUsd);
         lock (_flightLog)
         {
             if (_flightLog.Count >= MaxInMemoryLogEntries)
@@ -1689,7 +1720,8 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
         EmitPacket(corrId, jdecl.Name, actorName, $"{jRes.LatencyMs}ms", "judge");
         EmitNodeStatus(corrId, jdecl.Name, "success", jRes.RawTelemetrySummary);
         RecordFlight(corrId, $"Judge:{jdecl.Name}", "JUDGE_EVAL",
-            jRes.RawTelemetrySummary, jRes.LatencyMs, jRes.InputTokens, jRes.OutputTokens);
+            jRes.RawTelemetrySummary, jRes.LatencyMs, jRes.InputTokens, jRes.OutputTokens,
+            ComputeModelCostUsd(jdecl.DecisionTier, jRes.InputTokens, jRes.OutputTokens, isJudge: true));
         return jRes.JudgmentValue;
     }
 
@@ -1720,7 +1752,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
         EmitPacket(corrId, te.ToolName, actorName, isFail ? "Failed" : "OK", "tool");
         EmitNodeStatus(corrId, te.ToolName, isFail ? "error" : "success", isFail ? "Failed" : $"{te.OpName} ({sw.ElapsedMilliseconds}ms)");
         RecordFlight(corrId, $"Tool:{te.ToolName}.{te.OpName}", "ACTOR_TOOL_CALL",
-            $"caller={actorName} => {res}", sw.ElapsedMilliseconds);
+            $"caller={actorName} => {res}", sw.ElapsedMilliseconds, costUsd: ComputeToolCostUsd(te.ToolName));
         return res;
     }
 
@@ -2157,7 +2189,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
                         EmitPacket(corrId, irr.ToolName, actor.Name, "OK", "tool");
                         EmitNodeStatus(corrId, irr.ToolName, "success", $"{irr.OpName} ({sw.ElapsedMilliseconds}ms)");
                         RecordFlight(corrId, $"Tool:{irr.ToolName}.{irr.OpName}", "OUTBOX_IRREVERSIBLE_CALL",
-                            $"idem={irr.IdempotencyKey} => {res}", sw.ElapsedMilliseconds);
+                            $"idem={irr.IdempotencyKey} => {res}", sw.ElapsedMilliseconds, costUsd: ComputeToolCostUsd(irr.ToolName));
                     }
                     break;
 
@@ -2791,15 +2823,17 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
         if (errorSummary is not null)
         {
             LogAgentModelFailure(agent.Name, deployment, corrId, msgType, modelError!);
+            var errCost = ComputeModelCostUsd(agent.ModelTier, inTokens, outTokens);
             RecordFlight(corrId, $"Agent:{agent.Name}({deployment})", "AGENT_ERROR",
                 $"on {msgType} [thread={threadNote}, toolCalls={toolCallsUsed}, emitted={emittedValidMessage}, error={errorSummary}]",
-                sw.ElapsedMilliseconds, inTokens, outTokens);
+                sw.ElapsedMilliseconds, inTokens, outTokens, errCost);
         }
         else
         {
+            var runCost = ComputeModelCostUsd(agent.ModelTier, inTokens, outTokens);
             RecordFlight(corrId, $"Agent:{agent.Name}({deployment})", "AGENT_RUN",
                 $"on {msgType} [thread={threadNote}, toolCalls={toolCallsUsed}, emitted={emittedValidMessage}{(harnessCeilReason is not null ? $", cap={harnessCeilReason}" : "")}]",
-                sw.ElapsedMilliseconds, inTokens, outTokens);
+                sw.ElapsedMilliseconds, inTokens, outTokens, runCost);
         }
 
         // Transient throttling/availability errors inside a durable actor outbox with zero side effects must propagate
@@ -3402,7 +3436,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
                         EmitPacket(corrId, tb.ToolName, agent.Name, $"{opDecl.Name} done", "tool");
                         EmitNodeStatus(corrId, tb.ToolName, "idle", $"{opDecl.Name} ({swOp.ElapsedMilliseconds}ms)");
                         RecordFlight(corrId, $"Tool:{tb.ToolName}.{opDecl.Name}", "AGENT_TOOL_CALL",
-                            $"caller={agent.Name} ({swOp.ElapsedMilliseconds}ms)", swOp.ElapsedMilliseconds);
+                            $"caller={agent.Name} ({swOp.ElapsedMilliseconds}ms)", swOp.ElapsedMilliseconds, costUsd: ComputeToolCostUsd(tb.ToolName));
                         return res?.ToString() ?? "OK";
                     }));
             }

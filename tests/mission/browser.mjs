@@ -275,7 +275,9 @@ async function smoke(page, url, mode, upstream, stdin) {
       await page.getByRole('button', { name: 'Open UI' }).click();
       await page.waitForURL(target => target.origin === url && /^\/mission\/?$/.test(target.pathname));
     }
-    await rendered('overview');
+    const initial = mode === 'Python visualizer' ? 'map' : 'overview';
+    await rendered(initial);
+    if (initial !== 'overview') await navigate('overview');
     await page.getByRole('heading', { name: /^Organizations · / }).waitFor();
     await navigate('orgs');
     await page.getByRole('heading', { name: 'Inventory' }).waitFor();

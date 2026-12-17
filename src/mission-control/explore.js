@@ -797,6 +797,10 @@ function topology(ctx, data, correlation, composer, exit, initialTelemetry) {
         stat.tokens = item.tokens;
         stat.tokensCount = item.tokensCount;
       }
+      if (item.costCount > stat.costCount && item.costUsd != null) {
+        stat.cost = item.costUsd;
+        stat.costCount = item.costCount;
+      }
     }
     for (const edge of rollup.edges ?? []) {
       routes.add(JSON.stringify([edge.source, edge.target, edge.label]));

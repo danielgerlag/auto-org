@@ -89,7 +89,7 @@ function hash(page, orgId, params = {}) {
 }
 function routeParts(route) {
   const [name, query] = route.replace(/^#\/?/, '').split(/\?(.*)/s);
-  return { page: pages.has(name) ? name : 'overview', params: new URLSearchParams(query) };
+  return { page: pages.has(name) ? name : null, params: new URLSearchParams(query) };
 }
 function go(page, orgId, params) {
   const target = hash(page, orgId, params);
@@ -362,9 +362,9 @@ async function load(background) {
   const request = pending = new AbortController();
   const { signal } = request;
   const route = location.hash;
-  const page = current;
+  let page = current;
   const revision = editRevision;
-  const { params } = routeParts(route);
+  const { page: requestedPage, params } = routeParts(route);
   const id = params.get('org') ?? selected;
   const root = element('div', '');
   root.className = 'stack';
@@ -387,6 +387,13 @@ async function load(background) {
     }
     const list = page === 'fleet' ? orgs : await api.orgs(signal);
     signal.throwIfAborted();
+    if (!requestedPage && page === 'map' && !((api.has('topology') || api.has('bootstrap')) && list.length > 0)) {
+      page = current = 'overview';
+      const [title, section] = pages.get(current);
+      document.title = `${title} · Mission Control · AutoOrg`;
+      $('#section').textContent = section;
+      $('h1').textContent = title;
+    }
     const org = list.find(item => item.id === id) ?? (id == null ? list[0] : null) ?? null;
     const module = await import(`./${pages.get(page)[2]}.js`);
     signal.throwIfAborted();
@@ -458,7 +465,7 @@ async function navigate() {
   }
   activeHash = location.hash;
   const { page, params } = routeParts(location.hash);
-  current = page;
+  current = page ?? 'map';
   selected = params.get('org') ?? undefined;
   picker.replaceChildren(new Option(selected || 'Loading…', ''));
   picker.disabled = true;
