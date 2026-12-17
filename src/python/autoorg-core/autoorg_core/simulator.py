@@ -195,22 +195,32 @@ def simulate_world(
                         rname = ob["role"]
                         tname = ob["task"]
                         bhash = ob.get("bound_hash") or ""
-                        esc_by_role[rname] = esc_by_role.get(rname, 0) + 1
-                        wait_min = rng.expovariate(1.0 / max(0.01, float(w.get("roleTaskLatencyMeanMin", 15.0))))
-                        corr_lat += wait_min * 60_000.0
-                        sla_min = _parse_sla_minutes((roles.get(rname) or {}).get("slaDuration"))
-                        if wait_min > sla_min:
-                            sla_breaches += 1
-                            to_type = role_task_timeout_msg_type(tname)
-                            if any(h.get("handlerKind") == "role_task_timeout" and h.get("msgType") == to_type for h in actor.get("handlers") or []):
-                                tp = materialize_timeout_payload(actor, ekey, rname, tname, bhash)
-                                queue.append(OrgEnvelope(f"sim-{i}-rtto-{steps}", corr_id, ROLE_TASK_TIMEOUT_SENDER, env.target, to_type, tp))
-                        elif tname in kernel.role_tasks:
-                            tdecl = kernel.role_tasks[tname]
-                            prefer_auth = rng.random() <= float(role_task_rates.get(rname, 0.85))
-                            resp = build_default_response(ir, tdecl, prefer_authorize=prefer_auth)
-                            payload = materialize_response_payload(actor, ekey, rname, f"sim-{rname}@local", bhash, resp)
-                            queue.append(OrgEnvelope(f"sim-{i}-rt-{steps}", corr_id, rname, env.target, tname, payload))
+                        visited_roles: set[str] = set()
+                        while True:
+                            visited_roles.add(rname)
+                            esc_by_role[rname] = esc_by_role.get(rname, 0) + 1
+                            wait_min = rng.expovariate(1.0 / max(0.01, float(w.get("roleTaskLatencyMeanMin", 15.0))))
+                            corr_lat += wait_min * 60_000.0
+                            rdecl = roles.get(rname) or {}
+                            sla_min = _parse_sla_minutes(rdecl.get("slaDuration"))
+                            if wait_min > sla_min:
+                                sla_breaches += 1
+                                target_role = rdecl.get("escalateTarget")
+                                if rdecl.get("timeoutAction") == "escalate" and target_role and target_role not in visited_roles:
+                                    rname = target_role
+                                    continue
+                                to_type = role_task_timeout_msg_type(tname)
+                                if any(h.get("handlerKind") == "role_task_timeout" and h.get("msgType") == to_type for h in actor.get("handlers") or []):
+                                    tp = materialize_timeout_payload(actor, ekey, rname, tname, bhash)
+                                    queue.append(OrgEnvelope(f"sim-{i}-rtto-{steps}", corr_id, ROLE_TASK_TIMEOUT_SENDER, env.target, to_type, tp))
+                                break
+                            if tname in kernel.role_tasks:
+                                tdecl = kernel.role_tasks[tname]
+                                prefer_auth = rng.random() <= float(role_task_rates.get(rname, 0.85))
+                                resp = build_default_response(ir, tdecl, prefer_authorize=prefer_auth)
+                                payload = materialize_response_payload(actor, ekey, rname, f"sim-{rname}@local", bhash, resp)
+                                queue.append(OrgEnvelope(f"sim-{i}-rt-{steps}", corr_id, rname, env.target, tname, payload))
+                            break
                     elif ok == "escalate":
                         esc_by_role[ob["role"]] = esc_by_role.get(ob["role"], 0) + 1
                     elif ok == "emit" and ob["target"] != "External":

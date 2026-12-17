@@ -128,7 +128,7 @@ public sealed class IngressAndSignedApprovalTests
         {
             ["Manager"] = ["*@managers.acme.test"]
         });
-        using var broker = new WebhookRoleTaskBroker(verifier, $"http://127.0.0.1:{receiverPort}/notify", cardFormat: "slack", timeout: TimeSpan.FromSeconds(10));
+        using var broker = new WebhookRoleTaskBroker(verifier, $"http://127.0.0.1:{receiverPort}/notify", cardFormat: "slack", timeout: TimeSpan.FromSeconds(10), spec: spec);
         var payout = new MemPayoutTool();
         var cfg = new OrgRuntimeConfig(new Dictionary<string, ModelTierBinding>(), new Dictionary<string, DecisionTierBinding>());
         await using var engine = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, cfg, [payout], broker);

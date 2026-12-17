@@ -391,7 +391,7 @@ public sealed class RoleSlaTimeoutTests
             new RoleDecl("BackupDesk", "expire", null, "10s")
         };
         var bundle = OrgBundle.Build(spec with { Roles = fastRoles }, EscalateSpec, new ProofAttestation("dev_bfs", true, 1, 1, [], "test"));
-        using var escBroker = new WebhookRoleTaskBroker(verifier, timeout: TimeSpan.FromMinutes(30), roles: fastRoles);
+        using var escBroker = new WebhookRoleTaskBroker(verifier, timeout: TimeSpan.FromMinutes(30), roles: fastRoles, spec: spec);
         await using var engine = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, EmptyConfig(), [], escBroker);
 
         var submitTask = engine.SubmitExternalAsync("c-esc", "Client", "Gate", "Claim",
@@ -495,7 +495,8 @@ public sealed class RoleSlaTimeoutTests
             new RoleDecl("PrimaryDesk", "escalate", "BackupDesk", "200ms"),
             new RoleDecl("BackupDesk", "expire", null, "10s")
         };
-        using var broker = new WebhookRoleTaskBroker(verifier, timeout: TimeSpan.FromMinutes(30), roles: roles);
+        var spec = AorgParser.Parse(EscalateSpec);
+        using var broker = new WebhookRoleTaskBroker(verifier, timeout: TimeSpan.FromMinutes(30), roles: roles, spec: spec);
         var req = new RoleTaskRequest("c-chain", "Gate", "PrimaryDesk", "Approve", "H-1", new Dictionary<string, object?>(), null, "K-1", "claim_id", "eff-chain");
 
         var caller1 = broker.AssignRoleTaskAsync(req);

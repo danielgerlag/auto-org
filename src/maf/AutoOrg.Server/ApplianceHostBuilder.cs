@@ -288,7 +288,7 @@ public static class ApplianceHostBuilder
         var engine = new OrgFabricEngine(bundle, options.EffectiveProofPolicy, config, tools, roleTaskHandler, externs, proofTrust: options.BuildProofTrust());
         if (deferredInbox is not null)
         {
-            deferredInbox.OnTimeout = ev => _ = engine.RecordRoleTaskSlaTimeoutAsync(
+            deferredInbox.OnTimeoutAsync = (ev, ct) => engine.RecordRoleTaskSlaTimeoutAsync(
                 ev.ExpiredTask.CorrelationId,
                 ev.ExpiredTask.ActorName,
                 ev.ExpiredTask.ActorKey,
@@ -296,7 +296,8 @@ public static class ApplianceHostBuilder
                 ev.ExpiredTask.TaskName,
                 ev.ExpiredTask.BoundHash,
                 ev.EscalatedTask?.RoleName,
-                $"rtto_{ev.ExpiredTask.TaskId}");
+                $"rtto_{ev.ExpiredTask.TaskId}",
+                ct);
         }
 
         IngressInbox? inbox = null;
@@ -857,14 +858,14 @@ public static class ApplianceHostBuilder
 
             var activeSpec = engine.ActiveBundle.Spec;
             var taskDecl = activeSpec.RoleTaskDecls.FirstOrDefault(t => t.Name == pendingUi.TaskName);
-            Dictionary<string, object?> validated = new(rawResponse, StringComparer.Ordinal);
-            string respSha = "";
-            if (taskDecl is not null)
-            {
-                if (!RoleTaskCodec.TryValidateResponse(activeSpec, taskDecl, rawResponse, out validated, out var verr))
-                    return Results.Json(new { resolved = false, error = verr }, statusCode: 400);
-                respSha = RoleTaskCodec.ComputeResponseSha256(taskDecl, validated);
-            }
+            if (taskDecl is null)
+                return Results.Json(new { resolved = false, error = $"Unknown role_task '{pendingUi.TaskName}'." }, statusCode: 400);
+            if (!RoleTaskCodec.TryValidateResponse(activeSpec, taskDecl, rawResponse, out var validated, out var verr))
+                return Results.Json(new { resolved = false, error = verr }, statusCode: 400);
+            var respSha = RoleTaskCodec.ComputeResponseSha256(taskDecl, validated);
+            var suppliedSha = obj["responseSha256"]?.GetValue<string>();
+            if (!string.IsNullOrWhiteSpace(suppliedSha) && !string.Equals(suppliedSha, respSha, StringComparison.OrdinalIgnoreCase))
+                return Results.Json(new { resolved = false, error = "Response payload does not match responseSha256." }, statusCode: 400);
 
             if (security.JwtEnabled && ctx.User.Identity?.IsAuthenticated == true && string.IsNullOrWhiteSpace(sig))
             {
@@ -876,7 +877,7 @@ public static class ApplianceHostBuilder
             {
                 var submission = new SignedRoleTaskResponse(
                     pendingUi.CorrelationId, pendingUi.ActorName, pendingUi.ActorKey, pendingUi.RoleName, pendingUi.TaskName,
-                    pendingUi.BoundHash, taskId, principal, validated, obj["responseSha256"]?.GetValue<string>() ?? respSha, expiresAtUnix, sig, reason);
+                    pendingUi.BoundHash, taskId, principal, validated, respSha, expiresAtUnix, sig, reason);
                 if (!roleTaskVerifier.TryAccept(submission, out var err, out var reused))
                     return Results.Json(new { resolved = false, error = err }, statusCode: reused ? 409 : 403);
             }

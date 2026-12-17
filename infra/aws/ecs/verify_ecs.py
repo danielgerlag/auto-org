@@ -186,13 +186,13 @@ if __name__ == "__main__":
     print(f"  [approvals] /v1/role-tasks/pending -> {pending_code}, {len(parked)} parked")
     if len(parked) != 12:
         raise AssertionError(f"expected 12 parked FinanceLead gates, got {len(parked)}")
-    code, _ = http_json(f"{URL}/v1/role-tasks/{parked[0]['requestId']}/respond", {"approved": True})
-    print(f"  [approvals] decide without credentials -> {code}")
+    code, _ = http_json(f"{URL}/v1/role-tasks/{parked[0]['taskId']}/respond", {"response": {"approved": True}})
+    print(f"  [approvals] respond without credentials -> {code}")
     if code != 401:
-        raise AssertionError(f"expected 401 for an unauthenticated decide, got {code}")
+        raise AssertionError(f"expected 401 for an unauthenticated respond, got {code}")
     for gate in parked:
-        must(f"{URL}/v1/role-tasks/{gate['requestId']}/respond",
-             {"approved": True, "principal": "finance-lead@example.com"}, admin=True)
+        must(f"{URL}/v1/role-tasks/{gate['taskId']}/respond",
+             {"response": {"approved": True}, "principal": "finance-lead@example.com"}, admin=True)
     final = metrics(36, 13800, timeout=120)
     memory = must(f"{URL}/v1/memories/OrderAuditLog", admin=True)
     rows = len(memory.get("canonical") or [])

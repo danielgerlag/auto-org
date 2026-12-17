@@ -338,7 +338,7 @@ public static partial class TlcTraceParser
             }
             else if (name == "roleTasks")
             {
-                globals["roleTasks"] = "{" + string.Join(", ", value.Elements()
+                globals["roleTasks"] = "{" + string.Join(", ", BagElements(value)
                     .Select(a => $"{a.Field("role")?.Raw()}@{a.Field("actor")?.Raw()}[{a.Field("key")?.Raw()}].{a.Field("task")?.Raw()}#{a.Field("hash")?.Raw()}")
                     .OrderBy(x => x, StringComparer.Ordinal)) + "}";
             }

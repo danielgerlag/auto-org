@@ -62,7 +62,11 @@ public sealed class DeferredRoleTaskInbox : IRoleTaskHandler
     private volatile int _backfillVersion = 1;
     private volatile int _completedBackfillVersion;
 
+    public const string TimeoutClaimSentinel = "__timeout__";
+    public const string TimeoutClaimPrincipal = "__role_task_timeout__";
+
     public Action<DeferredRoleTaskTimeoutEvent>? OnTimeout { get; set; }
+    public Func<DeferredRoleTaskTimeoutEvent, CancellationToken, Task>? OnTimeoutAsync { get; set; }
 
     public DeferredRoleTaskInbox(
         IDeferredRoleTaskStore store,
@@ -214,6 +218,22 @@ public sealed class DeferredRoleTaskInbox : IRoleTaskHandler
             {
                 var gate = await _store.TryStartRecoveryAsync(candidate, staleBefore, ct).ConfigureAwait(false);
                 if (gate is null || gate.ClaimedResponseJson is null) continue;
+                if (string.Equals(gate.ClaimedResponseJson, TimeoutClaimSentinel, StringComparison.Ordinal))
+                {
+                    await engine.RecordRoleTaskSlaTimeoutAsync(
+                        gate.CorrelationId,
+                        gate.ActorName,
+                        gate.ActorKey,
+                        gate.RoleName,
+                        gate.TaskName,
+                        gate.BoundHash,
+                        null,
+                        $"rtto_{gate.TaskId}",
+                        ct).ConfigureAwait(false);
+                    await _store.TryRemoveAsync(_scope, gate.TaskId, CancellationToken.None).ConfigureAwait(false);
+                    recovered++;
+                    continue;
+                }
                 var respDict = DeserializeResponseDict(gate.ClaimedResponseJson);
                 var payload = BuildResponsePayload(engine.ActiveBundle.Spec, gate, respDict, gate.ClaimedPrincipalId ?? "operator");
                 var envelope = new OrgEnvelope(
@@ -311,12 +331,43 @@ public sealed class DeferredRoleTaskInbox : IRoleTaskHandler
             action = "escalate";
         }
 
+        var asyncHandler = onTimeout is not null
+            ? onTimeout
+            : (OnTimeoutAsync is { } cb ? (Func<DeferredRoleTaskTimeoutEvent, Task>)(e => cb(e, ct)) : null);
+
+        if (replacement is null && asyncHandler is not null)
+        {
+            var claimed = await _store.TryClaimAsync(_scope, gate.TaskId, TimeoutClaimSentinel, TimeoutClaimPrincipal, ct).ConfigureAwait(false);
+            if (claimed is null) return null;
+            var expiredEv = new DeferredRoleTaskTimeoutEvent(claimed, action, null);
+            try
+            {
+                await asyncHandler(expiredEv).ConfigureAwait(false);
+            }
+            catch
+            {
+                if (!_store.CommitsDecisionBeforeDelivery)
+                    try { await _store.ReleaseClaimAsync(_scope, gate.TaskId, CancellationToken.None).ConfigureAwait(false); } catch { }
+                throw;
+            }
+            try
+            {
+                await _store.TryRemoveAsync(_scope, gate.TaskId, CancellationToken.None).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                Console.Error.WriteLine($"[role-tasks] post-timeout cleanup failed for {_scope}/{gate.TaskId}: {ex.Message}");
+            }
+            OnTimeout?.Invoke(expiredEv);
+            return expiredEv;
+        }
+
         var resolvedGate = await _store.TryResolveExpiredAsync(_scope, gate.TaskId, now, replacement, ct).ConfigureAwait(false);
         if (resolvedGate is null) return null;
 
         var ev = new DeferredRoleTaskTimeoutEvent(resolvedGate, action, replacement);
         OnTimeout?.Invoke(ev);
-        if (onTimeout is not null) await onTimeout(ev).ConfigureAwait(false);
+        if (asyncHandler is not null) await asyncHandler(ev).ConfigureAwait(false);
         return ev;
     }
 

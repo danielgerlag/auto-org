@@ -201,18 +201,21 @@ function buildResponseForm(ctx, request, state, mode) {
       input.append(Object.assign(el('option', '', 'true'), { value: 'true' }), Object.assign(el('option', '', 'false'), { value: 'false' }));
       if (field.defaultValue != null) input.value = String(field.defaultValue);
       getters.push(() => [field.name, input.value === 'true']);
-    } else if (field.type === 'Int' || field.type === 'Float') {
+    } else if (field.type === 'Int' || field.type === 'Float' || field.type === 'Double' || field.type === 'Decimal') {
       input = el('input');
       input.type = 'number';
       input.step = field.type === 'Int' ? '1' : 'any';
       if (field.defaultValue != null) input.value = String(field.defaultValue);
       getters.push(() => {
-        if (input.value === '') {
+        const raw = input.value.trim();
+        if (raw === '') {
           if (field.optional) return [field.name, field.defaultValue ?? 0];
           throw new Error(`Field '${field.name}' is required.`);
         }
-        const n = field.type === 'Int' ? parseInt(input.value, 10) : parseFloat(input.value);
-        if (!Number.isFinite(n)) throw new Error(`Field '${field.name}' must be a valid ${field.type}.`);
+        const n = Number(raw);
+        if (!Number.isFinite(n) || (field.type === 'Int' && !Number.isInteger(n))) {
+          throw new Error(`Field '${field.name}' must be a valid ${field.type}.`);
+        }
         return [field.name, n];
       });
     } else {

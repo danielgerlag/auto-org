@@ -201,3 +201,46 @@ def test_webhook_broker_lists_a_gate_only_once_its_approver_was_notified():
         assert broker.list_pending() == []
     finally:
         server.shutdown()
+
+
+def test_webhook_role_task_broker_fails_closed_without_ir():
+    from autoorg_core.ingress import SignedRoleTaskVerifier, WebhookRoleTaskBroker
+    verifier = SignedRoleTaskVerifier("Org", "secret")
+    broker = WebhookRoleTaskBroker(verifier, timeout_sec=2.0)
+    gate = {
+        "correlation_id": "corr-1",
+        "actor": "Gate",
+        "key": "k1",
+        "role": "Lead",
+        "task": "Approve",
+        "bound_hash": "h1",
+        "task_id": "rt_fail_closed",
+    }
+    waiter = threading.Thread(target=broker.assign_role_task, args=(gate,))
+    waiter.start()
+    try:
+        deadline = time.monotonic() + 2
+        while not broker.list_pending() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert broker.list_pending()
+        exp = int(time.time()) + 300
+        fake_sha = "a" * 64
+        sig = verifier.sign("corr-1", "Gate", "k1", "Lead", "Approve", "h1", "rt_fail_closed", "lead@corp", fake_sha, exp)
+        ok, err, conflict = broker.try_submit_signed_response({
+            "correlationId": "corr-1",
+            "actorName": "Gate",
+            "actorKey": "k1",
+            "roleName": "Lead",
+            "taskName": "Approve",
+            "boundHash": "h1",
+            "taskId": "rt_fail_closed",
+            "principalId": "lead@corp",
+            "response": {"approved": True},
+            "responseSha256": fake_sha,
+            "expiresAt": exp,
+            "signatureHex": sig,
+        })
+        assert not ok and not conflict
+        assert "unavailable" in err.lower()
+    finally:
+        waiter.join(5)

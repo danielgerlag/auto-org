@@ -345,21 +345,22 @@ public static class AutoOrgVisualizerHost
             var respDict = RoleTaskResponseBinding.ReadResponseObject(body);
             var activeSpec = options.Engine.ActiveBundle.Spec;
             var taskDecl = activeSpec.RoleTaskDecls.FirstOrDefault(t => t.Name == pending.TaskName);
-            string respSha = "";
-            if (taskDecl is not null)
-            {
-                if (!RoleTaskCodec.TryValidateResponse(activeSpec, taskDecl, respDict, out var coerced, out var verr))
-                    return Results.Json(new { resolved = false, error = verr }, statusCode: 400);
-                respDict = coerced;
-                respSha = RoleTaskCodec.ComputeResponseSha256(taskDecl, coerced);
-            }
+            if (taskDecl is null)
+                return Results.Json(new { resolved = false, error = $"Unknown role_task '{pending.TaskName}'." }, statusCode: 400);
+            if (!RoleTaskCodec.TryValidateResponse(activeSpec, taskDecl, respDict, out var coerced, out var verr))
+                return Results.Json(new { resolved = false, error = verr }, statusCode: 400);
+            respDict = coerced;
+            var respSha = RoleTaskCodec.ComputeResponseSha256(taskDecl, coerced);
+            var suppliedSha = body["responseSha256"]?.GetValue<string>();
+            if (!string.IsNullOrWhiteSpace(suppliedSha) && !string.Equals(suppliedSha, respSha, StringComparison.OrdinalIgnoreCase))
+                return Results.Json(new { resolved = false, error = "Response payload does not match responseSha256." }, statusCode: 400);
 
             if (options.RoleTaskVerifier is not null)
             {
                 var submission = new SignedRoleTaskResponse(
                     pending.CorrelationId, pending.ActorName, pending.ActorKey, pending.RoleName, pending.TaskName,
                     pending.BoundHash, taskId, principal, respDict,
-                    body["responseSha256"]?.GetValue<string>() ?? respSha,
+                    respSha,
                     RoleTaskResponseBinding.ExpiresAt(body),
                     body["signatureHex"]?.GetValue<string>() ?? "", reason);
                 if (!options.RoleTaskVerifier.TryAccept(submission, out var err, out var reused))

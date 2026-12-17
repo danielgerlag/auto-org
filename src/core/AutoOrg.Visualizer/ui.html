@@ -828,26 +828,52 @@
           if (Array.isArray(f.options) && f.options.length) {
             inp = document.createElement('select');
             for (const opt of f.options) { const o = document.createElement('option'); o.value = opt; o.textContent = opt; inp.append(o); }
+            if (f.defaultValue != null) inp.value = String(f.defaultValue);
             getters.push(() => [f.name, inp.value]);
           } else if (f.type === 'Bool') {
             inp = document.createElement('select');
             for (const opt of ['true', 'false']) { const o = document.createElement('option'); o.value = opt; o.textContent = opt; inp.append(o); }
+            if (f.defaultValue != null) inp.value = String(f.defaultValue);
             getters.push(() => [f.name, inp.value === 'true']);
-          } else if (f.type === 'Int' || f.type === 'Float') {
+          } else if (f.type === 'Int' || f.type === 'Float' || f.type === 'Double' || f.type === 'Decimal') {
             inp = document.createElement('input'); inp.type = 'number'; inp.step = f.type === 'Int' ? '1' : 'any';
             if (f.defaultValue != null) inp.value = String(f.defaultValue);
-            getters.push(() => [f.name, f.type === 'Int' ? parseInt(inp.value || '0', 10) : parseFloat(inp.value || '0')]);
+            getters.push(() => {
+              const raw = inp.value.trim();
+              if (raw === '') {
+                if (f.optional) return [f.name, f.defaultValue ?? 0];
+                throw new Error(`Field '${f.name}' is required.`);
+              }
+              const n = Number(raw);
+              if (!Number.isFinite(n) || (f.type === 'Int' && !Number.isInteger(n))) {
+                throw new Error(`Field '${f.name}' must be a valid ${f.type}.`);
+              }
+              return [f.name, n];
+            });
           } else {
             inp = document.createElement('input'); inp.type = 'text';
             if (f.defaultValue != null) inp.value = String(f.defaultValue);
-            getters.push(() => [f.name, inp.value]);
+            getters.push(() => {
+              if (!inp.value && !f.optional) throw new Error(`Field '${f.name}' is required.`);
+              return [f.name, inp.value];
+            });
           }
           lbl.append(inp);
           controls.append(lbl);
         }
+        const errEl = document.createElement('div');
+        errEl.style.cssText = 'color:#f85149; font-size:11px; display:none;';
         const sub = document.createElement('button'); sub.className = 'btn approve'; sub.textContent = 'Submit Response';
-        sub.onclick = () => respondRoleTask(cur.taskId, Object.fromEntries(getters.map(g => g())));
-        controls.append(sub);
+        sub.onclick = () => {
+          errEl.style.display = 'none';
+          try {
+            respondRoleTask(cur.taskId, Object.fromEntries(getters.map(g => g())));
+          } catch (err) {
+            errEl.textContent = err.message || String(err);
+            errEl.style.display = 'block';
+          }
+        };
+        controls.append(errEl, sub);
       }
     }
 

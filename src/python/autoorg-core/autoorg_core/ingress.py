@@ -468,16 +468,17 @@ class WebhookRoleTaskBroker:
             if not _matches_role_task_gate(req, submission):
                 return False, "Submission correlation, actor, actor key, role, task name, or bound hash does not match pending role task.", False
             raw_resp = submission.get("response") if isinstance(submission.get("response"), dict) else {}
-            validated = dict(raw_resp)
-            if self._ir is not None:
-                tdecl = next((t for t in (self._ir.get("roleTasks") or []) if t["name"] == req.get("task")), None)
-                if tdecl is not None:
-                    vok, coerced, verr = validate_role_task_response(self._ir, tdecl, raw_resp)
-                    if not vok:
-                        return False, verr, False
-                    if compute_response_sha256(tdecl, coerced) != _decision_str(submission, "responseSha256", "response_sha256").lower():
-                        return False, "Response payload does not match signed responseSha256.", False
-                    validated = coerced
+            if self._ir is None:
+                return False, f"Role task schema for '{req.get('task')}' is unavailable; configure WebhookRoleTaskBroker with the active OrgIR.", False
+            tdecl = next((t for t in (self._ir.get("roleTasks") or []) if t["name"] == req.get("task")), None)
+            if tdecl is None:
+                return False, f"Unknown role_task '{req.get('task')}'.", False
+            vok, coerced, verr = validate_role_task_response(self._ir, tdecl, raw_resp)
+            if not vok:
+                return False, verr, False
+            if compute_response_sha256(tdecl, coerced) != _decision_str(submission, "responseSha256", "response_sha256").lower():
+                return False, "Response payload does not match signed responseSha256.", False
+            validated = coerced
             ok, err = self._verifier.try_consume(submission)
             if not ok:
                 return False, err, True

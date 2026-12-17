@@ -505,7 +505,7 @@ public static partial class OrgModelChecker
                     break;
                 case RoleTaskOutbox rt:
                     var prt = new PendingRoleTask(actor.Name, key, rt.RoleName, rt.TaskName, rt.BoundHash);
-                    if (!next.RoleTasks.Contains(prt)) next.RoleTasks = next.RoleTasks.Add(prt);
+                    next.RoleTasks = next.RoleTasks.Add(prt);
                     break;
                 case EscalateOutbox esc:
                     next.Escalations = next.Escalations.Add(new Escalation(esc.RoleName, key));
@@ -885,9 +885,11 @@ public static partial class OrgModelChecker
 
     private static void ExpandRoleTasks(CheckerContext ctx, WorldState curr, SuccessorBatch successors)
     {
+        HashSet<PendingRoleTask>? expanded = curr.RoleTasks.Count > 1 ? new HashSet<PendingRoleTask>() : null;
         for (int ai = 0; ai < curr.RoleTasks.Count; ai++)
         {
             var pending = curr.RoleTasks[ai];
+            if (expanded is not null && !expanded.Add(pending)) continue;
             int cls = ctx.Fairness.ForRole(pending.RoleName);
             var actor = ctx.Actors.GetValueOrDefault(pending.ActorName);
 

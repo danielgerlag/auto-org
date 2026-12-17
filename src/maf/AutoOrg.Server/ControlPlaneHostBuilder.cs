@@ -381,7 +381,7 @@ public static class ControlPlaneHostBuilder
             var engine = new OrgFabricEngine(bundle, policy, cfg, tools, handler, externs, actorStateStore: nsActorStore, reminderStore: nsReminderStore, proofTrust: proofTrust);
             if (deferredInbox is not null)
             {
-                deferredInbox.OnTimeout = ev => _ = engine.RecordRoleTaskSlaTimeoutAsync(
+                deferredInbox.OnTimeoutAsync = (ev, ct) => engine.RecordRoleTaskSlaTimeoutAsync(
                     ev.ExpiredTask.CorrelationId,
                     ev.ExpiredTask.ActorName,
                     ev.ExpiredTask.ActorKey,
@@ -389,7 +389,8 @@ public static class ControlPlaneHostBuilder
                     ev.ExpiredTask.TaskName,
                     ev.ExpiredTask.BoundHash,
                     ev.EscalatedTask?.RoleName,
-                    $"rtto_{ev.ExpiredTask.TaskId}");
+                    $"rtto_{ev.ExpiredTask.TaskId}",
+                    ct);
             }
             mockSpecSource.Attach(engine);
             IngressInbox? inbox = null;
@@ -1477,14 +1478,14 @@ public static class ControlPlaneHostBuilder
             if (pendingUi is null) return Results.NotFound(new { resolved = false, error = "Pending role task not found." });
             var activeSpec = m.Engine.ActiveBundle.Spec;
             var taskDecl = activeSpec.RoleTaskDecls.FirstOrDefault(t => t.Name == pendingUi.TaskName);
-            Dictionary<string, object?> validated = new(rawResponse, StringComparer.Ordinal);
-            string respSha = "";
-            if (taskDecl is not null)
-            {
-                if (!RoleTaskCodec.TryValidateResponse(activeSpec, taskDecl, rawResponse, out validated, out var verr))
-                    return Results.Json(new { resolved = false, error = verr }, statusCode: 400);
-                respSha = RoleTaskCodec.ComputeResponseSha256(taskDecl, validated);
-            }
+            if (taskDecl is null)
+                return Results.Json(new { resolved = false, error = $"Unknown role_task '{pendingUi.TaskName}'." }, statusCode: 400);
+            if (!RoleTaskCodec.TryValidateResponse(activeSpec, taskDecl, rawResponse, out var validated, out var verr))
+                return Results.Json(new { resolved = false, error = verr }, statusCode: 400);
+            var respSha = RoleTaskCodec.ComputeResponseSha256(taskDecl, validated);
+            var suppliedSha = obj["responseSha256"]?.GetValue<string>();
+            if (!string.IsNullOrWhiteSpace(suppliedSha) && !string.Equals(suppliedSha, respSha, StringComparison.OrdinalIgnoreCase))
+                return Results.Json(new { resolved = false, error = "Response payload does not match responseSha256." }, statusCode: 400);
             if (sec.JwtEnabled && ctx.User.Identity?.IsAuthenticated == true && string.IsNullOrWhiteSpace(sig))
             {
                 if (!sec.TryAuthorizeJwtRoleTask(ctx, pendingUi.RoleName, out var jwtPrincipal, out var jwtErr))
@@ -1495,7 +1496,7 @@ public static class ControlPlaneHostBuilder
             {
                 var submission = new SignedRoleTaskResponse(
                     pendingUi.CorrelationId, pendingUi.ActorName, pendingUi.ActorKey, pendingUi.RoleName, pendingUi.TaskName,
-                    pendingUi.BoundHash, taskId, principal, validated, obj["responseSha256"]?.GetValue<string>() ?? respSha, expiresAtUnix, sig, reason);
+                    pendingUi.BoundHash, taskId, principal, validated, respSha, expiresAtUnix, sig, reason);
                 if (!m.RoleTaskVerifier.TryAccept(submission, out var err, out var reused))
                     return Results.Json(new { resolved = false, error = err }, statusCode: reused ? 409 : 403);
             }

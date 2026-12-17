@@ -156,28 +156,41 @@ public static class WorldSimulator
                         else if (ob is RoleTaskOutbox rt)
                         {
                             totalRoleTasks++;
-                            escalationsByRole[rt.RoleName] = escalationsByRole.GetValueOrDefault(rt.RoleName) + 1;
-                            double waitMin = SampleExponential(rng, w.RoleTaskLatencyMeanMin);
-                            corrLatencyMs += waitMin * 60_000.0;
-                            double slaMin = roles.TryGetValue(rt.RoleName, out var rdecl) ? ParseSlaMinutes(rdecl.SlaDuration) : 60.0;
-                            if (waitMin > slaMin)
+                            var currentRole = rt.RoleName;
+                            var visitedRoles = new HashSet<string>(StringComparer.Ordinal);
+                            while (true)
                             {
-                                slaBreaches++;
-                                var timeoutMsgType = OrgStepKernel.RoleTaskTimeoutMsgType(rt.TaskName);
-                                if (actor.Handlers.Any(h => h.HandlerKind == "role_task_timeout" && h.MsgType == timeoutMsgType))
+                                visitedRoles.Add(currentRole);
+                                escalationsByRole[currentRole] = escalationsByRole.GetValueOrDefault(currentRole) + 1;
+                                double waitMin = SampleExponential(rng, w.RoleTaskLatencyMeanMin);
+                                corrLatencyMs += waitMin * 60_000.0;
+                                double slaMin = roles.TryGetValue(currentRole, out var rdecl) ? ParseSlaMinutes(rdecl.SlaDuration) : 60.0;
+                                if (waitMin > slaMin)
                                 {
-                                    var tp = RoleTaskCodec.MaterializeTimeoutPayload(actor, key, rt.RoleName, rt.TaskName, rt.BoundHash);
-                                    queue.Enqueue(new OrgEnvelope($"sim-{i}-rtto-{safetySteps}", corrId, OrgStepKernel.RoleTaskTimeoutSender, actor.Name, timeoutMsgType, tp));
+                                    slaBreaches++;
+                                    if (rdecl is { TimeoutAction: "escalate", EscalateTarget: { Length: > 0 } target } && !visitedRoles.Contains(target))
+                                    {
+                                        currentRole = target;
+                                        continue;
+                                    }
+                                    var timeoutMsgType = OrgStepKernel.RoleTaskTimeoutMsgType(rt.TaskName);
+                                    if (actor.Handlers.Any(h => h.HandlerKind == "role_task_timeout" && h.MsgType == timeoutMsgType))
+                                    {
+                                        var tp = RoleTaskCodec.MaterializeTimeoutPayload(actor, key, currentRole, rt.TaskName, rt.BoundHash);
+                                        queue.Enqueue(new OrgEnvelope($"sim-{i}-rtto-{safetySteps}", corrId, OrgStepKernel.RoleTaskTimeoutSender, actor.Name, timeoutMsgType, tp));
+                                    }
+                                    break;
                                 }
-                            }
-                            else if (roleTasks.TryGetValue(rt.TaskName, out var taskDecl))
-                            {
-                                double positiveProb = w.RoleTaskRates is not null && w.RoleTaskRates.TryGetValue(rt.RoleName, out var p) ? p : 0.85;
-                                var preferAuth = rng.NextDouble() <= positiveProb;
-                                var resp = RoleTaskCodec.BuildDefaultResponse(spec, taskDecl, preferAuthorize: preferAuth);
-                                var respPayload = RoleTaskCodec.MaterializeResponsePayload(
-                                    actor, key, rt.RoleName, $"sim-{rt.RoleName}@local", rt.BoundHash, resp);
-                                queue.Enqueue(new OrgEnvelope($"sim-{i}-rt-{safetySteps}", corrId, rt.RoleName, actor.Name, rt.TaskName, respPayload));
+                                if (roleTasks.TryGetValue(rt.TaskName, out var taskDecl))
+                                {
+                                    double positiveProb = w.RoleTaskRates is not null && w.RoleTaskRates.TryGetValue(currentRole, out var p) ? p : 0.85;
+                                    var preferAuth = rng.NextDouble() <= positiveProb;
+                                    var resp = RoleTaskCodec.BuildDefaultResponse(spec, taskDecl, preferAuthorize: preferAuth);
+                                    var respPayload = RoleTaskCodec.MaterializeResponsePayload(
+                                        actor, key, currentRole, $"sim-{currentRole}@local", rt.BoundHash, resp);
+                                    queue.Enqueue(new OrgEnvelope($"sim-{i}-rt-{safetySteps}", corrId, currentRole, actor.Name, rt.TaskName, respPayload));
+                                }
+                                break;
                             }
                         }
                         else if (ob is EscalateOutbox esc)

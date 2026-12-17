@@ -633,19 +633,20 @@ public sealed class WebhookRoleTaskBroker : IRoleTaskHandler, IDisposable
             return false;
         }
 
-        IReadOnlyDictionary<string, object?> validated = submission.Response;
-        if (_spec is { } spec && spec.RoleTaskDecls.FirstOrDefault(t => t.Name == request.TaskName) is { } taskDecl)
+        if (_spec is not { } spec || spec.RoleTaskDecls.FirstOrDefault(t => t.Name == request.TaskName) is not { } taskDecl)
         {
-            if (!RoleTaskCodec.TryValidateResponse(spec, taskDecl, submission.Response, out var coerced, out error))
-                return false;
-            var expectedSha = RoleTaskCodec.ComputeResponseSha256(taskDecl, coerced);
-            if (!string.Equals(expectedSha, submission.ResponseSha256, StringComparison.OrdinalIgnoreCase))
-            {
-                error = "Response payload does not match signed responseSha256.";
-                return false;
-            }
-            validated = coerced;
+            error = $"Role task schema for '{request.TaskName}' is unavailable; configure WebhookRoleTaskBroker with the active OrgSpec.";
+            return false;
         }
+        if (!RoleTaskCodec.TryValidateResponse(spec, taskDecl, submission.Response, out var coerced, out error))
+            return false;
+        var expectedSha = RoleTaskCodec.ComputeResponseSha256(taskDecl, coerced);
+        if (!string.Equals(expectedSha, submission.ResponseSha256, StringComparison.OrdinalIgnoreCase))
+        {
+            error = "Response payload does not match signed responseSha256.";
+            return false;
+        }
+        IReadOnlyDictionary<string, object?> validated = coerced;
 
         if (!_verifier.TryConsume(submission, out error))
         {

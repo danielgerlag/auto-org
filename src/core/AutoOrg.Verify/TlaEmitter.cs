@@ -600,10 +600,10 @@ public static class TlaEmitter
                     ? $"DropTickSet(B, d, k, ts) == [B EXCEPT !.{TickChannelField} = [_ao_m \\in {{_ao_x \\in DOMAIN @ : ~(_ao_x.dst = d /\\ _ao_x.key = k /\\ _ao_x.type \\in ts)}} |-> @[_ao_m]]]"
                     : "DropTickSet(B, d, k, ts) == B");
                 headerSb.AppendLine("AddMailboxes(M1, M2) == [" + string.Join(", ", channels.Select(c => $"{c.FieldName} |-> _ao_BagAdd(M1.{c.FieldName}, M2.{c.FieldName})")) + "]");
-                headerSb.AppendLine("EmptyOutbox == [mb |-> EmptyMailboxes, drops |-> {}, ap |-> {}, esc |-> FALSE, pc |-> 0]");
+                headerSb.AppendLine("EmptyOutbox == [mb |-> EmptyMailboxes, drops |-> {}, ap |-> _ao_EmptyBag, esc |-> FALSE, pc |-> 0]");
                 headerSb.AppendLine("ApplyOutbox(w, d, k, ob) ==");
                 headerSb.AppendLine("  [mb |-> AddMailboxes(DropTickSet(w.mb, d, k, ob.drops), ob.mb),");
-                headerSb.AppendLine("   ap |-> w.ap \\cup ob.ap,");
+                headerSb.AppendLine("   ap |-> _ao_BagAdd(w.ap, ob.ap),");
                 headerSb.AppendLine("   es |-> IF ob.esc THEN w.es \\cup {k} ELSE w.es,");
                 headerSb.AppendLine("   pc |-> w.pc + ob.pc]");
             }
@@ -627,7 +627,7 @@ public static class TlaEmitter
                 headerSb.AppendLine("  LET o == Head(ops)");
                 headerSb.AppendLine("      w2 == CASE o.op = \"add\" -> [w EXCEPT !.mb = @ (+) o.bag]");
                 headerSb.AppendLine("              [] o.op = \"drop\" -> [w EXCEPT !.mb = DropTicks(@, o.dst, k, o.type)]");
-                headerSb.AppendLine("              [] o.op = \"appr\" -> [w EXCEPT !.ap = @ \\cup o.set]");
+                headerSb.AppendLine("              [] o.op = \"appr\" -> [w EXCEPT !.ap = @ (+) SetToBag(o.set)]");
                 headerSb.AppendLine("              [] OTHER -> [w EXCEPT !.es = @ \\cup {k}]");
                 headerSb.AppendLine("  IN ApplyOutbox(w2, k, Tail(ops))");
             }
@@ -1363,7 +1363,7 @@ public static class TlaEmitter
                             branches.Add(
                                 $"(/\\ _ao_pa.actor = {Quote(aa.Name)} /\\ _ao_pa.task = {Quote(rt.Name)}\n" +
                                 "            /\\ pendingCount < MaxMailboxes\n" +
-                                "            /\\ roleTasks' = roleTasks \\ {_ao_pa}\n" +
+                                "            /\\ roleTasks' = _ao_BagRemoveOne(roleTasks, _ao_pa)\n" +
                                 $"            /\\ mailboxes' = {AddToMailbox("mailboxes", RoleTaskChannelField(aa.Name, rt.Name), [respMsg], snowcatTyped: true)}\n" +
                                 "            /\\ pendingCount' = pendingCount + 1\n" +
                                 $"            {FormatUnchanged("roleTasks", "mailboxes", "pendingCount")})");
@@ -1373,7 +1373,7 @@ public static class TlaEmitter
                             branches.Add(
                                 $"(/\\ _ao_pa.actor = {Quote(aa.Name)} /\\ _ao_pa.task = {Quote(rt.Name)}\n" +
                                 "            /\\ PendingCount(mailboxes) < MaxMailboxes\n" +
-                                "            /\\ roleTasks' = roleTasks \\ {_ao_pa}\n" +
+                                "            /\\ roleTasks' = roleTasks (-) SetToBag({_ao_pa})\n" +
                                 $"            /\\ mailboxes' = {AddToBag("mailboxes", [$"[src |-> _ao_pa.role, dst |-> _ao_pa.actor, type |-> {Quote(rt.Name)}, key |-> _ao_pa.key, payload |-> {payloadRec}]"])}\n" +
                                 $"            {FormatUnchanged("roleTasks", "mailboxes")})");
                         }
@@ -1382,9 +1382,12 @@ public static class TlaEmitter
                 // Timeout/Escalation branch: honor `on_timeout -> escalate(TargetRole)` chains!
                 foreach (var er in escalatableRoles)
                 {
+                    var escExpr = snowcatTyped
+                        ? $"_ao_BagAdd(_ao_BagRemoveOne(roleTasks, _ao_pa), _ao_BagSingle([_ao_pa EXCEPT !.role = {Quote(er.EscalateTarget!)}]))"
+                        : $"(roleTasks (-) SetToBag({{_ao_pa}})) (+) SetToBag({{[_ao_pa EXCEPT !.role = {Quote(er.EscalateTarget!)}]}}) ";
                     branches.Add(
                         $"(/\\ _ao_pa.role = {Quote(er.Name)}\n" +
-                        $"            /\\ roleTasks' = (roleTasks \\ {{_ao_pa}}) \\cup {{[_ao_pa EXCEPT !.role = {Quote(er.EscalateTarget!)}]}}\n" +
+                        $"            /\\ roleTasks' = {escExpr.TrimEnd()}\n" +
                         $"            {FormatUnchanged("roleTasks")})");
                 }
                 var nonEscGuard = escalatableRoles.Count > 0
@@ -1403,7 +1406,7 @@ public static class TlaEmitter
                             branches.Add(
                                 $"(/\\ {nonEscGuard}_ao_pa.actor = {Quote(aa.Name)} /\\ _ao_pa.task = {Quote(rt.Name)}\n" +
                                 "            /\\ pendingCount < MaxMailboxes\n" +
-                                "            /\\ roleTasks' = roleTasks \\ {_ao_pa}\n" +
+                                "            /\\ roleTasks' = _ao_BagRemoveOne(roleTasks, _ao_pa)\n" +
                                 $"            /\\ mailboxes' = {AddToMailbox("mailboxes", RoleTaskTimeoutChannelField(aa.Name, rt.Name), [toMsg], snowcatTyped: true)}\n" +
                                 "            /\\ pendingCount' = pendingCount + 1\n" +
                                 $"            {FormatUnchanged("roleTasks", "mailboxes", "pendingCount")})");
@@ -1413,22 +1416,23 @@ public static class TlaEmitter
                             branches.Add(
                                 $"(/\\ {nonEscGuard}_ao_pa.actor = {Quote(aa.Name)} /\\ _ao_pa.task = {Quote(rt.Name)}\n" +
                                 "            /\\ PendingCount(mailboxes) < MaxMailboxes\n" +
-                                "            /\\ roleTasks' = roleTasks \\ {_ao_pa}\n" +
+                                "            /\\ roleTasks' = roleTasks (-) SetToBag({_ao_pa})\n" +
                                 $"            /\\ mailboxes' = {AddToBag("mailboxes", [$"[src |-> {Quote(OrgStepKernel.RoleTaskTimeoutSender)}, dst |-> _ao_pa.actor, type |-> {Quote(timeoutMsgType)}, key |-> _ao_pa.key, payload |-> {tpRec}]"])}\n" +
                                 $"            {FormatUnchanged("roleTasks", "mailboxes")})");
                         }
                     }
                     else
                     {
+                        var removeExpr = snowcatTyped ? "_ao_BagRemoveOne(roleTasks, _ao_pa)" : "roleTasks (-) SetToBag({_ao_pa})";
                         branches.Add(
                             $"(/\\ {nonEscGuard}_ao_pa.actor = {Quote(aa.Name)} /\\ _ao_pa.task = {Quote(rt.Name)}\n" +
-                            "            /\\ roleTasks' = roleTasks \\ {_ao_pa}\n" +
+                            $"            /\\ roleTasks' = {removeExpr}\n" +
                             "            /\\ escalated' = escalated \\cup {_ao_pa.key}\n" +
                             $"            {FormatUnchanged("roleTasks", "escalated")})");
                     }
                 }
 
-                sb.AppendLine("  \\E _ao_pa \\in roleTasks :");
+                sb.AppendLine("  \\E _ao_pa \\in DOMAIN roleTasks :");
                 if (role is not null) sb.AppendLine($"    /\\ _ao_pa.role = {Quote(role)}");
                 sb.AppendLine("    /\\ (\\/ " + string.Join("\n        \\/ ", branches) + ")");
                 sb.AppendLine();
@@ -1450,7 +1454,7 @@ public static class TlaEmitter
         sb.AppendLine(@"\* --- Specification (Init / Next / Fairness) ---");
         sb.AppendLine("Init ==");
         sb.AppendLine(snowcatTyped ? "  /\\ mailboxes = EmptyMailboxes" : "  /\\ mailboxes = EmptyBag");
-        sb.AppendLine("  /\\ roleTasks = {}");
+        sb.AppendLine(snowcatTyped ? "  /\\ roleTasks = _ao_EmptyBag" : "  /\\ roleTasks = EmptyBag");
         sb.AppendLine("  /\\ escalated = {}");
         sb.AppendLine($"  /\\ worldFired = [_ao_g \\in 1..{worldGroupCount} |-> 0]");
         sb.AppendLine("  /\\ agentSteps = 0");
@@ -1538,7 +1542,7 @@ public static class TlaEmitter
         {
             var mailboxesSnowcatType = "[" + string.Join(", ", channels.Select(c =>
                 $"{c.FieldName}: [src: Str, dst: Str, type: Str, key: Str, turn: Int, toolCalls: Int, payload: {c.PayloadSnowcatType}] -> Int")) + "]";
-            var outboxSnowcatType = $"[mb: {mailboxesSnowcatType}, drops: Set(Str), ap: Set([actor: Str, key: Str, role: Str, hash: Str]), esc: Bool, pc: Int]";
+            var outboxSnowcatType = $"[mb: {mailboxesSnowcatType}, drops: Set(Str), ap: [actor: Str, key: Str, role: Str, task: Str, hash: Str] -> Int, esc: Bool, pc: Int]";
 
             if (hasReentrant && env.ResumeSpecs.Count > 0)
             {
@@ -1553,7 +1557,7 @@ public static class TlaEmitter
                 if (v == ContractViolationVar) return "Str";
                 if (v == "worldFired") return "Int -> Int";
                 if (v == "escalated") return "Set(Str)";
-                if (v == "roleTasks") return "Set([actor: Str, key: Str, role: Str, task: Str, hash: Str])";
+                if (v == "roleTasks") return "[actor: Str, key: Str, role: Str, task: Str, hash: Str] -> Int";
                 if (v == "tunables")
                 {
                     var tType = floatEnc.UsePairs ? "<<Int, Int>>" : "Int";
@@ -2100,14 +2104,16 @@ public static class TlaEmitter
                 var nextAp = Fresh("_ao_ap");
                 if (env.SnowcatTyped)
                 {
+                    var reqBag = Fresh("_ao_rqb");
                     var lets = new StringBuilder();
                     lets.AppendLine($"{indent}LET {reqs} == {{[actor |-> {Quote(t.Actor.Name)}, key |-> _ao_key, role |-> {roleVar}, task |-> {Quote(rt.TaskName)}, hash |-> {hashTla}] : {roleVar} \\in {rolesTla}}}");
-                    lets.AppendLine($"{indent}    {nextAp} == {p.Ap} \\cup {reqs}");
+                    lets.AppendLine($"{indent}    {reqBag} == [_ao_e \\in {reqs} |-> 1]");
+                    lets.AppendLine($"{indent}    {nextAp} == _ao_BagAdd({p.Ap}, {reqBag})");
                     var np = p with { Ap = nextAp };
                     if (p.Ob is not null)
                     {
                         var nextOb = Fresh("_ao_ob");
-                        lets.AppendLine($"{indent}    {nextOb} == [{p.Ob} EXCEPT !.ap = @ \\cup {reqs}]");
+                        lets.AppendLine($"{indent}    {nextOb} == [{p.Ob} EXCEPT !.ap = _ao_BagAdd(@, {reqBag})]");
                         np = np with { Ob = nextOb };
                     }
                     lets.AppendLine($"{indent}IN");
@@ -2115,7 +2121,7 @@ public static class TlaEmitter
                     return lets.ToString();
                 }
                 var npUntyped = WithOp(p with { Ap = nextAp }, $"[op |-> \"appr\", set |-> {reqs}]");
-                return $"{indent}LET {reqs} == {{[actor |-> {Quote(t.Actor.Name)}, key |-> _ao_key, role |-> {roleVar}, task |-> {Quote(rt.TaskName)}, hash |-> {hashTla}] : {roleVar} \\in {rolesTla}}}\n{indent}    {nextAp} == {p.Ap} \\cup {reqs} IN\n{Next(npUntyped, indent + "  ")}";
+                return $"{indent}LET {reqs} == {{[actor |-> {Quote(t.Actor.Name)}, key |-> _ao_key, role |-> {roleVar}, task |-> {Quote(rt.TaskName)}, hash |-> {hashTla}] : {roleVar} \\in {rolesTla}}}\n{indent}    {nextAp} == {p.Ap} (+) SetToBag({reqs}) IN\n{Next(npUntyped, indent + "  ")}";
             }
 
             case EscalateStmt:

@@ -1,6 +1,7 @@
 using AutoOrg.Core;
 using AutoOrg.Runtime;
 using AutoOrg.Runtime.Maf;
+using AutoOrg.Server;
 using AutoOrg.Verify;
 
 namespace AutoOrg.Tests;
@@ -297,5 +298,105 @@ public sealed class RoleTaskTests
         var tamperedSha = RoleTaskCodec.ComputeResponseSha256(task, tamperedBody);
         Assert.NotEqual(sha1, tamperedSha);
         Assert.False(verifier.TryVerify(signed with { Response = tamperedBody, ResponseSha256 = tamperedSha }, out _));
+    }
+
+    [Fact]
+    public void ModelChecker_PreservesUnboundRoleTaskMultiplicity_RefutesCountLeOne()
+    {
+        const string multiAssignSpec = """
+            org MultiAssign version "1.0.0" {
+              msg Start(id: Id)
+              role Reviewer { sla: 1h on_timeout -> expire }
+              role_task Check(id: Id) {
+                prompt: "Check item"
+                response { ok: Bool }
+              }
+              actor Counter keyed_by(id: Id) {
+                state { count: Int = 0 }
+                on s: Start from Client {
+                  assign Check(id) -> {Reviewer}
+                  assign Check(id) -> {Reviewer}
+                }
+                on c: Check from Reviewer {
+                  count = count + 1
+                }
+              }
+              verify MultiplicityCheck {
+                bounds { Id: {"K1"} MaxMailboxes: {4} MaxAgentSteps: {0} }
+                world_emit Client : Start -> Counter
+                invariant AtMostOne:
+                  always forall c in Counter: c.count <= 1
+              }
+            }
+            """;
+        var spec = AorgParser.Parse(multiAssignSpec);
+        var report = OrgModelChecker.Verify(spec, spec.Verifications[0]);
+        Assert.False(report.Passed);
+        Assert.Equal("AtMostOne", report.ViolatedProperty);
+
+        var tla = TlaEmitter.EmitTlaModule(spec, spec.Verifications[0]);
+        Assert.Contains("roleTasks = EmptyBag", tla);
+        Assert.Contains("DOMAIN roleTasks", tla);
+    }
+
+    [Fact]
+    public async Task WebhookRoleTaskBroker_FailsClosed_WithoutSpecSchema()
+    {
+        var verifier = new SignedRoleTaskVerifier("MultiOrg", "secret-key");
+        using var broker = new WebhookRoleTaskBroker(verifier, timeout: TimeSpan.FromSeconds(5));
+        var req = new RoleTaskRequest("C1", "Gate", "Reviewer", "Approve", "h1", new Dictionary<string, object?>(), null, "K1", "id", "eff-1");
+        var waitTask = broker.AssignRoleTaskAsync(req);
+
+        var deadline = DateTimeOffset.UtcNow.AddSeconds(2);
+        while (broker.ListPending().Count == 0 && DateTimeOffset.UtcNow < deadline)
+            await Task.Delay(10);
+        var pending = Assert.Single(broker.ListPending());
+
+        var exp = DateTimeOffset.UtcNow.AddMinutes(5).ToUnixTimeSeconds();
+        var body = new Dictionary<string, object?> { ["approved"] = true };
+        var fakeSha = new string('a', 64);
+        var sig = verifier.Sign("C1", "Gate", "K1", "Reviewer", "Approve", "h1", pending.GateId, "rev@corp", fakeSha, exp);
+        var accepted = broker.TrySubmitSignedResponse(
+            new SignedRoleTaskResponse("C1", "Gate", "K1", "Reviewer", "Approve", "h1", pending.GateId, "rev@corp", body, fakeSha, exp, sig, "ok"),
+            out var err, out var conflict);
+        Assert.False(accepted);
+        Assert.False(conflict);
+        Assert.Contains("unavailable", err, StringComparison.OrdinalIgnoreCase);
+
+        // Cancel wait cleanly by letting timeout expire or checking still pending
+        Assert.Single(broker.ListPending());
+        _ = waitTask;
+    }
+
+    [Fact]
+    public async Task DeferredRoleTaskInbox_RetriesTimeoutDelivery_WhenCallbackFails()
+    {
+        var store = new InMemoryDeferredRoleTaskStore();
+        var roles = new[] { new RoleDecl("Reviewer", "expire", null, "10ms") };
+        var inbox = new DeferredRoleTaskInbox(store, "TimeoutRetryOrg", roles: roles);
+
+        int attempts = 0;
+        inbox.OnTimeoutAsync = (ev, ct) =>
+        {
+            attempts++;
+            if (attempts == 1) throw new InvalidOperationException("transient storage outage");
+            return Task.CompletedTask;
+        };
+
+        await inbox.AssignRoleTaskAsync(new RoleTaskRequest(
+            "C-RT", "Gate", "Reviewer", "Approve", "h1", new Dictionary<string, object?>(), null, "K1", "id", "eff-rt"));
+        await Task.Delay(30);
+
+        // First sweep fails delivery -> row MUST remain in store and claim must be released.
+        await Assert.ThrowsAsync<InvalidOperationException>(() => inbox.SweepExpiredAsync());
+        var remaining = await store.ListAsync("TimeoutRetryOrg", CancellationToken.None);
+        var row = Assert.Single(remaining);
+        Assert.False(row.Resolving);
+
+        // Second sweep succeeds -> row is removed only after delivery succeeds.
+        var resolved = await inbox.SweepExpiredAsync();
+        Assert.Single(resolved);
+        Assert.Equal(2, attempts);
+        Assert.Empty(await store.ListAsync("TimeoutRetryOrg", CancellationToken.None));
     }
 }
