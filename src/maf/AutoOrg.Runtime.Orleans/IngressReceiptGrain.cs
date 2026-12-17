@@ -364,7 +364,7 @@ public sealed class IngressScopeGrain(
             _lastReconciledUtc.Remove(laneKey);
         }
         EnsureReconcileTimer();
-        await ApprovalStateConflictRetry.RunAsync(storage,
+        await RoleTaskStateConflictRetry.RunAsync(storage,
             s => new IngressScopeState { Secret = s.Secret, Dead = new(s.Dead, StringComparer.Ordinal), Lanes = new(s.Lanes, StringComparer.Ordinal) },
             s =>
             {
@@ -375,7 +375,7 @@ public sealed class IngressScopeGrain(
 
     public async Task ReportDeadAsync(string envelopeId, bool dead)
     {
-        await ApprovalStateConflictRetry.RunAsync(storage,
+        await RoleTaskStateConflictRetry.RunAsync(storage,
             s => new IngressScopeState { Secret = s.Secret, Dead = new(s.Dead, StringComparer.Ordinal), Lanes = new(s.Lanes, StringComparer.Ordinal) },
             s =>
             {

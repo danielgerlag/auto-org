@@ -466,7 +466,7 @@ public sealed partial class IngressInboxTests
     private const string AgentSource = """
         org AgentInboxOrg version "1.0.0" {
           msg Ask(topic: Str)
-          role Ops { sla: 1h on_timeout -> default_reject }
+          role Ops { sla: 1h on_timeout -> expire }
           agent Helper thread_by(topic) {
             harness { model: tier("m"), max_turns: 2 }
             memory_groups: []
@@ -717,6 +717,12 @@ public sealed partial class IngressInboxTests
         Assert.Equal(0, docs.Count);
     }
 
+    private sealed class ManualClock : TimeProvider
+    {
+        public DateTimeOffset Now { get; set; } = DateTimeOffset.UnixEpoch.AddDays(20_000);
+        public override DateTimeOffset GetUtcNow() => Now;
+    }
+
     [Fact]
     public async Task DocumentStore_KeepsLargeOutputChunksWhileTheOutputLives_AndPurgesThemWithIt()
     {
@@ -831,7 +837,7 @@ public sealed partial class IngressInboxTests
     [Fact]
     public async Task StoreFailure_IsAnsweredWithAFixedMessage_ThatDoesNotEchoTheException()
     {
-        await using var engine = new OrgFabricEngine(Bundle(CascadeSource), ProofPolicy.DevBfs, Config(), [new BlockingTool()], new AutoApproveHumanHandler());
+        await using var engine = new OrgFabricEngine(Bundle(CascadeSource), ProofPolicy.DevBfs, Config(), [new BlockingTool()], new AutoRespondRoleTaskHandler());
         var port = GetFreePort();
         var store = new DocumentInboxStore(new FailingDocs(new InMemoryInboxDocumentStore()));
         await using var host = new OrgHttpIngressHost(engine, port, inboxBinding: new IngressBindingEntry(Inbox: "on"), inboxStore: store);
@@ -988,7 +994,7 @@ public sealed partial class IngressInboxTests
     public async Task Handoff_ReturnsAtTheReceiverCommit_WhileTheDescendantIsStillPending()
     {
         var tool = new BlockingTool();
-        await using var engine = new OrgFabricEngine(Bundle(CascadeSource), ProofPolicy.DevBfs, Config(), [tool], new AutoApproveHumanHandler());
+        await using var engine = new OrgFabricEngine(Bundle(CascadeSource), ProofPolicy.DevBfs, Config(), [tool], new AutoRespondRoleTaskHandler());
         var env = new OrgEnvelope("env-k1", "c-1", "Client", "Front", "Kick", Id("K"));
 
         var handoff = await engine.SubmitExternalWithHandoffAsync(env).WaitAsync(TimeSpan.FromSeconds(5));
@@ -1021,13 +1027,13 @@ public sealed partial class IngressInboxTests
         {
             var tool = new BlockingTool();
             tool.Release.TrySetResult();
-            await using (var first = new OrgFabricEngine(Bundle(CascadeSource), ProofPolicy.DevBfs, Config(actors: actors), [tool], new AutoApproveHumanHandler()))
+            await using (var first = new OrgFabricEngine(Bundle(CascadeSource), ProofPolicy.DevBfs, Config(actors: actors), [tool], new AutoRespondRoleTaskHandler()))
             {
                 var handoff = await first.SubmitExternalWithHandoffAsync(new OrgEnvelope("env-c1", "c-crash", "Client", "Front", "Kick", Id("K")));
                 Assert.Single(handoff.Pending);
             }
 
-            await using var second = new OrgFabricEngine(Bundle(CascadeSource), ProofPolicy.DevBfs, Config(actors: actors), [tool], new AutoApproveHumanHandler());
+            await using var second = new OrgFabricEngine(Bundle(CascadeSource), ProofPolicy.DevBfs, Config(actors: actors), [tool], new AutoRespondRoleTaskHandler());
             Assert.Null(second.GetActorState("Slow", "K"));
             Assert.True(await second.RecoverPendingOutboxesAsync() > 0);
             Assert.Equal(1, second.GetActorState("Slow", "K")!["done"]);
@@ -1040,7 +1046,7 @@ public sealed partial class IngressInboxTests
     public async Task Handoff_ForAgentsAndStatelessActors_WaitsForTheLocalDrain()
     {
         var tool = new BlockingTool();
-        await using var engine = new OrgFabricEngine(Bundle(CascadeSource), ProofPolicy.DevBfs, Config(), [tool], new AutoApproveHumanHandler());
+        await using var engine = new OrgFabricEngine(Bundle(CascadeSource), ProofPolicy.DevBfs, Config(), [tool], new AutoRespondRoleTaskHandler());
         var stateless = engine.SubmitExternalWithHandoffAsync(new OrgEnvelope("env-s1", "c-s", "Client", "Relay", "Kick", Id("S")));
         await Eventually(() => tool.Entered == 1, "the relayed descendant to run");
         await Task.Delay(100);
@@ -1052,7 +1058,7 @@ public sealed partial class IngressInboxTests
         Assert.Equal(1, engine.GetActorState("Slow", "S")!["done"]);
 
         var chat = new BlockingChatClient();
-        await using var agents = new OrgFabricEngine(Bundle(AgentSource), ProofPolicy.DevBfs, Config(), [], new AutoApproveHumanHandler());
+        await using var agents = new OrgFabricEngine(Bundle(AgentSource), ProofPolicy.DevBfs, Config(), [], new AutoRespondRoleTaskHandler());
         agents.RegisterExternalAgent("Helper", shell => new ChatClientAgent(chat, instructions: shell.CompiledInstructions, name: shell.AgentName));
         var agent = agents.SubmitExternalWithHandoffAsync(new OrgEnvelope("env-a1", "c-a", "User", "Helper", "Ask", new Dictionary<string, object?> { ["topic"] = "T" }));
         await Eventually(() => chat.Calls == 1, "the agent run to start");
@@ -1065,7 +1071,7 @@ public sealed partial class IngressInboxTests
     [Fact]
     public async Task Handoff_ForwardedRoot_AnswersAtTheOwnersCommit_UnlessTheCascadeIsAwaited()
     {
-        await using var engine = new OrgFabricEngine(Bundle(CascadeSource), ProofPolicy.DevBfs, Config(), [new BlockingTool()], new AutoApproveHumanHandler());
+        await using var engine = new OrgFabricEngine(Bundle(CascadeSource), ProofPolicy.DevBfs, Config(), [new BlockingTool()], new AutoRespondRoleTaskHandler());
         var calls = new ConcurrentQueue<(string Actor, bool CommitOnly, bool InboxRoot, bool Await)>();
         engine.ClusterActorForwarder = (actor, key, env, commitOnly, ct) =>
         {
@@ -1537,7 +1543,7 @@ public sealed partial class IngressInboxTests
     {
         var tool = new BlockingTool();
         tool.Release.TrySetResult();
-        await using var engine = new OrgFabricEngine(Bundle(CascadeSource), ProofPolicy.DevBfs, Config(), [tool], new AutoApproveHumanHandler());
+        await using var engine = new OrgFabricEngine(Bundle(CascadeSource), ProofPolicy.DevBfs, Config(), [tool], new AutoRespondRoleTaskHandler());
         var env = new OrgEnvelope("env-skip", "c-skip", "Client", "Front", "Kick", Id("K"));
         var handoff = await engine.SubmitExternalWithHandoffAsync(env);
         Assert.Equal((env.EnvelopeId, false), (handoff.RootEnvelopeId, handoff.Incomplete));
@@ -1558,7 +1564,7 @@ public sealed partial class IngressInboxTests
     {
         var tool = new BlockingTool();
         tool.Release.TrySetResult();
-        await using var engine = new OrgFabricEngine(Bundle(CascadeSource), ProofPolicy.DevBfs, Config(), [tool], new AutoApproveHumanHandler());
+        await using var engine = new OrgFabricEngine(Bundle(CascadeSource), ProofPolicy.DevBfs, Config(), [tool], new AutoRespondRoleTaskHandler());
         await using var inbox = new IngressInbox(engine, new InMemoryInboxStore(), new IngressBindingEntry(Inbox: "on"));
         inbox.Start();
         var mine = await inbox.AdmitAsync(new IngressSubmission(new OrgEnvelope("a-1", "shared", "Client", "Front", "Kick", Id("A")), "ha", "pod"));
@@ -1594,7 +1600,7 @@ public sealed partial class IngressInboxTests
     [Fact]
     public async Task Inbox_ThatOwnsRecovery_RedeliversACascadeWhoseDeliveryFailedAfterTheHandoff()
     {
-        await using var engine = new OrgFabricEngine(Bundle(CascadeSource), ProofPolicy.DevBfs, Config(), [new FailsOnceTool()], new AutoApproveHumanHandler());
+        await using var engine = new OrgFabricEngine(Bundle(CascadeSource), ProofPolicy.DevBfs, Config(), [new FailsOnceTool()], new AutoRespondRoleTaskHandler());
         await using var inbox = new IngressInbox(engine, new InMemoryInboxStore(), new IngressBindingEntry(Inbox: "on"), recoverOutboxes: true);
         inbox.Start();
         await inbox.AdmitAsync(new IngressSubmission(new OrgEnvelope("r-1", "c-r", "Client", "Front", "Kick", Id("R")), "hr", "pod"));
@@ -1637,7 +1643,7 @@ public sealed partial class IngressInboxTests
     {
         var tool = new BlockingTool();
         tool.Release.TrySetResult();
-        await using var engine = new OrgFabricEngine(Bundle(CascadeSource), ProofPolicy.DevBfs, Config(), [tool], new AutoApproveHumanHandler());
+        await using var engine = new OrgFabricEngine(Bundle(CascadeSource), ProofPolicy.DevBfs, Config(), [tool], new AutoRespondRoleTaskHandler());
         await using var inbox = new IngressInbox(engine, new InMemoryInboxStore(), new IngressBindingEntry(Inbox: "on", MaxLaneDepth: 1, MaxDepth: 2));
         var env = new OrgEnvelope("o-1", "corr-out", "Client", "Front", "Kick", Id("K"));
         var admitted = await inbox.AdmitAsync(new IngressSubmission(env, "h1", "pod"));
@@ -1948,7 +1954,7 @@ public sealed partial class IngressInboxTests
         var post = new HttpRequestMessage(HttpMethod.Post, "/v1/ingress/Front/Kick") { Content = new StringContent(body, Encoding.UTF8, "application/json") };
         var ts = Ts();
         post.Headers.Add("X-AutoOrg-Timestamp", ts);
-        post.Headers.Add("X-AutoOrg-Signature", SignedApprovalVerifier.ComputeIngressSignature(secret, "POST", "/v1/ingress/Front/Kick", "Client", "R1", "env-r1", ts, Encoding.UTF8.GetBytes(body)));
+        post.Headers.Add("X-AutoOrg-Signature", SignedRoleTaskVerifier.ComputeIngressSignature(secret, "POST", "/v1/ingress/Front/Kick", "Client", "R1", "env-r1", ts, Encoding.UTF8.GetBytes(body)));
         var accepted = await app.Http.SendAsync(post);
         Assert.Equal(HttpStatusCode.Accepted, accepted.StatusCode);
         var receiptId = (await Body(accepted)).GetProperty("receiptId").GetString()!;
@@ -1960,7 +1966,7 @@ public sealed partial class IngressInboxTests
             var req = new HttpRequestMessage(HttpMethod.Get, p);
             var t = Ts();
             req.Headers.Add("X-AutoOrg-Timestamp", t);
-            req.Headers.Add("X-AutoOrg-Signature", SignedApprovalVerifier.ComputeIngressSignature(secret, "GET", p, "External", "", "", t, []));
+            req.Headers.Add("X-AutoOrg-Signature", SignedRoleTaskVerifier.ComputeIngressSignature(secret, "GET", p, "External", "", "", t, []));
             return req;
         }
         await EventuallyAsync(async () => (await Body(await app.Http.SendAsync(SignedGet(path)))).GetProperty("status").GetString() == "completed", "the receipt to complete");
@@ -2148,7 +2154,7 @@ public sealed partial class IngressInboxTests
     public async Task StandaloneHost_InboxMode_Answers202WithAReceipt_AndHonorsPreferWait()
     {
         var tool = new BlockingTool();
-        await using var engine = new OrgFabricEngine(Bundle(CascadeSource), ProofPolicy.DevBfs, Config(), [tool], new AutoApproveHumanHandler());
+        await using var engine = new OrgFabricEngine(Bundle(CascadeSource), ProofPolicy.DevBfs, Config(), [tool], new AutoRespondRoleTaskHandler());
         var port = GetFreePort();
         await using var host = new OrgHttpIngressHost(engine, port, inboxBinding: new IngressBindingEntry(Inbox: "on", MaxLaneDepth: 2));
         host.Start();
@@ -2208,7 +2214,7 @@ public sealed partial class IngressInboxTests
         var store = new InMemoryActorStateStore();
         await using var engine = new OrgFabricEngine(bundle, ProofPolicy.DevBfs,
             new OrgRuntimeConfig(new Dictionary<string, ModelTierBinding>(), new Dictionary<string, DecisionTierBinding>()),
-            [], new AutoApproveHumanHandler(), actorStateStore: store);
+            [], new AutoRespondRoleTaskHandler(), actorStateStore: store);
 
         // Commit only (simulate crash before outbox delivery)
         var handoff = await engine.SubmitExternalWithHandoffAsync(
@@ -2219,7 +2225,7 @@ public sealed partial class IngressInboxTests
         // Fresh engine recovers the persisted batch (reaper path, no AsyncLocal _inboxRoot)
         await using var reaper = new OrgFabricEngine(bundle, ProofPolicy.DevBfs,
             new OrgRuntimeConfig(new Dictionary<string, ModelTierBinding>(), new Dictionary<string, DecisionTierBinding>()),
-            [], new AutoApproveHumanHandler(), actorStateStore: store);
+            [], new AutoRespondRoleTaskHandler(), actorStateStore: store);
         var recovered = await reaper.RecoverPendingOutboxesAsync();
         Assert.True(recovered >= 1);
         var ext = Assert.Single(reaper.GetExternalOutputs("C-1"));

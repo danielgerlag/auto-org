@@ -145,8 +145,8 @@ internal sealed class FuzzGenerator(int seed)
     private static readonly string[] Emptiness = ["is_empty", "non_empty", "not_empty"];
     private const string RoleDecls = """
           msg ApprovalGranted(id: Id, role: Str, payload_hash: Hash)
-          role Boss { sla: 4h on_timeout -> default_reject }
-          role Lead { sla: 1h on_timeout -> default_reject }
+          role Boss { sla: 4h on_timeout -> expire }
+          role Lead { sla: 1h on_timeout -> expire }
           memory LogEntries : log { classification: Internal }
           memory Notes : kv { classification: Internal }
           memory_group Stores { LogEntries: append Notes: curate }
@@ -985,8 +985,8 @@ internal sealed class FuzzExecutor
                 var sender = Pick(r, extSources);
                 if (sender == "*") sender = "Ext";
                 var id = $"e{envSeq++}";
-                var env = h.MsgType == ExternalIngressGuard.ApprovalGrantedMsgType
-                    ? Approval(actor, defaultKey, sender, Pick(r, StrPool), id)
+                var env = _spec.RoleTaskDecls.Any(t => t.Name == h.MsgType)
+                    ? RoleTaskResponseEnvelope(actor, defaultKey, sender, h.MsgType, Pick(r, StrPool), id)
                     : new OrgEnvelope(id, "c1", sender, actor.Name, h.MsgType, PayloadForMsg(r, h.MsgType, defaultKey));
                 // Like runtime dispatch: restore declared types; a payload they can't hold never reaches the kernel.
                 try { env = OrgValueTypes.CoerceEnvelope(env, _msgs); }
@@ -1052,13 +1052,12 @@ internal sealed class FuzzExecutor
         }
     }
 
-    private OrgEnvelope Approval(ActorDecl actor, string key, string role, string hash, string id)
+    private OrgEnvelope RoleTaskResponseEnvelope(ActorDecl actor, string key, string role, string taskName, string hash, string id)
     {
-        // Sample arbitrary requests, but let the runtime supply the actual sender, key and approval payload.
-        var input = new OrgEnvelope(id, "c1", "Ext", actor.Name, "Request", new Dictionary<string, object?>());
-        var batch = ActorStateCodec.Materialize(_spec.Name, actor, key, input, "law", actor.MemoryGroups,
-            ActorInstanceState.CreateInitial(actor), [new RequestApprovalOutbox(role, hash)], []);
-        return batch.Effects.Single().Envelope ?? throw new InvalidOperationException("Missing materialized approval.");
+        var task = _spec.RoleTaskDecls.First(t => t.Name == taskName);
+        var resp = RoleTaskCodec.BuildDefaultResponse(_spec, task, preferAuthorize: true);
+        var payload = RoleTaskCodec.MaterializeResponsePayload(actor, key, role, $"role:{role}", hash, resp);
+        return new OrgEnvelope(id, "c1", role, actor.Name, taskName, payload);
     }
 
     private Dictionary<string, object?> PayloadForMsg(Random r, string msgType, string key)

@@ -57,7 +57,7 @@ def test_fastapi_guide_owns_checkpointer_and_resumes_real_human_gate(tmp_path):
                 assert response.status_code == 200
                 assert response.json()["status"] == "awaiting_human_approval"
                 before = len(payouts)
-                response = client.post(f"/api/approvals/{ticket_id}", params={
+                response = client.post(f"/api/role-tasks/{ticket_id}", params={
                     "approved": approved, "principal": "manager@example.com",
                 })
                 assert response.status_code == 200

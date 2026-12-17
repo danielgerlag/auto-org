@@ -6,10 +6,14 @@ org IncidentResponse version "1.0.0" {
   msg RemediationExecuted(incident_id: Id, service: Str, result: Str)
   msg IncidentResolved(incident_id: Id, status: Str)
   msg PostmortemDrafted(incident_id: Id, root_cause: Str)
-  msg ApprovalGranted(incident_id: Id, role: Str, payload_hash: Hash)
+  role_task ApproveRemediation(incident_id: Id, service: Str) {
+    prompt: "Authorize incident remediation action"
+    response { approved: Bool }
+    authorizes when approved
+  }
 
-  role OnCallLead { sla: 30m on_timeout -> default_reject }
-  role SreDirector { sla: 1h on_timeout -> default_reject }
+  role OnCallLead { sla: 30m on_timeout -> expire }
+  role SreDirector { sla: 1h on_timeout -> expire }
 
   tool ClusterOps {
     effect: external_irreversible
@@ -124,10 +128,10 @@ org IncidentResponse version "1.0.0" {
       policy = pol
       if pol == "director_approval" {
         call PagerApi.notify(incident_id, "sre-directors")
-        request_approval {SreDirector} on_hash incident_id
+        assign ApproveRemediation(incident_id, service) -> {SreDirector} on_hash incident_id
       } else if pol == "oncall_approval" {
         call PagerApi.notify(incident_id, "oncall-primary")
-        request_approval {OnCallLead} on_hash incident_id
+        assign ApproveRemediation(incident_id, service) -> {OnCallLead} on_hash incident_id
       } else {
         call ClusterOps.restart_service(incident_id, m.service)
         executed = true
@@ -142,14 +146,14 @@ org IncidentResponse version "1.0.0" {
       executed = true
       emit RemediationExecuted(incident_id, m.service, "restarted") -> RecoveryVerifier
     }
-    on a: ApprovalGranted from OnCallLead {
-      require !executed
+    on a: ApproveRemediation from OnCallLead {
+      require !executed && a.approved
       call ClusterOps.restart_service(incident_id, service)
       executed = true
       emit RemediationExecuted(incident_id, service, "restarted") -> RecoveryVerifier
     }
-    on a: ApprovalGranted from SreDirector {
-      require !executed
+    on a: ApproveRemediation from SreDirector {
+      require !executed && a.approved
       call ClusterOps.drain_node(incident_id, service)
       executed = true
       emit RemediationExecuted(incident_id, service, "drained") -> RecoveryVerifier

@@ -12,11 +12,15 @@ org CommercePlatform version "1.0.0" {
   msg RefundRequested(order_id: Id, amount_usd: Int, reason: Str)
   msg RefundReviewed(order_id: Id, approved_usd: Int, note: Str)
   msg RefundSettled(order_id: Id, amount_usd: Int)
-  msg ApprovalGranted(order_id: Id, role: Str, payload_hash: Hash)
+  role_task ApproveRiskAction(order_id: Id, amount_usd: Int) {
+    prompt: "Approve flagged order or refund"
+    response { approved: Bool }
+    authorizes when approved
+  }
 
-  role FinanceDirector { sla: 4h on_timeout -> default_reject }
-  role ComplianceOfficer { sla: 2h on_timeout -> default_reject }
-  role SupportLead { sla: 1h on_timeout -> default_reject }
+  role FinanceDirector { sla: 4h on_timeout -> expire }
+  role ComplianceOfficer { sla: 2h on_timeout -> expire }
+  role SupportLead { sla: 1h on_timeout -> expire }
 
   tool PaymentGateway {
     effect: external_irreversible
@@ -138,9 +142,9 @@ org CommercePlatform version "1.0.0" {
       if decision_tier == "block" {
         emit OrderFlagged(order_id, "high_risk_blocked") -> ComplianceMonitor
       } else if decision_tier == "director_approval" {
-        request_approval {FinanceDirector} on_hash order_id
+        assign ApproveRiskAction(order_id, amount_usd) -> {FinanceDirector} on_hash order_id
       } else if decision_tier == "compliance_review" {
-        request_approval {ComplianceOfficer} on_hash order_id
+        assign ApproveRiskAction(order_id, amount_usd) -> {ComplianceOfficer} on_hash order_id
       } else {
         cleared = true
         emit FraudCleared(order_id, m.amount_usd) -> InventoryAllocator
@@ -154,13 +158,13 @@ org CommercePlatform version "1.0.0" {
       cleared = true
       emit FraudCleared(order_id, m.amount_usd) -> InventoryAllocator
     }
-    on a: ApprovalGranted from FinanceDirector {
-      require !cleared
+    on a: ApproveRiskAction from FinanceDirector {
+      require !cleared && a.approved
       cleared = true
       emit FraudCleared(order_id, amount_usd) -> InventoryAllocator
     }
-    on a: ApprovalGranted from ComplianceOfficer {
-      require !cleared
+    on a: ApproveRiskAction from ComplianceOfficer {
+      require !cleared && a.approved
       cleared = true
       emit FraudCleared(order_id, amount_usd) -> InventoryAllocator
     }
@@ -293,7 +297,7 @@ org CommercePlatform version "1.0.0" {
       let tier = decide RefundTier(m.approved_usd)
       approved_usd = m.approved_usd
       if tier == "support_lead" {
-        request_approval {SupportLead} on_hash order_id
+        assign ApproveRiskAction(order_id, approved_usd) -> {SupportLead} on_hash order_id
       } else {
         call PaymentGateway.refund(order_id, m.approved_usd)
         call LedgerApi.record_entry(order_id, m.approved_usd, "refund")
@@ -308,8 +312,8 @@ org CommercePlatform version "1.0.0" {
       settled = true
       emit RefundSettled(order_id, m.approved_usd) -> External
     }
-    on a: ApprovalGranted from SupportLead {
-      require !settled
+    on a: ApproveRiskAction from SupportLead {
+      require !settled && a.approved
       call PaymentGateway.refund(order_id, approved_usd)
       call LedgerApi.record_entry(order_id, approved_usd, "refund")
       settled = true

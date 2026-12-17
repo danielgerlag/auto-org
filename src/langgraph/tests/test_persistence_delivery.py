@@ -44,13 +44,19 @@ def _approval_bundle(count=1):
     actor = bundle["ir"]["actors"][0]
     actor["handlers"][0]["body"] = [
         {"$type": "assign", "targetField": "amount", "value": {"$type": "lit", "value": 7}},
-        *[{"$type": "request_approval", "rolesExpr": {"$type": "lit", "value": "Reviewer"},
+        *[{"$type": "assign_role_task", "taskName": "ApproveOrder", "contextArgs": [],
+           "rolesExpr": {"$type": "lit", "value": "Reviewer"},
            "payloadHashExpr": {"$type": "lit", "value": f"bound-{i}"}} for i in range(count)],
     ]
-    actor["handlers"].append({"paramName": "a", "msgType": "ApprovalGranted", "allowedSources": ["Reviewer"],
-                              "body": [{"$type": "assign", "targetField": "paid", "value": {"$type": "lit", "value": True}}]})
-    bundle["ir"]["roles"] = [{"name": "Reviewer"}]
-    bundle["ir"]["messages"].append({"name": "ApprovalGranted", "fields": []})
+    actor["handlers"].append({"paramName": "a", "msgType": "ApproveOrder", "allowedSources": ["Reviewer"],
+                              "body": [{"$type": "require", "condition": {"$type": "member", "target": {"$type": "ident", "name": "a"}, "member": "approved"}},
+                                       {"$type": "assign", "targetField": "paid", "value": {"$type": "lit", "value": True}}]})
+    bundle["ir"]["roles"] = [{"name": "Reviewer", "timeoutAction": "expire"}]
+    bundle["ir"]["roleTasks"] = [{
+        "name": "ApproveOrder", "contextParams": [], "prompt": "Approve?",
+        "responseFields": [{"name": "approved", "typeName": "Bool", "optional": False, "defaultValue": None}],
+        "authorizesWhen": {"$type": "ident", "name": "approved"},
+    }]
     return _seal(bundle)
 
 
@@ -245,7 +251,7 @@ def test_approval_suspension_retains_batch_and_original_fields_after_newer_state
     result = engine.submit_external("original-corr", "Client", "OrderActor", "PayOrder",
                                     {"order_id": "key", "amount_usd": 7}, envelope_id="original")
     request = result["__interrupt__"][0].value
-    assert request["approval_fields"]["amount"] == 7
+    assert request["actor_state"]["amount"] == 7
     original_batch = store.load_one("OrderActor", "key").pending_batches[0]
     current = store.load_one("OrderActor", "key").state
     current.fields["amount"] = 99
@@ -254,13 +260,13 @@ def test_approval_suspension_retains_batch_and_original_fields_after_newer_state
     if recover:
         engine.close()  # the original deliverer stops, dropping its outbox lease
         restarted = AutoOrgLangGraphEngine(bundle, _config(tmp_path), actor_store=store,
-            approval_handler=lambda request: (seen.append(request), {"approved": True})[1])
+            role_task_handler=lambda request: (seen.append(request), {"response": {"approved": True}})[1])
         assert restarted.recover_pending_outboxes() == 1
-        assert seen[0]["approval_fields"]["amount"] == 7
+        assert seen[0]["actor_state"]["amount"] == 7
         assert seen[0]["correlation_id"] == "original-corr"
-        assert seen[0]["approved_envelope"] == original_batch["effects"][0]["approved_envelope"]
+        assert seen[0]["response_envelope"] == original_batch["effects"][0]["response_envelope"]
     else:
-        engine.resume_approval("original-corr", {"approved": True})
+        engine.resume_role_task("original-corr", {"response": {"approved": True}})
     assert store.load_one("OrderActor", "key").state.fields["amount"] == 99
     assert store.load_one("OrderActor", "key").pending_batches == []
     assert store.load_one("OrderActor", "key").state.fields["paid"]
@@ -288,12 +294,12 @@ def test_approval_batch_survives_until_every_decision_is_handled(tmp_path, recov
             assert len(store.load_one("OrderActor", "key").pending_batches) == 1
     try:
         for index, approved in enumerate(decisions):
-            result = engine.resume_approval("corr", {"approved": approved})
+            result = engine.resume_role_task("corr", {"response": {"approved": approved}})
             row = store.load_one("OrderActor", "key")
             remaining = index < len(decisions) - 1
             assert bool(row.pending_batches) == remaining
             assert ("__interrupt__" in result) == remaining
-            envelope_id = batch["effects"][index]["approved_envelope"]["envelope_id"]
+            envelope_id = batch["effects"][index]["response_envelope"]["envelope_id"]
             assert (envelope_id in row.state.processed_envelope_ids) == approved
     finally:
         engine.close()
@@ -401,29 +407,29 @@ def test_wired_webhook_must_complete_before_source_ack(tmp_path, monkeypatch):
 
 
 def test_new_input_on_parked_correlation_keeps_gate_and_unknown_gate_is_not_resumed(tmp_path):
-    from autoorg.engine import ApprovalGateNotFoundError
+    from autoorg.engine import RoleTaskNotFoundError
 
     store = InMemoryActorStateStore()
     engine = AutoOrgLangGraphEngine(_approval_bundle(), _config(tmp_path), actor_store=store)
-    with pytest.raises(ApprovalGateNotFoundError):
-        engine.resume_approval("corr", {"approved": True})
+    with pytest.raises(RoleTaskNotFoundError):
+        engine.resume_role_task("corr", {"response": {"approved": True}})
     assert "__interrupt__" in engine.submit_external("corr", "Client", "OrderActor", "PayOrder",
                                                      {"order_id": "key", "amount_usd": 7}, envelope_id="first")
     assert engine.recover_pending_outboxes() == 0
-    assert len(engine.pending_approval_requests("corr")) == 1
+    assert len(engine.pending_role_task_requests("corr")) == 1
 
     assert "__interrupt__" in engine.submit_external("corr", "Client", "OrderActor", "PayOrder",
                                                      {"order_id": "other", "amount_usd": 7}, envelope_id="second")
-    assert sorted(r["key"] for r in engine.pending_approval_requests("corr")) == ["key", "other"]
+    assert sorted(r["key"] for r in engine.pending_role_task_requests("corr")) == ["key", "other"]
 
-    engine.resume_approval("corr", {"approved": True}, match={"key": "key"})
+    engine.resume_role_task("corr", {"response": {"approved": True}}, match={"key": "key"})
     assert store.load_one("OrderActor", "key").state.fields["paid"]
     assert not store.load_one("OrderActor", "other").state.fields["paid"]
-    engine.resume_approval("corr", {"approved": True})
+    engine.resume_role_task("corr", {"response": {"approved": True}})
     assert store.load_one("OrderActor", "other").state.fields["paid"]
     assert store.load_one("OrderActor", "key").pending_batches == []
-    with pytest.raises(ApprovalGateNotFoundError):
-        engine.resume_approval("corr", {"approved": True})
+    with pytest.raises(RoleTaskNotFoundError):
+        engine.resume_role_task("corr", {"response": {"approved": True}})
 
 
 def test_external_outputs_coerce_declared_field_types(tmp_path):
@@ -555,13 +561,13 @@ def test_reaper_skips_batches_leased_by_a_live_deliverer_and_rechecks_after_clai
                                                     {"order_id": "key", "amount_usd": 7}, envelope_id="in")
     seen = []
     second = AutoOrgLangGraphEngine(bundle, _config(tmp_path), actor_store=store,
-                                    approval_handler=lambda req: (seen.append(req), {"approved": True})[1])
+                                    role_task_handler=lambda req: (seen.append(req), {"response": {"approved": True}})[1])
     assert second.recover_stale_distributed_outboxes(0) == 0
     assert seen == [] and store.load_one("OrderActor", "key").pending_batches
 
     # A batch acknowledged after the reaper loaded it is never flushed again.
     stale_entries = store.load_all()
-    first.resume_approval("corr", {"approved": True})
+    first.resume_role_task("corr", {"response": {"approved": True}})
     assert store.load_one("OrderActor", "key").pending_batches == []
     assert second._recover_entries(stale_entries) == 0 and seen == []
 
@@ -586,13 +592,13 @@ def test_deliverer_that_lost_its_lease_neither_resumes_nor_acknowledges_the_batc
     store.release_batch_claim("OrderActor", "key", batch_id, first.outbox_lease_owner)
     assert store.try_claim_batch("OrderActor", "key", batch_id, "replacement", 60)
 
-    first.resume_approval("corr", {"approved": True})
+    first.resume_role_task("corr", {"response": {"approved": True}})
     kinds = [e["event_kind"] for e in first.flight_log]
-    assert "APPROVAL_ABANDONED" in kinds and "APPROVAL_GRANTED" not in kinds
+    assert "ROLE_TASK_ABANDONED" in kinds and "ROLE_TASK_RESPONDED" not in kinds
     assert not store.load_one("OrderActor", "key").state.fields.get("paid")
     assert [b["batch_id"] for b in store.load_one("OrderActor", "key").pending_batches] == [batch_id]
     assert not store.try_claim_batch("OrderActor", "key", batch_id, "third", 60)
-    assert first.pending_approval_requests("corr") == []
+    assert first.pending_role_task_requests("corr") == []
     first.close()
 
 
@@ -628,7 +634,7 @@ def test_restart_takes_over_a_gate_parked_by_a_dead_deliverer_once_its_lease_exp
     saver2, close_second = create_checkpointer(checkpoints, tmp_path)
     store = SqliteActorStateStore(tmp_path / "actors.db")
     second = AutoOrgLangGraphEngine(bundle, _config(tmp_path), checkpointer=saver2, actor_store=store,
-                                    approval_handler=lambda req: (seen.append(req), {"approved": True})[1])
+                                    role_task_handler=lambda req: (seen.append(req), {"response": {"approved": True}})[1])
     try:
         assert second.recover_pending_outboxes() == 0 and seen == []  # the parked gate's lease is still live
         time.sleep(1.2)
@@ -636,10 +642,10 @@ def test_restart_takes_over_a_gate_parked_by_a_dead_deliverer_once_its_lease_exp
         assert [r["key"] for r in seen] == ["key"]
         assert store.load_one("OrderActor", "key").state.fields["paid"]
         assert store.load_one("OrderActor", "key").pending_batches == []
-        assert second.pending_approval_requests("corr") == []
-        from autoorg.engine import ApprovalGateNotFoundError
-        with pytest.raises(ApprovalGateNotFoundError):  # the shared checkpoint no longer parks the gate
-            first.resume_approval("corr", {"approved": True})
+        assert second.pending_role_task_requests("corr") == []
+        from autoorg.engine import RoleTaskNotFoundError
+        with pytest.raises(RoleTaskNotFoundError):  # the shared checkpoint no longer parks the gate
+            first.resume_role_task("corr", {"response": {"approved": True}})
     finally:
         second.close()
         first.close()

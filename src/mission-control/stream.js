@@ -30,7 +30,7 @@ export function subscribe(receive, connection) {
 }
 
 export function mapEventKey({ eventType, payload }) {
-  if (eventType.startsWith('approval_')) return 'approvals';
+  if (eventType.startsWith('role_task_')) return 'roleTasks';
   const data = payload?.data;
   if (eventType === 'packet') return JSON.stringify([data?.from, data?.to, data?.label]);
   if (eventType === 'node_status') return `node:${data?.nodeId}`;

@@ -47,7 +47,7 @@ public sealed class MissionStream
 
     internal bool HasSubscribers => !_subscribers.IsEmpty;
 
-    public Action Attach(string orgId, OrgFabricEngine engine, InteractiveApprovalBroker approvals, bool notifyHotSwap = false)
+    public Action Attach(string orgId, OrgFabricEngine engine, InteractiveRoleTaskBroker roleTasks, bool notifyHotSwap = false)
     {
         void Signal(RealtimeOrgSignal sig)
         {
@@ -55,17 +55,17 @@ public sealed class MissionStream
                 Publish(orgId, "deployment", new { });
             Publish(orgId, sig.Type, new { correlationId = sig.CorrelationId, data = sig.Data }, sig.CorrelationId);
         }
-        void Pending(PendingUiApproval pending) => Publish(orgId, "approval_pending", pending);
-        void Resolved(string requestId, HumanApprovalDecision decision) => Publish(orgId, "approval_resolved", new { requestId, decision });
+        void Pending(PendingUiRoleTask pending) => Publish(orgId, "role_task_pending", pending);
+        void Resolved(string taskId, RoleTaskResponse response) => Publish(orgId, "role_task_resolved", new { taskId, response });
 
         engine.OnSignal += Signal;
-        approvals.OnApprovalPending += Pending;
-        approvals.OnApprovalResolved += Resolved;
+        roleTasks.OnRoleTaskPending += Pending;
+        roleTasks.OnRoleTaskResolved += Resolved;
         return () =>
         {
             engine.OnSignal -= Signal;
-            approvals.OnApprovalPending -= Pending;
-            approvals.OnApprovalResolved -= Resolved;
+            roleTasks.OnRoleTaskPending -= Pending;
+            roleTasks.OnRoleTaskResolved -= Resolved;
         };
     }
 

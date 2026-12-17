@@ -29,7 +29,7 @@ public class OrleansSpikeTests
 
         public Task DispatchOutboxItemAsync(string correlationId, string actorName, string entityKey, PendingOutboxItemDto item, CancellationToken ct = default)
         {
-            if (item.Kind == "request_approval") ApprovalHashes[entityKey] = item.OpOrMsgType;
+            if (item.Kind == "assign_role_task") ApprovalHashes[entityKey] = item.OpOrMsgType.Split('|', 2) is [_, var bh] ? bh : item.OpOrMsgType;
             if (item.Kind == "irreversible_tool")
             {
                 if (FailIrreversibleCalls)
@@ -148,33 +148,36 @@ public class OrleansSpikeTests
             await EventuallyAsync(() => Task.FromResult(effectHost.ApprovalHashes.ContainsKey("T-SLA")), "the SLA approval request");
             var expiredHash = effectHost.ApprovalHashes["T-SLA"];
 
-            // Fire the registered Orleans Reminder (simulating 4h SLA expiry with unresponsive human Manager!)
-            await grain2.TriggerReminderForTestAsync($"sla:Manager:T-SLA:{expiredHash}");
+            // Fire the registered Orleans Reminder (simulating 4h SLA expiry with unresponsive Manager!)
+            await grain2.TriggerReminderForTestAsync($"sla:Manager:ApproveRefund:T-SLA:{expiredHash}");
             var slaEvent = Assert.Single(effectHost.SlaTimeouts);
-            Assert.Equal(("Manager", "sla_default_reject"), slaEvent);
+            Assert.Equal(("Manager", "sla_expired"), slaEvent);
 
             // Duplicate reminder tick after timeout must be idempotent (no second escalation)
-            await grain2.TriggerReminderForTestAsync($"sla:Manager:T-SLA:{expiredHash}");
+            await grain2.TriggerReminderForTestAsync($"sla:Manager:ApproveRefund:T-SLA:{expiredHash}");
             Assert.Single(effectHost.SlaTimeouts);
 
-            // Late human ApprovalGranted after SLA timeout MUST be rejected (mutual exclusion!)
+            // Late Manager response after SLA timeout MUST be rejected (mutual exclusion!)
             var lateApproval = new OrleansEnvelopeDto
             {
                 EnvelopeId = "env-late-appr",
                 CorrelationId = "T-SLA",
                 Sender = "Manager",
                 Target = "RefundGateActor",
-                MsgType = "ApprovalGranted",
+                MsgType = "ApproveRefund",
                 PayloadJson = new Dictionary<string, string>
                 {
                     ["ticket_id"] = JsonSerializer.Serialize("T-SLA"),
                     ["role"] = JsonSerializer.Serialize("Manager"),
-                    ["payload_hash"] = JsonSerializer.Serialize(expiredHash)
+                    ["principal"] = JsonSerializer.Serialize("role:Manager"),
+                    ["hash"] = JsonSerializer.Serialize(expiredHash),
+                    ["approved"] = JsonSerializer.Serialize(true),
+                    ["reason"] = JsonSerializer.Serialize("")
                 }
             };
-            Assert.Equal("ApprovalGateExpired", await grain2.ReceiveEnvelopeAsync(lateApproval));
+            Assert.Equal("RoleTaskGateExpired", await grain2.ReceiveEnvelopeAsync(lateApproval));
 
-            // Conversely: if ApprovalGranted commits FIRST and silo crashes before UnregisterReminder,
+            // Conversely: if ApproveRefund commits FIRST and silo crashes before UnregisterReminder,
             // a subsequent reminder tick MUST NOT fire SLA timeout escalation!
             var grain3 = grainFactory.GetGrain<IOrgActorGrain>("RefundGateActor::T-APPR");
             var envPayAppr = new OrleansEnvelopeDto
@@ -200,20 +203,23 @@ public class OrleansSpikeTests
                 CorrelationId = "T-APPR",
                 Sender = "Manager",
                 Target = "RefundGateActor",
-                MsgType = "ApprovalGranted",
+                MsgType = "ApproveRefund",
                 PayloadJson = new Dictionary<string, string>
                 {
                     ["ticket_id"] = JsonSerializer.Serialize("T-APPR"),
                     ["role"] = JsonSerializer.Serialize("Manager"),
-                    ["payload_hash"] = JsonSerializer.Serialize(onTimeHash)
+                    ["principal"] = JsonSerializer.Serialize("role:Manager"),
+                    ["hash"] = JsonSerializer.Serialize(onTimeHash),
+                    ["approved"] = JsonSerializer.Serialize(true),
+                    ["reason"] = JsonSerializer.Serialize("")
                 }
             };
             Assert.Equal("Committed", await grain3.ReceiveEnvelopeAsync(onTimeApproval));
-            await grain3.TriggerReminderForTestAsync($"sla:Manager:T-APPR:{onTimeHash}");
+            await grain3.TriggerReminderForTestAsync($"sla:Manager:ApproveRefund:T-APPR:{onTimeHash}");
             Assert.Single(effectHost.SlaTimeouts); // still only T-SLA, NOT T-APPR!
 
             var slaState = await grain2.InspectStateAsync();
-            Assert.Contains("Manager:sla_default_reject", slaState.Escalations);
+            Assert.Contains("Manager:sla_expired", slaState.Escalations);
         }
         finally
         {
@@ -834,7 +840,7 @@ public class OrleansSpikeTests
             var grain = grains.GetGrain<IOrgActorGrain>("Emitter::DLQ");
             await using var engine = new OrgFabricEngine(bundle, ProofPolicy.DevBfs,
                 new OrgRuntimeConfig(new Dictionary<string, ModelTierBinding>(), new Dictionary<string, DecisionTierBinding>()),
-                [], new AutoApproveHumanHandler());
+                [], new AutoRespondRoleTaskHandler());
             var executor = new OrleansIngressExecutor(grains, engine, "silo-1", effectHost: effectHost);
             var entry = new InboxEntry(spec.Name,
                 new OrgEnvelope("outbox-dead-1", "DLQ", "Client", "Emitter", "Kick",
@@ -888,7 +894,7 @@ public class OrleansSpikeTests
               msg Kick(id: Id)
               msg Step(id: Id)
               msg Done(id: Id)
-              role Ops { sla: 1h on_timeout -> default_reject }
+              role Ops { sla: 1h on_timeout -> expire }
 
               stateless actor StatelessToStateful {
                 on k: Kick from Client { emit Step(k.id) -> StatefulSink }

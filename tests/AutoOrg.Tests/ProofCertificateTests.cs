@@ -1007,7 +1007,7 @@ public sealed class ProofCertificateTests
     public void FuzzFragment_IsAnAllowListOfWhatTheFuzzerGenerates(string find, string replace)
     {
         Assert.Empty(InductionFuzzFragment.OutsideReasons(AorgParser.Parse(InductiveSpec)));
-        var src = InductiveSpec.Replace("\r\n", "\n").Replace("  msg Set(id: Id, v: Int)", "  msg Set(id: Id, v: Int)\n  role Boss { sla: 1h on_timeout -> default_reject }");
+        var src = InductiveSpec.Replace("\r\n", "\n").Replace("  msg Set(id: Id, v: Int)", "  msg Set(id: Id, v: Int)\n  role Boss { sla: 1h on_timeout -> expire }");
         Assert.Contains(find, src);
         Assert.NotEmpty(InductionFuzzFragment.OutsideReasons(AorgParser.Parse(src.Replace(find, replace))));
     }
@@ -1256,7 +1256,7 @@ public sealed class ProofCertificateTests
     [Fact]
     public void BundleHashes_DoNotDependOnTheSourceCheckoutsLineEndings()
     {
-        const string src = "org Multi version \"1.0.0\" {\n  msg Ping(id: Id)\n  role Boss { sla: 1h on_timeout -> default_reject }\n" +
+        const string src = "org Multi version \"1.0.0\" {\n  msg Ping(id: Id)\n  role Boss { sla: 1h on_timeout -> expire }\n" +
             "  agent A {\n    harness { model: tier(\"m\"), max_turns: 2 }\n    tools: []\n    decisions: []\n    receives: [Ping]\n    emits: []\n" +
             "    escalates_to: Boss\n    directive: \"\"\"\n      line one\n      line two\n    \"\"\"\n  }\n}\n";
         var lf = AorgParser.Parse(src);
@@ -1554,7 +1554,7 @@ public sealed class ProofCertificateTests
         const string src = "org CrlfDir version \"1.0.0\" {\n"
             + "  msg Pay(id: Id, amount: Int)\n"
             + "  msg Note(id: Id, text: Str)\n"
-            + "  role Boss { sla: 1h on_timeout -> default_reject }\n"
+            + "  role Boss { sla: 1h on_timeout -> expire }\n"
             + "  agent Helper {\n"
             + "    harness { model: tier(\"m\"), max_turns: 2 }\n"
             + "    tools: []\n"

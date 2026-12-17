@@ -84,9 +84,9 @@ MODELS = {
 }
 DEADLOCK_CHECKED_MODELS = {"InternalDeliveryFlowControl"}
 EXISTING = (
-    "TwoPhaseOutbox", "StashAndApprovalGate", "ClusterOutboxProtocol",
-    "LiveBundleUpgrade", "ApprovalSlaRace", "DistributedBudget",
-    "ThreadAndQuarantine", "ServerEndpointSecurity", "ApprovalBrokerProtocol",
+    "TwoPhaseOutbox", "StashAndRoleTaskGate", "ClusterOutboxProtocol",
+    "LiveBundleUpgrade", "RoleTaskSlaRace", "DistributedBudget",
+    "ThreadAndQuarantine", "ServerEndpointSecurity", "RoleTaskBrokerProtocol",
 )
 
 

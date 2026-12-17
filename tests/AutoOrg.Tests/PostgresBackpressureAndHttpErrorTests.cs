@@ -255,7 +255,7 @@ public class PostgresBackpressureAndHttpErrorTests
         var emptyConfig = new OrgRuntimeConfig(
             new Dictionary<string, ModelTierBinding>(StringComparer.Ordinal),
             new Dictionary<string, DecisionTierBinding>(StringComparer.Ordinal));
-        await using var engine = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, emptyConfig, [], new AutoApproveHumanHandler());
+        await using var engine = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, emptyConfig, [], new AutoRespondRoleTaskHandler());
         var innerStore = new InMemoryInboxStore();
         var faultyStore = new FaultyGetInboxStore(innerStore);
         await using var inbox = new IngressInbox(engine, faultyStore, new IngressBindingEntry(Inbox: "on", Mode: "sync", SyncWaitSeconds: 5));
@@ -323,7 +323,7 @@ public class PostgresBackpressureAndHttpErrorTests
             org PostgresCascadeOrg version "1.0.0" {
               msg Ticket(run_id: Id)
               msg Draft(run_id: Id)
-              role SupportLead { sla: 1h on_timeout -> default_reject }
+              role SupportLead { sla: 1h on_timeout -> expire }
               actor TriageDesk keyed_by(run_id: Id) {
                 state { routed: Bool = false }
                 on t: Ticket from Client {
@@ -374,7 +374,7 @@ public class PostgresBackpressureAndHttpErrorTests
                 : new BedrockConverseResult("done", [], "end_turn", 5, 1)
         };
         var actors = new PostgresActorStateStore(connection);
-        await using var engine = new OrgFabricEngine(bundle, ProofPolicy.UnsafeUnverified, config, [], new AutoApproveHumanHandler(),
+        await using var engine = new OrgFabricEngine(bundle, ProofPolicy.UnsafeUnverified, config, [], new AutoRespondRoleTaskHandler(),
             actorStateStore: actors, modelDrivers: [new BedrockChatDriver(config, fake)]) { OutboxMaxAttempts = 2 };
         using IDisposable saturation = threadSource.Budget.AcquireOpenSlot();
         using var store = new PostgresInboxStore(connection);
@@ -448,14 +448,26 @@ public class PostgresBackpressureAndHttpErrorTests
     [Fact]
     public async Task DeferredApprovalDecide_MapsTransientErrorsTo503_AndReportsAppliedOnPostCommitCleanupError()
     {
-        var inner = new InMemoryDeferredApprovalStore();
+        var inner = new InMemoryDeferredRoleTaskStore();
         var faulty = new FaultyDeferredApprovalStore(inner);
-        var inbox = new DeferredApprovalInbox(faulty, "TestOrg");
+        var inbox = new DeferredRoleTaskInbox(faulty, "TestOrg");
         var security = new ServerSecurityPolicy(null);
         security.UseListenerBind("127.0.0.1");
 
-        var gate = new DeferredApprovalRecord(
-            "apr_test_1", "TestOrg", "corr_1", "Gate", "R1", "run_id", "FinanceLead", "hash1",
+        var spec = AorgParser.Parse("""
+            org TestOrg version "1.0.0" {
+              role FinanceLead { sla: 1h on_timeout -> expire }
+              role_task Approve() { prompt: "Approve?" response { approved: Bool } authorizes when approved }
+              actor Gate keyed_by(run_id: Id) {
+                state { done: Bool = false }
+                on r: Approve from FinanceLead { done = r.approved }
+              }
+            }
+            """);
+        var approveBody = new Dictionary<string, object?> { ["approved"] = true };
+        var gate = new DeferredRoleTaskRecord(
+            "rt_test_1", "TestOrg", "corr_1", "Gate", "R1", "run_id", "FinanceLead", "Approve", "hash1",
+            new Dictionary<string, object?>(), RoleTaskCodec.BuildSchema(spec, spec.RoleTaskDecls[0]),
             new Dictionary<string, object?>(), DateTimeOffset.UtcNow);
         await inner.UpsertAsync(gate, CancellationToken.None);
 
@@ -466,15 +478,16 @@ public class PostgresBackpressureAndHttpErrorTests
         StoreErrorHttp.UseStructuredErrorHandling(app);
         bool throwOnSubmit = false;
         int submitCount = 0;
-        app.MapPost("/v1/approvals/{requestId}/decide", (string requestId, HttpContext ctx) =>
-            inbox.DecideAsync(
+        app.MapPost("/v1/role-tasks/{taskId}/respond", (string taskId, HttpContext ctx) =>
+            inbox.RespondAsync(
+                spec,
                 (_, _, _, _) =>
                 {
                     if (throwOnSubmit) throw new PostgresPoolSaturatedException("saturated", retryAfterSeconds: 2);
                     submitCount++;
                     return Task.CompletedTask;
                 },
-                requestId, approved: true, principal: "op@local", reason: "ok", signatureHex: "",
+                taskId, approveBody, principal: "op@local", reason: "ok", signatureHex: "", expiresAtUnix: 0,
                 verifier: null, security: security, ctx: ctx, ingressPod: "127.0.0.1", ct: ctx.RequestAborted));
 
         await app.StartAsync();
@@ -484,7 +497,7 @@ public class PostgresBackpressureAndHttpErrorTests
 
             // 1. Transient error during FindAsync -> structured 503 + Retry-After + applied=false.
             faulty.FailFind = true;
-            using (var r1 = await http.PostAsync("/v1/approvals/apr_test_1/decide", new StringContent("{}", Encoding.UTF8, "application/json")))
+            using (var r1 = await http.PostAsync("/v1/role-tasks/rt_test_1/respond", new StringContent("{}", Encoding.UTF8, "application/json")))
             {
                 Assert.Equal(HttpStatusCode.ServiceUnavailable, r1.StatusCode);
                 Assert.Equal("1", r1.Headers.GetValues("Retry-After").Single());
@@ -495,9 +508,9 @@ public class PostgresBackpressureAndHttpErrorTests
             }
             faulty.FailFind = false;
 
-            // 2. Transient error during submitGranted -> releases claim and returns 503 + applied=false.
+            // 2. Transient error during submit -> releases claim and returns 503 + applied=false.
             throwOnSubmit = true;
-            using (var r2 = await http.PostAsync("/v1/approvals/apr_test_1/decide", new StringContent("{}", Encoding.UTF8, "application/json")))
+            using (var r2 = await http.PostAsync("/v1/role-tasks/rt_test_1/respond", new StringContent("{}", Encoding.UTF8, "application/json")))
             {
                 Assert.Equal(HttpStatusCode.ServiceUnavailable, r2.StatusCode);
                 Assert.Equal("2", r2.Headers.GetValues("Retry-After").Single());
@@ -505,20 +518,19 @@ public class PostgresBackpressureAndHttpErrorTests
                 Assert.False(doc.RootElement.GetProperty("applied").GetBoolean());
                 Assert.Equal(StoreErrorHttp.StoreUnavailableCode, doc.RootElement.GetProperty("code").GetString());
             }
-            var afterFail = await inner.FindAsync("TestOrg", "apr_test_1", CancellationToken.None);
+            var afterFail = await inner.FindAsync("TestOrg", "rt_test_1", CancellationToken.None);
             Assert.NotNull(afterFail);
             Assert.False(afterFail!.Resolving);
             throwOnSubmit = false;
 
-            // 3. submitGranted succeeds, then post-apply TryRemoveAsync hits transient 53300 -> still returns 200 with applied=true.
+            // 3. submit succeeds, then post-apply TryRemoveAsync hits transient 53300 -> still returns 200 with applied=true.
             faulty.FailRemove = true;
-            using (var r3 = await http.PostAsync("/v1/approvals/apr_test_1/decide", new StringContent("{}", Encoding.UTF8, "application/json")))
+            using (var r3 = await http.PostAsync("/v1/role-tasks/rt_test_1/respond", new StringContent("{}", Encoding.UTF8, "application/json")))
             {
                 Assert.Equal(HttpStatusCode.OK, r3.StatusCode);
                 using var doc = JsonDocument.Parse(await r3.Content.ReadAsStringAsync());
                 Assert.True(doc.RootElement.GetProperty("resolved").GetBoolean());
                 Assert.True(doc.RootElement.GetProperty("applied").GetBoolean());
-                Assert.True(doc.RootElement.GetProperty("approved").GetBoolean());
             }
             Assert.Equal(1, submitCount);
         }
@@ -532,39 +544,55 @@ public class PostgresBackpressureAndHttpErrorTests
     [Fact]
     public async Task DeferredApprovalDecide_PostCommitCascadeFailureReportsApplied_AndPreCommitCancelReleasesClaim()
     {
-        var store = new InMemoryDeferredApprovalStore();
-        var inbox = new DeferredApprovalInbox(store, "TestOrg");
+        var store = new InMemoryDeferredRoleTaskStore();
+        var inbox = new DeferredRoleTaskInbox(store, "TestOrg");
         var security = new ServerSecurityPolicy(null);
         security.UseListenerBind("127.0.0.1");
+        var spec = AorgParser.Parse("""
+            org TestOrg version "1.0.0" {
+              role FinanceLead { sla: 1h on_timeout -> expire }
+              role_task Approve() { prompt: "Approve?" response { approved: Bool } authorizes when approved }
+              actor Gate keyed_by(run_id: Id) {
+                state { done: Bool = false }
+                on r: Approve from FinanceLead { done = r.approved }
+              }
+            }
+            """);
+        var approveBody = new Dictionary<string, object?> { ["approved"] = true };
+        var rejectBody = new Dictionary<string, object?> { ["approved"] = false };
+        var rejectSha = RoleTaskCodec.ComputeResponseSha256(spec.RoleTaskDecls[0], rejectBody);
 
-        var gateCancel = new DeferredApprovalRecord(
-            "apr_cancel_1", "TestOrg", "corr_c", "Gate", "RC", "run_id", "FinanceLead", "hashc",
+        var gateCancel = new DeferredRoleTaskRecord(
+            "rt_cancel_1", "TestOrg", "corr_c", "Gate", "RC", "run_id", "FinanceLead", "Approve", "hashc",
+            new Dictionary<string, object?>(), RoleTaskCodec.BuildSchema(spec, spec.RoleTaskDecls[0]),
             new Dictionary<string, object?>(), DateTimeOffset.UtcNow);
-        var gateCascade = new DeferredApprovalRecord(
-            "apr_cascade_1", "TestOrg", "corr_k", "Gate", "RK", "run_id", "FinanceLead", "hashk",
+        var gateCascade = new DeferredRoleTaskRecord(
+            "rt_cascade_1", "TestOrg", "corr_k", "Gate", "RK", "run_id", "FinanceLead", "Approve", "hashk",
+            new Dictionary<string, object?>(), RoleTaskCodec.BuildSchema(spec, spec.RoleTaskDecls[0]),
             new Dictionary<string, object?>(), DateTimeOffset.UtcNow);
         await store.UpsertAsync(gateCancel, CancellationToken.None);
         await store.UpsertAsync(gateCascade, CancellationToken.None);
 
-        // 1. Pre-commit cancellation releases the claim so a subsequent opposite decision can claim the gate.
+        // 1. Pre-commit cancellation releases the claim so a subsequent opposite response can claim the task.
         using (var cts = new CancellationTokenSource())
         {
             var httpCtx = new DefaultHttpContext();
             httpCtx.Connection.RemoteIpAddress = IPAddress.Loopback;
-            await Assert.ThrowsAsync<OperationCanceledException>(() => inbox.DecideCoreAsync(
+            await Assert.ThrowsAsync<OperationCanceledException>(() => inbox.RespondCoreAsync(
+                spec,
                 (_, _, _, ct) =>
                 {
                     cts.Cancel();
                     ct.ThrowIfCancellationRequested();
                     return Task.FromResult<Func<CancellationToken, Task>?>(null);
                 },
-                "apr_cancel_1", approved: true, principal: "op@local", reason: "ok", signatureHex: "",
+                "rt_cancel_1", approveBody, principal: "op@local", reason: "ok", signatureHex: "", expiresAtUnix: 0,
                 verifier: null, security: security, ctx: httpCtx, ingressPod: "127.0.0.1", ct: cts.Token));
         }
-        var afterCancel = await store.FindAsync("TestOrg", "apr_cancel_1", CancellationToken.None);
+        var afterCancel = await store.FindAsync("TestOrg", "rt_cancel_1", CancellationToken.None);
         Assert.NotNull(afterCancel);
         Assert.False(afterCancel!.Resolving);
-        Assert.True(afterCancel.CanClaim(approved: false));
+        Assert.True(afterCancel.CanClaim(JsonSerializer.Serialize(rejectBody), "op@local"));
 
         // 2. Post-commit cascade failure still reports applied=true and removes the pending row.
         var port = FreePort();
@@ -572,11 +600,12 @@ public class PostgresBackpressureAndHttpErrorTests
         builder.WebHost.UseUrls($"http://127.0.0.1:{port}");
         var app = builder.Build();
         StoreErrorHttp.UseStructuredErrorHandling(app);
-        app.MapPost("/v1/approvals/{requestId}/decide", (string requestId, HttpContext ctx) =>
-            inbox.DecideCoreAsync(
+        app.MapPost("/v1/role-tasks/{taskId}/respond", (string taskId, HttpContext ctx) =>
+            inbox.RespondCoreAsync(
+                spec,
                 (_, _, _, _) => Task.FromResult<Func<CancellationToken, Task>?>(
                     _ => Task.FromException(new PostgresException("sorry, too many clients already", "FATAL", "FATAL", "53300"))),
-                requestId, approved: true, principal: "op@local", reason: "ok", signatureHex: "",
+                taskId, approveBody, principal: "op@local", reason: "ok", signatureHex: "", expiresAtUnix: 0,
                 verifier: null, security: security, ctx: ctx, ingressPod: "127.0.0.1", ct: ctx.RequestAborted));
 
         await app.StartAsync();
@@ -635,31 +664,31 @@ public class PostgresBackpressureAndHttpErrorTests
         public Task StartWakeupListenerAsync(Action<string> onReady, CancellationToken ct = default) => inner.StartWakeupListenerAsync(onReady, ct);
     }
 
-    private sealed class FaultyDeferredApprovalStore(IDeferredApprovalStore inner) : IDeferredApprovalStore
+    private sealed class FaultyDeferredApprovalStore(IDeferredRoleTaskStore inner) : IDeferredRoleTaskStore
     {
         public volatile bool FailFind;
         public volatile bool FailRemove;
 
-        public Task UpsertAsync(DeferredApprovalRecord record, CancellationToken ct) => inner.UpsertAsync(record, ct);
-        public Task<IReadOnlyList<DeferredApprovalRecord>> ListAsync(string scope, CancellationToken ct) => inner.ListAsync(scope, ct);
-        public Task<IReadOnlyList<DeferredApprovalRecord>> ListExpiredAsync(string scope, DateTimeOffset now, CancellationToken ct)
+        public Task UpsertAsync(DeferredRoleTaskRecord record, CancellationToken ct) => inner.UpsertAsync(record, ct);
+        public Task<IReadOnlyList<DeferredRoleTaskRecord>> ListAsync(string scope, CancellationToken ct) => inner.ListAsync(scope, ct);
+        public Task<IReadOnlyList<DeferredRoleTaskRecord>> ListExpiredAsync(string scope, DateTimeOffset now, CancellationToken ct)
             => inner.ListExpiredAsync(scope, now, ct);
-        public Task<DeferredApprovalRecord?> FindAsync(string scope, string requestId, CancellationToken ct)
+        public Task<DeferredRoleTaskRecord?> FindAsync(string scope, string taskId, CancellationToken ct)
             => FailFind
-                ? Task.FromException<DeferredApprovalRecord?>(new PostgresException("sorry, too many clients already", "FATAL", "FATAL", "53300"))
-                : inner.FindAsync(scope, requestId, ct);
-        public Task<DeferredApprovalRecord?> TryClaimAsync(string scope, string requestId, bool approved, CancellationToken ct)
-            => inner.TryClaimAsync(scope, requestId, approved, ct);
-        public Task<DeferredApprovalRecord?> TryResolveExpiredAsync(string scope, string requestId, DateTimeOffset now, DeferredApprovalRecord? replacement, CancellationToken ct)
-            => inner.TryResolveExpiredAsync(scope, requestId, now, replacement, ct);
+                ? Task.FromException<DeferredRoleTaskRecord?>(new PostgresException("sorry, too many clients already", "FATAL", "FATAL", "53300"))
+                : inner.FindAsync(scope, taskId, ct);
+        public Task<DeferredRoleTaskRecord?> TryClaimAsync(string scope, string taskId, string responseJson, string responseSha256, CancellationToken ct)
+            => inner.TryClaimAsync(scope, taskId, responseJson, responseSha256, ct);
+        public Task<DeferredRoleTaskRecord?> TryResolveExpiredAsync(string scope, string taskId, DateTimeOffset now, DeferredRoleTaskRecord? replacement, CancellationToken ct)
+            => inner.TryResolveExpiredAsync(scope, taskId, now, replacement, ct);
         public Task BackfillExpiresAtAsync(string scope, IReadOnlyDictionary<string, TimeSpan> roleSlas, CancellationToken ct)
             => inner.BackfillExpiresAtAsync(scope, roleSlas, ct);
-        public Task ReleaseClaimAsync(string scope, string requestId, CancellationToken ct)
-            => inner.ReleaseClaimAsync(scope, requestId, ct);
-        public Task<DeferredApprovalRecord?> TryRemoveAsync(string scope, string requestId, CancellationToken ct)
+        public Task ReleaseClaimAsync(string scope, string taskId, CancellationToken ct)
+            => inner.ReleaseClaimAsync(scope, taskId, ct);
+        public Task<DeferredRoleTaskRecord?> TryRemoveAsync(string scope, string taskId, CancellationToken ct)
             => FailRemove
-                ? Task.FromException<DeferredApprovalRecord?>(new PostgresException("sorry, too many clients already", "FATAL", "FATAL", "53300"))
-                : inner.TryRemoveAsync(scope, requestId, ct);
+                ? Task.FromException<DeferredRoleTaskRecord?>(new PostgresException("sorry, too many clients already", "FATAL", "FATAL", "53300"))
+                : inner.TryRemoveAsync(scope, taskId, ct);
     }
 
     private static int FreePort()

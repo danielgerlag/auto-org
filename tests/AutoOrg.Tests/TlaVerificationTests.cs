@@ -28,9 +28,9 @@ public sealed class TlaVerificationTests
         Assert.True(outbox.DistinctStates > 100);
 
         var stash = TlcRunner.VerifyFile(
-            Path.Combine(root, "specs", "tla", "StashAndApprovalGate.tla"),
-            Path.Combine(root, "specs", "tla", "StashAndApprovalGate.cfg"),
-            "StashAndApprovalGate");
+            Path.Combine(root, "specs", "tla", "StashAndRoleTaskGate.tla"),
+            Path.Combine(root, "specs", "tla", "StashAndRoleTaskGate.cfg"),
+            "StashAndRoleTaskGate");
         Assert.True(stash.Passed, stash.RawOutput);
         Assert.True(stash.DistinctStates > 10);
 
@@ -44,11 +44,11 @@ public sealed class TlaVerificationTests
         foreach (var (name, minStates) in new[]
         {
             ("LiveBundleUpgrade", 100),
-            ("ApprovalSlaRace", 20),
+            ("RoleTaskSlaRace", 20),
             ("DistributedBudget", 100),
             ("ThreadAndQuarantine", 100),
             ("ServerEndpointSecurity", 100),
-            ("ApprovalBrokerProtocol", 10),
+            ("RoleTaskBrokerProtocol", 10),
             ("MultiOrgControlPlane", 500),
             ("IngressInbox", 10_000),
         })
@@ -100,7 +100,7 @@ public sealed class TlaVerificationTests
         const string brokenSrc = """
             org BrokenDesk version "0.1.0" {
               msg Pay(id: Id, amount: Int)
-              role Manager { sla: 1h on_timeout -> default_reject }
+              role Manager { sla: 1h on_timeout -> expire }
               actor PayActor keyed_by(id: Id) {
                 state {
                   paid: Bool = false
@@ -271,19 +271,20 @@ public sealed class TlaVerificationTests
     {
         if (!TlcRunner.IsAvailable()) return;
 
-        // No `msg ApprovalGranted` is declared: the approval still carries [order_id, role, payload_hash] back to the
+        // Declared role_task carries [order_id, role, principal, hash, approved] back to the
         // requesting instance. Rogue's Order is not accepted by Gate; until it is dropped it fills the one mailbox slot.
         const string src = """
             org UndeclaredApproval version "1.0" {
               msg Order(order_id: Id)
-              role Manager { sla: 1h on_timeout -> default_reject }
+              role_task ApproveOrder(order_id: Id) { prompt: "Approve?" response { approved: Bool } authorizes when approved }
+              role Manager { sla: 1h on_timeout -> expire }
               actor Gate keyed_by(order_id: Id) {
                 state { approved: Bool = false approver: Str = "" routed: Bool = true }
-                on o: Order from Ext { request_approval {Manager} on_hash "H1" }
-                on sig: ApprovalGranted from Manager {
+                on o: Order from Ext { assign ApproveOrder(order_id) -> {Manager} on_hash "H1" }
+                on sig: ApproveOrder from Manager {
                   approved = true
                   approver = sig.role
-                  routed = sig.payload_hash == "H1" && sig.order_id == order_id
+                  routed = sig.hash == "H1" && sig.order_id == order_id
                 }
               }
               verify V {
@@ -298,7 +299,7 @@ public sealed class TlaVerificationTests
         var spec = AorgParser.Parse(src);
         var verify = spec.Verifications[0];
         var tla = TlaEmitter.EmitTlaModule(spec, verify);
-        Assert.Contains("payload |-> [order_id |-> _ao_pa.key, role |-> _ao_pa.role, payload_hash |-> _ao_pa.hash]", tla);
+        Assert.Contains("Role_Task_Step", tla);
         Assert.Contains("WF_vars(Actor_Gate_Drop_Step)", tla);
 
         var tlc = TlcRunner.VerifyOrgSpec(spec, verify);

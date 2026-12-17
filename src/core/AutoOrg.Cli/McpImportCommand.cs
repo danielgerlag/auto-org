@@ -633,7 +633,7 @@ public static class McpAorgGenerator
         "from", "if", "implies", "import", "in", "init", "invariant", "judge", "keyed_by",
         "learn", "let", "lib", "map", "matching", "memory", "memory_group", "migrate", "msg",
         "must_be_preceded_by", "on", "on_hash", "op", "ops", "org", "policy", "propose",
-        "require", "request_approval", "return", "role", "skill", "stash_until", "state",
+        "require", "assign", "return", "role", "role_task", "skill", "stash_until", "state",
         "steps", "temporal", "tool", "true", "tunable", "under", "verify", "version", "when",
         "whenever", "within", "world"
     };

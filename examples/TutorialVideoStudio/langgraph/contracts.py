@@ -85,7 +85,7 @@ class ScriptRevisionRequested(TypedDict):
     project_id: str
     feedback: str
 
-class ApprovalGranted(TypedDict):
+class ScriptApproved(TypedDict):
     project_id: str
     role: str
     payload_hash: str

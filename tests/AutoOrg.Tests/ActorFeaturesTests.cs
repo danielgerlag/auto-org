@@ -287,7 +287,7 @@ public sealed class ActorFeaturesTests
         var spyStore = new SpyActorStateStore();
         var barrierTool = new BarrierToolAdapter();
         var cfg = new OrgRuntimeConfig(new Dictionary<string, ModelTierBinding>(), new Dictionary<string, DecisionTierBinding>());
-        await using var engine = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, cfg, [barrierTool], new AutoApproveHumanHandler(), actorStateStore: spyStore);
+        await using var engine = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, cfg, [barrierTool], new AutoRespondRoleTaskHandler(), actorStateStore: spyStore);
 
         // 1. Stateless actor: computes result without actor-store mutations.
         await engine.SubmitExternalAsync("P1", "Gateway", "PriceNormalizer", "PriceReq",
@@ -672,7 +672,7 @@ public sealed class ActorFeaturesTests
 
         var fakeTime = new ManualTimeProvider();
         var cfg = new OrgRuntimeConfig(new Dictionary<string, ModelTierBinding>(), new Dictionary<string, DecisionTierBinding>());
-        await using (var engine = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, cfg, [], new AutoApproveHumanHandler(), timeProvider: fakeTime))
+        await using (var engine = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, cfg, [], new AutoRespondRoleTaskHandler(), timeProvider: fakeTime))
         {
             await engine.SubmitExternalAsync("H1", "Gateway", "Watch", "Arm", new Dictionary<string, object?> { ["id"] = "H1" }, "e-arm");
             Assert.Equal(1, engine.Timers.ActiveCount);
@@ -734,14 +734,14 @@ public sealed class ActorFeaturesTests
                 ActorBinding: new ActorStoreBindingEntry("json_dir", "actors"));
 
             // Engine #1 schedules reminder and shuts down before the 3s deadline.
-            await using (var eng1 = new OrgFabricEngine(b2, ProofPolicy.DevBfs, dirCfg, [], new AutoApproveHumanHandler()))
+            await using (var eng1 = new OrgFabricEngine(b2, ProofPolicy.DevBfs, dirCfg, [], new AutoRespondRoleTaskHandler()))
             {
                 await eng1.SubmitExternalAsync("R1", "Gateway", "Watch", "Start", new Dictionary<string, object?> { ["id"] = "R1" }, "e-r1");
                 Assert.Single(await eng1.Reminders.ListActiveAsync());
             }
 
             // Engine #2 boots fresh from disk — must pick up the persisted JsonDirReminderStore row and auto-fire!
-            await using (var eng2 = new OrgFabricEngine(b2, ProofPolicy.DevBfs, dirCfg, [], new AutoApproveHumanHandler()))
+            await using (var eng2 = new OrgFabricEngine(b2, ProofPolicy.DevBfs, dirCfg, [], new AutoRespondRoleTaskHandler()))
             {
                 await WaitUntilAsync(() =>
                 {

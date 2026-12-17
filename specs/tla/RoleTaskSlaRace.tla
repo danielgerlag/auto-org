@@ -1,4 +1,4 @@
----- MODULE ApprovalSlaRace ----
+---- MODULE RoleTaskSlaRace ----
 \* Formal TLA+ specification of Human Approval (`ApprovalGranted`) vs. Orleans SLA Reminder
 \* (`ReceiveReminder` / `on_timeout -> default_reject | escalate`) mutual exclusion across
 \* silo crashes, duplicate human clicks, stale payload hashes, and duplicate reminder ticks

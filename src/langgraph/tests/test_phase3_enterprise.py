@@ -66,7 +66,7 @@ def test_python_world_simulator_and_domain_topology(tmp_path: Path):
     assert rep_a.runs == 40
     assert rep_a.latency_p95_ms == rep_b.latency_p95_ms
     assert rep_a.mean_cost_usd == rep_b.mean_cost_usd
-    assert rep_a.total_approvals_requested == rep_b.total_approvals_requested
+    assert rep_a.total_role_tasks_assigned == rep_b.total_role_tasks_assigned
 
     topo = build_topology(b1)
     dom_names = {d["name"] for d in topo["domains"]}
@@ -87,7 +87,7 @@ def test_python_upgrade_bundle_migrate_in_place_and_drain_in_flight(tmp_path: Pa
         b1,
         bindings,
         tools={"ShippingApi": lambda op, ctx, args: shipped.append(args) or "ok"},
-        approval_handler=lambda req: {"approved": True, "principal": "cfo", "reason": "ok"},
+        role_task_handler=lambda req: {"approved": True, "principal": "cfo", "reason": "ok"},
         proof_policy=ProofPolicy.DEV_BFS,
     ) as eng:
         eng.submit_external("ORD-1", "Customer", "IntakeActor", "OrderSubmitted", {"order_id": "ORD-1", "amount": 1200, "risk": 0.25}, envelope_id="e-ord-1")
@@ -103,7 +103,7 @@ def test_python_upgrade_bundle_migrate_in_place_and_drain_in_flight(tmp_path: Pa
         b1,
         bindings,
         tools={"ShippingApi": lambda op, ctx, args: "ok"},
-        approval_handler=lambda req: {"approved": True, "principal": "cfo", "reason": "ok"},
+        role_task_handler=lambda req: {"approved": True, "principal": "cfo", "reason": "ok"},
         proof_policy=ProofPolicy.DEV_BFS,
     ) as eng:
         eng.submit_external("ORD-1", "Customer", "IntakeActor", "OrderSubmitted", {"order_id": "ORD-1", "amount": 900, "risk": 0.20}, envelope_id="e-d1")
@@ -168,7 +168,7 @@ def test_python_pricing_validation_and_judge_simulation_and_budget_preservation(
         b1,
         bindings,
         tools={"ShippingApi": lambda op, ctx, args: "ok"},
-        approval_handler=lambda req: {"approved": True, "principal": "cfo", "reason": "ok"},
+        role_task_handler=lambda req: {"approved": True, "principal": "cfo", "reason": "ok"},
         proof_policy=ProofPolicy.DEV_BFS,
     ) as eng:
         eng.submit_external("ORD-1", "Customer", "IntakeActor", "OrderSubmitted", {"order_id": "ORD-1", "amount": 1200, "risk": 0.25}, envelope_id="e-b1")

@@ -275,8 +275,15 @@ public static class RuntimeCertificationHarness
           msg WorkItem(req_id: Id, amount: Int, score: Float, flags: Str)
           msg ContextReady(req_id: Id)
           msg CurateNote(req_id: Id, note: Str)
-          msg ApprovalGranted(req_id: Id, role: Str, payload_hash: Hash)
           msg WorkSettled(req_id: Id, status: Str, amount: Int)
+
+          role_task ApproveWork(amount: Int) {
+            prompt: "Approve work item?"
+            response {
+              approved: Bool
+            }
+            authorizes when approved
+          }
 
           tool LedgerApi {
             effect: external_irreversible
@@ -306,8 +313,8 @@ public static class RuntimeCertificationHarness
             when score >= 0.70 => SecurityLead
           }
 
-          role RiskLead { sla: 1h on_timeout -> default_reject }
-          role SecurityLead { sla: 1h on_timeout -> default_reject }
+          role RiskLead { sla: 1h on_timeout -> expire }
+          role SecurityLead { sla: 1h on_timeout -> expire }
 
           agent WorkerAgent {
             harness { model: tier("default-llm"), max_turns: 3 }
@@ -349,7 +356,7 @@ public static class RuntimeCertificationHarness
                 call LedgerApi.commit_work(req_id, w.amount)
                 emit WorkSettled(req_id, "Auto", w.amount) -> External
               } else {
-                request_approval {RiskLead} on_hash req_id
+                assign ApproveWork(w.amount) -> {RiskLead} on_hash req_id
               }
             }
 
@@ -357,8 +364,10 @@ public static class RuntimeCertificationHarness
               curate SharedPlaybook(c.note)
             }
 
-            on sig: ApprovalGranted from RiskLead {
-              approvals += sig.role
+            on sig: ApproveWork from RiskLead {
+              if sig.approved {
+                approvals += sig.role
+              }
             }
           }
 
@@ -424,8 +433,8 @@ public static class RuntimeCertificationHarness
                 suites.Add(await RunSuite5MemoryCurationAsync(adapter, bundleV1, tmpDir, ct).ConfigureAwait(false));
             if (ShouldRun(6, "bindings-validation"))
                 suites.Add(await RunSuite6BindingsValidationAsync(adapter, bundleV1, tmpDir, ct).ConfigureAwait(false));
-            if (ShouldRun(7, "ingress-approvals"))
-                suites.Add(await RunSuite7IngressApprovalsAsync(adapter, ct).ConfigureAwait(false));
+            if (ShouldRun(7, "ingress-role-tasks"))
+                suites.Add(await RunSuite7IngressRoleTasksAsync(adapter, ct).ConfigureAwait(false));
             if (ShouldRun(8, "shadow-mode"))
                 suites.Add(await RunSuite8ShadowModeAsync(adapter, bundleV1, tmpDir, ct).ConfigureAwait(false));
             if (ShouldRun(9, "visualizer-topology"))
@@ -921,7 +930,7 @@ public static class RuntimeCertificationHarness
         return new(6, "bindings-validation", "Declarative TOML Bindings & Tunables Validation", checks.All(c => c.Passed), checks);
     }
 
-    private static async Task<CertificationSuiteResult> RunSuite7IngressApprovalsAsync(
+    private static async Task<CertificationSuiteResult> RunSuite7IngressRoleTasksAsync(
         IRuntimeTckAdapter adapter, CancellationToken ct)
     {
         var checks = new List<CertificationCheckResult>();
@@ -940,9 +949,9 @@ public static class RuntimeCertificationHarness
             using var h = new System.Security.Cryptography.HMACSHA256(Encoding.UTF8.GetBytes(sec));
             return "sha256=" + Convert.ToHexString(h.ComputeHash(buf)).ToLowerInvariant();
         }
-        static string SignApproval(string sec, string org, string corr, string actor, string role, string bhash, string principal, bool approved)
+        static string SignRoleTask(string sec, string org, string corr, string actor, string actorKey, string role, string taskName, string bhash, string taskId, string principal, string responseSha256, long exp)
         {
-            var can = LP(org, corr, actor, role, bhash, principal, approved ? "true" : "false");
+            var can = LP("autoorg.role_task.v1", org, corr, actor, actorKey, role, taskName, bhash, taskId, principal, responseSha256, exp.ToString(System.Globalization.CultureInfo.InvariantCulture));
             using var h = new System.Security.Cryptography.HMACSHA256(Encoding.UTF8.GetBytes(sec));
             return Convert.ToHexString(h.ComputeHash(Encoding.UTF8.GetBytes(can))).ToLowerInvariant();
         }
@@ -998,42 +1007,52 @@ public static class RuntimeCertificationHarness
         }, ct);
         checks.Add(new("7.2b", "Rejects valid-HMAC ingress signature without a timestamp", r2b.Ok && !(r2b.Result?["valid"]?.GetValue<bool>() ?? true), $"{r2b.Result}"));
 
-        var apprSig = SignApproval(secret, "TckCertOrg", "R1", "GateActor", "RiskLead", "R1", "lead@example.com", true);
+        var respSha = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(LP("autoorg.role_task_response.v1", "approved", "b:true"))));
+        var expUnix = nowUnix + 600;
+        var rtSig = SignRoleTask(secret, "TckCertOrg", "R1", "GateActor", "R1", "RiskLead", "ApproveWork", "R1", "rt_1", "lead@example.com", respSha, expUnix);
         var r3 = await adapter.InvokeAsync("verify_crypto", new JsonObject
         {
-            ["mode"] = "approval",
+            ["mode"] = "role_task",
             ["orgName"] = "TckCertOrg",
             ["secret"] = secret,
             ["allowedPrincipals"] = new JsonArray { "lead@example.com" },
             ["correlationId"] = "R1",
             ["actorName"] = "GateActor",
+            ["actorKey"] = "R1",
             ["roleName"] = "RiskLead",
+            ["taskName"] = "ApproveWork",
             ["boundHash"] = "R1",
+            ["taskId"] = "rt_1",
             ["principalId"] = "lead@example.com",
-            ["approved"] = true,
-            ["signatureHex"] = apprSig
+            ["responseSha256"] = respSha,
+            ["expiresAtUnix"] = expUnix,
+            ["signatureHex"] = rtSig
         }, ct);
-        checks.Add(new("7.3", "Verifies length-prefixed SignedApprovalVerifier HMAC & role policy", r3.Ok && (r3.Result?["valid"]?.GetValue<bool>() ?? false), $"{r3.Result}"));
+        checks.Add(new("7.3", "Verifies length-prefixed SignedRoleTaskVerifier HMAC & role policy", r3.Ok && (r3.Result?["valid"]?.GetValue<bool>() ?? false), $"{r3.Result}"));
 
         // Fresh valid HMAC over unauthorized principal: can ONLY be rejected by role_principals enforcement!
-        var intruderSig = SignApproval(secret, "TckCertOrg", "R1", "GateActor", "RiskLead", "R1", "intruder@example.com", true);
+        var intruderSig = SignRoleTask(secret, "TckCertOrg", "R1", "GateActor", "R1", "RiskLead", "ApproveWork", "R1", "rt_1", "intruder@example.com", respSha, expUnix);
         var r4 = await adapter.InvokeAsync("verify_crypto", new JsonObject
         {
-            ["mode"] = "approval",
+            ["mode"] = "role_task",
             ["orgName"] = "TckCertOrg",
             ["secret"] = secret,
             ["allowedPrincipals"] = new JsonArray { "lead@example.com" },
             ["correlationId"] = "R1",
             ["actorName"] = "GateActor",
+            ["actorKey"] = "R1",
             ["roleName"] = "RiskLead",
+            ["taskName"] = "ApproveWork",
             ["boundHash"] = "R1",
+            ["taskId"] = "rt_1",
             ["principalId"] = "intruder@example.com",
-            ["approved"] = true,
+            ["responseSha256"] = respSha,
+            ["expiresAtUnix"] = expUnix,
             ["signatureHex"] = intruderSig
         }, ct);
         checks.Add(new("7.4", "Rejects valid-HMAC unauthorized principal in role_principals policy", r4.Ok && !(r4.Result?["valid"]?.GetValue<bool>() ?? true), $"{r4.Result}"));
 
-        return new(7, "ingress-approvals", "Ingress HMAC & Signed Approval Cryptography", checks.All(c => c.Passed), checks);
+        return new(7, "ingress-role-tasks", "Ingress HMAC & Signed Role-Task Cryptography", checks.All(c => c.Passed), checks);
     }
 
     private static async Task<CertificationSuiteResult> RunSuite8ShadowModeAsync(
@@ -1318,7 +1337,7 @@ public static class RuntimeCertificationHarness
         org TckLaneOrg version "1.0.0" {
           msg Ping(id: Id)
           msg Ask(topic: Str)
-          role Ops { sla: 1h on_timeout -> default_reject }
+          role Ops { sla: 1h on_timeout -> expire }
           actor Keyed keyed_by(id: Id) {
             state { n: Int = 0 }
             on p: Ping from Client { n = n + 1 }

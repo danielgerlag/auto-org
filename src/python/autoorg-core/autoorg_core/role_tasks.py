@@ -1,0 +1,234 @@
+"""Pure Plane 1 role_task schema, validation, canonical response hashing, authorization, and envelope materialization."""
+from __future__ import annotations
+
+import hashlib
+import math
+from typing import Any
+
+from .ingress_inbox import encode_length_prefixed
+
+RESPONSE_HASH_DOMAIN = "autoorg.role_task_response.v1"
+RESERVED_RESPONSE_FIELDS = frozenset({"role", "principal", "hash"})
+
+
+def _enum_map(ir: dict[str, Any]) -> dict[str, list[str]]:
+    return {e["name"]: list(e.get("values") or []) for e in (ir.get("enums") or [])}
+
+
+def role_task_map(ir: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    return {rt["name"]: rt for rt in (ir.get("roleTasks") or [])}
+
+
+def build_role_task_schema(ir: dict[str, Any], task: dict[str, Any]) -> dict[str, Any]:
+    from .kernel import eval_expr
+    enums = _enum_map(ir)
+    fields: list[dict[str, Any]] = []
+    for rf in task.get("responseFields") or []:
+        def_expr = rf.get("defaultValue")
+        def_val = eval_expr(def_expr, {}) if def_expr is not None else None
+        ftype = rf.get("typeName") or ""
+        entry: dict[str, Any] = {
+            "name": rf["name"],
+            "type": ftype,
+            "optional": bool(rf.get("isOptional")),
+            "defaultValue": def_val,
+        }
+        if ftype in enums:
+            entry["options"] = enums[ftype]
+        fields.append(entry)
+    return {
+        "taskName": task["name"],
+        "prompt": task.get("prompt") or "",
+        "responseFields": fields,
+        "hasAuthorizationRule": task.get("authorizesWhen") is not None,
+    }
+
+
+def _coerce_field(rf: dict[str, Any], value: Any, enums: dict[str, list[str]]) -> tuple[bool, Any, str]:
+    name = rf["name"]
+    ftype = rf.get("typeName") or ""
+    if value is None:
+        return False, None, f"Response field '{name}' ({ftype}) cannot be null."
+    if ftype == "Bool":
+        if isinstance(value, bool):
+            return True, value, ""
+        return False, None, f"Response field '{name}' must be a Bool."
+    if ftype == "Int":
+        if isinstance(value, bool):
+            return False, None, f"Response field '{name}' must be a 32-bit Int."
+        if isinstance(value, int) and -(2**31) <= value < 2**31:
+            return True, value, ""
+        if isinstance(value, float) and math.isfinite(value) and value.is_integer() and -(2**31) <= int(value) < 2**31:
+            return True, int(value), ""
+        return False, None, f"Response field '{name}' must be a 32-bit Int."
+    if ftype == "Float":
+        if isinstance(value, bool):
+            return False, None, f"Response field '{name}' must be a finite Float."
+        if isinstance(value, (int, float)) and math.isfinite(float(value)):
+            return True, float(value), ""
+        return False, None, f"Response field '{name}' must be a finite Float."
+    if ftype == "Str":
+        if isinstance(value, str):
+            return True, value, ""
+        return False, None, f"Response field '{name}' must be a Str."
+    if ftype in enums:
+        if isinstance(value, str) and value in enums[ftype]:
+            return True, value, ""
+        return False, None, f"Response field '{name}' must be one of [{', '.join(enums[ftype])}]."
+    return False, None, f"Unsupported response field type '{ftype}' on field '{name}'."
+
+
+def validate_role_task_response(
+    ir: dict[str, Any],
+    task: dict[str, Any],
+    raw_response: dict[str, Any] | None,
+) -> tuple[bool, dict[str, Any], str]:
+    from .kernel import eval_expr
+    enums = _enum_map(ir)
+    rfields = task.get("responseFields") or []
+    declared = {rf["name"]: rf for rf in rfields}
+    if raw_response is not None:
+        if not isinstance(raw_response, dict):
+            return False, {}, f"Response for role_task '{task['name']}' must be an object."
+        for k in raw_response:
+            if k not in declared:
+                return False, {}, f"Unknown response field '{k}' for role_task '{task['name']}'."
+    coerced: dict[str, Any] = {}
+    for rf in rfields:
+        fname = rf["name"]
+        supplied = raw_response is not None and fname in raw_response and raw_response[fname] is not None
+        if not supplied:
+            if not rf.get("isOptional") or rf.get("defaultValue") is None:
+                return False, {}, f"Missing required response field '{fname}' ({rf.get('typeName')}) for role_task '{task['name']}'."
+            val = eval_expr(rf["defaultValue"], {})
+        else:
+            val = raw_response[fname]
+        ok, typed_val, err = _coerce_field(rf, val, enums)
+        if not ok:
+            return False, {}, err
+        coerced[fname] = typed_val
+    return True, coerced, ""
+
+
+def _format_canonical_float(d: float) -> str:
+    if d == 0.0:
+        return "0.0"
+    s = repr(float(d)).lower()
+    if "." not in s and "e" not in s:
+        s += ".0"
+    return s
+
+
+def _encode_typed_value(ftype: str, val: Any) -> str:
+    if ftype == "Bool":
+        return "b:true" if bool(val) else "b:false"
+    if ftype == "Int":
+        return f"i:{int(val)}"
+    if ftype == "Float":
+        return f"f:{_format_canonical_float(float(val))}"
+    if ftype == "Str":
+        return f"s:{val}"
+    return f"e:{val}"
+
+
+def compute_response_sha256(task: dict[str, Any], response: dict[str, Any]) -> str:
+    parts: list[str] = [RESPONSE_HASH_DOMAIN]
+    for rf in sorted(task.get("responseFields") or [], key=lambda x: x["name"]):
+        parts.append(rf["name"])
+        parts.append(_encode_typed_value(rf.get("typeName") or "", response.get(rf["name"])))
+    canonical = encode_length_prefixed(*parts)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def evaluates_authorizes_when(task: dict[str, Any], response: dict[str, Any]) -> bool:
+    auth_expr = task.get("authorizesWhen")
+    if auth_expr is None:
+        return False
+    from .kernel import eval_expr
+    env = {rf["name"]: response.get(rf["name"]) for rf in (task.get("responseFields") or []) if rf["name"] in response}
+    try:
+        return eval_expr(auth_expr, env) is True
+    except (ValueError, TypeError, OverflowError, KeyError):
+        return False
+
+
+def materialize_response_payload(
+    actor: dict[str, Any] | None,
+    actor_key: str,
+    resolved_role: str,
+    principal_id: str,
+    bound_hash: str,
+    coerced_response: dict[str, Any],
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "role": resolved_role,
+        "principal": principal_id,
+        "hash": bound_hash,
+    }
+    if actor and actor.get("keyBy"):
+        payload[actor["keyBy"]["name"]] = actor_key
+    payload.update(coerced_response)
+    return payload
+
+
+def materialize_timeout_payload(
+    actor: dict[str, Any] | None,
+    actor_key: str,
+    expired_role: str,
+    task_name: str,
+    bound_hash: str,
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "role": expired_role,
+        "task": task_name,
+        "hash": bound_hash,
+    }
+    if actor and actor.get("keyBy"):
+        payload[actor["keyBy"]["name"]] = actor_key
+    return payload
+
+
+def build_default_response(ir: dict[str, Any], task: dict[str, Any], prefer_authorize: bool = True) -> dict[str, Any]:
+    from .kernel import eval_expr
+    enums = _enum_map(ir)
+
+    def _base(rf: dict[str, Any], pos: bool) -> Any:
+        if rf.get("isOptional") and rf.get("defaultValue") is not None:
+            v = eval_expr(rf["defaultValue"], {})
+            return "" if v is None else v
+        ftype = rf.get("typeName") or ""
+        if ftype == "Bool":
+            return pos
+        if ftype == "Int":
+            return 1 if pos else 0
+        if ftype == "Float":
+            return 1.0 if pos else 0.0
+        if ftype == "Str":
+            return "auto"
+        if ftype in enums and enums[ftype]:
+            return enums[ftype][0] if pos else enums[ftype][-1]
+        return "auto"
+
+    rfields = task.get("responseFields") or []
+    baseline = {rf["name"]: _base(rf, prefer_authorize) for rf in rfields}
+    if task.get("authorizesWhen") is None or evaluates_authorizes_when(task, baseline) == prefer_authorize:
+        return baseline
+
+    for rf in rfields:
+        ftype = rf.get("typeName") or ""
+        if ftype == "Bool":
+            cands: list[Any] = [True, False]
+        elif ftype == "Int":
+            cands = [1, 0, -1, 100]
+        elif ftype == "Float":
+            cands = [1.0, 0.0, -1.0]
+        elif ftype in enums:
+            cands = list(enums[ftype])
+        else:
+            cands = []
+        for cand in cands:
+            trial = dict(baseline)
+            trial[rf["name"]] = cand
+            if evaluates_authorizes_when(task, trial) == prefer_authorize:
+                return trial
+    return baseline

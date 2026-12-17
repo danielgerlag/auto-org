@@ -12,7 +12,7 @@ description: Author formally verifiable Autonomous Organization Language (.aorg)
 2. **No Return Binding on Irreversible Tools**: Calling an `external_irreversible` tool inside an actor MUST be fire-and-forget (`call Tool.op(arg)`), NEVER `let r = call Tool.op(arg)` (statically rejected by `AORG012`).
 3. **Avoid Parallel Fan-Out Races**: If an actor may receive messages before initialization completes, put `stash_until initialized` at the top of the handler so out-of-order messages replay cleanly instead of dropping.
 4. **Quarantine Shared Learning**: Give worker `agent`s `propose` (not `write`) on shared `semantic` memories so unverified lessons stay staged until curated.
-5. **Every Human `role` Declares an SLA**: Always specify `sla: <N>h on_timeout -> default_reject` or `escalate(<BackupRole>)`.
+5. **Every `role` Declares an SLA**: Always specify `sla: <N>h on_timeout -> expire` or `escalate(<BackupRole>)`.
 6. **Complete & Non-Overlapping Decisions**: `table(unique)` must partition 100% of inputs with zero overlap; `table(first)` must end with `when true => ...`.
 
 ## Exact `.aorg` Surface Grammar
@@ -63,7 +63,16 @@ org <OrgName> version "0.1.0" {
   }
 
   role <RoleName> {
-    sla: 4h on_timeout -> default_reject
+    sla: 4h on_timeout -> expire
+  }
+
+  role_task ApproveAction(id_field: Id, amount: Int) {
+    prompt: "Review and approve action"
+    response {
+      approved: Bool
+      optional reason: Str = ""
+    }
+    authorizes when approved
   }
 
   agent <AgentName> {
@@ -97,11 +106,11 @@ org <OrgName> version "0.1.0" {
         append <AuditMem>(id_field)
         emit <MsgOut>(id_field, total) -> External
       } else {
-        request_approval {<RoleName>} on_hash id_field
+        assign ApproveAction(id_field, pending_amount) -> {<RoleName>} on_hash id_field
       }
     }
-    on sig: ApprovalGranted from <RoleName> {
-      require !done
+    on sig: ApproveAction from <RoleName> {
+      require !done && sig.approved
       approvals += sig.role
       done = true
     }
@@ -136,6 +145,6 @@ org <OrgName> version "0.1.0" {
   - `score` question `q`: `j.q.score` is a `Float` in `0..(N-1)` and `j.q.confidence` is in `[0.0, 1.0]`.
   - Enum comparisons use bare identifiers (`risk == High`).
 - **`memory_group` Permissions**: Supported modes are `read`, `append`, `propose`, `write`, `curate`. On `log` stores, use `read | append` (though `write` also satisfies `append`). `deny classification(Restricted) ~> external` checks `agent`s with `read` access to `Restricted` memory that emit to `External`.
-- **`ApprovalGranted`**: Declare `msg ApprovalGranted(<key_field>: Id, role: Str, payload_hash: Hash)` matching your actor's `keyed_by` field name; `approvals += sig.role` adds the role symbol to `Set<Role>` (checked with bare identifiers like `Controller in a.approvals`).
+- **`role_task` & `assign`**: Declare `role_task <TaskName>(ctx...) { prompt: "..." response { ... } [authorizes when <expr>] }` for binary sign-offs (`Bool`), multiple-choice decisions (`enum`), open-ended questions (`Str`), or structured multi-field forms (`optional field: T = <default>`). Assign via `assign <TaskName>(args...) -> {<Role>} [on_hash <expr>]` and handle responses with `on r: <TaskName> from <Role>` (`r.role`, `r.principal`, `r.hash`, plus all response fields) and optional `on timeout [t:] <TaskName>`. `approvals += r.role` adds the role symbol to `Set<Role>`.
 - **`verify` `bounds` & Multiple Assertions**: Provide small finite boundary sets for `Id`, `Hash`, and any `Int` fields referenced by thresholds (e.g., `amount_usd: {200, 1500, 10000}`); `Str` fields default automatically and need no bounds. Multiple `invariant` and `temporal` blocks are supported inside one `verify`.
 - No semicolons; use braces `{ ... }` for blocks and set literals `{RoleA, RoleB}`.

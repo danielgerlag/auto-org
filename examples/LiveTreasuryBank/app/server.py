@@ -301,9 +301,9 @@ class Handler(BaseHTTPRequestHandler):
                 pass
             finally:
                 BANK.unsubscribe(q)
-        elif self.path == "/api/approvals":
+        elif self.path == "/api/role-tasks":
             try:
-                with urllib.request.urlopen(f"{AORG_SERVER_URL}/v1/approvals/pending", timeout=5) as resp:
+                with urllib.request.urlopen(f"{AORG_SERVER_URL}/v1/role-tasks/pending", timeout=5) as resp:
                     self._send_json(resp.read().decode("utf-8"), resp.status)
             except Exception as ex:
                 self._send_json({"pending": [], "error": str(ex)})
@@ -336,18 +336,21 @@ class Handler(BaseHTTPRequestHandler):
             threading.Thread(target=_forward_transfer, args=(tx_id, from_acct, to_acct, amount, memo), daemon=True).start()
             self._send_json({"transfer_id": tx_id}, 202)
 
-        elif self.path.startswith("/api/approvals/") and self.path.endswith("/decide"):
-            req_id = urllib.parse.unquote(self.path[len("/api/approvals/"):-len("/decide")])
+        elif self.path.startswith("/api/role-tasks/") and self.path.endswith("/respond"):
+            task_id = urllib.parse.unquote(self.path[len("/api/role-tasks/"):-len("/respond")])
             approved = bool(body.get("approved", False))
-            payload = json.dumps({"approved": approved, "decidedBy": "FinanceController (Web UI)"}).encode("utf-8")
+            payload = json.dumps({
+                "response": {"approved": approved, "reason": "Web UI response"},
+                "principal": "FinanceController (Web UI)",
+            }).encode("utf-8")
             req = urllib.request.Request(
-                f"{AORG_SERVER_URL}/v1/approvals/{urllib.parse.quote(req_id, safe='')}/decide",
+                f"{AORG_SERVER_URL}/v1/role-tasks/{urllib.parse.quote(task_id, safe='')}/respond",
                 data=payload, headers={"Content-Type": "application/json"}, method="POST",
             )
             try:
                 with urllib.request.urlopen(req, timeout=15) as resp:
                     text = resp.read().decode("utf-8")
-                    BANK.record_activity("Human", "FinanceController", f"{'Approved' if approved else 'Rejected'} gate {req_id}")
+                    BANK.record_activity("Role", "FinanceController", f"{'Approved' if approved else 'Rejected'} task {task_id}")
                     self._send_json(text, resp.status)
             except urllib.error.HTTPError as ex:
                 self._send_json(ex.read().decode("utf-8", errors="replace"), ex.code)

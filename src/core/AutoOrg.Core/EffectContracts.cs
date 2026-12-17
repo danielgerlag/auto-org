@@ -7,19 +7,44 @@ namespace AutoOrg.Core;
 /// <summary>Checks evaluated irreversible intents against the final draft, before state and outbox become visible.</summary>
 internal sealed class EffectContracts
 {
+    private readonly OrgSpec _spec;
     private readonly ILookup<(string Tool, string Op), EffectAssertion> _rules;
     private readonly HashSet<string> _approvalActors;
     private readonly Dictionary<(string Tool, string Op), ToolOpDecl> _operations;
+    private readonly Dictionary<string, RoleTaskDecl> _roleTasks;
+    private readonly Dictionary<string, HashSet<string>> _escalatedFrom;
 
     public EffectContracts(OrgSpec spec)
     {
         if (ProofReferenceBinder.Analyze(spec).FirstOrDefault() is { } error)
             throw new InvalidOperationException(error.ToString());
+        _spec = spec;
         var effects = spec.Verifications.SelectMany(v => v.EffectList).ToList();
         _rules = effects.ToLookup(e => (e.ToolName, e.OpName));
         _approvalActors = effects.Where(e => AorgSyntax.ContainsApproval(e.Predicate)).Select(e => e.ActorName).ToHashSet(StringComparer.Ordinal);
         _operations = _rules.ToDictionary(g => g.Key, g => spec.Tools.Single(t => t.Name == g.Key.Tool)
             .OpDecls.Single(o => o.Name == g.Key.Op));
+        _roleTasks = spec.RoleTaskDecls.ToDictionary(t => t.Name, StringComparer.Ordinal);
+        _escalatedFrom = BuildEscalationAncestors(spec.Roles);
+    }
+
+    private static Dictionary<string, HashSet<string>> BuildEscalationAncestors(IReadOnlyList<RoleDecl> roles)
+    {
+        var next = roles.Where(r => r.TimeoutAction == "escalate" && !string.IsNullOrWhiteSpace(r.EscalateTarget))
+            .ToDictionary(r => r.Name, r => r.EscalateTarget!, StringComparer.Ordinal);
+        var map = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
+        foreach (var r in roles)
+        {
+            var cur = r.Name;
+            var visited = new HashSet<string>(StringComparer.Ordinal) { cur };
+            while (next.TryGetValue(cur, out var tgt) && visited.Add(tgt))
+            {
+                if (!map.TryGetValue(tgt, out var srcs)) map[tgt] = srcs = new HashSet<string>(StringComparer.Ordinal);
+                srcs.Add(r.Name);
+                cur = tgt;
+            }
+        }
+        return map;
     }
 
     public static string Hash(IReadOnlyList<object?> args)
@@ -37,10 +62,10 @@ internal sealed class EffectContracts
         return Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(canonical)));
     }
 
-    internal sealed class Environment(IReadOnlyDictionary<string, object?> args, string? approvedRole)
+    internal sealed class Environment(IReadOnlyDictionary<string, object?> args, IReadOnlySet<string>? approvedRoles)
         : Dictionary<string, object?>(args, StringComparer.Ordinal)
     {
-        public bool ApprovedBy(object? role) => role is string name && name == approvedRole;
+        public bool ApprovedBy(object? role) => role is string name && approvedRoles is not null && approvedRoles.Contains(name);
     }
 
     public ContractViolation? Check(ActorDecl actor, string key, OrgEnvelope envelope, ActorInstanceState draft,
@@ -48,11 +73,33 @@ internal sealed class EffectContracts
     {
         var ledger = draft.EffectLedger;
         var grants = _approvalActors.Contains(actor.Name);
-        var grantHash = envelope.Payload.GetValueOrDefault("payload_hash") as string;
-        var gate = $"gate:{envelope.Sender}:{grantHash}";
-        bool granted = grants && grantHash is not null && envelope.MsgType == ExternalIngressGuard.ApprovalGrantedMsgType &&
-            envelope.Target == actor.Name && envelope.Payload.GetValueOrDefault("role") as string == envelope.Sender &&
-            envelope.Payload.GetValueOrDefault(actor.KeyBy!.Name) as string == key && ledger.Contains(gate);
+        var grantHash = envelope.Payload.GetValueOrDefault("hash") as string;
+        string? matchedGate = null;
+        string? matchedGateRole = null;
+        bool granted = false;
+        if (grants && !string.IsNullOrEmpty(grantHash)
+            && _roleTasks.TryGetValue(envelope.MsgType, out var taskDecl)
+            && envelope.Target == actor.Name
+            && envelope.Payload.GetValueOrDefault("role") as string == envelope.Sender
+            && envelope.Payload.GetValueOrDefault(actor.KeyBy!.Name) as string == key)
+        {
+            var directGate = $"gate:{envelope.Sender}:{taskDecl.Name}:{grantHash}";
+            if (ledger.Contains(directGate))
+            {
+                matchedGate = directGate;
+                matchedGateRole = envelope.Sender;
+            }
+            else if (_escalatedFrom.TryGetValue(envelope.Sender, out var ancestors))
+            {
+                foreach (var srcRole in ancestors)
+                {
+                    var ancGate = $"gate:{srcRole}:{taskDecl.Name}:{grantHash}";
+                    if (ledger.Contains(ancGate)) { matchedGate = ancGate; matchedGateRole = srcRole; break; }
+                }
+            }
+            if (matchedGate is not null && taskDecl.AuthorizesWhen is not null)
+                granted = RoleTaskCodec.EvaluatesAuthorizesWhen(_spec, taskDecl, envelope.Payload);
+        }
         List<(EffectAssertion Rule, bool Triggered)>? observations = observer is null ? null : [];
         foreach (var call in outbox.OfType<InvokeIrreversibleToolOutbox>())
         {
@@ -85,7 +132,12 @@ internal sealed class EffectContracts
                 {
                     var approved = granted && args.GetValueOrDefault(actor.KeyBy!.Name) as string == key &&
                         Hash([operation, .. rule.Arguments.Select(a => args[a])]) == grantHash;
-                    var env = new Environment(args, approved ? envelope.Sender : null) { ["state"] = draft.Fields };
+                    HashSet<string>? approvedRoles = approved
+                        ? (matchedGateRole is not null && matchedGateRole != envelope.Sender
+                            ? new HashSet<string>(StringComparer.Ordinal) { envelope.Sender, matchedGateRole }
+                            : new HashSet<string>(StringComparer.Ordinal) { envelope.Sender })
+                        : null;
+                    var env = new Environment(args, approvedRoles) { ["state"] = draft.Fields };
                     try
                     {
                         var predicate = rule.Predicate!;
@@ -109,10 +161,11 @@ internal sealed class EffectContracts
                 observations?.Add((rule, triggered));
             }
         }
-        if (granted) ledger.Remove(gate);
+        if (matchedGate is not null) ledger.Remove(matchedGate);
         if (grants)
-            foreach (var request in outbox.OfType<RequestApprovalOutbox>())
-                ledger.Add($"gate:{request.RoleName}:{request.BoundHash}");
+            foreach (var request in outbox.OfType<RoleTaskOutbox>())
+                if (!string.IsNullOrEmpty(request.BoundHash) && _roleTasks.TryGetValue(request.TaskName, out var reqTask) && reqTask.AuthorizesWhen is not null)
+                    ledger.Add($"gate:{request.RoleName}:{request.TaskName}:{request.BoundHash}");
         if (observations is not null)
             foreach (var (rule, triggered) in observations) observer!(rule, triggered);
         return null;

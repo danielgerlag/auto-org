@@ -3,7 +3,7 @@ org BadPolicyViolation version "1.0.0" {
   msg WireRequested(wire_id: Id, amount_usd: Int)
   msg WireDone(wire_id: Id)
 
-  role RiskLead { sla: 1h on_timeout -> default_reject }
+  role RiskLead { sla: 1h on_timeout -> expire }
 
   tool WireApi {
     effect: external_irreversible

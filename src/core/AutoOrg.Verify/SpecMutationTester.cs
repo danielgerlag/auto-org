@@ -64,7 +64,7 @@ public static partial class SpecMutator
 {
     public const string DropRequire = "drop-require";
     public const string DropStashUntil = "drop-stash-until";
-    public const string DropRequestApproval = "drop-request-approval";
+    public const string DropAssignRoleTask = "drop-assign-role-task";
     public const string DropEmit = "drop-emit";
     public const string DropEscalate = "drop-escalate";
     public const string DropAssign = "drop-assign";
@@ -83,7 +83,7 @@ public static partial class SpecMutator
 
     public static readonly IReadOnlyList<string> AllOperators =
     [
-        DropRequire, DropStashUntil, DropRequestApproval, DropEmit, DropEscalate, DropAssign,
+        DropRequire, DropStashUntil, DropAssignRoleTask, DropEmit, DropEscalate, DropAssign,
         NegateIf, RelationalBoundary, RelationalInvert, SwapLogical, OffByOne,
         ChangeToolArgument, DuplicateToolCall, DropApprovalRequirement, ChangeApprovalPayload,
         StaleRevision, ChangeRecipient, ReorderActions
@@ -92,7 +92,7 @@ public static partial class SpecMutator
     public static string CoverageFor(string op) => op switch
     {
         ChangeToolArgument or DuplicateToolCall or ReorderActions => "effect",
-        DropRequestApproval or DropApprovalRequirement or ChangeApprovalPayload or StaleRevision => "approval-or-freshness",
+        DropAssignRoleTask or DropApprovalRequirement or ChangeApprovalPayload or StaleRevision => "approval-or-freshness",
         DropEmit or ChangeRecipient or DropEscalate => "delivery",
         _ => "actor-state"
     };
@@ -102,12 +102,12 @@ public static partial class SpecMutator
         ChangeToolArgument => "Use an effect predicate to compare committed outbox arguments with the authorized payload and final state.",
         DuplicateToolCall => "Use an at_most_once effect contract for the outbox operation and business key.",
         DropApprovalRequirement => "Exercise the missing-role case and assert the action requires every authorized role for this revision.",
-        ChangeApprovalPayload => "Compare the requested hash with the intended payload in an outbox test; check a returned approval matches the current revision.",
+        ChangeApprovalPayload => "Compare the requested hash with the intended payload in an outbox test; check a returned role task matches the current revision.",
         StaleRevision => "Exercise two distinct revisions and assert that a stale response cannot authorize the current action.",
         ChangeRecipient => "Assert delivery at the intended receiver and check the actual destination in an outbox test.",
         ReorderActions => "Check the dependent values and order in the committed outbox, not just the final actor state.",
         DropRequire or DropStashUntil => "Exercise the rejected input and add an actor-state invariant the guard protects.",
-        DropRequestApproval => "Check the approval request in the outbox and require progress on the approval path; a safety invariant may pass when the action never occurs.",
+        DropAssignRoleTask => "Check the role task assignment in the outbox and require progress on the role-task path; a safety invariant may pass when the action never occurs.",
         DropEmit => "Add a temporal (`eventually`) or invariant over the receiver's state, or check external delivery in an outbox test.",
         DropEscalate => "Exercise the escalation path and assert `escalated` under the conditions that require it.",
         DropAssign => "Assert the actor field's expected value or relationship.",
@@ -206,7 +206,7 @@ public static partial class SpecMutator
             {
                 RequireStmt => DropRequire,
                 StashUntilStmt => DropStashUntil,
-                RequestApprovalStmt => DropRequestApproval,
+                AssignRoleTaskStmt => DropAssignRoleTask,
                 EmitStmt => DropEmit,
                 EscalateStmt => DropEscalate,
                 AssignStmt => DropAssign,

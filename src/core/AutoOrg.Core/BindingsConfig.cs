@@ -83,10 +83,10 @@ public sealed record ServerBindingEntry(
     string? IngressHmacSecret = null,
     string? EgressWebhookUrl = null,
     string? EgressHmacSecret = null,
-    string? ApprovalMode = null,
-    string? ApprovalHmacSecret = null,
-    string? ApprovalWebhookUrl = null,
-    IReadOnlyDictionary<string, IReadOnlyList<string>>? ApprovalRolePrincipals = null,
+    string? RoleTaskMode = null,
+    string? RoleTaskHmacSecret = null,
+    string? RoleTaskWebhookUrl = null,
+    IReadOnlyDictionary<string, IReadOnlyList<string>>? RolePrincipals = null,
     string? AdminApiKey = null,
     string? OidcAuthority = null,
     string? OidcAudience = null,
@@ -364,11 +364,13 @@ public static class OrgBindingsLoader
             else if (section == "server")
             {
                 var rolePrincipals = new Dictionary<string, IReadOnlyList<string>>(StringComparer.Ordinal);
+                if (serverBinding?.RolePrincipals is { } existingPrincipals)
+                    foreach (var (rk, rv) in existingPrincipals) rolePrincipals[rk] = rv;
                 foreach (var (pk, pv) in currentProps)
                 {
-                    if (pk.StartsWith("approval_role.", StringComparison.Ordinal))
+                    if (pk.StartsWith("role_principal.", StringComparison.Ordinal))
                     {
-                        var roleName = pk["approval_role.".Length..];
+                        var roleName = pk["role_principal.".Length..];
                         var items = pv.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
                         if (items.Length > 0) rolePrincipals[roleName] = items;
                     }
@@ -388,10 +390,10 @@ public static class OrgBindingsLoader
                     IngressHmacSecret: currentProps.GetValueOrDefault("ingress_hmac_secret"),
                     EgressWebhookUrl: currentProps.GetValueOrDefault("egress_webhook_url"),
                     EgressHmacSecret: currentProps.GetValueOrDefault("egress_hmac_secret"),
-                    ApprovalMode: currentProps.GetValueOrDefault("approval_mode"),
-                    ApprovalHmacSecret: currentProps.GetValueOrDefault("approval_hmac_secret"),
-                    ApprovalWebhookUrl: currentProps.GetValueOrDefault("approval_webhook_url"),
-                    ApprovalRolePrincipals: rolePrincipals.Count > 0 ? rolePrincipals : null,
+                    RoleTaskMode: currentProps.GetValueOrDefault("role_task_mode"),
+                    RoleTaskHmacSecret: currentProps.GetValueOrDefault("role_task_hmac_secret"),
+                    RoleTaskWebhookUrl: currentProps.GetValueOrDefault("role_task_webhook_url"),
+                    RolePrincipals: rolePrincipals.Count > 0 ? rolePrincipals : null,
                     AdminApiKey: currentProps.GetValueOrDefault("admin_api_key"),
                     OidcAuthority: currentProps.GetValueOrDefault("oidc_authority"),
                     OidcAudience: currentProps.GetValueOrDefault("oidc_audience"),
@@ -403,6 +405,18 @@ public static class OrgBindingsLoader
                     AdminRole: currentProps.GetValueOrDefault("admin_role"),
                     ClusterForwardTimeoutSeconds: PositiveSeconds("cluster_forward_timeout_sec"),
                     OrleansResponseTimeoutSeconds: PositiveSeconds("orleans_response_timeout_sec"));
+            }
+            else if (section == "server.role_principals")
+            {
+                var merged = new Dictionary<string, IReadOnlyList<string>>(StringComparer.Ordinal);
+                if (serverBinding?.RolePrincipals is { } existingPrincipals)
+                    foreach (var (rk, rv) in existingPrincipals) merged[rk] = rv;
+                foreach (var (roleName, pv) in currentProps)
+                {
+                    var items = pv.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+                    if (items.Length > 0) merged[roleName] = items;
+                }
+                serverBinding = (serverBinding ?? new ServerBindingEntry()) with { RolePrincipals = merged.Count > 0 ? merged : null };
             }
             else if (section == "ingress")
             {

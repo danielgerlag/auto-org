@@ -28,4 +28,4 @@ url = "http://127.0.0.1:3000/mcp"
 timeout_sec = 15
 
 [server]
-approval_mode = "deferred"
+role_task_mode = "deferred"

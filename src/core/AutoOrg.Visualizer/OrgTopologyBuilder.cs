@@ -169,7 +169,7 @@ public static class OrgTopologyBuilder
         var rightColumn = new List<(string Id, string Kind, string Sub, Dictionary<string, object?> Meta)>();
         foreach (var r in spec.Roles)
         {
-            rightColumn.Add((r.Name, "role", $"Human Role · timeout->{r.TimeoutAction}", new Dictionary<string, object?>
+            rightColumn.Add((r.Name, "role", $"Role · timeout->{r.TimeoutAction}", new Dictionary<string, object?>
             {
                 ["timeoutAction"] = r.TimeoutAction,
                 ["escalateTarget"] = r.EscalateTarget
@@ -243,9 +243,9 @@ public static class OrgTopologyBuilder
                             foreach (var tgt in em.Targets)
                                 AddEdge(actor.Name, tgt, em.MsgType, tgt == "External" ? "external" : "message");
                             break;
-                        case RequestApprovalStmt:
+                        case AssignRoleTaskStmt rt:
                             foreach (var r in spec.Roles)
-                                AddEdge(actor.Name, r.Name, "request_approval", "governance");
+                                AddEdge(actor.Name, r.Name, $"assign {rt.TaskName}", "governance");
                             break;
                         case EscalateStmt esc:
                             AddEdge(actor.Name, esc.RoleName, "escalate", "governance");

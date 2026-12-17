@@ -17,49 +17,89 @@ public interface IOrgToolAdapter
         CancellationToken ct = default);
 }
 
-public sealed record HumanApprovalRequest(
+public sealed record RoleTaskRequest(
     string CorrelationId,
     string ActorName,
     string RoleName,
+    string TaskName,
     string BoundHash,
-    IReadOnlyDictionary<string, object?> ActorStateSnapshot,
+    IReadOnlyDictionary<string, object?> ContextArgs,
+    RoleTaskSchema? Schema = null,
     string ActorKey = "__singleton__",
     string? KeyField = null,
     string? EffectId = null,
-    DateTimeOffset? ExpiresAt = null)
+    DateTimeOffset? ExpiresAt = null,
+    IReadOnlyDictionary<string, object?>? ActorStateSnapshot = null)
 {
     /// <summary>
-    /// Stable identity of this gate: the outbox effect id when known, otherwise a digest of the gate tuple.
+    /// Stable identity of this role task gate: the outbox effect id when known, otherwise a digest of the tuple.
     /// Redelivery of the same outbox effect yields the same id.
     /// </summary>
     public string GateId => !string.IsNullOrWhiteSpace(EffectId)
         ? EffectId
-        : "gate_" + ActorStateCodec.Digest("autoorg.gate.v1", CorrelationId, ActorName, ActorKey, RoleName, BoundHash)[..32];
+        : "rt_" + ActorStateCodec.Digest("autoorg.role_task.gate.v1", CorrelationId, ActorName, ActorKey, RoleName, TaskName, BoundHash)[..32];
 }
 
-public sealed record HumanApprovalDecision(bool Approved, string PrincipalId, string Reason)
+public sealed record RoleTaskResponse(
+    IReadOnlyDictionary<string, object?> Response,
+    string PrincipalId,
+    bool TimedOut = false,
+    string? Reason = null)
 {
     /// <summary>
-    /// The gate was recorded for a later signed decision. The actor stays parked;
-    /// this is not a rejection and does not inject <c>ApprovalGranted</c>.
+    /// The task was recorded for a later signed response. The actor stays parked;
+    /// this is not a timeout and does not deliver a response envelope yet.
     /// </summary>
     public bool Parked { get; init; }
 
     /// <summary>
-    /// The role that ultimately resolved the gate (may differ from the requested role after an SLA escalation).
+    /// The role that ultimately resolved the task (may differ from the requested role after an SLA escalation).
     /// </summary>
     public string? ResolvedRole { get; init; }
 }
 
-public interface IHumanApprovalHandler
+public interface IRoleTaskHandler
 {
-    Task<HumanApprovalDecision> RequestApprovalAsync(HumanApprovalRequest request, CancellationToken ct = default);
+    Task<RoleTaskResponse> AssignRoleTaskAsync(RoleTaskRequest request, CancellationToken ct = default);
 }
 
-public sealed class AutoApproveHumanHandler(string principal = "auto-approver@local") : IHumanApprovalHandler
+public sealed class AutoRespondRoleTaskHandler(
+    OrgSpec? spec = null,
+    bool preferAuthorize = true,
+    string principal = "auto-responder@local") : IRoleTaskHandler
 {
-    public Task<HumanApprovalDecision> RequestApprovalAsync(HumanApprovalRequest request, CancellationToken ct = default)
-        => Task.FromResult(new HumanApprovalDecision(true, principal, $"Auto-approved {request.RoleName} for {request.CorrelationId}"));
+    public Task<RoleTaskResponse> AssignRoleTaskAsync(RoleTaskRequest request, CancellationToken ct = default)
+    {
+        Dictionary<string, object?> response;
+        if (spec is not null && spec.RoleTaskDecls.FirstOrDefault(t => t.Name == request.TaskName) is { } taskDecl)
+        {
+            response = RoleTaskCodec.BuildDefaultResponse(spec, taskDecl, preferAuthorize);
+        }
+        else if (request.Schema is { } schema)
+        {
+            response = new Dictionary<string, object?>(StringComparer.Ordinal);
+            foreach (var f in schema.ResponseFields)
+            {
+                if (f.Optional && f.DefaultValue is not null)
+                    response[f.Name] = f.DefaultValue;
+                else
+                    response[f.Name] = f.Type switch
+                    {
+                        "Bool" => preferAuthorize,
+                        "Int" => preferAuthorize ? 1 : 0,
+                        "Float" => preferAuthorize ? 1.0 : 0.0,
+                        "Str" => "auto",
+                        _ when f.Options is { Count: > 0 } opts => preferAuthorize ? opts[0] : opts[^1],
+                        _ => "auto"
+                    };
+            }
+        }
+        else
+        {
+            response = new Dictionary<string, object?>(StringComparer.Ordinal) { ["approved"] = preferAuthorize };
+        }
+        return Task.FromResult(new RoleTaskResponse(response, principal, TimedOut: false, Reason: $"Auto-responded {request.RoleName}.{request.TaskName} for {request.CorrelationId}"));
+    }
 }
 
 public sealed record OrgPayloadPreset(
@@ -79,7 +119,7 @@ public interface IOrgToolModule
 {
     IReadOnlyList<IOrgToolAdapter> CreateTools(IReadOnlyDictionary<string, string> options);
     IOrgExternDispatcher? CreateExterns(IReadOnlyDictionary<string, string> options) => null;
-    IHumanApprovalHandler? CreateApprovalHandler(IReadOnlyDictionary<string, string> options) => null;
+    IRoleTaskHandler? CreateRoleTaskHandler(IReadOnlyDictionary<string, string> options) => null;
     IReadOnlyList<OrgPayloadPreset> GetPresets(IReadOnlyDictionary<string, string> options) => [];
     Task<Dictionary<string, object?>> PrepareInboundPayloadAsync(
         string msgType,

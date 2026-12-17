@@ -47,7 +47,7 @@ public sealed class OrleansActorRecord
     [Id(4)] public List<string> Escalations { get; set; } = [];
     [Id(5)] public List<OrleansEnvelopeDto> StashedEnvelopes { get; set; } = [];
     [Id(6)] public string? ActiveBundleJson { get; set; }
-    [Id(7)] public Dictionary<string, string> ResolvedApprovalGates { get; set; } = new(StringComparer.Ordinal);
+    [Id(7)] public Dictionary<string, string> ResolvedRoleTaskGates { get; set; } = new(StringComparer.Ordinal);
     [Id(8)] public long ReminderTickSeq { get; set; }
     [Id(9)] public List<PendingOutboxItemDto> DeadOutbox { get; set; } = [];
     [Id(10)] public HashSet<string> EffectLedger { get; set; } = new(StringComparer.Ordinal);
@@ -72,7 +72,7 @@ public interface IOrgActorGrain : IGrainWithStringKey
     [AlwaysInterleave] Task<int> FlushPendingOutboxAsync();
     Task<OrleansActorRecord> InspectStateAsync();
     Task TriggerReminderForTestAsync(string reminderName);
-    Task ResolveSlaTimeoutAsync(string roleName, string correlationId, string boundHash);
+    Task ResolveSlaTimeoutAsync(string roleName, string taskName, string correlationId, string boundHash);
     Task<bool> MigrateStateAsync(string nextBundleJson, ProofPolicy proofPolicy = ProofPolicy.DevBfs);
 }
 
@@ -99,9 +99,20 @@ public static class OrleansWire
     /// <summary>A payload entering the grain: declared types restored, and rejected when they can't hold it.</summary>
     /// <exception cref="OrgValueTypeException">A declared `Int` field holds something other than a 32-bit integer.</exception>
     public static Dictionary<string, object?> DecodePayload(OrgSpec spec, string msgType, Dictionary<string, string> payloadJson)
-        => spec.Messages.FirstOrDefault(m => m.Name == msgType) is { } msg
-            ? OrgValueTypes.CoercePayload(Decode(payloadJson), msg)
-            : Decode(payloadJson);
+    {
+        if (spec.Messages.FirstOrDefault(m => m.Name == msgType) is { } msg)
+            return OrgValueTypes.CoercePayload(Decode(payloadJson), msg);
+        if (spec.RoleTaskDecls.FirstOrDefault(rt => rt.Name == msgType) is { } rt)
+        {
+            var raw = Decode(payloadJson);
+            var coerced = OrgValueTypes.CoerceFields(raw, rt.ResponseFields.Select(f => (f.Name, f.TypeName)));
+            foreach (var f in rt.ResponseFields)
+                if (f.TypeName == "Int" && coerced.TryGetValue(f.Name, out var v) && v is not (null or int))
+                    throw new OrgValueTypeException(rt.Name, f.Name, f.TypeName, v);
+            return coerced;
+        }
+        return Decode(payloadJson);
+    }
 
     /// <summary>
     /// A payload the grain already persisted (a stashed envelope): types restored without rejecting, so one stored
@@ -110,7 +121,9 @@ public static class OrleansWire
     public static Dictionary<string, object?> DecodeStoredPayload(OrgSpec spec, string msgType, Dictionary<string, string> payloadJson)
         => spec.Messages.FirstOrDefault(m => m.Name == msgType) is { } msg
             ? OrgValueTypes.CoerceFields(Decode(payloadJson), msg.Fields)
-            : Decode(payloadJson);
+            : spec.RoleTaskDecls.FirstOrDefault(rt => rt.Name == msgType) is { } rt
+                ? OrgValueTypes.CoerceFields(Decode(payloadJson), rt.ResponseFields.Select(f => (f.Name, f.TypeName)))
+                : Decode(payloadJson);
 }
 
 public static class OrleansOrgRouter
@@ -125,13 +138,13 @@ public static class OrleansOrgRouter
     }
 
     public static Task ResolveSlaTimeoutAsync(
-        IGrainFactory grains, ActorDecl actor, string entityKey, string roleName, string correlationId, string boundHash)
+        IGrainFactory grains, ActorDecl actor, string entityKey, string roleName, string taskName, string correlationId, string boundHash)
     {
         if (actor.IsStateless) return Task.CompletedTask;
         var grain = actor.IsReentrant
             ? (IOrgActorGrain)grains.GetGrain<IOrgReentrantActorGrain>($"{actor.Name}::{entityKey}")
             : grains.GetGrain<IOrgActorGrain>($"{actor.Name}::{entityKey}");
-        return grain.ResolveSlaTimeoutAsync(roleName, correlationId, boundHash);
+        return grain.ResolveSlaTimeoutAsync(roleName, taskName, correlationId, boundHash);
     }
 
     public static Task<OrleansCommitResult> CommitAsync(IGrainFactory grains, ActorDecl actor, string entityKey, OrleansEnvelopeDto dto)
@@ -273,7 +286,7 @@ public abstract class OrgActorGrainBase(
         Escalations = [.. src.Escalations],
         StashedEnvelopes = [.. src.StashedEnvelopes],
         ActiveBundleJson = src.ActiveBundleJson,
-        ResolvedApprovalGates = new Dictionary<string, string>(src.ResolvedApprovalGates, StringComparer.Ordinal),
+        ResolvedRoleTaskGates = new Dictionary<string, string>(src.ResolvedRoleTaskGates, StringComparer.Ordinal),
         DeadOutbox = [.. src.DeadOutbox],
         ReminderTickSeq = src.ReminderTickSeq
     };
@@ -329,17 +342,17 @@ public abstract class OrgActorGrainBase(
             decodedPayload,
             dto.InboxRootEnvelopeId);
 
-        string? approvalGateId = null;
-        if (dto.MsgType == "ApprovalGranted"
-            && env.Payload.TryGetValue("role", out var gateRole) && gateRole is not null
-            && env.Payload.TryGetValue("payload_hash", out var gateHash) && gateHash is not null)
+        string? roleTaskGateId = null;
+        if (_activeBundle.Spec.RoleTaskDecls.Any(rt => rt.Name == dto.MsgType)
+            && env.Payload.TryGetValue("role", out var gateRole) && gateRole is not null)
         {
-            approvalGateId = $"sla:{gateRole}:{dto.CorrelationId}:{gateHash}";
+            var gateHash = env.Payload.GetValueOrDefault("hash")?.ToString() ?? "";
+            roleTaskGateId = $"sla:{gateRole}:{dto.MsgType}:{dto.CorrelationId}:{gateHash}";
         }
 
         StepOutcome step;
         bool hasPendingOutbox = false;
-        bool approvalGateExpired = false;
+        bool roleTaskGateExpired = false;
         List<PendingOutboxItemDto> committedOutbox = [];
 
         // Coordinate snapshot-to-commit evaluation under _stateLock so concurrent [Reentrant] turns
@@ -349,12 +362,12 @@ public abstract class OrgActorGrainBase(
         var lockHeld = true;
         try
         {
-            if (approvalGateId is not null
-                && storage.State.ResolvedApprovalGates.TryGetValue(approvalGateId, out var resolved)
+            if (roleTaskGateId is not null
+                && storage.State.ResolvedRoleTaskGates.TryGetValue(roleTaskGateId, out var resolved)
                 && string.Equals(resolved, "TIMED_OUT", StringComparison.Ordinal))
             {
-                approvalGateExpired = true;
-                step = new GuardBlocked("ApprovalGateExpired");
+                roleTaskGateExpired = true;
+                step = new GuardBlocked("RoleTaskGateExpired");
             }
             else
             {
@@ -414,8 +427,8 @@ public abstract class OrgActorGrainBase(
                             storage.State.EffectLedger = committed.NewState.EffectLedger;
                             storage.State.StashedEnvelopes = committed.NewState.StashedEnvelopes.Select(ToEnvelopeDto).ToList();
                             storage.State.PendingOutbox.AddRange(newOutboxItems);
-                            if (approvalGateId is not null)
-                                storage.State.ResolvedApprovalGates[approvalGateId] = "APPROVED";
+                            if (roleTaskGateId is not null)
+                                storage.State.ResolvedRoleTaskGates[roleTaskGateId] = "RESPONDED";
                             await PersistStateOrRestoreAsync(before);
                             hasPendingOutbox = storage.State.PendingOutbox.Count > 0;
                             committedOutbox = newOutboxItems;
@@ -429,10 +442,10 @@ public abstract class OrgActorGrainBase(
             if (lockHeld) _stateLock.Release();
         }
 
-        if (approvalGateExpired)
+        if (roleTaskGateExpired)
         {
-            await effectHost.OnTurnExecutedAsync(dto.CorrelationId, actorName, entityKey, dto.MsgType, "ApprovalGateExpired");
-            return new OrleansCommitResult { Outcome = "ApprovalGateExpired" };
+            await effectHost.OnTurnExecutedAsync(dto.CorrelationId, actorName, entityKey, dto.MsgType, "RoleTaskGateExpired");
+            return new OrleansCommitResult { Outcome = "RoleTaskGateExpired" };
         }
 
         await effectHost.OnTurnExecutedAsync(dto.CorrelationId, actorName, entityKey, dto.MsgType, step.GetType().Name);
@@ -456,22 +469,22 @@ public abstract class OrgActorGrainBase(
                 return new OrleansCommitResult { Outcome = "Stashed" };
 
             case Committed committed:
-                // Cancel matching SLA reminder when an ApprovalGranted commits!
-                if (approvalGateId is not null)
+                // Cancel matching SLA reminder when a role_task response commits!
+                if (roleTaskGateId is not null)
                 {
-                    var rem = await reminderRegistry.GetReminder(this.GetGrainId(), approvalGateId);
+                    var rem = await reminderRegistry.GetReminder(this.GetGrainId(), roleTaskGateId);
                     if (rem is not null)
                         await reminderRegistry.UnregisterReminder(this.GetGrainId(), rem);
                 }
 
-                // Register real Orleans SLA Reminders for any human `request_approval` outbox items!
-                foreach (var req in committed.Outbox.OfType<RequestApprovalOutbox>())
+                // Register real Orleans SLA Reminders for any `assign` role_task outbox items!
+                foreach (var req in committed.Outbox.OfType<RoleTaskOutbox>())
                 {
                     var roleDecl = _activeBundle.Spec.Roles.FirstOrDefault(r => r.Name == req.RoleName);
                     var slaDue = ParseSlaDuration(roleDecl?.SlaDuration);
                     await reminderRegistry.RegisterOrUpdateReminder(
                         this.GetGrainId(),
-                        reminderName: $"sla:{req.RoleName}:{dto.CorrelationId}:{req.BoundHash}",
+                        reminderName: $"sla:{req.RoleName}:{req.TaskName}:{dto.CorrelationId}:{req.BoundHash}",
                         dueTime: slaDue,
                         period: slaDue);
                 }
@@ -784,11 +797,12 @@ public abstract class OrgActorGrainBase(
 
         if (reminderName.StartsWith("sla:", StringComparison.Ordinal))
         {
-            var parts = reminderName.Split(':', 4);
+            var parts = reminderName.Split(':', 5);
             var roleName = parts.Length > 1 ? parts[1] : "UnknownRole";
-            var corrId = parts.Length > 2 ? parts[2] : "";
-            var boundHash = parts.Length > 3 ? parts[3] : "";
-            await ResolveSlaTimeoutCoreAsync(reminderName, roleName, corrId, boundHash, notifyEffectHost: true);
+            var taskName = parts.Length > 2 ? parts[2] : "";
+            var corrId = parts.Length > 3 ? parts[3] : "";
+            var boundHash = parts.Length > 4 ? parts[4] : "";
+            await ResolveSlaTimeoutCoreAsync(reminderName, roleName, taskName, corrId, boundHash, notifyEffectHost: true);
             return;
         }
 
@@ -865,14 +879,14 @@ public abstract class OrgActorGrainBase(
     public Task TriggerReminderForTestAsync(string reminderName)
         => ReceiveReminder(reminderName, default);
 
-    public Task ResolveSlaTimeoutAsync(string roleName, string correlationId, string boundHash)
-        => ResolveSlaTimeoutCoreAsync($"sla:{roleName}:{correlationId}:{boundHash}", roleName, correlationId, boundHash, notifyEffectHost: false);
+    public Task ResolveSlaTimeoutAsync(string roleName, string taskName, string correlationId, string boundHash)
+        => ResolveSlaTimeoutCoreAsync($"sla:{roleName}:{taskName}:{correlationId}:{boundHash}", roleName, taskName, correlationId, boundHash, notifyEffectHost: false);
 
     private async Task ResolveSlaTimeoutCoreAsync(
-        string reminderName, string roleName, string corrId, string boundHash, bool notifyEffectHost)
+        string reminderName, string roleName, string taskName, string corrId, string boundHash, bool notifyEffectHost)
     {
-        // Mutual exclusion with ApprovalGranted & idempotency across duplicate reminder ticks / silo failover
-        if (storage.State.ResolvedApprovalGates.ContainsKey(reminderName))
+        // Mutual exclusion with role_task response & idempotency across duplicate reminder ticks / silo failover
+        if (storage.State.ResolvedRoleTaskGates.ContainsKey(reminderName))
         {
             var stale = await reminderRegistry.GetReminder(this.GetGrainId(), reminderName);
             if (stale is not null)
@@ -880,22 +894,22 @@ public abstract class OrgActorGrainBase(
             return;
         }
 
-        var (actorName, entityKey, _) = ResolveIdentity();
+        var (actorName, entityKey, decl) = ResolveIdentity();
         var role = _activeBundle.Spec.Roles.FirstOrDefault(r => r.Name == roleName);
         var escalateTarget = role?.TimeoutAction == "escalate" && !string.IsNullOrWhiteSpace(role.EscalateTarget)
             ? role.EscalateTarget
             : null;
         var outcome = escalateTarget is not null
             ? $"sla_escalated->{escalateTarget}"
-            : "sla_default_reject";
+            : "sla_expired";
 
         await _stateLock.WaitAsync();
         try
         {
-            if (storage.State.ResolvedApprovalGates.ContainsKey(reminderName))
+            if (storage.State.ResolvedRoleTaskGates.ContainsKey(reminderName))
                 return;
             var before = CloneRecord(storage.State);
-            storage.State.ResolvedApprovalGates[reminderName] = "TIMED_OUT";
+            storage.State.ResolvedRoleTaskGates[reminderName] = "TIMED_OUT";
             storage.State.Escalations.Add($"{roleName}:{outcome}");
             await PersistStateOrRestoreAsync(before);
         }
@@ -903,8 +917,8 @@ public abstract class OrgActorGrainBase(
 
         if (escalateTarget is not null && !string.Equals(escalateTarget, roleName, StringComparison.Ordinal))
         {
-            var nextReminder = $"sla:{escalateTarget}:{corrId}:{boundHash}";
-            if (!storage.State.ResolvedApprovalGates.ContainsKey(nextReminder))
+            var nextReminder = $"sla:{escalateTarget}:{taskName}:{corrId}:{boundHash}";
+            if (!storage.State.ResolvedRoleTaskGates.ContainsKey(nextReminder))
             {
                 var nextRole = _activeBundle.Spec.Roles.FirstOrDefault(r => r.Name == escalateTarget);
                 var nextDue = ParseSlaDuration(nextRole?.SlaDuration);
@@ -913,6 +927,23 @@ public abstract class OrgActorGrainBase(
                     reminderName: nextReminder,
                     dueTime: nextDue,
                     period: nextDue);
+            }
+        }
+        else if (!string.IsNullOrEmpty(taskName))
+        {
+            var timeoutMsgType = OrgStepKernel.RoleTaskTimeoutMsgType(taskName);
+            if (decl.Handlers.Any(h => h.HandlerKind == "role_task_timeout" && h.MsgType == timeoutMsgType))
+            {
+                var tp = RoleTaskCodec.MaterializeTimeoutPayload(decl, entityKey, roleName, taskName, boundHash);
+                await ReceiveEnvelopeAsync(new OrleansEnvelopeDto
+                {
+                    EnvelopeId = $"rtto_{ActorStateCodec.Digest("autoorg.rtto.v1", corrId, actorName, entityKey, roleName, taskName, boundHash)[..24]}",
+                    CorrelationId = string.IsNullOrWhiteSpace(corrId) ? entityKey : corrId,
+                    Sender = OrgStepKernel.RoleTaskTimeoutSender,
+                    Target = actorName,
+                    MsgType = timeoutMsgType,
+                    PayloadJson = SerializeFields(tp)
+                });
             }
         }
 
@@ -1000,14 +1031,13 @@ public abstract class OrgActorGrainBase(
             ArgsJson = SerializeFields(em.Payload),
             CorrelationId = correlationId
         },
-        RequestApprovalOutbox ra => new PendingOutboxItemDto
+        RoleTaskOutbox rt => new PendingOutboxItemDto
         {
-            Kind = "request_approval",
-            // Stable per gate so a re-flushed item parks the same approval request.
-            IdempotencyKey = $"approval:{sourceEnvelopeId}:{ordinal}",
-            TargetOrTool = ra.RoleName,
-            OpOrMsgType = ra.BoundHash,
-            ArgsJson = SerializeFields(stateFields),
+            Kind = "assign_role_task",
+            IdempotencyKey = $"roletask:{sourceEnvelopeId}:{ordinal}",
+            TargetOrTool = rt.RoleName,
+            OpOrMsgType = $"{rt.TaskName}|{rt.BoundHash}",
+            ArgsJson = SerializeFields(rt.ContextArgs.ToDictionary(k => k.Key, k => k.Value, StringComparer.Ordinal)),
             CorrelationId = correlationId
         },
         AppendMemoryOutbox am => new PendingOutboxItemDto
@@ -1154,10 +1184,12 @@ public sealed class OrgStatelessWorkerGrain(
         AppendMemoryOutbox am => new PendingOutboxItemDto { Kind = "append_memory", TargetOrTool = am.MemoryName, OpOrMsgType = am.Entry, CorrelationId = correlationId },
         CurateMemoryOutbox cm => new PendingOutboxItemDto { Kind = "curate_memory", TargetOrTool = cm.MemoryName, OpOrMsgType = cm.Entry, CorrelationId = correlationId },
         EscalateOutbox esc => new PendingOutboxItemDto { Kind = "escalate", TargetOrTool = esc.RoleName, OpOrMsgType = esc.Reason, CorrelationId = correlationId },
-        RequestApprovalOutbox ra => new PendingOutboxItemDto
+        RoleTaskOutbox rt => new PendingOutboxItemDto
         {
-            Kind = "request_approval", IdempotencyKey = $"approval:{sourceEnvelopeId}:{ordinal}",
-            TargetOrTool = ra.RoleName, OpOrMsgType = ra.BoundHash, CorrelationId = correlationId
+            Kind = "assign_role_task", IdempotencyKey = $"roletask:{sourceEnvelopeId}:{ordinal}",
+            TargetOrTool = rt.RoleName, OpOrMsgType = $"{rt.TaskName}|{rt.BoundHash}",
+            ArgsJson = rt.ContextArgs.ToDictionary(k => k.Key, k => System.Text.Json.JsonSerializer.Serialize(k.Value), StringComparer.Ordinal),
+            CorrelationId = correlationId
         },
         _ => throw new NotSupportedException(eff.GetType().Name)
     };

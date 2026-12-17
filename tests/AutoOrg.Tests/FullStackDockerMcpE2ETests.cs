@@ -117,7 +117,7 @@ public sealed class FullStackDockerMcpE2ETests
             var smallId = $"SM-NET-{runId}";
             var entId = $"ENT-NET-{runId}";
 
-            await using (var engine = new OrgFabricEngine(bundle, ProofPolicy.StrictFormal, cfg, [], new AutoApproveHumanHandler("mgr@acme.test"), proofTrust: ReverifyTrust))
+            await using (var engine = new OrgFabricEngine(bundle, ProofPolicy.StrictFormal, cfg, [], new AutoRespondRoleTaskHandler(principal: "mgr@acme.test"), proofTrust: ReverifyTrust))
             {
                 // Exercise Azurite Table KV + Blob Artifact + Postgres pgvector
                 engine.Memory.SeedKeyValue("OrderNotes", $"note/{runId}", "azurite-table-ok");
@@ -169,7 +169,7 @@ public sealed class FullStackDockerMcpE2ETests
             }
 
             // Verify fresh engine hydrates Postgres actor states and deduplicates replay of smallId!
-            await using (var engine2 = new OrgFabricEngine(bundle, ProofPolicy.StrictFormal, cfg, [], new AutoApproveHumanHandler(), proofTrust: ReverifyTrust))
+            await using (var engine2 = new OrgFabricEngine(bundle, ProofPolicy.StrictFormal, cfg, [], new AutoRespondRoleTaskHandler(), proofTrust: ReverifyTrust))
             {
                 var st = engine2.GetActorState("OrderActor", entId);
                 Assert.NotNull(st);
@@ -411,7 +411,7 @@ public sealed class FullStackDockerMcpE2ETests
                 });
             }
 
-            await using (var engine = new OrgFabricEngine(bundle, ProofPolicy.StrictFormal, cfg, [], new AutoApproveHumanHandler("mgr@maf.test"), proofTrust: ReverifyTrust))
+            await using (var engine = new OrgFabricEngine(bundle, ProofPolicy.StrictFormal, cfg, [], new AutoRespondRoleTaskHandler(principal: "mgr@maf.test"), proofTrust: ReverifyTrust))
             {
                 WireMafTriageAgent(engine);
                 engine.Memory.SeedCanonical("OrderContracts", $"MAF MSA {runId}");
@@ -443,7 +443,7 @@ public sealed class FullStackDockerMcpE2ETests
             }
 
             // Restart a fresh MAF OrgFabricEngine -> verify serialized MAF AgentSession thread persisted in Postgres!
-            await using (var engine2 = new OrgFabricEngine(bundle, ProofPolicy.StrictFormal, cfg, [], new AutoApproveHumanHandler(), proofTrust: ReverifyTrust))
+            await using (var engine2 = new OrgFabricEngine(bundle, ProofPolicy.StrictFormal, cfg, [], new AutoRespondRoleTaskHandler(), proofTrust: ReverifyTrust))
             {
                 Assert.Contains(entId, engine2.Threads.ListThreadKeys("TriageAgent"));
                 Assert.NotNull(await engine2.Threads.LoadAsync("TriageAgent", entId));

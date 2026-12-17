@@ -3,7 +3,11 @@ org ScaleOrderMesh version "1.0.0" {
   msg OrderPlaced(order_id: Id, amount_usd: Int, qty: Int)
   msg ReserveStock(order_id: Id, amount_usd: Int, qty: Int)
   msg ChargeOrder(order_id: Id, amount_usd: Int)
-  msg ApprovalGranted(order_id: Id, role: Str, payload_hash: Hash)
+  role_task ApprovePayment(order_id: Id, amount_usd: Int) {
+    prompt: "Approve payment capture over $500"
+    response { approved: Bool }
+    authorizes when approved
+  }
   msg ShipOrder(order_id: Id, amount_usd: Int)
   msg RecordSale(order_id: Id, amount_usd: Int)
   msg OrderCompleted(order_id: Id, amount_usd: Int)
@@ -27,7 +31,7 @@ org ScaleOrderMesh version "1.0.0" {
   }
 
   role FinanceLead {
-    sla: 30m on_timeout -> default_reject
+    sla: 30m on_timeout -> expire
   }
 
   decision PaymentPolicy(amount_usd: Int) -> Str by table(first) {
@@ -91,12 +95,12 @@ org ScaleOrderMesh version "1.0.0" {
         call PaymentApi.capture(c.order_id, c.amount_usd)
         emit ShipOrder(c.order_id, c.amount_usd) -> FulfillmentActor
       } else {
-        request_approval {FinanceLead} on_hash c.order_id
+        assign ApprovePayment(c.order_id, c.amount_usd) -> {FinanceLead} on_hash c.order_id
       }
     }
 
-    on sig: ApprovalGranted from FinanceLead {
-      require !charged
+    on sig: ApprovePayment from FinanceLead {
+      require !charged && sig.approved
       approvals += sig.role
       if {FinanceLead} subset_of approvals {
         charged = true

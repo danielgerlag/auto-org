@@ -48,7 +48,7 @@ public sealed class CopilotSdkBindingTests
             org CopilotOrg version "1.0.0" {
               msg Task(id: Id)
               msg Done(id: Id)
-              role Lead { sla: 1h on_timeout -> default_reject }
+              role Lead { sla: 1h on_timeout -> expire }
               agent Coder {
                 harness { model: tier("coder"), max_turns: 2 }
                 tools: []
@@ -128,7 +128,7 @@ public sealed class CopilotSdkBindingTests
         var runtimeCfg = new OrgRuntimeConfig(
             ModelTiers: new Dictionary<string, ModelTierBinding> { ["coder"] = tier },
             DecisionTiers: new Dictionary<string, DecisionTierBinding>());
-        await using var engine = new OrgFabricEngine(bundle, ProofPolicy.UnsafeUnverified, runtimeCfg, [], new AutoApproveHumanHandler());
+        await using var engine = new OrgFabricEngine(bundle, ProofPolicy.UnsafeUnverified, runtimeCfg, [], new AutoRespondRoleTaskHandler());
         Assert.NotNull(engine.ActiveBundle);
 
         // 3. Token budget (max_tokens) cancels runaway session immediately via AssistantUsageEvent!

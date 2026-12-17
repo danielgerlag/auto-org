@@ -49,38 +49,38 @@ test('Orleans distinguishes unknown batch counts from zero and shows only report
   assert.match((await page(api, 'cluster')).text, /Membership unavailable/);
 });
 
-test('control approval links target the owning org; aggregate load is not compared to a per-org limit', async () => {
+test('control role task links target the owning org; aggregate load is not compared to a per-org limit', async () => {
   let pending = [{ orgId: 'b' }, { orgId: 'b' }];
   const reads = [];
   const api = {
     info: { mode: 'control' },
-    has: cap => ['approvals', 'health'].includes(cap),
+    has: cap => ['roleTasks', 'health'].includes(cap),
     health: async () => ({ ok: true, ingress: { inflight: 8, maxInflight: 5 } }),
     get: async path => { reads.push(path); return { pending }; },
   };
   const overview = await page(api, 'overview', [{ id: 'a' }, { id: 'b' }]);
-  assert.match(overview.text, /b · 2 pending approvals/);
+  assert.match(overview.text, /b · 2 pending role tasks/);
   assert.equal(overview.links.at(-1), '#inbox?org=b');
   assert.doesNotMatch(overview.text, /Ingress at capacity/);
   pending = [];
-  const resolved = { eventType: 'approval_resolved', orgId: 'b' };
+  const resolved = { eventType: 'role_task_resolved', orgId: 'b' };
   await overview.update([resolved, resolved, { eventType: 'packet' }]);
-  assert.deepEqual(reads, ['/v1/approvals/pending', '/v1/approvals/pending']);
-  assert.match(overview.text, /No pending approvals/);
+  assert.deepEqual(reads, ['/v1/role-tasks/pending', '/v1/role-tasks/pending']);
+  assert.match(overview.text, /No pending role tasks/);
   assert.doesNotMatch(overview.text, /b · 2 pending/);
 });
 
 test('visualizer uses bootstrap for activity without probing host-only endpoints', async () => {
   const api = {
     info: { runtime: 'Python', mode: 'visualizer' },
-    has: cap => ['approvals', 'bootstrap', 'flights', 'memories'].includes(cap),
+    has: cap => ['roleTasks', 'bootstrap', 'flights', 'memories'].includes(cap),
     snapshot: async () => ({
-      topology: { nodes: [{}, {}] }, flights: [{}], pendingApprovals: [],
+      topology: { nodes: [{}, {}] }, flights: [{}], pendingRoleTasks: [],
       memories: { notes: { staged: [{}] } },
     }),
   };
   const overview = await page(api, 'overview', [{ id: 'local' }]);
-  assert.match(overview.text, /Map nodes 2 Recorded flights 1 Pending approvals 0 Staged proposals 1/);
+  assert.match(overview.text, /Map nodes 2 Recorded flights 1 Pending role tasks 0 Staged proposals 1/);
   assert.match(overview.text, /Staged memory proposals · 1/);
   assert.ok(overview.links.includes('#flights?org=local'));
 });

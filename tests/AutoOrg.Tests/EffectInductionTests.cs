@@ -14,7 +14,7 @@ public sealed class EffectInductionTests
         org Payments version "1.0.0" {
           msg Pay(id: Id, amount: Int, other: Id)
           msg Reset(id: Id)
-          role Manager { sla: 4h on_timeout -> default_reject }
+          role Manager { sla: 4h on_timeout -> expire }
           tool Bank { effect: external_irreversible op pay(id: Id, amount: Int) -> Str }
           actor Gate keyed_by(id: Id) {
             state { total: Int = 0 paid: Bool = false }

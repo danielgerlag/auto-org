@@ -29,11 +29,11 @@ public sealed class AorgLspServer(Stream input, Stream output)
         "org", "lib", "import", "version", "enum", "msg", "tool", "effect", "op",
         "memory", "memory_group", "classification", "judge", "noul", "choice", "score",
         "decision", "by", "table", "utility", "protocol", "when", "tunable",
-        "role", "sla", "on_timeout", "default_reject", "escalate",
+        "role", "role_task", "prompt", "response", "optional", "authorizes", "sla", "on_timeout", "expire", "escalate",
         "agent", "thread_by", "harness", "private_memory", "memory_groups", "tools", "decisions",
         "receives", "emits", "escalates_to", "directive", "skills", "skill",
-        "actor", "keyed_by", "state", "on", "from", "require", "stash_until",
-        "let", "decide", "call", "emit", "append", "curate", "request_approval", "on_hash",
+        "actor", "keyed_by", "state", "on", "timeout", "from", "require", "stash_until",
+        "let", "decide", "call", "emit", "append", "curate", "assign", "on_hash",
         "policy", "deny", "extern", "fn", "ensures", "verify", "bounds", "world_emit", "fair", "optional", "invariant", "temporal", "always", "forall", "implies",
         "at_most_once", "approved_by", "effect_hash",
         "whenever", "eventually", "within", "steps", "decreases", "under", "fair_delivery", "must_be_preceded_by", "matching",
@@ -475,11 +475,11 @@ public sealed class AorgLspServer(Stream input, Stream output)
                 continue;
             }
 
-            // Role SLA badge on `request_approval ...`
-            var appMatch = Regex.Match(raw, @"\brequest_approval\b.*\brole\s*:\s*([A-Za-z_][A-Za-z0-9_]*)");
-            if (appMatch.Success && roleInfo.TryGetValue(appMatch.Groups[1].Value, out var rInfo))
+            // Role SLA badge on `assign <Task>(...) -> {Role}`
+            var rtMatch = Regex.Match(raw, @"\bassign\b.*->\s*\{?\s*([A-Za-z_][A-Za-z0-9_]*)");
+            if (rtMatch.Success && roleInfo.TryGetValue(rtMatch.Groups[1].Value, out var rInfo))
             {
-                hints.Add(new { line = i, character = raw.Length, label = $"  ⏱ {rInfo}", tooltip = $"Approval gate for role {appMatch.Groups[1].Value}" });
+                hints.Add(new { line = i, character = raw.Length, label = $"  ⏱ {rInfo}", tooltip = $"Role task assigned to {rtMatch.Groups[1].Value}" });
                 continue;
             }
 

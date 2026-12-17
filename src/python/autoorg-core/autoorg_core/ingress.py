@@ -26,7 +26,17 @@ from .ingress_inbox import (
     IngressInbox, IngressRejectedError, IngressSubmission, InboxStatus, acquire_shared_inbox, format_seconds, format_timestamp,
     release_shared_inbox, sha256_hex, validate_external_route,
 )
-from .kernel import REMINDER_SENDER, TIMER_SENDER, OrgAclDeniedError, OrgEnvelope, reminder_msg_type, timer_msg_type
+from .kernel import (
+    REMINDER_SENDER,
+    ROLE_TASK_TIMEOUT_SENDER,
+    TIMER_SENDER,
+    OrgAclDeniedError,
+    OrgEnvelope,
+    reminder_msg_type,
+    role_task_timeout_msg_type,
+    timer_msg_type,
+)
+from .role_tasks import compute_response_sha256, validate_role_task_response
 from .value_types import OrgValueTypeError, to_json_value
 
 MAX_BODY_BYTES = 1024 * 1024  # 1 MiB
@@ -56,13 +66,15 @@ def ingress_canonical_bytes(
 
 def validate_external_ingress(ir: dict[str, Any], sender: str | None, msg_type: str | None) -> str | None:
     """Mirrors .NET `ExternalIngressGuard.Validate`; returns an error when an external caller tries to
-    submit a reserved timer/reminder envelope, `ApprovalGranted`, or to impersonate an internal principal."""
-    if sender in (TIMER_SENDER, REMINDER_SENDER) or (
-        msg_type is not None and msg_type.startswith((timer_msg_type(""), reminder_msg_type("")))
+    submit a reserved timer/reminder/timeout envelope, a declared `role_task`, or impersonate an internal principal."""
+    if sender in (TIMER_SENDER, REMINDER_SENDER, ROLE_TASK_TIMEOUT_SENDER) or (
+        msg_type is not None
+        and msg_type.startswith((timer_msg_type(""), reminder_msg_type(""), role_task_timeout_msg_type("")))
     ):
-        return "Reserved internal timer/reminder envelopes cannot be submitted via external ingress."
-    if msg_type == "ApprovalGranted":
-        return "ApprovalGranted cannot be submitted via external ingress; use the signed approvals endpoint."
+        return "Reserved internal timer/reminder/timeout envelopes cannot be submitted via external ingress."
+    rt_names = {rt["name"] for rt in (ir.get("roleTasks") or [])}
+    if msg_type and msg_type in rt_names:
+        return f"Role task '{msg_type}' cannot be submitted via external ingress; use the signed role-tasks endpoint."
     internal = (
         {r["name"] for r in ir.get("roles") or []}
         | {a["name"] for a in ir.get("actors") or []}
@@ -105,23 +117,22 @@ def derive_ingress_envelope_id(
     return "ing_" + hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:32]
 
 
-_GATE_BOUND_DOMAIN = "autoorg.approval.v2"
-_LEGACY_CONSUMED_RETENTION_SEC = 30 * 24 * 3600
+ROLE_TASK_DOMAIN = "autoorg.role_task.v1"
 _MAX_CONSUMED_ENTRIES = 100_000
 
 
-def approval_gate_id(req: dict[str, Any]) -> str:
-    """Stable gate identity matching .NET `HumanApprovalRequest.GateId`: the outbox effect id when
-    known, otherwise a digest of the gate tuple."""
-    rid = req.get("request_id") or req.get("requestId")
-    if rid:
-        return str(rid)
-    return "gate_" + identity_digest(
-        "autoorg.gate.v1",
+def role_task_gate_id(req: dict[str, Any]) -> str:
+    """Stable gate identity matching .NET `RoleTaskRequest.GateId`."""
+    tid = req.get("task_id") or req.get("taskId") or req.get("request_id") or req.get("requestId")
+    if tid:
+        return str(tid)
+    return "rt_" + identity_digest(
+        "autoorg.role_task.gate.v1",
         str(req.get("correlation_id") or ""),
         str(req.get("actor") or req.get("actor_name") or ""),
         str(req.get("key") or req.get("actor_key") or "__singleton__"),
         str(req.get("role") or req.get("role_name") or ""),
+        str(req.get("task") or req.get("task_name") or req.get("taskName") or ""),
         str(req.get("bound_hash") or ""),
     )[:32]
 
@@ -158,26 +169,23 @@ def _matches_principal(pattern: str, principal_id: str) -> bool:
     return False
 
 
-class SignedApprovalVerifier:
+class SignedRoleTaskVerifier:
     def __init__(
         self,
         org_name: str,
         hmac_secret: str,
         role_principals: dict[str, list[str]] | None = None,
-        require_gate_bound: bool = False,
         clock: Callable[[], float] | None = None,
     ) -> None:
-        """Gate-bound (v2) decisions carry `requestId`, `actorKey` and `expiresAt` and sign
-        `("autoorg.approval.v2", org, correlation, actor, actorKey, role, boundHash, requestId, principal,
-        approved, expiresAt)`; legacy (v1) decisions sign `(org, correlation, actor, role, boundHash,
-        principal, approved)` and are accepted unless `require_gate_bound`. Both match .NET bit-for-bit."""
+        """Gate-bound role task response verifier matching .NET `SignedRoleTaskVerifier` bit-for-bit:
+        signs `("autoorg.role_task.v1", org, correlation, actor, actorKey, role, taskName, boundHash,
+        taskId, principal, responseSha256, expiresAtUnix)`."""
         if not hmac_secret:
             raise ValueError("hmac_secret must not be empty")
         self.org_name = org_name
         self._secret = hmac_secret.encode("utf-8")
-        self._require_gate_bound = require_gate_bound
         self._clock = clock or time.time
-        self._consumed: dict[str, float] = {}
+        self._consumed: dict[str, tuple[str, float]] = {}
         self._consumed_lock = threading.Lock()
         self._enforce_role_policy = role_principals is not None
         self._role_principals = {
@@ -188,38 +196,28 @@ class SignedApprovalVerifier:
         self,
         correlation_id: str,
         actor_name: str,
+        actor_key: str,
         role_name: str,
+        task_name: str,
         bound_hash: str,
+        task_id: str,
         principal_id: str,
-        approved: bool,
+        response_sha256: str,
+        expires_at_unix: int,
     ) -> str:
         canonical = _encode_length_prefixed(
+            ROLE_TASK_DOMAIN,
             self.org_name,
             correlation_id,
             actor_name,
+            actor_key,
             role_name,
+            task_name,
             bound_hash,
+            task_id,
             principal_id,
-            "true" if approved else "false",
-        )
-        return hmac.new(self._secret, canonical.encode("utf-8"), hashlib.sha256).hexdigest()
-
-    def sign_gate(
-        self,
-        correlation_id: str,
-        actor_name: str,
-        actor_key: str,
-        role_name: str,
-        bound_hash: str,
-        request_id: str,
-        principal_id: str,
-        approved: bool,
-        expires_at_unix: int,
-    ) -> str:
-        """Signs a gate-bound (v2) decision for one pending gate."""
-        canonical = _encode_length_prefixed(
-            _GATE_BOUND_DOMAIN, self.org_name, correlation_id, actor_name, actor_key, role_name, bound_hash,
-            request_id, principal_id, "true" if approved else "false", str(int(expires_at_unix)),
+            response_sha256,
+            str(int(expires_at_unix)),
         )
         return hmac.new(self._secret, canonical.encode("utf-8"), hashlib.sha256).hexdigest()
 
@@ -228,59 +226,54 @@ class SignedApprovalVerifier:
         return _decision_str(decision, "signatureHex", "signature_hex").strip().lower()
 
     def try_consume(self, decision: dict[str, Any]) -> tuple[bool, str]:
-        """Records a verified decision as used; False when its signature already resolved a gate."""
         now = self._clock()
         expires_at = _decision_expires_at(decision)
-        retain_until = float(expires_at) if expires_at is not None else now + _LEGACY_CONSUMED_RETENTION_SEC
+        retain_until = float(expires_at) if expires_at is not None else now + 3600.0
         sig = self._signature_id(decision)
+        holder = _decision_str(decision, "taskId", "task_id") or uuid.uuid4().hex
         with self._consumed_lock:
-            until = self._consumed.get(sig)
-            if until is not None and until > now:
-                return False, "Approval decision signature was already used."
+            existing = self._consumed.get(sig)
+            if existing is not None and existing[1] > now:
+                return False, "Role task response signature was already used."
             if len(self._consumed) >= _MAX_CONSUMED_ENTRIES:
-                for stale in [k for k, v in self._consumed.items() if v <= now]:
+                for stale in [k for k, (_, u) in self._consumed.items() if u <= now]:
                     del self._consumed[stale]
                 if len(self._consumed) >= _MAX_CONSUMED_ENTRIES:
-                    del self._consumed[min(self._consumed, key=self._consumed.__getitem__)]
-            self._consumed[sig] = retain_until
+                    del self._consumed[min(self._consumed, key=lambda k: self._consumed[k][1])]
+            self._consumed[sig] = (holder, retain_until)
         return True, ""
 
     def is_consumed(self, decision: dict[str, Any]) -> bool:
         with self._consumed_lock:
-            until = self._consumed.get(self._signature_id(decision))
-            return until is not None and until > self._clock()
+            existing = self._consumed.get(self._signature_id(decision))
+            return existing is not None and existing[1] > self._clock()
 
     def verify(self, decision: dict[str, Any]) -> tuple[bool, str]:
-        corr_id = str(decision.get("correlationId") or decision.get("correlation_id") or "")
-        actor = str(decision.get("actorName") or decision.get("actor_name") or "")
-        role = str(decision.get("roleName") or decision.get("role_name") or "")
-        bhash = str(decision.get("boundHash") or decision.get("bound_hash") or "")
-        principal = str(decision.get("principalId") or decision.get("principal_id") or "")
-        provided = str(decision.get("signatureHex") or decision.get("signature_hex") or "").strip().lower()
-        if not all([corr_id.strip(), actor.strip(), role.strip(), bhash.strip(), principal.strip(), provided]):
-            return False, "Missing required signed approval fields."
+        corr_id = _decision_str(decision, "correlationId", "correlation_id")
+        actor = _decision_str(decision, "actorName", "actor_name")
+        actor_key = _decision_str(decision, "actorKey", "actor_key")
+        role = _decision_str(decision, "roleName", "role_name")
+        task_name = _decision_str(decision, "taskName", "task_name")
+        bhash = _decision_str(decision, "boundHash", "bound_hash")
+        task_id = _decision_str(decision, "taskId", "task_id")
+        principal = _decision_str(decision, "principalId", "principal_id", "principal")
+        resp_sha = _decision_str(decision, "responseSha256", "response_sha256")
+        provided = self._signature_id(decision)
+        expires_at = _decision_expires_at(decision)
+        if not all([corr_id.strip(), actor.strip(), actor_key.strip(), role.strip(), task_name.strip(), task_id.strip(), principal.strip(), resp_sha.strip(), provided]) or expires_at is None:
+            return False, "Missing required signed role task response fields."
 
         if self._enforce_role_policy:
             allowed = self._role_principals.get(role) or []
             if not allowed or not any(_matches_principal(pat, principal) for pat in allowed):
                 return False, f"Principal '{principal}' is not authorized for role '{role}'."
 
-        approved = bool(decision.get("approved"))
-        expires_at = _decision_expires_at(decision)
-        if expires_at is not None:
-            request_id = _decision_str(decision, "requestId", "request_id")
-            actor_key = _decision_str(decision, "actorKey", "actor_key")
-            if not request_id.strip() or not actor_key.strip():
-                return False, "Gate-bound approval decisions require requestId and actorKey."
-            if int(self._clock()) > expires_at:
-                return False, "Approval decision has expired."
-            expected = self.sign_gate(corr_id, actor, actor_key, role, bhash, request_id, principal, approved, expires_at)
-        elif self._require_gate_bound:
-            return False, "Approval decisions must be gate-bound (requestId, actorKey, expiresAt)."
-        else:
-            expected = self.sign(corr_id, actor, role, bhash, principal, approved)
+        if int(self._clock()) > expires_at:
+            return False, "Role task response signature has expired."
+
+        expected = self.sign(corr_id, actor, actor_key, role, task_name, bhash, task_id, principal, resp_sha, expires_at)
         if not hmac.compare_digest(expected, provided):
-            return False, "Cryptographic approval signature verification failed."
+            return False, "Cryptographic role task response signature verification failed."
         return True, ""
 
     @staticmethod
@@ -291,7 +284,7 @@ class SignedApprovalVerifier:
     def verify_webhook_signature(secret: str, raw_body: bytes, header_value: str | None) -> bool:
         if not header_value:
             return False
-        expected = SignedApprovalVerifier.compute_webhook_signature(secret, raw_body)
+        expected = SignedRoleTaskVerifier.compute_webhook_signature(secret, raw_body)
         return hmac.compare_digest(expected, header_value.strip().lower())
 
     @staticmethod
@@ -305,9 +298,7 @@ class SignedApprovalVerifier:
         timestamp: str,
         raw_body: bytes,
     ) -> str:
-        """Canonical ingress signature shared with .NET `SignedApprovalVerifier.ComputeIngressSignature`:
-        `"sha256=" + lowerhex(HMAC-SHA256(secret, LP(METHOD, path, sender, correlationId, idempotencyKey, timestamp) + "\n" + rawBody))`."""
-        return SignedApprovalVerifier.compute_webhook_signature(
+        return SignedRoleTaskVerifier.compute_webhook_signature(
             secret, ingress_canonical_bytes(method, path, sender, correlation_id, idempotency_key, timestamp, raw_body)
         )
 
@@ -324,105 +315,110 @@ class SignedApprovalVerifier:
         header_value: str | None,
         max_skew_seconds: int = 300,
     ) -> bool:
-        """The timestamp is mandatory and must be Unix seconds within `max_skew_seconds` of now, so a
-        captured request cannot be replayed later."""
         if not header_value or not header_value.strip() or not timestamp or not timestamp.strip():
             return False
         if not _UNIX_SECONDS_RE.fullmatch(timestamp):
             return False
         if abs(int(time.time()) - int(timestamp)) > max_skew_seconds:
             return False
-        expected = SignedApprovalVerifier.compute_ingress_signature(
+        expected = SignedRoleTaskVerifier.compute_ingress_signature(
             secret, method, path, sender, correlation_id, idempotency_key, timestamp, raw_body
         )
         return hmac.compare_digest(expected, header_value.strip().lower())
 
 
-def format_approval_card(req: dict[str, Any], card_format: str = "generic") -> dict[str, Any]:
-    """Build a generic JSON, Slack Block Kit, or Microsoft Teams Adaptive Card approval payload matching `.NET`."""
+def format_role_task_card(req: dict[str, Any], card_format: str = "generic") -> dict[str, Any]:
+    """Build a generic JSON, Slack Block Kit, or Microsoft Teams Adaptive Card role task payload matching `.NET`."""
     fmt = (card_format or "generic").strip().lower()
     role = str(req.get("role") or req.get("role_name") or "")
+    task = str(req.get("task") or req.get("task_name") or req.get("taskName") or "")
     actor = str(req.get("actor") or req.get("actor_name") or "")
     corr = str(req.get("correlation_id") or "")
     bhash = str(req.get("bound_hash") or "")
     actor_key = str(req.get("key") or req.get("actor_key") or "__singleton__")
-    gate_id = approval_gate_id(req)
+    schema = req.get("schema") or {}
+    prompt = str(schema.get("prompt") or task)
+    task_id = role_task_gate_id(req)
     if fmt == "slack":
         return {
-            "text": f"Approval required from {role} for {actor}[{corr}] (hash={bhash})",
-            "request_id": gate_id,
+            "text": f"Role task {task} assigned to {role} for {actor}[{actor_key}]: {prompt}",
+            "task_id": task_id,
             "blocks": [
                 {
                     "type": "section",
                     "text": {
                         "type": "mrkdwn",
-                        "text": f"*auto-org Governance Gate*\nRole: `{role}` | Actor: `{actor}[{actor_key}]` | Correlation: `{corr}` | Hash: `{bhash}` | Request: `{gate_id}`",
+                        "text": f"*auto-org Role Task: `{task}`*\n{prompt}\nRole: `{role}` | Actor: `{actor}[{actor_key}]` | Correlation: `{corr}` | Task: `{task_id}`",
                     },
                 }
             ],
         }
     if fmt == "teams":
+        body: list[dict[str, Any]] = [
+            {"type": "TextBlock", "text": f"auto-org Role Task: {task} ({role})", "weight": "Bolder"},
+            {"type": "TextBlock", "text": prompt, "wrap": True},
+            {"type": "TextBlock", "text": f"Actor: {actor}[{actor_key}] | Correlation: {corr} | Task: {task_id}", "isSubtle": True},
+        ]
+        for rf in schema.get("responseFields") or []:
+            opts = rf.get("options")
+            if opts:
+                body.append({"type": "Input.ChoiceSet", "id": rf["name"], "label": rf["name"], "isRequired": not rf.get("optional"),
+                             "choices": [{"title": o, "value": o} for o in opts]})
+            elif rf.get("type") == "Bool":
+                body.append({"type": "Input.ChoiceSet", "id": rf["name"], "label": rf["name"], "isRequired": not rf.get("optional"),
+                             "choices": [{"title": "Yes / Approve", "value": "true"}, {"title": "No / Reject", "value": "false"}]})
+            elif rf.get("type") in ("Int", "Float"):
+                body.append({"type": "Input.Number", "id": rf["name"], "label": rf["name"], "isRequired": not rf.get("optional")})
+            else:
+                body.append({"type": "Input.Text", "id": rf["name"], "label": rf["name"], "isMultiline": True, "isRequired": not rf.get("optional")})
         return {
             "type": "message",
-            "attachments": [
-                {
-                    "contentType": "application/vnd.microsoft.card.adaptive",
-                    "content": {
-                        "type": "AdaptiveCard",
-                        "version": "1.4",
-                        "body": [
-                            {"type": "TextBlock", "text": f"auto-org Approval Required ({role})", "weight": "Bolder"},
-                            {"type": "TextBlock", "text": f"Actor: {actor}[{actor_key}] | Correlation: {corr} | Hash: {bhash} | Request: {gate_id}"},
-                        ],
-                    },
-                }
-            ],
+            "attachments": [{"contentType": "application/vnd.microsoft.card.adaptive", "content": {"type": "AdaptiveCard", "version": "1.4", "body": body}}],
         }
     return {
-        "event_type": "approval_requested",
-        "request_id": gate_id,
+        "event_type": "role_task_assigned",
+        "task_id": task_id,
         "actor_key": actor_key,
         "correlation_id": corr,
         "actor": actor,
         "role": role,
+        "task_name": task,
+        "prompt": prompt,
         "bound_hash": bhash,
-        **{k: v for k, v in req.items() if k not in ("correlation_id", "actor", "role", "bound_hash")},
+        "context": req.get("context_args") or req.get("context") or {},
+        "schema": schema,
     }
 
 
-class WebhookApprovalBroker:
-    """
-    Async out-of-band human approval broker matching `.NET` `WebhookHumanApprovalBroker`:
-    dispatches Slack Block Kit, Teams Adaptive Card, or generic webhook notifications and parks
-    until a cryptographically signed callback arrives or the SLA timeout expires.
-    """
+class WebhookRoleTaskBroker:
+    """Async out-of-band role task broker matching `.NET` `WebhookRoleTaskBroker`."""
 
     def __init__(
         self,
-        verifier: SignedApprovalVerifier,
+        verifier: SignedRoleTaskVerifier,
         notify_webhook_url: str | None = None,
         card_format: str = "generic",
         timeout_sec: float = 1800.0,
+        ir: dict[str, Any] | None = None,
     ) -> None:
         self._verifier = verifier
         self._notify_url = notify_webhook_url
         self._card_format = card_format
         self._timeout_sec = timeout_sec
+        self._ir = ir
         self._lock = threading.Lock()
         self._pending: dict[str, tuple[dict[str, Any], threading.Event, dict[str, Any]]] = {}
-        # Gates whose approver notification was delivered: only these are listed as pending.
         self._announced: dict[str, threading.Event] = {}
 
     def list_pending(self) -> list[dict[str, Any]]:
-        """Gates awaiting a decision whose approver has been notified (never one whose notification is in flight)."""
         with self._lock:
             return [dict(req) for gate_id, (req, ev, _) in self._pending.items() if self._announced.get(gate_id) is ev]
 
     def __call__(self, req: dict[str, Any]) -> dict[str, Any]:
-        return self.request_approval(req)
+        return self.assign_role_task(req)
 
-    def request_approval(self, req: dict[str, Any]) -> dict[str, Any]:
-        gate_id = approval_gate_id(req)
+    def assign_role_task(self, req: dict[str, Any]) -> dict[str, Any]:
+        gate_id = role_task_gate_id(req)
         ev = threading.Event()
         result_box: dict[str, Any] = {}
         with self._lock:
@@ -430,14 +426,13 @@ class WebhookApprovalBroker:
             if existing is None:
                 self._pending[gate_id] = (dict(req), ev, result_box)
         if existing is not None:
-            # A redelivered outbox effect asks for the same gate again: wait on the existing request.
             _, ev, result_box = existing
             ev.wait(timeout=self._timeout_sec)
-            return result_box.get("decision") or {"approved": False, "principal": "sla-timeout", "reason": "SLA timeout expired (default_reject)"}
+            return result_box.get("response") or {"timed_out": True, "principal": "sla-timeout", "response": {}, "reason": "SLA timeout expired"}
 
         try:
             if self._notify_url:
-                card = format_approval_card(req, self._card_format)
+                card = format_role_task_card(req, self._card_format)
                 raw = json.dumps(card).encode("utf-8")
                 r = Request(self._notify_url, data=raw, headers={"Content-Type": "application/json"}, method="POST")
                 with urlopen(r, timeout=15):
@@ -446,9 +441,9 @@ class WebhookApprovalBroker:
                 self._announced[gate_id] = ev
 
             signaled = ev.wait(timeout=self._timeout_sec)
-            if not signaled or "decision" not in result_box:
-                return {"approved": False, "principal": "sla-timeout", "reason": "SLA timeout expired (default_reject)"}
-            return result_box["decision"]
+            if not signaled or "response" not in result_box:
+                return {"timed_out": True, "principal": "sla-timeout", "response": {}, "reason": "SLA timeout expired"}
+            return result_box["response"]
         finally:
             with self._lock:
                 if self._announced.get(gate_id) is ev:
@@ -456,66 +451,56 @@ class WebhookApprovalBroker:
                 if self._pending.get(gate_id, (None, None))[1] is ev:
                     self._pending.pop(gate_id, None)
 
-    def submit_signed_decision(self, decision: dict[str, Any]) -> tuple[bool, str]:
-        ok, err, _ = self.try_submit_signed_decision(decision)
+    def submit_signed_response(self, submission: dict[str, Any]) -> tuple[bool, str]:
+        ok, err, _ = self.try_submit_signed_response(submission)
         return ok, err
 
-    def try_submit_signed_decision(self, decision: dict[str, Any]) -> tuple[bool, str, bool]:
-        """Resolves one pending gate; returns `(ok, error, conflict)` like .NET `TrySubmitSignedDecision`."""
-        ok, err = self._verifier.verify(decision)
+    def try_submit_signed_response(self, submission: dict[str, Any]) -> tuple[bool, str, bool]:
+        ok, err = self._verifier.verify(submission)
         if not ok:
             return False, err, False
+        task_id = _decision_str(submission, "taskId", "task_id")
         with self._lock:
-            gate_id, err, conflict = select_pending_gate({k: v[0] for k, v in self._pending.items()}, decision)
-            if gate_id is None:
-                return False, err, conflict
-            ok, err = self._verifier.try_consume(decision)
+            entry = self._pending.get(task_id)
+            if entry is None:
+                return False, f"No pending role task '{task_id}'.", False
+            req, ev, result_box = entry
+            if not _matches_role_task_gate(req, submission):
+                return False, "Submission correlation, actor, actor key, role, task name, or bound hash does not match pending role task.", False
+            raw_resp = submission.get("response") if isinstance(submission.get("response"), dict) else {}
+            validated = dict(raw_resp)
+            if self._ir is not None:
+                tdecl = next((t for t in (self._ir.get("roleTasks") or []) if t["name"] == req.get("task")), None)
+                if tdecl is not None:
+                    vok, coerced, verr = validate_role_task_response(self._ir, tdecl, raw_resp)
+                    if not vok:
+                        return False, verr, False
+                    if compute_response_sha256(tdecl, coerced) != _decision_str(submission, "responseSha256", "response_sha256").lower():
+                        return False, "Response payload does not match signed responseSha256.", False
+                    validated = coerced
+            ok, err = self._verifier.try_consume(submission)
             if not ok:
                 return False, err, True
-            _, ev, result_box = self._pending.pop(gate_id)
-        result_box["decision"] = {
-            "approved": bool(decision.get("approved")),
-            "principal": _decision_str(decision, "principalId", "principal_id"),
-            "reason": str(decision.get("reason") or "signed-webhook-approval"),
+            self._pending.pop(task_id, None)
+        result_box["response"] = {
+            "timed_out": False,
+            "response": validated,
+            "principal": _decision_str(submission, "principalId", "principal_id", "principal"),
+            "reason": str(submission.get("reason") or "signed-webhook-response"),
         }
         ev.set()
         return True, "", False
 
 
-def select_pending_gate(pending: dict[str, dict[str, Any]], decision: dict[str, Any]) -> tuple[str | None, str, bool]:
-    """Picks the gate a decision answers: by `requestId` when given, otherwise the single gate in the
-    correlation matching actor/role/bound hash (and actor key when given). Returns `(gate_id, error,
-    conflict)`; conflict is set when a legacy decision matches several gates."""
-    corr = _decision_str(decision, "correlationId", "correlation_id")
-    actor = _decision_str(decision, "actorName", "actor_name")
-    role = _decision_str(decision, "roleName", "role_name")
-    bhash = _decision_str(decision, "boundHash", "bound_hash")
-    actor_key = _decision_str(decision, "actorKey", "actor_key") or None
-    request_id = _decision_str(decision, "requestId", "request_id")
-
-    def matches(req: dict[str, Any]) -> bool:
-        return (str(req.get("correlation_id") or "") == corr
-                and str(req.get("actor") or "") == actor
-                and str(req.get("role") or "") == role
-                and str(req.get("bound_hash") or "") == bhash
-                and (actor_key is None or str(req.get("key") or "__singleton__") == actor_key))
-
-    if request_id:
-        req = pending.get(request_id)
-        if req is None:
-            return None, f"No pending approval '{request_id}'.", False
-        if not matches(req):
-            return None, "Decision correlation, role, actor, actor key, or bound hash does not match pending approval request.", False
-        return request_id, "", False
-    found = [gid for gid, req in pending.items() if matches(req)]
-    if not found:
-        if any(str(req.get("correlation_id") or "") == corr for req in pending.values()):
-            return None, "Decision role, actor, or bound hash does not match pending approval request.", False
-        return None, f"No pending approval for correlation '{corr}'.", False
-    if len(found) > 1:
-        return None, (f"Several approvals are pending for correlation '{corr}' with this role and bound hash; "
-                      "address one by requestId."), True
-    return found[0], "", False
+def _matches_role_task_gate(req: dict[str, Any], submission: dict[str, Any]) -> bool:
+    return (
+        str(req.get("correlation_id") or "") == _decision_str(submission, "correlationId", "correlation_id")
+        and str(req.get("actor") or "") == _decision_str(submission, "actorName", "actor_name")
+        and str(req.get("key") or "__singleton__") == _decision_str(submission, "actorKey", "actor_key")
+        and str(req.get("role") or "") == _decision_str(submission, "roleName", "role_name")
+        and str(req.get("task") or "") == _decision_str(submission, "taskName", "task_name")
+        and str(req.get("bound_hash") or "") == _decision_str(submission, "boundHash", "bound_hash")
+    )
 
 
 class WebhookEgressDispatcher:
@@ -560,7 +545,7 @@ class WebhookEgressDispatcher:
         raw = json.dumps(to_json_value(out_ev)).encode("utf-8")
         headers = {"Content-Type": "application/json"}
         if self.hmac_secret:
-            headers["X-AutoOrg-Signature"] = SignedApprovalVerifier.compute_webhook_signature(self.hmac_secret, raw)
+            headers["X-AutoOrg-Signature"] = SignedRoleTaskVerifier.compute_webhook_signature(self.hmac_secret, raw)
         for attempt in range(1, self.max_retries + 1):
             try:
                 req = Request(self.egress_url, data=raw, headers=headers, method="POST")
@@ -577,7 +562,7 @@ class OrgHttpIngressServer:
     """
     Zero-dependency HTTP/Webhook ingress + signed human approval server for `AutoOrgLangGraphEngine`:
       - `GET  /health`
-      - `POST /ingress/{actor}/{msg_type}` (blocks internal principal/timer/reminder spoofing & `ApprovalGranted`; verifies timestamped canonical HMAC)
+      - `POST /ingress/{actor}/{msg_type}` (blocks internal principal/timer/reminder spoofing & reserved `role_task` responses; verifies timestamped canonical HMAC)
       - `GET  /approvals/pending`
       - `POST /approvals/{correlation_id}/decide` (fails closed without `approval_verifier`, handles multi-stage interrupts)
 
@@ -597,7 +582,7 @@ class OrgHttpIngressServer:
         host: str = "127.0.0.1",
         port: int = 0,
         ingress_hmac_secret: str | None = None,
-        approval_verifier: SignedApprovalVerifier | None = None,
+        role_task_verifier: SignedRoleTaskVerifier | None = None,
         notify_webhook_url: str | None = None,
         allowed_external_senders: list[str] | None = None,
         card_format: str = "generic",
@@ -611,7 +596,7 @@ class OrgHttpIngressServer:
         self.engine = engine
         self.ingress_hmac_secret = ingress_hmac_secret
         self.ingress_max_skew_sec = ingress_max_skew_sec
-        self.approval_verifier = approval_verifier
+        self.role_task_verifier = role_task_verifier
         self.notify_webhook_url = notify_webhook_url
         self.card_format = card_format
         self.admin_token = admin_token
@@ -679,10 +664,10 @@ class OrgHttpIngressServer:
     def __exit__(self, *args: Any) -> None:
         self.stop()
 
-    def _notify_approval(self, req: dict[str, Any]) -> None:
+    def _notify_role_task(self, req: dict[str, Any]) -> None:
         if not self.notify_webhook_url:
             return
-        card = format_approval_card(req, self.card_format)
+        card = format_role_task_card(req, self.card_format)
         raw = json.dumps(card).encode("utf-8")
         r = Request(self.notify_webhook_url, data=raw, headers={"Content-Type": "application/json"}, method="POST")
         with urlopen(r, timeout=15):
@@ -692,12 +677,12 @@ class OrgHttpIngressServer:
         if "__interrupt__" in res:
             intr = res["__interrupt__"][0]
             req = dict(intr.value if hasattr(intr, "value") else intr)
-            gate_id = approval_gate_id(req)
-            req.setdefault("requestId", gate_id)
+            gate_id = role_task_gate_id(req)
+            req.setdefault("taskId", gate_id)
             req.setdefault("actorKey", str(req.get("key") or "__singleton__"))
             with self._lock:
                 self._pending[gate_id] = req
-            self._notify_approval(req)
+            self._notify_role_task(req)
 
     def _make_handler(self):
         parent = self
@@ -842,7 +827,7 @@ class OrgHttpIngressServer:
 
             def _inbox_receipt(self, inbox: IngressInbox, request_path: str) -> None:
                 secret = parent.ingress_hmac_secret
-                if secret and not self._admin_ok() and not SignedApprovalVerifier.verify_ingress_signature(
+                if secret and not self._admin_ok() and not SignedRoleTaskVerifier.verify_ingress_signature(
                         secret, "GET", request_path, self.headers.get("X-Sender") or "External", self.headers.get("X-Correlation-Id"),
                         self.headers.get("X-Idempotency-Key"), self.headers.get("X-AutoOrg-Timestamp"), b"",
                         self.headers.get("X-AutoOrg-Signature"), parent.ingress_max_skew_sec):
@@ -993,7 +978,7 @@ class OrgHttpIngressServer:
                         if inbox is not None:
                             body["ingress"] = {"inbox": inbox.health()}
                         self._json(200, body)
-                    elif path == "/approvals/pending":
+                    elif path == "/role-tasks/pending":
                         with parent._lock:
                             self._json(200, {"pending": list(parent._pending.values())})
                     elif self._outbox_admin("GET", path):
@@ -1034,65 +1019,92 @@ class OrgHttpIngressServer:
                     if parent.inbox is not None and path.startswith("/inbox/") and self._inbox_admin(parent.inbox, "POST", path, {}):
                         return
 
-                    if path.startswith("/approvals/") and path.endswith("/decide"):
-                        if parent.approval_verifier is None:
-                            self._json(403, {"error": "Approval verifier is not configured; refusing unauthenticated approval."})
+                    if path.startswith("/role-tasks/") and path.endswith("/respond"):
+                        if parent.role_task_verifier is None:
+                            self._json(403, {"error": "Role task verifier is not configured; refusing unauthenticated response."})
                             return
-                        inner = path[len("/approvals/"):-len("/decide")]
+                        inner = path[len("/role-tasks/"):-len("/respond")]
                         if not inner or "/" in inner:
-                            self._json(400, {"error": "Expected /approvals/{correlationId|requestId}/decide"})
+                            self._json(400, {"error": "Expected /role-tasks/{taskId}/respond"})
                             return
                         path_id = unquote(inner)
                         try:
-                            decision = json.loads(raw.decode("utf-8"))
+                            submission = json.loads(raw.decode("utf-8"))
                         except Exception:
                             self._json(400, {"error": "Malformed JSON body"})
                             return
-                        if not isinstance(decision, dict):
-                            self._json(400, {"error": "Decision body must be a JSON object"})
+                        if not isinstance(submission, dict):
+                            self._json(400, {"error": "Response body must be a JSON object"})
                             return
-                        corr_id = _decision_str(decision, "correlationId", "correlation_id")
-                        request_id = _decision_str(decision, "requestId", "request_id")
-                        if path_id != corr_id and path_id != request_id:
-                            self._json(400, {"error": "URL id does not match body correlationId or requestId"})
+                        submission = dict(submission)
+                        submission.setdefault("taskId", path_id)
+                        if _decision_str(submission, "taskId", "task_id") != path_id:
+                            self._json(400, {"error": "URL taskId does not match body taskId"})
                             return
 
-                        ok, err = parent.approval_verifier.verify(decision)
+                        with parent._lock:
+                            gate = parent._pending.get(path_id)
+                        if gate is None:
+                            self._json(404, {"error": f"No pending role task '{path_id}'"})
+                            return
+                        corr_id = str(gate.get("correlation_id") or "")
+                        submission.setdefault("correlationId", corr_id)
+                        submission.setdefault("actorName", str(gate.get("actor") or ""))
+                        submission.setdefault("actorKey", str(gate.get("key") or "__singleton__"))
+                        submission.setdefault("roleName", str(gate.get("role") or ""))
+                        submission.setdefault("taskName", str(gate.get("task") or ""))
+                        submission.setdefault("boundHash", str(gate.get("bound_hash") or ""))
+                        raw_resp = submission.get("response") if isinstance(submission.get("response"), dict) else {}
+                        tdecl = next((t for t in (parent.engine.ir.get("roleTasks") or []) if t["name"] == gate.get("task")), None)
+                        validated = dict(raw_resp)
+                        if tdecl is not None:
+                            vok, coerced, verr = validate_role_task_response(parent.engine.ir, tdecl, raw_resp)
+                            if not vok:
+                                self._json(400, {"error": verr})
+                                return
+                            validated = coerced
+                            expected_sha = compute_response_sha256(tdecl, coerced)
+                            supplied_sha = _decision_str(submission, "responseSha256", "response_sha256").lower()
+                            if supplied_sha and not hmac.compare_digest(supplied_sha, expected_sha):
+                                self._json(403, {"error": "Response payload does not match signed responseSha256."})
+                                return
+                            submission["responseSha256"] = expected_sha
+
+                        ok, err = parent.role_task_verifier.verify(submission)
                         if not ok:
                             self._json(403, {"error": err})
                             return
 
                         with parent._lock:
-                            if request_id not in parent._pending and not any(
-                                r.get("correlation_id") == corr_id for r in parent._pending.values()
-                            ):
-                                self._json(409, {"error": f"No pending approval for '{request_id or corr_id}'"})
+                            gate = parent._pending.get(path_id)
+                            if gate is None:
+                                self._json(409, {"error": f"Role task '{path_id}' was already resolved."})
                                 return
-                            gate_id, err, conflict = select_pending_gate(parent._pending, decision)
-                            if gate_id is None:
-                                self._json(409 if conflict else 403, {"error": err})
+                            if not _matches_role_task_gate(gate, submission):
+                                self._json(403, {"error": "Submission fields do not match pending role task."})
                                 return
-                            ok, err = parent.approval_verifier.try_consume(decision)
+                            ok, err = parent.role_task_verifier.try_consume(submission)
                             if not ok:
                                 self._json(409, {"error": err})
                                 return
-                            gate = parent._pending.pop(gate_id)
+                            gate = parent._pending.pop(path_id)
 
-                        match = {"actor": gate["actor"], "role": gate["role"], "bound_hash": gate["bound_hash"],
-                                 "key": gate.get("key")}
-                        if gate.get("request_id"):
-                            match["request_id"] = gate["request_id"]
+                        match = {"actor": gate["actor"], "role": gate["role"], "task": gate["task"],
+                                 "bound_hash": gate["bound_hash"], "key": gate.get("key")}
+                        if gate.get("task_id"):
+                            match["task_id"] = gate["task_id"]
                         try:
-                            next_res = parent.engine.resume_approval(corr_id, {
-                                "approved": bool(decision.get("approved")),
-                                "principal": _decision_str(decision, "principalId", "principal_id") or "human",
-                                "reason": str(decision.get("reason") or ""),
+                            next_res = parent.engine.resume_role_task(corr_id, {
+                                "timed_out": False,
+                                "response": validated,
+                                "principal": _decision_str(submission, "principalId", "principal_id", "principal") or "operator",
+                                "reason": str(submission.get("reason") or ""),
                             }, match=match)
                         except LookupError as exc:
                             self._json(409, {"error": str(exc)})
                             return
                         parent._register_interrupt_if_any(corr_id, next_res)
-                        self._json(200, {"accepted": True, "correlationId": corr_id})
+                        self._json(200, {"accepted": True, "taskId": path_id, "correlationId": corr_id})
                         return
 
                     if path.startswith("/ingress/"):
@@ -1114,7 +1126,7 @@ class OrgHttpIngressServer:
                             self._json(403, {"error": f"External sender '{sender}' is not allow-listed for ingress."})
                             return
 
-                        if parent.ingress_hmac_secret and not SignedApprovalVerifier.verify_ingress_signature(
+                        if parent.ingress_hmac_secret and not SignedRoleTaskVerifier.verify_ingress_signature(
                             parent.ingress_hmac_secret, "POST", request_path, sender, header_corr_id, env_id, ts, raw,
                             self.headers.get("X-AutoOrg-Signature"), parent.ingress_max_skew_sec,
                         ):

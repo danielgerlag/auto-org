@@ -59,7 +59,7 @@ internal sealed partial class OrgTelemetryTracker
 
     private static readonly HashSet<string> TopologyPrefixes = new(StringComparer.Ordinal)
     {
-        "World", "Agent", "Harness", "Role", "HumanGate", "Escalate", "Tool", "Judge", "Decision", "Memory"
+        "World", "Agent", "Harness", "Role", "RoleTask", "Escalate", "Tool", "Judge", "Decision", "Memory"
     };
 
     private static readonly HashSet<string> ModelKinds = new(StringComparer.Ordinal)
@@ -382,10 +382,10 @@ internal sealed partial class OrgTelemetryTracker
             var m = ExternalOutRegex().Match(ev.Detail);
             if (m.Success) return (nodeId, "External", m.Groups[1].Value);
         }
-        else if (ev.EventKind == "APPROVAL_REQUESTED")
+        else if (ev.EventKind == "ROLE_TASK_REQUESTED")
         {
             var m = ApprovalRequestedRegex().Match(ev.Detail);
-            if (m.Success) return (m.Groups[1].Value, nodeId, "request_approval");
+            if (m.Success) return (m.Groups[1].Value, nodeId, "assign");
         }
         else if (ev.EventKind is "ACTOR_TOOL_CALL" or "AGENT_TOOL_CALL")
         {

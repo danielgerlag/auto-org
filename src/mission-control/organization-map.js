@@ -176,15 +176,15 @@ export function organizationMap(ctx, model, select, correlation) {
     else if (selected) go(path, page);
     else if (path.length) go(path.slice(0, -1));
   };
-  function approval(node) {
-    if (correlation || node.kind !== 'role' || !ctx.api.has('approvals')) return null;
+  function roleTaskBadge(node) {
+    if (correlation || node.kind !== 'role' || !ctx.api.has('roleTasks')) return null;
     const link = el('a', 'mc-pending');
     link.href = `#inbox?${new URLSearchParams({ org: ctx.org.id, role: node.id })}`;
     updates.push(() => {
       const n = counts.get(node.id) ?? 0;
       link.hidden = !n;
       link.textContent = `${n} pending →`;
-      link.setAttribute('aria-label', `Review ${n} pending approval${n === 1 ? '' : 's'} for ${node.id}`);
+      link.setAttribute('aria-label', `Review ${n} pending role task${n === 1 ? '' : 's'} for ${node.id}`);
     });
     return link;
   }
@@ -194,7 +194,7 @@ export function organizationMap(ctx, model, select, correlation) {
     const name = el('strong', '', label(node));
     const content = primary ? el('div', 'mc-hero', kind, name, detail) : button('', () => open(node.id));
     if (!primary) content.append(kind, name, detail);
-    const card = el('div', 'mc-person', content, approval(node));
+    const card = el('div', 'mc-person', content, roleTaskBadge(node));
     card.setAttribute('data-kind', node.kind);
     updates.push(() => {
       const stat = stats().get(node.id);

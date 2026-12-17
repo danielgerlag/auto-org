@@ -232,7 +232,7 @@ public class VertexProviderTests
         const string src = """
             org ProofBoundary {
               msg Ping(body: Str)
-              role Admin { sla: 1h on_timeout -> default_reject }
+              role Admin { sla: 1h on_timeout -> expire }
               agent EchoAgent {
                 harness { model: tier("writer"), max_turns: 2 }
                 memory_groups: []
@@ -376,7 +376,7 @@ public class VertexProviderTests
             org VertexWire {
               msg Ping(body: Str)
               msg Pong(body: Str)
-              role Admin { sla: 1h on_timeout -> default_reject }
+              role Admin { sla: 1h on_timeout -> expire }
               agent EchoAgent {
                 harness { model: tier("writer"), max_turns: 3 }
                 memory_groups: []
@@ -401,7 +401,7 @@ public class VertexProviderTests
         var driver = new VertexChatDriver(cfg, judgeClient: new FakeVertex(), chatFactory: model => { models.Add(model); return chat; });
 
         await using var engine = new OrgFabricEngine(
-            bundle, ProofPolicy.UnsafeUnverified, cfg, [], new AutoApproveHumanHandler(),
+            bundle, ProofPolicy.UnsafeUnverified, cfg, [], new AutoRespondRoleTaskHandler(),
             modelDrivers: [driver]);
         await engine.SubmitExternalAsync("C1", "User", "EchoAgent", "Ping", new Dictionary<string, object?> { ["body"] = "ping" });
 

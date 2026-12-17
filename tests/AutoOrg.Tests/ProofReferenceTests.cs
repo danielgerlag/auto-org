@@ -10,7 +10,7 @@ public sealed class ProofReferenceTests
     private const string Source = """
         org Demo version "1" {
           enum Status { Ready, Waiting }
-          role Manager { sla: 1h on_timeout -> default_reject }
+          role Manager { sla: 1h on_timeout -> expire }
           msg Start(id: Id, amount: Int)
           actor Gate keyed_by(id: Id) {
             state { open: Bool = false status: Status = Waiting }

@@ -23,16 +23,31 @@ namespace AutoOrg.Tests;
 /// </summary>
 public sealed class OrleansApprovalInboxTests
 {
-    private sealed class CapturingApprovalDeliverer : IOrleansApprovalDeliverer
-    {
-        public ConcurrentQueue<PendingApprovalGateDto> Delivered { get; } = new();
-        public Func<PendingApprovalGateDto, Task>? Handler { get; set; }
+    private static readonly OrgSpec MinimalSpec = AorgParser.Parse("""
+        org LoadTestOrg version "1.0.0" {
+          role SecurityLead { sla: 1h on_timeout -> expire }
+          role_task Approve() { prompt: "Approve?" response { approved: Bool } authorizes when approved }
+          actor ReleaseGate keyed_by(task_id: Id) {
+            state { done: Bool = false }
+            on r: Approve from SecurityLead { done = r.approved }
+          }
+        }
+        """);
 
-        public async Task DeliverGrantedAsync(PendingApprovalGateDto gate, CancellationToken ct)
+    private static readonly Dictionary<string, object?> ApprovedBody = new() { ["approved"] = true };
+    private static readonly string ApprovedJson = JsonSerializer.Serialize(ApprovedBody);
+    private static readonly string ApprovedSha = RoleTaskCodec.ComputeResponseSha256(MinimalSpec.RoleTaskDecls[0], ApprovedBody);
+
+    private sealed class CapturingRoleTaskDeliverer : IOrleansRoleTaskDeliverer
+    {
+        public ConcurrentQueue<PendingRoleTaskDto> Delivered { get; } = new();
+        public Func<PendingRoleTaskDto, Task>? Handler { get; set; }
+
+        public async Task DeliverResponseAsync(PendingRoleTaskDto task, CancellationToken ct)
         {
             if (Handler is not null)
-                await Handler(gate);
-            Delivered.Enqueue(gate);
+                await Handler(task);
+            Delivered.Enqueue(task);
         }
     }
 
@@ -65,7 +80,7 @@ public sealed class OrleansApprovalInboxTests
     {
         public required IHost Host { get; init; }
         public required FaultyApprovalStorage Storage { get; init; }
-        public required CapturingApprovalDeliverer Deliverer { get; init; }
+        public required CapturingRoleTaskDeliverer Deliverer { get; init; }
         public IGrainFactory Grains => Host.Services.GetRequiredService<IGrainFactory>();
         public IReminderTable Reminders => Host.Services.GetRequiredService<IReminderTable>();
 
@@ -85,7 +100,7 @@ public sealed class OrleansApprovalInboxTests
 
     private static async Task<TestSilo> StartSiloAsync()
     {
-        var deliverer = new CapturingApprovalDeliverer();
+        var deliverer = new CapturingRoleTaskDeliverer();
         var host = Host.CreateDefaultBuilder()
             .UseOrleans(silo => silo
                 .UseLocalhostClustering(siloPort: GetFreePort(), gatewayPort: GetFreePort())
@@ -93,7 +108,7 @@ public sealed class OrleansApprovalInboxTests
                 .UseInMemoryReminderService())
             .ConfigureServices(services =>
             {
-                services.AddSingleton<IOrleansApprovalDeliverer>(deliverer);
+                services.AddSingleton<IOrleansRoleTaskDeliverer>(deliverer);
                 services.AddKeyedSingleton<IGrainStorage>("AutoOrgStore",
                     (sp, _) => new FaultyApprovalStorage(sp.GetRequiredKeyedService<IGrainStorage>("AutoOrgStoreInner")));
             })
@@ -107,15 +122,18 @@ public sealed class OrleansApprovalInboxTests
         };
     }
 
-    private static DeferredApprovalRecord Gate(string scope, string requestId, DateTimeOffset? requestedAt = null) => new(
-        requestId,
+    private static DeferredRoleTaskRecord Gate(string scope, string taskId, DateTimeOffset? requestedAt = null) => new(
+        taskId,
         scope,
-        $"corr-{requestId}",
+        $"corr-{taskId}",
         "ReleaseGate",
-        $"key-{requestId}",
+        $"key-{taskId}",
         "task_id",
         "SecurityLead",
-        $"hash-{requestId}",
+        "Approve",
+        $"hash-{taskId}",
+        new Dictionary<string, object?>(StringComparer.Ordinal),
+        RoleTaskCodec.BuildSchema(MinimalSpec, MinimalSpec.RoleTaskDecls[0]),
         new Dictionary<string, object?>(StringComparer.Ordinal) { ["amount"] = 1000 },
         requestedAt ?? DateTimeOffset.UtcNow);
 
@@ -142,52 +160,51 @@ public sealed class OrleansApprovalInboxTests
     public async Task PartitionedApprovalInbox_StoresIndividualGateRecords_DistributesAcrossShards_AndListsInOrder()
     {
         await using var silo = await StartSiloAsync();
-        var store = new OrleansDeferredApprovalStore(silo.Grains);
+        var store = new OrleansDeferredRoleTaskStore(silo.Grains, MinimalSpec);
         var baseTime = new DateTimeOffset(2026, 12, 15, 12, 0, 0, TimeSpan.Zero);
 
-        var ids = Enumerable.Range(0, 32).Select(i => $"apr_{i:D32}").ToList();
+        var ids = Enumerable.Range(0, 32).Select(i => $"rt_{i:D32}").ToList();
         for (var i = 0; i < ids.Count; i++)
             await store.UpsertAsync(Gate("LoadTestOrg", ids[i], baseTime.AddMilliseconds(i)), CancellationToken.None);
 
-        // Each gate is stored as its own individual approvalGate grain record, and index entries span multiple shards.
-        Assert.Equal(32, silo.Storage.WrittenGrainIds["approvalGate"].Count);
-        Assert.True(silo.Storage.WrittenGrainIds["approvalShard"].Count > 1,
-            $"Expected gates to span multiple shards, got {silo.Storage.WrittenGrainIds["approvalShard"].Count}.");
+        // Each task is stored as its own individual roleTask grain record, and index entries span multiple shards.
+        Assert.Equal(32, silo.Storage.WrittenGrainIds["roleTask"].Count);
+        Assert.True(silo.Storage.WrittenGrainIds["roleTaskShard"].Count > 1,
+            $"Expected tasks to span multiple shards, got {silo.Storage.WrittenGrainIds["roleTaskShard"].Count}.");
 
         var pending = await store.ListAsync("LoadTestOrg", CancellationToken.None);
-        Assert.Equal(ids, pending.Select(p => p.RequestId));
+        Assert.Equal(ids, pending.Select(p => p.TaskId));
 
-        // Deciding one gate touches only that gate's grain + its single shard, leaving the other 31 untouched.
+        // Responding to one task touches only that task's grain + its single shard, leaving the other 31 untouched.
         var targetId = ids[10];
-        var otherKey = silo.Grains.GetGrain<IOrgApprovalGateGrain>(OrgApprovalShards.GateKey("LoadTestOrg", ids[0])).GetGrainId().ToString();
-        var otherWritesBefore = silo.Storage.WrittenGrainIds["approvalGate"][otherKey];
+        var otherKey = silo.Grains.GetGrain<IOrgRoleTaskGrain>(OrgRoleTaskShards.TaskKey("LoadTestOrg", ids[0])).GetGrainId().ToString();
+        var otherWritesBefore = silo.Storage.WrittenGrainIds["roleTask"][otherKey];
 
-        var claimed = await store.TryClaimAsync("LoadTestOrg", targetId, approved: true, CancellationToken.None);
+        var claimed = await store.TryClaimAsync("LoadTestOrg", targetId, ApprovedJson, ApprovedSha, CancellationToken.None);
         Assert.NotNull(claimed);
         await store.TryRemoveAsync("LoadTestOrg", targetId, CancellationToken.None);
 
-        Assert.Equal(otherWritesBefore, silo.Storage.WrittenGrainIds["approvalGate"][otherKey]);
+        Assert.Equal(otherWritesBefore, silo.Storage.WrittenGrainIds["roleTask"][otherKey]);
         Assert.Null(await store.FindAsync("LoadTestOrg", targetId, CancellationToken.None));
         var remaining = await store.ListAsync("LoadTestOrg", CancellationToken.None);
         Assert.Equal(31, remaining.Count);
-        Assert.DoesNotContain(remaining, g => g.RequestId == targetId);
+        Assert.DoesNotContain(remaining, g => g.TaskId == targetId);
     }
 
     [Fact]
     public async Task ApprovalDecide_TransientInconsistentStateException_RetriesInternally_AndLeavesNoGhostGate()
     {
         await using var silo = await StartSiloAsync();
-        var store = new OrleansDeferredApprovalStore(silo.Grains);
-        var inbox = new DeferredApprovalInbox(store, "LoadTestOrg");
-        var gate = Gate("LoadTestOrg", "apr_conflict_retry_1");
+        var store = new OrleansDeferredRoleTaskStore(silo.Grains, MinimalSpec);
+        var inbox = new DeferredRoleTaskInbox(store, "LoadTestOrg");
+        var gate = Gate("LoadTestOrg", "rt_conflict_retry_1");
         await store.UpsertAsync(gate, CancellationToken.None);
 
-        // Inject InconsistentStateException once on TryClaimAsync and once on TryRemoveAsync.
         var remainingClaimFaults = 1;
         var remainingRemoveFaults = 1;
         silo.Storage.FaultOnWrite = (stateName, _, state) =>
         {
-            if (stateName != "approvalGate" || state is not ApprovalGateState s) return null;
+            if (stateName != "roleTask" || state is not RoleTaskGateState s) return null;
             if (s.DeliveryPending && Interlocked.Decrement(ref remainingClaimFaults) >= 0)
                 return new InconsistentStateException("Version conflict (WriteState) during claim");
             if (s.Decided && !s.DeliveryPending && Interlocked.Decrement(ref remainingRemoveFaults) >= 0)
@@ -197,22 +214,20 @@ public sealed class OrleansApprovalInboxTests
 
         var deliveredCount = 0;
         var (security, ctx) = AdminContext();
-        var res = await inbox.DecideAsync(
+        var res = await inbox.RespondAsync(
+            MinimalSpec,
             (_, _, _, _) => { Interlocked.Increment(ref deliveredCount); return Task.CompletedTask; },
-            gate.RequestId, approved: true, "ops@local", "ship", "", verifier: null, security, ctx, "pod-1", CancellationToken.None);
+            gate.TaskId, ApprovedBody, "ops@local", "ship", "", 0, null, security, ctx, "pod-1", CancellationToken.None);
 
         var (status, _, body) = await ExecuteResultAsync(res, ctx);
         Assert.Equal(200, status);
         Assert.True(body.GetProperty("resolved").GetBoolean());
-        Assert.True(body.GetProperty("approved").GetBoolean());
         Assert.Equal(1, deliveredCount);
         Assert.Equal(2, silo.Storage.WriteFaults);
 
-        // No ghost pending gate in ListAsync or FindAsync.
         Assert.Empty(await store.ListAsync("LoadTestOrg", CancellationToken.None));
-        Assert.Null(await store.FindAsync("LoadTestOrg", gate.RequestId, CancellationToken.None));
+        Assert.Null(await store.FindAsync("LoadTestOrg", gate.TaskId, CancellationToken.None));
 
-        // Even a late outbox retry calling UpsertAsync cannot resurrect the decided gate.
         await store.UpsertAsync(gate, CancellationToken.None);
         Assert.Empty(await store.ListAsync("LoadTestOrg", CancellationToken.None));
     }
@@ -221,37 +236,35 @@ public sealed class OrleansApprovalInboxTests
     public async Task ApprovalDecide_FailoverDuringDelivery_NeverLeavesGhostGate_AndReminderCompletesDelivery()
     {
         await using var silo = await StartSiloAsync();
-        var store = new OrleansDeferredApprovalStore(silo.Grains);
-        var inbox = new DeferredApprovalInbox(store, "LoadTestOrg");
-        var gate = Gate("LoadTestOrg", "apr_failover_outbox_1");
+        var store = new OrleansDeferredRoleTaskStore(silo.Grains, MinimalSpec);
+        var inbox = new DeferredRoleTaskInbox(store, "LoadTestOrg");
+        var gate = Gate("LoadTestOrg", "rt_failover_outbox_1");
         await store.UpsertAsync(gate, CancellationToken.None);
 
-        // Even if removing the ID from the shard index fails during failover, the gate must not show up as pending.
         silo.Storage.FaultOnWrite = (stateName, _, _) =>
-            stateName == "approvalShard" ? new InconsistentStateException("shard failover conflict") : null;
+            stateName == "roleTaskShard" ? new InconsistentStateException("shard failover conflict") : null;
 
         var (security, ctx) = AdminContext();
-        var result = await inbox.DecideAsync(
+        var result = await inbox.RespondAsync(
+            MinimalSpec,
             (_, _, _, _) => throw new TimeoutException("silo stopped mid-delivery"),
-            gate.RequestId, approved: true, "ops@local", "ship", "", verifier: null, security, ctx, "pod-1", CancellationToken.None);
+            gate.TaskId, ApprovedBody, "ops@local", "ship", "", 0, null, security, ctx, "pod-1", CancellationToken.None);
         var (status, retryAfter, _) = await ExecuteResultAsync(result, ctx);
         Assert.Equal(503, status);
         Assert.NotNull(retryAfter);
 
-        // Clear shard fault; ListAsync must NEVER return a ghost pending gate and lazily prunes the stale shard entry.
         silo.Storage.FaultOnWrite = null;
         Assert.Empty(await store.ListAsync("LoadTestOrg", CancellationToken.None));
 
-        // The durable delivery reminder is registered and completes delivery on its tick.
-        var gateGrain = silo.Grains.GetGrain<IOrgApprovalGateGrain>(OrgApprovalShards.GateKey("LoadTestOrg", gate.RequestId));
-        Assert.NotNull(await silo.Reminders.ReadRow(gateGrain.GetGrainId(), OrgApprovalGateGrain.DeliverReminder));
+        var taskGrain = silo.Grains.GetGrain<IOrgRoleTaskGrain>(OrgRoleTaskShards.TaskKey("LoadTestOrg", gate.TaskId));
+        Assert.NotNull(await silo.Reminders.ReadRow(taskGrain.GetGrainId(), OrgRoleTaskGrain.DeliverReminder));
 
         var tick = new TickStatus(DateTime.UtcNow, TimeSpan.FromMinutes(1), DateTime.UtcNow);
-        await gateGrain.AsReference<IRemindable>().ReceiveReminder(OrgApprovalGateGrain.DeliverReminder, tick);
+        await taskGrain.AsReference<IRemindable>().ReceiveReminder(OrgRoleTaskGrain.DeliverReminder, tick);
 
-        Assert.Single(silo.Deliverer.Delivered, d => d.RequestId == gate.RequestId);
-        Assert.Null(await silo.Reminders.ReadRow(gateGrain.GetGrainId(), OrgApprovalGateGrain.DeliverReminder));
-        Assert.Null(await store.FindAsync("LoadTestOrg", gate.RequestId, CancellationToken.None));
+        Assert.Single(silo.Deliverer.Delivered, d => d.TaskId == gate.TaskId);
+        Assert.Null(await silo.Reminders.ReadRow(taskGrain.GetGrainId(), OrgRoleTaskGrain.DeliverReminder));
+        Assert.Null(await store.FindAsync("LoadTestOrg", gate.TaskId, CancellationToken.None));
         Assert.Empty(await store.ListAsync("LoadTestOrg", CancellationToken.None));
     }
 
@@ -259,27 +272,27 @@ public sealed class OrleansApprovalInboxTests
     public async Task ApprovalDecide_PersistentStorageConflict_ReturnsStructured503WithRetryAfter_AndNeverApplies()
     {
         await using var silo = await StartSiloAsync();
-        var store = new OrleansDeferredApprovalStore(silo.Grains);
-        var inbox = new DeferredApprovalInbox(store, "LoadTestOrg");
-        var gate = Gate("LoadTestOrg", "apr_persistent_conflict_1");
+        var store = new OrleansDeferredRoleTaskStore(silo.Grains, MinimalSpec);
+        var inbox = new DeferredRoleTaskInbox(store, "LoadTestOrg");
+        var gate = Gate("LoadTestOrg", "rt_persistent_conflict_1");
         await store.UpsertAsync(gate, CancellationToken.None);
 
-        // Persistent InconsistentStateException exceeding internal retries during TryClaimAsync.
         silo.Storage.FaultOnWrite = (stateName, _, _) =>
-            stateName == "approvalGate" ? new InconsistentStateException("persistent ETag conflict") : null;
+            stateName == "roleTask" ? new InconsistentStateException("persistent ETag conflict") : null;
 
         var delivered = 0;
         var (security, ctx) = AdminContext();
         IResult result;
         try
         {
-            result = await inbox.DecideAsync(
+            result = await inbox.RespondAsync(
+                MinimalSpec,
                 (_, _, _, _) => { Interlocked.Increment(ref delivered); return Task.CompletedTask; },
-                gate.RequestId, approved: true, "ops@local", "ship", "", verifier: null, security, ctx, "pod-1", CancellationToken.None);
+                gate.TaskId, ApprovedBody, "ops@local", "ship", "", 0, null, security, ctx, "pod-1", CancellationToken.None);
         }
-        catch (Exception ex) when (OrleansApprovalHttpErrors.IsTransientOrleansFailure(ex))
+        catch (Exception ex) when (OrleansRoleTaskHttpErrors.IsTransientOrleansFailure(ex))
         {
-            result = OrleansApprovalHttpErrors.ServiceUnavailable(ctx, forDecide: true, ex);
+            result = OrleansRoleTaskHttpErrors.ServiceUnavailable(ctx, forRespond: true, ex);
         }
 
         var (status, retryAfter, body) = await ExecuteResultAsync(result, ctx);
@@ -289,16 +302,15 @@ public sealed class OrleansApprovalInboxTests
         Assert.True(body.GetProperty("retryable").GetBoolean());
         Assert.Contains("conflict", body.GetProperty("error").GetString(), StringComparison.OrdinalIgnoreCase);
 
-        // Failed decide must NEVER have delivered ApprovalGranted, and the gate stays pending for a client retry.
         Assert.Equal(0, delivered);
         silo.Storage.FaultOnWrite = null;
-        Assert.Single(await store.ListAsync("LoadTestOrg", CancellationToken.None), g => g.RequestId == gate.RequestId);
+        Assert.Single(await store.ListAsync("LoadTestOrg", CancellationToken.None), g => g.TaskId == gate.TaskId);
 
-        // Once storage recovers, retrying decide succeeds cleanly.
         var (_, retryCtx) = AdminContext();
-        var retryResult = await inbox.DecideAsync(
+        var retryResult = await inbox.RespondAsync(
+            MinimalSpec,
             (_, _, _, _) => { Interlocked.Increment(ref delivered); return Task.CompletedTask; },
-            gate.RequestId, approved: true, "ops@local", "ship", "", verifier: null, security, retryCtx, "pod-1", CancellationToken.None);
+            gate.TaskId, ApprovedBody, "ops@local", "ship", "", 0, null, security, retryCtx, "pod-1", CancellationToken.None);
         var (retryStatus, _, _) = await ExecuteResultAsync(retryResult, retryCtx);
         Assert.Equal(200, retryStatus);
         Assert.Equal(1, delivered);
@@ -310,9 +322,9 @@ public sealed class OrleansApprovalInboxTests
     {
         var ctx = new DefaultHttpContext();
         var ex = new InconsistentStateException("Version conflict on shard");
-        Assert.True(OrleansApprovalHttpErrors.IsTransientOrleansFailure(ex));
+        Assert.True(OrleansRoleTaskHttpErrors.IsTransientOrleansFailure(ex));
 
-        var result = OrleansApprovalHttpErrors.ServiceUnavailable(ctx, forDecide: false, ex);
+        var result = OrleansRoleTaskHttpErrors.ServiceUnavailable(ctx, forRespond: false, ex);
         var (status, retryAfter, body) = await ExecuteResultAsync(result, ctx);
 
         Assert.Equal(503, status);
@@ -326,76 +338,48 @@ public sealed class OrleansApprovalInboxTests
     public async Task DeliverReminder_OnUndecidedGateAfterFailedClaim_StopsReminderWithoutPruningShard()
     {
         await using var silo = await StartSiloAsync();
-        var store = new OrleansDeferredApprovalStore(silo.Grains);
-        var gate = Gate("LoadTestOrg", "apr_failed_claim_reminder_1");
+        var store = new OrleansDeferredRoleTaskStore(silo.Grains, MinimalSpec);
+        var gate = Gate("LoadTestOrg", "rt_failed_claim_reminder_1");
         await store.UpsertAsync(gate, CancellationToken.None);
 
-        // Fail TryClaimAsync's WriteStateAsync after it registers DeliverReminder.
         silo.Storage.FaultOnWrite = (stateName, _, _) =>
-            stateName == "approvalGate" ? new InconsistentStateException("claim write failed") : null;
-        await Assert.ThrowsAsync<InconsistentStateException>(() => store.TryClaimAsync("LoadTestOrg", gate.RequestId, approved: true, CancellationToken.None));
+            stateName == "roleTask" ? new InconsistentStateException("claim write failed") : null;
+        await Assert.ThrowsAsync<InconsistentStateException>(() => store.TryClaimAsync("LoadTestOrg", gate.TaskId, ApprovedJson, ApprovedSha, CancellationToken.None));
         silo.Storage.FaultOnWrite = null;
 
-        var gateGrain = silo.Grains.GetGrain<IOrgApprovalGateGrain>(OrgApprovalShards.GateKey("LoadTestOrg", gate.RequestId));
-        Assert.NotNull(await silo.Reminders.ReadRow(gateGrain.GetGrainId(), OrgApprovalGateGrain.DeliverReminder));
+        var taskGrain = silo.Grains.GetGrain<IOrgRoleTaskGrain>(OrgRoleTaskShards.TaskKey("LoadTestOrg", gate.TaskId));
+        Assert.NotNull(await silo.Reminders.ReadRow(taskGrain.GetGrainId(), OrgRoleTaskGrain.DeliverReminder));
 
-        // Reminder tick must stop the unused reminder WITHOUT removing the undecided gate from its shard.
         var tick = new TickStatus(DateTime.UtcNow, TimeSpan.FromMinutes(1), DateTime.UtcNow);
-        await gateGrain.AsReference<IRemindable>().ReceiveReminder(OrgApprovalGateGrain.DeliverReminder, tick);
+        await taskGrain.AsReference<IRemindable>().ReceiveReminder(OrgRoleTaskGrain.DeliverReminder, tick);
 
-        Assert.Null(await silo.Reminders.ReadRow(gateGrain.GetGrainId(), OrgApprovalGateGrain.DeliverReminder));
-        Assert.Single(await store.ListAsync("LoadTestOrg", CancellationToken.None), g => g.RequestId == gate.RequestId);
+        Assert.Null(await silo.Reminders.ReadRow(taskGrain.GetGrainId(), OrgRoleTaskGrain.DeliverReminder));
+        Assert.Single(await store.ListAsync("LoadTestOrg", CancellationToken.None), g => g.TaskId == gate.TaskId);
     }
 
     [Fact]
     public async Task ReleaseClaim_WhenReindexFails_RetriesViaReminderUntilGateIsDiscoverableAgain()
     {
         await using var silo = await StartSiloAsync();
-        var store = new OrleansDeferredApprovalStore(silo.Grains);
-        var gate = Gate("LoadTestOrg", "apr_reindex_retry_1");
+        var store = new OrleansDeferredRoleTaskStore(silo.Grains, MinimalSpec);
+        var gate = Gate("LoadTestOrg", "rt_reindex_retry_1");
         await store.UpsertAsync(gate, CancellationToken.None);
 
-        // Claim removes the gate from the shard.
-        Assert.NotNull(await store.TryClaimAsync("LoadTestOrg", gate.RequestId, approved: true, CancellationToken.None));
+        Assert.NotNull(await store.TryClaimAsync("LoadTestOrg", gate.TaskId, ApprovedJson, ApprovedSha, CancellationToken.None));
         Assert.Empty(await store.ListAsync("LoadTestOrg", CancellationToken.None));
 
-        // Fail Shard.AddAsync during ReleaseClaimAsync.
         silo.Storage.FaultOnWrite = (stateName, _, _) =>
-            stateName == "approvalShard" ? new InconsistentStateException("shard write failed") : null;
-        await store.ReleaseClaimAsync("LoadTestOrg", gate.RequestId, CancellationToken.None);
+            stateName == "roleTaskShard" ? new InconsistentStateException("shard write failed") : null;
+        await store.ReleaseClaimAsync("LoadTestOrg", gate.TaskId, CancellationToken.None);
         silo.Storage.FaultOnWrite = null;
 
-        var gateGrain = silo.Grains.GetGrain<IOrgApprovalGateGrain>(OrgApprovalShards.GateKey("LoadTestOrg", gate.RequestId));
-        Assert.NotNull(await silo.Reminders.ReadRow(gateGrain.GetGrainId(), OrgApprovalGateGrain.DeliverReminder));
+        var taskGrain = silo.Grains.GetGrain<IOrgRoleTaskGrain>(OrgRoleTaskShards.TaskKey("LoadTestOrg", gate.TaskId));
+        Assert.NotNull(await silo.Reminders.ReadRow(taskGrain.GetGrainId(), OrgRoleTaskGrain.DeliverReminder));
 
-        // Next reminder tick completes reindexing and stops the reminder.
         var tick = new TickStatus(DateTime.UtcNow, TimeSpan.FromMinutes(1), DateTime.UtcNow);
-        await gateGrain.AsReference<IRemindable>().ReceiveReminder(OrgApprovalGateGrain.DeliverReminder, tick);
+        await taskGrain.AsReference<IRemindable>().ReceiveReminder(OrgRoleTaskGrain.DeliverReminder, tick);
 
-        Assert.Null(await silo.Reminders.ReadRow(gateGrain.GetGrainId(), OrgApprovalGateGrain.DeliverReminder));
-        Assert.Single(await store.ListAsync("LoadTestOrg", CancellationToken.None), g => g.RequestId == gate.RequestId);
-    }
-
-    [Fact]
-    public async Task LegacyApprovalInboxState_IsMigratedToPartitionedGatesOnFirstRead()
-    {
-        await using var silo = await StartSiloAsync();
-        var legacyGate = Gate("LegacyOrg", "apr_legacy_upgrade_1");
-
-        // Seed legacy per-org approvalInbox grain state directly in storage.
-        var legacyGrainId = silo.Grains.GetGrain<IOrgApprovalInboxGrain>("LegacyOrg").GetGrainId();
-        var legacyState = new GrainState<ApprovalInboxRecord>(new ApprovalInboxRecord
-        {
-            Gates = new Dictionary<string, PendingApprovalGateDto>(StringComparer.Ordinal)
-            {
-                [legacyGate.RequestId] = OrleansDeferredApprovalStore.ToDto(legacyGate)
-            }
-        });
-        await silo.Storage.WriteStateAsync("approvalInbox", legacyGrainId, legacyState);
-
-        var store = new OrleansDeferredApprovalStore(silo.Grains);
-        var listed = await store.ListAsync("LegacyOrg", CancellationToken.None);
-        Assert.Single(listed, g => g.RequestId == legacyGate.RequestId);
-        Assert.NotNull(await store.FindAsync("LegacyOrg", legacyGate.RequestId, CancellationToken.None));
+        Assert.Null(await silo.Reminders.ReadRow(taskGrain.GetGrainId(), OrgRoleTaskGrain.DeliverReminder));
+        Assert.Single(await store.ListAsync("LoadTestOrg", CancellationToken.None), g => g.TaskId == gate.TaskId);
     }
 }

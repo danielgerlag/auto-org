@@ -233,7 +233,7 @@ public sealed class PersistenceProviderContractTests
             """);
         OrgFabricEngine Replica() => new(before, ProofPolicy.DevBfs,
             new OrgRuntimeConfig(new Dictionary<string, ModelTierBinding>(), new Dictionary<string, DecisionTierBinding>()),
-            [], new AutoApproveHumanHandler(), actorStateStore: store);
+            [], new AutoRespondRoleTaskHandler(), actorStateStore: store);
         try
         {
             await using var first = Replica();
@@ -633,14 +633,14 @@ public sealed class PersistenceProviderContractTests
     }
 
     [PersistenceProviderFact]
-    public void PostgresApprovalSignatureLedgerIsSharedAndExpires()
+    public void PostgresRoleTaskSignatureLedgerIsSharedAndExpires()
     {
         var connection = Required("AUTOORG_PERSISTENCE_POSTGRES");
         var scope = "contracts_" + Guid.NewGuid().ToString("N");
         var db = PostgresConnectionSource.ForConnectionString(connection);
-        var replicaA = new PostgresApprovalSignatureLedger(db, scope);
-        var replicaB = new PostgresApprovalSignatureLedger(db, scope);
-        var otherOrg = new PostgresApprovalSignatureLedger(db, scope + "_other");
+        var replicaA = new PostgresRoleTaskSignatureLedger(db, scope);
+        var replicaB = new PostgresRoleTaskSignatureLedger(db, scope);
+        var otherOrg = new PostgresRoleTaskSignatureLedger(db, scope + "_other");
         var now = DateTimeOffset.UtcNow;
         try
         {

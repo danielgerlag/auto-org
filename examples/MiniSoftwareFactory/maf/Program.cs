@@ -105,7 +105,7 @@ var engine = new OrgFabricEngine(
     ProofPolicy.DevBfs,
     config,
     toolAdapters: typedAdapters,
-    approvalHandler: new SimulatedTechLeadHandler(workspaces));
+    roleTaskHandler: new SimulatedTechLeadHandler(workspaces));
 
 // Seed canonical organizational memory (typed constant from Plane 2 MiniSoftwareFactoryNames)
 engine.Memory.SeedCanonical(MiniSoftwareFactoryNames.Memories.ArchitectureRules,
@@ -174,7 +174,7 @@ var engineD = new OrgFabricEngine(
     ProofPolicy.DevBfs,
     fastCoderConfig,
     toolAdapters: typedAdapters,
-    approvalHandler: new SimulatedTechLeadHandler(workspaces));
+    roleTaskHandler: new SimulatedTechLeadHandler(workspaces));
 engineD.Memory.SeedCanonical(MiniSoftwareFactoryNames.Memories.ArchitectureRules,
     "Define a `public static class Solution` in the global namespace (no namespace declaration).",
     "Include `public static void RunSelfTests()` that deterministically asserts normal, boundary, and error cases and throws InvalidOperationException on any failure.",

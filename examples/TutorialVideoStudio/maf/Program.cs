@@ -242,8 +242,8 @@ app.MapPost("/api/projects/{id}/approve", (string id, ApproveRequest req) =>
 {
     pendingPrompts.TryRemove(id, out _);
     RunInBackground(id, ct => engine.SubmitExternalAsync(
-        id, "Producer", TutorialVideoStudioNames.Actors.StudioPipelineActor, nameof(ApprovalGranted),
-        new ApprovalGranted(id, "Producer", req.ScriptHash).ToPayload(), ct: ct));
+        id, "Producer", TutorialVideoStudioNames.Actors.StudioPipelineActor, nameof(ScriptApproved),
+        new ScriptApproved(id, "Producer", req.ScriptHash).ToPayload(), ct: ct));
     return Results.Accepted(value: new { ok = true });
 });
 

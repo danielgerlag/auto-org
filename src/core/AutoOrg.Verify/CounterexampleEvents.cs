@@ -50,10 +50,18 @@ public sealed record AgentEmitEvent(string Agent, TraceMessage Inbound, TraceMes
 public sealed record AgentEscalateEvent(string Agent, TraceMessage Inbound, int Turn, string? Role, string Reason) : TraceEvent;
 
 /// <summary>
-/// A human role resolved a pending approval. <c>Decision</c> is <c>approve</c>, <c>reject</c> (reject or SLA default reject),
-/// or <c>escalate</c> (SLA timeout handed the approval to <c>EscalatedTo</c>).
+/// A role resolved a pending role task. <c>Decision</c> is <c>respond</c>, <c>expire</c> (SLA expiry),
+/// or <c>escalate</c> (SLA timeout handed the task to <c>EscalatedTo</c>).
 /// </summary>
-public sealed record ApprovalEvent(string Role, string Actor, string Key, string BoundHash, string Decision, string? EscalatedTo) : TraceEvent;
+public sealed record RoleTaskEvent(
+    string Role,
+    string Actor,
+    string Key,
+    string TaskName,
+    string BoundHash,
+    string Decision,
+    string? EscalatedTo,
+    IReadOnlyDictionary<string, object?>? Response = null) : TraceEvent;
 
 public sealed partial record VerificationStep
 {

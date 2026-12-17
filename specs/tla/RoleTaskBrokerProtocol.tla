@@ -1,4 +1,4 @@
----- MODULE ApprovalBrokerProtocol ----
+---- MODULE RoleTaskBrokerProtocol ----
 \* Formal TLA+ specification of `WebhookHumanApprovalBroker` & `InteractiveApprovalBroker`
 \* concurrency lifecycle (`src/core/AutoOrg.Runtime/IngressAndApprovals.cs` &
 \* `src/core/AutoOrg.Visualizer/InteractiveApprovalBroker.cs`):

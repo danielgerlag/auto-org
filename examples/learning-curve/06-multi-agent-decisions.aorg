@@ -6,7 +6,11 @@
 org Level06DealDesk version "0.1.0" {
   msg LeadInquiry(deal_id: Id, summary: Str)
   msg DealProposal(deal_id: Id, annual_usd: Int, discount_pct: Int, custom_legal: Bool)
-  msg ApprovalGranted(deal_id: Id, role: Str, payload_hash: Hash)
+  role_task ApproveDeal(deal_id: Id, annual_usd: Int) {
+    prompt: "Approve enterprise deal terms"
+    response { approved: Bool }
+    authorizes when approved
+  }
   msg DealClosed(deal_id: Id, annual_usd: Int)
 
   tool ESignApi {
@@ -20,8 +24,8 @@ org Level06DealDesk version "0.1.0" {
   memory_group SalesContext { PublicPricing: read }
   memory_group LegalVault   { LegalPlaybook: read | write }
 
-  role CFO            { sla: 24h on_timeout -> default_reject }
-  role GeneralCounsel { sla: 24h on_timeout -> default_reject }
+  role CFO            { sla: 24h on_timeout -> expire }
+  role GeneralCounsel { sla: 24h on_timeout -> expire }
 
   // 1. Multi-objective utility model aligning Sales trade-offs explicitly
   decision ScoreDeal(annual_usd: Int, discount_pct: Int) -> Float by utility {
@@ -86,12 +90,12 @@ org Level06DealDesk version "0.1.0" {
         call ESignApi.send_contract(deal_id, p.annual_usd)
         emit DealClosed(deal_id, p.annual_usd) -> External
       } else {
-        request_approval req on_hash deal_id
+        assign ApproveDeal(deal_id, annual_usd) -> req on_hash deal_id
       }
     }
 
-    on sig: ApprovalGranted from CFO | GeneralCounsel {
-      require !closed && non_empty(required_roles)
+    on sig: ApproveDeal from CFO | GeneralCounsel {
+      require !closed && non_empty(required_roles) && sig.approved
       approvals += sig.role
       if required_roles subset_of approvals {
         closed = true

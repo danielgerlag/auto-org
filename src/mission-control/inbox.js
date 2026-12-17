@@ -4,16 +4,16 @@ function flightKind({ eventType, payload }) {
   return eventType === 'flight' ? payload?.data?.eventKind ?? payload?.data?.event_kind : null;
 }
 
-export function approvalChanged(event) {
-  return event.eventType.startsWith('approval_') || /^APPROVAL_/.test(flightKind(event));
+export function roleTaskChanged(event) {
+  return event.eventType.startsWith('role_task_') || /^ROLE_TASK_/.test(flightKind(event));
 }
 
-export async function readApprovals({ api, org, signal }) {
-  if (api.info.mode === 'visualizer' && !api.has('approvalQueue')) return api.snapshot(org.id, signal);
-  const path = api.has('approvalQueue') ? '/api/approvals/pending' : api.path(org.id, 'approvals/pending');
+export async function readRoleTasks({ api, org, signal }) {
+  if (api.info.mode === 'visualizer' && !api.has('roleTaskQueue')) return api.snapshot(org.id, signal);
+  const path = api.has('roleTaskQueue') ? '/api/role-tasks/pending' : api.path(org.id, 'role-tasks/pending');
   const { pending, mode } = await api.get(path, signal);
-  if (!Array.isArray(pending)) throw new Error('Invalid approvals response');
-  return { pendingApprovals: pending, approvalMode: mode };
+  if (!Array.isArray(pending)) throw new Error('Invalid role tasks response');
+  return { pendingRoleTasks: pending, roleTaskMode: mode };
 }
 
 export function queueChanged(event) {
@@ -24,8 +24,8 @@ export function queueChanged(event) {
 export function inboxEventKey(event, orgId, api) {
   if (event.eventType === 'resync' || event.eventType === 'deployment') return event.eventType;
   const local = event.orgId == null || event.orgId === orgId;
-  if (approvalChanged(event) && api.has('approvals'))
-    return local ? 'approvals' : api.info.mode === 'control' && 'other-approvals';
+  if (roleTaskChanged(event) && api.has('roleTasks'))
+    return local ? 'roleTasks' : api.info.mode === 'control' && 'other-role-tasks';
   if (!local) return false;
   if (queueChanged(event)) return api.has('inbox') && 'queue';
   if (!api.has('memories')) return false;
@@ -89,7 +89,7 @@ function actions(ctx, kind, subject, options) {
       if (result?.ok === false || result?.resolved === false || result?.applied === false)
         throw new Error(result.error || 'The server did not apply this action.');
       notify(`${label} submitted for ${subject}`);
-      if (kind === 'request') ctx.refreshApprovals = true;
+      if (kind === 'role task') ctx.refreshRoleTasks = true;
       else ctx.resync = true;
     } catch (err) {
       if (signal.aborted) return;
@@ -97,8 +97,8 @@ function actions(ctx, kind, subject, options) {
     } finally {
       ctx.busy = false;
       try {
-        if (!signal.aborted && (ctx.resync || ctx.refreshApprovals))
-          await update([{ eventType: ctx.resync ? 'resync' : 'approval_resolved', orgId: org.id }]);
+        if (!signal.aborted && (ctx.resync || ctx.refreshRoleTasks))
+          await update([{ eventType: ctx.resync ? 'resync' : 'role_task_resolved', orgId: org.id }]);
       } finally {
         for (const control of controls) control.disabled = false;
       }
@@ -115,59 +115,175 @@ function row(key, value, ...content) {
   return article;
 }
 
-function decisionState(request, mode, now) {
-  if (mode === 'webhook') return 'Awaiting webhook decision';
-  if (request.resolving) return 'Decision in progress';
+function responseState(request, mode, now) {
+  if (mode === 'webhook') return 'Awaiting webhook response';
+  if (request.resolving) return 'Response in progress';
   if (Date.parse(request.expiresAt) <= now) return 'Expired';
-  if (!request.requestId) return 'Missing request ID';
+  if (!request.taskId) return 'Missing task ID';
   return null;
 }
 
-function approvalDetail(ctx, request, state, mode) {
+function buildResponseForm(ctx, request, state, mode) {
   const { api, org, signal } = ctx;
-  const { actorName, actorKey, requestId, roleName, correlationId, requestedAt, expiresAt, actorStateSnapshot } = request;
-  const subject = [actorName, actorKey, roleName, `Request ${requestId}`].filter(Boolean).join(' · ');
-  function decide(approved) {
-    const reason = decisionState(request, mode, Date.now());
+  const { taskId, taskName, actorName, actorKey, roleName, schema } = request;
+  const subject = [taskName || actorName, actorKey, roleName, `Task ${taskId}`].filter(Boolean).join(' · ');
+  const responseFields = schema?.responseFields ?? [{ name: 'approved', type: 'Bool', optional: false }];
+
+  function submit(response) {
+    const reason = responseState(request, mode, Date.now());
     if (reason) throw new Error(reason);
-    return api.decide(org.id, requestId, approved, signal);
+    return api.respondRoleTask(org.id, taskId, response, signal);
   }
+
+  if (state) return el('span', 'badge', state);
+
+  // Fast one-click UX for binary approval tasks (1 Bool + optional single Str field)
+  const requiredFields = responseFields.filter(f => !f.optional);
+  const optionalStr = responseFields.length === 2 ? responseFields.find(f => f.optional && f.type === 'Str') : null;
+  if (requiredFields.length === 1 && requiredFields[0].type === 'Bool' && (responseFields.length === 1 || optionalStr)) {
+    const boolName = requiredFields[0].name;
+    let noteInput = null;
+    const wrap = el('div', 'stack');
+    if (optionalStr) {
+      noteInput = el('input');
+      noteInput.type = 'text';
+      noteInput.placeholder = `${optionalStr.name} (optional)`;
+      noteInput.setAttribute('aria-label', optionalStr.name);
+      wrap.append(el('label', 'stack', el('small', '', `${optionalStr.name} (optional)`), noteInput));
+    }
+    const buildPayload = val => {
+      const p = { [boolName]: val };
+      if (optionalStr && noteInput?.value) p[optionalStr.name] = noteInput.value;
+      return p;
+    };
+    wrap.append(actions(ctx, 'role task', subject, [
+      ['Approve', 'primary', () => submit(buildPayload(true))],
+      ['Reject', 'danger', () => submit(buildPayload(false))],
+    ]));
+    return wrap;
+  }
+
+  // Fast choice buttons for a single required enum field (<= 5 options) + optional Str
+  if (requiredFields.length === 1 && Array.isArray(requiredFields[0].options) && requiredFields[0].options.length <= 5 && (responseFields.length === 1 || optionalStr)) {
+    const enumField = requiredFields[0];
+    let noteInput = null;
+    const wrap = el('div', 'stack');
+    if (optionalStr) {
+      noteInput = el('input');
+      noteInput.type = 'text';
+      noteInput.placeholder = `${optionalStr.name} (optional)`;
+      noteInput.setAttribute('aria-label', optionalStr.name);
+      wrap.append(el('label', 'stack', el('small', '', `${optionalStr.name} (optional)`), noteInput));
+    }
+    const buildPayload = choice => {
+      const p = { [enumField.name]: choice };
+      if (optionalStr && noteInput?.value) p[optionalStr.name] = noteInput.value;
+      return p;
+    };
+    wrap.append(actions(ctx, 'role task', subject, enumField.options.map((opt, idx) => [
+      opt, idx === 0 ? 'primary' : '', () => submit(buildPayload(opt)),
+    ])));
+    return wrap;
+  }
+
+  // General schema-driven form (open-ended text, numeric, enum selects, multi-field forms)
+  const form = el('div', 'stack');
+  const getters = [];
+  for (const field of responseFields) {
+    let input;
+    if (Array.isArray(field.options) && field.options.length) {
+      input = el('select');
+      for (const opt of field.options) input.append(Object.assign(el('option', '', opt), { value: opt }));
+      if (field.defaultValue != null) input.value = String(field.defaultValue);
+      getters.push(() => [field.name, input.value]);
+    } else if (field.type === 'Bool') {
+      input = el('select');
+      input.append(Object.assign(el('option', '', 'true'), { value: 'true' }), Object.assign(el('option', '', 'false'), { value: 'false' }));
+      if (field.defaultValue != null) input.value = String(field.defaultValue);
+      getters.push(() => [field.name, input.value === 'true']);
+    } else if (field.type === 'Int' || field.type === 'Float') {
+      input = el('input');
+      input.type = 'number';
+      input.step = field.type === 'Int' ? '1' : 'any';
+      if (field.defaultValue != null) input.value = String(field.defaultValue);
+      getters.push(() => {
+        if (input.value === '') {
+          if (field.optional) return [field.name, field.defaultValue ?? 0];
+          throw new Error(`Field '${field.name}' is required.`);
+        }
+        const n = field.type === 'Int' ? parseInt(input.value, 10) : parseFloat(input.value);
+        if (!Number.isFinite(n)) throw new Error(`Field '${field.name}' must be a valid ${field.type}.`);
+        return [field.name, n];
+      });
+    } else {
+      input = el('textarea');
+      input.rows = 3;
+      input.placeholder = field.optional ? `${field.name} (optional)` : `Enter ${field.name}…`;
+      if (field.defaultValue != null) input.value = String(field.defaultValue);
+      getters.push(() => {
+        if (!input.value && !field.optional) throw new Error(`Field '${field.name}' is required.`);
+        return [field.name, input.value];
+      });
+    }
+    input.setAttribute('aria-label', field.name);
+    form.append(el('label', 'stack', el('small', '', `${field.name} (${field.type}${field.optional ? ', optional' : ''})`), input));
+  }
+  form.append(actions(ctx, 'role task', subject, [
+    ['Submit response', 'primary', () => {
+      const payload = Object.fromEntries(getters.map(g => g()));
+      return submit(payload);
+    }],
+  ]));
+  return form;
+}
+
+function roleTaskDetail(ctx, request, state, mode) {
+  const { actorName, actorKey, taskId, roleName, taskName, correlationId, requestedAt, expiresAt, contextArgs, schema, actorStateSnapshot } = request;
   const facts = el('dl', 'approval-facts');
   function fact(name, value) {
-    if (value != null) facts.append(el('dt', '', name), el('dd', '', String(value)));
+    if (value != null && value !== '') facts.append(el('dt', '', name), el('dd', '', String(value)));
   }
-  fact('Request', requestId);
+  fact('Task', taskId);
+  fact('Type', taskName);
+  fact('Actor', actorName);
   fact('Actor key', actorKey);
   fact('Requested', requestedAt);
   fact('Expires', expiresAt);
+
+  const ctxEntries = Object.entries(contextArgs ?? {});
+  const ctxList = el('dl', 'approval-facts');
+  for (const [k, v] of ctxEntries)
+    ctxList.append(el('dt', '', k), el('dd', '', String(v).length > 180 ? `${String(v).slice(0, 180)}…` : String(v)));
+
   const fields = Object.entries(actorStateSnapshot ?? {}).filter(([, value]) => value == null || typeof value !== 'object');
   const snapshot = el('dl', 'approval-facts');
   for (const [key, value] of fields.slice(0, 8))
     snapshot.append(el('dt', '', key), el('dd', '', String(value).length > 180 ? `${String(value).slice(0, 180)}…` : String(value)));
-  const evidence = details('Full request & actor state', request);
+
+  const evidence = details('Full role task payload', request);
   const review = el('article', 'stack inbox-body approval-review',
-    el('div', 'row', el('h3', '', actorName || 'Approval request'), el('span', 'badge inbox-role', roleName || 'Approval')),
+    el('div', 'row', el('h3', '', taskName || actorName || 'Role task'), el('span', 'badge inbox-role', roleName || 'Role')),
+    schema?.prompt ? el('p', '', schema.prompt) : null,
     facts, execution(ctx, correlationId),
-    fields.length ? el('div', 'stack approval-snapshot', el('h4', '', 'Actor state at request'), snapshot) : null,
+    ctxEntries.length ? el('div', 'stack approval-snapshot', el('h4', '', 'Task context'), ctxList) : null,
+    !ctxEntries.length && fields.length ? el('div', 'stack approval-snapshot', el('h4', '', 'Actor state at assignment'), snapshot) : null,
     evidence,
-    state ? el('span', 'badge', state) : actions(ctx, 'request', subject, [
-      ['Approve', 'primary', () => decide(true)], ['Reject', 'danger', () => decide(false)],
-    ]));
+    buildResponseForm(ctx, request, state, mode));
   return review;
 }
 
-function approvalQueue(ctx) {
+function roleTaskQueue(ctx) {
   const size = 25;
   const count = el('span', 'badge'), modeLabel = el('small'), range = el('small');
   const search = el('input');
   search.type = 'search';
-  search.placeholder = 'Search actor, key, request or correlation';
-  search.setAttribute('aria-label', 'Search approvals');
+  search.placeholder = 'Search task, actor, key or correlation';
+  search.setAttribute('aria-label', 'Search role tasks');
   const role = el('select');
-  role.setAttribute('aria-label', 'Approval role');
+  role.setAttribute('aria-label', 'Role filter');
   const actionable = el('input');
   actionable.type = 'checkbox';
-  const filters = el('div', 'row approval-filters', search, role, el('label', 'row', actionable, 'Ready for review'));
+  const filters = el('div', 'row approval-filters', search, role, el('label', 'row', actionable, 'Ready for response'));
   const list = el('div', 'approval-list'), detail = el('div', 'approval-detail');
   const previous = button('Previous', () => move(-1));
   const next = button('Next', () => move(1));
@@ -175,7 +291,7 @@ function approvalQueue(ctx) {
   const empty = el('p', 'muted');
   const desk = el('div', 'approval-desk', el('div', 'approval-queue', list, pager), detail);
   const panel = el('section', 'card stack inbox-section approval-panel',
-    el('div', 'row', el('h2', '', 'Pending approvals'), count, modeLabel), filters, empty, desk);
+    el('div', 'row', el('h2', '', 'Pending role tasks'), count, modeLabel), filters, empty, desk);
   let requests = [], mode, selected, page = 0, version;
 
   function move(delta) {
@@ -196,31 +312,31 @@ function approvalQueue(ctx) {
     filters.hidden = !requests.length && !term && !role.value && !actionable.checked;
     desk.hidden = !matches.length;
     empty.hidden = !!matches.length;
-    empty.textContent = matches.length ? '' : requests.length ? 'No approvals match these filters.' : 'No approvals waiting for a decision.';
-    const index = selected == null ? -1 : matches.findIndex(item => item.request.requestId === selected);
+    empty.textContent = matches.length ? '' : requests.length ? 'No role tasks match these filters.' : 'No role tasks waiting for a response.';
+    const index = selected == null ? -1 : matches.findIndex(item => item.request.taskId === selected);
     page = index >= 0 ? Math.floor(index / size) : Math.max(0, Math.min(page, Math.ceil(matches.length / size) - 1));
     const start = page * size;
     const visible = matches.slice(start, start + size);
     const current = index >= 0 ? matches[index] : visible[0];
-    selected = current?.request.requestId;
+    selected = current?.request.taskId;
     previous.disabled = !page;
     next.disabled = start + size >= matches.length;
     pager.hidden = matches.length <= size;
     range.textContent = `${start + 1}–${start + visible.length} of ${matches.length}`;
     const rows = visible.map(item => {
-      const { actorName, actorKey, requestId, roleName, expiresAt, correlationId } = item.request;
+      const { actorName, actorKey, taskId, taskName, roleName, expiresAt, correlationId } = item.request;
       const choice = button('', () => {
-        selected = requestId;
+        selected = taskId;
         draw();
         if (globalThis.matchMedia?.('(max-width: 760px)').matches) detail.scrollIntoView({ block: 'nearest' });
       }, 'approval-choice');
       const deadline = Number.isFinite(item.deadline) ? new Date(item.deadline).toLocaleString(undefined,
         { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }) : expiresAt;
-      choice.append(el('strong', '', actorName || requestId || 'Unknown actor'),
-        el('span', 'inbox-role', roleName || 'Approval'),
-        el('small', '', actorKey || correlationId || requestId),
+      choice.append(el('strong', '', taskName || actorName || taskId || 'Role task'),
+        el('span', 'inbox-role', roleName || 'Role'),
+        el('small', '', actorKey || correlationId || taskId),
         el('small', item.due ? 'approval-due' : '', item.state || (deadline ? `Due ${deadline}` : 'Pending')));
-      choice.title = [actorName, actorKey, requestId, roleName, expiresAt].filter(Boolean).join(' · ');
+      choice.title = [taskName, actorName, actorKey, taskId, roleName, expiresAt].filter(Boolean).join(' · ');
       choice.setAttribute('aria-pressed', String(item === current));
       return choice;
     });
@@ -228,23 +344,23 @@ function approvalQueue(ctx) {
     if (focus >= 0) rows[visible.indexOf(current)]?.focus({ preventScroll: true });
     const nextVersion = current && JSON.stringify([current.request, current.state, mode]);
     if (nextVersion !== version) {
-      detail.replaceChildren(...(current ? [approvalDetail(ctx, current.request, current.state, mode)] : []));
+      detail.replaceChildren(...(current ? [roleTaskDetail(ctx, current.request, current.state, mode)] : []));
       version = nextVersion;
     }
   }
-  return ({ pendingApprovals, approvalMode }) => {
+  return ({ pendingRoleTasks, roleTaskMode }) => {
     const now = Date.now();
     const roles = new Set();
-    mode = approvalMode;
+    mode = roleTaskMode;
     modeLabel.textContent = mode || '';
-    requests = pendingApprovals.map(request => {
-      const { actorName, actorKey, requestId, roleName, correlationId, expiresAt } = request;
+    requests = (pendingRoleTasks ?? []).map(request => {
+      const { actorName, actorKey, taskId, taskName, roleName, correlationId, expiresAt } = request;
       if (roleName) roles.add(roleName);
-      const state = decisionState(request, mode, now);
+      const state = responseState(request, mode, now);
       const deadline = Date.parse(expiresAt);
       return { request, state, due: !state && deadline - now <= 3600000,
         deadline: Number.isFinite(deadline) ? deadline : Infinity,
-        text: [actorName, actorKey, requestId, roleName, correlationId].join(' ').toLowerCase() };
+        text: [taskName, actorName, actorKey, taskId, roleName, correlationId].join(' ').toLowerCase() };
     });
     requests.sort((a, b) => Number(!!a.state) - Number(!!b.state) || a.deadline - b.deadline);
     const due = requests.filter(item => item.due).length;
@@ -314,7 +430,7 @@ function otherOrganizations({ org, orgs }, { pending }) {
   const links = orgs.filter(item => counts.has(item.id)).map(item =>
     link(`${item.name || item.id} · ${counts.get(item.id)} pending`, 'inbox', item.id));
   return el('aside', 'card row inbox-section', el('h2', '', 'Other organizations'),
-    ...(links.length ? links : [el('span', 'muted', 'No other pending approvals.')]));
+    ...(links.length ? links : [el('span', 'muted', 'No other pending role tasks.')]));
 }
 
 function reconcile(panel, next) {
@@ -370,40 +486,40 @@ export async function renderInbox(context) {
     return panel;
   }
   if (!org) root.append(el('p', 'empty', 'Select an available organization to review its inbox.'));
-  const decisions = panel(org && api.has('approvals'));
-  const approvals = decisions && approvalQueue(ctx);
+  const decisions = panel(org && api.has('roleTasks'));
+  const roleTasks = decisions && roleTaskQueue(ctx);
   const stores = panel(org && api.has('memories'));
-  const others = panel(api.info.mode === 'control' && api.has('approvals'));
+  const others = panel(api.info.mode === 'control' && api.has('roleTasks'));
   const durable = panel(org && api.has('inbox'));
   if (org && !decisions && !stores && !durable) root.append(el('p', 'empty', 'This host does not expose an inbox.'));
   const query = new URLSearchParams({ limit: 25 });
   if (params.has('cursor')) query.set('cursor', params.get('cursor'));
-  let memories, revision = 0, approvalRevision = 0;
+  let memories, revision = 0, roleTaskRevision = 0;
 
   async function update(events) {
     if (signal.aborted) return true;
     const all = events.some(e => e.eventType === 'resync');
     const local = events.filter(e => e.orgId == null || e.orgId === org?.id);
-    const pending = decisions && (all || local.some(approvalChanged));
-    const aggregate = others && (all || events.some(e => approvalChanged(e) && e.orgId !== org?.id));
+    const pending = decisions && (all || local.some(roleTaskChanged));
+    const aggregate = others && (all || events.some(e => roleTaskChanged(e) && e.orgId !== org?.id));
     const queueDirty = durable && (all || local.some(queueChanged));
     const changes = stores ? memoryChanges(local) : [];
     const memoryChanged = stores && (all || changes.length);
     if (!pending && !aggregate && !queueDirty && !memoryChanged) return true;
     if (ctx.busy) {
       if (all || aggregate || queueDirty || memoryChanged) ctx.resync = true;
-      else ctx.refreshApprovals = true;
+      else ctx.refreshRoleTasks = true;
       return true;
     }
     ctx.resync = false;
-    if (pending) ctx.refreshApprovals = false;
+    if (pending) ctx.refreshRoleTasks = false;
     const version = all ? ++revision : revision;
-    const approvalVersion = pending ? ++approvalRevision : approvalRevision;
+    const roleTaskVersion = pending ? ++roleTaskRevision : roleTaskRevision;
     const tasks = [];
     function load(panel, title, read, render) {
-      const outdated = () => signal.aborted || version !== revision || (panel === decisions && approvalVersion !== approvalRevision);
+      const outdated = () => signal.aborted || version !== revision || (panel === decisions && roleTaskVersion !== roleTaskRevision);
       function defer() {
-        if (panel === decisions) ctx.refreshApprovals = true;
+        if (panel === decisions) ctx.refreshRoleTasks = true;
         else ctx.resync = true;
       }
       tasks.push(read().then(data => {
@@ -427,15 +543,15 @@ export async function renderInbox(context) {
     const fullMemory = memoryChanged && (all || !memories || changes.some(change =>
       !Array.isArray(change?.staged) || !Object.hasOwn(memories, change.storeName ?? change.store)));
     if (pending) {
-      const read = fullMemory ? review : () => readApprovals(ctx);
-      load(decisions, 'Pending approvals', read, approvals);
+      const read = fullMemory ? review : () => readRoleTasks(ctx);
+      load(decisions, 'Pending role tasks', read, roleTasks);
     }
     if (fullMemory) load(stores, 'Memory proposals', review, data => proposals(ctx, memories = data.memories));
     else if (memoryChanged) {
       for (const change of changes) memories[change.storeName ?? change.store].staged = change.staged;
       reconcile(stores, proposals(ctx, memories));
     }
-    if (aggregate) load(others, 'Other organizations', () => api.get('/v1/approvals/pending', signal),
+    if (aggregate) load(others, 'Other organizations', () => api.get('/v1/role-tasks/pending', signal),
       data => otherOrganizations(ctx, data));
     if (queueDirty) load(durable, 'Durable inbox', () => api.get(api.path(org.id, `inbox?${query}`), signal),
       data => queue(ctx, data));

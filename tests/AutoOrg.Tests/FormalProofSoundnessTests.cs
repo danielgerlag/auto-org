@@ -654,13 +654,13 @@ public sealed class FormalProofSoundnessTests
         const string cyclicSla = """
             org CyclicSla version "1.0" {
               msg Pay(id: Id)
-              msg ApprovalGranted(task_id: Id, role: Str, payload_hash: Hash)
+              role_task ApprovePay(id: Id) { prompt: "Approve?" response { approved: Bool } authorizes when approved }
               role RoleA { sla: 1h on_timeout -> escalate(RoleB) }
               role RoleB { sla: 1h on_timeout -> escalate(RoleA) }
               actor Gate keyed_by(id: Id) {
                 state { paid: Bool = false }
-                on p: Pay from Ext { request_approval {RoleA} on_hash "H1" }
-                on ap: ApprovalGranted from RoleA | RoleB { paid = true }
+                on p: Pay from Ext { assign ApprovePay(id) -> {RoleA} on_hash "H1" }
+                on ap: ApprovePay from RoleA | RoleB { require ap.approved paid = true }
               }
               verify V {
                 bounds { Id: {"K1"} MaxMailboxes: {4} MaxAgentSteps: {1} }
@@ -707,7 +707,7 @@ public sealed class FormalProofSoundnessTests
             org AgentKeepsTimer version "1.0" {
               msg Start(id: Id)
               msg Done(id: Id)
-              role Ops { sla: 1h on_timeout -> default_reject }
+              role Ops { sla: 1h on_timeout -> expire }
               agent Bot {
                 harness { model: tier("m"), max_turns: 2 }
                 tools: []
@@ -734,7 +734,7 @@ public sealed class FormalProofSoundnessTests
         const string budgetCapSafe = """
             org BudgetCapTlc version "1.0" {
               msg Loop(id: Id)
-              role Ops { sla: 1h on_timeout -> default_reject }
+              role Ops { sla: 1h on_timeout -> expire }
               budget Tight { max_usd_per_correlation: 0.50 on_exceeded: escalate(Ops) }
               agent Bot {
                 harness { model: tier("m"), max_turns: 5 }
@@ -954,8 +954,8 @@ public sealed class FormalProofSoundnessTests
     private const string ExpenseGateTemplate = """
         org ExpenseGate version "0.1.0" {
           msg ReceiptParsed(claim_id: Id, amount_usd: Int)
-          msg ApprovalGranted(claim_id: Id, role: Str, payload_hash: Hash)
-          role FinanceLead { sla: 8h on_timeout -> default_reject }
+          role_task ApproveExpense(claim_id: Id) { prompt: "Approve?" response { approved: Bool } authorizes when approved }
+          role FinanceLead { sla: 8h on_timeout -> expire }
           agent A {
             harness { model: tier("fast-llm"), max_turns: 4 }
             memory_groups: []
@@ -975,11 +975,11 @@ public sealed class FormalProofSoundnessTests
                 paid_usd = p.amount_usd
               } else {
                 pending_usd = p.amount_usd
-                request_approval {FinanceLead} on_hash claim_id
+                assign ApproveExpense(claim_id) -> {FinanceLead} on_hash claim_id
               }
             }
-            on sig: ApprovalGranted from FinanceLead {
-              require !paid && pending_usd > 0
+            on sig: ApproveExpense from FinanceLead {
+              require !paid && pending_usd > 0 && sig.approved
               approvals += sig.role
               paid = true
               paid_usd = pending_usd
@@ -1022,7 +1022,7 @@ public sealed class FormalProofSoundnessTests
     private const string JudgeTemplate = """
         org JudgeFlow version "0.1.0" {
           msg Doc(doc_id: Id, body: Str)
-          role Lead { sla: 8h on_timeout -> default_reject }
+          role Lead { sla: 8h on_timeout -> expire }
           judge Screen(body: Str) {
             model: decision_tier("fast-judge")
             questions { risk: noul("is risky") }
@@ -1160,7 +1160,7 @@ public sealed class FormalProofSoundnessTests
         org TriageMultiEmit version "0.1.0" {
           msg Alert(alert_id: Id)
           msg Report(alert_id: Id, exploit: Bool)
-          role Commander { sla: 4h on_timeout -> default_reject }
+          role Commander { sla: 4h on_timeout -> expire }
           agent Triage {
             harness { model: tier("ops-llm"), max_turns: 6 }
             memory_groups: []
@@ -1202,7 +1202,7 @@ public sealed class FormalProofSoundnessTests
         org KeyPinning version "0.1.0" {
           msg Req(id: Id)
           msg Done(id: Id)
-          role Lead { sla: 8h on_timeout -> default_reject }
+          role Lead { sla: 8h on_timeout -> expire }
           agent Worker {
             harness { model: tier("fast-llm"), max_turns: 3 }
             memory_groups: []
@@ -1238,7 +1238,7 @@ public sealed class FormalProofSoundnessTests
           msg Task(id: Id)
           msg Result(id: Id)
           tool Search { effect: read_only op query(q: Str) -> Str cost_usd: 0.30 }
-          role Lead { sla: 8h on_timeout -> default_reject }
+          role Lead { sla: 8h on_timeout -> expire }
           agent Researcher {
             harness { model: tier("fast-llm"), max_turns: 3 }
             memory_groups: []
@@ -1480,7 +1480,7 @@ public sealed class FormalProofSoundnessTests
             org BusyWorker version "0.1.0" {
               msg Task(id: Id)
               msg Done(id: Id)
-              role Lead { sla: 8h on_timeout -> default_reject }
+              role Lead { sla: 8h on_timeout -> expire }
               agent Worker {
                 harness { model: tier("fast-llm"), max_turns: 3 }
                 memory_groups: []

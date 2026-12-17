@@ -3,9 +3,13 @@ org Helpdesk version "1.1.0" {
   msg TicketOpened(ticket_id: Id, priority: Int, summary: Str)
   msg TicketTriaged(ticket_id: Id, priority: Int)
   msg TicketClosed(ticket_id: Id, outcome: Str)
-  msg ApprovalGranted(ticket_id: Id, role: Str, payload_hash: Hash)
+  role_task ApproveTicketClose(ticket_id: Id, priority: Int) {
+    prompt: "Approve closing high-priority support ticket"
+    response { approved: Bool }
+    authorizes when approved
+  }
 
-  role SupportManager { sla: 2h on_timeout -> default_reject }
+  role SupportManager { sla: 2h on_timeout -> expire }
 
   tool TicketingApi {
     effect: sandboxed_mutating
@@ -48,15 +52,15 @@ org Helpdesk version "1.1.0" {
       let route = decide EscalationPolicy(m.priority)
       priority = m.priority
       if route == "manager_approval" {
-        request_approval {SupportManager} on_hash ticket_id
+        assign ApproveTicketClose(ticket_id, priority) -> {SupportManager} on_hash ticket_id
       } else {
         call TicketingApi.close_ticket(ticket_id, "auto_resolved_v2")
         closed = true
         emit TicketClosed(ticket_id, "auto_resolved_v2") -> External
       }
     }
-    on a: ApprovalGranted from SupportManager {
-      require !closed
+    on a: ApproveTicketClose from SupportManager {
+      require !closed && a.approved
       call TicketingApi.close_ticket(ticket_id, "manager_approved_v2")
       closed = true
       emit TicketClosed(ticket_id, "manager_approved_v2") -> External

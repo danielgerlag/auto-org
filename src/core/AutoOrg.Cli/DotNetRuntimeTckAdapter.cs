@@ -138,7 +138,7 @@ public sealed class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
         if (_inboxSessions.TryGetValue(session, out var existing)) return existing.Inbox;
         var bundle = OrgBundle.FromManifestJson(p["bundle"]!.ToJsonString(), ProofPolicy.DevBfs);
         var cfg = OrgRuntimeConfig.FromBindingsFile(p["bindingsPath"]!.GetValue<string>(), bundle.Spec);
-        var engine = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, cfg, [], new AutoApproveHumanHandler());
+        var engine = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, cfg, [], new AutoRespondRoleTaskHandler());
         var inbox = new IngressInbox(engine, new InMemoryInboxStore(), cfg.IngressBinding, podId: "tck");
         _inboxSessions[session] = (engine, inbox);
         return inbox;
@@ -302,7 +302,7 @@ public sealed class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
         var ledgerMock = new RecordingMockToolAdapter(baseBundle.Spec.Tools.First(t => t.Name == "LedgerApi"));
         var otherTools = baseBundle.Spec.Tools.Where(t => t.Name != "LedgerApi").Select(t => (IOrgToolAdapter)new RecordingMockToolAdapter(t));
         await using var engine = new OrgFabricEngine(
-            baseBundle, policy, cfg, [ledgerMock, .. otherTools], new AutoApproveHumanHandler(),
+            baseBundle, policy, cfg, [ledgerMock, .. otherTools], new AutoRespondRoleTaskHandler(),
             externDispatcher: new SimpleClampExtern());
 
         var pre = p["preSwapEnvelope"]!.AsObject();
@@ -362,7 +362,7 @@ public sealed class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
         var ledgerMock = new RecordingMockToolAdapter(bundle.Spec.Tools.First(t => t.Name == "LedgerApi"));
         var otherTools = bundle.Spec.Tools.Where(t => t.Name != "LedgerApi").Select(t => (IOrgToolAdapter)new RecordingMockToolAdapter(t));
         await using var engine = new OrgFabricEngine(
-            bundle, ProofPolicy.DevBfs, cfg, [ledgerMock, .. otherTools], new AutoApproveHumanHandler(),
+            bundle, ProofPolicy.DevBfs, cfg, [ledgerMock, .. otherTools], new AutoRespondRoleTaskHandler(),
             externDispatcher: new SimpleClampExtern());
 
         int recovered = await engine.RecoverPendingOutboxesAsync(ct).ConfigureAwait(false);
@@ -439,7 +439,7 @@ public sealed class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
         var mode = p["mode"]!.GetValue<string>();
         if (mode == "ingress")
         {
-            bool valid = SignedApprovalVerifier.VerifyIngressSignature(
+            bool valid = SignedRoleTaskVerifier.VerifyIngressSignature(
                 p["secret"]!.GetValue<string>(),
                 p["method"]!.GetValue<string>(),
                 p["path"]!.GetValue<string>(),
@@ -451,24 +451,29 @@ public sealed class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
                 p["signature"]!.GetValue<string>());
             return new TckResponse(true, new JsonObject { ["valid"] = valid });
         }
-        if (mode == "approval")
+        if (mode == "role_task")
         {
             var principals = p["allowedPrincipals"]!.AsArray().Select(n => n!.GetValue<string>()).ToList();
             var roleName = p["roleName"]!.GetValue<string>();
-            var verifier = new SignedApprovalVerifier(
+            var verifier = new SignedRoleTaskVerifier(
                 p["orgName"]!.GetValue<string>(),
                 p["secret"]!.GetValue<string>(),
                 new Dictionary<string, IEnumerable<string>> { [roleName] = principals });
-            var dec = new SignedApprovalDecision(
+            var sub = new SignedRoleTaskResponse(
                 p["correlationId"]!.GetValue<string>(),
                 p["actorName"]!.GetValue<string>(),
+                p["actorKey"]!.GetValue<string>(),
                 roleName,
-                p["boundHash"]!.GetValue<string>(),
+                p["taskName"]!.GetValue<string>(),
+                p["boundHash"]?.GetValue<string>() ?? "",
+                p["taskId"]!.GetValue<string>(),
                 p["principalId"]!.GetValue<string>(),
-                p["approved"]!.GetValue<bool>(),
-                "tck",
-                p["signatureHex"]!.GetValue<string>());
-            bool valid = verifier.TryVerify(dec, out _);
+                new Dictionary<string, object?>(StringComparer.Ordinal),
+                p["responseSha256"]!.GetValue<string>(),
+                p["expiresAtUnix"]!.GetValue<long>(),
+                p["signatureHex"]!.GetValue<string>(),
+                "tck");
+            bool valid = verifier.TryVerify(sub, out _);
             return new TckResponse(true, new JsonObject { ["valid"] = valid });
         }
         return new TckResponse(false, null, "BAD_MODE", mode);
@@ -483,7 +488,7 @@ public sealed class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
         var ledgerMock = new RecordingMockToolAdapter(bundle.Spec.Tools.First(t => t.Name == "LedgerApi"));
         var otherTools = bundle.Spec.Tools.Where(t => t.Name != "LedgerApi").Select(t => (IOrgToolAdapter)new RecordingMockToolAdapter(t));
         await using var engine = new OrgFabricEngine(
-            bundle, ProofPolicy.DevBfs, cfg, [ledgerMock, .. otherTools], new AutoApproveHumanHandler(),
+            bundle, ProofPolicy.DevBfs, cfg, [ledgerMock, .. otherTools], new AutoRespondRoleTaskHandler(),
             externDispatcher: new SimpleClampExtern());
 
         var envelopes = p["envelopes"]!.AsArray();
@@ -547,7 +552,7 @@ public sealed class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
 
         var tools = b1.Spec.Tools.Select(t => (IOrgToolAdapter)new RecordingMockToolAdapter(t)).ToList();
         await using var engine = new OrgFabricEngine(
-            b1, ProofPolicy.DevBfs, cfg, tools, new AutoApproveHumanHandler(),
+            b1, ProofPolicy.DevBfs, cfg, tools, new AutoRespondRoleTaskHandler(),
             externDispatcher: new SimpleClampExtern());
 
         await engine.SubmitExternalAsync("R1", "Client", "GateActor", "ContextReady",
@@ -678,7 +683,7 @@ public sealed class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
         var clock = new PausableTimeProvider();
 
         await using (var engine = new OrgFabricEngine(
-            bundle, ProofPolicy.DevBfs, cfg, [barrierTool], new AutoApproveHumanHandler(), actorStateStore: spyStore, timeProvider: clock))
+            bundle, ProofPolicy.DevBfs, cfg, [barrierTool], new AutoRespondRoleTaskHandler(), actorStateStore: spyStore, timeProvider: clock))
         {
             engine.StartReminderScheduler();
 
@@ -736,7 +741,7 @@ public sealed class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
         // 4. Restart a fresh engine against the same json_dir bindings -> TK3's reminder must survive & fire!
         int restartedRemHits = 0, rescheduledRemHits = 0;
         await using (var restarted = new OrgFabricEngine(
-            bundle, ProofPolicy.DevBfs, cfg, [barrierTool], new AutoApproveHumanHandler(), timeProvider: clock))
+            bundle, ProofPolicy.DevBfs, cfg, [barrierTool], new AutoRespondRoleTaskHandler(), timeProvider: clock))
         {
             restarted.StartReminderScheduler();
             clock.Resume();
@@ -881,7 +886,7 @@ public sealed class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
                 RetryBackoffMaxMs: 100,
                 Targets: new Dictionary<string, DeliveryTargetEntry>(StringComparer.Ordinal) { ["Receiver"] = new(MaxConcurrency: 1) });
             var cfg = new OrgRuntimeConfig(new Dictionary<string, ModelTierBinding>(), new Dictionary<string, DecisionTierBinding>(), DeliveryBinding: delivery);
-            await using var engine = new OrgFabricEngine(bundle, ProofPolicy.UnsafeUnverified, cfg, [], new AutoApproveHumanHandler());
+            await using var engine = new OrgFabricEngine(bundle, ProofPolicy.UnsafeUnverified, cfg, [], new AutoRespondRoleTaskHandler());
 
             var heldPermit = await engine.InternalDelivery.AcquireTargetPermitOrDeferAsync("Receiver", isInternal: false, isRetry: false, ct).ConfigureAwait(false);
             try
@@ -909,7 +914,7 @@ public sealed class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
         {
             var delivery = new DeliveryBindingEntry(MaxHops: 3);
             var cfg = new OrgRuntimeConfig(new Dictionary<string, ModelTierBinding>(), new Dictionary<string, DecisionTierBinding>(), DeliveryBinding: delivery);
-            await using var engine = new OrgFabricEngine(bundle, ProofPolicy.UnsafeUnverified, cfg, [], new AutoApproveHumanHandler());
+            await using var engine = new OrgFabricEngine(bundle, ProofPolicy.UnsafeUnverified, cfg, [], new AutoRespondRoleTaskHandler());
 
             await engine.SubmitExternalAsync("c-hops", "Client", "Ping", "Start",
                 new Dictionary<string, object?> { ["id"] = "A", ["n"] = 1 }, "env-hops-1", ct).ConfigureAwait(false);
@@ -938,7 +943,7 @@ public sealed class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
                     ["Pong"] = new(MaxConcurrency: 1),
                 });
             var cfg = new OrgRuntimeConfig(new Dictionary<string, ModelTierBinding>(), new Dictionary<string, DecisionTierBinding>(), DeliveryBinding: delivery);
-            await using var engine = new OrgFabricEngine(bundle, ProofPolicy.UnsafeUnverified, cfg, [], new AutoApproveHumanHandler());
+            await using var engine = new OrgFabricEngine(bundle, ProofPolicy.UnsafeUnverified, cfg, [], new AutoRespondRoleTaskHandler());
 
             var tasks = Enumerable.Range(0, 6).Select(i =>
                 engine.SubmitExternalAsync($"c-cyc-{i}", "Client", "Ping", "Start",
@@ -965,7 +970,7 @@ public sealed class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
     {
         InvokeIrreversibleToolOutbox irr => new JsonObject { ["kind"] = "irreversible_tool", ["tool"] = irr.ToolName, ["op"] = irr.OpName, ["idempotencyKey"] = irr.IdempotencyKey },
         EmitMessageOutbox em => new JsonObject { ["kind"] = "emit", ["target"] = em.Target, ["msgType"] = em.MsgType },
-        RequestApprovalOutbox ra => new JsonObject { ["kind"] = "request_approval", ["role"] = ra.RoleName, ["boundHash"] = ra.BoundHash },
+        RoleTaskOutbox rt => new JsonObject { ["kind"] = "assign_role_task", ["role"] = rt.RoleName, ["task"] = rt.TaskName, ["boundHash"] = rt.BoundHash },
         AppendMemoryOutbox am => new JsonObject { ["kind"] = "append_memory", ["memory"] = am.MemoryName, ["entry"] = am.Entry },
         CurateMemoryOutbox cm => new JsonObject { ["kind"] = "curate_memory", ["memory"] = cm.MemoryName, ["entry"] = cm.Entry },
         EscalateOutbox esc => new JsonObject { ["kind"] = "escalate", ["role"] = esc.RoleName, ["reason"] = esc.Reason },

@@ -2,7 +2,7 @@
 LangGraph Visualizer Parity (`AutoOrgVisualizerServer`):
 Serves the shared interactive SVG network UI (`viz_ui.html`) at `/` and Mission Control at `/mission`,
 streaming real-time SSE telemetry (`packet`, `node_status`, `actor_state`, `memory_state`, `flight`,
-`approval_pending`, `approval_resolved`) and wiring in-browser Approve/Reject buttons directly to
+`role_task_pending`, `role_task_resolved`) and wiring in-browser schema-driven Role Task forms directly to
 native LangGraph `interrupt()` checkpoints (`engine.resume_approval(...)`).
 
 CLI usage:
@@ -111,7 +111,7 @@ def build_topology(bundle: dict[str, Any], bindings: dict[str, Any] | None = Non
 
     right_col: list[tuple[str, str, str, dict[str, Any]]] = []
     for r in ir.get("roles") or []:
-        right_col.append((r["name"], "role", f"Human · {r.get('timeoutAction', 'default_reject')}", {"timeoutAction": r.get("timeoutAction")}))
+        right_col.append((r["name"], "role", f"Role · {r.get('timeoutAction', 'expire')}", {"timeoutAction": r.get("timeoutAction")}))
     for t in ir.get("tools") or []:
         right_col.append((t["name"], "tool", str(t.get("effect", "read_only")), {"effect": t.get("effect")}))
     for m in ir.get("memories") or []:
@@ -140,9 +140,10 @@ def build_topology(bundle: dict[str, Any], bindings: dict[str, Any] | None = Non
                 elif k == "emit":
                     for tgt in st.get("targets") or []:
                         add_edge(a["name"], tgt, st["msgType"], "message")
-                elif k == "request_approval":
+                elif k == "assign_role_task":
+                    tname = st.get("taskName") or "role_task"
                     for r in ir.get("roles") or []:
-                        add_edge(a["name"], r["name"], "approve", "governance")
+                        add_edge(a["name"], r["name"], f"assign {tname}", "governance")
     for ag in ir.get("agents") or []:
         for tb in ag.get("tools") or []:
             add_edge(ag["name"], tb["toolName"], "tool", "tool")
@@ -180,11 +181,11 @@ def build_topology(bundle: dict[str, Any], bindings: dict[str, Any] | None = Non
     }
 
 
-def _gate_match(actor: str, role: str, bound_hash: str, request_id: str | None) -> dict[str, Any]:
-    """Selects one parked gate; the engine's request id tells apart gates with the same actor, role and hash."""
-    match = {"actor": actor, "role": role, "bound_hash": bound_hash}
-    if request_id is not None:
-        match["request_id"] = request_id
+def _gate_match(actor: str, role: str, task: str, bound_hash: str, task_id: str | None) -> dict[str, Any]:
+    """Selects one parked role task; the engine's task id tells apart tasks with the same actor, role, task and hash."""
+    match = {"actor": actor, "role": role, "task": task, "bound_hash": bound_hash}
+    if task_id is not None:
+        match["task_id"] = task_id
     return match
 
 
@@ -283,7 +284,7 @@ class AutoOrgVisualizerServer:
         self.interactive_mode = True
         self._lock = threading.Lock()
         self._subscribers: dict[str, queue.Queue[str]] = {}
-        self._pending_approvals: dict[str, dict[str, Any]] = {}
+        self._pending_role_tasks: dict[str, dict[str, Any]] = {}
         self._topology = build_topology(engine.bundle, engine.bindings)
         self._default_entry = _derive_default_entry(engine.bundle)
         self._ui_html = (Path(__file__).parent / "viz_ui.html").read_text(encoding="utf-8")
@@ -413,7 +414,7 @@ class AutoOrgVisualizerServer:
         def wait() -> None:
             done = self.inbox.wait_for_terminal(envelope_id, None)
             with self._lock:
-                parked = any(p["correlationId"] == corr_id for p in self._pending_approvals.values())
+                parked = any(p["correlationId"] == corr_id for p in self._pending_role_tasks.values())
             if not parked:
                 ok = done is not None and done.status == InboxStatus.COMPLETED
                 self.broadcast("run_completed", {
@@ -435,28 +436,37 @@ class AutoOrgVisualizerServer:
         self.stop()
 
     def _handle_result(self, corr_id: str, res: dict[str, Any], final_event: bool = True) -> None:
+        from .role_tasks import build_default_response
         while "__interrupt__" in res:
             intr = res["__interrupt__"][0]
             req = intr.value if hasattr(intr, "value") else intr
+            task_name = req.get("task") or ""
             if not self.interactive_mode:
-                res = self.engine.resume_approval(
+                tdecl = next((t for t in (self.engine.ir.get("roleTasks") or []) if t["name"] == task_name), None)
+                auto_resp = build_default_response(self.engine.ir, tdecl, prefer_authorize=True) if tdecl else {}
+                res = self.engine.resume_role_task(
                     corr_id,
-                    {"approved": True, "principal": "auto-approver@local", "reason": "Auto-approved"},
-                    match=_gate_match(req["actor"], req["role"], req["bound_hash"], req.get("request_id")),
+                    {"timed_out": False, "response": auto_resp, "principal": "auto-responder@local", "reason": "Auto-responded"},
+                    match=_gate_match(req["actor"], req["role"], task_name, req.get("bound_hash", ""), req.get("task_id")),
                 )
                 continue
-            req_id = f"req_{uuid.uuid4().hex[:8]}"
+            task_id = req.get("task_id") or f"rt_{uuid.uuid4().hex[:8]}"
             pending_obj = {
-                "requestId": req_id,
+                "taskId": task_id,
                 "correlationId": corr_id,
                 "actorName": req["actor"],
+                "actorKey": req.get("key") or "__singleton__",
                 "roleName": req["role"],
-                "boundHash": req["bound_hash"],
-                "gateRequestId": req.get("request_id"),
+                "taskName": task_name,
+                "boundHash": req.get("bound_hash", ""),
+                "contextArgs": req.get("context_args") or {},
+                "schema": req.get("schema"),
+                "actorStateSnapshot": req.get("actor_state") or {},
+                "gateTaskId": req.get("task_id"),
             }
             with self._lock:
-                self._pending_approvals[req_id] = pending_obj
-            self.broadcast("approval_pending", pending_obj)
+                self._pending_role_tasks[task_id] = pending_obj
+            self.broadcast("role_task_pending", pending_obj)
             return
         if final_event:
             self.broadcast("run_completed", {"correlationId": corr_id, "ok": True})
@@ -471,7 +481,7 @@ class AutoOrgVisualizerServer:
 
     def _pending_snapshot(self) -> list[dict[str, Any]]:
         with self._lock:
-            return list(self._pending_approvals.values())
+            return list(self._pending_role_tasks.values())
 
     def _make_handler(self):
         parent = self
@@ -512,7 +522,7 @@ class AutoOrgVisualizerServer:
                         "protocolVersion": 1,
                         "runtime": "Python",
                         "mode": "visualizer",
-                        "capabilities": ["bootstrap", "approvals", "approvalQueue", "state", "flights", "dispatch", "memories", "stream"],
+                        "capabilities": ["bootstrap", "roleTasks", "roleTaskQueue", "state", "flights", "dispatch", "memories", "stream"],
                         "cluster": "Standalone",
                         "node": {
                             "id": str(os.getpid()),
@@ -530,7 +540,7 @@ class AutoOrgVisualizerServer:
                     self._send(200, f"{content_type}; charset=utf-8", raw)
                     return
 
-                if path == "/api/approvals/pending":
+                if path == "/api/role-tasks/pending":
                     self._json(200, {"pending": parent._pending_snapshot()})
                     return
 
@@ -565,8 +575,8 @@ class AutoOrgVisualizerServer:
                         "aorgSource": parent.engine.bundle.get("rawSource", ""),
                         "tlaSource": "",
                         "scenarios": parent.scenarios,
-                        "interactiveApprovals": parent.interactive_mode,
-                        "pendingApprovals": parent._pending_snapshot(),
+                        "interactiveRoleTasks": parent.interactive_mode,
+                        "pendingRoleTasks": parent._pending_snapshot(),
                         "actorStates": actor_states,
                         "memories": memories,
                         "flights": list(parent.engine.flight_log),
@@ -670,23 +680,37 @@ class AutoOrgVisualizerServer:
                         self._json(202, {"correlationId": corr_id})
                         return
 
-                    if path.startswith("/api/approvals/") and path.endswith("/resolve"):
-                        req_id = unquote(path[len("/api/approvals/"):-len("/resolve")])
+                    if path.startswith("/api/role-tasks/") and path.endswith("/respond"):
+                        from .role_tasks import validate_role_task_response
+                        task_id = unquote(path[len("/api/role-tasks/"):-len("/respond")])
                         with parent._lock:
-                            pending = parent._pending_approvals.pop(req_id, None)
+                            pending = parent._pending_role_tasks.get(task_id)
                         if pending is None:
                             self._json(404, {"resolved": False})
                             return
-                        approved = bool(body.get("approved", True))
-                        principal = body.get("principal") or "human.operator@local"
-                        reason = body.get("reason") or ("Approved in LangGraph Visualizer" if approved else "Rejected in LangGraph Visualizer")
-                        dec = {"approved": approved, "principal": principal, "reason": reason}
-                        parent.broadcast("approval_resolved", {"requestId": req_id, "decision": dec})
+                        raw_resp = body.get("response") if isinstance(body.get("response"), dict) else {}
+                        tdecl = next((t for t in (parent.engine.ir.get("roleTasks") or []) if t["name"] == pending["taskName"]), None)
+                        validated = dict(raw_resp)
+                        if tdecl is not None:
+                            vok, coerced, verr = validate_role_task_response(parent.engine.ir, tdecl, raw_resp)
+                            if not vok:
+                                self._json(400, {"resolved": False, "error": verr})
+                                return
+                            validated = coerced
+                        with parent._lock:
+                            pending = parent._pending_role_tasks.pop(task_id, None)
+                        if pending is None:
+                            self._json(404, {"resolved": False})
+                            return
+                        principal = body.get("principal") or "operator@local"
+                        reason = body.get("reason") or "Responded in Visualizer"
+                        resp_obj = {"timed_out": False, "response": validated, "principal": principal, "reason": reason}
+                        parent.broadcast("role_task_resolved", {"taskId": task_id, "response": resp_obj})
 
                         def _resume() -> None:
                             try:
-                                next_res = parent.engine.resume_approval(pending["correlationId"], dec, match=_gate_match(
-                                    pending["actorName"], pending["roleName"], pending["boundHash"], pending.get("gateRequestId"),
+                                next_res = parent.engine.resume_role_task(pending["correlationId"], resp_obj, match=_gate_match(
+                                    pending["actorName"], pending["roleName"], pending["taskName"], pending["boundHash"], pending.get("gateTaskId"),
                                 ))
                                 parent._handle_result(pending["correlationId"], next_res)
                             except Exception as exc:
@@ -696,9 +720,9 @@ class AutoOrgVisualizerServer:
                         self._json(200, {"resolved": True})
                         return
 
-                    if path == "/api/approvals/mode":
+                    if path == "/api/role-tasks/mode":
                         parent.interactive_mode = bool(body.get("interactive", True))
-                        parent.broadcast("approval_mode", {"interactive": parent.interactive_mode})
+                        parent.broadcast("role_task_mode", {"interactive": parent.interactive_mode})
                         self._json(200, {"interactive": parent.interactive_mode})
                         return
 

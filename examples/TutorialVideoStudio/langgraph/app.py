@@ -21,7 +21,7 @@ if str(RECORDER_DIR) not in sys.path:
 
 from autoorg import AutoOrgLangGraphEngine
 from contracts import (
-    ApprovalGranted,
+    ScriptApproved,
     ScriptRevisionRequested,
     StartProject,
     TutorialVideoStudioNames,
@@ -250,8 +250,8 @@ def main() -> None:
             if path.startswith("/api/projects/") and path.endswith("/approve"):
                 pid = path[len("/api/projects/"):-len("/approve")]
                 pending_prompts.pop(pid, None)
-                apr: ApprovalGranted = {"project_id": pid, "role": "Producer", "payload_hash": str(body.get("script_hash") or "")}
-                run_bg(pid, lambda: engine.submit_external(pid, "Producer", TutorialVideoStudioNames.Actors.StudioPipelineActor, "ApprovalGranted", dict(apr)))
+                apr: ScriptApproved = {"project_id": pid, "role": "Producer", "payload_hash": str(body.get("script_hash") or "")}
+                run_bg(pid, lambda: engine.submit_external(pid, "Producer", TutorialVideoStudioNames.Actors.StudioPipelineActor, "ScriptApproved", dict(apr)))
                 return self._json(202, {"ok": True})
 
             self._json(404, {"error": "not found"})

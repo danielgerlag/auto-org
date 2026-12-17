@@ -438,28 +438,28 @@ test('live map updates exact routes, selected actor and failures without replaci
   assert.equal(await root.update([{ eventType: 'resync' }]), false);
 });
 
-test('live role links count only matching approvals and clear on resolution or resync', async () => {
+test('live role links count only matching role tasks and clear on resolution or resync', async () => {
   let reads = 0;
   const roleName = 'Finance & Ops';
   const data = await api.snapshot();
   data.topology.nodes = [...nodes, { id: roleName, kind: 'role' }];
-  data.pendingApprovals = [{ roleName }, { roleName: 'Audit' }];
+  data.pendingRoleTasks = [{ roleName }, { roleName: 'Audit' }];
   const root = await page('map', { ...api, snapshot: async () => data,
     get: async path => {
-      assert.equal(path, '/api/approvals/pending');
+      assert.equal(path, '/api/role-tasks/pending');
       reads++;
       return { pending: [] };
     } });
   const badge = root.all('a').find(a => a.class === 'mc-approvals');
   assert.equal(badge.href, '#inbox?org=north&role=Finance+%26+Ops');
-  assert.equal(badge['aria-label'], 'Review 1 pending approval for Finance & Ops');
-  await root.update([signal('approval_resolved', {}), signal('flight', { eventKind: 'APPROVAL_GRANTED' })]);
+  assert.equal(badge['aria-label'], 'Review 1 pending role task for Finance & Ops');
+  await root.update([signal('role_task_resolved', {}), signal('flight', { eventKind: 'ROLE_TASK_RESPONDED' })]);
   assert.equal(reads, 1);
   assert.equal(badge.display, 'none');
-  data.pendingApprovals.push({ roleName });
+  data.pendingRoleTasks.push({ roleName });
   await root.update([{ eventType: 'resync' }]);
   assert.equal(badge.display, 'inline');
-  assert.equal(badge['aria-label'], 'Review 2 pending approvals for Finance & Ops');
+  assert.equal(badge['aria-label'], 'Review 2 pending role tasks for Finance & Ops');
 });
 
 test('a live map counts a flight overlapping a resync once, but retains distinct identical events', async () => {
@@ -478,7 +478,7 @@ test('large maps bound the overview, catalog, focus and inspector while tracking
     domains: [{ name: 'West', actors: actors.slice(0, 341).map(n => n.id), agents: ['Reviewer'] },
       { name: 'East', actors: actors.slice(341).map(n => n.id) }],
   };
-  const snapshot = async () => ({ topology, flights: [], actorStates: {}, pendingApprovals: [
+  const snapshot = async () => ({ topology, flights: [], actorStates: {}, pendingRoleTasks: [
     { roleName: 'Supervisor', expiresAt: '2000-01-01T00:00:00Z' },
   ] });
   const root = await page('map', { ...api, snapshot }, '');

@@ -276,8 +276,9 @@ public sealed class InvariantDiscoveryTests
     private const string Dispatch = """
             org Dispatch version "1.0.0" {
               msg Send(id: Id, size: Int)
-              role Reviewer { sla: 4h on_timeout -> default_reject }
-              role Other { sla: 4h on_timeout -> default_reject }
+              role_task ApproveRoute(id: Id) { prompt: "Approve?" response { approved: Bool } authorizes when approved }
+              role Reviewer { sla: 4h on_timeout -> expire }
+              role Other { sla: 4h on_timeout -> expire }
               tool Courier {
                 effect: external_irreversible
                 op route(id: Id, size: Int) -> Str
@@ -287,7 +288,7 @@ public sealed class InvariantDiscoveryTests
                 state { size: Int = 0 }
                 on s: Send from User {
                   size = s.size
-                  request_approval {Reviewer} on_hash effect_hash("Courier.route", id, size)
+                  assign ApproveRoute(id) -> {Reviewer} on_hash effect_hash("Courier.route", id, size)
                   if size > 0 { call Courier.route(id, size) }
                 }
               }
@@ -309,7 +310,7 @@ public sealed class InvariantDiscoveryTests
     public void DisjunctiveApprovalsMatchAlternativesWithoutDroppingUnboundRequirements(
         string predicate, string requestedRole, bool expectGap)
     {
-        const string request = "request_approval {Reviewer} on_hash effect_hash(\"Courier.route\", id, size)";
+        const string request = "assign ApproveRoute(id) -> {Reviewer} on_hash effect_hash(\"Courier.route\", id, size)";
         var source = Dispatch.Replace("size > 5 implies approved_by(Reviewer, id, size)", predicate)
             .Replace(request, requestedRole == "" ? "" : request.Replace("Reviewer", requestedRole));
         var gaps = InvariantDiscovery.Discover(AorgParser.Parse(source)).EffectGaps;
@@ -327,7 +328,7 @@ public sealed class InvariantDiscoveryTests
         Assert.Contains(InvariantDiscovery.Discover(AorgParser.Parse(twoSites)).EffectGaps,
             gap => gap.Operation == "Courier.route" && gap.Kind == "ApprovalBinding");
         var bothBound = twoSites.Replace("if size > 0",
-            "request_approval {Reviewer} on_hash effect_hash(\"Courier.route\", id, size + 10)\n if size > 0");
+            "assign ApproveRoute(id) -> {Reviewer} on_hash effect_hash(\"Courier.route\", id, size + 10)\n if size > 0");
         Assert.Equal("Courier.cancel", Assert.Single(InvariantDiscovery.Discover(AorgParser.Parse(bothBound)).EffectGaps).Operation);
         var missingRole = bothBound.Replace("approved_by(Reviewer, id, size)",
             "approved_by(Reviewer, id, size) && approved_by(Other, id, size)");

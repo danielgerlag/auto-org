@@ -108,6 +108,20 @@ public sealed class ValueDomains
     public IReadOnlyList<object> MessageFieldDomain(MsgDecl msg, FieldDecl f, string? targetActor = null) =>
         Memo($"msg|{msg.Name}|{f.Name}|{f.TypeName}|{targetActor ?? ""}", () => ComputeMessageFieldDomain(msg, f, targetActor));
 
+    public IReadOnlyList<object> RoleTaskFieldDomain(RoleTaskDecl task, RoleTaskResponseFieldDecl f) =>
+        Memo($"rt|{task.Name}|{f.Name}|{f.TypeName}", () =>
+        {
+            var synthetic = new FieldDecl(f.Name, f.TypeName);
+            var qualifiedBound = UserBound($"{task.Name}.{f.Name}");
+            var baseDomain = ComputeMessageFieldDomain(new MsgDecl(task.Name, [synthetic]), synthetic, null);
+            if (qualifiedBound is not { Count: > 0 }) return baseDomain;
+            if (!AutoDerive) return qualifiedBound;
+            var merged = new List<object>(baseDomain);
+            foreach (var v in qualifiedBound)
+                if (!merged.Any(x => Equals(x, v))) merged.Add(v);
+            return merged;
+        });
+
     public IReadOnlyList<double> TunableDomain(string decisionName, int index, TunableExpr tunable) =>
         Memo($"tun|{decisionName}|{index}", () => ComputeTunableDomain(decisionName, index, tunable));
 
@@ -813,6 +827,15 @@ public sealed class ValueDomains
             var ctx = new Ctx { Extern = ext.Name, ExternParams = ext.Params.Select(p => p.Name).ToHashSet(StringComparer.Ordinal) };
             Walk(ext.Ensures, ctx);
         }
+
+        foreach (var rt in _spec.RoleTaskDecls)
+        {
+            if (rt.AuthorizesWhen is null) continue;
+            var ctx = new Ctx();
+            foreach (var rf in rt.ResponseFields)
+                ctx.Locals[rf.Name] = $"msg:{rt.Name}.{rf.Name}";
+            Walk(rt.AuthorizesWhen, ctx);
+        }
     }
 
     private void AnalyzeStmts(IReadOnlyList<ActorStmt> stmts, Ctx c)
@@ -915,9 +938,10 @@ public sealed class ValueDomains
                     }
                     break;
                 }
-                case RequestApprovalStmt ra:
-                    Walk(ra.RolesExpr, c);
-                    Walk(ra.PayloadHashExpr, c);
+                case AssignRoleTaskStmt rt:
+                    foreach (var arg in rt.Args) Walk(arg, c);
+                    Walk(rt.RolesExpr, c);
+                    if (rt.PayloadHashExpr is not null) Walk(rt.PayloadHashExpr, c);
                     break;
                 case AppendMemoryStmt am: Walk(am.EntryExpr, c); break;
                 case CurateMemoryStmt cm: Walk(cm.EntryExpr, c); break;

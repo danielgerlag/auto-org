@@ -16,7 +16,11 @@ public sealed class IngressAndSignedApprovalTests
     private const string SpecSrc = """
         org IngressDemo version "0.1.0" {
           msg PayOrder(order_id: Id, amount_usd: Int)
-          msg ApprovalGranted(order_id: Id, role: Str, payload_hash: Hash)
+          role_task ApproveOrder(order_id: Id) {
+            prompt: "Approve order over $100"
+            response { approved: Bool }
+            authorizes when approved
+          }
           msg Paid(order_id: Id, amount_usd: Int)
 
           tool PayoutApi {
@@ -24,7 +28,7 @@ public sealed class IngressAndSignedApprovalTests
             op pay(order_id: Id, amount_usd: Int) -> Str
           }
 
-          role Manager { sla: 4h on_timeout -> default_reject }
+          role Manager { sla: 4h on_timeout -> expire }
 
           actor OrderActor keyed_by(order_id: Id) {
             state {
@@ -37,7 +41,7 @@ public sealed class IngressAndSignedApprovalTests
               require !paid && amount == 0
               amount = p.amount_usd
               if p.amount_usd > 100 {
-                request_approval {Manager} on_hash order_id
+                assign ApproveOrder(order_id) -> {Manager} on_hash order_id
               } else {
                 paid = true
                 call PayoutApi.pay(order_id, p.amount_usd)
@@ -45,8 +49,8 @@ public sealed class IngressAndSignedApprovalTests
               }
             }
 
-            on sig: ApprovalGranted from Manager {
-              require !paid && amount > 100
+            on sig: ApproveOrder from Manager {
+              require !paid && amount > 100 && sig.approved
               approvals += sig.role
               paid = true
               call PayoutApi.pay(order_id, amount)
@@ -120,11 +124,11 @@ public sealed class IngressAndSignedApprovalTests
             }
         });
 
-        var verifier = new SignedApprovalVerifier(spec.Name, approvalSecret, new Dictionary<string, IEnumerable<string>>
+        var verifier = new SignedRoleTaskVerifier(spec.Name, approvalSecret, new Dictionary<string, IEnumerable<string>>
         {
             ["Manager"] = ["*@managers.acme.test"]
         });
-        using var broker = new WebhookHumanApprovalBroker(verifier, $"http://127.0.0.1:{receiverPort}/notify", cardFormat: "slack", timeout: TimeSpan.FromSeconds(10));
+        using var broker = new WebhookRoleTaskBroker(verifier, $"http://127.0.0.1:{receiverPort}/notify", cardFormat: "slack", timeout: TimeSpan.FromSeconds(10));
         var payout = new MemPayoutTool();
         var cfg = new OrgRuntimeConfig(new Dictionary<string, ModelTierBinding>(), new Dictionary<string, DecisionTierBinding>());
         await using var engine = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, cfg, [payout], broker);
@@ -148,16 +152,16 @@ public sealed class IngressAndSignedApprovalTests
             Assert.Equal(HttpStatusCode.Unauthorized, badResp.StatusCode);
         }
 
-        // 1b. Spoofing internal role `Manager` or `ApprovalGranted` over `/ingress/*` is blocked with 403!
-        var spoofBody = Encoding.UTF8.GetBytes("""{"order_id":"O-250","role":"Manager","payload_hash":"O-250"}""");
-        using (var spoofReq = new HttpRequestMessage(HttpMethod.Post, $"{host.BaseUrl}/ingress/OrderActor/ApprovalGranted")
+        // 1b. Spoofing internal role `Manager` or `ApproveOrder` over `/ingress/*` is blocked with 403!
+        var spoofBody = Encoding.UTF8.GetBytes("""{"order_id":"O-250","role":"Manager","principal":"m","hash":"O-250","approved":true}""");
+        using (var spoofReq = new HttpRequestMessage(HttpMethod.Post, $"{host.BaseUrl}/ingress/OrderActor/ApproveOrder")
         {
             Content = new ByteArrayContent(spoofBody)
         })
         {
             spoofReq.Headers.Add("X-Sender", "Manager");
             spoofReq.Headers.Add("X-AutoOrg-Signature",
-                SignedApprovalVerifier.ComputeIngressSignature(ingressSecret, "POST", "/ingress/OrderActor/ApprovalGranted", "Manager", null, null, DateTimeOffset.UtcNow.ToUnixTimeSeconds().ToString(), spoofBody));
+                SignedRoleTaskVerifier.ComputeIngressSignature(ingressSecret, "POST", "/ingress/OrderActor/ApproveOrder", "Manager", null, null, DateTimeOffset.UtcNow.ToUnixTimeSeconds().ToString(), spoofBody));
             var spoofResp = await http.SendAsync(spoofReq);
             Assert.Equal(HttpStatusCode.Forbidden, spoofResp.StatusCode);
         }
@@ -174,7 +178,7 @@ public sealed class IngressAndSignedApprovalTests
             goodReq.Headers.Add("X-Idempotency-Key", "idem-o-250");
             goodReq.Headers.Add("X-AutoOrg-Timestamp", ts);
             goodReq.Headers.Add("X-AutoOrg-Signature",
-                SignedApprovalVerifier.ComputeIngressSignature(ingressSecret, "POST", "/ingress/OrderActor/PayOrder", "WebhookClient", "O-250", "idem-o-250", ts, rawOrder));
+                SignedRoleTaskVerifier.ComputeIngressSignature(ingressSecret, "POST", "/ingress/OrderActor/PayOrder", "WebhookClient", "O-250", "idem-o-250", ts, rawOrder));
             var okResp = await http.SendAsync(goodReq);
             Assert.Equal(HttpStatusCode.Accepted, okResp.StatusCode);
         }
@@ -187,35 +191,39 @@ public sealed class IngressAndSignedApprovalTests
             if (broker.ListPending().Count > 0 && notified) break;
             await Task.Delay(50);
         }
-        Assert.Single(broker.ListPending());
+        var pendingTask = Assert.Single(broker.ListPending());
         lock (receivedNotifications) Assert.NotEmpty(receivedNotifications);
+        var taskDecl = spec.RoleTaskDecls.First(t => t.Name == "ApproveOrder");
+        var approvedBody = new Dictionary<string, object?> { ["approved"] = true };
+        var approvedSha = RoleTaskCodec.ComputeResponseSha256(taskDecl, approvedBody);
+        var exp = DateTimeOffset.UtcNow.AddMinutes(5).ToUnixTimeSeconds();
 
         // 3. Unauthorized principal (including malformed `@managers.acme.test` / `evil@x@managers.acme.test`) rejected with 403!
         foreach (var badPrincipal in new[] { "intern@other.test", "@managers.acme.test", "evil@x@managers.acme.test" })
         {
-            var wrongPrincipalSig = verifier.Sign("O-250", "OrderActor", "Manager", "O-250", badPrincipal, true);
-            var wrongDec = new SignedApprovalDecision("O-250", "OrderActor", "Manager", "O-250", badPrincipal, true, "sneaky", wrongPrincipalSig);
-            var respWrong = await http.PostAsync($"{host.BaseUrl}/approvals/O-250/decide",
+            var wrongPrincipalSig = verifier.Sign("O-250", "OrderActor", "O-250", "Manager", "ApproveOrder", "O-250", pendingTask.GateId, badPrincipal, approvedSha, exp);
+            var wrongDec = new SignedRoleTaskResponse("O-250", "OrderActor", "O-250", "Manager", "ApproveOrder", "O-250", pendingTask.GateId, badPrincipal, approvedBody, approvedSha, exp, wrongPrincipalSig, "sneaky");
+            var respWrong = await http.PostAsync($"{host.BaseUrl}/role-tasks/{pendingTask.GateId}/respond",
                 new StringContent(JsonSerializer.Serialize(wrongDec), Encoding.UTF8, "application/json"));
             Assert.Equal(HttpStatusCode.Forbidden, respWrong.StatusCode);
         }
         Assert.Empty(payout.Paid);
 
-        // 3b. Path correlationId mismatch is rejected with 400!
-        var validSig = verifier.Sign("O-250", "OrderActor", "Manager", "O-250", "alice@managers.acme.test", true);
-        var validDec = new SignedApprovalDecision("O-250", "OrderActor", "Manager", "O-250", "alice@managers.acme.test", true, "Approved", validSig);
-        var respMismatch = await http.PostAsync($"{host.BaseUrl}/approvals/OTHER-ID/decide",
+        // 3b. Path taskId mismatch is rejected with 400!
+        var validSig = verifier.Sign("O-250", "OrderActor", "O-250", "Manager", "ApproveOrder", "O-250", pendingTask.GateId, "alice@managers.acme.test", approvedSha, exp);
+        var validDec = new SignedRoleTaskResponse("O-250", "OrderActor", "O-250", "Manager", "ApproveOrder", "O-250", pendingTask.GateId, "alice@managers.acme.test", approvedBody, approvedSha, exp, validSig, "Approved");
+        var respMismatch = await http.PostAsync($"{host.BaseUrl}/role-tasks/OTHER-ID/respond",
             new StringContent(JsonSerializer.Serialize(validDec), Encoding.UTF8, "application/json"));
         Assert.Equal(HttpStatusCode.BadRequest, respMismatch.StatusCode);
 
         // 4. Forged HMAC signature from an authorized principal is rejected with 403!
-        var forgedDec = new SignedApprovalDecision("O-250", "OrderActor", "Manager", "O-250", "alice@managers.acme.test", true, "forged", "deadbeef");
-        var respForged = await http.PostAsync($"{host.BaseUrl}/approvals/O-250/decide",
+        var forgedDec = validDec with { SignatureHex = "deadbeef" };
+        var respForged = await http.PostAsync($"{host.BaseUrl}/role-tasks/{pendingTask.GateId}/respond",
             new StringContent(JsonSerializer.Serialize(forgedDec), Encoding.UTF8, "application/json"));
         Assert.Equal(HttpStatusCode.Forbidden, respForged.StatusCode);
 
-        // 5. Valid signed Manager approval resumes OrderActor -> flushes PayoutApi + HMAC-signed egress webhook!
-        var respOk = await http.PostAsync($"{host.BaseUrl}/approvals/O-250/decide",
+        // 5. Valid signed Manager response resumes OrderActor -> flushes PayoutApi + HMAC-signed egress webhook!
+        var respOk = await http.PostAsync($"{host.BaseUrl}/role-tasks/{pendingTask.GateId}/respond",
             new StringContent(JsonSerializer.Serialize(validDec), Encoding.UTF8, "application/json"));
         Assert.Equal(HttpStatusCode.OK, respOk.StatusCode);
 
@@ -223,7 +231,7 @@ public sealed class IngressAndSignedApprovalTests
 
         Assert.Equal([250], payout.Paid);
         Assert.Single(receivedEgress);
-        Assert.True(SignedApprovalVerifier.VerifyWebhookSignature(egressSecret, Encoding.UTF8.GetBytes(receivedEgress[0].Body), receivedEgress[0].Sig));
+        Assert.True(SignedRoleTaskVerifier.VerifyWebhookSignature(egressSecret, Encoding.UTF8.GetBytes(receivedEgress[0].Body), receivedEgress[0].Sig));
 
         receiverCts.Cancel();
         receiver.Stop();

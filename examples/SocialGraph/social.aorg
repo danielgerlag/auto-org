@@ -29,7 +29,7 @@ org SocialGraph version "0.1.0" {
   }
 
   role Moderator {
-    sla: 24h on_timeout -> default_reject
+    sla: 24h on_timeout -> expire
   }
 
   agent Alice thread_by(thread_id) {

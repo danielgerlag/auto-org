@@ -31,7 +31,7 @@ public sealed class Phase2LearnCurateShadowTests
             when true                               => "Auto"
           }
 
-          role OpsLead { sla: 2h on_timeout -> default_reject }
+          role OpsLead { sla: 2h on_timeout -> expire }
 
           actor GateActor keyed_by(req_id: Id) {
             memory_groups: [OpsGroup]
@@ -85,7 +85,7 @@ public sealed class Phase2LearnCurateShadowTests
               msg CurateReq(req_id: Id, note: Str)
               memory Playbook : kv { classification: Internal }
               memory_group ReadOnlyGroup { Playbook: read }
-              role OpsLead { sla: 2h on_timeout -> default_reject }
+              role OpsLead { sla: 2h on_timeout -> expire }
 
               actor BadActor keyed_by(req_id: Id) {
                 memory_groups: [ReadOnlyGroup]
@@ -141,7 +141,7 @@ public sealed class Phase2LearnCurateShadowTests
                 ProofPolicy.DevBfs,
                 cfg,
                 [new RecordingMockToolAdapter(spec.Tools[0])],
-                new AutoApproveHumanHandler());
+                new AutoRespondRoleTaskHandler());
 
             // Seed canonical memory and stage two quarantine proposals
             engine.Memory.SeedCanonical("Playbook", "retry_policy=exponential backoff 3x");
@@ -289,7 +289,7 @@ public sealed class Phase2LearnCurateShadowTests
 
             var mockTool = new RecordingMockToolAdapter(spec.Tools[0]);
             var cfg = OrgRuntimeConfig.FromBindingsFile(bindingsPath, spec);
-            var engine = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, cfg, [mockTool], new AutoApproveHumanHandler());
+            var engine = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, cfg, [mockTool], new AutoRespondRoleTaskHandler());
 
             // Score 0.65: primary (0.80) => Auto + ActionApi.commit_auto; shadow (0.50) => Escalate (diverged!)
             await engine.SubmitExternalAsync("s1", "Client", "GateActor", "ReviewReq",
@@ -336,7 +336,7 @@ public sealed class Phase2LearnCurateShadowTests
                 org WideOrg version "1.0.0" {
                   msg Check(id: Id, amt: Float)
                   msg Out(id: Id, verdict: Str)
-                  role Lead { sla: 1h on_timeout -> default_reject }
+                  role Lead { sla: 1h on_timeout -> expire }
                   decision LimitGate(amt: Float) -> Str by table(first) {
                     when amt >= tunable(200, 100..2000) => "Escalate"
                     when true                           => "Auto"
@@ -469,7 +469,7 @@ public sealed class Phase2LearnCurateShadowTests
 
             var cfg = OrgRuntimeConfig.FromBindingsFile(devToml, spec);
             var mockLedger = new RecordingMockToolAdapter(spec.Tools[0]);
-            var engine = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, cfg, [mockLedger], new AutoApproveHumanHandler("risk-lead@example.com"));
+            var engine = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, cfg, [mockLedger], new AutoRespondRoleTaskHandler(principal: "risk-lead@example.com"));
 
             (string Id, int Amt, double Risk)[] batch =
             [
@@ -503,7 +503,7 @@ public sealed class Phase2LearnCurateShadowTests
                 """);
             var shadowLedger = new RecordingMockToolAdapter(spec.Tools[0]);
             var shadowEng = new OrgFabricEngine(bundle, ProofPolicy.DevBfs,
-                OrgRuntimeConfig.FromBindingsFile(shadowToml, spec), [shadowLedger], new AutoApproveHumanHandler("risk-lead@example.com"));
+                OrgRuntimeConfig.FromBindingsFile(shadowToml, spec), [shadowLedger], new AutoRespondRoleTaskHandler(principal: "risk-lead@example.com"));
             foreach (var (id, amt, risk) in batch)
             {
                 await shadowEng.SubmitExternalAsync(id, "PaymentGateway", "FraudGateActor", "TransactionSubmitted",

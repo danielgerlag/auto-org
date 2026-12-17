@@ -13,7 +13,7 @@ public sealed class AgentEmitCorrelationPinningTests
         org EmitPinning version "1.0" {
           msg Job(id: Id, note: Str)
           msg Result(id: Id, ref: Id, note: Str)
-          role Ops { sla: 1h on_timeout -> default_reject }
+          role Ops { sla: 1h on_timeout -> expire }
           agent Worker {
             harness { model: tier("m"), max_turns: 4 }
             memory_groups: []
@@ -70,7 +70,7 @@ public sealed class AgentEmitCorrelationPinningTests
         var cfg = new OrgRuntimeConfig(
             new Dictionary<string, ModelTierBinding> { ["m"] = new("fake") },
             new Dictionary<string, DecisionTierBinding>()) { PinAgentCorrelationKeys = pin };
-        var engine = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, cfg, [], new AutoApproveHumanHandler());
+        var engine = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, cfg, [], new AutoRespondRoleTaskHandler());
         var client = new ScriptedEmitClient(calls);
         engine.RegisterExternalAgent("Worker", shell =>
             new ChatClientAgent(client, instructions: shell.CompiledInstructions, name: shell.AgentName, tools: shell.BoundTools));

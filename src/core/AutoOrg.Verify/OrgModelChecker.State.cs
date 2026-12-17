@@ -41,7 +41,7 @@ public static partial class OrgModelChecker
             }
         }
     }
-    private sealed record PendingApproval(string ActorName, string Key, string RoleName, string BoundHash);
+    private sealed record PendingRoleTask(string ActorName, string Key, string RoleName, string TaskName, string BoundHash);
     private sealed record ScheduledTick(string ActorName, string Key, string Name, bool IsRepeating);
     private sealed record TickCounter(bool IsReminder, string ActorName, string Key, string Name);
     private sealed record Escalation(string Role, string Key);
@@ -84,7 +84,7 @@ public static partial class OrgModelChecker
         public IReadOnlyDictionary<string, double> Tunables { get => _tunables; set { _tunables = value; _tailRendered = null; } }
         // Immutable, so clones share them until a transition changes one.
         // Setting any of them drops the cached rendering of this part of the state.
-        private ImmutableList<PendingApproval> _approvals = [];
+        private ImmutableList<PendingRoleTask> _roleTasks = [];
         private ImmutableHashSet<ScheduledTick> _timers = [];
         private ImmutableHashSet<ScheduledTick> _reminders = [];
         private ImmutableDictionary<TickCounter, int> _tickCounts = ImmutableDictionary<TickCounter, int>.Empty;
@@ -92,7 +92,7 @@ public static partial class OrgModelChecker
         private ImmutableDictionary<WorldInputGroup, int> _worldCounts = ImmutableDictionary<WorldInputGroup, int>.Empty;
         private ImmutableHashSet<Escalation> _escalations = [];
         private string? _tailRendered;
-        public ImmutableList<PendingApproval> Approvals { get => _approvals; set { _approvals = value; _tailRendered = null; } }
+        public ImmutableList<PendingRoleTask> RoleTasks { get => _roleTasks; set { _roleTasks = value; _tailRendered = null; } }
         public ImmutableHashSet<ScheduledTick> ActiveTimers { get => _timers; set { _timers = value; _tailRendered = null; } }
         public ImmutableHashSet<ScheduledTick> ActiveReminders { get => _reminders; set { _reminders = value; _tailRendered = null; } }
         public ImmutableDictionary<TickCounter, int> RepeatingTickCounts { get => _tickCounts; set { _tickCounts = value; _tailRendered = null; } }
@@ -132,7 +132,7 @@ public static partial class OrgModelChecker
                 ActorStates = actorsCopy,
                 Mailbox = new List<MsgEnvelope>(Mailbox),
                 Tunables = Tunables,
-                Approvals = Approvals,
+                RoleTasks = RoleTasks,
                 ActiveTimers = ActiveTimers,
                 ActiveReminders = ActiveReminders,
                 RepeatingTickCounts = RepeatingTickCounts,
@@ -200,17 +200,17 @@ public static partial class OrgModelChecker
             else
             {
                 var tb = new StringBuilder();
-                if (Approvals.Count > 0)
+                if (RoleTasks.Count > 0)
                 {
-                    tb.Append("|A:");
+                    tb.Append("|RT:");
                     items.Clear();
-                    foreach (var a in Approvals)
+                    foreach (var rt in RoleTasks)
                     {
                         item.Clear();
-                        item.Append(a.ActorName).Append(':');
-                        AppendString(item, a.Key, map);
-                        item.Append(':').Append(a.RoleName).Append(':');
-                        AppendString(item, a.BoundHash, map);
+                        item.Append(rt.ActorName).Append(':');
+                        AppendString(item, rt.Key, map);
+                        item.Append(':').Append(rt.RoleName).Append(':').Append(rt.TaskName).Append(':');
+                        AppendString(item, rt.BoundHash, map);
                         items.Add(item.ToString());
                     }
                     AppendSorted(tb, items);

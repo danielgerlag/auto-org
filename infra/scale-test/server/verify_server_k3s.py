@@ -160,8 +160,8 @@ def send_order(pub_base: str, order_id: str, amount: int, out_of_order: bool, or
 def approve_order(pub_base: str, order_id: str, org_id: str | None = None, admin_base: str | None = None) -> tuple[str, str]:
     """Approve a parked FinanceLead gate via the signed approvals endpoint.
 
-    Listing is admin-port (`GET /v1/approvals/pending`). The decision
-    (`POST /v1/approvals/{id}/decide`) is on the public port and requires the admin
+    Listing is admin-port (`GET /v1/role-tasks/pending`). The decision
+    (`POST /v1/role-tasks/{id}/respond`) is on the public port and requires the admin
     API key, because this stack sets no approval HMAC secret and no JWT issuer.
     `ApprovalGranted` on `/v1/ingress` is rejected.
     """
@@ -186,7 +186,7 @@ def approve_order(pub_base: str, order_id: str, org_id: str | None = None, admin
         raise AssertionError(f"No parked FinanceLead approval for {order_id}")
     req_id = quote(str(match["requestId"]), safe="")
     decided = must_json(
-        f"{pub_base}{prefix}/approvals/{req_id}/decide",
+        f"{pub_base}{prefix}/approvals/{req_id}/respond",
         {"approved": True, "principal": "finance-lead@scale-test", "reason": "scale-test approval"},
         admin=True,
     )
@@ -197,7 +197,7 @@ def replay_resolved_approval(pub_base: str, request_id: str, org_id: str | None 
     """Replay a decide that already removed the gate. The actor committed on the first call."""
     prefix = f"/v1/orgs/{org_id}" if org_id else "/v1"
     code, data = http_json(
-        f"{pub_base}{prefix}/approvals/{quote(request_id, safe='')}/decide",
+        f"{pub_base}{prefix}/approvals/{quote(request_id, safe='')}/respond",
         {"approved": True, "principal": "finance-lead@scale-test", "reason": "scale-test replay"},
         admin=True,
     )

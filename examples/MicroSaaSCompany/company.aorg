@@ -19,7 +19,16 @@ org MicroSaaSCompany version "0.1.0" {
   msg CampaignProposal(ticket_id: Id, channel: Str, headline: Str, ad_spend_usd: Int)
   msg BudgetRequest(ticket_id: Id, kind: Str, amount_usd: Int, detail: Str)
   msg BudgetDecision(ticket_id: Id, kind: Str, approved: Bool, amount_usd: Int, note: Str)
-  msg ApprovalGranted(ticket_id: Id, role: Str, payload_hash: Hash)
+  role_task ApproveRelease(ticket_id: Id, build_hash: Hash) {
+    prompt: "Approve release candidate for production deployment"
+    response { approved: Bool }
+    authorizes when approved
+  }
+  role_task ApproveSpend(ticket_id: Id, kind: Str) {
+    prompt: "Approve refund or ad spend above auto-approve limit"
+    response { approved: Bool }
+    authorizes when approved
+  }
   msg CompanyOutcome(ticket_id: Id, department: Str, status: Str, detail: Str)
 
   // --- Typed Tools (Strict CQRS: read_only pre-commit, external_irreversible post-commit Outbox) ---
@@ -117,11 +126,11 @@ org MicroSaaSCompany version "0.1.0" {
 
   // --- Human Governance Roles ---
   role TechLead {
-    sla: 4h on_timeout -> default_reject
+    sla: 4h on_timeout -> expire
   }
 
   role Founder {
-    sla: 8h on_timeout -> default_reject
+    sla: 8h on_timeout -> expire
   }
 
   // --- Department 1: Customer Support & Product Triage Agent ---
@@ -230,15 +239,15 @@ org MicroSaaSCompany version "0.1.0" {
       let ok = call CiRunner.run_tests(rc.build_hash)
       if ok {
         ci_passed = true
-        request_approval {TechLead} on_hash rc.build_hash
+        assign ApproveRelease(ticket_id, rc.build_hash) -> {TechLead} on_hash rc.build_hash
       } else {
         ci_passed = false
         emit CompanyOutcome(ticket_id, "Engineering", "CiFailed", "Automated tests failed; deploy blocked") -> External
       }
     }
 
-    on sig: ApprovalGranted from TechLead {
-      require briefed && ci_passed && !deployed && sig.payload_hash == build_hash
+    on sig: ApproveRelease from TechLead {
+      require briefed && ci_passed && !deployed && sig.hash == build_hash && sig.approved
       approvals += sig.role
       deployed = true
       call DeployApi.deploy_release(ticket_id, feature_name, build_hash)
@@ -326,7 +335,7 @@ org MicroSaaSCompany version "0.1.0" {
         emit CompanyOutcome(ticket_id, "Finance", "RefundIssued", rr.reason) -> External
       } else {
         pending_kind = "Refund"
-        request_approval {Founder} on_hash ticket_id
+        assign ApproveSpend(ticket_id, "Refund") -> {Founder} on_hash ticket_id
       }
     }
 
@@ -344,12 +353,12 @@ org MicroSaaSCompany version "0.1.0" {
         emit BudgetDecision(ticket_id, "AdSpend", true, br.amount_usd, "Auto-approved within $500 policy limit") -> CampaignGateActor
       } else {
         pending_kind = "AdSpend"
-        request_approval {Founder} on_hash ticket_id
+        assign ApproveSpend(ticket_id, "AdSpend") -> {Founder} on_hash ticket_id
       }
     }
 
-    on sig: ApprovalGranted from Founder {
-      require pending_kind != ""
+    on sig: ApproveSpend from Founder {
+      require pending_kind != "" && sig.approved
       approvals += sig.role
       if pending_kind == "Refund" && !refund_paid && refund_usd <= available_budget_usd {
         refund_paid = true

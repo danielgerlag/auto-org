@@ -39,8 +39,12 @@ def _make_cloud_bundle() -> dict:
         "version": "0.1.0",
             "messages": [
                 {"name": "SubmitOrder", "fields": [{"name": "order_id", "type": {"name": "Id"}}, {"name": "amount_usd", "type": {"name": "Int"}}]},
-                {"name": "ApprovalGranted", "fields": [{"name": "order_id", "type": {"name": "Id"}}, {"name": "role", "type": {"name": "Str"}}, {"name": "payload_hash", "type": {"name": "Hash"}}]},
                 {"name": "OrderDone", "fields": [{"name": "order_id", "type": {"name": "Id"}}, {"name": "amount_usd", "type": {"name": "Int"}}]},
+            ],
+            "roleTasks": [
+                {"name": "ApproveOrder", "contextParams": [], "prompt": "Approve order over $100",
+                 "responseFields": [{"name": "approved", "typeName": "Bool", "optional": False, "defaultValue": None}],
+                 "authorizesWhen": {"$type": "ident", "name": "approved"}},
             ],
             "tools": [
                 {"name": "PayoutApi", "effect": "ExternalIrreversible", "opDecls": [{"name": "pay", "params": [{"name": "order_id", "type": {"name": "Id"}}, {"name": "amount_usd", "type": {"name": "Int"}}]}]},
@@ -54,7 +58,7 @@ def _make_cloud_bundle() -> dict:
             "memoryGroups": [
                 {"name": "AuditGroup", "grants": {"Audit": ["read", "append"]}},
             ],
-            "roles": [{"name": "Manager"}],
+            "roles": [{"name": "Manager", "timeoutAction": "expire"}],
             "judges": [],
             "decisions": [],
             "agents": [],
@@ -80,7 +84,7 @@ def _make_cloud_bundle() -> dict:
                                     "$type": "if",
                                     "condition": {"$type": "binary", "op": ">", "left": {"$type": "member", "target": {"$type": "ident", "name": "s"}, "member": "amount_usd"}, "right": {"$type": "lit", "value": 100}},
                                     "thenBranch": [
-                                        {"$type": "request_approval", "rolesExpr": {"$type": "set", "elements": [{"$type": "lit", "value": "Manager"}]}, "payloadHashExpr": {"$type": "ident", "name": "order_id"}},
+                                        {"$type": "assign_role_task", "taskName": "ApproveOrder", "contextArgs": [], "rolesExpr": {"$type": "set", "elements": [{"$type": "lit", "value": "Manager"}]}, "payloadHashExpr": {"$type": "ident", "name": "order_id"}},
                                     ],
                                     "elseBranch": [
                                         {"$type": "assign", "targetField": "paid", "value": {"$type": "lit", "value": True}},
@@ -93,10 +97,11 @@ def _make_cloud_bundle() -> dict:
                         },
                         {
                             "paramName": "a",
-                            "msgType": "ApprovalGranted",
+                            "msgType": "ApproveOrder",
                             "allowedSources": ["Manager"],
                             "body": [
                                 {"$type": "require", "condition": {"$type": "unary", "op": "!", "operand": {"$type": "ident", "name": "paid"}}},
+                                {"$type": "require", "condition": {"$type": "member", "target": {"$type": "ident", "name": "a"}, "member": "approved"}},
                                 {"$type": "assign", "targetField": "approvals", "setAdd": True, "value": {"$type": "member", "target": {"$type": "ident", "name": "a"}, "member": "role"}},
                                 {"$type": "assign", "targetField": "paid", "value": {"$type": "lit", "value": True}},
                                 {"$type": "let_call", "toolName": "PayoutApi", "opName": "pay", "args": [{"$type": "ident", "name": "order_id"}, {"$type": "ident", "name": "amount"}]},

@@ -20,17 +20,17 @@ function host(t, mode, capabilities, routes = {}, discovery = {}) {
     return calls;
 }
 
-test('visualizer uses bootstrap and the singular memory and resolve endpoints', async t => {
+test('visualizer uses bootstrap and the singular memory and respond endpoints', async t => {
     const bootstrap = {
         topology: { orgName: 'Shop', version: '1', nodes: [], edges: [] },
         bundle: { lawSha256: 'law', contractSha256: 'contract' },
         actorStates: { Seller: { a: { count: 1 } } }, flights: [{ id: 'f' }],
-        memories: { Ledger: { staged: [] } }, pendingApprovals: [{ requestId: 'req' }],
-        scenarios: [{ id: 'order' }], interactiveApprovals: true,
+        memories: { Ledger: { staged: [] } }, pendingRoleTasks: [{ taskId: 'req' }],
+        scenarios: [{ id: 'order' }], interactiveRoleTasks: true,
     };
-    const calls = host(t, 'visualizer', ['bootstrap', 'approvals', 'memories', 'state', 'flights'], {
+    const calls = host(t, 'visualizer', ['bootstrap', 'roleTasks', 'memories', 'state', 'flights'], {
         'GET /api/bootstrap': bootstrap,
-        'POST /api/approvals/a%20b/resolve': { resolved: true },
+        'POST /api/role-tasks/a%20b/respond': { resolved: true },
         'POST /api/memory/Ledger/curate': { promoted: 0 },
     }, { runtime: 'Python' });
     const { signal } = new AbortController();
@@ -40,42 +40,42 @@ test('visualizer uses bootstrap and the singular memory and resolve endpoints', 
         lawSha256: 'law', contractSha256: 'contract', generation: null, status: null }]);
     assert.deepEqual(await api.snapshot('local', signal), bootstrap);
     assert.equal(calls.length, 2);
-    await api.decide('local', 'a b', false);
+    await api.respondRoleTask('local', 'a b', { approved: false });
     const expectedProposal = { proposedBy: 'Seller', entry: 'note' };
     await api.curate('local', 'Ledger', 0, 'discard', expectedProposal);
     assert.deepEqual(calls.slice(-2), [
-        ['POST /api/approvals/a%20b/resolve', { approved: false }],
+        ['POST /api/role-tasks/a%20b/respond', { response: { approved: false } }],
         ['POST /api/memory/Ledger/curate', { index: 0, action: 'discard', expectedProposal }],
     ]);
 });
 
-test('embedded appliance uses bootstrap for state but REST for deferred approvals and curation', async t => {
-    host(t, 'appliance', ['bootstrap', 'approvals', 'memories', 'state'], {
-        'GET /api/bootstrap': { actorStates: { Buyer: {} }, pendingApprovals: [] },
-        'GET /v1/approvals/pending': { mode: 'deferred', pending: [{ requestId: 'deferred' }] },
+test('embedded appliance uses bootstrap for state but REST for deferred role tasks and curation', async t => {
+    host(t, 'appliance', ['bootstrap', 'roleTasks', 'memories', 'state'], {
+        'GET /api/bootstrap': { actorStates: { Buyer: {} }, pendingRoleTasks: [] },
+        'GET /v1/role-tasks/pending': { mode: 'deferred', pending: [{ taskId: 'deferred' }] },
         'POST /v1/memories/Notes/curate': { promoted: 1 },
     });
     const api = await connect();
     const data = await api.snapshot('local');
     assert.deepEqual(data.actorStates, { Buyer: {} });
-    assert.deepEqual(data.pendingApprovals, [{ requestId: 'deferred' }]);
+    assert.deepEqual(data.pendingRoleTasks, [{ taskId: 'deferred' }]);
     assert.equal((await api.curate('local', 'Notes', 0, 'promote', { proposedBy: 'A', entry: 'note' })).promoted, 1);
 });
 
-test('control scopes requests under the prefix and supplements topology with deferred gates and stores', async t => {
+test('control scopes requests under the prefix and supplements topology with deferred tasks and stores', async t => {
     const org = { orgId: 'shop-1', orgName: 'Shop', orgVersion: '2', status: 'paused', generation: 3,
         lawSha256: 'l', contractSha256: 'c' };
     const topology = { nodes: [{ kind: 'actor', id: 'Worker' },
         { kind: 'memory', id: 'Journal', metadata: { classification: 'internal' } }] };
     const routes = {
         'GET /west/v1/orgs': { orgs: [org] },
-        'GET /west/api/orgs/shop-1/topology': { topology, pendingApprovals: [], flights: [1] },
-        'GET /west/v1/orgs/shop-1/approvals/pending': { mode: 'deferred', pending: [{ requestId: 'r' }] },
+        'GET /west/api/orgs/shop-1/topology': { topology, pendingRoleTasks: [], flights: [1] },
+        'GET /west/v1/orgs/shop-1/role-tasks/pending': { mode: 'deferred', pending: [{ taskId: 'r' }] },
         'GET /west/v1/orgs/shop-1/memories/Journal': { staged: [{ entry: 5 }], canonical: [] },
-        'POST /west/v1/orgs/shop-1/approvals/r/decide': { resolved: true },
+        'POST /west/v1/orgs/shop-1/role-tasks/r/respond': { resolved: true },
         'POST /west/v1/orgs/shop-1/memories/Journal/curate': { promoted: 1 },
     };
-    const calls = host(t, 'control', ['orgs', 'topology', 'approvals', 'memories', 'flights'], routes);
+    const calls = host(t, 'control', ['orgs', 'topology', 'roleTasks', 'memories', 'flights'], routes);
     const api = await connect(undefined, '/west/');
     assert.equal(calls[0][0], 'GET /west/mission/discovery');
     assert.deepEqual(await api.orgs(), [{ id: 'shop-1', name: 'Shop', version: '2', status: 'paused',
@@ -83,18 +83,18 @@ test('control scopes requests under the prefix and supplements topology with def
     assert.equal(api.path('shop-1', 'inbox?limit=10'), '/v1/orgs/shop-1/inbox?limit=10');
     const snap = await api.snapshot('shop-1');
     assert.deepEqual(snap.flights, [1]);
-    assert.deepEqual(snap.pendingApprovals, [{ requestId: 'r' }]);
+    assert.deepEqual(snap.pendingRoleTasks, [{ taskId: 'r' }]);
     assert.deepEqual(snap.memories.Journal, { classification: 'internal', staged: [{ entry: 5 }], canonical: [] });
-    assert.equal((await api.decide('shop-1', 'r', true)).resolved, true);
+    assert.equal((await api.respondRoleTask('shop-1', 'r', { approved: true })).resolved, true);
     assert.equal((await api.curate('shop-1', 'Journal', 1, 'promote', { proposedBy: 'B', entry: 'note' })).promoted, 1);
 });
 
 test('Orleans does not probe unavailable aggregate state, flights or bootstrap', async t => {
-    host(t, 'appliance', ['health', 'ring', 'approvals', 'memories'], {
+    host(t, 'appliance', ['health', 'ring', 'roleTasks', 'memories'], {
         'GET /healthz': { org: 'Shop', version: '1', lawSha256: 'l' },
         'GET /ring': { peers: ['a'] },
-        'GET /v1/approvals/pending': { pending: [], mode: 'deferred', interactive: false },
-        'POST /v1/approvals/r/decide': { applied: true },
+        'GET /v1/role-tasks/pending': { pending: [], mode: 'deferred', interactive: false },
+        'POST /v1/role-tasks/r/respond': { applied: true },
     }, { cluster: 'orleans' });
     const api = await connect();
     const [org] = await api.orgs();
@@ -102,8 +102,8 @@ test('Orleans does not probe unavailable aggregate state, flights or bootstrap',
     assert.equal(org.lawSha256, 'l');
     assert.deepEqual(await api.ring(), { peers: ['a'] });
     assert.deepEqual(await api.snapshot(org.id), { topology: null, bundle: {}, actorStates: {}, memories: {},
-        pendingApprovals: [], flights: [], interactiveApprovals: false, approvalMode: 'deferred' });
-    assert.equal((await api.decide(org.id, 'r', true)).applied, true);
+        pendingRoleTasks: [], flights: [], interactiveRoleTasks: false, roleTaskMode: 'deferred' });
+    assert.equal((await api.respondRoleTask(org.id, 'r', { approved: true })).applied, true);
 });
 
 test('REST fallback reads only advertised resources and rejects unsupported operations', async t => {
@@ -115,11 +115,11 @@ test('REST fallback reads only advertised resources and rejects unsupported oper
     assert.deepEqual(data.actorStates, { Seller: {} });
     assert.deepEqual(data.flights, [1]);
     await assert.rejects(api.health(), /Unsupported capability/);
-    await assert.rejects(api.decide('local', 'r', false), /Unsupported capability/);
+    await assert.rejects(api.respondRoleTask('local', 'r', { approved: false }), /Unsupported capability/);
 });
 
 test('invalid origins, traversal, bad scopes and ambiguous writes never reach fetch', async t => {
-    const calls = host(t, 'control', ['approvals', 'memories']);
+    const calls = host(t, 'control', ['roleTasks', 'memories']);
     const api = await connect();
     for (const path of ['https://example.org', '//host/a', '/\\host/a', '/a/..', '/%2e%2e/b', '/%2f/a']) {
         await assert.rejects(connect(undefined, path), TypeError);
@@ -130,8 +130,8 @@ test('invalid origins, traversal, bad scopes and ambiguous writes never reach fe
         await assert.rejects(api.snapshot(id), TypeError);
     }
     assert.throws(() => api.path('x', '../y'), TypeError);
-    await assert.rejects(api.decide('x', '..', false), TypeError);
-    await assert.rejects(api.decide('x', 'r', 'false'), TypeError);
+    await assert.rejects(api.respondRoleTask('x', '..', { approved: false }), TypeError);
+    await assert.rejects(api.respondRoleTask('x', 'r', 'false'), TypeError);
     for (const index of [null, undefined, -1, 1.5, 2147483648]) {
         await assert.rejects(api.curate('x', 'Journal', index, 'discard'), TypeError);
     }
@@ -140,16 +140,16 @@ test('invalid origins, traversal, bad scopes and ambiguous writes never reach fe
 });
 
 test('HTTP failures preserve status and message without retrying writes', async t => {
-    const calls = host(t, 'appliance', ['approvals'], {
-        'POST /v1/approvals/r/decide': () => Response.json({ error: 'Unavailable' }, { status: 503 }),
+    const calls = host(t, 'appliance', ['roleTasks'], {
+        'POST /v1/role-tasks/r/respond': () => Response.json({ error: 'Unavailable' }, { status: 503 }),
     });
     const api = await connect();
-    await assert.rejects(api.decide('local', 'r', true), { status: 503, message: /Unavailable/ });
+    await assert.rejects(api.respondRoleTask('local', 'r', { approved: true }), { status: 503, message: /Unavailable/ });
     assert.equal(calls.length, 2);
 });
 
 test('cancellation reaches in-flight reads and prevents pre-aborted writes', async t => {
-    const calls = host(t, 'visualizer', ['bootstrap', 'approvals'], {
+    const calls = host(t, 'visualizer', ['bootstrap', 'roleTasks'], {
         'GET /api/bootstrap': ({ signal }) => new Promise((_, reject) =>
             signal.addEventListener('abort', () => reject(signal.reason), { once: true })),
     });
@@ -158,7 +158,7 @@ test('cancellation reaches in-flight reads and prevents pre-aborted writes', asy
     const read = api.snapshot('local', controller.signal);
     controller.abort();
     await assert.rejects(read, { name: 'AbortError' });
-    await assert.rejects(api.decide('local', 'r', false, controller.signal), { name: 'AbortError' });
+    await assert.rejects(api.respondRoleTask('local', 'r', { approved: false }, controller.signal), { name: 'AbortError' });
     assert.equal(calls.length, 2);
 });
 

@@ -14,7 +14,14 @@ org SimpleSupportDesk version "0.1.0" {
 
   msg CustomerTicket(ticket_id: Id, body: Str)
   msg DraftResolution(ticket_id: Id, reply: Str, refund_usd: Int)
-  msg ApprovalGranted(ticket_id: Id, role: Str, payload_hash: Hash)
+  role_task ApproveRefund(ticket_id: Id, amount_usd: Int) {
+    prompt: "Review and approve customer refund over $100"
+    response {
+      approved: Bool
+      optional reason: Str = ""
+    }
+    authorizes when approved
+  }
   msg TicketResolved(ticket_id: Id, reply: Str, refund_usd: Int)
 
   // External irreversible tool: ONLY the deterministic Actor can invoke this (in post-commit Outbox!)
@@ -59,7 +66,7 @@ org SimpleSupportDesk version "0.1.0" {
 
   // 3. Human Governance Role
   role Manager {
-    sla: 4h on_timeout -> default_reject
+    sla: 4h on_timeout -> expire
   }
 
   // 4. Generative AI Agent (Judgment & Synthesis ONLY — cannot call PaymentApi!)
@@ -119,19 +126,24 @@ org SimpleSupportDesk version "0.1.0" {
       } else {
         pending_usd = d.refund_usd
         pending_reply = d.reply
-        request_approval {Manager} on_hash effect_hash("PaymentApi.issue_refund", ticket_id, pending_usd)
+        assign ApproveRefund(ticket_id, pending_usd) -> {Manager} on_hash effect_hash("PaymentApi.issue_refund", ticket_id, pending_usd)
       }
     }
 
-    on sig: ApprovalGranted from Manager {
+    on sig: ApproveRefund from Manager {
       require !resolved && pending_usd > 0
-      approvals += sig.role
       resolved = true
-      paid = true
-      refund_usd = pending_usd
-      call PaymentApi.issue_refund(ticket_id, pending_usd)
-      append AuditLog(ticket_id)
-      emit TicketResolved(ticket_id, pending_reply, pending_usd) -> External
+      if sig.approved {
+        approvals += sig.role
+        paid = true
+        refund_usd = pending_usd
+        call PaymentApi.issue_refund(ticket_id, pending_usd)
+        append AuditLog(ticket_id)
+        emit TicketResolved(ticket_id, pending_reply, pending_usd) -> External
+      } else {
+        dropped = true
+        emit TicketResolved(ticket_id, "Refund declined by Manager.", 0) -> External
+      }
     }
   }
 

@@ -7,6 +7,7 @@ namespace AutoOrg.Verify;
 public interface ITlaValueDomains
 {
     IReadOnlyList<object> MessageFieldDomain(MsgDecl msg, FieldDecl f, string? targetActor = null);
+    IReadOnlyList<object> RoleTaskFieldDomain(RoleTaskDecl task, RoleTaskResponseFieldDecl f);
     IReadOnlyList<object> ExternReturnDomain(ExternFnDecl? ext, string fnName);
     IReadOnlyList<object> ToolReturnDomain(string toolName, string opName, string returnType);
     IReadOnlyList<double> JudgeProbabilitySamples(string judgeName, string path, string legacyMemberName);
@@ -74,6 +75,11 @@ public sealed class BruteForceDomains : ITlaValueDomains
             foreach (var t in d.Utility.Terms) { Scan(t.ValueExpr); _numLits.Add(t.MinVal); _numLits.Add(t.MaxVal); }
         }
         foreach (var e in spec.ExternFunctions) Scan(e.Ensures);
+        foreach (var rt in spec.RoleTaskDecls)
+        {
+            foreach (var rf in rt.ResponseFields) Scan(rf.DefaultValue);
+            Scan(rt.AuthorizesWhen);
+        }
         foreach (var p in verify.Invariants.Concat(verify.Temporals)) Scan(p.Predicate);
         foreach (var effect in verify.EffectList) Scan(effect.Predicate);
     }
@@ -106,6 +112,8 @@ public sealed class BruteForceDomains : ITlaValueDomains
                 if (msgs.TryGetValue(route.MsgType, out var m))
                     foreach (var tgt in route.Targets)
                         largest = Math.Max(largest, Product(m, tgt));
+        foreach (var rt in _spec.RoleTaskDecls)
+            largest = Math.Max(largest, rt.ResponseFields.Aggregate(1L, (acc, f) => Times(acc, Math.Max(1, RoleTaskFieldDomain(rt, f).Count))));
         foreach (var j in _spec.Judges)
         {
             long cells = 2;
@@ -134,6 +142,14 @@ public sealed class BruteForceDomains : ITlaValueDomains
             : _keyFields.Contains(f.Name);
         if (isTargetKey)
             return ValueDomains.For(_spec, _verify).MessageFieldDomain(msg, f, targetActor);
+        if (_boundsOnly && user.Count > 0) return Representable(user, f.TypeName);
+        var wide = Values(f.TypeName) ?? [$"{f.Name}_val"];
+        return Merge(wide, Representable(user, f.TypeName));
+    }
+
+    public IReadOnlyList<object> RoleTaskFieldDomain(RoleTaskDecl task, RoleTaskResponseFieldDecl f)
+    {
+        var user = UserBound($"{task.Name}.{f.Name}").Concat(UserBound(f.Name)).Concat(UserBound(f.TypeName)).ToList();
         if (_boundsOnly && user.Count > 0) return Representable(user, f.TypeName);
         var wide = Values(f.TypeName) ?? [$"{f.Name}_val"];
         return Merge(wide, Representable(user, f.TypeName));
@@ -285,7 +301,11 @@ public sealed class BruteForceDomains : ITlaValueDomains
                 case LetExternStmt le: foreach (var x in le.Args) Scan(x); break;
                 case LetCallStmt lc: foreach (var x in lc.Args) Scan(x); break;
                 case EmitStmt em: foreach (var x in em.Args) Scan(x); break;
-                case RequestApprovalStmt ra: Scan(ra.RolesExpr); Scan(ra.PayloadHashExpr); break;
+                case AssignRoleTaskStmt rt:
+                    foreach (var x in rt.Args) Scan(x);
+                    Scan(rt.RolesExpr);
+                    Scan(rt.PayloadHashExpr);
+                    break;
                 case IfStmt i: Scan(i.Condition); ScanStmts(i.ThenBranch); ScanStmts(i.ElseBranch); break;
             }
         }

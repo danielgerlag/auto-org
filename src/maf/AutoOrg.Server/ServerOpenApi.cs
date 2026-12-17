@@ -79,12 +79,13 @@ public static class ServerOpenApi
         foreach (var ag in spec.Agents) internalPrincipals.Add(ag.Name);
         foreach (var r in spec.Roles) internalPrincipals.Add(r.Name);
 
+        var roleTaskNames = spec.RoleTaskDecls.Select(rt => rt.Name).ToHashSet(StringComparer.Ordinal);
         var typedRoutes = new Dictionary<(string Target, string MsgType), HashSet<string>>();
         foreach (var actor in spec.Actors)
         {
             foreach (var h in actor.Handlers)
             {
-                if (!string.Equals(h.HandlerKind, "message", StringComparison.Ordinal) || h.MsgType == "ApprovalGranted") continue;
+                if (!string.Equals(h.HandlerKind, "message", StringComparison.Ordinal) || roleTaskNames.Contains(h.MsgType)) continue;
                 var extSources = h.AllowedSources.Where(s => !internalPrincipals.Contains(s)).ToList();
                 if (extSources.Count == 0 && h.AllowedSources.Count > 0) continue;
                 var key = (actor.Name, h.MsgType);
@@ -98,7 +99,7 @@ public static class ServerOpenApi
         {
             foreach (var msgType in agent.Receives)
             {
-                if (msgType == "ApprovalGranted") continue;
+                if (roleTaskNames.Contains(msgType)) continue;
                 var key = (agent.Name, msgType);
                 if (!typedRoutes.TryGetValue(key, out var senders))
                     typedRoutes[key] = senders = new HashSet<string>(StringComparer.Ordinal);
@@ -131,7 +132,7 @@ public static class ServerOpenApi
             ["post"] = Op(
                 summary: "Submit an external message envelope",
                 description: "Generic external ingress endpoint. Accepts optional `X-Sender`, `X-Correlation-Id`, and `X-Idempotency-Key` / `Idempotency-Key` header fallbacks when omitted from the JSON body. " +
-                             "Rejects bodies > 1 MiB (413), spoofed internal actors/agents/roles/timers or `ApprovalGranted` (403), and contract/ACL/`ensures` violations (422).",
+                             "Rejects bodies > 1 MiB (413), spoofed internal actors/agents/roles/timers or declared `role_task` responses (403), and contract/ACL/`ensures` violations (422).",
                 tag: "Ingress",
                 security: IngressAuthSecurity(),
                 parameters: MergeParams(
@@ -248,44 +249,44 @@ public static class ServerOpenApi
         };
 
         {
-            paths[$"{prefix}/approvals/pending"] = new JsonObject
+            paths[$"{prefix}/role-tasks/pending"] = new JsonObject
             {
                 ["get"] = Op(
-                    summary: "List pending human approval requests",
-                    description: "Lists parked approval gates waiting on a human role decision.",
-                    tag: "Human Approvals",
+                    summary: "List pending role tasks",
+                    description: "Lists parked role tasks waiting on a role principal response.",
+                    tag: "Role Tasks",
                     security: ReadAuthSecurity(),
                     responses: new JsonObject
                     {
-                        ["200"] = JsonResp("Pending approvals", new JsonObject { ["type"] = "object", ["additionalProperties"] = true }),
+                        ["200"] = JsonResp("Pending role tasks", new JsonObject { ["type"] = "object", ["additionalProperties"] = true }),
                         ["401"] = JsonResp("Unauthorized", Ref("ErrorResponse"))
                     })
             };
 
-            paths[$"{prefix}/approvals/{{requestId}}/decide"] = new JsonObject
+            paths[$"{prefix}/role-tasks/{{taskId}}/respond"] = new JsonObject
             {
                 ["post"] = Op(
-                    summary: "Approve or reject a parked approval gate",
-                    description: "Requires one configured approval credential before resuming the actor turn. `approval_hmac_secret` requires `signatureHex`. An OIDC issuer or `jwt_hmac_secret` requires a verified bearer token for the gate's role. When neither is configured, `admin_api_key` is required. With none of those set, the call is accepted only when every listener is bound to localhost.",
-                    tag: "Human Approvals",
-                    security: ApprovalAuthSecurity(),
-                    parameters: new JsonArray(PathParam("requestId", "Pending approval request ID (a correlationId is still accepted in webhook mode when it identifies one gate)")),
-                    requestBody: JsonBody(Ref("ApprovalDecisionRequest"), required: true),
-                    responses: ApprovalResponses())
+                    summary: "Submit a typed response to a parked role task",
+                    description: "Validates `response` against the task's `role_task` schema and requires one configured credential before resuming the actor turn. `role_task_hmac_secret` requires `signatureHex`. An OIDC issuer or `jwt_hmac_secret` requires a verified bearer token for the task's role. When neither is configured, `admin_api_key` is required. With none set, localhost binds are allowed.",
+                    tag: "Role Tasks",
+                    security: RoleTaskAuthSecurity(),
+                    parameters: new JsonArray(PathParam("taskId", "Pending role task ID")),
+                    requestBody: JsonBody(Ref("RoleTaskResponseRequest"), required: true),
+                    responses: RoleTaskResponses())
             };
         }
 
         if (!isOrleans)
         {
-            paths[$"{prefix}/approvals/callback"] = new JsonObject
+            paths[$"{prefix}/role-tasks/callback"] = new JsonObject
             {
                 ["post"] = Op(
-                    summary: "Signed webhook approval callback",
-                    description: "Receives an out-of-band human approval decision for the gate named by `requestId` (or, when only one gate matches, by `correlationId`, `actorName`, `roleName`, and `boundHash`). The body must carry a valid approval HMAC signature.",
-                    tag: "Human Approvals",
-                    security: ApprovalAuthSecurity(),
-                    requestBody: JsonBody(Ref("ApprovalDecisionRequest"), required: true),
-                    responses: ApprovalResponses())
+                    summary: "Signed webhook role task callback",
+                    description: "Receives an out-of-band role task response for the task named by `taskId`. The body must carry a valid `autoorg.role_task.v1` HMAC signature.",
+                    tag: "Role Tasks",
+                    security: RoleTaskAuthSecurity(),
+                    requestBody: JsonBody(Ref("RoleTaskResponseRequest"), required: true),
+                    responses: RoleTaskResponses())
             };
 
             paths[$"{prefix}/flights"] = new JsonObject
@@ -546,34 +547,34 @@ public static class ServerOpenApi
                     parameters: new JsonArray(PathParam("orgId", "Tenant organization ID")),
                     responses: new JsonObject { ["200"] = JsonResp("Flight log", new JsonObject { ["type"] = "array", ["items"] = new JsonObject() }), ["401"] = JsonResp("Unauthorized", Ref("ErrorResponse")), ["404"] = JsonResp("Not found", Ref("ErrorResponse")) })
             },
-            ["/v1/approvals/pending"] = new JsonObject
+            ["/v1/role-tasks/pending"] = new JsonObject
             {
-                ["get"] = Op("Aggregated cross-org approval inbox", "Lists pending human approvals across all mounted organizations.", "Human Approvals",
+                ["get"] = Op("Aggregated cross-org role task inbox", "Lists pending role tasks across all mounted organizations.", "Role Tasks",
                     security: ReadAuthSecurity(),
-                    responses: new JsonObject { ["200"] = JsonResp("Aggregated pending approvals", new JsonObject { ["type"] = "object" }), ["401"] = JsonResp("Unauthorized", Ref("ErrorResponse")), ["429"] = BackpressureResp() })
+                    responses: new JsonObject { ["200"] = JsonResp("Aggregated pending role tasks", new JsonObject { ["type"] = "object" }), ["401"] = JsonResp("Unauthorized", Ref("ErrorResponse")), ["429"] = BackpressureResp() })
             },
-            ["/v1/orgs/{orgId}/approvals/pending"] = new JsonObject
+            ["/v1/orgs/{orgId}/role-tasks/pending"] = new JsonObject
             {
-                ["get"] = Op("List pending approvals for one org", "Lists parked approval gates for `{orgId}`.", "Human Approvals",
+                ["get"] = Op("List pending role tasks for one org", "Lists parked role tasks for `{orgId}`.", "Role Tasks",
                     security: ReadAuthSecurity(),
                     parameters: new JsonArray(PathParam("orgId", "Tenant organization ID")),
-                    responses: new JsonObject { ["200"] = JsonResp("Pending approvals", new JsonObject { ["type"] = "object" }), ["401"] = JsonResp("Unauthorized", Ref("ErrorResponse")), ["404"] = JsonResp("Not found", Ref("ErrorResponse")) })
+                    responses: new JsonObject { ["200"] = JsonResp("Pending role tasks", new JsonObject { ["type"] = "object" }), ["401"] = JsonResp("Unauthorized", Ref("ErrorResponse")), ["404"] = JsonResp("Not found", Ref("ErrorResponse")) })
             },
-            ["/v1/orgs/{orgId}/approvals/{requestId}/decide"] = new JsonObject
+            ["/v1/orgs/{orgId}/role-tasks/{taskId}/respond"] = new JsonObject
             {
-                ["post"] = Op("Decide org approval gate", "Approve or reject a parked request. Requires an approval HMAC signature, a verified JWT for the gate's role, or the admin API key when neither a signing secret nor a JWT issuer is configured. With none of those set, the call is accepted only when every listener is bound to localhost.", "Human Approvals",
-                    security: ApprovalAuthSecurity(),
-                    parameters: new JsonArray(PathParam("orgId", "Tenant organization ID"), PathParam("requestId", "Pending approval request ID")),
-                    requestBody: JsonBody(Ref("ApprovalDecisionRequest"), required: true),
-                    responses: ApprovalResponses())
+                ["post"] = Op("Respond to org role task", "Submit a validated response to a parked role task.", "Role Tasks",
+                    security: RoleTaskAuthSecurity(),
+                    parameters: new JsonArray(PathParam("orgId", "Tenant organization ID"), PathParam("taskId", "Pending role task ID")),
+                    requestBody: JsonBody(Ref("RoleTaskResponseRequest"), required: true),
+                    responses: RoleTaskResponses())
             },
-            ["/v1/orgs/{orgId}/approvals/callback"] = new JsonObject
+            ["/v1/orgs/{orgId}/role-tasks/callback"] = new JsonObject
             {
-                ["post"] = Op("Signed webhook approval callback for org", "Receives an approval callback keyed by `correlationId`. The body must carry a valid approval HMAC signature.", "Human Approvals",
-                    security: ApprovalAuthSecurity(),
+                ["post"] = Op("Signed webhook role task callback for org", "Receives a signed role task response callback.", "Role Tasks",
+                    security: RoleTaskAuthSecurity(),
                     parameters: new JsonArray(PathParam("orgId", "Tenant organization ID")),
-                    requestBody: JsonBody(Ref("ApprovalDecisionRequest"), required: true),
-                    responses: ApprovalResponses())
+                    requestBody: JsonBody(Ref("RoleTaskResponseRequest"), required: true),
+                    responses: RoleTaskResponses())
             },
             ["/v1/orgs/{orgId}/openapi.json"] = new JsonObject
             {
@@ -855,17 +856,17 @@ public static class ServerOpenApi
             })),
         ["CurateResponse"] = Obj(
             ("ok", BoolProp()), ("storeName", StrProp()), ("action", StrProp()), ("promoted", IntProp())),
-        ["ApprovalDecisionRequest"] = Obj(
-            ("approved", BoolProp("true to approve, false to reject (default true)")),
-            ("principal", StrProp("Approving human principal (derived from JWT claims when authenticated via OIDC/JWT)")),
-            ("reason", StrProp("Audit reason for approval/rejection")),
-            ("signatureHex", StrProp("HMAC-SHA256 hex signature when using `SignedApprovalVerifier`")),
-            ("correlationId", StrProp("Required for `/approvals/callback`")),
-            ("actorName", StrProp()), ("roleName", StrProp()), ("boundHash", StrProp()),
-            ("requestId", StrProp("Gate request id from the pending listing; addresses one gate when several share a correlation")),
-            ("actorKey", StrProp("Gated actor instance key (signed in gate-bound decisions)")),
-            ("expiresAt", IntProp("Unix seconds after which the decision is refused; selects the gate-bound `autoorg.approval.v2` signature"))),
-        ["ApprovalDecisionResponse"] = Obj(("resolved", BoolProp()), ("error", StrProp()))
+        ["RoleTaskResponseRequest"] = Obj(
+            ("response", new JsonObject { ["type"] = "object", ["description"] = "Typed response fields matching the role_task's response block", ["additionalProperties"] = true }),
+            ("principal", StrProp("Responding principal (derived from JWT claims when authenticated via OIDC/JWT)")),
+            ("reason", StrProp("Optional audit note")),
+            ("signatureHex", StrProp("HMAC-SHA256 hex signature when using `SignedRoleTaskVerifier` (`autoorg.role_task.v1`)")),
+            ("responseSha256", StrProp("Canonical SHA-256 hex digest of the validated response")),
+            ("taskId", StrProp("Pending role task ID")),
+            ("taskName", StrProp("Declared role_task name")),
+            ("correlationId", StrProp()), ("actorName", StrProp()), ("actorKey", StrProp()), ("roleName", StrProp()), ("boundHash", StrProp()),
+            ("expiresAt", IntProp("Unix seconds after which the signed response is refused"))),
+        ["RoleTaskResponseResult"] = Obj(("resolved", BoolProp()), ("error", StrProp()))
     };
 
     private static JsonObject Op(
@@ -915,7 +916,7 @@ public static class ServerOpenApi
                 : "Message accepted and processed", Ref("IngressResponse")),
             ["400"] = JsonResp("Malformed JSON payload", Ref("ErrorResponse")),
             ["401"] = JsonResp("Invalid or missing HMAC signature / stale timestamp", Ref("ErrorResponse")),
-            ["403"] = JsonResp("Spoofed internal actor/agent/role/timer principal or forbidden ApprovalGranted", Ref("ErrorResponse")),
+            ["403"] = JsonResp("Spoofed internal actor/agent/role/timer principal or forbidden role_task response", Ref("ErrorResponse")),
             ["413"] = JsonResp("Request body exceeds 1 MiB limit", Ref("ErrorResponse")),
             ["422"] = JsonResp("Contract, ACL, or extern `ensures` violation", Ref("ErrorResponse")),
             ["429"] = BackpressureResp()
@@ -1001,14 +1002,14 @@ public static class ServerOpenApi
         };
     }
 
-    private static JsonObject ApprovalResponses() => new()
+    private static JsonObject RoleTaskResponses() => new()
     {
-        ["200"] = JsonResp("Approval decision recorded and actor resumed", Ref("ApprovalDecisionResponse")),
-        ["400"] = JsonResp("Malformed JSON or missing requestId", Ref("ErrorResponse")),
+        ["200"] = JsonResp("Role task response recorded and actor resumed", Ref("RoleTaskResponseResult")),
+        ["400"] = JsonResp("Malformed JSON or response failed role_task schema validation", Ref("ErrorResponse")),
         ["401"] = JsonResp("Bearer JWT required", Ref("ErrorResponse")),
         ["403"] = JsonResp("Invalid signature or unauthorized role principal", Ref("ErrorResponse")),
-        ["404"] = JsonResp("Pending approval not found", Ref("ErrorResponse")),
-        ["409"] = JsonResp("Approval already decided", Ref("ErrorResponse"))
+        ["404"] = JsonResp("Pending role task not found", Ref("ErrorResponse")),
+        ["409"] = JsonResp("Role task already resolved", Ref("ErrorResponse"))
     };
 
     private static JsonArray IngressHeaderParameters() => new(
@@ -1080,7 +1081,7 @@ public static class ServerOpenApi
         new JsonObject { ["BearerAuth"] = new JsonArray() },
         new JsonObject { ["ApiKeyAuth"] = new JsonArray() });
 
-    private static JsonArray ApprovalAuthSecurity() => new(
+    private static JsonArray RoleTaskAuthSecurity() => new(
         new JsonObject { ["BearerAuth"] = new JsonArray() },
         new JsonObject { ["ApiKeyAuth"] = new JsonArray() },
         new JsonObject { ["HmacSignature"] = new JsonArray() });

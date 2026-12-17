@@ -122,16 +122,16 @@ def test_langgraph_interrupt_and_quarantined_memory_end_to_end():
         "actor_states": {},
         "processed_ids": {},
         "external_outputs": [],
-        "pending_approval": None,
+        "pending_role_task": None,
     }, config=cfg)
 
     assert "__interrupt__" in paused
-    digest = paused["pending_approval"]["bound_hash"]
-    assert paused["effect_ledgers"]["RefundGateActor:T-LG-250"] == [f"gate:Manager:{digest}"]
+    digest = paused["pending_role_task"]["bound_hash"]
+    assert paused["effect_ledgers"]["RefundGateActor:T-LG-250"] == [f"gate:Manager:ApproveRefund:{digest}"]
     assert len(payouts) == 0
     assert mem_proxy.read_canonical("SupportAgent", ["SupportContext"], "FaqLessons") == []
 
-    resumed = graph.invoke(Command(resume={"approved": True, "principal": "manager@example.com"}), config=cfg)
+    resumed = graph.invoke(Command(resume={"response": {"approved": True}, "principal": "manager@example.com"}), config=cfg)
     assert resumed["effect_ledgers"]["RefundGateActor:T-LG-250"] == ["once:PaymentApi.issue_refund"]
     assert len(payouts) == 1
     assert payouts[0][2] == {"ticket_id": "T-LG-250", "amount_usd": 250}
@@ -145,7 +145,9 @@ def test_embedded_effect_commit_precedes_adapter_and_cannot_move_threads(new_inp
     bundle = json.loads((BINDINGS_PATH.parents[1] / "langgraph/desk.orgir.json").read_text())
     if request_approval:
         handler = next(h for h in bundle["ir"]["actors"][0]["handlers"] if h["msgType"] == "DraftResolution")
-        handler["body"].append({"$type": "request_approval", "rolesExpr": {"$type": "lit", "value": "Manager"},
+        handler["body"].append({"$type": "assign_role_task", "taskName": "ApproveRefund",
+                                "contextArgs": [{"$type": "ident", "name": "ticket_id"}, {"$type": "lit", "value": 40}],
+                                "rolesExpr": {"$type": "lit", "value": "Manager"},
                                 "payloadHashExpr": {"$type": "lit", "value": "follow-up"}})
     attempts = []
 
@@ -170,22 +172,22 @@ def test_embedded_effect_commit_precedes_adapter_and_cannot_move_threads(new_inp
     assert committed["actor_states"]["RefundGateActor:A"]["paid"]
     ledger = ["once:PaymentApi.issue_refund"]
     if request_approval:
-        ledger.insert(0, "gate:Manager:follow-up")
+        ledger.insert(0, "gate:Manager:ApproveRefund:follow-up")
     assert committed["effect_ledgers"]["RefundGateActor:A"] == ledger
     assert committed["pending_tools"][0]["idempotency_key"] == attempts[0]
     followup = {
         "queue": [dict(initial["queue"][0], envelope_id="new-draft"),
                   {"envelope_id": "next", "sender": "RefundGateActor", "target": "External",
                    "msg_type": "TicketResolved", "payload": {"ticket_id": "B", "reply": "next", "refund_usd": 0}}],
-        "pending_tools": [], "pending_queue": [], "effect_ledgers": {}, "pending_approval": None,
+        "pending_tools": [], "pending_queue": [], "effect_ledgers": {}, "pending_role_task": None,
     } if new_input else None
     resumed = graph.invoke(followup, config=config)
     if request_approval:
-        assert resumed["__interrupt__"][0].value == committed["pending_approval"]
-        assert resumed["pending_approval"]["bound_hash"] == "follow-up"
+        assert resumed["__interrupt__"][0].value == committed["pending_role_task"]
+        assert resumed["pending_role_task"]["bound_hash"] == "follow-up"
         assert not resumed["external_outputs"]
-        resumed = graph.invoke(Command(resume={"approved": False}), config=config)
-        assert resumed["pending_approval"] is None
+        resumed = graph.invoke(Command(resume={"response": {"approved": False}}), config=config)
+        assert resumed["pending_role_task"] is None
     assert not resumed["pending_tools"]
     assert resumed["effect_ledgers"] == committed["effect_ledgers"]
     expected = [("TicketResolved", 40)]
@@ -761,8 +763,8 @@ def test_embedded_graph_pins_agent_emit_correlation_keys(emitted_ticket, expect_
     state = {"correlation_id": "T-PIN", "queue": [{
         "envelope_id": "ext_pin", "sender": "Customer", "target": "RefundGateActor", "msg_type": "CustomerTicket",
         "payload": {"ticket_id": "T-PIN", "body": "refund $5"}}],
-        "actor_states": {}, "processed_ids": {}, "external_outputs": [], "pending_approval": None}
-    cfg = {"configurable": {"thread_id": f"T-PIN-{expect_error}"}}
+        "actor_states": {}, "processed_ids": {}, "external_outputs": [], "pending_role_task": None}
+    cfg = {"configurable": {"thread_id": "T-PIN"}}
     if expect_error:
         with pytest.raises(PermissionError, match="pinned to the inbound correlation key 'T-PIN'"):
             graph.invoke(state, config=cfg)

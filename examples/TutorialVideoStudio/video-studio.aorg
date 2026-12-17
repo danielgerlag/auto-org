@@ -27,7 +27,7 @@ org TutorialVideoStudio version "0.3.0" {
 
   msg UserAnswer(project_id: Id, answer: Str)
   msg ScriptRevisionRequested(project_id: Id, feedback: Str)
-  msg ApprovalGranted(project_id: Id, role: Str, payload_hash: Hash)
+  msg ScriptApproved(project_id: Id, role: Str, payload_hash: Hash)
 
   msg ProductionTask(project_id: Id, tutorial_url: Str, app_url: Str, script_hash: Hash, rev: Int, feedback: Str)
   msg AssetsRendered(project_id: Id, rev: Int, assets_hash: Hash, clip_summary: Str)
@@ -82,7 +82,7 @@ org TutorialVideoStudio version "0.3.0" {
   }
 
   role Producer {
-    sla: 24h on_timeout -> default_reject
+    sla: 24h on_timeout -> expire
   }
 
   // 1. Research Agent: Crawls the user's URL + adjacent docs (and inspects live app_url via official playwright-cli!), asks clarifying questions!
@@ -263,7 +263,7 @@ org TutorialVideoStudio version "0.3.0" {
       emit ScriptReply(project_id, revReq.feedback) -> ScriptAgent
     }
 
-    on sig: ApprovalGranted from Producer {
+    on sig: ScriptApproved from Producer {
       require research_ready && !script_approved && sig.payload_hash == script_hash
       approvals += sig.role
       script_approved = true
@@ -328,7 +328,7 @@ org TutorialVideoStudio version "0.3.0" {
     }
 
     world_emit Creator : StartProject -> StudioPipelineActor
-    world_emit Producer : ApprovalGranted -> StudioPipelineActor
+    world_emit Producer : ScriptApproved -> StudioPipelineActor
 
     invariant NeverPublishWithoutProducerAndQA:
       always forall s in StudioPipelineActor:

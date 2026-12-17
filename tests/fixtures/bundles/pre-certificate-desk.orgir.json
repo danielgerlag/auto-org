@@ -2,17 +2,16 @@
   "bundleVersion": "1.0",
   "orgName": "SimpleSupportDesk",
   "orgVersion": "0.1.0",
-  "contractSha256": "6db36aafff9753a595d3288f7e0d7897fb4dfcc8dbb086bb27ea338fd2414ae8",
-  "lawSha256": "bee7814be1895ab8131881451ef6700fb48077f585c8e5e6b2764740f805545d",
+  "contractSha256": "0c7c4e1311fd8ecf0a3252170c47094eb4bc38ec2a5978d08c7d4f7885d22a1d",
+  "lawSha256": "c47c3a0d2ae31274fbf42fda48b9a127a34e5e7ca617e4b45cf0fcd4fc5d51f1",
   "attestation": {
     "tier": "dev_bfs",
-    "passed": true,
-    "exploredStates": 14,
-    "transitionsExplored": 17,
-    "propertiesProved": [
-      "HighRefundRequiresManager"
-    ],
-    "verifierVersion": "aorg/0.1.0-preview.5"
+    "modelChecked": true,
+    "exploredStates": 3997,
+    "transitionsExplored": 15972,
+    "verifiedInvariants": [],
+    "verifierVersion": "0.1.0-preview.3",
+    "passed": true
   },
   "ir": {
     "name": "SimpleSupportDesk",
@@ -46,23 +45,6 @@
           {
             "name": "refund_usd",
             "typeName": "Int"
-          }
-        ]
-      },
-      {
-        "name": "ApprovalGranted",
-        "fields": [
-          {
-            "name": "ticket_id",
-            "typeName": "Id"
-          },
-          {
-            "name": "role",
-            "typeName": "Str"
-          },
-          {
-            "name": "payload_hash",
-            "typeName": "Hash"
           }
         ]
       },
@@ -181,7 +163,7 @@
           {
             "condition": {
               "$type": "binary",
-              "op": "\u003E=",
+              "op": ">=",
               "left": {
                 "$type": "member",
                 "target": {
@@ -230,7 +212,7 @@
           {
             "condition": {
               "$type": "binary",
-              "op": "\u003C=",
+              "op": "<=",
               "left": {
                 "$type": "ident",
                 "name": "usd"
@@ -248,7 +230,7 @@
           {
             "condition": {
               "$type": "binary",
-              "op": "\u003C=",
+              "op": "<=",
               "left": {
                 "$type": "ident",
                 "name": "usd"
@@ -281,7 +263,7 @@
     "roles": [
       {
         "name": "Manager",
-        "timeoutAction": "default_reject",
+        "timeoutAction": "expire",
         "escalateTarget": null,
         "slaDuration": "4h"
       }
@@ -344,7 +326,7 @@
           },
           {
             "name": "approvals",
-            "typeName": "Set\u003CRole\u003E",
+            "typeName": "Set<Role>",
             "defaultValue": {
               "$type": "set",
               "elements": []
@@ -366,7 +348,7 @@
                 "$type": "require",
                 "condition": {
                   "$type": "binary",
-                  "op": "\u0026\u0026",
+                  "op": "&&",
                   "left": {
                     "$type": "unary",
                     "op": "!",
@@ -475,21 +457,37 @@
                 "$type": "require",
                 "condition": {
                   "$type": "binary",
-                  "op": "\u0026\u0026",
+                  "op": "&&",
                   "left": {
-                    "$type": "unary",
-                    "op": "!",
-                    "operand": {
-                      "$type": "ident",
-                      "name": "resolved"
+                    "$type": "binary",
+                    "op": "&&",
+                    "left": {
+                      "$type": "unary",
+                      "op": "!",
+                      "operand": {
+                        "$type": "ident",
+                        "name": "resolved"
+                      }
+                    },
+                    "right": {
+                      "$type": "unary",
+                      "op": "!",
+                      "operand": {
+                        "$type": "ident",
+                        "name": "dropped"
+                      }
                     }
                   },
                   "right": {
-                    "$type": "unary",
-                    "op": "!",
-                    "operand": {
+                    "$type": "binary",
+                    "op": "==",
+                    "left": {
                       "$type": "ident",
-                      "name": "dropped"
+                      "name": "pending_usd"
+                    },
+                    "right": {
+                      "$type": "lit",
+                      "value": 0
                     }
                   }
                 }
@@ -692,7 +690,18 @@
                         "setAdd": false
                       },
                       {
-                        "$type": "request_approval",
+                        "$type": "assign_role_task",
+                        "taskName": "ApproveRefund",
+                        "args": [
+                          {
+                            "$type": "ident",
+                            "name": "ticket_id"
+                          },
+                          {
+                            "$type": "ident",
+                            "name": "pending_usd"
+                          }
+                        ],
                         "rolesExpr": {
                           "$type": "set",
                           "elements": [
@@ -703,8 +712,22 @@
                           ]
                         },
                         "payloadHashExpr": {
-                          "$type": "ident",
-                          "name": "ticket_id"
+                          "$type": "call",
+                          "funcName": "effect_hash",
+                          "args": [
+                            {
+                              "$type": "lit",
+                              "value": "PaymentApi.issue_refund"
+                            },
+                            {
+                              "$type": "ident",
+                              "name": "ticket_id"
+                            },
+                            {
+                              "$type": "ident",
+                              "name": "pending_usd"
+                            }
+                          ]
                         }
                       }
                     ]
@@ -717,7 +740,7 @@
           },
           {
             "paramName": "sig",
-            "msgType": "ApprovalGranted",
+            "msgType": "ApproveRefund",
             "allowedSources": [
               "Manager"
             ],
@@ -726,7 +749,7 @@
                 "$type": "require",
                 "condition": {
                   "$type": "binary",
-                  "op": "\u0026\u0026",
+                  "op": "&&",
                   "left": {
                     "$type": "unary",
                     "op": "!",
@@ -737,7 +760,7 @@
                   },
                   "right": {
                     "$type": "binary",
-                    "op": "\u003E",
+                    "op": ">",
                     "left": {
                       "$type": "ident",
                       "name": "pending_usd"
@@ -751,19 +774,6 @@
               },
               {
                 "$type": "assign",
-                "targetField": "approvals",
-                "value": {
-                  "$type": "member",
-                  "target": {
-                    "$type": "ident",
-                    "name": "sig"
-                  },
-                  "member": "role"
-                },
-                "setAdd": true
-              },
-              {
-                "$type": "assign",
                 "targetField": "resolved",
                 "value": {
                   "$type": "lit",
@@ -772,66 +782,124 @@
                 "setAdd": false
               },
               {
-                "$type": "assign",
-                "targetField": "paid",
-                "value": {
-                  "$type": "lit",
-                  "value": true
+                "$type": "if",
+                "condition": {
+                  "$type": "member",
+                  "target": {
+                    "$type": "ident",
+                    "name": "sig"
+                  },
+                  "member": "approved"
                 },
-                "setAdd": false
-              },
-              {
-                "$type": "assign",
-                "targetField": "refund_usd",
-                "value": {
-                  "$type": "ident",
-                  "name": "pending_usd"
-                },
-                "setAdd": false
-              },
-              {
-                "$type": "let_call",
-                "varName": null,
-                "toolName": "PaymentApi",
-                "opName": "issue_refund",
-                "args": [
+                "thenBranch": [
                   {
-                    "$type": "ident",
-                    "name": "ticket_id"
+                    "$type": "assign",
+                    "targetField": "approvals",
+                    "value": {
+                      "$type": "member",
+                      "target": {
+                        "$type": "ident",
+                        "name": "sig"
+                      },
+                      "member": "role"
+                    },
+                    "setAdd": true
                   },
                   {
-                    "$type": "ident",
-                    "name": "pending_usd"
-                  }
-                ]
-              },
-              {
-                "$type": "append_memory",
-                "memoryName": "AuditLog",
-                "entryExpr": {
-                  "$type": "ident",
-                  "name": "ticket_id"
-                }
-              },
-              {
-                "$type": "emit",
-                "msgType": "TicketResolved",
-                "args": [
-                  {
-                    "$type": "ident",
-                    "name": "ticket_id"
+                    "$type": "assign",
+                    "targetField": "paid",
+                    "value": {
+                      "$type": "lit",
+                      "value": true
+                    },
+                    "setAdd": false
                   },
                   {
-                    "$type": "ident",
-                    "name": "pending_reply"
+                    "$type": "assign",
+                    "targetField": "refund_usd",
+                    "value": {
+                      "$type": "ident",
+                      "name": "pending_usd"
+                    },
+                    "setAdd": false
                   },
                   {
-                    "$type": "ident",
-                    "name": "pending_usd"
+                    "$type": "let_call",
+                    "varName": null,
+                    "toolName": "PaymentApi",
+                    "opName": "issue_refund",
+                    "args": [
+                      {
+                        "$type": "ident",
+                        "name": "ticket_id"
+                      },
+                      {
+                        "$type": "ident",
+                        "name": "pending_usd"
+                      }
+                    ]
+                  },
+                  {
+                    "$type": "append_memory",
+                    "memoryName": "AuditLog",
+                    "entryExpr": {
+                      "$type": "ident",
+                      "name": "ticket_id"
+                    }
+                  },
+                  {
+                    "$type": "emit",
+                    "msgType": "TicketResolved",
+                    "args": [
+                      {
+                        "$type": "ident",
+                        "name": "ticket_id"
+                      },
+                      {
+                        "$type": "ident",
+                        "name": "pending_reply"
+                      },
+                      {
+                        "$type": "ident",
+                        "name": "pending_usd"
+                      }
+                    ],
+                    "targets": [
+                      "External"
+                    ]
                   }
                 ],
-                "targets": [
-                  "External"
+                "elseBranch": [
+                  {
+                    "$type": "assign",
+                    "targetField": "dropped",
+                    "value": {
+                      "$type": "lit",
+                      "value": true
+                    },
+                    "setAdd": false
+                  },
+                  {
+                    "$type": "emit",
+                    "msgType": "TicketResolved",
+                    "args": [
+                      {
+                        "$type": "ident",
+                        "name": "ticket_id"
+                      },
+                      {
+                        "$type": "lit",
+                        "value": "Refund declined by Manager."
+                      },
+                      {
+                        "$type": "lit",
+                        "value": 0
+                      }
+                    ],
+                    "targets": [
+                      "External"
+                    ]
+                  }
                 ]
               }
             ],
@@ -870,7 +938,7 @@
           }
         ],
         "escalatesToRole": "Manager",
-        "directive": "Read SupportPolicy, draft a helpful customer reply, and propose the exact integer \u0060refund_usd\u0060 requested\n      (or 0 if no refund is owed). Even when \u0060RefundTier\u0060 returns \u0060NeedsManager\u0060, emit the full requested\n      \u0060refund_usd\u0060 so \u0060RefundGateActor\u0060 routes it to the \u0060Manager\u0060 approval gate. Optionally propose a short\n      FAQ lesson via \u0060propose_memory_FaqLessons\u0060. Then call \u0060emit_DraftResolution_to_RefundGateActor\u0060.",
+        "directive": "Read SupportPolicy, draft a helpful customer reply, and propose the exact integer `refund_usd` requested\n      (or 0 if no refund is owed). Even when `RefundTier` returns `NeedsManager`, emit the full requested\n      `refund_usd` so `RefundGateActor` routes it to the `Manager` approval gate. Optionally propose a short\n      FAQ lesson via `propose_memory_FaqLessons`. Then call `emit_DraftResolution_to_RefundGateActor`.",
         "privateMemories": [],
         "threadByField": null,
         "maxTokens": null,
@@ -924,7 +992,7 @@
               "op": "implies",
               "left": {
                 "$type": "binary",
-                "op": "\u0026\u0026",
+                "op": "&&",
                 "left": {
                   "$type": "member",
                   "target": {
@@ -935,7 +1003,7 @@
                 },
                 "right": {
                   "$type": "binary",
-                  "op": "\u003E",
+                  "op": ">",
                   "left": {
                     "$type": "member",
                     "target": {
@@ -969,7 +1037,121 @@
             }
           }
         ],
-        "temporals": []
+        "temporals": [],
+        "effects": [
+          {
+            "name": "RefundRequiresApproval",
+            "toolName": "PaymentApi",
+            "opName": "issue_refund",
+            "actorName": "RefundGateActor",
+            "arguments": [
+              "ticket_id",
+              "amount_usd"
+            ],
+            "predicate": {
+              "$type": "binary",
+              "op": "implies",
+              "left": {
+                "$type": "binary",
+                "op": ">",
+                "left": {
+                  "$type": "ident",
+                  "name": "amount_usd"
+                },
+                "right": {
+                  "$type": "lit",
+                  "value": 100
+                }
+              },
+              "right": {
+                "$type": "call",
+                "funcName": "approved_by",
+                "args": [
+                  {
+                    "$type": "ident",
+                    "name": "Manager"
+                  },
+                  {
+                    "$type": "ident",
+                    "name": "ticket_id"
+                  },
+                  {
+                    "$type": "ident",
+                    "name": "amount_usd"
+                  }
+                ]
+              }
+            },
+            "keyArgument": null
+          },
+          {
+            "name": "RefundMatchesRecord",
+            "toolName": "PaymentApi",
+            "opName": "issue_refund",
+            "actorName": "RefundGateActor",
+            "arguments": [
+              "ticket_id",
+              "amount_usd"
+            ],
+            "predicate": {
+              "$type": "binary",
+              "op": "&&",
+              "left": {
+                "$type": "binary",
+                "op": "&&",
+                "left": {
+                  "$type": "member",
+                  "target": {
+                    "$type": "ident",
+                    "name": "state"
+                  },
+                  "member": "paid"
+                },
+                "right": {
+                  "$type": "binary",
+                  "op": ">",
+                  "left": {
+                    "$type": "ident",
+                    "name": "amount_usd"
+                  },
+                  "right": {
+                    "$type": "lit",
+                    "value": 0
+                  }
+                }
+              },
+              "right": {
+                "$type": "binary",
+                "op": "==",
+                "left": {
+                  "$type": "ident",
+                  "name": "amount_usd"
+                },
+                "right": {
+                  "$type": "member",
+                  "target": {
+                    "$type": "ident",
+                    "name": "state"
+                  },
+                  "member": "refund_usd"
+                }
+              }
+            },
+            "keyArgument": null
+          },
+          {
+            "name": "OneRefundPerTicket",
+            "toolName": "PaymentApi",
+            "opName": "issue_refund",
+            "actorName": "RefundGateActor",
+            "arguments": [
+              "ticket_id",
+              "amount_usd"
+            ],
+            "predicate": null,
+            "keyArgument": "ticket_id"
+          }
+        ]
       }
     ],
     "externFns": [],
@@ -979,7 +1161,44 @@
     "budgetDecls": null,
     "domainDecls": null,
     "worldDecls": null,
-    "migrateDecls": null
+    "migrateDecls": null,
+    "roleTasks": [
+      {
+        "name": "ApproveRefund",
+        "params": [
+          {
+            "name": "ticket_id",
+            "typeName": "Id"
+          },
+          {
+            "name": "amount_usd",
+            "typeName": "Int"
+          }
+        ],
+        "prompt": "Review and approve customer refund over $100",
+        "responseFields": [
+          {
+            "name": "approved",
+            "typeName": "Bool",
+            "isOptional": false,
+            "defaultValue": null
+          },
+          {
+            "name": "reason",
+            "typeName": "Str",
+            "isOptional": true,
+            "defaultValue": {
+              "$type": "lit",
+              "value": ""
+            }
+          }
+        ],
+        "authorizesWhen": {
+          "$type": "ident",
+          "name": "approved"
+        }
+      }
+    ]
   },
-  "rawSource": "// ============================================================================\n// SimpleSupportDesk (desk.aorg) \u2014 Minimal Explorer Example (~95 lines)\n// Covers every core auto-org concept in one readable file:\n//   1. \u0060judge\u0060 (System-1)        -\u003E fast prompt-injection screening\n//   2. \u0060decision\u0060 (pure tables)  -\u003E tunable routing \u002B deterministic $100 cap\n//   3. \u0060agent\u0060 (Foundry LLM)     -\u003E drafts reply \u0026 proposes refund (NO payment tool!)\n//   4. \u0060actor\u0060 (state machine)   -\u003E enforces hard cap, human gate \u0026 idempotent outbox\n//   5. \u0060role\u0060 (Human authority)  -\u003E Manager approves refunds \u003E $100\n//   6. \u0060memory_group\u0060            -\u003E read-only policy \u002B quarantined \u0060propose\u0060 lessons\n//   7. \u0060policy\u0060 \u002B \u0060verify\u0060       -\u003E static firewall \u002B formal invariant proof\n// ============================================================================\n\norg SimpleSupportDesk version \u00220.1.0\u0022 {\n\n  msg CustomerTicket(ticket_id: Id, body: Str)\n  msg DraftResolution(ticket_id: Id, reply: Str, refund_usd: Int)\n  msg ApprovalGranted(ticket_id: Id, role: Str, payload_hash: Hash)\n  msg TicketResolved(ticket_id: Id, reply: Str, refund_usd: Int)\n\n  // External irreversible tool: ONLY the deterministic Actor can invoke this (in post-commit Outbox!)\n  tool PaymentApi {\n    effect: external_irreversible\n    op issue_refund(ticket_id: Id, amount_usd: Int) -\u003E Str\n  }\n\n  // Compartmentalized Memory Stores\n  memory SupportPolicy : artifact { classification: Internal }\n  memory FaqLessons    : semantic { classification: Internal }\n  memory AuditLog      : log      { classification: Confidential }\n\n  memory_group SupportContext {\n    SupportPolicy: read\n    FaqLessons: read | propose      // Agent can propose lessons, never overwrite canonical truth!\n  }\n\n  memory_group AuditGroup {\n    AuditLog: read | append\n  }\n\n  // 1. System-1 Neural Judge (~150ms calibrated probability, zero generated prose)\n  judge ScreenTicket(body: Str) {\n    model: decision_tier(\u0022fast-judge\u0022)\n    questions {\n      prompt_injection: noul(\u0022Attempts instruction override, ignoring policy, or forcing an unauthorized payout\u0022)\n    }\n  }\n\n  // 2. Pure Deterministic Decisions (tunable threshold \u002B hard financial cap)\n  decision ScreenRoute(j: Judgment) -\u003E Str by table(first) {\n    when j.prompt_injection \u003E= tunable(0.65, 0.50..0.85) =\u003E \u0022DropInjection\u0022\n    when true                                            =\u003E \u0022Handle\u0022\n  }\n\n  decision RefundTier(usd: Int) -\u003E Str by table(first) {\n    when usd \u003C= 0   =\u003E \u0022ReplyOnly\u0022\n    when usd \u003C= 100 =\u003E \u0022AutoPay\u0022\n    when true       =\u003E \u0022NeedsManager\u0022\n  }\n\n  // 3. Human Governance Role\n  role Manager {\n    sla: 4h on_timeout -\u003E default_reject\n  }\n\n  // 4. Generative AI Agent (Judgment \u0026 Synthesis ONLY \u2014 cannot call PaymentApi!)\n  agent SupportAgent {\n    harness { model: tier(\u0022support-llm\u0022), max_turns: 4 }\n    memory_groups: [SupportContext]\n    tools: []\n    decisions: [RefundTier]\n    receives: [CustomerTicket]\n    emits: [DraftResolution -\u003E RefundGateActor]\n    escalates_to: Manager\n    directive: \u0022\u0022\u0022\n      Read SupportPolicy, draft a helpful customer reply, and propose the exact integer \u0060refund_usd\u0060 requested\n      (or 0 if no refund is owed). Even when \u0060RefundTier\u0060 returns \u0060NeedsManager\u0060, emit the full requested\n      \u0060refund_usd\u0060 so \u0060RefundGateActor\u0060 routes it to the \u0060Manager\u0060 approval gate. Optionally propose a short\n      FAQ lesson via \u0060propose_memory_FaqLessons\u0060. Then call \u0060emit_DraftResolution_to_RefundGateActor\u0060.\n    \u0022\u0022\u0022\n  }\n\n  // 5. Deterministic Actor Gate (Topology = Law)\n  actor RefundGateActor keyed_by(ticket_id: Id) {\n    memory_groups: [AuditGroup]\n    state {\n      dropped: Bool = false\n      resolved: Bool = false\n      paid: Bool = false\n      refund_usd: Int = 0\n      pending_usd: Int = 0\n      pending_reply: Str = \u0022\u0022\n      approvals: Set\u003CRole\u003E = {}\n    }\n\n    on t: CustomerTicket from Customer {\n      require !resolved \u0026\u0026 !dropped\n      let j = judge ScreenTicket(t.body)\n      let route = decide ScreenRoute(j)\n      if route == \u0022DropInjection\u0022 {\n        dropped = true\n      } else {\n        emit CustomerTicket(ticket_id, t.body) -\u003E SupportAgent\n      }\n    }\n\n    on d: DraftResolution from SupportAgent {\n      require !resolved \u0026\u0026 !dropped\n      let tier = decide RefundTier(d.refund_usd)\n      if tier == \u0022ReplyOnly\u0022 {\n        resolved = true\n        emit TicketResolved(ticket_id, d.reply, 0) -\u003E External\n      } else if tier == \u0022AutoPay\u0022 {\n        resolved = true\n        paid = true\n        refund_usd = d.refund_usd\n        call PaymentApi.issue_refund(ticket_id, d.refund_usd)\n        append AuditLog(ticket_id)\n        emit TicketResolved(ticket_id, d.reply, d.refund_usd) -\u003E External\n      } else {\n        pending_usd = d.refund_usd\n        pending_reply = d.reply\n        request_approval {Manager} on_hash ticket_id\n      }\n    }\n\n    on sig: ApprovalGranted from Manager {\n      require !resolved \u0026\u0026 pending_usd \u003E 0\n      approvals \u002B= sig.role\n      resolved = true\n      paid = true\n      refund_usd = pending_usd\n      call PaymentApi.issue_refund(ticket_id, pending_usd)\n      append AuditLog(ticket_id)\n      emit TicketResolved(ticket_id, pending_reply, pending_usd) -\u003E External\n    }\n  }\n\n  // 6. Static Capability Firewall \u002B Formal Proof\n  policy FinancialControls {\n    deny agent(*) -\u003E tool(PaymentApi)\n  }\n\n  verify SupportGuarantees {\n    bounds {\n      Id: {\u0022T1\u0022}\n      refund_usd: {0, 40, 250}\n      MaxMailboxes: {4}\n      MaxAgentSteps: {2}\n    }\n\n    world_emit Customer : CustomerTicket -\u003E RefundGateActor\n\n    // Proves NO prompt injection or LLM hallucination can ever pay \u003E $100 without Manager approval!\n    invariant HighRefundRequiresManager:\n      always forall g in RefundGateActor:\n        (g.paid \u0026\u0026 g.refund_usd \u003E 100) implies (Manager in g.approvals)\n  }\n}\n"
+  "rawSource": "// ============================================================================\n// SimpleSupportDesk (desk.aorg) \u2014 Minimal Explorer Example\n// Covers every core auto-org concept in one readable file:\n//   1. `judge` (System-1)        -> fast prompt-injection screening\n//   2. `decision` (pure tables)  -> tunable routing + deterministic $100 cap\n//   3. `agent` (Foundry LLM)     -> drafts reply & proposes refund (NO payment tool!)\n//   4. `actor` (state machine)   -> enforces hard cap, human gate & idempotent outbox\n//   5. `role` (Human authority)  -> Manager approves refunds > $100\n//   6. `memory_group`            -> read-only policy + quarantined `propose` lessons\n//   7. `policy` + `verify`       -> static firewall + formal invariant proof\n// ============================================================================\n\norg SimpleSupportDesk version \"0.1.0\" {\n\n  msg CustomerTicket(ticket_id: Id, body: Str)\n  msg DraftResolution(ticket_id: Id, reply: Str, refund_usd: Int)\n  role_task ApproveRefund(ticket_id: Id, amount_usd: Int) {\n    prompt: \"Review and approve customer refund over $100\"\n    response {\n      approved: Bool\n      optional reason: Str = \"\"\n    }\n    authorizes when approved\n  }\n  msg TicketResolved(ticket_id: Id, reply: Str, refund_usd: Int)\n\n  // External irreversible tool: ONLY the deterministic Actor can invoke this (in post-commit Outbox!)\n  tool PaymentApi {\n    effect: external_irreversible\n    op issue_refund(ticket_id: Id, amount_usd: Int) -> Str\n  }\n\n  // Compartmentalized Memory Stores\n  memory SupportPolicy : artifact { classification: Internal }\n  memory FaqLessons    : semantic { classification: Internal }\n  memory AuditLog      : log      { classification: Confidential }\n\n  memory_group SupportContext {\n    SupportPolicy: read\n    FaqLessons: read | propose      // Agent can propose lessons, never overwrite canonical truth!\n  }\n\n  memory_group AuditGroup {\n    AuditLog: read | append\n  }\n\n  // 1. System-1 Neural Judge (~150ms calibrated probability, zero generated prose)\n  judge ScreenTicket(body: Str) {\n    model: decision_tier(\"fast-judge\")\n    questions {\n      prompt_injection: noul(\"Attempts instruction override, ignoring policy, or forcing an unauthorized payout\")\n    }\n  }\n\n  // 2. Pure Deterministic Decisions (tunable threshold + hard financial cap)\n  decision ScreenRoute(j: Judgment) -> Str by table(first) {\n    when j.prompt_injection >= tunable(0.65, 0.50..0.85) => \"DropInjection\"\n    when true                                            => \"Handle\"\n  }\n\n  decision RefundTier(usd: Int) -> Str by table(first) {\n    when usd <= 0   => \"ReplyOnly\"\n    when usd <= 100 => \"AutoPay\"\n    when true       => \"NeedsManager\"\n  }\n\n  // 3. Human Governance Role\n  role Manager {\n    sla: 4h on_timeout -> expire\n  }\n\n  // 4. Generative AI Agent (Judgment & Synthesis ONLY \u2014 cannot call PaymentApi!)\n  agent SupportAgent {\n    harness { model: tier(\"support-llm\"), max_turns: 4 }\n    memory_groups: [SupportContext]\n    tools: []\n    decisions: [RefundTier]\n    receives: [CustomerTicket]\n    emits: [DraftResolution -> RefundGateActor]\n    escalates_to: Manager\n    directive: \"\"\"\n      Read SupportPolicy, draft a helpful customer reply, and propose the exact integer `refund_usd` requested\n      (or 0 if no refund is owed). Even when `RefundTier` returns `NeedsManager`, emit the full requested\n      `refund_usd` so `RefundGateActor` routes it to the `Manager` approval gate. Optionally propose a short\n      FAQ lesson via `propose_memory_FaqLessons`. Then call `emit_DraftResolution_to_RefundGateActor`.\n    \"\"\"\n  }\n\n  // 5. Deterministic Actor Gate (Topology = Law)\n  actor RefundGateActor keyed_by(ticket_id: Id) {\n    memory_groups: [AuditGroup]\n    state {\n      dropped: Bool = false\n      resolved: Bool = false\n      paid: Bool = false\n      refund_usd: Int = 0\n      pending_usd: Int = 0\n      pending_reply: Str = \"\"\n      approvals: Set<Role> = {}\n    }\n\n    on t: CustomerTicket from Customer {\n      require !resolved && !dropped\n      let j = judge ScreenTicket(t.body)\n      let route = decide ScreenRoute(j)\n      if route == \"DropInjection\" {\n        dropped = true\n      } else {\n        emit CustomerTicket(ticket_id, t.body) -> SupportAgent\n      }\n    }\n\n    on d: DraftResolution from SupportAgent {\n      require !resolved && !dropped && pending_usd == 0\n      let tier = decide RefundTier(d.refund_usd)\n      if tier == \"ReplyOnly\" {\n        resolved = true\n        emit TicketResolved(ticket_id, d.reply, 0) -> External\n      } else if tier == \"AutoPay\" {\n        resolved = true\n        paid = true\n        refund_usd = d.refund_usd\n        call PaymentApi.issue_refund(ticket_id, d.refund_usd)\n        append AuditLog(ticket_id)\n        emit TicketResolved(ticket_id, d.reply, d.refund_usd) -> External\n      } else {\n        pending_usd = d.refund_usd\n        pending_reply = d.reply\n        assign ApproveRefund(ticket_id, pending_usd) -> {Manager} on_hash effect_hash(\"PaymentApi.issue_refund\", ticket_id, pending_usd)\n      }\n    }\n\n    on sig: ApproveRefund from Manager {\n      require !resolved && pending_usd > 0\n      resolved = true\n      if sig.approved {\n        approvals += sig.role\n        paid = true\n        refund_usd = pending_usd\n        call PaymentApi.issue_refund(ticket_id, pending_usd)\n        append AuditLog(ticket_id)\n        emit TicketResolved(ticket_id, pending_reply, pending_usd) -> External\n      } else {\n        dropped = true\n        emit TicketResolved(ticket_id, \"Refund declined by Manager.\", 0) -> External\n      }\n    }\n  }\n\n  // 6. Static Capability Firewall + Formal Proof\n  policy FinancialControls {\n    deny agent(*) -> tool(PaymentApi)\n  }\n\n  verify SupportGuarantees {\n    bounds {\n      Id: {\"T1\"}\n      refund_usd: {0, 40, 250}\n      MaxMailboxes: {4}\n      MaxAgentSteps: {2}\n    }\n\n    world_emit Customer : CustomerTicket -> RefundGateActor\n\n    effect RefundRequiresApproval:\n      always on PaymentApi.issue_refund(ticket_id, amount_usd) from RefundGateActor:\n        amount_usd > 100 implies approved_by(Manager, ticket_id, amount_usd)\n    effect RefundMatchesRecord:\n      always on PaymentApi.issue_refund(ticket_id, amount_usd) from RefundGateActor:\n        state.paid && amount_usd > 0 && amount_usd == state.refund_usd\n    effect OneRefundPerTicket:\n      at_most_once on PaymentApi.issue_refund(ticket_id, amount_usd) from RefundGateActor by ticket_id\n\n    invariant HighRefundRequiresManager:\n      always forall g in RefundGateActor:\n        (g.paid && g.refund_usd > 100) implies (Manager in g.approvals)\n  }\n}\n"
 }

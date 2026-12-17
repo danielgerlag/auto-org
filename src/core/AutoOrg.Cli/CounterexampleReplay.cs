@@ -110,7 +110,7 @@ internal sealed partial class ReplaySession
     private readonly HashSet<int> _matchedExec = [];
     private readonly List<ExecStep> _execSteps = [];
     private readonly List<PendingDelivery> _pendingDeliveries = [];
-    private readonly List<HumanApprovalRequest> _parkedApprovals = [];
+    private readonly List<RoleTaskRequest> _parkedRoleTasks = [];
     private readonly List<TurnScript> _turns = [];
     private readonly List<ActivationScript> _activations = [];
     private readonly List<DispatchedEscalation> _dispatchedEscalations = [];
@@ -196,7 +196,7 @@ internal sealed partial class ReplaySession
         var bundle = OrgBundle.Build(_spec, _scenario.SpecSource ?? "");
         var tools = _spec.Tools.Select(t => (IOrgToolAdapter)new ScriptedToolAdapter(this, t)).ToList();
         await using var engine = new OrgFabricEngine(
-            bundle, ProofPolicy.UnsafeUnverified, BuildConfig(), tools, new ScriptedApprovalHandler(this),
+            bundle, ProofPolicy.UnsafeUnverified, BuildConfig(), tools, new ScriptedRoleTaskHandler(this),
             new ScriptedExternDispatcher(this, new ContractSatisfyingMockExternDispatcher(_spec)),
             timeProvider: new FrozenTimeProvider(),
             modelDrivers: [new ScriptedModelDriver(this)]);
@@ -455,8 +455,8 @@ internal sealed partial class ReplaySession
                 await AdvanceAgentStepAsync(traceStep, step.ExecIndex, ex.Agent).ConfigureAwait(false);
                 break;
 
-            case ApprovalEvent a:
-                HandleApprovalStep(step, a);
+            case RoleTaskEvent rt:
+                HandleRoleTaskStep(step, rt);
                 break;
         }
 
@@ -658,44 +658,42 @@ internal sealed partial class ReplaySession
             await Task.WhenAll(tasks).WaitAsync(_ct).ConfigureAwait(false);
     }
 
-    private void HandleApprovalStep(ExecStep step, ApprovalEvent a)
+    private void HandleRoleTaskStep(ExecStep step, RoleTaskEvent a)
     {
         var traceStep = step.TraceIndex + 1;
-        HumanApprovalRequest? req;
+        RoleTaskRequest? req;
         bool hashMismatch = false;
         lock (_gate)
         {
-            int at = _parkedApprovals.FindIndex(p => p.ActorName == a.Actor && p.ActorKey == a.Key && p.RoleName == a.Role && p.BoundHash == a.BoundHash);
+            int at = _parkedRoleTasks.FindIndex(p => p.ActorName == a.Actor && p.ActorKey == a.Key && p.RoleName == a.Role && p.TaskName == a.TaskName && p.BoundHash == a.BoundHash);
             if (at < 0)
             {
-                at = _parkedApprovals.FindIndex(p => p.ActorName == a.Actor && p.ActorKey == a.Key && p.RoleName == a.Role);
+                at = _parkedRoleTasks.FindIndex(p => p.ActorName == a.Actor && p.ActorKey == a.Key && p.RoleName == a.Role && p.TaskName == a.TaskName);
                 hashMismatch = at >= 0;
             }
             if (at < 0)
             {
-                Divergence(traceStep, $"missing expected approval gate {a.Role} on {a.Actor}[{a.Key}]");
+                Divergence(traceStep, $"missing expected role task {a.TaskName} for {a.Role} on {a.Actor}[{a.Key}]");
                 return;
             }
-            req = _parkedApprovals[at];
+            req = _parkedRoleTasks[at];
             if (a.Decision == "escalate" && a.EscalatedTo is not null)
-                _parkedApprovals[at] = req with { RoleName = a.EscalatedTo };
+                _parkedRoleTasks[at] = req with { RoleName = a.EscalatedTo };
             else
-                _parkedApprovals.RemoveAt(at);
+                _parkedRoleTasks.RemoveAt(at);
             _matched.Add(step.TraceIndex);
             _matchedExec.Add(step.ExecIndex);
         }
         if (hashMismatch)
-            Divergence(traceStep, $"approval {req.RoleName} on {req.ActorName}[{req.ActorKey}] hash={req.BoundHash}: the checker bound hash {a.BoundHash}");
-        Log(traceStep, "approval", $"{a.Role} {a.Decision}{(a.EscalatedTo is null ? "" : $" -> {a.EscalatedTo}")} on {a.Actor}[{a.Key}]");
-        if (a.Decision == "approve")
+            Divergence(traceStep, $"role task {req.TaskName} for {req.RoleName} on {req.ActorName}[{req.ActorKey}] hash={req.BoundHash}: the checker bound hash {a.BoundHash}");
+        Log(traceStep, "role_task", $"{a.Role} {a.Decision} {a.TaskName}{(a.EscalatedTo is null ? "" : $" -> {a.EscalatedTo}")} on {a.Actor}[{a.Key}]");
+        if (a.Decision == "respond")
         {
-            var granted = new Dictionary<string, object?>(StringComparer.Ordinal)
-            {
-                ["role"] = req.RoleName,
-                ["payload_hash"] = req.BoundHash,
-                [req.KeyField ?? "task_id"] = req.ActorKey
-            };
-            var msg = new TraceMessage(req.RoleName, req.ActorName, "ApprovalGranted", granted);
+            var actorDecl = _spec.Actors.FirstOrDefault(x => x.Name == req.ActorName);
+            var payload = RoleTaskCodec.MaterializeResponsePayload(
+                actorDecl, req.ActorKey, req.RoleName, $"role:{req.RoleName}", req.BoundHash,
+                a.Response ?? new Dictionary<string, object?>(StringComparer.Ordinal));
+            var msg = new TraceMessage(req.RoleName, req.ActorName, req.TaskName, payload);
             var engine = _engine!;
             lock (_gate)
             {
@@ -703,14 +701,36 @@ internal sealed partial class ReplaySession
                     req.ActorName,
                     msg,
                     c => engine.SubmitExternalAsync(
-                        CounterexampleReplayer.CorrelationId, req.RoleName, req.ActorName, "ApprovalGranted",
-                        granted, $"replay-{step.ExecIndex + 1}", c),
+                        CounterexampleReplayer.CorrelationId, req.RoleName, req.ActorName, req.TaskName,
+                        payload, $"replay-{step.ExecIndex + 1}", c),
                     fromRuntime: false));
             }
         }
-        else if (a.Decision == "reject")
+        else if (a.Decision == "expire")
         {
-            _engine!.RecordApprovalRejection(req.RoleName, req.ActorKey, "replayed rejection");
+            var actorDecl = _spec.Actors.FirstOrDefault(x => x.Name == req.ActorName);
+            var timeoutMsgType = OrgStepKernel.RoleTaskTimeoutMsgType(req.TaskName);
+            if (actorDecl is not null && actorDecl.Handlers.Any(h => h.HandlerKind == "role_task_timeout" && h.MsgType == timeoutMsgType))
+            {
+                var tp = RoleTaskCodec.MaterializeTimeoutPayload(actorDecl, req.ActorKey, req.RoleName, req.TaskName, req.BoundHash);
+                var msg = new TraceMessage(OrgStepKernel.RoleTaskTimeoutSender, req.ActorName, timeoutMsgType, tp);
+                var engine = _engine!;
+                lock (_gate)
+                {
+                    _pendingDeliveries.Add(new PendingDelivery(
+                        req.ActorName,
+                        msg,
+                        c => engine.SubmitExternalAsync(
+                            CounterexampleReplayer.CorrelationId, OrgStepKernel.RoleTaskTimeoutSender, req.ActorName, timeoutMsgType,
+                            tp, $"replay-to-{step.ExecIndex + 1}", c),
+                        fromRuntime: false));
+                }
+            }
+            else
+            {
+                _engine!.RecordRoleTaskSlaTimeoutAsync(
+                    CounterexampleReplayer.CorrelationId, req.ActorName, req.ActorKey, req.RoleName, req.TaskName, req.BoundHash, null).GetAwaiter().GetResult();
+            }
         }
     }
 
@@ -994,10 +1014,10 @@ internal sealed partial class ReplaySession
     private static bool EffectMatches(EffectResult e, string kind, string name) =>
         string.Equals(e.Kind, kind, StringComparison.Ordinal) && string.Equals(e.Name, name, StringComparison.Ordinal);
 
-    internal HumanApprovalDecision DecideApproval(HumanApprovalRequest req)
+    internal RoleTaskResponse ParkRoleTask(RoleTaskRequest req)
     {
-        lock (_gate) _parkedApprovals.Add(req);
-        return new HumanApprovalDecision(false, "aorg-replay", "parked for trace-ordered approval") { Parked = true };
+        lock (_gate) _parkedRoleTasks.Add(req);
+        return new RoleTaskResponse(new Dictionary<string, object?>(StringComparer.Ordinal), "aorg-replay", TimedOut: false, Reason: "parked for trace-ordered role task") { Parked = true };
     }
 
     private sealed record AgentAction(string Kind, string? Function = null, IDictionary<string, object?>? Args = null, int ExecIndex = -1, int TraceIndex = -1, AgentEmitEvent? Emit = null);
@@ -1392,10 +1412,10 @@ internal sealed partial class ReplaySession
             => session.ServeEffectAsync("extern", externName, ctx.CallerPrincipal, () => defaults.InvokeAsync(externName, ctx, args, ct));
     }
 
-    private sealed class ScriptedApprovalHandler(ReplaySession session) : IHumanApprovalHandler
+    private sealed class ScriptedRoleTaskHandler(ReplaySession session) : IRoleTaskHandler
     {
-        public Task<HumanApprovalDecision> RequestApprovalAsync(HumanApprovalRequest request, CancellationToken ct = default)
-            => Task.FromResult(session.DecideApproval(request));
+        public Task<RoleTaskResponse> AssignRoleTaskAsync(RoleTaskRequest request, CancellationToken ct = default)
+            => Task.FromResult(session.ParkRoleTask(request));
     }
 
     private sealed class ScriptedModelDriver(ReplaySession session) : IOrgModelDriver

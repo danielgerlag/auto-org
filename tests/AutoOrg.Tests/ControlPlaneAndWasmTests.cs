@@ -539,8 +539,8 @@ public sealed class ControlPlaneAndWasmTests
         Assert.True(ServerSecurityPolicy.IsAdminOrInternalPath("/v1/orgs/org1/state/Actor/decide"));
         Assert.True(ServerSecurityPolicy.IsAdminOrInternalPath("/v1/orgs/org1/memories/KB/curate"));
         Assert.False(ServerSecurityPolicy.IsAdminOrInternalPath("/v1/orgs/org1/ingress/Actor/Msg"));
-        Assert.False(ServerSecurityPolicy.IsAdminOrInternalPath("/v1/orgs/org1/approvals/req-1/decide"));
-        Assert.False(ServerSecurityPolicy.IsAdminOrInternalPath("/v1/orgs/org1/approvals/callback"));
+        Assert.False(ServerSecurityPolicy.IsAdminOrInternalPath("/v1/orgs/org1/role-tasks/req-1/respond"));
+        Assert.False(ServerSecurityPolicy.IsAdminOrInternalPath("/v1/orgs/org1/role-tasks/callback"));
 
         // 2. Strict OrgId validation
         Assert.True(OrgIdValidator.IsValid("org-alpha_01"));
@@ -669,7 +669,7 @@ public sealed class ControlPlaneAndWasmTests
                 org BedrockApiOrg version "1.0.0" {
                   msg IssueIn(issue_id: Id, body: Str)
                   msg TaskAssigned(issue_id: Id, body: Str)
-                  role Maintainer { sla: 1h on_timeout -> default_reject }
+                  role Maintainer { sla: 1h on_timeout -> expire }
 
                   actor TriageActor keyed_by(issue_id: Id) {
                     state { triaged: Bool = false }

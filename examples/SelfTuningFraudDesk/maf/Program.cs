@@ -35,7 +35,7 @@ var engine = new OrgFabricEngine(
     ProofPolicy.DevBfs,
     config,
     toolAdapters: [TypedContractBridge.AdaptTool<ICardLedgerApiTool>(ledger)],
-    approvalHandler: new AutoApproveHumanHandler("risk-lead@example.com"));
+    roleTaskHandler: new AutoRespondRoleTaskHandler("risk-lead@example.com"));
 
 // Seed canonical playbook and stage two analyst proposals into quarantine
 engine.Memory.SeedCanonical(SelfTuningFraudDeskNames.Memories.FraudPlaybook,

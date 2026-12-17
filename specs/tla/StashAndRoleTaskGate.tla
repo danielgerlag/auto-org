@@ -1,4 +1,4 @@
----- MODULE StashAndApprovalGate ----
+---- MODULE StashAndRoleTaskGate ----
 \* Formal TLA+ specification of auto-org's `stash_until(...)` message stashing,
 \* out-of-order replay, and hash-bound human approval gates (`request_approval ... on_hash H`).
 EXTENDS Integers, FiniteSets

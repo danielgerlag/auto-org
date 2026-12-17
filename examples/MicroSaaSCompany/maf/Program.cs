@@ -45,7 +45,7 @@ IOrgToolAdapter[] tools =
 ];
 
 var config = OrgRuntimeConfig.FromBindingsFile(Path.Combine(dir, "bindings", "aorg.dev.toml"), spec);
-var engine = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, config, tools, new ExecutiveApprovalHandler());
+var engine = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, config, tools, new ExecutiveRoleTaskHandler());
 
 // Seed compartmentalized company memory
 engine.Memory.SeedKeyValue(MicroSaaSCompanyNames.Memories.CustomerPiiStore, "alice@acme.io", "Plan=Enterprise, BillingId=cus_9981");

@@ -159,6 +159,36 @@ public static class StaticAnalyzer
         var declaredTunables = OrgBindingsLoader.ExtractTunableBounds(spec);
         var memoryNames = spec.Memories.Select(m => m.Name).ToHashSet(StringComparer.Ordinal);
         var roleNames = spec.Roles.Select(r => r.Name).ToHashSet(StringComparer.Ordinal);
+        foreach (var role in spec.Roles)
+        {
+            if (role.TimeoutAction == "escalate")
+            {
+                if (string.IsNullOrWhiteSpace(role.EscalateTarget) || !roleNames.Contains(role.EscalateTarget))
+                    diags.Add(new StaticDiagnostic("ERROR", "AORG032",
+                        $"Role '{role.Name}' on_timeout escalate references undeclared role '{role.EscalateTarget}'."));
+            }
+            else if (role.TimeoutAction != "expire")
+            {
+                diags.Add(new StaticDiagnostic("ERROR", "AORG032",
+                    $"Role '{role.Name}' has invalid on_timeout action '{role.TimeoutAction}' (expected 'expire' or 'escalate(Role)')."));
+            }
+        }
+        var roleTaskNamesSet = spec.RoleTaskDecls.Select(rt => rt.Name).ToHashSet(StringComparer.Ordinal);
+        foreach (var ag in spec.Agents)
+        {
+            foreach (var em in ag.Emits.Where(e => roleTaskNamesSet.Contains(e.MsgType)))
+                diags.Add(new StaticDiagnostic("ERROR", "AORG033",
+                    $"Agent '{ag.Name}' cannot emit role_task '{em.MsgType}'; role_task responses are reserved for role principals."));
+        }
+        foreach (var actor in spec.Actors)
+        {
+            foreach (var h in actor.Handlers)
+            {
+                foreach (var em in FlattenStmts(h.Body).OfType<EmitStmt>().Where(e => roleTaskNamesSet.Contains(e.MsgType)))
+                    diags.Add(new StaticDiagnostic("ERROR", "AORG033",
+                        $"Actor '{actor.Name}' cannot emit role_task '{em.MsgType}'; use `assign {em.MsgType}(...) -> {{Role}}`."));
+            }
+        }
         foreach (var learn in spec.LearnLoops)
         {
             if (learn.Targets.Count == 0)

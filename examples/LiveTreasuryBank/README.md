@@ -11,7 +11,7 @@ Browser UI (:3000) ──POST /v1/ingress/TreasuryGateActor/TransferRequested─
        │                                                 ▼                                                     ▼
 app/server.py (/mcp) ◀── BankRead / BankBoard ── TreasuryGateActor (keyed by transfer_id) ──▶ TreasuryAnalystAgent (LLM)
                      ◀── BankSettlement (outbox, Idempotency-Key) ──┘          ▲
-                     ◀── GET/POST /v1/approvals/* (FinanceController) ─────────┘
+                     ◀── GET/POST /v1/role-tasks/* (FinanceController) ─────────┘
 ```
 
 ### 1. One `/mcp` server, three capability-jailed tool surfaces
@@ -28,9 +28,9 @@ All three `tool` blocks in `treasury.aorg` bind to `http://127.0.0.1:3000/mcp` i
 2. **AI risk review (`TreasuryAnalystAgent`):** Calls `BankRead.get_account` and `BankRead.list_transfers`, evaluates the balance and memo, posts its finding (with `[risk_score=...]`) directly to the web UI via `BankBoard.post_note`, and emits `RiskAssessment` back to `TreasuryGateActor`. It cannot call `BankSettlement`.
 3. **Deterministic policy (`TransferPolicy`):** An SMT-verified `table(first)` decision evaluates `(amount_usd, risk_score)`:
    - `amount_usd <= 0` → **`Reject`** (`REJECTED`)
-   - `risk_score >= 70` **or** `amount_usd > 10000` → **`NeedsController`** (`AWAITING_APPROVAL` + `request_approval {FinanceController} on_hash transfer_id`)
+   - `risk_score >= 70` **or** `amount_usd > 10000` → **`NeedsController`** (`AWAITING_APPROVAL` + `assign ApproveTransfer(transfer_id, amount) -> {FinanceController} on_hash transfer_id`)
    - Otherwise → **`AutoSettle`** (`SETTLING` + post-commit `BankSettlement.execute_transfer`)
-4. **Human approval (`FinanceController`):** With `approval_mode = "deferred"` in `bindings/aorg.dev.toml`, parked gates appear at `GET /v1/approvals/pending`. The web app polls `/api/approvals` (on every SSE update and every 2s) and renders Approve/Reject buttons that call `POST /v1/approvals/{requestId}/decide`. On approval, `TreasuryGateActor` verifies `payload_hash == pending_hash` and flushes `BankSettlement.execute_transfer` via the outbox.
+4. **Role sign-off (`FinanceController`):** With `role_task_mode = "deferred"` in `bindings/aorg.dev.toml`, parked tasks appear at `GET /v1/role-tasks/pending`. The web app polls `/api/role-tasks` (on every SSE update and every 2s) and renders Approve/Reject buttons that call `POST /v1/role-tasks/{taskId}/respond`. On approval, `TreasuryGateActor` verifies `g.hash == pending_hash && g.approved` and flushes `BankSettlement.execute_transfer` via the outbox.
 
 ### 3. Formal verification (`verify TreasurySafety`)
 Before `aorg-server` starts (and on every `--watch` hot-reload), the model checker explores all reachable interleavings—treating `TreasuryAnalystAgent` as adversarial—and proves:

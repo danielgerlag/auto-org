@@ -3,9 +3,13 @@ org ApprovalGateFlow version "1.0.0" {
   msg PayoutRequested(order_id: Id, amount_usd: Int)
   msg PayoutReviewed(order_id: Id, amount_usd: Int)
   msg PayoutSettled(order_id: Id, amount_usd: Int)
-  msg ApprovalGranted(order_id: Id, role: Str, payload_hash: Hash)
+  role_task ApprovePayout(order_id: Id, amount_usd: Int) {
+    prompt: "Approve payout over $1,000"
+    response { approved: Bool }
+    authorizes when approved
+  }
 
-  role FinanceLead { sla: 2h on_timeout -> default_reject }
+  role FinanceLead { sla: 2h on_timeout -> expire }
 
   tool BankApi {
     effect: external_irreversible
@@ -42,11 +46,11 @@ org ApprovalGateFlow version "1.0.0" {
         emit PayoutSettled(order_id, m.amount_usd) -> External
       } else {
         pending_usd = m.amount_usd
-        request_approval {FinanceLead} on_hash order_id
+        assign ApprovePayout(order_id, pending_usd) -> {FinanceLead} on_hash order_id
       }
     }
-    on a: ApprovalGranted from FinanceLead {
-      require !paid && pending_usd > 0
+    on a: ApprovePayout from FinanceLead {
+      require !paid && pending_usd > 0 && a.approved
       paid = true
       paid_usd = pending_usd
       call BankApi.pay(order_id, pending_usd)

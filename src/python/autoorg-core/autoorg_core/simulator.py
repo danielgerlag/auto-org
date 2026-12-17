@@ -12,7 +12,8 @@ import random
 import time
 from typing import Any
 
-from .kernel import OrgEnvelope, PythonOrgStepKernel, actor_instance_key
+from .kernel import OrgEnvelope, PythonOrgStepKernel, ROLE_TASK_TIMEOUT_SENDER, actor_instance_key, role_task_timeout_msg_type
+from .role_tasks import build_default_response, materialize_response_payload, materialize_timeout_payload
 
 
 @dataclass
@@ -24,10 +25,10 @@ class WorldSimulationReport:
     latency_p50_ms: float
     latency_p95_ms: float
     latency_p99_ms: float
-    total_approvals_requested: int
+    total_role_tasks_assigned: int
     sla_breaches: int
     sla_breach_rate: float
-    human_escalations_by_role: dict[str, int]
+    escalations_by_role: dict[str, int]
     decision_counts: dict[str, int]
     mean_cost_usd: float
     budget_breaches: int
@@ -71,8 +72,8 @@ def simulate_world(
             ],
             "judgeLatencyMeanMs": 120.0,
             "judgeLatencyStdMs": 30.0,
-            "approvalRates": {},
-            "approvalLatencyMeanMin": 15.0,
+            "roleTaskRates": {},
+            "roleTaskLatencyMeanMin": 15.0,
         }
 
     n_runs = runs if runs is not None else int(w.get("arrivals", 100))
@@ -83,12 +84,12 @@ def simulate_world(
     roles = {r["name"]: r for r in (ir.get("roles") or [])}
     budgets = ir.get("budgetDecls") or []
     profiles = w.get("profiles") or []
-    approval_rates = w.get("approvalRates") or {}
+    role_task_rates = w.get("roleTaskRates") or {}
 
     latencies: list[float] = []
     esc_by_role: dict[str, int] = {}
     dec_counts: dict[str, int] = {}
-    total_approvals = 0
+    total_role_tasks = 0
     sla_breaches = 0
     budget_breaches = 0
     total_cost = 0.0
@@ -189,20 +190,27 @@ def simulate_world(
                     if ok == "irreversible_tool":
                         corr_lat += 40.0
                         corr_cost += float((tool_costs or {}).get(ob["tool"], 0.002))
-                    elif ok == "request_approval":
-                        total_approvals += 1
+                    elif ok == "assign_role_task":
+                        total_role_tasks += 1
                         rname = ob["role"]
+                        tname = ob["task"]
+                        bhash = ob.get("bound_hash") or ""
                         esc_by_role[rname] = esc_by_role.get(rname, 0) + 1
-                        wait_min = rng.expovariate(1.0 / max(0.01, float(w.get("approvalLatencyMeanMin", 15.0))))
+                        wait_min = rng.expovariate(1.0 / max(0.01, float(w.get("roleTaskLatencyMeanMin", 15.0))))
                         corr_lat += wait_min * 60_000.0
                         sla_min = _parse_sla_minutes((roles.get(rname) or {}).get("slaDuration"))
                         if wait_min > sla_min:
                             sla_breaches += 1
-                        elif rng.random() <= float(approval_rates.get(rname, 0.85)):
-                            ap = {"role": rname, "payload_hash": ob["bound_hash"]}
-                            if key_field:
-                                ap[key_field] = ekey
-                            queue.append(OrgEnvelope(f"sim-{i}-appr-{steps}", corr_id, rname, env.target, "ApprovalGranted", ap))
+                            to_type = role_task_timeout_msg_type(tname)
+                            if any(h.get("handlerKind") == "role_task_timeout" and h.get("msgType") == to_type for h in actor.get("handlers") or []):
+                                tp = materialize_timeout_payload(actor, ekey, rname, tname, bhash)
+                                queue.append(OrgEnvelope(f"sim-{i}-rtto-{steps}", corr_id, ROLE_TASK_TIMEOUT_SENDER, env.target, to_type, tp))
+                        elif tname in kernel.role_tasks:
+                            tdecl = kernel.role_tasks[tname]
+                            prefer_auth = rng.random() <= float(role_task_rates.get(rname, 0.85))
+                            resp = build_default_response(ir, tdecl, prefer_authorize=prefer_auth)
+                            payload = materialize_response_payload(actor, ekey, rname, f"sim-{rname}@local", bhash, resp)
+                            queue.append(OrgEnvelope(f"sim-{i}-rt-{steps}", corr_id, rname, env.target, tname, payload))
                     elif ok == "escalate":
                         esc_by_role[ob["role"]] = esc_by_role.get(ob["role"], 0) + 1
                     elif ok == "emit" and ob["target"] != "External":
@@ -238,10 +246,10 @@ def simulate_world(
         latency_p50_ms=pct(0.50),
         latency_p95_ms=pct(0.95),
         latency_p99_ms=pct(0.99),
-        total_approvals_requested=total_approvals,
+        total_role_tasks_assigned=total_role_tasks,
         sla_breaches=sla_breaches,
-        sla_breach_rate=round(sla_breaches / total_approvals, 4) if total_approvals > 0 else 0.0,
-        human_escalations_by_role=esc_by_role,
+        sla_breach_rate=round(sla_breaches / total_role_tasks, 4) if total_role_tasks > 0 else 0.0,
+        escalations_by_role=esc_by_role,
         decision_counts=dec_counts,
         mean_cost_usd=round(total_cost / n_runs, 5) if n_runs > 0 else 0.0,
         budget_breaches=budget_breaches,

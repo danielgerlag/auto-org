@@ -188,7 +188,7 @@ def test_materialized_identity_ordinals_and_replay_context():
     replay = OrgEnvelope("stashed-id", "old-correlation", "OldCaller", "Worker", "Wait", {"v": [1]})
     state = ActorInstanceState({"count": 1, "labels": {"x"}})
     emit = {"kind": "emit", "target": "External", "msg_type": "Ready", "payload": {"v": 1}}
-    outbox = [emit, emit, {"kind": "request_approval", "role": "Reviewer", "bound_hash": "hash"}]
+    outbox = [emit, emit, {"kind": "assign_role_task", "role": "Reviewer", "task": "Approve", "context_args": {}, "bound_hash": "hash"}]
     batch = materialize_batch("Org", "Worker", "a/b", env, state, outbox, [replay], "a"*64, ["Shared"], "key")
     again = materialize_batch("Org", "Worker", "a/b", env, state, outbox, [replay], "a"*64, ["Shared"], "key")
     assert batch["effects"] == again["effects"]

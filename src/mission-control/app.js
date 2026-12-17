@@ -336,7 +336,7 @@ function watch(api, update, signal) {
     if (api.has('orgs') && frame.orgId !== scope && page !== 'overview' && page !== 'inbox') return;
     if (page === 'state' && frame.eventType !== 'actor_state') return;
     if (['flights', 'intelligence', 'assurance'].includes(page) && frame.eventType !== 'flight') return;
-    if (page === 'map' && !frame.eventType.startsWith('approval_') &&
+    if (page === 'map' && !frame.eventType.startsWith('role_task_') &&
         !['flight', 'packet', 'node_status', 'actor_state', 'telemetry_tick'].includes(frame.eventType)) return;
     batch(frame);
   };

@@ -13,7 +13,11 @@
 
 org FullStackDockerE2E version "0.1.0" {
   msg PlaceOrder(order_id: Id, sku: Str, amount_usd: Int)
-  msg ApprovalGranted(order_id: Id, role: Str, payload_hash: Hash)
+  role_task ApproveOrder(order_id: Id, amount_usd: Int) {
+    prompt: "Approve high-value order over $100"
+    response { approved: Bool }
+    authorizes when approved
+  }
   msg OrderSettled(order_id: Id, sku: Str, amount_usd: Int, status: Str)
 
   tool CatalogMcp {
@@ -43,7 +47,7 @@ org FullStackDockerE2E version "0.1.0" {
   }
 
   role Manager {
-    sla: 4h on_timeout -> default_reject
+    sla: 4h on_timeout -> expire
   }
 
   actor OrderActor keyed_by(order_id: Id) {
@@ -74,12 +78,12 @@ org FullStackDockerE2E version "0.1.0" {
         append SettlementAudit(order_id)
         emit OrderSettled(order_id, p.sku, p.amount_usd, "AutoSettled") -> External
       } else {
-        request_approval {Manager} on_hash order_id
+        assign ApproveOrder(order_id, amount_usd) -> {Manager} on_hash order_id
       }
     }
 
-    on sig: ApprovalGranted from Manager {
-      require !settled && !rejected && amount_usd > 100 && tier != "blocked"
+    on sig: ApproveOrder from Manager {
+      require !settled && !rejected && amount_usd > 100 && tier != "blocked" && sig.approved
       approvals += sig.role
       settled = true
       call SettlementMcp.settle_order(order_id, sku, amount_usd)

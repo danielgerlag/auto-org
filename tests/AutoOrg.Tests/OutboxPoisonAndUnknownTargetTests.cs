@@ -160,7 +160,7 @@ public sealed class OutboxPoisonAndUnknownTargetTests
         tool.FailingKeys.Add("poison-1");
 
         var emptyCfg = new OrgRuntimeConfig(new Dictionary<string, ModelTierBinding>(), new Dictionary<string, DecisionTierBinding>());
-        await using var engine = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, emptyCfg, [tool], new AutoApproveHumanHandler(), actorStateStore: store);
+        await using var engine = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, emptyCfg, [tool], new AutoRespondRoleTaskHandler(), actorStateStore: store);
         engine.OutboxMaxAttempts = 3;
 
         // Commit two pending batches directly (simulating two stale batches after a crash).
@@ -236,7 +236,7 @@ public sealed class OutboxPoisonAndUnknownTargetTests
         meterListener.Start();
 
         var emptyCfg = new OrgRuntimeConfig(new Dictionary<string, ModelTierBinding>(), new Dictionary<string, DecisionTierBinding>());
-        await using var engine = new OrgFabricEngine(v1, ProofPolicy.DevBfs, emptyCfg, [], new AutoApproveHumanHandler(), actorStateStore: store);
+        await using var engine = new OrgFabricEngine(v1, ProofPolicy.DevBfs, emptyCfg, [], new AutoRespondRoleTaskHandler(), actorStateStore: store);
 
         // Persist a pending batch from SenderActor -> ReceiverActor (as if committed before hot-swap).
         var senderV1 = v1.Spec.Actors.First(a => a.Name == "SenderActor");
@@ -284,7 +284,7 @@ public sealed class OutboxPoisonAndUnknownTargetTests
         meterListener.Start();
 
         var emptyCfg = new OrgRuntimeConfig(new Dictionary<string, ModelTierBinding>(), new Dictionary<string, DecisionTierBinding>());
-        await using var agentEngine = new OrgFabricEngine(v2, ProofPolicy.DevBfs, emptyCfg, [], new AutoApproveHumanHandler());
+        await using var agentEngine = new OrgFabricEngine(v2, ProofPolicy.DevBfs, emptyCfg, [], new AutoRespondRoleTaskHandler());
         var host = new DeclarativeOrleansEffectHost(
             v2, grains: null!, [], externs: null, memory: new ScopedMemoryBroker(v2.Spec), agentEngine: agentEngine);
 

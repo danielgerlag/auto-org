@@ -44,7 +44,7 @@ public sealed class RuntimeValueTypeFidelityTests
         var spec = AorgParser.Parse(Src);
         var cfg = new OrgRuntimeConfig(new Dictionary<string, ModelTierBinding>(), new Dictionary<string, DecisionTierBinding>(),
             BaseDirectory: actorsDir, ActorBinding: actorsDir is null ? null : new ActorStoreBindingEntry("json_dir", "actors"));
-        return new OrgFabricEngine(OrgBundle.Build(spec, Src), ProofPolicy.UnsafeUnverified, cfg, [], new AutoApproveHumanHandler());
+        return new OrgFabricEngine(OrgBundle.Build(spec, Src), ProofPolicy.UnsafeUnverified, cfg, [], new AutoRespondRoleTaskHandler());
     }
 
     private static Dictionary<string, object?> Seed(string note, object? tags, object? amount)
@@ -153,7 +153,7 @@ public sealed class RuntimeValueTypeFidelityTests
     {
         var spec = AorgParser.Parse(ForwarderSrc);
         var cfg = new OrgRuntimeConfig(new Dictionary<string, ModelTierBinding>(), new Dictionary<string, DecisionTierBinding>());
-        await using var engine = new OrgFabricEngine(OrgBundle.Build(spec, ForwarderSrc), ProofPolicy.UnsafeUnverified, cfg, [], new AutoApproveHumanHandler());
+        await using var engine = new OrgFabricEngine(OrgBundle.Build(spec, ForwarderSrc), ProofPolicy.UnsafeUnverified, cfg, [], new AutoRespondRoleTaskHandler());
 
         await Assert.ThrowsAsync<OrgValueTypeException>(() => engine.SubmitExternalAsync("c1", "Client", "Fwd", "In",
             new Dictionary<string, object?> { ["id"] = "k1", ["n"] = 3_000_000_000L }));
@@ -188,7 +188,7 @@ public sealed class RuntimeValueTypeFidelityTests
             """;
         var spec = AorgParser.Parse(src);
         var cfg = new OrgRuntimeConfig(new Dictionary<string, ModelTierBinding>(), new Dictionary<string, DecisionTierBinding>());
-        await using var engine = new OrgFabricEngine(OrgBundle.Build(spec, src), ProofPolicy.UnsafeUnverified, cfg, [], new AutoApproveHumanHandler());
+        await using var engine = new OrgFabricEngine(OrgBundle.Build(spec, src), ProofPolicy.UnsafeUnverified, cfg, [], new AutoRespondRoleTaskHandler());
 
         ExternalOutputEvent? observed = null;
         engine.OnExternalOutput += ev => observed = ev;
@@ -253,7 +253,7 @@ public sealed class RuntimeValueTypeFidelityTests
             ProofPolicy.UnsafeUnverified,
             cfg,
             [new DelegateToolAdapter("CalcTool", _ => badReturn)],
-            new AutoApproveHumanHandler(),
+            new AutoRespondRoleTaskHandler(),
             externDispatcher: new DelegateExternDispatcher(_ => badReturn));
 
         var exExt = await Assert.ThrowsAsync<OrgSecurityViolationException>(() =>
@@ -299,7 +299,7 @@ public sealed class RuntimeValueTypeFidelityTests
             ProofPolicy.UnsafeUnverified,
             cfg,
             [new DelegateToolAdapter("CalcTool", _ => 5.0)],
-            new AutoApproveHumanHandler(),
+            new AutoRespondRoleTaskHandler(),
             externDispatcher: new DelegateExternDispatcher(_ => 7L));
 
         await engine.SubmitExternalAsync("c1", "Client", "Worker", "RunExtern", new Dictionary<string, object?> { ["id"] = "k1" });
@@ -345,7 +345,7 @@ public sealed class RuntimeValueTypeFidelityTests
 
             var cfg = new OrgRuntimeConfig(new Dictionary<string, ModelTierBinding>(), new Dictionary<string, DecisionTierBinding>(),
                 BaseDirectory: dir, ActorBinding: new ActorStoreBindingEntry("json_dir", "actors"));
-            await using var engine = new OrgFabricEngine(OrgBundle.Build(spec, src), ProofPolicy.UnsafeUnverified, cfg, [], new AutoApproveHumanHandler());
+            await using var engine = new OrgFabricEngine(OrgBundle.Build(spec, src), ProofPolicy.UnsafeUnverified, cfg, [], new AutoRespondRoleTaskHandler());
 
             // Valid submit must succeed without throwing OrgValueTypeException when replaying the legacy stash.
             await engine.SubmitExternalAsync("c2", "Client", "Gate", "Unlock", new Dictionary<string, object?> { ["id"] = "k1" });
@@ -404,8 +404,8 @@ public sealed class RuntimeValueTypeFidelityTests
             bundle.LawSha256, [], unlockedState, [], [legacyEnv]);
         await sharedStore.CommitAsync("Gate", "k1", unlockedState, batch);
 
-        await using var owner = new OrgFabricEngine(bundle, ProofPolicy.UnsafeUnverified, cfg, [], new AutoApproveHumanHandler(), actorStateStore: sharedStore);
-        await using var nonOwner = new OrgFabricEngine(bundle, ProofPolicy.UnsafeUnverified, cfg, [], new AutoApproveHumanHandler(), actorStateStore: sharedStore);
+        await using var owner = new OrgFabricEngine(bundle, ProofPolicy.UnsafeUnverified, cfg, [], new AutoRespondRoleTaskHandler(), actorStateStore: sharedStore);
+        await using var nonOwner = new OrgFabricEngine(bundle, ProofPolicy.UnsafeUnverified, cfg, [], new AutoRespondRoleTaskHandler(), actorStateStore: sharedStore);
 
         bool sawReplayFlag = false;
         nonOwner.ClusterActorForwarder = async (_, _, env, _, ct) =>

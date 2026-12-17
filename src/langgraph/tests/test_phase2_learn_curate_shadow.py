@@ -27,7 +27,7 @@ org PyPlasticityOrg version "1.2.0" {
     when true                               => "Auto"
   }
 
-  role OpsLead { sla: 2h on_timeout -> default_reject }
+  role OpsLead { sla: 2h on_timeout -> expire }
 
   actor GateActor keyed_by(req_id: Id) {
     memory_groups: [OpsGroup]

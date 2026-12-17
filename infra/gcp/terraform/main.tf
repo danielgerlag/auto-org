@@ -72,7 +72,7 @@ locals {
       AORG_HOST       = "0.0.0.0"
       AORG_MODE       = local.server_mode
       AORG_BINDINGS   = "/config/aorg.toml"
-      AORG_APPROVALS  = "deferred"
+      AORG_ROLE_TASKS  = "deferred"
       AORG_CLUSTER    = local.use_orleans ? "orleans" : "none"
       AORG_UI         = local.use_orleans ? "false" : "true"
       AORG_ADMIN_PORT = var.enable_admin_port ? "8081" : ""

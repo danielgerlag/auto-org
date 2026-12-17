@@ -15,19 +15,28 @@ namespace AutoOrg.Tests;
 
 public sealed class RoleSlaTimeoutTests
 {
+    private static readonly Dictionary<string, object?> ApprovedBody = new() { ["approved"] = true };
+    private static readonly RoleTaskDecl ApproveDecl = new(
+        "Approve", [], "Approve?", [new RoleTaskResponseFieldDecl("approved", "Bool", false, null)], new IdentExpr("approved"));
+    private static readonly string ApprovedJson = JsonSerializer.Serialize(ApprovedBody);
+    private static readonly string ApprovedSha = RoleTaskCodec.ComputeResponseSha256(ApproveDecl, ApprovedBody);
+    private static readonly string RejectedJson = JsonSerializer.Serialize(new Dictionary<string, object?> { ["approved"] = false });
+    private static readonly string RejectedSha = RoleTaskCodec.ComputeResponseSha256(ApproveDecl, new Dictionary<string, object?> { ["approved"] = false });
+
     private const string DefaultRejectSpec = """
         org SlaRejectOrg version "1.0.0" {
           msg Ping(run_id: Id)
-          msg ApprovalGranted(run_id: Id, role: Str, payload_hash: Hash)
-          role TimeoutDesk { sla: 2s on_timeout -> default_reject }
+          role_task Approve() { prompt: "Approve?" response { approved: Bool } authorizes when approved }
+          role TimeoutDesk { sla: 2s on_timeout -> expire }
           actor TimeoutProbe keyed_by(run_id: Id) {
             state { asked: Bool = false granted: Bool = false approvals: Set<Role> = {} }
             on p: Ping from Client {
               require !asked
               asked = true
-              request_approval {TimeoutDesk} on_hash run_id
+              assign Approve() -> {TimeoutDesk} on_hash run_id
             }
-            on sig: ApprovalGranted from TimeoutDesk {
+            on sig: Approve from TimeoutDesk {
+              require sig.approved
               approvals += sig.role
               granted = true
             }
@@ -38,9 +47,9 @@ public sealed class RoleSlaTimeoutTests
     private const string EscalateSpec = """
         org SlaEscalateOrg version "1.0.0" {
           msg Claim(claim_id: Id)
-          msg ApprovalGranted(claim_id: Id, role: Str, payload_hash: Hash)
+          role_task Approve() { prompt: "Approve?" response { approved: Bool } authorizes when approved }
           role PrimaryDesk { sla: 2s on_timeout -> escalate(BackupDesk) }
-          role BackupDesk  { sla: 30s on_timeout -> default_reject }
+          role BackupDesk  { sla: 30s on_timeout -> expire }
           actor Gate keyed_by(claim_id: Id) {
             state {
               asked: Bool = false
@@ -50,9 +59,10 @@ public sealed class RoleSlaTimeoutTests
             on c: Claim from Client {
               require !asked
               asked = true
-              request_approval {PrimaryDesk} on_hash claim_id
+              assign Approve() -> {PrimaryDesk} on_hash claim_id
             }
-            on sig: ApprovalGranted from PrimaryDesk | BackupDesk {
+            on sig: Approve from PrimaryDesk | BackupDesk {
+              require sig.approved
               approvals += sig.role
               granted = true
             }
@@ -69,26 +79,29 @@ public sealed class RoleSlaTimeoutTests
         try
         {
             var clock = new ManualTimeProvider(new DateTimeOffset(2026, 12, 15, 18, 0, 0, TimeSpan.Zero));
+            var spec = AorgParser.Parse(DefaultRejectSpec);
             var roles = new[]
             {
-                new RoleDecl("TimeoutDesk", "default_reject", null, "2m"),
-                new RoleDecl("NoSlaRole", "default_reject", null, null)
+                new RoleDecl("TimeoutDesk", "expire", null, "2m"),
+                new RoleDecl("NoSlaRole", "expire", null, null)
             };
-            IDeferredApprovalStore store = backend == "json_dir"
-                ? new JsonFileDeferredApprovalStore(tmp!)
-                : new InMemoryDeferredApprovalStore();
-            var inbox = new DeferredApprovalInbox(store, "scope", roles: roles, timeProvider: clock);
-            var events = new List<DeferredApprovalTimeoutEvent>();
+            IDeferredRoleTaskStore store = backend == "json_dir"
+                ? new JsonFileDeferredRoleTaskStore(tmp!)
+                : new InMemoryDeferredRoleTaskStore();
+            var inbox = new DeferredRoleTaskInbox(store, "scope", roles: roles, timeProvider: clock);
+            var events = new List<DeferredRoleTaskTimeoutEvent>();
             inbox.OnTimeout = events.Add;
 
-            var parked = await inbox.RequestApprovalAsync(new HumanApprovalRequest(
-                "corr-1", "TimeoutProbe", "TimeoutDesk", "run-1",
-                new Dictionary<string, object?> { ["asked"] = true }, "run-1", "run_id", "eff-1"));
+            var parked = await inbox.AssignRoleTaskAsync(new RoleTaskRequest(
+                "corr-1", "TimeoutProbe", "TimeoutDesk", "Approve", "run-1",
+                new Dictionary<string, object?>(), null, "run-1", "run_id", "eff-1",
+                ActorStateSnapshot: new Dictionary<string, object?> { ["asked"] = true }));
             Assert.True(parked.Parked);
 
-            await inbox.RequestApprovalAsync(new HumanApprovalRequest(
-                "corr-2", "TimeoutProbe", "NoSlaRole", "run-2",
-                new Dictionary<string, object?> { ["asked"] = true }, "run-2", "run_id", "eff-2"));
+            await inbox.AssignRoleTaskAsync(new RoleTaskRequest(
+                "corr-2", "TimeoutProbe", "NoSlaRole", "Approve", "run-2",
+                new Dictionary<string, object?>(), null, "run-2", "run_id", "eff-2",
+                ActorStateSnapshot: new Dictionary<string, object?> { ["asked"] = true }));
 
             var before = await inbox.ListAsync();
             Assert.Equal(2, before.Count);
@@ -97,27 +110,25 @@ public sealed class RoleSlaTimeoutTests
             var untimed = Assert.Single(before, r => r.RoleName == "NoSlaRole");
             Assert.Null(untimed.ExpiresAt);
 
-            // Advance past the 2m SLA
             clock.Advance(TimeSpan.FromMinutes(2));
 
-            // Deciding an expired gate must fail with 404 and resolve the expiry without calling submitGranted.
             bool delivered = false;
             var httpCtx = new DefaultHttpContext();
             var security = new ServerSecurityPolicy(null);
             security.UseListenerBind("127.0.0.1");
-            var decideResult = await inbox.DecideAsync(
+            var decideResult = await inbox.RespondAsync(
+                spec,
                 (_, _, _, _) => { delivered = true; return Task.CompletedTask; },
-                timed.RequestId, approved: true, "op@local", "late", "", null, security, httpCtx, "127.0.0.1", CancellationToken.None);
+                timed.TaskId, ApprovedBody, "op@local", "late", "", 0, null, security, httpCtx, "127.0.0.1", CancellationToken.None);
             Assert.False(delivered);
             var statusResult = Assert.IsAssignableFrom<IStatusCodeHttpResult>(decideResult);
             Assert.Equal(StatusCodes.Status404NotFound, statusResult.StatusCode);
 
             var ev = Assert.Single(events);
-            Assert.Equal("default_reject", ev.Action);
-            Assert.Null(ev.EscalatedGate);
-            Assert.Equal(timed.RequestId, ev.ExpiredGate.RequestId);
+            Assert.Equal("expire", ev.Action);
+            Assert.Null(ev.EscalatedTask);
+            Assert.Equal(timed.TaskId, ev.ExpiredTask.TaskId);
 
-            // Expired gate is gone; role without SLA remains pending.
             var after = await inbox.ListAsync();
             var remaining = Assert.Single(after);
             Assert.Equal("NoSlaRole", remaining.RoleName);
@@ -139,14 +150,14 @@ public sealed class RoleSlaTimeoutTests
             var clock = new ManualTimeProvider(new DateTimeOffset(2026, 12, 15, 18, 0, 0, TimeSpan.Zero));
             var spec = AorgParser.Parse(EscalateSpec);
             var bundle = OrgBundle.Build(spec, EscalateSpec, new ProofAttestation("dev_bfs", true, 1, 1, [], "test"));
-            IDeferredApprovalStore store = backend == "json_dir"
-                ? new JsonFileDeferredApprovalStore(tmp!)
-                : new InMemoryDeferredApprovalStore();
-            var inbox = new DeferredApprovalInbox(store, spec.Name, roles: spec.Roles, timeProvider: clock);
+            IDeferredRoleTaskStore store = backend == "json_dir"
+                ? new JsonFileDeferredRoleTaskStore(tmp!)
+                : new InMemoryDeferredRoleTaskStore();
+            var inbox = new DeferredRoleTaskInbox(store, spec.Name, roles: spec.Roles, timeProvider: clock);
             await using var engine = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, EmptyConfig(), [], inbox);
-            inbox.OnTimeout = ev => engine.RecordApprovalSlaTimeout(
-                ev.ExpiredGate.CorrelationId, ev.ExpiredGate.ActorName, ev.ExpiredGate.ActorKey,
-                ev.ExpiredGate.RoleName, ev.ExpiredGate.BoundHash, ev.EscalatedGate?.RoleName);
+            inbox.OnTimeout = ev => engine.RecordRoleTaskSlaTimeoutAsync(
+                ev.ExpiredTask.CorrelationId, ev.ExpiredTask.ActorName, ev.ExpiredTask.ActorKey,
+                ev.ExpiredTask.RoleName, ev.ExpiredTask.TaskName, ev.ExpiredTask.BoundHash, ev.EscalatedTask?.RoleName).GetAwaiter().GetResult();
 
             await engine.SubmitExternalAsync("corr-esc", "Client", "Gate", "Claim",
                 new Dictionary<string, object?> { ["claim_id"] = "C-1" });
@@ -155,20 +166,18 @@ public sealed class RoleSlaTimeoutTests
             Assert.Equal("PrimaryDesk", initial.RoleName);
             Assert.Equal(clock.GetUtcNow() + TimeSpan.FromSeconds(2), initial.ExpiresAt);
 
-            // Advance 2s -> PrimaryDesk escalates to BackupDesk (30s SLA)
             clock.Advance(TimeSpan.FromSeconds(2));
             var escalatedList = await inbox.ListAsync();
             var escalated = Assert.Single(escalatedList);
             Assert.Equal("BackupDesk", escalated.RoleName);
-            Assert.NotEqual(initial.RequestId, escalated.RequestId);
+            Assert.NotEqual(initial.TaskId, escalated.TaskId);
             Assert.Equal(clock.GetUtcNow() + TimeSpan.FromSeconds(30), escalated.ExpiresAt);
-            Assert.Contains(engine.FlightLog, f => f.EventKind == "APPROVAL_SLA_ESCALATED");
+            Assert.Contains(engine.FlightLog, f => f.EventKind == "ROLE_TASK_ESCALATED");
 
-            // Approve as BackupDesk -> delivers ApprovalGranted from BackupDesk to Gate actor
             var security = new ServerSecurityPolicy(null);
             security.UseListenerBind("127.0.0.1");
-            var res = await inbox.DecideAsync(
-                engine, escalated.RequestId, approved: true, "backup@corp", "approved after escalation", "",
+            var res = await inbox.RespondAsync(
+                engine, escalated.TaskId, ApprovedBody, "backup@corp", "approved after escalation", "", 0,
                 null, security, new DefaultHttpContext(), "127.0.0.1", CancellationToken.None);
             Assert.Empty(await inbox.ListAsync());
 
@@ -188,11 +197,11 @@ public sealed class RoleSlaTimeoutTests
     public async Task DeferredInbox_AtomicExpiryClaim_PreventsDuplicateResolution()
     {
         var clock = new ManualTimeProvider(new DateTimeOffset(2026, 12, 15, 18, 0, 0, TimeSpan.Zero));
-        var store = new InMemoryDeferredApprovalStore();
-        var roles = new[] { new RoleDecl("TimeoutDesk", "default_reject", null, "10s") };
-        var inbox = new DeferredApprovalInbox(store, "scope", roles: roles, timeProvider: clock);
-        await inbox.RequestApprovalAsync(new HumanApprovalRequest(
-            "c1", "A", "TimeoutDesk", "h1", new Dictionary<string, object?>(), "k1", "id", "e1"));
+        var store = new InMemoryDeferredRoleTaskStore();
+        var roles = new[] { new RoleDecl("TimeoutDesk", "expire", null, "10s") };
+        var inbox = new DeferredRoleTaskInbox(store, "scope", roles: roles, timeProvider: clock);
+        await inbox.AssignRoleTaskAsync(new RoleTaskRequest(
+            "c1", "A", "TimeoutDesk", "Approve", "h1", new Dictionary<string, object?>(), null, "k1", "id", "e1"));
 
         clock.Advance(TimeSpan.FromSeconds(10));
         var sweeps = await Task.WhenAll(
@@ -211,8 +220,8 @@ public sealed class RoleSlaTimeoutTests
         var clock = new ManualTimeProvider(TimeProvider.System.GetUtcNow());
         var spec = AorgParser.Parse(DefaultRejectSpec);
         var bundle = OrgBundle.Build(spec, DefaultRejectSpec, new ProofAttestation("dev_bfs", true, 1, 1, [], "test"));
-        var store = new InMemoryDeferredApprovalStore();
-        var inbox = new DeferredApprovalInbox(store, spec.Name, roles: spec.Roles, timeProvider: clock);
+        var store = new InMemoryDeferredRoleTaskStore();
+        var inbox = new DeferredRoleTaskInbox(store, spec.Name, roles: spec.Roles, timeProvider: clock);
         await using var engine = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, EmptyConfig(), [], inbox);
 
         await engine.SubmitExternalAsync("corr-recovery", "Client", "TimeoutProbe", "Ping",
@@ -220,29 +229,29 @@ public sealed class RoleSlaTimeoutTests
         var pending = Assert.Single(await inbox.ListAsync());
         if (legacyWithoutSla)
         {
-            await store.TryRemoveAsync(spec.Name, pending.RequestId, CancellationToken.None);
-            await store.UpsertAsync(pending with { Resolving = true, ClaimedDecision = true, ExpiresAt = null }, CancellationToken.None);
+            await store.TryRemoveAsync(spec.Name, pending.TaskId, CancellationToken.None);
+            await store.UpsertAsync(pending with { Resolving = true, ClaimedResponseJson = ApprovedJson, ClaimedPrincipalId = "recovery@local", ExpiresAt = null }, CancellationToken.None);
         }
         else
         {
-            Assert.NotNull(await store.TryClaimAsync(spec.Name, pending.RequestId, approved: true, CancellationToken.None));
+            Assert.NotNull(await store.TryClaimAsync(spec.Name, pending.TaskId, ApprovedJson, "recovery@local", CancellationToken.None));
         }
 
         var envelope = new OrgEnvelope(
-            DeferredApprovalInbox.GrantedEnvelopeId(pending.RequestId),
+            DeferredRoleTaskInbox.ResponseEnvelopeId(pending.TaskId),
             pending.CorrelationId,
             pending.RoleName,
             pending.ActorName,
-            "ApprovalGranted",
-            DeferredApprovalInbox.GrantedPayload(pending));
+            pending.TaskName,
+            DeferredRoleTaskInbox.BuildResponsePayload(spec, pending, ApprovedBody, "recovery@local"));
         var handoff = await engine.SubmitExternalWithHandoffAsync(envelope, CancellationToken.None);
         await engine.DeliverPendingAsync(handoff, CancellationToken.None);
 
         clock.Advance(TimeSpan.FromMinutes(2));
-        var recovered = await inbox.RecoverStalledDecisionsAsync(engine, minimumAge: TimeSpan.FromMinutes(1));
+        var recovered = await inbox.RecoverStalledResponsesAsync(engine, minimumAge: TimeSpan.FromMinutes(1));
 
         Assert.Equal(1, recovered);
-        Assert.Null(await store.FindAsync(spec.Name, pending.RequestId, CancellationToken.None));
+        Assert.Null(await store.FindAsync(spec.Name, pending.TaskId, CancellationToken.None));
         var state = engine.GetActorState("TimeoutProbe", "run-recovery");
         Assert.NotNull(state);
         Assert.Equal(true, state!["granted"]);
@@ -256,23 +265,24 @@ public sealed class RoleSlaTimeoutTests
         var tmp = backend == "json_dir" ? NewDir() : null;
         try
         {
-            IDeferredApprovalStore store = tmp is null
-                ? new InMemoryDeferredApprovalStore()
-                : new JsonFileDeferredApprovalStore(tmp);
+            IDeferredRoleTaskStore store = tmp is null
+                ? new InMemoryDeferredRoleTaskStore()
+                : new JsonFileDeferredRoleTaskStore(tmp);
             var cutoff = DateTimeOffset.UtcNow - TimeSpan.FromMinutes(1);
-            var approval = new DeferredApprovalRecord("apr_stale", "scope", "corr", "Gate", "key", "id",
-                "Lead", "hash", new Dictionary<string, object?>(), cutoff, Resolving: true, ClaimedDecision: true);
+            var approval = new DeferredRoleTaskRecord("rt_stale", "scope", "corr", "Gate", "key", "id",
+                "Lead", "Approve", "hash", new Dictionary<string, object?>(), null, new Dictionary<string, object?>(), cutoff,
+                Resolving: true, ClaimedResponseJson: ApprovedJson, ClaimedPrincipalId: "op@local");
             await store.UpsertAsync(approval, CancellationToken.None);
-            await store.ReleaseClaimAsync(approval.Scope, approval.RequestId, CancellationToken.None);
-            Assert.NotNull(await store.TryClaimAsync(approval.Scope, approval.RequestId, false, CancellationToken.None));
+            await store.ReleaseClaimAsync(approval.Scope, approval.TaskId, CancellationToken.None);
+            Assert.NotNull(await store.TryClaimAsync(approval.Scope, approval.TaskId, RejectedJson, RejectedSha, CancellationToken.None));
             Assert.Null(await store.TryStartRecoveryAsync(approval, cutoff, CancellationToken.None));
-            await store.TryRemoveAsync(approval.Scope, approval.RequestId, CancellationToken.None);
+            await store.TryRemoveAsync(approval.Scope, approval.TaskId, CancellationToken.None);
             Assert.Null(await store.TryStartRecoveryAsync(approval, cutoff, CancellationToken.None));
 
             await store.UpsertAsync(approval, CancellationToken.None);
             Assert.NotNull(await store.TryStartRecoveryAsync(approval, cutoff, CancellationToken.None));
-            await store.ReleaseClaimAsync(approval.Scope, approval.RequestId, CancellationToken.None);
-            Assert.Null(await store.TryClaimAsync(approval.Scope, approval.RequestId, false, CancellationToken.None));
+            await store.ReleaseClaimAsync(approval.Scope, approval.TaskId, CancellationToken.None);
+            Assert.Null(await store.TryClaimAsync(approval.Scope, approval.TaskId, RejectedJson, RejectedSha, CancellationToken.None));
             Assert.NotNull(await store.TryStartRecoveryAsync(approval, cutoff, CancellationToken.None));
         }
         finally
@@ -287,7 +297,6 @@ public sealed class RoleSlaTimeoutTests
         var tmp = NewDir();
         try
         {
-            // 1) default_reject end-to-end via HTTP
             var rejectSpecPath = Path.Combine(tmp, "reject.aorg");
             await File.WriteAllTextAsync(rejectSpecPath, DefaultRejectSpec);
             var port1 = FreePort();
@@ -300,28 +309,26 @@ public sealed class RoleSlaTimeoutTests
 
                 var sawPendingWithExpiry = await PollUntilAsync(async () =>
                 {
-                    using var doc = JsonDocument.Parse(await http.GetStringAsync("/v1/approvals/pending"));
+                    using var doc = JsonDocument.Parse(await http.GetStringAsync("/v1/role-tasks/pending"));
                     var arr = doc.RootElement.GetProperty("pending");
                     return arr.GetArrayLength() == 1
                         && arr[0].TryGetProperty("expiresAt", out var expProp)
                         && expProp.ValueKind == JsonValueKind.String;
                 }, TimeSpan.FromSeconds(5));
-                Assert.True(sawPendingWithExpiry, "Expected parked gate with expiresAt in /v1/approvals/pending.");
+                Assert.True(sawPendingWithExpiry, "Expected parked task with expiresAt in /v1/role-tasks/pending.");
 
-                // Wait for 2s SLA to elapse and verify gate is removed from pending and flight event logged.
                 var cleared = await PollUntilAsync(async () =>
                 {
-                    using var doc = JsonDocument.Parse(await http.GetStringAsync("/v1/approvals/pending"));
+                    using var doc = JsonDocument.Parse(await http.GetStringAsync("/v1/role-tasks/pending"));
                     return doc.RootElement.GetProperty("pending").GetArrayLength() == 0;
                 }, TimeSpan.FromSeconds(6));
-                Assert.True(cleared, "Expired default_reject gate should be removed from /v1/approvals/pending.");
+                Assert.True(cleared, "Expired task should be removed from /v1/role-tasks/pending.");
 
                 var flightsJson = await http.GetStringAsync("/v1/flights");
-                Assert.Contains("APPROVAL_SLA_TIMEOUT", flightsJson, StringComparison.Ordinal);
+                Assert.Contains("ROLE_TASK_EXPIRED", flightsJson, StringComparison.Ordinal);
                 await server.App.StopAsync();
             }
 
-            // 2) escalate(BackupDesk) end-to-end via HTTP
             var escSpecPath = Path.Combine(tmp, "escalate.aorg");
             await File.WriteAllTextAsync(escSpecPath, EscalateSpec);
             var port2 = FreePort();
@@ -332,22 +339,22 @@ public sealed class RoleSlaTimeoutTests
                     new StringContent("""{"sender":"Client","payload":{"claim_id":"esc-1"}}""", Encoding.UTF8, "application/json"));
                 ing.EnsureSuccessStatusCode();
 
-                string? backupRequestId = null;
+                string? backupTaskId = null;
                 var escalated = await PollUntilAsync(async () =>
                 {
-                    using var doc = JsonDocument.Parse(await http.GetStringAsync("/v1/approvals/pending"));
+                    using var doc = JsonDocument.Parse(await http.GetStringAsync("/v1/role-tasks/pending"));
                     var arr = doc.RootElement.GetProperty("pending");
                     if (arr.GetArrayLength() == 1 && arr[0].GetProperty("roleName").GetString() == "BackupDesk")
                     {
-                        backupRequestId = arr[0].GetProperty("requestId").GetString();
+                        backupTaskId = arr[0].GetProperty("taskId").GetString();
                         return arr[0].TryGetProperty("expiresAt", out var e) && e.ValueKind == JsonValueKind.String;
                     }
                     return false;
                 }, TimeSpan.FromSeconds(6));
-                Assert.True(escalated, "PrimaryDesk gate should escalate to BackupDesk after its 2s SLA.");
+                Assert.True(escalated, "PrimaryDesk task should escalate to BackupDesk after its 2s SLA.");
 
-                using var decide = await http.PostAsync($"/v1/approvals/{backupRequestId}/decide",
-                    new StringContent("""{"approved":true,"principal":"backup@corp","reason":"ok"}""", Encoding.UTF8, "application/json"));
+                using var decide = await http.PostAsync($"/v1/role-tasks/{backupTaskId}/respond",
+                    new StringContent("""{"response":{"approved":true},"principal":"backup@corp","reason":"ok"}""", Encoding.UTF8, "application/json"));
                 decide.EnsureSuccessStatusCode();
 
                 using var stateDoc = JsonDocument.Parse(await http.GetStringAsync("/v1/state/Gate/esc-1"));
@@ -364,35 +371,33 @@ public sealed class RoleSlaTimeoutTests
     [Fact]
     public async Task WebhookBroker_UsesRoleSlaDuration_AndEnforcesDefaultRejectAndEscalation()
     {
-        var verifier = new SignedApprovalVerifier("SlaEscalateOrg", "webhook-sla-secret");
+        var verifier = new SignedRoleTaskVerifier("SlaEscalateOrg", "webhook-sla-secret");
 
-        // 1) default_reject uses role's 200ms SLA instead of 30m default timeout
-        var rejectRoles = new[] { new RoleDecl("FastReject", "default_reject", null, "200ms") };
-        using (var broker = new WebhookHumanApprovalBroker(verifier, timeout: TimeSpan.FromMinutes(30), roles: rejectRoles))
+        var rejectRoles = new[] { new RoleDecl("FastReject", "expire", null, "200ms") };
+        using (var broker = new WebhookRoleTaskBroker(verifier, timeout: TimeSpan.FromMinutes(30), roles: rejectRoles))
         {
-            var decision = await broker.RequestApprovalAsync(new HumanApprovalRequest(
-                "c-rej", "TimeoutProbe", "FastReject", "h1", new Dictionary<string, object?>(), "k1", "run_id", "eff-r1"));
-            Assert.False(decision.Approved);
+            var decision = await broker.AssignRoleTaskAsync(new RoleTaskRequest(
+                "c-rej", "TimeoutProbe", "FastReject", "Approve", "h1", new Dictionary<string, object?>(), null, "k1", "run_id", "eff-r1"));
+            Assert.True(decision.TimedOut);
             Assert.Equal("sla-timeout", decision.PrincipalId);
             Assert.Equal("FastReject", decision.ResolvedRole);
             Assert.Empty(broker.ListPending());
         }
 
-        // 2) escalate(BackupDesk) re-queues for BackupDesk and delivers ApprovalGranted from BackupDesk to the actor
         var spec = AorgParser.Parse(EscalateSpec);
         var fastRoles = new[]
         {
             new RoleDecl("PrimaryDesk", "escalate", "BackupDesk", "200ms"),
-            new RoleDecl("BackupDesk", "default_reject", null, "10s")
+            new RoleDecl("BackupDesk", "expire", null, "10s")
         };
         var bundle = OrgBundle.Build(spec with { Roles = fastRoles }, EscalateSpec, new ProofAttestation("dev_bfs", true, 1, 1, [], "test"));
-        using var escBroker = new WebhookHumanApprovalBroker(verifier, timeout: TimeSpan.FromMinutes(30), roles: fastRoles);
+        using var escBroker = new WebhookRoleTaskBroker(verifier, timeout: TimeSpan.FromMinutes(30), roles: fastRoles);
         await using var engine = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, EmptyConfig(), [], escBroker);
 
         var submitTask = engine.SubmitExternalAsync("c-esc", "Client", "Gate", "Claim",
             new Dictionary<string, object?> { ["claim_id"] = "W-1" });
 
-        HumanApprovalRequest? backupGate = null;
+        RoleTaskRequest? backupGate = null;
         var sawBackup = await PollUntilAsync(() =>
         {
             backupGate = escBroker.ListPending().FirstOrDefault(r => r.RoleName == "BackupDesk");
@@ -401,15 +406,12 @@ public sealed class RoleSlaTimeoutTests
         Assert.True(sawBackup, "Webhook broker should escalate from PrimaryDesk to BackupDesk after 200ms SLA.");
         Assert.NotNull(backupGate!.ExpiresAt);
 
-        var sig = verifier.Sign("c-esc", "Gate", "BackupDesk", "W-1", "backup@corp", approved: true);
-        var accepted = escBroker.TrySubmitSignedDecision(
-            new SignedApprovalDecision("c-esc", "Gate", "BackupDesk", "W-1", "backup@corp", true, "escalated ok", sig)
-            {
-                RequestId = backupGate.GateId,
-                ActorKey = backupGate.ActorKey
-            },
+        var exp = DateTimeOffset.UtcNow.AddMinutes(5).ToUnixTimeSeconds();
+        var sig = verifier.Sign("c-esc", "Gate", backupGate.ActorKey, "BackupDesk", "Approve", "W-1", backupGate.GateId, "backup@corp", ApprovedSha, exp);
+        var accepted = escBroker.TrySubmitSignedResponse(
+            new SignedRoleTaskResponse("c-esc", "Gate", backupGate.ActorKey, "BackupDesk", "Approve", "W-1", backupGate.GateId, "backup@corp", ApprovedBody, ApprovedSha, exp, sig, "escalated ok"),
             out var err, out var conflict);
-        Assert.True(accepted, $"Expected signed decision to succeed: {err} (conflict={conflict})");
+        Assert.True(accepted, $"Expected signed response to succeed: {err} (conflict={conflict})");
 
         await submitTask.WaitAsync(TimeSpan.FromSeconds(5));
         var state = engine.GetActorState("Gate", "W-1");
@@ -423,60 +425,58 @@ public sealed class RoleSlaTimeoutTests
     public async Task DeferredInbox_PreservesDeadlineOnRedelivery_BackfillsLegacyGates_HandlesSelfEscalation_AndAllowsHumanClaimRetry()
     {
         var clock = new ManualTimeProvider(new DateTimeOffset(2026, 12, 15, 18, 0, 0, TimeSpan.Zero));
+        var spec = AorgParser.Parse(DefaultRejectSpec);
         var tmp = NewDir();
         try
         {
-            var store = new JsonFileDeferredApprovalStore(tmp);
+            var store = new JsonFileDeferredRoleTaskStore(tmp);
             var roles = new[]
             {
-                new RoleDecl("TimeoutDesk", "default_reject", null, "1m"),
+                new RoleDecl("TimeoutDesk", "expire", null, "1m"),
                 new RoleDecl("LoopDesk", "escalate", "LoopDesk", "1m")
             };
 
-            // 1) Legacy gate persisted with ExpiresAt == null gets backfilled and swept after SLA.
-            var legacyId = DeferredApprovalInbox.RequestIdFor("scope", "c-legacy", "Probe", "k-legacy", "TimeoutDesk", "h-legacy", "e-legacy");
-            await store.UpsertAsync(new DeferredApprovalRecord(
-                legacyId, "scope", "c-legacy", "Probe", "k-legacy", "id", "TimeoutDesk", "h-legacy",
-                new Dictionary<string, object?>(), clock.GetUtcNow() - TimeSpan.FromMinutes(2), ExpiresAt: null, EffectId: "e-legacy"),
+            var legacyId = DeferredRoleTaskInbox.TaskIdFor("scope", "c-legacy", "Probe", "k-legacy", "TimeoutDesk", "Approve", "h-legacy", "e-legacy");
+            await store.UpsertAsync(new DeferredRoleTaskRecord(
+                legacyId, "scope", "c-legacy", "Probe", "k-legacy", "id", "TimeoutDesk", "Approve", "h-legacy",
+                new Dictionary<string, object?>(), null, new Dictionary<string, object?>(), clock.GetUtcNow() - TimeSpan.FromMinutes(2), ExpiresAt: null, EffectId: "e-legacy"),
                 CancellationToken.None);
 
-            var inbox = new DeferredApprovalInbox(store, "scope", roles: roles, timeProvider: clock);
+            var inbox = new DeferredRoleTaskInbox(store, "scope", roles: roles, timeProvider: clock);
             var swept = await inbox.SweepExpiredAsync();
-            Assert.Contains(swept, e => e.ExpiredGate.RequestId == legacyId && e.Action == "default_reject");
+            Assert.Contains(swept, e => e.ExpiredTask.TaskId == legacyId && e.Action == "expire");
             Assert.Null(await store.FindAsync("scope", legacyId, CancellationToken.None));
 
-            // 2) Redelivery of the same outbox effect preserves the original RequestedAt and ExpiresAt.
-            var req = new HumanApprovalRequest("c-dup", "Probe", "TimeoutDesk", "h-dup", new Dictionary<string, object?>(), "k-dup", "id", "e-dup");
-            await inbox.RequestApprovalAsync(req);
+            var req = new RoleTaskRequest("c-dup", "Probe", "TimeoutDesk", "Approve", "h-dup", new Dictionary<string, object?>(), null, "k-dup", "id", "e-dup");
+            await inbox.AssignRoleTaskAsync(req);
             var first = Assert.Single(await inbox.ListAsync());
             var originalExpiry = first.ExpiresAt;
             clock.Advance(TimeSpan.FromSeconds(30));
-            await inbox.RequestApprovalAsync(req);
+            await inbox.AssignRoleTaskAsync(req);
             var afterRedelivery = Assert.Single(await inbox.ListAsync());
             Assert.Equal(originalExpiry, afterRedelivery.ExpiresAt);
             Assert.Equal(first.RequestedAt, afterRedelivery.RequestedAt);
 
-            // 3) Human decision claimed before expiry can still retry after expiry and clean up the gate.
-            var claimed = await store.TryClaimAsync("scope", first.RequestId, approved: true, CancellationToken.None);
+            var claimed = await store.TryClaimAsync("scope", first.TaskId, ApprovedJson, "op@corp", CancellationToken.None);
             Assert.NotNull(claimed);
             clock.Advance(TimeSpan.FromMinutes(2));
             bool delivered = false;
             var security = new ServerSecurityPolicy(null);
             security.UseListenerBind("127.0.0.1");
-            var retryRes = await inbox.DecideAsync(
+            var retryRes = await inbox.RespondAsync(
+                spec,
                 (_, _, _, _) => { delivered = true; return Task.CompletedTask; },
-                first.RequestId, approved: true, "op@corp", "retry", "", null, security, new DefaultHttpContext(), "127.0.0.1", CancellationToken.None);
+                first.TaskId, ApprovedBody, "op@corp", "retry", "", 0, null, security, new DefaultHttpContext(), "127.0.0.1", CancellationToken.None);
             Assert.True(delivered);
-            Assert.Null(await store.FindAsync("scope", first.RequestId, CancellationToken.None));
+            Assert.Null(await store.FindAsync("scope", first.TaskId, CancellationToken.None));
 
-            // 4) Self-escalation renews the gate atomically without leaving it Resolving=true.
-            await inbox.RequestApprovalAsync(new HumanApprovalRequest(
-                "c-self", "Probe", "LoopDesk", "h-self", new Dictionary<string, object?>(), "k-self", "id", "e-self"));
+            await inbox.AssignRoleTaskAsync(new RoleTaskRequest(
+                "c-self", "Probe", "LoopDesk", "Approve", "h-self", new Dictionary<string, object?>(), null, "k-self", "id", "e-self"));
             var selfBefore = Assert.Single(await inbox.ListAsync());
             clock.Advance(TimeSpan.FromMinutes(1));
             var selfAfterList = await inbox.ListAsync();
             var selfAfter = Assert.Single(selfAfterList);
-            Assert.Equal(selfBefore.RequestId, selfAfter.RequestId);
+            Assert.Equal(selfBefore.TaskId, selfAfter.TaskId);
             Assert.False(selfAfter.Resolving);
             Assert.Equal(clock.GetUtcNow() + TimeSpan.FromMinutes(1), selfAfter.ExpiresAt);
         }
@@ -489,42 +489,38 @@ public sealed class RoleSlaTimeoutTests
     [Fact]
     public async Task WebhookBroker_RedeliverySharesFinalDecisionAcrossEscalationChain()
     {
-        var verifier = new SignedApprovalVerifier("SlaEscalateOrg", "webhook-chain-secret");
+        var verifier = new SignedRoleTaskVerifier("SlaEscalateOrg", "webhook-chain-secret");
         var roles = new[]
         {
             new RoleDecl("PrimaryDesk", "escalate", "BackupDesk", "200ms"),
-            new RoleDecl("BackupDesk", "default_reject", null, "10s")
+            new RoleDecl("BackupDesk", "expire", null, "10s")
         };
-        using var broker = new WebhookHumanApprovalBroker(verifier, timeout: TimeSpan.FromMinutes(30), roles: roles);
-        var req = new HumanApprovalRequest("c-chain", "Gate", "PrimaryDesk", "H-1", new Dictionary<string, object?>(), "K-1", "claim_id", "eff-chain");
+        using var broker = new WebhookRoleTaskBroker(verifier, timeout: TimeSpan.FromMinutes(30), roles: roles);
+        var req = new RoleTaskRequest("c-chain", "Gate", "PrimaryDesk", "Approve", "H-1", new Dictionary<string, object?>(), null, "K-1", "claim_id", "eff-chain");
 
-        var caller1 = broker.RequestApprovalAsync(req);
-        var caller2 = broker.RequestApprovalAsync(req);
+        var caller1 = broker.AssignRoleTaskAsync(req);
+        var caller2 = broker.AssignRoleTaskAsync(req);
 
-        HumanApprovalRequest? backupGate = null;
+        RoleTaskRequest? backupGate = null;
         Assert.True(await PollUntilAsync(() =>
         {
             backupGate = broker.ListPending().FirstOrDefault(r => r.RoleName == "BackupDesk");
             return Task.FromResult(backupGate is not null);
         }, TimeSpan.FromSeconds(5)));
 
-        // Neither caller should have received PrimaryDesk's intermediate timeout rejection.
         Assert.False(caller1.IsCompleted);
         Assert.False(caller2.IsCompleted);
 
-        var sig = verifier.Sign("c-chain", "Gate", "BackupDesk", "H-1", "backup@corp", approved: true);
-        Assert.True(broker.TrySubmitSignedDecision(
-            new SignedApprovalDecision("c-chain", "Gate", "BackupDesk", "H-1", "backup@corp", true, "ok", sig)
-            {
-                RequestId = backupGate!.GateId,
-                ActorKey = backupGate.ActorKey
-            },
+        var exp = DateTimeOffset.UtcNow.AddMinutes(5).ToUnixTimeSeconds();
+        var sig = verifier.Sign("c-chain", "Gate", backupGate!.ActorKey, "BackupDesk", "Approve", "H-1", backupGate.GateId, "backup@corp", ApprovedSha, exp);
+        Assert.True(broker.TrySubmitSignedResponse(
+            new SignedRoleTaskResponse("c-chain", "Gate", backupGate.ActorKey, "BackupDesk", "Approve", "H-1", backupGate.GateId, "backup@corp", ApprovedBody, ApprovedSha, exp, sig, "ok"),
             out var err, out _), err);
 
         var d1 = await caller1.WaitAsync(TimeSpan.FromSeconds(5));
         var d2 = await caller2.WaitAsync(TimeSpan.FromSeconds(5));
-        Assert.True(d1.Approved);
-        Assert.True(d2.Approved);
+        Assert.Equal(true, d1.Response["approved"]);
+        Assert.Equal(true, d2.Response["approved"]);
         Assert.Equal("BackupDesk", d1.ResolvedRole);
         Assert.Equal("BackupDesk", d2.ResolvedRole);
     }
@@ -535,7 +531,6 @@ public sealed class RoleSlaTimeoutTests
         var tmp = NewDir();
         try
         {
-            // 1) default_reject on Orleans appliance
             var rejectSpecPath = Path.Combine(tmp, "orleans-reject.aorg");
             await File.WriteAllTextAsync(rejectSpecPath, DefaultRejectSpec);
             var port1 = FreePort();
@@ -548,33 +543,32 @@ public sealed class RoleSlaTimeoutTests
 
                 var sawPending = await PollUntilAsync(async () =>
                 {
-                    using var doc = JsonDocument.Parse(await http.GetStringAsync("/v1/approvals/pending"));
+                    using var doc = JsonDocument.Parse(await http.GetStringAsync("/v1/role-tasks/pending"));
                     var arr = doc.RootElement.GetProperty("pending");
                     return arr.GetArrayLength() == 1
                         && arr[0].TryGetProperty("expiresAt", out var exp)
                         && exp.ValueKind == JsonValueKind.String;
                 }, TimeSpan.FromSeconds(5));
-                Assert.True(sawPending, "Expected parked gate with expiresAt in Orleans /v1/approvals/pending.");
+                Assert.True(sawPending, "Expected parked task with expiresAt in Orleans /v1/role-tasks/pending.");
 
                 var cleared = await PollUntilAsync(async () =>
                 {
-                    using var doc = JsonDocument.Parse(await http.GetStringAsync("/v1/approvals/pending"));
+                    using var doc = JsonDocument.Parse(await http.GetStringAsync("/v1/role-tasks/pending"));
                     return doc.RootElement.GetProperty("pending").GetArrayLength() == 0;
                 }, TimeSpan.FromSeconds(8));
-                Assert.True(cleared, "Expired default_reject gate should be removed from Orleans /v1/approvals/pending.");
+                Assert.True(cleared, "Expired task should be removed from Orleans /v1/role-tasks/pending.");
 
                 var grains = server.App.Services.GetRequiredService<IGrainFactory>();
                 var synced = await PollUntilAsync(async () =>
                 {
                     var state = await grains.GetGrain<IOrgActorGrain>("TimeoutProbe::to-orl1").InspectStateAsync();
-                    return state.Escalations.Contains("TimeoutDesk:sla_default_reject")
-                        && state.ResolvedApprovalGates.Values.Contains("TIMED_OUT");
+                    return state.Escalations.Contains("TimeoutDesk:sla_expired")
+                        && state.ResolvedRoleTaskGates.Values.Contains("TIMED_OUT");
                 }, TimeSpan.FromSeconds(5));
-                Assert.True(synced, "OrgActorGrain should record TIMED_OUT and TimeoutDesk:sla_default_reject.");
+                Assert.True(synced, "OrgActorGrain should record TIMED_OUT and TimeoutDesk:sla_expired.");
                 await server.App.StopAsync();
             }
 
-            // 2) escalate(BackupDesk) on Orleans appliance
             var escSpecPath = Path.Combine(tmp, "orleans-escalate.aorg");
             await File.WriteAllTextAsync(escSpecPath, EscalateSpec);
             var port2 = FreePort();
@@ -585,22 +579,22 @@ public sealed class RoleSlaTimeoutTests
                     new StringContent("""{"sender":"Client","payload":{"claim_id":"orl-esc-1"}}""", Encoding.UTF8, "application/json"));
                 ing.EnsureSuccessStatusCode();
 
-                string? backupRequestId = null;
+                string? backupTaskId = null;
                 var escalated = await PollUntilAsync(async () =>
                 {
-                    using var doc = JsonDocument.Parse(await http.GetStringAsync("/v1/approvals/pending"));
+                    using var doc = JsonDocument.Parse(await http.GetStringAsync("/v1/role-tasks/pending"));
                     var arr = doc.RootElement.GetProperty("pending");
                     if (arr.GetArrayLength() == 1 && arr[0].GetProperty("roleName").GetString() == "BackupDesk")
                     {
-                        backupRequestId = arr[0].GetProperty("requestId").GetString();
+                        backupTaskId = arr[0].GetProperty("taskId").GetString();
                         return arr[0].TryGetProperty("expiresAt", out var e) && e.ValueKind == JsonValueKind.String;
                     }
                     return false;
                 }, TimeSpan.FromSeconds(8));
-                Assert.True(escalated, "Orleans PrimaryDesk gate should escalate to BackupDesk after its 2s SLA.");
+                Assert.True(escalated, "Orleans PrimaryDesk task should escalate to BackupDesk after its 2s SLA.");
 
-                using var decide = await http.PostAsync($"/v1/approvals/{backupRequestId}/decide",
-                    new StringContent("""{"approved":true,"principal":"backup@corp","reason":"ok"}""", Encoding.UTF8, "application/json"));
+                using var decide = await http.PostAsync($"/v1/role-tasks/{backupTaskId}/respond",
+                    new StringContent("""{"response":{"approved":true},"principal":"backup@corp","reason":"ok"}""", Encoding.UTF8, "application/json"));
                 decide.EnsureSuccessStatusCode();
 
                 var granted = await PollUntilAsync(async () =>
@@ -608,7 +602,7 @@ public sealed class RoleSlaTimeoutTests
                     using var stateDoc = JsonDocument.Parse(await http.GetStringAsync("/v1/state/Gate/orl-esc-1"));
                     return stateDoc.RootElement.GetProperty("fields").GetProperty("granted").GetBoolean();
                 }, TimeSpan.FromSeconds(5));
-                Assert.True(granted, "Approving escalated BackupDesk gate should deliver ApprovalGranted to Orleans Gate actor.");
+                Assert.True(granted, "Responding to escalated BackupDesk task should deliver Approve to Orleans Gate actor.");
 
                 var grains = server.App.Services.GetRequiredService<IGrainFactory>();
                 var grainState = await grains.GetGrain<IOrgActorGrain>("Gate::orl-esc-1").InspectStateAsync();
@@ -632,7 +626,7 @@ public sealed class RoleSlaTimeoutTests
             Port = port,
             MockTools = true,
             EnableUi = false,
-            ApprovalModeOverride = "deferred",
+            RoleTaskModeOverride = "deferred",
             ClusterMode = "orleans",
             OrleansUseLocalhost = true,
             OrleansSiloPort = FreePort(),
@@ -654,7 +648,7 @@ public sealed class RoleSlaTimeoutTests
             Port = port,
             MockTools = true,
             EnableUi = false,
-            ApprovalModeOverride = "deferred"
+            RoleTaskModeOverride = "deferred"
         });
         await server.App.StartAsync();
         return server;

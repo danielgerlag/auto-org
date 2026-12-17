@@ -3,6 +3,7 @@ using System.Net.Http.Headers;
 using System.Net.Sockets;
 using System.Text;
 using System.Text.Json;
+using AutoOrg.Core;
 using AutoOrg.Persistence.Postgres;
 using AutoOrg.Runtime;
 using AutoOrg.Server;
@@ -180,11 +181,11 @@ public class AwsDeploymentGotchaTests
             }, "actors.postgres", _ => null);
             Assert.Equal(" secret ", new NpgsqlConnectionStringBuilder(spaced.ToConnectionString()).Password);
             Assert.NotEqual(
-                DeferredApprovalInbox.RequestIdFor("org", "C1", "Gate", "C1", "FinanceLead", "h1", "effect-a"),
-                DeferredApprovalInbox.RequestIdFor("org", "C1", "Gate", "C1", "FinanceLead", "h2", "effect-a"));
+                DeferredRoleTaskInbox.TaskIdFor("org", "C1", "Gate", "C1", "FinanceLead", "Approve", "h1", "effect-a"),
+                DeferredRoleTaskInbox.TaskIdFor("org", "C1", "Gate", "C1", "FinanceLead", "Approve", "h2", "effect-a"));
             Assert.NotEqual(
-                DeferredApprovalInbox.RequestIdFor("org", "C1", "Gate", "C1", "FinanceLead", "h1", "effect-a"),
-                DeferredApprovalInbox.RequestIdFor("org", "C1", "Gate", "C1", "FinanceLead", "h1", "effect-b"));
+                DeferredRoleTaskInbox.TaskIdFor("org", "C1", "Gate", "C1", "FinanceLead", "Approve", "h1", "effect-a"),
+                DeferredRoleTaskInbox.TaskIdFor("org", "C1", "Gate", "C1", "FinanceLead", "Approve", "h1", "effect-b"));
 
             var fileSettings = PostgresConnectionSettings.Resolve(new Dictionary<string, string>(StringComparer.Ordinal)
             {
@@ -214,13 +215,17 @@ public class AwsDeploymentGotchaTests
         await File.WriteAllTextAsync(spec, """
             org DeferredGate version "1.0.0" {
               msg Claim(claim_id: Id, amount_usd: Int)
-              msg ApprovalGranted(claim_id: Id, role: Str, payload_hash: Hash)
+              role_task ApproveClaim(claim_id: Id) {
+                prompt: "Approve claim over $50"
+                response { approved: Bool }
+                authorizes when approved
+              }
               tool PayoutApi {
                 effect: external_irreversible
                 op transfer(claim_id: Id, amount_usd: Int) -> Str
               }
               role FinanceLead {
-                sla: 1h on_timeout -> default_reject
+                sla: 1h on_timeout -> expire
               }
               decision Tier(amount_usd: Int) -> Str by table(first) {
                 when amount_usd <= 50 => "Auto"
@@ -240,11 +245,11 @@ public class AwsDeploymentGotchaTests
                     call PayoutApi.transfer(claim_id, c.amount_usd)
                   } else {
                     pending_usd = c.amount_usd
-                    request_approval {FinanceLead} on_hash claim_id
+                    assign ApproveClaim(claim_id) -> {FinanceLead} on_hash claim_id
                   }
                 }
-                on sig: ApprovalGranted from FinanceLead {
-                  require !paid && pending_usd > 0
+                on sig: ApproveClaim from FinanceLead {
+                  require !paid && pending_usd > 0 && sig.approved
                   approvals += sig.role
                   paid = true
                   call PayoutApi.transfer(claim_id, pending_usd)
@@ -255,8 +260,8 @@ public class AwsDeploymentGotchaTests
         var bindings = Path.Combine(tmp, "aorg.toml");
         await File.WriteAllTextAsync(bindings, """
             [server]
-            approval_hmac_secret = "test-approval-secret"
-            approval_role.FinanceLead = "*@finance.corp"
+            role_task_hmac_secret = "test-approval-secret"
+            role_principal.FinanceLead = "*@finance.corp"
             """);
         var port = FreePort();
         await using var server = await ApplianceHostBuilder.BuildAsync(new AutoOrgServerOptions
@@ -264,7 +269,7 @@ public class AwsDeploymentGotchaTests
             SpecPath = spec,
             BindingsPath = bindings,
             MockTools = true,
-            ApprovalModeOverride = "deferred",
+            RoleTaskModeOverride = "deferred",
             BindHost = "127.0.0.1",
             Port = port,
             PodIp = "127.0.0.1",
@@ -279,11 +284,11 @@ public class AwsDeploymentGotchaTests
             Assert.Equal(HttpStatusCode.Forbidden, blocked.StatusCode);
 
             (await PostClaim(http, "C-LO", 25)).EnsureSuccessStatusCode();
-            var empty = JsonDocument.Parse(await http.GetStringAsync("/v1/approvals/pending")).RootElement.GetProperty("pending");
+            var empty = JsonDocument.Parse(await http.GetStringAsync("/v1/role-tasks/pending")).RootElement.GetProperty("pending");
             Assert.Equal(0, empty.GetArrayLength());
 
             (await PostClaim(http, "C-HI", 300)).EnsureSuccessStatusCode();
-            var pendingDoc = JsonDocument.Parse(await http.GetStringAsync("/v1/approvals/pending")).RootElement;
+            var pendingDoc = JsonDocument.Parse(await http.GetStringAsync("/v1/role-tasks/pending")).RootElement;
             Assert.Equal("deferred", pendingDoc.GetProperty("mode").GetString());
             var pending = pendingDoc.GetProperty("pending");
             Assert.Equal(1, pending.GetArrayLength());
@@ -291,17 +296,23 @@ public class AwsDeploymentGotchaTests
             Assert.Equal("Gate", pending[0].GetProperty("actorName").GetString());
             Assert.Equal("C-HI", pending[0].GetProperty("actorKey").GetString());
             Assert.Equal("FinanceLead", pending[0].GetProperty("roleName").GetString());
-            var requestId = pending[0].GetProperty("requestId").GetString()!;
+            var taskId = pending[0].GetProperty("taskId").GetString()!;
+            var taskName = pending[0].GetProperty("taskName").GetString()!;
+            var approveBody = new Dictionary<string, object?> { ["approved"] = true };
+            var approveSha = RoleTaskCodec.ComputeResponseSha256(
+                new RoleTaskDecl(taskName, [], "Approve", [new RoleTaskResponseFieldDecl("approved", "Bool", false, null)], new IdentExpr("approved")),
+                approveBody);
+            var exp = DateTimeOffset.UtcNow.AddMinutes(5).ToUnixTimeSeconds();
 
-            var verifier = new SignedApprovalVerifier("DeferredGate", "test-approval-secret");
-            var badSig = verifier.Sign("C-HI", "Gate", "FinanceLead", "C-HI", "intern@other.org", true);
-            var denied = await http.PostAsync($"/v1/approvals/{requestId}/decide",
-                new StringContent(JsonSerializer.Serialize(new { approved = true, principal = "intern@other.org", signatureHex = badSig }), Encoding.UTF8, "application/json"));
+            var verifier = new SignedRoleTaskVerifier("DeferredGate", "test-approval-secret");
+            var badSig = verifier.Sign("C-HI", "Gate", "C-HI", "FinanceLead", taskName, "C-HI", taskId, "intern@other.org", approveSha, exp);
+            var denied = await http.PostAsync($"/v1/role-tasks/{taskId}/respond",
+                new StringContent(JsonSerializer.Serialize(new { response = approveBody, principal = "intern@other.org", expiresAt = exp, signatureHex = badSig }), Encoding.UTF8, "application/json"));
             Assert.Equal(HttpStatusCode.Forbidden, denied.StatusCode);
 
-            var goodSig = verifier.Sign("C-HI", "Gate", "FinanceLead", "C-HI", "cfo@finance.corp", true);
-            var ok = await http.PostAsync($"/v1/approvals/{requestId}/decide",
-                new StringContent(JsonSerializer.Serialize(new { approved = true, principal = "cfo@finance.corp", reason = "signed", signatureHex = goodSig }), Encoding.UTF8, "application/json"));
+            var goodSig = verifier.Sign("C-HI", "Gate", "C-HI", "FinanceLead", taskName, "C-HI", taskId, "cfo@finance.corp", approveSha, exp);
+            var ok = await http.PostAsync($"/v1/role-tasks/{taskId}/respond",
+                new StringContent(JsonSerializer.Serialize(new { response = approveBody, principal = "cfo@finance.corp", reason = "signed", expiresAt = exp, signatureHex = goodSig }), Encoding.UTF8, "application/json"));
             ok.EnsureSuccessStatusCode();
             var decided = JsonDocument.Parse(await ok.Content.ReadAsStringAsync()).RootElement;
             Assert.True(decided.GetProperty("resolved").GetBoolean());
@@ -311,7 +322,7 @@ public class AwsDeploymentGotchaTests
             Assert.True(state.GetProperty("paid").GetBoolean());
             Assert.Equal(300, state.GetProperty("pending_usd").GetInt32());
 
-            var after = JsonDocument.Parse(await http.GetStringAsync("/v1/approvals/pending")).RootElement.GetProperty("pending");
+            var after = JsonDocument.Parse(await http.GetStringAsync("/v1/role-tasks/pending")).RootElement.GetProperty("pending");
             Assert.Equal(0, after.GetArrayLength());
         }
         finally
@@ -327,9 +338,10 @@ public class AwsDeploymentGotchaTests
         var dir = Path.Combine(Path.GetTempPath(), $"aorg-inbox-{Guid.NewGuid():N}");
         try
         {
-            var store = new JsonFileDeferredApprovalStore(dir);
-            var record = new DeferredApprovalRecord(
-                "apr_abc", "DeferredGate", "C-HI", "Gate", "C-HI", "claim_id", "FinanceLead", "C-HI",
+            var store = new JsonFileDeferredRoleTaskStore(dir);
+            var record = new DeferredRoleTaskRecord(
+                "rt_abc", "DeferredGate", "C-HI", "Gate", "C-HI", "claim_id", "FinanceLead", "Approve", "C-HI",
+                new Dictionary<string, object?>(StringComparer.Ordinal), null,
                 new Dictionary<string, object?>(StringComparer.Ordinal) { ["pending_usd"] = 300 },
                 DateTimeOffset.Parse("2026-12-13T00:00:00Z"));
             await store.UpsertAsync(record, CancellationToken.None);
@@ -337,7 +349,7 @@ public class AwsDeploymentGotchaTests
             Assert.Single(listed);
             Assert.Equal("C-HI", listed[0].ActorKey);
             Assert.Equal("claim_id", listed[0].KeyField);
-            var claimed = await store.TryRemoveAsync("DeferredGate", "apr_abc", CancellationToken.None);
+            var claimed = await store.TryRemoveAsync("DeferredGate", "rt_abc", CancellationToken.None);
             Assert.NotNull(claimed);
             Assert.Empty(await store.ListAsync("DeferredGate", CancellationToken.None));
         }

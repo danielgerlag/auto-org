@@ -38,7 +38,7 @@ org MemoryCompartments version "0.1.0" {
   }
 
   role IncidentCommander {
-    sla: 4h on_timeout -> default_reject
+    sla: 4h on_timeout -> expire
   }
 
   // Agent 1: Sees OpsShared + its own PRIVATE `triage_notes` (cannot see ThreatIntelVault or SecurityAgent's private memory!)

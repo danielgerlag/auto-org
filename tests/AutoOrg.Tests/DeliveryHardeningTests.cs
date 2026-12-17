@@ -48,7 +48,7 @@ public sealed class DeliveryHardeningTests
           msg Hop(id: Id)
           msg Ping(id: Id)
           msg Pong(id: Id)
-          role Ops { sla: 1h on_timeout -> default_reject }
+          role Ops { sla: 1h on_timeout -> expire }
 
           actor StepA keyed_by(id: Id) {
             state { count: Int = 0 }
@@ -92,10 +92,10 @@ public sealed class DeliveryHardeningTests
         }
         """;
 
-    private sealed class AutoApproveHandler : IHumanApprovalHandler
+    private sealed class AutoApproveHandler : IRoleTaskHandler
     {
-        public Task<HumanApprovalDecision> RequestApprovalAsync(HumanApprovalRequest req, CancellationToken ct = default)
-            => Task.FromResult(new HumanApprovalDecision(true, "test", "ok"));
+        public Task<RoleTaskResponse> AssignRoleTaskAsync(RoleTaskRequest req, CancellationToken ct = default)
+            => Task.FromResult(new RoleTaskResponse(new Dictionary<string, object?> { ["approved"] = true }, "test", Reason: "ok"));
     }
 
     private sealed class SlowJudgeDriver(TimeSpan delay) : IOrgModelDriver
@@ -162,7 +162,7 @@ public sealed class DeliveryHardeningTests
                 ["fast"] = new("slow-judge", "stub-model")
             });
         await using var ownerEngine = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, config,
-            toolAdapters: [], approvalHandler: new AutoApproveHandler(), modelDrivers: [slowDriver]);
+            toolAdapters: [], roleTaskHandler: new AutoApproveHandler(), modelDrivers: [slowDriver]);
 
         var port = GetFreePort();
         var builder = WebApplication.CreateBuilder();
@@ -293,7 +293,7 @@ public sealed class DeliveryHardeningTests
         meterListener.Start();
 
         await using var engine = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, config,
-            toolAdapters: [], approvalHandler: new AutoApproveHandler());
+            toolAdapters: [], roleTaskHandler: new AutoApproveHandler());
         engine.RegisterExternalAgent("EchoAgent", shell => new ChatClientAgent(new StubAgentChatClient(), name: shell.AgentName));
 
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));

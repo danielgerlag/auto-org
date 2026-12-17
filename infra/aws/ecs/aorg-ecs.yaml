@@ -1192,7 +1192,7 @@ Resources:
               - Name: ORLEANS_PROVIDER
                 Value: !Ref OrleansProvider
               - !Ref AWS::NoValue
-            - Name: AORG_APPROVALS
+            - Name: AORG_ROLE_TASKS
               Value: deferred
             - Name: AORG_UI
               Value: !If [UseOrleans, 'false', 'true']
@@ -1326,7 +1326,7 @@ Resources:
                 echo
                 echo '[server]'
                 echo 'admin_api_key = "${!ADMIN_API_KEY}"'
-                echo 'approval_mode = "deferred"'
+                echo 'role_task_mode = "deferred"'
                 echo
                 echo '[ingress]'
                 echo 'sync_wait_sec = 25'
@@ -1459,7 +1459,7 @@ Resources:
               - Name: ORLEANS_PROVIDER
                 Value: !Ref OrleansProvider
               - !Ref AWS::NoValue
-            - Name: AORG_APPROVALS
+            - Name: AORG_ROLE_TASKS
               Value: deferred
             - Name: AORG_UI
               Value: !If [UseOrleans, 'false', 'true']

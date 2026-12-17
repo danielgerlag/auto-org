@@ -482,9 +482,9 @@ Every `aorg-server` instance serves a live, **spec-aware OpenAPI 3.1.0** documen
 | `GET /v1/state` / `GET /v1/state/{actor}/{key}` | Inspect persisted actor state (loads fresh state on distributed stores or Orleans grains). Orleans per-actor responses include `pendingOutbox` and `deadOutbox` metadata. Items are dead-lettered after eight failed delivery attempts. If an irreversible tool call exhausts its attempts, the undelivered effects from that turn are also dead-lettered. Legacy irreversible entries without turn IDs keep retrying so later effects cannot overtake them. |
 | `GET /v1/memories/{storeName}` | Inspect canonical and quarantined staged entries |
 | `POST /v1/memories/{storeName}/curate` | Promote or discard quarantined staged entries (`{ "action": "promote" \| "discard", "index": 0 }`). Requires the admin credential (see the security matrix) |
-| `GET /v1/approvals/pending` | List parked `interactive`, `webhook`, or `deferred` approval requests |
-| `POST /v1/approvals/{requestId}/decide` | Approve or reject a parked request. Requires `signatureHex` when `approval_hmac_secret` is set, a verified JWT for the gate's role when an OIDC issuer or `jwt_hmac_secret` is set, or `admin_api_key` when neither is set. With none of those configured, the call is accepted only when every listener is bound to localhost; otherwise it returns 401. `deferred` decide submits `ApprovalGranted` to the actor. |
-| `POST /v1/approvals/callback` | Webhook approval callback. Requires a valid approval HMAC signature in the body. |
+| `GET /v1/role-tasks/pending` | List parked `interactive`, `webhook`, or `deferred` role tasks (including typed `schema`, `contextArgs`, and SLA metadata) |
+| `POST /v1/role-tasks/{taskId}/respond` | Submit a typed `response` object for a parked role task. Requires `signatureHex` (`autoorg.role_task.v1`) when `role_task_hmac_secret` is set, a verified JWT for the role when an OIDC issuer or `jwt_hmac_secret` is set, or `admin_api_key` when neither is set. With none of those configured, the call is accepted only when every listener is bound to localhost; otherwise it returns 401. |
+| `POST /v1/role-tasks/callback` | Webhook role task callback. Requires a valid `autoorg.role_task.v1` HMAC signature in the body. |
 | `GET /v1/flights` | Flight log of recent turns, tool calls, and decisions |
 | `GET /v1/inbox/{receiptId}` | Inbox receipt (unless `[ingress] inbox = "off"`). See "Durable ingress inbox" |
 | `GET /v1/inbox`, `GET /v1/inbox/stats`, `POST /v1/inbox/{envelopeId}/requeue`, `POST /v1/inbox/{envelopeId}/cancel`, `DELETE /v1/inbox/{envelopeId}` | Inbox administration (admin credential, admin port) |
@@ -835,9 +835,9 @@ aorg-server --mode api \
 | `GET /v1/orgs/{orgId}/state` / `/state/{actor}/{key}` | Admin (`:8081`) | Inspect namespaced actor state for a single org |
 | `GET /v1/orgs/{orgId}/memories/{storeName}` & `POST .../curate` | Admin (`:8081`) | Inspect and curate quarantined memory entries for an org |
 | `GET /v1/orgs/{orgId}/flights` | Admin (`:8081`) | Per-org flight log |
-| `GET /v1/approvals/pending` / `GET /v1/orgs/{orgId}/approvals/pending` | Admin (`:8081`) | Cross-org aggregated or single-org Approval Inbox |
-| `POST /v1/orgs/{orgId}/approvals/{id}/decide` | Public (`:8080`) and Admin | Same credential rule as appliance `decide`, including the localhost-only exception when no approval credential is configured. An unsigned decision is checked against the host `[server]` credentials only; a deployment's own `admin_api_key` or JWT settings never authorize it. A deployment's `approval_hmac_secret` still verifies signed decisions for that org |
-| `POST /v1/orgs/{orgId}/approvals/callback` | Public (`:8080`) and Admin | Webhook callback for one org. Requires a valid approval HMAC signature |
+| `GET /v1/role-tasks/pending` / `GET /v1/orgs/{orgId}/role-tasks/pending` | Admin (`:8081`) | Cross-org aggregated or single-org Role Task Inbox |
+| `POST /v1/orgs/{orgId}/role-tasks/{id}/respond` | Public (`:8080`) and Admin | Same credential rule as appliance `respond`, including the localhost-only exception when no role task credential is configured. An unsigned response is checked against the host `[server]` credentials only; a deployment's own `admin_api_key` or JWT settings never authorize it. A deployment's `role_task_hmac_secret` still verifies signed responses for that org |
+| `POST /v1/orgs/{orgId}/role-tasks/callback` | Public (`:8080`) and Admin | Webhook callback for one org. Requires a valid `autoorg.role_task.v1` HMAC signature |
 | `GET /ui` / `GET /api/orgs/{orgId}/topology` | Admin (`:8081`) | Multi-org control-plane dashboard and live per-org topology/state JSON |
 
 Control-plane mutations (`deploy`, `upgrade`, `pause`, `resume`, `DELETE`, and memory `curate`) require `admin_api_key` (`Authorization: Bearer` or `X-AutoOrg-Api-Key`) or a verified JWT whose role claims contain `admin_role` (default `aorg-admin`). A JWT without that role and the ingress HMAC are refused. With no admin key and no JWT issuer configured, mutations are accepted only when every listener is bound to `127.0.0.1`, `::1`, or `localhost`.

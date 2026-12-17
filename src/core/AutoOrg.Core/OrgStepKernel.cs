@@ -75,7 +75,7 @@ public sealed record EvalDecisionEffect(DecisionDecl Decision, IReadOnlyDictiona
 public abstract record OutboxEffect;
 public sealed record InvokeIrreversibleToolOutbox(string IdempotencyKey, string ToolName, string OpName, IReadOnlyDictionary<string, object?> NamedArgs) : OutboxEffect;
 public sealed record EmitMessageOutbox(string Target, string MsgType, Dictionary<string, object?> Payload) : OutboxEffect;
-public sealed record RequestApprovalOutbox(string RoleName, string BoundHash) : OutboxEffect;
+public sealed record RoleTaskOutbox(string RoleName, string TaskName, Dictionary<string, object?> ContextArgs, string BoundHash) : OutboxEffect;
 public sealed record EscalateOutbox(string RoleName, string Reason) : OutboxEffect;
 public sealed record AppendMemoryOutbox(string MemoryName, string Entry) : OutboxEffect;
 public sealed record CurateMemoryOutbox(string MemoryName, string Entry) : OutboxEffect;
@@ -112,9 +112,11 @@ public sealed class OrgStepKernel
 {
     public const string TimerSender = "__timer__";
     public const string ReminderSender = "__reminder__";
+    public const string RoleTaskTimeoutSender = "__role_task_timeout__";
     public const string SingletonKey = "__singleton__";
     public static string TimerMsgType(string timerName) => $"__timer__:{timerName}";
     public static string ReminderMsgType(string reminderName) => $"__reminder__:{reminderName}";
+    public static string RoleTaskTimeoutMsgType(string taskName) => $"__role_task_timeout__:{taskName}";
 
     /// <summary>The canonical actor instance key an envelope addresses: <see cref="IngressLane.CanonicalKey"/> of its <c>keyed_by</c> payload field, else the singleton instance.</summary>
     public static string ResolveEntityKey(ActorDecl actor, IReadOnlyDictionary<string, object?> payload)
@@ -145,6 +147,7 @@ public sealed class OrgStepKernel
     private readonly Dictionary<string, DecisionDecl> _decisions;
     private readonly Dictionary<string, JudgeDecl> _judges;
     private readonly Dictionary<string, MsgDecl> _messages;
+    private readonly Dictionary<string, RoleTaskDecl> _roleTasks;
     private readonly IReadOnlyDictionary<string, double>? _tunableOverrides;
     private readonly bool _decisionsAsEffects;
     private readonly bool _enforceLocalInvariants;
@@ -167,6 +170,7 @@ public sealed class OrgStepKernel
         _decisions = spec.Decisions.ToDictionary(d => d.Name, StringComparer.Ordinal);
         _judges = spec.Judges.ToDictionary(j => j.Name, StringComparer.Ordinal);
         _messages = spec.Messages.ToDictionary(m => m.Name, StringComparer.Ordinal);
+        _roleTasks = spec.RoleTaskDecls.ToDictionary(rt => rt.Name, StringComparer.Ordinal);
         _tunableOverrides = tunableOverrides;
         _decisionsAsEffects = decisionsAsEffects;
         _enforceLocalInvariants = enforceLocalInvariants;
@@ -285,7 +289,12 @@ public sealed class OrgStepKernel
                         foreach (var kv in t.NamedArgs.OrderBy(k => k.Key, StringComparer.Ordinal)) { sb.Append(kv.Key).Append('='); formatValue(sb, kv.Value); sb.Append(','); }
                         sb.Append(')');
                         break;
-                    case RequestApprovalOutbox ra: sb.Append("approve:").Append(ra.RoleName).Append(':'); formatValue(sb, ra.BoundHash); break;
+                    case RoleTaskOutbox rt:
+                        sb.Append("role_task:").Append(rt.RoleName).Append(':').Append(rt.TaskName).Append('(');
+                        foreach (var kv in rt.ContextArgs.OrderBy(k => k.Key, StringComparer.Ordinal)) { sb.Append(kv.Key).Append('='); formatValue(sb, kv.Value); sb.Append(','); }
+                        sb.Append("):");
+                        formatValue(sb, rt.BoundHash);
+                        break;
                     default: sb.Append(o); break;
                 }
                 sb.Append(';');
@@ -548,12 +557,18 @@ public sealed class OrgStepKernel
                             _outbox.Add(new EmitMessageOutbox(tgt, em.MsgType, SnapshotPayload(payload)));
                         break;
 
-                    case RequestApprovalStmt ra:
-                        var rolesObj = ExprEvaluator.Evaluate(ra.RolesExpr, evalEnv, _kernel._tunableOverrides);
-                        var boundHash = ExprEvaluator.Evaluate(ra.PayloadHashExpr, evalEnv, _kernel._tunableOverrides)?.ToString() ?? "";
+                    case AssignRoleTaskStmt rt:
+                        var rtDecl = _kernel._roleTasks[rt.TaskName];
+                        var ctxArgs = new Dictionary<string, object?>(StringComparer.Ordinal);
+                        for (int i = 0; i < rtDecl.Params.Count && i < rt.Args.Count; i++)
+                            ctxArgs[rtDecl.Params[i].Name] = ExprEvaluator.Evaluate(rt.Args[i], evalEnv, _kernel._tunableOverrides);
+                        var rolesObj = ExprEvaluator.Evaluate(rt.RolesExpr, evalEnv, _kernel._tunableOverrides);
+                        var boundHash = rt.PayloadHashExpr is null
+                            ? ""
+                            : ExprEvaluator.Evaluate(rt.PayloadHashExpr, evalEnv, _kernel._tunableOverrides)?.ToString() ?? "";
                         var reqRoles = rolesObj is IEnumerable<string> rs ? rs.ToList() : rolesObj is not null ? [rolesObj.ToString()!] : [];
                         foreach (var roleName in reqRoles)
-                            _outbox.Add(new RequestApprovalOutbox(roleName, boundHash));
+                            _outbox.Add(new RoleTaskOutbox(roleName, rt.TaskName, SnapshotPayload(ctxArgs), boundHash));
                         break;
 
                     case EscalateStmt esc:

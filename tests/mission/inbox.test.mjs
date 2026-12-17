@@ -58,18 +58,18 @@ async function page(t, mode, capabilities, routes, action) {
   return { root, writes, reads, refresh, update, controller, confirmAction };
 }
 
-test('deferred decisions use the selected org and request, not the flight or another org', async t => {
-  const request = { requestId: 'r 8', correlationId: 'c&x', actorName: 'Buyer', roleName: 'Manager',
+test('deferred responses use the selected org and task, not the flight or another org', async t => {
+  const request = { taskId: 'r 8', correlationId: 'c&x', actorName: 'Buyer', roleName: 'Manager',
     actorStateSnapshot: { note: '<img>' } };
-  const { root, writes, refresh } = await page(t, 'control', ['approvals', 'flights'], {
+  const { root, writes, refresh } = await page(t, 'control', ['roleTasks', 'flights'], {
     '/v1/orgs/shop/flights': [],
-    '/v1/orgs/shop/approvals/pending': { mode: 'deferred', interactive: false, pending: [request] },
-    '/v1/approvals/pending': { pending: [{ orgId: 'shop' }, { orgId: 'west' }] },
+    '/v1/orgs/shop/role-tasks/pending': { mode: 'deferred', interactive: false, pending: [request] },
+    '/v1/role-tasks/pending': { pending: [{ orgId: 'shop' }, { orgId: 'west' }] },
   });
   assert.match(root.text, /Buyer Manager.*<img>/s);
   assert.deepEqual(root.querySelectorAll('a').map(a => a.href), ['#flights?org=shop&correlation=c%26x', '#inbox?org=west']);
   await root.button('Reject').onclick();
-  assert.deepEqual(writes, [['/v1/orgs/shop/approvals/r%208/decide', { approved: false }]]);
+  assert.deepEqual(writes, [['/v1/orgs/shop/role-tasks/r%208/respond', { response: { approved: false } }]]);
   assert.equal(refresh.mock.callCount(), 0);
 });
 
@@ -100,34 +100,34 @@ test('durable actions require confirmation and only target queued or dead envelo
   assert.deepEqual(writes, [['/v1/inbox/id%203/requeue', {}]]);
 });
 
-test('admin denial leaves webhook requests visible but not actionable', async t => {
-  const { root } = await page(t, 'appliance', ['approvals', 'inbox'], {
-    '/v1/approvals/pending': { mode: 'webhook', pending: [{ requestId: 'r' }] },
+test('admin denial leaves webhook tasks visible but not actionable', async t => {
+  const { root } = await page(t, 'appliance', ['roleTasks', 'inbox'], {
+    '/v1/role-tasks/pending': { mode: 'webhook', pending: [{ taskId: 'r' }] },
     '/v1/inbox?limit=25': Response.json({ error: 'Admin required' }, { status: 403 }),
   });
-  assert.match(root.text, /Awaiting webhook decision/);
+  assert.match(root.text, /Awaiting webhook response/);
   assert.match(root.text, /HTTP 403: Admin required/);
   assert.ok(!root.button('Approve') && !root.button('Reject'));
 });
 
-test('approval batches refresh only their organization and preserve open requests', async t => {
-  const local = '/v1/orgs/shop/approvals/pending';
-  const aggregate = '/v1/approvals/pending';
+test('role task batches refresh only their organization and preserve open requests', async t => {
+  const local = '/v1/orgs/shop/role-tasks/pending';
+  const aggregate = '/v1/role-tasks/pending';
   const routes = {
-    [local]: { pending: [{ requestId: 'existing' }] },
+    [local]: { pending: [{ taskId: 'existing' }] },
     [aggregate]: { pending: [] },
   };
-  const { root, reads, update, controller } = await page(t, 'control', ['approvals'], routes);
+  const { root, reads, update, controller } = await page(t, 'control', ['roleTasks'], routes);
   const details = root.querySelector('details');
   details.open = true;
   const button = root.button('Approve');
   reads.length = 0;
   routes[aggregate].pending.push({ orgId: 'west' });
-  await update([{ eventType: 'approval_pending', orgId: 'west' }, { eventType: 'packet' }]);
+  await update([{ eventType: 'role_task_pending', orgId: 'west' }, { eventType: 'packet' }]);
   assert.deepEqual(reads, [aggregate]);
   assert.match(root.text, /west · 1 pending/);
-  routes[local].pending.unshift({ requestId: 'new' });
-  const event = { eventType: 'approval_pending', orgId: 'shop' };
+  routes[local].pending.unshift({ taskId: 'new' });
+  const event = { eventType: 'role_task_pending', orgId: 'shop' };
   await update([event, event]);
   assert.deepEqual(reads, [aggregate, local]);
   assert.match(root.text, /new/);
@@ -139,14 +139,14 @@ test('approval batches refresh only their organization and preserve open request
   assert.equal(reads.length, 2);
 });
 
-test('large approval queues page summaries, filter by role and submit only the inspected request', async t => {
+test('large role task queues page summaries, filter by role and submit only the inspected task', async t => {
   const pending = Array.from({ length: 5000 }, (_, i) => ({
-    requestId: `request-${i}`, actorName: `Actor ${i}`, roleName: i % 2 ? 'Finance' : 'Operations',
+    taskId: `request-${i}`, actorName: `Actor ${i}`, roleName: i % 2 ? 'Finance' : 'Operations',
     actorStateSnapshot: { reference: `state-${i}` },
   }));
   pending[4999].expiresAt = new Date(Date.now() + 600000).toISOString();
-  const path = '/api/approvals/pending';
-  const { root, writes, reads, update } = await page(t, 'visualizer', ['bootstrap', 'approvalQueue', 'approvals'], {
+  const path = '/api/role-tasks/pending';
+  const { root, writes, reads, update } = await page(t, 'visualizer', ['bootstrap', 'roleTaskQueue', 'roleTasks'], {
     [path]: { pending },
   });
   const choices = () => root.querySelectorAll('button').filter(node => node.className === 'approval-choice');
@@ -165,17 +165,17 @@ test('large approval queues page summaries, filter by role and submit only the i
   search.value = 'request-123';
   search.oninput();
   choices().find(choice => choice.text.includes('request-1235')).onclick();
-  await update([{ eventType: 'approval_pending' }]);
+  await update([{ eventType: 'role_task_pending' }]);
   assert.match(root.querySelector('article').text, /state-1235/);
   await root.button('Approve').onclick();
-  assert.deepEqual(writes, [['/api/approvals/request-1235/resolve', { approved: true }]]);
+  assert.deepEqual(writes, [['/api/role-tasks/request-1235/respond', { response: { approved: true } }]]);
   assert.deepEqual(reads, [path, path, path]);
 });
 
-test('a request expiring during confirmation cannot be approved', async t => {
+test('a task expiring during confirmation cannot be submitted', async t => {
   t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
-  const { root, writes, confirmAction } = await page(t, 'appliance', ['approvals'], {
-    '/v1/approvals/pending': { pending: [{ requestId: 'soon', expiresAt: new Date(Date.now() + 100).toISOString() }] },
+  const { root, writes, confirmAction } = await page(t, 'appliance', ['roleTasks'], {
+    '/v1/role-tasks/pending': { pending: [{ taskId: 'soon', expiresAt: new Date(Date.now() + 100).toISOString() }] },
   });
   confirmAction.mock.mockImplementationOnce(async () => { t.mock.timers.tick(200); return true; });
   await root.button('Approve').onclick();
@@ -211,21 +211,55 @@ test('store snapshots update proposal identity without fetching; queue changes k
   assert.equal(root.querySelector('details'), details);
 });
 
-test('events during a decision wait for the action and reconcile once', async t => {
-  const pending = [{ requestId: 'draft' }];
+test('events during a response wait for the action and reconcile once', async t => {
+  const pending = [{ taskId: 'draft' }];
   let finish;
   const action = new Promise(resolve => { finish = resolve; });
-  const { root, reads, update } = await page(t, 'appliance', ['approvals'], {
-    '/v1/approvals/pending': { pending },
+  const { root, reads, update } = await page(t, 'appliance', ['roleTasks'], {
+    '/v1/role-tasks/pending': { pending },
   }, action);
   const button = root.button('Approve');
   const submit = button.onclick();
   pending.length = 0;
-  await update([{ eventType: 'approval_resolved' }]);
+  await update([{ eventType: 'role_task_resolved' }]);
   assert.equal(root.button('Approve'), button);
   assert.equal(button.disabled, true);
   finish(Response.json({ resolved: true }));
   await submit;
   assert.equal(reads.length, 2);
-  assert.match(root.text, /No approvals waiting/);
+  assert.match(root.text, /No role tasks waiting/);
+});
+
+test('multiple-choice enum and open-ended role tasks render schema-driven controls', async t => {
+  const enumTask = {
+    taskId: 'enum-1', taskName: 'SelectRoute', roleName: 'OpsLead', actorName: 'Router',
+    schema: {
+      prompt: 'Choose incident routing',
+      responseFields: [{ name: 'route', type: 'RouteChoice', optional: false, options: ['Rollback', 'Failover', 'Monitor'] }],
+    },
+  };
+  const { root: enumRoot, writes: enumWrites } = await page(t, 'appliance', ['roleTasks'], {
+    '/v1/role-tasks/pending': { pending: [enumTask] },
+  });
+  assert.match(enumRoot.text, /Choose incident routing/);
+  await enumRoot.button('Failover').onclick();
+  assert.deepEqual(enumWrites, [['/v1/role-tasks/enum-1/respond', { response: { route: 'Failover' } }]]);
+
+  const openTask = {
+    taskId: 'open-1', taskName: 'ClarifyScope', roleName: 'ProductOwner', actorName: 'Planner',
+    schema: {
+      prompt: 'Explain desired launch region and priority',
+      responseFields: [
+        { name: 'answer', type: 'Str', optional: false },
+        { name: 'priority', type: 'Int', optional: true, defaultValue: 2 },
+      ],
+    },
+  };
+  const { root: openRoot, writes: openWrites } = await page(t, 'appliance', ['roleTasks'], {
+    '/v1/role-tasks/pending': { pending: [openTask] },
+  });
+  const textarea = openRoot.querySelector('textarea');
+  textarea.value = 'Launch EU first with canary';
+  await openRoot.button('Submit response').onclick();
+  assert.deepEqual(openWrites, [['/v1/role-tasks/open-1/respond', { response: { answer: 'Launch EU first with canary', priority: 2 } }]]);
 });

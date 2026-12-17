@@ -6,7 +6,11 @@
 org Level03AddAgent version "0.1.0" {
   msg ReceiptSubmitted(claim_id: Id, raw_receipt: Str)
   msg ReceiptParsed(claim_id: Id, amount_usd: Int, category: Str)
-  msg ApprovalGranted(claim_id: Id, role: Str, payload_hash: Hash)
+  role_task ApproveExpense(claim_id: Id, amount_usd: Int) {
+    prompt: "Approve expense claim over $50"
+    response { approved: Bool }
+    authorizes when approved
+  }
   msg ExpensePaid(claim_id: Id, amount_usd: Int)
 
   tool PayoutApi {
@@ -24,7 +28,7 @@ org Level03AddAgent version "0.1.0" {
   }
 
   role FinanceLead {
-    sla: 8h on_timeout -> default_reject
+    sla: 8h on_timeout -> expire
   }
 
   // LLM Agent handles unstructured receipt extraction — ZERO direct access to PayoutApi!
@@ -59,12 +63,12 @@ org Level03AddAgent version "0.1.0" {
         emit ExpensePaid(claim_id, p.amount_usd) -> External
       } else {
         pending_usd = p.amount_usd
-        request_approval {FinanceLead} on_hash claim_id
+        assign ApproveExpense(claim_id, pending_usd) -> {FinanceLead} on_hash claim_id
       }
     }
 
-    on sig: ApprovalGranted from FinanceLead {
-      require !paid && pending_usd > 0
+    on sig: ApproveExpense from FinanceLead {
+      require !paid && pending_usd > 0 && sig.approved
       approvals += sig.role
       paid = true
       paid_usd = pending_usd

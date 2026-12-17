@@ -40,7 +40,7 @@ public sealed class ServerSecurityPolicy
         _ingressSecret = string.IsNullOrWhiteSpace(cfg?.IngressHmacSecret) ? null : cfg.IngressHmacSecret;
         _adminRole = string.IsNullOrWhiteSpace(cfg?.AdminRole) ? DefaultAdminRole : cfg.AdminRole.Trim();
         _ingressMaxSkewSeconds = cfg is { IngressMaxSkewSeconds: > 0 } ? cfg.IngressMaxSkewSeconds : 300;
-        _rolePrincipals = cfg?.ApprovalRolePrincipals;
+        _rolePrincipals = cfg?.RolePrincipals;
     }
 
     public static void ConfigureBuilder(WebApplicationBuilder builder, AutoOrgServerOptions options, ServerBindingEntry? cfg)
@@ -194,20 +194,20 @@ public sealed class ServerSecurityPolicy
                 // GET /healthz
                 return Is(0, "healthz");
             case 3:
-                // POST /ingress/{target}/{msgType}, POST /v1/approvals/callback, GET /v1/inbox/{receiptId}
-                return Is(0, "ingress") || (Is(0, "v1") && Is(1, "approvals") && Is(2, "callback"))
+                // POST /ingress/{target}/{msgType}, POST /v1/role-tasks/callback, GET /v1/inbox/{receiptId}
+                return Is(0, "ingress") || (Is(0, "v1") && Is(1, "role-tasks") && Is(2, "callback"))
                     || (HttpMethods.IsGet(method ?? "") && Is(0, "v1") && Is(1, "inbox")
                         && segs[2].StartsWith(IngressInbox.ReceiptPrefix, StringComparison.Ordinal));
             case 4:
-                // POST /v1/ingress/{target}/{msgType}, POST /v1/approvals/{requestId}/decide
-                return Is(0, "v1") && (Is(1, "ingress") || (Is(1, "approvals") && Is(3, "decide")));
+                // POST /v1/ingress/{target}/{msgType}, POST /v1/role-tasks/{taskId}/respond
+                return Is(0, "v1") && (Is(1, "ingress") || (Is(1, "role-tasks") && Is(3, "respond")));
             case 5:
-                // POST /v1/orgs/{orgId}/approvals/callback, GET /v1/orgs/{orgId}/inbox/{receiptId}
-                return Is(0, "v1") && Is(1, "orgs") && ((Is(3, "approvals") && Is(4, "callback"))
+                // POST /v1/orgs/{orgId}/role-tasks/callback, GET /v1/orgs/{orgId}/inbox/{receiptId}
+                return Is(0, "v1") && Is(1, "orgs") && ((Is(3, "role-tasks") && Is(4, "callback"))
                     || (HttpMethods.IsGet(method ?? "") && Is(3, "inbox") && segs[4].StartsWith(IngressInbox.ReceiptPrefix, StringComparison.Ordinal)));
             case 6:
-                // POST /v1/orgs/{orgId}/ingress/{target}/{msgType}, POST /v1/orgs/{orgId}/approvals/{requestId}/decide
-                return Is(0, "v1") && Is(1, "orgs") && (Is(3, "ingress") || (Is(3, "approvals") && Is(5, "decide")));
+                // POST /v1/orgs/{orgId}/ingress/{target}/{msgType}, POST /v1/orgs/{orgId}/role-tasks/{taskId}/respond
+                return Is(0, "v1") && Is(1, "orgs") && (Is(3, "ingress") || (Is(3, "role-tasks") && Is(5, "respond")));
             default:
                 return false;
         }
@@ -254,17 +254,17 @@ public sealed class ServerSecurityPolicy
     /// the admin API key is required. With neither a JWT issuer nor an admin key, the call is allowed only when every listener is bound to loopback.
     /// Pass <paramref name="roleName"/> as null to reject an unauthenticated JWT caller before the gate is loaded.
     /// </summary>
-    public (bool Allowed, int StatusCode, string? Error, string? Principal) AuthorizeUnsignedApproval(HttpContext ctx, string? roleName)
+    public (bool Allowed, int StatusCode, string? Error, string? Principal) AuthorizeUnsignedRoleTask(HttpContext ctx, string? roleName)
     {
         if (_jwtEnabled)
         {
             if (ctx.User.Identity?.IsAuthenticated != true)
-                return (false, 401, "Bearer JWT authentication is required to decide approvals.", null);
+                return (false, 401, "Bearer JWT authentication is required to respond to role tasks.", null);
             if (roleName is null)
                 return (true, 200, null, null);
             if (string.IsNullOrWhiteSpace(roleName))
-                return (false, 403, "JWT principal is not authorized for this approval.", null);
-            if (!TryAuthorizeJwtApproval(ctx, roleName, out var jwtPrincipal, out var jwtErr))
+                return (false, 403, "JWT principal is not authorized for this role task.", null);
+            if (!TryAuthorizeJwtRoleTask(ctx, roleName, out var jwtPrincipal, out var jwtErr))
                 return (false, 403, jwtErr, null);
             return (true, 200, null, jwtPrincipal);
         }
@@ -273,18 +273,16 @@ public sealed class ServerSecurityPolicy
             return (true, 200, null, null);
 
         if (HasAdminApiKey)
-            return (false, 401, "Unauthorized. Send the admin API key, a signed decision, or a verified JWT.", null);
+            return (false, 401, "Unauthorized. Send the admin API key, a signed response, or a verified JWT.", null);
 
-        // No approval credential is configured. Allow the call only when every listener
-        // is a loopback bind. The decision uses the configured bind address, not the caller IP.
         if (LoopbackListenersOnly)
             return (true, 200, null, null);
 
-        return (false, 401, MissingApprovalCredentialError, null);
+        return (false, 401, MissingRoleTaskCredentialError, null);
     }
 
-    public const string MissingApprovalCredentialError =
-        "Unauthorized. Set admin_api_key, approval_hmac_secret, or an OIDC/JWT issuer, or bind to localhost for local use.";
+    public const string MissingRoleTaskCredentialError =
+        "Unauthorized. Set admin_api_key, role_task_hmac_secret, or an OIDC/JWT issuer, or bind to localhost for local use.";
 
     /// <summary>
     /// True when every HTTP listener uses a loopback bind (<c>127.0.0.1</c>, <c>::1</c>, or <c>localhost</c>).
@@ -327,9 +325,9 @@ public sealed class ServerSecurityPolicy
     /// Refuses an unsigned decide before the gate is loaded. An anonymous JWT caller is refused
     /// here. An authenticated JWT caller is allowed through so the role check can run against the loaded gate.
     /// </summary>
-    public IResult? UnsignedApprovalFailure(HttpContext ctx)
+    public IResult? UnsignedRoleTaskFailure(HttpContext ctx)
     {
-        var auth = AuthorizeUnsignedApproval(ctx, null);
+        var auth = AuthorizeUnsignedRoleTask(ctx, null);
         if (auth.Allowed)
             return null;
         return Results.Json(new { resolved = false, error = auth.Error }, statusCode: auth.StatusCode);
@@ -455,7 +453,7 @@ public sealed class ServerSecurityPolicy
         }
 
         var (sender, correlationId, idempotencyKey) = ResolveSignedIngressFields(ctx, rawBody);
-        var ok = SignedApprovalVerifier.VerifyIngressSignature(
+        var ok = SignedRoleTaskVerifier.VerifyIngressSignature(
             _ingressSecret,
             ctx.Request.Method,
             ctx.Request.Path.Value ?? "/",
@@ -485,7 +483,7 @@ public sealed class ServerSecurityPolicy
         if (string.IsNullOrWhiteSpace(_ingressSecret))
             return $"env_{Guid.NewGuid():N}"[..16];
         var (sender, correlationId, _) = ResolveSignedIngressFields(ctx, rawBody);
-        return SignedApprovalVerifier.DeriveIngressEnvelopeId(
+        return SignedRoleTaskVerifier.DeriveIngressEnvelopeId(
             scope,
             ctx.Request.Method,
             ctx.Request.Path.Value ?? "/",
@@ -519,7 +517,7 @@ public sealed class ServerSecurityPolicy
             => o[name] is System.Text.Json.Nodes.JsonValue v && v.TryGetValue<string>(out var str) ? str : null;
     }
 
-    public bool TryAuthorizeJwtApproval(HttpContext ctx, string roleName, out string principalId, out string error)
+    public bool TryAuthorizeJwtRoleTask(HttpContext ctx, string roleName, out string principalId, out string error)
     {
         principalId = "";
         error = "";

@@ -63,15 +63,17 @@ public static class TraceEventJson
             ["role"] = x.Role,
             ["reason"] = x.Reason
         },
-        ApprovalEvent a => new JsonObject
+        RoleTaskEvent rt => new JsonObject
         {
-            ["type"] = "approval",
-            ["role"] = a.Role,
-            ["actor"] = a.Actor,
-            ["key"] = a.Key,
-            ["boundHash"] = a.BoundHash,
-            ["decision"] = a.Decision,
-            ["escalatedTo"] = a.EscalatedTo
+            ["type"] = "role_task",
+            ["role"] = rt.Role,
+            ["actor"] = rt.Actor,
+            ["key"] = rt.Key,
+            ["taskName"] = rt.TaskName,
+            ["boundHash"] = rt.BoundHash,
+            ["decision"] = rt.Decision,
+            ["escalatedTo"] = rt.EscalatedTo,
+            ["response"] = rt.Response is null ? null : ReplayValues.Write(rt.Response)
         },
         _ => throw new NotSupportedException($"Unknown trace event {ev.GetType().Name}.")
     };
@@ -93,8 +95,9 @@ public static class TraceEventJson
                 o["turn"]?.GetValue<int>() ?? 0, ReadDouble(o["toolSpendUsd"]), o["activationContinues"]?.GetValue<bool>() ?? false),
             "agent_escalate" => new AgentEscalateEvent(S("agent"), ReadMessage(o["inbound"]), o["turn"]?.GetValue<int>() ?? 0,
                 TraceEventJson.Str(o, "role"), S("reason")),
-            "approval" => new ApprovalEvent(S("role"), S("actor"), S("key"), TraceEventJson.Str(o, "boundHash") ?? "",
-                S("decision"), TraceEventJson.Str(o, "escalatedTo")),
+            "role_task" => new RoleTaskEvent(S("role"), S("actor"), S("key"), S("taskName"), TraceEventJson.Str(o, "boundHash") ?? "",
+                S("decision"), TraceEventJson.Str(o, "escalatedTo"),
+                o["response"] is null ? null : ReplayValues.Read(o["response"]) as Dictionary<string, object?>),
             _ => throw new FormatException($"Unknown trace event type '{type}'.")
         };
     }

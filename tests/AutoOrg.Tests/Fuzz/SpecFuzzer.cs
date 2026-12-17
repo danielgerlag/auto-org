@@ -157,7 +157,7 @@ public static class SpecFuzzer
             sb.AppendLine($"  msg {m.Name}({string.Join(", ", fields)})");
         }
         if (ctx.Role is not null)
-            sb.AppendLine($"  role {ctx.Role} {{ sla: 1h on_timeout -> default_reject }}");
+            sb.AppendLine($"  role {ctx.Role} {{ sla: 1h on_timeout -> expire }}");
         if (probe is not null) sb.Append(probe.Decls);
         if (parity is not null) sb.Append(parity.Declarations);
         if (typeProbe is not null) sb.Append(typeProbe.Declarations);

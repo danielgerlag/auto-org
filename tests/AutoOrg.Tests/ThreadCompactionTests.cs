@@ -135,7 +135,7 @@ public sealed class ThreadCompactionTests
         var spec = AorgParser.Parse("""
             org CompactDemo version "1.0.0" {
               msg Go(id: Id)
-              role Ops { sla: 1h on_timeout -> default_reject }
+              role Ops { sla: 1h on_timeout -> expire }
               agent Coder {
                 harness { model: tier("c"), max_turns: 4 }
                 tools: []

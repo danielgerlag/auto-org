@@ -27,6 +27,69 @@ public static class ProofReferenceBinder
         var errors = new List<ProofReferenceError>();
         foreach (var duplicate in spec.Messages.GroupBy(m => m.Name, StringComparer.Ordinal).Where(g => g.Count() > 1))
             errors.Add(new Site(duplicate.First(), duplicate.Key, $"message '{duplicate.Key}'").Error("duplicate message declaration."));
+        var msgNamesSet = spec.Messages.Select(m => m.Name).ToHashSet(StringComparer.Ordinal);
+        foreach (var duplicate in spec.RoleTaskDecls.GroupBy(rt => rt.Name, StringComparer.Ordinal).Where(g => g.Count() > 1))
+            errors.Add(new Site(duplicate.First(), duplicate.Key, $"role_task '{duplicate.Key}'").Error("duplicate role_task declaration."));
+        foreach (var rt in spec.RoleTaskDecls)
+        {
+            var site = new Site(rt, rt.Name, $"role_task '{rt.Name}'");
+            if (msgNamesSet.Contains(rt.Name))
+                errors.Add(site.Error("conflicts with a declared msg of the same name."));
+            if (rt.ResponseFields.Count == 0)
+                errors.Add(site.Error("response block must declare at least one field."));
+            var seenFields = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var rf in rt.ResponseFields)
+            {
+                if (!seenFields.Add(rf.Name))
+                    errors.Add(site.Error($"duplicate response field '{rf.Name}'."));
+                if (RoleTaskCodec.ReservedResponseFieldNames.Contains(rf.Name))
+                    errors.Add(site.Error($"response field '{rf.Name}' is reserved for system metadata (role, principal, hash)."));
+                if (!RoleTaskCodec.IsSupportedResponseType(spec, rf.TypeName))
+                    errors.Add(site.Error($"unsupported response field type '{rf.TypeName}' on '{rf.Name}' (expected Bool, Int, Float, Str, or a declared enum)."));
+                if (rf.IsOptional && rf.DefaultValue is null)
+                    errors.Add(site.Error($"optional response field '{rf.Name}' must specify a default value (e.g. `optional {rf.Name}: {rf.TypeName} = ...`)."));
+                if (rf.DefaultValue is not null && RoleTaskCodec.IsSupportedResponseType(spec, rf.TypeName))
+                {
+                    try
+                    {
+                        var val = ExprEvaluator.Evaluate(rf.DefaultValue, new Dictionary<string, object?>(StringComparer.Ordinal));
+                        var singleTask = rt with { ResponseFields = [rf] };
+                        if (!RoleTaskCodec.TryValidateResponse(spec, singleTask, new Dictionary<string, object?>(StringComparer.Ordinal) { [rf.Name] = val }, out _, out var verr))
+                            errors.Add(site.Error($"invalid default for '{rf.Name}': {verr}"));
+                    }
+                    catch (Exception ex) when (ex is InvalidOperationException or OverflowException)
+                    {
+                        errors.Add(site.Error($"cannot evaluate default value for '{rf.Name}': {ex.Message}"));
+                    }
+                }
+            }
+            if (rt.AuthorizesWhen is { } authExpr)
+                errors.AddRange(Bind(spec, site, authExpr, rt.ResponseFields.Select(f => f.Name)));
+        }
+        var roleTasksByName = spec.RoleTaskDecls.ToDictionary(rt => rt.Name, StringComparer.Ordinal);
+        foreach (var actor in spec.Actors)
+        {
+            foreach (var h in actor.Handlers)
+            {
+                if (h.HandlerKind == "role_task_timeout")
+                {
+                    var taskName = h.MsgType.StartsWith(OrgStepKernel.RoleTaskTimeoutSender + ":", StringComparison.Ordinal)
+                        ? h.MsgType[(OrgStepKernel.RoleTaskTimeoutSender.Length + 1)..]
+                        : h.MsgType;
+                    if (!roleTasksByName.ContainsKey(taskName))
+                        errors.Add(new Site(h, $"{actor.Name}.timeout.{taskName}", $"actor '{actor.Name}' on timeout '{taskName}'")
+                            .Error($"undeclared role_task '{taskName}'."));
+                }
+                foreach (var stmt in StaticAnalyzer.FlattenStmts(h.Body).OfType<AssignRoleTaskStmt>())
+                {
+                    var site = new Site(stmt, $"{actor.Name}.{stmt.TaskName}", $"actor '{actor.Name}' assign '{stmt.TaskName}'");
+                    if (!roleTasksByName.TryGetValue(stmt.TaskName, out var taskDecl))
+                        errors.Add(site.Error($"undeclared role_task '{stmt.TaskName}'."));
+                    else if (stmt.Args.Count != taskDecl.Params.Count)
+                        errors.Add(site.Error($"expected {taskDecl.Params.Count} context argument(s), got {stmt.Args.Count}."));
+                }
+            }
+        }
         foreach (var verify in scenario is null ? spec.Verifications : [scenario])
         {
             if (verify.Bounds.TryGetValue(VerifyDecl.FairDeliveryPerKeyBound, out var delivery) && delivery is not [bool])
@@ -113,13 +176,16 @@ public static class ProofReferenceBinder
             if (!AorgSyntax.ContainsApproval(predicate)) yield break;
             if (!op.Params.Any(p => p.Name == actor.KeyBy.Name && p.TypeName is "Id" or "Str"))
                 yield return site.Error($"approved_by requires the instance key argument '{actor.KeyBy.Name}' (Id or Str).");
+            var roleTaskNames = spec.RoleTaskDecls.Select(t => t.Name).ToHashSet(StringComparer.Ordinal);
             if (verify.ExternalEmits.Concat(spec.Verifications.SelectMany(v => v.ExternalEmits))
-                    .Any(e => e.MsgType == ExternalIngressGuard.ApprovalGrantedMsgType) ||
-                spec.Worlds.SelectMany(w => w.Profiles).Any(e => e.MsgType == ExternalIngressGuard.ApprovalGrantedMsgType) ||
-                spec.Agents.SelectMany(a => a.Emits).Any(e => e.MsgType == ExternalIngressGuard.ApprovalGrantedMsgType) ||
+                    .Any(e => roleTaskNames.Contains(e.MsgType)) ||
+                spec.Worlds.SelectMany(w => w.Profiles).Any(e => roleTaskNames.Contains(e.MsgType)) ||
+                spec.Agents.SelectMany(a => a.Emits).Any(e => roleTaskNames.Contains(e.MsgType)) ||
                 spec.Actors.SelectMany(a => a.Handlers).SelectMany(h => StaticAnalyzer.FlattenStmts(h.Body))
-                    .OfType<EmitStmt>().Any(e => e.MsgType == ExternalIngressGuard.ApprovalGrantedMsgType))
-                yield return site.Error("ApprovalGranted is reserved for the approval broker, not world, agent or actor emits.");
+                    .OfType<EmitStmt>().Any(e => roleTaskNames.Contains(e.MsgType)))
+                yield return site.Error("Declared role_task responses are reserved for the role-task broker, not world, agent or actor emits.");
+            if (!spec.RoleTaskDecls.Any(rt => rt.AuthorizesWhen is not null))
+                yield return site.Error("approved_by requires at least one role_task with an `authorizes when <expr>` clause.");
         }
 
         foreach (var domain in spec.Domains)

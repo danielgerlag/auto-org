@@ -14,7 +14,14 @@ org MiniSoftwareFactory version "0.1.0" {
   msg PatchSubmitted(task_id: Id, rev: Int, diff_hash: Hash, summary: Str)
   msg ReviewVerdict(task_id: Id, rev: Int, diff_hash: Hash, approved: Bool, notes: Str)
   msg RetryRequested(task_id: Id, notes: Str)
-  msg ApprovalGranted(task_id: Id, role: Str, payload_hash: Hash)
+  role_task ApprovePatch(task_id: Id, diff_hash: Hash) {
+    prompt: "Approve patch for merge and deployment"
+    response {
+      approved: Bool
+      optional reason: Str = ""
+    }
+    authorizes when approved
+  }
   msg MergeReady(task_id: Id, diff_hash: Hash, risk: RiskLevel)
   msg ProdDeployed(task_id: Id, diff_hash: Hash)
 
@@ -80,7 +87,7 @@ org MiniSoftwareFactory version "0.1.0" {
   }
 
   role TechLead {
-    sla: 8h on_timeout -> default_reject
+    sla: 8h on_timeout -> expire
   }
 
   // 1. Pre-LLM Neural Gatekeeper Actor
@@ -226,20 +233,24 @@ org MiniSoftwareFactory version "0.1.0" {
             emit MergeReady(task_id, current_hash, risk) -> ReleaseActor
           }
         } else {
-          request_approval req_roles on_hash current_hash
+          assign ApprovePatch(task_id, current_hash) -> req_roles on_hash current_hash
         }
       }
     }
 
-    on sig: ApprovalGranted from TechLead {
-      require !merged && sig.payload_hash == current_hash
-      approvals += sig.role
-      approved_hash = sig.payload_hash
-      let req_roles = decide RequiredSignoffs(risk)
-      if ci_ok && review_ok && (req_roles subset_of approvals) && ci_hash == current_hash && reviewed_hash == current_hash {
-        merged = true
-        merged_hash = current_hash
-        emit MergeReady(task_id, current_hash, risk) -> ReleaseActor
+    on sig: ApprovePatch from TechLead {
+      require !merged && sig.hash == current_hash
+      if !sig.approved {
+        escalate TechLead reason "Patch rejected by TechLead"
+      } else {
+        approvals += sig.role
+        approved_hash = sig.hash
+        let req_roles = decide RequiredSignoffs(risk)
+        if ci_ok && review_ok && (req_roles subset_of approvals) && ci_hash == current_hash && reviewed_hash == current_hash {
+          merged = true
+          merged_hash = current_hash
+          emit MergeReady(task_id, current_hash, risk) -> ReleaseActor
+        }
       }
     }
   }

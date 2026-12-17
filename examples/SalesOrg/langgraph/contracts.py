@@ -15,6 +15,8 @@ class SalesOrgNames:
         FinanceAgent = "FinanceAgent"
     class Roles:
         SalesVP = "SalesVP"
+    class RoleTasks:
+        ApproveDiscount = "ApproveDiscount"
     class Memories:
         ProductCatalog = "ProductCatalog"
         PricingRules = "PricingRules"
@@ -79,11 +81,6 @@ class SalesOffer(TypedDict):
     offered_discount_pct: int
     ready_to_close: bool
 
-class ApprovalGranted(TypedDict):
-    deal_id: str
-    role: str
-    payload_hash: str
-
 class OrderClosed(TypedDict):
     deal_id: str
     sku: str
@@ -112,6 +109,13 @@ class DealOutcome(TypedDict):
     qty: int
     total_usd: int
     note: str
+
+class ApproveDiscountContext(TypedDict):
+    deal_id: str
+    discount_pct: int
+
+class ApproveDiscountResponse(TypedDict):
+    approved: bool
 
 class StockLookupTool(Protocol):
     async def check_stock(self, ctx: OrgCallContext, sku: str) -> int: ...

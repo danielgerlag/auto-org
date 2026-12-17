@@ -19,13 +19,17 @@ public sealed class ApprovalDecideAuthTests
     private const string GateSpec = """
         org DeferredGate version "1.0.0" {
           msg Claim(claim_id: Id, amount_usd: Int)
-          msg ApprovalGranted(claim_id: Id, role: Str, payload_hash: Hash)
+          role_task ApproveClaim(claim_id: Id) {
+            prompt: "Approve claim over $50"
+            response { approved: Bool }
+            authorizes when approved
+          }
           tool PayoutApi {
             effect: external_irreversible
             op transfer(claim_id: Id, amount_usd: Int) -> Str
           }
           role FinanceLead {
-            sla: 1h on_timeout -> default_reject
+            sla: 1h on_timeout -> expire
           }
           decision Tier(amount_usd: Int) -> Str by table(first) {
             when amount_usd <= 50 => "Auto"
@@ -45,11 +49,11 @@ public sealed class ApprovalDecideAuthTests
                 call PayoutApi.transfer(claim_id, c.amount_usd)
               } else {
                 pending_usd = c.amount_usd
-                request_approval {FinanceLead} on_hash claim_id
+                assign ApproveClaim(claim_id) -> {FinanceLead} on_hash claim_id
               }
             }
-            on sig: ApprovalGranted from FinanceLead {
-              require !paid && pending_usd > 0
+            on sig: ApproveClaim from FinanceLead {
+              require !paid && pending_usd > 0 && sig.approved
               approvals += sig.role
               paid = true
               call PayoutApi.transfer(claim_id, pending_usd)
@@ -61,24 +65,24 @@ public sealed class ApprovalDecideAuthTests
     [Fact]
     public void DeferredRequestId_StaysPure_AndMixesTheSharedSecret()
     {
-        const string scope = "org", corr = "C1", actor = "Gate", key = "C1", role = "FinanceLead", hash = "h1", effect = "effect-a";
-        var plain = DeferredApprovalInbox.RequestIdFor(scope, corr, actor, key, role, hash, effect);
-        var blankKey = DeferredApprovalInbox.RequestIdFor(scope, corr, actor, key, role, hash, effect, "  ");
+        const string scope = "org", corr = "C1", actor = "Gate", key = "C1", role = "FinanceLead", task = "Approve", hash = "h1", effect = "effect-a";
+        var plain = DeferredRoleTaskInbox.TaskIdFor(scope, corr, actor, key, role, task, hash, effect);
+        var blankKey = DeferredRoleTaskInbox.TaskIdFor(scope, corr, actor, key, role, task, hash, effect, "  ");
         Assert.Equal(plain, blankKey);
 
-        var raw = string.Join("\n", scope, corr, actor, key, role, hash, effect);
-        var expect = "apr_" + Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(raw))).ToLowerInvariant()[..32];
+        var raw = string.Join("\n", scope, corr, actor, key, role, task, hash, effect);
+        var expect = "rt_" + Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(raw))).ToLowerInvariant()[..32];
         Assert.Equal(expect, plain);
 
-        var keyed = DeferredApprovalInbox.RequestIdFor(scope, corr, actor, key, role, hash, effect, "same-secret");
-        Assert.Equal(keyed, DeferredApprovalInbox.RequestIdFor(scope, corr, actor, key, role, hash, effect, "same-secret"));
+        var keyed = DeferredRoleTaskInbox.TaskIdFor(scope, corr, actor, key, role, task, hash, effect, "same-secret");
+        Assert.Equal(keyed, DeferredRoleTaskInbox.TaskIdFor(scope, corr, actor, key, role, task, hash, effect, "same-secret"));
         Assert.NotEqual(plain, keyed);
-        Assert.NotEqual(keyed, DeferredApprovalInbox.RequestIdFor(scope, corr, actor, key, role, hash, effect, "other-secret"));
-        Assert.Equal(36, keyed.Length);
+        Assert.NotEqual(keyed, DeferredRoleTaskInbox.TaskIdFor(scope, corr, actor, key, role, task, hash, effect, "other-secret"));
+        Assert.Equal(35, keyed.Length);
 
-        Assert.Equal("admin", DeferredApprovalInbox.IdKeyFrom(new ServerBindingEntry(AdminApiKey: "admin", ApprovalHmacSecret: "hmac")));
-        Assert.Equal("hmac", DeferredApprovalInbox.IdKeyFrom(new ServerBindingEntry(ApprovalHmacSecret: "hmac")));
-        Assert.Null(DeferredApprovalInbox.IdKeyFrom(new ServerBindingEntry()));
+        Assert.Equal("admin", DeferredRoleTaskInbox.IdKeyFrom(new ServerBindingEntry(AdminApiKey: "admin", RoleTaskHmacSecret: "hmac")));
+        Assert.Equal("hmac", DeferredRoleTaskInbox.IdKeyFrom(new ServerBindingEntry(RoleTaskHmacSecret: "hmac")));
+        Assert.Null(DeferredRoleTaskInbox.IdKeyFrom(new ServerBindingEntry()));
     }
 
     [Fact]
@@ -122,28 +126,28 @@ public sealed class ApprovalDecideAuthTests
             using var adminHttp = Client(admin);
 
             await PostClaim(pubHttp, "/v1/ingress/Gate/Claim", "C-HI", 300);
-            var requestId = await WaitForRequestId(adminHttp, "/v1/approvals/pending", adminKey);
-            Assert.StartsWith("apr_", requestId);
+            var requestId = await WaitForRequestId(adminHttp, "/v1/role-tasks/pending", adminKey);
+            Assert.StartsWith("rt_", requestId);
 
-            Assert.Equal(HttpStatusCode.Unauthorized, (await PostDecide(pubHttp, $"/v1/approvals/{requestId}/decide")).Status);
-            Assert.Equal(HttpStatusCode.Unauthorized, (await PostDecide(adminHttp, $"/v1/approvals/{requestId}/decide")).Status);
-            Assert.Equal(HttpStatusCode.Unauthorized, (await PostDecide(pubHttp, $"/v1/approvals/{requestId}/decide", apiKey: "wrong-key")).Status);
-            Assert.Equal(HttpStatusCode.Unauthorized, (await PostDecide(pubHttp, "/v1/approvals/apr_does_not_exist/decide")).Status);
-            Assert.Equal(HttpStatusCode.NotFound, (await PostDecide(pubHttp, "/v1/approvals/apr_does_not_exist/decide", bearer: adminKey)).Status);
-            Assert.Equal(1, await PendingCount(adminHttp, "/v1/approvals/pending", adminKey));
+            Assert.Equal(HttpStatusCode.Unauthorized, (await PostDecide(pubHttp, $"/v1/role-tasks/{requestId}/respond")).Status);
+            Assert.Equal(HttpStatusCode.Unauthorized, (await PostDecide(adminHttp, $"/v1/role-tasks/{requestId}/respond")).Status);
+            Assert.Equal(HttpStatusCode.Unauthorized, (await PostDecide(pubHttp, $"/v1/role-tasks/{requestId}/respond", apiKey: "wrong-key")).Status);
+            Assert.Equal(HttpStatusCode.Unauthorized, (await PostDecide(pubHttp, "/v1/role-tasks/apr_does_not_exist/respond")).Status);
+            Assert.Equal(HttpStatusCode.NotFound, (await PostDecide(pubHttp, "/v1/role-tasks/apr_does_not_exist/respond", bearer: adminKey)).Status);
+            Assert.Equal(1, await PendingCount(adminHttp, "/v1/role-tasks/pending", adminKey));
             Assert.False(await Paid(adminHttp, "/v1/state/Gate/C-HI", adminKey));
 
-            var ok = await PostDecide(pubHttp, $"/v1/approvals/{requestId}/decide", bearer: adminKey);
+            var ok = await PostDecide(pubHttp, $"/v1/role-tasks/{requestId}/respond", bearer: adminKey);
             Assert.Equal(HttpStatusCode.OK, ok.Status);
             Assert.Contains("\"resolved\":true", ok.Body, StringComparison.Ordinal);
             Assert.True(await Paid(adminHttp, "/v1/state/Gate/C-HI", adminKey));
 
-            Assert.Equal(HttpStatusCode.Unauthorized, (await PostDecide(pubHttp, $"/v1/approvals/{requestId}/decide")).Status);
-            Assert.Equal(HttpStatusCode.NotFound, (await PostDecide(pubHttp, $"/v1/approvals/{requestId}/decide", apiKey: adminKey)).Status);
+            Assert.Equal(HttpStatusCode.Unauthorized, (await PostDecide(pubHttp, $"/v1/role-tasks/{requestId}/respond")).Status);
+            Assert.Equal(HttpStatusCode.NotFound, (await PostDecide(pubHttp, $"/v1/role-tasks/{requestId}/respond", apiKey: adminKey)).Status);
 
             await PostClaim(pubHttp, "/v1/ingress/Gate/Claim", "C-HI-2", 400);
-            var second = await WaitForRequestId(adminHttp, "/v1/approvals/pending", adminKey);
-            var byHeader = await PostDecide(adminHttp, $"/v1/approvals/{second}/decide", apiKey: adminKey);
+            var second = await WaitForRequestId(adminHttp, "/v1/role-tasks/pending", adminKey);
+            var byHeader = await PostDecide(adminHttp, $"/v1/role-tasks/{second}/respond", apiKey: adminKey);
             Assert.Equal(HttpStatusCode.OK, byHeader.Status);
             Assert.True(await Paid(adminHttp, "/v1/state/Gate/C-HI-2", adminKey));
         }
@@ -193,8 +197,8 @@ public sealed class ApprovalDecideAuthTests
             await using var appliance = await Start(spec, bindings: null, port, adminPort: null, "deferred", ui: false, bindHost: "127.0.0.1");
             using var http = Client(port);
             await PostClaim(http, "/v1/ingress/Gate/Claim", "C-LOCAL", 300);
-            var requestId = await WaitForRequestId(http, "/v1/approvals/pending", apiKey: null);
-            var allowed = await PostDecide(http, $"/v1/approvals/{requestId}/decide");
+            var requestId = await WaitForRequestId(http, "/v1/role-tasks/pending", apiKey: null);
+            var allowed = await PostDecide(http, $"/v1/role-tasks/{requestId}/respond");
             Assert.Equal(HttpStatusCode.OK, allowed.Status);
             Assert.True(await Paid(http, "/v1/state/Gate/C-LOCAL", apiKey: null));
             await appliance.App.StopAsync();
@@ -205,16 +209,16 @@ public sealed class ApprovalDecideAuthTests
             using var widePub = Client(openPort);
             using var wideAdmin = Client(openAdmin);
             await PostClaim(widePub, "/v1/ingress/Gate/Claim", "C-OPEN", 300);
-            var wideId = await WaitForRequestId(wideAdmin, "/v1/approvals/pending", apiKey: null);
-            var deniedPub = await PostDecide(widePub, $"/v1/approvals/{wideId}/decide");
-            var deniedAdmin = await PostDecide(wideAdmin, $"/v1/approvals/{wideId}/decide");
+            var wideId = await WaitForRequestId(wideAdmin, "/v1/role-tasks/pending", apiKey: null);
+            var deniedPub = await PostDecide(widePub, $"/v1/role-tasks/{wideId}/respond");
+            var deniedAdmin = await PostDecide(wideAdmin, $"/v1/role-tasks/{wideId}/respond");
             Assert.Equal(HttpStatusCode.Unauthorized, deniedPub.Status);
             Assert.Equal(HttpStatusCode.Unauthorized, deniedAdmin.Status);
-            Assert.Equal(ServerSecurityPolicy.MissingApprovalCredentialError, ErrorOf(deniedPub.Body));
-            Assert.Equal(ServerSecurityPolicy.MissingApprovalCredentialError, ErrorOf(deniedAdmin.Body));
+            Assert.Equal(ServerSecurityPolicy.MissingRoleTaskCredentialError, ErrorOf(deniedPub.Body));
+            Assert.Equal(ServerSecurityPolicy.MissingRoleTaskCredentialError, ErrorOf(deniedAdmin.Body));
             Assert.False(await Paid(wideAdmin, "/v1/state/Gate/C-OPEN", apiKey: null));
 
-            var resolveDenied = await PostDecide(wideAdmin, "/api/approvals/apr_any/resolve");
+            var resolveDenied = await PostDecide(wideAdmin, "/api/role-tasks/apr_any/respond");
             Assert.Equal(HttpStatusCode.Unauthorized, resolveDenied.Status);
             await wide.App.StopAsync();
 
@@ -225,8 +229,8 @@ public sealed class ApprovalDecideAuthTests
             using var adm = Client(cpAdmin);
             await Deploy(adm, spec);
             await PostClaim(pub, "/v1/orgs/acme/ingress/Gate/Claim", "C-CP", 300);
-            var orgRequest = await WaitForRequestId(adm, "/v1/orgs/acme/approvals/pending", apiKey: null);
-            var orgOk = await PostDecide(pub, $"/v1/orgs/acme/approvals/{orgRequest}/decide");
+            var orgRequest = await WaitForRequestId(adm, "/v1/orgs/acme/role-tasks/pending", apiKey: null);
+            var orgOk = await PostDecide(pub, $"/v1/orgs/acme/role-tasks/{orgRequest}/respond");
             Assert.Equal(HttpStatusCode.OK, orgOk.Status);
             Assert.True(await Paid(adm, "/v1/orgs/acme/state/Gate/C-CP", apiKey: null));
             await plane.App.StopAsync();
@@ -251,12 +255,12 @@ public sealed class ApprovalDecideAuthTests
             Assert.Equal(HttpStatusCode.Unauthorized, wideDeploy.Status);
             Assert.Equal(ServerSecurityPolicy.AdminUnauthorizedError, ErrorOf(wideDeploy.Body));
             await PostClaim(wideCpPub, "/v1/orgs/acme/ingress/Gate/Claim", "C-WIDE", 300);
-            var wideOrg = await WaitForRequestId(wideCpAdm, "/v1/orgs/acme/approvals/pending", apiKey: null);
-            var wideOrgDenied = await PostDecide(wideCpPub, $"/v1/orgs/acme/approvals/{wideOrg}/decide");
-            var wideOrgAdminDenied = await PostDecide(wideCpAdm, $"/v1/orgs/acme/approvals/{wideOrg}/decide");
+            var wideOrg = await WaitForRequestId(wideCpAdm, "/v1/orgs/acme/role-tasks/pending", apiKey: null);
+            var wideOrgDenied = await PostDecide(wideCpPub, $"/v1/orgs/acme/role-tasks/{wideOrg}/respond");
+            var wideOrgAdminDenied = await PostDecide(wideCpAdm, $"/v1/orgs/acme/role-tasks/{wideOrg}/respond");
             Assert.Equal(HttpStatusCode.Unauthorized, wideOrgDenied.Status);
             Assert.Equal(HttpStatusCode.Unauthorized, wideOrgAdminDenied.Status);
-            Assert.Equal(ServerSecurityPolicy.MissingApprovalCredentialError, ErrorOf(wideOrgDenied.Body));
+            Assert.Equal(ServerSecurityPolicy.MissingRoleTaskCredentialError, ErrorOf(wideOrgDenied.Body));
             Assert.False(await Paid(wideCpAdm, "/v1/orgs/acme/state/Gate/C-WIDE", apiKey: null));
         }
         finally
@@ -285,13 +289,13 @@ public sealed class ApprovalDecideAuthTests
             using var adminHttp = Client(admin);
             await Deploy(adminHttp, spec, adminKey);
             await PostClaim(pubHttp, "/v1/orgs/acme/ingress/Gate/Claim", "C-CP", 300);
-            var requestId = await WaitForRequestId(adminHttp, "/v1/orgs/acme/approvals/pending", adminKey);
+            var requestId = await WaitForRequestId(adminHttp, "/v1/orgs/acme/role-tasks/pending", adminKey);
 
-            Assert.Equal(HttpStatusCode.Unauthorized, (await PostDecide(pubHttp, $"/v1/orgs/acme/approvals/{requestId}/decide")).Status);
-            Assert.Equal(HttpStatusCode.Unauthorized, (await PostDecide(adminHttp, $"/v1/orgs/acme/approvals/{requestId}/decide")).Status);
+            Assert.Equal(HttpStatusCode.Unauthorized, (await PostDecide(pubHttp, $"/v1/orgs/acme/role-tasks/{requestId}/respond")).Status);
+            Assert.Equal(HttpStatusCode.Unauthorized, (await PostDecide(adminHttp, $"/v1/orgs/acme/role-tasks/{requestId}/respond")).Status);
             Assert.False(await Paid(adminHttp, "/v1/orgs/acme/state/Gate/C-CP", adminKey));
 
-            var ok = await PostDecide(pubHttp, $"/v1/orgs/acme/approvals/{requestId}/decide", apiKey: adminKey);
+            var ok = await PostDecide(pubHttp, $"/v1/orgs/acme/role-tasks/{requestId}/respond", apiKey: adminKey);
             Assert.Equal(HttpStatusCode.OK, ok.Status);
             Assert.True(await Paid(adminHttp, "/v1/orgs/acme/state/Gate/C-CP", adminKey));
         }
@@ -325,7 +329,7 @@ public sealed class ApprovalDecideAuthTests
             var rejected = await TryDeploy(adminHttp, spec, hostKey, $"""
                 [server]
                 admin_api_key = "{orgKey}"
-                approval_mode = "deferred"
+                role_task_mode = "deferred"
                 """);
             Assert.Equal(HttpStatusCode.UnprocessableEntity, rejected.Status);
             Assert.Contains("admin_api_key", ErrorOf(rejected.Body));
@@ -338,12 +342,12 @@ public sealed class ApprovalDecideAuthTests
                 admin_api_key = "{orgKey}"
                 """ }, "legacy");
             await PostClaim(pubHttp, "/v1/orgs/acme/ingress/Gate/Claim", "C-ORG", 300);
-            var requestId = await WaitForRequestId(adminHttp, "/v1/orgs/acme/approvals/pending", apiKey: hostKey);
+            var requestId = await WaitForRequestId(adminHttp, "/v1/orgs/acme/role-tasks/pending", apiKey: hostKey);
 
-            Assert.Equal(HttpStatusCode.Unauthorized, (await PostDecide(pubHttp, $"/v1/orgs/acme/approvals/{requestId}/decide")).Status);
-            Assert.Equal(HttpStatusCode.Unauthorized, (await PostDecide(pubHttp, $"/v1/orgs/acme/approvals/{requestId}/decide", apiKey: orgKey)).Status);
+            Assert.Equal(HttpStatusCode.Unauthorized, (await PostDecide(pubHttp, $"/v1/orgs/acme/role-tasks/{requestId}/respond")).Status);
+            Assert.Equal(HttpStatusCode.Unauthorized, (await PostDecide(pubHttp, $"/v1/orgs/acme/role-tasks/{requestId}/respond", apiKey: orgKey)).Status);
             Assert.False(await Paid(adminHttp, "/v1/orgs/acme/state/Gate/C-ORG", apiKey: hostKey));
-            var ok = await PostDecide(pubHttp, $"/v1/orgs/acme/approvals/{requestId}/decide", apiKey: hostKey);
+            var ok = await PostDecide(pubHttp, $"/v1/orgs/acme/role-tasks/{requestId}/respond", apiKey: hostKey);
             Assert.Equal(HttpStatusCode.OK, ok.Status);
             Assert.True(await Paid(adminHttp, "/v1/orgs/acme/state/Gate/C-ORG", apiKey: hostKey));
         }
@@ -389,35 +393,42 @@ public sealed class ApprovalDecideAuthTests
             await File.WriteAllTextAsync(bindings, $"""
                 [server]
                 admin_api_key = "{adminKey}"
-                approval_hmac_secret = "{secret}"
-                approval_role.FinanceLead = "*@finance.corp"
+                role_task_hmac_secret = "{secret}"
+                role_principal.FinanceLead = "*@finance.corp"
                 """);
             var port = FreePort();
             await using var server = await Start(spec, bindings, port, adminPort: null, "deferred", ui: false);
             using var http = Client(port);
             await PostClaim(http, "/v1/ingress/Gate/Claim", "C-HI", 300);
-            var requestId = await WaitForRequestId(http, "/v1/approvals/pending", adminKey);
+            var requestId = await WaitForRequestId(http, "/v1/role-tasks/pending", adminKey);
 
-            var unsigned = await PostDecide(http, $"/v1/approvals/{requestId}/decide", apiKey: adminKey);
+            var unsigned = await PostDecide(http, $"/v1/role-tasks/{requestId}/respond", apiKey: adminKey);
             Assert.Equal(HttpStatusCode.Forbidden, unsigned.Status);
             Assert.False(await Paid(http, "/v1/state/Gate/C-HI", adminKey));
 
-            var verifier = new SignedApprovalVerifier("DeferredGate", secret);
-            var bad = verifier.Sign("C-HI", "Gate", "FinanceLead", "C-HI", "intern@other.org", true);
-            var denied = await PostDecide(http, $"/v1/approvals/{requestId}/decide", body: JsonSerializer.Serialize(new
+            var verifier = new SignedRoleTaskVerifier("DeferredGate", secret);
+            var approveBody = new Dictionary<string, object?> { ["approved"] = true };
+            var approveSha = RoleTaskCodec.ComputeResponseSha256(
+                new RoleTaskDecl("ApproveClaim", [], "Approve", [new RoleTaskResponseFieldDecl("approved", "Bool", false, null)], new IdentExpr("approved")),
+                approveBody);
+            var exp = DateTimeOffset.UtcNow.AddMinutes(5).ToUnixTimeSeconds();
+            var bad = verifier.Sign("C-HI", "Gate", "C-HI", "FinanceLead", "ApproveClaim", "C-HI", requestId, "intern@other.org", approveSha, exp);
+            var denied = await PostDecide(http, $"/v1/role-tasks/{requestId}/respond", body: JsonSerializer.Serialize(new
             {
-                approved = true,
+                response = approveBody,
                 principal = "intern@other.org",
+                expiresAt = exp,
                 signatureHex = bad
             }));
             Assert.Equal(HttpStatusCode.Forbidden, denied.Status);
 
-            var good = verifier.Sign("C-HI", "Gate", "FinanceLead", "C-HI", "cfo@finance.corp", true);
-            var ok = await PostDecide(http, $"/v1/approvals/{requestId}/decide", body: JsonSerializer.Serialize(new
+            var good = verifier.Sign("C-HI", "Gate", "C-HI", "FinanceLead", "ApproveClaim", "C-HI", requestId, "cfo@finance.corp", approveSha, exp);
+            var ok = await PostDecide(http, $"/v1/role-tasks/{requestId}/respond", body: JsonSerializer.Serialize(new
             {
-                approved = true,
+                response = approveBody,
                 principal = "cfo@finance.corp",
                 reason = "signed",
+                expiresAt = exp,
                 signatureHex = good
             }));
             Assert.Equal(HttpStatusCode.OK, ok.Status);
@@ -450,21 +461,21 @@ public sealed class ApprovalDecideAuthTests
             await using var server = await Start(spec, bindings, port, adminPort: null, "deferred", ui: false);
             using var http = Client(port);
             await PostClaim(http, "/v1/ingress/Gate/Claim", "C-JWT", 300);
-            var requestId = await WaitForRequestId(http, "/v1/approvals/pending", bearer: CreateJwt(jwtSecret, issuer, audience, "cfo@finance.corp", "FinanceLead"));
+            var requestId = await WaitForRequestId(http, "/v1/role-tasks/pending", bearer: CreateJwt(jwtSecret, issuer, audience, "cfo@finance.corp", "FinanceLead"));
 
-            var unknown = await PostDecide(http, "/v1/approvals/apr_unknown/decide");
+            var unknown = await PostDecide(http, "/v1/role-tasks/apr_unknown/respond");
             Assert.Equal(HttpStatusCode.Unauthorized, unknown.Status);
             Assert.Contains("Bearer JWT", unknown.Body, StringComparison.Ordinal);
 
-            var anon = await PostDecide(http, $"/v1/approvals/{requestId}/decide");
+            var anon = await PostDecide(http, $"/v1/role-tasks/{requestId}/respond");
             Assert.Equal(HttpStatusCode.Unauthorized, anon.Status);
             Assert.Contains("Bearer JWT", anon.Body, StringComparison.Ordinal);
 
-            var intern = await PostDecide(http, $"/v1/approvals/{requestId}/decide", bearer: CreateJwt(jwtSecret, issuer, audience, "intern@other.org", "Intern"));
+            var intern = await PostDecide(http, $"/v1/role-tasks/{requestId}/respond", bearer: CreateJwt(jwtSecret, issuer, audience, "intern@other.org", "Intern"));
             Assert.Equal(HttpStatusCode.Forbidden, intern.Status);
             Assert.False(await Paid(http, "/v1/state/Gate/C-JWT", bearer: CreateJwt(jwtSecret, issuer, audience, "cfo@finance.corp", "FinanceLead")));
 
-            var ok = await PostDecide(http, $"/v1/approvals/{requestId}/decide", bearer: CreateJwt(jwtSecret, issuer, audience, "cfo@finance.corp", "FinanceLead"));
+            var ok = await PostDecide(http, $"/v1/role-tasks/{requestId}/respond", bearer: CreateJwt(jwtSecret, issuer, audience, "cfo@finance.corp", "FinanceLead"));
             Assert.Equal(HttpStatusCode.OK, ok.Status);
             Assert.True(await Paid(http, "/v1/state/Gate/C-JWT", bearer: CreateJwt(jwtSecret, issuer, audience, "cfo@finance.corp", "FinanceLead")));
         }
@@ -491,10 +502,10 @@ public sealed class ApprovalDecideAuthTests
             await using var locked = await Start(spec, bindings, lockedPort, adminPort: null, "interactive", ui: true);
             using var lockedHttp = Client(lockedPort);
             var blocked = SendClaim(lockedHttp, "/v1/ingress/Gate/Claim", "C-UI", 300);
-            var requestId = await WaitForRequestId(lockedHttp, "/v1/approvals/pending", adminKey);
-            Assert.Equal(HttpStatusCode.Unauthorized, (await PostDecide(lockedHttp, $"/v1/approvals/{requestId}/decide")).Status);
-            Assert.Equal(HttpStatusCode.Unauthorized, (await PostDecide(lockedHttp, $"/api/approvals/{requestId}/resolve")).Status);
-            var resolved = await PostDecide(lockedHttp, $"/api/approvals/{requestId}/resolve", apiKey: adminKey);
+            var requestId = await WaitForRequestId(lockedHttp, "/v1/role-tasks/pending", adminKey);
+            Assert.Equal(HttpStatusCode.Unauthorized, (await PostDecide(lockedHttp, $"/v1/role-tasks/{requestId}/respond")).Status);
+            Assert.Equal(HttpStatusCode.Unauthorized, (await PostDecide(lockedHttp, $"/api/role-tasks/{requestId}/respond")).Status);
+            var resolved = await PostDecide(lockedHttp, $"/api/role-tasks/{requestId}/respond", apiKey: adminKey);
             Assert.Equal(HttpStatusCode.OK, resolved.Status);
             using (var done = await blocked)
                 done.EnsureSuccessStatusCode();
@@ -505,8 +516,8 @@ public sealed class ApprovalDecideAuthTests
             await using var open = await Start(spec, bindings: null, openPort, adminPort: null, "interactive", ui: true);
             using var openHttp = Client(openPort);
             var openBlocked = SendClaim(openHttp, "/v1/ingress/Gate/Claim", "C-LOCAL", 300);
-            var openId = await WaitForRequestId(openHttp, "/v1/approvals/pending", apiKey: null);
-            var local = await PostDecide(openHttp, $"/api/approvals/{openId}/resolve");
+            var openId = await WaitForRequestId(openHttp, "/v1/role-tasks/pending", apiKey: null);
+            var local = await PostDecide(openHttp, $"/api/role-tasks/{openId}/respond");
             Assert.Equal(HttpStatusCode.OK, local.Status);
             using (var done = await openBlocked)
                 done.EnsureSuccessStatusCode();
@@ -529,9 +540,9 @@ public sealed class ApprovalDecideAuthTests
             await using var server = await Start(spec, bindings: null, port, adminPort: null, "deferred", ui: true);
             using var http = Client(port);
             await PostClaim(http, "/v1/ingress/Gate/Claim", "C-FORGE", 300);
-            await WaitForRequestId(http, "/v1/approvals/pending", apiKey: null);
+            await WaitForRequestId(http, "/v1/role-tasks/pending", apiKey: null);
 
-            foreach (var (sender, msgType) in new[] { ("Manager", "ApprovalGranted"), ("FinanceLead", "Claim"), ("Gate", "Claim"), ("__timer__", "Claim"), ("Employee", "__reminder__:sla") })
+            foreach (var (sender, msgType) in new[] { ("Manager", "ApproveClaim"), ("FinanceLead", "Claim"), ("Gate", "Claim"), ("__timer__", "Claim"), ("Employee", "__reminder__:sla") })
             {
                 var forged = await PostDecide(http, "/api/dispatch", body: JsonSerializer.Serialize(new
                 {
@@ -568,12 +579,12 @@ public sealed class ApprovalDecideAuthTests
             await File.WriteAllTextAsync(bindings, $"""
                 [server]
                 admin_api_key = "{adminKey}"
-                approval_hmac_secret = "{secret}"
+                role_task_hmac_secret = "{secret}"
                 """);
             var port = FreePort();
             await using var server = await Start(spec, bindings, port, adminPort: null, "interactive", ui: true);
             using var http = Client(port);
-            var verifier = new SignedApprovalVerifier("DeferredGate", secret);
+            var verifier = new SignedRoleTaskVerifier("DeferredGate", secret);
 
             Task<HttpResponseMessage> Claim(string envelopeId) => http.PostAsync("/v1/ingress/Gate/Claim", new StringContent(JsonSerializer.Serialize(new
             {
@@ -584,32 +595,38 @@ public sealed class ApprovalDecideAuthTests
             }), Encoding.UTF8, "application/json"));
 
             var firstClaim = Claim("env-ui-1");
-            var firstGate = await WaitForRequestId(http, "/v1/approvals/pending", adminKey);
-            Assert.Equal(HttpStatusCode.Forbidden, (await PostDecide(http, $"/api/approvals/{firstGate}/resolve", apiKey: adminKey)).Status);
-            var legacyReject = JsonSerializer.Serialize(new
+            var firstGate = await WaitForRequestId(http, "/v1/role-tasks/pending", adminKey);
+            Assert.Equal(HttpStatusCode.Forbidden, (await PostDecide(http, $"/api/role-tasks/{firstGate}/respond", apiKey: adminKey)).Status);
+            var approveTask = new RoleTaskDecl("ApproveClaim", [], "Approve", [new RoleTaskResponseFieldDecl("approved", "Bool", false, null)], new IdentExpr("approved"));
+            var rejectBody = new Dictionary<string, object?> { ["approved"] = false };
+            var rejectSha = RoleTaskCodec.ComputeResponseSha256(approveTask, rejectBody);
+            var approveBody = new Dictionary<string, object?> { ["approved"] = true };
+            var approveSha = RoleTaskCodec.ComputeResponseSha256(approveTask, approveBody);
+            var expiresAt = DateTimeOffset.UtcNow.AddMinutes(5).ToUnixTimeSeconds();
+            var rejectPayload = JsonSerializer.Serialize(new
             {
-                approved = false,
+                response = rejectBody,
                 principal = "cfo@finance.corp",
-                signatureHex = verifier.Sign("C-UI", "Gate", "FinanceLead", "C-UI", "cfo@finance.corp", false)
+                expiresAt,
+                signatureHex = verifier.Sign("C-UI", "Gate", "C-UI", "FinanceLead", "ApproveClaim", "C-UI", firstGate, "cfo@finance.corp", rejectSha, expiresAt)
             });
-            Assert.Equal(HttpStatusCode.OK, (await PostDecide(http, $"/api/approvals/{firstGate}/resolve", apiKey: adminKey, body: legacyReject)).Status);
+            Assert.Equal(HttpStatusCode.OK, (await PostDecide(http, $"/api/role-tasks/{firstGate}/respond", apiKey: adminKey, body: rejectPayload)).Status);
             (await firstClaim).Dispose();
 
             var secondClaim = Claim("env-ui-2");
-            var secondGate = await WaitForRequestId(http, "/v1/approvals/pending", adminKey);
+            var secondGate = await WaitForRequestId(http, "/v1/role-tasks/pending", adminKey);
             Assert.NotEqual(firstGate, secondGate);
-            Assert.Equal(HttpStatusCode.Conflict, (await PostDecide(http, $"/api/approvals/{secondGate}/resolve", apiKey: adminKey, body: legacyReject)).Status);
+            Assert.Equal(HttpStatusCode.Forbidden, (await PostDecide(http, $"/api/role-tasks/{secondGate}/respond", apiKey: adminKey, body: rejectPayload)).Status);
 
-            var expiresAt = DateTimeOffset.UtcNow.AddMinutes(5).ToUnixTimeSeconds();
-            string GateBody(string requestId) => JsonSerializer.Serialize(new
+            string GateBody(string taskId) => JsonSerializer.Serialize(new
             {
-                approved = true,
+                response = approveBody,
                 principal = "cfo@finance.corp",
                 expiresAt,
-                signatureHex = verifier.SignGate("C-UI", "Gate", "C-UI", "FinanceLead", "C-UI", requestId, "cfo@finance.corp", true, expiresAt)
+                signatureHex = verifier.Sign("C-UI", "Gate", "C-UI", "FinanceLead", "ApproveClaim", "C-UI", taskId, "cfo@finance.corp", approveSha, expiresAt)
             });
-            Assert.Equal(HttpStatusCode.Forbidden, (await PostDecide(http, $"/api/approvals/{secondGate}/resolve", apiKey: adminKey, body: GateBody(firstGate))).Status);
-            Assert.Equal(HttpStatusCode.OK, (await PostDecide(http, $"/api/approvals/{secondGate}/resolve", apiKey: adminKey, body: GateBody(secondGate))).Status);
+            Assert.Equal(HttpStatusCode.Forbidden, (await PostDecide(http, $"/api/role-tasks/{secondGate}/respond", apiKey: adminKey, body: GateBody(firstGate))).Status);
+            Assert.Equal(HttpStatusCode.OK, (await PostDecide(http, $"/api/role-tasks/{secondGate}/respond", apiKey: adminKey, body: GateBody(secondGate))).Status);
             using (var done = await secondClaim)
                 done.EnsureSuccessStatusCode();
             Assert.True(await Paid(http, "/v1/state/Gate/C-UI", adminKey));
@@ -641,14 +658,14 @@ public sealed class ApprovalDecideAuthTests
                 return resp.StatusCode;
             }
 
-            foreach (var path in new[] { "/api/dispatch", "/api/approvals/mode", "/api/approvals/apr_x/resolve", "/api/memory/Any/curate" })
+            foreach (var path in new[] { "/api/dispatch", "/api/role-tasks/mode", "/api/role-tasks/apr_x/respond", "/api/memory/Any/curate" })
             {
                 Assert.Equal(HttpStatusCode.UnsupportedMediaType, await Send(path, "text/plain"));
                 Assert.Equal(HttpStatusCode.Forbidden, await Send(path, "application/json", origin: "https://evil.example"));
                 Assert.Equal(HttpStatusCode.Forbidden, await Send(path, "application/json", origin: $"http://127.0.0.1:{port + 1}"));
                 Assert.Equal(HttpStatusCode.Forbidden, await Send(path, "application/json", fetchSite: "cross-site"));
             }
-            Assert.Equal(HttpStatusCode.OK, await Send("/api/approvals/mode", "application/json", origin: $"http://127.0.0.1:{port}", fetchSite: "same-origin"));
+            Assert.Equal(HttpStatusCode.OK, await Send("/api/role-tasks/mode", "application/json", origin: $"http://127.0.0.1:{port}", fetchSite: "same-origin"));
         }
         finally
         {
@@ -674,7 +691,7 @@ public sealed class ApprovalDecideAuthTests
             using var http = Client(port);
             var dispatch = JsonSerializer.Serialize(new { externalSender = "Employee", targetActor = "Gate", msgType = "Claim", payload = new { claim_id = "C-W", amount_usd = 10 } });
             Assert.Equal(HttpStatusCode.Unauthorized, (await PostDecide(http, "/api/dispatch", body: dispatch)).Status);
-            Assert.Equal(HttpStatusCode.Unauthorized, (await PostDecide(http, "/api/approvals/mode", body: """{"interactive":true}""")).Status);
+            Assert.Equal(HttpStatusCode.Unauthorized, (await PostDecide(http, "/api/role-tasks/mode", body: """{"interactive":true}""")).Status);
             Assert.Equal(HttpStatusCode.Unauthorized, (await PostDecide(http, "/v1/memories/Any/curate", body: "{}")).Status);
             Assert.Equal(HttpStatusCode.Accepted, (await PostDecide(http, "/api/dispatch", apiKey: adminKey, body: dispatch)).Status);
             Assert.Equal(HttpStatusCode.NotFound, (await PostDecide(http, "/v1/memories/Any/curate", apiKey: adminKey, body: "{}")).Status);
@@ -727,7 +744,7 @@ public sealed class ApprovalDecideAuthTests
 
             Assert.Equal(HttpStatusCode.Unauthorized, await DeployWith(_ => { }));
             Assert.Equal(HttpStatusCode.Unauthorized, await DeployWith(r => r.Headers.Add("X-AutoOrg-Signature",
-                SignedApprovalVerifier.ComputeWebhookSignature(ingressSecret, Encoding.UTF8.GetBytes(deployBody)))));
+                SignedRoleTaskVerifier.ComputeWebhookSignature(ingressSecret, Encoding.UTF8.GetBytes(deployBody)))));
             var approverJwt = CreateJwt(jwtSecret, "aorg-test", "aorg-api", "cfo@finance.corp", "FinanceLead");
             Assert.Equal(HttpStatusCode.Unauthorized, await DeployWith(r => r.Headers.Authorization = new AuthenticationHeaderValue("Bearer", approverJwt)));
             var adminJwt = CreateJwt(jwtSecret, "aorg-test", "aorg-api", "ops@corp", ServerSecurityPolicy.DefaultAdminRole);
@@ -778,7 +795,7 @@ public sealed class ApprovalDecideAuthTests
     [InlineData("/v1/state/")]
     [InlineData("/")]
     [InlineData("/v1/orgs/acme/deploy/")]
-    [InlineData("/v1/orgs/acme/approvals/pending/")]
+    [InlineData("/v1/orgs/acme/role-tasks/pending/")]
     public void AdminPortIsolation_NormalizesPaths(string path)
         => Assert.True(ServerSecurityPolicy.IsAdminOrInternalPath(new PathString(path)));
 
@@ -786,11 +803,11 @@ public sealed class ApprovalDecideAuthTests
     [InlineData("/healthz")]
     [InlineData("/v1/ingress/Gate/Claim")]
     [InlineData("/ingress/Gate/Claim/")]
-    [InlineData("/v1/approvals/apr_1/decide")]
-    [InlineData("/v1/approvals/callback/")]
+    [InlineData("/v1/role-tasks/apr_1/respond")]
+    [InlineData("/v1/role-tasks/callback/")]
     [InlineData("/v1/orgs/acme/ingress/Gate/Claim")]
-    [InlineData("/v1/orgs/acme/approvals/apr_1/decide")]
-    [InlineData("/v1/orgs/acme/approvals/callback")]
+    [InlineData("/v1/orgs/acme/role-tasks/apr_1/respond")]
+    [InlineData("/v1/orgs/acme/role-tasks/callback")]
     public void AdminPortIsolation_KeepsPublicDataPlaneRoutes(string path)
         => Assert.False(ServerSecurityPolicy.IsAdminOrInternalPath(new PathString(path)));
 
@@ -805,7 +822,7 @@ public sealed class ApprovalDecideAuthTests
             var adminPort = FreePort();
             await using var server = await Start(spec, bindings: null, port, adminPort, "deferred", ui: false);
             using var pub = Client(port);
-            foreach (var path in new[] { "/v1/flights/", "/ring/", "/v1/approvals/pending/", "/V1/FLIGHTS" })
+            foreach (var path in new[] { "/v1/flights/", "/ring/", "/v1/role-tasks/pending/", "/V1/FLIGHTS" })
                 Assert.Equal(HttpStatusCode.NotFound, (await pub.GetAsync(path)).StatusCode);
             Assert.Equal(HttpStatusCode.OK, (await Client(adminPort).GetAsync("/v1/flights/")).StatusCode);
         }
@@ -822,14 +839,14 @@ public sealed class ApprovalDecideAuthTests
         var body = Encoding.UTF8.GetBytes("""{"x":1}""");
         const string canonical = "4:POST;22:/v1/ingress/Gate/Claim;8:Employee;6:corr-1;5:idem1;10:1700000000\n{\"x\":1}";
         var expected = "sha256=" + Convert.ToHexString(HMACSHA256.HashData(Encoding.UTF8.GetBytes(secret), Encoding.UTF8.GetBytes(canonical))).ToLowerInvariant();
-        Assert.Equal(expected, SignedApprovalVerifier.ComputeIngressSignature(secret, "post", "/v1/ingress/Gate/Claim", "Employee", "corr-1", "idem1", "1700000000", body));
+        Assert.Equal(expected, SignedRoleTaskVerifier.ComputeIngressSignature(secret, "post", "/v1/ingress/Gate/Claim", "Employee", "corr-1", "idem1", "1700000000", body));
 
         var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds().ToString();
-        var sig = SignedApprovalVerifier.ComputeIngressSignature(secret, "POST", "/p", "Employee", "corr-1", "idem1", now, body);
-        Assert.True(SignedApprovalVerifier.VerifyIngressSignature(secret, "POST", "/p", "Employee", "corr-1", "idem1", now, body, sig));
-        Assert.False(SignedApprovalVerifier.VerifyIngressSignature(secret, "POST", "/p", "Employee", "corr-2", "idem1", now, body, sig));
-        var noTs = SignedApprovalVerifier.ComputeIngressSignature(secret, "POST", "/p", "Employee", "corr-1", "idem1", "", body);
-        Assert.False(SignedApprovalVerifier.VerifyIngressSignature(secret, "POST", "/p", "Employee", "corr-1", "idem1", "", body, noTs));
+        var sig = SignedRoleTaskVerifier.ComputeIngressSignature(secret, "POST", "/p", "Employee", "corr-1", "idem1", now, body);
+        Assert.True(SignedRoleTaskVerifier.VerifyIngressSignature(secret, "POST", "/p", "Employee", "corr-1", "idem1", now, body, sig));
+        Assert.False(SignedRoleTaskVerifier.VerifyIngressSignature(secret, "POST", "/p", "Employee", "corr-2", "idem1", now, body, sig));
+        var noTs = SignedRoleTaskVerifier.ComputeIngressSignature(secret, "POST", "/p", "Employee", "corr-1", "idem1", "", body);
+        Assert.False(SignedRoleTaskVerifier.VerifyIngressSignature(secret, "POST", "/p", "Employee", "corr-1", "idem1", "", body, noTs));
     }
 
     [Fact]
@@ -865,8 +882,8 @@ public sealed class ApprovalDecideAuthTests
             }
 
             var ts = DateTimeOffset.UtcNow.ToUnixTimeSeconds().ToString();
-            var sig = SignedApprovalVerifier.ComputeIngressSignature(secret, "POST", path, "Employee", "C-HDR", "idem-hdr", ts, bytes);
-            Assert.Equal(HttpStatusCode.Unauthorized, await Send(null, SignedApprovalVerifier.ComputeWebhookSignature(secret, bytes), "C-HDR"));
+            var sig = SignedRoleTaskVerifier.ComputeIngressSignature(secret, "POST", path, "Employee", "C-HDR", "idem-hdr", ts, bytes);
+            Assert.Equal(HttpStatusCode.Unauthorized, await Send(null, SignedRoleTaskVerifier.ComputeWebhookSignature(secret, bytes), "C-HDR"));
             Assert.Equal(HttpStatusCode.Unauthorized, await Send(ts, sig, "C-OTHER"));
             Assert.Equal(HttpStatusCode.Unauthorized, await Send(ts, sig, "C-HDR", sender: "Contractor"));
             Assert.Equal(HttpStatusCode.OK, await Send(ts, sig, "C-HDR"));
@@ -895,7 +912,7 @@ public sealed class ApprovalDecideAuthTests
         using var adminHttp = Client(admin);
         await Deploy(adminHttp, spec, adminKey, orgBindings);
         await PostClaim(pubHttp, "/v1/orgs/acme/ingress/Gate/Claim", claimId, 300);
-        return await WaitForRequestId(adminHttp, "/v1/orgs/acme/approvals/pending", adminKey);
+        return await WaitForRequestId(adminHttp, "/v1/orgs/acme/role-tasks/pending", adminKey);
     }
 
     private static async Task<string> ParkedRequestId(string tmp, string spec, string? adminKey, string claimId)
@@ -913,7 +930,7 @@ public sealed class ApprovalDecideAuthTests
         await using var server = await Start(spec, bindings, port, adminPort: null, "deferred", ui: false);
         using var http = Client(port);
         await PostClaim(http, "/v1/ingress/Gate/Claim", claimId, 300);
-        return await WaitForRequestId(http, "/v1/approvals/pending", adminKey);
+        return await WaitForRequestId(http, "/v1/role-tasks/pending", adminKey);
     }
 
     [Fact]
@@ -927,26 +944,26 @@ public sealed class ApprovalDecideAuthTests
             var bindings = Path.Combine(tmp, "orl.toml");
             await File.WriteAllTextAsync(bindings, $"""
                 [server]
-                approval_hmac_secret = "{secret}"
-                approval_role.FinanceLead = "*@finance.corp"
+                role_task_hmac_secret = "{secret}"
+                role_principal.FinanceLead = "*@finance.corp"
                 """);
 
             var webhookBindings = Path.Combine(tmp, "orl-webhook.toml");
             await File.WriteAllTextAsync(webhookBindings, $"""
                 [server]
-                approval_hmac_secret = "{secret}"
-                approval_webhook_url = "http://127.0.0.1:9/notify"
+                role_task_hmac_secret = "{secret}"
+                role_task_webhook_url = "http://127.0.0.1:9/notify"
                 """);
             await Assert.ThrowsAsync<NotSupportedException>(async () => await ApplianceHostBuilder.BuildAsync(new AutoOrgServerOptions
             {
-                SpecPath = spec, BindingsPath = webhookBindings, MockTools = true, ApprovalModeOverride = "webhook",
+                SpecPath = spec, BindingsPath = webhookBindings, MockTools = true, RoleTaskModeOverride = "webhook",
                 ClusterMode = "orleans", OrleansUseLocalhost = true, Port = FreePort()
             }));
 
             var port = FreePort();
             await using var server = await ApplianceHostBuilder.BuildAsync(new AutoOrgServerOptions
             {
-                SpecPath = spec, BindingsPath = bindings, MockTools = true, ApprovalModeOverride = "deferred",
+                SpecPath = spec, BindingsPath = bindings, MockTools = true, RoleTaskModeOverride = "deferred",
                 ClusterMode = "orleans", OrleansUseLocalhost = true,
                 OrleansSiloPort = FreePort(), OrleansGatewayPort = FreePort(),
                 BindHost = "127.0.0.1", Port = port, PodIp = "127.0.0.1",
@@ -955,27 +972,31 @@ public sealed class ApprovalDecideAuthTests
             await server.App.StartAsync();
             using var http = Client(port);
             await PostClaim(http, "/v1/ingress/Gate/Claim", "C-ORL", 300);
-            var requestId = await WaitForRequestId(http, "/v1/approvals/pending");
+            var requestId = await WaitForRequestId(http, "/v1/role-tasks/pending");
             Assert.False(await Paid(http, "/v1/state/Gate/C-ORL"));
 
-            var unsigned = await PostDecide(http, $"/v1/approvals/{requestId}/decide");
+            var unsigned = await PostDecide(http, $"/v1/role-tasks/{requestId}/respond");
             Assert.Equal(HttpStatusCode.Forbidden, unsigned.Status);
 
-            var verifier = new SignedApprovalVerifier("DeferredGate", secret);
+            var verifier = new SignedRoleTaskVerifier("DeferredGate", secret);
+            var approveBody = new Dictionary<string, object?> { ["approved"] = true };
+            var approveSha = RoleTaskCodec.ComputeResponseSha256(
+                new RoleTaskDecl("ApproveClaim", [], "Approve", [new RoleTaskResponseFieldDecl("approved", "Bool", false, null)], new IdentExpr("approved")),
+                approveBody);
             var expiresAt = DateTimeOffset.UtcNow.AddMinutes(5).ToUnixTimeSeconds();
             var body = JsonSerializer.Serialize(new
             {
-                approved = true,
+                response = approveBody,
                 principal = "cfo@finance.corp",
                 expiresAt,
-                signatureHex = verifier.SignGate("C-ORL", "Gate", "C-ORL", "FinanceLead", "C-ORL", requestId, "cfo@finance.corp", true, expiresAt)
+                signatureHex = verifier.Sign("C-ORL", "Gate", "C-ORL", "FinanceLead", "ApproveClaim", "C-ORL", requestId, "cfo@finance.corp", approveSha, expiresAt)
             });
-            var ok = await PostDecide(http, $"/v1/approvals/{requestId}/decide", body: body);
+            var ok = await PostDecide(http, $"/v1/role-tasks/{requestId}/respond", body: body);
             Assert.Equal(HttpStatusCode.OK, ok.Status);
             Assert.True(await Paid(http, "/v1/state/Gate/C-ORL"));
-            Assert.Equal(0, await PendingCount(http, "/v1/approvals/pending", null));
+            Assert.Equal(0, await PendingCount(http, "/v1/role-tasks/pending", null));
 
-            var replay = await PostDecide(http, $"/v1/approvals/{requestId}/decide", body: body);
+            var replay = await PostDecide(http, $"/v1/role-tasks/{requestId}/respond", body: body);
             Assert.Equal(HttpStatusCode.NotFound, replay.Status);
             await server.App.StopAsync();
         }
@@ -995,7 +1016,7 @@ public sealed class ApprovalDecideAuthTests
             SpecPath = spec,
             BindingsPath = bindings,
             MockTools = true,
-            ApprovalModeOverride = mode,
+            RoleTaskModeOverride = mode,
             EnableUi = ui,
             BindHost = bindHost,
             Port = port,
@@ -1015,7 +1036,7 @@ public sealed class ApprovalDecideAuthTests
             RegistryStoreOverride = registry,
             BindingsPath = bindings,
             MockTools = true,
-            ApprovalModeOverride = "deferred",
+            RoleTaskModeOverride = "deferred",
             BindHost = bindHost,
             Port = port,
             AdminPort = adminPort,
@@ -1079,7 +1100,7 @@ public sealed class ApprovalDecideAuthTests
             Assert.True(resp.IsSuccessStatusCode, text);
             var pending = JsonDocument.Parse(text).RootElement.GetProperty("pending");
             if (pending.GetArrayLength() > 0)
-                return pending[0].GetProperty("requestId").GetString()!;
+                return pending[0].GetProperty("taskId").GetString()!;
             await Task.Delay(50);
         }
         throw new TimeoutException($"No pending approval at {path}");
@@ -1113,7 +1134,7 @@ public sealed class ApprovalDecideAuthTests
         string path,
         string? bearer = null,
         string? apiKey = null,
-        string body = """{"approved":true}""")
+        string body = """{"response":{"approved":true}}""")
     {
         using var req = new HttpRequestMessage(HttpMethod.Post, path);
         if (bearer is not null)
@@ -1170,39 +1191,54 @@ public sealed class ApprovalDecideAuthTests
 
 public sealed class DeferredDecideSignatureReservationTests
 {
-    private static DeferredApprovalRecord Gate(string requestId, string key) => new(
-        requestId, "org", "corr", "Gate", key, null, "Lead", "hash",
+    private static readonly OrgSpec MinimalSpec = AorgParser.Parse("""
+        org Org version "1.0.0" {
+          role Lead { sla: 1h on_timeout -> expire }
+          role_task Approve() { prompt: "Approve?" response { approved: Bool } authorizes when approved }
+          actor Gate keyed_by(id: Id) {
+            state { done: Bool = false }
+            on r: Approve from Lead { done = r.approved }
+          }
+        }
+        """);
+
+    private static DeferredRoleTaskRecord Gate(string taskId, string key) => new(
+        taskId, "org", "corr", "Gate", key, "id", "Lead", "Approve", "hash",
+        new Dictionary<string, object?>(), RoleTaskCodec.BuildSchema(MinimalSpec, MinimalSpec.RoleTaskDecls[0]),
         new Dictionary<string, object?>(), DateTimeOffset.UtcNow);
 
     [Fact]
-    public async Task LegacySignature_IsReservedForOneGate_BeforeDelivery()
+    public async Task TaskSignature_IsReservedForOneTask_BeforeDelivery()
     {
-        var store = new InMemoryDeferredApprovalStore();
+        var store = new InMemoryDeferredRoleTaskStore();
         await store.UpsertAsync(Gate("gate-a", "k1"), CancellationToken.None);
         await store.UpsertAsync(Gate("gate-b", "k2"), CancellationToken.None);
-        var inbox = new DeferredApprovalInbox(store, "org");
-        var verifier = new SignedApprovalVerifier("Org", "secret");
-        var sig = verifier.Sign("corr", "Gate", "Lead", "hash", "lead@x", true);
+        var inbox = new DeferredRoleTaskInbox(store, "org");
+        var verifier = new SignedRoleTaskVerifier("Org", "secret");
+        var response = new Dictionary<string, object?> { ["approved"] = true };
+        var respSha = RoleTaskCodec.ComputeResponseSha256(MinimalSpec.RoleTaskDecls[0], response);
+        var exp = DateTimeOffset.UtcNow.AddMinutes(5).ToUnixTimeSeconds();
+        var sig = verifier.Sign("corr", "Gate", "k1", "Lead", "Approve", "hash", "gate-a", "lead@x", respSha, exp);
         var security = new ServerSecurityPolicy(null);
         var deliveringA = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var releaseA = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var delivered = new List<string>();
 
-        Task Submit(DeferredApprovalRecord r, string _, Dictionary<string, object?> __, CancellationToken ___)
+        Task Submit(DeferredRoleTaskRecord r, string _, Dictionary<string, object?> __, CancellationToken ___)
         {
-            lock (delivered) delivered.Add(r.RequestId);
-            if (r.RequestId != "gate-a") return Task.CompletedTask;
+            lock (delivered) delivered.Add(r.TaskId);
+            if (r.TaskId != "gate-a") return Task.CompletedTask;
             deliveringA.TrySetResult();
             return releaseA.Task;
         }
 
-        var decideA = inbox.DecideAsync(Submit, "gate-a", true, "lead@x", "ok", sig, verifier, security,
+        var decideA = inbox.RespondAsync(MinimalSpec, Submit, "gate-a", response, "lead@x", "ok", sig, exp, verifier, security,
             new DefaultHttpContext(), "pod", CancellationToken.None);
         await deliveringA.Task.WaitAsync(TimeSpan.FromSeconds(10));
 
-        var decideB = await inbox.DecideAsync(Submit, "gate-b", true, "lead@x", "ok", sig, verifier, security,
+        var decideB = await inbox.RespondAsync(MinimalSpec, Submit, "gate-b", response, "lead@x", "ok", sig, exp, verifier, security,
             new DefaultHttpContext(), "pod", CancellationToken.None);
-        Assert.Equal(409, Assert.IsAssignableFrom<IStatusCodeHttpResult>(decideB).StatusCode);
+        Assert.Equal(403, Assert.IsAssignableFrom<IStatusCodeHttpResult>(decideB).StatusCode);
 
         releaseA.SetResult();
         await decideA.WaitAsync(TimeSpan.FromSeconds(10));

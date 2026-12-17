@@ -93,10 +93,23 @@ public static partial class OrgModelChecker
         {
             if (message != rule.Message && message != rule.Prerequisite) continue;
             var tuple = new StringBuilder();
-            var decl = ctx.Msgs[message];
+            string FieldType(string fname)
+            {
+                if (ctx.Msgs.TryGetValue(message, out var md))
+                    return md.Fields.First(f => f.Name == fname).TypeName;
+                if (ctx.RoleTaskDecls.TryGetValue(message, out var rt))
+                {
+                    if (fname is "role" or "principal") return "Str";
+                    if (fname == "hash") return "Hash";
+                    if (rt.ResponseFields.FirstOrDefault(f => f.Name == fname) is { } rf) return rf.TypeName;
+                    foreach (var a in ctx.Actors.Values)
+                        if (a.KeyBy?.Name == fname) return a.KeyBy.TypeName;
+                }
+                return "Str";
+            }
             foreach (var field in rule.Matching)
             {
-                var type = decl.Fields.First(f => f.Name == field).TypeName;
+                var type = FieldType(field);
                 var value = OrgValueTypes.Coerce(payload.GetValueOrDefault(field), type);
                 bool valid = type switch
                 {
@@ -133,9 +146,9 @@ public static partial class OrgModelChecker
             case AgentEmitEvent agent:
                 yield return (agent.Emitted.MsgType, agent.Emitted.Payload);
                 break;
-            case ApprovalEvent { Decision: "approve" }:
-                var grant = step.Next.Mailbox[^1];
-                yield return (grant.MsgType, grant.Payload);
+            case RoleTaskEvent { Decision: "respond" }:
+                var respMsg = step.Next.Mailbox[^1];
+                yield return (respMsg.MsgType, respMsg.Payload);
                 break;
         }
         foreach (var effect in step.Outbox ?? [])

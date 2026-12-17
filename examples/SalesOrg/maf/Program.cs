@@ -37,7 +37,7 @@ IOrgToolAdapter[] tools =
 ];
 
 var config = OrgRuntimeConfig.FromBindingsFile(Path.Combine(dir, "bindings", "aorg.dev.toml"), spec);
-var engine = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, config, tools, new SalesVpApprovalHandler(), new SalesExterns());
+var engine = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, config, tools, new SalesVpRoleTaskHandler(), new SalesExterns());
 
 // Seed shared organizational memory
 engine.Memory.SeedKeyValue(SalesOrgNames.Memories.ProductCatalog, "CLOUD-PRO", "Cloud Pro Analytics Seat — $500/unit, instant provisioning, 99.9% SLA.");

@@ -5,16 +5,6 @@ namespace AutoOrg.Verify;
 
 public static partial class OrgModelChecker
 {
-    /// <summary>The runtime's `ApprovalGranted` payload (see ActorStateCodec.Materialize): routed back to the requesting instance.</summary>
-    private static Dictionary<string, object?> BuildApprovalPayload(PendingApproval pending, ActorDecl? actor) =>
-        new(StringComparer.Ordinal)
-        {
-            [actor?.KeyBy?.Name ?? "task_id"] = pending.Key,
-            ["role"] = pending.RoleName,
-            ["payload_hash"] = pending.BoundHash
-        };
-
-
     /// <summary>
     /// Active decision tunables reachable from actor `decide` statements (including `protocol` inner decisions),
     /// ordered deterministically by declaration and evaluation order.
@@ -407,7 +397,9 @@ public static partial class OrgModelChecker
                     AppendMemoryStmt am => CountIdentInExpr(am.EntryExpr, name),
                     CurateMemoryStmt cm => CountIdentInExpr(cm.EntryExpr, name),
                     EmitStmt em => em.Args.Sum(a => CountIdentInExpr(a, name)),
-                    RequestApprovalStmt ra => CountIdentInExpr(ra.RolesExpr, name) + CountIdentInExpr(ra.PayloadHashExpr, name),
+                    AssignRoleTaskStmt rt => rt.Args.Sum(a => CountIdentInExpr(a, name))
+                        + CountIdentInExpr(rt.RolesExpr, name)
+                        + (rt.PayloadHashExpr is null ? 0 : CountIdentInExpr(rt.PayloadHashExpr, name)),
                     IfStmt ifs => CountIdentInExpr(ifs.Condition, name) + CountIdentInStmts(ifs.ThenBranch, name) + CountIdentInStmts(ifs.ElseBranch, name),
                     _ => 0
                 };

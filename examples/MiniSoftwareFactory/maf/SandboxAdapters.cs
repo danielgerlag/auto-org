@@ -137,14 +137,21 @@ public sealed class ProdDeployerTool(DotNetWorkspaceManager workspaces) : IProdD
     }
 }
 
-public sealed class SimulatedTechLeadHandler(DotNetWorkspaceManager workspaces) : IHumanApprovalHandler
+public sealed class SimulatedTechLeadHandler(DotNetWorkspaceManager workspaces) : IRoleTaskHandler
 {
-    public Task<HumanApprovalDecision> RequestApprovalAsync(HumanApprovalRequest request, CancellationToken ct = default)
+    public Task<RoleTaskResponse> AssignRoleTaskAsync(RoleTaskRequest request, CancellationToken ct = default)
     {
         var actualHash = workspaces.ComputeWorkspaceHash(request.CorrelationId);
         bool matches = string.Equals(actualHash, request.BoundHash, StringComparison.OrdinalIgnoreCase);
-        return Task.FromResult(matches
-            ? new HumanApprovalDecision(true, "danielgerlag@microsoft.com", $"Verified cryptographic diff_hash={actualHash} & security posture")
-            : new HumanApprovalDecision(false, "danielgerlag@microsoft.com", "Hash mismatch at human approval gate"));
+        return Task.FromResult(new RoleTaskResponse(
+            new Dictionary<string, object?>
+            {
+                ["approved"] = matches,
+                ["reason"] = matches
+                    ? $"Verified cryptographic diff_hash={actualHash} & security posture"
+                    : "Hash mismatch at role task gate",
+            },
+            "danielgerlag@microsoft.com",
+            matches ? $"Verified diff_hash={actualHash}" : "Hash mismatch"));
     }
 }

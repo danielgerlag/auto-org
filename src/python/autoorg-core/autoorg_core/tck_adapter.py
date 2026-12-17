@@ -15,7 +15,7 @@ from typing import Any, Callable
 from .bindings import load_bindings, validate_bindings_config
 from .bundle import ProofPolicy, verify_bundle_integrity
 from .effects import decode_effect_ledger
-from .ingress import SignedApprovalVerifier
+from .ingress import SignedRoleTaskVerifier
 from .kernel import ActorInstanceState, OrgAclDeniedError, OrgEnvelope, PythonOrgStepKernel
 from .memory_backends import OrgSecurityViolationError, ScopedMemoryBroker
 from .visualizer import build_topology
@@ -75,8 +75,8 @@ def _format_outbox_item(ob: dict[str, Any]) -> dict[str, Any]:
         return {"kind": k, "tool": ob["tool"], "op": ob["op"], "idempotencyKey": ob["idempotency_key"]}
     if k == "emit":
         return {"kind": k, "target": ob["target"], "msgType": ob["msg_type"]}
-    if k == "request_approval":
-        return {"kind": k, "role": ob["role"], "boundHash": ob["bound_hash"]}
+    if k == "assign_role_task":
+        return {"kind": k, "role": ob["role"], "task": ob["task"], "boundHash": ob.get("bound_hash", "")}
     if k == "append_memory":
         return {"kind": k, "memory": ob["memory"], "entry": ob["entry"]}
     if k == "curate_memory":
@@ -175,7 +175,7 @@ def handle_tck_request(
             bpath,
             tools={"LedgerApi": ledger_tool, "LookupApi": lambda op_, ctx, args: "ok"},
             externs={"clamp_bonus": lambda args: max(0, int(args["amount"]))},
-            approval_handler=lambda req: {"approved": True, "principal": "tck", "reason": "ok"},
+            role_task_handler=lambda req: {"timed_out": False, "response": {"approved": True}, "principal": "tck", "reason": "ok"},
             proof_policy=policy,
         ) as eng:
             pre = p["preSwapEnvelope"]
@@ -225,7 +225,7 @@ def handle_tck_request(
             bpath,
             tools={"LedgerApi": ledger_tool, "LookupApi": lambda op_, ctx, args: "ok"},
             externs={"clamp_bonus": lambda args: max(0, int(args["amount"]))},
-            approval_handler=lambda req: {"approved": True, "principal": "tck", "reason": "ok"},
+            role_task_handler=lambda req: {"timed_out": False, "response": {"approved": True}, "principal": "tck", "reason": "ok"},
         ) as eng:
             recovered = eng.recover_pending_outboxes()
             remaining = sum(len(b["effects"]) + len(b["replay_envelopes"]) for e in eng.actor_store.load_all() for b in e.pending_batches)
@@ -286,7 +286,7 @@ def handle_tck_request(
     if op == "verify_crypto":
         mode = p["mode"]
         if mode == "ingress":
-            valid = SignedApprovalVerifier.verify_ingress_signature(
+            valid = SignedRoleTaskVerifier.verify_ingress_signature(
                 secret=p["secret"],
                 method=p["method"],
                 path=p["path"],
@@ -298,9 +298,9 @@ def handle_tck_request(
                 header_value=p["signature"],
             )
             return {"valid": valid}
-        if mode == "approval":
+        if mode == "role_task":
             role = p["roleName"]
-            verifier = SignedApprovalVerifier(
+            verifier = SignedRoleTaskVerifier(
                 p["orgName"],
                 p["secret"],
                 role_principals={role: list(p["allowedPrincipals"])},
@@ -308,10 +308,14 @@ def handle_tck_request(
             ok, _ = verifier.verify({
                 "correlationId": p["correlationId"],
                 "actorName": p["actorName"],
+                "actorKey": p["actorKey"],
                 "roleName": role,
-                "boundHash": p["boundHash"],
+                "taskName": p["taskName"],
+                "boundHash": p.get("boundHash", ""),
+                "taskId": p["taskId"],
                 "principalId": p["principalId"],
-                "approved": bool(p["approved"]),
+                "responseSha256": p["responseSha256"],
+                "expiresAtUnix": p["expiresAtUnix"],
                 "signatureHex": p["signatureHex"],
             })
             return {"valid": ok}
@@ -333,7 +337,7 @@ def handle_tck_request(
             bpath,
             tools={"LedgerApi": ledger_tool, "LookupApi": lambda op_, ctx, args: "ok"},
             externs={"clamp_bonus": lambda args: max(0, int(args["amount"]))},
-            approval_handler=lambda req: {"approved": True, "principal": "tck", "reason": "ok"},
+            role_task_handler=lambda req: {"timed_out": False, "response": {"approved": True}, "principal": "tck", "reason": "ok"},
         ) as eng:
             for eo in p["envelopes"]:
                 eng.submit_external(
@@ -376,7 +380,7 @@ def handle_tck_request(
             bpath,
             tools={"LedgerApi": lambda op_, ctx, args: "ok", "LookupApi": lambda op_, ctx, args: "ok"},
             externs={"clamp_bonus": lambda args: max(0, int(args["amount"]))},
-            approval_handler=lambda req: {"approved": True, "principal": "tck", "reason": "ok"},
+            role_task_handler=lambda req: {"timed_out": False, "response": {"approved": True}, "principal": "tck", "reason": "ok"},
         ) as eng:
             eng.submit_external("R1", "Client", "GateActor", "ContextReady", {"req_id": "R1"}, envelope_id="env-r1-ctx")
             eng.submit_external("R1", "Client", "GateActor", "WorkItem", {"req_id": "R1", "amount": 600, "score": 0.75, "flags": ""}, envelope_id="env-r1-work")

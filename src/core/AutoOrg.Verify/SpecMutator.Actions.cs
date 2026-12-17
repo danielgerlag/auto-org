@@ -50,16 +50,15 @@ public static partial class SpecMutator
                             Unsupported($"No alternate value for parameter '{op.Params[i].Name}' of type '{op.Params[i].TypeName}'.");
                     }
                     break;
-                case RequestApprovalStmt request:
-                    if (on(DropApprovalRequirement) && request.RolesExpr is SetLiteralExpr { Elements.Count: > 1 } roles)
+                case AssignRoleTaskStmt assignTask:
+                    if (on(DropApprovalRequirement) && assignTask.RolesExpr is SetLiteralExpr { Elements.Count: > 1 } roles)
                         foreach (var reduced in RemoveRole(roles))
-                            yield return (DropApprovalRequirement, request with { RolesExpr = reduced });
-                    if (on(ChangeApprovalPayload))
+                            yield return (DropApprovalRequirement, assignTask with { RolesExpr = reduced });
+                    if (on(ChangeApprovalPayload) && assignTask.PayloadHashExpr is { } hash)
                     {
-                        var hash = request.PayloadHashExpr;
                         var type = DeclaredType(hash) ?? (hash is LiteralExpr { Value: int } ? "Int" : "Hash");
-                        foreach (var value in Alternatives(hash, new FieldDecl("payload_hash", type)))
-                            yield return (ChangeApprovalPayload, request with { PayloadHashExpr = value });
+                        foreach (var value in Alternatives(hash, new FieldDecl("hash", type)))
+                            yield return (ChangeApprovalPayload, assignTask with { PayloadHashExpr = value });
                     }
                     break;
                 case EmitStmt emit when on(ChangeRecipient):
@@ -162,7 +161,7 @@ public static partial class SpecMutator
             incoming is MemberExpr && stored is IdentExpr id && actor.StateFields.Any(f => f.Name == id.Name) &&
             (DeclaredType(incoming), DeclaredType(stored)) is ("Int", "Int") or ("Hash", "Hash" or "Str") or ("Str", "Hash");
 
-        private bool Outbox(ActorStmt stmt) => stmt is EmitStmt or RequestApprovalStmt or EscalateStmt
+        private bool Outbox(ActorStmt stmt) => stmt is EmitStmt or AssignRoleTaskStmt or EscalateStmt
             or AppendMemoryStmt or CurateMemoryStmt || IsIrreversible(stmt);
 
         public bool Dependent(ActorStmt first, ActorStmt second)
@@ -174,7 +173,7 @@ public static partial class SpecMutator
             {
                 LetCallStmt call when IsIrreversible(call) => call.Args,
                 EmitStmt emit => emit.Args,
-                RequestApprovalStmt request => [request.RolesExpr, request.PayloadHashExpr],
+                AssignRoleTaskStmt rt => rt.Args.Append(rt.RolesExpr).Concat(rt.PayloadHashExpr is null ? [] : [rt.PayloadHashExpr]).ToList(),
                 AppendMemoryStmt append => [append.EntryExpr],
                 CurateMemoryStmt curate => [curate.EntryExpr],
                 _ => []

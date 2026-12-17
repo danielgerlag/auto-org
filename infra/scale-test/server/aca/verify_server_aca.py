@@ -131,7 +131,7 @@ def approve_order(base_url: str, order_id: str, org_id: str | None = None, admin
     """Approve a parked FinanceLead gate via the signed approvals endpoint.
 
     `ApprovalGranted` is rejected on `/v1/ingress`. Deferred mode records the gate in
-    `GET /v1/approvals/pending` (admin auth) and accepts `POST /v1/approvals/{id}/decide`
+    `GET /v1/role-tasks/pending` (admin auth) and accepts `POST /v1/role-tasks/{id}/respond`
     when the request carries the admin API key. This stack sets no approval HMAC
     secret and no JWT issuer, so decide requires that key.
     """
@@ -156,7 +156,7 @@ def approve_order(base_url: str, order_id: str, org_id: str | None = None, admin
         raise AssertionError(f"No parked FinanceLead approval for {order_id}")
     req_id = quote(str(match["requestId"]), safe="")
     decided = must_json(
-        f"{base_url}{prefix}/approvals/{req_id}/decide",
+        f"{base_url}{prefix}/approvals/{req_id}/respond",
         {"approved": True, "principal": "finance-lead@scale-test", "reason": "scale-test approval"},
         admin=True,
     )
@@ -167,7 +167,7 @@ def replay_resolved_approval(base_url: str, request_id: str, org_id: str | None 
     """Replay a decide that already removed the gate. The actor committed on the first call."""
     prefix = f"/v1/orgs/{org_id}" if org_id else "/v1"
     code, data = http_json(
-        f"{base_url}{prefix}/approvals/{quote(request_id, safe='')}/decide",
+        f"{base_url}{prefix}/approvals/{quote(request_id, safe='')}/respond",
         {"approved": True, "principal": "finance-lead@scale-test", "reason": "scale-test replay"},
         admin=True,
     )

@@ -76,9 +76,22 @@ public sealed record DecisionDecl(
 
 public sealed record RoleDecl(
     string Name,
-    string TimeoutAction, // "default_reject" | "escalate"
+    string TimeoutAction, // "expire" | "escalate"
     string? EscalateTarget,
     string? SlaDuration = null);
+
+public sealed record RoleTaskResponseFieldDecl(
+    string Name,
+    string TypeName,
+    bool IsOptional = false,
+    Expr? DefaultValue = null);
+
+public sealed record RoleTaskDecl(
+    string Name,
+    IReadOnlyList<FieldDecl> Params,
+    string Prompt,
+    IReadOnlyList<RoleTaskResponseFieldDecl> ResponseFields,
+    Expr? AuthorizesWhen = null);
 
 public sealed record StateFieldDecl(string Name, string TypeName, Expr DefaultValue);
 
@@ -93,7 +106,7 @@ public sealed record StateFieldDecl(string Name, string TypeName, Expr DefaultVa
 [JsonDerivedType(typeof(AppendMemoryStmt), "append_memory")]
 [JsonDerivedType(typeof(CurateMemoryStmt), "curate_memory")]
 [JsonDerivedType(typeof(EmitStmt), "emit")]
-[JsonDerivedType(typeof(RequestApprovalStmt), "request_approval")]
+[JsonDerivedType(typeof(AssignRoleTaskStmt), "assign_role_task")]
 [JsonDerivedType(typeof(EscalateStmt), "escalate")]
 [JsonDerivedType(typeof(IfStmt), "if")]
 [JsonDerivedType(typeof(ScheduleTimerStmt), "schedule_timer")]
@@ -111,7 +124,11 @@ public sealed record LetCallStmt(string? VarName, string ToolName, string OpName
 public sealed record AppendMemoryStmt(string MemoryName, Expr EntryExpr) : ActorStmt;
 public sealed record CurateMemoryStmt(string MemoryName, Expr EntryExpr) : ActorStmt;
 public sealed record EmitStmt(string MsgType, IReadOnlyList<Expr> Args, IReadOnlyList<string> Targets) : ActorStmt;
-public sealed record RequestApprovalStmt(Expr RolesExpr, Expr PayloadHashExpr) : ActorStmt;
+public sealed record AssignRoleTaskStmt(
+    string TaskName,
+    IReadOnlyList<Expr> Args,
+    Expr RolesExpr,
+    Expr? PayloadHashExpr = null) : ActorStmt;
 public sealed record EscalateStmt(string RoleName, string Reason) : ActorStmt;
 public sealed record IfStmt(Expr Condition, IReadOnlyList<ActorStmt> ThenBranch, IReadOnlyList<ActorStmt> ElseBranch) : ActorStmt;
 public sealed record ScheduleTimerStmt(string TimerName, string AfterDuration, string? EveryDuration = null) : ActorStmt;
@@ -366,8 +383,8 @@ public sealed record WorldDecl(
     IReadOnlyList<WorldProfileDecl> Profiles,
     double JudgeLatencyMeanMs = 120.0,
     double JudgeLatencyStdMs = 30.0,
-    IReadOnlyDictionary<string, double>? ApprovalRates = null,
-    double ApprovalLatencyMeanMin = 15.0);
+    IReadOnlyDictionary<string, double>? RoleTaskRates = null,
+    double RoleTaskLatencyMeanMin = 15.0);
 
 public sealed record ActorFieldMigration(
     string Kind, // "map" | "init" | "drop"
@@ -405,13 +422,16 @@ public sealed record OrgSpec(
     IReadOnlyList<BudgetDecl>? BudgetDecls = null,
     IReadOnlyList<DomainDecl>? DomainDecls = null,
     IReadOnlyList<WorldDecl>? WorldDecls = null,
-    IReadOnlyList<MigrateDecl>? MigrateDecls = null)
+    IReadOnlyList<MigrateDecl>? MigrateDecls = null,
+    IReadOnlyList<RoleTaskDecl>? RoleTasks = null)
 {
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public AssuranceDecl? Assurance { get; init; }
 
     [JsonIgnore]
     public IReadOnlyList<ExternFnDecl> ExternFunctions => ExternFns ?? [];
+    [JsonIgnore]
+    public IReadOnlyList<RoleTaskDecl> RoleTaskDecls => RoleTasks ?? [];
     [JsonIgnore]
     public IReadOnlyList<SkillDecl> SkillDecls => Skills ?? [];
     [JsonIgnore]

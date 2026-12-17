@@ -227,7 +227,7 @@ public static partial class OrgModelChecker
         static string Set(IEnumerable<string> items) => "{" + string.Join(", ", items.OrderBy(x => x, StringComparer.Ordinal)) + "}";
         var globals = new Dictionary<string, string>(StringComparer.Ordinal)
         {
-            ["approvals"] = Set(ws.Approvals.Select(a => $"{a.RoleName}@{a.ActorName}[{a.Key}]#{a.BoundHash}")),
+            ["roleTasks"] = Set(ws.RoleTasks.Select(a => $"{a.RoleName}@{a.ActorName}[{a.Key}].{a.TaskName}#{a.BoundHash}")),
             ["escalated"] = Set(ws.Escalations.Select(e => $"{e.Role}:{e.Key}")),
             ["timers"] = Set(ws.ActiveTimers.Select(t => $"{t.ActorName}[{t.Key}].{t.Name}{(t.IsRepeating ? "*" : "")}")),
             ["reminders"] = Set(ws.ActiveReminders.Select(t => $"{t.ActorName}[{t.Key}].{t.Name}{(t.IsRepeating ? "*" : "")}")),

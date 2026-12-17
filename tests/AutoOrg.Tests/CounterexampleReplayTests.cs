@@ -138,7 +138,7 @@ public sealed class CounterexampleReplayTests
             Step("Gate[C1]", "d", new TickEvent("Gate", "C1", "poll", true, false, [], TurnOutcome.Dropped)),
             Step("Agent:A", "e", new AgentEmitEvent("A", inbound, Msg("A", "External", "Out", ("id", "C1")), 1, 0.5, true)),
             Step("Agent:A", "f", new AgentEscalateEvent("A", inbound, 2, null, "budget:Cap")),
-            Step("Role:Lead", "g", new ApprovalEvent("Lead", "Gate", "C1", "C1", "escalate", "Boss")),
+            Step("Role:Lead", "g", new RoleTaskEvent("Lead", "Gate", "C1", "Approve", "C1", "escalate", "Boss")),
             new VerificationStep("legacy", "no event", "s"),
         ];
         var scenario = new CounterexampleScenario("Org", "V", "P", "TemporalLiveness", steps, "/specs/org.aorg", "abc", "org Org {}", 3);
@@ -167,14 +167,14 @@ public sealed class CounterexampleReplayTests
         Assert.True(((TickEvent)back.Steps[3].Event!).IsReminder);
         Assert.True(((AgentEmitEvent)back.Steps[4].Event!).ActivationContinues);
         Assert.Null(((AgentEscalateEvent)back.Steps[5].Event!).Role);
-        Assert.Equal("Boss", ((ApprovalEvent)back.Steps[6].Event!).EscalatedTo);
+        Assert.Equal("Boss", ((RoleTaskEvent)back.Steps[6].Event!).EscalatedTo);
     }
 
     private const string GateSource = """
         org ReplayGate version "0.1.0" {
           msg Claim(claim_id: Id, note: Str)
-          msg ApprovalGranted(claim_id: Id, role: Str, payload_hash: Hash)
-          role Lead { sla: 8h on_timeout -> default_reject }
+          role_task ApproveClaim(claim_id: Id) { prompt: "Approve?" response { approved: Bool } authorizes when approved }
+          role Lead { sla: 8h on_timeout -> expire }
           judge Screen(note: Str) {
             model: decision_tier("fast")
             questions {
@@ -190,12 +190,13 @@ public sealed class CounterexampleReplayTests
               let j = judge Screen(c.note)
               if j.risky >= 0.5 {
                 risky = true
-                request_approval {Lead} on_hash claim_id
+                assign ApproveClaim(claim_id) -> {Lead} on_hash claim_id
               } else {
                 paid = true
               }
             }
-            on sig: ApprovalGranted from Lead {
+            on sig: ApproveClaim from Lead {
+              require sig.approved
               paid = true
             }
           }
@@ -211,14 +212,15 @@ public sealed class CounterexampleReplayTests
     private static CounterexampleScenario GateScenario(string decision)
     {
         var claim = Msg("Client", "Gate", "Claim", ("claim_id", "C1"), ("note", "n"));
-        var granted = Msg("Lead", "Gate", "ApprovalGranted", ("claim_id", "C1"), ("role", "Lead"), ("payload_hash", "C1"));
+        var granted = Msg("Lead", "Gate", "ApproveClaim", ("claim_id", "C1"), ("role", "Lead"), ("principal", "role:Lead"), ("hash", "C1"), ("approved", true));
         var judged = new Dictionary<string, object?> { ["status"] = "Ok", ["risky"] = 0.9 };
+        var resp = decision == "respond" ? new Dictionary<string, object?> { ["approved"] = true } : null;
         List<VerificationStep> steps =
         [
             Step("World:Client", "emit Claim", new WorldInputEvent("Client", claim)),
             Step("Gate[C1]", "on Claim", new ActorTurnEvent("Gate", "C1", claim, [new EffectResult("judge", "Screen", judged)], TurnOutcome.Committed)),
-            Step("Role:Lead", decision, new ApprovalEvent("Lead", "Gate", "C1", "C1", decision, null)),
-            Step("Gate[C1]", "on ApprovalGranted", new ActorTurnEvent("Gate", "C1", granted, [], TurnOutcome.Committed)),
+            Step("Role:Lead", decision, new RoleTaskEvent("Lead", "Gate", "C1", "ApproveClaim", "C1", decision, null, resp)),
+            Step("Gate[C1]", "on ApproveClaim", new ActorTurnEvent("Gate", "C1", granted, [], TurnOutcome.Committed)),
         ];
         return new CounterexampleScenario("ReplayGate", "GateProof", "RiskyNeverPaid", "SafetyInvariant", steps);
     }
@@ -228,12 +230,12 @@ public sealed class CounterexampleReplayTests
     {
         var spec = AorgParser.Parse(GateSource);
 
-        var approved = await CounterexampleReplayer.ReplayAsync(spec, GateScenario("approve"));
+        var approved = await CounterexampleReplayer.ReplayAsync(spec, GateScenario("respond"));
         Assert.True(approved.Reproduced, approved.Describe());
         Assert.Empty(approved.UnmatchedTraceSteps);
         Assert.Contains(approved.Log, e => e.Kind == "effect" && e.Detail.Contains("judge Screen"));
 
-        var rejected = await CounterexampleReplayer.ReplayAsync(spec, GateScenario("reject"));
+        var rejected = await CounterexampleReplayer.ReplayAsync(spec, GateScenario("expire"));
         Assert.Equal(ReplayVerdict.NotReproduced, rejected.Verdict);
         Assert.Equal([4], rejected.UnmatchedTraceSteps);
     }
@@ -288,7 +290,7 @@ public sealed class CounterexampleReplayTests
         org JobDesk version "1.0" {
           msg Job(priority: Int, job_id: Id)
           msg Result(job_id: Id, ok: Bool)
-          role Ops { sla: 1h on_timeout -> default_reject }
+          role Ops { sla: 1h on_timeout -> expire }
           agent Worker {
             harness { model: tier("m"), max_turns: 3 }
             memory_groups: []
@@ -404,15 +406,16 @@ public sealed class CounterexampleReplayTests
     private const string LateApprovalSource = """
         org LateApproval version "1.0" {
           msg Go(id: Id, n: Int)
-          role R { sla: 1h on_timeout -> default_reject }
+          role_task Approve(id: Id) { prompt: "Approve?" response { approved: Bool } authorizes when approved }
+          role R { sla: 1h on_timeout -> expire }
           actor A keyed_by(id: Id) {
             state { c: Int = 0 f: Bool = false }
             on m: Go from Client {
               require !f
               c = c + 1
-              request_approval {R} on_hash "H1"
+              assign Approve(id) -> {R} on_hash "H1"
             }
-            on sig: ApprovalGranted from R { f = true }
+            on sig: Approve from R { require sig.approved f = true }
           }
           verify V {
             bounds { Id: {"K1"} n: {1, 2} MaxAgentSteps: {0} }
@@ -428,15 +431,15 @@ public sealed class CounterexampleReplayTests
         // The role approves only after Go(2) was handled; approving inside Go(1)'s cascade would block Go(2).
         var go1 = Msg("Client", "A", "Go", ("id", "K1"), ("n", 1));
         var go2 = Msg("Client", "A", "Go", ("id", "K1"), ("n", 2));
-        var granted = Msg("R", "A", "ApprovalGranted", ("id", "K1"), ("role", "R"), ("payload_hash", "H1"));
+        var granted = Msg("R", "A", "Approve", ("id", "K1"), ("role", "R"), ("principal", "role:R"), ("hash", "H1"), ("approved", true));
         List<VerificationStep> steps =
         [
             Step("World:Client", "emit Go(1)", new WorldInputEvent("Client", go1)),
             Step("World:Client", "emit Go(2)", new WorldInputEvent("Client", go2)),
             Step("A[K1]", "on Go(1)", new ActorTurnEvent("A", "K1", go1, [], TurnOutcome.Committed)),
             Step("A[K1]", "on Go(2)", new ActorTurnEvent("A", "K1", go2, [], TurnOutcome.Committed)),
-            Step("Role:R", "approve", new ApprovalEvent("R", "A", "K1", "H1", "approve", null)),
-            Step("A[K1]", "on ApprovalGranted", new ActorTurnEvent("A", "K1", granted, [], TurnOutcome.Committed)),
+            Step("Role:R", "respond", new RoleTaskEvent("R", "A", "K1", "Approve", "H1", "respond", null, new Dictionary<string, object?> { ["approved"] = true })),
+            Step("A[K1]", "on Approve", new ActorTurnEvent("A", "K1", granted, [], TurnOutcome.Committed)),
         ];
         var scenario = new CounterexampleScenario("LateApproval", "V", "GrantedOnce", "SafetyInvariant", steps);
 
@@ -651,7 +654,7 @@ public sealed class CounterexampleReplayTests
             org BudgetTiming version "1.0" {
               msg Job(id: Id, n: Int)
               msg Out(id: Id)
-              role Ops { sla: 1h on_timeout -> default_reject }
+              role Ops { sla: 1h on_timeout -> expire }
               budget Cap { max_tokens_per_correlation: 1000 on_exceeded: escalate(Ops) }
               agent Worker {
                 harness { model: tier("m"), max_turns: 5 }
@@ -706,7 +709,7 @@ public sealed class CounterexampleReplayTests
             org StepCapTiming version "1.0" {
               msg Job(id: Id, n: Int)
               msg Out(id: Id)
-              role Ops { sla: 1h on_timeout -> default_reject }
+              role Ops { sla: 1h on_timeout -> expire }
               agent Worker {
                 harness { model: tier("m"), max_turns: 5 }
                 memory_groups: []
@@ -756,7 +759,7 @@ public sealed class CounterexampleReplayTests
               msg Go(id: Id)
               msg Bad(id: Id)
               msg Good(id: Id)
-              role R { sla: 1h on_timeout -> default_reject }
+              role R { sla: 1h on_timeout -> expire }
               actor A keyed_by(id: Id) {
                 state { done: Bool = false }
                 on g: Go from Env {
@@ -963,7 +966,7 @@ public sealed class CounterexampleReplayTests
             org ContAgent version "1.0" {
               msg Job(id: Id)
               msg Out(id: Id, seq: Int)
-              role Ops { sla: 1h on_timeout -> default_reject }
+              role Ops { sla: 1h on_timeout -> expire }
               budget Cap { max_tokens_per_correlation: 1000 on_exceeded: escalate(Ops) }
               agent Worker {
                 harness { model: tier("m"), max_turns: 5 }

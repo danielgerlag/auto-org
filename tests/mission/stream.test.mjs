@@ -11,12 +11,12 @@ test('a burst of telemetry and decisions only invalidates affected inbox panels 
     { delay: 350, key: frame => inboxEventKey(frame, 'north', api) });
   for (let i = 0; i < 10000; i++) {
     receive({ eventType: 'flight', payload: { data: { eventKind: 'ACTOR_TURN' } } });
-    receive({ eventType: 'approval_pending', orgId: i % 2 ? 'north' : 'west' });
+    receive({ eventType: 'role_task_pending', orgId: i % 2 ? 'north' : 'west' });
     receive({ eventType: 'ingress_queue', orgId: 'north' });
   }
   t.mock.timers.tick(350);
-  assert.deepEqual(batches, [[{ eventType: 'approval_pending', orgId: 'west' },
-    { eventType: 'ingress_queue', orgId: 'north' }, { eventType: 'approval_pending', orgId: 'north' }]]);
+  assert.deepEqual(batches, [[{ eventType: 'role_task_pending', orgId: 'west' },
+    { eventType: 'ingress_queue', orgId: 'north' }, { eventType: 'role_task_pending', orgId: 'north' }]]);
 });
 
 test('map coalesces repeated route pulses and status while preserving distinct flight events', t => {

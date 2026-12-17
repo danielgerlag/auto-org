@@ -18,7 +18,7 @@ def lit(value):
 def contracts():
     args = [ident("arg"), ident("amount")]
     call = {"$type": "let_call", "toolName": "Tool", "opName": "op", "args": args}
-    request = {"$type": "request_approval", "rolesExpr": ident("Role"),
+    request = {"$type": "assign_role_task", "taskName": "ApproveOp", "contextArgs": [], "rolesExpr": ident("Role"),
                "payloadHashExpr": {"$type": "call", "funcName": "effect_hash", "args": [lit("Tool.op"), *args]}}
     approval = {"$type": "call", "funcName": "approved_by", "args": [ident("Role"), *args]}
     predicate = {"$type": "binary", "op": "implies",
@@ -29,9 +29,12 @@ def contracts():
     actor = {"name": "Actor", "keyBy": key,
              "stateFields": [{"name": "amount", "typeName": "Int", "defaultValue": lit(101)}],
              "handlers": [{"msgType": msg, "paramName": "m", "allowedSources": ["*"], "body": body}
-                          for msg, body in [("Request", [request]), ("Direct", [call]), ("ApprovalGranted", [call])]]}
+                          for msg, body in [("Request", [request]), ("Direct", [call]), ("ApproveOp", [call])]]}
+    role_task = {"name": "ApproveOp", "contextParams": [], "prompt": "Approve?",
+                 "responseFields": [{"name": "approved", "typeName": "Bool", "optional": False, "defaultValue": None}],
+                 "authorizesWhen": ident("approved")}
     return {"ir": {"name": "Effects", "actors": [actor], "messages": [], "judges": [], "agents": [],
-                   "roles": [{"name": "Role"}], "decisions": [],
+                   "roles": [{"name": "Role", "timeoutAction": "expire"}], "roleTasks": [role_task], "decisions": [],
                    "tools": [{"name": "Tool", "effect": "ExternalIrreversible",
                               "opDecls": [{"name": "op", "params": [key, {"name": "amount", "typeName": "Int"}]}]}],
                    "verifications": [{"name": "Safety", "effects": [
@@ -39,7 +42,7 @@ def contracts():
 
 
 def turn(kernel, state, msg="Direct", *, sender="Role", key="T1", envelope_id="e", **payload):
-    env = OrgEnvelope(envelope_id, "corr", sender, "Actor", msg, {"arg": key, "role": "Role"} | payload)
+    env = OrgEnvelope(envelope_id, "corr", sender, "Actor", msg, {"arg": key, "role": "Role", "approved": True} | payload)
     return kernel.begin_turn("Actor", key, state, env).advance()
 
 
@@ -71,17 +74,17 @@ def test_tck_prior_gate_exact_grant_and_consumption():
     def step(msg, state, env_id):
         request = {"bundle": bundle, "actorName": "Actor", "key": "T1", "state": state,
                    "envelope": {"envelopeId": env_id, "correlationId": "c", "sender": "Role", "target": "Actor",
-                                "msgType": msg, "payload": {"arg": "T1", "role": "Role", "payload_hash": digest}}}
+                                "msgType": msg, "payload": {"arg": "T1", "role": "Role", "hash": digest, "approved": True}}}
         return handle_tck_request("step_turn", request, runtime_name="python")
     digest = "5378b778d4c21ae8873a7cbc2a28da4f8872687ba4abc6451287904e0718c298"
-    assert step("ApprovalGranted", None, "bad")["errorCode"] == "EFFECT_VIOLATION"
+    assert step("ApproveOp", None, "bad")["errorCode"] == "EFFECT_VIOLATION"
     request = step("Request", None, "req")
     assert request["outbox"][0]["boundHash"] == digest
-    assert request["state"]["effectLedger"] == [f"gate:Role:{digest}"]
-    paid = step("ApprovalGranted", request["state"], "ok")
+    assert request["state"]["effectLedger"] == [f"gate:Role:ApproveOp:{digest}"]
+    paid = step("ApproveOp", request["state"], "ok")
     assert paid["outbox"][0]["kind"] == "irreversible_tool"
     assert not paid["state"].get("effectLedger")
-    assert step("ApprovalGranted", paid["state"], "replay")["errorCode"] == "EFFECT_VIOLATION"
+    assert step("ApproveOp", paid["state"], "replay")["errorCode"] == "EFFECT_VIOLATION"
 
 
 def test_only_matching_current_grant_can_authorize_the_actual_intent():
@@ -89,17 +92,17 @@ def test_only_matching_current_grant_can_authorize_the_actual_intent():
     state = kernel.create_initial_state("Actor")
     pending = turn(kernel, state, "Request", envelope_id="req")["state"]
     digest = effect_hash("Tool.op", "T1", 101)
-    pending.fields.update(approved=True, Role="Other", payload_hash=digest)
-    rejected(turn(kernel, pending, "Direct", payload_hash=digest))
-    for mismatch in ({"arg": "other"}, {"sender": "Other"}, {"role": "Other"},
-                     {"payload_hash": effect_hash("Tool.other", "T1", 101)}):
-        rejected(turn(kernel, pending, "ApprovalGranted", **({"payload_hash": digest} | mismatch)))
+    pending.fields.update(approved=True, Role="Other", hash=digest)
+    rejected(turn(kernel, pending, "Direct", hash=digest))
+    for mismatch in ({"arg": "other"}, {"sender": "Other"}, {"role": "Other"}, {"approved": False},
+                     {"hash": effect_hash("Tool.other", "T1", 101)}):
+        rejected(turn(kernel, pending, "ApproveOp", **({"hash": digest} | mismatch)))
     pending.fields["amount"] = 102
-    rejected(turn(kernel, pending, "ApprovalGranted", payload_hash=digest))
+    rejected(turn(kernel, pending, "ApproveOp", hash=digest))
     pending.fields["amount"] = 101
-    committed = turn(kernel, pending, "ApprovalGranted", payload_hash=digest)["state"]
+    committed = turn(kernel, pending, "ApproveOp", hash=digest)["state"]
     assert committed.effect_ledger == {"once:Tool.op"}
-    assert pending.effect_ledger == {f"gate:Role:{digest}"}
+    assert pending.effect_ledger == {f"gate:Role:ApproveOp:{digest}"}
     assert not state.effect_ledger
 
 
@@ -110,10 +113,10 @@ def test_request_in_grant_turn_is_not_prior_authorization():
     kernel = PythonOrgStepKernel(bundle)
     state = kernel.create_initial_state("Actor")
     digest = effect_hash("Tool.op", "T1", 101)
-    rejected(turn(kernel, state, "ApprovalGranted", payload_hash=digest))
+    rejected(turn(kernel, state, "ApproveOp", hash=digest))
     pending = turn(kernel, state, "Request", envelope_id="request")["state"]
-    paid = turn(kernel, pending, "ApprovalGranted", payload_hash=digest)
-    assert paid["state"].effect_ledger == {f"gate:Role:{digest}", "once:Tool.op"}
+    paid = turn(kernel, pending, "ApproveOp", hash=digest)
+    assert paid["state"].effect_ledger == {f"gate:Role:ApproveOp:{digest}", "once:Tool.op"}
 
 
 def test_once_per_call_and_instance_not_per_declaration_or_envelope():
@@ -189,12 +192,12 @@ def test_invalid_contracts_are_rejected_before_any_turn(invalid):
     elif invalid == "agent":
         ir["agents"].append({"name": "Agent", "tools": [{"toolName": "Tool", "allowedOps": []}]})
     elif invalid == "world":
-        block["externalEmits"] = [{"msgType": "ApprovalGranted"}]
+        block["externalEmits"] = [{"msgType": "ApproveOp"}]
     elif invalid == "agent_emit":
-        ir["agents"].append({"name": "Agent", "emits": [{"msgType": "ApprovalGranted"}]})
+        ir["agents"].append({"name": "Agent", "emits": [{"msgType": "ApproveOp"}]})
     elif invalid == "actor_emit":
         actor["handlers"][0]["body"].append({"$type": "if", "thenBranch": [], "elseBranch": [
-            {"$type": "emit", "msgType": "ApprovalGranted"}]})
+            {"$type": "emit", "msgType": "ApproveOp"}]})
     elif invalid == "params":
         block["effects"][0]["arguments"].reverse()
     elif invalid == "stateless":

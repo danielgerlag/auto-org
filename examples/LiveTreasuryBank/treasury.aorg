@@ -15,7 +15,14 @@ org LiveTreasuryBank version "1.0.0" {
   msg TransferRequested(transfer_id: Id, from_account: Str, to_account: Str, amount_usd: Int, memo: Str)
   msg TransferReviewRequest(transfer_id: Id, from_account: Str, to_account: Str, amount_usd: Int, memo: Str)
   msg RiskAssessment(transfer_id: Id, risk_score: Int, summary: Str)
-  msg ApprovalGranted(transfer_id: Id, role: Str, payload_hash: Hash)
+  role_task ApproveTransfer(transfer_id: Id, amount_usd: Int) {
+    prompt: "Approve high-value or high-risk treasury transfer"
+    response {
+      approved: Bool
+      optional reason: Str = ""
+    }
+    authorizes when approved
+  }
   msg TransferOutcome(transfer_id: Id, status: Str, detail: Str)
 
   // --- Shared MCP Tool Surfaces (all bound to http://127.0.0.1:3000/mcp in bindings/aorg.dev.toml) ---
@@ -59,7 +66,7 @@ org LiveTreasuryBank version "1.0.0" {
 
   // Human authority role for gated transfers; if unanswered past SLA, fails closed (reject).
   role FinanceController {
-    sla: 4h on_timeout -> default_reject
+    sla: 4h on_timeout -> expire
   }
 
   // --- Generative Risk Analyst Agent ---
@@ -137,22 +144,28 @@ org LiveTreasuryBank version "1.0.0" {
         call BankSettlement.execute_transfer(transfer_id, from_acct, to_acct, amount, memo)
         emit TransferOutcome(transfer_id, "SETTLED", r.summary) -> External
       } else {
-        // Park the transfer for FinanceController; in `deferred` mode this appears in GET /v1/approvals/pending.
+        // Park the transfer for FinanceController; in `deferred` mode this appears in GET /v1/role-tasks/pending.
         pending_hash = transfer_id
         let ack = call BankBoard.set_status(transfer_id, "AWAITING_APPROVAL", r.summary)
-        request_approval {FinanceController} on_hash transfer_id
+        assign ApproveTransfer(transfer_id, amount) -> {FinanceController} on_hash transfer_id
       }
     }
 
-    // Step 3 (Gated path): Human Approval — verify payload_hash matches the parked transfer,
+    // Step 3 (Gated path): Role sign-off — verify hash matches the parked transfer,
     // mark approved + settled, and flush BankSettlement.execute_transfer via the post-commit outbox.
-    on g: ApprovalGranted from FinanceController {
-      require reviewed && !settled && !rejected && g.payload_hash == pending_hash
-      approved = true
-      settled = true
-      let ack = call BankBoard.set_status(transfer_id, "APPROVED_SETTLING", "Approved by FinanceController")
-      call BankSettlement.execute_transfer(transfer_id, from_acct, to_acct, amount, memo)
-      emit TransferOutcome(transfer_id, "SETTLED", "Approved by FinanceController") -> External
+    on g: ApproveTransfer from FinanceController {
+      require reviewed && !settled && !rejected && g.hash == pending_hash
+      if g.approved {
+        approved = true
+        settled = true
+        let ack = call BankBoard.set_status(transfer_id, "APPROVED_SETTLING", "Approved by FinanceController")
+        call BankSettlement.execute_transfer(transfer_id, from_acct, to_acct, amount, memo)
+        emit TransferOutcome(transfer_id, "SETTLED", "Approved by FinanceController") -> External
+      } else {
+        rejected = true
+        let ack = call BankBoard.set_status(transfer_id, "REJECTED", "Rejected by FinanceController")
+        emit TransferOutcome(transfer_id, "REJECTED", "Rejected by FinanceController") -> External
+      }
     }
   }
 

@@ -14,7 +14,7 @@ _MESSAGE_TYPES = {"Id", "Int", "Float", "Double", "Decimal", "Int64", "Bool", "S
 _MONITOR_SCALARS = {"Id", "Str", "Hash", "Bool", "Int", "Float"}
 _STATEMENTS = {
     "require", "assign", "if", "let_decide", "let_judge", "let_extern", "let_call", "emit", "stash_until",
-    "request_approval", "append_memory", "curate_memory", "escalate", "schedule_timer", "cancel_timer",
+    "assign_role_task", "append_memory", "curate_memory", "escalate", "schedule_timer", "cancel_timer",
     "schedule_reminder", "cancel_reminder",
 }
 

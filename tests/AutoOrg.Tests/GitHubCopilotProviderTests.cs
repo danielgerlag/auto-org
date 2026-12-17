@@ -17,7 +17,7 @@ public sealed class GitHubCopilotProviderTests
         org DirectCopilot version "1.0" {
           msg Task(id: Id)
           msg Done(id: Id)
-          role Lead { sla: 1h on_timeout -> default_reject }
+          role Lead { sla: 1h on_timeout -> expire }
           agent Worker {
             harness { model: tier("chat"), max_turns: 2 }
             tools: []

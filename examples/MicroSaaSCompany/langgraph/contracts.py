@@ -16,6 +16,9 @@ class MicroSaaSCompanyNames:
     class Roles:
         TechLead = "TechLead"
         Founder = "Founder"
+    class RoleTasks:
+        ApproveRelease = "ApproveRelease"
+        ApproveSpend = "ApproveSpend"
     class Memories:
         CustomerPiiStore = "CustomerPiiStore"
         ProductKnowledge = "ProductKnowledge"
@@ -78,16 +81,25 @@ class BudgetDecision(TypedDict):
     amount_usd: int
     note: str
 
-class ApprovalGranted(TypedDict):
-    ticket_id: str
-    role: str
-    payload_hash: str
-
 class CompanyOutcome(TypedDict):
     ticket_id: str
     department: str
     status: str
     detail: str
+
+class ApproveReleaseContext(TypedDict):
+    ticket_id: str
+    build_hash: str
+
+class ApproveReleaseResponse(TypedDict):
+    approved: bool
+
+class ApproveSpendContext(TypedDict):
+    ticket_id: str
+    kind: str
+
+class ApproveSpendResponse(TypedDict):
+    approved: bool
 
 class CodeWorkspaceTool(Protocol):
     async def read_roadmap(self, ctx: OrgCallContext) -> str: ...

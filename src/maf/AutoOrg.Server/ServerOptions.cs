@@ -70,7 +70,7 @@ public sealed record AutoOrgServerOptions
     public bool EnableUi { get; init; }
     public bool Watch { get; init; }
     public bool MockTools { get; init; }
-    public string? ApprovalModeOverride { get; init; } = Environment.GetEnvironmentVariable("AORG_APPROVALS"); // "interactive" | "auto" | "deferred" | "webhook"
+    public string? RoleTaskModeOverride { get; init; } = Environment.GetEnvironmentVariable("AORG_ROLE_TASKS"); // "interactive" | "auto" | "deferred" | "webhook"
     public string? IngressInboxOverride { get; init; } = Environment.GetEnvironmentVariable("AORG_INGRESS_INBOX"); // "off" | "on" | "auto"
     public string? IngressModeOverride { get; init; } = Environment.GetEnvironmentVariable("AORG_INGRESS_MODE"); // "sync" | "async"
     public string? LogLevel { get; init; } = Environment.GetEnvironmentVariable("AORG_LOG_LEVEL");
@@ -163,7 +163,7 @@ public sealed record AutoOrgServerOptions
             Watch = string.Equals(Environment.GetEnvironmentVariable("AORG_WATCH"), "true", StringComparison.OrdinalIgnoreCase),
             MockTools = string.Equals(Environment.GetEnvironmentVariable("AORG_MOCK_TOOLS"), "true", StringComparison.OrdinalIgnoreCase),
             OrleansUseLocalhost = string.Equals(Environment.GetEnvironmentVariable("AORG_ORLEANS_LOCALHOST"), "true", StringComparison.OrdinalIgnoreCase),
-            ApprovalModeOverride = Environment.GetEnvironmentVariable("AORG_APPROVALS"),
+            RoleTaskModeOverride = Environment.GetEnvironmentVariable("AORG_ROLE_TASKS"),
             IngressInboxOverride = ParseIngressChoice(Environment.GetEnvironmentVariable("AORG_INGRESS_INBOX"), "AORG_INGRESS_INBOX", "off", "on", "auto"),
             IngressModeOverride = ParseIngressChoice(Environment.GetEnvironmentVariable("AORG_INGRESS_MODE"), "AORG_INGRESS_MODE", "sync", "async"),
             LogLevel = ParseLogLevelName(Environment.GetEnvironmentVariable("AORG_LOG_LEVEL"), "AORG_LOG_LEVEL"),
@@ -234,8 +234,8 @@ public sealed record AutoOrgServerOptions
                 case "--mock-tools":
                     opts = opts with { MockTools = true };
                     break;
-                case "--approvals":
-                    opts = opts with { ApprovalModeOverride = NextVal().ToLowerInvariant() };
+                case "--role-tasks":
+                    opts = opts with { RoleTaskModeOverride = NextVal().ToLowerInvariant() };
                     break;
                 case "--ingress-inbox":
                     opts = opts with { IngressInboxOverride = ParseIngressChoice(NextVal(), "--ingress-inbox", "off", "on", "auto") };
@@ -378,7 +378,7 @@ public sealed record AutoOrgServerOptions
           --ingress-mode sync|async             Override [ingress].mode (env AORG_INGRESS_MODE)
           --log-level <level>                   Override default log level (Trace|Debug|Information|Warning|Error|Critical|None; env AORG_LOG_LEVEL)
           --mock-tools                          Auto-stub unbound tools and extern fn for local dev/offline demos
-          --approvals interactive|auto|deferred|webhook  Approval handling mode
+          --role-tasks interactive|auto|deferred|webhook Role task handling mode
           --headless-host <dns>                 K8s headless service DNS name for Rendezvous discovery
           --pod-ip <addr>                       Advertised cluster address (overrides POD_IP and ECS/NIC discovery)
           --sse-heartbeat-sec <seconds>         SSE comment heartbeat on /api/stream (default 15, 0 disables)

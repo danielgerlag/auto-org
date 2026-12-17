@@ -5,10 +5,14 @@ org TreasuryOps version "1.0.0" {
   msg ScreeningCompleted(wire_id: Id, amount_usd: Int, risk_level: Str)
   msg SettlementApproved(wire_id: Id, amount_usd: Int)
   msg WireSettled(wire_id: Id, amount_usd: Int, rail_ref: Str)
-  msg ApprovalGranted(wire_id: Id, role: Str, payload_hash: Hash)
+  role_task ApproveWire(wire_id: Id, amount_usd: Int) {
+    prompt: "Approve screened wire transfer"
+    response { approved: Bool }
+    authorizes when approved
+  }
 
-  role TreasuryApprover { sla: 2h on_timeout -> default_reject }
-  role RiskCommittee { sla: 4h on_timeout -> default_reject }
+  role TreasuryApprover { sla: 2h on_timeout -> expire }
+  role RiskCommittee { sla: 4h on_timeout -> expire }
 
   tool SwiftRail {
     effect: external_irreversible
@@ -103,9 +107,9 @@ org TreasuryOps version "1.0.0" {
       amount_usd = m.amount_usd
       policy = pol
       if pol == "risk_committee" {
-        request_approval {RiskCommittee} on_hash wire_id
+        assign ApproveWire(wire_id, amount_usd) -> {RiskCommittee} on_hash wire_id
       } else if pol == "treasury_approver" {
-        request_approval {TreasuryApprover} on_hash wire_id
+        assign ApproveWire(wire_id, amount_usd) -> {TreasuryApprover} on_hash wire_id
       } else {
         approved = true
         emit SettlementApproved(wire_id, m.amount_usd) -> SettlementExecutor
@@ -117,13 +121,13 @@ org TreasuryOps version "1.0.0" {
       approved = true
       emit SettlementApproved(wire_id, m.amount_usd) -> SettlementExecutor
     }
-    on a: ApprovalGranted from TreasuryApprover {
-      require !approved
+    on a: ApproveWire from TreasuryApprover {
+      require !approved && a.approved
       approved = true
       emit SettlementApproved(wire_id, amount_usd) -> SettlementExecutor
     }
-    on a: ApprovalGranted from RiskCommittee {
-      require !approved
+    on a: ApproveWire from RiskCommittee {
+      require !approved && a.approved
       approved = true
       emit SettlementApproved(wire_id, amount_usd) -> SettlementExecutor
     }

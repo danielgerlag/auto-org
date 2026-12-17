@@ -146,7 +146,7 @@ export async function connect(signal, base = '') {
     async function snapshot(orgId, signal) {
         signal?.throwIfAborted();
         if (control) controlId(orgId);
-        const data = { topology: null, actorStates: {}, flights: [], pendingApprovals: [], memories: {}, bundle: {} };
+        const data = { topology: null, actorStates: {}, flights: [], pendingRoleTasks: [], memories: {}, bundle: {} };
         if (control && has('topology')) {
             Object.assign(data, await get(`/api/orgs/${orgId}/topology`, signal));
         } else if (!control && has('bootstrap')) {
@@ -157,13 +157,13 @@ export async function connect(signal, base = '') {
             if (has('state')) data.actorStates = await get(path(orgId, 'state'), signal);
             if (has('flights')) data.flights = await get(path(orgId, 'flights'), signal);
         }
-        // Embedded snapshots only include the interactive broker, not deferred or webhook gates.
-        if (!visualizer && has('approvals')) {
-            const result = await get(path(orgId, 'approvals/pending'), signal);
-            if (!Array.isArray(result?.pending)) throw new Error('Invalid approvals response');
-            data.pendingApprovals = result.pending;
-            data.approvalMode = result.mode;
-            if (result.interactive !== undefined) data.interactiveApprovals = result.interactive;
+        // Embedded snapshots only include the interactive broker, not deferred or webhook tasks.
+        if (!visualizer && has('roleTasks')) {
+            const result = await get(path(orgId, 'role-tasks/pending'), signal);
+            if (!Array.isArray(result?.pending)) throw new Error('Invalid role tasks response');
+            data.pendingRoleTasks = result.pending;
+            data.roleTaskMode = result.mode;
+            if (result.interactive !== undefined) data.interactiveRoleTasks = result.interactive;
         }
         if (control && has('memories')) {
             const stores = (data.topology?.nodes ?? []).filter(node => node.kind === 'memory');
@@ -175,12 +175,13 @@ export async function connect(signal, base = '') {
         return data;
     }
 
-    async function decide(orgId, requestId, approved, signal) {
-        requireCapability('approvals');
-        if (typeof approved !== 'boolean') throw new TypeError('Expected a boolean decision');
-        const id = segment(requestId);
-        const url = visualizer ? `/api/approvals/${id}/resolve` : path(orgId, `approvals/${id}/decide`);
-        return post(url, { approved }, signal);
+    async function respondRoleTask(orgId, taskId, response, signal) {
+        requireCapability('roleTasks');
+        if (!response || typeof response !== 'object' || Array.isArray(response))
+            throw new TypeError('Expected a role task response object');
+        const id = segment(taskId);
+        const url = visualizer ? `/api/role-tasks/${id}/respond` : path(orgId, `role-tasks/${id}/respond`);
+        return post(url, { response }, signal);
     }
 
     async function curate(orgId, name, index, action, expectedProposal, signal) {
@@ -232,7 +233,7 @@ export async function connect(signal, base = '') {
     }
 
     return {
-        base: prefix, info, has, orgs, snapshot, health, ring, get, post, remove, path, decide, curate,
+        base: prefix, info, has, orgs, snapshot, health, ring, get, post, remove, path, respondRoleTask, curate,
         telemetry, correlations, queryFlights, stateKeys,
     };
 }

@@ -1,6 +1,10 @@
 org SelfTuningFraudDesk version "1.0.0" {
   msg TransactionSubmitted(tx_id: Id, amount_usd: Int, risk_score: Float)
-  msg ApprovalGranted(tx_id: Id, role: Str, payload_hash: Hash)
+  role_task ReviewFraudCharge(tx_id: Id, amount_usd: Int) {
+    prompt: "Approve flagged card charge"
+    response { approved: Bool }
+    authorizes when approved
+  }
   msg CurationApproved(tx_id: Id, rule_note: Str)
   msg TransactionSettled(tx_id: Id, status: Str, amount_usd: Int)
 
@@ -19,7 +23,7 @@ org SelfTuningFraudDesk version "1.0.0" {
     when true                                      => "AutoApprove"
   }
 
-  role RiskLead { sla: 1h on_timeout -> default_reject }
+  role RiskLead { sla: 1h on_timeout -> expire }
 
   actor FraudGateActor keyed_by(tx_id: Id) {
     memory_groups: [DeskOps]
@@ -40,12 +44,12 @@ org SelfTuningFraudDesk version "1.0.0" {
         emit TransactionSettled(tx_id, "AutoApprove", tx.amount_usd) -> External
       } else {
         pending_amount = tx.amount_usd
-        request_approval {RiskLead} on_hash tx_id
+        assign ReviewFraudCharge(tx_id, pending_amount) -> {RiskLead} on_hash tx_id
       }
     }
 
-    on sig: ApprovalGranted from RiskLead {
-      require !settled && pending_amount > 0
+    on sig: ReviewFraudCharge from RiskLead {
+      require !settled && pending_amount > 0 && sig.approved
       approvals += sig.role
       settled = true
       settled_amount = pending_amount

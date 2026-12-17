@@ -42,7 +42,7 @@ org RememberingChatBot version "0.1.0" {
   }
 
   role SupportAdmin {
-    sla: 4h on_timeout -> default_reject
+    sla: 4h on_timeout -> expire
   }
 
   agent ChatAgent thread_by(session_id) {

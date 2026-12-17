@@ -25,7 +25,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
     private readonly OrgRuntimeConfig _config;
     private readonly List<IOrgModelDriver> _drivers;
     private readonly Dictionary<string, IOrgToolAdapter> _tools;
-    private readonly IHumanApprovalHandler _approvalHandler;
+    private readonly IRoleTaskHandler _roleTaskHandler;
     private readonly IOrgExternDispatcher? _externDispatcher;
     private readonly Dictionary<string, Func<AgentCapabilityShell, AIAgent>> _externalAgents = new(StringComparer.Ordinal);
 
@@ -266,7 +266,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
         {
             lock (_escalations) _escalations.Add($"{agent.EscalatesToRole}:{correlationId}:MaxAgentSteps");
             EmitPacket(correlationId, agent.Name, agent.EscalatesToRole, "MAX_TURNS_ESCALATE", "governance");
-            EmitNodeStatus(correlationId, agent.EscalatesToRole, "waiting_human", $"Escalated from {agent.Name}");
+            EmitNodeStatus(correlationId, agent.EscalatesToRole, "waiting_role", $"Escalated from {agent.Name}");
             RecordFlight(correlationId, $"Harness:{agent.Name}", "MAX_TURNS_ESCALATE",
                 $"Deterministic harness escalation (MaxAgentSteps={maxSteps}) -> {agent.EscalatesToRole}");
         }
@@ -301,36 +301,45 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
         return true;
     }
 
-    /// <summary>Records a human rejection escalation for a parked approval gate.</summary>
-    public void RecordApprovalRejection(string roleName, string actorKey, string reason)
-    {
-        lock (_escalations) _escalations.Add($"{roleName}:{actorKey}:Rejected({reason})");
-    }
-
-    /// <summary>Records a role SLA timeout outcome (<c>default_reject</c> or <c>escalate</c>) for a parked approval gate.</summary>
-    public void RecordApprovalSlaTimeout(
+    /// <summary>Records a role SLA timeout outcome (<c>expire</c> or <c>escalate</c>) for a parked role task.</summary>
+    public async Task RecordRoleTaskSlaTimeoutAsync(
         string correlationId,
         string actorName,
         string actorKey,
         string roleName,
+        string taskName,
         string boundHash,
-        string? escalatedToRole)
+        string? escalatedToRole,
+        string? timeoutEnvelopeId = null,
+        CancellationToken ct = default)
     {
         if (!string.IsNullOrWhiteSpace(escalatedToRole))
         {
             lock (_escalations) _escalations.Add($"{roleName}:{actorKey}:sla_escalated->{escalatedToRole}");
-            EmitPacket(correlationId, roleName, escalatedToRole, $"sla_escalate ({boundHash})", "governance");
+            EmitPacket(correlationId, roleName, escalatedToRole, $"sla_escalate ({taskName})", "governance");
             EmitNodeStatus(correlationId, roleName, "error", $"SLA timed out -> {escalatedToRole}");
-            EmitNodeStatus(correlationId, escalatedToRole, "waiting_human", $"Escalated from {roleName} ({boundHash})");
-            RecordFlight(correlationId, $"Role:{roleName}", "APPROVAL_SLA_ESCALATED",
-                $"actor={actorName}[{actorKey}] hash={boundHash} escalate_to={escalatedToRole}");
+            EmitNodeStatus(correlationId, escalatedToRole, "waiting_role", $"Escalated from {roleName} ({taskName})");
+            RecordFlight(correlationId, $"Role:{roleName}", "ROLE_TASK_ESCALATED",
+                $"actor={actorName}[{actorKey}] task={taskName} hash={boundHash} escalate_to={escalatedToRole}");
+            return;
+        }
+
+        EmitNodeStatus(correlationId, roleName, "error", $"SLA expired ({taskName})");
+        RecordFlight(correlationId, $"Role:{roleName}", "ROLE_TASK_EXPIRED",
+            $"actor={actorName}[{actorKey}] task={taskName} hash={boundHash} action=expire");
+
+        var timeoutMsgType = OrgStepKernel.RoleTaskTimeoutMsgType(taskName);
+        if (_actors.TryGetValue(actorName, out var actor)
+            && actor.Handlers.Any(h => h.HandlerKind == "role_task_timeout" && h.MsgType == timeoutMsgType))
+        {
+            var payload = RoleTaskCodec.MaterializeTimeoutPayload(actor, actorKey, roleName, taskName, boundHash);
+            var envId = timeoutEnvelopeId ?? $"rtto_{ActorStateCodec.Digest("autoorg.rtto.v1", correlationId, actorName, actorKey, roleName, taskName, boundHash)[..24]}";
+            await DispatchEnvelopeAsync(
+                new OrgEnvelope(envId, correlationId, OrgStepKernel.RoleTaskTimeoutSender, actorName, timeoutMsgType, payload), ct).ConfigureAwait(false);
         }
         else
         {
-            lock (_escalations) _escalations.Add($"{roleName}:{actorKey}:sla_default_reject");
-            EmitNodeStatus(correlationId, roleName, "error", $"SLA timed out ({boundHash})");
-            RecordFlight(correlationId, $"Role:{roleName}", "APPROVAL_SLA_TIMEOUT",
-                $"actor={actorName}[{actorKey}] hash={boundHash} action=default_reject");
+            lock (_escalations) _escalations.Add($"{roleName}:{actorKey}:sla_expired({taskName})");
         }
     }
     public event Action<ExternalOutputEvent>? OnExternalOutput;
@@ -349,7 +358,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
         ProofPolicy proofPolicy,
         OrgRuntimeConfig config,
         IEnumerable<IOrgToolAdapter> toolAdapters,
-        IHumanApprovalHandler approvalHandler,
+        IRoleTaskHandler roleTaskHandler,
         IOrgExternDispatcher? externDispatcher = null,
         IActorStateStore? actorStateStore = null,
         IReminderStore? reminderStore = null,
@@ -369,7 +378,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
         _tools = toolAdapters.ToDictionary(t => t.ToolName, StringComparer.Ordinal);
         foreach (var declTool in DeclarativeToolFactory.CreateFromBindings(config))
             _tools.TryAdd(declTool.ToolName, declTool);
-        _approvalHandler = approvalHandler;
+        _roleTaskHandler = roleTaskHandler;
         _externDispatcher = externDispatcher;
         _kernel = new OrgStepKernel(_spec, config.TunableOverrides);
 
@@ -1439,7 +1448,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
                         await turn.CommitAsync(stashed.UpdatedState, ct: ct);
                         _actorStates[activeActor.Name][key] = stashed.UpdatedState;
                         ReportOutcome(env.EnvelopeId, InboxOutcome.Stashed);
-                        EmitNodeStatus(corrId, activeActor.Name, "waiting_human", $"stashed {env.MsgType}");
+                        EmitNodeStatus(corrId, activeActor.Name, "waiting_role", $"stashed {env.MsgType}");
                         RecordFlight(corrId, $"{activeActor.Name}[{key}]", "ACTOR_STASHED", stashed.Detail, sw.ElapsedMilliseconds);
                         break;
 
@@ -1908,7 +1917,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
                                 var reasonTag = $"ModelError:{ex.GetType().Name}";
                                 lock (_escalations) _escalations.Add($"{failedAgent.EscalatesToRole}:{freshBatch.CorrelationId}:{reasonTag}");
                                 EmitPacket(freshBatch.CorrelationId, failedAgent.Name, failedAgent.EscalatesToRole, "AGENT_ERROR_ESCALATE", "governance");
-                                EmitNodeStatus(freshBatch.CorrelationId, failedAgent.EscalatesToRole, "waiting_human", $"Escalated from {failedAgent.Name}");
+                                EmitNodeStatus(freshBatch.CorrelationId, failedAgent.EscalatesToRole, "waiting_role", $"Escalated from {failedAgent.Name}");
                                 RecordFlight(freshBatch.CorrelationId, $"Harness:{failedAgent.Name}", "AGENT_ERROR_ESCALATE",
                                     $"Deterministic harness escalation ({reasonTag}) -> {failedAgent.EscalatesToRole}");
                             }
@@ -2134,7 +2143,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
         ScheduleReminderOutbox => "schedule_reminder",
         CancelReminderOutbox => "cancel_reminder",
         EmitMessageOutbox => "emit_message",
-        RequestApprovalOutbox => "request_approval",
+        RoleTaskOutbox => "assign_role_task",
         EscalateOutbox => "escalate",
         _ => effect.GetType().Name
     };
@@ -2275,63 +2284,71 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
                     finally { _currentHopCount.Value = prevHop; }
                     break;
 
-                case RequestApprovalOutbox ra:
-                    using (var gateActivity = OrgTelemetry.Source.StartActivity("org.human_gate"))
+                case RoleTaskOutbox rt:
+                    using (var taskActivity = OrgTelemetry.Source.StartActivity("org.role_task"))
                     {
-                        gateActivity?.SetTag("org.name", _spec.Name);
-                        gateActivity?.SetTag("org.correlation_id", corrId);
-                        gateActivity?.SetTag("org.actor", actor.Name);
-                        gateActivity?.SetTag("org.role", ra.RoleName);
-                        gateActivity?.SetTag("org.bound_hash", ra.BoundHash);
-                        EmitPacket(corrId, actor.Name, ra.RoleName, $"approve? ({ra.BoundHash})", "governance");
-                        EmitNodeStatus(corrId, ra.RoleName, "waiting_human", $"Awaiting sign-off ({ra.BoundHash})");
-                        EmitNodeStatus(corrId, actor.Name, "waiting_human", $"Paused on {ra.RoleName}");
-                        RecordFlight(corrId, $"HumanGate:{ra.RoleName}", "APPROVAL_REQUESTED", $"actor={actor.Name}[{key}] hash={ra.BoundHash}");
+                        taskActivity?.SetTag("org.name", _spec.Name);
+                        taskActivity?.SetTag("org.correlation_id", corrId);
+                        taskActivity?.SetTag("org.actor", actor.Name);
+                        taskActivity?.SetTag("org.role", rt.RoleName);
+                        taskActivity?.SetTag("org.task", rt.TaskName);
+                        taskActivity?.SetTag("org.bound_hash", rt.BoundHash);
+                        EmitPacket(corrId, actor.Name, rt.RoleName, $"{rt.TaskName} ({rt.BoundHash})", "governance");
+                        EmitNodeStatus(corrId, rt.RoleName, "waiting_role", $"Assigned {rt.TaskName}");
+                        EmitNodeStatus(corrId, actor.Name, "waiting_role", $"Paused on {rt.RoleName}");
+                        RecordFlight(corrId, $"RoleTask:{rt.RoleName}", "ROLE_TASK_REQUESTED", $"actor={actor.Name}[{key}] task={rt.TaskName} hash={rt.BoundHash}");
 
-                        var decision = await _approvalHandler.RequestApprovalAsync(
-                            new HumanApprovalRequest(corrId, actor.Name, ra.RoleName, ra.BoundHash, batch.ApprovalFields, key, actor.KeyBy?.Name, delivery.EffectId), ct);
-                        gateActivity?.SetTag("org.approved", decision.Approved);
-                        gateActivity?.SetTag("org.parked", decision.Parked);
-                        gateActivity?.SetTag("org.principal", decision.PrincipalId);
+                        var taskDecl = _spec.RoleTaskDecls.FirstOrDefault(t => t.Name == rt.TaskName);
+                        var schema = taskDecl is null ? null : RoleTaskCodec.BuildSchema(_spec, taskDecl);
+                        var response = await _roleTaskHandler.AssignRoleTaskAsync(
+                            new RoleTaskRequest(corrId, actor.Name, rt.RoleName, rt.TaskName, rt.BoundHash, rt.ContextArgs, schema, key, actor.KeyBy?.Name, delivery.EffectId, ActorStateSnapshot: batch.ApprovalFields), ct);
+                        taskActivity?.SetTag("org.parked", response.Parked);
+                        taskActivity?.SetTag("org.timed_out", response.TimedOut);
+                        taskActivity?.SetTag("org.principal", response.PrincipalId);
 
-                        if (decision.Parked)
+                        if (response.Parked)
                         {
-                            RecordFlight(corrId, $"HumanGate:{ra.RoleName}", "APPROVAL_PARKED",
-                                $"actor={actor.Name}[{key}] hash={ra.BoundHash}");
+                            RecordFlight(corrId, $"RoleTask:{rt.RoleName}", "ROLE_TASK_PARKED",
+                                $"actor={actor.Name}[{key}] task={rt.TaskName} hash={rt.BoundHash}");
                             break;
                         }
 
-                        var resolvedRole = string.IsNullOrWhiteSpace(decision.ResolvedRole) ? ra.RoleName : decision.ResolvedRole;
-                        EmitNodeStatus(corrId, resolvedRole, decision.Approved ? "success" : "error",
-                            decision.Approved ? $"Approved ({ra.BoundHash})" : "Rejected");
-                        RecordFlight(corrId, $"Role:{resolvedRole}", decision.Approved ? "APPROVAL_GRANTED" : "APPROVAL_REJECTED",
-                            $"by={decision.PrincipalId} reason={decision.Reason}");
+                        var resolvedRole = string.IsNullOrWhiteSpace(response.ResolvedRole) ? rt.RoleName : response.ResolvedRole;
+                        if (response.TimedOut)
+                        {
+                            await RecordRoleTaskSlaTimeoutAsync(corrId, actor.Name, key, resolvedRole, rt.TaskName, rt.BoundHash, null, $"rtto_{delivery.EffectId}", ct).ConfigureAwait(false);
+                            break;
+                        }
 
-                        if (decision.Approved)
+                        Dictionary<string, object?> validated = new(response.Response, StringComparer.Ordinal);
+                        if (taskDecl is not null)
                         {
-                            EmitPacket(corrId, resolvedRole, actor.Name, "ApprovalGranted", "governance");
-                            var grantedEnvelope = delivery.Envelope!;
-                            if (!string.Equals(resolvedRole, ra.RoleName, StringComparison.Ordinal))
-                            {
-                                var updatedPayload = new Dictionary<string, object?>(grantedEnvelope.Payload, StringComparer.Ordinal)
-                                {
-                                    ["role"] = resolvedRole
-                                };
-                                grantedEnvelope = grantedEnvelope with { Sender = resolvedRole, Payload = updatedPayload };
-                            }
-                            await ScheduleOrDispatchEnvelopeAsync(grantedEnvelope, ct, descendants).ConfigureAwait(false);
+                            if (!RoleTaskCodec.TryValidateResponse(_spec, taskDecl, response.Response, out validated, out var verr))
+                                throw new InvalidOperationException($"Invalid response for role_task '{rt.TaskName}': {verr}");
                         }
-                        else
+
+                        EmitNodeStatus(corrId, resolvedRole, "success", $"Responded {rt.TaskName}");
+                        RecordFlight(corrId, $"Role:{resolvedRole}", "ROLE_TASK_RESPONDED",
+                            $"task={rt.TaskName} by={response.PrincipalId}");
+                        EmitPacket(corrId, resolvedRole, actor.Name, rt.TaskName, "governance");
+
+                        var respPayload = RoleTaskCodec.MaterializeResponsePayload(
+                            actor, key, resolvedRole, response.PrincipalId, rt.BoundHash, validated);
+                        var baseEnv = delivery.Envelope!;
+                        var responseEnvelope = baseEnv with
                         {
-                            lock (_escalations) _escalations.Add($"{resolvedRole}:{key}:Rejected({decision.Reason})");
-                        }
+                            Sender = resolvedRole,
+                            MsgType = rt.TaskName,
+                            Payload = respPayload
+                        };
+                        await ScheduleOrDispatchEnvelopeAsync(responseEnvelope, ct, descendants).ConfigureAwait(false);
                     }
                     break;
 
                 case EscalateOutbox esc:
                     lock (_escalations) _escalations.Add($"{esc.RoleName}:{key}:{esc.Reason}");
                     EmitPacket(corrId, actor.Name, esc.RoleName, "ESCALATE", "governance");
-                    EmitNodeStatus(corrId, esc.RoleName, "waiting_human", esc.Reason);
+                    EmitNodeStatus(corrId, esc.RoleName, "waiting_role", esc.Reason);
                     RecordFlight(corrId, $"Escalate:{esc.RoleName}", "ESCALATED", esc.Reason);
                     break;
             }
@@ -2851,7 +2868,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
             {
                 lock (_escalations) _escalations.Add($"{agent.EscalatesToRole}:{corrId}:{reasonTag}");
                 EmitPacket(corrId, agent.Name, agent.EscalatesToRole, escalateKind, "governance");
-                EmitNodeStatus(corrId, agent.EscalatesToRole, "waiting_human", $"Escalated from {agent.Name}");
+                EmitNodeStatus(corrId, agent.EscalatesToRole, "waiting_role", $"Escalated from {agent.Name}");
                 RecordFlight(corrId, $"Harness:{agent.Name}", escalateKind,
                     $"Deterministic harness escalation ({reasonTag}) -> {agent.EscalatesToRole}");
             }
@@ -3371,7 +3388,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
                         EmitPacket(corrId, agent.Name, storeName, "propose (quarantine)", "memory");
                         Memory.Propose(agent.Name, [mgb], storeName, text);
                         BroadcastMemorySnapshot(storeName, corrId);
-                        EmitNodeStatus(corrId, storeName, "waiting_human", $"Staged ({Memory.PeekStaged(storeName).Count})");
+                        EmitNodeStatus(corrId, storeName, "waiting_role", $"Staged ({Memory.PeekStaged(storeName).Count})");
                         RecordFlight(corrId, $"Agent:{agent.Name}", "MEMORY_PROPOSE", $"{storeName}: {text}");
                         return ValueTask.FromResult<object?>("Staged in quarantine for curation.");
                     }));

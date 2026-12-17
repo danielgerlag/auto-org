@@ -14,7 +14,7 @@ org GitKnowledgeDesk version "1.0.0" {
   }
 
   role KnowledgeSteward {
-    sla: 4h on_timeout -> default_reject
+    sla: 4h on_timeout -> expire
   }
 
   agent ResearcherAgent {

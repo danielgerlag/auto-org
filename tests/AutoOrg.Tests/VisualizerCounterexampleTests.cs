@@ -16,7 +16,7 @@ public sealed class VisualizerCounterexampleTests
     private const string FailingSpec = """
         org GuardDemo version "1.0" {
           msg Pay(id: Id, amount: Int)
-          role Manager { sla: 1h on_timeout -> default_reject }
+          role Manager { sla: 1h on_timeout -> expire }
           actor PayActor keyed_by(id: Id) {
             state { paid: Bool = false  amount: Int = 0  approvals: Set<Str> = {} }
             on ev: Pay from Customer {
@@ -54,7 +54,7 @@ public sealed class VisualizerCounterexampleTests
         var spec = AorgParser.Parse(FailingSpec);
         var bundle = OrgBundle.Build(spec, FailingSpec, new ProofAttestation("dev_bfs", false, 0, 0, [], "test"));
         var cfg = new OrgRuntimeConfig(new Dictionary<string, ModelTierBinding>(), new Dictionary<string, DecisionTierBinding>());
-        var broker = new InteractiveApprovalBroker();
+        var broker = new InteractiveRoleTaskBroker();
         await using var engine = new OrgFabricEngine(bundle, ProofPolicy.UnsafeUnverified, cfg, [], broker);
         var port = GetFreePort();
         await using var app = AutoOrgVisualizerHost.BuildApp(new VisualizerOptions(
@@ -62,17 +62,17 @@ public sealed class VisualizerCounterexampleTests
             AuthorizeRead: ctx => ctx.Request.Headers.ContainsKey("X-Reader")));
         await app.StartAsync();
         using var http = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{port}") };
-        const string path = "/api/approvals/pending";
-        var decision = broker.RequestApprovalAsync(new HumanApprovalRequest(
-            "c1", "PayActor", "Manager", "hash", new Dictionary<string, object?> { ["amount"] = 250 }, "T1", "id", "gate1"));
+        const string path = "/api/role-tasks/pending";
+        var decision = broker.AssignRoleTaskAsync(new RoleTaskRequest(
+            "c1", "PayActor", "Manager", "Approve", "hash", new Dictionary<string, object?> { ["amount"] = 250 }, null, "T1", "id", "gate1"));
         Assert.Equal(HttpStatusCode.Unauthorized, (await http.GetAsync(path)).StatusCode);
         http.DefaultRequestHeaders.Add("X-Reader", "yes");
         var boot = await http.GetFromJsonAsync<JsonElement>("/api/bootstrap");
         var queue = await http.GetFromJsonAsync<JsonElement>(path);
         Assert.Single(queue.EnumerateObject());
-        Assert.True(JsonElement.DeepEquals(boot.GetProperty("pendingApprovals"), queue.GetProperty("pending")));
+        Assert.True(JsonElement.DeepEquals(boot.GetProperty("pendingRoleTasks"), queue.GetProperty("pending")));
         var request = Assert.Single(queue.GetProperty("pending").EnumerateArray());
-        Assert.True(broker.TryResolve(request.GetProperty("requestId").GetString()!, true, "reader", "ok"));
+        Assert.True(broker.TryResolve(request.GetProperty("taskId").GetString()!, new Dictionary<string, object?> { ["approved"] = true }, "reader", "ok"));
         await decision;
         Assert.Empty((await http.GetFromJsonAsync<JsonElement>(path)).GetProperty("pending").EnumerateArray());
     }
@@ -84,7 +84,7 @@ public sealed class VisualizerCounterexampleTests
         var spec = AorgParser.Parse(source);
         var bundle = OrgBundle.Build(spec, source, new ProofAttestation("dev_bfs", false, 0, 0, [], "test"));
         var cfg = new OrgRuntimeConfig(new Dictionary<string, ModelTierBinding>(), new Dictionary<string, DecisionTierBinding>());
-        var broker = new InteractiveApprovalBroker(new AutoApproveHumanHandler(), interactiveByDefault: false);
+        var broker = new InteractiveRoleTaskBroker(new AutoRespondRoleTaskHandler(), interactiveByDefault: false);
         await using var engine = new OrgFabricEngine(bundle, ProofPolicy.UnsafeUnverified, cfg, [], broker);
         var backend = engine.Memory.GetSharedBackend("Notes");
         backend.Propose("first", "A");
@@ -135,7 +135,7 @@ public sealed class VisualizerCounterexampleTests
         var spec = AorgParser.Parse(source);
         var proof = new ProofAttestation("dev_bfs", false, 0, 0, [], "test");
         var cfg = new OrgRuntimeConfig(new Dictionary<string, ModelTierBinding>(), new Dictionary<string, DecisionTierBinding>());
-        var broker = new InteractiveApprovalBroker(new AutoApproveHumanHandler(), interactiveByDefault: false);
+        var broker = new InteractiveRoleTaskBroker(new AutoRespondRoleTaskHandler(), interactiveByDefault: false);
         await using var engine = new OrgFabricEngine(OrgBundle.Build(spec, source, proof), ProofPolicy.UnsafeUnverified, cfg, [], broker);
         var preset = new VisualizerScenario("review", "Review", "", "Partner", "Reviewer", "Review", new Dictionary<string, object?>());
         var port = GetFreePort();
@@ -178,7 +178,7 @@ public sealed class VisualizerCounterexampleTests
         var attestation = ProofAttestation.FromCertificate(cert, new DsseEnvelope("test", "opaque-payload", []));
         var bundle = OrgBundle.Build(spec, source, attestation);
         var cfg = new OrgRuntimeConfig(new Dictionary<string, ModelTierBinding>(), new Dictionary<string, DecisionTierBinding>());
-        var broker = new InteractiveApprovalBroker(new AutoApproveHumanHandler(), interactiveByDefault: false);
+        var broker = new InteractiveRoleTaskBroker(new AutoRespondRoleTaskHandler(), interactiveByDefault: false);
         await using var engine = new OrgFabricEngine(bundle, ProofPolicy.UnsafeUnverified, cfg, [], broker);
         var port = GetFreePort();
         await using var app = AutoOrgVisualizerHost.BuildApp(new VisualizerOptions(
@@ -207,7 +207,7 @@ public sealed class VisualizerCounterexampleTests
 
         var bundle = OrgBundle.Build(spec, FailingSpec, new ProofAttestation("dev_bfs", false, report.ExploredStates, report.TransitionsExplored, [], "test"));
         var cfg = new OrgRuntimeConfig(new Dictionary<string, ModelTierBinding>(), new Dictionary<string, DecisionTierBinding>());
-        var broker = new InteractiveApprovalBroker(new AutoApproveHumanHandler(), interactiveByDefault: false);
+        var broker = new InteractiveRoleTaskBroker(new AutoRespondRoleTaskHandler(), interactiveByDefault: false);
         await using var engine = new OrgFabricEngine(bundle, ProofPolicy.UnsafeUnverified, cfg, [], broker);
 
         var port = GetFreePort();
@@ -222,7 +222,7 @@ public sealed class VisualizerCounterexampleTests
             Assert.Equal(1, info.GetProperty("protocolVersion").GetInt32());
             Assert.Equal("visualizer", info.GetProperty("mode").GetString());
             Assert.Contains(info.GetProperty("capabilities").EnumerateArray(), cap => cap.GetString() == "bootstrap");
-            Assert.Contains(info.GetProperty("capabilities").EnumerateArray(), cap => cap.GetString() == "approvalQueue");
+            Assert.Contains(info.GetProperty("capabilities").EnumerateArray(), cap => cap.GetString() == "roleTaskQueue");
             Assert.Contains(info.GetProperty("capabilities").EnumerateArray(), cap => cap.GetString() == "stream");
             var node = info.GetProperty("node");
             Assert.True(node.GetProperty("workingSetBytes").GetInt64() > 0);

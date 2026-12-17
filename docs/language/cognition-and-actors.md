@@ -174,11 +174,12 @@ actor OrderGate keyed_by(order_id: Id) {
       call PaymentApi.charge(req.order_id, capped)
       emit OrderSettled(req.order_id, capped) -> External
     } else {
-      request_approval {FinanceLead} on_hash req.order_id
+      assign ApproveOrder(req.order_id, req.amount) -> {FinanceLead} on_hash req.order_id
     }
   }
 
-  on sig: ApprovalGranted from FinanceLead {
+  on sig: ApproveOrder from FinanceLead {
+    require sig.approved
     approvals += sig.role
     if {FinanceLead} subset_of approvals {
       settled = true
@@ -257,7 +258,7 @@ If an envelope arrives from a sender not listed in `from ...`, `OrgStepKernel` r
 | `append <Memory>(<expr>)` | Post-commit outbox | Appends `<expr>` to a `log` memory store (requires `append` grant in `memory_groups`). |
 | `curate <Memory>(<expr>)` | Post-commit outbox | Promotes matching quarantined proposal into canonical `<Memory>` (requires `curate` grant; checked by `AORG021`). |
 | `emit <Msg>(args...) -> T1, T2` | Post-commit outbox | Dispatches typed message `<Msg>` to one or more actors, agents, or `External`. |
-| `request_approval <roles> on_hash <hash>` | Post-commit outbox | Requests cryptographic human sign-off from `<roles>` (`Set<Role>`) bound to `<hash>`. |
+| `assign <Task>(args...) -> <roles> [on_hash <hash>]` | Post-commit outbox | Assigns a typed `role_task` to `<roles>` (`Set<Role>`), optionally bound to `<hash>` for `approved_by` effect contracts. |
 | `escalate <Role> reason "<msg>"` | Post-commit outbox | Records an escalation to `<Role>` with reason string `<msg>`. |
 | `schedule_timer <name> after <dur> [every <dur>]` | Post-commit outbox | Schedules an ephemeral timer targeting `on timer <name>` (durations: `ms`, `s`, `m`, `h`, `d`; checked by `AORG027`). |
 | `cancel_timer <name>` | Post-commit outbox | Cancels an active ephemeral timer `<name>` (checked by `AORG027`). |

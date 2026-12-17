@@ -25,8 +25,8 @@ org EnterpriseOrderFlow version "1.0.0" {
     arrivals: 200
     seed: 42
     judge_latency_ms: normal(90, 20)
-    approval_latency_min: 12
-    approval_rate FinanceLead: 0.92
+    role_task_latency_min: 12
+    role_task_rate FinanceLead: 0.92
     profile Customer : OrderSubmitted -> IntakeActor {
       amount: uniform(100, 9000)
       risk: uniform(0.10, 0.95)
