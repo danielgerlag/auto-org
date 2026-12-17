@@ -4,6 +4,30 @@
   "description": "Visual topology graph, formal counterexample debugger, live diagnostics, CodeLens, inlay hints, go-to-definition, hover types, and outline for auto-org (.aorg) specifications.",
   "version": "1.2.0",
   "publisher": "auto-org",
+  "license": "MIT",
+  "icon": "icon.png",
+  "homepage": "https://danielgerlag.github.io/auto-org/vscode-extension",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/danielgerlag/auto-org.git"
+  },
+  "bugs": {
+    "url": "https://github.com/danielgerlag/auto-org/issues"
+  },
+  "galleryBanner": {
+    "color": "#0f172a",
+    "theme": "dark"
+  },
+  "keywords": [
+    "aorg",
+    "auto-org",
+    "agents",
+    "actors",
+    "formal-verification",
+    "tla",
+    "model-checking",
+    "lsp"
+  ],
   "engines": {
     "vscode": "^1.85.0"
   },
