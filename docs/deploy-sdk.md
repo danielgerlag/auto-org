@@ -42,8 +42,8 @@ Keep secrets out of `.aorg` and `aorg.prod.toml` by using `${ENV_VAR}` expansion
 
 Never hold an HTTP request open waiting for a human approver in production:
 
-- **.NET (MAF):** Record parked gates in a durable store (such as PostgreSQL) and inject `ApprovalGranted` when the human decision arrives from your UI, Slack/Teams bot, or webhook.
-- **Python (LangGraph):** Pass `approval_handler=None` with a PostgreSQL `[checkpointer]`. `submit_external()` returns `__interrupt__` immediately; resume later with `engine.resume_approval(correlation_id, decision)`.
+- **.NET (MAF):** Record parked role tasks in a durable store (such as PostgreSQL) and inject the signed `role_task` response when it arrives from your UI, Slack/Teams bot, or webhook.
+- **Python (LangGraph):** Pass `role_task_handler=None` with a PostgreSQL `[checkpointer]`. `submit_external()` returns `__interrupt__` immediately; resume later with `engine.resume_role_task(correlation_id, response)`.
 
 Always authenticate the approving user (OIDC/JWT role claim or signed webhook HMAC) and verify they hold the gate's `RoleName` before resuming the actor.
 
@@ -62,7 +62,7 @@ Do not scale past 1 replica against `json_dir`, Azure Table Storage, or Cosmos D
 - **Network gotchas:**
   - **Direct pod-to-pod IP routing is required:** Serverless hosts without direct peer IP addressing (such as Azure Container Apps or Cloud Run) cannot run Rendezvous. Use Kubernetes (AKS, EKS, GKE), ECS on a VPC, or VMs.
   - **No load balancer on `/internal/deliver`:** Peer forwarding must dial the owner pod's IP directly, never a round-robin service VIP.
-  - **Isolate `/internal/deliver`:** Put it on a separate internal port behind a `NetworkPolicy` or Security Group, never on public ingress. Anyone holding the cluster secret can deliver internal actor messages and `ApprovalGranted`.
+  - **Isolate `/internal/deliver`:** Put it on a separate internal port behind a `NetworkPolicy` or Security Group, never on public ingress. Anyone holding the cluster secret can deliver internal actor messages and role-task responses.
   - **Direct PostgreSQL connection only:** Do not put a transaction-mode connection pooler (such as PgBouncer in transaction mode or RDS Proxy) in front of Postgres, because actor locks use session-level `pg_advisory_lock` and notifications use `LISTEN/NOTIFY`.
 
 ### Option B: Microsoft Orleans (`AutoOrg.Runtime.Orleans`, .NET)

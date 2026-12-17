@@ -55,7 +55,7 @@ def test_fastapi_guide_owns_checkpointer_and_resumes_real_human_gate(tmp_path):
             for ticket_id, approved in (("T-APPROVE", True), ("T-REJECT", False)):
                 response = client.post("/api/tickets", params={"ticket_id": ticket_id, "body": "Refund $250"})
                 assert response.status_code == 200
-                assert response.json()["status"] == "awaiting_human_approval"
+                assert response.json()["status"] == "awaiting_role_task"
                 before = len(payouts)
                 response = client.post(f"/api/role-tasks/{ticket_id}", params={
                     "approved": approved, "principal": "manager@example.com",

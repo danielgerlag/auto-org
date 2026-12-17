@@ -152,6 +152,6 @@ public sealed class SimulatedTechLeadHandler(DotNetWorkspaceManager workspaces) 
                     : "Hash mismatch at role task gate",
             },
             "danielgerlag@microsoft.com",
-            matches ? $"Verified diff_hash={actualHash}" : "Hash mismatch"));
+            Reason: matches ? $"Verified diff_hash={actualHash}" : "Hash mismatch"));
     }
 }

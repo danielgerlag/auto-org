@@ -25,7 +25,7 @@ var bundle = OrgBundle.Build(spec, aorgSource, new ProofAttestation(
 
 // 2. Load declarative `bindings/aorg.dev.toml` -> wires ALL 7 concrete memory backends automatically!
 var config = OrgRuntimeConfig.FromBindingsFile(Path.Combine(dir, "bindings", "aorg.dev.toml"), spec);
-var engine = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, config, [], new AutoApproveHumanHandler());
+var engine = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, config, [], new AutoRespondRoleTaskHandler());
 
 Console.WriteLine($"Verified `{spec.Name}` ({proof.ExploredStates} states, {proof.ElapsedMs}ms)");
 Console.WriteLine("Concrete Memory Bindings Loaded:");

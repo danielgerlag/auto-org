@@ -39,7 +39,7 @@ OrgFabricEngine CreateEngine()
         config = config.WithProviderValue("foundry", "endpoint", envEndpoint);
     return new OrgFabricEngine(
         bundle, ProofPolicy.DevBfs, config, [],
-        new AutoApproveHumanHandler(),
+        new AutoRespondRoleTaskHandler(),
         externDispatcher: externs);
 }
 

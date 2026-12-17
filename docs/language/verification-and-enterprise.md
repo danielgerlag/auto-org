@@ -56,7 +56,7 @@ verify OrderProgress {
       whenever o.paid eventually o.dispatched within 20 steps
 
   temporal ApprovalBeforePayment:
-    PaymentIssued must_be_preceded_by ApprovalGranted matching order_id, amount
+    PaymentIssued must_be_preceded_by ApproveOrder matching order_id, amount
 }
 ```
 

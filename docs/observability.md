@@ -61,7 +61,7 @@ Both runtimes also publish internal delivery, outbox, and cluster-forwarding met
 | :--- | :--- | :--- | :--- |
 | `aorg.delivery.receiver_wait` | histogram (s) | `org.name`, `target.kind` (`actor` \| `agent`) | Time a hop waits for the receiver's actor lock or `thread_by` thread lock |
 | `aorg.delivery.lease_hold` | histogram (s) | `org.name` | Duration an outbox batch delivery lease is held |
-| `aorg.delivery.effect_latency` | histogram (s) | `org.name`, `effect.kind` | Execution duration of each outbox effect (`irreversible_tool`, `emit_message`, `request_approval`, etc.) |
+| `aorg.delivery.effect_latency` | histogram (s) | `org.name`, `effect.kind` | Execution duration of each outbox effect (`irreversible_tool`, `emit_message`, `assign_role_task`, etc.) |
 | `aorg.outbox.pending` | observable gauge | `org.name` | Pending outbox batches awaiting delivery (cheap count query, not the reaper's JSON scan) |
 | `aorg.outbox.oldest_pending_age_seconds` | observable gauge (s) | `org.name` | Age of the oldest pending outbox batch |
 | `aorg.outbox.recovered` | counter | `org.name`, `reason` (`reaper` \| `startup` \| `lease_lost`) | Outbox batches recovered or lost to lease takeover |

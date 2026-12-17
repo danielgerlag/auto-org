@@ -31,7 +31,7 @@ OrgFabricEngine CreateEngine()
     var config = OrgRuntimeConfig.FromBindingsFile(bindingsPath, spec);
     if (Environment.GetEnvironmentVariable("FOUNDRY_ENDPOINT") is { Length: > 0 } envEndpoint)
         config = config.WithProviderValue("foundry", "endpoint", envEndpoint);
-    return new OrgFabricEngine(bundle, ProofPolicy.DevBfs, config, [], new AutoApproveHumanHandler());
+    return new OrgFabricEngine(bundle, ProofPolicy.DevBfs, config, [], new AutoRespondRoleTaskHandler());
 }
 
 // --- Mode 1: Scripted 2-Session + Thread-Resume Demo (`--demo`) ---

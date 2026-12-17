@@ -38,12 +38,12 @@ Every keyed actor instance processes one turn at a time, so a state predicate `I
 
 Step 2 ranges over values of the declared field types. The kernel does not coerce state defaults or assignments. A default outside the encoded state space (for example `n: Int = 1.5`, which starts as a double) makes the actor's obligations `UNSUPPORTED`. An integer default in a floating-point field has special [numeric semantics](#numeric-and-type-semantics).
 
-Step 2 is checked by an SMT solver over a symbolic pre-state and a symbolic message. The encoding is generic, compiled directly from the handler bodies (`require`, assignments, `if`, `emit`, `decide`, `judge`, `call`, `extern`, `request_approval`, `escalate`, timers) with nothing specific to any example. It conservatively over-approximates runtime behaviour:
+Step 2 is checked by an SMT solver over a symbolic pre-state and a symbolic message. The encoding is generic, compiled directly from the handler bodies (`require`, assignments, `if`, `emit`, `decide`, `judge`, `call`, `extern`, `assign`, `escalate`, timers) with nothing specific to any example. It conservatively over-approximates runtime behaviour:
 
 | Construct | Unbounded model |
 | :--- | :--- |
 | Message payloads (agents, external senders, other actors) | Every field can hold **any** value of its type, assuming agents emit the worst possible payload. |
-| `ApprovalGranted` from roles | `role` is one of the allowed roles and the key field is the actor key (matching how the runtime materializes signed approvals). |
+| `role_task` responses from roles | `role` is one of the allowed roles and the key field is the actor key (matching how the runtime materializes signed role-task responses). |
 | `judge` | Every value is unconstrained because drivers do not validate model output: `status` and each `choice.value` can be any string, and each `noul`, `confidence`, and `score` can be any double. |
 | `extern fn` | Any result satisfying `ensures` (a failed `ensures` rolls the turn back). |
 | `call Tool.op` | Any result. |
@@ -70,7 +70,7 @@ Some inputs are handled conservatively instead of trusted:
 
 - Actor `emit`s are type-checked against the message declaration. If any actor emits a message with a missing argument or a mismatched field type, its guarantees are `UNSUPPORTED` and every handler of that message is untrusted.
 - Proofs that read a `Set<...>` message field are `UNSUPPORTED`. The runtimes now deliver these fields as sets, but the prover hasn't been relaxed to rely on that.
-- `ApprovalGranted` from a role carries only the key field, `role` and `payload_hash`; other declared fields are `UNSUPPORTED`, and if an actor or agent shares a role's name, no approval constraints are assumed.
+- `role_task` responses from a role carry the key field, `role`, `hash`, `principal`, and the declared scalar response fields; set-valued or enum response fields remain `UNSUPPORTED`, and if an actor or agent shares a role's name, no role-task constraints are assumed.
 - `-x` on a `Float` equal to `-2147483648` may yield either sign, as if the value had arrived as an `int`. The runtimes now deliver whole-number Floats as doubles, so this only costs precision.
 - A predicate whose evaluation fails (overflow, a non-finite or non-numeric operand) does not hold.
 - `migrate` blocks are not checked against invariants.

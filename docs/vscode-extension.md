@@ -57,7 +57,7 @@ Larger specifications with multiple domains, judges, decision tables, actors, ag
 Even without opening the side-by-side graph, the extension surfaces formal metadata inline while you edit `.aorg` files:
 
 - **CodeLens:** Verification summaries above every `verify` block (`Verified (N states, X ms)` or `Violated: <Prop> - Debug Counterexample`), SMT proof badges above `decision` tables, and `Show in Graph` links above `actor`, `agent`, `role`, `tool`, and `judge` declarations.
-- **Inlay hints:** Inline badges showing tool effects (`external_irreversible`, `read_only`) on `call Tool.op(...)`, role SLAs and timeout actions on `request_approval`, and target kinds (`(actor)`, `(agent)`) on `emit`.
+- **Inlay hints:** Inline badges showing tool effects (`external_irreversible`, `read_only`) on `call Tool.op(...)`, role SLAs and timeout actions on `assign`, and target kinds (`(actor)`, `(agent)`) on `emit`.
 - **Formal line decorations:** Subtle red highlights with end-of-line counterexample values on violated invariants, amber hints on guards that let a counterexample through, and a blue step highlight while stepping through a trace.
 - **Status bar badge:** Shows live formal status (`aorg: Verified (N)` or `aorg: N formal issues`) and opens the Visual Debugger on click.
 

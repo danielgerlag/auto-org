@@ -85,7 +85,7 @@
     <text x="16" y="24" class="tag" fill="#fbbf24">Human Approval Gate</text>
     <text x="16" y="47" class="title mono">FinanceController</text>
     <text x="16" y="67" class="sub">&gt; $10,000 or risk_score &gt;= 70</text>
-    <text x="16" y="84" class="sub mono">GET/POST /v1/approvals/*</text>
+    <text x="16" y="84" class="sub mono">GET/POST /v1/role-tasks/*</text>
   </g>
 
   <!-- Arrow: Browser UI -> TreasuryGateActor (Ingress) -->
@@ -112,5 +112,5 @@
   <!-- Arrow: TreasuryGateActor <-> FinanceController -->
   <path d="M 488 144 L 488 296 L 628 296" fill="none" stroke="#fbbf24" stroke-width="2" marker-end="url(#arrow-amber)" marker-start="url(#arrow-amber)"/>
   <rect x="454" y="308" width="166" height="22" rx="6" fill="#0d1526" stroke="#fbbf24" stroke-opacity="0.6"/>
-  <text x="537" y="323" text-anchor="middle" class="edge mono">ApprovalGranted</text>
+  <text x="537" y="323" text-anchor="middle" class="edge mono">ApproveTransfer</text>
 </svg>

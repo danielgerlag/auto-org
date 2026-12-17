@@ -74,10 +74,11 @@ def main() -> None:
     def tech_lead_gate(req: dict) -> dict:
         actual = compute_hash(req["correlation_id"])
         ok = actual.lower() == req["bound_hash"].lower()
+        reason = f"Verified cryptographic diff_hash={actual} via LangGraph interrupt()" if ok else "Hash mismatch"
         return {
-            "approved": ok,
+            "response": {"approved": ok, "reason": reason},
             "principal": "techlead@example.com",
-            "reason": f"Verified cryptographic diff_hash={actual} via LangGraph interrupt()" if ok else "Hash mismatch",
+            "reason": reason,
         }
 
     try:
@@ -89,7 +90,7 @@ def main() -> None:
                 "CISuiteRunner": ci_tool,
                 "ProdDeployer": prod_deployer,
             },
-            approval_handler=tech_lead_gate,
+            role_task_handler=tech_lead_gate,
         )
         engine.memory.seed_canonical(
             MiniSoftwareFactoryNames.Memories.ArchitectureRules,

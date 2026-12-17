@@ -26,5 +26,5 @@ public sealed class AutoManagerRoleTaskHandler : IRoleTaskHandler
         => Task.FromResult(new RoleTaskResponse(
             new Dictionary<string, object?> { ["approved"] = true, ["reason"] = $"Approved refund for {req.CorrelationId}" },
             "manager@example.com",
-            $"Approved refund for {req.CorrelationId}"));
+            Reason: $"Approved refund for {req.CorrelationId}"));
 }

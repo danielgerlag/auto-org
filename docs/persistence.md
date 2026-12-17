@@ -17,7 +17,7 @@ Every `auto-org` deployment manages four distinct kinds of state. Separating the
 | Agent conversation threads (`thread_by`) | Serialized multi-turn LLM sessions, `ttl_hours` expiration, and compacted history | `[threads]` (`in_memory`, `json_dir`, `postgres`, `azure_table`, `cosmos`) via `IAgentThreadStore` | Same `IAgentThreadStore` | `[threads]` (`in_memory`, `json_dir`, `postgres`, `azure_table`, `cosmos`) via `ThreadStore` |
 | Shared & private memory (`memory`, `private_memory`) | KV stores, SHA-256 hash-chained logs, content-addressed artifacts, `pgvector` / Foundry embeddings + quarantine | `[memories.*]` (`json_kv`, `jsonl_hash_log`, `artifact_dir`, `foundry_embeddings`, `postgres_*`, `azure_blob`, `azure_table`, `cosmos_kv`) | Same `IMemoryStoreBackend` | Same `[memories.*]` backends via `MemoryBackendBase` |
 | Durable actor reminders (`schedule_reminder` / `on reminder`) | Crash-safe one-shot & repeating actor reminders with `schedule_id` + `tick_seq` dedup | `[actors]` via `ReminderStoreFactory` (`in_memory`, `json_dir`, `postgres` `LISTEN/NOTIFY`, `azure_table`, `cosmos`) + `ReminderScheduler` | Native Orleans `IRemindable` (`UseAzureTableReminderService` / Postgres / etc.) | `[actors]` via `resolve_reminder_store` (`in_memory`, `json_dir`, `postgres` `LISTEN/NOTIFY`, `azure_table`, `cosmos`) + `ReminderScheduler` |
-| Human approval pauses & SLA timers | In-flight approval requests and SLA timeouts | In-process `IHumanApprovalHandler` (or `InteractiveApprovalBroker` in `aorg viz`) | Durable Orleans `IRemindable` timers + grain state | Declarative `[checkpointer]` (`memory`, `sqlite`, `postgres`) persisting native LangGraph `interrupt()` |
+| Role task pauses & SLA timers | In-flight role tasks and SLA timeouts | In-process `IRoleTaskHandler` (or `InteractiveRoleTaskBroker` in `aorg viz`) | Durable Orleans `IRemindable` timers + grain state | Declarative `[checkpointer]` (`memory`, `sqlite`, `postgres`) persisting native LangGraph `interrupt()` |
 
 ---
 
@@ -68,7 +68,7 @@ path = "../data/actors"
 `JsonDirActorStateStore` uses hash-qualified actor directories and key filenames, so names such as `a/b` and `a_b` remain distinct. It replaces each actor document atomically through a temporary file in the same directory. File stores require a single writer process; atomic replacement is not distributed turn coordination. On startup, `OrgFabricEngine` hydrates persisted actor states. Call `RecoverPendingOutboxesAsync()` right after construction to deliver batches interrupted by a prior crash:
 
 ```csharp
-await using var engine = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, foundry, tools, approvalHandler);
+await using var engine = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, foundry, tools, roleTaskHandler);
 int recovered = await engine.RecoverPendingOutboxesAsync();
 ```
 
@@ -86,7 +86,7 @@ siloBuilder
     .UseAzureTableReminderService(opts => { /* durable SLA timeouts */ });
 ```
 
-Because `storage.WriteStateAsync()` runs before the outbox flushes asynchronously on an interleaving grain timer, actor emit cycles (`A→A` and `A→B→A`) never block the grain turn. `OnActivateAsync` flushes any surviving `PendingOutbox` items on reactivation, a durable `aorg-outbox` Orleans Reminder stays registered while `PendingOutbox` is non-empty (so idle or deactivated grains drain without waiting for another message), and Orleans Reminders fire `on_timeout -> default_reject | escalate` even if the silo restarts while waiting for a human role.
+Because `storage.WriteStateAsync()` runs before the outbox flushes asynchronously on an interleaving grain timer, actor emit cycles (`A→A` and `A→B→A`) never block the grain turn. `OnActivateAsync` flushes any surviving `PendingOutbox` items on reactivation, a durable `aorg-outbox` Orleans Reminder stays registered while `PendingOutbox` is non-empty (so idle or deactivated grains drain without waiting for another message), and Orleans Reminders fire `on_timeout -> expire | escalate` even if the silo restarts while waiting for a role.
 
 ### LangGraph (`Python 3.12`)
 
