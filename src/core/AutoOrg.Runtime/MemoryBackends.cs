@@ -83,6 +83,16 @@ public sealed class InMemoryStoreBackend(string storeName, MemoryKind kind) : IM
     public IReadOnlyList<(string ProposedBy, string Entry)> PeekStaged() { lock (_lock) return _staged.ToList(); }
     public void ClearStaged() { lock (_lock) _staged.Clear(); }
 
+    public bool TryCurateStagedAtIndex(int index, (string ProposedBy, string Entry) expectedProposal, bool promote)
+    {
+        lock (_lock)
+        {
+            if (index < 0 || index >= _staged.Count || _staged[index] != expectedProposal) return false;
+            CurateStagedAtIndex(index, promote);
+            return true;
+        }
+    }
+
     public int CurateStagedAtIndex(int index, bool promote)
     {
         lock (_lock)

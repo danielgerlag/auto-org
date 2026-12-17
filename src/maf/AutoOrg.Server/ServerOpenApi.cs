@@ -221,6 +221,7 @@ public static class ServerOpenApi
                     ["200"] = JsonResp("Memory snapshot", Obj(
                         ("storeName", StrProp()),
                         ("canonical", new JsonObject { ["type"] = "array", ["items"] = new JsonObject() }),
+                        ("conditionalCuration", BoolProp("Present and true only when atomic expectedProposal checks are supported")),
                         ("staged", new JsonObject { ["type"] = "array", ["items"] = new JsonObject() }))),
                     ["401"] = JsonResp("Unauthorized", Ref("ErrorResponse")),
                     ["404"] = JsonResp("Unknown memory store", Ref("ErrorResponse"))
@@ -239,7 +240,8 @@ public static class ServerOpenApi
                 responses: new JsonObject
                 {
                     ["200"] = JsonResp("Curation applied", Ref("CurateResponse")),
-                    ["400"] = JsonResp("Invalid JSON body", Ref("ErrorResponse")),
+                    ["400"] = JsonResp("Invalid request body or conditional index", Ref("ErrorResponse")),
+                    ["409"] = JsonResp("Proposal changed or conditional curation is unsupported", Ref("ErrorResponse")),
                     ["401"] = JsonResp("Unauthorized", Ref("ErrorResponse")),
                     ["404"] = JsonResp("Unknown memory store", Ref("ErrorResponse"))
                 })
@@ -517,7 +519,7 @@ public static class ServerOpenApi
             },
             ["/v1/orgs/{orgId}/memories/{storeName}"] = new JsonObject
             {
-                ["get"] = Op("Inspect org memory store", "Returns canonical and quarantined staged entries.", "Memory & Curation",
+                ["get"] = Op("Inspect org memory store", "Returns canonical and quarantined staged entries. Only stores with conditionalCuration: true support atomic expectedProposal checks.", "Memory & Curation",
                     security: ReadAuthSecurity(),
                     parameters: new JsonArray(PathParam("orgId", "Tenant organization ID"), PathParam("storeName", "Memory store name")),
                     responses: new JsonObject { ["200"] = JsonResp("Memory entries", new JsonObject { ["type"] = "object" }), ["401"] = JsonResp("Unauthorized", Ref("ErrorResponse")), ["404"] = JsonResp("Not found", Ref("ErrorResponse")) })
@@ -528,7 +530,14 @@ public static class ServerOpenApi
                     security: WriteAuthSecurity(),
                     parameters: new JsonArray(PathParam("orgId", "Tenant organization ID"), PathParam("storeName", "Memory store name")),
                     requestBody: JsonBody(Ref("CurateRequest"), required: true),
-                    responses: new JsonObject { ["200"] = JsonResp("Curation applied", Ref("CurateResponse")), ["401"] = JsonResp("Unauthorized", Ref("ErrorResponse")), ["404"] = JsonResp("Not found", Ref("ErrorResponse")) })
+                    responses: new JsonObject
+                    {
+                        ["200"] = JsonResp("Curation applied", Ref("CurateResponse")),
+                        ["400"] = JsonResp("Invalid request body or conditional index", Ref("ErrorResponse")),
+                        ["401"] = JsonResp("Unauthorized", Ref("ErrorResponse")),
+                        ["404"] = JsonResp("Not found", Ref("ErrorResponse")),
+                        ["409"] = JsonResp("Proposal changed or conditional curation is unsupported", Ref("ErrorResponse"))
+                    })
             },
             ["/v1/orgs/{orgId}/flights"] = new JsonObject
             {
@@ -836,7 +845,14 @@ public static class ServerOpenApi
             ("payload", new JsonObject { ["type"] = "object", ["additionalProperties"] = true })),
         ["CurateRequest"] = Obj(
             ("action", new JsonObject { ["type"] = "string", ["enum"] = new JsonArray("promote", "discard"), ["default"] = "promote" }),
-            ("index", IntProp("Optional 0-based staged entry index; omit to apply to all staged entries"))),
+            ("index", IntProp("0-based staged entry index; required with expectedProposal, otherwise omit to apply to all staged entries")),
+            ("expectedProposal", new JsonObject
+            {
+                ["type"] = "object",
+                ["description"] = "Apply only if both fields still match the staged proposal at index.",
+                ["required"] = new JsonArray("proposedBy", "entry"),
+                ["properties"] = new JsonObject { ["proposedBy"] = StrProp(), ["entry"] = StrProp() }
+            })),
         ["CurateResponse"] = Obj(
             ("ok", BoolProp()), ("storeName", StrProp()), ("action", StrProp()), ("promoted", IntProp())),
         ["ApprovalDecisionRequest"] = Obj(

@@ -129,7 +129,7 @@ public static class ApplianceHostBuilder
         var serverCfg = config.ServerBinding;
         var approvalMode = (options.ApprovalModeOverride
             ?? serverCfg?.ApprovalMode
-            ?? (options.EnableUi ? "interactive" : "deferred")).ToLowerInvariant();
+            ?? (options.EnableUi && clusterMode != "orleans" ? "interactive" : "deferred")).ToLowerInvariant();
 
         SignedApprovalVerifier? approvalVerifier = !string.IsNullOrWhiteSpace(serverCfg?.ApprovalHmacSecret)
             ? new SignedApprovalVerifier(
@@ -711,6 +711,11 @@ public static class ApplianceHostBuilder
                 ? Results.Json(new { ok = false, error = "Unauthorized." }, statusCode: 401)
                 : Results.Json(engine.GetAllActorStates()));
 
+        app.MapGet("/v1/state/{actor}/keys", (string actor, HttpContext ctx) =>
+            !security.AuthorizeRead(ctx)
+                ? Results.Json(new { ok = false, error = "Unauthorized." }, statusCode: 401)
+                : MissionHost.QueryActorKeys(ctx, engine, actor));
+
         app.MapGet("/v1/state/{actor}/{key}", async (string actor, string key, HttpContext ctx, CancellationToken reqCt) =>
         {
             if (!security.AuthorizeRead(ctx))
@@ -733,12 +738,7 @@ public static class ApplianceHostBuilder
                 return Results.Json(new { ok = false, error = "Unauthorized." }, statusCode: 401);
             if (!engine.ActiveBundle.Spec.Memories.Any(m => m.Name == storeName))
                 return Results.NotFound(new { error = $"Unknown memory store '{storeName}'." });
-            return Results.Json(new
-            {
-                storeName,
-                canonical = engine.Memory.PeekCanonical(storeName),
-                staged = engine.Memory.PeekStaged(storeName).Select(s => new { s.ProposedBy, s.Entry })
-            });
+            return Results.Json(OrgFabricEngine.MemorySnapshot(engine.Memory, storeName));
         });
 
         app.MapPost("/v1/memories/{storeName}/curate", async (string storeName, HttpContext ctx) =>
@@ -753,12 +753,8 @@ public static class ApplianceHostBuilder
                 return Results.Json(new { ok = false, error = parseErr }, statusCode: 400);
 
             var action = obj!["action"]?.GetValue<string>() ?? "promote";
-            int? idx = obj["index"] is JsonValue jv && jv.TryGetValue<int>(out var parsedIdx) ? parsedIdx : null;
-            int count = idx is { } index
-                ? engine.Memory.CurateStagedAtIndex("ServerCurator", storeName, index, promote: action != "discard")
-                : action == "discard"
-                    ? ClearAndZero(engine.Memory, storeName)
-                    : engine.Memory.CurateStagedProposals("ServerCurator", storeName);
+            if (MemoryCuration.Apply(engine.Memory, storeName, "ServerCurator", obj, action, out var count) is { } error)
+                return error;
             engine.BroadcastMemorySnapshot(storeName, "curator");
             return Results.Json(new { ok = true, storeName, action, promoted = count });
         });
@@ -883,7 +879,17 @@ public static class ApplianceHostBuilder
         app.MapGet("/v1/flights", (HttpContext ctx) =>
             !security.AuthorizeRead(ctx)
                 ? Results.Json(new { ok = false, error = "Unauthorized." }, statusCode: 401)
-                : Results.Json(engine.FlightLog));
+                : MissionHost.QueryFlights(ctx, engine));
+
+        app.MapGet("/v1/correlations", (HttpContext ctx) =>
+            !security.AuthorizeRead(ctx)
+                ? Results.Json(new { ok = false, error = "Unauthorized." }, statusCode: 401)
+                : MissionHost.QueryCorrelations(ctx, engine));
+
+        app.MapGet("/v1/telemetry", (HttpContext ctx) =>
+            !security.AuthorizeRead(ctx)
+                ? Results.Json(new { ok = false, error = "Unauthorized." }, statusCode: 401)
+                : Results.Json(engine.GetTelemetrySnapshot()));
 
         app.MapGet("/openapi.json", (HttpContext ctx) =>
             !security.AuthorizeRead(ctx)
@@ -923,6 +929,11 @@ public static class ApplianceHostBuilder
                 Inbox: inbox);
             security.MapUiLogin(app);
             AutoOrgVisualizerHost.MapVisualizerEndpoints(app, vizOpts, uiPath: "/ui");
+            MissionHost.Map(app, "appliance", options.ClusterMode.ToLowerInvariant(), options.PodIp,
+                ["bootstrap", "dispatch", "ring", "health", "approvals", "state", "stateKeys", "flights", "correlations", "telemetry", "memories", "stream",
+                    .. inbox is null ? Array.Empty<string>() : ["inbox"],
+                    .. KubernetesScale.MapIfConfigured(app, security)], security.AuthorizeRead, vizOpts.LoginPath,
+                authorizeMutation: security.AuthorizeControlPlaneMutation);
             app.MapGet("/", (HttpContext ctx) =>
             {
                 if (security.ReadAuthRequired && !security.AuthorizeRead(ctx))
@@ -962,8 +973,6 @@ public static class ApplianceHostBuilder
         SignedApprovalVerifier? approvalVerifier,
         List<IDisposable> disposables)
     {
-        if (options.EnableUi)
-            throw new NotSupportedException("--ui is not supported with --cluster orleans (use --cluster none or --cluster rendezvous for embedded Visualizer UI).");
         if (options.Watch)
             throw new NotSupportedException("--watch is not supported with --cluster orleans (use rolling deploys or OrgActorGrain.MigrateStateAsync).");
         if (approvalMode == "webhook" && HasApprovalGates(bundle.Spec))
@@ -1092,6 +1101,24 @@ public static class ApplianceHostBuilder
             // Grain calls need a running silo: refresh stats only once the host started.
             app.Lifetime.ApplicationStarted.Register(inbox.Start);
             app.Lifetime.ApplicationStopping.Register(() => inbox.StopAsync(TimeSpan.FromSeconds(3)).GetAwaiter().GetResult());
+        }
+        if (options.EnableUi)
+        {
+            security.MapUiLogin(app);
+            MissionHost.Map(app, "appliance", "orleans", options.PodIp,
+                ["ring", "health", "keyedState", "approvals", "memories", .. inbox is null ? Array.Empty<string>() : ["inbox"],
+                    .. KubernetesScale.MapIfConfigured(app, security)],
+                security.AuthorizeRead, security.HasAdminApiKey ? "/ui/login" : null,
+                authorizeMutation: security.AuthorizeControlPlaneMutation);
+            IResult OpenMission(HttpContext ctx)
+            {
+                if (security.AuthorizeRead(ctx)) return Results.Redirect("/mission");
+                if (security.HasAdminApiKey && ctx.Request.Headers.Accept.ToString().Contains("text/html", StringComparison.OrdinalIgnoreCase))
+                    return Results.Redirect("/ui/login");
+                return Results.Json(new { ok = false, error = "Unauthorized." }, statusCode: 401);
+            }
+            app.MapGet("/ui", OpenMission);
+            app.MapGet("/", OpenMission);
         }
         var actorDecls = bundle.Spec.Actors.ToDictionary(a => a.Name, StringComparer.Ordinal);
         engine.ForwardStatelessActors = true;
@@ -1308,7 +1335,7 @@ public static class ApplianceHostBuilder
             if (!security.AuthorizeRead(ctx))
                 return Results.Json(new { ok = false, error = "Unauthorized." }, statusCode: 401);
             if (!bundle.Spec.Memories.Any(m => m.Name == storeName)) return Results.NotFound(new { error = $"Unknown memory '{storeName}'." });
-            return Results.Json(new { storeName, canonical = memory.PeekCanonical(storeName), staged = memory.PeekStaged(storeName).Select(s => new { s.ProposedBy, s.Entry }) });
+            return Results.Json(OrgFabricEngine.MemorySnapshot(memory, storeName));
         });
 
         app.MapPost("/v1/memories/{storeName}/curate", async (string storeName, HttpContext ctx) =>
@@ -1323,12 +1350,8 @@ public static class ApplianceHostBuilder
                 return Results.Json(new { ok = false, error = parseErr }, statusCode: 400);
 
             var action = obj!["action"]?.GetValue<string>() ?? "promote";
-            int? idx = obj["index"] is JsonValue jv && jv.TryGetValue<int>(out var parsedIdx) ? parsedIdx : null;
-            int count = idx is { } index
-                ? memory.CurateStagedAtIndex("ServerCurator", storeName, index, promote: action != "discard")
-                : action == "discard"
-                    ? ClearAndZero(memory, storeName)
-                    : memory.CurateStagedProposals("ServerCurator", storeName);
+            if (MemoryCuration.Apply(memory, storeName, "ServerCurator", obj, action, out var count) is { } error)
+                return error;
             return Results.Json(new { ok = true, storeName, action, promoted = count });
         });
 
@@ -1464,12 +1487,6 @@ public static class ApplianceHostBuilder
         var ba = Encoding.UTF8.GetBytes(a);
         var bb = Encoding.UTF8.GetBytes(b);
         return ba.Length == bb.Length && CryptographicOperations.FixedTimeEquals(ba, bb);
-    }
-
-    private static int ClearAndZero(ScopedMemoryBroker mem, string storeName)
-    {
-        mem.ClearStaged(storeName);
-        return 0;
     }
 
     private static bool VerifyHmacSha256(string rawBody, string secret, string? providedHeader)

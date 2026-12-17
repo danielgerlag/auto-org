@@ -1,6 +1,6 @@
 """
 LangGraph Visualizer Parity (`AutoOrgVisualizerServer`):
-Serves the exact shared interactive SVG network UI (`viz_ui.html`) directly from Python,
+Serves the shared interactive SVG network UI (`viz_ui.html`) at `/` and Mission Control at `/mission`,
 streaming real-time SSE telemetry (`packet`, `node_status`, `actor_state`, `memory_state`, `flight`,
 `approval_pending`, `approval_resolved`) and wiring in-browser Approve/Reject buttons directly to
 native LangGraph `interrupt()` checkpoints (`engine.resume_approval(...)`).
@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import os
 from pathlib import Path
 import queue
 import threading
@@ -22,7 +23,8 @@ from typing import Any
 from urllib.parse import unquote
 import uuid
 
-from .ingress import validate_external_ingress
+from .ingress import validate_external_ingress, validate_external_ingress_target
+from .memory_backends import InMemoryStoreBackend
 
 MAX_VIZ_BODY_BYTES = 1024 * 1024  # 1 MiB
 
@@ -186,6 +188,49 @@ def _gate_match(actor: str, role: str, bound_hash: str, request_id: str | None) 
     return match
 
 
+def _field_type(field: dict[str, Any]) -> str:
+    raw = field.get("typeName") or field.get("type") or "Str"
+    return raw if isinstance(raw, str) else raw["name"]
+
+
+def _dispatch_schema(ir: dict[str, Any]) -> dict[str, Any]:
+    messages = ir.get("messages") or []
+    declared = {m["name"] for m in messages}
+    routes: list[dict[str, str]] = []
+
+    def add_route(sender: str, target: str, msg_type: str) -> None:
+        if msg_type not in declared or validate_external_ingress(ir, sender, msg_type):
+            return
+        if validate_external_ingress_target(ir, target):
+            return
+        route = {"externalSender": sender, "targetActor": target, "msgType": msg_type}
+        if route not in routes:
+            routes.append(route)
+
+    for actor in ir.get("actors") or []:
+        for handler in actor.get("handlers") or []:
+            if handler.get("handlerKind", "message") != "message":
+                continue
+            for sender in handler.get("allowedSources") or []:
+                add_route(sender, actor["name"], handler["msgType"])
+    for agent in ir.get("agents") or []:
+        for msg_type in agent.get("receives") or []:
+            add_route("*", agent["name"], msg_type)
+
+    external = {r["msgType"] for r in routes}
+    return {
+        "routes": routes,
+        "messages": [
+            {"name": m["name"], "fields": [
+                {"name": f["name"], "typeName": _field_type(f)}
+                for f in m.get("fields") or []
+            ]}
+            for m in messages if m["name"] in external
+        ],
+        "enums": [{"name": e["name"], "values": e["values"]} for e in ir.get("enums") or []],
+    }
+
+
 def _derive_default_entry(bundle: dict[str, Any]) -> dict[str, Any]:
     ir = bundle["ir"]
     sender, target, msg_type = "Client", "", ""
@@ -208,7 +253,7 @@ def _derive_default_entry(bundle: dict[str, Any]) -> dict[str, Any]:
     id_field: str | None = None
     if msg_decl:
         for f in msg_decl.get("fields") or []:
-            tname = f.get("typeName") or (f.get("type") or {}).get("name", "Str")
+            tname = _field_type(f)
             fields.append({"name": f["name"], "type": tname})
             if id_field is None and tname == "Id":
                 id_field = f["name"]
@@ -254,6 +299,10 @@ class AutoOrgVisualizerServer:
         prev_signal = engine.on_signal
 
         def _on_sig(sig_type: str, corr_id: str, data: dict[str, Any]) -> None:
+            if sig_type == "flight" and data.get("eventKind") == "HOT_SWAP_LAW":
+                self._topology = build_topology(engine.bundle, engine.bindings)
+                self._default_entry = _derive_default_entry(engine.bundle)
+                self.broadcast("deployment", {})
             self.broadcast(sig_type, {"correlationId": corr_id, "data": data})
             if prev_signal is not None:
                 prev_signal(sig_type, corr_id, data)
@@ -268,15 +317,16 @@ class AutoOrgVisualizerServer:
         msg = json.dumps({"eventType": event_type, "payload": payload})
         with self._lock:
             for q in list(self._subscribers.values()):
-                if q.full():
-                    try:
-                        q.get_nowait()  # Drop oldest event on backpressure (matching .NET DropOldest)
-                    except queue.Empty:
-                        pass
                 try:
                     q.put_nowait(msg)
                 except queue.Full:
-                    pass
+                    # An authoritative snapshot supersedes the incomplete backlog.
+                    while True:
+                        try:
+                            q.get_nowait()
+                        except queue.Empty:
+                            break
+                    q.put_nowait('{"eventType":"resync","payload":{}}')
 
     def start(self) -> None:
         if self.inbox is not None:
@@ -338,7 +388,6 @@ class AutoOrgVisualizerServer:
 
     def _dispatch_through_inbox(self, corr_id: str, sender: str, target: str, msg_type: str, payload: dict[str, Any],
                                 raw: bytes) -> tuple[int, dict[str, Any]]:
-        from .ingress import validate_external_ingress_target
         from .ingress_inbox import IngressRejectedError, IngressSubmission, InboxStatus, sha256_hex, validate_external_route
         from .kernel import OrgEnvelope
 
@@ -420,17 +469,34 @@ class AutoOrgVisualizerServer:
         except Exception as exc:
             self.broadcast("run_completed", {"correlationId": corr_id, "ok": False, "error": str(exc)})
 
+    def _pending_snapshot(self) -> list[dict[str, Any]]:
+        with self._lock:
+            return list(self._pending_approvals.values())
+
     def _make_handler(self):
         parent = self
+        started = time.monotonic()
+        content_types = {".html": "text/html", ".css": "text/css", ".js": "text/javascript"}
+        mission_dir = Path(__file__).with_name("mission")
+        if not mission_dir.is_dir():
+            mission_dir = Path(__file__).resolve().parents[3] / "mission-control"
+        mission = {
+            f"/mission/{file.name}": (content_types[file.suffix], file.read_bytes())
+            for file in mission_dir.glob("*")
+            if (file.name == "index.html" or file.suffix in {".js", ".css"})
+            and not file.is_symlink() and file.is_file()
+        }
 
         class Handler(BaseHTTPRequestHandler):
             def log_message(self, fmt: str, *args: Any) -> None:
                 return
 
             def _json(self, status: int, data: dict[str, Any]) -> None:
-                raw = json.dumps(data).encode("utf-8")
+                self._send(status, "application/json", json.dumps(data).encode("utf-8"))
+
+            def _send(self, status: int, content_type: str, raw: bytes) -> None:
                 self.send_response(status)
-                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Type", content_type)
                 self.send_header("Content-Length", str(len(raw)))
                 self.end_headers()
                 self.wfile.write(raw)
@@ -438,12 +504,34 @@ class AutoOrgVisualizerServer:
             def do_GET(self) -> None:
                 path = self.path.split("?", 1)[0]
                 if path == "/":
-                    raw = parent._ui_html.encode("utf-8")
-                    self.send_response(200)
-                    self.send_header("Content-Type", "text/html; charset=utf-8")
-                    self.send_header("Content-Length", str(len(raw)))
-                    self.end_headers()
-                    self.wfile.write(raw)
+                    self._send(200, "text/html; charset=utf-8", parent._ui_html.encode("utf-8"))
+                    return
+
+                if path == "/mission/discovery":
+                    self._json(200, {
+                        "protocolVersion": 1,
+                        "runtime": "Python",
+                        "mode": "visualizer",
+                        "capabilities": ["bootstrap", "approvals", "approvalQueue", "state", "flights", "dispatch", "memories", "stream"],
+                        "cluster": "Standalone",
+                        "node": {
+                            "id": str(os.getpid()),
+                            "uptimeSeconds": time.monotonic() - started,
+                            "cpuSeconds": time.process_time(),
+                            "processors": os.cpu_count() or 1,
+                        },
+                    })
+                    return
+
+                if path in ("/mission", "/mission/"):
+                    path = "/mission/index.html"
+                if path in mission:
+                    content_type, raw = mission[path]
+                    self._send(200, f"{content_type}; charset=utf-8", raw)
+                    return
+
+                if path == "/api/approvals/pending":
+                    self._json(200, {"pending": parent._pending_snapshot()})
                     return
 
                 if path == "/api/bootstrap":
@@ -456,6 +544,8 @@ class AutoOrgVisualizerServer:
                             "canonical": b.read_all(),
                             "staged": [{"proposedBy": a, "entry": e} for a, e in b.peek_staged()],
                         }
+                        if isinstance(b, InMemoryStoreBackend):
+                            memories[m["name"]]["conditionalCuration"] = True
                     actor_states = {
                         an: {
                             k: {fk: (sorted(fv) if isinstance(fv, set) else fv) for fk, fv in list(st.fields.items())}
@@ -463,11 +553,10 @@ class AutoOrgVisualizerServer:
                         }
                         for an, by_k in list(parent.engine.actor_states.items())
                     }
-                    with parent._lock:
-                        pending = list(parent._pending_approvals.values())
                     self._json(200, {
                         "topology": parent._topology,
                         "defaultEntry": parent._default_entry,
+                        "dispatchSchema": _dispatch_schema(parent.engine.ir),
                         "bundle": {
                             "contractSha256": parent.engine.bundle.get("contractSha256", ""),
                             "lawSha256": parent.engine.bundle.get("lawSha256", ""),
@@ -477,7 +566,7 @@ class AutoOrgVisualizerServer:
                         "tlaSource": "",
                         "scenarios": parent.scenarios,
                         "interactiveApprovals": parent.interactive_mode,
-                        "pendingApprovals": pending,
+                        "pendingApprovals": parent._pending_snapshot(),
                         "actorStates": actor_states,
                         "memories": memories,
                         "flights": list(parent.engine.flight_log),
@@ -491,8 +580,11 @@ class AutoOrgVisualizerServer:
                         parent._subscribers[sub_id] = q
                     self.send_response(200)
                     self.send_header("Content-Type", "text/event-stream")
+                    self.send_header("X-Accel-Buffering", "no")
                     self.send_header("Cache-Control", "no-cache")
-                    self.send_header("Connection", "keep-alive")
+                    # An SSE response has no content length. EOF lets EventSource reconnect.
+                    self.send_header("Connection", "close")
+                    self.close_connection = True
                     self.end_headers()
                     try:
                         self.wfile.write(f'data: {{"eventType":"connected","payload":{{"subscriberId":"{sub_id}"}}}}\n\n'.encode("utf-8"))
@@ -556,7 +648,7 @@ class AutoOrgVisualizerServer:
                         id_field = None
                         if mdecl:
                             for f in mdecl.get("fields") or []:
-                                if (f.get("typeName") or (f.get("type") or {}).get("name")) == "Id":
+                                if _field_type(f) == "Id":
                                     id_field = f["name"]
                                     break
                         if id_field:
@@ -619,7 +711,26 @@ class AutoOrgVisualizerServer:
                             return
                         action = body.get("action", "promote")
                         idx = body.get("index")
-                        if isinstance(idx, int):
+                        if "expectedProposal" in body:
+                            expected = body["expectedProposal"]
+                            if type(idx) is not int or idx < 0:
+                                self._json(400, {"error": "Expected a non-negative integer index"})
+                                return
+                            if not isinstance(expected, dict) or not all(
+                                isinstance(expected.get(key), str) for key in ("proposedBy", "entry")
+                            ):
+                                self._json(400, {"error": "Invalid expectedProposal"})
+                                return
+                            if not isinstance(b, InMemoryStoreBackend):
+                                self._json(409, {"error": "Conditional curation is not supported"})
+                                return
+                            count = b.curate_staged_if_matches(
+                                idx, (expected["proposedBy"], expected["entry"]), promote=(action != "discard")
+                            )
+                            if count is None:
+                                self._json(409, {"error": "Staged proposal has changed"})
+                                return
+                        elif isinstance(idx, int):
                             count = parent.engine.memory.curate_staged_at_index(store_name, idx, promote=(action != "discard"))
                         elif action == "discard":
                             b.clear_staged()

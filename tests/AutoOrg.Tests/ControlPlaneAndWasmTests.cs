@@ -264,6 +264,40 @@ public sealed class ControlPlaneAndWasmTests
             // 1. Admin port isolation: control plane /v1/orgs and /ui return 404 on public port!
             Assert.Equal(HttpStatusCode.NotFound, (await pub1.GetAsync("/v1/orgs")).StatusCode);
             Assert.Equal(HttpStatusCode.NotFound, (await pub1.GetAsync("/ui")).StatusCode);
+            Assert.Equal(HttpStatusCode.NotFound, (await pub1.GetAsync("/mission/discovery")).StatusCode);
+            Assert.Equal(HttpStatusCode.NotFound, (await adm2.GetAsync("/mission")).StatusCode);
+            Assert.Equal(HttpStatusCode.NotFound, (await pub1.GetAsync("/api/stream", HttpCompletionOption.ResponseHeadersRead)).StatusCode);
+            Assert.Equal(HttpStatusCode.NotFound, (await adm2.GetAsync("/api/stream", HttpCompletionOption.ResponseHeadersRead)).StatusCode);
+            using var anonymous = new HttpClient { BaseAddress = adm1.BaseAddress };
+            Assert.Equal(HttpStatusCode.Unauthorized, (await anonymous.GetAsync("/api/stream", HttpCompletionOption.ResponseHeadersRead)).StatusCode);
+            using var discovery = JsonDocument.Parse(await adm1.GetStringAsync("/mission/discovery"));
+            Assert.Equal("control", discovery.RootElement.GetProperty("mode").GetString());
+            Assert.Equal("cp-1", discovery.RootElement.GetProperty("node").GetProperty("id").GetString());
+            Assert.Contains(discovery.RootElement.GetProperty("capabilities").EnumerateArray(), cap => cap.GetString() == "topology");
+            Assert.Contains(discovery.RootElement.GetProperty("capabilities").EnumerateArray(), cap => cap.GetString() == "stream");
+
+            using var stream = await adm1.GetAsync("/api/stream", HttpCompletionOption.ResponseHeadersRead);
+            stream.EnsureSuccessStatusCode();
+            Assert.Equal("text/event-stream", stream.Content.Headers.ContentType?.MediaType);
+            using var lines = new StreamReader(await stream.Content.ReadAsStreamAsync());
+            async Task<JsonElement> NextEvent(string type, string? orgId)
+            {
+                using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+                while (await lines.ReadLineAsync(timeout.Token) is { } line)
+                {
+                    if (line.Length == 0 || line.StartsWith(':')) continue;
+                    Assert.StartsWith("data: ", line);
+                    using var doc = JsonDocument.Parse(line[6..]);
+                    var message = doc.RootElement;
+                    var eventType = message.GetProperty("eventType").GetString();
+                    if (eventType != type && eventType is not ("deployment" or "connected")) continue;
+                    Assert.Equal(type, eventType);
+                    Assert.Equal(orgId, message.GetProperty("orgId").GetString());
+                    return message.GetProperty("payload").Clone();
+                }
+                throw new EndOfStreamException();
+            }
+            Assert.True((await NextEvent("connected", null)).TryGetProperty("subscriberId", out _));
 
             // 2. Deploy two independent orgs (org-alpha & org-beta) on node-1
             foreach (var orgId in new[] { "org-alpha", "org-beta" })
@@ -271,10 +305,31 @@ public sealed class ControlPlaneAndWasmTests
                 var dep = await adm1.PostAsync($"/v1/orgs/{orgId}/deploy", new StringContent(
                     JsonSerializer.Serialize(new { aorgSource = orgV1 }), Encoding.UTF8, "application/json"));
                 dep.EnsureSuccessStatusCode();
+                Assert.Equal(1, (await NextEvent("deployment", orgId)).GetProperty("generation").GetInt64());
             }
+
+            var localKey = Enumerable.Range(1, 50).Select(i => $"local-{i}")
+                .First(k => OrgClusterRouter.PickOwner("org-beta::AccountActor", k, ring).PeerId == "cp-1");
+            (await pub1.PostAsync("/v1/orgs/org-beta/ingress/AccountActor/Credit", new StringContent(
+                JsonSerializer.Serialize(new { correlationId = localKey, sender = "Gateway", envelopeId = "e-local", payload = new { acct_id = localKey, amount_usd = 10 } }),
+                Encoding.UTF8, "application/json"))).EnsureSuccessStatusCode();
+            var actor = await NextEvent("actor_state", "org-beta");
+            Assert.Equal(localKey, actor.GetProperty("correlationId").GetString());
+            Assert.Equal("AccountActor", actor.GetProperty("data").GetProperty("actorName").GetString());
+            Assert.Equal(localKey, actor.GetProperty("data").GetProperty("key").GetString());
 
             var listJson = JsonDocument.Parse(await adm1.GetStringAsync("/v1/orgs")).RootElement;
             Assert.Equal(2, listJson.GetProperty("orgs").GetArrayLength());
+
+            using var snapshot = JsonDocument.Parse(await adm1.GetStringAsync("/api/orgs/org-alpha/topology"));
+            var evidence = snapshot.RootElement.GetProperty("bundle");
+            var expected = OrgBundle.Build(AorgParser.Parse(orgV1), orgV1);
+            Assert.Equal(expected.ContractSha256, evidence.GetProperty("contractSha256").GetString());
+            Assert.Equal(expected.LawSha256, evidence.GetProperty("lawSha256").GetString());
+            var attestation = evidence.GetProperty("attestation");
+            Assert.Equal("dev_bfs", attestation.GetProperty("tier").GetString());
+            Assert.Equal("NonNeg", Assert.Single(attestation.GetProperty("propertiesProved").EnumerateArray()).GetString());
+            Assert.False(evidence.TryGetProperty("rawSource", out _));
 
             // Multi-org Visualizer dashboard renders on admin port!
             var uiHtml = await adm1.GetStringAsync("/ui");
@@ -311,6 +366,10 @@ public sealed class ControlPlaneAndWasmTests
             upgResp.EnsureSuccessStatusCode();
             var upgJson = JsonDocument.Parse(await upgResp.Content.ReadAsStringAsync()).RootElement;
             Assert.Equal(2, upgJson.GetProperty("generation").GetInt64());
+            Assert.Equal(2, (await NextEvent("deployment", "org-alpha")).GetProperty("generation").GetInt64());
+            using var updated = JsonDocument.Parse(await adm1.GetStringAsync("/api/orgs/org-alpha/topology"));
+            Assert.Equal(OrgBundle.Build(AorgParser.Parse(orgV2), orgV2).LawSha256,
+                updated.RootElement.GetProperty("bundle").GetProperty("lawSha256").GetString());
 
             // Second credit on org-alpha uses v1.1.0 (+1 bonus -> 100 + 50 + 1 = 151) on cp-2!
             var alphaResp2 = await pub1.PostAsync("/v1/orgs/org-alpha/ingress/AccountActor/Credit", new StringContent(
@@ -321,18 +380,35 @@ public sealed class ControlPlaneAndWasmTests
             Assert.Equal(151, alphaSt2.GetProperty("fields").GetProperty("balance_usd").GetInt32());
 
             // 5. Pause -> 503, Resume -> 200, Delete -> 404 on org-beta
+            const string beta = "/v1/orgs/org-beta";
+            async Task<string> ReviewedDeleteAsync()
+            {
+                using var details = JsonDocument.Parse(await adm1.GetStringAsync(beta));
+                return $"{beta}?expectedRevision={Uri.EscapeDataString(details.RootElement.GetProperty("deleteRevision").GetString()!)}";
+            }
+            var reviewed = await ReviewedDeleteAsync();
             (await adm1.PostAsync("/v1/orgs/org-beta/pause", null)).EnsureSuccessStatusCode();
+            Assert.Equal("paused", (await NextEvent("deployment", "org-beta")).GetProperty("status").GetString());
             var pausedResp = await pub1.PostAsync("/v1/orgs/org-beta/ingress/AccountActor/Credit", new StringContent(
                 JsonSerializer.Serialize(new { correlationId = "acct-p", sender = "Gateway", envelopeId = "e-bp", payload = new { acct_id = "acct-p", amount_usd = 10 } }),
                 Encoding.UTF8, "application/json"));
             Assert.Equal(HttpStatusCode.ServiceUnavailable, pausedResp.StatusCode);
 
             (await adm1.PostAsync("/v1/orgs/org-beta/resume", null)).EnsureSuccessStatusCode();
+            Assert.Equal("active", (await NextEvent("deployment", "org-beta")).GetProperty("status").GetString());
+            Assert.Equal(HttpStatusCode.Conflict, (await adm2.DeleteAsync(reviewed)).StatusCode);
             (await adm1.DeleteAsync("/v1/orgs/org-beta")).EnsureSuccessStatusCode();
+            Assert.Equal("retired", (await NextEvent("deployment", "org-beta")).GetProperty("status").GetString());
             var deletedResp = await pub1.PostAsync("/v1/orgs/org-beta/ingress/AccountActor/Credit", new StringContent(
                 JsonSerializer.Serialize(new { correlationId = "acct-d", sender = "Gateway", envelopeId = "e-bd", payload = new { acct_id = "acct-d", amount_usd = 10 } }),
                 Encoding.UTF8, "application/json"));
             Assert.Equal(HttpStatusCode.NotFound, deletedResp.StatusCode);
+
+            // Reusing the same ID, source and generation must not revive an old review.
+            (await adm2.PostAsync($"{beta}/deploy", new StringContent(
+                JsonSerializer.Serialize(new { aorgSource = orgV1 }), Encoding.UTF8, "application/json"))).EnsureSuccessStatusCode();
+            Assert.Equal(HttpStatusCode.Conflict, (await adm2.DeleteAsync(reviewed)).StatusCode);
+            (await adm2.DeleteAsync(await ReviewedDeleteAsync())).EnsureSuccessStatusCode();
 
             await node1.App.StopAsync();
             await node2.App.StopAsync();

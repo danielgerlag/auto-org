@@ -13,6 +13,23 @@ const aorgLanguage = {
   aliases: ['.aorg']
 }
 
+const aorgOutputLanguage = {
+  name: 'aorg-output',
+  scopeName: 'source.aorg-output',
+  patterns: [
+    { match: '\\[(?:ERROR)\\]|\\b(?:FAIL|VIOLATED|VIOLATION)\\b|\\bAORG\\d{3}\\b', name: 'markup.deleted.aorg-output' },
+    { match: '\\[(?:OK)\\]|\\b(?:PASS|PROVED)\\b|✓', name: 'markup.inserted.aorg-output' },
+    { match: '\\[(?:WARN)\\]', name: 'markup.changed.aorg-output' },
+    { match: '\\[(?:PARSE|STATIC|SMT|MODEL|COVER|REDUCE|BOUNDS|LIMITS|ASSUME|PROPERTY)\\]', name: 'keyword.control.aorg-output' },
+    { match: '\\bStep \\d+:', name: 'entity.name.function.aorg-output' },
+    { match: '\\b(?:states|transitions|handlers|branches|decision_rows|contract|law|keys)=', name: 'variable.parameter.aorg-output' },
+    { match: '"(?:\\\\.|[^"\\\\])*"', name: 'string.quoted.double.aorg-output' },
+    { match: '\\b\\d+(?:\\.\\d+)?(?:ms|s)?\\b', name: 'constant.numeric.aorg-output' },
+    { match: '->|=>|<=|>=|==|!=|&&|\\|\\|', name: 'keyword.operator.aorg-output' },
+    { match: '^\\s*[~+-]\\s', name: 'markup.changed.aorg-output' }
+  ]
+}
+
 export default defineConfig({
   title: 'auto-org',
   description: 'Autonomous Organization Language (.aorg). Prompting is advice. Topology is law.',
@@ -32,7 +49,7 @@ export default defineConfig({
       light: 'github-light',
       dark: 'tokyo-night'
     },
-    languages: [aorgLanguage]
+    languages: [aorgLanguage, aorgOutputLanguage]
   },
 
   themeConfig: {
@@ -74,6 +91,8 @@ export default defineConfig({
       {
         text: 'Tutorials',
         items: [
+          { text: 'Language Basics', link: '/language-tutorial' },
+          { text: 'Verification Walkthrough', link: '/verification-walkthrough' },
           { text: 'Remembering Chatbot App', link: '/chatbot-tutorial' },
           { text: 'GitHub Software Factory', link: '/github-factory-tutorial' },
           { text: 'Self-Learning Loop Tutorial', link: '/self-learning-tutorial' },
@@ -96,6 +115,7 @@ export default defineConfig({
         text: 'Verification',
         items: [
           { text: 'Overview & Verification Layers', link: '/verification' },
+          { text: 'Verification Walkthrough', link: '/verification-walkthrough' },
           { text: 'Bounded Model Checking & Testing', link: '/verification/model-checking' },
           { text: 'Unbounded Proofs (aorg prove)', link: '/verification/unbounded-proofs' },
           { text: 'Assurance Policies & Certificates', link: '/verification/certificates-and-trust' },
@@ -148,6 +168,8 @@ export default defineConfig({
         text: 'Tutorials',
         collapsed: false,
         items: [
+          { text: 'Language Basics', link: '/language-tutorial' },
+          { text: 'Verification Walkthrough', link: '/verification-walkthrough' },
           { text: 'Remembering Chatbot App', link: '/chatbot-tutorial' },
           { text: 'GitHub Software Factory', link: '/github-factory-tutorial' },
           { text: 'Self-Learning Loop Tutorial', link: '/self-learning-tutorial' },
@@ -172,6 +194,7 @@ export default defineConfig({
         collapsed: false,
         items: [
           { text: 'Overview & Layers', link: '/verification' },
+          { text: 'Verification Walkthrough', link: '/verification-walkthrough' },
           { text: 'Bounded Model Checking & Testing', link: '/verification/model-checking' },
           { text: 'Unbounded Proofs (aorg prove)', link: '/verification/unbounded-proofs' },
           { text: 'Assurance Policies & Certificates', link: '/verification/certificates-and-trust' },

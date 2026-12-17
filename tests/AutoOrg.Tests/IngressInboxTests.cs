@@ -1806,7 +1806,9 @@ public sealed partial class IngressInboxTests
             && e.GetProperty("payload").GetProperty("correlationId").GetString() == "UI-1"
             && e.GetProperty("payload").GetProperty("ok").GetBoolean()), "run_completed for the UI dispatch");
         await Eventually(() => events.Any(e => e.GetProperty("eventType").GetString() == "ingress_queue"), "an ingress_queue signal");
-        var queue = events.First(e => e.GetProperty("eventType").GetString() == "ingress_queue").GetProperty("payload");
+        var queueEvent = events.First(e => e.GetProperty("eventType").GetString() == "ingress_queue");
+        Assert.Equal("local", queueEvent.GetProperty("orgId").GetString());
+        var queue = queueEvent.GetProperty("payload");
         Assert.True(queue.TryGetProperty("depth", out _) && queue.TryGetProperty("oldestAge", out _));
 
         var refused = await app.Http.PostAsync("/api/dispatch", Json(new

@@ -1,0 +1,175 @@
+org TreasuryOps version "1.0.0" {
+
+  msg WireRequested(wire_id: Id, account: Str, amount_usd: Int, corridor: Str)
+  msg WireValidated(wire_id: Id, account: Str, amount_usd: Int, corridor: Str)
+  msg ScreeningCompleted(wire_id: Id, amount_usd: Int, risk_level: Str)
+  msg SettlementApproved(wire_id: Id, amount_usd: Int)
+  msg WireSettled(wire_id: Id, amount_usd: Int, rail_ref: Str)
+  msg ApprovalGranted(wire_id: Id, role: Str, payload_hash: Hash)
+
+  role TreasuryApprover { sla: 2h on_timeout -> default_reject }
+  role RiskCommittee { sla: 4h on_timeout -> default_reject }
+
+  tool SwiftRail {
+    effect: external_irreversible
+    cost_usd: 0.05
+    op send_wire(wire_id: Id, amount_usd: Int) -> Str
+  }
+
+  tool SanctionsApi {
+    effect: read_only
+    cost_usd: 0.01
+    op screen(wire_id: Id, account: Str) -> Str
+  }
+
+  tool TreasuryLedger {
+    effect: sandboxed_mutating
+    op post_settlement(wire_id: Id, amount_usd: Int, rail_ref: Str) -> Str
+  }
+
+  memory WireJournal : log { classification: Public }
+  memory CorridorRules : semantic { classification: Public }
+
+  memory_group JournalAccess {
+    WireJournal: read | append
+  }
+
+  memory_group AmlContext {
+    CorridorRules: read
+    WireJournal: read
+  }
+
+  decision WireApprovalPolicy(amount_usd: Int, risk_level: Str) -> Str by table(first) {
+    when risk_level == "high" => "risk_committee"
+    when amount_usd >= 25000  => "treasury_approver"
+    when true                 => "auto_settle"
+  }
+
+  judge AmlJudge(corridor: Str) {
+    model: decision_tier("fast-judge")
+    questions {
+      aml_flag: noul("Indicates sanctioned corridor or structuring risk")
+    }
+  }
+
+  // ==================== DOMAIN 1: ORIGINATION ====================
+  actor WireIntake keyed_by(wire_id: Id) {
+    memory_groups: [JournalAccess]
+    state {
+      account: Str = ""
+      amount_usd: Int = 0
+    }
+    on m: WireRequested from TreasuryPortal {
+      require m.amount_usd > 0
+      account = m.account
+      amount_usd = m.amount_usd
+      append WireJournal(wire_id)
+      emit WireValidated(wire_id, m.account, m.amount_usd, m.corridor) -> SanctionsScreener
+    }
+  }
+
+  // ==================== DOMAIN 2: SCREENING ====================
+  actor SanctionsScreener keyed_by(wire_id: Id) {
+    state {
+      screened: Bool = false
+    }
+    on m: WireValidated from WireIntake {
+      require !screened
+      call SanctionsApi.screen(wire_id, m.account)
+      screened = true
+      emit ScreeningCompleted(wire_id, m.amount_usd, "low") -> ApprovalGate
+    }
+  }
+
+  agent AmlAnalystAgent {
+    harness { model: tier("reasoning"), max_turns: 2 }
+    memory_groups: [AmlContext]
+    tools: []
+    receives: [WireValidated]
+    emits: [ScreeningCompleted -> ApprovalGate]
+    escalates_to: RiskCommittee
+    directive: "Review corridor and sanctions screen and emit ScreeningCompleted."
+  }
+
+  actor ApprovalGate keyed_by(wire_id: Id) {
+    state {
+      amount_usd: Int = 0
+      policy: Str = "pending"
+      approved: Bool = false
+    }
+    on m: ScreeningCompleted from SanctionsScreener {
+      require !approved
+      let pol = decide WireApprovalPolicy(m.amount_usd, m.risk_level)
+      amount_usd = m.amount_usd
+      policy = pol
+      if pol == "risk_committee" {
+        request_approval {RiskCommittee} on_hash wire_id
+      } else if pol == "treasury_approver" {
+        request_approval {TreasuryApprover} on_hash wire_id
+      } else {
+        approved = true
+        emit SettlementApproved(wire_id, m.amount_usd) -> SettlementExecutor
+      }
+    }
+    on m: ScreeningCompleted from AmlAnalystAgent {
+      require !approved
+      amount_usd = m.amount_usd
+      approved = true
+      emit SettlementApproved(wire_id, m.amount_usd) -> SettlementExecutor
+    }
+    on a: ApprovalGranted from TreasuryApprover {
+      require !approved
+      approved = true
+      emit SettlementApproved(wire_id, amount_usd) -> SettlementExecutor
+    }
+    on a: ApprovalGranted from RiskCommittee {
+      require !approved
+      approved = true
+      emit SettlementApproved(wire_id, amount_usd) -> SettlementExecutor
+    }
+  }
+
+  // ==================== DOMAIN 3: SETTLEMENT ====================
+  actor SettlementExecutor keyed_by(wire_id: Id) {
+    state {
+      settled: Bool = false
+      rail_ref: Str = ""
+    }
+    on m: SettlementApproved from ApprovalGate {
+      require !settled
+      call SwiftRail.send_wire(wire_id, m.amount_usd)
+      call TreasuryLedger.post_settlement(wire_id, m.amount_usd, wire_id)
+      settled = true
+      rail_ref = wire_id
+      emit WireSettled(wire_id, m.amount_usd, wire_id) -> ReconciliationReporter
+    }
+  }
+
+  actor ReconciliationReporter keyed_by(wire_id: Id) {
+    memory_groups: [JournalAccess]
+    state {
+      reconciled: Bool = false
+    }
+    on m: WireSettled from SettlementExecutor {
+      require !reconciled
+      reconciled = true
+      append WireJournal(wire_id)
+      emit WireSettled(wire_id, m.amount_usd, m.rail_ref) -> External
+    }
+  }
+
+  domain Origination {
+    actors: [WireIntake]
+    agents: []
+  }
+
+  domain Screening {
+    actors: [SanctionsScreener, ApprovalGate]
+    agents: [AmlAnalystAgent]
+  }
+
+  domain Settlement {
+    actors: [SettlementExecutor, ReconciliationReporter]
+    agents: []
+  }
+}

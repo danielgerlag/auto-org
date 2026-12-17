@@ -104,6 +104,7 @@ dotnet publish infra/scale-test/orleans-host/ScaleOrleansHost.csproj -c Release 
 cp infra/scale-test/order-mesh.orgir.json infra/scale-test/orleans-host/Dockerfile "$STAGE/orleans/"
 
 cp -R src/python/autoorg-core/autoorg_core src/python/autoorg-core/pyproject.toml src/python/autoorg-core/README.md "$STAGE/python/autoorg-core/"
+cp -R src/mission-control "$STAGE/python/autoorg-core/autoorg_core/mission"
 cp -R src/langgraph/autoorg src/langgraph/pyproject.toml "$STAGE/python/autoorg-langgraph/"
 cp infra/scale-test/order-mesh.orgir.json infra/scale-test/aorg.k8s.toml infra/scale-test/python-host/server.py "$STAGE/python/"
 cp infra/scale-test/python-host/Dockerfile.acr "$STAGE/python/Dockerfile"

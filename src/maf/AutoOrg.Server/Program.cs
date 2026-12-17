@@ -84,7 +84,7 @@ await using (server)
         $"listening on {C("1;32", $"http://{options.BindHost}:{options.Port}")}" +
         (options.AdminPort is { } ap && ap != options.Port ? $"  {C("33", $"admin: http://{displayHost}:{ap}")}" : "") +
         $"  {C("36", $"Docs: http://{displayHost}:{adminOrPort}/docs")}" +
-        (options.EnableUi ? $"  {C("36", $"UI: http://{displayHost}:{adminOrPort}/ui")}" : ""));
+        (options.EnableUi ? $"  {C("36", $"UI: http://{displayHost}:{adminOrPort}/ui  Mission: http://{displayHost}:{adminOrPort}/mission")}" : ""));
     await server.App.RunAsync();
 }
 return 0;

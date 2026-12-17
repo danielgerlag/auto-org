@@ -1,0 +1,94 @@
+.op-telemetry, .op-columns, .op-trends {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 18px;
+  font-variant-numeric: tabular-nums;
+}
+.op-columns { grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr); }
+@media (min-width: 1091px) {
+  .op-columns:has(.op-facts) {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1.35fr);
+    align-items: start;
+  }
+}
+.op-columns > *, .op-node > *, .op-trend { min-width: 0; }
+.op-columns a, .op-meta a { text-decoration: none; font-size: 13px; font-weight: 550; }
+:is(.op-columns, .op-meta) a:hover { text-decoration: underline; }
+.op-heading, .op-item { justify-content: space-between; }
+.op-ok.badge { color: var(--green); }
+:is(.op-columns, .op-node) .badge.muted { color: var(--muted); }
+.op-telemetry {
+  align-items: center;
+  background:
+    radial-gradient(ellipse 40% 160% at 6% 20%, color-mix(in srgb, var(--accent) 10%, transparent), transparent),
+    linear-gradient(110deg, transparent 45%, color-mix(in srgb, var(--violet) 6%, transparent)),
+    var(--surface);
+}
+.op-node { display: flex; align-items: center; gap: clamp(12px, 2vw, 32px); }
+.op-node .row { gap: 8px; }
+.op-node .row small, .op-trend small, .op-orbit small {
+  text-transform: uppercase;
+  font: 600 11px/1.4 var(--mono);
+  letter-spacing: .08em;
+}
+.op-node h2 { font-size: clamp(1.4rem, 2vw, 2rem); margin: 7px 0; }
+.op-orbit {
+  position: relative;
+  display: grid;
+  place-items: center;
+  text-align: center;
+  flex: none;
+  width: clamp(96px, 10vw, 148px);
+  aspect-ratio: 1;
+  background: radial-gradient(circle, var(--panel) 44%, transparent 45%);
+}
+.op-orbit svg { width: 100%; position: absolute; fill: none; stroke: var(--accent); }
+.op-orbit circle:first-child { stroke-opacity: .45; }
+.op-orbit circle:nth-child(2) { stroke-opacity: .24; }
+.op-orbit circle:nth-child(3) { stroke-dasharray: 1 4; stroke-opacity: .6; stroke-width: 3; }
+.op-orbit strong { display: block; line-height: 1; font-size: 1.65rem; }
+.op-orbit small { font-size: 10px; }
+.op-peer { fill: var(--violet); stroke: var(--panel); }
+.op-self { fill: var(--accent); filter: drop-shadow(0 0 5px var(--accent)); }
+.op-trend { border-left: 1px solid var(--border); padding-left: clamp(10px, 1.4vw, 24px); color: var(--accent); }
+.op-trend + .op-trend { color: var(--violet); }
+.op-trend strong {
+  display: block;
+  margin: 4px 0;
+  font-size: clamp(1.2rem, 1.8vw, 1.8rem);
+  letter-spacing: -.035em;
+}
+.op-trend svg {
+  width: 100%;
+  height: 44px;
+  fill: currentColor;
+  background: repeating-linear-gradient(transparent 0 13px, var(--border) 13px 14px);
+}
+.op-trend path { stroke: currentColor; stroke-width: 2; vector-effect: non-scaling-stroke; stroke-linejoin: round; fill: none; }
+.op-meta { grid-column: 1 / -1; border-top: 1px solid var(--border); padding-top: 15px; gap: 8px 24px; }
+.op-meta small { font: 12px/1.5 var(--mono); }
+.op-meta a { margin-left: auto; }
+.op-list { max-height: 55vh; overflow: auto; padding: 4px; margin: -4px; }
+.op-item { padding: 15px 0; border-top: 1px solid var(--border); }
+.op-item:last-child { padding-bottom: 4px; }
+.op-name { display: grid; gap: 3px; }
+.op-name a { color: var(--text); font-size: 1.05rem; }
+.op-name small { font-family: var(--mono); }
+.op-actions { gap: 10px; }
+.op-facts { margin: 0; display: grid; grid-template-columns: repeat(auto-fit, minmax(min(138px,100%), 1fr)); gap: 8px; }
+.op-facts div { background: var(--raised); padding: 12px; border-radius: 10px; }
+.op-facts dt { color: var(--muted); font-size: 12px; }
+.op-facts dd { margin: 2px 0 0; font-size: 1.18rem; font-weight: 600; }
+@media (max-width: 1090px) {
+  .op-columns, .op-telemetry { grid-template-columns: minmax(0, 1fr); }
+  .op-trend:first-child { border: none; padding-left: 0; }
+}
+@media (max-width: 560px) {
+  .op-telemetry + .metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .op-telemetry + .metrics > :last-child:nth-child(odd) { grid-column: 1 / -1; }
+  .op-columns, .op-trends { gap: 12px; }
+  .op-orbit { width: 80px; }
+  .op-orbit strong { font-size: 1.25rem; }
+  .op-meta { gap: 8px 14px; }
+  .op-actions a { padding: 8px 0; }
+}

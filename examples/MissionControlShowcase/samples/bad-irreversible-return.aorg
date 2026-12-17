@@ -1,0 +1,23 @@
+org BadIrreversibleReturn version "1.0.0" {
+
+  msg PayoutRequested(payout_id: Id, amount_usd: Int)
+  msg PayoutDone(payout_id: Id, ref_id: Str)
+
+  tool BankRail {
+    effect: external_irreversible
+    op transfer(payout_id: Id, amount_usd: Int) -> Str
+  }
+
+  actor PayoutActor keyed_by(payout_id: Id) {
+    state {
+      paid: Bool = false
+    }
+    on m: PayoutRequested from Client {
+      require !paid && m.amount_usd > 0
+      // Intentional AORG012 violation: binding return value from external_irreversible tool
+      let ref_id = call BankRail.transfer(payout_id, m.amount_usd)
+      paid = true
+      emit PayoutDone(payout_id, ref_id) -> External
+    }
+  }
+}

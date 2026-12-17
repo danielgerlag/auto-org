@@ -33,6 +33,50 @@ public sealed record VisualizerScenario(
 
 public static class OrgTopologyBuilder
 {
+    public static object BuildBundleEvidence(OrgBundle bundle) => new
+    {
+        bundle.ContractSha256,
+        bundle.LawSha256,
+        attestation = bundle.Attestation is not { } claim ? null : new
+        {
+            claim.Tier,
+            claim.Passed,
+            claim.ExploredStates,
+            claim.TransitionsExplored,
+            claim.PropertiesProved,
+            claim.VerifierVersion,
+            envelopePresent = claim.Envelope is not null,
+            certificate = claim.Certificate is not { } cert ? null : new
+            {
+                cert.Schema,
+                cert.OrgName,
+                cert.OrgVersion,
+                cert.ContractSha256,
+                cert.LawSha256,
+                cert.IrSha256,
+                cert.AbstractionSha256,
+                cert.Tier,
+                cert.Engine,
+                cert.Exhaustive,
+                cert.Passed,
+                cert.Verifier,
+                cert.IssuedAt,
+                cert.Coverage,
+                cert.Mutation,
+                engines = cert.Engines?.OfType<ProofEngineRun>().Select(e => new
+                {
+                    e.Name, e.Required, e.Completed, e.Passed, e.Exhaustive,
+                    e.StatesExplored, e.TransitionsExplored, e.DecisionsChecked, e.DecisionsSkipped,
+                    e.FuzzValidatedFragment
+                }),
+                properties = cert.Properties?.OfType<ProofPropertyResult>().Select(p => new
+                {
+                    p.Verify, p.Name, p.Kind, p.Result, p.Engine, p.Scope, p.FuzzValidated
+                })
+            }
+        }
+    };
+
     public static object BuildTopology(
         OrgSpec spec,
         OrgRuntimeConfig config,
@@ -261,7 +305,12 @@ public static class OrgTopologyBuilder
                 verifyReport.TransitionsExplored,
                 verifyReport.ElapsedMs,
                 verifyReport.ViolatedProperty,
-                verifyReport.FailureKind
+                verifyReport.FailureKind,
+                coverage = verifyReport.Coverage is not { } c ? null : new
+                {
+                    c.HandlersTotal, c.HandlersCompleted, c.BranchesTotal, c.BranchesTaken,
+                    c.DecisionRowsTotal, c.DecisionRowsHit, c.VacuousInvariants
+                }
             },
             nodes,
             edges

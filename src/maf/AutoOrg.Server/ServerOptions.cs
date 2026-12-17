@@ -372,7 +372,7 @@ public sealed record AutoOrgServerOptions
           --port <port>                         Public data-plane HTTP port (default: 8080)
           --admin-port <port>                   Optional separate internal/admin port (/internal/deliver, /v1/state, /v1/memories, /v1/flights, /ring, /ui)
           --cluster-secret <secret>             Shared secret header (X-AutoOrg-Cluster-Secret) for /internal/deliver
-          --ui                                  Serve embedded live Visualizer UI at /ui
+          --ui                                  Serve /mission and /ui (Orleans: /ui redirects to /mission)
           --watch                               Watch --spec for edits and hot-swap/migrate live
           --ingress-inbox off|on|auto           Override [ingress].inbox (env AORG_INGRESS_INBOX)
           --ingress-mode sync|async             Override [ingress].mode (env AORG_INGRESS_MODE)

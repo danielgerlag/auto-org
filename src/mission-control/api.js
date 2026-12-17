@@ -1,0 +1,238 @@
+function segment(value) {
+    if (typeof value !== 'string' || !value.trim() || value === '.' || value === '..' ||
+        /[/\\\x00-\x1f\x7f]/.test(value)) {
+        throw new TypeError('Invalid path segment');
+    }
+    return encodeURIComponent(value);
+}
+
+function checkPath(path) {
+    if (typeof path !== 'string' || !path.startsWith('/') || /[#\\\x00-\x1f]/.test(path)) {
+        throw new TypeError('Expected a same-origin absolute path');
+    }
+    for (const part of path.split('?', 1)[0].slice(1).split('/')) {
+        segment(decodeURIComponent(part));
+    }
+    return path;
+}
+
+function controlId(id) {
+    if (typeof id !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(id)) {
+        throw new TypeError('Invalid organization ID');
+    }
+    return id;
+}
+
+function organization(record, id = 'local') {
+    return {
+        id,
+        name: record.orgName ?? record.org ?? id,
+        version: record.orgVersion ?? record.version ?? null,
+        status: record.status ?? null,
+        generation: record.generation ?? null,
+        lawSha256: record.lawSha256 ?? null,
+        contractSha256: record.contractSha256 ?? null,
+    };
+}
+
+async function authorize(method, path, signal) {
+    if (!window.isSecureContext) throw new Error('Administrator changes require HTTPS or localhost.');
+    const dialog = document.querySelector('#authorize');
+    if (dialog.open) throw new Error('Finish the pending authorization first.');
+    const input = dialog.querySelector('input');
+    dialog.querySelector('code').textContent = `${method} ${path.split('?')[0]}`;
+    dialog.returnValue = '';
+    dialog.showModal();
+    const cancel = () => dialog.close('cancel');
+    signal?.addEventListener('abort', cancel, { once: true });
+    try {
+        await new Promise(resolve => dialog.addEventListener('close', resolve, { once: true }));
+        if (dialog.returnValue !== 'authorize' || !input.value.trim()) throw new Error('Authorization cancelled.');
+        return `Bearer ${input.value.trim()}`;
+    } finally {
+        input.value = '';
+        signal?.removeEventListener('abort', cancel);
+    }
+}
+
+export async function connect(signal, base = '') {
+    if (typeof base !== 'string' || base.includes('?')) throw new TypeError('Invalid API prefix');
+    const prefix = base.replace(/\/$/, '');
+    if (prefix) checkPath(prefix);
+
+    let explicitAdmin = false;
+    async function request(method, path, body, signal) {
+        signal?.throwIfAborted();
+        const url = prefix + checkPath(path);
+        const headers = {};
+        if (method === 'POST') headers['Content-Type'] = 'application/json';
+        if (explicitAdmin && method !== 'GET' && (path === '/mission/scale' ||
+            /^\/v1\/orgs\/[\w-]+(?:\?|\/(?:deploy|upgrade|pause|resume|memories\/[^/]+\/curate)$)/.test(path))) {
+            headers.Authorization = await authorize(method, path, signal);
+        }
+        const response = await fetch(url, {
+            method, signal, mode: 'same-origin', redirect: 'error', cache: 'no-store',
+            headers, body: method === 'POST' ? JSON.stringify(body) : undefined,
+        });
+        const text = await response.text();
+        signal?.throwIfAborted();
+        if (!response.ok) {
+            let detail = text;
+            try {
+                const data = JSON.parse(text);
+                detail = data.error ?? data.detail ?? data.title ?? text;
+            } catch {
+                // Proxies can return plain text instead of JSON.
+            }
+            throw Object.assign(new Error(`HTTP ${response.status}: ${detail || response.statusText}`),
+                { status: response.status });
+        }
+        return text ? JSON.parse(text) : null;
+    }
+
+    const get = (path, signal) => request('GET', path, undefined, signal);
+    let initialBootstrap;
+    function post(path, body, signal) {
+        initialBootstrap = undefined;
+        return request('POST', path, body, signal);
+    }
+    const info = await get('/mission/discovery', signal);
+    explicitAdmin = !prefix && info?.requiresAdminAuthorization === true;
+    if (info?.protocolVersion !== 1 || !['visualizer', 'appliance', 'control', 'fleet'].includes(info.mode) ||
+        !Array.isArray(info.capabilities) || !info.capabilities.every(cap => typeof cap === 'string')) {
+        throw new Error('Unsupported mission discovery response');
+    }
+    const control = info.mode === 'control';
+    const visualizer = info.mode === 'visualizer';
+    const has = cap => info.capabilities.includes(cap);
+    function requireCapability(cap) {
+        if (!has(cap)) throw new Error(`Unsupported capability: ${cap}`);
+    }
+
+    function path(orgId, suffix) {
+        const root = control ? `/v1/orgs/${controlId(orgId)}` : '/v1';
+        if (typeof suffix !== 'string') throw new TypeError('Invalid API suffix');
+        return root + checkPath(suffix.startsWith('/') ? suffix : '/' + suffix);
+    }
+
+    async function health(signal) {
+        requireCapability('health');
+        return get('/healthz', signal);
+    }
+
+    async function ring(signal) {
+        requireCapability('ring');
+        return get('/ring', signal);
+    }
+
+    async function orgs(signal) {
+        signal?.throwIfAborted();
+        if (control) {
+            requireCapability('orgs');
+            const result = await get('/v1/orgs', signal);
+            return result.orgs.map(record => organization(record, controlId(record.orgId)));
+        }
+        if (has('health')) return [organization(await health(signal))];
+        if (has('bootstrap')) {
+            const data = await get('/api/bootstrap', signal);
+            const { topology, bundle } = data;
+            // A visualizer refresh discovers its single org from the full snapshot.
+            if (signal) initialBootstrap = { signal, data };
+            return [organization({ ...topology, ...bundle })];
+        }
+        return [organization({})];
+    }
+
+    async function snapshot(orgId, signal) {
+        signal?.throwIfAborted();
+        if (control) controlId(orgId);
+        const data = { topology: null, actorStates: {}, flights: [], pendingApprovals: [], memories: {}, bundle: {} };
+        if (control && has('topology')) {
+            Object.assign(data, await get(`/api/orgs/${orgId}/topology`, signal));
+        } else if (!control && has('bootstrap')) {
+            const initial = initialBootstrap;
+            initialBootstrap = undefined;
+            Object.assign(data, initial && initial.signal === signal ? initial.data : await get('/api/bootstrap', signal));
+        } else {
+            if (has('state')) data.actorStates = await get(path(orgId, 'state'), signal);
+            if (has('flights')) data.flights = await get(path(orgId, 'flights'), signal);
+        }
+        // Embedded snapshots only include the interactive broker, not deferred or webhook gates.
+        if (!visualizer && has('approvals')) {
+            const result = await get(path(orgId, 'approvals/pending'), signal);
+            if (!Array.isArray(result?.pending)) throw new Error('Invalid approvals response');
+            data.pendingApprovals = result.pending;
+            data.approvalMode = result.mode;
+            if (result.interactive !== undefined) data.interactiveApprovals = result.interactive;
+        }
+        if (control && has('memories')) {
+            const stores = (data.topology?.nodes ?? []).filter(node => node.kind === 'memory');
+            data.memories = Object.fromEntries(await Promise.all(stores.map(async ({ id, metadata }) => {
+                const store = await get(path(orgId, `memories/${segment(id)}`), signal);
+                return [id, { ...metadata, ...store }];
+            })));
+        }
+        return data;
+    }
+
+    async function decide(orgId, requestId, approved, signal) {
+        requireCapability('approvals');
+        if (typeof approved !== 'boolean') throw new TypeError('Expected a boolean decision');
+        const id = segment(requestId);
+        const url = visualizer ? `/api/approvals/${id}/resolve` : path(orgId, `approvals/${id}/decide`);
+        return post(url, { approved }, signal);
+    }
+
+    async function curate(orgId, name, index, action, expectedProposal, signal) {
+        requireCapability('memories');
+        if (!['promote', 'discard'].includes(action)) throw new TypeError('Invalid curation action');
+        // An omitted or non-Int32 index can apply the action to every proposal.
+        if (!Number.isInteger(index) || index < 0 || index > 2147483647) throw new TypeError('Invalid proposal index');
+        if (typeof expectedProposal?.proposedBy !== 'string' || expectedProposal.entry === undefined)
+            throw new TypeError('Missing reviewed proposal');
+        const store = segment(name);
+        const url = visualizer ? `/api/memory/${store}/curate` : path(orgId, `memories/${store}/curate`);
+        return post(url, { index, action, expectedProposal }, signal);
+    }
+
+    function queryUrl(orgId, resource, params) {
+        const base = visualizer ? `/api/${resource}` : path(orgId, resource);
+        if (!params) return base;
+        const qs = new URLSearchParams();
+        for (const [k, v] of Object.entries(params)) {
+            if (v != null && v !== '') qs.set(k, String(v));
+        }
+        const suffix = qs.toString();
+        return suffix ? `${base}?${suffix}` : base;
+    }
+
+    async function telemetry(orgId, signal) {
+        requireCapability('telemetry');
+        return get(queryUrl(orgId, 'telemetry'), signal);
+    }
+
+    async function correlations(orgId, params, signal) {
+        requireCapability('correlations');
+        return get(queryUrl(orgId, 'correlations', params), signal);
+    }
+
+    async function queryFlights(orgId, params, signal) {
+        requireCapability('flights');
+        return get(queryUrl(orgId, 'flights', params), signal);
+    }
+
+    async function stateKeys(orgId, actor, params, signal) {
+        requireCapability('stateKeys');
+        return get(queryUrl(orgId, `state/${segment(actor)}/keys`, params), signal);
+    }
+
+    function remove(path, signal) {
+        initialBootstrap = undefined;
+        return request('DELETE', path, undefined, signal);
+    }
+
+    return {
+        base: prefix, info, has, orgs, snapshot, health, ring, get, post, remove, path, decide, curate,
+        telemetry, correlations, queryFlights, stateKeys,
+    };
+}

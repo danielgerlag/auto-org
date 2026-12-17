@@ -386,9 +386,10 @@ public sealed class ServerSecurityPolicy
     {
         if (_adminApiKey is null)
             return;
+        static string Destination(HttpContext ctx) => ctx.Request.Query["mission"] == "1" ? "/mission" : "/ui";
         app.MapGet("/ui/login", (HttpContext ctx) =>
             AuthorizeRead(ctx)
-                ? Results.Redirect("/ui")
+                ? Results.Redirect(Destination(ctx))
                 : Results.Content(LoginPage(null), "text/html; charset=utf-8"));
         app.MapPost("/ui/login", async (HttpContext ctx) =>
         {
@@ -404,7 +405,7 @@ public sealed class ServerSecurityPolicy
                 MaxAge = TimeSpan.FromHours(12),
                 IsEssential = true
             });
-            return Results.Redirect("/ui");
+            return Results.Redirect(Destination(ctx));
         });
     }
 
@@ -416,7 +417,7 @@ public sealed class ServerSecurityPolicy
         <h1>auto-org</h1>
         <p>The visualizer needs the admin API key. On AWS it is the Secrets Manager secret <code>&lt;stack&gt;/admin-api-key</code>.</p>
         {{(error is null ? "" : "<p>" + System.Net.WebUtility.HtmlEncode(error) + "</p>")}}
-        <form method="post" action="/ui/login">
+        <form method="post">
           <label>Admin API key <input type="password" name="key" autocomplete="current-password" required></label>
           <button type="submit">Open UI</button>
         </form>

@@ -3,6 +3,7 @@
 FROM python:3.12-slim
 WORKDIR /app
 COPY src/python/autoorg-core /app/src/python/autoorg-core
+COPY src/mission-control /app/src/mission-control
 COPY src/langgraph /app/src/langgraph
 RUN pip install --no-cache-dir /app/src/python/autoorg-core /app/src/langgraph
 COPY examples/RememberingChatBot/bindings /app/bindings

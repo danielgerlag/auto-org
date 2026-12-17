@@ -1,0 +1,27 @@
+org BrokenWallet version "1.0.0" {
+
+  msg Withdraw(acct_id: Id, amount: Int)
+
+  actor Wallet keyed_by(acct_id: Id) {
+    state {
+      balance: Int = 50
+      tx_count: Int = 0
+    }
+    // Bug: missing `w.amount <= balance` guard!
+    on w: Withdraw from Client {
+      require w.amount > 0 && tx_count < 2
+      balance = balance - w.amount
+      tx_count = tx_count + 1
+    }
+  }
+
+  verify WalletSafety {
+    bounds {
+      Id: {"A1"}
+      amount: {40, 60}
+      MaxMailboxes: {2}
+    }
+    world_emit Client : Withdraw -> Wallet
+    invariant NonNegativeBalance: always forall w in Wallet: w.balance >= 0
+  }
+}

@@ -1,8 +1,6 @@
-using System.Collections.Concurrent;
 using System.Reflection;
 using System.Text.Json;
 using System.Text.Json.Nodes;
-using System.Threading.Channels;
 using AutoOrg.Core;
 using AutoOrg.Runtime.Foundry;
 using AutoOrg.Verify;
@@ -40,6 +38,8 @@ public sealed record VisualizerOptions(
 
 public static class AutoOrgVisualizerHost
 {
+    private static readonly JsonSerializerOptions SnapshotJson = new() { PropertyNamingPolicy = JsonNamingPolicy.CamelCase };
+
     public static WebApplication BuildApp(VisualizerOptions options)
     {
         var builder = WebApplication.CreateBuilder();
@@ -49,6 +49,30 @@ public static class AutoOrgVisualizerHost
 
         var app = builder.Build();
         MapVisualizerEndpoints(app, options, uiPath: "/");
+        app.MapGet("/api/approvals/pending", (HttpContext ctx) =>
+        {
+            if (options.AuthorizeRead is not null && !options.AuthorizeRead(ctx))
+                return Results.Json(new { ok = false, error = "Unauthorized." }, statusCode: 401);
+            return Results.Json(new { pending = options.ApprovalBroker.GetPending() }, SnapshotJson);
+        });
+        app.MapGet("/api/telemetry", (HttpContext ctx) =>
+            options.AuthorizeRead is not null && !options.AuthorizeRead(ctx)
+                ? Results.Json(new { ok = false, error = "Unauthorized." }, statusCode: 401)
+                : Results.Json(options.Engine.GetTelemetrySnapshot()));
+        app.MapGet("/api/correlations", (HttpContext ctx) =>
+            options.AuthorizeRead is not null && !options.AuthorizeRead(ctx)
+                ? Results.Json(new { ok = false, error = "Unauthorized." }, statusCode: 401)
+                : MissionHost.QueryCorrelations(ctx, options.Engine));
+        app.MapGet("/api/flights", (HttpContext ctx) =>
+            options.AuthorizeRead is not null && !options.AuthorizeRead(ctx)
+                ? Results.Json(new { ok = false, error = "Unauthorized." }, statusCode: 401)
+                : MissionHost.QueryFlights(ctx, options.Engine));
+        app.MapGet("/api/state/{actor}/keys", (string actor, HttpContext ctx) =>
+            options.AuthorizeRead is not null && !options.AuthorizeRead(ctx)
+                ? Results.Json(new { ok = false, error = "Unauthorized." }, statusCode: 401)
+                : MissionHost.QueryActorKeys(ctx, options.Engine, actor));
+        MissionHost.Map(app, "visualizer", "none", Environment.MachineName,
+            ["bootstrap", "dispatch", "approvals", "approvalQueue", "state", "stateKeys", "flights", "correlations", "telemetry", "memories", "stream"], options.AuthorizeRead, options.LoginPath);
         return app;
     }
 
@@ -87,32 +111,18 @@ public static class AutoOrgVisualizerHost
 
     public static void MapVisualizerEndpoints(WebApplication app, VisualizerOptions options, string uiPath = "/")
     {
-        var jsonOpts = new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase };
-
-        var sseSubscribers = new ConcurrentDictionary<Guid, Channel<string>>();
         var stoppingToken = app.Lifetime.ApplicationStopping;
-        stoppingToken.Register(() =>
-        {
-            foreach (var (_, ch) in sseSubscribers)
-                ch.Writer.TryComplete();
-        });
+        var stream = new MissionStream(app, options.AuthorizeRead, options.SseHeartbeatInterval ?? TimeSpan.FromSeconds(15));
+        const string orgId = "local";
+        stoppingToken.Register(stream.Attach(orgId, options.Engine, options.ApprovalBroker, notifyHotSwap: true));
 
-        void BroadcastSse(string eventType, object payload)
-        {
-            if (sseSubscribers.IsEmpty) return;
-            var json = JsonSerializer.Serialize(new { eventType, payload }, jsonOpts);
-            foreach (var (_, ch) in sseSubscribers)
-                ch.Writer.TryWrite(json);
-        }
+        void BroadcastSse(string eventType, object payload) => stream.Publish(orgId, eventType, payload);
         var queueGate = new object();
         (long Depth, double OldestAge)? lastQueue = null;
 
-        options.Engine.OnSignal += sig => BroadcastSse(sig.Type, new { correlationId = sig.CorrelationId, data = sig.Data });
-        options.ApprovalBroker.OnApprovalPending += pending => BroadcastSse("approval_pending", pending);
-        options.ApprovalBroker.OnApprovalResolved += (reqId, dec) => BroadcastSse("approval_resolved", new { requestId = reqId, decision = dec });
-
         var uiHtml = LoadEmbeddedUiHtml();
-        var defaultEntry = ResolveDefaultEntry(options.Spec, options.PresetScenarios);
+        IReadOnlyList<VisualizerScenario> ScenariosFor(OrgSpec spec) =>
+            ReferenceEquals(spec, options.Spec) ? options.PresetScenarios : [];
 
         app.MapGet(uiPath, (HttpContext ctx) =>
         {
@@ -130,112 +140,41 @@ public static class AutoOrgVisualizerHost
         {
             if (options.AuthorizeRead is not null && !options.AuthorizeRead(ctx))
                 return Results.Json(new { ok = false, error = "Unauthorized." }, statusCode: 401);
-            var activeSpec = options.Engine.ActiveBundle.Spec;
-            var topology = OrgTopologyBuilder.BuildTopology(activeSpec, options.FoundryConfig, options.VerifyReport);
+            var bundle = options.Engine.ActiveBundle;
+            var activeSpec = bundle.Spec;
+            var scenarios = ScenariosFor(activeSpec);
+            var routes = ExternalRoutes(activeSpec).ToArray();
+            var externalMessages = routes.Select(r => r.MsgType).ToHashSet(StringComparer.Ordinal);
+            var originalSpec = ReferenceEquals(activeSpec, options.Spec);
+            var report = originalSpec ? options.VerifyReport : null;
+            var topology = OrgTopologyBuilder.BuildTopology(activeSpec, options.FoundryConfig, report);
             var memories = activeSpec.Memories.ToDictionary(
                 m => m.Name,
-                m => new
-                {
-                    kind = m.Kind.ToString(),
-                    classification = m.Classification,
-                    canonical = options.Engine.Memory.PeekCanonical(m.Name),
-                    staged = options.Engine.Memory.PeekStaged(m.Name).Select(s => new { proposedBy = s.ProposedBy, entry = s.Entry }).ToList()
-                },
+                m => OrgFabricEngine.MemorySnapshot(options.Engine.Memory, m.Name, declaration: m),
                 StringComparer.Ordinal);
 
             return Results.Json(new
             {
                 topology,
-                defaultEntry,
-                bundle = new
+                defaultEntry = ResolveDefaultEntry(activeSpec, scenarios, routes),
+                dispatchSchema = new
                 {
-                    contractSha256 = options.Engine.ActiveBundle.ContractSha256,
-                    lawSha256 = options.Engine.ActiveBundle.LawSha256,
-                    attestation = options.Engine.ActiveBundle.Attestation
+                    routes,
+                    messages = activeSpec.Messages.Where(m => externalMessages.Contains(m.Name)),
+                    activeSpec.Enums
                 },
+                bundle = OrgTopologyBuilder.BuildBundleEvidence(bundle),
                 aorgSource = options.GetRawAorgSource?.Invoke() ?? options.RawAorgSource,
-                tlaSource = options.EmittedTlaSource,
+                tlaSource = originalSpec ? options.EmittedTlaSource : "",
                 counterexampleDemo = options.CounterexampleDemoReport,
-                counterexample = BuildCounterexamplePayload(activeSpec, options.VerifyReport, options.CounterexampleDemoReport),
-                scenarios = options.PresetScenarios,
+                counterexample = BuildCounterexamplePayload(activeSpec, report, options.CounterexampleDemoReport),
+                scenarios,
                 interactiveApprovals = options.ApprovalBroker.InteractiveMode,
                 pendingApprovals = options.ApprovalBroker.GetPending(),
                 actorStates = options.Engine.GetAllActorStates(),
                 memories,
                 flights = options.Engine.FlightLog
-            }, jsonOpts);
-        });
-
-        app.MapGet("/api/stream", async (HttpContext ctx) =>
-        {
-            if (options.AuthorizeRead is not null && !options.AuthorizeRead(ctx))
-            {
-                ctx.Response.StatusCode = 401;
-                return;
-            }
-            ctx.Response.Headers.ContentType = "text/event-stream";
-            ctx.Response.Headers.CacheControl = "no-cache";
-            ctx.Response.Headers.Connection = "keep-alive";
-            ctx.Response.Headers["X-Accel-Buffering"] = "no";
-
-            var id = Guid.NewGuid();
-            var ch = Channel.CreateBounded<string>(new BoundedChannelOptions(256)
-            {
-                FullMode = BoundedChannelFullMode.DropOldest,
-                SingleReader = true
-            });
-            sseSubscribers[id] = ch;
-            using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ctx.RequestAborted, stoppingToken);
-            var ct = linkedCts.Token;
-            var heartbeat = options.SseHeartbeatInterval ?? TimeSpan.FromSeconds(15);
-            var writeGate = new SemaphoreSlim(1, 1);
-
-            async Task WriteFrameAsync(string frame, CancellationToken writeCt)
-            {
-                await writeGate.WaitAsync(writeCt).ConfigureAwait(false);
-                try
-                {
-                    await ctx.Response.WriteAsync(frame, writeCt).ConfigureAwait(false);
-                    await ctx.Response.Body.FlushAsync(writeCt).ConfigureAwait(false);
-                }
-                finally
-                {
-                    writeGate.Release();
-                }
-            }
-
-            try
-            {
-                await WriteFrameAsync($"data: {{\"eventType\":\"connected\",\"payload\":{{\"subscriberId\":\"{id}\"}}}}\n\n", ct);
-
-                using var pumpCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                var pump = heartbeat > TimeSpan.Zero
-                    ? Task.Run(async () =>
-                    {
-                        using var timer = new PeriodicTimer(heartbeat);
-                        while (await timer.WaitForNextTickAsync(pumpCts.Token).ConfigureAwait(false))
-                            await WriteFrameAsync(": ping\n\n", pumpCts.Token).ConfigureAwait(false);
-                    }, pumpCts.Token)
-                    : Task.CompletedTask;
-
-                try
-                {
-                    await foreach (var msg in ch.Reader.ReadAllAsync(ct))
-                        await WriteFrameAsync($"data: {msg}\n\n", ct);
-                }
-                finally
-                {
-                    pumpCts.Cancel();
-                    try { await pump.ConfigureAwait(false); }
-                    catch (OperationCanceledException) { }
-                }
-            }
-            catch (OperationCanceledException) { }
-            finally
-            {
-                sseSubscribers.TryRemove(id, out _);
-                writeGate.Dispose();
-            }
+            }, SnapshotJson);
         });
 
         async Task<(IResult? Denied, string RawBody)> ReadAuthorizedWriteAsync(HttpContext ctx)
@@ -256,6 +195,8 @@ public static class AutoOrgVisualizerHost
                 return denied;
             using var doc = JsonDocument.Parse(rawBody);
             var root = doc.RootElement;
+            var activeSpec = options.Engine.ActiveBundle.Spec;
+            var defaultEntry = ResolveDefaultEntry(activeSpec, ScenariosFor(activeSpec), ExternalRoutes(activeSpec));
 
             var corrId = root.TryGetProperty("correlationId", out var cid) && cid.GetString() is { Length: > 0 } sCid
                 ? sCid
@@ -263,7 +204,7 @@ public static class AutoOrgVisualizerHost
             var extSender = root.TryGetProperty("externalSender", out var es) && es.GetString() is { Length: > 0 } sEs ? sEs : defaultEntry.ExternalSender;
             var target = root.TryGetProperty("targetActor", out var ta) && ta.GetString() is { Length: > 0 } sTa ? sTa : defaultEntry.TargetActor;
             var msgType = root.TryGetProperty("msgType", out var mt) && mt.GetString() is { Length: > 0 } sMt ? sMt : defaultEntry.MsgType;
-            if (!ExternalIngressGuard.Validate(options.Engine.ActiveBundle.Spec, extSender, msgType, out var spoofErr))
+            if (!ExternalIngressGuard.Validate(activeSpec, extSender, msgType, out var spoofErr))
                 return Results.Json(new { ok = false, error = spoofErr }, statusCode: 403);
 
             var payload = new Dictionary<string, object?>(StringComparer.Ordinal);
@@ -275,7 +216,7 @@ public static class AutoOrgVisualizerHost
             if (options.PrepareInboundPayload is not null)
                 payload = await options.PrepareInboundPayload(msgType, payload, stoppingToken);
 
-            var mdecl = options.Spec.Messages.FirstOrDefault(m => m.Name == msgType);
+            var mdecl = activeSpec.Messages.FirstOrDefault(m => m.Name == msgType);
             var idField = mdecl?.Fields.FirstOrDefault(f => f.TypeName == "Id")?.Name;
             if (idField is not null && (!payload.ContainsKey(idField) || string.IsNullOrWhiteSpace(payload[idField]?.ToString())))
                 payload[idField] = corrId;
@@ -383,7 +324,7 @@ public static class AutoOrgVisualizerHost
                 try
                 {
                     while (await timer.WaitForNextTickAsync(stoppingToken))
-                        if (!sseSubscribers.IsEmpty) await PublishQueueAsync(queueInbox);
+                        if (stream.HasSubscribers) await PublishQueueAsync(queueInbox);
                 }
                 catch (OperationCanceledException) { }
             }, stoppingToken);
@@ -449,20 +390,13 @@ public static class AutoOrgVisualizerHost
                 return denied;
             if (!options.Engine.ActiveBundle.Spec.Memories.Any(m => m.Name == storeName))
                 return Results.NotFound(new { error = $"Unknown memory store '{storeName}'." });
-            using var doc = JsonDocument.Parse(rawBody);
-            var action = doc.RootElement.TryGetProperty("action", out var act) ? act.GetString() : "promote";
-            int? index = doc.RootElement.TryGetProperty("index", out var idxEl) && idxEl.ValueKind == JsonValueKind.Number
-                ? idxEl.GetInt32()
-                : null;
-            int count = 0;
-            if (index is { } idx)
-            {
-                count = options.Engine.Memory.CurateStagedAtIndex("HumanCurator", storeName, idx, promote: action != "discard");
-            }
-            else if (action == "discard")
-                options.Engine.Memory.ClearStaged(storeName);
-            else
-                count = options.Engine.Memory.CurateStagedProposals("HumanCurator", storeName);
+            if (JsonNode.Parse(rawBody) is not JsonObject body)
+                return Results.BadRequest(new { error = "Expected a JSON object." });
+            if (body["index"] is JsonValue index && index.GetValueKind() == JsonValueKind.Number && !index.TryGetValue<int>(out _))
+                return Results.BadRequest(new { error = "Expected an integer index." });
+            var action = body["action"]?.GetValue<string>() ?? "promote";
+            if (MemoryCuration.Apply(options.Engine.Memory, storeName, "HumanCurator", body, action, out var count) is { } error)
+                return error;
 
             options.Engine.BroadcastMemorySnapshot(storeName, "curator");
             return Results.Ok(new { action, promoted = count });
@@ -507,6 +441,24 @@ public static class AutoOrgVisualizerHost
         return false;
     }
 
+    private sealed record DispatchRoute(string ExternalSender, string TargetActor, string MsgType);
+
+    private static IEnumerable<DispatchRoute> ExternalRoutes(OrgSpec spec)
+    {
+        var actors = from actor in spec.Actors
+                     from handler in actor.Handlers
+                     where handler.HandlerKind == "message"
+                     from sender in handler.AllowedSources
+                     select new DispatchRoute(sender, actor.Name, handler.MsgType);
+        var agents = from agent in spec.Agents
+                     from message in agent.Receives
+                     select new DispatchRoute("*", agent.Name, message);
+        var declared = spec.Messages.Select(m => m.Name).ToHashSet(StringComparer.Ordinal);
+        return actors.Concat(agents).Where(r => declared.Contains(r.MsgType)
+            && ExternalIngressGuard.ValidateTarget(spec, r.TargetActor, out _)
+            && ExternalIngressGuard.Validate(spec, r.ExternalSender, r.MsgType, out _)).Distinct();
+    }
+
     private sealed record DefaultEntryInfo(
         string ExternalSender,
         string TargetActor,
@@ -514,7 +466,8 @@ public static class AutoOrgVisualizerHost
         string? IdField,
         IReadOnlyList<FieldDecl> Fields);
 
-    private static DefaultEntryInfo ResolveDefaultEntry(OrgSpec spec, IReadOnlyList<VisualizerScenario> presets)
+    private static DefaultEntryInfo ResolveDefaultEntry(OrgSpec spec, IReadOnlyList<VisualizerScenario> presets,
+        IEnumerable<DispatchRoute> routes)
     {
         string sender, target, msgType;
         if (presets.Count > 0)
@@ -528,6 +481,12 @@ public static class AutoOrgVisualizerHost
             sender = ext.ExternalName;
             target = ext.TargetActor;
             msgType = ext.MsgType;
+        }
+        else if (routes.FirstOrDefault() is { } route)
+        {
+            sender = route.ExternalSender == "*" ? "World" : route.ExternalSender;
+            target = route.TargetActor;
+            msgType = route.MsgType;
         }
         else
         {

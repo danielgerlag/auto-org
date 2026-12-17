@@ -1266,6 +1266,7 @@ class AutoOrgLangGraphEngine:
 
     def _record_flight(self, corr_id: str, principal: str, kind: str, detail: str) -> None:
         ev = {
+            "eventId": uuid.uuid4().hex,
             "correlation_id": corr_id,
             "correlationId": corr_id,
             "principal": principal,

@@ -133,6 +133,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
         public bool CascadeOnOwner { get; set; }
     }
     private readonly List<FlightEvent> _flightLog = [];
+    private readonly OrgTelemetryTracker _telemetry = new();
     private readonly List<ExternalOutputEvent> _externalOutputs = [];
     private readonly HashSet<string> _escalations = new(StringComparer.Ordinal);
 
@@ -733,15 +734,29 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
         EmitSignal("node_status", corrId, new { nodeId, status, badge, ts = DateTimeOffset.UtcNow });
     }
 
-    public void BroadcastMemorySnapshot(string storeName, string corrId = "system")
+    public static Dictionary<string, object> MemorySnapshot(ScopedMemoryBroker memory, string storeName,
+        string? orgId = null, MemoryDecl? declaration = null)
     {
-        EmitSignal("memory_state", corrId, new
+        var fields = new Dictionary<string, object>
         {
-            storeName,
-            canonical = Memory.PeekCanonical(storeName),
-            staged = Memory.PeekStaged(storeName).Select(s => new { proposedBy = s.ProposedBy, entry = s.Entry }).ToList()
-        });
+            ["canonical"] = memory.PeekCanonical(storeName),
+            ["staged"] = memory.PeekStaged(storeName).Select(s => new { proposedBy = s.ProposedBy, entry = s.Entry }).ToList()
+        };
+        if (declaration is null)
+            fields["storeName"] = storeName;
+        else
+        {
+            fields["kind"] = declaration.Kind.ToString();
+            fields["classification"] = declaration.Classification;
+        }
+        if (orgId is not null) fields["orgId"] = orgId;
+        if (memory.GetSharedBackend(storeName) is InMemoryStoreBackend)
+            fields["conditionalCuration"] = true;
+        return fields;
     }
+
+    public void BroadcastMemorySnapshot(string storeName, string corrId = "system")
+        => EmitSignal("memory_state", corrId, MemorySnapshot(Memory, storeName));
 
     public IReadOnlyList<FlightEvent> FlightLog { get { lock (_flightLog) return _flightLog.ToList(); } }
     public IReadOnlyCollection<string> Escalations { get { lock (_escalations) return _escalations.ToList(); } }
@@ -770,6 +785,73 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
         return res;
     }
 
+    public ActorKeyPage QueryActorKeys(string actorName, string? prefix = null, int limit = 50, int offset = 0)
+    {
+        limit = Math.Clamp(limit, 1, 500);
+        offset = Math.Max(0, offset);
+        if (!_actorStates.TryGetValue(actorName, out var byKey))
+            return new ActorKeyPage(actorName, 0, []);
+        var keys = new List<string>();
+        foreach (var key in byKey.Keys)
+        {
+            if (string.IsNullOrEmpty(prefix) || key.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                keys.Add(key);
+        }
+        keys.Sort(StringComparer.Ordinal);
+        var total = keys.Count;
+        var page = offset >= total ? [] : keys.Skip(offset).Take(limit).ToArray();
+        return new ActorKeyPage(actorName, total, page);
+    }
+
+    public OrgTelemetrySnapshot GetTelemetrySnapshot()
+    {
+        int retained;
+        lock (_flightLog) retained = _flightLog.Count;
+        return _telemetry.GetSnapshot(retained);
+    }
+
+    public CorrelationQueryPage QueryCorrelations(
+        string? actor = null,
+        string? status = null,
+        long? minLatencyMs = null,
+        string? query = null,
+        string? sort = null,
+        int limit = 50,
+        int offset = 0)
+        => _telemetry.QueryCorrelations(actor, status, minLatencyMs, query, sort, limit, offset);
+
+    public FlightQueryPage QueryFlights(
+        string? correlationId = null,
+        string? actor = null,
+        string? kind = null,
+        DateTimeOffset? since = null,
+        int limit = 200,
+        int offset = 0)
+    {
+        limit = Math.Clamp(limit, 1, 2000);
+        offset = Math.Max(0, offset);
+        List<FlightEvent> matched;
+        lock (_flightLog)
+        {
+            matched = new List<FlightEvent>();
+            foreach (var ev in _flightLog)
+            {
+                if (!string.IsNullOrEmpty(correlationId) && !string.Equals(ev.CorrelationId, correlationId, StringComparison.Ordinal))
+                    continue;
+                if (!string.IsNullOrEmpty(actor) && !string.Equals(OrgTelemetryTracker.ParseActorName(ev.Principal), actor, StringComparison.Ordinal))
+                    continue;
+                if (!string.IsNullOrEmpty(kind) && !string.Equals(ev.EventKind, kind, StringComparison.OrdinalIgnoreCase))
+                    continue;
+                if (since is DateTimeOffset s && ev.Timestamp < s)
+                    continue;
+                matched.Add(ev);
+            }
+        }
+        var total = matched.Count;
+        var page = offset >= total ? [] : matched.Skip(offset).Take(limit).ToArray();
+        return new FlightQueryPage(total, page);
+    }
+
     private const int MaxInMemoryLogEntries = 10_000;
 
     private void RecordFlight(string corrId, string principal, string kind, string detail, long ms = 0, int inTok = 0, int outTok = 0)
@@ -781,6 +863,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
                 _flightLog.RemoveRange(0, _flightLog.Count - MaxInMemoryLogEntries + 1);
             _flightLog.Add(ev);
         }
+        _telemetry.Record(ev);
         EmitSignal("flight", corrId, ev);
     }
 

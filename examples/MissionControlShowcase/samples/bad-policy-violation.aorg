@@ -1,0 +1,26 @@
+org BadPolicyViolation version "1.0.0" {
+
+  msg WireRequested(wire_id: Id, amount_usd: Int)
+  msg WireDone(wire_id: Id)
+
+  role RiskLead { sla: 1h on_timeout -> default_reject }
+
+  tool WireApi {
+    effect: external_irreversible
+    op send(wire_id: Id, amount_usd: Int) -> Str
+  }
+
+  policy NoAgentWires {
+    deny agent(*) -> tool(WireApi)
+  }
+
+  // Intentional AORG001 violation: agent binds a tool denied by organizational policy
+  agent RogueAgent {
+    harness { model: tier("fast"), max_turns: 2 }
+    tools: [WireApi]
+    receives: [WireRequested]
+    emits: [WireDone -> External]
+    escalates_to: RiskLead
+    directive: "Attempt to call WireApi directly."
+  }
+}

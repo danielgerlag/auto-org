@@ -1,0 +1,133 @@
+.analysis {
+  font-variant-numeric: tabular-nums;
+}
+.analysis .table-wrap {
+  max-height: 28rem;
+}
+.analysis th {
+  position: sticky;
+  top: 0;
+}
+.analysis td {
+  overflow-wrap: anywhere;
+  min-width: 6rem;
+  max-width: 28rem;
+}
+.analysis td:first-child, .analysis-events td:nth-child(3) {
+  min-width: 11rem;
+}
+.analysis td a {
+  font: .9rem var(--mono);
+}
+.analysis-events small {
+  display: block;
+  margin-top: 4px;
+}
+.analysis-share {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+}
+.analysis-share progress {
+  width: clamp(4rem, 9vw, 10rem);
+  height: .65rem;
+  accent-color: var(--accent);
+}
+.analysis-digest, .analysis details {
+  padding: 14px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--panel);
+}
+.analysis-digest {
+  display: grid;
+  align-content: start;
+  gap: 10px;
+}
+.analysis-digest code { color: var(--accent); }
+.analysis-digest:nth-child(even) code { color: var(--violet); }
+.analysis summary {
+  font-weight: 550;
+  color: var(--accent);
+}
+.analysis pre {
+  max-height: 32rem;
+  margin-bottom: 0;
+}
+.analysis input::file-selector-button {
+  background: var(--raised);
+  color: var(--accent);
+  padding: 8px 14px;
+  border: none;
+  border-radius: 6px;
+  margin-right: 12px;
+  cursor: pointer;
+}
+.analysis [role=status]:empty { display: none; }
+.vf-viz {
+  padding: 14px;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: var(--panel);
+}
+.vf-hud { justify-content: space-between; align-items: center; }
+.vf-counter { display: grid; gap: 2px; }
+.vf-counter strong { font: 600 1.1rem var(--mono); color: var(--accent); }
+.vf-pipeline {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
+  gap: 8px;
+}
+.vf-stage {
+  display: grid;
+  gap: 3px;
+  padding: 9px 11px;
+  border-radius: 9px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  transition: border-color .25s, box-shadow .25s, opacity .25s;
+}
+.vf-stage[data-state=pending] { opacity: .45; }
+.vf-stage[data-state=active] {
+  border-color: var(--amber);
+  box-shadow: 0 0 14px color-mix(in srgb, var(--amber) 24%, transparent);
+}
+.vf-stage[data-state=done] { border-color: color-mix(in srgb, var(--green) 55%, var(--border)); }
+.vf-stage[data-state=fail] {
+  border-color: var(--red);
+  box-shadow: 0 0 14px color-mix(in srgb, var(--red) 28%, transparent);
+}
+.vf-dot {
+  width: 8px; height: 8px; border-radius: 50%; background: var(--muted);
+}
+.vf-stage[data-state=active] .vf-dot { background: var(--amber); animation: vf-pulse 1s ease-in-out infinite; }
+.vf-stage[data-state=done] .vf-dot { background: var(--green); }
+.vf-stage[data-state=fail] .vf-dot { background: var(--red); }
+.vf-canvas {
+  width: 100%;
+  height: auto;
+  max-height: 240px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: radial-gradient(circle at center, color-mix(in srgb, var(--violet) 10%, var(--bg)), var(--bg) 78%);
+}
+.vf-cov { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 10px; }
+.vf-cov-item { display: grid; gap: 5px; }
+.vf-bar { height: 7px; border-radius: 4px; background: var(--raised); overflow: hidden; }
+.vf-bar-fill { display: block; height: 100%; width: 0; background: linear-gradient(90deg, var(--accent), var(--green)); transition: width .15s linear; }
+.vf-props { display: flex; flex-wrap: wrap; gap: 8px; }
+.vf-prop {
+  display: inline-flex; align-items: center; gap: 6px;
+  padding: 5px 10px; border-radius: 999px;
+  border: 1px solid var(--border); background: var(--surface);
+  font-size: .84rem; transition: opacity .25s, transform .25s, border-color .25s;
+}
+.vf-prop[data-state=pending] { opacity: .3; transform: translateY(3px); }
+.vf-prop[data-state=active] { border-color: var(--amber); }
+.vf-prop[data-state=done][data-result=pass] { border-color: color-mix(in srgb, var(--green) 55%, var(--border)); }
+.vf-prop[data-state=done][data-result=pass] .vf-prop-icon { color: var(--green); }
+.vf-prop[data-state=done][data-result=fail] { border-color: var(--red); }
+.vf-prop[data-state=done][data-result=fail] .vf-prop-icon { color: var(--red); }
+.vf-trace { padding-top: 10px; border-top: 1px solid var(--border); }
+.vf-diff { font-family: var(--mono); color: var(--amber); }
+@keyframes vf-pulse { 50% { transform: scale(1.45); opacity: .65; } }

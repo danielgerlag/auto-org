@@ -131,6 +131,50 @@ All other examples (`SimpleSupportDesk`, `MiniSoftwareFactory`, `GitHubSoftwareF
 
 ---
 
+### Mission Control
+
+Start a local control plane and open [Mission Control](http://127.0.0.1:8080/mission):
+
+```bash
+aorg-server --mode api --ui --host 127.0.0.1 --port 8080
+```
+
+Choose **Deploy**, enter a new organization ID, choose source format and paste a `.aorg` file. Use **Organizations** to inspect history, pause, resume, compare a candidate, upgrade or retire a deployment. Retirement purges its inbox. A paused organization may buffer or reject new requests according to its inbox configuration.
+
+`/mission` uses the admin listener when configured. `/ui` still opens the existing visualizer or dashboard, except on Orleans where it opens Mission Control. The offline assets are also bundled with the .NET and Python visualizer hosts. `GET /mission/discovery` reports protocol version, capabilities and local process measurements. A standalone visualizer does not manage deployments. Orleans supports individual actor/key lookups, not bulk state or flight history.
+
+Use **Map** to inspect connections and **Inbox** for approvals, delivery exceptions and memory review. Stores without atomic proposal comparison are read-only here. Use **Ctrl+K** or **Cmd+K** to look up an organization or follow a correlation ID. **Flights** plays recorded events, including on the map, and compares local JSONL traces without dispatching messages. Playback is not re-execution or a historical state snapshot. **Intelligence** reports measured events only. **Assurance** displays claims and compares hashes; it does not authenticate certificates.
+
+The **Map** groups nodes by type. When the topology declares actor or agent memberships, **Domain** groups the same nodes by domain, with other nodes under **Unassigned**. Select a group to drill down, or search for a node to inspect its upstream and downstream connections. Thicker lines represent more declared routes, not message rates. Dashed lines mark observed routes. Each history bar covers three events in the recent flight sample. Role cards link to the filtered approval inbox.
+
+**Recorded flights** searches the host log by correlation ID or participant. You can also open a local JSONL trace without uploading it. The flight network grows as you play or scrub. Rewinding removes later visits and updates event counts. Amber marks the current step and green marks earlier recorded routes. When a decision, judge or irreversible outbox event omits its caller, a dashed violet link shows the sole matching actor in the current topology once both nodes appear. Inferred links do not count as observed traffic. Events that cannot be matched to the current topology remain in the timeline.
+
+Drag to pan and hold Ctrl or Cmd while scrolling to zoom. The camera stays put unless you enable **Follow active node**. Dragging turns following off. Playback never dispatches messages or restores historical state.
+
+**Export video** downloads the full flight network at the selected playback speed, regardless of the current step or zoom. Keep the tab visible while it records. The browser renders a silent 720p WebM or MP4 locally, without screen capture or an upload. The video includes node labels, subtitles, counts and event kinds, not raw event details. Review it before sharing. Cancel the export or leave the replay to stop recording.
+
+On dispatch-capable hosts, select a node on the live **Map** and choose **Dispatch message**. The sender, target and message menus follow the active organization's external routes. The composer builds fields from the message declaration, including enum choices and optional values. Leave the first `Id` blank to generate it, or enter an existing ID to continue a conversation. **Edit JSON** switches to the raw payload. **Review message** shows the route and payload before anything is sent.
+
+**Inbox** puts actionable approvals with the earliest deadlines first. Search by actor, key, request ID, role, or correlation ID. Filter by role or **Ready for review**. The browser displays 25 summaries per page and the selected request's details. It still downloads the full pending list. Standalone visualizers that advertise `approvalQueue` serve approval updates at `GET /api/approvals/pending` without sending the flight log or the full organization state.
+
+**Live** means Mission Control is connected to the host's `/api/stream` using server-sent events. Actor changes, messages, flights, approvals and deployment changes update the relevant components without resetting filters or drafts. Recorded playback stays separate. The stream is local to the serving process, not a cluster-wide event log. Allow long-lived responses and disable proxy buffering for this route.
+
+Mission Control reconciles with REST snapshots after reconnects, dropped events and tab restores, and once a minute for changes made on other replicas. Host metrics are sampled every ten seconds. **Polling** indicates the ten-second fallback used during disconnection, on hosts without streams (including Orleans), and for Fleet comparisons. If a deployment changes while editing, refresh after saving your draft. Charts and alerts use recent observations in this tab, not a persistent monitoring service. Treat trace exports as sensitive.
+
+Keep standalone development hosts on loopback. Use HTTPS and admin authentication for remote deployments. The admin-key login cookie permits reading but does not authorize control-plane mutations. When required, Mission Control asks for explicit administrator authorization for the individual change. Approval gates still enforce their own role or signature requirements.
+
+#### Compare hosts
+
+```bash
+aorg ui --connect http://127.0.0.1:8080 --connect http://127.0.0.1:5179
+```
+
+Open `http://127.0.0.1:5180/mission#fleet`. Alternatively pass `--config fleet.json` with `{"sources":[{"name":"Local","url":"http://127.0.0.1:8080"}]}`. Use trusted HTTPS origins or loopback HTTP. The loopback gateway reads discovery, health, ring and organization inventory only. It does not forward credentials or follow redirects. Protected sources may be unavailable; open their native `/mission` URL to authenticate and operate them. The embedded Fleet view can also compare same-origin reverse proxy prefixes.
+
+#### Kubernetes scaling
+
+To opt in, enable `--ui`, configure administrator authentication, set `AORG_KUBERNETES_DEPLOYMENT` to the deployment name and mount the standard Kubernetes service account. Grant the account `get` and `update` on `apps` resource `deployments/scale`, restricted to that deployment's `resourceNames` in its own namespace. Mission Control does not grant permissions. **Cluster** can then change the desired replica count (1–100) using the reviewed resource version. Refresh after conflicts. Desired replicas are not ready pods. Avoid manual scaling when an autoscaler owns the target.
+
 ## 2. Production appliance mode (`--bundle`)
 
 In production, deploy a sealed proof-carrying `.orgir.json` bundle built by `aorg build` in CI, signed with a key whose public half the server trusts:

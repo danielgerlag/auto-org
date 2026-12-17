@@ -40,6 +40,7 @@ public static class AorgCliRunner
         ["init"] = "aorg init <dir> --target <foundry|langgraph>\n  Scaffold a clean starter autonomous organization project.",
         ["run"] = "aorg run <spec.aorg> [--bindings <aorg.dev.toml>] [--tools-assembly <path.dll>] [--opt k=v] [--mock-tools] [--auto-approve]\n  Execute scenarios for any .aorg spec in the terminal.",
         ["viz"] = "aorg viz <spec.aorg> [--port 5179] [--bindings <aorg.dev.toml>] [--tools-assembly <path.dll>] [--opt k=v] [--mock-tools]\n  Launch the interactive real-time SVG network visualizer.",
+        ["ui"] = UiCommand.Usage,
         ["lsp"] = "aorg lsp\n  Start the stdio JSON-RPC 2.0 Language Server for VS Code.",
         ["upgrade"] = "aorg upgrade [--check] [--version <tag>] [--prerelease | --stable]\n  Check for or install a newer `aorg` release (verifies SHA256SUMS.txt for standalone binaries or runs `dotnet tool update` for global tools).",
         ["deploy"] = "aorg deploy <aws|azure|gcp|kubernetes> [spec.aorg|bundle.orgir.json] [options]\n  Deploy aorg-server to AWS (ECS Fargate + RDS), Azure (Container Apps + PostgreSQL 16), Google Cloud (Cloud Run or VMs + Cloud SQL), or any Kubernetes cluster (Helm chart).\n  Run `aorg deploy aws --help`, `aorg deploy azure --help`, `aorg deploy gcp --help`, or `aorg deploy kubernetes --help` for provider-specific options.",
@@ -120,6 +121,7 @@ public static class AorgCliRunner
                 "init" => await CmdInitAsync(rest, stdout, stderr),
                 "run" => await CmdRunAsync(rest, stdout, stderr, ct),
                 "viz" => await CmdVizAsync(rest, stdout, stderr, ct),
+                "ui" => await UiCommand.RunAsync(rest, stdout, ct),
                 "lsp" => await CmdLspAsync(ct),
                 "upgrade" or "update" => await CmdUpgradeAsync(rest, stdout, stderr, theme, ct),
                 "deploy" => await DispatchDeployAsync(rest, forceDestroy: false, stdout, stderr, ct),
@@ -193,6 +195,8 @@ public static class AorgCliRunner
         w.WriteLine("      Execute scenarios for any .aorg spec in the terminal.");
         w.WriteLine(Cmd("viz", "<spec.aorg> [--port 5179] [--bindings <toml>] [--tools-assembly <dll>] [--mock-tools]"));
         w.WriteLine("      Launch the interactive real-time SVG network visualizer.");
+        w.WriteLine(Cmd("ui", "[--connect <url>]... [--port N] [--config path.json]"));
+        w.WriteLine("      Open a loopback-only, read-only Mission Control fleet gateway.");
         w.WriteLine(Cmd("simulate", "<spec.aorg> [--world <Name>] [--runs N] [--seed N] [--bindings <toml>] [--json]"));
         w.WriteLine("      Run seeded Monte Carlo simulation (latency percentiles, queue load, mean USD cost).");
         w.WriteLine(Cmd("replay", "<bundle.orgir.json> <trace.json>"));

@@ -1,0 +1,34 @@
+org VerifiedWallet version "1.0.0" {
+
+  msg Deposit(acct_id: Id, amount: Int)
+  msg Withdraw(acct_id: Id, amount: Int)
+
+  actor Wallet keyed_by(acct_id: Id) {
+    state {
+      balance: Int = 100
+      tx_count: Int = 0
+    }
+    on d: Deposit from Client {
+      require d.amount > 0 && tx_count < 3
+      balance = balance + d.amount
+      tx_count = tx_count + 1
+    }
+    on w: Withdraw from Client {
+      require w.amount > 0 && w.amount <= balance && tx_count < 3
+      balance = balance - w.amount
+      tx_count = tx_count + 1
+    }
+  }
+
+  verify WalletSafety {
+    bounds {
+      Id: {"A1"}
+      amount: {25, 60}
+      MaxMailboxes: {2}
+    }
+    world_emit Client : Deposit -> Wallet
+    world_emit Client : Withdraw -> Wallet
+    invariant NonNegativeBalance: always forall w in Wallet: w.balance >= 0
+    invariant BoundedTx: always forall w in Wallet: w.tx_count <= 3
+  }
+}

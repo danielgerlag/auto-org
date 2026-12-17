@@ -1,0 +1,225 @@
+org IncidentResponse version "1.0.0" {
+
+  msg AlertFired(incident_id: Id, service: Str, severity: Int, summary: Str)
+  msg AlertClassified(incident_id: Id, service: Str, severity: Int, category: Str)
+  msg DiagnosisReady(incident_id: Id, service: Str, action: Str, blast_radius: Int)
+  msg RemediationExecuted(incident_id: Id, service: Str, result: Str)
+  msg IncidentResolved(incident_id: Id, status: Str)
+  msg PostmortemDrafted(incident_id: Id, root_cause: Str)
+  msg ApprovalGranted(incident_id: Id, role: Str, payload_hash: Hash)
+
+  role OnCallLead { sla: 30m on_timeout -> default_reject }
+  role SreDirector { sla: 1h on_timeout -> default_reject }
+
+  tool ClusterOps {
+    effect: external_irreversible
+    cost_usd: 0.01
+    op restart_service(incident_id: Id, service: Str) -> Str
+    op drain_node(incident_id: Id, service: Str) -> Str
+  }
+
+  tool PagerApi {
+    effect: sandboxed_mutating
+    op notify(incident_id: Id, channel: Str) -> Str
+  }
+
+  tool WikiApi {
+    effect: sandboxed_mutating
+    op publish_postmortem(incident_id: Id, root_cause: Str) -> Str
+  }
+
+  memory IncidentTimeline : log { classification: Public }
+  memory RunbookStore : semantic { classification: Public }
+
+  memory_group IncidentAccess {
+    IncidentTimeline: read | append
+  }
+
+  memory_group SreContext {
+    RunbookStore: read
+    IncidentTimeline: read
+  }
+
+  decision RemediationPolicy(severity: Int, blast_radius: Int) -> Str by table(first) {
+    when blast_radius >= 5 => "director_approval"
+    when blast_radius >= 4 => "oncall_approval"
+    when true              => "auto_remediate"
+  }
+
+  judge BlastRadiusJudge(action: Str) {
+    model: decision_tier("fast-judge")
+    questions {
+      high_impact: noul("Indicates multi-region outage or risky node drain")
+    }
+  }
+
+  // ==================== DOMAIN 1: TRIAGE ====================
+  actor AlertIngestor keyed_by(incident_id: Id) {
+    memory_groups: [IncidentAccess]
+    state {
+      service: Str = ""
+      severity: Int = 0
+    }
+    on m: AlertFired from Monitoring {
+      require m.severity >= 1 && m.severity <= 5
+      service = m.service
+      severity = m.severity
+      append IncidentTimeline(incident_id)
+      emit AlertClassified(incident_id, m.service, m.severity, "latency") -> CorrelationEngine
+    }
+  }
+
+  agent TriageAgent {
+    harness { model: tier("fast"), max_turns: 2 }
+    memory_groups: [SreContext]
+    tools: []
+    receives: [AlertFired]
+    emits: [AlertClassified -> CorrelationEngine]
+    escalates_to: OnCallLead
+    directive: "Classify the alert category and emit AlertClassified."
+  }
+
+  actor CorrelationEngine keyed_by(incident_id: Id) {
+    state {
+      category: Str = ""
+      correlated: Bool = false
+    }
+    on m: AlertClassified from AlertIngestor {
+      require !correlated
+      category = m.category
+      correlated = true
+      emit DiagnosisReady(incident_id, m.service, "restart_service", m.severity) -> RemediationGate
+    }
+    on m: AlertClassified from TriageAgent {
+      require !correlated
+      category = m.category
+      correlated = true
+      emit DiagnosisReady(incident_id, m.service, "restart_service", m.severity) -> RemediationGate
+    }
+  }
+
+  // ==================== DOMAIN 2: REMEDIATION ====================
+  agent DiagnosticsAgent {
+    harness { model: tier("reasoning"), max_turns: 2 }
+    memory_groups: [SreContext]
+    tools: []
+    receives: [AlertClassified]
+    emits: [DiagnosisReady -> RemediationGate]
+    escalates_to: OnCallLead
+    directive: "Diagnose root cause and emit DiagnosisReady."
+  }
+
+  actor RemediationGate keyed_by(incident_id: Id) {
+    state {
+      service: Str = ""
+      action: Str = ""
+      policy: Str = "pending"
+      executed: Bool = false
+    }
+    on m: DiagnosisReady from CorrelationEngine {
+      require !executed
+      let pol = decide RemediationPolicy(3, m.blast_radius)
+      service = m.service
+      action = m.action
+      policy = pol
+      if pol == "director_approval" {
+        call PagerApi.notify(incident_id, "sre-directors")
+        request_approval {SreDirector} on_hash incident_id
+      } else if pol == "oncall_approval" {
+        call PagerApi.notify(incident_id, "oncall-primary")
+        request_approval {OnCallLead} on_hash incident_id
+      } else {
+        call ClusterOps.restart_service(incident_id, m.service)
+        executed = true
+        emit RemediationExecuted(incident_id, m.service, "restarted") -> RecoveryVerifier
+      }
+    }
+    on m: DiagnosisReady from DiagnosticsAgent {
+      require !executed
+      service = m.service
+      action = m.action
+      call ClusterOps.restart_service(incident_id, m.service)
+      executed = true
+      emit RemediationExecuted(incident_id, m.service, "restarted") -> RecoveryVerifier
+    }
+    on a: ApprovalGranted from OnCallLead {
+      require !executed
+      call ClusterOps.restart_service(incident_id, service)
+      executed = true
+      emit RemediationExecuted(incident_id, service, "restarted") -> RecoveryVerifier
+    }
+    on a: ApprovalGranted from SreDirector {
+      require !executed
+      call ClusterOps.drain_node(incident_id, service)
+      executed = true
+      emit RemediationExecuted(incident_id, service, "drained") -> RecoveryVerifier
+    }
+  }
+
+  actor RecoveryVerifier keyed_by(incident_id: Id) {
+    memory_groups: [IncidentAccess]
+    state {
+      verified: Bool = false
+    }
+    on m: RemediationExecuted from RemediationGate {
+      require !verified
+      verified = true
+      append IncidentTimeline(incident_id)
+      emit IncidentResolved(incident_id, "resolved") -> PostmortemCoordinator
+    }
+  }
+
+  // ==================== DOMAIN 3: POSTMORTEM ====================
+  actor PostmortemCoordinator keyed_by(incident_id: Id) {
+    state {
+      status: Str = ""
+    }
+    on m: IncidentResolved from RecoveryVerifier {
+      status = m.status
+      emit PostmortemDrafted(incident_id, "automated_recovery") -> PostmortemPublisher
+    }
+  }
+
+  agent PostmortemWriterAgent {
+    harness { model: tier("fast"), max_turns: 2 }
+    memory_groups: [SreContext]
+    tools: []
+    receives: [IncidentResolved]
+    emits: [PostmortemDrafted -> PostmortemPublisher]
+    escalates_to: OnCallLead
+    directive: "Summarize timeline and emit PostmortemDrafted."
+  }
+
+  actor PostmortemPublisher keyed_by(incident_id: Id) {
+    state {
+      published: Bool = false
+    }
+    on m: PostmortemDrafted from PostmortemCoordinator {
+      require !published
+      call WikiApi.publish_postmortem(incident_id, m.root_cause)
+      published = true
+      emit IncidentResolved(incident_id, "published") -> External
+    }
+    on m: PostmortemDrafted from PostmortemWriterAgent {
+      require !published
+      call WikiApi.publish_postmortem(incident_id, m.root_cause)
+      published = true
+      emit IncidentResolved(incident_id, "published") -> External
+    }
+  }
+
+  domain Triage {
+    actors: [AlertIngestor, CorrelationEngine]
+    agents: [TriageAgent]
+  }
+
+  domain Remediation {
+    actors: [RemediationGate, RecoveryVerifier]
+    agents: [DiagnosticsAgent]
+  }
+
+  domain Postmortem {
+    actors: [PostmortemCoordinator, PostmortemPublisher]
+    agents: [PostmortemWriterAgent]
+  }
+}

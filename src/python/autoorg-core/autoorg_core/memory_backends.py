@@ -168,6 +168,13 @@ class InMemoryStoreBackend(MemoryBackendBase):
         with self._lock:
             self._staged.clear()
 
+    def curate_staged_if_matches(self, index: int, expected: tuple[str, str], promote: bool) -> int | None:
+        """Return None on conflict; a successful discard returns zero."""
+        with self._lock:
+            if not 0 <= index < len(self._staged) or self._staged[index] != expected:
+                return None
+            return self.curate_staged_at_index(index, promote)
+
     def curate_staged_at_index(self, index: int, promote: bool) -> int:
         with self._lock:
             if index < 0 or index >= len(self._staged):

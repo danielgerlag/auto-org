@@ -194,6 +194,10 @@ aorg-server --spec examples/LiveTreasuryBank/treasury.aorg \
 
 ---
 
+## Operate with Mission Control
+
+Run `aorg-server --mode api --ui --port 8080` and open [Mission Control](http://127.0.0.1:8080/mission) to deploy organizations, inspect cluster health, follow a message through the map, or review approvals. The same UI is available at `/mission` on the .NET and Python visualizer hosts. [Connect multiple hosts and configure management permissions](./docs/server.md#mission-control).
+
 ## Deploy on AWS
 
 The CloudFormation console can create the ECS stack (Fargate, an ALB, and RDS PostgreSQL 16) or the single-EC2 quick start. Parameters, the sample org, and `aorg deploy aws` are in [Deploying to AWS](./docs/deploy-aws.md).

@@ -1,0 +1,339 @@
+org CommercePlatform version "1.0.0" {
+
+  msg OrderReceived(order_id: Id, customer_id: Str, amount_usd: Int, region: Str)
+  msg OrderNormalized(order_id: Id, customer_id: Str, amount_usd: Int, region: Str)
+  msg RiskAssessed(order_id: Id, amount_usd: Int, risk_score: Int, tier: Str)
+  msg FraudCleared(order_id: Id, amount_usd: Int)
+  msg OrderFlagged(order_id: Id, reason: Str)
+  msg InventoryReserved(order_id: Id, amount_usd: Int, warehouse: Str)
+  msg PaymentCaptured(order_id: Id, amount_usd: Int, receipt: Str)
+  msg ShipmentScheduled(order_id: Id, tracking_id: Str)
+  msg OrderCompleted(order_id: Id, status: Str)
+  msg RefundRequested(order_id: Id, amount_usd: Int, reason: Str)
+  msg RefundReviewed(order_id: Id, approved_usd: Int, note: Str)
+  msg RefundSettled(order_id: Id, amount_usd: Int)
+  msg ApprovalGranted(order_id: Id, role: Str, payload_hash: Hash)
+
+  role FinanceDirector { sla: 4h on_timeout -> default_reject }
+  role ComplianceOfficer { sla: 2h on_timeout -> default_reject }
+  role SupportLead { sla: 1h on_timeout -> default_reject }
+
+  tool PaymentGateway {
+    effect: external_irreversible
+    cost_usd: 0.02
+    op charge(order_id: Id, amount_usd: Int) -> Str
+    op refund(order_id: Id, amount_usd: Int) -> Str
+  }
+
+  tool WarehouseApi {
+    effect: sandboxed_mutating
+    cost_usd: 0.005
+    op reserve(order_id: Id, region: Str) -> Str
+    op schedule_ship(order_id: Id, warehouse: Str) -> Str
+  }
+
+  tool NotificationApi {
+    effect: sandboxed_mutating
+    op send_email(order_id: Id, template: Str) -> Str
+  }
+
+  tool LedgerApi {
+    effect: sandboxed_mutating
+    op record_entry(order_id: Id, amount_usd: Int, kind: Str) -> Str
+  }
+
+  memory OrderAuditLog : log { classification: Public }
+  memory CustomerNotes : kv { classification: Public }
+  memory PolicyPlaybook : semantic { classification: Public }
+
+  memory_group AuditAccess {
+    OrderAuditLog: read | append
+  }
+
+  memory_group AgentContext {
+    PolicyPlaybook: read
+    CustomerNotes: read
+    OrderAuditLog: read
+  }
+
+  decision OrderTier(amount_usd: Int, risk_score: Int) -> Str by table(first) {
+    when risk_score >= 80  => "block"
+    when amount_usd >= 5000 => "director_approval"
+    when amount_usd >= 1000 => "compliance_review"
+    when true               => "auto_approve"
+  }
+
+  decision RefundTier(amount_usd: Int) -> Str by table(first) {
+    when amount_usd >= 500 => "support_lead"
+    when true              => "auto_refund"
+  }
+
+  judge FraudJudge(summary: Str) {
+    model: decision_tier("fast-judge")
+    questions {
+      fraud_risk: noul("Indicates fraudulent order, stolen card, or policy abuse")
+    }
+  }
+
+  judge RefundPolicyJudge(note: Str) {
+    model: decision_tier("fast-judge")
+    questions {
+      abusive_refund: noul("Indicates repeat refund abuse or ineligible return")
+    }
+  }
+
+  // ==================== DOMAIN 1: INTAKE ====================
+  actor IntakeGateway keyed_by(order_id: Id) {
+    memory_groups: [AuditAccess]
+    state {
+      received: Bool = false
+      amount_usd: Int = 0
+      region: Str = ""
+    }
+    on m: OrderReceived from Storefront {
+      require !received && m.amount_usd > 0
+      received = true
+      amount_usd = m.amount_usd
+      region = m.region
+      append OrderAuditLog(order_id)
+      emit OrderNormalized(order_id, m.customer_id, m.amount_usd, m.region) -> OrderValidator
+    }
+  }
+
+  actor OrderValidator keyed_by(order_id: Id) {
+    state {
+      validated: Bool = false
+      customer_id: Str = ""
+    }
+    on m: OrderNormalized from IntakeGateway {
+      require !validated
+      validated = true
+      customer_id = m.customer_id
+      emit RiskAssessed(order_id, m.amount_usd, 25, m.region) -> RiskGateActor
+    }
+  }
+
+  agent IntakeTriageAgent {
+    harness { model: tier("fast"), max_turns: 2 }
+    memory_groups: [AgentContext]
+    tools: []
+    receives: [OrderNormalized]
+    emits: [RiskAssessed -> RiskGateActor]
+    escalates_to: ComplianceOfficer
+    directive: "Triage incoming orders and emit RiskAssessed."
+  }
+
+  // ==================== DOMAIN 2: RISK & COMPLIANCE ====================
+  actor RiskGateActor keyed_by(order_id: Id) {
+    state {
+      tier: Str = "pending"
+      amount_usd: Int = 0
+      cleared: Bool = false
+    }
+    on m: RiskAssessed from OrderValidator {
+      require !cleared
+      let decision_tier = decide OrderTier(m.amount_usd, m.risk_score)
+      tier = decision_tier
+      amount_usd = m.amount_usd
+      if decision_tier == "block" {
+        emit OrderFlagged(order_id, "high_risk_blocked") -> ComplianceMonitor
+      } else if decision_tier == "director_approval" {
+        request_approval {FinanceDirector} on_hash order_id
+      } else if decision_tier == "compliance_review" {
+        request_approval {ComplianceOfficer} on_hash order_id
+      } else {
+        cleared = true
+        emit FraudCleared(order_id, m.amount_usd) -> InventoryAllocator
+      }
+    }
+    on m: RiskAssessed from IntakeTriageAgent {
+      require !cleared
+      let decision_tier = decide OrderTier(m.amount_usd, m.risk_score)
+      tier = decision_tier
+      amount_usd = m.amount_usd
+      cleared = true
+      emit FraudCleared(order_id, m.amount_usd) -> InventoryAllocator
+    }
+    on a: ApprovalGranted from FinanceDirector {
+      require !cleared
+      cleared = true
+      emit FraudCleared(order_id, amount_usd) -> InventoryAllocator
+    }
+    on a: ApprovalGranted from ComplianceOfficer {
+      require !cleared
+      cleared = true
+      emit FraudCleared(order_id, amount_usd) -> InventoryAllocator
+    }
+  }
+
+  actor ComplianceMonitor keyed_by(order_id: Id) {
+    memory_groups: [AuditAccess]
+    state {
+      flagged: Bool = false
+      reason: Str = ""
+    }
+    on m: OrderFlagged from RiskGateActor {
+      flagged = true
+      reason = m.reason
+      append OrderAuditLog(order_id)
+      call NotificationApi.send_email(order_id, "compliance_hold")
+      emit OrderCompleted(order_id, "hold_reviewed") -> External
+    }
+  }
+
+  agent FraudInvestigatorAgent {
+    harness { model: tier("reasoning"), max_turns: 2 }
+    memory_groups: [AgentContext]
+    tools: []
+    receives: [OrderFlagged]
+    emits: [OrderCompleted -> External]
+    escalates_to: ComplianceOfficer
+    directive: "Review flagged order and emit OrderCompleted."
+  }
+
+  // ==================== DOMAIN 3: FULFILLMENT ====================
+  actor InventoryAllocator keyed_by(order_id: Id) {
+    state {
+      warehouse: Str = ""
+      reserved: Bool = false
+    }
+    on m: FraudCleared from RiskGateActor {
+      require !reserved
+      let wh = call WarehouseApi.reserve(order_id, "us-west")
+      warehouse = wh
+      reserved = true
+      emit InventoryReserved(order_id, m.amount_usd, wh) -> PaymentProcessor
+    }
+  }
+
+  actor PaymentProcessor keyed_by(order_id: Id) {
+    state {
+      captured: Bool = false
+      amount_usd: Int = 0
+      receipt: Str = ""
+    }
+    on m: InventoryReserved from InventoryAllocator {
+      require !captured
+      call PaymentGateway.charge(order_id, m.amount_usd)
+      call LedgerApi.record_entry(order_id, m.amount_usd, "capture")
+      captured = true
+      amount_usd = m.amount_usd
+      receipt = order_id
+      emit PaymentCaptured(order_id, m.amount_usd, order_id) -> ShippingDispatcher
+    }
+  }
+
+  actor ShippingDispatcher keyed_by(order_id: Id) {
+    state {
+      shipped: Bool = false
+      tracking_id: Str = ""
+    }
+    on m: PaymentCaptured from PaymentProcessor {
+      require !shipped
+      let track = call WarehouseApi.schedule_ship(order_id, "us-west")
+      shipped = true
+      tracking_id = track
+      emit ShipmentScheduled(order_id, track) -> FulfillmentNotifier
+    }
+  }
+
+  actor FulfillmentNotifier keyed_by(order_id: Id) {
+    state {
+      notified: Bool = false
+    }
+    on m: ShipmentScheduled from ShippingDispatcher {
+      require !notified
+      call NotificationApi.send_email(order_id, "order_shipped")
+      notified = true
+      emit OrderCompleted(order_id, "shipped") -> External
+    }
+  }
+
+  agent LogisticsOptimizerAgent {
+    harness { model: tier("fast"), max_turns: 2 }
+    memory_groups: [AgentContext]
+    tools: [WarehouseApi]
+    receives: [ShipmentScheduled]
+    emits: [OrderCompleted -> External]
+    escalates_to: SupportLead
+    directive: "Audit shipment dispatch and emit OrderCompleted."
+  }
+
+  // ==================== DOMAIN 4: SUPPORT & BILLING ====================
+  actor RefundIntakeActor keyed_by(order_id: Id) {
+    state {
+      requested_usd: Int = 0
+      reason: Str = ""
+    }
+    on m: RefundRequested from CustomerSupport {
+      require m.amount_usd > 0
+      requested_usd = m.amount_usd
+      reason = m.reason
+      emit RefundReviewed(order_id, m.amount_usd, m.reason) -> RefundGateActor
+    }
+  }
+
+  agent RefundSpecialistAgent {
+    harness { model: tier("reasoning"), max_turns: 2 }
+    memory_groups: [AgentContext]
+    tools: []
+    receives: [RefundRequested]
+    emits: [RefundReviewed -> RefundGateActor]
+    escalates_to: SupportLead
+    directive: "Review the refund request and emit RefundReviewed."
+  }
+
+  actor RefundGateActor keyed_by(order_id: Id) {
+    state {
+      approved_usd: Int = 0
+      settled: Bool = false
+    }
+    on m: RefundReviewed from RefundIntakeActor {
+      require !settled
+      let tier = decide RefundTier(m.approved_usd)
+      approved_usd = m.approved_usd
+      if tier == "support_lead" {
+        request_approval {SupportLead} on_hash order_id
+      } else {
+        call PaymentGateway.refund(order_id, m.approved_usd)
+        call LedgerApi.record_entry(order_id, m.approved_usd, "refund")
+        settled = true
+        emit RefundSettled(order_id, m.approved_usd) -> External
+      }
+    }
+    on m: RefundReviewed from RefundSpecialistAgent {
+      require !settled
+      approved_usd = m.approved_usd
+      call PaymentGateway.refund(order_id, m.approved_usd)
+      settled = true
+      emit RefundSettled(order_id, m.approved_usd) -> External
+    }
+    on a: ApprovalGranted from SupportLead {
+      require !settled
+      call PaymentGateway.refund(order_id, approved_usd)
+      call LedgerApi.record_entry(order_id, approved_usd, "refund")
+      settled = true
+      emit RefundSettled(order_id, approved_usd) -> External
+    }
+  }
+
+  domain Intake {
+    actors: [IntakeGateway, OrderValidator]
+    agents: [IntakeTriageAgent]
+  }
+
+  domain RiskAndCompliance {
+    actors: [RiskGateActor, ComplianceMonitor]
+    agents: [FraudInvestigatorAgent]
+  }
+
+  domain Fulfillment {
+    actors: [InventoryAllocator, PaymentProcessor, ShippingDispatcher, FulfillmentNotifier]
+    agents: [LogisticsOptimizerAgent]
+  }
+
+  domain SupportAndBilling {
+    actors: [RefundIntakeActor, RefundGateActor]
+    agents: [RefundSpecialistAgent]
+  }
+}

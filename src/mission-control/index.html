@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark light">
+  <title>Mission Control · AutoOrg</title>
+  <link rel="stylesheet" href="/mission/style.css">
+  <link rel="stylesheet" href="/mission/operations.css">
+  <link rel="stylesheet" href="/mission/organizations.css">
+  <link rel="stylesheet" href="/mission/explore.css">
+  <link rel="stylesheet" href="/mission/inbox.css">
+  <link rel="stylesheet" href="/mission/evidence.css">
+  <link rel="stylesheet" href="/mission/analysis.css">
+  <link rel="stylesheet" href="/mission/fleet.css">
+  <script type="module" src="/mission/app.js"></script>
+</head>
+<body>
+  <a class="skip" href="#content">Skip to content</a>
+  <aside id="rail" aria-label="Mission Control">
+    <div class="brand">
+      <svg viewBox="0 0 40 40" width="40" height="40" fill="none" aria-hidden="true">
+        <path d="M3 32 20 3l6 10-11 19Z" fill="var(--accent)"/>
+        <path d="m19 32 9-15 9 15Z" fill="var(--violet)"/>
+      </svg>
+      <div>AutoOrg<small>Mission Control</small></div>
+      <button id="close-menu" class="icon" aria-label="Close navigation" data-icon="close"></button>
+    </div>
+    <label class="scope">Organization<select id="org" disabled><option>Connecting…</option></select></label>
+    <nav aria-label="Main"></nav>
+    <footer class="connection">
+      <span data-icon="server"></span>
+      <div><strong id="runtime">Runtime</strong><small id="cluster">Not connected</small></div>
+    </footer>
+  </aside>
+  <div id="shade" hidden></div>
+  <div id="workspace">
+    <header class="bar">
+      <button class="icon" id="menu" data-icon="menu" aria-controls="rail" aria-label="Open navigation" aria-expanded="false"></button>
+      <button id="search" aria-label="Search pages and organizations" aria-haspopup="dialog" aria-keyshortcuts="Control+k Meta+k /" data-icon="search">
+        <span>Search pages and organizations</span><kbd>Ctrl K</kbd>
+      </button>
+      <div id="status" role="status">Connecting</div>
+      <button class="icon" id="refresh" data-icon="refresh" aria-label="Refresh" title="Refresh"></button>
+      <button class="icon" id="theme"></button>
+    </header>
+    <main id="content" tabindex="-1">
+      <div id="section"></div>
+      <h1></h1>
+      <div id="failure" role="alert" hidden>
+        <span></span><button>Retry</button>
+      </div>
+      <div id="view"><noscript>Mission Control requires JavaScript.</noscript></div>
+    </main>
+  </div>
+  <dialog id="palette" aria-label="Search Mission Control">
+    <div class="query" data-icon="search">
+      <input type="search" id="query" autofocus autocomplete="off" aria-label="Search pages and organizations" placeholder="Search pages and organizations" role="combobox" aria-expanded="true" aria-controls="results" aria-autocomplete="list">
+      <button class="icon" data-icon="close" aria-label="Close search"></button>
+    </div>
+    <div id="results" role="listbox" aria-label="Results"></div>
+    <footer><kbd>↑</kbd> <kbd>↓</kbd> Navigate &nbsp; <kbd>↵</kbd> Open &nbsp; <kbd>Esc</kbd> Close</footer>
+  </dialog>
+  <div id="toast" role="status"></div>
+  <dialog id="decision" aria-labelledby="decision-title" aria-describedby="decision-detail">
+    <form method="dialog" class="stack">
+      <div class="decision-context"><span aria-hidden="true"></span><strong></strong></div>
+      <h2 id="decision-title"></h2>
+      <p id="decision-detail" class="muted"></p>
+      <pre hidden></pre>
+      <footer class="row">
+        <button value="back" autofocus>Go back</button>
+        <button value="apply"></button>
+      </footer>
+    </form>
+  </dialog>
+  <dialog id="authorize" class="card" aria-labelledby="authorize-title">
+    <form class="stack" method="dialog" autocomplete="off">
+      <h2 id="authorize-title">Authorize this change</h2>
+      <code></code>
+      <label>Admin API key or admin JWT
+        <input type="password" required autocomplete="off" autofocus>
+      </label>
+      <small>Sent only with this request to the current host. Not saved by Mission Control.</small>
+      <div class="row">
+        <button class="primary" value="authorize">Authorize</button>
+        <button value="cancel" formnovalidate>Cancel</button>
+      </div>
+    </form>
+  </dialog>
+</body>
+</html>

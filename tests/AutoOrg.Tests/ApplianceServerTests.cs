@@ -269,6 +269,10 @@ public sealed class ApplianceServerTests
             Assert.Equal(180, lowState.GetProperty("fields").GetProperty("net_usd").GetInt32());
 
             var memResp = JsonDocument.Parse(await http.GetStringAsync("/v1/memories/OrderLog")).RootElement;
+            Assert.False(memResp.TryGetProperty("conditionalCuration", out _));
+            using var unsupported = await http.PostAsync("/v1/memories/OrderLog/curate", new StringContent(
+                """{"index":0,"expectedProposal":{"proposedBy":"A","entry":"note"}}""", Encoding.UTF8, "application/json"));
+            Assert.Equal(HttpStatusCode.Conflict, unsupported.StatusCode);
             Assert.Contains(memResp.GetProperty("canonical").EnumerateArray().Select(e => e.GetString() ?? ""), e => e.Contains("ORD-LOW-1"));
 
             // Wait briefly for async webhook egress delivery
@@ -741,6 +745,7 @@ public sealed class ApplianceServerTests
             Assert.True(reloaded);
             var bootAfter = JsonDocument.Parse(await http.GetStringAsync("/api/bootstrap")).RootElement;
             Assert.Contains("if net > 650", bootAfter.GetProperty("aorgSource").GetString());
+            Assert.Equal(JsonValueKind.Null, bootAfter.GetProperty("topology").GetProperty("verification").ValueKind);
 
             await srv.App.StopAsync();
 
@@ -758,11 +763,11 @@ public sealed class ApplianceServerTests
             Assert.Equal(HttpStatusCode.Unauthorized, unauthDeliver.StatusCode);
             await rSrv.App.StopAsync();
 
-            // 5. Orleans mode MUST fail fast on --ui / --watch AND dispatch signed webhook egress on External emits!
+            // 5. Orleans supports the mission dashboard but still rejects --watch.
             await Assert.ThrowsAsync<NotSupportedException>(async () =>
                 await ApplianceHostBuilder.BuildAsync(new AutoOrgServerOptions
                 {
-                    SpecPath = specPath, ClusterMode = "orleans", OrleansUseLocalhost = true, EnableUi = true, Port = GetFreePort()
+                    SpecPath = specPath, ClusterMode = "orleans", OrleansUseLocalhost = true, Watch = true, Port = GetFreePort()
                 }));
 
             var orlToml = Path.Combine(tmpDir, "orl-egress.toml");
@@ -776,9 +781,18 @@ public sealed class ApplianceServerTests
             {
                 SpecPath = specPath, BindingsPath = orlToml, MockTools = true, ClusterMode = "orleans",
                 OrleansUseLocalhost = true, OrleansSiloPort = GetFreePort(), OrleansGatewayPort = GetFreePort(),
-                BindHost = "127.0.0.1", Port = orlPort
+                BindHost = "127.0.0.1", Port = orlPort, EnableUi = true
             });
             await orlSrv.App.StartAsync();
+            using var orlHttp = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{orlPort}") };
+            using var orlDiscovery = JsonDocument.Parse(await orlHttp.GetStringAsync("/mission/discovery"));
+            Assert.Equal("orleans", orlDiscovery.RootElement.GetProperty("cluster").GetString());
+            var capabilities = orlDiscovery.RootElement.GetProperty("capabilities").EnumerateArray().Select(c => c.GetString()).ToArray();
+            Assert.Contains("approvals", capabilities);
+            Assert.DoesNotContain("stream", capabilities);
+            Assert.DoesNotContain("bootstrap", capabilities);
+            Assert.DoesNotContain("flights", capabilities);
+            Assert.Contains("Mission Control", await orlHttp.GetStringAsync("/ui"));
             int beforeEgress = whEgress.Count;
             var orlIng = await new HttpClient().PostAsync($"http://127.0.0.1:{orlPort}/v1/ingress/CheckoutActor/PlaceOrder",
                 new StringContent(JsonSerializer.Serialize(new
@@ -1013,10 +1027,18 @@ public sealed class ApplianceServerTests
             var posted = await http.PostAsync("/ui/login", new FormUrlEncodedContent(new Dictionary<string, string> { ["key"] = adminKey }));
             Assert.Equal(HttpStatusCode.Redirect, posted.StatusCode);
             Assert.Equal("/ui", posted.Headers.Location?.OriginalString);
+            var missionLogin = await http.GetAsync("/ui/login?mission=1");
+            Assert.Equal("/mission", missionLogin.Headers.Location?.OriginalString);
 
             var ui = await http.GetAsync("/ui");
             Assert.Equal(HttpStatusCode.OK, ui.StatusCode);
             Assert.Contains("<html", await ui.Content.ReadAsStringAsync(), StringComparison.OrdinalIgnoreCase);
+            Assert.Contains("Mission Control", await http.GetStringAsync("/mission"));
+            using var discovery = JsonDocument.Parse(await http.GetStringAsync("/mission/discovery"));
+            Assert.Equal("appliance", discovery.RootElement.GetProperty("mode").GetString());
+            Assert.Contains(discovery.RootElement.GetProperty("capabilities").EnumerateArray(), cap => cap.GetString() == "stream");
+            Assert.Equal(server.Inbox is not null,
+                discovery.RootElement.GetProperty("capabilities").EnumerateArray().Any(cap => cap.GetString() == "inbox"));
         }
         finally
         {
@@ -1085,6 +1107,11 @@ public sealed class ApplianceServerTests
             // 2. Admin port MUST require admin_api_key OR valid Bearer JWT for read/UI/OpenAPI endpoints!
             Assert.Equal(HttpStatusCode.Unauthorized, (await adminHttp.GetAsync("/v1/state")).StatusCode);
             Assert.Equal(HttpStatusCode.Unauthorized, (await adminHttp.GetAsync("/ui")).StatusCode);
+            foreach (var path in new[] { "/mission", "/mission/discovery", "/mission/api.js" })
+            {
+                Assert.Equal(HttpStatusCode.NotFound, (await pubHttp.GetAsync(path)).StatusCode);
+                Assert.Equal(HttpStatusCode.Unauthorized, (await adminHttp.GetAsync(path)).StatusCode);
+            }
             Assert.Equal(HttpStatusCode.Unauthorized, (await adminHttp.GetAsync("/api/bootstrap")).StatusCode);
             Assert.Equal(HttpStatusCode.Unauthorized, (await adminHttp.GetAsync("/openapi.json")).StatusCode);
             Assert.Equal(HttpStatusCode.Unauthorized, (await adminHttp.GetAsync("/docs")).StatusCode);
@@ -1289,6 +1316,86 @@ public sealed class ApplianceServerTests
                 Assert.Contains("/v1/orgs/acme/openapi.json", orgDocsHtml);
             }
             await cpSrv.App.StopAsync();
+        }
+        finally
+        {
+            try { Directory.Delete(tmpDir, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public async Task ApplianceServer_ScalableTelemetryCorrelationsFilteredFlightsAndStateKeys()
+    {
+        var tmpDir = Path.Combine(Path.GetTempPath(), $"aorg-scale-api-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tmpDir);
+        try
+        {
+            var specPath = Path.Combine(tmpDir, "shop.aorg");
+            await File.WriteAllTextAsync(specPath, ApplianceSpecV1);
+
+            var port = GetFreePort();
+            await using var srv = await ApplianceHostBuilder.BuildAsync(new AutoOrgServerOptions
+            {
+                SpecPath = specPath,
+                MockTools = true,
+                BindHost = "127.0.0.1",
+                Port = port,
+                EnableUi = true
+            });
+            await srv.App.StartAsync();
+
+            using var http = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{port}") };
+            foreach (var id in new[] { "ORD-1", "ORD-2", "ORD-3" })
+            {
+                var body = JsonSerializer.Serialize(new
+                {
+                    correlationId = id,
+                    sender = "Gateway",
+                    payload = new { order_id = id, amount_usd = 25 }
+                });
+                var resp = await http.PostAsync("/v1/ingress/CheckoutActor/PlaceOrder",
+                    new StringContent(body, Encoding.UTF8, "application/json"));
+                resp.EnsureSuccessStatusCode();
+            }
+
+            using (var telDoc = JsonDocument.Parse(await http.GetStringAsync("/v1/telemetry")))
+            {
+                var root = telDoc.RootElement;
+                Assert.True(root.GetProperty("totalEvents").GetInt64() >= 3);
+                var checkout = root.GetProperty("nodes").GetProperty("CheckoutActor");
+                Assert.True(checkout.GetProperty("events").GetInt64() >= 3);
+                Assert.True(checkout.GetProperty("timed").GetInt32() >= 3);
+            }
+
+            using (var corrDoc = JsonDocument.Parse(await http.GetStringAsync("/v1/correlations?actor=CheckoutActor&limit=2&sort=recent")))
+            {
+                var root = corrDoc.RootElement;
+                Assert.Equal(3, root.GetProperty("total").GetInt32());
+                Assert.Equal(2, root.GetProperty("items").GetArrayLength());
+            }
+
+            var flResp = await http.GetAsync("/v1/flights?correlationId=ORD-2&limit=50");
+            flResp.EnsureSuccessStatusCode();
+            Assert.True(flResp.Headers.TryGetValues("X-Total-Count", out var totalVals));
+            using (var flDoc = JsonDocument.Parse(await flResp.Content.ReadAsStringAsync()))
+            {
+                var arr = flDoc.RootElement;
+                Assert.True(arr.GetArrayLength() > 0);
+                Assert.Equal(arr.GetArrayLength().ToString(), totalVals.Single());
+                foreach (var item in arr.EnumerateArray())
+                    Assert.Equal("ORD-2", item.GetProperty("correlationId").GetString());
+            }
+
+            using (var keysDoc = JsonDocument.Parse(await http.GetStringAsync("/v1/state/CheckoutActor/keys?prefix=ORD-&limit=2")))
+            {
+                var root = keysDoc.RootElement;
+                Assert.Equal("CheckoutActor", root.GetProperty("actor").GetString());
+                Assert.Equal(3, root.GetProperty("total").GetInt32());
+                var keys = root.GetProperty("keys").EnumerateArray().Select(k => k.GetString()).ToArray();
+                Assert.Equal(["ORD-1", "ORD-2"], keys);
+            }
+
+            await srv.App.StopAsync();
         }
         finally
         {

@@ -29,7 +29,7 @@ RULES = (
     (("src/core/AutoOrg.Core/*", "src/core/AutoOrg.Runtime/*",
       "src/maf/AutoOrg.Runtime.Maf/*"), SHARED_RUNTIME),
     (("src/core/AutoOrg.Cli/*", "src/core/AutoOrg.Verify/*",
-      "src/core/AutoOrg.Visualizer/*"), DOTNET | {"python"}),
+      "src/core/AutoOrg.Visualizer/*", "src/mission-control/*"), DOTNET | {"python"}),
     (("src/maf/AutoOrg.Server/*",),
      {"dotnet", "orleans", "persistence", "persistence_tla", "binaries"}),
     (("src/maf/AutoOrg.Runtime.Orleans/*",),

@@ -1,0 +1,67 @@
+org ApprovalGateFlow version "1.0.0" {
+
+  msg PayoutRequested(order_id: Id, amount_usd: Int)
+  msg PayoutReviewed(order_id: Id, amount_usd: Int)
+  msg PayoutSettled(order_id: Id, amount_usd: Int)
+  msg ApprovalGranted(order_id: Id, role: Str, payload_hash: Hash)
+
+  role FinanceLead { sla: 2h on_timeout -> default_reject }
+
+  tool BankApi {
+    effect: external_irreversible
+    op pay(order_id: Id, amount_usd: Int) -> Str
+  }
+
+  decision PayoutTier(amount_usd: Int) -> Str by table(first) {
+    when amount_usd > 1000 => "NeedsFinance"
+    when true              => "AutoPay"
+  }
+
+  actor Intake keyed_by(order_id: Id) {
+    state { received: Bool = false }
+    on m: PayoutRequested from Customer {
+      require !received && m.amount_usd > 0 && m.amount_usd <= 2500
+      received = true
+      emit PayoutReviewed(order_id, m.amount_usd) -> PayoutGate
+    }
+  }
+
+  actor PayoutGate keyed_by(order_id: Id) {
+    state {
+      paid: Bool = false
+      pending_usd: Int = 0
+      paid_usd: Int = 0
+    }
+    on m: PayoutReviewed from Intake {
+      require !paid && pending_usd == 0
+      let tier = decide PayoutTier(m.amount_usd)
+      if tier == "AutoPay" {
+        paid = true
+        paid_usd = m.amount_usd
+        call BankApi.pay(order_id, m.amount_usd)
+        emit PayoutSettled(order_id, m.amount_usd) -> External
+      } else {
+        pending_usd = m.amount_usd
+        request_approval {FinanceLead} on_hash order_id
+      }
+    }
+    on a: ApprovalGranted from FinanceLead {
+      require !paid && pending_usd > 0
+      paid = true
+      paid_usd = pending_usd
+      call BankApi.pay(order_id, pending_usd)
+      emit PayoutSettled(order_id, pending_usd) -> External
+    }
+  }
+
+  verify PayoutSafety {
+    bounds {
+      Id: {"ORD-1"}
+      amount_usd: {200, 2500}
+      MaxMailboxes: {2}
+    }
+    world_emit Customer : PayoutRequested -> Intake
+    invariant NeverOverpay: always forall g in PayoutGate: g.paid_usd <= 2500
+    invariant PaidImpliesNonZero: always forall g in PayoutGate: !g.paid || g.paid_usd > 0
+  }
+}

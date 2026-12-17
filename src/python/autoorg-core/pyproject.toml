@@ -30,4 +30,4 @@ where = ["."]
 include = ["autoorg_core*"]
 
 [tool.setuptools.package-data]
-autoorg_core = ["viz_ui.html"]
+autoorg_core = ["viz_ui.html", "mission/index.html", "mission/*.js", "mission/*.css"]

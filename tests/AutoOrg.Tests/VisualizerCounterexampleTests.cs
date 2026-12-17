@@ -1,4 +1,5 @@
 using System.Net;
+using System.Net.Http.Json;
 using System.Net.Sockets;
 using System.Text.Json;
 using AutoOrg.Core;
@@ -48,6 +49,156 @@ public sealed class VisualizerCounterexampleTests
     }
 
     [Fact]
+    public async Task PendingApprovals_RequiresReadAccessAndMatchesBootstrap()
+    {
+        var spec = AorgParser.Parse(FailingSpec);
+        var bundle = OrgBundle.Build(spec, FailingSpec, new ProofAttestation("dev_bfs", false, 0, 0, [], "test"));
+        var cfg = new OrgRuntimeConfig(new Dictionary<string, ModelTierBinding>(), new Dictionary<string, DecisionTierBinding>());
+        var broker = new InteractiveApprovalBroker();
+        await using var engine = new OrgFabricEngine(bundle, ProofPolicy.UnsafeUnverified, cfg, [], broker);
+        var port = GetFreePort();
+        await using var app = AutoOrgVisualizerHost.BuildApp(new VisualizerOptions(
+            spec, FailingSpec, "", null, null, engine, cfg, broker, [], port,
+            AuthorizeRead: ctx => ctx.Request.Headers.ContainsKey("X-Reader")));
+        await app.StartAsync();
+        using var http = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{port}") };
+        const string path = "/api/approvals/pending";
+        var decision = broker.RequestApprovalAsync(new HumanApprovalRequest(
+            "c1", "PayActor", "Manager", "hash", new Dictionary<string, object?> { ["amount"] = 250 }, "T1", "id", "gate1"));
+        Assert.Equal(HttpStatusCode.Unauthorized, (await http.GetAsync(path)).StatusCode);
+        http.DefaultRequestHeaders.Add("X-Reader", "yes");
+        var boot = await http.GetFromJsonAsync<JsonElement>("/api/bootstrap");
+        var queue = await http.GetFromJsonAsync<JsonElement>(path);
+        Assert.Single(queue.EnumerateObject());
+        Assert.True(JsonElement.DeepEquals(boot.GetProperty("pendingApprovals"), queue.GetProperty("pending")));
+        var request = Assert.Single(queue.GetProperty("pending").EnumerateArray());
+        Assert.True(broker.TryResolve(request.GetProperty("requestId").GetString()!, true, "reader", "ok"));
+        await decision;
+        Assert.Empty((await http.GetFromJsonAsync<JsonElement>(path)).GetProperty("pending").EnumerateArray());
+    }
+
+    [Fact]
+    public async Task MemoryCuration_RejectsShiftedProposalsWithoutMutatingTheReplacement()
+    {
+        var source = FailingSpec.Replace("msg Pay", "memory Notes : kv { classification: Internal }\n  msg Pay");
+        var spec = AorgParser.Parse(source);
+        var bundle = OrgBundle.Build(spec, source, new ProofAttestation("dev_bfs", false, 0, 0, [], "test"));
+        var cfg = new OrgRuntimeConfig(new Dictionary<string, ModelTierBinding>(), new Dictionary<string, DecisionTierBinding>());
+        var broker = new InteractiveApprovalBroker(new AutoApproveHumanHandler(), interactiveByDefault: false);
+        await using var engine = new OrgFabricEngine(bundle, ProofPolicy.UnsafeUnverified, cfg, [], broker);
+        var backend = engine.Memory.GetSharedBackend("Notes");
+        backend.Propose("first", "A");
+        backend.Propose("same", "B");
+        backend.Propose("same", "C");
+        var port = GetFreePort();
+        await using var app = AutoOrgVisualizerHost.BuildApp(new VisualizerOptions(
+            spec, source, "", null, null, engine, cfg, broker, [], port));
+        await app.StartAsync();
+        using var http = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{port}") };
+        var boot = await http.GetFromJsonAsync<JsonElement>("/api/bootstrap");
+        var notes = boot.GetProperty("memories").GetProperty("Notes");
+        var expectedProposal = notes.GetProperty("staged")[1];
+        const string path = "/api/memory/Notes/curate";
+        Assert.Equal(HttpStatusCode.OK, (await http.PostAsJsonAsync(path, new { action = "discard", index = 0 })).StatusCode);
+        Assert.Equal(HttpStatusCode.Conflict, (await http.PostAsJsonAsync(path, new { index = 1, expectedProposal })).StatusCode);
+        Assert.True(notes.GetProperty("conditionalCuration").GetBoolean());
+        foreach (object? index in new object?[] { null, -1, "0", 0.5 })
+            Assert.Equal(HttpStatusCode.BadRequest, (await http.PostAsJsonAsync(path, new { index, expectedProposal })).StatusCode);
+        Assert.Equal(HttpStatusCode.BadRequest, (await http.PostAsJsonAsync(path, new { expectedProposal })).StatusCode);
+        Assert.Equal(HttpStatusCode.BadRequest, (await http.PostAsJsonAsync(path, new { index = 0, expectedProposal = (object?)null })).StatusCode);
+        Assert.Empty(backend.ReadAll());
+        Assert.Equal(HttpStatusCode.OK, (await http.PostAsJsonAsync(path, new { index = 0, expectedProposal })).StatusCode);
+        Assert.Equal(HttpStatusCode.Conflict, (await http.PostAsJsonAsync(path, new { action = "discard", index = 0, expectedProposal })).StatusCode);
+        Assert.Equal("same", Assert.Single(backend.ReadAll()));
+        Assert.Equal(("C", "same"), Assert.Single(backend.PeekStaged()));
+        Assert.Equal(HttpStatusCode.OK, (await http.PostAsJsonAsync(path, new { action = "discard", index = 0, expectedProposal = notes.GetProperty("staged")[2] })).StatusCode);
+        Assert.Empty(backend.PeekStaged());
+    }
+
+    [Fact]
+    public async Task Bootstrap_UsesExternalRoutesAndDropsStartupPresetsAfterUpgrade()
+    {
+        const string source = """
+            org Orders version "1.0" {
+              enum Priority { Low, High }
+              msg Submit(orderId: Id, priority: Priority)
+              msg Review(ticket: Id)
+              msg Internal(orderId: Id)
+              agent Reviewer { receives: [Review] }
+              actor OrdersActor keyed_by(orderId: Id) {
+                state { count: Int = 0 }
+                on ev: Internal from Reviewer { count = 0 }
+                on ev: Submit from Customer | Reviewer | Partner { count = 1 }
+              }
+            }
+            """;
+        var spec = AorgParser.Parse(source);
+        var proof = new ProofAttestation("dev_bfs", false, 0, 0, [], "test");
+        var cfg = new OrgRuntimeConfig(new Dictionary<string, ModelTierBinding>(), new Dictionary<string, DecisionTierBinding>());
+        var broker = new InteractiveApprovalBroker(new AutoApproveHumanHandler(), interactiveByDefault: false);
+        await using var engine = new OrgFabricEngine(OrgBundle.Build(spec, source, proof), ProofPolicy.UnsafeUnverified, cfg, [], broker);
+        var preset = new VisualizerScenario("review", "Review", "", "Partner", "Reviewer", "Review", new Dictionary<string, object?>());
+        var port = GetFreePort();
+        await using var app = AutoOrgVisualizerHost.BuildApp(new VisualizerOptions(
+            spec, source, "", null, null, engine, cfg, broker, [preset], port));
+        await app.StartAsync();
+        using var http = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{port}") };
+        var initial = await http.GetFromJsonAsync<JsonElement>("/api/bootstrap");
+        Assert.Equal("Review", initial.GetProperty("defaultEntry").GetProperty("msgType").GetString());
+        Assert.Single(initial.GetProperty("scenarios").EnumerateArray());
+
+        var next = source.Replace("count = 1", "count = 2");
+        await engine.UpgradeBundleAsync(OrgBundle.Build(AorgParser.Parse(next), next, proof));
+        var boot = await http.GetFromJsonAsync<JsonElement>("/api/bootstrap");
+        Assert.Empty(boot.GetProperty("scenarios").EnumerateArray());
+        Assert.Equal("orderId", boot.GetProperty("defaultEntry").GetProperty("idField").GetString());
+        var schema = boot.GetProperty("dispatchSchema");
+        var routes = schema.GetProperty("routes").EnumerateArray().Select(r => (
+            r.GetProperty("externalSender").GetString(), r.GetProperty("targetActor").GetString(), r.GetProperty("msgType").GetString()));
+        Assert.Equal([("Customer", "OrdersActor", "Submit"), ("Partner", "OrdersActor", "Submit"), ("*", "Reviewer", "Review")], routes);
+        var messages = schema.GetProperty("messages");
+        Assert.Equal(["Submit", "Review"], messages.EnumerateArray().Select(m => m.GetProperty("name").GetString()));
+        var priority = messages[0].GetProperty("fields")[1];
+        Assert.Equal("priority", priority.GetProperty("name").GetString());
+        Assert.Equal("Priority", priority.GetProperty("typeName").GetString());
+        var choices = Assert.Single(schema.GetProperty("enums").EnumerateArray());
+        Assert.Equal("Priority", choices.GetProperty("name").GetString());
+        Assert.Equal(["Low", "High"], choices.GetProperty("values").EnumerateArray().Select(v => v.GetString()));
+        using var dispatch = await http.PostAsJsonAsync("/api/dispatch", new { payload = new { orderId = "O1", priority = "Low" } });
+        Assert.Equal(HttpStatusCode.Accepted, dispatch.StatusCode);
+        Assert.Equal("O1", (await dispatch.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("correlationId").GetString());
+    }
+
+    [Fact]
+    public async Task Bootstrap_ReportsCertificateClaimsWithoutEnvelopeOrProofDetails()
+    {
+        var source = FailingSpec.Replace("p.amount > 100", "p.amount > 500");
+        var spec = AorgParser.Parse(source);
+        var cert = Assert.IsType<ProofCertificate>(ProofCertifier.Certify(spec, "bfs").Certificate);
+        var attestation = ProofAttestation.FromCertificate(cert, new DsseEnvelope("test", "opaque-payload", []));
+        var bundle = OrgBundle.Build(spec, source, attestation);
+        var cfg = new OrgRuntimeConfig(new Dictionary<string, ModelTierBinding>(), new Dictionary<string, DecisionTierBinding>());
+        var broker = new InteractiveApprovalBroker(new AutoApproveHumanHandler(), interactiveByDefault: false);
+        await using var engine = new OrgFabricEngine(bundle, ProofPolicy.UnsafeUnverified, cfg, [], broker);
+        var port = GetFreePort();
+        await using var app = AutoOrgVisualizerHost.BuildApp(new VisualizerOptions(
+            spec, source, "", null, null, engine, cfg, broker, [], port));
+        await app.StartAsync();
+        using var http = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{port}") };
+        var boot = await http.GetFromJsonAsync<JsonElement>("/api/bootstrap");
+        var claim = boot.GetProperty("bundle").GetProperty("attestation");
+        Assert.Equal(attestation.VerifierVersion, claim.GetProperty("verifierVersion").GetString());
+        var summary = claim.GetProperty("certificate");
+        Assert.Equal(cert.Engine, summary.GetProperty("engine").GetString());
+        Assert.Equal(cert.Coverage.PropertiesChecked, summary.GetProperty("coverage").GetProperty("propertiesChecked").GetInt32());
+        Assert.False(summary.TryGetProperty("bounds", out _));
+        Assert.False(claim.TryGetProperty("envelope", out _));
+        Assert.True(claim.GetProperty("envelopePresent").GetBoolean());
+        Assert.False(claim.TryGetProperty("trusted", out _));
+        Assert.Equal(JsonValueKind.Null, boot.GetProperty("topology").GetProperty("verification").ValueKind);
+    }
+
+    [Fact]
     public async Task Bootstrap_ExposesAnimatableCounterexample_WithStateDiffsGuardsNodesAndViolation()
     {
         var spec = AorgParser.Parse(FailingSpec);
@@ -66,6 +217,25 @@ public sealed class VisualizerCounterexampleTests
         try
         {
             using var http = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{port}") };
+            using var discovery = JsonDocument.Parse(await http.GetStringAsync("/mission/discovery"));
+            var info = discovery.RootElement;
+            Assert.Equal(1, info.GetProperty("protocolVersion").GetInt32());
+            Assert.Equal("visualizer", info.GetProperty("mode").GetString());
+            Assert.Contains(info.GetProperty("capabilities").EnumerateArray(), cap => cap.GetString() == "bootstrap");
+            Assert.Contains(info.GetProperty("capabilities").EnumerateArray(), cap => cap.GetString() == "approvalQueue");
+            Assert.Contains(info.GetProperty("capabilities").EnumerateArray(), cap => cap.GetString() == "stream");
+            var node = info.GetProperty("node");
+            Assert.True(node.GetProperty("workingSetBytes").GetInt64() > 0);
+            Assert.True(node.GetProperty("uptimeSeconds").GetDouble() > 0);
+            Assert.True(node.GetProperty("cpuSeconds").GetDouble() >= 0);
+            Assert.Equal(Environment.ProcessorCount, node.GetProperty("processors").GetInt32());
+            Assert.Contains("Mission Control", await http.GetStringAsync("/mission"));
+            using var script = await http.GetAsync("/mission/api.js");
+            Assert.Equal("text/javascript", script.Content.Headers.ContentType?.MediaType);
+            using var stylesheet = await http.GetAsync("/mission/style.css");
+            Assert.Equal("text/css", stylesheet.Content.Headers.ContentType?.MediaType);
+            Assert.Equal(HttpStatusCode.NotFound, (await http.GetAsync("/mission/ui.html")).StatusCode);
+            Assert.Equal(HttpStatusCode.NotFound, (await http.GetAsync("/mission/missing.js")).StatusCode);
             var boot = JsonDocument.Parse(await http.GetStringAsync("/api/bootstrap")).RootElement;
 
             var verification = boot.GetProperty("topology").GetProperty("verification");

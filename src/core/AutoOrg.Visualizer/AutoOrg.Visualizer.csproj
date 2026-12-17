@@ -9,9 +9,16 @@
     <ProjectReference Include="..\..\maf\AutoOrg.Runtime.Bedrock\AutoOrg.Runtime.Bedrock.csproj" />
   </ItemGroup>
 
+  <PropertyGroup>
+    <MissionDir>../../mission-control</MissionDir>
+  </PropertyGroup>
+
   <ItemGroup>
     <FrameworkReference Include="Microsoft.AspNetCore.App" />
     <EmbeddedResource Include="ui.html" />
+    <EmbeddedResource Include="$(MissionDir)/index.html" LogicalName="Mission.index.html" />
+    <EmbeddedResource Include="$(MissionDir)/*.js;$(MissionDir)/*.css"
+                      LogicalName="Mission.%(Filename)%(Extension)" WithCulture="false" />
   </ItemGroup>
 
   <PropertyGroup>

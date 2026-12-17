@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -126,10 +127,19 @@ public static class ControlPlaneHostBuilder
         public WebhookHumanApprovalBroker? WebhookBroker { get; init; }
         public SignedApprovalVerifier? ApprovalVerifier { get; init; }
         public required ServerSecurityPolicy OrgSecurity { get; init; }
+        private Action? _detachStream;
+        public void AttachStream(MissionStream? stream) => _detachStream = stream?.Attach(OrgId, Engine, ApprovalBroker);
+        public void DetachStream()
+        {
+            _detachStream?.Invoke();
+            _detachStream = null;
+        }
+
         public List<IDisposable> Disposables { get; } = [];
 
         public async ValueTask DisposeAsync()
         {
+            DetachStream();
             if (Inbox is not null)
             {
                 try { await Inbox.DisposeAsync(); } catch { }
@@ -204,6 +214,7 @@ public static class ControlPlaneHostBuilder
         if (options.RegistryStoreOverride is null) disposables.Add(registry);
 
         var mounted = new ConcurrentDictionary<string, MountedOrg>(StringComparer.Ordinal);
+        var stream = options.EnableUi ? new MissionStream(app, serverSecurity.AuthorizeRead, options.SseHeartbeatInterval) : null;
         var mountLocks = new ConcurrentDictionary<string, SemaphoreSlim>(StringComparer.Ordinal);
         var currentIngressPod = new AsyncLocal<string>();
 
@@ -535,6 +546,8 @@ public static class ControlPlaneHostBuilder
         async Task PurgeDeletedOrgAsync(string orgId)
         {
             if (!mounted.TryRemove(orgId, out var old)) return;
+            old.DetachStream();
+            stream?.Publish(orgId, "deployment", new { old.Generation, status = "retired" });
             await old.DisposeAsync().ConfigureAwait(false);
             if (old.Record.RequiresFreshState)
                 pendingPurges[old.Incarnation] = () => PurgeConservationInboxAsync(old.Record, old.Inbox);
@@ -575,12 +588,16 @@ public static class ControlPlaneHostBuilder
                 if (mounted.TryGetValue(orgId, out existing) && existing.Incarnation != rec.InboxScope)
                     await PurgeDeletedOrgAsync(orgId).ConfigureAwait(false);
 
+                void NotifyDeployment() => stream?.Publish(orgId, "deployment", new { rec.Generation, rec.Status });
+
                 if (mounted.TryGetValue(orgId, out existing))
                 {
                     if (existing.Generation >= rec.Generation)
                     {
+                        var changed = existing.Status != rec.Status;
                         existing.Status = rec.Status;
                         existing.Record = rec;
+                        if (changed) NotifyDeployment();
                         return existing;
                     }
 
@@ -599,18 +616,24 @@ public static class ControlPlaneHostBuilder
                         existing.Generation = rec.Generation;
                         existing.Status = rec.Status;
                         existing.Record = rec;
+                        NotifyDeployment();
                         return existing;
                     }
 
                     // Otherwise remount cleanly with new bindings/bundle
                     var replacement = await StartMountAsync(rec, syncCt).ConfigureAwait(false);
+                    existing.DetachStream();
+                    replacement.AttachStream(stream);
                     mounted[orgId] = replacement;
+                    NotifyDeployment();
                     await existing.DisposeAsync().ConfigureAwait(false);
                     return replacement;
                 }
 
                 var created = await StartMountAsync(rec, syncCt).ConfigureAwait(false);
+                created.AttachStream(stream);
                 mounted[orgId] = created;
+                NotifyDeployment();
                 return created;
             }
             finally
@@ -774,6 +797,10 @@ public static class ControlPlaneHostBuilder
             });
         });
 
+        string? DeleteRevision(OrgDeploymentRecord record) =>
+            registry.SupportsConditionalDelete && !string.IsNullOrEmpty(record.Incarnation)
+                ? $"{record.Generation}:{record.Incarnation}" : null;
+
         app.MapGet("/v1/orgs/{orgId}", async (string orgId, HttpContext ctx, CancellationToken reqCt) =>
         {
             if (!serverSecurity.AuthorizeRead(ctx))
@@ -786,7 +813,7 @@ public static class ControlPlaneHostBuilder
             return Results.Json(new
             {
                 rec.OrgId, rec.Generation, rec.Status, rec.OrgName, rec.OrgVersion,
-                rec.ContractSha256, rec.LawSha256, rec.UpdatedAt, history
+                rec.ContractSha256, rec.LawSha256, rec.UpdatedAt, deleteRevision = DeleteRevision(rec), history
             });
         });
 
@@ -985,6 +1012,9 @@ public static class ControlPlaneHostBuilder
                 return Results.Json(new { ok = false, error = $"Invalid orgId '{orgId}'." }, statusCode: 400);
             var record = await registry.GetAsync(orgId, reqCt);
             if (record is null) return Results.NotFound(new { error = $"Org '{orgId}' not found." });
+            if (ctx.Request.Query.TryGetValue("expectedRevision", out var expected) &&
+                (expected.Count != 1 || DeleteRevision(record) is not { } revision || expected[0] != revision))
+                throw new DeploymentConflictException();
             if (record.RequiresFreshState && !string.IsNullOrEmpty(record.Incarnation))
             {
                 // A missing actor store must not prevent retirement. Fence the exact snapshot before
@@ -994,6 +1024,7 @@ public static class ControlPlaneHostBuilder
                     await RetirementBindingAsync(record, reqCt);
                 var hadMount = mounted.TryGetValue(orgId, out var local) && local.Incarnation == record.InboxScope;
                 if (!await registry.DeleteIfCurrentAsync(record, reqCt)) throw new DeploymentConflictException();
+                if (!hadMount) stream?.Publish(orgId, "deployment", new { record.Generation, status = "retired" });
                 var gate = mountLocks.GetOrAdd(orgId, _ => new SemaphoreSlim(1, 1));
                 await gate.WaitAsync();
                 try
@@ -1253,6 +1284,16 @@ public static class ControlPlaneHostBuilder
             return m is null ? Results.NotFound(new { error = $"Org '{orgId}' not found." }) : Results.Json(m.Engine.GetAllActorStates());
         });
 
+        app.MapGet("/v1/orgs/{orgId}/state/{actor}/keys", async (string orgId, string actor, HttpContext ctx, CancellationToken reqCt) =>
+        {
+            if (!serverSecurity.AuthorizeRead(ctx))
+                return Results.Json(new { ok = false, error = "Unauthorized." }, statusCode: 401);
+            if (!OrgIdValidator.IsValid(orgId))
+                return Results.Json(new { ok = false, error = $"Invalid orgId '{orgId}'." }, statusCode: 400);
+            var m = await EnsureOrgUpToDateAsync(orgId, reqCt);
+            return m is null ? Results.NotFound(new { error = $"Org '{orgId}' not found." }) : MissionHost.QueryActorKeys(ctx, m.Engine, actor);
+        });
+
         app.MapGet("/v1/orgs/{orgId}/state/{actor}/{key}", async (string orgId, string actor, string key, HttpContext ctx, CancellationToken reqCt) =>
         {
             if (!serverSecurity.AuthorizeRead(ctx))
@@ -1283,12 +1324,7 @@ public static class ControlPlaneHostBuilder
             if (m is null) return Results.NotFound(new { error = $"Org '{orgId}' not found." });
             if (!m.Engine.ActiveBundle.Spec.Memories.Any(mem => mem.Name == storeName))
                 return Results.NotFound(new { error = $"Unknown memory store '{storeName}'." });
-            return Results.Json(new
-            {
-                orgId, storeName,
-                canonical = m.Engine.Memory.PeekCanonical(storeName),
-                staged = m.Engine.Memory.PeekStaged(storeName).Select(s => new { s.ProposedBy, s.Entry })
-            });
+            return Results.Json(OrgFabricEngine.MemorySnapshot(m.Engine.Memory, storeName, orgId));
         });
 
         app.MapPost("/v1/orgs/{orgId}/memories/{storeName}/curate", async (string orgId, string storeName, HttpContext ctx, CancellationToken reqCt) =>
@@ -1307,17 +1343,8 @@ public static class ControlPlaneHostBuilder
                 return Results.Json(new { ok = false, error = parseErr }, statusCode: 400);
 
             var action = (obj!["action"]?.GetValue<string>() ?? "promote").ToLowerInvariant();
-            int? idx = obj["index"] is JsonValue jv && jv.TryGetValue<int>(out var parsedIdx) ? parsedIdx : null;
-            int count;
-            if (idx is { } index)
-                count = m.Engine.Memory.CurateStagedAtIndex("ServerCurator", storeName, index, promote: action != "discard");
-            else if (action == "discard")
-            {
-                m.Engine.Memory.ClearStaged(storeName);
-                count = 0;
-            }
-            else
-                count = m.Engine.Memory.CurateStagedProposals("ServerCurator", storeName);
+            if (MemoryCuration.Apply(m.Engine.Memory, storeName, "ServerCurator", obj, action, out var count) is { } error)
+                return error;
             m.Engine.BroadcastMemorySnapshot(storeName, "curator");
             return Results.Json(new { ok = true, orgId, storeName, action, promoted = count });
         });
@@ -1329,7 +1356,27 @@ public static class ControlPlaneHostBuilder
             if (!OrgIdValidator.IsValid(orgId))
                 return Results.Json(new { ok = false, error = $"Invalid orgId '{orgId}'." }, statusCode: 400);
             var m = await EnsureOrgUpToDateAsync(orgId, reqCt);
-            return m is null ? Results.NotFound(new { error = $"Org '{orgId}' not found." }) : Results.Json(m.Engine.FlightLog);
+            return m is null ? Results.NotFound(new { error = $"Org '{orgId}' not found." }) : MissionHost.QueryFlights(ctx, m.Engine);
+        });
+
+        app.MapGet("/v1/orgs/{orgId}/correlations", async (string orgId, HttpContext ctx, CancellationToken reqCt) =>
+        {
+            if (!serverSecurity.AuthorizeRead(ctx))
+                return Results.Json(new { ok = false, error = "Unauthorized." }, statusCode: 401);
+            if (!OrgIdValidator.IsValid(orgId))
+                return Results.Json(new { ok = false, error = $"Invalid orgId '{orgId}'." }, statusCode: 400);
+            var m = await EnsureOrgUpToDateAsync(orgId, reqCt);
+            return m is null ? Results.NotFound(new { error = $"Org '{orgId}' not found." }) : MissionHost.QueryCorrelations(ctx, m.Engine);
+        });
+
+        app.MapGet("/v1/orgs/{orgId}/telemetry", async (string orgId, HttpContext ctx, CancellationToken reqCt) =>
+        {
+            if (!serverSecurity.AuthorizeRead(ctx))
+                return Results.Json(new { ok = false, error = "Unauthorized." }, statusCode: 401);
+            if (!OrgIdValidator.IsValid(orgId))
+                return Results.Json(new { ok = false, error = $"Invalid orgId '{orgId}'." }, statusCode: 400);
+            var m = await EnsureOrgUpToDateAsync(orgId, reqCt);
+            return m is null ? Results.NotFound(new { error = $"Org '{orgId}' not found." }) : Results.Json(m.Engine.GetTelemetrySnapshot());
         });
 
         // Cross-org & per-org Approval Inbox
@@ -1515,9 +1562,165 @@ public static class ControlPlaneHostBuilder
                 "text/html; charset=utf-8");
         });
 
+        app.MapPost("/v1/verify", async (HttpContext ctx) =>
+        {
+            if (!serverSecurity.AuthorizeRead(ctx))
+                return Results.Json(new { ok = false, error = "Unauthorized." }, statusCode: 401);
+            using var doc = await JsonDocument.ParseAsync(ctx.Request.Body, cancellationToken: ctx.RequestAborted);
+            var root = doc.RootElement;
+            var aorgSource = root.TryGetProperty("aorgSource", out var srcEl) && srcEl.ValueKind == JsonValueKind.String ? srcEl.GetString() : null;
+            if (string.IsNullOrWhiteSpace(aorgSource))
+                return Results.Json(new { ok = false, stage = "parse", error = "Missing 'aorgSource'." }, statusCode: 400);
+
+            var parseSw = Stopwatch.StartNew();
+            OrgSpec spec;
+            try
+            {
+                spec = AorgParser.Parse(aorgSource);
+                parseSw.Stop();
+            }
+            catch (Exception ex)
+            {
+                parseSw.Stop();
+                return Results.Json(new
+                {
+                    ok = false,
+                    failedStage = "parse",
+                    parse = new { ok = false, elapsedMs = Math.Round(parseSw.Elapsed.TotalMilliseconds, 2), error = ex.Message }
+                });
+            }
+
+            var parseSummary = new
+            {
+                ok = true,
+                elapsedMs = Math.Round(parseSw.Elapsed.TotalMilliseconds, 2),
+                orgName = spec.Name,
+                orgVersion = spec.Version,
+                actors = spec.Actors.Count,
+                agents = spec.Agents.Count,
+                judges = spec.Judges.Count,
+                decisions = spec.Decisions.Count,
+                tools = spec.Tools.Count,
+                roles = spec.Roles.Count,
+                domains = spec.Domains.Count,
+                policies = spec.Policies.Count,
+                messages = spec.Messages.Count,
+                verifies = spec.Verifications.Count
+            };
+
+            var emptyConfig = new OrgRuntimeConfig(
+                new Dictionary<string, ModelTierBinding>(),
+                new Dictionary<string, DecisionTierBinding>());
+            var topology = OrgTopologyBuilder.BuildTopology(spec, emptyConfig, null);
+            var staticSw = Stopwatch.StartNew();
+            var diags = StaticAnalyzer.Analyze(spec);
+            staticSw.Stop();
+            var errors = diags.Where(d => d.Severity == "ERROR").Select(d => new { code = d.Code, severity = d.Severity, message = d.Message }).ToArray();
+            var warnings = diags.Where(d => d.Severity != "ERROR").Select(d => new { code = d.Code, severity = d.Severity, message = d.Message }).ToArray();
+            var staticSummary = new
+            {
+                ok = errors.Length == 0,
+                elapsedMs = Math.Round(staticSw.Elapsed.TotalMilliseconds, 2),
+                errorCount = errors.Length,
+                warningCount = warnings.Length,
+                errors,
+                warnings
+            };
+            if (errors.Length > 0)
+            {
+                return Results.Json(new
+                {
+                    ok = false,
+                    failedStage = "static",
+                    parse = parseSummary,
+                    staticAnalysis = staticSummary,
+                    topology
+                });
+            }
+
+            var verifySw = Stopwatch.StartNew();
+            long totalStates = 0, totalTransitions = 0;
+            bool allPassed = true;
+            var blocks = new List<object>();
+            foreach (var v in spec.Verifications)
+            {
+                var rep = OrgModelChecker.Verify(spec, v, maxStates: 50_000);
+                totalStates += rep.ExploredStates;
+                totalTransitions += rep.TransitionsExplored;
+                if (!rep.Passed) allPassed = false;
+                var trace = rep.CounterexampleTrace?.Take(30).Select(step => new
+                {
+                    node = step.Node,
+                    action = step.Action,
+                    consumed = step.Consumed,
+                    changes = step.Changes
+                }).ToArray();
+                blocks.Add(new
+                {
+                    verifyName = rep.VerifyName,
+                    passed = rep.Passed,
+                    exploredStates = rep.ExploredStates,
+                    transitionsExplored = rep.TransitionsExplored,
+                    elapsedMs = rep.ElapsedMs,
+                    violatedProperty = rep.ViolatedProperty,
+                    failureKind = rep.FailureKind,
+                    coverage = rep.Coverage is not { } c ? null : new
+                    {
+                        handlersTotal = c.HandlersTotal,
+                        handlersCompleted = c.HandlersCompleted,
+                        branchesTotal = c.BranchesTotal,
+                        branchesTaken = c.BranchesTaken,
+                        decisionRowsTotal = c.DecisionRowsTotal,
+                        decisionRowsHit = c.DecisionRowsHit,
+                        vacuousInvariants = c.VacuousInvariants
+                    },
+                    counterexampleTrace = trace
+                });
+            }
+            verifySw.Stop();
+            var verifySummary = new
+            {
+                ok = allPassed,
+                elapsedMs = Math.Round(verifySw.Elapsed.TotalMilliseconds, 2),
+                blocksCount = blocks.Count,
+                totalStates,
+                totalTransitions,
+                blocks
+            };
+
+            var sealSw = Stopwatch.StartNew();
+            var bundle = OrgBundle.Build(spec, aorgSource);
+            sealSw.Stop();
+            var sealSummary = new
+            {
+                ok = allPassed,
+                elapsedMs = Math.Round(sealSw.Elapsed.TotalMilliseconds, 2),
+                lawSha256 = bundle.LawSha256,
+                contractSha256 = bundle.ContractSha256
+            };
+
+            return Results.Json(new
+            {
+                ok = allPassed,
+                failedStage = allPassed ? null : "verify",
+                parse = parseSummary,
+                staticAnalysis = staticSummary,
+                modelCheck = verifySummary,
+                seal = sealSummary,
+                topology
+            });
+        });
+
         // ==================== MULTI-ORG VISUALIZER DASHBOARD (/ui) ====================
         if (options.EnableUi)
         {
+            serverSecurity.MapUiLogin(app);
+            MissionHost.Map(app, "control", clusterMode, options.PodIp,
+                ["orgs", "topology", "ring", "health", "lifecycle", "verify", "approvals", "state", "stateKeys", "flights", "correlations", "telemetry", "memories", "stream",
+                    .. inboxEnabled ? new[] { "inbox" } : Array.Empty<string>(),
+                    .. KubernetesScale.MapIfConfigured(app, serverSecurity)], serverSecurity.AuthorizeRead,
+                    serverSecurity.HasAdminApiKey ? "/ui/login" : null,
+                    authorizeMutation: serverSecurity.AuthorizeControlPlaneMutation);
             app.MapGet("/ui", (HttpContext ctx) =>
                 serverSecurity.ReadAuthRequired && !serverSecurity.AuthorizeRead(ctx)
                     ? Results.Json(new { ok = false, error = "Unauthorized." }, statusCode: 401)
@@ -1529,10 +1732,12 @@ public static class ControlPlaneHostBuilder
                     return Results.Json(new { ok = false, error = "Unauthorized." }, statusCode: 401);
                 var m = await EnsureOrgUpToDateAsync(orgId, reqCt);
                 if (m is null) return Results.NotFound(new { error = $"Org '{orgId}' not found." });
-                var topology = OrgTopologyBuilder.BuildTopology(m.Engine.ActiveBundle.Spec, m.Config, null);
+                var bundle = m.Engine.ActiveBundle;
+                var topology = OrgTopologyBuilder.BuildTopology(bundle.Spec, m.Config, null);
                 return Results.Json(new
                 {
                     orgId, m.Generation, m.Status, topology,
+                    bundle = OrgTopologyBuilder.BuildBundleEvidence(bundle),
                     actorStates = m.Engine.GetAllActorStates(),
                     pendingApprovals = m.ApprovalBroker.GetPending(),
                     flights = m.Engine.FlightLog.TakeLast(50)
