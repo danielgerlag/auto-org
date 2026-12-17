@@ -1,17 +1,21 @@
 {
   "name": "aorg",
   "displayName": "Autonomous Organization Language (.aorg)",
-  "description": "Syntax highlighting, live diagnostics, go-to-definition, hover types, and outline for auto-org (.aorg) specifications.",
-  "version": "1.1.0",
+  "description": "Visual topology graph, formal counterexample debugger, live diagnostics, CodeLens, inlay hints, go-to-definition, hover types, and outline for auto-org (.aorg) specifications.",
+  "version": "1.2.0",
   "publisher": "auto-org",
   "engines": {
     "vscode": "^1.85.0"
   },
   "categories": [
-    "Programming Languages"
+    "Programming Languages",
+    "Debuggers",
+    "Visualization"
   ],
   "activationEvents": [
-    "onLanguage:aorg"
+    "onLanguage:aorg",
+    "onCommand:aorg.openVisualDebugger",
+    "onCommand:aorg.verifyDocument"
   ],
   "main": "./extension.js",
   "contributes": {
@@ -35,6 +39,44 @@
         "path": "./syntaxes/aorg.tmLanguage.json"
       }
     ],
+    "commands": [
+      {
+        "command": "aorg.openVisualDebugger",
+        "title": "Auto-Org: Open Visual Graph & Formal Debugger",
+        "icon": "$(type-hierarchy-sub)"
+      },
+      {
+        "command": "aorg.verifyDocument",
+        "title": "Auto-Org: Verify Current Specification",
+        "icon": "$(shield)"
+      },
+      {
+        "command": "aorg.debugCounterexample",
+        "title": "Auto-Org: Debug Counterexample"
+      },
+      {
+        "command": "aorg.focusNodeInGraph",
+        "title": "Auto-Org: Show Node in Graph"
+      },
+      {
+        "command": "aorg.clearTraceHighlight",
+        "title": "Auto-Org: Clear Debugger Trace Highlight"
+      }
+    ],
+    "menus": {
+      "editor/title": [
+        {
+          "command": "aorg.openVisualDebugger",
+          "when": "editorLangId == aorg",
+          "group": "navigation@1"
+        },
+        {
+          "command": "aorg.verifyDocument",
+          "when": "editorLangId == aorg",
+          "group": "navigation@2"
+        }
+      ]
+    },
     "configuration": {
       "title": "auto-org (.aorg)",
       "properties": {
@@ -58,6 +100,21 @@
           "type": "boolean",
           "default": true,
           "description": "Model-check `verify` blocks when a .aorg file is opened or saved: violated invariants are underlined with the full counterexample attached, and the guards that let it through are highlighted."
+        },
+        "aorg.editor.codeLens": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show inline CodeLens verification status and graph jump links above declarations."
+        },
+        "aorg.editor.inlayHints": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show inline hints for tool effects, role SLAs, and emit target kinds."
+        },
+        "aorg.editor.formalDecorations": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show inline formal violation badges, permissive guard hints, and active counterexample step highlights."
         }
       }
     }

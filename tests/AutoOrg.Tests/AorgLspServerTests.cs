@@ -317,4 +317,93 @@ public sealed class AorgLspServerTests
         await SendFrameAsync(tx, new { jsonrpc = "2.0", method = "exit" });
         await runTask;
     }
+
+    [Fact]
+    public async Task LspServer_InspectDocument_ReturnsTopology_InlayHints_And_CounterexampleTrace()
+    {
+        const string failingVerifySpec = """
+            org BuggyPayout version "1.0.0" {
+                msg PayReq(id: Id, amount: Int)
+                tool BankApi {
+                    effect: external_irreversible
+                    op send(id: Id, amount: Int) -> Bool
+                }
+                actor Gate keyed_by(id: Id) {
+                    state { paid: Bool = false  amount: Int = 0 }
+                    on ev: PayReq from Client {
+                        require ev.amount <= 500
+                        amount = ev.amount
+                        paid = true
+                        call BankApi.send(id, ev.amount)
+                    }
+                }
+                verify NoPay {
+                    bounds { Id: {"T1"} amount: {10, 250} MaxMailboxes: {3} MaxAgentSteps: {1} }
+                    world_emit Client : PayReq -> Gate
+                    invariant NeverPaid: always forall g in Gate: g.paid == false
+                }
+            }
+            """;
+
+        var c2s = new Pipe();
+        var s2c = new Pipe();
+        var server = new AorgLspServer(c2s.Reader.AsStream(), s2c.Writer.AsStream());
+        var runTask = Task.Run(() => server.RunAsync());
+        var tx = c2s.Writer.AsStream();
+        var rx = s2c.Reader.AsStream();
+        const string uri = "file:///tmp/buggy-payout.aorg";
+
+        await SendFrameAsync(tx, new
+        {
+            jsonrpc = "2.0",
+            id = 1,
+            method = "initialize",
+            @params = new { initializationOptions = new { verifyOnSave = true, documentStateNotifications = true } }
+        });
+        using (var _ = await ReadFrameAsync(rx)) { }
+
+        await SendFrameAsync(tx, new
+        {
+            jsonrpc = "2.0",
+            method = "textDocument/didOpen",
+            @params = new { textDocument = new { uri, languageId = "aorg", version = 1, text = failingVerifySpec } }
+        });
+        // Expect publishDiagnostics followed by aorg/documentState notification
+        using (var diag = await ReadFrameAsync(rx))
+            Assert.Equal("textDocument/publishDiagnostics", diag.RootElement.GetProperty("method").GetString());
+        using (var pushed = await ReadFrameAsync(rx))
+        {
+            Assert.Equal("aorg/documentState", pushed.RootElement.GetProperty("method").GetString());
+            var p = pushed.RootElement.GetProperty("params");
+            Assert.Equal("BuggyPayout", p.GetProperty("orgName").GetString());
+            Assert.True(p.GetProperty("topology").GetProperty("nodes").GetArrayLength() >= 2);
+            Assert.True(p.GetProperty("inlayHints").GetArrayLength() >= 1);
+            var ver = p.GetProperty("verifications")[0];
+            Assert.False(ver.GetProperty("passed").GetBoolean());
+            Assert.True(ver.GetProperty("trace").GetArrayLength() >= 1);
+        }
+
+        // Explicit aorg/inspectDocument request returns the same structured inspection
+        await SendFrameAsync(tx, new
+        {
+            jsonrpc = "2.0",
+            id = 2,
+            method = "aorg/inspectDocument",
+            @params = new { textDocument = new { uri }, runModelCheck = true }
+        });
+        // Model check re-publishes diagnostics + documentState before response
+        using (var _ = await ReadFrameAsync(rx)) { }
+        using (var _ = await ReadFrameAsync(rx)) { }
+        using (var resp = await ReadFrameAsync(rx))
+        {
+            var res = resp.RootElement.GetProperty("result");
+            Assert.Equal("BuggyPayout", res.GetProperty("orgName").GetString());
+            Assert.False(res.GetProperty("verifications")[0].GetProperty("passed").GetBoolean());
+        }
+
+        await SendFrameAsync(tx, new { jsonrpc = "2.0", id = 3, method = "shutdown" });
+        using (var _ = await ReadFrameAsync(rx)) { }
+        await SendFrameAsync(tx, new { jsonrpc = "2.0", method = "exit" });
+        await runTask;
+    }
 }

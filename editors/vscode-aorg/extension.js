@@ -1,14 +1,43 @@
-// Zero-dependency VS Code LSP client connecting `.aorg` editors to `aorg lsp` over stdio JSON-RPC 2.0.
+// Zero-dependency VS Code LSP client + Visual Graph & Formal Debugger for `.aorg` specifications.
 const vscode = require('vscode');
 const { spawn } = require('child_process');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const { AorgDebuggerPanel } = require('./debuggerPanel');
+
+function resolveLspCommand(configured) {
+  if (!configured || configured !== 'aorg') return configured;
+  const home = os.homedir();
+  const ext = process.platform === 'win32' ? '.exe' : '';
+  const candidates = [
+    path.join(home, '.local', 'bin', 'aorg' + ext),
+    path.join(home, '.dotnet', 'tools', 'aorg' + ext),
+    '/opt/homebrew/bin/aorg',
+    '/usr/local/bin/aorg',
+  ];
+  for (const folder of vscode.workspace.workspaceFolders || []) {
+    candidates.push(
+      path.join(folder.uri.fsPath, 'src', 'core', 'AutoOrg.Cli', 'bin', 'Release', 'net10.0', 'aorg' + ext),
+      path.join(folder.uri.fsPath, 'src', 'core', 'AutoOrg.Cli', 'bin', 'Debug', 'net10.0', 'aorg' + ext),
+    );
+  }
+  for (const candidate of candidates) {
+    try {
+      if (fs.existsSync(candidate)) return candidate;
+    } catch {}
+  }
+  return configured;
+}
 
 class StdioLspClient {
-  constructor(command, args, diagnostics, outputChannel, initializationOptions) {
+  constructor(command, args, diagnostics, outputChannel, initializationOptions, onDocumentState) {
     this.command = command;
     this.args = args;
     this.diagnostics = diagnostics;
     this.output = outputChannel;
     this.initializationOptions = initializationOptions || {};
+    this.onDocumentState = onDocumentState;
     this.proc = null;
     this.nextId = 1;
     this.pending = new Map();
@@ -131,11 +160,16 @@ class StdioLspClient {
         return diag;
       });
       this.diagnostics.set(uri, diags);
+      return;
+    }
+    if (msg.method === 'aorg/documentState' && msg.params) {
+      this.onDocumentState?.(msg.params);
     }
   }
 }
 
 let client = null;
+let debuggerPanel = null;
 
 async function activate(context) {
   const cfg = vscode.workspace.getConfiguration('aorg.lsp');
@@ -143,41 +177,358 @@ async function activate(context) {
 
   const output = vscode.window.createOutputChannel('auto-org (.aorg) LSP');
   const diagnostics = vscode.languages.createDiagnosticCollection('aorg');
-  context.subscriptions.push(output, diagnostics);
+  const docStates = new Map();
+  const codeLensEmitter = new vscode.EventEmitter();
+  const inlayHintEmitter = new vscode.EventEmitter();
 
-  client = new StdioLspClient(cfg.get('command', 'aorg'), cfg.get('args', ['lsp']), diagnostics, output,
-    { verifyOnSave: cfg.get('verifyOnSave', true) });
-  try {
-    await client.start();
-  } catch (err) {
-    output.appendLine(`auto-org LSP startup failed: ${err.message}`);
-    return;
+  const violationDeco = vscode.window.createTextEditorDecorationType({
+    isWholeLine: true,
+    backgroundColor: 'rgba(248, 113, 113, 0.12)',
+    overviewRulerColor: '#f87171',
+    overviewRulerLane: vscode.OverviewRulerLane.Right,
+    after: { color: '#f87171', margin: '0 0 0 18px', fontStyle: 'italic' }
+  });
+  const guardDeco = vscode.window.createTextEditorDecorationType({
+    isWholeLine: true,
+    backgroundColor: 'rgba(251, 191, 36, 0.08)',
+    overviewRulerColor: '#fbbf24',
+    overviewRulerLane: vscode.OverviewRulerLane.Right,
+    after: { color: '#fbbf24', margin: '0 0 0 18px', fontStyle: 'italic' }
+  });
+  const activeStepDeco = vscode.window.createTextEditorDecorationType({
+    isWholeLine: true,
+    backgroundColor: 'rgba(56, 189, 248, 0.18)',
+    border: '1px solid rgba(56, 189, 248, 0.55)',
+    overviewRulerColor: '#38bdf8',
+    overviewRulerLane: vscode.OverviewRulerLane.Full,
+    after: { color: '#38bdf8', margin: '0 0 0 18px', fontWeight: '600' }
+  });
+
+  const statusBar = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 100);
+  statusBar.command = 'aorg.openVisualDebugger';
+  statusBar.tooltip = 'Open Auto-Org Visual Graph & Formal Debugger';
+
+  context.subscriptions.push(
+    output, diagnostics, codeLensEmitter, inlayHintEmitter,
+    violationDeco, guardDeco, activeStepDeco, statusBar
+  );
+
+  function updateStatusBar(editor) {
+    if (!editor || editor.document.languageId !== 'aorg') {
+      statusBar.hide();
+      return;
+    }
+    const st = docStates.get(editor.document.uri.toString());
+    if (!st) {
+      statusBar.text = '$(type-hierarchy-sub) aorg';
+      statusBar.backgroundColor = undefined;
+      statusBar.show();
+      return;
+    }
+    const staticErrs = (st.staticDiagnostics || []).filter(d => d.severity === 'ERROR').length;
+    const smtFails = (st.decisionProofs || []).filter(d => !d.proved).length;
+    const verFails = (st.verifications || []).filter(v => !v.passed).length;
+    const verPass = (st.verifications || []).filter(v => v.passed).length;
+
+    if (st.parseError || staticErrs + smtFails + verFails > 0) {
+      const total = (st.parseError ? 1 : 0) + staticErrs + smtFails + verFails;
+      statusBar.text = `$(error) aorg: ${total} formal issue${total === 1 ? '' : 's'}`;
+      statusBar.backgroundColor = new vscode.ThemeColor('statusBarItem.errorBackground');
+    } else if (verPass > 0) {
+      statusBar.text = `$(shield) aorg: Verified (${verPass})`;
+      statusBar.backgroundColor = undefined;
+    } else {
+      statusBar.text = '$(type-hierarchy-sub) aorg: Graph';
+      statusBar.backgroundColor = undefined;
+    }
+    statusBar.show();
   }
 
+  function applyFormalDecorations(editor) {
+    if (!editor || editor.document.languageId !== 'aorg') return;
+    const enabled = vscode.workspace.getConfiguration('aorg.editor').get('formalDecorations', true);
+    if (!enabled) {
+      editor.setDecorations(violationDeco, []);
+      editor.setDecorations(guardDeco, []);
+      return;
+    }
+    const st = docStates.get(editor.document.uri.toString());
+    if (!st) return;
+
+    const vRanges = [];
+    const gRanges = [];
+    const maxLine = Math.max(0, editor.document.lineCount - 1);
+
+    for (const v of st.verifications || []) {
+      if (v.passed) continue;
+      if (typeof v.violatedLine === 'number' && v.violatedLine >= 0 && v.violatedLine <= maxLine) {
+        const line = editor.document.lineAt(v.violatedLine);
+        const binds = v.explanation?.bindings
+          ? Object.entries(v.explanation.bindings).map(([k, val]) => `${k}=${val}`).join(', ')
+          : '';
+        vRanges.push({
+          range: line.range,
+          renderOptions: {
+            after: {
+              contentText: `✗ Violated (${v.trace?.length || 0} steps)${binds ? ` [${binds}]` : ''}`
+            }
+          }
+        });
+      }
+      const lastWithGuards = [...(v.trace || [])].reverse().find(s => Array.isArray(s.guards) && s.guards.length);
+      for (const g of lastWithGuards?.guards || []) {
+        if (typeof g.line !== 'number' || g.line < 0 || g.line > maxLine) continue;
+        const line = editor.document.lineAt(g.line);
+        const binds = g.bindings ? Object.entries(g.bindings).map(([k, val]) => `${k}=${val}`).join(', ') : '';
+        gRanges.push({
+          range: line.range,
+          renderOptions: {
+            after: {
+              contentText: g.passed
+                ? `⚠ allowed counterexample${binds ? ` [${binds}]` : ''}`
+                : `✓ blocked${binds ? ` [${binds}]` : ''}`
+            }
+          }
+        });
+      }
+    }
+
+    editor.setDecorations(violationDeco, vRanges);
+    editor.setDecorations(guardDeco, gRanges);
+  }
+
+  function clearTraceHighlight() {
+    for (const ed of vscode.window.visibleTextEditors) {
+      if (ed.document.languageId === 'aorg') ed.setDecorations(activeStepDeco, []);
+    }
+  }
+
+  async function jumpToLine(uriStr, line, col = 0) {
+    try {
+      const doc = await vscode.workspace.openTextDocument(vscode.Uri.parse(uriStr));
+      const ed = await vscode.window.showTextDocument(doc, { viewColumn: vscode.ViewColumn.One, preserveFocus: false });
+      const pos = new vscode.Position(Math.max(0, Math.min(line, doc.lineCount - 1)), Math.max(0, col));
+      ed.selection = new vscode.Selection(pos, pos);
+      ed.revealRange(new vscode.Range(pos, pos), vscode.TextEditorRevealType.InCenter);
+    } catch (err) {
+      output.appendLine(`Jump failed: ${err.message}`);
+    }
+  }
+
+  async function highlightStep(uriStr, msg) {
+    clearTraceHighlight();
+    if (typeof msg.line !== 'number') return;
+    try {
+      const doc = await vscode.workspace.openTextDocument(vscode.Uri.parse(uriStr));
+      const existing = vscode.window.visibleTextEditors.find(e => e.document.uri.toString() === uriStr);
+      const ed = existing || await vscode.window.showTextDocument(doc, { viewColumn: vscode.ViewColumn.One, preserveFocus: true });
+      const lineIdx = Math.max(0, Math.min(msg.line, doc.lineCount - 1));
+      const line = doc.lineAt(lineIdx);
+      const diffSummary = (msg.changes || []).slice(0, 2)
+        .map(c => `${c.path ?? c.Path}: ${(c.before ?? c.Before) ?? '∅'}→${(c.after ?? c.After) ?? '∅'}`)
+        .join(' · ');
+      const text = `▶ Step ${msg.step}/${msg.total} · ${msg.principal}${diffSummary ? ` · ${diffSummary}` : ''}`;
+      ed.setDecorations(activeStepDeco, [{ range: line.range, renderOptions: { after: { contentText: text } } }]);
+      ed.revealRange(line.range, vscode.TextEditorRevealType.InCenterIfOutsideViewport);
+    } catch (err) {
+      output.appendLine(`Trace highlight failed: ${err.message}`);
+    }
+  }
+
+  async function inspectUri(uriStr, runModelCheck = false) {
+    if (!client || !client.ready) {
+      vscode.window.showErrorMessage('auto-org LSP is not running. Check the "auto-org (.aorg) LSP" Output channel or configure aorg.lsp.command.');
+      return null;
+    }
+    const res = await client.request('aorg/inspectDocument', {
+      textDocument: { uri: uriStr },
+      runModelCheck
+    });
+    if (res) {
+      docStates.set(uriStr, res);
+      refreshEditorUi(uriStr);
+    }
+    return res;
+  }
+
+  function refreshEditorUi(uriStr) {
+    codeLensEmitter.fire();
+    inlayHintEmitter.fire();
+    for (const ed of vscode.window.visibleTextEditors) {
+      if (ed.document.uri.toString() === uriStr) applyFormalDecorations(ed);
+    }
+    updateStatusBar(vscode.window.activeTextEditor);
+    if (debuggerPanel && debuggerPanel.currentUri === uriStr) {
+      debuggerPanel.update(uriStr, docStates.get(uriStr));
+    }
+  }
+
+  debuggerPanel = new AorgDebuggerPanel({
+    onVerifyNow: (uriStr) => inspectUri(uriStr, true),
+    onJumpToLine: (uriStr, line, col) => jumpToLine(uriStr, line, col),
+    onHighlightStep: (uriStr, msg) => highlightStep(uriStr, msg),
+    onClearTrace: () => clearTraceHighlight()
+  });
+
+  const lspCommand = resolveLspCommand(cfg.get('command', 'aorg'));
+  const lspArgs = cfg.get('args', ['lsp']);
+  output.appendLine(`Starting auto-org LSP: ${lspCommand} ${lspArgs.join(' ')}`);
+
+  client = new StdioLspClient(
+    lspCommand,
+    lspArgs,
+    diagnostics,
+    output,
+    { verifyOnSave: cfg.get('verifyOnSave', true), documentStateNotifications: true },
+    (state) => {
+      if (!state?.uri) return;
+      docStates.set(state.uri, state);
+      refreshEditorUi(state.uri);
+    }
+  );
+
   const syncOpen = (doc) => {
-    if (doc.languageId !== 'aorg') return;
+    if (doc.languageId !== 'aorg' || !client?.ready) return;
     client.notify('textDocument/didOpen', {
       textDocument: { uri: doc.uri.toString(), languageId: 'aorg', version: doc.version, text: doc.getText() }
     });
   };
 
-  vscode.workspace.textDocuments.forEach(syncOpen);
+  async function resolveActiveAorgUri(explicitUri) {
+    if (typeof explicitUri === 'string') return explicitUri;
+    if (explicitUri?.toString) return explicitUri.toString();
+    const active = vscode.window.activeTextEditor;
+    if (active && active.document.languageId === 'aorg') return active.document.uri.toString();
+    const anyAorg = vscode.workspace.textDocuments.find(d => d.languageId === 'aorg');
+    return anyAorg ? anyAorg.uri.toString() : null;
+  }
+
+  // Always register commands and providers before awaiting LSP startup so commands are never "not found".
   context.subscriptions.push(
+    vscode.window.onDidChangeActiveTextEditor((ed) => {
+      updateStatusBar(ed);
+      applyFormalDecorations(ed);
+      if (ed && ed.document.languageId === 'aorg' && debuggerPanel?.panel) {
+        const uriStr = ed.document.uri.toString();
+        const st = docStates.get(uriStr);
+        if (st) debuggerPanel.update(uriStr, st);
+        else inspectUri(uriStr, false);
+      }
+    }),
     vscode.workspace.onDidOpenTextDocument(syncOpen),
     vscode.workspace.onDidChangeTextDocument((e) => {
-      if (e.document.languageId !== 'aorg') return;
+      if (e.document.languageId !== 'aorg' || !client?.ready) return;
       client.notify('textDocument/didChange', {
         textDocument: { uri: e.document.uri.toString(), version: e.document.version },
         contentChanges: [{ text: e.document.getText() }]
       });
     }),
     vscode.workspace.onDidSaveTextDocument((doc) => {
-      if (doc.languageId !== 'aorg') return;
+      if (doc.languageId !== 'aorg' || !client?.ready) return;
       client.notify('textDocument/didSave', { textDocument: { uri: doc.uri.toString() }, text: doc.getText() });
     }),
     vscode.workspace.onDidCloseTextDocument((doc) => {
       if (doc.languageId !== 'aorg') return;
-      client.notify('textDocument/didClose', { textDocument: { uri: doc.uri.toString() } });
+      docStates.delete(doc.uri.toString());
+      if (client?.ready) client.notify('textDocument/didClose', { textDocument: { uri: doc.uri.toString() } });
+    }),
+    vscode.commands.registerCommand('aorg.openVisualDebugger', async (uriArg) => {
+      const uriStr = await resolveActiveAorgUri(uriArg);
+      if (!uriStr) {
+        vscode.window.showInformationMessage('Open a .aorg file to launch the Visual Debugger.');
+        return;
+      }
+      const st = docStates.get(uriStr) || await inspectUri(uriStr, false);
+      if (st) debuggerPanel.open(uriStr, st);
+    }),
+    vscode.commands.registerCommand('aorg.verifyDocument', async (uriArg) => {
+      const uriStr = await resolveActiveAorgUri(uriArg);
+      if (!uriStr) return;
+      const st = await inspectUri(uriStr, true);
+      if (st && debuggerPanel?.panel) debuggerPanel.update(uriStr, st);
+    }),
+    vscode.commands.registerCommand('aorg.debugCounterexample', async (uriStr, verifyName) => {
+      const target = await resolveActiveAorgUri(uriStr);
+      if (!target) return;
+      const st = docStates.get(target) || await inspectUri(target, true);
+      if (st) debuggerPanel.open(target, st, { debugVerify: verifyName });
+    }),
+    vscode.commands.registerCommand('aorg.focusNodeInGraph', async (uriStr, nodeName) => {
+      const target = await resolveActiveAorgUri(uriStr);
+      if (!target) return;
+      const st = docStates.get(target) || await inspectUri(target, false);
+      if (st) debuggerPanel.open(target, st, { focusNode: nodeName });
+    }),
+    vscode.commands.registerCommand('aorg.clearTraceHighlight', () => clearTraceHighlight()),
+    vscode.languages.registerCodeLensProvider('aorg', {
+      onDidChangeCodeLenses: codeLensEmitter.event,
+      provideCodeLenses(doc) {
+        if (!vscode.workspace.getConfiguration('aorg.editor').get('codeLens', true)) return [];
+        const uriStr = doc.uri.toString();
+        const st = docStates.get(uriStr);
+        if (!st) return [];
+        const lenses = [];
+        const maxLine = Math.max(0, doc.lineCount - 1);
+
+        for (const v of st.verifications || []) {
+          const line = Math.max(0, Math.min(v.line || 0, maxLine));
+          const range = new vscode.Range(line, 0, line, 0);
+          if (v.passed) {
+            lenses.push(new vscode.CodeLens(range, {
+              title: `$(shield) Verified (${(v.totalStates || 0).toLocaleString()} states, ${v.elapsedMs || 0} ms) · Open Graph`,
+              command: 'aorg.openVisualDebugger',
+              arguments: [uriStr]
+            }));
+          } else {
+            lenses.push(new vscode.CodeLens(range, {
+              title: `$(debug-alt) Violated: ${v.violatedProperty || v.failureKind} — Debug Counterexample (${v.trace?.length || 0} steps)`,
+              command: 'aorg.debugCounterexample',
+              arguments: [uriStr, v.name]
+            }));
+          }
+        }
+
+        for (const dp of st.decisionProofs || []) {
+          const line = Math.max(0, Math.min(dp.line || 0, maxLine));
+          const range = new vscode.Range(line, 0, line, 0);
+          lenses.push(new vscode.CodeLens(range, {
+            title: dp.proved
+              ? `$(check) SMT Proved (${dp.propertyName})`
+              : `$(error) SMT Counterexample (${dp.propertyName}) · Inspect`,
+            command: 'aorg.focusNodeInGraph',
+            arguments: [uriStr, dp.decisionName]
+          }));
+        }
+
+        const graphKinds = new Set(['actor', 'agent', 'role', 'tool', 'judge']);
+        for (const sym of st.symbols || []) {
+          if (!graphKinds.has(sym.kind)) continue;
+          const line = Math.max(0, Math.min(sym.line || 0, maxLine));
+          lenses.push(new vscode.CodeLens(new vscode.Range(line, 0, line, 0), {
+            title: '$(type-hierarchy-sub) Show in Graph',
+            command: 'aorg.focusNodeInGraph',
+            arguments: [uriStr, sym.name]
+          }));
+        }
+        return lenses;
+      }
+    }),
+    vscode.languages.registerInlayHintsProvider('aorg', {
+      onDidChangeInlayHints: inlayHintEmitter.event,
+      provideInlayHints(doc, range) {
+        if (!vscode.workspace.getConfiguration('aorg.editor').get('inlayHints', true)) return [];
+        const st = docStates.get(doc.uri.toString());
+        if (!st || !Array.isArray(st.inlayHints)) return [];
+        const hints = [];
+        for (const h of st.inlayHints) {
+          if (h.line < range.start.line || h.line > range.end.line || h.line >= doc.lineCount) continue;
+          const pos = new vscode.Position(h.line, Math.min(h.character, doc.lineAt(h.line).text.length));
+          const hint = new vscode.InlayHint(pos, h.label, vscode.InlayHintKind.Type);
+          if (h.tooltip) hint.tooltip = h.tooltip;
+          hints.push(hint);
+        }
+        return hints;
+      }
     }),
     vscode.languages.registerDefinitionProvider('aorg', {
       async provideDefinition(doc, pos) {
@@ -228,9 +579,22 @@ async function activate(context) {
       }
     }, '.', ':')
   );
+
+  updateStatusBar(vscode.window.activeTextEditor);
+  try {
+    await client.start();
+    vscode.workspace.textDocuments.forEach(syncOpen);
+  } catch (err) {
+    output.appendLine(`auto-org LSP startup failed: ${err.message}`);
+    vscode.window.showWarningMessage(`auto-org LSP failed to start (${lspCommand}): ${err.message}`);
+  }
 }
 
 function deactivate() {
+  if (debuggerPanel) {
+    debuggerPanel.dispose();
+    debuggerPanel = null;
+  }
   if (client) {
     client.stop();
     client = null;

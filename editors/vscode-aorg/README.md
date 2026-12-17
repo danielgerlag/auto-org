@@ -1,28 +1,35 @@
-# VS Code Syntax Highlighting for `.aorg`
+# VS Code Extension for `.aorg`
 
-Zero-dependency TextMate grammar extension for Autonomous Organization Language (`.aorg`) files.
+Zero-dependency VS Code extension for Autonomous Organization Language (`.aorg`) files with syntax highlighting, live formal verification, an interactive topology graph, and a step-by-step counterexample debugger.
 
 ## Local Install (Symlink)
 
 ```bash
-ln -sfn "$(pwd)/editors/vscode-aorg" "$HOME/.vscode/extensions/auto-org.aorg-1.0.0"
+ln -sfn "$(pwd)/editors/vscode-aorg" "$HOME/.vscode/extensions/auto-org.aorg-1.2.0"
 ```
 
 Then run **`Developer: Reload Window`** in VS Code (Cmd+Shift+P) and open any `.aorg` file (for example `examples/SimpleSupportDesk/desk.aorg`).
 
+## Features
+
+- **Visual Graph & Formal Debugger (`Auto-Org: Open Visual Graph & Formal Debugger`):** Side-by-side interactive SVG graph of all connected nodes (actors, agents, judges, decisions, roles, tools, memories, externals) with pan/zoom, formal error badges on culprit nodes, and click-to-jump to source.
+- **Step-by-step Counterexample Debugger:** Play, pause, step, and scrub through BFS counterexamples. Each step lights up the active node and message edge on the graph, shows state diffs, evaluated guards, and full actor state snapshots, and highlights the exact `.aorg` handler line in the editor.
+- **In-editor Formal Indicators:** CodeLens verification status above `verify` / `decision` / node blocks, inline formal violation and permissive-guard annotations, inlay hints for tool effects / role SLAs / emit targets, and a live status bar badge.
+
 ## Language server and verification diagnostics
 
-With the `aorg` CLI on your `PATH`, the extension starts `aorg lsp` for live parse, static-analysis, and decision-proof diagnostics, plus go-to-definition, hover, outline, and completions.
+With the `aorg` CLI on your `PATH`, the extension starts `aorg lsp` for live parse, static-analysis, and decision-proof diagnostics, plus go-to-definition, hover, outline, completions, and structured inspection (`aorg/inspectDocument`).
 
 When a `.aorg` file is opened or saved, every `verify` block is also model-checked, capped at 20,000 states to stay responsive:
 
-- A violated invariant or temporal property gets an **error** on its declaration. The message names the violating instance and its field values. Each counterexample step is attached as related information that links to the handler that ran.
-- The guards (`require`, `stash_until`, `if`) that let the final step through get an **information** squiggle with the values that satisfied them.
+- A violated invariant or temporal property gets an **error** on its declaration and an inline violation badge. Each counterexample step is attached as related information and can be stepped through visually.
+- The guards (`require`, `stash_until`, `if`) that let the final step through get an **information** squiggle and inline hint with the concrete values that satisfied them.
 
 | Setting | Default | Purpose |
 | :--- | :--- | :--- |
 | `aorg.lsp.enabled` | `true` | Start the language server. |
 | `aorg.lsp.command` / `aorg.lsp.args` | `aorg` / `["lsp"]` | How to launch it. |
 | `aorg.lsp.verifyOnSave` | `true` | Model-check `verify` blocks on open/save. |
-
-To see the counterexample animated, run `aorg viz <spec.aorg>`. To check that your invariants would catch real bugs, run `aorg mutate <spec.aorg>`.
+| `aorg.editor.codeLens` | `true` | Show verification status and graph links above declarations. |
+| `aorg.editor.inlayHints` | `true` | Show inline tool effects, role SLAs, and emit targets. |
+| `aorg.editor.formalDecorations` | `true` | Show inline violation/guard badges and active debugger step highlights. |

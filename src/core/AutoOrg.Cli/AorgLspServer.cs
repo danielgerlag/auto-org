@@ -2,7 +2,9 @@ using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using AutoOrg.Core;
+using AutoOrg.Runtime;
 using AutoOrg.Verify;
+using AutoOrg.Visualizer;
 
 namespace AutoOrg.Cli;
 
@@ -17,6 +19,7 @@ public sealed class AorgLspServer(Stream input, Stream output)
     private readonly SemaphoreSlim _writeLock = new(1, 1);
     private bool _shutdownRequested;
     private bool _verifyOnSave = true;
+    private bool _documentStateNotifications;
 
     /// <summary>State budget for on-open/on-save model checking so the editor stays responsive.</summary>
     internal const int EditorMaxStates = 20_000;
@@ -38,7 +41,7 @@ public sealed class AorgLspServer(Stream input, Stream output)
     ];
 
     private sealed record SymbolLocation(string Name, string Kind, int Line, int Col, int EndCol, string HoverMarkdown);
-    private sealed record DocumentState(string Uri, string Text, OrgSpec? Spec, List<SymbolLocation> Symbols);
+    private sealed record DocumentState(string Uri, string Text, OrgSpec? Spec, List<SymbolLocation> Symbols, object? Inspection = null);
 
     public async Task RunAsync(CancellationToken ct = default)
     {
@@ -82,9 +85,13 @@ public sealed class AorgLspServer(Stream input, Stream output)
                     if (method == "initialize" && idCopy is not null)
                     {
                         if (hasParams && pEl.ValueKind == JsonValueKind.Object
-                            && pEl.TryGetProperty("initializationOptions", out var initOpts) && initOpts.ValueKind == JsonValueKind.Object
-                            && initOpts.TryGetProperty("verifyOnSave", out var vos) && vos.ValueKind is JsonValueKind.True or JsonValueKind.False)
-                            _verifyOnSave = vos.GetBoolean();
+                            && pEl.TryGetProperty("initializationOptions", out var initOpts) && initOpts.ValueKind == JsonValueKind.Object)
+                        {
+                            if (initOpts.TryGetProperty("verifyOnSave", out var vos) && vos.ValueKind is JsonValueKind.True or JsonValueKind.False)
+                                _verifyOnSave = vos.GetBoolean();
+                            if (initOpts.TryGetProperty("documentStateNotifications", out var dsn) && dsn.ValueKind is JsonValueKind.True or JsonValueKind.False)
+                                _documentStateNotifications = dsn.GetBoolean();
+                        }
                         await SendResponseAsync(idCopy.Value, new
                         {
                             capabilities = new
@@ -181,6 +188,14 @@ public sealed class AorgLspServer(Stream input, Stream output)
                             await SendResponseAsync(idCopy.Value, result, ct).ConfigureAwait(false);
                             break;
                         }
+                        case "aorg/inspectDocument" when hasParams && idCopy is not null:
+                        {
+                            var uri = pEl.GetProperty("textDocument").GetProperty("uri").GetString() ?? "";
+                            var runMc = pEl.TryGetProperty("runModelCheck", out var mcEl) && mcEl.ValueKind == JsonValueKind.True;
+                            var result = await HandleInspectDocumentAsync(uri, runMc, ct).ConfigureAwait(false);
+                            await SendResponseAsync(idCopy.Value, result, ct).ConfigureAwait(false);
+                            break;
+                        }
                         default:
                             if (idCopy is not null)
                                 await SendResponseAsync(idCopy.Value, null, ct).ConfigureAwait(false);
@@ -196,12 +211,30 @@ public sealed class AorgLspServer(Stream input, Stream output)
         }
     }
 
+    private async Task<object?> HandleInspectDocumentAsync(string uri, bool runModelCheck, CancellationToken ct)
+    {
+        if (!_docs.TryGetValue(uri, out var doc)) return null;
+        if (runModelCheck || doc.Inspection is null)
+        {
+            await AnalyzeAndPublishAsync(uri, doc.Text, ct, runModelCheck: runModelCheck || _verifyOnSave).ConfigureAwait(false);
+            _docs.TryGetValue(uri, out doc);
+        }
+        return doc?.Inspection;
+    }
+
     private async Task AnalyzeAndPublishAsync(string uri, string text, CancellationToken ct, bool runModelCheck = false)
     {
         var diagnostics = new List<object>();
+        var staticItems = new List<object>();
+        var decisionItems = new List<object>();
+        var verifyItems = new List<object>();
+        var inlayItems = new List<object>();
+        string? parseError = null;
+        int? parseErrorLine = null;
         OrgSpec? spec = null;
         var symbols = new List<SymbolLocation>();
         var lines = text.Split('\n');
+        VerificationReport? firstReport = null;
 
         try
         {
@@ -210,18 +243,50 @@ public sealed class AorgLspServer(Stream input, Stream output)
             spec = AorgParser.Parse(text, baseDir);
 
             symbols = IndexSymbols(spec, lines);
+            var nodeNames = new HashSet<string>(
+                spec.Actors.Select(a => a.Name)
+                    .Concat(spec.Agents.Select(a => a.Name))
+                    .Concat(spec.Tools.Select(t => t.Name))
+                    .Concat(spec.Roles.Select(r => r.Name))
+                    .Concat(spec.Judges.Select(j => j.Name))
+                    .Concat(spec.Decisions.Select(d => d.Name))
+                    .Concat(spec.Memories.Select(m => m.Name)),
+                StringComparer.Ordinal);
 
             var staticDiags = StaticAnalyzer.Analyze(spec);
             foreach (var d in staticDiags)
             {
+                string? matchedNode = null;
+                foreach (Match m in Regex.Matches(d.Message, @"'([A-Za-z_][A-Za-z0-9_]*)'"))
+                {
+                    if (nodeNames.Contains(m.Groups[1].Value)) { matchedNode = m.Groups[1].Value; break; }
+                }
                 if (SpanRange(d.Location, lines) is { } range)
                 {
                     diagnostics.Add(Diag(range, d.Severity == "ERROR" ? 1 : 2, d.Code, d.Message, null));
+                    staticItems.Add(new
+                    {
+                        code = d.Code,
+                        severity = d.Severity,
+                        message = d.Message,
+                        line = Math.Max(0, (d.Location?.Line ?? 1) - 1),
+                        col = Math.Max(0, (d.Location?.Column ?? 1) - 1),
+                        nodeId = matchedNode
+                    });
                     continue;
                 }
                 var lineIdx = FindBestLineForDiagnostic(d.Message, lines, symbols);
                 diagnostics.Add(MakeDiagnostic(lineIdx, 0, Math.Max(1, lines[Math.Min(lineIdx, lines.Length - 1)].TrimEnd('\r').Length),
                     d.Severity == "ERROR" ? 1 : 2, d.Code, d.Message));
+                staticItems.Add(new
+                {
+                    code = d.Code,
+                    severity = d.Severity,
+                    message = d.Message,
+                    line = lineIdx,
+                    col = 0,
+                    nodeId = matchedNode
+                });
             }
 
             foreach (var v in spec.Verifications)
@@ -232,11 +297,19 @@ public sealed class AorgLspServer(Stream input, Stream output)
             bool decisionsProved = true;
             foreach (var dp in DecisionIntervalProver.VerifyAll(spec))
             {
+                var sym = symbols.FirstOrDefault(s => s.Name == dp.DecisionName);
+                int lineIdx = sym?.Line ?? 0;
+                decisionItems.Add(new
+                {
+                    decisionName = dp.DecisionName,
+                    propertyName = dp.PropertyName,
+                    proved = dp.Proved,
+                    counterexample = dp.Counterexample,
+                    line = lineIdx
+                });
                 if (!dp.Proved)
                 {
                     decisionsProved = false;
-                    var sym = symbols.FirstOrDefault(s => s.Name == dp.DecisionName);
-                    int lineIdx = sym?.Line ?? 0;
                     diagnostics.Add(MakeDiagnostic(lineIdx, sym?.Col ?? 0, sym?.EndCol ?? 20, 1, "AORG_SMT",
                         $"Decision '{dp.DecisionName}' failed {dp.PropertyName}: {dp.Counterexample}"));
                 }
@@ -246,10 +319,16 @@ public sealed class AorgLspServer(Stream input, Stream output)
             {
                 foreach (var v in spec.Verifications)
                 {
+                    var sw = System.Diagnostics.Stopwatch.StartNew();
                     var report = OrgModelChecker.Verify(spec, v.BoundedPart(), EditorMaxStates, maxStatesCap: EditorMaxStates);
+                    sw.Stop();
+                    firstReport ??= report;
                     diagnostics.AddRange(BuildVerificationDiagnostics(uri, lines, spec, v, report));
+                    verifyItems.Add(BuildVerificationInspection(spec, v, report, lines, sw.ElapsedMilliseconds));
                 }
             }
+
+            inlayItems = BuildInlayHints(spec, lines, decisionItems, verifyItems);
         }
         catch (Exception ex)
         {
@@ -257,12 +336,161 @@ public sealed class AorgLspServer(Stream input, Stream output)
             var m = Regex.Match(ex.Message, @"Line\s+(\d+)", RegexOptions.IgnoreCase);
             if (m.Success && int.TryParse(m.Groups[1].Value, out var parsedLine) && parsedLine > 0)
                 lineIdx = Math.Min(parsedLine - 1, Math.Max(0, lines.Length - 1));
+            parseError = ex.Message;
+            parseErrorLine = lineIdx;
             diagnostics.Add(MakeDiagnostic(lineIdx, 0, Math.Max(1, lines[Math.Min(lineIdx, lines.Length - 1)].TrimEnd('\r').Length),
                 1, "AORG_PARSE", ex.Message));
         }
 
-        _docs[uri] = new DocumentState(uri, text, spec, symbols);
+        object? topology = null;
+        if (spec is not null)
+        {
+            try
+            {
+                var emptyCfg = new OrgRuntimeConfig(new Dictionary<string, ModelTierBinding>(), new Dictionary<string, DecisionTierBinding>());
+                topology = OrgTopologyBuilder.BuildTopology(spec, emptyCfg, firstReport);
+            }
+            catch { topology = null; }
+        }
+
+        var inspection = new
+        {
+            uri,
+            orgName = spec?.Name,
+            orgVersion = spec?.Version,
+            modelChecked = runModelCheck,
+            parseError,
+            parseErrorLine,
+            topology,
+            symbols = symbols.Select(s => new { name = s.Name, kind = s.Kind, line = s.Line, col = s.Col, endCol = s.EndCol }).ToArray(),
+            staticDiagnostics = staticItems,
+            decisionProofs = decisionItems,
+            verifications = verifyItems,
+            inlayHints = inlayItems
+        };
+
+        _docs[uri] = new DocumentState(uri, text, spec, symbols, inspection);
         await SendNotificationAsync("textDocument/publishDiagnostics", new { uri, diagnostics }, ct).ConfigureAwait(false);
+        if (_documentStateNotifications)
+            await SendNotificationAsync("aorg/documentState", inspection, ct).ConfigureAwait(false);
+    }
+
+    private static object BuildVerificationInspection(OrgSpec spec, VerifyDecl verify, VerificationReport rep, string[] lines, long elapsedMs)
+    {
+        var verifySpan = AorgSourceMap.Get(verify);
+        int verifyLine = verifySpan is not null && verifySpan.Line > 0
+            ? verifySpan.Line - 1
+            : FindDeclarationPosition(lines, "verify", verify.Name).Line;
+
+        ViolationExplanation? why = null;
+        TraceState? initialState = null;
+        var traceSteps = new List<object>();
+
+        if (!rep.Passed && rep.CounterexampleTrace is { Count: > 0 } trace)
+        {
+            try { why = OrgModelChecker.ExplainViolation(spec, verify, rep); } catch { }
+            try { initialState = OrgModelChecker.InitialTraceState(spec, verify); } catch { }
+
+            for (int i = 0; i < trace.Count; i++)
+            {
+                var step = trace[i];
+                int? stepLine = step.Location is { File: null, Line: > 0 } ? step.Location.Line - 1 : null;
+                int? stepCol = step.Location is { File: null, Column: > 0 } ? step.Location.Column - 1 : null;
+                traceSteps.Add(new
+                {
+                    step = i + 1,
+                    principal = step.Principal,
+                    node = step.Node,
+                    action = step.Action,
+                    line = stepLine,
+                    col = stepCol,
+                    consumed = step.Consumed,
+                    sent = step.Sent,
+                    changes = step.Changes,
+                    guards = step.Guards?.Select(g => new
+                    {
+                        kind = g.Kind,
+                        expression = g.Expression,
+                        passed = g.Passed,
+                        bindings = g.Bindings,
+                        line = g.Location is { File: null, Line: > 0 } ? (int?)(g.Location.Line - 1) : null
+                    }).ToArray(),
+                    state = step.State
+                });
+            }
+        }
+
+        int? violatedLine = why?.Location is { File: null, Line: > 0 } ? why.Location.Line - 1 : null;
+        return new
+        {
+            name = verify.Name,
+            line = verifyLine,
+            passed = rep.Passed,
+            failureKind = rep.FailureKind,
+            violatedProperty = rep.ViolatedProperty,
+            violatedLine,
+            totalStates = rep.ExploredStates,
+            totalTransitions = rep.TransitionsExplored,
+            elapsedMs,
+            explanation = why is null ? null : new
+            {
+                property = why.Property,
+                expression = why.Expression,
+                instance = why.Instance,
+                bindings = why.Bindings,
+                line = violatedLine
+            },
+            initialState,
+            trace = traceSteps
+        };
+    }
+
+    private static List<object> BuildInlayHints(OrgSpec spec, string[] lines, List<object> decisionItems, List<object> verifyItems)
+    {
+        var hints = new List<object>();
+        var toolEffects = spec.Tools.ToDictionary(t => t.Name, t => t.Effect, StringComparer.Ordinal);
+        var roleInfo = spec.Roles.ToDictionary(r => r.Name, r => $"sla {r.SlaDuration ?? "none"} · {r.TimeoutAction}", StringComparer.Ordinal);
+        var nodeKinds = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var a in spec.Actors) nodeKinds[a.Name] = "actor";
+        foreach (var ag in spec.Agents) nodeKinds[ag.Name] = "agent";
+
+        for (int i = 0; i < lines.Length; i++)
+        {
+            var raw = lines[i].TrimEnd('\r');
+            var trimmed = raw.TrimStart();
+            if (trimmed.StartsWith("//", StringComparison.Ordinal)) continue;
+
+            // Tool effect badge on `call Tool.op(...)`
+            var callMatch = Regex.Match(raw, @"\bcall\s+([A-Za-z_][A-Za-z0-9_]*)\.([A-Za-z_][A-Za-z0-9_]*)\s*\(");
+            if (callMatch.Success && toolEffects.TryGetValue(callMatch.Groups[1].Value, out var eff))
+            {
+                var effName = eff switch
+                {
+                    EffectKind.ExternalIrreversible => "external_irreversible",
+                    EffectKind.ReadOnly => "read_only",
+                    _ => eff.ToString().ToLowerInvariant()
+                };
+                var icon = eff == EffectKind.ExternalIrreversible ? "⚡" : eff == EffectKind.ReadOnly ? "◎" : "◈";
+                hints.Add(new { line = i, character = raw.Length, label = $"  {icon} {effName}", tooltip = $"Tool {callMatch.Groups[1].Value} declared effect: {effName}" });
+                continue;
+            }
+
+            // Role SLA badge on `request_approval ...`
+            var appMatch = Regex.Match(raw, @"\brequest_approval\b.*\brole\s*:\s*([A-Za-z_][A-Za-z0-9_]*)");
+            if (appMatch.Success && roleInfo.TryGetValue(appMatch.Groups[1].Value, out var rInfo))
+            {
+                hints.Add(new { line = i, character = raw.Length, label = $"  ⏱ {rInfo}", tooltip = $"Approval gate for role {appMatch.Groups[1].Value}" });
+                continue;
+            }
+
+            // Target kind badge on `emit Msg(...) -> Target`
+            var emitMatch = Regex.Match(raw, @"\bemit\b.*->\s*([A-Za-z_][A-Za-z0-9_]*)");
+            if (emitMatch.Success && nodeKinds.TryGetValue(emitMatch.Groups[1].Value, out var targetKind))
+            {
+                hints.Add(new { line = i, character = raw.Length, label = $"  ({targetKind})", tooltip = $"Dispatches to {targetKind} {emitMatch.Groups[1].Value}" });
+            }
+        }
+        return hints;
     }
 
     private object? HandleDefinition(string uri, int line, int character)
