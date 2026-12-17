@@ -1,8 +1,12 @@
+using System.Text.Json;
 using AutoOrg.Core;
 using AutoOrg.Runtime;
 using AutoOrg.Runtime.Maf;
 using AutoOrg.Server;
 using AutoOrg.Verify;
+using Microsoft.Agents.AI;
+using Microsoft.AspNetCore.Http;
+using Microsoft.Extensions.AI;
 
 namespace AutoOrg.Tests;
 
@@ -398,5 +402,242 @@ public sealed class RoleTaskTests
         Assert.Single(resolved);
         Assert.Equal(2, attempts);
         Assert.Empty(await store.ListAsync("TimeoutRetryOrg", CancellationToken.None));
+    }
+
+    private const string AgentRoleQuestionSpec = """
+        org AgentRoleQuestionFlow version "1.0.0" {
+          msg StartTask(session_id: Id, topic: Str)
+          msg AskRole(session_id: Id, question: Str)
+          msg RoleAnswer(session_id: Id, answer: Str)
+          msg TaskCompleted(session_id: Id, topic: Str, final_answer: Str)
+
+          role SubjectExpert { sla: 1h on_timeout -> expire }
+
+          role_task AnswerQuestion(session_id: Id, question: Str) {
+            prompt: "Answer the agent's clarifying question"
+            response {
+              answer: Str
+            }
+          }
+
+          agent ResearchAgent thread_by(session_id) {
+            harness { model: tier("m"), max_turns: 4 }
+            memory_groups: []
+            tools: []
+            decisions: []
+            receives: [StartTask, RoleAnswer]
+            emits: [AskRole -> Coordinator, TaskCompleted -> Coordinator]
+            escalates_to: SubjectExpert
+            directive: "Ask SubjectExpert a clarifying question via Coordinator, then complete the task using their answer."
+          }
+
+          actor Coordinator keyed_by(session_id: Id) {
+            state {
+              asked: Bool = false
+              answered: Bool = false
+              completed: Bool = false
+              topic: Str = ""
+              last_question: Str = ""
+              last_answer: Str = ""
+              final_answer: Str = ""
+            }
+
+            on s: StartTask from User {
+              require !asked
+              topic = s.topic
+              emit StartTask(session_id, s.topic) -> ResearchAgent
+            }
+
+            on q: AskRole from ResearchAgent {
+              require !asked
+              asked = true
+              last_question = q.question
+              assign AnswerQuestion(session_id, q.question) -> {SubjectExpert}
+            }
+
+            on r: AnswerQuestion from SubjectExpert {
+              require asked && !answered
+              answered = true
+              last_answer = r.answer
+              emit RoleAnswer(session_id, r.answer) -> ResearchAgent
+            }
+
+            on c: TaskCompleted from ResearchAgent {
+              require answered && !completed
+              completed = true
+              final_answer = c.final_answer
+              emit TaskCompleted(session_id, topic, c.final_answer) -> External
+            }
+          }
+        }
+        """;
+
+    /// <summary>
+    /// Deterministic IChatClient that asks a clarifying question on StartTask, then on RoleAnswer
+    /// reconstructs the original topic strictly from its resumed session history to prove the
+    /// response routed back to the right agent session.
+    /// </summary>
+    private sealed class QuestionAskingSessionChatClient : IChatClient
+    {
+        public List<(string SessionId, int MessageCount, string Transcript)> Turn2Observations { get; } = [];
+
+        public void Dispose() { }
+        public object? GetService(Type serviceType, object? serviceKey = null) => null;
+
+        public Task<ChatResponse> GetResponseAsync(IEnumerable<ChatMessage> messages, ChatOptions? options = null, CancellationToken cancellationToken = default)
+        {
+            var list = messages.ToList();
+            // After our tool call returns its FunctionResultContent, finish the turn cleanly.
+            if (list[^1].Contents.OfType<FunctionResultContent>().Any())
+                return Task.FromResult(new ChatResponse(new ChatMessage(ChatRole.Assistant, "done")));
+
+            string? rememberedTopic = null;
+            string? sessionId = null;
+            string? roleAnswer = null;
+
+            foreach (var msg in list.Where(m => m.Role == ChatRole.User))
+            {
+                var text = msg.Text ?? "";
+                var jsonStart = text.IndexOf('{');
+                if (jsonStart < 0) continue;
+                var jsonEnd = text.LastIndexOf('}');
+                if (jsonEnd <= jsonStart) continue;
+
+                using var doc = JsonDocument.Parse(text[jsonStart..(jsonEnd + 1)]);
+                var root = doc.RootElement;
+                if (root.TryGetProperty("session_id", out var sid))
+                    sessionId = sid.GetString();
+                if (root.TryGetProperty("topic", out var topicProp))
+                    rememberedTopic = topicProp.GetString();
+                if (root.TryGetProperty("answer", out var ansProp))
+                    roleAnswer = ansProp.GetString();
+            }
+
+            if (roleAnswer is null)
+            {
+                var call = new FunctionCallContent(
+                    $"ask_{sessionId}",
+                    "emit_AskRole_to_Coordinator",
+                    new Dictionary<string, object?>
+                    {
+                        ["session_id"] = sessionId,
+                        ["question"] = $"Which region first for {rememberedTopic}?"
+                    });
+                return Task.FromResult(new ChatResponse(new ChatMessage(ChatRole.Assistant, [call])));
+            }
+
+            var transcript = string.Join("\n", list.Select(m => m.Text ?? ""));
+            Turn2Observations.Add((sessionId ?? "", list.Count, transcript));
+
+            // RoleAnswer intentionally omits `topic`; this only succeeds if the prior session was resumed.
+            Assert.False(string.IsNullOrEmpty(rememberedTopic), $"Session '{sessionId}' lost Turn 1 topic from history.");
+            var completeCall = new FunctionCallContent(
+                $"done_{sessionId}",
+                "emit_TaskCompleted_to_Coordinator",
+                new Dictionary<string, object?>
+                {
+                    ["session_id"] = sessionId,
+                    ["topic"] = rememberedTopic,
+                    ["final_answer"] = $"{rememberedTopic}:{roleAnswer}"
+                });
+            return Task.FromResult(new ChatResponse(new ChatMessage(ChatRole.Assistant, [completeCall])));
+        }
+
+        public async IAsyncEnumerable<ChatResponseUpdate> GetStreamingResponseAsync(IEnumerable<ChatMessage> messages, ChatOptions? options = null, [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken = default)
+        {
+            foreach (var update in (await GetResponseAsync(messages, options, cancellationToken)).ToChatResponseUpdates())
+                yield return update;
+        }
+    }
+
+    [Fact]
+    public async Task AgentAsksRoleQuestion_ResponseRoutesBackToCorrectAgentSession_EndToEnd()
+    {
+        var spec = AorgParser.Parse(AgentRoleQuestionSpec);
+        Assert.DoesNotContain(StaticAnalyzer.Analyze(spec), d => d.Severity == "Error");
+
+        var bundle = OrgBundle.Build(spec, AgentRoleQuestionSpec, new ProofAttestation("dev_bfs", true, 1, 1, [], "test"));
+        var cfg = new OrgRuntimeConfig(
+            new Dictionary<string, ModelTierBinding> { ["m"] = new("fake") },
+            new Dictionary<string, DecisionTierBinding>());
+
+        var store = new InMemoryDeferredRoleTaskStore();
+        var inbox = new DeferredRoleTaskInbox(store, spec.Name, roles: spec.Roles);
+        var client = new QuestionAskingSessionChatClient();
+
+        await using var engine = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, cfg, [], inbox);
+        engine.RegisterExternalAgent("ResearchAgent", shell =>
+            new ChatClientAgent(client, instructions: shell.CompiledInstructions, name: shell.AgentName, tools: shell.BoundTools));
+
+        // 1. Start two concurrent sessions; each agent asks SubjectExpert a clarifying question and parks.
+        await engine.SubmitExternalAsync("corr-s1", "User", "Coordinator", "StartTask",
+            new Dictionary<string, object?> { ["session_id"] = "S1", ["topic"] = "eu-rollout" });
+        await engine.SubmitExternalAsync("corr-s2", "User", "Coordinator", "StartTask",
+            new Dictionary<string, object?> { ["session_id"] = "S2", ["topic"] = "apac-rollout" });
+
+        var pending = await inbox.ListAsync();
+        Assert.Equal(2, pending.Count);
+        var taskS1 = Assert.Single(pending, p => p.ActorKey == "S1");
+        var taskS2 = Assert.Single(pending, p => p.ActorKey == "S2");
+        Assert.Equal("Which region first for eu-rollout?", taskS1.ContextArgs["question"]);
+        Assert.Equal("Which region first for apac-rollout?", taskS2.ContextArgs["question"]);
+
+        var threadKeys = engine.Threads.ListThreadKeys("ResearchAgent");
+        Assert.Contains("S1", threadKeys);
+        Assert.Contains("S2", threadKeys);
+
+        // 2. Answer S2 FIRST (out of order), then S1, routing each role response back through the engine.
+        var security = new ServerSecurityPolicy(null);
+        security.UseListenerBind("127.0.0.1");
+        Task DeliverToEngine(DeferredRoleTaskRecord record, string envelopeId, Dictionary<string, object?> payload, CancellationToken ct) =>
+            engine.SubmitExternalAsync(record.CorrelationId, record.RoleName, record.ActorName, record.TaskName, payload, envelopeId, ct);
+
+        var resS2 = await inbox.RespondAsync(
+            spec, DeliverToEngine, taskS2.TaskId,
+            new Dictionary<string, object?> { ["answer"] = "Japan" },
+            "expert@corp.test", "APAC launch order", "", 0, null, security, new DefaultHttpContext(), "127.0.0.1", CancellationToken.None);
+        Assert.Equal(StatusCodes.Status200OK, Assert.IsAssignableFrom<IStatusCodeHttpResult>(resS2).StatusCode ?? StatusCodes.Status200OK);
+
+        var resS1 = await inbox.RespondAsync(
+            spec, DeliverToEngine, taskS1.TaskId,
+            new Dictionary<string, object?> { ["answer"] = "Germany" },
+            "expert@corp.test", "EU launch order", "", 0, null, security, new DefaultHttpContext(), "127.0.0.1", CancellationToken.None);
+        Assert.Equal(StatusCodes.Status200OK, Assert.IsAssignableFrom<IStatusCodeHttpResult>(resS1).StatusCode ?? StatusCodes.Status200OK);
+
+        // 3. Verify each session resumed with its own prior turn context and zero cross-session leakage.
+        Assert.Equal(2, client.Turn2Observations.Count);
+        Assert.Equal("S2", client.Turn2Observations[0].SessionId);
+        Assert.Equal("S1", client.Turn2Observations[1].SessionId);
+
+        var s2Obs = client.Turn2Observations[0];
+        Assert.Contains("apac-rollout", s2Obs.Transcript);
+        Assert.Contains("Japan", s2Obs.Transcript);
+        Assert.DoesNotContain("eu-rollout", s2Obs.Transcript);
+        Assert.DoesNotContain("Germany", s2Obs.Transcript);
+
+        var s1Obs = client.Turn2Observations[1];
+        Assert.Contains("eu-rollout", s1Obs.Transcript);
+        Assert.Contains("Germany", s1Obs.Transcript);
+        Assert.DoesNotContain("apac-rollout", s1Obs.Transcript);
+        Assert.DoesNotContain("Japan", s1Obs.Transcript);
+
+        // 4. Verify final actor state and external outputs for both sessions.
+        var stateS1 = engine.GetActorState("Coordinator", "S1")!;
+        Assert.Equal(true, stateS1["completed"]);
+        Assert.Equal("eu-rollout:Germany", stateS1["final_answer"]);
+
+        var stateS2 = engine.GetActorState("Coordinator", "S2")!;
+        Assert.Equal(true, stateS2["completed"]);
+        Assert.Equal("apac-rollout:Japan", stateS2["final_answer"]);
+
+        var outputs = engine.GetExternalOutputs();
+        Assert.Equal(2, outputs.Count);
+        var outS1 = Assert.Single(outputs, o => Equals(o.Payload["session_id"], "S1"));
+        Assert.Equal("eu-rollout:Germany", outS1.Payload["final_answer"]);
+        var outS2 = Assert.Single(outputs, o => Equals(o.Payload["session_id"], "S2"));
+        Assert.Equal("apac-rollout:Japan", outS2.Payload["final_answer"]);
+
+        Assert.Empty(await inbox.ListAsync());
+        Assert.Empty(engine.Escalations);
     }
 }
