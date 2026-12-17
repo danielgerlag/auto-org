@@ -42,6 +42,70 @@ policy SettlementFirewall {
 }
 ```
 
+In `bindings/aorg.dev.toml`, all three tool blocks bind declaratively to the same MCP endpoint, alongside the model tier for `TreasuryAnalystAgent` and `approval_mode = "deferred"`:
+
+```toml
+[foundry]
+endpoint = "${FOUNDRY_ENDPOINT}"
+
+[models.tiers."treasury-llm"]
+provider = "foundry"
+deployment = "gpt-5.4-mini"
+protocol = "chat_completions"
+
+# --- Alternative providers (swap the two blocks above) ---
+# Amazon Bedrock:
+# [bedrock]
+# region = "us-east-1"
+# [models.tiers."treasury-llm"]
+# provider = "bedrock"
+# deployment = "us.amazon.nova-lite-v1:0"
+# protocol = "converse"
+#
+# OpenRouter:
+# [openrouter]
+# api_key = "${OPENROUTER_API_KEY}"
+# [models.tiers."treasury-llm"]
+# provider = "openrouter"
+# deployment = "anthropic/claude-sonnet-4.5"
+#
+# Google Vertex AI:
+# [vertex]
+# project = "${GOOGLE_CLOUD_PROJECT}"
+# location = "global"
+# [models.tiers."treasury-llm"]
+# provider = "vertex"
+# deployment = "gemini-2.5-flash"
+#
+# GitHub Copilot:
+# [models.tiers."treasury-llm"]
+# provider = "github_copilot"
+# deployment = "gpt-4.1"
+
+[tools.BankRead]
+backend = "mcp"
+transport = "http"
+url = "http://127.0.0.1:3000/mcp"
+timeout_sec = 15
+
+[tools.BankBoard]
+backend = "mcp"
+transport = "http"
+url = "http://127.0.0.1:3000/mcp"
+timeout_sec = 15
+
+[tools.BankSettlement]
+backend = "mcp"
+transport = "http"
+url = "http://127.0.0.1:3000/mcp"
+timeout_sec = 15
+
+[server]
+approval_mode = "deferred"
+```
+
+Because `treasury.aorg` only references `tier("treasury-llm")`, you can swap `[foundry]` and `[models.tiers."treasury-llm"]` to run the exact same org on [Amazon Bedrock](/bedrock), [OpenRouter](/openrouter), [Google Vertex AI](/vertex), or [GitHub Copilot](/copilot) without editing `.aorg` or `app/server.py`.
+
 ## Verified Guarantees (`verify TreasurySafety`)
 
 Before `aorg-server` starts (and on every `--watch` hot reload), the BFS model checker explores reachable interleavings while treating `TreasuryAnalystAgent` as adversarial, proving:
