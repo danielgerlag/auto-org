@@ -33,6 +33,9 @@ public static class ProofScopes
 /// <summary>Identity of the verifier build that produced a certificate.</summary>
 public sealed record ProofVerifierBuild(string Tool, string Version, string? AssemblySha256);
 
+/// <summary>Effective bounded delivery and scheduling assumptions, with world inputs in declaration order.</summary>
+public sealed record ProofModelAssumptions(string Delivery, string Fairness, IReadOnlyList<string> WorldInputs);
+
 /// <summary>
 /// The bounded abstraction one `verify` block was checked under: its declared bounds plus what the checker derived and
 /// applied. <c>AutoDomains</c> is false in bounds-only mode (`AutoDomains: {false}`); <c>DerivedDomains</c> are the value
@@ -59,6 +62,8 @@ public sealed record ProofBoundsRecord(
 
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public IReadOnlyDictionary<string, string>? EffectiveLimits { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public ProofModelAssumptions? Assumptions { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public IReadOnlyDictionary<string, int>? EffectTriggers { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
@@ -194,7 +199,10 @@ public sealed record ProofCertificate(
         if (Coverage.VerifyBlocks <= 0 || Coverage.PropertiesChecked <= 0)
             b.Add("vacuous proof: no invariant, temporal or effect property was checked");
         if (Coverage.Truncated) b.Add("state-space exploration was truncated");
-        if (Coverage.DecisionsSkipped > 0) b.Add($"{Coverage.DecisionsSkipped} decision table(s) were skipped by a solver");
+        if (Coverage.DecisionsSkipped > 0) b.Add($"{Coverage.DecisionsSkipped} decision table(s) lack a universal proof (skipped)");
+        if (Coverage.DecisionsSkipped < 0 || Coverage.DecisionsProved < 0 ||
+            Coverage.DecisionsTotal != (long)Coverage.DecisionsProved + Coverage.DecisionsSkipped)
+            b.Add("inconsistent decision coverage; rebuild the certificate");
         var props = Properties ?? [];
         if (props.Any(p => p is null) || (Bounds ?? []).Any(r => r is null))
         {
@@ -204,7 +212,7 @@ public sealed record ProofCertificate(
         if (props.Any(p => p.Kind == "conservation"))
             b.Add("conservation proofs are outside the fuzz-validated fragment");
         // Induction can discharge an invariant, never a same-named progress obligation.
-        var unboundedProofs = props.Where(p => p.Kind == "inductive_invariant" && p.IsValidatedUnboundedProof)
+        var unboundedProofs = props.Where(p => p.Kind == "inductive_invariant" && p.Engine == "induction" && p.IsValidatedUnboundedProof)
             .Select(p => $"{p.Verify}.{p.Name}").ToHashSet(StringComparer.Ordinal);
         foreach (var t in props.Where(p => !p.IsUnbounded && p.Kind == "temporal"))
         {
@@ -235,8 +243,11 @@ public sealed record ProofCertificate(
             else if (p.TriggerCount <= 0)
                 b.Add($"{name}: vacuous {p.Kind}; trigger count must be positive");
         }
-        if (monitors.Count > 0 && !(Engines ?? []).Any(e => e is { Name: "bfs", Completed: true, Passed: true, Exhaustive: true }))
-            b.Add("response and precedence claims require an exhaustive BFS run");
+        if ((Engines ?? []).Where(e => e.Name == "bfs").ToArray() is not
+            [{ Completed: true, Passed: true, Exhaustive: true } bfs] ||
+            bfs.StatesExplored != Coverage.ExploredStates || bfs.TransitionsExplored != Coverage.TransitionsExplored ||
+            Coverage.ExploredStates < 0 || Coverage.TransitionsExplored < 0)
+            b.Add("missing or inconsistent exhaustive BFS coverage; rebuild the certificate");
         var declared = (Bounds ?? []).SelectMany(r =>
             (r.Responses ?? []).Select(name => (r.Verify, Kind: "response", Name: name))
                 .Concat((r.Precedences ?? []).Select(name => (r.Verify, Kind: "precedence", Name: name)))).ToList();
@@ -250,16 +261,34 @@ public sealed record ProofCertificate(
                 : !string.Equals(p.Result, ProofPropertyResults.Proved, StringComparison.Ordinal)
                   && !(p.Kind == "invariant" && string.Equals(p.Result, ProofPropertyResults.Vacuous, StringComparison.Ordinal) && unboundedProofs.Contains($"{p.Verify}.{p.Name}")))
             .ToList();
-        if (notProved.Count > 0) b.Add($"properties not proved: {string.Join(", ", notProved.Select(p => $"{p.Verify}.{p.Name}={p.Result}"))}");
+        if (notProved.Count > 0) b.Add($"properties not proved: {string.Join(", ", notProved.Select(p => string.IsNullOrEmpty(p.Verify)
+            ? $"{p.Name}={p.Result}" : $"{p.Verify}.{p.Name}={p.Result}"))}");
         var bounded = props.Where(p => p.IsBoundedClaim).ToList();
-        if (bounded.Count < Coverage.PropertiesChecked || ((monitors.Count > 0 || bounded.Any(p => p.Kind == "effect")) &&
-            (bounded.Count != Coverage.PropertiesChecked || bounded.Count(p => p.Result == ProofPropertyResults.Proved) != Coverage.PropertiesProved)))
+        if (bounded.Any(p => p.Engine != "bfs" || p.Scope is not (null or ProofScopes.Bounded)) ||
+            props.Any(p => !p.IsUnbounded && !p.IsBoundedClaim && p.Kind != "decision"))
+            b.Add("bounded claims require bounded BFS evidence");
+        if (bounded.Count != Coverage.PropertiesChecked ||
+            bounded.Count(p => p.Result == ProofPropertyResults.Proved) != Coverage.PropertiesProved)
             b.Add("property results do not account for every checked property");
+        if (Coverage.VacuousProperties is null || !Coverage.VacuousProperties.Order(StringComparer.Ordinal).SequenceEqual(
+            bounded.Where(p => p.Result == ProofPropertyResults.Vacuous).Select(p => $"{p.Verify}.{p.Name}").Order(StringComparer.Ordinal)))
+            b.Add("inconsistent vacuity evidence; rebuild the certificate");
+        var decisions = props.Where(p => p.Kind == "decision").ToList();
+        if (decisions.Any(p => p.Verify != "" || p.Engine != "decision-interval" || p.Scope is not null) ||
+            decisions.Count(p => p.Name?.EndsWith(".UniversalCompleteness", StringComparison.Ordinal) == true) != Coverage.DecisionsTotal)
+            b.Add("missing or inconsistent universal decision results; rebuild the certificate");
+        var interval = (Engines ?? []).Where(e => e.Name == "decision-interval").ToArray();
+        if ((Coverage.DecisionsTotal > 0 || interval.Length > 0) &&
+            (interval is not [{ Completed: true, Passed: true } run] || run.DecisionsChecked != Coverage.DecisionsProved ||
+             run.DecisionsSkipped != Coverage.DecisionsSkipped))
+            b.Add("missing or inconsistent decision-interval coverage; rebuild the certificate");
         foreach (var e in Engines ?? [])
         {
             if (e.Required && !e.Completed) b.Add($"requested engine '{e.Name}' did not run ({e.Detail})");
             if (e.Completed && !e.Passed) b.Add($"engine '{e.Name}' failed");
             if (e.DecisionsSkipped > 0) b.Add($"engine '{e.Name}' skipped {e.DecisionsSkipped} decision table(s)");
+            if (e.DecisionsSkipped < 0 || e.Name == "z3" && e.Completed && e.DecisionsChecked != Coverage.DecisionsTotal)
+                b.Add($"engine '{e.Name}' has inconsistent decision counts");
         }
         return b.Distinct(StringComparer.Ordinal).ToList();
     }

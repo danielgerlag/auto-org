@@ -41,7 +41,7 @@ decision CheckLimit(amount_usd: Int) -> Verdict by table(unique) {
   when amount_usd <= 0 || amount_usd > 50 => Deny
 }
 ```
-> **Try breaking it.** Change `<= 50` to `< 50` on row 1 and run `aorg verify`. The SMT decision prover catches the uncovered gap at `amount_usd = 50`.
+> **Try breaking it.** Change `<= 50` to `< 50` on row 1 and run `aorg verify`. Static analysis reports `AORG010` for the uncovered input `amount_usd = 50`.
 
 ---
 

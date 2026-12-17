@@ -3,6 +3,14 @@ locals {
 
   is_run      = var.platform == "cloudrun"
   is_vm       = var.platform == "compute"
+  cloudrun_memory_mib = endswith(var.cloudrun_memory, "Gi") ? tonumber(trimsuffix(var.cloudrun_memory, "Gi")) * 1024 : tonumber(trimsuffix(var.cloudrun_memory, "Mi"))
+  cloudrun_memory_bounds = {
+    "1" = { min = 512, max = 4096 }
+    "2" = { min = 512, max = 8192 }
+    "4" = { min = 2048, max = 16384 }
+    "6" = { min = 4096, max = 24576 }
+    "8" = { min = 4096, max = 32768 }
+  }
   org_source  = var.org_file != "" ? var.org_file : var.org_url
   server_mode = var.server_mode != "" ? var.server_mode : (local.org_source == "" ? "api" : "appliance")
   api_mode    = local.server_mode == "api"
@@ -10,8 +18,9 @@ locals {
   use_redis   = var.orleans_provider == "redis"
   need_sql    = var.state_store == "postgres" || var.orleans_provider == "postgres" || local.api_mode
   use_nat     = local.is_vm || var.vpc_egress == "all-traffic"
-  use_https   = var.load_balancer && var.domain != ""
-  foundry     = var.model_provider == "foundry"
+  use_https    = var.load_balancer && var.domain != ""
+  foundry      = var.model_provider == "foundry"
+  vertex       = var.model_provider == "vertex"
   azure_secret = local.foundry && nonsensitive(var.azure_client_secret != "")
 
   # Model provider API keys: environment variable name => Secret Manager secret suffix, for keys that are set.
@@ -24,10 +33,14 @@ locals {
   image = local.ghcr ? "${var.region}-docker.pkg.dev/${var.project_id}/${google_artifact_registry_repository.ghcr[0].repository_id}/${trimprefix(var.image, "ghcr.io/")}" : var.image
 
   org_bundle  = endswith(lower(split("?", local.org_source)[0]), ".orgir.json")
-  org_object  = local.org_bundle ? "org.orgir.json" : "org.aorg"
   org_content = var.org_file != "" ? file(var.org_file) : try(data.http.org[0].response_body, "")
+  # Use the CLI-supplied canonical IR hash when present (independent of certificate issuedAt),
+  # otherwise hash raw org_content directly so direct Terraform runs never trust unverified
+  # certificate metadata or lose JSON numeric types.
+  org_hash   = local.api_mode ? "" : (var.org_hash != "" ? var.org_hash : sha256(local.org_content))
+  org_object = local.org_bundle ? "org-${local.org_hash}.orgir.json" : "org-${local.org_hash}.aorg"
 
-  model_id = var.model_id != "" ? var.model_id : "gpt-5.4-mini"
+  model_id = var.model_id != "" ? var.model_id : (local.vertex ? "gemini-3.5-flash" : "gpt-5.4-mini")
   tiers = [
     "fast-llm", "sales-llm", "legal-llm", "default-llm", "support-llm", "org-llm", "chat-llm", "ops-llm",
     "builder-llm", "reviewer-llm", "coding-frontier", "adversarial-alt-family", "writer-llm", "director-llm",
@@ -41,6 +54,18 @@ locals {
     tiers          = local.tiers
   })
 
+  # Cloud SQL PostgreSQL default max_connections scales with RAM:
+  # db-f1-micro (0.6 GB) allows 25 (~18-20 usable), db-g1-small (1.7 GB) allows 50 (~40-45 usable),
+  # and db-custom-1-3840 (3.75 GB) allows 100 (~90 usable). Auto-sizing keeps a single instance
+  # (and a 2x rolling deploy on db-g1-small+) below usable max_connections so the server sheds
+  # load cleanly with 503 instead of exhausting Cloud SQL connection slots.
+  default_db_max_pool_size = (
+    var.db_tier == "db-f1-micro" ? 12 :
+    var.db_tier == "db-g1-small" ? 20 :
+    24
+  )
+  db_max_pool_size = var.db_max_pool_size > 0 ? var.db_max_pool_size : local.default_db_max_pool_size
+
   # Environment shared by both platforms. Secret values are added per platform.
   server_env = merge(
     {
@@ -53,21 +78,27 @@ locals {
       AORG_ADMIN_PORT = var.enable_admin_port ? "8081" : ""
     },
     local.api_mode ? {} : (local.org_bundle ? {
-      AORG_BUNDLE = "/config/org.orgir.json"
+      AORG_BUNDLE = "/config/${local.org_object}"
       } : {
-      AORG_SPEC = "/config/org.aorg"
+      AORG_SPEC = "/config/${local.org_object}"
     }),
     var.proof_policy != "" ? { AORG_PROOF_POLICY = var.proof_policy } : {},
+    var.mock_tools ? { AORG_MOCK_TOOLS = "true" } : {},
     local.need_sql ? {
-      PG_HOST     = google_sql_database_instance.db[0].private_ip_address
-      PG_DATABASE = var.db_name
-      PG_USER     = var.db_user
+      PG_HOST               = google_sql_database_instance.db[0].private_ip_address
+      PG_DATABASE           = var.db_name
+      PG_USER               = var.db_user
+      AORG_PG_MAX_POOL_SIZE = tostring(local.db_max_pool_size)
     } : {},
     local.use_orleans ? { ORLEANS_PROVIDER = var.orleans_provider } : {},
     local.foundry ? {
       FOUNDRY_ENDPOINT = var.foundry_endpoint
       AZURE_TENANT_ID  = var.azure_tenant_id
       AZURE_CLIENT_ID  = var.azure_client_id
+    } : {},
+    local.vertex ? {
+      GOOGLE_CLOUD_PROJECT  = var.project_id
+      GOOGLE_CLOUD_LOCATION = var.vertex_location
     } : {},
   )
 
@@ -124,6 +155,10 @@ resource "terraform_data" "checks" {
       condition     = !(local.is_run && var.cpu_architecture == "ARM64")
       error_message = "Cloud Run runs x86_64 only. Use platform=compute for ARM64."
     }
+    precondition {
+      condition     = !local.is_run || (local.cloudrun_memory_mib >= local.cloudrun_memory_bounds[var.cloudrun_cpu].min && local.cloudrun_memory_mib <= local.cloudrun_memory_bounds[var.cloudrun_cpu].max)
+      error_message = "cloudrun_memory (${var.cloudrun_memory}) is out of range for cloudrun_cpu=${var.cloudrun_cpu} on Cloud Run Gen2 (allowed: ${local.cloudrun_memory_bounds[var.cloudrun_cpu].min}Mi to ${local.cloudrun_memory_bounds[var.cloudrun_cpu].max / 1024}Gi)."
+    }
   }
 }
 
@@ -143,6 +178,7 @@ resource "google_project_service" "apis" {
     local.is_run ? ["run.googleapis.com"] : ["logging.googleapis.com"],
     local.need_sql ? ["sqladmin.googleapis.com", "servicenetworking.googleapis.com"] : [],
     local.use_redis ? ["redis.googleapis.com", "servicenetworking.googleapis.com"] : [],
+    local.vertex ? ["aiplatform.googleapis.com"] : [],
   ))
   service            = each.value
   disable_on_destroy = false
@@ -186,4 +222,12 @@ resource "google_service_account" "runtime" {
   account_id   = "${var.name}-run"
   display_name = "aorg-server runtime (${var.name})"
   depends_on   = [google_project_service.apis]
+}
+
+resource "google_project_iam_member" "runtime_vertex" {
+  count      = local.vertex ? 1 : 0
+  project    = var.project_id
+  role       = "roles/aiplatform.user"
+  member     = "serviceAccount:${google_service_account.runtime.email}"
+  depends_on = [google_project_service.apis]
 }

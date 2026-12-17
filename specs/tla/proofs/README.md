@@ -4,6 +4,7 @@ These TLA+ modules prove the rules that auto-org's verification engines rely on.
 
 | Module | Obligations | Proves |
 | :--- | ---: | :--- |
+| `NumericPartition.tla` | 166 | Scalar comparison cells preserve every attainable set of matching rows |
 | `PerKeyInduction.tla` | 91 | Per-key induction, including reentrant turns, is sound for every interleaving |
 | `AssumeGuarantee.tla` | 94 | Circular assume/guarantee contracts are sound under the prover's conditions |
 | `PartialOrderReduction.tla` | 330 | Ample sets per correlation key preserve safety verdicts |
@@ -26,6 +27,24 @@ TLAPM=/path/to/tlapm TLAPM_THREADS=8 scripts/check_tla_proofs.sh
 The script fails if any obligation is unproved. On Windows, run it from WSL. A full run takes about four minutes on four threads. The `tlaps-proofs` CI job runs it whenever this folder changes.
 
 ## Theorem by theorem
+
+### Scalar comparison cells
+
+`NumericPartition.Complete` in `src/core/AutoOrg.Core/NumericPartition.cs` fills a possibly clipped interval of finite `double` values. `NumericPartition.tla` models any finite total order by consecutive ranks, with the two signed zeros at one rank. `Completeness` gives each input **one** in-range sample agreeing on **all** supported conditions simultaneously. `RowPatterns` proves equality of the sets of attainable matching-row sets, keeping distinct row indices even for identical guards. Thus neither gaps (no matches) nor overlaps (multiple matches) are lost or invented for those guards.
+
+| Proof step | Implementation |
+| :--- | :--- |
+| `Bounds`, `Edges`, `Starts` | `Split` starts at the domain minimum and keeps in-range thresholds, their successors, and, when equality is enabled, the first equal value and the successor of the last equal value. The successor of the largest rank falls outside the domain. |
+| `Cover`, `StartsOwnCell`, `FillWorks` | Induction finds the last start at or before each rank. Each cell contains its own start. `Fill` keeps existing samples and adds a point only to an empty cell. `Choice` requires only that a selection from a nonempty set belongs to it. |
+| `EdgeTest`, `OrderTests`, `EqualityTests` | Crossing an edge within a cell is impossible. This fixes `<`, `<=`, `>`, `>=` at each threshold and `==`, `!=` for each supplied equality band. Reverse the order operator for a threshold on the left. |
+| `Generated`, `Lift` | Conditions are sets of satisfying ranks. The least family containing the atoms and Boolean constants is closed under `!`, `&&`, `\|\|`, `implies`. Agreement on a cell is separately proved closed under these operations. |
+
+`DecisionTableAnalysis.Check` in `src/core/AutoOrg.Core/DecisionTableAnalysis.cs` collects literal and tunable endpoint cuts in `Scan`. `Floats` seeds them and zero, then calls `Complete`. The theorem applies to **one** scalar with the other inputs fixed: tests independent of it are Boolean constants. For fixed threshold guards, apply it one coordinate at a time to the product enumerated by `Visit`. This application is not a mechanization of the table analyzer.
+
+What stays trusted:
+
+- `Bands` assumes `Equal(x,c)` holds exactly on the supplied inclusive interval. It does not assume cell coverage or comparison agreement. `EqualityEdge` must find both true endpoints of `ExprEvaluator.ValuesEqual` (`abs(x - c) < 1e-9` with binary64 subtraction), not just round `c +/- 1e-9`. Monotonicity on either side, the bit/rank conversion, successor/predecessor operations, and `Fill`'s rounding and clamping are implementation obligations. `tests/AutoOrg.Tests/NumericPartitionTests.cs` checks runtime comparison vectors on short exhaustive windows and adjacent transition pairs, plus a gap and overlap near zero.
+- Finding all required cuts, translating expressions, `Integers`, and `Matches`' reduction of independent tunable occurrences to extrema are not proved. In particular, endpoint cuts do not by themselves represent comparisons against every fixed interior override. Neither the C# code nor general `ValueDomains` derivation is verified by this theorem.
 
 ### Per-key induction (`aorg prove`)
 
@@ -137,7 +156,7 @@ The models follow the TLA+ that `TlaEmitter` produces. That module flips `stepPa
 Assumptions:
 
 - The BFS completed (no `StateLimitExceeded`), so the graph is finite.
-- The BFS and `TlaEmitter`'s `Fairness` have the same fairness classes: one per handler, drop, agent, role and world input.
+- On the shared fragment, BFS and `TlaEmitter` use the same classes: one per handler, drop, agent, role and fair world declaration. Optional inputs and timer losses are unlabelled by a fair class. BFS-only per-key message fairness uses concrete labels without symmetry; the emitter rejects it.
 - P is a state predicate.
 
 ## Related model-checked spec
@@ -156,5 +175,5 @@ It runs with interleaved turns, concurrent redeliveries, turns with two suspensi
 
 - The step from C# to model. Each assumption names the code that establishes it, but the C# isn't verified against the model.
 - The SMT encoding itself, meaning that `SymbolicEncoder` encodes handler semantics faithfully. The differential fuzzers (`InductionDifferentialFuzzTests`, `EngineDifferentialFuzzTests`) test it against the runtime kernel instead.
-- Derived value domains (`ValueDomains`). These are tested by the brute-force TLC oracle and the random runtime walker in the engine-differential fuzzer, not proven.
+- General domain derivation (`ValueDomains`), beyond the scalar partition rule above. The brute-force TLC oracle and the random runtime walker test it in the engine-differential fuzzer.
 - The solver, `tlapm` and TLC themselves, and hash collisions.

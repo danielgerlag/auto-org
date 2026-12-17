@@ -13,8 +13,9 @@ internal static class AletheProof
             File.WriteAllBytes(Path.Combine(temp.FullName, "query.smt2"), problem);
             if (supplied is null)
             {
+                // With simplification disabled cvc5 1.5 emits a double-negation hole for guarded aborts.
                 var output = Run("cvc5", temp, timeoutMs, "--lang=smt2", "--produce-proofs", "--dump-proofs",
-                    "--proof-format-mode=alethe", "--proof-alethe-res-pivots", "--simplification=none", "query.smt2")
+                    "--proof-format-mode=alethe", "--proof-alethe-res-pivots", "--simplification=batch", "query.smt2")
                     .ReplaceLineEndings("\n");
                 // cvc5 wraps the sequence of Alethe commands in a list; Carcara expects the commands alone.
                 if (!output.StartsWith("unsat\n(\n", StringComparison.Ordinal) || !output.EndsWith("\n)", StringComparison.Ordinal))

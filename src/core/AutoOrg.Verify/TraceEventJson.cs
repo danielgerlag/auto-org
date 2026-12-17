@@ -32,7 +32,7 @@ public static class TraceEventJson
             ["message"] = WriteMessage(w.Message)
         },
         ActorTurnEvent t => WriteTurn("actor_turn", t.Actor, t.Key, t.Message, t.Effects, t.Outcome),
-        ActorResumeEvent r => WriteTurn("actor_resume", r.Actor, r.Key, r.Message, r.Effects, r.Outcome),
+        ActorResumeEvent r => WriteTurn("actor_resume", r.Actor, r.Key, r.Message, r.Effects, r.Outcome, r.SuspendedIndex),
         TickEvent k => new JsonObject
         {
             ["type"] = "tick",
@@ -84,7 +84,8 @@ public static class TraceEventJson
         {
             "world_input" => new WorldInputEvent(S("externalName"), ReadMessage(o["message"])),
             "actor_turn" => new ActorTurnEvent(S("actor"), S("key"), ReadMessage(o["message"]), ReadEffects(o["effects"]), ReadOutcome(S("outcome"))),
-            "actor_resume" => new ActorResumeEvent(S("actor"), S("key"), ReadMessage(o["message"]), ReadEffects(o["effects"]), ReadOutcome(S("outcome"))),
+            "actor_resume" => new ActorResumeEvent(S("actor"), S("key"), ReadMessage(o["message"]), ReadEffects(o["effects"]), ReadOutcome(S("outcome")))
+                { SuspendedIndex = o["suspendedIndex"]?.GetValue<int>() },
             "tick" => new TickEvent(S("actor"), S("key"), S("name"),
                 o["isReminder"]?.GetValue<bool>() ?? false, o["lost"]?.GetValue<bool>() ?? false,
                 ReadEffects(o["effects"]), ReadOutcome(S("outcome"))),
@@ -98,15 +99,20 @@ public static class TraceEventJson
         };
     }
 
-    private static JsonObject WriteTurn(string type, string actor, string key, TraceMessage msg, IReadOnlyList<EffectResult> effects, TurnOutcome outcome) => new()
+    private static JsonObject WriteTurn(string type, string actor, string key, TraceMessage msg, IReadOnlyList<EffectResult> effects, TurnOutcome outcome, int? suspendedIndex = null)
     {
-        ["type"] = type,
-        ["actor"] = actor,
-        ["key"] = key,
-        ["message"] = WriteMessage(msg),
-        ["effects"] = WriteEffects(effects),
-        ["outcome"] = outcome.ToString()
-    };
+        var turn = new JsonObject
+        {
+            ["type"] = type,
+            ["actor"] = actor,
+            ["key"] = key,
+            ["message"] = WriteMessage(msg),
+            ["effects"] = WriteEffects(effects),
+            ["outcome"] = outcome.ToString()
+        };
+        if (suspendedIndex is not null) turn["suspendedIndex"] = suspendedIndex;
+        return turn;
+    }
 
     private static JsonObject WriteMessage(TraceMessage m) => new()
     {

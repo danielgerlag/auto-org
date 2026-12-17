@@ -118,7 +118,6 @@ public static class RandomRuntimeWalker
         private readonly HashSet<string> _escalated = new(StringComparer.Ordinal);
         private readonly List<OrgEnvelope> _mailbox = [];
         private readonly Dictionary<(int, string), int> _firedPerKey = [];
-        private readonly HashSet<string> _firedPayloads = new(StringComparer.Ordinal);
         private readonly List<string> _trace = [];
         // Reentrant turns parked at a pre-commit effect (at most two, like the checkers), resumed later on the latest state.
         private readonly List<(OrgStepKernel.TurnSession Session, NeedPreCommitEffect Need, string Label)> _parked = [];
@@ -176,7 +175,7 @@ public static class RandomRuntimeWalker
             var payload = msg.Fields.ToDictionary(f => f.Name, f => PayloadValue(msg, f, f.Name == keyField, ext.TargetActor), StringComparer.Ordinal);
             var key = target is not null
                 ? OrgStepKernel.ResolveEntityKey(target, payload)
-                : string.Join(",", msg.Fields.Where(f => f.TypeName == "Id").Select(f => payload[f.Name]?.ToString() ?? ""));
+                : System.Text.Json.JsonSerializer.Serialize(msg.Fields.Where(f => f.TypeName == "Id").Select(f => payload[f.Name]?.ToString() ?? ""));
             // The runtime boundary rejects a payload its declared types can't hold (e.g. an Int beyond int32): no input.
             try { payload = OrgValueTypes.CoercePayload(payload, msg); }
             catch (OrgValueTypeException ex)
@@ -184,9 +183,10 @@ public static class RandomRuntimeWalker
                 _trace.Add($"ingress rejects {ext.MsgType}({FormatPayload(payload)}): {ex.Message}");
                 return;
             }
-            var fp = $"{ei}|{string.Join(";", payload.Select(kv => $"{kv.Key}={Format(kv.Value)}"))}";
-            if (_firedPerKey.GetValueOrDefault((ei, key)) >= m.MaxWorldPerKey || !_firedPayloads.Add(fp)) return;
-            _firedPerKey[(ei, key)] = _firedPerKey.GetValueOrDefault((ei, key)) + 1;
+            // Equal payloads are fresh inputs, not retries of the same envelope.
+            var fired = _firedPerKey.GetValueOrDefault((ei, key));
+            if (fired >= m.MaxWorldPerKey) return;
+            _firedPerKey[(ei, key)] = fired + 1;
             _mailbox.Add(new OrgEnvelope($"e{++_envelopes}", "walk", ext.ExternalName, ext.TargetActor, ext.MsgType, payload));
             _trace.Add($"world {ext.ExternalName}: {ext.MsgType}({FormatPayload(payload)}) -> {ext.TargetActor}");
         }
@@ -395,10 +395,12 @@ public static class RandomRuntimeWalker
                     else
                     {
                         for (int i = 0; i < 24; i++) candidates.Add(RandomValue(decl.ReturnType, decl.Name));
-                        if (decl.ReturnType is "Int" or "Float")
+                        if (decl.ReturnType is "Int" or "Int64" or "Float" or "Double" or "Decimal")
                             foreach (var arg in ee.NamedArgs.Values.Where(a => a is not null && ExprEvaluator.IsNumeric(a)))
                                 for (int d = -3; d <= 3; d++)
-                                    candidates.Add(decl.ReturnType == "Int" ? (int)(ExprEvaluator.ToDouble(arg) + d) : ExprEvaluator.ToDouble(arg) + d * 0.01);
+                                    candidates.Add(decl.ReturnType is "Int" or "Int64"
+                                        ? OrgValueTypes.Coerce(Math.Round(ExprEvaluator.ToDouble(arg)) + d, decl.ReturnType)
+                                        : ExprEvaluator.ToDouble(arg) + d * 0.01);
                     }
                     var ok = candidates.Where(v =>
                     {
@@ -458,13 +460,21 @@ public static class RandomRuntimeWalker
                     return ids[rng.Next(ids.Count)].ToString();
                 }
                 case "Int":
+                case "Int64":
                 {
                     if (r < 0.3) return rng.Next(-3, 4);
-                    if (r < 0.7 && m.NumPool.Count > 0) return (int)Math.Round(m.NumPool[rng.Next(m.NumPool.Count)]) + rng.Next(-2, 3);
+                    if (r < 0.7 && m.NumPool.Count > 0)
+                    {
+                        var near = Math.Round(m.NumPool[rng.Next(m.NumPool.Count)]) + rng.Next(-2, 3);
+                        if (type == "Int64" && near >= long.MinValue && near < (double)long.MaxValue) return (long)near;
+                        return (int)Math.Clamp(near, int.MinValue, int.MaxValue);
+                    }
                     if (r < 0.85) return rng.Next(-30, 31);
                     return rng.Next(-500, 501);
                 }
                 case "Float":
+                case "Double":
+                case "Decimal":
                 {
                     if (r < 0.5 && m.NumPool.Count > 0)
                         return Math.Round(m.NumPool[rng.Next(m.NumPool.Count)] + (rng.Next(5) - 2) * 0.005, 4);

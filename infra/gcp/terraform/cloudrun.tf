@@ -4,13 +4,16 @@
 # on every change to the service template.
 resource "terraform_data" "single_writer" {
   input = local.is_run && var.state_store == "gcs" ? sha256(jsonencode({
-    image   = local.image
-    env     = local.server_env
-    secrets = local.server_secrets
-    hash    = local.config_hash
-    egress  = var.vpc_egress
-    timeout = var.lb_timeout_sec
-    ingress = var.load_balancer
+    image       = local.image
+    env         = local.server_env
+    secrets     = local.server_secrets
+    hash        = local.config_hash
+    egress      = var.vpc_egress
+    timeout     = var.lb_timeout_sec
+    ingress     = var.load_balancer
+    cpu         = var.cloudrun_cpu
+    memory      = var.cloudrun_memory
+    concurrency = var.cloudrun_concurrency
   })) : ""
 }
 
@@ -27,7 +30,7 @@ resource "google_cloud_run_v2_service" "server" {
     service_account                  = google_service_account.runtime.email
     execution_environment            = "EXECUTION_ENVIRONMENT_GEN2"
     timeout                          = "${var.lb_timeout_sec}s"
-    max_instance_request_concurrency = 80
+    max_instance_request_concurrency = var.cloudrun_concurrency
 
     scaling {
       min_instance_count = var.state_store == "gcs" ? 1 : var.instance_count
@@ -52,8 +55,8 @@ resource "google_cloud_run_v2_service" "server" {
 
       resources {
         limits = {
-          cpu    = "1"
-          memory = "1Gi"
+          cpu    = var.cloudrun_cpu
+          memory = var.cloudrun_memory
         }
         # Reminders and background delivery run between requests.
         cpu_idle          = false
@@ -154,5 +157,6 @@ resource "google_cloud_run_v2_service" "server" {
     google_storage_bucket_object.org,
     google_sql_user.aorg,
     google_sql_database.aorg,
+    google_project_iam_member.runtime_vertex,
   ]
 }

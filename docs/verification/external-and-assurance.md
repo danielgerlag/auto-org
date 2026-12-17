@@ -97,6 +97,8 @@ cd src/langgraph && .venv/bin/pytest -v
 AORG_FUZZ_SEEDS=1000 dotnet test tests/AutoOrg.Tests --filter FullyQualifiedName~EngineDifferentialFuzzTests.EnvironmentSeeds
 ```
 
+`Unrepresentable` records an expected TLA+ exactness or integer-range refusal separately from `Agree`. Neither this nor a state-budget `Skipped` result is evidence of agreement between engines. A conflicting verdict or a failed runtime replay still counts as `Disagree`.
+
 TLC explores the same derived value domains as the BFS checker, so agreement between them can't reveal a domain that skips a reachable violation. Many generated specs therefore carry a *domain probe*: a condition built from constructs whose domains are easy to get wrong (two values compared with an offset, `size`/`len`/`count`, `abs`, a judge output compared with a state field, a tight extern `ensures`, Bool/enum/Hash bounds). When BFS passes a spec, `RandomRuntimeWalker` runs random concrete executions on `OrgStepKernel` with values drawn independently of the derived domains (the spec's literals and their neighbours, small and large numbers, strings of many lengths) while staying inside the verified scope; none of them may break an invariant. Walks resolve decisions with each `tunable` fixed at one of its envelope points, charge pre-commit and irreversible tool spend (so `correlation_cost` invariants are checked too), follow guard-blocked turns, and park reentrant turns at a pre-commit effect to resume them later rebased onto the latest state. Under `AutoDomains: {false}` they draw explicitly bounded payload fields from their bounds only. Generated specs may also carry a TLA+ *parity block* (`SpecFuzzer.ParityBlock`): an actor keyed by a `Str` field mixing `Int`/`Float` arithmetic, table decisions with tunables, `utility` scores, string operations, large `Float` values, irreversible spend before a guard, and reentrant set updates. A *type probe* (`SpecFuzzer.TypeProbe`) adds value-representation cases: `Float` regions narrower than a micro-unit, string literals equal to the domains' placeholder names, an `Int` emitted into a `Float` field, and an `Int` bound beyond int32. BFS and TLC must agree on every construct; the only TLC result accepted without a verdict is its refusal (an exactness or 32-bit range error) of a type probe whose values TLA+ can't represent. Walks also send `Int` payloads beyond int32 now and then, which the runtime boundary must reject.
 
 #### Brute-force TLC oracle
@@ -145,6 +147,7 @@ The fuzzers above test the engines against each other and against the runtime. T
 
 | Rule | Used by | Theorem |
 | :--- | :--- | :--- |
+| Given exact threshold and equality-band boundaries, sampling each scalar cell preserves all matching-row patterns for Boolean combinations of those comparisons | `NumericPartition.Complete` in `DecisionTableAnalysis.Floats` | `NumericPartition.Completeness`, `NumericPartition.RowPatterns` |
 | Per-key induction: if every turn, split at its suspension points and resumed on an arbitrary invariant state with its writes rebased, preserves `Inv`, every interleaving does | `aorg prove` | `PerKeyInduction.Soundness`, plus `RebaseIdempotent`, `RebaseFrame` and `RebaseNoLostAdd` for `TurnSession.RebaseState` |
 | Circular assume/guarantee, under exactly the prover's gate (every allowed sender is an actor or agent of a peer domain exporting the message), agent check and discharge | `aorg prove` | `AssumeGuarantee.Soundness` |
 | Ample sets per correlation key (safety only, pending-count-neutral steps only, cycle proviso) preserve verdicts | BFS checker | `PartialOrderReduction.VerdictPreserved` |
@@ -157,6 +160,6 @@ What remains trusted:
 
 - **The step from C# to model.** Each assumption names the code that establishes it, for example `Select`'s checks for partial-order reduction or `SymmetricIds`' syntactic checks for symmetry. The C# itself is not proven to meet them.
 - **The symbolic encoding.** That `SymbolicEncoder` encodes handler semantics faithfully is tested by prover soundness fuzzing, not proven.
-- **Derived value domains.** `ValueDomains` is tested by the random runtime walker and the brute-force TLC oracle, not proven. A proof of the region-coverage argument behind it is not attempted.
+- **Derived value domains.** The scalar proof covers one finite ordered interval with supplied cuts. It does not prove cut discovery, binary64 equality-boundary computation, integer sampling, tunable optimization or `ValueDomains` as a whole. The random runtime walker and the brute-force TLC oracle test domain derivation independently.
 - **Runtime facts the contracts rest on.** Sender names are authentic, agents emit only their declared routes, and payloads carry values of their declared types.
 - **The tools themselves.** The SMT solver, TLC and `tlapm` are trusted, and 128-bit state fingerprints are assumed not to collide.

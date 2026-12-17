@@ -48,7 +48,7 @@ public sealed record EngineVerdict(bool Passed, string? Kind, string? Property, 
     }
 }
 
-public enum FuzzOutcome { Rejected, Skipped, Agree, Disagree }
+public enum FuzzOutcome { Rejected, Skipped, Unrepresentable, Agree, Disagree }
 
 public sealed record FuzzCaseResult(
     int Seed,
@@ -100,6 +100,13 @@ public static class EngineDifferentialHarness
         {
             spec = AorgParser.Parse(fuzz.Source);
             var errors = StaticAnalyzer.Analyze(spec).Where(d => d.Severity == "ERROR").ToList();
+            // Keep exercising runtime/backend hit-policy violations on deliberately invalid unique tables.
+            if (fuzz.ExpectedError is { } expected)
+            {
+                if (errors.FirstOrDefault(d => d.Code == expected) is not { } probe)
+                    return new(fuzz.Seed, FuzzOutcome.Disagree, fuzz.Features, $"static: missing expected {expected}");
+                errors.Remove(probe);
+            }
             if (errors.Count > 0)
                 return new(fuzz.Seed, FuzzOutcome.Rejected, fuzz.Features, $"static: {errors[0].Code} {errors[0].Message}");
         }
@@ -127,6 +134,18 @@ public static class EngineDifferentialHarness
 
         EngineVerdict? tlc = null;
         EngineVerdict? tlcTyped = null;
+        bool refused = false;
+        bool ExpectedRefusal(string? detail)
+        {
+            // A fine scale is representable alone, but may put a utility weight or large float out of range.
+            bool scaledOutOfRange = fuzz.Features.HasFlag(FuzzFeature.SubMilliGap)
+                && (fuzz.Features & (FuzzFeature.Utility | FuzzFeature.FloatRange)) != 0
+                && detail?.Contains("outside TLC's 32-bit integers", StringComparison.Ordinal) == true;
+            if (!scaledOutOfRange && ((fuzz.Features & SpecFuzzer.TypeProbe.TlaUnrepresentable) == 0 || !IsRepresentationRefusal(detail)))
+                return false;
+            refused = true;
+            return true;
+        }
         try
         {
             var typedTla = SymbolicBackends.EmitTypedTlaModule(spec, verify);
@@ -136,8 +155,8 @@ public static class EngineDifferentialHarness
         }
         catch (TlaEmitException ex)
         {
-            if ((fuzz.Features & SpecFuzzer.TypeProbe.TlaUnrepresentable) == 0 || !IsRepresentationRefusal(ex.Message))
-                problems.Add($"Snowcat-typed emitter failed: {ex.Message}");
+            if (ExpectedRefusal(ex.Message)) notes.Add($"Snowcat-typed representation refusal: {ex.Message}");
+            else problems.Add($"Snowcat-typed emitter failed: {ex.Message}");
         }
 
         if (runTlc)
@@ -147,7 +166,7 @@ public static class EngineDifferentialHarness
             try
             {
                 tlc = Tlc(fuzz.Source, workDir, snowcatTyped: false);
-                if (tlc.Kind == "TlcError" && (fuzz.Features & SpecFuzzer.TypeProbe.TlaUnrepresentable) != 0 && IsRepresentationRefusal(tlc.Property))
+                if (tlc.Kind == "TlcError" && ExpectedRefusal(tlc.Property))
                     notes.Add($"TLA+ cannot represent this spec's values exactly (BFS {reference}): {tlc.Property}");
                 else if (!SameVerdict(reference, tlc, depth)
                     && ExplainOrderDifference(fuzz.Source, reference, tlc, src => Bfs(src, unreducedLeg: depth), src => Tlc(src, workDir, snowcatTyped: false), depth) is null)
@@ -163,7 +182,7 @@ public static class EngineDifferentialHarness
             try
             {
                 tlcTyped = Tlc(fuzz.Source, workDir, snowcatTyped: true);
-                if (tlcTyped.Kind == "TlcError" && (fuzz.Features & SpecFuzzer.TypeProbe.TlaUnrepresentable) != 0 && IsRepresentationRefusal(tlcTyped.Property))
+                if (tlcTyped.Kind == "TlcError" && ExpectedRefusal(tlcTyped.Property))
                     notes.Add($"Typed TLA+ cannot represent this spec's values exactly (BFS {reference}): {tlcTyped.Property}");
                 else if (!SameVerdict(reference, tlcTyped, depth)
                     && ExplainOrderDifference(fuzz.Source, reference, tlcTyped, src => Bfs(src, unreducedLeg: depth), src => Tlc(src, workDir, snowcatTyped: true), depth) is null)
@@ -197,7 +216,21 @@ public static class EngineDifferentialHarness
         }
 
         string? replay = null;
-        if (runReplay && bfsReport.FailureKind == "SafetyInvariant")
+        if (runReplay && fuzz.ExpectedError is { } code && bfsReport.FailureKind is "SafetyInvariant" or "ContractViolation")
+        {
+            // Invalid tables can still be model checked, but the runtime must refuse to load them.
+            var scenario = CounterexampleScenario.FromReport(bfsReport, spec.Name, null, fuzz.Source);
+            try
+            {
+                await CounterexampleReplayer.ReplayAsync(spec, scenario);
+                problems.Add($"runtime accepted a table rejected by {code}");
+            }
+            catch (OrgBundleIntegrityException ex) when (ex.Message.Contains(code, StringComparison.Ordinal))
+            {
+                replay = $"Rejected({code})";
+            }
+        }
+        else if (runReplay && bfsReport.FailureKind == "SafetyInvariant")
         {
             var scenario = CounterexampleScenario.FromReport(bfsReport, spec.Name, null, fuzz.Source);
             var result = await CounterexampleReplayer.ReplayAsync(spec, scenario);
@@ -218,7 +251,8 @@ public static class EngineDifferentialHarness
             }
         }
 
-        return new(fuzz.Seed, problems.Count == 0 ? FuzzOutcome.Agree : FuzzOutcome.Disagree, fuzz.Features,
+        var outcome = problems.Count > 0 ? FuzzOutcome.Disagree : refused ? FuzzOutcome.Unrepresentable : FuzzOutcome.Agree;
+        return new(fuzz.Seed, outcome, fuzz.Features,
             string.Join("\n", problems.Concat(notes)), bfs, unreduced, tlc, replay, bfsReport.ExploredStates, walk, oracle, tlcTyped);
     }
 

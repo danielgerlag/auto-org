@@ -75,7 +75,7 @@ aorg verify examples/learning-curve/01-hello-actor.aorg
 
 > **Try breaking it (instant "aha!"):** Open `examples/learning-curve/01-hello-actor.aorg`, change `<= 50` to `< 50` in `CheckLimit`, and run `aorg verify` again. The verifier immediately fails with the exact uncovered value:
 > ```aorg-output
-> [SMT]    CheckLimit.UniversalCompleteness: COUNTEREXAMPLE (amount_usd=50)
+> [ERROR] AORG010: Decision 'CheckLimit' (unique) is incomplete: 0 rows match input (amount_usd=50).
 > ```
 > Revert the line before continuing.
 

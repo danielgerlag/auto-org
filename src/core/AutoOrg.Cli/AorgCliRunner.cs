@@ -175,7 +175,7 @@ public static class AorgCliRunner
         w.WriteLine(Cmd("verify", "<spec.aorg> [--emit-tla <dir>] [--emit-test <dir>] [--backend bfs|tlc|apalache|z3|induction] [--trace-json <file>] [--mutate]"));
         w.WriteLine(Cmd("mutate", "<spec.aorg> [--verify <Name>] [--operators <ops>] [--json] [--allow-survivors]"));
         w.WriteLine("      Static/taint checks, tunable interval proofs, domain composition, and model checking.");
-        w.WriteLine(Cmd("prove", "<spec.aorg> [--depth N] [--no-strengthen] [--propose-cmd \"<cmd>\"] [--json]"));
+        w.WriteLine(Cmd("prove", "<spec.aorg> [--depth N] [--no-strengthen] [--learn-clauses] [--propose-cmd \"<cmd>\"] [--json]"));
         w.WriteLine("      Unbounded SMT proofs: inductive actor invariants + assume/guarantee contracts, with CTIs and lemmas.");
         w.WriteLine(Cmd("discover", "<spec.aorg> [--max-states N] [--json]"));
         w.WriteLine("      Suggest checked actor invariants and flag gaps in irreversible effect contracts.");
@@ -361,7 +361,7 @@ public static class AorgCliRunner
     {
         if (args.Length < 1) { stderr.WriteLine("Usage: aorg verify <spec.aorg> [--emit-tla <dir>] [--emit-test <dir>] [--backend bfs|tlc|apalache|z3|induction] [--fail-on-vacuity] [--show-domains] [--trace-json <file>] [--mutate]"); return 1; }
         var backend = (GetOption(args, "--backend") ?? "bfs").ToLowerInvariant();
-        if ((backend != "induction" || args.Contains("--mutate")) && args.Any(a => a is "--emit-smt" or "--check-smt" or "--alethe"))
+        if ((backend != "induction" || args.Contains("--mutate")) && ProveCommand.HasArtifactOptions(args))
             throw new ArgumentException("SMT artifacts require aorg prove or aorg verify --backend induction without --mutate.");
         if (args.Contains("--mutate"))
             return AorgMutateCommand.Run(args.Where(a => a != "--mutate").ToArray(), stdout, stderr, t, et, verifying: true);
@@ -412,9 +412,11 @@ public static class AorgCliRunner
 
         foreach (var dp in assured is null ? DecisionIntervalProver.VerifyAll(spec) : [])
         {
-            var outcome = dp.Proved ? t.Pass("PROVED") : t.Fail($"COUNTEREXAMPLE {dp.Counterexample}");
+            var outcome = dp.Proved ? t.Pass("PROVED") + (dp.ProofDetail is null ? "" : $" ({dp.ProofDetail})")
+                : dp.SkipReason is { } reason ? t.Warn($"SKIPPED (bounded only): {reason}")
+                : t.Fail($"COUNTEREXAMPLE {dp.Counterexample}");
             stdout.WriteLine($"{t.Cyan("[SMT]")}    {dp.DecisionName}.{dp.PropertyName}: {outcome}");
-            if (!dp.Proved) return 1;
+            if (dp.Failed) return 1;
         }
 
         foreach (var v in spec.Verifications)
@@ -484,7 +486,7 @@ public static class AorgCliRunner
                 catch (TlaEmitException ex)
                 {
                     stdout.WriteLine($"{t.Cyan("[TLA+]")}   {t.Warn("not emitted")}: {ex.Message}");
-                    if (rep.Passed && (v.HasMonitors || v.ConservationClaims.Count > 0 ||
+                    if (rep.Passed && (v.HasMonitors || v.FairDeliveryPerKey || v.ConservationClaims.Count > 0 ||
                         spec.Verifications.Any(s => s.EffectList.Count > 0))) return 1;
                 }
             }
@@ -562,7 +564,8 @@ public static class AorgCliRunner
             else if (backend == "z3")
             {
                 var z3 = await t.RunWithSpinnerAsync($"Running Z3 symbolic check on {v.Name}...", () => Task.Run(() => SymbolicBackends.RunZ3Symbolic(spec, v)));
-                stdout.WriteLine($"{t.Cyan("[Z3]")}     {v.Name}: {(z3.Passed ? t.Pass() : t.Fail())} {t.Dim($"({z3.Summary}, {z3.ElapsedMs}ms)")}");
+                var verdict = !z3.Passed ? t.Fail() : z3.DecisionsSkipped > 0 ? t.Warn("INCOMPLETE") : t.Pass();
+                stdout.WriteLine($"{t.Cyan("[Z3]")}     {v.Name}: {verdict} {t.Dim($"({z3.Summary}, {z3.ElapsedMs}ms)")}");
                 if (!z3.Passed)
                 {
                     stderr.WriteLine($"{et.Fail("Z3 FAIL:")} {z3.Summary}");
@@ -582,7 +585,7 @@ public static class AorgCliRunner
             foreach (var failure in assured.Failures) stderr.WriteLine(et.Fail(failure));
             if (!assured.Passed) return 1;
         }
-        if (backend == "induction" && (assured is null || args.Any(a => a is "--emit-smt" or "--check-smt" or "--alethe")))
+        if (backend == "induction" && (assured is null || ProveCommand.HasArtifactOptions(args)))
         {
             stdout.WriteLine(t.Dim("  Running unbounded inductive proofs..."));
             if (ProveCommand.Run(spec, args, GetOption, stdout, stderr, t, et, json: false) != 0)
@@ -1125,6 +1128,14 @@ public static class AorgCliRunner
                 $"Rejected (pass --auto-approve or use `aorg viz` for interactive approval)"));
     }
 
+    private static bool CheckDecisions(OrgSpec spec, TextWriter stderr)
+    {
+        var results = DecisionIntervalProver.VerifyAll(spec);
+        foreach (var r in results.Where(r => !r.Proved))
+            stderr.WriteLine($"[SMT] {r.DecisionName}.{r.PropertyName}: {(r.Failed ? "FAIL" : "SKIPPED")} ({r.SkipReason ?? r.Counterexample})");
+        return !results.Any(r => r.Failed);
+    }
+
     private static async Task<int> CmdRunAsync(string[] args, TextWriter stdout, TextWriter stderr, CancellationToken ct)
     {
         if (args.Length < 1) { stderr.WriteLine("Usage: aorg run <spec.aorg> [--bindings <aorg.dev.toml>] [--tools-assembly <path.dll>] [--opt k=v] [--mock-tools] [--auto-approve]"); return 1; }
@@ -1143,13 +1154,7 @@ public static class AorgCliRunner
             foreach (var d in diags) stderr.WriteLine($"[{d.Severity}] {d.Code}: {d.Message}");
             return 1;
         }
-        var intervalRes = DecisionIntervalProver.VerifyAll(spec);
-        if (intervalRes.Any(r => !r.Proved))
-        {
-            foreach (var r in intervalRes.Where(r => !r.Proved))
-                stderr.WriteLine($"[SMT] {r.DecisionName}.{r.PropertyName}: FAIL ({r.Counterexample})");
-            return 1;
-        }
+        if (!CheckDecisions(spec, stderr)) return 1;
 
         VerificationReport? proof = null;
         foreach (var v in spec.Verifications)
@@ -1220,13 +1225,7 @@ public static class AorgCliRunner
             foreach (var d in diags) stderr.WriteLine($"[{d.Severity}] {d.Code}: {d.Message}");
             return 1;
         }
-        var intervalRes = DecisionIntervalProver.VerifyAll(spec);
-        if (intervalRes.Any(r => !r.Proved))
-        {
-            foreach (var r in intervalRes.Where(r => !r.Proved))
-                stderr.WriteLine($"[SMT] {r.DecisionName}.{r.PropertyName}: FAIL ({r.Counterexample})");
-            return 1;
-        }
+        if (!CheckDecisions(spec, stderr)) return 1;
         VerificationReport? proof = null;
         foreach (var v in spec.Verifications)
         {
@@ -1479,13 +1478,7 @@ public static class AorgCliRunner
             foreach (var e in errs) stderr.WriteLine($"error {e.Code}: {e.Message}");
             return Task.FromResult(1);
         }
-        var intervalChecks = DecisionIntervalProver.VerifyAll(spec);
-        var failedIntervals = intervalChecks.Where(r => !r.Proved).ToList();
-        if (failedIntervals.Count > 0)
-        {
-            foreach (var fi in failedIntervals) stderr.WriteLine($"error INTERVAL_PROOF: {fi.DecisionName}.{fi.PropertyName}: {fi.Counterexample}");
-            return Task.FromResult(1);
-        }
+        if (!CheckDecisions(spec, stderr)) return Task.FromResult(1);
 
         var learnDecl = learnName is not null
             ? spec.LearnLoops.FirstOrDefault(l => string.Equals(l.Name, learnName, StringComparison.Ordinal))

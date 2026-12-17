@@ -34,7 +34,7 @@ public sealed class AorgLspServer(Stream input, Stream output)
         "receives", "emits", "escalates_to", "directive", "skills", "skill",
         "actor", "keyed_by", "state", "on", "from", "require", "stash_until",
         "let", "decide", "call", "emit", "append", "curate", "request_approval", "on_hash",
-        "policy", "deny", "extern", "fn", "ensures", "verify", "bounds", "world_emit", "invariant", "temporal", "always", "forall", "implies",
+        "policy", "deny", "extern", "fn", "ensures", "verify", "bounds", "world_emit", "fair", "optional", "invariant", "temporal", "always", "forall", "implies",
         "at_most_once", "approved_by", "effect_hash",
         "whenever", "eventually", "within", "steps", "decreases", "under", "fair_delivery", "must_be_preceded_by", "matching",
         "learn", "targets", "evaluator", "frozen", "metric", "step_size", "require_approval"
@@ -309,9 +309,9 @@ public sealed class AorgLspServer(Stream input, Stream output)
                 });
                 if (!dp.Proved)
                 {
-                    decisionsProved = false;
-                    diagnostics.Add(MakeDiagnostic(lineIdx, sym?.Col ?? 0, sym?.EndCol ?? 20, 1, "AORG_SMT",
-                        $"Decision '{dp.DecisionName}' failed {dp.PropertyName}: {dp.Counterexample}"));
+                    if (dp.Failed) decisionsProved = false;
+                    diagnostics.Add(MakeDiagnostic(lineIdx, sym?.Col ?? 0, sym?.EndCol ?? 20, dp.Failed ? 1 : 2, "AORG_SMT",
+                        $"Decision '{dp.DecisionName}' {(dp.Failed ? "failed" : "skipped")} {dp.PropertyName}: {dp.SkipReason ?? dp.Counterexample}"));
                 }
             }
 

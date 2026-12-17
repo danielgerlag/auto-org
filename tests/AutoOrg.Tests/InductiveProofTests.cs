@@ -1,5 +1,6 @@
 using System.Security.Cryptography;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using AutoOrg.Cli;
 using AutoOrg.Core;
 using AutoOrg.Verify.Induction;
@@ -152,6 +153,117 @@ public sealed class InductiveProofTests
         // Without strengthening the same CTI is reported as not inductive (and not a reachable bug).
         var raw = Prove(Machine.Replace("__LEMMA__", ""), new InductionOptions { Strengthen = false });
         Assert.Equal(InductionStatus.NotInductive, Single(raw, "Machine.FiredOnlyWhenArmed").Status);
+    }
+
+    private const string BooleanTriples = """
+        org Triples version "1.0.0" {
+          msg Load(id: Id, x: Bool, y: Bool, z: Bool, extra: Bool)
+          msg Check(id: Id)
+          actor Register keyed_by(id: Id) {
+            state { a: Bool = true b: Bool = false c: Bool = false noise: Bool = false failed: Bool = false }
+            on m: Load from Ext {
+              require !(m.x && m.y && m.z)
+              a = m.x b = m.y c = m.z noise = m.extra
+            }
+            on m: Check from Ext { require a && b && c failed = true }
+          }
+          verify V { invariant Safe: always forall r in Register: !r.failed }
+        }
+        """;
+
+    [SmtSolverFact]
+    public void ClauseLearning_GeneralizesBeyondPairwiseTemplates_AndReplaysDirectly()
+    {
+        // Every valuation of every pair of a, b, c is reachable. No literal or binary implication suffices.
+        Assert.Equal(InductionStatus.NotInductive, Single(Prove(BooleanTriples), "Register.Safe").Status);
+        var report = Prove(BooleanTriples, new() { MaxBlockingQueries = 256 });
+        var ob = Single(report, "Register.Safe");
+        Assert.Equal(InductionStatus.ProvedWithLemmas, ob.Status);
+        Assert.NotNull(ob.Cti);
+        var clause = Assert.Single(ob.SuggestedLemmas!);
+        Assert.Equal("forall r in Register: !r.a || !r.b || !r.c", clause);
+        var direct = BooleanTriples.Replace("invariant Safe:", $"invariant Block: always {clause} invariant Safe:");
+        Assert.All(Prove(direct, new() { Strengthen = false }).Obligations, o => Assert.Equal(InductionStatus.Proved, o.Status));
+
+        var outside = BooleanTriples.Replace("msg Load", "enum Tier { Basic, Gold } msg Load");
+        var unvalidated = Single(Prove(outside, new() { MaxBlockingQueries = 256 }), "Register.Safe");
+        Assert.Equal(InductionStatus.ProvedWithLemmas, unvalidated.Status);
+        Assert.False(unvalidated.FuzzValidated);
+    }
+
+    [SmtSolverFact]
+    public void ClauseLearning_BlocksPredecessors_ButNeverBlocksTheInitialState()
+    {
+        // 000 can reach 111, so simply excluding the first CTI cannot prove safety.
+        const string chain = """
+            org Chain version "1.0.0" {
+              msg Load(id: Id, x: Bool, y: Bool, z: Bool)
+              msg Check(id: Id)
+              actor Register keyed_by(id: Id) {
+                state { a: Bool = true b: Bool = false c: Bool = false failed: Bool = false }
+                on m: Load from Ext {
+                  require m.x || m.y || m.z
+                  require !(m.x && m.y && m.z)
+                  a = m.x b = m.y c = m.z
+                }
+                on m: Check from Ext {
+                  if a && b && c { failed = true }
+                  if !a && !b && !c { a = true b = true c = true }
+                }
+              }
+              verify V { invariant Safe: always forall r in Register: !r.failed }
+            }
+            """;
+        var ob = Single(Prove(chain, new() { MaxBlockingQueries = 256 }), "Register.Safe");
+        Assert.Equal(InductionStatus.ProvedWithLemmas, ob.Status);
+        Assert.Equal(2, ob.SuggestedLemmas!.Count);
+        Assert.Contains("forall r in Register: r.a || r.b || r.c", ob.SuggestedLemmas);
+
+        var reachable = chain.Replace("a: Bool = true", "a: Bool = false");
+        var violation = Single(Prove(reachable, new() { MaxBlockingQueries = 256, BmcDepth = 2 }), "Register.Safe");
+        Assert.Equal(InductionStatus.Violated, violation.Status);
+        Assert.Equal(2, violation.Trace!.Count);
+        Assert.Null(violation.SuggestedLemmas);
+    }
+
+    [SmtSolverFact]
+    public void ClauseLearning_DiscardsPartialSearch_AndSkipsMixedState()
+    {
+        var baseline = Prove(BooleanTriples, new() { MaxCandidates = 0 });
+        // The cube is generalized but the final predecessor check hasn't run yet.
+        var limited = Prove(BooleanTriples, new() { MaxCandidates = 0, MaxBlockingQueries = 12 });
+        Assert.Equal(InductionStatus.NotInductive, Single(limited, "Register.Safe").Status);
+        Assert.Equal(baseline.SolverQueries + 12, limited.SolverQueries);
+        Assert.Contains(limited.Notes, n => n.Contains("budget exhausted"));
+
+        var mixed = BooleanTriples.Replace("state {", "state { count: Int = 0");
+        var skipped = Prove(mixed, new() { MaxBlockingQueries = 256 });
+        Assert.Equal(InductionStatus.NotInductive, Single(skipped, "Register.Safe").Status);
+        Assert.Contains(skipped.Notes, n => n.Contains("Boolean state fields"));
+    }
+
+    [SmtSolverFact]
+    public async Task ClauseLearning_CliOptIn_DoesNotOverrideDirectProofModes()
+    {
+        var temp = Directory.CreateTempSubdirectory();
+        try
+        {
+            var spec = Path.Combine(temp.FullName, "triples.aorg");
+            File.WriteAllText(spec, BooleanTriples);
+            Task<int> Run(params string[] flags) =>
+                AorgCliRunner.RunAsync(["prove", spec, "--learn-clauses", .. flags], TextWriter.Null, TextWriter.Null);
+            Assert.Equal(0, await Run());
+            Assert.Equal(1, await Run("--no-strengthen"));
+            var dir = Path.Combine(temp.FullName, "proof");
+            Assert.Equal(1, await Run("--emit-smt", dir));
+            Assert.Equal(1, await Run("--emit-smt", dir, "--sat-witness"));
+            Assert.False(Directory.Exists(dir));
+            File.WriteAllText(spec, BooleanTriples.Replace("invariant Safe:",
+                "invariant Block: always forall r in Register: !r.a || !r.b || !r.c invariant Safe:"));
+            Assert.Equal(0, await Run("--emit-smt", dir, "--sat-witness"));
+            Assert.Equal(0, await Run("--check-smt", dir, "--sat-witness"));
+        }
+        finally { temp.Delete(true); }
     }
 
     [ExternalZ3Fact]
@@ -332,6 +444,155 @@ public sealed class InductiveProofTests
     }
 
     private static string Hash(byte[] data) => Convert.ToHexStringLower(SHA256.HashData(data));
+
+    [SmtSolverFact]
+    public async Task SatWitnessCli_RequiresExplicitMatchingModeAndSupportedPremises()
+    {
+        var temp = Directory.CreateTempSubdirectory();
+        try
+        {
+            var spec = Path.Combine(temp.FullName, "gate.aorg");
+            var dir = Path.Combine(temp.FullName, "proof");
+            var stderr = new StringWriter();
+            Task<int> Run(params string[] flags) =>
+                AorgCliRunner.RunAsync(["prove", spec, .. flags, "--json"], TextWriter.Null, stderr);
+            File.WriteAllText(spec, Latch);
+            Assert.Equal(1, await Run("--sat-witness"));
+            Assert.Equal(1, await AorgCliRunner.RunAsync(["verify", spec, "--sat-witness"], TextWriter.Null, stderr));
+            Assert.Equal(0, await Run("--emit-smt", dir, "--sat-witness"));
+            Assert.Equal(1, await Run("--check-smt", dir));
+            stderr.GetStringBuilder().Clear();
+            Assert.Equal(0, await AorgCliRunner.RunAsync(
+                ["verify", spec, "--backend", "induction", "--check-smt", dir, "--sat-witness"], TextWriter.Null, stderr));
+            Assert.Contains("independently checked SAT witnesses; UNSAT solver replay only", stderr.ToString());
+
+            var replay = Path.Combine(temp.FullName, "replay");
+            Assert.Equal(0, await Run("--emit-smt", replay));
+            Assert.Equal(1, await Run("--check-smt", replay, "--sat-witness"));
+            // Even an unused declaration of an unsupported sort must not be silently skipped.
+            File.WriteAllText(spec, Latch.Replace("locked: Bool", "locked: Bool, n: Int"));
+            var rejected = Path.Combine(temp.FullName, "unsupported");
+            Assert.Equal(1, await Run("--emit-smt", rejected, "--sat-witness"));
+            Assert.Contains("SAT witnesses support only", stderr.ToString());
+            Assert.False(Directory.Exists(rejected));
+        }
+        finally { temp.Delete(true); }
+    }
+
+    [SmtSolverFact]
+    public void SatWitness_ChecksCompleteInterpretationNotModelIdentityOrManifestHash()
+    {
+        var temp = Directory.CreateTempSubdirectory();
+        try
+        {
+            var dir = Path.Combine(temp.FullName, "proof");
+            var spec = AorgParser.Parse(Latch);
+            Assert.True(SmtProofArtifacts.Export(spec, dir, 30_000, satWitness: true).Passed);
+            InductionReport Check() => SmtProofArtifacts.Check(spec, dir, 30_000, satWitness: true);
+            Assert.True(Check().Passed);
+            var manifest = Path.Combine(dir, "manifest.json");
+            var original = File.ReadAllText(manifest);
+            var proof = Path.Combine(dir, "0000-sat.witness.json");
+            var bytes = File.ReadAllBytes(proof);
+            var model = JsonNode.Parse(bytes)!;
+            var bools = model["booleans"]!.AsObject();
+            var indicator = bools.Single(p => p.Key.StartsWith("h_Safe!")).Key;
+            var closed = bools.Single(p => p.Key.StartsWith("pre.closed!")).Key;
+            var key = model["atoms"]!.AsObject().Single(p => p.Key.StartsWith("key!")).Key;
+            void Supply(string text)
+            {
+                File.WriteAllText(proof, text);
+                File.WriteAllText(manifest, original.Replace(Hash(bytes), Hash(File.ReadAllBytes(proof))));
+            }
+            void Reject(Action<JsonNode> edit, string reason)
+            {
+                var copy = model.DeepClone();
+                edit(copy);
+                Supply(copy.ToJsonString());
+                Assert.Contains(reason, Assert.Throws<InvalidDataException>(Check).Message);
+            }
+
+            // The key is unconstrained. An independently chosen model is valid, even if replay chose another.
+            model["atoms"]![key] = 42;
+            Supply(model.ToJsonString());
+            Assert.True(Check().Passed);
+            Reject(m => m["booleans"]![closed] = false, "does not satisfy assertion");
+            Reject(m => m["booleans"]![indicator] = false, "does not satisfy assertion");
+            Reject(m => m["atoms"]!.AsObject().Remove(key), "missing or invalid");
+            Reject(m => m["booleans"]![indicator] = 1, "malformed");
+            Reject(m => m["booleans"]!["extra"] = true, "unexpected");
+            Reject(m => m["sha256"] = "stale", "mismatched");
+            Reject(m => m["ir_sha256"] = "stale", "mismatched");
+            Reject(m => m["file"] = "0002-sat.smt2", "mismatched");
+            Supply(model.ToJsonString().Replace($"\"{indicator}\":true", $"\"{indicator}\":false,\"{indicator}\":true"));
+            Assert.Contains("malformed", Assert.Throws<InvalidDataException>(Check).Message);
+            File.Delete(proof);
+            Assert.Throws<FileNotFoundException>(Check);
+        }
+        finally { temp.Delete(true); }
+    }
+
+    [SmtSolverFact]
+    public void SatWitness_ChecksEveryActorAndUninterpretedEquality()
+    {
+        var temp = Directory.CreateTempSubdirectory();
+        try
+        {
+            var dir = Path.Combine(temp.FullName, "proof");
+            var spec = AorgParser.Parse("""
+                org Guards version "1.0.0" {
+                  msg Set(id: Id, x: Bool, y: Bool)
+                  actor Pair keyed_by(id: Id) {
+                    state { x: Bool = true y: Bool = false }
+                    on m: Set from Client { require m.x || m.y x = m.x y = m.y }
+                  }
+                  actor Name keyed_by(id: Id) {
+                    state { label: Str = "a" }
+                    on m: Set from Client { if m.x { label = "a" } else { label = "b" } }
+                  }
+                  verify V {
+                    invariant Nonempty: always forall p in Pair: p.x || p.y
+                    invariant Known: always forall n in Name: n.label == "a" || n.label == "b"
+                  }
+                }
+                """);
+            Assert.True(SmtProofArtifacts.Export(spec, dir, 30_000, satWitness: true).Passed);
+            Assert.True(SmtProofArtifacts.Check(spec, dir, 30_000, satWitness: true).Passed);
+            var proof = Path.Combine(dir, "0002-sat.witness.json");
+            var bytes = File.ReadAllBytes(proof);
+            var model = JsonNode.Parse(bytes)!;
+            model["atoms"]!["str!1"] = model["atoms"]!["str!0"]!.GetValue<int>();
+            File.WriteAllText(proof, model.ToJsonString());
+            var manifest = Path.Combine(dir, "manifest.json");
+            File.WriteAllText(manifest, File.ReadAllText(manifest).Replace(Hash(bytes), Hash(File.ReadAllBytes(proof))));
+            var ex = Assert.Throws<InvalidDataException>(() => SmtProofArtifacts.Check(spec, dir, 30_000, satWitness: true));
+            Assert.Contains("0002-sat.smt2: SAT witness does not satisfy assertion", ex.Message);
+        }
+        finally { temp.Delete(true); }
+    }
+
+    [AletheFact]
+    public void Alethe_WithSatWitness_RequiresBothKindsOfEvidence()
+    {
+        var temp = Directory.CreateTempSubdirectory();
+        try
+        {
+            var dir = Path.Combine(temp.FullName, "proof");
+            var spec = AorgParser.Parse(Latch);
+            Assert.True(SmtProofArtifacts.Export(spec, dir, 30_000, alethe: true, satWitness: true).Passed);
+            InductionReport Check() => SmtProofArtifacts.Check(spec, dir, 30_000, alethe: true, satWitness: true);
+            Assert.True(Check().Passed);
+            Assert.Throws<InvalidDataException>(() => SmtProofArtifacts.Check(spec, dir, 30_000, alethe: true));
+            var witness = Path.Combine(dir, "0000-sat.witness.json");
+            var bytes = File.ReadAllBytes(witness);
+            File.Delete(witness);
+            Assert.Throws<FileNotFoundException>(Check);
+            File.WriteAllBytes(witness, bytes);
+            File.Delete(Path.Combine(dir, "0001-unsat.alethe"));
+            Assert.Throws<FileNotFoundException>(Check);
+        }
+        finally { temp.Delete(true); }
+    }
 
     [SmtSolverFact]
     public void Artifacts_DoNotPublishUnsupportedOrEmptyProofs()

@@ -386,7 +386,7 @@ public static class MutationTester
 
             var proof = DecisionIntervalProver.VerifyAll(spec).FirstOrDefault(p => !p.Proved);
             if (proof is not null)
-                return ("inconclusive", null, $"decision:{proof.DecisionName}.{proof.PropertyName}: {proof.Counterexample}");
+                return ("inconclusive", null, $"decision:{proof.DecisionName}.{proof.PropertyName}: {proof.SkipReason ?? proof.Counterexample}");
 
             foreach (var v in verifies)
             {

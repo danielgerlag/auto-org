@@ -134,6 +134,129 @@ public sealed class RecurringSemanticsTests
     }
 
     [Fact]
+    public void OptionalOnlyStopFailsPendingDeadlineEvenWithTimeLeft()
+    {
+        var pending = Check("""
+            org Jobs version "1" {
+              msg Finish(id: Id)
+              actor Job keyed_by(id: Id) {
+                state { done: Bool = false }
+                on f: Finish from Client { done = true }
+              }
+              verify V {
+                world_emit Client : Finish -> Job optional
+                temporal Finish: forall j in Job: whenever !j.done eventually j.done within 3 steps
+              }
+            }
+            """);
+        Fails(pending, "Finish");
+        Assert.Empty(pending.CounterexampleTrace!);
+        Assert.Contains(pending.Warnings!, w => w.Contains("only optional steps"));
+    }
+
+    [Theory]
+    [InlineData("eventually forall j in Job: j.done")]
+    [InlineData("forall j in Job: whenever j.started eventually j.done")]
+    public void SameHandlerCanStarveAnotherKeyUnlessDeliveryIsFairPerKey(string goal)
+    {
+        string source = $$"""
+            org Jobs version "1" {
+              msg Begin(id: Id)
+              msg Tick(id: Id)
+              actor Job keyed_by(id: Id) {
+                state { started: Bool = false done: Bool = false }
+                on b: Begin from Client { started = true emit Tick(b.id) -> Job }
+                on t: Tick from Job { done = true emit Tick(t.id) -> Job }
+              }
+              verify V {
+                bounds { Id: {"A", "B"} MaxWorldInputsPerKey: {1} FairDeliveryPerKey: {true} }
+                world_emit Client : Begin -> Job
+                temporal Finish: {{goal}}
+              }
+            }
+            """;
+        var coarse = Check(source.Replace("FairDeliveryPerKey: {true}", ""));
+        Fails(coarse, "Finish");
+        Assert.NotNull(coarse.LoopStartIndex);
+        var fine = Check(source);
+        Assert.True(fine.Passed, fine.ViolatedProperty);
+        Assert.Empty(fine.Reductions!);
+        Assert.Empty(fine.Coverage!.VacuousTemporals);
+        if (goal.Contains("whenever"))
+        {
+            Assert.Equal(2, fine.Coverage.TriggerCounts["Finish"]);
+            Fails(Check(source.Replace(goal, goal + " within 4 steps")), "Finish");
+        }
+        else
+        {
+            Assert.Contains(coarse.Reductions!, r => r.StartsWith("symmetry"));
+            var spec = AorgParser.Parse(source);
+            var v = spec.Verifications.Single();
+            Assert.Contains("FairDeliveryPerKey", TlcRunner.VerifyOrgSpec(spec, v).BackendError);
+            Assert.Throws<TlaEmitException>(() => TlaEmitter.EmitTlcConfig(spec, v));
+            Assert.Throws<TlaEmitException>(() => SymbolicBackends.EmitTypedTlaModule(spec, v));
+        }
+    }
+
+    [Fact]
+    public void PerKeyFairnessUsesActualRoutingKeysButNotIndividualEnvelopes()
+    {
+        const string source = """
+            org Jobs version "1" {
+              msg Begin(id: Id)
+              msg Open(id: Id)
+              msg Tick(id: Id, finish: Bool)
+              actor Job keyed_by(id: Id) {
+                state { started: Bool = false done: Bool = false }
+                on b: Begin from Client {
+                  emit Open("C") -> Job
+                  emit Tick("B", false) -> Job
+                }
+                on o: Open from Job { started = true emit Tick(o.id, true) -> Job }
+                on t: Tick from Job {
+                  if t.finish { done = true } else { emit Tick(t.id, false) -> Job }
+                }
+              }
+              verify V {
+                bounds { Id: {"A"} MaxWorldInputsPerKey: {1} FairDeliveryPerKey: {true} }
+                world_emit Client : Begin -> Job
+                temporal Finish: forall j in Job: whenever j.started eventually j.done
+              }
+            }
+            """;
+        Passes(Check(source), "Finish", 1);
+        Fails(Check(source.Replace("FairDeliveryPerKey: {true}", "")), "Finish");
+        var sameKey = Check(source.Replace("Tick(\"B\", false)", "Tick(\"C\", false)"));
+        Fails(sameKey, "Finish");
+        Assert.NotNull(sameKey.LoopStartIndex);
+        Assert.Equal("InvalidProofReference", Check(source.Replace("{true}", "{true, false}")).FailureKind);
+    }
+
+    [Fact]
+    public void DeliveryClassesCanGrowBeyondTheInitialClassMask()
+    {
+        // One live key per execution, but many different classes across the reachable graph.
+        var keys = string.Join(", ", Enumerable.Range(0, 140).Select(i => $"\"K{i}\""));
+        var report = Check($$"""
+            org Jobs version "1" {
+              msg Begin(id: Id)
+              msg Tick(id: Id)
+              actor Job keyed_by(id: Id) {
+                state { active: Bool = false }
+                on b: Begin from Client { active = true emit Tick(b.id) -> Job }
+                on t: Tick from Job { active = false emit Tick(t.id) -> Job }
+              }
+              verify V {
+                bounds { Id: { {{keys}} } MaxMailboxes: {1} FairDeliveryPerKey: {true} }
+                world_emit Client : Begin -> Job
+                temporal Finish: forall j in Job: whenever j.active eventually !j.active
+              }
+            }
+            """);
+        Passes(report, "Finish", 140);
+    }
+
+    [Fact]
     public void FairLoopMustKeepOneParticularKeyPending_NotJustSomeKeyAtEveryState()
     {
         // Start A, start B, finish A, restart A, finish B, restart B, ...

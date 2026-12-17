@@ -83,6 +83,17 @@ variable "org_url" {
   description = "Optional HTTPS URL of a .aorg file or .orgir.json bundle, read at apply time when org_file is empty. Leave both empty to run api mode."
 }
 
+variable "org_hash" {
+  type        = string
+  default     = ""
+  description = "Optional canonical content hash for org_file, set by aorg deploy gcp so unchanged .aorg rebuilds keep the same object name and config hash. Empty hashes org_content directly."
+
+  validation {
+    condition     = var.org_hash == "" || can(regex("^[0-9a-f]{64}$", var.org_hash))
+    error_message = "org_hash must be empty or a 64-character lowercase hex SHA-256 digest."
+  }
+}
+
 variable "proof_policy" {
   type        = string
   default     = ""
@@ -97,18 +108,30 @@ variable "proof_policy" {
 variable "model_provider" {
   type        = string
   default     = "none"
-  description = "none or foundry. foundry writes [foundry] bindings and injects FOUNDRY_ENDPOINT and the Azure client credentials."
+  description = "none, foundry, or vertex. foundry writes [foundry] bindings and injects FOUNDRY_ENDPOINT and Azure client credentials. vertex writes [vertex] bindings, enables Vertex AI, grants the runtime service account roles/aiplatform.user, and sets GOOGLE_CLOUD_PROJECT and GOOGLE_CLOUD_LOCATION."
 
   validation {
-    condition     = contains(["none", "foundry"], var.model_provider)
-    error_message = "model_provider must be none or foundry."
+    condition     = contains(["none", "foundry", "vertex"], var.model_provider)
+    error_message = "model_provider must be none, foundry, or vertex."
   }
 }
 
 variable "model_id" {
   type        = string
   default     = ""
-  description = "Foundry deployment written for every tier name the shipped examples use. Empty uses gpt-5.4-mini."
+  description = "Model id written for every tier name the shipped examples use. Empty uses gpt-5.4-mini for foundry and gemini-3.5-flash for vertex."
+}
+
+variable "vertex_location" {
+  type        = string
+  default     = "global"
+  description = "Vertex AI location written to [vertex] and GOOGLE_CLOUD_LOCATION when model_provider is vertex (default global, or a region such as us-central1)."
+}
+
+variable "mock_tools" {
+  type        = bool
+  default     = false
+  description = "Set true to enable AORG_MOCK_TOOLS=true for testing specs that declare tools without live bindings."
 }
 
 variable "foundry_endpoint" {
@@ -165,6 +188,39 @@ variable "max_instance_count" {
   type        = number
   default     = 1
   description = "Cloud Run maximum instances. Ignored on compute. Keep 1 for non-clustered appliance mode; state_store=gcs always uses 1."
+}
+
+variable "cloudrun_cpu" {
+  type        = string
+  default     = "1"
+  description = "Cloud Run container vCPU limit (cloudrun only). Always-allocated CPU supports 1, 2, 4, 6, or 8."
+
+  validation {
+    condition     = contains(["1", "2", "4", "6", "8"], var.cloudrun_cpu)
+    error_message = "cloudrun_cpu must be 1, 2, 4, 6, or 8."
+  }
+}
+
+variable "cloudrun_memory" {
+  type        = string
+  default     = "1Gi"
+  description = "Cloud Run container memory limit (cloudrun only), such as 512Mi, 1Gi, 2Gi, 4Gi, or 8Gi."
+
+  validation {
+    condition     = can(regex("^[1-9][0-9]*(Mi|Gi)$", var.cloudrun_memory))
+    error_message = "cloudrun_memory must be a positive Kubernetes quantity such as 512Mi, 1Gi, or 4Gi."
+  }
+}
+
+variable "cloudrun_concurrency" {
+  type        = number
+  default     = 250
+  description = "Cloud Run max_instance_request_concurrency (cloudrun only), from 1 to 1000."
+
+  validation {
+    condition     = var.cloudrun_concurrency >= 1 && var.cloudrun_concurrency <= 1000 && floor(var.cloudrun_concurrency) == var.cloudrun_concurrency
+    error_message = "cloudrun_concurrency must be an integer between 1 and 1000."
+  }
 }
 
 variable "orleans_provider" {
@@ -242,8 +298,19 @@ variable "subnet_cidr" {
 
 variable "db_tier" {
   type        = string
-  default     = "db-f1-micro"
-  description = "Cloud SQL machine tier (Enterprise edition)."
+  default     = "db-g1-small"
+  description = "Cloud SQL machine tier (Enterprise edition). Size with db_max_pool_size and instance_count; db-f1-micro (25 max_connections) is for light trials only."
+}
+
+variable "db_max_pool_size" {
+  type        = number
+  default     = 0
+  description = "Max PostgreSQL pool size per instance (AORG_PG_MAX_POOL_SIZE). 0 sizes the pool to db_tier (12 for db-f1-micro, 20 for db-g1-small, 24 for larger tiers)."
+
+  validation {
+    condition     = floor(var.db_max_pool_size) == var.db_max_pool_size && (var.db_max_pool_size == 0 || (var.db_max_pool_size >= 4 && var.db_max_pool_size <= 200))
+    error_message = "db_max_pool_size must be 0 (auto) or an integer between 4 and 200."
+  }
 }
 
 variable "db_name" {

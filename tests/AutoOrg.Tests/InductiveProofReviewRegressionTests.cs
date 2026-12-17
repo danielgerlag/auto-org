@@ -1,4 +1,5 @@
 using AutoOrg.Core;
+using AutoOrg.Verify;
 using AutoOrg.Verify.Induction;
 using Xunit;
 
@@ -10,6 +11,144 @@ namespace AutoOrg.Tests;
 /// </summary>
 public sealed class InductiveProofReviewRegressionTests
 {
+    [SmtSolverFact]
+    public void WitnessReplay_UsesTheSameSolverSelectedTunableOnEveryTurn()
+    {
+        var spec = AorgParser.Parse("""
+            org Tuning {
+              msg Input(id: Id)
+              decision Level(enabled: Bool) -> Float by table(first) {
+                when !enabled => tunable(0.0, 0.0..0.1)
+                when true => tunable(0.0, 0.0..1.0)
+              }
+              actor A keyed_by(id: Id) {
+                state { armed: Bool = false hit: Bool = false }
+                on m: Input from Env {
+                  let r = decide Level(true)
+                  hit = armed && r > 0.5
+                  armed = r > 0.5
+                }
+              }
+              verify V { invariant Safe: always forall a in A: !a.hit }
+            }
+            """);
+        var result = Assert.Single(InductiveInvariantProver.Prove(spec, new() { BmcDepth = 2 }).Obligations);
+        Assert.True(result.Status == InductionStatus.Violated, result.Detail);
+        Assert.Equal(2, result.Trace!.Count);
+        Assert.Contains(result.Trace[1].StateAfter, field => field.Name == "hit" && field.Value == "true");
+    }
+
+    [SmtSolverFact]
+    public void ReplayFillsUnusedUnsupportedFields_WithoutLosingTheViolation()
+    {
+        var spec = AorgParser.Parse(ModelCheckerKernelTests.FilteredTags);
+        var result = Assert.Single(InductiveInvariantProver.Prove(spec).Obligations);
+        Assert.Equal(InductionStatus.Violated, result.Status);
+        Assert.Equal(3, result.Trace!.Count);
+        Assert.All(result.Trace, step => Assert.Contains(step.Message, m => m.Name == "m.serial" && long.TryParse(m.Value, out _)));
+        // With only one bounded tag, certification must still reject the unbounded violation.
+        var narrow = AorgParser.Parse(ModelCheckerKernelTests.FilteredTags.Replace(
+            "bounds {", "bounds { AutoDomains: {false} tag: {\"one\"}"));
+        Assert.True(OrgModelChecker.Verify(narrow, narrow.Verifications.Single()).Passed);
+        Assert.NotNull(ProofCertifier.Certify(narrow, "induction").FailedInduction);
+    }
+
+    [SmtSolverFact]
+    public void NumericStrings_ProduceConcreteWitnessesWithinTheRequestedLength()
+    {
+        var spec = AorgParser.Parse("""
+            org Numeric {
+              msg Input(id: Id, x: Str)
+              actor A keyed_by(id: Id) {
+                state { hit: Bool = false }
+                on m: Input from Env { hit = len(m.x) == 1 && m.x > 7 }
+              }
+              verify V {
+                bounds { AutoDomains: {false} x: {"0"} }
+                world_emit Env : Input -> A
+                invariant Safe: always forall a in A: !a.hit
+              }
+            }
+            """);
+        var result = Assert.Single(InductiveInvariantProver.Prove(spec).Obligations);
+        Assert.Equal(InductionStatus.Violated, result.Status);
+        var x = Assert.Single(result.Trace!).Message.Single(m => m.Name == "m.x").Value.Trim('"');
+        Assert.Single(x);
+        Assert.True(ExprEvaluator.ToDouble(x) > 7);
+        Assert.False(ProofCertifier.Certify(spec, "induction").Passed);
+    }
+
+    [SmtSolverFact]
+    public void StringLengths_AreConsistentAcrossCallsAndLiteralEquality()
+    {
+        var spec = AorgParser.Parse("""
+            org Lengths {
+              msg Input(id: Id, text: Str)
+              actor A keyed_by(id: Id) {
+                state { hit: Bool = false }
+                on m: Input from Env {
+                  hit = (m.text == "ok" && len(m.text) != 2) ||
+                        (is_empty(m.text) && size(m.text) != 0) ||
+                        (m.text != "" && count(m.text) == 0) ||
+                        len(m.text) != size(m.text)
+                }
+              }
+              verify V { invariant Safe: always forall a in A: !a.hit }
+            }
+            """);
+        var result = Assert.Single(InductiveInvariantProver.Prove(spec).Obligations);
+        Assert.True(result.Holds, result.Detail);
+    }
+
+    [SmtSolverFact]
+    public void WitnessReplay_UsesOnlyTheTakenExternBranchAndConcreteStrings()
+    {
+        var spec = AorgParser.Parse("""
+            org Concrete {
+              msg Input(id: Id, text: Str)
+              extern fn read(x: Int) -> Int ensures result == x
+              actor A keyed_by(id: Id) {
+                state { hit: Bool = false }
+                on m: Input from Env {
+                  if len(m.text) == 3 {
+                    let answer = extern read(7)
+                    hit = answer == 7
+                  } else {
+                    let other = extern read(8)
+                    hit = other == 7
+                  }
+                }
+              }
+              verify V { invariant Safe: always forall a in A: !a.hit }
+            }
+            """);
+        var result = Assert.Single(InductiveInvariantProver.Prove(spec, new() { BmcDepth = 1 }).Obligations);
+        Assert.Equal(InductionStatus.Violated, result.Status);
+        var step = Assert.Single(result.Trace!);
+        Assert.Equal("7", Assert.Single(step.Effects).Value);
+        Assert.Equal(3, step.Message.Single(m => m.Name == "m.text").Value.Trim('"').Length);
+        Assert.Equal("true", Assert.Single(step.StateAfter).Value);
+    }
+
+    [SmtSolverFact]
+    public void AbstractStringParsingWitness_IsNotReportedAsARealBug()
+    {
+        var spec = AorgParser.Parse("""
+            org Parsing {
+              msg Input(id: Id, text: Str)
+              actor A keyed_by(id: Id) {
+                state { hit: Bool = false }
+                on m: Input from Env { hit = len(m.text) == 1 && m.text > 100 }
+              }
+              verify V { invariant Safe: always forall a in A: !a.hit }
+            }
+            """);
+        var result = Assert.Single(InductiveInvariantProver.Prove(spec).Obligations);
+        Assert.False(result.Holds);
+        Assert.NotEqual(InductionStatus.Violated, result.Status);
+        Assert.Null(result.Trace);
+    }
+
     public static TheoryData<string, string, string> FalseProofs => new()
     {
         {
@@ -174,7 +313,7 @@ public sealed class InductiveProofReviewRegressionTests
             """
         },
         {
-            // A whole-number Float is delivered as an int, and -int.MinValue == int.MinValue.
+            // Conservative legacy case: allow the int.MinValue negation wrap even for delivered Floats.
             "float delivered as int", "DC.Positive", """
             org FloatNeg version "1.0.0" {
               msg Go(id: Id)
@@ -466,11 +605,162 @@ public sealed class InductiveProofReviewRegressionTests
         Assert.Contains(diags, m => m.Contains("lists actor 'P' under `agents:`", StringComparison.Ordinal));
     }
 
+    [SmtSolverFact]
+    public void BoxedIntOverflow_BeyondTheBound_CannotCertifyUnboundedSafety()
+    {
+        const string source = """
+            org Test version "1.0" {
+              msg Ping(id: Id, b: Bool)
+              actor A keyed_by(id: Id) {
+                state { f: Float = 2147483647 n: Int = 0 }
+                on p: Ping from Client { n = n + 1 }
+              }
+              verify V {
+                bounds { Id: {"K"} MaxWorldInputsPerKey: {1} }
+                world_emit Client : Ping -> A
+                invariant Safe: always forall a in A: a.f >= 0 && (a.n < 2 || a.f + 1 > 0)
+              }
+              assurance Production { require unbounded safety }
+            }
+            """;
+        var spec = AorgParser.Parse(source);
+        Assert.Empty(InductionFuzzFragment.OutsideReasons(spec));
+        Assert.True(OrgModelChecker.Verify(spec, spec.Verifications.Single()).Passed);
+        var wider = AorgParser.Parse(source.Replace("MaxWorldInputsPerKey: {1}", "MaxWorldInputsPerKey: {2}"));
+        var failure = OrgModelChecker.Verify(wider, wider.Verifications.Single());
+        Assert.False(failure.Passed);
+        Assert.Contains("Safe", failure.ViolatedProperty);
+        Assert.Equal(2, failure.CounterexampleTrace!.Count(s => s.Event is WorldInputEvent));
+
+        var rejected = ProofCertifier.Certify(spec, "induction");
+        Assert.Null(rejected.Certificate);
+        var obligation = Assert.Single(InductiveInvariantProver.Prove(spec).Obligations);
+        Assert.Equal(InductionStatus.Unsupported, obligation.Status);
+        Assert.Null(obligation.FuzzValidated);
+        Assert.Contains("Int32", obligation.Detail);
+
+        foreach (var safe in new[] { source.Replace("2147483647", "2147483647.0"), source.Replace("+ 1 >", "+ 1.0 >") })
+        {
+            var result = ProofCertifier.Certify(AorgParser.Parse(safe), "induction");
+            Assert.True(result.Passed, string.Join("; ", result.Failures));
+            Assert.Contains(result.Certificate!.Properties, p => p.IsValidatedUnboundedProof);
+        }
+    }
+
+    [ExternalZ3Theory]
+    [InlineData("Double", "0 - 2147483647 - 1", "abs(a.f) >= 0")]
+    [InlineData("Decimal", "0 - 2147483647 - 1", "min(a.f, 0) - 1 < 0")]
+    [InlineData("Float", "2147483646 + 1", "1 + max(a.f, 0) > 0")]
+    [InlineData("Float", "0 - 2147483647 - 1", "1 - (-a.f) > 0")]
+    public void ComputedIntDefaults_KeepCheckedArithmeticThroughNumericOperations(string type, string initial, string predicate)
+    {
+        var spec = AorgParser.Parse($$"""
+            org Numeric version "1.0" {
+              msg Go(id: Id)
+              actor A keyed_by(id: Id) {
+                state { f: {{type}} = {{initial}} done: Bool = false }
+                on g: Go from Client { done = true }
+              }
+              verify V { invariant Safe: always forall a in A: !a.done || ({{predicate}}) }
+            }
+            """);
+        var result = Assert.Single(InductiveInvariantProver.Prove(spec).Obligations);
+        Assert.Equal(InductionStatus.Unsupported, result.Status);
+        Assert.Contains("Int32", result.Detail);
+    }
+
+    [SmtSolverFact]
+    public void BoxedIntRepresentation_CannotLeakIntoDoubleOnlyStateAcrossTurns()
+    {
+        var spec = AorgParser.Parse("""
+            org Copy version "1.0" {
+              msg Go(id: Id, copy: Bool)
+              actor A keyed_by(id: Id) {
+                state { f: Double = 2147483647 g: Float = 0.0 }
+                on m: Go from Client { if m.copy { g = f } }
+              }
+              verify V { invariant Safe: always forall a in A: a.g >= 0 && a.g + 1 > 0 }
+            }
+            """);
+        var result = Assert.Single(InductiveInvariantProver.Prove(spec).Obligations);
+        Assert.Equal(InductionStatus.Unsupported, result.Status);
+        Assert.Contains("Int32", result.Detail);
+    }
+
+    [SmtSolverFact]
+    public void MixedResults_ReachEffectPredicatesAndRawMessageContracts()
+    {
+        var spec = AorgParser.Parse("""
+            org Contracts version "1.0" {
+              msg Go(id: Id, b: Bool)
+              msg Mid(id: Id, n: Float)
+              msg Out(n: Float)
+              tool Bank { effect: external_irreversible op pay(id: Id) -> Str }
+              decision Pick(f: Float, b: Bool) -> Float by table(first) {
+                when b => f
+                when true => 0.0
+              }
+              actor A keyed_by(id: Id) {
+                state { f: Float = 2147483647 }
+                on m: Go from Client {
+                  let n = decide Pick(f, m.b)
+                  require n >= 0
+                  call Bank.pay(id)
+                  f = n
+                  emit Mid(id, 2147483647) -> B
+                  emit Out(n) -> External
+                }
+              }
+              actor B keyed_by(id: Id) {
+                state { done: Bool = false }
+                on m: Mid from A { done = true }
+              }
+              domain DA {
+                actors: [A]
+                exports: [Mid, Out]
+                guarantee Nonneg: forall m in Mid: m.n >= 0
+                guarantee Grows: forall o in Out: o.n + 1 > 0
+              }
+              domain DB { actors: [B] imports: [Mid] assume Safe: forall m in Mid: m.n + 1 > 0 }
+              verify V { effect SafePay: always on Bank.pay(id) from A: state.f + 1 > 0 }
+            }
+            """);
+        var report = InductiveInvariantProver.Prove(spec);
+        Assert.True(Assert.Single(report.Obligations, o => o.Subject == "DA.Nonneg").Holds);
+        foreach (var subject in new[] { "V.SafePay", "DA.Grows", "DB.Safe" })
+        {
+            var result = Assert.Single(report.Obligations, o => o.Subject == subject);
+            Assert.Equal(InductionStatus.Unsupported, result.Status);
+            Assert.Contains("Int32", result.Detail);
+        }
+    }
+
+    [SmtSolverFact]
+    public void IntRangeLongLiteral_DoesNotPruneACommittingHandlerAsIntOverflow()
+    {
+        var spec = AorgParser.Parse("""
+            org Literal version "1.0" {
+              msg Go(id: Id)
+              actor A keyed_by(id: Id) {
+                state { done: Bool = false }
+                on m: Go from Client { done = true }
+              }
+              verify V { invariant Idle: always forall a in A: !a.done }
+            }
+            """);
+        var actor = spec.Actors.Single();
+        var handler = actor.Handlers.Single();
+        var add = new BinaryExpr("+", new LiteralExpr(2147483647L), new LiteralExpr(1));
+        var guard = new RequireStmt(new BinaryExpr(">", add, new LiteralExpr(0)));
+        handler = handler with { Body = [guard, .. handler.Body] };
+        spec = spec with { Actors = [actor with { Handlers = [handler] }] };
+        Assert.Equal(InductionStatus.Violated, Assert.Single(InductiveInvariantProver.Prove(spec).Obligations).Status);
+    }
+
     [ExternalZ3Fact]
     public void NumericStringLiterals_AndWholeNumberFloatDefaults_StillProve()
     {
-        // String literals parse exactly as the runtime parses them, and an int default in a Float field is in the
-        // encoded state space (it behaves as the same whole double).
+        // The default is boxed as an int, but adding a delivered Float always promotes the result to double.
         const string src = """
             org NumLits version "1.0.0" {
               msg Bump(id: Id, amount: Float)

@@ -301,8 +301,11 @@ internal sealed partial class ReplaySession
                     AddTurn(e, step.TraceIndex, t.Actor, t.Key, t.Message, t.Effects, t.Outcome);
                     break;
                 case ActorResumeEvent r:
-                    var suspended = _turns.LastOrDefault(s => s.Expected == TurnOutcome.Suspended && s.Actor == r.Actor && s.Key == r.Key
-                        && SameMessage(s.Message, r.Message));
+                    // A resumed turn that yields again goes to the back of the checker's suspended list.
+                    var parked = _turns.Where(s => s.Expected == TurnOutcome.Suspended);
+                    if (r.SuspendedIndex is int index)
+                        parked = parked.OrderBy(s => s.ExecIndices[^1]).Where((_, i) => i == index);
+                    var suspended = parked.LastOrDefault(s => s.Actor == r.Actor && s.Key == r.Key && SameMessage(s.Message, r.Message));
                     if (suspended is null)
                     {
                         Divergence(step.TraceIndex + 1, $"resume of {r.Actor}[{r.Key}] on {r.Message.MsgType} has no suspended turn before it; replaying it as a fresh turn");
@@ -316,7 +319,7 @@ internal sealed partial class ReplaySession
                     suspended.Expected = r.Outcome;
                     break;
                 case AgentEmitEvent em:
-                    var open = em.Turn > 0 ? FindOpenActivation(em.Agent, em.Inbound) : null;
+                    var open = em.Turn > 0 ? FindOpenActivation(em.Agent, em.Inbound, em.Turn) : null;
                     if (open is null)
                     {
                         open = new ActivationScript(em.Agent, em.Inbound);
@@ -326,7 +329,7 @@ internal sealed partial class ReplaySession
                     open.Open = em.ActivationContinues;
                     break;
                 case AgentEscalateEvent x:
-                    var act = x.Turn > 0 ? FindOpenActivation(x.Agent, x.Inbound) : null;
+                    var act = x.Turn > 0 ? FindOpenActivation(x.Agent, x.Inbound, x.Turn) : null;
                     if (act is null)
                     {
                         act = new ActivationScript(x.Agent, x.Inbound);
@@ -742,8 +745,8 @@ internal sealed partial class ReplaySession
         }
     }
 
-    private ActivationScript? FindOpenActivation(string agent, TraceMessage inbound) =>
-        _activations.LastOrDefault(a => a.Open && a.Agent == agent && SameMessage(a.Inbound, inbound));
+    private ActivationScript? FindOpenActivation(string agent, TraceMessage inbound, int turn) =>
+        _activations.LastOrDefault(a => a.Open && a.Emits.Count == turn && a.Agent == agent && SameMessage(a.Inbound, inbound));
 
     private void AddTurn(int execIndex, int traceIndex, string actor, string key, TraceMessage msg, IReadOnlyList<EffectResult> effects, TurnOutcome outcome)
     {
@@ -1049,31 +1052,26 @@ internal sealed partial class ReplaySession
         return plan;
     }
 
-    /// <summary>The checker models agent tool spend as calls to the agent's most expensive priced tool.</summary>
     private IEnumerable<AgentAction> ToolSpend(AgentDecl agent, int execIndex, int traceIndex, double spendUsd)
     {
-        if (spendUsd <= 0) yield break;
-        var priced = agent.Tools
-            .Select(tb => (Binding: tb, Decl: _spec.Tools.FirstOrDefault(t => t.Name == tb.ToolName)))
-            .Where(x => x.Decl is { CostUsd: > 0 })
-            .OrderByDescending(x => x.Decl!.CostUsd)
-            .FirstOrDefault();
-        var op = priced.Decl?.OpDecls.FirstOrDefault(o => priced.Binding.AllowedOps is null || priced.Binding.AllowedOps.Contains(o.Name));
-        if (op is null)
+        if (spendUsd == 0) yield break;
+        var calls = OrgModelChecker.ResolveAgentToolSpend(agent, _spec, spendUsd);
+        if (calls is null)
         {
-            Divergence(traceIndex + 1, $"{agent.Name} spends ${spendUsd.ToString(CultureInfo.InvariantCulture)} on tools but has no priced tool op to call");
+            Divergence(traceIndex + 1, $"{agent.Name} cannot reproduce ${spendUsd.ToString(CultureInfo.InvariantCulture)} with its allowed priced tools within max_turns");
             yield break;
         }
-        int calls = (int)Math.Round(spendUsd / priced.Decl!.CostUsd);
-        var args = op.Params.ToDictionary(p => p.Name, p => (object?)ToJsonArgument(p.TypeName switch
+        foreach (var (tool, op) in calls)
         {
-            "Int" => 0,
-            "Float" => 0.0,
-            "Bool" => false,
-            _ => ""
-        }), StringComparer.Ordinal);
-        for (int i = 0; i < calls; i++)
-            yield return new AgentAction("spend", $"{priced.Binding.ToolName.Replace('.', '_')}_{op.Name}", args, execIndex, traceIndex);
+            var args = op.Params.ToDictionary(p => p.Name, p => (object?)ToJsonArgument(p.TypeName switch
+            {
+                "Int" => 0,
+                "Float" => 0.0,
+                "Bool" => false,
+                _ => ""
+            }), StringComparer.Ordinal);
+            yield return new AgentAction("spend", $"{tool.Replace('.', '_')}_{op.Name}", args, execIndex, traceIndex);
+        }
     }
 
     private static JsonElement ToJsonArgument(object? value) => value switch

@@ -55,7 +55,24 @@ public sealed record DecisionDecl(
     string HitPolicy, // "unique" | "first" | "collect" | "utility" | "protocol"
     IReadOnlyList<DecisionRow> Rows,
     UtilitySpec? Utility = null,
-    ProtocolSpec? Protocol = null);
+    ProtocolSpec? Protocol = null)
+{
+    public IEnumerable<string> UniversalObligations()
+    {
+        if (HitPolicy is "unique" or "first") yield return "UniversalCompleteness";
+        if (HitPolicy == "unique") yield return "UniversalMutualExclusion";
+    }
+
+    public bool HasJudgmentParameter() =>
+        Params.Any(p => p.TypeName == "Judgment" || p.TypeName.StartsWith("Judgment<", StringComparison.Ordinal));
+
+    public bool HasStructuralProof(string obligation) => obligation switch
+    {
+        "UniversalCompleteness" => Rows.Any(r => r.Condition is LiteralExpr { Value: true }),
+        "UniversalMutualExclusion" => Rows.Count <= 1,
+        _ => false
+    };
+}
 
 public sealed record RoleDecl(
     string Name,
@@ -203,7 +220,12 @@ public sealed record AssuranceDecl(
     [property: JsonRequired] bool NoVacuity,
     [property: JsonRequired] int? MutationScore);
 
-public sealed record ExternalEmitSpec(string ExternalName, string MsgType, string TargetActor);
+public sealed record ExternalEmitSpec(string ExternalName, string MsgType, string TargetActor)
+{
+    // Omitted and explicitly fair inputs retain the original IR and proof digests.
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool Optional { get; init; }
+}
 public sealed record NamedAssertion(string Name, string QuantifierVar, string TargetCollection, Expr Predicate);
 public sealed record EffectAssertion(string Name, string ToolName, string OpName, string ActorName,
     IReadOnlyList<string> Arguments, Expr? Predicate, string? KeyArgument);
@@ -251,6 +273,27 @@ public sealed record VerifyDecl(
     public IReadOnlyList<PrecedenceAssertion>? Precedences { get; init; }
     [JsonIgnore]
     public bool HasMonitors => Responses is { Count: > 0 } || Precedences is { Count: > 0 };
+    [JsonIgnore]
+    public bool ChecksFairCycles => Temporals.Count > 0 || Responses?.Any(r => r.WithinSteps is null) == true;
+
+    public const string FairDeliveryPerKeyBound = "FairDeliveryPerKey";
+    [JsonIgnore]
+    public bool FairDeliveryPerKey => ChecksFairCycles && Bounds.TryGetValue(FairDeliveryPerKeyBound, out var values) && values is [true];
+
+    // Actor emits supply their own payloads. Only world and agent routes enumerate domains.
+    internal IEnumerable<(string MsgType, string Target)> InputRoutes(OrgSpec spec) =>
+        ExternalEmits.Select(e => (e.MsgType, e.TargetActor))
+            .Concat(spec.Agents.SelectMany(a => a.Emits).SelectMany(e => e.Targets.Select(t => (e.MsgType, t))))
+            .Distinct();
+
+    internal const string ActorKeysBoundPrefix = "Keys_";
+
+    internal string? ExplicitKeyBound(OrgSpec spec, FieldDecl field, string? target)
+    {
+        if (target is null || spec.Actors.FirstOrDefault(a => a.Name == target)?.KeyBy != field) return null;
+        var name = ActorKeysBoundPrefix + target;
+        return Bounds.TryGetValue(name, out var values) && values.Count > 0 ? name : null;
+    }
 
     internal IEnumerable<(string Kind, string Name)> BoundedClaims() =>
         Invariants.Select(i => ("invariant", i.Name))

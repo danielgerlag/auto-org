@@ -22,6 +22,11 @@ resource "google_storage_bucket_object" "org" {
   name         = local.org_object
   content      = local.org_content
   content_type = local.org_bundle ? "application/json" : "text/plain"
+
+  lifecycle {
+    create_before_destroy = true
+    ignore_changes        = [content]
+  }
 }
 
 resource "google_storage_bucket_iam_member" "config_reader" {

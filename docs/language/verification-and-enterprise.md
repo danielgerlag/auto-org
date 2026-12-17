@@ -32,7 +32,7 @@ verify EnterpriseSafety {
 ### Clauses inside `verify`
 
 - **`bounds { <Name>: { v1, v2, ... } }`**: Exploration scope. See [Bounds and auto-derived domains](#bounds-and-auto-derived-domains).
-- **`world_emit <ExternalName> : <MsgType> -> <Target>`**: Declares an external stimulus. The message must be declared and the target must be an actor or agent. The external sender is a label, not a declaration reference.
+- **`world_emit <ExternalName> : <MsgType> -> <Target> [fair | optional]`**: Declares an external stimulus. The message must be declared and the target must be an actor or agent. The external sender is a label, not a declaration reference. The default is `fair`.
 - **`invariant <Name>: always forall <var> in <Actor>: <expr>`**: Safety invariant checked across every reachable state for every instance of `<Actor>`. Inside `<expr>`, `<var>.escalated` checks whether that instance's key has been escalated.
 - **`invariant <Name>: always <expr>`**: Global safety invariant without an actor quantifier, typically over `correlation_cost` or `correlation_tokens`.
 - **`conservation <Name>: <sum> == <sum>`**: Unbounded equality over actor state and pending internal messages. Each side adds one or more `sum(Actor.field)` or `in_transit(Message.field)` terms with `+`. Fields must be declared `Int`, and at least one actor term is required. Use `aorg prove` or `--backend induction`; see [cross-actor conservation](/verification/unbounded-proofs#cross-actor-conservation) for the fragment and delivery assumptions.
@@ -82,19 +82,46 @@ All accept declared role names, enum values and the built-ins `is_empty`, `non_e
 
 #### Fairness
 
-Both the BFS checker and the TLA+ emitter assume weak fairness for the same classes: a step that stays enabled is eventually taken.
+Weak fairness means that if a **class** stays enabled, some step in that class must eventually run. It does not impose a deadline. By default BFS and TLA+ use these classes:
 
 - `handler(A, i)`: handler `i` of actor `A` (message, timer and reminder handlers), including resuming its suspended reentrant turns.
 - `drop(A)`: discarding a message addressed to `A` that none of its handlers accept.
 - `agent(G)`: a step of agent `G`.
 - `role(R)`: resolving (approve, reject or SLA-escalate) a pending approval assigned to role `R`.
-- `world(i)`: the inputs of the `i`-th `world_emit` declaration; the per-key caps keep them finite.
+- `world(i)`: all inputs of one **fair** `world_emit` declaration. If there is continuously mailbox space and budget, the environment must send again. This can exhaust every key's budget, but does not force distinct payloads or a particular order.
 
-Losing an ephemeral timer is not fair, so a property that needs a timer to fire can fail. Use a reminder when it must fire.
+```aorg
+org Jobs version "1" {
+  msg Begin(id: Id)
+  msg Finish(id: Id)
+  actor Job keyed_by(id: Id) {
+    state { started: Bool = false done: Bool = false }
+    on b: Begin from Client { started = true }
+    on f: Finish from Client { done = true }
+  }
+  verify JobProgress {
+    world_emit Client : Begin -> Job fair
+    world_emit Client : Finish -> Job optional
+    temporal Completes: eventually forall j in Job: j.started && j.done
+  }
+}
+```
+
+`Completes` fails because the client can send `Begin` but never send `Finish`. Changing `optional` to `fair` makes the check pass by assuming the client will send while continuously enabled. Both modes explore the same inputs for safety. A trace can stop with only optional inputs or ephemeral timer losses enabled, even with a response pending and time left. A fair loop can omit optional inputs forever. Losing a timer is never forced, but remains possible.
+
+**Delivery is separate from input.** The bounded model uses an unordered mailbox with no transport loss or duplication. By default a handler looping on key A can starve the same handler on key B. `bounds { FairDeliveryPerKey: {true} }` splits each actor message handler's class by actual instance key, including keys first addressed by internal emits. Resumes share that handler/key class. This is not fairness per envelope, sender or payload, and it does not change timers, reminders, drops, agents, roles, or world inputs.
+
+The split applies to BFS cycle checks (`eventually` and responses without `within`). It disables symmetry and partial-order reductions for those checks. It cannot rule out a finite delay, change runtime scheduling, or establish a ranked response's separate `under fair_delivery` assumption. TLC and Apalache reject per-key liveness rather than assume initial keys cover all reachable deliveries.
 
 ### Bounds and auto-derived domains
 
-You don't have to list values for `Int`, `Float`, or `Str` fields. The checker derives each domain from the spec: it follows dataflow through assignments, `emit` arguments, `decide` arguments, judge outputs, and locals, collects every literal and `tunable` endpoint the value is compared against (guards, `if`s, decision rows, invariants, extern `ensures`), and tries one representative per region plus each boundary. For example, if `p.amount_usd <= 100` gates a payment and an invariant talks about `paid_usd > 50`, the domain includes `51` and `101` even if you never wrote them.
+The checker derives finite domains for `Int`, `Int64`, `Float`, `Double`, `Decimal` and `Str`. It follows assignments, `emit` and `decide` arguments, judge outputs and locals to collect comparison boundaries. For example, if `p.amount_usd <= 100` gates a payment and an invariant talks about `paid_usd > 50`, the domain includes `51` and `101` even if you never wrote them. Fractional bounds for integer fields are errors, not rounded inputs. TLC cannot check integers outside its supported range.
+
+Direct comparisons between fields get multiple representatives per region so two values can be ordered within the same interval or unequal at the same string length. Set cardinality is separate from string length: `size(r.tags) <= 4` calls for five distinct candidate tags, not a five-character tag. Compared literals such as `""` in a `non_empty` guard do not count toward the fresh tags. Automatic set expansion is limited to 256 fresh values and warns above that threshold. The checker also samples checked integer edges for comparisons of a value with an offset of itself. These are finite approximations: inspect `--show-domains`, add critical joint inputs, and use induction for all-payload safety.
+
+Numeric bound validation applies to the world and agent payloads the scenario enumerates, not to same-named fields on deterministic actor outputs. An explicit `Keys_<Actor>` domain overrides field and type bounds for that actor's key. A runtime evaluation error in an extern's `ensures` is reported as `EVAL_ERROR`; an expression skipped by short-circuit evaluation does not produce an error.
+
+Numeric equality creates a narrow region on either side of a threshold because `==` uses a `1e-9` tolerance. The shared BFS and TLA+ domains include representatives for those regions. Judge probabilities keep the exact threshold itself even if it is also a tunable default or endpoint. These finite domains are distinct from the [scalar decision proof](/language/cognition-and-actors), which checks the full interval for supported tables.
 
 Values you list for a message field are **added** to the derived domain; they can't remove derived representatives, and on `Bool`, enum and `Hash` fields they can't remove any of the type's values either. A `Str` field always gets a value that no comparison singles out, and fields compared with each other share two such values so both the equal and unequal cases are tried. Comparisons between two values with a constant offset (`a > b + 5`) get values that far apart, `abs(x) > 5` tries both `5` and `-5`, and `size(s) > 280` (or `len`/`count`) tries strings of length 279, 280 and 281. Bounds on a tool op or extern function name are used exactly, because they state the external system's contract (like `ensures`). Without such bounds, an enum, `Hash` or `Id` result ranges over every value of its type (the `Id` key universe for `Id`). Otherwise an extern's results also include the values where each `result op expr` comparison in its `ensures` flips for the actual arguments; if no tried result satisfies `ensures`, verification fails with `ENSURES_UNSATISFIED` instead of skipping the rest of the turn.
 
@@ -106,14 +133,15 @@ Values you list for a message field are **added** to the derived domain; they ca
 | `<tool op>` / `<extern fn>` | derived | Exact return values for that tool op or extern function. |
 | `MaxMailboxes` | `4` | Pending messages (a multiset: identical messages count separately). World inputs and approvals wait while it's full; an actor, timer, reminder or agent step that exceeds it fails with `MailboxLimitExceeded`. |
 | `MaxAgentSteps` | `4` | Agent steps per correlation before the harness escalates. |
-| `MaxWorldInputsPerKey` | `2` | `world_emit` inputs one correlation key can receive per `world_emit`. |
+| `MaxWorldInputsPerKey` | `2` | Total inputs per `world_emit` declaration and key, including repeats. The key is the target actor's instance key or, for an agent, the tuple of `Id` fields (one shared budget if there are none). |
+| `FairDeliveryPerKey` | `false` | Split weak fairness for actor message handlers by instance key in BFS liveness checks. Supply exactly one Boolean. |
 | `MaxAgentEmitsPerActivation` | `2` | Messages one agent activation may emit before it finishes. |
 | `SymmetryReduction` | `true` | Explore states that differ only by renaming interchangeable `Id` values once (applied only when sound). |
 | `PartialOrderReduction` | `true` | Skip redundant interleavings of independent correlation keys in safety-only checks (applied only when sound). |
 | `AgentKeyPinning` | `true` | Set `{false}` if your runtime disables correlation-key pinning; agents may then emit any `Id`. |
 | `AgentStepCostUsd`, `AgentStepTokens` | `0.25`, `1000` | Cost of one agent step. |
 | `MaxRepeatTicks` | `2` | Repeating timer/reminder firings. |
-| `MaxStates` | `200000` | State budget; exhausting it fails with `StateLimitExceeded`. |
+| `MaxStates` | `200000` | BFS bounds stored states, each message or judge input product, and successors per expansion. Exceeding a budget returns `StateLimitExceeded` (inconclusive), not a pass. |
 | `AutoDomains` | `true` | `{false}` uses only listed bounds for bounded fields. The result then only holds for those values; `aorg verify` says so and the proof certificate records `autoDomains: false`. |
 | `FailOnVacuity` | `false` | `{true}` fails verification when an invariant, temporal or effect property is vacuous (same as `--fail-on-vacuity`). |
 

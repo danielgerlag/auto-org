@@ -52,14 +52,31 @@ public static class ProofCertifier
         if (failures.Count > 0) return new(null, failures);
 
         var decProofs = DecisionIntervalProver.VerifyAll(spec);
-        foreach (var p in decProofs.Where(x => !x.Proved))
+        foreach (var p in decProofs.Where(x => x.Failed))
             failures.Add($"[SMT FAIL] {p.DecisionName}.{p.PropertyName}: {p.Counterexample}");
         if (failures.Count > 0) return new(null, failures);
 
         var properties = new List<ProofPropertyResult>();
-        foreach (var p in decProofs)
-            properties.Add(new ProofPropertyResult("", $"{p.DecisionName}.{p.PropertyName}", "decision", ProofPropertyResults.Proved, "decision-interval"));
-        var decisionNames = decProofs.Select(p => p.DecisionName).Distinct(StringComparer.Ordinal).Count();
+        var decisions = spec.Decisions.Where(d => d.HitPolicy is "unique" or "first").ToList();
+        var verdicts = decProofs.ToLookup(p => (p.DecisionName, p.PropertyName));
+        int decisionsProved = 0;
+        foreach (var decision in decisions)
+        {
+            bool complete = true;
+            foreach (var obligation in decision.UniversalObligations())
+            {
+                var matches = verdicts[(decision.Name, obligation)].ToArray();
+                bool proved = matches is [{ Proved: true }];
+                complete &= proved;
+                properties.Add(new("", $"{decision.Name}.{obligation}", "decision",
+                    proved ? ProofPropertyResults.Proved : ProofPropertyResults.Skipped, "decision-interval")
+                {
+                    Detail = matches is [var verdict] ? verdict.SkipReason ?? verdict.ProofDetail : "Missing or ambiguous universal decision evidence."
+                });
+            }
+            if (complete) decisionsProved++;
+        }
+        int decisionsSkipped = decisions.Count - decisionsProved;
 
         var bounds = new List<ProofBoundsRecord>();
         var vacuous = new List<string>();
@@ -191,8 +208,8 @@ public static class ProofCertifier
         {
             new("bfs", backend == "bfs", true, true, true, bfsStates, bfsTrans, 0, 0,
                 "Exhaustive breadth-first exploration of the declared bounded abstraction (fails closed on state-limit truncation)."),
-            new("decision-interval", false, true, true, false, 0, 0, decisionNames, 0,
-                "Threshold-interval completeness and mutual exclusion for unique/first decision tables.")
+            new("decision-interval", false, true, true, false, 0, 0, decisionsProved, decisionsSkipped,
+                "Universal completeness and mutual exclusion by threshold intervals or structural proof.")
         };
         if (spec.Domains.Count > 0)
             engines.Add(new("compositional", false, true, true, false, compStates, 0, 0, 0, "Assume-guarantee domain composition."));
@@ -202,8 +219,7 @@ public static class ProofCertifier
             engines.Add(new("apalache", true, apalacheRan, apalacheRan, false, 0, 0, 0, 0, apalacheDetail));
         if (backend == "z3")
         {
-            bool hasDecisionObligations = spec.Decisions.Any(d => d.HitPolicy is "unique" or "first");
-            bool completed = z3Ran && (z3UsedSolver || (!hasDecisionObligations && z3Skipped == 0));
+            bool completed = z3Ran && (z3UsedSolver || (decisions.Count == 0 && z3Skipped == 0));
             engines.Add(new("z3", true, completed, completed, false, 0, 0, z3Checked, z3Skipped,
                 completed ? z3Detail : z3Ran ? $"no external Z3 solver ran: {z3Detail}" : "no verify block to check"));
         }
@@ -216,9 +232,9 @@ public static class ProofCertifier
             PropertiesProved: propsProved,
             ExploredStates: bfsStates,
             TransitionsExplored: bfsTrans,
-            DecisionsTotal: decisionNames,
-            DecisionsProved: decisionNames,
-            DecisionsSkipped: z3Skipped,
+            DecisionsTotal: decisions.Count,
+            DecisionsProved: decisionsProved,
+            DecisionsSkipped: decisionsSkipped,
             Truncated: truncated,
             VacuousProperties: vacuous,
             UnreachableHandlers: unreachable);
@@ -283,7 +299,8 @@ public static class ProofCertifier
         Precedences = v.Precedences?.Select(p => p.Name).ToList(),
         EffectTriggers = rep.Coverage?.EffectTriggers,
         UnprotectedOperations = rep.Coverage?.UnprotectedOperations,
-        EffectiveLimits = rep.EffectiveLimits
+        EffectiveLimits = rep.EffectiveLimits,
+        Assumptions = rep.Assumptions
     };
 
     public static IEnumerable<ProofPropertyResult> BoundedResults(VerifyDecl v, VerificationReport rep)

@@ -75,15 +75,62 @@ public class GcpDeployCommandTests
     }
 
     [Fact]
+    public void Parse_ParityFlags_VertexMockToolsCloudRunSizingAndDbPool()
+    {
+        var parsed = GcpDeploy.Parse(
+            ["gcp", "--model-provider", "Vertex", "--model-id", "gemini-3.5-flash", "--vertex-location", "us-central1",
+             "--mock-tools", "--cpu", "2", "--memory", "4Gi", "--concurrency", "250", "--db-max-pool-size", "100",
+             "--allowed-cidr", "203.0.113.4/32"],
+            forceDestroy: false);
+
+        var ok = Assert.IsType<GcpDeployParseResult.Ok>(parsed).Options;
+        Assert.Equal("vertex", ok.ModelProvider);
+        Assert.Equal("gemini-3.5-flash", ok.ModelId);
+        Assert.Equal("us-central1", ok.VertexLocation);
+        Assert.True(ok.MockTools);
+        Assert.Equal("2", ok.CloudRunCpu);
+        Assert.Equal("4Gi", ok.CloudRunMemory);
+        Assert.Equal(250, ok.CloudRunConcurrency);
+        Assert.Equal(100, ok.DbMaxPoolSize);
+
+        var disabled = Assert.IsType<GcpDeployParseResult.Ok>(GcpDeploy.Parse(["gcp", "--no-mock-tools", "--db-max-pool-size", "0"], forceDestroy: false)).Options;
+        Assert.False(disabled.MockTools);
+        Assert.Equal(0, disabled.DbMaxPoolSize);
+    }
+
+    [Fact]
+    public void Parse_RejectsInvalidParityFlagValues()
+    {
+        Assert.IsType<GcpDeployParseResult.Error>(GcpDeploy.Parse(["gcp", "--cpu", "3"], forceDestroy: false));
+        Assert.IsType<GcpDeployParseResult.Error>(GcpDeploy.Parse(["gcp", "--cpu", "0.5"], forceDestroy: false));
+        Assert.IsType<GcpDeployParseResult.Error>(GcpDeploy.Parse(["gcp", "--memory", "1GB"], forceDestroy: false));
+        Assert.IsType<GcpDeployParseResult.Error>(GcpDeploy.Parse(["gcp", "--memory", "0Mi"], forceDestroy: false));
+        Assert.IsType<GcpDeployParseResult.Error>(GcpDeploy.Parse(["gcp", "--memory", "big"], forceDestroy: false));
+        Assert.IsType<GcpDeployParseResult.Error>(GcpDeploy.Parse(["gcp", "--concurrency", "0"], forceDestroy: false));
+        Assert.IsType<GcpDeployParseResult.Error>(GcpDeploy.Parse(["gcp", "--concurrency", "1001"], forceDestroy: false));
+        Assert.IsType<GcpDeployParseResult.Error>(GcpDeploy.Parse(["gcp", "--db-max-pool-size", "3"], forceDestroy: false));
+        Assert.IsType<GcpDeployParseResult.Error>(GcpDeploy.Parse(["gcp", "--db-max-pool-size", "201"], forceDestroy: false));
+    }
+
+    [Fact]
     public void Parse_VarValuesAreTyped()
     {
         var ok = Assert.IsType<GcpDeployParseResult.Ok>(GcpDeploy.Parse(
-            ["gcp", "--var", "lb_timeout_sec=600", "--var", "load_balancer=false", "--var", "db_tier=db-g1-small", "--var", "zones=us-central1-a, us-central1-b"],
+            ["gcp", "--var", "lb_timeout_sec=600", "--var", "load_balancer=false", "--var", "mock_tools=true",
+             "--var", "cloudrun_concurrency=250", "--var", "db_tier=db-g1-small", "--var", "db_max_pool_size=16",
+             "--var", "zones=us-central1-a, us-central1-b"],
             forceDestroy: false)).Options;
         Assert.Equal(600, ok.ExtraVariables["lb_timeout_sec"].GetValue<long>());
         Assert.False(ok.ExtraVariables["load_balancer"].GetValue<bool>());
+        Assert.True(ok.ExtraVariables["mock_tools"].GetValue<bool>());
+        Assert.Equal(250, ok.ExtraVariables["cloudrun_concurrency"].GetValue<long>());
         Assert.Equal("db-g1-small", ok.ExtraVariables["db_tier"].GetValue<string>());
+        Assert.Equal(16, ok.ExtraVariables["db_max_pool_size"].GetValue<long>());
         Assert.Equal(2, ok.ExtraVariables["zones"].AsArray().Count);
+
+        var badPool = Assert.IsType<GcpDeployParseResult.Error>(GcpDeploy.Parse(
+            ["gcp", "--var", "db_max_pool_size=sixteen"], forceDestroy: false));
+        Assert.Contains("db_max_pool_size", badPool.Message);
     }
 
     [Fact]
@@ -199,9 +246,27 @@ public class GcpDeployCommandTests
         // Cloud Run must not run two revisions against one json_dir bucket, secret rotation must roll the servers,
         // and api mode cannot join an Orleans mesh.
         Assert.Contains("replace_triggered_by", files["cloudrun.tf"]);
+        Assert.Contains("var.cloudrun_cpu", files["cloudrun.tf"]);
+        Assert.Contains("var.cloudrun_memory", files["cloudrun.tf"]);
+        Assert.Contains("var.cloudrun_concurrency", files["cloudrun.tf"]);
+        Assert.Contains("google_project_iam_member.runtime_vertex", files["cloudrun.tf"]);
+        Assert.Contains("google_project_iam_member.runtime_vertex", files["compute.tf"]);
         Assert.Contains("secret_versions", files["compute.tf"]);
         Assert.Contains("azure_client_secret[*].name", files["compute.tf"]);
         Assert.Contains("!local.api_mode || !local.use_orleans", files["main.tf"]);
+        Assert.Contains("roles/aiplatform.user", files["main.tf"]);
+        Assert.Contains("aiplatform.googleapis.com", files["main.tf"]);
+        Assert.Contains("GOOGLE_CLOUD_PROJECT", files["main.tf"]);
+        Assert.Contains("GOOGLE_CLOUD_LOCATION", files["main.tf"]);
+        Assert.Contains("AORG_MOCK_TOOLS", files["main.tf"]);
+        Assert.Contains("AORG_PG_MAX_POOL_SIZE", files["main.tf"]);
+        Assert.Contains("cloudrun_memory_bounds", files["main.tf"]);
+        Assert.Contains("cloudrun_memory_mib", files["main.tf"]);
+        Assert.Contains("[vertex]", files["templates/aorg.toml.tftpl"]);
+        Assert.Contains("provider = \"vertex\"", files["templates/aorg.toml.tftpl"]);
+        Assert.Contains("protocol = \"generate_content\"", files["templates/aorg.toml.tftpl"]);
+        Assert.Contains("mode = \"constrained_token\"", files["templates/aorg.toml.tftpl"]);
+        Assert.Contains("max_pool_size = \"$${AORG_PG_MAX_POOL_SIZE}\"", files["templates/aorg.toml.tftpl"]);
         Assert.DoesNotContain("01-hello-actor.aorg", files["variables.tf"]);
 
         var declared = System.Text.RegularExpressions.Regex.Matches(files["variables.tf"], "variable \"([a-z_0-9]+)\"")
@@ -214,8 +279,14 @@ public class GcpDeployCommandTests
             Image = "img",
             ServerMode = "api",
             OrleansProvider = "none",
-            ModelProvider = "foundry",
-            ModelId = "m",
+            ModelProvider = "vertex",
+            ModelId = "gemini-3.5-flash",
+            VertexLocation = "us-central1",
+            MockTools = true,
+            CloudRunCpu = "2",
+            CloudRunMemory = "4Gi",
+            CloudRunConcurrency = 250,
+            DbMaxPoolSize = 100,
             FoundryEndpoint = "https://f",
             AzureTenantId = "t",
             AzureClientId = "c",
@@ -225,6 +296,151 @@ public class GcpDeployCommandTests
         foreach (var (key, _) in GcpDeployPlanner.Build(options, "p1", "us-central1", null, "/tmp/o"))
             Assert.Contains(key, declared);
         Assert.Contains("azure_client_secret", declared);
+        Assert.Contains("db_max_pool_size", declared);
+    }
+
+    [Fact]
+    public void EmbeddedModule_SizesDefaultDbTierAndPostgresPoolSafely()
+    {
+        var files = GcpDeployRunner.EmbeddedModuleFiles().ToDictionary(f => f.RelativePath, f => f.Content);
+
+        // Default tier must exceed the default pool's connection count (db-f1-micro only allows 25).
+        Assert.Matches(@"variable ""db_tier""\s*\{[^}]*default\s*=\s*""db-g1-small""", files["variables.tf"]);
+        Assert.Matches(@"variable ""db_max_pool_size""\s*\{[^}]*default\s*=\s*0", files["variables.tf"]);
+
+        // Pool auto-sizing keeps db-f1-micro and db-g1-small below their usable Cloud SQL max_connections.
+        Assert.Contains("var.db_tier == \"db-f1-micro\" ? 12", files["main.tf"]);
+        Assert.Contains("var.db_tier == \"db-g1-small\" ? 20", files["main.tf"]);
+        Assert.Contains("AORG_PG_MAX_POOL_SIZE = tostring(local.db_max_pool_size)", files["main.tf"]);
+
+        // Bindings template and Orleans Postgres connection string both enforce the pool budget.
+        Assert.Contains("max_pool_size = \"$${AORG_PG_MAX_POOL_SIZE}\"", files["templates/aorg.toml.tftpl"]);
+        Assert.Contains("Maximum Pool Size=${local.db_max_pool_size};Timeout=5", files["secrets.tf"]);
+    }
+
+    [Fact]
+    public void Planner_ParitySettings_WriteAndUpdateVariables()
+    {
+        var created = GcpDeployPlanner.Build(
+            Options() with
+            {
+                AllowedCidr = "203.0.113.4/32",
+                ModelProvider = "vertex",
+                ModelId = "gemini-3.5-flash",
+                VertexLocation = "us-central1",
+                MockTools = true,
+                CloudRunCpu = "2",
+                CloudRunMemory = "4Gi",
+                CloudRunConcurrency = 250,
+                DbMaxPoolSize = 100
+            },
+            "p1", "us-central1", previous: null, orgFile: null);
+
+        Assert.Equal("vertex", (string?)created["model_provider"]);
+        Assert.Equal("gemini-3.5-flash", (string?)created["model_id"]);
+        Assert.Equal("us-central1", (string?)created["vertex_location"]);
+        Assert.True((bool?)created["mock_tools"]);
+        Assert.Equal("2", (string?)created["cloudrun_cpu"]);
+        Assert.Equal("4Gi", (string?)created["cloudrun_memory"]);
+        Assert.Equal(250, (int?)created["cloudrun_concurrency"]);
+        Assert.Equal(100, (int?)created["db_max_pool_size"]);
+
+        // Updating without flags preserves saved values; --no-mock-tools disables mock_tools.
+        var updated = GcpDeployPlanner.Build(
+            Options() with { MockTools = false },
+            "p1", "us-central1", previous: created, orgFile: null);
+
+        Assert.Equal("vertex", (string?)updated["model_provider"]);
+        Assert.Equal("2", (string?)updated["cloudrun_cpu"]);
+        Assert.Equal("4Gi", (string?)updated["cloudrun_memory"]);
+        Assert.Equal(250, (int?)updated["cloudrun_concurrency"]);
+        Assert.Equal(100, (int?)updated["db_max_pool_size"]);
+        Assert.False((bool?)updated["mock_tools"]);
+    }
+
+    [Theory]
+    [InlineData("4", null)]        // default 1Gi is below 2Gi min for 4 vCPU
+    [InlineData(null, "8Gi")]      // default 1 vCPU is below 2 vCPU min for 8Gi
+    [InlineData("1", "256Mi")]     // below 512Mi Gen2 minimum
+    [InlineData("8", "2Gi")]       // below 4Gi min for 8 vCPU
+    [InlineData("2", "16Gi")]      // above 8Gi max for 2 vCPU
+    public void Planner_RejectsInvalidCloudRunCpuMemoryPairs(string? cpu, string? memory)
+    {
+        var ex = Assert.Throws<InvalidOperationException>(() => GcpDeployPlanner.Build(
+            Options() with { AllowedCidr = "203.0.113.4/32", CloudRunCpu = cpu, CloudRunMemory = memory },
+            "p1", "us-central1", previous: null, orgFile: null));
+        Assert.Contains("cloudrun_memory", ex.Message);
+    }
+
+    [Fact]
+    public void Planner_CloudRunCpuMemoryCheck_HandlesSavedStateAndSkipsCompute()
+    {
+        var previous = new JsonObject
+        {
+            ["project_id"] = "p1",
+            ["allowed_cidr"] = "203.0.113.4/32",
+            ["cloudrun_cpu"] = "4",
+            ["cloudrun_memory"] = "4Gi"
+        };
+        // Updating memory to 1Gi while saved CPU is 4 must fail on cloudrun
+        Assert.Throws<InvalidOperationException>(() => GcpDeployPlanner.Build(
+            Options() with { CloudRunMemory = "1Gi" },
+            "p1", "us-central1", previous: previous, orgFile: null));
+
+        // Valid pair succeeds
+        var valid = GcpDeployPlanner.Build(
+            Options() with { CloudRunMemory = "2Gi" },
+            "p1", "us-central1", previous: previous, orgFile: null);
+        Assert.Equal("2Gi", (string?)valid["cloudrun_memory"]);
+
+        // Compute platform ignores Cloud Run CPU/memory limits
+        var compute = GcpDeployPlanner.Build(
+            Options() with { AllowedCidr = "203.0.113.4/32", Platform = "compute", CloudRunCpu = "4", CloudRunMemory = "1Gi" },
+            "p1", "us-central1", previous: null, orgFile: null);
+        Assert.Equal("compute", (string?)compute["platform"]);
+    }
+
+    [Fact]
+    public void EmbeddedModule_PlatformSwitch_OrdersBackendReplacementBeforeBackendDestruction()
+    {
+        var files = GcpDeployRunner.EmbeddedModuleFiles().ToDictionary(f => f.RelativePath, f => f.Content);
+
+        static string ResourceBlock(string hcl, string type, string name)
+        {
+            var header = $"resource \"{type}\" \"{name}\" {{";
+            var start = hcl.IndexOf(header, StringComparison.Ordinal);
+            Assert.True(start >= 0, $"Missing {header}");
+            var depth = 0;
+            for (var i = start; i < hcl.Length; i++)
+            {
+                if (hcl[i] == '{') depth++;
+                else if (hcl[i] == '}' && --depth == 0)
+                    return string.Join('\n', hcl[start..(i + 1)].Split('\n').Where(line => !line.TrimStart().StartsWith('#')));
+            }
+            throw new InvalidOperationException($"Unterminated block {header}");
+        }
+
+        var neg = ResourceBlock(files["lb.tf"], "google_compute_region_network_endpoint_group", "run");
+        Assert.Contains("create_before_destroy = true", neg);
+        Assert.Contains("service = var.name", neg);
+        // Must not depend on google_cloud_run_v2_service.server so create_before_destroy does not propagate to it
+        // and break single-writer destroy-before-create replacement for state_store = "gcs".
+        Assert.DoesNotContain("google_cloud_run_v2_service.server", neg);
+
+        var backend = ResourceBlock(files["lb.tf"], "google_compute_backend_service", "server");
+        Assert.Contains("name                  = \"${var.name}-backend-${var.platform}\"", backend);
+        Assert.Contains("create_before_destroy = true", backend);
+
+        var urlMap = ResourceBlock(files["lb.tf"], "google_compute_url_map", "server");
+        Assert.Contains("depends_on = [google_cloud_run_v2_service.server]", urlMap);
+        Assert.DoesNotContain("create_before_destroy", urlMap);
+
+        var healthCheck = ResourceBlock(files["compute.tf"], "google_compute_health_check", "server");
+        Assert.Contains("create_before_destroy = true", healthCheck);
+
+        var mig = ResourceBlock(files["compute.tf"], "google_compute_region_instance_group_manager", "server");
+        Assert.Contains("create_before_destroy = true", mig);
+        Assert.Contains("sha1(jsonencode(sort(var.zones)))", mig);
     }
 
     [Fact]
@@ -278,6 +494,153 @@ public class GcpDeployCommandTests
         Assert.Equal(0, code2);
         var saved2 = JsonNode.Parse(cloud.Objects["p1-aorg-tfstate/auto-org/aorg.tfvars.json"])!;
         Assert.Equal("dev", (string?)saved2["proof_policy"]);
+    }
+
+    [Fact]
+    public void EmbeddedModule_KeysOrgObjectAndConfigHashOnStableIrHash()
+    {
+        var files = GcpDeployRunner.EmbeddedModuleFiles().ToDictionary(f => f.RelativePath, f => f.Content);
+        var main = files["main.tf"];
+        var config = files["config.tf"];
+        var compute = files["compute.tf"];
+        var variables = files["variables.tf"];
+
+        Assert.Contains("variable \"org_hash\"", variables);
+        Assert.Contains("var.org_hash != \"\" ? var.org_hash : sha256(local.org_content)", main);
+        Assert.Contains("org-${local.org_hash}.orgir.json", main);
+        Assert.Contains("org-${local.org_hash}.aorg", main);
+        Assert.Contains("AORG_BUNDLE = \"/config/${local.org_object}\"", main);
+        Assert.Contains("AORG_SPEC = \"/config/${local.org_object}\"", main);
+
+        Assert.Contains("create_before_destroy = true", config);
+        Assert.Contains("ignore_changes        = [content]", config);
+
+        Assert.Contains("config_hash = sha256(join(\"\\n\", [local.bindings, local.org_hash, local.secret_versions]))", compute);
+        Assert.DoesNotContain("sha256(local.org_content)", compute);
+    }
+
+    [Fact]
+    public void OrgContentSha256_HashesActualIrPreservingNumericTypes_AndIgnoresStaleCertificateIrSha()
+    {
+        var staleCertA = System.Text.Encoding.UTF8.GetBytes("""
+            {
+              "bundleVersion": "1.0",
+              "attestation": { "certificate": { "irSha256": "0000000000000000000000000000000000000000000000000000000000000000", "issuedAt": "2026-12-16T00:00:01Z" } },
+              "ir": { "name": "Demo", "value": 0 }
+            }
+            """);
+        var staleCertSameIr = System.Text.Encoding.UTF8.GetBytes("""
+            {
+              "bundleVersion": "1.0",
+              "attestation": { "certificate": { "irSha256": "0000000000000000000000000000000000000000000000000000000000000000", "issuedAt": "2026-12-16T00:00:09Z" } },
+              "ir": { "value": 0, "name": "Demo" }
+            }
+            """);
+        var staleCertFloatIr = System.Text.Encoding.UTF8.GetBytes("""
+            {
+              "bundleVersion": "1.0",
+              "attestation": { "certificate": { "irSha256": "0000000000000000000000000000000000000000000000000000000000000000", "issuedAt": "2026-12-16T00:00:09Z" } },
+              "ir": { "name": "Demo", "value": 0.0 }
+            }
+            """);
+        var signedSameIr = System.Text.Encoding.UTF8.GetBytes("""
+            {
+              "bundleVersion": "1.0",
+              "attestation": {
+                "certificate": { "issuedAt": "2026-12-16T00:00:09Z" },
+                "envelope": { "payloadType": "application/vnd.in-toto+json", "payload": "abc", "signatures": [] }
+              },
+              "ir": { "name": "Demo", "value": 0 }
+            }
+            """);
+
+        Assert.Equal(GcpDeploy.OrgContentSha256(staleCertA), GcpDeploy.OrgContentSha256(staleCertSameIr));
+        Assert.NotEqual(new string('0', 64), GcpDeploy.OrgContentSha256(staleCertA));
+        Assert.NotEqual(GcpDeploy.OrgContentSha256(staleCertA), GcpDeploy.OrgContentSha256(staleCertFloatIr));
+        Assert.NotEqual(GcpDeploy.OrgContentSha256(staleCertA), GcpDeploy.OrgContentSha256(signedSameIr));
+    }
+
+    [Theory]
+    [InlineData("postgres")]
+    [InlineData("gcs")]
+    public async Task Execute_RedeployingUnchangedAorgSpec_KeepsStableBundleHashAndTerraformVars(string stateStore)
+    {
+        var specPath = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "..", "examples/learning-curve/01-hello-actor.aorg"));
+        var cloud = new FakeCloud();
+        var extra = new Dictionary<string, JsonNode> { ["state_store"] = JsonValue.Create(stateStore)! };
+
+        var tf1 = new FakeTerraform();
+        var code1 = await GcpDeployRunner.ExecuteAsync(
+            Options() with { OrgPath = specPath, AllowedCidr = "203.0.113.4/32", ExtraVariables = extra },
+            "p1", "us-central1", cloud, tf1, new StringWriter(), new StringWriter(), CancellationToken.None);
+        Assert.Equal(0, code1);
+        Assert.NotNull(tf1.OrgBundleBytes);
+
+        await Task.Delay(25);
+
+        var tf2 = new FakeTerraform();
+        var code2 = await GcpDeployRunner.ExecuteAsync(
+            Options() with { OrgPath = specPath, DryRun = true, AllowedCidr = "203.0.113.4/32", ExtraVariables = extra },
+            "p1", "us-central1", cloud, tf2, new StringWriter(), new StringWriter(), CancellationToken.None);
+        Assert.Equal(0, code2);
+        Assert.NotNull(tf2.OrgBundleBytes);
+
+        // Two builds of the same .aorg spec differ only in attestation.certificate.issuedAt.
+        Assert.NotEqual(tf1.OrgBundleBytes, tf2.OrgBundleBytes);
+
+        using var doc1 = System.Text.Json.JsonDocument.Parse(tf1.OrgBundleBytes!);
+        using var doc2 = System.Text.Json.JsonDocument.Parse(tf2.OrgBundleBytes!);
+        var cert1 = doc1.RootElement.GetProperty("attestation").GetProperty("certificate");
+        var cert2 = doc2.RootElement.GetProperty("attestation").GetProperty("certificate");
+        Assert.NotEqual(cert1.GetProperty("issuedAt").GetString(), cert2.GetProperty("issuedAt").GetString());
+        Assert.Equal(cert1.GetProperty("irSha256").GetString(), cert2.GetProperty("irSha256").GetString());
+        Assert.Equal(GcpDeploy.OrgContentSha256(tf1.OrgBundleBytes!), GcpDeploy.OrgContentSha256(tf2.OrgBundleBytes!));
+        Assert.Equal(cert1.GetProperty("irSha256").GetString(), GcpDeploy.OrgContentSha256(tf1.OrgBundleBytes!));
+
+        // All Terraform variables other than the temp org_file path (including org_hash) stay identical across redeploys.
+        var vars1 = JsonNode.Parse(tf1.TfVars)!.AsObject()
+            .Where(kv => kv.Key != "org_file")
+            .OrderBy(kv => kv.Key, StringComparer.Ordinal)
+            .ToDictionary(kv => kv.Key, kv => kv.Value?.ToJsonString());
+        var vars2 = JsonNode.Parse(tf2.TfVars)!.AsObject()
+            .Where(kv => kv.Key != "org_file")
+            .OrderBy(kv => kv.Key, StringComparer.Ordinal)
+            .ToDictionary(kv => kv.Key, kv => kv.Value?.ToJsonString());
+        Assert.Equal(vars1, vars2);
+        Assert.Equal($"\"{cert1.GetProperty("irSha256").GetString()}\"", vars1["org_hash"]);
+        var saved = JsonNode.Parse(cloud.Objects["p1-aorg-tfstate/auto-org/aorg.tfvars.json"])!;
+        Assert.Equal("", (string?)saved["org_hash"]);
+    }
+
+    [Fact]
+    public async Task Execute_DamagedOrgIrBundle_FailsBeforeTerraform()
+    {
+        var specPath = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "..", "examples/learning-curve/01-hello-actor.aorg"));
+        var bundlePath = Path.Combine(Path.GetTempPath(), $"aorg-gcp-damaged-{Guid.NewGuid():N}.orgir.json");
+        try
+        {
+            var (buildCode, validBytes) = await AwsDeployRunner.PrepareOrgAsync(
+                specPath, new StringWriter(), new StringWriter(), CancellationToken.None);
+            Assert.Equal(0, buildCode);
+
+            var node = JsonNode.Parse(validBytes!)!.AsObject();
+            node["contractSha256"] = new string('0', 64);
+            await File.WriteAllTextAsync(bundlePath, node.ToJsonString());
+
+            var terraform = new FakeTerraform();
+            var stderr = new StringWriter();
+            var code = await GcpDeployRunner.ExecuteAsync(
+                Options() with { OrgPath = bundlePath, AllowedCidr = "203.0.113.4/32" },
+                "p1", "us-central1", new FakeCloud(), terraform, new StringWriter(), stderr, CancellationToken.None);
+
+            Assert.Equal(1, code);
+            Assert.Contains("contract_sha256 mismatch", stderr.ToString());
+            Assert.Empty(terraform.Commands);
+        }
+        finally
+        {
+            if (File.Exists(bundlePath)) File.Delete(bundlePath);
+        }
     }
 
     [Fact]
@@ -655,6 +1018,7 @@ public class GcpDeployCommandTests
         public List<string> InitArgs { get; } = [];
         public bool SawBackend { get; private set; }
         public string TfVars { get; private set; } = "";
+        public byte[]? OrgBundleBytes { get; private set; }
         public IReadOnlyDictionary<string, string> Env { get; private set; } = new Dictionary<string, string>();
         public string? FailCommand { get; init; }
         public Action<IReadOnlyList<string>>? Before { get; set; }
@@ -674,6 +1038,9 @@ public class GcpDeployCommandTests
             SawBackend = File.Exists(Path.Combine(workDir, "aorg_backend.tf"));
             Assert.True(File.Exists(Path.Combine(workDir, "main.tf")));
             TfVars = File.ReadAllText(Path.Combine(workDir, "terraform.tfvars.json"));
+            var orgBundlePath = Path.Combine(workDir, "org.orgir.json");
+            if (File.Exists(orgBundlePath))
+                OrgBundleBytes = File.ReadAllBytes(orgBundlePath);
             Env = env;
             if (ct.IsCancellationRequested)
             {

@@ -12,19 +12,21 @@ public static partial class OrgModelChecker
     // the same key's queued progress turn. No bounded search result discharges induction.
     internal static bool WitnessRankedStart(OrgSpec spec, VerifyDecl verify, ActorDecl actor, ResponseAssertion rule, string progress)
     {
-        var ctx = BuildContext(spec, verify);
-        var inputs = new List<Successor>();
+        var ctx = BuildContext(spec, verify, IntBound(verify, "MaxStates", 200_000));
+        var inputs = new SuccessorBatch(ctx.MaxStates);
         var initial = BuildInitialState(spec, verify, ctx.Msgs);
         if (AdvanceMonitors(ctx, initial, null) is not null) return false;
-        ExpandWorldInputs(ctx, initial, inputs);
-        foreach (var input in inputs)
+        try { ExpandWorldInputs(ctx, initial, inputs); }
+        catch (ExpansionException) { return false; } // No complete witness search; the rank stays unknown.
+        foreach (var input in inputs.Steps)
         {
             var msg = input.Next.Mailbox.Single();
             if (msg.Target != actor.Name || msg.Sender == actor.Name || msg.MsgType == progress) continue;
             if (AdvanceMonitors(ctx, input.Next, input) is not null) continue;
-            var turns = new List<Successor>();
-            ExpandActorMessage(ctx, input.Next, 0, actor, turns);
-            foreach (var step in turns)
+            var turns = new SuccessorBatch(ctx.MaxStates);
+            try { ExpandActorMessage(ctx, input.Next, 0, actor, turns); }
+            catch (ExpansionException) { return false; }
+            foreach (var step in turns.Steps)
             {
                 if (step.Failure is not null || step.Event is not ActorTurnEvent { Outcome: TurnOutcome.Committed } turn) continue;
                 var delivered = turn.Message.Payload;
@@ -170,7 +172,7 @@ public static partial class OrgModelChecker
     }
 
     // Each product state already has a shortest prefix. Restrict only the loop, not the
-    // prefix or the enabled masks, to states still owing this exact property/key pair.
+    // prefix or the enabled classes, to states still owing this exact property/key pair.
     private sealed record PendingWitness(MonitorFailure Failure, List<(int From, int To, int Class)> Path, int LoopStart);
 
     private static PendingWitness? FindPendingWitness(StateGraph graph)

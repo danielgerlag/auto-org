@@ -40,8 +40,17 @@ internal static class AssuranceReport
         var coverage = cert.Coverage;
         var engines = cert.Engines ?? [];
         var properties = cert.Properties ?? [];
+        var invariants = properties.Count(p => p.Kind == "invariant" && !p.IsUnbounded);
+        var validated = properties.Count(p => p.Kind == "inductive_invariant" && p.IsValidatedUnboundedProof);
+        if (cert.Tier == ProofTiers.StrictFormal && invariants > 0 && validated < invariants)
+        {
+            var scope = validated == 0 ? "FINITE ONLY" : "PARTIAL UNBOUNDED SAFETY";
+            output.WriteLine($"  [SCOPE] {scope}: {validated}/{invariants} invariant(s) have fuzz-validated unbounded proofs. " +
+                "Use `require unbounded safety` in assurance to require all of them.");
+        }
         output.WriteLine($"  Coverage: {coverage.PropertiesProved}/{coverage.PropertiesChecked} bounded properties proved, " +
-            $"{coverage.ExploredStates} states, {coverage.TransitionsExplored} transitions, {coverage.DecisionsSkipped} skipped decision(s).");
+            $"{coverage.ExploredStates} states, {coverage.TransitionsExplored} transitions, " +
+            $"{coverage.DecisionsProved}/{coverage.DecisionsTotal} decision table(s) universally proved, {coverage.DecisionsSkipped} skipped decision(s).");
         if (coverage.PropertiesChecked == 0 && !properties.Any(p => p.Kind == "conservation"))
             output.WriteLine("  No bounded properties checked; add a verify block with an invariant, temporal or effect property.");
         if (!modelsReported)
@@ -86,8 +95,14 @@ internal static class AssuranceReport
         output.WriteLine($"  [BOUNDS] {b.Verify}: AutoDomains={b.AutoDomains} {string.Join(" ", declared)}");
         if (b.EffectiveLimits is { } limits)
             output.WriteLine($"  [LIMITS] {string.Join(" ", limits.Select(kv => $"{kv.Key}={kv.Value}"))}");
-        output.WriteLine($"  [ASSUME] world inputs: {(b.ExternalEmits.Count == 0 ? "none" : string.Join(", ", b.ExternalEmits))}" +
-            (b.Temporals.Count > 0 || b.Responses is { Count: > 0 } ? "; weak fairness for liveness" : ""));
+        var inputs = b.Assumptions?.WorldInputs ?? b.ExternalEmits;
+        output.WriteLine($"  [ASSUME] world inputs: {(inputs.Count == 0 ? "none" : string.Join(", ", inputs))}");
+        if (b.Assumptions is { } model)
+        {
+            output.WriteLine($"  [ASSUME] delivery: {model.Delivery}");
+            output.WriteLine($"  [ASSUME] scheduling: {model.Fairness}");
+        }
+        else output.WriteLine("  [ASSUME] delivery and fairness not recorded in this certificate.");
         if (live) return;
         foreach (var (name, count) in b.EffectTriggers ?? new Dictionary<string, int>())
             output.WriteLine($"  [EFFECT] {b.Verify}.{name}: bounded triggers={count}");
@@ -118,6 +133,8 @@ internal static class AssuranceReport
             outcome += Fragment(p.FuzzValidated);
         else if (p.Result == ProofPropertyResults.Vacuous && p.Detail is null)
             outcome += " (not exercised; check the trigger, inputs and bounds)";
+        else if (p.Result == ProofPropertyResults.Skipped && p.Kind == "decision")
+            outcome = "SKIPPED (bounded only)";
         else if (p.Result == ProofPropertyResults.Skipped && !p.IsUnbounded)
             outcome = "INCONCLUSIVE (run stopped before a verdict)";
         else if (p.Result == ProofPropertyResults.Violated)

@@ -23,7 +23,8 @@ public sealed class SmtProofArtifacts
         _problems.Add(new(kind, subjects.ToArray(), site, premises.ToString().ReplaceLineEndings("\n"), violation));
     }
 
-    public static InductionReport Export(OrgSpec spec, string directory, int timeoutMs, bool alethe = false, int bmcDepth = 3)
+    public static InductionReport Export(OrgSpec spec, string directory, int timeoutMs, bool alethe = false,
+        int bmcDepth = 3, bool satWitness = false)
     {
         var path = Path.GetFullPath(directory);
         if (Directory.Exists(path) || File.Exists(path))
@@ -32,7 +33,7 @@ public sealed class SmtProofArtifacts
         Directory.CreateDirectory(staging);
         try
         {
-            var report = new SmtProofArtifacts().Run(spec, staging, timeoutMs, alethe, bmcDepth, checking: false);
+            var report = new SmtProofArtifacts().Run(spec, staging, timeoutMs, alethe, bmcDepth, satWitness, checking: false);
             if (report.Passed) Directory.Move(staging, path);
             return report;
         }
@@ -42,13 +43,14 @@ public sealed class SmtProofArtifacts
         }
     }
 
-    public static InductionReport Check(OrgSpec spec, string directory, int timeoutMs, bool alethe = false, int bmcDepth = 3)
+    public static InductionReport Check(OrgSpec spec, string directory, int timeoutMs, bool alethe = false,
+        int bmcDepth = 3, bool satWitness = false)
     {
         if (!Directory.Exists(directory)) throw new DirectoryNotFoundException($"Missing SMT artifact directory: {directory}");
-        return new SmtProofArtifacts().Run(spec, directory, timeoutMs, alethe, bmcDepth, checking: true);
+        return new SmtProofArtifacts().Run(spec, directory, timeoutMs, alethe, bmcDepth, satWitness, checking: true);
     }
 
-    private InductionReport Run(OrgSpec spec, string directory, int timeoutMs, bool alethe, int bmcDepth, bool checking)
+    private InductionReport Run(OrgSpec spec, string directory, int timeoutMs, bool alethe, int bmcDepth, bool satWitness, bool checking)
     {
         var solver = SmtSolverLocator.Locate(out var reason) ?? throw new SmtSolverException(reason);
         var report = InductiveInvariantProver.Prove(spec, new InductionOptions
@@ -71,6 +73,7 @@ public sealed class SmtProofArtifacts
         }
 
         using var replay = SmtSession.Start(solver, timeoutMs);
+        var irHash = OrgBundle.ComputeIrSha256(spec);
         var queries = new List<Query>();
         foreach (var problem in _problems)
         {
@@ -81,11 +84,22 @@ public sealed class SmtProofArtifacts
                 var file = stem + ".smt2";
                 var body = problem.Premises + (expected == "sat" ? "" : $"(assert {problem.Violation})\n");
                 var smt = Encoding.UTF8.GetBytes($"(set-logic ALL)\n{body}(check-sat)\n");
+                var hash = Hash(smt);
                 WriteOrCompare(file, smt);
                 replay.Replay(body, expected, file);
                 string? proof = null;
                 string? proofHash = null;
-                if (alethe && expected == "unsat")
+                if (satWitness && expected == "sat")
+                {
+                    proof = stem + ".witness.json";
+                    var path = Path.Combine(directory, proof);
+                    var witness = new SatWitness(problem.Premises, file, hash, irHash);
+                    var bytes = checking ? File.ReadAllBytes(path) : witness.Create(replay);
+                    witness.Check(bytes);
+                    if (!checking) File.WriteAllBytes(path, bytes);
+                    proofHash = Hash(bytes);
+                }
+                else if (alethe && expected == "unsat")
                 {
                     proof = stem + ".alethe";
                     var path = Path.Combine(directory, proof);
@@ -93,13 +107,20 @@ public sealed class SmtProofArtifacts
                     if (!checking) File.WriteAllBytes(path, bytes);
                     proofHash = Hash(bytes);
                 }
-                queries.Add(new(problem.Kind, problem.Subjects, problem.Site, file, expected, Hash(smt), proof, proofHash));
+                queries.Add(new(problem.Kind, problem.Subjects, problem.Site, file, expected, hash, proof, proofHash));
             }
         }
         WriteOrCompare("manifest.json", JsonSerializer.SerializeToUtf8Bytes(new
         {
-            format = "aorg-smt-v1", ir_sha256 = OrgBundle.ComputeIrSha256(spec),
-            mode = alethe ? "alethe" : "replay", queries
+            format = "aorg-smt-v1", ir_sha256 = irHash,
+            mode = (alethe, satWitness) switch
+            {
+                (true, true) => "alethe+sat-witness",
+                (false, true) => "sat-witness",
+                (true, false) => "alethe",
+                _ => "replay"
+            },
+            queries
         }, new JsonSerializerOptions { WriteIndented = true, NewLine = "\n", PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower }));
         if (checking && Directory.EnumerateFileSystemEntries(directory).Count() != 1 + queries.Count + queries.Count(q => q.Proof is not null))
             throw new InvalidDataException("Unexpected files in SMT artifact directory.");

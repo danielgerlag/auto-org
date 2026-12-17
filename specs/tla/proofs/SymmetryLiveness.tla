@@ -5,7 +5,7 @@
 (* symmetry reduction is on; SymmetricIds also scans temporal predicates). *)
 (*                                                                         *)
 (* The full state graph has edges <<u, l, v>> labelled by a fairness class *)
-(* (Class) or an unfair label (world inputs, lost ephemeral timers).  A    *)
+(* (Class) or an unfair label (optional inputs, lost ephemeral timers). A  *)
 (* renaming p in Perm maps edges to edges with the same label (fairness    *)
 (* classes are per handler, actor, agent and role, never per Id value) and *)
 (* preserves the property P (Good).  The BFS explores representatives R,   *)

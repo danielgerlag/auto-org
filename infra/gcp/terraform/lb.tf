@@ -43,13 +43,22 @@ resource "google_compute_region_network_endpoint_group" "run" {
   network_endpoint_type = "SERVERLESS"
 
   cloud_run {
-    service = google_cloud_run_v2_service.server[0].name
+    # Reference the service name directly rather than google_cloud_run_v2_service.server[0].name
+    # so create_before_destroy on the NEG/backend service does not propagate to the Cloud Run
+    # service (which must destroy-before-create when state_store = "gcs" enforces a single writer).
+    service = var.name
   }
+
+  lifecycle {
+    create_before_destroy = true
+  }
+
+  depends_on = [google_project_service.apis]
 }
 
 resource "google_compute_backend_service" "server" {
   count                 = var.load_balancer ? 1 : 0
-  name                  = "${var.name}-backend"
+  name                  = "${var.name}-backend-${var.platform}"
   load_balancing_scheme = "EXTERNAL_MANAGED"
   protocol              = "HTTP"
   security_policy       = google_compute_security_policy.allowlist[0].id
@@ -73,12 +82,19 @@ resource "google_compute_backend_service" "server" {
       capacity_scaler = 1.0
     }
   }
+
+  lifecycle {
+    create_before_destroy = true
+  }
 }
 
 resource "google_compute_url_map" "server" {
   count           = var.load_balancer ? 1 : 0
   name            = "${var.name}-urlmap"
   default_service = google_compute_backend_service.server[0].id
+  # Wait for Cloud Run provisioning before cutting over the URL map on compute -> cloudrun
+  # without propagating create_before_destroy to google_cloud_run_v2_service.server.
+  depends_on = [google_cloud_run_v2_service.server]
 }
 
 resource "google_compute_url_map" "redirect" {

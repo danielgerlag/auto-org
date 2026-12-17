@@ -199,8 +199,8 @@ public static class TlaEmitter
 
     private static string MsgEnvelope(string src, string dst, string type, string key, string payload, bool snowcatTyped) =>
         snowcatTyped
-            ? $"[src |-> {src}, dst |-> {dst}, type |-> {type}, key |-> {key}, turn |-> 0, payload |-> {payload}]"
-            : $"[src |-> {src}, dst |-> {dst}, type |-> {type}, key |-> {key}, payload |-> {payload}]";
+            ? $"[src |-> {src}, dst |-> {dst}, type |-> {type}, key |-> {key}, turn |-> 0, toolCalls |-> 0, payload |-> {payload}]"
+            : $"[src |-> {src}, dst |-> {dst}, type |-> {type}, key |-> {key}, toolCalls |-> 0, payload |-> {payload}]";
 
     private static string TypedBagOf(IEnumerable<string> msgs) =>
         msgs.Select(m => $"_ao_BagSingle({m})").Aggregate((acc, x) => $"_ao_BagAdd({acc}, {x})");
@@ -211,14 +211,8 @@ public static class TlaEmitter
     private static string RemoveFromMailbox(string mbExpr, string? channelField, string msgExpr, bool snowcatTyped) =>
         snowcatTyped ? $"[{mbExpr} EXCEPT !.{channelField} = _ao_BagRemoveOne(@, {msgExpr})]" : RemoveOneCopy(mbExpr, msgExpr);
 
-    private static string SnowcatFieldType(string typeName, bool floatPairs = false) => typeName switch
-    {
-        "Int" => "Int",
-        "Float" => floatPairs ? "<<Int, Int>>" : "Int",
-        "Bool" => "Bool",
-        _ when typeName.StartsWith("Set", StringComparison.Ordinal) || typeName.StartsWith("List", StringComparison.Ordinal) => "Set(Str)",
-        _ => "Str"
-    };
+    private static string SnowcatFieldType(string typeName, bool floatPairs = false) =>
+        SnowcatVType(TypeOfDecl(typeName), floatPairs);
 
     private static string SnowcatVType(VType t, bool floatPairs = false) => t.Kind switch
     {
@@ -301,11 +295,11 @@ public static class TlaEmitter
         if (actor.KeyBy is null || !payloadFieldExprs.TryGetValue(actor.KeyBy.Name, out var k))
             return Quote(OrgStepKernel.SingletonKey);
         var typeName = msg?.Fields.FirstOrDefault(f => f.Name == actor.KeyBy.Name)?.TypeName ?? actor.KeyBy.TypeName;
-        return typeName switch
+        return TypeOfDecl(typeName).Kind switch
         {
-            "Int" => $"ToString({k})",
+            VKind.Int => $"ToString({k})",
             // The runtime keys by `value.ToString()`, which TLA+ cannot reproduce for scaled floats or booleans.
-            "Float" or "Bool" => throw new TlaEmitException(
+            VKind.Fix or VKind.Bool => throw new TlaEmitException(
                 $"actor '{actor.Name}' is addressed by the {typeName} field '{actor.KeyBy.Name}' of '{msg?.Name}'; the TLA+ backend only supports Id, Str, enum and Int instance keys."),
             _ => k
         };
@@ -710,9 +704,10 @@ public static class TlaEmitter
 
         var nextDisjuncts = new List<string>();
         var worldFairnessClasses = new List<List<string>>();
-        sb.AppendLine(@"\* --- World External Input Steps (one step per derived payload, at most MaxWorldInputsPerKey per key) ---");
+        sb.AppendLine(@"\* --- World External Input Steps (repeatable payloads; one counter per declaration and key) ---");
         int maxWorldPerKey = OrgModelChecker.IntBound(verify, OrgModelChecker.MaxWorldInputsPerKeyBound, OrgModelChecker.DefaultMaxWorldInputsPerKey);
         int worldInputId = 0;
+        int worldGroupCount = 0;
         for (int wi = 0; wi < verify.ExternalEmits.Count; wi++)
         {
             var we = verify.ExternalEmits[wi];
@@ -720,10 +715,10 @@ public static class TlaEmitter
             var targetActor = actorByName.GetValueOrDefault(we.TargetActor);
 
             var payloads = EnumerateTlaPayloads(mdecl, verify, spec, domains, floatEnc, we.TargetActor);
-            var steps = new List<(int Wid, string KeyExpr, string Group, Dictionary<string, string> Payload)>();
-            // Fairness class world(i): every input step generated for this `world_emit` declaration.
+            var groupIds = new Dictionary<string, int>(StringComparer.Ordinal);
+            // Optional declarations still contribute every step to Next, but none to Fairness.
             var worldClass = new List<string>();
-            worldFairnessClasses.Add(worldClass);
+            if (!we.Optional) worldFairnessClasses.Add(worldClass);
             foreach (var pl in payloads)
             {
                 var keyExpr = targetActor is not null ? RuntimeKeyExpr(targetActor, mdecl, pl) : Quote(OrgStepKernel.SingletonKey);
@@ -731,26 +726,21 @@ public static class TlaEmitter
                 var group = targetActor is not null
                     ? keyExpr
                     : string.Join(",", mdecl.Fields.Where(f => f.TypeName == "Id").Select(f => pl[f.Name]));
-                steps.Add((worldInputId++, keyExpr, group, pl));
-            }
+                if (!groupIds.TryGetValue(group, out int groupId))
+                    groupIds[group] = groupId = ++worldGroupCount;
 
-            foreach (var (wid, keyExpr, group, pl) in steps)
-            {
-                var stepName = $"World_{wid}_{SafeId(we.ExternalName)}_{SafeId(we.MsgType)}_Step";
+                var stepName = $"World_{worldInputId++}_{SafeId(we.ExternalName)}_{SafeId(we.MsgType)}_Step";
                 nextDisjuncts.Add(stepName);
                 worldClass.Add(stepName);
-                var groupIds = steps.Where(s => s.Group == group).Select(s => s.Wid).ToList();
 
                 var payloadStr = mdecl.Fields.Count == 0
                     ? "[_empty |-> TRUE]"
                     : "[" + string.Join(", ", mdecl.Fields.Select(f => $"{SafeId(f.Name)} |-> {pl[f.Name]}")) + "]";
 
                 sb.AppendLine($"{stepName} ==");
-                sb.AppendLine($"  /\\ {wid} \\notin worldFired");
-                if (groupIds.Count > maxWorldPerKey)
-                    sb.AppendLine($"  /\\ Cardinality(worldFired \\cap {{{string.Join(", ", groupIds)}}}) < {maxWorldPerKey}");
+                sb.AppendLine($"  /\\ worldFired[{groupId}] < {maxWorldPerKey}");
                 sb.AppendLine(snowcatTyped ? "  /\\ pendingCount < MaxMailboxes" : "  /\\ PendingCount(mailboxes) < MaxMailboxes");
-                sb.AppendLine($"  /\\ worldFired' = worldFired \\cup {{{wid}}}");
+                sb.AppendLine($"  /\\ worldFired' = [worldFired EXCEPT ![{groupId}] = @ + 1]");
                 var worldEnvMsg = MsgEnvelope(Quote(we.ExternalName), Quote(we.TargetActor), Quote(we.MsgType), keyExpr, payloadStr, snowcatTyped);
                 sb.AppendLine($"  /\\ mailboxes' = {AddToMailbox("mailboxes", snowcatTyped ? MsgChannelField(we.MsgType) : null, [worldEnvMsg], snowcatTyped)}");
                 if (snowcatTyped)
@@ -1049,7 +1039,16 @@ public static class TlaEmitter
             nextDisjuncts.Add(stepName);
 
             bool pinKeys = !(verify.Bounds.TryGetValue(OrgModelChecker.AgentKeyPinningBound, out var pk) && pk.Count > 0 && !ExprEvaluator.ToBool(pk[0]));
-            int toolSpendCents = ToCents(OrgModelChecker.AgentMaxToolSpendUsd(ag, spec), $"tool spend of agent {ag.Name}");
+            var spendSet = $"Agent_{ag.Name}_Spends";
+            List<OrgModelChecker.AgentSpend> spends;
+            try { spends = maxAgentSteps > 0 ? OrgModelChecker.AgentToolSpends(ag, spec, OrgModelChecker.IntBound(verify, "MaxStates", int.MaxValue)) : []; }
+            catch (OrgModelChecker.ExpansionException ex) { throw new TlaEmitException(ex.Message); }
+            bool priced = spends.Count > 1;
+            if (priced)
+            {
+                var choices = spends.Select(s => $"[cents |-> {ToCents(s.Usd, $"tool spend of agent {ag.Name}")}, calls |-> {s.Calls}]");
+                sb.AppendLine($"{spendSet} == {{{string.Join(", ", choices)}}}");
+            }
             int maxEmits = OrgModelChecker.IntBound(verify, OrgModelChecker.MaxAgentEmitsPerActivationBound, OrgModelChecker.DefaultMaxAgentEmitsPerActivation);
 
             string RenderAgentBody(MsgDecl? inMsg, string indent)
@@ -1127,13 +1126,15 @@ public static class TlaEmitter
                     asb.AppendLine($"{indent}                  {FormatUnchanged("escalated", "mailboxes")})");
                 }
 
-                // A continuing activation keeps its inbound message, tagged with how many emits it has made so far.
+                // Both emits and priced calls consume the same activation's turn budget.
                 string turnExpr = snowcatTyped
                     ? "_ao_msg.turn"
                     : "(IF \"_ao_turn\" \\in DOMAIN _ao_msg.payload THEN _ao_msg.payload[\"_ao_turn\"] ELSE 0)";
+                string turnsUsed = priced ? $"{turnExpr} + _ao_msg.toolCalls + _ao_tc.calls + 1" : $"{turnExpr} + 1";
+                string updateCalls = priced ? ", !.toolCalls = @ + _ao_tc.calls" : "";
                 string continued = snowcatTyped
-                    ? "[_ao_msg EXCEPT !.turn = @ + 1]"
-                    : $"[_ao_msg EXCEPT !.payload = (\"_ao_turn\" :> {turnExpr} + 1) @@ _ao_msg.payload]";
+                    ? $"[_ao_msg EXCEPT !.turn = @ + 1{updateCalls}]"
+                    : $"[_ao_msg EXCEPT !.payload = (\"_ao_turn\" :> {turnExpr} + 1) @@ _ao_msg.payload{updateCalls}]";
 
                 foreach (var route in ag.Emits)
                 {
@@ -1143,7 +1144,7 @@ public static class TlaEmitter
                         // Same choices as the BFS checker: optional priced tool spend, and whether the activation keeps going
                         // after this emit (`_ao_cont`, only while another agent step remains).
                         var quantifiers = new List<string>();
-                        if (toolSpendCents > 0) quantifiers.Add($"_ao_tc \\in {{0, {toolSpendCents}}}");
+                        if (priced) quantifiers.Add($"_ao_tc \\in {spendSet}");
                         quantifiers.Add("_ao_cont \\in BOOLEAN");
                         string remaining = snowcatTyped
                             ? $"(IF _ao_cont THEN [mailboxes EXCEPT !.{inCh} = _ao_BagAdd(_ao_BagRemoveOne(@, _ao_msg), _ao_BagSingle({continued}))] ELSE {consumedMsg})"
@@ -1225,9 +1226,10 @@ public static class TlaEmitter
                         }
 
                         asb.AppendLine($"{indent}              \\/ (\\E {string.Join(", ", quantifiers)} :");
-                        asb.AppendLine($"{indent}                    /\\ (_ao_cont => (agentSteps + 1 < MaxAgentSteps /\\ {turnExpr} + 1 < {maxEmits}))");
+                        asb.AppendLine($"{indent}                    /\\ {turnsUsed} <= {ag.MaxTurns}");
+                        asb.AppendLine($"{indent}                    /\\ (_ao_cont => (agentSteps + 1 < MaxAgentSteps /\\ {turnExpr} + 1 < {maxEmits} /\\ {turnsUsed} < {ag.MaxTurns}))");
                         asb.AppendLine($"{indent}                    /\\ agentSteps' = agentSteps + 1");
-                        asb.AppendLine($"{indent}                    /\\ correlationCostCents' = correlationCostCents + {agentStepCostCents}{(toolSpendCents > 0 ? " + _ao_tc" : "")}");
+                        asb.AppendLine($"{indent}                    /\\ correlationCostCents' = correlationCostCents + {agentStepCostCents}{(priced ? " + _ao_tc.cents" : "")}");
                         asb.AppendLine($"{indent}                    /\\ correlationTokens' = correlationTokens + {agentStepTokens}");
                         asb.AppendLine($"{indent}                    /\\ mailboxes' = {mailboxUpdate}");
                         if (snowcatTyped)
@@ -1344,7 +1346,7 @@ public static class TlaEmitter
         sb.AppendLine(snowcatTyped ? "  /\\ mailboxes = EmptyMailboxes" : "  /\\ mailboxes = EmptyBag");
         sb.AppendLine("  /\\ approvals = {}");
         sb.AppendLine("  /\\ escalated = {}");
-        sb.AppendLine("  /\\ worldFired = {}");
+        sb.AppendLine($"  /\\ worldFired = [_ao_g \\in 1..{worldGroupCount} |-> 0]");
         sb.AppendLine("  /\\ agentSteps = 0");
         sb.AppendLine("  /\\ correlationCostCents = 0");
         sb.AppendLine("  /\\ correlationTokens = 0");
@@ -1367,7 +1369,7 @@ public static class TlaEmitter
         sb.AppendLine();
 
         // Weak fairness per class, the same classes the BFS checker uses: handler(A,i) (delivery + resume steps), drop(A),
-        // agent(G), role(R) and world(i) (all inputs of one `world_emit`). Only losing an ephemeral timer is unfair.
+        // agent(G), role(R) and world(i) (all inputs of one fair `world_emit`).
         var fairness = new List<string>();
         fairness.AddRange(handlerFairnessClasses.Values.Select(steps => $"WF_vars({string.Join(" \\/ ", steps)})"));
         fairness.AddRange(dropSteps.Select(step => $"WF_vars({step})"));
@@ -1429,7 +1431,7 @@ public static class TlaEmitter
         if (snowcatTyped)
         {
             var mailboxesSnowcatType = "[" + string.Join(", ", channels.Select(c =>
-                $"{c.FieldName}: [src: Str, dst: Str, type: Str, key: Str, turn: Int, payload: {c.PayloadSnowcatType}] -> Int")) + "]";
+                $"{c.FieldName}: [src: Str, dst: Str, type: Str, key: Str, turn: Int, toolCalls: Int, payload: {c.PayloadSnowcatType}] -> Int")) + "]";
             var outboxSnowcatType = $"[mb: {mailboxesSnowcatType}, drops: Set(Str), ap: Set([actor: Str, key: Str, role: Str, hash: Str]), esc: Bool, pc: Int]";
 
             if (hasReentrant && env.ResumeSpecs.Count > 0)
@@ -1443,7 +1445,7 @@ public static class TlaEmitter
                 if (v == "mailboxes") return mailboxesSnowcatType;
                 if (v is "agentSteps" or "correlationCostCents" or "correlationTokens" or "stepParity" or "pendingCount") return "Int";
                 if (v == ContractViolationVar) return "Str";
-                if (v == "worldFired") return "Set(Int)";
+                if (v == "worldFired") return "Int -> Int";
                 if (v == "escalated") return "Set(Str)";
                 if (v == "approvals") return "Set([actor: Str, key: Str, role: Str, hash: Str])";
                 if (v == "tunables")
@@ -1461,6 +1463,7 @@ public static class TlaEmitter
                         var elemFields = new List<string>
                         {
                             "key: Str",
+                            "slot: Int",
                             $"payload: {SnowcatVType(rs.Turn.ParamType, floatEnc.UsePairs)}",
                             $"locals: {SnowcatRecType(rs.CapturedLocals, k => rs.LocalTypes.GetValueOrDefault(k, VType.Str), floatEnc.UsePairs)}",
                             $"wr: {SnowcatRecType(plainWrites, k => rs.Turn.StateTypes.GetValueOrDefault(k, VType.Str), floatEnc.UsePairs)}",
@@ -1521,7 +1524,7 @@ public static class TlaEmitter
     {
         if (spec.Verifications.Any(v => v.ConservationClaims.Count > 0))
             return @"\* No TLA+ module: " + ConservationDecl.RequiresInduction;
-        return spec.Verifications.FirstOrDefault() is { HasMonitors: false } first && !spec.Verifications.Any(v => v.EffectList.Count > 0)
+        return spec.Verifications.FirstOrDefault() is { HasMonitors: false, FairDeliveryPerKey: false } first && !spec.Verifications.Any(v => v.EffectList.Count > 0)
             ? EmitTlaModule(spec, first) : "";
     }
 
@@ -1534,6 +1537,8 @@ public static class TlaEmitter
             throw new TlaEmitException("TLA+ does not model committed effect contracts. Use the BFS backend.");
         if (verify.HasMonitors)
             throw new TlaEmitException($"Verify block '{verify.Name}' uses recurring response or message precedence, unsupported by the TLA+ backend. Use BFS.");
+        if (verify.FairDeliveryPerKey)
+            throw new TlaEmitException($"Verify block '{verify.Name}' uses {VerifyDecl.FairDeliveryPerKeyBound}. TLA+ cannot enumerate all dynamically addressed keys for fairness. Use BFS.");
     }
 
     private static string RenderForAllInstances(
@@ -1680,8 +1685,7 @@ public static class TlaEmitter
         var localTypes = p.LocalTypes.RemoveRange(p.LocalTypes.Keys.Where(k => k != t.ParamName && !captured.Contains(k)));
         var extArgTypeMap = externArgNames.Zip(externArgTypes).ToImmutableDictionary(x => x.First, x => x.Second, StringComparer.Ordinal);
         var remaining = stmts.Skip(index + 1).ToList();
-        // A turn parked with the same continuation by another path is the same suspended turn (as in the BFS checker,
-        // which keys a continuation by its remaining statements, locals and rebase writes), so it shares the yield id.
+        // Equivalent continuations share a yield point, but two copies can be parked there at once.
         var dirtyLocals = p.DirtyLocals.Intersect(captured);
         var existing = env.ResumeSpecs.FirstOrDefault(rs =>
             rs.Turn == t && ReferenceEquals(rs.YieldStmt, stmts[index]) && rs.RemainingStmts.SequenceEqual(remaining, ReferenceEqualityComparer.Instance)
@@ -1710,6 +1714,9 @@ public static class TlaEmitter
         {
             parts.Add("key |-> _ao_key");
         }
+        // Suspensions are sets. With at most two parked turns, the free slot distinguishes identical copies.
+        var parked = env.SnowcatTyped ? $"{p.Su}.y{yid}" : p.Su;
+        parts.Add($"slot |-> IF (\\E _ao_other \\in {parked} : _ao_other.slot = 0) THEN 1 ELSE 0");
         parts.Add($"payload |-> {p.Aliases[t.ParamName]}");
         parts.Add($"locals |-> {Rec(captured.Select(k => (k, p.Aliases[k])))}");
         parts.Add($"wr |-> {Rec(p.Writes.Where(w => w.Value.Plain).OrderBy(w => w.Key, StringComparer.Ordinal).Select(w => (w.Key, $"{p.St}.{SafeId(w.Key)}")))}");
@@ -2180,12 +2187,12 @@ public static class TlaEmitter
         var ctx = EnsuresCtx(env, extDecl, "_ao_unused_result", args);
         foreach (var (v, type) in EnsuresBoundaries(extDecl.Ensures, ctx))
         {
-            switch (retType)
+            switch (TypeOfDecl(retType).Kind)
             {
-                case "Int" when enc.ScaleOf(type) is 1:
+                case VKind.Int when enc.ScaleOf(type) is 1:
                     sets.Add($"{{{v} - 1, {v}, {v} + 1}}");
                     break;
-                case "Int" when enc.ScaleOf(type) is long s:
+                case VKind.Int when enc.ScaleOf(type) is long s:
                     if (type.Kind == VKind.Fix && enc.UsePairs)
                     {
                         if (FloatEncoding.PairRadix % s == 0)
@@ -2208,7 +2215,7 @@ public static class TlaEmitter
                         sets.Add($"(({v}) \\div {s} - 1)..(-((-({v})) \\div {s}) + 1)");
                     }
                     break;
-                case "Float" when enc.ScaleOf(type) is long s:
+                case VKind.Fix when enc.ScaleOf(type) is long s:
                 {
                     if (enc.Scale % CentsScale != 0 || enc.Scale % s != 0)
                         throw new TlaEmitException($"the `ensures` of extern '{extDecl.Name}' compares its Float result with a {type} value, which the TLA+ backend cannot represent exactly.");
@@ -2217,7 +2224,7 @@ public static class TlaEmitter
                     sets.Add($"{{{enc.Sub(x, step)}, {x}, {enc.Add(x, step)}}}");
                     break;
                 }
-                case not ("Int" or "Float" or "Bool") when type.Kind == VKind.Str:
+                case VKind.Str when type.Kind == VKind.Str:
                     sets.Add($"{{{v}}}");
                     break;
             }
@@ -2545,8 +2552,8 @@ public static class TlaEmitter
     /// <summary>The TLA+ representation of a value of a declared `.aorg` type.</summary>
     private static VType TypeOfDecl(string typeName) => typeName switch
     {
-        "Int" => VType.Int,
-        "Float" => VType.Fix,
+        "Int" or "Int64" => VType.Int,
+        "Float" or "Double" or "Decimal" => VType.Fix,
         "Bool" => VType.Bool,
         _ when typeName.StartsWith("Set", StringComparison.Ordinal) || typeName.StartsWith("List", StringComparison.Ordinal) => VType.Set,
         _ => VType.Str
@@ -2927,8 +2934,7 @@ public static class TlaEmitter
 
     /// <summary>
     /// Representative values (derived domains, judge samples) formatted at <paramref name="enc"/>'s scale. They may be
-    /// rounded, but only where no spec constant can tell the rounded value from the exact one: a value never rounds onto
-    /// a constant (constants are exact multiples, so that is the only way a comparison could flip) or onto another representative.
+    /// rounded, but never across an order or equality boundary or onto another representative.
     /// </summary>
     private static List<string> ScaleDomain(IEnumerable<double> values, FloatEncoding enc, string what, OrgSpec spec, VerifyDecl verify)
     {
@@ -2951,9 +2957,10 @@ public static class TlaEmitter
             if (!IsExactAt(v, enc.Scale))
             {
                 var asNumber = (double)(r / enc.Scale);
-                // Rounding is only exact if no constant the spec compares with lies between the value and its image.
+                // A tolerance edge can be crossed even when the constant itself is outside [lo, hi].
                 double lo = Math.Min(v, asNumber), hi = Math.Max(v, asNumber);
-                if (constants.Any(c => c >= lo && c <= hi) || (seen.TryGetValue(r, out var other) && other != v))
+                if (constants.Any(c => c >= lo && c <= hi || ExprEvaluator.ValuesEqual(c, v) != ExprEvaluator.ValuesEqual(c, asNumber))
+                    || (seen.TryGetValue(r, out var other) && other != v))
                     throw new TlaEmitException($"{what} value {FormatNumber(v)} is not a multiple of {FormatNumber(1.0 / enc.Scale)} and rounds onto {FormatNumber(asNumber)}, which the spec distinguishes from it; the TLA+ backend cannot represent it exactly. Use the BFS checker.");
             }
             else if (seen.TryGetValue(r, out var exactOther) && !IsExactAt(exactOther, enc.Scale))
@@ -3039,12 +3046,12 @@ public static class TlaEmitter
         var floatFieldNames = new HashSet<string>(StringComparer.Ordinal);
         foreach (var m in spec.Messages)
             foreach (var f in m.Fields)
-                if (f.TypeName == "Float") floatFieldNames.Add(f.Name);
+                if (TypeOfDecl(f.TypeName).Kind == VKind.Fix) floatFieldNames.Add(f.Name);
         foreach (var e in spec.ExternFunctions)
-            if (e.ReturnType == "Float") floatFieldNames.Add(e.Name);
+            if (TypeOfDecl(e.ReturnType).Kind == VKind.Fix) floatFieldNames.Add(e.Name);
         foreach (var t in spec.Tools)
             foreach (var op in t.OpDecls)
-                if (op.ReturnType == "Float") floatFieldNames.Add(op.Name);
+                if (TypeOfDecl(op.ReturnType).Kind == VKind.Fix) floatFieldNames.Add(op.Name);
 
         void NoteIntPromoted(Expr e)
         {
@@ -3056,7 +3063,7 @@ public static class TlaEmitter
 
         void WalkStmts(ActorDecl actor, IEnumerable<ActorStmt> stmts)
         {
-            var floatState = actor.StateFields.Where(f => f.TypeName == "Float").Select(f => f.Name).ToHashSet(StringComparer.Ordinal);
+            var floatState = actor.StateFields.Where(f => TypeOfDecl(f.TypeName).Kind == VKind.Fix).Select(f => f.Name).ToHashSet(StringComparer.Ordinal);
             foreach (var s in stmts)
             {
                 switch (s)
@@ -3072,7 +3079,7 @@ public static class TlaEmitter
                         for (int i = 0; i < ld.Args.Count; i++)
                         {
                             WalkExpr(ld.Args[i]);
-                            if (decByName.TryGetValue(ld.DecisionName, out var dec) && i < dec.Params.Count && dec.Params[i].TypeName == "Float")
+                            if (decByName.TryGetValue(ld.DecisionName, out var dec) && i < dec.Params.Count && TypeOfDecl(dec.Params[i].TypeName).Kind == VKind.Fix)
                                 NoteIntPromoted(ld.Args[i]);
                         }
                         break;
@@ -3080,7 +3087,7 @@ public static class TlaEmitter
                         for (int i = 0; i < le.Args.Count; i++)
                         {
                             WalkExpr(le.Args[i]);
-                            if (extByName.TryGetValue(le.ExternName, out var ext) && i < ext.Params.Count && ext.Params[i].TypeName == "Float")
+                            if (extByName.TryGetValue(le.ExternName, out var ext) && i < ext.Params.Count && TypeOfDecl(ext.Params[i].TypeName).Kind == VKind.Fix)
                                 NoteIntPromoted(le.Args[i]);
                         }
                         break;
@@ -3089,7 +3096,7 @@ public static class TlaEmitter
                         for (int i = 0; i < em.Args.Count; i++)
                         {
                             WalkExpr(em.Args[i]);
-                            if (msgByName.TryGetValue(em.MsgType, out var md) && i < md.Fields.Count && md.Fields[i].TypeName == "Float")
+                            if (msgByName.TryGetValue(em.MsgType, out var md) && i < md.Fields.Count && TypeOfDecl(md.Fields[i].TypeName).Kind == VKind.Fix)
                                 NoteIntPromoted(em.Args[i]);
                         }
                         break;
@@ -3107,7 +3114,7 @@ public static class TlaEmitter
             foreach (var sf in a.StateFields)
             {
                 WalkExpr(sf.DefaultValue);
-                if (sf.TypeName == "Float") NoteIntPromoted(sf.DefaultValue);
+                if (TypeOfDecl(sf.TypeName).Kind == VKind.Fix) NoteIntPromoted(sf.DefaultValue);
             }
             foreach (var h in a.Handlers) WalkStmts(a, h.Body);
         }
@@ -3131,7 +3138,7 @@ public static class TlaEmitter
         foreach (var e in spec.ExternFunctions)
         {
             WalkExpr(e.Ensures);
-            if (e.ReturnType == "Float")
+            if (TypeOfDecl(e.ReturnType).Kind == VKind.Fix)
             {
                 if (e.Ensures is not null && (!verify.Bounds.TryGetValue(e.Name, out var pinned) || pinned.Count == 0))
                     needCentsMultiple = true;
@@ -3141,7 +3148,7 @@ public static class TlaEmitter
         }
         foreach (var t in spec.Tools)
             foreach (var op in t.OpDecls)
-                if (op.ReturnType == "Float")
+                if (TypeOfDecl(op.ReturnType).Kind == VKind.Fix)
                     foreach (var v in domains.ToolReturnDomain(t.Name, op.Name, op.ReturnType))
                         if (ExprEvaluator.IsNumeric(v)) { var d = ExprEvaluator.ToDouble(v); domainValues.Add(d); NoteAbs(d); }
 
@@ -3153,7 +3160,7 @@ public static class TlaEmitter
         }
         foreach (var (k, vals) in verify.Bounds)
         {
-            bool isFloatBound = k == "Float" || floatFieldNames.Contains(k);
+            bool isFloatBound = TypeOfDecl(k).Kind == VKind.Fix || floatFieldNames.Contains(k);
             foreach (var v in vals)
             {
                 if (v is double or float)
@@ -3169,17 +3176,13 @@ public static class TlaEmitter
             }
         }
 
-        // Message field domains for world_emit and agent emits.
-        var usedMsgs = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var we in verify.ExternalEmits) usedMsgs.Add(we.MsgType);
-        foreach (var ag in spec.Agents) foreach (var r in ag.Emits) usedMsgs.Add(r.MsgType);
-        foreach (var mn in usedMsgs)
+        foreach (var (mn, target) in verify.InputRoutes(spec))
         {
             if (!msgByName.TryGetValue(mn, out var md)) continue;
             foreach (var f in md.Fields)
             {
-                if (f.TypeName != "Float") continue;
-                foreach (var v in domains.MessageFieldDomain(md, f))
+                if (TypeOfDecl(f.TypeName).Kind != VKind.Fix) continue;
+                foreach (var v in domains.MessageFieldDomain(md, f, target))
                     if (ExprEvaluator.IsNumeric(v)) { var d = ExprEvaluator.ToDouble(v); domainValues.Add(d); NoteAbs(d); }
             }
         }
@@ -3191,11 +3194,18 @@ public static class TlaEmitter
                 {
                     NoulQuestion nq => domains.JudgeProbabilitySamples(j.Name, nq.Name, nq.Name),
                     ChoiceQuestion cq => domains.JudgeProbabilitySamples(j.Name, $"{cq.Name}.confidence", "confidence"),
+                    ScoreQuestion sq => domains.JudgeProbabilitySamples(j.Name, $"{sq.Name}.confidence", "confidence"),
                     _ => []
                 };
                 foreach (var s in samples) { domainValues.Add(s); NoteAbs(s); }
             }
         }
+        foreach (var t in OrgModelChecker.CollectActiveDecisionTunables(spec))
+            foreach (var v in domains.TunableDomain(t.DecisionName, t.Index, t.Expr))
+            {
+                domainValues.Add(v);
+                NoteAbs(v);
+            }
 
         int maxPow2 = 0, maxPow5 = 0;
         if (hasUtility) { maxPow2 = Math.Max(maxPow2, 3); maxPow5 = Math.Max(maxPow5, 3); }
@@ -3311,7 +3321,7 @@ public static class TlaEmitter
         var result = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
         foreach (var a in spec.Actors)
         {
-            var floatFields = a.StateFields.Where(f => f.TypeName == "Float").Select(f => f.Name).ToHashSet(StringComparer.Ordinal);
+            var floatFields = a.StateFields.Where(f => TypeOfDecl(f.TypeName).Kind == VKind.Fix).Select(f => f.Name).ToHashSet(StringComparer.Ordinal);
             if (floatFields.Count == 0) continue;
             var dirty = new HashSet<string>(StringComparer.Ordinal);
             bool changed;
@@ -3484,9 +3494,9 @@ public static class TlaEmitter
     private static List<string> FormatDomain(IEnumerable<object> values, string typeName, string what, OrgSpec spec, VerifyDecl verify, FloatEncoding enc)
     {
         var list = values.ToList();
-        if (typeName == "Float" && list.All(ExprEvaluator.IsNumeric))
+        if (TypeOfDecl(typeName).Kind == VKind.Fix && list.All(ExprEvaluator.IsNumeric))
             return ScaleDomain(list.Select(ExprEvaluator.ToDouble), enc, what, spec, verify);
-        if (typeName == "Int")
+        if (TypeOfDecl(typeName).Kind == VKind.Int)
             return list.Select(v => v is double or float && ExprEvaluator.ToDouble(v) is var d && d != Math.Floor(d)
                 ? throw new TlaEmitException($"{what} contains {FormatNumber(d)}, which is not an Int.")
                 : FormatBoundValueForType(v, typeName, enc)).ToList();
@@ -3496,9 +3506,9 @@ public static class TlaEmitter
     private static string FormatBoundValueForType(object v, string typeName, FloatEncoding enc) => v switch
     {
         bool b => b ? "TRUE" : "FALSE",
-        int or long when typeName == "Float" => enc.FormatExact(Convert.ToDouble(v, CultureInfo.InvariantCulture), "bound value"),
+        int or long when TypeOfDecl(typeName).Kind == VKind.Fix => enc.FormatExact(Convert.ToDouble(v, CultureInfo.InvariantCulture), "bound value"),
         int or long => CheckTlcInt(Convert.ToInt64(v, CultureInfo.InvariantCulture), $"bound value {v}").ToString(CultureInfo.InvariantCulture),
-        double or float when typeName == "Int" => CheckTlcInt((decimal)Convert.ToDouble(v, CultureInfo.InvariantCulture), $"bound value {v}").ToString(CultureInfo.InvariantCulture),
+        double or float when TypeOfDecl(typeName).Kind == VKind.Int => CheckTlcInt((decimal)Convert.ToDouble(v, CultureInfo.InvariantCulture), $"bound value {v}").ToString(CultureInfo.InvariantCulture),
         double or float => enc.FormatExact(Convert.ToDouble(v, CultureInfo.InvariantCulture), "bound value"),
         string s => Quote(s),
         _ => Quote(v.ToString() ?? "")

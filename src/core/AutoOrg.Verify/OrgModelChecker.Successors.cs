@@ -5,6 +5,25 @@ namespace AutoOrg.Verify;
 
 public static partial class OrgModelChecker
 {
+    internal sealed class ExpansionException(string message, string kind = "StateLimitExceeded") : Exception(message)
+    {
+        public string Kind { get; } = kind;
+    }
+
+    // Reductions and monitor checks need the complete enabled set. Never explore a
+    // truncated batch as if it were complete, even when many steps reach the same state.
+    private sealed class SuccessorBatch(int limit)
+    {
+        public List<Successor> Steps { get; } = [];
+
+        public void Add(Successor step)
+        {
+            if (Steps.Count >= limit)
+                throw new ExpansionException($"Successor branching exceeded MaxStates={limit}.");
+            Steps.Add(step);
+        }
+    }
+
     /// <summary>Everything successor generation needs, built once per verification run.</summary>
     private sealed class CheckerContext
     {
@@ -23,7 +42,7 @@ public static partial class OrgModelChecker
         public required Dictionary<string, (string DecisionName, int Index, TunableExpr Expr)> TunableByKey { get; init; }
         public required Dictionary<string, IReadOnlyList<DeadTunableCaller>> DeadTunableRules { get; init; }
         public required Dictionary<string, IReadOnlyDictionary<string, double>> JudgeInvariantTunables { get; init; }
-        public int MaxStates { get; set; } = int.MaxValue;
+        public required int MaxStates { get; init; }
         public int MaxMailbox { get; init; }
         public int MaxAgentSteps { get; init; }
         public int MaxRepeatTicks { get; init; }
@@ -34,10 +53,11 @@ public static partial class OrgModelChecker
         public int AgentStepTokens { get; init; }
         public required FairnessClasses Fairness { get; init; }
         public Dictionary<IReadOnlyList<ActorStmt>, int> BlockIds { get; } = new(ReferenceEqualityComparer.Instance);
-        /// <summary>Per `world_emit` declaration: every payload it can send, its key group, and its fired-input marker.</summary>
-        public Dictionary<int, List<(Dictionary<string, object?> Payload, string Group, FiredInput Fired)>> WorldCandidates { get; } = [];
+        /// <summary>Each payload remains a choice until its declaration's budget for this key runs out.</summary>
+        public Dictionary<int, List<(Dictionary<string, object?> Payload, WorldInputGroup Group)>> WorldCandidates { get; } = [];
         /// <summary>Agent emit payloads per message type and pinned correlation-key values.</summary>
         public Dictionary<string, List<Dictionary<string, object?>>> AgentPayloads { get; } = new(StringComparer.Ordinal);
+        public Dictionary<string, List<AgentSpend>> AgentSpends { get; } = new(StringComparer.Ordinal);
         /// <summary>Null while replaying a trace, so reconstruction doesn't count as coverage.</summary>
         public CoverageTracker? Cov { get; set; }
         /// <summary>Set while replaying a trace: turns then record the guards they evaluate (see <see cref="Successor.Guards"/>).</summary>
@@ -53,14 +73,15 @@ public static partial class OrgModelChecker
     }
 
     /// <summary>
-    /// Weak-fairness classes shared with the TLA+ emitter: one per actor handler (message, timer and reminder handlers,
-    /// including resumes of its suspended turns), one per actor for dropping messages it has no handler for, one per
-    /// agent, one per role and one per `world_emit` declaration. Only losing an ephemeral timer is never forced.
+    /// Weak fairness per handler (including its resumes), actor drop, agent, role and fair world declaration.
+    /// Optional world inputs and ephemeral timer loss have no fairness requirement.
     /// </summary>
     private sealed class FairnessClasses
     {
-        public List<string> Names { get; } = [];
-        public Dictionary<ActorHandler, int> Handler { get; } = new(ReferenceEqualityComparer.Instance);
+        private int _nextClass;
+        private readonly bool _perKey;
+        private readonly Dictionary<ActorHandler, int> _handlers = new(ReferenceEqualityComparer.Instance);
+        private readonly Dictionary<(int Handler, string Key), int> _deliveries = [];
         public Dictionary<string, int> Drop { get; } = new(StringComparer.Ordinal);
         public Dictionary<string, int> Agent { get; } = new(StringComparer.Ordinal);
         public Dictionary<string, int> Role { get; } = new(StringComparer.Ordinal);
@@ -68,36 +89,34 @@ public static partial class OrgModelChecker
 
         public FairnessClasses(OrgSpec spec, VerifyDecl verify)
         {
+            _perKey = verify.FairDeliveryPerKey;
             foreach (var a in spec.Actors)
             {
                 foreach (var h in a.Handlers)
-                {
-                    Handler[h] = Names.Count;
-                    Names.Add($"handler {CoverageTracker.Label(a, h)}");
-                }
-                Drop[a.Name] = Names.Count;
-                Names.Add($"drop unhandled messages to {a.Name}");
+                    _handlers[h] = _nextClass++;
+                Drop[a.Name] = _nextClass++;
             }
             foreach (var g in spec.Agents)
-            {
-                Agent[g.Name] = Names.Count;
-                Names.Add($"agent {g.Name}");
-            }
+                Agent[g.Name] = _nextClass++;
             foreach (var r in spec.Roles)
-            {
-                Role[r.Name] = Names.Count;
-                Names.Add($"role {r.Name}");
-            }
+                Role[r.Name] = _nextClass++;
             foreach (var w in verify.ExternalEmits)
-            {
-                World.Add(Names.Count);
-                Names.Add($"world_emit {w.ExternalName} : {w.MsgType} -> {w.TargetActor}");
-            }
+                World.Add(w.Optional ? -1 : _nextClass++);
+        }
+
+        public int ForHandler(ActorHandler handler, string key)
+        {
+            int id = _handlers[handler];
+            if (!_perKey || handler.HandlerKind != "message") return id;
+            // An internal emit can address a key outside the initial bounds. Intern actual routing keys on demand.
+            if (!_deliveries.TryGetValue((id, key), out var delivery))
+                _deliveries[(id, key)] = delivery = _nextClass++;
+            return delivery;
         }
 
         public int ForRole(string role)
         {
-            if (!Role.TryGetValue(role, out var id)) { Role[role] = id = Names.Count; Names.Add($"role {role}"); }
+            if (!Role.TryGetValue(role, out var id)) Role[role] = id = _nextClass++;
             return id;
         }
     }
@@ -121,7 +140,7 @@ public static partial class OrgModelChecker
         public IReadOnlyList<GuardEvaluation>? Guards { get; init; }
     }
 
-    private static CheckerContext BuildContext(OrgSpec spec, VerifyDecl verify)
+    private static CheckerContext BuildContext(OrgSpec spec, VerifyDecl verify, int maxStates)
     {
         var msgs = spec.Messages.ToDictionary(m => m.Name, StringComparer.Ordinal);
         var decisions = spec.Decisions.ToDictionary(d => d.Name, StringComparer.Ordinal);
@@ -142,7 +161,8 @@ public static partial class OrgModelChecker
             Domains = domains,
             TunableByKey = CollectActiveDecisionTunables(spec).ToDictionary(t => t.Key, t => (t.DecisionName, t.Index, t.Expr), StringComparer.Ordinal),
             DeadTunableRules = BuildDeadTunableRules(spec, verify, msgs),
-            JudgeInvariantTunables = BuildJudgeInvariantTunables(spec, verify, domains, decisions, judges),
+            JudgeInvariantTunables = BuildJudgeInvariantTunables(spec, verify, domains, decisions, judges, maxStates),
+            MaxStates = maxStates,
             MaxMailbox = IntBound(verify, "MaxMailboxes", VerificationDefaults.MaxMailboxes),
             MaxAgentSteps = IntBound(verify, "MaxAgentSteps", VerificationDefaults.MaxAgentSteps),
             MaxRepeatTicks = IntBound(verify, "MaxRepeatTicks", VerificationDefaults.MaxRepeatTicks),
@@ -162,7 +182,7 @@ public static partial class OrgModelChecker
     /// <summary>Every transition enabled in <paramref name="curr"/>.</summary>
     private static List<Successor> Expand(CheckerContext ctx, WorldState curr)
     {
-        var successors = new List<Successor>();
+        var successors = new SuccessorBatch(ctx.MaxStates);
         ExpandWorldInputs(ctx, curr, successors);
         for (int mi = 0; mi < curr.Mailbox.Count; mi++)
         {
@@ -177,42 +197,38 @@ public static partial class OrgModelChecker
         ExpandReminders(ctx, curr, successors);
         ExpandResumes(ctx, curr, successors);
         if (ctx.Verify.HasMonitors)
-            foreach (var s in successors)
+            foreach (var s in successors.Steps)
                 if (s.Failure is null) s.MonitorFailure = AdvanceMonitors(ctx, s.Next, s);
-        return successors;
+        return successors.Steps;
     }
 
-    private static void ExpandWorldInputs(CheckerContext ctx, WorldState curr, List<Successor> successors)
+    private static void ExpandWorldInputs(CheckerContext ctx, WorldState curr, SuccessorBatch successors)
     {
         if (curr.PendingCount >= ctx.MaxMailbox) return;
-        var firedPerGroup = new Dictionary<(int, string), int>();
-        foreach (var f in curr.FiredWorldInputs)
-            firedPerGroup[(f.Ext, f.Group)] = firedPerGroup.GetValueOrDefault((f.Ext, f.Group)) + 1;
         for (int ei = 0; ei < ctx.Verify.ExternalEmits.Count; ei++)
         {
             var ext = ctx.Verify.ExternalEmits[ei];
             if (!ctx.Msgs.TryGetValue(ext.MsgType, out var mdecl)) continue;
+            void LimitReached() => ctx.Cov?.LimitReached($"World inputs were limited to {ctx.MaxWorldPerKey} per key for `world_emit {ext.ExternalName} : {ext.MsgType} -> {ext.TargetActor}`; raise `{MaxWorldInputsPerKeyBound}` to explore longer input sequences.");
+            if (ctx.MaxWorldPerKey <= 0) { LimitReached(); continue; }
             if (!ctx.WorldCandidates.TryGetValue(ei, out var candidates))
             {
                 candidates = [];
-                foreach (var pl in EnumerateMessagePayloads(mdecl, ctx.Domains, targetActor: ext.TargetActor))
-                {
-                    var g = WorldInputKey(ext, mdecl, pl, ctx.Actors);
-                    candidates.Add((pl, g, new FiredInput(ei, g, pl)));
-                }
+                foreach (var pl in EnumerateMessagePayloads(mdecl, ctx, targetActor: ext.TargetActor))
+                    candidates.Add((pl, new WorldInputGroup(ei, WorldInputKeys(ext, mdecl, pl, ctx.Actors))));
                 ctx.WorldCandidates[ei] = candidates;
             }
-            foreach (var (payload, group, fired) in candidates)
+            foreach (var (payload, group) in candidates)
             {
-                if (curr.FiredWorldInputs.Contains(fired)) continue;
-                if (firedPerGroup.GetValueOrDefault((ei, group)) >= ctx.MaxWorldPerKey)
+                int count = curr.WorldCounts.GetValueOrDefault(group);
+                if (count >= ctx.MaxWorldPerKey)
                 {
-                    ctx.Cov?.LimitReached($"World inputs were limited to {ctx.MaxWorldPerKey} per key for `world_emit {ext.ExternalName} : {ext.MsgType} -> {ext.TargetActor}`; raise `{MaxWorldInputsPerKeyBound}` to explore longer input sequences.");
+                    LimitReached();
                     continue;
                 }
 
                 var ns = curr.Clone();
-                ns.FiredWorldInputs = ns.FiredWorldInputs.Add(fired);
+                ns.WorldCounts = ns.WorldCounts.SetItem(group, count + 1);
                 ns.Mailbox.Add(new MsgEnvelope(ext.ExternalName, ext.TargetActor, ext.MsgType, payload));
                 successors.Add(new Successor
                 {
@@ -221,7 +237,7 @@ public static partial class OrgModelChecker
                     Action = $"emit {ext.MsgType}({FormatPayload(payload)}) -> {ext.TargetActor}",
                     Event = new WorldInputEvent(ext.ExternalName, new TraceMessage(ext.ExternalName, ext.TargetActor, ext.MsgType, payload)),
                     FairClass = ctx.Fairness.World[ei],
-                    Component = group
+                    Component = group.Keys.FirstOrDefault()
                 });
             }
         }
@@ -239,11 +255,12 @@ public static partial class OrgModelChecker
         public required TurnKind Kind { get; init; }
         public required string ActionPrefix { get; init; }
         public required OrgEnvelope Envelope { get; init; }
+        public int? SuspendedIndex { get; init; }
         public string TickName { get; init; } = "";
         public bool AllowYield { get; init; }
     }
 
-    private static void ExpandActorMessage(CheckerContext ctx, WorldState curr, int mi, ActorDecl actor, List<Successor> successors)
+    private static void ExpandActorMessage(CheckerContext ctx, WorldState curr, int mi, ActorDecl actor, SuccessorBatch successors)
     {
         var raw = curr.Mailbox[mi];
         var baseNext = curr.Clone();
@@ -304,7 +321,7 @@ public static partial class OrgModelChecker
         StartTurn(ctx, run, successors);
     }
 
-    private static void StartTurn(CheckerContext ctx, TurnRun run, List<Successor> successors)
+    private static void StartTurn(CheckerContext ctx, TurnRun run, SuccessorBatch successors)
     {
         var committed = run.PreTurn.ActorStates[run.Actor.Name][run.Key].ForTurn();
         var session = ctx.Kernel.BeginTurn(run.Actor, run.Key, committed, run.Envelope);
@@ -341,7 +358,7 @@ public static partial class OrgModelChecker
         string desc,
         List<GuardEvaluation>? guards,
         IReadOnlyDictionary<string, double> stateTunables,
-        List<Successor> successors)
+        SuccessorBatch successors)
     {
         switch (step)
         {
@@ -358,7 +375,7 @@ public static partial class OrgModelChecker
                         Principal = $"{run.Actor.Name}[{run.Key}]",
                         Action = $"{run.ActionPrefix}{desc} [state limit exceeded while branching tunables for {name}]",
                         Event = MakeTurnEvent(run, effects, TurnOutcome.GuardBlocked),
-                        FairClass = ctx.Fairness.Handler[run.Handler],
+                        FairClass = ctx.Fairness.ForHandler(run.Handler, run.Key),
                         Component = run.Key,
                         Failure = $"StateLimitExceeded (maxStates={ctx.MaxStates})",
                         FailureKind = "StateLimitExceeded",
@@ -378,7 +395,7 @@ public static partial class OrgModelChecker
                         Principal = $"{run.Actor.Name}[{run.Key}]",
                         Action = $"{run.ActionPrefix}{desc} [no result for {yieldTag}]",
                         Event = MakeTurnEvent(run, effects, TurnOutcome.GuardBlocked),
-                        FairClass = ctx.Fairness.Handler[run.Handler],
+                        FairClass = ctx.Fairness.ForHandler(run.Handler, run.Key),
                         Component = run.Key,
                         Failure = NoEffectResultFailure(need.Effect),
                         FailureKind = "ContractViolation",
@@ -406,7 +423,7 @@ public static partial class OrgModelChecker
                             Principal = $"{run.Actor.Name}[{run.Key}]",
                             Action = $"{run.ActionPrefix}{desc}{label} [contract violation EVAL_ERROR]",
                             Event = MakeTurnEvent(run, effects, TurnOutcome.GuardBlocked),
-                            FairClass = ctx.Fairness.Handler[run.Handler],
+                            FairClass = ctx.Fairness.ForHandler(run.Handler, run.Key),
                             Component = run.Key,
                             Failure = $"EVAL_ERROR: {evalError}",
                             FailureKind = "ContractViolation",
@@ -451,7 +468,7 @@ public static partial class OrgModelChecker
                         ? $"{run.ActionPrefix}{desc} [effect violation {cv.Detail}]"
                         : $"{run.ActionPrefix}{desc} [contract violation {cv.Code}]",
                     Event = MakeTurnEvent(run, effects, TurnOutcome.GuardBlocked),
-                    FairClass = ctx.Fairness.Handler[run.Handler],
+                    FairClass = ctx.Fairness.ForHandler(run.Handler, run.Key),
                     Component = run.Key,
                     Failure = cv.EffectName ?? $"{cv.Code}: {cv.Detail}",
                     FailureKind = effectViolation ? "EffectViolation" : "ContractViolation",
@@ -516,7 +533,7 @@ public static partial class OrgModelChecker
         }
     }
 
-    private static void Emit(CheckerContext ctx, TurnRun run, WorldState next, string desc, List<EffectResult> effects, TurnOutcome outcome, List<GuardEvaluation>? guards, List<Successor> successors, IReadOnlyList<OutboxEffect>? outbox = null)
+    private static void Emit(CheckerContext ctx, TurnRun run, WorldState next, string desc, List<EffectResult> effects, TurnOutcome outcome, List<GuardEvaluation>? guards, SuccessorBatch successors, IReadOnlyList<OutboxEffect>? outbox = null)
     {
         ctx.Cov?.HandlerOutcome(run.Handler, outcome);
         string? failure = next.PendingCount > ctx.MaxMailbox
@@ -529,7 +546,7 @@ public static partial class OrgModelChecker
             Action = $"{run.ActionPrefix}{desc}",
             Event = MakeTurnEvent(run, effects, outcome),
             Outbox = outbox,
-            FairClass = ctx.Fairness.Handler[run.Handler],
+            FairClass = ctx.Fairness.ForHandler(run.Handler, run.Key),
             Component = run.Key,
             Failure = failure,
             FailureKind = failure is null ? null : "MailboxLimitExceeded",
@@ -544,7 +561,7 @@ public static partial class OrgModelChecker
         {
             TurnKind.Timer => new TickEvent(run.Actor.Name, run.Key, run.TickName, false, false, effects, outcome),
             TurnKind.Reminder => new TickEvent(run.Actor.Name, run.Key, run.TickName, true, false, effects, outcome),
-            TurnKind.Resume => new ActorResumeEvent(run.Actor.Name, run.Key, msg, effects, outcome),
+            TurnKind.Resume => new ActorResumeEvent(run.Actor.Name, run.Key, msg, effects, outcome) { SuspendedIndex = run.SuspendedIndex },
             _ => new ActorTurnEvent(run.Actor.Name, run.Key, msg, effects, outcome)
         };
     }
@@ -557,7 +574,7 @@ public static partial class OrgModelChecker
         switch (need.Effect)
         {
             case EvalJudgeEffect je:
-                foreach (var cell in EnumerateJudgeEquivalenceCells(ctx.Judges[je.JudgeName], ctx.Spec, ctx.Verify))
+                foreach (var cell in EnumerateJudgeEquivalenceCells(ctx.Judges[je.JudgeName], ctx.Spec, ctx.Verify, ctx.MaxStates))
                     candidates.Add((cell, $" [judge:{FormatPayload(cell)}]", null, stateTunables, null));
                 return ("judge", je.JudgeName, $"judge:{je.JudgeName}", 0.0, candidates, false);
 
@@ -577,13 +594,11 @@ public static partial class OrgModelChecker
                 var decl = ee.ExternDecl;
                 foreach (var v in ExternReturnCandidates(ctx, decl, ee.NamedArgs))
                 {
-                    // The kernel rejects results that break `ensures`; an extern is assumed to honor its contract.
-                    if (decl.Ensures is not null)
-                    {
-                        var checkEnv = new Dictionary<string, object?>(ee.NamedArgs, StringComparer.Ordinal) { ["result"] = v };
-                        if (!ExprEvaluator.ToBool(ExprEvaluator.Evaluate(decl.Ensures, checkEnv)))
-                            continue;
-                    }
+                    // Exclude false postconditions, but keep evaluation and type errors
+                    // so Resume reports the same structured failure as the runtime.
+                    object? result = v;
+                    if (decl.Ensures is not null && session.CheckExternResult(decl, ref result) is { Code: "ENSURES_VIOLATION" })
+                        continue;
                     candidates.Add((v, $" [extern:{decl.Name}=>{v}]", null, stateTunables, null));
                 }
                 return ("extern", decl.Name, $"extern:{decl.Name}", 0.0, candidates, false);
@@ -624,11 +639,11 @@ public static partial class OrgModelChecker
         {
             IEnumerable<object> near = target switch
             {
-                _ when decl.ReturnType == "Int" && ExprEvaluator.IsNumeric(target) =>
-                    NeighbourInts(ExprEvaluator.ToDouble(target)),
-                _ when decl.ReturnType == "Float" && ExprEvaluator.IsNumeric(target) =>
+                _ when decl.ReturnType is "Int" or "Int64" && ExprEvaluator.IsNumeric(target) =>
+                    NeighbourInts(ExprEvaluator.ToDouble(target), decl.ReturnType == "Int64"),
+                _ when decl.ReturnType is "Float" or "Double" or "Decimal" && ExprEvaluator.IsNumeric(target) =>
                     FloatNeighbours(ExprEvaluator.ToDouble(target)),
-                string s when decl.ReturnType is not ("Int" or "Float" or "Bool") => [s],
+                string s when decl.ReturnType is not ("Int" or "Int64" or "Float" or "Double" or "Decimal" or "Bool") => [s],
                 _ => []
             };
             foreach (var v in near)
@@ -644,10 +659,16 @@ public static partial class OrgModelChecker
         static IEnumerable<object> FloatNeighbours(double t) =>
             new[] { t - 0.01, t, t + 0.01 }.Where(double.IsFinite).Select(v => (object)v);
 
-        static IEnumerable<object> NeighbourInts(double t)
+        static IEnumerable<object> NeighbourInts(double t, bool wide)
         {
-            for (var n = (long)Math.Floor(t) - 1; n <= (long)Math.Ceiling(t) + 1; n++)
+            if (t < long.MinValue || t >= (double)long.MaxValue) yield break;
+            var lo = (long)Math.Floor(t);
+            var hi = (long)Math.Ceiling(t);
+            for (long n = lo == long.MinValue ? lo : lo - 1; n <= hi + 1; n++)
+            {
                 if (n is > int.MinValue and < int.MaxValue) yield return (int)n;
+                else if (wide) yield return n;
+            }
         }
     }
 
@@ -717,7 +738,9 @@ public static partial class OrgModelChecker
     private static object? TryEvaluate(Expr e, IReadOnlyDictionary<string, object?> env)
     {
         try { return ExprEvaluator.Evaluate(e, env); }
-        catch (Exception ex) when (ex is InvalidOperationException or InvalidCastException or FormatException or KeyNotFoundException or NullReferenceException) { return null; }
+        // Boundary inference visits both sides of short-circuit guards. Only the kernel
+        // evaluating the actual postcondition can decide whether an error is reached.
+        catch (Exception ex) when (ex is InvalidOperationException or OverflowException or InvalidCastException or FormatException or KeyNotFoundException or NullReferenceException) { return null; }
     }
 
     private static string NoEffectResultFailure(PreCommitEffect effect) => effect switch
@@ -729,7 +752,7 @@ public static partial class OrgModelChecker
         _ => $"NO_EFFECT_RESULT: the checker has no result to explore for {effect}."
     };
 
-    private static void ExpandAgentMessage(CheckerContext ctx, WorldState curr, int mi, AgentDecl agent, List<Successor> successors)
+    private static void ExpandAgentMessage(CheckerContext ctx, WorldState curr, int mi, AgentDecl agent, SuccessorBatch successors)
     {
         var env = curr.Mailbox[mi];
         int cls = ctx.Fairness.Agent[agent.Name];
@@ -776,10 +799,9 @@ public static partial class OrgModelChecker
             return;
         }
 
-        // Agent tool calls are nondeterministic too: before its final emit, an activation may spend up to
-        // `max_turns - 1` calls on its priced tools (the runtime records each call against the correlation budget).
-        double maxToolSpend = AgentMaxToolSpendUsd(agent, ctx.Spec);
-        double[] toolSpends = maxToolSpend > 0 ? [0.0, maxToolSpend] : [0.0];
+        if (!ctx.AgentSpends.TryGetValue(agent.Name, out var toolSpends))
+            ctx.AgentSpends[agent.Name] = toolSpends = AgentToolSpends(agent, ctx.Spec, ctx.MaxStates);
+        int remaining = agent.MaxTurns - env.AgentTurn - env.AgentToolCalls;
 
         // Demonic choice A: emit any declared outbound message with any derived payload. Correlation `Id` fields are
         // pinned to the inbound message's (runtime default); after each emit the activation may end or keep going.
@@ -789,17 +811,18 @@ public static partial class OrgModelChecker
             foreach (var tgt in route.Targets)
             foreach (var outPayload in AgentEmitPayloads(ctx, outDecl, env.Payload, tgt))
             {
-                foreach (var toolSpend in toolSpends)
+                foreach (var spend in toolSpends.TakeWhile(s => s.Calls < remaining))
                 foreach (var keepActive in new[] { false, true })
                 {
-                    if (keepActive && curr.AgentStepCount + 1 >= ctx.MaxAgentSteps) continue;
+                    if (keepActive && (spend.Calls + 1 >= remaining || curr.AgentStepCount + 1 >= ctx.MaxAgentSteps)) continue;
                     if (keepActive && env.AgentTurn + 1 >= ctx.MaxEmitsPerActivation)
                     {
                         ctx.Cov?.LimitReached($"Agent activations were limited to {ctx.MaxEmitsPerActivation} emits each; raise `{MaxAgentEmitsPerActivationBound}` (runtime limit: the agent's max_turns) to explore longer emit sequences.");
                         continue;
                     }
+                    double toolSpend = spend.Usd;
                     var ns = keepActive ? curr.Clone() : baseNext.Clone();
-                    if (keepActive) ns.Mailbox[mi] = env with { AgentTurn = env.AgentTurn + 1 };
+                    if (keepActive) ns.Mailbox[mi] = env with { AgentTurn = env.AgentTurn + 1, AgentToolCalls = env.AgentToolCalls + spend.Calls };
                     ns.AgentStepCount = curr.AgentStepCount + 1;
                     ns.CorrelationCostUsd = Math.Round(nextCost + toolSpend, 6);
                     ns.CorrelationTokens = nextTokens;
@@ -854,11 +877,11 @@ public static partial class OrgModelChecker
         }
         var k = key.ToString();
         if (!ctx.AgentPayloads.TryGetValue(k, out var list))
-            ctx.AgentPayloads[k] = list = EnumerateMessagePayloads(outDecl, ctx.Domains, ctx.PinAgentKeys ? inbound : null, targetActor);
+            ctx.AgentPayloads[k] = list = EnumerateMessagePayloads(outDecl, ctx, ctx.PinAgentKeys ? inbound : null, targetActor).ToList();
         return list;
     }
 
-    private static void ExpandApprovals(CheckerContext ctx, WorldState curr, List<Successor> successors)
+    private static void ExpandApprovals(CheckerContext ctx, WorldState curr, SuccessorBatch successors)
     {
         for (int ai = 0; ai < curr.Approvals.Count; ai++)
         {
@@ -914,7 +937,7 @@ public static partial class OrgModelChecker
         }
     }
 
-    private static void ExpandTimers(CheckerContext ctx, WorldState curr, List<Successor> successors)
+    private static void ExpandTimers(CheckerContext ctx, WorldState curr, SuccessorBatch successors)
     {
         foreach (var tm in curr.ActiveTimers)
         {
@@ -946,7 +969,7 @@ public static partial class OrgModelChecker
         }
     }
 
-    private static void ExpandReminders(CheckerContext ctx, WorldState curr, List<Successor> successors)
+    private static void ExpandReminders(CheckerContext ctx, WorldState curr, SuccessorBatch successors)
     {
         // Durable reminders survive crashes and are never dropped.
         foreach (var rm in curr.ActiveReminders)
@@ -965,7 +988,7 @@ public static partial class OrgModelChecker
         }
     }
 
-    private static void StartTick(CheckerContext ctx, WorldState curr, WorldState fire, ActorDecl actor, ScheduledTick tick, ActorHandler handler, TurnKind kind, List<Successor> successors)
+    private static void StartTick(CheckerContext ctx, WorldState curr, WorldState fire, ActorDecl actor, ScheduledTick tick, ActorHandler handler, TurnKind kind, SuccessorBatch successors)
     {
         EnsureActorInstance(fire, actor, tick.Key);
         ctx.Cov?.HandlerInvoked(handler);
@@ -985,7 +1008,7 @@ public static partial class OrgModelChecker
         StartTurn(ctx, run, successors);
     }
 
-    private static void ExpandResumes(CheckerContext ctx, WorldState curr, List<Successor> successors)
+    private static void ExpandResumes(CheckerContext ctx, WorldState curr, SuccessorBatch successors)
     {
         for (int si = 0; si < curr.SuspendedTurns.Count; si++)
         {
@@ -1002,7 +1025,7 @@ public static partial class OrgModelChecker
                     Principal = $"{actor.Name}[{session0.EntityKey}]",
                     Action = $"resume reentrant {session0.Envelope.MsgType} [state limit exceeded while branching tunables for {name}]",
                     Event = new ActorResumeEvent(actor.Name, session0.EntityKey, new TraceMessage(session0.Envelope.Sender, actor.Name, session0.Envelope.MsgType, session0.Envelope.Payload), [], TurnOutcome.GuardBlocked),
-                    FairClass = ctx.Fairness.Handler[handler],
+                    FairClass = ctx.Fairness.ForHandler(handler, session0.EntityKey),
                     Component = session0.EntityKey,
                     Failure = $"StateLimitExceeded (maxStates={ctx.MaxStates})",
                     FailureKind = "StateLimitExceeded"
@@ -1026,6 +1049,7 @@ public static partial class OrgModelChecker
                     Key = session0.EntityKey,
                     Handler = handler,
                     Kind = TurnKind.Resume,
+                    SuspendedIndex = si,
                     ActionPrefix = $"resume reentrant {session0.Envelope.MsgType} [{(label.Length > 0 ? label.Trim(' ', '[', ']') : name)}]",
                     Envelope = session0.Envelope,
                     AllowYield = (actor.IsReentrant || handler.IsReentrant) && resumed.SuspendedTurns.Count < 2

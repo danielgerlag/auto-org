@@ -64,18 +64,53 @@ public sealed class EngineDifferentialFuzzTests
     }
 
     [Fact]
-    public void Generator_IsDeterministic_AndProducesSpecsTheAnalyzerAccepts()
+    public void Generator_IsDeterministic_AndOnlyTriggersExpectedDiagnostics()
     {
         foreach (var seed in FixedSeeds)
         {
             var spec = SpecFuzzer.Generate(seed);
             Assert.Equal(spec.Source, SpecFuzzer.Generate(seed).Source);
             var parsed = AorgParser.Parse(spec.Source);
-            Assert.DoesNotContain(StaticAnalyzer.Analyze(parsed), d => d.Severity == "ERROR");
+            var errors = StaticAnalyzer.Analyze(parsed).Where(d => d.Severity == "ERROR");
+            if (spec.ExpectedError is { } expected) Assert.Equal(expected, Assert.Single(errors).Code);
+            else Assert.Empty(errors);
         }
         var covered = FixedSeeds.Aggregate(FuzzFeature.None, (acc, s) => acc | SpecFuzzer.Generate(s).Features);
         foreach (var feature in Enum.GetValues<FuzzFeature>())
             Assert.True(covered.HasFlag(feature), $"fixed seeds never generate {feature}");
+    }
+
+    [Theory]
+    [InlineData("when x > 5 => \"A\"", "AORG010")]
+    [InlineData("when x >= 0 => \"A\" when x <= 2 => \"B\"", "AORG011")]
+    public async Task InvalidUniqueProbe_RequiresBothDiagnosticAndRuntimeRejection(string rows, string expected)
+    {
+        var source = $$"""
+            org InvalidTable {
+              msg M(id: Id, n: Int)
+              decision D(x: Int) -> Str by table(unique) { {{rows}} }
+              actor A keyed_by(id: Id) {
+                state { done: Bool = false }
+                on m: M from W { let r = decide D(m.n) done = true }
+              }
+              verify V {
+                bounds { n: {1} AutoDomains: {false} MaxWorldInputsPerKey: {1} }
+                world_emit W : M -> A
+                invariant Ok: always forall a in A: a.done || !a.done
+              }
+            }
+            """;
+        var probe = new FuzzSpec(1, source, FuzzFeature.UniqueDecision, expected);
+        var result = await EngineDifferentialHarness.RunAsync(probe, false, true, WorkDir());
+        Assert.Equal(FuzzOutcome.Agree, result.Outcome);
+        Assert.Equal("ContractViolation", result.Bfs?.Kind);
+        Assert.Equal("EVAL_ERROR", result.Bfs?.Property);
+        Assert.Equal($"Rejected({expected})", result.Replay);
+
+        var valid = probe with { Source = source.Replace(rows, "when true => \"A\"") };
+        var missing = await EngineDifferentialHarness.RunAsync(valid, false, true, WorkDir());
+        Assert.Equal(FuzzOutcome.Disagree, missing.Outcome);
+        Assert.Contains($"missing expected {expected}", missing.Detail);
     }
 
     [Theory]
@@ -93,6 +128,33 @@ public sealed class EngineDifferentialFuzzTests
         Assert.True(walk is not null, source);
         Assert.Equal("NoHit", walk.Property);
         Assert.Equal("NoHit", OrgModelChecker.Verify(spec, spec.Verifications[0]).ViolatedProperty);
+    }
+
+    [Fact]
+    public void RandomExecutionOracle_AdmitsIdenticalWorldInputsUpToThePerKeyLimit()
+    {
+        static RandomWalkViolation? Walk(int limit)
+        {
+            var spec = AorgParser.Parse($$"""
+                org Repeat version "1.0" {
+                  msg Ping(id: Id)
+                  actor Counter keyed_by(id: Id) {
+                    state { n: Int = 0 }
+                    on p: Ping from Env { n = n + 1 }
+                  }
+                  verify V {
+                    bounds { Id: {"K1"} MaxMailboxes: {1} MaxWorldInputsPerKey: { {{limit}} } }
+                    world_emit Env : Ping -> Counter
+                    invariant AtMostOnce: always forall c in Counter: c.n <= 1
+                  }
+                }
+                """);
+            // A single mailbox slot forces input, delivery, input, delivery.
+            return RandomRuntimeWalker.FindViolation(spec, spec.Verifications[0], seed: 1, walks: 1, maxSteps: 4);
+        }
+
+        Assert.Null(Walk(1));
+        Assert.Equal("AtMostOnce", Walk(2)?.Property);
     }
 
     private const string OffsetProbe = """
@@ -254,8 +316,18 @@ public sealed class EngineDifferentialFuzzTests
         // The brute-force oracle runs on these seeds with a short TLC budget (`AORG_FUZZ_BRUTEFORCE=0` turns it off).
         var results = await RunSeedsAsync(FixedSeeds, TlcRunner.IsAvailable(), Math.Max(1, Environment.ProcessorCount / 3), !BruteForceOracle.Disabled, oracleTimeoutSeconds: 10);
         var report = Report(results);
-        Assert.True(results.All(r => r.Outcome == FuzzOutcome.Agree), report);
+        Assert.True(results.All(r => r.Outcome is FuzzOutcome.Agree or FuzzOutcome.Unrepresentable), report);
+        Assert.Contains(results, r => r.Outcome == FuzzOutcome.Agree);
         Assert.Contains(results, r => r.Replay == "Reproduced");
+    }
+
+    [Fact]
+    public async Task ScaledNumericRefusal_IsNotAnEngineVerdict()
+    {
+        var result = await EngineDifferentialHarness.RunAsync(SpecFuzzer.Generate(3182), false, true, WorkDir());
+        Assert.Equal(FuzzOutcome.Unrepresentable, result.Outcome);
+        Assert.Contains("32-bit", result.Detail);
+        Assert.Equal("Reproduced", result.Replay);
     }
 
     [Fact]
@@ -437,21 +509,24 @@ public sealed class EngineDifferentialFuzzTests
     [Fact]
     public void Tla_FailedRequire_ConsumesTheMessage_LikeTheKernel()
     {
-        // A guard-blocked Go(ok=false) is consumed by the kernel, freeing the one mailbox slot for Go(ok=true). TLA+
-        // used to disable the step instead, leaving the message pending forever and starving the world input.
+        // Both Go inputs may pick false. A separate declaration must be able to send Finish after
+        // a blocked Go frees the only mailbox slot; disabling the handler instead would starve it.
         const string src = """
             org GuardConsumes version "1.0" {
               msg Go(id: Id, ok: Bool)
+              msg Finish(id: Id)
               actor A keyed_by(id: Id) {
                 state { c: Int = 0 }
                 on m: Go from Env {
                   require m.ok
                   c = c + 1
                 }
+                on f: Finish from Env { c = c + 1 }
               }
               verify V {
                 bounds { Id: {"K1"} MaxMailboxes: {1} MaxWorldInputsPerKey: {2} MaxAgentSteps: {1} }
                 world_emit Env : Go -> A
+                world_emit Env : Finish -> A
                 temporal Handled: eventually forall a in A: a.c >= 1
               }
             }
