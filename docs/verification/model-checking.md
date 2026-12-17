@@ -9,7 +9,7 @@ description: Bounded BFS model checking (aorg verify), counterexample replay, co
 
 `aorg verify <spec.aorg>` runs layers 1–3 on every `verify` block, then the extra engine named by `--backend`:
 
-```text
+```aorg-output
 [MODEL]  PayProof: PASS (states=10, transitions=14, 3ms)
 [COVER]  handlers=2/2 branches=2/2 decision_rows=3/3 vacuous_invariants=0 vacuous_temporals=0
 [REDUCE] partial-order: steps of different `id` correlation keys that commute are not interleaved in every order

@@ -17,7 +17,7 @@ const aorgOutputLanguage = {
   name: 'aorg-output',
   scopeName: 'source.aorg-output',
   patterns: [
-    { match: '\\[(?:ERROR)\\]|\\b(?:FAIL|VIOLATED|VIOLATION)\\b|\\bAORG\\d{3}\\b', name: 'markup.deleted.aorg-output' },
+    { match: '\\[(?:ERROR)\\]|\\b(?:FAIL|VIOLATED|VIOLATION|COUNTEREXAMPLE)\\b|\\bAORG\\d{3}\\b', name: 'markup.deleted.aorg-output' },
     { match: '\\[(?:OK)\\]|\\b(?:PASS|PROVED)\\b|✓', name: 'markup.inserted.aorg-output' },
     { match: '\\[(?:WARN)\\]', name: 'markup.changed.aorg-output' },
     { match: '\\[(?:PARSE|STATIC|SMT|MODEL|COVER|REDUCE|BOUNDS|LIMITS|ASSUME|PROPERTY)\\]', name: 'keyword.control.aorg-output' },
@@ -93,11 +93,10 @@ export default defineConfig({
         items: [
           { text: 'Language Basics', link: '/language-tutorial' },
           { text: 'Verification Walkthrough', link: '/verification-walkthrough' },
-          { text: 'Remembering Chatbot App', link: '/chatbot-tutorial' },
-          { text: 'GitHub Software Factory', link: '/github-factory-tutorial' },
-          { text: 'Self-Learning Loop Tutorial', link: '/self-learning-tutorial' },
-          { text: 'MAF (.NET) Integration', link: '/maf-guide' },
-          { text: 'LangGraph (Python) Integration', link: '/langgraph-guide' }
+          { text: 'Running with aorg-server', link: '/server-tutorial' },
+          { text: '.NET SDK (MAF)', link: '/maf-guide' },
+          { text: 'Python SDK (LangGraph)', link: '/langgraph-guide' },
+          { text: 'Self-Learning Loop Tutorial', link: '/self-learning-tutorial' }
         ]
       },
       {
@@ -150,7 +149,14 @@ export default defineConfig({
           { text: 'CLI & Authoring Skills', link: '/cli' }
         ]
       },
-      { text: 'Examples', link: '/examples' },
+      {
+        text: 'Examples',
+        items: [
+          { text: 'Progressive Examples', link: '/examples' },
+          { text: 'Remembering Chatbot App', link: '/chatbot-tutorial' },
+          { text: 'GitHub Software Factory', link: '/github-factory-tutorial' }
+        ]
+      },
       { text: 'Roadmap', link: '/roadmap' }
     ],
 
@@ -160,8 +166,7 @@ export default defineConfig({
         collapsed: false,
         items: [
           { text: 'Overview', link: '/overview' },
-          { text: 'Getting Started', link: '/getting-started' },
-          { text: 'Progressive Examples', link: '/examples' }
+          { text: 'Getting Started', link: '/getting-started' }
         ]
       },
       {
@@ -170,11 +175,19 @@ export default defineConfig({
         items: [
           { text: 'Language Basics', link: '/language-tutorial' },
           { text: 'Verification Walkthrough', link: '/verification-walkthrough' },
+          { text: 'Running with aorg-server', link: '/server-tutorial' },
+          { text: '.NET SDK (MAF)', link: '/maf-guide' },
+          { text: 'Python SDK (LangGraph)', link: '/langgraph-guide' },
+          { text: 'Self-Learning Loop Tutorial', link: '/self-learning-tutorial' }
+        ]
+      },
+      {
+        text: 'Examples',
+        collapsed: false,
+        items: [
+          { text: 'Progressive Examples', link: '/examples' },
           { text: 'Remembering Chatbot App', link: '/chatbot-tutorial' },
-          { text: 'GitHub Software Factory', link: '/github-factory-tutorial' },
-          { text: 'Self-Learning Loop Tutorial', link: '/self-learning-tutorial' },
-          { text: 'MAF (.NET) Integration', link: '/maf-guide' },
-          { text: 'LangGraph (Python) Integration', link: '/langgraph-guide' }
+          { text: 'GitHub Software Factory', link: '/github-factory-tutorial' }
         ]
       },
       {

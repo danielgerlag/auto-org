@@ -57,7 +57,7 @@ aorg verify examples/SelfTuningFraudDesk/fraud-desk.aorg
 
 Expected output:
 
-```text
+```aorg-output
 [PARSE]  SelfTuningFraudDesk v1.0.0 | contract=e7d7af11ae82 | law=29b521966f61
 [STATIC] PASS (0 warning(s))
 [SMT]    FraudRoute.UniversalCompleteness: PROVED

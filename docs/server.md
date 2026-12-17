@@ -494,7 +494,7 @@ Every `aorg-server` instance serves a live, **spec-aware OpenAPI 3.1.0** documen
 
 When `[server] ingress_hmac_secret` is set, every ingress request (`/v1/ingress/...`, `/ingress/...`, `/v1/orgs/{orgId}/ingress/...`) must carry `X-AutoOrg-Timestamp` and `X-AutoOrg-Signature`. A body-only signature or a request without a timestamp returns 401. The .NET runtime is the reference for this format, and the Python runtime uses the same bytes.
 
-```
+```text
 timestamp = Unix epoch seconds, decimal ASCII (X-AutoOrg-Timestamp); |now - timestamp| <= ingress_max_skew_sec (default 300)
 LP(f1..fn) = join(";", for each f: "<UTF-8 byte length of f>:<f>")
 canonical  = UTF8( LP(METHOD, path, sender, correlationId, idempotencyKey, timestamp) + "\n" ) || rawBody
@@ -515,7 +515,7 @@ Example: `POST /v1/ingress/Gate/Claim`, sender `Employee`, correlation `corr-1`,
 
 **Envelope id of a keyless signed request.** When the request carries no `envelopeId`, `X-Idempotency-Key`, or `Idempotency-Key`, the server derives the envelope id from the signed fields, so a replay inside the skew window is applied once:
 
-```
+```text
 envelopeId = "ing_" + first 32 chars of lowercase_hex( SHA-256( UTF8( LP("autoorg.ingress_env.v1", scope, METHOD, path, sender, correlationId, timestamp, lowercase_hex(SHA-256(rawBody))) ) ) )
 ```
 

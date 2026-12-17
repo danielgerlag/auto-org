@@ -350,7 +350,7 @@ public static class ControlPlaneHostBuilder
             }
 
             var srvCfg = cfg.ServerBinding ?? baseBindings?.Server;
-            var approvalMode = (options.ApprovalModeOverride ?? srvCfg?.ApprovalMode ?? (options.EnableUi ? "interactive" : "deferred")).ToLowerInvariant();
+            var approvalMode = (options.ApprovalModeOverride ?? srvCfg?.ApprovalMode ?? "deferred").ToLowerInvariant();
             SignedApprovalVerifier? verifier = !string.IsNullOrWhiteSpace(srvCfg?.ApprovalHmacSecret)
                 ? new SignedApprovalVerifier(
                     bundle.Spec.Name,

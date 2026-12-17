@@ -33,8 +33,8 @@ Keep your `.aorg` spec and `bindings/aorg.<env>.toml` at the app root and pass t
   </PropertyGroup>
 
   <ItemGroup>
-    <PackageReference Include="AutoOrg.Runtime.Foundry" Version="0.1.0-preview.1" />
-    <PackageReference Include="AutoOrg.Contracts.Generator" Version="0.1.0-preview.1" PrivateAssets="all" />
+    <PackageReference Include="AutoOrg.Runtime.Foundry" Version="0.1.0-preview.5" />
+    <PackageReference Include="AutoOrg.Contracts.Generator" Version="0.1.0-preview.5" PrivateAssets="all" />
   </ItemGroup>
 
   <!-- Feeds desk.aorg into the Roslyn generator at compile time -->
@@ -179,11 +179,11 @@ var bundle = OrgBundle.Build(spec, aorgSource, new ProofAttestation(
     "dev_bfs", true, proof.ExploredStates, proof.TransitionsExplored,
     spec.Verifications[0].Invariants.Select(i => i.Name).ToList(), "AutoOrg.Verify/1.0"));
 
-var foundry = FoundryRuntimeConfig.FromBindingsFile("../bindings/aorg.dev.toml", spec);
+var config = OrgRuntimeConfig.FromBindingsFile("../bindings/aorg.dev.toml", spec);
 var engine = new OrgFabricEngine(
     bundle,
     ProofPolicy.DevBfs,
-    foundry,
+    config,
     toolAdapters: [TypedContractBridge.AdaptTool<IPaymentApiTool>(new StripePaymentApiTool(new HttpClient()))],
     approvalHandler: approvalHandler);
 

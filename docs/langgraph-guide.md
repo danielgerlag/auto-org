@@ -1,6 +1,6 @@
 ---
 title: LangGraph (Python 3.12) Integration Guide
-description: Step-by-step tutorial for compiling OrgBundles, wiring Python tools, handling native LangGraph interrupt() human gates, and running Foundry agents in Python.
+description: Step-by-step tutorial for compiling OrgBundles, wiring Python tools, handling native LangGraph interrupt() human gates, and running multi-provider agents in Python.
 ---
 
 # LangGraph (`Python 3.12`) integration guide
@@ -11,7 +11,7 @@ This guide walks through running a `.aorg` organization in Python 3.12 and LangG
 > - **To run a pre-compiled `*.orgir.json` bundle** (including every example in `examples/*/langgraph/`): **No**—Python 3.12 and `pip install --pre autoorg-langgraph` are all you need.
 > - **To edit `.aorg` specs and recompile bundles** (`aorg verify` / `aorg build` / `aorg contracts`): **Yes**—the `aorg` compiler CLI is a `.NET 10` tool (`dotnet tool install -g AutoOrg.Cli --prerelease`). Python never parses `.aorg` syntax directly.
 
-> **Working reference apps.** Start offline with `examples/ExternContractGate/langgraph` or `examples/SelfTuningFraudDesk/langgraph`, or try live Foundry apps like `examples/SimpleSupportDesk/langgraph`, `examples/RememberingChatBot/langgraph`, `examples/MemoryCompartments/langgraph`, and `examples/MiniSoftwareFactory/langgraph`.
+> **Working reference apps.** Start offline with `examples/ExternContractGate/langgraph` or `examples/SelfTuningFraudDesk/langgraph`, or try live LLM apps like `examples/SimpleSupportDesk/langgraph`, `examples/RememberingChatBot/langgraph`, `examples/MemoryCompartments/langgraph`, and `examples/MiniSoftwareFactory/langgraph`.
 
 ---
 
@@ -51,7 +51,7 @@ Or install from source when working inside this repository:
 ```bash
 cd src/langgraph
 python3.12 -m venv .venv
-.venv/bin/pip install -e ".[dev,deepagents]"
+.venv/bin/pip install -e ../python/autoorg-core -e ".[dev,deepagents]"
 
 # Verify golden .NET conformance vectors + Z3 SMT proofs pass locally
 .venv/bin/pytest -v
@@ -91,8 +91,8 @@ def payment_api_tool(op: str, ctx: dict, args: dict) -> str:
 `AutoOrgLangGraphEngine` connects five components:
 1. `PythonOrgStepKernel`, matching `.NET` state transitions, `stash_until`, `ensures`, and outbox semantics.
 2. An outer LangGraph `StateGraph` (`dispatch` and `human_gate`) using native `interrupt()` and `Command(resume=...)`.
-3. An inner `LangGraphFoundryAgentRunner` compiling each `.aorg` agent as a LangGraph `StateGraph` supporting both Foundry `/chat/completions` and `/openai/v1/responses` (for reasoning/Responses-API deployments).
-4. `FoundryJudgeDriver` (`calibrated_logprobs` or `native_decisions`) via `DefaultAzureCredential` or a [Foundry API key](./runtimes.md).
+3. An inner `LangGraphAgentRunner` compiling each `.aorg` agent as a LangGraph `StateGraph` across configured providers (Foundry, Amazon Bedrock, Google Vertex AI, OpenRouter, GitHub Copilot, and Deep Agents).
+4. `RoutingJudgeDriver` dispatching `judge` evaluations to the configured provider driver (`FoundryJudgeDriver`, `BedrockJudgeDriver`, `VertexJudgeDriver`, `OpenRouterJudgeDriver`) using `bindings/aorg.<env>.toml` (see [Runtimes Overview](/runtimes)).
 5. `ScopedMemoryBroker` and `JsonDirThreadStore`, reading the same `bindings/aorg.<env>.toml`.
 
 ```python

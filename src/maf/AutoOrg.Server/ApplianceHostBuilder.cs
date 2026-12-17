@@ -129,7 +129,7 @@ public static class ApplianceHostBuilder
         var serverCfg = config.ServerBinding;
         var approvalMode = (options.ApprovalModeOverride
             ?? serverCfg?.ApprovalMode
-            ?? (options.EnableUi && clusterMode != "orleans" ? "interactive" : "deferred")).ToLowerInvariant();
+            ?? "deferred").ToLowerInvariant();
 
         SignedApprovalVerifier? approvalVerifier = !string.IsNullOrWhiteSpace(serverCfg?.ApprovalHmacSecret)
             ? new SignedApprovalVerifier(
