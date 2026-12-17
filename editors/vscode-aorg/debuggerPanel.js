@@ -1009,4 +1009,4 @@ function buildWebviewHtml(webview) {
 </html>`;
 }
 
-module.exports = { AorgDebuggerPanel };
+module.exports = { AorgDebuggerPanel, buildWebviewHtml };

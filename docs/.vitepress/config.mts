@@ -150,7 +150,8 @@ export default defineConfig({
               { text: 'Google Vertex AI', link: '/vertex' },
               { text: 'GitHub Copilot', link: '/copilot' },
               { text: 'Runtime Target Spec', link: '/runtime-target-spec' },
-              { text: 'CLI & Authoring Skills', link: '/cli' }
+              { text: 'CLI & Authoring Skills', link: '/cli' },
+              { text: 'VS Code Extension', link: '/vscode-extension' }
             ]
           }
         ]
@@ -256,7 +257,8 @@ export default defineConfig({
           { text: 'Google Vertex AI', link: '/vertex' },
           { text: 'GitHub Copilot', link: '/copilot' },
           { text: 'Runtime Target Spec', link: '/runtime-target-spec' },
-          { text: 'CLI & Authoring Skills', link: '/cli' }
+          { text: 'CLI & Authoring Skills', link: '/cli' },
+          { text: 'VS Code Extension', link: '/vscode-extension' }
         ]
       }
     ]
