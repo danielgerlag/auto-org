@@ -30,8 +30,12 @@ public sealed class EmulatorIntegrationTests
     private const string CloudSpec = """
         org CloudDemo version "0.1.0" {
           msg SubmitOrder(order_id: Id, amount_usd: Int)
-          msg ApprovalGranted(order_id: Id, role: Str, payload_hash: Hash)
           msg OrderDone(order_id: Id, amount_usd: Int)
+          role_task ApproveOrder(order_id: Id, amount_usd: Int) {
+            prompt: "Approve high-value order?"
+            response { approved: Bool }
+            authorizes when approved
+          }
 
           tool PayoutApi {
             effect: external_irreversible
@@ -61,7 +65,7 @@ public sealed class EmulatorIntegrationTests
               require !paid && amount == 0
               amount = s.amount_usd
               if s.amount_usd > 100 {
-                request_approval {Manager} on_hash order_id
+                assign ApproveOrder(order_id, s.amount_usd) -> {Manager} on_hash order_id
               } else {
                 paid = true
                 call PayoutApi.pay(order_id, s.amount_usd)
@@ -70,8 +74,8 @@ public sealed class EmulatorIntegrationTests
               }
             }
 
-            on a: ApprovalGranted from Manager {
-              require !paid && amount > 100
+            on a: ApproveOrder from Manager {
+              require !paid && amount > 100 && a.approved
               approvals += a.role
               paid = true
               call PayoutApi.pay(order_id, amount)

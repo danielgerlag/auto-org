@@ -158,7 +158,7 @@ replay_log = "flight.jsonl"
         payouts.append(int(args["amount_usd"]))
         return "paid"
 
-    # Engine 1 pauses at native LangGraph interrupt() on Manager gate (no approval_handler!)
+    # Engine 1 pauses at native LangGraph interrupt() on Manager gate (no role_task_handler!)
     with AutoOrgLangGraphEngine(bundle, toml_path, tools={"PayoutApi": pay_tool}) as eng1:
         assert eng1.bindings["telemetry"]["service_name"] == "py-unit-svc"
         res = eng1.submit_external("ORD-250", "Client", "OrderActor", "SubmitOrder", {"order_id": "ORD-250", "amount_usd": 250})
@@ -173,7 +173,7 @@ replay_log = "flight.jsonl"
 
     # Engine 2 restarts completely fresh from SQLite checkpointer + actor store and resumes the paused interrupt!
     with AutoOrgLangGraphEngine(bundle, toml_path, tools={"PayoutApi": pay_tool}) as eng2:
-        eng2.resume_approval("ORD-250", {"approved": True, "principal": "mgr@example.com", "reason": "Approved after restart"})
+        eng2.resume_role_task("ORD-250", {"response": {"approved": True}, "principal": "mgr@example.com", "reason": "Approved after restart"})
         assert payouts == [250]
         st = eng2.get_actor_state("OrderActor", "ORD-250")
         assert st is not None and st["paid"] is True and "Manager" in st["approvals"]
@@ -248,7 +248,7 @@ replay_log = "py-pg-flight.jsonl"
 
     # Fresh engine resumes the PostgresSaver interrupt across restart!
     with AutoOrgLangGraphEngine(bundle, pg_toml, tools={"PayoutApi": pay_tool}) as eng2:
-        eng2.resume_approval(corr_id, {"approved": True, "principal": "vp@example.com", "reason": "PostgresSaver resumed"})
+        eng2.resume_role_task(corr_id, {"response": {"approved": True}, "principal": "vp@example.com", "reason": "PostgresSaver resumed"})
         assert payouts == [300]
         audit_backend = eng2.memory.get_shared_backend("Audit")
         assert audit_backend.verify_hash_chain() is True

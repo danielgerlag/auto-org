@@ -97,7 +97,7 @@ public sealed class InductionDifferentialFuzzTests(ITestOutputHelper output)
             var failure = executor.Run(42, 100, (env, c) =>
             {
                 var fields = c.NewState.Fields;
-                var text = Assert.IsType<string>(env.Payload["payload_hash"]);
+                var text = Assert.IsType<string>(env.Payload["hash"]);
                 Assert.Equal(text, fields["s"]);
                 Assert.Equal(2, c.Outbox.Count);
                 Assert.Equal(new AppendMemoryOutbox("LogEntries", env.Sender), c.Outbox[0]);

@@ -612,13 +612,13 @@ public class PostgresBackpressureAndHttpErrorTests
         try
         {
             using var http = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{port}") };
-            using var resp = await http.PostAsync("/v1/approvals/apr_cascade_1/decide", new StringContent("{}", Encoding.UTF8, "application/json"));
+            using var resp = await http.PostAsync("/v1/role-tasks/rt_cascade_1/respond", new StringContent("{}", Encoding.UTF8, "application/json"));
             Assert.Equal(HttpStatusCode.OK, resp.StatusCode);
             using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync());
             Assert.True(doc.RootElement.GetProperty("resolved").GetBoolean());
             Assert.True(doc.RootElement.GetProperty("applied").GetBoolean());
-            Assert.True(doc.RootElement.GetProperty("approved").GetBoolean());
-            Assert.Null(await store.FindAsync("TestOrg", "apr_cascade_1", CancellationToken.None));
+            Assert.True(doc.RootElement.GetProperty("response").GetProperty("approved").GetBoolean());
+            Assert.Null(await store.FindAsync("TestOrg", "rt_cascade_1", CancellationToken.None));
         }
         finally
         {

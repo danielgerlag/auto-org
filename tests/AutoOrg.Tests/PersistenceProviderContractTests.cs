@@ -658,7 +658,7 @@ public sealed class PersistenceProviderContractTests
         {
             using var conn = new NpgsqlConnection(connection);
             conn.Open();
-            using var cleanup = new NpgsqlCommand("DELETE FROM autoorg_consumed_approvals WHERE scope LIKE @s", conn);
+            using var cleanup = new NpgsqlCommand("DELETE FROM autoorg_consumed_role_task_signatures WHERE scope LIKE @s", conn);
             cleanup.Parameters.AddWithValue("s", scope + "%"); cleanup.ExecuteNonQuery();
         }
     }

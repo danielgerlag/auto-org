@@ -2,7 +2,7 @@ org TreasuryOps version "1.0.0" {
 
   msg WireRequested(wire_id: Id, account: Str, amount_usd: Int, corridor: Str)
   msg WireValidated(wire_id: Id, account: Str, amount_usd: Int, corridor: Str)
-  msg ScreeningCompleted(wire_id: Id, amount_usd: Int, risk_level: Str)
+  msg ScreeningCompleted(wire_id: Id, amount_usd: Int, risk_score: Int)
   msg SettlementApproved(wire_id: Id, amount_usd: Int)
   msg WireSettled(wire_id: Id, amount_usd: Int, rail_ref: Str)
   role_task ApproveWire(wire_id: Id, amount_usd: Int) {
@@ -43,10 +43,10 @@ org TreasuryOps version "1.0.0" {
     WireJournal: read
   }
 
-  decision WireApprovalPolicy(amount_usd: Int, risk_level: Str) -> Str by table(first) {
-    when risk_level == "high" => "risk_committee"
-    when amount_usd >= 25000  => "treasury_approver"
-    when true                 => "auto_settle"
+  decision WireApprovalPolicy(amount_usd: Int, risk_score: Int) -> Str by table(first) {
+    when risk_score >= 70    => "risk_committee"
+    when amount_usd >= 25000 => "treasury_approver"
+    when true                => "auto_settle"
   }
 
   judge AmlJudge(corridor: Str) {
@@ -81,7 +81,7 @@ org TreasuryOps version "1.0.0" {
       require !screened
       call SanctionsApi.screen(wire_id, m.account)
       screened = true
-      emit ScreeningCompleted(wire_id, m.amount_usd, "low") -> ApprovalGate
+      emit ScreeningCompleted(wire_id, m.amount_usd, 15) -> ApprovalGate
     }
   }
 
@@ -103,7 +103,7 @@ org TreasuryOps version "1.0.0" {
     }
     on m: ScreeningCompleted from SanctionsScreener {
       require !approved
-      let pol = decide WireApprovalPolicy(m.amount_usd, m.risk_level)
+      let pol = decide WireApprovalPolicy(m.amount_usd, m.risk_score)
       amount_usd = m.amount_usd
       policy = pol
       if pol == "risk_committee" {

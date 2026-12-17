@@ -157,7 +157,10 @@ public static class SpecFuzzer
             sb.AppendLine($"  msg {m.Name}({string.Join(", ", fields)})");
         }
         if (ctx.Role is not null)
+        {
             sb.AppendLine($"  role {ctx.Role} {{ sla: 1h on_timeout -> expire }}");
+            sb.AppendLine("  role_task Approve(id: Id) { prompt: \"Approve\" response { approved: Bool } authorizes when approved }");
+        }
         if (probe is not null) sb.Append(probe.Decls);
         if (parity is not null) sb.Append(parity.Declarations);
         if (typeProbe is not null) sb.Append(typeProbe.Declarations);
@@ -545,7 +548,7 @@ public static class SpecFuzzer
             {
                 approvalRequested = true;
                 ctx.Features |= FuzzFeature.Approval;
-                stmts.Add($"request_approval {{{ctx.Role}}} on_hash {(ctx.Chance(0.5) ? "id" : "\"H1\"")}");
+                stmts.Add($"assign Approve(id) -> {{{ctx.Role}}} on_hash {(ctx.Chance(0.5) ? "id" : "\"H1\"")}");
             }
             if (tick is not null && !tickScheduled && ctx.Chance(0.7))
             {
@@ -565,7 +568,7 @@ public static class SpecFuzzer
         }
         if (approvalRequested)
         {
-            b.AppendLine($"    on sig: ApprovalGranted from {ctx.Role} {{");
+            b.AppendLine($"    on sig: Approve from {ctx.Role} {{");
             if (ctx.Chance(0.3)) b.AppendLine($"      require {Cond(ctx, a, null)}");
             foreach (var s in Block(ctx, index, null, depth: 1)) b.AppendLine($"      {s}");
             b.AppendLine("    }");

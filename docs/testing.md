@@ -162,12 +162,12 @@ initial_state = {
     "actor_states": {},
     "processed_ids": {},
     "external_outputs": [],
-    "pending_approval": None,
+    "pending_role_task": None,
 }
 paused = graph.invoke(initial_state, config=cfg)
 assert "__interrupt__" in paused and len(payouts) == 0  # Paused on Manager gate
 
-resumed = graph.invoke(Command(resume={"approved": True, "principal": "mgr@example.com"}), config=cfg)
+resumed = graph.invoke(Command(resume={"response": {"approved": True}, "principal": "mgr@example.com"}), config=cfg)
 assert len(payouts) == 1  # Executed only after Manager approval
 ```
 
