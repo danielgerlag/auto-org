@@ -823,6 +823,7 @@ function topology(ctx, data, correlation, composer, exit, initialTelemetry) {
   detail.open = true;
   detail.hidden = true;
   let selected, inspection, drawing, playback;
+  let allNodesMode = false, allNodesDiagram = null;
   const network = correlation && flightNetwork(data.flights, byId, stats, connected);
   const progress = el('summary');
   if (network && network.nodes.length) {
@@ -830,6 +831,17 @@ function topology(ctx, data, correlation, composer, exit, initialTelemetry) {
     for (const [key, paint] of drawing.paint) paint(stats.get(key));
     detail.hidden = false;
     detail.replaceChildren(progress, drawing.stage);
+  }
+  function getAllNodesStage() {
+    if (!allNodesDiagram) {
+      allNodesDiagram = diagram(ctx, nodes, connected, null, select, () => overlay);
+    }
+    drawing = allNodesDiagram;
+    for (const [key, paint] of drawing.paint) paint(stats.get(key));
+    drawing.showApprovals(counts);
+    drawing.mark(selected);
+    detail.hidden = true;
+    return allNodesDiagram.stage;
   }
   const counts = new Map(), overdue = new Map();
   function showApprovals(pending = []) {
@@ -853,25 +865,29 @@ function topology(ctx, data, correlation, composer, exit, initialTelemetry) {
     selected = id;
     const node = byId.get(id);
     const related = adjacent.get(id) ?? [];
-    const small = nodes.length <= 12 && connected.length <= 24;
-    if (!network && node && (!drawing || !small)) {
-      const visible = small ? connected : related.slice(0, 12);
-      const ids = new Set([id, ...visible.flatMap(edge => [edge.source, edge.target])]);
-      drawing = diagram(ctx, small ? nodes : [...ids].map(key => byId.get(key)), visible, null, select, () => overlay);
-      for (const [key, paint] of drawing.paint) paint(stats.get(key));
-      drawing.showApprovals(counts);
-      detail.replaceChildren(el('summary', '', small ? 'Route diagram' : `Local routes · ${visible.length} of ${related.length}`),
-        drawing.stage);
+    if (!network && !allNodesMode) {
+      const small = nodes.length <= 12 && connected.length <= 24;
+      if (node && (!drawing || !small || drawing === allNodesDiagram)) {
+        const visible = small ? connected : related.slice(0, 12);
+        const ids = new Set([id, ...visible.flatMap(edge => [edge.source, edge.target])]);
+        drawing = diagram(ctx, small ? nodes : [...ids].map(key => byId.get(key)), visible, null, select, () => overlay);
+        for (const [key, paint] of drawing.paint) paint(stats.get(key));
+        drawing.showApprovals(counts);
+        detail.replaceChildren(el('summary', '', small ? 'Route diagram' : `Local routes · ${visible.length} of ${related.length}`),
+          drawing.stage);
+      }
+      detail.hidden = !node;
+    } else if (allNodesMode) {
+      detail.hidden = true;
     }
     drawing?.mark(id);
-    if (!network) detail.hidden = !node;
     inspection = node && inspector(ctx, node, related, select);
     inspect();
     panel.replaceChildren(inspection?.panel ?? el('p', 'muted', 'No matching node in the current topology.'));
     if (composer) composer.hidden = true;
     panel.hidden = !node && !execution;
     map.focus(node, execution);
-    if (focus && detail.open) drawing?.buttons.get(id)?.focus();
+    if (focus && (allNodesMode || detail.open)) drawing?.buttons.get(id)?.focus();
   }
   function showStep(id, hop, index, rate, execution) {
     const key = JSON.stringify(hop);
@@ -935,6 +951,11 @@ function topology(ctx, data, correlation, composer, exit, initialTelemetry) {
       overlay = next;
       if (drawing) for (const [key, paint] of drawing.paint) paint(stats.get(key));
       map.refresh();
+    },
+    allNodesStage: !correlation && nodes.length < 100 ? getAllNodesStage : null,
+    setAllNodes(active) {
+      allNodesMode = active;
+      if (!active && drawing === allNodesDiagram) drawing = null;
     },
     instances(actorId) {
       const records = recordsByActor.get(actorId);

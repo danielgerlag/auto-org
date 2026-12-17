@@ -522,6 +522,36 @@ test('without domain declarations the type overview goes directly to real member
   assert.equal(root.all('div').find(d => d.className === 'mc-catalog').children.length, 2);
 });
 
+test('all nodes view is offered below 100 nodes, renders every node, and hides at 100 or more', async () => {
+  const smallNodes = Array.from({ length: 15 }, (_, i) => ({ id: `Node${i}`, kind: i % 2 ? 'actor' : 'agent' }));
+  const smallEdges = smallNodes.slice(1).map(({ id }) => ({ source: 'Node0', target: id, label: 'Step' }));
+  const root = await page('map', {
+    ...api,
+    snapshot: async () => ({ topology: { nodes: smallNodes, edges: smallEdges }, actorStates: {}, flights: [] }),
+  }, '');
+  const allBtn = root.all('button').find(b => b.text === 'All nodes');
+  assert.ok(allBtn);
+  assert.equal(allBtn['aria-pressed'], 'false');
+  allBtn.onclick();
+  assert.equal(allBtn['aria-pressed'], 'true');
+  assert.equal(root.all('svg')[0].all('g').length, 15);
+  // Clicking a node in All nodes mode opens the inspector while keeping all 15 nodes rendered
+  root.all('svg')[0].all('g')[0].onclick();
+  assert.equal(root.all('svg')[0].all('g').length, 15);
+  assert.equal(root.all('aside')[0].hidden, false);
+  // Switching back to Type restores grouped tiles
+  root.all('button').find(b => b.text === 'Type').onclick();
+  assert.equal(allBtn['aria-pressed'], 'false');
+  assert.ok(root.all('button').some(b => b.className === 'mc-tile'));
+
+  const largeNodes = Array.from({ length: 100 }, (_, i) => ({ id: `Big${i}`, kind: 'actor' }));
+  const largeRoot = await page('map', {
+    ...api,
+    snapshot: async () => ({ topology: { nodes: largeNodes, edges: [] }, actorStates: {}, flights: [] }),
+  }, '');
+  assert.ok(!largeRoot.all('button').some(b => b.text === 'All nodes'));
+});
+
 test('an exact node ID wins over partial matches beyond the search result limit', async () => {
   const ids = Array.from({ length: 10 }, (_, i) => `Broker${i}`).concat('Broker');
   const data = await api.snapshot();

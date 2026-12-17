@@ -113,7 +113,7 @@ export function organizationMap(ctx, model, select, correlation) {
   }
   root.append(el('div', 'row mc-navigation', crumbs, modes, overlayButtons.size ? overlays : null, el('div', 'mc-find', search, results)), body);
   const updates = [];
-  let groups = byType, path = [], page = 0, selected, links, execution;
+  let groups = byType, showAll = false, path = [], page = 0, selected, links, execution;
   const groupLabel = name => name ?? 'Unassigned';
   const secondary = () => groups === byType ? byDomain : byType;
   const label = node => node.label || node.id;
@@ -127,6 +127,8 @@ export function organizationMap(ctx, model, select, correlation) {
   root.tabIndex = -1;
   function mode(title, source) {
     const action = button(title, () => {
+      showAll = false;
+      model.setAllNodes?.(false);
       groups = source;
       go([]);
     });
@@ -135,6 +137,12 @@ export function organizationMap(ctx, model, select, correlation) {
   }
   const typeMode = mode('Type', byType);
   const domainMode = byDomain.size ? mode('Domain', byDomain) : null;
+  const allNodesMode = topology.nodes.length < 100 && model.allNodesStage ? button('All nodes', () => {
+    showAll = true;
+    model.setAllNodes?.(true);
+    go([]);
+  }) : null;
+  if (allNodesMode) modes.append(allNodesMode);
   function clearSearch() {
     search.value = '';
     results.replaceChildren();
@@ -408,11 +416,19 @@ export function organizationMap(ctx, model, select, correlation) {
     links?.dispose();
     links = null;
     updates.length = 0;
-    typeMode.setAttribute('aria-pressed', groups === byType);
-    domainMode?.setAttribute('aria-pressed', groups === byDomain);
+    typeMode.setAttribute('aria-pressed', !showAll && groups === byType);
+    domainMode?.setAttribute('aria-pressed', !showAll && groups === byDomain);
+    allNodesMode?.setAttribute('aria-pressed', showAll);
     crumbs.replaceChildren(button('Organization', () => go([])));
     path.forEach((name, i) => crumbs.append(button(groupLabel(name), () => go(path.slice(0, i + 1)))));
     body.replaceChildren();
+    if (showAll && !execution) {
+      if (selected) crumbs.append(el('strong', '', label(selected)));
+      const stage = model.allNodesStage();
+      if (stage) body.append(stage);
+      refresh();
+      return;
+    }
     if (path.length || selected || execution) body.append(rail());
     if (selected || execution) {
       crumbs.append(el('strong', '', execution ? 'Execution' : label(selected)), button('↑ Back', () => go(path, page)));
