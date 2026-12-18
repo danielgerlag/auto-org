@@ -2799,7 +2799,9 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
                         {
                             try
                             {
-                                session = await mafAgent.DeserializeSessionAsync(savedThread.Value, cancellationToken: ct);
+                                session = await mafAgent.DeserializeSessionAsync(
+                                    AgentThreadJson.NormalizeMetadataPropertyOrder(savedThread.Value),
+                                    cancellationToken: ct);
                                 threadNote = $"resumed:{threadKey}";
                             }
                             catch

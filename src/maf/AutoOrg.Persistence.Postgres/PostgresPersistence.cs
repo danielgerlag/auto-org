@@ -1137,8 +1137,7 @@ public sealed class PostgresAgentThreadStore : IAgentThreadStore
             await DeleteAsync(conn, agentName, threadKey, ct).ConfigureAwait(false);
             return null;
         }
-        using var doc = JsonDocument.Parse(json);
-        return doc.RootElement.Clone();
+        return AgentThreadJson.ParseNormalized(json);
     }
 
     public async Task SaveAsync(string agentName, string threadKey, JsonElement serializedSession, CancellationToken ct = default)

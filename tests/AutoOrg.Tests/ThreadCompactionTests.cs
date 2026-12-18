@@ -1,5 +1,8 @@
+using System.Buffers;
+using System.Text.Json;
 using AutoOrg.Core;
 using AutoOrg.Runtime.Foundry;
+using Microsoft.Agents.AI;
 using Microsoft.Extensions.AI;
 using Xunit;
 using AutoOrg.Runtime;
@@ -156,5 +159,101 @@ public sealed class ThreadCompactionTests
         Assert.NotNull(cfgEnabled.InfiniteSessions);
         Assert.True(cfgEnabled.InfiniteSessions!.Enabled);
         Assert.Equal(0.72, cfgEnabled.InfiniteSessions.BackgroundCompactionThreshold);
+    }
+
+    [Fact]
+    public async Task AgentThreadJson_NormalizesJsonbReorderedMetadataAndResumesMultiTurnChatClientAgent()
+    {
+        static string SortKeysLikePostgresJsonb(JsonElement root)
+        {
+            static void Write(Utf8JsonWriter w, JsonElement el)
+            {
+                switch (el.ValueKind)
+                {
+                    case JsonValueKind.Object:
+                        w.WriteStartObject();
+                        foreach (var prop in el.EnumerateObject()
+                            .OrderBy(p => p.Name.Length)
+                            .ThenBy(p => p.Name, StringComparer.Ordinal))
+                        {
+                            w.WritePropertyName(prop.Name);
+                            Write(w, prop.Value);
+                        }
+                        w.WriteEndObject();
+                        break;
+                    case JsonValueKind.Array:
+                        w.WriteStartArray();
+                        foreach (var item in el.EnumerateArray()) Write(w, item);
+                        w.WriteEndArray();
+                        break;
+                    default:
+                        el.WriteTo(w);
+                        break;
+                }
+            }
+
+            var buf = new ArrayBufferWriter<byte>();
+            using (var w = new Utf8JsonWriter(buf)) Write(w, root);
+            return System.Text.Encoding.UTF8.GetString(buf.WrittenSpan);
+        }
+
+        // Turn 1: serialize a real ChatClientAgent session containing polymorphic AIContent ($type).
+        var client = new RecordingChatClient("turn-reply");
+        AIAgent agent = new ChatClientAgent(client, instructions: "You are helpful.", name: "ThreadAgent");
+        var session1 = await agent.CreateSessionAsync();
+        await agent.RunAsync("first turn message", session1);
+        var serialized1 = await agent.SerializeSessionAsync(session1);
+
+        // Simulate PostgreSQL JSONB reordering keys by (length, lexicographical), which moves "$type" after "text".
+        var jsonbText = SortKeysLikePostgresJsonb(serialized1);
+        Assert.Contains("\"$type\"", jsonbText);
+
+        // Unnormalized JSONB output fails polymorphic deserialization on Turn 2.
+        using (var rawDoc = JsonDocument.Parse(jsonbText))
+        {
+            var brokenSession = await agent.DeserializeSessionAsync(rawDoc.RootElement.Clone());
+            await Assert.ThrowsAsync<JsonException>(() => agent.RunAsync("second turn message", brokenSession));
+        }
+
+        // Normalized JSONB output resumes Turn 2 and Turn 3 cleanly with full conversation history.
+        var normalized1 = AgentThreadJson.ParseNormalized(jsonbText);
+        var session2 = await agent.DeserializeSessionAsync(normalized1);
+        await agent.RunAsync("second turn message", session2);
+        var serialized2 = await agent.SerializeSessionAsync(session2);
+
+        var normalized2 = AgentThreadJson.ParseNormalized(SortKeysLikePostgresJsonb(serialized2));
+        var session3 = await agent.DeserializeSessionAsync(normalized2);
+        await agent.RunAsync("third turn message", session3);
+
+        var lastTurnMessages = client.CapturedCalls[^1].Select(m => m.Text).ToList();
+        Assert.Contains("first turn message", lastTurnMessages);
+        Assert.Contains("second turn message", lastTurnMessages);
+        Assert.Contains("third turn message", lastTurnMessages);
+    }
+
+    [Fact]
+    public void AgentThreadJson_NormalizesNestedMetadataOrderAndLeavesNonMetadataKeysAlone()
+    {
+        const string input = """
+            {
+              "text": "hello",
+              "$custom": "keep-regular",
+              "$values": [
+                { "name": "fn", "$type": "functionCall", "$id": "1" }
+              ],
+              "$type": "wrapper",
+              "$id": "root"
+            }
+            """;
+
+        var normalized = AgentThreadJson.ParseNormalized(input);
+        var rootKeys = normalized.EnumerateObject().Select(p => p.Name).ToList();
+        Assert.Equal(["$id", "$type", "$values", "text", "$custom"], rootKeys);
+
+        var nestedKeys = normalized.GetProperty("$values")[0].EnumerateObject().Select(p => p.Name).ToList();
+        Assert.Equal(["$id", "$type", "name"], nestedKeys);
+
+        // Already-ordered element is a no-op.
+        Assert.Equal(normalized.GetRawText(), AgentThreadJson.NormalizeMetadataPropertyOrder(normalized).GetRawText());
     }
 }
