@@ -15,6 +15,8 @@ using AutoOrg.Runtime.Maf;
 using AutoOrg.Runtime.OpenRouter;
 using AutoOrg.Runtime.Orleans;
 using AutoOrg.Runtime.Vertex;
+using AutoOrg.Sandbox.Docker;
+using AutoOrg.Sandbox.Kubernetes;
 using AutoOrg.Telemetry.Otlp;
 using AutoOrg.Verify;
 using AutoOrg.Visualizer;
@@ -74,6 +76,8 @@ public static class ApplianceHostBuilder
             OpenRouterModelDriver.Register();
             VertexModelDriver.Register();
             GitHubCopilotModelDriver.Register();
+            DockerSandboxProviders.Register();
+            KubernetesSandboxProviders.Register();
         }
     }
 

@@ -31,6 +31,9 @@ postgres = ["autoorg-core[postgres]", "langgraph-checkpoint-postgres>=2.0"]
 azure = ["autoorg-core[azure]"]
 cosmos = ["autoorg-core[cosmos]"]
 otel = ["autoorg-core[otel]"]
+docker = ["autoorg-core[docker]"]
+kubernetes = ["autoorg-core[kubernetes]"]
+sandboxes = ["autoorg-core[sandboxes]"]
 # Newest releases published before 2026-12-06. Open ranges install later builds the proxy rejects.
 bedrock = [
     "boto3==1.44.19",

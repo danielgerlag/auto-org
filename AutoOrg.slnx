@@ -31,6 +31,8 @@
     <Project Path="src/maf/AutoOrg.Runtime.OpenRouter/AutoOrg.Runtime.OpenRouter.csproj" />
     <Project Path="src/maf/AutoOrg.Runtime.Vertex/AutoOrg.Runtime.Vertex.csproj" />
     <Project Path="src/maf/AutoOrg.Runtime.Orleans/AutoOrg.Runtime.Orleans.csproj" />
+    <Project Path="src/maf/AutoOrg.Sandbox.Docker/AutoOrg.Sandbox.Docker.csproj" />
+    <Project Path="src/maf/AutoOrg.Sandbox.Kubernetes/AutoOrg.Sandbox.Kubernetes.csproj" />
     <Project Path="src/maf/AutoOrg.Server/AutoOrg.Server.csproj" />
     <Project Path="src/maf/AutoOrg.Telemetry.Otlp/AutoOrg.Telemetry.Otlp.csproj" />
   </Folder>

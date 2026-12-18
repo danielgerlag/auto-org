@@ -36,6 +36,8 @@
     <ProjectReference Include="..\AutoOrg.Persistence.Postgres\AutoOrg.Persistence.Postgres.csproj" />
     <ProjectReference Include="..\AutoOrg.Persistence.AzureStorage\AutoOrg.Persistence.AzureStorage.csproj" />
     <ProjectReference Include="..\AutoOrg.Persistence.Cosmos\AutoOrg.Persistence.Cosmos.csproj" />
+    <ProjectReference Include="..\AutoOrg.Sandbox.Docker\AutoOrg.Sandbox.Docker.csproj" />
+    <ProjectReference Include="..\AutoOrg.Sandbox.Kubernetes\AutoOrg.Sandbox.Kubernetes.csproj" />
     <ProjectReference Include="..\AutoOrg.Telemetry.Otlp\AutoOrg.Telemetry.Otlp.csproj" />
   </ItemGroup>
 

@@ -1,0 +1,20 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\core\AutoOrg.Core\AutoOrg.Core.csproj" />
+    <ProjectReference Include="..\..\core\AutoOrg.Runtime\AutoOrg.Runtime.csproj" />
+    <InternalsVisibleTo Include="AutoOrg.Tests" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="KubernetesClient" Version="21.0.41" />
+  </ItemGroup>
+
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <Description>Kubernetes SIG Apps agent-sandbox provider for auto-org powered by the official KubernetesClient SDK (no kubectl CLI required).</Description>
+  </PropertyGroup>
+
+</Project>

@@ -330,6 +330,7 @@ class LocalDirSandboxProvider:
         self._active: dict[tuple[str, str], LocalDirSandbox] = {}
         self._audit: deque[SandboxAuditEvent] = deque(maxlen=1000)
         self._lock = threading.Lock()
+        self._posix_shell = "/bin/sh"
 
     def _record_audit(self, kind: str, agent_name: str, thread_key: str, summary: str, attrs: dict[str, str] | None = None) -> None:
         ev = SandboxAuditEvent(utc_now_iso(), kind, agent_name, thread_key, summary, attrs or {})
@@ -554,7 +555,14 @@ class LocalDirSandboxProvider:
             if isinstance(cred, dict) and cred.get("secret_env"):
                 env.pop(str(cred["secret_env"]), None)
 
-        argv = ["cmd.exe", "/c", command] if os.name == "nt" else ["/bin/sh", "-c", command]
+        if os.name == "nt":
+            shell_path = "cmd.exe"
+            argv = [shell_path, "/c", command]
+        else:
+            shell_path = self._posix_shell
+            if not os.path.isfile(shell_path):
+                raise SandboxError("PROVIDER_ERROR", self._missing_shell_message(shell_path))
+            argv = [shell_path, "-c", command]
         t0 = time.monotonic()
         try:
             cp = subprocess.run(
@@ -566,8 +574,19 @@ class LocalDirSandboxProvider:
                 timeout=max(1, min(int(timeout_sec), 600)),
             )
             return SandboxExecResult(cp.returncode, cp.stdout, cp.stderr, int((time.monotonic() - t0) * 1000), False)
+        except FileNotFoundError as exc:
+            raise SandboxError("PROVIDER_ERROR", self._missing_shell_message(shell_path)) from exc
         except subprocess.TimeoutExpired:
             return SandboxExecResult(-1, "", f"Command timed out after {timeout_sec}s.", int((time.monotonic() - t0) * 1000), True)
+
+    @staticmethod
+    def _missing_shell_message(shell_path: str) -> str:
+        return (
+            f"local_dir sandbox_exec is for local development only and requires '{shell_path}', "
+            "which is not available in this environment (for example, inside the chiseled aorg-server container image). "
+            "Use backend='docker' (with /var/run/docker.sock mounted) or backend='k8s_agent_sandbox' "
+            "(or aca_sandbox/daytona/e2b) for containerized command execution; local_dir file tools remain available without a shell."
+        )
 
     def snapshot(self, agent_name: str, thread_key: str) -> SandboxLeaseRef | None:
         with self._lock:

@@ -219,6 +219,8 @@ jobs:
             src/maf/AutoOrg.Persistence.AzureStorage/AutoOrg.Persistence.AzureStorage.csproj \
             src/maf/AutoOrg.Persistence.Postgres/AutoOrg.Persistence.Postgres.csproj \
             src/maf/AutoOrg.Persistence.Cosmos/AutoOrg.Persistence.Cosmos.csproj \
+            src/maf/AutoOrg.Sandbox.Docker/AutoOrg.Sandbox.Docker.csproj \
+            src/maf/AutoOrg.Sandbox.Kubernetes/AutoOrg.Sandbox.Kubernetes.csproj \
             src/maf/AutoOrg.Telemetry.Otlp/AutoOrg.Telemetry.Otlp.csproj \
             src/core/AutoOrg.Cli/AutoOrg.Cli.csproj \
             src/maf/AutoOrg.Server/AutoOrg.Server.csproj; do
@@ -305,7 +307,8 @@ jobs:
 
       - name: Install & test autoorg-langgraph
         run: |
-          pip install -e "src/langgraph[dev,deepagents,sqlite,otel]"
+          pip install -e "src/python/autoorg-core[sandboxes]" -e "src/langgraph[dev,deepagents,sqlite,otel]"
+          (cd src/python/autoorg-core && pytest -v tests/test_direct_sandbox_apis.py)
           (cd src/langgraph && pytest -v)
           dotnet run --no-build --project src/core/AutoOrg.Cli -- certify --adapter "python -m autoorg.tck_adapter"
 
