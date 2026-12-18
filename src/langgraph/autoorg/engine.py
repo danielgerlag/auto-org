@@ -1277,6 +1277,16 @@ class AutoOrgLangGraphEngine:
             except Exception:
                 pass
 
+    def _register_envelope_files(self, corr_id: str, msg_type: str, payload: dict[str, Any]) -> None:
+        fn = getattr(self.agent_runner, "register_envelope_files", None)
+        if callable(fn):
+            fn(corr_id, msg_type, payload)
+
+    def _register_returned_files(self, corr_id: str, return_type: str, value: Any) -> None:
+        fn = getattr(self.agent_runner, "register_returned_files", None)
+        if callable(fn):
+            fn(corr_id, return_type, value)
+
     def _record_flight(self, corr_id: str, principal: str, kind: str, detail: str) -> None:
         ev = {
             "eventId": uuid.uuid4().hex,
@@ -1491,7 +1501,7 @@ class AutoOrgLangGraphEngine:
                         thread_waiter = (self.agent_runner.enter_ingress_thread_wait(self.ingress_admission, ag, raw, corr_id)
                                          if raw.get("__ingress_root") else None)
                         coerced_agent_payload = coerce_payload(self.kernel.messages, raw["msg_type"], raw["payload"])
-                        self.agent_runner.register_envelope_files(corr_id, raw["msg_type"], coerced_agent_payload)
+                        self._register_envelope_files(corr_id, raw["msg_type"], coerced_agent_payload)
                         try:
                             allowed, bsnap = self.budgets.try_authorize_step(corr_id)
                             if not allowed:
@@ -1707,7 +1717,7 @@ class AutoOrgLangGraphEngine:
                                         stacklevel=2,
                                     )
                                     coerced_payload = coerce_payload_lenient(active_kernel.messages, raw["msg_type"], raw["payload"])
-                                self.agent_runner.register_envelope_files(corr_id, raw["msg_type"], coerced_payload)
+                                self._register_envelope_files(corr_id, raw["msg_type"], coerced_payload)
                                 env = OrgEnvelope(
                                     envelope_id=raw["envelope_id"],
                                     correlation_id=corr_id,
@@ -1753,12 +1763,12 @@ class AutoOrgLangGraphEngine:
                                             tdecl = active_kernel.tools.get(eff["tool"]) or {}
                                             op_decl = next((o for o in (tdecl.get("opDecls") or []) if o["name"] == eff["op"]), None)
                                             if op_decl is not None:
-                                                self.agent_runner.register_returned_files(corr_id, str(op_decl.get("returnType") or ""), val)
+                                                self._register_returned_files(corr_id, str(op_decl.get("returnType") or ""), val)
                                             self._record_flight(corr_id, f"Tool:{eff['tool']}.{eff['op']}", "ACTOR_TOOL_CALL", f"caller={target} => {val}")
                                         elif eff["kind"] == "extern":
                                             val = self.externs[eff["externName"]](eff["args"])
                                             edecl = active_kernel.externs.get(eff["externName"]) or {}
-                                            self.agent_runner.register_returned_files(corr_id, str(edecl.get("returnType") or ""), val)
+                                            self._register_returned_files(corr_id, str(edecl.get("returnType") or ""), val)
                                             self._record_flight(corr_id, f"Extern:{eff['externName']}", "ACTOR_EXTERN_CALL", f"caller={target} => {val}")
                                         else:
                                             raise ValueError(f"Unsupported pre-commit effect {eff}")
