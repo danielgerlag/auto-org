@@ -26,9 +26,9 @@ public static class SandboxAiTools
             : "Run a shell command inside the agent's portable isolated sandbox workspace.";
         tools.Add(AIFunctionFactory.Create(
             async ([Description("Shell command to execute inside the portable sandbox workspace")] string command,
-                   [Description("Optional relative working directory inside /workspace")] string? working_directory,
-                   [Description("Timeout in seconds (default 60, max 300)")] int? timeout_sec,
-                   CancellationToken ct) =>
+                   [Description("Optional relative working directory inside /workspace")] string? working_directory = null,
+                   [Description("Timeout in seconds (default 60, max 300)")] int? timeout_sec = null,
+                   CancellationToken ct = default) =>
             {
                 try
                 {
@@ -54,7 +54,7 @@ public static class SandboxAiTools
             description: sbxDesc));
 
         tools.Add(AIFunctionFactory.Create(
-            async ([Description("Relative path inside /workspace (default '.')")] string? path, CancellationToken ct) =>
+            async ([Description("Relative path inside /workspace (default '.')")] string? path = null, CancellationToken ct = default) =>
             {
                 try
                 {
