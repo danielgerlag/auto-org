@@ -226,4 +226,67 @@ public sealed class ReportCommandTests
             if (Directory.Exists(tempDir)) Directory.Delete(tempDir, recursive: true);
         }
     }
+
+    [Fact]
+    public async Task Report_DetectsLibraryWithLeadingImport_AndPreservesPartialEvidenceOnModelFailure()
+    {
+        var tempDir = Path.Combine(Path.GetTempPath(), $"aorg-report-review-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            var baseLib = Path.Combine(tempDir, "base.aorg");
+            var childLib = Path.Combine(tempDir, "child.aorg");
+            var failingPath = Path.Combine(tempDir, "broken.aorg");
+            var vacuousPath = Path.Combine(tempDir, "vacuous.aorg");
+
+            await File.WriteAllTextAsync(baseLib, LibSpec);
+            await File.WriteAllTextAsync(childLib, "import \"./base.aorg\"\nlib\tDerivedTypes {\n  msg Pong(id: Id)\n}\n");
+            await File.WriteAllTextAsync(failingPath, FailingSpec);
+            await File.WriteAllTextAsync(vacuousPath, """
+                org VacuousOrg version "1.0.0" {
+                  msg Ping(id: Id)
+                  actor Worker keyed_by(id: Id) {
+                    state { done: Bool = true }
+                    on m: Ping from Client { done = true }
+                  }
+                  verify Vac {
+                    bounds { Id: {"W1"} }
+                    world_emit Client : Ping -> Worker
+                    temporal AlreadyDone: eventually forall w in Worker: w.done
+                  }
+                }
+                """);
+
+            using var stdout = new StringWriter();
+            using var stderr = new StringWriter();
+            var rc = await AorgCliRunner.RunAsync(
+                ["report", tempDir, "--root", tempDir, "--fail-on-vacuity", "--allow-failures", "--json"],
+                stdout, stderr);
+
+            Assert.Equal(0, rc);
+            using var doc = JsonDocument.Parse(stdout.ToString());
+            var specs = doc.RootElement.GetProperty("specs").EnumerateArray().ToList();
+
+            var childEntry = specs.Single(s => s.GetProperty("path").GetString() == "child.aorg");
+            Assert.Equal("library", childEntry.GetProperty("status").GetString());
+
+            // Model failure preserves partial coverage, properties, bounds, and step.node
+            var failEntry = specs.Single(s => s.GetProperty("path").GetString() == "broken.aorg");
+            Assert.Equal("failed", failEntry.GetProperty("status").GetString());
+            Assert.True(failEntry.GetProperty("coverage").GetProperty("exploredStates").GetInt32() > 0);
+            Assert.True(failEntry.GetProperty("properties").GetArrayLength() > 0);
+            Assert.True(failEntry.GetProperty("bounds").GetArrayLength() > 0);
+            var firstStep = failEntry.GetProperty("counterexample").GetProperty("steps")[0];
+            Assert.False(string.IsNullOrWhiteSpace(firstStep.GetProperty("node").GetString()));
+
+            // Vacuity failure has no trace, so counterexample must be omitted rather than an empty trace
+            var vacEntry = specs.Single(s => s.GetProperty("path").GetString() == "vacuous.aorg");
+            Assert.Equal("failed", vacEntry.GetProperty("status").GetString());
+            Assert.False(vacEntry.TryGetProperty("counterexample", out _));
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir)) Directory.Delete(tempDir, recursive: true);
+        }
+    }
 }

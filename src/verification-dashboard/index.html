@@ -143,13 +143,21 @@
     overflow-y: auto;
   }
   .spec-row {
-    padding: 11px 14px;
+    width: 100%;
+    display: block;
+    text-align: left;
+    background: transparent;
+    border: none;
     border-bottom: 1px solid var(--border);
+    font: inherit;
+    color: inherit;
+    padding: 11px 14px;
     cursor: pointer;
     transition: background 0.1s ease;
   }
   .spec-row:last-child { border-bottom: none; }
   .spec-row:hover { background: var(--surface-2); }
+  .spec-row:focus-visible { outline: 2px solid var(--blue); outline-offset: -2px; }
   .spec-row.selected { background: rgba(56, 189, 248, 0.1); border-left: 3px solid var(--blue); padding-left: 11px; }
   .spec-row-top { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
   .spec-name { font-weight: 600; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -484,8 +492,11 @@
     const q = searchQuery.trim().toLowerCase();
     return (REPORT.specs || [])
       .filter(e => {
-        if (filterStatus === 'failed') return e.status === 'failed' || e.status === 'unexpected_pass';
-        if (filterStatus !== 'all' && e.status !== filterStatus) return false;
+        if (filterStatus === 'failed') {
+          if (e.status !== 'failed' && e.status !== 'unexpected_pass') return false;
+        } else if (filterStatus !== 'all' && e.status !== filterStatus) {
+          return false;
+        }
         if (!q) return true;
         return (e.path || '').toLowerCase().includes(q)
           || (e.orgName || '').toLowerCase().includes(q)
@@ -500,7 +511,7 @@
       });
   }
 
-  function renderList() {
+  function renderList(restoreFocusPath) {
     const specs = filteredSpecs();
     const el = document.getElementById('spec-list');
     if (!specs.length) {
@@ -511,7 +522,8 @@
       const props = e.coverage ? `${e.coverage.propertiesProved}/${e.coverage.propertiesChecked} props` : e.stage;
       const states = e.coverage ? `${e.coverage.exploredStates.toLocaleString()} states` : '';
       const mut = e.mutation?.score != null ? `mut ${e.mutation.score}%` : '';
-      return `<div class="spec-row ${e.path === selectedPath ? 'selected' : ''}" data-path="${esc(e.path)}">
+      const isSelected = e.path === selectedPath;
+      return `<button type="button" class="spec-row ${isSelected ? 'selected' : ''}" data-path="${esc(e.path)}" aria-pressed="${isSelected ? 'true' : 'false'}">
         <div class="spec-row-top">
           <div class="spec-name">${esc(e.orgName || e.path.split('/').pop())}</div>
           ${statusBadge(e.status)}
@@ -523,25 +535,39 @@
           ${mut ? `<span>${esc(mut)}</span>` : ''}
           <span>${e.elapsedMs}ms</span>
         </div>
-      </div>`;
+      </button>`;
     }).join('');
     el.querySelectorAll('.spec-row').forEach(row => {
-      row.addEventListener('click', () => selectSpec(row.dataset.path));
+      row.addEventListener('click', () => selectSpec(row.dataset.path, true));
     });
+    if (restoreFocusPath) {
+      const focused = Array.from(el.querySelectorAll('.spec-row')).find(r => r.dataset.path === restoreFocusPath);
+      if (focused) focused.focus();
+    }
   }
 
   function stopPlayback() {
     if (cxTimer) { clearInterval(cxTimer); cxTimer = null; }
   }
 
-  function selectSpec(path) {
+  function selectSpec(path, keepFocus = false) {
     stopPlayback();
     selectedPath = path;
     cxStepIdx = 0;
     const spec = (REPORT.specs || []).find(s => s.path === path);
     activeTab = spec?.counterexample ? 'counterexample' : 'overview';
-    renderList();
+    renderList(keepFocus ? path : null);
     renderInspector(spec);
+  }
+
+  function normalizePrincipal(p) {
+    if (!p) return null;
+    let s = String(p).trim();
+    const colonIdx = s.indexOf(':');
+    if (colonIdx !== -1) s = s.slice(colonIdx + 1);
+    const bracketIdx = s.indexOf('[');
+    if (bracketIdx !== -1) s = s.slice(0, bracketIdx);
+    return s.trim() || null;
   }
 
   function renderTopologySvg(topo, highlightPrincipal) {
@@ -571,13 +597,15 @@
       </g>`;
     }).join('');
 
+    const targetNode = normalizePrincipal(highlightPrincipal);
     const nodesSvg = topo.nodes.map(n => {
       const col = NODE_COLORS[n.kind] || '#94a3b8';
-      const active = highlightPrincipal && (
+      const active = Boolean(highlightPrincipal && (
         n.id === highlightPrincipal ||
+        n.id === targetNode ||
         highlightPrincipal.startsWith(n.id + '[') ||
         highlightPrincipal.startsWith(n.id + ':')
-      );
+      ));
       const strokeW = active ? 3.5 : 1.6;
       const glow = active ? 'filter="url(#glow)"' : '';
       return `<g transform="translate(${n.x}, ${n.y})" ${glow}>
@@ -724,7 +752,7 @@
     container.innerHTML = `
       ${whyHtml}
       <div class="section-title">Active Actor on Topology ${active ? `— Step ${active.step}: ${esc(active.principal)}` : ''}</div>
-      ${renderTopologySvg(spec.topology, active?.principal)}
+      ${renderTopologySvg(spec.topology, active?.node || active?.principal)}
       <div class="cx-controls" style="margin-top:12px">
         <button class="btn" id="cx-prev" ${cxStepIdx <= 0 ? 'disabled' : ''}>&larr; Prev</button>
         <button class="btn" id="cx-play" ${steps.length <= 1 ? 'disabled' : ''}>${cxTimer ? 'Pause' : 'Play'}</button>
@@ -793,12 +821,20 @@
 
     if (spec.bounds?.length) {
       html += '<div class="section-title">Verification Bounds &amp; Derived Domains</div>';
-      html += spec.bounds.map(b => `<div class="meter" style="margin-bottom:10px">
-        <div class="meter-head"><strong>${esc(b.verify)}</strong><span>${b.autoDomains ? 'auto-domains' : 'bounds-only'}</span></div>
-        ${b.externalEmits?.length ? `<div style="margin-top:6px;font-size:12px;color:var(--muted)">World emits: ${b.externalEmits.map(x => `<code>${esc(x)}</code>`).join(', ')}</div>` : ''}
-        ${b.reductions?.length ? `<div style="margin-top:4px;font-size:12px;color:var(--blue)">Reductions: ${b.reductions.map(x => esc(x)).join('; ')}</div>` : ''}
-        ${b.limitsHit?.length ? `<div style="margin-top:4px;font-size:12px;color:var(--amber)">Limits hit: ${b.limitsHit.map(x => esc(x)).join('; ')}</div>` : ''}
-      </div>`).join('');
+      html += spec.bounds.map(b => {
+        const declaredEntries = Object.entries(b.bounds || {});
+        const keyCountEntries = Object.entries(b.actorKeyCounts || {});
+        const derivedEntries = Object.entries(b.derivedDomains || {});
+        return `<div class="meter" style="margin-bottom:10px">
+          <div class="meter-head"><strong>${esc(b.verify)}</strong><span>${b.autoDomains ? 'auto-domains' : 'bounds-only'}</span></div>
+          ${b.externalEmits?.length ? `<div style="margin-top:6px;font-size:12px;color:var(--muted)">World emits: ${b.externalEmits.map(x => `<code>${esc(x)}</code>`).join(', ')}</div>` : ''}
+          ${declaredEntries.length ? `<div style="margin-top:6px;font-size:12px;color:var(--muted)">Declared bounds: ${declaredEntries.map(([k, vals]) => `<code>${esc(k)}=${esc(Array.isArray(vals) ? '{' + vals.join(', ') + '}' : vals)}</code>`).join(', ')}</div>` : ''}
+          ${keyCountEntries.length ? `<div style="margin-top:4px;font-size:12px;color:var(--muted)">Actor instances: ${keyCountEntries.map(([k, v]) => `<code>${esc(k)}=${esc(v)}</code>`).join(', ')}</div>` : ''}
+          ${derivedEntries.length ? `<details style="margin-top:6px;font-size:12px;color:var(--muted)"><summary style="cursor:pointer">Derived domains (${derivedEntries.length})</summary><ul class="clean" style="margin-top:4px">${derivedEntries.map(([k, v]) => `<li><code>${esc(k)}</code> = <code>${esc(v)}</code></li>`).join('')}</ul></details>` : ''}
+          ${b.reductions?.length ? `<div style="margin-top:4px;font-size:12px;color:var(--blue)">Reductions: ${b.reductions.map(x => esc(x)).join('; ')}</div>` : ''}
+          ${b.limitsHit?.length ? `<div style="margin-top:4px;font-size:12px;color:var(--amber)">Limits hit: ${b.limitsHit.map(x => esc(x)).join('; ')}</div>` : ''}
+        </div>`;
+      }).join('');
     }
     return html;
   }

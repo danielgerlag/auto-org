@@ -61,6 +61,21 @@ public sealed class AorgParser
         return new AorgParser(tokens, dir, dir, stack, fullPath).ParseOrg();
     }
 
+    /// <summary>Returns true when <paramref name="source"/> declares a `lib` module after optional `import` headers.</summary>
+    public static bool IsLibrarySource(string source)
+    {
+        try
+        {
+            var parser = new AorgParser(Tokenize(source), null);
+            parser.ParseImports();
+            return parser.Peek().Text == "lib";
+        }
+        catch (FormatException)
+        {
+            return false;
+        }
+    }
+
     /// <summary>
     /// Lightweight syntax-only scan used by `aorg fetch` to discover `import` and `skill { source: ... }` references
     /// before remote entries are locked in `aorg.lock`.

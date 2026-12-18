@@ -271,7 +271,7 @@ public static class ReportCommand
             };
         }
 
-        if (IsLibraryFile(source))
+        if (AorgParser.IsLibrarySource(source))
         {
             sw.Stop();
             return new ReportSpecEntry
@@ -332,7 +332,7 @@ public static class ReportCommand
             // Topology is best-effort for visualization; verification results remain authoritative.
         }
 
-        var modelReports = new Dictionary<string, VerificationReport>(StringComparer.Ordinal);
+        var modelReports = new List<(VerifyDecl Verify, VerificationReport Report)>();
         string effectiveBackend = backend;
         if (effectiveBackend == "bfs" && spec.Verifications.Any(v => v.ConservationClaims.Count > 0))
             effectiveBackend = "induction";
@@ -344,7 +344,7 @@ public static class ReportCommand
                 spec,
                 effectiveBackend,
                 failOnVacuity: failOnVacuity,
-                onModel: (v, rep) => modelReports[v.Name] = rep);
+                onModel: (v, rep) => modelReports.Add((v, rep)));
         }
         catch (Exception ex)
         {
@@ -373,7 +373,7 @@ public static class ReportCommand
         var failures = certResult.Failures.ToList();
 
         ReportCounterexample? counterexample = null;
-        if (certResult.FailedModel is { } failed)
+        if (certResult.FailedModel is { } failed && failed.Report.CounterexampleTrace is { } trace)
         {
             var why = OrgModelChecker.ExplainViolation(spec, failed.Verify, failed.Report);
             var initState = OrgModelChecker.InitialTraceState(spec, failed.Verify);
@@ -391,9 +391,10 @@ public static class ReportCommand
                     why.Location?.Column,
                     why.Bindings),
                 initState,
-                (failed.Report.CounterexampleTrace ?? []).Select((s, idx) => new ReportTraceStep(
+                trace.Select((s, idx) => new ReportTraceStep(
                     idx + 1,
                     s.Principal,
+                    s.Node,
                     s.Action,
                     s.StateSummary,
                     FormatSpanFile(s.Location?.File, baseDir, relPath),
@@ -478,19 +479,103 @@ public static class ReportCommand
             if (mr.Warnings is not null) warnings.AddRange(mr.Warnings);
         }
 
-        ReportCoverage? coverage = cert?.Coverage is { } cov
-            ? new ReportCoverage(
-                cov.VerifyBlocks,
-                cov.PropertiesChecked,
-                cov.PropertiesProved,
-                cov.ExploredStates,
-                cov.TransitionsExplored,
-                cov.DecisionsTotal,
-                cov.DecisionsProved,
-                cov.DecisionsSkipped,
-                cov.Truncated,
-                cov.VacuousProperties?.ToList() ?? [],
-                cov.UnreachableHandlers?.ToList() ?? [],
+        List<ReportProperty> reportProperties;
+        List<ReportEngine> reportEngines;
+        List<ReportBounds> reportBounds;
+        ReportCoverage? coverage;
+
+        if (cert is not null)
+        {
+            reportProperties = cert.Properties?.OfType<ProofPropertyResult>().Select(p => new ReportProperty(
+                p.Verify, p.Name, p.Kind, p.Result, p.Engine, p.Scope, p.FuzzValidated, p.TriggerCount, p.Detail)).ToList() ?? [];
+            reportEngines = cert.Engines?.OfType<ProofEngineRun>().Select(e => new ReportEngine(
+                e.Name, e.Required, e.Completed, e.Passed, e.Exhaustive, e.StatesExplored, e.TransitionsExplored,
+                e.DecisionsChecked, e.DecisionsSkipped, e.FuzzValidatedFragment, e.Detail)).ToList() ?? [];
+            reportBounds = cert.Bounds?.OfType<ProofBoundsRecord>().Select(b => new ReportBounds(
+                b.Verify, b.Bounds, b.ExternalEmits, b.AutoDomains, b.DerivedDomains, b.ActorKeyCounts, b.Reductions, b.LimitsHit)).ToList() ?? [];
+            coverage = cert.Coverage is { } cov
+                ? new ReportCoverage(
+                    cov.VerifyBlocks,
+                    cov.PropertiesChecked,
+                    cov.PropertiesProved,
+                    cov.ExploredStates,
+                    cov.TransitionsExplored,
+                    cov.DecisionsTotal,
+                    cov.DecisionsProved,
+                    cov.DecisionsSkipped,
+                    cov.Truncated,
+                    cov.VacuousProperties?.ToList() ?? [],
+                    cov.UnreachableHandlers?.ToList() ?? [],
+                    handlersCompleted,
+                    handlersTotal,
+                    branchesTaken,
+                    branchesTotal,
+                    rowsHit,
+                    rowsTotal,
+                    reductions.Distinct(StringComparer.Ordinal).ToList(),
+                    warnings.Distinct(StringComparer.Ordinal).ToList())
+                : null;
+        }
+        else if (modelReports.Count > 0)
+        {
+            const string handlerNeverExercisedPrefix = "Coverage: handler never exercised: ";
+            var partialProps = new List<ProofPropertyResult>();
+            var partialBounds = new List<ProofBoundsRecord>();
+            var partialUnreachable = new List<string>();
+            int totalStates = 0, totalTransitions = 0;
+            bool anyTruncated = false;
+
+            foreach (var (verifyDecl, mr) in modelReports)
+            {
+                totalStates += mr.ExploredStates;
+                totalTransitions += mr.TransitionsExplored;
+                anyTruncated |= mr.FailureKind == "StateLimitExceeded" || !mr.ExploredAllStates;
+                partialBounds.Add(ProofCertifier.DescribeBounds(verifyDecl, mr));
+                if (mr.Coverage is not null)
+                {
+                    partialProps.AddRange(ProofCertifier.BoundedResults(verifyDecl, mr));
+                    partialUnreachable.AddRange((mr.Coverage.Findings ?? [])
+                        .Where(f => f.StartsWith(handlerNeverExercisedPrefix, StringComparison.Ordinal))
+                        .Select(f => $"{verifyDecl.Name}: {f[handlerNeverExercisedPrefix.Length..]}"));
+                }
+            }
+
+            var partialVacuous = partialProps
+                .Where(p => p.Result == ProofPropertyResults.Vacuous)
+                .Select(p => $"{p.Verify}.{p.Name}")
+                .ToList();
+
+            reportProperties = partialProps.Select(p => new ReportProperty(
+                p.Verify, p.Name, p.Kind, p.Result, p.Engine, p.Scope, p.FuzzValidated, p.TriggerCount, p.Detail)).ToList();
+            reportBounds = partialBounds.Select(b => new ReportBounds(
+                b.Verify, b.Bounds, b.ExternalEmits, b.AutoDomains, b.DerivedDomains, b.ActorKeyCounts, b.Reductions, b.LimitsHit)).ToList();
+            reportEngines =
+            [
+                new ReportEngine(
+                    "bfs",
+                    true,
+                    true,
+                    false,
+                    modelReports.All(m => m.Report.ExploredAllStates),
+                    totalStates,
+                    totalTransitions,
+                    0,
+                    0,
+                    null,
+                    "partial evidence captured before model-checking failure")
+            ];
+            coverage = new ReportCoverage(
+                modelReports.Count,
+                partialProps.Count,
+                partialProps.Count(p => p.Result == ProofPropertyResults.Proved),
+                totalStates,
+                totalTransitions,
+                0,
+                0,
+                0,
+                anyTruncated,
+                partialVacuous,
+                partialUnreachable,
                 handlersCompleted,
                 handlersTotal,
                 branchesTaken,
@@ -498,8 +583,15 @@ public static class ReportCommand
                 rowsHit,
                 rowsTotal,
                 reductions.Distinct(StringComparer.Ordinal).ToList(),
-                warnings.Distinct(StringComparer.Ordinal).ToList())
-            : null;
+                warnings.Distinct(StringComparer.Ordinal).ToList());
+        }
+        else
+        {
+            reportProperties = [];
+            reportEngines = [];
+            reportBounds = [];
+            coverage = null;
+        }
 
         bool passed = certResult.Passed;
         string tier = passed && cert is not null ? cert.Tier : "failed";
@@ -564,13 +656,9 @@ public static class ReportCommand
             Diagnostics = staticDiags,
             Coverage = coverage,
             Mutation = mutationSummary,
-            Properties = cert?.Properties?.OfType<ProofPropertyResult>().Select(p => new ReportProperty(
-                p.Verify, p.Name, p.Kind, p.Result, p.Engine, p.Scope, p.FuzzValidated, p.TriggerCount, p.Detail)).ToList() ?? [],
-            Engines = cert?.Engines?.OfType<ProofEngineRun>().Select(e => new ReportEngine(
-                e.Name, e.Required, e.Completed, e.Passed, e.Exhaustive, e.StatesExplored, e.TransitionsExplored,
-                e.DecisionsChecked, e.DecisionsSkipped, e.FuzzValidatedFragment, e.Detail)).ToList() ?? [],
-            Bounds = cert?.Bounds?.OfType<ProofBoundsRecord>().Select(b => new ReportBounds(
-                b.Verify, b.Bounds, b.ExternalEmits, b.AutoDomains, b.DerivedDomains, b.ActorKeyCounts, b.Reductions, b.LimitsHit)).ToList() ?? [],
+            Properties = reportProperties,
+            Engines = reportEngines,
+            Bounds = reportBounds,
             Counterexample = counterexample,
             Topology = topology
         };
@@ -827,7 +915,10 @@ public static class ReportCommand
 
     internal static List<string> DiscoverSpecs(string baseDir, IReadOnlyList<string> inputs, IReadOnlyList<string> excludes)
     {
-        var found = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var pathComparer = OperatingSystem.IsWindows() || OperatingSystem.IsMacOS()
+            ? StringComparer.OrdinalIgnoreCase
+            : StringComparer.Ordinal;
+        var found = new HashSet<string>(pathComparer);
         foreach (var raw in inputs)
         {
             var hasGlob = raw.Contains('*') || raw.Contains('?');
@@ -932,14 +1023,6 @@ public static class ReportCommand
         }
         sb.Append('$');
         return Regex.IsMatch(normPath, sb.ToString(), RegexOptions.IgnoreCase);
-    }
-
-    private static bool IsLibraryFile(string source)
-    {
-        // Strip leading comments/whitespace and check if the first declaration is `lib` without `org`.
-        var trimmed = Regex.Replace(source, @"//[^\n]*|/\*[\s\S]*?\*/", "").TrimStart();
-        return trimmed.StartsWith("lib ", StringComparison.Ordinal) &&
-               !Regex.IsMatch(trimmed, @"\borg\s+[A-Za-z_]");
     }
 
     private static (int? Line, int? Col) TryExtractLineCol(string message)
@@ -1220,6 +1303,7 @@ public sealed record ReportViolation(
 public sealed record ReportTraceStep(
     int Step,
     string Principal,
+    string? Node,
     string Action,
     string StateSummary,
     string? File,

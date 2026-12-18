@@ -6,7 +6,9 @@ on:
     paths:
       - 'docs/**'
       - 'examples/**'
+      - 'src/core/**'
       - 'src/verification-dashboard/**'
+      - 'actions/verify-dashboard/**'
       - 'editors/vscode-aorg/syntaxes/**'
       - '.github/workflows/deploy-docs.yml'
   workflow_dispatch:
