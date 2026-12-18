@@ -40,6 +40,7 @@ public sealed class DockerSandboxProvider : IAgentSandboxProvider
     private readonly List<IDisposable> _ownedResources = [];
     private readonly string _endpointDescription;
     private readonly ConcurrentDictionary<string, DockerSandbox> _active = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, SemaphoreSlim> _sandboxLocks = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, SemaphoreSlim> _profileBuildLocks = new(StringComparer.Ordinal);
     private readonly ConcurrentQueue<SandboxAuditEvent> _audit = new();
     private const int MaxAuditEvents = 1000;
@@ -193,6 +194,11 @@ public sealed class DockerSandboxProvider : IAgentSandboxProvider
 
     private static string ActiveKey(string agentName, string threadKey) => $"{agentName}::{threadKey}";
 
+    private Task<IAsyncDisposable> LockSandboxAsync(string agentName, string threadKey, CancellationToken ct)
+        => _ctx.LeaseStore is ThreadBackedSandboxLeaseStore threads
+            ? threads.LockSandboxAsync(_ctx.ResolveTurnLockAgent?.Invoke(agentName) ?? agentName, threadKey, ct)
+            : Task.FromResult<IAsyncDisposable>(NoopAsyncDisposable.Instance);
+
     internal void RecordAudit(string kind, string agentName, string threadKey, string summary, IReadOnlyDictionary<string, string>? attrs = null)
     {
         var ev = new SandboxAuditEvent(DateTimeOffset.UtcNow, kind, agentName, threadKey, summary, attrs);
@@ -206,6 +212,25 @@ public sealed class DockerSandboxProvider : IAgentSandboxProvider
         string threadKey,
         SandboxProfileEntry profile,
         CancellationToken ct = default)
+    {
+        // Fabric turns already hold the distributed thread lock before marking the sandbox active.
+        await using var ownership = _ctx.IsTurnActive?.Invoke(agentName, threadKey) == true
+            ? NoopAsyncDisposable.Instance
+            : await LockSandboxAsync(agentName, threadKey, ct).ConfigureAwait(false);
+        var gate = _sandboxLocks.GetOrAdd(ActiveKey(agentName, threadKey), _ => new SemaphoreSlim(1, 1));
+        await gate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            return await AcquireLockedAsync(agentName, threadKey, profile, ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            gate.Release();
+        }
+    }
+
+    private async Task<SandboxAcquireResult> AcquireLockedAsync(
+        string agentName, string threadKey, SandboxProfileEntry profile, CancellationToken ct)
     {
         var key = ActiveKey(agentName, threadKey);
         var now = DateTimeOffset.UtcNow;
@@ -1193,8 +1218,6 @@ public sealed class DockerSandboxProvider : IAgentSandboxProvider
     {
         int reaped = 0;
         var cutoff = DateTimeOffset.UtcNow - idleTtl;
-        var leases = await _ctx.LeaseStore.ListAsync(null, ct).ConfigureAwait(false);
-        var leasesByKey = leases.ToDictionary(l => ActiveKey(l.AgentName, l.ThreadKey), StringComparer.Ordinal);
 
         foreach (var container in await ListSandboxContainersAsync(ct).ConfigureAwait(false))
         {
@@ -1210,83 +1233,81 @@ public sealed class DockerSandboxProvider : IAgentSandboxProvider
                 continue;
 
             var key = ActiveKey(agentName, threadKey);
-            if (_active.ContainsKey(key)) continue;
-
-            leasesByKey.TryGetValue(key, out var lease);
-            if (lease is not null && !string.Equals(lease.SandboxId, sandboxId, StringComparison.Ordinal))
-                continue;
-            var migrated = lease is not null
-                           && !string.IsNullOrWhiteSpace(lease.HostNode)
-                           && !string.Equals(lease.HostNode, _ctx.HostNodeId, StringComparison.Ordinal);
-            var locallyIdle = lease is not null
-                              && string.Equals(lease.HostNode, _ctx.HostNodeId, StringComparison.Ordinal)
-                              && lease.LastActiveUtc is { } lastActive
-                              && lastActive < cutoff
-                              && string.Equals(container.State, "running", StringComparison.OrdinalIgnoreCase);
-            if (!migrated && !locallyIdle) continue;
-
-            if (migrated)
+            if (_ctx.IsTurnActive?.Invoke(agentName, threadKey) == true) continue;
+            await using var ownership = await LockSandboxAsync(agentName, threadKey, ct).ConfigureAwait(false);
+            var gate = _sandboxLocks.GetOrAdd(key, _ => new SemaphoreSlim(1, 1));
+            if (!await gate.WaitAsync(0, ct).ConfigureAwait(false)) continue;
+            try
             {
-                await RemoveContainerIgnoreNotFoundAsync(container.ID, ct).ConfigureAwait(false);
-                if (!string.IsNullOrWhiteSpace(lease!.WorkspaceArchiveFileId))
+                if (_ctx.IsTurnActive?.Invoke(agentName, threadKey) == true) continue;
+                if (await ReapContainerAsync(container, sandboxId, agentName, threadKey, cutoff, snapshotOnIdle, ct).ConfigureAwait(false))
                 {
-                    var volume = lease.Metadata?.GetValueOrDefault("volume");
-                    if (string.IsNullOrWhiteSpace(volume)
-                        && sandboxId.StartsWith("aorg-sbx-", StringComparison.Ordinal))
-                        volume = $"aorg-ws-{sandboxId["aorg-sbx-".Length..]}";
-                    if (!string.IsNullOrWhiteSpace(volume))
-                        await RemoveVolumeIgnoreNotFoundAsync(volume, ct).ConfigureAwait(false);
+                    if (_active.TryRemove(key, out var sandbox)) sandbox.RevokeHooks();
+                    reaped++;
                 }
             }
-            else if (lease is not null)
+            finally
             {
-                if (snapshotOnIdle)
-                {
-                    if (!_ctx.Binding.ProfileMap.TryGetValue(lease.ProfileName, out var profile))
-                        continue;
-                    var workdir = string.IsNullOrWhiteSpace(profile.Workdir) ? "/workspace" : profile.Workdir;
-                    var readOnlySet = LoadReadOnlyPathsFromLease(lease);
-                    var sandbox = new DockerSandbox(
-                        this, _ctx, profile, sandboxId,
-                        lease.Metadata?.GetValueOrDefault("volume") ?? $"aorg-ws-{sandboxId["aorg-sbx-".Length..]}",
-                        workdir, readOnlySet, CollectReadOnlyMountRels(profile, workdir, readOnlySet), lease, null);
-                    await sandbox.SnapshotAsync(ct).ConfigureAwait(false);
-                }
-
-                try
-                {
-                    using var stopCts = LinkedTimeout(ct, 20);
-                    await _docker.Containers.StopContainerAsync(
-                        sandboxId, new ContainerStopParameters { WaitBeforeKillSeconds = 5 }, stopCts.Token).ConfigureAwait(false);
-                }
-                catch (DockerContainerNotFoundException) { }
-            }
-
-            RecordAudit("lifecycle", agentName, threadKey,
-                migrated
-                    ? $"Removed migrated Docker sandbox '{container.ID}' from node '{_ctx.HostNodeId}'."
-                    : $"Stopped idle Docker sandbox '{container.ID}' after recovery.");
-            reaped++;
-        }
-
-        foreach (var (k, sbx) in _active.ToArray())
-        {
-            if (sbx.CurrentLease.LastActiveUtc is { } last && last < cutoff)
-            {
-                if (snapshotOnIdle)
-                    await sbx.SnapshotAsync(ct).ConfigureAwait(false);
-                try
-                {
-                    using var stopCts = LinkedTimeout(ct, 20);
-                    await _docker.Containers.StopContainerAsync(sbx.SandboxId, new ContainerStopParameters { WaitBeforeKillSeconds = 5 }, stopCts.Token).ConfigureAwait(false);
-                }
-                catch (DockerContainerNotFoundException) { }
-                sbx.RevokeHooks();
-                _active.TryRemove(k, out _);
-                reaped++;
+                gate.Release();
             }
         }
         return reaped;
+    }
+
+    private async Task<bool> ReapContainerAsync(
+        ContainerListResponse container, string sandboxId, string agentName, string threadKey,
+        DateTimeOffset cutoff, bool snapshotOnIdle, CancellationToken ct)
+    {
+        var lease = await _ctx.LeaseStore.LoadAsync(agentName, threadKey, ct).ConfigureAwait(false);
+        if (lease is not null && (lease.SandboxId != sandboxId || lease.Backend != BackendName))
+            return false;
+
+        var volumeName = $"aorg-ws-{sandboxId["aorg-sbx-".Length..]}";
+        if (lease is not null && !string.IsNullOrWhiteSpace(lease.HostNode) && lease.HostNode != _ctx.HostNodeId)
+        {
+            await RemoveContainerIgnoreNotFoundAsync(container.ID, ct).ConfigureAwait(false);
+            if (!string.IsNullOrWhiteSpace(lease.WorkspaceArchiveFileId))
+                await RemoveVolumeIgnoreNotFoundAsync(volumeName, ct).ConfigureAwait(false);
+            RecordAudit("lifecycle", agentName, threadKey,
+                $"Removed migrated Docker sandbox '{container.ID}' from node '{_ctx.HostNodeId}'.");
+            return true;
+        }
+
+        var lastActive = lease is null
+            ? new DateTimeOffset(DateTime.SpecifyKind(container.Created, DateTimeKind.Utc))
+            : lease.LastActiveUtc;
+        if (lastActive is null || lastActive >= cutoff || (lease is not null && lease.HostNode != _ctx.HostNodeId)
+            || !(await InspectContainerRunningAsync(container.ID, ct).ConfigureAwait(false)).Running)
+            return false;
+
+        if (snapshotOnIdle && lease is not null)
+        {
+            if (_ctx.Binding.ProfileMap.TryGetValue(lease.ProfileName, out var profile))
+            {
+                var workdir = string.IsNullOrWhiteSpace(profile.Workdir) ? "/workspace" : profile.Workdir;
+                var readOnlySet = LoadReadOnlyPathsFromLease(lease);
+                var sandbox = new DockerSandbox(
+                    this, _ctx, profile, container.ID, volumeName, workdir,
+                    readOnlySet, CollectReadOnlyMountRels(profile, workdir, readOnlySet), lease, null);
+                await sandbox.SnapshotAsync(ct).ConfigureAwait(false);
+            }
+            else
+            {
+                RecordAudit("lifecycle", agentName, threadKey,
+                    $"Skipped idle snapshot of Docker sandbox '{container.ID}': profile '{lease.ProfileName}' is unavailable.");
+            }
+        }
+
+        try
+        {
+            using var stopCts = LinkedTimeout(ct, 20);
+            await _docker.Containers.StopContainerAsync(
+                container.ID, new ContainerStopParameters { WaitBeforeKillSeconds = 5 }, stopCts.Token).ConfigureAwait(false);
+        }
+        catch (DockerApiException ex) when (ex.StatusCode == HttpStatusCode.NotFound) { }
+
+        RecordAudit("lifecycle", agentName, threadKey, $"Stopped idle Docker sandbox '{container.ID}'.");
+        return true;
     }
 
     private async Task<IList<ContainerListResponse>> ListSandboxContainersAsync(CancellationToken ct)

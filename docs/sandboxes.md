@@ -182,6 +182,8 @@ When `[sandboxes]` is configured, `aorg-server` (`appliance`, `orleans`, `api` c
 2. **Explicit workflow cleanup:** For bounded workflows (such as an issue-to-PR run), call `sandboxes.DestroyAsync(agentName, key, purgeWorkspace: true)` once the workflow reaches a terminal state to remove the container, volume, and lease immediately.
 3. **Operator controls:** Use Mission Control (**Explore → Sandboxes**) to **Snapshot**, **Revoke**, or **Destroy / Purge** any sandbox on demand.
 
+The Docker reaper also scans at startup. Expired containers without a lease, or whose profile no longer exists, are stopped without deleting their workspaces. After migration it removes the old container, but only deletes its volume when the current lease points to a workspace archive. Multi-node Docker recovery assumes a Docker daemon and stable node ID per node, plus a shared thread store with distributed locking (such as Postgres) to serialize acquisition and recovery.
+
 ---
 
 ## Worked Example: `GitHubSoftwareFactory`

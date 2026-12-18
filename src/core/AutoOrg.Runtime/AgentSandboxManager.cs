@@ -34,7 +34,8 @@ public sealed class AgentSandboxManager : IAsyncDisposable
         IFileStore? fileStore,
         string hostNodeId,
         string? orgScope,
-        Action<SandboxAuditEvent>? onAudit)
+        Action<SandboxAuditEvent>? onAudit,
+        Func<string, string>? resolveTurnLockAgent)
     {
         Binding = binding;
         LeaseStore = leaseStore;
@@ -50,7 +51,11 @@ public sealed class AgentSandboxManager : IAsyncDisposable
             HostNodeId: hostNodeId,
             OnAuditEvent: RecordUnifiedAudit,
             AttachRuntimeHooks: AttachRuntimeHooks,
-            OrgScope: OrgScope);
+            OrgScope: OrgScope)
+        {
+            IsTurnActive = IsTurnActive,
+            ResolveTurnLockAgent = resolveTurnLockAgent
+        };
         Provider = AgentSandboxFactory.Create(ctx);
         _reaperTask = Task.Run(RunIdleReaperLoopAsync);
     }
@@ -63,13 +68,24 @@ public sealed class AgentSandboxManager : IAsyncDisposable
         string? hostNodeId = null,
         Action<SandboxAuditEvent>? onAudit = null,
         string? orgScope = null)
+        => TryCreate(binding, baseDirectory, threads, fileStore, hostNodeId, onAudit, orgScope, null);
+
+    public static AgentSandboxManager? TryCreate(
+        SandboxBindingEntry? binding,
+        string? baseDirectory,
+        IAgentThreadStore threads,
+        IFileStore? fileStore,
+        string? hostNodeId,
+        Action<SandboxAuditEvent>? onAudit,
+        string? orgScope,
+        Func<string, string>? resolveTurnLockAgent)
     {
         if (binding is null) return null;
         var node = string.IsNullOrWhiteSpace(hostNodeId)
             ? (Environment.GetEnvironmentVariable("AORG_NODE_ID") ?? Environment.MachineName)
             : hostNodeId;
         var leaseStore = new ThreadBackedSandboxLeaseStore(threads, orgScope);
-        return new AgentSandboxManager(binding, baseDirectory, leaseStore, fileStore, node, orgScope, onAudit);
+        return new AgentSandboxManager(binding, baseDirectory, leaseStore, fileStore, node, orgScope, onAudit, resolveTurnLockAgent);
     }
 
     private void RecordUnifiedAudit(SandboxAuditEvent ev)
@@ -115,6 +131,9 @@ public sealed class AgentSandboxManager : IAsyncDisposable
     public async Task<int> ReapIdleAsync(CancellationToken ct = default)
     {
         var ttl = TimeSpan.FromMinutes(Binding.IdleTtlMinutes);
+        if (Provider.BackendName == "docker")
+            return await Provider.ReapIdleAsync(ttl, Binding.SnapshotOnIdle, ct).ConfigureAwait(false);
+
         var leases = await Provider.ListLeasesAsync(null, ct).ConfigureAwait(false);
         // Skip provider work only when every known sandbox belongs to an active turn.
         if (leases.Count > 0 && leases.All(l => IsTurnActive(l.AgentName, l.ThreadKey)))
@@ -128,15 +147,13 @@ public sealed class AgentSandboxManager : IAsyncDisposable
         using var timer = new PeriodicTimer(period);
         try
         {
-            try { await ReapIdleAsync(_reaperCts.Token).ConfigureAwait(false); }
-            catch (OperationCanceledException) { return; }
-            catch { /* best-effort background reaping */ }
-            while (await timer.WaitForNextTickAsync(_reaperCts.Token).ConfigureAwait(false))
+            do
             {
                 try { await ReapIdleAsync(_reaperCts.Token).ConfigureAwait(false); }
-                catch (OperationCanceledException) { break; }
-                catch { /* best-effort background reaping */ }
+                catch (OperationCanceledException) when (_reaperCts.IsCancellationRequested) { break; }
+                catch (Exception ex) { System.Diagnostics.Trace.TraceWarning($"Sandbox reaping failed: {ex.Message}"); }
             }
+            while (await timer.WaitForNextTickAsync(_reaperCts.Token).ConfigureAwait(false));
         }
         catch (OperationCanceledException) { }
     }

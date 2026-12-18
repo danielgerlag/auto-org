@@ -55,11 +55,15 @@ public sealed class DirectSandboxApiTests
         var images = new ConcurrentDictionary<string, bool>(StringComparer.Ordinal);
         var containers = new ConcurrentDictionary<string, bool>(StringComparer.Ordinal);
         var containerLabels = new ConcurrentDictionary<string, Dictionary<string, string>>(StringComparer.Ordinal);
+        var containerCreated = new ConcurrentDictionary<string, long>(StringComparer.Ordinal);
         var volumes = new ConcurrentDictionary<string, bool>(StringComparer.Ordinal);
         var networks = new ConcurrentDictionary<string, bool>(StringComparer.Ordinal);
         var execCmds = new ConcurrentDictionary<string, (List<string> Cmd, bool AttachStdin)>(StringComparer.Ordinal);
         var execExitCodes = new ConcurrentDictionary<string, int>(StringComparer.Ordinal);
         int execCounter = 0;
+        var acquiringId = SandboxConventions.ComputeSandboxId("docker", "ApiCoder", "acquiring");
+        var acquisitionInspect = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var resumeAcquisition = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
 
         using var serverCts = new CancellationTokenSource();
         using var listener = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
@@ -115,7 +119,7 @@ public sealed class DirectSandboxApiTests
                                     Id = kv.Key,
                                     Names = new[] { $"/{kv.Key}" },
                                     State = kv.Value ? "running" : "exited",
-                                    Created = DateTimeOffset.UtcNow.ToUnixTimeSeconds(),
+                                    Created = containerCreated.GetValueOrDefault(kv.Key, DateTimeOffset.UtcNow.ToUnixTimeSeconds()),
                                     Labels = containerLabels.GetValueOrDefault(kv.Key) ?? new Dictionary<string, string>()
                                 });
                                 await WriteJsonAsync(200, JsonSerializer.Serialize(listed));
@@ -137,6 +141,11 @@ public sealed class DirectSandboxApiTests
                             else if (method == "GET" && path.StartsWith("/containers/") && path.EndsWith("/json"))
                             {
                                 var name = Uri.UnescapeDataString(path["/containers/".Length..^"/json".Length]);
+                                if (name == acquiringId)
+                                {
+                                    acquisitionInspect.TrySetResult();
+                                    await resumeAcquisition.Task.WaitAsync(serverCts.Token);
+                                }
                                 if (containers.TryGetValue(name, out var running))
                                     await WriteJsonAsync(200, $"{{\"Id\":\"{name}\",\"State\":{{\"Running\":{(running ? "true" : "false")}}}}}");
                                 else
@@ -305,7 +314,8 @@ public sealed class DirectSandboxApiTests
                 Profiles: new Dictionary<string, SandboxProfileEntry> { ["api-test"] = profile },
                 Options: new Dictionary<string, string> { ["docker_host"] = $"unix://{sockPath}" });
 
-            await using var mgr = AgentSandboxManager.TryCreate(binding, tmp, new InMemoryAgentThreadStore(), null, "node-api")!;
+            var threads = new InMemoryAgentThreadStore();
+            await using var mgr = AgentSandboxManager.TryCreate(binding, tmp, threads, null, "node-api")!;
             Assert.Contains(sockPath, mgr.Provider.BackendDescription);
 
             var acq = await mgr.AcquireAsync("ApiCoder", "thread-1", profile);
@@ -355,8 +365,8 @@ public sealed class DirectSandboxApiTests
             volumes[migratedLease.Metadata!["volume"]] = true;
 
             Assert.Equal(1, await mgr.ReapIdleAsync());
-            Assert.Contains(migratedLease.SandboxId, deletedContainers);
-            Assert.Contains(migratedLease.Metadata["volume"], deletedVolumes);
+            Assert.False(containers.ContainsKey(migratedLease.SandboxId));
+            Assert.False(volumes.ContainsKey(migratedLease.Metadata["volume"]));
 
             var idleSandboxId = SandboxConventions.ComputeSandboxId("docker", "ApiCoder", "idle-thread");
             var idleLease = migratedLease with
@@ -382,10 +392,73 @@ public sealed class DirectSandboxApiTests
                 ["autoorg.thread"] = idleLease.ThreadKey
             };
 
+            mgr.BeginTurn(idleLease.AgentName, idleLease.ThreadKey);
+            try
+            {
+                Assert.Equal(0, await mgr.ReapIdleAsync());
+                Assert.True(containers[idleSandboxId]);
+            }
+            finally
+            {
+                mgr.EndTurn(idleLease.AgentName, idleLease.ThreadKey);
+            }
+
             Assert.Equal(1, await mgr.ReapIdleAsync());
             Assert.False(containers[idleSandboxId]);
-            Assert.DoesNotContain(idleSandboxId, deletedContainers);
-            Assert.DoesNotContain(idleLease.Metadata["volume"], deletedVolumes);
+            Assert.True(volumes.ContainsKey(idleLease.Metadata["volume"]));
+
+            var unindexedId = SeedContainer("Unindexed", "removed-profile");
+            var unindexedLease = idleLease with
+            {
+                AgentName = "Unindexed",
+                ThreadKey = "removed-profile",
+                SandboxId = unindexedId,
+                ProfileName = "removed-profile",
+                Metadata = null
+            };
+            await threads.SaveAsync(SandboxConventions.LeaseAgentPrefix + unindexedLease.AgentName,
+                unindexedLease.ThreadKey, JsonSerializer.SerializeToElement(new[] { unindexedLease }, SandboxConventions.JsonOptions));
+            Assert.DoesNotContain(await mgr.Provider.ListLeasesAsync(), lease => lease.SandboxId == unindexedId);
+
+            var orphanId = SeedContainer("ApiCoder", "unleased");
+            containerCreated[orphanId] = DateTimeOffset.UtcNow.AddHours(-2).ToUnixTimeSeconds();
+            var recentId = SeedContainer("ApiCoder", "recent");
+            Assert.Equal(2, await mgr.ReapIdleAsync());
+            Assert.False(containers[unindexedId]);
+            Assert.False(containers[orphanId]);
+            Assert.True(volumes.ContainsKey($"aorg-ws-{orphanId["aorg-sbx-".Length..]}"));
+            Assert.True(containers[recentId]);
+            Assert.Equal(0, await mgr.ReapIdleAsync());
+
+            SeedContainer("ApiCoder", "acquiring");
+            containerCreated[acquiringId] = DateTimeOffset.UtcNow.AddHours(-2).ToUnixTimeSeconds();
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            var acquisition = mgr.AcquireAsync("ApiCoder", "acquiring", profile, timeout.Token);
+            try
+            {
+                await acquisitionInspect.Task.WaitAsync(timeout.Token);
+                Assert.Equal(0, await mgr.ReapIdleAsync(timeout.Token));
+                Assert.True(containers[acquiringId]);
+            }
+            finally
+            {
+                resumeAcquisition.TrySetResult();
+                await acquisition;
+            }
+
+            string SeedContainer(string agent, string thread)
+            {
+                var id = SandboxConventions.ComputeSandboxId("docker", agent, thread);
+                containerLabels[id] = new Dictionary<string, string>
+                {
+                    ["autoorg.sandbox"] = "true",
+                    ["autoorg.agent"] = agent,
+                    ["autoorg.thread"] = thread
+                };
+                containers[id] = true;
+                volumes[$"aorg-ws-{id["aorg-sbx-".Length..]}"] = true;
+                return id;
+            }
         }
         finally
         {
