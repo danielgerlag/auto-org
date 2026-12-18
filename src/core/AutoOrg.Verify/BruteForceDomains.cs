@@ -254,6 +254,10 @@ public sealed class BruteForceDomains : ITlaValueDomains
             case "Id":
                 return UserBound("Id") is { Count: > 0 } ids ? ids.ToList() : ["K1"];
             default:
+                if (OrgFile.IsFileType(type))
+                    return [OrgFile.Synthetic(1), OrgFile.Synthetic(2)];
+                if (OrgFile.IsFileListType(type))
+                    return [new List<object?>(), new List<object?> { OrgFile.Synthetic(1) }];
                 return _spec.Enums.FirstOrDefault(e => e.Name == type) is { Values.Count: > 0 } en ? en.Values.Cast<object>().ToList() : null;
         }
     }

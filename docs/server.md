@@ -521,6 +521,26 @@ envelopeId = "ing_" + first 32 chars of lowercase_hex( SHA-256( UTF8( LP("autoor
 
 `scope` is the org name in appliance mode and the `orgId` in API mode; `correlationId` is the signed value (empty when the caller sent none, even though the server then mints one). Two deliberate identical requests in the same second therefore count as one; send an idempotency key to tell them apart. Without `ingress_hmac_secret` the server mints a random id. The standalone hosts (`OrgHttpIngressHost`, Python `OrgHttpIngressServer`) apply the same rule with the org name as `scope`.
 
+### File attachments (`[files]`, `/v1/files`, `multipart/form-data`)
+
+Messages, role tasks, tools, and extern functions may declare `File`, `File?`/`Option<File>`, and `List<File>` fields. Raw file bytes are stored out-of-band in a configured `IFileStore` / `FileStore` (`[files]`), while envelopes and actor state carry immutable `OrgFile` descriptors (`{ id, sha256, media_type, filename, size_bytes }`):
+
+```toml
+[files]
+backend = "local"                 # "in_memory" (default) | "local" | "azure_blob"
+path = "./.aorg-files"
+max_bytes = 26214400              # 25 MiB per uploaded file (413 when exceeded)
+max_model_bytes = 10485760        # 10 MiB per file inlined to multimodal model turns
+ttl_hours = 24
+allowed_media_types = ["application/pdf", "image/*", "text/*"]
+```
+
+- **Out-of-band upload & download:**
+  - `POST /v1/files` (or `/v1/orgs/{orgId}/files` in API mode) accepts either a raw binary stream (`Content-Type` + optional `X-Filename` / `?filename=...`) or `multipart/form-data` and returns `201 Created` with the `OrgFile` descriptor.
+  - `GET /v1/files/{fileId}` (or `/v1/orgs/{orgId}/files/{fileId}`) streams bytes back with `Content-Type`, `ETag: "<sha256>"`, and `X-Content-Type-Options: nosniff`.
+- **Single-request multipart ingress:** `POST /v1/ingress/{target}/{msgType}` (and `/v1/orgs/{orgId}/ingress/{target}/{msgType}`) also accepts `multipart/form-data` with an `envelope` JSON part (still capped at 1 MiB) plus file parts named after `File` / `List<File>` fields; files are streamed into `[files]` and their descriptors merged into `payload` before delivery.
+- **Agent multimodal grounding & creation:** Agents receiving `File`/`List<File>` fields automatically receive native provider blocks (images/PDFs via M.E.AI `DataContent`, Bedrock Converse `image`/`document`, Vertex `inline_data`, OpenAI/Foundry `image_url`/`file`) and inline UTF-8 text for text media types. Agents that emit messages containing `File` fields automatically gain a built-in `create_file(filename, media_type, content)` tool for UTF-8 text outputs, and emitted `File` handles are pinned to the correlation's known files.
+
 ### Ingress admission control (`[ingress]`, `429`)
 
 An ingress request on the synchronous path (`[ingress] inbox = "off"`) runs its target's turn, and usually the synchronous cascade behind it, before it replies. Two optional `[ingress]` keys bound that work. Both default to `0` (unbounded).

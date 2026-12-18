@@ -280,6 +280,56 @@ def _parse_args(raw: Any) -> dict[str, Any]:
     return parsed
 
 
+def _sanitize_bedrock_doc_name(name: str | None) -> str:
+    if not name or not name.strip():
+        return "document"
+    stem = name.rsplit("/", 1)[-1].rsplit("\\", 1)[-1]
+    if "." in stem:
+        stem = stem.rsplit(".", 1)[0]
+    out: list[str] = []
+    prev_sep = False
+    for ch in stem:
+        if ch.isalnum() or ch in "-()[]":
+            out.append(ch)
+            prev_sep = False
+        elif (ch.isspace() or ch in "_.") and not prev_sep and out:
+            out.append("-")
+            prev_sep = True
+    clean = "".join(out).strip("-")
+    return (clean[:100] if clean else "document")
+
+
+def _translate_user_block(block: dict[str, Any]) -> dict[str, Any] | None:
+    btype = block.get("type")
+    if btype == "file_bytes":
+        media = str(block.get("media_type") or "").split(";", 1)[0].strip().lower()
+        raw = block.get("bytes")
+        if not isinstance(raw, (bytes, bytearray)):
+            return None
+        data = bytes(raw)
+        img_fmt = {"image/png": "png", "image/jpeg": "jpeg", "image/jpg": "jpeg", "image/gif": "gif", "image/webp": "webp"}.get(media)
+        if img_fmt:
+            return {"image": {"format": img_fmt, "source": {"bytes": data}}}
+        doc_fmt = {
+            "application/pdf": "pdf",
+            "text/csv": "csv",
+            "text/plain": "txt",
+            "text/markdown": "md",
+            "text/html": "html",
+            "application/msword": "doc",
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document": "docx",
+            "application/vnd.ms-excel": "xls",
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": "xlsx",
+        }.get(media)
+        name = _sanitize_bedrock_doc_name(block.get("filename"))
+        if doc_fmt:
+            return {"document": {"format": doc_fmt, "name": name, "source": {"bytes": data}}}
+        return {"text": f"[Attached binary file '{name}' ({media}, {len(data)} bytes) — unsupported by Bedrock Converse inline blocks]"}
+    if btype in ("text", "input_text") and block.get("text"):
+        return {"text": str(block["text"])}
+    return block
+
+
 def translate_chat_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Convert chat-completions messages (including tool calls and tool results) to Converse messages."""
     out: list[dict[str, Any]] = []
@@ -324,7 +374,7 @@ def translate_chat_messages(messages: list[dict[str, Any]]) -> list[dict[str, An
             continue
         text = message.get("content")
         if isinstance(text, list):
-            blocks = [b for b in text if isinstance(b, dict)]
+            blocks = [tb for b in text if isinstance(b, dict) and (tb := _translate_user_block(b)) is not None]
         elif text:
             blocks = [{"text": str(text)}]
         else:

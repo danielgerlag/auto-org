@@ -32,6 +32,14 @@ public sealed record ActorStoreBindingEntry(
     string Backend,
     string? Path = null,
     IReadOnlyDictionary<string, string>? Options = null);
+public sealed record FileStoreBindingEntry(
+    string Backend = "in_memory",
+    string? Path = null,
+    long MaxBytes = 25 * 1024 * 1024,
+    long MaxModelBytes = 10 * 1024 * 1024,
+    double? TtlHours = null,
+    IReadOnlyList<string>? AllowedMediaTypes = null,
+    IReadOnlyDictionary<string, string>? Options = null);
 public sealed record CheckpointerBindingEntry(
     string Backend,
     string? Path = null,
@@ -180,7 +188,8 @@ public sealed record OrgBindingsConfig(
     IReadOnlyDictionary<string, ExternBindingEntry>? Externs = null,
     ServerBindingEntry? Server = null,
     IngressBindingEntry? Ingress = null,
-    DeliveryBindingEntry? Delivery = null)
+    DeliveryBindingEntry? Delivery = null,
+    FileStoreBindingEntry? Files = null)
 {
     public string? ProviderValue(string provider, string key)
     {
@@ -242,6 +251,7 @@ public static class OrgBindingsLoader
         var agentCompactions = new Dictionary<string, CompactionBindingEntry>(StringComparer.Ordinal);
         ThreadStoreBindingEntry? threadBinding = null;
         ActorStoreBindingEntry? actorBinding = null;
+        FileStoreBindingEntry? fileBinding = null;
         CheckpointerBindingEntry? checkpointerBinding = null;
         TelemetryBindingEntry? telemetryBinding = null;
         ShadowBindingEntry? shadowBinding = null;
@@ -465,6 +475,10 @@ public static class OrgBindingsLoader
                     Path: currentProps.GetValueOrDefault("path"),
                     Options: new Dictionary<string, string>(currentProps, StringComparer.Ordinal));
             }
+            else if (section == "files")
+            {
+                fileBinding = ParseFilesSection(currentRawProps, currentProps, Expand);
+            }
             else if (section == "checkpointer")
             {
                 var cpBackend = currentProps.GetValueOrDefault("backend", "memory").Trim().ToLowerInvariant();
@@ -572,7 +586,8 @@ public static class OrgBindingsLoader
             externBindings.Count > 0 ? externBindings : null,
             serverBinding,
             ingressBinding,
-            deliveryBinding);
+            deliveryBinding,
+            fileBinding);
     }
 
     private static readonly string[] IngressKeys =
@@ -735,6 +750,51 @@ public static class OrgBindingsLoader
         return new DeliveryTargetEntry(MaxConcurrency: maxConcurrency);
     }
 
+    private static FileStoreBindingEntry ParseFilesSection(
+        Dictionary<string, string> raw,
+        Dictionary<string, string> expanded,
+        Func<string, string> expand)
+    {
+        var backend = expanded.GetValueOrDefault("backend", "in_memory").Trim();
+        if (string.IsNullOrWhiteSpace(backend))
+            throw new OrgBindingsValidationException("[files].backend cannot be empty.");
+
+        long maxBytes = 25 * 1024 * 1024;
+        if (raw.TryGetValue("max_bytes", out var rawMax))
+        {
+            if (!long.TryParse(rawMax, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out maxBytes) || maxBytes <= 0)
+                throw new OrgBindingsValidationException($"[files].max_bytes must be an integer > 0 (got '{rawMax}').");
+        }
+
+        long maxModelBytes = 10 * 1024 * 1024;
+        if (raw.TryGetValue("max_model_bytes", out var rawModelMax))
+        {
+            if (!long.TryParse(rawModelMax, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out maxModelBytes) || maxModelBytes <= 0)
+                throw new OrgBindingsValidationException($"[files].max_model_bytes must be an integer > 0 (got '{rawModelMax}').");
+        }
+
+        double? ttlHours = null;
+        if (expanded.TryGetValue("ttl_hours", out var ttlStr))
+        {
+            if (!double.TryParse(ttlStr, NumberStyles.Float, CultureInfo.InvariantCulture, out var parsed) || !double.IsFinite(parsed) || parsed <= 0)
+                throw new OrgBindingsValidationException($"[files].ttl_hours must be > 0 (got '{ttlStr}').");
+            ttlHours = parsed;
+        }
+
+        IReadOnlyList<string>? allowedMediaTypes = raw.TryGetValue("allowed_media_types", out var rawAllowed)
+            ? ParseStringArray(rawAllowed, expand)
+            : null;
+
+        return new FileStoreBindingEntry(
+            Backend: backend,
+            Path: expanded.GetValueOrDefault("path"),
+            MaxBytes: maxBytes,
+            MaxModelBytes: maxModelBytes,
+            TtlHours: ttlHours,
+            AllowedMediaTypes: allowedMediaTypes,
+            Options: new Dictionary<string, string>(expanded, StringComparer.Ordinal));
+    }
+
     /// <summary>
     /// A single-segment section that is not a structural binding (`threads`, `server`, …) is a model-provider bag.
     /// The loader stores its keys and does not interpret them.
@@ -742,7 +802,7 @@ public static class OrgBindingsLoader
     private static bool IsProviderSection(string section) =>
         section.Length > 0
         && !section.Contains('.', StringComparison.Ordinal)
-        && section is not ("tunables" or "threads" or "actors" or "checkpointer" or "telemetry" or "shadow" or "copilot" or "server" or "ingress" or "delivery");
+        && section is not ("tunables" or "threads" or "actors" or "files" or "checkpointer" or "telemetry" or "shadow" or "copilot" or "server" or "ingress" or "delivery");
 
     private static string ExpandEnvVars(
         string value, IReadOnlyDictionary<string, string>? fallbackEnv, IReadOnlySet<string>? blockedEnvironmentVariables)

@@ -379,7 +379,9 @@ internal sealed class SymbolicEncoder
     {
         var t = typeName.Trim();
         if (t.EndsWith('?')) return $"nullable type {t} (null values are not modelled)";
+        if (t.StartsWith("Option<", StringComparison.Ordinal)) return $"optional type {t} (null values are not modelled)";
         if (t == "Int64") return "type Int64 (the runtime keeps int-range values as checked ints and computes larger ones in doubles; not modelled)";
+        if (t == "File") return "file descriptor type File (not modelled)";
         if (t.StartsWith("List<", StringComparison.Ordinal)) return $"list type {t} (not modelled)";
         return null;
     }

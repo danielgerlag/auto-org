@@ -201,6 +201,7 @@ Single-character delimiters and operators: `{`, `}`, `(`, `)`, `[`, `]`, `,`, `:
 | `Int` | `int` / `int` | Signed 32-bit integer (checked arithmetic for `+` and `-`). |
 | `Float` | `double` / `float` | IEEE-754 double-precision floating-point number. |
 | `Bool` | `bool` / `bool` | `true` or `false`. |
+| `File` | `OrgFile` / `dict` | Claim-check file attachment descriptor (`id`, `sha256`, `media_type`, `filename`, `size_bytes`). Raw bytes stay in `[files]` storage; actors may read metadata fields (validated by `AORG034`), and agents receive native multimodal blocks. |
 | `Judgment` | Structured dictionary | Return type of `judge` calls; exposes `status` plus each named question field. |
 | `Role` | `string` / `str` | Declared `role` name (typically used inside `Set<Role>`). |
 
@@ -208,7 +209,7 @@ Single-character delimiters and operators: `{`, `}`, `(`, `)`, `[`, `]`, `,`, `:
 
 - **`Set<T>`**: Finite unordered set of strings/roles (most commonly `Set<Role>` for tracking approvals and computing required approver sets). Serializes canonically in sorted order (`{RiskLead,SecurityLead}`).
 - **`enum` types**: Any declared `enum Name { V1, V2, ... }` can be used as a field or parameter type and referenced directly by member name (`Low`, `High`).
-- **`List<T>` and `Option<T>`**: Recognized by the type parser for typed tool and message signatures.
+- **`List<T>`, `Option<T>`, and `T?`**: Recognized by the type parser for typed tool, role task, and message signatures (e.g., `attachments: List<File>`, `note: Option<File>` or `note: File?`).
 
 ### Built-in runtime identifiers
 

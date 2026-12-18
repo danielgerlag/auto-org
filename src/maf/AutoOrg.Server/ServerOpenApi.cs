@@ -107,21 +107,37 @@ public static class ServerOpenApi
             }
         }
 
+        var msgMap = spec.Messages.ToDictionary(m => m.Name, StringComparer.Ordinal);
         foreach (var ((target, msgType), senders) in typedRoutes.OrderBy(kv => kv.Key.Target).ThenBy(kv => kv.Key.MsgType))
         {
             string route = $"{prefix}/ingress/{target}/{msgType}";
             string senderHint = string.Join(", ", senders.OrderBy(s => s));
             bool hasTyped = schemas.ContainsKey($"IngressEnvelope_{msgType}");
+            var reqBody = JsonBody(hasTyped ? Ref($"IngressEnvelope_{msgType}") : Ref("IngressEnvelope"), required: true);
+            if (msgMap.TryGetValue(msgType, out var mdecl) && OrgFile.HasFileFields(mdecl))
+            {
+                var mpProps = new JsonObject { ["envelope"] = StrProp("JSON IngressEnvelope string (capped at 1 MiB)") };
+                foreach (var f in mdecl.Fields.Where(f => OrgFile.ContainsFileType(f.TypeName)))
+                {
+                    mpProps[f.Name] = OrgFile.IsFileListType(f.TypeName)
+                        ? new JsonObject { ["type"] = "array", ["items"] = new JsonObject { ["type"] = "string", ["format"] = "binary" } }
+                        : new JsonObject { ["type"] = "string", ["format"] = "binary" };
+                }
+                reqBody["content"]!.AsObject()["multipart/form-data"] = new JsonObject
+                {
+                    ["schema"] = new JsonObject { ["type"] = "object", ["properties"] = mpProps }
+                };
+            }
             paths[route] = new JsonObject
             {
                 ["post"] = Op(
                     summary: $"Submit {msgType} to {target}",
                     description: $"External ingress for `{msgType}` targeting `{target}`. Declared external sender(s): {senderHint}. " +
-                                 "Enforces 1 MiB body limit (413), HMAC signature when configured (401), and internal principal/timer anti-spoofing (403).",
+                                 "Enforces 1 MiB envelope limit (413), HMAC signature when configured (401), and internal principal/timer anti-spoofing (403).",
                     tag: "Ingress (Spec-Typed)",
                     security: IngressAuthSecurity(),
                     parameters: inboxEnabled ? MergeParams(IngressHeaderParameters(), PreferParam()) : IngressHeaderParameters(),
-                    requestBody: JsonBody(hasTyped ? Ref($"IngressEnvelope_{msgType}") : Ref("IngressEnvelope"), required: true),
+                    requestBody: reqBody,
                     responses: IngressResponses(inbox: inboxEnabled))
             };
         }
@@ -146,6 +162,73 @@ public static class ServerOpenApi
 
         if (inboxEnabled)
             AddInboxPaths(paths, prefix);
+
+        // Files endpoints (claim-check upload/download for .aorg `File` fields)
+        paths[$"{prefix}/files"] = new JsonObject
+        {
+            ["post"] = Op(
+                summary: "Upload a file attachment",
+                description: "Streams a binary or multipart file into the organization's `[files]` store and returns an immutable `OrgFile` descriptor for use in `File` message fields.",
+                tag: "Files",
+                security: ReadAuthSecurity(),
+                requestBody: new JsonObject
+                {
+                    ["required"] = true,
+                    ["content"] = new JsonObject
+                    {
+                        ["multipart/form-data"] = new JsonObject
+                        {
+                            ["schema"] = new JsonObject
+                            {
+                                ["type"] = "object",
+                                ["properties"] = new JsonObject
+                                {
+                                    ["file"] = new JsonObject { ["type"] = "string", ["format"] = "binary" }
+                                },
+                                ["required"] = new JsonArray("file")
+                            }
+                        },
+                        ["application/octet-stream"] = new JsonObject
+                        {
+                            ["schema"] = new JsonObject { ["type"] = "string", ["format"] = "binary" }
+                        }
+                    }
+                },
+                responses: new JsonObject
+                {
+                    ["201"] = JsonResp("Stored file descriptor", Ref("OrgFile")),
+                    ["400"] = JsonResp("Invalid file request", Ref("ErrorResponse")),
+                    ["401"] = JsonResp("Unauthorized", Ref("ErrorResponse")),
+                    ["413"] = JsonResp("File exceeds [files].max_bytes", Ref("ErrorResponse")),
+                    ["415"] = JsonResp("Media type rejected by [files].allowed_media_types", Ref("ErrorResponse"))
+                })
+        };
+
+        paths[$"{prefix}/files/{{fileId}}"] = new JsonObject
+        {
+            ["get"] = Op(
+                summary: "Download a stored file attachment",
+                description: "Streams the raw bytes of a stored `File` descriptor returned by ingress, `externalOutputs`, or `role-tasks/pending`.",
+                tag: "Files",
+                security: ReadAuthSecurity(),
+                parameters: new JsonArray(PathParam("fileId", "Stored file identifier (`OrgFile.id`)")),
+                responses: new JsonObject
+                {
+                    ["200"] = new JsonObject
+                    {
+                        ["description"] = "Raw file stream",
+                        ["content"] = new JsonObject
+                        {
+                            ["application/octet-stream"] = new JsonObject
+                            {
+                                ["schema"] = new JsonObject { ["type"] = "string", ["format"] = "binary" }
+                            }
+                        }
+                    },
+                    ["401"] = JsonResp("Unauthorized", Ref("ErrorResponse")),
+                    ["404"] = JsonResp("File not found", Ref("ErrorResponse"))
+                })
+        };
 
         if (string.Equals(options.ClusterMode, "rendezvous", StringComparison.OrdinalIgnoreCase))
         {
@@ -713,9 +796,16 @@ public static class ServerOpenApi
         var t = rawType.Trim();
         bool nullable = t.EndsWith('?');
         if (nullable) t = t[..^1].Trim();
+        if (t.StartsWith("Option<", StringComparison.Ordinal) && t.EndsWith('>'))
+        {
+            nullable = true;
+            t = t[7..^1].Trim();
+        }
 
         JsonObject schema;
-        if (t is "Int" or "Int64")
+        if (t == "File")
+            schema = nullable ? new JsonObject { ["oneOf"] = new JsonArray(Ref("OrgFile"), new JsonObject { ["type"] = "null" }) } : Ref("OrgFile");
+        else if (t is "Int" or "Int64")
             schema = new JsonObject { ["type"] = nullable ? new JsonArray("integer", "null") : "integer" };
         else if (t is "Float" or "Double" or "Decimal")
             schema = new JsonObject { ["type"] = nullable ? new JsonArray("number", "null") : "number" };
@@ -797,6 +887,12 @@ public static class ServerOpenApi
 
     private static JsonObject BuildSharedSchemas() => new()
     {
+        ["OrgFile"] = Obj(
+            ("id", StrProp("Unique file store identifier")),
+            ("sha256", StrProp("Lowercase hex SHA-256 content digest")),
+            ("media_type", StrProp("MIME type (e.g. `application/pdf`, `image/png`, `text/plain`)")),
+            ("filename", StrProp("Sanitized display filename")),
+            ("size_bytes", IntProp("File size in bytes"))),
         ["ErrorResponse"] = Obj(("ok", BoolProp()), ("error", StrProp())),
         ["BackpressureResponse"] = Obj(
             ("ok", BoolProp()),

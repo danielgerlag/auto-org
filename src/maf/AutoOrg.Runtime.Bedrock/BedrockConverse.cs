@@ -75,6 +75,8 @@ public sealed record BedrockMessage(string Role, IReadOnlyList<BedrockContentBlo
 
 public abstract record BedrockContentBlock;
 public sealed record BedrockTextBlock(string Text) : BedrockContentBlock;
+public sealed record BedrockImageBlock(string Format, byte[] Bytes) : BedrockContentBlock;
+public sealed record BedrockDocumentBlock(string Format, string Name, byte[] Bytes) : BedrockContentBlock;
 public sealed record BedrockToolUseBlock(string Id, string Name, IReadOnlyDictionary<string, object?> Input) : BedrockContentBlock;
 public sealed record BedrockToolResultBlock(string Id, string Text, bool IsError = false) : BedrockContentBlock;
 public sealed record BedrockToolSpec(string Name, string Description, string JsonSchema);
@@ -335,6 +337,10 @@ public sealed class BedrockConverseChatClient : IChatClient
                     blocks.Add(new BedrockTextBlock(text.Text));
                     sawText = true;
                     break;
+                case DataContent data when !data.Data.IsEmpty:
+                    var block = MapDataContent(data);
+                    if (block is not null) blocks.Add(block);
+                    break;
                 case FunctionCallContent call:
                     blocks.Add(new BedrockToolUseBlock(call.CallId, call.Name, FromArgumentMap(call.Arguments)));
                     break;
@@ -364,6 +370,54 @@ public sealed class BedrockConverseChatClient : IChatClient
     };
 
     private static readonly JsonSerializerOptions CompactJson = new(AIJsonUtilities.DefaultOptions) { WriteIndented = false };
+
+    internal static BedrockContentBlock? MapDataContent(DataContent data)
+    {
+        var media = (data.MediaType ?? "").Split(';', 2)[0].Trim().ToLowerInvariant();
+        var bytes = data.Data.ToArray();
+        return media switch
+        {
+            "image/png" => new BedrockImageBlock("png", bytes),
+            "image/jpeg" or "image/jpg" => new BedrockImageBlock("jpeg", bytes),
+            "image/gif" => new BedrockImageBlock("gif", bytes),
+            "image/webp" => new BedrockImageBlock("webp", bytes),
+            "application/pdf" => new BedrockDocumentBlock("pdf", SanitizeDocumentName(data.Name), bytes),
+            "text/csv" => new BedrockDocumentBlock("csv", SanitizeDocumentName(data.Name), bytes),
+            "text/plain" => new BedrockDocumentBlock("txt", SanitizeDocumentName(data.Name), bytes),
+            "text/markdown" => new BedrockDocumentBlock("md", SanitizeDocumentName(data.Name), bytes),
+            "text/html" => new BedrockDocumentBlock("html", SanitizeDocumentName(data.Name), bytes),
+            "application/msword" => new BedrockDocumentBlock("doc", SanitizeDocumentName(data.Name), bytes),
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document" => new BedrockDocumentBlock("docx", SanitizeDocumentName(data.Name), bytes),
+            "application/vnd.ms-excel" => new BedrockDocumentBlock("xls", SanitizeDocumentName(data.Name), bytes),
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" => new BedrockDocumentBlock("xlsx", SanitizeDocumentName(data.Name), bytes),
+            _ => new BedrockTextBlock($"[Attached binary file '{SanitizeDocumentName(data.Name)}' ({media}, {bytes.Length} bytes) — unsupported by Bedrock Converse inline blocks]")
+        };
+    }
+
+    // Bedrock Converse requires document names containing only alphanumeric, whitespace, hyphens, parens, and brackets.
+    internal static string SanitizeDocumentName(string? name)
+    {
+        if (string.IsNullOrWhiteSpace(name)) return "document";
+        var stem = Path.GetFileNameWithoutExtension(name);
+        if (string.IsNullOrWhiteSpace(stem)) stem = name;
+        var sb = new StringBuilder(stem.Length);
+        bool prevSpace = false;
+        foreach (var c in stem)
+        {
+            if (char.IsLetterOrDigit(c) || c is '-' or '(' or ')' or '[' or ']')
+            {
+                sb.Append(c);
+                prevSpace = false;
+            }
+            else if ((char.IsWhiteSpace(c) || c is '_' or '.') && !prevSpace && sb.Length > 0)
+            {
+                sb.Append('-');
+                prevSpace = true;
+            }
+        }
+        var clean = sb.ToString().Trim('-');
+        return string.IsNullOrEmpty(clean) ? "document" : (clean.Length > 100 ? clean[..100] : clean);
+    }
 
     private static string ReadText(ChatMessage message)
     {

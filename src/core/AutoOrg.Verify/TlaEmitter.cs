@@ -221,6 +221,7 @@ public static class TlaEmitter
         VKind.Fix => floatPairs ? "<<Int, Int>>" : "Int",
         VKind.Str => "Str",
         VKind.Set => "Set(Str)",
+        VKind.Seq => $"Seq({SnowcatVType(t.Element ?? VType.Str, floatPairs)})",
         VKind.Record when t.Fields is not null && t.Fields.Count > 0 =>
             "[" + string.Join(", ", t.Fields.Select(kv => $"{SafeId(kv.Key)}: {SnowcatVType(kv.Value, floatPairs)}")) + "]",
         VKind.Record => "[_empty: Bool]",
@@ -367,9 +368,9 @@ public static class TlaEmitter
     /// How the TLA+ module represents a value, so mixed arithmetic and comparisons can be rescaled and string/set
     /// builtins dispatched statically. Numbers are integers in TLA+: Int as is, Float in milli-units, cost in cents.
     /// </summary>
-    private enum VKind { Unknown, Bool, Int, Cents, Fix, Str, Set, Record }
+    private enum VKind { Unknown, Bool, Int, Cents, Fix, Str, Set, Seq, Record }
 
-    private sealed record VType(VKind Kind, IReadOnlyDictionary<string, VType>? Fields = null)
+    private sealed record VType(VKind Kind, IReadOnlyDictionary<string, VType>? Fields = null, VType? Element = null)
     {
         public static readonly VType Unknown = new(VKind.Unknown);
         public static readonly VType Bool = new(VKind.Bool);
@@ -378,6 +379,14 @@ public static class TlaEmitter
         public static readonly VType Fix = new(VKind.Fix);
         public static readonly VType Str = new(VKind.Str);
         public static readonly VType Set = new(VKind.Set);
+        public static VType Seq(VType element) => new(VKind.Seq, Element: element);
+        public static readonly VType FileRecord = Record([
+            new("id", Str),
+            new("sha256", Str),
+            new("media_type", Str),
+            new("filename", Str),
+            new("size_bytes", Int)
+        ]);
 
         public bool IsNumeric => Kind is VKind.Int or VKind.Cents or VKind.Fix;
 
@@ -2676,14 +2685,22 @@ public static class TlaEmitter
     // ---------------------------------------------------------------- typing
 
     /// <summary>The TLA+ representation of a value of a declared `.aorg` type.</summary>
-    private static VType TypeOfDecl(string typeName) => typeName switch
+    private static VType TypeOfDecl(string typeName)
     {
-        "Int" or "Int64" => VType.Int,
-        "Float" or "Double" or "Decimal" => VType.Fix,
-        "Bool" => VType.Bool,
-        _ when typeName.StartsWith("Set", StringComparison.Ordinal) || typeName.StartsWith("List", StringComparison.Ordinal) => VType.Set,
-        _ => VType.Str
-    };
+        var unwrapped = OrgFile.UnwrapOptionalType(typeName);
+        return unwrapped switch
+        {
+            "Int" or "Int64" => VType.Int,
+            "Float" or "Double" or "Decimal" => VType.Fix,
+            "Bool" => VType.Bool,
+            "File" => VType.FileRecord,
+            _ when unwrapped.StartsWith("Set", StringComparison.Ordinal) => VType.Set,
+            _ when unwrapped.Length > 6 && unwrapped.StartsWith("List<", StringComparison.Ordinal) && unwrapped[^1] == '>'
+                => VType.Seq(TypeOfDecl(unwrapped[5..^1])),
+            _ when unwrapped.StartsWith("List", StringComparison.Ordinal) => VType.Seq(VType.Str),
+            _ => VType.Str
+        };
+    }
 
     /// <summary>The representation <see cref="RenderExpr"/> produces for <paramref name="e"/> (never advances tunable numbering).</summary>
     private static VType TypeOf(Expr e, ExprRenderContext ctx) => e switch
@@ -2967,13 +2984,14 @@ public static class TlaEmitter
         // Strings, sets and other values (counted as 0 / never empty by the evaluator) need different operators.
         string Size(int i) => types[i].Kind switch
         {
-            VKind.Str => $"Len({args[i]})",
+            VKind.Str or VKind.Seq => $"Len({args[i]})",
             VKind.Int or VKind.Fix or VKind.Cents or VKind.Bool or VKind.Record => "0",
             _ => $"Cardinality({args[i]})"
         };
         string IsEmpty(int i) => types[i].Kind switch
         {
             VKind.Str => $"({args[i]} = \"\")",
+            VKind.Seq => $"({args[i]} = << >>)",
             VKind.Int or VKind.Fix or VKind.Cents or VKind.Bool or VKind.Record => "FALSE",
             _ => $"({args[i]} = {{}})"
         };
@@ -3637,6 +3655,10 @@ public static class TlaEmitter
         double or float when TypeOfDecl(typeName).Kind == VKind.Int => CheckTlcInt((decimal)Convert.ToDouble(v, CultureInfo.InvariantCulture), $"bound value {v}").ToString(CultureInfo.InvariantCulture),
         double or float => enc.FormatExact(Convert.ToDouble(v, CultureInfo.InvariantCulture), "bound value"),
         string s => Quote(s),
+        IReadOnlyDictionary<string, object?> dict =>
+            "[" + string.Join(", ", dict.OrderBy(kv => kv.Key, StringComparer.Ordinal).Select(kv => $"{kv.Key} |-> {FormatBoundValueForType(kv.Value ?? "", "", enc)}")) + "]",
+        System.Collections.IList seq =>
+            "<<" + string.Join(", ", seq.Cast<object?>().Select(x => FormatBoundValueForType(x ?? "", "", enc))) + ">>",
         _ => Quote(v.ToString() ?? "")
     };
 

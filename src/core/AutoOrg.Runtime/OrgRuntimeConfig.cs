@@ -44,7 +44,8 @@ public sealed record OrgRuntimeConfig(
     IReadOnlyDictionary<string, ExternBindingEntry>? ExternBindings = null,
     ServerBindingEntry? ServerBinding = null,
     IngressBindingEntry? IngressBinding = null,
-    DeliveryBindingEntry? DeliveryBinding = null)
+    DeliveryBindingEntry? DeliveryBinding = null,
+    FileStoreBindingEntry? FileBinding = null)
 {
     /// <summary>
     /// When true (default), an agent's <c>emit_*</c> tool pins every outbound <c>Id</c> field to the
@@ -140,7 +141,8 @@ public sealed record OrgRuntimeConfig(
             ExternBindings: parsed.ExternBindings.Count > 0 ? parsed.ExternBindings : null,
             ServerBinding: parsed.Server,
             IngressBinding: parsed.Ingress,
-            DeliveryBinding: parsed.Delivery);
+            DeliveryBinding: parsed.Delivery,
+            FileBinding: parsed.Files);
     }
 }
 

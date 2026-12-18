@@ -602,13 +602,16 @@ public sealed class AorgParser
     private string ParseTypeName()
     {
         var baseName = ExpectQualifiedIdent();
+        string type = baseName;
         if (Match("<"))
         {
             var inner = ParseTypeName();
             Expect(">");
-            return $"{baseName}<{inner}>";
+            type = $"{baseName}<{inner}>";
         }
-        return baseName;
+        if (Match("?"))
+            type += "?";
+        return type;
     }
 
     private ToolDecl ParseTool()

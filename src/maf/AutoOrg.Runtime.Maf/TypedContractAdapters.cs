@@ -152,6 +152,31 @@ public static class TypedContractBridge
     {
         if (raw is null) return targetType.IsValueType ? Activator.CreateInstance(targetType) : null;
         if (targetType.IsInstanceOfType(raw)) return raw;
+        if (Nullable.GetUnderlyingType(targetType) is { } underlying)
+            return CoerceArg(raw, underlying);
+        if (targetType == typeof(OrgFile))
+        {
+            if (OrgFile.TryFromObject(raw, out var file, out var err) && file is not null)
+                return file;
+            throw new InvalidOperationException($"Cannot coerce argument to OrgFile: {err}");
+        }
+        if (targetType.IsGenericType)
+        {
+            var genDef = targetType.GetGenericTypeDefinition();
+            if (genDef == typeof(IReadOnlyList<>) || genDef == typeof(IList<>) || genDef == typeof(List<>) || genDef == typeof(IEnumerable<>))
+            {
+                var elemType = targetType.GetGenericArguments()[0];
+                var source = raw is JsonElement seqJe ? OrgValueTypes.FromJson(seqJe) : raw;
+                if (source is System.Collections.IEnumerable seq and not string and not System.Collections.IDictionary)
+                {
+                    var listType = typeof(List<>).MakeGenericType(elemType);
+                    var typedList = (System.Collections.IList)Activator.CreateInstance(listType)!;
+                    foreach (var item in seq)
+                        typedList.Add(CoerceArg(item, elemType));
+                    return typedList;
+                }
+            }
+        }
         if (raw is JsonElement je)
         {
             if (targetType == typeof(string)) return je.ValueKind == JsonValueKind.String ? je.GetString() : je.GetRawText();

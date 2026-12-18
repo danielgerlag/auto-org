@@ -9,6 +9,7 @@ import json
 import math
 from typing import Any, Iterable, Mapping
 
+from .file_store import OrgFile, is_file_list_type, is_file_type, unwrap_optional_type
 from .kernel import net_str
 
 
@@ -47,13 +48,11 @@ def _coerce_float(v: Any) -> Any:
 
 def coerce(value: Any, type_name: str | None) -> Any:
     """Converts `value` to the kernel representation of `type_name`: Int -> int, Float -> float,
-    `Set<T>` -> set of evaluator member strings, `List<T>` -> list of coerced elements, and a structured value
-    in a Str/Id/Hash field -> its compact JSON text. Values that cannot represent the type are returned unchanged."""
+    `Set<T>` -> set of evaluator member strings, `List<T>` -> list of coerced elements, `File` -> canonical
+    descriptor dict, and a structured value in a Str/Id/Hash field -> its compact JSON text."""
     if value is None or not type_name:
         return value
-    t = type_name.strip()
-    if t.endswith("?"):
-        t = t[:-1].rstrip()
+    t = unwrap_optional_type(type_name)
     element = _element_type(t, "Set")
     if element is not None:
         if not _is_sequence(value):
@@ -67,6 +66,9 @@ def coerce(value: Any, type_name: str | None) -> Any:
         return _coerce_int(value)
     if t in ("Float", "Double", "Decimal"):
         return _coerce_float(value)
+    if t == "File":
+        parsed, _ = OrgFile.try_from_obj(value)
+        return parsed.to_dict() if parsed is not None else value
     if t in ("Str", "Id", "Hash") and isinstance(value, (dict, list, tuple, set, frozenset)):
         return json.dumps(to_json_value(value), separators=(",", ":"), ensure_ascii=False)
     return value
@@ -92,14 +94,34 @@ def coerce_fields(values: Mapping[str, Any], decls: Iterable[Mapping[str, Any]])
 class OrgValueTypeError(ValueError):
     """A message field value that cannot be represented in its declared `.aorg` type (mirrors .NET OrgValueTypeException)."""
 
-    def __init__(self, msg_type: str, field: str, type_name: str, value: Any) -> None:
-        super().__init__(
-            f"{msg_type}.{field} is declared {type_name} but holds {value!r} ({type(value).__name__}); an {type_name} must be a 32-bit integer.")
+    def __init__(self, msg_type: str, field: str, type_name: str, value: Any, detail: str | None = None) -> None:
+        msg = (
+            f"{msg_type}.{field} is declared {type_name}: {detail}"
+            if detail
+            else f"{msg_type}.{field} is declared {type_name} but holds {value!r} ({type(value).__name__}); an {type_name} must be a 32-bit integer."
+        )
+        super().__init__(msg)
         self.msg_type = msg_type
         self.field = field
 
 
 _INT32_MIN, _INT32_MAX = -(2**31), 2**31 - 1
+
+
+def _validate_file_value(subject: str, field: str, type_name: str, value: Any) -> None:
+    if value is None:
+        return
+    if is_file_type(type_name):
+        _, err = OrgFile.try_from_obj(value)
+        if err is not None:
+            raise OrgValueTypeError(subject, field, type_name, value, detail=err)
+    elif is_file_list_type(type_name):
+        if not isinstance(value, (list, tuple)):
+            raise OrgValueTypeError(subject, field, type_name, value, detail=f"Expected a list of File descriptors (got {type(value).__name__}).")
+        for idx, item in enumerate(value):
+            _, err = OrgFile.try_from_obj(item)
+            if err is not None:
+                raise OrgValueTypeError(subject, f"{field}[{idx}]", "File", item, detail=err)
 
 
 def coerce_payload(messages: Mapping[str, Mapping[str, Any]], msg_type: str, payload: Mapping[str, Any]) -> dict[str, Any]:
@@ -115,9 +137,10 @@ def coerce_payload(messages: Mapping[str, Mapping[str, Any]], msg_type: str, pay
     for f in decl["fields"]:
         type_name = _decl_type_name(f) or ""
         v = result.get(f["name"])
-        if type_name.strip().rstrip("?").rstrip() == "Int" and v is not None and (
+        if unwrap_optional_type(type_name) == "Int" and v is not None and (
                 isinstance(v, bool) or not isinstance(v, int) or not _INT32_MIN <= v <= _INT32_MAX):
             raise OrgValueTypeError(msg_type, f["name"], type_name, v)
+        _validate_file_value(msg_type, f["name"], type_name, v)
     return result
 
 
@@ -134,10 +157,11 @@ def coerce_return_value(subject: str, return_type: str, value: Any) -> Any:
     """Coerces an extern or pre-commit tool return value to its declared return type and validates that a declared
     `Int` return holds a 32-bit integer (None is allowed for nullable or absent results)."""
     coerced = coerce(value, return_type)
-    base_type = (return_type or "").strip().rstrip("?").rstrip()
+    base_type = unwrap_optional_type(return_type)
     if base_type == "Int" and coerced is not None and (
             isinstance(coerced, bool) or not isinstance(coerced, int) or not _INT32_MIN <= coerced <= _INT32_MAX):
         raise OrgValueTypeError(subject, "result", return_type, coerced)
+    _validate_file_value(subject, "result", return_type, coerced)
     return coerced
 
 

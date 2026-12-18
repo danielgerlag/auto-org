@@ -322,7 +322,19 @@ def translate_chat_messages(messages: list[dict[str, Any]]) -> list[dict[str, An
             continue
         text = message.get("content")
         if isinstance(text, list):
-            parts = [{"text": str(b.get("text"))} for b in text if isinstance(b, dict) and b.get("text")]
+            parts = []
+            for b in text:
+                if not isinstance(b, dict):
+                    continue
+                if b.get("type") == "file_bytes" and isinstance(b.get("bytes"), (bytes, bytearray)):
+                    parts.append({
+                        "inline_data": {
+                            "mime_type": str(b.get("media_type") or "application/octet-stream"),
+                            "data": bytes(b["bytes"]),
+                        }
+                    })
+                elif b.get("text"):
+                    parts.append({"text": str(b.get("text"))})
         elif text:
             parts = [{"text": str(text)}]
         else:

@@ -529,19 +529,14 @@ public static class ApplianceHostBuilder
 
         async Task<IResult> HandleIngressAsync(string target, string msgType, HttpContext ctx)
         {
-            var (tooLarge, rawBody) = await ServerSecurityPolicy.TryReadBoundedBodyAsync(ctx, ctx.RequestAborted);
-            if (tooLarge)
-                return Results.Json(new { ok = false, error = $"Request body exceeds maximum size ({ServerSecurityPolicy.MaxIngressBodyBytes} bytes)." }, statusCode: 413);
+            var (parsed, parseResult) = await FilesHttp.TryReadIngressAsync(
+                ctx, engine.ActiveBundle.Spec, msgType, engine.Files, engine.FileScope, security, ctx.RequestAborted);
+            if (parseResult is not null) return parseResult;
+            var rawBody = parsed!.RawEnvelopeJson;
+            var obj = parsed.EnvelopeObject;
+            var uploadedFileIds = parsed.UploadedFileIds;
 
-            if (!ServerJsonHelpers.TryParseJsonObject(rawBody, out var obj, out var parseErr))
-            {
-                // Still check auth first when ingress secret is set so unauthenticated junk gets 401
-                if (!security.VerifyIngress(ctx, rawBody, out var authErr))
-                    return Results.Json(new { ok = false, error = authErr }, statusCode: 401);
-                return Results.Json(new { ok = false, error = parseErr }, statusCode: 400);
-            }
-
-            var corrId = obj!["correlationId"]?.GetValue<string>()
+            var corrId = obj["correlationId"]?.GetValue<string>()
                 ?? ctx.Request.Headers["X-Correlation-Id"].FirstOrDefault()
                 ?? $"corr_{Guid.NewGuid():N}"[..16];
             var sender = obj["sender"]?.GetValue<string>()
@@ -553,13 +548,22 @@ public static class ApplianceHostBuilder
                 ?? security.KeylessIngressEnvelopeId(ctx, rawBody, engine.ActiveBundle.Spec.Name);
 
             if (!security.VerifyIngress(ctx, rawBody, out var ingErr))
+            {
+                await FilesHttp.CleanupAsync(engine.Files, engine.FileScope, uploadedFileIds);
                 return Results.Json(new { ok = false, error = ingErr }, statusCode: 401);
+            }
             if (!ServerSecurityPolicy.ValidateExternalIngressEnvelope(engine.ActiveBundle.Spec, sender, msgType, out var spoofErr))
+            {
+                await FilesHttp.CleanupAsync(engine.Files, engine.FileScope, uploadedFileIds);
                 return Results.Json(new { ok = false, error = spoofErr }, statusCode: 403);
+            }
             if (!ExternalIngressGuard.ValidateTarget(engine.ActiveBundle.Spec, target, out var targetErr))
+            {
+                await FilesHttp.CleanupAsync(engine.Files, engine.FileScope, uploadedFileIds);
                 return Results.Json(new { ok = false, error = targetErr }, statusCode: 404);
+            }
 
-            var payload = ServerJsonHelpers.ConvertPayload(obj["payload"]?.AsObject());
+            var payload = parsed.Payload;
 
             if (inbox is not null)
             {
@@ -631,6 +635,7 @@ public static class ApplianceHostBuilder
 
         app.MapPost("/v1/ingress/{target}/{msgType}", HandleIngressAsync);
         app.MapPost("/ingress/{target}/{msgType}", HandleIngressAsync);
+        FilesHttp.MapEndpoints(app, engine.Files, engine.FileScope, security);
         if (inbox is not null)
             InboxHttp.MapEndpoints(app, inbox, security);
         OutboxHttp.MapEndpoints(app, engine, security);
@@ -1198,17 +1203,14 @@ public static class ApplianceHostBuilder
 
         async Task<IResult> HandleOrleansIngressAsync(string target, string msgType, HttpContext ctx, IGrainFactory grains)
         {
-            var (tooLarge, rawBody) = await ServerSecurityPolicy.TryReadBoundedBodyAsync(ctx, ctx.RequestAborted);
-            if (tooLarge)
-                return Results.Json(new { ok = false, error = $"Request body exceeds maximum size ({ServerSecurityPolicy.MaxIngressBodyBytes} bytes)." }, statusCode: 413);
-            if (!ServerJsonHelpers.TryParseJsonObject(rawBody, out var obj, out var parseErr))
-            {
-                if (!security.VerifyIngress(ctx, rawBody, "External", null, out var authErr))
-                    return Results.Json(new { ok = false, error = authErr }, statusCode: 401);
-                return Results.Json(new { ok = false, error = parseErr }, statusCode: 400);
-            }
+            var (parsed, parseResult) = await FilesHttp.TryReadIngressAsync(
+                ctx, bundle.Spec, msgType, engine.Files, engine.FileScope, security, ctx.RequestAborted);
+            if (parseResult is not null) return parseResult;
+            var rawBody = parsed!.RawEnvelopeJson;
+            var obj = parsed.EnvelopeObject;
+            var uploadedFileIds = parsed.UploadedFileIds;
 
-            var corrId = obj!["correlationId"]?.GetValue<string>()
+            var corrId = obj["correlationId"]?.GetValue<string>()
                 ?? ctx.Request.Headers["X-Correlation-Id"].FirstOrDefault()
                 ?? $"corr_{Guid.NewGuid():N}"[..16];
             var sender = obj["sender"]?.GetValue<string>()
@@ -1219,13 +1221,22 @@ public static class ApplianceHostBuilder
                 ?? ctx.Request.Headers["Idempotency-Key"].FirstOrDefault()
                 ?? security.KeylessIngressEnvelopeId(ctx, rawBody, bundle.Spec.Name);
             if (!security.VerifyIngress(ctx, rawBody, sender, envId, out var ingErr))
+            {
+                await FilesHttp.CleanupAsync(engine.Files, engine.FileScope, uploadedFileIds);
                 return Results.Json(new { ok = false, error = ingErr }, statusCode: 401);
+            }
             if (!ServerSecurityPolicy.ValidateExternalIngressEnvelope(bundle.Spec, sender, msgType, out var spoofErr))
+            {
+                await FilesHttp.CleanupAsync(engine.Files, engine.FileScope, uploadedFileIds);
                 return Results.Json(new { ok = false, error = spoofErr }, statusCode: 403);
+            }
             if (!ExternalIngressGuard.ValidateTarget(bundle.Spec, target, out var targetErr))
+            {
+                await FilesHttp.CleanupAsync(engine.Files, engine.FileScope, uploadedFileIds);
                 return Results.Json(new { ok = false, error = targetErr }, statusCode: 404);
+            }
 
-            var payload = ServerJsonHelpers.ConvertPayload(obj["payload"]?.AsObject());
+            var payload = parsed.Payload;
 
             if (inbox is not null)
             {
@@ -1309,6 +1320,7 @@ public static class ApplianceHostBuilder
 
         app.MapPost("/v1/ingress/{target}/{msgType}", HandleOrleansIngressAsync);
         app.MapPost("/ingress/{target}/{msgType}", HandleOrleansIngressAsync);
+        FilesHttp.MapEndpoints(app, engine.Files, engine.FileScope, security);
         if (inbox is not null)
             InboxHttp.MapEndpoints(app, inbox, security);
 
@@ -1749,9 +1761,18 @@ internal static class ServerJsonHelpers
         var d = new Dictionary<string, object?>(StringComparer.Ordinal);
         if (obj is null) return d;
         foreach (var (k, v) in obj)
-            d[k] = v is null ? null : OrgValueTypes.FromJson(v.GetValue<JsonElement>());
+            d[k] = ConvertJsonNode(v);
         return d;
     }
+
+    private static object? ConvertJsonNode(JsonNode? node) => node switch
+    {
+        null => null,
+        JsonObject jo => ConvertPayload(jo),
+        JsonArray ja => ja.Select(ConvertJsonNode).ToList(),
+        JsonValue jv => OrgValueTypes.FromJson(jv.GetValue<JsonElement>()),
+        _ => OrgValueTypes.FromJson(JsonSerializer.SerializeToElement(node))
+    };
 
     public static object? DeserializeScalar(string json) => OrgValueTypes.FromJson(json, null);
 

@@ -1,0 +1,16 @@
+# Foundry + local file-store bindings shared by .NET MAF, Python LangGraph, and aorg-server
+
+[foundry]
+endpoint = "${FOUNDRY_ENDPOINT}"
+
+[models.tiers."doc-llm"]
+provider = "foundry"
+deployment = "gpt-5.4-mini"
+protocol = "chat_completions"
+
+[files]
+backend = "local"
+path = ".aorg-files"
+max_bytes = 10485760
+max_model_bytes = 5242880
+allowed_media_types = ["application/pdf", "image/*", "text/*"]

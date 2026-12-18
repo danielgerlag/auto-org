@@ -1,0 +1,539 @@
+{
+  "bundleVersion": "1.0",
+  "orgName": "DocumentReviewDesk",
+  "orgVersion": "1.0.0",
+  "contractSha256": "a77811d83a67de496ee3b184905065a876d6a45c286b4b15d64d2a6d321038d1",
+  "lawSha256": "90235255c06994f579b29aeedfc84facda7cd0afd0aec0873a3852944125f1c0",
+  "attestation": {
+    "tier": "strict_formal",
+    "passed": true,
+    "exploredStates": 331,
+    "transitionsExplored": 896,
+    "propertiesProved": [
+      "NonNegativeAttachments"
+    ],
+    "verifierVersion": "aorg-verify/0.1.0-preview.5\u002B04ab89cd4bdb8a1dc8f85ac8a282c4d2c25ba92f\u002Bbfs",
+    "certificate": {
+      "schema": "https://auto-org.dev/proof-certificate/v1",
+      "orgName": "DocumentReviewDesk",
+      "orgVersion": "1.0.0",
+      "contractSha256": "a77811d83a67de496ee3b184905065a876d6a45c286b4b15d64d2a6d321038d1",
+      "lawSha256": "90235255c06994f579b29aeedfc84facda7cd0afd0aec0873a3852944125f1c0",
+      "irSha256": "d1ea7723d2879abf072e1413542c0e33b4c23c3a8f43592a7e755ed550026524",
+      "abstractionSha256": "66a6d2bd180f16195332beedf181c3a062644d79b836eb5b55f59922f7b69526",
+      "tier": "strict_formal",
+      "engine": "bfs",
+      "exhaustive": true,
+      "passed": true,
+      "verifier": {
+        "tool": "aorg-verify",
+        "version": "0.1.0-preview.5\u002B04ab89cd4bdb8a1dc8f85ac8a282c4d2c25ba92f",
+        "assemblySha256": "a0b0bafdd3ebebb7a094c01186b9dcffe41d20ab0c6da142675951dfa327d684"
+      },
+      "bounds": [
+        {
+          "verify": "DeskSafety",
+          "bounds": {
+            "Id": [
+              "CASE-1"
+            ],
+            "MaxAgentSteps": [
+              "1"
+            ],
+            "MaxMailboxes": [
+              "4"
+            ]
+          },
+          "externalEmits": [
+            "External:ReviewRequest-\u003EIntakeActor"
+          ],
+          "invariants": [
+            "NonNegativeAttachments"
+          ],
+          "temporals": [],
+          "autoDomains": true,
+          "derivedDomains": {
+            "msg:ReviewCompleted.document_sha": "{\u0022H1\u0022, \u0022H2\u0022}",
+            "msg:ReviewCompleted.report": "{System.Collections.Generic.Dictionary\u00602[System.String,System.Object], System.Collections.Generic.Dictionary\u00602[System.String,System.Object]}",
+            "msg:ReviewCompleted.summary": "{\u0022summary_val\u0022}",
+            "msg:ReviewRequest.attachments": "{System.Collections.Generic.List\u00601[System.Object], System.Collections.Generic.List\u00601[System.Object]}",
+            "msg:ReviewRequest.case_id": "{\u0022CASE-1\u0022}",
+            "msg:ReviewRequest.document": "{System.Collections.Generic.Dictionary\u00602[System.String,System.Object], System.Collections.Generic.Dictionary\u00602[System.String,System.Object]}"
+          },
+          "reductions": [
+            "partial-order: steps of different \u0060case_id\u0060 correlation keys that commute are not interleaved in every order"
+          ],
+          "limitsHit": [
+            "World inputs were limited to 2 per key for \u0060world_emit External : ReviewRequest -\u003E IntakeActor\u0060; raise \u0060MaxWorldInputsPerKey\u0060 to explore longer input sequences."
+          ],
+          "actorKeyCounts": {
+            "IntakeActor": 1
+          },
+          "effectiveLimits": {
+            "MaxStates": "200000",
+            "MaxMailboxes": "4",
+            "MaxAgentSteps": "1",
+            "MaxRepeatTicks": "2",
+            "MaxWorldInputsPerKey": "2",
+            "MaxAgentEmitsPerActivation": "2",
+            "AgentKeyPinning": "True",
+            "AgentStepCostUsd": "0.25",
+            "AgentStepTokens": "1000"
+          },
+          "assumptions": {
+            "delivery": "reliable unordered mailbox; fresh inputs, no transport loss or duplication; ephemeral timers may be lost",
+            "fairness": "not used for safety",
+            "worldInputs": [
+              "External:ReviewRequest-\u003EIntakeActor (fair)"
+            ]
+          },
+          "unprotectedOperations": []
+        }
+      ],
+      "coverage": {
+        "verifyBlocks": 1,
+        "propertiesChecked": 1,
+        "propertiesProved": 1,
+        "exploredStates": 331,
+        "transitionsExplored": 896,
+        "decisionsTotal": 0,
+        "decisionsProved": 0,
+        "decisionsSkipped": 0,
+        "truncated": false,
+        "vacuousProperties": [],
+        "unreachableHandlers": []
+      },
+      "properties": [
+        {
+          "verify": "DeskSafety",
+          "name": "NonNegativeAttachments",
+          "kind": "invariant",
+          "result": "proved",
+          "engine": "bfs",
+          "scope": null,
+          "fuzzValidated": null,
+          "isUnbounded": false,
+          "isValidatedUnboundedProof": false
+        }
+      ],
+      "engines": [
+        {
+          "name": "bfs",
+          "required": true,
+          "completed": true,
+          "passed": true,
+          "exhaustive": true,
+          "statesExplored": 331,
+          "transitionsExplored": 896,
+          "decisionsChecked": 0,
+          "decisionsSkipped": 0,
+          "detail": "Exhaustive breadth-first exploration of the declared bounded abstraction (fails closed on state-limit truncation).",
+          "fuzzValidatedFragment": null
+        },
+        {
+          "name": "decision-interval",
+          "required": false,
+          "completed": true,
+          "passed": true,
+          "exhaustive": false,
+          "statesExplored": 0,
+          "transitionsExplored": 0,
+          "decisionsChecked": 0,
+          "decisionsSkipped": 0,
+          "detail": "Universal completeness and mutual exclusion by threshold intervals or structural proof.",
+          "fuzzValidatedFragment": null
+        }
+      ],
+      "issuedAt": "2026-12-18T02:47:38.9025500\u002B00:00"
+    }
+  },
+  "ir": {
+    "name": "DocumentReviewDesk",
+    "version": "1.0.0",
+    "enums": [],
+    "messages": [
+      {
+        "name": "ReviewRequest",
+        "fields": [
+          {
+            "name": "case_id",
+            "typeName": "Id"
+          },
+          {
+            "name": "document",
+            "typeName": "File"
+          },
+          {
+            "name": "attachments",
+            "typeName": "List\u003CFile\u003E"
+          }
+        ]
+      },
+      {
+        "name": "ReviewCompleted",
+        "fields": [
+          {
+            "name": "case_id",
+            "typeName": "Id"
+          },
+          {
+            "name": "document_sha",
+            "typeName": "Hash"
+          },
+          {
+            "name": "summary",
+            "typeName": "Str"
+          },
+          {
+            "name": "report",
+            "typeName": "File"
+          }
+        ]
+      }
+    ],
+    "tools": [],
+    "memories": [],
+    "memoryGroups": [],
+    "judges": [],
+    "decisions": [],
+    "roles": [
+      {
+        "name": "ComplianceOfficer",
+        "timeoutAction": "expire",
+        "escalateTarget": null,
+        "slaDuration": "4h"
+      }
+    ],
+    "actors": [
+      {
+        "name": "IntakeActor",
+        "keyBy": {
+          "name": "case_id",
+          "typeName": "Id"
+        },
+        "stateFields": [
+          {
+            "name": "doc_sha",
+            "typeName": "Hash",
+            "defaultValue": {
+              "$type": "lit",
+              "value": ""
+            }
+          },
+          {
+            "name": "attachment_count",
+            "typeName": "Int",
+            "defaultValue": {
+              "$type": "lit",
+              "value": 0
+            }
+          },
+          {
+            "name": "completed",
+            "typeName": "Bool",
+            "defaultValue": {
+              "$type": "lit",
+              "value": false
+            }
+          }
+        ],
+        "memoryGroups": [],
+        "handlers": [
+          {
+            "paramName": "req",
+            "msgType": "ReviewRequest",
+            "allowedSources": [
+              "External"
+            ],
+            "body": [
+              {
+                "$type": "require",
+                "condition": {
+                  "$type": "binary",
+                  "op": "\u003E",
+                  "left": {
+                    "$type": "member",
+                    "target": {
+                      "$type": "member",
+                      "target": {
+                        "$type": "ident",
+                        "name": "req"
+                      },
+                      "member": "document"
+                    },
+                    "member": "size_bytes"
+                  },
+                  "right": {
+                    "$type": "lit",
+                    "value": 0
+                  }
+                }
+              },
+              {
+                "$type": "require",
+                "condition": {
+                  "$type": "binary",
+                  "op": "!=",
+                  "left": {
+                    "$type": "member",
+                    "target": {
+                      "$type": "member",
+                      "target": {
+                        "$type": "ident",
+                        "name": "req"
+                      },
+                      "member": "document"
+                    },
+                    "member": "media_type"
+                  },
+                  "right": {
+                    "$type": "lit",
+                    "value": ""
+                  }
+                }
+              },
+              {
+                "$type": "assign",
+                "targetField": "doc_sha",
+                "value": {
+                  "$type": "member",
+                  "target": {
+                    "$type": "member",
+                    "target": {
+                      "$type": "ident",
+                      "name": "req"
+                    },
+                    "member": "document"
+                  },
+                  "member": "sha256"
+                },
+                "setAdd": false
+              },
+              {
+                "$type": "assign",
+                "targetField": "attachment_count",
+                "value": {
+                  "$type": "call",
+                  "funcName": "size",
+                  "args": [
+                    {
+                      "$type": "member",
+                      "target": {
+                        "$type": "ident",
+                        "name": "req"
+                      },
+                      "member": "attachments"
+                    }
+                  ]
+                },
+                "setAdd": false
+              },
+              {
+                "$type": "emit",
+                "msgType": "ReviewRequest",
+                "args": [
+                  {
+                    "$type": "member",
+                    "target": {
+                      "$type": "ident",
+                      "name": "req"
+                    },
+                    "member": "case_id"
+                  },
+                  {
+                    "$type": "member",
+                    "target": {
+                      "$type": "ident",
+                      "name": "req"
+                    },
+                    "member": "document"
+                  },
+                  {
+                    "$type": "member",
+                    "target": {
+                      "$type": "ident",
+                      "name": "req"
+                    },
+                    "member": "attachments"
+                  }
+                ],
+                "targets": [
+                  "DocumentReviewer"
+                ]
+              }
+            ],
+            "handlerKind": "message",
+            "isReentrant": false
+          },
+          {
+            "paramName": "res",
+            "msgType": "ReviewCompleted",
+            "allowedSources": [
+              "DocumentReviewer"
+            ],
+            "body": [
+              {
+                "$type": "require",
+                "condition": {
+                  "$type": "binary",
+                  "op": "==",
+                  "left": {
+                    "$type": "member",
+                    "target": {
+                      "$type": "ident",
+                      "name": "res"
+                    },
+                    "member": "document_sha"
+                  },
+                  "right": {
+                    "$type": "ident",
+                    "name": "doc_sha"
+                  }
+                }
+              },
+              {
+                "$type": "assign",
+                "targetField": "completed",
+                "value": {
+                  "$type": "lit",
+                  "value": true
+                },
+                "setAdd": false
+              },
+              {
+                "$type": "emit",
+                "msgType": "ReviewCompleted",
+                "args": [
+                  {
+                    "$type": "member",
+                    "target": {
+                      "$type": "ident",
+                      "name": "res"
+                    },
+                    "member": "case_id"
+                  },
+                  {
+                    "$type": "member",
+                    "target": {
+                      "$type": "ident",
+                      "name": "res"
+                    },
+                    "member": "document_sha"
+                  },
+                  {
+                    "$type": "member",
+                    "target": {
+                      "$type": "ident",
+                      "name": "res"
+                    },
+                    "member": "summary"
+                  },
+                  {
+                    "$type": "member",
+                    "target": {
+                      "$type": "ident",
+                      "name": "res"
+                    },
+                    "member": "report"
+                  }
+                ],
+                "targets": [
+                  "External"
+                ]
+              }
+            ],
+            "handlerKind": "message",
+            "isReentrant": false
+          }
+        ],
+        "isStateless": false,
+        "isReentrant": false
+      }
+    ],
+    "agents": [
+      {
+        "name": "DocumentReviewer",
+        "modelTier": "doc-llm",
+        "maxTurns": 6,
+        "memoryGroups": [],
+        "tools": [],
+        "decisions": [],
+        "receives": [
+          "ReviewRequest"
+        ],
+        "emits": [
+          {
+            "msgType": "ReviewCompleted",
+            "targets": [
+              "IntakeActor"
+            ]
+          }
+        ],
+        "escalatesToRole": "ComplianceOfficer",
+        "directive": "You review attached business documents and supporting files.\n      1. Inspect the attached primary document and all supporting attachments.\n      2. Call \u0060create_file\u0060 with filename \u0022review-report.md\u0022, media_type \u0022text/markdown\u0022,\n         and a concise Markdown report summarizing the vendor, line items, total, and attachments inspected.\n      3. Call \u0060emit_ReviewCompleted_to_IntakeActor\u0060 with:\n         - case_id: the inbound case_id\n         - document_sha: the exact sha256 of the inbound \u0060document\u0060\n         - summary: one concise sentence summarizing your findings\n         - report: the \u0060id\u0060 returned by \u0060create_file\u0060",
+        "privateMemories": [],
+        "threadByField": null,
+        "maxTokens": null,
+        "skills": []
+      }
+    ],
+    "policies": [],
+    "verifications": [
+      {
+        "name": "DeskSafety",
+        "bounds": {
+          "Id": [
+            "CASE-1"
+          ],
+          "MaxMailboxes": [
+            4
+          ],
+          "MaxAgentSteps": [
+            1
+          ]
+        },
+        "externalEmits": [
+          {
+            "externalName": "External",
+            "msgType": "ReviewRequest",
+            "targetActor": "IntakeActor"
+          }
+        ],
+        "invariants": [
+          {
+            "name": "NonNegativeAttachments",
+            "quantifierVar": "c",
+            "targetCollection": "IntakeActor",
+            "predicate": {
+              "$type": "binary",
+              "op": "\u003E=",
+              "left": {
+                "$type": "member",
+                "target": {
+                  "$type": "ident",
+                  "name": "c"
+                },
+                "member": "attachment_count"
+              },
+              "right": {
+                "$type": "lit",
+                "value": 0
+              }
+            }
+          }
+        ],
+        "temporals": []
+      }
+    ],
+    "externFns": [],
+    "skills": [],
+    "imports": [],
+    "learnDecls": null,
+    "budgetDecls": null,
+    "domainDecls": null,
+    "worldDecls": null,
+    "migrateDecls": null,
+    "roleTasks": null
+  },
+  "rawSource": "org DocumentReviewDesk version \u00221.0.0\u0022 {\n  msg ReviewRequest(case_id: Id, document: File, attachments: List\u003CFile\u003E)\n  msg ReviewCompleted(case_id: Id, document_sha: Hash, summary: Str, report: File)\n\n  role ComplianceOfficer {\n    sla: 4h on_timeout -\u003E expire\n  }\n\n  actor IntakeActor keyed_by(case_id: Id) {\n    state {\n      doc_sha: Hash = \u0022\u0022\n      attachment_count: Int = 0\n      completed: Bool = false\n    }\n\n    on req: ReviewRequest from External {\n      require req.document.size_bytes \u003E 0\n      require req.document.media_type != \u0022\u0022\n      doc_sha = req.document.sha256\n      attachment_count = size(req.attachments)\n      emit ReviewRequest(req.case_id, req.document, req.attachments) -\u003E DocumentReviewer\n    }\n\n    on res: ReviewCompleted from DocumentReviewer {\n      require res.document_sha == doc_sha\n      completed = true\n      emit ReviewCompleted(res.case_id, res.document_sha, res.summary, res.report) -\u003E External\n    }\n  }\n\n  agent DocumentReviewer {\n    harness {\n      model: tier(\u0022doc-llm\u0022)\n      max_turns: 6\n    }\n    receives: [ReviewRequest]\n    emits: [ReviewCompleted -\u003E IntakeActor]\n    escalates_to: ComplianceOfficer\n    directive: \u0022\u0022\u0022\n      You review attached business documents and supporting files.\n      1. Inspect the attached primary document and all supporting attachments.\n      2. Call \u0060create_file\u0060 with filename \u0022review-report.md\u0022, media_type \u0022text/markdown\u0022,\n         and a concise Markdown report summarizing the vendor, line items, total, and attachments inspected.\n      3. Call \u0060emit_ReviewCompleted_to_IntakeActor\u0060 with:\n         - case_id: the inbound case_id\n         - document_sha: the exact sha256 of the inbound \u0060document\u0060\n         - summary: one concise sentence summarizing your findings\n         - report: the \u0060id\u0060 returned by \u0060create_file\u0060\n    \u0022\u0022\u0022\n  }\n\n  verify DeskSafety {\n    bounds {\n      Id: { \u0022CASE-1\u0022 }\n      MaxMailboxes: { 4 }\n      MaxAgentSteps: { 1 }\n    }\n    world_emit External : ReviewRequest -\u003E IntakeActor\n    invariant NonNegativeAttachments: always forall c in IntakeActor: c.attachment_count \u003E= 0\n  }\n}\n"
+}

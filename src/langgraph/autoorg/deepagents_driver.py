@@ -301,6 +301,36 @@ def build_capability_jailed_deep_agent(
     return graph, counters
 
 
+def _to_deepagents_user_content(content: str | list[dict[str, Any]]) -> str | list[dict[str, Any]]:
+    """Normalizes agent_runner multimodal blocks into LangChain-compatible message content."""
+    if isinstance(content, str):
+        return content
+    import base64
+
+    blocks: list[dict[str, Any]] = []
+    for item in content:
+        if not isinstance(item, dict):
+            continue
+        itype = item.get("type")
+        if itype in ("text", "input_text") and item.get("text"):
+            blocks.append({"type": "text", "text": str(item["text"])})
+        elif itype == "file_bytes" and isinstance(item.get("bytes"), (bytes, bytearray)):
+            mt = str(item.get("media_type") or "application/octet-stream")
+            b64 = base64.b64encode(bytes(item["bytes"])).decode("ascii")
+            data_uri = f"data:{mt};base64,{b64}"
+            if mt.startswith("image/"):
+                blocks.append({"type": "image_url", "image_url": {"url": data_uri}})
+            else:
+                blocks.append({"type": "file", "file": {"filename": str(item.get("filename") or "file"), "file_data": data_uri}})
+        elif itype == "input_image" and item.get("image_url"):
+            blocks.append({"type": "image_url", "image_url": {"url": str(item["image_url"])}})
+        elif itype == "input_file" and item.get("file_data"):
+            blocks.append({"type": "file", "file": {"filename": str(item.get("filename") or "file"), "file_data": str(item["file_data"])}})
+        else:
+            blocks.append(item)
+    return blocks or ""
+
+
 def run_deep_agent(
     *,
     agent_name: str,
@@ -313,7 +343,7 @@ def run_deep_agent(
     foundry_api_key: str | None = None,
     instructions: str,
     prior_history: list[dict[str, Any]],
-    user_prompt: str,
+    user_prompt: str | list[dict[str, Any]],
     tool_schemas: list[dict[str, Any]],
     tool_handlers: dict[str, Callable[[dict[str, Any]], str]],
     max_turns: int,
@@ -363,7 +393,7 @@ def run_deep_agent(
         for m in prior_history
         if m.get("role") in ("user", "assistant")
     ]
-    msgs.append({"role": "user", "content": user_prompt})
+    msgs.append({"role": "user", "content": _to_deepagents_user_content(user_prompt)})
     input_len = len(msgs)
 
     _, _, _, _, _, _, GraphRecursionError, _, _ = _import_deepagents()

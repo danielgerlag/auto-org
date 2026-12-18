@@ -5,6 +5,7 @@ import hashlib
 import math
 from typing import Any
 
+from .file_store import OrgFile, is_file_list_type, is_file_type
 from .ingress_inbox import encode_length_prefixed
 
 RESPONSE_HASH_DOMAIN = "autoorg.role_task_response.v1"
@@ -71,6 +72,21 @@ def _coerce_field(rf: dict[str, Any], value: Any, enums: dict[str, list[str]]) -
         if isinstance(value, str):
             return True, value, ""
         return False, None, f"Response field '{name}' must be a Str."
+    if is_file_type(ftype):
+        parsed, ferr = OrgFile.try_from_obj(value)
+        if parsed is not None:
+            return True, parsed.to_dict(), ""
+        return False, None, f"Response field '{name}' must be a valid File ({ferr})."
+    if is_file_list_type(ftype):
+        if not isinstance(value, (list, tuple)):
+            return False, None, f"Response field '{name}' must be a List<File>."
+        out_list: list[dict[str, Any]] = []
+        for item in value:
+            parsed, ferr = OrgFile.try_from_obj(item)
+            if parsed is None:
+                return False, None, f"Response field '{name}' contains an invalid File ({ferr})."
+            out_list.append(parsed.to_dict())
+        return True, out_list, ""
     if ftype in enums:
         if isinstance(value, str) and value in enums[ftype]:
             return True, value, ""
@@ -119,7 +135,29 @@ def _format_canonical_float(d: float) -> str:
     return s
 
 
+def _encode_file(parsed: OrgFile) -> str:
+    return "file:" + encode_length_prefixed(
+        parsed.id,
+        parsed.sha256,
+        parsed.media_type,
+        parsed.filename,
+        str(int(parsed.size_bytes)),
+    )
+
+
 def _encode_typed_value(ftype: str, val: Any) -> str:
+    if is_file_type(ftype):
+        parsed, _ = OrgFile.try_from_obj(val)
+        if parsed is not None:
+            return _encode_file(parsed)
+        return "file:null"
+    if is_file_list_type(ftype) and isinstance(val, (list, tuple)):
+        items: list[str] = []
+        for item in val:
+            parsed, _ = OrgFile.try_from_obj(item)
+            if parsed is not None:
+                items.append(_encode_file(parsed))
+        return "files:" + encode_length_prefixed(*items)
     if ftype == "Bool":
         return "b:true" if bool(val) else "b:false"
     if ftype == "Int":
