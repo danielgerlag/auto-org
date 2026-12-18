@@ -10,13 +10,14 @@ from __future__ import annotations
 import hashlib
 import hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import ipaddress
 import json
 import logging
 import re
 import threading
 import time
 from typing import Any, Callable
-from urllib.parse import parse_qs, unquote
+from urllib.parse import parse_qs, quote, unquote
 from urllib.request import Request, urlopen
 import uuid
 
@@ -39,7 +40,14 @@ from .kernel import (
 from .role_tasks import compute_response_sha256, validate_role_task_response
 from email import policy as email_policy
 from email.parser import BytesParser
-from .file_store import FileStoreError, InMemoryFileStore, is_file_list_type
+from .file_store import (
+    FileStoreError,
+    InMemoryFileStore,
+    compute_sha256_hex,
+    is_file_list_type,
+    normalize_media_type,
+    sanitize_filename,
+)
 from .value_types import OrgValueTypeError, to_json_value
 
 MAX_BODY_BYTES = 1024 * 1024  # 1 MiB
@@ -48,6 +56,20 @@ _log = logging.getLogger(__name__)
 
 def _encode_length_prefixed(*fields: str) -> str:
     return ";".join(f"{len(f.encode('utf-8'))}:{f}" for f in fields)
+
+
+def _is_loopback_host(host: str | None) -> bool:
+    if not host or not host.strip():
+        return False
+    value = host.strip()
+    if value.lower() == "localhost":
+        return True
+    if value.startswith("[") and value.endswith("]"):
+        value = value[1:-1]
+    try:
+        return ipaddress.ip_address(value).is_loopback
+    except ValueError:
+        return False
 
 
 # Mirrors .NET long.TryParse(NumberStyles.AllowLeadingSign, InvariantCulture).
@@ -289,6 +311,28 @@ class SignedRoleTaskVerifier:
             return False
         expected = SignedRoleTaskVerifier.compute_webhook_signature(secret, raw_body)
         return hmac.compare_digest(expected, header_value.strip().lower())
+
+    @staticmethod
+    def compute_multipart_signing_body(
+        raw_envelope_json: bytes | str,
+        attachments: list[tuple[str, str, str, int, str]],
+    ) -> bytes:
+        """Canonical signing and deduplication body for multipart/form-data ingress (matches .NET bit-for-bit)."""
+        env_text = raw_envelope_json.decode("utf-8") if isinstance(raw_envelope_json, (bytes, bytearray)) else str(raw_envelope_json)
+        if not attachments:
+            return env_text.encode("utf-8")
+        parts: list[str] = ["autoorg.multipart_ingress.v1", env_text]
+        for field_name, filename, media_type, size_bytes, digest in attachments:
+            parts.append(
+                _encode_length_prefixed(
+                    field_name,
+                    sanitize_filename(filename),
+                    normalize_media_type(media_type),
+                    str(int(size_bytes)),
+                    digest.lower(),
+                )
+            )
+        return _encode_length_prefixed(*parts).encode("utf-8")
 
     @staticmethod
     def compute_ingress_signature(
@@ -604,6 +648,7 @@ class OrgHttpIngressServer:
         self.notify_webhook_url = notify_webhook_url
         self.card_format = card_format
         self.admin_token = admin_token
+        self._is_loopback = _is_loopback_host(host)
         self.cluster_secret = cluster_secret.strip() if isinstance(cluster_secret, str) and cluster_secret.strip() else None
         self.pod_id = pod_id or f"{host}:{port}"
         self._allowed_senders = set(allowed_external_senders) if allowed_external_senders is not None else None
@@ -967,7 +1012,7 @@ class OrgHttpIngressServer:
             def _files_auth_ok(self) -> bool:
                 if parent.admin_token:
                     return self._admin_ok()
-                return True
+                return parent._is_loopback
 
             def _handle_file_upload(self, route_prefix: str, query: str) -> None:
                 if not self._files_auth_ok():
@@ -1020,7 +1065,11 @@ class OrgHttpIngressServer:
                 self.send_header("ETag", f'"{desc.sha256}"')
                 self.send_header("X-Content-Type-Options", "nosniff")
                 dl_name = desc.filename or desc.id
-                self.send_header("Content-Disposition", f'attachment; filename="{dl_name}"')
+                ascii_fallback = "".join(c if 32 <= ord(c) < 127 and c not in ('"', "\\", ";") else "_" for c in dl_name) or desc.id
+                self.send_header(
+                    "Content-Disposition",
+                    f"attachment; filename=\"{ascii_fallback}\"; filename*=UTF-8''{quote(dl_name, safe='')}",
+                )
                 self.send_header("Content-Length", str(len(data)))
                 self.end_headers()
                 self.wfile.write(data)
@@ -1250,10 +1299,16 @@ class OrgHttpIngressServer:
                                     env_bytes = data
                                 else:
                                     pending_file_parts.append((name, filename, part_ctype, data))
-                            sig_raw = env_bytes
+                            manifest = [
+                                (n, fn, ct, len(d), compute_sha256_hex(d))
+                                for n, fn, ct, d in pending_file_parts
+                            ]
+                            sig_raw = SignedRoleTaskVerifier.compute_multipart_signing_body(env_bytes, manifest)
+                        else:
+                            env_bytes = raw
 
                         try:
-                            parsed_body = json.loads(sig_raw.decode("utf-8"))
+                            parsed_body = json.loads(env_bytes.decode("utf-8"))
                         except Exception:
                             parsed_body = None
 

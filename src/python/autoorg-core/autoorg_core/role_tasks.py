@@ -135,19 +135,29 @@ def _format_canonical_float(d: float) -> str:
     return s
 
 
+def _encode_file(parsed: OrgFile) -> str:
+    return "file:" + encode_length_prefixed(
+        parsed.id,
+        parsed.sha256,
+        parsed.media_type,
+        parsed.filename,
+        str(int(parsed.size_bytes)),
+    )
+
+
 def _encode_typed_value(ftype: str, val: Any) -> str:
     if is_file_type(ftype):
         parsed, _ = OrgFile.try_from_obj(val)
         if parsed is not None:
-            return f"file:{parsed.id}:{parsed.sha256}:{parsed.media_type}:{int(parsed.size_bytes)}"
+            return _encode_file(parsed)
         return "file:null"
     if is_file_list_type(ftype) and isinstance(val, (list, tuple)):
         items: list[str] = []
         for item in val:
             parsed, _ = OrgFile.try_from_obj(item)
             if parsed is not None:
-                items.append(f"{parsed.id}:{parsed.sha256}:{parsed.media_type}:{int(parsed.size_bytes)}")
-        return "files:" + ",".join(items)
+                items.append(_encode_file(parsed))
+        return "files:" + encode_length_prefixed(*items)
     if ftype == "Bool":
         return "b:true" if bool(val) else "b:false"
     if ftype == "Int":

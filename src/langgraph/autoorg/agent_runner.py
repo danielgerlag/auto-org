@@ -1373,7 +1373,7 @@ class LangGraphAgentRunner:
                     github_copilot_settings=self._github_copilot_settings,
                     instructions=instructions,
                     prior_history=list(loaded_prior or []),
-                    user_prompt=user_prompt,
+                    user_prompt=user_content,
                     tool_schemas=tool_schemas,
                     tool_handlers=tool_handlers,
                     on_tool_error=_on_deep_tool_error,

@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 
@@ -162,6 +163,22 @@ def test_python_http_ingress_files_and_multipart(tmp_path: Path):
             assert dl.headers.get("Content-Type") == "application/pdf"
             assert dl.read() == pdf
 
+        # 1b. Unicode filename upload & download uses RFC 5987 filename* without UnicodeEncodeError
+        uni_req = urllib.request.Request(
+            f"{base}/v1/files?filename={urllib.parse.quote('請求書.pdf')}",
+            data=b"%PDF-unicode",
+            headers={"Content-Type": "application/pdf"},
+            method="POST",
+        )
+        with urllib.request.urlopen(uni_req) as uresp:
+            assert uresp.status == 201
+            udesc = json.loads(uresp.read().decode("utf-8"))
+        assert udesc["filename"] == "請求書.pdf"
+        with urllib.request.urlopen(f"{base}/v1/files/{udesc['id']}") as udl:
+            assert udl.status == 200
+            assert udl.read() == b"%PDF-unicode"
+            assert "filename*=UTF-8''" in (udl.headers.get("Content-Disposition") or "")
+
         # 2. Multipart convenience ingress on POST /v1/ingress/EchoActor/UploadDocs
         boundary = f"----aorg-{uuid.uuid4().hex}"
         env_json = json.dumps({"correlationId": "c-mp", "payload": {"req_id": "r1"}}).encode("utf-8")
@@ -248,7 +265,24 @@ def test_role_task_file_validation_and_compaction_safety():
     f = OrgFile("file_sig", "b" + "1" * 63, "application/pdf", 2048, "signed.pdf").to_dict()
     ok, coerced, err = validate_role_task_response(ir, task, {"approved": True, "signed_pdf": f, "exhibits": [f]})
     assert ok and not err
-    assert len(compute_response_sha256(task, coerced)) == 64
+    h1 = compute_response_sha256(task, coerced)
+    assert len(h1) == 64
+
+    # Changing filename or shifting ':' between id and sha256 changes the length-prefixed digest
+    f_renamed = OrgFile("file_sig", "b" + "1" * 63, "application/pdf", 2048, "other.pdf").to_dict()
+    _, coerced_r, _ = validate_role_task_response(ir, task, {"approved": True, "signed_pdf": f_renamed, "exhibits": [f_renamed]})
+    assert compute_response_sha256(task, coerced_r) != h1
+
+    f_shifted = OrgFile("file_sig:b", "1" * 63, "application/pdf", 2048, "signed.pdf").to_dict()
+    _, coerced_s, _ = validate_role_task_response(ir, task, {"approved": True, "signed_pdf": f_shifted, "exhibits": [f_shifted]})
+    assert compute_response_sha256(task, coerced_s) != h1
+
+    # Non-loopback host requires admin_token; multipart signing binds attachment bytes & metadata
+    from autoorg_core.ingress import SignedRoleTaskVerifier, _is_loopback_host
+    assert _is_loopback_host("127.0.0.1") and _is_loopback_host("localhost") and not _is_loopback_host("0.0.0.0")
+    s1 = SignedRoleTaskVerifier.compute_multipart_signing_body('{"a":1}', [("doc", "a.pdf", "application/pdf", 4, "aa")])
+    s2 = SignedRoleTaskVerifier.compute_multipart_signing_body('{"a":1}', [("doc", "a.pdf", "application/pdf", 4, "bb")])
+    assert s1 != s2
 
     ok_bad, _, _ = validate_role_task_response(ir, task, {"approved": True, "signed_pdf": "nope", "exhibits": []})
     assert not ok_bad

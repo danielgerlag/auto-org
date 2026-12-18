@@ -219,6 +219,20 @@ public sealed class AorgContractsGenerator : IIncrementalGenerator
                     else if (t == "}") depth--;
                 }
             }
+            string ReadType()
+            {
+                var pt = Next();
+                while (Peek() == ".") { Next(); pt += "." + Next(); }
+                if (Peek() == "<")
+                {
+                    Next();
+                    var inner = ReadType();
+                    if (Peek() == ">") Next();
+                    pt = $"{pt}<{inner}>";
+                }
+                if (Peek() == "?") { Next(); pt += "?"; }
+                return pt;
+            }
             List<(string, string)> ReadParams()
             {
                 var list = new List<(string, string)>();
@@ -231,9 +245,7 @@ public sealed class AorgContractsGenerator : IIncrementalGenerator
                     if (Peek() == ":")
                     {
                         Next();
-                        pt = Next();
-                        if (Peek() == "<") { Next(); var inner = Next(); if (Peek() == ">") Next(); pt = $"{pt}<{inner}>"; }
-                        if (Peek() == "?") { Next(); pt += "?"; }
+                        pt = ReadType();
                     }
                     list.Add((pn, pt));
                     if (Peek() == ",") Next();
@@ -298,7 +310,7 @@ public sealed class AorgContractsGenerator : IIncrementalGenerator
                                     var opN = Next();
                                     var opP = ReadParams();
                                     var ret = "Str";
-                                    if (Peek() == "->") { Next(); ret = Next(); }
+                                    if (Peek() == "->") { Next(); ret = ReadType(); }
                                     ops.Add((opN, opP, ret));
                                 }
                                 else if (item == "ops")
@@ -331,7 +343,7 @@ public sealed class AorgContractsGenerator : IIncrementalGenerator
                         var fnName = Next();
                         var fnParams = ReadParams();
                         var fnRet = "Str";
-                        if (Peek() == "->") { Next(); fnRet = Next(); }
+                        if (Peek() == "->") { Next(); fnRet = ReadType(); }
                         if (Peek() == "ensures")
                         {
                             Next();

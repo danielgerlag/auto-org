@@ -221,6 +221,7 @@ public static class TlaEmitter
         VKind.Fix => floatPairs ? "<<Int, Int>>" : "Int",
         VKind.Str => "Str",
         VKind.Set => "Set(Str)",
+        VKind.Seq => $"Seq({SnowcatVType(t.Element ?? VType.Str, floatPairs)})",
         VKind.Record when t.Fields is not null && t.Fields.Count > 0 =>
             "[" + string.Join(", ", t.Fields.Select(kv => $"{SafeId(kv.Key)}: {SnowcatVType(kv.Value, floatPairs)}")) + "]",
         VKind.Record => "[_empty: Bool]",
@@ -369,7 +370,7 @@ public static class TlaEmitter
     /// </summary>
     private enum VKind { Unknown, Bool, Int, Cents, Fix, Str, Set, Seq, Record }
 
-    private sealed record VType(VKind Kind, IReadOnlyDictionary<string, VType>? Fields = null)
+    private sealed record VType(VKind Kind, IReadOnlyDictionary<string, VType>? Fields = null, VType? Element = null)
     {
         public static readonly VType Unknown = new(VKind.Unknown);
         public static readonly VType Bool = new(VKind.Bool);
@@ -378,7 +379,7 @@ public static class TlaEmitter
         public static readonly VType Fix = new(VKind.Fix);
         public static readonly VType Str = new(VKind.Str);
         public static readonly VType Set = new(VKind.Set);
-        public static readonly VType Seq = new(VKind.Seq);
+        public static VType Seq(VType element) => new(VKind.Seq, Element: element);
         public static readonly VType FileRecord = Record([
             new("id", Str),
             new("sha256", Str),
@@ -2694,7 +2695,9 @@ public static class TlaEmitter
             "Bool" => VType.Bool,
             "File" => VType.FileRecord,
             _ when unwrapped.StartsWith("Set", StringComparison.Ordinal) => VType.Set,
-            _ when unwrapped.StartsWith("List", StringComparison.Ordinal) => VType.Seq,
+            _ when unwrapped.Length > 6 && unwrapped.StartsWith("List<", StringComparison.Ordinal) && unwrapped[^1] == '>'
+                => VType.Seq(TypeOfDecl(unwrapped[5..^1])),
+            _ when unwrapped.StartsWith("List", StringComparison.Ordinal) => VType.Seq(VType.Str),
             _ => VType.Str
         };
     }

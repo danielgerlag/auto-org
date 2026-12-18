@@ -218,12 +218,20 @@ public static class RoleTaskCodec
         return Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(canonical)));
     }
 
+    private static string EncodeFile(OrgFile f)
+        => "file:" + IngressLane.EncodeLengthPrefixed(
+            f.Id,
+            f.Sha256,
+            f.MediaType,
+            f.Filename ?? "",
+            f.SizeBytes.ToString(CultureInfo.InvariantCulture));
+
     private static string EncodeTypedValue(string typeName, object? value)
     {
         if (OrgFile.IsFileType(typeName))
         {
             if (OrgFile.TryFromObject(value, out var f, out _) && f is not null)
-                return $"file:{f.Id}:{f.Sha256}:{f.MediaType}:{f.SizeBytes.ToString(CultureInfo.InvariantCulture)}";
+                return EncodeFile(f);
             return "file:null";
         }
         if (OrgFile.IsFileListType(typeName) && value is System.Collections.IEnumerable seq and not string)
@@ -232,9 +240,9 @@ public static class RoleTaskCodec
             foreach (var item in seq)
             {
                 if (OrgFile.TryFromObject(item, out var f, out _) && f is not null)
-                    items.Add($"{f.Id}:{f.Sha256}:{f.MediaType}:{f.SizeBytes.ToString(CultureInfo.InvariantCulture)}");
+                    items.Add(EncodeFile(f));
             }
-            return "files:" + string.Join(",", items);
+            return "files:" + IngressLane.EncodeLengthPrefixed(items.ToArray());
         }
         return typeName switch
         {

@@ -144,6 +144,7 @@ internal static class FilesHttp
         RaiseRequestBodyLimit(ctx, ServerSecurityPolicy.MaxIngressBodyBytes + Math.Min(files.MaxBytes, 256L * 1024 * 1024) * 4);
         var uploadedIds = new List<string>();
         var filesByField = new Dictionary<string, List<OrgFile>>(StringComparer.Ordinal);
+        var attachmentManifest = new List<(string FieldName, string Filename, string MediaType, long SizeBytes, string Sha256)>();
         string? rawEnvelope = null;
 
         try
@@ -182,6 +183,7 @@ internal static class FilesHttp
                         : section.ContentType;
                     var stored = await files.PutAsync(scope, section.Body, mediaType, filename, ct).ConfigureAwait(false);
                     uploadedIds.Add(stored.Id);
+                    attachmentManifest.Add((name, stored.Filename ?? "", stored.MediaType, stored.SizeBytes, stored.Sha256));
                     if (!filesByField.TryGetValue(name, out var list))
                         filesByField[name] = list = [];
                     list.Add(stored);
@@ -198,12 +200,18 @@ internal static class FilesHttp
             await CleanupAsync(files, scope, uploadedIds).ConfigureAwait(false);
             return (null, Results.Json(new { ok = false, error = $"Malformed multipart request: {ex.Message}" }, statusCode: 400));
         }
+        catch
+        {
+            await CleanupAsync(files, scope, uploadedIds).ConfigureAwait(false);
+            throw;
+        }
 
         rawEnvelope ??= "{}";
+        var signedBody = SignedRoleTaskVerifier.ComputeMultipartSigningBody(rawEnvelope, attachmentManifest);
         if (!ServerJsonHelpers.TryParseJsonObject(rawEnvelope, out var envObj, out var envErr))
         {
             await CleanupAsync(files, scope, uploadedIds).ConfigureAwait(false);
-            if (!security.VerifyIngress(ctx, rawEnvelope, out var authErr))
+            if (!security.VerifyIngress(ctx, signedBody, out var authErr))
                 return (null, Results.Json(new { ok = false, error = authErr }, statusCode: 401));
             return (null, Results.Json(new { ok = false, error = envErr }, statusCode: 400));
         }
@@ -237,7 +245,7 @@ internal static class FilesHttp
             }
         }
 
-        return (new ParsedIngressBody(rawEnvelope, envObj!, mergedPayload, uploadedIds), null);
+        return (new ParsedIngressBody(signedBody, envObj!, mergedPayload, uploadedIds), null);
     }
 
     public static async Task CleanupAsync(IFileStore files, string scope, IReadOnlyList<string> fileIds)

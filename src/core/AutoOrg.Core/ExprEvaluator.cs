@@ -71,16 +71,18 @@ public static class ExprEvaluator
                     {
                         null or "" => true,
                         string => false,
+                        System.Collections.IDictionary or IReadOnlyDictionary<string, object?> or OrgFile => false,
                         IEnumerable<string> s => !s.Any(),
-                        System.Collections.ICollection col => col.Count == 0,
+                        System.Collections.IList list => list.Count == 0,
                         _ => false
                     },
                     "non_empty" or "not_empty" => args.Count > 0 && args[0] switch
                     {
                         null or "" => false,
                         string => true,
+                        System.Collections.IDictionary or IReadOnlyDictionary<string, object?> or OrgFile => true,
                         IEnumerable<string> s2 => s2.Any(),
-                        System.Collections.ICollection col => col.Count > 0,
+                        System.Collections.IList list => list.Count > 0,
                         _ => true
                     },
                     "size" or "len" or "count" when args.Count == 1 => args[0] switch
@@ -88,7 +90,8 @@ public static class ExprEvaluator
                         ICollection<string> c => c.Count,
                         IEnumerable<string> e => e.Count(),
                         string str => str.Length,
-                        System.Collections.ICollection col => col.Count,
+                        System.Collections.IDictionary or IReadOnlyDictionary<string, object?> or OrgFile => 0,
+                        System.Collections.IList list => list.Count,
                         null => 0,
                         _ => 0
                     },

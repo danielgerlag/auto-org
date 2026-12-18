@@ -248,6 +248,33 @@ public sealed class SignedRoleTaskVerifier
     }
 
     public const string IngressEnvelopeIdDomain = "autoorg.ingress_env.v1";
+    public const string MultipartIngressDomain = "autoorg.multipart_ingress.v1";
+
+    /// <summary>
+    /// Canonical signing and deduplication body for <c>multipart/form-data</c> ingress: binds the JSON
+    /// <c>envelope</c> part together with every attachment's field name, filename, media type, byte length,
+    /// and content SHA-256 (matching Python <c>SignedRoleTaskVerifier.compute_multipart_signing_body</c>).
+    /// </summary>
+    public static string ComputeMultipartSigningBody(
+        string rawEnvelopeJson,
+        IReadOnlyList<(string FieldName, string Filename, string MediaType, long SizeBytes, string Sha256)> attachments)
+    {
+        if (attachments.Count == 0) return rawEnvelopeJson;
+        var parts = new string[2 + attachments.Count];
+        parts[0] = MultipartIngressDomain;
+        parts[1] = rawEnvelopeJson;
+        for (int i = 0; i < attachments.Count; i++)
+        {
+            var a = attachments[i];
+            parts[2 + i] = EncodeLengthPrefixed(
+                a.FieldName,
+                OrgFile.SanitizeFilename(a.Filename),
+                OrgFile.NormalizeMediaType(a.MediaType),
+                a.SizeBytes.ToString(CultureInfo.InvariantCulture),
+                a.Sha256.ToLowerInvariant());
+        }
+        return EncodeLengthPrefixed(parts);
+    }
 
     public static string DeriveIngressEnvelopeId(
         string scope,

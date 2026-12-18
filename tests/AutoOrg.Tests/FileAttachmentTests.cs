@@ -124,12 +124,66 @@ public sealed class FileAttachmentTests
         var ind = InductiveInvariantProver.Prove(spec);
         Assert.False(ind.Passed);
 
-        // TLA+ emitter handles File / List<File> record domains cleanly and uses Len() (not Cardinality()) on List<File>
+        // TLA+ emitter handles File / List<File> record domains cleanly, uses Len() on List<File>, and emits Snowcat Seq(...) annotations
         var tla = TlaEmitter.EmitTlaModule(spec, spec.Verifications[0]);
         Assert.Contains("sha256 |->", tla);
         Assert.Contains("media_type |->", tla);
         Assert.Contains("Len(", tla);
         Assert.DoesNotContain("Cardinality(m.attachments)", tla);
+        var snowcat = TlaEmitter.EmitTlaModule(spec, spec.Verifications[0], snowcatTyped: true);
+        Assert.Contains("Seq([id: Str, sha256: Str, media_type: Str, filename: Str, size_bytes: Int])", snowcat);
+
+        // ExprEvaluator.size(File) returns 0 (matching Python kernel.py and TLA+ VKind.Record)
+        var docVal = OrgFile.Synthetic(1);
+        var env = new Dictionary<string, object?> { ["doc"] = docVal, ["docs"] = new List<object?> { docVal } };
+        Assert.Equal(0, ExprEvaluator.Evaluate(AorgParser.ParseExpression("size(doc)"), env));
+        Assert.Equal(false, ExprEvaluator.Evaluate(AorgParser.ParseExpression("is_empty(doc)"), env));
+        Assert.Equal(1, ExprEvaluator.Evaluate(AorgParser.ParseExpression("size(docs)"), env));
+    }
+
+    [OrgToolContract("TypedFileTool")]
+    private interface ITypedFileTool
+    {
+        [OrgToolOp("inspect")]
+        Task<OrgFile> InspectAsync(OrgCallContext ctx, OrgFile doc, IReadOnlyList<OrgFile> extras, CancellationToken ct = default);
+    }
+
+    private sealed class TypedFileToolImpl : ITypedFileTool
+    {
+        public OrgFile? SeenDoc { get; private set; }
+        public IReadOnlyList<OrgFile>? SeenExtras { get; private set; }
+        public Task<OrgFile> InspectAsync(OrgCallContext ctx, OrgFile doc, IReadOnlyList<OrgFile> extras, CancellationToken ct = default)
+        {
+            SeenDoc = doc;
+            SeenExtras = extras;
+            return Task.FromResult(doc);
+        }
+    }
+
+    [Fact]
+    public async Task TypedContractBridge_Coerces_OrgFile_And_FileList_And_MultipartSigningBindsAttachments()
+    {
+        var impl = new TypedFileToolImpl();
+        var adapter = TypedContractBridge.AdaptTool<ITypedFileTool>(impl);
+        var f = new OrgFile("file_bridge", "c".PadRight(64, '2'), "application/pdf", 512, "bridge.pdf");
+        var res = await adapter.InvokeAsync("inspect", new OrgCallContext("corr-1", "ActorA"), new Dictionary<string, object?>
+        {
+            ["doc"] = f.ToDictionary(),
+            ["extras"] = new List<object?> { f.ToDictionary() }
+        });
+        Assert.Equal(f, res);
+        Assert.Equal(f, impl.SeenDoc);
+        Assert.Single(impl.SeenExtras!);
+
+        // Multipart signing body must change if attachment bytes, filename, media type, or field name changes
+        var envJson = "{\"payload\":{\"id\":\"1\"}}";
+        var b1 = SignedRoleTaskVerifier.ComputeMultipartSigningBody(envJson, [("document", "a.pdf", "application/pdf", 10, "aa")]);
+        var b2 = SignedRoleTaskVerifier.ComputeMultipartSigningBody(envJson, [("document", "a.pdf", "application/pdf", 10, "bb")]);
+        var b3 = SignedRoleTaskVerifier.ComputeMultipartSigningBody(envJson, [("document", "b.pdf", "application/pdf", 10, "aa")]);
+        var b4 = SignedRoleTaskVerifier.ComputeMultipartSigningBody(envJson, [("other", "a.pdf", "application/pdf", 10, "aa")]);
+        Assert.NotEqual(b1, b2);
+        Assert.NotEqual(b1, b3);
+        Assert.NotEqual(b1, b4);
     }
 
     [Fact]
@@ -165,6 +219,25 @@ public sealed class FileAttachmentTests
         Assert.True(ok, err);
         var sha = RoleTaskCodec.ComputeResponseSha256(task, coerced);
         Assert.Equal(64, sha.Length);
+
+        // Changing filename or shifting ':' between id/sha256 must change the canonical digest
+        var fRenamed = f with { Filename = "other.pdf" };
+        RoleTaskCodec.TryValidateResponse(spec, task, new Dictionary<string, object?>
+        {
+            ["approved"] = true,
+            ["signed_pdf"] = fRenamed.ToDictionary(),
+            ["exhibits"] = new List<object?> { fRenamed.ToDictionary() }
+        }, out var coercedRenamed, out _);
+        Assert.NotEqual(sha, RoleTaskCodec.ComputeResponseSha256(task, coercedRenamed));
+
+        var fShifted = new OrgFile("file_sig:b", "1".PadRight(63, '1'), "application/pdf", 2048, "badname.pdf");
+        RoleTaskCodec.TryValidateResponse(spec, task, new Dictionary<string, object?>
+        {
+            ["approved"] = true,
+            ["signed_pdf"] = fShifted.ToDictionary(),
+            ["exhibits"] = new List<object?> { fShifted.ToDictionary() }
+        }, out var coercedShifted, out _);
+        Assert.NotEqual(sha, RoleTaskCodec.ComputeResponseSha256(task, coercedShifted));
 
         var bad = RoleTaskCodec.TryValidateResponse(spec, task, new Dictionary<string, object?>
         {
