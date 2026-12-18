@@ -19,6 +19,7 @@ public static class AorgCliRunner
     private static readonly Dictionary<string, string> CommandUsage = new(StringComparer.OrdinalIgnoreCase)
     {
         ["verify"] = "aorg verify <spec.aorg> [--emit-tla <dir>] [--emit-test <dir>] [--backend bfs|tlc|apalache|z3|induction] [--fail-on-vacuity] [--show-domains] [--trace-json <file>] [--mutate]\n  Run static/taint analysis, tunable interval proofs, assume-guarantee domain composition, and model checking.\n  --emit-test writes invariant and one-shot eventually counterexamples as <Org>_<Verify>.replay.json plus an xUnit test that replays them against the runtime.\n  `--backend induction` adds unbounded SMT proofs (see `aorg prove`).\n  Counterexamples show each step's guards, state diff, and `.aorg` source line; `--trace-json` writes the structured trace; `--mutate` runs `aorg mutate`.",
+        ["report"] = ReportCommand.Usage,
         ["prove"] = ProveCommand.Usage,
         ["discover"] = DiscoverCommand.Usage,
         ["mutate"] = "aorg mutate <spec.aorg> [--verify <Name>] [--operators <op,op,...>] [--max-mutants N] [--max-states N] [--json] [--allow-survivors]\n  Test guards, decisions, approvals and committed actions against unchanged verify blocks.\n  Exits 1 for incomplete runs or surviving mutants (unless --allow-survivors).\n  Operators: " + string.Join(", ", SpecMutator.AllOperators),
@@ -101,6 +102,7 @@ public static class AorgCliRunner
             int exitCode = cmd switch
             {
                 "verify" => await CmdVerifyAsync(rest, stdout, stderr, theme, errTheme),
+                "report" => ReportCommand.Run(rest, stdout, stderr, theme, errTheme),
                 "prove" or "discover" => CmdProof(cmd, rest, stdout, stderr, theme, errTheme, jsonFlag),
                 "mutate" => AorgMutateCommand.Run(rest, stdout, stderr, theme, errTheme),
                 "build" => await CmdBuildAsync(rest, stdout, stderr, theme, errTheme),
@@ -173,6 +175,8 @@ public static class AorgCliRunner
         w.WriteLine();
         w.WriteLine(t.Bold("Verify & Build"));
         w.WriteLine(Cmd("verify", "<spec.aorg> [--emit-tla <dir>] [--emit-test <dir>] [--backend bfs|tlc|apalache|z3|induction] [--trace-json <file>] [--mutate]"));
+        w.WriteLine(Cmd("report", "[path|glob]... [--out <dir>] [--json [file]] [--sarif <file>] [--markdown <file>] [--mutate] [--expected-fail <glob>]"));
+        w.WriteLine("      Verify all matching specs and emit a CI report (JSON, SARIF 2.1.0, Markdown summary, and static HTML dashboard).");
         w.WriteLine(Cmd("mutate", "<spec.aorg> [--verify <Name>] [--operators <ops>] [--json] [--allow-survivors]"));
         w.WriteLine("      Static/taint checks, tunable interval proofs, domain composition, and model checking.");
         w.WriteLine(Cmd("prove", "<spec.aorg> [--depth N] [--no-strengthen] [--learn-clauses] [--propose-cmd \"<cmd>\"] [--json]"));

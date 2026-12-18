@@ -118,7 +118,8 @@ export default defineConfig({
           { text: 'Bounded Model Checking & Testing', link: '/verification/model-checking' },
           { text: 'Unbounded Proofs (aorg prove)', link: '/verification/unbounded-proofs' },
           { text: 'Assurance Policies & Certificates', link: '/verification/certificates-and-trust' },
-          { text: 'External Verifiers & Assurance', link: '/verification/external-and-assurance' }
+          { text: 'External Verifiers & Assurance', link: '/verification/external-and-assurance' },
+          { text: 'Examples Verification Dashboard', link: '/dashboard/', target: '_self' }
         ]
       },
       {
