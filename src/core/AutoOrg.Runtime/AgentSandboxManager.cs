@@ -116,8 +116,8 @@ public sealed class AgentSandboxManager : IAsyncDisposable
     {
         var ttl = TimeSpan.FromMinutes(Binding.IdleTtlMinutes);
         var leases = await Provider.ListLeasesAsync(null, ct).ConfigureAwait(false);
-        // Only ask the provider to reap if idle sandboxes exist; guard active turns so in-flight turns are never disrupted.
-        if (leases.All(l => IsTurnActive(l.AgentName, l.ThreadKey)))
+        // Skip provider work only when every known sandbox belongs to an active turn.
+        if (leases.Count > 0 && leases.All(l => IsTurnActive(l.AgentName, l.ThreadKey)))
             return 0;
         return await Provider.ReapIdleAsync(ttl, Binding.SnapshotOnIdle, ct).ConfigureAwait(false);
     }
@@ -128,6 +128,9 @@ public sealed class AgentSandboxManager : IAsyncDisposable
         using var timer = new PeriodicTimer(period);
         try
         {
+            try { await ReapIdleAsync(_reaperCts.Token).ConfigureAwait(false); }
+            catch (OperationCanceledException) { return; }
+            catch { /* best-effort background reaping */ }
             while (await timer.WaitForNextTickAsync(_reaperCts.Token).ConfigureAwait(false))
             {
                 try { await ReapIdleAsync(_reaperCts.Token).ConfigureAwait(false); }
