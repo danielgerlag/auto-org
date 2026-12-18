@@ -29,7 +29,7 @@
     "lsp"
   ],
   "engines": {
-    "vscode": "^1.85.0"
+    "vscode": "^1.95.0"
   },
   "categories": [
     "Programming Languages",
@@ -39,7 +39,9 @@
   "activationEvents": [
     "onLanguage:aorg",
     "onCommand:aorg.openVisualDebugger",
-    "onCommand:aorg.verifyDocument"
+    "onCommand:aorg.verifyDocument",
+    "onCommand:aorg.fixWithCopilot",
+    "onChatParticipant:auto-org.aorg"
   ],
   "main": "./extension.js",
   "contributes": {
@@ -85,6 +87,87 @@
       {
         "command": "aorg.clearTraceHighlight",
         "title": "Auto-Org: Clear Debugger Trace Highlight"
+      },
+      {
+        "command": "aorg.fixWithCopilot",
+        "title": "Auto-Org: Fix Specification with @aorg Copilot",
+        "icon": "$(sparkle)"
+      }
+    ],
+    "chatParticipants": [
+      {
+        "id": "auto-org.aorg",
+        "name": "aorg",
+        "fullName": "Auto-Org (.aorg)",
+        "description": "Author, explain, verify, and fix formally verifiable .aorg specifications using live LSP diagnostics and counterexamples.",
+        "isSticky": true,
+        "commands": [
+          {
+            "name": "new",
+            "description": "Author a new .aorg specification from a plain-English description"
+          },
+          {
+            "name": "fix",
+            "description": "Diagnose and fix parse errors, static firewall issues, SMT failures, or formal verification counterexamples"
+          },
+          {
+            "name": "explain",
+            "description": "Explain the active .aorg specification topology, governance policies, or counterexample trace"
+          },
+          {
+            "name": "verify",
+            "description": "Run static analysis, SMT proofs, and bounded model checking on the active .aorg file"
+          }
+        ]
+      }
+    ],
+    "languageModelTools": [
+      {
+        "name": "aorg_get_authoring_skill",
+        "displayName": "Auto-Org Authoring Skill",
+        "toolReferenceName": "aorgSkill",
+        "canBeReferencedInPrompt": true,
+        "modelDescription": "Returns the authoritative .aorg language grammar, architectural rules, and pitfalls (SKILL.md) before authoring or editing .aorg specifications.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {}
+        }
+      },
+      {
+        "name": "aorg_verify_spec",
+        "displayName": "Verify .aorg Specification",
+        "toolReferenceName": "aorgVerify",
+        "canBeReferencedInPrompt": true,
+        "modelDescription": "Runs aorg static analysis, SMT decision proofs, and bounded formal model checking on a .aorg file via aorg lsp, returning diagnostics, violated invariants, counterexample steps, and permissive guards.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "uri": {
+              "type": "string",
+              "description": "Optional file path or VS Code URI of the .aorg file to verify (defaults to the active .aorg editor)."
+            },
+            "runModelCheck": {
+              "type": "boolean",
+              "description": "Whether to run bounded BFS model checking on verify blocks (default: true)."
+            }
+          }
+        }
+      },
+      {
+        "name": "aorg_get_topology",
+        "displayName": "Inspect .aorg Topology",
+        "toolReferenceName": "aorgTopology",
+        "canBeReferencedInPrompt": true,
+        "modelDescription": "Returns the parsed organization topology (actors, agents, roles, tools, judges, decisions, memories, and message routes) for a .aorg file.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "uri": {
+              "type": "string",
+              "description": "Optional file path or VS Code URI of the .aorg file to inspect (defaults to the active .aorg editor)."
+            }
+          }
+        }
       }
     ],
     "menus": {
@@ -139,6 +222,11 @@
           "type": "boolean",
           "default": true,
           "description": "Show inline formal violation badges, permissive guard hints, and active counterexample step highlights."
+        },
+        "aorg.copilot.enabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "Register the @aorg Copilot Chat participant and Language Model Tools (aorg_get_authoring_skill, aorg_verify_spec, aorg_get_topology)."
         }
       }
     }

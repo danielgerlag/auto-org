@@ -61,6 +61,21 @@ Even without opening the side-by-side graph, the extension surfaces formal metad
 - **Formal line decorations:** Subtle red highlights with end-of-line counterexample values on violated invariants, amber hints on guards that let a counterexample through, and a blue step highlight while stepping through a trace.
 - **Status bar badge:** Shows live formal status (`aorg: Verified (N)` or `aorg: N formal issues`) and opens the Visual Debugger on click.
 
+## GitHub Copilot Integration (`@aorg`)
+
+On VS Code `1.95+` with GitHub Copilot, the extension registers both a **`@aorg` Chat Participant** and **Language Model Tools** backed by the bundled `.aorg` authoring skill (`aorg-author-skill.md`, or workspace `skills/auto-org-author/SKILL.md` when present) and live `aorg lsp` inspection:
+
+- **Chat Participant (`@aorg`):**
+  - `@aorg /new <description>` — Author a new `.aorg` specification using the bundled authoring skill.
+  - `@aorg /fix` — Pull live parse errors, static firewall diagnostics, SMT failures, counterexample steps, and permissive guards from `aorg lsp` to fix the active spec.
+  - `@aorg /explain` — Explain the active spec's topology, governance policies, or why a counterexample violates an invariant.
+  - `@aorg /verify` — Run formal verification on the active file and show a report with a button to open the Visual Debugger.
+- **Language Model Tools (Copilot Agent mode & `#` references):**
+  - `aorg_get_authoring_skill` (`#aorgSkill`) — Returns the `.aorg` grammar, rules, and pitfalls.
+  - `aorg_verify_spec` (`#aorgVerify`) — Runs static analysis, SMT proofs, and bounded BFS model checking via `aorg lsp`.
+  - `aorg_get_topology` (`#aorgTopology`) — Returns the parsed org nodes and message routes.
+- **CodeLens handoff:** Violated `verify` blocks and failed SMT `decision` proofs show a **`Fix with @aorg`** CodeLens that opens Copilot Chat pre-filled with `@aorg /fix`.
+
 ## Commands and Settings
 
 | Command | Purpose |
@@ -70,6 +85,7 @@ Even without opening the side-by-side graph, the extension surfaces formal metad
 | `Auto-Org: Debug Counterexample` | Jump directly into the counterexample stepper for a failing `verify` block. |
 | `Auto-Org: Show Node in Graph` | Open the graph focused on a specific actor, agent, role, tool, or decision. |
 | `Auto-Org: Clear Debugger Trace Highlight` | Remove the active step decoration from the editor. |
+| `Auto-Org: Fix Specification with @aorg Copilot` | Open Copilot Chat pre-filled with `@aorg /fix` for the active file or violated property. |
 
 | Setting | Default | Purpose |
 | :--- | :--- | :--- |
@@ -80,6 +96,7 @@ Even without opening the side-by-side graph, the extension surfaces formal metad
 | `aorg.editor.codeLens` | `true` | Show CodeLens verification status and graph jump links. |
 | `aorg.editor.inlayHints` | `true` | Show inline tool effects, role SLAs, and emit target kinds. |
 | `aorg.editor.formalDecorations` | `true` | Show inline violation, guard, and active debugger step highlights. |
+| `aorg.copilot.enabled` | `true` | Register the `@aorg` Copilot Chat participant and Language Model Tools. |
 
 ## Related Docs
 

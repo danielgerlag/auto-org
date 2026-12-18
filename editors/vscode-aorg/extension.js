@@ -5,6 +5,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { AorgDebuggerPanel } = require('./debuggerPanel');
+const { registerCopilotIntegration } = require('./copilotIntegration');
 
 function resolveLspCommand(configured) {
   if (!configured || configured !== 'aorg') return configured;
@@ -485,6 +486,11 @@ async function activate(context) {
               command: 'aorg.debugCounterexample',
               arguments: [uriStr, v.name]
             }));
+            lenses.push(new vscode.CodeLens(range, {
+              title: '$(sparkle) Fix with @aorg',
+              command: 'aorg.fixWithCopilot',
+              arguments: [uriStr, v.violatedProperty || v.name]
+            }));
           }
         }
 
@@ -498,6 +504,13 @@ async function activate(context) {
             command: 'aorg.focusNodeInGraph',
             arguments: [uriStr, dp.decisionName]
           }));
+          if (!dp.proved) {
+            lenses.push(new vscode.CodeLens(range, {
+              title: '$(sparkle) Fix with @aorg',
+              command: 'aorg.fixWithCopilot',
+              arguments: [uriStr, `${dp.decisionName}.${dp.propertyName}`]
+            }));
+          }
         }
 
         const graphKinds = new Set(['actor', 'agent', 'role', 'tool', 'judge']);
@@ -579,6 +592,13 @@ async function activate(context) {
       }
     }, '.', ':')
   );
+
+  registerCopilotIntegration(context, {
+    inspectUri,
+    getDocState: (uriStr) => docStates.get(uriStr),
+    resolveActiveAorgUri,
+    output
+  });
 
   updateStatusBar(vscode.window.activeTextEditor);
   try {
