@@ -40,7 +40,7 @@ public static class AorgCliRunner
         ["learn"] = "aorg learn <spec.aorg> --trace <flight.jsonl> --labels <eval.jsonl> [--learn <Name>] [--bindings <toml>] [--out <candidate.toml>] [--apply] [--approved-by <Role>]\n  Run bounded counterfactual replay optimization inside proven tunable [min..max] intervals.",
         ["shadow-report"] = "aorg shadow-report <shadow-diff.jsonl> [--json]\n  Summarize primary vs shadow turn divergences, decision deltas, and outbox intent diffs.",
         ["certify"] = "aorg certify (--builtin dotnet | --adapter \"<command>\") [--suite <1-12|id>] [--json]\n  Run the 12-suite, 57-check language-agnostic Runtime Certification Harness (TCK).",
-        ["init"] = "aorg init <dir> --target <foundry|langgraph>\n  Scaffold a clean starter autonomous organization project.",
+        ["init"] = "aorg init <dir> --target <maf|langgraph>\n  Scaffold a clean starter autonomous organization project.",
         ["run"] = "aorg run <spec.aorg> [--bindings <aorg.dev.toml>] [--tools-assembly <path.dll>] [--opt k=v] [--mock-tools] [--auto-approve]\n  Execute scenarios for any .aorg spec in the terminal.",
         ["viz"] = "aorg viz <spec.aorg> [--port 5179] [--bindings <aorg.dev.toml>] [--tools-assembly <path.dll>] [--opt k=v] [--mock-tools]\n  Launch the interactive real-time SVG network visualizer.",
         ["ui"] = UiCommand.Usage,
@@ -225,7 +225,7 @@ public static class AorgCliRunner
         w.WriteLine("      Export golden OrgStepKernel conformance vectors for cross-runtime parity.");
         w.WriteLine();
         w.WriteLine(t.Bold("Author & Tooling"));
-        w.WriteLine(Cmd("init", "<dir> --target <foundry|langgraph>"));
+        w.WriteLine(Cmd("init", "<dir> --target <maf|langgraph>"));
         w.WriteLine("      Scaffold a clean starter autonomous organization project.");
         w.WriteLine(Cmd("fetch", "<spec.aorg> [--update]"));
         w.WriteLine("      Resolve and pin remote `github:` / `https:` imports & skills in `aorg.lock`.");
@@ -1019,9 +1019,14 @@ public static class AorgCliRunner
 
     private static async Task<int> CmdInitAsync(string[] args, TextWriter stdout, TextWriter stderr)
     {
-        if (args.Length < 1) { stderr.WriteLine("Usage: aorg init <dir> --target <foundry|langgraph>"); return 1; }
+        if (args.Length < 1) { stderr.WriteLine("Usage: aorg init <dir> --target <maf|langgraph>"); return 1; }
         var targetDir = args[0];
-        var target = (GetOption(args, "--target") ?? "foundry").ToLowerInvariant();
+        var target = (GetOption(args, "--target") ?? "maf").ToLowerInvariant();
+        if (target is not ("maf" or "langgraph"))
+        {
+            stderr.WriteLine($"Unknown --target '{target}'. Expected 'maf' or 'langgraph'.");
+            return 1;
+        }
         Directory.CreateDirectory(Path.Combine(targetDir, "specs"));
         Directory.CreateDirectory(Path.Combine(targetDir, "bindings"));
 

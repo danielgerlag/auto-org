@@ -16,7 +16,7 @@ const stages: StageInfo[] = [
     id: 0,
     short: '1. Author',
     title: 'Author the spec, libraries, and skills',
-    command: 'aorg init ./my-org --target foundry  |  aorg fetch org.aorg',
+    command: 'aorg init ./my-org --target maf  |  aorg fetch org.aorg',
     artifact: 'org.aorg + libs/*.aorg + aorg.lock',
     summary:
       'Declare messages, agents, deterministic actors, memory groups, human roles, policies, and invariants in one .aorg file. Import reusable tool libraries and pin remote GitHub skills into aorg.lock.',

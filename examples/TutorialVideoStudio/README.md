@@ -30,4 +30,4 @@ dotnet run --project examples/TutorialVideoStudio/maf
 python examples/TutorialVideoStudio/langgraph/app.py
 ```
 
-Open **`http://localhost:8084`**, paste any tutorial/docs URL (e.g. `https://danielgerlag.github.io/auto-org/chatbot-tutorial.html`), set your desired Min/Max duration, answer the Research & Script agents' clarifying questions, approve or revise the scenes, and watch the rendered MP4 right inside the browser!
+Open **`http://localhost:8084`**, paste any tutorial/docs URL (e.g. `https://danielgerlag.github.io/auto-org/live-treasury-bank`), set your desired Min/Max duration, answer the Research & Script agents' clarifying questions, approve or revise the scenes, and watch the rendered MP4 right inside the browser!

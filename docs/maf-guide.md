@@ -277,7 +277,6 @@ system_message_mode = "replace"   # "replace" (default, strictest .aorg control)
 > - `SessionConfig.OnPermissionRequest` fails closed on every unauthorized built-in shell, file read/write, URL, or MCP request unless opted in via `allow_builtin_tools` (for example, `["read", "write", "shell"]`).
 > - `SessionHooks.OnPreToolUse` hard-stops tool loops at the `.aorg` `max_turns` ceiling.
 > - Ambient Copilot CLI skill and config discovery is disabled so `.aorg`'s hash-pinned `SKILL.md` skills (`aorg.lock`) remain the single source of truth.
-> - If all agents in an org use `provider = "copilot_sdk"` and no Foundry judges or embeddings are needed, omit `[foundry].endpoint`.
 
 ```toml
 # System-1 Judge: "native_decisions" (Microsoft-Decision-1.1) or "calibrated_logprobs"
