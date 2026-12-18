@@ -2,12 +2,15 @@ using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Globalization;
 using System.Net;
+using System.Net.Security;
+using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Text.Json;
 using AutoOrg.Core;
 using AutoOrg.Runtime;
 using Docker.DotNet;
 using Docker.DotNet.Models;
+using Docker.DotNet.X509;
 
 namespace AutoOrg.Sandbox.Docker;
 
@@ -34,6 +37,7 @@ public sealed class DockerSandboxProvider : IAgentSandboxProvider
     private readonly SandboxProviderContext _ctx;
     private readonly IDockerClient _docker;
     private readonly bool _ownsClient;
+    private readonly List<IDisposable> _ownedResources = [];
     private readonly string _endpointDescription;
     private readonly ConcurrentDictionary<string, DockerSandbox> _active = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, SemaphoreSlim> _profileBuildLocks = new(StringComparer.Ordinal);
@@ -49,9 +53,82 @@ public sealed class DockerSandboxProvider : IAgentSandboxProvider
         _ctx = ctx;
         var uri = ResolveEndpointUri(ctx.Binding.Options);
         _endpointDescription = uri.ToString().TrimEnd('/');
+        var tlsCreds = BuildTlsCredentials(uri, ctx.Binding.Options, _ownedResources);
         // Disable Docker.DotNet's 100s default HttpClient timeout so per-operation CTS deadlines (up to 600s) control timeouts cleanly.
-        _docker = new DockerClientConfiguration(uri, defaultTimeout: Timeout.InfiniteTimeSpan).CreateClient();
+        _docker = new DockerClientConfiguration(uri, credentials: tlsCreds, defaultTimeout: Timeout.InfiniteTimeSpan).CreateClient();
         _ownsClient = true;
+    }
+
+    internal static Credentials? BuildTlsCredentials(
+        Uri endpoint,
+        IReadOnlyDictionary<string, string>? options,
+        List<IDisposable>? ownedResources = null)
+    {
+        if (!string.Equals(endpoint.Scheme, "https", StringComparison.OrdinalIgnoreCase))
+            return null;
+
+        var certDir = options?.GetValueOrDefault("docker_cert_path")?.Trim();
+        if (string.IsNullOrEmpty(certDir))
+            certDir = Environment.GetEnvironmentVariable("DOCKER_CERT_PATH")?.Trim();
+        if (string.IsNullOrEmpty(certDir))
+        {
+            var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            if (!string.IsNullOrEmpty(home))
+            {
+                var fallback = Path.Combine(home, ".docker");
+                if (Directory.Exists(fallback)) certDir = fallback;
+            }
+        }
+        if (string.IsNullOrEmpty(certDir) || !Directory.Exists(certDir))
+            return null;
+
+        var certPath = Path.Combine(certDir, "cert.pem");
+        var keyPath = Path.Combine(certDir, "key.pem");
+        var caPath = Path.Combine(certDir, "ca.pem");
+        if (!File.Exists(certPath) || !File.Exists(keyPath))
+            return null;
+
+        var pemCert = X509Certificate2.CreateFromPemFile(certPath, keyPath);
+        X509Certificate2 clientCert;
+        if (OperatingSystem.IsWindows())
+        {
+            clientCert = X509CertificateLoader.LoadPkcs12(pemCert.Export(X509ContentType.Pkcs12), null);
+            pemCert.Dispose();
+        }
+        else
+        {
+            clientCert = pemCert;
+        }
+        ownedResources?.Add(clientCert);
+
+        X509Certificate2Collection? caRoots = null;
+        if (File.Exists(caPath))
+        {
+            caRoots = new X509Certificate2Collection();
+            caRoots.ImportFromPemFile(caPath);
+            foreach (var root in caRoots) ownedResources?.Add(root);
+        }
+
+        var creds = new CertificateCredentials(clientCert);
+        if (caRoots is { Count: > 0 })
+        {
+            var roots = caRoots;
+            creds.ServerCertificateValidationCallback = (_, certificate, _, sslPolicyErrors) =>
+            {
+                if (sslPolicyErrors == SslPolicyErrors.None) return true;
+                if ((sslPolicyErrors & ~SslPolicyErrors.RemoteCertificateChainErrors) != 0) return false;
+                if (certificate is null) return false;
+                using var serverCert = new X509Certificate2(certificate);
+                using var chain = new X509Chain();
+                chain.ChainPolicy.TrustMode = X509ChainTrustMode.CustomRootTrust;
+                chain.ChainPolicy.CustomTrustStore.AddRange(roots);
+                chain.ChainPolicy.DisableCertificateDownloads = true;
+                chain.ChainPolicy.RevocationMode = X509RevocationMode.NoCheck;
+                return chain.Build(serverCert);
+            };
+        }
+        ownedResources?.Add(creds);
+        return creds;
     }
 
     internal DockerSandboxProvider(SandboxProviderContext ctx, IDockerClient client, string endpointDescription = "injected")
@@ -153,7 +230,8 @@ public sealed class DockerSandboxProvider : IAgentSandboxProvider
             {
                 try
                 {
-                    await _docker.Containers.StartContainerAsync(containerName, new ContainerStartParameters(), ct).ConfigureAwait(false);
+                    using var startCts = LinkedTimeout(ct, 30);
+                    await _docker.Containers.StartContainerAsync(containerName, new ContainerStartParameters(), startCts.Token).ConfigureAwait(false);
                 }
                 catch
                 {
@@ -173,7 +251,8 @@ public sealed class DockerSandboxProvider : IAgentSandboxProvider
                 {
                     try
                     {
-                        await _docker.Volumes.CreateAsync(new VolumesCreateParameters { Name = volumeName }, ct).ConfigureAwait(false);
+                        using var volCts = LinkedTimeout(ct, 15);
+                        await _docker.Volumes.CreateAsync(new VolumesCreateParameters { Name = volumeName }, volCts.Token).ConfigureAwait(false);
                     }
                     catch (Exception ex) when (ex is not SandboxException)
                     {
@@ -258,7 +337,8 @@ public sealed class DockerSandboxProvider : IAgentSandboxProvider
                 await CreateContainerWithAutoPullAsync(createParams, ct).ConfigureAwait(false);
                 try
                 {
-                    await _docker.Containers.StartContainerAsync(containerName, new ContainerStartParameters(), ct).ConfigureAwait(false);
+                    using var startCts = LinkedTimeout(ct, 60);
+                    await _docker.Containers.StartContainerAsync(containerName, new ContainerStartParameters(), startCts.Token).ConfigureAwait(false);
                 }
                 catch (Exception ex) when (ex is not SandboxException)
                 {
@@ -475,6 +555,7 @@ public sealed class DockerSandboxProvider : IAgentSandboxProvider
     {
         using var cts = LinkedTimeout(ct, 300);
         var (fromImage, tag) = SplitImageForPull(imageRef);
+        var authConfig = ResolveRegistryAuthConfig(imageRef);
         string? pullError = null;
         var progress = new Progress<JSONMessage>(msg =>
         {
@@ -485,7 +566,7 @@ public sealed class DockerSandboxProvider : IAgentSandboxProvider
         {
             await _docker.Images.CreateImageAsync(
                 new ImagesCreateParameters { FromImage = fromImage, Tag = tag },
-                authConfig: null,
+                authConfig: authConfig,
                 progress,
                 cts.Token).ConfigureAwait(false);
         }
@@ -495,6 +576,156 @@ public sealed class DockerSandboxProvider : IAgentSandboxProvider
         }
         if (!string.IsNullOrWhiteSpace(pullError))
             throw new SandboxException(SandboxErrorCode.ProviderError, $"Failed to pull image '{imageRef}': {pullError}");
+    }
+
+    internal static AuthConfig? ResolveRegistryAuthConfig(string imageRef, string? dockerConfigDir = null)
+    {
+        var configDir = !string.IsNullOrWhiteSpace(dockerConfigDir)
+            ? dockerConfigDir
+            : Environment.GetEnvironmentVariable("DOCKER_CONFIG")?.Trim();
+        if (string.IsNullOrEmpty(configDir))
+        {
+            var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            if (!string.IsNullOrEmpty(home)) configDir = Path.Combine(home, ".docker");
+        }
+        if (string.IsNullOrEmpty(configDir)) return null;
+        var configPath = Path.Combine(configDir, "config.json");
+        if (!File.Exists(configPath)) return null;
+
+        var registry = ExtractRegistryHost(imageRef);
+        try
+        {
+            using var doc = JsonDocument.Parse(File.ReadAllText(configPath));
+            var root = doc.RootElement;
+
+            // 1. Check per-registry credHelpers, then global credsStore
+            string? helperName = null;
+            if (root.TryGetProperty("credHelpers", out var helpers) && helpers.ValueKind == JsonValueKind.Object)
+            {
+                foreach (var candidate in RegistryLookupKeys(registry))
+                {
+                    if (helpers.TryGetProperty(candidate, out var h) && h.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(h.GetString()))
+                    {
+                        helperName = h.GetString()!.Trim();
+                        break;
+                    }
+                }
+            }
+            if (string.IsNullOrEmpty(helperName)
+                && root.TryGetProperty("credsStore", out var store)
+                && store.ValueKind == JsonValueKind.String
+                && !string.IsNullOrWhiteSpace(store.GetString()))
+            {
+                helperName = store.GetString()!.Trim();
+            }
+
+            if (!string.IsNullOrEmpty(helperName))
+            {
+                foreach (var candidate in RegistryLookupKeys(registry))
+                {
+                    var fromHelper = TryInvokeCredentialHelper(helperName, candidate);
+                    if (fromHelper is not null) return fromHelper;
+                }
+            }
+
+            // 2. Fall back to inline auths in config.json
+            if (root.TryGetProperty("auths", out var auths) && auths.ValueKind == JsonValueKind.Object)
+            {
+                foreach (var candidate in RegistryLookupKeys(registry))
+                {
+                    if (!auths.TryGetProperty(candidate, out var entry) || entry.ValueKind != JsonValueKind.Object)
+                        continue;
+                    if (entry.TryGetProperty("identitytoken", out var idTok) && idTok.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(idTok.GetString()))
+                        return new AuthConfig { IdentityToken = idTok.GetString(), ServerAddress = candidate };
+                    if (entry.TryGetProperty("auth", out var b64El) && b64El.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(b64El.GetString()))
+                    {
+                        var decoded = Encoding.UTF8.GetString(Convert.FromBase64String(b64El.GetString()!));
+                        var colon = decoded.IndexOf(':');
+                        if (colon > 0)
+                        {
+                            return new AuthConfig
+                            {
+                                Username = decoded[..colon],
+                                Password = decoded[(colon + 1)..],
+                                ServerAddress = candidate
+                            };
+                        }
+                    }
+                }
+            }
+        }
+        catch { /* best-effort credential resolution; fall back to anonymous pull */ }
+        return null;
+    }
+
+    internal static string ExtractRegistryHost(string imageRef)
+    {
+        var trimmed = imageRef.Trim();
+        var slash = trimmed.IndexOf('/');
+        if (slash > 0)
+        {
+            var first = trimmed[..slash];
+            if (first.Contains('.') || first.Contains(':') || string.Equals(first, "localhost", StringComparison.OrdinalIgnoreCase))
+                return first;
+        }
+        return "https://index.docker.io/v1/";
+    }
+
+    private static IEnumerable<string> RegistryLookupKeys(string registry)
+    {
+        yield return registry;
+        if (string.Equals(registry, "docker.io", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(registry, "index.docker.io", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(registry, "https://index.docker.io/v1/", StringComparison.OrdinalIgnoreCase))
+        {
+            yield return "https://index.docker.io/v1/";
+            yield return "index.docker.io";
+            yield return "docker.io";
+        }
+        else if (!registry.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+        {
+            yield return $"https://{registry}";
+        }
+    }
+
+    private static AuthConfig? TryInvokeCredentialHelper(string helperName, string serverUrl)
+    {
+        if (!helperName.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_'))
+            return null;
+        try
+        {
+            var psi = new ProcessStartInfo($"docker-credential-{helperName}")
+            {
+                RedirectStandardInput = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false,
+                CreateNoWindow = true
+            };
+            psi.ArgumentList.Add("get");
+            using var proc = Process.Start(psi);
+            if (proc is null) return null;
+            proc.StandardInput.Write(serverUrl);
+            proc.StandardInput.Close();
+            var output = proc.StandardOutput.ReadToEnd();
+            if (!proc.WaitForExit(5000) || proc.ExitCode != 0 || string.IsNullOrWhiteSpace(output))
+            {
+                try { if (!proc.HasExited) proc.Kill(entireProcessTree: true); } catch { }
+                return null;
+            }
+            using var doc = JsonDocument.Parse(output);
+            var root = doc.RootElement;
+            var user = root.TryGetProperty("Username", out var u) ? u.GetString() : null;
+            var secret = root.TryGetProperty("Secret", out var s) ? s.GetString() : null;
+            if (string.IsNullOrEmpty(secret)) return null;
+            if (string.Equals(user, "<token>", StringComparison.Ordinal))
+                return new AuthConfig { IdentityToken = secret, ServerAddress = serverUrl };
+            return new AuthConfig { Username = user, Password = secret, ServerAddress = serverUrl };
+        }
+        catch
+        {
+            return null;
+        }
     }
 
     private async Task CreateContainerWithAutoPullAsync(CreateContainerParameters parameters, CancellationToken ct)
@@ -653,25 +884,27 @@ public sealed class DockerSandboxProvider : IAgentSandboxProvider
                     Cmd = ["sh", "-ec", $"echo '{b64}' | base64 -d | sh -e"]
                 }, ct).ConfigureAwait(false);
 
-                await _docker.Containers.StartContainerAsync(builderName, new ContainerStartParameters(), ct).ConfigureAwait(false);
-                using var waitCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                waitCts.CancelAfter(TimeSpan.FromSeconds(300));
+                using (var bakeStartCts = LinkedTimeout(ct, 30))
+                    await _docker.Containers.StartContainerAsync(builderName, new ContainerStartParameters(), bakeStartCts.Token).ConfigureAwait(false);
+                using var waitCts = LinkedTimeout(ct, 300);
                 var waitResp = await _docker.Containers.WaitContainerAsync(builderName, waitCts.Token).ConfigureAwait(false);
                 if (waitResp.StatusCode != 0)
                 {
+                    using var logCts = LinkedTimeout(ct, 30);
                     using var logStream = await _docker.Containers.GetContainerLogsAsync(
-                        builderName, tty: false, new ContainerLogsParameters { ShowStdout = true, ShowStderr = true }, ct).ConfigureAwait(false);
-                    var (_, stderr) = await logStream.ReadOutputToEndAsync(ct).ConfigureAwait(false);
+                        builderName, tty: false, new ContainerLogsParameters { ShowStdout = true, ShowStderr = true }, logCts.Token).ConfigureAwait(false);
+                    var (_, stderr) = await logStream.ReadOutputToEndAsync(logCts.Token).ConfigureAwait(false);
                     throw new SandboxException(SandboxErrorCode.ProviderError, $"Failed to bake sandbox profile image (exit={waitResp.StatusCode}): {stderr.Trim()}");
                 }
 
                 var (repo, tag) = SplitRepoTag(cachedTag);
+                using var commitCts = LinkedTimeout(ct, 60);
                 await _docker.Images.CommitContainerChangesAsync(new CommitContainerChangesParameters
                 {
                     ContainerID = builderName,
                     RepositoryName = repo,
                     Tag = tag
-                }, ct).ConfigureAwait(false);
+                }, commitCts.Token).ConfigureAwait(false);
                 return cachedTag;
             }
             catch (Exception ex) when (ex is not SandboxException)
@@ -968,7 +1201,8 @@ public sealed class DockerSandboxProvider : IAgentSandboxProvider
                     await sbx.SnapshotAsync(ct).ConfigureAwait(false);
                 try
                 {
-                    await _docker.Containers.StopContainerAsync(sbx.SandboxId, new ContainerStopParameters { WaitBeforeKillSeconds = 5 }, ct).ConfigureAwait(false);
+                    using var stopCts = LinkedTimeout(ct, 20);
+                    await _docker.Containers.StopContainerAsync(sbx.SandboxId, new ContainerStopParameters { WaitBeforeKillSeconds = 5 }, stopCts.Token).ConfigureAwait(false);
                 }
                 catch (DockerContainerNotFoundException) { }
                 sbx.RevokeHooks();
@@ -1052,6 +1286,11 @@ public sealed class DockerSandboxProvider : IAgentSandboxProvider
         foreach (var sbx in _active.Values) sbx.RevokeHooks();
         _active.Clear();
         if (_ownsClient) _docker.Dispose();
+        foreach (var res in _ownedResources)
+        {
+            try { res.Dispose(); } catch { }
+        }
+        _ownedResources.Clear();
         return ValueTask.CompletedTask;
     }
 
@@ -1332,12 +1571,13 @@ public sealed class DockerSandboxProvider : IAgentSandboxProvider
                 try
                 {
                     var (repo, tagPart) = SplitRepoTag(tag);
+                    using var commitCts = LinkedTimeout(ct, 60);
                     await _provider._docker.Images.CommitContainerChangesAsync(new CommitContainerChangesParameters
                     {
                         ContainerID = _containerName,
                         RepositoryName = repo,
                         Tag = tagPart
-                    }, ct).ConfigureAwait(false);
+                    }, commitCts.Token).ConfigureAwait(false);
                     snapId = tag;
                 }
                 catch { /* best-effort snapshot commit */ }

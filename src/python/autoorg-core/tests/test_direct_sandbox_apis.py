@@ -436,6 +436,24 @@ def test_k8s_agent_sandbox_direct_api_and_websocket_exec() -> None:
         fail = sbx.exec("exit42")
         assert fail.exit_code == 42 and fail.stderr == "err-from-py-pod\n"
 
+        # Verify concurrent exec calls do not corrupt the shared REST ApiClient
+        results: list[int] = []
+        errs: list[BaseException] = []
+
+        def _worker(cmd: str) -> None:
+            try:
+                results.append(sbx.exec(cmd).exit_code)
+            except BaseException as exc:  # noqa: BLE001
+                errs.append(exc)
+
+        workers = [threading.Thread(target=_worker, args=("echo hi" if i % 2 == 0 else "exit42",)) for i in range(4)]
+        for w in workers:
+            w.start()
+        for w in workers:
+            w.join(timeout=10)
+        assert not errs, errs
+        assert sorted(results) == [0, 0, 42, 42]
+
         _, _, created2, _ = mgr.acquire("K8sCoder", "t-k8s", "k8s-dev", profile)
         assert not created2 and patch_calls >= 1
 
@@ -512,6 +530,9 @@ users:
         assert explicit_client._api_client.configuration.host.rstrip("/") == "https://custom.k8s.local:6443"
         assert explicit_client.default_namespace == "custom-ns"
         assert explicit_client._api_client.configuration.get_api_key_with_prefix("authorization") == "Bearer file-token-xyz"
+        # Rotate token file and confirm refresh_api_key_hook picks up the rotated token
+        tok_file.write_text("rotated-token-abc\n", encoding="utf-8")
+        assert explicit_client._api_client.configuration.get_api_key_with_prefix("authorization") == "Bearer rotated-token-abc"
     finally:
         explicit_client.close()
 

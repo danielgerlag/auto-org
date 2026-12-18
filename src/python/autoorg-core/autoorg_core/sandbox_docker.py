@@ -81,6 +81,7 @@ class _DockerSdkClient:
     def __init__(self, cfg: dict[str, Any]) -> None:
         self._cfg = cfg
         self._lock = threading.Lock()
+        self._timeout_tls = threading.local()
         self._client: Any = None
         self.endpoint_description = self._describe_endpoint(cfg)
 
@@ -125,13 +126,57 @@ class _DockerSdkClient:
                 ) from exc
             try:
                 base_url = self._resolve_base_url(self._cfg)
-                self._client = docker.DockerClient(base_url=base_url, timeout=600) if base_url else docker.from_env(timeout=600)
+                client = docker.DockerClient(base_url=base_url, timeout=60) if base_url else docker.from_env(timeout=60)
+                # Bind per-thread request timeout on APIClient without mutating shared state across concurrent threads.
+                tls = self._timeout_tls
+                base_api_cls = type(client.api)
+
+                class _ThreadLocalTimeoutApi(base_api_cls):  # type: ignore[valid-type, misc]
+                    @property
+                    def timeout(self) -> float:
+                        override = getattr(tls, "timeout", None)
+                        return float(override) if override is not None else float(self.__dict__.get("_default_timeout", 60.0))
+
+                    @timeout.setter
+                    def timeout(self, value: float) -> None:
+                        self.__dict__["_default_timeout"] = value
+
+                client.api.__dict__["_default_timeout"] = client.api.timeout
+                client.api.__class__ = _ThreadLocalTimeoutApi
+                self._client = client
                 return self._client
             except Exception as exc:
                 raise SandboxError(
                     "PROVIDER_ERROR",
                     f"Failed to connect to Docker Engine ({self.endpoint_description}): {exc}",
                 ) from exc
+
+    def _with_thread_timeout(self, timeout_sec: float):  # noqa: ANN202
+        tls = self._timeout_tls
+
+        class _TimeoutCtx:
+            def __enter__(self) -> None:
+                self._prev = getattr(tls, "timeout", None)
+                tls.timeout = max(0.5, float(timeout_sec))
+
+            def __exit__(self, *_: Any) -> None:
+                if self._prev is None:
+                    try:
+                        delattr(tls, "timeout")
+                    except AttributeError:
+                        pass
+                else:
+                    tls.timeout = self._prev
+
+        return _TimeoutCtx()
+
+    @staticmethod
+    def _is_timeout_error(exc: BaseException) -> bool:
+        if isinstance(exc, (TimeoutError, socket.timeout)):
+            return True
+        name = type(exc).__name__.lower()
+        msg = str(exc).lower()
+        return "timeout" in name or "timed out" in msg
 
     def _is_not_found(self, exc: Exception) -> bool:
         try:
@@ -235,11 +280,12 @@ class _DockerSdkClient:
     def pull_image(self, image_ref: str) -> None:
         client = self._get_client()
         try:
-            if "@" in image_ref:
-                client.images.pull(image_ref)
-            else:
-                repo, tag = _split_repo_tag(image_ref)
-                client.images.pull(repo, tag=tag or "latest")
+            with self._with_thread_timeout(300.0):
+                if "@" in image_ref:
+                    client.images.pull(image_ref)
+                else:
+                    repo, tag = _split_repo_tag(image_ref)
+                    client.images.pull(repo, tag=tag or "latest")
         except Exception as exc:
             raise SandboxError("PROVIDER_ERROR", f"Failed to pull image '{image_ref}': {exc}") from exc
 
@@ -344,26 +390,47 @@ class _DockerSdkClient:
         client = self._get_client()
         t0 = time.monotonic()
         clamped = max(1, min(int(timeout_sec), 600))
+        deadline = t0 + clamped
+
+        def _timeout_result() -> _DockerExecRawResult:
+            return _DockerExecRawResult(-1, b"", f"Docker exec timed out after {clamped}s.", int((time.monotonic() - t0) * 1000), True)
+
+        def _remaining() -> float:
+            return deadline - time.monotonic()
+
         try:
-            created = client.api.exec_create(
-                container_name,
-                cmd,
-                stdout=True,
-                stderr=True,
-                stdin=(stdin_bytes is not None),
-                tty=False,
-                workdir=working_dir,
-                environment=env,
-            )
+            with self._with_thread_timeout(max(0.5, _remaining())):
+                created = client.api.exec_create(
+                    container_name,
+                    cmd,
+                    stdout=True,
+                    stderr=True,
+                    stdin=(stdin_bytes is not None),
+                    tty=False,
+                    workdir=working_dir,
+                    environment=env,
+                )
             exec_id = str(created["Id"])
         except Exception as exc:
+            if self._is_timeout_error(exc) or _remaining() <= 0:
+                return _timeout_result()
             raise SandboxError("PROVIDER_ERROR", f"Failed to create container exec: {exc}") from exc
+
+        if _remaining() <= 0:
+            return _timeout_result()
 
         stdout = bytearray()
         stderr = bytearray()
         timed_out_ev = threading.Event()
         if stdin_bytes is None:
-            cs = client.api.exec_start(exec_id, stream=True, demux=True)
+            try:
+                with self._with_thread_timeout(max(0.5, _remaining())):
+                    cs = client.api.exec_start(exec_id, stream=True, demux=True)
+            except Exception as exc:
+                if self._is_timeout_error(exc) or _remaining() <= 0:
+                    return _timeout_result()
+                raise SandboxError("PROVIDER_ERROR", f"Failed to start container exec: {exc}") from exc
+
             resp_obj = getattr(cs, "_response", None)
             raw_obj = getattr(getattr(resp_obj, "raw", None), "_fp", None)
             raw_sock = getattr(getattr(raw_obj, "fp", None), "raw", None)
@@ -386,7 +453,12 @@ class _DockerSdkClient:
                 except Exception:
                     pass
 
-            timer = threading.Timer(float(clamped), _abort_stream)
+            rem = _remaining()
+            if rem <= 0:
+                _abort_stream()
+                return _timeout_result()
+
+            timer = threading.Timer(rem, _abort_stream)
             timer.daemon = True
             timer.start()
             try:
@@ -396,8 +468,8 @@ class _DockerSdkClient:
                     if err_b:
                         stderr.extend(err_b)
             except Exception as exc:
-                if timed_out_ev.is_set() or isinstance(exc, (TimeoutError, socket.timeout)) or "timed out" in str(exc).lower():
-                    return _DockerExecRawResult(-1, b"", f"Docker exec timed out after {clamped}s.", int((time.monotonic() - t0) * 1000), True)
+                if timed_out_ev.is_set() or self._is_timeout_error(exc):
+                    return _timeout_result()
                 raise SandboxError("PROVIDER_ERROR", f"Failed to run container exec: {exc}") from exc
             finally:
                 timer.cancel()
@@ -406,9 +478,16 @@ class _DockerSdkClient:
                 except Exception:
                     pass
             if timed_out_ev.is_set():
-                return _DockerExecRawResult(-1, b"", f"Docker exec timed out after {clamped}s.", int((time.monotonic() - t0) * 1000), True)
+                return _timeout_result()
         else:
-            sock = client.api.exec_start(exec_id, socket=True, demux=False)
+            try:
+                with self._with_thread_timeout(max(0.5, _remaining())):
+                    sock = client.api.exec_start(exec_id, socket=True, demux=False)
+            except Exception as exc:
+                if self._is_timeout_error(exc) or _remaining() <= 0:
+                    return _timeout_result()
+                raise SandboxError("PROVIDER_ERROR", f"Failed to start container exec: {exc}") from exc
+
             raw_sock = getattr(sock, "_sock", sock)
 
             def _abort_sock() -> None:
@@ -423,7 +502,12 @@ class _DockerSdkClient:
                 except Exception:
                     pass
 
-            timer = threading.Timer(float(clamped), _abort_sock)
+            rem = _remaining()
+            if rem <= 0:
+                _abort_sock()
+                return _timeout_result()
+
+            timer = threading.Timer(rem, _abort_sock)
             timer.daemon = True
             timer.start()
             try:
@@ -447,14 +531,14 @@ class _DockerSdkClient:
                     else:
                         stdout.extend(chunk)
 
-                writer_thread.join(timeout=5.0)
+                writer_thread.join(timeout=max(0.1, min(5.0, _remaining())))
                 if timed_out_ev.is_set():
-                    return _DockerExecRawResult(-1, b"", f"Docker exec timed out after {clamped}s.", int((time.monotonic() - t0) * 1000), True)
+                    return _timeout_result()
                 if writer_err and not stdout and not stderr:
                     raise SandboxError("PROVIDER_ERROR", f"Failed writing stdin to Docker exec: {writer_err[0]}")
             except Exception as exc:
-                if timed_out_ev.is_set() or isinstance(exc, (TimeoutError, socket.timeout)):
-                    return _DockerExecRawResult(-1, b"", f"Docker exec timed out after {clamped}s.", int((time.monotonic() - t0) * 1000), True)
+                if timed_out_ev.is_set() or self._is_timeout_error(exc):
+                    return _timeout_result()
                 raise SandboxError("PROVIDER_ERROR", f"Failed to run container exec: {exc}") from exc
             finally:
                 timer.cancel()
@@ -465,12 +549,24 @@ class _DockerSdkClient:
 
         exit_code = -1
         for attempt in range(50):
-            info = client.api.exec_inspect(exec_id)
+            rem = _remaining()
+            if rem <= 0:
+                return _timeout_result()
+            try:
+                with self._with_thread_timeout(max(0.5, min(rem, 15.0))):
+                    info = client.api.exec_inspect(exec_id)
+            except Exception as exc:
+                if self._is_timeout_error(exc) or _remaining() <= 0:
+                    return _timeout_result()
+                raise SandboxError("PROVIDER_ERROR", f"Failed to inspect container exec: {exc}") from exc
             if not info.get("Running", False):
                 ec = info.get("ExitCode")
                 exit_code = int(ec) if ec is not None else 0
                 break
-            time.sleep(0.015 if attempt < 10 else 0.1)
+            rem = _remaining()
+            if rem <= 0:
+                return _timeout_result()
+            time.sleep(min(0.015 if attempt < 10 else 0.1, rem))
 
         return _DockerExecRawResult(
             exit_code=exit_code,

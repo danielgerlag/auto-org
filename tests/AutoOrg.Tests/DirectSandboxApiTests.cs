@@ -336,6 +336,66 @@ public sealed class DirectSandboxApiTests
     }
 
     [Fact]
+    public void DockerSandboxProvider_RegistryAuth_And_MtlsCertificateLoading()
+    {
+        var tmp = Path.Combine(Path.GetTempPath(), $"aorg-dauth-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tmp);
+        try
+        {
+            var ghcrB64 = Convert.ToBase64String(Encoding.UTF8.GetBytes("octocat:ghp_test_token"));
+            var hubB64 = Convert.ToBase64String(Encoding.UTF8.GetBytes("hubuser:hubpass"));
+            File.WriteAllText(Path.Combine(tmp, "config.json"), $$"""
+                {
+                  "auths": {
+                    "ghcr.io": { "auth": "{{ghcrB64}}" },
+                    "https://index.docker.io/v1/": { "auth": "{{hubB64}}" }
+                  }
+                }
+                """);
+
+            var ghcrAuth = DockerSandboxProvider.ResolveRegistryAuthConfig("ghcr.io/org/private-image:v1", tmp);
+            Assert.NotNull(ghcrAuth);
+            Assert.Equal("octocat", ghcrAuth!.Username);
+            Assert.Equal("ghp_test_token", ghcrAuth.Password);
+
+            var hubAuth = DockerSandboxProvider.ResolveRegistryAuthConfig("python:3.12-alpine", tmp);
+            Assert.NotNull(hubAuth);
+            Assert.Equal("hubuser", hubAuth!.Username);
+            Assert.Equal("hubpass", hubAuth.Password);
+
+            // Generate self-signed test CA + client cert/key PEMs and verify mTLS credentials load cleanly
+            using var rsa = System.Security.Cryptography.RSA.Create(2048);
+            var req = new System.Security.Cryptography.X509Certificates.CertificateRequest(
+                "CN=docker-client", rsa, System.Security.Cryptography.HashAlgorithmName.SHA256, System.Security.Cryptography.RSASignaturePadding.Pkcs1);
+            using var cert = req.CreateSelfSigned(DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddDays(1));
+            var certPem = cert.ExportCertificatePem();
+            var keyPem = rsa.ExportPkcs8PrivateKeyPem();
+            File.WriteAllText(Path.Combine(tmp, "cert.pem"), certPem);
+            File.WriteAllText(Path.Combine(tmp, "key.pem"), keyPem);
+            File.WriteAllText(Path.Combine(tmp, "ca.pem"), certPem);
+
+            var owned = new List<IDisposable>();
+            try
+            {
+                var creds = DockerSandboxProvider.BuildTlsCredentials(
+                    new Uri("https://docker.internal:2376"),
+                    new Dictionary<string, string> { ["docker_cert_path"] = tmp },
+                    owned);
+                Assert.NotNull(creds);
+                Assert.True(creds!.IsTlsCredentials());
+            }
+            finally
+            {
+                foreach (var d in owned) d.Dispose();
+            }
+        }
+        finally
+        {
+            if (Directory.Exists(tmp)) Directory.Delete(tmp, recursive: true);
+        }
+    }
+
+    [Fact]
     public async Task KubernetesAgentSandboxProvider_DirectApi_ClaimApply_ReadyPoll_PodResolve_WebSocketExec_And_Delete()
     {
         var claims = new ConcurrentDictionary<string, int>(StringComparer.Ordinal);

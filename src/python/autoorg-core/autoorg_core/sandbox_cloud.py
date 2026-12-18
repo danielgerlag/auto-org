@@ -46,6 +46,7 @@ class _KubernetesSdkClient:
 
     def __init__(self, cfg: dict[str, Any]) -> None:
         self._cfg = cfg
+        self._client_config: Any = None
         self._api_client: Any = None
         self.default_namespace: str | None = None
         self._init_client()
@@ -79,18 +80,32 @@ class _KubernetesSdkClient:
                     c.key_file = key_file
                 tok_file = str(opts.get("kube_token_file") or "").strip()
                 tok_val = str(opts.get("kube_token") or "").strip()
-                token = Path(tok_file).read_text(encoding="utf-8").strip() if tok_file else tok_val
-                if token:
-                    c.api_key = {"authorization": token}
+                if tok_file:
+                    # Refresh file-backed tokens on every request so projected ServiceAccount token rotation never 401s.
+                    c.api_key_prefix = {"authorization": "Bearer"}
+                    c.api_key = {"authorization": Path(tok_file).read_text(encoding="utf-8").strip()}
+
+                    def _refresh_token_from_file(config_obj: Any, _path: str = tok_file) -> None:
+                        refreshed = Path(_path).read_text(encoding="utf-8").strip()
+                        config_obj.api_key = {"authorization": refreshed}
+                        config_obj.api_key_prefix = {"authorization": "Bearer"}
+
+                    c.refresh_api_key_hook = _refresh_token_from_file
+                elif tok_val:
+                    c.api_key = {"authorization": tok_val}
                     c.api_key_prefix = {"authorization": "Bearer"}
                 self.default_namespace = str(opts.get("namespace") or "").strip() or None
+                self._client_config = c
                 self._api_client = k8s_client.ApiClient(c)
                 return
 
             kubeconfig = str(opts.get("kubeconfig") or "").strip() or None
             kube_context = str(opts.get("kube_context") or "").strip() or None
             if kubeconfig:
-                self._api_client = k8s_config.new_client_from_config(config_file=kubeconfig, context=kube_context)
+                c = k8s_client.Configuration()
+                k8s_config.load_kube_config(config_file=kubeconfig, context=kube_context, client_configuration=c)
+                self._client_config = c
+                self._api_client = k8s_client.ApiClient(c)
                 self.default_namespace = self._read_context_namespace(k8s_config, kubeconfig, kube_context)
                 return
 
@@ -101,18 +116,30 @@ class _KubernetesSdkClient:
             ):
                 c = k8s_client.Configuration()
                 k8s_config.load_incluster_config(client_configuration=c)
+                self._client_config = c
                 self._api_client = k8s_client.ApiClient(c)
                 ns_path = os.path.join(_DEFAULT_K8S_SA_DIR, "namespace")
                 if os.path.isfile(ns_path):
                     self.default_namespace = Path(ns_path).read_text(encoding="utf-8").strip() or None
                 return
 
-            self._api_client = k8s_config.new_client_from_config(context=kube_context)
+            c = k8s_client.Configuration()
+            k8s_config.load_kube_config(context=kube_context, client_configuration=c)
+            self._client_config = c
+            self._api_client = k8s_client.ApiClient(c)
             self.default_namespace = self._read_context_namespace(k8s_config, None, kube_context)
         except SandboxError:
             raise
         except Exception as exc:
             raise SandboxError("PROVIDER_ERROR", f"Failed to initialize Kubernetes API client: {exc}") from exc
+
+    @staticmethod
+    def _is_timeout_error(exc: BaseException) -> bool:
+        if isinstance(exc, TimeoutError):
+            return True
+        name = type(exc).__name__.lower()
+        msg = str(exc).lower()
+        return "timeout" in name or "timed out" in msg or "timeout" in msg
 
     @staticmethod
     def _read_context_namespace(k8s_config: Any, kubeconfig: str | None, context_name: str | None) -> str | None:
@@ -146,27 +173,31 @@ class _KubernetesSdkClient:
         custom = k8s_client.CustomObjectsApi(self._api_client)
         exists = False
         try:
-            custom.get_namespaced_custom_object(group, version, ns, "sandboxclaims", claim_name)
+            custom.get_namespaced_custom_object(group, version, ns, "sandboxclaims", claim_name, _request_timeout=20)
             exists = True
         except ApiException as exc:
             if exc.status != 404:
                 raise SandboxError("PROVIDER_ERROR", f"Kubernetes API get SandboxClaim '{claim_name}' failed (HTTP {exc.status}): {exc.reason}") from exc
+        except Exception as exc:
+            raise SandboxError("PROVIDER_ERROR", f"Kubernetes API get SandboxClaim '{claim_name}' failed: {exc}") from exc
 
         if not exists:
             try:
-                custom.create_namespaced_custom_object(group, version, ns, "sandboxclaims", manifest)
+                custom.create_namespaced_custom_object(group, version, ns, "sandboxclaims", manifest, _request_timeout=30)
                 return
             except ApiException as exc:
                 if exc.status != 409:
                     raise SandboxError("PROVIDER_ERROR", f"Kubernetes API create SandboxClaim '{claim_name}' failed (HTTP {exc.status}): {exc.reason}") from exc
+            except Exception as exc:
+                raise SandboxError("PROVIDER_ERROR", f"Kubernetes API create SandboxClaim '{claim_name}' failed: {exc}") from exc
 
         try:
-            custom.patch_namespaced_custom_object(
-                group, version, ns, "sandboxclaims", claim_name, manifest,
-                _content_type="application/merge-patch+json",
-            )
+            # CustomObjectsApi.patch_namespaced_custom_object selects application/merge-patch+json natively across kubernetes 31+.
+            custom.patch_namespaced_custom_object(group, version, ns, "sandboxclaims", claim_name, manifest, _request_timeout=30)
         except ApiException as exc:
             raise SandboxError("PROVIDER_ERROR", f"Kubernetes API patch SandboxClaim '{claim_name}' failed (HTTP {exc.status}): {exc.reason}") from exc
+        except Exception as exc:
+            raise SandboxError("PROVIDER_ERROR", f"Kubernetes API patch SandboxClaim '{claim_name}' failed: {exc}") from exc
 
     def wait_for_sandbox_claim_ready(self, ns: str, api_version: str, claim_name: str, timeout_sec: int = 60) -> dict[str, Any]:
         from kubernetes import client as k8s_client  # type: ignore[import-not-found]
@@ -174,13 +205,27 @@ class _KubernetesSdkClient:
 
         group, version = self._parse_group_version(api_version)
         custom = k8s_client.CustomObjectsApi(self._api_client)
-        deadline = time.monotonic() + max(1, min(int(timeout_sec), 600))
+        clamped = max(1, min(int(timeout_sec), 600))
+        deadline = time.monotonic() + clamped
         last_detail: str | None = None
         attempt = 0
 
+        def _timeout_err() -> SandboxError:
+            detail = last_detail or "Ready condition not reached"
+            return SandboxError(
+                "PROVIDER_ERROR",
+                f"Timed out waiting for SandboxClaim '{claim_name}' in namespace '{ns}' to become Ready after {clamped}s ({detail}).",
+            )
+
         while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise _timeout_err()
+            req_timeout = max(0.5, min(remaining, 15.0))
             try:
-                obj = custom.get_namespaced_custom_object(group, version, ns, "sandboxclaims", claim_name)
+                obj = custom.get_namespaced_custom_object(
+                    group, version, ns, "sandboxclaims", claim_name, _request_timeout=req_timeout
+                )
                 if isinstance(obj, dict):
                     conds = (obj.get("status") or {}).get("conditions") or []
                     for cond in conds:
@@ -194,14 +239,16 @@ class _KubernetesSdkClient:
             except ApiException as exc:
                 if exc.status != 404:
                     raise SandboxError("PROVIDER_ERROR", f"Kubernetes API poll SandboxClaim '{claim_name}' failed (HTTP {exc.status}): {exc.reason}") from exc
+            except Exception as exc:
+                if self._is_timeout_error(exc):
+                    if time.monotonic() >= deadline:
+                        raise _timeout_err() from exc
+                else:
+                    raise SandboxError("PROVIDER_ERROR", f"Kubernetes API poll SandboxClaim '{claim_name}' failed: {exc}") from exc
 
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                detail = last_detail or "Ready condition not reached"
-                raise SandboxError(
-                    "PROVIDER_ERROR",
-                    f"Timed out waiting for SandboxClaim '{claim_name}' in namespace '{ns}' to become Ready after {timeout_sec}s ({detail}).",
-                )
+                raise _timeout_err()
             delay = 0.2 if attempt < 5 else (0.5 if attempt < 15 else 1.0)
             attempt += 1
             time.sleep(min(delay, remaining))
@@ -216,7 +263,7 @@ class _KubernetesSdkClient:
         sandbox_name = str(sb_obj.get("name") or sb_obj.get("Name") or "").strip() or claim_name
         core = k8s_client.CoreV1Api(self._api_client)
         try:
-            pods = core.list_namespaced_pod(ns, label_selector=f"agents.x-k8s.io/sandbox-name={sandbox_name}")
+            pods = core.list_namespaced_pod(ns, label_selector=f"agents.x-k8s.io/sandbox-name={sandbox_name}", _request_timeout=20)
             items = getattr(pods, "items", None) or []
             first: str | None = None
             for pod in items:
@@ -234,15 +281,19 @@ class _KubernetesSdkClient:
                 return sandbox_name, first
         except ApiException:
             pass
+        except Exception as exc:
+            raise SandboxError("PROVIDER_ERROR", f"Kubernetes API list Pods failed: {exc}") from exc
 
         try:
-            direct = core.read_namespaced_pod(sandbox_name, ns)
+            direct = core.read_namespaced_pod(sandbox_name, ns, _request_timeout=20)
             direct_name = str(getattr(getattr(direct, "metadata", None), "name", "") or "").strip()
             if direct_name:
                 return sandbox_name, direct_name
         except ApiException as exc:
             if exc.status != 404:
                 raise SandboxError("PROVIDER_ERROR", f"Kubernetes API get Pod '{sandbox_name}' failed (HTTP {exc.status}): {exc.reason}") from exc
+        except Exception as exc:
+            raise SandboxError("PROVIDER_ERROR", f"Kubernetes API get Pod '{sandbox_name}' failed: {exc}") from exc
 
         raise SandboxError(
             "PROVIDER_ERROR",
@@ -256,10 +307,12 @@ class _KubernetesSdkClient:
         group, version = self._parse_group_version(api_version)
         custom = k8s_client.CustomObjectsApi(self._api_client)
         try:
-            custom.delete_namespaced_custom_object(group, version, ns, "sandboxclaims", claim_name)
+            custom.delete_namespaced_custom_object(group, version, ns, "sandboxclaims", claim_name, _request_timeout=30)
         except ApiException as exc:
             if exc.status != 404:
                 raise SandboxError("PROVIDER_ERROR", f"Kubernetes API delete SandboxClaim '{claim_name}' failed (HTTP {exc.status}): {exc.reason}") from exc
+        except Exception as exc:
+            raise SandboxError("PROVIDER_ERROR", f"Kubernetes API delete SandboxClaim '{claim_name}' failed: {exc}") from exc
 
     def exec_in_pod(
         self, ns: str, pod_name: str, command: list[str], *, container: str | None = None, timeout_sec: int = 60
@@ -270,7 +323,9 @@ class _KubernetesSdkClient:
         t0 = time.monotonic()
         clamped = max(1, min(int(timeout_sec), 600))
         deadline = t0 + clamped
-        core = k8s_client.CoreV1Api(self._api_client)
+        # kubernetes.stream.stream() mutates api_client.request for WebSocket upgrade; always use a dedicated ApiClient per exec!
+        exec_api_client = k8s_client.ApiClient(self._client_config)
+        core = k8s_client.CoreV1Api(exec_api_client)
         kwargs: dict[str, Any] = {
             "command": command,
             "stderr": True,
@@ -278,45 +333,55 @@ class _KubernetesSdkClient:
             "stdout": True,
             "tty": False,
             "_preload_content": False,
+            "_request_timeout": float(clamped),
         }
         if container:
             kwargs["container"] = container
 
+        resp = None
         try:
-            resp = k8s_stream(core.connect_get_namespaced_pod_exec, pod_name, ns, **kwargs)
-        except Exception as exc:
-            raise SandboxError("PROVIDER_ERROR", f"Kubernetes pod exec failed for pod '{pod_name}' in namespace '{ns}': {exc}") from exc
+            try:
+                resp = k8s_stream(core.connect_get_namespaced_pod_exec, pod_name, ns, **kwargs)
+            except Exception as exc:
+                if self._is_timeout_error(exc):
+                    return SandboxExecResult(-1, "", f"Kubernetes pod exec timed out after {clamped}s.", int((time.monotonic() - t0) * 1000), True)
+                raise SandboxError("PROVIDER_ERROR", f"Kubernetes pod exec failed for pod '{pod_name}' in namespace '{ns}': {exc}") from exc
 
-        stdout_parts: list[str] = []
-        stderr_parts: list[str] = []
-        timed_out = False
-        try:
-            while resp.is_open():
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    timed_out = True
-                    break
-                resp.update(timeout=min(0.5, remaining))
-                if resp.peek_stdout():
-                    stdout_parts.append(resp.read_stdout())
-                if resp.peek_stderr():
-                    stderr_parts.append(resp.read_stderr())
-            if not timed_out:
-                if resp.peek_stdout():
-                    stdout_parts.append(resp.read_stdout())
-                if resp.peek_stderr():
-                    stderr_parts.append(resp.read_stderr())
-            rc = resp.returncode
-            exit_code = -1 if timed_out else (int(rc) if rc is not None else 0)
+            stdout_parts: list[str] = []
+            stderr_parts: list[str] = []
+            timed_out = False
+            try:
+                while resp.is_open():
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        timed_out = True
+                        break
+                    resp.update(timeout=min(0.5, remaining))
+                    if resp.peek_stdout():
+                        stdout_parts.append(resp.read_stdout())
+                    if resp.peek_stderr():
+                        stderr_parts.append(resp.read_stderr())
+                if not timed_out:
+                    if resp.peek_stdout():
+                        stdout_parts.append(resp.read_stdout())
+                    if resp.peek_stderr():
+                        stderr_parts.append(resp.read_stderr())
+                rc = resp.returncode
+                exit_code = -1 if timed_out else (int(rc) if rc is not None else 0)
+            finally:
+                try:
+                    resp.close()
+                except Exception:
+                    pass
+
+            if timed_out:
+                return SandboxExecResult(-1, "", f"Kubernetes pod exec timed out after {clamped}s.", int((time.monotonic() - t0) * 1000), True)
+            return SandboxExecResult(exit_code, "".join(stdout_parts), "".join(stderr_parts), int((time.monotonic() - t0) * 1000), False)
         finally:
             try:
-                resp.close()
+                exec_api_client.close()
             except Exception:
                 pass
-
-        if timed_out:
-            return SandboxExecResult(-1, "", f"Kubernetes pod exec timed out after {clamped}s.", int((time.monotonic() - t0) * 1000), True)
-        return SandboxExecResult(exit_code, "".join(stdout_parts), "".join(stderr_parts), int((time.monotonic() - t0) * 1000), False)
 
     def close(self) -> None:
         if self._api_client is not None:

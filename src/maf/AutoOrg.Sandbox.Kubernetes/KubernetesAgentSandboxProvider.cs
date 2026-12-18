@@ -366,19 +366,38 @@ public sealed class KubernetesAgentSandboxProvider : IAgentSandboxProvider
         int timeoutSec,
         CancellationToken ct)
     {
-        var deadline = DateTimeOffset.UtcNow.AddSeconds(Math.Clamp(timeoutSec, 1, 600));
+        var clamped = Math.Clamp(timeoutSec, 1, 600);
+        var deadline = DateTimeOffset.UtcNow.AddSeconds(clamped);
+        using var readyCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        readyCts.CancelAfter(TimeSpan.FromSeconds(clamped));
+        var token = readyCts.Token;
         string? lastDetail = null;
         int attempt = 0;
+
+        SandboxException BuildTimeoutException()
+        {
+            var detail = string.IsNullOrWhiteSpace(lastDetail) ? "Ready condition not reached" : lastDetail;
+            return new SandboxException(SandboxErrorCode.ProviderError,
+                $"Timed out waiting for SandboxClaim '{claimName}' in namespace '{ns}' to become Ready after {clamped}s ({detail}).");
+        }
 
         while (true)
         {
             ct.ThrowIfCancellationRequested();
+            if (token.IsCancellationRequested)
+                throw BuildTimeoutException();
+
             try
             {
-                var raw = await client.CustomObjects.GetNamespacedCustomObjectAsync(group, version, ns, "sandboxclaims", claimName, cancellationToken: ct).ConfigureAwait(false);
+                var raw = await client.CustomObjects.GetNamespacedCustomObjectAsync(
+                    group, version, ns, "sandboxclaims", claimName, cancellationToken: token).ConfigureAwait(false);
                 var elem = ToJsonElement(raw);
                 if (IsClaimReady(elem, out lastDetail))
                     return elem;
+            }
+            catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+            {
+                throw BuildTimeoutException();
             }
             catch (HttpOperationException ex) when (ex.Response.StatusCode == HttpStatusCode.NotFound) { }
             catch (Exception ex) when (ex is not SandboxException and not OperationCanceledException)
@@ -386,18 +405,23 @@ public sealed class KubernetesAgentSandboxProvider : IAgentSandboxProvider
                 throw new SandboxException(SandboxErrorCode.ProviderError, $"Kubernetes API poll SandboxClaim '{claimName}' failed: {ex.Message}", ex);
             }
 
-            if (DateTimeOffset.UtcNow >= deadline)
-            {
-                var detail = string.IsNullOrWhiteSpace(lastDetail) ? "Ready condition not reached" : lastDetail;
-                throw new SandboxException(SandboxErrorCode.ProviderError,
-                    $"Timed out waiting for SandboxClaim '{claimName}' in namespace '{ns}' to become Ready after {timeoutSec}s ({detail}).");
-            }
+            if (DateTimeOffset.UtcNow >= deadline || token.IsCancellationRequested)
+                throw BuildTimeoutException();
 
             var delayMs = attempt < 5 ? 200 : attempt < 15 ? 500 : 1000;
             attempt++;
             var remaining = deadline - DateTimeOffset.UtcNow;
             if (remaining > TimeSpan.Zero)
-                await Task.Delay(TimeSpan.FromMilliseconds(Math.Min(delayMs, remaining.TotalMilliseconds)), ct).ConfigureAwait(false);
+            {
+                try
+                {
+                    await Task.Delay(TimeSpan.FromMilliseconds(Math.Min(delayMs, remaining.TotalMilliseconds)), token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+                {
+                    throw BuildTimeoutException();
+                }
+            }
         }
     }
 
