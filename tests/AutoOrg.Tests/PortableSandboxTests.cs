@@ -827,6 +827,13 @@ public sealed class PortableSandboxTests
             badHostReq.Headers.TryAddWithoutValidation("X-Aorg-Target-Host", "evil.example.com");
             using var badHostResp = await http.SendAsync(badHostReq);
             Assert.Equal(HttpStatusCode.Forbidden, badHostResp.StatusCode);
+
+            using var badSchemeReq = new HttpRequestMessage(HttpMethod.Get, $"{gwUrl}/user");
+            badSchemeReq.Headers.TryAddWithoutValidation("X-Aorg-Proxy-Token", gwTok);
+            badSchemeReq.Headers.TryAddWithoutValidation("X-Aorg-Target-Host", "api.github.com");
+            badSchemeReq.Headers.TryAddWithoutValidation("X-Aorg-Target-Scheme", "http");
+            using var badSchemeResp = await http.SendAsync(badSchemeReq);
+            Assert.Equal(HttpStatusCode.BadRequest, badSchemeResp.StatusCode);
             Assert.Contains(pMgr.GetAuditEvents("GwAgent", "t-gw"), e => e.Kind == "egress_deny");
 
             // 6. Cloud provider fail-closed egress enforcement check

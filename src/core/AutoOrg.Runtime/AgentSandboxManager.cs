@@ -149,8 +149,11 @@ public sealed class AgentSandboxManager : IAsyncDisposable
         if (!needsProxy && !needsIdentity) return null;
 
         bool isContainerBackend = Binding.Backend.Trim().ToLowerInvariant() is "docker" or "oci";
-        var bindAddr = isContainerBackend ? IPAddress.Any : IPAddress.Loopback;
-        var containerHost = isContainerBackend ? "host.docker.internal" : "127.0.0.1";
+        var customProxyHost = Binding.Options?.GetValueOrDefault("proxy_host")?.Trim();
+        var bindAddr = (isContainerBackend || !string.IsNullOrWhiteSpace(customProxyHost)) ? IPAddress.Any : IPAddress.Loopback;
+        var containerHost = !string.IsNullOrWhiteSpace(customProxyHost)
+            ? customProxyHost
+            : (isContainerBackend ? "host.docker.internal" : "127.0.0.1");
 
         string? proxyToken = null;
         string? identityToken = null;
@@ -159,7 +162,12 @@ public sealed class AgentSandboxManager : IAsyncDisposable
 
         if (needsProxy)
         {
-            var proxy = EnsureEgressProxy(bindAddr);
+            int proxyPort = 0;
+            if (Binding.Options?.TryGetValue("proxy_port", out var rawProxyPort) == true
+                && int.TryParse(rawProxyPort, out var parsedProxyPort)
+                && parsedProxyPort is >= 1 and <= 65535)
+                proxyPort = parsedProxyPort;
+            var proxy = EnsureEgressProxy(bindAddr, proxyPort);
             proxyToken = proxy.RegisterLease(agentName, threadKey, profile);
             var cUrl = proxy.BuildProxyUrl(proxyToken, containerHost);
             var hUrl = proxy.BuildProxyUrl(proxyToken, "127.0.0.1");
@@ -200,9 +208,12 @@ public sealed class AgentSandboxManager : IAsyncDisposable
         {
             // Ensure local host identity broker and HTTPS credential gateway bypass HTTP_PROXY / HTTPS_PROXY.
             var existingNoProxy = profile.Env?.GetValueOrDefault("NO_PROXY") ?? profile.Env?.GetValueOrDefault("no_proxy") ?? "";
-            var bypass = string.IsNullOrWhiteSpace(existingNoProxy)
+            var defaultBypass = string.IsNullOrWhiteSpace(customProxyHost)
                 ? "127.0.0.1,localhost,host.docker.internal"
-                : $"{existingNoProxy},127.0.0.1,localhost,host.docker.internal";
+                : $"127.0.0.1,localhost,host.docker.internal,{customProxyHost}";
+            var bypass = string.IsNullOrWhiteSpace(existingNoProxy)
+                ? defaultBypass
+                : $"{existingNoProxy},{defaultBypass}";
             containerEnv["NO_PROXY"] = bypass;
             containerEnv["no_proxy"] = bypass;
             hostEnv["NO_PROXY"] = bypass;
@@ -218,12 +229,12 @@ public sealed class AgentSandboxManager : IAsyncDisposable
         return new SandboxRuntimeHooks(leaseTok, containerEnv, hostEnv, Revoke);
     }
 
-    private SandboxEgressProxy EnsureEgressProxy(IPAddress bindAddress)
+    private SandboxEgressProxy EnsureEgressProxy(IPAddress bindAddress, int port = 0)
     {
         if (EgressProxy is not null) return EgressProxy;
         lock (_servicesLock)
         {
-            EgressProxy ??= new SandboxEgressProxy(bindAddress, 0, RecordUnifiedAudit);
+            EgressProxy ??= new SandboxEgressProxy(bindAddress, port, RecordUnifiedAudit);
             return EgressProxy;
         }
     }

@@ -618,6 +618,10 @@ def test_pr152_review_regressions_fail_closed_aba_symlinks_org_scope_gateway_and
                 urlopen(Request(f"{gw_url}/steal", headers={"X-Aorg-Proxy-Token": gw_tok, "X-Aorg-Target-Host": "evil.example.com"}), timeout=10)
             assert bad_host.value.code == 403
 
+            with pytest.raises(HTTPError) as bad_scheme:
+                urlopen(Request(f"{gw_url}/user", headers={"X-Aorg-Proxy-Token": gw_tok, "X-Aorg-Target-Host": "api.github.com", "X-Aorg-Target-Scheme": "http"}), timeout=10)
+            assert bad_scheme.value.code == 400
+
             assert any(e.kind == "egress_deny" for e in gw_mgr.get_audit_events("lease", "t-gw"))
 
             # Cloud provider fail-closed egress check

@@ -565,10 +565,16 @@ class CloudSandboxProvider:
 
     def _resolve_claim_to_pod(self, claim_name: str) -> tuple[str, str]:
         sb = subprocess.run(
-            [self._kubectl, "get", "sandboxclaim", claim_name, "-n", self._namespace, "-o", "jsonpath={.status.sandbox.Name}"],
+            [self._kubectl, "get", "sandboxclaim", claim_name, "-n", self._namespace, "-o", "jsonpath={.status.sandbox.name}"],
             capture_output=True, text=True, timeout=15,
         )
-        sandbox_name = sb.stdout.strip() if (sb.returncode == 0 and sb.stdout.strip()) else claim_name
+        sandbox_name = sb.stdout.strip() if (sb.returncode == 0 and sb.stdout.strip()) else ""
+        if not sandbox_name:
+            legacy = subprocess.run(
+                [self._kubectl, "get", "sandboxclaim", claim_name, "-n", self._namespace, "-o", "jsonpath={.status.sandbox.Name}"],
+                capture_output=True, text=True, timeout=15,
+            )
+            sandbox_name = legacy.stdout.strip() if (legacy.returncode == 0 and legacy.stdout.strip()) else claim_name
         pod = subprocess.run(
             [self._kubectl, "get", "pods", "-n", self._namespace, "-l", f"agents.x-k8s.io/sandbox-name={sandbox_name}", "-o", "jsonpath={.items[0].metadata.name}"],
             capture_output=True, text=True, timeout=15,
@@ -628,11 +634,18 @@ class CloudSandboxProvider:
                     resolved_sandbox = str(resp.get("sandboxName") or claim)
                     resolved_pod = str(resp.get("podName") or resolved_sandbox)
                 else:
+                    k8s_api_version = str(self._cfg.get("api_version") or "extensions.agents.x-k8s.io/v1beta1")
+                    warm_pool = str(self._cfg.get("warm_pool") or tpl)
+                    claim_spec = (
+                        {"sandboxTemplateRef": {"name": tpl}}
+                        if k8s_api_version.lower().endswith("/v1alpha1")
+                        else {"warmPoolRef": {"name": warm_pool}}
+                    )
                     manifest = json.dumps({
-                        "apiVersion": "extensions.agents.x-k8s.io/v1alpha1",
+                        "apiVersion": k8s_api_version,
                         "kind": "SandboxClaim",
                         "metadata": {"name": claim, "namespace": self._namespace},
-                        "spec": {"sandboxTemplateRef": {"name": tpl}},
+                        "spec": claim_spec,
                     })
                     ap = subprocess.run([self._kubectl, "apply", "-f", "-"], input=manifest, text=True, capture_output=True, timeout=30)
                     if ap.returncode != 0:

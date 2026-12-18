@@ -1,5 +1,7 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
+using System.Formats.Tar;
+using System.IO.Compression;
 using System.Security.Cryptography;
 using System.Text;
 using AutoOrg.Core;
@@ -12,12 +14,93 @@ namespace GitHubSoftwareFactory;
 /// <summary>
 /// Manages an isolated per-issue shallow git clone of the target GitHub repository (`owner/repo`).
 /// Shared across the 3 Plane 3 tool adapters (`GitWorkspace`, `TestRunner`, `GitHubApi`).
+/// When <see cref="AttachSandboxes"/> is called (e.g. via `bindings/aorg.sandbox.toml`), workspace
+/// operations and unit tests run inside the portable Docker/local sandbox and clone through the
+/// host egress proxy's zero-secret HTTPS Credential Gateway (`$AORG_CRED_GATEWAY_GITHUB`).
 /// </summary>
 public sealed class RepoClonePool(string repoSlug, string runtimeTag) : IDisposable
 {
     private readonly ConcurrentDictionary<string, string> _clones = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, Task<IAgentSandbox>> _sandboxRepos = new(StringComparer.Ordinal);
+    private AgentSandboxManager? _sandboxes;
+    private SandboxProfileEntry? _sandboxProfile;
+
     public string RepoSlug => repoSlug;
     public string RuntimeTag => runtimeTag;
+    public bool IsSandboxed => _sandboxes is not null && _sandboxProfile is not null;
+
+    public void AttachSandboxes(AgentSandboxManager sandboxes, SandboxProfileEntry profile)
+    {
+        _sandboxes = sandboxes;
+        _sandboxProfile = profile;
+    }
+
+    public Task<IAgentSandbox> EnsureSandboxRepoAsync(string correlationId, CancellationToken ct = default)
+    {
+        if (_sandboxes is null || _sandboxProfile is null)
+            throw new InvalidOperationException("Sandboxes are not attached to this RepoClonePool.");
+
+        return _sandboxRepos.GetOrAdd(correlationId, id => InitSandboxRepoAsync(id, ct));
+    }
+
+    private async Task<IAgentSandbox> InitSandboxRepoAsync(string correlationId, CancellationToken ct)
+    {
+        var acq = await _sandboxes!.AcquireAsync("GitWorkspace", correlationId, _sandboxProfile!, ct);
+        var sandbox = acq.Sandbox;
+
+        var check = await sandbox.ExecAsync(new SandboxExecRequest("test -d /workspace/repo/.git"), ct);
+        if (check.ExitCode == 0)
+            return sandbox;
+
+        if (!repoSlug.All(c => char.IsLetterOrDigit(c) || c is '/' or '-' or '_' or '.'))
+            throw new InvalidOperationException($"Unsupported repository slug '{repoSlug}'.");
+
+        var hasGateway = _sandboxProfile!.Credentials?.Any(c => string.Equals(c.Name, "github", StringComparison.OrdinalIgnoreCase)) == true;
+        if (hasGateway)
+        {
+            var cloneCmd =
+                $"git -c \"http.extraHeader=X-Aorg-Proxy-Token: $AORG_CRED_GATEWAY_TOKEN\" clone --depth=1 \"$AORG_CRED_GATEWAY_GITHUB/{repoSlug}.git\" /workspace/repo";
+            var res = await sandbox.ExecAsync(new SandboxExecRequest(cloneCmd, TimeoutSeconds: 120), ct);
+            if (res.ExitCode != 0)
+                throw new InvalidOperationException($"Sandbox git clone failed (exit {res.ExitCode}): {res.Stderr}\n{res.Stdout}");
+        }
+        else
+        {
+            // Zero-secret fallback for remote clusters (e.g. k8s_agent_sandbox from a laptop) where the pod
+            // cannot dial back to a localhost egress proxy: clone on the host via `gh` and stream /workspace/repo
+            // into the pod over `ImportWorkspaceTarGzAsync` without ever exposing GitHub credentials inside the pod.
+            var hostDir = EnsureClone(correlationId);
+            var tarGz = CreateRepoTarGz(hostDir);
+            await sandbox.ImportWorkspaceTarGzAsync(tarGz, ct);
+        }
+
+        return sandbox;
+    }
+
+    private static byte[] CreateRepoTarGz(string repoDir)
+    {
+        using var ms = new MemoryStream();
+        using (var gz = new GZipStream(ms, CompressionLevel.Fastest, leaveOpen: true))
+        using (var tar = new TarWriter(gz, TarEntryFormat.Pax, leaveOpen: false))
+        {
+            foreach (var file in Directory.GetFiles(repoDir, "*", SearchOption.AllDirectories))
+            {
+                var rel = Path.GetRelativePath(repoDir, file).Replace('\\', '/');
+                if (rel.Contains("__pycache__", StringComparison.Ordinal)) continue;
+                tar.WriteEntry(file, $"repo/{rel}");
+            }
+        }
+        return ms.ToArray();
+    }
+
+    public async Task<string> GetSandboxDiffAsync(string correlationId, CancellationToken ct = default)
+    {
+        var sandbox = await EnsureSandboxRepoAsync(correlationId, ct);
+        await sandbox.ExecAsync(new SandboxExecRequest("git add -N .", WorkingDirectory: "/workspace/repo"), ct);
+        var res = await sandbox.ExecAsync(
+            new SandboxExecRequest("git diff HEAD -- . ':(exclude)__pycache__'", WorkingDirectory: "/workspace/repo"), ct);
+        return string.IsNullOrEmpty(res.Stdout) ? "(no changes)" : res.Stdout;
+    }
 
     public string EnsureClone(string correlationId)
     {
@@ -83,37 +166,79 @@ public sealed class GitWorkspaceToolAdapter(RepoClonePool pool) : IGitWorkspaceT
         return full.StartsWith(Path.GetFullPath(root), StringComparison.Ordinal) ? full : null;
     }
 
-    public Task<string> ListFilesAsync(OrgCallContext ctx, CancellationToken ct = default)
+    private static string? NormalizeRelPath(string relPath)
     {
+        var clean = relPath.Trim().Replace('\\', '/').TrimStart('/');
+        if (string.IsNullOrEmpty(clean) || clean.Split('/').Any(seg => seg is ".." or "."))
+            return null;
+        return clean;
+    }
+
+    public async Task<string> ListFilesAsync(OrgCallContext ctx, CancellationToken ct = default)
+    {
+        if (pool.IsSandboxed)
+        {
+            var sandbox = await pool.EnsureSandboxRepoAsync(ctx.CorrelationId, ct);
+            var entries = await sandbox.ListFilesAsync("repo", ct);
+            var rels = entries
+                .Where(e => !e.IsDirectory)
+                .Select(e => e.Path.Replace('\\', '/'))
+                .Select(p => p.StartsWith("repo/", StringComparison.Ordinal) ? p["repo/".Length..] : p)
+                .Where(rel => !rel.StartsWith(".git", StringComparison.Ordinal) && !rel.Contains("__pycache__"))
+                .OrderBy(rel => rel, StringComparer.Ordinal);
+            return string.Join("\n", rels);
+        }
+
         var dir = pool.EnsureClone(ctx.CorrelationId);
         var files = Directory.GetFiles(dir, "*", SearchOption.AllDirectories)
             .Select(f => Path.GetRelativePath(dir, f))
             .Where(rel => !rel.StartsWith(".git", StringComparison.Ordinal) && !rel.Contains("__pycache__"))
             .OrderBy(rel => rel, StringComparer.Ordinal);
-        return Task.FromResult(string.Join("\n", files));
+        return string.Join("\n", files);
     }
 
-    public Task<string> ReadFileAsync(OrgCallContext ctx, string path, CancellationToken ct = default)
+    public async Task<string> ReadFileAsync(OrgCallContext ctx, string path, CancellationToken ct = default)
     {
+        if (pool.IsSandboxed)
+        {
+            var rel = NormalizeRelPath(path);
+            if (rel is null) return $"INVALID_PATH: {path}";
+            var sandbox = await pool.EnsureSandboxRepoAsync(ctx.CorrelationId, ct);
+            try { return await sandbox.ReadFileTextAsync($"repo/{rel}", ct: ct); }
+            catch (SandboxException ex) when (ex.Code == SandboxErrorCode.NotFound) { return $"FILE_NOT_FOUND: {path}"; }
+        }
+
         var full = SafePath(pool.EnsureClone(ctx.CorrelationId), path);
-        return Task.FromResult(full is not null && File.Exists(full) ? File.ReadAllText(full) : $"FILE_NOT_FOUND: {path}");
+        return full is not null && File.Exists(full) ? File.ReadAllText(full) : $"FILE_NOT_FOUND: {path}";
     }
 
-    public Task<string> WriteFileAsync(OrgCallContext ctx, string path, string content, CancellationToken ct = default)
+    public async Task<string> WriteFileAsync(OrgCallContext ctx, string path, string content, CancellationToken ct = default)
     {
+        if (pool.IsSandboxed)
+        {
+            var rel = NormalizeRelPath(path);
+            if (rel is null) return $"INVALID_PATH: {path}";
+            var sandbox = await pool.EnsureSandboxRepoAsync(ctx.CorrelationId, ct);
+            await sandbox.WriteFileTextAsync($"repo/{rel}", content, ct);
+            return $"Wrote {content.Length} chars to {path}";
+        }
+
         var full = SafePath(pool.EnsureClone(ctx.CorrelationId), path);
-        if (full is null) return Task.FromResult($"INVALID_PATH: {path}");
+        if (full is null) return $"INVALID_PATH: {path}";
         Directory.CreateDirectory(Path.GetDirectoryName(full)!);
         File.WriteAllText(full, content);
-        return Task.FromResult($"Wrote {content.Length} chars to {path}");
+        return $"Wrote {content.Length} chars to {path}";
     }
 
-    public Task<string> GitDiffAsync(OrgCallContext ctx, CancellationToken ct = default)
+    public async Task<string> GitDiffAsync(OrgCallContext ctx, CancellationToken ct = default)
     {
+        if (pool.IsSandboxed)
+            return await pool.GetSandboxDiffAsync(ctx.CorrelationId, ct);
+
         var dir = pool.EnsureClone(ctx.CorrelationId);
         RepoClonePool.Shell("git", ["add", "-N", "."], dir);
         var (_, diff, _) = RepoClonePool.Shell("git", ["diff", "HEAD", "--", ".", ":(exclude)__pycache__"], dir);
-        return Task.FromResult(string.IsNullOrEmpty(diff) ? "(no changes)" : diff);
+        return string.IsNullOrEmpty(diff) ? "(no changes)" : diff;
     }
 
     public async Task<string> ComputeDiffHashAsync(OrgCallContext ctx, CancellationToken ct = default)
@@ -128,11 +253,19 @@ public sealed class GitWorkspaceToolAdapter(RepoClonePool pool) : IGitWorkspaceT
 /// </summary>
 public sealed class TestRunnerToolAdapter(RepoClonePool pool) : ITestRunnerTool
 {
-    public Task<string> RunTestsAsync(OrgCallContext ctx, string diffHash, CancellationToken ct = default)
+    public async Task<string> RunTestsAsync(OrgCallContext ctx, string diffHash, CancellationToken ct = default)
     {
+        if (pool.IsSandboxed)
+        {
+            var sandbox = await pool.EnsureSandboxRepoAsync(ctx.CorrelationId, ct);
+            var res = await sandbox.ExecAsync(
+                new SandboxExecRequest("python3 -m unittest -v", WorkingDirectory: "/workspace/repo", TimeoutSeconds: 90), ct);
+            return res.ExitCode == 0 ? "Passed" : $"Failed:\n{res.Stdout}\n{res.Stderr}";
+        }
+
         var dir = pool.EnsureClone(ctx.CorrelationId);
         var (rc, stdout, stderr) = RepoClonePool.Shell("python3", ["-m", "unittest", "-v"], dir);
-        return Task.FromResult(rc == 0 ? "Passed" : $"Failed:\n{stdout}\n{stderr}");
+        return rc == 0 ? "Passed" : $"Failed:\n{stdout}\n{stderr}";
     }
 }
 
@@ -161,13 +294,30 @@ public sealed class GitHubApiToolAdapter(RepoClonePool pool) : IGitHubApiTool
         return Task.FromResult(res);
     }
 
-    public Task<string> PushBranchAndOpenPrAsync(
+    public async Task<string> PushBranchAndOpenPrAsync(
         OrgCallContext ctx, int issueNumber, string branch, string title, string body, string diffHash, CancellationToken ct = default)
     {
         var idem = ctx.IdempotencyKey ?? $"{ctx.CorrelationId}:pr:{issueNumber}:{diffHash}";
-        if (_executed.TryGetValue(idem, out var cached)) return Task.FromResult(cached);
+        if (_executed.TryGetValue(idem, out var cached)) return cached;
 
         var dir = pool.EnsureClone(ctx.CorrelationId);
+        if (pool.IsSandboxed)
+        {
+            var diff = await pool.GetSandboxDiffAsync(ctx.CorrelationId, ct);
+            var actualHash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(diff)))[..12].ToLowerInvariant();
+            if (!string.Equals(actualHash, diffHash, StringComparison.OrdinalIgnoreCase))
+                throw new InvalidOperationException($"Sandbox diff hash mismatch at PR gate: expected {diffHash}, got {actualHash}.");
+
+            var patchFile = Path.Combine(Path.GetTempPath(), $"aorg-patch-{Guid.NewGuid():N}.diff");
+            await File.WriteAllTextAsync(patchFile, diff, ct);
+            try
+            {
+                var (applyRc, _, applyErr) = RepoClonePool.Shell("git", ["apply", "--whitespace=nowarn", patchFile], dir);
+                if (applyRc != 0) throw new InvalidOperationException($"git apply from sandbox failed: {applyErr}");
+            }
+            finally { try { File.Delete(patchFile); } catch { } }
+        }
+
         var cleanBranch = $"{pool.RuntimeTag}/{branch.TrimStart('/')}-{diffHash[..Math.Min(6, diffHash.Length)]}"
             .Replace(" ", "-").Replace("..", "-");
 
@@ -186,7 +336,7 @@ public sealed class GitHubApiToolAdapter(RepoClonePool pool) : IGitHubApiTool
 
         OpenedPullRequests.Add(prUrl);
         _executed[idem] = prUrl;
-        return Task.FromResult(prUrl);
+        return prUrl;
     }
 }
 
@@ -197,10 +347,13 @@ public sealed class GitHubApiToolAdapter(RepoClonePool pool) : IGitHubApiTool
 /// </summary>
 public sealed class GitHubFactoryToolModule : IOrgToolModule
 {
+    private RepoClonePool? _pool;
+
     public IReadOnlyList<IOrgToolAdapter> CreateTools(IReadOnlyDictionary<string, string> options)
     {
         var repo = options.TryGetValue("repo", out var r) && !string.IsNullOrWhiteSpace(r) ? r : "danielgerlag/auto-org-factory-demo";
-        var pool = new RepoClonePool(repo, "maf-viz");
+        _pool = new RepoClonePool(repo, "maf-viz");
+        var pool = _pool;
         AppDomain.CurrentDomain.ProcessExit += (_, _) => pool.Dispose();
         return
         [
@@ -208,6 +361,13 @@ public sealed class GitHubFactoryToolModule : IOrgToolModule
             AutoOrg.Runtime.Maf.TypedContractBridge.AdaptTool<ITestRunnerTool>(new TestRunnerToolAdapter(pool)),
             AutoOrg.Runtime.Maf.TypedContractBridge.AdaptTool<IGitHubApiTool>(new GitHubApiToolAdapter(pool))
         ];
+    }
+
+    public void AttachSandboxes(AgentSandboxManager sandboxes, SandboxProfileEntry? defaultProfile)
+    {
+        var profile = sandboxes.TryGetProfile("gh-builder") ?? defaultProfile;
+        if (_pool is not null && profile is not null)
+            _pool.AttachSandboxes(sandboxes, profile);
     }
 
     public Task<Dictionary<string, object?>> PrepareInboundPayloadAsync(

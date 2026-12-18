@@ -145,10 +145,10 @@ class AgentSandboxManager:
     def destroy(self, agent_name: str, thread_key: str, purge_workspace: bool = False) -> bool:
         return self.provider.destroy(agent_name, thread_key, purge_workspace=purge_workspace)
 
-    def _ensure_proxy(self, bind_host: str) -> SandboxEgressProxy:
+    def _ensure_proxy(self, bind_host: str, port: int = 0) -> SandboxEgressProxy:
         with self._lock:
             if self.egress_proxy is None:
-                self.egress_proxy = SandboxEgressProxy(bind_host=bind_host, port=0, on_audit=self._record_audit)
+                self.egress_proxy = SandboxEgressProxy(bind_host=bind_host, port=port, on_audit=self._record_audit)
             return self.egress_proxy
 
     def _ensure_identity_broker(self, bind_host: str) -> SandboxIdentityBroker:
@@ -168,8 +168,9 @@ class AgentSandboxManager:
             return None
 
         is_container = str(self.cfg.get("backend", "local_dir")).strip().lower() in ("docker", "oci")
-        bind_host = "0.0.0.0" if is_container else "127.0.0.1"
-        container_host = "host.docker.internal" if is_container else "127.0.0.1"
+        custom_proxy_host = str(self.cfg.get("proxy_host") or "").strip()
+        bind_host = "0.0.0.0" if (is_container or custom_proxy_host) else "127.0.0.1"
+        container_host = custom_proxy_host or ("host.docker.internal" if is_container else "127.0.0.1")
 
         proxy_tok: str | None = None
         id_tok: str | None = None
@@ -177,7 +178,9 @@ class AgentSandboxManager:
         h_env: dict[str, str] = {}
 
         if needs_proxy:
-            proxy = self._ensure_proxy(bind_host)
+            raw_port = self.cfg.get("proxy_port")
+            proxy_port = int(raw_port) if raw_port is not None and str(raw_port).isdigit() and 1 <= int(raw_port) <= 65535 else 0
+            proxy = self._ensure_proxy(bind_host, proxy_port)
             proxy_tok = proxy.register_lease(agent_name, thread_key, profile_cfg)
             c_url = proxy.build_proxy_url(proxy_tok, container_host)
             h_url = proxy.build_proxy_url(proxy_tok, "127.0.0.1")
@@ -203,7 +206,12 @@ class AgentSandboxManager:
 
         if needs_id or bool(profile_cfg.get("credentials")):
             existing_np = str((profile_cfg.get("env") or {}).get("NO_PROXY") or (profile_cfg.get("env") or {}).get("no_proxy") or "").strip()
-            bypass = f"{existing_np},127.0.0.1,localhost,host.docker.internal" if existing_np else "127.0.0.1,localhost,host.docker.internal"
+            default_bypass = (
+                f"127.0.0.1,localhost,host.docker.internal,{custom_proxy_host}"
+                if custom_proxy_host
+                else "127.0.0.1,localhost,host.docker.internal"
+            )
+            bypass = f"{existing_np},{default_bypass}" if existing_np else default_bypass
             for npk in ("NO_PROXY", "no_proxy"):
                 c_env[npk] = bypass
                 h_env[npk] = bypass

@@ -116,7 +116,7 @@ python examples/GitHubSoftwareFactory/langgraph/app.py \
   --repo danielgerlag/auto-org-factory-demo --issue 2 --issue 3
 ```
 
-## Run the Interactive Visualizer (`aorg viz`)
+## Run the Interactive Visualizer & Management UI (`aorg viz`)
 
 ```bash
 # 1. LIVE GitHub-wired visualizer using GitHub Copilot SDK bindings (`aorg.copilot.toml`)
@@ -128,7 +128,39 @@ aorg viz examples/GitHubSoftwareFactory/github-factory.aorg \
   --tools-assembly examples/GitHubSoftwareFactory/maf/bin/Debug/net10.0/GitHubSoftwareFactory.dll \
   --opt repo=danielgerlag/auto-org-factory-demo --port 5186
 
-# 2. Safe dry-run visualizer with mocked tools (no branches pushed or PRs opened)
+# 2. LIVE Docker Sandbox + Zero-Secret Egress Proxy variant (`aorg.sandbox.toml`) with Mission Control
+#    Host resolves GITHUB_TOKEN from `gh auth token`; the token is scrubbed from the container and
+#    injected on the wire by the host egress proxy (`$AORG_CRED_GATEWAY_GITHUB`) during `git clone`.
+#    `GitWorkspace` & `TestRunner` run inside Docker; `GitHubApi` stays on the host and applies only
+#    the hash-verified patch.
+#    - Open http://127.0.0.1:5186/mission to dispatch an issue (enter e.g. `6` or `#6` in Dispatch)
+#      and inspect the live container, `/workspace/repo` files, and egress audit log under
+#      Explore -> Sandboxes (the topology visualizer is also available at http://127.0.0.1:5186).
+export GITHUB_TOKEN="$(gh auth token)"
+dotnet build examples/GitHubSoftwareFactory/maf/GitHubSoftwareFactory.csproj
+aorg viz examples/GitHubSoftwareFactory/github-factory.aorg \
+  --bindings examples/GitHubSoftwareFactory/bindings/aorg.sandbox.toml \
+  --tools-assembly examples/GitHubSoftwareFactory/maf/bin/Debug/net10.0/GitHubSoftwareFactory.dll \
+  --opt repo=danielgerlag/auto-org-factory-demo --port 5186
+
+# 3. LIVE Kubernetes Agent Sandbox variant (`aorg.k8s-sandbox.toml`, `kubernetes-sigs/agent-sandbox`)
+#    Requires a cluster with `agent-sandbox` installed (`sandbox-with-extensions.yaml`) and the template applied:
+#      kubectl apply -f examples/GitHubSoftwareFactory/k8s/sandbox-template.yaml
+#    Open http://127.0.0.1:5186/mission to dispatch an issue and inspect the claimed K8s pod under Explore -> Sandboxes.
+dotnet build examples/GitHubSoftwareFactory/maf/GitHubSoftwareFactory.csproj
+aorg viz examples/GitHubSoftwareFactory/github-factory.aorg \
+  --bindings examples/GitHubSoftwareFactory/bindings/aorg.k8s-sandbox.toml \
+  --tools-assembly examples/GitHubSoftwareFactory/maf/bin/Debug/net10.0/GitHubSoftwareFactory.dll \
+  --opt repo=danielgerlag/auto-org-factory-demo --port 5186
+
+# 4. Safe dry-run visualizer with mocked tools (no branches pushed or PRs opened)
 aorg viz examples/GitHubSoftwareFactory/github-factory.aorg \
   --bindings examples/GitHubSoftwareFactory/bindings/aorg.copilot.toml --mock-tools --port 5186
 ```
+
+### How the Docker Sandbox & Egress Proxy Variant Works (`bindings/aorg.sandbox.toml`)
+
+- **Shared per-issue container (`GitWorkspace/GH-<n>`):** When `[sandboxes]` is configured, `GitHubFactoryToolModule.AttachSandboxes` binds `RepoClonePool` to `engine.Sandboxes` so `BugFixerAgent`, `FeatureBuilderAgent`, `TestRunner`, and `ReviewerAgent` share one Docker container per issue while `.aorg` tool attenuation still keeps `ReviewerAgent` read-only.
+- **Zero-secret `git clone`:** Host `GITHUB_TOKEN` is scrubbed from the container environment. Inside Docker, `git clone` targets `$AORG_CRED_GATEWAY_GITHUB/<owner>/<repo>.git` with `X-Aorg-Proxy-Token: $AORG_CRED_GATEWAY_TOKEN`; the host egress proxy opens TLS to `github.com`, injects `Authorization: Basic` (`scheme = "Basic:x-access-token"`), and records `egress_allow (credential=github)` in Mission Control.
+- **Irreversible boundary stays on the host:** `PRGateActor`'s `GitHubApi.push_branch_and_open_pr` never runs inside the container—it pulls the diff from the sandbox, verifies `SHA256(diff)[..12] == diff_hash`, applies it to a clean host clone, and opens the PR via `gh`.
+- **Inspect & clean up in Mission Control:** Open `http://127.0.0.1:5186/mission` → **Explore → Sandboxes** to browse `/workspace/repo`, view exec/egress audit events, or **Snapshot / Revoke / Destroy** containers (idle containers also auto-suspend after `idle_ttl_minutes`). See [`docs/sandboxes.md`](../../docs/sandboxes.md) for full details.

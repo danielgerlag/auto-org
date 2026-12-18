@@ -240,9 +240,14 @@ class SandboxEgressProxy:
                     if req_host.startswith("*."):
                         self._send_text(400, "Wildcard credential rule requires an explicit X-Aorg-Target-Host header.")
                         return
-                    scheme = "http" if (self.headers.get("X-Aorg-Target-Scheme") or "").strip().lower() == "http" else "https"
+                    requested_http = (self.headers.get("X-Aorg-Target-Scheme") or "").strip().lower() == "http"
+                    scheme = "http" if requested_http else "https"
                     target_url = f"{scheme}://{req_host}{upstream_path}"
                     gp = urlsplit(target_url)
+                    if requested_http and (gp.hostname or "").strip("[]").lower() not in ("127.0.0.1", "localhost", "::1"):
+                        parent._emit("egress_deny", lease, f"Gateway denied plaintext HTTP downgrade to non-loopback host '{gp.hostname}' for rule '{rule_name}'", {"host": gp.hostname or "", "rule": rule_name, "method": self.command})
+                        self._send_text(400, "X-Aorg-Target-Scheme: http is only permitted for loopback hosts; upstream credentials require HTTPS.")
+                        return
                     gport = gp.port or (443 if gp.scheme == "https" else 80)
                     if not gp.hostname or not any(host_matches(str(h), gp.hostname, gport) for h in (rule.get("hosts") or [])):
                         parent._emit("egress_deny", lease, f"Gateway denied host '{gp.hostname}' for rule '{rule_name}'", {"host": gp.hostname or "", "rule": rule_name, "method": self.command})
@@ -297,7 +302,12 @@ class SandboxEgressProxy:
                         header_name = str(rule.get("header") or "Authorization").strip()
                         raw_scheme = rule.get("scheme")
                         scheme = "Bearer" if raw_scheme is None else str(raw_scheme).strip()
-                        out_headers[header_name] = f"{scheme} {secret}" if scheme else secret
+                        if scheme.lower().startswith("basic:"):
+                            user = scheme[6:]
+                            encoded = base64.b64encode(f"{user}:{secret}".encode("utf-8")).decode("ascii")
+                            out_headers[header_name] = f"Basic {encoded}"
+                        else:
+                            out_headers[header_name] = f"{scheme} {secret}" if scheme else secret
                         cred_name = str(rule.get("name") or "")
 
                 parent._emit(

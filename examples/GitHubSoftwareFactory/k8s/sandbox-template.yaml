@@ -1,0 +1,54 @@
+# Kubernetes SIG Apps Agent Sandbox template for GitHubSoftwareFactory
+# Install controller + CRDs first:
+#   kubectl apply -f https://github.com/kubernetes-sigs/agent-sandbox/releases/latest/download/sandbox-with-extensions.yaml
+# Then apply this template:
+#   kubectl apply -f examples/GitHubSoftwareFactory/k8s/sandbox-template.yaml
+apiVersion: extensions.agents.x-k8s.io/v1beta1
+kind: SandboxTemplate
+metadata:
+  name: gh-builder-sandbox
+  namespace: default
+spec:
+  podTemplate:
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: sandbox
+          image: python:3.12
+          command: ["sh", "-c", "mkdir -p /workspace && trap 'exit 0' TERM INT; while :; do sleep 3600 & wait $!; done"]
+          workingDir: /workspace
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: "250m"
+              memory: "512Mi"
+            limits:
+              cpu: "2"
+              memory: "2Gi"
+          volumeMounts:
+            - name: workspace
+              mountPath: /workspace
+      volumes:
+        - name: workspace
+          emptyDir:
+            sizeLimit: 2Gi
+---
+apiVersion: extensions.agents.x-k8s.io/v1beta1
+kind: SandboxWarmPool
+metadata:
+  name: gh-builder-sandbox
+  namespace: default
+spec:
+  replicas: 1
+  sandboxTemplateRef:
+    name: gh-builder-sandbox

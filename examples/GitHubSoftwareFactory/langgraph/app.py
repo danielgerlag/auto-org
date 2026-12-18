@@ -5,6 +5,7 @@ fixes bugs / implements features, runs real unit tests + cross-vendor review, an
 """
 import argparse
 import json
+import os
 from pathlib import Path
 import subprocess
 
@@ -50,6 +51,18 @@ def main() -> None:
             bindings_path=bindings_path,
             tools=tools_map,
         )
+        if engine.sandboxes is not None:
+            profiles = (engine.sandboxes.cfg.get("profiles") or {})
+            profile_name = "gh-builder" if "gh-builder" in profiles else next(iter(profiles), None)
+            if profile_name and isinstance(profiles.get(profile_name), dict):
+                prof_cfg = profiles[profile_name]
+                pool.attach_sandboxes(engine.sandboxes, profile_name, prof_cfg)
+                print(f"Sandbox: {engine.sandboxes.cfg.get('backend')} (profile={profile_name}, egress={prof_cfg.get('egress', 'deny_all')})")
+                for cred in prof_cfg.get("credentials") or []:
+                    env_name = str(cred.get("secret_env") or "")
+                    if env_name and not os.environ.get(env_name):
+                        print(f'  ⚠ Host env `{env_name}` is unset — run `export {env_name}="$(gh auth token)"` so the egress proxy can inject `{cred.get("name")}` credentials.')
+
         builder_tier = engine.bindings.get("models", {}).get("tiers", {}).get("builder-llm", {})
         print(f"Bindings: {bindings_path.name} (builder-llm={builder_tier.get('provider')}/{builder_tier.get('deployment')})")
 
@@ -59,10 +72,17 @@ def main() -> None:
             issue_id = f"GH-{num}"
             print(f"--- Issue #{num}: {title} ---")
             before = len(engine.flight_log)
+            before_sbx = len(engine.sandboxes.get_audit_events(limit=1000)) if engine.sandboxes is not None else 0
             ev: GitHubIssueEvent = {"issue_id": issue_id, "issue_number": num, "title": title, "body": body}
             engine.submit_external(issue_id, "GitHubWebhook", GitHubSoftwareFactoryNames.Actors.TriageActor, "GitHubIssueEvent", dict(ev))
             for fl in engine.flight_log[before:]:
                 print(f"  • {fl['event_kind']:24s} | {fl['principal']:34s} | {fl['detail']}")
+            if engine.sandboxes is not None:
+                sbx_events = engine.sandboxes.get_audit_events(limit=1000)[before_sbx:]
+                if sbx_events:
+                    print("  Sandbox & Egress Audit:")
+                    for se in sbx_events:
+                        print(f"    [{se.kind:13s}] {se.agent_name}/{se.thread_key} | {se.summary}")
             print()
 
         print(f"Opened PRs (LangGraph): {opened_prs}")

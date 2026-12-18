@@ -41,7 +41,6 @@ function fieldEditor(field, value, enums, automatic) {
   } else if (automatic) input.placeholder = 'Generate on send';
   else if (type === 'Timestamp') input.placeholder = 'ISO 8601 date and time';
   input.value = value == null ? '' : structured ? JSON.stringify(value) : String(value);
-  input.required = !optional && !automatic;
   const hint = [type, automatic ? 'Auto' : optional ? 'Optional' : ''].filter(Boolean).join(' · ');
   const label = el('label', '', el('span', 'mc-field-name', name, el('small', '', hint)), input);
   function read() {
@@ -115,7 +114,7 @@ export function payloadEditor(fields, enums, initial, report) {
       const payload = read();
       const id = payload[autoId];
       if (autoId && (id == null || (typeof id === 'string' && !id.trim()))) payload[autoId] = correlationId;
-      validate(payload, false);
+      validate(payload, true);
       return payload;
     },
   };

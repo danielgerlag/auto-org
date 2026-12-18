@@ -1,0 +1,66 @@
+# GitHubSoftwareFactory bindings with Portable Agent Sandboxes + Zero-Secret Egress Proxy
+#
+# Run locally (host resolves GITHUB_TOKEN from `gh auth token`; token is scrubbed inside the container):
+#   export GITHUB_TOKEN="$(gh auth token)"
+#   dotnet run --project examples/GitHubSoftwareFactory/maf -- \
+#     --bindings examples/GitHubSoftwareFactory/bindings/aorg.sandbox.toml \
+#     --repo danielgerlag/auto-org-factory-demo --issue 6
+
+[foundry]
+endpoint = "${FOUNDRY_ENDPOINT}"
+
+[models.tiers."builder-llm"]
+provider = "foundry"
+deployment = "gpt-6.2-sol"
+protocol = "responses"
+
+[models.tiers."reviewer-llm"]
+provider = "foundry"
+deployment = "DeepSeek-V4-Flash"
+protocol = "chat_completions"
+
+[judges.decision_tiers."fast-judge"]
+provider = "foundry"
+deployment = "Decision-1.1"
+mode = "native_decisions"
+
+[tunables]
+"TriageRoute#0" = 0.60
+
+[memories.FactoryAuditLog]
+backend = "jsonl_hash_log"
+path = "../data/factory-audit.jsonl"
+
+[threads]
+backend = "json_dir"
+path = "../data/threads"
+
+[sandboxes]
+backend = "docker"
+idle_ttl_minutes = 30
+
+[sandboxes.profiles.gh-builder]
+image = "python:3.12"
+workdir = "/workspace"
+persist_user_toolchains = true
+cpu = 2.0
+memory_mb = 2048
+# Note: on macOS/Windows VM-based Docker/Podman, `--internal` (`proxy_only`) strips the route to
+# `host.docker.internal`. `allow_all` + `[[credentials]]` still runs the host egress proxy,
+# scrubs GITHUB_TOKEN from the container, and injects it via `$AORG_CRED_GATEWAY_GITHUB`.
+egress = "allow_all"
+allowed_hosts = ["github.com", "api.github.com", "pypi.org", "files.pythonhosted.org"]
+
+[[sandboxes.profiles.gh-builder.credentials]]
+name = "github"
+hosts = ["github.com"]
+header = "Authorization"
+scheme = "Basic:x-access-token"
+secret_env = "GITHUB_TOKEN"
+
+[[sandboxes.profiles.gh-builder.credentials]]
+name = "github_api"
+hosts = ["api.github.com"]
+header = "Authorization"
+scheme = "Bearer"
+secret_env = "GITHUB_TOKEN"

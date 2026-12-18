@@ -30,6 +30,15 @@ spec:
             matchLabels:
               {{- include "aorg.serverSelectorLabels" . | nindent 14 }}
     {{- end }}
+    {{- if and .Values.sandboxes.enabled (gt (int .Values.sandboxes.egressProxyPort) 0) }}
+    - ports:
+        - protocol: TCP
+          port: {{ .Values.sandboxes.egressProxyPort }}
+      from:
+        - podSelector:
+            matchLabels:
+              autoorg.dev/sandbox-template: {{ .Values.sandboxes.templateName }}
+    {{- end }}
 {{- if .Values.postgresql.bundled }}
 ---
 apiVersion: networking.k8s.io/v1

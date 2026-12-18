@@ -1,0 +1,55 @@
+# GitHubSoftwareFactory bindings with Kubernetes Agent Sandboxes (`kubernetes-sigs/agent-sandbox`)
+#
+# Prerequisites:
+#   1. A Kubernetes cluster with `kubernetes-sigs/agent-sandbox` CRDs & controller installed
+#   2. Apply the SandboxTemplate:
+#        kubectl apply -f examples/GitHubSoftwareFactory/k8s/sandbox-template.yaml
+#   3. Run with `aorg viz` (Mission Control at http://127.0.0.1:5186/mission):
+#        dotnet build examples/GitHubSoftwareFactory/maf/GitHubSoftwareFactory.csproj
+#        aorg viz examples/GitHubSoftwareFactory/github-factory.aorg \
+#          --bindings examples/GitHubSoftwareFactory/bindings/aorg.k8s-sandbox.toml \
+#          --tools-assembly examples/GitHubSoftwareFactory/maf/bin/Debug/net10.0/GitHubSoftwareFactory.dll \
+#          --opt repo=danielgerlag/auto-org-factory-demo --port 5186
+
+[foundry]
+endpoint = "${FOUNDRY_ENDPOINT}"
+
+[models.tiers."builder-llm"]
+provider = "foundry"
+deployment = "gpt-6.2-sol"
+protocol = "responses"
+
+[models.tiers."reviewer-llm"]
+provider = "foundry"
+deployment = "DeepSeek-V4-Flash"
+protocol = "chat_completions"
+
+[judges.decision_tiers."fast-judge"]
+provider = "foundry"
+deployment = "Decision-1.1"
+mode = "native_decisions"
+
+[tunables]
+"TriageRoute#0" = 0.60
+
+[memories.FactoryAuditLog]
+backend = "jsonl_hash_log"
+path = "../data/factory-audit.jsonl"
+
+[threads]
+backend = "json_dir"
+path = "../data/threads"
+
+[sandboxes]
+backend = "k8s_agent_sandbox"
+namespace = "default"
+template = "gh-builder-sandbox"
+idle_ttl_minutes = 30
+
+[sandboxes.profiles.gh-builder]
+image = "python:3.12"
+workdir = "/workspace"
+persist_user_toolchains = true
+cpu = 2.0
+memory_mb = 2048
+egress = "allow_all"

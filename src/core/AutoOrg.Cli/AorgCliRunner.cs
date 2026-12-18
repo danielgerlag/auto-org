@@ -1187,6 +1187,8 @@ public static class AorgCliRunner
 
         await using var engine = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, foundryConfig, toolAdapters, roleTasks, externs,
             proofTrust: spec.Assurance is null ? null : ProofTrustOptions.FromEnvironment().WithReverification());
+        if (module is not null && engine.Sandboxes is not null)
+            module.AttachSandboxes(engine.Sandboxes, engine.Sandboxes.Binding.ProfileMap.Values.FirstOrDefault());
         var scenarios = modulePresets.Count > 0 ? modulePresets : WorldScenarioDeriver.DeriveFromSpec(spec);
 
         stdout.WriteLine($"Running `{spec.Name}` v{spec.Version} ({scenarios.Count} scenario(s), mockTools={mockTools}, plugin={(module?.GetType().Name ?? "none")})");
@@ -1256,6 +1258,8 @@ public static class AorgCliRunner
         var broker = new InteractiveRoleTaskBroker(moduleRoleTasks ?? new AutoApproveHandler(spec), interactiveByDefault: true);
         await using var engine = new OrgFabricEngine(bundle, vizPolicy, foundryConfig, toolAdapters, broker, externs,
             proofTrust: spec.Assurance is null ? null : ProofTrustOptions.FromEnvironment().WithReverification());
+        if (module is not null && engine.Sandboxes is not null)
+            module.AttachSandboxes(engine.Sandboxes, engine.Sandboxes.Binding.ProfileMap.Values.FirstOrDefault());
         var tla = TlaEmitter.EmitPreview(spec);
         var scenarios = module is not null ? modulePresets : WorldScenarioDeriver.DeriveFromSpec(spec);
 

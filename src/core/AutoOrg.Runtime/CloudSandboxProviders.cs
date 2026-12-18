@@ -258,9 +258,14 @@ public sealed class KubernetesAgentSandboxProvider : IAgentSandboxProvider
         }
         else
         {
+            var apiVersion = _ctx.Binding.Options?.GetValueOrDefault("api_version") ?? "extensions.agents.x-k8s.io/v1beta1";
+            var warmPool = _ctx.Binding.Options?.GetValueOrDefault("warm_pool") ?? template;
+            object claimSpec = apiVersion.EndsWith("/v1alpha1", StringComparison.OrdinalIgnoreCase)
+                ? new { sandboxTemplateRef = new { name = template } }
+                : new { warmPoolRef = new { name = warmPool } };
             var manifest = JsonSerializer.Serialize(new
             {
-                apiVersion = "extensions.agents.x-k8s.io/v1alpha1",
+                apiVersion,
                 kind = "SandboxClaim",
                 metadata = new
                 {
@@ -272,7 +277,7 @@ public sealed class KubernetesAgentSandboxProvider : IAgentSandboxProvider
                         ["autoorg.dev/profile"] = SandboxConventions.SafeToken(profile.Name)
                     }
                 },
-                spec = new { sandboxTemplateRef = new { name = template } }
+                spec = claimSpec
             });
             var applyRes = await RunKubectlAsync(["apply", "-f", "-"], stdin: manifest, timeoutSec: 30, ct: ct).ConfigureAwait(false);
             if (applyRes.ExitCode != 0)
@@ -344,8 +349,13 @@ public sealed class KubernetesAgentSandboxProvider : IAgentSandboxProvider
 
     internal async Task<(string SandboxName, string PodName)> ResolveClaimToPodAsync(string claimName, CancellationToken ct)
     {
-        var sbRes = await RunKubectlAsync(["get", "sandboxclaim", claimName, "-n", _namespace, "-o", "jsonpath={.status.sandbox.Name}"], timeoutSec: 15, ct: ct).ConfigureAwait(false);
-        var sandboxName = sbRes.ExitCode == 0 && !string.IsNullOrWhiteSpace(sbRes.Stdout) ? sbRes.Stdout.Trim() : claimName;
+        var sbRes = await RunKubectlAsync(["get", "sandboxclaim", claimName, "-n", _namespace, "-o", "jsonpath={.status.sandbox.name}"], timeoutSec: 15, ct: ct).ConfigureAwait(false);
+        var sandboxName = sbRes.ExitCode == 0 && !string.IsNullOrWhiteSpace(sbRes.Stdout) ? sbRes.Stdout.Trim() : "";
+        if (string.IsNullOrWhiteSpace(sandboxName))
+        {
+            var legacyRes = await RunKubectlAsync(["get", "sandboxclaim", claimName, "-n", _namespace, "-o", "jsonpath={.status.sandbox.Name}"], timeoutSec: 15, ct: ct).ConfigureAwait(false);
+            sandboxName = legacyRes.ExitCode == 0 && !string.IsNullOrWhiteSpace(legacyRes.Stdout) ? legacyRes.Stdout.Trim() : claimName;
+        }
 
         // Upstream agent-sandbox labels pods with `agents.x-k8s.io/sandbox-name` (or pod name == sandboxName).
         var podRes = await RunKubectlAsync(

@@ -46,6 +46,24 @@ IOrgToolAdapter[] tools =
 
 var config = OrgRuntimeConfig.FromBindingsFile(bindingsFile, spec);
 await using var engine = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, config, tools, new AutoRespondRoleTaskHandler());
+if (engine.Sandboxes is not null)
+{
+    var sbxProfile = config.ResolveSandboxProfile("BugFixerAgent")
+        ?? engine.Sandboxes.Binding.ProfileMap.Values.FirstOrDefault();
+    if (sbxProfile is not null)
+    {
+        clonePool.AttachSandboxes(engine.Sandboxes, sbxProfile);
+        Console.WriteLine($"Sandbox: {engine.Sandboxes.Binding.Backend} (profile={sbxProfile.Name}, egress={sbxProfile.Egress})");
+        if (sbxProfile.Credentials is { Count: > 0 } creds)
+        {
+            foreach (var c in creds)
+            {
+                if (!string.IsNullOrEmpty(c.SecretEnv) && string.IsNullOrEmpty(Environment.GetEnvironmentVariable(c.SecretEnv)))
+                    Console.WriteLine($"  ⚠ Host env `{c.SecretEnv}` is unset — run `export {c.SecretEnv}=\"$(gh auth token)\"` so the egress proxy can inject `{c.Name}` credentials.");
+            }
+        }
+    }
+}
 Console.WriteLine($"Bindings: {Path.GetFileName(bindingsFile)} (builder-llm={config.ModelTiers["builder-llm"].Provider}/{config.ModelTiers["builder-llm"].Deployment})");
 
 // 3. Fetch real GitHub issues via `gh` CLI (either requested --issue numbers or all open issues)
@@ -57,6 +75,7 @@ foreach (var (num, title, body) in issues)
     var issueId = $"GH-{num}";
     Console.WriteLine($"--- Issue #{num}: {title} ---");
     var before = engine.FlightLog.Count;
+    var beforeSbx = engine.Sandboxes?.GetAuditEvents(limit: 1000).Count ?? 0;
     await engine.SubmitExternalAsync(
         correlationId: issueId,
         externalSender: "GitHubWebhook",
@@ -66,6 +85,16 @@ foreach (var (num, title, body) in issues)
 
     foreach (var ev in engine.FlightLog.Skip(before))
         Console.WriteLine($"  • {ev.EventKind,-24} | {ev.Principal,-34} | {ev.Detail}");
+    if (engine.Sandboxes is not null)
+    {
+        var sbxEvents = engine.Sandboxes.GetAuditEvents(limit: 1000).Skip(beforeSbx).ToList();
+        if (sbxEvents.Count > 0)
+        {
+            Console.WriteLine("  Sandbox & Egress Audit:");
+            foreach (var se in sbxEvents)
+                Console.WriteLine($"    [{se.Kind,-13}] {se.AgentName}/{se.ThreadKey} | {se.Summary}");
+        }
+    }
     Console.WriteLine();
 }
 

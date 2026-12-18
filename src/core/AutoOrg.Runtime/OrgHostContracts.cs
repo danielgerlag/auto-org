@@ -121,6 +121,7 @@ public interface IOrgToolModule
     IOrgExternDispatcher? CreateExterns(IReadOnlyDictionary<string, string> options) => null;
     IRoleTaskHandler? CreateRoleTaskHandler(IReadOnlyDictionary<string, string> options) => null;
     IReadOnlyList<OrgPayloadPreset> GetPresets(IReadOnlyDictionary<string, string> options) => [];
+    void AttachSandboxes(AgentSandboxManager sandboxes, SandboxProfileEntry? defaultProfile) { }
     Task<Dictionary<string, object?>> PrepareInboundPayloadAsync(
         string msgType,
         Dictionary<string, object?> payload,

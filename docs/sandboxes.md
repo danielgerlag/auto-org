@@ -114,9 +114,9 @@ Agents executing shell commands **never receive real API keys or long-lived clou
    - Each sandbox receives an ephemeral, per-lease `Proxy-Authorization` token in `HTTP_PROXY` / `HTTPS_PROXY` (plus `NO_PROXY=127.0.0.1,localhost,host.docker.internal`).
    - Unlisted domains receive `403 Forbidden` and emit a `SANDBOX_EGRESS_DENIED` audit event surfaced in Mission Control.
    - For plaintext HTTP requests matching `credentials[].hosts`, the proxy injects the configured header (`Authorization: Bearer ...`) directly on the wire.
-   - For **HTTPS** targets (where `CONNECT` is an opaque TLS tunnel), the host proxy exposes an explicit **HTTPS Credential Gateway** via `AORG_CRED_GATEWAY_<RULE>` and `AORG_CRED_GATEWAY_TOKEN` (e.g. `http://host.docker.internal:<port>/_aorg_gateway/github/<path>`). The host verifies the target host against `rule.hosts`, opens the upstream TLS connection, injects the secret header, and disables redirects so credentials never leak to a third host.
+   - For **HTTPS** targets (where `CONNECT` is an opaque TLS tunnel), the host proxy exposes an explicit **HTTPS Credential Gateway** via `AORG_CRED_GATEWAY_<RULE>` and `AORG_CRED_GATEWAY_TOKEN` (e.g. `http://host.docker.internal:<port>/_aorg_gateway/github/<path>` with header `X-Aorg-Proxy-Token: $AORG_CRED_GATEWAY_TOKEN`). The host verifies the target host against `rule.hosts`, opens the upstream TLS connection, injects the secret header, and disables redirects so credentials never leak to a third host. Use `scheme = "Bearer"` for REST APIs or `scheme = "Basic:<username>"` (e.g. `scheme = "Basic:x-access-token"`) for HTTP Basic upstreams such as Git Smart HTTP (`git clone`).
 3. **Fail-closed network isolation:**
-   - `docker` creates an explicit `--internal` bridge network for `proxy_only` sandboxes (failing closed if unavailable) and mounts host `readonly = true` seed files as kernel `:ro` bind mounts so `sandbox_exec` cannot overwrite or delete them.
+   - `docker` creates an explicit `--internal` bridge network for `proxy_only` sandboxes (failing closed if unavailable) and mounts host `readonly = true` seed files as kernel `:ro` bind mounts so `sandbox_exec` cannot overwrite or delete them. *(On macOS/Windows VM-based Docker/Podman where `--internal` strips the route to `host.docker.internal`, use `egress = "allow_all"` with `[[credentials]]` during local dev—the host proxy still runs, scrubs `secret_env`, and injects credentials via `$AORG_CRED_GATEWAY_*`.)*
    - `local_dir` cannot enforce OS-level egress firewalls on arbitrary child shells; under `egress = "deny_all"` or `"proxy_only"`, `sandbox_exec` fails closed unless you explicitly opt in with `trust_local_exec = true` in `[sandboxes]` (for local dev/CI only).
    - Cloud backends (`k8s_agent_sandbox`, `aca_sandbox`, `daytona`, `e2b`) fail closed under `deny_all` / `proxy_only` unless `egress_enforced = true` (or `external_proxy_url` for `proxy_only`) confirms cluster/network policy enforcement.
 4. **Short-Lived Cloud Workload Identity Broker (`cloud_identity`):**
@@ -150,6 +150,45 @@ When `[sandboxes]` is configured, `aorg-server` (`appliance`, `orleans`, `api` c
 - **Workspace File Browser:** Safely browse `/workspace` directories, preview files (`text/plain` + `X-Content-Type-Options: nosniff` + `Content-Security-Policy: sandbox`), and download artifacts even when a sandbox is idle/archived in `[files]`.
 - **Exec & Egress Audit Trail:** Live SSE feed of shell commands, allowed/denied outbound hosts, injected credential rule names (never secret values), and cloud token mints.
 - **Admin-Gated Lifecycle Controls:** Snapshot now, immediately revoke active proxy/cloud identity tokens, or stop & purge workspaces behind Mission Control's `#authorize` admin auth gate.
+
+---
+
+## Scoping, Isolation & Lifecycle
+
+### Isolation vs. Sharing Across Agents
+
+- **Declarative agent bindings (`[agents.<Name>].sandbox_profile`):** Always isolated per agent.
+  - Agents with `thread_by(...)` reuse one sandbox across turns for `(agent_name, thread_key)`.
+  - Stateless agents (no `thread_by`) get a fresh sandbox per activation keyed by `(agent_name, inboundEnvelopeId)` so concurrent messages never race.
+- **Sharing a workspace across agents in one workflow:** Acquire a single per-correlation sandbox from a shared tool adapter (`sandboxes.AcquireAsync("GitWorkspace", ctx.CorrelationId, profile)`), and let `.aorg` tool attenuation enforce per-agent permissions (for example, full read/write for coding agents and read-only `git_diff`/`read_file` for a reviewer agent).
+- **Cross-agent file handoff without sharing a container:** Publish artifacts with `sandbox_publish_file` into `[files]` and pass `OrgFile` references downstream.
+
+### Suspension & Cleanup
+
+1. **Automatic idle suspend (`idle_ttl_minutes`):** `AgentSandboxManager` runs a background reaper every 5–60s (skipping active turns). Once a sandbox's `LastActiveUtc` exceeds `idle_ttl_minutes`, it optionally snapshots (`snapshot_on_idle = true` / `workspace_archive = "filestore"`), runs `docker stop`, and **revokes its egress proxy and cloud identity tokens**. A later turn wakes/rehydrates it automatically.
+2. **Explicit workflow cleanup:** For bounded workflows (such as an issue-to-PR run), call `sandboxes.DestroyAsync(agentName, key, purgeWorkspace: true)` once the workflow reaches a terminal state to remove the container, volume, and lease immediately.
+3. **Operator controls:** Use Mission Control (**Explore → Sandboxes**) to **Snapshot**, **Revoke**, or **Destroy / Purge** any sandbox on demand.
+
+---
+
+## Worked Example: `GitHubSoftwareFactory`
+
+`examples/GitHubSoftwareFactory` includes a ready-to-run Docker sandbox + zero-secret egress proxy configuration (`bindings/aorg.sandbox.toml`) that demonstrates:
+
+- **One shared per-issue Docker sandbox (`GitWorkspace/GH-<n>`):** `BugFixerAgent`, `FeatureBuilderAgent`, `TestRunner`, and `ReviewerAgent` all work against the same container workspace via `GitHubTools.cs`, while `.aorg` attenuation keeps `ReviewerAgent` read-only.
+- **Zero-secret `git clone` over the HTTPS Credential Gateway:** Host `GITHUB_TOKEN` (from `gh auth token`) is scrubbed from the container and injected on the wire via `scheme = "Basic:x-access-token"` (`$AORG_CRED_GATEWAY_GITHUB`).
+- **Host-side irreversible PR gate:** `GitHubApi` stays outside the container on the host (`policy { deny agent(*) -> tool(GitHubApi) }`), re-verifying `SHA256(diff) == diff_hash` before applying the patch and opening the PR.
+
+```bash
+export GITHUB_TOKEN="$(gh auth token)"
+dotnet build examples/GitHubSoftwareFactory/maf/GitHubSoftwareFactory.csproj
+aorg viz examples/GitHubSoftwareFactory/github-factory.aorg \
+  --bindings examples/GitHubSoftwareFactory/bindings/aorg.sandbox.toml \
+  --tools-assembly examples/GitHubSoftwareFactory/maf/bin/Debug/net10.0/GitHubSoftwareFactory.dll \
+  --opt repo=danielgerlag/auto-org-factory-demo --port 5186
+```
+
+Open `http://127.0.0.1:5186/mission`, dispatch an issue number (e.g. `6` or `#6`), and inspect the live container, `/workspace/repo` files, and `credential=github` egress audit events under **Explore → Sandboxes**.
 
 ---
 

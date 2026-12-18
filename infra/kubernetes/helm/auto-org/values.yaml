@@ -192,6 +192,11 @@ sandboxes:
   runAsGroup: 1000
   fsGroup: 1000
   serviceAccountName: default
+  # Fixed port for the in-cluster SandboxEgressProxy Service (matches [sandboxes].proxy_port).
+  egressProxyPort: 18080
+  # Default-deny egress NetworkPolicy for sandbox pods (allows DNS + aorg-server egress proxy only).
+  networkPolicy:
+    enabled: true
   resources:
     requests:
       cpu: 500m

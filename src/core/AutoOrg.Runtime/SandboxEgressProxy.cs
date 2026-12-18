@@ -237,12 +237,20 @@ public sealed class SandboxEgressProxy : IAsyncDisposable
                 "Wildcard credential rule requires an explicit X-Aorg-Target-Host header.", "", ct).ConfigureAwait(false);
             return;
         }
-        var targetScheme = req.Headers.TryGetValue("X-Aorg-Target-Scheme", out var ts) && string.Equals(ts.Trim(), "http", StringComparison.OrdinalIgnoreCase)
-            ? "http"
-            : "https";
+        var requestedHttp = req.Headers.TryGetValue("X-Aorg-Target-Scheme", out var ts)
+            && string.Equals(ts.Trim(), "http", StringComparison.OrdinalIgnoreCase);
+        var targetScheme = requestedHttp ? "http" : "https";
         if (!Uri.TryCreate($"{targetScheme}://{requestedHost}{upstreamPath}", UriKind.Absolute, out var targetUri))
         {
             await WriteSimpleResponseAsync(clientStream, 400, "Bad Request", $"Invalid gateway upstream URI for host '{requestedHost}'.", "", ct).ConfigureAwait(false);
+            return;
+        }
+        if (requestedHttp && !IsLoopbackHost(targetUri.Host))
+        {
+            EmitAudit("egress_deny", lease, $"Gateway denied plaintext HTTP downgrade to non-loopback host '{targetUri.Host}' for rule '{rule.Name}'",
+                new Dictionary<string, string> { ["host"] = targetUri.Host, ["rule"] = rule.Name, ["method"] = req.Method });
+            await WriteSimpleResponseAsync(clientStream, 400, "Bad Request",
+                "X-Aorg-Target-Scheme: http is only permitted for loopback hosts; upstream credentials require HTTPS.", "", ct).ConfigureAwait(false);
             return;
         }
 
@@ -307,9 +315,19 @@ public sealed class SandboxEgressProxy : IAsyncDisposable
             var secret = ResolveRuleSecret(matchedRule);
             if (!string.IsNullOrEmpty(secret))
             {
-                var headerVal = string.IsNullOrWhiteSpace(matchedRule.Scheme)
-                    ? secret
-                    : $"{matchedRule.Scheme} {secret}";
+                string headerVal;
+                if (matchedRule.Scheme.StartsWith("Basic:", StringComparison.OrdinalIgnoreCase))
+                {
+                    var user = matchedRule.Scheme["Basic:".Length..];
+                    var encoded = Convert.ToBase64String(Encoding.UTF8.GetBytes($"{user}:{secret}"));
+                    headerVal = $"Basic {encoded}";
+                }
+                else
+                {
+                    headerVal = string.IsNullOrWhiteSpace(matchedRule.Scheme)
+                        ? secret
+                        : $"{matchedRule.Scheme} {secret}";
+                }
                 outMsg.Headers.Remove(matchedRule.Header);
                 outMsg.Headers.TryAddWithoutValidation(matchedRule.Header, headerVal);
                 injectedRuleName = matchedRule.Name;
@@ -361,6 +379,13 @@ public sealed class SandboxEgressProxy : IAsyncDisposable
             if (respBody.Length > 0)
                 await clientStream.WriteAsync(respBody, ct).ConfigureAwait(false);
         }
+    }
+
+    private static bool IsLoopbackHost(string host)
+    {
+        var h = host.Trim().Trim('[', ']');
+        if (string.Equals(h, "localhost", StringComparison.OrdinalIgnoreCase)) return true;
+        return IPAddress.TryParse(h, out var ip) && IPAddress.IsLoopback(ip);
     }
 
     public static bool IsHostAllowed(SandboxProfileEntry profile, string host, int port)

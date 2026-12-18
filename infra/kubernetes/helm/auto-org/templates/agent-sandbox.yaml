@@ -1,5 +1,6 @@
 {{- if .Values.sandboxes.enabled }}
-apiVersion: extensions.agents.x-k8s.io/v1alpha1
+{{- $full := include "aorg.fullname" . }}
+apiVersion: extensions.agents.x-k8s.io/v1beta1
 kind: SandboxTemplate
 metadata:
   name: {{ .Values.sandboxes.templateName }}
@@ -8,6 +9,9 @@ metadata:
     app.kubernetes.io/instance: {{ .Release.Name }}
 spec:
   podTemplate:
+    metadata:
+      labels:
+        autoorg.dev/sandbox-template: {{ .Values.sandboxes.templateName }}
     spec:
       {{- if .Values.sandboxes.runtimeClassName }}
       runtimeClassName: {{ .Values.sandboxes.runtimeClassName }}
@@ -40,7 +44,7 @@ spec:
             sizeLimit: {{ .Values.sandboxes.workspaceSizeLimit }}
 ---
 {{- if gt (int .Values.sandboxes.warmPoolReplicas) 0 }}
-apiVersion: extensions.agents.x-k8s.io/v1alpha1
+apiVersion: extensions.agents.x-k8s.io/v1beta1
 kind: SandboxWarmPool
 metadata:
   name: {{ .Values.sandboxes.templateName }}-pool
@@ -76,4 +80,55 @@ roleRef:
   kind: Role
   name: {{ .Release.Name }}-agent-sandbox-claimer
   apiGroup: rbac.authorization.k8s.io
+{{- if gt (int .Values.sandboxes.egressProxyPort) 0 }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $full }}-sandbox-proxy
+  labels:
+    {{- include "aorg.labels" . | nindent 4 }}
+    app.kubernetes.io/component: sandbox-proxy
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "aorg.serverSelectorLabels" . | nindent 4 }}
+  ports:
+    - name: sandbox-proxy
+      port: {{ .Values.sandboxes.egressProxyPort }}
+      targetPort: {{ .Values.sandboxes.egressProxyPort }}
+{{- end }}
+{{- if .Values.sandboxes.networkPolicy.enabled }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $full }}-sandbox-egress
+  labels:
+    {{- include "aorg.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      autoorg.dev/sandbox-template: {{ .Values.sandboxes.templateName }}
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    {{- if gt (int .Values.sandboxes.egressProxyPort) 0 }}
+    - to:
+        - podSelector:
+            matchLabels:
+              {{- include "aorg.serverSelectorLabels" . | nindent 14 }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.sandboxes.egressProxyPort }}
+    {{- end }}
+{{- end }}
 {{- end }}
