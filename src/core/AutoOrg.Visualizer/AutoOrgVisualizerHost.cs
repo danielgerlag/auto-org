@@ -34,7 +34,8 @@ public sealed record VisualizerOptions(
     Func<HttpContext, string?, (bool Allowed, int StatusCode, string? Error, string? Principal)>? AuthorizeUnsignedRoleTask = null,
     string? LoginPath = null,
     TimeSpan? SseHeartbeatInterval = null,
-    IngressInbox? Inbox = null);
+    IngressInbox? Inbox = null,
+    Func<HttpContext, bool>? AuthorizeAdmin = null);
 
 public static class AutoOrgVisualizerHost
 {
@@ -71,8 +72,15 @@ public static class AutoOrgVisualizerHost
             options.AuthorizeRead is not null && !options.AuthorizeRead(ctx)
                 ? Results.Json(new { ok = false, error = "Unauthorized." }, statusCode: 401)
                 : MissionHost.QueryActorKeys(ctx, options.Engine, actor));
+        Func<HttpContext, bool>? sandboxAdminAuth = options.AuthorizeAdmin
+            ?? (options.AuthorizeWrite is not null ? ctx => options.AuthorizeWrite(ctx, "sandbox")
+            : options.AuthorizeRead is not null ? _ => false
+            : null);
+        SandboxHttp.Map(app, "/v1", () => options.Engine.Sandboxes, options.AuthorizeRead, sandboxAdminAuth);
         MissionHost.Map(app, "visualizer", "none", Environment.MachineName,
-            ["bootstrap", "dispatch", "roleTasks", "roleTaskQueue", "state", "stateKeys", "flights", "correlations", "telemetry", "memories", "stream"], options.AuthorizeRead, options.LoginPath);
+            ["bootstrap", "dispatch", "roleTasks", "roleTaskQueue", "state", "stateKeys", "flights", "correlations", "telemetry", "memories", "stream",
+                .. options.Engine.Sandboxes is not null ? new[] { "sandboxes" } : Array.Empty<string>()],
+            options.AuthorizeRead, options.LoginPath);
         return app;
     }
 

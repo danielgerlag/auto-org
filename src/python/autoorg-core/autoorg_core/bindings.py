@@ -200,6 +200,7 @@ def validate_bindings_config(bindings: dict[str, Any], bundle: dict[str, Any] | 
 
     validate_ingress_bindings(bindings)
     validate_delivery_bindings(bindings)
+    validate_sandbox_bindings(bindings)
     if bundle is not None:
         validate_ingress_targets_for_ir(bindings, bundle.get("ir") if isinstance(bundle, dict) else None)
 
@@ -393,3 +394,153 @@ def _iter_compaction_sections(bindings: dict[str, Any]) -> list[tuple[str, dict[
             if isinstance(ag_cfg, dict) and isinstance(ag_cfg.get("compaction"), dict):
                 out.append((f"agents.{ag_name}.compaction", ag_cfg["compaction"]))
     return out
+
+
+def validate_sandbox_bindings(bindings: dict[str, Any]) -> None:
+    """Validate `[sandboxes]`, `[sandboxes.profiles.*]`, and `[agents.*].sandbox_profile` matching .NET."""
+    sandboxes = bindings.get("sandboxes")
+    profiles: dict[str, dict[str, Any]] = {}
+    if sandboxes is not None:
+        if not isinstance(sandboxes, dict):
+            raise OrgBindingsValidationError("[sandboxes] must be a table.")
+        backend = str(sandboxes.get("backend", "local_dir")).strip()
+        if not backend:
+            raise OrgBindingsValidationError("[sandboxes].backend cannot be empty.")
+        if sandboxes.get("idle_ttl_minutes") is not None:
+            ttl = sandboxes["idle_ttl_minutes"]
+            if not _is_number(ttl) or float(ttl) <= 0.0:
+                raise OrgBindingsValidationError(
+                    f"[sandboxes].idle_ttl_minutes must be a finite number > 0 (got '{ttl}')."
+                )
+        if sandboxes.get("snapshot_on_idle") is not None and not isinstance(sandboxes["snapshot_on_idle"], bool):
+            raise OrgBindingsValidationError(
+                f"[sandboxes].snapshot_on_idle must be true or false (got '{sandboxes['snapshot_on_idle']}')."
+            )
+        archive = str(sandboxes.get("workspace_archive", "none")).strip().lower()
+        if archive not in ("none", "filestore"):
+            raise OrgBindingsValidationError(
+                f"[sandboxes].workspace_archive must be \"none\" or \"filestore\" (got '{archive}')."
+            )
+
+        raw_profiles = sandboxes.get("profiles")
+        if raw_profiles is not None:
+            if not isinstance(raw_profiles, dict):
+                raise OrgBindingsValidationError("[sandboxes.profiles] must be a table.")
+            for pname, pcfg in raw_profiles.items():
+                if not isinstance(pcfg, dict):
+                    raise OrgBindingsValidationError(f"[sandboxes.profiles.{pname}] must be a table.")
+                profiles[pname] = pcfg
+                if pcfg.get("cpu") is not None:
+                    if not _is_number(pcfg["cpu"]) or float(pcfg["cpu"]) <= 0.0:
+                        raise OrgBindingsValidationError(
+                            f"[sandboxes.profiles.{pname}].cpu must be a finite number > 0 (got '{pcfg['cpu']}')."
+                        )
+                for ikey in ("memory_mb", "disk_mb"):
+                    if pcfg.get(ikey) is not None:
+                        v = pcfg[ikey]
+                        if isinstance(v, bool) or not isinstance(v, int) or v <= 0:
+                            raise OrgBindingsValidationError(
+                                f"[sandboxes.profiles.{pname}].{ikey} must be an integer > 0 (got '{v}')."
+                            )
+                if pcfg.get("persist_user_toolchains") is not None and not isinstance(pcfg["persist_user_toolchains"], bool):
+                    raise OrgBindingsValidationError(
+                        f"[sandboxes.profiles.{pname}].persist_user_toolchains must be true or false."
+                    )
+                egress = str(pcfg.get("egress", "deny_all")).strip().lower()
+                if egress not in ("deny_all", "proxy_only", "allow_all"):
+                    raise OrgBindingsValidationError(
+                        f"[sandboxes.profiles.{pname}].egress must be \"deny_all\", \"proxy_only\", or \"allow_all\" (got '{egress}')."
+                    )
+                if pcfg.get("allowed_hosts") is not None:
+                    ah = pcfg["allowed_hosts"]
+                    if not isinstance(ah, list) or not all(isinstance(x, str) and x.strip() for x in ah):
+                        raise OrgBindingsValidationError(
+                            f"[sandboxes.profiles.{pname}].allowed_hosts must be an array of host strings."
+                        )
+                if pcfg.get("env") is not None and not isinstance(pcfg["env"], dict):
+                    raise OrgBindingsValidationError(f"[sandboxes.profiles.{pname}].env must be a table.")
+                seeds = pcfg.get("seed_files")
+                if seeds is not None:
+                    if not isinstance(seeds, list):
+                        raise OrgBindingsValidationError(f"[sandboxes.profiles.{pname}].seed_files must be an array of tables.")
+                    for item in seeds:
+                        if not isinstance(item, dict):
+                            raise OrgBindingsValidationError(f"[[sandboxes.profiles.{pname}.seed_files]] entries must be tables.")
+                        if not str(item.get("src") or "").strip() and not str(item.get("file_store_scope") or "").strip():
+                            raise OrgBindingsValidationError(
+                                f"[[sandboxes.profiles.{pname}.seed_files]] requires either 'src' or 'file_store_scope'."
+                            )
+                        if not str(item.get("dest", "/workspace")).strip():
+                            raise OrgBindingsValidationError(
+                                f"[[sandboxes.profiles.{pname}.seed_files]].dest cannot be empty."
+                            )
+                        if item.get("readonly") is not None and not isinstance(item["readonly"], bool):
+                            raise OrgBindingsValidationError(
+                                f"[[sandboxes.profiles.{pname}.seed_files]].readonly must be true or false."
+                            )
+                creds = pcfg.get("credentials")
+                if creds is not None:
+                    if not isinstance(creds, list):
+                        raise OrgBindingsValidationError(f"[sandboxes.profiles.{pname}].credentials must be an array of tables.")
+                    for item in creds:
+                        if not isinstance(item, dict):
+                            raise OrgBindingsValidationError(f"[[sandboxes.profiles.{pname}.credentials]] entries must be tables.")
+                        cname = str(item.get("name") or "").strip()
+                        if not cname:
+                            raise OrgBindingsValidationError(f"[[sandboxes.profiles.{pname}.credentials]].name is required.")
+                        hosts = item.get("hosts")
+                        if not isinstance(hosts, list) or not [h for h in hosts if isinstance(h, str) and h.strip()]:
+                            raise OrgBindingsValidationError(
+                                f"[[sandboxes.profiles.{pname}.credentials]] '{cname}' requires at least one entry in 'hosts'."
+                            )
+                        if not str(item.get("header", "Authorization")).strip():
+                            raise OrgBindingsValidationError(
+                                f"[[sandboxes.profiles.{pname}.credentials]] '{cname}'.header cannot be empty."
+                            )
+                        if not str(item.get("secret_env") or "").strip() and not item.get("secret_value"):
+                            raise OrgBindingsValidationError(
+                                f"[[sandboxes.profiles.{pname}.credentials]] '{cname}' requires 'secret_env' (or 'secret_value')."
+                            )
+                cid = pcfg.get("cloud_identity")
+                if cid is not None:
+                    if not isinstance(cid, dict):
+                        raise OrgBindingsValidationError(f"[sandboxes.profiles.{pname}.cloud_identity] must be a table.")
+                    if cid.get("token_ttl_sec") is not None:
+                        ttl_s = cid["token_ttl_sec"]
+                        if isinstance(ttl_s, bool) or not isinstance(ttl_s, int) or ttl_s < 60 or ttl_s > 43200:
+                            raise OrgBindingsValidationError(
+                                f"[sandboxes.profiles.{pname}.cloud_identity].token_ttl_sec must be in [60, 43200] (got '{ttl_s}')."
+                            )
+
+    agents = bindings.get("agents")
+    if isinstance(agents, dict):
+        for ag_name, ag_cfg in agents.items():
+            if not isinstance(ag_cfg, dict):
+                continue
+            if "sandbox_profile" in ag_cfg:
+                sp = str(ag_cfg.get("sandbox_profile") or "").strip()
+                if not sp:
+                    raise OrgBindingsValidationError(f"[agents.{ag_name}].sandbox_profile cannot be empty.")
+                if sp not in profiles:
+                    raise OrgBindingsValidationError(
+                        f"[agents.{ag_name}].sandbox_profile '{sp}' is not defined under [sandboxes.profiles.*]."
+                    )
+
+
+def resolve_agent_sandbox_profile(bindings: dict[str, Any] | None, agent_name: str) -> tuple[str, dict[str, Any]] | None:
+    if not isinstance(bindings, dict):
+        return None
+    agents = bindings.get("agents")
+    if not isinstance(agents, dict):
+        return None
+    ag_cfg = agents.get(agent_name)
+    if not isinstance(ag_cfg, dict):
+        return None
+    pname = str(ag_cfg.get("sandbox_profile") or "").strip()
+    if not pname:
+        return None
+    profiles = (bindings.get("sandboxes") or {}).get("profiles") or {}
+    pcfg = profiles.get(pname)
+    if not isinstance(pcfg, dict):
+        return None
+    return pname, pcfg

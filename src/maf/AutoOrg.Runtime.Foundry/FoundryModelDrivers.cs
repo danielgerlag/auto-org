@@ -173,7 +173,9 @@ public sealed class CopilotSdkDriver : IOrgModelDriver
             request.MaxTotalTokens,
             budgetCts,
             request.Compaction,
-            request.CancellationToken).ConfigureAwait(false);
+            request.CancellationToken,
+            request.SandboxWorkingDirectory,
+            request.IsRemoteSandbox).ConfigureAwait(false);
         return new PreparedModelAgent
         {
             Agent = agent,

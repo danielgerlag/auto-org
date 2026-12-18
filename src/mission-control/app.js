@@ -17,6 +17,7 @@ const pages = new Map([
   ['map', ['Map', 'Explore', 'explore', 'M3 6 9 3l6 3 6-3v15l-6 3-6-3-6 3zM9 3v15m6-12v15']],
   ['state', ['State', 'Explore', 'explore', 'M3 6a9 3 0 1 0 18 0 9 3 0 1 0-18 0v12a9 3 0 0 0 18 0V6M3 12a9 3 0 0 0 18 0']],
   ['inbox', ['Inbox', 'Explore', 'explore', 'M2 14 6 4h12l4 10v6H2zM2 14h6l2 3h4l2-3h6']],
+  ['sandboxes', ['Sandboxes', 'Explore', 'sandboxes', 'M4 5h16a1 1 0 0 1 1 1v12a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1zm3 5 3 2.5L7 15m5 0h5']],
   ['flights', ['Flights', 'Evidence', 'evidence', 'M2 12h5l3-9 4 18 3-9h5']],
   ['intelligence', ['Intelligence', 'Evidence', 'evidence', 'M3 20h18M5 16v-5m7 5V4m7 12V8']],
   ['assurance', ['Assurance', 'Evidence', 'evidence', 'M12 2 3 6v5q0 7 9 11 9-4 9-11V6zM8 12l3 3 5-6']],
@@ -164,6 +165,8 @@ function search() {
       option(value, 'Find correlation ID', pages.get('flights')[3], () => go('flights', selected, { correlation: value }));
     if (capabilities.includes('state'))
       option(value, 'Search actor state', pages.get('state')[3], () => go('state', selected, { key: value }));
+    if (capabilities.includes('sandboxes'))
+      option(value, 'Search agent sandboxes', pages.get('sandboxes')[3], () => go('sandboxes', selected, { q: value }));
   }
   if (results.children.length) highlight(0);
   else results.textContent = 'No matching pages or organizations';
@@ -335,6 +338,7 @@ function watch(api, update, signal) {
     if (typeof update !== 'function' || needsReload || needsSnapshot) return;
     if (api.has('orgs') && frame.orgId !== scope && page !== 'overview' && page !== 'inbox') return;
     if (page === 'state' && frame.eventType !== 'actor_state') return;
+    if (page === 'sandboxes' && frame.eventType !== 'sandbox_event') return;
     if (['flights', 'intelligence', 'assurance'].includes(page) && frame.eventType !== 'flight') return;
     if (page === 'map' && !frame.eventType.startsWith('role_task_') &&
         !['flight', 'packet', 'node_status', 'actor_state', 'telemetry_tick'].includes(frame.eventType)) return;

@@ -18,6 +18,9 @@ Every `auto-org` deployment manages four distinct kinds of state. Separating the
 | Shared & private memory (`memory`, `private_memory`) | KV stores, SHA-256 hash-chained logs, content-addressed artifacts, `pgvector` / Foundry embeddings + quarantine | `[memories.*]` (`json_kv`, `jsonl_hash_log`, `artifact_dir`, `foundry_embeddings`, `postgres_*`, `azure_blob`, `azure_table`, `cosmos_kv`) | Same `IMemoryStoreBackend` | Same `[memories.*]` backends via `MemoryBackendBase` |
 | Durable actor reminders (`schedule_reminder` / `on reminder`) | Crash-safe one-shot & repeating actor reminders with `schedule_id` + `tick_seq` dedup | `[actors]` via `ReminderStoreFactory` (`in_memory`, `json_dir`, `postgres` `LISTEN/NOTIFY`, `azure_table`, `cosmos`) + `ReminderScheduler` | Native Orleans `IRemindable` (`UseAzureTableReminderService` / Postgres / etc.) | `[actors]` via `resolve_reminder_store` (`in_memory`, `json_dir`, `postgres` `LISTEN/NOTIFY`, `azure_table`, `cosmos`) + `ReminderScheduler` |
 | Role task pauses & SLA timers | In-flight role tasks and SLA timeouts | In-process `IRoleTaskHandler` (or `InteractiveRoleTaskBroker` in `aorg viz`) | Durable Orleans `IRemindable` timers + grain state | Declarative `[checkpointer]` (`memory`, `sqlite`, `postgres`) persisting native LangGraph `interrupt()` |
+| Agent sandboxes & workspaces (`[sandboxes]`) | Per-`(agent, thread_key)` isolated `/workspace` files, installed toolchains, snapshots, and migration leases | `[sandboxes]` (`local_dir`, `docker`, `k8s_agent_sandbox`, `aca_sandbox`, `daytona`, `e2b`) + leases in `[threads]` + optional archives in `[files]` | Same `AgentSandboxManager` (survives grain migration) | Same `[sandboxes]` backends via `AgentSandboxManager` + DeepAgents `AutoOrgSandboxBackend` |
+
+See [Portable Agent Sandboxes](/sandboxes) for profile image baking, workspace-scoped toolchains, zero-secret egress credential injection, and Mission Control workspace inspection.
 
 ---
 

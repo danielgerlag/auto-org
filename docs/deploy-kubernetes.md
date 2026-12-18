@@ -69,6 +69,21 @@ aorg deploy kubernetes --postgres external --values prod.yaml
 
 Connect directly to PostgreSQL without a transaction-mode pooler (such as PgBouncer in transaction mode): actor locks use session-level `pg_advisory_lock`, and reminders and the org registry use `LISTEN/NOTIFY`.
 
+## Portable Agent Sandboxes (`kubernetes-sigs/agent-sandbox`)
+
+Enable `sandboxes.enabled=true` in the Helm chart to provision a `SandboxTemplate`, a pre-warmed `SandboxWarmPool` (supporting gVisor or Kata via `sandboxes.runtimeClassName`), and least-privilege RBAC for `SandboxClaim`:
+
+```yaml
+sandboxes:
+  enabled: true
+  templateName: aorg-agent-sandbox
+  image: python:3.12-slim
+  runtimeClassName: gvisor
+  warmPoolReplicas: 3
+```
+
+Then set `[sandboxes] backend = "k8s_agent_sandbox"` in your bindings. See [Portable Agent Sandboxes](/sandboxes) for profile, egress proxy, and workload identity settings.
+
 ## Secrets and models
 
 - The chart generates `admin-api-key` and `cluster-secret` into Secret `<release>` (or pass `secrets.existingSecret`). Passwords never appear in ConfigMaps or pod specs.

@@ -105,7 +105,7 @@ def handle_tck_request(
         return {
             "runtime": runtime_name,
             "protocolVersion": "1.0",
-            "capabilities": ["bundle", "kernel", "hot_swap", "crash_recovery", "memory", "bindings", "crypto", "shadow", "topology", "budget", "migration", "actor_features", "ingress_inbox", "internal_delivery"],
+            "capabilities": ["bundle", "kernel", "hot_swap", "crash_recovery", "memory", "bindings", "crypto", "shadow", "topology", "budget", "migration", "actor_features", "ingress_inbox", "internal_delivery", "sandboxes"],
         }
 
     if op == "verify_bundle":
@@ -556,6 +556,10 @@ def handle_tck_request(
     if op == "internal_delivery_test":
         return _handle_internal_delivery_test(p, engine_factory)
 
+    sandbox_result = _handle_sandbox_op(op, p)
+    if sandbox_result is not None:
+        return sandbox_result
+
     raise ValueError(f"Unsupported TCK op '{op}'")
 
 
@@ -730,6 +734,130 @@ def _close_inbox_sessions() -> None:
         if close is not None:
             close()
     _INBOX_SESSIONS.clear()
+    for mgr, _ in _SANDBOX_MANAGERS.values():
+        try:
+            mgr.close()
+        except Exception:
+            pass
+    _SANDBOX_MANAGERS.clear()
+
+
+_SANDBOX_MANAGERS: dict[str, tuple[Any, dict[str, Any]]] = {}
+
+
+def _get_sandbox_manager(bindings_path: str, host_node: str | None = None) -> tuple[Any, dict[str, Any]]:
+    from .file_store import create_file_store
+    from .sandbox_manager import AgentSandboxManager
+    from .thread_store import InMemoryThreadStore, JsonDirThreadStore
+
+    full = str(Path(bindings_path).resolve())
+    if full in _SANDBOX_MANAGERS:
+        return _SANDBOX_MANAGERS[full]
+    cfg = load_bindings(full)
+    validate_bindings_config(cfg)
+    base_dir = Path(full).parent
+    th_cfg = cfg.get("threads") or {}
+    if str(th_cfg.get("backend", "in_memory")).strip().lower() == "json_dir" and th_cfg.get("path"):
+        tp = Path(str(th_cfg["path"]))
+        if not tp.is_absolute():
+            tp = (base_dir / tp).resolve()
+        threads = JsonDirThreadStore(tp)
+    else:
+        threads = InMemoryThreadStore()
+    files = create_file_store(cfg.get("files"), base_dir)
+    mgr = AgentSandboxManager.try_create(cfg, base_dir=base_dir, threads=threads, file_store=files, host_node=host_node)
+    if mgr is None:
+        raise RuntimeError("Bindings file has no [sandboxes] section.")
+    _SANDBOX_MANAGERS[full] = (mgr, cfg)
+    return mgr, cfg
+
+
+def _handle_sandbox_op(op: str, p: dict[str, Any]) -> dict[str, Any] | None:
+    import os
+    from urllib.error import HTTPError
+    from urllib.request import ProxyHandler, build_opener
+    from .bindings import resolve_agent_sandbox_profile
+    from .sandbox import SandboxError
+
+    if op == "sandbox_acquire":
+        mgr, cfg = _get_sandbox_manager(p["bindingsPath"], p.get("hostNode"))
+        ag, tk = p["agentName"], p["threadKey"]
+        resolved = resolve_agent_sandbox_profile(cfg, ag)
+        assert resolved is not None
+        pname, pcfg = resolved
+        _, lease, created, hydrated = mgr.acquire(ag, tk, pname, pcfg)
+        return {"sandboxId": lease.sandbox_id, "created": created, "hydrated": hydrated, "migrationCount": lease.migration_count}
+
+    if op == "sandbox_op":
+        mgr, cfg = _get_sandbox_manager(p["bindingsPath"])
+        ag, tk, action = p["agentName"], p["threadKey"], p["action"]
+        resolved = resolve_agent_sandbox_profile(cfg, ag)
+        assert resolved is not None
+        pname, pcfg = resolved
+        sbx, _, _, _ = mgr.acquire(ag, tk, pname, pcfg)
+        try:
+            if action == "write":
+                sbx.write_file_text(p["path"], p["content"])
+                return {"ok": True}
+            if action == "read":
+                return {"ok": True, "content": sbx.read_file_text(p["path"])}
+            if action == "list":
+                entries = sbx.list_files(p.get("path") or ".")
+                return {"ok": True, "count": len(entries)}
+            if action == "exec":
+                res = sbx.exec(p["cmd"])
+                return {"ok": True, "exitCode": res.exit_code, "stdout": res.stdout, "stderr": res.stderr}
+            raise ValueError(f"Unknown sandbox action '{action}'.")
+        except SandboxError as exc:
+            return {"ok": False, "errorCode": exc.code, "message": str(exc)}
+
+    if op == "sandbox_snapshot":
+        mgr, _ = _get_sandbox_manager(p["bindingsPath"])
+        lease = mgr.snapshot(p["agentName"], p["threadKey"])
+        return {"snapshotId": (lease.snapshot_id if lease else "") or "", "archiveFileId": (lease.workspace_archive_file_id if lease else "") or ""}
+
+    if op == "sandbox_proxy_check":
+        mgr, cfg = _get_sandbox_manager(p["bindingsPath"])
+        ag, tk = p["agentName"], p["threadKey"]
+        target_url = p["targetUrl"]
+        secret_env = p["secretEnvName"]
+        secret_val = p["secretValue"]
+        resolved = resolve_agent_sandbox_profile(cfg, ag)
+        assert resolved is not None
+        pname, pcfg = resolved
+        prev = os.environ.get(secret_env)
+        os.environ[secret_env] = secret_val
+        try:
+            sbx, _, _, _ = mgr.acquire(ag, tk, pname, pcfg)
+            cmd = f"echo %{secret_env}%" if os.name == "nt" else f'printf "%s" "${{{secret_env}:-}}"'
+            env_res = sbx.exec(cmd)
+            leaked = secret_val in env_res.stdout
+            proxy = mgr.egress_proxy
+            assert proxy is not None
+            tok = proxy.register_lease(ag, tk, pcfg)
+            try:
+                proxy_url = proxy.build_proxy_url(tok, "127.0.0.1")
+                opener = build_opener(ProxyHandler({"http": proxy_url, "https": proxy_url}))
+                try:
+                    with opener.open(target_url, timeout=15) as resp:
+                        status = int(resp.status)
+                except HTTPError as err:
+                    status = int(err.code)
+                return {"statusCode": status, "secretLeakedInEnv": leaked}
+            finally:
+                proxy.revoke_lease(tok)
+        finally:
+            if prev is None:
+                os.environ.pop(secret_env, None)
+            else:
+                os.environ[secret_env] = prev
+
+    if op == "sandbox_destroy":
+        mgr, _ = _get_sandbox_manager(p["bindingsPath"])
+        destroyed = mgr.destroy(p["agentName"], p["threadKey"], purge_workspace=bool(p.get("purge", False)))
+        return {"destroyed": destroyed}
+
+    return None
 
 
 def run_stdio_tck_adapter(

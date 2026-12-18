@@ -38,6 +38,8 @@ public sealed class ModelAgentRequest
     public CompactionBindingEntry? Compaction { get; init; }
     public required Func<IChatClient, IChatClient> Wrap { get; init; }
     public required OrgRuntimeConfig Config { get; init; }
+    public string? SandboxWorkingDirectory { get; init; }
+    public bool IsRemoteSandbox { get; init; }
     public CancellationToken CancellationToken { get; init; }
 }
 

@@ -179,6 +179,27 @@ livenessProbe:
   timeoutSeconds: 5
   failureThreshold: 3
 
+# Kubernetes SIG Apps agent-sandbox warm pool + RBAC for portable agent sandboxes.
+sandboxes:
+  enabled: false
+  templateName: aorg-agent-sandbox
+  image: python:3.12-slim
+  # Optional kernel isolation runtime class (e.g. gvisor or kata).
+  runtimeClassName: ""
+  warmPoolReplicas: 2
+  workspaceSizeLimit: 10Gi
+  runAsUser: 1000
+  runAsGroup: 1000
+  fsGroup: 1000
+  serviceAccountName: default
+  resources:
+    requests:
+      cpu: 500m
+      memory: 512Mi
+    limits:
+      cpu: "2"
+      memory: 2Gi
+
 podDisruptionBudget:
   # Rendered when replicaCount is more than one.
   enabled: true

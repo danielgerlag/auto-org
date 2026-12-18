@@ -67,6 +67,7 @@ export async function connect(signal, base = '') {
         const headers = {};
         if (method === 'POST') headers['Content-Type'] = 'application/json';
         if (explicitAdmin && method !== 'GET' && (path === '/mission/scale' ||
+            /^\/v1\/(?:orgs\/[\w-]+\/)?sandboxes\/(?:lease|[^/]+\/[^/]+)(?:\/(?:snapshot|revoke-identity))?(?:\?.*)?$/.test(path) ||
             /^\/v1\/orgs\/[\w-]+(?:\?|\/(?:deploy|upgrade|pause|resume|memories\/[^/]+\/curate)$)/.test(path))) {
             headers.Authorization = await authorize(method, path, signal);
         }
@@ -232,8 +233,65 @@ export async function connect(signal, base = '') {
         return request('DELETE', path, undefined, signal);
     }
 
+    function listSandboxes(orgId, filters = {}, signal) {
+        const qs = new URLSearchParams();
+        for (const [k, v] of Object.entries(filters)) if (v) qs.set(k, v);
+        const suffix = qs.size ? `/sandboxes?${qs}` : '/sandboxes';
+        return get(path(orgId, suffix), signal);
+    }
+
+    function sandboxLeaseSuffix(agent, threadKey, action = '', extraParams = {}) {
+        const safePathSeg = v => typeof v === 'string' && v.trim() && v !== '.' && v !== '..' && !/[/\\\x00-\x1f\x7f]/.test(v);
+        const qs = new URLSearchParams();
+        if (safePathSeg(agent) && safePathSeg(threadKey)) {
+            for (const [k, v] of Object.entries(extraParams)) if (v != null && v !== '') qs.set(k, String(v));
+            const base = `/sandboxes/${segment(agent)}/${segment(threadKey)}${action ? '/' + action : ''}`;
+            return qs.size ? `${base}?${qs}` : base;
+        }
+        qs.set('agent', String(agent ?? ''));
+        qs.set('thread', String(threadKey ?? ''));
+        for (const [k, v] of Object.entries(extraParams)) if (v != null && v !== '') qs.set(k, String(v));
+        return `/sandboxes/lease${action ? '/' + action : ''}?${qs}`;
+    }
+
+    function getSandbox(orgId, agent, threadKey, signal) {
+        return get(path(orgId, sandboxLeaseSuffix(agent, threadKey)), signal);
+    }
+
+    function listSandboxFiles(orgId, agent, threadKey, relPath = '.', signal) {
+        return get(path(orgId, sandboxLeaseSuffix(agent, threadKey, 'files', { path: relPath || '.' })), signal);
+    }
+
+    function sandboxFileUrl(orgId, agent, threadKey, relPath, download = false) {
+        return prefix + path(orgId, sandboxLeaseSuffix(agent, threadKey, 'files', { path: relPath, [download ? 'download' : 'read']: '1' }));
+    }
+
+    async function readSandboxFileText(orgId, agent, threadKey, relPath, signal) {
+        signal?.throwIfAborted();
+        const response = await fetch(sandboxFileUrl(orgId, agent, threadKey, relPath, false), {
+            method: 'GET', signal, mode: 'same-origin', redirect: 'error', cache: 'no-store',
+        });
+        const text = await response.text();
+        if (!response.ok) throw new Error(`HTTP ${response.status}: ${text || response.statusText}`);
+        return text;
+    }
+
+    function snapshotSandbox(orgId, agent, threadKey, signal) {
+        return post(path(orgId, sandboxLeaseSuffix(agent, threadKey, 'snapshot')), {}, signal);
+    }
+
+    function revokeSandboxIdentity(orgId, agent, threadKey, signal) {
+        return post(path(orgId, sandboxLeaseSuffix(agent, threadKey, 'revoke-identity')), {}, signal);
+    }
+
+    function destroySandbox(orgId, agent, threadKey, purge = false, signal) {
+        return remove(path(orgId, sandboxLeaseSuffix(agent, threadKey, '', purge ? { purge: 'true' } : {})), signal);
+    }
+
     return {
         base: prefix, info, has, orgs, snapshot, health, ring, get, post, remove, path, respondRoleTask, curate,
         telemetry, correlations, queryFlights, stateKeys,
+        listSandboxes, getSandbox, listSandboxFiles, sandboxFileUrl, readSandboxFileText,
+        snapshotSandbox, revokeSandboxIdentity, destroySandbox,
     };
 }

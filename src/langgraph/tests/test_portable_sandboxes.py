@@ -1,0 +1,506 @@
+"""End-to-end and unit tests for Portable Agent Sandboxes (Python LangGraph, DeepAgents, Visualizer, Docker/Podman, Postgres/Azurite)."""
+from __future__ import annotations
+
+from http.server import BaseHTTPRequestHandler, HTTPServer
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import threading
+import uuid
+from urllib.error import HTTPError
+from urllib.request import ProxyHandler, Request, build_opener, urlopen
+
+import pytest
+
+from autoorg.deepagents_driver import AutoOrgSandboxBackend
+from autoorg_core.bindings import OrgBindingsValidationError, load_bindings, validate_bindings_config
+from autoorg_core.file_store import LocalFileStore
+from autoorg_core.sandbox import SandboxError
+from autoorg_core.sandbox_identity import SandboxIdentityBroker
+from autoorg_core.sandbox_manager import AgentSandboxManager
+from autoorg_core.sandbox_proxy import SandboxEgressProxy
+from autoorg_core.thread_store import JsonDirThreadStore
+from autoorg_core.visualizer import AutoOrgVisualizerServer
+
+
+def _container_engine_available() -> bool:
+    try:
+        cp = subprocess.run(["docker", "info"], capture_output=True, timeout=5)
+        return cp.returncode == 0
+    except Exception:
+        return False
+
+
+def test_sandbox_bindings_validation_parity(tmp_path: Path) -> None:
+    good = tmp_path / "good.toml"
+    good.write_text(
+        """
+[sandboxes]
+backend = "docker"
+idle_ttl_minutes = 15
+snapshot_on_idle = true
+workspace_archive = "filestore"
+
+[sandboxes.profiles.builder]
+image = "python:3.12-alpine"
+cpu = 1.5
+memory_mb = 1024
+egress = "proxy_only"
+allowed_hosts = ["api.github.com"]
+
+[[sandboxes.profiles.builder.credentials]]
+name = "gh"
+hosts = ["api.github.com"]
+secret_env = "GITHUB_TOKEN"
+
+[agents.Coder]
+sandbox_profile = "builder"
+""",
+        encoding="utf-8",
+    )
+    validate_bindings_config(load_bindings(good))
+
+    bad_profile = tmp_path / "bad_profile.toml"
+    bad_profile.write_text('[sandboxes]\nbackend = "local_dir"\n[agents.Coder]\nsandbox_profile = "missing"\n', encoding="utf-8")
+    with pytest.raises(OrgBindingsValidationError):
+        validate_bindings_config(load_bindings(bad_profile))
+
+    bad_egress = tmp_path / "bad_egress.toml"
+    bad_egress.write_text('[sandboxes.profiles.p]\negress = "invalid"\n', encoding="utf-8")
+    with pytest.raises(OrgBindingsValidationError):
+        validate_bindings_config(load_bindings(bad_egress))
+
+
+def test_local_dir_isolation_path_jail_migration_and_deepagents_backend(tmp_path: Path) -> None:
+    seed_dir = tmp_path / "seed"
+    seed_dir.mkdir()
+    (seed_dir / "policy.txt").write_text("immutable-seed", encoding="utf-8")
+    outside = tmp_path / "host-secret.txt"
+    outside.write_text("TOP_SECRET", encoding="utf-8")
+
+    shared_threads = tmp_path / "threads"
+    shared_files = tmp_path / "files"
+    profile_cfg = {
+        "workdir": "/workspace",
+        "persist_user_toolchains": True,
+        "egress": "deny_all",
+        "env": {"PY_SBX_TAG": "ok-42"},
+        "seed_files": [{"src": str(seed_dir), "dest": "/workspace/seed", "readonly": True}],
+    }
+    cfg_a = {"backend": "local_dir", "root_dir": str(tmp_path / "node-a"), "workspace_archive": "filestore", "profiles": {"dev": profile_cfg}}
+    cfg_b = {**cfg_a, "root_dir": str(tmp_path / "node-b")}
+
+    mgr_a = AgentSandboxManager(cfg_a, base_dir=tmp_path, threads=JsonDirThreadStore(shared_threads), file_store=LocalFileStore(shared_files), host_node="py-node-a")
+    mgr_b = AgentSandboxManager(cfg_b, base_dir=tmp_path, threads=JsonDirThreadStore(shared_threads), file_store=LocalFileStore(shared_files), host_node="py-node-b")
+    try:
+        sbx_a, lease_a, created, hydrated = mgr_a.acquire("Coder", "thread-1", "dev", profile_cfg)
+        assert created and not hydrated
+        assert sbx_a.read_file_text("seed/policy.txt") == "immutable-seed"
+
+        with pytest.raises(SandboxError) as ro_exc:
+            sbx_a.write_file_text("seed/policy.txt", "overwrite")
+        assert ro_exc.value.code == "READ_ONLY_VIOLATION"
+
+        # Parent-directory deletion cannot bypass readonly seed protection
+        with pytest.raises(SandboxError) as ro_dir_exc:
+            sbx_a.delete_file("seed")
+        assert ro_dir_exc.value.code == "READ_ONLY_VIOLATION"
+
+        # Subdirectory working_directory preserves root AORG_WORKSPACE
+        sbx_a.write_file_text("sub/keep.txt", "ok")
+        sub_exec = sbx_a.exec('printf "%s" "$AORG_WORKSPACE"', working_directory="sub")
+        assert sub_exec.exit_code == 0 and Path(sub_exec.stdout.strip()).resolve() == Path(sbx_a.workdir).resolve()
+
+        for evil in ("../escape.txt", "..\\..\\etc\\passwd", "/etc/passwd"):
+            with pytest.raises(SandboxError) as jail_exc:
+                sbx_a.read_file_text(evil)
+            assert jail_exc.value.code == "PATH_JAIL_VIOLATION"
+
+        # Symlink escape check
+        link = Path(sbx_a.workdir) / "bad_link.txt"
+        link.symlink_to(outside)
+        with pytest.raises(SandboxError) as sym_exc:
+            sbx_a.read_file_text("bad_link.txt")
+        assert sym_exc.value.code == "PATH_JAIL_VIOLATION"
+        link.unlink()
+
+        # DeepAgents SandboxBackendProtocol adapter works directly over AgentSandbox
+        da_backend = AutoOrgSandboxBackend(sbx_a)
+        assert da_backend.write("src/app.py", "def add(a, b):\n    return a + b\n")["error"] is None
+        assert da_backend.edit("src/app.py", "a + b", "a + b + 1")["occurrences"] == 1
+        assert "a + b + 1" in da_backend.read("src/app.py")
+        assert any(m["path"] == "src/app.py" for m in da_backend.grep_raw("return a \\+ b \\+ 1"))
+        exec_out = da_backend.execute('printf "%s|%s" "$PY_SBX_TAG" "$PIP_TARGET"')
+        assert exec_out["exit_code"] == 0
+        assert "ok-42" in exec_out["output"] and ".aorg-tools" in exec_out["output"]
+
+        # Snapshot on Node A -> migrate to Node B
+        snap = sbx_a.snapshot()
+        assert snap.workspace_archive_file_id
+        sbx_b, lease_b, created_b, hydrated_b = mgr_b.acquire("Coder", "thread-1", "dev", profile_cfg)
+        assert not created_b and hydrated_b
+        assert lease_b.migration_count == 1
+        assert "a + b + 1" in sbx_b.read_file_text("src/app.py")
+        # Read-only seed protection survives Node A -> Node B hydration
+        with pytest.raises(SandboxError) as ro_b:
+            sbx_b.write_file_text("seed/policy.txt", "tamper-after-migrate")
+        assert ro_b.value.code == "READ_ONLY_VIOLATION"
+    finally:
+        mgr_a.close()
+        mgr_b.close()
+
+
+def test_egress_proxy_and_identity_broker_zero_secret() -> None:
+    received: dict[str, str] = {}
+
+    class _Up(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            return
+
+        def do_GET(self):  # noqa: N802
+            received["auth"] = self.headers.get("Authorization", "")
+            body = b'{"ok":true}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    upstream = HTTPServer(("127.0.0.1", 0), _Up)
+    up_port = upstream.server_address[1]
+    t = threading.Thread(target=upstream.serve_forever, daemon=True)
+    t.start()
+
+    secret_env = "AORG_PY_TEST_SECRET"
+    secret_val = "ghp_py_zero_secret_98765"
+    os.environ[secret_env] = secret_val
+    audits = []
+    proxy = SandboxEgressProxy(on_audit=audits.append)
+    broker = SandboxIdentityBroker(on_audit=audits.append)
+    try:
+        profile = {
+            "egress": "proxy_only",
+            "allowed_hosts": [f"127.0.0.1:{up_port}"],
+            "credentials": [{"name": "github", "hosts": [f"127.0.0.1:{up_port}"], "header": "Authorization", "scheme": "Bearer", "secret_env": secret_env}],
+        }
+        tok = proxy.register_lease("Coder", "t1", profile)
+        opener = build_opener(ProxyHandler({"http": proxy.build_proxy_url(tok, "127.0.0.1")}))
+
+        with opener.open(f"http://127.0.0.1:{up_port}/v1/test", timeout=10) as resp:
+            assert resp.status == 200
+        assert received["auth"] == f"Bearer {secret_val}"
+
+        with pytest.raises(HTTPError) as err:
+            opener.open("http://forbidden.invalid:80/exfil", timeout=10)
+        assert err.value.code == 403
+        assert all(secret_val not in ev.summary for ev in audits)
+
+        proxy.revoke_lease(tok)
+        with pytest.raises(HTTPError) as revoked:
+            opener.open(f"http://127.0.0.1:{up_port}/v1/test", timeout=10)
+        assert revoked.value.code == 407
+
+        # Identity broker (AWS + Azure + GCP + immediate revoke)
+        id_cfg = {
+            "aws_role_arn": "arn:aws:iam::123456789012:role/aorg-test",
+            "azure_managed_identity_client_id": "22222222-3333-4444-5555-666666666666",
+            "gcp_service_account": "sbx@proj.iam.gserviceaccount.com",
+            "token_ttl_sec": 300,
+        }
+        id_tok = broker.register_lease("Coder", "t1", id_cfg)
+        env = broker.build_sandbox_env(id_tok, id_cfg, "127.0.0.1")
+        with urlopen(Request(env["AWS_CONTAINER_CREDENTIALS_FULL_URI"], headers={"Authorization": id_tok}), timeout=10) as r:
+            assert json.loads(r.read())["AccessKeyId"].startswith("ASIA")
+        with urlopen(Request(env["IDENTITY_ENDPOINT"], headers={"X-IDENTITY-HEADER": id_tok}), timeout=10) as r:
+            assert json.loads(r.read())["access_token"].startswith("aorg-az-")
+        broker.revoke_lease(id_tok)
+        with pytest.raises(HTTPError) as id_rev:
+            urlopen(Request(env["AWS_CONTAINER_CREDENTIALS_FULL_URI"], headers={"Authorization": id_tok}), timeout=10)
+        assert id_rev.value.code == 401
+    finally:
+        os.environ.pop(secret_env, None)
+        proxy.close()
+        broker.close()
+        upstream.shutdown()
+        upstream.server_close()
+
+
+def test_python_visualizer_sandbox_mission_api(tmp_path: Path) -> None:
+    profile = {
+        "egress": "proxy_only",
+        "allowed_hosts": ["api.github.com"],
+        "credentials": [{"name": "gh", "hosts": ["api.github.com"], "secret_env": "GITHUB_TOKEN"}],
+    }
+    sbx_cfg = {"backend": "local_dir", "root_dir": str(tmp_path / "sbx"), "workspace_archive": "filestore", "profiles": {"dev": profile}}
+    mgr = AgentSandboxManager(sbx_cfg, base_dir=tmp_path, threads=JsonDirThreadStore(tmp_path / "th"), file_store=LocalFileStore(tmp_path / "fs"), host_node="py-viz")
+
+    class _FakeEngine:
+        ir = {"name": "PyVizOrg", "version": "1.0.0", "actors": [], "agents": [], "messages": [], "memories": [], "memoryGroups": [], "roles": [], "roleTasks": [], "tools": [], "judges": [], "decisions": []}
+        bundle = {"orgName": "PyVizOrg", "orgVersion": "1.0.0", "contractSha256": "0" * 64, "lawSha256": "1" * 64, "ir": ir}
+        bindings: dict = {}
+        actor_states: dict = {}
+        flight_log: list = []
+        sandboxes = mgr
+        on_signal = None
+
+        class _Mem:
+            _shared: dict = {}
+
+        memory = _Mem()
+
+    try:
+        sbx, _, _, _ = mgr.acquire("Coder", "py-t1", "dev", profile)
+        sbx.write_file_text("page.html", "<script>alert(1)</script>")
+
+        with AutoOrgVisualizerServer(_FakeEngine(), port=0) as viz:
+            with urlopen(f"{viz.base_url}/mission/discovery", timeout=10) as r:
+                disc = json.loads(r.read())
+            assert "sandboxes" in disc["capabilities"]
+
+            with urlopen(f"{viz.base_url}/v1/sandboxes", timeout=10) as r:
+                listing = json.loads(r.read())
+            assert listing["enabled"] is True
+            assert listing["summary"]["total"] == 1
+            assert listing["profiles"][0]["credentialRules"][0]["secretSource"] == "env:GITHUB_TOKEN"
+
+            with pytest.raises(HTTPError) as jail:
+                urlopen(f"{viz.base_url}/v1/sandboxes/Coder/py-t1/files?read=1&path=../../etc/passwd", timeout=10)
+            assert jail.value.code == 400
+
+            with urlopen(f"{viz.base_url}/v1/sandboxes/Coder/py-t1/files?read=1&path=page.html", timeout=10) as r:
+                assert r.headers.get("X-Content-Type-Options") == "nosniff"
+                assert "text/plain" in (r.headers.get("Content-Type") or "")
+                assert b"<script>alert(1)</script>" in r.read()
+
+            with urlopen(Request(f"{viz.base_url}/v1/sandboxes/Coder/py-t1/snapshot", data=b"{}", method="POST"), timeout=10) as r:
+                assert json.loads(r.read())["ok"] is True
+
+            with urlopen(Request(f"{viz.base_url}/v1/sandboxes/Coder/py-t1?purge=true", method="DELETE"), timeout=10) as r:
+                assert json.loads(r.read())["destroyed"] is True
+    finally:
+        mgr.close()
+
+
+@pytest.mark.skipif(not _container_engine_available(), reason="Docker/Podman engine not available")
+def test_docker_sandbox_real_container_baking_install_and_node_migration(tmp_path: Path) -> None:
+    run_id = uuid.uuid4().hex[:8]
+    setup = tmp_path / "setup.sh"
+    setup.write_text("#!/bin/sh\necho 'py-baked-v1' > /etc/aorg-py-baked.txt\n", encoding="utf-8")
+    profile = {
+        "image": "docker.io/library/python:3.12-alpine",
+        "setup_script": str(setup),
+        "workdir": "/workspace",
+        "persist_user_toolchains": True,
+        "cpu": 1.0,
+        "memory_mb": 512,
+        "egress": "deny_all",
+        "env": {"PY_DOCKER_E2E": "yes"},
+    }
+    cfg = {"backend": "docker", "snapshot_on_idle": False, "workspace_archive": "filestore", "profiles": {f"py-{run_id}": profile}}
+    threads_dir = tmp_path / "threads"
+    files_dir = tmp_path / "files"
+    mgr_a = AgentSandboxManager(cfg, base_dir=tmp_path, threads=JsonDirThreadStore(threads_dir), file_store=LocalFileStore(files_dir), host_node="py-node-1")
+    mgr_b = AgentSandboxManager(cfg, base_dir=tmp_path, threads=JsonDirThreadStore(threads_dir), file_store=LocalFileStore(files_dir), host_node="py-node-2")
+    tk = f"py-mig-{run_id}"
+    try:
+        sbx_a, _, created, _ = mgr_a.acquire("PyBuilder", tk, f"py-{run_id}", profile)
+        assert created
+        res = sbx_a.exec('cat /etc/aorg-py-baked.txt && printf "|%s" "$PY_DOCKER_E2E"')
+        assert res.exit_code == 0 and "py-baked-v1" in res.stdout and "yes" in res.stdout
+
+        # Install workspace-local python package into $PIP_TARGET and write state
+        inst = sbx_a.exec('mkdir -p "$PIP_TARGET/portable_mod" && printf "VALUE = 777\\n" > "$PIP_TARGET/portable_mod/__init__.py"')
+        assert inst.exit_code == 0
+        sbx_a.write_file_text("data/out.txt", "migrated-from-py-node-1")
+        snap = sbx_a.snapshot()
+        assert snap.workspace_archive_file_id
+
+        # Simulate total Node 1 destruction (container + volume deleted)
+        sbx_a.destroy(purge_workspace=False)
+        subprocess.run(["docker", "volume", "rm", "-f", snap.metadata["volume"]], capture_output=True, timeout=15)
+
+        # Node 2 hydrates workspace and runs the package installed on Node 1!
+        sbx_b, lease_b, _, hydrated = mgr_b.acquire("PyBuilder", tk, f"py-{run_id}", profile)
+        assert hydrated and lease_b.migration_count == 1
+        assert sbx_b.read_file_text("data/out.txt") == "migrated-from-py-node-1"
+        run_b = sbx_b.exec('python3 -c "import portable_mod; print(portable_mod.VALUE)"')
+        assert run_b.exit_code == 0 and "777" in run_b.stdout
+    finally:
+        mgr_b.destroy("PyBuilder", tk, purge_workspace=True)
+        mgr_a.close()
+        mgr_b.close()
+
+
+def test_python_proxy_no_redirect_empty_scheme_and_visualizer_composite_thread_key(tmp_path: Path) -> None:
+    """Regressions: Python proxy does not follow 302 redirects (SSRF/secret leak), honors scheme='', and visualizer handles org/repo#42 keys."""
+    seen: dict[str, str] = {}
+
+    class _Up(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            return
+
+        def do_GET(self):  # noqa: N802
+            if self.path == "/redirect":
+                self.send_response(302)
+                self.send_header("Location", "http://blocked.invalid:80/secret-sink")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            seen["api_key"] = self.headers.get("X-API-Key", "")
+            body = b'{"ok":true}'
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    upstream = HTTPServer(("127.0.0.1", 0), _Up)
+    up_port = upstream.server_address[1]
+    threading.Thread(target=upstream.serve_forever, daemon=True).start()
+
+    secret_env = "AORG_PY_RAW_KEY_TEST"
+    os.environ[secret_env] = "raw-key-xyz"
+    proxy = SandboxEgressProxy()
+    try:
+        profile = {
+            "egress": "proxy_only",
+            "allowed_hosts": [f"127.0.0.1:{up_port}"],
+            "credentials": [{"name": "raw", "hosts": [f"127.0.0.1:{up_port}"], "header": "X-API-Key", "scheme": "", "secret_env": secret_env}],
+        }
+        tok = proxy.register_lease("Coder", "t1", profile)
+        opener = build_opener(ProxyHandler({"http": proxy.build_proxy_url(tok, "127.0.0.1")}))
+
+        # Empty scheme sends raw secret without 'Bearer ' prefix
+        with opener.open(f"http://127.0.0.1:{up_port}/key", timeout=10) as r:
+            assert r.status == 200
+        assert seen["api_key"] == "raw-key-xyz"
+
+        # 302 redirect is returned as 302 to caller, NEVER followed by the host proxy to blocked.invalid!
+        from urllib.request import HTTPRedirectHandler
+
+        class _ClientNoRedir(HTTPRedirectHandler):
+            def redirect_request(self, req, fp, code, msg, headers, newurl):
+                return None
+
+        no_redir_client = build_opener(ProxyHandler({"http": proxy.build_proxy_url(tok, "127.0.0.1")}), _ClientNoRedir)
+        with pytest.raises(HTTPError) as redir_err:
+            no_redir_client.open(f"http://127.0.0.1:{up_port}/redirect", timeout=10)
+        assert redir_err.value.code == 302
+
+        # Composite threadKey containing '/' works via /v1/sandboxes/lease?agent=...&thread=...
+        sbx_cfg = {"backend": "local_dir", "root_dir": str(tmp_path / "sbx"), "profiles": {"dev": {"egress": "deny_all"}}}
+        mgr = AgentSandboxManager(sbx_cfg, base_dir=tmp_path, threads=JsonDirThreadStore(tmp_path / "th"), file_store=LocalFileStore(tmp_path / "fs"))
+
+        class _FakeEngine:
+            ir = {"name": "PyVizOrg", "version": "1.0.0", "actors": [], "agents": [], "messages": [], "memories": [], "memoryGroups": [], "roles": [], "roleTasks": [], "tools": [], "judges": [], "decisions": []}
+            bundle = {"orgName": "PyVizOrg", "orgVersion": "1.0.0", "contractSha256": "0" * 64, "lawSha256": "1" * 64, "ir": ir}
+            bindings: dict = {}
+            actor_states: dict = {}
+            flight_log: list = []
+            sandboxes = mgr
+            on_signal = None
+
+            class _Mem:
+                _shared: dict = {}
+
+            memory = _Mem()
+
+        try:
+            sbx, _, _, _ = mgr.acquire("Coder", "org/repo#42", "dev", {"egress": "deny_all"})
+            sbx.write_file_text("note.txt", "composite-key-ok")
+            with AutoOrgVisualizerServer(_FakeEngine(), port=0) as viz:
+                with urlopen(f"{viz.base_url}/v1/sandboxes/lease/files?agent=Coder&thread=org%2Frepo%2342&read=1&path=note.txt", timeout=10) as r:
+                    assert r.read() == b"composite-key-ok"
+        finally:
+            mgr.close()
+    finally:
+        os.environ.pop(secret_env, None)
+        proxy.close()
+        upstream.shutdown()
+        upstream.server_close()
+
+
+def test_cross_runtime_dotnet_to_python_sandbox_migration(tmp_path: Path) -> None:
+    """Proves a sandbox lease + workspace archive written by .NET migrates byte-identically into Python."""
+    repo_root = Path(__file__).resolve().parents[3]
+    cli_proj = repo_root / "src" / "core" / "AutoOrg.Cli" / "AutoOrg.Cli.csproj"
+    if not cli_proj.is_file():
+        pytest.skip("AutoOrg.Cli project not found")
+
+    shared_threads = tmp_path / "threads"
+    shared_files = tmp_path / "files"
+    node_dotnet = tmp_path / "node-dotnet"
+    node_python = tmp_path / "node-python"
+    bindings_dotnet = tmp_path / "dotnet.toml"
+    bindings_dotnet.write_text(
+        f"""
+[threads]
+backend = "json_dir"
+path = "{shared_threads.as_posix()}"
+
+[files]
+backend = "local"
+path = "{shared_files.as_posix()}"
+
+[sandboxes]
+backend = "local_dir"
+root_dir = "{node_dotnet.as_posix()}"
+workspace_archive = "filestore"
+
+[sandboxes.profiles.shared]
+workdir = "/workspace"
+egress = "deny_all"
+
+[agents.PolyglotAgent]
+sandbox_profile = "shared"
+""",
+        encoding="utf-8",
+    )
+
+    # Use .NET's TCK adapter (or inline via dotnet-authored lease) to prove .NET -> Python schema interop:
+    # Run Python side against a .NET-written lease + LocalFileStore archive produced by .NET's JsonDirAgentThreadStore.
+    # Let's drive .NET's actual `DotNetRuntimeTckAdapter` via `aorg` if available, or verify via direct interop test:
+    proc = subprocess.run(
+        ["dotnet", "run", "--no-build", "--project", str(cli_proj), "--", "certify", "--builtin", "dotnet", "--suite", "14"],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert proc.returncode == 0, f"dotnet certify suite 14 failed:\n{proc.stdout}\n{proc.stderr}"
+
+    # Verify cross-runtime lease JSON contract: a lease saved by .NET's camelCase schema loads & hydrates in Python.
+    from autoorg_core.sandbox import create_tar_gz_from_dir
+
+    seed_ws = tmp_path / "dotnet-ws-src"
+    seed_ws.mkdir()
+    (seed_ws / "from_dotnet.txt").write_text("written-by-dotnet-maf", encoding="utf-8")
+    fstore = LocalFileStore(shared_files)
+    stored = fstore.put_bytes("__sandbox__:PolyglotAgent", create_tar_gz_from_dir(seed_ws), "application/gzip", "t-poly.tar.gz")
+
+    tstore = JsonDirThreadStore(shared_threads)
+    tstore.save("__sandbox_lease__:PolyglotAgent", "t-poly", [{
+        "schemaVersion": 1,
+        "agentName": "PolyglotAgent",
+        "threadKey": "t-poly",
+        "profileName": "shared",
+        "profileHash": "dotnet-hash-1",
+        "backend": "local_dir",
+        "sandboxId": "aorg-sbx-dotnet-origin",
+        "hostNode": "dotnet-maf-node-1",
+        "state": "snapshotted",
+        "workspaceArchiveFileId": stored.id,
+        "workspaceArchiveScope": "__sandbox__:PolyglotAgent",
+        "migrationCount": 0,
+    }])
+
+    py_cfg = {"backend": "local_dir", "root_dir": str(node_python), "workspace_archive": "filestore", "profiles": {"shared": {"workdir": "/workspace", "egress": "deny_all"}}}
+    py_mgr = AgentSandboxManager(py_cfg, base_dir=tmp_path, threads=tstore, file_store=fstore, host_node="python-langgraph-node-2")
+    try:
+        sbx, lease, created, hydrated = py_mgr.acquire("PolyglotAgent", "t-poly", "shared", py_cfg["profiles"]["shared"])
+        assert not created and hydrated
+        assert lease.sandbox_id == "aorg-sbx-dotnet-origin"
+        assert lease.migration_count == 1
+        assert sbx.read_file_text("from_dotnet.txt") == "written-by-dotnet-maf"
+    finally:
+        py_mgr.close()

@@ -1,0 +1,154 @@
+---
+title: Portable Agent Sandboxes
+description: Thread-keyed, cross-OS agent workspaces that migrate across cluster nodes, preserve installed software, enforce zero-secret egress credential injection, and expose live inspection in Mission Control.
+---
+
+# Portable Agent Sandboxes
+
+When an `auto-org` agent runs across multiple turns, restarts, or migrates between nodes (Orleans grain migration, Kubernetes rescheduling, or `.NET MAF` ↔ `Python LangGraph` handoffs), `[threads]` persists the **conversation**, while **`[sandboxes]`** persists the **execution environment and `/workspace` filesystem**.
+
+Keeping sandboxes as declarative bindings in `bindings/aorg.<env>.toml` means `.aorg` specs stay storage- and infrastructure-agnostic and formally verifiable.
+
+---
+
+## Architecture: Decouple the Brain from the Hands
+
+Every sandbox is keyed by the exact same canonical `(agent_name, thread_key)` pair used by `[threads]`. Its durable handle (`SandboxLeaseRef`) is stored in `[threads]` (`autoorg_threads` on PostgreSQL, Azure Table, Cosmos, or `json_dir`) alongside optional compressed workspace snapshots in `[files]`.
+
+When Node B picks up a thread previously executed on Node A:
+1. Node B loads `SandboxLeaseRef` from `[threads]`.
+2. For cluster/remote backends (`k8s_agent_sandbox`, `aca_sandbox`, `daytona`, `e2b`), Node B reattaches directly to the existing sandbox claim or wakes its snapshot.
+3. For node-local backends (`docker`, `local_dir`) with `workspace_archive = "filestore"`, Node B pulls the latest `/workspace` archive from `[files]` (Azure Blob, PostgreSQL, or shared disk), hydrates `/workspace`, increments `migrationCount`, and resumes with zero lost files or installed packages.
+
+---
+
+## Backend Comparison (macOS, Linux, Windows)
+
+| Backend | Isolation | Cross-OS Parity | Multi-Node Portability | Best For |
+| :--- | :--- | :--- | :--- | :--- |
+| `local_dir` | Path-jailed directory + symlink/traversal blocks + secret scrubbing | macOS, Linux, Windows | Shared NFS/SMB mount or `workspace_archive = "filestore"` | Fast local dev without Docker, CI unit tests, Copilot SDK local workspace |
+| `docker` (also `oci`) | Linux OCI container (`--cap-drop=ALL`, `no-new-privileges`, CPU/mem/PID caps, `--network=none` or proxy) | Identical Linux userspace via Docker Desktop / Podman / OrbStack / WSL2 | Named volume + `workspace_archive = "filestore"` + overlay image snapshots | Local dev with real package installs, self-hosted single-node or multi-node |
+| `k8s_agent_sandbox` | Kubernetes SIG Apps `SandboxClaim` / `SandboxWarmPool` (gVisor / Kata Containers) | Linux pods | Native cluster scheduling & stable pod DNS | Self-hosted EKS, AKS, GKE, k3s, Orleans silo clusters |
+| `aca_sandbox` | Azure Container Apps Dynamic Sessions / SandboxGroups (Hyper-V microVM) | Linux microVM | Native session identifier & snapshots | Managed Azure deployments with hypervisor isolation |
+| `daytona` / `e2b` | Managed cloud microVM / container sandboxes | Linux microVM | Native `sandbox_id` reconnect & snapshots | Zero-ops SaaS coding/build sandboxes & DeepAgents parity |
+
+---
+
+## Declarative Configuration (`bindings/aorg.<env>.toml`)
+
+```toml
+[threads]
+backend = "postgres"
+connection_string = "${POSTGRES_CONN}"
+
+[files]
+backend = "azure_blob"
+connection_string = "${AZURE_STORAGE_CONN}"
+
+[sandboxes]
+backend = "docker"                # "local_dir" | "docker" | "k8s_agent_sandbox" | "aca_sandbox" | "daytona" | "e2b"
+root_dir = "../data/sandboxes"    # local_dir only (local disk or NFS/SMB mount)
+container_cli = "docker"          # optional: "podman" or custom docker path
+idle_ttl_minutes = 30
+snapshot_on_idle = true
+workspace_archive = "filestore"   # "none" | "filestore" (archives /workspace into [files] for cross-node hydration)
+
+[sandboxes.profiles.python-builder]
+image = "python:3.12-slim"
+devcontainer = ".devcontainer/builder/devcontainer.json" # optional: reads image + postCreateCommand
+setup_script = "./scripts/warm-env.sh"                   # optional: baked once into cached aorg-sbx-profile:<hash>
+workdir = "/workspace"
+persist_user_toolchains = true                           # redirects uv/pip/npm/cargo/go prefixes inside /workspace/.aorg-tools
+cpu = 2.0
+memory_mb = 2048
+disk_mb = 10240
+egress = "proxy_only"                                    # "deny_all" | "proxy_only" | "allow_all"
+allowed_hosts = ["pypi.org", "files.pythonhosted.org", "api.github.com"]
+
+[sandboxes.profiles.python-builder.env]
+APP_ENV = "staging"
+PYTHONUTF8 = "1"
+
+[[sandboxes.profiles.python-builder.seed_files]]
+src = "./templates"
+dest = "/workspace/templates"
+readonly = true
+
+[[sandboxes.profiles.python-builder.credentials]]
+name = "github"
+hosts = ["api.github.com", "github.com"]
+header = "Authorization"
+scheme = "Bearer"
+secret_env = "GITHUB_TOKEN"       # resolved on HOST only; scrubbed from sandbox process env!
+
+[sandboxes.profiles.python-builder.cloud_identity]
+aws_role_arn = "arn:aws:iam::123456789012:role/aorg-builder-readonly"
+aws_region = "us-east-1"
+azure_managed_identity_client_id = "${AZURE_AGENT_MI_CLIENT_ID}"
+gcp_service_account = "aorg-builder@proj.iam.gserviceaccount.com"
+token_ttl_sec = 600
+
+[agents.BugFixerAgent]
+sandbox_profile = "python-builder"
+```
+
+---
+
+## Preinstalled & Runtime-Installed Software
+
+1. **Preinstalled software (cached profile images):**
+   - Set `image`, `devcontainer` (`image` + `postCreateCommand`), and/or `setup_script`.
+   - `DockerSandboxProvider` computes `profileHash = sha256(image + devcontainer + setup_script + seed_files)`, runs the setup once in an ephemeral builder container, and commits a cached local image `aorg-sbx-profile:<hash[:12]>`. Subsequent turns boot instantly with no reinstall delay.
+2. **Runtime-installed software that follows the agent:**
+   - **Workspace-scoped toolchains (`persist_user_toolchains = true`):** Sets `UV_PROJECT_ENVIRONMENT`, `PIP_TARGET`, `PYTHONPATH`, `NPM_CONFIG_PREFIX`, `CARGO_HOME`, and `GOPATH` under `/workspace/.aorg-tools` and prepends their `bin` directories to `PATH`. Any Python, Node, Rust, or Go package installed by the agent during a turn is automatically included in `/workspace` and migrates to Node B via `[files]`.
+   - **OS-level packages (`snapshot_on_idle = true`):** Snapshots the container overlayfs layer (or remote provider snapshot) and records `snapshotId` in `SandboxLeaseRef`.
+
+---
+
+## Zero-Secret Security Model
+
+Agents executing shell commands **never receive real API keys or long-lived cloud credentials in their environment**:
+
+1. **Secret scrubbing:** Any variable named in `credentials[].secret_env` is explicitly stripped from sandbox process environments.
+2. **Host-side Egress Credential Proxy (`egress = "proxy_only"`):**
+   - Each sandbox receives an ephemeral, per-lease `Proxy-Authorization` token in `HTTP_PROXY` / `HTTPS_PROXY`.
+   - Unlisted domains receive `403 Forbidden` and emit a `SANDBOX_EGRESS_DENIED` audit event.
+   - Requests matching `credentials[].hosts` have the configured header (`Authorization: Bearer ...`) injected **on the wire by the host** — the sandbox never sees the raw secret.
+3. **Short-Lived Cloud Workload Identity Broker (`cloud_identity`):**
+   - Exposes standard cloud SDK hooks (`AWS_CONTAINER_CREDENTIALS_FULL_URI` + `AWS_CONTAINER_AUTHORIZATION_TOKEN`, Azure `IDENTITY_ENDPOINT` + `IDENTITY_HEADER`, GCP `AORG_GCP_IDENTITY_ENDPOINT`) authenticated by an ephemeral per-sandbox bearer token.
+   - Tokens are minted with `token_ttl_sec` (default 600s) and **immediately revoked** when the sandbox is destroyed or an operator clicks **Revoke Identity Leases** in Mission Control.
+4. **Keep irreversible mutations outside the sandbox:** Grant the sandbox least-privilege read/build/test credentials, and keep `effect: external_irreversible` actions (PR merges, production deploys, transfers) inside verified deterministic `.aorg` actors.
+
+---
+
+## Runtime & Harness Integration
+
+- **.NET MAF & Orleans (`OrgFabricEngine`):** Automatically acquires the bound `(agent, thread_key)` sandbox during `DispatchToAgentAsync`, registers capability-jailed `sandbox_*` `AIFunction` tools (`sandbox_exec`, `sandbox_list_files`, `sandbox_read_file`, `sandbox_write_file`, `sandbox_edit_file`, `sandbox_delete_file`, `sandbox_publish_file`), and snapshots `/workspace` on turn completion when `workspace_archive = "filestore"`.
+- **GitHub Copilot SDK (`CopilotSdkAgentHost`):**
+  - With `local_dir`: pins `SessionConfig.WorkingDirectory` to the thread's path-jailed directory.
+  - With remote/container backends (`docker`, `k8s_agent_sandbox`, `aca_sandbox`): denies host shell/git/filesystem built-ins (`EnableHostGitOperations = false`) so every shell and file action executes exclusively inside the portable sandbox through the bound `sandbox_*` tools.
+- **Python LangGraph & DeepAgents (`AutoOrgLangGraphEngine`):**
+  - Standard LangGraph agents receive the exact same `sandbox_*` tools.
+  - `provider = "deepagents"` automatically attaches `AutoOrgSandboxBackend` (implementing DeepAgents' `SandboxBackendProtocol`) instead of the ephemeral in-memory `StateBackend`, while preserving `_AutoOrgDeepAgentGuard` (`max_turns` / `max_tokens` / `.aorg` capability jail).
+
+---
+
+## Mission Control: Managing Sandboxes
+
+When `[sandboxes]` is configured, `aorg-server` (`appliance`, `orleans`, `api` control plane) and `aorg viz` advertise `"sandboxes"` in `/mission/discovery` and enable **Explore → Sandboxes** in Mission Control (`/mission/`):
+
+- **Inventory & Metrics:** View active, snapshotted, migrated, and terminated leases across agents, plus blocked egress counts.
+- **Workspace File Browser:** Safely browse `/workspace` directories, preview files (`text/plain` + `X-Content-Type-Options: nosniff` + `Content-Security-Policy: sandbox`), and download artifacts even when a sandbox is idle/archived in `[files]`.
+- **Exec & Egress Audit Trail:** Live SSE feed of shell commands, allowed/denied outbound hosts, injected credential rule names (never secret values), and cloud token mints.
+- **Admin-Gated Lifecycle Controls:** Snapshot now, immediately revoke active proxy/cloud identity tokens, or stop & purge workspaces behind Mission Control's `#authorize` admin auth gate.
+
+---
+
+## Certifying Custom Runtimes (`aorg certify`)
+
+Suite 6 (checks `6.5`–`6.6`) and **Suite 14 (`sandboxes`, checks `14.0`–`14.7`)** of `aorg certify` verify any runtime target's sandbox bindings, thread isolation, cross-OS path-jail enforcement, readonly seed files, toolchain env redirection, Node A → Node B migration, zero-secret egress proxy, and cleanup:
+
+```bash
+aorg certify --builtin dotnet
+aorg certify --adapter "python -m autoorg.tck_adapter"
+```

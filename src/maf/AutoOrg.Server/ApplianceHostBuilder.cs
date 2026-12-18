@@ -929,6 +929,8 @@ public static class ApplianceHostBuilder
                     ServerOpenApi.BuildDocsHtml($"aorg-server — {engine.ActiveBundle.Spec.Name}", "/openapi.json"),
                     "text/html; charset=utf-8"));
 
+        SandboxHttp.Map(app, "/v1", () => engine.Sandboxes, security.AuthorizeRead, security.AuthorizeControlPlaneMutation);
+
         if (options.EnableUi)
         {
             var emittedTla = TlaEmitter.EmitPreview(bundle.Spec);
@@ -955,6 +957,7 @@ public static class ApplianceHostBuilder
             AutoOrgVisualizerHost.MapVisualizerEndpoints(app, vizOpts, uiPath: "/ui");
             MissionHost.Map(app, "appliance", options.ClusterMode.ToLowerInvariant(), options.PodIp,
                 ["bootstrap", "dispatch", "ring", "health", "roleTasks", "state", "stateKeys", "flights", "correlations", "telemetry", "memories", "stream",
+                    .. engine.Sandboxes is not null ? new[] { "sandboxes" } : Array.Empty<string>(),
                     .. inbox is null ? Array.Empty<string>() : ["inbox"],
                     .. KubernetesScale.MapIfConfigured(app, security)], security.AuthorizeRead, vizOpts.LoginPath,
                 authorizeMutation: security.AuthorizeControlPlaneMutation);
@@ -1126,11 +1129,14 @@ public static class ApplianceHostBuilder
             app.Lifetime.ApplicationStarted.Register(inbox.Start);
             app.Lifetime.ApplicationStopping.Register(() => inbox.StopAsync(TimeSpan.FromSeconds(3)).GetAwaiter().GetResult());
         }
+        SandboxHttp.Map(app, "/v1", () => engine.Sandboxes, security.AuthorizeRead, security.AuthorizeControlPlaneMutation);
         if (options.EnableUi)
         {
             security.MapUiLogin(app);
             MissionHost.Map(app, "appliance", "orleans", options.PodIp,
-                ["ring", "health", "keyedState", "roleTasks", "memories", .. inbox is null ? Array.Empty<string>() : ["inbox"],
+                ["ring", "health", "keyedState", "roleTasks", "memories",
+                    .. engine.Sandboxes is not null ? new[] { "sandboxes" } : Array.Empty<string>(),
+                    .. inbox is null ? Array.Empty<string>() : ["inbox"],
                     .. KubernetesScale.MapIfConfigured(app, security)],
                 security.AuthorizeRead, security.HasAdminApiKey ? "/ui/login" : null,
                 authorizeMutation: security.AuthorizeControlPlaneMutation);

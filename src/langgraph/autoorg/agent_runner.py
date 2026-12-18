@@ -21,8 +21,9 @@ from langgraph.graph import END, START, StateGraph
 from openai import OpenAI
 
 from autoorg_core.actor_store import identity_digest
-from autoorg_core.bindings import resolve_model_provider
+from autoorg_core.bindings import resolve_agent_sandbox_profile, resolve_model_provider
 from autoorg_core.compaction import compact_messages, resolve_compaction
+from autoorg_core.sandbox import SandboxError
 from autoorg_core.file_store import (
     FileStore,
     FileStoreError,
@@ -201,6 +202,7 @@ class LangGraphAgentRunner:
         foundry_api_key: str | None = None,
         file_store: FileStore | None = None,
         file_scope: str | None = None,
+        sandboxes: Any = None,
     ):
         self._bundle = bundle
         self._ir = bundle["ir"]
@@ -226,6 +228,7 @@ class LangGraphAgentRunner:
         self._pin_agent_correlation_keys = pin_agent_correlation_keys
         self._file_store: FileStore = file_store or InMemoryFileStore()
         self._file_scope: str = file_scope or str(self._ir.get("name") or "default")
+        self._sandboxes = sandboxes
         self._corr_files_lock = threading.Lock()
         self._max_tracked_file_correlations = 4096
         self._correlation_files: OrderedDict[str, dict[str, OrgFile]] = OrderedDict()
@@ -995,6 +998,160 @@ class LangGraphAgentRunner:
         if thread_key is not None:
             thread_note = f"thread:{thread_key}"
 
+        # Helper to acquire portable sandbox & register `sandbox_*` tools strictly AFTER acquiring thread lock and dedup check.
+        bound_sandbox: Any = None
+        sandbox_attached = False
+
+        def _attach_sandbox_under_lock() -> Any:
+            nonlocal bound_sandbox, sandbox_attached, instructions
+            if sandbox_attached or self._sandboxes is None:
+                return bound_sandbox
+            resolved_sbx = resolve_agent_sandbox_profile(self._bindings, agent_name)
+            if resolved_sbx is None:
+                return None
+            sbx_profile_name, sbx_profile_cfg = resolved_sbx
+            sbx_key = thread_key if thread_key is not None else corr_id
+            bound_sandbox, _lease, _created, _hydrated = self._sandboxes.acquire(
+                agent_name, sbx_key, sbx_profile_name, sbx_profile_cfg
+            )
+            sandbox_attached = True
+            instructions += (
+                f"\n\nPORTABLE SANDBOX WORKSPACE:\n"
+                f"- Profile: {sbx_profile_name} (backend={bound_sandbox.backend}, id={bound_sandbox.sandbox_id}, workdir={bound_sandbox.workdir})\n"
+                f"- Use your `sandbox_*` tools to read, write, edit, list files, and run commands inside your persistent workspace."
+            )
+
+            def _register_sandbox_tools(_sbx=bound_sandbox) -> None:
+                tool_schemas.extend([
+                    {
+                        "name": "sandbox_exec",
+                        "description": "Run a shell command inside the agent's portable isolated sandbox workspace.",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {
+                                "command": {"type": "string"},
+                                "working_directory": {"type": "string"},
+                                "timeout_sec": {"type": "integer"},
+                            },
+                            "required": ["command"],
+                            "additionalProperties": False,
+                        },
+                    },
+                    {
+                        "name": "sandbox_list_files",
+                        "description": "List files and directories inside the agent's portable sandbox workspace.",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {"path": {"type": "string"}},
+                            "additionalProperties": False,
+                        },
+                    },
+                    {
+                        "name": "sandbox_read_file",
+                        "description": "Read a UTF-8 text file from the agent's portable sandbox workspace.",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {"path": {"type": "string"}},
+                            "required": ["path"],
+                            "additionalProperties": False,
+                        },
+                    },
+                    {
+                        "name": "sandbox_write_file",
+                        "description": "Write or overwrite a UTF-8 text file inside the agent's portable sandbox workspace.",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {"path": {"type": "string"}, "content": {"type": "string"}},
+                            "required": ["path", "content"],
+                            "additionalProperties": False,
+                        },
+                    },
+                    {
+                        "name": "sandbox_edit_file",
+                        "description": "Replace an exact substring inside a file in the agent's portable sandbox workspace.",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {"path": {"type": "string"}, "old_text": {"type": "string"}, "new_text": {"type": "string"}},
+                            "required": ["path", "old_text", "new_text"],
+                            "additionalProperties": False,
+                        },
+                    },
+                    {
+                        "name": "sandbox_delete_file",
+                        "description": "Delete a file or directory inside the agent's portable sandbox workspace.",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {"path": {"type": "string"}},
+                            "required": ["path"],
+                            "additionalProperties": False,
+                        },
+                    },
+                ])
+
+                def _exec(a: dict[str, Any]) -> str:
+                    try:
+                        r = _sbx.exec(
+                            str(a.get("command") or ""),
+                            working_directory=a.get("working_directory"),
+                            timeout_sec=max(1, min(int(a.get("timeout_sec") or 60), 300)),
+                        )
+                        return json.dumps({
+                            "exit_code": r.exit_code,
+                            "stdout": r.stdout,
+                            "stderr": r.stderr,
+                            "duration_ms": r.duration_ms,
+                            "timed_out": r.timed_out,
+                        })
+                    except SandboxError as exc:
+                        return f"ERROR ({exc.code}): {exc}"
+
+                def _ls(a: dict[str, Any]) -> str:
+                    try:
+                        entries = _sbx.list_files(str(a.get("path") or "."))
+                        return json.dumps([
+                            {"path": e.path, "is_directory": e.is_directory, "size_bytes": e.size_bytes, "read_only": e.readonly}
+                            for e in entries
+                        ])
+                    except SandboxError as exc:
+                        return f"ERROR ({exc.code}): {exc}"
+
+                def _rf(a: dict[str, Any]) -> str:
+                    try:
+                        return _sbx.read_file_text(str(a["path"]))
+                    except SandboxError as exc:
+                        return f"ERROR ({exc.code}): {exc}"
+
+                def _wf(a: dict[str, Any]) -> str:
+                    try:
+                        content = str(a.get("content") or "")
+                        _sbx.write_file_text(str(a["path"]), content)
+                        return f"Wrote {a['path']} ({len(content)} chars)."
+                    except SandboxError as exc:
+                        return f"ERROR ({exc.code}): {exc}"
+
+                def _ef(a: dict[str, Any]) -> str:
+                    try:
+                        ok = _sbx.edit_file(str(a["path"]), str(a["old_text"]), str(a["new_text"]))
+                        return f"Edited {a['path']}." if ok else f"No match found for old_text in {a['path']}."
+                    except SandboxError as exc:
+                        return f"ERROR ({exc.code}): {exc}"
+
+                def _df(a: dict[str, Any]) -> str:
+                    try:
+                        return f"Deleted {a['path']}." if _sbx.delete_file(str(a["path"])) else f"Not found: {a['path']}."
+                    except SandboxError as exc:
+                        return f"ERROR ({exc.code}): {exc}"
+
+                tool_handlers["sandbox_exec"] = _exec
+                tool_handlers["sandbox_list_files"] = _ls
+                tool_handlers["sandbox_read_file"] = _rf
+                tool_handlers["sandbox_write_file"] = _wf
+                tool_handlers["sandbox_edit_file"] = _ef
+                tool_handlers["sandbox_delete_file"] = _df
+
+            _register_sandbox_tools()
+            return bound_sandbox
+
         user_prompt = f"Inbound Message `{msg_type}` from `{sender}`:\n{json.dumps(payload, indent=2)}"
         user_content = self._build_user_content(corr_id, msg_type, user_prompt, payload, protocol)
         initial_msgs = list(prior_history) + [{"role": "user", "content": user_content}]
@@ -1330,11 +1487,21 @@ class LangGraphAgentRunner:
                     self._record_flight(corr_id, f"Agent:{agent_name}", "AGENT_DUPLICATE_IGNORED",
                                         f"env={inbound_envelope_id} thread={thread_key or 'stateless'} replayed={len(emitted_out)}")
                     return {"turns_used": 0, "escalated": False, "messages": [], "duplicate": True}, 0
+            _attach_sandbox_under_lock()
             loaded_prior = self._threads.load(agent_name, thread_key) if thread_key is not None else None
             if loaded_prior is not None:
                 loaded_prior = _apply_compaction(list(loaded_prior))
 
             def persist(last_asst: str) -> None:
+                if (
+                    bound_sandbox is not None
+                    and self._sandboxes is not None
+                    and str(self._sandboxes.cfg.get("workspace_archive", "none")).strip().lower() == "filestore"
+                ):
+                    try:
+                        bound_sandbox.snapshot()
+                    except Exception:
+                        pass
                 processed = None
                 if prior_processed is not None and inbound_envelope_id is not None:
                     prior_processed[inbound_envelope_id] = copy.deepcopy(emitted_out)
@@ -1381,6 +1548,7 @@ class LangGraphAgentRunner:
                     max_tokens=max_tokens,
                     compaction_policy=compaction_policy,
                     summarizer_tier_cfg=sum_tier_cfg,
+                    sandbox=bound_sandbox,
                 )
                 if not esc and not emitted_out and agent_ir["emits"]:
                     esc = True

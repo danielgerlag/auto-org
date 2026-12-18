@@ -155,6 +155,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
     public IActorStateStore ActorStore { get; }
     public IFileStore Files { get; }
     public string FileScope { get; set; }
+    public AgentSandboxManager? Sandboxes { get; }
     private const int MaxTrackedFileCorrelations = 4096;
     private readonly object _correlationFilesGate = new();
     private readonly Dictionary<string, (LinkedListNode<string> Node, Dictionary<string, OrgFile> Files)> _correlationFiles = new(StringComparer.Ordinal);
@@ -404,6 +405,27 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
         ActorStore = actorStateStore ?? ActorStateStoreFactory.Create(config.ActorBinding, config.BaseDirectory);
         Files = fileStore ?? FileStoreFactory.Create(config.FileBinding, config.BaseDirectory);
         FileScope = _spec.Name;
+        Sandboxes = AgentSandboxManager.TryCreate(
+            config.SandboxBinding,
+            config.BaseDirectory,
+            Threads,
+            Files,
+            onAudit: ev =>
+            {
+                var kind = ev.Kind switch
+                {
+                    "exec" => "SANDBOX_EXEC",
+                    "egress_deny" => "SANDBOX_EGRESS_DENIED",
+                    "egress_allow" => "SANDBOX_EGRESS_ALLOWED",
+                    "identity_mint" => "SANDBOX_IDENTITY_MINTED",
+                    "identity_revoke" => "SANDBOX_IDENTITY_REVOKED",
+                    "snapshot" => "SANDBOX_SNAPSHOTTED",
+                    "hydrate" => "SANDBOX_HYDRATED",
+                    _ => "SANDBOX_LIFECYCLE"
+                };
+                RecordFlight(ev.ThreadKey, $"Sandbox:{ev.AgentName}", kind, ev.Summary);
+                EmitSignal("sandbox_event", ev.ThreadKey, ev);
+            });
         _ownsReminderStore = reminderStore is null;
         Reminders = reminderStore ?? ReminderStoreFactory.Create(config.ActorBinding, config.BaseDirectory, TimeProvider);
         Timers = new ActorTimerScheduler(DispatchTimerFireAsync, TimeProvider);
@@ -536,6 +558,10 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
         foreach (var driver in _drivers)
         {
             try { await driver.DisposeAsync().ConfigureAwait(false); } catch { }
+        }
+        if (Sandboxes is not null)
+        {
+            try { await Sandboxes.DisposeAsync().ConfigureAwait(false); } catch { }
         }
         foreach (var tool in _tools.Values)
             if (tool is IDisposable d) d.Dispose();
@@ -2595,6 +2621,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
         //   - No `thread_by(...)` -> fresh isolated conversation every activation
         //   - `thread_by(field)`  -> loads & resumes persisted MAF `AgentSession` keyed by `(agent.Name, payload[field])`!
         string? threadKey = ThreadKeyFor(agent, payload, corrId);
+        IAgentSandbox? boundSandbox = null;
 
         string threadNote = "fresh";
         if (!string.IsNullOrEmpty(inboundEnvelopeId) && !_agentEnvelopeLru.TryRecordFirstSeen($"{agent.Name}\0{inboundEnvelopeId}"))
@@ -2647,6 +2674,71 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
 
         try
         {
+            var processedNs = $"__agent_processed__:{agent.Name}";
+            var processedKey = threadKey ?? inboundEnvelopeId;
+            if (threadKey is not null)
+            {
+                var sem = _threadLocks.GetOrAdd($"{agent.Name}::{threadKey}", _ => new SemaphoreSlim(1, 1));
+                Interlocked.Increment(ref _deliveryWaiters);
+                OrgTelemetry.DeliveryWaiters.Add(1,
+                    new KeyValuePair<string, object?>("org.name", _spec.Name),
+                    new KeyValuePair<string, object?>("target.kind", "agent"));
+                long waitStart = Stopwatch.GetTimestamp();
+                try
+                {
+                    await sem.WaitAsync(ct);
+                    ingressThreadWaiter?.Dispose();
+                    threadLock = sem;
+                    distThreadLock = await Threads.OpenTurnAsync(agent.Name, threadKey, ct).ConfigureAwait(false);
+                }
+                finally
+                {
+                    OrgTelemetry.DeliveryReceiverWait.Record(Stopwatch.GetElapsedTime(waitStart).TotalSeconds,
+                        new KeyValuePair<string, object?>("org.name", _spec.Name),
+                        new KeyValuePair<string, object?>("target.kind", "agent"));
+                    OrgTelemetry.DeliveryWaiters.Add(-1,
+                        new KeyValuePair<string, object?>("org.name", _spec.Name),
+                        new KeyValuePair<string, object?>("target.kind", "agent"));
+                    Interlocked.Decrement(ref _deliveryWaiters);
+                }
+            }
+            else
+            {
+                var sem = _threadLocks.GetOrAdd($"{processedNs}::{processedKey}", _ => new SemaphoreSlim(1, 1));
+                await sem.WaitAsync(ct);
+                threadLock = sem;
+                distThreadLock = await Threads.OpenTurnAsync(processedNs, processedKey, ct).ConfigureAwait(false);
+            }
+
+            // Durable per-agent/thread processed-id check BEFORE acquiring sandbox or preparing model.
+            var priorProcessed = await LoadAgentProcessedIdsAsync(distThreadLock, processedNs, ct).ConfigureAwait(false);
+            if (priorProcessed.Contains(inboundEnvelopeId))
+            {
+                RecordFlight(corrId, $"Agent:{agent.Name}", "AGENT_DUPLICATE_IGNORED", $"env={inboundEnvelopeId} thread={threadKey ?? "stateless"}");
+                ReportOutcome(inboundEnvelopeId, InboxOutcome.DuplicateIgnored);
+                return;
+            }
+
+            // Portable Agent Sandbox acquisition (serialized under per-thread lock and skipped on duplicates)
+            string? sandboxWorkingDir = null;
+            bool isRemoteSandbox = false;
+            if (Sandboxes is not null && _config.ResolveSandboxProfile(agent.Name) is { } sandboxProfile)
+            {
+                var sbxKey = threadKey ?? corrId;
+                var acq = await Sandboxes.AcquireAsync(agent.Name, sbxKey, sandboxProfile, ct).ConfigureAwait(false);
+                boundSandbox = acq.Sandbox;
+                isRemoteSandbox = !string.Equals(boundSandbox.Backend, "local_dir", StringComparison.OrdinalIgnoreCase);
+                sandboxWorkingDir = isRemoteSandbox ? null : boundSandbox.Workdir;
+                var sbxTools = SandboxAiTools.Build(
+                    boundSandbox,
+                    Files,
+                    FileScope,
+                    onAudit: (kind, detail) => RecordFlight(corrId, $"Sandbox:{agent.Name}", kind, detail),
+                    onFileCreated: f => RegisterCorrelationFiles(corrId, [f]));
+                foreach (var st in sbxTools) aiTools.Add(st);
+                instructions += $"\n\nPORTABLE SANDBOX WORKSPACE:\n- Profile: {sandboxProfile.Name} (backend={boundSandbox.Backend}, id={boundSandbox.SandboxId}, workdir={boundSandbox.Workdir})\n- Use your `sandbox_*` tools to read, write, edit, list files, and run commands inside your persistent workspace.";
+            }
+
             try
             {
                 if (_externalAgents.TryGetValue(agent.Name, out var customFactory))
@@ -2670,6 +2762,8 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
                         MaxTotalTokens = maxTotalTokens,
                         Compaction = compactionPolicy,
                         Config = _config,
+                        SandboxWorkingDirectory = sandboxWorkingDir,
+                        IsRemoteSandbox = isRemoteSandbox,
                         CancellationToken = ct,
                         Wrap = WrapWithHarness
                     }).ConfigureAwait(false);
@@ -2686,51 +2780,6 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
 
             if (modelError is null && mafAgent is not null)
             {
-                var processedNs = $"__agent_processed__:{agent.Name}";
-                var processedKey = threadKey ?? inboundEnvelopeId;
-                if (threadKey is not null)
-                {
-                    var sem = _threadLocks.GetOrAdd($"{agent.Name}::{threadKey}", _ => new SemaphoreSlim(1, 1));
-                    Interlocked.Increment(ref _deliveryWaiters);
-                    OrgTelemetry.DeliveryWaiters.Add(1,
-                        new KeyValuePair<string, object?>("org.name", _spec.Name),
-                        new KeyValuePair<string, object?>("target.kind", "agent"));
-                    long waitStart = Stopwatch.GetTimestamp();
-                    try
-                    {
-                        await sem.WaitAsync(ct);
-                        ingressThreadWaiter?.Dispose();
-                        threadLock = sem;
-                        distThreadLock = await Threads.OpenTurnAsync(agent.Name, threadKey, ct).ConfigureAwait(false);
-                    }
-                    finally
-                    {
-                        OrgTelemetry.DeliveryReceiverWait.Record(Stopwatch.GetElapsedTime(waitStart).TotalSeconds,
-                            new KeyValuePair<string, object?>("org.name", _spec.Name),
-                            new KeyValuePair<string, object?>("target.kind", "agent"));
-                        OrgTelemetry.DeliveryWaiters.Add(-1,
-                            new KeyValuePair<string, object?>("org.name", _spec.Name),
-                            new KeyValuePair<string, object?>("target.kind", "agent"));
-                        Interlocked.Decrement(ref _deliveryWaiters);
-                    }
-                }
-                else
-                {
-                    var sem = _threadLocks.GetOrAdd($"{processedNs}::{processedKey}", _ => new SemaphoreSlim(1, 1));
-                    await sem.WaitAsync(ct);
-                    threadLock = sem;
-                    distThreadLock = await Threads.OpenTurnAsync(processedNs, processedKey, ct).ConfigureAwait(false);
-                }
-
-                // Durable per-agent/thread processed-id check: prevents a lease takeover or post-retention replay from re-running the model.
-                var priorProcessed = await LoadAgentProcessedIdsAsync(distThreadLock, processedNs, ct).ConfigureAwait(false);
-                if (priorProcessed.Contains(inboundEnvelopeId))
-                {
-                    RecordFlight(corrId, $"Agent:{agent.Name}", "AGENT_DUPLICATE_IGNORED", $"env={inboundEnvelopeId} thread={threadKey ?? "stateless"}");
-                    ReportOutcome(inboundEnvelopeId, InboxOutcome.DuplicateIgnored);
-                    return;
-                }
-
                 JsonElement? savedThread = threadKey is not null
                     ? await distThreadLock.LoadAsync(agent.Name, ct)
                     : null;
@@ -2801,6 +2850,11 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
 
                 if (completedRun)
                 {
+                    if (boundSandbox is not null && Sandboxes is not null
+                        && string.Equals(Sandboxes.Binding.WorkspaceArchive, "filestore", StringComparison.OrdinalIgnoreCase))
+                    {
+                        try { await boundSandbox.SnapshotAsync(ct).ConfigureAwait(false); } catch { }
+                    }
                     priorProcessed.Add(inboundEnvelopeId);
                     var processed = SerializeAgentProcessedIds(priorProcessed);
                     if (threadKey is not null && session is not null)

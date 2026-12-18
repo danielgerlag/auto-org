@@ -1746,12 +1746,23 @@ public static class ControlPlaneHostBuilder
             });
         });
 
-        // ==================== MULTI-ORG VISUALIZER DASHBOARD (/ui) ====================
+        // ==================== MULTI-ORG SANDBOX API + VISUALIZER DASHBOARD (/ui) ====================
+        SandboxHttp.MapPerOrg(
+            app,
+            async (orgId, reqCt) =>
+            {
+                if (!OrgIdValidator.IsValid(orgId)) return null;
+                var m = await EnsureOrgUpToDateAsync(orgId, reqCt).ConfigureAwait(false);
+                return m?.Engine.Sandboxes;
+            },
+            serverSecurity.AuthorizeRead,
+            serverSecurity.AuthorizeControlPlaneMutation);
+
         if (options.EnableUi)
         {
             serverSecurity.MapUiLogin(app);
             MissionHost.Map(app, "control", clusterMode, options.PodIp,
-                ["orgs", "topology", "ring", "health", "lifecycle", "verify", "roleTasks", "state", "stateKeys", "flights", "correlations", "telemetry", "memories", "stream",
+                ["orgs", "topology", "ring", "health", "lifecycle", "verify", "roleTasks", "state", "stateKeys", "flights", "correlations", "telemetry", "memories", "stream", "sandboxes",
                     .. inboxEnabled ? new[] { "inbox" } : Array.Empty<string>(),
                     .. KubernetesScale.MapIfConfigured(app, serverSecurity)], serverSecurity.AuthorizeRead,
                     serverSecurity.HasAdminApiKey ? "/ui/login" : null,

@@ -6,6 +6,7 @@ isolated in-memory `StateBackend`, pinned `.aorg` `SKILL.md` injection, and hard
 from __future__ import annotations
 
 import threading
+from pathlib import Path
 from typing import Any, Callable, Optional
 
 from .foundry_drivers import create_foundry_token_provider, resolve_foundry_connection
@@ -149,6 +150,106 @@ def _extract_tokens_from_response(resp: Any) -> int:
     return total
 
 
+class AutoOrgSandboxBackend:
+    """Adapter exposing any AutoOrg `AgentSandbox` as a LangChain DeepAgents `SandboxBackendProtocol`."""
+
+    def __init__(self, sandbox: Any) -> None:
+        self._sandbox = sandbox
+        self.id = str(getattr(sandbox, "sandbox_id", "aorg-sandbox"))
+
+    def ls_info(self, path: str = ".") -> list[dict[str, Any]]:
+        entries = self._sandbox.list_files(path or ".")
+        return [
+            {
+                "path": e.path,
+                "is_dir": e.is_directory,
+                "size": e.size_bytes,
+                "modified_at": e.modified_utc,
+            }
+            for e in entries
+        ]
+
+    def read(self, file_path: str, offset: int = 0, limit: int = 2000) -> str:
+        text = self._sandbox.read_file_text(file_path)
+        lines = text.splitlines()
+        sliced = lines[offset : offset + limit]
+        return "\n".join(f"{offset + i + 1}\t{line}" for i, line in enumerate(sliced))
+
+    def write(self, file_path: str, content: str) -> dict[str, Any]:
+        self._sandbox.write_file_text(file_path, content)
+        return {"path": file_path, "error": None}
+
+    def edit(self, file_path: str, old_string: str, new_string: str, replace_all: bool = False) -> dict[str, Any]:
+        if replace_all:
+            text = self._sandbox.read_file_text(file_path)
+            count = text.count(old_string)
+            if count == 0:
+                return {"path": file_path, "occurrences": 0, "error": "old_string not found"}
+            self._sandbox.write_file_text(file_path, text.replace(old_string, new_string))
+            return {"path": file_path, "occurrences": count, "error": None}
+        ok = self._sandbox.edit_file(file_path, old_string, new_string)
+        return {"path": file_path, "occurrences": 1 if ok else 0, "error": None if ok else "old_string not found"}
+
+    def grep_raw(self, pattern: str, path: str | None = None, glob: str | None = None) -> list[dict[str, Any]]:
+        import re
+
+        rx = re.compile(pattern)
+        matches: list[dict[str, Any]] = []
+        root = path or "."
+
+        def _walk(rel: str) -> None:
+            for e in self._sandbox.list_files(rel):
+                if e.is_directory:
+                    _walk(e.path)
+                    continue
+                if glob and not Path(e.path).match(glob):
+                    continue
+                try:
+                    content = self._sandbox.read_file_text(e.path, max_bytes=512 * 1024)
+                except Exception:
+                    continue
+                for idx, line in enumerate(content.splitlines(), 1):
+                    if rx.search(line):
+                        matches.append({"path": e.path, "line": idx, "text": line})
+
+        _walk(root)
+        return matches
+
+    def glob_info(self, pattern: str, path: str = ".") -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+
+        def _walk(rel: str) -> None:
+            for e in self._sandbox.list_files(rel):
+                if e.is_directory:
+                    _walk(e.path)
+                elif Path(e.path).match(pattern):
+                    out.append({"path": e.path, "is_dir": False, "size": e.size_bytes, "modified_at": e.modified_utc})
+
+        _walk(path or ".")
+        return out
+
+    def execute(self, command: str, *, timeout: int | None = None) -> dict[str, Any]:
+        res = self._sandbox.exec(command, timeout_sec=timeout or 60)
+        combined = res.stdout + (("\n" + res.stderr) if res.stderr else "")
+        return {"output": combined, "exit_code": res.exit_code, "truncated": False}
+
+    def upload_files(self, files: list[tuple[str, bytes]]) -> list[dict[str, Any]]:
+        out = []
+        for path, data in files:
+            self._sandbox.write_file_bytes(path, data)
+            out.append({"path": path, "error": None})
+        return out
+
+    def download_files(self, paths: list[str]) -> list[dict[str, Any]]:
+        out = []
+        for path in paths:
+            try:
+                out.append({"path": path, "content": self._sandbox.read_file_bytes(path), "error": None})
+            except Exception as exc:
+                out.append({"path": path, "content": None, "error": str(exc)})
+        return out
+
+
 def build_capability_jailed_deep_agent(
     *,
     agent_name: str,
@@ -162,6 +263,7 @@ def build_capability_jailed_deep_agent(
     compaction_policy: dict[str, Any] | None = None,
     summarizer_model: Any = None,
     on_tool_error: Callable[[str, Exception], None] | None = None,
+    sandbox: Any = None,
 ) -> tuple[Any, dict[str, Any]]:
     """
     Constructs a compiled LangGraph Deep Agent strictly jailed to `.aorg` capabilities:
@@ -229,6 +331,8 @@ def build_capability_jailed_deep_agent(
         )
 
     builtin_allow = set(allow_builtin_tools) if allow_builtin_tools is not None else {"write_todos"}
+    if sandbox is not None:
+        builtin_allow.update({"ls", "read_file", "write_file", "edit_file", "glob", "grep", "execute"})
     allowed_names.update(builtin_allow)
 
     counters: dict[str, Any] = {"turns_used": 0, "tokens_used": 0, "allowed_tools": sorted(allowed_names)}
@@ -271,10 +375,10 @@ def build_capability_jailed_deep_agent(
             return handler(request)
 
     fs_tools = {"ls", "read_file", "write_file", "edit_file", "glob", "grep"}
-    permissions = None if (builtin_allow & fs_tools) else [
+    permissions = None if (sandbox is not None or (builtin_allow & fs_tools)) else [
         FilesystemPermission(operations=["read", "write"], paths=["/**"], mode="deny")
     ]
-    backend = StateBackend()
+    backend = AutoOrgSandboxBackend(sandbox) if sandbox is not None else StateBackend()
     middlewares: list[Any] = [_AutoOrgDeepAgentGuard()]
     if compaction_policy and compaction_policy.get("strategy") == "summarize":
         from deepagents.middleware.summarization import SummarizationMiddleware
@@ -352,6 +456,7 @@ def run_deep_agent(
     compaction_policy: dict[str, Any] | None = None,
     summarizer_tier_cfg: dict[str, Any] | None = None,
     on_tool_error: Callable[[str, Exception], None] | None = None,
+    sandbox: Any = None,
 ) -> tuple[bool, str, int, str]:
     """
     Runs a capability-jailed LangGraph Deep Agent for one `.aorg` activation.
@@ -386,6 +491,7 @@ def run_deep_agent(
         compaction_policy=compaction_policy,
         summarizer_model=sum_model,
         on_tool_error=on_tool_error,
+        sandbox=sandbox,
     )
 
     msgs = [

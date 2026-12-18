@@ -140,6 +140,7 @@ export default defineConfig({
             items: [
               { text: 'Memory & Bindings', link: '/memory' },
               { text: 'Persistence & Recovery', link: '/persistence' },
+              { text: 'Portable Agent Sandboxes', link: '/sandboxes' },
               { text: 'OpenTelemetry & Replay', link: '/observability' },
               { text: 'Learning, Curation & Shadow Mode', link: '/learning-and-curation' },
               { text: 'Enterprise-Scale Composition', link: '/enterprise-scale' },
@@ -217,6 +218,7 @@ export default defineConfig({
           { text: 'Three-Plane Architecture', link: '/architecture' },
           { text: 'Memory & Bindings', link: '/memory' },
           { text: 'Persistence & Recovery', link: '/persistence' },
+          { text: 'Portable Agent Sandboxes', link: '/sandboxes' },
           { text: 'OpenTelemetry & Replay', link: '/observability' },
           { text: 'Learning, Curation & Shadow Mode', link: '/learning-and-curation' },
           { text: 'Enterprise-Scale Composition', link: '/enterprise-scale' },
