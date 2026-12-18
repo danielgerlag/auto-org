@@ -46,6 +46,59 @@ public sealed class PortableSandboxTests
     }
 
     [Fact]
+    public async Task SandboxTools_OptionalParameters_AreNotRequiredAndUseDefaults()
+    {
+        var tmp = Path.Combine(Path.GetTempPath(), $"aorg-sbx-tools-{Guid.NewGuid():N}");
+        try
+        {
+            var profile = new SandboxProfileEntry("local-dev", Workdir: "/workspace");
+            var binding = new SandboxBindingEntry("local_dir", tmp,
+                Profiles: new Dictionary<string, SandboxProfileEntry> { ["local-dev"] = profile },
+                Options: new Dictionary<string, string> { ["trust_local_exec"] = "true" });
+            await using var mgr = AgentSandboxManager.TryCreate(binding, tmp, new JsonDirAgentThreadStore(Path.Combine(tmp, "threads")), null)!;
+            var sandbox = (await mgr.AcquireAsync("Builder", "thread", profile)).Sandbox;
+            await sandbox.WriteFileTextAsync("sub/example.txt", "hello");
+
+            var tools = SandboxAiTools.Build(sandbox, null, "scope").OfType<AIFunction>().ToDictionary(t => t.Name);
+            var exec = tools["sandbox_exec"];
+            var list = tools["sandbox_list_files"];
+            var execRequired = exec.JsonSchema.GetProperty("required").EnumerateArray().Select(p => p.GetString()).ToArray();
+            Assert.Equal(new[] { "command" }, execRequired);
+            var execProperties = exec.JsonSchema.GetProperty("properties");
+            Assert.True(execProperties.TryGetProperty("working_directory", out _));
+            Assert.True(execProperties.TryGetProperty("timeout_sec", out _));
+            Assert.True(list.JsonSchema.GetProperty("properties").TryGetProperty("path", out _));
+            Assert.False(list.JsonSchema.TryGetProperty("required", out var listRequired) &&
+                listRequired.EnumerateArray().Any(p => p.GetString() == "path"));
+
+            var execResult = await exec.InvokeAsync(new AIFunctionArguments { ["command"] = "echo sandbox-ok" });
+            using var execJson = JsonDocument.Parse(Assert.IsType<JsonElement>(execResult).GetString()!);
+            Assert.Equal(0, execJson.RootElement.GetProperty("exit_code").GetInt32());
+            Assert.Contains("sandbox-ok", execJson.RootElement.GetProperty("stdout").GetString());
+
+            var subExecResult = await exec.InvokeAsync(new AIFunctionArguments
+            {
+                ["command"] = OperatingSystem.IsWindows() ? "cd" : "pwd",
+                ["working_directory"] = "sub",
+                ["timeout_sec"] = 10
+            });
+            using var subExecJson = JsonDocument.Parse(Assert.IsType<JsonElement>(subExecResult).GetString()!);
+            Assert.Equal(0, subExecJson.RootElement.GetProperty("exit_code").GetInt32());
+            Assert.Equal(Path.GetFullPath(Path.Combine(sandbox.Workdir, "sub")),
+                Path.GetFullPath(subExecJson.RootElement.GetProperty("stdout").GetString()!.Trim()));
+
+            var listResult = await list.InvokeAsync(new AIFunctionArguments());
+            using var listJson = JsonDocument.Parse(Assert.IsType<JsonElement>(listResult).GetString()!);
+            Assert.Contains(listJson.RootElement.EnumerateArray(), entry => entry.GetProperty("path").GetString() == "sub");
+
+            var subResult = await list.InvokeAsync(new AIFunctionArguments { ["path"] = "sub" });
+            using var subJson = JsonDocument.Parse(Assert.IsType<JsonElement>(subResult).GetString()!);
+            Assert.Contains(subJson.RootElement.EnumerateArray(), entry => entry.GetProperty("path").GetString() == "sub/example.txt");
+        }
+        finally { ForceDeleteDir(tmp); }
+    }
+
+    [Fact]
     public void Bindings_ParseAndValidate_SandboxSections_AndRejectInvalid()
     {
         const string validToml = """
