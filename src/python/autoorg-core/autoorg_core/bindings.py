@@ -177,6 +177,27 @@ def validate_bindings_config(bindings: dict[str, Any], bundle: dict[str, Any] | 
     for key in SERVER_TIMEOUT_KEYS:
         server_timeout_sec(bindings, key)
 
+    files_cfg = bindings.get("files")
+    if files_cfg is not None:
+        if not isinstance(files_cfg, dict):
+            raise OrgBindingsValidationError("[files] must be a table.")
+        backend = str(files_cfg.get("backend", "in_memory")).strip()
+        if not backend:
+            raise OrgBindingsValidationError("[files].backend cannot be empty.")
+        for key in ("max_bytes", "max_model_bytes"):
+            if files_cfg.get(key) is not None:
+                raw = files_cfg[key]
+                if isinstance(raw, bool) or not isinstance(raw, int) or raw <= 0:
+                    raise OrgBindingsValidationError(f"[files].{key} must be an integer > 0 (got '{raw}').")
+        if files_cfg.get("ttl_hours") is not None:
+            ttl = float(files_cfg["ttl_hours"])
+            if not math.isfinite(ttl) or ttl <= 0.0:
+                raise OrgBindingsValidationError(f"[files].ttl_hours must be > 0 (got {ttl}).")
+        if files_cfg.get("allowed_media_types") is not None:
+            amt = files_cfg["allowed_media_types"]
+            if not isinstance(amt, list) or not all(isinstance(x, str) and x.strip() for x in amt):
+                raise OrgBindingsValidationError("[files].allowed_media_types must be an array of non-empty MIME strings.")
+
     validate_ingress_bindings(bindings)
     validate_delivery_bindings(bindings)
     if bundle is not None:

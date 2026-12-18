@@ -11,6 +11,7 @@ __pycache__/
 examples/*/data/
 examples/TutorialVideoStudio/output/
 .aorg/
+.aorg-files/
 .playwright-cli/
 docs/node_modules/
 docs/.vitepress/dist/

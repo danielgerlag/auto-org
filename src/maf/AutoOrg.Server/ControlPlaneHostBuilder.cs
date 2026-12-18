@@ -379,6 +379,7 @@ public static class ControlPlaneHostBuilder
             var nsReminderStore = new NamespacedReminderStore(proofScope ?? rec.OrgId, baseReminderStore);
 
             var engine = new OrgFabricEngine(bundle, policy, cfg, tools, handler, externs, actorStateStore: nsActorStore, reminderStore: nsReminderStore, proofTrust: proofTrust);
+            engine.FileScope = rec.OrgId;
             if (deferredInbox is not null)
             {
                 deferredInbox.OnTimeoutAsync = (ev, ct) => engine.RecordRoleTaskSlaTimeoutAsync(
@@ -1056,6 +1057,24 @@ public static class ControlPlaneHostBuilder
         });
 
         // ==================== DATA PLANE API (/v1/orgs/{orgId}/*) ====================
+        app.MapPost("/v1/orgs/{orgId}/files", async (string orgId, HttpContext ctx, CancellationToken reqCt) =>
+        {
+            if (!OrgIdValidator.IsValid(orgId))
+                return Results.Json(new { ok = false, error = $"Invalid orgId '{orgId}'." }, statusCode: 400);
+            var m = await EnsureOrgUpToDateAsync(orgId, reqCt);
+            if (m is null) return Results.NotFound(new { ok = false, error = $"Org '{orgId}' not found." });
+            return await FilesHttp.HandleUploadAsync(ctx, m.Engine.Files, m.Engine.FileScope, m.OrgSecurity, FilesHttp.OrgRoute(orgId), reqCt);
+        });
+
+        app.MapGet("/v1/orgs/{orgId}/files/{fileId}", async (string orgId, string fileId, HttpContext ctx, CancellationToken reqCt) =>
+        {
+            if (!OrgIdValidator.IsValid(orgId))
+                return Results.Json(new { ok = false, error = $"Invalid orgId '{orgId}'." }, statusCode: 400);
+            var m = await EnsureOrgUpToDateAsync(orgId, reqCt);
+            if (m is null) return Results.NotFound(new { ok = false, error = $"Org '{orgId}' not found." });
+            return await FilesHttp.HandleDownloadAsync(ctx, m.Engine.Files, m.Engine.FileScope, fileId, m.OrgSecurity, reqCt);
+        });
+
         app.MapPost("/v1/orgs/{orgId}/ingress/{target}/{msgType}", async (string orgId, string target, string msgType, HttpContext ctx, CancellationToken reqCt) =>
         {
             if (!OrgIdValidator.IsValid(orgId))
@@ -1067,17 +1086,14 @@ public static class ControlPlaneHostBuilder
             if (!m.IsActive && !bufferWhilePaused)
                 return Results.Json(new { ok = false, error = $"Org '{orgId}' is currently {m.Status}." }, statusCode: 503);
 
-            var (tooLarge, rawBody) = await ServerSecurityPolicy.TryReadBoundedBodyAsync(ctx, reqCt);
-            if (tooLarge)
-                return Results.Json(new { ok = false, error = $"Request body exceeds maximum size ({ServerSecurityPolicy.MaxIngressBodyBytes} bytes)." }, statusCode: 413);
-            if (!ServerJsonHelpers.TryParseJsonObject(rawBody, out var obj, out var parseErr))
-            {
-                if (!m.OrgSecurity.VerifyIngress(ctx, rawBody, out var authErr))
-                    return Results.Json(new { ok = false, error = authErr }, statusCode: 401);
-                return Results.Json(new { ok = false, error = parseErr }, statusCode: 400);
-            }
+            var (parsed, parseResult) = await FilesHttp.TryReadIngressAsync(
+                ctx, m.Engine.ActiveBundle.Spec, msgType, m.Engine.Files, m.Engine.FileScope, m.OrgSecurity, reqCt);
+            if (parseResult is not null) return parseResult;
+            var rawBody = parsed!.RawEnvelopeJson;
+            var obj = parsed.EnvelopeObject;
+            var uploadedFileIds = parsed.UploadedFileIds;
 
-            var corrId = obj!["correlationId"]?.GetValue<string>()
+            var corrId = obj["correlationId"]?.GetValue<string>()
                 ?? ctx.Request.Headers["X-Correlation-Id"].FirstOrDefault()
                 ?? $"corr_{Guid.NewGuid():N}"[..16];
             var sender = obj["sender"]?.GetValue<string>()
@@ -1088,13 +1104,22 @@ public static class ControlPlaneHostBuilder
                 ?? ctx.Request.Headers["Idempotency-Key"].FirstOrDefault()
                 ?? m.OrgSecurity.KeylessIngressEnvelopeId(ctx, rawBody, orgId);
             if (!m.OrgSecurity.VerifyIngress(ctx, rawBody, out var ingErr))
+            {
+                await FilesHttp.CleanupAsync(m.Engine.Files, m.Engine.FileScope, uploadedFileIds);
                 return Results.Json(new { ok = false, error = ingErr }, statusCode: 401);
+            }
             if (!ServerSecurityPolicy.ValidateExternalIngressEnvelope(m.Engine.ActiveBundle.Spec, sender, msgType, out var spoofErr))
+            {
+                await FilesHttp.CleanupAsync(m.Engine.Files, m.Engine.FileScope, uploadedFileIds);
                 return Results.Json(new { ok = false, error = spoofErr }, statusCode: 403);
+            }
             if (!ExternalIngressGuard.ValidateTarget(m.Engine.ActiveBundle.Spec, target, out var targetErr))
+            {
+                await FilesHttp.CleanupAsync(m.Engine.Files, m.Engine.FileScope, uploadedFileIds);
                 return Results.Json(new { ok = false, error = targetErr, orgId }, statusCode: 404);
+            }
 
-            var payload = ServerJsonHelpers.ConvertPayload(obj["payload"]?.AsObject());
+            var payload = parsed.Payload;
 
             if (m.Inbox is not null)
             {

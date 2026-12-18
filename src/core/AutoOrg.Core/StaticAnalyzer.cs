@@ -424,8 +424,107 @@ public static class StaticAnalyzer
             }
         }
 
+        // AORG034: Validate member accesses on File-typed fields/locals
+        ValidateFileMemberAccesses(spec, diags);
+
         diags.AddRange(ProofReferenceBinder.Analyze(spec).Select(e => e.Diagnostic));
         return diags;
+    }
+
+    private static void ValidateFileMemberAccesses(OrgSpec spec, List<StaticDiagnostic> diags)
+    {
+        var msgsByName = spec.Messages.ToDictionary(m => m.Name, StringComparer.Ordinal);
+        var roleTasksByName = spec.RoleTaskDecls.ToDictionary(rt => rt.Name, StringComparer.Ordinal);
+        var toolsByName = spec.Tools.ToDictionary(t => t.Name, StringComparer.Ordinal);
+        var externsByName = spec.ExternFunctions.ToDictionary(e => e.Name, StringComparer.Ordinal);
+
+        foreach (var actor in spec.Actors)
+        {
+            var stateFileFields = actor.StateFields
+                .Where(sf => OrgFile.IsFileType(sf.TypeName))
+                .Select(sf => sf.Name)
+                .ToHashSet(StringComparer.Ordinal);
+
+            foreach (var h in actor.Handlers)
+            {
+                var fileVars = new HashSet<string>(stateFileFields, StringComparer.Ordinal);
+                var msgFileFields = new HashSet<string>(StringComparer.Ordinal);
+                if (msgsByName.TryGetValue(h.MsgType, out var mdecl))
+                {
+                    foreach (var f in mdecl.Fields)
+                        if (OrgFile.IsFileType(f.TypeName)) msgFileFields.Add(f.Name);
+                }
+                else if (roleTasksByName.TryGetValue(h.MsgType, out var rtDecl))
+                {
+                    foreach (var rf in rtDecl.ResponseFields)
+                        if (OrgFile.IsFileType(rf.TypeName)) msgFileFields.Add(rf.Name);
+                }
+
+                void CheckExpr(Expr? expr)
+                {
+                    if (expr is null) return;
+                    switch (expr)
+                    {
+                        case MemberExpr mem:
+                            bool isFileTarget =
+                                (mem.Target is IdentExpr id && fileVars.Contains(id.Name))
+                                || (mem.Target is MemberExpr inner
+                                    && inner.Target is IdentExpr root
+                                    && root.Name == h.ParamName
+                                    && msgFileFields.Contains(inner.Member));
+                            if (isFileTarget && !OrgFile.MemberNames.Contains(mem.Member))
+                            {
+                                diags.Add(new StaticDiagnostic("ERROR", "AORG034",
+                                    $"Actor '{actor.Name}' accesses unknown File member '.{mem.Member}'. " +
+                                    $"Valid File members are: {string.Join(", ", OrgFile.MemberNames.OrderBy(x => x, StringComparer.Ordinal))}."));
+                            }
+                            CheckExpr(mem.Target);
+                            break;
+                        case UnaryExpr u: CheckExpr(u.Operand); break;
+                        case BinaryExpr b: CheckExpr(b.Left); CheckExpr(b.Right); break;
+                        case CallExpr c: foreach (var a in c.Args) CheckExpr(a); break;
+                        case SetLiteralExpr s: foreach (var e in s.Elements) CheckExpr(e); break;
+                    }
+                }
+
+                foreach (var stmt in FlattenStmts(h.Body))
+                {
+                    switch (stmt)
+                    {
+                        case RequireStmt r: CheckExpr(r.Condition); break;
+                        case StashUntilStmt su: CheckExpr(su.Condition); break;
+                        case AssignStmt a: CheckExpr(a.Value); break;
+                        case IfStmt ifs: CheckExpr(ifs.Condition); break;
+                        case EmitStmt em: foreach (var a in em.Args) CheckExpr(a); break;
+                        case AppendMemoryStmt am: CheckExpr(am.EntryExpr); break;
+                        case CurateMemoryStmt cm: CheckExpr(cm.EntryExpr); break;
+                        case AssignRoleTaskStmt art:
+                            foreach (var a in art.Args) CheckExpr(a);
+                            CheckExpr(art.RolesExpr);
+                            CheckExpr(art.PayloadHashExpr);
+                            break;
+                        case LetCallStmt lc:
+                            foreach (var a in lc.Args) CheckExpr(a);
+                            if (lc.VarName is not null && toolsByName.TryGetValue(lc.ToolName, out var td)
+                                && td.OpDecls.FirstOrDefault(o => o.Name == lc.OpName) is { } op
+                                && OrgFile.IsFileType(op.ReturnType))
+                                fileVars.Add(lc.VarName);
+                            break;
+                        case LetExternStmt le:
+                            foreach (var a in le.Args) CheckExpr(a);
+                            if (externsByName.TryGetValue(le.ExternName, out var ex) && OrgFile.IsFileType(ex.ReturnType))
+                                fileVars.Add(le.VarName);
+                            break;
+                        case LetDecideStmt ld:
+                            foreach (var a in ld.Args) CheckExpr(a);
+                            break;
+                        case LetJudgeStmt lj:
+                            foreach (var a in lj.Args) CheckExpr(a);
+                            break;
+                    }
+                }
+            }
+        }
     }
 
     public static IEnumerable<ActorStmt> FlattenStmts(IEnumerable<ActorStmt> stmts)

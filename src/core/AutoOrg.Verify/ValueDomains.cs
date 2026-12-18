@@ -175,6 +175,8 @@ public sealed class ValueDomains
                 else if (_spec.Enums.FirstOrDefault(e => e.Name == f.TypeName) is { Values.Count: > 0 } en) full = en.Values.Cast<object>().ToList();
                 // Same default as the TLA+ emitter's `Hashes` constant.
                 else if (f.TypeName == "Hash") full = ["H1", "H2"];
+                else if (OrgFile.IsFileType(f.TypeName)) full = [OrgFile.Synthetic(1), OrgFile.Synthetic(2)];
+                else if (OrgFile.IsFileListType(f.TypeName)) full = [new List<object?>(), new List<object?> { OrgFile.Synthetic(1) }];
                 else full = [$"{f.Name}_val"];
                 var merged = full.ToList();
                 foreach (var u in user)
@@ -233,6 +235,10 @@ public sealed class ValueDomains
                 if (!merged.Any(m => string.Equals(m.ToString(), u.ToString(), StringComparison.Ordinal))) merged.Add(u);
             return merged;
         }
+        if (OrgFile.IsFileType(type))
+            return [OrgFile.Synthetic(1), OrgFile.Synthetic(2)];
+        if (OrgFile.IsFileListType(type))
+            return [new List<object?>(), new List<object?> { OrgFile.Synthetic(1) }];
         return type == "Id" ? UserBound("Id") ?? ["K1"] : null;
     }
 
@@ -580,13 +586,17 @@ public sealed class ValueDomains
 
     private void Record(string key, IReadOnlyList<object> values)
     {
-        var rendered = "{" + string.Join(", ", values.Select(v => v switch
+        static string RenderVal(object? v) => v switch
         {
             string { Length: > 24 } str => $"\"{str[..8]}...\"(len={str.Length})",
             string str => $"\"{str}\"",
+            IReadOnlyDictionary<string, object?> d when d.TryGetValue("id", out var fid) && d.ContainsKey("sha256")
+                => $"File({fid}, {d.GetValueOrDefault("media_type")}, {d.GetValueOrDefault("size_bytes")}B)",
+            System.Collections.IList list => "[" + string.Join(", ", list.Cast<object?>().Select(RenderVal)) + "]",
             IFormattable fmt => fmt.ToString(null, CultureInfo.InvariantCulture),
             _ => v?.ToString() ?? "null"
-        })) + "}";
+        };
+        var rendered = "{" + string.Join(", ", values.Select(RenderVal)) + "}";
         lock (_lock) _derived[key] = rendered;
     }
 

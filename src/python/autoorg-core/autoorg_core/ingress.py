@@ -37,6 +37,9 @@ from .kernel import (
     timer_msg_type,
 )
 from .role_tasks import compute_response_sha256, validate_role_task_response
+from email import policy as email_policy
+from email.parser import BytesParser
+from .file_store import FileStoreError, InMemoryFileStore, is_file_list_type
 from .value_types import OrgValueTypeError, to_json_value
 
 MAX_BODY_BYTES = 1024 * 1024  # 1 MiB
@@ -919,7 +922,7 @@ class OrgHttpIngressServer:
                 self.end_headers()
                 self.wfile.write(raw)
 
-            def _read_bounded_body(self) -> tuple[bytes | None, int | None]:
+            def _read_bounded_body(self, max_bytes: int = MAX_BODY_BYTES) -> tuple[bytes | None, int | None]:
                 raw_len = self.headers.get("Content-Length", "0")
                 try:
                     length = int(raw_len)
@@ -927,9 +930,100 @@ class OrgHttpIngressServer:
                     return None, 400
                 if length < 0:
                     return None, 400
-                if length > MAX_BODY_BYTES:
+                if length > max_bytes:
                     return None, 413
                 return self.rfile.read(length), None
+
+            def _file_store(self) -> tuple[Any, str]:
+                store = getattr(parent.engine, "files", None)
+                if store is None:
+                    store = getattr(parent, "_fallback_files", None)
+                    if store is None:
+                        store = InMemoryFileStore()
+                        parent._fallback_files = store
+                scope = str(getattr(parent.engine, "file_scope", None) or parent.engine.bundle.get("orgName") or "default")
+                return store, scope
+
+            def _file_error(self, exc: FileStoreError) -> None:
+                status = {"too_large": 413, "unsupported_media_type": 415, "not_found": 404}.get(exc.kind, 400)
+                self._json(status, {"ok": False, "code": exc.kind, "error": str(exc)})
+
+            def _parse_multipart(self, content_type: str, raw: bytes) -> list[tuple[str, str, str, bytes]]:
+                msg = BytesParser(policy=email_policy.HTTP).parsebytes(
+                    f"Content-Type: {content_type}\r\nMIME-Version: 1.0\r\n\r\n".encode("utf-8") + raw
+                )
+                if not msg.is_multipart():
+                    raise ValueError("Expected multipart/form-data body")
+                parts: list[tuple[str, str, str, bytes]] = []
+                for part in msg.iter_parts():
+                    name = part.get_param("name", header="content-disposition") or ""
+                    filename = part.get_filename() or ""
+                    ctype = part.get_content_type() or "application/octet-stream"
+                    data = part.get_payload(decode=True) or b""
+                    if name:
+                        parts.append((str(name), str(filename), str(ctype), data))
+                return parts
+
+            def _files_auth_ok(self) -> bool:
+                if parent.admin_token:
+                    return self._admin_ok()
+                return True
+
+            def _handle_file_upload(self, route_prefix: str, query: str) -> None:
+                if not self._files_auth_ok():
+                    self._json(401, {"ok": False, "error": "Unauthorized."})
+                    return
+                files, scope = self._file_store()
+                ctype = self.headers.get("Content-Type") or "application/octet-stream"
+                # Allow slight multipart boundary overhead on top of max_bytes.
+                limit = files.max_bytes + (64 * 1024 if ctype.lower().startswith("multipart/form-data") else 0)
+                raw, err_status = self._read_bounded_body(max_bytes=limit)
+                if err_status is not None or raw is None:
+                    self._json(err_status or 400, {"ok": False, "error": "Invalid or oversized file body"})
+                    return
+                try:
+                    if ctype.lower().startswith("multipart/form-data"):
+                        parts = self._parse_multipart(ctype, raw)
+                        file_part = next((p for p in parts if p[1] or p[0] == "file"), None)
+                        if file_part is None:
+                            raise FileStoreError("invalid_request", "Multipart upload must contain a file part.")
+                        _, filename, part_ctype, data = file_part
+                        stored = files.put_bytes(scope, data, part_ctype, filename or None)
+                    else:
+                        qs = parse_qs(query)
+                        filename = self.headers.get("X-Filename") or (qs.get("filename") or [None])[0]
+                        stored = files.put_bytes(scope, raw, ctype, filename)
+                except FileStoreError as exc:
+                    self._file_error(exc)
+                    return
+                except ValueError as exc:
+                    self._json(400, {"ok": False, "error": str(exc)})
+                    return
+                self._json(201, stored.to_dict(), {"Location": f"{route_prefix}/{stored.id}"})
+
+            def _handle_file_download(self, file_id: str) -> None:
+                if not self._files_auth_ok():
+                    self._json(401, {"ok": False, "error": "Unauthorized."})
+                    return
+                files, scope = self._file_store()
+                try:
+                    loaded = files.read_bytes(scope, file_id)
+                except FileStoreError as exc:
+                    self._file_error(exc)
+                    return
+                if loaded is None:
+                    self._json(404, {"ok": False, "error": f"File '{file_id}' not found."})
+                    return
+                desc, data = loaded
+                self.send_response(200)
+                self.send_header("Content-Type", desc.media_type)
+                self.send_header("ETag", f'"{desc.sha256}"')
+                self.send_header("X-Content-Type-Options", "nosniff")
+                dl_name = desc.filename or desc.id
+                self.send_header("Content-Disposition", f'attachment; filename="{dl_name}"')
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
 
             def _outbox_admin(self, method: str, path: str) -> bool:
                 if path != "/outbox/dead" and not path.startswith("/outbox/dead/"):
@@ -984,6 +1078,13 @@ class OrgHttpIngressServer:
                             self._json(200, {"pending": list(parent._pending.values())})
                     elif self._outbox_admin("GET", path):
                         return
+                    elif path.startswith("/files/") or path.startswith("/v1/files/"):
+                        prefix = "/v1/files/" if path.startswith("/v1/files/") else "/files/"
+                        file_id = unquote(path[len(prefix):])
+                        if not file_id or "/" in file_id:
+                            self._json(400, {"error": "Expected /v1/files/{fileId}"})
+                        else:
+                            self._handle_file_download(file_id)
                     elif inbox is not None and (path == "/inbox" or path.startswith("/inbox/")):
                         if not self._inbox_admin(inbox, "GET", path, parse_qs(query)):
                             self._inbox_receipt(inbox, request_path)
@@ -1004,9 +1105,22 @@ class OrgHttpIngressServer:
 
             def do_POST(self) -> None:
                 try:
-                    request_path = self.path.split("?", 1)[0]
+                    request_path, _, query = self.path.partition("?")
                     path = request_path.rstrip("/")
-                    raw, err_status = self._read_bounded_body()
+                    if path in ("/files", "/v1/files"):
+                        self._handle_file_upload(path, query)
+                        return
+
+                    ctype = self.headers.get("Content-Type") or ""
+                    is_multipart_ingress = (
+                        ctype.lower().startswith("multipart/form-data")
+                        and (path.startswith("/ingress/") or path.startswith("/v1/ingress/"))
+                    )
+                    if is_multipart_ingress:
+                        files, scope = self._file_store()
+                        raw, err_status = self._read_bounded_body(max_bytes=MAX_BODY_BYTES + files.max_bytes * 4)
+                    else:
+                        raw, err_status = self._read_bounded_body()
                     if err_status is not None or raw is None:
                         self._json(err_status or 400, {"error": "Invalid or oversized request body"})
                         return
@@ -1108,15 +1222,51 @@ class OrgHttpIngressServer:
                         self._json(200, {"accepted": True, "taskId": path_id, "correlationId": corr_id})
                         return
 
-                    if path.startswith("/ingress/"):
-                        parts = [p for p in path[len("/ingress/"):].split("/") if p]
+                    if path.startswith("/ingress/") or path.startswith("/v1/ingress/"):
+                        ingress_prefix = "/v1/ingress/" if path.startswith("/v1/ingress/") else "/ingress/"
+                        parts = [p for p in path[len(ingress_prefix):].split("/") if p]
                         if len(parts) != 2:
                             self._json(400, {"error": "Expected /ingress/{actor}/{msgType}"})
                             return
                         actor, msg_type = unquote(parts[0]), unquote(parts[1])
+                        files, scope = self._file_store()
+                        pending_file_parts: list[tuple[str, str, str, bytes]] = []
+                        sig_raw = raw
+                        if is_multipart_ingress:
+                            try:
+                                mp_parts = self._parse_multipart(ctype, raw)
+                            except ValueError as exc:
+                                self._json(400, {"error": f"Malformed multipart request: {exc}"})
+                                return
+                            if len(mp_parts) > 64:
+                                self._json(400, {"error": "Multipart request exceeds maximum of 64 parts."})
+                                return
+                            env_bytes = b"{}"
+                            for name, filename, part_ctype, data in mp_parts:
+                                if name.lower() == "envelope" and not filename:
+                                    if len(data) > MAX_BODY_BYTES:
+                                        self._json(413, {"error": f"Envelope part exceeds {MAX_BODY_BYTES} bytes"})
+                                        return
+                                    env_bytes = data
+                                else:
+                                    pending_file_parts.append((name, filename, part_ctype, data))
+                            sig_raw = env_bytes
+
+                        try:
+                            parsed_body = json.loads(sig_raw.decode("utf-8"))
+                        except Exception:
+                            parsed_body = None
+
                         sender = self.headers.get("X-Sender") or "External"
                         env_id = self.headers.get("X-Idempotency-Key") or self.headers.get("Idempotency-Key")
                         header_corr_id = self.headers.get("X-Correlation-Id")
+                        if is_multipart_ingress and isinstance(parsed_body, dict) and isinstance(parsed_body.get("payload"), dict):
+                            if parsed_body.get("sender"):
+                                sender = str(parsed_body["sender"])
+                            if parsed_body.get("envelopeId") and not env_id:
+                                env_id = str(parsed_body["envelopeId"])
+                            if parsed_body.get("correlationId") and not header_corr_id:
+                                header_corr_id = str(parsed_body["correlationId"])
                         ts = self.headers.get("X-AutoOrg-Timestamp")
 
                         spoof_err = validate_external_ingress(parent.engine.ir, sender, msg_type)
@@ -1128,7 +1278,7 @@ class OrgHttpIngressServer:
                             return
 
                         if parent.ingress_hmac_secret and not SignedRoleTaskVerifier.verify_ingress_signature(
-                            parent.ingress_hmac_secret, "POST", request_path, sender, header_corr_id, env_id, ts, raw,
+                            parent.ingress_hmac_secret, "POST", request_path, sender, header_corr_id, env_id, ts, sig_raw,
                             self.headers.get("X-AutoOrg-Signature"), parent.ingress_max_skew_sec,
                         ):
                             self._json(401, {"error": "Invalid webhook signature"})
@@ -1141,17 +1291,45 @@ class OrgHttpIngressServer:
                         if not env_id and parent.ingress_hmac_secret:
                             env_id = derive_ingress_envelope_id(
                                 parent.engine.bundle.get("orgName") or parent.engine.ir.get("name") or "",
-                                "POST", request_path, sender, header_corr_id, ts or "", raw,
+                                "POST", request_path, sender, header_corr_id, ts or "", sig_raw,
                             )
 
-                        try:
-                            payload = json.loads(raw.decode("utf-8"))
-                        except Exception:
+                        if parsed_body is None:
                             self._json(400, {"error": "Malformed JSON body"})
                             return
-                        if not isinstance(payload, dict):
+                        if not isinstance(parsed_body, dict):
                             self._json(400, {"error": "Payload must be a JSON object"})
                             return
+                        payload = parsed_body
+                        if is_multipart_ingress:
+                            uploaded_ids: list[str] = []
+                            uploaded_by_field: dict[str, list[dict[str, Any]]] = {}
+                            try:
+                                for name, filename, part_ctype, data in pending_file_parts:
+                                    stored = files.put_bytes(scope, data, part_ctype, filename or None)
+                                    uploaded_ids.append(stored.id)
+                                    uploaded_by_field.setdefault(name, []).append(stored.to_dict())
+                            except FileStoreError as exc:
+                                for uid in uploaded_ids:
+                                    files.delete(scope, uid)
+                                self._file_error(exc)
+                                return
+                            target_payload = payload["payload"] if isinstance(payload.get("payload"), dict) else payload
+                            mdecl = next((m for m in (parent.engine.ir.get("messages") or []) if m["name"] == msg_type), None)
+                            field_types = {f["name"]: f.get("typeName") or "" for f in ((mdecl or {}).get("fields") or [])}
+                            for fname, descs in uploaded_by_field.items():
+                                if is_file_list_type(field_types.get(fname, "")):
+                                    cur = target_payload.get(fname)
+                                    lst = list(cur) if isinstance(cur, list) else []
+                                    lst.extend(descs)
+                                    target_payload[fname] = lst
+                                elif fname in field_types:
+                                    target_payload[fname] = descs[-1]
+                                else:
+                                    target_payload[fname] = descs[0] if len(descs) == 1 else descs
+                            if isinstance(payload.get("payload"), dict):
+                                payload = target_payload
+                        raw = sig_raw
 
                         corr_id = header_corr_id or uuid.uuid4().hex[:12]
                         if parent.inbox is not None:

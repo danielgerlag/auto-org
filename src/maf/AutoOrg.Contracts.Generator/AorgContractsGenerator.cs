@@ -152,15 +152,26 @@ public sealed class AorgContractsGenerator : IIncrementalGenerator
         return sb.ToString();
     }
 
-    private static string MapCsType(string aorgType, HashSet<string> enums) => aorgType switch
+    private static string MapCsType(string aorgType, HashSet<string> enums)
     {
-        "Int" => "int",
-        "Bool" => "bool",
-        "Float" => "double",
-        "Str" or "Id" or "Hash" => "string",
-        var t when enums.Contains(t) => t,
-        _ => "string"
-    };
+        var trimmed = aorgType.Trim();
+        if (trimmed.EndsWith("?", StringComparison.Ordinal))
+            return $"{MapCsType(trimmed.Substring(0, trimmed.Length - 1), enums)}?";
+        if (trimmed.Length > 8 && trimmed.StartsWith("Option<", StringComparison.Ordinal) && trimmed[trimmed.Length - 1] == '>')
+            return $"{MapCsType(trimmed.Substring(7, trimmed.Length - 8), enums)}?";
+        if (trimmed.Length > 6 && trimmed.StartsWith("List<", StringComparison.Ordinal) && trimmed[trimmed.Length - 1] == '>')
+            return $"IReadOnlyList<{MapCsType(trimmed.Substring(5, trimmed.Length - 6), enums)}>";
+        return trimmed switch
+        {
+            "Int" => "int",
+            "Bool" => "bool",
+            "Float" => "double",
+            "File" => "OrgFile",
+            "Str" or "Id" or "Hash" => "string",
+            var t when enums.Contains(t) => t,
+            _ => "string"
+        };
+    }
 
     private static string ToPascal(string name)
     {
@@ -222,6 +233,7 @@ public sealed class AorgContractsGenerator : IIncrementalGenerator
                         Next();
                         pt = Next();
                         if (Peek() == "<") { Next(); var inner = Next(); if (Peek() == ">") Next(); pt = $"{pt}<{inner}>"; }
+                        if (Peek() == "?") { Next(); pt += "?"; }
                     }
                     list.Add((pn, pt));
                     if (Peek() == ",") Next();

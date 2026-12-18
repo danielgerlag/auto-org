@@ -320,6 +320,27 @@ public sealed class AmazonBedrockConverseClient : IBedrockConverseClient, IDispo
                     case BedrockTextBlock text when text.Text.Length > 0:
                         blocks.Add(new ContentBlock { Text = text.Text });
                         break;
+                    case BedrockImageBlock image:
+                        blocks.Add(new ContentBlock
+                        {
+                            Image = new ImageBlock
+                            {
+                                Format = ImageFormat.FindValue(image.Format),
+                                Source = new ImageSource { Bytes = new MemoryStream(image.Bytes, writable: false) }
+                            }
+                        });
+                        break;
+                    case BedrockDocumentBlock doc:
+                        blocks.Add(new ContentBlock
+                        {
+                            Document = new DocumentBlock
+                            {
+                                Format = DocumentFormat.FindValue(doc.Format),
+                                Name = doc.Name,
+                                Source = new DocumentSource { Bytes = new MemoryStream(doc.Bytes, writable: false) }
+                            }
+                        });
+                        break;
                     case BedrockToolUseBlock tool:
                         blocks.Add(new ContentBlock
                         {

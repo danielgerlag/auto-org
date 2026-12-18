@@ -31,6 +31,8 @@ public static class ExprEvaluator
 
             case MemberExpr mem:
                 var target = Evaluate(mem.Target, env, tunableOverrides, tunableKeyPrefix, nextTunableIndex);
+                if (target is OrgFile orgFile)
+                    target = orgFile.ToDictionary();
                 if (target is IReadOnlyDictionary<string, object?> roDict && roDict.TryGetValue(mem.Member, out var rv))
                     return rv;
                 if (target is IDictionary<string, object?> dict && dict.TryGetValue(mem.Member, out var dv))
@@ -65,13 +67,28 @@ public static class ExprEvaluator
                     "effect_hash" => EffectContracts.Hash(args),
                     "approved_by" when env is EffectContracts.Environment effect => effect.ApprovedBy(args[0]),
                     "approved_by" => throw new InvalidOperationException("approved_by is only valid in an effect predicate."),
-                    "is_empty" => args.Count > 0 && (args[0] is IEnumerable<string> s ? !s.Any() : args[0] is null or ""),
-                    "non_empty" or "not_empty" => args.Count > 0 && (args[0] is IEnumerable<string> s2 ? s2.Any() : args[0] is not (null or "")),
+                    "is_empty" => args.Count > 0 && args[0] switch
+                    {
+                        null or "" => true,
+                        string => false,
+                        IEnumerable<string> s => !s.Any(),
+                        System.Collections.ICollection col => col.Count == 0,
+                        _ => false
+                    },
+                    "non_empty" or "not_empty" => args.Count > 0 && args[0] switch
+                    {
+                        null or "" => false,
+                        string => true,
+                        IEnumerable<string> s2 => s2.Any(),
+                        System.Collections.ICollection col => col.Count > 0,
+                        _ => true
+                    },
                     "size" or "len" or "count" when args.Count == 1 => args[0] switch
                     {
                         ICollection<string> c => c.Count,
                         IEnumerable<string> e => e.Count(),
                         string str => str.Length,
+                        System.Collections.ICollection col => col.Count,
                         null => 0,
                         _ => 0
                     },
@@ -163,6 +180,22 @@ public static class ExprEvaluator
         if (a is null || b is null) return false;
         if (IsNumeric(a) && IsNumeric(b)) return Math.Abs(ToDouble(a) - ToDouble(b)) < 1e-9;
         if (a is ISet<string> sa && b is ISet<string> sb) return sa.SetEquals(sb);
+        if (a is OrgFile fa) a = fa.ToDictionary();
+        if (b is OrgFile fb) b = fb.ToDictionary();
+        if (a is IReadOnlyDictionary<string, object?> da && b is IReadOnlyDictionary<string, object?> db)
+        {
+            if (da.Count != db.Count) return false;
+            foreach (var (k, va) in da)
+                if (!db.TryGetValue(k, out var vb) || !ValuesEqual(va, vb)) return false;
+            return true;
+        }
+        if (a is System.Collections.IList la && b is System.Collections.IList lb)
+        {
+            if (la.Count != lb.Count) return false;
+            for (int i = 0; i < la.Count; i++)
+                if (!ValuesEqual(la[i], lb[i])) return false;
+            return true;
+        }
         return string.Equals(a.ToString(), b.ToString(), StringComparison.Ordinal);
     }
 

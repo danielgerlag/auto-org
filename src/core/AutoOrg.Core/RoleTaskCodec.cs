@@ -35,6 +35,8 @@ public static class RoleTaskCodec
 
     public static bool IsSupportedResponseType(OrgSpec spec, string typeName)
         => typeName is "Bool" or "Int" or "Float" or "Str"
+           || OrgFile.IsFileType(typeName)
+           || OrgFile.IsFileListType(typeName)
            || spec.Enums.Any(e => e.Name == typeName && e.Values.Count > 0);
 
     public static RoleTaskSchema BuildSchema(OrgSpec spec, RoleTaskDecl task)
@@ -152,6 +154,38 @@ public static class RoleTaskCodec
                 return false;
 
             default:
+                if (OrgFile.IsFileType(field.TypeName))
+                {
+                    if (OrgFile.TryFromObject(value, out var file, out var ferr) && file is not null)
+                    {
+                        typedVal = file.ToDictionary();
+                        error = "";
+                        return true;
+                    }
+                    error = $"Response field '{field.Name}' must be a valid File ({ferr}).";
+                    return false;
+                }
+                if (OrgFile.IsFileListType(field.TypeName))
+                {
+                    if (value is not System.Collections.IEnumerable seq || value is string || value is System.Collections.IDictionary)
+                    {
+                        error = $"Response field '{field.Name}' must be a List<File>.";
+                        return false;
+                    }
+                    var list = new List<object?>();
+                    foreach (var item in seq)
+                    {
+                        if (!OrgFile.TryFromObject(item, out var f, out var ferr) || f is null)
+                        {
+                            error = $"Response field '{field.Name}' contains an invalid File ({ferr}).";
+                            return false;
+                        }
+                        list.Add(f.ToDictionary());
+                    }
+                    typedVal = list;
+                    error = "";
+                    return true;
+                }
                 if (enums.TryGetValue(field.TypeName, out var variants))
                 {
                     if (value is string ev && variants.Contains(ev, StringComparer.Ordinal))
@@ -184,14 +218,33 @@ public static class RoleTaskCodec
         return Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(canonical)));
     }
 
-    private static string EncodeTypedValue(string typeName, object? value) => typeName switch
+    private static string EncodeTypedValue(string typeName, object? value)
     {
-        "Bool" => (bool)value! ? "b:true" : "b:false",
-        "Int" => "i:" + Convert.ToInt32(value, CultureInfo.InvariantCulture).ToString(CultureInfo.InvariantCulture),
-        "Float" => "f:" + FormatCanonicalFloat(Convert.ToDouble(value, CultureInfo.InvariantCulture)),
-        "Str" => "s:" + (string)value!,
-        _ => "e:" + (string)value!
-    };
+        if (OrgFile.IsFileType(typeName))
+        {
+            if (OrgFile.TryFromObject(value, out var f, out _) && f is not null)
+                return $"file:{f.Id}:{f.Sha256}:{f.MediaType}:{f.SizeBytes.ToString(CultureInfo.InvariantCulture)}";
+            return "file:null";
+        }
+        if (OrgFile.IsFileListType(typeName) && value is System.Collections.IEnumerable seq and not string)
+        {
+            var items = new List<string>();
+            foreach (var item in seq)
+            {
+                if (OrgFile.TryFromObject(item, out var f, out _) && f is not null)
+                    items.Add($"{f.Id}:{f.Sha256}:{f.MediaType}:{f.SizeBytes.ToString(CultureInfo.InvariantCulture)}");
+            }
+            return "files:" + string.Join(",", items);
+        }
+        return typeName switch
+        {
+            "Bool" => (bool)value! ? "b:true" : "b:false",
+            "Int" => "i:" + Convert.ToInt32(value, CultureInfo.InvariantCulture).ToString(CultureInfo.InvariantCulture),
+            "Float" => "f:" + FormatCanonicalFloat(Convert.ToDouble(value, CultureInfo.InvariantCulture)),
+            "Str" => "s:" + (string)value!,
+            _ => "e:" + (string)value!
+        };
+    }
 
     private static string FormatCanonicalFloat(double d)
     {

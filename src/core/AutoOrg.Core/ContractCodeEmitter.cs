@@ -60,6 +60,13 @@ public static class ContractCodeEmitter
         sb.AppendLine("    caller_principal: str");
         sb.AppendLine("    idempotency_key: str | None");
         sb.AppendLine();
+        sb.AppendLine("class OrgFile(TypedDict):");
+        sb.AppendLine("    id: str");
+        sb.AppendLine("    sha256: str");
+        sb.AppendLine("    media_type: str");
+        sb.AppendLine("    filename: str");
+        sb.AppendLine("    size_bytes: int");
+        sb.AppendLine();
 
         foreach (var m in spec.Messages)
         {
@@ -176,25 +183,47 @@ public static class ContractCodeEmitter
 
     private static string SafeIdent(string name) => name.Replace('.', '_');
 
-    private static string MapPyType(string t, HashSet<string> enums) => t switch
+    private static string MapPyType(string t, HashSet<string> enums)
     {
-        "Int" => "int",
-        "Bool" => "bool",
-        "Float" => "float",
-        "Str" or "Id" or "Hash" => "str",
-        var e when enums.Contains(e) => e,
-        _ => "str"
-    };
+        var trimmed = t.Trim();
+        if (trimmed.EndsWith('?'))
+            return $"{MapPyType(trimmed[..^1], enums)} | None";
+        if (trimmed.Length > 8 && trimmed.StartsWith("Option<", StringComparison.Ordinal) && trimmed[^1] == '>')
+            return $"{MapPyType(trimmed[7..^1], enums)} | None";
+        if (trimmed.Length > 6 && trimmed.StartsWith("List<", StringComparison.Ordinal) && trimmed[^1] == '>')
+            return $"list[{MapPyType(trimmed[5..^1], enums)}]";
+        return trimmed switch
+        {
+            "Int" => "int",
+            "Bool" => "bool",
+            "Float" => "float",
+            "File" => "OrgFile",
+            "Str" or "Id" or "Hash" => "str",
+            var e when enums.Contains(e) => e,
+            _ => "str"
+        };
+    }
 
-    private static string MapCsType(string t, HashSet<string> enums) => t switch
+    private static string MapCsType(string t, HashSet<string> enums)
     {
-        "Int" => "int",
-        "Bool" => "bool",
-        "Float" => "double",
-        "Str" or "Id" or "Hash" => "string",
-        var e when enums.Contains(e) => e,
-        _ => "string"
-    };
+        var trimmed = t.Trim();
+        if (trimmed.EndsWith('?'))
+            return $"{MapCsType(trimmed[..^1], enums)}?";
+        if (trimmed.Length > 8 && trimmed.StartsWith("Option<", StringComparison.Ordinal) && trimmed[^1] == '>')
+            return $"{MapCsType(trimmed[7..^1], enums)}?";
+        if (trimmed.Length > 6 && trimmed.StartsWith("List<", StringComparison.Ordinal) && trimmed[^1] == '>')
+            return $"IReadOnlyList<{MapCsType(trimmed[5..^1], enums)}>";
+        return trimmed switch
+        {
+            "Int" => "int",
+            "Bool" => "bool",
+            "Float" => "double",
+            "File" => "OrgFile",
+            "Str" or "Id" or "Hash" => "string",
+            var e when enums.Contains(e) => e,
+            _ => "string"
+        };
+    }
 
     private static string ToPascal(string name)
         => string.Concat(name.Split('_', StringSplitOptions.RemoveEmptyEntries).Select(p => char.ToUpperInvariant(p[0]) + (p.Length > 1 ? p[1..] : "")));

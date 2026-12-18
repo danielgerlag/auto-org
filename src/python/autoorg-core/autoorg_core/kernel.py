@@ -216,6 +216,14 @@ def _values_equal(a: Any, b: Any) -> bool:
         return abs(_to_num(a) - _to_num(b)) < 1e-9
     if isinstance(a, (set, frozenset)) and isinstance(b, (set, frozenset)):
         return set(a) == set(b)
+    if isinstance(a, dict) and isinstance(b, dict):
+        if len(a) != len(b):
+            return False
+        return all(k in b and _values_equal(v, b[k]) for k, v in a.items())
+    if isinstance(a, (list, tuple)) and isinstance(b, (list, tuple)):
+        if len(a) != len(b):
+            return False
+        return all(_values_equal(x, y) for x, y in zip(a, b))
     return net_str(a) == net_str(b)
 
 

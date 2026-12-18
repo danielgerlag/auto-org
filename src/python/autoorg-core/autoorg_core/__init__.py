@@ -26,6 +26,15 @@ from .bundle import (
 )
 from .cluster import ClusterPeer, OrgClusterRouter, pick_owner, rendezvous_score
 from .compaction import compact_messages, resolve_compaction
+from .file_store import (
+    FileStore,
+    FileStoreError,
+    InMemoryFileStore,
+    LocalFileStore,
+    OrgFile,
+    create_file_store,
+    register_file_store,
+)
 from .ingress import (
     OrgHttpIngressServer,
     SignedRoleTaskVerifier,

@@ -5,6 +5,8 @@ thread compaction. It does not live in either driver.
 """
 from __future__ import annotations
 
+import base64
+from collections import OrderedDict
 import copy
 import json
 import logging
@@ -21,10 +23,26 @@ from openai import OpenAI
 from autoorg_core.actor_store import identity_digest
 from autoorg_core.bindings import resolve_model_provider
 from autoorg_core.compaction import compact_messages, resolve_compaction
+from autoorg_core.file_store import (
+    FileStore,
+    FileStoreError,
+    InMemoryFileStore,
+    OrgFile,
+    contains_file_type,
+    extract_files,
+    has_file_fields,
+    is_file_list_type,
+    is_file_type,
+    is_image_media_type,
+    is_optional_type,
+    is_text_media_type,
+    unwrap_optional_type,
+)
 from autoorg_core.ingress_inbox import agent_thread_key
 from autoorg_core.kernel import OrgContractViolationError, eval_decision
 from autoorg_core.memory_backends import ScopedMemoryBroker
 from autoorg_core.thread_store import ThreadStore
+from autoorg_core.value_types import OrgValueTypeError, coerce_payload, coerce_return_value
 from .bedrock_drivers import BedrockConverseClient, BedrockConverseError, BedrockSettings, run_converse_turn
 from .vertex_drivers import VertexError, VertexGenerateClient, run_vertex_turn
 
@@ -39,21 +57,48 @@ class _AgentTurnState(TypedDict):
 
 
 def _map_json_type(aorg_type: str) -> str:
-    return {"Int": "integer", "Bool": "boolean", "Float": "number"}.get(aorg_type, "string")
+    return {"Int": "integer", "Bool": "boolean", "Float": "number"}.get(unwrap_optional_type(aorg_type), "string")
+
+
+def _field_json_schema(aorg_type: str, name: str) -> dict[str, Any]:
+    if is_file_type(aorg_type):
+        return {
+            "type": "string",
+            "description": f"{name} (File — pass the file's 'id' from the inbound message, a tool result, or create_file)",
+        }
+    if is_file_list_type(aorg_type):
+        return {
+            "type": "array",
+            "items": {"type": "string"},
+            "description": f"{name} (List<File> — array of file 'id' values)",
+        }
+    unwrapped = unwrap_optional_type(aorg_type)
+    if len(unwrapped) > 6 and unwrapped.startswith("List<") and unwrapped.endswith(">"):
+        return {
+            "type": "array",
+            "items": {"type": _map_json_type(unwrapped[5:-1])},
+            "description": f"{name} ({aorg_type})",
+        }
+    return {"type": _map_json_type(unwrapped), "description": f"{name} ({aorg_type})"}
 
 
 def _coerce_value(val: Any, aorg_type: str) -> Any:
     if val is None:
         return None
-    if aorg_type == "Int":
+    if contains_file_type(aorg_type):
+        return val
+    unwrapped = unwrap_optional_type(aorg_type)
+    if unwrapped == "Int":
         return int(val)
-    if aorg_type == "Bool":
+    if unwrapped == "Bool":
         return val if isinstance(val, bool) else str(val).lower() == "true"
-    if aorg_type == "Float":
+    if unwrapped == "Float":
         f = float(val)
         if not math.isfinite(f):
             raise ValueError(f"Non-finite Float value {val!r} is not allowed.")
         return f
+    if unwrapped.startswith("List<") and isinstance(val, list):
+        return val
     return str(val)
 
 
@@ -73,10 +118,10 @@ _log = logging.getLogger(__name__)
 
 
 def _coerce_args(args: dict[str, Any], decls: list[dict[str, Any]]) -> dict[str, Any]:
-    missing = [d["name"] for d in decls if args.get(d["name"]) is None]
+    missing = [d["name"] for d in decls if args.get(d["name"]) is None and not is_optional_type(d["typeName"])]
     if missing:
         raise _ToolCallError(f"missing required argument(s): {', '.join(missing)}")
-    return {d["name"]: _coerce_value(args[d["name"]], d["typeName"]) for d in decls}
+    return {d["name"]: _coerce_value(args.get(d["name"]), d["typeName"]) for d in decls}
 
 
 def _as_key(val: Any) -> str | None:
@@ -154,6 +199,8 @@ class LangGraphAgentRunner:
         github_copilot_settings: Any = None,
         pin_agent_correlation_keys: bool = True,
         foundry_api_key: str | None = None,
+        file_store: FileStore | None = None,
+        file_scope: str | None = None,
     ):
         self._bundle = bundle
         self._ir = bundle["ir"]
@@ -177,6 +224,11 @@ class LangGraphAgentRunner:
         self._github_copilot = github_copilot
         self._github_copilot_settings = github_copilot_settings
         self._pin_agent_correlation_keys = pin_agent_correlation_keys
+        self._file_store: FileStore = file_store or InMemoryFileStore()
+        self._file_scope: str = file_scope or str(self._ir.get("name") or "default")
+        self._corr_files_lock = threading.Lock()
+        self._max_tracked_file_correlations = 4096
+        self._correlation_files: OrderedDict[str, dict[str, OrgFile]] = OrderedDict()
         self._bindings = bindings or {}
         self._custom_compactor = custom_compactor
         self._budgets = budgets
@@ -449,6 +501,168 @@ class LangGraphAgentRunner:
         with self._thread_locks_guard:
             return self._thread_locks.setdefault(lk_key, threading.Lock())
 
+    def register_correlation_files(self, corr_id: str, files: list[OrgFile]) -> None:
+        if not files:
+            return
+        with self._corr_files_lock:
+            bucket = self._correlation_files.get(corr_id)
+            if bucket is None:
+                while len(self._correlation_files) >= self._max_tracked_file_correlations:
+                    self._correlation_files.popitem(last=False)
+                bucket = {}
+                self._correlation_files[corr_id] = bucket
+            else:
+                self._correlation_files.move_to_end(corr_id)
+            for f in files:
+                bucket[f.id] = f
+
+    def register_envelope_files(self, corr_id: str, msg_type: str, payload: dict[str, Any]) -> None:
+        mdecl = self._messages.get(msg_type)
+        if mdecl is None or not has_file_fields(mdecl):
+            return
+        extracted = extract_files(payload, mdecl.get("fields") or [])
+        if extracted:
+            self.register_correlation_files(corr_id, [f for _, f in extracted])
+
+    def register_returned_files(self, corr_id: str, return_type: str, value: Any) -> None:
+        if value is None:
+            return
+        if is_file_type(return_type):
+            parsed, _ = OrgFile.try_from_obj(value)
+            if parsed is not None:
+                self.register_correlation_files(corr_id, [parsed])
+        elif is_file_list_type(return_type) and isinstance(value, (list, tuple)):
+            found: list[OrgFile] = []
+            for item in value:
+                parsed, _ = OrgFile.try_from_obj(item)
+                if parsed is not None:
+                    found.append(parsed)
+            if found:
+                self.register_correlation_files(corr_id, found)
+
+    def _resolve_correlation_file_arg(
+        self, corr_id: str, field_name: str, type_name: str, raw_val: Any
+    ) -> tuple[Any, str | None]:
+        if raw_val is None:
+            if is_optional_type(type_name):
+                return None, None
+            return None, f"Rejected: field '{field_name}' ({type_name}) is required."
+
+        with self._corr_files_lock:
+            allowed = dict(self._correlation_files.get(corr_id) or {})
+
+        def _resolve_one(item: Any) -> tuple[dict[str, Any] | None, str | None]:
+            if isinstance(item, str):
+                fid = item.strip()
+                known = allowed.get(fid)
+                if known is not None:
+                    return known.to_dict(), None
+                return None, (
+                    f"Rejected: file '{fid}' is not available in correlation '{corr_id}'. "
+                    "Pass a file id from the inbound message, a tool result, or create_file."
+                )
+            parsed, err = OrgFile.try_from_obj(item)
+            if parsed is not None:
+                if self._pin_agent_correlation_keys:
+                    known = allowed.get(parsed.id)
+                    if known is None:
+                        return None, (
+                            f"Rejected: file '{parsed.id}' is not available in correlation '{corr_id}'. "
+                            "Pass a file id from the inbound message, a tool result, or create_file."
+                        )
+                    return known.to_dict(), None
+                return parsed.to_dict(), None
+            return None, f"Rejected: field '{field_name}' must be a valid File id or File descriptor ({err})."
+
+        if is_file_type(type_name):
+            return _resolve_one(raw_val)
+        if is_file_list_type(type_name):
+            if isinstance(raw_val, str):
+                d, err = _resolve_one(raw_val)
+                return ([d], None) if err is None else (None, err)
+            if not isinstance(raw_val, (list, tuple)):
+                return None, f"Rejected: field '{field_name}' ({type_name}) must be an array of file ids."
+            out: list[dict[str, Any]] = []
+            for item in raw_val:
+                d, err = _resolve_one(item)
+                if err is not None:
+                    return None, err
+                assert d is not None
+                out.append(d)
+            return out, None
+        return raw_val, None
+
+    def _build_user_content(
+        self,
+        corr_id: str,
+        msg_type: str,
+        user_prompt: str,
+        payload: dict[str, Any],
+        protocol: str,
+    ) -> str | list[dict[str, Any]]:
+        mdecl = self._messages.get(msg_type)
+        if mdecl is None or not has_file_fields(mdecl):
+            return user_prompt
+        files = extract_files(payload, mdecl.get("fields") or [])
+        if not files:
+            return user_prompt
+
+        self.register_correlation_files(corr_id, [f for _, f in files])
+        text_sections: list[str] = [user_prompt]
+        binary_blocks: list[dict[str, Any]] = []
+
+        for field_name, f in files:
+            label = f.filename or f.id
+            if f.size_bytes > self._file_store.max_model_bytes:
+                text_sections.append(
+                    f"[File '{label}' (field={field_name}, id={f.id}, media_type={f.media_type}, size_bytes={f.size_bytes}) "
+                    f"exceeds max_model_bytes ({self._file_store.max_model_bytes}); bytes were not inlined.]"
+                )
+                continue
+            try:
+                loaded = self._file_store.read_bytes(self._file_scope, f.id, max_bytes=self._file_store.max_model_bytes)
+            except FileStoreError as exc:
+                text_sections.append(f"[File '{label}' (field={field_name}, id={f.id}) could not be attached: {exc}]")
+                continue
+            if loaded is None:
+                text_sections.append(
+                    f"[File '{label}' (field={field_name}, id={f.id}, media_type={f.media_type}) was not found in the file store.]"
+                )
+                continue
+            _, data = loaded
+            if is_text_media_type(f.media_type):
+                text = data.decode("utf-8", errors="replace")
+                text_sections.append(
+                    f"--- Attached File '{label}' (field={field_name}, id={f.id}, media_type={f.media_type}) ---\n"
+                    f"{text}\n--- End File '{label}' ---"
+                )
+            elif protocol in ("converse", "generate_content"):
+                binary_blocks.append({
+                    "type": "file_bytes",
+                    "media_type": f.media_type,
+                    "filename": label,
+                    "bytes": data,
+                })
+            else:
+                b64 = base64.b64encode(data).decode("ascii")
+                data_uri = f"data:{f.media_type};base64,{b64}"
+                if protocol == "responses":
+                    if is_image_media_type(f.media_type):
+                        binary_blocks.append({"type": "input_image", "image_url": data_uri})
+                    else:
+                        binary_blocks.append({"type": "input_file", "filename": label, "file_data": data_uri})
+                else:
+                    if is_image_media_type(f.media_type):
+                        binary_blocks.append({"type": "image_url", "image_url": {"url": data_uri}})
+                    else:
+                        binary_blocks.append({"type": "file", "file": {"filename": label, "file_data": data_uri}})
+
+        combined_text = "\n\n".join(text_sections)
+        if not binary_blocks:
+            return combined_text
+        text_type = "input_text" if protocol == "responses" else "text"
+        return [{"type": text_type, "text": combined_text}] + binary_blocks
+
     def enter_ingress_thread_wait(self, admission: Any, agent_ir: dict[str, Any], envelope: dict[str, Any], corr_id: str) -> Any:
         """Reserve a public ingress root's place in a `thread_by` agent's thread-lock queue before any budget or model
         work, so a saturated thread is shed with `429` without side effects. Released once the thread lock is held."""
@@ -534,23 +748,39 @@ class LangGraphAgentRunner:
             mdecl = self._messages[route["msgType"]]
             for tgt in route["targets"]:
                 tname = f"emit_{route['msgType']}_to_{tgt}"
-                props = {f["name"]: {"type": _map_json_type(f["typeName"]), "description": f"{f['name']} ({f['typeName']})"} for f in mdecl["fields"]}
+                props = {f["name"]: _field_json_schema(f["typeName"], f["name"]) for f in mdecl["fields"]}
+                req = [f["name"] for f in mdecl["fields"] if not is_optional_type(f["typeName"])]
                 tool_schemas.append({
                     "name": tname,
                     "description": f"Emit typed message '{route['msgType']}' to '{tgt}'.",
-                    "parameters": {"type": "object", "properties": props, "required": [f["name"] for f in mdecl["fields"]], "additionalProperties": False},
+                    "parameters": {"type": "object", "properties": props, "required": req, "additionalProperties": False},
                 })
 
                 def make_emit_handler(_route=route, _tgt=tgt, _mdecl=mdecl):
                     def _handle(args: dict[str, Any]) -> str:
+                        args = dict(args)
+                        for f in _mdecl["fields"]:
+                            if contains_file_type(f["typeName"]):
+                                resolved, ferr = self._resolve_correlation_file_arg(corr_id, f["name"], f["typeName"], args.get(f["name"]))
+                                if ferr is not None:
+                                    self._record_flight(corr_id, f"Agent:{agent_name}", "AGENT_EMIT_REJECTED",
+                                                        f"{_route['msgType']} -> {_tgt}: {ferr}")
+                                    return ferr
+                                args[f["name"]] = resolved
                         if self._pin_agent_correlation_keys:
-                            args = dict(args)
                             rejection = pin_agent_correlation_keys(_mdecl["fields"], payload, args)
                             if rejection is not None:
                                 self._record_flight(corr_id, f"Agent:{agent_name}", "AGENT_EMIT_REJECTED",
                                                     f"{_route['msgType']} -> {_tgt}: {rejection}")
                                 return rejection
                         coerced = _coerce_args(args, _mdecl["fields"])
+                        try:
+                            coerced = coerce_payload(self._messages, _route["msgType"], coerced)
+                        except OrgValueTypeError as exc:
+                            msg = f"Rejected: {exc}"
+                            self._record_flight(corr_id, f"Agent:{agent_name}", "AGENT_EMIT_REJECTED",
+                                                f"{_route['msgType']} -> {_tgt}: {msg}")
+                            return msg
                         emitted_out.append({
                             "envelope_id": next_emit_envelope_id(),
                             "sender": agent_name,
@@ -627,11 +857,12 @@ class LangGraphAgentRunner:
                 if op["name"] not in allowed_ops:
                     continue
                 fn_name = f"{tn.replace('.', '_')}_{op['name']}"
-                props = {p["name"]: {"type": _map_json_type(p["typeName"])} for p in op["params"]}
+                props = {p["name"]: _field_json_schema(p["typeName"], p["name"]) for p in op["params"]}
+                req_params = [p["name"] for p in op["params"] if not is_optional_type(p["typeName"])]
                 tool_schemas.append({
                     "name": fn_name,
                     "description": f"Invoke '{tn}.{op['name']}' -> {op['returnType']}.",
-                    "parameters": {"type": "object", "properties": props, "required": [p["name"] for p in op["params"]], "additionalProperties": False},
+                    "parameters": {"type": "object", "properties": props, "required": req_params, "additionalProperties": False},
                 })
 
                 def make_ext_tool(_tn=tn, _op=op):
@@ -641,16 +872,75 @@ class LangGraphAgentRunner:
                             if not allowed:
                                 self._record_flight(corr_id, f"Budget:{bsnap.breached_budget_name}", "BUDGET_EXCEEDED", bsnap.breach_reason or "budget exceeded")
                                 return f"BUDGET_EXCEEDED: {bsnap.breach_reason}"
-                        coerced = _coerce_args(args, _op["params"])
+                        resolved_args = dict(args)
+                        for p in _op["params"]:
+                            if contains_file_type(p["typeName"]):
+                                resolved, ferr = self._resolve_correlation_file_arg(corr_id, p["name"], p["typeName"], resolved_args.get(p["name"]))
+                                if ferr is not None:
+                                    return ferr
+                                resolved_args[p["name"]] = resolved
+                        coerced = _coerce_args(resolved_args, _op["params"])
                         ctx = {"correlation_id": corr_id, "caller_principal": agent_name, "idempotency_key": None}
                         res = self._tools_registry[_tn](_op["name"], ctx, coerced)
                         if self._budgets is not None:
                             self._budgets.record_tool_call(corr_id, _tn)
+                        if contains_file_type(_op["returnType"]):
+                            res = coerce_return_value(f"{_tn}.{_op['name']}", _op["returnType"], res)
+                            self.register_returned_files(corr_id, _op["returnType"], res)
                         self._record_flight(corr_id, f"Tool:{_tn}.{_op['name']}", "AGENT_TOOL_CALL", f"caller={agent_name}")
+                        if contains_file_type(_op["returnType"]) and res is not None:
+                            return json.dumps(res)
                         return str(res)
                     return _handle
 
                 tool_handlers[fn_name] = make_ext_tool()
+
+        # 1F. Built-in `create_file` tool for agents whose outbound `emits` declare a `File` or `List<File>` field.
+        emits_file = any(
+            route["msgType"] in self._messages and has_file_fields(self._messages[route["msgType"]])
+            for route in agent_ir["emits"]
+        )
+        if emits_file:
+            tool_schemas.append({
+                "name": "create_file",
+                "description": "Create a UTF-8 text file in the organization's file store and return its File descriptor (use its 'id' in emit_* calls).",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "filename": {"type": "string", "description": "Filename including extension (e.g. 'report.md', 'summary.json', 'data.csv')"},
+                        "media_type": {"type": "string", "description": "UTF-8 text MIME type (e.g. 'text/markdown', 'text/plain', 'text/csv', 'application/json')"},
+                        "content": {"type": "string", "description": "UTF-8 text content of the file"},
+                    },
+                    "required": ["filename", "media_type", "content"],
+                    "additionalProperties": False,
+                },
+            })
+
+            def _handle_create_file(args: dict[str, Any]) -> str:
+                if self._budgets is not None:
+                    allowed, bsnap = self._budgets.try_authorize_step(corr_id)
+                    if not allowed:
+                        self._record_flight(corr_id, f"Budget:{bsnap.breached_budget_name}", "BUDGET_EXCEEDED", bsnap.breach_reason or "budget exceeded")
+                        return f"BUDGET_EXCEEDED: {bsnap.breach_reason}"
+                filename = str(args.get("filename") or "output.txt")
+                media_type = str(args.get("media_type") or "text/plain")
+                content = str(args.get("content") or "")
+                if not is_text_media_type(media_type):
+                    return f"Rejected: create_file only supports text media types (got '{media_type}'). Use a declared tool for binary files."
+                try:
+                    stored = self._file_store.put_bytes(self._file_scope, content.encode("utf-8"), media_type, filename)
+                except FileStoreError as exc:
+                    return f"Rejected: {exc}"
+                self.register_correlation_files(corr_id, [stored])
+                self._record_flight(
+                    corr_id,
+                    f"Agent:{agent_name}",
+                    "AGENT_FILE_CREATED",
+                    f"id={stored.id} filename={stored.filename} media_type={stored.media_type} size_bytes={stored.size_bytes}",
+                )
+                return json.dumps(stored.to_dict())
+
+            tool_handlers["create_file"] = _handle_create_file
 
         # 2. Ground instructions with private & readable shared memories
         priv_lines = []
@@ -706,7 +996,8 @@ class LangGraphAgentRunner:
             thread_note = f"thread:{thread_key}"
 
         user_prompt = f"Inbound Message `{msg_type}` from `{sender}`:\n{json.dumps(payload, indent=2)}"
-        initial_msgs = list(prior_history) + [{"role": "user", "content": user_prompt}]
+        user_content = self._build_user_content(corr_id, msg_type, user_prompt, payload, protocol)
+        initial_msgs = list(prior_history) + [{"role": "user", "content": user_content}]
 
         # 4. Materialize a REAL LangGraph StateGraph for this agent's reasoning/tool loop!
         def _usage_split(resp: Any) -> tuple[int, int]:
@@ -1107,7 +1398,7 @@ class LangGraphAgentRunner:
                 return res_st, elapsed
 
             if loaded_prior is not None:
-                run_msgs = _apply_compaction(list(loaded_prior) + [{"role": "user", "content": user_prompt}])
+                run_msgs = _apply_compaction(list(loaded_prior) + [{"role": "user", "content": user_content}])
             else:
                 run_msgs = _apply_compaction(list(initial_msgs))
             init_len = len(run_msgs)

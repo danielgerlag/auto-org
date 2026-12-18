@@ -41,8 +41,7 @@ public static class OrgValueTypes
     {
         if (value is JsonElement je) value = FromJson(je);
         if (value is null || string.IsNullOrWhiteSpace(typeName)) return value;
-        var type = typeName.Trim();
-        if (type.EndsWith('?')) type = type[..^1].TrimEnd();
+        var type = OrgFile.UnwrapOptionalType(typeName);
         if (TryGetElementType(type, "Set", out var setElement)) return CoerceSet(value, setElement);
         if (TryGetElementType(type, "List", out var listElement))
             return AsSequence(value) is { } items ? items.Select(item => Coerce(item, listElement)).ToList() : value;
@@ -50,6 +49,7 @@ public static class OrgValueTypes
         {
             "Int" or "Int64" => CoerceInt(value),
             "Float" or "Double" or "Decimal" => CoerceFloat(value),
+            "File" => OrgFile.TryFromObject(value, out var file, out _) && file is not null ? file.ToDictionary() : value,
             "Str" or "Id" or "Hash" when value is IEnumerable and not string => JsonSerializer.Serialize(value, CompactJson),
             _ => value
         };
@@ -85,11 +85,33 @@ public static class OrgValueTypes
         var result = CoerceFields(payload, msg.Fields);
         foreach (var f in msg.Fields)
         {
-            var type = f.TypeName.Trim().TrimEnd('?').TrimEnd();
-            if (type == "Int" && result.TryGetValue(f.Name, out var v) && v is not (null or int))
+            var type = OrgFile.UnwrapOptionalType(f.TypeName);
+            if (!result.TryGetValue(f.Name, out var v) || v is null) continue;
+            if (type == "Int" && v is not int)
                 throw new OrgValueTypeException(msg.Name, f.Name, f.TypeName, v);
+            ValidateFileValue(msg.Name, f.Name, f.TypeName, v);
         }
         return result;
+    }
+
+    private static void ValidateFileValue(string subject, string field, string typeName, object? v)
+    {
+        if (v is null) return;
+        if (OrgFile.IsFileType(typeName))
+        {
+            if (!OrgFile.TryFromObject(v, out _, out var err))
+                throw new OrgValueTypeException(subject, field, typeName, v, err);
+        }
+        else if (OrgFile.IsFileListType(typeName))
+        {
+            if (v is not IList<object?> items)
+                throw new OrgValueTypeException(subject, field, typeName, v, $"Expected a list of File descriptors (got {v.GetType().Name}).");
+            for (int i = 0; i < items.Count; i++)
+            {
+                if (!OrgFile.TryFromObject(items[i], out _, out var err))
+                    throw new OrgValueTypeException(subject, $"{field}[{i}]", "File", items[i], err);
+            }
+        }
     }
 
     /// <summary>Coerces an envelope's payload to its declared message type (<see cref="CoercePayload"/>); undeclared message types (timers, reminders) pass through.</summary>
@@ -112,9 +134,10 @@ public static class OrgValueTypes
     public static object? CoerceReturnValue(string subject, string returnType, object? value)
     {
         var coerced = Coerce(value, returnType);
-        var baseType = returnType.Trim().TrimEnd('?').TrimEnd();
+        var baseType = OrgFile.UnwrapOptionalType(returnType);
         if (baseType == "Int" && coerced is not (null or int))
             throw new OrgValueTypeException(subject, "result", returnType, coerced);
+        ValidateFileValue(subject, "result", returnType, coerced);
         return coerced;
     }
 
@@ -172,9 +195,24 @@ public static class OrgValueTypes
 }
 
 /// <summary>A message field value that cannot be represented in its declared .aorg type.</summary>
-public sealed class OrgValueTypeException(string msgType, string field, string typeName, object? value)
-    : Exception($"{msgType}.{field} is declared {typeName} but holds '{value}' ({value?.GetType().Name}); an {typeName} must be a 32-bit integer.")
+public sealed class OrgValueTypeException : Exception
 {
-    public string MsgType { get; } = msgType;
-    public string Field { get; } = field;
+    public string MsgType { get; }
+    public string Field { get; }
+
+    public OrgValueTypeException(string msgType, string field, string typeName, object? value)
+        : base($"{msgType}.{field} is declared {typeName} but holds '{value}' ({value?.GetType().Name}); an {typeName} must be a 32-bit integer.")
+    {
+        MsgType = msgType;
+        Field = field;
+    }
+
+    public OrgValueTypeException(string msgType, string field, string typeName, object? value, string? detail)
+        : base(string.IsNullOrWhiteSpace(detail)
+            ? $"{msgType}.{field} is declared {typeName} but holds '{value}' ({value?.GetType().Name})."
+            : $"{msgType}.{field} is declared {typeName}: {detail}")
+    {
+        MsgType = msgType;
+        Field = field;
+    }
 }

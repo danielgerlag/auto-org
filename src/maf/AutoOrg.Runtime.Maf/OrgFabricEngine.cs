@@ -153,6 +153,12 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
     public ScopedMemoryBroker Memory { get; }
     public IAgentThreadStore Threads { get; }
     public IActorStateStore ActorStore { get; }
+    public IFileStore Files { get; }
+    public string FileScope { get; set; }
+    private const int MaxTrackedFileCorrelations = 4096;
+    private readonly object _correlationFilesGate = new();
+    private readonly Dictionary<string, (LinkedListNode<string> Node, Dictionary<string, OrgFile> Files)> _correlationFiles = new(StringComparer.Ordinal);
+    private readonly LinkedList<string> _correlationFilesOrder = new();
     public JsonlReplayRecorder? ReplayRecorder { get; }
     public ShadowEvaluationRunner? ShadowRunner { get; }
     public CorrelationBudgetTracker Budgets { get; private set; }
@@ -364,7 +370,8 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
         IReminderStore? reminderStore = null,
         TimeProvider? timeProvider = null,
         IEnumerable<IOrgModelDriver>? modelDrivers = null,
-        ProofTrustOptions? proofTrust = null)
+        ProofTrustOptions? proofTrust = null,
+        IFileStore? fileStore = null)
     {
         bundle.VerifyIntegrity(proofPolicy, proofTrust);
         _bundle = bundle;
@@ -395,6 +402,8 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
         Memory = new ScopedMemoryBroker(_spec, config.MemoryBindings, config.BaseDirectory, embedder);
         Threads = AgentThreadStoreFactory.Create(config.ThreadBinding, config.BaseDirectory);
         ActorStore = actorStateStore ?? ActorStateStoreFactory.Create(config.ActorBinding, config.BaseDirectory);
+        Files = fileStore ?? FileStoreFactory.Create(config.FileBinding, config.BaseDirectory);
+        FileScope = _spec.Name;
         _ownsReminderStore = reminderStore is null;
         Reminders = reminderStore ?? ReminderStoreFactory.Create(config.ActorBinding, config.BaseDirectory, TimeProvider);
         Timers = new ActorTimerScheduler(DispatchTimerFireAsync, TimeProvider);
@@ -1196,15 +1205,19 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
                     return;
                 }
                 // Payloads arrive from JSON (ingress, persisted batches, cluster forwarding); restore declared field types.
-                await DispatchToActorViaKernelAsync(actor, OrgValueTypes.CoerceEnvelope(env, _messages), ct, descendants, ingressRoot);
+                var coerced = OrgValueTypes.CoerceEnvelope(env, _messages);
+                RegisterEnvelopeFiles(coerced);
+                await DispatchToActorViaKernelAsync(actor, coerced, ct, descendants, ingressRoot);
             }
             else if (_agents.TryGetValue(env.Target, out var agent))
             {
+                var coerced = OrgValueTypes.CoerceEnvelope(env, _messages);
+                RegisterEnvelopeFiles(coerced);
                 using var targetPermit = await InternalDelivery.AcquireTargetPermitOrDeferAsync(
-                    env.Target, isInternal, _isRetryDelivery.Value, ct).ConfigureAwait(false);
-                using var threadWaiter = ingressRoot ? EnterAgentThreadWait(agent, env) : null;
-                await DispatchToAgentAsync(env.CorrelationId, env.EnvelopeId, env.Sender, agent, env.MsgType, env.Payload, ct, threadWaiter);
-                ReportOutcome(env.EnvelopeId, InboxOutcome.AgentCompleted);
+                    coerced.Target, isInternal, _isRetryDelivery.Value, ct).ConfigureAwait(false);
+                using var threadWaiter = ingressRoot ? EnterAgentThreadWait(agent, coerced) : null;
+                await DispatchToAgentAsync(coerced.CorrelationId, coerced.EnvelopeId, coerced.Sender, agent, coerced.MsgType, coerced.Payload, ct, threadWaiter);
+                ReportOutcome(coerced.EnvelopeId, InboxOutcome.AgentCompleted);
             }
             else if (env.Target == "External")
             {
@@ -1756,6 +1769,9 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
         var res = await tool.InvokeAsync(te.OpName, ctx, te.NamedArgs, ct);
         sw.Stop();
         Budgets.RecordToolCall(corrId, te.ToolName);
+        if (_spec.Tools.FirstOrDefault(t => t.Name == te.ToolName)?.OpDecls.FirstOrDefault(o => o.Name == te.OpName) is { } opDecl
+            && OrgFile.ContainsFileType(opDecl.ReturnType))
+            RegisterReturnedFiles(corrId, opDecl.ReturnType, res);
 
         var isFail = res?.ToString()?.StartsWith("Failed", StringComparison.OrdinalIgnoreCase) == true;
         EmitPacket(corrId, te.ToolName, actorName, isFail ? "Failed" : "OK", "tool");
@@ -1774,6 +1790,8 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
         var ctx = new OrgCallContext(corrId, actorName);
         var res = await _externDispatcher.InvokeAsync(ee.ExternDecl.Name, ctx, ee.NamedArgs, ct);
         sw.Stop();
+        if (OrgFile.ContainsFileType(ee.ExternDecl.ReturnType))
+            RegisterReturnedFiles(corrId, ee.ExternDecl.ReturnType, res);
         RecordFlight(corrId, $"Extern:{ee.ExternDecl.Name}", "EXTERN_FN_CALL", $"=> {res}", sw.ElapsedMilliseconds);
         return res;
     }
@@ -2744,9 +2762,14 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
                     }
 
                     var runCt = prepared?.RunToken ?? ct;
-                    var response = session is not null
-                        ? await mafAgent.RunAsync(userPrompt, session, cancellationToken: runCt)
-                        : await mafAgent.RunAsync(userPrompt, cancellationToken: runCt);
+                    var userMessage = await BuildAgentUserMessageAsync(corrId, msgType, userPrompt, payload, runCt).ConfigureAwait(false);
+                    var response = userMessage.Contents.Count == 1
+                        ? (session is not null
+                            ? await mafAgent.RunAsync(userPrompt, session, cancellationToken: runCt)
+                            : await mafAgent.RunAsync(userPrompt, cancellationToken: runCt))
+                        : (session is not null
+                            ? await mafAgent.RunAsync(userMessage, session, cancellationToken: runCt)
+                            : await mafAgent.RunAsync(userMessage, cancellationToken: runCt));
 
                     var harnessBudget = prepared?.ReadBudget() ?? default;
                     var observed = ReadObservedUsage();
@@ -3017,13 +3040,13 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
             {
                 var props = mdecl.Fields.ToDictionary(
                     f => f.Name,
-                    f => (object)new { type = MapJsonType(f.TypeName), description = $"{f.Name} ({f.TypeName})" });
+                    f => BuildFieldJsonSchema(f.TypeName, f.Name));
 
                 var schema = JsonSerializer.SerializeToElement(new
                 {
                     type = "object",
                     properties = props,
-                    required = mdecl.Fields.Select(f => f.Name).ToArray(),
+                    required = mdecl.Fields.Where(f => !OrgFile.IsOptionalType(f.TypeName)).Select(f => f.Name).ToArray(),
                     additionalProperties = false
                 });
 
@@ -3036,12 +3059,38 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
                         countCall();
                         var outMap = new Dictionary<string, object?>(StringComparer.Ordinal);
                         foreach (var f in mdecl.Fields)
-                            outMap[f.Name] = ExtractArg(args, f.Name, f.TypeName);
+                        {
+                            var rawVal = ExtractArg(args, f.Name, f.TypeName);
+                            if (OrgFile.ContainsFileType(f.TypeName))
+                            {
+                                var (resolved, fileErr) = ResolveCorrelationFileArg(corrId, f.Name, f.TypeName, rawVal);
+                                if (fileErr is not null)
+                                {
+                                    RecordFlight(corrId, $"Agent:{agent.Name}", "AGENT_EMIT_REJECTED", $"{route.MsgType} -> {target}: {fileErr}");
+                                    return ValueTask.FromResult<object?>(fileErr);
+                                }
+                                outMap[f.Name] = resolved;
+                            }
+                            else
+                            {
+                                outMap[f.Name] = rawVal;
+                            }
+                        }
                         if (_config.PinAgentCorrelationKeys
                             && PinAgentCorrelationKeys(mdecl, inboundPayload, outMap) is { } rejection)
                         {
                             RecordFlight(corrId, $"Agent:{agent.Name}", "AGENT_EMIT_REJECTED", $"{route.MsgType} -> {target}: {rejection}");
                             return ValueTask.FromResult<object?>(rejection);
+                        }
+                        try
+                        {
+                            outMap = OrgValueTypes.CoercePayload(outMap, mdecl);
+                        }
+                        catch (OrgValueTypeException ex)
+                        {
+                            var msg = $"Rejected: {ex.Message}";
+                            RecordFlight(corrId, $"Agent:{agent.Name}", "AGENT_EMIT_REJECTED", $"{route.MsgType} -> {target}: {msg}");
+                            return ValueTask.FromResult<object?>(msg);
                         }
                         if (Volatile.Read(ref emitOrdinal) > 0)
                         {
@@ -3411,13 +3460,13 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
             {
                 var props = opDecl.Params.ToDictionary(
                     p => p.Name,
-                    p => (object)new { type = MapJsonType(p.TypeName), description = $"{p.Name} ({p.TypeName})" });
+                    p => BuildFieldJsonSchema(p.TypeName, p.Name));
 
                 var schema = JsonSerializer.SerializeToElement(new
                 {
                     type = "object",
                     properties = props,
-                    required = opDecl.Params.Select(p => p.Name).ToArray(),
+                    required = opDecl.Params.Where(p => !OrgFile.IsOptionalType(p.TypeName)).Select(p => p.Name).ToArray(),
                     additionalProperties = false
                 });
 
@@ -3433,7 +3482,19 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
 
                         var namedArgs = new Dictionary<string, object?>(StringComparer.Ordinal);
                         foreach (var p in opDecl.Params)
-                            namedArgs[p.Name] = ExtractArg(args, p.Name, p.TypeName);
+                        {
+                            var rawVal = ExtractArg(args, p.Name, p.TypeName);
+                            if (OrgFile.ContainsFileType(p.TypeName))
+                            {
+                                var (resolved, fileErr) = ResolveCorrelationFileArg(corrId, p.Name, p.TypeName, rawVal);
+                                if (fileErr is not null) return fileErr;
+                                namedArgs[p.Name] = resolved;
+                            }
+                            else
+                            {
+                                namedArgs[p.Name] = rawVal;
+                            }
+                        }
 
                         var budAuth = Budgets.TryAuthorizeStep(corrId);
                         if (!budAuth.Allowed)
@@ -3450,19 +3511,265 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
                         var res = await adapter.InvokeAsync(opDecl.Name, ctx, namedArgs, token);
                         swOp.Stop();
                         Budgets.RecordToolCall(corrId, tb.ToolName);
+                        if (OrgFile.ContainsFileType(opDecl.ReturnType))
+                        {
+                            res = OrgValueTypes.CoerceReturnValue($"{tb.ToolName}.{opDecl.Name}", opDecl.ReturnType, res);
+                            RegisterReturnedFiles(corrId, opDecl.ReturnType, res);
+                        }
                         EmitPacket(corrId, tb.ToolName, agent.Name, $"{opDecl.Name} done", "tool");
                         EmitNodeStatus(corrId, tb.ToolName, "idle", $"{opDecl.Name} ({swOp.ElapsedMilliseconds}ms)");
                         RecordFlight(corrId, $"Tool:{tb.ToolName}.{opDecl.Name}", "AGENT_TOOL_CALL",
                             $"caller={agent.Name} ({swOp.ElapsedMilliseconds}ms)", swOp.ElapsedMilliseconds, costUsd: ComputeToolCostUsd(tb.ToolName));
-                        return res?.ToString() ?? "OK";
+                        if (res is null) return "OK";
+                        if (OrgFile.ContainsFileType(opDecl.ReturnType))
+                            return JsonSerializer.Serialize(res);
+                        return res.ToString() ?? "OK";
                     }));
             }
+        }
+
+        // 5. Built-in `create_file` tool for agents whose outbound `emits` declare a `File` or `List<File>` field.
+        bool emitsFile = agent.Emits.Any(r => _messages.TryGetValue(r.MsgType, out var md) && OrgFile.HasFileFields(md));
+        if (emitsFile)
+        {
+            var createFileSchema = JsonSerializer.SerializeToElement(new
+            {
+                type = "object",
+                properties = new
+                {
+                    filename = new { type = "string", description = "Filename including extension (e.g. 'report.md', 'summary.json', 'data.csv')" },
+                    media_type = new { type = "string", description = "UTF-8 text MIME type (e.g. 'text/markdown', 'text/plain', 'text/csv', 'application/json')" },
+                    content = new { type = "string", description = "UTF-8 text content of the file" }
+                },
+                required = new[] { "filename", "media_type", "content" },
+                additionalProperties = false
+            });
+
+            list.Add(new OrgDynamicAIFunction(
+                name: "create_file",
+                description: "Create a UTF-8 text file in the organization's file store and return its File descriptor (use its 'id' in emit_* calls).",
+                schema: createFileSchema,
+                handler: async (args, token) =>
+                {
+                    countCall();
+                    var budAuth = Budgets.TryAuthorizeStep(corrId);
+                    if (!budAuth.Allowed)
+                    {
+                        RecordFlight(corrId, $"Budget:{budAuth.Snapshot.BreachedBudgetName}", "BUDGET_EXCEEDED",
+                            budAuth.Snapshot.BreachReason ?? "budget exceeded");
+                        return $"BUDGET_EXCEEDED: {budAuth.Snapshot.BreachReason}";
+                    }
+                    var filename = ExtractArg(args, "filename", "Str")?.ToString() ?? "output.txt";
+                    var mediaType = ExtractArg(args, "media_type", "Str")?.ToString() ?? "text/plain";
+                    var content = ExtractArg(args, "content", "Str")?.ToString() ?? "";
+                    if (!OrgFile.IsTextMediaType(mediaType))
+                        return $"Rejected: create_file only supports text media types (got '{mediaType}'). Use a declared tool for binary files.";
+                    try
+                    {
+                        var bytes = System.Text.Encoding.UTF8.GetBytes(content);
+                        var stored = await Files.PutBytesAsync(FileScope, bytes, mediaType, filename, token).ConfigureAwait(false);
+                        RegisterCorrelationFiles(corrId, [stored]);
+                        RecordFlight(corrId, $"Agent:{agent.Name}", "AGENT_FILE_CREATED",
+                            $"id={stored.Id} filename={stored.Filename} media_type={stored.MediaType} size_bytes={stored.SizeBytes}");
+                        return JsonSerializer.Serialize(stored.ToDictionary());
+                    }
+                    catch (FileStoreException ex)
+                    {
+                        return $"Rejected: {ex.Message}";
+                    }
+                }));
         }
 
         return list;
     }
 
-    private static string MapJsonType(string aorgType) => aorgType switch
+    public void RegisterCorrelationFiles(string correlationId, IEnumerable<OrgFile> files)
+    {
+        lock (_correlationFilesGate)
+        {
+            if (!_correlationFiles.TryGetValue(correlationId, out var entry))
+            {
+                if (_correlationFiles.Count >= MaxTrackedFileCorrelations && _correlationFilesOrder.Last is { } oldest)
+                {
+                    _correlationFiles.Remove(oldest.Value);
+                    _correlationFilesOrder.RemoveLast();
+                }
+                var node = _correlationFilesOrder.AddFirst(correlationId);
+                entry = (node, new Dictionary<string, OrgFile>(StringComparer.Ordinal));
+                _correlationFiles[correlationId] = entry;
+            }
+            else
+            {
+                _correlationFilesOrder.Remove(entry.Node);
+                _correlationFilesOrder.AddFirst(entry.Node);
+            }
+            foreach (var file in files)
+                entry.Files[file.Id] = file;
+        }
+    }
+
+    private Dictionary<string, OrgFile>? SnapshotCorrelationFiles(string correlationId)
+    {
+        lock (_correlationFilesGate)
+        {
+            return _correlationFiles.TryGetValue(correlationId, out var entry)
+                ? new Dictionary<string, OrgFile>(entry.Files, StringComparer.Ordinal)
+                : null;
+        }
+    }
+
+    private void RegisterEnvelopeFiles(OrgEnvelope env)
+    {
+        if (!_messages.TryGetValue(env.MsgType, out var decl) || !OrgFile.HasFileFields(decl)) return;
+        var extracted = OrgFile.ExtractFiles(env.Payload, decl.Fields);
+        if (extracted.Count > 0)
+            RegisterCorrelationFiles(env.CorrelationId, extracted.Select(x => x.File));
+    }
+
+    private void RegisterReturnedFiles(string correlationId, string returnType, object? value)
+    {
+        if (value is null) return;
+        if (OrgFile.IsFileType(returnType) && OrgFile.TryFromObject(value, out var single, out _) && single is not null)
+        {
+            RegisterCorrelationFiles(correlationId, [single]);
+        }
+        else if (OrgFile.IsFileListType(returnType) && value is System.Collections.IEnumerable seq and not string)
+        {
+            var found = new List<OrgFile>();
+            foreach (var item in seq)
+                if (OrgFile.TryFromObject(item, out var f, out _) && f is not null) found.Add(f);
+            if (found.Count > 0) RegisterCorrelationFiles(correlationId, found);
+        }
+    }
+
+    private (object? Value, string? Error) ResolveCorrelationFileArg(string corrId, string fieldName, string typeName, object? rawVal)
+    {
+        if (rawVal is null)
+        {
+            if (OrgFile.IsOptionalType(typeName)) return (null, null);
+            return (null, $"Rejected: field '{fieldName}' ({typeName}) is required.");
+        }
+
+        var allowed = SnapshotCorrelationFiles(corrId);
+
+        (Dictionary<string, object?>? Dict, string? Err) ResolveOne(object? item)
+        {
+            if (item is string fileId)
+            {
+                var trimmed = fileId.Trim();
+                if (allowed is not null && allowed.TryGetValue(trimmed, out var known))
+                    return (known.ToDictionary(), null);
+                return (null, $"Rejected: file '{trimmed}' is not available in correlation '{corrId}'. Pass a file id from the inbound message, a tool result, or create_file.");
+            }
+            if (OrgFile.TryFromObject(item, out var parsed, out var parseErr) && parsed is not null)
+            {
+                if (_config.PinAgentCorrelationKeys)
+                {
+                    if (allowed is null || !allowed.TryGetValue(parsed.Id, out var known))
+                        return (null, $"Rejected: file '{parsed.Id}' is not available in correlation '{corrId}'. Pass a file id from the inbound message, a tool result, or create_file.");
+                    return (known.ToDictionary(), null);
+                }
+                return (parsed.ToDictionary(), null);
+            }
+            return (null, $"Rejected: field '{fieldName}' must be a valid File id or File descriptor ({parseErr}).");
+        }
+
+        if (OrgFile.IsFileType(typeName))
+        {
+            var (dict, err) = ResolveOne(rawVal);
+            return (dict, err);
+        }
+
+        if (OrgFile.IsFileListType(typeName))
+        {
+            if (rawVal is string singleId)
+            {
+                var (dict, err) = ResolveOne(singleId);
+                return err is not null ? (null, err) : (new List<object?> { dict }, null);
+            }
+            if (rawVal is not System.Collections.IEnumerable seq)
+                return (null, $"Rejected: field '{fieldName}' ({typeName}) must be an array of file ids.");
+            var list = new List<object?>();
+            foreach (var item in seq)
+            {
+                var (dict, err) = ResolveOne(item);
+                if (err is not null) return (null, err);
+                list.Add(dict);
+            }
+            return (list, null);
+        }
+
+        return (rawVal, null);
+    }
+
+    private async Task<ChatMessage> BuildAgentUserMessageAsync(
+        string corrId,
+        string msgType,
+        string userPrompt,
+        IReadOnlyDictionary<string, object?> payload,
+        CancellationToken ct)
+    {
+        var contents = new List<AIContent> { new TextContent(userPrompt) };
+        if (!_messages.TryGetValue(msgType, out var decl) || !OrgFile.HasFileFields(decl))
+            return new ChatMessage(ChatRole.User, contents);
+
+        var files = OrgFile.ExtractFiles(payload, decl.Fields);
+        if (files.Count == 0)
+            return new ChatMessage(ChatRole.User, contents);
+
+        RegisterCorrelationFiles(corrId, files.Select(f => f.File));
+        foreach (var (fieldName, file) in files)
+        {
+            var label = string.IsNullOrEmpty(file.Filename) ? file.Id : file.Filename;
+            if (file.SizeBytes > Files.MaxModelBytes)
+            {
+                contents.Add(new TextContent(
+                    $"[File '{label}' (field={fieldName}, id={file.Id}, media_type={file.MediaType}, size_bytes={file.SizeBytes}) " +
+                    $"exceeds max_model_bytes ({Files.MaxModelBytes}); bytes were not inlined.]"));
+                continue;
+            }
+            try
+            {
+                var loaded = await Files.ReadBytesAsync(FileScope, file.Id, Files.MaxModelBytes, ct).ConfigureAwait(false);
+                if (loaded is null)
+                {
+                    contents.Add(new TextContent(
+                        $"[File '{label}' (field={fieldName}, id={file.Id}, media_type={file.MediaType}) was not found in the file store.]"));
+                    continue;
+                }
+                if (OrgFile.IsTextMediaType(file.MediaType))
+                {
+                    var text = System.Text.Encoding.UTF8.GetString(loaded.Value.Bytes);
+                    contents.Add(new TextContent(
+                        $"--- Attached File '{label}' (field={fieldName}, id={file.Id}, media_type={file.MediaType}) ---\n{text}\n--- End File '{label}' ---"));
+                }
+                else
+                {
+                    contents.Add(new DataContent(loaded.Value.Bytes, file.MediaType) { Name = label });
+                }
+            }
+            catch (FileStoreException ex)
+            {
+                contents.Add(new TextContent(
+                    $"[File '{label}' (field={fieldName}, id={file.Id}) could not be attached: {ex.Message}]"));
+            }
+        }
+        return new ChatMessage(ChatRole.User, contents);
+    }
+
+    private static object BuildFieldJsonSchema(string aorgType, string name)
+    {
+        if (OrgFile.IsFileType(aorgType))
+            return new { type = "string", description = $"{name} (File — pass the file's 'id' from the inbound message, a tool result, or create_file)" };
+        if (OrgFile.IsFileListType(aorgType))
+            return new { type = "array", items = new { type = "string" }, description = $"{name} (List<File> — array of file 'id' values)" };
+        var unwrapped = OrgFile.UnwrapOptionalType(aorgType);
+        if (unwrapped.Length > 6 && unwrapped.StartsWith("List<", StringComparison.Ordinal) && unwrapped[^1] == '>')
+            return new { type = "array", items = new { type = MapJsonType(unwrapped[5..^1]) }, description = $"{name} ({aorgType})" };
+        return new { type = MapJsonType(unwrapped), description = $"{name} ({aorgType})" };
+    }
+
+    private static string MapJsonType(string aorgType) => OrgFile.UnwrapOptionalType(aorgType) switch
     {
         "Int" => "integer",
         "Bool" => "boolean",
@@ -3473,9 +3780,18 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
     private static object? ExtractArg(AIFunctionArguments args, string name, string aorgType)
     {
         if (!args.TryGetValue(name, out var raw) || raw is null) return null;
+        if (OrgFile.ContainsFileType(aorgType))
+        {
+            if (raw is JsonElement fje)
+                return OrgValueTypes.FromJson(fje);
+            return raw;
+        }
+        var unwrapped = OrgFile.UnwrapOptionalType(aorgType);
         if (raw is JsonElement je)
         {
-            return aorgType switch
+            if (unwrapped.StartsWith("List<", StringComparison.Ordinal))
+                return OrgValueTypes.FromJson(je);
+            return unwrapped switch
             {
                 "Int" => je.ValueKind == JsonValueKind.Number ? je.GetInt32() : int.Parse(je.GetString() ?? "0"),
                 "Bool" => je.ValueKind == JsonValueKind.True || (je.ValueKind == JsonValueKind.String && bool.Parse(je.GetString()!)),
@@ -3483,7 +3799,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
                 _ => je.ValueKind == JsonValueKind.String ? je.GetString() : je.GetRawText()
             };
         }
-        return aorgType switch
+        return unwrapped switch
         {
             "Int" => Convert.ToInt32(raw),
             "Bool" => Convert.ToBoolean(raw),
@@ -3495,9 +3811,18 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
     private static string FormatMap(IReadOnlyDictionary<string, object?> m) =>
         string.Join(", ", m.Select(kv =>
         {
-            var s = kv.Value?.ToString() ?? "null";
+            var s = FormatValueCompact(kv.Value);
             return $"{kv.Key}={(s.Length > 36 ? s[..36] + "..." : s)}";
         }));
+
+    private static string FormatValueCompact(object? v) => v switch
+    {
+        null => "null",
+        OrgFile f => $"File({f.Id})",
+        IReadOnlyDictionary<string, object?> d when d.TryGetValue("id", out var fid) && d.ContainsKey("sha256") => $"File({fid})",
+        System.Collections.IList list => "[" + string.Join(",", list.Cast<object?>().Select(FormatValueCompact)) + "]",
+        _ => v.ToString() ?? "null"
+    };
 }
 
 internal sealed class OrgDynamicAIFunction(

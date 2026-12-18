@@ -34,6 +34,7 @@ from autoorg_core.actor_store import (
 from autoorg_core.bindings import load_bindings, validate_bindings_config, validate_tunables
 from autoorg_core.budget import BudgetSnapshot, CorrelationBudgetTracker
 from autoorg_core.bundle import OrgBundleIntegrityError, ProofPolicy, can_hot_swap, verify_bundle_integrity
+from autoorg_core.file_store import FileStore, create_file_store
 from autoorg_core.ingress_admission import IngressAdmissionController
 from autoorg_core.internal_delivery import DeliveryDeferredError, InternalDeliveryController
 from autoorg_core.ingress_inbox import IngressHandoff, InboxOutcome
@@ -166,6 +167,7 @@ class AutoOrgLangGraphEngine:
         pin_agent_correlation_keys: bool = True,
         proof_trusted_keys: list[Any] | None = None,
         proof_min_verifier_version: str | None = None,
+        file_store: FileStore | None = None,
     ):
         verify_bundle_integrity(bundle, proof_policy, proof_trusted_keys, min_verifier_version=proof_min_verifier_version)
         self._proof_policy = proof_policy
@@ -380,6 +382,8 @@ class AutoOrgLangGraphEngine:
         self.judge_driver = RoutingJudgeDriver(
             decision_tiers, foundry_judge, bedrock_judge, openrouter_judge, providers={"vertex": vertex_judge}
         )
+        self.files: FileStore = file_store or create_file_store(self.bindings.get("files"), base_dir)
+        self.file_scope: str = str(self.bundle.get("orgName") or self.ir.get("name") or "default")
         self.agent_runner = LangGraphAgentRunner(
             bundle=bundle,
             client=self.openai_client,
@@ -405,6 +409,8 @@ class AutoOrgLangGraphEngine:
             github_copilot=self.github_copilot_client,
             github_copilot_settings=self.github_copilot_settings,
             pin_agent_correlation_keys=pin_agent_correlation_keys,
+            file_store=self.files,
+            file_scope=self.file_scope,
         )
 
         if checkpointer is not None:
@@ -1484,6 +1490,8 @@ class AutoOrgLangGraphEngine:
                             delivery_metrics().add_agent_rerun(self.org_name, ag["name"])
                         thread_waiter = (self.agent_runner.enter_ingress_thread_wait(self.ingress_admission, ag, raw, corr_id)
                                          if raw.get("__ingress_root") else None)
+                        coerced_agent_payload = coerce_payload(self.kernel.messages, raw["msg_type"], raw["payload"])
+                        self.agent_runner.register_envelope_files(corr_id, raw["msg_type"], coerced_agent_payload)
                         try:
                             allowed, bsnap = self.budgets.try_authorize_step(corr_id)
                             if not allowed:
@@ -1503,7 +1511,7 @@ class AutoOrgLangGraphEngine:
                                 "org.budget.tokens": bsnap.total_tokens,
                             }):
                                 emitted, escalated = self.agent_runner.run_agent(
-                                    corr_id, raw["sender"], ag, raw["msg_type"], raw["payload"], inbound_envelope_id=raw["envelope_id"],
+                                    corr_id, raw["sender"], ag, raw["msg_type"], coerced_agent_payload, inbound_envelope_id=raw["envelope_id"],
                                     ingress_thread_waiter=thread_waiter,
                                     on_waiter_delta=self._inc_delivery_waiters,
                                 )
@@ -1699,6 +1707,7 @@ class AutoOrgLangGraphEngine:
                                         stacklevel=2,
                                     )
                                     coerced_payload = coerce_payload_lenient(active_kernel.messages, raw["msg_type"], raw["payload"])
+                                self.agent_runner.register_envelope_files(corr_id, raw["msg_type"], coerced_payload)
                                 env = OrgEnvelope(
                                     envelope_id=raw["envelope_id"],
                                     correlation_id=corr_id,
@@ -1741,9 +1750,15 @@ class AutoOrgLangGraphEngine:
                                             ctx = {"correlation_id": corr_id, "caller_principal": target, "idempotency_key": None}
                                             val = self.tools[eff["tool"]](eff["op"], ctx, eff["args"])
                                             self.budgets.record_tool_call(corr_id, eff["tool"])
+                                            tdecl = active_kernel.tools.get(eff["tool"]) or {}
+                                            op_decl = next((o for o in (tdecl.get("opDecls") or []) if o["name"] == eff["op"]), None)
+                                            if op_decl is not None:
+                                                self.agent_runner.register_returned_files(corr_id, str(op_decl.get("returnType") or ""), val)
                                             self._record_flight(corr_id, f"Tool:{eff['tool']}.{eff['op']}", "ACTOR_TOOL_CALL", f"caller={target} => {val}")
                                         elif eff["kind"] == "extern":
                                             val = self.externs[eff["externName"]](eff["args"])
+                                            edecl = active_kernel.externs.get(eff["externName"]) or {}
+                                            self.agent_runner.register_returned_files(corr_id, str(edecl.get("returnType") or ""), val)
                                             self._record_flight(corr_id, f"Extern:{eff['externName']}", "ACTOR_EXTERN_CALL", f"caller={target} => {val}")
                                         else:
                                             raise ValueError(f"Unsupported pre-commit effect {eff}")

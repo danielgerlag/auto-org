@@ -110,7 +110,7 @@
       "patterns": [
         {
           "name": "support.type.primitive.aorg",
-          "match": "\\b(Id|Hash|Str|Int|Float|Bool|Judgment|Set|Role|Option|List)\\b"
+          "match": "\\b(Id|Hash|Str|Int|Float|Bool|File|Judgment|Set|Role|Option|List)\\b"
         }
       ]
     },

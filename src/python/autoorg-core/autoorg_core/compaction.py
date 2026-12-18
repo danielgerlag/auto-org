@@ -56,12 +56,44 @@ def resolve_compaction(bindings: dict[str, Any], agent_name: str) -> dict[str, A
     return None
 
 
+def _summarize_content_blocks(content: Any) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for item in content:
+            if not isinstance(item, dict):
+                parts.append(str(item))
+                continue
+            itype = item.get("type")
+            if itype in ("text", "input_text") and item.get("text"):
+                parts.append(str(item["text"]))
+            elif itype == "file_bytes":
+                parts.append(f"[file: {item.get('filename') or 'attachment'} ({item.get('media_type') or 'application/octet-stream'})]")
+            elif itype in ("image_url", "input_image"):
+                parts.append("[image attachment]")
+            elif itype in ("file", "input_file"):
+                fname = item.get("filename") or (item.get("file") or {}).get("filename") or "file"
+                parts.append(f"[file: {fname}]")
+            else:
+                parts.append(json.dumps(item, default=str))
+        return "\n".join(parts)
+    if content is not None:
+        return json.dumps(content, default=str)
+    return ""
+
+
 def estimate_messages_tokens(messages: list[dict[str, Any]]) -> int:
     chars = 0
     for m in messages:
         content = m.get("content")
         if isinstance(content, str):
             chars += len(content) + 16
+        elif isinstance(content, list):
+            # Avoid inflating estimates with raw bytes or base64 data URIs; charge a fixed multimodal overhead per binary block.
+            chars += len(_summarize_content_blocks(content)) + 16
+            binary_blocks = sum(1 for b in content if isinstance(b, dict) and b.get("type") in ("file_bytes", "image_url", "input_image", "file", "input_file"))
+            chars += binary_blocks * 1024
         elif content is not None:
             chars += len(json.dumps(content, default=str)) + 16
         else:
@@ -90,7 +122,7 @@ def _format_transcript(messages: list[dict[str, Any]]) -> str:
     lines: list[str] = []
     for m in messages:
         role = m.get("role") or m.get("type") or "msg"
-        content = m.get("content") or m.get("output") or ""
+        content = _summarize_content_blocks(m.get("content") if m.get("content") is not None else m.get("output"))
         if content:
             lines.append(f"[{role}] {content}")
         if m.get("tool_calls"):

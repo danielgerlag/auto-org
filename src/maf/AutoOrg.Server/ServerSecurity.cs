@@ -193,18 +193,24 @@ public sealed class ServerSecurityPolicy
             case 1:
                 // GET /healthz
                 return Is(0, "healthz");
+            case 2:
+                // POST /v1/files
+                return HttpMethods.IsPost(method ?? "") && Is(0, "v1") && Is(1, "files");
             case 3:
-                // POST /ingress/{target}/{msgType}, POST /v1/role-tasks/callback, GET /v1/inbox/{receiptId}
+                // POST /ingress/{target}/{msgType}, POST /v1/role-tasks/callback, GET /v1/inbox/{receiptId}, GET /v1/files/{fileId}
                 return Is(0, "ingress") || (Is(0, "v1") && Is(1, "role-tasks") && Is(2, "callback"))
                     || (HttpMethods.IsGet(method ?? "") && Is(0, "v1") && Is(1, "inbox")
-                        && segs[2].StartsWith(IngressInbox.ReceiptPrefix, StringComparison.Ordinal));
+                        && segs[2].StartsWith(IngressInbox.ReceiptPrefix, StringComparison.Ordinal))
+                    || (HttpMethods.IsGet(method ?? "") && Is(0, "v1") && Is(1, "files"));
             case 4:
-                // POST /v1/ingress/{target}/{msgType}, POST /v1/role-tasks/{taskId}/respond
-                return Is(0, "v1") && (Is(1, "ingress") || (Is(1, "role-tasks") && Is(3, "respond")));
+                // POST /v1/ingress/{target}/{msgType}, POST /v1/role-tasks/{taskId}/respond, POST /v1/orgs/{orgId}/files
+                return Is(0, "v1") && (Is(1, "ingress") || (Is(1, "role-tasks") && Is(3, "respond"))
+                    || (HttpMethods.IsPost(method ?? "") && Is(1, "orgs") && Is(3, "files")));
             case 5:
-                // POST /v1/orgs/{orgId}/role-tasks/callback, GET /v1/orgs/{orgId}/inbox/{receiptId}
+                // POST /v1/orgs/{orgId}/role-tasks/callback, GET /v1/orgs/{orgId}/inbox/{receiptId}, GET /v1/orgs/{orgId}/files/{fileId}
                 return Is(0, "v1") && Is(1, "orgs") && ((Is(3, "role-tasks") && Is(4, "callback"))
-                    || (HttpMethods.IsGet(method ?? "") && Is(3, "inbox") && segs[4].StartsWith(IngressInbox.ReceiptPrefix, StringComparison.Ordinal)));
+                    || (HttpMethods.IsGet(method ?? "") && Is(3, "inbox") && segs[4].StartsWith(IngressInbox.ReceiptPrefix, StringComparison.Ordinal))
+                    || (HttpMethods.IsGet(method ?? "") && Is(3, "files")));
             case 6:
                 // POST /v1/orgs/{orgId}/ingress/{target}/{msgType}, POST /v1/orgs/{orgId}/role-tasks/{taskId}/respond
                 return Is(0, "v1") && Is(1, "orgs") && (Is(3, "ingress") || (Is(3, "role-tasks") && Is(5, "respond")));
