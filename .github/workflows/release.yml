@@ -328,10 +328,16 @@ jobs:
 
       - name: Package VS Code extension (.vsix)
         shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_VERSION: ${{ inputs.version }}
         run: |
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then VER="$INPUT_VERSION"; else VER="${GITHUB_REF_NAME#v}"; fi
+          PRE_FLAG=""
+          if [[ "$VER" == *-* ]]; then PRE_FLAG="--pre-release"; fi
           mkdir -p dist-vscode
           cd editors/vscode-aorg
-          npx --yes @vscode/vsce package --no-dependencies -o ../../dist-vscode/aorg.vsix
+          npx --yes @vscode/vsce package --no-dependencies -o ../../dist-vscode/aorg.vsix $PRE_FLAG
           ls -la ../../dist-vscode
 
       - name: Upload VSIX artifact
