@@ -61,7 +61,7 @@ Prefer `az` CLI scripts? Use `infra/azure/aca/deploy.sh` and `teardown.sh` (or `
 
 ## Managed Identity and Azure service mapping
 
-Both `AutoOrg.Runtime.Foundry` (`.NET`) and `autoorg-langgraph` (`Python`) authenticate to Microsoft Foundry via `DefaultAzureCredential` with no API keys in env vars:
+Both `AutoOrg.Runtime.Foundry` (`.NET`) and `autoorg-langgraph` (`Python`) authenticate to Microsoft Foundry via `DefaultAzureCredential` with no API keys in env vars. For isolated code-executing agents on Azure, bind `[sandboxes] backend = "aca_sandbox"` (Azure Container Apps Dynamic Sessions / SandboxGroups) and assign least-privilege Managed Identities via `[sandboxes.profiles.<name>.cloud_identity]` — see [Portable Agent Sandboxes](/sandboxes).
 
 ```bash
 PRINCIPAL_ID=$(az containerapp identity show -g my-rg -n auto-org-app --query principalId -o tsv)

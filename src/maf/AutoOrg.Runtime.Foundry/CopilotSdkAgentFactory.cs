@@ -78,11 +78,13 @@ public sealed class CopilotSdkAgentHost : IAsyncDisposable
         int maxTotalTokens,
         CancellationTokenSource? cancelOnExceed = null,
         CompactionBindingEntry? compaction = null,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        string? sandboxWorkingDirectory = null,
+        bool isRemoteSandbox = false)
     {
         var client = await EnsureClientAsync(ct).ConfigureAwait(false);
         var budget = new CopilotSessionBudgetTracker(agent.MaxTurns, maxTotalTokens, cancelOnExceed);
-        var sessionConfig = BuildSessionConfig(agent, tierBinding, _binding, _baseDirectory, instructions, boundTools, budget, compaction);
+        var sessionConfig = BuildSessionConfig(agent, tierBinding, _binding, _baseDirectory, instructions, boundTools, budget, compaction, sandboxWorkingDirectory, isRemoteSandbox);
         var aiAgent = client.AsAIAgent(
             sessionConfig: sessionConfig,
             ownsClient: false,
@@ -194,12 +196,22 @@ public sealed class CopilotSdkAgentHost : IAsyncDisposable
         string instructions,
         IList<AITool> boundTools,
         CopilotSessionBudgetTracker? budget = null,
-        CompactionBindingEntry? compaction = null)
+        CompactionBindingEntry? compaction = null,
+        string? sandboxWorkingDirectory = null,
+        bool isRemoteSandbox = false)
     {
         var tracker = budget ?? new CopilotSessionBudgetTracker(agent.MaxTurns, agent.MaxTokens ?? 250_000);
         var aiFunctions = boundTools.OfType<AIFunctionDeclaration>().ToList();
         var allowedCustomToolNames = new HashSet<string>(aiFunctions.Select(f => f.Name), StringComparer.Ordinal);
         var allowedBuiltinTools = ExpandBuiltinToolAliases(tierBinding.AllowBuiltinTools);
+        var hasSandbox = isRemoteSandbox || !string.IsNullOrWhiteSpace(sandboxWorkingDirectory);
+        if (hasSandbox)
+        {
+            // When bound to ANY portable sandbox (local_dir or remote/container), deny host shell/file/git builtins
+            // so every workspace & shell action executes exclusively through the jailed `sandbox_*` tools.
+            foreach (var hostBuiltin in new[] { "shell", "bash", "powershell", "read_bash", "write_bash", "stop_bash", "read", "view", "write", "edit", "create", "glob", "grep", "git" })
+                allowedBuiltinTools.Remove(hostBuiltin);
+        }
 
         var availableTools = new List<string>(allowedCustomToolNames);
         foreach (var b in allowedBuiltinTools)
@@ -226,7 +238,9 @@ public sealed class CopilotSdkAgentHost : IAsyncDisposable
         {
             Model = string.IsNullOrWhiteSpace(tierBinding.Deployment) ? null : tierBinding.Deployment,
             ReasoningEffort = tierBinding.ReasoningEffort,
-            WorkingDirectory = McpToolAdapter.ResolveWorkingDir(copilotBinding?.WorkingDirectory, baseDirectory),
+            WorkingDirectory = !string.IsNullOrWhiteSpace(sandboxWorkingDirectory)
+                ? sandboxWorkingDirectory
+                : McpToolAdapter.ResolveWorkingDir(copilotBinding?.WorkingDirectory, baseDirectory),
             Tools = aiFunctions,
             AvailableTools = availableTools,
             SystemMessage = new SystemMessageConfig { Mode = sysMode, Content = instructions },
@@ -235,7 +249,7 @@ public sealed class CopilotSdkAgentHost : IAsyncDisposable
             EnableSkills = false,
             EnableConfigDiscovery = false,
             SkipCustomInstructions = true,
-            EnableHostGitOperations = allowedBuiltinTools.Contains("git") || allowedBuiltinTools.Contains("shell"),
+            EnableHostGitOperations = !hasSandbox && (allowedBuiltinTools.Contains("git") || allowedBuiltinTools.Contains("shell")),
             OnEvent = ev =>
             {
                 if (ev is AssistantTurnStartEvent)

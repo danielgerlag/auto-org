@@ -35,6 +35,7 @@ from autoorg_core.bindings import load_bindings, validate_bindings_config, valid
 from autoorg_core.budget import BudgetSnapshot, CorrelationBudgetTracker
 from autoorg_core.bundle import OrgBundleIntegrityError, ProofPolicy, can_hot_swap, verify_bundle_integrity
 from autoorg_core.file_store import FileStore, create_file_store
+from autoorg_core.sandbox_manager import AgentSandboxManager
 from autoorg_core.ingress_admission import IngressAdmissionController
 from autoorg_core.internal_delivery import DeliveryDeferredError, InternalDeliveryController
 from autoorg_core.ingress_inbox import IngressHandoff, InboxOutcome
@@ -384,6 +385,32 @@ class AutoOrgLangGraphEngine:
         )
         self.files: FileStore = file_store or create_file_store(self.bindings.get("files"), base_dir)
         self.file_scope: str = str(self.bundle.get("orgName") or self.ir.get("name") or "default")
+
+        def _on_sandbox_audit(ev: Any) -> None:
+            kind_map = {
+                "exec": "SANDBOX_EXEC",
+                "egress_deny": "SANDBOX_EGRESS_DENIED",
+                "egress_allow": "SANDBOX_EGRESS_ALLOWED",
+                "identity_mint": "SANDBOX_IDENTITY_MINTED",
+                "identity_revoke": "SANDBOX_IDENTITY_REVOKED",
+                "snapshot": "SANDBOX_SNAPSHOTTED",
+                "hydrate": "SANDBOX_HYDRATED",
+            }
+            self._record_flight(ev.thread_key, f"Sandbox:{ev.agent_name}", kind_map.get(ev.kind, "SANDBOX_LIFECYCLE"), ev.summary)
+            if self.on_signal is not None:
+                try:
+                    self.on_signal("sandbox_event", ev.to_dict())
+                except Exception:
+                    pass
+
+        self.sandboxes: AgentSandboxManager | None = AgentSandboxManager.try_create(
+            self.bindings,
+            base_dir=base_dir,
+            threads=self.threads,
+            file_store=self.files,
+            org_scope=self.file_scope,
+            on_audit_event=_on_sandbox_audit,
+        )
         self.agent_runner = LangGraphAgentRunner(
             bundle=bundle,
             client=self.openai_client,
@@ -411,6 +438,7 @@ class AutoOrgLangGraphEngine:
             pin_agent_correlation_keys=pin_agent_correlation_keys,
             file_store=self.files,
             file_scope=self.file_scope,
+            sandboxes=self.sandboxes,
         )
 
         if checkpointer is not None:
@@ -452,6 +480,11 @@ class AutoOrgLangGraphEngine:
         if self._owns_reminder_store:
             try:
                 self.reminders.close()
+            except Exception:
+                pass
+        if self.sandboxes is not None:
+            try:
+                self.sandboxes.close()
             except Exception:
                 pass
         self.telemetry.flush_and_close()

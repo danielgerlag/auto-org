@@ -1,0 +1,77 @@
+.sbx-metrics {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(130px, 1fr));
+  gap: 0.75rem;
+}
+
+.sbx-filters {
+  gap: 0.5rem;
+  flex-wrap: wrap;
+}
+
+.sbx-filters input {
+  flex: 1 1 240px;
+}
+
+.sbx-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.9rem;
+}
+
+.sbx-table th,
+.sbx-table td {
+  text-align: left;
+  padding: 0.55rem 0.65rem;
+  border-bottom: 1px solid var(--border);
+  vertical-align: middle;
+}
+
+.sbx-table th {
+  font-size: 0.75rem;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--muted);
+}
+
+.sbx-selected {
+  background: color-mix(in srgb, var(--accent) 10%, transparent);
+}
+
+.sbx-running {
+  background: color-mix(in srgb, #22c55e 20%, transparent);
+  color: #4ade80;
+}
+
+.sbx-snapshotted {
+  background: color-mix(in srgb, #38bdf8 20%, transparent);
+  color: #38bdf8;
+}
+
+.sbx-inspector-head,
+.sbx-head,
+.sbx-crumbs,
+.sbx-preview-head {
+  justify-content: space-between;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.sbx-tabs {
+  gap: 0.4rem;
+  flex-wrap: wrap;
+  border-bottom: 1px solid var(--border);
+  padding-bottom: 0.65rem;
+}
+
+.sbx-code {
+  margin: 0;
+  padding: 0.8rem;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--surface-2, rgba(0, 0, 0, 0.25));
+  max-height: 360px;
+  overflow: auto;
+  font-size: 0.82rem;
+  white-space: pre;
+}

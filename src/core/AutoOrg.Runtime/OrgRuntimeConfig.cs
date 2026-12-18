@@ -45,7 +45,9 @@ public sealed record OrgRuntimeConfig(
     ServerBindingEntry? ServerBinding = null,
     IngressBindingEntry? IngressBinding = null,
     DeliveryBindingEntry? DeliveryBinding = null,
-    FileStoreBindingEntry? FileBinding = null)
+    FileStoreBindingEntry? FileBinding = null,
+    SandboxBindingEntry? SandboxBinding = null,
+    IReadOnlyDictionary<string, AgentSandboxBindingEntry>? AgentSandboxBindings = null)
 {
     /// <summary>
     /// When true (default), an agent's <c>emit_*</c> tool pins every outbound <c>Id</c> field to the
@@ -97,6 +99,14 @@ public sealed record OrgRuntimeConfig(
         return ThreadCompaction;
     }
 
+    public SandboxProfileEntry? ResolveSandboxProfile(string agentName)
+    {
+        if (AgentSandboxBindings is null || SandboxBinding is null) return null;
+        if (!AgentSandboxBindings.TryGetValue(agentName, out var binding) || string.IsNullOrWhiteSpace(binding.SandboxProfile))
+            return null;
+        return SandboxBinding.ProfileMap.TryGetValue(binding.SandboxProfile, out var profile) ? profile : null;
+    }
+
     public static OrgRuntimeConfig FromBindingsFile(string tomlPath, OrgSpec spec)
     {
         var parsed = OrgBindingsLoader.LoadFile(tomlPath);
@@ -142,7 +152,9 @@ public sealed record OrgRuntimeConfig(
             ServerBinding: parsed.Server,
             IngressBinding: parsed.Ingress,
             DeliveryBinding: parsed.Delivery,
-            FileBinding: parsed.Files);
+            FileBinding: parsed.Files,
+            SandboxBinding: parsed.Sandboxes,
+            AgentSandboxBindings: parsed.AgentSandboxBindings.Count > 0 ? parsed.AgentSandboxBindings : null);
     }
 }
 

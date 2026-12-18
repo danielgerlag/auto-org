@@ -518,11 +518,14 @@ class AutoOrgVisualizerServer:
                     return
 
                 if path == "/mission/discovery":
+                    caps = ["bootstrap", "roleTasks", "roleTaskQueue", "state", "flights", "dispatch", "memories", "stream"]
+                    if getattr(parent.engine, "sandboxes", None) is not None:
+                        caps.append("sandboxes")
                     self._json(200, {
                         "protocolVersion": 1,
                         "runtime": "Python",
                         "mode": "visualizer",
-                        "capabilities": ["bootstrap", "roleTasks", "roleTaskQueue", "state", "flights", "dispatch", "memories", "stream"],
+                        "capabilities": caps,
                         "cluster": "Standalone",
                         "node": {
                             "id": str(os.getpid()),
@@ -531,6 +534,10 @@ class AutoOrgVisualizerServer:
                             "processors": os.cpu_count() or 1,
                         },
                     })
+                    return
+
+                if path == "/v1/sandboxes" or path.startswith("/v1/sandboxes/"):
+                    self._handle_sandbox_get(path)
                     return
 
                 if path in ("/mission", "/mission/"):
@@ -772,9 +779,222 @@ class AutoOrgVisualizerServer:
                         self._json(200, {"store": store_name, "promoted": count})
                         return
 
+                    if path.startswith("/v1/sandboxes/"):
+                        self._handle_sandbox_post(path)
+                        return
+
                     self._json(404, {"error": "not_found"})
                 except Exception as exc:
                     self._json(500, {"error": str(exc)})
+
+            def do_DELETE(self) -> None:
+                try:
+                    path = self.path.split("?", 1)[0]
+                    if path.startswith("/v1/sandboxes/"):
+                        self._handle_sandbox_delete(path)
+                        return
+                    self._json(404, {"error": "not_found"})
+                except Exception as exc:
+                    self._json(500, {"error": str(exc)})
+
+            def _redact_profile(self, name: str, p: dict[str, Any]) -> dict[str, Any]:
+                cid = p.get("cloud_identity") if isinstance(p.get("cloud_identity"), dict) else None
+                return {
+                    "name": name,
+                    "image": p.get("image"),
+                    "devcontainer": p.get("devcontainer"),
+                    "hasSetupScript": bool(p.get("setup_script")),
+                    "workdir": p.get("workdir", "/workspace"),
+                    "persistUserToolchains": bool(p.get("persist_user_toolchains", True)),
+                    "cpu": p.get("cpu", 2.0),
+                    "memoryMb": p.get("memory_mb", 2048),
+                    "diskMb": p.get("disk_mb", 10240),
+                    "egress": p.get("egress", "deny_all"),
+                    "allowedHosts": list(p.get("allowed_hosts") or []),
+                    "envKeys": sorted(str(k) for k in (p.get("env") or {}).keys()),
+                    "seedFiles": [
+                        {"src": s.get("src") or s.get("file_store_scope"), "dest": s.get("dest", "/workspace"), "readOnly": bool(s.get("readonly", False))}
+                        for s in (p.get("seed_files") or []) if isinstance(s, dict)
+                    ],
+                    "credentialRules": [
+                        {
+                            "name": c.get("name"),
+                            "hosts": list(c.get("hosts") or []),
+                            "header": c.get("header", "Authorization"),
+                            "scheme": c.get("scheme", "Bearer"),
+                            "secretSource": f"env:{c['secret_env']}" if c.get("secret_env") else "configured",
+                        }
+                        for c in (p.get("credentials") or []) if isinstance(c, dict)
+                    ],
+                    "cloudIdentity": None if cid is None else {
+                        "awsRoleArn": cid.get("aws_role_arn"),
+                        "azureManagedIdentityClientId": cid.get("azure_managed_identity_client_id"),
+                        "gcpServiceAccount": cid.get("gcp_service_account"),
+                        "tokenTtlSeconds": cid.get("token_ttl_sec", 600),
+                    },
+                }
+
+            def _handle_sandbox_get(self, path: str) -> None:
+                from urllib.parse import parse_qs, urlsplit
+                from .sandbox import SandboxError
+
+                mgr = getattr(parent.engine, "sandboxes", None)
+                qs = parse_qs(urlsplit(self.path).query)
+                if path == "/v1/sandboxes":
+                    if mgr is None:
+                        self._json(200, {"enabled": False, "backend": None, "summary": {"total": 0, "running": 0, "snapshotted": 0, "migrated": 0, "egressDenied": 0}, "profiles": [], "sandboxes": []})
+                        return
+                    agent_f = (qs.get("agent") or [""])[0]
+                    state_f = (qs.get("state") or [""])[0].lower()
+                    prof_f = (qs.get("profile") or [""])[0]
+                    q_f = (qs.get("q") or [""])[0].lower()
+                    leases = mgr.provider.list_leases(agent_f or None)
+                    events = mgr.get_audit_events(limit=500)
+                    filtered = [
+                        l for l in leases
+                        if (not state_f or l.state.lower() == state_f)
+                        and (not prof_f or l.profile_name == prof_f)
+                        and (not q_f or q_f in l.agent_name.lower() or q_f in l.thread_key.lower() or q_f in l.sandbox_id.lower() or q_f in l.profile_name.lower())
+                    ]
+                    filtered.sort(key=lambda l: l.last_active_utc or "", reverse=True)
+                    profiles = [self._redact_profile(k, v) for k, v in (mgr.cfg.get("profiles") or {}).items() if isinstance(v, dict)]
+                    self._json(200, {
+                        "enabled": True,
+                        "backend": mgr.provider.backend_name,
+                        "backendDescription": mgr.provider.backend_description,
+                        "summary": {
+                            "total": len(leases),
+                            "running": sum(1 for l in leases if l.state.lower() == "running"),
+                            "snapshotted": sum(1 for l in leases if l.state.lower() == "snapshotted"),
+                            "migrated": sum(1 for l in leases if l.migration_count > 0),
+                            "egressDenied": sum(1 for e in events if e.kind == "egress_deny"),
+                        },
+                        "profiles": profiles,
+                        "sandboxes": [l.to_dict() for l in filtered],
+                    })
+                    return
+
+                if mgr is None:
+                    self._json(404, {"error": "Sandboxes are not configured."})
+                    return
+                parts = [unquote(seg) for seg in path[len("/v1/sandboxes/"):].split("/") if seg]
+                if parts and parts[0] == "lease":
+                    ag = (qs.get("agent") or [""])[0]
+                    tk = (qs.get("thread") or [""])[0]
+                    action = parts[1] if len(parts) > 1 else ""
+                elif len(parts) == 2:
+                    ag, tk, action = parts[0], parts[1], ""
+                elif len(parts) == 3:
+                    ag, tk, action = parts[0], parts[1], parts[2]
+                else:
+                    self._json(404, {"error": "not_found"})
+                    return
+
+                if action == "":
+                    lease = mgr.lease_store.load(ag, tk)
+                    if lease is None:
+                        self._json(404, {"error": f"Sandbox '{ag}/{tk}' not found."})
+                        return
+                    pcfg = mgr.get_profile(lease.profile_name)
+                    self._json(200, {
+                        "lease": lease.to_dict(),
+                        "profile": self._redact_profile(lease.profile_name, pcfg) if pcfg else None,
+                        "recentEvents": [e.to_dict() for e in mgr.get_audit_events(ag, tk, limit=100)],
+                    })
+                    return
+                if action == "events":
+                    self._json(200, {"events": [e.to_dict() for e in mgr.get_audit_events(ag, tk, limit=200)]})
+                    return
+                if action == "files":
+                    rel_path = (qs.get("path") or ["."])[0]
+                    read_flag = (qs.get("read") or [""])[0].lower() in ("1", "true")
+                    dl_flag = (qs.get("download") or [""])[0].lower() in ("1", "true")
+                    try:
+                        if read_flag or dl_flag:
+                            if not rel_path or rel_path == ".":
+                                self._json(400, {"error": "Query parameter 'path' is required."})
+                                return
+                            res = mgr.provider.read_workspace_file(ag, tk, rel_path, 256 * 1024)
+                            if res is None:
+                                self._json(404, {"error": f"File '{rel_path}' not found."})
+                                return
+                            raw_bytes, fname = res
+                            self.send_response(200)
+                            self.send_header("X-Content-Type-Options", "nosniff")
+                            self.send_header("Content-Security-Policy", "default-src 'none'; sandbox")
+                            if dl_flag:
+                                leaf = Path(fname).name
+                                safe_name = "".join(
+                                    "_" if (ord(ch) <= 0x1F or ord(ch) == 0x7F or ch in '"\\;/:') else ch
+                                    for ch in leaf
+                                ).strip() or "download"
+                                self.send_header("Content-Type", "application/octet-stream")
+                                self.send_header("Content-Disposition", f'attachment; filename="{safe_name}"')
+                            else:
+                                self.send_header("Content-Type", "text/plain; charset=utf-8")
+                            self.send_header("Content-Length", str(len(raw_bytes)))
+                            self.end_headers()
+                            self.wfile.write(raw_bytes)
+                            return
+                        entries = mgr.provider.list_workspace_files(ag, tk, rel_path)
+                        if entries is None:
+                            self._json(404, {"error": f"Workspace '{ag}/{tk}' not found."})
+                            return
+                        self._json(200, {"path": rel_path, "entries": [e.to_dict() for e in entries]})
+                        return
+                    except SandboxError as exc:
+                        self._json(404 if exc.code == "NOT_FOUND" else 400, {"error": str(exc), "code": exc.code})
+                        return
+                self._json(404, {"error": "not_found"})
+
+            def _handle_sandbox_post(self, path: str) -> None:
+                from urllib.parse import parse_qs, urlsplit
+                mgr = getattr(parent.engine, "sandboxes", None)
+                if mgr is None:
+                    self._json(404, {"error": "Sandboxes are not configured."})
+                    return
+                qs = parse_qs(urlsplit(self.path).query)
+                parts = [unquote(seg) for seg in path[len("/v1/sandboxes/"):].split("/") if seg]
+                if len(parts) == 2 and parts[0] == "lease":
+                    ag, tk, action = (qs.get("agent") or [""])[0], (qs.get("thread") or [""])[0], parts[1]
+                elif len(parts) == 3:
+                    ag, tk, action = parts[0], parts[1], parts[2]
+                else:
+                    self._json(404, {"error": "not_found"})
+                    return
+                if action == "snapshot":
+                    lease = mgr.snapshot(ag, tk)
+                    if lease is None:
+                        self._json(404, {"error": "Sandbox not found."})
+                        return
+                    self._json(200, {"ok": True, "lease": lease.to_dict()})
+                    return
+                if action == "revoke-identity":
+                    self._json(200, {"ok": True, "revoked": mgr.provider.revoke_active_identity(ag, tk)})
+                    return
+                self._json(404, {"error": "not_found"})
+
+            def _handle_sandbox_delete(self, path: str) -> None:
+                from urllib.parse import parse_qs, urlsplit
+                mgr = getattr(parent.engine, "sandboxes", None)
+                if mgr is None:
+                    self._json(404, {"error": "Sandboxes are not configured."})
+                    return
+                qs = parse_qs(urlsplit(self.path).query)
+                parts = [unquote(seg) for seg in path[len("/v1/sandboxes/"):].split("/") if seg]
+                if len(parts) == 1 and parts[0] == "lease":
+                    ag, tk = (qs.get("agent") or [""])[0], (qs.get("thread") or [""])[0]
+                elif len(parts) == 2:
+                    ag, tk = parts[0], parts[1]
+                else:
+                    self._json(404, {"error": "not_found"})
+                    return
+                purge = (qs.get("purge") or ["false"])[0].lower() in ("true", "1")
+                ok = mgr.destroy(ag, tk, purge_workspace=purge)
+                if not ok:
+                    self._json(404, {"error": "Sandbox not found."})
+                    return
+                self._json(200, {"ok": True, "destroyed": True, "purged": purge})
 
         return Handler
 

@@ -169,6 +169,67 @@ public sealed record DeliveryTargetEntry(int MaxConcurrency = 0);
 
 public sealed record SkillBindingEntry(string SourcePath);
 
+public sealed record SandboxSeedFileEntry(
+    string? SourcePath = null,
+    string? FileStoreScope = null,
+    string? FileId = null,
+    string DestinationPath = "/workspace",
+    bool ReadOnly = false);
+
+public sealed record SandboxCredentialRuleEntry(
+    string Name,
+    IReadOnlyList<string> Hosts,
+    string Header = "Authorization",
+    string Scheme = "Bearer",
+    string? SecretEnv = null,
+    string? SecretValue = null);
+
+public sealed record SandboxCloudIdentityEntry(
+    string? AwsRoleArn = null,
+    string? AwsRegion = null,
+    string? AwsStsEndpoint = null,
+    string? AzureManagedIdentityClientId = null,
+    string? AzureTenantId = null,
+    string? AzureTokenEndpoint = null,
+    string? GcpServiceAccount = null,
+    string? GcpTokenEndpoint = null,
+    int TokenTtlSeconds = 600);
+
+public sealed record SandboxProfileEntry(
+    string Name,
+    string? Image = null,
+    string? DevcontainerPath = null,
+    string? SetupScript = null,
+    string Workdir = "/workspace",
+    bool PersistUserToolchains = true,
+    double Cpu = 2.0,
+    int MemoryMb = 2048,
+    int DiskMb = 10240,
+    string Egress = "deny_all",
+    IReadOnlyList<string>? AllowedHosts = null,
+    IReadOnlyDictionary<string, string>? Env = null,
+    IReadOnlyList<SandboxSeedFileEntry>? SeedFiles = null,
+    IReadOnlyList<SandboxCredentialRuleEntry>? Credentials = null,
+    SandboxCloudIdentityEntry? CloudIdentity = null,
+    IReadOnlyDictionary<string, string>? Options = null);
+
+public sealed record SandboxBindingEntry(
+    string Backend = "local_dir",
+    string? RootDir = null,
+    double IdleTtlMinutes = 30.0,
+    bool SnapshotOnIdle = true,
+    string WorkspaceArchive = "none",
+    string? ContainerCli = null,
+    IReadOnlyDictionary<string, SandboxProfileEntry>? Profiles = null,
+    IReadOnlyDictionary<string, string>? Options = null)
+{
+    public IReadOnlyDictionary<string, SandboxProfileEntry> ProfileMap =>
+        Profiles ?? new Dictionary<string, SandboxProfileEntry>(StringComparer.Ordinal);
+}
+
+public sealed record AgentSandboxBindingEntry(
+    string? SandboxProfile = null);
+
 public sealed record OrgBindingsConfig(
     IReadOnlyDictionary<string, IReadOnlyDictionary<string, string>> Providers,
     IReadOnlyDictionary<string, ModelTierEntry> ModelTiers,
@@ -189,7 +250,9 @@ public sealed record OrgBindingsConfig(
     ServerBindingEntry? Server = null,
     IngressBindingEntry? Ingress = null,
     DeliveryBindingEntry? Delivery = null,
-    FileStoreBindingEntry? Files = null)
+    FileStoreBindingEntry? Files = null,
+    SandboxBindingEntry? Sandboxes = null,
+    IReadOnlyDictionary<string, AgentSandboxBindingEntry>? AgentSandboxes = null)
 {
     public string? ProviderValue(string provider, string key)
     {
@@ -211,6 +274,8 @@ public sealed record OrgBindingsConfig(
         Skills ?? new Dictionary<string, SkillBindingEntry>(StringComparer.Ordinal);
     public IReadOnlyDictionary<string, CompactionBindingEntry> AgentCompactionBindings =>
         AgentCompactions ?? new Dictionary<string, CompactionBindingEntry>(StringComparer.Ordinal);
+    public IReadOnlyDictionary<string, AgentSandboxBindingEntry> AgentSandboxBindings =>
+        AgentSandboxes ?? new Dictionary<string, AgentSandboxBindingEntry>(StringComparer.Ordinal);
 }
 
 public sealed class OrgBindingsValidationException(string message) : Exception(message);
@@ -262,9 +327,17 @@ public static class OrgBindingsLoader
         var deliveryTargets = new Dictionary<string, DeliveryTargetEntry>(StringComparer.Ordinal);
         CompactionBindingEntry? threadCompaction = null;
         CopilotBindingEntry? copilotBinding = null;
+        SandboxBindingEntry? sandboxBinding = null;
+        var sandboxProfiles = new Dictionary<string, SandboxProfileEntry>(StringComparer.Ordinal);
+        var sandboxProfileEnvs = new Dictionary<string, Dictionary<string, string>>(StringComparer.Ordinal);
+        var sandboxProfileSeeds = new Dictionary<string, List<SandboxSeedFileEntry>>(StringComparer.Ordinal);
+        var sandboxProfileCreds = new Dictionary<string, List<SandboxCredentialRuleEntry>>(StringComparer.Ordinal);
+        var sandboxProfileIdentities = new Dictionary<string, SandboxCloudIdentityEntry>(StringComparer.Ordinal);
+        var agentSandboxes = new Dictionary<string, AgentSandboxBindingEntry>(StringComparer.Ordinal);
         var tunables = new Dictionary<string, double>(StringComparer.Ordinal);
 
         string section = "";
+        bool sectionIsArrayTable = false;
         var currentProps = new Dictionary<string, string>(StringComparer.Ordinal);
         var currentRawProps = new Dictionary<string, string>(StringComparer.Ordinal);
 
@@ -530,6 +603,67 @@ public static class OrgBindingsLoader
                     UseLoggedInUser: useLoggedIn,
                     CliPath: currentProps.GetValueOrDefault("cli_path"));
             }
+            else if (section == "sandboxes")
+            {
+                sandboxBinding = ParseSandboxesSection(currentRawProps, currentProps);
+            }
+            else if (section.StartsWith("sandboxes.profiles.", StringComparison.Ordinal))
+            {
+                var rest = section["sandboxes.profiles.".Length..];
+                if (rest.EndsWith(".env", StringComparison.Ordinal))
+                {
+                    var profileName = Unquote(rest[..^".env".Length]);
+                    if (!sandboxProfileEnvs.TryGetValue(profileName, out var envMap))
+                        sandboxProfileEnvs[profileName] = envMap = new Dictionary<string, string>(StringComparer.Ordinal);
+                    foreach (var (ek, ev) in currentProps) envMap[ek] = ev;
+                }
+                else if (rest.EndsWith(".seed_files", StringComparison.Ordinal))
+                {
+                    if (!sectionIsArrayTable)
+                        throw new OrgBindingsValidationException($"[{section}] must be an array of tables (use [[{section}]]).");
+                    var profileName = Unquote(rest[..^".seed_files".Length]);
+                    if (!sandboxProfileSeeds.TryGetValue(profileName, out var seeds))
+                        sandboxProfileSeeds[profileName] = seeds = [];
+                    seeds.Add(ParseSandboxSeedFile(profileName, currentRawProps, currentProps));
+                }
+                else if (rest.EndsWith(".credentials", StringComparison.Ordinal))
+                {
+                    if (!sectionIsArrayTable)
+                        throw new OrgBindingsValidationException($"[{section}] must be an array of tables (use [[{section}]]).");
+                    var profileName = Unquote(rest[..^".credentials".Length]);
+                    if (!sandboxProfileCreds.TryGetValue(profileName, out var creds))
+                        sandboxProfileCreds[profileName] = creds = [];
+                    creds.Add(ParseSandboxCredentialRule(profileName, currentRawProps, currentProps, Expand));
+                }
+                else if (rest.EndsWith(".cloud_identity", StringComparison.Ordinal))
+                {
+                    var profileName = Unquote(rest[..^".cloud_identity".Length]);
+                    sandboxProfileIdentities[profileName] = ParseSandboxCloudIdentity(profileName, currentRawProps, currentProps);
+                }
+                else
+                {
+                    var profileName = Unquote(rest);
+                    var parsedProfile = ParseSandboxProfileSection(profileName, currentRawProps, currentProps, Expand);
+                    sandboxProfiles[profileName] = parsedProfile;
+                    if (parsedProfile.Env is { Count: > 0 })
+                    {
+                        if (!sandboxProfileEnvs.TryGetValue(profileName, out var envMap))
+                            sandboxProfileEnvs[profileName] = envMap = new Dictionary<string, string>(StringComparer.Ordinal);
+                        foreach (var (ek, ev) in parsedProfile.Env) envMap[ek] = ev;
+                    }
+                }
+            }
+            else if (section.StartsWith("agents.", StringComparison.Ordinal) && !section.EndsWith(".compaction", StringComparison.Ordinal))
+            {
+                var agentKey = Unquote(section["agents.".Length..]);
+                if (currentProps.TryGetValue("sandbox_profile", out var profileName))
+                {
+                    var trimmed = profileName.Trim();
+                    if (string.IsNullOrWhiteSpace(trimmed))
+                        throw new OrgBindingsValidationException($"[agents.{agentKey}].sandbox_profile cannot be empty.");
+                    agentSandboxes[agentKey] = new AgentSandboxBindingEntry(SandboxProfile: trimmed);
+                }
+            }
             currentProps.Clear();
             currentRawProps.Clear();
         }
@@ -539,10 +673,19 @@ public static class OrgBindingsLoader
             var line = StripComment(rawLine).Trim();
             if (line.Length == 0) continue;
 
+            if (line.StartsWith("[[", StringComparison.Ordinal) && line.EndsWith("]]", StringComparison.Ordinal))
+            {
+                FlushSection();
+                section = line[2..^2].Trim();
+                sectionIsArrayTable = true;
+                continue;
+            }
+
             if (line.StartsWith('[') && line.EndsWith(']'))
             {
                 FlushSection();
                 section = line[1..^1].Trim();
+                sectionIsArrayTable = false;
                 continue;
             }
 
@@ -551,7 +694,7 @@ public static class OrgBindingsLoader
             var key = Unquote(line[..eq].Trim());
             var val = line[(eq + 1)..].Trim();
 
-            if (IsProviderSection(section))
+            if (!sectionIsArrayTable && IsProviderSection(section))
             {
                 if (!providerSections.TryGetValue(section, out var bag))
                 {
@@ -574,6 +717,42 @@ public static class OrgBindingsLoader
         if (deliveryTargets.Count > 0)
             deliveryBinding = (deliveryBinding ?? new DeliveryBindingEntry()) with { Targets = deliveryTargets };
 
+        if (sandboxBinding is not null || sandboxProfiles.Count > 0 || sandboxProfileEnvs.Count > 0
+            || sandboxProfileSeeds.Count > 0 || sandboxProfileCreds.Count > 0 || sandboxProfileIdentities.Count > 0)
+        {
+            var allProfileNames = new HashSet<string>(sandboxProfiles.Keys, StringComparer.Ordinal);
+            allProfileNames.UnionWith(sandboxProfileEnvs.Keys);
+            allProfileNames.UnionWith(sandboxProfileSeeds.Keys);
+            allProfileNames.UnionWith(sandboxProfileCreds.Keys);
+            allProfileNames.UnionWith(sandboxProfileIdentities.Keys);
+
+            var mergedProfiles = new Dictionary<string, SandboxProfileEntry>(StringComparer.Ordinal);
+            foreach (var pname in allProfileNames)
+            {
+                var baseProfile = sandboxProfiles.TryGetValue(pname, out var p) ? p : new SandboxProfileEntry(pname);
+                var mergedEnv = sandboxProfileEnvs.TryGetValue(pname, out var envMap) && envMap.Count > 0
+                    ? (IReadOnlyDictionary<string, string>)envMap
+                    : baseProfile.Env;
+                var mergedSeeds = sandboxProfileSeeds.TryGetValue(pname, out var seeds) && seeds.Count > 0
+                    ? (IReadOnlyList<SandboxSeedFileEntry>)seeds
+                    : baseProfile.SeedFiles;
+                var mergedCreds = sandboxProfileCreds.TryGetValue(pname, out var creds) && creds.Count > 0
+                    ? (IReadOnlyList<SandboxCredentialRuleEntry>)creds
+                    : baseProfile.Credentials;
+                var mergedId = sandboxProfileIdentities.TryGetValue(pname, out var cid) ? cid : baseProfile.CloudIdentity;
+                mergedProfiles[pname] = baseProfile with
+                {
+                    Env = mergedEnv,
+                    SeedFiles = mergedSeeds,
+                    Credentials = mergedCreds,
+                    CloudIdentity = mergedId
+                };
+            }
+            sandboxBinding = (sandboxBinding ?? new SandboxBindingEntry()) with { Profiles = mergedProfiles };
+        }
+
+        ValidateSandboxBindings(sandboxBinding, agentSandboxes);
+
         var providers = new Dictionary<string, IReadOnlyDictionary<string, string>>(StringComparer.OrdinalIgnoreCase);
         foreach (var (name, bag) in providerSections)
             providers[name] = bag;
@@ -587,7 +766,9 @@ public static class OrgBindingsLoader
             serverBinding,
             ingressBinding,
             deliveryBinding,
-            fileBinding);
+            fileBinding,
+            sandboxBinding,
+            agentSandboxes.Count > 0 ? agentSandboxes : null);
     }
 
     private static readonly string[] IngressKeys =
@@ -802,7 +983,287 @@ public static class OrgBindingsLoader
     private static bool IsProviderSection(string section) =>
         section.Length > 0
         && !section.Contains('.', StringComparison.Ordinal)
-        && section is not ("tunables" or "threads" or "actors" or "files" or "checkpointer" or "telemetry" or "shadow" or "copilot" or "server" or "ingress" or "delivery");
+        && section is not ("tunables" or "threads" or "actors" or "files" or "checkpointer" or "telemetry" or "shadow" or "copilot" or "server" or "ingress" or "delivery" or "sandboxes" or "agents");
+
+    private static SandboxBindingEntry ParseSandboxesSection(
+        Dictionary<string, string> raw,
+        Dictionary<string, string> expanded)
+    {
+        var backend = expanded.GetValueOrDefault("backend", "local_dir").Trim();
+        if (string.IsNullOrWhiteSpace(backend))
+            throw new OrgBindingsValidationException("[sandboxes].backend cannot be empty.");
+
+        double idleTtl = 30.0;
+        if (raw.TryGetValue("idle_ttl_minutes", out var rawIdle))
+        {
+            var trimmedIdle = rawIdle.Trim();
+            if (trimmedIdle.StartsWith('"') || trimmedIdle.StartsWith('\'')
+                || !double.TryParse(trimmedIdle, NumberStyles.Float, CultureInfo.InvariantCulture, out idleTtl)
+                || !double.IsFinite(idleTtl) || idleTtl <= 0)
+                throw new OrgBindingsValidationException($"[sandboxes].idle_ttl_minutes must be a finite number > 0 (got '{rawIdle}').");
+        }
+
+        bool snapshotOnIdle = true;
+        if (raw.TryGetValue("snapshot_on_idle", out var rawSnap))
+        {
+            snapshotOnIdle = rawSnap.Trim() switch
+            {
+                "true" => true,
+                "false" => false,
+                _ => throw new OrgBindingsValidationException($"[sandboxes].snapshot_on_idle must be true or false (got '{rawSnap}').")
+            };
+        }
+
+        var archive = expanded.GetValueOrDefault("workspace_archive", "none").Trim().ToLowerInvariant();
+        if (archive is not ("none" or "filestore"))
+            throw new OrgBindingsValidationException($"[sandboxes].workspace_archive must be \"none\" or \"filestore\" (got '{archive}').");
+
+        return new SandboxBindingEntry(
+            Backend: backend,
+            RootDir: expanded.GetValueOrDefault("root_dir") ?? expanded.GetValueOrDefault("path"),
+            IdleTtlMinutes: idleTtl,
+            SnapshotOnIdle: snapshotOnIdle,
+            WorkspaceArchive: archive,
+            ContainerCli: expanded.GetValueOrDefault("container_cli"),
+            Options: new Dictionary<string, string>(expanded, StringComparer.Ordinal));
+    }
+
+    private static SandboxProfileEntry ParseSandboxProfileSection(
+        string profileName,
+        Dictionary<string, string> raw,
+        Dictionary<string, string> expanded,
+        Func<string, string> expand)
+    {
+        double cpu = 2.0;
+        if (raw.TryGetValue("cpu", out var rawCpu))
+        {
+            var trimmedCpu = rawCpu.Trim();
+            if (trimmedCpu.StartsWith('"') || trimmedCpu.StartsWith('\'')
+                || !double.TryParse(trimmedCpu, NumberStyles.Float, CultureInfo.InvariantCulture, out cpu)
+                || !double.IsFinite(cpu) || cpu <= 0)
+                throw new OrgBindingsValidationException($"[sandboxes.profiles.{profileName}].cpu must be a finite number > 0 (got '{rawCpu}').");
+        }
+
+        int memMb = 2048;
+        if (raw.TryGetValue("memory_mb", out var rawMem))
+        {
+            if (!int.TryParse(rawMem, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out memMb) || memMb <= 0)
+                throw new OrgBindingsValidationException($"[sandboxes.profiles.{profileName}].memory_mb must be an integer > 0 (got '{rawMem}').");
+        }
+
+        int diskMb = 10240;
+        if (raw.TryGetValue("disk_mb", out var rawDisk))
+        {
+            if (!int.TryParse(rawDisk, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out diskMb) || diskMb <= 0)
+                throw new OrgBindingsValidationException($"[sandboxes.profiles.{profileName}].disk_mb must be an integer > 0 (got '{rawDisk}').");
+        }
+
+        bool persistToolchains = true;
+        if (raw.TryGetValue("persist_user_toolchains", out var rawToolchains))
+        {
+            persistToolchains = rawToolchains.Trim() switch
+            {
+                "true" => true,
+                "false" => false,
+                _ => throw new OrgBindingsValidationException($"[sandboxes.profiles.{profileName}].persist_user_toolchains must be true or false (got '{rawToolchains}').")
+            };
+        }
+
+        var egress = expanded.GetValueOrDefault("egress", "deny_all").Trim().ToLowerInvariant();
+        if (egress is not ("deny_all" or "proxy_only" or "allow_all"))
+            throw new OrgBindingsValidationException(
+                $"[sandboxes.profiles.{profileName}].egress must be \"deny_all\", \"proxy_only\", or \"allow_all\" (got '{egress}').");
+
+        IReadOnlyList<string>? allowedHosts = null;
+        if (raw.TryGetValue("allowed_hosts", out var rawHosts))
+        {
+            var trimmedHosts = rawHosts.Trim();
+            if (!trimmedHosts.StartsWith('[') || !trimmedHosts.EndsWith(']'))
+                throw new OrgBindingsValidationException($"[sandboxes.profiles.{profileName}].allowed_hosts must be an array of host strings.");
+            var parsedHosts = ParseStringArray(trimmedHosts, expand);
+            if (parsedHosts.Any(string.IsNullOrWhiteSpace))
+                throw new OrgBindingsValidationException($"[sandboxes.profiles.{profileName}].allowed_hosts cannot contain blank host entries.");
+            allowedHosts = parsedHosts;
+        }
+
+        var env = new Dictionary<string, string>(StringComparer.Ordinal);
+        if (raw.TryGetValue("env", out var rawEnvInline) && rawEnvInline.TrimStart().StartsWith('{'))
+        {
+            foreach (var (ek, ev) in ParseInlineStringTable(rawEnvInline, expand))
+                env[ek] = ev;
+        }
+        foreach (var (pk, pv) in expanded)
+        {
+            if (pk.StartsWith("env.", StringComparison.Ordinal))
+                env[pk["env.".Length..]] = pv;
+        }
+
+        var workdir = expanded.GetValueOrDefault("workdir", "/workspace").Trim();
+        if (string.IsNullOrWhiteSpace(workdir))
+            workdir = "/workspace";
+
+        return new SandboxProfileEntry(
+            Name: profileName,
+            Image: expanded.GetValueOrDefault("image"),
+            DevcontainerPath: expanded.GetValueOrDefault("devcontainer"),
+            SetupScript: expanded.GetValueOrDefault("setup_script"),
+            Workdir: workdir,
+            PersistUserToolchains: persistToolchains,
+            Cpu: cpu,
+            MemoryMb: memMb,
+            DiskMb: diskMb,
+            Egress: egress,
+            AllowedHosts: allowedHosts,
+            Env: env.Count > 0 ? env : null,
+            Options: new Dictionary<string, string>(expanded, StringComparer.Ordinal));
+    }
+
+    private static SandboxSeedFileEntry ParseSandboxSeedFile(
+        string profileName,
+        Dictionary<string, string> raw,
+        Dictionary<string, string> expanded)
+    {
+        var src = expanded.GetValueOrDefault("src");
+        var scope = expanded.GetValueOrDefault("file_store_scope");
+        var fileId = expanded.GetValueOrDefault("file_id");
+        if (string.IsNullOrWhiteSpace(src) && string.IsNullOrWhiteSpace(scope))
+            throw new OrgBindingsValidationException(
+                $"[[sandboxes.profiles.{profileName}.seed_files]] requires either 'src' or 'file_store_scope'.");
+
+        var dest = expanded.GetValueOrDefault("dest", "/workspace").Trim();
+        if (string.IsNullOrWhiteSpace(dest))
+            throw new OrgBindingsValidationException(
+                $"[[sandboxes.profiles.{profileName}.seed_files]].dest cannot be empty.");
+
+        bool readOnly = false;
+        if (raw.TryGetValue("readonly", out var rawRo))
+        {
+            readOnly = rawRo.Trim() switch
+            {
+                "true" => true,
+                "false" => false,
+                _ => throw new OrgBindingsValidationException(
+                    $"[[sandboxes.profiles.{profileName}.seed_files]].readonly must be true or false (got '{rawRo}').")
+            };
+        }
+
+        return new SandboxSeedFileEntry(src, scope, fileId, dest, readOnly);
+    }
+
+    private static SandboxCredentialRuleEntry ParseSandboxCredentialRule(
+        string profileName,
+        Dictionary<string, string> raw,
+        Dictionary<string, string> expanded,
+        Func<string, string> expand)
+    {
+        var name = expanded.GetValueOrDefault("name", "").Trim();
+        if (string.IsNullOrWhiteSpace(name))
+            throw new OrgBindingsValidationException(
+                $"[[sandboxes.profiles.{profileName}.credentials]].name is required.");
+
+        var hosts = raw.TryGetValue("hosts", out var rawHosts)
+            ? ParseStringArray(rawHosts, expand).Where(h => !string.IsNullOrWhiteSpace(h)).ToList()
+            : new List<string>();
+        if (hosts.Count == 0)
+            throw new OrgBindingsValidationException(
+                $"[[sandboxes.profiles.{profileName}.credentials]] '{name}' requires at least one entry in 'hosts'.");
+
+        var header = expanded.GetValueOrDefault("header", "Authorization").Trim();
+        if (string.IsNullOrWhiteSpace(header))
+            throw new OrgBindingsValidationException(
+                $"[[sandboxes.profiles.{profileName}.credentials]] '{name}'.header cannot be empty.");
+
+        var scheme = expanded.GetValueOrDefault("scheme", "Bearer").Trim();
+        var secretEnv = expanded.GetValueOrDefault("secret_env")?.Trim();
+        var secretValue = expanded.GetValueOrDefault("secret_value");
+        if (string.IsNullOrWhiteSpace(secretEnv) && string.IsNullOrEmpty(secretValue))
+            throw new OrgBindingsValidationException(
+                $"[[sandboxes.profiles.{profileName}.credentials]] '{name}' requires 'secret_env' (or 'secret_value').");
+
+        return new SandboxCredentialRuleEntry(name, hosts, header, scheme, secretEnv, secretValue);
+    }
+
+    private static SandboxCloudIdentityEntry ParseSandboxCloudIdentity(
+        string profileName,
+        Dictionary<string, string> raw,
+        Dictionary<string, string> expanded)
+    {
+        int ttl = 600;
+        if (raw.TryGetValue("token_ttl_sec", out var rawTtl))
+        {
+            if (!int.TryParse(rawTtl, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out ttl) || ttl < 60 || ttl > 43200)
+                throw new OrgBindingsValidationException(
+                    $"[sandboxes.profiles.{profileName}.cloud_identity].token_ttl_sec must be in [60, 43200] (got '{rawTtl}').");
+        }
+        return new SandboxCloudIdentityEntry(
+            AwsRoleArn: expanded.GetValueOrDefault("aws_role_arn"),
+            AwsRegion: expanded.GetValueOrDefault("aws_region"),
+            AwsStsEndpoint: expanded.GetValueOrDefault("aws_sts_endpoint"),
+            AzureManagedIdentityClientId: expanded.GetValueOrDefault("azure_managed_identity_client_id"),
+            AzureTenantId: expanded.GetValueOrDefault("azure_tenant_id"),
+            AzureTokenEndpoint: expanded.GetValueOrDefault("azure_token_endpoint"),
+            GcpServiceAccount: expanded.GetValueOrDefault("gcp_service_account"),
+            GcpTokenEndpoint: expanded.GetValueOrDefault("gcp_token_endpoint"),
+            TokenTtlSeconds: ttl);
+    }
+
+    private static void ValidateSandboxBindings(
+        SandboxBindingEntry? sandboxes,
+        Dictionary<string, AgentSandboxBindingEntry> agentSandboxes)
+    {
+        if (agentSandboxes.Count == 0) return;
+        var profiles = sandboxes?.ProfileMap;
+        foreach (var (agentName, binding) in agentSandboxes)
+        {
+            if (string.IsNullOrWhiteSpace(binding.SandboxProfile)) continue;
+            if (profiles is null || !profiles.ContainsKey(binding.SandboxProfile))
+                throw new OrgBindingsValidationException(
+                    $"[agents.{agentName}].sandbox_profile '{binding.SandboxProfile}' is not defined under [sandboxes.profiles.*].");
+        }
+    }
+
+    private static Dictionary<string, string> ParseInlineStringTable(string raw, Func<string, string> expand)
+    {
+        var result = new Dictionary<string, string>(StringComparer.Ordinal);
+        var s = raw.Trim();
+        if (s.StartsWith('{') && s.EndsWith('}')) s = s[1..^1];
+        int i = 0;
+        while (i < s.Length)
+        {
+            while (i < s.Length && (char.IsWhiteSpace(s[i]) || s[i] == ',')) i++;
+            if (i >= s.Length) break;
+            int kStart = i;
+            if (s[i] is '"' or '\'')
+            {
+                char q = s[i++];
+                while (i < s.Length && s[i] != q) { if (q == '"' && s[i] == '\\') i++; i++; }
+                if (i < s.Length) i++;
+            }
+            else
+            {
+                while (i < s.Length && s[i] != '=' && !char.IsWhiteSpace(s[i])) i++;
+            }
+            var k = Unquote(s[kStart..i].Trim());
+            while (i < s.Length && char.IsWhiteSpace(s[i])) i++;
+            if (i >= s.Length || s[i] != '=') break;
+            i++;
+            while (i < s.Length && char.IsWhiteSpace(s[i])) i++;
+            int vStart = i;
+            if (i < s.Length && s[i] is '"' or '\'')
+            {
+                char q = s[i++];
+                while (i < s.Length && s[i] != q) { if (q == '"' && s[i] == '\\') i++; i++; }
+                if (i < s.Length) i++;
+            }
+            else
+            {
+                while (i < s.Length && s[i] != ',' && !char.IsWhiteSpace(s[i])) i++;
+            }
+            var v = expand(Unquote(s[vStart..i].Trim()));
+            if (!string.IsNullOrEmpty(k)) result[k] = v;
+        }
+        return result;
+    }
 
     private static string ExpandEnvVars(
         string value, IReadOnlyDictionary<string, string>? fallbackEnv, IReadOnlySet<string>? blockedEnvironmentVariables)

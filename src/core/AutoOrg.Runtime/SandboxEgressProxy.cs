@@ -1,0 +1,538 @@
+using System.Collections.Concurrent;
+using System.Net;
+using System.Net.Http.Headers;
+using System.Net.Sockets;
+using System.Security.Cryptography;
+using System.Text;
+using AutoOrg.Core;
+
+namespace AutoOrg.Runtime;
+
+public sealed record EgressProxyLease(
+    string Token,
+    string AgentName,
+    string ThreadKey,
+    SandboxProfileEntry Profile);
+
+/// <summary>
+/// Host-side Zero-Secret Egress Credential Proxy for agent sandboxes.
+/// - Authenticates every request via per-sandbox lease token (`Proxy-Authorization: Basic base64("aorg:<token>")`).
+/// - Enforces profile `egress` policy (`deny_all` | `proxy_only` | `allow_all`) and `allowed_hosts`.
+/// - Injects configured `credentials` headers on the wire using host-only secrets (secrets NEVER enter sandbox env).
+/// - Supports both HTTP forward proxying and HTTPS `CONNECT` tunneling (plus `/_aorg_cred/<rule>/...` gateway).
+/// </summary>
+public sealed class SandboxEgressProxy : IAsyncDisposable
+{
+    private readonly TcpListener _listener;
+    private readonly CancellationTokenSource _cts = new();
+    private readonly ConcurrentDictionary<string, EgressProxyLease> _leases = new(StringComparer.Ordinal);
+    private readonly HttpClient _upstreamClient;
+    private readonly Action<SandboxAuditEvent>? _onAudit;
+    private readonly Task _acceptLoop;
+
+    public int Port { get; }
+    public string BindHost { get; }
+
+    public SandboxEgressProxy(
+        IPAddress? bindAddress = null,
+        int port = 0,
+        Action<SandboxAuditEvent>? onAudit = null,
+        HttpMessageHandler? upstreamHandler = null)
+    {
+        var addr = bindAddress ?? IPAddress.Loopback;
+        BindHost = addr.Equals(IPAddress.Any) ? "127.0.0.1" : addr.ToString();
+        _onAudit = onAudit;
+        _upstreamClient = upstreamHandler is not null
+            ? new HttpClient(upstreamHandler, disposeHandler: false)
+            : new HttpClient(new SocketsHttpHandler { AllowAutoRedirect = false, PooledConnectionLifetime = TimeSpan.FromMinutes(2) });
+        _upstreamClient.Timeout = TimeSpan.FromSeconds(60);
+
+        _listener = new TcpListener(addr, port);
+        _listener.Start();
+        Port = ((IPEndPoint)_listener.LocalEndpoint).Port;
+        _acceptLoop = Task.Run(AcceptLoopAsync);
+    }
+
+    public string RegisterLease(string agentName, string threadKey, SandboxProfileEntry profile)
+    {
+        var token = "aorg_px_" + Convert.ToHexString(RandomNumberGenerator.GetBytes(20)).ToLowerInvariant();
+        _leases[token] = new EgressProxyLease(token, agentName, threadKey, profile);
+        return token;
+    }
+
+    public bool RevokeLease(string token) => _leases.TryRemove(token, out _);
+
+    public string BuildProxyUrl(string token, string? hostOverride = null)
+        => $"http://aorg:{token}@{hostOverride ?? BindHost}:{Port}";
+
+    public string BuildGatewayUrl(string ruleName, string? hostOverride = null)
+        => $"http://{hostOverride ?? BindHost}:{Port}/_aorg_gateway/{Uri.EscapeDataString(ruleName)}";
+
+    private async Task AcceptLoopAsync()
+    {
+        while (!_cts.IsCancellationRequested)
+        {
+            TcpClient client;
+            try
+            {
+                client = await _listener.AcceptTcpClientAsync(_cts.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) { break; }
+            catch (ObjectDisposedException) { break; }
+            catch { continue; }
+
+            _ = Task.Run(() => HandleClientAsync(client), _cts.Token);
+        }
+    }
+
+    private async Task HandleClientAsync(TcpClient client)
+    {
+        using (client)
+        {
+            client.ReceiveTimeout = 30_000;
+            client.SendTimeout = 30_000;
+            await using var stream = client.GetStream();
+            var (req, parseErrorCode, parseErrorMessage) = await ReadHttpRequestHeadAsync(stream, _cts.Token).ConfigureAwait(false);
+            if (parseErrorCode is int errCode)
+            {
+                await WriteSimpleResponseAsync(stream, errCode, parseErrorMessage ?? "Bad Request",
+                    parseErrorMessage ?? "Invalid proxy request.", "", _cts.Token).ConfigureAwait(false);
+                return;
+            }
+            if (req is null) return;
+
+            var lease = Authenticate(req.Headers);
+            if (lease is null)
+            {
+                await WriteSimpleResponseAsync(stream, 407, "Proxy Authentication Required",
+                    "Missing or revoked AutoOrg sandbox proxy lease token.",
+                    "Proxy-Authenticate: Basic realm=\"AutoOrgSandbox\"\r\n", _cts.Token).ConfigureAwait(false);
+                return;
+            }
+
+            if (string.Equals(req.Method, "CONNECT", StringComparison.OrdinalIgnoreCase))
+            {
+                await HandleConnectAsync(stream, client, lease, req.Target, _cts.Token).ConfigureAwait(false);
+                return;
+            }
+
+            if (req.Target.StartsWith("/_aorg_gateway/", StringComparison.Ordinal))
+            {
+                await HandleCredentialGatewayAsync(stream, lease, req, _cts.Token).ConfigureAwait(false);
+                return;
+            }
+
+            await HandleHttpForwardAsync(stream, lease, req, _cts.Token).ConfigureAwait(false);
+        }
+    }
+
+    public static bool TryParseConnectAuthority(string authority, out string host, out int port)
+    {
+        host = "";
+        port = 443;
+        if (string.IsNullOrWhiteSpace(authority)) return false;
+        var s = authority.Trim();
+        if (s.StartsWith('['))
+        {
+            var close = s.IndexOf(']');
+            if (close <= 1) return false;
+            host = s[1..close];
+            if (close + 1 < s.Length)
+            {
+                if (s[close + 1] != ':' || !int.TryParse(s[(close + 2)..], out port) || port is < 1 or > 65535)
+                    return false;
+            }
+            return true;
+        }
+        var colon = s.LastIndexOf(':');
+        if (colon > 0 && s.IndexOf(':') == colon)
+        {
+            host = s[..colon];
+            if (!int.TryParse(s[(colon + 1)..], out port) || port is < 1 or > 65535)
+                return false;
+            return !string.IsNullOrWhiteSpace(host);
+        }
+        host = s;
+        return !string.IsNullOrWhiteSpace(host);
+    }
+
+    private async Task HandleConnectAsync(NetworkStream clientStream, TcpClient client, EgressProxyLease lease, string authority, CancellationToken ct)
+    {
+        if (!TryParseConnectAuthority(authority, out var host, out var port))
+        {
+            await WriteSimpleResponseAsync(clientStream, 400, "Bad Request", $"Malformed CONNECT authority '{authority}'.", "", ct).ConfigureAwait(false);
+            return;
+        }
+
+        if (!IsHostAllowed(lease.Profile, host, port))
+        {
+            EmitAudit("egress_deny", lease, $"CONNECT denied to {host}:{port} (egress={lease.Profile.Egress})",
+                new Dictionary<string, string> { ["host"] = host, ["port"] = port.ToString(), ["method"] = "CONNECT" });
+            await WriteSimpleResponseAsync(clientStream, 403, "Forbidden",
+                $"AutoOrg sandbox egress policy denied host '{host}'.", "", ct).ConfigureAwait(false);
+            return;
+        }
+
+        EmitAudit("egress_allow", lease, $"CONNECT allowed to {host}:{port}",
+            new Dictionary<string, string> { ["host"] = host, ["port"] = port.ToString(), ["method"] = "CONNECT" });
+
+        using var upstream = new TcpClient();
+        try
+        {
+            await upstream.ConnectAsync(host, port, ct).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            await WriteSimpleResponseAsync(clientStream, 502, "Bad Gateway", $"Upstream connect failed: {ex.Message}", "", ct).ConfigureAwait(false);
+            return;
+        }
+
+        var established = Encoding.ASCII.GetBytes("HTTP/1.1 200 Connection Established\r\n\r\n");
+        await clientStream.WriteAsync(established, ct).ConfigureAwait(false);
+        await using var upStream = upstream.GetStream();
+
+        async Task PipeHalfCloseAsync(NetworkStream src, NetworkStream dst, TcpClient dstTcp)
+        {
+            try
+            {
+                await src.CopyToAsync(dst, ct).ConfigureAwait(false);
+            }
+            catch { }
+            finally
+            {
+                try { dstTcp.Client.Shutdown(SocketShutdown.Send); } catch { }
+            }
+        }
+
+        var c2u = PipeHalfCloseAsync(clientStream, upStream, upstream);
+        var u2c = PipeHalfCloseAsync(upStream, clientStream, client);
+        await Task.WhenAll(c2u, u2c).ConfigureAwait(false);
+    }
+
+    private async Task HandleCredentialGatewayAsync(NetworkStream clientStream, EgressProxyLease lease, ParsedProxyRequest req, CancellationToken ct)
+    {
+        // Route: /_aorg_gateway/<ruleName>[/<upstreamPath>[?query]]
+        var rest = req.Target["/_aorg_gateway/".Length..];
+        var slash = rest.IndexOf('/');
+        var ruleName = Uri.UnescapeDataString(slash >= 0 ? rest[..slash] : rest);
+        var upstreamPath = slash >= 0 ? rest[slash..] : "/";
+
+        var rule = lease.Profile.Credentials?.FirstOrDefault(c => string.Equals(c.Name, ruleName, StringComparison.OrdinalIgnoreCase));
+        if (rule is null)
+        {
+            EmitAudit("egress_deny", lease, $"Gateway denied unknown credential rule '{ruleName}'",
+                new Dictionary<string, string> { ["rule"] = ruleName, ["method"] = req.Method });
+            await WriteSimpleResponseAsync(clientStream, 403, "Forbidden",
+                $"Credential gateway rule '{ruleName}' is not authorized for this sandbox.", "", ct).ConfigureAwait(false);
+            return;
+        }
+
+        // Resolve target host (default rule.Hosts[0], or X-Aorg-Target-Host validated strictly against rule.Hosts)
+        var requestedHost = req.Headers.TryGetValue("X-Aorg-Target-Host", out var th) && !string.IsNullOrWhiteSpace(th)
+            ? th.Trim()
+            : rule.Hosts[0].Trim();
+        if (requestedHost.StartsWith("*.", StringComparison.Ordinal))
+        {
+            await WriteSimpleResponseAsync(clientStream, 400, "Bad Request",
+                "Wildcard credential rule requires an explicit X-Aorg-Target-Host header.", "", ct).ConfigureAwait(false);
+            return;
+        }
+        var targetScheme = req.Headers.TryGetValue("X-Aorg-Target-Scheme", out var ts) && string.Equals(ts.Trim(), "http", StringComparison.OrdinalIgnoreCase)
+            ? "http"
+            : "https";
+        if (!Uri.TryCreate($"{targetScheme}://{requestedHost}{upstreamPath}", UriKind.Absolute, out var targetUri))
+        {
+            await WriteSimpleResponseAsync(clientStream, 400, "Bad Request", $"Invalid gateway upstream URI for host '{requestedHost}'.", "", ct).ConfigureAwait(false);
+            return;
+        }
+
+        if (!rule.Hosts.Any(p => HostMatches(p, targetUri.Host, targetUri.Port)) || !IsHostAllowed(lease.Profile, targetUri.Host, targetUri.Port))
+        {
+            EmitAudit("egress_deny", lease, $"Gateway denied host '{targetUri.Host}:{targetUri.Port}' for rule '{rule.Name}'",
+                new Dictionary<string, string> { ["host"] = targetUri.Host, ["rule"] = rule.Name, ["method"] = req.Method });
+            await WriteSimpleResponseAsync(clientStream, 403, "Forbidden",
+                $"Host '{targetUri.Host}' is not permitted by credential rule '{rule.Name}'.", "", ct).ConfigureAwait(false);
+            return;
+        }
+
+        var gatewayReq = req with { Target = targetUri.ToString() };
+        await HandleHttpForwardAsync(clientStream, lease, gatewayReq, ct).ConfigureAwait(false);
+    }
+
+    private async Task HandleHttpForwardAsync(NetworkStream clientStream, EgressProxyLease lease, ParsedProxyRequest req, CancellationToken ct)
+    {
+        if (!Uri.TryCreate(req.Target, UriKind.Absolute, out var targetUri)
+            || (targetUri.Scheme != "http" && targetUri.Scheme != "https"))
+        {
+            await WriteSimpleResponseAsync(clientStream, 400, "Bad Request",
+                $"Expected absolute HTTP/HTTPS URI (got '{req.Target}').", "", ct).ConfigureAwait(false);
+            return;
+        }
+
+        if (!IsHostAllowed(lease.Profile, targetUri.Host, targetUri.Port))
+        {
+            EmitAudit("egress_deny", lease, $"{req.Method} denied to {targetUri.Host}:{targetUri.Port}",
+                new Dictionary<string, string> { ["host"] = targetUri.Host, ["port"] = targetUri.Port.ToString(), ["method"] = req.Method });
+            await WriteSimpleResponseAsync(clientStream, 403, "Forbidden",
+                $"AutoOrg sandbox egress policy denied host '{targetUri.Host}'.", "", ct).ConfigureAwait(false);
+            return;
+        }
+
+        using var outMsg = new HttpRequestMessage(new HttpMethod(req.Method), targetUri);
+        if (req.Body.Length > 0)
+            outMsg.Content = new ByteArrayContent(req.Body);
+
+        foreach (var (hk, hv) in req.Headers)
+        {
+            if (hk.Equals("Proxy-Authorization", StringComparison.OrdinalIgnoreCase)
+                || hk.Equals("Proxy-Connection", StringComparison.OrdinalIgnoreCase)
+                || hk.Equals("Connection", StringComparison.OrdinalIgnoreCase)
+                || hk.Equals("Transfer-Encoding", StringComparison.OrdinalIgnoreCase)
+                || hk.Equals("X-Aorg-Proxy-Token", StringComparison.OrdinalIgnoreCase)
+                || hk.Equals("X-Aorg-Target-Host", StringComparison.OrdinalIgnoreCase)
+                || hk.Equals("X-Aorg-Target-Scheme", StringComparison.OrdinalIgnoreCase)
+                || hk.Equals("Host", StringComparison.OrdinalIgnoreCase)
+                || hk.Equals("Content-Length", StringComparison.OrdinalIgnoreCase))
+                continue;
+
+            if (!outMsg.Headers.TryAddWithoutValidation(hk, hv))
+                outMsg.Content?.Headers.TryAddWithoutValidation(hk, hv);
+        }
+
+        // Inject zero-secret credentials on the wire when host matches a rule.
+        var matchedRule = FindMatchingCredentialRule(lease.Profile, targetUri.Host, targetUri.Port);
+        string? injectedRuleName = null;
+        if (matchedRule is not null)
+        {
+            var secret = ResolveRuleSecret(matchedRule);
+            if (!string.IsNullOrEmpty(secret))
+            {
+                var headerVal = string.IsNullOrWhiteSpace(matchedRule.Scheme)
+                    ? secret
+                    : $"{matchedRule.Scheme} {secret}";
+                outMsg.Headers.Remove(matchedRule.Header);
+                outMsg.Headers.TryAddWithoutValidation(matchedRule.Header, headerVal);
+                injectedRuleName = matchedRule.Name;
+            }
+        }
+
+        EmitAudit("egress_allow", lease,
+            injectedRuleName is not null
+                ? $"{req.Method} {targetUri.Host}:{targetUri.Port} (credential={injectedRuleName})"
+                : $"{req.Method} {targetUri.Host}:{targetUri.Port}",
+            new Dictionary<string, string>
+            {
+                ["host"] = targetUri.Host,
+                ["port"] = targetUri.Port.ToString(),
+                ["method"] = req.Method,
+                ["credential"] = injectedRuleName ?? ""
+            });
+
+        HttpResponseMessage resp;
+        try
+        {
+            resp = await _upstreamClient.SendAsync(outMsg, HttpCompletionOption.ResponseContentRead, ct).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            await WriteSimpleResponseAsync(clientStream, 502, "Bad Gateway", $"Upstream error: {ex.Message}", "", ct).ConfigureAwait(false);
+            return;
+        }
+
+        using (resp)
+        {
+            var respBody = await resp.Content.ReadAsByteArrayAsync(ct).ConfigureAwait(false);
+            var sb = new StringBuilder();
+            sb.Append($"HTTP/1.1 {(int)resp.StatusCode} {resp.ReasonPhrase ?? resp.StatusCode.ToString()}\r\n");
+            foreach (var h in resp.Headers)
+            {
+                if (h.Key.Equals("Transfer-Encoding", StringComparison.OrdinalIgnoreCase)
+                    || h.Key.Equals("Connection", StringComparison.OrdinalIgnoreCase)) continue;
+                sb.Append($"{h.Key}: {string.Join(", ", h.Value)}\r\n");
+            }
+            foreach (var h in resp.Content.Headers)
+            {
+                if (h.Key.Equals("Content-Length", StringComparison.OrdinalIgnoreCase)) continue;
+                sb.Append($"{h.Key}: {string.Join(", ", h.Value)}\r\n");
+            }
+            sb.Append($"Content-Length: {respBody.Length}\r\nConnection: close\r\n\r\n");
+            var headBytes = Encoding.ASCII.GetBytes(sb.ToString());
+            await clientStream.WriteAsync(headBytes, ct).ConfigureAwait(false);
+            if (respBody.Length > 0)
+                await clientStream.WriteAsync(respBody, ct).ConfigureAwait(false);
+        }
+    }
+
+    public static bool IsHostAllowed(SandboxProfileEntry profile, string host, int port)
+    {
+        var policy = profile.Egress.Trim().ToLowerInvariant();
+        if (policy == "allow_all") return true;
+        if (policy == "deny_all") return false;
+
+        var candidates = new List<string>();
+        if (profile.AllowedHosts is { Count: > 0 }) candidates.AddRange(profile.AllowedHosts);
+        if (profile.Credentials is { Count: > 0 })
+            foreach (var c in profile.Credentials)
+                candidates.AddRange(c.Hosts);
+
+        foreach (var pattern in candidates)
+            if (HostMatches(pattern, host, port))
+                return true;
+        return false;
+    }
+
+    public static SandboxCredentialRuleEntry? FindMatchingCredentialRule(SandboxProfileEntry profile, string host, int port)
+    {
+        if (profile.Credentials is null) return null;
+        foreach (var rule in profile.Credentials)
+            foreach (var pattern in rule.Hosts)
+                if (HostMatches(pattern, host, port))
+                    return rule;
+        return null;
+    }
+
+    public static bool HostMatches(string pattern, string host, int port)
+    {
+        var pat = pattern.Trim().ToLowerInvariant();
+        if (string.IsNullOrEmpty(pat)) return false;
+        var h = host.Trim().ToLowerInvariant();
+        var hostPort = $"{h}:{port}";
+        if (pat == hostPort || pat == h) return true;
+        if (pat.StartsWith("*.", StringComparison.Ordinal))
+        {
+            var suffix = pat[1..]; // ".example.com"
+            return h.EndsWith(suffix, StringComparison.Ordinal) && h.Length > suffix.Length;
+        }
+        return false;
+    }
+
+    private static string? ResolveRuleSecret(SandboxCredentialRuleEntry rule)
+    {
+        if (!string.IsNullOrWhiteSpace(rule.SecretEnv))
+        {
+            var fromEnv = Environment.GetEnvironmentVariable(rule.SecretEnv);
+            if (!string.IsNullOrEmpty(fromEnv)) return fromEnv;
+        }
+        return rule.SecretValue;
+    }
+
+    private EgressProxyLease? Authenticate(Dictionary<string, string> headers)
+    {
+        if (headers.TryGetValue("X-Aorg-Proxy-Token", out var directTok) && !string.IsNullOrWhiteSpace(directTok))
+            return _leases.TryGetValue(directTok.Trim(), out var directLease) ? directLease : null;
+
+        var raw = headers.TryGetValue("Proxy-Authorization", out var pa) && !string.IsNullOrWhiteSpace(pa)
+            ? pa
+            : headers.TryGetValue("Authorization", out var auth) ? auth : null;
+        if (string.IsNullOrWhiteSpace(raw))
+            return null;
+        var parts = raw.Trim().Split(' ', 2, StringSplitOptions.RemoveEmptyEntries);
+        if (parts.Length != 2) return null;
+        string? token = null;
+        if (parts[0].Equals("Basic", StringComparison.OrdinalIgnoreCase))
+        {
+            try
+            {
+                var decoded = Encoding.UTF8.GetString(Convert.FromBase64String(parts[1]));
+                var sep = decoded.IndexOf(':');
+                token = sep >= 0 ? decoded[(sep + 1)..] : decoded;
+            }
+            catch { return null; }
+        }
+        else if (parts[0].Equals("Bearer", StringComparison.OrdinalIgnoreCase))
+        {
+            token = parts[1].Trim();
+        }
+        return token is not null && _leases.TryGetValue(token, out var lease) ? lease : null;
+    }
+
+    private void EmitAudit(string kind, EgressProxyLease lease, string summary, Dictionary<string, string> attrs)
+        => _onAudit?.Invoke(new SandboxAuditEvent(DateTimeOffset.UtcNow, kind, lease.AgentName, lease.ThreadKey, summary, attrs));
+
+    public const int MaxProxyBodyBytes = 10 * 1024 * 1024;
+
+    private sealed record ParsedProxyRequest(string Method, string Target, Dictionary<string, string> Headers, byte[] Body);
+
+    private static async Task<(ParsedProxyRequest? Request, int? ErrorCode, string? ErrorMessage)> ReadHttpRequestHeadAsync(NetworkStream stream, CancellationToken ct)
+    {
+        var buf = new List<byte>(1024);
+        var tmp = new byte[1024];
+        int headerEnd = -1;
+        while (headerEnd < 0 && buf.Count < 65536)
+        {
+            int n = await stream.ReadAsync(tmp, ct).ConfigureAwait(false);
+            if (n <= 0) return (null, null, null);
+            for (int i = 0; i < n; i++) buf.Add(tmp[i]);
+            headerEnd = FindHeaderEnd(buf);
+        }
+        if (headerEnd < 0) return (null, 431, "Request Header Fields Too Large");
+
+        var headText = Encoding.ASCII.GetString(buf.GetRange(0, headerEnd).ToArray());
+        var lines = headText.Split("\r\n");
+        if (lines.Length == 0) return (null, 400, "Bad Request");
+        var reqLine = lines[0].Split(' ', 3);
+        if (reqLine.Length < 2) return (null, 400, "Bad Request");
+
+        var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        for (int i = 1; i < lines.Length; i++)
+        {
+            var sep = lines[i].IndexOf(':');
+            if (sep <= 0) continue;
+            headers[lines[i][..sep].Trim()] = lines[i][(sep + 1)..].Trim();
+        }
+
+        if (headers.TryGetValue("Transfer-Encoding", out var te) && te.Contains("chunked", StringComparison.OrdinalIgnoreCase))
+            return (null, 411, "Length Required (chunked Transfer-Encoding is not supported; supply Content-Length)");
+
+        long contentLength = 0;
+        if (headers.TryGetValue("Content-Length", out var clStr))
+        {
+            if (!long.TryParse(clStr.Trim(), out contentLength) || contentLength < 0)
+                return (null, 400, "Invalid Content-Length header");
+            if (contentLength > MaxProxyBodyBytes)
+                return (null, 413, $"Payload Too Large (max {MaxProxyBodyBytes} bytes)");
+        }
+
+        var bodyStart = headerEnd + 4;
+        using var ms = new MemoryStream();
+        int preRead = (int)Math.Min(contentLength, buf.Count - bodyStart);
+        if (preRead > 0)
+            ms.Write(buf.GetRange(bodyStart, preRead).ToArray(), 0, preRead);
+
+        var chunk = new byte[16 * 1024];
+        while (ms.Length < contentLength)
+        {
+            int toRead = (int)Math.Min(chunk.Length, contentLength - ms.Length);
+            int n = await stream.ReadAsync(chunk.AsMemory(0, toRead), ct).ConfigureAwait(false);
+            if (n <= 0) break;
+            ms.Write(chunk, 0, n);
+        }
+        return (new ParsedProxyRequest(reqLine[0], reqLine[1], headers, ms.ToArray()), null, null);
+    }
+
+    private static int FindHeaderEnd(List<byte> buf)
+    {
+        for (int i = 0; i <= buf.Count - 4; i++)
+            if (buf[i] == '\r' && buf[i + 1] == '\n' && buf[i + 2] == '\r' && buf[i + 3] == '\n')
+                return i;
+        return -1;
+    }
+
+    private static async Task WriteSimpleResponseAsync(NetworkStream stream, int code, string reason, string body, string extraHeaders, CancellationToken ct)
+    {
+        var bodyBytes = Encoding.UTF8.GetBytes(body);
+        var head = Encoding.ASCII.GetBytes(
+            $"HTTP/1.1 {code} {reason}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {bodyBytes.Length}\r\n{extraHeaders}Connection: close\r\n\r\n");
+        await stream.WriteAsync(head, ct).ConfigureAwait(false);
+        await stream.WriteAsync(bodyBytes, ct).ConfigureAwait(false);
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        _cts.Cancel();
+        try { _listener.Stop(); } catch { }
+        try { await _acceptLoop.ConfigureAwait(false); } catch { }
+        _upstreamClient.Dispose();
+        _cts.Dispose();
+    }
+}

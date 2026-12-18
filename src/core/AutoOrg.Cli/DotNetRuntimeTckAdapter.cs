@@ -57,7 +57,7 @@ public sealed class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
                 {
                     ["runtime"] = "dotnet-maf-runtime/10.0",
                     ["protocolVersion"] = "1.0",
-                    ["capabilities"] = new JsonArray("bundle", "kernel", "hot_swap", "crash_recovery", "memory", "bindings", "crypto", "shadow", "topology", "budget", "migration", "actor_features", "ingress_inbox", "internal_delivery")
+                    ["capabilities"] = new JsonArray("bundle", "kernel", "hot_swap", "crash_recovery", "memory", "bindings", "crypto", "shadow", "topology", "budget", "migration", "actor_features", "ingress_inbox", "internal_delivery", "sandboxes")
                 }),
                 "verify_bundle" => HandleVerifyBundle(p),
                 "step_turn" => HandleStepTurn(p),
@@ -78,6 +78,11 @@ public sealed class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
                 "inbox_drain_step" => await HandleInboxDrainStepAsync(p, ct).ConfigureAwait(false),
                 "inbox_status" => await HandleInboxStatusAsync(p, ct).ConfigureAwait(false),
                 "internal_delivery_test" => await HandleInternalDeliveryTestAsync(p, ct).ConfigureAwait(false),
+                "sandbox_acquire" => await HandleSandboxAcquireAsync(p, ct).ConfigureAwait(false),
+                "sandbox_op" => await HandleSandboxOpAsync(p, ct).ConfigureAwait(false),
+                "sandbox_snapshot" => await HandleSandboxSnapshotAsync(p, ct).ConfigureAwait(false),
+                "sandbox_proxy_check" => await HandleSandboxProxyCheckAsync(p, ct).ConfigureAwait(false),
+                "sandbox_destroy" => await HandleSandboxDestroyAsync(p, ct).ConfigureAwait(false),
                 _ => new TckResponse(false, null, "UNSUPPORTED_OP", $"Unsupported TCK op '{op}'")
             };
         }
@@ -89,6 +94,7 @@ public sealed class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
 
     // Durable-inbox TCK sessions (Suite 12): each owns an engine and an in-memory inbox.
     private readonly Dictionary<string, (OrgFabricEngine Engine, IngressInbox Inbox)> _inboxSessions = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, (AgentSandboxManager Manager, OrgBindingsConfig Config)> _sandboxManagers = new(StringComparer.Ordinal);
 
     public async ValueTask DisposeAsync()
     {
@@ -98,6 +104,150 @@ public sealed class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
             await engine.DisposeAsync().ConfigureAwait(false);
         }
         _inboxSessions.Clear();
+        foreach (var (mgr, _) in _sandboxManagers.Values)
+            await mgr.DisposeAsync().ConfigureAwait(false);
+        _sandboxManagers.Clear();
+    }
+
+    private (AgentSandboxManager Manager, OrgBindingsConfig Config) GetOrCreateSandboxManager(string bindingsPath, string? hostNode = null)
+    {
+        var full = Path.GetFullPath(bindingsPath);
+        if (_sandboxManagers.TryGetValue(full, out var existing))
+            return existing;
+        var parsed = OrgBindingsLoader.LoadFile(full);
+        var baseDir = Path.GetDirectoryName(full);
+        var threads = AgentThreadStoreFactory.Create(parsed.Threads, baseDir);
+        var files = FileStoreFactory.Create(parsed.Files, baseDir);
+        var mgr = AgentSandboxManager.TryCreate(parsed.Sandboxes, baseDir, threads, files, hostNode)
+            ?? throw new InvalidOperationException("Bindings file has no [sandboxes] section.");
+        _sandboxManagers[full] = (mgr, parsed);
+        return (mgr, parsed);
+    }
+
+    private async Task<TckResponse> HandleSandboxAcquireAsync(JsonObject p, CancellationToken ct)
+    {
+        var bindingsPath = p["bindingsPath"]!.GetValue<string>();
+        var agentName = p["agentName"]!.GetValue<string>();
+        var threadKey = p["threadKey"]!.GetValue<string>();
+        var hostNode = p["hostNode"]?.GetValue<string>();
+        var (mgr, parsed) = GetOrCreateSandboxManager(bindingsPath, hostNode);
+        var profileName = parsed.AgentSandboxBindings[agentName].SandboxProfile!;
+        var profile = mgr.TryGetProfile(profileName)!;
+        var acq = await mgr.AcquireAsync(agentName, threadKey, profile, ct).ConfigureAwait(false);
+        return new TckResponse(true, new JsonObject
+        {
+            ["sandboxId"] = acq.Lease.SandboxId,
+            ["created"] = acq.Created,
+            ["hydrated"] = acq.Hydrated,
+            ["migrationCount"] = acq.Lease.MigrationCount
+        });
+    }
+
+    private async Task<TckResponse> HandleSandboxOpAsync(JsonObject p, CancellationToken ct)
+    {
+        var bindingsPath = p["bindingsPath"]!.GetValue<string>();
+        var agentName = p["agentName"]!.GetValue<string>();
+        var threadKey = p["threadKey"]!.GetValue<string>();
+        var action = p["action"]!.GetValue<string>();
+        var (mgr, parsed) = GetOrCreateSandboxManager(bindingsPath);
+        var profileName = parsed.AgentSandboxBindings[agentName].SandboxProfile!;
+        var profile = mgr.TryGetProfile(profileName)!;
+        var acq = await mgr.AcquireAsync(agentName, threadKey, profile, ct).ConfigureAwait(false);
+        try
+        {
+            switch (action)
+            {
+                case "write":
+                    await acq.Sandbox.WriteFileTextAsync(p["path"]!.GetValue<string>(), p["content"]!.GetValue<string>(), ct).ConfigureAwait(false);
+                    return new TckResponse(true, new JsonObject { ["ok"] = true });
+                case "read":
+                    var text = await acq.Sandbox.ReadFileTextAsync(p["path"]!.GetValue<string>(), ct: ct).ConfigureAwait(false);
+                    return new TckResponse(true, new JsonObject { ["ok"] = true, ["content"] = text });
+                case "list":
+                    var entries = await acq.Sandbox.ListFilesAsync(p["path"]?.GetValue<string>() ?? ".", ct).ConfigureAwait(false);
+                    return new TckResponse(true, new JsonObject { ["ok"] = true, ["count"] = entries.Count });
+                case "exec":
+                    var res = await acq.Sandbox.ExecAsync(new SandboxExecRequest(p["cmd"]!.GetValue<string>()), ct).ConfigureAwait(false);
+                    return new TckResponse(true, new JsonObject { ["ok"] = true, ["exitCode"] = res.ExitCode, ["stdout"] = res.Stdout, ["stderr"] = res.Stderr });
+                default:
+                    return new TckResponse(false, null, "UNSUPPORTED_ACTION", $"Unknown sandbox action '{action}'.");
+            }
+        }
+        catch (SandboxException ex)
+        {
+            return new TckResponse(true, new JsonObject { ["ok"] = false, ["errorCode"] = ex.Code.ToString(), ["message"] = ex.Message });
+        }
+    }
+
+    private async Task<TckResponse> HandleSandboxSnapshotAsync(JsonObject p, CancellationToken ct)
+    {
+        var (mgr, _) = GetOrCreateSandboxManager(p["bindingsPath"]!.GetValue<string>());
+        var lease = await mgr.SnapshotAsync(p["agentName"]!.GetValue<string>(), p["threadKey"]!.GetValue<string>(), ct).ConfigureAwait(false);
+        return new TckResponse(true, new JsonObject
+        {
+            ["snapshotId"] = lease?.SnapshotId ?? "",
+            ["archiveFileId"] = lease?.WorkspaceArchiveFileId ?? ""
+        });
+    }
+
+    private async Task<TckResponse> HandleSandboxProxyCheckAsync(JsonObject p, CancellationToken ct)
+    {
+        var bindingsPath = p["bindingsPath"]!.GetValue<string>();
+        var agentName = p["agentName"]!.GetValue<string>();
+        var threadKey = p["threadKey"]!.GetValue<string>();
+        var targetUrl = p["targetUrl"]!.GetValue<string>();
+        var secretEnvName = p["secretEnvName"]!.GetValue<string>();
+        var secretValue = p["secretValue"]!.GetValue<string>();
+
+        var prevSecret = Environment.GetEnvironmentVariable(secretEnvName);
+        Environment.SetEnvironmentVariable(secretEnvName, secretValue);
+        try
+        {
+            var (mgr, parsed) = GetOrCreateSandboxManager(bindingsPath);
+            var profileName = parsed.AgentSandboxBindings[agentName].SandboxProfile!;
+            var profile = mgr.TryGetProfile(profileName)!;
+            var acq = await mgr.AcquireAsync(agentName, threadKey, profile, ct).ConfigureAwait(false);
+
+            // Confirm host secret is scrubbed from sandbox process env.
+            var checkCmd = OperatingSystem.IsWindows() ? $"echo %{secretEnvName}%" : $"printf '%s' \"${{{secretEnvName}:-}}\"";
+            var envRes = await acq.Sandbox.ExecAsync(new SandboxExecRequest(checkCmd), ct).ConfigureAwait(false);
+            bool leaked = envRes.Stdout.Contains(secretValue, StringComparison.Ordinal);
+
+            // Send HTTP request through the host-side EgressProxy using the sandbox's HTTP_PROXY URL.
+            var proxy = mgr.EgressProxy ?? throw new InvalidOperationException("EgressProxy not initialized.");
+            var leaseTok = proxy.RegisterLease(agentName, threadKey, profile);
+            try
+            {
+                var webProxy = new System.Net.WebProxy($"http://127.0.0.1:{proxy.Port}")
+                {
+                    Credentials = new System.Net.NetworkCredential("aorg", leaseTok)
+                };
+                using var handler = new SocketsHttpHandler { Proxy = webProxy, UseProxy = true, PreAuthenticate = true };
+                using var http = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(15) };
+                using var resp = await http.GetAsync(targetUrl, ct).ConfigureAwait(false);
+                return new TckResponse(true, new JsonObject
+                {
+                    ["statusCode"] = (int)resp.StatusCode,
+                    ["secretLeakedInEnv"] = leaked
+                });
+            }
+            finally
+            {
+                proxy.RevokeLease(leaseTok);
+            }
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable(secretEnvName, prevSecret);
+        }
+    }
+
+    private async Task<TckResponse> HandleSandboxDestroyAsync(JsonObject p, CancellationToken ct)
+    {
+        var (mgr, _) = GetOrCreateSandboxManager(p["bindingsPath"]!.GetValue<string>());
+        var purge = p["purge"]?.GetValue<bool>() ?? false;
+        var destroyed = await mgr.DestroyAsync(p["agentName"]!.GetValue<string>(), p["threadKey"]!.GetValue<string>(), purge, ct).ConfigureAwait(false);
+        return new TckResponse(true, new JsonObject { ["destroyed"] = destroyed });
     }
 
     private static Dictionary<string, object?> UnwrapPayload(JsonNode? node)

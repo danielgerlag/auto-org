@@ -1,0 +1,79 @@
+{{- if .Values.sandboxes.enabled }}
+apiVersion: extensions.agents.x-k8s.io/v1alpha1
+kind: SandboxTemplate
+metadata:
+  name: {{ .Values.sandboxes.templateName }}
+  labels:
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+spec:
+  podTemplate:
+    spec:
+      {{- if .Values.sandboxes.runtimeClassName }}
+      runtimeClassName: {{ .Values.sandboxes.runtimeClassName }}
+      {{- end }}
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: {{ .Values.sandboxes.runAsUser | default 1000 }}
+        runAsGroup: {{ .Values.sandboxes.runAsGroup | default 1000 }}
+        fsGroup: {{ .Values.sandboxes.fsGroup | default 1000 }}
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: sandbox
+          image: {{ .Values.sandboxes.image }}
+          command: ["sh", "-c", "mkdir -p /workspace && trap 'exit 0' TERM INT; while :; do sleep 3600 & wait $!; done"]
+          workingDir: /workspace
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            {{- toYaml .Values.sandboxes.resources | nindent 12 }}
+          volumeMounts:
+            - name: workspace
+              mountPath: /workspace
+      volumes:
+        - name: workspace
+          emptyDir:
+            sizeLimit: {{ .Values.sandboxes.workspaceSizeLimit }}
+---
+{{- if gt (int .Values.sandboxes.warmPoolReplicas) 0 }}
+apiVersion: extensions.agents.x-k8s.io/v1alpha1
+kind: SandboxWarmPool
+metadata:
+  name: {{ .Values.sandboxes.templateName }}-pool
+  labels:
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+spec:
+  replicas: {{ .Values.sandboxes.warmPoolReplicas }}
+  sandboxTemplateRef:
+    name: {{ .Values.sandboxes.templateName }}
+{{- end }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ .Release.Name }}-agent-sandbox-claimer
+rules:
+  - apiGroups: ["extensions.agents.x-k8s.io", "agents.x-k8s.io"]
+    resources: ["sandboxclaims", "sandboxes", "sandboxtemplates"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: [""]
+    resources: ["pods", "pods/exec", "pods/log"]
+    verbs: ["get", "list", "create"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ .Release.Name }}-agent-sandbox-claimer
+subjects:
+  - kind: ServiceAccount
+    name: {{ .Values.sandboxes.serviceAccountName | default "default" }}
+roleRef:
+  kind: Role
+  name: {{ .Release.Name }}-agent-sandbox-claimer
+  apiGroup: rbac.authorization.k8s.io
+{{- end }}

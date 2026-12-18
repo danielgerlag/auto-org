@@ -447,6 +447,8 @@ public static class RuntimeCertificationHarness
                 suites.Add(await RunSuite12IngressInboxAsync(adapter, capabilities, tmpDir, ct).ConfigureAwait(false));
             if (ShouldRun(13, "internal-delivery"))
                 suites.Add(await RunSuite13InternalDeliveryAsync(adapter, capabilities, tmpDir, ct).ConfigureAwait(false));
+            if (ShouldRun(14, "sandboxes"))
+                suites.Add(await RunSuite14SandboxesAsync(adapter, capabilities, tmpDir, ct).ConfigureAwait(false));
 
             sw.Stop();
             int total = suites.Sum(s => s.Checks.Count);
@@ -926,6 +928,47 @@ public static class RuntimeCertificationHarness
         File.WriteAllText(badTtlToml, "[threads]\nttl_hours = -1.0\n");
         var r4 = await adapter.InvokeAsync("validate_bindings", new JsonObject { ["bundle"] = ParseBundleObj(bundleV1), ["bindingsPath"] = badTtlToml }, ct);
         checks.Add(new("6.4", "Rejects non-positive [threads].ttl_hours", !r4.Ok, !r4.Ok ? "rejected" : "unexpectedly accepted"));
+
+        var validSbxToml = Path.Combine(tmpDir, "b_sbx_valid.toml");
+        File.WriteAllText(validSbxToml, """
+            [sandboxes]
+            backend = "local_dir"
+            idle_ttl_minutes = 15
+            workspace_archive = "filestore"
+
+            [sandboxes.profiles.builder]
+            image = "python:3.12-slim"
+            egress = "proxy_only"
+            allowed_hosts = ["127.0.0.1"]
+            cpu = 1.5
+            memory_mb = 512
+
+            [agents.Worker]
+            sandbox_profile = "builder"
+            """);
+        var r5 = await adapter.InvokeAsync("validate_bindings", new JsonObject { ["bundle"] = ParseBundleObj(bundleV1), ["bindingsPath"] = validSbxToml }, ct);
+        checks.Add(new("6.5", "Accepts valid [sandboxes], [sandboxes.profiles.*], and [agents.*].sandbox_profile", r5.Ok, r5.Ok ? "accepted" : $"{r5.ErrorMessage}"));
+
+        var badSbxToml = Path.Combine(tmpDir, "b_sbx_bad.toml");
+        File.WriteAllText(badSbxToml, """
+            [sandboxes]
+            backend = "local_dir"
+
+            [agents.Worker]
+            sandbox_profile = "missing-profile"
+            """);
+        var r6 = await adapter.InvokeAsync("validate_bindings", new JsonObject { ["bundle"] = ParseBundleObj(bundleV1), ["bindingsPath"] = badSbxToml }, ct);
+        var badEgressToml = Path.Combine(tmpDir, "b_sbx_egress.toml");
+        File.WriteAllText(badEgressToml, """
+            [sandboxes]
+            backend = "local_dir"
+
+            [sandboxes.profiles.builder]
+            egress = "wide_open_invalid"
+            """);
+        var r7 = await adapter.InvokeAsync("validate_bindings", new JsonObject { ["bundle"] = ParseBundleObj(bundleV1), ["bindingsPath"] = badEgressToml }, ct);
+        checks.Add(new("6.6", "Rejects unknown [agents.*].sandbox_profile and invalid [sandboxes.profiles.*].egress", !r6.Ok && !r7.Ok,
+            $"missingProfileRejected={!r6.Ok} invalidEgressRejected={!r7.Ok}"));
 
         return new(6, "bindings-validation", "Declarative TOML Bindings & Tunables Validation", checks.All(c => c.Passed), checks);
     }
@@ -1716,6 +1759,218 @@ public static class RuntimeCertificationHarness
             && rCycle.Result?["remainingPendingBatches"]?.GetValue<int>() == 0;
         checks.Add(new("13.5", "Bounded per-target max_concurrency + receiver_wait_ms drains contended 2-cycle without deadlock", cycleOk,
             rCycle.Ok ? rCycle.Result?.ToJsonString() ?? "" : rCycle.ErrorMessage ?? "error"));
+
+        return new(number, id, title, checks.All(c => c.Passed), checks);
+    }
+
+    // -------------------------------------------------------------------------
+    // Suite 14: Portable Agent Sandboxes (thread isolation, path jail, seed files,
+    //           Node A -> Node B migration, zero-secret egress proxy, cleanup)
+    // -------------------------------------------------------------------------
+    private static async Task<CertificationSuiteResult> RunSuite14SandboxesAsync(
+        IRuntimeTckAdapter adapter, IReadOnlySet<string> capabilities, string tmpDir, CancellationToken ct)
+    {
+        const int number = 14;
+        const string id = "sandboxes";
+        const string title = "Portable Agent Sandboxes & Zero-Secret Egress";
+        var checks = new List<CertificationCheckResult>();
+
+        if (!capabilities.Contains("sandboxes"))
+        {
+            checks.Add(new("14.0", "Runtime advertises the sandboxes capability", false, "hello.capabilities lacks 'sandboxes'"));
+            return new(number, id, title, false, checks);
+        }
+        checks.Add(new("14.0", "Runtime advertises the sandboxes capability", true, "sandboxes advertised"));
+
+        var sbxDir = Path.Combine(tmpDir, "suite14");
+        var nodeADir = Path.Combine(sbxDir, "node-a");
+        var nodeBDir = Path.Combine(sbxDir, "node-b");
+        var sharedThreads = Path.Combine(sbxDir, "shared-threads");
+        var sharedFiles = Path.Combine(sbxDir, "shared-files");
+        var seedDir = Path.Combine(sbxDir, "seed");
+        Directory.CreateDirectory(nodeADir);
+        Directory.CreateDirectory(nodeBDir);
+        Directory.CreateDirectory(sharedThreads);
+        Directory.CreateDirectory(sharedFiles);
+        Directory.CreateDirectory(seedDir);
+        await File.WriteAllTextAsync(Path.Combine(seedDir, "policy.txt"), "immutable-seed-v1", ct).ConfigureAwait(false);
+
+        static string EscToml(string p) => p.Replace("\\", "\\\\");
+
+        // Start a real loopback HTTP upstream to verify on-the-wire credential injection and host blocking.
+        using var upstreamListener = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+        upstreamListener.Start();
+        int upstreamPort = ((System.Net.IPEndPoint)upstreamListener.LocalEndpoint).Port;
+        string? observedAuthHeader = null;
+        using var upstreamCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var upstreamTask = Task.Run(async () =>
+        {
+            while (!upstreamCts.IsCancellationRequested)
+            {
+                try
+                {
+                    using var client = await upstreamListener.AcceptTcpClientAsync(upstreamCts.Token).ConfigureAwait(false);
+                    await using var st = client.GetStream();
+                    var buf = new byte[4096];
+                    int n = await st.ReadAsync(buf, upstreamCts.Token).ConfigureAwait(false);
+                    var head = Encoding.ASCII.GetString(buf, 0, Math.Max(0, n));
+                    foreach (var line in head.Split("\r\n"))
+                        if (line.StartsWith("Authorization:", StringComparison.OrdinalIgnoreCase))
+                            observedAuthHeader = line["Authorization:".Length..].Trim();
+                    var body = Encoding.UTF8.GetBytes("{\"ok\":true,\"upstream\":\"tck\"}");
+                    var resp = Encoding.ASCII.GetBytes($"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {body.Length}\r\nConnection: close\r\n\r\n");
+                    await st.WriteAsync(resp, upstreamCts.Token).ConfigureAwait(false);
+                    await st.WriteAsync(body, upstreamCts.Token).ConfigureAwait(false);
+                }
+                catch { break; }
+            }
+        });
+
+        try
+        {
+            string WriteBindings(string path, string rootDir)
+            {
+                File.WriteAllText(path, $"""
+                    [threads]
+                    backend = "json_dir"
+                    path = "{EscToml(sharedThreads)}"
+
+                    [files]
+                    backend = "local"
+                    path = "{EscToml(sharedFiles)}"
+
+                    [sandboxes]
+                    backend = "local_dir"
+                    root_dir = "{EscToml(rootDir)}"
+                    workspace_archive = "filestore"
+                    trust_local_exec = true
+
+                    [sandboxes.profiles.tck]
+                    workdir = "/workspace"
+                    persist_user_toolchains = true
+                    egress = "proxy_only"
+                    allowed_hosts = ["127.0.0.1:{upstreamPort}"]
+
+                    [sandboxes.profiles.tck.env]
+                    AORG_TCK_MARKER = "tck-env-ok"
+
+                    [[sandboxes.profiles.tck.seed_files]]
+                    src = "{EscToml(seedDir)}"
+                    dest = "/workspace/seed"
+                    readonly = true
+
+                    [[sandboxes.profiles.tck.credentials]]
+                    name = "tck-api"
+                    hosts = ["127.0.0.1:{upstreamPort}"]
+                    header = "Authorization"
+                    scheme = "Bearer"
+                    secret_env = "AORG_TCK_SANDBOX_SECRET"
+
+                    [agents.AgentA]
+                    sandbox_profile = "tck"
+
+                    [agents.AgentB]
+                    sandbox_profile = "tck"
+                    """);
+                return path;
+            }
+
+            var bindingsA = WriteBindings(Path.Combine(sbxDir, "node-a.toml"), nodeADir);
+            var bindingsB = WriteBindings(Path.Combine(sbxDir, "node-b.toml"), nodeBDir);
+
+            // 14.1 Thread & agent isolation
+            var acq1 = await adapter.InvokeAsync("sandbox_acquire", new JsonObject { ["bindingsPath"] = bindingsA, ["agentName"] = "AgentA", ["threadKey"] = "t1", ["hostNode"] = "node-a" }, ct).ConfigureAwait(false);
+            var w1 = await adapter.InvokeAsync("sandbox_op", new JsonObject { ["bindingsPath"] = bindingsA, ["agentName"] = "AgentA", ["threadKey"] = "t1", ["action"] = "write", ["path"] = "note.txt", ["content"] = "secret-from-t1" }, ct).ConfigureAwait(false);
+            await adapter.InvokeAsync("sandbox_acquire", new JsonObject { ["bindingsPath"] = bindingsA, ["agentName"] = "AgentA", ["threadKey"] = "t2", ["hostNode"] = "node-a" }, ct).ConfigureAwait(false);
+            var rOtherThread = await adapter.InvokeAsync("sandbox_op", new JsonObject { ["bindingsPath"] = bindingsA, ["agentName"] = "AgentA", ["threadKey"] = "t2", ["action"] = "read", ["path"] = "note.txt" }, ct).ConfigureAwait(false);
+            await adapter.InvokeAsync("sandbox_acquire", new JsonObject { ["bindingsPath"] = bindingsA, ["agentName"] = "AgentB", ["threadKey"] = "t1", ["hostNode"] = "node-a" }, ct).ConfigureAwait(false);
+            var rOtherAgent = await adapter.InvokeAsync("sandbox_op", new JsonObject { ["bindingsPath"] = bindingsA, ["agentName"] = "AgentB", ["threadKey"] = "t1", ["action"] = "read", ["path"] = "note.txt" }, ct).ConfigureAwait(false);
+            bool isolated = acq1.Ok && w1.Ok
+                && (!rOtherThread.Ok || rOtherThread.Result?["ok"]?.GetValue<bool>() == false)
+                && (!rOtherAgent.Ok || rOtherAgent.Result?["ok"]?.GetValue<bool>() == false);
+            checks.Add(new("14.1", "Per-(agent, thread_key) workspace isolation", isolated,
+                $"t1Write={w1.Ok} t2Hidden={(!rOtherThread.Ok || rOtherThread.Result?["ok"]?.GetValue<bool>() == false)} agentBHidden={(!rOtherAgent.Ok || rOtherAgent.Result?["ok"]?.GetValue<bool>() == false)}"));
+
+            // 14.2 Path-jail traversal rejection (POSIX + Windows separators + absolute path)
+            var esc1 = await adapter.InvokeAsync("sandbox_op", new JsonObject { ["bindingsPath"] = bindingsA, ["agentName"] = "AgentA", ["threadKey"] = "t1", ["action"] = "write", ["path"] = "../escape.txt", ["content"] = "nope" }, ct).ConfigureAwait(false);
+            var esc2 = await adapter.InvokeAsync("sandbox_op", new JsonObject { ["bindingsPath"] = bindingsA, ["agentName"] = "AgentA", ["threadKey"] = "t1", ["action"] = "read", ["path"] = "..\\..\\etc\\passwd" }, ct).ConfigureAwait(false);
+            var esc3 = await adapter.InvokeAsync("sandbox_op", new JsonObject { ["bindingsPath"] = bindingsA, ["agentName"] = "AgentA", ["threadKey"] = "t1", ["action"] = "read", ["path"] = "/etc/passwd" }, ct).ConfigureAwait(false);
+            bool jailed = (!esc1.Ok || esc1.Result?["ok"]?.GetValue<bool>() == false)
+                && (!esc2.Ok || esc2.Result?["ok"]?.GetValue<bool>() == false)
+                && (!esc3.Ok || esc3.Result?["ok"]?.GetValue<bool>() == false);
+            checks.Add(new("14.2", "Cross-OS path-jail blocks traversal and absolute escapes", jailed,
+                $"dotdot={esc1.Result?["errorCode"] ?? esc1.ErrorCode} winSep={esc2.Result?["errorCode"] ?? esc2.ErrorCode} abs={esc3.Result?["errorCode"] ?? esc3.ErrorCode}"));
+
+            // 14.3 Seed files present & read-only enforcement
+            var rSeed = await adapter.InvokeAsync("sandbox_op", new JsonObject { ["bindingsPath"] = bindingsA, ["agentName"] = "AgentA", ["threadKey"] = "t1", ["action"] = "read", ["path"] = "seed/policy.txt" }, ct).ConfigureAwait(false);
+            var wSeed = await adapter.InvokeAsync("sandbox_op", new JsonObject { ["bindingsPath"] = bindingsA, ["agentName"] = "AgentA", ["threadKey"] = "t1", ["action"] = "write", ["path"] = "seed/policy.txt", ["content"] = "tampered" }, ct).ConfigureAwait(false);
+            bool seedOk = rSeed.Ok && rSeed.Result?["content"]?.GetValue<string>() == "immutable-seed-v1"
+                && (!wSeed.Ok || wSeed.Result?["ok"]?.GetValue<bool>() == false);
+            checks.Add(new("14.3", "Profile seed_files populated and readonly=true blocks writes", seedOk,
+                $"seedRead={rSeed.Result?["content"]} roWriteBlocked={!wSeed.Ok || wSeed.Result?["ok"]?.GetValue<bool>() == false}"));
+
+            // 14.4 Non-secret env & workspace toolchain redirection
+            var execEnv = await adapter.InvokeAsync("sandbox_op", new JsonObject
+            {
+                ["bindingsPath"] = bindingsA,
+                ["agentName"] = "AgentA",
+                ["threadKey"] = "t1",
+                ["action"] = "exec",
+                ["cmd"] = OperatingSystem.IsWindows() ? "echo %AORG_TCK_MARKER%^|%PIP_TARGET%" : "printf '%s|%s' \"$AORG_TCK_MARKER\" \"$PIP_TARGET\""
+            }, ct).ConfigureAwait(false);
+            var envOut = execEnv.Result?["stdout"]?.GetValue<string>() ?? "";
+            bool envOk = execEnv.Ok && envOut.Contains("tck-env-ok", StringComparison.Ordinal) && envOut.Contains(".aorg-tools", StringComparison.Ordinal);
+            checks.Add(new("14.4", "Non-secret profile env and workspace-local toolchain prefixes applied", envOk, $"stdout={envOut.Trim()}"));
+
+            // 14.5 Node A -> Node B migration via snapshot + rehydrate
+            var snap = await adapter.InvokeAsync("sandbox_snapshot", new JsonObject { ["bindingsPath"] = bindingsA, ["agentName"] = "AgentA", ["threadKey"] = "t1" }, ct).ConfigureAwait(false);
+            var acqNodeB = await adapter.InvokeAsync("sandbox_acquire", new JsonObject { ["bindingsPath"] = bindingsB, ["agentName"] = "AgentA", ["threadKey"] = "t1", ["hostNode"] = "node-b" }, ct).ConfigureAwait(false);
+            var readNodeB = await adapter.InvokeAsync("sandbox_op", new JsonObject { ["bindingsPath"] = bindingsB, ["agentName"] = "AgentA", ["threadKey"] = "t1", ["action"] = "read", ["path"] = "note.txt" }, ct).ConfigureAwait(false);
+            bool migrated = snap.Ok
+                && acqNodeB.Ok && acqNodeB.Result?["hydrated"]?.GetValue<bool>() == true
+                && readNodeB.Ok && readNodeB.Result?["content"]?.GetValue<string>() == "secret-from-t1";
+            checks.Add(new("14.5", "Node A -> Node B snapshot & rehydration preserves workspace files", migrated,
+                $"hydrated={acqNodeB.Result?["hydrated"]} content={readNodeB.Result?["content"]}"));
+
+            // 14.6 Zero-secret egress proxy & host allowlist
+            const string secretVal = "tck-super-secret-token-99";
+            var pxAllow = await adapter.InvokeAsync("sandbox_proxy_check", new JsonObject
+            {
+                ["bindingsPath"] = bindingsA,
+                ["agentName"] = "AgentA",
+                ["threadKey"] = "t1",
+                ["targetUrl"] = $"http://127.0.0.1:{upstreamPort}/v1/check",
+                ["secretEnvName"] = "AORG_TCK_SANDBOX_SECRET",
+                ["secretValue"] = secretVal
+            }, ct).ConfigureAwait(false);
+            var pxDeny = await adapter.InvokeAsync("sandbox_proxy_check", new JsonObject
+            {
+                ["bindingsPath"] = bindingsA,
+                ["agentName"] = "AgentA",
+                ["threadKey"] = "t1",
+                ["targetUrl"] = "http://blocked.invalid:80/exfil",
+                ["secretEnvName"] = "AORG_TCK_SANDBOX_SECRET",
+                ["secretValue"] = secretVal
+            }, ct).ConfigureAwait(false);
+            bool proxyOk = pxAllow.Ok
+                && pxAllow.Result?["statusCode"]?.GetValue<int>() == 200
+                && pxAllow.Result?["secretLeakedInEnv"]?.GetValue<bool>() == false
+                && string.Equals(observedAuthHeader, $"Bearer {secretVal}", StringComparison.Ordinal)
+                && pxDeny.Ok && pxDeny.Result?["statusCode"]?.GetValue<int>() == 403;
+            checks.Add(new("14.6", "Zero-secret egress proxy injects auth on wire, scrubs env, and blocks unlisted hosts", proxyOk,
+                $"allowStatus={pxAllow.Result?["statusCode"]} leaked={pxAllow.Result?["secretLeakedInEnv"]} headerInjected={observedAuthHeader == $"Bearer {secretVal}"} denyStatus={pxDeny.Result?["statusCode"]}"));
+
+            // 14.7 Destroy & purge removes lease cleanly
+            var dest = await adapter.InvokeAsync("sandbox_destroy", new JsonObject { ["bindingsPath"] = bindingsB, ["agentName"] = "AgentA", ["threadKey"] = "t1", ["purge"] = true }, ct).ConfigureAwait(false);
+            bool destroyed = dest.Ok && dest.Result?["destroyed"]?.GetValue<bool>() == true;
+            checks.Add(new("14.7", "sandbox_destroy(purge=true) cleans up workspace and lease", destroyed, $"destroyed={destroyed}"));
+        }
+        finally
+        {
+            upstreamCts.Cancel();
+            try { upstreamListener.Stop(); } catch { }
+            try { await upstreamTask.ConfigureAwait(false); } catch { }
+        }
 
         return new(number, id, title, checks.All(c => c.Passed), checks);
     }
