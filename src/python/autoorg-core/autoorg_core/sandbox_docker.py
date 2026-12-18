@@ -78,37 +78,199 @@ class _DockerExecRawResult:
 class _DockerSdkClient:
     """Thin adapter around the official `docker` Python SDK (`pip install 'autoorg-core[docker]'`)."""
 
-    def __init__(self, cfg: dict[str, Any]) -> None:
+    def __init__(self, cfg: dict[str, Any], base_dir: Path | None = None) -> None:
         self._cfg = cfg
+        self._base_dir = base_dir
         self._lock = threading.Lock()
         self._timeout_tls = threading.local()
         self._client: Any = None
-        self.endpoint_description = self._describe_endpoint(cfg)
+        endpoint, is_remote, tls_spec = self._resolve_endpoint_and_tls(cfg, base_dir)
+        self._resolved_endpoint = endpoint
+        self.is_remote = is_remote
+        self._tls_spec = tls_spec
+        self.endpoint_description = endpoint or self._default_endpoint_description()
 
     @staticmethod
-    def _resolve_base_url(cfg: dict[str, Any]) -> str | None:
-        for key in ("docker_host", "socket_path"):
-            val = str(cfg.get(key) or "").strip()
-            if val:
-                return f"unix://{val}" if val.startswith("/") else val
-        if os.environ.get("DOCKER_HOST", "").strip():
-            return None  # let docker.from_env() handle DOCKER_HOST + DOCKER_TLS_VERIFY + DOCKER_CERT_PATH
-        if os.name != "nt" and not os.path.exists("/var/run/docker.sock") and sys.platform == "darwin":
+    def _parse_bool_option(cfg: dict[str, Any], key: str, env_var: str | None = None) -> bool | None:
+        raw = cfg.get(key)
+        if raw is not None and raw != "":
+            if isinstance(raw, bool):
+                return raw
+            s = str(raw).strip().lower()
+            if s in ("1", "true"):
+                return True
+            if s in ("0", "false"):
+                return False
+            raise SandboxError("PROVIDER_ERROR", f"[sandboxes].{key} must be true/false or 1/0 (got '{raw}').")
+        if env_var:
+            env_val = os.environ.get(env_var, "").strip().lower()
+            if env_val in ("1", "true"):
+                return True
+            if env_val in ("0", "false"):
+                return False
+        return None
+
+    @staticmethod
+    def _resolve_opt_path(cfg: dict[str, Any], key: str, base_dir: Path | None) -> str | None:
+        val = str(cfg.get(key) or "").strip()
+        return str(resolve_path(val, base_dir)) if val else None
+
+    @staticmethod
+    def _default_endpoint_description() -> str:
+        if os.name == "nt":
+            return "npipe:////./pipe/docker_engine"
+        if not os.path.exists("/var/run/docker.sock") and sys.platform == "darwin":
             home = Path.home()
             for candidate in (home / ".docker" / "run" / "docker.sock", home / ".orbstack" / "run" / "docker.sock"):
                 if candidate.exists():
                     return f"unix://{candidate}"
-        return None
+        return "unix:///var/run/docker.sock"
+
+    @classmethod
+    def _resolve_endpoint_and_tls(
+        cls,
+        cfg: dict[str, Any],
+        base_dir: Path | None = None,
+    ) -> tuple[str | None, bool, dict[str, Any] | None]:
+        configured = ""
+        for key in ("docker_host", "socket_path"):
+            val = str(cfg.get(key) or "").strip()
+            if val:
+                configured = val
+                break
+        if not configured:
+            configured = os.environ.get("DOCKER_HOST", "").strip()
+
+        if not configured:
+            if os.name != "nt" and not os.path.exists("/var/run/docker.sock") and sys.platform == "darwin":
+                home = Path.home()
+                for candidate in (home / ".docker" / "run" / "docker.sock", home / ".orbstack" / "run" / "docker.sock"):
+                    if candidate.exists():
+                        return f"unix://{candidate}", False, None
+            return None, False, None
+
+        if configured.startswith("/"):
+            return f"unix://{configured}", False, None
+
+        lower = configured.lower()
+        if lower.startswith("unix://") or lower.startswith("http+unix://"):
+            return configured, False, None
+        if lower.startswith("npipe://") or lower.startswith("\\\\.\\pipe\\"):
+            return configured, False, None
+        if lower.startswith("ssh://"):
+            return configured, True, None
+
+        explicit_tls_verify = cls._parse_bool_option(cfg, "docker_tls_verify")
+        tls_verify_opt = explicit_tls_verify if explicit_tls_verify is not None else cls._parse_bool_option(cfg, "docker_tls_verify", "DOCKER_TLS_VERIFY")
+        tls_opt = cls._parse_bool_option(cfg, "docker_tls")
+        has_explicit_cert_opts = any(
+            bool(str(cfg.get(k) or "").strip())
+            for k in ("docker_cert_path", "docker_ca_cert", "docker_client_cert", "docker_client_key")
+        )
+
+        if lower.startswith("tcp://"):
+            use_tls = (
+                tls_verify_opt is True
+                or tls_opt is True
+                or (has_explicit_cert_opts and tls_opt is not False and explicit_tls_verify is not False)
+            )
+            scheme = "https://" if use_tls else "http://"
+            endpoint = scheme + configured[len("tcp://") :]
+        elif lower.startswith("https://"):
+            use_tls = True
+            endpoint = configured
+        elif lower.startswith("http://"):
+            use_tls = False
+            endpoint = configured
+        else:
+            use_tls = tls_verify_opt is True or tls_opt is True or has_explicit_cert_opts
+            endpoint = configured
+
+        if not use_tls:
+            return endpoint, True, None
+
+        verify_server = True if tls_verify_opt is None else tls_verify_opt
+
+        explicit_ca = cls._resolve_opt_path(cfg, "docker_ca_cert", base_dir)
+        if explicit_ca and not os.path.isfile(explicit_ca):
+            raise SandboxError("PROVIDER_ERROR", f"Configured [sandboxes].docker_ca_cert file does not exist: '{explicit_ca}'.")
+
+        explicit_cert = cls._resolve_opt_path(cfg, "docker_client_cert", base_dir)
+        if explicit_cert and not os.path.isfile(explicit_cert):
+            raise SandboxError("PROVIDER_ERROR", f"Configured [sandboxes].docker_client_cert file does not exist: '{explicit_cert}'.")
+
+        explicit_key = cls._resolve_opt_path(cfg, "docker_client_key", base_dir)
+        if explicit_key and not os.path.isfile(explicit_key):
+            raise SandboxError("PROVIDER_ERROR", f"Configured [sandboxes].docker_client_key file does not exist: '{explicit_key}'.")
+
+        has_explicit_cert_files = bool(explicit_ca or explicit_cert or explicit_key)
+
+        explicit_cert_dir = cls._resolve_opt_path(cfg, "docker_cert_path", base_dir)
+        if explicit_cert_dir and not os.path.isdir(explicit_cert_dir):
+            raise SandboxError(
+                "PROVIDER_ERROR",
+                f"Configured [sandboxes].docker_cert_path directory does not exist: '{explicit_cert_dir}'.",
+            )
+        cert_dir_explicit = bool(explicit_cert_dir)
+        cert_dir = explicit_cert_dir
+        if not cert_dir and not has_explicit_cert_files:
+            env_cert_dir = os.environ.get("DOCKER_CERT_PATH", "").strip()
+            if env_cert_dir:
+                if not os.path.isdir(env_cert_dir):
+                    raise SandboxError(
+                        "PROVIDER_ERROR",
+                        f"Configured DOCKER_CERT_PATH directory does not exist: '{env_cert_dir}'.",
+                    )
+                cert_dir = env_cert_dir
+                cert_dir_explicit = True
+        if not cert_dir and not has_explicit_cert_files and tls_verify_opt is True:
+            fallback = Path.home() / ".docker"
+            if fallback.is_dir():
+                cert_dir = str(fallback)
+
+        ca_path = explicit_ca
+        if not ca_path and cert_dir:
+            cand = os.path.join(cert_dir, "ca.pem")
+            if os.path.isfile(cand):
+                ca_path = cand
+
+        cert_path = explicit_cert
+        if not cert_path and cert_dir:
+            cand = os.path.join(cert_dir, "cert.pem")
+            if os.path.isfile(cand):
+                cert_path = cand
+
+        key_path = explicit_key
+        if not key_path and cert_dir:
+            cand = os.path.join(cert_dir, "key.pem")
+            if os.path.isfile(cand):
+                key_path = cand
+
+        if bool(cert_path) != bool(key_path):
+            if cert_dir_explicit or explicit_cert or explicit_key:
+                raise SandboxError(
+                    "PROVIDER_ERROR",
+                    "Both docker_client_cert (cert.pem) and docker_client_key (key.pem) must be provided together for Docker mTLS.",
+                )
+            cert_path = None
+            key_path = None
+
+        tls_spec: dict[str, Any] = {
+            "client_cert": (cert_path, key_path) if (cert_path and key_path) else None,
+            "ca_cert": ca_path if verify_server else None,
+            "verify": verify_server,
+        }
+        return endpoint, True, tls_spec
+
+    @staticmethod
+    def _resolve_base_url(cfg: dict[str, Any]) -> str | None:
+        endpoint, _, _ = _DockerSdkClient._resolve_endpoint_and_tls(cfg)
+        return endpoint
 
     @classmethod
     def _describe_endpoint(cls, cfg: dict[str, Any]) -> str:
-        base = cls._resolve_base_url(cfg)
-        if base:
-            return base
-        env_host = os.environ.get("DOCKER_HOST", "").strip()
-        if env_host:
-            return env_host
-        return "npipe:////./pipe/docker_engine" if os.name == "nt" else "unix:///var/run/docker.sock"
+        endpoint, _, _ = cls._resolve_endpoint_and_tls(cfg)
+        return endpoint or cls._default_endpoint_description()
 
     def _get_client(self) -> Any:
         if self._client is not None:
@@ -118,6 +280,7 @@ class _DockerSdkClient:
                 return self._client
             try:
                 import docker  # type: ignore[import-not-found]
+                from docker.tls import TLSConfig  # type: ignore[import-not-found]
             except ImportError as exc:
                 raise SandboxError(
                     "PROVIDER_ERROR",
@@ -125,8 +288,27 @@ class _DockerSdkClient:
                     "Install it with: pip install 'autoorg-core[docker]' (or 'autoorg-core[sandboxes]').",
                 ) from exc
             try:
-                base_url = self._resolve_base_url(self._cfg)
-                client = docker.DockerClient(base_url=base_url, timeout=60) if base_url else docker.from_env(timeout=60)
+                base_url = self._resolved_endpoint
+                if base_url:
+                    kwargs: dict[str, Any] = {"base_url": base_url, "timeout": 60}
+                    if base_url.lower().startswith("ssh://"):
+                        use_ssh_opt = self._parse_bool_option(self._cfg, "docker_use_ssh_client")
+                        if use_ssh_opt is None:
+                            try:
+                                import paramiko  # type: ignore[import-not-found] # noqa: F401
+                                use_ssh_opt = False
+                            except ImportError:
+                                use_ssh_opt = True
+                        kwargs["use_ssh_client"] = use_ssh_opt
+                    elif self._tls_spec is not None:
+                        kwargs["tls"] = TLSConfig(
+                            client_cert=self._tls_spec["client_cert"],
+                            ca_cert=self._tls_spec["ca_cert"],
+                            verify=self._tls_spec["verify"],
+                        )
+                    client = docker.DockerClient(**kwargs)
+                else:
+                    client = docker.from_env(timeout=60)
                 # Bind per-thread request timeout on APIClient without mutating shared state across concurrent threads.
                 tls = self._timeout_tls
                 base_api_cls = type(client.api)
@@ -145,6 +327,8 @@ class _DockerSdkClient:
                 client.api.__class__ = _ThreadLocalTimeoutApi
                 self._client = client
                 return self._client
+            except SandboxError:
+                raise
             except Exception as exc:
                 raise SandboxError(
                     "PROVIDER_ERROR",
@@ -517,7 +701,9 @@ class _DockerSdkClient:
                     try:
                         if stdin_bytes:
                             raw_sock.sendall(stdin_bytes)
-                        if hasattr(raw_sock, "shutdown"):
+                        if hasattr(raw_sock, "shutdown_write"):
+                            raw_sock.shutdown_write()
+                        elif hasattr(raw_sock, "shutdown"):
                             raw_sock.shutdown(socket.SHUT_WR)
                     except BaseException as exc:  # noqa: BLE001
                         writer_err.append(exc)
@@ -646,15 +832,21 @@ class DockerSandbox:
         extra_env: dict[str, str] | None = None,
     ) -> SandboxExecResult:
         exec_dir = _resolve_container_path(self.workdir, working_directory) if working_directory else self.workdir
-        env_list: list[str] = []
+        env_map: dict[str, str] = {}
         hook_keys: set[str] = set()
         if self._hooks is not None:
             for k, v in self._hooks.container_env.items():
                 hook_keys.add(k.lower())
-                env_list.append(f"{k}={v}")
+                env_map[k] = v
+        ext_proxy = str(self._provider._cfg.get("external_proxy_url") or "").strip()
+        if ext_proxy:
+            for pk in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
+                hook_keys.add(pk.lower())
+                env_map[pk] = ext_proxy
         for k, v in (extra_env or {}).items():
             if k.lower() not in hook_keys:
-                env_list.append(f"{k}={v}")
+                env_map[k] = v
+        env_list = [f"{k}={v}" for k, v in env_map.items()]
         shell_cmd = (
             f'export PATH="${{AORG_TOOLS_PATH_PREFIX}}:$PATH"; {command}'
             if bool(self._profile.get("persist_user_toolchains", True))
@@ -893,7 +1085,8 @@ class DockerSandboxProvider:
         self._on_audit_event = on_audit_event
         self._attach_hooks = attach_runtime_hooks
         self._org_scope = (org_scope or "").strip() or None
-        self._docker = _DockerSdkClient(sandboxes_cfg)
+        self._docker = _DockerSdkClient(sandboxes_cfg, base_dir=base_dir)
+        self._is_remote_host = self._docker.is_remote
         self.backend_description = f"docker ({self._docker.endpoint_description})"
         self._active: dict[tuple[str, str], DockerSandbox] = {}
         self._audit: deque[SandboxAuditEvent] = deque(maxlen=1000)
@@ -1008,6 +1201,8 @@ class DockerSandboxProvider:
 
     def _resolve_ro_bind_mounts(self, profile_cfg: dict[str, Any], workdir: str) -> list[tuple[Path, str, str]]:
         mounts: list[tuple[Path, str, str]] = []
+        if self._is_remote_host:
+            return mounts
         for sf in profile_cfg.get("seed_files") or []:
             if not isinstance(sf, dict) or not bool(sf.get("readonly", False)) or not sf.get("src"):
                 continue
@@ -1049,15 +1244,17 @@ class DockerSandboxProvider:
         self._exec_text(container, ["sh", "-c", script, "_", workdir.rstrip("/"), *sorted(ro_mount_rels)], timeout_sec=30)
 
     def _seed_files(self, container: str, workdir: str, profile_cfg: dict[str, Any], readonly_set: set[str]) -> None:
+        remote_ro_container_paths: list[str] = []
         with tempfile.TemporaryDirectory() as td:
-            staging = Path(td)
+            staging = Path(td).resolve()
             any_copied = False
             for sf in profile_cfg.get("seed_files") or []:
                 if not isinstance(sf, dict):
                     continue
                 is_ro = bool(sf.get("readonly", False))
-                # Host readonly seeds are kernel-enforced via `-v <src>:<dest>:ro` bind mounts.
-                if is_ro and sf.get("src"):
+                # On local Docker daemons, host readonly seeds are kernel-enforced via `:ro` bind mounts.
+                # On remote Docker hosts, stream them into the container via tar, record in readonly_set, and chmod a-w.
+                if not self._is_remote_host and is_ro and sf.get("src"):
                     continue
                 dest = resolve_jailed_path(staging, str(sf.get("dest", "/workspace")), workdir)
                 src = sf.get("src")
@@ -1065,6 +1262,10 @@ class DockerSandboxProvider:
                     sp = resolve_path(str(src), self._base_dir)
                     if sp.is_dir():
                         dest.mkdir(parents=True, exist_ok=True)
+                        dest_rel_root = dest.relative_to(staging).as_posix()
+                        if is_ro and dest_rel_root != ".":
+                            readonly_set.add(dest_rel_root)
+                            remote_ro_container_paths.append(resolve_jailed_posix_path(workdir, str(sf.get("dest", "/workspace")))[0])
                         for item in sp.rglob("*"):
                             if not item.is_file():
                                 continue
@@ -1072,11 +1273,17 @@ class DockerSandboxProvider:
                             out.parent.mkdir(parents=True, exist_ok=True)
                             shutil.copy2(item, out)
                             any_copied = True
+                            if is_ro:
+                                readonly_set.add(out.relative_to(staging).as_posix())
                     elif sp.is_file():
                         out = dest / sp.name if dest.is_dir() else dest
                         out.parent.mkdir(parents=True, exist_ok=True)
                         shutil.copy2(sp, out)
                         any_copied = True
+                        if is_ro:
+                            rel = out.relative_to(staging).as_posix()
+                            readonly_set.add(rel)
+                            remote_ro_container_paths.append(resolve_jailed_posix_path(workdir, rel)[0])
                 elif sf.get("file_store_scope") and sf.get("file_id") and self._file_store is not None:
                     loaded = self._file_store.read_bytes(str(sf["file_store_scope"]), str(sf["file_id"]))
                     if loaded is not None:
@@ -1086,9 +1293,17 @@ class DockerSandboxProvider:
                         out.write_bytes(data)
                         any_copied = True
                         if is_ro:
-                            readonly_set.add(out.relative_to(staging).as_posix())
+                            rel = out.relative_to(staging).as_posix()
+                            readonly_set.add(rel)
+                            remote_ro_container_paths.append(resolve_jailed_posix_path(workdir, rel)[0])
             if any_copied:
                 self._import_tar_gz(container, workdir, create_tar_gz_from_dir(staging))
+                if remote_ro_container_paths:
+                    self._exec_text(
+                        container,
+                        ["sh", "-c", 'for p in "$@"; do chmod -R a-w "$p" 2>/dev/null || true; done', "_", *remote_ro_container_paths],
+                        timeout_sec=15,
+                    )
 
     def acquire(
         self, agent_name: str, thread_key: str, profile_name: str, profile_cfg: dict[str, Any]
@@ -1140,8 +1355,14 @@ class DockerSandboxProvider:
                 egress = str(profile_cfg.get("egress", "deny_all")).strip().lower()
 
                 binds = [f"{volume}:{workdir}"]
-                for host_src, dest_abs, _ in self._resolve_ro_bind_mounts(profile_cfg, workdir):
-                    binds.append(f"{host_src}:{dest_abs}:ro")
+                if not self._is_remote_host:
+                    for host_src, dest_abs, _ in self._resolve_ro_bind_mounts(profile_cfg, workdir):
+                        binds.append(f"{host_src}:{dest_abs}:ro")
+
+                custom_network = str(self._cfg.get("docker_network") or "").strip()
+                external_proxy_url = str(self._cfg.get("external_proxy_url") or "").strip()
+                custom_proxy_host = str(self._cfg.get("proxy_host") or "").strip()
+                egress_enforced = _DockerSdkClient._parse_bool_option(self._cfg, "egress_enforced") is True
 
                 host_config: dict[str, Any] = {
                     "CapDrop": ["ALL"],
@@ -1154,14 +1375,39 @@ class DockerSandboxProvider:
                 if egress == "deny_all":
                     host_config["NetworkMode"] = "none"
                 elif egress == "proxy_only":
-                    host_config["NetworkMode"] = self._ensure_internal_network_or_raise()
-                if hooks is not None and egress != "deny_all":
+                    if custom_network:
+                        if not self._docker.network_exists(custom_network):
+                            raise SandboxError(
+                                "PROVIDER_ERROR",
+                                f"Configured [sandboxes].docker_network '{custom_network}' does not exist on Docker host ({self._docker.endpoint_description}).",
+                            )
+                        host_config["NetworkMode"] = custom_network
+                    elif self._is_remote_host and (external_proxy_url or (custom_proxy_host and egress_enforced)):
+                        # Remote Docker host routing to external_proxy_url or an operator-enforced proxy_host cannot use an --internal bridge.
+                        pass
+                    elif self._is_remote_host and custom_proxy_host:
+                        raise SandboxError(
+                            "PROVIDER_ERROR",
+                            f"Remote Docker host ({self._docker.endpoint_description}) with egress='proxy_only' and proxy_host='{custom_proxy_host}' cannot reach proxy_host from an '--internal' bridge network. "
+                            "Configure [sandboxes].docker_network with a route to proxy_host, set [sandboxes].egress_enforced = true (when host firewall rules enforce egress), supply [sandboxes].external_proxy_url, or use egress='allow_all'.",
+                        )
+                    else:
+                        host_config["NetworkMode"] = self._ensure_internal_network_or_raise()
+                elif custom_network:
+                    if not self._docker.network_exists(custom_network):
+                        raise SandboxError(
+                            "PROVIDER_ERROR",
+                            f"Configured [sandboxes].docker_network '{custom_network}' does not exist on Docker host ({self._docker.endpoint_description}).",
+                        )
+                    host_config["NetworkMode"] = custom_network
+
+                if hooks is not None and not custom_proxy_host and egress != "deny_all":
                     host_config["ExtraHosts"] = ["host.docker.internal:host-gateway"]
 
-                env_list: list[str] = []
+                env_map: dict[str, str] = {}
                 if bool(profile_cfg.get("persist_user_toolchains", True)):
                     for ek, ev in build_workspace_toolchain_env(workdir, is_windows=False).items():
-                        env_list.append(f"{ek}={ev}")
+                        env_map[ek] = ev
 
                 secret_names = {
                     str(c["secret_env"]) for c in (profile_cfg.get("credentials") or [])
@@ -1169,10 +1415,15 @@ class DockerSandboxProvider:
                 }
                 for ek, ev in (profile_cfg.get("env") or {}).items():
                     if str(ek) not in secret_names:
-                        env_list.append(f"{ek}={ev}")
+                        env_map[str(ek)] = str(ev)
                 if hooks is not None:
                     for ek, ev in hooks.container_env.items():
-                        env_list.append(f"{ek}={ev}")
+                        env_map[ek] = ev
+                if external_proxy_url:
+                    for pk in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
+                        env_map[pk] = external_proxy_url
+
+                env_list = [f"{ek}={ev}" for ek, ev in env_map.items()]
 
                 create_payload = {
                     "Image": run_img,

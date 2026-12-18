@@ -196,7 +196,12 @@ public sealed class AgentSandboxManager : IAsyncDisposable
 
         if (needsIdentity && profile.CloudIdentity is { } idCfg)
         {
-            var broker = EnsureIdentityBroker(bindAddr);
+            int identityPort = 0;
+            if (Binding.Options?.TryGetValue("identity_port", out var rawIdPort) == true
+                && int.TryParse(rawIdPort, out var parsedIdPort)
+                && parsedIdPort is >= 1 and <= 65535)
+                identityPort = parsedIdPort;
+            var broker = EnsureIdentityBroker(bindAddr, identityPort);
             identityToken = broker.RegisterLease(agentName, threadKey, idCfg);
             foreach (var (k, v) in broker.BuildSandboxEnv(identityToken, idCfg, containerHost))
                 containerEnv[k] = v;
@@ -239,12 +244,12 @@ public sealed class AgentSandboxManager : IAsyncDisposable
         }
     }
 
-    private SandboxIdentityBroker EnsureIdentityBroker(IPAddress bindAddress)
+    private SandboxIdentityBroker EnsureIdentityBroker(IPAddress bindAddress, int port = 0)
     {
         if (IdentityBroker is not null) return IdentityBroker;
         lock (_servicesLock)
         {
-            IdentityBroker ??= new SandboxIdentityBroker(bindAddress, 0, onAudit: RecordUnifiedAudit);
+            IdentityBroker ??= new SandboxIdentityBroker(bindAddress, port, onAudit: RecordUnifiedAudit);
             return IdentityBroker;
         }
     }

@@ -679,6 +679,416 @@ public sealed class DirectSandboxApiTests
         }
     }
 
+    [Fact]
+    public async Task DockerEngineClient_RemoteTcpHost_And_MtlsHttps_FullLifecycle_And_RemoteReadOnlySeeds()
+    {
+        var tmp = Path.Combine(Path.GetTempPath(), $"aorg-dremote-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tmp);
+        var roSeedDir = Path.Combine(tmp, "templates");
+        Directory.CreateDirectory(roSeedDir);
+        await File.WriteAllTextAsync(Path.Combine(roSeedDir, "policy.txt"), "immutable-policy\n");
+
+        // Build self-signed test CA + server cert (SAN=IP:127.0.0.1) + client cert signed by CA.
+        var certDir = Path.Combine(tmp, "certs");
+        Directory.CreateDirectory(certDir);
+        using var caKey = System.Security.Cryptography.RSA.Create(2048);
+        var caReq = new System.Security.Cryptography.X509Certificates.CertificateRequest(
+            "CN=aorg-test-ca", caKey, System.Security.Cryptography.HashAlgorithmName.SHA256, System.Security.Cryptography.RSASignaturePadding.Pkcs1);
+        caReq.CertificateExtensions.Add(new System.Security.Cryptography.X509Certificates.X509BasicConstraintsExtension(true, false, 0, true));
+        caReq.CertificateExtensions.Add(new System.Security.Cryptography.X509Certificates.X509KeyUsageExtension(
+            System.Security.Cryptography.X509Certificates.X509KeyUsageFlags.KeyCertSign | System.Security.Cryptography.X509Certificates.X509KeyUsageFlags.CrlSign, true));
+        using var caCert = caReq.CreateSelfSigned(DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddDays(30));
+
+        using var serverKey = System.Security.Cryptography.RSA.Create(2048);
+        var serverReq = new System.Security.Cryptography.X509Certificates.CertificateRequest(
+            "CN=127.0.0.1", serverKey, System.Security.Cryptography.HashAlgorithmName.SHA256, System.Security.Cryptography.RSASignaturePadding.Pkcs1);
+        var san = new System.Security.Cryptography.X509Certificates.SubjectAlternativeNameBuilder();
+        san.AddIpAddress(IPAddress.Loopback);
+        san.AddDnsName("localhost");
+        serverReq.CertificateExtensions.Add(san.Build());
+        using var serverCertPublic = serverReq.Create(caCert, DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddDays(10), [1, 2, 3, 4]);
+        using var serverCert = System.Security.Cryptography.X509Certificates.RSACertificateExtensions.CopyWithPrivateKey(serverCertPublic, serverKey);
+
+        using var clientKey = System.Security.Cryptography.RSA.Create(2048);
+        var clientReq = new System.Security.Cryptography.X509Certificates.CertificateRequest(
+            "CN=aorg-docker-client", clientKey, System.Security.Cryptography.HashAlgorithmName.SHA256, System.Security.Cryptography.RSASignaturePadding.Pkcs1);
+        using var clientCertPublic = clientReq.Create(caCert, DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddDays(10), [5, 6, 7, 8]);
+        using var clientCert = System.Security.Cryptography.X509Certificates.RSACertificateExtensions.CopyWithPrivateKey(clientCertPublic, clientKey);
+
+        await File.WriteAllTextAsync(Path.Combine(certDir, "ca.pem"), caCert.ExportCertificatePem());
+        await File.WriteAllTextAsync(Path.Combine(certDir, "cert.pem"), clientCert.ExportCertificatePem());
+        await File.WriteAllTextAsync(Path.Combine(certDir, "key.pem"), clientKey.ExportPkcs8PrivateKeyPem());
+
+        // Helper to start a mock remote Docker Engine over plain TCP or TLS/mTLS.
+        async Task<(TcpListener Listener, Task ServerTask, CancellationTokenSource Cts, int Port,
+            ConcurrentBag<JsonDocument> CreatePayloads, ConcurrentBag<List<string>> ExecCmdHistory,
+            ConcurrentBag<byte[]> StdinPayloads, ConcurrentBag<bool> ClientCertSeen)> StartMockRemoteDockerAsync(
+            System.Security.Cryptography.X509Certificates.X509Certificate2? tlsServerCert, bool requireClientCert)
+        {
+            var createPayloads = new ConcurrentBag<JsonDocument>();
+            var execCmdHistory = new ConcurrentBag<List<string>>();
+            var stdinPayloads = new ConcurrentBag<byte[]>();
+            var clientCertSeen = new ConcurrentBag<bool>();
+            var images = new ConcurrentDictionary<string, bool>(StringComparer.Ordinal) { ["python:3.12-alpine"] = true };
+            var containers = new ConcurrentDictionary<string, bool>(StringComparer.Ordinal);
+            var volumes = new ConcurrentDictionary<string, bool>(StringComparer.Ordinal);
+            var networks = new ConcurrentDictionary<string, bool>(StringComparer.Ordinal) { ["custom-remote-net"] = true };
+            var execCmds = new ConcurrentDictionary<string, (List<string> Cmd, bool AttachStdin)>(StringComparer.Ordinal);
+            var execExitCodes = new ConcurrentDictionary<string, int>(StringComparer.Ordinal);
+            int execCounter = 0;
+
+            var cts = new CancellationTokenSource();
+            var listener = new TcpListener(IPAddress.Loopback, 0);
+            listener.Start();
+            int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+
+            var task = Task.Run(async () =>
+            {
+                while (!cts.IsCancellationRequested)
+                {
+                    TcpClient tcp;
+                    try { tcp = await listener.AcceptTcpClientAsync(cts.Token); }
+                    catch { break; }
+
+                    _ = Task.Run(async () =>
+                    {
+                        using (tcp)
+                        await using (var rawStream = tcp.GetStream())
+                        {
+                            Stream io = rawStream;
+                            System.Net.Security.SslStream? ssl = null;
+                            try
+                            {
+                                if (tlsServerCert is not null)
+                                {
+                                    ssl = new System.Net.Security.SslStream(rawStream, leaveInnerStreamOpen: false,
+                                        userCertificateValidationCallback: (_, cert, _, _) => !requireClientCert || cert is not null);
+                                    await ssl.AuthenticateAsServerAsync(new System.Net.Security.SslServerAuthenticationOptions
+                                    {
+                                        ServerCertificate = tlsServerCert,
+                                        ClientCertificateRequired = requireClientCert,
+                                        CertificateRevocationCheckMode = System.Security.Cryptography.X509Certificates.X509RevocationMode.NoCheck
+                                    }, cts.Token);
+                                    clientCertSeen.Add(ssl.RemoteCertificate is not null);
+                                    io = ssl;
+                                }
+
+                                var (method, target, headers, body, leftover) = await ReadRawHttpRequestAsync(io, cts.Token);
+                                var qIdx = target.IndexOf('?');
+                                var path = qIdx >= 0 ? target[..qIdx] : target;
+                                if (path.Length > 3 && path.StartsWith("/v", StringComparison.Ordinal) && char.IsDigit(path[2]))
+                                {
+                                    var nextSlash = path.IndexOf('/', 2);
+                                    if (nextSlash > 0) path = path[nextSlash..];
+                                }
+                                var query = qIdx >= 0 ? target[(qIdx + 1)..] : "";
+
+                                async Task WriteJsonAsync(int status, string json)
+                                {
+                                    var b = Encoding.UTF8.GetBytes(json);
+                                    var h = $"HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {b.Length}\r\nConnection: close\r\n\r\n";
+                                    await io.WriteAsync(Encoding.ASCII.GetBytes(h));
+                                    await io.WriteAsync(b);
+                                    await io.FlushAsync();
+                                }
+
+                                async Task WriteEmptyAsync(int status)
+                                {
+                                    var h = $"HTTP/1.1 {status} No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                                    await io.WriteAsync(Encoding.ASCII.GetBytes(h));
+                                    await io.FlushAsync();
+                                }
+
+                                if (method == "GET" && path.StartsWith("/images/") && path.EndsWith("/json"))
+                                {
+                                    var img = Uri.UnescapeDataString(path["/images/".Length..^"/json".Length]);
+                                    if (images.ContainsKey(img)) await WriteJsonAsync(200, """{"Id":"sha256:remote"}""");
+                                    else await WriteJsonAsync(404, """{"message":"No such image"}""");
+                                }
+                                else if (method == "GET" && path.StartsWith("/containers/") && path.EndsWith("/json"))
+                                {
+                                    var name = Uri.UnescapeDataString(path["/containers/".Length..^"/json".Length]);
+                                    if (containers.TryGetValue(name, out var running))
+                                        await WriteJsonAsync(200, $"{{\"Id\":\"{name}\",\"State\":{{\"Running\":{(running ? "true" : "false")}}}}}");
+                                    else
+                                        await WriteJsonAsync(404, """{"message":"No such container"}""");
+                                }
+                                else if (method == "POST" && path == "/containers/create")
+                                {
+                                    var qs = ParseQuery(query);
+                                    var name = qs.GetValueOrDefault("name", "c1");
+                                    createPayloads.Add(JsonDocument.Parse(body));
+                                    containers[name] = false;
+                                    await WriteJsonAsync(201, $"{{\"Id\":\"{name}\"}}");
+                                }
+                                else if (method == "POST" && path.StartsWith("/containers/") && path.EndsWith("/start"))
+                                {
+                                    var name = Uri.UnescapeDataString(path["/containers/".Length..^"/start".Length]);
+                                    containers[name] = true;
+                                    await WriteEmptyAsync(204);
+                                }
+                                else if (method == "DELETE" && path.StartsWith("/containers/"))
+                                {
+                                    var name = Uri.UnescapeDataString(path["/containers/".Length..]);
+                                    containers.TryRemove(name, out _);
+                                    await WriteEmptyAsync(204);
+                                }
+                                else if (method == "GET" && path.StartsWith("/volumes/"))
+                                {
+                                    var vol = Uri.UnescapeDataString(path["/volumes/".Length..]);
+                                    if (volumes.ContainsKey(vol)) await WriteJsonAsync(200, $"{{\"Name\":\"{vol}\"}}");
+                                    else await WriteJsonAsync(404, """{"message":"No such volume"}""");
+                                }
+                                else if (method == "POST" && path == "/volumes/create")
+                                {
+                                    using var doc = JsonDocument.Parse(body);
+                                    var vol = doc.RootElement.GetProperty("Name").GetString()!;
+                                    volumes[vol] = true;
+                                    await WriteJsonAsync(201, $"{{\"Name\":\"{vol}\"}}");
+                                }
+                                else if (method == "DELETE" && path.StartsWith("/volumes/"))
+                                {
+                                    var vol = Uri.UnescapeDataString(path["/volumes/".Length..]);
+                                    volumes.TryRemove(vol, out _);
+                                    await WriteEmptyAsync(204);
+                                }
+                                else if (method == "GET" && path.StartsWith("/networks/"))
+                                {
+                                    var net = Uri.UnescapeDataString(path["/networks/".Length..]);
+                                    if (networks.ContainsKey(net)) await WriteJsonAsync(200, $"{{\"Name\":\"{net}\"}}");
+                                    else await WriteJsonAsync(404, """{"message":"No such network"}""");
+                                }
+                                else if (method == "POST" && path.StartsWith("/containers/") && path.EndsWith("/exec"))
+                                {
+                                    var execId = $"rexec-{Interlocked.Increment(ref execCounter)}";
+                                    using var doc = JsonDocument.Parse(body);
+                                    var cmd = doc.RootElement.GetProperty("Cmd").EnumerateArray().Select(x => x.GetString()!).ToList();
+                                    bool attachStdin = doc.RootElement.TryGetProperty("AttachStdin", out var asi) && asi.GetBoolean();
+                                    execCmds[execId] = (cmd, attachStdin);
+                                    execCmdHistory.Add(cmd);
+                                    await WriteJsonAsync(201, $"{{\"Id\":\"{execId}\"}}");
+                                }
+                                else if (method == "POST" && path.StartsWith("/exec/") && path.EndsWith("/start"))
+                                {
+                                    var execId = Uri.UnescapeDataString(path["/exec/".Length..^"/start".Length]);
+                                    var (cmd, attachStdin) = execCmds[execId];
+                                    var upgradeResp = headers.ContainsKey("Upgrade")
+                                        ? "HTTP/1.1 101 UPGRADED\r\nContent-Type: application/vnd.docker.raw-stream\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\n"
+                                        : "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.docker.raw-stream\r\n\r\n";
+                                    await io.WriteAsync(Encoding.ASCII.GetBytes(upgradeResp));
+                                    await io.FlushAsync();
+
+                                    if (attachStdin)
+                                    {
+                                        using var inBuf = new MemoryStream();
+                                        if (leftover.Length > 0) inBuf.Write(leftover);
+                                        var tmpBuf = new byte[4096];
+                                        int n;
+                                        while ((n = await io.ReadAsync(tmpBuf)) > 0)
+                                            inBuf.Write(tmpBuf, 0, n);
+                                        stdinPayloads.Add(inBuf.ToArray());
+                                        execExitCodes[execId] = 0;
+                                    }
+                                    else if (cmd.Count >= 3 && cmd[2].Contains("echo remote-ok", StringComparison.Ordinal))
+                                    {
+                                        await io.WriteAsync(EncodeDockerFrame(1, Encoding.UTF8.GetBytes("remote-ok\n")));
+                                        execExitCodes[execId] = 0;
+                                    }
+                                    else
+                                    {
+                                        execExitCodes[execId] = 0;
+                                    }
+                                    await io.FlushAsync();
+                                }
+                                else if (method == "GET" && path.StartsWith("/exec/") && path.EndsWith("/json"))
+                                {
+                                    var execId = Uri.UnescapeDataString(path["/exec/".Length..^"/json".Length]);
+                                    await WriteJsonAsync(200, $"{{\"Running\":false,\"ExitCode\":{execExitCodes.GetValueOrDefault(execId, 0)}}}");
+                                }
+                                else
+                                {
+                                    await WriteJsonAsync(404, $"{{\"message\":\"unhandled {method} {path}\"}}");
+                                }
+                            }
+                            catch { }
+                            finally
+                            {
+                                if (ssl is not null) await ssl.DisposeAsync();
+                            }
+                        }
+                    });
+                }
+            });
+            await Task.CompletedTask;
+            return (listener, task, cts, port, createPayloads, execCmdHistory, stdinPayloads, clientCertSeen);
+        }
+
+        // 1. Plain remote TCP host: verify no host :ro bind mounts, tar-streamed readonly seed + chmod a-w, docker_network, proxy_host
+        var tcpSrv = await StartMockRemoteDockerAsync(tlsServerCert: null, requireClientCert: false);
+        try
+        {
+            var profile = new SandboxProfileEntry(
+                Name: "remote-tcp",
+                Image: "python:3.12-alpine",
+                Egress: "proxy_only",
+                AllowedHosts: ["pypi.org"],
+                SeedFiles: [new SandboxSeedFileEntry(SourcePath: roSeedDir, DestinationPath: "/workspace/templates", ReadOnly: true)]);
+            var binding = new SandboxBindingEntry(
+                Backend: "docker",
+                SnapshotOnIdle: false,
+                WorkspaceArchive: "none",
+                Profiles: new Dictionary<string, SandboxProfileEntry> { ["remote-tcp"] = profile },
+                Options: new Dictionary<string, string>
+                {
+                    ["docker_host"] = $"tcp://127.0.0.1:{tcpSrv.Port}",
+                    ["docker_network"] = "custom-remote-net",
+                    ["proxy_host"] = "10.9.8.7",
+                });
+
+            await using var mgr = AgentSandboxManager.TryCreate(binding, tmp, new InMemoryAgentThreadStore(), null, "node-remote-tcp")!;
+            Assert.Contains($"http://127.0.0.1:{tcpSrv.Port}", mgr.Provider.BackendDescription);
+
+            var acq = await mgr.AcquireAsync("RemoteCoder", "t-tcp", profile);
+            var createDoc = Assert.Single(tcpSrv.CreatePayloads);
+            var hostCfg = createDoc.RootElement.GetProperty("HostConfig");
+            var binds = hostCfg.GetProperty("Binds").EnumerateArray().Select(e => e.GetString()!).ToList();
+            // Only the named volume is mounted; NO host path bind mount for remote Docker host!
+            Assert.Single(binds);
+            Assert.DoesNotContain(binds, b => b.Contains(roSeedDir, StringComparison.Ordinal));
+            Assert.Equal("custom-remote-net", hostCfg.GetProperty("NetworkMode").GetString());
+            // Explicit proxy_host omits ExtraHosts (host-gateway) and injects proxy_host into HTTP_PROXY
+            Assert.True(!hostCfg.TryGetProperty("ExtraHosts", out var eh) || eh.ValueKind == JsonValueKind.Null);
+            var envEntries = createDoc.RootElement.GetProperty("Env").EnumerateArray().Select(e => e.GetString()!).ToList();
+            Assert.Contains(envEntries, e => e.StartsWith("HTTP_PROXY=", StringComparison.Ordinal) && e.Contains("@10.9.8.7:", StringComparison.Ordinal));
+
+            // Readonly seed was streamed via tar and chmod a-w executed
+            Assert.Contains(tcpSrv.ExecCmdHistory, c => c.Count >= 2 && c[0] == "tar" && c[1] == "-xzf");
+            Assert.Contains(tcpSrv.ExecCmdHistory, c => c.Any(arg => arg.Contains("chmod -R a-w", StringComparison.Ordinal)));
+            Assert.NotEmpty(tcpSrv.StdinPayloads);
+
+            // And readonly enforcement blocks writes on the seeded path
+            var roEx = await Assert.ThrowsAsync<SandboxException>(() => acq.Sandbox.WriteFileTextAsync("templates/policy.txt", "overwrite"));
+            Assert.Equal(SandboxErrorCode.ReadOnlyViolation, roEx.Code);
+
+            var res = await acq.Sandbox.ExecAsync(new SandboxExecRequest("echo remote-ok"));
+            Assert.Equal(0, res.ExitCode);
+            Assert.Equal("remote-ok\n", res.Stdout);
+
+            await mgr.DestroyAsync("RemoteCoder", "t-tcp", purgeWorkspace: true);
+        }
+        finally
+        {
+            tcpSrv.Cts.Cancel();
+            tcpSrv.Listener.Stop();
+            try { await tcpSrv.ServerTask; } catch { }
+            foreach (var d in tcpSrv.CreatePayloads) d.Dispose();
+        }
+
+        // 2. Remote HTTPS + mTLS host (tcp:// + docker_tls_verify=true + docker_cert_path)
+        var mtlsSrv = await StartMockRemoteDockerAsync(tlsServerCert: serverCert, requireClientCert: true);
+        try
+        {
+            var profile = new SandboxProfileEntry(Name: "remote-mtls", Image: "python:3.12-alpine", Egress: "deny_all");
+            var binding = new SandboxBindingEntry(
+                Backend: "docker",
+                SnapshotOnIdle: false,
+                WorkspaceArchive: "none",
+                Profiles: new Dictionary<string, SandboxProfileEntry> { ["remote-mtls"] = profile },
+                Options: new Dictionary<string, string>
+                {
+                    ["docker_host"] = $"tcp://127.0.0.1:{mtlsSrv.Port}",
+                    ["docker_tls_verify"] = "true",
+                    ["docker_cert_path"] = certDir,
+                });
+
+            await using var mgr = AgentSandboxManager.TryCreate(binding, tmp, new InMemoryAgentThreadStore(), null, "node-remote-mtls")!;
+            Assert.Contains($"https://127.0.0.1:{mtlsSrv.Port}", mgr.Provider.BackendDescription);
+
+            var acq = await mgr.AcquireAsync("MtlsCoder", "t-mtls", profile);
+            var res = await acq.Sandbox.ExecAsync(new SandboxExecRequest("echo remote-ok"));
+            Assert.Equal(0, res.ExitCode);
+            Assert.Equal("remote-ok\n", res.Stdout);
+            await acq.Sandbox.WriteFileBytesAsync("tls.txt", Encoding.UTF8.GetBytes("tls-stdin"));
+            Assert.Contains(mtlsSrv.StdinPayloads, b => Encoding.UTF8.GetString(b) == "tls-stdin");
+            Assert.All(mtlsSrv.ClientCertSeen, seen => Assert.True(seen));
+            await mgr.DestroyAsync("MtlsCoder", "t-mtls", purgeWorkspace: true);
+        }
+        finally
+        {
+            mtlsSrv.Cts.Cancel();
+            mtlsSrv.Listener.Stop();
+            try { await mtlsSrv.ServerTask; } catch { }
+            foreach (var d in mtlsSrv.CreatePayloads) d.Dispose();
+        }
+
+        // 3. One-way TLS (CA-only without client cert) and insecure TLS (docker_tls_verify=false)
+        var oneWaySrv = await StartMockRemoteDockerAsync(tlsServerCert: serverCert, requireClientCert: false);
+        try
+        {
+            var profile = new SandboxProfileEntry(Name: "remote-oneway", Image: "python:3.12-alpine", Egress: "deny_all");
+            var caOnlyBinding = new SandboxBindingEntry(
+                Backend: "docker",
+                SnapshotOnIdle: false,
+                WorkspaceArchive: "none",
+                Profiles: new Dictionary<string, SandboxProfileEntry> { ["remote-oneway"] = profile },
+                Options: new Dictionary<string, string>
+                {
+                    ["docker_host"] = $"tcp://127.0.0.1:{oneWaySrv.Port}",
+                    ["docker_ca_cert"] = Path.Combine(certDir, "ca.pem"),
+                });
+            await using (var mgr = AgentSandboxManager.TryCreate(caOnlyBinding, tmp, new InMemoryAgentThreadStore(), null, "node-ca")!)
+            {
+                var acq = await mgr.AcquireAsync("CaCoder", "t-ca", profile);
+                var res = await acq.Sandbox.ExecAsync(new SandboxExecRequest("echo remote-ok"));
+                Assert.Equal(0, res.ExitCode);
+                await mgr.DestroyAsync("CaCoder", "t-ca", purgeWorkspace: true);
+            }
+
+            var noVerifyBinding = new SandboxBindingEntry(
+                Backend: "docker",
+                SnapshotOnIdle: false,
+                WorkspaceArchive: "none",
+                Profiles: new Dictionary<string, SandboxProfileEntry> { ["remote-oneway"] = profile },
+                Options: new Dictionary<string, string>
+                {
+                    ["docker_host"] = $"https://127.0.0.1:{oneWaySrv.Port}",
+                    ["docker_tls_verify"] = "false",
+                });
+            await using (var mgr = AgentSandboxManager.TryCreate(noVerifyBinding, tmp, new InMemoryAgentThreadStore(), null, "node-noverify")!)
+            {
+                var acq = await mgr.AcquireAsync("NoVerifyCoder", "t-nv", profile);
+                var res = await acq.Sandbox.ExecAsync(new SandboxExecRequest("echo remote-ok"));
+                Assert.Equal(0, res.ExitCode);
+                await mgr.DestroyAsync("NoVerifyCoder", "t-nv", purgeWorkspace: true);
+            }
+        }
+        finally
+        {
+            oneWaySrv.Cts.Cancel();
+            oneWaySrv.Listener.Stop();
+            try { await oneWaySrv.ServerTask; } catch { }
+            foreach (var d in oneWaySrv.CreatePayloads) d.Dispose();
+        }
+
+        // 4. Fail-fast validation for invalid TLS/SSH config
+        var sshEx = Assert.Throws<SandboxException>(() => DockerSandboxProvider.ResolveEndpointUri(
+            new Dictionary<string, string> { ["docker_host"] = "ssh://ubuntu@10.0.0.5" }));
+        Assert.Equal(SandboxErrorCode.ProviderError, sshEx.Code);
+        Assert.Contains("ssh://", sshEx.Message);
+
+        var missingDirEx = Assert.Throws<SandboxException>(() => DockerSandboxProvider.BuildTlsCredentials(
+            new Uri("https://docker.internal:2376"),
+            new Dictionary<string, string> { ["docker_cert_path"] = Path.Combine(tmp, "does-not-exist") }));
+        Assert.Equal(SandboxErrorCode.ProviderError, missingDirEx.Code);
+
+        var unpairedEx = Assert.Throws<SandboxException>(() => DockerSandboxProvider.BuildTlsCredentials(
+            new Uri("https://docker.internal:2376"),
+            new Dictionary<string, string> { ["docker_client_cert"] = Path.Combine(certDir, "cert.pem") }));
+        Assert.Equal(SandboxErrorCode.ProviderError, unpairedEx.Code);
+
+        if (Directory.Exists(tmp)) Directory.Delete(tmp, recursive: true);
+    }
+
     private static async Task<(string Method, string Target, Dictionary<string, string> Headers, string Body, byte[] Leftover)> ReadRawHttpRequestAsync(Stream stream, CancellationToken ct)
     {
         var buf = new List<byte>(1024);

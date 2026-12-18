@@ -565,3 +565,324 @@ def test_local_dir_missing_posix_shell_explicit_error_while_file_tools_work(tmp_
         assert "docker" in msg and "k8s_agent_sandbox" in msg
     finally:
         mgr.close()
+
+
+def _generate_test_mtls_certs(cert_dir: Path) -> bool:
+    import shutil
+    import subprocess
+
+    if not shutil.which("openssl"):
+        return False
+    cert_dir.mkdir(parents=True, exist_ok=True)
+    ca_key = cert_dir / "ca-key.pem"
+    ca_cert = cert_dir / "ca.pem"
+    srv_key = cert_dir / "server-key.pem"
+    srv_csr = cert_dir / "server.csr"
+    srv_cert = cert_dir / "server-cert.pem"
+    srv_ext = cert_dir / "server-ext.cnf"
+    cli_key = cert_dir / "key.pem"
+    cli_csr = cert_dir / "client.csr"
+    cli_cert = cert_dir / "cert.pem"
+
+    srv_ext.write_text("subjectAltName = IP:127.0.0.1,DNS:localhost\n", encoding="utf-8")
+    cmds = [
+        ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", str(ca_key), "-out", str(ca_cert), "-days", "2", "-subj", "/CN=aorg-py-ca"],
+        ["openssl", "req", "-newkey", "rsa:2048", "-nodes", "-keyout", str(srv_key), "-out", str(srv_csr), "-subj", "/CN=127.0.0.1"],
+        ["openssl", "x509", "-req", "-in", str(srv_csr), "-CA", str(ca_cert), "-CAkey", str(ca_key), "-CAcreateserial", "-out", str(srv_cert), "-days", "2", "-extfile", str(srv_ext)],
+        ["openssl", "req", "-newkey", "rsa:2048", "-nodes", "-keyout", str(cli_key), "-out", str(cli_csr), "-subj", "/CN=aorg-py-client"],
+        ["openssl", "x509", "-req", "-in", str(cli_csr), "-CA", str(ca_cert), "-CAkey", str(ca_key), "-CAcreateserial", "-out", str(cli_cert), "-days", "2"],
+    ]
+    for cmd in cmds:
+        r = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        if r.returncode != 0:
+            return False
+    return True
+
+
+def test_docker_engine_client_remote_tcp_and_mtls_https_lifecycle(tmp_path: Path) -> None:
+    pytest.importorskip("docker")
+    import ssl
+    from autoorg_core.sandbox_docker import _DockerSdkClient
+
+    ro_seed_dir = tmp_path / "templates"
+    ro_seed_dir.mkdir()
+    (ro_seed_dir / "policy.txt").write_text("immutable-py-policy\n", encoding="utf-8")
+
+    def _start_mock_remote_docker(ssl_ctx: ssl.SSLContext | None = None):
+        create_payloads: list[dict] = []
+        exec_cmd_history: list[list[str]] = []
+        stdin_chunks: list[bytes] = []
+        client_certs_seen: list[bool] = []
+        images: set[str] = {"python:3.12-alpine"}
+        containers: dict[str, bool] = {}
+        volumes: set[str] = set()
+        networks: set[str] = {"custom-remote-net"}
+        exec_cmds: dict[str, tuple[list[str], bool]] = {}
+        exec_exit: dict[str, int] = {}
+        exec_seq = 0
+        stop_ev = threading.Event()
+
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("127.0.0.1", 0))
+        port = srv.getsockname()[1]
+        srv.listen(32)
+        srv.settimeout(0.2)
+
+        def _send_json(conn: socket.socket, status: int, obj: object) -> None:
+            raw = json.dumps(obj).encode("utf-8")
+            conn.sendall(
+                f"HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {len(raw)}\r\nConnection: close\r\n\r\n".encode("ascii")
+                + raw
+            )
+
+        def _send_empty(conn: socket.socket, status: int) -> None:
+            conn.sendall(f"HTTP/1.1 {status} No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".encode("ascii"))
+
+        def _handle(raw_conn: socket.socket) -> None:
+            nonlocal exec_seq
+            conn: socket.socket = raw_conn
+            try:
+                if ssl_ctx is not None:
+                    conn = ssl_ctx.wrap_socket(raw_conn, server_side=True)
+                    client_certs_seen.append(bool(conn.getpeercert()))
+                with conn:
+                    method, target, _hdrs, body, leftover = _read_raw_http_request(conn)
+                    parsed = urlparse(target)
+                    path = parsed.path
+                    if path.startswith("/v") and len(path) > 3 and path[2].isdigit():
+                        slash = path.find("/", 2)
+                        if slash > 0:
+                            path = path[slash:]
+                    qs = {k: v[0] for k, v in parse_qs(parsed.query).items()}
+
+                    if method == "GET" and path == "/version":
+                        _send_json(conn, 200, {"Version": "27.0.0", "ApiVersion": "1.45"})
+                    elif method == "GET" and path.startswith("/images/") and path.endswith("/json"):
+                        img = unquote(path[len("/images/") : -len("/json")])
+                        if img in images:
+                            _send_json(conn, 200, {"Id": "sha256:remote"})
+                        else:
+                            _send_json(conn, 404, {"message": "No such image"})
+                    elif method == "GET" and path.startswith("/containers/") and path.endswith("/json"):
+                        name = unquote(path[len("/containers/") : -len("/json")])
+                        if name in containers:
+                            _send_json(conn, 200, {"Id": name, "State": {"Running": containers[name]}})
+                        else:
+                            _send_json(conn, 404, {"message": "No such container"})
+                    elif method == "POST" and path == "/containers/create":
+                        name = qs.get("name", "c1")
+                        spec = json.loads(body.decode("utf-8"))
+                        create_payloads.append(spec)
+                        containers[name] = False
+                        _send_json(conn, 201, {"Id": name})
+                    elif method == "POST" and path.startswith("/containers/") and path.endswith("/start"):
+                        name = unquote(path[len("/containers/") : -len("/start")])
+                        containers[name] = True
+                        _send_empty(conn, 204)
+                    elif method == "DELETE" and path.startswith("/containers/"):
+                        name = unquote(path[len("/containers/") :])
+                        containers.pop(name, None)
+                        _send_empty(conn, 204)
+                    elif method == "GET" and path.startswith("/volumes/"):
+                        vol = unquote(path[len("/volumes/") :])
+                        if vol in volumes:
+                            _send_json(conn, 200, {"Name": vol})
+                        else:
+                            _send_json(conn, 404, {"message": "No such volume"})
+                    elif method == "POST" and path == "/volumes/create":
+                        vol = json.loads(body.decode("utf-8"))["Name"]
+                        volumes.add(vol)
+                        _send_json(conn, 201, {"Name": vol})
+                    elif method == "DELETE" and path.startswith("/volumes/"):
+                        vol = unquote(path[len("/volumes/") :])
+                        volumes.discard(vol)
+                        _send_empty(conn, 204)
+                    elif method == "GET" and path.startswith("/networks/"):
+                        net = unquote(path[len("/networks/") :])
+                        if net in networks:
+                            _send_json(conn, 200, {"Name": net})
+                        else:
+                            _send_json(conn, 404, {"message": "No such network"})
+                    elif method == "POST" and path.startswith("/containers/") and path.endswith("/exec"):
+                        exec_seq += 1
+                        eid = f"rexec-{exec_seq}"
+                        obj = json.loads(body.decode("utf-8"))
+                        cmd = list(obj["Cmd"])
+                        exec_cmds[eid] = (cmd, bool(obj.get("AttachStdin", False)))
+                        exec_cmd_history.append(cmd)
+                        _send_json(conn, 201, {"Id": eid})
+                    elif method == "POST" and path.startswith("/exec/") and path.endswith("/start"):
+                        eid = unquote(path[len("/exec/") : -len("/start")])
+                        cmd, attach_stdin = exec_cmds[eid]
+                        if attach_stdin:
+                            conn.sendall(
+                                b"HTTP/1.1 101 UPGRADED\r\nContent-Type: application/vnd.docker.raw-stream\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\n"
+                            )
+                            in_data = bytearray(leftover)
+                            while True:
+                                c = conn.recv(4096)
+                                if not c:
+                                    break
+                                in_data.extend(c)
+                            stdin_chunks.append(bytes(in_data))
+                            exec_exit[eid] = 0
+                        else:
+                            frames = b""
+                            if len(cmd) >= 3 and "echo remote-ok" in cmd[2]:
+                                frames = _encode_docker_frame(1, b"remote-py-ok\n")
+                            exec_exit[eid] = 0
+                            conn.sendall(
+                                b"HTTP/1.1 101 UPGRADED\r\nContent-Type: application/vnd.docker.multiplexed-stream\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\n"
+                            )
+                            if frames:
+                                import time as _t
+                                _t.sleep(0.02)
+                                conn.sendall(frames)
+                    elif method == "GET" and path.startswith("/exec/") and path.endswith("/json"):
+                        eid = unquote(path[len("/exec/") : -len("/json")])
+                        _send_json(conn, 200, {"Running": False, "ExitCode": exec_exit.get(eid, 0)})
+                    else:
+                        _send_json(conn, 404, {"message": f"unhandled {method} {path}"})
+            except Exception:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+        def _serve() -> None:
+            while not stop_ev.is_set():
+                try:
+                    c, _ = srv.accept()
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+                threading.Thread(target=_handle, args=(c,), daemon=True).start()
+
+        t = threading.Thread(target=_serve, daemon=True)
+        t.start()
+        return srv, t, stop_ev, port, create_payloads, exec_cmd_history, stdin_chunks, client_certs_seen
+
+    # 1. Plain remote TCP host: verify no host :ro bind mounts, tar-streamed readonly seed + chmod a-w, docker_network, proxy_host
+    srv, t, stop_ev, port, create_payloads, exec_history, stdin_chunks, _ = _start_mock_remote_docker()
+    profile = {
+        "image": "python:3.12-alpine",
+        "egress": "proxy_only",
+        "allowed_hosts": ["pypi.org"],
+        "seed_files": [{"src": str(ro_seed_dir), "dest": "/workspace/templates", "readonly": True}],
+    }
+    cfg = {
+        "backend": "docker",
+        "docker_host": f"tcp://127.0.0.1:{port}",
+        "docker_network": "custom-remote-net",
+        "proxy_host": "10.9.8.7",
+        "snapshot_on_idle": False,
+        "workspace_archive": "none",
+        "profiles": {"remote-tcp": profile},
+    }
+    mgr = AgentSandboxManager(cfg, base_dir=tmp_path, threads=InMemoryThreadStore(), file_store=None, host_node="py-remote-tcp")
+    try:
+        assert f"http://127.0.0.1:{port}" in mgr.provider.backend_description
+        sbx, _lease, _created, _ = mgr.acquire("RemotePyCoder", "t-tcp", "remote-tcp", profile)
+        assert len(create_payloads) == 1
+        hc = create_payloads[0]["HostConfig"]
+        binds = hc["Binds"]
+        assert len(binds) == 1
+        assert all(str(ro_seed_dir) not in b for b in binds)
+        assert hc["NetworkMode"] == "custom-remote-net"
+        assert not hc.get("ExtraHosts")
+        assert any(e.startswith("HTTP_PROXY=") and "@10.9.8.7:" in e for e in create_payloads[0]["Env"])
+
+        # Readonly seed streamed via tar and chmod a-w executed
+        assert any(len(c) >= 2 and c[0] == "tar" and c[1] == "-xzf" for c in exec_history)
+        assert any(any("chmod -R a-w" in a for a in c) for c in exec_history)
+        assert stdin_chunks
+
+        with pytest.raises(SandboxError) as ro_exc:
+            sbx.write_file_text("templates/policy.txt", "overwrite")
+        assert ro_exc.value.code == "READ_ONLY_VIOLATION"
+
+        res = sbx.exec("echo remote-ok")
+        assert res.exit_code == 0 and res.stdout == "remote-py-ok\n"
+        mgr.destroy("RemotePyCoder", "t-tcp", purge_workspace=True)
+    finally:
+        mgr.close()
+        stop_ev.set()
+        srv.close()
+        t.join(timeout=2)
+
+    # 2. Remote HTTPS + mTLS host (tcp:// + docker_tls_verify=True + docker_cert_path)
+    cert_dir = tmp_path / "certs"
+    if _generate_test_mtls_certs(cert_dir):
+        ssl_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ssl_ctx.load_cert_chain(certfile=str(cert_dir / "server-cert.pem"), keyfile=str(cert_dir / "server-key.pem"))
+        ssl_ctx.load_verify_locations(cafile=str(cert_dir / "ca.pem"))
+        ssl_ctx.verify_mode = ssl.CERT_REQUIRED
+
+        srv2, t2, stop_ev2, tls_port, _cp2, _eh2, stdin2, certs_seen = _start_mock_remote_docker(ssl_ctx)
+        mtls_profile = {"image": "python:3.12-alpine", "egress": "deny_all"}
+        mtls_cfg = {
+            "backend": "docker",
+            "docker_host": f"tcp://127.0.0.1:{tls_port}",
+            "docker_tls_verify": True,
+            "docker_cert_path": str(cert_dir),
+            "snapshot_on_idle": False,
+            "workspace_archive": "none",
+            "profiles": {"remote-mtls": mtls_profile},
+        }
+        mgr2 = AgentSandboxManager(mtls_cfg, base_dir=tmp_path, threads=InMemoryThreadStore(), file_store=None, host_node="py-mtls")
+        try:
+            assert f"https://127.0.0.1:{tls_port}" in mgr2.provider.backend_description
+            sbx2, _, _, _ = mgr2.acquire("MtlsPyCoder", "t-mtls", "remote-mtls", mtls_profile)
+            res2 = sbx2.exec("echo remote-ok")
+            assert res2.exit_code == 0 and res2.stdout == "remote-py-ok\n"
+            sbx2.write_file_bytes("tls.txt", b"py-tls-stdin")
+            assert b"py-tls-stdin" in stdin2
+            assert certs_seen and all(certs_seen)
+            mgr2.destroy("MtlsPyCoder", "t-mtls", purge_workspace=True)
+        finally:
+            mgr2.close()
+            stop_ev2.set()
+            srv2.close()
+            t2.join(timeout=2)
+
+        # 3. One-way TLS (docker_ca_cert only) + insecure TLS (docker_tls_verify=False)
+        ssl_ctx_oneway = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ssl_ctx_oneway.load_cert_chain(certfile=str(cert_dir / "server-cert.pem"), keyfile=str(cert_dir / "server-key.pem"))
+        ssl_ctx_oneway.verify_mode = ssl.CERT_NONE
+        srv3, t3, stop_ev3, ow_port, *_ = _start_mock_remote_docker(ssl_ctx_oneway)
+        try:
+            for opts in (
+                {"docker_host": f"tcp://127.0.0.1:{ow_port}", "docker_ca_cert": str(cert_dir / "ca.pem")},
+                {"docker_host": f"https://127.0.0.1:{ow_port}", "docker_tls_verify": False},
+            ):
+                ow_cfg = {"backend": "docker", **opts, "snapshot_on_idle": False, "workspace_archive": "none", "profiles": {"ow": mtls_profile}}
+                mgr3 = AgentSandboxManager(ow_cfg, base_dir=tmp_path, threads=InMemoryThreadStore(), file_store=None)
+                try:
+                    sbx3, _, _, _ = mgr3.acquire("OwPyCoder", "t-ow", "ow", mtls_profile)
+                    assert sbx3.exec("echo remote-ok").exit_code == 0
+                    mgr3.destroy("OwPyCoder", "t-ow", purge_workspace=True)
+                finally:
+                    mgr3.close()
+        finally:
+            stop_ev3.set()
+            srv3.close()
+            t3.join(timeout=2)
+
+    # 4. Endpoint / TLS validation edge cases (including ssh:// remote detection)
+    ep, is_rem, tls_spec = _DockerSdkClient._resolve_endpoint_and_tls({"docker_host": "ssh://ubuntu@10.0.0.5"})
+    assert ep == "ssh://ubuntu@10.0.0.5" and is_rem is True and tls_spec is None
+
+    with pytest.raises(SandboxError) as bad_dir:
+        _DockerSdkClient._resolve_endpoint_and_tls(
+            {"docker_host": "https://docker.internal:2376", "docker_cert_path": str(tmp_path / "missing-certs")}
+        )
+    assert bad_dir.value.code == "PROVIDER_ERROR"
+
+    if (cert_dir / "cert.pem").is_file():
+        with pytest.raises(SandboxError) as unpaired:
+            _DockerSdkClient._resolve_endpoint_and_tls(
+                {"docker_host": "https://docker.internal:2376", "docker_client_cert": str(cert_dir / "cert.pem")}
+            )
+        assert unpaired.value.code == "PROVIDER_ERROR"

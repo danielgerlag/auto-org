@@ -37,6 +37,7 @@ public sealed class DockerSandboxProvider : IAgentSandboxProvider
     private readonly SandboxProviderContext _ctx;
     private readonly IDockerClient _docker;
     private readonly bool _ownsClient;
+    private readonly bool _isRemoteHost;
     private readonly List<IDisposable> _ownedResources = [];
     private readonly string _endpointDescription;
     private readonly ConcurrentDictionary<string, DockerSandbox> _active = new(StringComparer.Ordinal);
@@ -51,26 +52,130 @@ public sealed class DockerSandboxProvider : IAgentSandboxProvider
     public DockerSandboxProvider(SandboxProviderContext ctx)
     {
         _ctx = ctx;
-        var uri = ResolveEndpointUri(ctx.Binding.Options);
-        _endpointDescription = uri.ToString().TrimEnd('/');
-        var tlsCreds = BuildTlsCredentials(uri, ctx.Binding.Options, _ownedResources);
-        // Disable Docker.DotNet's 100s default HttpClient timeout so per-operation CTS deadlines (up to 600s) control timeouts cleanly.
-        _docker = new DockerClientConfiguration(uri, credentials: tlsCreds, defaultTimeout: Timeout.InfiniteTimeSpan).CreateClient();
-        _ownsClient = true;
+        try
+        {
+            var uri = ResolveEndpointUri(ctx.Binding.Options);
+            _isRemoteHost = IsRemoteDockerHost(uri);
+            _endpointDescription = uri.ToString().TrimEnd('/');
+            var tlsCreds = BuildTlsCredentials(uri, ctx.Binding.Options, _ownedResources, ctx.BaseDirectory);
+            // Disable Docker.DotNet's 100s default HttpClient timeout so per-operation CTS deadlines (up to 600s) control timeouts cleanly.
+            _docker = new DockerClientConfiguration(uri, credentials: tlsCreds, defaultTimeout: Timeout.InfiniteTimeSpan).CreateClient();
+            _ownsClient = true;
+        }
+        catch
+        {
+            foreach (var res in _ownedResources)
+            {
+                try { res.Dispose(); } catch { }
+            }
+            _ownedResources.Clear();
+            throw;
+        }
+    }
+
+    internal static bool IsRemoteDockerHost(Uri endpoint)
+        => !string.Equals(endpoint.Scheme, "unix", StringComparison.OrdinalIgnoreCase)
+           && !string.Equals(endpoint.Scheme, "npipe", StringComparison.OrdinalIgnoreCase);
+
+    internal static bool? TryParseBoolOption(
+        IReadOnlyDictionary<string, string>? options,
+        string optionKey,
+        string? envVarName = null)
+    {
+        var raw = options?.GetValueOrDefault(optionKey)?.Trim();
+        if (!string.IsNullOrEmpty(raw))
+        {
+            if (string.Equals(raw, "1", StringComparison.Ordinal) || string.Equals(raw, "true", StringComparison.OrdinalIgnoreCase))
+                return true;
+            if (string.Equals(raw, "0", StringComparison.Ordinal) || string.Equals(raw, "false", StringComparison.OrdinalIgnoreCase))
+                return false;
+            throw new SandboxException(SandboxErrorCode.ProviderError,
+                $"[sandboxes].{optionKey} must be true/false or 1/0 (got '{raw}').");
+        }
+
+        if (!string.IsNullOrEmpty(envVarName))
+        {
+            var envVal = Environment.GetEnvironmentVariable(envVarName)?.Trim();
+            if (!string.IsNullOrEmpty(envVal))
+            {
+                if (string.Equals(envVal, "1", StringComparison.Ordinal) || string.Equals(envVal, "true", StringComparison.OrdinalIgnoreCase))
+                    return true;
+                if (string.Equals(envVal, "0", StringComparison.Ordinal) || string.Equals(envVal, "false", StringComparison.OrdinalIgnoreCase))
+                    return false;
+            }
+        }
+        return null;
+    }
+
+    private static string? ResolveOptionalPath(IReadOnlyDictionary<string, string>? options, string key, string? baseDirectory)
+    {
+        var raw = options?.GetValueOrDefault(key)?.Trim();
+        return string.IsNullOrEmpty(raw) ? null : SandboxConventions.ResolvePath(raw, baseDirectory);
+    }
+
+    private sealed class TlsValidationCredentials(RemoteCertificateValidationCallback callback) : Credentials
+    {
+        public override bool IsTlsCredentials() => true;
+
+        public override HttpMessageHandler GetHandler(HttpMessageHandler innerHandler)
+        {
+            if (innerHandler is Microsoft.Net.Http.Client.ManagedHandler managed)
+                managed.ServerCertificateValidationCallback = callback;
+            return innerHandler;
+        }
     }
 
     internal static Credentials? BuildTlsCredentials(
         Uri endpoint,
         IReadOnlyDictionary<string, string>? options,
-        List<IDisposable>? ownedResources = null)
+        List<IDisposable>? ownedResources = null,
+        string? baseDirectory = null)
     {
         if (!string.Equals(endpoint.Scheme, "https", StringComparison.OrdinalIgnoreCase))
             return null;
 
-        var certDir = options?.GetValueOrDefault("docker_cert_path")?.Trim();
-        if (string.IsNullOrEmpty(certDir))
-            certDir = Environment.GetEnvironmentVariable("DOCKER_CERT_PATH")?.Trim();
-        if (string.IsNullOrEmpty(certDir))
+        var tlsVerifyOpt = TryParseBoolOption(options, "docker_tls_verify", "DOCKER_TLS_VERIFY");
+        var verifyServer = tlsVerifyOpt ?? true;
+
+        var explicitCa = ResolveOptionalPath(options, "docker_ca_cert", baseDirectory);
+        if (!string.IsNullOrEmpty(explicitCa) && !File.Exists(explicitCa))
+            throw new SandboxException(SandboxErrorCode.ProviderError,
+                $"Configured [sandboxes].docker_ca_cert file does not exist: '{explicitCa}'.");
+
+        var explicitClientCert = ResolveOptionalPath(options, "docker_client_cert", baseDirectory);
+        if (!string.IsNullOrEmpty(explicitClientCert) && !File.Exists(explicitClientCert))
+            throw new SandboxException(SandboxErrorCode.ProviderError,
+                $"Configured [sandboxes].docker_client_cert file does not exist: '{explicitClientCert}'.");
+
+        var explicitClientKey = ResolveOptionalPath(options, "docker_client_key", baseDirectory);
+        if (!string.IsNullOrEmpty(explicitClientKey) && !File.Exists(explicitClientKey))
+            throw new SandboxException(SandboxErrorCode.ProviderError,
+                $"Configured [sandboxes].docker_client_key file does not exist: '{explicitClientKey}'.");
+
+        bool hasExplicitCertFiles = !string.IsNullOrEmpty(explicitCa)
+            || !string.IsNullOrEmpty(explicitClientCert)
+            || !string.IsNullOrEmpty(explicitClientKey);
+
+        var explicitCertDir = ResolveOptionalPath(options, "docker_cert_path", baseDirectory);
+        if (!string.IsNullOrEmpty(explicitCertDir) && !Directory.Exists(explicitCertDir))
+            throw new SandboxException(SandboxErrorCode.ProviderError,
+                $"Configured [sandboxes].docker_cert_path directory does not exist: '{explicitCertDir}'.");
+
+        bool certDirExplicit = !string.IsNullOrEmpty(explicitCertDir);
+        var certDir = explicitCertDir;
+        if (string.IsNullOrEmpty(certDir) && !hasExplicitCertFiles)
+        {
+            var envCertDir = Environment.GetEnvironmentVariable("DOCKER_CERT_PATH")?.Trim();
+            if (!string.IsNullOrEmpty(envCertDir))
+            {
+                if (!Directory.Exists(envCertDir))
+                    throw new SandboxException(SandboxErrorCode.ProviderError,
+                        $"Configured DOCKER_CERT_PATH directory does not exist: '{envCertDir}'.");
+                certDir = envCertDir;
+                certDirExplicit = true;
+            }
+        }
+        if (string.IsNullOrEmpty(certDir) && !hasExplicitCertFiles && tlsVerifyOpt == true)
         {
             var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
             if (!string.IsNullOrEmpty(home))
@@ -79,41 +184,70 @@ public sealed class DockerSandboxProvider : IAgentSandboxProvider
                 if (Directory.Exists(fallback)) certDir = fallback;
             }
         }
-        if (string.IsNullOrEmpty(certDir) || !Directory.Exists(certDir))
-            return null;
 
-        var certPath = Path.Combine(certDir, "cert.pem");
-        var keyPath = Path.Combine(certDir, "key.pem");
-        var caPath = Path.Combine(certDir, "ca.pem");
-        if (!File.Exists(certPath) || !File.Exists(keyPath))
-            return null;
+        string? caPath = explicitCa;
+        if (string.IsNullOrEmpty(caPath) && !string.IsNullOrEmpty(certDir))
+        {
+            var candidate = Path.Combine(certDir, "ca.pem");
+            if (File.Exists(candidate)) caPath = candidate;
+        }
 
-        var pemCert = X509Certificate2.CreateFromPemFile(certPath, keyPath);
-        X509Certificate2 clientCert;
-        if (OperatingSystem.IsWindows())
+        string? certPath = explicitClientCert;
+        if (string.IsNullOrEmpty(certPath) && !string.IsNullOrEmpty(certDir))
         {
-            clientCert = X509CertificateLoader.LoadPkcs12(pemCert.Export(X509ContentType.Pkcs12), null);
-            pemCert.Dispose();
+            var candidate = Path.Combine(certDir, "cert.pem");
+            if (File.Exists(candidate)) certPath = candidate;
         }
-        else
+
+        string? keyPath = explicitClientKey;
+        if (string.IsNullOrEmpty(keyPath) && !string.IsNullOrEmpty(certDir))
         {
-            clientCert = pemCert;
+            var candidate = Path.Combine(certDir, "key.pem");
+            if (File.Exists(candidate)) keyPath = candidate;
         }
-        ownedResources?.Add(clientCert);
+
+        if (!string.IsNullOrEmpty(certPath) != !string.IsNullOrEmpty(keyPath))
+        {
+            if (certDirExplicit || !string.IsNullOrEmpty(explicitClientCert) || !string.IsNullOrEmpty(explicitClientKey))
+                throw new SandboxException(SandboxErrorCode.ProviderError,
+                    "Both docker_client_cert (cert.pem) and docker_client_key (key.pem) must be provided together for Docker mTLS.");
+            certPath = null;
+            keyPath = null;
+        }
+
+        X509Certificate2? clientCert = null;
+        if (!string.IsNullOrEmpty(certPath) && !string.IsNullOrEmpty(keyPath))
+        {
+            var pemCert = X509Certificate2.CreateFromPemFile(certPath, keyPath);
+            if (OperatingSystem.IsWindows())
+            {
+                clientCert = X509CertificateLoader.LoadPkcs12(pemCert.Export(X509ContentType.Pkcs12), null);
+                pemCert.Dispose();
+            }
+            else
+            {
+                clientCert = pemCert;
+            }
+            ownedResources?.Add(clientCert);
+        }
 
         X509Certificate2Collection? caRoots = null;
-        if (File.Exists(caPath))
+        if (verifyServer && !string.IsNullOrEmpty(caPath))
         {
             caRoots = new X509Certificate2Collection();
             caRoots.ImportFromPemFile(caPath);
             foreach (var root in caRoots) ownedResources?.Add(root);
         }
 
-        var creds = new CertificateCredentials(clientCert);
-        if (caRoots is { Count: > 0 })
+        RemoteCertificateValidationCallback? serverCallback = null;
+        if (!verifyServer)
+        {
+            serverCallback = (_, _, _, _) => true;
+        }
+        else if (caRoots is { Count: > 0 })
         {
             var roots = caRoots;
-            creds.ServerCertificateValidationCallback = (_, certificate, _, sslPolicyErrors) =>
+            serverCallback = (_, certificate, _, sslPolicyErrors) =>
             {
                 if (sslPolicyErrors == SslPolicyErrors.None) return true;
                 if ((sslPolicyErrors & ~SslPolicyErrors.RemoteCertificateChainErrors) != 0) return false;
@@ -127,15 +261,32 @@ public sealed class DockerSandboxProvider : IAgentSandboxProvider
                 return chain.Build(serverCert);
             };
         }
-        ownedResources?.Add(creds);
-        return creds;
+
+        if (clientCert is not null)
+        {
+            var creds = new CertificateCredentials(clientCert);
+            if (serverCallback is not null)
+                creds.ServerCertificateValidationCallback = serverCallback;
+            ownedResources?.Add(creds);
+            return creds;
+        }
+
+        if (serverCallback is not null)
+        {
+            var creds = new TlsValidationCredentials(serverCallback);
+            ownedResources?.Add(creds);
+            return creds;
+        }
+
+        return null;
     }
 
-    internal DockerSandboxProvider(SandboxProviderContext ctx, IDockerClient client, string endpointDescription = "injected")
+    internal DockerSandboxProvider(SandboxProviderContext ctx, IDockerClient client, string endpointDescription = "injected", bool isRemoteHost = false)
     {
         _ctx = ctx;
         _docker = client;
         _ownsClient = false;
+        _isRemoteHost = isRemoteHost;
         _endpointDescription = endpointDescription;
     }
 
@@ -181,11 +332,25 @@ public sealed class DockerSandboxProvider : IAgentSandboxProvider
         if (configured.StartsWith(@"\\.\pipe\", StringComparison.OrdinalIgnoreCase))
             return new Uri("npipe://./pipe/" + configured[@"\\.\pipe\".Length..]);
 
+        if (configured.StartsWith("ssh://", StringComparison.OrdinalIgnoreCase))
+            throw new SandboxException(SandboxErrorCode.ProviderError,
+                $"Docker.DotNet does not support 'ssh://' endpoints directly ('{configured}'). " +
+                "For remote Docker hosts in .NET, expose the daemon over TLS ('https://host:2376' or 'tcp://host:2376' with docker_tls_verify = true and mTLS certs), " +
+                "or forward the remote socket locally via 'ssh -N -L 127.0.0.1:2375:/var/run/docker.sock <host>' and set docker_host = 'tcp://127.0.0.1:2375'.");
+
         if (configured.StartsWith("tcp://", StringComparison.OrdinalIgnoreCase))
         {
-            var tlsVerify = string.Equals(Environment.GetEnvironmentVariable("DOCKER_TLS_VERIFY"), "1", StringComparison.Ordinal)
-                            || string.Equals(Environment.GetEnvironmentVariable("DOCKER_TLS_VERIFY"), "true", StringComparison.OrdinalIgnoreCase);
-            return new Uri((tlsVerify ? "https://" : "http://") + configured["tcp://".Length..]);
+            var explicitTlsVerify = TryParseBoolOption(options, "docker_tls_verify");
+            var tlsVerify = explicitTlsVerify ?? TryParseBoolOption(options, "docker_tls_verify", "DOCKER_TLS_VERIFY");
+            var tlsOpt = TryParseBoolOption(options, "docker_tls");
+            bool hasExplicitCertOpts = !string.IsNullOrWhiteSpace(options?.GetValueOrDefault("docker_cert_path"))
+                || !string.IsNullOrWhiteSpace(options?.GetValueOrDefault("docker_ca_cert"))
+                || !string.IsNullOrWhiteSpace(options?.GetValueOrDefault("docker_client_cert"))
+                || !string.IsNullOrWhiteSpace(options?.GetValueOrDefault("docker_client_key"));
+            bool useTls = tlsVerify == true
+                || tlsOpt == true
+                || (hasExplicitCertOpts && tlsOpt != false && explicitTlsVerify != false);
+            return new Uri((useTls ? "https://" : "http://") + configured["tcp://".Length..]);
         }
 
         return new Uri(configured);
@@ -266,9 +431,17 @@ public sealed class DockerSandboxProvider : IAgentSandboxProvider
                     : image;
 
                 var binds = new List<string> { $"{volumeName}:{workdir}" };
-                // Kernel-enforced :ro bind mounts for readonly host seed_files (immutable even to sandbox_exec!).
-                foreach (var (hostSrc, containerDest, _) in ResolveReadOnlyBindMounts(profile, workdir))
-                    binds.Add($"{hostSrc}:{containerDest}:ro");
+                // Kernel-enforced :ro bind mounts for local Docker daemons only; remote Docker hosts receive readonly seeds via tar import + chmod a-w.
+                if (!_isRemoteHost)
+                {
+                    foreach (var (hostSrc, containerDest, _) in ResolveReadOnlyBindMounts(profile, workdir))
+                        binds.Add($"{hostSrc}:{containerDest}:ro");
+                }
+
+                var customNetwork = _ctx.Binding.Options?.GetValueOrDefault("docker_network")?.Trim();
+                var externalProxyUrl = _ctx.Binding.Options?.GetValueOrDefault("external_proxy_url")?.Trim();
+                var customProxyHost = _ctx.Binding.Options?.GetValueOrDefault("proxy_host")?.Trim();
+                var egressEnforced = TryParseBoolOption(_ctx.Binding.Options, "egress_enforced") == true;
 
                 string? networkMode = null;
                 if (string.Equals(profile.Egress, "deny_all", StringComparison.OrdinalIgnoreCase))
@@ -277,20 +450,49 @@ public sealed class DockerSandboxProvider : IAgentSandboxProvider
                 }
                 else if (string.Equals(profile.Egress, "proxy_only", StringComparison.OrdinalIgnoreCase))
                 {
-                    // Fail closed if the isolated internal network cannot be created or inspected!
-                    networkMode = await EnsureInternalNetworkOrThrowAsync(ct).ConfigureAwait(false);
+                    if (!string.IsNullOrEmpty(customNetwork))
+                    {
+                        if (!await NetworkExistsAsync(customNetwork, ct).ConfigureAwait(false))
+                            throw new SandboxException(SandboxErrorCode.ProviderError,
+                                $"Configured [sandboxes].docker_network '{customNetwork}' does not exist on Docker host ({_endpointDescription}).");
+                        networkMode = customNetwork;
+                    }
+                    else if (_isRemoteHost && (!string.IsNullOrEmpty(externalProxyUrl) || (!string.IsNullOrEmpty(customProxyHost) && egressEnforced)))
+                    {
+                        // Remote Docker host routing to external_proxy_url or an operator-enforced proxy_host cannot use an --internal bridge.
+                        networkMode = null;
+                    }
+                    else if (_isRemoteHost && !string.IsNullOrEmpty(customProxyHost))
+                    {
+                        throw new SandboxException(SandboxErrorCode.ProviderError,
+                            $"Remote Docker host ({_endpointDescription}) with egress='proxy_only' and proxy_host='{customProxyHost}' cannot reach proxy_host from an '--internal' bridge network. " +
+                            "Configure [sandboxes].docker_network with a route to proxy_host, set [sandboxes].egress_enforced = true (when host firewall rules enforce egress), supply [sandboxes].external_proxy_url, or use egress='allow_all'.");
+                    }
+                    else
+                    {
+                        // Fail closed if the isolated internal network cannot be created or inspected!
+                        networkMode = await EnsureInternalNetworkOrThrowAsync(ct).ConfigureAwait(false);
+                    }
+                }
+                else if (!string.IsNullOrEmpty(customNetwork))
+                {
+                    if (!await NetworkExistsAsync(customNetwork, ct).ConfigureAwait(false))
+                        throw new SandboxException(SandboxErrorCode.ProviderError,
+                            $"Configured [sandboxes].docker_network '{customNetwork}' does not exist on Docker host ({_endpointDescription}).");
+                    networkMode = customNetwork;
                 }
 
                 List<string>? extraHosts = null;
-                if (hooks is not null && !string.Equals(profile.Egress, "deny_all", StringComparison.OrdinalIgnoreCase))
+                if (hooks is not null
+                    && string.IsNullOrEmpty(customProxyHost)
+                    && !string.Equals(profile.Egress, "deny_all", StringComparison.OrdinalIgnoreCase))
                     extraHosts = ["host.docker.internal:host-gateway"];
 
-                var envList = new List<string>();
+                var envMap = new Dictionary<string, string>(StringComparer.Ordinal);
                 if (profile.PersistUserToolchains)
                 {
-                    var tc = SandboxConventions.BuildWorkspaceToolchainEnv(workdir, isWindowsHost: false);
-                    foreach (var (ek, ev) in tc)
-                        envList.Add($"{ek}={ev}");
+                    foreach (var (ek, ev) in SandboxConventions.BuildWorkspaceToolchainEnv(workdir, isWindowsHost: false))
+                        envMap[ek] = ev;
                 }
 
                 if (profile.Env is { Count: > 0 })
@@ -300,12 +502,22 @@ public sealed class DockerSandboxProvider : IAgentSandboxProvider
                         StringComparer.Ordinal);
                     foreach (var (ek, ev) in profile.Env)
                         if (!secretNames.Contains(ek))
-                            envList.Add($"{ek}={ev}");
+                            envMap[ek] = ev;
                 }
 
                 if (hooks is not null)
                     foreach (var (ek, ev) in hooks.ContainerEnv)
-                        envList.Add($"{ek}={ev}");
+                        envMap[ek] = ev;
+
+                if (!string.IsNullOrEmpty(externalProxyUrl))
+                {
+                    envMap["HTTP_PROXY"] = externalProxyUrl;
+                    envMap["HTTPS_PROXY"] = externalProxyUrl;
+                    envMap["http_proxy"] = externalProxyUrl;
+                    envMap["https_proxy"] = externalProxyUrl;
+                }
+
+                var envList = envMap.Select(kv => $"{kv.Key}={kv.Value}").ToList();
 
                 var createParams = new CreateContainerParameters
                 {
@@ -778,7 +990,7 @@ public sealed class DockerSandboxProvider : IAgentSandboxProvider
     private List<(string HostSrc, string ContainerDest, string RelPath)> ResolveReadOnlyBindMounts(SandboxProfileEntry profile, string workdir)
     {
         var mounts = new List<(string, string, string)>();
-        if (profile.SeedFiles is null) return mounts;
+        if (_isRemoteHost || profile.SeedFiles is null) return mounts;
         foreach (var sf in profile.SeedFiles)
         {
             if (!sf.ReadOnly || string.IsNullOrWhiteSpace(sf.SourcePath)) continue;
@@ -955,13 +1167,15 @@ public sealed class DockerSandboxProvider : IAgentSandboxProvider
     {
         var staging = Path.Combine(Path.GetTempPath(), $"aorg-sbx-seed-{Guid.NewGuid():N}");
         Directory.CreateDirectory(staging);
+        var remoteReadOnlyContainerPaths = new List<string>();
         try
         {
             bool anyCopied = false;
             foreach (var sf in profile.SeedFiles!)
             {
-                // Host readonly seeds are already kernel-enforced via `:ro` bind mounts!
-                if (sf.ReadOnly && !string.IsNullOrWhiteSpace(sf.SourcePath)) continue;
+                // On local Docker daemons, host readonly seeds are kernel-enforced via `:ro` bind mounts.
+                // On remote Docker hosts, stream them into the container via tar, record in readOnlySet, and chmod a-w.
+                if (!_isRemoteHost && sf.ReadOnly && !string.IsNullOrWhiteSpace(sf.SourcePath)) continue;
                 var dest = SandboxConventions.ResolveJailedPath(staging, sf.DestinationPath, workdir);
                 if (!string.IsNullOrWhiteSpace(sf.SourcePath))
                 {
@@ -969,6 +1183,12 @@ public sealed class DockerSandboxProvider : IAgentSandboxProvider
                     if (Directory.Exists(srcFull))
                     {
                         Directory.CreateDirectory(dest);
+                        var destRelRoot = Path.GetRelativePath(staging, dest).Replace('\\', '/');
+                        if (sf.ReadOnly && destRelRoot != ".")
+                        {
+                            readOnlySet.Add(destRelRoot);
+                            remoteReadOnlyContainerPaths.Add(SandboxConventions.ResolveJailedPosixPath(workdir, sf.DestinationPath).AbsolutePath);
+                        }
                         foreach (var file in Directory.EnumerateFiles(srcFull, "*", SearchOption.AllDirectories))
                         {
                             var relSub = Path.GetRelativePath(srcFull, file);
@@ -978,6 +1198,7 @@ public sealed class DockerSandboxProvider : IAgentSandboxProvider
                             if (!string.IsNullOrEmpty(parent)) Directory.CreateDirectory(parent);
                             File.Copy(file, outFile, overwrite: true);
                             anyCopied = true;
+                            if (sf.ReadOnly) readOnlySet.Add(Path.GetRelativePath(staging, outFile).Replace('\\', '/'));
                         }
                     }
                     else if (File.Exists(srcFull))
@@ -987,6 +1208,12 @@ public sealed class DockerSandboxProvider : IAgentSandboxProvider
                         if (!string.IsNullOrEmpty(parent)) Directory.CreateDirectory(parent);
                         File.Copy(srcFull, outFile, overwrite: true);
                         anyCopied = true;
+                        if (sf.ReadOnly)
+                        {
+                            var rel = Path.GetRelativePath(staging, outFile).Replace('\\', '/');
+                            readOnlySet.Add(rel);
+                            remoteReadOnlyContainerPaths.Add(SandboxConventions.ResolveJailedPosixPath(workdir, rel).AbsolutePath);
+                        }
                     }
                 }
                 else if (!string.IsNullOrWhiteSpace(sf.FileStoreScope) && !string.IsNullOrWhiteSpace(sf.FileId) && _ctx.FileStore is not null)
@@ -999,7 +1226,12 @@ public sealed class DockerSandboxProvider : IAgentSandboxProvider
                         if (!string.IsNullOrEmpty(parent)) Directory.CreateDirectory(parent);
                         await File.WriteAllBytesAsync(outFile, item.Bytes, ct).ConfigureAwait(false);
                         anyCopied = true;
-                        if (sf.ReadOnly) readOnlySet.Add(Path.GetRelativePath(staging, outFile).Replace('\\', '/'));
+                        if (sf.ReadOnly)
+                        {
+                            var rel = Path.GetRelativePath(staging, outFile).Replace('\\', '/');
+                            readOnlySet.Add(rel);
+                            remoteReadOnlyContainerPaths.Add(SandboxConventions.ResolveJailedPosixPath(workdir, rel).AbsolutePath);
+                        }
                     }
                 }
             }
@@ -1008,6 +1240,12 @@ public sealed class DockerSandboxProvider : IAgentSandboxProvider
             {
                 var tarGz = await SandboxConventions.CreateTarGzFromDirectoryAsync(staging, ct).ConfigureAwait(false);
                 await ImportTarGzIntoContainerAsync(containerName, workdir, tarGz, ct).ConfigureAwait(false);
+                if (remoteReadOnlyContainerPaths.Count > 0)
+                {
+                    var chmodCmd = new List<string> { "sh", "-c", "for p in \"$@\"; do chmod -R a-w \"$p\" 2>/dev/null || true; done", "_" };
+                    chmodCmd.AddRange(remoteReadOnlyContainerPaths);
+                    await ExecTextAsync(containerName, chmodCmd, timeoutSec: 15, ct: ct).ConfigureAwait(false);
+                }
             }
         }
         finally
@@ -1373,20 +1611,30 @@ public sealed class DockerSandboxProvider : IAgentSandboxProvider
                 ? _workdir
                 : ResolveContainerPath(_workdir, request.WorkingDirectory);
 
-            var envList = new List<string>();
+            var envMap = new Dictionary<string, string>(StringComparer.Ordinal);
             var hookKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             if (_hooks is not null)
             {
                 foreach (var (k, v) in _hooks.ContainerEnv)
                 {
                     hookKeys.Add(k);
-                    envList.Add($"{k}={v}");
+                    envMap[k] = v;
+                }
+            }
+            var extProxy = _ctx.Binding.Options?.GetValueOrDefault("external_proxy_url")?.Trim();
+            if (!string.IsNullOrEmpty(extProxy))
+            {
+                foreach (var pk in new[] { "HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy" })
+                {
+                    hookKeys.Add(pk);
+                    envMap[pk] = extProxy;
                 }
             }
             if (request.ExtraEnv is { Count: > 0 })
                 foreach (var (k, v) in request.ExtraEnv)
                     if (!hookKeys.Contains(k))
-                        envList.Add($"{k}={v}");
+                        envMap[k] = v;
+            var envList = envMap.Select(kv => $"{kv.Key}={kv.Value}").ToList();
             var shellCmd = _profile.PersistUserToolchains
                 ? $"export PATH=\"${{AORG_TOOLS_PATH_PREFIX}}:$PATH\"; {request.Command}"
                 : request.Command;
