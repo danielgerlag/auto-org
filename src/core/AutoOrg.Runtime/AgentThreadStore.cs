@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Collections.Concurrent;
 using System.Security.Cryptography;
 using System.Text;
@@ -5,6 +6,112 @@ using System.Text.Json;
 using AutoOrg.Core;
 
 namespace AutoOrg.Runtime;
+
+public static class AgentThreadJson
+{
+    public static JsonElement ParseNormalized(string json)
+    {
+        using var doc = JsonDocument.Parse(json);
+        return NeedsMetadataReordering(doc.RootElement)
+            ? RewriteNormalized(doc.RootElement)
+            : doc.RootElement.Clone();
+    }
+
+    public static JsonElement NormalizeMetadataPropertyOrder(JsonElement element)
+        => NeedsMetadataReordering(element) ? RewriteNormalized(element) : element;
+
+    private static int MetadataRank(string name) => name switch
+    {
+        "$id" => 0,
+        "$ref" => 1,
+        "$type" => 2,
+        "$values" => 3,
+        _ => -1,
+    };
+
+    private static bool NeedsMetadataReordering(JsonElement element)
+    {
+        switch (element.ValueKind)
+        {
+            case JsonValueKind.Object:
+                bool seenRegular = false;
+                int lastRank = -1;
+                foreach (var prop in element.EnumerateObject())
+                {
+                    int rank = MetadataRank(prop.Name);
+                    if (rank >= 0)
+                    {
+                        if (seenRegular || rank < lastRank) return true;
+                        lastRank = rank;
+                    }
+                    else
+                    {
+                        seenRegular = true;
+                    }
+                    if (NeedsMetadataReordering(prop.Value)) return true;
+                }
+                return false;
+
+            case JsonValueKind.Array:
+                foreach (var item in element.EnumerateArray())
+                {
+                    if (NeedsMetadataReordering(item)) return true;
+                }
+                return false;
+
+            default:
+                return false;
+        }
+    }
+
+    private static JsonElement RewriteNormalized(JsonElement element)
+    {
+        var buffer = new ArrayBufferWriter<byte>();
+        using (var writer = new Utf8JsonWriter(buffer))
+            WriteNormalized(writer, element);
+        using var doc = JsonDocument.Parse(buffer.WrittenMemory);
+        return doc.RootElement.Clone();
+    }
+
+    private static void WriteNormalized(Utf8JsonWriter writer, JsonElement element)
+    {
+        switch (element.ValueKind)
+        {
+            case JsonValueKind.Object:
+                writer.WriteStartObject();
+                WriteMetadataIfPresent(writer, element, "$id");
+                WriteMetadataIfPresent(writer, element, "$ref");
+                WriteMetadataIfPresent(writer, element, "$type");
+                WriteMetadataIfPresent(writer, element, "$values");
+                foreach (var prop in element.EnumerateObject())
+                {
+                    if (MetadataRank(prop.Name) >= 0) continue;
+                    writer.WritePropertyName(prop.Name);
+                    WriteNormalized(writer, prop.Value);
+                }
+                writer.WriteEndObject();
+                break;
+
+            case JsonValueKind.Array:
+                writer.WriteStartArray();
+                foreach (var item in element.EnumerateArray())
+                    WriteNormalized(writer, item);
+                writer.WriteEndArray();
+                break;
+
+            default:
+                element.WriteTo(writer);
+                break;
+        }
+    }
+
+    private static void WriteMetadataIfPresent(Utf8JsonWriter writer, JsonElement obj, string name)
+    {
+        if (!obj.TryGetProperty(name, out var value)) return;
+        writer.WritePropertyName(name);
+        WriteNormalized(writer, value);
+    }
+}
 
 public interface IThreadTurn : IAsyncDisposable
 {

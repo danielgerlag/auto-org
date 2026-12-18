@@ -17,6 +17,8 @@ using Azure;
 using Azure.Data.Tables;
 using Azure.Storage.Blobs;
 using Azure.Storage.Blobs.Specialized;
+using Microsoft.Agents.AI;
+using Microsoft.Extensions.AI;
 using Npgsql;
 using Xunit;
 
@@ -397,6 +399,60 @@ public sealed class PersistenceProviderContractTests
         {
             await store.DeleteAsync(agent, "k");
             await store.DeleteAsync(processed, "k");
+        }
+    }
+
+    private sealed class StubMultiTurnChatClient : IChatClient
+    {
+        public List<List<ChatMessage>> Calls { get; } = [];
+        public void Dispose() { }
+        public object? GetService(Type serviceType, object? serviceKey = null) => null;
+        public Task<ChatResponse> GetResponseAsync(IEnumerable<ChatMessage> messages, ChatOptions? options = null, CancellationToken cancellationToken = default)
+        {
+            Calls.Add(messages.ToList());
+            return Task.FromResult(new ChatResponse(new ChatMessage(ChatRole.Assistant, $"ack-{Calls.Count}")));
+        }
+        public IAsyncEnumerable<ChatResponseUpdate> GetStreamingResponseAsync(IEnumerable<ChatMessage> messages, ChatOptions? options = null, CancellationToken cancellationToken = default)
+            => throw new NotImplementedException();
+    }
+
+    [PersistenceProviderFact]
+    public async Task PostgresThreadPreservesPolymorphicSessionAcrossTurns()
+    {
+        IAgentThreadStore store = new PostgresAgentThreadStore(Required("AUTOORG_PERSISTENCE_POSTGRES"));
+        var agentName = "poly_" + Guid.NewGuid().ToString("N");
+        const string threadKey = "t-1";
+        try
+        {
+            var client = new StubMultiTurnChatClient();
+            AIAgent agent = new ChatClientAgent(client, instructions: "Test agent.", name: agentName);
+
+            // Turn 1
+            var s1 = await agent.CreateSessionAsync();
+            await agent.RunAsync("turn-1-input", s1);
+            await store.SaveAsync(agentName, threadKey, await agent.SerializeSessionAsync(s1));
+
+            // Turn 2 (loads from PostgreSQL JSONB)
+            var loaded1 = await store.LoadAsync(agentName, threadKey);
+            Assert.NotNull(loaded1);
+            var s2 = await agent.DeserializeSessionAsync(loaded1!.Value);
+            await agent.RunAsync("turn-2-input", s2);
+            await store.SaveAsync(agentName, threadKey, await agent.SerializeSessionAsync(s2));
+
+            // Turn 3
+            var loaded2 = await store.LoadAsync(agentName, threadKey);
+            Assert.NotNull(loaded2);
+            var s3 = await agent.DeserializeSessionAsync(loaded2!.Value);
+            await agent.RunAsync("turn-3-input", s3);
+
+            var turn3Texts = client.Calls[^1].Select(m => m.Text).ToList();
+            Assert.Contains("turn-1-input", turn3Texts);
+            Assert.Contains("turn-2-input", turn3Texts);
+            Assert.Contains("turn-3-input", turn3Texts);
+        }
+        finally
+        {
+            await store.DeleteAsync(agentName, threadKey);
         }
     }
 
