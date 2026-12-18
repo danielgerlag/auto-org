@@ -242,8 +242,9 @@ export async function connect(signal, base = '') {
 
     function sandboxLeaseSuffix(agent, threadKey, action = '', extraParams = {}) {
         const safePathSeg = v => typeof v === 'string' && v.trim() && v !== '.' && v !== '..' && !/[/\\\x00-\x1f\x7f]/.test(v);
+        const isReservedAgent = typeof agent === 'string' && agent.trim().toLowerCase() === 'lease';
         const qs = new URLSearchParams();
-        if (safePathSeg(agent) && safePathSeg(threadKey)) {
+        if (!isReservedAgent && safePathSeg(agent) && safePathSeg(threadKey)) {
             for (const [k, v] of Object.entries(extraParams)) if (v != null && v !== '') qs.set(k, String(v));
             const base = `/sandboxes/${segment(agent)}/${segment(threadKey)}${action ? '/' + action : ''}`;
             return qs.size ? `${base}?${qs}` : base;

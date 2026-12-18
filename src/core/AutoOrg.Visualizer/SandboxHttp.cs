@@ -48,7 +48,7 @@ public static class SandboxHttp
         var q = ctx.Request.Query["q"].ToString();
 
         var leases = await mgr.Provider.ListLeasesAsync(string.IsNullOrWhiteSpace(agentFilter) ? null : agentFilter, ct).ConfigureAwait(false);
-        var events = mgr.Provider.GetAuditEvents(limit: 500);
+        var events = mgr.GetAuditEvents(limit: 500);
         int egressDenied = events.Count(e => string.Equals(e.Kind, "egress_deny", StringComparison.OrdinalIgnoreCase));
 
         var filtered = leases.Where(l =>
@@ -86,7 +86,7 @@ public static class SandboxHttp
         var lease = await mgr.LeaseStore.LoadAsync(agent, threadKey, ct).ConfigureAwait(false);
         if (lease is null) return Results.NotFound(new { error = $"Sandbox lease '{agent}/{threadKey}' not found." });
         var profile = mgr.TryGetProfile(lease.ProfileName);
-        return Results.Json(new { lease, profile = profile is not null ? RedactProfile(profile) : null, recentEvents = mgr.Provider.GetAuditEvents(agent, threadKey, limit: 100) });
+        return Results.Json(new { lease, profile = profile is not null ? RedactProfile(profile) : null, recentEvents = mgr.GetAuditEvents(agent, threadKey, limit: 100) });
     }
 
     private static async Task<IResult> HandleFilesAsync(AgentSandboxManager? mgr, string agent, string threadKey, HttpContext ctx, CancellationToken ct)
@@ -137,7 +137,7 @@ public static class SandboxHttp
     {
         if (mgr is null) return Results.NotFound(new { error = "Sandboxes are not configured." });
         int limit = int.TryParse(ctx.Request.Query["limit"].ToString(), out var l) ? Math.Clamp(l, 1, 500) : 200;
-        return Results.Json(new { events = mgr.Provider.GetAuditEvents(agent, threadKey, limit) });
+        return Results.Json(new { events = mgr.GetAuditEvents(agent, threadKey, limit) });
     }
 
     private static async Task<IResult> HandleSnapshotAsync(AgentSandboxManager? mgr, string agent, string threadKey, CancellationToken ct)

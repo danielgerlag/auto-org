@@ -117,7 +117,8 @@ public sealed record SandboxProviderContext(
     IFileStore? FileStore,
     string HostNodeId,
     Action<SandboxAuditEvent>? OnAuditEvent = null,
-    Func<SandboxProfileEntry, string, string, SandboxRuntimeHooks?>? AttachRuntimeHooks = null);
+    Func<SandboxProfileEntry, string, string, SandboxRuntimeHooks?>? AttachRuntimeHooks = null,
+    string? OrgScope = null);
 
 public sealed record SandboxRuntimeHooks(
     string LeaseToken,
@@ -165,12 +166,19 @@ public static class SandboxConventions
         return string.IsNullOrEmpty(prefix) ? hash : $"{prefix}-{hash}";
     }
 
-    public static string ComputeSandboxId(string backend, string agentName, string threadKey)
+    public static string ComputeSandboxId(string backend, string agentName, string threadKey, string? orgScope = null)
     {
-        var digest = Convert.ToHexString(SHA256.HashData(
-            Encoding.UTF8.GetBytes($"autoorg.sandbox.v1|{backend}|{agentName}|{threadKey}"))).ToLowerInvariant()[..24];
+        var input = string.IsNullOrWhiteSpace(orgScope)
+            ? $"autoorg.sandbox.v1|{backend}|{agentName}|{threadKey}"
+            : $"autoorg.sandbox.v2|{orgScope.Trim()}|{backend}|{agentName}|{threadKey}";
+        var digest = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(input))).ToLowerInvariant()[..24];
         return $"aorg-sbx-{digest}";
     }
+
+    public static string ArchiveScope(string agentName, string? orgScope = null)
+        => string.IsNullOrWhiteSpace(orgScope)
+            ? $"__sandbox__:{agentName}"
+            : $"__sandbox__:{orgScope.Trim()}:{agentName}";
 
     public static string ComputeProfileHash(SandboxProfileEntry profile, string? baseDirectory)
     {
@@ -395,6 +403,21 @@ public static class SandboxConventions
         };
     }
 
+    public static bool IsSafeInternalRelativeSymlink(string rootFull, string linkFullPath, string linkTarget)
+    {
+        if (string.IsNullOrWhiteSpace(linkTarget) || linkTarget.Contains('\0', StringComparison.Ordinal))
+            return false;
+        var normTarget = linkTarget.Replace('\\', '/');
+        if (normTarget.StartsWith('/') || (normTarget.Length >= 2 && char.IsAsciiLetter(normTarget[0]) && normTarget[1] == ':'))
+            return false;
+        var root = Path.GetFullPath(rootFull);
+        var rootWithSep = root.EndsWith(Path.DirectorySeparatorChar) ? root : root + Path.DirectorySeparatorChar;
+        var parent = Path.GetDirectoryName(Path.GetFullPath(linkFullPath)) ?? root;
+        var resolved = Path.GetFullPath(Path.Combine(parent, normTarget.Replace('/', Path.DirectorySeparatorChar)));
+        var cmp = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        return string.Equals(resolved, root, cmp) || resolved.StartsWith(rootWithSep, cmp);
+    }
+
     public static async Task<byte[]> CreateTarGzFromDirectoryAsync(string directory, CancellationToken ct = default)
     {
         using var ms = new MemoryStream();
@@ -407,9 +430,21 @@ public static class SandboxConventions
             {
                 ct.ThrowIfCancellationRequested();
                 var rel = Path.GetRelativePath(root, entryPath).Replace('\\', '/');
-                if (rel.StartsWith(".aorg-meta", StringComparison.Ordinal)) continue;
-                var info = new FileInfo(entryPath);
-                if (info.LinkTarget is not null) continue; // never archive symlinks
+                if (rel.StartsWith(".aorg-meta", StringComparison.Ordinal) || rel == ".aorg-archive-gen") continue;
+
+                string? linkTarget = null;
+                try { linkTarget = new FileInfo(entryPath).LinkTarget; } catch { }
+                if (linkTarget is null) { try { linkTarget = new DirectoryInfo(entryPath).LinkTarget; } catch { } }
+
+                if (linkTarget is not null)
+                {
+                    if (!IsSafeInternalRelativeSymlink(root, entryPath, linkTarget))
+                        continue; // drop escaping or absolute symlinks
+                    var symEntry = new PaxTarEntry(TarEntryType.SymbolicLink, rel) { LinkName = linkTarget.Replace('\\', '/') };
+                    await writer.WriteEntryAsync(symEntry, ct).ConfigureAwait(false);
+                    continue;
+                }
+
                 if (Directory.Exists(entryPath))
                 {
                     await writer.WriteEntryAsync(new PaxTarEntry(TarEntryType.Directory, rel.TrimEnd('/') + "/"), ct).ConfigureAwait(false);
@@ -427,16 +462,26 @@ public static class SandboxConventions
     {
         Directory.CreateDirectory(directory);
         var rootFull = Path.GetFullPath(directory);
+        var deferredSymlinks = new List<(string DestPath, string LinkTarget)>();
         using var ms = new MemoryStream(tarGzBytes.ToArray());
         await using var gzip = new GZipStream(ms, CompressionMode.Decompress);
         await using var reader = new TarReader(gzip);
         while (await reader.GetNextEntryAsync(copyData: false, ct).ConfigureAwait(false) is { } entry)
         {
-            if (entry.EntryType is TarEntryType.SymbolicLink or TarEntryType.HardLink)
+            if (entry.EntryType == TarEntryType.HardLink)
                 continue;
             var name = entry.Name.TrimStart('/');
-            if (string.IsNullOrWhiteSpace(name) || name == ".") continue;
+            if (string.IsNullOrWhiteSpace(name) || name == "." || name.StartsWith(".aorg-meta", StringComparison.Ordinal) || name == ".aorg-archive-gen")
+                continue;
             var destPath = ResolveJailedPath(rootFull, name);
+            if (entry.EntryType == TarEntryType.SymbolicLink)
+            {
+                var target = entry.LinkName ?? "";
+                if (!IsSafeInternalRelativeSymlink(rootFull, destPath, target))
+                    throw new SandboxException(SandboxErrorCode.PathJailViolation, $"Archive symlink '{name}' -> '{target}' escapes workspace root.");
+                deferredSymlinks.Add((destPath, target));
+                continue;
+            }
             if (entry.EntryType == TarEntryType.Directory)
             {
                 Directory.CreateDirectory(destPath);
@@ -449,10 +494,33 @@ public static class SandboxConventions
                 {
                     try { File.SetAttributes(destPath, FileAttributes.Normal); } catch { }
                 }
-                await using var fs = File.Create(destPath);
-                if (entry.DataStream is not null)
-                    await entry.DataStream.CopyToAsync(fs, ct).ConfigureAwait(false);
+                await using (var fs = File.Create(destPath))
+                {
+                    if (entry.DataStream is not null)
+                        await entry.DataStream.CopyToAsync(fs, ct).ConfigureAwait(false);
+                }
+                if (!OperatingSystem.IsWindows())
+                {
+                    var safeMode = entry.Mode & (UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute
+                                                | UnixFileMode.GroupRead | UnixFileMode.GroupWrite | UnixFileMode.GroupExecute
+                                                | UnixFileMode.OtherRead | UnixFileMode.OtherWrite | UnixFileMode.OtherExecute);
+                    if (safeMode != UnixFileMode.None)
+                    {
+                        try { File.SetUnixFileMode(destPath, safeMode); } catch { }
+                    }
+                }
             }
+        }
+
+        foreach (var (destPath, target) in deferredSymlinks)
+        {
+            var parent = Path.GetDirectoryName(destPath);
+            if (!string.IsNullOrEmpty(parent)) Directory.CreateDirectory(parent);
+            if (File.Exists(destPath) || Directory.Exists(destPath) || new FileInfo(destPath).LinkTarget is not null)
+            {
+                try { File.Delete(destPath); } catch { }
+            }
+            try { File.CreateSymbolicLink(destPath, target); } catch (UnauthorizedAccessException) { /* unprivileged Windows */ }
         }
     }
 }
@@ -462,14 +530,21 @@ public static class SandboxConventions
 /// (`in_memory`, `json_dir`, `postgres`, `azure_table`, `cosmos`).
 /// Stores each lease as a 1-element JSON array so `.NET` and `Python` share the exact same `autoorg_threads` rows.
 /// </summary>
-public sealed class ThreadBackedSandboxLeaseStore(IAgentThreadStore threads) : ISandboxLeaseStore
+public sealed class ThreadBackedSandboxLeaseStore(IAgentThreadStore threads, string? orgScope = null) : ISandboxLeaseStore
 {
     private readonly ConcurrentDictionary<string, byte> _knownAgents = new(StringComparer.Ordinal);
+    private readonly string _agentPrefix = string.IsNullOrWhiteSpace(orgScope)
+        ? SandboxConventions.LeaseAgentPrefix
+        : $"{SandboxConventions.LeaseAgentPrefix}{orgScope.Trim()}:";
+    private readonly string _indexAgent = string.IsNullOrWhiteSpace(orgScope)
+        ? SandboxConventions.LeaseIndexAgent
+        : $"{SandboxConventions.LeaseIndexAgent}:{orgScope.Trim()}";
+
     public string BackendDescription => $"thread_backed ({threads.BackendDescription})";
 
     public async Task<SandboxLeaseRef?> LoadAsync(string agentName, string threadKey, CancellationToken ct = default)
     {
-        var el = await threads.LoadAsync(SandboxConventions.LeaseAgentPrefix + agentName, threadKey, ct).ConfigureAwait(false);
+        var el = await threads.LoadAsync(_agentPrefix + agentName, threadKey, ct).ConfigureAwait(false);
         return ParseLease(el);
     }
 
@@ -477,14 +552,14 @@ public sealed class ThreadBackedSandboxLeaseStore(IAgentThreadStore threads) : I
     {
         var json = JsonSerializer.Serialize(new[] { lease }, SandboxConventions.JsonOptions);
         using var doc = JsonDocument.Parse(json);
-        await threads.SaveAsync(SandboxConventions.LeaseAgentPrefix + lease.AgentName, lease.ThreadKey, doc.RootElement.Clone(), ct).ConfigureAwait(false);
+        await threads.SaveAsync(_agentPrefix + lease.AgentName, lease.ThreadKey, doc.RootElement.Clone(), ct).ConfigureAwait(false);
         if (_knownAgents.TryAdd(lease.AgentName, 0))
             await PersistKnownAgentsAsync(ct).ConfigureAwait(false);
     }
 
     public async Task DeleteAsync(string agentName, string threadKey, CancellationToken ct = default)
     {
-        await threads.DeleteAsync(SandboxConventions.LeaseAgentPrefix + agentName, threadKey, ct).ConfigureAwait(false);
+        await threads.DeleteAsync(_agentPrefix + agentName, threadKey, ct).ConfigureAwait(false);
     }
 
     public async Task<IReadOnlyList<SandboxLeaseRef>> ListAsync(string? agentName = null, CancellationToken ct = default)
@@ -497,7 +572,7 @@ public sealed class ThreadBackedSandboxLeaseStore(IAgentThreadStore threads) : I
         }
         else
         {
-            var idx = await threads.LoadAsync(SandboxConventions.LeaseIndexAgent, SandboxConventions.LeaseIndexKey, ct).ConfigureAwait(false);
+            var idx = await threads.LoadAsync(_indexAgent, SandboxConventions.LeaseIndexKey, ct).ConfigureAwait(false);
             if (idx is { ValueKind: JsonValueKind.Array } arr)
             {
                 foreach (var item in arr.EnumerateArray())
@@ -513,7 +588,7 @@ public sealed class ThreadBackedSandboxLeaseStore(IAgentThreadStore threads) : I
         var results = new List<SandboxLeaseRef>();
         foreach (var ag in agents.OrderBy(a => a, StringComparer.Ordinal))
         {
-            var keys = threads.ListThreadKeys(SandboxConventions.LeaseAgentPrefix + ag);
+            var keys = threads.ListThreadKeys(_agentPrefix + ag);
             foreach (var key in keys)
             {
                 var lease = await LoadAsync(ag, key, ct).ConfigureAwait(false);
@@ -528,7 +603,7 @@ public sealed class ThreadBackedSandboxLeaseStore(IAgentThreadStore threads) : I
         try
         {
             var agents = new HashSet<string>(_knownAgents.Keys, StringComparer.Ordinal);
-            var existing = await threads.LoadAsync(SandboxConventions.LeaseIndexAgent, SandboxConventions.LeaseIndexKey, ct).ConfigureAwait(false);
+            var existing = await threads.LoadAsync(_indexAgent, SandboxConventions.LeaseIndexKey, ct).ConfigureAwait(false);
             if (existing is { ValueKind: JsonValueKind.Array } arr)
             {
                 foreach (var item in arr.EnumerateArray())
@@ -541,7 +616,7 @@ public sealed class ThreadBackedSandboxLeaseStore(IAgentThreadStore threads) : I
             }
             var payload = agents.OrderBy(a => a, StringComparer.Ordinal).Select(a => new { agentName = a }).ToArray();
             using var doc = JsonDocument.Parse(JsonSerializer.Serialize(payload, SandboxConventions.JsonOptions));
-            await threads.SaveAsync(SandboxConventions.LeaseIndexAgent, SandboxConventions.LeaseIndexKey, doc.RootElement.Clone(), ct).ConfigureAwait(false);
+            await threads.SaveAsync(_indexAgent, SandboxConventions.LeaseIndexKey, doc.RootElement.Clone(), ct).ConfigureAwait(false);
         }
         catch { /* index update is best-effort */ }
     }

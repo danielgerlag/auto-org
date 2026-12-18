@@ -170,7 +170,8 @@ public sealed class PortableSandboxTests
                 SeedFiles: [new SandboxSeedFileEntry(SourcePath: seedDir, DestinationPath: "/workspace/seed", ReadOnly: true)]);
 
             var bindingA = new SandboxBindingEntry("local_dir", nodeARoot, WorkspaceArchive: "filestore",
-                Profiles: new Dictionary<string, SandboxProfileEntry> { ["local-dev"] = profile });
+                Profiles: new Dictionary<string, SandboxProfileEntry> { ["local-dev"] = profile },
+                Options: new Dictionary<string, string> { ["trust_local_exec"] = "true" });
             var bindingB = bindingA with { RootDir = nodeBRoot };
 
             var threadsA = new JsonDirAgentThreadStore(sharedThreadsDir);
@@ -332,13 +333,31 @@ public sealed class PortableSandboxTests
     public async Task IdentityBroker_MintsShortLived_Aws_Azure_Gcp_AndRevokes()
     {
         var audits = new List<SandboxAuditEvent>();
-        await using var broker = new SandboxIdentityBroker(IPAddress.Loopback, 0, onAudit: ev => { lock (audits) audits.Add(ev); });
         var identity = new SandboxCloudIdentityEntry(
             AwsRoleArn: "arn:aws:iam::123456789012:role/aorg-readonly",
             AwsRegion: "us-west-2",
             AzureManagedIdentityClientId: "11111111-2222-3333-4444-555555555555",
             GcpServiceAccount: "agent@demo.iam.gserviceaccount.com",
             TokenTtlSeconds: 300);
+
+        // Fail-closed by default when no real upstream STS/IMDS/GCP endpoint or custom minter is configured
+        await using (var failClosedBroker = new SandboxIdentityBroker(IPAddress.Loopback, 0))
+        {
+            var fcTok = failClosedBroker.RegisterLease("Deployer", "t-fc", identity);
+            var fcEnv = failClosedBroker.BuildSandboxEnv(fcTok, identity, "127.0.0.1");
+            using var fcHttp = new HttpClient();
+            using var fcReq = new HttpRequestMessage(HttpMethod.Get, fcEnv["AWS_CONTAINER_CREDENTIALS_FULL_URI"]);
+            fcReq.Headers.TryAddWithoutValidation("Authorization", fcEnv["AWS_CONTAINER_AUTHORIZATION_TOKEN"]);
+            using var fcResp = await fcHttp.SendAsync(fcReq);
+            Assert.Equal(HttpStatusCode.ServiceUnavailable, fcResp.StatusCode);
+        }
+
+        // With an explicit minter configured, short-lived AWS/Azure/GCP tokens are minted and immediately revocable
+        await using var broker = new SandboxIdentityBroker(
+            IPAddress.Loopback,
+            0,
+            minter: new SyntheticTestCloudIdentityMinter(),
+            onAudit: ev => { lock (audits) audits.Add(ev); });
 
         var tok = broker.RegisterLease("Deployer", "t-cloud", identity);
         var env = broker.BuildSandboxEnv(tok, identity, "127.0.0.1");
@@ -358,7 +377,7 @@ public sealed class PortableSandboxTests
         using var azResp = await http.SendAsync(azReq);
         Assert.Equal(HttpStatusCode.OK, azResp.StatusCode);
         var azJson = JsonDocument.Parse(await azResp.Content.ReadAsStringAsync());
-        Assert.StartsWith("aorg-az-", azJson.RootElement.GetProperty("access_token").GetString());
+        Assert.StartsWith("aorg-test-az-", azJson.RootElement.GetProperty("access_token").GetString());
 
         // GCP external token protocol
         using var gcpReq = new HttpRequestMessage(HttpMethod.Get, env["AORG_GCP_IDENTITY_ENDPOINT"]);
@@ -445,7 +464,9 @@ public sealed class PortableSandboxTests
                 Egress: "proxy_only",
                 AllowedHosts: ["api.github.com"],
                 CloudIdentity: new SandboxCloudIdentityEntry(AwsRoleArn: "arn:aws:iam::123456789012:role/test"));
-            var b = new SandboxBindingEntry("local_dir", tmp, Profiles: new Dictionary<string, SandboxProfileEntry> { ["combined"] = combinedProfile });
+            var b = new SandboxBindingEntry("local_dir", tmp,
+                Profiles: new Dictionary<string, SandboxProfileEntry> { ["combined"] = combinedProfile },
+                Options: new Dictionary<string, string> { ["trust_local_exec"] = "true" });
             await using var mgr = AgentSandboxManager.TryCreate(b, tmp, new InMemoryAgentThreadStore(), null)!;
             var acq = await mgr.AcquireAsync("CloudCoder", "org/repo#42", combinedProfile);
             var check = await acq.Sandbox.ExecAsync(new SandboxExecRequest(
@@ -646,10 +667,13 @@ public sealed class PortableSandboxTests
             Assert.Contains("preinstalled-v1", preCheck.Stdout);
             Assert.Contains("docker-e2e", preCheck.Stdout);
 
-            // Verify seed file & readonly enforcement inside container (including parent dir delete and directory-symlink escape!)
+            // Verify seed file & readonly enforcement inside container (both file APIs AND kernel :ro bind mount against sandbox_exec!)
             Assert.Equal("seeded-in-docker", await acqA.Sandbox.ReadFileTextAsync("seed/README.txt"));
             await Assert.ThrowsAsync<SandboxException>(() => acqA.Sandbox.WriteFileTextAsync("seed/README.txt", "overwrite"));
             await Assert.ThrowsAsync<SandboxException>(() => acqA.Sandbox.DeleteFileAsync("seed"));
+            var execRoTamper = await acqA.Sandbox.ExecAsync(new SandboxExecRequest("echo tampered > /workspace/seed/README.txt 2>&1"));
+            Assert.NotEqual(0, execRoTamper.ExitCode);
+            Assert.Equal("seeded-in-docker", await acqA.Sandbox.ReadFileTextAsync("seed/README.txt"));
 
             var lnRes = await acqA.Sandbox.ExecAsync(new SandboxExecRequest("ln -s /etc etc_link"));
             Assert.Equal(0, lnRes.ExitCode);
@@ -690,6 +714,132 @@ public sealed class PortableSandboxTests
         {
             await mgrB.DestroyAsync("DockerBuilder", threadKey, purgeWorkspace: true);
             if (Directory.Exists(tmp)) ForceDeleteDir(tmp);
+        }
+    }
+
+    [Fact]
+    public async Task Pr152ReviewRegressions_FailClosed_PostMergeScrub_ABAMigration_SymlinkMode_OrgScope_Gateway_And_UnifiedAudit()
+    {
+        var tmp = Path.Combine(Path.GetTempPath(), $"aorg-pr152-reg-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tmp);
+        const string secretEnv = "AORG_PR152_SCRUB_SECRET";
+        Environment.SetEnvironmentVariable(secretEnv, "never-leak-this-secret");
+        try
+        {
+            // 1. local_dir fails closed on ExecAsync under deny_all when trust_local_exec is not opted in
+            var untrustedProfile = new SandboxProfileEntry(
+                "strict",
+                Egress: "deny_all",
+                Env: new Dictionary<string, string> { [secretEnv] = "explicit-in-profile-must-still-be-scrubbed" },
+                Credentials: [new SandboxCredentialRuleEntry("gh", ["api.github.com"], "Authorization", "Bearer", secretEnv)]);
+            var untrustedBinding = new SandboxBindingEntry("local_dir", Path.Combine(tmp, "untrusted"),
+                Profiles: new Dictionary<string, SandboxProfileEntry> { ["strict"] = untrustedProfile });
+            await using (var uMgr = AgentSandboxManager.TryCreate(untrustedBinding, tmp, new InMemoryAgentThreadStore(), null)!)
+            {
+                var uAcq = await uMgr.AcquireAsync("Coder", "t-untrusted", untrustedProfile);
+                await Assert.ThrowsAsync<SandboxException>(() => uAcq.Sandbox.ExecAsync(new SandboxExecRequest("echo hi")));
+            }
+
+            // 2. With trust_local_exec=true, secret_env is scrubbed EVEN when placed in profile.Env
+            var trustedBindingA = new SandboxBindingEntry("local_dir", Path.Combine(tmp, "node-a"),
+                WorkspaceArchive: "filestore",
+                Profiles: new Dictionary<string, SandboxProfileEntry> { ["strict"] = untrustedProfile },
+                Options: new Dictionary<string, string> { ["trust_local_exec"] = "true" });
+            var trustedBindingB = trustedBindingA with { RootDir = Path.Combine(tmp, "node-b") };
+            var sharedThreads = new JsonDirAgentThreadStore(Path.Combine(tmp, "threads"));
+            var sharedFiles = new LocalFileStore(Path.Combine(tmp, "files"));
+
+            await using var mgrA = AgentSandboxManager.TryCreate(trustedBindingA, tmp, sharedThreads, sharedFiles, "node-a", orgScope: "OrgAlpha")!;
+            await using var mgrB = AgentSandboxManager.TryCreate(trustedBindingB, tmp, new JsonDirAgentThreadStore(Path.Combine(tmp, "threads")), new LocalFileStore(Path.Combine(tmp, "files")), "node-b", orgScope: "OrgAlpha")!;
+            await using var mgrOtherOrg = AgentSandboxManager.TryCreate(trustedBindingA, tmp, new JsonDirAgentThreadStore(Path.Combine(tmp, "threads")), new LocalFileStore(Path.Combine(tmp, "files")), "node-a", orgScope: "OrgBeta")!;
+
+            var acqA = await mgrA.AcquireAsync("Coder", "t-aba", untrustedProfile);
+            var envCheck = await acqA.Sandbox.ExecAsync(new SandboxExecRequest(
+                OperatingSystem.IsWindows() ? $"echo %{secretEnv}%" : $"printf '%s' \"${secretEnv}\""));
+            Assert.DoesNotContain("never-leak-this-secret", envCheck.Stdout);
+            Assert.DoesNotContain("explicit-in-profile", envCheck.Stdout);
+
+            // 3. A -> B -> A stale local workspace replacement + internal symlink & Unix +x permission preservation
+            await acqA.Sandbox.WriteFileTextAsync("version.txt", "from-node-a");
+            await acqA.Sandbox.WriteFileTextAsync("bin/tool.sh", "#!/bin/sh\necho exec-ok\n");
+            if (!OperatingSystem.IsWindows())
+            {
+                File.SetUnixFileMode(
+                    Path.Combine(acqA.Sandbox.Workdir, "bin/tool.sh"),
+                    UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute | UnixFileMode.GroupRead | UnixFileMode.GroupExecute);
+                File.CreateSymbolicLink(Path.Combine(acqA.Sandbox.Workdir, "version-link.txt"), "version.txt");
+            }
+            await acqA.Sandbox.SnapshotAsync();
+
+            // Node B hydrates, mutates version.txt, and snapshots a newer generation
+            var acqB = await mgrB.AcquireAsync("Coder", "t-aba", untrustedProfile);
+            Assert.True(acqB.Hydrated);
+            Assert.Equal("from-node-a", await acqB.Sandbox.ReadFileTextAsync("version.txt"));
+            if (!OperatingSystem.IsWindows())
+            {
+                var linkInfo = new FileInfo(Path.Combine(acqB.Sandbox.Workdir, "version-link.txt"));
+                Assert.Equal("version.txt", linkInfo.LinkTarget);
+                var mode = File.GetUnixFileMode(Path.Combine(acqB.Sandbox.Workdir, "bin/tool.sh"));
+                Assert.True((mode & UnixFileMode.UserExecute) != 0, "Executable permission bit should survive archive hydration");
+            }
+            await acqB.Sandbox.WriteFileTextAsync("version.txt", "from-node-b-v2");
+            await acqB.Sandbox.WriteFileTextAsync("only-b.txt", "fresh-from-b");
+            await acqB.Sandbox.SnapshotAsync();
+
+            // Return to Node A (which STILL has stale local workspace from gen 1!) -> must re-hydrate gen 2!
+            var acqA2 = await mgrA.AcquireAsync("Coder", "t-aba", untrustedProfile);
+            Assert.True(acqA2.Hydrated);
+            Assert.Equal("from-node-b-v2", await acqA2.Sandbox.ReadFileTextAsync("version.txt"));
+            Assert.Equal("fresh-from-b", await acqA2.Sandbox.ReadFileTextAsync("only-b.txt"));
+
+            // 4. Org scope isolation: OrgBeta gets a completely distinct sandbox ID and cannot read OrgAlpha's workspace
+            var acqBeta = await mgrOtherOrg.AcquireAsync("Coder", "t-aba", untrustedProfile);
+            Assert.NotEqual(acqA.Lease.SandboxId, acqBeta.Lease.SandboxId);
+            await Assert.ThrowsAsync<SandboxException>(() => acqBeta.Sandbox.ReadFileTextAsync("version.txt"));
+
+            // 5. Unified manager audit stream surfaces proxy egress_deny events + HTTPS Credential Gateway rejects unlisted host & bad token
+            var proxyProfile = new SandboxProfileEntry(
+                "gw",
+                Egress: "proxy_only",
+                AllowedHosts: ["api.github.com"],
+                Credentials: [new SandboxCredentialRuleEntry("github", ["api.github.com"], "Authorization", "Bearer", secretEnv)]);
+            var proxyBinding = new SandboxBindingEntry("local_dir", Path.Combine(tmp, "proxy-node"),
+                Profiles: new Dictionary<string, SandboxProfileEntry> { ["gw"] = proxyProfile },
+                Options: new Dictionary<string, string> { ["trust_local_exec"] = "true" });
+            await using var pMgr = AgentSandboxManager.TryCreate(proxyBinding, tmp, new InMemoryAgentThreadStore(), null)!;
+            var pAcq = await pMgr.AcquireAsync("GwAgent", "t-gw", proxyProfile);
+            var gwUrl = (await pAcq.Sandbox.ExecAsync(new SandboxExecRequest(
+                OperatingSystem.IsWindows() ? "echo %AORG_CRED_GATEWAY_GITHUB%" : "printf '%s' \"$AORG_CRED_GATEWAY_GITHUB\""))).Stdout.Trim();
+            var gwTok = (await pAcq.Sandbox.ExecAsync(new SandboxExecRequest(
+                OperatingSystem.IsWindows() ? "echo %AORG_CRED_GATEWAY_TOKEN%" : "printf '%s' \"$AORG_CRED_GATEWAY_TOKEN\""))).Stdout.Trim();
+            Assert.Contains("/_aorg_gateway/github", gwUrl);
+            Assert.NotEmpty(gwTok);
+
+            using var http = new HttpClient();
+            using var badTokReq = new HttpRequestMessage(HttpMethod.Get, $"{gwUrl}/user");
+            badTokReq.Headers.TryAddWithoutValidation("X-Aorg-Proxy-Token", "wrong-token");
+            badTokReq.Headers.TryAddWithoutValidation("X-Aorg-Target-Host", "api.github.com");
+            using var badTokResp = await http.SendAsync(badTokReq);
+            Assert.Equal(HttpStatusCode.ProxyAuthenticationRequired, badTokResp.StatusCode);
+
+            using var badHostReq = new HttpRequestMessage(HttpMethod.Get, $"{gwUrl}/steal");
+            badHostReq.Headers.TryAddWithoutValidation("X-Aorg-Proxy-Token", gwTok);
+            badHostReq.Headers.TryAddWithoutValidation("X-Aorg-Target-Host", "evil.example.com");
+            using var badHostResp = await http.SendAsync(badHostReq);
+            Assert.Equal(HttpStatusCode.Forbidden, badHostResp.StatusCode);
+            Assert.Contains(pMgr.GetAuditEvents("GwAgent", "t-gw"), e => e.Kind == "egress_deny");
+
+            // 6. Cloud provider fail-closed egress enforcement check
+            var acaBinding = new SandboxBindingEntry("aca_sandbox",
+                Options: new Dictionary<string, string> { ["endpoint"] = "http://127.0.0.1:9" },
+                Profiles: new Dictionary<string, SandboxProfileEntry> { ["strict"] = untrustedProfile });
+            await using var acaMgr = AgentSandboxManager.TryCreate(acaBinding, tmp, new InMemoryAgentThreadStore(), null)!;
+            await Assert.ThrowsAsync<SandboxException>(() => acaMgr.AcquireAsync("CloudCoder", "t-aca", untrustedProfile));
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable(secretEnv, null);
+            ForceDeleteDir(tmp);
         }
     }
 

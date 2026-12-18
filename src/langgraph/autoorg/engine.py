@@ -408,6 +408,7 @@ class AutoOrgLangGraphEngine:
             base_dir=base_dir,
             threads=self.threads,
             file_store=self.files,
+            org_scope=self.file_scope,
             on_audit_event=_on_sandbox_audit,
         )
         self.agent_runner = LangGraphAgentRunner(

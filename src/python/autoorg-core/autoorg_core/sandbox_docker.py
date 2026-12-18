@@ -23,6 +23,7 @@ from .sandbox import (
     SandboxLeaseRef,
     SandboxRuntimeHooks,
     ThreadBackedSandboxLeaseStore,
+    archive_scope,
     build_workspace_toolchain_env,
     compute_profile_hash,
     compute_sandbox_id,
@@ -50,6 +51,7 @@ class DockerSandbox:
         volume_name: str,
         workdir: str,
         readonly_set: set[str],
+        ro_mount_rels: set[str],
         lease: SandboxLeaseRef,
         hooks: SandboxRuntimeHooks | None,
     ) -> None:
@@ -59,6 +61,7 @@ class DockerSandbox:
         self._volume = volume_name
         self.workdir = workdir
         self._readonly = readonly_set
+        self._ro_mount_rels = ro_mount_rels
         self.current_lease = lease
         self._hooks = hooks
 
@@ -161,6 +164,8 @@ class DockerSandbox:
             except ValueError:
                 sz = 0
             rel = parts[2].strip()
+            if rel == ".aorg-archive-gen":
+                continue
             out.append(SandboxFileEntry(rel, is_dir, 0 if is_dir else sz, now, rel in self._readonly))
         return sorted(out, key=lambda e: e.path)
 
@@ -258,24 +263,25 @@ class DockerSandbox:
         return True
 
     def export_workspace_tar_gz(self) -> bytes:
-        return self._provider._export_tar_gz(self._container, self.workdir)
+        return self._provider._export_tar_gz(self._container, self.workdir, self._ro_mount_rels)
 
     def import_workspace_tar_gz(self, data: bytes) -> None:
         self._provider._import_tar_gz(self._container, self.workdir, data)
 
     def snapshot(self) -> SandboxLeaseRef:
         archive_id = self.current_lease.workspace_archive_file_id
-        archive_scope = self.current_lease.workspace_archive_scope
+        archive_scope_val = self.current_lease.workspace_archive_scope
         if (
             self._provider._file_store is not None
             and str(self._provider._cfg.get("workspace_archive", "none")).strip().lower() == "filestore"
         ):
             tar_gz = self.export_workspace_tar_gz()
-            archive_scope = f"__sandbox__:{self.agent_name}"
+            archive_scope_val = archive_scope(self.agent_name, self._provider._org_scope)
             stored = self._provider._file_store.put_bytes(
-                archive_scope, tar_gz, "application/gzip", f"{safe_token(self.thread_key)}.tar.gz"
+                archive_scope_val, tar_gz, "application/gzip", f"{safe_token(self.thread_key)}.tar.gz"
             )
             archive_id = stored.id
+            self._provider._write_archive_gen(self._container, self.workdir, archive_id)
 
         snap_id = self.current_lease.snapshot_id
         if bool(self._provider._cfg.get("snapshot_on_idle", True)):
@@ -287,7 +293,7 @@ class DockerSandbox:
         self.current_lease.state = "snapshotted"
         self.current_lease.snapshot_id = snap_id
         self.current_lease.workspace_archive_file_id = archive_id
-        self.current_lease.workspace_archive_scope = archive_scope
+        self.current_lease.workspace_archive_scope = archive_scope_val
         self.current_lease.last_active_utc = utc_now_iso()
         self._provider._lease_store.save(self.current_lease)
         self._provider._record_audit(
@@ -327,6 +333,7 @@ class DockerSandboxProvider:
         host_node: str = "local",
         on_audit_event: Callable[[SandboxAuditEvent], None] | None = None,
         attach_runtime_hooks: Callable[[dict[str, Any], str, str], SandboxRuntimeHooks | None] | None = None,
+        org_scope: str | None = None,
     ) -> None:
         self._cfg = sandboxes_cfg
         self._base_dir = base_dir
@@ -335,6 +342,7 @@ class DockerSandboxProvider:
         self._host_node = host_node
         self._on_audit_event = on_audit_event
         self._attach_hooks = attach_runtime_hooks
+        self._org_scope = (org_scope or "").strip() or None
         self._cli = str(sandboxes_cfg.get("container_cli") or "docker").strip()
         self.backend_description = f"docker ({self._cli})"
         self._active: dict[tuple[str, str], DockerSandbox] = {}
@@ -424,8 +432,12 @@ class DockerSandboxProvider:
             finally:
                 self._run_cli(["rm", "-f", builder], timeout_sec=15)
 
-    def _export_tar_gz(self, container: str, workdir: str) -> bytes:
-        cp = subprocess.run([self._cli, "exec", container, "tar", "-czf", "-", "-C", workdir, "."], capture_output=True, timeout=120)
+    def _export_tar_gz(self, container: str, workdir: str, exclude_rels: set[str] | None = None) -> bytes:
+        cmd = [self._cli, "exec", container, "tar", "-czf", "-", "--exclude=./.aorg-archive-gen"]
+        for rel in sorted(exclude_rels or ()):
+            cmd.append(f"--exclude=./{rel}")
+        cmd.extend(["-C", workdir, "."])
+        cp = subprocess.run(cmd, capture_output=True, timeout=120)
         if cp.returncode != 0:
             raise SandboxError("PROVIDER_ERROR", f"tar export failed: {cp.stderr.decode('utf-8', errors='replace')}")
         return cp.stdout
@@ -440,14 +452,60 @@ class DockerSandboxProvider:
         if cp.returncode != 0:
             raise SandboxError("PROVIDER_ERROR", f"tar import failed: {cp.stderr.decode('utf-8', errors='replace')}")
 
+    def _resolve_ro_bind_mounts(self, profile_cfg: dict[str, Any], workdir: str) -> list[tuple[Path, str, str]]:
+        mounts: list[tuple[Path, str, str]] = []
+        for sf in profile_cfg.get("seed_files") or []:
+            if not isinstance(sf, dict) or not bool(sf.get("readonly", False)) or not sf.get("src"):
+                continue
+            sp = resolve_path(str(sf["src"]), self._base_dir)
+            if not sp.exists():
+                continue
+            dest_abs, dest_rel = resolve_jailed_posix_path(workdir, str(sf.get("dest", "/workspace")))
+            if dest_rel == ".":
+                continue
+            mounts.append((sp, dest_abs, dest_rel))
+        return mounts
+
+    def _collect_ro_mount_rels(self, profile_cfg: dict[str, Any], workdir: str, readonly_set: set[str]) -> set[str]:
+        rels: set[str] = set()
+        for sp, _, dest_rel in self._resolve_ro_bind_mounts(profile_cfg, workdir):
+            rels.add(dest_rel)
+            readonly_set.add(dest_rel)
+            if sp.is_dir():
+                for item in sp.rglob("*"):
+                    if item.is_file():
+                        readonly_set.add(f"{dest_rel}/{item.relative_to(sp).as_posix()}")
+        return rels
+
+    def _read_archive_gen(self, container: str, workdir: str) -> str | None:
+        r = self._run_cli(["exec", container, "sh", "-c", 'cat "$1/.aorg-archive-gen" 2>/dev/null || true', "_", workdir.rstrip("/")], timeout_sec=10)
+        v = r.stdout.strip()
+        return v or None
+
+    def _write_archive_gen(self, container: str, workdir: str, archive_id: str) -> None:
+        self._run_cli(["exec", container, "sh", "-c", 'printf "%s" "$2" > "$1/.aorg-archive-gen"', "_", workdir.rstrip("/"), archive_id], timeout_sec=10)
+
+    def _clear_workspace_for_hydration(self, container: str, workdir: str, ro_mount_rels: set[str]) -> None:
+        script = (
+            'w="$1"; shift; for p in "$w"/* "$w"/.[!.]* "$w"/..?*; do '
+            '[ -e "$p" ] || [ -L "$p" ] || continue; rel="${p#$w/}"; skip=0; '
+            'for r in "$@"; do case "$rel" in "$r"|"$r"/*) skip=1 ;; esac; done; '
+            '[ "$skip" -eq 0 ] && rm -rf "$p" 2>/dev/null || true; done'
+        )
+        self._run_cli(["exec", container, "sh", "-c", script, "_", workdir.rstrip("/"), *sorted(ro_mount_rels)], timeout_sec=30)
+
     def _seed_files(self, container: str, workdir: str, profile_cfg: dict[str, Any], readonly_set: set[str]) -> None:
         with tempfile.TemporaryDirectory() as td:
             staging = Path(td)
+            any_copied = False
             for sf in profile_cfg.get("seed_files") or []:
                 if not isinstance(sf, dict):
                     continue
-                dest = resolve_jailed_path(staging, str(sf.get("dest", "/workspace")), workdir)
                 is_ro = bool(sf.get("readonly", False))
+                # Host readonly seeds are kernel-enforced via `-v <src>:<dest>:ro` bind mounts.
+                if is_ro and sf.get("src"):
+                    continue
+                dest = resolve_jailed_path(staging, str(sf.get("dest", "/workspace")), workdir)
                 src = sf.get("src")
                 if src:
                     sp = resolve_path(str(src), self._base_dir)
@@ -459,14 +517,12 @@ class DockerSandboxProvider:
                             out = resolve_jailed_path(staging, (dest.relative_to(staging) / item.relative_to(sp)).as_posix(), workdir)
                             out.parent.mkdir(parents=True, exist_ok=True)
                             shutil.copy2(item, out)
-                            if is_ro:
-                                readonly_set.add(out.relative_to(staging).as_posix())
+                            any_copied = True
                     elif sp.is_file():
                         out = dest / sp.name if dest.is_dir() else dest
                         out.parent.mkdir(parents=True, exist_ok=True)
                         shutil.copy2(sp, out)
-                        if is_ro:
-                            readonly_set.add(out.relative_to(staging).as_posix())
+                        any_copied = True
                 elif sf.get("file_store_scope") and sf.get("file_id") and self._file_store is not None:
                     loaded = self._file_store.read_bytes(str(sf["file_store_scope"]), str(sf["file_id"]))
                     if loaded is not None:
@@ -474,11 +530,11 @@ class DockerSandboxProvider:
                         out = dest / (desc.filename or desc.id) if dest.is_dir() else dest
                         out.parent.mkdir(parents=True, exist_ok=True)
                         out.write_bytes(data)
+                        any_copied = True
                         if is_ro:
                             readonly_set.add(out.relative_to(staging).as_posix())
-            self._import_tar_gz(container, workdir, create_tar_gz_from_dir(staging))
-            for rel in readonly_set:
-                self._run_cli(["exec", container, "chmod", "444", f"{workdir.rstrip('/')}/{rel}"], timeout_sec=10)
+            if any_copied:
+                self._import_tar_gz(container, workdir, create_tar_gz_from_dir(staging))
 
     def acquire(
         self, agent_name: str, thread_key: str, profile_name: str, profile_cfg: dict[str, Any]
@@ -486,7 +542,7 @@ class DockerSandboxProvider:
         now = utc_now_iso()
         profile_hash = compute_profile_hash(profile_cfg, self._base_dir)
         existing = self._lease_store.load(agent_name, thread_key)
-        sandbox_id = existing.sandbox_id if existing is not None else compute_sandbox_id(self.backend_name, agent_name, thread_key)
+        sandbox_id = existing.sandbox_id if existing is not None else compute_sandbox_id(self.backend_name, agent_name, thread_key, self._org_scope)
         container = sandbox_id
         volume = f"aorg-ws-{sandbox_id[len('aorg-sbx-'):]}"
         workdir = str(profile_cfg.get("workdir") or "/workspace")
@@ -513,6 +569,8 @@ class DockerSandboxProvider:
                     readonly_set.update(json.loads(existing.metadata["readonlyPaths"]))
                 except Exception:
                     pass
+            ro_mount_rels = self._collect_ro_mount_rels(profile_cfg, workdir, readonly_set)
+            vol_existed = False
 
             if not exists:
                 vol_existed = self._run_cli(["volume", "inspect", volume], timeout_sec=15).exit_code == 0
@@ -543,12 +601,14 @@ class DockerSandboxProvider:
                     "-v", f"{volume}:{workdir}",
                     "-w", workdir,
                 ]
+                for host_src, dest_abs, _ in self._resolve_ro_bind_mounts(profile_cfg, workdir):
+                    args.extend(["-v", f"{host_src}:{dest_abs}:ro"])
+
                 if egress == "deny_all":
                     args.append("--network=none")
                 elif egress == "proxy_only":
-                    internal_net = self._ensure_internal_network()
-                    if internal_net:
-                        args.append(f"--network={internal_net}")
+                    internal_net = self._ensure_internal_network_or_raise()
+                    args.append(f"--network={internal_net}")
                 if hooks is not None and egress != "deny_all":
                     args.append("--add-host=host.docker.internal:host-gateway")
 
@@ -570,16 +630,19 @@ class DockerSandboxProvider:
                 args.extend([run_img, "sh", "-c", 'mkdir -p "$PWD" && trap "exit 0" TERM INT; while :; do sleep 3600 & wait $!; done'])
                 self._run_cli_or_raise(args, "start sandbox container", timeout_sec=60)
 
-                if existing and existing.workspace_archive_file_id and not vol_existed and self._file_store is not None:
-                    scope = existing.workspace_archive_scope or f"__sandbox__:{agent_name}"
+            # A -> B -> A reconciliation: compare container's archive generation against the durable lease!
+            if existing and existing.workspace_archive_file_id and self._file_store is not None:
+                local_gen = self._read_archive_gen(container, workdir)
+                if local_gen != existing.workspace_archive_file_id:
+                    scope = existing.workspace_archive_scope or archive_scope(agent_name, self._org_scope)
                     loaded = self._file_store.read_bytes(scope, existing.workspace_archive_file_id)
                     if loaded is not None:
+                        self._clear_workspace_for_hydration(container, workdir, ro_mount_rels)
                         self._import_tar_gz(container, workdir, loaded[1])
+                        self._write_archive_gen(container, workdir, existing.workspace_archive_file_id)
                         hydrated = True
                         if existing.host_node != self._host_node:
                             migration_count += 1
-                        for rel in readonly_set:
-                            self._run_cli(["exec", container, "chmod", "444", f"{workdir.rstrip('/')}/{rel}"], timeout_sec=10)
                         self._record_audit(
                             "hydrate",
                             agent_name,
@@ -588,8 +651,8 @@ class DockerSandboxProvider:
                             {"archiveFileId": existing.workspace_archive_file_id, "fromNode": existing.host_node},
                         )
 
-                if (created or not vol_existed) and not hydrated and profile_cfg.get("seed_files"):
-                    self._seed_files(container, workdir, profile_cfg, readonly_set)
+            if not exists and (created or not vol_existed) and not hydrated and profile_cfg.get("seed_files"):
+                self._seed_files(container, workdir, profile_cfg, readonly_set)
 
             meta = {"container": container, "volume": volume, "image": image}
             if readonly_set:
@@ -613,7 +676,7 @@ class DockerSandboxProvider:
                 metadata=meta,
             )
             self._lease_store.save(lease)
-            sbx = DockerSandbox(self, profile_cfg, container, volume, workdir, readonly_set, lease, hooks)
+            sbx = DockerSandbox(self, profile_cfg, container, volume, workdir, readonly_set, ro_mount_rels, lease, hooks)
             with self._lock:
                 prev = self._active.get((agent_name, thread_key))
                 if prev is not None:
@@ -635,13 +698,52 @@ class DockerSandboxProvider:
                     pass
             raise
 
-    def _ensure_internal_network(self) -> str | None:
+    def _ensure_internal_network_or_raise(self) -> str:
         net = "aorg-sbx-internal"
         if self._run_cli(["network", "inspect", net], timeout_sec=10).exit_code == 0:
             return net
-        if self._run_cli(["network", "create", "--internal", net], timeout_sec=15).exit_code == 0:
+        create = self._run_cli(["network", "create", "--internal", net], timeout_sec=15)
+        if create.exit_code == 0:
             return net
-        return None
+        if self._run_cli(["network", "inspect", net], timeout_sec=10).exit_code == 0:
+            return net
+        raise SandboxError(
+            "PROVIDER_ERROR",
+            f"Failed to create or inspect isolated Docker internal network '{net}'; refusing to fall back to default bridge for egress='proxy_only'. Detail: {create.stderr.strip()}",
+        )
+
+    def reap_idle(
+        self,
+        idle_ttl_sec: float,
+        snapshot_on_idle: bool,
+        is_turn_active: Callable[[str, str], bool] | None = None,
+    ) -> int:
+        cutoff = datetime.now(timezone.utc).timestamp() - idle_ttl_sec
+        with self._lock:
+            items = list(self._active.items())
+        reaped = 0
+        for (ag, tk), sbx in items:
+            if is_turn_active is not None and is_turn_active(ag, tk):
+                continue
+            last_iso = sbx.current_lease.last_active_utc
+            if not last_iso:
+                continue
+            try:
+                last_ts = datetime.fromisoformat(last_iso.replace("Z", "+00:00")).timestamp()
+            except ValueError:
+                continue
+            if last_ts < cutoff:
+                if snapshot_on_idle:
+                    try:
+                        sbx.snapshot()
+                    except Exception:
+                        pass
+                self._run_cli(["stop", "-t", "5", sbx.sandbox_id], timeout_sec=15)
+                sbx.revoke_hooks()
+                with self._lock:
+                    self._active.pop((ag, tk), None)
+                reaped += 1
+        return reaped
 
     def snapshot(self, agent_name: str, thread_key: str) -> SandboxLeaseRef | None:
         with self._lock:

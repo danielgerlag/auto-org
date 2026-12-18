@@ -20,10 +20,32 @@ public sealed class LocalDirSandboxProvider : IAgentSandboxProvider
     public LocalDirSandboxProvider(SandboxProviderContext ctx)
     {
         _ctx = ctx;
-        _rootDir = !string.IsNullOrWhiteSpace(ctx.Binding.RootDir)
+        var baseRoot = !string.IsNullOrWhiteSpace(ctx.Binding.RootDir)
             ? SandboxConventions.ResolvePath(ctx.Binding.RootDir, ctx.BaseDirectory)
             : Path.Combine(Path.GetTempPath(), "autoorg-sandboxes");
+        _rootDir = !string.IsNullOrWhiteSpace(ctx.OrgScope)
+            ? Path.Combine(baseRoot, SandboxConventions.SafeToken(ctx.OrgScope))
+            : baseRoot;
         Directory.CreateDirectory(_rootDir);
+    }
+
+    internal bool TrustLocalExec =>
+        _ctx.Binding.Options is not null
+        && _ctx.Binding.Options.TryGetValue("trust_local_exec", out var raw)
+        && string.Equals(raw.Trim(), "true", StringComparison.OrdinalIgnoreCase);
+
+    internal static string? ReadArchiveGen(string metaDir)
+    {
+        var p = Path.Combine(metaDir, "archive-gen.txt");
+        return File.Exists(p) ? File.ReadAllText(p).Trim() : null;
+    }
+
+    internal static void WriteArchiveGen(string metaDir, string? archiveId)
+    {
+        Directory.CreateDirectory(metaDir);
+        var p = Path.Combine(metaDir, "archive-gen.txt");
+        if (string.IsNullOrWhiteSpace(archiveId)) { if (File.Exists(p)) File.Delete(p); }
+        else File.WriteAllText(p, archiveId.Trim());
     }
 
     private static string ActiveKey(string agentName, string threadKey) => $"{agentName}::{threadKey}";
@@ -45,7 +67,7 @@ public sealed class LocalDirSandboxProvider : IAgentSandboxProvider
         var key = ActiveKey(agentName, threadKey);
         var now = DateTimeOffset.UtcNow;
         var profileHash = SandboxConventions.ComputeProfileHash(profile, _ctx.BaseDirectory);
-        var sandboxId = SandboxConventions.ComputeSandboxId(BackendName, agentName, threadKey);
+        var sandboxId = SandboxConventions.ComputeSandboxId(BackendName, agentName, threadKey, _ctx.OrgScope);
 
         var instanceDir = Path.Combine(_rootDir, SandboxConventions.SafeToken(agentName), SandboxConventions.SafeToken(threadKey));
         var workspaceDir = Path.Combine(instanceDir, "workspace");
@@ -60,20 +82,28 @@ public sealed class LocalDirSandboxProvider : IAgentSandboxProvider
         Directory.CreateDirectory(workspaceDir);
         Directory.CreateDirectory(metaDir);
 
-        // Node A -> Node B hydration: if the lease points to a [files] archive and this node does not have the workspace locally
-        if (existingLease is { WorkspaceArchiveFileId: not null and not "" } && !workspaceExisted && _ctx.FileStore is not null)
+        // Node A -> Node B -> Node A reconciliation: compare locally applied archive generation against the durable lease.
+        var localArchiveGen = ReadArchiveGen(metaDir);
+        bool needsHydration = existingLease is { WorkspaceArchiveFileId: not null and not "" }
+                              && _ctx.FileStore is not null
+                              && (!workspaceExisted || !string.Equals(localArchiveGen, existingLease.WorkspaceArchiveFileId, StringComparison.Ordinal));
+        if (needsHydration)
         {
-            var scope = existingLease.WorkspaceArchiveScope ?? $"__sandbox__:{agentName}";
-            var archived = await _ctx.FileStore.ReadBytesAsync(scope, existingLease.WorkspaceArchiveFileId, ct: ct).ConfigureAwait(false);
+            var scope = existingLease!.WorkspaceArchiveScope ?? SandboxConventions.ArchiveScope(agentName, _ctx.OrgScope);
+            var archived = await _ctx.FileStore!.ReadBytesAsync(scope, existingLease.WorkspaceArchiveFileId!, ct: ct).ConfigureAwait(false);
             if (archived is { Bytes.Length: > 0 })
             {
+                // Replace stale local contents completely (including files deleted on another node).
+                if (Directory.Exists(workspaceDir)) DeleteDirectoryForce(workspaceDir);
+                Directory.CreateDirectory(workspaceDir);
                 await SandboxConventions.ExtractTarGzToDirectoryAsync(archived.Value.Bytes, workspaceDir, ct).ConfigureAwait(false);
+                WriteArchiveGen(metaDir, existingLease.WorkspaceArchiveFileId);
                 hydrated = true;
                 if (!string.Equals(existingLease.HostNode, _ctx.HostNodeId, StringComparison.Ordinal))
                     migrationCount++;
                 RecordAudit("hydrate", agentName, threadKey,
                     $"Hydrated workspace from file archive '{existingLease.WorkspaceArchiveFileId}' (migrations={migrationCount}).",
-                    new Dictionary<string, string> { ["archiveFileId"] = existingLease.WorkspaceArchiveFileId, ["fromNode"] = existingLease.HostNode });
+                    new Dictionary<string, string> { ["archiveFileId"] = existingLease.WorkspaceArchiveFileId!, ["fromNode"] = existingLease.HostNode });
             }
         }
 
@@ -168,10 +198,12 @@ public sealed class LocalDirSandboxProvider : IAgentSandboxProvider
         if (_ctx.FileStore is not null)
         {
             var tarGz = await SandboxConventions.CreateTarGzFromDirectoryAsync(workspaceDir, ct).ConfigureAwait(false);
-            archiveScope = $"__sandbox__:{agentName}";
+            archiveScope = SandboxConventions.ArchiveScope(agentName, _ctx.OrgScope);
             var stored = await _ctx.FileStore.PutBytesAsync(archiveScope, tarGz, "application/gzip",
                 $"{SandboxConventions.SafeToken(threadKey)}.tar.gz", ct).ConfigureAwait(false);
             archiveId = stored.Id;
+            var metaDir = Path.Combine(_rootDir, SandboxConventions.SafeToken(agentName), SandboxConventions.SafeToken(threadKey), ".aorg-meta");
+            WriteArchiveGen(metaDir, archiveId);
         }
         var updated = lease with
         {
@@ -523,6 +555,14 @@ public sealed class LocalDirSandboxProvider : IAgentSandboxProvider
             foreach (var (k, v) in extraEnv)
                 psi.Environment[k] = v;
 
+        // Scrub host credential secrets AFTER all env merges so profile.Env or extraEnv can NEVER reintroduce a secret!
+        if (profile.Credentials is { Count: > 0 })
+        {
+            foreach (var cred in profile.Credentials)
+                if (!string.IsNullOrWhiteSpace(cred.SecretEnv))
+                    psi.Environment.Remove(cred.SecretEnv);
+        }
+
         using var proc = Process.Start(psi) ?? throw new SandboxException(SandboxErrorCode.ProviderError, "Failed to start local sandbox command.");
         var stdoutTask = proc.StandardOutput.ReadToEndAsync(ct);
         var stderrTask = proc.StandardError.ReadToEndAsync(ct);
@@ -628,6 +668,11 @@ public sealed class LocalDirSandboxProvider : IAgentSandboxProvider
 
         public async Task<SandboxExecResult> ExecAsync(SandboxExecRequest request, CancellationToken ct = default)
         {
+            if (!_provider.TrustLocalExec && !string.Equals(_profile.Egress, "allow_all", StringComparison.OrdinalIgnoreCase))
+                throw new SandboxException(SandboxErrorCode.ProviderError,
+                    $"local_dir cannot enforce OS/network isolation for shell commands under egress='{_profile.Egress}'. " +
+                    "Use backend='docker' (or k8s_agent_sandbox/aca_sandbox) for isolated shell execution, or set [sandboxes].trust_local_exec = true for trusted local development.");
+
             var wd = string.IsNullOrWhiteSpace(request.WorkingDirectory)
                 ? _workspaceDir
                 : SandboxConventions.ResolveJailedPath(_workspaceDir, request.WorkingDirectory, _profile.Workdir);
@@ -719,10 +764,11 @@ public sealed class LocalDirSandboxProvider : IAgentSandboxProvider
             if (_ctx.FileStore is not null && string.Equals(_ctx.Binding.WorkspaceArchive, "filestore", StringComparison.OrdinalIgnoreCase))
             {
                 var tarGz = await ExportWorkspaceTarGzAsync(ct).ConfigureAwait(false);
-                archiveScope = $"__sandbox__:{AgentName}";
+                archiveScope = SandboxConventions.ArchiveScope(AgentName, _ctx.OrgScope);
                 var stored = await _ctx.FileStore.PutBytesAsync(archiveScope, tarGz, "application/gzip",
                     $"{SandboxConventions.SafeToken(ThreadKey)}.tar.gz", ct).ConfigureAwait(false);
                 archiveId = stored.Id;
+                WriteArchiveGen(_metaDir, archiveId);
             }
             var snapId = $"snap_{DateTimeOffset.UtcNow:yyyyMMddHHmmss}_{Guid.NewGuid().ToString("N")[..8]}";
             _lease = _lease with

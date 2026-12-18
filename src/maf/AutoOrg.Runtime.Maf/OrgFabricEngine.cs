@@ -410,6 +410,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
             config.BaseDirectory,
             Threads,
             Files,
+            orgScope: _spec.Name,
             onAudit: ev =>
             {
                 var kind = ev.Kind switch
@@ -2622,6 +2623,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
         //   - `thread_by(field)`  -> loads & resumes persisted MAF `AgentSession` keyed by `(agent.Name, payload[field])`!
         string? threadKey = ThreadKeyFor(agent, payload, corrId);
         IAgentSandbox? boundSandbox = null;
+        string? activeSandboxKey = null;
 
         string threadNote = "fresh";
         if (!string.IsNullOrEmpty(inboundEnvelopeId) && !_agentEnvelopeLru.TryRecordFirstSeen($"{agent.Name}\0{inboundEnvelopeId}"))
@@ -2719,12 +2721,15 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
                 return;
             }
 
-            // Portable Agent Sandbox acquisition (serialized under per-thread lock and skipped on duplicates)
+            // Portable Agent Sandbox acquisition (serialized under per-thread/envelope lock and skipped on duplicates)
             string? sandboxWorkingDir = null;
             bool isRemoteSandbox = false;
             if (Sandboxes is not null && _config.ResolveSandboxProfile(agent.Name) is { } sandboxProfile)
             {
-                var sbxKey = threadKey ?? corrId;
+                // Key stateless activations by inboundEnvelopeId (matching processedKey lock) so concurrent envelopes in one correlation never race!
+                var sbxKey = threadKey ?? (!string.IsNullOrEmpty(inboundEnvelopeId) ? inboundEnvelopeId : corrId);
+                activeSandboxKey = sbxKey;
+                Sandboxes.BeginTurn(agent.Name, sbxKey);
                 var acq = await Sandboxes.AcquireAsync(agent.Name, sbxKey, sandboxProfile, ct).ConfigureAwait(false);
                 boundSandbox = acq.Sandbox;
                 isRemoteSandbox = !string.Equals(boundSandbox.Backend, "local_dir", StringComparison.OrdinalIgnoreCase);
@@ -2850,10 +2855,11 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
 
                 if (completedRun)
                 {
+                    // When filestore workspace archiving is enabled, checkpoint MUST succeed before marking the turn processed.
                     if (boundSandbox is not null && Sandboxes is not null
                         && string.Equals(Sandboxes.Binding.WorkspaceArchive, "filestore", StringComparison.OrdinalIgnoreCase))
                     {
-                        try { await boundSandbox.SnapshotAsync(ct).ConfigureAwait(false); } catch { }
+                        await boundSandbox.SnapshotAsync(ct).ConfigureAwait(false);
                     }
                     priorProcessed.Add(inboundEnvelopeId);
                     var processed = SerializeAgentProcessedIds(priorProcessed);
@@ -2869,6 +2875,8 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
         }
         finally
         {
+            if (activeSandboxKey is not null && Sandboxes is not null)
+                Sandboxes.EndTurn(agent.Name, activeSandboxKey);
             if (mafAgent is IAsyncDisposable asyncDisposableAgent)
             {
                 try { await asyncDisposableAgent.DisposeAsync().ConfigureAwait(false); } catch { }

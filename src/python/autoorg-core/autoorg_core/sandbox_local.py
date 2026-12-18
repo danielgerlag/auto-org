@@ -24,6 +24,7 @@ from .sandbox import (
     SandboxLeaseRef,
     SandboxRuntimeHooks,
     ThreadBackedSandboxLeaseStore,
+    archive_scope,
     build_workspace_toolchain_env,
     compute_profile_hash,
     compute_sandbox_id,
@@ -61,6 +62,20 @@ def _load_readonly_set(meta_dir: Path) -> set[str]:
 def _save_readonly_set(meta_dir: Path, items: set[str]) -> None:
     meta_dir.mkdir(parents=True, exist_ok=True)
     (meta_dir / "readonly.json").write_text(json.dumps(sorted(items)), encoding="utf-8")
+
+
+def _read_archive_gen(meta_dir: Path) -> str | None:
+    p = meta_dir / "archive-gen.txt"
+    return p.read_text(encoding="utf-8").strip() if p.is_file() else None
+
+
+def _write_archive_gen(meta_dir: Path, archive_id: str | None) -> None:
+    meta_dir.mkdir(parents=True, exist_ok=True)
+    p = meta_dir / "archive-gen.txt"
+    if archive_id:
+        p.write_text(archive_id.strip(), encoding="utf-8")
+    elif p.exists():
+        p.unlink(missing_ok=True)
 
 
 def list_directory_entries(
@@ -149,6 +164,14 @@ class LocalDirSandbox:
         timeout_sec: int = 60,
         extra_env: dict[str, str] | None = None,
     ) -> SandboxExecResult:
+        egress = str(self._profile.get("egress", "deny_all")).strip().lower()
+        if not self._provider._trust_local_exec and egress != "allow_all":
+            raise SandboxError(
+                "PROVIDER_ERROR",
+                f"local_dir cannot enforce OS/network isolation for shell commands under egress='{egress}'. "
+                "Use backend='docker' (or k8s_agent_sandbox/aca_sandbox) for isolated execution, "
+                "or set [sandboxes].trust_local_exec = true for trusted local development.",
+            )
         wd = (
             resolve_jailed_path(self._workspace_dir, working_directory, self._virtual_workdir())
             if working_directory
@@ -228,22 +251,23 @@ class LocalDirSandbox:
 
     def snapshot(self) -> SandboxLeaseRef:
         archive_id = self.current_lease.workspace_archive_file_id
-        archive_scope = self.current_lease.workspace_archive_scope
+        archive_scope_val = self.current_lease.workspace_archive_scope
         if (
             self._provider._file_store is not None
             and str(self._provider._cfg.get("workspace_archive", "none")).strip().lower() == "filestore"
         ):
             tar_gz = self.export_workspace_tar_gz()
-            archive_scope = f"__sandbox__:{self.agent_name}"
+            archive_scope_val = archive_scope(self.agent_name, self._provider._org_scope)
             stored = self._provider._file_store.put_bytes(
-                archive_scope, tar_gz, "application/gzip", f"{safe_token(self.thread_key)}.tar.gz"
+                archive_scope_val, tar_gz, "application/gzip", f"{safe_token(self.thread_key)}.tar.gz"
             )
             archive_id = stored.id
+            _write_archive_gen(self._meta_dir, archive_id)
         snap_id = f"snap_{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S')}_{uuid.uuid4().hex[:8]}"
         self.current_lease.state = "snapshotted"
         self.current_lease.snapshot_id = snap_id
         self.current_lease.workspace_archive_file_id = archive_id
-        self.current_lease.workspace_archive_scope = archive_scope
+        self.current_lease.workspace_archive_scope = archive_scope_val
         self.current_lease.last_active_utc = utc_now_iso()
         self._provider._lease_store.save(self.current_lease)
         self._provider._record_audit(
@@ -282,6 +306,7 @@ class LocalDirSandboxProvider:
         host_node: str = "local",
         on_audit_event: Callable[[SandboxAuditEvent], None] | None = None,
         attach_runtime_hooks: Callable[[dict[str, Any], str, str], SandboxRuntimeHooks | None] | None = None,
+        org_scope: str | None = None,
     ) -> None:
         self._cfg = sandboxes_cfg
         self._base_dir = base_dir
@@ -290,12 +315,16 @@ class LocalDirSandboxProvider:
         self._host_node = host_node
         self._on_audit_event = on_audit_event
         self._attach_hooks = attach_runtime_hooks
+        self._org_scope = (org_scope or "").strip() or None
+        raw_trust = sandboxes_cfg.get("trust_local_exec", False)
+        self._trust_local_exec = bool(raw_trust) if isinstance(raw_trust, bool) else str(raw_trust).strip().lower() == "true"
         raw_root = sandboxes_cfg.get("root_dir") or sandboxes_cfg.get("path")
-        self._root_dir = (
+        base_root = (
             resolve_path(str(raw_root), base_dir)
             if raw_root
             else Path(tempfile.gettempdir()) / "autoorg-sandboxes"
         )
+        self._root_dir = (base_root / safe_token(self._org_scope)) if self._org_scope else base_root
         self._root_dir.mkdir(parents=True, exist_ok=True)
         self.backend_description = f"local_dir ({self._root_dir})"
         self._active: dict[tuple[str, str], LocalDirSandbox] = {}
@@ -315,7 +344,7 @@ class LocalDirSandboxProvider:
         now = utc_now_iso()
         profile_hash = compute_profile_hash(profile_cfg, self._base_dir)
         existing = self._lease_store.load(agent_name, thread_key)
-        sandbox_id = existing.sandbox_id if existing is not None else compute_sandbox_id(self.backend_name, agent_name, thread_key)
+        sandbox_id = existing.sandbox_id if existing is not None else compute_sandbox_id(self.backend_name, agent_name, thread_key, self._org_scope)
 
         instance_dir = self._root_dir / safe_token(agent_name) / safe_token(thread_key)
         workspace_dir = instance_dir / "workspace"
@@ -329,12 +358,23 @@ class LocalDirSandboxProvider:
         workspace_dir.mkdir(parents=True, exist_ok=True)
         meta_dir.mkdir(parents=True, exist_ok=True)
 
-        if existing is not None and existing.workspace_archive_file_id and not existed and self._file_store is not None:
-            scope = existing.workspace_archive_scope or f"__sandbox__:{agent_name}"
+        local_gen = _read_archive_gen(meta_dir)
+        needs_hydration = (
+            existing is not None
+            and bool(existing.workspace_archive_file_id)
+            and self._file_store is not None
+            and (not existed or local_gen != existing.workspace_archive_file_id)
+        )
+        if needs_hydration:
+            assert existing is not None and existing.workspace_archive_file_id and self._file_store is not None
+            scope = existing.workspace_archive_scope or archive_scope(agent_name, self._org_scope)
             loaded = self._file_store.read_bytes(scope, existing.workspace_archive_file_id)
             if loaded is not None:
                 _, data = loaded
+                _force_rmtree(workspace_dir)
+                workspace_dir.mkdir(parents=True, exist_ok=True)
                 extract_tar_gz_to_dir(data, workspace_dir)
+                _write_archive_gen(meta_dir, existing.workspace_archive_file_id)
                 hydrated = True
                 if existing.host_node != self._host_node:
                     migration_count += 1
@@ -509,6 +549,11 @@ class LocalDirSandboxProvider:
         if extra_env:
             env.update(extra_env)
 
+        # Scrub credential secret env vars AFTER all merges so profile.env / extra_env can never leak them.
+        for cred in profile_cfg.get("credentials") or []:
+            if isinstance(cred, dict) and cred.get("secret_env"):
+                env.pop(str(cred["secret_env"]), None)
+
         argv = ["cmd.exe", "/c", command] if os.name == "nt" else ["/bin/sh", "-c", command]
         t0 = time.monotonic()
         try:
@@ -537,10 +582,11 @@ class LocalDirSandboxProvider:
             return lease
         if self._file_store is not None:
             tar_gz = create_tar_gz_from_dir(ws)
-            scope = f"__sandbox__:{agent_name}"
+            scope = archive_scope(agent_name, self._org_scope)
             stored = self._file_store.put_bytes(scope, tar_gz, "application/gzip", f"{safe_token(thread_key)}.tar.gz")
             lease.workspace_archive_file_id = stored.id
             lease.workspace_archive_scope = scope
+            _write_archive_gen(self._root_dir / safe_token(agent_name) / safe_token(thread_key) / ".aorg-meta", stored.id)
         lease.state = "snapshotted"
         lease.snapshot_id = f"snap_{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S')}_{uuid.uuid4().hex[:8]}"
         lease.last_active_utc = utc_now_iso()
@@ -632,6 +678,38 @@ class LocalDirSandboxProvider:
         sbx.revoke_hooks()
         self._record_audit("identity_revoke", agent_name, thread_key, "Revoked active proxy & cloud identity lease tokens.")
         return True
+
+    def reap_idle(
+        self,
+        idle_ttl_sec: float,
+        snapshot_on_idle: bool,
+        is_turn_active: Callable[[str, str], bool] | None = None,
+    ) -> int:
+        cutoff = datetime.now(timezone.utc).timestamp() - idle_ttl_sec
+        with self._lock:
+            items = list(self._active.items())
+        reaped = 0
+        for (ag, tk), sbx in items:
+            if is_turn_active is not None and is_turn_active(ag, tk):
+                continue
+            last_iso = sbx.current_lease.last_active_utc
+            if not last_iso:
+                continue
+            try:
+                last_ts = datetime.fromisoformat(last_iso.replace("Z", "+00:00")).timestamp()
+            except ValueError:
+                continue
+            if last_ts < cutoff:
+                if snapshot_on_idle:
+                    try:
+                        sbx.snapshot()
+                    except Exception:
+                        pass
+                sbx.revoke_hooks()
+                with self._lock:
+                    self._active.pop((ag, tk), None)
+                reaped += 1
+        return reaped
 
     def close(self) -> None:
         with self._lock:

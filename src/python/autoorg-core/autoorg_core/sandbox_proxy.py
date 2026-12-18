@@ -11,8 +11,9 @@ import socket
 import threading
 from typing import Any, Callable
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlsplit
-from urllib.request import HTTPRedirectHandler, Request, build_opener
+from urllib.parse import quote, unquote, urlsplit
+from urllib.request import HTTPRedirectHandler, HTTPSHandler, Request, build_opener
+import ssl
 
 from .sandbox import SandboxAuditEvent, utc_now_iso
 
@@ -118,11 +119,17 @@ class SandboxEgressProxy:
         bind_host: str = "127.0.0.1",
         port: int = 0,
         on_audit: Callable[[SandboxAuditEvent], None] | None = None,
+        ssl_context: ssl.SSLContext | None = None,
     ) -> None:
         self._bind_host = bind_host
         self._on_audit = on_audit
         self._leases: dict[str, EgressProxyLease] = {}
         self._lock = threading.Lock()
+        self._opener = (
+            build_opener(_NoRedirectHandler, HTTPSHandler(context=ssl_context))
+            if ssl_context is not None
+            else _NO_REDIRECT_OPENER
+        )
         parent = self
 
         class ProxyHandler(BaseHTTPRequestHandler):
@@ -132,7 +139,11 @@ class SandboxEgressProxy:
                 return
 
             def _auth(self) -> EgressProxyLease | None:
-                raw = self.headers.get("Proxy-Authorization", "").strip()
+                direct = (self.headers.get("X-Aorg-Proxy-Token") or "").strip()
+                if direct:
+                    with parent._lock:
+                        return parent._leases.get(direct)
+                raw = (self.headers.get("Proxy-Authorization") or self.headers.get("Authorization") or "").strip()
                 if not raw:
                     return None
                 parts = raw.split(" ", 1)
@@ -209,9 +220,38 @@ class SandboxEgressProxy:
                 if lease is None:
                     self._send_text(407, "Missing or revoked AutoOrg sandbox proxy lease token.", {"Proxy-Authenticate": 'Basic realm="AutoOrgSandbox"'})
                     return
-                parsed = urlsplit(self.path)
+
+                target_url = self.path
+                if target_url.startswith("/_aorg_gateway/"):
+                    rest = target_url[len("/_aorg_gateway/") :]
+                    slash = rest.find("/")
+                    rule_name = unquote(rest[:slash] if slash >= 0 else rest)
+                    upstream_path = rest[slash:] if slash >= 0 else "/"
+                    rule = next(
+                        (c for c in (lease.profile_cfg.get("credentials") or [])
+                         if isinstance(c, dict) and str(c.get("name") or "").lower() == rule_name.lower()),
+                        None,
+                    )
+                    if rule is None:
+                        parent._emit("egress_deny", lease, f"Gateway denied unknown credential rule '{rule_name}'", {"rule": rule_name, "method": self.command})
+                        self._send_text(403, f"Credential gateway rule '{rule_name}' is not authorized for this sandbox.")
+                        return
+                    req_host = (self.headers.get("X-Aorg-Target-Host") or "").strip() or str((rule.get("hosts") or [""])[0]).strip()
+                    if req_host.startswith("*."):
+                        self._send_text(400, "Wildcard credential rule requires an explicit X-Aorg-Target-Host header.")
+                        return
+                    scheme = "http" if (self.headers.get("X-Aorg-Target-Scheme") or "").strip().lower() == "http" else "https"
+                    target_url = f"{scheme}://{req_host}{upstream_path}"
+                    gp = urlsplit(target_url)
+                    gport = gp.port or (443 if gp.scheme == "https" else 80)
+                    if not gp.hostname or not any(host_matches(str(h), gp.hostname, gport) for h in (rule.get("hosts") or [])):
+                        parent._emit("egress_deny", lease, f"Gateway denied host '{gp.hostname}' for rule '{rule_name}'", {"host": gp.hostname or "", "rule": rule_name, "method": self.command})
+                        self._send_text(403, f"Host '{gp.hostname}' is not permitted by credential rule '{rule_name}'.")
+                        return
+
+                parsed = urlsplit(target_url)
                 if parsed.scheme not in ("http", "https") or not parsed.hostname:
-                    self._send_text(400, f"Expected absolute HTTP/HTTPS URI (got '{self.path}').")
+                    self._send_text(400, f"Expected absolute HTTP/HTTPS URI (got '{target_url}').")
                     return
                 host = parsed.hostname
                 port = parsed.port or (443 if parsed.scheme == "https" else 80)
@@ -242,7 +282,10 @@ class SandboxEgressProxy:
                 body = self.rfile.read(length) if length > 0 else None
                 out_headers: dict[str, str] = {}
                 for k, v in self.headers.items():
-                    if k.lower() in ("proxy-authorization", "proxy-connection", "connection", "transfer-encoding", "host", "content-length"):
+                    if k.lower() in (
+                        "proxy-authorization", "proxy-connection", "connection", "transfer-encoding",
+                        "x-aorg-proxy-token", "x-aorg-target-host", "x-aorg-target-scheme", "host", "content-length",
+                    ):
                         continue
                     out_headers[k] = v
 
@@ -264,9 +307,9 @@ class SandboxEgressProxy:
                     {"host": host, "port": str(port), "method": self.command, "credential": cred_name},
                 )
 
-                req = Request(self.path, data=body, headers=out_headers, method=self.command)
+                req = Request(target_url, data=body, headers=out_headers, method=self.command)
                 try:
-                    with _NO_REDIRECT_OPENER.open(req, timeout=30) as resp:
+                    with parent._opener.open(req, timeout=30) as resp:
                         rbody = resp.read()
                         self.send_response(resp.status)
                         for k, v in resp.headers.items():
@@ -321,6 +364,9 @@ class SandboxEgressProxy:
 
     def build_proxy_url(self, token: str, host_override: str | None = None) -> str:
         return f"http://aorg:{token}@{host_override or self.bind_host}:{self.port}"
+
+    def build_gateway_url(self, rule_name: str, host_override: str | None = None) -> str:
+        return f"http://{host_override or self.bind_host}:{self.port}/_aorg_gateway/{quote(rule_name, safe='')}"
 
     def close(self) -> None:
         try:

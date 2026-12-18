@@ -164,9 +164,18 @@ def safe_token(value: str) -> str:
     return f"{prefix}-{digest}" if prefix else digest
 
 
-def compute_sandbox_id(backend: str, agent_name: str, thread_key: str) -> str:
-    raw = f"autoorg.sandbox.v1|{backend}|{agent_name}|{thread_key}".encode("utf-8")
+def compute_sandbox_id(backend: str, agent_name: str, thread_key: str, org_scope: str | None = None) -> str:
+    if org_scope and org_scope.strip():
+        raw = f"autoorg.sandbox.v2|{org_scope.strip()}|{backend}|{agent_name}|{thread_key}".encode("utf-8")
+    else:
+        raw = f"autoorg.sandbox.v1|{backend}|{agent_name}|{thread_key}".encode("utf-8")
     return "aorg-sbx-" + hashlib.sha256(raw).hexdigest()[:24]
+
+
+def archive_scope(agent_name: str, org_scope: str | None = None) -> str:
+    if org_scope and org_scope.strip():
+        return f"__sandbox__:{org_scope.strip()}:{agent_name}"
+    return f"__sandbox__:{agent_name}"
 
 
 def resolve_path(path_str: str, base_dir: Path | None) -> Path:
@@ -290,11 +299,13 @@ def resolve_jailed_path(workspace_root: Path, relative_path: str, virtual_workdi
 
 def build_workspace_toolchain_env(workdir: str, is_windows: bool = False) -> dict[str, str]:
     sep = "\\" if is_windows else "/"
-    tools_root = f"{workdir.rstrip('/\\')}{sep}.aorg-tools"
+    clean_workdir = workdir.rstrip("/\\")
+    tools_root = f"{clean_workdir}{sep}.aorg-tools"
     path_sep = ";" if is_windows else ":"
+    venv_bin = "Scripts" if is_windows else "bin"
     bin_dirs = [
         f"{tools_root}{sep}bin",
-        f"{tools_root}{sep}venv{sep}{'Scripts' if is_windows else 'bin'}",
+        f"{tools_root}{sep}venv{sep}{venv_bin}",
         f"{tools_root}{sep}pip{sep}bin",
         f"{tools_root}{sep}npm{sep}bin",
         f"{tools_root}{sep}cargo{sep}bin",
@@ -316,15 +327,37 @@ def build_workspace_toolchain_env(workdir: str, is_windows: bool = False) -> dic
     }
 
 
+def _is_safe_internal_relative_symlink(root_full: Path, link_path: Path, link_target: str) -> bool:
+    if not link_target or "\x00" in link_target:
+        return False
+    norm = link_target.replace("\\", "/")
+    if norm.startswith("/") or (len(norm) >= 2 and norm[0].isalpha() and norm[1] == ":"):
+        return False
+    parent = link_path.parent.resolve(strict=False)
+    candidate = (parent / Path(*[s for s in norm.split("/") if s])).resolve(strict=False)
+    try:
+        candidate.relative_to(root_full)
+        return True
+    except ValueError:
+        return False
+
+
 def create_tar_gz_from_dir(directory: Path) -> bytes:
     buf = io.BytesIO()
     root = directory.resolve()
     with tarfile.open(fileobj=buf, mode="w:gz") as tf:
         for p in sorted(root.rglob("*"), key=lambda x: x.as_posix()):
-            if p.is_symlink():
-                continue
             rel = p.relative_to(root).as_posix()
-            if rel.startswith(".aorg-meta"):
+            if rel.startswith(".aorg-meta") or rel == ".aorg-archive-gen":
+                continue
+            if p.is_symlink():
+                target = os.readlink(p)
+                if not _is_safe_internal_relative_symlink(root, p, target):
+                    continue
+                ti = tarfile.TarInfo(name=rel)
+                ti.type = tarfile.SYMTYPE
+                ti.linkname = target.replace("\\", "/")
+                tf.addfile(ti)
                 continue
             tf.add(p, arcname=rel, recursive=False)
     return buf.getvalue()
@@ -333,14 +366,21 @@ def create_tar_gz_from_dir(directory: Path) -> bytes:
 def extract_tar_gz_to_dir(data: bytes, directory: Path) -> None:
     directory.mkdir(parents=True, exist_ok=True)
     root = directory.resolve()
+    deferred_symlinks: list[tuple[Path, str]] = []
     with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tf:
         for member in tf.getmembers():
-            if member.issym() or member.islnk():
+            if member.islnk():
                 continue
             name = member.name.lstrip("/")
-            if not name or name == ".":
+            if not name or name == "." or name.startswith(".aorg-meta") or name == ".aorg-archive-gen":
                 continue
             dest = resolve_jailed_path(root, name)
+            if member.issym():
+                target = member.linkname or ""
+                if not _is_safe_internal_relative_symlink(root, dest, target):
+                    raise SandboxError("PATH_JAIL_VIOLATION", f"Archive symlink '{name}' -> '{target}' escapes workspace root.")
+                deferred_symlinks.append((dest, target))
+                continue
             if member.isdir():
                 dest.mkdir(parents=True, exist_ok=True)
             elif member.isfile():
@@ -353,19 +393,40 @@ def extract_tar_gz_to_dir(data: bytes, directory: Path) -> None:
                 src = tf.extractfile(member)
                 if src is not None:
                     dest.write_bytes(src.read())
+                if os.name != "nt" and member.mode:
+                    safe_mode = int(member.mode) & 0o777
+                    if safe_mode:
+                        try:
+                            os.chmod(dest, safe_mode)
+                        except OSError:
+                            pass
+    for dest, target in deferred_symlinks:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        if dest.exists() or dest.is_symlink():
+            try:
+                dest.unlink()
+            except OSError:
+                pass
+        try:
+            dest.symlink_to(target)
+        except OSError:
+            pass
 
 
 class ThreadBackedSandboxLeaseStore:
     """Cross-runtime durable lease store backed by any `ThreadStore` (shares `autoorg_threads` with .NET)."""
 
-    def __init__(self, threads: ThreadStore) -> None:
+    def __init__(self, threads: ThreadStore, org_scope: str | None = None) -> None:
         self._threads = threads
         self._known_agents: set[str] = set()
         self._lock = threading.Lock()
+        scope = (org_scope or "").strip()
+        self._agent_prefix = f"{LEASE_AGENT_PREFIX}{scope}:" if scope else LEASE_AGENT_PREFIX
+        self._index_agent = f"{LEASE_INDEX_AGENT}:{scope}" if scope else LEASE_INDEX_AGENT
         self.backend_description = f"thread_backed ({threads.backend_description})"
 
     def load(self, agent_name: str, thread_key: str) -> SandboxLeaseRef | None:
-        raw = self._threads.load(LEASE_AGENT_PREFIX + agent_name, thread_key)
+        raw = self._threads.load(self._agent_prefix + agent_name, thread_key)
         if not raw:
             return None
         if isinstance(raw, list) and raw and isinstance(raw[0], dict):
@@ -375,7 +436,7 @@ class ThreadBackedSandboxLeaseStore:
         return None
 
     def save(self, lease: SandboxLeaseRef) -> None:
-        self._threads.save(LEASE_AGENT_PREFIX + lease.agent_name, lease.thread_key, [lease.to_dict()])
+        self._threads.save(self._agent_prefix + lease.agent_name, lease.thread_key, [lease.to_dict()])
         with self._lock:
             is_new = lease.agent_name not in self._known_agents
             self._known_agents.add(lease.agent_name)
@@ -383,7 +444,7 @@ class ThreadBackedSandboxLeaseStore:
             self._persist_index()
 
     def delete(self, agent_name: str, thread_key: str) -> None:
-        self._threads.delete(LEASE_AGENT_PREFIX + agent_name, thread_key)
+        self._threads.delete(self._agent_prefix + agent_name, thread_key)
 
     def list_leases(self, agent_name: str | None = None) -> list[SandboxLeaseRef]:
         if agent_name:
@@ -391,7 +452,7 @@ class ThreadBackedSandboxLeaseStore:
         else:
             with self._lock:
                 agents = set(self._known_agents)
-            idx = self._threads.load(LEASE_INDEX_AGENT, LEASE_INDEX_KEY)
+            idx = self._threads.load(self._index_agent, LEASE_INDEX_KEY)
             if isinstance(idx, list):
                 for item in idx:
                     if isinstance(item, dict) and item.get("agentName"):
@@ -400,7 +461,7 @@ class ThreadBackedSandboxLeaseStore:
                         agents.add(item)
         out: list[SandboxLeaseRef] = []
         for ag in sorted(agents):
-            for key in self._threads.list_keys(LEASE_AGENT_PREFIX + ag):
+            for key in self._threads.list_keys(self._agent_prefix + ag):
                 lease = self.load(ag, key)
                 if lease is not None:
                     out.append(lease)
@@ -410,7 +471,7 @@ class ThreadBackedSandboxLeaseStore:
         try:
             with self._lock:
                 agents = set(self._known_agents)
-            existing = self._threads.load(LEASE_INDEX_AGENT, LEASE_INDEX_KEY)
+            existing = self._threads.load(self._index_agent, LEASE_INDEX_KEY)
             if isinstance(existing, list):
                 for item in existing:
                     if isinstance(item, dict) and item.get("agentName"):
@@ -418,7 +479,7 @@ class ThreadBackedSandboxLeaseStore:
                     elif isinstance(item, str):
                         agents.add(item)
             self._threads.save(
-                LEASE_INDEX_AGENT,
+                self._index_agent,
                 LEASE_INDEX_KEY,
                 [{"agentName": a} for a in sorted(agents)],
             )
@@ -465,6 +526,7 @@ def create_sandbox_provider(
     host_node: str | None = None,
     on_audit_event: Callable[[SandboxAuditEvent], None] | None = None,
     attach_runtime_hooks: Callable[[dict[str, Any], str, str], SandboxRuntimeHooks | None] | None = None,
+    org_scope: str | None = None,
 ) -> Any:
     backend = str(sandboxes_cfg.get("backend", "local_dir")).strip().lower()
     node = host_node or default_host_node()
@@ -477,6 +539,7 @@ def create_sandbox_provider(
             host_node=node,
             on_audit_event=on_audit_event,
             attach_runtime_hooks=attach_runtime_hooks,
+            org_scope=org_scope,
         )
     if backend == "local_dir":
         from .sandbox_local import LocalDirSandboxProvider
@@ -489,6 +552,7 @@ def create_sandbox_provider(
             host_node=node,
             on_audit_event=on_audit_event,
             attach_runtime_hooks=attach_runtime_hooks,
+            org_scope=org_scope,
         )
     if backend in ("docker", "oci"):
         from .sandbox_docker import DockerSandboxProvider
@@ -501,6 +565,7 @@ def create_sandbox_provider(
             host_node=node,
             on_audit_event=on_audit_event,
             attach_runtime_hooks=attach_runtime_hooks,
+            org_scope=org_scope,
         )
     if backend in ("k8s_agent_sandbox", "aca_sandbox", "daytona", "e2b"):
         from .sandbox_cloud import create_cloud_sandbox_provider
@@ -514,6 +579,7 @@ def create_sandbox_provider(
             host_node=node,
             on_audit_event=on_audit_event,
             attach_runtime_hooks=attach_runtime_hooks,
+            org_scope=org_scope,
         )
     raise ValueError(
         f"Unknown [sandboxes].backend '{backend}'. Built-in backends: local_dir, docker, k8s_agent_sandbox, aca_sandbox, daytona, e2b."

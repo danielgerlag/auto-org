@@ -21,6 +21,9 @@ public static class SandboxAiTools
     {
         var tools = new List<AITool>();
 
+        var sbxDesc = string.Equals(sandbox.Backend, "local_dir", StringComparison.OrdinalIgnoreCase)
+            ? "Run a shell command in the agent's trusted local workspace directory (host process; not OS-isolated)."
+            : "Run a shell command inside the agent's portable isolated sandbox workspace.";
         tools.Add(AIFunctionFactory.Create(
             async ([Description("Shell command to execute inside the portable sandbox workspace")] string command,
                    [Description("Optional relative working directory inside /workspace")] string? working_directory,
@@ -48,7 +51,7 @@ public static class SandboxAiTools
                 }
             },
             name: "sandbox_exec",
-            description: "Run a shell command inside the agent's portable isolated sandbox workspace."));
+            description: sbxDesc));
 
         tools.Add(AIFunctionFactory.Create(
             async ([Description("Relative path inside /workspace (default '.')")] string? path, CancellationToken ct) =>

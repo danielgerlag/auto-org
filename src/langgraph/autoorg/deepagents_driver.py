@@ -150,55 +150,222 @@ def _extract_tokens_from_response(resp: Any) -> int:
     return total
 
 
-class AutoOrgSandboxBackend:
+try:
+    from deepagents.backends.protocol import (
+        EditResult as _DaEditResult,
+        ExecuteResponse as _DaExecuteResponse,
+        FileDownloadResponse as _DaFileDownloadResponse,
+        FileUploadResponse as _DaFileUploadResponse,
+        GlobResult as _DaGlobResult,
+        GrepResult as _DaGrepResult,
+        LsResult as _DaLsResult,
+        ReadResult as _DaReadResult,
+        SandboxBackendProtocol as _DaSandboxBackendBase,
+        WriteResult as _DaWriteResult,
+    )
+except ImportError:
+    from dataclasses import dataclass as _dataclass
+
+    class _DaSandboxBackendBase:  # type: ignore[no-redef]
+        pass
+
+    @_dataclass
+    class _DaExecuteResponse:  # type: ignore[no-redef]
+        output: str
+        exit_code: int | None = None
+        truncated: bool = False
+
+    @_dataclass
+    class _DaWriteResult:  # type: ignore[no-redef]
+        error: str | None = None
+        path: str | None = None
+
+    @_dataclass
+    class _DaEditResult:  # type: ignore[no-redef]
+        error: str | None = None
+        path: str | None = None
+        occurrences: int | None = None
+
+    @_dataclass
+    class _DaLsResult:  # type: ignore[no-redef]
+        error: str | None = None
+        entries: list[dict[str, Any]] | None = None
+
+    @_dataclass
+    class _DaReadResult:  # type: ignore[no-redef]
+        error: str | None = None
+        file_data: dict[str, Any] | None = None
+        total_lines: int | None = None
+        start_line: int | None = None
+        end_line: int | None = None
+        next_offset: int | None = None
+        no_lines_requested: bool = False
+
+    @_dataclass
+    class _DaGrepResult:  # type: ignore[no-redef]
+        error: str | None = None
+        matches: list[dict[str, Any]] | None = None
+        truncated: bool = False
+
+    @_dataclass
+    class _DaGlobResult:  # type: ignore[no-redef]
+        error: str | None = None
+        matches: list[dict[str, Any]] | None = None
+        truncated: bool = False
+
+    @_dataclass
+    class _DaFileUploadResponse:  # type: ignore[no-redef]
+        path: str
+        error: str | None = None
+
+    @_dataclass
+    class _DaFileDownloadResponse:  # type: ignore[no-redef]
+        path: str
+        content: bytes | None = None
+        error: str | None = None
+
+
+def _normalize_deepagents_rel_path(path: str | None) -> str:
+    raw = (path or ".").strip().replace("\\", "/")
+    if raw in ("", "/", "."):
+        return "."
+    while raw.startswith("/"):
+        raw = raw[1:]
+    return raw or "."
+
+
+def _to_virtual_path(rel: str, is_dir: bool = False) -> str:
+    clean = rel.strip().replace("\\", "/").lstrip("/")
+    v = "/" + clean if clean and clean != "." else "/"
+    if is_dir and not v.endswith("/"):
+        v += "/"
+    return v
+
+
+def _classify_file_error(exc: Exception) -> str:
+    if isinstance(exc, FileNotFoundError):
+        return "file_not_found"
+    if isinstance(exc, IsADirectoryError):
+        return "is_directory"
+    if isinstance(exc, PermissionError):
+        return "permission_denied"
+    if isinstance(exc, ValueError):
+        return "invalid_path"
+    return str(exc)
+
+
+class AutoOrgSandboxBackend(_DaSandboxBackendBase):
     """Adapter exposing any AutoOrg `AgentSandbox` as a LangChain DeepAgents `SandboxBackendProtocol`."""
 
     def __init__(self, sandbox: Any) -> None:
         self._sandbox = sandbox
-        self.id = str(getattr(sandbox, "sandbox_id", "aorg-sandbox"))
+        self._id = str(getattr(sandbox, "sandbox_id", "aorg-sandbox"))
+
+    @property
+    def id(self) -> str:
+        return self._id
+
+    def ls(self, path: str = "/") -> _DaLsResult:
+        rel = _normalize_deepagents_rel_path(path)
+        try:
+            entries = self._sandbox.list_files(rel)
+            return _DaLsResult(
+                entries=[
+                    {
+                        "path": _to_virtual_path(e.path, e.is_directory),
+                        "is_dir": e.is_directory,
+                        "size": e.size_bytes,
+                        "modified_at": e.modified_utc,
+                    }
+                    for e in entries
+                ]
+            )
+        except Exception as exc:
+            return _DaLsResult(error=str(exc), entries=None)
 
     def ls_info(self, path: str = ".") -> list[dict[str, Any]]:
-        entries = self._sandbox.list_files(path or ".")
-        return [
-            {
-                "path": e.path,
-                "is_dir": e.is_directory,
-                "size": e.size_bytes,
-                "modified_at": e.modified_utc,
-            }
-            for e in entries
-        ]
+        res = self.ls(path)
+        return list(res.entries or [])
 
-    def read(self, file_path: str, offset: int = 0, limit: int = 2000) -> str:
-        text = self._sandbox.read_file_text(file_path)
+    def read(self, file_path: str, offset: int = 0, limit: int = 2000) -> _DaReadResult:
+        rel = _normalize_deepagents_rel_path(file_path)
+        try:
+            text = self._sandbox.read_file_text(rel)
+        except Exception as exc:
+            return _DaReadResult(error=str(exc))
+        if limit <= 0:
+            return _DaReadResult(
+                file_data={"content": "", "encoding": "utf-8"},
+                no_lines_requested=True,
+            )
         lines = text.splitlines()
-        sliced = lines[offset : offset + limit]
-        return "\n".join(f"{offset + i + 1}\t{line}" for i, line in enumerate(sliced))
+        total = len(lines)
+        start = max(0, int(offset))
+        end = min(total, start + int(limit))
+        sliced = lines[start:end]
+        next_off = end if end < total else None
+        return _DaReadResult(
+            file_data={"content": "\n".join(sliced), "encoding": "utf-8"},
+            total_lines=total,
+            start_line=start + 1 if sliced else 0,
+            end_line=end if sliced else 0,
+            next_offset=next_off,
+        )
 
-    def write(self, file_path: str, content: str) -> dict[str, Any]:
-        self._sandbox.write_file_text(file_path, content)
-        return {"path": file_path, "error": None}
+    def write(self, file_path: str, content: str) -> _DaWriteResult:
+        rel = _normalize_deepagents_rel_path(file_path)
+        try:
+            self._sandbox.write_file_text(rel, content)
+            return _DaWriteResult(path=_to_virtual_path(rel), error=None)
+        except Exception as exc:
+            return _DaWriteResult(path=_to_virtual_path(rel), error=str(exc))
 
-    def edit(self, file_path: str, old_string: str, new_string: str, replace_all: bool = False) -> dict[str, Any]:
-        if replace_all:
-            text = self._sandbox.read_file_text(file_path)
-            count = text.count(old_string)
-            if count == 0:
-                return {"path": file_path, "occurrences": 0, "error": "old_string not found"}
-            self._sandbox.write_file_text(file_path, text.replace(old_string, new_string))
-            return {"path": file_path, "occurrences": count, "error": None}
-        ok = self._sandbox.edit_file(file_path, old_string, new_string)
-        return {"path": file_path, "occurrences": 1 if ok else 0, "error": None if ok else "old_string not found"}
+    def edit(self, file_path: str, old_string: str, new_string: str, replace_all: bool = False) -> _DaEditResult:
+        rel = _normalize_deepagents_rel_path(file_path)
+        vpath = _to_virtual_path(rel)
+        try:
+            if replace_all:
+                text = self._sandbox.read_file_text(rel)
+                count = text.count(old_string)
+                if count == 0:
+                    return _DaEditResult(path=vpath, occurrences=0, error="old_string not found")
+                self._sandbox.write_file_text(rel, text.replace(old_string, new_string))
+                return _DaEditResult(path=vpath, occurrences=count, error=None)
+            ok = self._sandbox.edit_file(rel, old_string, new_string)
+            return _DaEditResult(
+                path=vpath,
+                occurrences=1 if ok else 0,
+                error=None if ok else "old_string not found",
+            )
+        except Exception as exc:
+            return _DaEditResult(path=vpath, occurrences=0, error=str(exc))
 
-    def grep_raw(self, pattern: str, path: str | None = None, glob: str | None = None) -> list[dict[str, Any]]:
+    def grep(
+        self,
+        pattern: str,
+        path: str | None = None,
+        glob: str | None = None,
+        *,
+        max_count: int | None = None,
+        ignore_case: bool = False,
+    ) -> _DaGrepResult:
         import re
 
-        rx = re.compile(pattern)
+        flags = re.IGNORECASE if ignore_case else 0
+        try:
+            rx = re.compile(pattern, flags)
+        except re.error as exc:
+            return _DaGrepResult(error=f"Invalid regex pattern: {exc}")
+
         matches: list[dict[str, Any]] = []
-        root = path or "."
+        truncated = False
+        root = _normalize_deepagents_rel_path(path)
 
         def _walk(rel: str) -> None:
+            nonlocal truncated
             for e in self._sandbox.list_files(rel):
+                if truncated:
+                    return
                 if e.is_directory:
                     _walk(e.path)
                     continue
@@ -210,43 +377,73 @@ class AutoOrgSandboxBackend:
                     continue
                 for idx, line in enumerate(content.splitlines(), 1):
                     if rx.search(line):
-                        matches.append({"path": e.path, "line": idx, "text": line})
+                        matches.append({"path": _to_virtual_path(e.path), "line": idx, "text": line})
+                        if max_count is not None and len(matches) >= max_count:
+                            truncated = True
+                            return
 
-        _walk(root)
-        return matches
+        try:
+            _walk(root)
+        except Exception as exc:
+            return _DaGrepResult(error=str(exc))
+        return _DaGrepResult(matches=matches, truncated=truncated)
 
-    def glob_info(self, pattern: str, path: str = ".") -> list[dict[str, Any]]:
+    def grep_raw(self, pattern: str, path: str | None = None, glob: str | None = None) -> list[dict[str, Any]]:
+        res = self.grep(pattern, path=path, glob=glob)
+        return list(res.matches or [])
+
+    def glob(self, pattern: str, path: str | None = None) -> _DaGlobResult:
         out: list[dict[str, Any]] = []
+        root = _normalize_deepagents_rel_path(path)
 
         def _walk(rel: str) -> None:
             for e in self._sandbox.list_files(rel):
                 if e.is_directory:
                     _walk(e.path)
                 elif Path(e.path).match(pattern):
-                    out.append({"path": e.path, "is_dir": False, "size": e.size_bytes, "modified_at": e.modified_utc})
+                    out.append(
+                        {
+                            "path": _to_virtual_path(e.path),
+                            "is_dir": False,
+                            "size": e.size_bytes,
+                            "modified_at": e.modified_utc,
+                        }
+                    )
 
-        _walk(path or ".")
-        return out
+        try:
+            _walk(root)
+        except Exception as exc:
+            return _DaGlobResult(error=str(exc))
+        return _DaGlobResult(matches=out)
 
-    def execute(self, command: str, *, timeout: int | None = None) -> dict[str, Any]:
+    def glob_info(self, pattern: str, path: str = ".") -> list[dict[str, Any]]:
+        res = self.glob(pattern, path=path)
+        return list(res.matches or [])
+
+    def execute(self, command: str, *, timeout: int | None = None) -> _DaExecuteResponse:
         res = self._sandbox.exec(command, timeout_sec=timeout or 60)
         combined = res.stdout + (("\n" + res.stderr) if res.stderr else "")
-        return {"output": combined, "exit_code": res.exit_code, "truncated": False}
+        return _DaExecuteResponse(output=combined, exit_code=res.exit_code, truncated=False)
 
-    def upload_files(self, files: list[tuple[str, bytes]]) -> list[dict[str, Any]]:
-        out = []
+    def upload_files(self, files: list[tuple[str, bytes]]) -> list[_DaFileUploadResponse]:
+        out: list[_DaFileUploadResponse] = []
         for path, data in files:
-            self._sandbox.write_file_bytes(path, data)
-            out.append({"path": path, "error": None})
+            rel = _normalize_deepagents_rel_path(path)
+            try:
+                self._sandbox.write_file_bytes(rel, data)
+                out.append(_DaFileUploadResponse(path=path, error=None))
+            except Exception as exc:
+                out.append(_DaFileUploadResponse(path=path, error=_classify_file_error(exc)))
         return out
 
-    def download_files(self, paths: list[str]) -> list[dict[str, Any]]:
-        out = []
+    def download_files(self, paths: list[str]) -> list[_DaFileDownloadResponse]:
+        out: list[_DaFileDownloadResponse] = []
         for path in paths:
+            rel = _normalize_deepagents_rel_path(path)
             try:
-                out.append({"path": path, "content": self._sandbox.read_file_bytes(path), "error": None})
+                out.append(_DaFileDownloadResponse(path=path, content=self._sandbox.read_file_bytes(rel), error=None))
             except Exception as exc:
-                out.append({"path": path, "content": None, "error": str(exc)})
+                out.append(_DaFileDownloadResponse(path=path, content=None, error=_classify_file_error(exc)))
         return out
 
 

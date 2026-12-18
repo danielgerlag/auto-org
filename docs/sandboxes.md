@@ -109,15 +109,24 @@ sandbox_profile = "python-builder"
 
 Agents executing shell commands **never receive real API keys or long-lived cloud credentials in their environment**:
 
-1. **Secret scrubbing:** Any variable named in `credentials[].secret_env` is explicitly stripped from sandbox process environments.
-2. **Host-side Egress Credential Proxy (`egress = "proxy_only"`):**
-   - Each sandbox receives an ephemeral, per-lease `Proxy-Authorization` token in `HTTP_PROXY` / `HTTPS_PROXY`.
-   - Unlisted domains receive `403 Forbidden` and emit a `SANDBOX_EGRESS_DENIED` audit event.
-   - Requests matching `credentials[].hosts` have the configured header (`Authorization: Bearer ...`) injected **on the wire by the host** — the sandbox never sees the raw secret.
-3. **Short-Lived Cloud Workload Identity Broker (`cloud_identity`):**
+1. **Secret scrubbing:** Any variable named in `credentials[].secret_env` is explicitly stripped from sandbox process environments (after all profile, toolchain, and hook env merges).
+2. **Host-side Egress Credential Proxy & HTTPS Gateway (`egress = "proxy_only"`):**
+   - Each sandbox receives an ephemeral, per-lease `Proxy-Authorization` token in `HTTP_PROXY` / `HTTPS_PROXY` (plus `NO_PROXY=127.0.0.1,localhost,host.docker.internal`).
+   - Unlisted domains receive `403 Forbidden` and emit a `SANDBOX_EGRESS_DENIED` audit event surfaced in Mission Control.
+   - For plaintext HTTP requests matching `credentials[].hosts`, the proxy injects the configured header (`Authorization: Bearer ...`) directly on the wire.
+   - For **HTTPS** targets (where `CONNECT` is an opaque TLS tunnel), the host proxy exposes an explicit **HTTPS Credential Gateway** via `AORG_CRED_GATEWAY_<RULE>` and `AORG_CRED_GATEWAY_TOKEN` (e.g. `http://host.docker.internal:<port>/_aorg_gateway/github/<path>`). The host verifies the target host against `rule.hosts`, opens the upstream TLS connection, injects the secret header, and disables redirects so credentials never leak to a third host.
+3. **Fail-closed network isolation:**
+   - `docker` creates an explicit `--internal` bridge network for `proxy_only` sandboxes (failing closed if unavailable) and mounts host `readonly = true` seed files as kernel `:ro` bind mounts so `sandbox_exec` cannot overwrite or delete them.
+   - `local_dir` cannot enforce OS-level egress firewalls on arbitrary child shells; under `egress = "deny_all"` or `"proxy_only"`, `sandbox_exec` fails closed unless you explicitly opt in with `trust_local_exec = true` in `[sandboxes]` (for local dev/CI only).
+   - Cloud backends (`k8s_agent_sandbox`, `aca_sandbox`, `daytona`, `e2b`) fail closed under `deny_all` / `proxy_only` unless `egress_enforced = true` (or `external_proxy_url` for `proxy_only`) confirms cluster/network policy enforcement.
+4. **Short-Lived Cloud Workload Identity Broker (`cloud_identity`):**
    - Exposes standard cloud SDK hooks (`AWS_CONTAINER_CREDENTIALS_FULL_URI` + `AWS_CONTAINER_AUTHORIZATION_TOKEN`, Azure `IDENTITY_ENDPOINT` + `IDENTITY_HEADER`, GCP `AORG_GCP_IDENTITY_ENDPOINT`) authenticated by an ephemeral per-sandbox bearer token.
+   - Fails closed with HTTP `503` unless a real upstream STS/IMDS/IAM token endpoint (`AORG_AWS_STS_ENDPOINT`, `AORG_AZURE_IMDS_ENDPOINT`, `AORG_GCP_IAM_ENDPOINT`) or custom minter is configured — never fabricates credentials in production.
    - Tokens are minted with `token_ttl_sec` (default 600s) and **immediately revoked** when the sandbox is destroyed or an operator clicks **Revoke Identity Leases** in Mission Control.
-4. **Keep irreversible mutations outside the sandbox:** Grant the sandbox least-privilege read/build/test credentials, and keep `effect: external_irreversible` actions (PR merges, production deploys, transfers) inside verified deterministic `.aorg` actors.
+5. **Multi-org isolation & A→B→A workspace consistency:**
+   - Sandbox IDs, local directories, lease keys, and `[files]` archive scopes include the organization name (`orgScope`), isolating sandboxes across orgs sharing `[threads]`/`[files]`.
+   - Each workspace tracks its archive generation (`.aorg-meta/archive-gen.txt` / `.aorg-archive-gen`) so A → B → A node migrations replace stale local workspaces cleanly while preserving internal relative symlinks and executable permission bits.
+6. **Keep irreversible mutations outside the sandbox:** Grant the sandbox least-privilege read/build/test credentials, and keep `effect: external_irreversible` actions (PR merges, production deploys, transfers) inside verified deterministic `.aorg` actors.
 
 ---
 

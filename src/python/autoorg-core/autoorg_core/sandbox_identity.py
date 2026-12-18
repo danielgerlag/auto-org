@@ -30,8 +30,10 @@ class SandboxIdentityBroker:
         bind_host: str = "127.0.0.1",
         port: int = 0,
         on_audit: Callable[[SandboxAuditEvent], None] | None = None,
+        allow_synthetic_for_tests: bool = False,
     ) -> None:
         self._on_audit = on_audit
+        self._allow_synthetic = allow_synthetic_for_tests
         self._leases: dict[str, CloudIdentityLease] = {}
         self._lock = threading.Lock()
         parent = self
@@ -93,13 +95,16 @@ class SandboxIdentityBroker:
                                 "Token": data.get("Token") or data.get("SessionToken", ""),
                                 "Expiration": data.get("Expiration") or exp_dt.isoformat().replace("+00:00", "Z"),
                             }
-                        else:
+                        elif parent._allow_synthetic:
                             creds = {
                                 "AccessKeyId": "ASIA" + secrets.token_hex(8).upper(),
                                 "SecretAccessKey": secrets.token_urlsafe(32),
-                                "Token": f"aorg-sts-{lease.agent_name}-{secrets.token_hex(16)}",
+                                "Token": f"aorg-test-sts-{lease.agent_name}-{secrets.token_hex(12)}",
                                 "Expiration": exp_dt.isoformat().replace("+00:00", "Z"),
                             }
+                        else:
+                            self._send_json(503, {"error": "AWS cloud identity minter requires 'aws_sts_endpoint'; refusing to fabricate synthetic credentials."})
+                            return
                         parent._emit("identity_mint", lease, f"Minted short-lived AWS credentials for {role} (ttl={ttl}s)", {"provider": "aws", "role": role})
                         self._send_json(200, creds)
                         return
@@ -122,13 +127,16 @@ class SandboxIdentityBroker:
                                 "resource": resource,
                                 "token_type": "Bearer",
                             }
-                        else:
+                        elif parent._allow_synthetic:
                             resp_obj = {
-                                "access_token": f"aorg-az-{lease.agent_name}-{secrets.token_hex(18)}",
+                                "access_token": f"aorg-test-az-{lease.agent_name}-{secrets.token_hex(12)}",
                                 "expires_on": str(int(exp_dt.timestamp())),
                                 "resource": resource,
                                 "token_type": "Bearer",
                             }
+                        else:
+                            self._send_json(503, {"error": "Azure cloud identity minter requires 'azure_token_endpoint'; refusing to fabricate synthetic tokens."})
+                            return
                         parent._emit("identity_mint", lease, f"Minted short-lived Azure MI token for client_id={cid}", {"provider": "azure", "resource": resource})
                         self._send_json(200, resp_obj)
                         return
@@ -146,8 +154,11 @@ class SandboxIdentityBroker:
                             with urlopen(url, timeout=15) as r:
                                 data = json.loads(r.read().decode("utf-8"))
                             tok = data["access_token"]
+                        elif parent._allow_synthetic:
+                            tok = f"aorg-test-gcp-{lease.agent_name}-{secrets.token_hex(12)}"
                         else:
-                            tok = f"aorg-gcp-{lease.agent_name}-{secrets.token_hex(18)}"
+                            self._send_json(503, {"error": "GCP cloud identity minter requires 'gcp_token_endpoint'; refusing to fabricate synthetic tokens."})
+                            return
                         parent._emit("identity_mint", lease, f"Minted short-lived GCP token for {sa}", {"provider": "gcp", "serviceAccount": sa})
                         self._send_json(200, {"access_token": tok, "expires_in": ttl, "token_type": "Bearer"})
                         return

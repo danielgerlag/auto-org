@@ -25,9 +25,12 @@ public interface ICloudIdentityMinter
     Task<MintedBearerToken> MintGcpAsync(CloudIdentityLease lease, string scope, CancellationToken ct = default);
 }
 
+public sealed class IdentityMinterNotConfiguredException(string message) : InvalidOperationException(message);
+
 /// <summary>
-/// Default minter that calls configured cloud STS / token endpoints (AWS STS, Azure IMDS/Entra, GCP IAM)
-/// or falls back to a deterministic short-lived signed OIDC attestation token for local/dev verification.
+/// Default minter that calls configured cloud STS / IMDS / IAM token endpoints (AWS STS, Azure IMDS/Entra, GCP IAM).
+/// Fails closed with <see cref="IdentityMinterNotConfiguredException"/> (HTTP 503) when no real token endpoint is configured
+/// so synthetic bytes are never presented as valid cloud credentials in production.
 /// </summary>
 public sealed class HttpCloudIdentityMinter(HttpClient? http = null) : ICloudIdentityMinter
 {
@@ -43,78 +46,90 @@ public sealed class HttpCloudIdentityMinter(HttpClient? http = null) : ICloudIde
     public async Task<MintedAwsCredentials> MintAwsAsync(CloudIdentityLease lease, CancellationToken ct = default)
     {
         var exp = DateTimeOffset.UtcNow.AddSeconds(lease.Identity.TokenTtlSeconds);
-        if (!string.IsNullOrWhiteSpace(lease.Identity.AwsStsEndpoint))
-        {
-            var url = AppendQuery(lease.Identity.AwsStsEndpoint,
-                $"Action=AssumeRole&Version=2011-06-15" +
-                $"&RoleArn={Uri.EscapeDataString(lease.Identity.AwsRoleArn ?? "")}" +
-                $"&RoleSessionName={Uri.EscapeDataString($"aorg-{lease.AgentName}-{lease.ThreadKey}")}" +
-                $"&DurationSeconds={lease.Identity.TokenTtlSeconds}");
-            using var resp = await _http.GetAsync(url, ct).ConfigureAwait(false);
-            resp.EnsureSuccessStatusCode();
-            var body = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
-            if (body.TrimStart().StartsWith('{'))
-            {
-                using var doc = JsonDocument.Parse(body);
-                var r = doc.RootElement;
-                string sessionTok = r.TryGetProperty("Token", out var tEl) && tEl.GetString() is { } ts
-                    ? ts
-                    : r.TryGetProperty("SessionToken", out var stEl) ? stEl.GetString() ?? "" : "";
-                return new MintedAwsCredentials(
-                    r.GetProperty("AccessKeyId").GetString() ?? "",
-                    r.GetProperty("SecretAccessKey").GetString() ?? "",
-                    sessionTok,
-                    r.TryGetProperty("Expiration", out var ex) && DateTimeOffset.TryParse(ex.GetString(), out var parsed) ? parsed : exp);
-            }
-        }
-        // Ephemeral broker-signed session credential for local/test runs without live STS endpoint
-        var idSuffix = Convert.ToHexString(RandomNumberGenerator.GetBytes(8)).ToUpperInvariant();
+        if (string.IsNullOrWhiteSpace(lease.Identity.AwsStsEndpoint))
+            throw new IdentityMinterNotConfiguredException(
+                "AWS cloud identity minter requires 'aws_sts_endpoint' (or a custom ICloudIdentityMinter); refusing to fabricate synthetic AWS credentials.");
+
+        var url = AppendQuery(lease.Identity.AwsStsEndpoint,
+            $"Action=AssumeRole&Version=2011-06-15" +
+            $"&RoleArn={Uri.EscapeDataString(lease.Identity.AwsRoleArn ?? "")}" +
+            $"&RoleSessionName={Uri.EscapeDataString($"aorg-{lease.AgentName}-{lease.ThreadKey}")}" +
+            $"&DurationSeconds={lease.Identity.TokenTtlSeconds}");
+        using var resp = await _http.GetAsync(url, ct).ConfigureAwait(false);
+        resp.EnsureSuccessStatusCode();
+        var body = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+        using var doc = JsonDocument.Parse(body);
+        var r = doc.RootElement;
+        string sessionTok = r.TryGetProperty("Token", out var tEl) && tEl.GetString() is { } ts
+            ? ts
+            : r.TryGetProperty("SessionToken", out var stEl) ? stEl.GetString() ?? "" : "";
         return new MintedAwsCredentials(
-            $"ASIA{idSuffix}",
-            Convert.ToBase64String(RandomNumberGenerator.GetBytes(24)),
-            $"aorg-sts-{lease.AgentName}-{Convert.ToHexString(RandomNumberGenerator.GetBytes(16)).ToLowerInvariant()}",
-            exp);
+            r.GetProperty("AccessKeyId").GetString() ?? "",
+            r.GetProperty("SecretAccessKey").GetString() ?? "",
+            sessionTok,
+            r.TryGetProperty("Expiration", out var ex) && DateTimeOffset.TryParse(ex.GetString(), out var parsed) ? parsed : exp);
     }
 
     public async Task<MintedBearerToken> MintAzureAsync(CloudIdentityLease lease, string resource, CancellationToken ct = default)
     {
         var exp = DateTimeOffset.UtcNow.AddSeconds(lease.Identity.TokenTtlSeconds);
-        if (!string.IsNullOrWhiteSpace(lease.Identity.AzureTokenEndpoint))
-        {
-            var url = AppendQuery(lease.Identity.AzureTokenEndpoint,
-                $"resource={Uri.EscapeDataString(resource)}&client_id={Uri.EscapeDataString(lease.Identity.AzureManagedIdentityClientId ?? "")}");
-            using var req = new HttpRequestMessage(HttpMethod.Get, url);
-            req.Headers.TryAddWithoutValidation("Metadata", "true");
-            using var resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
-            resp.EnsureSuccessStatusCode();
-            using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false));
-            var r = doc.RootElement;
-            return new MintedBearerToken(
-                r.GetProperty("access_token").GetString() ?? "",
-                r.TryGetProperty("expires_on", out var eo) && long.TryParse(eo.ToString(), out var unix)
-                    ? DateTimeOffset.FromUnixTimeSeconds(unix)
-                    : exp,
-                resource);
-        }
-        var tok = $"aorg-az-{lease.AgentName}-{Convert.ToHexString(RandomNumberGenerator.GetBytes(18)).ToLowerInvariant()}";
-        return new MintedBearerToken(tok, exp, resource);
+        if (string.IsNullOrWhiteSpace(lease.Identity.AzureTokenEndpoint))
+            throw new IdentityMinterNotConfiguredException(
+                "Azure cloud identity minter requires 'azure_token_endpoint' (or a custom ICloudIdentityMinter); refusing to fabricate synthetic Azure tokens.");
+
+        var url = AppendQuery(lease.Identity.AzureTokenEndpoint,
+            $"resource={Uri.EscapeDataString(resource)}&client_id={Uri.EscapeDataString(lease.Identity.AzureManagedIdentityClientId ?? "")}");
+        using var req = new HttpRequestMessage(HttpMethod.Get, url);
+        req.Headers.TryAddWithoutValidation("Metadata", "true");
+        using var resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
+        resp.EnsureSuccessStatusCode();
+        using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false));
+        var r = doc.RootElement;
+        return new MintedBearerToken(
+            r.GetProperty("access_token").GetString() ?? "",
+            r.TryGetProperty("expires_on", out var eo) && long.TryParse(eo.ToString(), out var unix)
+                ? DateTimeOffset.FromUnixTimeSeconds(unix)
+                : exp,
+            resource);
     }
 
     public async Task<MintedBearerToken> MintGcpAsync(CloudIdentityLease lease, string scope, CancellationToken ct = default)
     {
         var exp = DateTimeOffset.UtcNow.AddSeconds(lease.Identity.TokenTtlSeconds);
-        if (!string.IsNullOrWhiteSpace(lease.Identity.GcpTokenEndpoint))
-        {
-            var url = AppendQuery(lease.Identity.GcpTokenEndpoint,
-                $"service_account={Uri.EscapeDataString(lease.Identity.GcpServiceAccount ?? "")}&scope={Uri.EscapeDataString(scope)}");
-            using var resp = await _http.GetAsync(url, ct).ConfigureAwait(false);
-            resp.EnsureSuccessStatusCode();
-            using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false));
-            return new MintedBearerToken(doc.RootElement.GetProperty("access_token").GetString() ?? "", exp, scope);
-        }
-        var tok = $"aorg-gcp-{lease.AgentName}-{Convert.ToHexString(RandomNumberGenerator.GetBytes(18)).ToLowerInvariant()}";
-        return new MintedBearerToken(tok, exp, scope);
+        if (string.IsNullOrWhiteSpace(lease.Identity.GcpTokenEndpoint))
+            throw new IdentityMinterNotConfiguredException(
+                "GCP cloud identity minter requires 'gcp_token_endpoint' (or a custom ICloudIdentityMinter); refusing to fabricate synthetic GCP tokens.");
+
+        var url = AppendQuery(lease.Identity.GcpTokenEndpoint,
+            $"service_account={Uri.EscapeDataString(lease.Identity.GcpServiceAccount ?? "")}&scope={Uri.EscapeDataString(scope)}");
+        using var resp = await _http.GetAsync(url, ct).ConfigureAwait(false);
+        resp.EnsureSuccessStatusCode();
+        using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false));
+        return new MintedBearerToken(doc.RootElement.GetProperty("access_token").GetString() ?? "", exp, scope);
     }
+}
+
+/// <summary>Explicit test-only minter returning synthetic credentials for unit tests without a live STS/IMDS endpoint.</summary>
+public sealed class SyntheticTestCloudIdentityMinter : ICloudIdentityMinter
+{
+    public Task<MintedAwsCredentials> MintAwsAsync(CloudIdentityLease lease, CancellationToken ct = default)
+        => Task.FromResult(new MintedAwsCredentials(
+            $"ASIA{Convert.ToHexString(RandomNumberGenerator.GetBytes(8)).ToUpperInvariant()}",
+            Convert.ToBase64String(RandomNumberGenerator.GetBytes(24)),
+            $"aorg-test-sts-{lease.AgentName}-{Convert.ToHexString(RandomNumberGenerator.GetBytes(12)).ToLowerInvariant()}",
+            DateTimeOffset.UtcNow.AddSeconds(lease.Identity.TokenTtlSeconds)));
+
+    public Task<MintedBearerToken> MintAzureAsync(CloudIdentityLease lease, string resource, CancellationToken ct = default)
+        => Task.FromResult(new MintedBearerToken(
+            $"aorg-test-az-{lease.AgentName}-{Convert.ToHexString(RandomNumberGenerator.GetBytes(12)).ToLowerInvariant()}",
+            DateTimeOffset.UtcNow.AddSeconds(lease.Identity.TokenTtlSeconds),
+            resource));
+
+    public Task<MintedBearerToken> MintGcpAsync(CloudIdentityLease lease, string scope, CancellationToken ct = default)
+        => Task.FromResult(new MintedBearerToken(
+            $"aorg-test-gcp-{lease.AgentName}-{Convert.ToHexString(RandomNumberGenerator.GetBytes(12)).ToLowerInvariant()}",
+            DateTimeOffset.UtcNow.AddSeconds(lease.Identity.TokenTtlSeconds),
+            scope));
 }
 
 /// <summary>
@@ -316,6 +331,10 @@ public sealed class SandboxIdentityBroker : IAsyncDisposable
                     return;
                 }
                 await WriteJsonAsync(stream, 404, new { error = "Unknown identity endpoint." }, _cts.Token).ConfigureAwait(false);
+            }
+            catch (IdentityMinterNotConfiguredException ex)
+            {
+                await WriteJsonAsync(stream, 503, new { error = ex.Message }, _cts.Token).ConfigureAwait(false);
             }
             catch (Exception ex)
             {

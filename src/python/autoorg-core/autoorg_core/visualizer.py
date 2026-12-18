@@ -849,7 +849,7 @@ class AutoOrgVisualizerServer:
                     prof_f = (qs.get("profile") or [""])[0]
                     q_f = (qs.get("q") or [""])[0].lower()
                     leases = mgr.provider.list_leases(agent_f or None)
-                    events = mgr.provider.get_audit_events(limit=500)
+                    events = mgr.get_audit_events(limit=500)
                     filtered = [
                         l for l in leases
                         if (not state_f or l.state.lower() == state_f)
@@ -899,11 +899,11 @@ class AutoOrgVisualizerServer:
                     self._json(200, {
                         "lease": lease.to_dict(),
                         "profile": self._redact_profile(lease.profile_name, pcfg) if pcfg else None,
-                        "recentEvents": [e.to_dict() for e in mgr.provider.get_audit_events(ag, tk, limit=100)],
+                        "recentEvents": [e.to_dict() for e in mgr.get_audit_events(ag, tk, limit=100)],
                     })
                     return
                 if action == "events":
-                    self._json(200, {"events": [e.to_dict() for e in mgr.provider.get_audit_events(ag, tk, limit=200)]})
+                    self._json(200, {"events": [e.to_dict() for e in mgr.get_audit_events(ag, tk, limit=200)]})
                     return
                 if action == "files":
                     rel_path = (qs.get("path") or ["."])[0]

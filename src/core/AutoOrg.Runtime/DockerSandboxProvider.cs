@@ -57,7 +57,7 @@ public sealed class DockerSandboxProvider : IAgentSandboxProvider
         var now = DateTimeOffset.UtcNow;
         var profileHash = SandboxConventions.ComputeProfileHash(profile, _ctx.BaseDirectory);
         var existingLease = await _ctx.LeaseStore.LoadAsync(agentName, threadKey, ct).ConfigureAwait(false);
-        var sandboxId = existingLease?.SandboxId ?? SandboxConventions.ComputeSandboxId(BackendName, agentName, threadKey);
+        var sandboxId = existingLease?.SandboxId ?? SandboxConventions.ComputeSandboxId(BackendName, agentName, threadKey, _ctx.OrgScope);
         var containerName = sandboxId;
         var volumeName = $"aorg-ws-{sandboxId["aorg-sbx-".Length..]}";
         var workdir = string.IsNullOrWhiteSpace(profile.Workdir) ? "/workspace" : profile.Workdir;
@@ -86,11 +86,14 @@ public sealed class DockerSandboxProvider : IAgentSandboxProvider
             }
 
             var readOnlySet = LoadReadOnlyPathsFromLease(existingLease);
+            var roMountRels = CollectReadOnlyMountRels(profile, workdir, readOnlySet);
+            bool volumeExisted = false;
+
             if (!containerExists)
             {
                 // Ensure named volume exists
                 var volInspect = await RunCliAsync(["volume", "inspect", volumeName], timeoutSec: 15, ct: ct).ConfigureAwait(false);
-                bool volumeExisted = volInspect.ExitCode == 0;
+                volumeExisted = volInspect.ExitCode == 0;
                 if (!volumeExisted)
                     await RunCliOrThrowAsync(["volume", "create", volumeName], "create sandbox volume", 15, ct).ConfigureAwait(false);
 
@@ -116,16 +119,19 @@ public sealed class DockerSandboxProvider : IAgentSandboxProvider
                     "-w", workdir
                 };
 
+                // Kernel-enforced :ro bind mounts for readonly host seed_files (immutable even to sandbox_exec!).
+                foreach (var (hostSrc, containerDest, _) in ResolveReadOnlyBindMounts(profile, workdir))
+                    args.AddRange(["-v", $"{hostSrc}:{containerDest}:ro"]);
+
                 if (string.Equals(profile.Egress, "deny_all", StringComparison.OrdinalIgnoreCase))
                 {
                     args.Add("--network=none");
                 }
                 else if (string.Equals(profile.Egress, "proxy_only", StringComparison.OrdinalIgnoreCase))
                 {
-                    // Attach to an --internal network so direct internet egress is impossible at the L3 network layer.
-                    var internalNet = await EnsureInternalNetworkAsync(ct).ConfigureAwait(false);
-                    if (internalNet is not null)
-                        args.Add($"--network={internalNet}");
+                    // Fail closed if the isolated internal network cannot be created or inspected!
+                    var internalNet = await EnsureInternalNetworkOrThrowAsync(ct).ConfigureAwait(false);
+                    args.Add($"--network={internalNet}");
                 }
 
                 if (hooks is not null && !string.Equals(profile.Egress, "deny_all", StringComparison.OrdinalIgnoreCase))
@@ -156,29 +162,33 @@ public sealed class DockerSandboxProvider : IAgentSandboxProvider
                 args.AddRange(["sh", "-c", "mkdir -p \"$PWD\" && trap 'exit 0' TERM INT; while :; do sleep 3600 & wait $!; done"]);
 
                 await RunCliOrThrowAsync(args, "start sandbox container", 60, ct).ConfigureAwait(false);
+            }
 
-                // Hydrate from [files] archive if lease came from another node or volume is fresh
-                if (existingLease is { WorkspaceArchiveFileId: not null and not "" } && !volumeExisted && _ctx.FileStore is not null)
+            // A -> B -> A reconciliation: check workspace archive generation EVEN when reusing an existing container/volume!
+            if (existingLease is { WorkspaceArchiveFileId: not null and not "" } && _ctx.FileStore is not null)
+            {
+                var localGen = await ReadContainerArchiveGenAsync(containerName, workdir, ct).ConfigureAwait(false);
+                if (!string.Equals(localGen, existingLease.WorkspaceArchiveFileId, StringComparison.Ordinal))
                 {
-                    var scope = existingLease.WorkspaceArchiveScope ?? $"__sandbox__:{agentName}";
+                    var scope = existingLease.WorkspaceArchiveScope ?? SandboxConventions.ArchiveScope(agentName, _ctx.OrgScope);
                     var archived = await _ctx.FileStore.ReadBytesAsync(scope, existingLease.WorkspaceArchiveFileId, ct: ct).ConfigureAwait(false);
                     if (archived is { Bytes.Length: > 0 })
                     {
+                        await ClearContainerWorkspaceForHydrationAsync(containerName, workdir, roMountRels, ct).ConfigureAwait(false);
                         await ImportTarGzIntoContainerAsync(containerName, workdir, archived.Value.Bytes, ct).ConfigureAwait(false);
+                        await WriteContainerArchiveGenAsync(containerName, workdir, existingLease.WorkspaceArchiveFileId, ct).ConfigureAwait(false);
                         hydrated = true;
                         if (!string.Equals(existingLease.HostNode, _ctx.HostNodeId, StringComparison.Ordinal))
                             migrationCount++;
-                        foreach (var rel in readOnlySet)
-                            await RunCliAsync(["exec", containerName, "chmod", "444", $"{workdir.TrimEnd('/')}/{rel}"], timeoutSec: 10, ct: ct).ConfigureAwait(false);
                         RecordAudit("hydrate", agentName, threadKey,
                             $"Hydrated Docker sandbox '{containerName}' from archive '{existingLease.WorkspaceArchiveFileId}' (migrations={migrationCount}).",
                             new Dictionary<string, string> { ["archiveFileId"] = existingLease.WorkspaceArchiveFileId, ["fromNode"] = existingLease.HostNode });
                     }
                 }
-
-                if ((created || !volumeExisted) && !hydrated && profile.SeedFiles is { Count: > 0 })
-                    await SeedFilesIntoContainerAsync(containerName, workdir, profile, readOnlySet, ct).ConfigureAwait(false);
             }
+
+            if (!containerExists && (created || !volumeExisted) && !hydrated && profile.SeedFiles is { Count: > 0 })
+                await SeedFilesIntoContainerAsync(containerName, workdir, profile, readOnlySet, ct).ConfigureAwait(false);
 
             var meta = new Dictionary<string, string>
             {
@@ -208,7 +218,7 @@ public sealed class DockerSandboxProvider : IAgentSandboxProvider
                 Metadata: meta);
 
             await _ctx.LeaseStore.SaveAsync(lease, ct).ConfigureAwait(false);
-            var sbx = new DockerSandbox(this, _ctx, profile, containerName, volumeName, workdir, readOnlySet, lease, hooks);
+            var sbx = new DockerSandbox(this, _ctx, profile, containerName, volumeName, workdir, readOnlySet, roMountRels, lease, hooks);
             _active.AddOrUpdate(key, sbx, (_, prev) => { prev.RevokeHooks(); return sbx; });
             RecordAudit("lifecycle", agentName, threadKey,
                 created ? $"Created Docker sandbox '{containerName}' (image={image})."
@@ -226,12 +236,72 @@ public sealed class DockerSandboxProvider : IAgentSandboxProvider
 
     private const string InternalNetworkName = "aorg-sbx-internal";
 
-    private async Task<string?> EnsureInternalNetworkAsync(CancellationToken ct)
+    private async Task<string> EnsureInternalNetworkOrThrowAsync(CancellationToken ct)
     {
         var inspect = await RunCliAsync(["network", "inspect", InternalNetworkName], timeoutSec: 10, ct: ct).ConfigureAwait(false);
         if (inspect.ExitCode == 0) return InternalNetworkName;
         var create = await RunCliAsync(["network", "create", "--internal", InternalNetworkName], timeoutSec: 15, ct: ct).ConfigureAwait(false);
-        return create.ExitCode == 0 ? InternalNetworkName : null;
+        if (create.ExitCode == 0) return InternalNetworkName;
+        // Handle concurrent create race by re-inspecting before failing closed.
+        var reinspect = await RunCliAsync(["network", "inspect", InternalNetworkName], timeoutSec: 10, ct: ct).ConfigureAwait(false);
+        if (reinspect.ExitCode == 0) return InternalNetworkName;
+        throw new SandboxException(SandboxErrorCode.ProviderError,
+            $"Failed to create or inspect isolated Docker internal network '{InternalNetworkName}'; refusing to fall back to default bridge for egress='proxy_only'. Detail: {create.Stderr.Trim()}");
+    }
+
+    private List<(string HostSrc, string ContainerDest, string RelPath)> ResolveReadOnlyBindMounts(SandboxProfileEntry profile, string workdir)
+    {
+        var mounts = new List<(string, string, string)>();
+        if (profile.SeedFiles is null) return mounts;
+        foreach (var sf in profile.SeedFiles)
+        {
+            if (!sf.ReadOnly || string.IsNullOrWhiteSpace(sf.SourcePath)) continue;
+            var srcFull = SandboxConventions.ResolvePath(sf.SourcePath, _ctx.BaseDirectory);
+            if (!Directory.Exists(srcFull) && !File.Exists(srcFull)) continue;
+            var (destAbs, destRel) = SandboxConventions.ResolveJailedPosixPath(workdir, sf.DestinationPath);
+            if (destRel == ".") continue;
+            mounts.Add((srcFull, destAbs, destRel));
+        }
+        return mounts;
+    }
+
+    private HashSet<string> CollectReadOnlyMountRels(SandboxProfileEntry profile, string workdir, HashSet<string> readOnlySet)
+    {
+        var rels = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var (hostSrc, _, destRel) in ResolveReadOnlyBindMounts(profile, workdir))
+        {
+            rels.Add(destRel);
+            readOnlySet.Add(destRel);
+            if (Directory.Exists(hostSrc))
+            {
+                foreach (var file in Directory.EnumerateFiles(hostSrc, "*", SearchOption.AllDirectories))
+                {
+                    var sub = Path.GetRelativePath(hostSrc, file).Replace('\\', '/');
+                    readOnlySet.Add($"{destRel}/{sub}");
+                }
+            }
+        }
+        return rels;
+    }
+
+    internal async Task<string?> ReadContainerArchiveGenAsync(string containerName, string workdir, CancellationToken ct)
+    {
+        var r = await RunCliAsync(["exec", containerName, "sh", "-c", "cat \"$1/.aorg-archive-gen\" 2>/dev/null || true", "_", workdir.TrimEnd('/')], timeoutSec: 10, ct: ct).ConfigureAwait(false);
+        var val = r.Stdout.Trim();
+        return string.IsNullOrEmpty(val) ? null : val;
+    }
+
+    internal Task WriteContainerArchiveGenAsync(string containerName, string workdir, string archiveId, CancellationToken ct)
+        => RunCliAsync(["exec", containerName, "sh", "-c", "printf '%s' \"$2\" > \"$1/.aorg-archive-gen\"", "_", workdir.TrimEnd('/'), archiveId], timeoutSec: 10, ct: ct);
+
+    private async Task ClearContainerWorkspaceForHydrationAsync(string containerName, string workdir, HashSet<string> roMountRels, CancellationToken ct)
+    {
+        // Delete all mutable workspace entries while leaving kernel :ro bind-mount paths intact.
+        var skipArgs = new List<string> { "exec", containerName, "sh", "-c",
+            "w=\"$1\"; shift; for p in \"$w\"/* \"$w\"/.[!.]* \"$w\"/..?*; do [ -e \"$p\" ] || [ -L \"$p\" ] || continue; rel=\"${p#$w/}\"; skip=0; for r in \"$@\"; do case \"$rel\" in \"$r\"|\"$r\"/*) skip=1 ;; esac; done; [ \"$skip\" -eq 0 ] && rm -rf \"$p\" 2>/dev/null || true; done",
+            "_", workdir.TrimEnd('/') };
+        foreach (var r in roMountRels) skipArgs.Add(r);
+        await RunCliAsync(skipArgs, timeoutSec: 30, ct: ct).ConfigureAwait(false);
     }
 
     private static HashSet<string> LoadReadOnlyPathsFromLease(SandboxLeaseRef? lease)
@@ -341,8 +411,11 @@ public sealed class DockerSandboxProvider : IAgentSandboxProvider
         Directory.CreateDirectory(staging);
         try
         {
+            bool anyCopied = false;
             foreach (var sf in profile.SeedFiles!)
             {
+                // Host readonly seeds are already kernel-enforced via `-v <src>:<dest>:ro` bind mounts!
+                if (sf.ReadOnly && !string.IsNullOrWhiteSpace(sf.SourcePath)) continue;
                 var dest = SandboxConventions.ResolveJailedPath(staging, sf.DestinationPath, workdir);
                 if (!string.IsNullOrWhiteSpace(sf.SourcePath))
                 {
@@ -358,7 +431,7 @@ public sealed class DockerSandboxProvider : IAgentSandboxProvider
                             var parent = Path.GetDirectoryName(outFile);
                             if (!string.IsNullOrEmpty(parent)) Directory.CreateDirectory(parent);
                             File.Copy(file, outFile, overwrite: true);
-                            if (sf.ReadOnly) readOnlySet.Add(Path.GetRelativePath(staging, outFile).Replace('\\', '/'));
+                            anyCopied = true;
                         }
                     }
                     else if (File.Exists(srcFull))
@@ -367,7 +440,7 @@ public sealed class DockerSandboxProvider : IAgentSandboxProvider
                         var parent = Path.GetDirectoryName(outFile);
                         if (!string.IsNullOrEmpty(parent)) Directory.CreateDirectory(parent);
                         File.Copy(srcFull, outFile, overwrite: true);
-                        if (sf.ReadOnly) readOnlySet.Add(Path.GetRelativePath(staging, outFile).Replace('\\', '/'));
+                        anyCopied = true;
                     }
                 }
                 else if (!string.IsNullOrWhiteSpace(sf.FileStoreScope) && !string.IsNullOrWhiteSpace(sf.FileId) && _ctx.FileStore is not null)
@@ -379,19 +452,16 @@ public sealed class DockerSandboxProvider : IAgentSandboxProvider
                         var parent = Path.GetDirectoryName(outFile);
                         if (!string.IsNullOrEmpty(parent)) Directory.CreateDirectory(parent);
                         await File.WriteAllBytesAsync(outFile, item.Bytes, ct).ConfigureAwait(false);
+                        anyCopied = true;
                         if (sf.ReadOnly) readOnlySet.Add(Path.GetRelativePath(staging, outFile).Replace('\\', '/'));
                     }
                 }
             }
 
-            var tarGz = await SandboxConventions.CreateTarGzFromDirectoryAsync(staging, ct).ConfigureAwait(false);
-            await ImportTarGzIntoContainerAsync(containerName, workdir, tarGz, ct).ConfigureAwait(false);
-
-            // Enforce chmod 444 on read-only seeded files inside container too
-            foreach (var rel in readOnlySet)
+            if (anyCopied)
             {
-                var safePath = $"{workdir.TrimEnd('/')}/{rel}";
-                await RunCliAsync(["exec", containerName, "chmod", "444", safePath], timeoutSec: 10, ct: ct).ConfigureAwait(false);
+                var tarGz = await SandboxConventions.CreateTarGzFromDirectoryAsync(staging, ct).ConfigureAwait(false);
+                await ImportTarGzIntoContainerAsync(containerName, workdir, tarGz, ct).ConfigureAwait(false);
             }
         }
         finally
@@ -400,7 +470,7 @@ public sealed class DockerSandboxProvider : IAgentSandboxProvider
         }
     }
 
-    internal async Task<byte[]> ExportTarGzFromContainerAsync(string containerName, string workdir, CancellationToken ct)
+    internal async Task<byte[]> ExportTarGzFromContainerAsync(string containerName, string workdir, HashSet<string>? excludeRels, CancellationToken ct)
     {
         var psi = new ProcessStartInfo(_cli)
         {
@@ -409,8 +479,18 @@ public sealed class DockerSandboxProvider : IAgentSandboxProvider
             UseShellExecute = false,
             CreateNoWindow = true
         };
-        foreach (var a in new[] { "exec", containerName, "tar", "-czf", "-", "-C", workdir, "." })
-            psi.ArgumentList.Add(a);
+        psi.ArgumentList.Add("exec");
+        psi.ArgumentList.Add(containerName);
+        psi.ArgumentList.Add("tar");
+        psi.ArgumentList.Add("-czf");
+        psi.ArgumentList.Add("-");
+        psi.ArgumentList.Add("--exclude=./.aorg-archive-gen");
+        if (excludeRels is { Count: > 0 })
+            foreach (var rel in excludeRels)
+                psi.ArgumentList.Add($"--exclude=./{rel}");
+        psi.ArgumentList.Add("-C");
+        psi.ArgumentList.Add(workdir);
+        psi.ArgumentList.Add(".");
         using var proc = Process.Start(psi) ?? throw new SandboxException(SandboxErrorCode.ProviderError, "Failed to export container workspace.");
         using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         timeoutCts.CancelAfter(TimeSpan.FromSeconds(120));
@@ -657,6 +737,7 @@ public sealed class DockerSandboxProvider : IAgentSandboxProvider
         private readonly string _volumeName;
         private readonly string _workdir;
         private readonly HashSet<string> _readOnlySet;
+        private readonly HashSet<string> _roMountRels;
         private SandboxLeaseRef _lease;
         private SandboxRuntimeHooks? _hooks;
 
@@ -668,6 +749,7 @@ public sealed class DockerSandboxProvider : IAgentSandboxProvider
             string volumeName,
             string workdir,
             HashSet<string> readOnlySet,
+            HashSet<string> roMountRels,
             SandboxLeaseRef lease,
             SandboxRuntimeHooks? hooks)
         {
@@ -678,6 +760,7 @@ public sealed class DockerSandboxProvider : IAgentSandboxProvider
             _volumeName = volumeName;
             _workdir = workdir;
             _readOnlySet = readOnlySet;
+            _roMountRels = roMountRels;
             _lease = lease;
             _hooks = hooks;
         }
@@ -781,6 +864,7 @@ public sealed class DockerSandboxProvider : IAgentSandboxProvider
                 var isDir = parts[0] == "d";
                 long.TryParse(parts[1].Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var sz);
                 var rel = parts[2].Trim();
+                if (rel == ".aorg-archive-gen") continue;
                 outList.Add(new SandboxFileEntry(rel, isDir, isDir ? 0 : sz, DateTimeOffset.UtcNow, _readOnlySet.Contains(rel)));
             }
             return outList.OrderBy(e => e.Path, StringComparer.Ordinal).ToList();
@@ -885,7 +969,7 @@ public sealed class DockerSandboxProvider : IAgentSandboxProvider
         }
 
         public Task<byte[]> ExportWorkspaceTarGzAsync(CancellationToken ct = default)
-            => _provider.ExportTarGzFromContainerAsync(_containerName, _workdir, ct);
+            => _provider.ExportTarGzFromContainerAsync(_containerName, _workdir, _roMountRels, ct);
 
         public Task ImportWorkspaceTarGzAsync(ReadOnlyMemory<byte> tarGzBytes, CancellationToken ct = default)
             => _provider.ImportTarGzIntoContainerAsync(_containerName, _workdir, tarGzBytes, ct);
@@ -897,10 +981,11 @@ public sealed class DockerSandboxProvider : IAgentSandboxProvider
             if (_ctx.FileStore is not null && string.Equals(_ctx.Binding.WorkspaceArchive, "filestore", StringComparison.OrdinalIgnoreCase))
             {
                 var tarGz = await ExportWorkspaceTarGzAsync(ct).ConfigureAwait(false);
-                archiveScope = $"__sandbox__:{AgentName}";
+                archiveScope = SandboxConventions.ArchiveScope(AgentName, _ctx.OrgScope);
                 var stored = await _ctx.FileStore.PutBytesAsync(archiveScope, tarGz, "application/gzip",
                     $"{SandboxConventions.SafeToken(ThreadKey)}.tar.gz", ct).ConfigureAwait(false);
                 archiveId = stored.Id;
+                await _provider.WriteContainerArchiveGenAsync(_containerName, _workdir, archiveId, ct).ConfigureAwait(false);
             }
 
             string? snapId = _lease.SnapshotId;

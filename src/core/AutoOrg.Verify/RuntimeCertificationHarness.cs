@@ -1843,6 +1843,7 @@ public static class RuntimeCertificationHarness
                     backend = "local_dir"
                     root_dir = "{EscToml(rootDir)}"
                     workspace_archive = "filestore"
+                    trust_local_exec = true
 
                     [sandboxes.profiles.tck]
                     workdir = "/workspace"
@@ -1915,7 +1916,7 @@ public static class RuntimeCertificationHarness
                 ["agentName"] = "AgentA",
                 ["threadKey"] = "t1",
                 ["action"] = "exec",
-                ["cmd"] = OperatingSystem.IsWindows() ? "echo %AORG_TCK_MARKER%|%PIP_TARGET%" : "printf '%s|%s' \"$AORG_TCK_MARKER\" \"$PIP_TARGET\""
+                ["cmd"] = OperatingSystem.IsWindows() ? "echo %AORG_TCK_MARKER%^|%PIP_TARGET%" : "printf '%s|%s' \"$AORG_TCK_MARKER\" \"$PIP_TARGET\""
             }, ct).ConfigureAwait(false);
             var envOut = execEnv.Result?["stdout"]?.GetValue<string>() ?? "";
             bool envOk = execEnv.Ok && envOut.Contains("tck-env-ok", StringComparison.Ordinal) && envOut.Contains(".aorg-tools", StringComparison.Ordinal);

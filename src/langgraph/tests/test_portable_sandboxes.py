@@ -89,7 +89,13 @@ def test_local_dir_isolation_path_jail_migration_and_deepagents_backend(tmp_path
         "env": {"PY_SBX_TAG": "ok-42"},
         "seed_files": [{"src": str(seed_dir), "dest": "/workspace/seed", "readonly": True}],
     }
-    cfg_a = {"backend": "local_dir", "root_dir": str(tmp_path / "node-a"), "workspace_archive": "filestore", "profiles": {"dev": profile_cfg}}
+    cfg_a = {
+        "backend": "local_dir",
+        "root_dir": str(tmp_path / "node-a"),
+        "workspace_archive": "filestore",
+        "trust_local_exec": True,
+        "profiles": {"dev": profile_cfg},
+    }
     cfg_b = {**cfg_a, "root_dir": str(tmp_path / "node-b")}
 
     mgr_a = AgentSandboxManager(cfg_a, base_dir=tmp_path, threads=JsonDirThreadStore(shared_threads), file_store=LocalFileStore(shared_files), host_node="py-node-a")
@@ -128,13 +134,22 @@ def test_local_dir_isolation_path_jail_migration_and_deepagents_backend(tmp_path
 
         # DeepAgents SandboxBackendProtocol adapter works directly over AgentSandbox
         da_backend = AutoOrgSandboxBackend(sbx_a)
-        assert da_backend.write("src/app.py", "def add(a, b):\n    return a + b\n")["error"] is None
-        assert da_backend.edit("src/app.py", "a + b", "a + b + 1")["occurrences"] == 1
-        assert "a + b + 1" in da_backend.read("src/app.py")
-        assert any(m["path"] == "src/app.py" for m in da_backend.grep_raw("return a \\+ b \\+ 1"))
+        try:
+            from deepagents.backends.protocol import SandboxBackendProtocol
+            from deepagents.middleware.filesystem import supports_execution
+
+            assert isinstance(da_backend, SandboxBackendProtocol)
+            assert supports_execution(da_backend)
+        except ImportError:
+            pass
+        assert da_backend.write("/src/app.py", "def add(a, b):\n    return a + b\n").error is None
+        assert da_backend.edit("/src/app.py", "a + b", "a + b + 1").occurrences == 1
+        read_res = da_backend.read("/src/app.py")
+        assert read_res.file_data is not None and "a + b + 1" in read_res.file_data["content"]
+        assert any(m["path"] == "/src/app.py" for m in da_backend.grep_raw("return a \\+ b \\+ 1"))
         exec_out = da_backend.execute('printf "%s|%s" "$PY_SBX_TAG" "$PIP_TARGET"')
-        assert exec_out["exit_code"] == 0
-        assert "ok-42" in exec_out["output"] and ".aorg-tools" in exec_out["output"]
+        assert exec_out.exit_code == 0
+        assert "ok-42" in exec_out.output and ".aorg-tools" in exec_out.output
 
         # Snapshot on Node A -> migrate to Node B
         snap = sbx_a.snapshot()
@@ -178,7 +193,8 @@ def test_egress_proxy_and_identity_broker_zero_secret() -> None:
     os.environ[secret_env] = secret_val
     audits = []
     proxy = SandboxEgressProxy(on_audit=audits.append)
-    broker = SandboxIdentityBroker(on_audit=audits.append)
+    fail_closed_broker = SandboxIdentityBroker(on_audit=audits.append)
+    broker = SandboxIdentityBroker(on_audit=audits.append, allow_synthetic_for_tests=True)
     try:
         profile = {
             "egress": "proxy_only",
@@ -202,19 +218,26 @@ def test_egress_proxy_and_identity_broker_zero_secret() -> None:
             opener.open(f"http://127.0.0.1:{up_port}/v1/test", timeout=10)
         assert revoked.value.code == 407
 
-        # Identity broker (AWS + Azure + GCP + immediate revoke)
+        # Identity broker fails closed (503) by default when no upstream STS/IMDS/GCP endpoint or minter is configured
         id_cfg = {
             "aws_role_arn": "arn:aws:iam::123456789012:role/aorg-test",
             "azure_managed_identity_client_id": "22222222-3333-4444-5555-666666666666",
             "gcp_service_account": "sbx@proj.iam.gserviceaccount.com",
             "token_ttl_sec": 300,
         }
+        fc_tok = fail_closed_broker.register_lease("Coder", "t-fc", id_cfg)
+        fc_env = fail_closed_broker.build_sandbox_env(fc_tok, id_cfg, "127.0.0.1")
+        with pytest.raises(HTTPError) as fc_err:
+            urlopen(Request(fc_env["AWS_CONTAINER_CREDENTIALS_FULL_URI"], headers={"Authorization": fc_tok}), timeout=10)
+        assert fc_err.value.code == 503
+
+        # With explicit test minter enabled: AWS + Azure + GCP + immediate revoke
         id_tok = broker.register_lease("Coder", "t1", id_cfg)
         env = broker.build_sandbox_env(id_tok, id_cfg, "127.0.0.1")
         with urlopen(Request(env["AWS_CONTAINER_CREDENTIALS_FULL_URI"], headers={"Authorization": id_tok}), timeout=10) as r:
             assert json.loads(r.read())["AccessKeyId"].startswith("ASIA")
         with urlopen(Request(env["IDENTITY_ENDPOINT"], headers={"X-IDENTITY-HEADER": id_tok}), timeout=10) as r:
-            assert json.loads(r.read())["access_token"].startswith("aorg-az-")
+            assert json.loads(r.read())["access_token"].startswith("aorg-test-az-")
         broker.revoke_lease(id_tok)
         with pytest.raises(HTTPError) as id_rev:
             urlopen(Request(env["AWS_CONTAINER_CREDENTIALS_FULL_URI"], headers={"Authorization": id_tok}), timeout=10)
@@ -222,6 +245,7 @@ def test_egress_proxy_and_identity_broker_zero_secret() -> None:
     finally:
         os.environ.pop(secret_env, None)
         proxy.close()
+        fail_closed_broker.close()
         broker.close()
         upstream.shutdown()
         upstream.server_close()
@@ -504,3 +528,107 @@ sandbox_profile = "shared"
         assert sbx.read_file_text("from_dotnet.txt") == "written-by-dotnet-maf"
     finally:
         py_mgr.close()
+
+
+def test_pr152_review_regressions_fail_closed_aba_symlinks_org_scope_gateway_and_unified_audit(tmp_path: Path) -> None:
+    secret_env = "AORG_PY_PR152_SECRET"
+    os.environ[secret_env] = "py-secret-never-in-sandbox"
+    try:
+        profile = {
+            "workdir": "/workspace",
+            "egress": "deny_all",
+            "env": {secret_env: "leaked-via-profile-env-must-be-scrubbed"},
+            "credentials": [{"name": "gh", "hosts": ["api.github.com"], "header": "Authorization", "scheme": "Bearer", "secret_env": secret_env}],
+        }
+        # 1. Fail-closed local_dir exec under deny_all without trust_local_exec
+        u_cfg = {"backend": "local_dir", "root_dir": str(tmp_path / "untrusted"), "profiles": {"strict": profile}}
+        u_mgr = AgentSandboxManager(u_cfg, base_dir=tmp_path, threads=JsonDirThreadStore(tmp_path / "uth"), file_store=LocalFileStore(tmp_path / "ufs"))
+        try:
+            u_sbx, _, _, _ = u_mgr.acquire("Coder", "t-u", "strict", profile)
+            with pytest.raises(SandboxError):
+                u_sbx.exec("echo nope")
+        finally:
+            u_mgr.close()
+
+        # 2. Post-merge secret scrubbing + A -> B -> A migration + internal symlink & +x mode preservation + org_scope isolation
+        shared_th = tmp_path / "shared-th"
+        shared_fs = tmp_path / "shared-fs"
+        cfg_a = {"backend": "local_dir", "root_dir": str(tmp_path / "na"), "workspace_archive": "filestore", "trust_local_exec": True, "profiles": {"strict": profile}}
+        cfg_b = {**cfg_a, "root_dir": str(tmp_path / "nb")}
+        mgr_a = AgentSandboxManager(cfg_a, base_dir=tmp_path, threads=JsonDirThreadStore(shared_th), file_store=LocalFileStore(shared_fs), host_node="node-a", org_scope="OrgAlpha")
+        mgr_b = AgentSandboxManager(cfg_b, base_dir=tmp_path, threads=JsonDirThreadStore(shared_th), file_store=LocalFileStore(shared_fs), host_node="node-b", org_scope="OrgAlpha")
+        mgr_beta = AgentSandboxManager(cfg_a, base_dir=tmp_path, threads=JsonDirThreadStore(shared_th), file_store=LocalFileStore(shared_fs), host_node="node-a", org_scope="OrgBeta")
+        try:
+            sbx_a, lease_a, _, _ = mgr_a.acquire("Coder", "t-aba", "strict", profile)
+            env_out = sbx_a.exec(f'printf "%s" "${secret_env}"').stdout
+            assert "py-secret-never-in-sandbox" not in env_out
+            assert "leaked-via-profile-env" not in env_out
+
+            sbx_a.write_file_text("ver.txt", "gen-1-a")
+            sbx_a.write_file_text("bin/run.sh", "#!/bin/sh\necho ok\n")
+            os.chmod(Path(sbx_a.workdir) / "bin/run.sh", 0o755)
+            (Path(sbx_a.workdir) / "ver-link.txt").symlink_to("ver.txt")
+            sbx_a.snapshot()
+
+            # Node B hydrates -> sees internal symlink & +x bit, writes gen-2, snapshots
+            sbx_b, _, _, hydrated_b = mgr_b.acquire("Coder", "t-aba", "strict", profile)
+            assert hydrated_b
+            assert (Path(sbx_b.workdir) / "ver-link.txt").is_symlink()
+            assert os.readlink(Path(sbx_b.workdir) / "ver-link.txt") == "ver.txt"
+            assert (Path(sbx_b.workdir) / "bin/run.sh").stat().st_mode & 0o100
+            sbx_b.write_file_text("ver.txt", "gen-2-b")
+            sbx_b.write_file_text("from-b.txt", "new-file")
+            sbx_b.snapshot()
+
+            # Return to Node A (stale gen-1 on disk) -> reconciles to gen-2!
+            sbx_a2, _, _, hydrated_a2 = mgr_a.acquire("Coder", "t-aba", "strict", profile)
+            assert hydrated_a2
+            assert sbx_a2.read_file_text("ver.txt") == "gen-2-b"
+            assert sbx_a2.read_file_text("from-b.txt") == "new-file"
+
+            # OrgBeta is isolated from OrgAlpha
+            sbx_beta, lease_beta, _, _ = mgr_beta.acquire("Coder", "t-aba", "strict", profile)
+            assert lease_beta.sandbox_id != lease_a.sandbox_id
+            with pytest.raises(SandboxError):
+                sbx_beta.read_file_text("ver.txt")
+        finally:
+            mgr_a.close()
+            mgr_b.close()
+            mgr_beta.close()
+
+        # 3. Unified manager audit stream + HTTPS Credential Gateway + reserved 'lease' agent name
+        gw_profile = {
+            "egress": "proxy_only",
+            "allowed_hosts": ["api.github.com"],
+            "credentials": [{"name": "github", "hosts": ["api.github.com"], "header": "Authorization", "scheme": "Bearer", "secret_env": secret_env}],
+        }
+        gw_cfg = {"backend": "local_dir", "root_dir": str(tmp_path / "gw"), "trust_local_exec": True, "profiles": {"gw": gw_profile}}
+        gw_mgr = AgentSandboxManager(gw_cfg, base_dir=tmp_path, threads=JsonDirThreadStore(tmp_path / "gwth"), file_store=LocalFileStore(tmp_path / "gwfs"))
+        try:
+            gw_sbx, _, _, _ = gw_mgr.acquire("lease", "t-gw", "gw", gw_profile)
+            gw_url = gw_sbx.exec('printf "%s" "$AORG_CRED_GATEWAY_GITHUB"').stdout.strip()
+            gw_tok = gw_sbx.exec('printf "%s" "$AORG_CRED_GATEWAY_TOKEN"').stdout.strip()
+            assert "/_aorg_gateway/github" in gw_url and gw_tok
+
+            with pytest.raises(HTTPError) as bad_tok:
+                urlopen(Request(f"{gw_url}/user", headers={"X-Aorg-Proxy-Token": "wrong", "X-Aorg-Target-Host": "api.github.com"}), timeout=10)
+            assert bad_tok.value.code == 407
+
+            with pytest.raises(HTTPError) as bad_host:
+                urlopen(Request(f"{gw_url}/steal", headers={"X-Aorg-Proxy-Token": gw_tok, "X-Aorg-Target-Host": "evil.example.com"}), timeout=10)
+            assert bad_host.value.code == 403
+
+            assert any(e.kind == "egress_deny" for e in gw_mgr.get_audit_events("lease", "t-gw"))
+
+            # Cloud provider fail-closed egress check
+            aca_cfg = {"backend": "aca_sandbox", "endpoint": "http://127.0.0.1:9", "profiles": {"strict": profile}}
+            aca_mgr = AgentSandboxManager(aca_cfg, base_dir=tmp_path, threads=JsonDirThreadStore(tmp_path / "acath"))
+            try:
+                with pytest.raises(SandboxError):
+                    aca_mgr.acquire("CloudCoder", "t-aca", "strict", profile)
+            finally:
+                aca_mgr.close()
+        finally:
+            gw_mgr.close()
+    finally:
+        os.environ.pop(secret_env, None)

@@ -65,6 +65,9 @@ public sealed class SandboxEgressProxy : IAsyncDisposable
     public string BuildProxyUrl(string token, string? hostOverride = null)
         => $"http://aorg:{token}@{hostOverride ?? BindHost}:{Port}";
 
+    public string BuildGatewayUrl(string ruleName, string? hostOverride = null)
+        => $"http://{hostOverride ?? BindHost}:{Port}/_aorg_gateway/{Uri.EscapeDataString(ruleName)}";
+
     private async Task AcceptLoopAsync()
     {
         while (!_cts.IsCancellationRequested)
@@ -110,6 +113,12 @@ public sealed class SandboxEgressProxy : IAsyncDisposable
             if (string.Equals(req.Method, "CONNECT", StringComparison.OrdinalIgnoreCase))
             {
                 await HandleConnectAsync(stream, client, lease, req.Target, _cts.Token).ConfigureAwait(false);
+                return;
+            }
+
+            if (req.Target.StartsWith("/_aorg_gateway/", StringComparison.Ordinal))
+            {
+                await HandleCredentialGatewayAsync(stream, lease, req, _cts.Token).ConfigureAwait(false);
                 return;
             }
 
@@ -200,6 +209,56 @@ public sealed class SandboxEgressProxy : IAsyncDisposable
         await Task.WhenAll(c2u, u2c).ConfigureAwait(false);
     }
 
+    private async Task HandleCredentialGatewayAsync(NetworkStream clientStream, EgressProxyLease lease, ParsedProxyRequest req, CancellationToken ct)
+    {
+        // Route: /_aorg_gateway/<ruleName>[/<upstreamPath>[?query]]
+        var rest = req.Target["/_aorg_gateway/".Length..];
+        var slash = rest.IndexOf('/');
+        var ruleName = Uri.UnescapeDataString(slash >= 0 ? rest[..slash] : rest);
+        var upstreamPath = slash >= 0 ? rest[slash..] : "/";
+
+        var rule = lease.Profile.Credentials?.FirstOrDefault(c => string.Equals(c.Name, ruleName, StringComparison.OrdinalIgnoreCase));
+        if (rule is null)
+        {
+            EmitAudit("egress_deny", lease, $"Gateway denied unknown credential rule '{ruleName}'",
+                new Dictionary<string, string> { ["rule"] = ruleName, ["method"] = req.Method });
+            await WriteSimpleResponseAsync(clientStream, 403, "Forbidden",
+                $"Credential gateway rule '{ruleName}' is not authorized for this sandbox.", "", ct).ConfigureAwait(false);
+            return;
+        }
+
+        // Resolve target host (default rule.Hosts[0], or X-Aorg-Target-Host validated strictly against rule.Hosts)
+        var requestedHost = req.Headers.TryGetValue("X-Aorg-Target-Host", out var th) && !string.IsNullOrWhiteSpace(th)
+            ? th.Trim()
+            : rule.Hosts[0].Trim();
+        if (requestedHost.StartsWith("*.", StringComparison.Ordinal))
+        {
+            await WriteSimpleResponseAsync(clientStream, 400, "Bad Request",
+                "Wildcard credential rule requires an explicit X-Aorg-Target-Host header.", "", ct).ConfigureAwait(false);
+            return;
+        }
+        var targetScheme = req.Headers.TryGetValue("X-Aorg-Target-Scheme", out var ts) && string.Equals(ts.Trim(), "http", StringComparison.OrdinalIgnoreCase)
+            ? "http"
+            : "https";
+        if (!Uri.TryCreate($"{targetScheme}://{requestedHost}{upstreamPath}", UriKind.Absolute, out var targetUri))
+        {
+            await WriteSimpleResponseAsync(clientStream, 400, "Bad Request", $"Invalid gateway upstream URI for host '{requestedHost}'.", "", ct).ConfigureAwait(false);
+            return;
+        }
+
+        if (!rule.Hosts.Any(p => HostMatches(p, targetUri.Host, targetUri.Port)) || !IsHostAllowed(lease.Profile, targetUri.Host, targetUri.Port))
+        {
+            EmitAudit("egress_deny", lease, $"Gateway denied host '{targetUri.Host}:{targetUri.Port}' for rule '{rule.Name}'",
+                new Dictionary<string, string> { ["host"] = targetUri.Host, ["rule"] = rule.Name, ["method"] = req.Method });
+            await WriteSimpleResponseAsync(clientStream, 403, "Forbidden",
+                $"Host '{targetUri.Host}' is not permitted by credential rule '{rule.Name}'.", "", ct).ConfigureAwait(false);
+            return;
+        }
+
+        var gatewayReq = req with { Target = targetUri.ToString() };
+        await HandleHttpForwardAsync(clientStream, lease, gatewayReq, ct).ConfigureAwait(false);
+    }
+
     private async Task HandleHttpForwardAsync(NetworkStream clientStream, EgressProxyLease lease, ParsedProxyRequest req, CancellationToken ct)
     {
         if (!Uri.TryCreate(req.Target, UriKind.Absolute, out var targetUri)
@@ -229,6 +288,9 @@ public sealed class SandboxEgressProxy : IAsyncDisposable
                 || hk.Equals("Proxy-Connection", StringComparison.OrdinalIgnoreCase)
                 || hk.Equals("Connection", StringComparison.OrdinalIgnoreCase)
                 || hk.Equals("Transfer-Encoding", StringComparison.OrdinalIgnoreCase)
+                || hk.Equals("X-Aorg-Proxy-Token", StringComparison.OrdinalIgnoreCase)
+                || hk.Equals("X-Aorg-Target-Host", StringComparison.OrdinalIgnoreCase)
+                || hk.Equals("X-Aorg-Target-Scheme", StringComparison.OrdinalIgnoreCase)
                 || hk.Equals("Host", StringComparison.OrdinalIgnoreCase)
                 || hk.Equals("Content-Length", StringComparison.OrdinalIgnoreCase))
                 continue;
@@ -356,7 +418,13 @@ public sealed class SandboxEgressProxy : IAsyncDisposable
 
     private EgressProxyLease? Authenticate(Dictionary<string, string> headers)
     {
-        if (!headers.TryGetValue("Proxy-Authorization", out var raw) || string.IsNullOrWhiteSpace(raw))
+        if (headers.TryGetValue("X-Aorg-Proxy-Token", out var directTok) && !string.IsNullOrWhiteSpace(directTok))
+            return _leases.TryGetValue(directTok.Trim(), out var directLease) ? directLease : null;
+
+        var raw = headers.TryGetValue("Proxy-Authorization", out var pa) && !string.IsNullOrWhiteSpace(pa)
+            ? pa
+            : headers.TryGetValue("Authorization", out var auth) ? auth : null;
+        if (string.IsNullOrWhiteSpace(raw))
             return null;
         var parts = raw.Trim().Split(' ', 2, StringSplitOptions.RemoveEmptyEntries);
         if (parts.Length != 2) return null;

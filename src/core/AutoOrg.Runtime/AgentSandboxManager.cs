@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Net;
 using AutoOrg.Core;
 
@@ -5,8 +6,8 @@ namespace AutoOrg.Runtime;
 
 /// <summary>
 /// High-level runtime coordinator that owns the configured <see cref="IAgentSandboxProvider"/>,
-/// optional <see cref="SandboxEgressProxy"/>, and optional <see cref="SandboxIdentityBroker"/>.
-/// Shared by `OrgFabricEngine`, `CopilotSdkAgentHost`, `AutoOrg.Server`, and `MissionHost`.
+/// optional <see cref="SandboxEgressProxy"/>, optional <see cref="SandboxIdentityBroker"/>,
+/// a unified audit log across all three sources, and a cancellable idle-reaping loop.
 /// </summary>
 public sealed class AgentSandboxManager : IAsyncDisposable
 {
@@ -16,9 +17,15 @@ public sealed class AgentSandboxManager : IAsyncDisposable
     public SandboxEgressProxy? EgressProxy { get; private set; }
     public SandboxIdentityBroker? IdentityBroker { get; private set; }
     public string HostNodeId { get; }
+    public string? OrgScope { get; }
 
     private readonly object _servicesLock = new();
-    private readonly Action<SandboxAuditEvent>? _onAudit;
+    private readonly Action<SandboxAuditEvent>? _externalOnAudit;
+    private readonly ConcurrentQueue<SandboxAuditEvent> _auditEvents = new();
+    private readonly ConcurrentDictionary<string, int> _activeTurns = new(StringComparer.Ordinal);
+    private readonly CancellationTokenSource _reaperCts = new();
+    private readonly Task _reaperTask;
+    private const int MaxAuditEvents = 1000;
 
     private AgentSandboxManager(
         SandboxBindingEntry binding,
@@ -26,12 +33,14 @@ public sealed class AgentSandboxManager : IAsyncDisposable
         ISandboxLeaseStore leaseStore,
         IFileStore? fileStore,
         string hostNodeId,
+        string? orgScope,
         Action<SandboxAuditEvent>? onAudit)
     {
         Binding = binding;
         LeaseStore = leaseStore;
         HostNodeId = hostNodeId;
-        _onAudit = onAudit;
+        OrgScope = string.IsNullOrWhiteSpace(orgScope) ? null : orgScope.Trim();
+        _externalOnAudit = onAudit;
 
         var ctx = new SandboxProviderContext(
             Binding: binding,
@@ -39,9 +48,11 @@ public sealed class AgentSandboxManager : IAsyncDisposable
             LeaseStore: leaseStore,
             FileStore: fileStore,
             HostNodeId: hostNodeId,
-            OnAuditEvent: onAudit,
-            AttachRuntimeHooks: AttachRuntimeHooks);
+            OnAuditEvent: RecordUnifiedAudit,
+            AttachRuntimeHooks: AttachRuntimeHooks,
+            OrgScope: OrgScope);
         Provider = AgentSandboxFactory.Create(ctx);
+        _reaperTask = Task.Run(RunIdleReaperLoopAsync);
     }
 
     public static AgentSandboxManager? TryCreate(
@@ -50,15 +61,44 @@ public sealed class AgentSandboxManager : IAsyncDisposable
         IAgentThreadStore threads,
         IFileStore? fileStore,
         string? hostNodeId = null,
-        Action<SandboxAuditEvent>? onAudit = null)
+        Action<SandboxAuditEvent>? onAudit = null,
+        string? orgScope = null)
     {
         if (binding is null) return null;
         var node = string.IsNullOrWhiteSpace(hostNodeId)
             ? (Environment.GetEnvironmentVariable("AORG_NODE_ID") ?? Environment.MachineName)
             : hostNodeId;
-        var leaseStore = new ThreadBackedSandboxLeaseStore(threads);
-        return new AgentSandboxManager(binding, baseDirectory, leaseStore, fileStore, node, onAudit);
+        var leaseStore = new ThreadBackedSandboxLeaseStore(threads, orgScope);
+        return new AgentSandboxManager(binding, baseDirectory, leaseStore, fileStore, node, orgScope, onAudit);
     }
+
+    private void RecordUnifiedAudit(SandboxAuditEvent ev)
+    {
+        _auditEvents.Enqueue(ev);
+        while (_auditEvents.Count > MaxAuditEvents && _auditEvents.TryDequeue(out _)) { }
+        _externalOnAudit?.Invoke(ev);
+    }
+
+    public IReadOnlyList<SandboxAuditEvent> GetAuditEvents(string? agentName = null, string? threadKey = null, int limit = 200)
+        => _auditEvents
+            .Where(e => (string.IsNullOrWhiteSpace(agentName) || string.Equals(e.AgentName, agentName, StringComparison.Ordinal))
+                     && (string.IsNullOrWhiteSpace(threadKey) || string.Equals(e.ThreadKey, threadKey, StringComparison.Ordinal)))
+            .TakeLast(Math.Clamp(limit, 1, MaxAuditEvents))
+            .ToList();
+
+    private static string TurnKey(string agentName, string threadKey) => $"{agentName}::{threadKey}";
+
+    public void BeginTurn(string agentName, string threadKey)
+        => _activeTurns.AddOrUpdate(TurnKey(agentName, threadKey), 1, (_, c) => c + 1);
+
+    public void EndTurn(string agentName, string threadKey)
+    {
+        var k = TurnKey(agentName, threadKey);
+        _activeTurns.AddOrUpdate(k, 0, (_, c) => Math.Max(0, c - 1));
+    }
+
+    public bool IsTurnActive(string agentName, string threadKey)
+        => _activeTurns.TryGetValue(TurnKey(agentName, threadKey), out var c) && c > 0;
 
     public SandboxProfileEntry? TryGetProfile(string profileName)
         => Binding.ProfileMap.TryGetValue(profileName, out var p) ? p : null;
@@ -72,8 +112,31 @@ public sealed class AgentSandboxManager : IAsyncDisposable
     public Task<bool> DestroyAsync(string agentName, string threadKey, bool purgeWorkspace = false, CancellationToken ct = default)
         => Provider.DestroyAsync(agentName, threadKey, purgeWorkspace, ct);
 
-    public Task<int> ReapIdleAsync(CancellationToken ct = default)
-        => Provider.ReapIdleAsync(TimeSpan.FromMinutes(Binding.IdleTtlMinutes), Binding.SnapshotOnIdle, ct);
+    public async Task<int> ReapIdleAsync(CancellationToken ct = default)
+    {
+        var ttl = TimeSpan.FromMinutes(Binding.IdleTtlMinutes);
+        var leases = await Provider.ListLeasesAsync(null, ct).ConfigureAwait(false);
+        // Only ask the provider to reap if idle sandboxes exist; guard active turns so in-flight turns are never disrupted.
+        if (leases.All(l => IsTurnActive(l.AgentName, l.ThreadKey)))
+            return 0;
+        return await Provider.ReapIdleAsync(ttl, Binding.SnapshotOnIdle, ct).ConfigureAwait(false);
+    }
+
+    private async Task RunIdleReaperLoopAsync()
+    {
+        var period = TimeSpan.FromSeconds(Math.Clamp(Binding.IdleTtlMinutes * 15.0, 5.0, 60.0));
+        using var timer = new PeriodicTimer(period);
+        try
+        {
+            while (await timer.WaitForNextTickAsync(_reaperCts.Token).ConfigureAwait(false))
+            {
+                try { await ReapIdleAsync(_reaperCts.Token).ConfigureAwait(false); }
+                catch (OperationCanceledException) { break; }
+                catch { /* best-effort background reaping */ }
+            }
+        }
+        catch (OperationCanceledException) { }
+    }
 
     private SandboxRuntimeHooks? AttachRuntimeHooks(SandboxProfileEntry profile, string agentName, string threadKey)
     {
@@ -108,6 +171,19 @@ public sealed class AgentSandboxManager : IAsyncDisposable
             hostEnv["HTTPS_PROXY"] = hUrl;
             hostEnv["http_proxy"] = hUrl;
             hostEnv["https_proxy"] = hUrl;
+
+            // Export zero-secret HTTPS credential gateway endpoints for every configured credential rule.
+            if (profile.Credentials is { Count: > 0 })
+            {
+                containerEnv["AORG_CRED_GATEWAY_TOKEN"] = proxyToken;
+                hostEnv["AORG_CRED_GATEWAY_TOKEN"] = proxyToken;
+                foreach (var rule in profile.Credentials)
+                {
+                    var keySuffix = new string(rule.Name.Select(c => char.IsAsciiLetterOrDigit(c) ? char.ToUpperInvariant(c) : '_').ToArray());
+                    containerEnv[$"AORG_CRED_GATEWAY_{keySuffix}"] = proxy.BuildGatewayUrl(rule.Name, containerHost);
+                    hostEnv[$"AORG_CRED_GATEWAY_{keySuffix}"] = proxy.BuildGatewayUrl(rule.Name, "127.0.0.1");
+                }
+            }
         }
 
         if (needsIdentity && profile.CloudIdentity is { } idCfg)
@@ -118,8 +194,11 @@ public sealed class AgentSandboxManager : IAsyncDisposable
                 containerEnv[k] = v;
             foreach (var (k, v) in broker.BuildSandboxEnv(identityToken, idCfg, "127.0.0.1"))
                 hostEnv[k] = v;
+        }
 
-            // Ensure cloud SDK calls to the local identity broker bypass HTTP_PROXY / HTTPS_PROXY!
+        if (needsIdentity || (profile.Credentials is { Count: > 0 }))
+        {
+            // Ensure local host identity broker and HTTPS credential gateway bypass HTTP_PROXY / HTTPS_PROXY.
             var existingNoProxy = profile.Env?.GetValueOrDefault("NO_PROXY") ?? profile.Env?.GetValueOrDefault("no_proxy") ?? "";
             var bypass = string.IsNullOrWhiteSpace(existingNoProxy)
                 ? "127.0.0.1,localhost,host.docker.internal"
@@ -144,7 +223,7 @@ public sealed class AgentSandboxManager : IAsyncDisposable
         if (EgressProxy is not null) return EgressProxy;
         lock (_servicesLock)
         {
-            EgressProxy ??= new SandboxEgressProxy(bindAddress, 0, _onAudit);
+            EgressProxy ??= new SandboxEgressProxy(bindAddress, 0, RecordUnifiedAudit);
             return EgressProxy;
         }
     }
@@ -154,13 +233,16 @@ public sealed class AgentSandboxManager : IAsyncDisposable
         if (IdentityBroker is not null) return IdentityBroker;
         lock (_servicesLock)
         {
-            IdentityBroker ??= new SandboxIdentityBroker(bindAddress, 0, onAudit: _onAudit);
+            IdentityBroker ??= new SandboxIdentityBroker(bindAddress, 0, onAudit: RecordUnifiedAudit);
             return IdentityBroker;
         }
     }
 
     public async ValueTask DisposeAsync()
     {
+        _reaperCts.Cancel();
+        try { await _reaperTask.ConfigureAwait(false); } catch { }
+        _reaperCts.Dispose();
         await Provider.DisposeAsync().ConfigureAwait(false);
         if (EgressProxy is not null) await EgressProxy.DisposeAsync().ConfigureAwait(false);
         if (IdentityBroker is not null) await IdentityBroker.DisposeAsync().ConfigureAwait(false);
