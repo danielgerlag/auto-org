@@ -1,0 +1,77 @@
+name: Verification Dashboard (Examples)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'examples/**'
+      - 'src/core/**'
+      - 'src/verification-dashboard/**'
+      - 'actions/verify-dashboard/**'
+      - '.github/workflows/verify-dashboard.yml'
+  pull_request:
+    paths:
+      - 'examples/**'
+      - 'src/core/**'
+      - 'src/verification-dashboard/**'
+      - 'actions/verify-dashboard/**'
+      - '.github/workflows/verify-dashboard.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  security-events: write
+
+concurrency:
+  group: verify-dashboard-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  verify-examples:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - uses: actions/cache@v4
+        with:
+          path: ~/.nuget/packages
+          key: ${{ runner.os }}-nuget-net10-${{ hashFiles('**/*.csproj', '**/*.props', '**/*.targets', '**/NuGet.Config', '**/nuget.config', 'global.json') }}
+          restore-keys: ${{ runner.os }}-nuget-net10-
+
+      - name: Install Z3 SMT solver for unbounded & conservation proofs
+        run: sudo apt-get update && sudo apt-get install -y z3
+
+      - name: Build aorg CLI
+        run: dotnet build src/core/AutoOrg.Cli/AutoOrg.Cli.csproj -c Release --nologo
+
+      - name: Fetch locked remote skills for examples
+        run: |
+          dotnet run --no-build -c Release --project src/core/AutoOrg.Cli -- fetch examples/TutorialVideoStudio/video-studio.aorg
+
+      - name: Run Verification Dashboard across all examples
+        uses: ./actions/verify-dashboard
+        with:
+          paths: examples
+          aorg-bin: dotnet run --no-build -c Release --project src/core/AutoOrg.Cli --
+          dashboard-dir: verification-dashboard
+          sarif-file: verification-dashboard/results.sarif
+          upload-sarif: 'true'
+          expected-fail: |
+            **/bad-invariant-violation.aorg
+            **/bad-irreversible-return.aorg
+            **/bad-policy-violation.aorg
+            **/bad-syntax.aorg
+            **/*-fail.aorg
+            **/flawed-*.aorg
+
+      - name: Upload static Verification Dashboard artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: verification-dashboard
+          path: verification-dashboard
+          retention-days: 30

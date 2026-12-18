@@ -1,0 +1,218 @@
+name: 'auto-org Verification Dashboard'
+description: 'Verify .aorg specifications, emit SARIF 2.1.0 diagnostics, write a GitHub Job Summary, and generate a static Verification Dashboard.'
+branding:
+  icon: 'shield'
+  color: 'blue'
+
+inputs:
+  paths:
+    description: 'Space-separated paths or globs to verify (default: ".")'
+    required: false
+    default: '.'
+  exclude:
+    description: 'Newline-separated glob patterns to exclude'
+    required: false
+    default: ''
+  expected-fail:
+    description: 'Newline-separated glob patterns for pedagogical/negative specs expected to fail verification'
+    required: false
+    default: ''
+  backend:
+    description: 'Verification backend (bfs, tlc, apalache, z3, induction)'
+    required: false
+    default: 'bfs'
+  mutate:
+    description: 'Run mutation testing on passing specs ("true" or "false")'
+    required: false
+    default: 'false'
+  strict:
+    description: 'Fail if any non-expected-fail spec does not achieve strict_formal ("true" or "false")'
+    required: false
+    default: 'false'
+  fail-on-vacuity:
+    description: 'Fail on vacuous properties ("true" or "false")'
+    required: false
+    default: 'false'
+  allow-failures:
+    description: 'Exit 0 even if one or more specs fail ("true" or "false")'
+    required: false
+    default: 'false'
+  dashboard-dir:
+    description: 'Output directory for the static HTML dashboard (index.html, report.json, history.json)'
+    required: false
+    default: 'verification-dashboard'
+  sarif-file:
+    description: 'Output path for SARIF 2.1.0 results'
+    required: false
+    default: 'verification-dashboard/results.sarif'
+  upload-sarif:
+    description: 'Upload SARIF results to GitHub Code Scanning ("true" or "false")'
+    required: false
+    default: 'true'
+  write-summary:
+    description: 'Append the Markdown report to $GITHUB_STEP_SUMMARY ("true" or "false")'
+    required: false
+    default: 'true'
+  history-file:
+    description: 'Optional path to a rolling history.json file to read and update'
+    required: false
+    default: ''
+  aorg-version:
+    description: 'Release tag of aorg to download if aorg-bin is not provided and aorg is not on PATH (e.g. latest or v0.1.0-preview.4)'
+    required: false
+    default: 'latest'
+  aorg-bin:
+    description: 'Optional command or path to an existing aorg executable (e.g. "dotnet run --no-build --project src/core/AutoOrg.Cli --")'
+    required: false
+    default: ''
+
+outputs:
+  dashboard-dir:
+    description: 'Directory containing the generated static dashboard'
+    value: ${{ inputs.dashboard-dir }}
+  report-json:
+    description: 'Path to the generated report.json'
+    value: ${{ inputs.dashboard-dir }}/report.json
+  sarif-file:
+    description: 'Path to the generated SARIF 2.1.0 file'
+    value: ${{ inputs.sarif-file }}
+  summary-file:
+    description: 'Path to the generated Markdown summary'
+    value: ${{ inputs.dashboard-dir }}/summary.md
+  passed:
+    description: '"true" if the verification gate passed, otherwise "false"'
+    value: ${{ steps.run.outputs.passed }}
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Resolve aorg CLI
+      id: resolve
+      shell: bash
+      env:
+        AORG_BIN: ${{ inputs.aorg-bin }}
+        AORG_VERSION: ${{ inputs.aorg-version }}
+      run: |
+        if [ -n "$AORG_BIN" ]; then
+          echo "cmd=$AORG_BIN" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+        if command -v aorg >/dev/null 2>&1; then
+          echo "cmd=aorg" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+
+        OS=$(uname -s)
+        ARCH=$(uname -m)
+        case "$OS-$ARCH" in
+          Linux-x86_64)  RID="linux-x64" ;;
+          Linux-aarch64) RID="linux-arm64" ;;
+          Darwin-arm64)  RID="osx-arm64" ;;
+          Darwin-x86_64) RID="osx-x64" ;;
+          *) echo "::error::Unsupported runner platform: $OS-$ARCH"; exit 1 ;;
+        esac
+
+        INSTALL_DIR="${RUNNER_TEMP}/aorg-bin"
+        mkdir -p "$INSTALL_DIR"
+        if [ "$AORG_VERSION" = "latest" ]; then
+          URL="https://github.com/danielgerlag/auto-org/releases/latest/download/aorg-${RID}.tar.gz"
+        else
+          URL="https://github.com/danielgerlag/auto-org/releases/download/${AORG_VERSION}/aorg-${RID}.tar.gz"
+        fi
+        echo "Downloading aorg from $URL"
+        curl -fsSL "$URL" | tar -xz -C "$INSTALL_DIR"
+        chmod +x "$INSTALL_DIR/aorg"
+        echo "cmd=$INSTALL_DIR/aorg" >> "$GITHUB_OUTPUT"
+
+    - name: Run aorg report
+      id: run
+      shell: bash
+      env:
+        AORG_CMD: ${{ steps.resolve.outputs.cmd }}
+        INPUT_PATHS: ${{ inputs.paths }}
+        INPUT_EXCLUDE: ${{ inputs.exclude }}
+        INPUT_EXPECTED_FAIL: ${{ inputs.expected-fail }}
+        INPUT_BACKEND: ${{ inputs.backend }}
+        INPUT_MUTATE: ${{ inputs.mutate }}
+        INPUT_STRICT: ${{ inputs.strict }}
+        INPUT_FAIL_ON_VACUITY: ${{ inputs.fail-on-vacuity }}
+        INPUT_ALLOW_FAILURES: ${{ inputs.allow-failures }}
+        INPUT_DASHBOARD_DIR: ${{ inputs.dashboard-dir }}
+        INPUT_SARIF_FILE: ${{ inputs.sarif-file }}
+        INPUT_HISTORY_FILE: ${{ inputs.history-file }}
+        INPUT_WRITE_SUMMARY: ${{ inputs.write-summary }}
+      run: |
+        SUMMARY_FILE="${INPUT_DASHBOARD_DIR}/summary.md"
+        mkdir -p "$INPUT_DASHBOARD_DIR"
+
+        ARGS=(report)
+        # Split whitespace-separated paths
+        read -r -a PATH_LIST <<< "$INPUT_PATHS"
+        for p in "${PATH_LIST[@]}"; do
+          [ -n "$p" ] && ARGS+=("$p")
+        done
+
+        ARGS+=(--backend "$INPUT_BACKEND" --out "$INPUT_DASHBOARD_DIR" --sarif "$INPUT_SARIF_FILE" --markdown "$SUMMARY_FILE")
+
+        if [ -n "$INPUT_HISTORY_FILE" ]; then
+          ARGS+=(--history "$INPUT_HISTORY_FILE")
+        fi
+        if [ "$INPUT_MUTATE" = "true" ]; then
+          ARGS+=(--mutate)
+        fi
+        if [ "$INPUT_STRICT" = "true" ]; then
+          ARGS+=(--strict)
+        fi
+        if [ "$INPUT_FAIL_ON_VACUITY" = "true" ]; then
+          ARGS+=(--fail-on-vacuity)
+        fi
+        if [ "$INPUT_ALLOW_FAILURES" = "true" ]; then
+          ARGS+=(--allow-failures)
+        fi
+
+        while IFS= read -r pat; do
+          pat="${pat#"${pat%%[![:space:]]*}"}"
+          pat="${pat%"${pat##*[![:space:]]}"}"
+          if [ -n "$pat" ]; then
+            ARGS+=(--exclude "$pat")
+          fi
+        done <<< "$INPUT_EXCLUDE"
+
+        while IFS= read -r pat; do
+          pat="${pat#"${pat%%[![:space:]]*}"}"
+          pat="${pat%"${pat##*[![:space:]]}"}"
+          if [ -n "$pat" ]; then
+            ARGS+=(--expected-fail "$pat")
+          fi
+        done <<< "$INPUT_EXPECTED_FAIL"
+
+        set +e
+        # shellcheck disable=SC2086
+        $AORG_CMD "${ARGS[@]}"
+        RC=$?
+        set -e
+
+        if [ "$INPUT_WRITE_SUMMARY" = "true" ] && [ -f "$SUMMARY_FILE" ] && [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+          cat "$SUMMARY_FILE" >> "$GITHUB_STEP_SUMMARY"
+        fi
+
+        if [ -f "$INPUT_SARIF_FILE" ]; then
+          echo "sarif-exists=true" >> "$GITHUB_OUTPUT"
+        else
+          echo "sarif-exists=false" >> "$GITHUB_OUTPUT"
+        fi
+
+        if [ "$RC" -eq 0 ]; then
+          echo "passed=true" >> "$GITHUB_OUTPUT"
+        else
+          echo "passed=false" >> "$GITHUB_OUTPUT"
+        fi
+        exit "$RC"
+
+    - name: Upload SARIF to GitHub Code Scanning
+      if: always() && inputs.upload-sarif == 'true' && steps.run.outputs.sarif-exists == 'true'
+      uses: github/codeql-action/upload-sarif@v3
+      continue-on-error: true
+      with:
+        sarif_file: ${{ inputs.sarif-file }}
+        category: auto-org-verification

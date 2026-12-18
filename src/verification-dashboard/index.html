@@ -1,0 +1,890 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>auto-org Verification Dashboard</title>
+<style>
+  :root {
+    --bg: #080d18;
+    --surface: #0f172a;
+    --surface-2: #162033;
+    --border: #24324a;
+    --text: #e2e8f0;
+    --muted: #94a3b8;
+    --dim: #64748b;
+    --green: #34d399;
+    --green-bg: rgba(16, 185, 129, 0.14);
+    --blue: #38bdf8;
+    --blue-bg: rgba(56, 189, 248, 0.14);
+    --amber: #fbbf24;
+    --amber-bg: rgba(251, 191, 36, 0.14);
+    --red: #f87171;
+    --red-bg: rgba(248, 113, 113, 0.15);
+    --purple: #c084fc;
+    --purple-bg: rgba(192, 132, 252, 0.14);
+    --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: var(--sans);
+    font-size: 14px;
+    line-height: 1.45;
+  }
+  a { color: var(--blue); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  code { font-family: var(--mono); font-size: 0.9em; }
+
+  header {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 16px 24px;
+    border-bottom: 1px solid var(--border);
+    background: linear-gradient(180deg, #0d1526 0%, var(--bg) 100%);
+  }
+  .brand { display: flex; align-items: center; gap: 12px; }
+  .brand-mark {
+    width: 34px; height: 34px; border-radius: 8px;
+    background: linear-gradient(135deg, #0ea5e9, #10b981);
+    display: grid; place-items: center; font-weight: 800; color: #04101f; font-size: 15px;
+  }
+  .brand h1 { margin: 0; font-size: 18px; letter-spacing: -0.01em; }
+  .brand .sub { font-size: 12px; color: var(--muted); }
+  .meta-chips { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  .chip {
+    display: inline-flex; align-items: center; gap: 6px;
+    padding: 4px 10px; border-radius: 999px;
+    background: var(--surface); border: 1px solid var(--border);
+    color: var(--muted); font-size: 12px; font-family: var(--mono);
+  }
+  .chip strong { color: var(--text); font-weight: 600; }
+
+  main { max-width: 1560px; margin: 0 auto; padding: 20px 24px 40px; }
+
+  .kpis {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+    gap: 12px;
+    margin-bottom: 18px;
+  }
+  .kpi {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 12px 14px;
+  }
+  .kpi .label { font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); }
+  .kpi .val { font-size: 24px; font-weight: 700; margin-top: 4px; font-variant-numeric: tabular-nums; }
+  .kpi .hint { font-size: 11px; color: var(--dim); margin-top: 2px; }
+  .c-green { color: var(--green); }
+  .c-blue { color: var(--blue); }
+  .c-amber { color: var(--amber); }
+  .c-red { color: var(--red); }
+
+  .history-card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 12px 16px;
+    margin-bottom: 18px;
+  }
+  .history-card .head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; }
+  .history-card h3 { margin: 0; font-size: 13px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.05em; }
+  .history-bars { display: flex; align-items: flex-end; gap: 4px; height: 54px; overflow-x: auto; padding-top: 4px; }
+  .hbar {
+    min-width: 14px; flex: 1; max-width: 28px;
+    display: flex; flex-direction: column-reverse;
+    border-radius: 3px; overflow: hidden; cursor: pointer;
+    background: var(--surface-2); height: 100%;
+  }
+  .hbar span { display: block; width: 100%; }
+
+  .toolbar {
+    display: flex; flex-wrap: wrap; gap: 10px; align-items: center; justify-content: space-between;
+    margin-bottom: 14px;
+  }
+  .filters { display: flex; flex-wrap: wrap; gap: 6px; }
+  .pill {
+    border: 1px solid var(--border); background: var(--surface); color: var(--muted);
+    padding: 6px 11px; border-radius: 999px; font-size: 12px; cursor: pointer;
+    transition: all 0.12s ease;
+  }
+  .pill:hover { border-color: var(--blue); color: var(--text); }
+  .pill.active { background: var(--blue-bg); border-color: var(--blue); color: var(--blue); font-weight: 600; }
+  .controls { display: flex; gap: 8px; align-items: center; }
+  input[type="search"], select {
+    background: var(--surface); border: 1px solid var(--border); color: var(--text);
+    border-radius: 8px; padding: 6px 10px; font-size: 13px; outline: none;
+  }
+  input[type="search"]:focus, select:focus { border-color: var(--blue); }
+
+  .workspace {
+    display: grid;
+    grid-template-columns: minmax(320px, 430px) 1fr;
+    gap: 16px;
+    align-items: start;
+  }
+  @media (max-width: 1024px) {
+    .workspace { grid-template-columns: 1fr; }
+  }
+
+  .spec-list {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    max-height: calc(100vh - 240px);
+    overflow-y: auto;
+  }
+  .spec-row {
+    width: 100%;
+    display: block;
+    text-align: left;
+    background: transparent;
+    border: none;
+    border-bottom: 1px solid var(--border);
+    font: inherit;
+    color: inherit;
+    padding: 11px 14px;
+    cursor: pointer;
+    transition: background 0.1s ease;
+  }
+  .spec-row:last-child { border-bottom: none; }
+  .spec-row:hover { background: var(--surface-2); }
+  .spec-row:focus-visible { outline: 2px solid var(--blue); outline-offset: -2px; }
+  .spec-row.selected { background: rgba(56, 189, 248, 0.1); border-left: 3px solid var(--blue); padding-left: 11px; }
+  .spec-row-top { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+  .spec-name { font-weight: 600; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .spec-path { font-family: var(--mono); font-size: 11px; color: var(--muted); margin-top: 2px; word-break: break-all; }
+  .spec-mini { display: flex; gap: 10px; margin-top: 6px; font-size: 11px; color: var(--dim); font-family: var(--mono); }
+
+  .badge {
+    display: inline-flex; align-items: center; gap: 4px;
+    padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 600;
+    font-family: var(--mono); white-space: nowrap;
+  }
+  .b-strict { background: var(--green-bg); color: var(--green); border: 1px solid rgba(52,211,153,0.35); }
+  .b-dev { background: var(--blue-bg); color: var(--blue); border: 1px solid rgba(56,189,248,0.35); }
+  .b-expfail { background: var(--amber-bg); color: var(--amber); border: 1px solid rgba(251,191,36,0.35); }
+  .b-fail { background: var(--red-bg); color: var(--red); border: 1px solid rgba(248,113,113,0.4); }
+  .b-lib { background: rgba(148,163,184,0.12); color: var(--muted); border: 1px solid var(--border); }
+  .b-purple { background: var(--purple-bg); color: var(--purple); border: 1px solid rgba(192,132,252,0.35); }
+
+  .inspector {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    overflow: hidden;
+  }
+  .insp-head {
+    padding: 16px 18px;
+    border-bottom: 1px solid var(--border);
+    display: flex; flex-wrap: wrap; justify-content: space-between; align-items: flex-start; gap: 12px;
+  }
+  .insp-title { margin: 0; font-size: 18px; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .insp-sub { font-family: var(--mono); font-size: 12px; color: var(--muted); margin-top: 4px; }
+  .hashes { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+  .hash-chip {
+    font-family: var(--mono); font-size: 11px; color: var(--muted);
+    background: var(--surface-2); border: 1px solid var(--border);
+    padding: 2px 7px; border-radius: 6px;
+  }
+
+  .tabs {
+    display: flex; gap: 2px; padding: 0 14px;
+    border-bottom: 1px solid var(--border); background: #0c1322;
+    overflow-x: auto;
+  }
+  .tab {
+    background: transparent; border: none; color: var(--muted);
+    padding: 10px 14px; font-size: 13px; font-weight: 500; cursor: pointer;
+    border-bottom: 2px solid transparent; white-space: nowrap;
+  }
+  .tab:hover { color: var(--text); }
+  .tab.active { color: var(--blue); border-bottom-color: var(--blue); }
+  .insp-body { padding: 16px 18px; }
+
+  .section-title {
+    font-size: 12px; text-transform: uppercase; letter-spacing: 0.06em;
+    color: var(--muted); margin: 16px 0 8px; font-weight: 600;
+  }
+  .section-title:first-child { margin-top: 0; }
+
+  .alert {
+    padding: 10px 12px; border-radius: 8px; margin-bottom: 12px;
+    font-size: 13px; border: 1px solid;
+  }
+  .alert-red { background: var(--red-bg); border-color: rgba(248,113,113,0.4); color: #fecaca; }
+  .alert-amber { background: var(--amber-bg); border-color: rgba(251,191,36,0.35); color: #fde68a; }
+  .alert-green { background: var(--green-bg); border-color: rgba(52,211,153,0.35); color: #a7f3d0; }
+
+  .topo-wrap {
+    background: #060a13;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    overflow: hidden;
+    position: relative;
+  }
+  .topo-svg { width: 100%; height: 340px; display: block; }
+  .topo-legend {
+    display: flex; flex-wrap: wrap; gap: 10px; padding: 8px 12px;
+    border-top: 1px solid var(--border); background: #0a101d; font-size: 11px; color: var(--muted);
+  }
+  .legend-dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 4px; vertical-align: middle; }
+
+  table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+  th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border); vertical-align: top; }
+  th { color: var(--muted); font-weight: 600; font-size: 11px; text-transform: uppercase; letter-spacing: 0.04em; background: #0c1322; }
+  tr:last-child td { border-bottom: none; }
+  .tbl-wrap { border: 1px solid var(--border); border-radius: 8px; overflow-x: auto; }
+
+  .meters { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 10px; }
+  .meter { background: var(--surface-2); border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; }
+  .meter-head { display: flex; justify-content: space-between; font-size: 12px; color: var(--muted); }
+  .meter-bar { height: 6px; background: #0b1120; border-radius: 999px; margin-top: 6px; overflow: hidden; }
+  .meter-fill { height: 100%; background: var(--blue); border-radius: 999px; }
+
+  .cx-controls {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
+    padding: 10px 12px; background: var(--surface-2); border: 1px solid var(--border);
+    border-radius: 8px; margin-bottom: 12px;
+  }
+  .btn {
+    background: var(--surface); border: 1px solid var(--border); color: var(--text);
+    padding: 5px 10px; border-radius: 6px; font-size: 12px; cursor: pointer;
+  }
+  .btn:hover { border-color: var(--blue); color: var(--blue); }
+  .btn:disabled { opacity: 0.4; cursor: not-allowed; }
+  .cx-steps { display: flex; flex-direction: column; gap: 8px; }
+  .cx-step {
+    border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px;
+    background: #0b1220; cursor: pointer;
+  }
+  .cx-step.active { border-color: var(--amber); background: rgba(251, 191, 36, 0.08); }
+  .cx-step-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+  .cx-guard { font-family: var(--mono); font-size: 11.5px; margin-top: 4px; padding-left: 12px; }
+  .cx-change { font-family: var(--mono); font-size: 11.5px; margin-top: 3px; padding-left: 12px; }
+  .chg-add { color: var(--green); }
+  .chg-rem { color: var(--red); }
+  .chg-mod { color: var(--amber); }
+
+  .empty { padding: 36px; text-align: center; color: var(--muted); }
+  ul.clean { margin: 4px 0 0; padding-left: 18px; }
+  ul.clean li { margin-bottom: 3px; }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <div class="brand-mark">AO</div>
+    <div>
+      <h1>auto-org Verification Dashboard</h1>
+      <div class="sub">Formal verification, unbounded proofs, mutation coverage &amp; counterexamples</div>
+    </div>
+  </div>
+  <div class="meta-chips" id="meta-chips"></div>
+</header>
+
+<main>
+  <section class="kpis" id="kpis"></section>
+  <section class="history-card" id="history-card" style="display:none"></section>
+
+  <section class="toolbar">
+    <div class="filters" id="filters"></div>
+    <div class="controls">
+      <input type="search" id="search" placeholder="Search org, path, property..." />
+      <select id="sort">
+        <option value="status">Sort: Status</option>
+        <option value="path">Sort: Path</option>
+        <option value="states">Sort: States explored</option>
+        <option value="time">Sort: Duration</option>
+      </select>
+    </div>
+  </section>
+
+  <section class="workspace">
+    <div class="spec-list" id="spec-list"></div>
+    <div class="inspector" id="inspector"><div class="empty">Select a specification to inspect verification evidence.</div></div>
+  </section>
+</main>
+
+<script id="aorg-report-data" type="application/json">/*__AORG_REPORT_JSON__*/</script>
+<script id="aorg-history-data" type="application/json">/*__AORG_HISTORY_JSON__*/</script>
+<script>
+(() => {
+  const NODE_COLORS = {
+    external: '#94a3b8',
+    judge: '#c084fc',
+    decision: '#38bdf8',
+    actor: '#34d399',
+    agent: '#f59e0b',
+    tool: '#fb7185',
+    memory: '#818cf8',
+    role: '#2dd4bf'
+  };
+
+  let REPORT = null;
+  let HISTORY = [];
+  let filterStatus = 'all';
+  let searchQuery = '';
+  let sortMode = 'status';
+  let selectedPath = null;
+  let activeTab = 'overview';
+  let cxStepIdx = 0;
+  let cxTimer = null;
+
+  function esc(s) {
+    return String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  }
+
+  function statusOrder(s) {
+    return { failed: 0, unexpected_pass: 0, expected_fail: 1, strict_formal: 2, dev_bfs: 3, library: 4 }[s] ?? 5;
+  }
+
+  function statusBadge(s) {
+    switch (s) {
+      case 'strict_formal': return '<span class="badge b-strict">strict_formal</span>';
+      case 'dev_bfs': return '<span class="badge b-dev">dev_bfs</span>';
+      case 'expected_fail': return '<span class="badge b-expfail">expected_fail</span>';
+      case 'library': return '<span class="badge b-lib">library</span>';
+      case 'unexpected_pass': return '<span class="badge b-fail">unexpected_pass</span>';
+      default: return '<span class="badge b-fail">failed</span>';
+    }
+  }
+
+  function githubBlobUrl(file, line) {
+    const repo = REPORT?.repository?.name;
+    const ref = REPORT?.repository?.commit || REPORT?.repository?.branch || 'main';
+    if (!repo || !file) return null;
+    const base = `https://github.com/${repo}/blob/${encodeURIComponent(ref)}/${encodeURI(file.replace(/^\/+/, ''))}`;
+    return line ? `${base}#L${line}` : base;
+  }
+
+  function linkFile(file, line) {
+    if (!file) return '';
+    const label = line ? `${file}:${line}` : file;
+    const url = githubBlobUrl(file, line);
+    return url ? `<a href="${esc(url)}" target="_blank" rel="noopener"><code>${esc(label)}</code></a>` : `<code>${esc(label)}</code>`;
+  }
+
+  async function loadData() {
+    try {
+      const res = await fetch('./report.json', { cache: 'no-store' });
+      if (res.ok) REPORT = await res.json();
+    } catch {}
+    if (!REPORT) {
+      const el = document.getElementById('aorg-report-data');
+      if (el && el.textContent && !el.textContent.includes('__AORG_REPORT_JSON__')) {
+        REPORT = JSON.parse(el.textContent);
+      }
+    }
+    try {
+      const res = await fetch('./history.json', { cache: 'no-store' });
+      if (res.ok) HISTORY = await res.json();
+    } catch {}
+    if (!HISTORY.length) {
+      const el = document.getElementById('aorg-history-data');
+      if (el && el.textContent && !el.textContent.includes('__AORG_HISTORY_JSON__')) {
+        try { HISTORY = JSON.parse(el.textContent); } catch {}
+      }
+    }
+    if (!REPORT) {
+      document.getElementById('inspector').innerHTML = '<div class="empty">No report.json found. Run <code>aorg report --out &lt;dir&gt;</code>.</div>';
+      return;
+    }
+    renderHeader();
+    renderKpis();
+    renderHistory();
+    renderFilters();
+    const list = filteredSpecs();
+    if (list.length) selectSpec(list[0].path);
+    else renderList();
+  }
+
+  function renderHeader() {
+    const r = REPORT.repository || {};
+    const v = REPORT.verifier || {};
+    const chips = [];
+    if (r.name) chips.push(`<span class="chip">repo <a href="https://github.com/${esc(r.name)}" target="_blank" rel="noopener"><strong>${esc(r.name)}</strong></a></span>`);
+    if (r.branch) chips.push(`<span class="chip">branch <strong>${esc(r.branch)}</strong></span>`);
+    if (r.commit) {
+      const short = r.commit.slice(0, 8);
+      const html = r.name ? `<a href="https://github.com/${esc(r.name)}/commit/${esc(r.commit)}" target="_blank" rel="noopener"><strong>${esc(short)}</strong></a>` : `<strong>${esc(short)}</strong>`;
+      chips.push(`<span class="chip">commit ${html}</span>`);
+    }
+    if (r.runUrl) chips.push(`<span class="chip"><a href="${esc(r.runUrl)}" target="_blank" rel="noopener">CI Run &nearr;</a></span>`);
+    if (v.version) chips.push(`<span class="chip">aorg <strong>${esc(v.version.split('+')[0])}</strong> (${esc(v.backend || 'bfs')})</span>`);
+    if (REPORT.generatedAt) chips.push(`<span class="chip">${esc(new Date(REPORT.generatedAt).toLocaleString())}</span>`);
+    document.getElementById('meta-chips').innerHTML = chips.join('');
+  }
+
+  function renderKpis() {
+    const s = REPORT.summary;
+    const cards = [
+      { label: 'Total Specs', val: s.totalSpecs, cls: '', hint: `${s.elapsedMs}ms total` },
+      { label: 'Strict Formal', val: s.strictFormal, cls: 'c-green', hint: 'exhaustive & non-vacuous' },
+      { label: 'Dev BFS', val: s.devBfs, cls: 'c-blue', hint: 'verified with blockers' },
+      { label: 'Expected Fail', val: s.expectedFail, cls: 'c-amber', hint: 'pedagogical / negative specs' },
+      { label: 'Failed', val: s.failed, cls: s.failed > 0 ? 'c-red' : 'c-green', hint: s.failed === 0 ? 'CI gate passing' : 'CI gate failing' },
+      { label: 'Properties Proved', val: `${s.propertiesProved}/${s.propertiesChecked}`, cls: 'c-green', hint: 'invariants, temporal, decisions' },
+      { label: 'States Explored', val: (s.statesExplored || 0).toLocaleString(), cls: '', hint: `${(s.transitionsExplored || 0).toLocaleString()} transitions` },
+      { label: 'Avg Mutation Score', val: s.averageMutationScore != null ? `${s.averageMutationScore}%` : '—', cls: s.averageMutationScore >= 80 ? 'c-green' : '', hint: REPORT.verifier?.mutationEnabled ? 'mutation enabled' : 'run with --mutate' }
+    ];
+    document.getElementById('kpis').innerHTML = cards.map(c => `
+      <div class="kpi">
+        <div class="label">${esc(c.label)}</div>
+        <div class="val ${c.cls}">${esc(c.val)}</div>
+        <div class="hint">${esc(c.hint)}</div>
+      </div>`).join('');
+  }
+
+  function renderHistory() {
+    const card = document.getElementById('history-card');
+    if (!HISTORY || HISTORY.length < 2) { card.style.display = 'none'; return; }
+    card.style.display = '';
+    const maxSpecs = Math.max(1, ...HISTORY.map(h => h.totalSpecs || 1));
+    const bars = HISTORY.map(h => {
+      const tot = Math.max(1, h.totalSpecs || 1);
+      const pStrict = (100 * (h.strictFormal || 0)) / maxSpecs;
+      const pDev = (100 * (h.devBfs || 0)) / maxSpecs;
+      const pExp = (100 * (h.expectedFail || 0)) / maxSpecs;
+      const pFail = (100 * (h.failed || 0)) / maxSpecs;
+      const tip = `${(h.commit || '').slice(0, 8)} (${new Date(h.generatedAt).toLocaleDateString()}): ${h.strictFormal} strict, ${h.devBfs} dev, ${h.expectedFail} exp-fail, ${h.failed} failed`;
+      return `<div class="hbar" title="${esc(tip)}">
+        <span style="height:${pStrict}%;background:var(--green)"></span>
+        <span style="height:${pDev}%;background:var(--blue)"></span>
+        <span style="height:${pExp}%;background:var(--amber)"></span>
+        <span style="height:${pFail}%;background:var(--red)"></span>
+      </div>`;
+    }).join('');
+    card.innerHTML = `<div class="head"><h3>Verification History (${HISTORY.length} runs)</h3><span style="font-size:11px;color:var(--dim)">green=strict · blue=dev · amber=expected-fail · red=failed</span></div><div class="history-bars">${bars}</div>`;
+  }
+
+  function renderFilters() {
+    const s = REPORT.summary;
+    const defs = [
+      ['all', `All (${s.totalSpecs})`],
+      ['strict_formal', `Strict Formal (${s.strictFormal})`],
+      ['dev_bfs', `Dev BFS (${s.devBfs})`],
+      ['expected_fail', `Expected Fail (${s.expectedFail})`],
+      ['failed', `Failed (${s.failed})`]
+    ];
+    if (s.libraries > 0) defs.push(['library', `Libraries (${s.libraries})`]);
+    document.getElementById('filters').innerHTML = defs.map(([k, label]) =>
+      `<button class="pill ${filterStatus === k ? 'active' : ''}" data-filter="${k}">${esc(label)}</button>`
+    ).join('');
+    document.querySelectorAll('.pill[data-filter]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        filterStatus = btn.dataset.filter;
+        renderFilters();
+        renderList();
+      });
+    });
+  }
+
+  function filteredSpecs() {
+    const q = searchQuery.trim().toLowerCase();
+    return (REPORT.specs || [])
+      .filter(e => {
+        if (filterStatus === 'failed') {
+          if (e.status !== 'failed' && e.status !== 'unexpected_pass') return false;
+        } else if (filterStatus !== 'all' && e.status !== filterStatus) {
+          return false;
+        }
+        if (!q) return true;
+        return (e.path || '').toLowerCase().includes(q)
+          || (e.orgName || '').toLowerCase().includes(q)
+          || (e.properties || []).some(p => (p.name || '').toLowerCase().includes(q));
+      })
+      .sort((a, b) => {
+        if (sortMode === 'path') return a.path.localeCompare(b.path);
+        if (sortMode === 'states') return (b.coverage?.exploredStates || 0) - (a.coverage?.exploredStates || 0);
+        if (sortMode === 'time') return (b.elapsedMs || 0) - (a.elapsedMs || 0);
+        const d = statusOrder(a.status) - statusOrder(b.status);
+        return d !== 0 ? d : a.path.localeCompare(b.path);
+      });
+  }
+
+  function renderList(restoreFocusPath) {
+    const specs = filteredSpecs();
+    const el = document.getElementById('spec-list');
+    if (!specs.length) {
+      el.innerHTML = '<div class="empty">No specs match this filter.</div>';
+      return;
+    }
+    el.innerHTML = specs.map(e => {
+      const props = e.coverage ? `${e.coverage.propertiesProved}/${e.coverage.propertiesChecked} props` : e.stage;
+      const states = e.coverage ? `${e.coverage.exploredStates.toLocaleString()} states` : '';
+      const mut = e.mutation?.score != null ? `mut ${e.mutation.score}%` : '';
+      const isSelected = e.path === selectedPath;
+      return `<button type="button" class="spec-row ${isSelected ? 'selected' : ''}" data-path="${esc(e.path)}" aria-pressed="${isSelected ? 'true' : 'false'}">
+        <div class="spec-row-top">
+          <div class="spec-name">${esc(e.orgName || e.path.split('/').pop())}</div>
+          ${statusBadge(e.status)}
+        </div>
+        <div class="spec-path">${esc(e.path)}</div>
+        <div class="spec-mini">
+          <span>${esc(props)}</span>
+          ${states ? `<span>${esc(states)}</span>` : ''}
+          ${mut ? `<span>${esc(mut)}</span>` : ''}
+          <span>${e.elapsedMs}ms</span>
+        </div>
+      </button>`;
+    }).join('');
+    el.querySelectorAll('.spec-row').forEach(row => {
+      row.addEventListener('click', () => selectSpec(row.dataset.path, true));
+    });
+    if (restoreFocusPath) {
+      const focused = Array.from(el.querySelectorAll('.spec-row')).find(r => r.dataset.path === restoreFocusPath);
+      if (focused) focused.focus();
+    }
+  }
+
+  function stopPlayback() {
+    if (cxTimer) { clearInterval(cxTimer); cxTimer = null; }
+  }
+
+  function selectSpec(path, keepFocus = false) {
+    stopPlayback();
+    selectedPath = path;
+    cxStepIdx = 0;
+    const spec = (REPORT.specs || []).find(s => s.path === path);
+    activeTab = spec?.counterexample ? 'counterexample' : 'overview';
+    renderList(keepFocus ? path : null);
+    renderInspector(spec);
+  }
+
+  function normalizePrincipal(p) {
+    if (!p) return null;
+    let s = String(p).trim();
+    const colonIdx = s.indexOf(':');
+    if (colonIdx !== -1) s = s.slice(colonIdx + 1);
+    const bracketIdx = s.indexOf('[');
+    if (bracketIdx !== -1) s = s.slice(0, bracketIdx);
+    return s.trim() || null;
+  }
+
+  function renderTopologySvg(topo, highlightPrincipal) {
+    if (!topo || !topo.nodes || !topo.nodes.length) {
+      return '<div class="empty">No topology graph available for this specification.</div>';
+    }
+    const nodesById = new Map(topo.nodes.map(n => [n.id, n]));
+    const xs = topo.nodes.map(n => n.x);
+    const ys = topo.nodes.map(n => n.y);
+    const minX = Math.min(...xs) - 110, maxX = Math.max(...xs) + 110;
+    const minY = Math.min(...ys) - 70, maxY = Math.max(...ys) + 70;
+    const vbW = Math.max(600, maxX - minX);
+    const vbH = Math.max(300, maxY - minY);
+
+    const edgesSvg = (topo.edges || []).map(ed => {
+      const s = nodesById.get(ed.source);
+      const t = nodesById.get(ed.target);
+      if (!s || !t) return '';
+      const mx = (s.x + t.x) / 2;
+      const my = (s.y + t.y) / 2 - (s.id === t.id ? 45 : 14);
+      const d = s.id === t.id
+        ? `M ${s.x - 20} ${s.y - 22} C ${s.x - 50} ${s.y - 70}, ${s.x + 50} ${s.y - 70}, ${s.x + 20} ${s.y - 22}`
+        : `M ${s.x} ${s.y} Q ${mx} ${my} ${t.x} ${t.y}`;
+      return `<g>
+        <path d="${d}" fill="none" stroke="#334155" stroke-width="1.6" marker-end="url(#arrow)" />
+        <text x="${mx}" y="${my - 3}" text-anchor="middle" fill="#64748b" font-size="10" font-family="ui-monospace,monospace">${esc(ed.label || '')}</text>
+      </g>`;
+    }).join('');
+
+    const targetNode = normalizePrincipal(highlightPrincipal);
+    const nodesSvg = topo.nodes.map(n => {
+      const col = NODE_COLORS[n.kind] || '#94a3b8';
+      const active = Boolean(highlightPrincipal && (
+        n.id === highlightPrincipal ||
+        n.id === targetNode ||
+        highlightPrincipal.startsWith(n.id + '[') ||
+        highlightPrincipal.startsWith(n.id + ':')
+      ));
+      const strokeW = active ? 3.5 : 1.6;
+      const glow = active ? 'filter="url(#glow)"' : '';
+      return `<g transform="translate(${n.x}, ${n.y})" ${glow}>
+        <rect x="-68" y="-23" width="136" height="46" rx="8" fill="#0f172a" stroke="${active ? '#fbbf24' : col}" stroke-width="${strokeW}" />
+        <text x="0" y="-4" text-anchor="middle" fill="#f1f5f9" font-size="12" font-weight="600">${esc(n.label)}</text>
+        <text x="0" y="12" text-anchor="middle" fill="${col}" font-size="10" font-family="ui-monospace,monospace">${esc(n.kind)}</text>
+      </g>`;
+    }).join('');
+
+    const legend = Object.entries(NODE_COLORS).map(([k, c]) =>
+      `<span><span class="legend-dot" style="background:${c}"></span>${esc(k)}</span>`
+    ).join('');
+
+    return `<div class="topo-wrap">
+      <svg class="topo-svg" viewBox="${minX} ${minY} ${vbW} ${vbH}" preserveAspectRatio="xMidYMid meet">
+        <defs>
+          <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="#475569" />
+          </marker>
+          <filter id="glow" x="-30%" y="-30%" width="160%" height="160%">
+            <feDropShadow dx="0" dy="0" stdDeviation="5" flood-color="#fbbf24" flood-opacity="0.8" />
+          </filter>
+        </defs>
+        ${edgesSvg}
+        ${nodesSvg}
+      </svg>
+      <div class="topo-legend">${legend}</div>
+    </div>`;
+  }
+
+  function renderInspector(spec) {
+    const el = document.getElementById('inspector');
+    if (!spec) { el.innerHTML = '<div class="empty">Select a specification.</div>'; return; }
+
+    const hashes = [];
+    if (spec.contractSha256) hashes.push(`<span class="hash-chip">contract: ${esc(spec.contractSha256.slice(0, 12))}</span>`);
+    if (spec.lawSha256) hashes.push(`<span class="hash-chip">law: ${esc(spec.lawSha256.slice(0, 12))}</span>`);
+    if (spec.irSha256) hashes.push(`<span class="hash-chip">ir: ${esc(spec.irSha256.slice(0, 12))}</span>`);
+
+    const tabs = [
+      ['overview', 'Overview & Topology'],
+      ...(spec.counterexample ? [['counterexample', `Counterexample (${spec.counterexample.steps.length} steps)`]] : []),
+      ['properties', `Properties (${(spec.properties || []).length})`],
+      ['diagnostics', `Diagnostics & Mutation (${(spec.diagnostics || []).length + (spec.mutation?.survivors?.length || 0)})`]
+    ];
+
+    el.innerHTML = `
+      <div class="insp-head">
+        <div>
+          <h2 class="insp-title">
+            ${esc(spec.orgName || spec.path.split('/').pop())}
+            ${spec.orgVersion ? `<span style="font-size:13px;color:var(--muted);font-weight:400">v${esc(spec.orgVersion)}</span>` : ''}
+            ${statusBadge(spec.status)}
+            ${spec.assuranceName ? `<span class="badge b-purple">assurance: ${esc(spec.assuranceName)}</span>` : ''}
+          </h2>
+          <div class="insp-sub">${linkFile(spec.path)} · ${spec.actors} actors · ${spec.agents} agents · ${spec.decisions} decisions · ${spec.verifyBlocks} verify blocks · ${spec.elapsedMs}ms</div>
+          <div class="hashes">${hashes.join('')}</div>
+        </div>
+      </div>
+      <div class="tabs">
+        ${tabs.map(([id, lbl]) => `<button class="tab ${activeTab === id ? 'active' : ''}" data-tab="${id}">${esc(lbl)}</button>`).join('')}
+      </div>
+      <div class="insp-body" id="insp-body"></div>
+    `;
+
+    el.querySelectorAll('.tab').forEach(btn => {
+      btn.addEventListener('click', () => {
+        stopPlayback();
+        activeTab = btn.dataset.tab;
+        renderInspector(spec);
+      });
+    });
+
+    const body = document.getElementById('insp-body');
+    if (activeTab === 'overview') body.innerHTML = renderOverviewTab(spec);
+    else if (activeTab === 'counterexample') renderCounterexampleTab(spec, body);
+    else if (activeTab === 'properties') body.innerHTML = renderPropertiesTab(spec);
+    else if (activeTab === 'diagnostics') body.innerHTML = renderDiagnosticsTab(spec);
+  }
+
+  function renderOverviewTab(spec) {
+    let html = '';
+    if (spec.failures && spec.failures.length) {
+      const cls = spec.status === 'expected_fail' ? 'alert-amber' : 'alert-red';
+      const title = spec.status === 'expected_fail' ? 'Expected Failure (Pedagogical / Negative Test)' : 'Verification Failures';
+      html += `<div class="alert ${cls}"><strong>${title}</strong><ul class="clean">${spec.failures.map(f => `<li><code>${esc(f)}</code></li>`).join('')}</ul></div>`;
+    }
+    if (spec.strictFormalBlockers && spec.strictFormalBlockers.length && spec.status === 'dev_bfs') {
+      html += `<div class="alert alert-amber"><strong>Why dev_bfs instead of strict_formal?</strong><ul class="clean">${spec.strictFormalBlockers.map(b => `<li>${esc(b)}</li>`).join('')}</ul></div>`;
+    }
+    if (spec.status === 'strict_formal') {
+      html += `<div class="alert alert-green"><strong>Strict Formal Proof Qualified</strong> — Exhaustive exploration with zero vacuous properties and zero skipped decisions.</div>`;
+    }
+
+    html += `<div class="section-title">Organization Topology</div>${renderTopologySvg(spec.topology, null)}`;
+
+    if (spec.coverage) {
+      const c = spec.coverage;
+      const pct = (a, b) => b > 0 ? Math.round((100 * a) / b) : 100;
+      html += `<div class="section-title">Coverage &amp; Exploration</div>
+        <div class="meters">
+          <div class="meter"><div class="meter-head"><span>Handlers</span><strong>${c.handlersCompleted}/${c.handlersTotal}</strong></div><div class="meter-bar"><div class="meter-fill" style="width:${pct(c.handlersCompleted, c.handlersTotal)}%"></div></div></div>
+          <div class="meter"><div class="meter-head"><span>Branches</span><strong>${c.branchesTaken}/${c.branchesTotal}</strong></div><div class="meter-bar"><div class="meter-fill" style="width:${pct(c.branchesTaken, c.branchesTotal)}%"></div></div></div>
+          <div class="meter"><div class="meter-head"><span>Decision Rows</span><strong>${c.decisionRowsHit}/${c.decisionRowsTotal}</strong></div><div class="meter-bar"><div class="meter-fill" style="width:${pct(c.decisionRowsHit, c.decisionRowsTotal)}%"></div></div></div>
+          <div class="meter"><div class="meter-head"><span>Decisions Proved</span><strong>${c.decisionsProved}/${c.decisionsTotal}</strong></div><div class="meter-bar"><div class="meter-fill" style="width:${pct(c.decisionsProved, c.decisionsTotal)}%;background:var(--green)"></div></div></div>
+        </div>`;
+      if (c.unreachableHandlers?.length) {
+        html += `<div class="section-title">Unreachable Handlers (${c.unreachableHandlers.length})</div><ul class="clean">${c.unreachableHandlers.map(u => `<li><code>${esc(u)}</code></li>`).join('')}</ul>`;
+      }
+      if (c.vacuousProperties?.length) {
+        html += `<div class="section-title">Vacuous Properties (${c.vacuousProperties.length})</div><ul class="clean">${c.vacuousProperties.map(v => `<li><code>${esc(v)}</code></li>`).join('')}</ul>`;
+      }
+    }
+
+    if (spec.engines && spec.engines.length) {
+      html += `<div class="section-title">Verification Engines</div><div class="tbl-wrap"><table>
+        <thead><tr><th>Engine</th><th>Status</th><th>Exhaustive</th><th>States</th><th>Transitions</th><th>Detail</th></tr></thead>
+        <tbody>${spec.engines.map(e => `<tr>
+          <td><code>${esc(e.name)}</code>${e.fuzzValidatedFragment ? ' <span class="badge b-strict">fuzz-validated</span>' : ''}</td>
+          <td>${e.passed ? '<span class="c-green">passed</span>' : '<span class="c-red">failed</span>'}</td>
+          <td>${e.exhaustive ? 'yes' : 'no'}</td>
+          <td>${(e.statesExplored || 0).toLocaleString()}</td>
+          <td>${(e.transitionsExplored || 0).toLocaleString()}</td>
+          <td style="color:var(--muted)">${esc(e.detail || '')}</td>
+        </tr>`).join('')}</tbody></table></div>`;
+    }
+    return html;
+  }
+
+  function renderCounterexampleTab(spec, container) {
+    const cx = spec.counterexample;
+    if (!cx) { container.innerHTML = '<div class="empty">No counterexample trace.</div>'; return; }
+    const steps = cx.steps || [];
+    const active = steps[cxStepIdx] || null;
+
+    const whyHtml = cx.violation
+      ? `<div class="alert alert-red"><strong>[${esc(cx.failureKind)}] ${esc(cx.violatedProperty || cx.verifyName)}</strong><br/>
+         <code>${esc(cx.violation.instance ? cx.violation.instance + ' violates ' : '')}${esc(cx.violation.expression)}</code>
+         ${cx.violation.line ? ` · ${linkFile(cx.violation.file, cx.violation.line)}` : ''}
+         ${Object.keys(cx.violation.bindings || {}).length ? `<div style="margin-top:4px;font-family:var(--mono);font-size:11.5px">${Object.entries(cx.violation.bindings).map(([k, v]) => `${esc(k)}=${esc(v)}`).join(', ')}</div>` : ''}
+         </div>`
+      : `<div class="alert alert-red"><strong>[${esc(cx.failureKind)}] ${esc(cx.violatedProperty || cx.verifyName)}</strong></div>`;
+
+    container.innerHTML = `
+      ${whyHtml}
+      <div class="section-title">Active Actor on Topology ${active ? `— Step ${active.step}: ${esc(active.principal)}` : ''}</div>
+      ${renderTopologySvg(spec.topology, active?.node || active?.principal)}
+      <div class="cx-controls" style="margin-top:12px">
+        <button class="btn" id="cx-prev" ${cxStepIdx <= 0 ? 'disabled' : ''}>&larr; Prev</button>
+        <button class="btn" id="cx-play" ${steps.length <= 1 ? 'disabled' : ''}>${cxTimer ? 'Pause' : 'Play'}</button>
+        <button class="btn" id="cx-next" ${cxStepIdx >= steps.length - 1 ? 'disabled' : ''}>Next &rarr;</button>
+        <span style="font-family:var(--mono);font-size:12px;color:var(--muted)">Step ${steps.length ? cxStepIdx + 1 : 0} / ${steps.length}</span>
+        ${cx.loopStartIndex != null ? `<span class="badge b-purple">Liveness lasso: repeats from step ${cx.loopStartIndex + 1}</span>` : ''}
+      </div>
+      <div class="cx-steps">
+        ${steps.length === 0 ? '<div class="empty">Violated in the initial state (0 transitions).</div>' : steps.map((s, idx) => `
+          <div class="cx-step ${idx === cxStepIdx ? 'active' : ''}" data-step="${idx}">
+            <div class="cx-step-head">
+              <div><strong>Step ${s.step}</strong> · <span class="badge b-expfail">${esc(s.principal)}</span> <code>${esc(s.action)}</code></div>
+              <div>${s.line ? linkFile(s.file, s.line) : ''}</div>
+            </div>
+            ${cx.loopStartIndex === idx ? '<div style="margin-top:4px;font-size:11px;color:var(--purple)">&orarr; Liveness lasso loop begins here</div>' : ''}
+            ${(s.guards || []).map(g => `<div class="cx-guard" style="color:${g.passed ? 'var(--green)' : 'var(--red)'}">
+              ${g.kind === 'if' ? (g.passed ? '→' : '↳') : (g.passed ? '✓' : '✗')} ${esc(g.kind)} ${esc(g.expression)}
+              ${Object.keys(g.bindings || {}).length ? ` [${Object.entries(g.bindings).map(([k, v]) => `${esc(k)}=${esc(v)}`).join(', ')}]` : ''}
+            </div>`).join('')}
+            ${(s.changes || []).map(c => `<div class="cx-change ${c.kind === 'added' ? 'chg-add' : c.kind === 'removed' ? 'chg-rem' : 'chg-mod'}">
+              ${c.kind === 'added' ? `+ ${esc(c.path)} = ${esc(c.after)}` : c.kind === 'removed' ? `- ${esc(c.path)} = ${esc(c.before)}` : `~ ${esc(c.path)}: ${esc(c.before)} → ${esc(c.after)}`}
+            </div>`).join('')}
+          </div>`).join('')}
+      </div>
+    `;
+
+    container.querySelector('#cx-prev')?.addEventListener('click', () => { stopPlayback(); cxStepIdx = Math.max(0, cxStepIdx - 1); renderCounterexampleTab(spec, container); });
+    container.querySelector('#cx-next')?.addEventListener('click', () => { stopPlayback(); cxStepIdx = Math.min(steps.length - 1, cxStepIdx + 1); renderCounterexampleTab(spec, container); });
+    container.querySelector('#cx-play')?.addEventListener('click', () => {
+      if (cxTimer) { stopPlayback(); renderCounterexampleTab(spec, container); return; }
+      cxTimer = setInterval(() => {
+        cxStepIdx = (cxStepIdx + 1) % Math.max(1, steps.length);
+        renderCounterexampleTab(spec, container);
+      }, 1100);
+      renderCounterexampleTab(spec, container);
+    });
+    container.querySelectorAll('.cx-step').forEach(row => {
+      row.addEventListener('click', () => { stopPlayback(); cxStepIdx = Number(row.dataset.step); renderCounterexampleTab(spec, container); });
+    });
+  }
+
+  function renderPropertiesTab(spec) {
+    let html = '<div class="section-title">Verified Properties</div>';
+    if (!spec.properties?.length) {
+      html += '<div class="empty">No properties recorded for this specification.</div>';
+    } else {
+      html += `<div class="tbl-wrap"><table>
+        <thead><tr><th>Verify</th><th>Property</th><th>Kind</th><th>Scope</th><th>Engine</th><th>Result</th><th>Evidence</th></tr></thead>
+        <tbody>${spec.properties.map(p => {
+          const rCls = p.result === 'proved' ? 'c-green' : p.result === 'vacuous' || p.result === 'skipped' ? 'c-amber' : 'c-red';
+          const ev = [];
+          if (p.fuzzValidated === true) ev.push('<span class="badge b-strict">fuzz-validated</span>');
+          if (p.triggerCount != null) ev.push(`triggers=${p.triggerCount}`);
+          if (p.detail) ev.push(esc(p.detail));
+          return `<tr>
+            <td><code>${esc(p.verify || '—')}</code></td>
+            <td><code>${esc(p.name)}</code></td>
+            <td>${esc(p.kind)}</td>
+            <td>${esc(p.scope || 'bounded')}</td>
+            <td><code>${esc(p.engine)}</code></td>
+            <td class="${rCls}"><strong>${esc(p.result)}</strong></td>
+            <td style="color:var(--muted)">${ev.join(' · ')}</td>
+          </tr>`;
+        }).join('')}</tbody></table></div>`;
+    }
+
+    if (spec.bounds?.length) {
+      html += '<div class="section-title">Verification Bounds &amp; Derived Domains</div>';
+      html += spec.bounds.map(b => {
+        const declaredEntries = Object.entries(b.bounds || {});
+        const keyCountEntries = Object.entries(b.actorKeyCounts || {});
+        const derivedEntries = Object.entries(b.derivedDomains || {});
+        return `<div class="meter" style="margin-bottom:10px">
+          <div class="meter-head"><strong>${esc(b.verify)}</strong><span>${b.autoDomains ? 'auto-domains' : 'bounds-only'}</span></div>
+          ${b.externalEmits?.length ? `<div style="margin-top:6px;font-size:12px;color:var(--muted)">World emits: ${b.externalEmits.map(x => `<code>${esc(x)}</code>`).join(', ')}</div>` : ''}
+          ${declaredEntries.length ? `<div style="margin-top:6px;font-size:12px;color:var(--muted)">Declared bounds: ${declaredEntries.map(([k, vals]) => `<code>${esc(k)}=${esc(Array.isArray(vals) ? '{' + vals.join(', ') + '}' : vals)}</code>`).join(', ')}</div>` : ''}
+          ${keyCountEntries.length ? `<div style="margin-top:4px;font-size:12px;color:var(--muted)">Actor instances: ${keyCountEntries.map(([k, v]) => `<code>${esc(k)}=${esc(v)}</code>`).join(', ')}</div>` : ''}
+          ${derivedEntries.length ? `<details style="margin-top:6px;font-size:12px;color:var(--muted)"><summary style="cursor:pointer">Derived domains (${derivedEntries.length})</summary><ul class="clean" style="margin-top:4px">${derivedEntries.map(([k, v]) => `<li><code>${esc(k)}</code> = <code>${esc(v)}</code></li>`).join('')}</ul></details>` : ''}
+          ${b.reductions?.length ? `<div style="margin-top:4px;font-size:12px;color:var(--blue)">Reductions: ${b.reductions.map(x => esc(x)).join('; ')}</div>` : ''}
+          ${b.limitsHit?.length ? `<div style="margin-top:4px;font-size:12px;color:var(--amber)">Limits hit: ${b.limitsHit.map(x => esc(x)).join('; ')}</div>` : ''}
+        </div>`;
+      }).join('');
+    }
+    return html;
+  }
+
+  function renderDiagnosticsTab(spec) {
+    let html = '<div class="section-title">Static Analysis Diagnostics</div>';
+    if (!spec.diagnostics?.length) {
+      html += '<div style="color:var(--muted);margin-bottom:14px">No static diagnostics.</div>';
+    } else {
+      html += `<div class="tbl-wrap" style="margin-bottom:16px"><table>
+        <thead><tr><th>Severity</th><th>Code</th><th>Message</th><th>Location</th></tr></thead>
+        <tbody>${spec.diagnostics.map(d => `<tr>
+          <td class="${d.severity === 'ERROR' ? 'c-red' : 'c-amber'}"><strong>${esc(d.severity)}</strong></td>
+          <td><code>${esc(d.code)}</code></td>
+          <td>${esc(d.message)}</td>
+          <td>${linkFile(d.file, d.line)}</td>
+        </tr>`).join('')}</tbody></table></div>`;
+    }
+
+    html += '<div class="section-title">Mutation Testing</div>';
+    if (!spec.mutation) {
+      html += '<div style="color:var(--muted)">Mutation testing was not run for this spec. Pass <code>--mutate</code> to <code>aorg report</code> (or declare <code>require mutation_score &gt;= N%</code> in an <code>assurance</code> block).</div>';
+    } else {
+      const m = spec.mutation;
+      html += `<div class="meters" style="margin-bottom:12px">
+        <div class="meter"><div class="meter-head"><span>Score</span><strong class="${(m.score || 0) >= 80 ? 'c-green' : 'c-amber'}">${m.score != null ? m.score + '%' : 'N/A'}</strong></div><div class="meter-bar"><div class="meter-fill" style="width:${m.score || 0}%;background:var(--green)"></div></div></div>
+        <div class="meter"><div class="meter-head"><span>Killed</span><strong class="c-green">${m.killed}/${m.totalMutants}</strong></div></div>
+        <div class="meter"><div class="meter-head"><span>Survived</span><strong class="${m.survived > 0 ? 'c-amber' : 'c-green'}">${m.survived}</strong></div></div>
+        <div class="meter"><div class="meter-head"><span>Inconclusive</span><strong>${m.inconclusive}</strong></div></div>
+      </div>`;
+      if (m.survivors?.length) {
+        html += `<div class="tbl-wrap"><table>
+          <thead><tr><th>Operator</th><th>Context</th><th>Mutation</th><th>Location</th><th>Hint</th></tr></thead>
+          <tbody>${m.survivors.map(s => `<tr>
+            <td><code>${esc(s.operator)}</code></td>
+            <td><code>${esc(s.context)}</code></td>
+            <td><code>${esc(s.original)}</code> &rarr; <code>${esc(s.mutated)}</code></td>
+            <td>${linkFile(s.file, s.line)}</td>
+            <td style="color:var(--muted)">${esc(s.hint || '')}</td>
+          </tr>`).join('')}</tbody></table></div>`;
+      }
+    }
+    return html;
+  }
+
+  document.getElementById('search').addEventListener('input', e => { searchQuery = e.target.value; renderList(); });
+  document.getElementById('sort').addEventListener('change', e => { sortMode = e.target.value; renderList(); });
+
+  loadData();
+})();
+</script>
+</body>
+</html>

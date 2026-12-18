@@ -5,6 +5,10 @@ on:
     branches: [main]
     paths:
       - 'docs/**'
+      - 'examples/**'
+      - 'src/core/**'
+      - 'src/verification-dashboard/**'
+      - 'actions/verify-dashboard/**'
       - 'editors/vscode-aorg/syntaxes/**'
       - '.github/workflows/deploy-docs.yml'
   workflow_dispatch:
@@ -35,6 +39,7 @@ jobs:
           cache-dependency-path: docs/package-lock.json
 
       - name: Setup Pages
+        id: pages
         uses: actions/configure-pages@v5
 
       - name: Install dependencies
@@ -44,6 +49,48 @@ jobs:
       - name: Build VitePress site
         working-directory: docs
         run: npm run docs:build
+
+      - name: Setup .NET for Verification Dashboard
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Cache NuGet packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.nuget/packages
+          key: ${{ runner.os }}-nuget-net10-${{ hashFiles('**/*.csproj', '**/*.props', '**/*.targets', '**/NuGet.Config', '**/nuget.config', 'global.json') }}
+          restore-keys: ${{ runner.os }}-nuget-net10-
+
+      - name: Install Z3 SMT solver
+        run: sudo apt-get update && sudo apt-get install -y z3
+
+      - name: Build aorg CLI and fetch locked example skills
+        run: |
+          dotnet build src/core/AutoOrg.Cli/AutoOrg.Cli.csproj -c Release --nologo
+          dotnet run --no-build -c Release --project src/core/AutoOrg.Cli -- fetch examples/TutorialVideoStudio/video-studio.aorg
+
+      - name: Restore rolling verification history from live Pages
+        run: |
+          BASE_URL="${{ steps.pages.outputs.base_url }}"
+          curl -fsSL "${BASE_URL%/}/dashboard/history.json" -o "${RUNNER_TEMP}/history.json" || echo "[]" > "${RUNNER_TEMP}/history.json"
+
+      - name: Generate Examples Verification Dashboard into Pages dist
+        uses: ./actions/verify-dashboard
+        with:
+          paths: examples
+          aorg-bin: dotnet run --no-build -c Release --project src/core/AutoOrg.Cli --
+          dashboard-dir: docs/.vitepress/dist/dashboard
+          sarif-file: ${{ runner.temp }}/results.sarif
+          history-file: ${{ runner.temp }}/history.json
+          upload-sarif: 'false'
+          expected-fail: |
+            **/bad-invariant-violation.aorg
+            **/bad-irreversible-return.aorg
+            **/bad-policy-violation.aorg
+            **/bad-syntax.aorg
+            **/*-fail.aorg
+            **/flawed-*.aorg
 
       - name: Upload artifact
         uses: actions/upload-pages-artifact@v3
