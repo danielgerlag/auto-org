@@ -82,7 +82,7 @@ sandboxes:
   warmPoolReplicas: 3
 ```
 
-Then set `[sandboxes] backend = "k8s_agent_sandbox"` in your bindings. See [Portable Agent Sandboxes](/sandboxes) for profile, egress proxy, and workload identity settings.
+Then set `[sandboxes] backend = "k8s_agent_sandbox"` in your bindings. `aorg-server` (via `AutoOrg.Sandbox.Kubernetes` / `KubernetesClient`) and Python hosts (via `autoorg-core[kubernetes]`) call the Kubernetes API directly using the pod's ServiceAccount and execute Pod commands over the Kubernetes WebSocket exec API, so no `kubectl` binary is needed inside the chiseled container image. See [Portable Agent Sandboxes](/sandboxes) for profile, egress proxy, and workload identity settings.
 
 ## Secrets and models
 

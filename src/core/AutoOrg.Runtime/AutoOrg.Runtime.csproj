@@ -2,6 +2,9 @@
 
   <ItemGroup>
     <ProjectReference Include="..\AutoOrg.Core\AutoOrg.Core.csproj" />
+    <InternalsVisibleTo Include="AutoOrg.Tests" />
+    <InternalsVisibleTo Include="AutoOrg.Sandbox.Docker" />
+    <InternalsVisibleTo Include="AutoOrg.Sandbox.Kubernetes" />
   </ItemGroup>
 
   <PropertyGroup>

@@ -1,40 +1,117 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Globalization;
+using System.Net;
 using System.Text;
 using System.Text.Json;
 using AutoOrg.Core;
+using AutoOrg.Runtime;
+using Docker.DotNet;
+using Docker.DotNet.Models;
 
-namespace AutoOrg.Runtime;
+namespace AutoOrg.Sandbox.Docker;
 
 /// <summary>
-/// Cross-OS portable OCI container sandbox provider supporting Docker Desktop, Podman, OrbStack,
-/// Rancher Desktop, and Linux Docker Engine on macOS, Linux, and Windows.
-/// Features:
-/// - Cached profile image baking (`image` + optional `devcontainer.json` + `setup_script`)
-/// - Per-(agent, thread_key) persistent named volume at `/workspace` + workspace-local toolchains
-/// - `[files]` tar.gz workspace archiving & hydration for seamless Node A -> Node B migration
-/// - Optional overlayfs container image snapshotting (`snapshot_on_idle`)
-/// - Hardened execution (`--cap-drop=ALL`, `no-new-privileges`, CPU/memory/PID limits, egress isolation)
+/// Registers the official <c>Docker.DotNet</c>-backed sandbox provider (<c>docker</c> / <c>oci</c>)
+/// with <see cref="AgentSandboxFactory"/>.
+/// </summary>
+public static class DockerSandboxProviders
+{
+    public static void Register()
+    {
+        AgentSandboxFactory.Register("docker", ctx => new DockerSandboxProvider(ctx));
+        AgentSandboxFactory.Register("oci", ctx => new DockerSandboxProvider(ctx));
+    }
+}
+
+/// <summary>
+/// Cross-OS portable OCI container sandbox provider powered by the official <c>Docker.DotNet</c> SDK
+/// over <c>/var/run/docker.sock</c> (Linux/macOS), Windows named pipe (<c>npipe://./pipe/docker_engine</c>),
+/// or <c>DOCKER_HOST</c> / <c>[sandboxes].docker_host</c> — no <c>docker</c> CLI required.
 /// </summary>
 public sealed class DockerSandboxProvider : IAgentSandboxProvider
 {
     private readonly SandboxProviderContext _ctx;
-    private readonly string _cli;
+    private readonly IDockerClient _docker;
+    private readonly bool _ownsClient;
+    private readonly string _endpointDescription;
     private readonly ConcurrentDictionary<string, DockerSandbox> _active = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, SemaphoreSlim> _profileBuildLocks = new(StringComparer.Ordinal);
     private readonly ConcurrentQueue<SandboxAuditEvent> _audit = new();
     private const int MaxAuditEvents = 1000;
+    private const string InternalNetworkName = "aorg-sbx-internal";
 
     public string BackendName => "docker";
-    public string BackendDescription => $"docker ({_cli})";
+    public string BackendDescription => $"docker ({_endpointDescription})";
 
     public DockerSandboxProvider(SandboxProviderContext ctx)
     {
         _ctx = ctx;
-        _cli = !string.IsNullOrWhiteSpace(ctx.Binding.ContainerCli)
-            ? ctx.Binding.ContainerCli.Trim()
-            : "docker";
+        var uri = ResolveEndpointUri(ctx.Binding.Options);
+        _endpointDescription = uri.ToString().TrimEnd('/');
+        // Disable Docker.DotNet's 100s default HttpClient timeout so per-operation CTS deadlines (up to 600s) control timeouts cleanly.
+        _docker = new DockerClientConfiguration(uri, defaultTimeout: Timeout.InfiniteTimeSpan).CreateClient();
+        _ownsClient = true;
+    }
+
+    internal DockerSandboxProvider(SandboxProviderContext ctx, IDockerClient client, string endpointDescription = "injected")
+    {
+        _ctx = ctx;
+        _docker = client;
+        _ownsClient = false;
+        _endpointDescription = endpointDescription;
+    }
+
+    internal static Uri ResolveEndpointUri(IReadOnlyDictionary<string, string>? options)
+    {
+        var configured = options?.GetValueOrDefault("docker_host")?.Trim();
+        if (string.IsNullOrEmpty(configured))
+            configured = options?.GetValueOrDefault("socket_path")?.Trim();
+        if (string.IsNullOrEmpty(configured))
+            configured = Environment.GetEnvironmentVariable("DOCKER_HOST")?.Trim();
+
+        if (string.IsNullOrEmpty(configured))
+        {
+            if (OperatingSystem.IsWindows())
+                return new Uri("npipe://./pipe/docker_engine");
+
+            if (File.Exists("/var/run/docker.sock"))
+                return new Uri("unix:///var/run/docker.sock");
+
+            if (OperatingSystem.IsMacOS())
+            {
+                var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+                if (!string.IsNullOrEmpty(home))
+                {
+                    string[] macCandidates =
+                    [
+                        Path.Combine(home, ".docker", "run", "docker.sock"),
+                        Path.Combine(home, ".orbstack", "run", "docker.sock")
+                    ];
+                    foreach (var c in macCandidates)
+                        if (File.Exists(c)) return new Uri($"unix://{c}");
+                }
+            }
+            return new Uri("unix:///var/run/docker.sock");
+        }
+
+        if (configured.StartsWith('/'))
+            return new Uri($"unix://{configured}");
+
+        if (configured.StartsWith("npipe:////./pipe/", StringComparison.OrdinalIgnoreCase))
+            return new Uri("npipe://./pipe/" + configured["npipe:////./pipe/".Length..]);
+
+        if (configured.StartsWith(@"\\.\pipe\", StringComparison.OrdinalIgnoreCase))
+            return new Uri("npipe://./pipe/" + configured[@"\\.\pipe\".Length..]);
+
+        if (configured.StartsWith("tcp://", StringComparison.OrdinalIgnoreCase))
+        {
+            var tlsVerify = string.Equals(Environment.GetEnvironmentVariable("DOCKER_TLS_VERIFY"), "1", StringComparison.Ordinal)
+                            || string.Equals(Environment.GetEnvironmentVariable("DOCKER_TLS_VERIFY"), "true", StringComparison.OrdinalIgnoreCase);
+            return new Uri((tlsVerify ? "https://" : "http://") + configured["tcp://".Length..]);
+        }
+
+        return new Uri(configured);
     }
 
     private static string ActiveKey(string agentName, string threadKey) => $"{agentName}::{threadKey}";
@@ -70,17 +147,17 @@ public sealed class DockerSandboxProvider : IAgentSandboxProvider
         var hooks = _ctx.AttachRuntimeHooks?.Invoke(profile, agentName, threadKey);
         try
         {
-            // Check if container already exists locally on this node.
-            var inspect = await RunCliAsync(["inspect", "-f", "{{.State.Running}}", containerName], timeoutSec: 15, ct: ct).ConfigureAwait(false);
-            bool containerExists = inspect.ExitCode == 0;
-            bool containerRunning = containerExists && string.Equals(inspect.Stdout.Trim(), "true", StringComparison.OrdinalIgnoreCase);
+            var (containerExists, containerRunning) = await InspectContainerRunningAsync(containerName, ct).ConfigureAwait(false);
 
             if (containerExists && !containerRunning)
             {
-                var startRes = await RunCliAsync(["start", containerName], timeoutSec: 30, ct: ct).ConfigureAwait(false);
-                if (startRes.ExitCode != 0)
+                try
                 {
-                    await RunCliAsync(["rm", "-f", containerName], timeoutSec: 15, ct: ct).ConfigureAwait(false);
+                    await _docker.Containers.StartContainerAsync(containerName, new ContainerStartParameters(), ct).ConfigureAwait(false);
+                }
+                catch
+                {
+                    await RemoveContainerIgnoreNotFoundAsync(containerName, ct).ConfigureAwait(false);
                     containerExists = false;
                 }
             }
@@ -91,57 +168,50 @@ public sealed class DockerSandboxProvider : IAgentSandboxProvider
 
             if (!containerExists)
             {
-                // Ensure named volume exists
-                var volInspect = await RunCliAsync(["volume", "inspect", volumeName], timeoutSec: 15, ct: ct).ConfigureAwait(false);
-                volumeExisted = volInspect.ExitCode == 0;
+                volumeExisted = await VolumeExistsAsync(volumeName, ct).ConfigureAwait(false);
                 if (!volumeExisted)
-                    await RunCliOrThrowAsync(["volume", "create", volumeName], "create sandbox volume", 15, ct).ConfigureAwait(false);
+                {
+                    try
+                    {
+                        await _docker.Volumes.CreateAsync(new VolumesCreateParameters { Name = volumeName }, ct).ConfigureAwait(false);
+                    }
+                    catch (Exception ex) when (ex is not SandboxException)
+                    {
+                        throw WrapDockerError("create sandbox volume", ex);
+                    }
+                }
 
                 var runImage = !string.IsNullOrWhiteSpace(existingLease?.SnapshotId)
                                && await ImageExistsAsync(existingLease.SnapshotId, ct).ConfigureAwait(false)
                     ? existingLease.SnapshotId
                     : image;
 
-                var args = new List<string>
-                {
-                    "run", "-d",
-                    "--name", containerName,
-                    "--label", "autoorg.sandbox=true",
-                    "--label", $"autoorg.agent={agentName}",
-                    "--label", $"autoorg.thread={threadKey}",
-                    "--label", $"autoorg.profile={profile.Name}",
-                    "--cap-drop=ALL",
-                    "--security-opt=no-new-privileges",
-                    "--pids-limit=256",
-                    $"--cpus={profile.Cpu.ToString(CultureInfo.InvariantCulture)}",
-                    $"--memory={profile.MemoryMb}m",
-                    "-v", $"{volumeName}:{workdir}",
-                    "-w", workdir
-                };
-
+                var binds = new List<string> { $"{volumeName}:{workdir}" };
                 // Kernel-enforced :ro bind mounts for readonly host seed_files (immutable even to sandbox_exec!).
                 foreach (var (hostSrc, containerDest, _) in ResolveReadOnlyBindMounts(profile, workdir))
-                    args.AddRange(["-v", $"{hostSrc}:{containerDest}:ro"]);
+                    binds.Add($"{hostSrc}:{containerDest}:ro");
 
+                string? networkMode = null;
                 if (string.Equals(profile.Egress, "deny_all", StringComparison.OrdinalIgnoreCase))
                 {
-                    args.Add("--network=none");
+                    networkMode = "none";
                 }
                 else if (string.Equals(profile.Egress, "proxy_only", StringComparison.OrdinalIgnoreCase))
                 {
                     // Fail closed if the isolated internal network cannot be created or inspected!
-                    var internalNet = await EnsureInternalNetworkOrThrowAsync(ct).ConfigureAwait(false);
-                    args.Add($"--network={internalNet}");
+                    networkMode = await EnsureInternalNetworkOrThrowAsync(ct).ConfigureAwait(false);
                 }
 
+                List<string>? extraHosts = null;
                 if (hooks is not null && !string.Equals(profile.Egress, "deny_all", StringComparison.OrdinalIgnoreCase))
-                    args.Add("--add-host=host.docker.internal:host-gateway");
+                    extraHosts = ["host.docker.internal:host-gateway"];
 
+                var envList = new List<string>();
                 if (profile.PersistUserToolchains)
                 {
                     var tc = SandboxConventions.BuildWorkspaceToolchainEnv(workdir, isWindowsHost: false);
                     foreach (var (ek, ev) in tc)
-                        args.AddRange(["-e", $"{ek}={ev}"]);
+                        envList.Add($"{ek}={ev}");
                 }
 
                 if (profile.Env is { Count: > 0 })
@@ -151,17 +221,49 @@ public sealed class DockerSandboxProvider : IAgentSandboxProvider
                         StringComparer.Ordinal);
                     foreach (var (ek, ev) in profile.Env)
                         if (!secretNames.Contains(ek))
-                            args.AddRange(["-e", $"{ek}={ev}"]);
+                            envList.Add($"{ek}={ev}");
                 }
 
                 if (hooks is not null)
                     foreach (var (ek, ev) in hooks.ContainerEnv)
-                        args.AddRange(["-e", $"{ek}={ev}"]);
+                        envList.Add($"{ek}={ev}");
 
-                args.Add(runImage);
-                args.AddRange(["sh", "-c", "mkdir -p \"$PWD\" && trap 'exit 0' TERM INT; while :; do sleep 3600 & wait $!; done"]);
+                var createParams = new CreateContainerParameters
+                {
+                    Name = containerName,
+                    Image = runImage,
+                    Cmd = ["sh", "-c", "mkdir -p \"$PWD\" && trap 'exit 0' TERM INT; while :; do sleep 3600 & wait $!; done"],
+                    WorkingDir = workdir,
+                    Env = envList,
+                    Labels = new Dictionary<string, string>
+                    {
+                        ["autoorg.sandbox"] = "true",
+                        ["autoorg.agent"] = agentName,
+                        ["autoorg.thread"] = threadKey,
+                        ["autoorg.profile"] = profile.Name
+                    },
+                    HostConfig = new HostConfig
+                    {
+                        CapDrop = ["ALL"],
+                        SecurityOpt = ["no-new-privileges"],
+                        PidsLimit = 256,
+                        NanoCPUs = (long)Math.Round(profile.Cpu * 1_000_000_000.0),
+                        Memory = (long)profile.MemoryMb * 1024L * 1024L,
+                        Binds = binds,
+                        NetworkMode = networkMode,
+                        ExtraHosts = extraHosts
+                    }
+                };
 
-                await RunCliOrThrowAsync(args, "start sandbox container", 60, ct).ConfigureAwait(false);
+                await CreateContainerWithAutoPullAsync(createParams, ct).ConfigureAwait(false);
+                try
+                {
+                    await _docker.Containers.StartContainerAsync(containerName, new ContainerStartParameters(), ct).ConfigureAwait(false);
+                }
+                catch (Exception ex) when (ex is not SandboxException)
+                {
+                    throw WrapDockerError("start sandbox container", ex);
+                }
             }
 
             // A -> B -> A reconciliation: check workspace archive generation EVEN when reusing an existing container/volume!
@@ -234,19 +336,212 @@ public sealed class DockerSandboxProvider : IAgentSandboxProvider
         }
     }
 
-    private const string InternalNetworkName = "aorg-sbx-internal";
+    private static CancellationTokenSource LinkedTimeout(CancellationToken ct, int seconds)
+    {
+        var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        cts.CancelAfter(TimeSpan.FromSeconds(Math.Clamp(seconds, 1, 600)));
+        return cts;
+    }
+
+    private async Task<(bool Exists, bool Running)> InspectContainerRunningAsync(string containerName, CancellationToken ct)
+    {
+        using var cts = LinkedTimeout(ct, 15);
+        try
+        {
+            var resp = await _docker.Containers.InspectContainerAsync(containerName, cts.Token).ConfigureAwait(false);
+            return (true, resp.State?.Running == true);
+        }
+        catch (DockerContainerNotFoundException)
+        {
+            return (false, false);
+        }
+        catch (DockerApiException ex) when (ex.StatusCode == HttpStatusCode.NotFound)
+        {
+            return (false, false);
+        }
+        catch (Exception ex) when (ex is not SandboxException)
+        {
+            throw WrapDockerError("inspect container", ex);
+        }
+    }
+
+    private async Task<bool> VolumeExistsAsync(string volumeName, CancellationToken ct)
+    {
+        using var cts = LinkedTimeout(ct, 15);
+        try
+        {
+            await _docker.Volumes.InspectAsync(volumeName, cts.Token).ConfigureAwait(false);
+            return true;
+        }
+        catch (DockerApiException ex) when (ex.StatusCode == HttpStatusCode.NotFound)
+        {
+            return false;
+        }
+        catch (Exception ex) when (ex is not SandboxException)
+        {
+            throw WrapDockerError("inspect volume", ex);
+        }
+    }
+
+    private async Task RemoveContainerIgnoreNotFoundAsync(string containerName, CancellationToken ct)
+    {
+        using var cts = LinkedTimeout(ct, 20);
+        try
+        {
+            await _docker.Containers.RemoveContainerAsync(containerName, new ContainerRemoveParameters { Force = true }, cts.Token).ConfigureAwait(false);
+        }
+        catch (DockerContainerNotFoundException) { }
+        catch (DockerApiException ex) when (ex.StatusCode == HttpStatusCode.NotFound) { }
+    }
+
+    private async Task RemoveVolumeIgnoreNotFoundAsync(string volumeName, CancellationToken ct)
+    {
+        using var cts = LinkedTimeout(ct, 15);
+        try
+        {
+            await _docker.Volumes.RemoveAsync(volumeName, force: true, cts.Token).ConfigureAwait(false);
+        }
+        catch (DockerApiException ex) when (ex.StatusCode == HttpStatusCode.NotFound) { }
+    }
+
+    private async Task<bool> NetworkExistsAsync(string networkName, CancellationToken ct)
+    {
+        using var cts = LinkedTimeout(ct, 10);
+        try
+        {
+            await _docker.Networks.InspectNetworkAsync(networkName, cts.Token).ConfigureAwait(false);
+            return true;
+        }
+        catch (DockerNetworkNotFoundException)
+        {
+            return false;
+        }
+        catch (DockerApiException ex) when (ex.StatusCode == HttpStatusCode.NotFound)
+        {
+            return false;
+        }
+        catch (Exception ex) when (ex is not SandboxException)
+        {
+            throw WrapDockerError("inspect network", ex);
+        }
+    }
 
     private async Task<string> EnsureInternalNetworkOrThrowAsync(CancellationToken ct)
     {
-        var inspect = await RunCliAsync(["network", "inspect", InternalNetworkName], timeoutSec: 10, ct: ct).ConfigureAwait(false);
-        if (inspect.ExitCode == 0) return InternalNetworkName;
-        var create = await RunCliAsync(["network", "create", "--internal", InternalNetworkName], timeoutSec: 15, ct: ct).ConfigureAwait(false);
-        if (create.ExitCode == 0) return InternalNetworkName;
+        if (await NetworkExistsAsync(InternalNetworkName, ct).ConfigureAwait(false))
+            return InternalNetworkName;
+        string? createErr = null;
+        try
+        {
+            using var cts = LinkedTimeout(ct, 15);
+            await _docker.Networks.CreateNetworkAsync(
+                new NetworksCreateParameters { Name = InternalNetworkName, Internal = true, CheckDuplicate = true }, cts.Token).ConfigureAwait(false);
+            return InternalNetworkName;
+        }
+        catch (Exception ex)
+        {
+            createErr = ex.Message;
+        }
         // Handle concurrent create race by re-inspecting before failing closed.
-        var reinspect = await RunCliAsync(["network", "inspect", InternalNetworkName], timeoutSec: 10, ct: ct).ConfigureAwait(false);
-        if (reinspect.ExitCode == 0) return InternalNetworkName;
+        if (await NetworkExistsAsync(InternalNetworkName, ct).ConfigureAwait(false))
+            return InternalNetworkName;
         throw new SandboxException(SandboxErrorCode.ProviderError,
-            $"Failed to create or inspect isolated Docker internal network '{InternalNetworkName}'; refusing to fall back to default bridge for egress='proxy_only'. Detail: {create.Stderr.Trim()}");
+            $"Failed to create or inspect isolated Docker internal network '{InternalNetworkName}'; refusing to fall back to default bridge for egress='proxy_only'. Detail: {createErr}");
+    }
+
+    private async Task<bool> ImageExistsAsync(string tag, CancellationToken ct)
+    {
+        using var cts = LinkedTimeout(ct, 15);
+        try
+        {
+            await _docker.Images.InspectImageAsync(tag, cts.Token).ConfigureAwait(false);
+            return true;
+        }
+        catch (DockerImageNotFoundException)
+        {
+            return false;
+        }
+        catch (DockerApiException ex) when (ex.StatusCode == HttpStatusCode.NotFound)
+        {
+            return false;
+        }
+        catch (Exception ex) when (ex is not SandboxException)
+        {
+            throw WrapDockerError("inspect image", ex);
+        }
+    }
+
+    private async Task PullImageAsync(string imageRef, CancellationToken ct)
+    {
+        using var cts = LinkedTimeout(ct, 300);
+        var (fromImage, tag) = SplitImageForPull(imageRef);
+        string? pullError = null;
+        var progress = new Progress<JSONMessage>(msg =>
+        {
+            if (!string.IsNullOrWhiteSpace(msg.ErrorMessage)) pullError ??= msg.ErrorMessage;
+            else if (!string.IsNullOrWhiteSpace(msg.Error?.Message)) pullError ??= msg.Error.Message;
+        });
+        try
+        {
+            await _docker.Images.CreateImageAsync(
+                new ImagesCreateParameters { FromImage = fromImage, Tag = tag },
+                authConfig: null,
+                progress,
+                cts.Token).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not SandboxException)
+        {
+            throw WrapDockerError($"pull image '{imageRef}'", ex);
+        }
+        if (!string.IsNullOrWhiteSpace(pullError))
+            throw new SandboxException(SandboxErrorCode.ProviderError, $"Failed to pull image '{imageRef}': {pullError}");
+    }
+
+    private async Task CreateContainerWithAutoPullAsync(CreateContainerParameters parameters, CancellationToken ct)
+    {
+        try
+        {
+            using var cts = LinkedTimeout(ct, 60);
+            await _docker.Containers.CreateContainerAsync(parameters, cts.Token).ConfigureAwait(false);
+            return;
+        }
+        catch (DockerImageNotFoundException) { }
+        catch (DockerApiException ex) when (ex.StatusCode == HttpStatusCode.NotFound
+                                            && ex.ResponseBody.Contains("No such image", StringComparison.OrdinalIgnoreCase)) { }
+        catch (Exception ex) when (ex is not SandboxException)
+        {
+            throw WrapDockerError("create sandbox container", ex);
+        }
+
+        await PullImageAsync(parameters.Image, ct).ConfigureAwait(false);
+        try
+        {
+            using var cts = LinkedTimeout(ct, 60);
+            await _docker.Containers.CreateContainerAsync(parameters, cts.Token).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not SandboxException)
+        {
+            throw WrapDockerError("create sandbox container", ex);
+        }
+    }
+
+    internal static (string FromImage, string? Tag) SplitImageForPull(string imageRef)
+    {
+        var trimmed = imageRef.Trim();
+        if (trimmed.Contains('@', StringComparison.Ordinal))
+            return (trimmed, null);
+        var (repo, tag) = SplitRepoTag(trimmed);
+        return (repo, string.IsNullOrEmpty(tag) ? "latest" : tag);
+    }
+
+    internal static (string Repo, string Tag) SplitRepoTag(string imageRef)
+    {
+        var trimmed = imageRef.Trim();
+        var lastSlash = trimmed.LastIndexOf('/');
+        var lastColon = trimmed.LastIndexOf(':');
+        if (lastColon > lastSlash)
+            return (trimmed[..lastColon], trimmed[(lastColon + 1)..]);
+        return (trimmed, "");
     }
 
     private List<(string HostSrc, string ContainerDest, string RelPath)> ResolveReadOnlyBindMounts(SandboxProfileEntry profile, string workdir)
@@ -286,22 +581,21 @@ public sealed class DockerSandboxProvider : IAgentSandboxProvider
 
     internal async Task<string?> ReadContainerArchiveGenAsync(string containerName, string workdir, CancellationToken ct)
     {
-        var r = await RunCliAsync(["exec", containerName, "sh", "-c", "cat \"$1/.aorg-archive-gen\" 2>/dev/null || true", "_", workdir.TrimEnd('/')], timeoutSec: 10, ct: ct).ConfigureAwait(false);
+        var r = await ExecTextAsync(containerName, ["sh", "-c", "cat \"$1/.aorg-archive-gen\" 2>/dev/null || true", "_", workdir.TrimEnd('/')], timeoutSec: 10, ct: ct).ConfigureAwait(false);
         var val = r.Stdout.Trim();
         return string.IsNullOrEmpty(val) ? null : val;
     }
 
     internal Task WriteContainerArchiveGenAsync(string containerName, string workdir, string archiveId, CancellationToken ct)
-        => RunCliAsync(["exec", containerName, "sh", "-c", "printf '%s' \"$2\" > \"$1/.aorg-archive-gen\"", "_", workdir.TrimEnd('/'), archiveId], timeoutSec: 10, ct: ct);
+        => ExecTextAsync(containerName, ["sh", "-c", "printf '%s' \"$2\" > \"$1/.aorg-archive-gen\"", "_", workdir.TrimEnd('/'), archiveId], timeoutSec: 10, ct: ct);
 
     private async Task ClearContainerWorkspaceForHydrationAsync(string containerName, string workdir, HashSet<string> roMountRels, CancellationToken ct)
     {
-        // Delete all mutable workspace entries while leaving kernel :ro bind-mount paths intact.
-        var skipArgs = new List<string> { "exec", containerName, "sh", "-c",
+        var cmd = new List<string> { "sh", "-c",
             "w=\"$1\"; shift; for p in \"$w\"/* \"$w\"/.[!.]* \"$w\"/..?*; do [ -e \"$p\" ] || [ -L \"$p\" ] || continue; rel=\"${p#$w/}\"; skip=0; for r in \"$@\"; do case \"$rel\" in \"$r\"|\"$r\"/*) skip=1 ;; esac; done; [ \"$skip\" -eq 0 ] && rm -rf \"$p\" 2>/dev/null || true; done",
             "_", workdir.TrimEnd('/') };
-        foreach (var r in roMountRels) skipArgs.Add(r);
-        await RunCliAsync(skipArgs, timeoutSec: 30, ct: ct).ConfigureAwait(false);
+        foreach (var r in roMountRels) cmd.Add(r);
+        await ExecTextAsync(containerName, cmd, timeoutSec: 30, ct: ct).ConfigureAwait(false);
     }
 
     private static HashSet<string> LoadReadOnlyPathsFromLease(SandboxLeaseRef? lease)
@@ -351,17 +645,42 @@ public sealed class DockerSandboxProvider : IAgentSandboxProvider
                 }
                 var combinedScript = string.Join("\n", setupCommands);
                 var b64 = Convert.ToBase64String(Encoding.UTF8.GetBytes(combinedScript));
-                await RunCliOrThrowAsync(
-                    ["run", "--name", builderName, baseImage, "sh", "-ec", $"echo '{b64}' | base64 -d | sh -e"],
-                    "bake sandbox profile image",
-                    300,
-                    ct).ConfigureAwait(false);
-                await RunCliOrThrowAsync(["commit", builderName, cachedTag], "commit sandbox profile image", 60, ct).ConfigureAwait(false);
+
+                await CreateContainerWithAutoPullAsync(new CreateContainerParameters
+                {
+                    Name = builderName,
+                    Image = baseImage,
+                    Cmd = ["sh", "-ec", $"echo '{b64}' | base64 -d | sh -e"]
+                }, ct).ConfigureAwait(false);
+
+                await _docker.Containers.StartContainerAsync(builderName, new ContainerStartParameters(), ct).ConfigureAwait(false);
+                using var waitCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                waitCts.CancelAfter(TimeSpan.FromSeconds(300));
+                var waitResp = await _docker.Containers.WaitContainerAsync(builderName, waitCts.Token).ConfigureAwait(false);
+                if (waitResp.StatusCode != 0)
+                {
+                    using var logStream = await _docker.Containers.GetContainerLogsAsync(
+                        builderName, tty: false, new ContainerLogsParameters { ShowStdout = true, ShowStderr = true }, ct).ConfigureAwait(false);
+                    var (_, stderr) = await logStream.ReadOutputToEndAsync(ct).ConfigureAwait(false);
+                    throw new SandboxException(SandboxErrorCode.ProviderError, $"Failed to bake sandbox profile image (exit={waitResp.StatusCode}): {stderr.Trim()}");
+                }
+
+                var (repo, tag) = SplitRepoTag(cachedTag);
+                await _docker.Images.CommitContainerChangesAsync(new CommitContainerChangesParameters
+                {
+                    ContainerID = builderName,
+                    RepositoryName = repo,
+                    Tag = tag
+                }, ct).ConfigureAwait(false);
                 return cachedTag;
+            }
+            catch (Exception ex) when (ex is not SandboxException)
+            {
+                throw WrapDockerError("bake sandbox profile image", ex);
             }
             finally
             {
-                await RunCliAsync(["rm", "-f", builderName], timeoutSec: 15, ct: CancellationToken.None).ConfigureAwait(false);
+                try { await RemoveContainerIgnoreNotFoundAsync(builderName, CancellationToken.None).ConfigureAwait(false); } catch { }
             }
         }
         finally
@@ -394,12 +713,6 @@ public sealed class DockerSandboxProvider : IAgentSandboxProvider
         return (string.IsNullOrWhiteSpace(image) ? "python:3.12-slim" : image.Trim(), postCreate);
     }
 
-    private async Task<bool> ImageExistsAsync(string tag, CancellationToken ct)
-    {
-        var r = await RunCliAsync(["image", "inspect", tag], timeoutSec: 15, ct: ct).ConfigureAwait(false);
-        return r.ExitCode == 0;
-    }
-
     private async Task SeedFilesIntoContainerAsync(
         string containerName,
         string workdir,
@@ -414,7 +727,7 @@ public sealed class DockerSandboxProvider : IAgentSandboxProvider
             bool anyCopied = false;
             foreach (var sf in profile.SeedFiles!)
             {
-                // Host readonly seeds are already kernel-enforced via `-v <src>:<dest>:ro` bind mounts!
+                // Host readonly seeds are already kernel-enforced via `:ro` bind mounts!
                 if (sf.ReadOnly && !string.IsNullOrWhiteSpace(sf.SourcePath)) continue;
                 var dest = SandboxConventions.ResolveJailedPath(staging, sf.DestinationPath, workdir);
                 if (!string.IsNullOrWhiteSpace(sf.SourcePath))
@@ -472,81 +785,144 @@ public sealed class DockerSandboxProvider : IAgentSandboxProvider
 
     internal async Task<byte[]> ExportTarGzFromContainerAsync(string containerName, string workdir, HashSet<string>? excludeRels, CancellationToken ct)
     {
-        var psi = new ProcessStartInfo(_cli)
-        {
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            UseShellExecute = false,
-            CreateNoWindow = true
-        };
-        psi.ArgumentList.Add("exec");
-        psi.ArgumentList.Add(containerName);
-        psi.ArgumentList.Add("tar");
-        psi.ArgumentList.Add("-czf");
-        psi.ArgumentList.Add("-");
-        psi.ArgumentList.Add("--exclude=./.aorg-archive-gen");
+        var cmd = new List<string> { "tar", "-czf", "-", "--exclude=./.aorg-archive-gen" };
         if (excludeRels is { Count: > 0 })
             foreach (var rel in excludeRels)
-                psi.ArgumentList.Add($"--exclude=./{rel}");
-        psi.ArgumentList.Add("-C");
-        psi.ArgumentList.Add(workdir);
-        psi.ArgumentList.Add(".");
-        using var proc = Process.Start(psi) ?? throw new SandboxException(SandboxErrorCode.ProviderError, "Failed to export container workspace.");
-        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        timeoutCts.CancelAfter(TimeSpan.FromSeconds(120));
-        using var ms = new MemoryStream();
-        var copyTask = proc.StandardOutput.BaseStream.CopyToAsync(ms, timeoutCts.Token);
-        var errTask = proc.StandardError.ReadToEndAsync(timeoutCts.Token);
-        try
-        {
-            await Task.WhenAll(copyTask, errTask, proc.WaitForExitAsync(timeoutCts.Token)).ConfigureAwait(false);
-        }
-        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
-        {
-            try { proc.Kill(entireProcessTree: true); } catch { }
+                cmd.Add($"--exclude=./{rel}");
+        cmd.Add("-C");
+        cmd.Add(workdir);
+        cmd.Add(".");
+
+        var (exitCode, stdoutBytes, stderr, _, timedOut) = await ExecRawAsync(containerName, cmd, timeoutSec: 120, ct: ct).ConfigureAwait(false);
+        if (timedOut)
             throw new SandboxException(SandboxErrorCode.ExecTimeout, "tar export timed out.");
-        }
-        var err = await errTask.ConfigureAwait(false);
-        if (proc.ExitCode != 0)
-            throw new SandboxException(SandboxErrorCode.ProviderError, $"tar export failed (exit={proc.ExitCode}): {err}");
-        return ms.ToArray();
+        if (exitCode != 0)
+            throw new SandboxException(SandboxErrorCode.ProviderError, $"tar export failed (exit={exitCode}): {stderr}");
+        return stdoutBytes;
     }
 
     internal async Task ImportTarGzIntoContainerAsync(string containerName, string workdir, ReadOnlyMemory<byte> tarGz, CancellationToken ct)
     {
-        var psi = new ProcessStartInfo(_cli)
-        {
-            RedirectStandardInput = true,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            UseShellExecute = false,
-            CreateNoWindow = true
-        };
-        foreach (var a in new[] { "exec", "-i", containerName, "tar", "-xzf", "-", "-C", workdir })
-            psi.ArgumentList.Add(a);
-        using var proc = Process.Start(psi) ?? throw new SandboxException(SandboxErrorCode.ProviderError, "Failed to import container workspace.");
-        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        timeoutCts.CancelAfter(TimeSpan.FromSeconds(120));
+        var (exitCode, _, stderr, _, timedOut) = await ExecRawAsync(
+            containerName,
+            ["tar", "-xzf", "-", "-C", workdir],
+            stdinBytes: tarGz.ToArray(),
+            timeoutSec: 120,
+            ct: ct).ConfigureAwait(false);
+        if (timedOut)
+            throw new SandboxException(SandboxErrorCode.ExecTimeout, "tar import timed out.");
+        if (exitCode != 0)
+            throw new SandboxException(SandboxErrorCode.ProviderError, $"tar import failed (exit={exitCode}): {stderr}");
+    }
 
-        // Drain stdout & stderr concurrently while writing stdin to prevent OS pipe buffer deadlocks.
-        var outTask = proc.StandardOutput.ReadToEndAsync(timeoutCts.Token);
-        var errTask = proc.StandardError.ReadToEndAsync(timeoutCts.Token);
+    internal async Task<(int ExitCode, byte[] StdoutBytes, string Stderr, long DurationMs, bool TimedOut)> ExecRawAsync(
+        string containerName,
+        IReadOnlyList<string> cmd,
+        string? workingDir = null,
+        IReadOnlyList<string>? env = null,
+        byte[]? stdinBytes = null,
+        int timeoutSec = 60,
+        CancellationToken ct = default)
+    {
+        var sw = Stopwatch.StartNew();
+        var clampedTimeout = Math.Clamp(timeoutSec, 1, 600);
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeoutCts.CancelAfter(TimeSpan.FromSeconds(clampedTimeout));
+        var token = timeoutCts.Token;
+
+        string execId;
         try
         {
-            await proc.StandardInput.BaseStream.WriteAsync(tarGz, timeoutCts.Token).ConfigureAwait(false);
-            await proc.StandardInput.BaseStream.FlushAsync(timeoutCts.Token).ConfigureAwait(false);
-            proc.StandardInput.Close();
-            await Task.WhenAll(outTask, errTask, proc.WaitForExitAsync(timeoutCts.Token)).ConfigureAwait(false);
+            var created = await _docker.Exec.ExecCreateContainerAsync(containerName, new ContainerExecCreateParameters
+            {
+                AttachStdin = stdinBytes is not null,
+                AttachStdout = true,
+                AttachStderr = true,
+                Tty = false,
+                WorkingDir = workingDir,
+                Env = env is { Count: > 0 } ? new List<string>(env) : null,
+                Cmd = new List<string>(cmd)
+            }, token).ConfigureAwait(false);
+            execId = created.ID;
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested)
         {
-            try { proc.Kill(entireProcessTree: true); } catch { }
-            throw new SandboxException(SandboxErrorCode.ExecTimeout, "tar import timed out.");
+            sw.Stop();
+            return (-1, [], $"Docker exec timed out after {clampedTimeout}s.", sw.ElapsedMilliseconds, true);
         }
-        var err = await errTask.ConfigureAwait(false);
-        if (proc.ExitCode != 0)
-            throw new SandboxException(SandboxErrorCode.ProviderError, $"tar import failed (exit={proc.ExitCode}): {err}");
+        catch (Exception ex) when (ex is not SandboxException)
+        {
+            throw WrapDockerError("create container exec", ex);
+        }
+
+        using var stdoutMs = new MemoryStream();
+        using var stderrMs = new MemoryStream();
+        try
+        {
+            using var stream = await _docker.Exec.StartAndAttachContainerExecAsync(execId, tty: false, token).ConfigureAwait(false);
+            var readTask = stream.CopyOutputToAsync(Stream.Null, stdoutMs, stderrMs, token);
+            if (stdinBytes is not null)
+            {
+                if (stdinBytes.Length > 0)
+                    await stream.WriteAsync(stdinBytes, 0, stdinBytes.Length, token).ConfigureAwait(false);
+                stream.CloseWrite();
+            }
+            await readTask.ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            sw.Stop();
+            return (-1, [], $"Docker exec timed out after {clampedTimeout}s.", sw.ElapsedMilliseconds, true);
+        }
+        catch (Exception ex) when (ex is not SandboxException)
+        {
+            throw WrapDockerError("run container exec", ex);
+        }
+
+        int exitCode = -1;
+        try
+        {
+            for (int attempt = 0; attempt < 50; attempt++)
+            {
+                var inspect = await _docker.Exec.InspectContainerExecAsync(execId, token).ConfigureAwait(false);
+                if (!inspect.Running)
+                {
+                    exitCode = (int)inspect.ExitCode;
+                    break;
+                }
+                await Task.Delay(attempt < 10 ? 15 : 100, token).ConfigureAwait(false);
+            }
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            sw.Stop();
+            return (-1, [], $"Docker exec timed out after {clampedTimeout}s.", sw.ElapsedMilliseconds, true);
+        }
+        catch (Exception ex) when (ex is not SandboxException)
+        {
+            throw WrapDockerError("inspect container exec", ex);
+        }
+
+        sw.Stop();
+        return (exitCode, stdoutMs.ToArray(), Encoding.UTF8.GetString(stderrMs.ToArray()), sw.ElapsedMilliseconds, false);
     }
+
+    internal async Task<SandboxExecResult> ExecTextAsync(
+        string containerName,
+        IReadOnlyList<string> cmd,
+        string? workingDir = null,
+        IReadOnlyList<string>? env = null,
+        int timeoutSec = 60,
+        byte[]? stdinBytes = null,
+        CancellationToken ct = default)
+    {
+        var (exitCode, stdoutBytes, stderr, durationMs, timedOut) =
+            await ExecRawAsync(containerName, cmd, workingDir, env, stdinBytes, timeoutSec, ct).ConfigureAwait(false);
+        return new SandboxExecResult(exitCode, Encoding.UTF8.GetString(stdoutBytes), stderr, durationMs, timedOut);
+    }
+
+    private SandboxException WrapDockerError(string action, Exception ex)
+        => new(SandboxErrorCode.ProviderError, $"Failed to {action} via Docker Engine API ({_endpointDescription}): {ex.Message}", ex);
 
     public async Task<SandboxLeaseRef?> SnapshotAsync(string agentName, string threadKey, CancellationToken ct = default)
     {
@@ -565,11 +941,11 @@ public sealed class DockerSandboxProvider : IAgentSandboxProvider
         }
         var existing = await _ctx.LeaseStore.LoadAsync(agentName, threadKey, ct).ConfigureAwait(false);
         if (existing is null) return false;
-        await RunCliAsync(["rm", "-f", existing.SandboxId], timeoutSec: 20, ct: ct).ConfigureAwait(false);
+        await RemoveContainerIgnoreNotFoundAsync(existing.SandboxId, ct).ConfigureAwait(false);
         if (purgeWorkspace)
         {
             var vol = existing.Metadata?.GetValueOrDefault("volume") ?? $"aorg-ws-{existing.SandboxId["aorg-sbx-".Length..]}";
-            await RunCliAsync(["volume", "rm", "-f", vol], timeoutSec: 15, ct: ct).ConfigureAwait(false);
+            await RemoveVolumeIgnoreNotFoundAsync(vol, ct).ConfigureAwait(false);
             await _ctx.LeaseStore.DeleteAsync(agentName, threadKey, ct).ConfigureAwait(false);
         }
         else
@@ -590,7 +966,11 @@ public sealed class DockerSandboxProvider : IAgentSandboxProvider
             {
                 if (snapshotOnIdle)
                     await sbx.SnapshotAsync(ct).ConfigureAwait(false);
-                await RunCliAsync(["stop", "-t", "5", sbx.SandboxId], timeoutSec: 15, ct: ct).ConfigureAwait(false);
+                try
+                {
+                    await _docker.Containers.StopContainerAsync(sbx.SandboxId, new ContainerStopParameters { WaitBeforeKillSeconds = 5 }, ct).ConfigureAwait(false);
+                }
+                catch (DockerContainerNotFoundException) { }
                 sbx.RevokeHooks();
                 _active.TryRemove(k, out _);
                 reaped++;
@@ -671,58 +1051,8 @@ public sealed class DockerSandboxProvider : IAgentSandboxProvider
     {
         foreach (var sbx in _active.Values) sbx.RevokeHooks();
         _active.Clear();
+        if (_ownsClient) _docker.Dispose();
         return ValueTask.CompletedTask;
-    }
-
-    internal async Task<SandboxExecResult> RunCliAsync(IReadOnlyList<string> args, int timeoutSec = 60, byte[]? stdinBytes = null, CancellationToken ct = default)
-    {
-        var sw = Stopwatch.StartNew();
-        var psi = new ProcessStartInfo(_cli)
-        {
-            RedirectStandardInput = stdinBytes is not null,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            UseShellExecute = false,
-            CreateNoWindow = true
-        };
-        foreach (var a in args) psi.ArgumentList.Add(a);
-
-        using var proc = Process.Start(psi) ?? throw new SandboxException(SandboxErrorCode.ProviderError, $"Failed to start container CLI '{_cli}'.");
-        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        timeoutCts.CancelAfter(TimeSpan.FromSeconds(Math.Clamp(timeoutSec, 1, 600)));
-
-        // Start draining stdout & stderr BEFORE writing stdin to prevent pipe buffer deadlocks.
-        var stdoutTask = proc.StandardOutput.ReadToEndAsync(timeoutCts.Token);
-        var stderrTask = proc.StandardError.ReadToEndAsync(timeoutCts.Token);
-
-        bool timedOut = false;
-        try
-        {
-            if (stdinBytes is not null)
-            {
-                await proc.StandardInput.BaseStream.WriteAsync(stdinBytes, timeoutCts.Token).ConfigureAwait(false);
-                await proc.StandardInput.BaseStream.FlushAsync(timeoutCts.Token).ConfigureAwait(false);
-                proc.StandardInput.Close();
-            }
-            await Task.WhenAll(stdoutTask, stderrTask, proc.WaitForExitAsync(timeoutCts.Token)).ConfigureAwait(false);
-        }
-        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
-        {
-            timedOut = true;
-            try { proc.Kill(entireProcessTree: true); } catch { }
-        }
-        var stdout = timedOut ? "" : await stdoutTask.ConfigureAwait(false);
-        var stderr = timedOut ? $"Container CLI timed out after {timeoutSec}s." : await stderrTask.ConfigureAwait(false);
-        sw.Stop();
-        return new SandboxExecResult(timedOut ? -1 : proc.ExitCode, stdout, stderr, sw.ElapsedMilliseconds, timedOut);
-    }
-
-    private async Task<SandboxExecResult> RunCliOrThrowAsync(IReadOnlyList<string> args, string action, int timeoutSec, CancellationToken ct)
-    {
-        var r = await RunCliAsync(args, timeoutSec, ct: ct).ConfigureAwait(false);
-        if (r.ExitCode != 0)
-            throw new SandboxException(SandboxErrorCode.ProviderError, $"Failed to {action} (exit={r.ExitCode}): {r.Stderr.Trim()}");
-        return r;
     }
 
     private static string ResolveContainerPath(string workdir, string relativePath)
@@ -804,27 +1134,31 @@ public sealed class DockerSandboxProvider : IAgentSandboxProvider
                 ? _workdir
                 : ResolveContainerPath(_workdir, request.WorkingDirectory);
 
-            var args = new List<string> { "exec", "-w", execDir };
-            // Always pass active runtime hooks (proxy/identity tokens + ports) so reattached containers never use stale tokens.
+            var envList = new List<string>();
             var hookKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             if (_hooks is not null)
             {
                 foreach (var (k, v) in _hooks.ContainerEnv)
                 {
                     hookKeys.Add(k);
-                    args.AddRange(["-e", $"{k}={v}"]);
+                    envList.Add($"{k}={v}");
                 }
             }
             if (request.ExtraEnv is { Count: > 0 })
                 foreach (var (k, v) in request.ExtraEnv)
                     if (!hookKeys.Contains(k))
-                        args.AddRange(["-e", $"{k}={v}"]);
+                        envList.Add($"{k}={v}");
             var shellCmd = _profile.PersistUserToolchains
                 ? $"export PATH=\"${{AORG_TOOLS_PATH_PREFIX}}:$PATH\"; {request.Command}"
                 : request.Command;
-            args.AddRange([_containerName, "sh", "-c", shellCmd]);
 
-            var res = await _provider.RunCliAsync(args, request.TimeoutSeconds, ct: ct).ConfigureAwait(false);
+            var res = await _provider.ExecTextAsync(
+                _containerName,
+                ["sh", "-c", shellCmd],
+                workingDir: execDir,
+                env: envList,
+                timeoutSec: request.TimeoutSeconds,
+                ct: ct).ConfigureAwait(false);
             _provider.RecordAudit("exec", AgentName, ThreadKey,
                 $"docker exec exit={res.ExitCode} ({res.DurationMs}ms): {(request.Command.Length <= 120 ? request.Command : request.Command[..120] + "...")}",
                 new Dictionary<string, string> { ["exitCode"] = res.ExitCode.ToString(), ["durationMs"] = res.DurationMs.ToString() });
@@ -848,7 +1182,7 @@ public sealed class DockerSandboxProvider : IAgentSandboxProvider
                   printf '%s\t%s\t%s\n' "$t" "$sz" "$rel"
                 done
                 """;
-            var res = await _provider.RunCliAsync(["exec", _containerName, "sh", "-c", script, "_", cpath, _workdir.TrimEnd('/')], timeoutSec: 15, ct: ct).ConfigureAwait(false);
+            var res = await _provider.ExecTextAsync(_containerName, ["sh", "-c", script, "_", cpath, _workdir.TrimEnd('/')], timeoutSec: 15, ct: ct).ConfigureAwait(false);
             if (res.ExitCode == 44)
                 throw new SandboxException(SandboxErrorCode.NotFound, $"Directory '{relativePath}' not found.");
             if (res.ExitCode == 45)
@@ -883,8 +1217,9 @@ public sealed class DockerSandboxProvider : IAgentSandboxProvider
                 [ "$sz" -le "$maxb" ] || exit 47
                 base64 "$f" | tr -d '\n'
                 """;
-            var res = await _provider.RunCliAsync(
-                ["exec", _containerName, "sh", "-c", script, "_", cpath, _workdir.TrimEnd('/'), maxBytes.ToString(CultureInfo.InvariantCulture)],
+            var res = await _provider.ExecTextAsync(
+                _containerName,
+                ["sh", "-c", script, "_", cpath, _workdir.TrimEnd('/'), maxBytes.ToString(CultureInfo.InvariantCulture)],
                 timeoutSec: 30, ct: ct).ConfigureAwait(false);
             if (res.ExitCode == 44)
                 throw new SandboxException(SandboxErrorCode.NotFound, $"File '{relativePath}' not found.");
@@ -915,8 +1250,9 @@ public sealed class DockerSandboxProvider : IAgentSandboxProvider
                 if [ -e "$f" ] && [ ! -w "$f" ]; then exit 46; fi
                 mkdir -p "$(dirname "$f")" && cat > "$f"
                 """;
-            var res = await _provider.RunCliAsync(
-                ["exec", "-i", _containerName, "sh", "-c", script, "_", cpath, _workdir.TrimEnd('/')],
+            var res = await _provider.ExecTextAsync(
+                _containerName,
+                ["sh", "-c", script, "_", cpath, _workdir.TrimEnd('/')],
                 timeoutSec: 30,
                 stdinBytes: bytes.ToArray(),
                 ct: ct).ConfigureAwait(false);
@@ -956,8 +1292,9 @@ public sealed class DockerSandboxProvider : IAgentSandboxProvider
                 case "$rp" in "$w"|"$w"/*) ;; *) exit 45 ;; esac
                 rm -rf "$f"
                 """;
-            var res = await _provider.RunCliAsync(
-                ["exec", _containerName, "sh", "-c", script, "_", cpath, _workdir.TrimEnd('/')],
+            var res = await _provider.ExecTextAsync(
+                _containerName,
+                ["sh", "-c", script, "_", cpath, _workdir.TrimEnd('/')],
                 timeoutSec: 15, ct: ct).ConfigureAwait(false);
             if (res.ExitCode == 44) return false;
             if (res.ExitCode == 45)
@@ -992,8 +1329,18 @@ public sealed class DockerSandboxProvider : IAgentSandboxProvider
             if (_ctx.Binding.SnapshotOnIdle)
             {
                 var tag = $"aorg-sbx-snap:{SandboxId}-{DateTimeOffset.UtcNow:yyyyMMddHHmmss}";
-                var commitRes = await _provider.RunCliAsync(["commit", _containerName, tag], timeoutSec: 60, ct: ct).ConfigureAwait(false);
-                if (commitRes.ExitCode == 0) snapId = tag;
+                try
+                {
+                    var (repo, tagPart) = SplitRepoTag(tag);
+                    await _provider._docker.Images.CommitContainerChangesAsync(new CommitContainerChangesParameters
+                    {
+                        ContainerID = _containerName,
+                        RepositoryName = repo,
+                        Tag = tagPart
+                    }, ct).ConfigureAwait(false);
+                    snapId = tag;
+                }
+                catch { /* best-effort snapshot commit */ }
             }
 
             _lease = _lease with
@@ -1014,10 +1361,10 @@ public sealed class DockerSandboxProvider : IAgentSandboxProvider
         public async Task DestroyAsync(bool purgeWorkspace = false, CancellationToken ct = default)
         {
             RevokeHooks();
-            await _provider.RunCliAsync(["rm", "-f", _containerName], timeoutSec: 20, ct: ct).ConfigureAwait(false);
+            await _provider.RemoveContainerIgnoreNotFoundAsync(_containerName, ct).ConfigureAwait(false);
             if (purgeWorkspace)
             {
-                await _provider.RunCliAsync(["volume", "rm", "-f", _volumeName], timeoutSec: 15, ct: ct).ConfigureAwait(false);
+                await _provider.RemoveVolumeIgnoreNotFoundAsync(_volumeName, ct).ConfigureAwait(false);
                 await _ctx.LeaseStore.DeleteAsync(AgentName, ThreadKey, ct).ConfigureAwait(false);
             }
             else

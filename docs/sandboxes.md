@@ -26,11 +26,23 @@ When Node B picks up a thread previously executed on Node A:
 
 | Backend | Isolation | Cross-OS Parity | Multi-Node Portability | Best For |
 | :--- | :--- | :--- | :--- | :--- |
-| `local_dir` | Path-jailed directory + symlink/traversal blocks + secret scrubbing | macOS, Linux, Windows | Shared NFS/SMB mount or `workspace_archive = "filestore"` | Fast local dev without Docker, CI unit tests, Copilot SDK local workspace |
-| `docker` (also `oci`) | Linux OCI container (`--cap-drop=ALL`, `no-new-privileges`, CPU/mem/PID caps, `--network=none` or proxy) | Identical Linux userspace via Docker Desktop / Podman / OrbStack / WSL2 | Named volume + `workspace_archive = "filestore"` + overlay image snapshots | Local dev with real package installs, self-hosted single-node or multi-node |
-| `k8s_agent_sandbox` | Kubernetes SIG Apps `SandboxClaim` / `SandboxWarmPool` (gVisor / Kata Containers) | Linux pods | Native cluster scheduling & stable pod DNS | Self-hosted EKS, AKS, GKE, k3s, Orleans silo clusters |
+| `local_dir` | Path-jailed directory + symlink/traversal blocks + secret scrubbing | macOS, Linux, Windows (`sandbox_exec` is local-dev only; requires host `/bin/sh` or `cmd.exe`) | Shared NFS/SMB mount or `workspace_archive = "filestore"` | Fast local dev without Docker, CI unit tests, Copilot SDK local workspace (file tools work without a shell; `sandbox_exec` is not supported in the chiseled `aorg-server` image) |
+| `docker` (also `oci`) | Linux OCI container (`--cap-drop=ALL`, `no-new-privileges`, CPU/mem/PID caps, `--network=none` or proxy) | Direct Docker Engine API over `/var/run/docker.sock`, Windows named pipe, or `DOCKER_HOST` (no `docker` CLI needed) | Named volume + `workspace_archive = "filestore"` + overlay image snapshots | Local dev with real package installs, self-hosted single-node or multi-node, and chiseled `aorg-server` with `/var/run/docker.sock` mounted |
+| `k8s_agent_sandbox` | Kubernetes SIG Apps `SandboxClaim` / `SandboxWarmPool` (gVisor / Kata Containers) | Direct Kubernetes API (in-cluster ServiceAccount, `kubeconfig`, or `api_endpoint`; Pod exec via WebSocket `v4.channel.k8s.io`, no `kubectl` needed) | Native cluster scheduling & stable pod DNS | Self-hosted EKS, AKS, GKE, k3s, Orleans silo clusters, and chiseled `aorg-server` in Kubernetes |
 | `aca_sandbox` | Azure Container Apps Dynamic Sessions / SandboxGroups (Hyper-V microVM) | Linux microVM | Native session identifier & snapshots | Managed Azure deployments with hypervisor isolation |
 | `daytona` / `e2b` | Managed cloud microVM / container sandboxes | Linux microVM | Native `sandbox_id` reconnect & snapshots | Zero-ops SaaS coding/build sandboxes & DeepAgents parity |
+
+### Minimal / Chiseled Container Images (`ghcr.io/danielgerlag/aorg-server`)
+
+The published `aorg-server` image stays minimal/chiseled (no `/bin/sh`, no `docker` CLI, no `kubectl`). Both `.NET` and `Python` runtimes use the official Docker and Kubernetes SDKs packaged as optional providers (while keeping `AutoOrg.Runtime` and `autoorg-core` core zero-dependency):
+
+- **`.NET` optional packages** (bundled automatically in `aorg-server` and `aorg` CLI; custom hosts reference and register them at startup):
+  - `AutoOrg.Sandbox.Docker` (`Docker.DotNet` SDK) — call `DockerSandboxProviders.Register()`.
+  - `AutoOrg.Sandbox.Kubernetes` (`KubernetesClient` SDK) — call `KubernetesSandboxProviders.Register()`.
+- **`Python` optional extras:** `pip install 'autoorg-core[docker]'`, `'autoorg-core[kubernetes]'`, or `'autoorg-core[sandboxes]'` (also exposed on `autoorg-langgraph`).
+- **`docker`:** Talks directly to the Docker Engine API over `/var/run/docker.sock` (or `DOCKER_HOST` / `[sandboxes].docker_host` / Windows named pipe `npipe://./pipe/docker_engine`). Mount `-v /var/run/docker.sock:/var/run/docker.sock` into `aorg-server` — no `docker` CLI is required.
+- **`k8s_agent_sandbox`:** Calls the Kubernetes API directly via the pod's mounted ServiceAccount, a `kubeconfig` file (`[sandboxes].kubeconfig` / `KUBECONFIG` / `~/.kube/config`, including exec credential plugins and mTLS), `[sandboxes].kube_api_server`, or an HTTP router (`[sandboxes].api_endpoint`), executing commands over Kubernetes Pod Exec WebSockets — no `kubectl` is required.
+- **`local_dir`:** File tools (`sandbox_list_files`, `sandbox_read_file`, `sandbox_write_file`, `sandbox_edit_file`, `sandbox_delete_file`, `sandbox_publish_file`) work without a shell, but **`sandbox_exec` is local-development only** and returns an explicit `ProviderError` when `/bin/sh` is unavailable (such as inside the chiseled `aorg-server` image). Use `docker`, `k8s_agent_sandbox`, `aca_sandbox`, `daytona`, or `e2b` for containerized command execution.
 
 ---
 
@@ -48,7 +60,8 @@ connection_string = "${AZURE_STORAGE_CONN}"
 [sandboxes]
 backend = "docker"                # "local_dir" | "docker" | "k8s_agent_sandbox" | "aca_sandbox" | "daytona" | "e2b"
 root_dir = "../data/sandboxes"    # local_dir only (local disk or NFS/SMB mount)
-container_cli = "docker"          # optional: "podman" or custom docker path
+# docker_host = "unix:///var/run/docker.sock" # optional override (defaults to DOCKER_HOST or platform socket/pipe; no docker CLI needed)
+# kubeconfig = "/path/to/kubeconfig"          # optional k8s_agent_sandbox override (defaults to in-cluster ServiceAccount, KUBECONFIG, or ~/.kube/config; no kubectl needed)
 idle_ttl_minutes = 30
 snapshot_on_idle = true
 workspace_archive = "filestore"   # "none" | "filestore" (archives /workspace into [files] for cross-node hydration)

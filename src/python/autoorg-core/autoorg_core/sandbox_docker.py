@@ -1,13 +1,17 @@
-"""Cross-OS portable OCI container sandbox provider (Docker Desktop, Podman, OrbStack, Linux Docker Engine)."""
+"""Cross-OS portable OCI container sandbox provider powered by the official `docker` Python SDK
+over `/var/run/docker.sock` (Linux/macOS), Windows named pipe, or `DOCKER_HOST` — no `docker` CLI required.
+Install optional extra: `pip install 'autoorg-core[docker]'` (or `'autoorg-core[sandboxes]'`)."""
 from __future__ import annotations
 
 import base64
 from collections import deque
 from datetime import datetime, timezone
 import json
+import os
 from pathlib import Path
 import shutil
-import subprocess
+import socket
+import sys
 import tempfile
 import threading
 import time
@@ -40,6 +44,450 @@ from .sandbox_local import list_directory_entries
 
 def _resolve_container_path(workdir: str, relative_path: str) -> str:
     return resolve_jailed_posix_path(workdir, relative_path)[0]
+
+
+def _split_repo_tag(image_ref: str) -> tuple[str, str]:
+    trimmed = image_ref.strip()
+    last_slash = trimmed.rfind("/")
+    last_colon = trimmed.rfind(":")
+    if last_colon > last_slash:
+        return trimmed[:last_colon], trimmed[last_colon + 1 :]
+    return trimmed, ""
+
+
+class _DockerExecRawResult:
+    __slots__ = ("exit_code", "stdout_bytes", "stderr", "duration_ms", "timed_out")
+
+    def __init__(self, exit_code: int, stdout_bytes: bytes, stderr: str, duration_ms: int, timed_out: bool = False) -> None:
+        self.exit_code = exit_code
+        self.stdout_bytes = stdout_bytes
+        self.stderr = stderr
+        self.duration_ms = duration_ms
+        self.timed_out = timed_out
+
+    def to_text_result(self) -> SandboxExecResult:
+        return SandboxExecResult(
+            exit_code=self.exit_code,
+            stdout=self.stdout_bytes.decode("utf-8", errors="replace"),
+            stderr=self.stderr,
+            duration_ms=self.duration_ms,
+            timed_out=self.timed_out,
+        )
+
+
+class _DockerSdkClient:
+    """Thin adapter around the official `docker` Python SDK (`pip install 'autoorg-core[docker]'`)."""
+
+    def __init__(self, cfg: dict[str, Any]) -> None:
+        self._cfg = cfg
+        self._lock = threading.Lock()
+        self._client: Any = None
+        self.endpoint_description = self._describe_endpoint(cfg)
+
+    @staticmethod
+    def _resolve_base_url(cfg: dict[str, Any]) -> str | None:
+        for key in ("docker_host", "socket_path"):
+            val = str(cfg.get(key) or "").strip()
+            if val:
+                return f"unix://{val}" if val.startswith("/") else val
+        if os.environ.get("DOCKER_HOST", "").strip():
+            return None  # let docker.from_env() handle DOCKER_HOST + DOCKER_TLS_VERIFY + DOCKER_CERT_PATH
+        if os.name != "nt" and not os.path.exists("/var/run/docker.sock") and sys.platform == "darwin":
+            home = Path.home()
+            for candidate in (home / ".docker" / "run" / "docker.sock", home / ".orbstack" / "run" / "docker.sock"):
+                if candidate.exists():
+                    return f"unix://{candidate}"
+        return None
+
+    @classmethod
+    def _describe_endpoint(cls, cfg: dict[str, Any]) -> str:
+        base = cls._resolve_base_url(cfg)
+        if base:
+            return base
+        env_host = os.environ.get("DOCKER_HOST", "").strip()
+        if env_host:
+            return env_host
+        return "npipe:////./pipe/docker_engine" if os.name == "nt" else "unix:///var/run/docker.sock"
+
+    def _get_client(self) -> Any:
+        if self._client is not None:
+            return self._client
+        with self._lock:
+            if self._client is not None:
+                return self._client
+            try:
+                import docker  # type: ignore[import-not-found]
+            except ImportError as exc:
+                raise SandboxError(
+                    "PROVIDER_ERROR",
+                    "Docker sandbox backend requires the official 'docker' Python SDK. "
+                    "Install it with: pip install 'autoorg-core[docker]' (or 'autoorg-core[sandboxes]').",
+                ) from exc
+            try:
+                base_url = self._resolve_base_url(self._cfg)
+                self._client = docker.DockerClient(base_url=base_url, timeout=600) if base_url else docker.from_env(timeout=600)
+                return self._client
+            except Exception as exc:
+                raise SandboxError(
+                    "PROVIDER_ERROR",
+                    f"Failed to connect to Docker Engine ({self.endpoint_description}): {exc}",
+                ) from exc
+
+    def _is_not_found(self, exc: Exception) -> bool:
+        try:
+            from docker.errors import APIError, ImageNotFound, NotFound  # type: ignore[import-not-found]
+
+            if isinstance(exc, (NotFound, ImageNotFound)):
+                return True
+            if isinstance(exc, APIError) and getattr(exc, "status_code", None) == 404:
+                return True
+        except ImportError:
+            pass
+        return getattr(exc, "status_code", None) == 404
+
+    def inspect_container_running(self, container_name: str) -> tuple[bool, bool]:
+        client = self._get_client()
+        try:
+            info = client.api.inspect_container(container_name)
+            return True, bool((info.get("State") or {}).get("Running", False))
+        except Exception as exc:
+            if self._is_not_found(exc):
+                return False, False
+            raise SandboxError("PROVIDER_ERROR", f"Failed to inspect container '{container_name}': {exc}") from exc
+
+    def start_container(self, container_name: str, timeout_sec: float = 30.0) -> tuple[bool, str]:
+        client = self._get_client()
+        try:
+            client.api.start(container_name)
+            return True, ""
+        except Exception as exc:
+            return False, str(exc)
+
+    def stop_container(self, container_name: str, stop_timeout_sec: int = 5) -> None:
+        client = self._get_client()
+        try:
+            client.api.stop(container_name, timeout=max(1, min(int(stop_timeout_sec), 60)))
+        except Exception as exc:
+            if not self._is_not_found(exc):
+                raise SandboxError("PROVIDER_ERROR", f"Failed to stop container '{container_name}': {exc}") from exc
+
+    def remove_container(self, container_name: str, force: bool = True) -> None:
+        client = self._get_client()
+        try:
+            client.api.remove_container(container_name, force=force)
+        except Exception as exc:
+            if not self._is_not_found(exc):
+                raise SandboxError("PROVIDER_ERROR", f"Failed to remove container '{container_name}': {exc}") from exc
+
+    def volume_exists(self, volume_name: str) -> bool:
+        client = self._get_client()
+        try:
+            client.api.inspect_volume(volume_name)
+            return True
+        except Exception as exc:
+            if self._is_not_found(exc):
+                return False
+            raise SandboxError("PROVIDER_ERROR", f"Failed to inspect volume '{volume_name}': {exc}") from exc
+
+    def create_volume(self, volume_name: str) -> None:
+        client = self._get_client()
+        try:
+            client.api.create_volume(name=volume_name)
+        except Exception as exc:
+            raise SandboxError("PROVIDER_ERROR", f"Failed to create sandbox volume '{volume_name}': {exc}") from exc
+
+    def remove_volume(self, volume_name: str, force: bool = True) -> None:
+        client = self._get_client()
+        try:
+            client.api.remove_volume(volume_name, force=force)
+        except Exception as exc:
+            if not self._is_not_found(exc):
+                raise SandboxError("PROVIDER_ERROR", f"Failed to remove volume '{volume_name}': {exc}") from exc
+
+    def network_exists(self, network_name: str) -> bool:
+        client = self._get_client()
+        try:
+            client.api.inspect_network(network_name)
+            return True
+        except Exception as exc:
+            if self._is_not_found(exc):
+                return False
+            raise SandboxError("PROVIDER_ERROR", f"Failed to inspect network '{network_name}': {exc}") from exc
+
+    def create_internal_network(self, network_name: str) -> tuple[bool, str]:
+        client = self._get_client()
+        try:
+            client.api.create_network(network_name, internal=True, check_duplicate=True)
+            return True, ""
+        except Exception as exc:
+            return False, str(exc)
+
+    def image_exists(self, image_ref: str) -> bool:
+        client = self._get_client()
+        try:
+            client.api.inspect_image(image_ref)
+            return True
+        except Exception as exc:
+            if self._is_not_found(exc):
+                return False
+            raise SandboxError("PROVIDER_ERROR", f"Failed to inspect image '{image_ref}': {exc}") from exc
+
+    def pull_image(self, image_ref: str) -> None:
+        client = self._get_client()
+        try:
+            if "@" in image_ref:
+                client.images.pull(image_ref)
+            else:
+                repo, tag = _split_repo_tag(image_ref)
+                client.images.pull(repo, tag=tag or "latest")
+        except Exception as exc:
+            raise SandboxError("PROVIDER_ERROR", f"Failed to pull image '{image_ref}': {exc}") from exc
+
+    def create_container(self, container_name: str, payload: dict[str, Any]) -> str:
+        client = self._get_client()
+        hc = payload.get("HostConfig") or {}
+        host_config = None
+        if hc:
+            hc_kwargs: dict[str, Any] = {}
+            if hc.get("Binds"):
+                hc_kwargs["binds"] = hc["Binds"]
+            if hc.get("CapDrop"):
+                hc_kwargs["cap_drop"] = hc["CapDrop"]
+            if hc.get("SecurityOpt"):
+                hc_kwargs["security_opt"] = hc["SecurityOpt"]
+            if hc.get("PidsLimit") is not None:
+                hc_kwargs["pids_limit"] = hc["PidsLimit"]
+            if hc.get("NanoCpus") is not None:
+                hc_kwargs["nano_cpus"] = hc["NanoCpus"]
+            if hc.get("Memory") is not None:
+                hc_kwargs["mem_limit"] = hc["Memory"]
+            if hc.get("NetworkMode"):
+                hc_kwargs["network_mode"] = hc["NetworkMode"]
+            if hc.get("ExtraHosts"):
+                eh: dict[str, str] = {}
+                for entry in hc["ExtraHosts"]:
+                    if ":" in entry:
+                        k, v = entry.split(":", 1)
+                        eh[k] = v
+                if eh:
+                    hc_kwargs["extra_hosts"] = eh
+            host_config = client.api.create_host_config(**hc_kwargs)
+
+        create_kwargs: dict[str, Any] = {
+            "image": payload["Image"],
+            "command": payload.get("Cmd"),
+            "name": container_name,
+            "working_dir": payload.get("WorkingDir"),
+            "environment": payload.get("Env"),
+            "labels": payload.get("Labels"),
+            "host_config": host_config,
+        }
+        try:
+            res = client.api.create_container(**create_kwargs)
+            return str(res.get("Id") or container_name)
+        except Exception as exc:
+            from docker.errors import ImageNotFound  # type: ignore[import-not-found]
+
+            is_missing_image = isinstance(exc, ImageNotFound) or (
+                self._is_not_found(exc) and "no such image" in str(exc).lower()
+            )
+            if not is_missing_image:
+                raise SandboxError("PROVIDER_ERROR", f"Failed to create sandbox container '{container_name}': {exc}") from exc
+            self.pull_image(str(payload["Image"]))
+            try:
+                res = client.api.create_container(**create_kwargs)
+                return str(res.get("Id") or container_name)
+            except Exception as retry_exc:
+                raise SandboxError("PROVIDER_ERROR", f"Failed to create sandbox container '{container_name}': {retry_exc}") from retry_exc
+
+    def wait_container(self, container_name: str, timeout_sec: float = 300.0) -> int:
+        client = self._get_client()
+        try:
+            res = client.api.wait(container_name, timeout=timeout_sec)
+            return int(res.get("StatusCode", 0))
+        except Exception as exc:
+            raise SandboxError("PROVIDER_ERROR", f"Failed to wait for container '{container_name}': {exc}") from exc
+
+    def get_container_logs(self, container_name: str) -> tuple[str, str]:
+        client = self._get_client()
+        try:
+            out = client.api.logs(container_name, stdout=True, stderr=False)
+            err = client.api.logs(container_name, stdout=False, stderr=True)
+            return (
+                out.decode("utf-8", errors="replace") if isinstance(out, (bytes, bytearray)) else str(out),
+                err.decode("utf-8", errors="replace") if isinstance(err, (bytes, bytearray)) else str(err),
+            )
+        except Exception as exc:
+            raise SandboxError("PROVIDER_ERROR", f"Failed to read container logs '{container_name}': {exc}") from exc
+
+    def commit_container(self, container_name: str, image_tag: str, timeout_sec: float = 60.0) -> tuple[bool, str]:
+        client = self._get_client()
+        repo, tag = _split_repo_tag(image_tag)
+        try:
+            client.api.commit(container_name, repository=repo, tag=tag or None)
+            return True, ""
+        except Exception as exc:
+            return False, str(exc)
+
+    def exec_raw(
+        self,
+        container_name: str,
+        cmd: list[str],
+        *,
+        working_dir: str | None = None,
+        env: list[str] | None = None,
+        stdin_bytes: bytes | None = None,
+        timeout_sec: int = 60,
+    ) -> _DockerExecRawResult:
+        from docker.utils.socket import frames_iter  # type: ignore[import-not-found]
+
+        client = self._get_client()
+        t0 = time.monotonic()
+        clamped = max(1, min(int(timeout_sec), 600))
+        try:
+            created = client.api.exec_create(
+                container_name,
+                cmd,
+                stdout=True,
+                stderr=True,
+                stdin=(stdin_bytes is not None),
+                tty=False,
+                workdir=working_dir,
+                environment=env,
+            )
+            exec_id = str(created["Id"])
+        except Exception as exc:
+            raise SandboxError("PROVIDER_ERROR", f"Failed to create container exec: {exc}") from exc
+
+        stdout = bytearray()
+        stderr = bytearray()
+        timed_out_ev = threading.Event()
+        if stdin_bytes is None:
+            cs = client.api.exec_start(exec_id, stream=True, demux=True)
+            resp_obj = getattr(cs, "_response", None)
+            raw_obj = getattr(getattr(resp_obj, "raw", None), "_fp", None)
+            raw_sock = getattr(getattr(raw_obj, "fp", None), "raw", None)
+            raw_sock = getattr(raw_sock, "_sock", raw_sock)
+
+            def _abort_stream() -> None:
+                timed_out_ev.set()
+                try:
+                    if raw_sock is not None:
+                        if hasattr(raw_sock, "shutdown"):
+                            try:
+                                raw_sock.shutdown(socket.SHUT_RDWR)
+                            except OSError:
+                                pass
+                        raw_sock.close()
+                except Exception:
+                    pass
+                try:
+                    cs.close()
+                except Exception:
+                    pass
+
+            timer = threading.Timer(float(clamped), _abort_stream)
+            timer.daemon = True
+            timer.start()
+            try:
+                for out_b, err_b in cs:
+                    if out_b:
+                        stdout.extend(out_b)
+                    if err_b:
+                        stderr.extend(err_b)
+            except Exception as exc:
+                if timed_out_ev.is_set() or isinstance(exc, (TimeoutError, socket.timeout)) or "timed out" in str(exc).lower():
+                    return _DockerExecRawResult(-1, b"", f"Docker exec timed out after {clamped}s.", int((time.monotonic() - t0) * 1000), True)
+                raise SandboxError("PROVIDER_ERROR", f"Failed to run container exec: {exc}") from exc
+            finally:
+                timer.cancel()
+                try:
+                    cs.close()
+                except Exception:
+                    pass
+            if timed_out_ev.is_set():
+                return _DockerExecRawResult(-1, b"", f"Docker exec timed out after {clamped}s.", int((time.monotonic() - t0) * 1000), True)
+        else:
+            sock = client.api.exec_start(exec_id, socket=True, demux=False)
+            raw_sock = getattr(sock, "_sock", sock)
+
+            def _abort_sock() -> None:
+                timed_out_ev.set()
+                try:
+                    if hasattr(raw_sock, "shutdown"):
+                        try:
+                            raw_sock.shutdown(socket.SHUT_RDWR)
+                        except OSError:
+                            pass
+                    sock.close()
+                except Exception:
+                    pass
+
+            timer = threading.Timer(float(clamped), _abort_sock)
+            timer.daemon = True
+            timer.start()
+            try:
+                writer_err: list[BaseException] = []
+
+                def _write_stdin() -> None:
+                    try:
+                        if stdin_bytes:
+                            raw_sock.sendall(stdin_bytes)
+                        if hasattr(raw_sock, "shutdown"):
+                            raw_sock.shutdown(socket.SHUT_WR)
+                    except BaseException as exc:  # noqa: BLE001
+                        writer_err.append(exc)
+
+                writer_thread = threading.Thread(target=_write_stdin, daemon=True)
+                writer_thread.start()
+
+                for stream_type, chunk in frames_iter(sock, tty=False):
+                    if stream_type == 2:
+                        stderr.extend(chunk)
+                    else:
+                        stdout.extend(chunk)
+
+                writer_thread.join(timeout=5.0)
+                if timed_out_ev.is_set():
+                    return _DockerExecRawResult(-1, b"", f"Docker exec timed out after {clamped}s.", int((time.monotonic() - t0) * 1000), True)
+                if writer_err and not stdout and not stderr:
+                    raise SandboxError("PROVIDER_ERROR", f"Failed writing stdin to Docker exec: {writer_err[0]}")
+            except Exception as exc:
+                if timed_out_ev.is_set() or isinstance(exc, (TimeoutError, socket.timeout)):
+                    return _DockerExecRawResult(-1, b"", f"Docker exec timed out after {clamped}s.", int((time.monotonic() - t0) * 1000), True)
+                raise SandboxError("PROVIDER_ERROR", f"Failed to run container exec: {exc}") from exc
+            finally:
+                timer.cancel()
+                try:
+                    sock.close()
+                except Exception:
+                    pass
+
+        exit_code = -1
+        for attempt in range(50):
+            info = client.api.exec_inspect(exec_id)
+            if not info.get("Running", False):
+                ec = info.get("ExitCode")
+                exit_code = int(ec) if ec is not None else 0
+                break
+            time.sleep(0.015 if attempt < 10 else 0.1)
+
+        return _DockerExecRawResult(
+            exit_code=exit_code,
+            stdout_bytes=bytes(stdout),
+            stderr=stderr.decode("utf-8", errors="replace"),
+            duration_ms=int((time.monotonic() - t0) * 1000),
+            timed_out=False,
+        )
+
+    def close(self) -> None:
+        with self._lock:
+            if self._client is not None:
+                try:
+                    self._client.close()
+                except Exception:
+                    pass
+                self._client = None
 
 
 class DockerSandbox:
@@ -102,22 +550,27 @@ class DockerSandbox:
         extra_env: dict[str, str] | None = None,
     ) -> SandboxExecResult:
         exec_dir = _resolve_container_path(self.workdir, working_directory) if working_directory else self.workdir
-        args = ["exec", "-w", exec_dir]
+        env_list: list[str] = []
         hook_keys: set[str] = set()
         if self._hooks is not None:
             for k, v in self._hooks.container_env.items():
                 hook_keys.add(k.lower())
-                args.extend(["-e", f"{k}={v}"])
+                env_list.append(f"{k}={v}")
         for k, v in (extra_env or {}).items():
             if k.lower() not in hook_keys:
-                args.extend(["-e", f"{k}={v}"])
+                env_list.append(f"{k}={v}")
         shell_cmd = (
             f'export PATH="${{AORG_TOOLS_PATH_PREFIX}}:$PATH"; {command}'
             if bool(self._profile.get("persist_user_toolchains", True))
             else command
         )
-        args.extend([self._container, "sh", "-c", shell_cmd])
-        res = self._provider._run_cli(args, timeout_sec=timeout_sec)
+        res = self._provider._exec_text(
+            self._container,
+            ["sh", "-c", shell_cmd],
+            working_dir=exec_dir,
+            env=env_list,
+            timeout_sec=timeout_sec,
+        )
         self._provider._record_audit(
             "exec",
             self.agent_name,
@@ -143,8 +596,8 @@ class DockerSandbox:
             '  printf "%s\\t%s\\t%s\\n" "$t" "$sz" "$rel"\n'
             'done\n'
         )
-        res = self._provider._run_cli(
-            ["exec", self._container, "sh", "-c", script, "_", cpath, self.workdir.rstrip("/")], timeout_sec=15
+        res = self._provider._exec_text(
+            self._container, ["sh", "-c", script, "_", cpath, self.workdir.rstrip("/")], timeout_sec=15
         )
         if res.exit_code == 44:
             raise SandboxError("NOT_FOUND", f"Directory '{relative_path}' not found.")
@@ -181,8 +634,8 @@ class DockerSandbox:
             '[ "$sz" -le "$maxb" ] || exit 47\n'
             'base64 "$f" | tr -d "\\n"\n'
         )
-        res = self._provider._run_cli(
-            ["exec", self._container, "sh", "-c", script, "_", cpath, self.workdir.rstrip("/"), str(max_bytes)],
+        res = self._provider._exec_text(
+            self._container, ["sh", "-c", script, "_", cpath, self.workdir.rstrip("/"), str(max_bytes)],
             timeout_sec=30,
         )
         if res.exit_code == 44:
@@ -212,8 +665,9 @@ class DockerSandbox:
             'if [ -e "$f" ] && [ ! -w "$f" ]; then exit 46; fi\n'
             'mkdir -p "$(dirname "$f")" && cat > "$f"\n'
         )
-        res = self._provider._run_cli(
-            ["exec", "-i", self._container, "sh", "-c", script, "_", cpath, self.workdir.rstrip("/")],
+        res = self._provider._exec_text(
+            self._container,
+            ["sh", "-c", script, "_", cpath, self.workdir.rstrip("/")],
             timeout_sec=30,
             stdin_bytes=data,
         )
@@ -250,8 +704,8 @@ class DockerSandbox:
             'case "$rp" in "$w"|"$w"/*) ;; *) exit 45 ;; esac\n'
             'rm -rf "$f"\n'
         )
-        res = self._provider._run_cli(
-            ["exec", self._container, "sh", "-c", script, "_", cpath, self.workdir.rstrip("/")], timeout_sec=15
+        res = self._provider._exec_text(
+            self._container, ["sh", "-c", script, "_", cpath, self.workdir.rstrip("/")], timeout_sec=15
         )
         if res.exit_code == 44:
             return False
@@ -286,8 +740,8 @@ class DockerSandbox:
         snap_id = self.current_lease.snapshot_id
         if bool(self._provider._cfg.get("snapshot_on_idle", True)):
             tag = f"aorg-sbx-snap:{self.sandbox_id}-{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S')}"
-            commit_res = self._provider._run_cli(["commit", self._container, tag], timeout_sec=60)
-            if commit_res.exit_code == 0:
+            committed, _ = self._provider._docker.commit_container(self._container, tag, timeout_sec=60)
+            if committed:
                 snap_id = tag
 
         self.current_lease.state = "snapshotted"
@@ -307,9 +761,9 @@ class DockerSandbox:
 
     def destroy(self, purge_workspace: bool = False) -> None:
         self.revoke_hooks()
-        self._provider._run_cli(["rm", "-f", self._container], timeout_sec=20)
+        self._provider._docker.remove_container(self._container, force=True)
         if purge_workspace:
-            self._provider._run_cli(["volume", "rm", "-f", self._volume], timeout_sec=15)
+            self._provider._docker.remove_volume(self._volume, force=True)
             self._provider._lease_store.delete(self.agent_name, self.thread_key)
         else:
             self.current_lease.state = "terminated"
@@ -343,8 +797,8 @@ class DockerSandboxProvider:
         self._on_audit_event = on_audit_event
         self._attach_hooks = attach_runtime_hooks
         self._org_scope = (org_scope or "").strip() or None
-        self._cli = str(sandboxes_cfg.get("container_cli") or "docker").strip()
-        self.backend_description = f"docker ({self._cli})"
+        self._docker = _DockerSdkClient(sandboxes_cfg)
+        self.backend_description = f"docker ({self._docker.endpoint_description})"
         self._active: dict[tuple[str, str], DockerSandbox] = {}
         self._audit: deque[SandboxAuditEvent] = deque(maxlen=1000)
         self._lock = threading.Lock()
@@ -357,33 +811,27 @@ class DockerSandboxProvider:
         if self._on_audit_event is not None:
             self._on_audit_event(ev)
 
-    def _run_cli(self, args: list[str], timeout_sec: int = 60, stdin_bytes: bytes | None = None) -> SandboxExecResult:
-        t0 = time.monotonic()
-        try:
-            cp = subprocess.run(
-                [self._cli, *args],
-                input=stdin_bytes,
-                capture_output=True,
-                timeout=max(1, min(int(timeout_sec), 600)),
-            )
-            return SandboxExecResult(
-                cp.returncode,
-                cp.stdout.decode("utf-8", errors="replace"),
-                cp.stderr.decode("utf-8", errors="replace"),
-                int((time.monotonic() - t0) * 1000),
-                False,
-            )
-        except subprocess.TimeoutExpired:
-            return SandboxExecResult(-1, "", f"Container CLI timed out after {timeout_sec}s.", int((time.monotonic() - t0) * 1000), True)
-
-    def _run_cli_or_raise(self, args: list[str], action: str, timeout_sec: int = 60) -> SandboxExecResult:
-        r = self._run_cli(args, timeout_sec=timeout_sec)
-        if r.exit_code != 0:
-            raise SandboxError("PROVIDER_ERROR", f"Failed to {action} (exit={r.exit_code}): {r.stderr.strip()}")
-        return r
+    def _exec_text(
+        self,
+        container_name: str,
+        cmd: list[str],
+        *,
+        working_dir: str | None = None,
+        env: list[str] | None = None,
+        timeout_sec: int = 60,
+        stdin_bytes: bytes | None = None,
+    ) -> SandboxExecResult:
+        return self._docker.exec_raw(
+            container_name,
+            cmd,
+            working_dir=working_dir,
+            env=env,
+            stdin_bytes=stdin_bytes,
+            timeout_sec=timeout_sec,
+        ).to_text_result()
 
     def _image_exists(self, tag: str) -> bool:
-        return self._run_cli(["image", "inspect", tag], timeout_sec=15).exit_code == 0
+        return self._docker.image_exists(tag)
 
     def _resolve_image_and_devcontainer(self, profile_cfg: dict[str, Any]) -> tuple[str, str | None]:
         image = profile_cfg.get("image")
@@ -422,35 +870,45 @@ class DockerSandboxProvider:
                     sp = resolve_path(str(setup_script), self._base_dir)
                     cmds.append(sp.read_text(encoding="utf-8") if sp.is_file() else str(setup_script))
                 b64 = base64.b64encode("\n".join(cmds).encode("utf-8")).decode("ascii")
-                self._run_cli_or_raise(
-                    ["run", "--name", builder, base_img, "sh", "-ec", f"echo '{b64}' | base64 -d | sh -e"],
-                    "bake sandbox profile image",
-                    timeout_sec=300,
+                self._docker.create_container(
+                    builder,
+                    {"Image": base_img, "Cmd": ["sh", "-ec", f"echo '{b64}' | base64 -d | sh -e"]},
                 )
-                self._run_cli_or_raise(["commit", builder, cached_tag], "commit sandbox profile image", timeout_sec=60)
+                started, start_err = self._docker.start_container(builder, timeout_sec=30)
+                if not started:
+                    raise SandboxError("PROVIDER_ERROR", f"Failed to start sandbox profile builder container: {start_err}")
+                status_code = self._docker.wait_container(builder, timeout_sec=300)
+                if status_code != 0:
+                    _, stderr = self._docker.get_container_logs(builder)
+                    raise SandboxError("PROVIDER_ERROR", f"Failed to bake sandbox profile image (exit={status_code}): {stderr.strip()}")
+                committed, commit_err = self._docker.commit_container(builder, cached_tag, timeout_sec=60)
+                if not committed:
+                    raise SandboxError("PROVIDER_ERROR", f"Failed to commit sandbox profile image: {commit_err}")
                 return cached_tag
             finally:
-                self._run_cli(["rm", "-f", builder], timeout_sec=15)
+                try:
+                    self._docker.remove_container(builder, force=True)
+                except Exception:
+                    pass
 
     def _export_tar_gz(self, container: str, workdir: str, exclude_rels: set[str] | None = None) -> bytes:
-        cmd = [self._cli, "exec", container, "tar", "-czf", "-", "--exclude=./.aorg-archive-gen"]
+        cmd = ["tar", "-czf", "-", "--exclude=./.aorg-archive-gen"]
         for rel in sorted(exclude_rels or ()):
             cmd.append(f"--exclude=./{rel}")
         cmd.extend(["-C", workdir, "."])
-        cp = subprocess.run(cmd, capture_output=True, timeout=120)
-        if cp.returncode != 0:
-            raise SandboxError("PROVIDER_ERROR", f"tar export failed: {cp.stderr.decode('utf-8', errors='replace')}")
-        return cp.stdout
+        res = self._docker.exec_raw(container, cmd, timeout_sec=120)
+        if res.timed_out:
+            raise SandboxError("EXEC_TIMEOUT", "tar export timed out.")
+        if res.exit_code != 0:
+            raise SandboxError("PROVIDER_ERROR", f"tar export failed: {res.stderr}")
+        return res.stdout_bytes
 
     def _import_tar_gz(self, container: str, workdir: str, data: bytes) -> None:
-        cp = subprocess.run(
-            [self._cli, "exec", "-i", container, "tar", "-xzf", "-", "-C", workdir],
-            input=data,
-            capture_output=True,
-            timeout=120,
-        )
-        if cp.returncode != 0:
-            raise SandboxError("PROVIDER_ERROR", f"tar import failed: {cp.stderr.decode('utf-8', errors='replace')}")
+        res = self._docker.exec_raw(container, ["tar", "-xzf", "-", "-C", workdir], stdin_bytes=data, timeout_sec=120)
+        if res.timed_out:
+            raise SandboxError("EXEC_TIMEOUT", "tar import timed out.")
+        if res.exit_code != 0:
+            raise SandboxError("PROVIDER_ERROR", f"tar import failed: {res.stderr}")
 
     def _resolve_ro_bind_mounts(self, profile_cfg: dict[str, Any], workdir: str) -> list[tuple[Path, str, str]]:
         mounts: list[tuple[Path, str, str]] = []
@@ -478,12 +936,12 @@ class DockerSandboxProvider:
         return rels
 
     def _read_archive_gen(self, container: str, workdir: str) -> str | None:
-        r = self._run_cli(["exec", container, "sh", "-c", 'cat "$1/.aorg-archive-gen" 2>/dev/null || true', "_", workdir.rstrip("/")], timeout_sec=10)
+        r = self._exec_text(container, ["sh", "-c", 'cat "$1/.aorg-archive-gen" 2>/dev/null || true', "_", workdir.rstrip("/")], timeout_sec=10)
         v = r.stdout.strip()
         return v or None
 
     def _write_archive_gen(self, container: str, workdir: str, archive_id: str) -> None:
-        self._run_cli(["exec", container, "sh", "-c", 'printf "%s" "$2" > "$1/.aorg-archive-gen"', "_", workdir.rstrip("/"), archive_id], timeout_sec=10)
+        self._exec_text(container, ["sh", "-c", 'printf "%s" "$2" > "$1/.aorg-archive-gen"', "_", workdir.rstrip("/"), archive_id], timeout_sec=10)
 
     def _clear_workspace_for_hydration(self, container: str, workdir: str, ro_mount_rels: set[str]) -> None:
         script = (
@@ -492,7 +950,7 @@ class DockerSandboxProvider:
             'for r in "$@"; do case "$rel" in "$r"|"$r"/*) skip=1 ;; esac; done; '
             '[ "$skip" -eq 0 ] && rm -rf "$p" 2>/dev/null || true; done'
         )
-        self._run_cli(["exec", container, "sh", "-c", script, "_", workdir.rstrip("/"), *sorted(ro_mount_rels)], timeout_sec=30)
+        self._exec_text(container, ["sh", "-c", script, "_", workdir.rstrip("/"), *sorted(ro_mount_rels)], timeout_sec=30)
 
     def _seed_files(self, container: str, workdir: str, profile_cfg: dict[str, Any], readonly_set: set[str]) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -554,13 +1012,12 @@ class DockerSandboxProvider:
         image = self._ensure_profile_image(profile_cfg, profile_hash)
         hooks = self._attach_hooks(profile_cfg, agent_name, thread_key) if self._attach_hooks else None
         try:
-            inspect = self._run_cli(["inspect", "-f", "{{.State.Running}}", container], timeout_sec=15)
-            exists = inspect.exit_code == 0
-            running = exists and inspect.stdout.strip().lower() == "true"
+            exists, running = self._docker.inspect_container_running(container)
 
             if exists and not running:
-                if self._run_cli(["start", container], timeout_sec=30).exit_code != 0:
-                    self._run_cli(["rm", "-f", container], timeout_sec=15)
+                started, _ = self._docker.start_container(container, timeout_sec=30)
+                if not started:
+                    self._docker.remove_container(container, force=True)
                     exists = False
 
             readonly_set: set[str] = set()
@@ -573,9 +1030,9 @@ class DockerSandboxProvider:
             vol_existed = False
 
             if not exists:
-                vol_existed = self._run_cli(["volume", "inspect", volume], timeout_sec=15).exit_code == 0
+                vol_existed = self._docker.volume_exists(volume)
                 if not vol_existed:
-                    self._run_cli_or_raise(["volume", "create", volume], "create sandbox volume", timeout_sec=15)
+                    self._docker.create_volume(volume)
 
                 run_img = (
                     existing.snapshot_id
@@ -586,35 +1043,29 @@ class DockerSandboxProvider:
                 mem_mb = int(profile_cfg.get("memory_mb", 2048))
                 egress = str(profile_cfg.get("egress", "deny_all")).strip().lower()
 
-                args = [
-                    "run", "-d",
-                    "--name", container,
-                    "--label", "autoorg.sandbox=true",
-                    "--label", f"autoorg.agent={agent_name}",
-                    "--label", f"autoorg.thread={thread_key}",
-                    "--label", f"autoorg.profile={profile_name}",
-                    "--cap-drop=ALL",
-                    "--security-opt=no-new-privileges",
-                    "--pids-limit=256",
-                    f"--cpus={cpu}",
-                    f"--memory={mem_mb}m",
-                    "-v", f"{volume}:{workdir}",
-                    "-w", workdir,
-                ]
+                binds = [f"{volume}:{workdir}"]
                 for host_src, dest_abs, _ in self._resolve_ro_bind_mounts(profile_cfg, workdir):
-                    args.extend(["-v", f"{host_src}:{dest_abs}:ro"])
+                    binds.append(f"{host_src}:{dest_abs}:ro")
 
+                host_config: dict[str, Any] = {
+                    "CapDrop": ["ALL"],
+                    "SecurityOpt": ["no-new-privileges"],
+                    "PidsLimit": 256,
+                    "NanoCpus": int(round(cpu * 1_000_000_000)),
+                    "Memory": int(mem_mb) * 1024 * 1024,
+                    "Binds": binds,
+                }
                 if egress == "deny_all":
-                    args.append("--network=none")
+                    host_config["NetworkMode"] = "none"
                 elif egress == "proxy_only":
-                    internal_net = self._ensure_internal_network_or_raise()
-                    args.append(f"--network={internal_net}")
+                    host_config["NetworkMode"] = self._ensure_internal_network_or_raise()
                 if hooks is not None and egress != "deny_all":
-                    args.append("--add-host=host.docker.internal:host-gateway")
+                    host_config["ExtraHosts"] = ["host.docker.internal:host-gateway"]
 
+                env_list: list[str] = []
                 if bool(profile_cfg.get("persist_user_toolchains", True)):
                     for ek, ev in build_workspace_toolchain_env(workdir, is_windows=False).items():
-                        args.extend(["-e", f"{ek}={ev}"])
+                        env_list.append(f"{ek}={ev}")
 
                 secret_names = {
                     str(c["secret_env"]) for c in (profile_cfg.get("credentials") or [])
@@ -622,13 +1073,28 @@ class DockerSandboxProvider:
                 }
                 for ek, ev in (profile_cfg.get("env") or {}).items():
                     if str(ek) not in secret_names:
-                        args.extend(["-e", f"{ek}={ev}"])
+                        env_list.append(f"{ek}={ev}")
                 if hooks is not None:
                     for ek, ev in hooks.container_env.items():
-                        args.extend(["-e", f"{ek}={ev}"])
+                        env_list.append(f"{ek}={ev}")
 
-                args.extend([run_img, "sh", "-c", 'mkdir -p "$PWD" && trap "exit 0" TERM INT; while :; do sleep 3600 & wait $!; done'])
-                self._run_cli_or_raise(args, "start sandbox container", timeout_sec=60)
+                create_payload = {
+                    "Image": run_img,
+                    "Cmd": ["sh", "-c", 'mkdir -p "$PWD" && trap "exit 0" TERM INT; while :; do sleep 3600 & wait $!; done'],
+                    "WorkingDir": workdir,
+                    "Env": env_list,
+                    "Labels": {
+                        "autoorg.sandbox": "true",
+                        "autoorg.agent": agent_name,
+                        "autoorg.thread": thread_key,
+                        "autoorg.profile": profile_name,
+                    },
+                    "HostConfig": host_config,
+                }
+                self._docker.create_container(container, create_payload)
+                started_ok, start_err = self._docker.start_container(container, timeout_sec=60)
+                if not started_ok:
+                    raise SandboxError("PROVIDER_ERROR", f"Failed to start sandbox container: {start_err}")
 
             # A -> B -> A reconciliation: compare container's archive generation against the durable lease!
             if existing and existing.workspace_archive_file_id and self._file_store is not None:
@@ -700,16 +1166,16 @@ class DockerSandboxProvider:
 
     def _ensure_internal_network_or_raise(self) -> str:
         net = "aorg-sbx-internal"
-        if self._run_cli(["network", "inspect", net], timeout_sec=10).exit_code == 0:
+        if self._docker.network_exists(net):
             return net
-        create = self._run_cli(["network", "create", "--internal", net], timeout_sec=15)
-        if create.exit_code == 0:
+        created, err = self._docker.create_internal_network(net)
+        if created:
             return net
-        if self._run_cli(["network", "inspect", net], timeout_sec=10).exit_code == 0:
+        if self._docker.network_exists(net):
             return net
         raise SandboxError(
             "PROVIDER_ERROR",
-            f"Failed to create or inspect isolated Docker internal network '{net}'; refusing to fall back to default bridge for egress='proxy_only'. Detail: {create.stderr.strip()}",
+            f"Failed to create or inspect isolated Docker internal network '{net}'; refusing to fall back to default bridge for egress='proxy_only'. Detail: {err}",
         )
 
     def reap_idle(
@@ -738,7 +1204,7 @@ class DockerSandboxProvider:
                         sbx.snapshot()
                     except Exception:
                         pass
-                self._run_cli(["stop", "-t", "5", sbx.sandbox_id], timeout_sec=15)
+                self._docker.stop_container(sbx.sandbox_id, stop_timeout_sec=5)
                 sbx.revoke_hooks()
                 with self._lock:
                     self._active.pop((ag, tk), None)
@@ -759,10 +1225,10 @@ class DockerSandboxProvider:
         existing = self._lease_store.load(agent_name, thread_key)
         if existing is None:
             return False
-        self._run_cli(["rm", "-f", existing.sandbox_id], timeout_sec=20)
+        self._docker.remove_container(existing.sandbox_id, force=True)
         if purge_workspace:
             vol = existing.metadata.get("volume") or f"aorg-ws-{existing.sandbox_id[len('aorg-sbx-'):]}"
-            self._run_cli(["volume", "rm", "-f", vol], timeout_sec=15)
+            self._docker.remove_volume(vol, force=True)
             self._lease_store.delete(agent_name, thread_key)
         else:
             existing.state = "terminated"
@@ -831,3 +1297,4 @@ class DockerSandboxProvider:
             for sbx in self._active.values():
                 sbx.revoke_hooks()
             self._active.clear()
+        self._docker.close()

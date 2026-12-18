@@ -1,0 +1,750 @@
+using System.Buffers.Binary;
+using System.Collections.Concurrent;
+using System.Net;
+using System.Net.Sockets;
+using System.Net.WebSockets;
+using System.Text;
+using System.Text.Json;
+using AutoOrg.Core;
+using AutoOrg.Runtime;
+using AutoOrg.Runtime.Maf;
+using AutoOrg.Sandbox.Docker;
+using AutoOrg.Sandbox.Kubernetes;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Http;
+using Microsoft.Extensions.AI;
+using Xunit;
+
+namespace AutoOrg.Tests;
+
+public sealed class DirectSandboxApiTests
+{
+    public DirectSandboxApiTests()
+    {
+        DockerSandboxProviders.Register();
+        KubernetesSandboxProviders.Register();
+    }
+
+    private static byte[] EncodeDockerFrame(byte streamType, byte[] payload)
+    {
+        var frame = new byte[8 + payload.Length];
+        frame[0] = streamType;
+        BinaryPrimitives.WriteUInt32BigEndian(frame.AsSpan(4, 4), (uint)payload.Length);
+        Buffer.BlockCopy(payload, 0, frame, 8, payload.Length);
+        return frame;
+    }
+
+    [Fact]
+    public async Task DockerEngineClient_UnixSocket_FullLifecycle_AutoPull_HijackExec_Stdin_And_Commit()
+    {
+        if (OperatingSystem.IsWindows()) return;
+
+        var sockPath = Path.Combine(Path.GetTempPath(), $"aorg-d-{Guid.NewGuid().ToString("N")[..8]}.sock");
+        var tmp = Path.Combine(Path.GetTempPath(), $"aorg-dapi-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tmp);
+        var setupScript = Path.Combine(tmp, "setup.sh");
+        await File.WriteAllTextAsync(setupScript, "echo bake-ok\n");
+
+        var pulledImages = new ConcurrentBag<string>();
+        var committedTags = new ConcurrentBag<string>();
+        var capturedStdin = new ConcurrentBag<byte[]>();
+        var createdNetworks = new ConcurrentBag<string>();
+        var deletedContainers = new ConcurrentBag<string>();
+        var deletedVolumes = new ConcurrentBag<string>();
+        var images = new ConcurrentDictionary<string, bool>(StringComparer.Ordinal);
+        var containers = new ConcurrentDictionary<string, bool>(StringComparer.Ordinal);
+        var volumes = new ConcurrentDictionary<string, bool>(StringComparer.Ordinal);
+        var networks = new ConcurrentDictionary<string, bool>(StringComparer.Ordinal);
+        var execCmds = new ConcurrentDictionary<string, (List<string> Cmd, bool AttachStdin)>(StringComparer.Ordinal);
+        var execExitCodes = new ConcurrentDictionary<string, int>(StringComparer.Ordinal);
+        int execCounter = 0;
+
+        using var serverCts = new CancellationTokenSource();
+        using var listener = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
+        if (File.Exists(sockPath)) File.Delete(sockPath);
+        listener.Bind(new UnixDomainSocketEndPoint(sockPath));
+        listener.Listen(32);
+
+        var serverTask = Task.Run(async () =>
+        {
+            while (!serverCts.IsCancellationRequested)
+            {
+                Socket client;
+                try { client = await listener.AcceptAsync(serverCts.Token); }
+                catch { break; }
+
+                _ = Task.Run(async () =>
+                {
+                    using (client)
+                    await using (var ns = new NetworkStream(client, ownsSocket: false))
+                    {
+                        try
+                        {
+                            var (method, target, headers, body, leftover) = await ReadRawHttpRequestAsync(ns, serverCts.Token);
+                            var qIdx = target.IndexOf('?');
+                            var path = qIdx >= 0 ? target[..qIdx] : target;
+                            if (path.Length > 3 && path.StartsWith("/v", StringComparison.Ordinal) && char.IsDigit(path[2]))
+                            {
+                                var nextSlash = path.IndexOf('/', 2);
+                                if (nextSlash > 0) path = path[nextSlash..];
+                            }
+                            var query = qIdx >= 0 ? target[(qIdx + 1)..] : "";
+
+                            async Task WriteJsonAsync(int status, string json)
+                            {
+                                var b = Encoding.UTF8.GetBytes(json);
+                                var h = $"HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {b.Length}\r\nConnection: close\r\n\r\n";
+                                await ns.WriteAsync(Encoding.ASCII.GetBytes(h));
+                                await ns.WriteAsync(b);
+                                await ns.FlushAsync();
+                            }
+
+                            async Task WriteEmptyAsync(int status)
+                            {
+                                var h = $"HTTP/1.1 {status} No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                                await ns.WriteAsync(Encoding.ASCII.GetBytes(h));
+                                await ns.FlushAsync();
+                            }
+
+                            if (method == "GET" && path.StartsWith("/images/") && path.EndsWith("/json"))
+                            {
+                                var img = Uri.UnescapeDataString(path["/images/".Length..^"/json".Length]);
+                                if (images.ContainsKey(img)) await WriteJsonAsync(200, """{"Id":"sha256:abc"}""");
+                                else await WriteJsonAsync(404, """{"message":"No such image"}""");
+                            }
+                            else if (method == "POST" && path == "/images/create")
+                            {
+                                var qs = ParseQuery(query);
+                                var full = qs.TryGetValue("tag", out var t) ? $"{qs["fromImage"]}:{t}" : qs["fromImage"];
+                                pulledImages.Add(full);
+                                images[full] = true;
+                                await WriteJsonAsync(200, "{\"status\":\"Pull complete\"}\n");
+                            }
+                            else if (method == "GET" && path.StartsWith("/containers/") && path.EndsWith("/json"))
+                            {
+                                var name = Uri.UnescapeDataString(path["/containers/".Length..^"/json".Length]);
+                                if (containers.TryGetValue(name, out var running))
+                                    await WriteJsonAsync(200, $"{{\"Id\":\"{name}\",\"State\":{{\"Running\":{(running ? "true" : "false")}}}}}");
+                                else
+                                    await WriteJsonAsync(404, """{"message":"No such container"}""");
+                            }
+                            else if (method == "POST" && path == "/containers/create")
+                            {
+                                var qs = ParseQuery(query);
+                                var name = qs.GetValueOrDefault("name", "c1");
+                                using var doc = JsonDocument.Parse(body);
+                                var img = doc.RootElement.GetProperty("Image").GetString()!;
+                                if (!images.ContainsKey(img))
+                                {
+                                    await WriteJsonAsync(404, """{"message":"No such image"}""");
+                                    return;
+                                }
+                                containers[name] = false;
+                                await WriteJsonAsync(201, $"{{\"Id\":\"{name}\"}}");
+                            }
+                            else if (method == "POST" && path.StartsWith("/containers/") && path.EndsWith("/start"))
+                            {
+                                var name = Uri.UnescapeDataString(path["/containers/".Length..^"/start".Length]);
+                                containers[name] = true;
+                                await WriteEmptyAsync(204);
+                            }
+                            else if (method == "POST" && path.StartsWith("/containers/") && path.EndsWith("/wait"))
+                            {
+                                await WriteJsonAsync(200, """{"StatusCode":0}""");
+                            }
+                            else if (method == "POST" && path.StartsWith("/containers/") && path.EndsWith("/stop"))
+                            {
+                                var name = Uri.UnescapeDataString(path["/containers/".Length..^"/stop".Length]);
+                                containers[name] = false;
+                                await WriteEmptyAsync(204);
+                            }
+                            else if (method == "DELETE" && path.StartsWith("/containers/"))
+                            {
+                                var name = Uri.UnescapeDataString(path["/containers/".Length..]);
+                                containers.TryRemove(name, out _);
+                                deletedContainers.Add(name);
+                                await WriteEmptyAsync(204);
+                            }
+                            else if (method == "GET" && path.StartsWith("/volumes/"))
+                            {
+                                var vol = Uri.UnescapeDataString(path["/volumes/".Length..]);
+                                if (volumes.ContainsKey(vol)) await WriteJsonAsync(200, $"{{\"Name\":\"{vol}\"}}");
+                                else await WriteJsonAsync(404, """{"message":"No such volume"}""");
+                            }
+                            else if (method == "POST" && path == "/volumes/create")
+                            {
+                                using var doc = JsonDocument.Parse(body);
+                                var vol = doc.RootElement.GetProperty("Name").GetString()!;
+                                volumes[vol] = true;
+                                await WriteJsonAsync(201, $"{{\"Name\":\"{vol}\"}}");
+                            }
+                            else if (method == "DELETE" && path.StartsWith("/volumes/"))
+                            {
+                                var vol = Uri.UnescapeDataString(path["/volumes/".Length..]);
+                                volumes.TryRemove(vol, out _);
+                                deletedVolumes.Add(vol);
+                                await WriteEmptyAsync(204);
+                            }
+                            else if (method == "GET" && path.StartsWith("/networks/"))
+                            {
+                                var net = Uri.UnescapeDataString(path["/networks/".Length..]);
+                                if (networks.ContainsKey(net)) await WriteJsonAsync(200, $"{{\"Name\":\"{net}\"}}");
+                                else await WriteJsonAsync(404, """{"message":"No such network"}""");
+                            }
+                            else if (method == "POST" && path == "/networks/create")
+                            {
+                                using var doc = JsonDocument.Parse(body);
+                                var net = doc.RootElement.GetProperty("Name").GetString()!;
+                                Assert.True(doc.RootElement.GetProperty("Internal").GetBoolean());
+                                networks[net] = true;
+                                createdNetworks.Add(net);
+                                await WriteJsonAsync(201, """{"Id":"net-1"}""");
+                            }
+                            else if (method == "POST" && path == "/commit")
+                            {
+                                var qs = ParseQuery(query);
+                                var tag = $"{qs["repo"]}:{qs["tag"]}";
+                                images[tag] = true;
+                                committedTags.Add(tag);
+                                await WriteJsonAsync(201, """{"Id":"sha256:committed"}""");
+                            }
+                            else if (method == "POST" && path.StartsWith("/containers/") && path.EndsWith("/exec"))
+                            {
+                                var execId = $"exec-{Interlocked.Increment(ref execCounter)}";
+                                using var doc = JsonDocument.Parse(body);
+                                var cmd = doc.RootElement.GetProperty("Cmd").EnumerateArray().Select(x => x.GetString()!).ToList();
+                                bool attachStdin = doc.RootElement.TryGetProperty("AttachStdin", out var asi) && asi.GetBoolean();
+                                execCmds[execId] = (cmd, attachStdin);
+                                await WriteJsonAsync(201, $"{{\"Id\":\"{execId}\"}}");
+                            }
+                            else if (method == "POST" && path.StartsWith("/exec/") && path.EndsWith("/start"))
+                            {
+                                var execId = Uri.UnescapeDataString(path["/exec/".Length..^"/start".Length]);
+                                var (cmd, attachStdin) = execCmds[execId];
+                                var upgradeResp = headers.ContainsKey("Upgrade")
+                                    ? "HTTP/1.1 101 UPGRADED\r\nContent-Type: application/vnd.docker.raw-stream\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\n"
+                                    : "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.docker.raw-stream\r\n\r\n";
+                                await ns.WriteAsync(Encoding.ASCII.GetBytes(upgradeResp));
+                                await ns.FlushAsync();
+
+                                if (attachStdin)
+                                {
+                                    using var inBuf = new MemoryStream();
+                                    if (leftover.Length > 0) inBuf.Write(leftover);
+                                    var tmpBuf = new byte[4096];
+                                    int n;
+                                    while ((n = await ns.ReadAsync(tmpBuf)) > 0)
+                                        inBuf.Write(tmpBuf, 0, n);
+                                    capturedStdin.Add(inBuf.ToArray());
+                                    execExitCodes[execId] = 0;
+                                }
+                                else if (cmd.Count >= 3 && cmd[2].Contains("echo hello", StringComparison.Ordinal))
+                                {
+                                    await ns.WriteAsync(EncodeDockerFrame(1, Encoding.UTF8.GetBytes("hello-from-api\n")));
+                                    await ns.WriteAsync(EncodeDockerFrame(2, Encoding.UTF8.GetBytes("warn-stream\n")));
+                                    execExitCodes[execId] = 0;
+                                }
+                                else if (cmd.Count >= 3 && cmd[2].Contains("fail-cmd", StringComparison.Ordinal))
+                                {
+                                    await ns.WriteAsync(EncodeDockerFrame(2, Encoding.UTF8.GetBytes("boom\n")));
+                                    execExitCodes[execId] = 7;
+                                }
+                                else
+                                {
+                                    execExitCodes[execId] = 0;
+                                }
+                                await ns.FlushAsync();
+                            }
+                            else if (method == "GET" && path.StartsWith("/exec/") && path.EndsWith("/json"))
+                            {
+                                var execId = Uri.UnescapeDataString(path["/exec/".Length..^"/json".Length]);
+                                var ec = execExitCodes.GetValueOrDefault(execId, 0);
+                                await WriteJsonAsync(200, $"{{\"Running\":false,\"ExitCode\":{ec}}}");
+                            }
+                            else
+                            {
+                                await WriteJsonAsync(404, $"{{\"message\":\"unhandled {method} {path}\"}}");
+                            }
+                        }
+                        catch (Exception ex) when (ex is not OperationCanceledException)
+                        {
+                            Console.Error.WriteLine($"[MockDocker] error: {ex}");
+                        }
+                    }
+                });
+            }
+        });
+
+        try
+        {
+            var profile = new SandboxProfileEntry(
+                Name: "api-test",
+                Image: "python:3.12-alpine",
+                SetupScript: setupScript,
+                Egress: "proxy_only",
+                AllowedHosts: ["pypi.org"]);
+            var binding = new SandboxBindingEntry(
+                Backend: "docker",
+                SnapshotOnIdle: true,
+                WorkspaceArchive: "none",
+                Profiles: new Dictionary<string, SandboxProfileEntry> { ["api-test"] = profile },
+                Options: new Dictionary<string, string> { ["docker_host"] = $"unix://{sockPath}" });
+
+            await using var mgr = AgentSandboxManager.TryCreate(binding, tmp, new InMemoryAgentThreadStore(), null, "node-api")!;
+            Assert.Contains(sockPath, mgr.Provider.BackendDescription);
+
+            var acq = await mgr.AcquireAsync("ApiCoder", "thread-1", profile);
+            Assert.True(acq.Created);
+            Assert.Contains("python:3.12-alpine", pulledImages);
+            Assert.Contains(committedTags, t => t.StartsWith("aorg-sbx-profile:", StringComparison.Ordinal));
+            Assert.Contains("aorg-sbx-internal", createdNetworks);
+
+            // Exec stdout + stderr demuxing & exit codes over hijacked Unix socket
+            var okRes = await acq.Sandbox.ExecAsync(new SandboxExecRequest("echo hello"));
+            Assert.Equal(0, okRes.ExitCode);
+            Assert.Equal("hello-from-api\n", okRes.Stdout);
+            Assert.Equal("warn-stream\n", okRes.Stderr);
+
+            var failRes = await acq.Sandbox.ExecAsync(new SandboxExecRequest("fail-cmd"));
+            Assert.Equal(7, failRes.ExitCode);
+            Assert.Equal("boom\n", failRes.Stderr);
+
+            // Stdin streaming + half-close on WriteFileBytesAsync
+            var payload = Encoding.UTF8.GetBytes("written-over-unix-socket-hijack");
+            await acq.Sandbox.WriteFileBytesAsync("note.txt", payload);
+            Assert.Contains(capturedStdin, b => b.SequenceEqual(payload));
+
+            // Snapshot commits container image
+            var snap = await acq.Sandbox.SnapshotAsync();
+            Assert.NotNull(snap.SnapshotId);
+            Assert.StartsWith("aorg-sbx-snap:", snap.SnapshotId);
+
+            // Destroy + purge removes container and volume
+            await mgr.DestroyAsync("ApiCoder", "thread-1", purgeWorkspace: true);
+            Assert.Contains(acq.Lease.SandboxId, deletedContainers);
+            Assert.Contains(acq.Lease.Metadata!["volume"], deletedVolumes);
+        }
+        finally
+        {
+            serverCts.Cancel();
+            listener.Dispose();
+            try { await serverTask; } catch { }
+            if (File.Exists(sockPath)) File.Delete(sockPath);
+            if (Directory.Exists(tmp)) Directory.Delete(tmp, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task KubernetesAgentSandboxProvider_DirectApi_ClaimApply_ReadyPoll_PodResolve_WebSocketExec_And_Delete()
+    {
+        var claims = new ConcurrentDictionary<string, int>(StringComparer.Ordinal);
+        var patchCalls = 0;
+        var deleteCalls = 0;
+        string? observedAuth = null;
+
+        var builder = WebApplication.CreateBuilder();
+        builder.WebHost.UseUrls("http://127.0.0.1:0");
+        var app = builder.Build();
+        app.UseWebSockets();
+
+        app.MapGet("/apis/extensions.agents.x-k8s.io/v1beta1/namespaces/sbx-ns/sandboxclaims/{name}", (string name, HttpContext ctx) =>
+        {
+            observedAuth = ctx.Request.Headers.Authorization.ToString();
+            if (!claims.TryGetValue(name, out var polls))
+                return Results.NotFound(new { message = "not found" });
+            polls = claims.AddOrUpdate(name, 1, (_, v) => v + 1);
+            // First poll returns Ready=False, second poll returns Ready=True with assigned warm sandbox name.
+            bool ready = polls >= 2;
+            return Results.Json(new
+            {
+                apiVersion = "extensions.agents.x-k8s.io/v1beta1",
+                kind = "SandboxClaim",
+                metadata = new { name, @namespace = "sbx-ns" },
+                status = new
+                {
+                    sandbox = ready ? new { name = "warm-sbx-7" } : null,
+                    conditions = new[]
+                    {
+                        new { type = "Ready", status = ready ? "True" : "False", reason = ready ? "Bound" : "Provisioning" }
+                    }
+                }
+            });
+        });
+
+        app.MapPost("/apis/extensions.agents.x-k8s.io/v1beta1/namespaces/sbx-ns/sandboxclaims", async (HttpContext ctx) =>
+        {
+            observedAuth = ctx.Request.Headers.Authorization.ToString();
+            using var doc = await JsonDocument.ParseAsync(ctx.Request.Body);
+            var name = doc.RootElement.GetProperty("metadata").GetProperty("name").GetString()!;
+            claims[name] = 0;
+            return Results.Json(new { metadata = new { name } }, statusCode: 201);
+        });
+
+        app.MapPatch("/apis/extensions.agents.x-k8s.io/v1beta1/namespaces/sbx-ns/sandboxclaims/{name}", (string name) =>
+        {
+            Interlocked.Increment(ref patchCalls);
+            return Results.Json(new { metadata = new { name } });
+        });
+
+        app.MapDelete("/apis/extensions.agents.x-k8s.io/v1beta1/namespaces/sbx-ns/sandboxclaims/{name}", (string name) =>
+        {
+            Interlocked.Increment(ref deleteCalls);
+            claims.TryRemove(name, out _);
+            return Results.Json(new { status = "Success" });
+        });
+
+        app.MapGet("/api/v1/namespaces/sbx-ns/pods", (HttpContext ctx) =>
+        {
+            var sel = ctx.Request.Query["labelSelector"].ToString();
+            Assert.Equal("agents.x-k8s.io/sandbox-name=warm-sbx-7", sel);
+            return Results.Json(new
+            {
+                items = new[]
+                {
+                    new { metadata = new { name = "warm-pod-7" }, status = new { phase = "Running" } }
+                }
+            });
+        });
+
+        app.Map("/api/v1/namespaces/sbx-ns/pods/{podName}/exec", async (string podName, HttpContext ctx) =>
+        {
+            Assert.Equal("warm-pod-7", podName);
+            Assert.Equal("Bearer k8s-test-token-123", ctx.Request.Headers.Authorization.ToString());
+            Assert.True(ctx.WebSockets.IsWebSocketRequest);
+            var requestedProto = ctx.WebSockets.WebSocketRequestedProtocols.FirstOrDefault();
+            Assert.Equal("v4.channel.k8s.io", requestedProto);
+
+            using var ws = await ctx.WebSockets.AcceptWebSocketAsync("v4.channel.k8s.io");
+            var cmds = ctx.Request.Query["command"].ToArray();
+            var fullCmd = cmds.Length > 0 ? cmds[^1] ?? "" : "";
+
+            async Task SendChannelAsync(byte channel, string text)
+            {
+                var payload = Encoding.UTF8.GetBytes(text);
+                var frame = new byte[1 + payload.Length];
+                frame[0] = channel;
+                Buffer.BlockCopy(payload, 0, frame, 1, payload.Length);
+                await ws.SendAsync(frame, WebSocketMessageType.Binary, true, ctx.RequestAborted);
+            }
+
+            if (fullCmd.Contains("exit42", StringComparison.Ordinal))
+            {
+                await SendChannelAsync(2, "err-from-pod\n");
+                await SendChannelAsync(3, """{"status":"Failure","reason":"NonZeroExitCode","details":{"causes":[{"reason":"ExitCode","message":"42"}]}}""");
+            }
+            else
+            {
+                await SendChannelAsync(1, "hello-from-k8s-ws\n");
+                await SendChannelAsync(3, """{"status":"Success"}""");
+            }
+            await ws.CloseAsync(WebSocketCloseStatus.NormalClosure, "done", ctx.RequestAborted);
+        });
+
+        await app.StartAsync();
+        var serverUrl = app.Urls.First();
+        try
+        {
+            var profile = new SandboxProfileEntry("k8s-dev", Egress: "allow_all");
+            var binding = new SandboxBindingEntry(
+                Backend: "k8s_agent_sandbox",
+                Profiles: new Dictionary<string, SandboxProfileEntry> { ["k8s-dev"] = profile },
+                Options: new Dictionary<string, string>
+                {
+                    ["namespace"] = "sbx-ns",
+                    ["template"] = "warm-tpl",
+                    ["kube_api_server"] = serverUrl,
+                    ["kube_token"] = "k8s-test-token-123"
+                });
+
+            await using var mgr = AgentSandboxManager.TryCreate(binding, null, new InMemoryAgentThreadStore(), null, "node-k8s")!;
+            var acq = await mgr.AcquireAsync("K8sCoder", "t-k8s", profile);
+            Assert.True(acq.Created);
+            Assert.Equal("Bearer k8s-test-token-123", observedAuth);
+            Assert.Equal("warm-sbx-7", acq.Lease.Metadata!["sandboxName"]);
+            Assert.Equal("warm-pod-7", acq.Lease.Metadata!["podName"]);
+
+            var ok = await acq.Sandbox.ExecAsync(new SandboxExecRequest("echo hi"));
+            Assert.Equal(0, ok.ExitCode);
+            Assert.Equal("hello-from-k8s-ws\n", ok.Stdout);
+
+            var fail = await acq.Sandbox.ExecAsync(new SandboxExecRequest("exit42"));
+            Assert.Equal(42, fail.ExitCode);
+            Assert.Equal("err-from-pod\n", fail.Stderr);
+
+            // Second acquire patches existing claim idempotently
+            var acq2 = await mgr.AcquireAsync("K8sCoder", "t-k8s", profile);
+            Assert.False(acq2.Created);
+            Assert.True(patchCalls >= 1);
+
+            await mgr.DestroyAsync("K8sCoder", "t-k8s", purgeWorkspace: true);
+            Assert.Equal(1, deleteCalls);
+        }
+        finally
+        {
+            await app.StopAsync();
+            await app.DisposeAsync();
+        }
+    }
+
+    [Fact]
+    public async Task KubernetesAgentSandboxProvider_ConfigResolution_Kubeconfig_YamlAndExplicitServer()
+    {
+        var tmp = Path.Combine(Path.GetTempPath(), $"aorg-k8s-cfg-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tmp);
+        try
+        {
+            // 1. YAML kubeconfig loaded via official KubernetesClientConfiguration (with context override)
+            var yamlPath = Path.Combine(tmp, "kubeconfig.yaml");
+            File.WriteAllText(yamlPath, """
+                apiVersion: v1
+                kind: Config
+                current-context: dev-ctx
+                clusters:
+                - cluster:
+                    server: https://dev.k8s.local:6443
+                    insecure-skip-tls-verify: true
+                  name: dev-cluster
+                - name: prod-cluster
+                  cluster:
+                    server: https://prod.k8s.local:6443
+                contexts:
+                - context:
+                    cluster: dev-cluster
+                    user: dev-user
+                    namespace: dev-ns
+                  name: dev-ctx
+                - name: prod-ctx
+                  context:
+                    cluster: prod-cluster
+                    user: prod-user
+                    namespace: prod-ns
+                users:
+                - user:
+                    token: yaml-dev-token
+                  name: dev-user
+                - name: prod-user
+                  user:
+                    token: yaml-prod-token
+                """);
+
+            var devCfg = KubernetesAgentSandboxProvider.BuildClientConfiguration(new Dictionary<string, string>
+            {
+                ["kubeconfig"] = yamlPath
+            });
+            Assert.Equal("https://dev.k8s.local:6443", devCfg.Host.TrimEnd('/'));
+            Assert.Equal("dev-ns", devCfg.Namespace);
+            Assert.True(devCfg.SkipTlsVerify);
+            Assert.Equal("yaml-dev-token", devCfg.AccessToken);
+
+            var prodCfg = KubernetesAgentSandboxProvider.BuildClientConfiguration(new Dictionary<string, string>
+            {
+                ["kubeconfig"] = yamlPath,
+                ["kube_context"] = "prod-ctx"
+            });
+            Assert.Equal("https://prod.k8s.local:6443", prodCfg.Host.TrimEnd('/'));
+            Assert.Equal("prod-ns", prodCfg.Namespace);
+            Assert.Equal("yaml-prod-token", prodCfg.AccessToken);
+
+            // 2. Explicit kube_api_server + kube_token_file (uses TokenFileAuth for dynamic token rotation)
+            var tokFile = Path.Combine(tmp, "sa-token");
+            File.WriteAllText(tokFile, "file-token-xyz\n");
+            var explicitCfg = KubernetesAgentSandboxProvider.BuildClientConfiguration(new Dictionary<string, string>
+            {
+                ["kube_api_server"] = "https://custom.k8s.local:6443",
+                ["kube_token_file"] = tokFile,
+                ["namespace"] = "custom-ns"
+            });
+            Assert.Equal("https://custom.k8s.local:6443", explicitCfg.Host.TrimEnd('/'));
+            Assert.Equal("custom-ns", explicitCfg.Namespace);
+            Assert.NotNull(explicitCfg.TokenProvider);
+            var authHeader = await explicitCfg.TokenProvider!.GetAuthenticationHeaderAsync(CancellationToken.None);
+            Assert.Equal("file-token-xyz", authHeader.Parameter);
+        }
+        finally
+        {
+            if (Directory.Exists(tmp)) Directory.Delete(tmp, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task LocalDir_MissingPosixShell_ReturnsExplicitProviderError_WhileFileToolsStillWork()
+    {
+        if (OperatingSystem.IsWindows()) return;
+
+        var tmp = Path.Combine(Path.GetTempPath(), $"aorg-nosh-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tmp);
+        try
+        {
+            var profile = new SandboxProfileEntry("dev", Egress: "allow_all");
+            var binding = new SandboxBindingEntry("local_dir", tmp,
+                Profiles: new Dictionary<string, SandboxProfileEntry> { ["dev"] = profile });
+            await using var mgr = AgentSandboxManager.TryCreate(binding, tmp, new InMemoryAgentThreadStore(), null)!;
+            var localProvider = Assert.IsType<LocalDirSandboxProvider>(mgr.Provider);
+            localProvider.PosixShellPath = "/nonexistent/chiseled/bin/sh";
+
+            var acq = await mgr.AcquireAsync("Coder", "t-chiseled", profile);
+
+            // File operations continue working without any shell.
+            await acq.Sandbox.WriteFileTextAsync("hello.txt", "world");
+            Assert.Equal("world", await acq.Sandbox.ReadFileTextAsync("hello.txt"));
+            var files = await acq.Sandbox.ListFilesAsync(".");
+            Assert.Contains(files, f => f.Path == "hello.txt");
+            Assert.True(await acq.Sandbox.EditFileAsync("hello.txt", "world", "chiseled"));
+            Assert.Equal("chiseled", await acq.Sandbox.ReadFileTextAsync("hello.txt"));
+
+            // sandbox_exec fails cleanly with an explicit SandboxException(ProviderError) explaining local-dev only.
+            var ex = await Assert.ThrowsAsync<SandboxException>(() => acq.Sandbox.ExecAsync(new SandboxExecRequest("echo hi")));
+            Assert.Equal(SandboxErrorCode.ProviderError, ex.Code);
+            Assert.Contains("/nonexistent/chiseled/bin/sh", ex.Message);
+            Assert.Contains("local development only", ex.Message, StringComparison.OrdinalIgnoreCase);
+            Assert.Contains("docker", ex.Message, StringComparison.OrdinalIgnoreCase);
+            Assert.Contains("k8s_agent_sandbox", ex.Message, StringComparison.OrdinalIgnoreCase);
+
+            // SandboxAiTools surfaces the clean ERROR (ProviderError) string instead of an uncaught Win32Exception.
+            var tools = SandboxAiTools.Build(acq.Sandbox, null, "scope");
+            var execTool = Assert.IsAssignableFrom<AIFunction>(tools.First(t => t.Name == "sandbox_exec"));
+            var toolResult = await execTool.InvokeAsync(new AIFunctionArguments
+            {
+                ["command"] = "echo hi",
+                ["working_directory"] = null,
+                ["timeout_sec"] = null
+            });
+            Assert.Contains("ERROR (ProviderError):", toolResult?.ToString() ?? "");
+            Assert.Contains("local development only", toolResult?.ToString() ?? "", StringComparison.OrdinalIgnoreCase);
+        }
+        finally
+        {
+            if (Directory.Exists(tmp)) Directory.Delete(tmp, recursive: true);
+        }
+    }
+
+    private static async Task<(string Method, string Target, Dictionary<string, string> Headers, string Body, byte[] Leftover)> ReadRawHttpRequestAsync(Stream stream, CancellationToken ct)
+    {
+        var buf = new List<byte>(1024);
+        var chunk = new byte[1024];
+        int headerEnd = -1;
+        int sepLen = 0;
+        while (headerEnd < 0)
+        {
+            int n = await stream.ReadAsync(chunk, ct);
+            if (n == 0) throw new EndOfStreamException();
+            int prev = buf.Count;
+            for (int i = 0; i < n; i++) buf.Add(chunk[i]);
+            for (int i = Math.Max(0, prev - 3); i < buf.Count; i++)
+            {
+                if (i + 3 < buf.Count && buf[i] == '\r' && buf[i + 1] == '\n' && buf[i + 2] == '\r' && buf[i + 3] == '\n')
+                {
+                    headerEnd = i;
+                    sepLen = 4;
+                    break;
+                }
+                if (i + 2 < buf.Count && buf[i] == '\r' && buf[i + 1] == '\n' && buf[i + 2] == '\n')
+                {
+                    headerEnd = i;
+                    sepLen = 3;
+                    break;
+                }
+                if (i + 2 < buf.Count && buf[i] == '\n' && buf[i + 1] == '\r' && buf[i + 2] == '\n')
+                {
+                    headerEnd = i;
+                    sepLen = 3;
+                    break;
+                }
+                if (i + 1 < buf.Count && buf[i] == '\n' && buf[i + 1] == '\n')
+                {
+                    headerEnd = i;
+                    sepLen = 2;
+                    break;
+                }
+            }
+        }
+        var hdrBytes = new byte[headerEnd];
+        buf.CopyTo(0, hdrBytes, 0, headerEnd);
+        var lines = Encoding.ASCII.GetString(hdrBytes).Replace("\r\n", "\n").Split('\n');
+        var reqLine = lines[0].Split(' ', 3);
+        var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        for (int i = 1; i < lines.Length; i++)
+        {
+            var c = lines[i].IndexOf(':');
+            if (c > 0) headers[lines[i][..c].Trim()] = lines[i][(c + 1)..].Trim();
+        }
+        int bodyStart = headerEnd + sepLen;
+        if (headers.TryGetValue("Transfer-Encoding", out var te) && te.Contains("chunked", StringComparison.OrdinalIgnoreCase))
+        {
+            using var decoded = new MemoryStream();
+            int pos = bodyStart;
+            async Task EnsureBytesAsync(int needed)
+            {
+                while (buf.Count - pos < needed)
+                {
+                    int n = await stream.ReadAsync(chunk, ct);
+                    if (n == 0) throw new EndOfStreamException();
+                    for (int i = 0; i < n; i++) buf.Add(chunk[i]);
+                }
+            }
+            while (true)
+            {
+                int lf;
+                while (true)
+                {
+                    lf = buf.FindIndex(pos, b => b == (byte)'\n');
+                    if (lf >= 0) break;
+                    int n = await stream.ReadAsync(chunk, ct);
+                    if (n == 0) throw new EndOfStreamException();
+                    for (int i = 0; i < n; i++) buf.Add(chunk[i]);
+                }
+                var lineBytes = new byte[lf - pos];
+                buf.CopyTo(pos, lineBytes, 0, lineBytes.Length);
+                var sizeHex = Encoding.ASCII.GetString(lineBytes).Trim();
+                pos = lf + 1;
+                if (sizeHex.Length == 0) continue;
+                int sz = int.Parse(sizeHex, System.Globalization.NumberStyles.HexNumber);
+                if (sz == 0)
+                {
+                    // consume trailing CRLF
+                    if (pos < buf.Count && buf[pos] == '\r') pos++;
+                    if (pos < buf.Count && buf[pos] == '\n') pos++;
+                    break;
+                }
+                await EnsureBytesAsync(sz + 2);
+                var data = new byte[sz];
+                buf.CopyTo(pos, data, 0, sz);
+                decoded.Write(data);
+                pos += sz;
+                if (pos < buf.Count && buf[pos] == '\r') pos++;
+                if (pos < buf.Count && buf[pos] == '\n') pos++;
+            }
+            int leftoverLenChunked = Math.Max(0, buf.Count - pos);
+            var leftoverChunked = new byte[leftoverLenChunked];
+            if (leftoverLenChunked > 0) buf.CopyTo(pos, leftoverChunked, 0, leftoverLenChunked);
+            return (reqLine[0], reqLine[1], headers, Encoding.UTF8.GetString(decoded.ToArray()), leftoverChunked);
+        }
+
+        int contentLen = headers.TryGetValue("Content-Length", out var cl) && int.TryParse(cl, out var parsed) ? parsed : 0;
+        while (buf.Count - bodyStart < contentLen)
+        {
+            int n = await stream.ReadAsync(chunk, ct);
+            if (n == 0) break;
+            for (int i = 0; i < n; i++) buf.Add(chunk[i]);
+        }
+        var bodyBytes = new byte[contentLen];
+        if (contentLen > 0) buf.CopyTo(bodyStart, bodyBytes, 0, contentLen);
+        int leftoverStart = bodyStart + contentLen;
+        int leftoverLen = Math.Max(0, buf.Count - leftoverStart);
+        var leftover = new byte[leftoverLen];
+        if (leftoverLen > 0) buf.CopyTo(leftoverStart, leftover, 0, leftoverLen);
+        return (reqLine[0], reqLine[1], headers, Encoding.UTF8.GetString(bodyBytes), leftover);
+    }
+
+    private static Dictionary<string, string> ParseQuery(string query)
+    {
+        var dict = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var part in query.Split('&', StringSplitOptions.RemoveEmptyEntries))
+        {
+            var eq = part.IndexOf('=');
+            if (eq > 0) dict[Uri.UnescapeDataString(part[..eq])] = Uri.UnescapeDataString(part[(eq + 1)..]);
+        }
+        return dict;
+    }
+}

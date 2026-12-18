@@ -205,7 +205,7 @@ Build the multi-stage chiseled Linux image from the repository root:
 docker build -f src/maf/AutoOrg.Server/Dockerfile -t aorg-server:latest .
 ```
 
-The image is chiseled: it has no shell and no `curl`. Container health checks use the server itself:
+The image is chiseled: it has no shell, no `curl`, no `docker` CLI, and no `kubectl`. Container health checks use the server itself:
 
 ```bash
 aorg-server --healthcheck          # GET http://127.0.0.1:$AORG_PORT/healthz, exit 0 on 2xx
@@ -213,6 +213,12 @@ dotnet aorg-server.dll --healthcheck --port 8080
 ```
 
 The Dockerfile `HEALTHCHECK` runs that command, so Compose uses it unless a service overrides `healthcheck`. Override the URL with `AORG_HEALTHCHECK_URL` when `/healthz` is not on `127.0.0.1:$AORG_PORT`.
+
+Sandbox backends in the chiseled image (powered by the official `Docker.DotNet` and `KubernetesClient` SDKs bundled via `AutoOrg.Sandbox.Docker` and `AutoOrg.Sandbox.Kubernetes`):
+
+- **`docker`:** Connects directly to the Docker Engine API over `/var/run/docker.sock` (mount `-v /var/run/docker.sock:/var/run/docker.sock` or set `DOCKER_HOST` / `[sandboxes].docker_host`); no `docker` CLI is needed.
+- **`k8s_agent_sandbox`:** Calls the Kubernetes API directly using the pod's mounted ServiceAccount (or `kubeconfig` / `kube_api_server` / `api_endpoint`) with WebSocket Pod exec; no `kubectl` is needed.
+- **`local_dir`:** File tools work without a shell, while `sandbox_exec` is local-development only (returns an explicit error because `/bin/sh` is intentionally omitted from the chiseled image). See [Portable Agent Sandboxes](/sandboxes).
 
 `GET /api/stream` writes an SSE comment (`: ping`) every `AORG_SSE_HEARTBEAT_SEC` seconds (default 15, `0` disables, or `--sse-heartbeat-sec`). That keeps idle streams alive through load balancers whose idle timeout is about 60 seconds.
 

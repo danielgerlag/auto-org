@@ -9,6 +9,8 @@ using AutoOrg.Persistence.Postgres;
 using AutoOrg.Runtime;
 using AutoOrg.Runtime.Foundry;
 using AutoOrg.Runtime.Maf;
+using AutoOrg.Sandbox.Docker;
+using AutoOrg.Sandbox.Kubernetes;
 using AutoOrg.Server;
 using AutoOrg.Verify;
 using AutoOrg.Visualizer;
@@ -19,6 +21,12 @@ namespace AutoOrg.Tests;
 
 public sealed class PortableSandboxTests
 {
+    public PortableSandboxTests()
+    {
+        DockerSandboxProviders.Register();
+        KubernetesSandboxProviders.Register();
+    }
+
     private static void ForceDeleteDir(string path)
     {
         if (!Directory.Exists(path)) return;

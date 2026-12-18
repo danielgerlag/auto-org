@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.ComponentModel;
 using System.Diagnostics;
 using System.Text;
 using System.Text.Json;
@@ -13,6 +14,8 @@ public sealed class LocalDirSandboxProvider : IAgentSandboxProvider
     private readonly ConcurrentDictionary<string, LocalDirSandbox> _active = new(StringComparer.Ordinal);
     private readonly ConcurrentQueue<SandboxAuditEvent> _audit = new();
     private const int MaxAuditEvents = 1000;
+
+    internal string PosixShellPath { get; set; } = "/bin/sh";
 
     public string BackendName => "local_dir";
     public string BackendDescription => $"local_dir ({_rootDir})";
@@ -135,7 +138,8 @@ public sealed class LocalDirSandboxProvider : IAgentSandboxProvider
                     timeoutSeconds: 120,
                     extraEnv: null,
                     hooks: null,
-                    ct).ConfigureAwait(false);
+                    ct,
+                    PosixShellPath).ConfigureAwait(false);
                 if (setupResult.ExitCode != 0)
                     throw new SandboxException(SandboxErrorCode.ProviderError,
                         $"Sandbox setup_script failed (exit={setupResult.ExitCode}): {setupResult.Stderr}");
@@ -498,6 +502,11 @@ public sealed class LocalDirSandboxProvider : IAgentSandboxProvider
         }
     }
 
+    internal static string BuildMissingShellMessage(string shellPath)
+        => $"local_dir sandbox_exec is for local development only and requires '{shellPath}', which is not available in this environment " +
+           "(for example, inside the chiseled aorg-server container image). Use backend='docker' (with /var/run/docker.sock mounted) " +
+           "or backend='k8s_agent_sandbox' (or aca_sandbox/daytona/e2b) for containerized command execution; local_dir file tools remain available without a shell.";
+
     internal static async Task<SandboxExecResult> RunLocalCommandAsync(
         string command,
         string workspaceRoot,
@@ -506,12 +515,24 @@ public sealed class LocalDirSandboxProvider : IAgentSandboxProvider
         int timeoutSeconds,
         IReadOnlyDictionary<string, string>? extraEnv,
         SandboxRuntimeHooks? hooks,
-        CancellationToken ct)
+        CancellationToken ct,
+        string posixShellPath = "/bin/sh")
     {
         var sw = Stopwatch.StartNew();
-        var psi = OperatingSystem.IsWindows()
-            ? new ProcessStartInfo("cmd.exe") { ArgumentList = { "/c", command } }
-            : new ProcessStartInfo("/bin/sh") { ArgumentList = { "-c", command } };
+        string shellExecutable;
+        ProcessStartInfo psi;
+        if (OperatingSystem.IsWindows())
+        {
+            shellExecutable = "cmd.exe";
+            psi = new ProcessStartInfo(shellExecutable) { ArgumentList = { "/c", command } };
+        }
+        else
+        {
+            shellExecutable = posixShellPath;
+            if (!File.Exists(shellExecutable))
+                throw new SandboxException(SandboxErrorCode.ProviderError, BuildMissingShellMessage(shellExecutable));
+            psi = new ProcessStartInfo(shellExecutable) { ArgumentList = { "-c", command } };
+        }
         psi.WorkingDirectory = workingDirectory;
         psi.RedirectStandardOutput = true;
         psi.RedirectStandardError = true;
@@ -563,7 +584,16 @@ public sealed class LocalDirSandboxProvider : IAgentSandboxProvider
                     psi.Environment.Remove(cred.SecretEnv);
         }
 
-        using var proc = Process.Start(psi) ?? throw new SandboxException(SandboxErrorCode.ProviderError, "Failed to start local sandbox command.");
+        Process? startedProc;
+        try
+        {
+            startedProc = Process.Start(psi);
+        }
+        catch (Exception ex) when (ex is Win32Exception or FileNotFoundException)
+        {
+            throw new SandboxException(SandboxErrorCode.ProviderError, BuildMissingShellMessage(shellExecutable), ex);
+        }
+        using var proc = startedProc ?? throw new SandboxException(SandboxErrorCode.ProviderError, "Failed to start local sandbox command.");
         var stdoutTask = proc.StandardOutput.ReadToEndAsync(ct);
         var stderrTask = proc.StandardError.ReadToEndAsync(ct);
 
@@ -679,7 +709,7 @@ public sealed class LocalDirSandboxProvider : IAgentSandboxProvider
             if (!Directory.Exists(wd))
                 throw new SandboxException(SandboxErrorCode.NotFound, $"Working directory '{request.WorkingDirectory}' not found.");
 
-            var res = await RunLocalCommandAsync(request.Command, _workspaceDir, wd, _profile, request.TimeoutSeconds, request.ExtraEnv, _hooks, ct).ConfigureAwait(false);
+            var res = await RunLocalCommandAsync(request.Command, _workspaceDir, wd, _profile, request.TimeoutSeconds, request.ExtraEnv, _hooks, ct, _provider.PosixShellPath).ConfigureAwait(false);
             _provider.RecordAudit("exec", AgentName, ThreadKey,
                 $"exec exit={res.ExitCode} ({res.DurationMs}ms): {Truncate(request.Command, 120)}",
                 new Dictionary<string, string> { ["exitCode"] = res.ExitCode.ToString(), ["durationMs"] = res.DurationMs.ToString() });
