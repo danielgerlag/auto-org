@@ -221,6 +221,29 @@ public static class RuntimeCertificationHarness
           msg CheckWork(work_id: Id, tag: Str)
           msg OpenTicket(ticket_id: Id)
           msg CloseTicket(ticket_id: Id)
+          msg Forward(src: Id, sink: Id, amount: Int)
+          msg Credit(sink: Id, amount: Int)
+          msg Increment(sink: Id, amount: Int)
+
+          actor Producer keyed_by(src: Id) {
+            state { sent: Int = 0 }
+            on f: Forward from Client {
+              sent = sent + 1
+              emit Credit(f.sink, f.amount) -> Sink
+            }
+          }
+
+          actor Sink keyed_by(sink: Id) {
+            state { hits: Int = 0 total: Int = 0 }
+            on c: Credit from Producer {
+              hits = hits + 1
+              total = total + c.amount
+            }
+            on i: Increment from Client {
+              hits = hits + 1
+              total = i.amount + 1
+            }
+          }
 
           tool SlowApi {
             effect: read_only
@@ -1330,6 +1353,11 @@ public static class RuntimeCertificationHarness
         {
             ["bundle"] = ParseBundleObj(fBundle),
             ["bindingsPath"] = featBindings,
+            ["fanIn"] = new JsonArray(
+                new JsonObject { ["src"] = "A", ["sink"] = "S", ["amount"] = 2 },
+                new JsonObject { ["src"] = "B", ["sink"] = "S", ["amount"] = 5 }),
+            ["invalidInts"] = new JsonArray((long)int.MinValue - 1, (long)int.MaxValue + 1),
+            ["overflow"] = int.MaxValue,
             ["echoPayload"] = new JsonObject
             {
                 ["req_id"] = "E1", ["raw_val"] = 40, ["tags"] = new JsonArray("A"), ["text"] = "x\U0001F600"
@@ -1351,15 +1379,15 @@ public static class RuntimeCertificationHarness
             reentrantOk ? "order=[fast,slow], completed=2, dedup=preserved" : $"{rFeat.ErrorMessage} {rFeat.Result}"));
 
         bool timerOk = rFeat.Ok
-            && (rFeat.Result?["timerHits"]?.GetValue<int>() ?? 0) >= 1
+            && rFeat.Result?["timerHits"]?.GetValue<int>() == 1
             && (rFeat.Result?["cancelledTimerHits"]?.GetValue<int>() ?? -1) == 0;
         checks.Add(new("11.4", "Ephemeral timer fires on schedule and honors cancel_timer", timerOk,
             timerOk ? $"hits={rFeat.Result?["timerHits"]}, cancelled=0" : $"{rFeat.ErrorMessage} {rFeat.Result}"));
 
         bool reminderOk = rFeat.Ok
-            && (rFeat.Result?["restartedReminderHits"]?.GetValue<int>() ?? 0) >= 1
+            && rFeat.Result?["restartedReminderHits"]?.GetValue<int>() == 1
             && (rFeat.Result?["cancelledReminderHits"]?.GetValue<int>() ?? -1) == 0
-            && (rFeat.Result?["rescheduledReminderHits"]?.GetValue<int>() ?? 0) >= 2;
+            && rFeat.Result?["rescheduledReminderHits"]?.GetValue<int>() == 2;
         checks.Add(new("11.5", "Durable reminder survives engine restart, honors cancel_reminder, and re-schedules without dedup collision", reminderOk,
             reminderOk ? $"afterRestart={rFeat.Result?["restartedReminderHits"]}, rescheduled={rFeat.Result?["rescheduledReminderHits"]}, cancelled=0" : $"{rFeat.ErrorMessage} {rFeat.Result}"));
 
@@ -1392,6 +1420,23 @@ public static class RuntimeCertificationHarness
             && audit?["included"]?.GetValue<bool>() == true, $"audit={audit}"));
         checks.Add(new("11.9", "String length counts UTF-16 code units",
             rFeat.Ok && audit?["units"]?.GetValue<int>() == 3, $"audit={audit}"));
+
+        var result = rFeat.Result;
+        static bool BothCredits(JsonNode? state) =>
+            state?["hits"]?.GetValue<int>() == 2 && state["total"]?.GetValue<int>() == 7;
+        checks.Add(new("11.10", "Two first-time producers both deliver to the same sink key",
+            rFeat.Ok && BothCredits(result?["fanInState"]), $"sink={result?["fanInState"]}"));
+        checks.Add(new("11.11", "Rejects Int payloads beyond both signed 32-bit limits before mutation",
+            rFeat.Ok && result?["rejectedInts"]?.GetValue<int>() == 2 && BothCredits(result["afterInvalid"]),
+            $"rejected={result?["rejectedInts"]}, sink={result?["afterInvalid"]}"));
+        checks.Add(new("11.12", "Checked Int overflow reports a contract violation and rolls back the turn",
+            rFeat.Ok && result?["overflowRaised"]?.GetValue<bool>() == true
+            && result["overflowCode"]?.GetValue<string>() == "EVAL_ERROR" && BothCredits(result["afterOverflow"]),
+            $"raised={result?["overflowRaised"]}, code={result?["overflowCode"]}, sink={result?["afterOverflow"]}"));
+        checks.Add(new("11.13", "Live reminder fires; ephemeral timer is lost on restart and can be scheduled again",
+            rFeat.Ok && result?["reminderHits"]?.GetValue<int>() == 1
+            && result["restartedTimerHits"]?.GetValue<int>() == 0 && result["rescheduledTimerHits"]?.GetValue<int>() == 1,
+            $"reminder={result?["reminderHits"]}, timerAfterRestart={result?["restartedTimerHits"]}, timerAfterReopen={result?["rescheduledTimerHits"]}"));
 
         return new(11, "actor-features", "Actor features & runtime parity", checks.All(c => c.Passed), checks);
     }

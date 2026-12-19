@@ -88,7 +88,6 @@ from .vertex_drivers import (
     create_vertex_client,
     resolve_vertex_settings,
 )
-from .langgraph_runtime import CapabilityStoreProxy, assert_embedded_graph_safe, materialize_langgraph_org
 
 __all__ = [
     "ActorInstanceState",
@@ -97,7 +96,6 @@ __all__ = [
     "AutoOrgLangGraphEngine",
     "AutoOrgVisualizerServer",
     "BudgetSnapshot",
-    "CapabilityStoreProxy",
     "ClusterPeer",
     "ContentAddressedArtifactBackend",
     "CorrelationBudgetTracker",
@@ -151,7 +149,6 @@ __all__ = [
     "WebhookRoleTaskBroker",
     "WebhookEgressDispatcher",
     "WorldSimulationReport",
-    "assert_embedded_graph_safe",
     "build_topology",
     "can_hot_swap",
     "compute_contract_sha256",
@@ -159,7 +156,6 @@ __all__ = [
     "find_migration",
     "format_role_task_card",
     "load_bindings",
-    "materialize_langgraph_org",
     "migrate_actor_state",
     "optimize_tunables",
     "pick_owner",

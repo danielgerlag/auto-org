@@ -21,7 +21,7 @@ def python_snippet(path: str, containing: str) -> str:
 
 def test_testing_guide_approval_example_executes_offline(monkeypatch):
     monkeypatch.chdir(ROOT)
-    code = python_snippet("docs/testing.md", "materialize_langgraph_org")
+    code = python_snippet("docs/testing.md", "engine.resume_role_task")
     exec(compile(code, "docs/testing.md", "exec"), {})
 
 

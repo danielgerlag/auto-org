@@ -310,6 +310,14 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
         return true;
     }
 
+    public void RecordActorEscalation(string correlationId, string actorName, string key, string roleName, string reason)
+    {
+        lock (_escalations) _escalations.Add($"{roleName}:{key}:{reason}");
+        EmitPacket(correlationId, actorName, roleName, "ESCALATE", "governance");
+        EmitNodeStatus(correlationId, roleName, "waiting_role", reason);
+        RecordFlight(correlationId, $"Escalate:{roleName}", "ESCALATED", reason);
+    }
+
     /// <summary>Records a role SLA timeout outcome (<c>expire</c> or <c>escalate</c>) for a parked role task.</summary>
     public async Task RecordRoleTaskSlaTimeoutAsync(
         string correlationId,
@@ -2458,10 +2466,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
                     break;
 
                 case EscalateOutbox esc:
-                    lock (_escalations) _escalations.Add($"{esc.RoleName}:{key}:{esc.Reason}");
-                    EmitPacket(corrId, actor.Name, esc.RoleName, "ESCALATE", "governance");
-                    EmitNodeStatus(corrId, esc.RoleName, "waiting_role", esc.Reason);
-                    RecordFlight(corrId, $"Escalate:{esc.RoleName}", "ESCALATED", esc.Reason);
+                    RecordActorEscalation(corrId, actor.Name, key, esc.RoleName, esc.Reason);
                     break;
             }
             onEffectCompleted?.Invoke(effectIdx + 1);
