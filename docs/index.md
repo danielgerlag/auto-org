@@ -58,7 +58,7 @@ Choose the track that matches your machine. The first two need **no Azure accoun
 | **2. Run a shipped Python bundle** | `Python 3.12+` + git clone (no `.NET` needed until you edit `.aorg`) | `pip install --pre autoorg-langgraph` then `python examples/ExternContractGate/langgraph/app.py` |
 | **3. Run live AI agents & judges** | Microsoft Foundry + `az login` + `.env` | `aorg viz examples/SimpleSupportDesk/desk.aorg --bindings examples/SimpleSupportDesk/bindings/aorg.dev.toml --mock-tools --port 5180` |
 
-In a clone of `main`, run `aorg` as `dotnet run --project src/core/AutoOrg.Cli --` so the CLI matches the examples' grammar; with an installed release, clone the matching tag instead ([details](/installing#match-the-cli-to-the-examples)).
+In a clone of `main`, run `aorg` as `dotnet run --project src/core/AutoOrg.Cli --` so the CLI matches the examples' grammar; with an installed release, clone the matching tag instead ([details](/installing#aorg-cli)).
 
 <div class="home-cta-row">
   <a class="home-cta-link" href="/installing">Install aorg →</a>

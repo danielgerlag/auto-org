@@ -9,21 +9,42 @@ Install the `aorg` CLI to verify and compile `.aorg` specs, `aorg-server` to run
 
 ## `aorg` CLI
 
-### Option A: Homebrew (macOS / Linux)
+::: warning Match the CLI to the examples
+These docs and the examples on `main` use the current `.aorg` grammar, which can be newer than the latest release. Currently, the latest release (`v0.1.0-preview.10`) cannot parse them and stops at the first declaration. To run the current examples, use a CLI built from the same clone ([Option A](#option-a-standalone-binary-built-from-your-clone)). With a released CLI (Options B–E), use the examples from that release's tag.
+:::
+
+### Option A: Standalone binary built from your clone
+
+This build matches the examples and docs in the same checkout. Building needs the [`.NET 10 SDK`](https://dotnet.microsoft.com/download) once. The result is a self-contained `aorg` that runs without `.NET`:
 
 ```bash
-brew install autonomous-organization/tap/aorg
+# macOS / Linux (set RID to osx-arm64, osx-x64, linux-x64, or linux-arm64)
+git clone https://github.com/danielgerlag/auto-org.git
+cd auto-org
+RID="osx-arm64"
+dotnet publish src/core/AutoOrg.Cli -c Release -r "$RID" --self-contained \
+  -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:DebugType=None \
+  -o ~/.local/bin
+aorg verify examples/learning-curve/01-hello-actor.aorg
 ```
-
-### Option B: winget (Windows)
 
 ```powershell
-winget install AutonomousOrganization.AutoOrg
+# Windows (PowerShell, win-x64)
+git clone https://github.com/danielgerlag/auto-org.git
+cd auto-org
+dotnet publish src/core/AutoOrg.Cli -c Release -r win-x64 --self-contained `
+  -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true `
+  -p:IncludeAllContentForSelfExtract=true -p:DebugType=None `
+  -o "$HOME\.local\bin"
+# Add $HOME\.local\bin to your PATH
+aorg verify examples/learning-curve/01-hello-actor.aorg
 ```
 
-### Option C: Prebuilt standalone binary (no `.NET SDK` required)
+After you `git pull`, rebuild so the CLI stays in step with the examples. A source build's `aorg --version` shows the project's base version, not the commit it was built from. To skip installing, run `dotnet run --project src/core/AutoOrg.Cli -- <command>` in the clone. Unpublished standalone builds of recent `main` commits are also available as `binaries-<rid>` artifacts on [GitHub Actions](https://github.com/danielgerlag/auto-org/actions/workflows/ci.yml). An artifact matches only a clone checked out at the same commit.
 
-Each [GitHub Release](https://github.com/danielgerlag/auto-org/releases) publishes self-contained binaries for `linux-x64`, `linux-arm64`, `osx-arm64`, `osx-x64`, and `win-x64` alongside `SHA256SUMS.txt`.
+### Option B: Prebuilt release binary (no `.NET SDK` required)
+
+Each [GitHub Release](https://github.com/danielgerlag/auto-org/releases) publishes self-contained binaries for `linux-x64`, `linux-arm64`, `osx-arm64`, `osx-x64`, and `win-x64` alongside `SHA256SUMS.txt`. Each block also clones the examples from the same release, because the release reads that tag's grammar:
 
 ```bash
 # macOS / Linux (set RID to osx-arm64, osx-x64, linux-x64, or linux-arm64)
@@ -35,6 +56,11 @@ curl -fsSL "https://github.com/danielgerlag/auto-org/releases/download/${VERSION
 chmod +x ~/.local/bin/aorg
 # On macOS, clear Gatekeeper quarantine on unsigned downloads:
 # xattr -d com.apple.quarantine ~/.local/bin/aorg
+
+# Examples that match this release
+git clone --depth 1 --branch "$VERSION" https://github.com/danielgerlag/auto-org.git "auto-org-$VERSION"
+cd "auto-org-$VERSION"
+aorg verify examples/learning-curve/01-hello-actor.aorg
 ```
 
 ```powershell
@@ -43,11 +69,28 @@ $Version = "v0.1.0-preview.10"
 Invoke-WebRequest "https://github.com/danielgerlag/auto-org/releases/download/$Version/aorg-win-x64.zip" -OutFile aorg.zip
 Expand-Archive aorg.zip -DestinationPath "$HOME\.local\bin" -Force
 # Add $HOME\.local\bin to your PATH
+
+# Examples that match this release
+git clone --depth 1 --branch $Version https://github.com/danielgerlag/auto-org.git "auto-org-$Version"
+cd "auto-org-$Version"
+aorg verify examples/learning-curve/01-hello-actor.aorg
 ```
 
-Verify downloads against `SHA256SUMS.txt` with `sha256sum -c SHA256SUMS.txt --ignore-missing` (or `shasum -a 256 -c` on macOS). Unpublished builds from `main` are available as `binaries-<rid>` artifacts on [GitHub Actions](https://github.com/danielgerlag/auto-org/actions/workflows/ci.yml).
+Verify downloads against `SHA256SUMS.txt` with `sha256sum -c SHA256SUMS.txt --ignore-missing` (or `shasum -a 256 -c` on macOS).
 
-### Option D: `.NET 10` global tool (NuGet.org)
+### Option C: Homebrew (macOS / Linux)
+
+```bash
+brew install autonomous-organization/tap/aorg
+```
+
+### Option D: winget (Windows)
+
+```powershell
+winget install AutonomousOrganization.AutoOrg
+```
+
+### Option E: `.NET 10` global tool (NuGet.org)
 
 Requires the [`.NET 10 SDK`](https://dotnet.microsoft.com/download):
 
@@ -55,7 +98,7 @@ Requires the [`.NET 10 SDK`](https://dotnet.microsoft.com/download):
 dotnet tool install -g AutoOrg.Cli --prerelease
 ```
 
-To run from a local clone without installing globally, replace `aorg` with `dotnet run --project src/core/AutoOrg.Cli --`.
+Options C–E install a released CLI. Like Option B, it needs that release's examples: run `git clone --depth 1 --branch v<version> https://github.com/danielgerlag/auto-org.git`, using the version from `aorg --version`.
 
 Check your installation:
 
@@ -63,15 +106,7 @@ Check your installation:
 aorg --version
 ```
 
-### Match the CLI to the examples
-
-Each release reads the `.aorg` grammar of its own tag, and the examples on `main` can use newer syntax than the latest release. Use one of these pairings:
-
-- **Installed release (any option above):** clone the examples at the same tag, for example `git clone --branch v0.1.0-preview.10 https://github.com/danielgerlag/auto-org.git` for `aorg` `0.1.0-preview.10`.
-- **Fresh clone of `main`:** run the CLI built from that clone, for example `dotnet run --project src/core/AutoOrg.Cli -- verify examples/learning-curve/01-hello-actor.aorg`, or use a `binaries-<rid>` artifact from the same commit's CI run.
-
 To try verification without installing anything, use the [interactive playground](/#try-it) on the home page.
-
 ---
 
 ## `aorg-server` (No-code HTTP server)
@@ -100,6 +135,8 @@ curl -fsSL "https://github.com/danielgerlag/auto-org/releases/download/${VERSION
   | tar -xz -C ~/.local/bin
 chmod +x ~/.local/bin/aorg-server
 ```
+
+A released `aorg-server` also reads the `.aorg` grammar of its own tag. To serve specs written for `main`, build `src/maf/AutoOrg.Server` from your clone with the [Option A](#option-a-standalone-binary-built-from-your-clone) `dotnet publish` command.
 
 **`.NET 10` global tool:**
 

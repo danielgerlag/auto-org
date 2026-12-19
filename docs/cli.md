@@ -9,9 +9,26 @@ description: Complete aorg CLI reference and AI agent authoring/implementation s
 
 ### Install
 
-**Option 1: Prebuilt standalone binary (no `.NET SDK` required)**
+The examples on `main` use the current `.aorg` grammar, which can be newer than the latest release (currently `v0.1.0-preview.10`, which cannot parse them). Use a CLI built from the same clone as your examples, or pair a released CLI with that release's examples. See [Installing](/installing#aorg-cli) for Homebrew, winget, and Windows commands.
 
-Download the archive for your platform (`linux-x64`, `linux-arm64`, `osx-arm64`, `osx-x64`, or `win-x64`) and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/danielgerlag/auto-org/releases) (or the `binaries-<rid>` workflow artifact on [CI runs](https://github.com/danielgerlag/auto-org/actions/workflows/ci.yml)):
+**Option 1: Standalone binary built from your clone (matches the current examples)**
+
+Building needs the `.NET 10 SDK` once. The resulting self-contained `aorg` runs without `.NET`:
+
+```bash
+# macOS / Linux (set RID to osx-arm64, osx-x64, linux-x64, or linux-arm64)
+git clone https://github.com/danielgerlag/auto-org.git && cd auto-org
+RID="osx-arm64"
+dotnet publish src/core/AutoOrg.Cli -c Release -r "$RID" --self-contained \
+  -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:DebugType=None \
+  -o ~/.local/bin
+```
+
+Rebuild after `git pull`. To skip installing, run from source with `dotnet run --project src/core/AutoOrg.Cli -- <command>`.
+
+**Option 2: Prebuilt release binary (no `.NET SDK` required)**
+
+Download the archive for your platform (`linux-x64`, `linux-arm64`, `osx-arm64`, `osx-x64`, or `win-x64`) and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/danielgerlag/auto-org/releases). Each block also clones the examples from the same release:
 
 ```bash
 # macOS / Linux (set RID to osx-arm64, osx-x64, linux-x64, or linux-arm64)
@@ -23,6 +40,7 @@ curl -fsSL "https://github.com/danielgerlag/auto-org/releases/download/${VERSION
 chmod +x ~/.local/bin/aorg
 # macOS only (if Gatekeeper blocks the unsigned binary):
 # xattr -d com.apple.quarantine ~/.local/bin/aorg
+git clone --depth 1 --branch "$VERSION" https://github.com/danielgerlag/auto-org.git "auto-org-$VERSION"
 ```
 
 ```powershell
@@ -31,19 +49,18 @@ $Version = "v0.1.0-preview.10"
 New-Item -ItemType Directory -Force "$HOME\.local\bin" | Out-Null
 Invoke-WebRequest "https://github.com/danielgerlag/auto-org/releases/download/$Version/aorg-win-x64.zip" -OutFile aorg.zip
 Expand-Archive aorg.zip -DestinationPath "$HOME\.local\bin" -Force
+git clone --depth 1 --branch $Version https://github.com/danielgerlag/auto-org.git "auto-org-$Version"
 ```
 
-Verify checksums against `SHA256SUMS.txt` using `sha256sum -c` (Linux) or `shasum -a 256 -c` (macOS). For stable (non-prerelease) releases you can also use `/releases/latest/download/aorg-<rid>.tar.gz`.
+Verify checksums against `SHA256SUMS.txt` using `sha256sum -c` (Linux) or `shasum -a 256 -c` (macOS). For stable (non-prerelease) releases you can also use `/releases/latest/download/aorg-<rid>.tar.gz`, then clone the tag reported by `aorg --version`.
 
-**Option 2: `.NET 10` global tool (NuGet.org)**
+**Option 3: `.NET 10` global tool (NuGet.org)**
 
 ```bash
 dotnet tool install -g AutoOrg.Cli --prerelease
 ```
 
-Or run from source with `dotnet run --project src/core/AutoOrg.Cli -- <command>`.
-
-A release reads the `.aorg` grammar of its own tag, and the examples on `main` can use newer syntax. Clone the examples at the tag that matches your `aorg --version` (for example `git clone --branch v0.1.0-preview.10 ...`), or run the CLI from source in a clone of `main`. See [Match the CLI to the examples](/installing#match-the-cli-to-the-examples).
+This installs a released CLI, so clone the tag that matches `aorg --version`, as in Option 2.
 
 ### Commands
 
