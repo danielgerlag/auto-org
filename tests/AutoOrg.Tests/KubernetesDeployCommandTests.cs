@@ -771,6 +771,39 @@ public class KubernetesDeployCommandTests
         Assert.Contains($"serviceName: {fullName}-headless", capped);
     }
 
+    [Fact]
+    public async Task Chart_AgentSandbox_AlignsWarmPoolAndServiceAccountWiring()
+    {
+        if (!HelmAvailable())
+            return;
+
+        var disabled = await RenderAsync("t");
+        Assert.DoesNotContain("kind: SandboxWarmPool", disabled);
+        Assert.Contains("automountServiceAccountToken: false", Section(disabled, "kind: ServiceAccount", "---"));
+        Assert.Contains("automountServiceAccountToken: false", Section(disabled, "kind: StatefulSet", "containers:"));
+
+        var enabled = await RenderAsync("t", "--set", "sandboxes.enabled=true");
+        var warmPool = Section(enabled, "kind: SandboxWarmPool", "kind: Role");
+        Assert.Contains("name: aorg-agent-sandbox\n", warmPool);
+        Assert.DoesNotContain("name: aorg-agent-sandbox-pool", warmPool);
+        Assert.Contains("sandboxTemplateRef:\n    name: aorg-agent-sandbox", warmPool);
+
+        var roleBinding = Section(enabled, "kind: RoleBinding", "roleRef:");
+        Assert.Contains("name: t-auto-org\n", roleBinding);
+        Assert.DoesNotContain("name: default\n", roleBinding);
+
+        Assert.Contains("automountServiceAccountToken: true", Section(enabled, "kind: ServiceAccount", "---"));
+        Assert.Contains("automountServiceAccountToken: true", Section(enabled, "kind: StatefulSet", "containers:"));
+
+        var overridden = await RenderAsync(
+            "t",
+            "--set", "sandboxes.enabled=true",
+            "--set", "sandboxes.warmPoolName=custom-pool",
+            "--set", "sandboxes.serviceAccountName=custom-sa");
+        Assert.Contains("name: custom-pool\n", Section(overridden, "kind: SandboxWarmPool", "kind: Role"));
+        Assert.Contains("name: custom-sa\n", Section(overridden, "kind: RoleBinding", "roleRef:"));
+    }
+
     private static string OwnedNamespace(string release) =>
         new JsonObject
         {

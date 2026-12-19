@@ -302,6 +302,7 @@ def test_docker_engine_client_unix_socket_full_lifecycle(tmp_path: Path) -> None
 def test_k8s_agent_sandbox_direct_api_and_websocket_exec() -> None:
     pytest.importorskip("kubernetes")
     claims: dict[str, int] = {}
+    observed_warm_pools: dict[str, str] = {}
     patch_calls = 0
     delete_calls = 0
     observed_auth: list[str] = []
@@ -357,6 +358,9 @@ def test_k8s_agent_sandbox_direct_api_and_websocket_exec() -> None:
             elif method == "POST" and path == claim_prefix:
                 obj = json.loads(body.decode("utf-8"))
                 name = obj["metadata"]["name"]
+                wp = ((obj.get("spec") or {}).get("warmPoolRef") or {}).get("name")
+                if isinstance(wp, str):
+                    observed_warm_pools[name] = wp
                 claims[name] = 0
                 _send_json(conn, 201, {"metadata": {"name": name}})
             elif method == "PATCH" and path.startswith(claim_prefix + "/"):
@@ -426,9 +430,55 @@ def test_k8s_agent_sandbox_direct_api_and_websocket_exec() -> None:
     try:
         sbx, lease, created, _ = mgr.acquire("K8sCoder", "t-k8s", "k8s-dev", profile)
         assert created
+        assert observed_warm_pools[lease.metadata["claimName"]] == "warm-tpl"
         assert lease.metadata["sandboxName"] == "warm-sbx-7"
         assert lease.metadata["podName"] == "warm-pod-7"
         assert "Bearer py-k8s-token" in observed_auth
+
+        # Blank warm_pool falls back to default template; explicit warm_pool and per-profile k8s_warm_pool override it.
+        default_mgr = AgentSandboxManager(
+            {
+                "backend": "k8s_agent_sandbox",
+                "namespace": "sbx-ns",
+                "warm_pool": "   ",
+                "kube_api_server": f"http://127.0.0.1:{port}",
+                "kube_token": "py-k8s-token",
+                "profiles": {"k8s-dev": profile},
+            },
+            base_dir=None,
+            threads=InMemoryThreadStore(),
+            file_store=None,
+            host_node="py-k8s",
+        )
+        try:
+            _, def_lease, _, _ = default_mgr.acquire("K8sCoder", "t-default", "k8s-dev", profile)
+            assert observed_warm_pools[def_lease.metadata["claimName"]] == "aorg-agent-sandbox"
+        finally:
+            default_mgr.close()
+
+        override_profile = {"egress": "allow_all", "k8s_warm_pool": "profile-pool"}
+        pool_mgr = AgentSandboxManager(
+            {
+                "backend": "k8s_agent_sandbox",
+                "namespace": "sbx-ns",
+                "template": "warm-tpl",
+                "warm_pool": "explicit-pool",
+                "kube_api_server": f"http://127.0.0.1:{port}",
+                "kube_token": "py-k8s-token",
+                "profiles": {"k8s-dev": profile, "k8s-override": override_profile},
+            },
+            base_dir=None,
+            threads=InMemoryThreadStore(),
+            file_store=None,
+            host_node="py-k8s",
+        )
+        try:
+            _, exp_lease, _, _ = pool_mgr.acquire("K8sCoder", "t-explicit", "k8s-dev", profile)
+            assert observed_warm_pools[exp_lease.metadata["claimName"]] == "explicit-pool"
+            _, prof_lease, _, _ = pool_mgr.acquire("K8sCoder", "t-profile", "k8s-override", override_profile)
+            assert observed_warm_pools[prof_lease.metadata["claimName"]] == "profile-pool"
+        finally:
+            pool_mgr.close()
 
         ok = sbx.exec("echo hi")
         assert ok.exit_code == 0 and ok.stdout == "hello-from-py-k8s-ws\n"

@@ -534,6 +534,7 @@ public sealed class DirectSandboxApiTests
     public async Task KubernetesAgentSandboxProvider_DirectApi_ClaimApply_ReadyPoll_PodResolve_WebSocketExec_And_Delete()
     {
         var claims = new ConcurrentDictionary<string, int>(StringComparer.Ordinal);
+        var observedWarmPools = new ConcurrentDictionary<string, string>(StringComparer.Ordinal);
         var patchCalls = 0;
         var deleteCalls = 0;
         string? observedAuth = null;
@@ -572,6 +573,13 @@ public sealed class DirectSandboxApiTests
             observedAuth = ctx.Request.Headers.Authorization.ToString();
             using var doc = await JsonDocument.ParseAsync(ctx.Request.Body);
             var name = doc.RootElement.GetProperty("metadata").GetProperty("name").GetString()!;
+            if (doc.RootElement.TryGetProperty("spec", out var spec)
+                && spec.TryGetProperty("warmPoolRef", out var wpr)
+                && wpr.TryGetProperty("name", out var wpName)
+                && wpName.GetString() is { } wp)
+            {
+                observedWarmPools[name] = wp;
+            }
             claims[name] = 0;
             return Results.Json(new { metadata = new { name } }, statusCode: 201);
         });
@@ -656,8 +664,54 @@ public sealed class DirectSandboxApiTests
             var acq = await mgr.AcquireAsync("K8sCoder", "t-k8s", profile);
             Assert.True(acq.Created);
             Assert.Equal("Bearer k8s-test-token-123", observedAuth);
+            Assert.Equal("warm-tpl", observedWarmPools[acq.Lease.Metadata!["claimName"]]);
             Assert.Equal("warm-sbx-7", acq.Lease.Metadata!["sandboxName"]);
             Assert.Equal("warm-pod-7", acq.Lease.Metadata!["podName"]);
+
+            // Explicit warm_pool and per-profile k8s_warm_pool overrides, plus blank warm_pool fallback
+            var defaultBinding = new SandboxBindingEntry(
+                Backend: "k8s_agent_sandbox",
+                Profiles: new Dictionary<string, SandboxProfileEntry> { ["k8s-dev"] = profile },
+                Options: new Dictionary<string, string>
+                {
+                    ["namespace"] = "sbx-ns",
+                    ["warm_pool"] = "   ",
+                    ["kube_api_server"] = serverUrl,
+                    ["kube_token"] = "k8s-test-token-123"
+                });
+            await using (var defaultMgr = AgentSandboxManager.TryCreate(defaultBinding, null, new InMemoryAgentThreadStore(), null, "node-k8s")!)
+            {
+                var defAcq = await defaultMgr.AcquireAsync("K8sCoder", "t-default", profile);
+                Assert.Equal("aorg-agent-sandbox", observedWarmPools[defAcq.Lease.Metadata!["claimName"]]);
+            }
+
+            var profileWithOverride = new SandboxProfileEntry(
+                "k8s-override",
+                Egress: "allow_all",
+                Options: new Dictionary<string, string> { ["k8s_warm_pool"] = "profile-pool" });
+            var explicitPoolBinding = new SandboxBindingEntry(
+                Backend: "k8s_agent_sandbox",
+                Profiles: new Dictionary<string, SandboxProfileEntry>
+                {
+                    ["k8s-dev"] = profile,
+                    ["k8s-override"] = profileWithOverride
+                },
+                Options: new Dictionary<string, string>
+                {
+                    ["namespace"] = "sbx-ns",
+                    ["template"] = "warm-tpl",
+                    ["warm_pool"] = "explicit-pool",
+                    ["kube_api_server"] = serverUrl,
+                    ["kube_token"] = "k8s-test-token-123"
+                });
+            await using (var poolMgr = AgentSandboxManager.TryCreate(explicitPoolBinding, null, new InMemoryAgentThreadStore(), null, "node-k8s")!)
+            {
+                var explicitAcq = await poolMgr.AcquireAsync("K8sCoder", "t-explicit", profile);
+                Assert.Equal("explicit-pool", observedWarmPools[explicitAcq.Lease.Metadata!["claimName"]]);
+
+                var profileAcq = await poolMgr.AcquireAsync("K8sCoder", "t-profile", profileWithOverride);
+                Assert.Equal("profile-pool", observedWarmPools[profileAcq.Lease.Metadata!["claimName"]]);
+            }
 
             var ok = await acq.Sandbox.ExecAsync(new SandboxExecRequest("echo hi"));
             Assert.Equal(0, ok.ExitCode);

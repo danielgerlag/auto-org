@@ -37,7 +37,7 @@ spec:
         {{- end }}
     spec:
       serviceAccountName: {{ include "aorg.serviceAccountName" . }}
-      automountServiceAccountToken: false
+      automountServiceAccountToken: {{ if .Values.sandboxes.enabled }}true{{ else }}false{{ end }}
       terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds }}
       {{- with .Values.imagePullSecrets }}
       imagePullSecrets:
