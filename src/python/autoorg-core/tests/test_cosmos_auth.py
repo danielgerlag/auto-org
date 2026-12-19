@@ -89,8 +89,10 @@ def test_cosmos_endpoint_uses_default_azure_credential_and_skips_ddl(monkeypatch
     assert calls["create_db"] == []
     assert calls["get_db"] == ["mydb"]
 
-    # Second call with same endpoint reuses cached client.
-    c2 = cosmos_mod._cosmos_container({"endpoint": ep}, "autoorg-threads", enable_ttl=True)
+    # Equivalent normalized URI (no explicit :443, trailing slash, or different host case) reuses cached client.
+    c2 = cosmos_mod._cosmos_container(
+        {"endpoint": "https://AUTOORG-PY.documents.azure.com"}, "autoorg-threads", enable_ttl=True
+    )
     assert c2.name == "autoorg-threads"
     assert len(calls["cosmos_client_init"]) == 1
 
@@ -130,3 +132,21 @@ def test_cosmos_missing_connection_string_and_endpoint_raises(monkeypatch):
     _install_fake_azure(monkeypatch)
     with pytest.raises(ValueError, match="connection_string.*endpoint"):
         cosmos_mod._cosmos_container({}, "autoorg-actors")
+
+
+def test_cosmos_both_connection_string_and_endpoint_raises(monkeypatch):
+    _install_fake_azure(monkeypatch)
+    with pytest.raises(ValueError, match="not both"):
+        cosmos_mod._cosmos_container(
+            {
+                "connection_string": "AccountEndpoint=https://example.documents.azure.com:443/;AccountKey=abc==;",
+                "endpoint": "https://example.documents.azure.com:443/",
+            },
+            "autoorg-actors",
+        )
+
+
+def test_cosmos_invalid_endpoint_raises(monkeypatch):
+    _install_fake_azure(monkeypatch)
+    with pytest.raises(ValueError, match="Invalid Cosmos DB 'endpoint' URI"):
+        cosmos_mod._cosmos_container({"endpoint": "not-a-valid-uri"}, "autoorg-actors")

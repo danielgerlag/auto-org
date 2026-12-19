@@ -28,12 +28,34 @@ def _cosmos_container(cfg: dict[str, Any], default_container: str, enable_ttl: b
     endpoint = str(cfg.get("endpoint") or "").strip()
     if not conn and not endpoint:
         raise ValueError("Cosmos DB backend requires 'connection_string' or 'endpoint'")
+    if conn and endpoint:
+        raise ValueError("Specify either 'connection_string' or 'endpoint' for Cosmos DB backend, not both")
     uses_entra_id = not conn
-    client_id = str(cfg.get("managed_identity_client_id") or "").strip() if uses_entra_id else ""
+    client_id = str(cfg.get("managed_identity_client_id") or "").strip()
+    if not uses_entra_id and client_id:
+        raise ValueError("'managed_identity_client_id' cannot be combined with 'connection_string'; use 'endpoint'")
+    normalized_endpoint = endpoint
+    if uses_entra_id:
+        from urllib.parse import urlparse, urlunparse
+        parsed = urlparse(endpoint)
+        if parsed.scheme.lower() not in ("https", "http") or not parsed.netloc:
+            raise ValueError(f"Invalid Cosmos DB 'endpoint' URI: '{endpoint}'")
+        scheme = parsed.scheme.lower()
+        host = (parsed.hostname or "").lower()
+        port = parsed.port
+        if (scheme == "https" and port == 443) or (scheme == "http" and port == 80):
+            port = None
+        netloc = f"{host}:{port}" if port is not None else host
+        normalized_endpoint = urlunparse((scheme, netloc, parsed.path or "/", "", "", ""))
     db_name = cfg.get("database", "autoorg")
     cont_name = cfg.get("container", default_container)
     verify_ssl = str(cfg.get("disable_ssl_verify", "false")).lower() != "true"
-    cache_key = ("endpoint" if uses_entra_id else "connection_string", endpoint if uses_entra_id else conn, client_id, verify_ssl)
+    cache_key = (
+        "endpoint" if uses_entra_id else "connection_string",
+        normalized_endpoint if uses_entra_id else conn,
+        client_id,
+        verify_ssl,
+    )
     client = _COSMOS_CLIENT_CACHE.get(cache_key)
     if client is None:
         if uses_entra_id:

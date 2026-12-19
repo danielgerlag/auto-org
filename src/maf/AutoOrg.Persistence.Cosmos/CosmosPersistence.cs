@@ -74,24 +74,28 @@ public static class CosmosPersistence
             : null;
         if (conn is null && endpoint is null)
             throw new InvalidOperationException("Missing required 'connection_string' or 'endpoint' option for Cosmos DB backend.");
+        if (conn is not null && endpoint is not null)
+            throw new InvalidOperationException("Specify either 'connection_string' or 'endpoint' for Cosmos DB backend, not both.");
 
         var usesEntraId = conn is null;
-        if (usesEntraId && (!Uri.TryCreate(endpoint, UriKind.Absolute, out var uri) || uri.Scheme is not ("https" or "http")))
+        Uri? parsedEndpoint = null;
+        if (usesEntraId && (!Uri.TryCreate(endpoint, UriKind.Absolute, out parsedEndpoint) || parsedEndpoint.Scheme is not ("https" or "http")))
             throw new InvalidOperationException($"Invalid Cosmos DB 'endpoint' URI: '{endpoint}'.");
 
-        var managedIdentityClientId = usesEntraId
-            && options is not null
+        var managedIdentityClientId = options is not null
             && options.TryGetValue("managed_identity_client_id", out var cid)
             && !string.IsNullOrWhiteSpace(cid)
             ? cid.Trim()
             : "";
+        if (!usesEntraId && managedIdentityClientId.Length > 0)
+            throw new InvalidOperationException("'managed_identity_client_id' cannot be combined with 'connection_string'; use 'endpoint' for Entra ID authentication.");
 
         var db = options?.GetValueOrDefault("database") ?? "autoorg";
         var container = options?.GetValueOrDefault("container") ?? defaultContainer;
         var insecure = string.Equals(options?.GetValueOrDefault("disable_ssl_verify"), "true", StringComparison.OrdinalIgnoreCase);
 
         var cacheKey = usesEntraId
-            ? new ClientCacheKey("endpoint", endpoint!, managedIdentityClientId, insecure)
+            ? new ClientCacheKey("endpoint", parsedEndpoint!.AbsoluteUri, managedIdentityClientId, insecure)
             : new ClientCacheKey("connection_string", conn!, "", insecure);
 
         var client = ClientCache.GetOrAdd(cacheKey, key =>

@@ -23,7 +23,7 @@ public sealed class CosmosPersistenceTests
         Assert.Equal(new Uri(ep), client1.Endpoint);
 
         var (client1Again, _, _, _) = CosmosPersistence.BuildClient(
-            new Dictionary<string, string> { ["endpoint"] = ep },
+            new Dictionary<string, string> { ["endpoint"] = "https://AUTOORG-TEST-1.documents.azure.com" },
             "autoorg-threads");
         Assert.Same(client1, client1Again);
 
@@ -87,6 +87,21 @@ public sealed class CosmosPersistenceTests
                 new Dictionary<string, string> { ["endpoint"] = "not-a-valid-uri" },
                 "autoorg-actors"));
         Assert.Contains("endpoint", ex.Message);
+    }
+
+    [Fact]
+    public void BuildClient_BothConnectionStringAndEndpoint_Throws()
+    {
+        var ep = "https://autoorg-both.documents.azure.com:443/";
+        var ex = Assert.Throws<InvalidOperationException>(() =>
+            CosmosPersistence.BuildClient(
+                new Dictionary<string, string>
+                {
+                    ["connection_string"] = $"AccountEndpoint={ep};AccountKey={DummyAccountKey};",
+                    ["endpoint"] = ep,
+                },
+                "autoorg-actors"));
+        Assert.Contains("not both", ex.Message);
     }
 
     [Fact]
