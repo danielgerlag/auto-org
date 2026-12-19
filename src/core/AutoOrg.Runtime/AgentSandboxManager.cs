@@ -20,11 +20,16 @@ public sealed class AgentSandboxManager : IAsyncDisposable
     public string? OrgScope { get; }
 
     private readonly object _servicesLock = new();
+    private readonly string? _baseDirectory;
     private readonly Action<SandboxAuditEvent>? _externalOnAudit;
     private readonly ConcurrentQueue<SandboxAuditEvent> _auditEvents = new();
     private readonly ConcurrentDictionary<string, int> _activeTurns = new(StringComparer.Ordinal);
     private readonly CancellationTokenSource _reaperCts = new();
     private readonly Task _reaperTask;
+    private string? _hostCaTempDir;
+    private string? _hostCaCertPath;
+    private string? _hostCaBundlePath;
+    private ProxyCertificateAuthority? _loadedProxyCa;
     private const int MaxAuditEvents = 1000;
 
     private AgentSandboxManager(
@@ -38,6 +43,7 @@ public sealed class AgentSandboxManager : IAsyncDisposable
         Func<string, string>? resolveTurnLockAgent)
     {
         Binding = binding;
+        _baseDirectory = baseDirectory;
         LeaseStore = leaseStore;
         HostNodeId = hostNodeId;
         OrgScope = string.IsNullOrWhiteSpace(orgScope) ? null : orgScope.Trim();
@@ -168,48 +174,106 @@ public sealed class AgentSandboxManager : IAsyncDisposable
                                  || !string.IsNullOrWhiteSpace(profile.CloudIdentity.GcpServiceAccount));
         if (!needsProxy && !needsIdentity) return null;
 
-        bool isContainerBackend = Binding.Backend.Trim().ToLowerInvariant() is "docker" or "oci";
+        var backend = Binding.Backend.Trim().ToLowerInvariant();
+        bool isContainerBackend = backend is "docker" or "oci";
+        bool isCloudBackend = backend is "k8s_agent_sandbox" or "aca_sandbox" or "daytona" or "e2b";
         var customProxyHost = Binding.Options?.GetValueOrDefault("proxy_host")?.Trim();
-        var bindAddr = (isContainerBackend || !string.IsNullOrWhiteSpace(customProxyHost)) ? IPAddress.Any : IPAddress.Loopback;
+        var proxyPublicUrl = Binding.Options?.GetValueOrDefault("proxy_public_url")?.Trim();
+        var externalProxyUrl = Binding.Options?.GetValueOrDefault("external_proxy_url")?.Trim();
+        int proxyPort = 0;
+        if (Binding.Options?.TryGetValue("proxy_port", out var rawProxyPort) == true
+            && int.TryParse(rawProxyPort, out var parsedProxyPort)
+            && parsedProxyPort is >= 1 and <= 65535)
+            proxyPort = parsedProxyPort;
+
+        bool hasBuiltInRemoteEndpoint = !string.IsNullOrWhiteSpace(proxyPublicUrl)
+            || !string.IsNullOrWhiteSpace(customProxyHost)
+            || proxyPort > 0;
+        bool extProxyHasUserInfo = CloudSandboxHelpers.HasUrlUserInfo(externalProxyUrl);
+        bool useStandaloneExternalProxy = !string.IsNullOrWhiteSpace(externalProxyUrl)
+            && string.IsNullOrWhiteSpace(proxyPublicUrl)
+            && (extProxyHasUserInfo || !hasBuiltInRemoteEndpoint);
+        string? effectivePublicProxyBase = !string.IsNullOrWhiteSpace(proxyPublicUrl)
+            ? proxyPublicUrl
+            : (!useStandaloneExternalProxy && !string.IsNullOrWhiteSpace(externalProxyUrl) ? externalProxyUrl : null);
+        string effectivePublicProxyOption = !string.IsNullOrWhiteSpace(proxyPublicUrl)
+            ? "proxy_public_url"
+            : "external_proxy_url";
+
+        string? effectiveProxyHostForBypass = customProxyHost;
+        if (!string.IsNullOrWhiteSpace(effectivePublicProxyBase))
+            effectiveProxyHostForBypass = CloudSandboxHelpers.ParseHttpProxyUri(effectivePublicProxyBase, effectivePublicProxyOption).Host.Trim('[', ']');
+
+        var bindAddr = (isContainerBackend || hasBuiltInRemoteEndpoint) ? IPAddress.Any : IPAddress.Loopback;
         var containerHost = !string.IsNullOrWhiteSpace(customProxyHost)
             ? customProxyHost
             : (isContainerBackend ? "host.docker.internal" : "127.0.0.1");
 
         string? proxyToken = null;
         string? identityToken = null;
+        string? proxyCaPem = null;
         var containerEnv = new Dictionary<string, string>(StringComparer.Ordinal);
         var hostEnv = new Dictionary<string, string>(StringComparer.Ordinal);
+        bool hasReachableGateway = false;
 
         if (needsProxy)
         {
-            int proxyPort = 0;
-            if (Binding.Options?.TryGetValue("proxy_port", out var rawProxyPort) == true
-                && int.TryParse(rawProxyPort, out var parsedProxyPort)
-                && parsedProxyPort is >= 1 and <= 65535)
-                proxyPort = parsedProxyPort;
-            var proxy = EnsureEgressProxy(bindAddr, proxyPort);
-            proxyToken = proxy.RegisterLease(agentName, threadKey, profile);
-            var cUrl = proxy.BuildProxyUrl(proxyToken, containerHost);
-            var hUrl = proxy.BuildProxyUrl(proxyToken, "127.0.0.1");
-            containerEnv["HTTP_PROXY"] = cUrl;
-            containerEnv["HTTPS_PROXY"] = cUrl;
-            containerEnv["http_proxy"] = cUrl;
-            containerEnv["https_proxy"] = cUrl;
-            hostEnv["HTTP_PROXY"] = hUrl;
-            hostEnv["HTTPS_PROXY"] = hUrl;
-            hostEnv["http_proxy"] = hUrl;
-            hostEnv["https_proxy"] = hUrl;
+            bool startBuiltInProxy = !useStandaloneExternalProxy
+                || ((profile.Credentials is { Count: > 0 })
+                    && (!isCloudBackend || !string.IsNullOrWhiteSpace(proxyPublicUrl) || !string.IsNullOrWhiteSpace(customProxyHost)));
 
-            // Export zero-secret HTTPS credential gateway endpoints for every configured credential rule.
-            if (profile.Credentials is { Count: > 0 })
+            if (startBuiltInProxy)
             {
-                containerEnv["AORG_CRED_GATEWAY_TOKEN"] = proxyToken;
-                hostEnv["AORG_CRED_GATEWAY_TOKEN"] = proxyToken;
-                foreach (var rule in profile.Credentials)
+                var proxy = EnsureEgressProxy(bindAddr, proxyPort);
+                proxyToken = proxy.RegisterLease(agentName, threadKey, profile);
+                var cUrl = !string.IsNullOrWhiteSpace(effectivePublicProxyBase)
+                    ? CloudSandboxHelpers.BuildAuthenticatedProxyUrl(effectivePublicProxyBase, proxyToken, effectivePublicProxyOption)
+                    : proxy.BuildProxyUrl(proxyToken, containerHost);
+                var hUrl = proxy.BuildProxyUrl(proxyToken, "127.0.0.1");
+
+                if (!useStandaloneExternalProxy)
                 {
-                    var keySuffix = new string(rule.Name.Select(c => char.IsAsciiLetterOrDigit(c) ? char.ToUpperInvariant(c) : '_').ToArray());
-                    containerEnv[$"AORG_CRED_GATEWAY_{keySuffix}"] = proxy.BuildGatewayUrl(rule.Name, containerHost);
-                    hostEnv[$"AORG_CRED_GATEWAY_{keySuffix}"] = proxy.BuildGatewayUrl(rule.Name, "127.0.0.1");
+                    containerEnv["HTTP_PROXY"] = cUrl;
+                    containerEnv["HTTPS_PROXY"] = cUrl;
+                    containerEnv["http_proxy"] = cUrl;
+                    containerEnv["https_proxy"] = cUrl;
+                    hostEnv["HTTP_PROXY"] = hUrl;
+                    hostEnv["HTTPS_PROXY"] = hUrl;
+                    hostEnv["http_proxy"] = hUrl;
+                    hostEnv["https_proxy"] = hUrl;
+                }
+
+                // Export zero-secret HTTPS credential gateway endpoints for every configured credential rule.
+                if (profile.Credentials is { Count: > 0 })
+                {
+                    hasReachableGateway = true;
+                    containerEnv["AORG_CRED_GATEWAY_TOKEN"] = proxyToken;
+                    hostEnv["AORG_CRED_GATEWAY_TOKEN"] = proxyToken;
+                    foreach (var rule in profile.Credentials)
+                    {
+                        var keySuffix = new string(rule.Name.Select(c => char.IsAsciiLetterOrDigit(c) ? char.ToUpperInvariant(c) : '_').ToArray());
+                        containerEnv[$"AORG_CRED_GATEWAY_{keySuffix}"] = !string.IsNullOrWhiteSpace(effectivePublicProxyBase)
+                            ? CloudSandboxHelpers.BuildGatewayUrlFromBase(effectivePublicProxyBase, rule.Name, effectivePublicProxyOption)
+                            : proxy.BuildGatewayUrl(rule.Name, containerHost);
+                        hostEnv[$"AORG_CRED_GATEWAY_{keySuffix}"] = proxy.BuildGatewayUrl(rule.Name, "127.0.0.1");
+                    }
+                }
+
+                if ((!useStandaloneExternalProxy || (hasReachableGateway && proxy.ProxyTlsEnabled))
+                    && !string.IsNullOrWhiteSpace(proxy.CaCertificatePem))
+                {
+                    if (backend == "aca_sandbox")
+                        throw new SandboxException(SandboxErrorCode.ProviderError,
+                            "Cloud sandbox backend 'aca_sandbox' cannot provision host proxy CA bundles into ACA sessions. " +
+                            "Disable proxy_tls / proxy_tls_intercept for aca_sandbox, or terminate TLS externally via proxy_public_url with a publicly trusted certificate.");
+                    proxyCaPem = proxy.CaCertificatePem;
+                    CloudSandboxHelpers.PopulateProxyCaEnv(
+                        containerEnv,
+                        CloudSandboxHelpers.ContainerProxyCaPath,
+                        CloudSandboxHelpers.ContainerProxyCaBundlePath,
+                        CloudSandboxHelpers.ContainerProxyCurlHomePath);
+                    var (hostCaPath, hostBundlePath, hostCurlHome) = EnsureHostCaBundleFiles(proxyCaPem);
+                    CloudSandboxHelpers.PopulateProxyCaEnv(hostEnv, hostCaPath, hostBundlePath, hostCurlHome);
                 }
             }
         }
@@ -229,13 +293,13 @@ public sealed class AgentSandboxManager : IAsyncDisposable
                 hostEnv[k] = v;
         }
 
-        if (needsIdentity || (profile.Credentials is { Count: > 0 }))
+        if (needsIdentity || hasReachableGateway)
         {
             // Ensure local host identity broker and HTTPS credential gateway bypass HTTP_PROXY / HTTPS_PROXY.
             var existingNoProxy = profile.Env?.GetValueOrDefault("NO_PROXY") ?? profile.Env?.GetValueOrDefault("no_proxy") ?? "";
-            var defaultBypass = string.IsNullOrWhiteSpace(customProxyHost)
+            var defaultBypass = string.IsNullOrWhiteSpace(effectiveProxyHostForBypass)
                 ? "127.0.0.1,localhost,host.docker.internal"
-                : $"127.0.0.1,localhost,host.docker.internal,{customProxyHost}";
+                : $"127.0.0.1,localhost,host.docker.internal,{effectiveProxyHostForBypass}";
             var bypass = string.IsNullOrWhiteSpace(existingNoProxy)
                 ? defaultBypass
                 : $"{existingNoProxy},{defaultBypass}";
@@ -251,7 +315,22 @@ public sealed class AgentSandboxManager : IAsyncDisposable
             if (proxyToken is not null) EgressProxy?.RevokeLease(proxyToken);
             if (identityToken is not null) IdentityBroker?.RevokeLease(identityToken);
         }
-        return new SandboxRuntimeHooks(leaseTok, containerEnv, hostEnv, Revoke);
+        return new SandboxRuntimeHooks(leaseTok, containerEnv, hostEnv, Revoke, proxyCaPem);
+    }
+
+    private (string CaCertPath, string CaBundlePath, string CurlHomePath) EnsureHostCaBundleFiles(string caPem)
+    {
+        lock (_servicesLock)
+        {
+            if (_hostCaCertPath is not null && _hostCaBundlePath is not null && _hostCaTempDir is not null
+                && File.Exists(_hostCaCertPath) && File.Exists(_hostCaBundlePath))
+                return (_hostCaCertPath, _hostCaBundlePath, _hostCaTempDir);
+            var (dir, caPath, bundlePath, curlHome) = ProxyCertificateAuthority.WriteHostCaBundleFiles(caPem);
+            _hostCaTempDir = dir;
+            _hostCaCertPath = caPath;
+            _hostCaBundlePath = bundlePath;
+            return (caPath, bundlePath, curlHome);
+        }
     }
 
     private SandboxEgressProxy EnsureEgressProxy(IPAddress bindAddress, int port = 0)
@@ -259,7 +338,66 @@ public sealed class AgentSandboxManager : IAsyncDisposable
         if (EgressProxy is not null) return EgressProxy;
         lock (_servicesLock)
         {
-            EgressProxy ??= new SandboxEgressProxy(bindAddress, port, RecordUnifiedAudit);
+            if (EgressProxy is not null) return EgressProxy;
+
+            var opts = Binding.Options;
+            bool proxyTls = opts is not null
+                && opts.TryGetValue("proxy_tls", out var rawTls)
+                && string.Equals(rawTls.Trim(), "true", StringComparison.OrdinalIgnoreCase);
+            var interceptMode = ProxyCertificateAuthority.ParseInterceptMode(opts?.GetValueOrDefault("proxy_tls_intercept"));
+
+            var caCertOpt = opts?.GetValueOrDefault("proxy_ca_cert")?.Trim();
+            var caKeyOpt = opts?.GetValueOrDefault("proxy_ca_key")?.Trim();
+            if (!string.IsNullOrEmpty(caCertOpt) != !string.IsNullOrEmpty(caKeyOpt))
+                throw new SandboxException(SandboxErrorCode.ProviderError,
+                    "Both [sandboxes].proxy_ca_cert and [sandboxes].proxy_ca_key must be configured together.");
+
+            ProxyCertificateAuthority? ca = null;
+            if ((proxyTls || interceptMode != ProxyTlsInterceptMode.Off)
+                && !string.IsNullOrEmpty(caCertOpt) && !string.IsNullOrEmpty(caKeyOpt))
+            {
+                var certFull = SandboxConventions.ResolvePath(caCertOpt, _baseDirectory);
+                var keyFull = SandboxConventions.ResolvePath(caKeyOpt, _baseDirectory);
+                ca = ProxyCertificateAuthority.LoadFromPemFiles(certFull, keyFull);
+            }
+
+            var extraSans = new List<string>();
+            if (opts?.GetValueOrDefault("proxy_host")?.Trim() is { Length: > 0 } ph)
+                extraSans.Add(ph);
+            if (opts?.GetValueOrDefault("proxy_public_url")?.Trim() is { Length: > 0 } ppu)
+                extraSans.Add(CloudSandboxHelpers.ParseHttpProxyUri(ppu, "proxy_public_url").Host);
+            if (opts?.GetValueOrDefault("external_proxy_url")?.Trim() is { Length: > 0 } epu
+                && !CloudSandboxHelpers.HasUrlUserInfo(epu))
+            {
+                var hasProxyPort = opts.TryGetValue("proxy_port", out var rawPort)
+                    && int.TryParse(rawPort, out var parsedPort)
+                    && parsedPort is >= 1 and <= 65535;
+                if (hasProxyPort || !string.IsNullOrWhiteSpace(opts.GetValueOrDefault("proxy_host")))
+                    extraSans.Add(CloudSandboxHelpers.ParseHttpProxyUri(epu, "external_proxy_url").Host);
+            }
+            if (opts?.GetValueOrDefault("proxy_tls_sans")?.Trim() is { Length: > 0 } rawSans)
+            {
+                foreach (var s in rawSans.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+                    extraSans.Add(s);
+            }
+
+            try
+            {
+                EgressProxy = new SandboxEgressProxy(
+                    bindAddress,
+                    port,
+                    RecordUnifiedAudit,
+                    proxyTls: proxyTls,
+                    tlsIntercept: interceptMode,
+                    certificateAuthority: ca,
+                    proxyTlsSans: extraSans);
+                _loadedProxyCa = ca;
+            }
+            catch
+            {
+                ca?.Dispose();
+                throw;
+            }
             return EgressProxy;
         }
     }
@@ -281,6 +419,11 @@ public sealed class AgentSandboxManager : IAsyncDisposable
         _reaperCts.Dispose();
         await Provider.DisposeAsync().ConfigureAwait(false);
         if (EgressProxy is not null) await EgressProxy.DisposeAsync().ConfigureAwait(false);
+        if (_loadedProxyCa is not null) { try { _loadedProxyCa.Dispose(); } catch { } }
         if (IdentityBroker is not null) await IdentityBroker.DisposeAsync().ConfigureAwait(false);
+        if (_hostCaTempDir is not null)
+        {
+            try { if (Directory.Exists(_hostCaTempDir)) Directory.Delete(_hostCaTempDir, recursive: true); } catch { }
+        }
     }
 }

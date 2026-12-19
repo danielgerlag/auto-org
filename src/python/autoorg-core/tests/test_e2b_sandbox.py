@@ -112,7 +112,7 @@ def test_e2b_create_connect_execution_pause_delete_and_daytona_routing() -> None
         sandbox, lease, created, resumed = provider.acquire("Agent", "thread-1", "profile", profile)
         assert created and not resumed
         assert lease.sandbox_id == "sbx-1"
-        assert lease.metadata == {}
+        assert set(lease.metadata.keys()) == {"networkPolicyHash"}
         assert "envdAccessToken" not in str(lease.to_dict())
 
         create_request = requests[0][0]
@@ -328,5 +328,69 @@ def test_e2b_deny_all_and_invalid_egress_fail_closed() -> None:
         with pytest.raises(SandboxError, match="Unsupported E2B egress"):
             provider.acquire("Agent", "bad", "profile", {"image": "template", "egress": "unrestricted-ish"})
         assert len([req for req in calls if urlparse(req.full_url).path == "/v2/sandboxes"]) == 1
+    finally:
+        provider.close()
+
+
+def test_e2b_proxy_host_cidr_firewall_lease_token_and_ca_provisioning() -> None:
+    from autoorg_core.sandbox import SandboxRuntimeHooks
+
+    calls = []
+    process_cmds: list[str] = []
+
+    def opener(request, timeout=0):
+        calls.append(request)
+        path = urlparse(request.full_url).path
+        if path == "/v2/sandboxes":
+            return _Response(b'{"sandboxID":"sbx-px","envdAccessToken":"token"}')
+        if path == "/process.Process/Start":
+            frame = json.loads(request.data[5:].decode("utf-8"))
+            proc = frame["process"]
+            process_cmds.append(f'{proc["cmd"]} {" ".join(proc.get("args") or [])}')
+        return _Response(_start_response({"start": {"pid": 1}}, {"end": {"exit_code": 0}}, terminal={}))
+
+    hooks = SandboxRuntimeHooks(
+        "aorg_px_tok123",
+        {
+            "HTTP_PROXY": "https://aorg:aorg_px_tok123@proxy.example.test:8888",
+            "HTTPS_PROXY": "https://aorg:aorg_px_tok123@proxy.example.test:8888",
+            "AORG_CRED_GATEWAY_GITHUB": "https://proxy.example.test:8888/_aorg_gateway/github",
+            "SSL_CERT_FILE": "/tmp/.aorg-proxy-ca-bundle.pem",
+        },
+        {},
+        lambda: None,
+        proxy_ca_pem="-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n",
+    )
+    provider = E2BSandboxProvider(
+        {"api_key": "test-key", "proxy_public_url": "https://proxy.example.test:8888", "proxy_tls": True},
+        base_dir=None,
+        lease_store=ThreadBackedSandboxLeaseStore(InMemoryThreadStore()),
+        attach_runtime_hooks=lambda *_args: hooks,
+        http_open=opener,
+    )
+    provider._proxy_host_resolver = lambda _h: ["198.51.100.20", "198.51.100.10", "127.0.0.1"]
+    try:
+        provider.acquire(
+            "Agent",
+            "px",
+            "profile",
+            {
+                "image": "template",
+                "egress": "proxy_only",
+                "allowed_hosts": ["example.com"],
+                "credentials": [{"name": "github", "hosts": ["api.github.com"], "secret_env": "SECRET_ENV"}],
+                "env": {"SECRET_ENV": "scrub-me"},
+            },
+        )
+        create = next(req for req in calls if urlparse(req.full_url).path == "/v2/sandboxes")
+        payload = _payload(create)
+        assert payload["allow_internet_access"] is False
+        assert payload["network"] == {
+            "allowOut": ["198.51.100.10/32", "198.51.100.20/32"],
+            "denyOut": ["0.0.0.0/0", "::/0"],
+        }
+        assert payload["envVars"]["HTTP_PROXY"] == "https://aorg:aorg_px_tok123@proxy.example.test:8888"
+        assert "SECRET_ENV" not in payload["envVars"]
+        assert any("/tmp/.aorg-proxy-ca-bundle.pem" in c for c in process_cmds)
     finally:
         provider.close()

@@ -70,10 +70,15 @@ class RepoClonePool:
             creds = self._sandbox_profile_cfg.get("credentials") or []
             has_gateway = any(isinstance(c, dict) and str(c.get("name", "")).lower() == "github" for c in creds)
             if has_gateway:
-                cmd = (
-                    f'git -c "http.extraHeader=X-Aorg-Proxy-Token: $AORG_CRED_GATEWAY_TOKEN" '
-                    f'clone --depth=1 "$AORG_CRED_GATEWAY_GITHUB/{self.repo_slug}.git" /workspace/repo'
-                )
+                from autoorg_core.sandbox_proxy import parse_proxy_tls_intercept_mode
+                intercept_mode = parse_proxy_tls_intercept_mode((self._sandboxes.cfg or {}).get("proxy_tls_intercept"))
+                if intercept_mode != "off":
+                    cmd = f'git clone --depth=1 "https://github.com/{self.repo_slug}.git" /workspace/repo'
+                else:
+                    cmd = (
+                        f'git -c "http.extraHeader=X-Aorg-Proxy-Token: $AORG_CRED_GATEWAY_TOKEN" '
+                        f'clone --depth=1 "$AORG_CRED_GATEWAY_GITHUB/{self.repo_slug}.git" /workspace/repo'
+                    )
                 res = sandbox.exec(cmd, timeout_sec=120)
                 if res.exit_code != 0:
                     raise RuntimeError(f"Sandbox git clone failed (exit {res.exit_code}): {res.stderr}\n{res.stdout}")

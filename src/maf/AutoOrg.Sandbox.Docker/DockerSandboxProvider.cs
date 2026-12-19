@@ -482,7 +482,9 @@ public sealed class DockerSandboxProvider : IAgentSandboxProvider
 
                 var customNetwork = _ctx.Binding.Options?.GetValueOrDefault("docker_network")?.Trim();
                 var externalProxyUrl = _ctx.Binding.Options?.GetValueOrDefault("external_proxy_url")?.Trim();
+                var proxyPublicUrl = _ctx.Binding.Options?.GetValueOrDefault("proxy_public_url")?.Trim();
                 var customProxyHost = _ctx.Binding.Options?.GetValueOrDefault("proxy_host")?.Trim();
+                var hasCustomProxyEndpoint = !string.IsNullOrEmpty(customProxyHost) || !string.IsNullOrEmpty(proxyPublicUrl);
                 var egressEnforced = TryParseBoolOption(_ctx.Binding.Options, "egress_enforced") == true;
 
                 string? networkMode = null;
@@ -507,16 +509,16 @@ public sealed class DockerSandboxProvider : IAgentSandboxProvider
                         if (UsesLocalLinuxDockerHostGateway(hooks, customProxyHost) && network.IsInternal)
                             internalNetworkGateway = RequireInternalNetworkGateway(customNetwork, network.Gateway);
                     }
-                    else if (_isRemoteHost && (!string.IsNullOrEmpty(externalProxyUrl) || (!string.IsNullOrEmpty(customProxyHost) && egressEnforced)))
+                    else if (_isRemoteHost && (!string.IsNullOrEmpty(externalProxyUrl) || (hasCustomProxyEndpoint && egressEnforced)))
                     {
-                        // Remote Docker host routing to external_proxy_url or an operator-enforced proxy_host cannot use an --internal bridge.
+                        // Remote Docker host routing to external_proxy_url or an operator-enforced proxy_host/proxy_public_url cannot use an --internal bridge.
                         networkMode = null;
                     }
-                    else if (_isRemoteHost && !string.IsNullOrEmpty(customProxyHost))
+                    else if (_isRemoteHost && hasCustomProxyEndpoint)
                     {
                         throw new SandboxException(SandboxErrorCode.ProviderError,
-                            $"Remote Docker host ({_endpointDescription}) with egress='proxy_only' and proxy_host='{customProxyHost}' cannot reach proxy_host from an '--internal' bridge network. " +
-                            "Configure [sandboxes].docker_network with a route to proxy_host, set [sandboxes].egress_enforced = true (when host firewall rules enforce egress), supply [sandboxes].external_proxy_url, or use egress='allow_all'.");
+                            $"Remote Docker host ({_endpointDescription}) with egress='proxy_only' and proxy_host/proxy_public_url='{customProxyHost ?? proxyPublicUrl}' cannot reach the proxy from an '--internal' bridge network. " +
+                            "Configure [sandboxes].docker_network with a route to the proxy, set [sandboxes].egress_enforced = true (when host firewall rules enforce egress), supply [sandboxes].external_proxy_url, or use egress='allow_all'.");
                     }
                     else
                     {
@@ -568,12 +570,12 @@ public sealed class DockerSandboxProvider : IAgentSandboxProvider
                     foreach (var (ek, ev) in hooks.ContainerEnv)
                         envMap[ek] = ev;
 
-                if (!string.IsNullOrEmpty(externalProxyUrl))
+                if (CloudSandboxHelpers.ResolveEffectiveExternalProxyUrl(_ctx.Binding, profile, hooks) is { Length: > 0 } effectiveProxyUrl)
                 {
-                    envMap["HTTP_PROXY"] = externalProxyUrl;
-                    envMap["HTTPS_PROXY"] = externalProxyUrl;
-                    envMap["http_proxy"] = externalProxyUrl;
-                    envMap["https_proxy"] = externalProxyUrl;
+                    envMap["HTTP_PROXY"] = effectiveProxyUrl;
+                    envMap["HTTPS_PROXY"] = effectiveProxyUrl;
+                    envMap["http_proxy"] = effectiveProxyUrl;
+                    envMap["https_proxy"] = effectiveProxyUrl;
                 }
 
                 var envList = envMap.Select(kv => $"{kv.Key}={kv.Value}").ToList();
@@ -642,6 +644,20 @@ public sealed class DockerSandboxProvider : IAgentSandboxProvider
 
             if (!containerExists && (created || !volumeExisted) && !hydrated && profile.SeedFiles is { Count: > 0 })
                 await SeedFilesIntoContainerAsync(containerName, workdir, profile, readOnlySet, ct).ConfigureAwait(false);
+
+            if (!string.IsNullOrWhiteSpace(hooks?.ProxyCaCertificatePem))
+            {
+                var caRes = await ExecTextAsync(
+                    containerName,
+                    ["sh", "-c", CloudSandboxHelpers.BuildProvisionProxyCaCmd(hooks.ProxyCaCertificatePem)],
+                    workingDir: workdir,
+                    env: null,
+                    timeoutSec: 30,
+                    ct: ct).ConfigureAwait(false);
+                if (caRes.ExitCode != 0)
+                    throw new SandboxException(SandboxErrorCode.ProviderError,
+                        $"Failed to provision proxy CA bundle in Docker sandbox '{containerName}': {caRes.Stderr}");
+            }
 
             var meta = new Dictionary<string, string>
             {
@@ -1838,13 +1854,13 @@ public sealed class DockerSandboxProvider : IAgentSandboxProvider
                     envMap[k] = v;
                 }
             }
-            var extProxy = _ctx.Binding.Options?.GetValueOrDefault("external_proxy_url")?.Trim();
-            if (!string.IsNullOrEmpty(extProxy))
+            var effectiveProxy = CloudSandboxHelpers.ResolveEffectiveExternalProxyUrl(_ctx.Binding, _profile, _hooks);
+            if (!string.IsNullOrEmpty(effectiveProxy))
             {
                 foreach (var pk in new[] { "HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy" })
                 {
                     hookKeys.Add(pk);
-                    envMap[pk] = extProxy;
+                    envMap[pk] = effectiveProxy;
                 }
             }
             if (request.ExtraEnv is { Count: > 0 })
