@@ -274,7 +274,7 @@ python examples/GitHubSoftwareFactory/langgraph/app.py \
 
 ### Kubernetes Agent Sandboxes (`bindings/aorg.k8s-sandbox.toml`)
 
-With a cluster running [`kubernetes-sigs/agent-sandbox`](https://github.com/kubernetes-sigs/agent-sandbox), apply the shipped `SandboxTemplate` and pass `aorg.k8s-sandbox.toml`:
+With a cluster running [`kubernetes-sigs/agent-sandbox`](https://github.com/kubernetes-sigs/agent-sandbox), apply the shipped `SandboxTemplate` and required v1beta1 `SandboxWarmPool` and pass `aorg.k8s-sandbox.toml`:
 
 ```bash
 kubectl apply -f examples/GitHubSoftwareFactory/k8s/sandbox-template.yaml

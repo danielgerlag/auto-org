@@ -2957,7 +2957,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
         finally
         {
             if (activeSandboxKey is not null && Sandboxes is not null)
-                Sandboxes.EndTurn(agent.Name, activeSandboxKey);
+                await Sandboxes.EndTurnAsync(agent.Name, activeSandboxKey, CancellationToken.None).ConfigureAwait(false);
             if (mafAgent is IAsyncDisposable asyncDisposableAgent)
             {
                 try { await asyncDisposableAgent.DisposeAsync().ConfigureAwait(false); } catch { }

@@ -1,4 +1,7 @@
 {{- if .Values.sandboxes.enabled }}
+{{- if lt (int .Values.sandboxes.warmPoolReplicas) 0 }}
+{{- fail "sandboxes.warmPoolReplicas must be >= 0" }}
+{{- end }}
 {{- $full := include "aorg.fullname" . }}
 apiVersion: extensions.agents.x-k8s.io/v1beta1
 kind: SandboxTemplate
@@ -47,7 +50,6 @@ spec:
           emptyDir:
             sizeLimit: {{ .Values.sandboxes.workspaceSizeLimit }}
 ---
-{{- if gt (int .Values.sandboxes.warmPoolReplicas) 0 }}
 apiVersion: extensions.agents.x-k8s.io/v1beta1
 kind: SandboxWarmPool
 metadata:
@@ -56,10 +58,9 @@ metadata:
     app.kubernetes.io/managed-by: {{ .Release.Service }}
     app.kubernetes.io/instance: {{ .Release.Name }}
 spec:
-  replicas: {{ .Values.sandboxes.warmPoolReplicas }}
+  replicas: {{ int .Values.sandboxes.warmPoolReplicas }}
   sandboxTemplateRef:
     name: {{ .Values.sandboxes.templateName }}
-{{- end }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role

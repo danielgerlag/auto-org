@@ -403,6 +403,14 @@ class AutoOrgLangGraphEngine:
                 except Exception:
                     pass
 
+        _agents_by_name = {a["name"]: a for a in (self.ir.get("agents") or []) if isinstance(a, dict) and a.get("name")}
+
+        def _resolve_turn_lock_agent(agent_name: str) -> str:
+            ag = _agents_by_name.get(agent_name)
+            if ag is not None and not str(ag.get("threadByField") or "").strip():
+                return f"__agent_processed__:{agent_name}"
+            return agent_name
+
         self.sandboxes: AgentSandboxManager | None = AgentSandboxManager.try_create(
             self.bindings,
             base_dir=base_dir,
@@ -410,6 +418,7 @@ class AutoOrgLangGraphEngine:
             file_store=self.files,
             org_scope=self.file_scope,
             on_audit_event=_on_sandbox_audit,
+            resolve_turn_lock_agent=_resolve_turn_lock_agent,
         )
         self.agent_runner = LangGraphAgentRunner(
             bundle=bundle,
