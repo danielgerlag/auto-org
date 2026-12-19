@@ -228,6 +228,11 @@ public sealed class SandboxEgressProxy : IAsyncDisposable
     {
         bytes = [];
         if (string.IsNullOrEmpty(input)) return false;
+        foreach (var ch in input)
+        {
+            if (ch is '=' or '+' or '/' || char.IsWhiteSpace(ch))
+                return false;
+        }
         var s = input.Replace('-', '+').Replace('_', '/');
         var mod = s.Length % 4;
         if (mod == 1) return false;
@@ -235,7 +240,10 @@ public sealed class SandboxEgressProxy : IAsyncDisposable
         else if (mod == 3) s += "=";
         try
         {
-            bytes = Convert.FromBase64String(s);
+            var decoded = Convert.FromBase64String(s);
+            if (!string.Equals(Base64UrlEncode(decoded), input, StringComparison.Ordinal))
+                return false;
+            bytes = decoded;
             return true;
         }
         catch (FormatException)
@@ -1043,7 +1051,18 @@ public sealed class SandboxEgressProxy : IAsyncDisposable
         if (string.IsNullOrWhiteSpace(token) || _revokedTokens.ContainsKey(token))
             return null;
         if (_leases.TryGetValue(token, out var lease))
+        {
+            if (token.StartsWith(SignedTokenPrefix, StringComparison.Ordinal))
+            {
+                var exp = TryReadSignedTokenExpiry(token);
+                if (exp is null || exp.Value <= DateTimeOffset.UtcNow.ToUnixTimeSeconds())
+                {
+                    _leases.TryRemove(token, out _);
+                    return null;
+                }
+            }
             return lease;
+        }
         return TryValidateSignedToken(token);
     }
 

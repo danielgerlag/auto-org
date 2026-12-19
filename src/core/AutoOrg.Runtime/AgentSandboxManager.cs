@@ -19,7 +19,11 @@ public sealed class AgentSandboxManager : IAsyncDisposable
     public string HostNodeId { get; }
     public string? OrgScope { get; }
 
+    private static readonly ConcurrentDictionary<int, int> _activeFixedProxyPorts = new();
     private readonly object _servicesLock = new();
+    private (IPAddress BindAddress, int Port)? _deferredEagerProxy;
+    private int _ownedFixedProxyPort;
+    private int _disposed;
     private readonly string? _baseDirectory;
     private readonly Action<SandboxAuditEvent>? _externalOnAudit;
     private readonly ConcurrentQueue<SandboxAuditEvent> _auditEvents = new();
@@ -400,6 +404,12 @@ public sealed class AgentSandboxManager : IAsyncDisposable
                     signingSecret: ResolveProxySigningSecret(),
                     resolveProfile: TryGetProfile);
                 _loadedProxyCa = ca;
+                if (port > 0)
+                {
+                    _ownedFixedProxyPort = port;
+                    _activeFixedProxyPorts.AddOrUpdate(port, 1, (_, c) => c + 1);
+                }
+                _deferredEagerProxy = null;
             }
             catch
             {
@@ -408,6 +418,19 @@ public sealed class AgentSandboxManager : IAsyncDisposable
             }
             return EgressProxy;
         }
+    }
+
+    /// <summary>
+    /// Completes deferred eager startup of a fixed-port <see cref="SandboxEgressProxy"/>
+    /// after a prior in-process manager holding the same port has been disposed (for example
+    /// during a control-plane org remount).
+    /// </summary>
+    public void EnsureEgressProxyStarted()
+    {
+        var pending = _deferredEagerProxy;
+        if (EgressProxy is not null || pending is null)
+            return;
+        EnsureEgressProxy(pending.Value.BindAddress, pending.Value.Port);
     }
 
     private void TryStartEgressProxyEagerly()
@@ -429,7 +452,17 @@ public sealed class AgentSandboxManager : IAsyncDisposable
         var bindAddr = (isContainerBackend || !string.IsNullOrWhiteSpace(customProxyHost))
             ? IPAddress.Any
             : IPAddress.Loopback;
-        EnsureEgressProxy(bindAddr, proxyPort);
+        try
+        {
+            EnsureEgressProxy(bindAddr, proxyPort);
+        }
+        catch (System.Net.Sockets.SocketException ex) when (
+            proxyPort > 0
+            && ex.SocketErrorCode == System.Net.Sockets.SocketError.AddressAlreadyInUse
+            && _activeFixedProxyPorts.TryGetValue(proxyPort, out var count) && count > 0)
+        {
+            _deferredEagerProxy = (bindAddr, proxyPort);
+        }
     }
 
     private int ResolveConfiguredProxyPort()
@@ -518,11 +551,20 @@ public sealed class AgentSandboxManager : IAsyncDisposable
 
     public async ValueTask DisposeAsync()
     {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+            return;
         _reaperCts.Cancel();
         try { await _reaperTask.ConfigureAwait(false); } catch { }
         _reaperCts.Dispose();
         await Provider.DisposeAsync().ConfigureAwait(false);
         if (EgressProxy is not null) await EgressProxy.DisposeAsync().ConfigureAwait(false);
+        var ownedPort = Interlocked.Exchange(ref _ownedFixedProxyPort, 0);
+        if (ownedPort > 0)
+        {
+            _activeFixedProxyPorts.AddOrUpdate(ownedPort, 0, (_, c) => Math.Max(0, c - 1));
+            if (_activeFixedProxyPorts.TryGetValue(ownedPort, out var remaining) && remaining <= 0)
+                _activeFixedProxyPorts.TryRemove(new KeyValuePair<int, int>(ownedPort, remaining));
+        }
         if (_loadedProxyCa is not null) { try { _loadedProxyCa.Dispose(); } catch { } }
         if (IdentityBroker is not null) await IdentityBroker.DisposeAsync().ConfigureAwait(false);
         if (_hostCaTempDir is not null)

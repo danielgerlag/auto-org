@@ -1056,14 +1056,21 @@ def test_egress_proxy_stateless_signed_lease_cross_replica_and_rejections(monkey
         status, _ = _get_via_proxy(proxy_b.port, tampered, f"http://127.0.0.1:{up_port}/repos")
         assert status == 407
 
+        # Revoking a signed token on its issuer also rejects padded/non-canonical variants (tok + "=")
+        assert proxy_a.revoke_lease(tok)
+        status, _ = _get_via_proxy(proxy_a.port, tok + "=", f"http://127.0.0.1:{up_port}/repos")
+        assert status == 407
+
         # Different secret returns 407
         status, _ = _get_via_proxy(proxy_other.port, tok, f"http://127.0.0.1:{up_port}/repos")
         assert status == 407
 
-        # Expired token returns 407 on Replica B
+        # Expired token returns 407 on BOTH Replica B and the issuing replica
         short_tok = proxy_short.register_lease("Coder", "thread-exp", profile)
         time.sleep(1.5)
         status, _ = _get_via_proxy(proxy_b.port, short_tok, f"http://127.0.0.1:{up_port}/repos")
+        assert status == 407
+        status, _ = _get_via_proxy(proxy_short.port, short_tok, f"http://127.0.0.1:{up_port}/repos")
         assert status == 407
     finally:
         proxy_a.close()
@@ -1092,6 +1099,19 @@ def test_sandbox_manager_eager_egress_proxy_startup(tmp_path: Path) -> None:
         assert mgr.egress_proxy.uses_signed_tokens
         with socket.create_connection(("127.0.0.1", free_port), timeout=3):
             pass
+        # Profile dict without explicit "name" key still embeds profile_name in signed token
+        from autoorg_core.sandbox_proxy import SandboxEgressProxy
+        unnamed_profile = {"egress": "proxy_only", "allowed_hosts": ["example.com"]}
+        _sbx, _lease, _, _ = mgr.acquire("Coder", "t-name", "toml-profile-key", unnamed_profile)
+        assert mgr.egress_proxy._leases
+        tok = next(iter(mgr.egress_proxy._leases.keys()))
+        peer = SandboxEgressProxy(bind_host="127.0.0.1", port=0, signing_secret="py-eager-secret")
+        try:
+            validated = peer._try_validate_signed_token(tok)
+            assert validated is not None
+            assert validated.profile_cfg["name"] == "toml-profile-key"
+        finally:
+            peer.close()
     finally:
         mgr.close()
 

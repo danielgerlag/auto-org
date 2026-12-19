@@ -631,6 +631,7 @@ public static class ControlPlaneHostBuilder
                     mounted[orgId] = replacement;
                     NotifyDeployment();
                     await existing.DisposeAsync().ConfigureAwait(false);
+                    replacement.Engine.Sandboxes?.EnsureEgressProxyStarted();
                     return replacement;
                 }
 

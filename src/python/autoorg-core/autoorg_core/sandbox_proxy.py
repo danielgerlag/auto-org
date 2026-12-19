@@ -1261,14 +1261,19 @@ def _b64url_encode(data: bytes) -> str:
 def _b64url_decode(text: str) -> bytes | None:
     if not text:
         return None
+    if any(ch in ("=", "+", "/") or ch.isspace() for ch in text):
+        return None
     mod = len(text) % 4
     if mod == 1:
         return None
     padded = text + ("=" * ((4 - mod) % 4))
     try:
-        return base64.urlsafe_b64decode(padded.encode("ascii"))
+        raw = base64.urlsafe_b64decode(padded.encode("ascii"))
     except Exception:
         return None
+    if _b64url_encode(raw) != text:
+        return None
+    return raw
 
 
 def _create_signed_token(
@@ -1926,6 +1931,11 @@ class SandboxEgressProxy:
                 return None
             local = self._leases.get(token)
             if local is not None:
+                if token.startswith(SIGNED_TOKEN_PREFIX):
+                    exp = _try_read_signed_token_expiry(token)
+                    if exp is None or exp <= int(time.time()):
+                        self._leases.pop(token, None)
+                        return None
                 return local
         return self._try_validate_signed_token(token)
 

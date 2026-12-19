@@ -1327,12 +1327,18 @@ public sealed class PortableSandboxTests
             using var tamperedResp = await clientTampered.GetAsync($"http://127.0.0.1:{upPort}/repos");
             Assert.Equal(HttpStatusCode.ProxyAuthenticationRequired, tamperedResp.StatusCode);
 
+            // Revoking a signed token on its issuer also rejects padded/non-canonical variants (t + "=")
+            Assert.True(proxyA.RevokeLease(token));
+            using var clientPadded = MakeProxyClient(proxyA.Port, token + "=");
+            using var paddedResp = await clientPadded.GetAsync($"http://127.0.0.1:{upPort}/repos");
+            Assert.Equal(HttpStatusCode.ProxyAuthenticationRequired, paddedResp.StatusCode);
+
             // Different signing secret is rejected with 407
             using var clientOther = MakeProxyClient(proxyOtherKey.Port, token);
             using var otherResp = await clientOther.GetAsync($"http://127.0.0.1:{upPort}/repos");
             Assert.Equal(HttpStatusCode.ProxyAuthenticationRequired, otherResp.StatusCode);
 
-            // Expired signed token is rejected with 407 on Replica B
+            // Expired signed token is rejected with 407 on BOTH Replica B and the issuing replica
             await using var proxyShortLived = new SandboxEgressProxy(
                 IPAddress.Loopback,
                 0,
@@ -1340,9 +1346,12 @@ public sealed class PortableSandboxTests
                 leaseTtl: TimeSpan.FromSeconds(1));
             var shortToken = proxyShortLived.RegisterLease("Coder", "thread-exp", profile);
             await Task.Delay(1500);
-            using var clientExpired = MakeProxyClient(proxyB.Port, shortToken);
-            using var expiredResp = await clientExpired.GetAsync($"http://127.0.0.1:{upPort}/repos");
-            Assert.Equal(HttpStatusCode.ProxyAuthenticationRequired, expiredResp.StatusCode);
+            using var clientExpiredB = MakeProxyClient(proxyB.Port, shortToken);
+            using var expiredRespB = await clientExpiredB.GetAsync($"http://127.0.0.1:{upPort}/repos");
+            Assert.Equal(HttpStatusCode.ProxyAuthenticationRequired, expiredRespB.StatusCode);
+            using var clientExpiredIssuer = MakeProxyClient(proxyShortLived.Port, shortToken);
+            using var expiredRespIssuer = await clientExpiredIssuer.GetAsync($"http://127.0.0.1:{upPort}/repos");
+            Assert.Equal(HttpStatusCode.ProxyAuthenticationRequired, expiredRespIssuer.StatusCode);
         }
         finally
         {
@@ -1384,6 +1393,15 @@ public sealed class PortableSandboxTests
             using var tcp = new TcpClient();
             await tcp.ConnectAsync(IPAddress.Loopback, freePort);
             Assert.True(tcp.Connected);
+
+            // Simulates ControlPlaneHostBuilder remount: replacement manager constructs while prior manager holds proxy_port,
+            // then binds eagerly once prior manager is disposed.
+            await using var replacement = AgentSandboxManager.TryCreate(binding, tmp, new InMemoryAgentThreadStore(), null)!;
+            Assert.Null(replacement.EgressProxy);
+            await mgr.DisposeAsync();
+            replacement.EnsureEgressProxyStarted();
+            Assert.NotNull(replacement.EgressProxy);
+            Assert.Equal(freePort, replacement.EgressProxy!.Port);
 
             // Without proxy_port / proxy_host, proxy stays lazy (null) until needed
             var lazyBinding = new SandboxBindingEntry(Backend: "local_dir", RootDir: tmp);

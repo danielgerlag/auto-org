@@ -181,9 +181,10 @@ class AgentSandboxManager:
         return p if isinstance(p, dict) else None
 
     def acquire(self, agent_name: str, thread_key: str, profile_name: str, profile_cfg: dict[str, Any]) -> tuple[Any, SandboxLeaseRef, bool, bool]:
-        sbx, lease, created, hydrated = self.provider.acquire(agent_name, thread_key, profile_name, profile_cfg)
-        if profile_cfg.get("credentials"):
-            sbx = _SecretScrubbingSandbox(sbx, profile_cfg)
+        effective_profile = profile_cfg if profile_cfg.get("name") else {**profile_cfg, "name": profile_name}
+        sbx, lease, created, hydrated = self.provider.acquire(agent_name, thread_key, profile_name, effective_profile)
+        if effective_profile.get("credentials"):
+            sbx = _SecretScrubbingSandbox(sbx, effective_profile)
         return sbx, lease, created, hydrated
 
     def snapshot(self, agent_name: str, thread_key: str) -> SandboxLeaseRef | None:
