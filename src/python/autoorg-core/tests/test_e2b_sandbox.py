@@ -126,7 +126,7 @@ def test_e2b_create_connect_execution_pause_delete_and_daytona_routing() -> None
             "allow_internet_access": False,
             "network": {
                 "allowOut": ["*.example.org", "registry.example:443"],
-                "denyOut": ["0.0.0.0/0", "::/0"],
+                "denyOut": ["0.0.0.0/0"],
             },
         }
 
@@ -237,12 +237,10 @@ def test_e2b_failed_new_sandbox_acquisition_deletes_remote_sandbox() -> None:
         if path == "/v2/sandboxes":
             return _Response(b'{"sandboxID":"sbx-cleanup","envdAccessToken":"token"}')
         if path == "/process.Process/Start":
-            body = json.loads(request.data[5:].decode())
-            if body["process"]["cmd"] == "/bin/mkdir":
-                return _Response(_start_response(
-                    {"start": {"pid": 1}},
-                    {"end": {"exit_code": 1, "exited": True, "status": "failed"}},
-                ))
+            return _Response(_start_response(
+                {"start": {"pid": 1}},
+                {"end": {"exit_code": 1, "exited": True, "status": "failed"}},
+            ))
         if request.get_method() == "DELETE":
             return _Response()
         raise AssertionError(f"unhandled {request.get_method()} {path}")
@@ -325,7 +323,7 @@ def test_e2b_deny_all_and_invalid_egress_fail_closed() -> None:
         assert payload["allow_internet_access"] is False
         assert payload["network"] == {
             "allowOut": [],
-            "denyOut": ["0.0.0.0/0", "::/0"],
+            "denyOut": ["0.0.0.0/0"],
         }
         with pytest.raises(SandboxError, match="Unsupported E2B egress"):
             provider.acquire("Agent", "bad", "profile", {"image": "template", "egress": "unrestricted-ish"})
@@ -389,10 +387,226 @@ def test_e2b_proxy_host_cidr_firewall_lease_token_and_ca_provisioning() -> None:
         assert payload["allow_internet_access"] is False
         assert payload["network"] == {
             "allowOut": ["198.51.100.10/32", "198.51.100.20/32"],
-            "denyOut": ["0.0.0.0/0", "::/0"],
+            "denyOut": ["0.0.0.0/0"],
         }
         assert payload["envVars"]["HTTP_PROXY"] == "https://aorg:aorg_px_tok123@proxy.example.test:8888"
         assert "SECRET_ENV" not in payload["envVars"]
         assert any("/tmp/.aorg-proxy-ca-bundle.pem" in c for c in process_cmds)
+    finally:
+        provider.close()
+
+
+def test_e2b_proto3_omitted_exit_code_and_nonzero_end_error() -> None:
+    calls = 0
+
+    def opener(request, timeout=0):
+        nonlocal calls
+        path = urlparse(request.full_url).path
+        if path == "/v2/sandboxes":
+            return _Response(b'{"sandboxID":"sbx-p3","envdAccessToken":"token"}')
+        if path == "/process.Process/Start":
+            calls += 1
+            if calls == 1:
+                return _Response(_start_response({"start": {"pid": 1}}, {"end": {"exited": True, "status": "exit status 0"}}, terminal={}))
+            if calls == 2:
+                return _Response(_start_response(
+                    {"start": {"pid": 2}},
+                    {"data": {"stdout": base64.b64encode(b"ok").decode()}},
+                    {"end": {"exited": True, "status": "exit status 0"}},
+                    terminal={},
+                ))
+            if calls == 3:
+                return _Response(_start_response(
+                    {"start": {"pid": 3}},
+                    {"end": {"exitCode": 44, "exited": True, "status": "exit status 44", "error": "exit status 44"}},
+                    terminal={},
+                ))
+            return _Response(_start_response(
+                {"start": {"pid": 4}},
+                {"end": {"exited": True, "error": "exit status 127"}},
+                terminal={},
+            ))
+        raise AssertionError(path)
+
+    provider = _provider(opener)
+    try:
+        sandbox, _, _, _ = provider.acquire("Agent", "thread", "profile", {"image": "base", "egress": "allow_all"})
+        ok = sandbox.exec("echo ok")
+        assert ok.exit_code == 0
+        assert ok.stdout == "ok"
+
+        with pytest.raises(SandboxError) as exc_info:
+            sandbox.read_file_bytes("missing.txt")
+        assert exc_info.value.code == "NOT_FOUND"
+
+        missing = sandbox.exec("no-such-cmd")
+        assert missing.exit_code == 127
+    finally:
+        provider.close()
+
+
+def test_e2b_ensure_workdir_falls_back_to_sudo_on_permission_denied() -> None:
+    started = []
+
+    def opener(request, timeout=0):
+        path = urlparse(request.full_url).path
+        if path == "/v2/sandboxes":
+            return _Response(b'{"sandboxID":"sbx-sudo","envdAccessToken":"token"}')
+        if path == "/process.Process/Start":
+            proc = json.loads(request.data[5:].decode())["process"]
+            started.append((proc["cmd"], proc["args"]))
+            if proc["cmd"] == "/bin/mkdir":
+                return _Response(_start_response(
+                    {"start": {"pid": 1}},
+                    {"data": {"stderr": base64.b64encode(b"Permission denied").decode()}},
+                    {"end": {"exitCode": 1, "exited": True, "error": "exit status 1"}},
+                    terminal={},
+                ))
+            return _Response(_start_response({"start": {"pid": 2}}, {"end": {"exited": True, "status": "exit status 0"}}, terminal={}))
+        raise AssertionError(path)
+
+    provider = _provider(opener)
+    try:
+        _, lease, created, _ = provider.acquire("Agent", "thread", "profile", {"image": "base", "workdir": "/workspace", "egress": "allow_all"})
+        assert created
+        assert lease.sandbox_id == "sbx-sudo"
+        assert len(started) == 2
+        assert started[0][0] == "/bin/mkdir"
+        assert started[1][0] == "/bin/sh"
+        assert "sudo -n mkdir -p" in started[1][1][1]
+        assert "sudo -n chown" in started[1][1][1]
+        assert started[1][1][-1] == "/workspace"
+    finally:
+        provider.close()
+
+
+@pytest.mark.parametrize("stale_status", [404, 502])
+def test_e2b_acquire_recovers_stale_lease_on_connect_404_or_502(stale_status: int) -> None:
+    from autoorg_core.sandbox import SandboxLeaseRef
+
+    paths = []
+
+    def opener(request, timeout=0):
+        path = urlparse(request.full_url).path
+        paths.append(path)
+        if path == "/v2/sandboxes/stale-sbx/connect":
+            raise HTTPError(request.full_url, stale_status, "gone", None, None)
+        if path == "/v2/sandboxes":
+            return _Response(b'{"sandboxID":"fresh-sbx","envdAccessToken":"fresh-token"}')
+        if path == "/process.Process/Start":
+            return _Response(_start_response({"start": {"pid": 1}}, {"end": {"exited": True}}, terminal={}))
+        raise AssertionError(path)
+
+    lease_store = ThreadBackedSandboxLeaseStore(InMemoryThreadStore())
+    lease_store.save(SandboxLeaseRef(
+        agent_name="Agent",
+        thread_key="thread",
+        profile_name="profile",
+        profile_hash="h",
+        backend="e2b",
+        sandbox_id="stale-sbx",
+        host_node="tests",
+        state="running",
+    ))
+    provider = E2BSandboxProvider(
+        {"backend": "e2b", "api_key": "test-key", "profiles": {}},
+        base_dir=None,
+        lease_store=lease_store,
+        host_node="tests",
+        http_open=opener,
+    )
+    try:
+        _, lease, created, _ = provider.acquire("Agent", "thread", "profile", {"image": "base", "egress": "allow_all"})
+        assert created
+        assert lease.sandbox_id == "fresh-sbx"
+        assert "/v2/sandboxes/stale-sbx/connect" in paths
+        assert "/v2/sandboxes" in paths
+        assert lease_store.load("Agent", "thread").sandbox_id == "fresh-sbx"
+    finally:
+        provider.close()
+
+
+@pytest.mark.parametrize("stale_status", [404, 502])
+def test_e2b_exec_recovers_stale_sandbox_on_404_or_502(stale_status: int) -> None:
+    create_count = 0
+
+    def opener(request, timeout=0):
+        nonlocal create_count
+        path = urlparse(request.full_url).path
+        if path == "/v2/sandboxes":
+            create_count += 1
+            return _Response(json.dumps({"sandboxID": f"sbx-{create_count}", "envdAccessToken": f"tok-{create_count}"}).encode())
+        if path == "/process.Process/Start":
+            sbx_id = _headers(request)["e2b-sandbox-id"]
+            cmd = json.loads(request.data[5:].decode())["process"]["cmd"]
+            if sbx_id == "sbx-1" and cmd == "/bin/sh":
+                raise HTTPError(request.full_url, stale_status, "gone", None, None)
+            return _Response(_start_response(
+                {"start": {"pid": 5}},
+                {"data": {"stdout": base64.b64encode(b"recovered").decode()}},
+                {"end": {"exited": True, "status": "exit status 0"}},
+                terminal={},
+            ))
+        raise AssertionError(path)
+
+    provider = _provider(opener)
+    try:
+        sandbox, _, _, _ = provider.acquire("Agent", "thread", "profile", {"image": "base", "egress": "allow_all"})
+        assert sandbox.sandbox_id == "sbx-1"
+        res = sandbox.exec("echo recovered")
+        assert res.exit_code == 0
+        assert res.stdout == "recovered"
+        assert sandbox.sandbox_id == "sbx-2"
+    finally:
+        provider.close()
+
+
+def test_e2b_reap_idle_destroys_or_pauses_and_skips_active_turns() -> None:
+    from datetime import datetime, timedelta, timezone
+    from autoorg_core.sandbox import SandboxLeaseRef
+
+    deleted = []
+    paused = []
+
+    def opener(request, timeout=0):
+        path = urlparse(request.full_url).path
+        if request.get_method() == "DELETE" and path.startswith("/sandboxes/"):
+            deleted.append(path[len("/sandboxes/"):])
+            return _Response()
+        if request.get_method() == "POST" and path.endswith("/pause"):
+            paused.append(path[len("/sandboxes/"):-len("/pause")])
+            return _Response()
+        raise AssertionError(f"unhandled {request.get_method()} {path}")
+
+    lease_store = ThreadBackedSandboxLeaseStore(InMemoryThreadStore())
+    old_iso = (datetime.now(timezone.utc) - timedelta(minutes=15)).isoformat().replace("+00:00", "Z")
+    fresh_iso = (datetime.now(timezone.utc) - timedelta(minutes=1)).isoformat().replace("+00:00", "Z")
+    lease_store.save(SandboxLeaseRef("Agent", "idle-1", "p", "h", "e2b", "sbx-idle-1", "tests", "running", created_at_utc=old_iso, last_active_utc=old_iso))
+    lease_store.save(SandboxLeaseRef("Agent", "active-turn", "p", "h", "e2b", "sbx-active", "tests", "running", created_at_utc=old_iso, last_active_utc=old_iso))
+    lease_store.save(SandboxLeaseRef("Agent", "recent", "p", "h", "e2b", "sbx-recent", "tests", "running", created_at_utc=fresh_iso, last_active_utc=fresh_iso))
+
+    provider = E2BSandboxProvider(
+        {"backend": "e2b", "api_key": "test-key", "profiles": {}},
+        base_dir=None,
+        lease_store=lease_store,
+        host_node="tests",
+        http_open=opener,
+    )
+    try:
+        reaped = provider.reap_idle(300.0, snapshot_on_idle=True, is_turn_active=lambda _a, t: t == "active-turn")
+        assert reaped == 1
+        assert paused == ["sbx-idle-1"]
+        assert deleted == []
+        assert lease_store.load("Agent", "idle-1").state == "snapshotted"
+
+        assert provider.reap_idle(300.0, snapshot_on_idle=True, is_turn_active=lambda _a, t: t == "active-turn") == 0
+
+        lease_store.save(SandboxLeaseRef("Agent", "idle-2", "p", "h", "e2b", "sbx-idle-2", "tests", "running", created_at_utc=old_iso, last_active_utc=old_iso))
+        reaped2 = provider.reap_idle(300.0, snapshot_on_idle=False, is_turn_active=lambda _a, t: t == "active-turn")
+        assert reaped2 == 1
+        assert deleted == ["sbx-idle-2"]
+        assert lease_store.load("Agent", "idle-2").state == "terminated"
+        assert lease_store.load("Agent", "active-turn").state == "running"
+        assert lease_store.load("Agent", "recent").state == "running"
     finally:
         provider.close()

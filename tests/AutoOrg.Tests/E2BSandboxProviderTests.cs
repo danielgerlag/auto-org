@@ -255,13 +255,9 @@ public sealed class E2BSandboxProviderTests
                 return JsonResponse("""{"sandboxID":"created-sbx","envdAccessToken":"token"}""");
             if (captured.Uri.AbsolutePath == "/process.Process/Start")
             {
-                using var start = DecodeRequestFrame(captured.Body);
-                var cmd = start.RootElement.GetProperty("process").GetProperty("cmd").GetString();
-                return cmd == "/bin/mkdir"
-                    ? ProcessResponse(
-                        """{"event":{"start":{"pid":1}}}""",
-                        """{"event":{"end":{"exit_code":1,"exited":true,"status":"failed"}}}""")
-                    : ProcessResponse("""{"event":{"end":{"exit_code":0}}}""");
+                return ProcessResponse(
+                    """{"event":{"start":{"pid":1}}}""",
+                    """{"event":{"end":{"exit_code":1,"exited":true,"status":"failed"}}}""");
             }
             return new HttpResponseMessage(HttpStatusCode.NoContent);
         });
@@ -591,11 +587,278 @@ public sealed class E2BSandboxProviderTests
         var network = body.RootElement.GetProperty("network");
         Assert.Equal(["198.51.100.10/32", "198.51.100.20/32"],
             network.GetProperty("allowOut").EnumerateArray().Select(e => e.GetString()!).ToArray());
-        Assert.Equal(["0.0.0.0/0", "::/0"],
+        Assert.Equal(["0.0.0.0/0"],
             network.GetProperty("denyOut").EnumerateArray().Select(e => e.GetString()!).ToArray());
         var envVars = body.RootElement.GetProperty("envVars");
         Assert.Equal("https://aorg:aorg_px_tok123@proxy.example.test:8888", envVars.GetProperty("HTTP_PROXY").GetString());
         Assert.False(envVars.TryGetProperty("SECRET_ENV", out _));
         Assert.Contains(processCmds, c => c.Contains("/tmp/.aorg-proxy-ca-bundle.pem", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task EndEvent_HandlesProto3OmittedExitCodeZero_AndNonZeroEndErrorWithoutThrowing()
+    {
+        var startCount = 0;
+        var handler = new MockHandler(async (request, ct) =>
+        {
+            var captured = await CaptureAsync(request, ct);
+            if (captured.Uri.AbsolutePath == "/v2/sandboxes")
+                return JsonResponse("""{"sandboxID":"sbx-proto3","envdAccessToken":"token"}""");
+            if (captured.Uri.AbsolutePath == "/process.Process/Start")
+            {
+                startCount++;
+                // 1: mkdir with omitted exitCode (Proto3 default 0)
+                if (startCount == 1)
+                    return ProcessResponse(
+                        """{"event":{"start":{"pid":1}}}""",
+                        """{"event":{"end":{"exited":true,"status":"exit status 0"}}}""");
+                // 2: normal exit 0 with omitted exitCode
+                if (startCount == 2)
+                    return ProcessResponse(
+                        """{"event":{"start":{"pid":2}}}""",
+                        """{"event":{"data":{"stdout":"b2s="}}}""",
+                        """{"event":{"end":{"exited":true,"status":"exit status 0"}}}""");
+                // 3: non-zero exit with both exitCode and error (like envd sends)
+                if (startCount == 3)
+                    return ProcessResponse(
+                        """{"event":{"start":{"pid":3}}}""",
+                        """{"event":{"end":{"exitCode":44,"exited":true,"status":"exit status 44","error":"exit status 44"}}}""");
+                // 4: exited=true without exitCode but error="exit status 127"
+                return ProcessResponse(
+                    """{"event":{"start":{"pid":4}}}""",
+                    """{"event":{"end":{"exited":true,"error":"exit status 127"}}}""");
+            }
+            return new HttpResponseMessage(HttpStatusCode.NoContent);
+        });
+        using var http = new HttpClient(handler);
+        await using var provider = new E2BSandboxProvider(new SandboxProviderContext(
+            new SandboxBindingEntry("e2b", Options: new Dictionary<string, string> { ["api_key"] = "key" }),
+            null, new TestLeaseStore(), null, "node"), http);
+
+        var sandbox = (await provider.AcquireAsync("agent", "thread",
+            new SandboxProfileEntry("profile", Image: "base", Egress: "allow_all"))).Sandbox;
+
+        var ok = await sandbox.ExecAsync(new SandboxExecRequest("echo ok"));
+        Assert.Equal(0, ok.ExitCode);
+        Assert.Equal("ok", ok.Stdout);
+
+        var notFound = await Assert.ThrowsAsync<SandboxException>(() => sandbox.ReadFileBytesAsync("missing.txt"));
+        Assert.Equal(SandboxErrorCode.NotFound, notFound.Code);
+
+        var missingCmd = await sandbox.ExecAsync(new SandboxExecRequest("no-such-cmd"));
+        Assert.Equal(127, missingCmd.ExitCode);
+    }
+
+    [Fact]
+    public async Task EnsureWorkdir_FallsBackToSudoWhenMkdirPermissionDenied()
+    {
+        var startCalls = new List<(string Cmd, string[] Args)>();
+        var handler = new MockHandler(async (request, ct) =>
+        {
+            var captured = await CaptureAsync(request, ct);
+            if (captured.Uri.AbsolutePath == "/v2/sandboxes")
+                return JsonResponse("""{"sandboxID":"sbx-sudo","envdAccessToken":"token"}""");
+            if (captured.Uri.AbsolutePath == "/process.Process/Start")
+            {
+                using var frame = DecodeRequestFrame(captured.Body);
+                var proc = frame.RootElement.GetProperty("process");
+                var cmd = proc.GetProperty("cmd").GetString()!;
+                var args = proc.GetProperty("args").EnumerateArray().Select(a => a.GetString()!).ToArray();
+                startCalls.Add((cmd, args));
+                if (cmd == "/bin/mkdir")
+                {
+                    var err = Convert.ToBase64String(Encoding.UTF8.GetBytes("mkdir: cannot create directory '/workspace': Permission denied"));
+                    var errEvent = JsonSerializer.Serialize(new { @event = new { data = new { stderr = err } } });
+                    return ProcessResponse(
+                        """{"event":{"start":{"pid":1}}}""",
+                        errEvent,
+                        """{"event":{"end":{"exitCode":1,"exited":true,"error":"exit status 1"}}}""");
+                }
+                return ProcessResponse(
+                    """{"event":{"start":{"pid":2}}}""",
+                    """{"event":{"end":{"exited":true,"status":"exit status 0"}}}""");
+            }
+            return new HttpResponseMessage(HttpStatusCode.NoContent);
+        });
+        using var http = new HttpClient(handler);
+        await using var provider = new E2BSandboxProvider(new SandboxProviderContext(
+            new SandboxBindingEntry("e2b", Options: new Dictionary<string, string> { ["api_key"] = "key" }),
+            null, new TestLeaseStore(), null, "node"), http);
+
+        var acquired = await provider.AcquireAsync("agent", "thread",
+            new SandboxProfileEntry("profile", Image: "base", Workdir: "/workspace", Egress: "allow_all"));
+        Assert.True(acquired.Created);
+        Assert.Equal(2, startCalls.Count);
+        Assert.Equal("/bin/mkdir", startCalls[0].Cmd);
+        Assert.Equal("/bin/sh", startCalls[1].Cmd);
+        Assert.Contains("sudo -n mkdir -p", startCalls[1].Args[1]);
+        Assert.Contains("sudo -n chown", startCalls[1].Args[1]);
+        Assert.Equal("/workspace", startCalls[1].Args[^1]);
+    }
+
+    [Fact]
+    public async Task DenyAllPolicy_OmitsIpv6CidrFromDenyOut()
+    {
+        CapturedRequest? create = null;
+        var handler = new MockHandler(async (request, ct) =>
+        {
+            var captured = await CaptureAsync(request, ct);
+            if (captured.Uri.AbsolutePath == "/v2/sandboxes")
+            {
+                create = captured;
+                return JsonResponse("""{"sandboxID":"sbx-deny","envdAccessToken":"token"}""");
+            }
+            return ProcessResponse("""{"event":{"start":{"pid":1}}}""", """{"event":{"end":{"exited":true}}}""");
+        });
+        using var http = new HttpClient(handler);
+        await using var provider = new E2BSandboxProvider(new SandboxProviderContext(
+            new SandboxBindingEntry("e2b", Options: new Dictionary<string, string> { ["api_key"] = "key" }),
+            null, new TestLeaseStore(), null, "node"), http);
+
+        await provider.AcquireAsync("agent", "thread",
+            new SandboxProfileEntry("profile", Image: "base", Egress: "deny_all"));
+
+        Assert.NotNull(create);
+        using var body = JsonDocument.Parse(create!.Body);
+        Assert.False(body.RootElement.GetProperty("allow_internet_access").GetBoolean());
+        var denyOut = body.RootElement.GetProperty("network").GetProperty("denyOut")
+            .EnumerateArray().Select(e => e.GetString()!).ToArray();
+        Assert.Equal(["0.0.0.0/0"], denyOut);
+    }
+
+    [Theory]
+    [InlineData(HttpStatusCode.NotFound)]
+    [InlineData(HttpStatusCode.BadGateway)]
+    public async Task AcquireExistingLease_RecoversStaleLeaseOnConnect404Or502(HttpStatusCode staleStatus)
+    {
+        var requests = new List<CapturedRequest>();
+        var handler = new MockHandler(async (request, ct) =>
+        {
+            var captured = await CaptureAsync(request, ct);
+            requests.Add(captured);
+            if (captured.Uri.AbsolutePath == "/v2/sandboxes/stale-sbx/connect")
+                return new HttpResponseMessage(staleStatus) { Content = new StringContent("sandbox not found") };
+            if (captured.Uri.AbsolutePath == "/v2/sandboxes")
+                return JsonResponse("""{"sandboxID":"fresh-sbx","envdAccessToken":"fresh-token"}""");
+            if (captured.Uri.AbsolutePath == "/process.Process/Start")
+                return ProcessResponse("""{"event":{"start":{"pid":1}}}""", """{"event":{"end":{"exited":true}}}""");
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        });
+        using var http = new HttpClient(handler);
+        var leaseStore = new TestLeaseStore();
+        await leaseStore.SaveAsync(new SandboxLeaseRef(1, "agent", "thread", "profile", "hash", "e2b", "stale-sbx", "node", "running"));
+        await using var provider = new E2BSandboxProvider(new SandboxProviderContext(
+            new SandboxBindingEntry("e2b", Options: new Dictionary<string, string> { ["api_key"] = "key" }),
+            null, leaseStore, null, "node"), http);
+
+        var acquired = await provider.AcquireAsync("agent", "thread",
+            new SandboxProfileEntry("profile", Image: "base", Egress: "allow_all"));
+
+        Assert.True(acquired.Created);
+        Assert.Equal("fresh-sbx", acquired.Lease.SandboxId);
+        Assert.Equal("running", acquired.Lease.State);
+        Assert.Single(requests, r => r.Uri.AbsolutePath == "/v2/sandboxes/stale-sbx/connect");
+        Assert.Single(requests, r => r.Uri.AbsolutePath == "/v2/sandboxes");
+        Assert.Equal("fresh-sbx", (await leaseStore.LoadAsync("agent", "thread"))?.SandboxId);
+    }
+
+    [Theory]
+    [InlineData(HttpStatusCode.NotFound)]
+    [InlineData(HttpStatusCode.BadGateway)]
+    public async Task ExecAsync_RecoversStaleSandboxOnProcessStart404Or502(HttpStatusCode staleStatus)
+    {
+        var createCount = 0;
+        var handler = new MockHandler(async (request, ct) =>
+        {
+            var captured = await CaptureAsync(request, ct);
+            if (captured.Uri.AbsolutePath == "/v2/sandboxes")
+            {
+                createCount++;
+                return JsonResponse($$"""{"sandboxID":"sbx-{{createCount}}","envdAccessToken":"tok-{{createCount}}"}""");
+            }
+            if (captured.Uri.AbsolutePath == "/process.Process/Start")
+            {
+                var sbxId = Header(captured, "E2b-Sandbox-Id");
+                using var frame = DecodeRequestFrame(captured.Body);
+                var cmd = frame.RootElement.GetProperty("process").GetProperty("cmd").GetString();
+                if (sbxId == "sbx-1" && cmd == "/bin/sh")
+                    return new HttpResponseMessage(staleStatus) { Content = new StringContent("sandbox expired") };
+                return ProcessResponse(
+                    """{"event":{"start":{"pid":5}}}""",
+                    """{"event":{"data":{"stdout":"cmVjb3ZlcmVk"}}}""",
+                    """{"event":{"end":{"exited":true,"status":"exit status 0"}}}""");
+            }
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        });
+        using var http = new HttpClient(handler);
+        var leaseStore = new TestLeaseStore();
+        await using var provider = new E2BSandboxProvider(new SandboxProviderContext(
+            new SandboxBindingEntry("e2b", Options: new Dictionary<string, string> { ["api_key"] = "key" }),
+            null, leaseStore, null, "node"), http);
+
+        var acquired = await provider.AcquireAsync("agent", "thread",
+            new SandboxProfileEntry("profile", Image: "base", Egress: "allow_all"));
+        Assert.Equal("sbx-1", acquired.Sandbox.SandboxId);
+
+        var res = await acquired.Sandbox.ExecAsync(new SandboxExecRequest("echo recovered"));
+        Assert.Equal(0, res.ExitCode);
+        Assert.Equal("recovered", res.Stdout);
+        Assert.Equal("sbx-2", acquired.Sandbox.SandboxId);
+        Assert.Equal("sbx-2", (await leaseStore.LoadAsync("agent", "thread"))?.SandboxId);
+    }
+
+    [Fact]
+    public async Task ReapIdleAsync_DestroysOrPausesIdleSandboxesAndSkipsActiveTurns()
+    {
+        var deleted = new List<string>();
+        var paused = new List<string>();
+        var handler = new MockHandler((request, _) =>
+        {
+            var path = request.RequestUri!.AbsolutePath;
+            if (request.Method == HttpMethod.Delete && path.StartsWith("/sandboxes/", StringComparison.Ordinal))
+            {
+                deleted.Add(path["/sandboxes/".Length..]);
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NoContent));
+            }
+            if (request.Method == HttpMethod.Post && path.EndsWith("/pause", StringComparison.Ordinal))
+            {
+                paused.Add(path["/sandboxes/".Length..^"/pause".Length]);
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NoContent));
+            }
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound));
+        });
+        using var http = new HttpClient(handler);
+        var leaseStore = new TestLeaseStore();
+        var oldTime = DateTimeOffset.UtcNow - TimeSpan.FromMinutes(15);
+        var freshTime = DateTimeOffset.UtcNow - TimeSpan.FromMinutes(1);
+        await leaseStore.SaveAsync(new SandboxLeaseRef(1, "agent", "idle-1", "p", "h", "e2b", "sbx-idle-1", "node", "running", CreatedAtUtc: oldTime, LastActiveUtc: oldTime));
+        await leaseStore.SaveAsync(new SandboxLeaseRef(1, "agent", "active-turn", "p", "h", "e2b", "sbx-active", "node", "running", CreatedAtUtc: oldTime, LastActiveUtc: oldTime));
+        await leaseStore.SaveAsync(new SandboxLeaseRef(1, "agent", "recent", "p", "h", "e2b", "sbx-recent", "node", "running", CreatedAtUtc: freshTime, LastActiveUtc: freshTime));
+
+        await using var provider = new E2BSandboxProvider(new SandboxProviderContext(
+            new SandboxBindingEntry("e2b", Options: new Dictionary<string, string> { ["api_key"] = "key" }),
+            null, leaseStore, null, "node")
+        {
+            IsTurnActive = (_, thread) => thread == "active-turn"
+        }, http);
+
+        // snapshotOnIdle = true pauses idle-1 without deleting it
+        var pausedCount = await provider.ReapIdleAsync(TimeSpan.FromMinutes(5), snapshotOnIdle: true);
+        Assert.Equal(1, pausedCount);
+        Assert.Equal(["sbx-idle-1"], paused);
+        Assert.Empty(deleted);
+        Assert.Equal("snapshotted", (await leaseStore.LoadAsync("agent", "idle-1"))?.State);
+
+        // Calling again with snapshotOnIdle = true does not re-pause already-snapshotted lease
+        Assert.Equal(0, await provider.ReapIdleAsync(TimeSpan.FromMinutes(5), snapshotOnIdle: true));
+
+        // snapshotOnIdle = false destroys idle running/snapshotted sandboxes
+        await leaseStore.SaveAsync(new SandboxLeaseRef(1, "agent", "idle-2", "p", "h", "e2b", "sbx-idle-2", "node", "running", CreatedAtUtc: oldTime, LastActiveUtc: oldTime));
+        var destroyedCount = await provider.ReapIdleAsync(TimeSpan.FromMinutes(5), snapshotOnIdle: false);
+        Assert.Equal(1, destroyedCount);
+        Assert.Equal(["sbx-idle-2"], deleted);
+        Assert.Equal("terminated", (await leaseStore.LoadAsync("agent", "idle-2"))?.State);
+        Assert.Equal("running", (await leaseStore.LoadAsync("agent", "active-turn"))?.State);
+        Assert.Equal("running", (await leaseStore.LoadAsync("agent", "recent"))?.State);
     }
 }

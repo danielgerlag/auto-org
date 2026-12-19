@@ -3,10 +3,12 @@ from __future__ import annotations
 
 import base64
 from collections import deque
+from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
 import socket
+import threading
 import time
 from typing import Any, Callable
 from urllib.error import HTTPError, URLError
@@ -41,6 +43,24 @@ from .file_store import FileStore
 
 _SANDBOX_API = "https://sandbox.e2b.app"
 _SANDBOX_PORT = "49983"
+_STALE_STATUS_CODES = frozenset({404, 502})
+
+
+class _E2BStaleSandboxError(SandboxError):
+    def __init__(self, status_code: int, message: str) -> None:
+        super().__init__("PROVIDER_ERROR", message)
+        self.status_code = status_code
+
+
+def _parse_exit_status_from_error(error_text: str) -> int | None:
+    trimmed = error_text.strip()
+    prefix = "exit status "
+    if trimmed.lower().startswith(prefix):
+        try:
+            return int(trimmed[len(prefix):].strip())
+        except ValueError:
+            return None
+    return None
 
 
 def _connect_frame(payload: dict[str, Any]) -> bytes:
@@ -77,7 +97,7 @@ def _network_policy(
         raise SandboxError("PROVIDER_ERROR", f"Unsupported E2B egress policy '{egress}'.")
     network: dict[str, Any] = {
         "allowOut": [],
-        "denyOut": ["0.0.0.0/0", "::/0"] if egress != "allow_all" else [],
+        "denyOut": ["0.0.0.0/0"] if egress != "allow_all" else [],
     }
     if egress == "proxy_only":
         firewall_hosts = get_configured_cloud_firewall_hosts(cfg, profile_cfg)
@@ -104,6 +124,8 @@ def _network_policy(
 
 
 class E2BSandboxProvider:
+    backend_name = "e2b"
+
     def __init__(
         self,
         sandboxes_cfg: dict[str, Any],
@@ -138,7 +160,22 @@ class E2BSandboxProvider:
         self._open = http_open or urlopen
         self.backend_description = f"e2b ({self._endpoint})"
         self._active: dict[tuple[str, str], E2BSandbox] = {}
+        self._sandbox_locks_guard = threading.Lock()
+        self._sandbox_locks: dict[tuple[str, str], threading.Lock] = {}
         self._audit: deque[SandboxAuditEvent] = deque(maxlen=1000)
+
+    def _get_sandbox_lock(self, agent_name: str, thread_key: str) -> threading.Lock:
+        key = (agent_name, thread_key)
+        with self._sandbox_locks_guard:
+            lock = self._sandbox_locks.get(key)
+            if lock is None:
+                lock = threading.Lock()
+                self._sandbox_locks[key] = lock
+            return lock
+
+    @staticmethod
+    def _is_live_lease_state(state: str | None) -> bool:
+        return str(state or "").lower() in ("running", "snapshotted")
 
     def _record_audit(
         self,
@@ -167,7 +204,10 @@ class E2BSandboxProvider:
                 detail = exc.read().decode("utf-8", errors="replace")
             except Exception:
                 detail = str(exc)
-            raise SandboxError("PROVIDER_ERROR", f"E2B API {method} {path} failed (HTTP {exc.code}): {detail}") from exc
+            message = f"E2B API {method} {path} failed (HTTP {exc.code}): {detail}"
+            if exc.code in _STALE_STATUS_CODES:
+                raise _E2BStaleSandboxError(exc.code, message) from exc
+            raise SandboxError("PROVIDER_ERROR", message) from exc
         except URLError as exc:
             raise SandboxError("PROVIDER_ERROR", f"E2B API {method} {path} failed: {exc.reason}") from exc
         if not raw:
@@ -179,6 +219,23 @@ class E2BSandboxProvider:
         if not isinstance(parsed, dict):
             raise SandboxError("PROVIDER_ERROR", f"E2B API {method} {path} returned an invalid response.")
         return parsed
+
+    def _delete_remote(self, sandbox_id: str) -> None:
+        try:
+            self._api_request("DELETE", f"/sandboxes/{quote(sandbox_id, safe='')}")
+        except _E2BStaleSandboxError as exc:
+            if exc.status_code == 404:
+                return
+            raise
+
+    def _pause_remote(self, sandbox_id: str) -> bool:
+        try:
+            self._api_request("POST", f"/sandboxes/{quote(sandbox_id, safe='')}/pause", {"memory": True})
+            return True
+        except _E2BStaleSandboxError as exc:
+            if exc.status_code == 404:
+                return False
+            raise
 
     def _process_headers(self, sandbox_id: str, token: str, content_type: str) -> dict[str, str]:
         return {
@@ -216,6 +273,17 @@ class E2BSandboxProvider:
         profile_name: str,
         profile_cfg: dict[str, Any],
     ) -> tuple[Any, SandboxLeaseRef, bool, bool]:
+        lock = self._get_sandbox_lock(agent_name, thread_key)
+        with lock:
+            return self._acquire_under_lock(agent_name, thread_key, profile_name, profile_cfg)
+
+    def _acquire_under_lock(
+        self,
+        agent_name: str,
+        thread_key: str,
+        profile_name: str,
+        profile_cfg: dict[str, Any],
+    ) -> tuple[Any, SandboxLeaseRef, bool, bool]:
         network = _network_policy(profile_cfg, self._cfg, resolver=getattr(self, "_proxy_host_resolver", None))
         existing = self._lease_store.load(agent_name, thread_key)
         profile_hash = compute_profile_hash(profile_cfg, self._base_dir)
@@ -226,8 +294,9 @@ class E2BSandboxProvider:
             if requested_egress in ("deny_all", "proxy_only")
             else None
         )
+        existing_is_live = existing is not None and self._is_live_lease_state(existing.state)
         if (
-            existing is not None
+            existing_is_live
             and requested_egress in ("deny_all", "proxy_only")
             and (
                 existing.profile_hash != profile_hash
@@ -239,22 +308,117 @@ class E2BSandboxProvider:
                 f"Existing E2B sandbox '{existing.sandbox_id}' does not match the requested profile/network policy under egress='{requested_egress}'. "
                 "Destroy the existing sandbox lease before re-acquiring with the updated egress policy.",
             )
-        created = existing is None
-        sandbox_id = existing.sandbox_id if existing else compute_sandbox_id("e2b", agent_name, thread_key, self._org_scope)
+
+        sandbox, lease, created = self._provision_sandbox(
+            agent_name,
+            thread_key,
+            profile_name,
+            profile_cfg,
+            network,
+            profile_hash,
+            network_policy_hash,
+            existing if existing_is_live else None,
+            needs_create=not existing_is_live,
+            target_sandbox=None,
+        )
+        self._lease_store.save(lease)
+        previous = self._active.get((agent_name, thread_key))
+        if previous is not None and previous is not sandbox:
+            previous.revoke_hooks()
+        self._active[(agent_name, thread_key)] = sandbox
+        self._record_audit("lifecycle", agent_name, thread_key, f"Acquired E2B sandbox '{lease.sandbox_id}' (created={created}).")
+        return sandbox, lease, created, False
+
+    def _recover_stale_sandbox(
+        self,
+        sandbox: E2BSandbox,
+        profile_cfg: dict[str, Any],
+        failed_sandbox_id: str,
+    ) -> None:
+        lock = self._get_sandbox_lock(sandbox.agent_name, sandbox.thread_key)
+        with lock:
+            if sandbox.sandbox_id != failed_sandbox_id:
+                return
+            self._active.pop((sandbox.agent_name, sandbox.thread_key), None)
+            sandbox.revoke_hooks()
+
+            network = _network_policy(profile_cfg, self._cfg, resolver=getattr(self, "_proxy_host_resolver", None))
+            profile_hash = compute_profile_hash(profile_cfg, self._base_dir)
+            requested_egress = str(profile_cfg.get("egress", "deny_all")).strip().lower()
+            net_cfg = network.get("network") or {}
+            network_policy_hash = (
+                compute_network_policy_hash("e2b", requested_egress, list(net_cfg.get("allowOut") or []), list(net_cfg.get("denyOut") or []))
+                if requested_egress in ("deny_all", "proxy_only")
+                else None
+            )
+
+            _, new_lease, _ = self._provision_sandbox(
+                sandbox.agent_name,
+                sandbox.thread_key,
+                sandbox.profile_name,
+                profile_cfg,
+                network,
+                profile_hash,
+                network_policy_hash,
+                existing=None,
+                needs_create=True,
+                target_sandbox=sandbox,
+            )
+            self._lease_store.save(new_lease)
+            self._active[(sandbox.agent_name, sandbox.thread_key)] = sandbox
+            self._record_audit(
+                "lifecycle",
+                sandbox.agent_name,
+                sandbox.thread_key,
+                f"Recovered stale E2B sandbox '{failed_sandbox_id}' -> '{new_lease.sandbox_id}'.",
+            )
+
+    def _provision_sandbox(
+        self,
+        agent_name: str,
+        thread_key: str,
+        profile_name: str,
+        profile_cfg: dict[str, Any],
+        network: dict[str, Any],
+        profile_hash: str,
+        network_policy_hash: str | None,
+        existing: SandboxLeaseRef | None,
+        *,
+        needs_create: bool,
+        target_sandbox: E2BSandbox | None,
+    ) -> tuple[E2BSandbox, SandboxLeaseRef, bool]:
+        created = needs_create or existing is None
+        sandbox_id = (
+            compute_sandbox_id("e2b", agent_name, thread_key, self._org_scope)
+            if created
+            else existing.sandbox_id
+        )
         now = utc_now_iso()
-        readonly_set: set[str] = set()
-        if existing and existing.metadata.get("readonlyPaths"):
-            try:
-                readonly_paths = json.loads(existing.metadata["readonlyPaths"])
-            except (TypeError, ValueError) as exc:
-                raise SandboxError("PROVIDER_ERROR", "E2B lease contains invalid readonlyPaths metadata.") from exc
-            if not isinstance(readonly_paths, list) or not all(isinstance(path, str) for path in readonly_paths):
-                raise SandboxError("PROVIDER_ERROR", "E2B lease contains invalid readonlyPaths metadata.")
-            readonly_set.update(readonly_paths)
         hooks = self._attach_hooks(profile_cfg, agent_name, thread_key) if self._attach_hooks else None
         remote_created_id: str | None = None
         try:
             merged_env = _build_merged_remote_env(profile_cfg, self._cfg, hooks, None)
+            response: dict[str, Any] = {}
+            if not created:
+                try:
+                    response = self._api_request(
+                        "POST",
+                        f"/v2/sandboxes/{quote(sandbox_id, safe='')}/connect",
+                    )
+                except _E2BStaleSandboxError as stale_exc:
+                    stale_sbx = self._active.pop((agent_name, thread_key), None)
+                    if stale_sbx is not None:
+                        stale_sbx.revoke_hooks()
+                    self._record_audit(
+                        "lifecycle",
+                        agent_name,
+                        thread_key,
+                        f"Detected stale E2B sandbox '{sandbox_id}' during connect (HTTP {stale_exc.status_code}); provisioning replacement.",
+                    )
+                    created = True
+                    existing = None
+                    sandbox_id = compute_sandbox_id("e2b", agent_name, thread_key, self._org_scope)
+
             if created:
                 template_id = str(profile_cfg.get("image") or "").strip()
                 if not template_id:
@@ -279,11 +443,7 @@ class E2BSandboxProvider:
                 response_id = response.get("sandboxID")
                 if isinstance(response_id, str) and response_id.strip():
                     remote_created_id = response_id.strip()
-            else:
-                response = self._api_request(
-                    "POST",
-                    f"/v2/sandboxes/{quote(sandbox_id, safe='')}/connect",
-                )
+
             returned_id = response.get("sandboxID")
             if isinstance(returned_id, str) and returned_id.strip():
                 sandbox_id = returned_id.strip()
@@ -292,7 +452,18 @@ class E2BSandboxProvider:
             token = response.get("envdAccessToken")
             if not isinstance(token, str) or not token:
                 raise SandboxError("PROVIDER_ERROR", "E2B sandbox response did not include envdAccessToken.")
-            lease_meta = dict(existing.metadata) if existing and existing.metadata else {}
+
+            readonly_set: set[str] = set()
+            if not created and existing and existing.metadata.get("readonlyPaths"):
+                try:
+                    readonly_paths = json.loads(existing.metadata["readonlyPaths"])
+                except (TypeError, ValueError) as exc:
+                    raise SandboxError("PROVIDER_ERROR", "E2B lease contains invalid readonlyPaths metadata.") from exc
+                if not isinstance(readonly_paths, list) or not all(isinstance(path, str) for path in readonly_paths):
+                    raise SandboxError("PROVIDER_ERROR", "E2B lease contains invalid readonlyPaths metadata.")
+                readonly_set.update(readonly_paths)
+
+            lease_meta = dict(existing.metadata) if (not created and existing and existing.metadata) else {}
             if network_policy_hash:
                 lease_meta["networkPolicyHash"] = network_policy_hash
             lease = SandboxLeaseRef(
@@ -304,22 +475,62 @@ class E2BSandboxProvider:
                 sandbox_id=sandbox_id,
                 host_node=self._host_node,
                 state="running",
-                snapshot_id=existing.snapshot_id if existing else None,
-                workspace_archive_file_id=existing.workspace_archive_file_id if existing else None,
-                workspace_archive_scope=existing.workspace_archive_scope if existing else None,
+                snapshot_id=None if created else (existing.snapshot_id if existing else None),
+                workspace_archive_file_id=None if created else (existing.workspace_archive_file_id if existing else None),
+                workspace_archive_scope=None if created else (existing.workspace_archive_scope if existing else None),
                 migration_count=(
-                    existing.migration_count + 1
-                    if existing and existing.host_node != self._host_node
-                    else existing.migration_count if existing else 0
+                    0
+                    if created
+                    else (
+                        existing.migration_count + 1
+                        if existing and existing.host_node != self._host_node
+                        else existing.migration_count if existing else 0
+                    )
                 ),
-                created_at_utc=existing.created_at_utc if existing else now,
+                created_at_utc=now if created else (existing.created_at_utc if existing else now),
                 last_active_utc=now,
                 metadata=lease_meta,
             )
-            sandbox = E2BSandbox(self, profile_cfg, readonly_set, lease, hooks, token)
-            sandbox._ensure_workdir(merged_env)
+            if target_sandbox is not None:
+                sandbox = target_sandbox._apply_recovered_state(lease, hooks, token, readonly_set)
+            else:
+                sandbox = E2BSandbox(self, profile_cfg, readonly_set, lease, hooks, token)
+
+            try:
+                sandbox._ensure_workdir(merged_env)
+            except _E2BStaleSandboxError as stale_exc:
+                if created:
+                    raise
+                if hooks is not None:
+                    try:
+                        hooks.revoke()
+                    except Exception:
+                        pass
+                    hooks = None
+                stale_sbx = self._active.pop((agent_name, thread_key), None)
+                if stale_sbx is not None:
+                    stale_sbx.revoke_hooks()
+                self._record_audit(
+                    "lifecycle",
+                    agent_name,
+                    thread_key,
+                    f"Detected stale E2B sandbox '{sandbox_id}' during setup (HTTP {stale_exc.status_code}); provisioning replacement.",
+                )
+                return self._provision_sandbox(
+                    agent_name,
+                    thread_key,
+                    profile_name,
+                    profile_cfg,
+                    network,
+                    profile_hash,
+                    network_policy_hash,
+                    existing=None,
+                    needs_create=True,
+                    target_sandbox=target_sandbox,
+                )
+
             if hooks is not None and hooks.proxy_ca_pem:
-                ca_res = sandbox.exec(build_provision_proxy_ca_cmd(hooks.proxy_ca_pem), timeout_sec=30)
+                ca_res = sandbox._exec_internal(build_provision_proxy_ca_cmd(hooks.proxy_ca_pem), timeout_sec=30, allow_recovery=False)
                 if ca_res.exit_code != 0:
                     raise SandboxError(
                         "PROVIDER_ERROR",
@@ -329,13 +540,7 @@ class E2BSandboxProvider:
                 _apply_seed_files_to_remote(sandbox, self._base_dir, self._file_store, profile_cfg, sandbox._readonly)
             if readonly_set:
                 lease.metadata["readonlyPaths"] = json.dumps(sorted(readonly_set))
-            self._lease_store.save(lease)
-            previous = self._active.get((agent_name, thread_key))
-            if previous is not None:
-                previous.revoke_hooks()
-            self._active[(agent_name, thread_key)] = sandbox
-            self._record_audit("lifecycle", agent_name, thread_key, f"Acquired E2B sandbox '{sandbox_id}'.")
-            return sandbox, lease, created, False
+            return sandbox, lease, created
         except Exception as acquisition_error:
             cleanup_errors: list[Exception] = []
             if hooks is not None:
@@ -345,7 +550,7 @@ class E2BSandboxProvider:
                     cleanup_errors.append(cleanup_error)
             if remote_created_id is not None:
                 try:
-                    self._api_request("DELETE", f"/sandboxes/{quote(remote_created_id, safe='')}")
+                    self._delete_remote(remote_created_id)
                 except Exception as cleanup_error:
                     cleanup_errors.append(cleanup_error)
             if cleanup_errors:
@@ -360,21 +565,123 @@ class E2BSandboxProvider:
         return sandbox.snapshot() if sandbox is not None else self._lease_store.load(agent_name, thread_key)
 
     def destroy(self, agent_name: str, thread_key: str, purge_workspace: bool = False) -> bool:
-        sandbox = self._active.pop((agent_name, thread_key), None)
-        if sandbox is not None:
-            sandbox.destroy(purge_workspace=purge_workspace)
+        lock = self._get_sandbox_lock(agent_name, thread_key)
+        with lock:
+            sandbox = self._active.pop((agent_name, thread_key), None)
+            if sandbox is not None:
+                sandbox.destroy(purge_workspace=purge_workspace)
+                return True
+            lease = self._lease_store.load(agent_name, thread_key)
+            if lease is None:
+                return False
+            self._delete_remote(lease.sandbox_id)
+            if purge_workspace:
+                self._lease_store.delete(agent_name, thread_key)
+            else:
+                lease.state = "terminated"
+                lease.last_active_utc = utc_now_iso()
+                self._lease_store.save(lease)
             return True
-        lease = self._lease_store.load(agent_name, thread_key)
-        if lease is None:
-            return False
-        self._api_request("DELETE", f"/sandboxes/{quote(lease.sandbox_id, safe='')}")
-        if purge_workspace:
-            self._lease_store.delete(agent_name, thread_key)
-        else:
-            lease.state = "terminated"
-            lease.last_active_utc = utc_now_iso()
-            self._lease_store.save(lease)
-        return True
+
+    def reap_idle(
+        self,
+        idle_ttl_sec: float,
+        snapshot_on_idle: bool,
+        is_turn_active: Callable[[str, str], bool] | None = None,
+    ) -> int:
+        cutoff = datetime.now(timezone.utc).timestamp() - idle_ttl_sec
+        reaped = 0
+        for candidate in self._lease_store.list_leases(None):
+            if str(candidate.backend or "").lower() != self.backend_name:
+                continue
+            if snapshot_on_idle:
+                if str(candidate.state or "").lower() != "running":
+                    continue
+            elif not self._is_live_lease_state(candidate.state):
+                continue
+            if is_turn_active is not None and is_turn_active(candidate.agent_name, candidate.thread_key):
+                continue
+
+            lock = self._get_sandbox_lock(candidate.agent_name, candidate.thread_key)
+            if not lock.acquire(blocking=False):
+                continue
+            try:
+                if is_turn_active is not None and is_turn_active(candidate.agent_name, candidate.thread_key):
+                    continue
+
+                lease = self._lease_store.load(candidate.agent_name, candidate.thread_key)
+                if lease is None or str(lease.backend or "").lower() != self.backend_name:
+                    continue
+                if snapshot_on_idle:
+                    if str(lease.state or "").lower() != "running":
+                        continue
+                elif not self._is_live_lease_state(lease.state):
+                    continue
+
+                active_sbx = self._active.get((lease.agent_name, lease.thread_key))
+                stored_ts: float | None = None
+                last_iso = lease.last_active_utc or lease.created_at_utc
+                if last_iso:
+                    try:
+                        stored_ts = datetime.fromisoformat(last_iso.replace("Z", "+00:00")).timestamp()
+                    except ValueError:
+                        stored_ts = None
+                exec_ts = getattr(active_sbx, "_last_exec_ts", None) if active_sbx is not None else None
+                last_ts = exec_ts if (exec_ts is not None and (stored_ts is None or exec_ts > stored_ts)) else stored_ts
+                if last_ts is None or last_ts >= cutoff:
+                    continue
+
+                if snapshot_on_idle:
+                    try:
+                        paused = self._pause_remote(lease.sandbox_id)
+                        removed = self._active.pop((lease.agent_name, lease.thread_key), None)
+                        if removed is not None:
+                            removed.revoke_hooks()
+                        lease.state = "snapshotted" if paused else "terminated"
+                        lease.last_active_utc = utc_now_iso()
+                        self._lease_store.save(lease)
+                        reaped += 1
+                        self._record_audit(
+                            "lifecycle",
+                            lease.agent_name,
+                            lease.thread_key,
+                            f"Paused idle E2B sandbox '{lease.sandbox_id}' (idle_ttl_sec={idle_ttl_sec})."
+                            if paused
+                            else f"Reaped already-missing idle E2B sandbox '{lease.sandbox_id}' (idle_ttl_sec={idle_ttl_sec}).",
+                        )
+                    except Exception as exc:
+                        self._record_audit(
+                            "lifecycle",
+                            lease.agent_name,
+                            lease.thread_key,
+                            f"Pause before idle reap failed for E2B sandbox '{lease.sandbox_id}'; retaining sandbox: {exc}",
+                        )
+                else:
+                    try:
+                        self._delete_remote(lease.sandbox_id)
+                        removed = self._active.pop((lease.agent_name, lease.thread_key), None)
+                        if removed is not None:
+                            removed.revoke_hooks()
+                        lease.state = "terminated"
+                        lease.last_active_utc = utc_now_iso()
+                        self._lease_store.save(lease)
+                        reaped += 1
+                        self._record_audit(
+                            "lifecycle",
+                            lease.agent_name,
+                            lease.thread_key,
+                            f"Reaped idle E2B sandbox '{lease.sandbox_id}' (idle_ttl_sec={idle_ttl_sec}).",
+                        )
+                    except Exception as exc:
+                        self._record_audit(
+                            "lifecycle",
+                            lease.agent_name,
+                            lease.thread_key,
+                            f"Delete during idle reap failed for E2B sandbox '{lease.sandbox_id}'; retaining sandbox: {exc}",
+                        )
+            finally:
+                lock.release()
+        return reaped
 
     def list_leases(self, agent_name: str | None = None) -> list[SandboxLeaseRef]:
         return self._lease_store.list_leases(agent_name)
@@ -418,6 +725,22 @@ class E2BSandbox(_BaseRemoteSandbox):
     ) -> None:
         super().__init__(provider, profile_cfg, readonly_set, lease, hooks)
         self._access_token = access_token
+        self._last_exec_ts: float | None = None
+
+    def _apply_recovered_state(
+        self,
+        lease: SandboxLeaseRef,
+        hooks: SandboxRuntimeHooks | None,
+        access_token: str,
+        readonly_set: set[str],
+    ) -> E2BSandbox:
+        self.current_lease = lease
+        self.sandbox_id = lease.sandbox_id
+        self._hooks = hooks
+        self._hooks_attached_monotonic = time.monotonic()
+        self._access_token = access_token
+        self._readonly = readonly_set
+        return self
 
     def _request_timeout(self, response: Any, deadline: float) -> None:
         remaining = max(0.01, deadline - time.monotonic())
@@ -428,8 +751,18 @@ class E2BSandbox(_BaseRemoteSandbox):
 
     def _ensure_workdir(self, env: dict[str, str]) -> None:
         result = self._run_process("/bin/mkdir", ["-p", self.workdir], env, "/", 60)
-        if result.exit_code != 0:
-            raise SandboxError("PROVIDER_ERROR", f"Could not create E2B sandbox workdir '{self.workdir}': {result.stderr}")
+        if result.exit_code == 0:
+            return
+        sudo_result = self._run_process(
+            "/bin/sh",
+            ["-c", 'sudo -n mkdir -p -- "$1" && sudo -n chown "$(id -u):$(id -g)" -- "$1"', "--", self.workdir],
+            env,
+            "/",
+            60,
+        )
+        if sudo_result.exit_code != 0:
+            suffix = f" (sudo fallback: {sudo_result.stderr})" if sudo_result.stderr.strip() else ""
+            raise SandboxError("PROVIDER_ERROR", f"Could not create E2B sandbox workdir '{self.workdir}': {result.stderr}{suffix}")
 
     def exec(
         self,
@@ -438,13 +771,44 @@ class E2BSandbox(_BaseRemoteSandbox):
         timeout_sec: int = 60,
         extra_env: dict[str, str] | None = None,
     ) -> SandboxExecResult:
+        return self._exec_internal(
+            command,
+            working_directory=working_directory,
+            timeout_sec=timeout_sec,
+            extra_env=extra_env,
+            allow_recovery=True,
+        )
+
+    def _exec_internal(
+        self,
+        command: str,
+        *,
+        working_directory: str | None = None,
+        timeout_sec: int = 60,
+        extra_env: dict[str, str] | None = None,
+        allow_recovery: bool = True,
+    ) -> SandboxExecResult:
         exec_dir = self.workdir
         if working_directory:
             from .sandbox import resolve_jailed_posix_path
 
             exec_dir = resolve_jailed_posix_path(self.workdir, working_directory)[0]
         env = _build_merged_remote_env(self._profile, self._provider._cfg, self._hooks, extra_env)
-        result = self._run_process("/bin/sh", ["-c", command], env, exec_dir, timeout_sec)
+        current_sandbox_id = self.sandbox_id
+        try:
+            result = self._run_process("/bin/sh", ["-c", command], env, exec_dir, timeout_sec)
+        except _E2BStaleSandboxError:
+            if not allow_recovery:
+                raise
+            self._provider._recover_stale_sandbox(self, self._profile, current_sandbox_id)
+            return self._exec_internal(
+                command,
+                working_directory=working_directory,
+                timeout_sec=timeout_sec,
+                extra_env=extra_env,
+                allow_recovery=False,
+            )
+        self._last_exec_ts = time.time()
         self.current_lease.last_active_utc = utc_now_iso()
         self._provider._lease_store.save(self.current_lease)
         self._provider._record_audit(
@@ -523,9 +887,28 @@ class E2BSandbox(_BaseRemoteSandbox):
                     end_event = event_data.get("end")
                     if isinstance(end_event, dict):
                         raw_code = end_event.get("exit_code", end_event.get("exitCode"))
-                        exit_code = int(raw_code) if raw_code is not None else -1
-                        if end_event.get("error") and not stderr:
-                            stderr.extend(str(end_event["error"]).encode("utf-8"))
+                        err_val = end_event.get("error")
+                        has_error = err_val is not None and not (isinstance(err_val, str) and not err_val.strip())
+                        if raw_code is not None:
+                            exit_code = int(raw_code)
+                            if has_error and not stderr and isinstance(err_val, str):
+                                stderr.extend(err_val.encode("utf-8"))
+                        elif end_event.get("exited") is True:
+                            if not has_error:
+                                exit_code = 0
+                            elif isinstance(err_val, str):
+                                parsed_err_code = _parse_exit_status_from_error(err_val)
+                                exit_code = parsed_err_code if parsed_err_code is not None else -1
+                                if not stderr:
+                                    stderr.extend(err_val.encode("utf-8"))
+                            else:
+                                code_str = err_val.get("code", "unknown") if isinstance(err_val, dict) else "unknown"
+                                msg_str = err_val.get("message", str(err_val)) if isinstance(err_val, dict) else str(err_val)
+                                raise SandboxError("PROVIDER_ERROR", f"E2B process RPC failed ({code_str}): {msg_str}")
+                        elif has_error:
+                            code_str = err_val.get("code", "unknown") if isinstance(err_val, dict) else "unknown"
+                            msg_str = err_val.get("message", str(err_val)) if isinstance(err_val, dict) else str(err_val)
+                            raise SandboxError("PROVIDER_ERROR", f"E2B process RPC failed ({code_str}): {msg_str}")
         except (TimeoutError, socket.timeout) as exc:
             if pid is None:
                 raise SandboxError("PROVIDER_ERROR", "E2B process timed out before its PID was returned; it could not be stopped safely.") from exc
@@ -555,7 +938,10 @@ class E2BSandbox(_BaseRemoteSandbox):
                 detail = exc.read().decode("utf-8", errors="replace")
             except Exception:
                 detail = str(exc)
-            raise SandboxError("PROVIDER_ERROR", f"E2B process start failed (HTTP {exc.code}): {detail}") from exc
+            message = f"E2B process start failed (HTTP {exc.code}): {detail}"
+            if exc.code in _STALE_STATUS_CODES:
+                raise _E2BStaleSandboxError(exc.code, message) from exc
+            raise SandboxError("PROVIDER_ERROR", message) from exc
         except URLError as exc:
             raise SandboxError("PROVIDER_ERROR", f"E2B process start failed: {exc.reason}") from exc
         if exit_code is None:
@@ -581,7 +967,7 @@ class E2BSandbox(_BaseRemoteSandbox):
 
     def destroy(self, purge_workspace: bool = False) -> None:
         self.revoke_hooks()
-        self._provider._api_request("DELETE", f"/sandboxes/{quote(self.sandbox_id, safe='')}")
+        self._provider._delete_remote(self.sandbox_id)
         if purge_workspace:
             self._provider._lease_store.delete(self.agent_name, self.thread_key)
         else:
