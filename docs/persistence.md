@@ -43,7 +43,7 @@ All string values in `bindings/aorg.<env>.toml` support `${ENV_VAR}` expansion s
 Both .NET (`AutoOrg.Persistence.AzureStorage`) and Python (`autoorg-core` / `autoorg-langgraph[azure]`) support Shared Key / SAS via `connection_string` **and** passwordless Microsoft Entra ID / Managed Identity authentication (`DefaultAzureCredential`) for Storage Accounts with `allowSharedKeyAccess = false`:
 
 - **Table Storage** (`[actors]`, `[threads]`, `[memories.*]` with `backend = "azure_table"`, plus its reminder and inbox stores): supply `connection_string`, **or** one of `table_endpoint`, `account_url`, or `account_name` (derives `https://<account_name>.table.core.windows.net`).
-- **Blob Storage** (`[memories.*]` and `[files]` with `backend = "azure_blob"`): supply `connection_string`, **or** one of `blob_endpoint`, `account_url`, or `account_name` (derives `https://<account_name>.blob.core.windows.net`).
+- **Blob Storage** (`[memories.*]` with `backend = "azure_blob"`, plus `[files]` with `backend = "azure_blob"` on .NET): supply `connection_string`, **or** one of `blob_endpoint`, `account_url`, or `account_name` (derives `https://<account_name>.blob.core.windows.net`).
 - **User-assigned Managed Identity**: optionally set `managed_identity_client_id` (or `azure_managed_identity_client_id`) to pass `ManagedIdentityClientId` to `DefaultAzureCredential`; omit it for system-assigned Managed Identity, workload identity, or `AZURE_CLIENT_ID`.
 
 ```toml
@@ -52,6 +52,7 @@ backend = "azure_table"
 table_endpoint = "https://mystorageaccount.table.core.windows.net"
 managed_identity_client_id = "${AZURE_CLIENT_ID}"
 
+# .NET only (Python's built-in [files] store supports in_memory and local_dir)
 [files]
 backend = "azure_blob"
 blob_endpoint = "https://mystorageaccount.blob.core.windows.net"

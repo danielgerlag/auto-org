@@ -38,10 +38,17 @@ def _install_fake_azure(monkeypatch: pytest.MonkeyPatch) -> dict[str, list[Any]]
             calls["credential"].append(kwargs)
 
     class FakeTableClient:
-        def __init__(self, name: str) -> None:
+        def __init__(self, name: str, *, fail_create: bool = False) -> None:
             self.table_name = name
+            self._fail_create = fail_create
+
+        def create_table(self) -> None:
+            if self._fail_create:
+                raise PermissionError("Table-scoped SAS cannot create tables")
 
     class FakeTableServiceClient:
+        fail_table_create = False
+
         def __init__(self, endpoint: str, credential: Any = None) -> None:
             self.endpoint = endpoint
             self.credential = credential
@@ -57,6 +64,9 @@ def _install_fake_azure(monkeypatch: pytest.MonkeyPatch) -> dict[str, list[Any]]
 
         def create_table_if_not_exists(self, table_name: str) -> FakeTableClient:
             return FakeTableClient(table_name)
+
+        def get_table_client(self, table_name: str) -> FakeTableClient:
+            return FakeTableClient(table_name, fail_create=self.fail_table_create)
 
     class FakeContainerClient:
         def __init__(self, name: str) -> None:
@@ -203,3 +213,11 @@ def test_all_resolvers_support_entra_id_without_connection_string(monkeypatch: p
     assert len(calls["blob_entra"]) == 1
     assert calls["table_conn"] == []
     assert calls["blob_conn"] == []
+
+
+def test_reminder_and_inbox_tolerate_table_create_auth_error(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    _install_fake_azure(monkeypatch)
+    sys.modules["azure.data.tables"].TableServiceClient.fail_table_create = True
+    cfg = {"connection_string": "TableEndpoint=https://acct.table.core.windows.net;SharedAccessSignature=sv=2024"}
+    assert resolve_reminder_store("azure_table", cfg, tmp_path) is not None
+    assert resolve_inbox_store("azure_table", cfg, tmp_path) is not None

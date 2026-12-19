@@ -812,7 +812,11 @@ class AzureTableReminderStore:
             cfg=cfg,
             context="reminders.azure_table",
         )
-        self._table = svc.create_table_if_not_exists(table_name)
+        self._table = svc.get_table_client(table_name)
+        try:
+            self._table.create_table()
+        except Exception:
+            pass
         self._lock = threading.Lock()
         self._listeners: list[Callable[[], None]] = []
 
@@ -997,7 +1001,11 @@ class AzureTableInboxDocumentStore:
             cfg=cfg,
             context="inbox.azure_table",
         )
-        self._table = svc.create_table_if_not_exists(table_name)
+        self._table = svc.get_table_client(table_name)
+        try:
+            self._table.create_table()
+        except Exception:
+            pass
 
     def _entity(self, pk: str, doc_id: str, fields: dict[str, Any]) -> dict[str, Any]:
         from azure.data.tables import EdmType, EntityProperty
