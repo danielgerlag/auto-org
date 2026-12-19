@@ -4,6 +4,7 @@ using System.Text;
 using System.Text.Json;
 using AutoOrg.Core;
 using AutoOrg.Runtime;
+using AutoOrg.Sandbox.Daytona;
 using AutoOrg.Sandbox.E2B;
 using Xunit;
 
@@ -365,12 +366,15 @@ public sealed class E2BSandboxProviderTests
     }
 
     [Fact]
-    public async Task DaytonaFactoryStillSelectsGenericRemoteApiProvider()
+    public async Task RegisteredDaytonaBackendUsesTheDaytonaProvider()
     {
+        DaytonaSandboxProviders.Register();
+
         var context = new SandboxProviderContext(new SandboxBindingEntry("daytona"), null,
             new TestLeaseStore(), null, "node");
+        Assert.True(AgentSandboxFactory.IsRegistered(context.Binding.Backend));
         await using var provider = AgentSandboxFactory.Create(context);
-        Assert.IsType<RemoteApiSandboxProvider>(provider);
+        Assert.IsType<DaytonaSandboxProvider>(provider);
     }
 
     [Fact]
