@@ -45,6 +45,13 @@ backend = "k8s_agent_sandbox"
 namespace = "default"
 template = "gh-builder-sandbox"
 idle_ttl_minutes = 30
+# For in-cluster or local k3s/Colima runs where pods can reach the host egress proxy,
+# uncomment `proxy_host` (e.g. a ClusterIP Service DNS or host gateway IP such as 192.168.5.2)
+# and the `[[credentials]]` rules below to enable TLS-encrypted proxy-hop + transparent HTTPS
+# credential injection inside the K8s pod:
+# proxy_host = "192.168.5.2"
+proxy_tls = true
+proxy_tls_intercept = "credentials"
 
 [sandboxes.profiles.gh-builder]
 image = "python:3.12"
@@ -53,3 +60,18 @@ persist_user_toolchains = true
 cpu = 2.0
 memory_mb = 2048
 egress = "allow_all"
+allowed_hosts = ["github.com", "api.github.com", "pypi.org", "files.pythonhosted.org"]
+
+# [[sandboxes.profiles.gh-builder.credentials]]
+# name = "github"
+# hosts = ["github.com"]
+# header = "Authorization"
+# scheme = "Basic:x-access-token"
+# secret_env = "GITHUB_TOKEN"
+#
+# [[sandboxes.profiles.gh-builder.credentials]]
+# name = "github_api"
+# hosts = ["api.github.com"]
+# header = "Authorization"
+# scheme = "Bearer"
+# secret_env = "GITHUB_TOKEN"

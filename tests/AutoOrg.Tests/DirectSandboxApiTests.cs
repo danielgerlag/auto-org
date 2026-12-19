@@ -1588,6 +1588,649 @@ public sealed class DirectSandboxApiTests
         if (Directory.Exists(tmp)) Directory.Delete(tmp, recursive: true);
     }
 
+    [Fact]
+    public async Task CloudSandboxEgress_E2B_Daytona_NativeFirewall_ProxyTokens_And_TierErrors()
+    {
+        var capturedBodies = new ConcurrentQueue<JsonDocument>();
+        int nextStatusCode = 200;
+        string? nextErrorBody = null;
+
+        var cts = new CancellationTokenSource();
+        var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        int mockPort = ((IPEndPoint)listener.LocalEndpoint).Port;
+        var mockUrl = $"http://127.0.0.1:{mockPort}";
+
+        var srvTask = Task.Run(async () =>
+        {
+            while (!cts.IsCancellationRequested)
+            {
+                TcpClient tcp;
+                try { tcp = await listener.AcceptTcpClientAsync(cts.Token); }
+                catch { break; }
+                _ = Task.Run(async () =>
+                {
+                    using (tcp)
+                    await using (var s = tcp.GetStream())
+                    {
+                        var (method, target, _, body, _) = await ReadRawHttpRequestAsync(s, cts.Token);
+                        if (method == "POST" && target == "/sandboxes")
+                        {
+                            capturedBodies.Enqueue(JsonDocument.Parse(body));
+                            var st = Volatile.Read(ref nextStatusCode);
+                            var respBody = st >= 400
+                                ? (nextErrorBody ?? """{"message":"provider error"}""")
+                                : """{"id":"sbx-remote-1"}""";
+                            var bytes = Encoding.UTF8.GetBytes(respBody);
+                            var hdr = $"HTTP/1.1 {st} Status\r\nContent-Type: application/json\r\nContent-Length: {bytes.Length}\r\nConnection: close\r\n\r\n";
+                            await s.WriteAsync(Encoding.ASCII.GetBytes(hdr));
+                            await s.WriteAsync(bytes);
+                        }
+                        else
+                        {
+                            var hdr = "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                            await s.WriteAsync(Encoding.ASCII.GetBytes(hdr));
+                        }
+                        await s.FlushAsync();
+                    }
+                });
+            }
+        });
+
+        try
+        {
+            // 1. Daytona proxy_only with proxy_host + proxy_port (NO egress_enforced): passes validation, wires networkAllowList + outboundProxyUrl, keeps lease token
+            var e2bProxyProfile = new SandboxProfileEntry(
+                Name: "e2b-proxy",
+                Egress: "proxy_only",
+                AllowedHosts: ["example.com"],
+                Credentials: [new SandboxCredentialRuleEntry("github", ["api.github.com"], "Authorization", "Bearer", "TEST_E2B_GH_TOKEN")],
+                Env: new Dictionary<string, string> { ["TEST_E2B_GH_TOKEN"] = "ghp_secret_should_be_scrubbed" });
+
+            var e2bBinding = new SandboxBindingEntry(
+                Backend: "daytona",
+                Profiles: new Dictionary<string, SandboxProfileEntry> { ["e2b-proxy"] = e2bProxyProfile },
+                Options: new Dictionary<string, string>
+                {
+                    ["api_url"] = mockUrl,
+                    ["proxy_host"] = "203.0.113.10",
+                    ["proxy_port"] = "0"
+                });
+            await using (var mgr = AgentSandboxManager.TryCreate(e2bBinding, null, new InMemoryAgentThreadStore(), null, "node-e2b")!)
+            {
+                await mgr.AcquireAsync("E2bAgent", "t-1", e2bProxyProfile);
+                Assert.True(capturedBodies.TryDequeue(out var doc));
+                using (doc)
+                {
+                    Assert.Equal("203.0.113.10/32", doc.RootElement.GetProperty("networkAllowList").GetString());
+
+                    var env = doc.RootElement.GetProperty("env");
+                    var httpProxy = env.GetProperty("HTTP_PROXY").GetString()!;
+                    Assert.StartsWith("http://aorg:aorg_px_", httpProxy, StringComparison.Ordinal);
+                    Assert.Contains("@203.0.113.10:", httpProxy, StringComparison.Ordinal);
+                    Assert.Equal(httpProxy, doc.RootElement.GetProperty("outboundProxyUrl").GetString());
+                    Assert.StartsWith("http://203.0.113.10:", env.GetProperty("AORG_CRED_GATEWAY_GITHUB").GetString()!, StringComparison.Ordinal);
+                    Assert.Contains("203.0.113.10", env.GetProperty("NO_PROXY").GetString()!, StringComparison.Ordinal);
+                    Assert.False(env.TryGetProperty("TEST_E2B_GH_TOKEN", out _));
+                }
+            }
+
+            // 2. TLS proxy_public_url + DNS hostname resolution -> multiple /32 allow list + https:// proxy & gateway URLs with lease token
+            var e2bTlsBinding = new SandboxBindingEntry(
+                Backend: "daytona",
+                Profiles: new Dictionary<string, SandboxProfileEntry> { ["e2b-proxy"] = e2bProxyProfile },
+                Options: new Dictionary<string, string>
+                {
+                    ["api_url"] = mockUrl,
+                    ["proxy_public_url"] = "https://proxy.example.test"
+                });
+            await using (var mgr = AgentSandboxManager.TryCreate(e2bTlsBinding, null, new InMemoryAgentThreadStore(), null, "node-e2b-tls")!)
+            {
+                var remoteProvider = Assert.IsType<RemoteApiSandboxProvider>(mgr.Provider);
+                remoteProvider.ProxyHostResolver = (_, _) => Task.FromResult(new[]
+                {
+                    IPAddress.Parse("198.51.100.20"),
+                    IPAddress.Parse("198.51.100.10"),
+                    IPAddress.Loopback
+                });
+
+                await mgr.AcquireAsync("E2bTls", "t-2", e2bProxyProfile);
+                Assert.True(capturedBodies.TryDequeue(out var doc));
+                using (doc)
+                {
+                    Assert.Equal("198.51.100.10/32,198.51.100.20/32", doc.RootElement.GetProperty("networkAllowList").GetString());
+
+                    var env = doc.RootElement.GetProperty("env");
+                    var httpProxy = env.GetProperty("HTTP_PROXY").GetString()!;
+                    Assert.StartsWith("https://aorg:aorg_px_", httpProxy, StringComparison.Ordinal);
+                    Assert.EndsWith("@proxy.example.test", httpProxy, StringComparison.Ordinal);
+                    Assert.Equal(httpProxy, doc.RootElement.GetProperty("outboundProxyUrl").GetString());
+                    Assert.Equal("https://proxy.example.test/_aorg_gateway/github", env.GetProperty("AORG_CRED_GATEWAY_GITHUB").GetString());
+                    Assert.Contains("proxy.example.test", env.GetProperty("NO_PROXY").GetString()!, StringComparison.Ordinal);
+                }
+            }
+
+            // 3. deny_all never injects HTTP_PROXY even when external_proxy_url is set
+            var denyProfile = new SandboxProfileEntry(Name: "e2b-deny", Egress: "deny_all");
+            var e2bDenyBinding = new SandboxBindingEntry(
+                Backend: "daytona",
+                Profiles: new Dictionary<string, SandboxProfileEntry> { ["e2b-deny"] = denyProfile },
+                Options: new Dictionary<string, string>
+                {
+                    ["api_url"] = mockUrl,
+                    ["external_proxy_url"] = "http://203.0.113.99:3128"
+                });
+            await using (var mgr = AgentSandboxManager.TryCreate(e2bDenyBinding, null, new InMemoryAgentThreadStore(), null, "node-e2b-deny")!)
+            {
+                await mgr.AcquireAsync("E2bDeny", "t-3", denyProfile);
+                Assert.True(capturedBodies.TryDequeue(out var doc));
+                using (doc)
+                {
+                    Assert.True(doc.RootElement.GetProperty("networkBlockAll").GetBoolean());
+                    Assert.False(doc.RootElement.GetProperty("env").TryGetProperty("HTTP_PROXY", out _));
+                }
+            }
+
+            // 4. external_proxy_url paired with proxy_port preserves aorg:<token>@, routes gateway to external_proxy_url, and authenticates against the live SandboxEgressProxy (no 407)
+            using (var probeListener = new TcpListener(IPAddress.Loopback, 0))
+            {
+                probeListener.Start();
+                int freePort = ((IPEndPoint)probeListener.LocalEndpoint).Port;
+                probeListener.Stop();
+
+                var extBuiltInBinding = new SandboxBindingEntry(
+                    Backend: "daytona",
+                    Profiles: new Dictionary<string, SandboxProfileEntry> { ["e2b-proxy"] = e2bProxyProfile },
+                    Options: new Dictionary<string, string>
+                    {
+                        ["api_url"] = mockUrl,
+                        ["proxy_port"] = freePort.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                        ["external_proxy_url"] = $"http://203.0.113.44:{freePort}"
+                    });
+                await using var mgr = AgentSandboxManager.TryCreate(extBuiltInBinding, null, new InMemoryAgentThreadStore(), null, "node-ext-bi")!;
+                await mgr.AcquireAsync("ExtBuiltIn", "t-4", e2bProxyProfile);
+                Assert.True(capturedBodies.TryDequeue(out var doc));
+                using (doc)
+                {
+                    var env = doc.RootElement.GetProperty("env");
+                    var httpProxy = env.GetProperty("HTTP_PROXY").GetString()!;
+                    Assert.StartsWith("http://aorg:aorg_px_", httpProxy, StringComparison.Ordinal);
+                    Assert.EndsWith($"@203.0.113.44:{freePort}", httpProxy, StringComparison.Ordinal);
+                    Assert.Equal($"http://203.0.113.44:{freePort}/_aorg_gateway/github", env.GetProperty("AORG_CRED_GATEWAY_GITHUB").GetString());
+
+                    // Prove the preserved token authenticates against the live built-in SandboxEgressProxy (403 egress-deny for blocked host, NOT 407 auth failure)
+                    var proxyUri = new Uri(httpProxy);
+                    using var handler = new SocketsHttpHandler { Proxy = new WebProxy($"http://127.0.0.1:{freePort}") { Credentials = new NetworkCredential("aorg", proxyUri.UserInfo["aorg:".Length..]) }, UseProxy = true };
+                    using var proxiedClient = new HttpClient(handler);
+                    using var blockedResp = await proxiedClient.GetAsync("http://blocked.invalid/");
+                    Assert.Equal(HttpStatusCode.Forbidden, blockedResp.StatusCode);
+                }
+            }
+
+            // 4b. external_proxy_url with explicit userinfo preserves its own credentials verbatim
+            var authExtBinding = new SandboxBindingEntry(
+                Backend: "daytona",
+                Profiles: new Dictionary<string, SandboxProfileEntry> { ["e2b-proxy"] = e2bProxyProfile },
+                Options: new Dictionary<string, string>
+                {
+                    ["api_url"] = mockUrl,
+                    ["external_proxy_url"] = "http://corp:secret@203.0.113.66:3128"
+                });
+            await using (var mgr = AgentSandboxManager.TryCreate(authExtBinding, null, new InMemoryAgentThreadStore(), null, "node-auth-ext")!)
+            {
+                await mgr.AcquireAsync("AuthExt", "t-4b", e2bProxyProfile);
+                Assert.True(capturedBodies.TryDequeue(out var doc));
+                using (doc)
+                {
+                    Assert.Equal("http://corp:secret@203.0.113.66:3128", doc.RootElement.GetProperty("env").GetProperty("HTTP_PROXY").GetString());
+                    Assert.Equal("203.0.113.66/32", doc.RootElement.GetProperty("networkAllowList").GetString());
+                }
+            }
+
+            // 4c. Authenticated external_proxy_url + separate proxy_host with credentials includes both IPs in firewall allow-list
+            var dualHostBinding = new SandboxBindingEntry(
+                Backend: "daytona",
+                Profiles: new Dictionary<string, SandboxProfileEntry> { ["e2b-proxy"] = e2bProxyProfile },
+                Options: new Dictionary<string, string>
+                {
+                    ["api_url"] = mockUrl,
+                    ["external_proxy_url"] = "http://corp:secret@203.0.113.66:3128",
+                    ["proxy_host"] = "198.51.100.88"
+                });
+            await using (var mgr = AgentSandboxManager.TryCreate(dualHostBinding, null, new InMemoryAgentThreadStore(), null, "node-dual")!)
+            {
+                await mgr.AcquireAsync("DualHost", "t-4c", e2bProxyProfile);
+                Assert.True(capturedBodies.TryDequeue(out var doc));
+                using (doc)
+                    Assert.Equal("198.51.100.88/32,203.0.113.66/32", doc.RootElement.GetProperty("networkAllowList").GetString());
+            }
+
+            // 5. Standalone external_proxy_url (no proxy_host/proxy_port/proxy_public_url) on cloud backend keeps URL verbatim, omits unreachable 127.0.0.1 gateway, scrubs secret
+            var standaloneExtBinding = new SandboxBindingEntry(
+                Backend: "daytona",
+                Profiles: new Dictionary<string, SandboxProfileEntry> { ["e2b-proxy"] = e2bProxyProfile },
+                Options: new Dictionary<string, string>
+                {
+                    ["api_url"] = mockUrl,
+                    ["external_proxy_url"] = "http://203.0.113.55:3128"
+                });
+            await using (var mgr = AgentSandboxManager.TryCreate(standaloneExtBinding, null, new InMemoryAgentThreadStore(), null, "node-day-ext")!)
+            {
+                await mgr.AcquireAsync("DayExt", "t-5", e2bProxyProfile);
+                Assert.True(capturedBodies.TryDequeue(out var doc));
+                using (doc)
+                {
+                    var env = doc.RootElement.GetProperty("env");
+                    Assert.Equal("http://203.0.113.55:3128", env.GetProperty("HTTP_PROXY").GetString());
+                    Assert.False(env.TryGetProperty("AORG_CRED_GATEWAY_GITHUB", out _));
+                    Assert.False(env.TryGetProperty("TEST_E2B_GH_TOKEN", out _));
+                    Assert.Equal("http://203.0.113.55:3128", doc.RootElement.GetProperty("outboundProxyUrl").GetString());
+                    Assert.Equal("203.0.113.55/32", doc.RootElement.GetProperty("networkAllowList").GetString());
+                    Assert.False(doc.RootElement.TryGetProperty("networkBlockAll", out _));
+                }
+            }
+
+            // 6. Daytona deny_all wires networkBlockAll=true; Daytona proxy_only wires outboundProxyUrl (with lease token) + networkAllowList; Tier 1/2 rejection surfaces clear error
+            var daytonaDenyBinding = new SandboxBindingEntry(
+                Backend: "daytona",
+                Profiles: new Dictionary<string, SandboxProfileEntry> { ["deny"] = denyProfile },
+                Options: new Dictionary<string, string> { ["api_url"] = mockUrl });
+            await using (var mgr = AgentSandboxManager.TryCreate(daytonaDenyBinding, null, new InMemoryAgentThreadStore(), null, "node-day-deny")!)
+            {
+                await mgr.AcquireAsync("DayDeny", "t-6", denyProfile);
+                Assert.True(capturedBodies.TryDequeue(out var doc));
+                using (doc)
+                {
+                    Assert.True(doc.RootElement.GetProperty("networkBlockAll").GetBoolean());
+                    Assert.False(doc.RootElement.TryGetProperty("networkAllowList", out _));
+                    Assert.False(doc.RootElement.TryGetProperty("outboundProxyUrl", out _));
+                }
+            }
+
+            var daytonaProxyBinding = new SandboxBindingEntry(
+                Backend: "daytona",
+                Profiles: new Dictionary<string, SandboxProfileEntry> { ["e2b-proxy"] = e2bProxyProfile },
+                Options: new Dictionary<string, string>
+                {
+                    ["api_url"] = mockUrl,
+                    ["proxy_host"] = "203.0.113.77"
+                });
+            await using (var mgr = AgentSandboxManager.TryCreate(daytonaProxyBinding, null, new InMemoryAgentThreadStore(), null, "node-day-px")!)
+            {
+                await mgr.AcquireAsync("DayProxy", "t-7", e2bProxyProfile);
+                Assert.True(capturedBodies.TryDequeue(out var doc));
+                string? boundOutbound = null;
+                using (doc)
+                {
+                    Assert.Equal("203.0.113.77/32", doc.RootElement.GetProperty("networkAllowList").GetString());
+                    boundOutbound = doc.RootElement.GetProperty("outboundProxyUrl").GetString()!;
+                    Assert.StartsWith("http://aorg:aorg_px_", boundOutbound, StringComparison.Ordinal);
+                    Assert.Contains("@203.0.113.77:", boundOutbound, StringComparison.Ordinal);
+                    Assert.False(doc.RootElement.TryGetProperty("networkBlockAll", out _));
+                    Assert.False(doc.RootElement.TryGetProperty("domainAllowList", out _));
+                }
+
+                // Same-thread reacquisition must keep the existing live lease token active (no 407 revocation)
+                var reAcq = await mgr.AcquireAsync("DayProxy", "t-7", e2bProxyProfile);
+                Assert.False(reAcq.Created);
+                Assert.False(capturedBodies.TryDequeue(out _));
+                var boundTok = new Uri(boundOutbound!).UserInfo["aorg:".Length..];
+                using (var handler = new SocketsHttpHandler { Proxy = new WebProxy($"http://127.0.0.1:{mgr.EgressProxy!.Port}") { Credentials = new NetworkCredential("aorg", boundTok) }, UseProxy = true })
+                using (var proxiedClient = new HttpClient(handler))
+                using (var resp = await proxiedClient.GetAsync("http://blocked.invalid/"))
+                    Assert.Equal(HttpStatusCode.Forbidden, resp.StatusCode);
+
+                // Reacquiring with a different profile/network policy or narrower allowed_hosts must fail closed
+                var changedProfile = e2bProxyProfile with { Egress = "deny_all" };
+                await Assert.ThrowsAsync<SandboxException>(() => mgr.AcquireAsync("DayProxy", "t-7", changedProfile));
+                var narrowedProfile = e2bProxyProfile with { AllowedHosts = [] };
+                await Assert.ThrowsAsync<SandboxException>(() => mgr.AcquireAsync("DayProxy", "t-7", narrowedProfile));
+
+                // After RevokeActiveIdentity, reacquiring the bound Daytona sandbox must fail closed (not return revoked hooks)
+                Assert.True(mgr.Provider.RevokeActiveIdentity("DayProxy", "t-7"));
+                await Assert.ThrowsAsync<SandboxException>(() => mgr.AcquireAsync("DayProxy", "t-7", e2bProxyProfile));
+
+                // Simulate Daytona Tier 1/2 rejecting sandbox-level network override
+                Volatile.Write(ref nextStatusCode, 403);
+                nextErrorBody = """{"message":"Network access is restricted and cannot be overridden at the sandbox level."}""";
+                var tierEx = await Assert.ThrowsAsync<SandboxException>(() => mgr.AcquireAsync("DayProxy", "t-7-tier", e2bProxyProfile));
+                Assert.Equal(SandboxErrorCode.ProviderError, tierEx.Code);
+                Assert.Contains("Network access is restricted and cannot be overridden at the sandbox level.", tierEx.Message);
+                Assert.Contains("Tier 3/4", tierEx.Message);
+                Assert.DoesNotContain("aorg_px_", tierEx.Message);
+                Volatile.Write(ref nextStatusCode, 200);
+                nextErrorBody = null;
+            }
+
+            // 7. Validation rejects missing or loopback proxy_host for e2b/daytona proxy_only, and keeps aca_sandbox/k8s_agent_sandbox fail-closed
+            var noHostE2b = new SandboxBindingEntry("e2b", Options: new Dictionary<string, string> { ["api_url"] = mockUrl });
+            Assert.Throws<SandboxException>(() => CloudSandboxHelpers.ValidateCloudEgressPolicy("e2b", noHostE2b, e2bProxyProfile));
+
+            var loopbackDaytona = new SandboxBindingEntry("daytona", Options: new Dictionary<string, string> { ["proxy_host"] = "127.0.0.1" });
+            var lbEx = Assert.Throws<SandboxException>(() => CloudSandboxHelpers.ValidateCloudEgressPolicy("daytona", loopbackDaytona, e2bProxyProfile));
+            Assert.Contains("loopback", lbEx.Message, StringComparison.OrdinalIgnoreCase);
+
+            var k8sBinding = new SandboxBindingEntry("k8s_agent_sandbox", Options: new Dictionary<string, string> { ["proxy_host"] = "203.0.113.10" });
+            Assert.Throws<SandboxException>(() => CloudSandboxHelpers.ValidateCloudEgressPolicy("k8s_agent_sandbox", k8sBinding, e2bProxyProfile));
+        }
+        finally
+        {
+            cts.Cancel();
+            listener.Stop();
+            try { await srvTask; } catch { }
+            while (capturedBodies.TryDequeue(out var d)) d.Dispose();
+        }
+    }
+
+    [Fact]
+    public async Task EgressProxy_ProxyHopTls_And_CaTlsIntercept_SniHostValidation_And_SharedCa()
+    {
+        var auditEvents = new ConcurrentQueue<SandboxAuditEvent>();
+        var observedUpstreamHeaders = new ConcurrentQueue<(string Method, string Uri, string? Auth, string Body)>();
+        var stubHandler = new StubHttpHandler(async req =>
+        {
+            var body = req.Content is not null ? await req.Content.ReadAsStringAsync() : "";
+            var auth = req.Headers.Authorization?.ToString();
+            observedUpstreamHeaders.Enqueue((req.Method.Method, req.RequestUri?.ToString() ?? "", auth, body));
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent($"ok:{req.Method}:{req.RequestUri?.AbsolutePath}:{body}", Encoding.UTF8, "text/plain")
+            };
+        });
+
+        var secretEnv = "AORG_TEST_TLS_MITM_SECRET";
+        Environment.SetEnvironmentVariable(secretEnv, "tok_super_secret_tls_42");
+        var tmp = Path.Combine(Path.GetTempPath(), $"aorg-px-tls-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tmp);
+        try
+        {
+            var profile = new SandboxProfileEntry(
+                Name: "tls-mitm",
+                Egress: "proxy_only",
+                AllowedHosts: ["api.upstream.test", "plain.upstream.test"],
+                Credentials:
+                [
+                    new SandboxCredentialRuleEntry("upstream_api", ["api.upstream.test"], "Authorization", "Bearer", secretEnv)
+                ]);
+
+            // 1. Proxy-hop TLS + CA-backed CONNECT interception (credentials mode) with nested TLS-in-TLS
+            await using var proxy = new SandboxEgressProxy(
+                IPAddress.Loopback,
+                port: 0,
+                onAudit: ev => auditEvents.Enqueue(ev),
+                upstreamHandler: stubHandler,
+                proxyTls: true,
+                tlsIntercept: ProxyTlsInterceptMode.Credentials);
+
+            Assert.True(proxy.ProxyTlsEnabled);
+            Assert.Equal(ProxyTlsInterceptMode.Credentials, proxy.TlsInterceptMode);
+            Assert.False(string.IsNullOrWhiteSpace(proxy.CaCertificatePem));
+
+            var token = proxy.RegisterLease("TlsAgent", "t-tls", profile);
+            Assert.StartsWith("https://aorg:", proxy.BuildProxyUrl(token, "127.0.0.1"), StringComparison.Ordinal);
+            Assert.StartsWith("https://127.0.0.1:", proxy.BuildGatewayUrl("upstream_api", "127.0.0.1"), StringComparison.Ordinal);
+
+            using var caCert = System.Security.Cryptography.X509Certificates.X509Certificate2.CreateFromPem(proxy.CaCertificatePem!);
+            bool ValidateWithProxyCa(System.Security.Cryptography.X509Certificates.X509Certificate? cert)
+            {
+                if (cert is null) return false;
+                using var cert2 = new System.Security.Cryptography.X509Certificates.X509Certificate2(cert);
+                using var chain = new System.Security.Cryptography.X509Certificates.X509Chain();
+                chain.ChainPolicy.TrustMode = System.Security.Cryptography.X509Certificates.X509ChainTrustMode.CustomRootTrust;
+                chain.ChainPolicy.CustomTrustStore.Add(caCert);
+                chain.ChainPolicy.RevocationMode = System.Security.Cryptography.X509Certificates.X509RevocationMode.NoCheck;
+                return chain.Build(cert2);
+            }
+
+            // 1a. Proxy-hop TLS: HTTPS Credential Gateway request verified strictly against proxy CA
+            using (var gwHandler = new SocketsHttpHandler
+            {
+                SslOptions = { RemoteCertificateValidationCallback = (_, cert, _, _) => ValidateWithProxyCa(cert) }
+            })
+            using (var gwClient = new HttpClient(gwHandler))
+            using (var gwReq = new HttpRequestMessage(HttpMethod.Get, proxy.BuildGatewayUrl("upstream_api", "127.0.0.1") + "/v1/me"))
+            {
+                gwReq.Headers.TryAddWithoutValidation("X-Aorg-Proxy-Token", token);
+                using var gwResp = await gwClient.SendAsync(gwReq);
+                Assert.Equal(HttpStatusCode.OK, gwResp.StatusCode);
+                Assert.Equal("ok:GET:/v1/me:", await gwResp.Content.ReadAsStringAsync());
+                Assert.True(observedUpstreamHeaders.TryDequeue(out var up));
+                Assert.Equal("https://api.upstream.test/v1/me", up.Uri);
+                Assert.Equal("Bearer tok_super_secret_tls_42", up.Auth);
+            }
+
+            // 1b. Nested TLS-in-TLS: HTTPS proxy -> CONNECT api.upstream.test:443 -> inner TLS -> chunked POST -> transparent credential injection
+            var basic = Convert.ToBase64String(Encoding.UTF8.GetBytes($"aorg:{token}"));
+            using (var tcp = new TcpClient())
+            {
+                await tcp.ConnectAsync(IPAddress.Loopback, proxy.Port);
+                await using var outerSsl = new System.Net.Security.SslStream(tcp.GetStream(), false, (_, cert, _, _) => ValidateWithProxyCa(cert));
+                await outerSsl.AuthenticateAsClientAsync("127.0.0.1");
+
+                var connectHead = $"CONNECT api.upstream.test:443 HTTP/1.1\r\nHost: api.upstream.test:443\r\nProxy-Authorization: Basic {basic}\r\n\r\n";
+                await outerSsl.WriteAsync(Encoding.ASCII.GetBytes(connectHead));
+                await outerSsl.FlushAsync();
+
+                var respBuf = new byte[512];
+                var readN = await outerSsl.ReadAsync(respBuf);
+                Assert.StartsWith("HTTP/1.1 200", Encoding.ASCII.GetString(respBuf, 0, readN));
+
+                await using var innerSsl = new System.Net.Security.SslStream(outerSsl, true, (_, cert, _, _) => ValidateWithProxyCa(cert));
+                await innerSsl.AuthenticateAsClientAsync("api.upstream.test");
+
+                var innerReq = "POST /v1/chunked HTTP/1.1\r\nHost: api.upstream.test\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n-world\r\n0\r\n\r\n";
+                await innerSsl.WriteAsync(Encoding.ASCII.GetBytes(innerReq));
+                await innerSsl.FlushAsync();
+
+                using var ms = new MemoryStream();
+                await innerSsl.CopyToAsync(ms);
+                var rawResp = Encoding.UTF8.GetString(ms.ToArray());
+                Assert.StartsWith("HTTP/1.1 200", rawResp);
+                Assert.Contains("ok:POST:/v1/chunked:hello-world", rawResp);
+
+                Assert.True(observedUpstreamHeaders.TryDequeue(out var up));
+                Assert.Equal("https://api.upstream.test/v1/chunked", up.Uri);
+                Assert.Equal("Bearer tok_super_secret_tls_42", up.Auth);
+                Assert.Equal("hello-world", up.Body);
+                Assert.Contains(auditEvents, e => e.Kind == "egress_allow"
+                    && e.Attributes?.GetValueOrDefault("tls_intercept") == "true"
+                    && e.Attributes?.GetValueOrDefault("credential") == "upstream_api");
+            }
+
+            // 1c. SNI mismatch inside intercepted CONNECT must fail TLS handshake and emit egress_deny
+            using (var tcp = new TcpClient())
+            {
+                await tcp.ConnectAsync(IPAddress.Loopback, proxy.Port);
+                await using var outerSsl = new System.Net.Security.SslStream(tcp.GetStream(), false, (_, cert, _, _) => ValidateWithProxyCa(cert));
+                await outerSsl.AuthenticateAsClientAsync("127.0.0.1");
+                var connectHead = $"CONNECT api.upstream.test:443 HTTP/1.1\r\nHost: api.upstream.test:443\r\nProxy-Authorization: Basic {basic}\r\n\r\n";
+                await outerSsl.WriteAsync(Encoding.ASCII.GetBytes(connectHead));
+                await outerSsl.FlushAsync();
+                var respBuf = new byte[512];
+                _ = await outerSsl.ReadAsync(respBuf);
+
+                await using var innerSsl = new System.Net.Security.SslStream(outerSsl, true, (_, _, _, _) => true);
+                await Assert.ThrowsAnyAsync<Exception>(() => innerSsl.AuthenticateAsClientAsync("evil.attacker.test"));
+                Assert.Contains(auditEvents, e => e.Kind == "egress_deny" && e.Summary.Contains("SNI mismatch", StringComparison.OrdinalIgnoreCase));
+            }
+
+            // 1d. Host header mismatch inside intercepted CONNECT must return 403 and emit egress_deny
+            using (var tcp = new TcpClient())
+            {
+                await tcp.ConnectAsync(IPAddress.Loopback, proxy.Port);
+                await using var outerSsl = new System.Net.Security.SslStream(tcp.GetStream(), false, (_, cert, _, _) => ValidateWithProxyCa(cert));
+                await outerSsl.AuthenticateAsClientAsync("127.0.0.1");
+                var connectHead = $"CONNECT api.upstream.test:443 HTTP/1.1\r\nHost: api.upstream.test:443\r\nProxy-Authorization: Basic {basic}\r\n\r\n";
+                await outerSsl.WriteAsync(Encoding.ASCII.GetBytes(connectHead));
+                await outerSsl.FlushAsync();
+                var respBuf = new byte[512];
+                _ = await outerSsl.ReadAsync(respBuf);
+
+                await using var innerSsl = new System.Net.Security.SslStream(outerSsl, true, (_, cert, _, _) => ValidateWithProxyCa(cert));
+                await innerSsl.AuthenticateAsClientAsync("api.upstream.test");
+                await innerSsl.WriteAsync(Encoding.ASCII.GetBytes("GET /steal HTTP/1.1\r\nHost: evil.attacker.test\r\n\r\n"));
+                await innerSsl.FlushAsync();
+                using var ms = new MemoryStream();
+                await innerSsl.CopyToAsync(ms);
+                var rawResp = Encoding.UTF8.GetString(ms.ToArray());
+                Assert.StartsWith("HTTP/1.1 403", rawResp);
+                Assert.Contains(auditEvents, e => e.Kind == "egress_deny" && e.Summary.Contains("Host header mismatch", StringComparison.OrdinalIgnoreCase));
+            }
+
+            // 1e. Plaintext http:// downgrade and port mismatch inside intercepted HTTPS CONNECT must return 403
+            foreach (var badInnerReq in new[]
+            {
+                "GET http://api.upstream.test/v1/downgrade HTTP/1.1\r\nHost: api.upstream.test\r\n\r\n",
+                "GET https://api.upstream.test:8443/v1/port HTTP/1.1\r\nHost: api.upstream.test\r\n\r\n",
+                "GET /v1/hostport HTTP/1.1\r\nHost: api.upstream.test:8443\r\n\r\n"
+            })
+            {
+                using var tcp = new TcpClient();
+                await tcp.ConnectAsync(IPAddress.Loopback, proxy.Port);
+                await using var outerSsl = new System.Net.Security.SslStream(tcp.GetStream(), false, (_, cert, _, _) => ValidateWithProxyCa(cert));
+                await outerSsl.AuthenticateAsClientAsync("127.0.0.1");
+                var connectHead = $"CONNECT api.upstream.test:443 HTTP/1.1\r\nHost: api.upstream.test:443\r\nProxy-Authorization: Basic {basic}\r\n\r\n";
+                await outerSsl.WriteAsync(Encoding.ASCII.GetBytes(connectHead));
+                await outerSsl.FlushAsync();
+                _ = await outerSsl.ReadAsync(new byte[512]);
+
+                await using var innerSsl = new System.Net.Security.SslStream(outerSsl, true, (_, cert, _, _) => ValidateWithProxyCa(cert));
+                await innerSsl.AuthenticateAsClientAsync("api.upstream.test");
+                await innerSsl.WriteAsync(Encoding.ASCII.GetBytes(badInnerReq));
+                await innerSsl.FlushAsync();
+                using var ms = new MemoryStream();
+                await innerSsl.CopyToAsync(ms);
+                Assert.StartsWith("HTTP/1.1 403", Encoding.UTF8.GetString(ms.ToArray()));
+            }
+
+            // 1f. SAN/config injection authority rejected at CONNECT parsing, and unauthenticated Expect: 100-continue gets 407 without 100 Continue
+            Assert.False(SandboxEgressProxy.TryParseConnectAuthority("a.com,DNS:victim.com:443", out _, out _));
+            using (var tcp = new TcpClient())
+            {
+                await tcp.ConnectAsync(IPAddress.Loopback, proxy.Port);
+                await using var outerSsl = new System.Net.Security.SslStream(tcp.GetStream(), false, (_, cert, _, _) => ValidateWithProxyCa(cert));
+                await outerSsl.AuthenticateAsClientAsync("127.0.0.1");
+                await outerSsl.WriteAsync(Encoding.ASCII.GetBytes("POST http://api.upstream.test/upload HTTP/1.1\r\nHost: api.upstream.test\r\nExpect: 100-continue\r\nContent-Length: 5\r\n\r\n"));
+                await outerSsl.FlushAsync();
+                using var ms = new MemoryStream();
+                await outerSsl.CopyToAsync(ms);
+                var rawResp = Encoding.UTF8.GetString(ms.ToArray());
+                Assert.StartsWith("HTTP/1.1 407", rawResp);
+                Assert.DoesNotContain("100 Continue", rawResp, StringComparison.OrdinalIgnoreCase);
+            }
+
+            // 1g. proxy_public_url must not inject unauthenticated HTTP_PROXY into allow_all non-credentialed profiles; aca_sandbox + proxy_tls fails closed
+            var allowAllProfile = new SandboxProfileEntry("open", Egress: "allow_all");
+            var pubUrlBinding = new SandboxBindingEntry("e2b", Options: new Dictionary<string, string> { ["proxy_public_url"] = "https://proxy.example.test" });
+            Assert.Null(CloudSandboxHelpers.ResolveEffectiveExternalProxyUrl(pubUrlBinding, allowAllProfile, hooks: null));
+
+            var acaTlsBinding = new SandboxBindingEntry("aca_sandbox",
+                Profiles: new Dictionary<string, SandboxProfileEntry> { ["tls-mitm"] = profile },
+                Options: new Dictionary<string, string>
+                {
+                    ["endpoint"] = "http://127.0.0.1:9",
+                    ["egress_enforced"] = "true",
+                    ["proxy_tls"] = "true"
+                });
+            await using (var acaTlsMgr = AgentSandboxManager.TryCreate(acaTlsBinding, tmp, new InMemoryAgentThreadStore(), null, "node-aca-tls")!)
+            {
+                var acaEx = await Assert.ThrowsAsync<SandboxException>(() => acaTlsMgr.AcquireAsync("AcaTls", "t-aca-tls", profile));
+                Assert.Equal(SandboxErrorCode.ProviderError, acaEx.Code);
+                Assert.Contains("aca_sandbox", acaEx.Message, StringComparison.OrdinalIgnoreCase);
+            }
+
+            // 1h. Non-CA cert (missing BasicConstraints) rejected by LoadFromPemFiles
+            using (var leafKey = System.Security.Cryptography.ECDsa.Create(System.Security.Cryptography.ECCurve.NamedCurves.nistP256))
+            {
+                var leafReq = new System.Security.Cryptography.X509Certificates.CertificateRequest("CN=Not A CA", leafKey, System.Security.Cryptography.HashAlgorithmName.SHA256);
+                using var nonCa = leafReq.CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes(-5), DateTimeOffset.UtcNow.AddDays(1));
+                var nonCaCertPath = Path.Combine(tmp, "non-ca.pem");
+                var nonCaKeyPath = Path.Combine(tmp, "non-ca-key.pem");
+                await File.WriteAllTextAsync(nonCaCertPath, nonCa.ExportCertificatePem());
+                await File.WriteAllTextAsync(nonCaKeyPath, leafKey.ExportPkcs8PrivateKeyPem());
+                Assert.Throws<SandboxException>(() => ProxyCertificateAuthority.LoadFromPemFiles(nonCaCertPath, nonCaKeyPath));
+            }
+
+            // 1i. RSA shared CA with NotBefore == UtcNow (not backdated) can still mint ECDSA leaf certs cleanly
+            using (var rsaCaKey = System.Security.Cryptography.RSA.Create(2048))
+            {
+                var rsaCaReq = new System.Security.Cryptography.X509Certificates.CertificateRequest(
+                    "CN=RSA Shared Egress CA", rsaCaKey, System.Security.Cryptography.HashAlgorithmName.SHA256, System.Security.Cryptography.RSASignaturePadding.Pkcs1);
+                rsaCaReq.CertificateExtensions.Add(new System.Security.Cryptography.X509Certificates.X509BasicConstraintsExtension(true, true, 0, true));
+                rsaCaReq.CertificateExtensions.Add(new System.Security.Cryptography.X509Certificates.X509KeyUsageExtension(
+                    System.Security.Cryptography.X509Certificates.X509KeyUsageFlags.KeyCertSign | System.Security.Cryptography.X509Certificates.X509KeyUsageFlags.CrlSign, true));
+                var nowUtc = DateTimeOffset.UtcNow;
+                using var rsaCaCert = rsaCaReq.CreateSelfSigned(nowUtc, nowUtc.AddDays(5));
+                var rsaCertPath = Path.Combine(tmp, "rsa-ca.pem");
+                var rsaKeyPath = Path.Combine(tmp, "rsa-ca-key.pem");
+                await File.WriteAllTextAsync(rsaCertPath, rsaCaCert.ExportCertificatePem());
+                await File.WriteAllTextAsync(rsaKeyPath, rsaCaKey.ExportPkcs8PrivateKeyPem());
+                using var rsaCa = ProxyCertificateAuthority.LoadFromPemFiles(rsaCertPath, rsaKeyPath);
+                using var leaf = rsaCa.GetOrCreateServerCertificate("api.rsa-test.example");
+                Assert.True(leaf.HasPrivateKey);
+                Assert.True(leaf.NotBefore.ToUniversalTime() >= rsaCaCert.NotBefore.ToUniversalTime().AddSeconds(-1));
+            }
+
+            // 2. Shared pre-provisioned CA loaded via proxy_ca_cert + proxy_ca_key across two AgentSandboxManagers, and unpaired config fails closed
+            using var sharedKey = System.Security.Cryptography.ECDsa.Create(System.Security.Cryptography.ECCurve.NamedCurves.nistP256);
+            var caReq = new System.Security.Cryptography.X509Certificates.CertificateRequest(
+                "CN=Shared Org Egress CA", sharedKey, System.Security.Cryptography.HashAlgorithmName.SHA256);
+            caReq.CertificateExtensions.Add(new System.Security.Cryptography.X509Certificates.X509BasicConstraintsExtension(true, true, 0, true));
+            caReq.CertificateExtensions.Add(new System.Security.Cryptography.X509Certificates.X509KeyUsageExtension(
+                System.Security.Cryptography.X509Certificates.X509KeyUsageFlags.KeyCertSign | System.Security.Cryptography.X509Certificates.X509KeyUsageFlags.CrlSign, true));
+            using var sharedCaCert = caReq.CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes(-5), DateTimeOffset.UtcNow.AddDays(5));
+            var caCertPath = Path.Combine(tmp, "shared-ca.pem");
+            var caKeyPath = Path.Combine(tmp, "shared-ca-key.pem");
+            await File.WriteAllTextAsync(caCertPath, sharedCaCert.ExportCertificatePem());
+            await File.WriteAllTextAsync(caKeyPath, sharedKey.ExportPkcs8PrivateKeyPem());
+
+            var sharedBinding = new SandboxBindingEntry(
+                Backend: "local_dir",
+                RootDir: tmp,
+                Profiles: new Dictionary<string, SandboxProfileEntry> { ["tls-mitm"] = profile },
+                Options: new Dictionary<string, string>
+                {
+                    ["trust_local_exec"] = "true",
+                    ["proxy_tls"] = "true",
+                    ["proxy_tls_intercept"] = "credentials",
+                    ["proxy_ca_cert"] = caCertPath,
+                    ["proxy_ca_key"] = caKeyPath
+                });
+            await using var mgr1 = AgentSandboxManager.TryCreate(sharedBinding, tmp, new InMemoryAgentThreadStore(), null, "node-1")!;
+            await using var mgr2 = AgentSandboxManager.TryCreate(sharedBinding, tmp, new InMemoryAgentThreadStore(), null, "node-2")!;
+            await mgr1.AcquireAsync("A", "t1", profile);
+            await mgr2.AcquireAsync("A", "t2", profile);
+            Assert.NotNull(mgr1.EgressProxy?.CaCertificatePem);
+            Assert.Equal(mgr1.EgressProxy!.CaCertificatePem, mgr2.EgressProxy!.CaCertificatePem);
+
+            var unpairedBinding = new SandboxBindingEntry(
+                Backend: "local_dir",
+                RootDir: tmp,
+                Profiles: new Dictionary<string, SandboxProfileEntry> { ["tls-mitm"] = profile },
+                Options: new Dictionary<string, string>
+                {
+                    ["trust_local_exec"] = "true",
+                    ["proxy_tls"] = "true",
+                    ["proxy_ca_cert"] = caCertPath
+                });
+            await using var badMgr = AgentSandboxManager.TryCreate(unpairedBinding, tmp, new InMemoryAgentThreadStore(), null, "node-bad")!;
+            var badEx = await Assert.ThrowsAsync<SandboxException>(() => badMgr.AcquireAsync("A", "t-bad", profile));
+            Assert.Equal(SandboxErrorCode.ProviderError, badEx.Code);
+            Assert.Contains("proxy_ca_key", badEx.Message);
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable(secretEnv, null);
+            if (Directory.Exists(tmp)) Directory.Delete(tmp, recursive: true);
+        }
+    }
+
+    private sealed class StubHttpHandler(Func<HttpRequestMessage, Task<HttpResponseMessage>> handler) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+            => handler(request);
+    }
+
     private static async Task<(string Method, string Target, Dictionary<string, string> Headers, string Body, byte[] Leftover)> ReadRawHttpRequestAsync(Stream stream, CancellationToken ct)
     {
         var buf = new List<byte>(1024);

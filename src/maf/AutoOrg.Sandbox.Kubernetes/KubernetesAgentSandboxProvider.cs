@@ -318,6 +318,15 @@ public sealed class KubernetesAgentSandboxProvider : IAgentSandboxProvider
                 Metadata: meta);
 
             var sbx = new K8sSandbox(this, _ctx, profile, resolvedNamespace, claimName, resolvedPodName, endpointBase, readOnlySet, lease, hooks);
+            bool ranInternalSetup = false;
+            if (!string.IsNullOrWhiteSpace(hooks?.ProxyCaCertificatePem))
+            {
+                var caRes = await sbx.ExecAsync(new SandboxExecRequest(CloudSandboxHelpers.BuildProvisionProxyCaCmd(hooks.ProxyCaCertificatePem)), ct).ConfigureAwait(false);
+                if (caRes.ExitCode != 0)
+                    throw new SandboxException(SandboxErrorCode.ProviderError,
+                        $"Failed to provision proxy CA bundle in K8s sandbox pod '{resolvedPodName}': {caRes.Stderr}");
+                ranInternalSetup = true;
+            }
             bool hydrated = false;
             if (claimCreated && existing is not null && !string.IsNullOrWhiteSpace(existing.WorkspaceArchiveFileId) && _ctx.FileStore is not null)
             {
@@ -347,7 +356,7 @@ public sealed class KubernetesAgentSandboxProvider : IAgentSandboxProvider
                     await CloudSandboxHelpers.ApplySeedFilesAsync(sbx, _ctx, profile, readOnlySet, ct).ConfigureAwait(false);
                 }
             }
-            if (hydrated || created || claimCreated)
+            if (ranInternalSetup || hydrated || created || claimCreated)
                 sbx.ResetLastExecUtc();
 
             if (readOnlySet.Count > 0)

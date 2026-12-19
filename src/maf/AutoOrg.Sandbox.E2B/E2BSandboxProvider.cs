@@ -43,6 +43,7 @@ public sealed class E2BSandboxProvider : IAgentSandboxProvider
 
     public string BackendName => "e2b";
     public string BackendDescription => $"e2b ({_apiUrl})";
+    internal Func<string, CancellationToken, Task<IPAddress[]>>? ProxyHostResolver { get; set; }
 
     public E2BSandboxProvider(SandboxProviderContext ctx)
         : this(ctx, new HttpClient { Timeout = Timeout.InfiniteTimeSpan }, ownsHttp: true)
@@ -84,8 +85,24 @@ public sealed class E2BSandboxProvider : IAgentSandboxProvider
             throw new SandboxException(SandboxErrorCode.ProviderError,
                 "E2B requires an API key in [sandboxes].api_key or E2B_API_KEY.");
 
-        var network = BuildNetworkPolicy(profile, _ctx.Binding);
+        var network = await BuildNetworkPolicyAsync(profile, _ctx.Binding, ct).ConfigureAwait(false);
         var existing = await _ctx.LeaseStore.LoadAsync(agentName, threadKey, ct).ConfigureAwait(false);
+        var profileHash = SandboxConventions.ComputeProfileHash(profile, _ctx.BaseDirectory);
+        var requestedEgress = profile.Egress.Trim().ToLowerInvariant();
+        string? networkPolicyHash = requestedEgress is "deny_all" or "proxy_only"
+            ? CloudSandboxHelpers.ComputeNetworkPolicyHash(BackendName, requestedEgress, network.AllowOut, network.DenyOut)
+            : null;
+        if (existing is not null && requestedEgress is "deny_all" or "proxy_only")
+        {
+            var storedNetHash = existing.Metadata?.GetValueOrDefault("networkPolicyHash");
+            if (!string.Equals(existing.ProfileHash, profileHash, StringComparison.Ordinal)
+                || !string.Equals(storedNetHash, networkPolicyHash, StringComparison.Ordinal))
+            {
+                throw new SandboxException(SandboxErrorCode.ProviderError,
+                    $"Existing E2B sandbox '{existing.SandboxId}' does not match the requested profile/network policy under egress='{requestedEgress}'. " +
+                    "Destroy the existing sandbox lease before re-acquiring with the updated egress policy.");
+            }
+        }
         if (existing is null && string.IsNullOrWhiteSpace(profile.Image))
             throw new SandboxException(SandboxErrorCode.ProviderError,
                 $"E2B profile '{profile.Name}' requires image to name its E2B templateID.");
@@ -141,6 +158,8 @@ public sealed class E2BSandboxProvider : IAgentSandboxProvider
             var metadata = existing?.Metadata is null
                 ? new Dictionary<string, string>(StringComparer.Ordinal)
                 : new Dictionary<string, string>(existing.Metadata, StringComparer.Ordinal);
+            if (!string.IsNullOrWhiteSpace(networkPolicyHash))
+                metadata["networkPolicyHash"] = networkPolicyHash;
             var lease = new SandboxLeaseRef(
                 SchemaVersion: 1,
                 AgentName: agentName,
@@ -163,6 +182,15 @@ public sealed class E2BSandboxProvider : IAgentSandboxProvider
             var sandbox = new E2BSandbox(this, _ctx, profile, readOnlySet, lease, hooks, accessToken);
 
             await sandbox.EnsureWorkdirAsync(ct).ConfigureAwait(false);
+            if (!string.IsNullOrWhiteSpace(hooks?.ProxyCaCertificatePem))
+            {
+                var caRes = await sandbox.ExecAsync(
+                    new SandboxExecRequest(CloudSandboxHelpers.BuildProvisionProxyCaCmd(hooks.ProxyCaCertificatePem)),
+                    ct).ConfigureAwait(false);
+                if (caRes.ExitCode != 0)
+                    throw new SandboxException(SandboxErrorCode.ProviderError,
+                        $"Failed to provision proxy CA bundle in E2B sandbox '{sandboxId}': {caRes.Stderr}");
+            }
             if (created && profile.SeedFiles is { Count: > 0 })
             {
                 await CloudSandboxHelpers.ApplySeedFilesAsync(sandbox, _ctx, profile, readOnlySet, ct)
@@ -210,7 +238,10 @@ public sealed class E2BSandboxProvider : IAgentSandboxProvider
 
     private static string Key(string agentName, string threadKey) => $"{agentName}::{threadKey}";
 
-    private static E2BNetworkPolicy BuildNetworkPolicy(SandboxProfileEntry profile, SandboxBindingEntry binding)
+    private async Task<E2BNetworkPolicy> BuildNetworkPolicyAsync(
+        SandboxProfileEntry profile,
+        SandboxBindingEntry binding,
+        CancellationToken ct)
     {
         var egress = profile.Egress.Trim().ToLowerInvariant();
         if (egress == "allow_all")
@@ -221,6 +252,17 @@ public sealed class E2BSandboxProvider : IAgentSandboxProvider
             throw new SandboxException(SandboxErrorCode.ProviderError,
                 $"E2B cannot map profile egress policy '{profile.Egress}'.");
 
+        var firewallHosts = CloudSandboxHelpers.GetConfiguredCloudFirewallHosts(binding, profile);
+        if (firewallHosts.Count > 0)
+        {
+            var cidrs = await CloudSandboxHelpers.ResolveProxyIpv4CidrsForHostsAsync(
+                firewallHosts, BackendName, maxEntries: null, ProxyHostResolver, ct).ConfigureAwait(false);
+            return new E2BNetworkPolicy(
+                false,
+                cidrs.ToArray(),
+                [DenyAllIpv4, DenyAllIpv6]);
+        }
+
         var allowed = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         if (profile.AllowedHosts is { Count: > 0 })
             foreach (var host in profile.AllowedHosts)
@@ -230,19 +272,9 @@ public sealed class E2BSandboxProvider : IAgentSandboxProvider
                 foreach (var host in credential.Hosts)
                     allowed.Add(ToE2BHostRule(host));
 
-        if (binding.Options?.GetValueOrDefault("external_proxy_url") is { Length: > 0 } proxyUrl)
-        {
-            if (!Uri.TryCreate(proxyUrl, UriKind.Absolute, out var proxy)
-                || proxy.Scheme is not ("http" or "https")
-                || (proxy.IsDefaultPort is false))
-                throw new SandboxException(SandboxErrorCode.ProviderError,
-                    "E2B network allowOut cannot exactly represent external_proxy_url with an invalid URL or non-default port.");
-            allowed.Add(ToE2BHostRule(proxy.Host));
-        }
-
         if (allowed.Count == 0)
             throw new SandboxException(SandboxErrorCode.ProviderError,
-                "E2B egress='proxy_only' requires allowed_hosts, credential hosts, or a representable external_proxy_url.");
+                "E2B egress='proxy_only' requires a routable proxy_host/proxy_public_url/external_proxy_url, or allowed_hosts/credential hosts.");
 
         return new E2BNetworkPolicy(
             false,
