@@ -1,6 +1,8 @@
 using System.Collections.Concurrent;
+using System.Data.Common;
 using System.Diagnostics;
 using System.Net;
+using System.Net.Sockets;
 using System.Runtime.ExceptionServices;
 using System.Text.Json;
 using AutoOrg.Core;
@@ -1066,6 +1068,62 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
     }
 
     /// <summary>
+    /// Dispatches a durable actor outbox emit (e.g. from an Orleans actor grain) into this engine as an internal hop,
+    /// preserving the inbox root envelope id and propagating transient downstream/agent failures so the caller's outbox
+    /// retries or dead-letters the item instead of acknowledging a lost turn.
+    /// </summary>
+    public async Task DispatchInternalOutboxEmitAsync(
+        string correlationId,
+        string sender,
+        string target,
+        string msgType,
+        Dictionary<string, object?> payload,
+        string envelopeId,
+        string? inboxRootEnvelopeId = null,
+        CancellationToken ct = default)
+    {
+        var env = new OrgEnvelope(
+            EnvelopeId: envelopeId,
+            CorrelationId: correlationId,
+            Sender: sender,
+            Target: target,
+            MsgType: msgType,
+            Payload: payload,
+            RootEnvelopeId: inboxRootEnvelopeId ?? _inboxRoot.Value ?? envelopeId);
+
+        var prev = _activeLocalQueue.Value;
+        var prevBatchEmits = _batchAgentEmits.Value;
+        var prevInternal = _isInternalHop.Value;
+        var prevInboxRoot = _inboxRoot.Value;
+        var prevCascade = _cascade.Value;
+        var prevDepth = _currentHopDepth.Value;
+        var cascade = prevCascade ?? new CascadeState();
+        var local = new Queue<Func<Task>>();
+        local.Enqueue(() => DispatchEnvelopeAsync(env, ct));
+        _activeLocalQueue.Value = local;
+        _batchAgentEmits.Value = null;
+        _isInternalHop.Value = true;
+        _inboxRoot.Value = env.RootEnvelopeId;
+        _cascade.Value = cascade;
+        _currentHopDepth.Value = 0;
+        try
+        {
+            while (local.TryDequeue(out var next)) await next().ConfigureAwait(false);
+        }
+        finally
+        {
+            _activeLocalQueue.Value = prev;
+            _batchAgentEmits.Value = prevBatchEmits;
+            _isInternalHop.Value = prevInternal;
+            _inboxRoot.Value = prevInboxRoot;
+            _currentHopDepth.Value = prevDepth;
+            _cascade.Value = prevCascade;
+            if (prevCascade is null && cascade.MaxDepth > 0)
+                OrgTelemetry.CascadeDepth.Record(cascade.MaxDepth, new KeyValuePair<string, object?>("org.name", _spec.Name));
+        }
+    }
+
+    /// <summary>
     /// Runs <paramref name="env"/> up to its durable receiver point (see <see cref="IOrgIngressEngine.SubmitExternalWithHandoffAsync"/>).
     /// A local stateful actor returns right after its commit with the outbox batch in <see cref="IngressHandoff.Pending"/>;
     /// a forwarded one returns once the owner committed (the owner delivers its own batch, <see cref="IngressHandoff.CascadeOnOwner"/>),
@@ -1245,7 +1303,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
                 using var targetPermit = await InternalDelivery.AcquireTargetPermitOrDeferAsync(
                     coerced.Target, isInternal, _isRetryDelivery.Value, ct).ConfigureAwait(false);
                 using var threadWaiter = ingressRoot ? EnterAgentThreadWait(agent, coerced) : null;
-                await DispatchToAgentAsync(coerced.CorrelationId, coerced.EnvelopeId, coerced.Sender, agent, coerced.MsgType, coerced.Payload, ct, threadWaiter);
+                await DispatchToAgentAsync(coerced.CorrelationId, coerced.EnvelopeId, coerced.Sender, agent, coerced.MsgType, coerced.Payload, ct, threadWaiter, descendants, targetPermit);
                 ReportOutcome(coerced.EnvelopeId, InboxOutcome.AgentCompleted);
             }
             else if (env.Target == "External")
@@ -2471,7 +2529,9 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
         string msgType,
         IReadOnlyDictionary<string, object?> payload,
         CancellationToken ct,
-        IDisposable? ingressThreadWaiter = null)
+        IDisposable? ingressThreadWaiter = null,
+        List<(ActorDecl Actor, string Key, ActorDeliveryBatch Batch)>? descendants = null,
+        IDisposable? targetPermit = null)
     {
         if (!agent.Receives.Contains(msgType))
             throw new OrgSecurityViolationException(
@@ -2528,13 +2588,15 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
         int toolCallsUsed = 0;
         bool budgetBreachRecorded = false;
         string? capEscalationReason = null;
+        var turnEmits = new List<(OrgEnvelope Envelope, int ParentDepth)>();
 
         var aiTools = BuildAgentCapabilityTools(
             corrId, inboundEnvelopeId, agent, payload,
             () => emittedValidMessage = true,
             () => toolCallsUsed++,
             reason => capEscalationReason ??= reason,
-            () => budgetBreachRecorded = true);
+            () => budgetBreachRecorded = true,
+            onEmit: env => turnEmits.Add((env, _currentHopDepth.Value)));
 
         var memoryContextLines = new List<string>();
         foreach (var mgb in agent.MemoryGroups)
@@ -2677,10 +2739,13 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
             return ((int)inTok, (int)outTok);
         }
 
+        var processedNs = $"__agent_processed__:{agent.Name}";
+        var processedKey = threadKey ?? inboundEnvelopeId;
+        bool completedRun = false;
+        bool persistedProcessed = false;
+
         try
         {
-            var processedNs = $"__agent_processed__:{agent.Name}";
-            var processedKey = threadKey ?? inboundEnvelopeId;
             if (threadKey is not null)
             {
                 var sem = _threadLocks.GetOrAdd($"{agent.Name}::{threadKey}", _ => new SemaphoreSlim(1, 1));
@@ -2794,7 +2859,6 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
                     : null;
 
                 AgentSession? session = null;
-                bool completedRun = false;
                 try
                 {
                     if (threadKey is not null)
@@ -2867,15 +2931,26 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
                     {
                         await boundSandbox.SnapshotAsync(ct).ConfigureAwait(false);
                     }
-                    priorProcessed.Add(inboundEnvelopeId);
-                    var processed = SerializeAgentProcessedIds(priorProcessed);
-                    if (threadKey is not null && session is not null)
+                    if (turnEmits.Count == 0)
                     {
-                        var serialized = await mafAgent.SerializeSessionAsync(session, cancellationToken: ct);
-                        await distThreadLock.SaveWithProcessedAsync(agent.Name, serialized, processed, ct).ConfigureAwait(false);
+                        priorProcessed.Add(inboundEnvelopeId);
+                        var processed = SerializeAgentProcessedIds(priorProcessed);
+                        if (threadKey is not null && session is not null)
+                        {
+                            var serialized = await mafAgent.SerializeSessionAsync(session, cancellationToken: ct);
+                            await distThreadLock.SaveWithProcessedAsync(agent.Name, serialized, processed, ct).ConfigureAwait(false);
+                        }
+                        else
+                            await distThreadLock.SaveAsync(processedNs, processed, ct).ConfigureAwait(false);
+                        persistedProcessed = true;
                     }
-                    else
-                        await distThreadLock.SaveAsync(processedNs, processed, ct).ConfigureAwait(false);
+                    else if (threadKey is not null && session is not null)
+                    {
+                        // Save the updated thread session under the original lock so concurrent turns on the same
+                        // thread_by key build on it in order; only the processed marker waits for downstream delivery.
+                        var serialized = await mafAgent.SerializeSessionAsync(session, cancellationToken: ct);
+                        await distThreadLock.SaveAsync(agent.Name, serialized, ct).ConfigureAwait(false);
+                    }
                 }
             }
         }
@@ -2955,6 +3030,11 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
                 ? $"ModelError:{modelError.GetType().Name}"
                 : harnessCeilReason ?? "AgentDidNotEmit";
             var escalateKind = modelError is not null ? "AGENT_ERROR_ESCALATE" : "MAX_TURNS_ESCALATE";
+            if (modelError is null)
+            {
+                var detail = emittedValidMessage ? $"with cap ({reasonTag})" : $"without emitting ({reasonTag})";
+                WriteError($"[autoorg.agent] agent '{agent.Name}' ({deployment}) finished {msgType} [corr={corrId}] {detail}");
+            }
             if (!string.IsNullOrWhiteSpace(agent.EscalatesToRole))
             {
                 lock (_escalations) _escalations.Add($"{agent.EscalatesToRole}:{corrId}:{reasonTag}");
@@ -2963,6 +3043,46 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
                 RecordFlight(corrId, $"Harness:{agent.Name}", escalateKind,
                     $"Deterministic harness escalation ({reasonTag}) -> {agent.EscalatesToRole}");
             }
+        }
+
+        // Release the originating agent's target-concurrency permit before draining captured emits so a self-emit
+        // or cyclic A -> B -> A route with max_concurrency = 1 cannot deadlock waiting on its own permit.
+        targetPermit?.Dispose();
+
+        if (turnEmits.Count > 0)
+        {
+            var savedInternal = _isInternalHop.Value;
+            var emitDescendants = _batchAgentEmits.Value is not null ? descendants : null;
+            _isInternalHop.Value = false;
+            try
+            {
+                foreach (var (emittedEnv, parentDepth) in turnEmits)
+                {
+                    int savedDepth = _currentHopDepth.Value;
+                    _currentHopDepth.Value = parentDepth;
+                    try { await ScheduleOrDispatchEnvelopeAsync(emittedEnv, ct, emitDescendants).ConfigureAwait(false); }
+                    finally { _currentHopDepth.Value = savedDepth; }
+                }
+            }
+            finally { _isInternalHop.Value = savedInternal; }
+        }
+
+        if (completedRun && !persistedProcessed)
+        {
+            var lockName = threadKey is not null ? $"{agent.Name}::{threadKey}" : $"{processedNs}::{processedKey}";
+            var sem = _threadLocks.GetOrAdd(lockName, _ => new SemaphoreSlim(1, 1));
+            await sem.WaitAsync(ct).ConfigureAwait(false);
+            try
+            {
+                await using var postLock = threadKey is not null
+                    ? await Threads.OpenTurnAsync(agent.Name, threadKey, ct).ConfigureAwait(false)
+                    : await Threads.OpenTurnAsync(processedNs, processedKey, ct).ConfigureAwait(false);
+                var latestProcessed = await LoadAgentProcessedIdsAsync(postLock, processedNs, ct).ConfigureAwait(false);
+                latestProcessed.Add(inboundEnvelopeId);
+                var processed = SerializeAgentProcessedIds(latestProcessed);
+                await postLock.SaveAsync(processedNs, processed, ct).ConfigureAwait(false);
+            }
+            finally { sem.Release(); }
         }
     }
 
@@ -3000,7 +3120,20 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
         {
             if (cur is ITransientModelError tme)
                 return tme.IsTransient;
-            if (cur is HttpRequestException { StatusCode: HttpStatusCode.TooManyRequests or HttpStatusCode.ServiceUnavailable })
+            if (cur is HttpRequestException hre)
+            {
+                if (hre.StatusCode is null
+                    or HttpStatusCode.RequestTimeout
+                    or HttpStatusCode.TooManyRequests
+                    or HttpStatusCode.InternalServerError
+                    or HttpStatusCode.BadGateway
+                    or HttpStatusCode.ServiceUnavailable
+                    or HttpStatusCode.GatewayTimeout)
+                    return true;
+            }
+            if (cur is TimeoutException or OperationCanceledException or SocketException or IOException)
+                return true;
+            if (cur is DbException { IsTransient: true })
                 return true;
         }
         return false;
@@ -3095,7 +3228,8 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
         Action markEmitted,
         Action countCall,
         Action<string>? onCapExceeded = null,
-        Action? onBudgetBreached = null)
+        Action? onBudgetBreached = null,
+        Action<OrgEnvelope>? onEmit = null)
     {
         var list = new List<AITool>();
         int emitOrdinal = 0;
@@ -3180,14 +3314,18 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
                         }
                         // A redelivered activation re-emits the same ids, so receiving actors dedup the replay.
                         var ordinal = Interlocked.Increment(ref emitOrdinal);
-                        EnqueueForCorrelation(new OrgEnvelope(
+                        var emittedEnv = new OrgEnvelope(
                             EnvelopeId: AgentEmitEnvelopeId(agent.Name, inboundEnvelopeId, ordinal),
                             CorrelationId: corrId,
                             Sender: agent.Name,
                             Target: target,
                             MsgType: route.MsgType,
                             Payload: outMap,
-                            RootEnvelopeId: _inboxRoot.Value ?? inboundEnvelopeId), ct);
+                            RootEnvelopeId: _inboxRoot.Value ?? inboundEnvelopeId);
+                        if (onEmit is not null && (target == "External" || OnEnvelopeScheduled is null))
+                            onEmit(emittedEnv);
+                        else
+                            EnqueueForCorrelation(emittedEnv, ct);
                         markEmitted();
                         EmitPacket(corrId, agent.Name, target, route.MsgType, "message");
                         RecordFlight(corrId, $"Agent:{agent.Name}", "AGENT_EMIT", $"{route.MsgType}({FormatMap(outMap)}) -> {target}");
