@@ -100,6 +100,29 @@ def test_s3_file_store_requires_bucket() -> None:
         create_file_store({"backend": "s3"})
 
 
+def test_s3_aborts_oversized_download_and_closes_body(monkeypatch) -> None:
+    client = _FakeS3Client()
+    store = S3FileStore("aorg-files", client=client)
+    desc = store.put_bytes("s", b"x", "application/gzip")
+    data_key, _ = store.object_keys("s", desc.id)
+    reads = []
+
+    class Body(io.BytesIO):
+        def read(self, size=-1):
+            reads.append(size)
+            return super().read(size)
+
+    get_object = client.get_object
+    body = Body(b"x" * 100)
+    monkeypatch.setattr(client, "get_object", lambda **kwargs:
+                        {"Body": body} if kwargs["Key"] == data_key else get_object(**kwargs))
+    with pytest.raises(FileStoreError) as exc:
+        store.read_bytes("s", desc.id, max_bytes=8)
+    assert exc.value.kind == "too_large"
+    assert reads == [9]
+    assert body.closed
+
+
 def test_s3_file_store_reads_dotnet_metadata_and_ttl() -> None:
     client = _FakeS3Client()
     store = S3FileStore("aorg-files", ttl_hours=1.0, client=client)
