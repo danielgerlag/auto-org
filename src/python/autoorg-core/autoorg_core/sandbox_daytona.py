@@ -1,8 +1,9 @@
 """Native Daytona cloud sandbox provider for Python (`backend = "daytona"`).
 
 Uses Daytona's native control-plane API (`POST /sandbox`, `GET /sandbox/{id}`,
-`GET /sandbox/{id}/toolbox-proxy-url`, `POST /sandbox/{id}/snapshot`, `DELETE /sandbox/{id}`)
-and executes commands through `{toolboxProxyUrl}/{sandboxId}/process/execute` under `/bin/sh -c`.
+`POST /sandbox/{id}/start`, `GET /sandbox/{id}/toolbox-proxy-url`, `POST /sandbox/{id}/snapshot`,
+`DELETE /sandbox/{id}`) and executes commands through `{toolboxProxyUrl}/{sandboxId}/process/execute`
+under `/bin/sh -c`.
 """
 from __future__ import annotations
 
@@ -59,7 +60,23 @@ _DEFAULT_API_URL = "https://app.daytona.io/api"
 _DEFAULT_WAIT_TIMEOUT_SEC = 120
 _CONTROL_PLANE_TIMEOUT_SEC = 120
 _STALE_STATUS_CODES = frozenset({404, 502})
-_TERMINAL_DEAD_STATES = frozenset({"destroyed", "archived", "error", "build_failed"})
+_STOPPED_EXEC_STATUS_CODES = frozenset({400, 409, 412, 503})
+_TERMINAL_DEAD_STATES = frozenset({"destroyed", "destroying", "archived", "archiving", "error", "build_failed"})
+
+
+def _is_stopped_sandbox_exec_error(status_code: int, detail: str | None) -> bool:
+    if status_code not in _STOPPED_EXEC_STATUS_CODES or not detail:
+        return False
+    low = detail.lower()
+    return (
+        "is the sandbox started" in low
+        or "no ip address found" in low
+        or "failed to resolve container ip" in low
+        or "sandbox is stopped" in low
+        or "sandbox is not started" in low
+        or "sandbox not started" in low
+        or "sandbox is not running" in low
+    )
 
 
 def build_daytona_dockerfile(image: str, workdir: str) -> str:
@@ -288,14 +305,24 @@ class DaytonaSandbox(_BaseRemoteSandbox):
                     cwd_override=cwd_override,
                     allow_recovery=False,
                 )
-            self._last_exec_ts = time.time()
-            elapsed_ms = int((time.monotonic() - t0) * 1000)
             body_text = ""
             try:
                 body_text = err.read().decode("utf-8", errors="replace")
             except Exception:
                 pass
             detail = extract_provider_error_message(body_text)
+            if allow_recovery and _is_stopped_sandbox_exec_error(err.code, detail):
+                self._provider._recover_stopped_sandbox(self, self._profile, current_sandbox_id)
+                return self._exec_internal(
+                    command,
+                    working_directory=working_directory,
+                    timeout_sec=timeout_sec,
+                    extra_env=extra_env,
+                    cwd_override=cwd_override,
+                    allow_recovery=False,
+                )
+            self._last_exec_ts = time.time()
+            elapsed_ms = int((time.monotonic() - t0) * 1000)
             if err.code in (408, 504) or _is_timeout_message(detail):
                 return SandboxExecResult(
                     -1,
@@ -557,19 +584,109 @@ class DaytonaSandboxProvider:
             )
         return SandboxError("PROVIDER_ERROR", f"Failed to create Daytona sandbox (HTTP {status_code}){suffix}")
 
-    def _probe_remote_sandbox(self, sandbox_id: str) -> tuple[bool, str | None]:
+    def _probe_remote_sandbox(self, sandbox_id: str) -> tuple[bool, str | None, str | None]:
         try:
             resp = self._api_json("GET", f"/sandbox/{quote(sandbox_id, safe='')}")
         except HTTPError as err:
             if err.code in _STALE_STATUS_CODES:
-                return False, None
-            return True, None
+                return False, None, None
+            return True, None, None
         except Exception:
-            return True, None
+            return True, None, None
+        raw_state = resp.get("state")
+        state = raw_state.strip() if isinstance(raw_state, str) and raw_state.strip() else None
+        if state is not None and state.lower() in _TERMINAL_DEAD_STATES:
+            return False, state, None
+        return True, state, _try_extract_toolbox_url(resp)
+
+    def _try_ensure_remote_sandbox_started(
+        self,
+        sandbox_id: str,
+        initial_state: str,
+        initial_toolbox_url: str | None,
+    ) -> tuple[bool, str | None, bool, str | None]:
+        try:
+            state = initial_state.strip()
+            toolbox_url = initial_toolbox_url
+            low = state.lower()
+            if low == "started":
+                return True, toolbox_url, False, None
+            if low in _TERMINAL_DEAD_STATES:
+                return False, None, False, f"sandbox is in terminal state '{state}'"
+
+            if low == "stopping":
+                settled_state, settled_url = self._wait_while_stopping(sandbox_id)
+                toolbox_url = settled_url or toolbox_url
+                if not settled_state or settled_state.lower() in _TERMINAL_DEAD_STATES:
+                    return False, None, False, f"sandbox entered terminal state '{settled_state or 'unknown'}'"
+                if settled_state.lower() == "started":
+                    return True, toolbox_url, False, None
+                state = settled_state
+                low = state.lower()
+
+            if low == "stopped":
+                started_url = self._start_remote_sandbox(sandbox_id)
+                return True, started_url or toolbox_url, True, None
+
+            ready_url = self._wait_for_sandbox_started(sandbox_id, state)
+            return True, ready_url or toolbox_url, False, None
+        except Exception as exc:
+            return False, None, False, str(exc)
+
+    def _wait_while_stopping(self, sandbox_id: str) -> tuple[str | None, str | None]:
+        deadline = time.monotonic() + self._wait_timeout_sec
+        attempt = 0
+        while True:
+            if time.monotonic() >= deadline:
+                raise SandboxError(
+                    "PROVIDER_ERROR",
+                    f"Timed out waiting for Daytona sandbox '{sandbox_id}' to finish stopping after {self._wait_timeout_sec}s.",
+                )
+            delay = 0.2 if attempt < 5 else (0.5 if attempt < 15 else 1.0)
+            attempt += 1
+            remaining = deadline - time.monotonic()
+            if remaining > 0:
+                time.sleep(min(delay, remaining))
+            try:
+                resp = self._api_json("GET", f"/sandbox/{quote(sandbox_id, safe='')}")
+            except HTTPError as err:
+                body_text = ""
+                try:
+                    body_text = err.read().decode("utf-8", errors="replace")
+                except Exception:
+                    pass
+                detail = extract_provider_error_message(body_text)
+                suffix = f": {detail}" if detail else ""
+                raise SandboxError(
+                    "PROVIDER_ERROR",
+                    f"Failed to poll stopping Daytona sandbox '{sandbox_id}' (HTTP {err.code}){suffix}.",
+                ) from err
+            state = resp.get("state")
+            if isinstance(state, str) and state.strip() and state.strip().lower() != "stopping":
+                return state.strip(), _try_extract_toolbox_url(resp)
+
+    def _start_remote_sandbox(self, sandbox_id: str) -> str | None:
+        try:
+            resp = self._api_json("POST", f"/sandbox/{quote(sandbox_id, safe='')}/start", payload={})
+        except HTTPError as err:
+            body_text = ""
+            try:
+                body_text = err.read().decode("utf-8", errors="replace")
+            except Exception:
+                pass
+            detail = extract_provider_error_message(body_text)
+            suffix = f": {detail}" if detail else ""
+            raise SandboxError(
+                "PROVIDER_ERROR",
+                f"Failed to start Daytona sandbox '{sandbox_id}' (HTTP {err.code}){suffix}.",
+            ) from err
+        toolbox_proxy_url = _try_extract_toolbox_url(resp)
         state = resp.get("state")
-        if isinstance(state, str) and state.lower() in _TERMINAL_DEAD_STATES:
-            return False, state
-        return True, _try_extract_toolbox_url(resp)
+        if isinstance(state, str) and state.strip().lower() == "started":
+            return toolbox_proxy_url
+        initial_state = state.strip() if isinstance(state, str) and state.strip() else "starting"
+        ready_url = self._wait_for_sandbox_started(sandbox_id, initial_state)
+        return ready_url or toolbox_proxy_url
 
     def _wait_for_sandbox_started(self, sandbox_id: str, initial_state: str) -> str | None:
         if initial_state.lower() in _TERMINAL_DEAD_STATES:
@@ -710,8 +827,10 @@ class DaytonaSandboxProvider:
         network_policy_hash, firewall_cidrs = self._compute_desired_network_policy(profile_cfg)
 
         existing_is_live = existing is not None and self._is_live_lease_state(existing.state)
+        probed_toolbox_url: str | None = None
+        restarted_on_acquire = False
         if existing_is_live:
-            exists, _ = self._probe_remote_sandbox(existing.sandbox_id)
+            exists, probed_state, probed_toolbox_url = self._probe_remote_sandbox(existing.sandbox_id)
             if not exists:
                 stale_sbx = self._active.pop((agent_name, thread_key), None)
                 if stale_sbx is not None:
@@ -724,6 +843,32 @@ class DaytonaSandboxProvider:
                 )
                 existing_is_live = False
                 existing.state = "terminated"
+            elif probed_state and probed_state.lower() != "started":
+                started, started_url, restarted, start_error = self._try_ensure_remote_sandbox_started(
+                    existing.sandbox_id, probed_state, probed_toolbox_url
+                )
+                if started:
+                    probed_toolbox_url = started_url or probed_toolbox_url
+                    restarted_on_acquire = restarted
+                    if restarted:
+                        self._record_audit(
+                            "lifecycle",
+                            agent_name,
+                            thread_key,
+                            f"Restarted stopped Daytona sandbox '{existing.sandbox_id}' during acquire.",
+                        )
+                else:
+                    stale_sbx = self._active.pop((agent_name, thread_key), None)
+                    if stale_sbx is not None:
+                        stale_sbx.revoke_hooks()
+                    self._record_audit(
+                        "lifecycle",
+                        agent_name,
+                        thread_key,
+                        f"Failed to start stopped Daytona sandbox '{existing.sandbox_id}' during acquire ({start_error or 'unknown error'}); provisioning replacement.",
+                    )
+                    existing_is_live = False
+                    existing.state = "terminated"
 
         if (
             existing_is_live
@@ -760,6 +905,26 @@ class DaytonaSandboxProvider:
                     max_reuse_sec = max(10, ttl_sec - 60)
                     identity_still_fresh = (time.monotonic() - active_sbx._hooks_attached_monotonic) < max_reuse_sec
                 if identity_still_fresh:
+                    if probed_toolbox_url:
+                        active_sbx._toolbox_proxy_url = probed_toolbox_url
+                        active_sbx.current_lease.metadata["toolboxProxyUrl"] = probed_toolbox_url
+                    if restarted_on_acquire and active_sbx._hooks is not None and active_sbx._hooks.proxy_ca_pem:
+                        with active_sbx._suppress_recovery():
+                            ca_res = active_sbx._exec_internal(
+                                build_provision_proxy_ca_cmd(active_sbx._hooks.proxy_ca_pem),
+                                working_directory=None,
+                                timeout_sec=30,
+                                extra_env=None,
+                                cwd_override=None,
+                                allow_recovery=False,
+                            )
+                            if ca_res.exit_code != 0:
+                                detail = ca_res.stderr or ca_res.stdout
+                                raise SandboxError(
+                                    "PROVIDER_ERROR",
+                                    f"Failed to provision proxy CA bundle in Daytona sandbox '{active_sbx.sandbox_id}': {detail}",
+                                )
+                    active_sbx.current_lease.state = "running"
                     active_sbx.current_lease.last_active_utc = utc_now_iso()
                     self._lease_store.save(active_sbx.current_lease)
                     return active_sbx, active_sbx.current_lease, False, False
@@ -782,6 +947,7 @@ class DaytonaSandboxProvider:
             runtime_policy_hash,
             network_policy_hash,
             firewall_cidrs,
+            override_toolbox_proxy_url=probed_toolbox_url,
             target_sandbox=None,
         )
         return sbx, lease, needs_create, hydrated
@@ -791,34 +957,91 @@ class DaytonaSandboxProvider:
         with lock:
             if sandbox.sandbox_id != failed_sandbox_id:
                 return
-            self._active.pop((sandbox.agent_name, sandbox.thread_key), None)
-            sandbox.revoke_hooks()
+            self._replace_stale_sandbox_under_lock(sandbox, profile_cfg, failed_sandbox_id)
 
-            stored = self._lease_store.load(sandbox.agent_name, sandbox.thread_key) or sandbox.current_lease
-            stored.state = "terminated"
-            profile_hash = compute_profile_hash(profile_cfg, self._base_dir)
-            runtime_policy_hash = compute_runtime_policy_hash(profile_cfg)
-            network_policy_hash, firewall_cidrs = self._compute_desired_network_policy(profile_cfg)
+    def _recover_stopped_sandbox(self, sandbox: DaytonaSandbox, profile_cfg: dict[str, Any], failed_sandbox_id: str) -> None:
+        lock = self._get_sandbox_lock(sandbox.agent_name, sandbox.thread_key)
+        with lock:
+            if sandbox.sandbox_id != failed_sandbox_id:
+                return
+            exists, probed_state, probed_toolbox_url = self._probe_remote_sandbox(failed_sandbox_id)
+            if exists:
+                if probed_state and probed_state.lower() == "started":
+                    if probed_toolbox_url:
+                        sandbox._toolbox_proxy_url = probed_toolbox_url
+                    return
+                start_state = probed_state or "stopped"
+                started, started_url, restarted, start_error = self._try_ensure_remote_sandbox_started(
+                    failed_sandbox_id, start_state, probed_toolbox_url
+                )
+                if started:
+                    if started_url:
+                        sandbox._toolbox_proxy_url = started_url
+                        sandbox.current_lease.metadata["toolboxProxyUrl"] = started_url
+                    sandbox.current_lease.state = "running"
+                    sandbox.current_lease.last_active_utc = utc_now_iso()
+                    self._lease_store.save(sandbox.current_lease)
+                    if restarted and sandbox._hooks is not None and sandbox._hooks.proxy_ca_pem:
+                        with sandbox._suppress_recovery():
+                            ca_res = sandbox._exec_internal(
+                                build_provision_proxy_ca_cmd(sandbox._hooks.proxy_ca_pem),
+                                working_directory=None,
+                                timeout_sec=30,
+                                extra_env=None,
+                                cwd_override=None,
+                                allow_recovery=False,
+                            )
+                            if ca_res.exit_code != 0:
+                                detail = ca_res.stderr or ca_res.stdout
+                                raise SandboxError(
+                                    "PROVIDER_ERROR",
+                                    f"Failed to provision proxy CA bundle in Daytona sandbox '{failed_sandbox_id}': {detail}",
+                                )
+                    self._record_audit(
+                        "lifecycle",
+                        sandbox.agent_name,
+                        sandbox.thread_key,
+                        f"Restarted stopped Daytona sandbox '{failed_sandbox_id}' during exec.",
+                    )
+                    return
+                self._record_audit(
+                    "lifecycle",
+                    sandbox.agent_name,
+                    sandbox.thread_key,
+                    f"Failed to start stopped Daytona sandbox '{failed_sandbox_id}' during exec ({start_error or 'unknown error'}); provisioning replacement.",
+                )
+            self._replace_stale_sandbox_under_lock(sandbox, profile_cfg, failed_sandbox_id)
 
-            _, new_lease, hydrated = self._provision_sandbox(
-                sandbox.agent_name,
-                sandbox.thread_key,
-                sandbox.profile_name,
-                profile_cfg,
-                stored,
-                True,
-                profile_hash,
-                runtime_policy_hash,
-                network_policy_hash,
-                firewall_cidrs,
-                target_sandbox=sandbox,
-            )
-            self._record_audit(
-                "lifecycle",
-                sandbox.agent_name,
-                sandbox.thread_key,
-                f"Recovered stale Daytona sandbox '{failed_sandbox_id}' -> '{new_lease.sandbox_id}' (hydrated={hydrated}).",
-            )
+    def _replace_stale_sandbox_under_lock(self, sandbox: DaytonaSandbox, profile_cfg: dict[str, Any], failed_sandbox_id: str) -> None:
+        self._active.pop((sandbox.agent_name, sandbox.thread_key), None)
+        sandbox.revoke_hooks()
+
+        stored = self._lease_store.load(sandbox.agent_name, sandbox.thread_key) or sandbox.current_lease
+        stored.state = "terminated"
+        profile_hash = compute_profile_hash(profile_cfg, self._base_dir)
+        runtime_policy_hash = compute_runtime_policy_hash(profile_cfg)
+        network_policy_hash, firewall_cidrs = self._compute_desired_network_policy(profile_cfg)
+
+        _, new_lease, hydrated = self._provision_sandbox(
+            sandbox.agent_name,
+            sandbox.thread_key,
+            sandbox.profile_name,
+            profile_cfg,
+            stored,
+            True,
+            profile_hash,
+            runtime_policy_hash,
+            network_policy_hash,
+            firewall_cidrs,
+            override_toolbox_proxy_url=None,
+            target_sandbox=sandbox,
+        )
+        self._record_audit(
+            "lifecycle",
+            sandbox.agent_name,
+            sandbox.thread_key,
+            f"Recovered stale Daytona sandbox '{failed_sandbox_id}' -> '{new_lease.sandbox_id}' (hydrated={hydrated}).",
+        )
 
     def _provision_sandbox(
         self,
@@ -832,6 +1055,7 @@ class DaytonaSandboxProvider:
         runtime_policy_hash: str,
         network_policy_hash: str | None,
         firewall_cidrs: list[str],
+        override_toolbox_proxy_url: str | None,
         target_sandbox: DaytonaSandbox | None,
     ) -> tuple[DaytonaSandbox, SandboxLeaseRef, bool]:
         now = utc_now_iso()
@@ -850,7 +1074,14 @@ class DaytonaSandboxProvider:
         try:
             merged_env = _build_merged_remote_env(profile_cfg, self._cfg, hooks, None)
             bound_daytona_lease_token = False
-            toolbox_proxy_url = None if needs_create else (existing.metadata.get("toolboxProxyUrl") if existing and existing.metadata else None)
+            toolbox_proxy_url = (
+                None
+                if needs_create
+                else (
+                    override_toolbox_proxy_url
+                    or (existing.metadata.get("toolboxProxyUrl") if existing and existing.metadata else None)
+                )
+            )
 
             if needs_create:
                 explicit_snapshot = (

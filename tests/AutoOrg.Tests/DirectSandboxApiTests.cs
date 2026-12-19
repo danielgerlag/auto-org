@@ -2767,6 +2767,184 @@ public sealed class DirectSandboxApiTests
         }
     }
 
+    [Fact]
+    public async Task Daytona_StoppedSandbox_RestartsOrReplaces_OnAcquireAndExec()
+    {
+        int seq = 0;
+        var states = new ConcurrentDictionary<string, string>(StringComparer.Ordinal);
+        var failStartIds = new ConcurrentDictionary<string, byte>(StringComparer.Ordinal);
+        var startCalls = new ConcurrentBag<string>();
+        var startingPolls = new ConcurrentDictionary<string, int>(StringComparer.Ordinal);
+        var stoppingPolls = new ConcurrentDictionary<string, int>(StringComparer.Ordinal);
+
+        var cts = new CancellationTokenSource();
+        var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        var baseUrl = $"http://127.0.0.1:{port}";
+
+        var srvTask = Task.Run(async () =>
+        {
+            while (!cts.IsCancellationRequested)
+            {
+                TcpClient tcp;
+                try { tcp = await listener.AcceptTcpClientAsync(cts.Token); }
+                catch { break; }
+                _ = Task.Run(async () =>
+                {
+                    using (tcp)
+                    await using (var s = tcp.GetStream())
+                    {
+                        var (method, target, _, _, _) = await ReadRawHttpRequestAsync(s, cts.Token);
+                        int status = 200;
+                        string respBody = "{}";
+
+                        if (method == "POST" && target == "/sandbox")
+                        {
+                            var id = $"day-stop-{Interlocked.Increment(ref seq)}";
+                            states[id] = "started";
+                            respBody = $$"""{"id":"{{id}}","state":"started","toolboxProxyUrl":"{{baseUrl}}/toolbox"}""";
+                        }
+                        else if (method == "GET" && target.StartsWith("/sandbox/", StringComparison.Ordinal) && !target.EndsWith("/toolbox-proxy-url", StringComparison.Ordinal))
+                        {
+                            var id = target.Split('/')[2];
+                            if (!states.TryGetValue(id, out var st))
+                            {
+                                status = 404;
+                                respBody = """{"message":"not found"}""";
+                            }
+                            else
+                            {
+                                if (st == "starting")
+                                {
+                                    var p = startingPolls.AddOrUpdate(id, 1, (_, c) => c + 1);
+                                    if (p >= 2)
+                                    {
+                                        st = "started";
+                                        states[id] = st;
+                                    }
+                                }
+                                else if (st == "stopping")
+                                {
+                                    var p = stoppingPolls.AddOrUpdate(id, 1, (_, c) => c + 1);
+                                    if (p >= 2)
+                                    {
+                                        st = "stopped";
+                                        states[id] = st;
+                                    }
+                                }
+                                respBody = $$"""{"id":"{{id}}","state":"{{st}}","toolboxProxyUrl":"{{baseUrl}}/toolbox"}""";
+                            }
+                        }
+                        else if (method == "POST" && target.StartsWith("/sandbox/", StringComparison.Ordinal) && target.EndsWith("/start", StringComparison.Ordinal))
+                        {
+                            var id = target.Split('/')[2];
+                            startCalls.Add(id);
+                            if (failStartIds.ContainsKey(id))
+                            {
+                                status = 500;
+                                respBody = """{"message":"cannot start stopped sandbox"}""";
+                            }
+                            else
+                            {
+                                startingPolls[id] = 0;
+                                states[id] = "starting";
+                                respBody = $$"""{"id":"{{id}}","state":"starting","toolboxProxyUrl":"{{baseUrl}}/toolbox"}""";
+                            }
+                        }
+                        else if (method == "POST" && target.StartsWith("/toolbox/", StringComparison.Ordinal) && target.EndsWith("/process/execute", StringComparison.Ordinal))
+                        {
+                            var id = target.Split('/')[2];
+                            if (states.TryGetValue(id, out var st) && st != "started")
+                            {
+                                status = 400;
+                                respBody = """{"message":"bad request: failed to resolve container IP after 3 attempts: no IP address found. Is the Sandbox started?"}""";
+                            }
+                            else
+                            {
+                                respBody = $$"""{"exitCode":0,"result":"ok:{{id}}"}""";
+                            }
+                        }
+
+                        var bytes = Encoding.UTF8.GetBytes(respBody);
+                        var hdr = $"HTTP/1.1 {status} Status\r\nContent-Type: application/json\r\nContent-Length: {bytes.Length}\r\nConnection: close\r\n\r\n";
+                        await s.WriteAsync(Encoding.ASCII.GetBytes(hdr));
+                        await s.WriteAsync(bytes);
+                        await s.FlushAsync();
+                    }
+                });
+            }
+        });
+
+        try
+        {
+            var profile = new SandboxProfileEntry(Name: "p", Image: "python:3.12-slim", Egress: "allow_all");
+            var binding = new SandboxBindingEntry(
+                Backend: "daytona",
+                Profiles: new Dictionary<string, SandboxProfileEntry> { ["p"] = profile },
+                Options: new Dictionary<string, string> { ["api_url"] = baseUrl });
+
+            var threads = new InMemoryAgentThreadStore();
+            await using var mgr = AgentSandboxManager.TryCreate(binding, null, threads, null, "node-day-stop")!;
+
+            // 1. Initial acquire creates day-stop-1
+            var acq1 = await mgr.AcquireAsync("Worker", "th-stop", profile);
+            Assert.True(acq1.Created);
+            Assert.Equal("day-stop-1", acq1.Sandbox.SandboxId);
+            Assert.Equal("ok:day-stop-1", (await acq1.Sandbox.ExecAsync(new SandboxExecRequest("echo 1"))).Stdout);
+
+            // 2. Sandbox stops externally -> next Acquire restarts it via POST /sandbox/{id}/start (same sandbox ID, Created=false)
+            states["day-stop-1"] = "stopped";
+            var acq2 = await mgr.AcquireAsync("Worker", "th-stop", profile);
+            Assert.False(acq2.Created);
+            Assert.Equal("day-stop-1", acq2.Sandbox.SandboxId);
+            Assert.Contains("day-stop-1", startCalls);
+            Assert.Equal("started", states["day-stop-1"]);
+            Assert.Equal("ok:day-stop-1", (await acq2.Sandbox.ExecAsync(new SandboxExecRequest("echo 2"))).Stdout);
+
+            // 3. Sandbox stops and cannot be started -> Acquire treats lease as stale and provisions replacement day-stop-2
+            states["day-stop-1"] = "stopped";
+            failStartIds["day-stop-1"] = 1;
+            var acq3 = await mgr.AcquireAsync("Worker", "th-stop", profile);
+            Assert.True(acq3.Created);
+            Assert.Equal("day-stop-2", acq3.Sandbox.SandboxId);
+            Assert.Equal("day-stop-2", (await mgr.LeaseStore.LoadAsync("Worker", "th-stop"))?.SandboxId);
+            Assert.Equal("ok:day-stop-2", (await acq3.Sandbox.ExecAsync(new SandboxExecRequest("echo 3"))).Stdout);
+
+            // 4. Sandbox stops mid-turn -> Exec hits HTTP 400 "Is the Sandbox started?", restarts day-stop-2, and retries on same sandbox
+            states["day-stop-2"] = "stopped";
+            var execRestarted = await acq3.Sandbox.ExecAsync(new SandboxExecRequest("echo 4"));
+            Assert.Equal(0, execRestarted.ExitCode);
+            Assert.Equal("ok:day-stop-2", execRestarted.Stdout);
+            Assert.Equal("day-stop-2", acq3.Sandbox.SandboxId);
+            Assert.Contains("day-stop-2", startCalls);
+
+            // 5. Sandbox stops mid-turn and start fails -> Exec replaces with day-stop-3 and retries
+            states["day-stop-2"] = "stopped";
+            failStartIds["day-stop-2"] = 1;
+            var execReplaced = await acq3.Sandbox.ExecAsync(new SandboxExecRequest("echo 5"));
+            Assert.Equal(0, execReplaced.ExitCode);
+            Assert.Equal("ok:day-stop-3", execReplaced.Stdout);
+            Assert.Equal("day-stop-3", acq3.Sandbox.SandboxId);
+            Assert.Equal("day-stop-3", (await mgr.LeaseStore.LoadAsync("Worker", "th-stop"))?.SandboxId);
+
+            // 6. Sandbox in transitional "stopping" state during Acquire waits until stopped, then starts day-stop-3
+            stoppingPolls["day-stop-3"] = 0;
+            states["day-stop-3"] = "stopping";
+            var acq4 = await mgr.AcquireAsync("Worker", "th-stop", profile);
+            Assert.False(acq4.Created);
+            Assert.Equal("day-stop-3", acq4.Sandbox.SandboxId);
+            Assert.Equal("started", states["day-stop-3"]);
+            Assert.Equal("ok:day-stop-3", (await acq4.Sandbox.ExecAsync(new SandboxExecRequest("echo 6"))).Stdout);
+        }
+        finally
+        {
+            cts.Cancel();
+            listener.Stop();
+            try { await srvTask; } catch { }
+        }
+    }
+
     private static Dictionary<string, string> ParseQuery(string query)
     {
         var dict = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);

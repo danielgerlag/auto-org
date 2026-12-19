@@ -2435,3 +2435,157 @@ def test_daytona_and_remote_api_stale_lease_recovery_reap_idle_and_timed_out(tmp
         srv.close()
         srv_thread.join(timeout=2)
 
+
+def test_daytona_stopped_sandbox_restarts_or_replaces_on_acquire_and_exec(tmp_path: Path) -> None:
+    counters = {"seq": 0}
+    states: dict[str, str] = {}
+    fail_start_ids: set[str] = set()
+    start_calls: list[str] = []
+    starting_polls: dict[str, int] = {}
+    stopping_polls: dict[str, int] = {}
+    stop_ev = threading.Event()
+
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(("127.0.0.1", 0))
+    port = srv.getsockname()[1]
+    srv.listen(16)
+    srv.settimeout(0.2)
+    base_url = f"http://127.0.0.1:{port}"
+
+    def _handle(conn: socket.socket) -> None:
+        with conn:
+            try:
+                method, target, _hdrs, _body, _left = _read_raw_http_request(conn)
+            except Exception:
+                return
+            status = 200
+            resp_obj: dict = {}
+
+            if method == "POST" and target == "/sandbox":
+                counters["seq"] += 1
+                sid = f"day-stop-{counters['seq']}"
+                states[sid] = "started"
+                resp_obj = {"id": sid, "state": "started", "toolboxProxyUrl": f"{base_url}/toolbox"}
+            elif method == "GET" and target.startswith("/sandbox/") and not target.endswith("/toolbox-proxy-url"):
+                sid = target.split("/")[2]
+                st = states.get(sid)
+                if st is None:
+                    status = 404
+                    resp_obj = {"message": "not found"}
+                else:
+                    if st == "starting":
+                        starting_polls[sid] = starting_polls.get(sid, 0) + 1
+                        if starting_polls[sid] >= 2:
+                            st = "started"
+                            states[sid] = st
+                    elif st == "stopping":
+                        stopping_polls[sid] = stopping_polls.get(sid, 0) + 1
+                        if stopping_polls[sid] >= 2:
+                            st = "stopped"
+                            states[sid] = st
+                    resp_obj = {"id": sid, "state": st, "toolboxProxyUrl": f"{base_url}/toolbox"}
+            elif method == "POST" and target.startswith("/sandbox/") and target.endswith("/start"):
+                sid = target.split("/")[2]
+                start_calls.append(sid)
+                if sid in fail_start_ids:
+                    status = 500
+                    resp_obj = {"message": "cannot start stopped sandbox"}
+                else:
+                    starting_polls[sid] = 0
+                    states[sid] = "starting"
+                    resp_obj = {"id": sid, "state": "starting", "toolboxProxyUrl": f"{base_url}/toolbox"}
+            elif method == "POST" and target.startswith("/toolbox/") and target.endswith("/process/execute"):
+                sid = target.split("/")[2]
+                if states.get(sid) != "started":
+                    status = 400
+                    resp_obj = {
+                        "message": "bad request: failed to resolve container IP after 3 attempts: no IP address found. Is the Sandbox started?"
+                    }
+                else:
+                    resp_obj = {"exitCode": 0, "result": f"ok:{sid}"}
+
+            raw = json.dumps(resp_obj).encode("utf-8")
+            conn.sendall(
+                f"HTTP/1.1 {status} Status\r\nContent-Type: application/json\r\nContent-Length: {len(raw)}\r\nConnection: close\r\n\r\n".encode("ascii")
+                + raw
+            )
+
+    def _serve() -> None:
+        while not stop_ev.is_set():
+            try:
+                c, _ = srv.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            threading.Thread(target=_handle, args=(c,), daemon=True).start()
+
+    srv_thread = threading.Thread(target=_serve, daemon=True)
+    srv_thread.start()
+
+    try:
+        profile = {"image": "python:3.12-slim", "egress": "allow_all"}
+        cfg = {
+            "backend": "daytona",
+            "api_url": base_url,
+            "profiles": {"p": profile},
+        }
+        mgr = AgentSandboxManager(cfg, base_dir=tmp_path, threads=InMemoryThreadStore())
+        try:
+            # 1. Initial acquire creates day-stop-1
+            sbx1, _, created1, _ = mgr.acquire("Worker", "th-stop", "p", profile)
+            assert created1 is True
+            assert sbx1.sandbox_id == "day-stop-1"
+            assert sbx1.exec("echo 1").stdout == "ok:day-stop-1"
+
+            # 2. Sandbox stops externally -> next acquire restarts it via POST /sandbox/{id}/start (same sandbox ID, created=False)
+            states["day-stop-1"] = "stopped"
+            sbx2, _, created2, _ = mgr.acquire("Worker", "th-stop", "p", profile)
+            assert created2 is False
+            assert sbx2.sandbox_id == "day-stop-1"
+            assert "day-stop-1" in start_calls
+            assert states["day-stop-1"] == "started"
+            assert sbx2.exec("echo 2").stdout == "ok:day-stop-1"
+
+            # 3. Sandbox stops and cannot be started -> acquire treats lease as stale and provisions replacement day-stop-2
+            states["day-stop-1"] = "stopped"
+            fail_start_ids.add("day-stop-1")
+            sbx3, _, created3, _ = mgr.acquire("Worker", "th-stop", "p", profile)
+            assert created3 is True
+            assert sbx3.sandbox_id == "day-stop-2"
+            assert mgr.lease_store.load("Worker", "th-stop").sandbox_id == "day-stop-2"
+            assert sbx3.exec("echo 3").stdout == "ok:day-stop-2"
+
+            # 4. Sandbox stops mid-turn -> exec hits HTTP 400 "Is the Sandbox started?", restarts day-stop-2, and retries on same sandbox
+            states["day-stop-2"] = "stopped"
+            res_restarted = sbx3.exec("echo 4")
+            assert res_restarted.exit_code == 0
+            assert res_restarted.stdout == "ok:day-stop-2"
+            assert sbx3.sandbox_id == "day-stop-2"
+            assert "day-stop-2" in start_calls
+
+            # 5. Sandbox stops mid-turn and start fails -> exec replaces with day-stop-3 and retries
+            states["day-stop-2"] = "stopped"
+            fail_start_ids.add("day-stop-2")
+            res_replaced = sbx3.exec("echo 5")
+            assert res_replaced.exit_code == 0
+            assert res_replaced.stdout == "ok:day-stop-3"
+            assert sbx3.sandbox_id == "day-stop-3"
+            assert mgr.lease_store.load("Worker", "th-stop").sandbox_id == "day-stop-3"
+
+            # 6. Sandbox in transitional "stopping" state during acquire waits until stopped, then starts day-stop-3
+            stopping_polls["day-stop-3"] = 0
+            states["day-stop-3"] = "stopping"
+            sbx4, _, created4, _ = mgr.acquire("Worker", "th-stop", "p", profile)
+            assert created4 is False
+            assert sbx4.sandbox_id == "day-stop-3"
+            assert states["day-stop-3"] == "started"
+            assert sbx4.exec("echo 6").stdout == "ok:day-stop-3"
+        finally:
+            mgr.close()
+    finally:
+        stop_ev.set()
+        srv.close()
+        srv_thread.join(timeout=2)
+
