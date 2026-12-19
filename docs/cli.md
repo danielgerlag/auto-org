@@ -9,7 +9,7 @@ description: Complete aorg CLI reference and AI agent authoring/implementation s
 
 ### Install
 
-The examples on `main` use the current `.aorg` grammar, which can be newer than the latest release (currently `v0.1.0-preview.10`, which cannot parse them). Use a CLI built from the same clone as your examples, or pair a released CLI with that release's examples. See [Installing](/installing#aorg-cli) for Homebrew, winget, and Windows commands.
+The examples on `main` use the current `.aorg` grammar, which can be newer than a released CLI. Use a CLI built from the same clone as your examples, or pair a released CLI with that release's examples. See [Installing](/installing#aorg-cli) for Homebrew, winget, and Windows commands.
 
 **Option 1: Standalone binary built from your clone (matches the current examples)**
 
@@ -82,7 +82,7 @@ Use `aorg ui [--connect <origin>]... [--config fleet.json] [--port 5180]` for a 
 | `aorg skill add <github:...\|https://...> [--dir <dir>] [--name <SkillName>]` | Fetches and pins a remote skill into `aorg.lock` and prints its `.aorg` declaration snippet. |
 | `aorg mcp import (--url <url> \| --cmd <cmd> \| --stdio "<cmd>" \| --bindings <toml> --tool <Name> \| --mcp-json <json> [--server <name>] \| -- <cmd> <args...>) [--name <Name>] [--snippet] [--single] [--effect <class>] [-o <file.aorg>] [--emit-bindings <file.toml>] [--json]` | Introspects any stdio or Streamable HTTP MCP server via JSON-RPC `tools/list` (with pagination) and generates an importable `.aorg` `lib` (or bare `--snippet` `tool` blocks) plus matching `[tools.<Name>]` TOML bindings (including `map.*` entries for sanitized op names). Splits tools by MCP `annotations` (`readOnlyHint` → `<Name>Read`, `destructiveHint` → `<Name>Irreversible`, otherwise `<Name>Mutate`) when annotations differ, unless `--single` or `--effect` is passed. |
 | `aorg contracts <spec.aorg> --lang csharp\|python [-o <file>]` | Generates zero-logic typed message DTOs, enums, name constants, and tool interfaces (`I*Tool` in C# or `Protocol` in Python). |
-| `aorg diff <old.aorg> <new.aorg> [--impact [--trace] [--json] [--json-out <file>] [--markdown <file>] [--max-states N] [--fail-on confirmed\|review] [--old-label <name>] [--new-label <name>]]` | Compares `contract_sha256`, `law_sha256`, and actor state schemas to classify an upgrade as `NO_SEMANTIC_CHANGE`, `HOT_SWAP_SAFE`, `MIGRATION_SAFE`, or `REDEPLOY_REQUIRED`. `--impact` adds a [behavioral policy diff](#behavioral-policy-diffs): the old version's guarantees are re-checked against the new org, and new permissions, lost approval gates, routing changes and reduced proof scope are reported. |
+| `aorg diff <old.aorg> <new.aorg> [--impact [--trace [<flight.jsonl> [--bindings <file.toml>]]] [--json] [--json-out <file>] [--markdown <file>] [--max-states N] [--fail-on confirmed\|review] [--old-label <name>] [--new-label <name>]]` | Compares `contract_sha256`, `law_sha256`, and actor state schemas to classify an upgrade as `NO_SEMANTIC_CHANGE`, `HOT_SWAP_SAFE`, `MIGRATION_SAFE`, or `REDEPLOY_REQUIRED`. `--impact` adds a [behavioral policy diff](#behavioral-policy-diffs): re-check the old guarantees, flag changed authority or coverage, and optionally replay historical requests. |
 | `aorg conformance <spec.aorg> -o <vectors.json>` | Exports golden deterministic step-kernel execution vectors for cross-language runtime parity tests. |
 | `aorg replay <bundle.orgir.json> <trace.json\|trace.jsonl>` | Deterministically replays recorded execution traces (including pre-commit judge/tool results) to verify invariants and deduplication offline. |
 | `aorg replay <scenario.replay.json>` | Replays a model-checker counterexample written by `aorg verify --emit-test` against the real `OrgFabricEngine` with scripted agents, tools, judges, and approvals, and prints whether the violation reproduces plus a step-by-step log. Exits `1` when it reproduces, `2` when the replay is inconclusive, `0` otherwise. |
@@ -110,6 +110,8 @@ Use `aorg ui [--connect <origin>]... [--config fleet.json] [--port 5180]` for a 
 
 Both versions of an org can pass `aorg verify` while the new one allows something the old one forbade: a pull request can relax a threshold and rewrite the matching invariant in the same edit. `aorg diff <old.aorg> <new.aorg> --impact` keeps the old version's guarantees, taken from the old file, and checks them against the new org with the same model checker as `aorg verify`. The legacy classification is printed first and is unchanged.
 
+The check uses the original scenario's limits and the combined numeric representatives for matching input fields on both sides. This avoids blaming the candidate for an older bug that only became visible at a new boundary. `--max-states N` caps each search, including scenarios with a higher `max_states` declaration.
+
 ```bash
 aorg diff desk-main.aorg desk.aorg --impact
 # Status: HOT_SWAP_SAFE (...)
@@ -133,6 +135,14 @@ Every result has one of four statuses, and anything that could not be compared i
 
 The verdict is `BEHAVIOR_CHANGED` when anything is confirmed, `REVIEW_REQUIRED` when anything is potential or unsupported, and `NO_BEHAVIOR_CHANGE_FOUND` otherwise. The command exits 0 unless `--fail-on confirmed` (fail on confirmed changes) or `--fail-on review` (fail on anything but `NO_BEHAVIOR_CHANGE_FOUND`) is passed. `--json` prints the structured report instead of text; `--json-out` and `--markdown` write it, the Markdown as a pull-request summary in which every name and expression from the specs is escaped. `--old-label` and `--new-label` set the file names shown in output.
 
+To estimate operational impact too, supply a [recorded replay log](/observability#counterfactual-replay-in-mission-control-what-if):
+
+```bash
+aorg diff old.aorg new.aorg --impact --trace flight.jsonl --markdown impact.md
+```
+
+With a file, `--trace` replays both laws in isolation and adds changed, uncertain, incompatible and incomplete request counts, approval workload and priced versus unpriced calls. No effects are dispatched. The old spec is assumed to match the recording. By default each side uses its own declared tunables and tool prices; `--bindings <file.toml>` supplies shared tunable overrides and tool prices for both. Invalid recordings fail; a trace longer than 50,000 turns is flagged as partial. Replay differences or partial results require review, **not** a confirmed proof violation. Markdown shows aggregate estimates only; JSON also contains the detailed `replay` report, so treat it as sensitive.
+
 In GitHub Actions, set `impact-base-ref` on `danielgerlag/auto-org/actions/verify-dashboard` (with `fetch-depth: 0` on checkout) to run `--impact` on every modified or renamed `.aorg` file under `paths` and append the results to the job summary:
 
 ```yaml
@@ -147,6 +157,7 @@ In GitHub Actions, set `impact-base-ref` on `danielgerlag/auto-org/actions/verif
 ```
 
 The base commit is checked out in a temporary worktree so relative imports resolve. Deleted specs and specs that could not be compared are listed in the summary. The action writes `impact/summary.md` and one JSON report per spec to the dashboard directory, and exposes `impact-summary-file` and `impact-verdict` outputs.
+
 ### Assurance policies
 
 `verify` and `build` enforce an org's [assurance declaration](/verification/certificates-and-trust#assurance-policies) without extra flags. `verify-bundle` checks it on the accepted signature or fresh re-verification, even with `--policy dev` or `--policy unsafe`. For an assured org, use `mutate` rather than `verify --mutate` for filtered diagnostics.

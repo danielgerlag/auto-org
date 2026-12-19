@@ -13,13 +13,15 @@ It bundles the `.aorg` compiler and verifier, `OrgFabricEngine`, Microsoft Orlea
 
 ## 1. Install `aorg-server` and run locally with live UI
 
+Use a server from the same revision as your examples. For the current MCP gateway and Mission Control features in a clone, run `dotnet run --project src/maf/AutoOrg.Server --` in place of `aorg-server`. With a release binary, check out the matching release tag ([installation guide](/installing#aorg-cli)).
+
 **Option A: Prebuilt standalone binary (no `.NET SDK` required)**
 
 Self-contained single-file `aorg-server` binaries for `linux-x64`, `linux-arm64`, `osx-arm64`, `osx-x64`, and `win-x64` are published on [GitHub Releases](https://github.com/danielgerlag/auto-org/releases) with `SHA256SUMS.txt` (and as `binaries-<rid>` artifacts on [CI runs on `main`](https://github.com/danielgerlag/auto-org/actions/workflows/ci.yml)). Selected pull request checks build and smoke-test `linux-x64` only.
 
 ```bash
 # macOS / Linux (set RID to osx-arm64, osx-x64, linux-x64, or linux-arm64)
-VERSION="v0.1.0-preview.4"
+VERSION="v0.1.0-preview.10"
 RID="linux-x64"
 mkdir -p ~/.local/bin
 curl -fsSL "https://github.com/danielgerlag/auto-org/releases/download/${VERSION}/aorg-server-${RID}.tar.gz" \
@@ -31,7 +33,7 @@ chmod +x ~/.local/bin/aorg-server
 
 ```powershell
 # Windows (PowerShell, win-x64)
-$Version = "v0.1.0-preview.4"
+$Version = "v0.1.0-preview.10"
 New-Item -ItemType Directory -Force "$HOME\.local\bin" | Out-Null
 Invoke-WebRequest "https://github.com/danielgerlag/auto-org/releases/download/$Version/aorg-server-win-x64.zip" -OutFile aorg-server.zip
 Expand-Archive aorg-server.zip -DestinationPath "$HOME\.local\bin" -Force

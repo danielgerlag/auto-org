@@ -9,14 +9,15 @@ namespace AutoOrg.Cli;
 internal static class DiffImpactCommand
 {
     public const string Usage =
-        "aorg diff <old.aorg> <new.aorg> [--impact [--trace] [--json] [--json-out <file>] [--markdown <file>] [--max-states N]\n" +
+        "aorg diff <old.aorg> <new.aorg> [--impact [--trace [<flight.jsonl> [--bindings <file.toml>]]] [--json] [--json-out <file>] [--markdown <file>] [--max-states N]\n" +
         "      [--fail-on confirmed|review] [--old-label <name>] [--new-label <name>]]\n" +
         "  Compare contract_sha256 & law_sha256 to classify safe hot-swap vs breaking contract redeploy.\n" +
         "  --impact also re-checks every baseline (old) verify claim against the new org with the model checker and reports\n" +
         "  what becomes possible even when both versions pass: violated or withdrawn guarantees (with source-linked traces),\n" +
         "  new permissions, lost approval gates, changed routing, and reduced proof scope or coverage. Each finding is\n" +
         "  confirmed (concrete trace), potential (structural), bounded (holds within the baseline bounds) or unsupported\n" +
-        "  (not comparable). --trace prints every step's guards and state changes. --json prints the structured report;\n" +
+        "  (not comparable). --trace prints guards and state changes. With a replay file, also estimate historical impact\n" +
+        "  with the same optional tunable and tool-cost overrides on both sides. --json prints the structured report;\n" +
         "  --json-out / --markdown write it (Markdown is a PR-ready summary). --fail-on exits 1 on confirmed changes, or on\n" +
         "  anything needing review. --old-label/--new-label name the files in output (e.g. repo paths for temp checkouts).";
 
@@ -39,6 +40,7 @@ internal static class DiffImpactCommand
             _ => t.Pass(r.Verdict)
         };
         w.WriteLine($"{t.Bold("Behavioral impact:")} {verdict} {t.Dim(Counts(r))}");
+        if (r.Replay is { } replay) w.WriteLine(ReplaySummary(replay));
         foreach (var g in r.Guarantees.Where(g => g.Status == ImpactStatus.Confirmed))
         {
             w.WriteLine($"  {t.Fail("CONFIRMED")} {g.Verify}.{g.Name} [{g.Kind}] {t.Dim(Where(g.BaselineLocation))}");
@@ -97,6 +99,19 @@ internal static class DiffImpactCommand
         $"(confirmed={r.Count(ImpactStatus.Confirmed)}, potential={r.Count(ImpactStatus.Potential)}, " +
         $"unsupported={r.Count(ImpactStatus.Unsupported)}, bounded={r.Count(ImpactStatus.Bounded)})";
 
+    private static string ReplaySummary(CounterfactualReport replay)
+    {
+        var p = replay.Population;
+        var c = replay.Costs;
+        var priced = c.Lines.Any(l => l.UnitUsd is not null)
+            ? FormattableString.Invariant($"priced calls USD {c.BaselinePricedUsd:0.######} -> {c.CandidatePricedUsd:0.######}; ")
+            : "";
+        return $"Historical replay (estimate, not proof): {p.Changed}/{p.Correlations} changed, {p.Unchanged} unchanged, " +
+            $"{p.Uncertain} uncertain, {p.Incompatible} incompatible, {p.IncompleteTrace} incomplete. " +
+            $"Approval requests {c.BaselineApprovals} -> {c.CandidateApprovals}; {priced}unpriced calls {c.BaselineUnpricedCalls} -> {c.CandidateUnpricedCalls}." +
+            (replay.Trace.Truncated ? $" Only the last {replay.Trace.Records} turns were compared." : "");
+    }
+
     // ------------------------------------------------------------------ Markdown
 
     /// <summary>
@@ -122,6 +137,11 @@ internal static class DiffImpactCommand
         sb.AppendLine("|---|---|---|---|");
         sb.AppendLine($"| {r.Count(ImpactStatus.Confirmed)} | {r.Count(ImpactStatus.Potential)} | {r.Count(ImpactStatus.Unsupported)} | {r.Count(ImpactStatus.Bounded)} |");
         sb.AppendLine();
+        if (r.Replay is { } replay)
+        {
+            sb.AppendLine(ReplaySummary(replay));
+            sb.AppendLine();
+        }
 
         var confirmed = r.Guarantees.Where(g => g.Status == ImpactStatus.Confirmed).ToList();
         if (confirmed.Count > 0)

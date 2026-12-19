@@ -10,7 +10,7 @@ Install the `aorg` CLI to verify and compile `.aorg` specs, `aorg-server` to run
 ## `aorg` CLI
 
 ::: warning Match the CLI to the examples
-These docs and the examples on `main` use the current `.aorg` grammar, which can be newer than the latest release. Currently, the latest release (`v0.1.0-preview.10`) cannot parse them and stops at the first declaration. To run the current examples, use a CLI built from the same clone ([Option A](#option-a-standalone-binary-built-from-your-clone)). With a released CLI (Options B–E), use the examples from that release's tag.
+These docs and the examples on `main` use the current `.aorg` grammar. Older CLIs such as `v0.1.0-preview.10` expect a brace after the org header and cannot parse this syntax. To run the current examples, use a CLI built from the same clone ([Option A](#option-a-standalone-binary-built-from-your-clone)). With a released CLI (Options B–E), use the examples from that release's tag.
 :::
 
 ### Option A: Standalone binary built from your clone

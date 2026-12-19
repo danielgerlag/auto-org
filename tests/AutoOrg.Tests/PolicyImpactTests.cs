@@ -225,6 +225,46 @@ public sealed class PolicyImpactTests
     }
 
     [Fact]
+    public async Task Cli_HistoricalImpact_SeparatesReplayedRequestsFromProofAndDoesNotPublishIdentifiersToMarkdown()
+    {
+        var dir = Directory.CreateTempSubdirectory("aorg-impact-trace-");
+        try
+        {
+            var baseline = Example("learning-curve", "02-human-gate.aorg");
+            var oldPath = Path.Combine(dir.FullName, "old.aorg");
+            var newPath = Path.Combine(dir.FullName, "new.aorg");
+            var trace = Path.Combine(dir.FullName, "flight.jsonl");
+            var bindings = Path.Combine(dir.FullName, "aorg.toml");
+            var md = Path.Combine(dir.FullName, "result.md");
+            await File.WriteAllTextAsync(oldPath, baseline);
+            await File.WriteAllTextAsync(newPath, baseline.Replace("amount_usd <= 50 => Auto", "amount_usd <= 30 => Auto"));
+            await File.WriteAllTextAsync(trace, """
+                {"envelopeId":"e1","correlationId":"internal-A","sender":"Employee","target":"ExpenseGateActor","msgType":"ExpenseClaim","payload":{"claim_id":"A","amount_usd":20}}
+                {"envelopeId":"e2","correlationId":"internal-B","sender":"Employee","target":"ExpenseGateActor","msgType":"ExpenseClaim","payload":{"claim_id":"B","amount_usd":40}}
+                """);
+            await File.WriteAllTextAsync(bindings, "[tools.PayoutApi]\ncost_usd_per_call = 0.25\n");
+            var output = new StringWriter();
+            var error = new StringWriter();
+            string[] args = ["diff", oldPath, newPath, "--impact", "--trace", trace, "--bindings", bindings, "--markdown", md, "--json"];
+            Assert.True(await AorgCliRunner.RunAsync(args, output, error) == 0, error.ToString());
+            var json = System.Text.Json.Nodes.JsonNode.Parse(output.ToString())!;
+            Assert.Equal(ImpactVerdicts.ReviewRequired, (string?)json["verdict"]);
+            Assert.Equal(1, (int)json["replay"]!["population"]!["changed"]!);
+            Assert.False((bool)json["replay"]!["proof"]!["established"]!);
+            var summary = await File.ReadAllTextAsync(md);
+            Assert.Contains("1/2 changed", summary);
+            Assert.Contains("Approval requests 0 -> 1", summary);
+            Assert.Contains("USD 0.5 -> 0.25", summary);
+            Assert.DoesNotContain("internal-B", summary);
+
+            await File.AppendAllTextAsync(trace, "\nnot a replay record");
+            Assert.NotEqual(0, await AorgCliRunner.RunAsync(args, new StringWriter(), error));
+            Assert.Contains("Malformed replay record", error.ToString());
+        }
+        finally { dir.Delete(recursive: true); }
+    }
+
+    [Fact]
     public async Task Cli_KeepsLegacyOutputAndAddsImpactOnRequest()
     {
         var dir = Path.Combine(Path.GetTempPath(), "aorg-impact-" + Guid.NewGuid().ToString("N")[..8]);

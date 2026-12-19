@@ -80,6 +80,8 @@ public sealed record PolicyImpactReport(
     IReadOnlyList<ImpactFinding> Findings,
     IReadOnlyList<string> Limitations)
 {
+    public CounterfactualReport? Replay { get; init; }
+
     public int Count(string status) =>
         Guarantees.Count(g => g.Status == status) + Findings.Count(f => f.Status == status);
 }
@@ -93,6 +95,8 @@ public sealed record PolicyImpactOptions
     /// <summary>Display names for each side's root file (e.g. a repository path when parsing a temporary checkout).</summary>
     public string? BaselineLabel { get; init; }
     public string? CandidateLabel { get; init; }
+    public IReadOnlyList<ReplayTraceRecord>? ReplayTrace { get; init; }
+    public CounterfactualOptions? ReplayOptions { get; init; }
 }
 
 /// <summary>
@@ -108,7 +112,8 @@ public static class PolicyImpactAnalyzer
     private const string Inconclusive = "inconclusive";
     private const string NotChecked = "unsupported";
 
-    public static PolicyImpactReport Analyze(OrgSpec baseline, OrgSpec candidate, PolicyImpactOptions? options = null)
+    public static PolicyImpactReport Analyze(OrgSpec baseline, OrgSpec candidate, PolicyImpactOptions? options = null,
+        CancellationToken ct = default)
     {
         options ??= new PolicyImpactOptions();
         var upgrade = StateMigrator.ClassifyUpgrade(baseline, candidate);
@@ -140,6 +145,7 @@ public static class PolicyImpactAnalyzer
         }
         foreach (var bv in baseline.Verifications)
         {
+            ct.ThrowIfCancellationRequested();
             var cv = candidate.Verifications.FirstOrDefault(v => v.Name == bv.Name);
             if (cv is null)
                 findings.Add(new("proof-scope", ImpactStatus.Potential, $"Verify block `{bv.Name}` removed",
@@ -166,6 +172,20 @@ public static class PolicyImpactAnalyzer
         findings.AddRange(CompareRouting(baseline, candidate, loc));
         findings.AddRange(CompareCoverage(baseline, candidate, options.MaxStates, loc));
 
+        CounterfactualReport? replay = null;
+        if (options.ReplayTrace is { } trace)
+        {
+            if (trace.Count == 0) throw new CounterfactualInputException("The trace contains no replayable turns.");
+            replay = CounterfactualComparer.Compare(baseline, candidate, trace, options.ReplayOptions, ct);
+            var population = replay.Population;
+            if (population.Changed > 0)
+                findings.Add(new("replay", ImpactStatus.Potential, "Historical requests change",
+                    $"{population.Changed} of {population.Correlations} correlations would have different outcomes or actions."));
+            if (population.Changed + population.Unchanged < population.Correlations || replay.Trace.Truncated)
+                findings.Add(new("replay", ImpactStatus.Unsupported, "Historical comparison is partial",
+                    "The trace is truncated or some requests cannot be fully replayed."));
+        }
+
         if (guarantees.Any(g => g.Kind is "conservation" or "key_relation"))
             limitations.Add("Conservation and same-key relational claims need induction (`aorg prove`); --impact lists them but does not re-check them.");
         limitations.Add("Structural findings flag changes to review, not necessarily a reachable violation. This comparison is not a proof of equivalence or a certification of the candidate.");
@@ -176,7 +196,7 @@ public static class PolicyImpactAnalyzer
             : ImpactVerdicts.NoChangeFound;
 
         return new(baseline.Name, baseline.Version, candidate.Name, candidate.Version, upgrade.Classification, upgrade.Detail,
-            verdict, guarantees, findings, limitations);
+            verdict, guarantees, findings, limitations) { Replay = replay };
     }
 
     // ------------------------------------------------------------------ guarantees

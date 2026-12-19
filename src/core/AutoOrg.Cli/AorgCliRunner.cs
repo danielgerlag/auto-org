@@ -128,7 +128,7 @@ public static class AorgCliRunner
                 "skill" => await CmdSkillAsync(rest, stdout, stderr, ct),
                 "mcp" => await McpImportCommand.RunAsync(rest, stdout, stderr, ct),
                 "contracts" => await CmdContractsAsync(rest, stdout, stderr),
-                "diff" => await CmdDiffAsync(rest, stdout, stderr, theme, jsonFlag),
+                "diff" => await CmdDiffAsync(rest, stdout, stderr, theme, jsonFlag, ct),
                 "conformance" => await CmdConformanceAsync(rest, stdout, stderr),
                 "replay" => await CmdReplayAsync(rest, stdout, stderr),
                 "curate" => await CmdCurateAsync(rest, stdout, stderr),
@@ -213,7 +213,7 @@ public static class AorgCliRunner
         w.WriteLine("      Sign a verifier soundness advisory list.");
         w.WriteLine(Cmd("contracts", "<spec.aorg> --lang <csharp|python> [-o <output-file>]"));
         w.WriteLine("      Project Plane 2 zero-logic DTOs and typed tool/extern interfaces.");
-        w.WriteLine(Cmd("diff", "<old.aorg> <new.aorg> [--impact [--trace] [--markdown <file>] [--fail-on confirmed|review]]"));
+        w.WriteLine(Cmd("diff", "<old.aorg> <new.aorg> [--impact [--trace [<flight.jsonl>]] [--markdown <file>] [--fail-on confirmed|review]]"));
         w.WriteLine("      Compare contract_sha256 & law_sha256 (safe hot-swap vs breaking contract redeploy).");
         w.WriteLine("      --impact re-checks the old guarantees on the new org and reports what becomes possible.");
         w.WriteLine();
@@ -1039,7 +1039,7 @@ public static class AorgCliRunner
         return 0;
     }
 
-    private static async Task<int> CmdDiffAsync(string[] args, TextWriter stdout, TextWriter stderr, CliTheme theme, bool json)
+    private static async Task<int> CmdDiffAsync(string[] args, TextWriter stdout, TextWriter stderr, CliTheme theme, bool json, CancellationToken ct)
     {
         if (args.Length < 2) { stderr.WriteLine("Usage: aorg diff <old.aorg> <new.aorg> [--impact]"); return 1; }
         bool impact = args.Contains("--impact");
@@ -1049,17 +1049,20 @@ public static class AorgCliRunner
             stderr.WriteLine("--fail-on must be `confirmed` or `review`.");
             return 1;
         }
-        var oldSrc = await File.ReadAllTextAsync(args[0]);
-        var newSrc = await File.ReadAllTextAsync(args[1]);
         var oldSpec = AorgParser.ParseFile(args[0]);
-        var newSpec = AorgParser.ParseFile(args[1]);
-        var ok = new ProofAttestation("dev_bfs", true, 1, 1, [], "diff");
-        var oldB = OrgBundle.Build(oldSpec, oldSrc, ok);
-        var newB = OrgBundle.Build(newSpec, newSrc, ok);
+        OrgSpec newSpec;
+        try { newSpec = AorgParser.ParseFile(args[1]); }
+        catch (FormatException ex)
+        {
+            stderr.WriteLine(theme.FormatParseError(args[1], ex));
+            return 1;
+        }
 
-        var cls = StateMigrator.ClassifyUpgrade(oldSpec, newSpec);
         if (!(impact && json))
         {
+            var oldB = OrgBundle.ComputeHashes(oldSpec);
+            var newB = OrgBundle.ComputeHashes(newSpec);
+            var cls = StateMigrator.ClassifyUpgrade(oldSpec, newSpec);
             stdout.WriteLine($"Old: {oldSpec.Name} v{oldSpec.Version} | contract={oldB.ContractSha256[..12]} | law={oldB.LawSha256[..12]}");
             stdout.WriteLine($"New: {newSpec.Name} v{newSpec.Version} | contract={newB.ContractSha256[..12]} | law={newB.LawSha256[..12]}");
             stdout.WriteLine($"Status: {cls.Classification} ({cls.Detail})");
@@ -1074,14 +1077,48 @@ public static class AorgCliRunner
             stderr.WriteLine("--max-states must be a positive integer.");
             return 1;
         }
+        var tracePath = GetOption(args, "--trace");
+        CounterfactualTraceParse? trace = null;
+        CounterfactualOptions? replay = null;
+        if (tracePath is not null && !tracePath.StartsWith("--", StringComparison.Ordinal))
+        {
+            trace = CounterfactualComparer.ParseTrace(await File.ReadAllTextAsync(tracePath, ct));
+            if (trace.MalformedLines > 0 || trace.Records.Count == 0)
+            {
+                stderr.WriteLine(trace.MalformedLines > 0
+                    ? $"Malformed replay record(s) in {tracePath}: {string.Join(", ", trace.MalformedLineNumbers)}."
+                    : $"No replayable turns in {tracePath}.");
+                return 1;
+            }
+            var bindings = GetOption(args, "--bindings") is { } path ? OrgBindingsLoader.LoadFile(path) : null;
+            replay = new CounterfactualOptions
+            {
+                TraceTruncated = trace.Truncated,
+                BaselineTunables = bindings?.Tunables,
+                CandidateTunables = bindings?.Tunables,
+                Costs = new CounterfactualCostModel
+                {
+                    ToolUsd = bindings?.Tools?.Where(p => p.Value.CostUsdPerCall > 0)
+                        .ToDictionary(p => p.Key, p => p.Value.CostUsdPerCall, StringComparer.Ordinal),
+                    Sources = ["Tool prices: configured cost_usd_per_call or the spec's declared cost_usd."]
+                }
+            };
+        }
+        if (args.Contains("--bindings") && (trace is null || GetOption(args, "--bindings") is null))
+        {
+            stderr.WriteLine("Use --bindings <file.toml> with --impact --trace <flight.jsonl>.");
+            return 1;
+        }
         var report = PolicyImpactAnalyzer.Analyze(oldSpec, newSpec, new PolicyImpactOptions
         {
             MaxStates = maxStates,
             BaselinePath = args[0],
             CandidatePath = args[1],
             BaselineLabel = oldLabel,
-            CandidateLabel = newLabel
-        });
+            CandidateLabel = newLabel,
+            ReplayTrace = trace?.Records,
+            ReplayOptions = replay
+        }, ct);
         if (json) stdout.WriteLine(DiffImpactCommand.ToJson(report));
         else DiffImpactCommand.RenderText(stdout, theme, report, args.Contains("--trace"));
         if (GetOption(args, "--json-out") is { } jsonOut)
