@@ -3,6 +3,7 @@ using System.Net.Sockets;
 using System.Text;
 using System.Text.Json;
 using AutoOrg.Core;
+using AutoOrg.Persistence.Postgres;
 using AutoOrg.Runtime;
 using AutoOrg.Runtime.Maf;
 using AutoOrg.Runtime.Orleans;
@@ -412,6 +413,53 @@ public sealed class RoleSlaTimeoutTests
         Assert.Equal(true, state!["granted"]);
         var approvals = Assert.IsAssignableFrom<IEnumerable<string>>(state["approvals"]);
         Assert.Contains("BackupDesk", approvals);
+    }
+
+    [Fact]
+    public async Task DeferredInbox_InMemoryReloadCoversStaleAssignmentsAndEscalations()
+    {
+        var store = new InMemoryDeferredRoleTaskStore();
+        await CheckStaleWriter(() => store);
+    }
+
+    [Fact]
+    public async Task DeferredInbox_JsonReloadCoversStaleAssignmentsAndEscalations()
+    {
+        var dir = NewDir();
+        try { await CheckStaleWriter(() => new JsonFileDeferredRoleTaskStore(dir)); }
+        finally { TryDelete(dir); }
+    }
+
+    [PersistenceProviderFact]
+    public async Task DeferredInbox_PostgresReloadCoversStaleAssignmentsAndEscalations()
+    {
+        var db = PostgresConnectionSource.ForConnectionString(Environment.GetEnvironmentVariable("AUTOORG_PERSISTENCE_POSTGRES")!);
+        await CheckStaleWriter(() => new PostgresDeferredRoleTaskStore(db));
+    }
+
+    private static async Task CheckStaleWriter(Func<IDeferredRoleTaskStore> createStore)
+    {
+        var clock = new ManualTimeProvider(TimeProvider.System.GetUtcNow());
+        var scope = Guid.NewGuid().ToString("N");
+        var primary = new RoleDecl("Primary", "escalate", "Desk", "1m");
+        var desk = new RoleDecl("Desk", "expire", null);
+        var writer = new DeferredRoleTaskInbox(createStore(), scope, roles: [primary, desk], timeProvider: clock);
+        var updater = new DeferredRoleTaskInbox(createStore(), scope, roles: [primary, desk], timeProvider: clock);
+        var req = new RoleTaskRequest("c", "Probe", "Primary", "Approve", "h",
+            new Dictionary<string, object?>(), null, "k", "id", "e");
+        await writer.AssignRoleTaskAsync(req);
+        await writer.AssignRoleTaskAsync(req with { CorrelationId = "before", RoleName = "Desk" });
+        clock.Advance(TimeSpan.FromMinutes(2));
+        await updater.UpdateRolesAsync([primary, desk with { SlaDuration = "10m" }]);
+        // The old writer is still using its pre-reload roles after the store scan.
+        await writer.AssignRoleTaskAsync(req with { CorrelationId = "other", RoleName = "Desk" });
+        Assert.Single(await writer.SweepExpiredAsync());
+        var tasks = await updater.ListAsync();
+        Assert.Equal(3, tasks.Count);
+        Assert.All(tasks, task => Assert.Equal(task.RequestedAt.AddMinutes(10), task.ExpiresAt));
+        await updater.UpdateRolesAsync([primary, desk]);
+        await updater.AssignRoleTaskAsync(req with { CorrelationId = "removed", RoleName = "Desk" });
+        Assert.Null(Assert.Single(await updater.ListAsync(), t => t.CorrelationId == "removed").ExpiresAt);
     }
 
     [Fact]

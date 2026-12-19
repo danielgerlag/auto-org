@@ -83,17 +83,25 @@ public sealed class DeferredRoleTaskInbox : IRoleTaskHandler
     public async Task UpdateRolesAsync(IReadOnlyList<RoleDecl>? roles, CancellationToken ct = default)
     {
         var next = BuildRoleMap(roles);
-        var changes = new Dictionary<string, TimeSpan>(StringComparer.Ordinal);
-        foreach (var (name, role) in next)
+        await ApplyRoleChangesAsync(_roles, next, ct).ConfigureAwait(false);
+        _roles = next;
+    }
+
+    internal Task ApplyChangesFromAsync(DeferredRoleTaskInbox previous, CancellationToken ct)
+        => ApplyRoleChangesAsync(previous._roles, _roles, ct);
+
+    private async Task ApplyRoleChangesAsync(Dictionary<string, RoleDecl> previous, Dictionary<string, RoleDecl> next, CancellationToken ct)
+    {
+        var changes = new Dictionary<string, TimeSpan?>(StringComparer.Ordinal);
+        foreach (var name in previous.Keys.Union(next.Keys, StringComparer.Ordinal))
         {
-            if (_roles.GetValueOrDefault(name)?.SlaDuration == role.SlaDuration)
+            var duration = next.GetValueOrDefault(name)?.SlaDuration;
+            if (previous.GetValueOrDefault(name)?.SlaDuration == duration)
                 continue;
-            if (DurationParser.TryParse(role.SlaDuration, out var sla))
-                changes[name] = sla;
+            changes[name] = DurationParser.TryParse(duration, out var sla) ? sla : null;
         }
         if (changes.Count > 0)
             await _store.ApplyRoleSlasAsync(_scope, changes, ct).ConfigureAwait(false);
-        _roles = next;
     }
 
     private static Dictionary<string, RoleDecl> BuildRoleMap(IReadOnlyList<RoleDecl>? roles)
@@ -682,18 +690,38 @@ public interface IDeferredRoleTaskStore
     Task<DeferredRoleTaskRecord?> TryStartRecoveryAsync(DeferredRoleTaskRecord candidate, DateTimeOffset cutoff, CancellationToken ct)
         => Task.FromResult<DeferredRoleTaskRecord?>(null);
     Task<DeferredRoleTaskRecord?> TryResolveExpiredAsync(string scope, string taskId, DateTimeOffset now, DeferredRoleTaskRecord? replacement, CancellationToken ct);
-    Task ApplyRoleSlasAsync(string scope, IReadOnlyDictionary<string, TimeSpan> roleSlas, CancellationToken ct);
+    Task ApplyRoleSlasAsync(string scope, IReadOnlyDictionary<string, TimeSpan?> roleSlas, CancellationToken ct);
     Task ReleaseClaimAsync(string scope, string taskId, CancellationToken ct);
     Task<DeferredRoleTaskRecord?> TryRemoveAsync(string scope, string taskId, CancellationToken ct);
+}
+
+// Publish changes under the same gate as inserts, including writes from an older mount.
+internal sealed class RoleSlaGate
+{
+    private readonly Dictionary<(string Scope, string Role), (long Revision, TimeSpan? Sla)> _changes = [];
+    public long Revision { get; private set; }
+
+    public void Publish(string scope, IReadOnlyDictionary<string, TimeSpan?> changes)
+    {
+        Revision++;
+        foreach (var (role, sla) in changes)
+            _changes[(scope, role)] = (Revision, sla);
+    }
+
+    public DeferredRoleTaskRecord ForInsert(DeferredRoleTaskRecord task, long mountedAt = 0)
+        => _changes.TryGetValue((task.Scope, task.RoleName), out var change) && change.Revision > mountedAt
+            ? task with { ExpiresAt = task.RequestedAt + change.Sla }
+            : task;
 }
 
 public sealed class InMemoryDeferredRoleTaskStore : IDeferredRoleTaskStore
 {
     private readonly ConcurrentDictionary<string, DeferredRoleTaskRecord> _rows = new(StringComparer.Ordinal);
+    private readonly RoleSlaGate _gate = new();
 
     public Task UpsertAsync(DeferredRoleTaskRecord record, CancellationToken ct)
     {
-        _rows.TryAdd(Key(record.Scope, record.TaskId), record);
+        lock (_gate) _rows.TryAdd(Key(record.Scope, record.TaskId), _gate.ForInsert(record));
         return Task.CompletedTask;
     }
 
@@ -745,35 +773,46 @@ public sealed class InMemoryDeferredRoleTaskStore : IDeferredRoleTaskStore
     public Task<DeferredRoleTaskRecord?> TryResolveExpiredAsync(
         string scope, string taskId, DateTimeOffset now, DeferredRoleTaskRecord? replacement, CancellationToken ct)
     {
+        lock (_gate)
+            return Task.FromResult(ResolveExpired(scope, taskId, now, replacement is null ? null : _gate.ForInsert(replacement)));
+    }
+
+    private DeferredRoleTaskRecord? ResolveExpired(string scope, string taskId, DateTimeOffset now, DeferredRoleTaskRecord? replacement)
+    {
         var key = Key(scope, taskId);
         while (_rows.TryGetValue(key, out var current))
         {
             if (current.Resolving || !current.IsExpired(now))
-                return Task.FromResult<DeferredRoleTaskRecord?>(null);
+                return null;
             if (replacement is not null && string.Equals(replacement.TaskId, taskId, StringComparison.Ordinal))
             {
                 if (_rows.TryUpdate(key, replacement, current))
-                    return Task.FromResult<DeferredRoleTaskRecord?>(current);
+                    return current;
                 continue;
             }
             if (_rows.TryRemove(new KeyValuePair<string, DeferredRoleTaskRecord>(key, current)))
             {
                 if (replacement is not null)
                     _rows.TryAdd(Key(replacement.Scope, replacement.TaskId), replacement);
-                return Task.FromResult<DeferredRoleTaskRecord?>(current);
+                return current;
             }
         }
-        return Task.FromResult<DeferredRoleTaskRecord?>(null);
+        return null;
     }
 
-    public Task ApplyRoleSlasAsync(string scope, IReadOnlyDictionary<string, TimeSpan> roleSlas, CancellationToken ct)
+    public Task ApplyRoleSlasAsync(string scope, IReadOnlyDictionary<string, TimeSpan?> roleSlas, CancellationToken ct)
     {
-        var prefix = scope + "\n";
-        foreach (var (key, current) in _rows)
+        lock (_gate)
         {
-            if (!key.StartsWith(prefix, StringComparison.Ordinal) || current.ExpiresAt is not null) continue;
-            if (!roleSlas.TryGetValue(current.RoleName, out var sla)) continue;
-            _rows.TryUpdate(key, current with { ExpiresAt = current.RequestedAt + sla }, current);
+            foreach (var key in _rows.Keys)
+            {
+                while (_rows.TryGetValue(key, out var current) && current.Scope == scope && current.ExpiresAt is null
+                    && roleSlas.GetValueOrDefault(current.RoleName) is { } sla)
+                {
+                    if (_rows.TryUpdate(key, current with { ExpiresAt = current.RequestedAt + sla }, current)) break;
+                }
+            }
+            _gate.Publish(scope, roleSlas);
         }
         return Task.CompletedTask;
     }
@@ -812,15 +851,17 @@ public sealed class InMemoryDeferredRoleTaskStore : IDeferredRoleTaskStore
 
 public sealed class JsonFileDeferredRoleTaskStore : IDeferredRoleTaskStore
 {
-    private static readonly ConcurrentDictionary<string, object> Gates = new(StringComparer.Ordinal);
+    private static readonly ConcurrentDictionary<string, RoleSlaGate> Gates = new(StringComparer.Ordinal);
     private readonly string _path;
-    private readonly object _gate;
+    private readonly RoleSlaGate _gate;
+    private readonly long _mountedAt;
 
     public JsonFileDeferredRoleTaskStore(string directory)
     {
         Directory.CreateDirectory(directory);
         _path = Path.GetFullPath(Path.Combine(directory, "pending-role-tasks.json"));
-        _gate = Gates.GetOrAdd(_path, _ => new object());
+        _gate = Gates.GetOrAdd(_path, _ => new RoleSlaGate());
+        lock (_gate) _mountedAt = _gate.Revision;
     }
 
     public Task UpsertAsync(DeferredRoleTaskRecord record, CancellationToken ct)
@@ -829,7 +870,7 @@ public sealed class JsonFileDeferredRoleTaskStore : IDeferredRoleTaskStore
         {
             var rows = Read();
             if (rows.Any(r => r.Scope == record.Scope && r.TaskId == record.TaskId)) return Task.CompletedTask;
-            rows.Add(record);
+            rows.Add(_gate.ForInsert(record, _mountedAt));
             Write(rows);
         }
         return Task.CompletedTask;
@@ -884,6 +925,7 @@ public sealed class JsonFileDeferredRoleTaskStore : IDeferredRoleTaskStore
             if (index < 0 || rows[index].Resolving || !rows[index].IsExpired(now))
                 return Task.FromResult<DeferredRoleTaskRecord?>(null);
             var expired = rows[index];
+            if (replacement is not null) replacement = _gate.ForInsert(replacement, _mountedAt);
             if (replacement is not null && string.Equals(replacement.TaskId, taskId, StringComparison.Ordinal))
                 rows[index] = replacement;
             else
@@ -897,7 +939,7 @@ public sealed class JsonFileDeferredRoleTaskStore : IDeferredRoleTaskStore
         }
     }
 
-    public Task ApplyRoleSlasAsync(string scope, IReadOnlyDictionary<string, TimeSpan> roleSlas, CancellationToken ct)
+    public Task ApplyRoleSlasAsync(string scope, IReadOnlyDictionary<string, TimeSpan?> roleSlas, CancellationToken ct)
     {
         lock (_gate)
         {
@@ -907,11 +949,12 @@ public sealed class JsonFileDeferredRoleTaskStore : IDeferredRoleTaskStore
             {
                 var r = rows[i];
                 if (r.Scope != scope || r.ExpiresAt is not null) continue;
-                if (!roleSlas.TryGetValue(r.RoleName, out var sla)) continue;
+                if (roleSlas.GetValueOrDefault(r.RoleName) is not { } sla) continue;
                 rows[i] = r with { ExpiresAt = r.RequestedAt + sla };
                 changed = true;
             }
             if (changed) Write(rows);
+            _gate.Publish(scope, roleSlas);
         }
         return Task.CompletedTask;
     }
@@ -996,6 +1039,7 @@ public sealed class JsonFileDeferredRoleTaskStore : IDeferredRoleTaskStore
 public sealed class PostgresDeferredRoleTaskStore : IDeferredRoleTaskStore
 {
     private readonly PostgresConnectionSource _db;
+    private readonly long _mountedAt;
     private static readonly JsonSerializerOptions JsonOpts = new() { PropertyNamingPolicy = JsonNamingPolicy.CamelCase };
 
     public PostgresDeferredRoleTaskStore(PostgresConnectionSource db)
@@ -1013,23 +1057,56 @@ public sealed class PostgresDeferredRoleTaskStore : IDeferredRoleTaskStore
             CREATE INDEX IF NOT EXISTS ix_autoorg_pending_role_tasks_expires
                 ON autoorg_pending_role_tasks (scope, expires_at)
                 WHERE expires_at IS NOT NULL;
+            CREATE SEQUENCE IF NOT EXISTS autoorg_role_sla_revision;
+            CREATE TABLE IF NOT EXISTS autoorg_role_sla_changes (
+                scope TEXT NOT NULL,
+                role_name TEXT NOT NULL,
+                revision BIGINT NOT NULL,
+                sla_ticks BIGINT,
+                PRIMARY KEY (scope, role_name)
+            );
             """);
+        using var conn = _db.OpenConnection();
+        using var cmd = new NpgsqlCommand("SELECT nextval('autoorg_role_sla_revision')", conn);
+        _mountedAt = (long)cmd.ExecuteScalar()!;
+    }
+
+    // Shared locks allow concurrent writers. A reload takes the exclusive lock before scanning,
+    // so a writer either commits before the scan or sees the new policy in its next statement.
+    private async Task<DeferredRoleTaskRecord> ForInsertAsync(
+        DeferredRoleTaskRecord task, NpgsqlConnection conn, NpgsqlTransaction tx, CancellationToken ct)
+    {
+        await using var cmd = new NpgsqlCommand("""
+            SELECT pg_advisory_xact_lock_shared(hashtext('autoorg:role-sla'), hashtext(@scope));
+            SELECT sla_ticks FROM autoorg_role_sla_changes
+            WHERE scope = @scope AND role_name = @role AND revision > @mounted
+            """, conn, tx);
+        cmd.Parameters.AddWithValue("scope", task.Scope);
+        cmd.Parameters.AddWithValue("role", task.RoleName);
+        cmd.Parameters.AddWithValue("mounted", _mountedAt);
+        await using var reader = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+        await reader.NextResultAsync(ct).ConfigureAwait(false);
+        if (!await reader.ReadAsync(ct).ConfigureAwait(false)) return task;
+        return task with { ExpiresAt = reader.IsDBNull(0) ? null : task.RequestedAt + TimeSpan.FromTicks(reader.GetInt64(0)) };
     }
 
     public async Task UpsertAsync(DeferredRoleTaskRecord record, CancellationToken ct)
     {
         await using var conn = await _db.OpenConnectionAsync(ct).ConfigureAwait(false);
+        await using var tx = await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
+        record = await ForInsertAsync(record, conn, tx, ct).ConfigureAwait(false);
         await using var cmd = new NpgsqlCommand("""
             INSERT INTO autoorg_pending_role_tasks (scope, task_id, payload_json, requested_at, expires_at)
             VALUES (@scope, @id, @payload::jsonb, @at, @exp)
             ON CONFLICT (scope, task_id) DO NOTHING
-            """, conn);
+            """, conn, tx);
         cmd.Parameters.AddWithValue("scope", record.Scope);
         cmd.Parameters.AddWithValue("id", record.TaskId);
         cmd.Parameters.AddWithValue("payload", JsonSerializer.Serialize(record, JsonOpts));
         cmd.Parameters.AddWithValue("at", record.RequestedAt);
         cmd.Parameters.AddWithValue("exp", record.ExpiresAt is { } exp ? exp : DBNull.Value);
         await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+        await tx.CommitAsync(ct).ConfigureAwait(false);
     }
 
     public async Task<IReadOnlyList<DeferredRoleTaskRecord>> ListAsync(string scope, CancellationToken ct)
@@ -1118,6 +1195,8 @@ public sealed class PostgresDeferredRoleTaskStore : IDeferredRoleTaskStore
     {
         await using var conn = await _db.OpenConnectionAsync(ct).ConfigureAwait(false);
         await using var tx = await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
+        if (replacement is not null)
+            replacement = await ForInsertAsync(replacement, conn, tx, ct).ConfigureAwait(false);
         await using var select = new NpgsqlCommand(
             "SELECT payload_json::text FROM autoorg_pending_role_tasks WHERE scope = @scope AND task_id = @id FOR UPDATE", conn, tx);
         select.Parameters.AddWithValue("scope", scope);
@@ -1174,10 +1253,24 @@ public sealed class PostgresDeferredRoleTaskStore : IDeferredRoleTaskStore
         return current;
     }
 
-    public async Task ApplyRoleSlasAsync(string scope, IReadOnlyDictionary<string, TimeSpan> roleSlas, CancellationToken ct)
+    public async Task ApplyRoleSlasAsync(string scope, IReadOnlyDictionary<string, TimeSpan?> roleSlas, CancellationToken ct)
     {
         await using var conn = await _db.OpenConnectionAsync(ct).ConfigureAwait(false);
         await using var tx = await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
+        await using (var publish = new NpgsqlCommand("""
+            SELECT pg_advisory_xact_lock(hashtext('autoorg:role-sla'), hashtext(@scope));
+            INSERT INTO autoorg_role_sla_changes (scope, role_name, revision, sla_ticks)
+            SELECT @scope, role_name, nextval('autoorg_role_sla_revision'), ticks
+            FROM unnest(@roles, @ticks) AS changes(role_name, ticks)
+            ON CONFLICT (scope, role_name) DO UPDATE
+            SET revision = EXCLUDED.revision, sla_ticks = EXCLUDED.sla_ticks
+            """, conn, tx))
+        {
+            publish.Parameters.AddWithValue("scope", scope);
+            publish.Parameters.AddWithValue("roles", roleSlas.Keys.ToArray());
+            publish.Parameters.AddWithValue("ticks", roleSlas.Values.Select(s => s?.Ticks).ToArray());
+            await publish.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+        }
         var toUpdate = new List<(string TaskId, DeferredRoleTaskRecord Updated)>();
         await using (var select = new NpgsqlCommand(
             "SELECT task_id, payload_json::text FROM autoorg_pending_role_tasks WHERE scope = @scope AND expires_at IS NULL AND payload_json->>'roleName' = ANY(@roles) FOR UPDATE", conn, tx))
@@ -1190,7 +1283,7 @@ public sealed class PostgresDeferredRoleTaskStore : IDeferredRoleTaskStore
                 var id = reader.GetString(0);
                 var rec = JsonSerializer.Deserialize<DeferredRoleTaskRecord>(reader.GetString(1), JsonOpts);
                 if (rec is null || rec.ExpiresAt is not null) continue;
-                if (!roleSlas.TryGetValue(rec.RoleName, out var sla)) continue;
+                if (roleSlas.GetValueOrDefault(rec.RoleName) is not { } sla) continue;
                 toUpdate.Add((id, rec with { ExpiresAt = rec.RequestedAt + sla }));
             }
         }

@@ -966,9 +966,10 @@ public abstract class OrgActorGrainBase(
         if (!storage.State.Initialized)
             return ActorInstanceState.CreateInitial(decl);
         var fields = OrgValueTypes.CoerceFields(OrleansWire.Decode(storage.State.FieldsJson), decl.StateFields);
+        // Stashes are queued data. Validate at replay dispatch, not during the releasing turn.
         var stashed = storage.State.StashedEnvelopes.Select(d => new OrgEnvelope(
             d.EnvelopeId, d.CorrelationId, d.Sender, d.Target, d.MsgType,
-            OrleansWire.DecodePayload(_activeBundle.Spec, d.MsgType, d.PayloadJson),
+            OrleansWire.Decode(d.PayloadJson),
             d.InboxRootEnvelopeId)).ToList();
         return new ActorInstanceState(fields, new HashSet<string>(storage.State.ProcessedEnvelopeIds, StringComparer.Ordinal), stashed,
             new HashSet<string>(storage.State.EffectLedger, StringComparer.Ordinal));

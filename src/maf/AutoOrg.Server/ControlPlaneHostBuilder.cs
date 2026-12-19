@@ -560,12 +560,22 @@ public static class ControlPlaneHostBuilder
             await PurgePendingAsync().ConfigureAwait(false);
         }
 
-        async Task<MountedOrg> StartMountAsync(OrgDeploymentRecord record, CancellationToken startCt)
+        async Task<MountedOrg> StartMountAsync(OrgDeploymentRecord record, CancellationToken startCt, MountedOrg? previous = null)
         {
             var m = await BuildMountedOrgAsync(record, startCt).ConfigureAwait(false);
-            await m.Engine.RecoverPendingOutboxesAsync(startCt, isolateFailures: true).ConfigureAwait(false);
-            m.Inbox?.Start();
-            return m;
+            try
+            {
+                if (previous?.DeferredInbox is { } oldInbox && m.DeferredInbox is { } inbox)
+                    await inbox.ApplyChangesFromAsync(oldInbox, startCt).ConfigureAwait(false);
+                await m.Engine.RecoverPendingOutboxesAsync(startCt, isolateFailures: true).ConfigureAwait(false);
+                m.Inbox?.Start();
+                return m;
+            }
+            catch
+            {
+                await m.DisposeAsync().ConfigureAwait(false);
+                throw;
+            }
         }
 
         // Version-fenced sync (matches ExecuteFencedTurn + PollRegistry + ReceiveNotify in MultiOrgControlPlane.tla!)
@@ -625,7 +635,7 @@ public static class ControlPlaneHostBuilder
                     }
 
                     // Otherwise remount cleanly with new bindings/bundle
-                    var replacement = await StartMountAsync(rec, syncCt).ConfigureAwait(false);
+                    var replacement = await StartMountAsync(rec, syncCt, existing).ConfigureAwait(false);
                     existing.DetachStream();
                     replacement.AttachStream(stream);
                     mounted[orgId] = replacement;

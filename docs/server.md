@@ -379,6 +379,8 @@ reminder delivery. Requires Docker (or a compatible CLI), curl, and the .NET 10 
 
 Deferred tasks keep their stored `expiresAt` on redelivery and restart. A null deadline means the task has no time limit. When a live reload adds or changes a role's SLA, the server persists deadlines for that role's untimed tasks before reporting success. Deadlines are measured from the original `requestedAt`. Existing deadlines do not move.
 
+This also applies when a bindings change replaces the running mount but retains the task store. Assignments and escalations from older writers use the updated SLA. PostgreSQL coordinates these writes across replicas with a per-scope advisory lock and stores the latest change per role in `autoorg_role_sla_changes`. JSON store coordination is process-local.
+
 ### Kubernetes 3-node Appliance Deployment (Rendezvous or Orleans)
 
 ```yaml
