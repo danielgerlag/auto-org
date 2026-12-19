@@ -233,16 +233,18 @@ All settings apply under `ProofPolicy.StrictFormal`, to whichever certificate ad
 `aorg build --backend induction` records `certificate.evidence` for each actor whose proved invariants form a self-contained inductive set:
 
 ```json
-"evidence": {
-  "format": "https://auto-org.dev/proof-evidence/v1",
-  "encoder": { "tool": "aorg-induction-encoder", "version": "…", "smtFormat": "aorg-smt-v1", "assemblySha256": "…" },
-  "obligations": [ {
-    "kind": "inductive_step", "subject": "Machine", "covers": ["V.FiredOnlyWhenArmed"],
-    "invariants": [ { "verify": "V", "name": "FiredOnlyWhenArmed" },
-                    { "lemma": "forall m in Machine: m.fired implies m.locked" } ],
-    "queries": [ { "expected": "sat", "sha256": "…" },
-                 { "expected": "unsat", "sha256": "…", "proof": { "format": "alethe", "sha256": "…", "text": "…" } } ]
-  } ]
+{
+  "evidence": {
+    "format": "https://auto-org.dev/proof-evidence/v1",
+    "encoder": { "tool": "aorg-induction-encoder", "version": "…", "smtFormat": "aorg-smt-v1", "assemblySha256": "…" },
+    "obligations": [ {
+      "kind": "inductive_step", "subject": "Machine", "covers": ["V.FiredOnlyWhenArmed"],
+      "invariants": [ { "verify": "V", "name": "FiredOnlyWhenArmed" },
+                      { "lemma": "forall m in Machine: m.fired implies m.locked" } ],
+      "queries": [ { "expected": "sat", "sha256": "…" },
+                   { "expected": "unsat", "sha256": "…", "proof": { "format": "alethe", "sha256": "…", "text": "…" } } ]
+    } ]
+  }
 }
 ```
 
@@ -289,11 +291,13 @@ The list is trusted configuration. Distribute it either as a DSSE envelope (`pay
 A transparency log makes signing public: a signer cannot issue a certificate that monitors never see. `attestation.transparency` carries a Rekor-shaped entry for the DSSE envelope. It sits outside the signed payload because it is about the payload:
 
 ```json
-"transparency": {
-  "logId": "<sha256 of the log's public key>", "logIndex": 3, "integratedTime": 1797700000,
-  "body": "<base64 dsse entry: spec.payloadHash = sha256 of the DSSE payload>",
-  "inclusionProof": { "logIndex": 3, "treeSize": 4, "rootHash": "…", "hashes": ["…"],
-                      "checkpoint": "aorg-tlog/ci\n4\n<base64 root>\n\n— aorg-tlog/ci <base64 keyhint+signature>\n" } }
+{
+  "transparency": {
+    "logId": "<sha256 of the log's public key>", "logIndex": 3, "integratedTime": 1797700000,
+    "body": "<base64 dsse entry: spec.payloadHash = sha256 of the DSSE payload>",
+    "inclusionProof": { "logIndex": 3, "treeSize": 4, "rootHash": "…", "hashes": ["…"],
+                        "checkpoint": "aorg-tlog/ci\n4\n<base64 root>\n\n— aorg-tlog/ci <base64 keyhint+signature>\n" }
+  }
 }
 ```
 
@@ -317,9 +321,11 @@ Each entry proves inclusion in the tree head its checkpoint signs. The local log
 `certificate.runtime` records golden conformance vectors: the same shape as `aorg conformance`, one sample payload per handler, with the outcome, state fields and irreversible idempotency keys computed by the **verifier's** kernel.
 
 ```json
-"runtime": { "suite": "https://auto-org.dev/kernel-conformance/v1", "kernel": "aorg-step-kernel",
-             "vectorsSha256": "…", "vectors": [ { "name": "PayActor_on_Pay", "actorName": "PayActor", "…": "…",
-               "expectedOutcome": "committed", "expectedFields": { "tags": ["paid"], "total": 40 } } ] }
+{
+  "runtime": { "suite": "https://auto-org.dev/kernel-conformance/v1", "kernel": "aorg-step-kernel",
+               "vectorsSha256": "…", "vectors": [ { "name": "PayActor_on_Pay", "actorName": "PayActor", "…": "…",
+                 "expectedOutcome": "committed", "expectedFields": { "tags": ["paid"], "total": 40 } } ] }
+}
 ```
 
 With `--require-runtime-conformance`, admission replays every vector's inputs through the **executing** kernel (`OrgStepKernel` in .NET, `PythonOrgStepKernel` in Python) and requires the canonical digest of the results to equal `vectorsSha256`. A certificate without a binding is rejected. Outputs compare by value: set fields are sorted, and a whole-number result is written as an integer, because runtimes may box an `Int` result as a double. A certificate minted by the .NET verifier is therefore checked against the kernel that will actually run it, including the Python kernel. Coverage is one input per handler. This is evidence of parity on those inputs, not a proof that the kernels are equivalent.
