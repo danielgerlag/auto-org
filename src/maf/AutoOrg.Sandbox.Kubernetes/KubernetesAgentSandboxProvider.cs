@@ -1240,7 +1240,7 @@ public sealed class KubernetesAgentSandboxProvider : IAgentSandboxProvider
                     : await provider.LockSandboxAsync(AgentName, ThreadKey, ct).ConfigureAwait(false);
                 var persisted = await ctx.LeaseStore.LoadAsync(AgentName, ThreadKey, ct).ConfigureAwait(false);
                 if (persisted is null
-                    || !string.Equals(persisted.State, "running", StringComparison.OrdinalIgnoreCase)
+                    || !IsLiveClaimState(persisted.State)
                     || !string.Equals(persisted.SandboxId, SandboxId, StringComparison.Ordinal))
                 {
                     return;
@@ -1248,7 +1248,7 @@ public sealed class KubernetesAgentSandboxProvider : IAgentSandboxProvider
                 var persistedPod = persisted.Metadata?.GetValueOrDefault("podName");
                 if (!string.IsNullOrWhiteSpace(persistedPod) && !string.Equals(persistedPod, podName, StringComparison.Ordinal))
                     return;
-                var updated = persisted with { LastActiveUtc = now };
+                var updated = persisted with { State = "running", LastActiveUtc = now };
                 await ctx.LeaseStore.SaveAsync(updated, ct).ConfigureAwait(false);
                 _lease = updated;
             }

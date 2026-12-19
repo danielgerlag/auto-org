@@ -1293,6 +1293,21 @@ def test_k8s_agent_sandbox_router_explicit_creation_exec404_stale_handle_and_act
                 assert r2.lease_store.load("K8sCoder", "t-router-export-timeout").state == "running"
             finally:
                 state["exec_timed_out"] = False
+            assert r2.reap_idle() == 1
+
+            # 15. exec() after snapshot() transitions "snapshotted" lease back to "running" and refreshes last_active_utc
+            se_sbx, se_lease, _, _ = r1.acquire("K8sCoder", "t-snap-then-exec", "k8s-ok", ok_profile)
+            se_snap = se_sbx.snapshot()
+            assert se_snap.state == "snapshotted"
+            se_snap.last_active_utc = old_iso
+            r1.lease_store.save(se_snap)
+            se_sbx.exec("echo mutate-after-snap")
+            after_se = r1.lease_store.load("K8sCoder", "t-snap-then-exec")
+            assert after_se is not None
+            assert after_se.state == "running"
+            assert after_se.last_active_utc != old_iso
+            assert r2.reap_idle() == 0
+            assert se_lease.metadata["claimName"] in claim_pods
         finally:
             tl_r1.close()
             tl_r2.close()

@@ -1309,6 +1309,20 @@ public sealed class DirectSandboxApiTests
             {
                 execTimedOut = false;
             }
+            Assert.Equal(1, await r2.ReapIdleAsync());
+
+            // 11. ExecAsync after SnapshotAsync transitions "snapshotted" lease back to "running" and refreshes LastActiveUtc
+            var acqSnapExec = await r1.AcquireAsync("K8sCoder", "t-snap-then-exec", okProfile);
+            var snappedLease = await acqSnapExec.Sandbox.SnapshotAsync();
+            Assert.Equal("snapshotted", snappedLease.State);
+            await r1.LeaseStore.SaveAsync(snappedLease with { LastActiveUtc = oldTime });
+            await acqSnapExec.Sandbox.ExecAsync(new SandboxExecRequest("echo mutate-after-snap"));
+            var afterSnapExec = await r1.LeaseStore.LoadAsync("K8sCoder", "t-snap-then-exec");
+            Assert.NotNull(afterSnapExec);
+            Assert.Equal("running", afterSnapExec!.State);
+            Assert.True(afterSnapExec.LastActiveUtc > oldTime);
+            Assert.Equal(0, await r2.ReapIdleAsync());
+            Assert.True(claimPods.ContainsKey(acqSnapExec.Lease.Metadata!["claimName"]));
         }
         finally
         {

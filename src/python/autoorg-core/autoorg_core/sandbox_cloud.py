@@ -861,13 +861,14 @@ class KubernetesAgentSandbox(_BaseRemoteSandbox):
                 persisted = self._provider._lease_store.load(self.agent_name, self.thread_key)
                 if (
                     persisted is None
-                    or str(persisted.state or "").lower() != "running"
+                    or not self._provider._is_live_claim_state(persisted.state)
                     or persisted.sandbox_id != self.sandbox_id
                 ):
                     return
                 persisted_pod = str(persisted.metadata.get("podName") or "").strip()
                 if persisted_pod and persisted_pod != self._pod_name:
                     return
+                persisted.state = "running"
                 persisted.last_active_utc = utc_now_iso()
                 self._provider._lease_store.save(persisted)
                 self.current_lease = persisted
