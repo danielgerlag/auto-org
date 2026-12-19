@@ -1675,3 +1675,79 @@ def test_e2b_queued_command_during_failed_idle_pause_reuses_original_sandbox() -
         assert sbx.sandbox_id == "sbx-cf-1"
     finally:
         provider.close()
+
+
+def test_e2b_snapshot_serializes_with_recovery_and_rejects_obsolete_handle() -> None:
+    import threading
+
+    create_count = 0
+    counter_lock = threading.Lock()
+    pause_entered = threading.Event()
+    release_pause = threading.Event()
+    paused_ids: list[str] = []
+
+    def opener(request, timeout=0):
+        nonlocal create_count
+        path = urlparse(request.full_url).path
+        if path == "/v2/sandboxes":
+            with counter_lock:
+                create_count += 1
+                cid = create_count
+            return _Response(json.dumps({"sandboxID": f"sbx-{cid}", "envdAccessToken": f"tok-{cid}"}).encode())
+        if path.endswith("/pause"):
+            sbx_id = path[len("/sandboxes/"):-len("/pause")]
+            with counter_lock:
+                paused_ids.append(sbx_id)
+            if sbx_id == "sbx-1":
+                pause_entered.set()
+                assert release_pause.wait(timeout=5.0)
+            return _Response()
+        if path == "/v2/sandboxes/sbx-1/connect":
+            raise HTTPError(request.full_url, 404, "gone", None, None)
+        if path == "/process.Process/Start":
+            sbx_id = _headers(request)["e2b-sandbox-id"]
+            proc = json.loads(request.data[5:].decode())["process"]
+            if sbx_id == "sbx-1" and proc["cmd"] == "/bin/sh":
+                raise HTTPError(request.full_url, 502, "bad gateway", None, None)
+            return _Response(_start_response({"start": {"pid": 1}}, {"end": {"exited": True}}, terminal={}))
+        raise AssertionError(path)
+
+    lease_store = ThreadBackedSandboxLeaseStore(InMemoryThreadStore())
+    provider = E2BSandboxProvider(
+        {"backend": "e2b", "api_key": "test-key", "profiles": {}},
+        base_dir=None,
+        lease_store=lease_store,
+        host_node="tests",
+        http_open=opener,
+    )
+    try:
+        sbx, _, _, _ = provider.acquire("Agent", "thread", "profile", {"image": "base", "egress": "allow_all"})
+
+        snap_res: list = []
+        t_snap = threading.Thread(target=lambda: snap_res.append(sbx.snapshot()))
+        t_snap.start()
+        assert pause_entered.wait(timeout=5.0)
+
+        exec_res: list = []
+        t_exec = threading.Thread(target=lambda: exec_res.append(sbx.exec("echo recover")))
+        t_exec.start()
+        threading.Event().wait(0.05)
+        release_pause.set()
+
+        t_snap.join(timeout=5.0)
+        t_exec.join(timeout=5.0)
+        assert snap_res[0].sandbox_id == "sbx-1"
+        assert snap_res[0].state == "snapshotted"
+        assert exec_res[0].exit_code == 0
+        assert sbx.sandbox_id == "sbx-2"
+        persisted = lease_store.load("Agent", "thread")
+        assert persisted.sandbox_id == "sbx-2"
+        assert persisted.state == "running"
+
+        persisted.sandbox_id = "sbx-3"
+        lease_store.save(persisted)
+        with pytest.raises(SandboxError, match="obsolete"):
+            sbx.snapshot()
+        assert paused_ids == ["sbx-1"]
+    finally:
+        provider.close()

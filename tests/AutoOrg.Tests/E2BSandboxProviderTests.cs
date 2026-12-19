@@ -1822,6 +1822,80 @@ public sealed class E2BSandboxProviderTests
         Assert.Equal("sbx-cf-1", acquired.Sandbox.SandboxId);
     }
 
+    [Fact]
+    public async Task SnapshotAsync_SerializesWithRecoveryAndRejectsObsoleteHandle()
+    {
+        var createCount = 0;
+        var pauseEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releasePause = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var pausedIds = new List<string>();
+
+        var handler = new MockHandler(async (request, ct) =>
+        {
+            var captured = await CaptureAsync(request, ct);
+            if (captured.Uri.AbsolutePath == "/v2/sandboxes")
+            {
+                var id = Interlocked.Increment(ref createCount);
+                return JsonResponse($$"""{"sandboxID":"sbx-{{id}}","envdAccessToken":"tok-{{id}}"}""");
+            }
+            if (captured.Uri.AbsolutePath.EndsWith("/pause", StringComparison.Ordinal))
+            {
+                var sbxId = captured.Uri.AbsolutePath["/sandboxes/".Length..^"/pause".Length];
+                lock (pausedIds) pausedIds.Add(sbxId);
+                if (sbxId == "sbx-1")
+                {
+                    pauseEntered.TrySetResult();
+                    await releasePause.Task.WaitAsync(ct);
+                }
+                return new HttpResponseMessage(HttpStatusCode.NoContent);
+            }
+            if (captured.Uri.AbsolutePath == "/v2/sandboxes/sbx-1/connect")
+                return new HttpResponseMessage(HttpStatusCode.NotFound) { Content = new StringContent("gone") };
+            if (captured.Uri.AbsolutePath == "/process.Process/Start")
+            {
+                var sbxId = Header(captured, "E2b-Sandbox-Id");
+                using var frame = DecodeRequestFrame(captured.Body);
+                if (sbxId == "sbx-1" && frame.RootElement.GetProperty("process").GetProperty("cmd").GetString() == "/bin/sh")
+                    return new HttpResponseMessage(HttpStatusCode.BadGateway) { Content = new StringContent("bad gateway") };
+                return ProcessResponse("""{"event":{"start":{"pid":1}}}""", """{"event":{"end":{"exited":true}}}""");
+            }
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        });
+        using var http = new HttpClient(handler);
+        var leaseStore = new TestLeaseStore();
+        await using var provider = new E2BSandboxProvider(new SandboxProviderContext(
+            new SandboxBindingEntry("e2b", Options: new Dictionary<string, string> { ["api_key"] = "key" }),
+            null, leaseStore, null, "node"), http);
+        var profile = new SandboxProfileEntry("profile", Image: "base", Egress: "allow_all");
+
+        var acquired = await provider.AcquireAsync("agent", "thread", profile);
+        var snapTask = acquired.Sandbox.SnapshotAsync();
+        await pauseEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        // 502 recovery must wait for SnapshotAsync's lifecycle lock so sbx-2 is not marked snapshotted.
+        var execTask = acquired.Sandbox.ExecAsync(new SandboxExecRequest("echo recover"));
+        await Task.Delay(50);
+        releasePause.TrySetResult();
+
+        var snapLease = await snapTask;
+        Assert.Equal("sbx-1", snapLease.SandboxId);
+        Assert.Equal("snapshotted", snapLease.State);
+
+        var execRes = await execTask;
+        Assert.Equal(0, execRes.ExitCode);
+        Assert.Equal("sbx-2", acquired.Sandbox.SandboxId);
+        var persisted = await leaseStore.LoadAsync("agent", "thread");
+        Assert.Equal("sbx-2", persisted?.SandboxId);
+        Assert.Equal("running", persisted?.State);
+
+        // An obsolete handle (replaced via AcquireAsync) cannot snapshot or overwrite the replacement lease.
+        var oldHandle = acquired.Sandbox;
+        await leaseStore.SaveAsync(persisted! with { SandboxId = "sbx-3" });
+        var ex = await Assert.ThrowsAsync<SandboxException>(() => oldHandle.SnapshotAsync());
+        Assert.Contains("obsolete", ex.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(["sbx-1"], pausedIds);
+    }
+
     private sealed class ConditionalThrowingLeaseStore(ISandboxLeaseStore inner, Func<SandboxLeaseRef, bool> shouldThrow) : ISandboxLeaseStore
     {
         public string BackendDescription => inner.BackendDescription;

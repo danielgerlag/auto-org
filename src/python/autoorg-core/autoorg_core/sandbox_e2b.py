@@ -1157,16 +1157,43 @@ class E2BSandbox(_BaseRemoteSandbox):
         )
 
     def snapshot(self) -> SandboxLeaseRef:
-        self._provider._api_request(
-            "POST",
-            f"/sandboxes/{quote(self.sandbox_id, safe='')}/pause",
-            {"memory": True},
-        )
-        self.current_lease.state = "snapshotted"
-        self.current_lease.last_active_utc = utc_now_iso()
-        self._provider._lease_store.save(self.current_lease)
-        self._provider._record_audit("lifecycle", self.agent_name, self.thread_key, f"Paused E2B sandbox '{self.sandbox_id}'.")
-        return self.current_lease
+        lock = self._provider._get_sandbox_lock(self.agent_name, self.thread_key)
+        with lock:
+            with self._activity_lock:
+                target_sandbox_id = self.sandbox_id
+                target_lease = self.current_lease
+                is_destroyed = self._destroyed
+            if is_destroyed:
+                raise SandboxError(
+                    "PROVIDER_ERROR",
+                    f"E2B sandbox '{target_sandbox_id}' has been destroyed and cannot be snapshotted.",
+                )
+            active_key = (self.agent_name, self.thread_key)
+            current_active = self._provider._active.get(active_key)
+            if current_active is not None and current_active is not self:
+                raise SandboxError(
+                    "PROVIDER_ERROR",
+                    f"E2B sandbox handle for '{target_sandbox_id}' is obsolete; active sandbox is '{current_active.sandbox_id}'.",
+                )
+            stored = self._provider._lease_store.load(self.agent_name, self.thread_key)
+            if stored is not None and stored.sandbox_id != target_sandbox_id:
+                raise SandboxError(
+                    "PROVIDER_ERROR",
+                    f"E2B sandbox handle for '{target_sandbox_id}' is obsolete; persisted lease references '{stored.sandbox_id}'.",
+                )
+
+            self._provider._api_request(
+                "POST",
+                f"/sandboxes/{quote(target_sandbox_id, safe='')}/pause",
+                {"memory": True},
+            )
+            with self._activity_lock:
+                target_lease.state = "snapshotted"
+                target_lease.last_active_utc = utc_now_iso()
+                self._paused = True
+            self._provider._lease_store.save(target_lease)
+            self._provider._record_audit("lifecycle", self.agent_name, self.thread_key, f"Paused E2B sandbox '{target_sandbox_id}'.")
+            return target_lease
 
     def destroy(self, purge_workspace: bool = False) -> None:
         lock = self._provider._get_sandbox_lock(self.agent_name, self.thread_key)

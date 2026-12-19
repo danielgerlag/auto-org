@@ -1500,16 +1500,61 @@ public sealed class E2BSandboxProvider : IAgentSandboxProvider
 
         public async Task<SandboxLeaseRef> SnapshotAsync(CancellationToken ct = default)
         {
-            using var request = provider.CreateApiRequest(HttpMethod.Post,
-                $"/sandboxes/{Uri.EscapeDataString(SandboxId)}/pause");
-            request.Content = new StringContent("""{"memory":true}""", Encoding.UTF8, "application/json");
-            using var response = await provider._http.SendAsync(request, ct).ConfigureAwait(false);
-            if (!response.IsSuccessStatusCode)
-                throw await PlatformErrorAsync(response, $"Failed to pause E2B sandbox '{SandboxId}'", ct).ConfigureAwait(false);
-            _lease = _lease with { State = "snapshotted", LastActiveUtc = DateTimeOffset.UtcNow };
-            await ctx.LeaseStore.SaveAsync(_lease, ct).ConfigureAwait(false);
-            provider.RecordAudit("snapshot", AgentName, ThreadKey, $"Paused E2B sandbox '{SandboxId}'.");
-            return _lease;
+            var gate = provider.GetSandboxLock(AgentName, ThreadKey);
+            await gate.WaitAsync(ct).ConfigureAwait(false);
+            try
+            {
+                string targetSandboxId;
+                SandboxLeaseRef targetLease;
+                bool isDestroyed;
+                lock (_activityLock)
+                {
+                    targetSandboxId = SandboxId;
+                    targetLease = _lease;
+                    isDestroyed = _destroyed;
+                }
+                if (isDestroyed)
+                {
+                    throw new SandboxException(SandboxErrorCode.ProviderError,
+                        $"E2B sandbox '{targetSandboxId}' has been destroyed and cannot be snapshotted.");
+                }
+
+                var activeKey = Key(AgentName, ThreadKey);
+                if (provider._active.TryGetValue(activeKey, out var currentActive)
+                    && !ReferenceEquals(currentActive, this))
+                {
+                    throw new SandboxException(SandboxErrorCode.ProviderError,
+                        $"E2B sandbox handle for '{targetSandboxId}' is obsolete; active sandbox is '{currentActive.SandboxId}'.");
+                }
+
+                var stored = await ctx.LeaseStore.LoadAsync(AgentName, ThreadKey, ct).ConfigureAwait(false);
+                if (stored is not null && !string.Equals(stored.SandboxId, targetSandboxId, StringComparison.Ordinal))
+                {
+                    throw new SandboxException(SandboxErrorCode.ProviderError,
+                        $"E2B sandbox handle for '{targetSandboxId}' is obsolete; persisted lease references '{stored.SandboxId}'.");
+                }
+
+                using var request = provider.CreateApiRequest(HttpMethod.Post,
+                    $"/sandboxes/{Uri.EscapeDataString(targetSandboxId)}/pause");
+                request.Content = new StringContent("""{"memory":true}""", Encoding.UTF8, "application/json");
+                using var response = await provider._http.SendAsync(request, ct).ConfigureAwait(false);
+                if (!response.IsSuccessStatusCode)
+                    throw await PlatformErrorAsync(response, $"Failed to pause E2B sandbox '{targetSandboxId}'", ct).ConfigureAwait(false);
+
+                var updated = targetLease with { State = "snapshotted", LastActiveUtc = DateTimeOffset.UtcNow };
+                lock (_activityLock)
+                {
+                    _lease = updated;
+                    _paused = true;
+                }
+                await ctx.LeaseStore.SaveAsync(updated, ct).ConfigureAwait(false);
+                provider.RecordAudit("snapshot", AgentName, ThreadKey, $"Paused E2B sandbox '{targetSandboxId}'.");
+                return updated;
+            }
+            finally
+            {
+                gate.Release();
+            }
         }
 
         public async Task DestroyAsync(bool purgeWorkspace = false, CancellationToken ct = default)
