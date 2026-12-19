@@ -803,7 +803,6 @@ class OrgHttpIngressServer:
                     "await_cascade": bool(body.get("awaitCascade", False)),
                     "inbox_root": bool(body.get("inboxRoot", False)),
                     "inbox_root_envelope_id": body.get("inboxRootEnvelopeId") or body.get("rootEnvelopeId"),
-                    "stash_replay": bool(body.get("stashReplay", False)),
                 }
                 try:
                     outcome = parent.engine.deliver_forwarded(fwd, inbox=parent.inbox)

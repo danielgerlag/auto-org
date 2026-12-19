@@ -351,14 +351,13 @@ public static class ApplianceHostBuilder
                 var inboxRoot = engine.IsForwardingInboxRoot;
                 var inboxRootEnvelopeId = engine.InboxRootEnvelopeId;
                 var awaitCascade = engine.IsAwaitingForwardedCascade;
-                var stashReplay = engine.IsForwardingStashReplay;
                 var hopCount = engine.CurrentHopCount;
                 var ingress = currentIngressPod.Value ?? options.PodIp;
                 var (forwarded, executedOn) = await router.RouteOrForwardAsync(actorName, key, env, ingress, forwardCt,
                     receiverCommitOnly: receiverCommitOnly, ingressRoot: ingressRoot,
                     onOutcome: outcome => engine.ReportForwardedOutcome(env.EnvelopeId, outcome, null),
                     awaitCascade: awaitCascade, inboxRoot: inboxRoot, inboxRootEnvelopeId: inboxRootEnvelopeId,
-                    stashReplay: stashReplay, hopCount: hopCount).ConfigureAwait(false);
+                    hopCount: hopCount).ConfigureAwait(false);
                 if (forwarded) engine.ReportForwardedOutcome(env.EnvelopeId, null, executedOn);
                 return forwarded;
             };
@@ -414,6 +413,7 @@ public static class ApplianceHostBuilder
 
         // Hot-reload watcher for dev `--spec ... --watch`
         var latestRawSource = rawSource;
+        var appliedRoles = bundle.Spec.Roles;
         var reloadLock = new SemaphoreSlim(1, 1);
         disposables.Add(reloadLock);
         async Task<(bool Reloaded, string Detail)> TryReloadSpecAsync(CancellationToken reloadCt)
@@ -425,27 +425,31 @@ public static class ApplianceHostBuilder
             {
                 var (nextBundle, nextRaw, _) = await CompileAndVerifySpecAsync(options.SpecPath, reloadCt).ConfigureAwait(false);
                 var current = engine.ActiveBundle;
-                bool rolesChanged = !current.Spec.Roles.SequenceEqual(nextBundle.Spec.Roles);
+                bool rolesChanged = !appliedRoles.SequenceEqual(nextBundle.Spec.Roles)
+                    || !current.Spec.Roles.SequenceEqual(nextBundle.Spec.Roles);
                 if (!rolesChanged && nextBundle.LawSha256 == current.LawSha256 && nextBundle.ContractSha256 == current.ContractSha256)
                     return (false, "No changes detected.");
 
+                string detail;
                 if (nextBundle.ContractSha256 == current.ContractSha256)
                 {
                     engine.HotSwapBundle(nextBundle);
-                    deferredInbox?.UpdateRoles(nextBundle.Spec.Roles);
-                    webhookBroker?.UpdateRoles(nextBundle.Spec.Roles);
-                    Volatile.Write(ref latestRawSource, nextRaw);
-                    return (true, $"Hot-swapped law {current.LawSha256[..8]} -> {nextBundle.LawSha256[..8]}");
+                    detail = $"Hot-swapped law {current.LawSha256[..8]} -> {nextBundle.LawSha256[..8]}";
                 }
-                if (nextBundle.CanHotSwapFrom(current, ProofPolicy.DevBfs, out var reason))
+                else if (nextBundle.CanHotSwapFrom(current, ProofPolicy.DevBfs, out var reason))
                 {
                     await engine.UpgradeBundleAsync(nextBundle, UpgradePolicy.MigrateInPlace, reloadCt).ConfigureAwait(false);
-                    deferredInbox?.UpdateRoles(nextBundle.Spec.Roles);
-                    webhookBroker?.UpdateRoles(nextBundle.Spec.Roles);
-                    Volatile.Write(ref latestRawSource, nextRaw);
-                    return (true, $"Migrated in-place to v{nextBundle.Spec.Version} ({nextBundle.LawSha256[..8]})");
+                    detail = $"Migrated in-place to v{nextBundle.Spec.Version} ({nextBundle.LawSha256[..8]})";
                 }
-                return (false, $"Reload rejected (breaking contract change): {reason}");
+                else
+                    return (false, $"Reload rejected (breaking contract change): {reason}");
+
+                if (deferredInbox is not null)
+                    await deferredInbox.UpdateRolesAsync(nextBundle.Spec.Roles, reloadCt).ConfigureAwait(false);
+                webhookBroker?.UpdateRoles(nextBundle.Spec.Roles);
+                appliedRoles = nextBundle.Spec.Roles;
+                Volatile.Write(ref latestRawSource, nextRaw);
+                return (true, detail);
             }
             catch (Exception ex)
             {

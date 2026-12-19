@@ -1125,22 +1125,9 @@ public sealed class ProofCertificateTests
     private static string PreCertificateBundleJson()
         => File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "..", "tests", "fixtures", "bundles", "pre-certificate-desk.orgir.json"));
 
-    private static (string Contract, string Law) LegacyCrlfHashes(OrgSpec spec)
-        => ((string, string))typeof(OrgBundle).GetMethod("ComputeLegacyCrlfHashes", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!
-            .Invoke(null, [spec])!;
-
     // What `aorg build` wrote before proof certificates: an unsigned dev_bfs summary.
     private static string UnsignedDevBundleJson(string src, string? rawSource = null)
         => OrgBundle.Build(AorgParser.Parse(src), rawSource ?? src, new ProofAttestation("dev_bfs", true, 1, 1, [], "test")).ToManifestJson();
-
-    private static string WithLegacyCrlfHashes(string manifestJson)
-    {
-        var node = JsonNode.Parse(manifestJson)!.AsObject();
-        var (contract, law) = LegacyCrlfHashes(OrgBundle.FromManifestJson(manifestJson, ProofPolicy.UnsafeUnverified).Spec);
-        node["contractSha256"] = contract;
-        node["lawSha256"] = law;
-        return node.ToJsonString();
-    }
 
     [Fact]
     public void StrictFormal_ReverifyOnLoad_AcceptsBundlesBuiltBeforeThisVersion()
@@ -1157,17 +1144,6 @@ public sealed class ProofCertificateTests
         var ex = Assert.Throws<OrgBundleIntegrityException>(() => OrgBundle.FromManifestJson(preCert, ProofPolicy.StrictFormal, ProofTrustOptions.None));
         Assert.Contains("enable on-load re-verification", ex.Message);
 
-        // The same bundle built on Windows (legacy CRLF canonical hashes), and a fresh one with legacy hashes.
-        foreach (var legacyJson in new[] { WithLegacyCrlfHashes(preCert), WithLegacyCrlfHashes(UnsignedDevBundleJson(Spec)) })
-        {
-            var legacy = OrgBundle.FromManifestJson(legacyJson, ProofPolicy.DevBfs);
-            Assert.NotEqual(OrgBundle.ComputeHashes(legacy.Spec).ContractSha256, legacy.ContractSha256);
-            OrgBundle.FromManifestJson(legacyJson, ProofPolicy.StrictFormal, reverify);
-
-            // Upgrade: the same spec rebuilt by the current `aorg build` hot-swaps over the running legacy bundle.
-            var rebuilt = OrgBundle.Build(legacy.Spec, legacy.RawSource);
-            Assert.True(rebuilt.CanHotSwapFrom(legacy, ProofPolicy.StrictFormal, reverify, out var reason), reason);
-        }
         Assert.True(OrgBundle.Build(loaded.Spec, loaded.RawSource).CanHotSwapFrom(loaded, ProofPolicy.StrictFormal, reverify, out var r), r);
     }
 
@@ -1175,10 +1151,10 @@ public sealed class ProofCertificateTests
     public void StrictFormal_ReverifyOnLoad_StillRejectsTamperingAndUnprovenOrForeignCertificates()
     {
         var reverify = ProofTrustOptions.None.WithReverification();
-        var legacyJson = WithLegacyCrlfHashes(UnsignedDevBundleJson(Spec));
+        var unsignedJson = UnsignedDevBundleJson(Spec);
 
         // IR edited without recomputing hashes (the `require` guard dropped): integrity fails before re-verification runs.
-        var stale = JsonNode.Parse(legacyJson)!.AsObject();
+        var stale = JsonNode.Parse(unsignedJson)!.AsObject();
         stale["ir"]!["actors"]![0]!["handlers"]![0]!["body"]!.AsArray().RemoveAt(0);
         var ex = Assert.Throws<OrgBundleIntegrityException>(() => OrgBundle.FromManifestJson(stale.ToJsonString(), ProofPolicy.StrictFormal, reverify));
         Assert.Contains("sha256 mismatch for 'CertDesk'", ex.Message);
@@ -1186,14 +1162,14 @@ public sealed class ProofCertificateTests
         // Verify block stripped from the IR with hashes recomputed, while rawSource still shows it: the executed IR is
         // what gets re-verified, and it has no proof.
         var noVerifySrc = Spec[..Spec.IndexOf("  verify PayProof", StringComparison.Ordinal)] + "}\n";
-        var stripped = WithLegacyCrlfHashes(UnsignedDevBundleJson(noVerifySrc, rawSource: Spec));
+        var stripped = UnsignedDevBundleJson(noVerifySrc, rawSource: Spec);
         ex = Assert.Throws<OrgBundleIntegrityException>(() => OrgBundle.FromManifestJson(stripped, ProofPolicy.StrictFormal, reverify));
         Assert.Contains("re-verification: tier is 'dev_bfs'", ex.Message);
         Assert.DoesNotContain("enable on-load re-verification", ex.Message);
 
         // A re-verifier's certificate must prove the spec that executes, not some other spec.
         var other = ProofCertifier.Certify(AorgParser.Parse(Spec.Replace("amount > 100", "amount > 900"))).Certificate!;
-        ex = Assert.Throws<OrgBundleIntegrityException>(() => OrgBundle.FromManifestJson(legacyJson, ProofPolicy.StrictFormal,
+        ex = Assert.Throws<OrgBundleIntegrityException>(() => OrgBundle.FromManifestJson(unsignedJson, ProofPolicy.StrictFormal,
             ProofTrustOptions.None with { Reverifier = _ => other }));
         Assert.Contains("law_sha256 mismatch", ex.Message);
         Assert.Contains("ir_sha256 mismatch", ex.Message);
@@ -1247,32 +1223,31 @@ public sealed class ProofCertificateTests
     }
 
     [Fact]
-    public void BundleHashes_UseLfLines_OnEveryOs_AndLegacyCrlfBundlesStillLoadAndHotSwap()
+    public void BundleHashes_RejectLegacyCrlfOnLoadAndAsHotSwapCandidate()
     {
+        static string Hash(string text) => Convert.ToHexString(SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(text))).ToLowerInvariant();
         const string src = """
             org Tiny version "1.0.0" {
               msg Ping(id: Id)
-              actor A keyed_by(id: Id) {
-                state { n: Int = 0 }
-                on p: Ping from Client { n = 1 }
-              }
             }
             """;
-        var spec = AorgParser.Parse(src);
-        var (contract, law) = OrgBundle.ComputeHashes(spec);
-        var expected = Convert.ToHexString(SHA256.HashData(System.Text.Encoding.UTF8.GetBytes("ORG:Tiny\nMSG:Ping(id:Id)\n"))).ToLowerInvariant();
-        Assert.Equal(expected, contract);
-
-        // A bundle built on Windows before the fix carries CRLF-canonical hashes; it still loads and hot-swaps with LF ones.
-        var legacy = LegacyCrlfHashes(spec);
-        Assert.NotEqual(contract, legacy.Item1);
-        Assert.NotEqual(law, legacy.Item2);
-        var lf = OrgBundle.Build(spec, src);
-        var legacyJson = lf.ToManifestJson().Replace(contract, legacy.Item1).Replace(law, legacy.Item2);
-        var legacyBundle = OrgBundle.FromManifestJson(legacyJson, ProofPolicy.UnsafeUnverified);
-        Assert.True(lf.CanHotSwapFrom(legacyBundle, ProofPolicy.UnsafeUnverified, out var reason), reason);
-        Assert.Throws<OrgBundleIntegrityException>(() => OrgBundle.FromManifestJson(
-            lf.ToManifestJson().Replace(law, legacy.Item2), ProofPolicy.UnsafeUnverified));
+        var lf = OrgBundle.Build(AorgParser.Parse(src), src);
+        Assert.Equal(Hash("ORG:Tiny\nMSG:Ping(id:Id)\n"), lf.ContractSha256);
+        Assert.Equal(Hash("VERSION:1.0.0\n"), lf.LawSha256);
+        var legacy = lf with
+        {
+            ContractSha256 = Hash("ORG:Tiny\r\nMSG:Ping(id:Id)\r\n"),
+            LawSha256 = Hash("VERSION:1.0.0\r\n")
+        };
+        var error = Assert.Throws<OrgBundleIntegrityException>(() => OrgBundle.FromManifestJson(
+            legacy.ToManifestJson(), ProofPolicy.StrictFormal, ProofTrustOptions.None.WithReverification()));
+        Assert.Contains("contract_sha256 mismatch", error.Message);
+        Assert.False(legacy.CanHotSwapFrom(lf, ProofPolicy.UnsafeUnverified, out var rejection));
+        Assert.Contains("contract_sha256 mismatch", rejection);
+        var wrongLaw = lf with { LawSha256 = legacy.LawSha256 };
+        Assert.Contains("law_sha256 mismatch", Assert.Throws<OrgBundleIntegrityException>(() =>
+            wrongLaw.VerifyIntegrity(ProofPolicy.UnsafeUnverified)).Message);
+        Assert.True(lf.CanHotSwapFrom(legacy, ProofPolicy.UnsafeUnverified, out var reason), reason);
     }
 
     [Fact]
@@ -1563,15 +1538,8 @@ public sealed class ProofCertificateTests
         }
     }
 
-    private sealed class CapturingTraceListener : System.Diagnostics.TraceListener
-    {
-        public List<string> Messages { get; } = [];
-        public override void Write(string? message) { if (message is not null) Messages.Add(message); }
-        public override void WriteLine(string? message) { if (message is not null) Messages.Add(message); }
-    }
-
     [Fact]
-    public void StrictFormal_AcceptsLegacyCrlfDirectiveIrSha256_WithDeprecationWarning()
+    public void StrictFormal_RejectsLegacyCrlfDirectiveIrSha256()
     {
         const string src = "org CrlfDir version \"1.0.0\" {\n"
             + "  msg Pay(id: Id, amount: Int)\n"
@@ -1603,36 +1571,24 @@ public sealed class ProofCertificateTests
         var certRes = ProofCertifier.Certify(spec);
         Assert.True(certRes.Passed, string.Join("; ", certRes.Failures));
         var cert = certRes.Certificate!;
-        var legacyIr = (string?)typeof(OrgBundle)
-            .GetMethod("ComputeLegacyCrlfIrSha256", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static, [typeof(OrgSpec)])!
-            .Invoke(null, [spec]);
-        Assert.NotNull(legacyIr);
+        var agent = spec.Agents.Single();
+        var legacyIr = OrgBundle.ComputeIrSha256(spec with
+        {
+            Agents = [agent with { Directive = agent.Directive.Replace("\n", "\r\n") }]
+        });
         Assert.NotEqual(cert.IrSha256, legacyIr);
 
         var (key, trust) = NewKey();
         using (key)
         {
-            var legacyCert = cert with { IrSha256 = legacyIr! };
+            var legacyCert = cert with { IrSha256 = legacyIr };
             var manifest = ProofCertifier.Seal(spec, src, legacyCert, key).ToManifestJson();
-
-            var listener = new CapturingTraceListener();
-            System.Diagnostics.Trace.Listeners.Add(listener);
-            try
-            {
-                var loaded = OrgBundle.FromManifestJson(manifest, ProofPolicy.StrictFormal, trust);
-                Assert.Equal("CrlfDir", loaded.Spec.Name);
-            }
-            finally
-            {
-                System.Diagnostics.Trace.Listeners.Remove(listener);
-            }
-            Assert.Contains(listener.Messages, m => m.Contains("legacy CRLF irSha256", StringComparison.OrdinalIgnoreCase));
-
-            // Tampering with an unrelated IR field still fails even when the certificate uses the legacy hash.
-            var tampered = JsonNode.Parse(manifest)!.AsObject();
-            tampered["ir"]!["agents"]![0]!["maxTurns"] = 99;
-            Assert.Throws<OrgBundleIntegrityException>(() =>
-                OrgBundle.FromManifestJson(tampered.ToJsonString(), ProofPolicy.StrictFormal, trust));
+            var error = Assert.Throws<OrgBundleIntegrityException>(() =>
+                OrgBundle.FromManifestJson(manifest, ProofPolicy.StrictFormal, trust));
+            Assert.Contains("ir_sha256 mismatch", error.Message);
+            var windows = src.Replace("\n", "\r\n");
+            var canonical = ProofCertifier.Seal(AorgParser.Parse(windows), windows, cert, key).ToManifestJson();
+            OrgBundle.FromManifestJson(canonical, ProofPolicy.StrictFormal, trust);
         }
     }
 

@@ -168,7 +168,7 @@ The manifest carries it as `attestation.certificate`, an unsigned, readable copy
 4. Require `tier == "strict_formal"` and zero blockers (table above).
 5. Apply any configured [trust-chain](/verification/certificates-and-trust#the-proof-trust-chain) requirements: transparency-log inclusion of the signed payload, soundness advisories, kernel conformance and checked evidence. A signed certificate that fails them falls back to on-load re-verification when that is enabled.
 
-With on-load re-verification instead of a signature (steps 2 and 3), the runtime derives the certificate itself from the spec it is about to execute, after step 1 has checked the claimed hashes against that spec. That certificate binds to hashes recomputed from the spec, not to the manifest's claimed `contractSha256`/`lawSha256` or its original `ir` bytes. So bundles built by earlier versions still re-verify: those with legacy CRLF hashes, and those whose `ir` spells a whole-number double as `0` rather than `0.0`.
+With on-load re-verification instead of a signature (steps 2 and 3), the .NET runtime derives the certificate from the spec it is about to execute, after step 1 has checked the claimed hashes against that spec. The certificate binds to the recomputed hashes, so an older manifest whose `ir` spells a whole-number double as `0` rather than `0.0` can still re-verify. Re-verification cannot override a contract or law hash mismatch.
 
 A manifest with duplicate top-level properties is rejected so the hashed `ir` is the executed `ir`.
 
@@ -183,7 +183,9 @@ A manifest with duplicate top-level properties is rejected so the hashed `ir` is
 
 Bundle manifests write every double with a fraction (`2.0`, never `2`), and both runtimes read `2` as an `Int` and `2.0` as a `Float`, so a `Float` literal or bound keeps its type through a bundle. The law hash likewise renders a whole-number `Float` literal as `5.0`. Hashes changed only for specs with whole-number `Float` literals or `Float` bounds.
 
-All hashes are platform-independent. Contract and law canonical lines always end in `\n`, source text is normalized to LF before tokenizing (so multi-line directives do not change `law_sha256` across checkouts), and manifests use `\n`. Older Windows bundles with CRLF canonical hashes or pre-normalization `irSha256` certificates still load in .NET and Python. Legacy CRLF `irSha256` certificates log a deprecation warning and should be rebuilt with `aorg build`. Hot-swap compares contract hashes recomputed from each bundle's IR, so rebuilding a bundle on another OS or with a newer `aorg build` never triggers a false contract change.
+Windows source files are supported. The parser normalizes source text to LF before tokenizing, including multi-line directives. Canonical contract and law lines and manifest formatting use LF on every platform.
+
+Neither runtime accepts a CRLF contract hash or substitutes CRLF directives when checking a signed `irSha256`. .NET also rejects CRLF law hashes. Rebuild affected preview bundles with `aorg build` and sign again if required. A running deployment can hot-swap to a verified rebuild with the same contract: the runtime compares the candidate's verified contract hash with the contract computed from the active IR.
 
 ### Signing, trusting keys, and minimum verifier version
 

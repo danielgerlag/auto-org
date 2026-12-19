@@ -449,8 +449,9 @@ def test_external_outputs_coerce_declared_field_types(tmp_path):
     assert isinstance(engine.external_outputs[0]["payload"]["amount_usd"], float)
 
 
-def test_legacy_stashed_envelope_with_out_of_range_int_replays_leniently(tmp_path):
+def test_stashed_envelope_with_out_of_range_int_fails_replay_and_remains_pending(tmp_path):
     from autoorg_core.kernel import ActorInstanceState, OrgEnvelope
+    from autoorg_core.value_types import OrgValueTypeError
 
     bundle = _make_minimal_bundle()
     actor = bundle["ir"]["actors"][0]
@@ -466,20 +467,19 @@ def test_legacy_stashed_envelope_with_out_of_range_int_replays_leniently(tmp_pat
     bundle = _seal(bundle)
 
     store = InMemoryActorStateStore()
-    legacy_env = OrgEnvelope("env_legacy_1", "legacy-corr", "Client", "OrderActor", "PayOrder",
-                             {"order_id": "key", "amount_usd": 3_000_000_000})
+    invalid = OrgEnvelope("env_invalid", "pay-corr", "Client", "OrderActor", "PayOrder",
+                          {"order_id": "key", "amount_usd": 3_000_000_000})
     store.save_state("OrderActor", "key", ActorInstanceState(
-        fields={"paid": False, "amount": 0}, processed_envelope_ids=set(), stashed_envelopes=[legacy_env]))
+        fields={"paid": False, "amount": 0}, processed_envelope_ids=set(), stashed_envelopes=[invalid]))
 
     engine = AutoOrgLangGraphEngine(bundle, _config(tmp_path), actor_store=store)
-    with pytest.warns(DeprecationWarning, match="legacy stashed envelope"):
+    with pytest.raises(OrgValueTypeError, match="amount_usd"):
         engine.submit_external("wake-corr", "Client", "OrderActor", "Wake", {"order_id": "key"}, envelope_id="wake-1")
 
     row = store.load_one("OrderActor", "key")
     assert row.state.fields["paid"] is True
-    assert row.state.fields["amount"] == 1
-    assert row.pending_batches == []
-    assert any(f.get("event_kind") == "LEGACY_UNVERIFIED_REPLAY" for f in engine.flight_log)
+    assert row.state.fields["amount"] == 0
+    assert row.pending_batches[0]["replay_envelopes"][0]["envelope_id"] == invalid.envelope_id
 
 
 def test_webhook_egress_serializes_coerced_set_external_outputs(tmp_path, monkeypatch):
@@ -515,7 +515,7 @@ def test_webhook_egress_serializes_coerced_set_external_outputs(tmp_path, monkey
     assert sent[0]["payload"]["tags"] == ["a", "b"]
 
 
-def test_legacy_stashed_envelope_forwarded_from_non_owner_pod_preserves_replay_provenance(tmp_path):
+def test_stashed_envelope_recovered_on_non_owner_pod_replays_on_owner(tmp_path):
     from autoorg_core.actor_store import materialize_batch
     from autoorg_core.kernel import ActorInstanceState, OrgEnvelope
 
@@ -528,26 +528,26 @@ def test_legacy_stashed_envelope_forwarded_from_non_owner_pod_preserves_replay_p
     bundle = _seal(bundle)
 
     shared_store = InMemoryActorStateStore()
-    legacy_env = OrgEnvelope("env_legacy_fwd", "legacy-corr", "Client", "OrderActor", "PayOrder",
-                             {"order_id": "key", "amount_usd": 3_000_000_000})
+    payment = OrgEnvelope("env_payment", "pay-corr", "Client", "OrderActor", "PayOrder",
+                          {"order_id": "key", "amount_usd": 42})
     unlocked = ActorInstanceState(fields={"paid": True, "amount": 0}, processed_envelope_ids={"wake-1"}, stashed_envelopes=[])
     wake_env = OrgEnvelope("wake-1", "wake-corr", "Client", "OrderActor", "Wake", {"order_id": "key"})
-    batch = materialize_batch("MiniOrder", "OrderActor", "key", wake_env, unlocked, [], [legacy_env], bundle["lawSha256"], [], "order_id")
+    batch = materialize_batch("MiniOrder", "OrderActor", "key", wake_env, unlocked, [], [payment], bundle["lawSha256"], [], "order_id")
     shared_store.commit("OrderActor", "key", unlocked, batch)
 
     owner = AutoOrgLangGraphEngine(bundle, _config(tmp_path), actor_store=shared_store)
     non_owner = AutoOrgLangGraphEngine(bundle, _config(tmp_path), actor_store=shared_store)
 
-    seen_flags = []
+    forwarded = []
+
     def _forward(actor_name, key, env):
-        seen_flags.append(bool(env.get("stash_replay")))
+        forwarded.append((actor_name, key, env["envelope_id"], env["correlation_id"]))
         owner.deliver_forwarded(env)
         return True
 
     non_owner.cluster_actor_forwarder = _forward
-    with pytest.warns(DeprecationWarning, match="legacy stashed envelope"):
-        assert non_owner.recover_pending_outboxes() == 1
-    assert seen_flags == [True]
+    assert non_owner.recover_pending_outboxes() == 1
+    assert forwarded == [("OrderActor", "key", payment.envelope_id, payment.correlation_id)]
     row = shared_store.load_one("OrderActor", "key")
     assert row.state.fields["amount"] == 1
     assert row.pending_batches == []

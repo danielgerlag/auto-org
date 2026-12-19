@@ -364,12 +364,11 @@ public sealed class PostgresOrgRegistryStore : IOrgRegistryStore
                 raw_aorg_source TEXT NOT NULL DEFAULT '',
                 bindings_toml TEXT NULL,
                 upgrade_policy TEXT NOT NULL DEFAULT 'MigrateInPlace',
+                incarnation TEXT NULL,
+                conservation_store_id TEXT NULL,
+                conservation_inbox_locator TEXT NULL,
                 updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
             );
-            ALTER TABLE autoorg_orgs ADD COLUMN IF NOT EXISTS upgrade_policy TEXT NOT NULL DEFAULT 'MigrateInPlace';
-            ALTER TABLE autoorg_orgs ADD COLUMN IF NOT EXISTS incarnation TEXT NULL;
-            ALTER TABLE autoorg_orgs ADD COLUMN IF NOT EXISTS conservation_store_id TEXT NULL;
-            ALTER TABLE autoorg_orgs ADD COLUMN IF NOT EXISTS conservation_inbox_locator TEXT NULL;
             CREATE TABLE IF NOT EXISTS autoorg_org_history (
                 id BIGSERIAL PRIMARY KEY,
                 org_id TEXT NOT NULL,

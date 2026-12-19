@@ -140,14 +140,13 @@ public sealed class RuntimeValueTypeFidelityTests
     }
 
     [Fact]
-    public void Orleans_RejectsAWideIntEnteringTheGrain_ButStillLoadsAStoredOne()
+    public void Orleans_RejectsAWideIntWhenDecodingPayloads()
     {
-        // A stashed envelope persisted before the int32 rule must not make every later delivery to the actor throw.
         var spec = AorgParser.Parse(ForwarderSrc);
         var json = new Dictionary<string, string> { ["id"] = "\"k\"", ["n"] = "3000000000" };
         Assert.Throws<OrgValueTypeException>(() => AutoOrg.Runtime.Orleans.OrleansWire.DecodePayload(spec, "In", json));
-        Assert.Equal(3_000_000_000L, AutoOrg.Runtime.Orleans.OrleansWire.DecodeStoredPayload(spec, "In", json)["n"]);
     }
+
     [Fact]
     public async Task Ingress_RejectsAnOutOfRangeInt_WithoutRunningTheTurn()
     {
@@ -308,10 +307,10 @@ public sealed class RuntimeValueTypeFidelityTests
     }
 
     [Fact]
-    public async Task LegacyStashedEnvelope_WithOutOfRangeInt_ReplaysLenientlyAndMarksNonVerified()
+    public async Task StashedEnvelope_WithOutOfRangeInt_FailsReplayAndRemainsPending()
     {
         const string src = """
-            org LegacyStash version "0.1.0" {
+            org InvalidStash version "0.1.0" {
               msg Unlock(id: Id)
               msg Work(id: Id, n: Int)
               actor Gate keyed_by(id: Id) {
@@ -329,35 +328,36 @@ public sealed class RuntimeValueTypeFidelityTests
               }
             }
             """;
-        var dir = Path.Combine(Path.GetTempPath(), $"aorg-legacy-stash-{Guid.NewGuid():N}");
+        var dir = Path.Combine(Path.GetTempPath(), $"aorg-invalid-stash-{Guid.NewGuid():N}");
         Directory.CreateDirectory(dir);
         try
         {
             var spec = AorgParser.Parse(src);
             var store = new JsonDirActorStateStore(Path.Combine(dir, "actors"));
-            var legacyEnv = new OrgEnvelope("env_legacy_1", "c_legacy", "Client", "Gate", "Work",
+            var invalid = new OrgEnvelope("env_invalid", "c_work", "Client", "Gate", "Work",
                 new Dictionary<string, object?> { ["id"] = "k1", ["n"] = 3_000_000_000L });
             var stashedState = new ActorInstanceState(
                 new Dictionary<string, object?> { ["unlocked"] = false, ["replayed"] = false },
                 new HashSet<string>(StringComparer.Ordinal),
-                [legacyEnv]);
+                [invalid]);
             await store.CommitAsync("Gate", "k1", stashedState);
 
             var cfg = new OrgRuntimeConfig(new Dictionary<string, ModelTierBinding>(), new Dictionary<string, DecisionTierBinding>(),
                 BaseDirectory: dir, ActorBinding: new ActorStoreBindingEntry("json_dir", "actors"));
             await using var engine = new OrgFabricEngine(OrgBundle.Build(spec, src), ProofPolicy.UnsafeUnverified, cfg, [], new AutoRespondRoleTaskHandler());
 
-            // Valid submit must succeed without throwing OrgValueTypeException when replaying the legacy stash.
-            await engine.SubmitExternalAsync("c2", "Client", "Gate", "Unlock", new Dictionary<string, object?> { ["id"] = "k1" });
+            var error = await Assert.ThrowsAsync<OrgValueTypeException>(() =>
+                engine.SubmitExternalAsync("c2", "Client", "Gate", "Unlock", new Dictionary<string, object?> { ["id"] = "k1" }));
+            Assert.Equal("n", error.Field);
 
             var state = engine.GetActorState("Gate", "k1")!;
             Assert.Equal(true, state["unlocked"]);
-            Assert.Equal(true, state["replayed"]);
-            Assert.Contains(engine.FlightLog, f => f.EventKind == "LEGACY_UNVERIFIED_REPLAY" && f.Detail.Contains("env_legacy_1"));
+            Assert.Equal(false, state["replayed"]);
 
             var persisted = await store.LoadOneAsync("Gate", "k1", spec.Actors.Single());
             Assert.NotNull(persisted);
-            Assert.Empty(persisted!.PendingBatches);
+            var batch = Assert.Single(persisted!.PendingBatches);
+            Assert.Equal(invalid.EnvelopeId, Assert.Single(batch.ReplayEnvelopes).EnvelopeId);
         }
         finally
         {
@@ -366,10 +366,10 @@ public sealed class RuntimeValueTypeFidelityTests
     }
 
     [Fact]
-    public async Task LegacyStashedEnvelope_ForwardedFromNonOwnerPod_PreservesReplayProvenance()
+    public async Task StashedEnvelope_RecoveredOnNonOwnerPod_ReplaysOnOwnerBeforeAcknowledgement()
     {
         const string src = """
-            org LegacyStashCluster version "0.1.0" {
+            org StashCluster version "0.1.0" {
               msg Unlock(id: Id)
               msg Work(id: Id, n: Int)
               actor Gate keyed_by(id: Id) {
@@ -392,8 +392,8 @@ public sealed class RuntimeValueTypeFidelityTests
         var cfg = new OrgRuntimeConfig(new Dictionary<string, ModelTierBinding>(), new Dictionary<string, DecisionTierBinding>());
         var sharedStore = new InMemoryActorStateStore();
 
-        var legacyEnv = new OrgEnvelope("env_legacy_fwd", "c_legacy", "Client", "Gate", "Work",
-            new Dictionary<string, object?> { ["id"] = "k1", ["n"] = 3_000_000_000L });
+        var work = new OrgEnvelope("env_work", "c_work", "Client", "Gate", "Work",
+            new Dictionary<string, object?> { ["id"] = "k1", ["n"] = 42 });
         var unlockedState = new ActorInstanceState(
             new Dictionary<string, object?> { ["unlocked"] = true, ["replayed"] = false },
             new HashSet<string>(["env_unlock"], StringComparer.Ordinal),
@@ -401,23 +401,23 @@ public sealed class RuntimeValueTypeFidelityTests
         var unlockEnv = new OrgEnvelope("env_unlock", "c_unlock", "Client", "Gate", "Unlock",
             new Dictionary<string, object?> { ["id"] = "k1" });
         var batch = ActorStateCodec.Materialize(spec.Name, spec.Actors.Single(), "k1", unlockEnv,
-            bundle.LawSha256, [], unlockedState, [], [legacyEnv]);
+            bundle.LawSha256, [], unlockedState, [], [work]);
         await sharedStore.CommitAsync("Gate", "k1", unlockedState, batch);
 
         await using var owner = new OrgFabricEngine(bundle, ProofPolicy.UnsafeUnverified, cfg, [], new AutoRespondRoleTaskHandler(), actorStateStore: sharedStore);
         await using var nonOwner = new OrgFabricEngine(bundle, ProofPolicy.UnsafeUnverified, cfg, [], new AutoRespondRoleTaskHandler(), actorStateStore: sharedStore);
 
-        bool sawReplayFlag = false;
+        var forwarded = new List<string>();
         nonOwner.ClusterActorForwarder = async (_, _, env, _, ct) =>
         {
-            sawReplayFlag = nonOwner.IsForwardingStashReplay;
-            await owner.SubmitExternalWithHandoffAsync(env, ct, awaitForwardedCascade: false, stashReplay: sawReplayFlag);
+            forwarded.Add(env.EnvelopeId);
+            await owner.SubmitExternalWithHandoffAsync(env, ct);
             return true;
         };
 
         var recovered = await nonOwner.RecoverPendingOutboxesAsync();
         Assert.Equal(1, recovered);
-        Assert.True(sawReplayFlag);
+        Assert.Equal(work.EnvelopeId, Assert.Single(forwarded));
         Assert.Equal(true, owner.GetActorState("Gate", "k1")!["replayed"]);
         var persisted = await sharedStore.LoadOneAsync("Gate", "k1", spec.Actors.Single());
         Assert.Empty(persisted!.PendingBatches);

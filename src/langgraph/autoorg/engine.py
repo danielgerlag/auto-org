@@ -22,7 +22,6 @@ import socket
 import threading
 import time
 import uuid
-import warnings
 from typing import Any, Callable, TypedDict
 from langchain_core.runnables import RunnableConfig
 from langgraph.graph import END, START, StateGraph
@@ -43,7 +42,7 @@ from autoorg_core.kernel import (
     ActorInstanceState, OrgContractViolationError, OrgEnvelope, PythonOrgStepKernel, STATELESS_KEY, actor_instance_key,
 )
 from autoorg_core.value_types import (
-    OrgValueTypeError, coerce_payload, coerce_payload_lenient, coerce_state_fields, coerce_tool_args,
+    coerce_payload, coerce_state_fields, coerce_tool_args,
 )
 from autoorg_core.memory_backends import ScopedMemoryBroker
 from autoorg_core.schedulers import (
@@ -1028,7 +1027,6 @@ class AutoOrgLangGraphEngine:
             item = {
                 **deepcopy(replays[r_idx]),
                 "receiver_commit_only": True,
-                "__stash_replay": True,
                 "__depth": parent_depth + 1,
                 "__effect_index": len(effects) + r_idx,
                 "__hop_count": hop_count,
@@ -1650,7 +1648,6 @@ class AutoOrgLangGraphEngine:
                                     "await_cascade": await_cascade,
                                     "inbox_root": is_root and not await_cascade,
                                     "inbox_root_envelope_id": fwd_root_id,
-                                    "stash_replay": bool(raw.get("__stash_replay")),
                                     "hop_count": int(raw.get("__hop_count", 0) or 0),
                                 },
                             )
@@ -1764,21 +1761,7 @@ class AutoOrgLangGraphEngine:
                                 pre_turn_snapshot = st.clone() if self.shadow_runner is not None else None
 
                                 # Payloads arrive from JSON (ingress, persisted batches, checkpoints); restore declared field types.
-                                try:
-                                    coerced_payload = coerce_payload(active_kernel.messages, raw["msg_type"], raw["payload"])
-                                except OrgValueTypeError as exc:
-                                    if not raw.get("__stash_replay"):
-                                        raise
-                                    self._record_flight(
-                                        corr_id, f"{target}[{ekey}]", "LEGACY_UNVERIFIED_REPLAY",
-                                        f"Replaying legacy stashed {raw['msg_type']} ({raw['envelope_id']}) with non-verified payload: {exc}",
-                                    )
-                                    warnings.warn(
-                                        f"Replaying legacy stashed envelope {raw['envelope_id']} ({raw['msg_type']}) on {target}[{ekey}] as non-verified: {exc}",
-                                        DeprecationWarning,
-                                        stacklevel=2,
-                                    )
-                                    coerced_payload = coerce_payload_lenient(active_kernel.messages, raw["msg_type"], raw["payload"])
+                                coerced_payload = coerce_payload(active_kernel.messages, raw["msg_type"], raw["payload"])
                                 self._register_envelope_files(corr_id, raw["msg_type"], coerced_payload)
                                 env = OrgEnvelope(
                                     envelope_id=raw["envelope_id"],
@@ -2052,7 +2035,6 @@ class AutoOrgLangGraphEngine:
         envelope_id: str | None = None,
         receiver_commit_only: bool = False,
         ingress_root: bool = False,
-        stash_replay: bool = False,
         hop_count: int = 0,
     ) -> dict[str, Any]:
         """`ingress_root` marks the root of a public ingress request so `[ingress] max_waiters_per_key` applies to it."""
@@ -2072,8 +2054,6 @@ class AutoOrgLangGraphEngine:
         }
         if ingress_root:
             root["__ingress_root"] = True
-        if stash_replay:
-            root["__stash_replay"] = True
         if hop_count > 0:
             root["__hop_count"] = hop_count
         return self._invoke_outer(correlation_id, thread_id, {
@@ -2093,8 +2073,7 @@ class AutoOrgLangGraphEngine:
                 self._handoffs.pop(thread_id, None)
 
     def submit_external_with_handoff(self, envelope: OrgEnvelope, await_forwarded_cascade: bool = False,
-                                     inbox_root_id: str | None = None, stash_replay: bool = False,
-                                     hop_count: int = 0) -> IngressHandoff:
+                                     inbox_root_id: str | None = None, hop_count: int = 0) -> IngressHandoff:
         """Runs `envelope` up to its durable receiver point and returns there (.NET `SubmitExternalWithHandoffAsync`): a
         stateful actor's commit (or a terminal duplicate/guard/stash outcome) with its outbox batch in `pending`; for
         agents and stateless actors, the end of the local drain. Deliver `pending` with `deliver_pending`; the batches
@@ -2116,8 +2095,6 @@ class AutoOrgLangGraphEngine:
         thread_id = f"{env.correlation_id}:{env.envelope_id}:{uuid.uuid4().hex[:6]}"
         root = {"envelope_id": env.envelope_id, "sender": env.sender, "target": env.target, "msg_type": env.msg_type,
                 "payload": dict(env.payload), "root_envelope_id": ctx.inbox_root_id}
-        if stash_replay:
-            root["__stash_replay"] = True
         if hop_count > 0:
             root["__hop_count"] = hop_count
         result = self._invoke_with_handoff(env.correlation_id, thread_id, {
@@ -2186,17 +2163,16 @@ class AutoOrgLangGraphEngine:
         env = OrgEnvelope(envelope["envelope_id"], envelope["correlation_id"], envelope["sender"], envelope["target"],
                           envelope["msg_type"], dict(envelope.get("payload") or {}), root_id)
         ingress_root = bool(envelope.get("ingress_root"))
-        stash_replay = bool(envelope.get("stash_replay") or envelope.get("stashReplay"))
         hop_count = max(0, int(envelope.get("hop_count") or envelope.get("hopCount") or 0))
         if envelope.get("await_cascade") and not ingress_root:
             handoff = self.submit_external_with_handoff(
-                env, await_forwarded_cascade=True, inbox_root_id=root_id, stash_replay=stash_replay, hop_count=hop_count,
+                env, await_forwarded_cascade=True, inbox_root_id=root_id, hop_count=hop_count,
             )
             self.deliver_pending(handoff, await_forwarded_cascade=True)
             return handoff.outcome
         if envelope.get("receiver_commit_only") and not ingress_root:
             handoff = self.submit_external_with_handoff(
-                env, inbox_root_id=root_id, stash_replay=stash_replay, hop_count=hop_count,
+                env, inbox_root_id=root_id, hop_count=hop_count,
             )
             inbox_root = bool(envelope.get("inbox_root"))
             # A duplicate's cascade belongs to the delivery that committed it.
@@ -2214,7 +2190,7 @@ class AutoOrgLangGraphEngine:
             return handoff.outcome
         self.submit_external(env.correlation_id, env.sender, env.target, env.msg_type, env.payload, env.envelope_id,
                              receiver_commit_only=bool(envelope.get("receiver_commit_only")), ingress_root=ingress_root,
-                             stash_replay=stash_replay, hop_count=hop_count)
+                             hop_count=hop_count)
         return None
 
     def create_ingress_inbox(self, store: Any = None, pod_id: str | None = None, ingress: dict[str, Any] | None = None,
