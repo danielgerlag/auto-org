@@ -481,42 +481,51 @@ public sealed class IngressLaneGrain(
                 if (final.Status == InboxStatus.Queued) await RecordAsync(final);
                 if (deferredFlush is not null)
                 {
-                    await ReleaseFinishedHeadAsync(final);
                     var envelopeId = final.EnvelopeId;
                     var receipt = Receipt(envelopeId);
                     var retention = settings.Options.DedupRetention;
-                    _ = Task.Run(async () =>
+                    var released = false;
+                    try
                     {
-                        var ok = false;
-                        try
+                        await ReleaseFinishedHeadAsync(final);
+                        released = true;
+                    }
+                    finally
+                    {
+                        _ = Task.Run(async () =>
                         {
-                            await deferredFlush(CancellationToken.None);
-                            ok = true;
-                        }
-                        catch (Exception ex)
-                        {
-                            // Flush failed; outbox remains durable in grain state for retry/reaper.
-                            logger?.LogWarning(ex,
-                                "Deferred outbox flush failed for inbox envelope {EnvelopeId} on lane {LaneKey}; the durable outbox will retry",
-                                envelopeId, LaneKey);
-                        }
-                        for (var attempt = 1; attempt <= 3; attempt++)
-                        {
+                            var ok = false;
                             try
                             {
-                                await receipt.CompleteAsync(ok, retention);
-                                break;
+                                await deferredFlush(CancellationToken.None);
+                                ok = true;
                             }
-                            catch when (attempt < 3)
+                            catch (Exception ex)
                             {
-                                await Task.Delay(TimeSpan.FromMilliseconds(100 * attempt));
+                                // Flush failed; outbox remains durable in grain state for retry/reaper.
+                                logger?.LogWarning(ex,
+                                    "Deferred outbox flush failed for inbox envelope {EnvelopeId} on lane {LaneKey}; the durable outbox will retry",
+                                    envelopeId, LaneKey);
                             }
-                            catch
+                            if (!released) return;
+                            for (var attempt = 1; attempt <= 3; attempt++)
                             {
-                                // Durable HandedOffReminder on the receipt grain sweeps it if all retries fail.
+                                try
+                                {
+                                    await receipt.CompleteAsync(ok, retention);
+                                    break;
+                                }
+                                catch when (attempt < 3)
+                                {
+                                    await Task.Delay(TimeSpan.FromMilliseconds(100 * attempt));
+                                }
+                                catch
+                                {
+                                    // Durable HandedOffReminder on the receipt grain sweeps it if all retries fail.
+                                }
                             }
-                        }
-                    });
+                        });
+                    }
                     continue;
                 }
                 Report();

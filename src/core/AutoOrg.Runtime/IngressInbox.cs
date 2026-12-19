@@ -958,6 +958,8 @@ public sealed class IngressDispatcher
             // The pending batches are durable; the stale-batch reaper (or startup recovery) delivers them and the
             // handed-off sweep completes the entry with outputsComplete = false.
             _engine.RecordIngressEvent(entry.Envelope.CorrelationId, "INGRESS_CASCADE_DEFERRED", $"{entry.EnvelopeId}: {ex.Message}");
+            if (!_hardStop.IsCancellationRequested)
+                Console.Error.WriteLine($"[ingress] cascade deferred for {_inbox.Scope}/{entry.EnvelopeId} (corr={entry.Envelope.CorrelationId}): {ex.Message}");
         }
         finally
         {

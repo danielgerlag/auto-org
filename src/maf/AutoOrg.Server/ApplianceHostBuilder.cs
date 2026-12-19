@@ -1685,7 +1685,8 @@ internal sealed class DeclarativeOrleansEffectHost(
                 {
                     var payloadMap = item.ArgsJson.ToDictionary(kv => kv.Key, kv => ServerJsonHelpers.DeserializeScalar(kv.Value), StringComparer.Ordinal);
                     var envId = string.IsNullOrWhiteSpace(item.IdempotencyKey) ? $"em_{Guid.NewGuid():N}"[..16] : item.IdempotencyKey;
-                    await agentEngine.SubmitExternalAsync(correlationId, actorName, item.TargetOrTool, item.OpOrMsgType, payloadMap, envId, ct).ConfigureAwait(false);
+                    await agentEngine.DispatchInternalOutboxEmitAsync(
+                        correlationId, actorName, item.TargetOrTool, item.OpOrMsgType, payloadMap, envId, item.InboxRootEnvelopeId, ct).ConfigureAwait(false);
                     return;
                 }
                 if (string.Equals(item.TargetOrTool, "External", StringComparison.Ordinal))

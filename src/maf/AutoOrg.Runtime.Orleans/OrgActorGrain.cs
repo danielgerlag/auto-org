@@ -719,7 +719,13 @@ public abstract class OrgActorGrainBase(
     public async Task RecordOutboxDispatchFailureAsync(Guid itemId, string error, bool permanent)
     {
         if (itemId == Guid.Empty) throw new ArgumentException("Outbox item ID is required.", nameof(itemId));
-        await RecordOutboxFailureAsync(null, itemId, error, permanent);
+        var dead = await RecordOutboxFailureAsync(null, itemId, error, permanent);
+        if (!dead && storage.State.PendingOutbox.Count > 0)
+        {
+            _outboxConsecutiveFailures = Math.Min(_outboxConsecutiveFailures + 1, 6);
+            var delayMs = Math.Min(5000, 100 * (1 << (_outboxConsecutiveFailures - 1)));
+            ScheduleOutboxFlush(TimeSpan.FromMilliseconds(delayMs));
+        }
     }
 
     private async Task<bool> RecordOutboxFailureAsync(PendingOutboxItemDto? item, Guid itemId, string error, bool permanent)

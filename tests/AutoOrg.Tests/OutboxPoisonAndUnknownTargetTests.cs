@@ -5,6 +5,7 @@ using System.Net.Sockets;
 using System.Text.Json;
 using AutoOrg.Core;
 using AutoOrg.Runtime;
+using AutoOrg.Runtime.Bedrock;
 using AutoOrg.Runtime.Maf;
 using AutoOrg.Runtime.Orleans;
 using AutoOrg.Server;
@@ -379,5 +380,270 @@ public sealed class OutboxPoisonAndUnknownTargetTests
         {
             if (Directory.Exists(tmpDir)) Directory.Delete(tmpDir, recursive: true);
         }
+    }
+
+    private const string ActorAgentActorSpec = """
+        org CascadeAgentOrg version "0.1.0" {
+          msg Ticket(run_id: Id)
+          msg Draft(run_id: Id)
+          role SupportLead { sla: 1h on_timeout -> expire }
+
+          actor TriageDesk keyed_by(run_id: Id) {
+            state {
+              routed: Bool = false
+            }
+            on t: Ticket from Client {
+              require !routed
+              routed = true
+              emit Ticket(t.run_id) -> SupportAgent
+            }
+          }
+
+          agent SupportAgent {
+            harness { model: tier("support"), max_turns: 4 }
+            memory_groups: []
+            tools: []
+            decisions: []
+            receives: [Ticket]
+            emits: [Draft -> ResolutionGate]
+            escalates_to: SupportLead
+            directive: "Draft a reply and emit Draft to ResolutionGate."
+          }
+
+          actor ResolutionGate keyed_by(run_id: Id) {
+            state {
+              drafted: Bool = false
+            }
+            on d: Draft from SupportAgent {
+              require !drafted
+              drafted = true
+            }
+          }
+        }
+        """;
+
+    private sealed class FaultyTargetActorStore(IActorStateStore inner, string failingActor) : IActorStateStore
+    {
+        public int RemainingFailures { get; set; }
+        public bool IsDistributed => inner.IsDistributed;
+        public Task<IActorTurn> OpenTurnAsync(string actorName, string key, CancellationToken ct = default)
+        {
+            if (actorName == failingActor && RemainingFailures > 0)
+            {
+                RemainingFailures--;
+                throw new InvalidOperationException("PostgreSQL connection pool is saturated (simulated).");
+            }
+            return inner.OpenTurnAsync(actorName, key, ct);
+        }
+        public Task<ActorPersistedEntry?> LoadOneAsync(string actorName, string key, ActorDecl actor, CancellationToken ct = default)
+            => inner.LoadOneAsync(actorName, key, actor, ct);
+        public Task<IReadOnlyList<ActorPersistedEntry>> LoadAllAsync(IReadOnlyDictionary<string, ActorDecl> actors, CancellationToken ct = default)
+            => inner.LoadAllAsync(actors, ct);
+        public Task<IReadOnlyList<ActorPersistedEntry>> LoadStalePendingOutboxesAsync(IReadOnlyDictionary<string, ActorDecl> actors, TimeSpan minAge, CancellationToken ct = default)
+            => inner.LoadStalePendingOutboxesAsync(actors, minAge, ct);
+        public Task CommitAsync(string actorName, string key, ActorInstanceState state, ActorDeliveryBatch? batch = null, CancellationToken ct = default)
+            => inner.CommitAsync(actorName, key, state, batch, ct);
+        public Task AcknowledgeAsync(string actorName, string key, string batchId, CancellationToken ct = default)
+            => inner.AcknowledgeAsync(actorName, key, batchId, ct);
+        public Task<ActorDeliveryBatch?> RecordBatchFailureAsync(string actorName, string key, string batchId, string error, int maxAttempts, bool permanent = false, CancellationToken ct = default)
+            => inner.RecordBatchFailureAsync(actorName, key, batchId, error, maxAttempts, permanent, ct);
+        public Task<bool> RequeueDeadBatchAsync(string actorName, string key, string batchId, CancellationToken ct = default)
+            => inner.RequeueDeadBatchAsync(actorName, key, batchId, ct);
+        public Task<bool> DiscardDeadBatchAsync(string actorName, string key, string batchId, CancellationToken ct = default)
+            => inner.DiscardDeadBatchAsync(actorName, key, batchId, ct);
+        public Task<bool> TryClaimBatchAsync(string actorName, string key, string batchId, string owner, TimeSpan lease, CancellationToken ct = default)
+            => inner.TryClaimBatchAsync(actorName, key, batchId, owner, lease, ct);
+        public Task ReleaseBatchClaimAsync(string actorName, string key, string batchId, string owner, CancellationToken ct = default)
+            => inner.ReleaseBatchClaimAsync(actorName, key, batchId, owner, ct);
+        public Task<ActorDeliveryBatch?> LoadPendingBatchAsync(string actorName, string key, ActorDecl actor, string batchId, CancellationToken ct = default)
+            => inner.LoadPendingBatchAsync(actorName, key, actor, batchId, ct);
+        public Task<bool> TryCheckpointBatchAsync(string actorName, string key, string batchId, string owner, int deliveredThrough, CancellationToken ct = default)
+            => inner.TryCheckpointBatchAsync(actorName, key, batchId, owner, deliveredThrough, ct);
+        public Task<OutboxBacklogStats> GetPendingOutboxStatsAsync(string? actorPrefix = null, CancellationToken ct = default)
+            => inner.GetPendingOutboxStatsAsync(actorPrefix, ct);
+    }
+
+    private static OrgRuntimeConfig CreateFakeBedrockConfig() => new(
+        new Dictionary<string, ModelTierBinding> { ["support"] = new("fake-model", "converse", "bedrock") },
+        new Dictionary<string, DecisionTierBinding>(),
+        Providers: OrgRuntimeConfig.Section("bedrock", ("region", "us-west-2")));
+
+    [Fact]
+    public async Task AgentEmitDownstreamFailure_DoesNotMarkAgentProcessed_RetryDeliversDownstreamActor()
+    {
+        var spec = AorgParser.Parse(ActorAgentActorSpec);
+        var bundle = OrgBundle.Build(spec, ActorAgentActorSpec);
+        var config = CreateFakeBedrockConfig();
+        var runId = "run-downstream-fail-1";
+        var modelCalls = 0;
+        var fake = new BedrockProviderTests.FakeBedrock
+        {
+            Responder = _ =>
+            {
+                var call = Interlocked.Increment(ref modelCalls);
+                // Odd calls emit Draft to ResolutionGate; even calls end the agent loop.
+                return call % 2 == 1
+                    ? new BedrockConverseResult("", [new BedrockToolUse($"draft-{call}", "emit_Draft_to_ResolutionGate",
+                        new Dictionary<string, object?> { ["run_id"] = runId })], "tool_use", 10, 4)
+                    : new BedrockConverseResult("done", [], "end_turn", 4, 1);
+            }
+        };
+
+        var innerStore = new InMemoryActorStateStore();
+        var faultyStore = new FaultyTargetActorStore(innerStore, "ResolutionGate") { RemainingFailures = 1 };
+        await using var engine = new OrgFabricEngine(bundle, ProofPolicy.UnsafeUnverified, config, [], new AutoRespondRoleTaskHandler(),
+            actorStateStore: faultyStore, modelDrivers: [new BedrockChatDriver(config, fake)]) { OutboxMaxAttempts = 3 };
+
+        var env = new OrgEnvelope($"e-{runId}", runId, "Client", "TriageDesk", "Ticket",
+            new Dictionary<string, object?> { ["run_id"] = runId });
+        var handoff = await engine.SubmitExternalWithHandoffAsync(env);
+        Assert.Single(handoff.Pending);
+
+        // Attempt 1: SupportAgent runs and emits Draft, then ResolutionGate fails with simulated pool saturation.
+        await Assert.ThrowsAsync<InvalidOperationException>(() => engine.DeliverPendingAsync(handoff));
+
+        var triage = spec.Actors.Single(a => a.Name == "TriageDesk");
+        var gate = spec.Actors.Single(a => a.Name == "ResolutionGate");
+        var triageEntry = await innerStore.LoadOneAsync(triage.Name, runId, triage);
+        Assert.NotNull(triageEntry);
+        Assert.True((bool)triageEntry!.State.Fields["routed"]!);
+        var pendingBatch = Assert.Single(triageEntry.PendingBatches);
+        Assert.Equal(1, pendingBatch.Attempts);
+        Assert.False(pendingBatch.Dead);
+        Assert.Null(await innerStore.LoadOneAsync(gate.Name, runId, gate));
+
+        // Attempt 2 (reaper): SupportAgent MUST NOT be skipped as AGENT_DUPLICATE_IGNORED; Draft must reach ResolutionGate.
+        var recovered = await engine.RecoverStaleDistributedOutboxesAsync(TimeSpan.Zero);
+        Assert.Equal(1, recovered);
+        var gateEntry = await innerStore.LoadOneAsync(gate.Name, runId, gate);
+        Assert.NotNull(gateEntry);
+        Assert.True((bool)gateEntry!.State.Fields["drafted"]!);
+        Assert.Empty((await innerStore.LoadOneAsync(triage.Name, runId, triage))!.PendingBatches);
+        Assert.DoesNotContain(engine.FlightLog, f => f.EventKind == "AGENT_DUPLICATE_IGNORED");
+
+        // Now that downstream delivery succeeded, replaying the exact same agent envelope IS deduplicated.
+        var agentEnvId = pendingBatch.Effects[0].Envelope!.EnvelopeId;
+        var callsBeforeReplay = Volatile.Read(ref modelCalls);
+        await engine.DispatchInternalOutboxEmitAsync(runId, "TriageDesk", "SupportAgent", "Ticket",
+            new Dictionary<string, object?> { ["run_id"] = runId }, agentEnvId);
+        Assert.Equal(callsBeforeReplay, Volatile.Read(ref modelCalls));
+        Assert.Contains(engine.FlightLog, f => f.EventKind == "AGENT_DUPLICATE_IGNORED");
+    }
+
+    [Fact]
+    public async Task AgentEmitDownstreamPersistentFailure_DeadLettersOutboxAndLogs()
+    {
+        var spec = AorgParser.Parse(ActorAgentActorSpec);
+        var bundle = OrgBundle.Build(spec, ActorAgentActorSpec);
+        var config = CreateFakeBedrockConfig();
+        var runId = "run-downstream-dead-1";
+        var callSeq = 0;
+        var fake = new BedrockProviderTests.FakeBedrock
+        {
+            Responder = _ =>
+            {
+                var call = Interlocked.Increment(ref callSeq);
+                return call % 2 == 1
+                    ? new BedrockConverseResult("", [new BedrockToolUse($"draft-{call}", "emit_Draft_to_ResolutionGate",
+                        new Dictionary<string, object?> { ["run_id"] = runId })], "tool_use", 10, 4)
+                    : new BedrockConverseResult("done", [], "end_turn", 4, 1);
+            }
+        };
+
+        var innerStore = new InMemoryActorStateStore();
+        var faultyStore = new FaultyTargetActorStore(innerStore, "ResolutionGate") { RemainingFailures = 10 };
+        var errorLogs = new List<string>();
+        await using var engine = new OrgFabricEngine(bundle, ProofPolicy.UnsafeUnverified, config, [], new AutoRespondRoleTaskHandler(),
+            actorStateStore: faultyStore, modelDrivers: [new BedrockChatDriver(config, fake)])
+        {
+            OutboxMaxAttempts = 2,
+            OnErrorLog = line => errorLogs.Add(line)
+        };
+
+        var env = new OrgEnvelope($"e-{runId}", runId, "Client", "TriageDesk", "Ticket",
+            new Dictionary<string, object?> { ["run_id"] = runId });
+        var handoff = await engine.SubmitExternalWithHandoffAsync(env);
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() => engine.DeliverPendingAsync(handoff));
+        Assert.Equal(0, await engine.RecoverStaleDistributedOutboxesAsync(TimeSpan.Zero));
+
+        var triage = spec.Actors.Single(a => a.Name == "TriageDesk");
+        var deadBatch = Assert.Single((await innerStore.LoadOneAsync(triage.Name, runId, triage))!.PendingBatches);
+        Assert.True(deadBatch.Dead);
+        Assert.Equal(2, deadBatch.Attempts);
+        Assert.Contains(errorLogs, l => l.Contains("[autoorg.outbox]", StringComparison.Ordinal) && l.Contains("dead-lettered", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task DispatchInternalOutboxEmit_PropagatesTransientModelFailure_AndSucceedsOnRetry()
+    {
+        var spec = AorgParser.Parse(ActorAgentActorSpec);
+        var bundle = OrgBundle.Build(spec, ActorAgentActorSpec);
+        var config = CreateFakeBedrockConfig();
+        var runId = "run-orleans-transient-1";
+        var callSeq = 0;
+        var fake = new BedrockProviderTests.FakeBedrock
+        {
+            Responder = _ =>
+            {
+                var call = Interlocked.Increment(ref callSeq);
+                if (call == 1)
+                    throw new HttpRequestException("upstream bad gateway", null, HttpStatusCode.BadGateway);
+                if (call == 2)
+                    throw new TaskCanceledException("simulated HTTP timeout");
+                return call == 3
+                    ? new BedrockConverseResult("", [new BedrockToolUse("draft-3", "emit_Draft_to_ResolutionGate",
+                        new Dictionary<string, object?> { ["run_id"] = runId })], "tool_use", 10, 4)
+                    : new BedrockConverseResult("done", [], "end_turn", 4, 1);
+            }
+        };
+
+        var store = new InMemoryActorStateStore();
+        await using var engine = new OrgFabricEngine(bundle, ProofPolicy.UnsafeUnverified, config, [], new AutoRespondRoleTaskHandler(),
+            actorStateStore: store, modelDrivers: [new BedrockChatDriver(config, fake)]);
+
+        // Attempt 1 (HTTP 502) and Attempt 2 (HTTP timeout) must propagate so Orleans outbox retries instead of acknowledging.
+        await Assert.ThrowsAsync<HttpRequestException>(() =>
+            engine.DispatchInternalOutboxEmitAsync(runId, "TriageDesk", "SupportAgent", "Ticket",
+                new Dictionary<string, object?> { ["run_id"] = runId }, $"em-{runId}", $"root-{runId}"));
+        await Assert.ThrowsAsync<TaskCanceledException>(() =>
+            engine.DispatchInternalOutboxEmitAsync(runId, "TriageDesk", "SupportAgent", "Ticket",
+                new Dictionary<string, object?> { ["run_id"] = runId }, $"em-{runId}", $"root-{runId}"));
+
+        // Attempt 3 succeeds and delivers Draft to ResolutionGate.
+        await engine.DispatchInternalOutboxEmitAsync(runId, "TriageDesk", "SupportAgent", "Ticket",
+            new Dictionary<string, object?> { ["run_id"] = runId }, $"em-{runId}", $"root-{runId}");
+
+        var gate = spec.Actors.Single(a => a.Name == "ResolutionGate");
+        var gateEntry = await store.LoadOneAsync(gate.Name, runId, gate);
+        Assert.NotNull(gateEntry);
+        Assert.True((bool)gateEntry!.State.Fields["drafted"]!);
+    }
+
+    [Fact]
+    public async Task AgentFinishesWithoutEmitting_LogsErrorLine()
+    {
+        var spec = AorgParser.Parse(ActorAgentActorSpec);
+        var bundle = OrgBundle.Build(spec, ActorAgentActorSpec);
+        var config = CreateFakeBedrockConfig();
+        var runId = "run-no-emit-1";
+        var fake = new BedrockProviderTests.FakeBedrock
+        {
+            Responder = _ => new BedrockConverseResult("I forgot to call emit", [], "end_turn", 8, 3)
+        };
+
+        var errorLogs = new List<string>();
+        await using var engine = new OrgFabricEngine(bundle, ProofPolicy.UnsafeUnverified, config, [], new AutoRespondRoleTaskHandler(),
+            actorStateStore: new InMemoryActorStateStore(), modelDrivers: [new BedrockChatDriver(config, fake)])
+        {
+            OnErrorLog = line => errorLogs.Add(line)
+        };
+
+        await engine.SubmitExternalAsync(runId, "TriageDesk", "SupportAgent", "Ticket",
+            new Dictionary<string, object?> { ["run_id"] = runId }, $"em-{runId}");
+
+        Assert.Contains(errorLogs, l => l.Contains("[autoorg.agent]", StringComparison.Ordinal)
+            && l.Contains("SupportAgent", StringComparison.Ordinal)
+            && l.Contains("without emitting (AgentDidNotEmit)", StringComparison.Ordinal));
     }
 }
