@@ -822,6 +822,7 @@ public sealed class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
         var cfg = OrgRuntimeConfig.FromBindingsFile(bindingsPath, bundle.Spec);
 
         var barrierTool = new ReentrantBarrierToolAdapter(bundle.Spec.Tools.First(t => t.Name == "SlowApi"));
+        var auditTool = new RecordingMockToolAdapter(bundle.Spec.Tools.First(t => t.Name == "EchoAudit"));
         var baseStore = ActorStateStoreFactory.Create(cfg.ActorBinding, cfg.BaseDirectory);
         var spyStore = new SpyPersistActorStateStore(baseStore);
 
@@ -833,13 +834,13 @@ public sealed class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
         var clock = new PausableTimeProvider();
 
         await using (var engine = new OrgFabricEngine(
-            bundle, ProofPolicy.DevBfs, cfg, [barrierTool], new AutoRespondRoleTaskHandler(), actorStateStore: spyStore, timeProvider: clock))
+            bundle, ProofPolicy.DevBfs, cfg, [barrierTool, auditTool], new AutoRespondRoleTaskHandler(), actorStateStore: spyStore, timeProvider: clock))
         {
             engine.StartReminderScheduler();
 
             // 1. Stateless actor: computes output without persisting to ActorStore
             await engine.SubmitExternalAsync("E1", "Client", "StatelessEcho", "EchoReq",
-                new Dictionary<string, object?> { ["req_id"] = "E1", ["raw_val"] = 40 }, "env-echo-1", ct).ConfigureAwait(false);
+                DeserializeMap(p["echoPayload"]!.AsObject()), "env-echo-1", ct).ConfigureAwait(false);
             var extOut = engine.GetExternalOutputs("E1").FirstOrDefault();
             if (extOut is not null && extOut.Payload.TryGetValue("final_val", out var fv) && fv is not null)
                 statelessOutputVal = Convert.ToInt32(fv);
@@ -891,7 +892,7 @@ public sealed class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
         // 4. Restart a fresh engine against the same json_dir bindings -> TK3's reminder must survive & fire!
         int restartedRemHits = 0, rescheduledRemHits = 0;
         await using (var restarted = new OrgFabricEngine(
-            bundle, ProofPolicy.DevBfs, cfg, [barrierTool], new AutoRespondRoleTaskHandler(), timeProvider: clock))
+            bundle, ProofPolicy.DevBfs, cfg, [barrierTool, auditTool], new AutoRespondRoleTaskHandler(), timeProvider: clock))
         {
             restarted.StartReminderScheduler();
             clock.Resume();
@@ -919,9 +920,12 @@ public sealed class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
             rescheduledRemHits = Convert.ToInt32(restarted.GetActorState("WatchActor", "TK3")?["reminder_hits"] ?? 0);
         }
 
+        var audit = auditTool.Calls.SingleOrDefault();
         return new TckResponse(true, new JsonObject
         {
             ["statelessPersisted"] = spyStore.WrittenActors.Contains("StatelessEcho"),
+            ["statelessIdempotencyKey"] = audit.Ctx?.IdempotencyKey,
+            ["statelessAudit"] = JsonSerializer.SerializeToNode(audit.Args),
             ["statelessOutputVal"] = statelessOutputVal,
             ["reentrantCompletionOrder"] = new JsonArray(completionOrder.Select(s => (JsonNode)JsonValue.Create(s)!).ToArray()),
             ["reentrantCompleted"] = reentrantCompleted,

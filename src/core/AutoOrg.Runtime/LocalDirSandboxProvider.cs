@@ -437,7 +437,7 @@ public sealed class LocalDirSandboxProvider : IAgentSandboxProvider
                         {
                             var rel = Path.GetRelativePath(rootFull, outFile).Replace('\\', '/');
                             readOnlyRelPaths.Add(rel);
-                            try { File.SetAttributes(outFile, FileAttributes.ReadOnly); } catch { }
+                            new FileInfo(outFile).IsReadOnly = true;
                         }
                     }
                 }
@@ -451,7 +451,7 @@ public sealed class LocalDirSandboxProvider : IAgentSandboxProvider
                     {
                         var rel = Path.GetRelativePath(rootFull, outFile).Replace('\\', '/');
                         readOnlyRelPaths.Add(rel);
-                        try { File.SetAttributes(outFile, FileAttributes.ReadOnly); } catch { }
+                        new FileInfo(outFile).IsReadOnly = true;
                     }
                 }
             }
@@ -470,7 +470,7 @@ public sealed class LocalDirSandboxProvider : IAgentSandboxProvider
                     {
                         var rel = Path.GetRelativePath(rootFull, outFile).Replace('\\', '/');
                         readOnlyRelPaths.Add(rel);
-                        try { File.SetAttributes(outFile, FileAttributes.ReadOnly); } catch { }
+                        new FileInfo(outFile).IsReadOnly = true;
                     }
                 }
             }
@@ -490,14 +490,14 @@ public sealed class LocalDirSandboxProvider : IAgentSandboxProvider
                 {
                     var rel = Path.GetRelativePath(rootFull, file).Replace('\\', '/');
                     readOnlyRelPaths.Add(rel);
-                    try { File.SetAttributes(file, FileAttributes.ReadOnly); } catch { }
+                    new FileInfo(file).IsReadOnly = true;
                 }
             }
             else if (File.Exists(destFull))
             {
                 var rel = Path.GetRelativePath(rootFull, destFull).Replace('\\', '/');
                 readOnlyRelPaths.Add(rel);
-                try { File.SetAttributes(destFull, FileAttributes.ReadOnly); } catch { }
+                new FileInfo(destFull).IsReadOnly = true;
             }
         }
     }

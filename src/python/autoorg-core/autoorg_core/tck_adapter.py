@@ -453,6 +453,13 @@ def handle_tck_request(
                 completion_order.append(tag)
             return f"ok:{tag}"
 
+        audit_calls: list[tuple[str, dict[str, Any]]] = []
+
+        def echo_audit(op_name: str, ctx: dict[str, Any], args: dict[str, Any]) -> str:
+            audit_calls.append((ctx["idempotency_key"], args))
+            return "ok"
+
+        tools = {"SlowApi": slow_api, "EchoAudit": echo_audit}
         stateless_val = -1
         timer_hits = 0
         reentrant_completed = -1
@@ -461,11 +468,11 @@ def handle_tck_request(
         with engine_factory(
             bundle,
             bpath,
-            tools={"SlowApi": slow_api},
+            tools=tools,
             actor_store=_SpyStore(),
         ) as eng:
             # 1. Stateless actor: output without persisting state
-            eng.submit_external("E1", "Client", "StatelessEcho", "EchoReq", {"req_id": "E1", "raw_val": 40}, envelope_id="env-echo-1")
+            eng.submit_external("E1", "Client", "StatelessEcho", "EchoReq", p["echoPayload"], envelope_id="env-echo-1")
             outs = eng.get_external_outputs("E1")
             if outs:
                 first_out = outs[0]
@@ -516,7 +523,7 @@ def handle_tck_request(
         rescheduled_rem_hits = 0
         cancelled_timer_hits = 0
         cancelled_rem_hits = 0
-        with engine_factory(bundle, bpath, tools={"SlowApi": slow_api}) as restarted:
+        with engine_factory(bundle, bpath, tools=tools) as restarted:
             deadline2 = time.monotonic() + 5.0
             while time.monotonic() < deadline2:
                 st3 = restarted.get_actor_state("WatchActor", "TK3") or {}
@@ -539,6 +546,8 @@ def handle_tck_request(
         return {
             "statelessPersisted": "StatelessEcho" in written_actors,
             "statelessOutputVal": stateless_val,
+            "statelessIdempotencyKey": audit_calls[0][0] if len(audit_calls) == 1 else None,
+            "statelessAudit": audit_calls[0][1] if len(audit_calls) == 1 else None,
             "reentrantCompletionOrder": list(completion_order),
             "reentrantCompleted": reentrant_completed,
             "reentrantDedupPreserved": reentrant_dedup,

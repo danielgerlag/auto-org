@@ -767,7 +767,7 @@ class JsonDirActorStateStore(ActorStateStore):
             data = json.dumps(serialize_actor_entry(entry), allow_nan=False)
             target = self._path(actor_name, key)
             target.parent.mkdir(parents=True, exist_ok=True)
-            temporary = target.with_name(f".{target.name}.{uuid.uuid4().hex}.tmp")
+            temporary = target.with_name(f".{uuid.uuid4().hex}.tmp")
             try:
                 with temporary.open("w", encoding="utf-8") as handle:
                     handle.write(data)

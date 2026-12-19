@@ -114,6 +114,7 @@ public sealed class OrgStepKernel
     public const string ReminderSender = "__reminder__";
     public const string RoleTaskTimeoutSender = "__role_task_timeout__";
     public const string SingletonKey = "__singleton__";
+    public const string StatelessKey = "__stateless__";
     public static string TimerMsgType(string timerName) => $"__timer__:{timerName}";
     public static string ReminderMsgType(string reminderName) => $"__reminder__:{reminderName}";
     public static string RoleTaskTimeoutMsgType(string taskName) => $"__role_task_timeout__:{taskName}";
@@ -380,7 +381,7 @@ public sealed class OrgStepKernel
         {
             _kernel = kernel;
             _actor = actor;
-            _entityKey = entityKey;
+            _entityKey = actor.IsStateless ? StatelessKey : entityKey;
             _handler = handler;
             _env = env;
             _committedSnapshot = committedState;

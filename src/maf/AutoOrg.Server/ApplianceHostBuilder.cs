@@ -1347,9 +1347,7 @@ public static class ApplianceHostBuilder
             var actorDecl = bundle.Spec.Actors.FirstOrDefault(a => a.Name == actor);
             if (actorDecl is null) return Results.NotFound(new { error = $"Unknown actor '{actor}'." });
             if (actorDecl.IsStateless) return Results.NotFound(new { error = $"Actor '{actor}' is stateless and holds no persisted state." });
-            IOrgActorGrain grain = actorDecl.IsReentrant
-                ? grains.GetGrain<IOrgReentrantActorGrain>($"{actor}::{key}")
-                : grains.GetGrain<IOrgActorGrain>($"{actor}::{key}");
+            var grain = OrleansOrgRouter.GetStatefulActor(grains, actorDecl, key);
             var rec = await grain.InspectStateAsync();
             if (!rec.Initialized) return Results.NotFound(new { error = $"No state for {actor}::{key}." });
             var fields = rec.FieldsJson.ToDictionary(kv => kv.Key, kv => ServerJsonHelpers.DeserializeScalar(kv.Value), StringComparer.Ordinal);

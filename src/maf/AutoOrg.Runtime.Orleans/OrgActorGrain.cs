@@ -66,6 +66,8 @@ public interface IOrgActorGrain : IGrainWithStringKey
 {
     Task<string> ReceiveEnvelopeAsync(OrleansEnvelopeDto envelope);
     Task<OrleansCommitResult> CommitEnvelopeAsync(OrleansEnvelopeDto envelope);
+    [AlwaysInterleave] Task<string> ReceiveMixedAsync(OrleansEnvelopeDto envelope);
+    [AlwaysInterleave] Task<OrleansCommitResult> CommitMixedAsync(OrleansEnvelopeDto envelope);
     Task FlushAndReplayAsync(List<OrleansEnvelopeDto> unstashedToReplay);
     Task AcknowledgeOutboxItemAsync(Guid itemId);
     Task RecordOutboxDispatchFailureAsync(Guid itemId, string error, bool permanent);
@@ -132,23 +134,23 @@ public static class OrleansOrgRouter
     {
         if (actor.IsStateless)
             return grains.GetGrain<IOrgStatelessWorkerGrain>(actor.Name).ReceiveEnvelopeAsync(dto);
-        if (actor.IsReentrant)
-            return grains.GetGrain<IOrgReentrantActorGrain>($"{actor.Name}::{entityKey}").ReceiveEnvelopeAsync(dto);
-        return grains.GetGrain<IOrgActorGrain>($"{actor.Name}::{entityKey}").ReceiveEnvelopeAsync(dto);
+        var grain = GetStatefulActor(grains, actor, entityKey);
+        return HasReentrantHandlers(actor) ? grain.ReceiveMixedAsync(dto) : grain.ReceiveEnvelopeAsync(dto);
     }
 
     public static Task ResolveSlaTimeoutAsync(
         IGrainFactory grains, ActorDecl actor, string entityKey, string roleName, string taskName, string correlationId, string boundHash)
     {
         if (actor.IsStateless) return Task.CompletedTask;
-        var grain = actor.IsReentrant
-            ? (IOrgActorGrain)grains.GetGrain<IOrgReentrantActorGrain>($"{actor.Name}::{entityKey}")
-            : grains.GetGrain<IOrgActorGrain>($"{actor.Name}::{entityKey}");
+        var grain = GetStatefulActor(grains, actor, entityKey);
         return grain.ResolveSlaTimeoutAsync(roleName, taskName, correlationId, boundHash);
     }
 
     public static Task<OrleansCommitResult> CommitAsync(IGrainFactory grains, ActorDecl actor, string entityKey, OrleansEnvelopeDto dto)
-        => GetStatefulActor(grains, actor, entityKey).CommitEnvelopeAsync(dto);
+    {
+        var grain = GetStatefulActor(grains, actor, entityKey);
+        return HasReentrantHandlers(actor) ? grain.CommitMixedAsync(dto) : grain.CommitEnvelopeAsync(dto);
+    }
 
     public static Task FlushAndReplayAsync(IGrainFactory grains, ActorDecl actor, string entityKey, List<OrleansEnvelopeDto> unstashedToReplay)
         => GetStatefulActor(grains, actor, entityKey).FlushAndReplayAsync(unstashedToReplay);
@@ -157,6 +159,10 @@ public static class OrleansOrgRouter
         => actor.IsReentrant
             ? grains.GetGrain<IOrgReentrantActorGrain>($"{actor.Name}::{entityKey}")
             : grains.GetGrain<IOrgActorGrain>($"{actor.Name}::{entityKey}");
+
+    // Changing the grain type for handler-only reentrancy would orphan persisted state and reminders.
+    internal static bool HasReentrantHandlers(ActorDecl actor)
+        => !actor.IsReentrant && actor.Handlers.Any(h => h.IsReentrant);
 }
 
 public interface IOrleansEffectHost
@@ -309,6 +315,10 @@ public abstract class OrgActorGrainBase(
     public Task<string> ReceiveEnvelopeAsync(OrleansEnvelopeDto dto)
         => ReceiveEnvelopeCoreAsync(dto, allowLegacyUnverifiedPayload: false);
 
+    public Task<string> ReceiveMixedAsync(OrleansEnvelopeDto dto) => ReceiveEnvelopeAsync(dto);
+
+    public Task<OrleansCommitResult> CommitMixedAsync(OrleansEnvelopeDto dto) => CommitEnvelopeAsync(dto);
+
     private async Task<string> ReceiveEnvelopeCoreAsync(OrleansEnvelopeDto dto, bool allowLegacyUnverifiedPayload)
     {
         var commit = await CommitEnvelopeCoreAsync(dto, allowLegacyUnverifiedPayload);
@@ -357,7 +367,7 @@ public abstract class OrgActorGrainBase(
 
         // Coordinate snapshot-to-commit evaluation under _stateLock so concurrent [Reentrant] turns
         // never evaluate from the same state snapshot and overwrite each other's writes.
-        // Release _stateLock across external pre-commit awaits so [Reentrant] grains still interleave.
+        // Mixed actors share one grain. Only the selected reentrant handler may yield the lock.
         await _stateLock.WaitAsync();
         var lockHeld = true;
         try
@@ -372,19 +382,24 @@ public abstract class OrgActorGrainBase(
             else
             {
                 var session = _kernel.BeginTurn(decl, entityKey, RehydrateState(decl), env);
+                bool reentrant = decl.IsReentrant || session.Handler.IsReentrant;
                 step = session.Advance();
 
                 // Phase 1: Pre-Commit Effect Loop over copy-on-write draft
                 while (step is NeedPreCommitEffect need)
                 {
-                    _stateLock.Release();
-                    lockHeld = false;
+                    if (reentrant)
+                    {
+                        _stateLock.Release();
+                        lockHeld = false;
+                    }
                     var val = await effectHost.ExecutePreCommitAsync(dto.CorrelationId, actorName, need.Effect);
-                    await _stateLock.WaitAsync();
-                    lockHeld = true;
-                    // On [Reentrant] grains, another turn may have committed while awaiting; rebase onto fresh storage state!
-                    if (decl.IsReentrant)
+                    if (reentrant)
+                    {
+                        await _stateLock.WaitAsync();
+                        lockHeld = true;
                         session.RebaseState(RehydrateState(decl));
+                    }
                     step = session.Resume(need.ContinuationId, val);
                 }
 
@@ -864,7 +879,7 @@ public abstract class OrgActorGrainBase(
                 if (st.EveryDuration is null)
                     CancelOrleansTimer(st.TimerName);
             },
-            new GrainTimerCreationOptions { DueTime = due, Period = period, Interleave = decl.IsReentrant });
+            new GrainTimerCreationOptions { DueTime = due, Period = period, Interleave = decl.IsReentrant || OrleansOrgRouter.HasReentrantHandlers(decl) });
         _grainTimers[st.TimerName] = timer;
     }
 
@@ -1130,7 +1145,7 @@ public sealed class OrgStatelessWorkerGrain(
             dto.EnvelopeId, dto.CorrelationId, dto.Sender, dto.Target, dto.MsgType,
             OrleansWire.DecodePayload(bundle.Spec, dto.MsgType, dto.PayloadJson));
 
-        var session = _kernel.BeginTurn(decl, "__stateless__", emptyState, env);
+        var session = _kernel.BeginTurn(decl, OrgStepKernel.StatelessKey, emptyState, env);
         var step = session.Advance();
         while (step is NeedPreCommitEffect need)
         {
@@ -1138,7 +1153,7 @@ public sealed class OrgStatelessWorkerGrain(
             step = session.Resume(need.ContinuationId, val);
         }
 
-        await effectHost.OnTurnExecutedAsync(dto.CorrelationId, actorName, "__stateless__", dto.MsgType, step.GetType().Name);
+        await effectHost.OnTurnExecutedAsync(dto.CorrelationId, actorName, OrgStepKernel.StatelessKey, dto.MsgType, step.GetType().Name);
         switch (step)
         {
             case GuardBlocked:
@@ -1153,7 +1168,7 @@ public sealed class OrgStatelessWorkerGrain(
                         continue;
                     var item = ToStatelessOutboxDto(eff, dto.CorrelationId, dto.EnvelopeId, ordinal++);
                     item.InboxRootEnvelopeId = dto.InboxRootEnvelopeId;
-                    await effectHost.DispatchOutboxItemAsync(dto.CorrelationId, actorName, "__stateless__", item);
+                    await effectHost.DispatchOutboxItemAsync(dto.CorrelationId, actorName, OrgStepKernel.StatelessKey, item);
                 }
                 return "Committed";
             default:

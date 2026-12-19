@@ -116,7 +116,8 @@ class JsonDirThreadStore(ThreadStore):
         p = self._path(agent_name, thread_key)
         with self._lock_for(str(p)):
             p.parent.mkdir(parents=True, exist_ok=True)
-            tmp = p.parent / f".{p.name}.{uuid.uuid4().hex}.tmp"
+            # Keep the staging path shorter than the hashed thread path on Windows.
+            tmp = p.parent / f".{uuid.uuid4().hex}.tmp"
             payload = {"thread_key": thread_key, "saved_at_epoch": time.time(), "history": history}
             tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
             os.replace(tmp, p)
