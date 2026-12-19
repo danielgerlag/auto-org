@@ -936,7 +936,7 @@ def test_k8s_agent_sandbox_router_explicit_creation_exec404_stale_handle_and_act
     claim_pods: dict[str, str] = {}
     deleted_claims: list[str] = []
     execed_pods: list[str] = []
-    state = {"post_status": 200, "explicit_created": False, "claim_get_status": 200}
+    state = {"post_status": 200, "explicit_created": False, "claim_get_status": 200, "exec_timed_out": False}
     stop_ev = threading.Event()
 
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -989,7 +989,8 @@ def test_k8s_agent_sandbox_router_explicit_creation_exec404_stale_handle_and_act
                 if pod not in claim_pods.values():
                     _send_json(conn, 404, {"message": "pod not found"})
                 else:
-                    _send_json(conn, 200, {"exitCode": 0, "stdout": base64.b64encode(b"fake-tar").decode("ascii"), "stderr": "", "timedOut": False})
+                    timed_out = bool(state["exec_timed_out"])
+                    _send_json(conn, 200, {"exitCode": 0, "stdout": "" if timed_out else base64.b64encode(b"fake-tar").decode("ascii"), "stderr": "", "timedOut": timed_out})
             else:
                 _send_json(conn, 404, {"message": f"unhandled {method} {path}"})
 
@@ -1279,6 +1280,19 @@ def test_k8s_agent_sandbox_router_explicit_creation_exec404_stale_handle_and_act
             assert local_reap_done.wait(timeout=5.0), "Local-handle reap_idle deadlocked on non-reentrant distributed lock"
             assert local_reap_out == [1]
             assert r1.lease_store.load("K8sCoder", "t-local-nonreentrant").state == "archived"
+
+            # 14. Router snapshot export reporting timedOut=True with exitCode=0 retains claim instead of archiving partial/empty output
+            _, to_lease, _, _ = r1.acquire("K8sCoder", "t-router-export-timeout", "k8s-ok", ok_profile)
+            to_claim = to_lease.metadata["claimName"]
+            to_lease.last_active_utc = old_iso
+            r1.lease_store.save(to_lease)
+            state["exec_timed_out"] = True
+            try:
+                assert r2.reap_idle() == 0
+                assert to_claim in claim_pods
+                assert r2.lease_store.load("K8sCoder", "t-router-export-timeout").state == "running"
+            finally:
+                state["exec_timed_out"] = False
         finally:
             tl_r1.close()
             tl_r2.close()

@@ -1128,6 +1128,7 @@ public sealed class DirectSandboxApiTests
         int routerPostStatus = 200;
         bool? routerExplicitCreated = false;
         int claimGetStatus = 200;
+        bool execTimedOut = false;
 
         var builder = WebApplication.CreateBuilder();
         builder.WebHost.UseUrls("http://127.0.0.1:0");
@@ -1165,7 +1166,7 @@ public sealed class DirectSandboxApiTests
             execedPods.Add(podName);
             if (!claimPods.Values.Contains(podName, StringComparer.Ordinal))
                 return Results.NotFound(new { message = "pod not found" });
-            return Results.Json(new { exitCode = 0, stdout = Convert.ToBase64String(Encoding.UTF8.GetBytes("fake-tar")), stderr = "", timedOut = false });
+            return Results.Json(new { exitCode = 0, stdout = execTimedOut ? "" : Convert.ToBase64String(Encoding.UTF8.GetBytes("fake-tar")), stderr = "", timedOut = execTimedOut });
         });
 
         await app.StartAsync();
@@ -1292,6 +1293,22 @@ public sealed class DirectSandboxApiTests
             using var reapTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
             Assert.Equal(1, await lockedMgr.ReapIdleAsync(reapTimeout.Token));
             Assert.Equal("archived", (await lockedMgr.LeaseStore.LoadAsync("K8sCoder", "t-local-nonreentrant"))!.State);
+
+            // 10. Router snapshot export reporting timedOut=true with exitCode=0 retains claim instead of archiving partial/empty output
+            var acqTimedOut = await r1.AcquireAsync("K8sCoder", "t-router-export-timeout", okProfile);
+            var timedOutClaim = acqTimedOut.Lease.Metadata!["claimName"];
+            await r1.LeaseStore.SaveAsync(acqTimedOut.Lease with { LastActiveUtc = oldTime });
+            execTimedOut = true;
+            try
+            {
+                Assert.Equal(0, await r2.ReapIdleAsync());
+                Assert.True(claimPods.ContainsKey(timedOutClaim));
+                Assert.Equal("running", (await r2.LeaseStore.LoadAsync("K8sCoder", "t-router-export-timeout"))!.State);
+            }
+            finally
+            {
+                execTimedOut = false;
+            }
         }
         finally
         {

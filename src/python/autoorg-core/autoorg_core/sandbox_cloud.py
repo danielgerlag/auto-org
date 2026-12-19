@@ -735,8 +735,8 @@ class _BaseRemoteSandbox:
 
     def export_workspace_tar_gz(self) -> bytes:
         res = self.exec(_build_export_tar_gz_cmd(self.workdir))
-        if res.exit_code != 0:
-            raise SandboxError("PROVIDER_ERROR", f"Export failed: {res.stderr}")
+        if res.timed_out or res.exit_code != 0:
+            raise SandboxError("PROVIDER_ERROR", f"Export timed out: {res.stderr}" if res.timed_out else f"Export failed: {res.stderr}")
         return base64.b64decode(res.stdout.strip())
 
     def import_workspace_tar_gz(self, data: bytes) -> None:
@@ -2224,8 +2224,10 @@ class CloudSandboxProvider:
                     r = _http_json("POST", f"{ep}/sandboxes/{quote(resolved_pod, safe='')}/exec", exec_payload, hdrs)
                 else:
                     raise
-            if int(r.get("exitCode", 0)) != 0:
-                raise SandboxError("PROVIDER_ERROR", f"Export failed: {r.get('stderr', '')}")
+            timed_out = bool(r.get("timedOut", False) or r.get("timed_out", False))
+            if timed_out or int(r.get("exitCode", 0)) != 0:
+                msg = f"Export timed out: {r.get('stderr', '')}" if timed_out else f"Export failed: {r.get('stderr', '')}"
+                raise SandboxError("PROVIDER_ERROR", msg)
             tar_bytes = base64.b64decode(str(r.get("stdout", "")).strip())
         else:
             k8s = self._get_or_create_k8s_client()

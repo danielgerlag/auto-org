@@ -1030,10 +1030,12 @@ public sealed class KubernetesAgentSandboxProvider : IAgentSandboxProvider
                 using var doc = JsonDocument.Parse(await execResp.Content.ReadAsStringAsync(ct).ConfigureAwait(false));
                 var root = doc.RootElement;
                 var exitCode = root.TryGetProperty("exitCode", out var ec) ? ec.GetInt32() : 0;
+                var timedOut = (root.TryGetProperty("timedOut", out var to) && to.ValueKind == JsonValueKind.True)
+                    || (root.TryGetProperty("timed_out", out var toSnake) && toSnake.ValueKind == JsonValueKind.True);
                 var stdout = root.TryGetProperty("stdout", out var so) ? so.GetString() ?? "" : "";
                 var stderr = root.TryGetProperty("stderr", out var se) ? se.GetString() ?? "" : "";
-                if (exitCode != 0)
-                    throw new SandboxException(SandboxErrorCode.ProviderError, $"Export failed: {stderr}");
+                if (timedOut || exitCode != 0)
+                    throw new SandboxException(SandboxErrorCode.ProviderError, timedOut ? $"Export timed out: {stderr}" : $"Export failed: {stderr}");
                 tar = Convert.FromBase64String(stdout.Trim());
             }
             finally
@@ -1314,7 +1316,7 @@ public sealed class KubernetesAgentSandboxProvider : IAgentSandboxProvider
         public async Task<byte[]> ExportWorkspaceTarGzAsync(CancellationToken ct = default)
         {
             var r = await ExecAsync(new SandboxExecRequest(BuildExportTarGzCommand(Workdir)), ct).ConfigureAwait(false);
-            if (r.ExitCode != 0) throw new SandboxException(SandboxErrorCode.ProviderError, $"Export failed: {r.Stderr}");
+            if (r.TimedOut || r.ExitCode != 0) throw new SandboxException(SandboxErrorCode.ProviderError, r.TimedOut ? $"Export timed out: {r.Stderr}" : $"Export failed: {r.Stderr}");
             return Convert.FromBase64String(r.Stdout.Trim());
         }
 
