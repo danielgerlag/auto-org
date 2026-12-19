@@ -1584,6 +1584,57 @@ public sealed class E2BSandboxProviderTests
         Assert.Equal("2", observedVer);
     }
 
+    [Fact]
+    public async Task PauseThenDestroyWithoutPurge_RejectsRetainedHandleExecutionWithoutRecreatingSandbox()
+    {
+        var createCount = 0;
+        var handler = new MockHandler(async (request, ct) =>
+        {
+            var captured = await CaptureAsync(request, ct);
+            if (captured.Uri.AbsolutePath == "/v2/sandboxes")
+            {
+                var id = Interlocked.Increment(ref createCount);
+                return JsonResponse($$"""{"sandboxID":"sbx-pd-{{id}}","envdAccessToken":"tok-{{id}}"}""");
+            }
+            if (captured.Uri.AbsolutePath == "/sandboxes/sbx-pd-1/pause")
+                return new HttpResponseMessage(HttpStatusCode.NoContent);
+            if (captured.Method == HttpMethod.Delete && captured.Uri.AbsolutePath == "/sandboxes/sbx-pd-1")
+                return new HttpResponseMessage(HttpStatusCode.NoContent);
+            if (captured.Uri.AbsolutePath == "/process.Process/Start")
+                return ProcessResponse("""{"event":{"start":{"pid":1}}}""", """{"event":{"end":{"exited":true}}}""");
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        });
+        using var http = new HttpClient(handler);
+        var leaseStore = new TestLeaseStore();
+        await using var provider = new E2BSandboxProvider(new SandboxProviderContext(
+            new SandboxBindingEntry("e2b", Options: new Dictionary<string, string> { ["api_key"] = "key" }),
+            null, leaseStore, null, "node"), http);
+        var profile = new SandboxProfileEntry("profile", Image: "base", Egress: "allow_all");
+
+        var acquired = await provider.AcquireAsync("agent", "thread", profile);
+        var oldTime = DateTimeOffset.UtcNow - TimeSpan.FromMinutes(30);
+        await leaseStore.SaveAsync(acquired.Lease with { CreatedAtUtc = oldTime, LastActiveUtc = oldTime });
+
+        // 1. Idle pause removes handle from _active.
+        Assert.Equal(1, await provider.ReapIdleAsync(TimeSpan.FromMinutes(5), snapshotOnIdle: true));
+        Assert.Equal("snapshotted", (await leaseStore.LoadAsync("agent", "thread"))?.State);
+
+        // 2. Non-purging destroy takes the lease-only branch and marks the lease explicitly destroyed.
+        Assert.True(await provider.DestroyAsync("agent", "thread", purgeWorkspace: false));
+        Assert.Equal("terminated", (await leaseStore.LoadAsync("agent", "thread"))?.State);
+
+        // 3. Retained handle execution must be rejected without creating a replacement sandbox.
+        var ex = await Assert.ThrowsAsync<SandboxException>(() => acquired.Sandbox.ExecAsync(new SandboxExecRequest("echo nope")));
+        Assert.Contains("destroyed", ex.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(1, createCount);
+        Assert.Equal("terminated", (await leaseStore.LoadAsync("agent", "thread"))?.State);
+
+        // 4. Fresh acquisition after explicit destroy succeeds.
+        var fresh = await provider.AcquireAsync("agent", "thread", profile);
+        Assert.True(fresh.Created);
+        Assert.Equal("sbx-pd-2", fresh.Sandbox.SandboxId);
+    }
+
     private sealed class ThrowingSaveLeaseStore : ISandboxLeaseStore
     {
         public string BackendDescription => "throwing-test";

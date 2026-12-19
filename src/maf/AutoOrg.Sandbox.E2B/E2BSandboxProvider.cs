@@ -202,6 +202,12 @@ public sealed class E2BSandboxProvider : IAgentSandboxProvider
                 throw new SandboxException(SandboxErrorCode.ProviderError,
                     $"E2B sandbox lease for '{failedSandboxId}' was removed and cannot be recovered.");
             }
+            if (string.Equals(stored.Metadata?.GetValueOrDefault("explicitlyDestroyed"), "true", StringComparison.OrdinalIgnoreCase))
+            {
+                sandbox.MarkDestroyed();
+                throw new SandboxException(SandboxErrorCode.ProviderError,
+                    $"E2B sandbox '{failedSandboxId}' has been destroyed and cannot be recovered.");
+            }
             if (!string.Equals(stored.SandboxId, failedSandboxId, StringComparison.Ordinal))
             {
                 throw new SandboxException(SandboxErrorCode.ProviderError,
@@ -635,8 +641,15 @@ public sealed class E2BSandboxProvider : IAgentSandboxProvider
             if (purgeWorkspace)
                 await _ctx.LeaseStore.DeleteAsync(agentName, threadKey, ct).ConfigureAwait(false);
             else
-                await _ctx.LeaseStore.SaveAsync(lease with { State = "terminated", LastActiveUtc = DateTimeOffset.UtcNow }, ct)
+            {
+                var meta = lease.Metadata is null
+                    ? new Dictionary<string, string>(StringComparer.Ordinal)
+                    : new Dictionary<string, string>(lease.Metadata, StringComparer.Ordinal);
+                meta["explicitlyDestroyed"] = "true";
+                await _ctx.LeaseStore.SaveAsync(
+                    lease with { State = "terminated", LastActiveUtc = DateTimeOffset.UtcNow, Metadata = meta }, ct)
                     .ConfigureAwait(false);
+            }
             RecordAudit("lifecycle", agentName, threadKey,
                 $"Destroyed E2B sandbox '{lease.SandboxId}' (purge={purgeWorkspace}).");
             return true;
@@ -1462,7 +1475,11 @@ public sealed class E2BSandboxProvider : IAgentSandboxProvider
                 await ctx.LeaseStore.DeleteAsync(AgentName, ThreadKey, ct).ConfigureAwait(false);
             else
             {
-                _lease = _lease with { State = "terminated", LastActiveUtc = DateTimeOffset.UtcNow };
+                var meta = _lease.Metadata is null
+                    ? new Dictionary<string, string>(StringComparer.Ordinal)
+                    : new Dictionary<string, string>(_lease.Metadata, StringComparer.Ordinal);
+                meta["explicitlyDestroyed"] = "true";
+                _lease = _lease with { State = "terminated", LastActiveUtc = DateTimeOffset.UtcNow, Metadata = meta };
                 await ctx.LeaseStore.SaveAsync(_lease, ct).ConfigureAwait(false);
             }
             provider.RecordAudit("lifecycle", AgentName, ThreadKey,

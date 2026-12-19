@@ -1417,3 +1417,56 @@ def test_e2b_reacquire_allow_all_with_updated_profile_updates_reused_handle_work
         assert observed == {"cwd": "/workspace/v2", "ver": "2"}
     finally:
         provider.close()
+
+
+def test_e2b_pause_then_destroy_without_purge_rejects_retained_handle_execution() -> None:
+    from datetime import datetime, timedelta, timezone
+
+    create_count = 0
+
+    def opener(request, timeout=0):
+        nonlocal create_count
+        path = urlparse(request.full_url).path
+        if path == "/v2/sandboxes":
+            create_count += 1
+            return _Response(json.dumps({"sandboxID": f"sbx-pd-{create_count}", "envdAccessToken": f"tok-{create_count}"}).encode())
+        if path == "/sandboxes/sbx-pd-1/pause":
+            return _Response()
+        if request.get_method() == "DELETE" and path == "/sandboxes/sbx-pd-1":
+            return _Response()
+        if path == "/process.Process/Start":
+            return _Response(_start_response({"start": {"pid": 1}}, {"end": {"exited": True}}, terminal={}))
+        raise AssertionError(path)
+
+    lease_store = ThreadBackedSandboxLeaseStore(InMemoryThreadStore())
+    provider = E2BSandboxProvider(
+        {"backend": "e2b", "api_key": "test-key", "profiles": {}},
+        base_dir=None,
+        lease_store=lease_store,
+        host_node="tests",
+        http_open=opener,
+    )
+    try:
+        profile = {"image": "base", "egress": "allow_all"}
+        sbx, lease, _, _ = provider.acquire("Agent", "thread", "profile", profile)
+        old_iso = (datetime.now(timezone.utc) - timedelta(minutes=30)).isoformat().replace("+00:00", "Z")
+        lease.created_at_utc = old_iso
+        lease.last_active_utc = old_iso
+        lease_store.save(lease)
+
+        assert provider.reap_idle(300.0, snapshot_on_idle=True) == 1
+        assert lease_store.load("Agent", "thread").state == "snapshotted"
+
+        assert provider.destroy("Agent", "thread", purge_workspace=False) is True
+        assert lease_store.load("Agent", "thread").state == "terminated"
+
+        with pytest.raises(SandboxError, match="destroyed"):
+            sbx.exec("echo nope")
+        assert create_count == 1
+        assert lease_store.load("Agent", "thread").state == "terminated"
+
+        fresh_sbx, _, created, _ = provider.acquire("Agent", "thread", "profile", profile)
+        assert created is True
+        assert fresh_sbx.sandbox_id == "sbx-pd-2"
+    finally:
+        provider.close()

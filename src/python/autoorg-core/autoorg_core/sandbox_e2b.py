@@ -364,6 +364,12 @@ class E2BSandboxProvider:
                     "PROVIDER_ERROR",
                     f"E2B sandbox lease for '{failed_sandbox_id}' was removed and cannot be recovered.",
                 )
+            if str(stored.metadata.get("explicitlyDestroyed") or "").lower() == "true":
+                sandbox._mark_destroyed()
+                raise SandboxError(
+                    "PROVIDER_ERROR",
+                    f"E2B sandbox '{failed_sandbox_id}' has been destroyed and cannot be recovered.",
+                )
             if stored.sandbox_id != failed_sandbox_id:
                 raise SandboxError(
                     "PROVIDER_ERROR",
@@ -618,6 +624,7 @@ class E2BSandboxProvider:
             else:
                 lease.state = "terminated"
                 lease.last_active_utc = utc_now_iso()
+                lease.metadata["explicitlyDestroyed"] = "true"
                 self._lease_store.save(lease)
             return True
 
@@ -1145,6 +1152,7 @@ class E2BSandbox(_BaseRemoteSandbox):
         else:
             self.current_lease.state = "terminated"
             self.current_lease.last_active_utc = utc_now_iso()
+            self.current_lease.metadata["explicitlyDestroyed"] = "true"
             self._provider._lease_store.save(self.current_lease)
         self._provider._record_audit("lifecycle", self.agent_name, self.thread_key, f"Deleted E2B sandbox '{self.sandbox_id}'.")
 
