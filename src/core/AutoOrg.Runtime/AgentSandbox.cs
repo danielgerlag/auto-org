@@ -49,12 +49,74 @@ public sealed record SandboxExecRequest(
     int TimeoutSeconds = 60,
     IReadOnlyDictionary<string, string>? ExtraEnv = null);
 
+public sealed record SandboxProcessRequest(
+    string Command,
+    IReadOnlyList<string>? Args = null,
+    string? WorkingDirectory = null,
+    IReadOnlyDictionary<string, string>? ExtraEnv = null);
+
 public sealed record SandboxExecResult(
     int ExitCode,
     string Stdout,
     string Stderr,
     long DurationMs,
     bool TimedOut = false);
+
+/// <summary>
+/// A live bidirectional stdio process running inside an <see cref="IAgentSandbox"/>
+/// (used for persistent JSON-RPC 2.0 stdio MCP servers).
+/// </summary>
+public interface ISandboxProcess : IAsyncDisposable
+{
+    bool HasExited { get; }
+    Task WriteLineAsync(string line, CancellationToken ct = default);
+    Task<string?> ReadLineAsync(CancellationToken ct = default);
+    Task KillAsync(CancellationToken ct = default);
+}
+
+/// <summary>
+/// Optional capability interface implemented by sandbox backends that support persistent
+/// bidirectional stdio streams (<c>docker</c>, <c>k8s_agent_sandbox</c>, <c>local_dir</c>).
+/// </summary>
+public interface IInteractiveExecSandbox : IAgentSandbox
+{
+    Task<ISandboxProcess> StartProcessAsync(SandboxProcessRequest request, CancellationToken ct = default);
+}
+
+public sealed record ActiveCallerSandbox(
+    IAgentSandbox Sandbox,
+    string OwnerName,
+    string LeaseKey,
+    SandboxProfileEntry Profile);
+
+/// <summary>
+/// Async-flow context carrying the calling agent's active sandbox so declarative tools configured with
+/// <c>sandbox_scope = "caller"</c> execute inside the caller's bound workspace.
+/// </summary>
+public static class SandboxToolExecutionContext
+{
+    private static readonly AsyncLocal<ActiveCallerSandbox?> _current = new();
+
+    public static ActiveCallerSandbox? Current => _current.Value;
+
+    public static IDisposable Push(ActiveCallerSandbox active)
+    {
+        var previous = _current.Value;
+        _current.Value = active;
+        return new Scope(previous);
+    }
+
+    private sealed class Scope(ActiveCallerSandbox? previous) : IDisposable
+    {
+        private bool _disposed;
+        public void Dispose()
+        {
+            if (_disposed) return;
+            _disposed = true;
+            _current.Value = previous;
+        }
+    }
+}
 
 public sealed record SandboxFileEntry(
     string Path,

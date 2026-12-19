@@ -11,8 +11,72 @@ import re
 import shlex
 import subprocess
 import threading
+import time
 from typing import Any, Callable
 from urllib.request import Request, urlopen
+
+from .bindings import effective_tool_sandbox_scope, resolve_tool_sandbox_profile, tool_uses_sandbox
+from .sandbox import get_caller_sandbox
+
+
+def _quote_windows_arg(arg: str) -> str:
+    if not arg:
+        return '""'
+    return '"' + arg.replace('"', '\\"') + '"'
+
+
+def _acquire_tool_sandbox(
+    tool_name: str,
+    cfg: dict[str, Any],
+    ctx: dict[str, Any],
+    sandboxes: Any,
+    bindings: dict[str, Any] | None,
+) -> tuple[Any, str, str, bool]:
+    scope = effective_tool_sandbox_scope(cfg) or "shared"
+    if scope == "caller":
+        active = get_caller_sandbox()
+        if active is None:
+            raise RuntimeError(
+                f"Tool '{tool_name}' is configured with sandbox_scope='caller' and requires an active calling agent sandbox "
+                f"(caller='{ctx.get('caller_principal', '')}')."
+            )
+        return active.sandbox, active.owner_name, active.lease_key, False
+
+    if sandboxes is None:
+        raise RuntimeError(
+            f"Tool '{tool_name}' requires sandbox execution, but no AgentSandboxManager is configured on this runtime."
+        )
+
+    resolved = resolve_tool_sandbox_profile(bindings, cfg) if bindings is not None else None
+    if resolved is None:
+        pname = str(cfg.get("sandbox_profile") or "").strip()
+        profiles = (getattr(sandboxes, "cfg", None) or {}).get("profiles") or {}
+        if pname and isinstance(profiles.get(pname), dict):
+            resolved = (pname, profiles[pname])
+    if resolved is None:
+        raise RuntimeError(
+            f"Tool '{tool_name}' could not resolve sandbox_profile '{cfg.get('sandbox_profile') or '(inherited)'}' under [sandboxes.profiles.*]."
+        )
+
+    profile_name, profile_cfg = resolved
+    ws = str(cfg.get("sandbox_workspace") or "").strip()
+    owner = ws if ws else f"__tool__:{tool_name}"
+    if scope == "shared":
+        key = "default"
+    elif scope == "correlation":
+        key = str(ctx.get("correlation_id") or "").strip() or "default"
+    elif scope == "entity":
+        key = str(ctx.get("caller_key") or "").strip() or str(ctx.get("correlation_id") or "").strip() or "default"
+    else:
+        raise RuntimeError(f"Unsupported sandbox_scope '{scope}' on tool '{tool_name}'.")
+
+    sandboxes.begin_turn(owner, key)
+    try:
+        sbx, _lease, _created, _hydrated = sandboxes.acquire(owner, key, profile_name, profile_cfg)
+        return sbx, owner, key, True
+    except Exception:
+        sandboxes.end_turn(owner, key)
+        raise
 
 
 def _expand_tokens(s: str, base_dir: Path | None) -> str:
@@ -45,28 +109,185 @@ def _resolve_cwd(cwd: str | None, base_dir: Path | None) -> str:
     return str(p)
 
 
-class McpToolDriver:
-    """Persistent JSON-RPC 2.0 MCP client supporting `stdio` and Streamable `http` transports."""
+class _SandboxMcpSession:
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.proc: Any = None
+        self.initialized = False
+        self.next_id = 0
 
-    def __init__(self, tool_name: str, cfg: dict[str, Any], base_dir: Path | None = None):
+    def reset(self) -> None:
+        self.initialized = False
+        p = self.proc
+        self.proc = None
+        if p is not None:
+            try:
+                p.close()
+            except Exception:
+                pass
+
+
+class McpToolDriver:
+    """Persistent JSON-RPC 2.0 MCP client supporting `stdio` (host or sandboxed) and Streamable `http` transports."""
+
+    def __init__(
+        self,
+        tool_name: str,
+        cfg: dict[str, Any],
+        base_dir: Path | None = None,
+        *,
+        sandboxes: Any = None,
+        bindings: dict[str, Any] | None = None,
+    ):
         self.tool_name = tool_name
         self.cfg = cfg
         self.base_dir = base_dir
+        self._sandboxes = sandboxes
+        self._bindings = bindings
         self._lock = threading.Lock()
+        self._sandbox_sessions_lock = threading.Lock()
+        self._sandbox_sessions: dict[str, _SandboxMcpSession] = {}
         self._proc: subprocess.Popen[str] | None = None
         self._next_id = 0
         self._initialized = False
         self._http_session_id: str | None = None
         self._op_map: dict[str, str] = dict(cfg.get("map") or {})
 
+    def attach_sandbox_manager(self, sandboxes: Any, bindings: dict[str, Any] | None) -> None:
+        self._sandboxes = sandboxes
+        self._bindings = bindings
+
     def __call__(self, op_name: str, ctx: dict[str, Any], args: dict[str, Any]) -> str:
         remote_name = self._op_map.get(op_name, op_name)
         transport = str(self.cfg.get("transport") or ("http" if self.cfg.get("url") else "stdio")).lower()
         clean_args = {k: v for k, v in args.items() if v is not None}
+        if tool_uses_sandbox(self.cfg):
+            if transport != "stdio":
+                raise RuntimeError(
+                    f"MCP tool '{self.tool_name}' only supports sandbox execution with transport='stdio' (got '{transport}')."
+                )
+            return self._invoke_sandboxed_stdio(remote_name, ctx, clean_args)
         with self._lock:
             if transport == "http":
                 return self._invoke_http(remote_name, clean_args)
             return self._invoke_stdio(remote_name, clean_args)
+
+    def _invoke_sandboxed_stdio(self, remote_name: str, ctx: dict[str, Any], args: dict[str, Any]) -> str:
+        sbx, owner, key, entered_turn = _acquire_tool_sandbox(
+            self.tool_name, self.cfg, ctx, self._sandboxes, self._bindings
+        )
+        try:
+            start_fn = getattr(sbx, "start_process", None)
+            if not callable(start_fn):
+                raise RuntimeError(
+                    f"MCP stdio tool '{self.tool_name}' cannot execute inside sandbox backend '{getattr(sbx, 'backend', 'unknown')}' "
+                    "because it does not support persistent bidirectional stdio streams. "
+                    "Use transport='http' or a streaming sandbox backend (docker, k8s_agent_sandbox, local_dir)."
+                )
+            session_key = f"{owner}::{key}::{sbx.sandbox_id}"
+            prefix = f"{owner}::{key}::"
+            with self._sandbox_sessions_lock:
+                stale_keys = [
+                    k for k, s in self._sandbox_sessions.items()
+                    if k != session_key and (
+                        k.startswith(prefix)
+                        or (s.proc is not None and s.proc.has_exited and not s.lock.locked())
+                    )
+                ]
+                for sk in stale_keys:
+                    removed = self._sandbox_sessions.pop(sk, None)
+                    if removed is not None:
+                        removed.reset()
+                session = self._sandbox_sessions.get(session_key)
+                if session is None:
+                    session = _SandboxMcpSession()
+                    self._sandbox_sessions[session_key] = session
+
+            timeout = max(5, int(self.cfg.get("timeout_sec") or 120))
+            with session.lock:
+                self._ensure_sandbox_session(session, sbx, timeout)
+                session.next_id += 1
+                req_id = session.next_id
+                try:
+                    resp = self._send_sandbox_req(
+                        session,
+                        {
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "method": "tools/call",
+                            "params": {"name": remote_name, "arguments": args},
+                        },
+                        req_id,
+                        timeout,
+                    )
+                except Exception:
+                    # Transport/timeout/framing failure may leave the stdio pipe desynchronized or wedged; reset cleanly.
+                    session.reset()
+                    raise
+                return self._extract_result(resp, remote_name)
+        finally:
+            if entered_turn and self._sandboxes is not None:
+                self._sandboxes.end_turn(owner, key)
+
+    def _ensure_sandbox_session(self, session: _SandboxMcpSession, sbx: Any, timeout: int) -> None:
+        if session.initialized and session.proc is not None and not session.proc.has_exited:
+            return
+        session.reset()
+        cmd = self.cfg.get("command")
+        if not cmd:
+            raise ValueError(f"MCP stdio tool '{self.tool_name}' requires 'command' in bindings.")
+        expanded_cmd = _expand_tokens(str(cmd), self.base_dir)
+        expanded_args = [_expand_tokens(str(a), self.base_dir) for a in (self.cfg.get("args") or [])]
+        extra_env = {str(k): str(v) for k, v in (self.cfg.get("env") or {}).items()} or None
+        session.proc = sbx.start_process(
+            expanded_cmd,
+            args=expanded_args,
+            working_directory=self.cfg.get("cwd"),
+            extra_env=extra_env,
+        )
+        try:
+            session.next_id += 1
+            init_id = session.next_id
+            init_resp = self._send_sandbox_req(
+                session,
+                {
+                    "jsonrpc": "2.0",
+                    "id": init_id,
+                    "method": "initialize",
+                    "params": {
+                        "protocolVersion": "2024-11-05",
+                        "capabilities": {},
+                        "clientInfo": {"name": "auto-org-langgraph", "version": "1.0.0"},
+                    },
+                },
+                init_id,
+                timeout,
+            )
+            if "error" in init_resp:
+                raise RuntimeError(f"MCP stdio server '{self.tool_name}' initialize error: {init_resp['error']}")
+            session.proc.write_line(json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}))
+            session.initialized = True
+        except Exception:
+            session.reset()
+            raise
+
+    def _send_sandbox_req(self, session: _SandboxMcpSession, payload: dict[str, Any], expected_id: int, timeout: int) -> dict[str, Any]:
+        assert session.proc is not None
+        deadline = time.monotonic() + float(timeout)
+        session.proc.write_line(json.dumps(payload))
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(f"Sandboxed MCP server for '{self.tool_name}' timed out after {timeout}s.")
+            line = session.proc.read_line(timeout_sec=remaining)
+            if line is None:
+                raise RuntimeError(f"Sandboxed MCP server for '{self.tool_name}' closed stdout unexpectedly.")
+            s = line.strip()
+            if not s.startswith("{"):
+                continue
+            obj = json.loads(s)
+            if obj.get("id") == expected_id:
+                return obj
 
     def _ensure_stdio(self) -> None:
         if self._initialized and self._proc is not None and self._proc.poll() is None:
@@ -211,16 +432,34 @@ class McpToolDriver:
                 except Exception:
                     pass
             self._proc = None
+        with self._sandbox_sessions_lock:
+            for session in self._sandbox_sessions.values():
+                session.reset()
+            self._sandbox_sessions.clear()
 
 
 class CliToolDriver:
-    """Safe-argv CLI tool adapter (`backend = "cli"`). Never uses `shell=True`."""
+    """Safe-argv CLI tool adapter (`backend = "cli"`). Never uses `shell=True` on host; supports optional sandbox execution."""
 
-    def __init__(self, tool_name: str, cfg: dict[str, Any], base_dir: Path | None = None):
+    def __init__(
+        self,
+        tool_name: str,
+        cfg: dict[str, Any],
+        base_dir: Path | None = None,
+        *,
+        sandboxes: Any = None,
+        bindings: dict[str, Any] | None = None,
+    ):
         self.tool_name = tool_name
         self.cfg = cfg
         self.base_dir = base_dir
+        self._sandboxes = sandboxes
+        self._bindings = bindings
         self._subcommands: dict[str, str] = dict(cfg.get("subcommand") or {})
+
+    def attach_sandbox_manager(self, sandboxes: Any, bindings: dict[str, Any] | None) -> None:
+        self._sandboxes = sandboxes
+        self._bindings = bindings
 
     def __call__(self, op_name: str, ctx: dict[str, Any], args: dict[str, Any]) -> str:
         cmd = self.cfg.get("command")
@@ -244,6 +483,32 @@ class CliToolDriver:
                     continue
                 argv.extend([f"--{k.replace('_', '-')}", str(v)])
 
+        if tool_uses_sandbox(self.cfg):
+            sbx, owner, key, entered_turn = _acquire_tool_sandbox(
+                self.tool_name, self.cfg, ctx, self._sandboxes, self._bindings
+            )
+            try:
+                use_win_quote = os.name == "nt" and str(getattr(sbx, "backend", "")).lower() == "local_dir"
+                quoted_cmd = " ".join(_quote_windows_arg(a) if use_win_quote else shlex.quote(a) for a in argv)
+                extra_env = {str(k): str(v) for k, v in (self.cfg.get("env") or {}).items()} or None
+                timeout = max(5, int(self.cfg.get("timeout_sec") or 120))
+                res = sbx.exec(
+                    quoted_cmd,
+                    working_directory=self.cfg.get("cwd"),
+                    timeout_sec=timeout,
+                    extra_env=extra_env,
+                )
+                if getattr(res, "timed_out", False):
+                    raise TimeoutError(f"Sandboxed CLI tool '{self.tool_name}.{op_name}' timed out after {timeout}s.")
+                if int(getattr(res, "exit_code", 0)) != 0:
+                    raise RuntimeError(
+                        f"Sandboxed CLI tool '{self.tool_name}.{op_name}' exited {res.exit_code}: {str(getattr(res, 'stderr', '')).strip()}"
+                    )
+                return str(getattr(res, "stdout", "")).strip()
+            finally:
+                if entered_turn and self._sandboxes is not None:
+                    self._sandboxes.end_turn(owner, key)
+
         env = os.environ.copy()
         for k, v in (self.cfg.get("env") or {}).items():
             env[str(k)] = str(v)
@@ -265,6 +530,8 @@ class CliToolDriver:
 def build_declarative_tools(
     bindings: dict[str, Any],
     base_dir: Path | None = None,
+    *,
+    sandboxes: Any = None,
 ) -> dict[str, Callable[[str, dict[str, Any], dict[str, Any]], Any]]:
     tools_cfg = bindings.get("tools") or {}
     out: dict[str, Callable[[str, dict[str, Any], dict[str, Any]], Any]] = {}
@@ -273,7 +540,7 @@ def build_declarative_tools(
             continue
         backend = str(entry.get("backend") or "native").lower()
         if backend == "mcp":
-            out[name] = McpToolDriver(name, entry, base_dir)
+            out[name] = McpToolDriver(name, entry, base_dir, sandboxes=sandboxes, bindings=bindings)
         elif backend == "cli":
-            out[name] = CliToolDriver(name, entry, base_dir)
+            out[name] = CliToolDriver(name, entry, base_dir, sandboxes=sandboxes, bindings=bindings)
     return out

@@ -627,7 +627,7 @@ public sealed class LocalDirSandboxProvider : IAgentSandboxProvider
         Directory.Delete(path, recursive: true);
     }
 
-    private sealed class LocalDirSandbox : IAgentSandbox
+    private sealed class LocalDirSandbox : IInteractiveExecSandbox
     {
         private readonly LocalDirSandboxProvider _provider;
         private readonly SandboxProviderContext _ctx;
@@ -715,6 +715,137 @@ public sealed class LocalDirSandboxProvider : IAgentSandboxProvider
                 new Dictionary<string, string> { ["exitCode"] = res.ExitCode.ToString(), ["durationMs"] = res.DurationMs.ToString() });
             await TouchLeaseAsync(ct).ConfigureAwait(false);
             return res;
+        }
+
+        public async Task<ISandboxProcess> StartProcessAsync(SandboxProcessRequest request, CancellationToken ct = default)
+        {
+            if (!_provider.TrustLocalExec && !string.Equals(_profile.Egress, "allow_all", StringComparison.OrdinalIgnoreCase))
+                throw new SandboxException(SandboxErrorCode.ProviderError,
+                    $"local_dir cannot enforce OS/network isolation for child processes under egress='{_profile.Egress}'. " +
+                    "Use backend='docker' (or k8s_agent_sandbox) for isolated process execution, or set [sandboxes].trust_local_exec = true for trusted local development.");
+
+            var wd = string.IsNullOrWhiteSpace(request.WorkingDirectory)
+                ? _workspaceDir
+                : SandboxConventions.ResolveJailedPath(_workspaceDir, request.WorkingDirectory, _profile.Workdir);
+            if (!Directory.Exists(wd))
+                throw new SandboxException(SandboxErrorCode.NotFound, $"Working directory '{request.WorkingDirectory}' not found.");
+
+            var psi = new ProcessStartInfo(request.Command)
+            {
+                WorkingDirectory = wd,
+                RedirectStandardInput = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false,
+                CreateNoWindow = true
+            };
+            if (request.Args is not null)
+                foreach (var a in request.Args) psi.ArgumentList.Add(a);
+
+            if (_profile.Credentials is { Count: > 0 })
+                foreach (var cred in _profile.Credentials)
+                    if (!string.IsNullOrWhiteSpace(cred.SecretEnv))
+                        psi.Environment.Remove(cred.SecretEnv);
+
+            if (_profile.PersistUserToolchains)
+            {
+                var tc = SandboxConventions.BuildWorkspaceToolchainEnv(_workspaceDir, OperatingSystem.IsWindows());
+                foreach (var (k, v) in tc)
+                {
+                    if (k == "AORG_TOOLS_PATH_PREFIX")
+                    {
+                        var curPath = psi.Environment.TryGetValue("PATH", out var existing) ? existing : Environment.GetEnvironmentVariable("PATH") ?? "";
+                        psi.Environment["PATH"] = string.IsNullOrEmpty(curPath) ? v : v + Path.PathSeparator + curPath;
+                    }
+                    else
+                    {
+                        psi.Environment[k] = v;
+                    }
+                }
+            }
+
+            if (_profile.Env is { Count: > 0 })
+                foreach (var (k, v) in _profile.Env)
+                    psi.Environment[k] = v;
+
+            if (_hooks is not null)
+                foreach (var (k, v) in _hooks.HostEnv)
+                    psi.Environment[k] = v;
+
+            if (request.ExtraEnv is { Count: > 0 })
+                foreach (var (k, v) in request.ExtraEnv)
+                    psi.Environment[k] = v;
+
+            if (_profile.Credentials is { Count: > 0 })
+                foreach (var cred in _profile.Credentials)
+                    if (!string.IsNullOrWhiteSpace(cred.SecretEnv))
+                        psi.Environment.Remove(cred.SecretEnv);
+
+            Process? proc;
+            try
+            {
+                proc = Process.Start(psi);
+            }
+            catch (Exception ex) when (ex is Win32Exception or FileNotFoundException)
+            {
+                throw new SandboxException(SandboxErrorCode.ProviderError,
+                    $"Failed to start local sandbox process '{request.Command}': {ex.Message}", ex);
+            }
+            if (proc is null)
+                throw new SandboxException(SandboxErrorCode.ProviderError, $"Failed to start local sandbox process '{request.Command}'.");
+
+            _provider.RecordAudit("exec", AgentName, ThreadKey, $"local stdio process started: {Truncate(request.Command, 120)}");
+            await TouchLeaseAsync(ct).ConfigureAwait(false);
+            return new LocalSandboxProcess(proc);
+        }
+
+        private sealed class LocalSandboxProcess : ISandboxProcess
+        {
+            private readonly Process _proc;
+            private readonly StreamWriter _stdin;
+            private readonly StreamReader _stdout;
+            private int _disposed;
+
+            public LocalSandboxProcess(Process proc)
+            {
+                _proc = proc;
+                _stdin = new StreamWriter(proc.StandardInput.BaseStream, new UTF8Encoding(false)) { AutoFlush = true };
+                _stdout = proc.StandardOutput;
+                _ = Task.Run(async () =>
+                {
+                    try { while (await _proc.StandardError.ReadLineAsync().ConfigureAwait(false) is not null) { } } catch { }
+                });
+            }
+
+            public bool HasExited
+            {
+                get
+                {
+                    if (Volatile.Read(ref _disposed) != 0) return true;
+                    try { return _proc.HasExited; } catch { return true; }
+                }
+            }
+
+            public Task WriteLineAsync(string line, CancellationToken ct = default)
+                => _stdin.WriteLineAsync(line.AsMemory(), ct);
+
+            public async Task<string?> ReadLineAsync(CancellationToken ct = default)
+                => await _stdout.ReadLineAsync(ct).ConfigureAwait(false);
+
+            public Task KillAsync(CancellationToken ct = default)
+            {
+                try { if (!_proc.HasExited) _proc.Kill(entireProcessTree: true); } catch { }
+                return Task.CompletedTask;
+            }
+
+            public ValueTask DisposeAsync()
+            {
+                if (Interlocked.Exchange(ref _disposed, 1) != 0) return ValueTask.CompletedTask;
+                try { _stdin.Dispose(); } catch { }
+                try { if (!_proc.HasExited) _proc.Kill(entireProcessTree: true); } catch { }
+                try { _proc.Dispose(); } catch { }
+                return ValueTask.CompletedTask;
+            }
         }
 
         public Task<IReadOnlyList<SandboxFileEntry>> ListFilesAsync(string relativePath = ".", CancellationToken ct = default)

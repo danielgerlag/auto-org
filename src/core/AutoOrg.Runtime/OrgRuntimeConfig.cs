@@ -128,12 +128,28 @@ public sealed record OrgRuntimeConfig(
         return ThreadCompaction;
     }
 
-    public SandboxProfileEntry? ResolveSandboxProfile(string agentName)
+    public AgentSandboxBindingEntry? ResolveAgentSandboxBinding(string agentName)
     {
         if (AgentSandboxBindings is null || SandboxBinding is null) return null;
-        if (!AgentSandboxBindings.TryGetValue(agentName, out var binding) || string.IsNullOrWhiteSpace(binding.SandboxProfile))
+        return AgentSandboxBindings.TryGetValue(agentName, out var binding) && !string.IsNullOrWhiteSpace(binding.SandboxProfile)
+            ? binding
+            : null;
+    }
+
+    public SandboxProfileEntry? ResolveSandboxProfile(string agentName)
+    {
+        var binding = ResolveAgentSandboxBinding(agentName);
+        if (binding is null || SandboxBinding is null || string.IsNullOrWhiteSpace(binding.SandboxProfile))
             return null;
         return SandboxBinding.ProfileMap.TryGetValue(binding.SandboxProfile, out var profile) ? profile : null;
+    }
+
+    public SandboxProfileEntry? ResolveToolSandboxProfile(ToolBindingEntry tool)
+    {
+        if (SandboxBinding is null) return null;
+        var profileName = OrgBindingsLoader.ResolveEffectiveToolSandboxProfileName(tool, AgentSandboxBindings);
+        if (string.IsNullOrWhiteSpace(profileName)) return null;
+        return SandboxBinding.ProfileMap.TryGetValue(profileName, out var profile) ? profile : null;
     }
 
     public static OrgRuntimeConfig FromBindingsFile(string tomlPath, OrgSpec spec)

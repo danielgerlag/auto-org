@@ -256,7 +256,9 @@ def validate_bindings_config(bindings: dict[str, Any], bundle: dict[str, Any] | 
     validate_delivery_bindings(bindings)
     validate_sandbox_bindings(bindings)
     if bundle is not None:
-        validate_ingress_targets_for_ir(bindings, bundle.get("ir") if isinstance(bundle, dict) else None)
+        ir = bundle.get("ir") if isinstance(bundle, dict) else None
+        validate_ingress_targets_for_ir(bindings, ir)
+        validate_tool_sandbox_for_ir(bindings, ir)
 
     return validate_tunables(bindings, bundle) if bundle is not None else {}
 
@@ -566,11 +568,23 @@ def validate_sandbox_bindings(bindings: dict[str, Any]) -> None:
                                 f"[sandboxes.profiles.{pname}.cloud_identity].token_ttl_sec must be in [60, 43200] (got '{ttl_s}')."
                             )
 
+    workspace_profiles: dict[str, tuple[str, str]] = {}
+
+    def _register_workspace(ws: str, pname: str, source: str) -> None:
+        existing = workspace_profiles.get(ws)
+        if existing is not None and existing[0] != pname:
+            raise OrgBindingsValidationError(
+                f"Shared sandbox_workspace '{ws}' has conflicting sandbox_profile bindings: "
+                f"'{existing[0]}' ({existing[1]}) vs '{pname}' ({source})."
+            )
+        workspace_profiles[ws] = (pname, source)
+
     agents = bindings.get("agents")
     if isinstance(agents, dict):
         for ag_name, ag_cfg in agents.items():
             if not isinstance(ag_cfg, dict):
                 continue
+            sp: str | None = None
             if "sandbox_profile" in ag_cfg:
                 sp = str(ag_cfg.get("sandbox_profile") or "").strip()
                 if not sp:
@@ -578,6 +592,218 @@ def validate_sandbox_bindings(bindings: dict[str, Any]) -> None:
                 if sp not in profiles:
                     raise OrgBindingsValidationError(
                         f"[agents.{ag_name}].sandbox_profile '{sp}' is not defined under [sandboxes.profiles.*]."
+                    )
+            sw: str | None = None
+            if "sandbox_workspace" in ag_cfg:
+                sw = str(ag_cfg.get("sandbox_workspace") or "").strip()
+                if not sw:
+                    raise OrgBindingsValidationError(f"[agents.{ag_name}].sandbox_workspace cannot be empty.")
+                if sp is None:
+                    raise OrgBindingsValidationError(
+                        f"[agents.{ag_name}].sandbox_workspace requires sandbox_profile to be set."
+                    )
+            if sp is not None:
+                _register_workspace(sw or ag_name, sp, f"[agents.{ag_name}]")
+
+    tools = bindings.get("tools")
+    if isinstance(tools, dict):
+        for tname, tcfg in tools.items():
+            if not isinstance(tcfg, dict) or not tool_uses_sandbox(tcfg):
+                continue
+            backend = str(tcfg.get("backend") or "native").strip().lower()
+            transport = str(tcfg.get("transport") or ("http" if tcfg.get("url") else "stdio")).strip().lower()
+            if not (backend == "cli" or (backend == "mcp" and transport == "stdio")):
+                raise OrgBindingsValidationError(
+                    f"[tools.{tname}] sandbox options are only supported for backend='cli' or backend='mcp' with transport='stdio' "
+                    f"(got backend='{backend}', transport='{transport}')."
+                )
+            if sandboxes is None:
+                raise OrgBindingsValidationError(
+                    f"[tools.{tname}] specifies sandbox execution, but no [sandboxes] section is configured."
+                )
+            if "sandbox_profile" in tcfg and not str(tcfg.get("sandbox_profile") or "").strip():
+                raise OrgBindingsValidationError(f"[tools.{tname}].sandbox_profile cannot be empty.")
+            if "sandbox_workspace" in tcfg and not str(tcfg.get("sandbox_workspace") or "").strip():
+                raise OrgBindingsValidationError(f"[tools.{tname}].sandbox_workspace cannot be empty.")
+            scope = effective_tool_sandbox_scope(tcfg)
+            if scope not in ("shared", "correlation", "entity", "caller"):
+                raise OrgBindingsValidationError(
+                    f"[tools.{tname}].sandbox_scope must be \"shared\", \"correlation\", \"entity\", or \"caller\" "
+                    f"(got '{tcfg.get('sandbox_scope')}')."
+                )
+            ws = str(tcfg.get("sandbox_workspace") or "").strip() or None
+            if scope == "caller":
+                if ws:
+                    raise OrgBindingsValidationError(
+                        f"[tools.{tname}] cannot combine sandbox_scope = \"caller\" with sandbox_workspace."
+                    )
+                if str(tcfg.get("sandbox_profile") or "").strip():
+                    raise OrgBindingsValidationError(
+                        f"[tools.{tname}] cannot combine sandbox_scope = \"caller\" with sandbox_profile "
+                        "(the calling agent's own sandbox profile is always used)."
+                    )
+                continue
+            resolved_pname = resolve_effective_tool_sandbox_profile_name(bindings, tcfg)
+            if not resolved_pname:
+                raise OrgBindingsValidationError(
+                    f"[tools.{tname}] requires sandbox_profile (or a sandbox_workspace referencing an agent with sandbox_profile)."
+                )
+            if resolved_pname not in profiles:
+                raise OrgBindingsValidationError(
+                    f"[tools.{tname}].sandbox_profile '{resolved_pname}' is not defined under [sandboxes.profiles.*]."
+                )
+            if ws:
+                _register_workspace(ws, resolved_pname, f"[tools.{tname}]")
+
+
+def tool_uses_sandbox(tool_cfg: dict[str, Any] | None) -> bool:
+    if not isinstance(tool_cfg, dict):
+        return False
+    return any(k in tool_cfg and tool_cfg[k] is not None for k in ("sandbox_profile", "sandbox_scope", "sandbox_workspace"))
+
+
+def effective_tool_sandbox_scope(tool_cfg: dict[str, Any] | None) -> str | None:
+    if not isinstance(tool_cfg, dict):
+        return None
+    raw_scope = tool_cfg.get("sandbox_scope")
+    if raw_scope is not None:
+        return str(raw_scope).strip().lower()
+    if str(tool_cfg.get("sandbox_workspace") or "").strip():
+        return "entity"
+    if str(tool_cfg.get("sandbox_profile") or "").strip():
+        return "shared"
+    return None
+
+
+def resolve_effective_tool_sandbox_profile_name(bindings: dict[str, Any] | None, tool_cfg: dict[str, Any]) -> str | None:
+    explicit = str(tool_cfg.get("sandbox_profile") or "").strip()
+    if explicit:
+        return explicit
+    ws = str(tool_cfg.get("sandbox_workspace") or "").strip()
+    if not ws or not isinstance(bindings, dict):
+        return None
+    agents = bindings.get("agents")
+    if not isinstance(agents, dict):
+        return None
+    direct = agents.get(ws)
+    if isinstance(direct, dict):
+        dsp = str(direct.get("sandbox_profile") or "").strip()
+        dsw = str(direct.get("sandbox_workspace") or "").strip()
+        if dsp and (not dsw or dsw == ws):
+            return dsp
+    for ag_cfg in agents.values():
+        if isinstance(ag_cfg, dict) and str(ag_cfg.get("sandbox_workspace") or "").strip() == ws:
+            sp = str(ag_cfg.get("sandbox_profile") or "").strip()
+            if sp:
+                return sp
+    return None
+
+
+def resolve_tool_sandbox_profile(bindings: dict[str, Any] | None, tool_cfg: dict[str, Any]) -> tuple[str, dict[str, Any]] | None:
+    if not isinstance(bindings, dict):
+        return None
+    pname = resolve_effective_tool_sandbox_profile_name(bindings, tool_cfg)
+    if not pname:
+        return None
+    profiles = (bindings.get("sandboxes") or {}).get("profiles") or {}
+    pcfg = profiles.get(pname)
+    if not isinstance(pcfg, dict):
+        return None
+    return pname, pcfg
+
+
+def resolve_agent_sandbox_workspace(bindings: dict[str, Any] | None, agent_name: str) -> str | None:
+    if not isinstance(bindings, dict):
+        return None
+    agents = bindings.get("agents")
+    if not isinstance(agents, dict):
+        return None
+    ag_cfg = agents.get(agent_name)
+    if not isinstance(ag_cfg, dict):
+        return None
+    ws = str(ag_cfg.get("sandbox_workspace") or "").strip()
+    return ws or None
+
+
+def validate_tool_sandbox_for_ir(bindings: dict[str, Any] | None, ir: dict[str, Any] | None) -> None:
+    if not isinstance(bindings, dict) or not isinstance(ir, dict):
+        return
+    tools = bindings.get("tools")
+    if not isinstance(tools, dict) or not tools:
+        return
+
+    actor_callers: dict[str, set[str]] = {}
+
+    def _scan_stmts(actor_name: str, stmts: list[Any]) -> None:
+        for stmt in stmts or []:
+            if not isinstance(stmt, dict):
+                continue
+            kind = stmt.get("$type") or stmt.get("kind")
+            if kind == "let_call":
+                tn = stmt.get("toolName") or stmt.get("tool_name")
+                if tn:
+                    actor_callers.setdefault(str(tn), set()).add(actor_name)
+            elif kind == "if":
+                _scan_stmts(actor_name, stmt.get("thenBranch") or stmt.get("then_branch") or [])
+                _scan_stmts(actor_name, stmt.get("elseBranch") or stmt.get("else_branch") or [])
+
+    for actor in ir.get("actors") or []:
+        if not isinstance(actor, dict):
+            continue
+        aname = str(actor.get("name") or "")
+        for h in actor.get("handlers") or []:
+            if isinstance(h, dict):
+                _scan_stmts(aname, h.get("body") or [])
+
+    agent_callers: dict[str, list[dict[str, Any]]] = {}
+    agents_by_name: dict[str, dict[str, Any]] = {}
+    for ag in ir.get("agents") or []:
+        if not isinstance(ag, dict):
+            continue
+        aname = str(ag.get("name") or "")
+        agents_by_name[aname] = ag
+        for tb in ag.get("tools") or []:
+            tn = tb.get("toolName") if isinstance(tb, dict) else str(tb)
+            if tn:
+                agent_callers.setdefault(str(tn), []).append(ag)
+
+    agents_cfg = bindings.get("agents") if isinstance(bindings.get("agents"), dict) else {}
+    for tname, tcfg in tools.items():
+        if not isinstance(tcfg, dict) or not tool_uses_sandbox(tcfg):
+            continue
+        scope = effective_tool_sandbox_scope(tcfg)
+        calling_actors = sorted(actor_callers.get(tname) or ())
+        calling_agents = agent_callers.get(tname) or []
+
+        if scope == "caller":
+            if calling_actors:
+                raise OrgBindingsValidationError(
+                    f"[tools.{tname}] uses sandbox_scope = \"caller\" (agent-only), but actor(s) [{', '.join(calling_actors)}] call it. "
+                    "Use sandbox_workspace + sandbox_scope = \"correlation\" or \"entity\" so actors and agents share the workspace."
+                )
+            for ag in calling_agents:
+                aname = str(ag.get("name") or "")
+                acfg = agents_cfg.get(aname) if isinstance(agents_cfg, dict) else None
+                if not isinstance(acfg, dict) or not str(acfg.get("sandbox_profile") or "").strip():
+                    raise OrgBindingsValidationError(
+                        f"[tools.{tname}] uses sandbox_scope = \"caller\", but agent '{aname}' has no [agents.{aname}].sandbox_profile."
+                    )
+        else:
+            ws = str(tcfg.get("sandbox_workspace") or "").strip()
+            if ws:
+                target_agent = agents_by_name.get(ws)
+                acfg = agents_cfg.get(ws) if isinstance(agents_cfg, dict) else None
+                if (
+                    target_agent is not None
+                    and isinstance(acfg, dict)
+                    and not str(acfg.get("sandbox_workspace") or "").strip()
+                    and not str(target_agent.get("threadByField") or "").strip()
+                ):
+                    raise OrgBindingsValidationError(
+                        f"[tools.{tname}] targets agent '{ws}' via sandbox_workspace = \"{ws}\", "
+                        f"but agent '{ws}' has no thread_by(...) and no explicit [agents.{ws}].sandbox_workspace "
+                        "(stateless agents key their sandbox by inboundEnvelopeId, which cannot be addressed by workspace name). "
+                        f"Add thread_by(...) to '{ws}' or set sandbox_workspace = \"{ws}\" on [agents.{ws}]."
                     )
 
 

@@ -6,6 +6,7 @@ using System.Net.Http.Headers;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Text.Json;
+using System.Threading.Channels;
 using AutoOrg.Core;
 using AutoOrg.Runtime;
 using k8s;
@@ -933,7 +934,7 @@ public sealed class KubernetesAgentSandboxProvider : IAgentSandboxProvider
         string? endpointBase,
         HashSet<string> readOnlySet,
         SandboxLeaseRef lease,
-        SandboxRuntimeHooks? hooks) : IAgentSandbox
+        SandboxRuntimeHooks? hooks) : IInteractiveExecSandbox
     {
         private SandboxLeaseRef _lease = lease;
         private SandboxRuntimeHooks? _hooks = hooks;
@@ -999,6 +1000,162 @@ public sealed class KubernetesAgentSandboxProvider : IAgentSandboxProvider
             _lastExecUtc = DateTimeOffset.UtcNow;
             provider.RecordAudit("exec", AgentName, ThreadKey, $"k8s exec pod={podName} exit={res.ExitCode} timedOut={res.TimedOut} ({res.DurationMs}ms)");
             return res;
+        }
+
+        public async Task<ISandboxProcess> StartProcessAsync(SandboxProcessRequest request, CancellationToken ct = default)
+        {
+            if (!string.IsNullOrWhiteSpace(endpointBase))
+                throw new SandboxException(SandboxErrorCode.ProviderError,
+                    "k8s_agent_sandbox HTTP api_endpoint does not support persistent stdio streams; use direct Kubernetes API (in-cluster/kubeconfig) or transport='http'.");
+
+            var execDir = string.IsNullOrWhiteSpace(request.WorkingDirectory)
+                ? Workdir
+                : SandboxConventions.ResolveJailedPosixPath(Workdir, request.WorkingDirectory).AbsolutePath;
+            var mergedEnv = CloudSandboxHelpers.BuildMergedRemoteEnv(profile, ctx.Binding, _hooks, request.ExtraEnv);
+
+            var envPrefix = new StringBuilder();
+            foreach (var (ek, ev) in mergedEnv)
+                if (ek.All(c => char.IsAsciiLetterOrDigit(c) || c == '_') && ek.Length > 0 && !char.IsDigit(ek[0]))
+                    envPrefix.Append($"export {ek}={CloudSandboxHelpers.ShellQuote(ev)}; ");
+
+            var cmd = new List<string>
+            {
+                "sh",
+                "-c",
+                $"cd {CloudSandboxHelpers.ShellQuote(execDir)} && {envPrefix}exec \"$@\"",
+                "_",
+                request.Command
+            };
+            if (request.Args is not null)
+                cmd.AddRange(request.Args);
+
+            var client = provider.GetOrCreateK8sClient();
+            System.Net.WebSockets.WebSocket webSocket;
+            try
+            {
+                webSocket = await client.WebSocketNamespacedPodExecAsync(
+                    name: podName,
+                    @namespace: podNamespace,
+                    command: cmd,
+                    container: provider._containerName,
+                    stderr: true,
+                    stdin: true,
+                    stdout: true,
+                    tty: false,
+                    cancellationToken: ct).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is not SandboxException)
+            {
+                throw new SandboxException(SandboxErrorCode.ProviderError,
+                    $"Kubernetes pod interactive exec failed for pod '{podName}' in namespace '{podNamespace}': {ex.Message}", ex);
+            }
+
+            _lastExecUtc = DateTimeOffset.UtcNow;
+            provider.RecordAudit("exec", AgentName, ThreadKey, $"k8s stdio process started in pod={podName}: {request.Command}");
+            return new K8sSandboxProcess(webSocket);
+        }
+
+        private sealed class K8sSandboxProcess : ISandboxProcess
+        {
+            private readonly System.Net.WebSockets.WebSocket _webSocket;
+            private readonly StreamDemuxer _demux;
+            private readonly Stream _inStream;
+            private readonly Stream _outStream;
+            private readonly Stream _errStream;
+            private readonly Stream _statusStream;
+            private readonly Channel<string> _lines = Channel.CreateUnbounded<string>(new UnboundedChannelOptions { SingleReader = false, SingleWriter = true });
+            private readonly SemaphoreSlim _writeGate = new(1, 1);
+            private readonly CancellationTokenSource _cts = new();
+            private volatile bool _exited;
+            private int _disposed;
+
+            public K8sSandboxProcess(System.Net.WebSockets.WebSocket webSocket)
+            {
+                _webSocket = webSocket;
+                _demux = new StreamDemuxer(webSocket);
+                _inStream = _demux.GetStream(null, ChannelIndex.StdIn);
+                _outStream = _demux.GetStream(ChannelIndex.StdOut, null);
+                _errStream = _demux.GetStream(ChannelIndex.StdErr, null);
+                _statusStream = _demux.GetStream(ChannelIndex.Error, null);
+                _demux.Start();
+
+                _ = Task.Run(PumpStdoutAsync);
+                _ = Task.Run(async () => { try { await _errStream.CopyToAsync(Stream.Null, _cts.Token).ConfigureAwait(false); } catch { } });
+                _ = Task.Run(async () => { try { await _statusStream.CopyToAsync(Stream.Null, _cts.Token).ConfigureAwait(false); } catch { } });
+            }
+
+            public bool HasExited => _exited || Volatile.Read(ref _disposed) != 0;
+
+            private async Task PumpStdoutAsync()
+            {
+                try
+                {
+                    using var reader = new StreamReader(_outStream, Encoding.UTF8, detectEncodingFromByteOrderMarks: false, leaveOpen: true);
+                    while (!_cts.IsCancellationRequested)
+                    {
+                        var line = await reader.ReadLineAsync(_cts.Token).ConfigureAwait(false);
+                        if (line is null) break;
+                        _lines.Writer.TryWrite(line);
+                    }
+                }
+                catch
+                {
+                    // Stream closed or cancelled.
+                }
+                finally
+                {
+                    _exited = true;
+                    _lines.Writer.TryComplete();
+                }
+            }
+
+            public async Task WriteLineAsync(string line, CancellationToken ct = default)
+            {
+                if (HasExited)
+                    throw new IOException("Kubernetes sandbox process has already exited.");
+                var bytes = Encoding.UTF8.GetBytes(line + "\n");
+                await _writeGate.WaitAsync(ct).ConfigureAwait(false);
+                try
+                {
+                    await _inStream.WriteAsync(bytes, 0, bytes.Length, ct).ConfigureAwait(false);
+                    await _inStream.FlushAsync(ct).ConfigureAwait(false);
+                }
+                finally
+                {
+                    _writeGate.Release();
+                }
+            }
+
+            public async Task<string?> ReadLineAsync(CancellationToken ct = default)
+            {
+                while (await _lines.Reader.WaitToReadAsync(ct).ConfigureAwait(false))
+                {
+                    if (_lines.Reader.TryRead(out var line))
+                        return line;
+                }
+                return null;
+            }
+
+            public Task KillAsync(CancellationToken ct = default)
+            {
+                _exited = true;
+                try { _cts.Cancel(); } catch { }
+                try { _webSocket.Abort(); } catch { }
+                return Task.CompletedTask;
+            }
+
+            public async ValueTask DisposeAsync()
+            {
+                if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+                await KillAsync().ConfigureAwait(false);
+                try { await _inStream.DisposeAsync().ConfigureAwait(false); } catch { }
+                try { await _outStream.DisposeAsync().ConfigureAwait(false); } catch { }
+                try { await _errStream.DisposeAsync().ConfigureAwait(false); } catch { }
+                try { await _statusStream.DisposeAsync().ConfigureAwait(false); } catch { }
+                try { _demux.Dispose(); } catch { }
+                try { _webSocket.Dispose(); } catch { }
+                try { _cts.Dispose(); } catch { }
+            }
         }
 
         public async Task<IReadOnlyList<SandboxFileEntry>> ListFilesAsync(string relativePath = ".", CancellationToken ct = default)

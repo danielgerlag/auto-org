@@ -134,7 +134,12 @@ public sealed class AgentSandboxManager : IAsyncDisposable
     {
         var result = await Provider.AcquireAsync(agentName, threadKey, profile, ct).ConfigureAwait(false);
         if (profile.Credentials is { Count: > 0 })
-            return result with { Sandbox = new SecretScrubbingSandbox(result.Sandbox, profile) };
+        {
+            IAgentSandbox wrapped = result.Sandbox is IInteractiveExecSandbox interactive
+                ? new SecretScrubbingInteractiveSandbox(interactive, profile)
+                : new SecretScrubbingSandbox(result.Sandbox, profile);
+            return result with { Sandbox = wrapped };
+        }
         return result;
     }
 
@@ -487,8 +492,9 @@ public sealed class AgentSandboxManager : IAsyncDisposable
         => string.Equals(profile.Egress, "proxy_only", StringComparison.OrdinalIgnoreCase)
            || (profile.Credentials is { Count: > 0 });
 
-    private sealed class SecretScrubbingSandbox(IAgentSandbox inner, SandboxProfileEntry profile) : IAgentSandbox
+    private class SecretScrubbingSandbox(IAgentSandbox inner, SandboxProfileEntry profile) : IAgentSandbox
     {
+        protected SandboxProfileEntry Profile => profile;
         public string AgentName => inner.AgentName;
         public string ThreadKey => inner.ThreadKey;
         public string ProfileName => inner.ProfileName;
@@ -499,8 +505,9 @@ public sealed class AgentSandboxManager : IAsyncDisposable
 
         public async Task<SandboxExecResult> ExecAsync(SandboxExecRequest request, CancellationToken ct = default)
         {
-            var res = await inner.ExecAsync(request, ct).ConfigureAwait(false);
-            return SandboxSecretScrubber.ScrubExecResult(res, profile);
+            var sanitized = request with { ExtraEnv = StripSecretEnvKeys(request.ExtraEnv, Profile) };
+            var res = await inner.ExecAsync(sanitized, ct).ConfigureAwait(false);
+            return SandboxSecretScrubber.ScrubExecResult(res, Profile);
         }
 
         public Task<IReadOnlyList<SandboxFileEntry>> ListFilesAsync(string relativePath = ".", CancellationToken ct = default)
@@ -517,6 +524,23 @@ public sealed class AgentSandboxManager : IAsyncDisposable
 
         public Task WriteFileTextAsync(string relativePath, string content, CancellationToken ct = default)
             => inner.WriteFileTextAsync(relativePath, content, ct);
+
+        protected static IReadOnlyDictionary<string, string>? StripSecretEnvKeys(
+            IReadOnlyDictionary<string, string>? extraEnv,
+            SandboxProfileEntry profile)
+        {
+            if (extraEnv is not { Count: > 0 } || profile.Credentials is not { Count: > 0 })
+                return extraEnv;
+            var secretKeys = new HashSet<string>(
+                profile.Credentials.Where(c => !string.IsNullOrWhiteSpace(c.SecretEnv)).Select(c => c.SecretEnv!),
+                StringComparer.Ordinal);
+            if (secretKeys.Count == 0) return extraEnv;
+            var filtered = new Dictionary<string, string>(StringComparer.Ordinal);
+            foreach (var (k, v) in extraEnv)
+                if (!secretKeys.Contains(k))
+                    filtered[k] = v;
+            return filtered;
+        }
 
         public Task<bool> EditFileAsync(string relativePath, string oldText, string newText, CancellationToken ct = default)
             => inner.EditFileAsync(relativePath, oldText, newText, ct);
@@ -535,6 +559,35 @@ public sealed class AgentSandboxManager : IAsyncDisposable
 
         public Task DestroyAsync(bool purgeWorkspace = false, CancellationToken ct = default)
             => inner.DestroyAsync(purgeWorkspace, ct);
+
+        public ValueTask DisposeAsync() => inner.DisposeAsync();
+    }
+
+    private sealed class SecretScrubbingInteractiveSandbox(IInteractiveExecSandbox inner, SandboxProfileEntry profile)
+        : SecretScrubbingSandbox(inner, profile), IInteractiveExecSandbox
+    {
+        public async Task<ISandboxProcess> StartProcessAsync(SandboxProcessRequest request, CancellationToken ct = default)
+        {
+            var sanitized = request with { ExtraEnv = StripSecretEnvKeys(request.ExtraEnv, Profile) };
+            var proc = await inner.StartProcessAsync(sanitized, ct).ConfigureAwait(false);
+            return new SecretScrubbingProcess(proc, Profile);
+        }
+    }
+
+    private sealed class SecretScrubbingProcess(ISandboxProcess inner, SandboxProfileEntry profile) : ISandboxProcess
+    {
+        public bool HasExited => inner.HasExited;
+
+        public Task WriteLineAsync(string line, CancellationToken ct = default)
+            => inner.WriteLineAsync(line, ct);
+
+        public async Task<string?> ReadLineAsync(CancellationToken ct = default)
+        {
+            var line = await inner.ReadLineAsync(ct).ConfigureAwait(false);
+            return line is null ? null : SandboxSecretScrubber.Scrub(line, profile);
+        }
+
+        public Task KillAsync(CancellationToken ct = default) => inner.KillAsync(ct);
 
         public ValueTask DisposeAsync() => inner.DisposeAsync();
     }

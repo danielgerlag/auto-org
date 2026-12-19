@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
+import queue
 import shutil
 import stat
 import subprocess
@@ -102,6 +103,55 @@ def list_directory_entries(
     return entries
 
 
+class _LocalSandboxProcess:
+    def __init__(self, proc: subprocess.Popen[str]) -> None:
+        self._proc = proc
+        self._lines: queue.Queue[str | None] = queue.Queue()
+        self._closed = False
+        self._reader = threading.Thread(target=self._pump_stdout, daemon=True)
+        self._reader.start()
+
+    def _pump_stdout(self) -> None:
+        try:
+            assert self._proc.stdout is not None
+            for line in self._proc.stdout:
+                self._lines.put(line.rstrip("\r\n"))
+        except Exception:
+            pass
+        finally:
+            self._lines.put(None)
+
+    @property
+    def has_exited(self) -> bool:
+        return self._closed or self._proc.poll() is not None
+
+    def write_line(self, line: str) -> None:
+        if self.has_exited or self._proc.stdin is None:
+            raise RuntimeError("Local sandbox process has already exited.")
+        self._proc.stdin.write(line + "\n")
+        self._proc.stdin.flush()
+
+    def read_line(self, timeout_sec: float | None = None) -> str | None:
+        try:
+            return self._lines.get(timeout=timeout_sec)
+        except queue.Empty as exc:
+            raise TimeoutError(f"Timed out waiting for local sandbox process output after {timeout_sec}s.") from exc
+
+    def kill(self) -> None:
+        self._closed = True
+        try:
+            self._proc.terminate()
+            self._proc.wait(timeout=3)
+        except Exception:
+            try:
+                self._proc.kill()
+            except Exception:
+                pass
+
+    def close(self) -> None:
+        self.kill()
+
+
 class LocalDirSandbox:
     def __init__(
         self,
@@ -191,6 +241,71 @@ class LocalDirSandbox:
         )
         self._touch()
         return res
+
+    def start_process(
+        self,
+        command: str,
+        args: list[str] | None = None,
+        *,
+        working_directory: str | None = None,
+        extra_env: dict[str, str] | None = None,
+    ) -> _LocalSandboxProcess:
+        egress = str(self._profile.get("egress", "deny_all")).strip().lower()
+        if not self._provider._trust_local_exec and egress != "allow_all":
+            raise SandboxError(
+                "PROVIDER_ERROR",
+                f"local_dir cannot enforce OS/network isolation for child processes under egress='{egress}'. "
+                "Use backend='docker' (or k8s_agent_sandbox) for isolated process execution, "
+                "or set [sandboxes].trust_local_exec = true for trusted local development.",
+            )
+        wd = (
+            resolve_jailed_path(self._workspace_dir, working_directory, self._virtual_workdir())
+            if working_directory
+            else self._workspace_dir
+        )
+        if not wd.is_dir():
+            raise SandboxError("NOT_FOUND", f"Working directory '{working_directory}' not found.")
+
+        env = os.environ.copy()
+        for cred in self._profile.get("credentials") or []:
+            if isinstance(cred, dict) and cred.get("secret_env"):
+                env.pop(str(cred["secret_env"]), None)
+        if bool(self._profile.get("persist_user_toolchains", True)):
+            tc = build_workspace_toolchain_env(str(self._workspace_dir), is_windows=(os.name == "nt"))
+            for k, v in tc.items():
+                if k == "AORG_TOOLS_PATH_PREFIX":
+                    cur = env.get("PATH", "")
+                    env["PATH"] = f"{v}{os.pathsep}{cur}" if cur else v
+                else:
+                    env[k] = v
+        for k, v in (self._profile.get("env") or {}).items():
+            env[str(k)] = str(v)
+        if self._hooks is not None:
+            env.update(self._hooks.host_env)
+        for k, v in (extra_env or {}).items():
+            env[str(k)] = str(v)
+        for cred in self._profile.get("credentials") or []:
+            if isinstance(cred, dict) and cred.get("secret_env"):
+                env.pop(str(cred["secret_env"]), None)
+
+        argv = [str(command)] + [str(a) for a in (args or [])]
+        try:
+            proc = subprocess.Popen(
+                argv,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                encoding="utf-8",
+                cwd=str(wd),
+                env=env,
+            )
+        except OSError as exc:
+            raise SandboxError("PROVIDER_ERROR", f"Failed to start local sandbox process '{command}': {exc}") from exc
+
+        self._provider._record_audit("exec", self.agent_name, self.thread_key, f"local stdio process started: {command[:120]}")
+        self._touch()
+        return _LocalSandboxProcess(proc)
 
     def list_files(self, relative_path: str = ".") -> list[SandboxFileEntry]:
         return list_directory_entries(self._workspace_dir, relative_path, self._virtual_workdir(), self._readonly)

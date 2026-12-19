@@ -21,9 +21,9 @@ from langgraph.graph import END, START, StateGraph
 from openai import OpenAI
 
 from autoorg_core.actor_store import identity_digest
-from autoorg_core.bindings import resolve_agent_sandbox_profile, resolve_model_provider
+from autoorg_core.bindings import resolve_agent_sandbox_profile, resolve_agent_sandbox_workspace, resolve_model_provider
 from autoorg_core.compaction import compact_messages, resolve_compaction
-from autoorg_core.sandbox import SandboxError
+from autoorg_core.sandbox import ActiveCallerSandbox, SandboxError, push_caller_sandbox
 from autoorg_core.file_store import (
     FileStore,
     FileStoreError,
@@ -884,8 +884,14 @@ class LangGraphAgentRunner:
                                     return ferr
                                 resolved_args[p["name"]] = resolved
                         coerced = _coerce_args(resolved_args, _op["params"])
-                        ctx = {"correlation_id": corr_id, "caller_principal": agent_name, "idempotency_key": None}
-                        res = self._tools_registry[_tn](_op["name"], ctx, coerced)
+                        ctx = {
+                            "correlation_id": corr_id,
+                            "caller_principal": agent_name,
+                            "idempotency_key": None,
+                            "caller_key": thread_key,
+                        }
+                        with push_caller_sandbox(active_caller_sandbox):
+                            res = self._tools_registry[_tn](_op["name"], ctx, coerced)
                         if self._budgets is not None:
                             self._budgets.record_tool_call(corr_id, _tn)
                         if contains_file_type(_op["returnType"]):
@@ -1001,20 +1007,37 @@ class LangGraphAgentRunner:
 
         # Helper to acquire portable sandbox & register `sandbox_*` tools strictly AFTER acquiring thread lock and dedup check.
         bound_sandbox: Any = None
+        bound_sandbox_owner: str | None = None
+        active_caller_sandbox: ActiveCallerSandbox | None = None
         sandbox_attached = False
 
         def _attach_sandbox_under_lock() -> Any:
-            nonlocal bound_sandbox, sandbox_attached, instructions
+            nonlocal bound_sandbox, bound_sandbox_owner, active_caller_sandbox, sandbox_attached, instructions
             if sandbox_attached or self._sandboxes is None:
                 return bound_sandbox
             resolved_sbx = resolve_agent_sandbox_profile(self._bindings, agent_name)
             if resolved_sbx is None:
                 return None
             sbx_profile_name, sbx_profile_cfg = resolved_sbx
-            sbx_key = thread_key if thread_key is not None else (inbound_envelope_id or f"{corr_id}:{uuid.uuid4().hex[:12]}")
-            self._sandboxes.begin_turn(agent_name, sbx_key)
+            sbx_workspace = resolve_agent_sandbox_workspace(self._bindings, agent_name)
+            sbx_owner = sbx_workspace or agent_name
+            if thread_key is not None:
+                sbx_key = thread_key
+            elif sbx_workspace:
+                sbx_key = corr_id
+            else:
+                sbx_key = inbound_envelope_id or f"{corr_id}:{uuid.uuid4().hex[:12]}"
+            self._sandboxes.begin_turn(sbx_owner, sbx_key)
             bound_sandbox, _lease, _created, _hydrated = self._sandboxes.acquire(
-                agent_name, sbx_key, sbx_profile_name, sbx_profile_cfg
+                sbx_owner, sbx_key, sbx_profile_name, sbx_profile_cfg
+            )
+            bound_sandbox_owner = sbx_owner
+            active_caller_sandbox = ActiveCallerSandbox(
+                sandbox=bound_sandbox,
+                owner_name=sbx_owner,
+                lease_key=sbx_key,
+                profile_name=sbx_profile_name,
+                profile_cfg=sbx_profile_cfg,
             )
             sandbox_attached = True
             instructions += (
@@ -1587,7 +1610,7 @@ class LangGraphAgentRunner:
                 return res_st, elapsed
             finally:
                 if bound_sandbox is not None and self._sandboxes is not None:
-                    self._sandboxes.end_turn(agent_name, bound_sandbox.thread_key)
+                    self._sandboxes.end_turn(bound_sandbox_owner or agent_name, bound_sandbox.thread_key)
 
         if thread_key is not None:
             from autoorg_core.telemetry import delivery_metrics

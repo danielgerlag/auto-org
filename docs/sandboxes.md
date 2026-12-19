@@ -216,13 +216,55 @@ When `[sandboxes]` is configured, `aorg-server` (`appliance`, `orleans`, `api` c
 
 ## Scoping, Isolation & Lifecycle
 
-### Isolation vs. Sharing Across Agents
+### Isolation vs. Sharing Across Agents & Actors
 
-- **Declarative agent bindings (`[agents.<Name>].sandbox_profile`):** Always isolated per agent.
+- **Declarative agent bindings (`[agents.<Name>].sandbox_profile`):** Isolated per agent by default.
   - Agents with `thread_by(...)` reuse one sandbox across turns for `(agent_name, thread_key)`.
   - Stateless agents (no `thread_by`) get a fresh sandbox per activation keyed by `(agent_name, inboundEnvelopeId)` so concurrent messages never race.
-- **Sharing a workspace across agents in one workflow:** Acquire a single per-correlation sandbox from a shared tool adapter (`sandboxes.AcquireAsync("GitWorkspace", ctx.CorrelationId, profile)`), and let `.aorg` tool attenuation enforce per-agent permissions (for example, full read/write for coding agents and read-only `git_diff`/`read_file` for a reviewer agent).
+- **Declarative shared workspaces (`sandbox_workspace`):** Set `sandbox_workspace = "<name>"` on `[agents.<Name>]` and/or `[tools.<Name>]` to share one portable `/workspace` across multiple agents and deterministic actors (keyed by `correlation_id` or `entity` key). All agents and tools sharing a `sandbox_workspace` must resolve to the same `sandbox_profile`.
 - **Cross-agent file handoff without sharing a container:** Publish artifacts with `sandbox_publish_file` into `[files]` and pass `OrgFile` references downstream.
+
+---
+
+## Sandboxed `stdio` MCP & CLI Tools (Agents & Actors)
+
+By default, `[tools.<Name>]` with `backend = "mcp"` (`transport = "stdio"`) or `backend = "cli"` execute on the runtime host (keeping privileged secrets off agent sandboxes). To run untrusted `npx`/`uvx` MCP servers, execute `stdio` MCP/CLI tools from the minimal chiseled `aorg-server` image, or let actors and agents share a sandbox `/workspace`, configure sandbox execution per tool:
+
+```toml
+# Dedicated warm tool sandbox — works for BOTH actors and agents
+[tools.Playwright]
+backend = "mcp"
+transport = "stdio"
+command = "npx"
+args = ["-y", "@playwright/mcp@latest"]
+sandbox_profile = "node-mcp"
+sandbox_scope = "shared"            # "shared" (default) | "correlation" | "entity" | "caller"
+
+# Shared workspace across agent(s) AND actor(s)
+[agents.BugFixerAgent]
+sandbox_profile = "python-builder"
+sandbox_workspace = "repo"
+
+[tools.RepoMcp]
+backend = "mcp"
+transport = "stdio"
+command = "python3"
+args = ["/workspace/tools/repo_mcp.py"]
+sandbox_workspace = "repo"          # inherits profile from [agents.BugFixerAgent] & joins its /workspace; defaults sandbox_scope to "entity"
+sandbox_scope = "entity"            # matches actor keyed_by(...) <-> agent thread_by(...) (falls back to correlation_id)
+
+# Agent-only caller-scoped tool (runs inside whichever agent called it)
+[tools.LocalHelper]
+backend = "cli"
+command = "python3"
+subcommand.check = "/workspace/check.py {path}"
+sandbox_scope = "caller"            # rejected at startup if bound by an actor or sandbox-less agent
+```
+
+- **Backend support:**
+  - `backend = "mcp"` (`transport = "stdio"`): keeps a persistent bidirectional JSON-RPC 2.0 stream inside **`docker`**, **`k8s_agent_sandbox`** (direct Kubernetes API), and **`local_dir`** sandboxes (scrubbing `credentials[].secret_env` and auto-reconnecting if an idle sandbox is stopped or migrated). Backends without persistent bidirectional stdio (`aca_sandbox`, `daytona`, `e2b`, or `k8s_agent_sandbox` HTTP `api_endpoint`) fail closed with an actionable error—use `transport = "http"` for those.
+  - `backend = "cli"`: runs one-shot via `ExecAsync` and works on **all** sandbox backends.
+- **Startup validation (`ValidateAgainstSpec`):** Rejects `sandbox_scope = "caller"` when any actor calls the tool or a bound agent has no `sandbox_profile`, rejects conflicting `sandbox_profile`s on the same `sandbox_workspace`, and rejects targeting a stateless agent without an explicit `sandbox_workspace` from an actor.
 
 ### Suspension & Cleanup
 

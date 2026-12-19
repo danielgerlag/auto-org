@@ -432,6 +432,12 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
                 RecordFlight(ev.ThreadKey, $"Sandbox:{ev.AgentName}", kind, ev.Summary);
                 EmitSignal("sandbox_event", ev.ThreadKey, ev);
             });
+        if (Sandboxes is not null)
+        {
+            foreach (var tool in _tools.Values)
+                if (tool is ISandboxAwareToolAdapter sandboxAware)
+                    sandboxAware.AttachSandboxManager(Sandboxes, config);
+        }
         _ownsReminderStore = reminderStore is null;
         Reminders = reminderStore ?? ReminderStoreFactory.Create(config.ActorBinding, config.BaseDirectory, TimeProvider);
         Timers = new ActorTimerScheduler(DispatchTimerFireAsync, TimeProvider);
@@ -565,12 +571,12 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
         {
             try { await driver.DisposeAsync().ConfigureAwait(false); } catch { }
         }
+        foreach (var tool in _tools.Values)
+            if (tool is IDisposable d) d.Dispose();
         if (Sandboxes is not null)
         {
             try { await Sandboxes.DisposeAsync().ConfigureAwait(false); } catch { }
         }
-        foreach (var tool in _tools.Values)
-            if (tool is IDisposable d) d.Dispose();
     }
 
     public OrgFabricEngine RegisterExternalAgent(string agentName, Func<AgentCapabilityShell, AIAgent> factory)
@@ -1491,7 +1497,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
                     object? effectResult = need.Effect switch
                     {
                         EvalJudgeEffect je => await ExecuteJudgeEffectAsync(corrId, activeActor.Name, je, activeJudges, ct),
-                        InvokePreCommitToolEffect te => await ExecutePreCommitToolAsync(corrId, activeActor.Name, te, ct),
+                        InvokePreCommitToolEffect te => await ExecutePreCommitToolAsync(corrId, activeActor.Name, activeActor.KeyBy is not null ? key : null, te, ct),
                         InvokeExternFnEffect ee => await ExecuteExternFnAsync(corrId, activeActor.Name, ee, ct),
                         _ => throw new NotSupportedException($"Unknown pre-commit effect: {need.Effect}")
                     };
@@ -1628,7 +1634,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
             object? effectResult = need.Effect switch
             {
                 EvalJudgeEffect je => await ExecuteJudgeEffectAsync(corrId, actor.Name, je, activeJudges, ct),
-                InvokePreCommitToolEffect te => await ExecutePreCommitToolAsync(corrId, actor.Name, te, ct),
+                InvokePreCommitToolEffect te => await ExecutePreCommitToolAsync(corrId, actor.Name, null, te, ct),
                 InvokeExternFnEffect ee => await ExecuteExternFnAsync(corrId, actor.Name, ee, ct),
                 _ => throw new NotSupportedException($"Unknown pre-commit effect: {need.Effect}")
             };
@@ -1835,7 +1841,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
         return jRes.JudgmentValue;
     }
 
-    private async Task<object?> ExecutePreCommitToolAsync(string corrId, string actorName, InvokePreCommitToolEffect te, CancellationToken ct)
+    private async Task<object?> ExecutePreCommitToolAsync(string corrId, string actorName, string? callerKey, InvokePreCommitToolEffect te, CancellationToken ct)
     {
         if (!_tools.TryGetValue(te.ToolName, out var tool))
             throw new OrgConfigurationException($"Missing Plane 3 tool adapter for '{te.ToolName}'.");
@@ -1853,7 +1859,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
         EmitPacket(corrId, actorName, te.ToolName, te.OpName, "tool");
         EmitNodeStatus(corrId, te.ToolName, "active", te.OpName);
         var sw = Stopwatch.StartNew();
-        var ctx = new OrgCallContext(corrId, actorName);
+        var ctx = new OrgCallContext(corrId, actorName, CallerKey: callerKey);
         var res = await tool.InvokeAsync(te.OpName, ctx, te.NamedArgs, ct);
         sw.Stop();
         Budgets.RecordToolCall(corrId, te.ToolName);
@@ -2295,7 +2301,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
                         EmitPacket(corrId, actor.Name, irr.ToolName, $"{irr.OpName} [outbox]", "tool");
                         EmitNodeStatus(corrId, irr.ToolName, "active", $"{irr.OpName} (idempotent)");
                         var sw = Stopwatch.StartNew();
-                        var ctx = new OrgCallContext(corrId, actor.Name, IdempotencyKey: irr.IdempotencyKey);
+                        var ctx = new OrgCallContext(corrId, actor.Name, IdempotencyKey: irr.IdempotencyKey, CallerKey: actor.KeyBy is not null ? key : null);
                         var res = await tool.InvokeAsync(irr.OpName, ctx, OrgValueTypes.CoerceToolArgs(_spec, irr.ToolName, irr.OpName, irr.NamedArgs), ct);
                         var afterTool = Budgets.RecordToolCall(corrId, irr.ToolName);
                         outboxActivity?.SetTag("org.budget.usd", afterTool.Snapshot.TotalUsd);
@@ -2589,6 +2595,11 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
         bool budgetBreachRecorded = false;
         string? capEscalationReason = null;
         var turnEmits = new List<(OrgEnvelope Envelope, int ParentDepth)>();
+        string? threadKey = ThreadKeyFor(agent, payload, corrId);
+        IAgentSandbox? boundSandbox = null;
+        string? activeSandboxOwner = null;
+        string? activeSandboxKey = null;
+        ActiveCallerSandbox? activeCallerSandbox = null;
 
         var aiTools = BuildAgentCapabilityTools(
             corrId, inboundEnvelopeId, agent, payload,
@@ -2596,7 +2607,9 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
             () => toolCallsUsed++,
             reason => capEscalationReason ??= reason,
             () => budgetBreachRecorded = true,
-            onEmit: env => turnEmits.Add((env, _currentHopDepth.Value)));
+            onEmit: env => turnEmits.Add((env, _currentHopDepth.Value)),
+            threadKey: threadKey,
+            getActiveCallerSandbox: () => activeCallerSandbox);
 
         var memoryContextLines = new List<string>();
         foreach (var mgb in agent.MemoryGroups)
@@ -2686,10 +2699,6 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
         // Conversation Thread Management:
         //   - No `thread_by(...)` -> fresh isolated conversation every activation
         //   - `thread_by(field)`  -> loads & resumes persisted MAF `AgentSession` keyed by `(agent.Name, payload[field])`!
-        string? threadKey = ThreadKeyFor(agent, payload, corrId);
-        IAgentSandbox? boundSandbox = null;
-        string? activeSandboxKey = null;
-
         string threadNote = "fresh";
         if (!string.IsNullOrEmpty(inboundEnvelopeId) && !_agentEnvelopeLru.TryRecordFirstSeen($"{agent.Name}\0{inboundEnvelopeId}"))
             OrgTelemetry.AgentReruns.Add(1,
@@ -2794,12 +2803,18 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
             bool isRemoteSandbox = false;
             if (Sandboxes is not null && _config.ResolveSandboxProfile(agent.Name) is { } sandboxProfile)
             {
-                // Key stateless activations by inboundEnvelopeId (matching processedKey lock) so concurrent envelopes in one correlation never race!
-                var sbxKey = threadKey ?? (!string.IsNullOrEmpty(inboundEnvelopeId) ? inboundEnvelopeId : corrId);
+                var agentSbxBinding = _config.ResolveAgentSandboxBinding(agent.Name);
+                var hasExplicitWorkspace = !string.IsNullOrWhiteSpace(agentSbxBinding?.SandboxWorkspace);
+                var sbxOwner = hasExplicitWorkspace ? agentSbxBinding!.SandboxWorkspace!.Trim() : agent.Name;
+                // When sharing a named sandbox_workspace, key by threadKey ?? corrId so actors and sibling agents resolve the same lease;
+                // otherwise keep per-envelope isolation for stateless agents so concurrent envelopes in one correlation never race.
+                var sbxKey = threadKey ?? (hasExplicitWorkspace ? corrId : (!string.IsNullOrEmpty(inboundEnvelopeId) ? inboundEnvelopeId : corrId));
+                activeSandboxOwner = sbxOwner;
                 activeSandboxKey = sbxKey;
-                Sandboxes.BeginTurn(agent.Name, sbxKey);
-                var acq = await Sandboxes.AcquireAsync(agent.Name, sbxKey, sandboxProfile, ct).ConfigureAwait(false);
+                Sandboxes.BeginTurn(sbxOwner, sbxKey);
+                var acq = await Sandboxes.AcquireAsync(sbxOwner, sbxKey, sandboxProfile, ct).ConfigureAwait(false);
                 boundSandbox = acq.Sandbox;
+                activeCallerSandbox = new ActiveCallerSandbox(boundSandbox, sbxOwner, sbxKey, sandboxProfile);
                 isRemoteSandbox = !string.Equals(boundSandbox.Backend, "local_dir", StringComparison.OrdinalIgnoreCase);
                 sandboxWorkingDir = isRemoteSandbox ? null : boundSandbox.Workdir;
                 var sbxTools = SandboxAiTools.Build(
@@ -2956,8 +2971,8 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
         }
         finally
         {
-            if (activeSandboxKey is not null && Sandboxes is not null)
-                Sandboxes.EndTurn(agent.Name, activeSandboxKey);
+            if (activeSandboxOwner is not null && activeSandboxKey is not null && Sandboxes is not null)
+                Sandboxes.EndTurn(activeSandboxOwner, activeSandboxKey);
             if (mafAgent is IAsyncDisposable asyncDisposableAgent)
             {
                 try { await asyncDisposableAgent.DisposeAsync().ConfigureAwait(false); } catch { }
@@ -3229,7 +3244,9 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
         Action countCall,
         Action<string>? onCapExceeded = null,
         Action? onBudgetBreached = null,
-        Action<OrgEnvelope>? onEmit = null)
+        Action<OrgEnvelope>? onEmit = null,
+        string? threadKey = null,
+        Func<ActiveCallerSandbox?>? getActiveCallerSandbox = null)
     {
         var list = new List<AITool>();
         int emitOrdinal = 0;
@@ -3713,7 +3730,11 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
                         EmitPacket(corrId, agent.Name, tb.ToolName, opDecl.Name, "tool");
                         EmitNodeStatus(corrId, tb.ToolName, "active", $"{opDecl.Name} ({agent.Name})");
                         var swOp = Stopwatch.StartNew();
-                        var ctx = new OrgCallContext(corrId, agent.Name);
+                        var ctx = new OrgCallContext(corrId, agent.Name, CallerKey: threadKey);
+                        var callerSandbox = getActiveCallerSandbox?.Invoke();
+                        using var callerSbxScope = callerSandbox is not null
+                            ? SandboxToolExecutionContext.Push(callerSandbox)
+                            : null;
                         var res = await adapter.InvokeAsync(opDecl.Name, ctx, namedArgs, token);
                         swOp.Stop();
                         Budgets.RecordToolCall(corrId, tb.ToolName);

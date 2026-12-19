@@ -6,6 +6,7 @@ using System.Net.Security;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Text.Json;
+using System.Threading.Channels;
 using AutoOrg.Core;
 using AutoOrg.Runtime;
 using Docker.DotNet;
@@ -1768,7 +1769,7 @@ public sealed class DockerSandboxProvider : IAgentSandboxProvider
     private static string ResolveContainerPath(string workdir, string relativePath)
         => SandboxConventions.ResolveJailedPosixPath(workdir, relativePath).AbsolutePath;
 
-    private sealed class DockerSandbox : IAgentSandbox
+    private sealed class DockerSandbox : IInteractiveExecSandbox
     {
         private readonly DockerSandboxProvider _provider;
         private readonly SandboxProviderContext _ctx;
@@ -1884,6 +1885,193 @@ public sealed class DockerSandboxProvider : IAgentSandboxProvider
                 new Dictionary<string, string> { ["exitCode"] = res.ExitCode.ToString(), ["durationMs"] = res.DurationMs.ToString() });
             await TouchAsync(ct).ConfigureAwait(false);
             return res;
+        }
+
+        public async Task<ISandboxProcess> StartProcessAsync(SandboxProcessRequest request, CancellationToken ct = default)
+        {
+            var execDir = string.IsNullOrWhiteSpace(request.WorkingDirectory)
+                ? _workdir
+                : ResolveContainerPath(_workdir, request.WorkingDirectory);
+
+            var envMap = new Dictionary<string, string>(StringComparer.Ordinal);
+            var hookKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (_hooks is not null)
+            {
+                foreach (var (k, v) in _hooks.ContainerEnv)
+                {
+                    hookKeys.Add(k);
+                    envMap[k] = v;
+                }
+            }
+            var effectiveProxy = CloudSandboxHelpers.ResolveEffectiveExternalProxyUrl(_ctx.Binding, _profile, _hooks);
+            if (!string.IsNullOrEmpty(effectiveProxy))
+            {
+                foreach (var pk in new[] { "HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy" })
+                {
+                    hookKeys.Add(pk);
+                    envMap[pk] = effectiveProxy;
+                }
+            }
+            if (request.ExtraEnv is { Count: > 0 })
+                foreach (var (k, v) in request.ExtraEnv)
+                    if (!hookKeys.Contains(k))
+                        envMap[k] = v;
+            if (_profile.Credentials is { Count: > 0 })
+                foreach (var cred in _profile.Credentials)
+                    if (!string.IsNullOrWhiteSpace(cred.SecretEnv))
+                        envMap.Remove(cred.SecretEnv);
+            var envList = envMap.Select(kv => $"{kv.Key}={kv.Value}").ToList();
+
+            var cmd = new List<string>();
+            if (_profile.PersistUserToolchains)
+            {
+                cmd.Add("sh");
+                cmd.Add("-c");
+                cmd.Add("export PATH=\"${AORG_TOOLS_PATH_PREFIX}:$PATH\"; exec \"$@\"");
+                cmd.Add("_");
+            }
+            cmd.Add(request.Command);
+            if (request.Args is not null)
+                cmd.AddRange(request.Args);
+
+            string execId;
+            MultiplexedStream stream;
+            try
+            {
+                var created = await _provider._docker.Exec.ExecCreateContainerAsync(_containerName, new ContainerExecCreateParameters
+                {
+                    AttachStdin = true,
+                    AttachStdout = true,
+                    AttachStderr = true,
+                    Tty = false,
+                    WorkingDir = execDir,
+                    Env = envList.Count > 0 ? envList : null,
+                    Cmd = cmd
+                }, ct).ConfigureAwait(false);
+                execId = created.ID;
+                stream = await _provider._docker.Exec.StartAndAttachContainerExecAsync(execId, tty: false, ct).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is not SandboxException)
+            {
+                throw _provider.WrapDockerError("start interactive container process", ex);
+            }
+
+            _provider.RecordAudit("exec", AgentName, ThreadKey,
+                $"docker stdio process started: {(request.Command.Length <= 120 ? request.Command : request.Command[..120] + "...")}");
+            await TouchAsync(ct).ConfigureAwait(false);
+            return new DockerSandboxProcess(stream);
+        }
+
+        private sealed class DockerSandboxProcess : ISandboxProcess
+        {
+            private readonly MultiplexedStream _stream;
+            private readonly Channel<string> _lines = Channel.CreateUnbounded<string>(new UnboundedChannelOptions { SingleReader = false, SingleWriter = true });
+            private readonly SemaphoreSlim _writeGate = new(1, 1);
+            private readonly CancellationTokenSource _cts = new();
+            private volatile bool _exited;
+            private int _disposed;
+
+            public DockerSandboxProcess(MultiplexedStream stream)
+            {
+                _stream = stream;
+                _ = Task.Run(PumpOutputAsync);
+            }
+
+            public bool HasExited => _exited || Volatile.Read(ref _disposed) != 0;
+
+            private async Task PumpOutputAsync()
+            {
+                var buf = new byte[8192];
+                var charBuf = new char[8192];
+                var decoder = Encoding.UTF8.GetDecoder();
+                var pending = new StringBuilder();
+                try
+                {
+                    while (!_cts.IsCancellationRequested)
+                    {
+                        var result = await _stream.ReadOutputAsync(buf, 0, buf.Length, _cts.Token).ConfigureAwait(false);
+                        if (result.EOF) break;
+                        if (result.Count <= 0) continue;
+                        if (result.Target != MultiplexedStream.TargetStream.StandardOut) continue;
+
+                        int chars = decoder.GetChars(buf, 0, result.Count, charBuf, 0, flush: false);
+                        for (int i = 0; i < chars; i++)
+                        {
+                            char c = charBuf[i];
+                            if (c == '\n')
+                            {
+                                if (pending.Length > 0 && pending[^1] == '\r')
+                                    pending.Length--;
+                                _lines.Writer.TryWrite(pending.ToString());
+                                pending.Clear();
+                            }
+                            else
+                            {
+                                pending.Append(c);
+                            }
+                        }
+                    }
+
+                    int tail = decoder.GetChars([], 0, 0, charBuf, 0, flush: true);
+                    if (tail > 0) pending.Append(charBuf, 0, tail);
+                    if (pending.Length > 0)
+                    {
+                        if (pending[^1] == '\r') pending.Length--;
+                        _lines.Writer.TryWrite(pending.ToString());
+                    }
+                }
+                catch
+                {
+                    // Stream closed or cancelled.
+                }
+                finally
+                {
+                    _exited = true;
+                    _lines.Writer.TryComplete();
+                }
+            }
+
+            public async Task WriteLineAsync(string line, CancellationToken ct = default)
+            {
+                if (HasExited)
+                    throw new IOException("Docker sandbox process has already exited.");
+                var bytes = Encoding.UTF8.GetBytes(line + "\n");
+                await _writeGate.WaitAsync(ct).ConfigureAwait(false);
+                try
+                {
+                    await _stream.WriteAsync(bytes, 0, bytes.Length, ct).ConfigureAwait(false);
+                }
+                finally
+                {
+                    _writeGate.Release();
+                }
+            }
+
+            public async Task<string?> ReadLineAsync(CancellationToken ct = default)
+            {
+                while (await _lines.Reader.WaitToReadAsync(ct).ConfigureAwait(false))
+                {
+                    if (_lines.Reader.TryRead(out var line))
+                        return line;
+                }
+                return null;
+            }
+
+            public Task KillAsync(CancellationToken ct = default)
+            {
+                _exited = true;
+                try { _cts.Cancel(); } catch { }
+                try { _stream.CloseWrite(); } catch { }
+                try { _stream.Dispose(); } catch { }
+                return Task.CompletedTask;
+            }
+
+            public async ValueTask DisposeAsync()
+            {
+                if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+                await KillAsync().ConfigureAwait(false);
+                try { _cts.Dispose(); } catch { }
+            }
         }
 
         public async Task<IReadOnlyList<SandboxFileEntry>> ListFilesAsync(string relativePath = ".", CancellationToken ct = default)

@@ -1,6 +1,8 @@
 """Pluggable portable agent sandbox contracts, canonical path-jail, archive helpers, and cross-runtime lease store."""
 from __future__ import annotations
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import hashlib
@@ -10,7 +12,7 @@ from pathlib import Path, PurePosixPath
 import socket
 import tarfile
 import threading
-from typing import Any, Callable, Protocol
+from typing import Any, Callable, Iterator, Protocol
 
 from .file_store import FileStore
 from .thread_store import ThreadStore
@@ -149,6 +151,43 @@ class SandboxRuntimeHooks:
     host_env: dict[str, str]
     revoke: Callable[[], None]
     proxy_ca_pem: str | None = None
+
+
+class SandboxProcess(Protocol):
+    @property
+    def has_exited(self) -> bool: ...
+    def write_line(self, line: str) -> None: ...
+    def read_line(self, timeout_sec: float | None = None) -> str | None: ...
+    def kill(self) -> None: ...
+    def close(self) -> None: ...
+
+
+@dataclass
+class ActiveCallerSandbox:
+    sandbox: Any
+    owner_name: str
+    lease_key: str
+    profile_name: str
+    profile_cfg: dict[str, Any]
+
+
+_CALLER_SANDBOX_VAR: ContextVar[ActiveCallerSandbox | None] = ContextVar("autoorg_caller_sandbox", default=None)
+
+
+def get_caller_sandbox() -> ActiveCallerSandbox | None:
+    return _CALLER_SANDBOX_VAR.get()
+
+
+@contextmanager
+def push_caller_sandbox(active: ActiveCallerSandbox | None) -> Iterator[None]:
+    if active is None:
+        yield
+        return
+    token = _CALLER_SANDBOX_VAR.set(active)
+    try:
+        yield
+    finally:
+        _CALLER_SANDBOX_VAR.reset(token)
 
 
 def utc_now_iso() -> str:
