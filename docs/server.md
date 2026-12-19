@@ -943,8 +943,9 @@ Startup fails, and nothing is served, when:
 
 - a tool's `sender: message -> target` is not an `input` of any `verify` block, is refused by the ACL, names an internal role/actor/agent as sender, targets `External`, or uses a `File` message (use multipart HTTP ingress for files);
 - `[ingress] inbox = "off"` (MCP needs receipts and dedup);
+- `--proof-policy unsafe`, a `--bundle` without strict-formal admission, or `--role-tasks auto` is configured. Use a verified `--spec` for local development and keep human responses separate from the client;
 - neither `token` nor `jwt_role` is set and the server requires ingress signatures or read credentials, or any listener is not loopback;
-- `token` reuses `admin_api_key`, `ingress_hmac_secret`, `jwt_hmac_secret` or `role_task_hmac_secret`, or `jwt_role` is set without a JWT issuer.
+- `token` reuses a server or cluster credential, or `jwt_role` is set without a JWT issuer.
 
 A `--watch` reload that removes a route also removes its tool. `[mcp_server]` is supported by the appliance (`--cluster none`, `rendezvous` and `orleans`); `--mode api` rejects it for now.
 
@@ -976,7 +977,7 @@ Every tool result carries `structuredContent` (and the same JSON as text):
 
 Admitted calls also return `receipt_id` and `correlation_id`; `pending` and `awaiting_approval` add a `next` hint. Call `autoorg_workflow_status` with `{ "receipt_id": "...", "wait_sec": 10 }` to follow the workflow until it completes; it reports outputs emitted after the approval too. The status tool only knows receipts of calls made through `/mcp` on routes it still exposes; any other receipt reads as `unknown_receipt`.
 
-Retries: send the same `idempotency_key` argument (or an `Idempotency-Key` header, which AutoOrg's own MCP tool adapter sends for every effect) with the same arguments to get the same receipt; the work is applied once. Keys are scoped to the tool and the authenticated caller. Without a key every call is a new envelope.
+Retries: send the same `idempotency_key` argument (or, if omitted, an `Idempotency-Key` header) with the same arguments to get the same receipt during inbox retention. Object member order does not matter. Keys must be nonblank strings of at most 200 characters and are scoped to the tool and authenticated caller. Without a key every call is a new envelope.
 
 ### End-to-end example
 

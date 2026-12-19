@@ -586,15 +586,19 @@ public static class OrgBindingsLoader
             }
             else if (section == "mcp_server")
             {
+                if (mcpServerBinding is not null || sectionIsArrayTable)
+                    throw new OrgBindingsValidationException("Only one [mcp_server] section is allowed.");
                 mcpServerBinding = ParseMcpServerSection(currentRawProps, currentProps, Expand);
             }
             else if (section.StartsWith("mcp_server.tools.", StringComparison.Ordinal))
             {
                 var toolName = Unquote(section["mcp_server.tools.".Length..]);
-                if (mcpServerTools.ContainsKey(toolName))
+                if (sectionIsArrayTable || mcpServerTools.ContainsKey(toolName))
                     throw new OrgBindingsValidationException($"[mcp_server.tools.{toolName}] is declared more than once.");
                 mcpServerTools[toolName] = ParseMcpServerToolSection(toolName, currentRawProps, currentProps);
             }
+            else if (section.StartsWith("mcp_server.", StringComparison.Ordinal))
+                throw new OrgBindingsValidationException($"Unknown section [{section}]. Expected [mcp_server.tools.<name>].");
             else if (section == "delivery")
             {
                 deliveryBinding = ParseDeliverySection(currentRawProps);
@@ -807,6 +811,8 @@ public static class OrgBindingsLoader
                 tunables[key] = double.Parse(val, CultureInfo.InvariantCulture);
             else
             {
+                if ((section == "mcp_server" || section.StartsWith("mcp_server.tools.", StringComparison.Ordinal)) && currentRawProps.ContainsKey(key))
+                    throw new OrgBindingsValidationException($"Duplicate key '{key}' in [{section}].");
                 currentProps[key] = Expand(Unquote(val));
                 currentRawProps[key] = val;
             }

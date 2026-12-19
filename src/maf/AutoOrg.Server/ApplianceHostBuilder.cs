@@ -120,6 +120,26 @@ public static class ApplianceHostBuilder
         if (clusterMode != "none" && bundle.Spec.Verifications.Any(v => v.ConservationClaims.Count > 0))
             throw new NotSupportedException("Standalone clusters cannot scope conservation state and deliveries to a deployment. Use --cluster none or API mode with shared PostgreSQL.");
 
+        var serverCfg = config.ServerBinding;
+        var roleTaskMode = (options.RoleTaskModeOverride
+            ?? serverCfg?.RoleTaskMode
+            ?? "deferred").ToLowerInvariant();
+        var security = new ServerSecurityPolicy(serverCfg);
+        security.UseListenerBind(options.BindHost);
+        if (config.McpServerBinding is { Enabled: true } mcp)
+        {
+            // Refuse invalid exposure before starting inbox workers or recovering pending side effects.
+            if (options.EffectiveProofPolicy == ProofPolicy.UnsafeUnverified ||
+                (!string.IsNullOrWhiteSpace(options.BundlePath) && options.EffectiveProofPolicy != ProofPolicy.StrictFormal))
+                throw new InvalidOperationException("[mcp_server] requires a verified --spec or a strict-formal --bundle.");
+            if (roleTaskMode == "auto")
+                throw new InvalidOperationException("[mcp_server] cannot use automatic role-task responses. Use --role-tasks deferred.");
+            var inboxEnabled = clusterMode == "orleans"
+                ? (config.IngressBinding ?? IngressBindingEntry.Default).InboxEnabled
+                : InboxStoreFactory.IsEnabled(config.IngressBinding, config.ActorBinding);
+            McpGateway.Validate(mcp, serverCfg, bundle.Spec, inboxEnabled, security, options.ClusterSecret);
+        }
+
         var tools = DeclarativeToolFactory.CreateFromBindings(config).ToList();
         var externs = CompositeExternDispatcher.CreateFromBindings(config, bundle.Spec);
         var mockSpecSource = new EngineActiveSpecSource(bundle.Spec);
@@ -137,11 +157,6 @@ public static class ApplianceHostBuilder
                 externs = new MockExternFallbackDispatcher(externs, boundExterns, mockSpecSource);
             }
         }
-
-        var serverCfg = config.ServerBinding;
-        var roleTaskMode = (options.RoleTaskModeOverride
-            ?? serverCfg?.RoleTaskMode
-            ?? "deferred").ToLowerInvariant();
 
         SignedRoleTaskVerifier? roleTaskVerifier = !string.IsNullOrWhiteSpace(serverCfg?.RoleTaskHmacSecret)
             ? new SignedRoleTaskVerifier(
@@ -189,8 +204,6 @@ public static class ApplianceHostBuilder
         if (options.AdminPort is { } ap && (ap < 1 || ap > 65535))
             throw new ArgumentOutOfRangeException(nameof(options.AdminPort), $"Invalid admin port {ap}. Expected 1..65535.");
 
-        var security = new ServerSecurityPolicy(serverCfg);
-        security.UseListenerBind(options.BindHost);
         var builder = WebApplication.CreateBuilder();
         ServerSecurityPolicy.ConfigureBuilder(builder, options, serverCfg);
         builder.Services.Configure<HostOptions>(o => o.ShutdownTimeout = TimeSpan.FromSeconds(5));
@@ -655,7 +668,7 @@ public static class ApplianceHostBuilder
         if (inbox is not null)
             InboxHttp.MapEndpoints(app, inbox, security);
         OutboxHttp.MapEndpoints(app, engine, security);
-        McpGateway.Create(config.McpServerBinding, config.ServerBinding, () => engine.ActiveBundle.Spec, inbox, security, options.PodIp,
+        McpGateway.Create(config.McpServerBinding, () => engine.ActiveBundle.Spec, inbox, security, options.PodIp,
             async (correlationId, approvalsCt) =>
             {
                 var pending = new List<McpPendingApproval>();
@@ -1421,7 +1434,7 @@ public static class ApplianceHostBuilder
         });
 
         var roleTaskGateway = app.Services.GetRequiredService<OrleansRoleTaskGateway>();
-        McpGateway.Create(config.McpServerBinding, config.ServerBinding, () => bundle.Spec, inbox, security, options.PodIp,
+        McpGateway.Create(config.McpServerBinding, () => bundle.Spec, inbox, security, options.PodIp,
             async (correlationId, approvalsCt) => (await roleTaskGateway.Inbox.ListAsync(approvalsCt).ConfigureAwait(false))
                 .Where(r => r.CorrelationId == correlationId)
                 .Select(r => new McpPendingApproval(r.RoleName, r.TaskName, r.RequestedAt, r.ExpiresAt))

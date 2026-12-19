@@ -103,9 +103,12 @@ public sealed class McpGatewayTests
         // A retry with the same idempotency key is the same envelope: same receipt, applied once.
         var keyed = new JsonObject { ["claim_id"] = "C-KEY", ["amount_usd"] = 10, ["idempotency_key"] = "retry-1" };
         var first = (await Call(app.Http, "submit_expense_claim", keyed))["structuredContent"]!;
-        var second = (await Call(app.Http, "submit_expense_claim", (JsonObject)keyed.DeepClone()))["structuredContent"]!;
+        var reordered = new JsonObject { ["amount_usd"] = 10, ["claim_id"] = "C-KEY", ["idempotency_key"] = "retry-1" };
+        var second = (await Call(app.Http, "submit_expense_claim", reordered))["structuredContent"]!;
         Assert.Equal(first["receipt_id"]!.GetValue<string>(), second["receipt_id"]!.GetValue<string>());
         Assert.Equal(first["correlation_id"]!.GetValue<string>(), second["correlation_id"]!.GetValue<string>());
+        var changed = new JsonObject { ["claim_id"] = "C-KEY", ["amount_usd"] = 11, ["idempotency_key"] = "retry-1" };
+        Assert.Equal("idempotency_conflict", (await Call(app.Http, "submit_expense_claim", changed))["structuredContent"]!["code"]!.GetValue<string>());
 
         // Over the limit: the actor parks on FinanceLead. The MCP client learns who must act, but cannot act for them.
         var big = (await Call(app.Http, "submit_expense_claim", new JsonObject { ["claim_id"] = "C-BIG", ["amount_usd"] = 300 }))["structuredContent"]!;
@@ -179,6 +182,36 @@ public sealed class McpGatewayTests
     }
 
     [Fact]
+    public async Task InvalidRetryIdentifiers_AreNotSilentlyAdmittedAsNewWork()
+    {
+        var dir = TempDir();
+        var specPath = Path.Combine(dir, "org.aorg");
+        await File.WriteAllTextAsync(specPath, ProbeSpec);
+        await using var app = await Start(specPath, ProbeTool, ownsDir: dir);
+        var args = new JsonObject { ["claim_id"] = "C1", ["amount_usd"] = 20 };
+        var invalid = (JsonObject)args.DeepClone();
+        invalid["idempotency_key"] = null;
+        var result = await Call(app.Http, "submit_claim", invalid);
+        Assert.Equal("invalid_arguments", result["structuredContent"]!["code"]!.GetValue<string>());
+
+        using var request = Request(new JsonObject
+        {
+            ["jsonrpc"] = "2.0", ["id"] = 1, ["method"] = "tools/call",
+            ["params"] = new JsonObject { ["name"] = "submit_claim", ["arguments"] = args.DeepClone() }
+        });
+        request.Headers.Add("Idempotency-Key", new string('a', 201));
+        using var response = await app.Http.SendAsync(request);
+        var body = JsonNode.Parse(await response.Content.ReadAsStringAsync())!;
+        Assert.Equal("invalid_arguments", body["result"]!["structuredContent"]!["code"]!.GetValue<string>());
+
+        using var repeated = await app.Http.PostAsync("mcp", new StringContent(
+            """{"jsonrpc":"2.0","id":1,"method":"ping","method":"tools/list"}""", Encoding.UTF8, "application/json"));
+        Assert.Equal(HttpStatusCode.BadRequest, repeated.StatusCode);
+        var admitted = await Call(app.Http, "submit_claim", args);
+        Assert.Single(admitted["structuredContent"]!["outputs"]!.AsArray());
+    }
+
+    [Fact]
     public async Task Token_IsRequired_AndTheAdminKeyIsNotAccepted_OnThePublicPort()
     {
         var dir = TempDir();
@@ -216,6 +249,14 @@ public sealed class McpGatewayTests
     }
 
     [Theory]
+    [InlineData("""
+        [server]
+        role_task_mode = "auto"
+        [mcp_server.tools.submit_claim]
+        target = "ExpenseActor"
+        message = "ExpenseClaim"
+        sender = "Employee"
+        """, "automatic role-task responses")]
     [InlineData("""
         [mcp_server.tools.withdraw]
         target = "ExpenseActor"
@@ -319,6 +360,7 @@ public sealed class McpGatewayTests
             Assert.Throws<OrgBindingsValidationException>(() => OrgBindingsLoader.Parse("[mcp_server.tools.t]\nmessage = \"M\"\nsender = \"S\"\n")).Message);
         Assert.Contains("token is empty",
             Assert.Throws<OrgBindingsValidationException>(() => OrgBindingsLoader.Parse("[mcp_server]\ntoken = \"\"\n")).Message);
+        Assert.Throws<OrgBindingsValidationException>(() => OrgBindingsLoader.Parse("[mcp_server]\nenabled = false\n[mcp_server]\nwait_sec = 3\n" + ProbeTool));
         var parsed = OrgBindingsLoader.Parse("[mcp_server]\nallowed_origins = [\"http://localhost:6274\"]\nwait_sec = 3\n" + ProbeTool);
         Assert.Equal(["http://localhost:6274"], parsed.McpServer!.AllowedOrigins);
         Assert.Equal("Employee", parsed.McpServer.ToolMap["submit_claim"].Sender);

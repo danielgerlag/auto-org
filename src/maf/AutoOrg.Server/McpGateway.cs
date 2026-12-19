@@ -53,14 +53,8 @@ internal sealed class McpGateway
         _logger = logger;
     }
 
-    /// <summary>
-    /// Validates `[mcp_server]` against the verified spec and the server's security posture. Returns null when the section is
-    /// absent or disabled; throws <see cref="InvalidOperationException"/> for any tool that is not a verified external route
-    /// or an auth configuration that would weaken the server.
-    /// </summary>
     public static McpGateway? Create(
         McpServerBindingEntry? binding,
-        ServerBindingEntry? server,
         Func<OrgSpec> spec,
         IngressInbox? inbox,
         ServerSecurityPolicy security,
@@ -69,9 +63,16 @@ internal sealed class McpGateway
         ILogger? logger = null)
     {
         if (binding is null || !binding.Enabled) return null;
+        ArgumentNullException.ThrowIfNull(inbox);
+        return new McpGateway(binding, spec, inbox, security, ingressPod, approvals, logger);
+    }
+
+    public static void Validate(McpServerBindingEntry binding, ServerBindingEntry? server, OrgSpec spec,
+        bool inboxEnabled, ServerSecurityPolicy security, string? clusterSecret)
+    {
         if (binding.ToolMap.Count == 0)
             throw new InvalidOperationException("[mcp_server] exposes no tools. Add a [mcp_server.tools.<name>] section with target, message and sender, or set enabled = false.");
-        if (inbox is null)
+        if (!inboxEnabled)
             throw new InvalidOperationException("[mcp_server] needs the durable ingress inbox (receipts, dedup and follow-up). Remove [ingress] inbox = \"off\" or use an [actors] backend with an inbox store.");
 
         if (binding.Token is { } token)
@@ -83,10 +84,13 @@ internal sealed class McpGateway
             foreach (var (key, other) in new[]
             {
                 ("admin_api_key", server?.AdminApiKey), ("ingress_hmac_secret", server?.IngressHmacSecret),
-                ("jwt_hmac_secret", server?.JwtHmacSecret), ("role_task_hmac_secret", server?.RoleTaskHmacSecret)
+                ("jwt_hmac_secret", server?.JwtHmacSecret), ("role_task_hmac_secret", server?.RoleTaskHmacSecret),
+                ("egress_hmac_secret", server?.EgressHmacSecret)
             })
                 if (!string.IsNullOrEmpty(other) && string.Equals(token, other, StringComparison.Ordinal))
                     throw new InvalidOperationException($"[mcp_server].token must not reuse [server].{key}; give MCP clients their own credential.");
+            if (token == clusterSecret)
+                throw new InvalidOperationException("[mcp_server].token must not reuse the cluster secret.");
         }
         if (binding.JwtRole is not null && !security.JwtEnabled)
             throw new InvalidOperationException("[mcp_server].jwt_role needs a JWT issuer ([server] oidc_authority or jwt_hmac_secret).");
@@ -99,15 +103,12 @@ internal sealed class McpGateway
             Console.Error.WriteLine("[aorg-server] WARNING: [mcp_server] has no token or jwt_role; /mcp is unauthenticated (allowed because the server is bound to loopback).");
         }
 
-        var current = spec();
         var errors = new List<string>();
         foreach (var (name, entry) in binding.ToolMap)
-            if (!TryResolve(current, name, entry, out _, out var error))
+            if (!TryResolve(spec, name, entry, out _, out var error))
                 errors.Add(error);
         if (errors.Count > 0)
             throw new InvalidOperationException("[mcp_server] tool validation failed:\n" + string.Join("\n", errors.Select(e => "  " + e)));
-
-        return new McpGateway(binding, spec, inbox, security, ingressPod, approvals, logger);
     }
 
     private sealed record ResolvedTool(string Name, McpServerToolEntry Entry, MsgDecl Message, JsonObject InputSchema);
@@ -147,7 +148,7 @@ internal sealed class McpGateway
             error = $"{where}: route {route} is not an `input` of any `verify` block. Only verified external routes can be exposed.";
             return false;
         }
-        if (msg.Fields.Any(f => f.TypeName.Contains("File", StringComparison.Ordinal)))
+        if (OrgFile.HasFileFields(msg))
         {
             error = $"{where}: message '{msg.Name}' has File fields; send it with multipart HTTP ingress instead.";
             return false;
@@ -217,7 +218,7 @@ internal sealed class McpGateway
             && !accept.Contains("application/*", StringComparison.OrdinalIgnoreCase)
             && !accept.Contains("*/*", StringComparison.Ordinal))
             return RpcError(null, -32600, "Accept must allow application/json.", 406);
-        if (ctx.Request.ContentType is not { } contentType || !contentType.StartsWith("application/json", StringComparison.OrdinalIgnoreCase))
+        if (!ctx.Request.HasJsonContentType())
             return RpcError(null, -32600, "Content-Type must be application/json.", 415);
 
         var (tooLarge, raw) = await ServerSecurityPolicy.TryReadBoundedBodyAsync(ctx, ctx.RequestAborted).ConfigureAwait(false);
@@ -225,7 +226,7 @@ internal sealed class McpGateway
             return RpcError(null, -32600, $"Request body exceeds {ServerSecurityPolicy.MaxIngressBodyBytes} bytes.", 413);
 
         JsonNode? node;
-        try { node = JsonNode.Parse(raw); }
+        try { node = JsonNode.Parse(raw, documentOptions: new JsonDocumentOptions { AllowDuplicateProperties = false }); }
         catch (JsonException) { return RpcError(null, -32700, "Parse error.", 400); }
         if (node is JsonArray)
             return RpcError(null, -32600, "JSON-RPC batches are not supported; send one request per POST.", 400);
@@ -362,14 +363,14 @@ internal sealed class McpGateway
     {
         var payloadNode = (JsonObject)arguments.DeepClone();
         string? idempotencyKey = null;
-        if (payloadNode.Remove(IdempotencyArgument, out var keyNode) && keyNode is not null)
+        if (payloadNode.Remove(IdempotencyArgument, out var keyNode))
         {
-            if (keyNode is not JsonValue kv || !kv.TryGetValue<string>(out idempotencyKey) || idempotencyKey.Length is 0 or > MaxIdempotencyKeyLength)
-                return ToolError("invalid_arguments", $"{IdempotencyArgument} must be a string of 1-{MaxIdempotencyKeyLength} characters.");
+            if (keyNode is not JsonValue kv || !kv.TryGetValue<string>(out idempotencyKey))
+                return ToolError("invalid_arguments", $"{IdempotencyArgument} must be a string.");
         }
-        // An `Idempotency-Key` header (sent by AutoOrg's own MCP tool adapter for every effect) works the same way.
-        if (idempotencyKey is null && !string.IsNullOrWhiteSpace(headerKey) && headerKey.Length <= MaxIdempotencyKeyLength)
-            idempotencyKey = headerKey;
+        idempotencyKey ??= headerKey;
+        if (idempotencyKey is not null && (string.IsNullOrWhiteSpace(idempotencyKey) || idempotencyKey.Length > MaxIdempotencyKeyLength))
+            return ToolError("invalid_arguments", $"{IdempotencyArgument} must be a nonblank string of 1-{MaxIdempotencyKeyLength} characters.");
         if (McpArgumentValidator.Validate(tool.InputSchema, payloadNode) is { } argError)
             return ToolError("invalid_arguments", argError);
 
@@ -388,14 +389,20 @@ internal sealed class McpGateway
             envelopeId = EnvelopePrefix + Guid.NewGuid().ToString("N");
             correlationId = "mcp_corr_" + Guid.NewGuid().ToString("N");
         }
-        var rawBody = new JsonObject
+        // A retry can reorder JSON object members without changing the request.
+        string rawBody;
+        try
         {
-            ["tool"] = tool.Name,
-            ["sender"] = tool.Entry.Sender,
-            ["target"] = tool.Entry.Target,
-            ["msgType"] = tool.Entry.Message,
-            ["payload"] = payloadNode.DeepClone()
-        }.ToJsonString();
+            rawBody = CanonicalJson.Serialize(JsonSerializer.SerializeToElement(new
+            {
+                tool = tool.Name, sender = tool.Entry.Sender, target = tool.Entry.Target,
+                msgType = tool.Entry.Message, payload = payloadNode
+            }));
+        }
+        catch (FormatException)
+        {
+            return ToolError("invalid_arguments", "Arguments must be valid JSON with finite numeric values.");
+        }
         var env = new OrgEnvelope(envelopeId, correlationId, tool.Entry.Sender, tool.Entry.Target, tool.Entry.Message,
             ServerJsonHelpers.ConvertPayload(payloadNode));
 
@@ -564,7 +571,7 @@ internal static class McpArgumentValidator
             "array" => kind == JsonValueKind.Array,
             "string" => kind == JsonValueKind.String,
             "boolean" => kind is JsonValueKind.True or JsonValueKind.False,
-            "number" => kind == JsonValueKind.Number,
+            "number" => kind == JsonValueKind.Number && value.AsValue().TryGetValue<double>(out var n) && double.IsFinite(n),
             "integer" => kind == JsonValueKind.Number && value.AsValue().TryGetValue<decimal>(out var d) && decimal.Truncate(d) == d,
             _ => false
         };
