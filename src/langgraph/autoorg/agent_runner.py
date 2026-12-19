@@ -689,7 +689,8 @@ class LangGraphAgentRunner:
         """`inbound_envelope_id` makes emitted envelope ids deterministic, so a redelivered inbound
         message re-emits the same ids and receivers dedup them across restarts and replicas."""
         agent_name = agent_ir["name"]
-        tier_cfg = self._model_tiers[agent_ir["modelTier"]]
+        from autoorg_core.bindings import require_model_tier
+        tier_cfg = require_model_tier(self._model_tiers, agent_ir["modelTier"])
         deployment = tier_cfg["deployment"]
         provider_kind = str(tier_cfg.get("provider") or "foundry").strip().lower()
         default_protocol = {"bedrock": "converse", "vertex": "generate_content"}.get(provider_kind, "chat_completions")
@@ -1373,11 +1374,11 @@ class LangGraphAgentRunner:
         compaction_policy = resolve_compaction(self._bindings, agent_name)
 
         def _make_summarizer() -> Callable[[str, int], str] | None:
+            from autoorg_core.bindings import resolve_model_provider, resolve_model_tier
             sum_tier_name = (compaction_policy or {}).get("summarizer_tier")
-            sum_cfg = self._model_tiers.get(sum_tier_name) if sum_tier_name else tier_cfg
+            sum_cfg = resolve_model_tier(self._model_tiers, sum_tier_name) if sum_tier_name else tier_cfg
             effective = sum_cfg if sum_cfg is not None else tier_cfg
             sum_dep = effective.get("deployment", deployment)
-            from autoorg_core.bindings import resolve_model_provider
             sum_provider = resolve_model_provider(effective)
             if sum_provider == "bedrock":
                 if self._bedrock is None:
@@ -1527,8 +1528,9 @@ class LangGraphAgentRunner:
                         _log.warning("Agent %s tool call %s failed: %s", agent_name, name, exc)
                         self._record_flight(corr_id, f"Agent:{agent_name}", "AGENT_TOOL_ERROR", f"{name}: {exc}")
 
+                    from autoorg_core.bindings import resolve_model_tier
                     sum_tier_name = (compaction_policy or {}).get("summarizer_tier")
-                    sum_tier_cfg = self._model_tiers.get(sum_tier_name) if sum_tier_name else None
+                    sum_tier_cfg = resolve_model_tier(self._model_tiers, sum_tier_name) if sum_tier_name else None
                     esc, esc_reason, turns_used, last_asst = run_deep_agent(
                         agent_name=agent_name,
                         tier_cfg=tier_cfg,

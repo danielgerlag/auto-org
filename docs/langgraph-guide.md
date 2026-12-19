@@ -232,6 +232,8 @@ protocol = "responses"
 # allow_builtin_tools = ["write_todos"]  # default: planning scratchpad only; host FS/shell/subagent tools are denied!
 ```
 
+> **Tier fallback:** If a spec references a logical tier name that is not explicitly bound, both runtimes fall back in order: exact name → `"*"` → `"default"` → `"default-llm"` (for `[models.tiers.*]`) or `"default-judge"` (for `[judges.decision_tiers.*]`).
+
 > **Capability jailing and formal guarantees.** `deepagents_driver.py` locks down `create_deep_agent(...)` so `.aorg`'s verified invariants hold:
 > - Uses an ephemeral in-memory `StateBackend()` and denies host filesystem reads and writes (`FilesystemPermission(..., mode="deny")`) unless opted in via `allow_builtin_tools`.
 > - Filters the model's visible tool list in `AgentMiddleware.wrap_model_call` and re-checks every call in `wrap_tool_call`, exposing only the agent's `.aorg`-bound tools, typed `emit_*` routes, and `allow_builtin_tools`.

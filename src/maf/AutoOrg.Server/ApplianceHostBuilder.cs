@@ -1508,7 +1508,7 @@ public static class ApplianceHostBuilder
     {
         foreach (var judge in spec.Judges)
         {
-            if (!config.DecisionTiers.TryGetValue(judge.DecisionTier, out var tier)
+            if (!config.TryResolveDecisionTier(judge.DecisionTier, out var tier)
                 || string.IsNullOrWhiteSpace(tier.Deployment))
             {
                 throw new OrgConfigurationException(

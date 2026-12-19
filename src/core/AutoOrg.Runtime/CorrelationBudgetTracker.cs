@@ -88,10 +88,25 @@ public sealed class CorrelationBudgetTracker
     public BudgetDecision RecordModelUsage(string correlationId, string modelTier, int inputTokens, int outputTokens, double? explicitUsd = null)
     {
         double usd = explicitUsd ?? 0.0;
-        if (explicitUsd is null && _tierPricing.TryGetValue(modelTier, out var price))
+        if (explicitUsd is null && TryGetTierPricing(modelTier, out var price))
             usd = (Math.Max(0, inputTokens) / 1_000_000.0) * price.InputPer1M
                   + (Math.Max(0, outputTokens) / 1_000_000.0) * price.OutputPer1M;
         return RecordUsage(correlationId, Math.Max(0, inputTokens) + Math.Max(0, outputTokens), usd);
+    }
+
+    private bool TryGetTierPricing(string modelTier, out (double InputPer1M, double OutputPer1M) price)
+    {
+        var pricing = _tierPricing;
+        if (!string.IsNullOrWhiteSpace(modelTier) && pricing.TryGetValue(modelTier, out price))
+            return true;
+        if (pricing.TryGetValue("*", out price))
+            return true;
+        if (pricing.TryGetValue("default", out price))
+            return true;
+        if (pricing.TryGetValue("default-llm", out price))
+            return true;
+        price = default;
+        return false;
     }
 
     public BudgetDecision RecordToolCall(string correlationId, string toolName, double? explicitUsd = null)

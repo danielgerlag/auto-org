@@ -1,3 +1,4 @@
+using System.Diagnostics.CodeAnalysis;
 using AutoOrg.Core;
 
 namespace AutoOrg.Runtime;
@@ -90,6 +91,34 @@ public sealed record OrgRuntimeConfig(
         {
             [provider] = section
         };
+    }
+
+    public bool TryResolveModelTier(string? tierName, [NotNullWhen(true)] out ModelTierBinding? binding)
+    {
+        if (!string.IsNullOrWhiteSpace(tierName) && ModelTiers.TryGetValue(tierName, out binding))
+            return true;
+        if (ModelTiers.TryGetValue("*", out binding))
+            return true;
+        if (ModelTiers.TryGetValue("default", out binding))
+            return true;
+        if (ModelTiers.TryGetValue("default-llm", out binding))
+            return true;
+        binding = null;
+        return false;
+    }
+
+    public bool TryResolveDecisionTier(string? tierName, [NotNullWhen(true)] out DecisionTierBinding? binding)
+    {
+        if (!string.IsNullOrWhiteSpace(tierName) && DecisionTiers.TryGetValue(tierName, out binding))
+            return true;
+        if (DecisionTiers.TryGetValue("*", out binding))
+            return true;
+        if (DecisionTiers.TryGetValue("default", out binding))
+            return true;
+        if (DecisionTiers.TryGetValue("default-judge", out binding))
+            return true;
+        binding = null;
+        return false;
     }
 
     public CompactionBindingEntry? ResolveCompaction(string agentName)

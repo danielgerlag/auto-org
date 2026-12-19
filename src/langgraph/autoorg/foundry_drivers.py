@@ -191,8 +191,9 @@ class FoundryJudgeDriver:
         return output, "; ".join(summaries), ms
 
     def evaluate(self, judge_ir: dict[str, Any], evidence_values: list[Any]) -> tuple[dict[str, Any], str, int]:
+        from autoorg_core.bindings import require_decision_tier
         t0 = time.monotonic()
-        tier_cfg = self._tiers[judge_ir["decisionTier"]]
+        tier_cfg = require_decision_tier(self._tiers, judge_ir["decisionTier"])
         deployment = tier_cfg["deployment"]
         evidence_text = "\n---\n".join("" if v is None else str(v) for v in evidence_values)
 

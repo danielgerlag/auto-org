@@ -74,10 +74,12 @@ def build_topology(bundle: dict[str, Any], bindings: dict[str, Any] | None = Non
     for ext, x, y in _place_vertical(externals, 105, 120, 320):
         nodes.append({"id": ext, "label": ext, "kind": "external", "subtitle": "World Stimulus", "x": x, "y": y, "metadata": {"role": "External Source"}})
 
+    from .bindings import resolve_decision_tier, resolve_model_tier
+
     dec_tiers = (cfg.get("judges") or {}).get("decision_tiers") or {}
     jd_items: list[tuple[str, str, str, dict[str, Any]]] = []
     for j in ir.get("judges") or []:
-        dep = (dec_tiers.get(j["decisionTier"]) or {}).get("deployment", j["decisionTier"])
+        dep = (resolve_decision_tier(dec_tiers, j["decisionTier"]) or {}).get("deployment", j["decisionTier"])
         jd_items.append((j["name"], "judge", f"System-1 · {dep}", {"tier": j["decisionTier"], "deployment": dep}))
     for d in ir.get("decisions") or []:
         jd_items.append((d["name"], "decision", f"table({d['hitPolicy']}) -> {d['returnType']}", {"hitPolicy": d["hitPolicy"], "returnType": d["returnType"]}))
@@ -101,7 +103,7 @@ def build_topology(bundle: dict[str, Any], bindings: dict[str, Any] | None = Non
 
     model_tiers = (cfg.get("models") or {}).get("tiers") or {}
     for ag, x, y in _place_vertical(ir.get("agents") or [], 900, 190, 560):
-        mt = model_tiers.get(ag["modelTier"]) or {}
+        mt = resolve_model_tier(model_tiers, ag["modelTier"]) or {}
         dep = f"{mt.get('deployment', ag['modelTier'])} ({mt.get('protocol', 'chat_completions')})"
         nodes.append({
             "id": ag["name"], "label": ag["name"], "kind": "agent", "subtitle": dep,

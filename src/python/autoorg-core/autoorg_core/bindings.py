@@ -28,6 +28,60 @@ def resolve_model_provider(tier_cfg: dict[str, Any] | None) -> str:
     return provider
 
 
+_MODEL_TIER_FALLBACKS = ("*", "default", "default-llm")
+_DECISION_TIER_FALLBACKS = ("*", "default", "default-judge")
+
+
+def resolve_model_tier(
+    model_tiers: dict[str, dict[str, Any]] | None,
+    tier_name: str | None,
+) -> dict[str, Any] | None:
+    """Resolve a model tier by exact name, then '*', 'default', or 'default-llm'."""
+    if not isinstance(model_tiers, dict):
+        return None
+    if tier_name and tier_name in model_tiers:
+        return model_tiers[tier_name]
+    for fb in _MODEL_TIER_FALLBACKS:
+        if fb in model_tiers:
+            return model_tiers[fb]
+    return None
+
+
+def require_model_tier(
+    model_tiers: dict[str, dict[str, Any]] | None,
+    tier_name: str,
+) -> dict[str, Any]:
+    cfg = resolve_model_tier(model_tiers, tier_name)
+    if cfg is None:
+        raise KeyError(f"Missing ModelTier binding for '{tier_name}'.")
+    return cfg
+
+
+def resolve_decision_tier(
+    decision_tiers: dict[str, dict[str, Any]] | None,
+    tier_name: str | None,
+) -> dict[str, Any] | None:
+    """Resolve a decision tier by exact name, then '*', 'default', or 'default-judge'."""
+    if not isinstance(decision_tiers, dict):
+        return None
+    if tier_name and tier_name in decision_tiers:
+        return decision_tiers[tier_name]
+    for fb in _DECISION_TIER_FALLBACKS:
+        if fb in decision_tiers:
+            return decision_tiers[fb]
+    return None
+
+
+def require_decision_tier(
+    decision_tiers: dict[str, dict[str, Any]] | None,
+    tier_name: str,
+) -> dict[str, Any]:
+    cfg = resolve_decision_tier(decision_tiers, tier_name)
+    if cfg is None:
+        raise KeyError(f"Missing DecisionTier binding for '{tier_name}'.")
+    return cfg
+
+
 _ENV_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
 
 
