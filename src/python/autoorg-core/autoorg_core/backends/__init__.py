@@ -86,11 +86,11 @@ def resolve_memory_backend(
     if key == "azure_blob":
         from .azure_storage import AzureBlobMemoryBackend, sanitize_azure_container
         container = str(cfg.get("container") or sanitize_azure_container(f"autoorg-{store_key}"))
-        return AzureBlobMemoryBackend(store_key, kind, str(cfg["connection_string"]), container)
+        return AzureBlobMemoryBackend(store_key, kind, cfg.get("connection_string"), container, cfg=cfg)
     if key == "azure_table":
         from .azure_storage import AzureTableMemoryBackend, sanitize_azure_table
         table = str(cfg.get("table") or sanitize_azure_table(f"AutoOrgMem{store_key}"))
-        return AzureTableMemoryBackend(store_key, kind, str(cfg["connection_string"]), table)
+        return AzureTableMemoryBackend(store_key, kind, cfg.get("connection_string"), table, cfg=cfg)
     if key == "cosmos_kv":
         from .cosmos import CosmosKvMemoryBackend
         return CosmosKvMemoryBackend(store_key, kind, cfg)
@@ -107,7 +107,7 @@ def resolve_actor_store(backend_name: str, cfg: dict[str, Any], base_dir: Path) 
         return PostgresActorStateStore(str(cfg["connection_string"]))
     if key == "azure_table":
         from .azure_storage import AzureTableActorStateStore
-        return AzureTableActorStateStore(str(cfg["connection_string"]), str(cfg.get("table", "AutoOrgActors")))
+        return AzureTableActorStateStore(cfg.get("connection_string"), str(cfg.get("table", "AutoOrgActors")), cfg=cfg)
     if key == "cosmos":
         from .cosmos import CosmosActorStateStore
         return CosmosActorStateStore(cfg)
@@ -125,7 +125,7 @@ def resolve_thread_store(backend_name: str, cfg: dict[str, Any], base_dir: Path,
     if key == "azure_table":
         from .azure_storage import AzureTableThreadStore
         return AzureTableThreadStore(
-            str(cfg["connection_string"]), str(cfg.get("table", "AutoOrgThreads")), ttl_hours=ttl_hours
+            cfg.get("connection_string"), str(cfg.get("table", "AutoOrgThreads")), ttl_hours=ttl_hours, cfg=cfg
         )
     if key == "cosmos":
         from .cosmos import CosmosThreadStore
@@ -143,7 +143,7 @@ def resolve_reminder_store(backend_name: str, cfg: dict[str, Any], base_dir: Pat
         return PostgresReminderStore(str(cfg["connection_string"]))
     if key == "azure_table":
         from .azure_storage import AzureTableReminderStore
-        return AzureTableReminderStore(str(cfg["connection_string"]), str(cfg.get("reminders_table", "AutoOrgReminders")))
+        return AzureTableReminderStore(cfg.get("connection_string"), str(cfg.get("reminders_table", "AutoOrgReminders")), cfg=cfg)
     if key == "cosmos":
         from .cosmos import CosmosReminderStore
         return CosmosReminderStore(cfg)

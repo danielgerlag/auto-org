@@ -5,25 +5,27 @@ using System.Text;
 using System.Text.Json;
 using AutoOrg.Core;
 using AutoOrg.Runtime;
+using Azure.Identity;
 using Microsoft.Azure.Cosmos;
 
 namespace AutoOrg.Persistence.Cosmos;
 
 public static class CosmosPersistence
 {
-    private static readonly ConcurrentDictionary<(string Conn, bool Insecure), CosmosClient> ClientCache = new();
+    private readonly record struct ClientCacheKey(string Mode, string Target, string ManagedIdentityClientId, bool Insecure);
+    private static readonly ConcurrentDictionary<ClientCacheKey, CosmosClient> ClientCache = new();
     public static void Register()
     {
         MemoryBackendFactory.Register("cosmos_kv", (storeName, kind, binding, _, _) =>
         {
-            var (client, db, container) = BuildClient(binding.Options, "autoorg-memories");
-            return new CosmosKvMemoryBackend(storeName, kind, client, db, container);
+            var (client, db, container, usesEntraId) = BuildClient(binding.Options, "autoorg-memories");
+            return new CosmosKvMemoryBackend(storeName, kind, client, db, container, ensureCreated: !usesEntraId);
         });
 
         ActorStateStoreFactory.Register("cosmos", (binding, _) =>
         {
-            var (client, db, container) = BuildClient(binding.Options, "autoorg-actors");
-            return new CosmosActorStateStore(client, db, container);
+            var (client, db, container, usesEntraId) = BuildClient(binding.Options, "autoorg-actors");
+            return new CosmosActorStateStore(client, db, container, ensureCreated: !usesEntraId);
         });
 
         ReminderStoreFactory.Register("cosmos", (binding, _) =>
@@ -35,15 +37,15 @@ public static class CosmosPersistence
                 remOpts["container"] = rc;
             else
                 remOpts.Remove("container");
-            var (client, db, container) = BuildClient(remOpts, "autoorg-reminders");
-            return new CosmosReminderStore(client, db, container);
+            var (client, db, container, usesEntraId) = BuildClient(remOpts, "autoorg-reminders");
+            return new CosmosReminderStore(client, db, container, ensureCreated: !usesEntraId);
         });
 
         AgentThreadStoreFactory.Register("cosmos", (binding, _) =>
         {
-            var (client, db, container) = BuildClient(binding.Options, "autoorg-threads");
+            var (client, db, container, usesEntraId) = BuildClient(binding.Options, "autoorg-threads");
             var ttl = binding.TtlHours is { } h ? TimeSpan.FromHours(h) : (TimeSpan?)null;
-            return new CosmosAgentThreadStore(client, db, container, ttl);
+            return new CosmosAgentThreadStore(client, db, container, ttl, ensureCreated: !usesEntraId);
         });
 
         InboxStoreFactory.Register("cosmos", (binding, _) =>
@@ -55,23 +57,48 @@ public static class CosmosPersistence
                 inboxOpts["container"] = ic;
             else
                 inboxOpts.Remove("container");
-            var (client, db, container) = BuildClient(inboxOpts, "autoorg-inbox");
-            return new DocumentInboxStore(new CosmosInboxDocumentStore(client, db, container));
+            var (client, db, container, usesEntraId) = BuildClient(inboxOpts, "autoorg-inbox");
+            return new DocumentInboxStore(new CosmosInboxDocumentStore(client, db, container, ensureCreated: !usesEntraId));
         });
     }
 
-    internal static (CosmosClient Client, string Database, string Container) BuildClient(
+    internal static (CosmosClient Client, string Database, string Container, bool UsesEntraId) BuildClient(
         IReadOnlyDictionary<string, string>? options,
         string defaultContainer)
     {
         var conn = options is not null && options.TryGetValue("connection_string", out var c) && !string.IsNullOrWhiteSpace(c)
-            ? c
-            : throw new InvalidOperationException("Missing required 'connection_string' option for Cosmos DB backend.");
-        var db = options.GetValueOrDefault("database") ?? "autoorg";
-        var container = options.GetValueOrDefault("container") ?? defaultContainer;
-        var insecure = string.Equals(options.GetValueOrDefault("disable_ssl_verify"), "true", StringComparison.OrdinalIgnoreCase);
+            ? c.Trim()
+            : null;
+        var endpoint = options is not null && options.TryGetValue("endpoint", out var e) && !string.IsNullOrWhiteSpace(e)
+            ? e.Trim()
+            : null;
+        if (conn is null && endpoint is null)
+            throw new InvalidOperationException("Missing required 'connection_string' or 'endpoint' option for Cosmos DB backend.");
+        if (conn is not null && endpoint is not null)
+            throw new InvalidOperationException("Specify either 'connection_string' or 'endpoint' for Cosmos DB backend, not both.");
 
-        var client = ClientCache.GetOrAdd((conn, insecure), key =>
+        var usesEntraId = conn is null;
+        Uri? parsedEndpoint = null;
+        if (usesEntraId && (!Uri.TryCreate(endpoint, UriKind.Absolute, out parsedEndpoint) || parsedEndpoint.Scheme is not ("https" or "http")))
+            throw new InvalidOperationException($"Invalid Cosmos DB 'endpoint' URI: '{endpoint}'.");
+
+        var managedIdentityClientId = options is not null
+            && options.TryGetValue("managed_identity_client_id", out var cid)
+            && !string.IsNullOrWhiteSpace(cid)
+            ? cid.Trim()
+            : "";
+        if (!usesEntraId && managedIdentityClientId.Length > 0)
+            throw new InvalidOperationException("'managed_identity_client_id' cannot be combined with 'connection_string'; use 'endpoint' for Entra ID authentication.");
+
+        var db = options?.GetValueOrDefault("database") ?? "autoorg";
+        var container = options?.GetValueOrDefault("container") ?? defaultContainer;
+        var insecure = string.Equals(options?.GetValueOrDefault("disable_ssl_verify"), "true", StringComparison.OrdinalIgnoreCase);
+
+        var cacheKey = usesEntraId
+            ? new ClientCacheKey("endpoint", parsedEndpoint!.AbsoluteUri, managedIdentityClientId, insecure)
+            : new ClientCacheKey("connection_string", conn!, "", insecure);
+
+        var client = ClientCache.GetOrAdd(cacheKey, key =>
         {
             var clientOpts = new CosmosClientOptions
             {
@@ -85,9 +112,40 @@ public static class CosmosPersistence
                 });
                 clientOpts.LimitToEndpoint = true;
             }
-            return new CosmosClient(key.Conn, clientOpts);
+            if (key.Mode == "endpoint")
+            {
+                var credOpts = new DefaultAzureCredentialOptions();
+                if (!string.IsNullOrEmpty(key.ManagedIdentityClientId))
+                    credOpts.ManagedIdentityClientId = key.ManagedIdentityClientId;
+                return new CosmosClient(key.Target, new DefaultAzureCredential(credOpts), clientOpts);
+            }
+            return new CosmosClient(key.Target, clientOpts);
         });
-        return (client, db, container);
+        return (client, db, container, usesEntraId);
+    }
+
+    internal static Container ResolveContainer(
+        CosmosClient client,
+        string database,
+        string container,
+        bool enableTtl = false,
+        bool ensureCreated = true)
+    {
+        if (!ensureCreated)
+            return client.GetContainer(database, container);
+        try
+        {
+            var db = client.CreateDatabaseIfNotExistsAsync(database).GetAwaiter().GetResult().Database;
+            var props = new ContainerProperties(container, "/pk");
+            if (enableTtl) props.DefaultTimeToLive = -1;
+            return db.CreateContainerIfNotExistsAsync(props).GetAwaiter().GetResult().Container;
+        }
+        catch (CosmosException ex) when (ex.StatusCode == HttpStatusCode.Forbidden)
+        {
+            // Data-plane Entra ID RBAC roles cannot invoke control-plane CreateDatabase/CreateContainer;
+            // fall back to binding directly to the pre-provisioned container.
+            return client.GetContainer(database, container);
+        }
     }
 
     // JSON text responses: the vnext emulator's binary query encoding is not readable by this SDK version.
@@ -116,11 +174,13 @@ public sealed class CosmosKvMemoryBackend : IMemoryStoreBackend
     }
 
     public CosmosKvMemoryBackend(string storeName, MemoryKind kind, CosmosClient client, string database, string container)
+        : this(storeName, kind, client, database, container, ensureCreated: true) { }
+
+    internal CosmosKvMemoryBackend(string storeName, MemoryKind kind, CosmosClient client, string database, string container, bool ensureCreated)
     {
         StoreName = storeName;
         Kind = kind;
-        var db = client.CreateDatabaseIfNotExistsAsync(database).GetAwaiter().GetResult().Database;
-        _container = db.CreateContainerIfNotExistsAsync(new ContainerProperties(container, "/pk")).GetAwaiter().GetResult().Container;
+        _container = CosmosPersistence.ResolveContainer(client, database, container, ensureCreated: ensureCreated);
     }
 
     public IReadOnlyList<string> ReadAll()
@@ -266,9 +326,11 @@ public sealed class CosmosActorStateStore : IActorStateStore
     }
 
     public CosmosActorStateStore(CosmosClient client, string database, string container = "autoorg-actors")
+        : this(client, database, container, ensureCreated: true) { }
+
+    internal CosmosActorStateStore(CosmosClient client, string database, string container, bool ensureCreated)
     {
-        var db = client.CreateDatabaseIfNotExistsAsync(database).GetAwaiter().GetResult().Database;
-        _container = db.CreateContainerIfNotExistsAsync(new ContainerProperties(container, "/pk")).GetAwaiter().GetResult().Container;
+        _container = CosmosPersistence.ResolveContainer(client, database, container, ensureCreated: ensureCreated);
         _leases = new ConditionalBatchLeases(new CosmosBatchLeaseRecords(_container));
     }
 
@@ -522,11 +584,12 @@ public sealed class CosmosAgentThreadStore : IAgentThreadStore
     }
 
     public CosmosAgentThreadStore(CosmosClient client, string database, string container = "autoorg-threads", TimeSpan? ttl = null)
+        : this(client, database, container, ttl, ensureCreated: true) { }
+
+    internal CosmosAgentThreadStore(CosmosClient client, string database, string container, TimeSpan? ttl, bool ensureCreated)
     {
         _ttl = ttl;
-        var db = client.CreateDatabaseIfNotExistsAsync(database).GetAwaiter().GetResult().Database;
-        var props = new ContainerProperties(container, "/pk") { DefaultTimeToLive = -1 };
-        _container = db.CreateContainerIfNotExistsAsync(props).GetAwaiter().GetResult().Container;
+        _container = CosmosPersistence.ResolveContainer(client, database, container, enableTtl: true, ensureCreated: ensureCreated);
     }
 
     public async Task<JsonElement?> LoadAsync(string agentName, string threadKey, CancellationToken ct = default)
@@ -620,9 +683,11 @@ public sealed class CosmosReminderStore : IReminderStore
     public TimeSpan SafetyReconcileInterval => TimeSpan.FromSeconds(2);
 
     public CosmosReminderStore(CosmosClient client, string databaseName, string containerName = "autoorg-reminders")
+        : this(client, databaseName, containerName, ensureCreated: true) { }
+
+    internal CosmosReminderStore(CosmosClient client, string databaseName, string containerName, bool ensureCreated)
     {
-        var db = client.CreateDatabaseIfNotExistsAsync(databaseName).GetAwaiter().GetResult().Database;
-        _container = db.CreateContainerIfNotExistsAsync(new ContainerProperties(containerName, "/pk")).GetAwaiter().GetResult().Container;
+        _container = CosmosPersistence.ResolveContainer(client, databaseName, containerName, ensureCreated: ensureCreated);
     }
 
     private static string DocId(string key, string reminderName)
@@ -767,9 +832,11 @@ public sealed class CosmosInboxDocumentStore : IInboxDocumentStore
     private readonly Container _container;
 
     public CosmosInboxDocumentStore(CosmosClient client, string database, string container)
+        : this(client, database, container, ensureCreated: true) { }
+
+    internal CosmosInboxDocumentStore(CosmosClient client, string database, string container, bool ensureCreated)
     {
-        var db = client.CreateDatabaseIfNotExistsAsync(database).GetAwaiter().GetResult().Database;
-        _container = db.CreateContainerIfNotExistsAsync(new ContainerProperties(container, "/pk")).GetAwaiter().GetResult().Container;
+        _container = CosmosPersistence.ResolveContainer(client, database, container, ensureCreated: ensureCreated);
     }
 
     private static MemoryStream ToStream(string pk, string id, IReadOnlyDictionary<string, object?> fields)

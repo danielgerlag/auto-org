@@ -216,7 +216,7 @@ The Dockerfile `HEALTHCHECK` runs that command, so Compose uses it unless a serv
 
 Sandbox backends in the chiseled image (powered by the official `Docker.DotNet` and `KubernetesClient` SDKs bundled via `AutoOrg.Sandbox.Docker` and `AutoOrg.Sandbox.Kubernetes`):
 
-- **`docker`:** Connects directly to the Docker Engine API over `/var/run/docker.sock` (mount `-v /var/run/docker.sock:/var/run/docker.sock` or set `DOCKER_HOST` / `[sandboxes].docker_host`); no `docker` CLI is needed.
+- **`docker`:** Connects directly to the Docker Engine API over `/var/run/docker.sock` (mount `-v /var/run/docker.sock:/var/run/docker.sock`) or a remote Docker host (`DOCKER_HOST` / `[sandboxes].docker_host` with `https://` / `tcp://` + `docker_tls_verify`, `docker_cert_path`, or explicit CA/client PEM paths); no `docker` CLI is needed.
 - **`k8s_agent_sandbox`:** Calls the Kubernetes API directly using the pod's mounted ServiceAccount (or `kubeconfig` / `kube_api_server` / `api_endpoint`) with WebSocket Pod exec; no `kubectl` is needed.
 - **`local_dir`:** File tools work without a shell, while `sandbox_exec` is local-development only (returns an explicit error because `/bin/sh` is intentionally omitted from the chiseled image). See [Portable Agent Sandboxes](/sandboxes).
 

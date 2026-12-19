@@ -6,8 +6,9 @@ import hashlib
 import json
 import re
 import time
+from urllib.parse import urlparse
 import uuid
-from typing import Any, Callable
+from typing import Any, Callable, Mapping
 
 from ..actor_store import (
     ActorLeaseLostError, ActorStateStore, ConditionalBatchClaims, LeaseLock, PersistedActorEntry,
@@ -15,6 +16,176 @@ from ..actor_store import (
 )
 from ..memory_backends import MemoryBackendBase
 from ..thread_store import ThreadStore
+
+
+_ACCOUNT_NAME_RE = re.compile(r"^[a-z0-9]{3,24}$")
+
+
+def _opt(cfg: Mapping[str, Any] | None, key: str) -> str | None:
+    if not cfg:
+        return None
+    raw = cfg.get(key)
+    if raw is None:
+        return None
+    val = str(raw).strip()
+    return val or None
+
+
+def _parse_http_url(raw: str, key: str, context: str) -> str:
+    parsed = urlparse(raw)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise ValueError(f"Invalid '{key}' URI '{raw}' for {context} backend: expected an absolute http/https URL.")
+    return raw
+
+
+def _resolve_azure_endpoint(
+    cfg: Mapping[str, Any] | None,
+    service_endpoint_key: str,
+    service_subdomain: str,
+    service_label: str,
+    context: str,
+) -> str:
+    specific = _opt(cfg, service_endpoint_key)
+    if specific is not None:
+        return _parse_http_url(specific, service_endpoint_key, context)
+    account_url = _opt(cfg, "account_url")
+    if account_url is not None:
+        return _parse_http_url(account_url, "account_url", context)
+    account_name = _opt(cfg, "account_name")
+    if account_name is not None:
+        normalized = account_name.lower()
+        if not _ACCOUNT_NAME_RE.match(normalized):
+            raise ValueError(
+                f"Invalid 'account_name' value '{account_name}' for {context} backend: "
+                "expected 3-24 lowercase alphanumeric characters."
+            )
+        return f"https://{normalized}.{service_subdomain}.core.windows.net"
+    raise ValueError(
+        f"Missing {service_label} configuration for {context} backend: specify 'connection_string', or "
+        f"'{service_endpoint_key}' / 'account_url' / 'account_name' for Entra ID (DefaultAzureCredential) authentication."
+    )
+
+
+def resolve_azure_table_endpoint(cfg: Mapping[str, Any] | None, context: str = "azure_table") -> str:
+    return _resolve_azure_endpoint(cfg, "table_endpoint", "table", "Azure Table Storage", context)
+
+
+def resolve_azure_blob_endpoint(cfg: Mapping[str, Any] | None, context: str = "azure_blob") -> str:
+    return _resolve_azure_endpoint(cfg, "blob_endpoint", "blob", "Azure Blob Storage", context)
+
+
+def _get_managed_identity_client_id(
+    cfg: Mapping[str, Any] | None = None,
+    managed_identity_client_id: str | None = None,
+) -> str | None:
+    if managed_identity_client_id is not None and str(managed_identity_client_id).strip():
+        return str(managed_identity_client_id).strip()
+    return _opt(cfg, "managed_identity_client_id") or _opt(cfg, "azure_managed_identity_client_id")
+
+
+def build_azure_credential(
+    cfg: Mapping[str, Any] | None = None,
+    *,
+    managed_identity_client_id: str | None = None,
+) -> Any:
+    try:
+        from azure.identity import DefaultAzureCredential  # type: ignore[import-not-found]
+    except ImportError as exc:
+        raise ImportError(
+            "Azure Entra ID authentication requires azure-identity: pip install 'autoorg-langgraph[azure]'"
+        ) from exc
+    client_id = _get_managed_identity_client_id(cfg, managed_identity_client_id)
+    if client_id:
+        return DefaultAzureCredential(managed_identity_client_id=client_id)
+    return DefaultAzureCredential()
+
+
+def _merge_cfg(
+    connection_string: str | None,
+    *,
+    account_url: str | None = None,
+    endpoint_key: str,
+    endpoint_val: str | None = None,
+    account_name: str | None = None,
+    managed_identity_client_id: str | None = None,
+    cfg: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    merged: dict[str, Any] = dict(cfg) if cfg else {}
+    if connection_string is not None and str(connection_string).strip():
+        merged["connection_string"] = str(connection_string).strip()
+    if endpoint_val is not None and str(endpoint_val).strip():
+        merged[endpoint_key] = str(endpoint_val).strip()
+    if account_url is not None and str(account_url).strip():
+        merged["account_url"] = str(account_url).strip()
+    if account_name is not None and str(account_name).strip():
+        merged["account_name"] = str(account_name).strip()
+    if managed_identity_client_id is not None and str(managed_identity_client_id).strip():
+        merged["managed_identity_client_id"] = str(managed_identity_client_id).strip()
+    return merged
+
+
+def create_blob_service_client(
+    connection_string: str | None = None,
+    *,
+    account_url: str | None = None,
+    blob_endpoint: str | None = None,
+    account_name: str | None = None,
+    managed_identity_client_id: str | None = None,
+    credential: Any = None,
+    cfg: Mapping[str, Any] | None = None,
+    context: str = "azure_blob",
+) -> Any:
+    try:
+        from azure.storage.blob import BlobServiceClient  # type: ignore[import-not-found]
+    except ImportError as exc:
+        raise ImportError("Azure Blob backend requires [azure] extra: pip install 'autoorg-langgraph[azure]'") from exc
+    merged = _merge_cfg(
+        connection_string,
+        account_url=account_url,
+        endpoint_key="blob_endpoint",
+        endpoint_val=blob_endpoint,
+        account_name=account_name,
+        managed_identity_client_id=managed_identity_client_id,
+        cfg=cfg,
+    )
+    conn = _opt(merged, "connection_string")
+    if conn is not None:
+        return BlobServiceClient.from_connection_string(conn)
+    endpoint = resolve_azure_blob_endpoint(merged, context=context)
+    cred = credential if credential is not None else build_azure_credential(merged)
+    return BlobServiceClient(account_url=endpoint, credential=cred)
+
+
+def create_table_service_client(
+    connection_string: str | None = None,
+    *,
+    account_url: str | None = None,
+    table_endpoint: str | None = None,
+    account_name: str | None = None,
+    managed_identity_client_id: str | None = None,
+    credential: Any = None,
+    cfg: Mapping[str, Any] | None = None,
+    context: str = "azure_table",
+) -> Any:
+    try:
+        from azure.data.tables import TableServiceClient  # type: ignore[import-not-found]
+    except ImportError as exc:
+        raise ImportError("Azure Table backend requires [azure] extra: pip install 'autoorg-langgraph[azure]'") from exc
+    merged = _merge_cfg(
+        connection_string,
+        account_url=account_url,
+        endpoint_key="table_endpoint",
+        endpoint_val=table_endpoint,
+        account_name=account_name,
+        managed_identity_client_id=managed_identity_client_id,
+        cfg=cfg,
+    )
+    conn = _opt(merged, "connection_string")
+    if conn is not None:
+        return TableServiceClient.from_connection_string(conn)
+    endpoint = resolve_azure_table_endpoint(merged, context=context)
+    cred = credential if credential is not None else build_azure_credential(merged)
+    return TableServiceClient(endpoint=endpoint, credential=cred)
 
 
 def encode_azure_key(s: str) -> str:
@@ -40,15 +211,33 @@ def sanitize_azure_table(raw: str) -> str:
 
 class AzureBlobMemoryBackend(MemoryBackendBase):
     capabilities = {**MemoryBackendBase.capabilities, "durability": "blob"}
-    def __init__(self, store_name: str, kind: str, connection_string: str, container_name: str) -> None:
-        try:
-            from azure.storage.blob import BlobServiceClient  # type: ignore[import-not-found]
-        except ImportError as exc:
-            raise ImportError("Azure Blob backend requires [azure] extra: pip install 'autoorg-langgraph[azure]'") from exc
+    def __init__(
+        self,
+        store_name: str,
+        kind: str,
+        connection_string: str | None = None,
+        container_name: str = "autoorg-store",
+        *,
+        account_url: str | None = None,
+        blob_endpoint: str | None = None,
+        account_name: str | None = None,
+        managed_identity_client_id: str | None = None,
+        credential: Any = None,
+        cfg: Mapping[str, Any] | None = None,
+    ) -> None:
         self.store_name = store_name
         self.kind = kind
         self._prefix = "stores/" + hashlib.sha256(store_name.encode("utf-8")).hexdigest() + "/"
-        svc = BlobServiceClient.from_connection_string(connection_string)
+        svc = create_blob_service_client(
+            connection_string,
+            account_url=account_url,
+            blob_endpoint=blob_endpoint,
+            account_name=account_name,
+            managed_identity_client_id=managed_identity_client_id,
+            credential=credential,
+            cfg=cfg,
+            context="azure_blob",
+        )
         self._container = svc.get_container_client(container_name)
         from azure.core.exceptions import ResourceExistsError
         try:
@@ -149,15 +338,33 @@ class AzureBlobMemoryBackend(MemoryBackendBase):
 
 class AzureTableMemoryBackend(MemoryBackendBase):
     capabilities = {**MemoryBackendBase.capabilities, "durability": "entity"}
-    def __init__(self, store_name: str, kind: str, connection_string: str, table_name: str) -> None:
-        try:
-            from azure.data.tables import TableServiceClient  # type: ignore[import-not-found]
-        except ImportError as exc:
-            raise ImportError("Azure Table backend requires [azure] extra: pip install 'autoorg-langgraph[azure]'") from exc
+    def __init__(
+        self,
+        store_name: str,
+        kind: str,
+        connection_string: str | None = None,
+        table_name: str = "AutoOrgMem",
+        *,
+        account_url: str | None = None,
+        table_endpoint: str | None = None,
+        account_name: str | None = None,
+        managed_identity_client_id: str | None = None,
+        credential: Any = None,
+        cfg: Mapping[str, Any] | None = None,
+    ) -> None:
         self.store_name = store_name
         self.kind = kind
         self._pk = encode_azure_key(store_name)
-        svc = TableServiceClient.from_connection_string(connection_string)
+        svc = create_table_service_client(
+            connection_string,
+            account_url=account_url,
+            table_endpoint=table_endpoint,
+            account_name=account_name,
+            managed_identity_client_id=managed_identity_client_id,
+            credential=credential,
+            cfg=cfg,
+            context="azure_table",
+        )
         self._table = svc.create_table_if_not_exists(table_name)
         self.backend_description = f"azure_table ({table_name})"
 
@@ -254,12 +461,28 @@ class AzureTableActorStateStore(ConditionalBatchClaims, ActorStateStore):
                     "turn_coordination": "lease-lock"}
     lock_ttl_sec = 30.0
     lock_wait_sec = 120.0
-    def __init__(self, connection_string: str, table_name: str = "AutoOrgActors") -> None:
-        try:
-            from azure.data.tables import TableServiceClient  # type: ignore[import-not-found]
-        except ImportError as exc:
-            raise ImportError("Azure Table actor store requires [azure] extra: pip install 'autoorg-langgraph[azure]'") from exc
-        svc = TableServiceClient.from_connection_string(connection_string)
+    def __init__(
+        self,
+        connection_string: str | None = None,
+        table_name: str = "AutoOrgActors",
+        *,
+        account_url: str | None = None,
+        table_endpoint: str | None = None,
+        account_name: str | None = None,
+        managed_identity_client_id: str | None = None,
+        credential: Any = None,
+        cfg: Mapping[str, Any] | None = None,
+    ) -> None:
+        svc = create_table_service_client(
+            connection_string,
+            account_url=account_url,
+            table_endpoint=table_endpoint,
+            account_name=account_name,
+            managed_identity_client_id=managed_identity_client_id,
+            credential=credential,
+            cfg=cfg,
+            context="actors.azure_table",
+        )
         self._table = svc.create_table_if_not_exists(table_name)
 
     def load_all(self) -> list[PersistedActorEntry]:
@@ -485,13 +708,30 @@ class AzureTableActorStateStore(ConditionalBatchClaims, ActorStateStore):
 
 class AzureTableThreadStore(ThreadStore):
     capabilities = {**ThreadStore.capabilities, "durability": "entity"}
-    def __init__(self, connection_string: str, table_name: str = "AutoOrgThreads", ttl_hours: float | None = None) -> None:
-        try:
-            from azure.data.tables import TableServiceClient  # type: ignore[import-not-found]
-        except ImportError as exc:
-            raise ImportError("Azure Table thread store requires [azure] extra: pip install 'autoorg-langgraph[azure]'") from exc
+    def __init__(
+        self,
+        connection_string: str | None = None,
+        table_name: str = "AutoOrgThreads",
+        ttl_hours: float | None = None,
+        *,
+        account_url: str | None = None,
+        table_endpoint: str | None = None,
+        account_name: str | None = None,
+        managed_identity_client_id: str | None = None,
+        credential: Any = None,
+        cfg: Mapping[str, Any] | None = None,
+    ) -> None:
         self._ttl = timedelta(hours=ttl_hours) if ttl_hours else None
-        svc = TableServiceClient.from_connection_string(connection_string)
+        svc = create_table_service_client(
+            connection_string,
+            account_url=account_url,
+            table_endpoint=table_endpoint,
+            account_name=account_name,
+            managed_identity_client_id=managed_identity_client_id,
+            credential=credential,
+            cfg=cfg,
+            context="threads.azure_table",
+        )
         self._table = svc.create_table_if_not_exists(table_name)
         self.backend_description = f"azure_table ({table_name})"
 
@@ -542,16 +782,37 @@ class AzureTableReminderStore:
     safety_reconcile_sec: float | None = 2.0
     lease_sec: float = 60.0
 
-    def __init__(self, connection_string: str, table_name: str = "AutoOrgReminders") -> None:
+    def __init__(
+        self,
+        connection_string: str | None = None,
+        table_name: str = "AutoOrgReminders",
+        *,
+        account_url: str | None = None,
+        table_endpoint: str | None = None,
+        account_name: str | None = None,
+        managed_identity_client_id: str | None = None,
+        credential: Any = None,
+        cfg: Mapping[str, Any] | None = None,
+    ) -> None:
         try:
-            from azure.data.tables import EdmType, TableClient  # type: ignore[import-not-found]
+            from azure.data.tables import EdmType  # type: ignore[import-not-found]
             from azure.core import MatchConditions  # type: ignore[import-not-found]
         except ImportError as exc:
             raise ImportError("Azure Table backend requires [azure] extra: pip install 'autoorg-langgraph[azure]'") from exc
         import threading
         self._edm_int64 = EdmType.INT64
         self._match_conditions = MatchConditions
-        self._table = TableClient.from_connection_string(connection_string, table_name=table_name)
+        svc = create_table_service_client(
+            connection_string,
+            account_url=account_url,
+            table_endpoint=table_endpoint,
+            account_name=account_name,
+            managed_identity_client_id=managed_identity_client_id,
+            credential=credential,
+            cfg=cfg,
+            context="reminders.azure_table",
+        )
+        self._table = svc.get_table_client(table_name)
         try:
             self._table.create_table()
         except Exception:
@@ -718,12 +979,29 @@ class AzureTableInboxDocumentStore:
 
     _CHUNK = 30_000
 
-    def __init__(self, connection_string: str, table_name: str = "AutoOrgInbox") -> None:
-        try:
-            from azure.data.tables import TableClient  # type: ignore[import-not-found]
-        except ImportError as exc:
-            raise ImportError("Azure Table backend requires [azure] extra: pip install 'autoorg-langgraph[azure]'") from exc
-        self._table = TableClient.from_connection_string(connection_string, table_name=table_name)
+    def __init__(
+        self,
+        connection_string: str | None = None,
+        table_name: str = "AutoOrgInbox",
+        *,
+        account_url: str | None = None,
+        table_endpoint: str | None = None,
+        account_name: str | None = None,
+        managed_identity_client_id: str | None = None,
+        credential: Any = None,
+        cfg: Mapping[str, Any] | None = None,
+    ) -> None:
+        svc = create_table_service_client(
+            connection_string,
+            account_url=account_url,
+            table_endpoint=table_endpoint,
+            account_name=account_name,
+            managed_identity_client_id=managed_identity_client_id,
+            credential=credential,
+            cfg=cfg,
+            context="inbox.azure_table",
+        )
+        self._table = svc.get_table_client(table_name)
         try:
             self._table.create_table()
         except Exception:
@@ -848,4 +1126,6 @@ class AzureTableInboxDocumentStore:
 def azure_table_inbox_store(cfg: dict[str, Any]) -> Any:
     """The `[actors] backend = "azure_table"` inbox store (`inbox_table`, default `AutoOrgInbox`)."""
     from ..inbox_documents import DocumentInboxStore
-    return DocumentInboxStore(AzureTableInboxDocumentStore(str(cfg["connection_string"]), str(cfg.get("inbox_table", "AutoOrgInbox"))))
+    return DocumentInboxStore(
+        AzureTableInboxDocumentStore(cfg.get("connection_string"), str(cfg.get("inbox_table", "AutoOrgInbox")), cfg=cfg)
+    )

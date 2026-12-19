@@ -71,18 +71,21 @@ Connect directly to PostgreSQL without a transaction-mode pooler (such as PgBoun
 
 ## Portable Agent Sandboxes (`kubernetes-sigs/agent-sandbox`)
 
-Enable `sandboxes.enabled=true` in the Helm chart to provision a `SandboxTemplate`, a pre-warmed `SandboxWarmPool` (supporting gVisor or Kata via `sandboxes.runtimeClassName`), and least-privilege RBAC for `SandboxClaim`:
+Enable `sandboxes.enabled=true` in the Helm chart to provision a `SandboxTemplate`, a pre-warmed `SandboxWarmPool` (named `sandboxes.warmPoolName` when set, otherwise `sandboxes.templateName` so it matches `SandboxClaim.spec.warmPoolRef.name` out of the box; supports gVisor or Kata via `sandboxes.runtimeClassName`), and least-privilege RBAC for `SandboxClaim`:
 
 ```yaml
 sandboxes:
   enabled: true
   templateName: aorg-agent-sandbox
+  # warmPoolName: ""                 # optional; defaults to templateName
   image: python:3.12-slim
   runtimeClassName: gvisor
   warmPoolReplicas: 3
 ```
 
-Then set `[sandboxes] backend = "k8s_agent_sandbox"` in your bindings. `aorg-server` (via `AutoOrg.Sandbox.Kubernetes` / `KubernetesClient`) and Python hosts (via `autoorg-core[kubernetes]`) call the Kubernetes API directly using the pod's ServiceAccount and execute Pod commands over the Kubernetes WebSocket exec API, so no `kubectl` binary is needed inside the chiseled container image. See [Portable Agent Sandboxes](/sandboxes) for profile, egress proxy, and workload identity settings.
+When `sandboxes.enabled=true`, the chart enables `automountServiceAccountToken: true` on the `aorg-server` pod and binds the `agent-sandbox-claimer` Role to the pod's ServiceAccount (`aorg.serviceAccountName`, overridable via `sandboxes.serviceAccountName`).
+
+Then set `[sandboxes] backend = "k8s_agent_sandbox"` in your bindings (with optional `template` / `warm_pool` if you override the chart defaults). `aorg-server` (via `AutoOrg.Sandbox.Kubernetes` / `KubernetesClient`) and Python hosts (via `autoorg-core[kubernetes]`) call the Kubernetes API directly using the pod's ServiceAccount and execute Pod commands over the Kubernetes WebSocket exec API, so no `kubectl` binary is needed inside the chiseled container image. See [Portable Agent Sandboxes](/sandboxes) for profile, egress proxy, and workload identity settings.
 
 ## Secrets and models
 

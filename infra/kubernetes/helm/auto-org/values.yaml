@@ -183,6 +183,9 @@ livenessProbe:
 sandboxes:
   enabled: false
   templateName: aorg-agent-sandbox
+  # Optional SandboxWarmPool name override. Defaults to sandboxes.templateName so
+  # SandboxClaim.spec.warmPoolRef.name matches out of the box without extra [sandboxes] config.
+  warmPoolName: ""
   image: python:3.12-slim
   # Optional kernel isolation runtime class (e.g. gvisor or kata).
   runtimeClassName: ""
@@ -191,7 +194,9 @@ sandboxes:
   runAsUser: 1000
   runAsGroup: 1000
   fsGroup: 1000
-  serviceAccountName: default
+  # Optional ServiceAccount name override for the agent-sandbox-claimer RoleBinding.
+  # Defaults to the chart's pod ServiceAccount (aorg.serviceAccountName).
+  serviceAccountName: ""
   # Fixed port for the in-cluster SandboxEgressProxy Service (matches [sandboxes].proxy_port).
   egressProxyPort: 18080
   # Default-deny egress NetworkPolicy for sandbox pods (allows DNS + aorg-server egress proxy only).

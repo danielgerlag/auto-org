@@ -4,64 +4,18 @@ Description: aorg-server on ECS Fargate behind an ALB, with RDS PostgreSQL 16. C
 Metadata:
   AWS::CloudFormation::Interface:
     ParameterGroups:
-      - Label:
-          default: Application
-        Parameters:
-          - ImageUri
-          - StateStore
-          - BootstrapImageUri
-          - OrgSource
-          - OrgSourceUrl
-          - OrgKind
-          - ProofPolicy
-          - MockTools
-          - LogLevel
-          - OrgBucketName
-          - ModelProvider
-          - ModelId
-          - FoundryEndpoint
-          - AzureTenantId
-          - AzureClientId
-          - AzureClientSecret
-          - BedrockApiKey
-          - BedrockApiKeyRevision
-          - ToolSinkImageUri
-          - SpecPath
-          - BindingsPath
-          - EnableBedrock
-      - Label:
-          default: Network, database, and size
-        Parameters:
-          - DesiredCount
-          - TaskCpu
-          - TaskMemory
-          - AllowedCidr
-          - CertificateArn
-          - AlbIdleTimeout
-          - CpuArchitecture
-          - ClusterMode
-          - OrleansProvider
-          - RedisNodeType
-          - EnableAdminPort
-          - TaskNetwork
-          - DbInstanceClass
-          - DbMaxPoolSize
-          - DbName
-          - DbMasterUsername
-          - DbDeletionProtection
-          - NamespaceName
-          - ProjectTag
+      - Label: {default: Application}
+        Parameters: [ImageUri, StateStore, BootstrapImageUri, OrgSource, OrgSourceUrl, OrgKind, ProofPolicy, MockTools, LogLevel, OrgBucketName, ModelProvider, ModelId, FoundryEndpoint, AzureTenantId, AzureClientId, AzureClientSecret, BedrockApiKey, BedrockApiKeyRevision, ToolSinkImageUri, SpecPath, BindingsPath, EnableBedrock]
+      - Label: {default: Sandboxes and files}
+        Parameters: [FilesBucketName, SandboxBackend, SandboxApiUrl, SandboxApiKey, SandboxWorkspaceArchive, SandboxK8sNamespace, SandboxK8sTemplate]
+      - Label: {default: Network, database, and size}
+        Parameters: [DesiredCount, TaskCpu, TaskMemory, AllowedCidr, CertificateArn, AlbIdleTimeout, CpuArchitecture, ClusterMode, OrleansProvider, RedisNodeType, EnableAdminPort, TaskNetwork, DbInstanceClass, DbMaxPoolSize, DbName, DbMasterUsername, DbDeletionProtection, NamespaceName, ProjectTag]
     ParameterLabels:
-      ImageUri:
-        default: aorg-server image
-      OrgSourceUrl:
-        default: Org URL (.aorg or .orgir.json)
-      ModelProvider:
-        default: Model provider
-      AzureClientSecret:
-        default: Azure client secret
-      AlbIdleTimeout:
-        default: ALB idle timeout (seconds)
+      ImageUri: {default: aorg-server image}
+      OrgSourceUrl: {default: Org URL (.aorg or .orgir.json)}
+      ModelProvider: {default: Model provider}
+      AzureClientSecret: {default: Azure client secret}
+      AlbIdleTimeout: {default: ALB idle timeout (seconds)}
 
 Parameters:
   ImageUri:
@@ -264,6 +218,41 @@ Parameters:
     Type: String
     Default: ''
     Description: Revision tag for BedrockApiKey rotation.
+  FilesBucketName:
+    Type: String
+    Default: ''
+    AllowedPattern: '^$|^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$'
+    Description: S3 bucket for [files] (backend=s3).
+  SandboxBackend:
+    Type: String
+    Default: none
+    AllowedValues: [none, e2b, daytona, k8s_agent_sandbox, local_dir]
+    Description: Agent sandbox backend.
+  SandboxApiUrl:
+    Type: String
+    Default: ''
+    AllowedPattern: '^$|^https?://[^\s''"\\]+$'
+    Description: Sandbox API URL (e2b/daytona api_url or k8s_agent_sandbox api_endpoint).
+  SandboxApiKey:
+    Type: String
+    NoEcho: true
+    Default: ''
+    Description: Sandbox API key or k8s bearer token (SANDBOX_API_KEY).
+  SandboxWorkspaceArchive:
+    Type: String
+    Default: none
+    AllowedValues: [none, filestore]
+    Description: Sandbox workspace archive mode (filestore needs FilesBucketName).
+  SandboxK8sNamespace:
+    Type: String
+    Default: ''
+    AllowedPattern: '^[a-z0-9-]*$'
+    Description: k8s_agent_sandbox namespace.
+  SandboxK8sTemplate:
+    Type: String
+    Default: ''
+    AllowedPattern: '^[a-z0-9.-]*$'
+    Description: k8s_agent_sandbox SandboxTemplate name.
 
 Mappings:
   Orleans:
@@ -317,6 +306,11 @@ Rules:
     Assertions:
       - Assert: !Not [!Equals [!Ref OrgSourceUrl, '']]
         AssertDescription: OrleansProvider requires appliance mode (set OrgSourceUrl or OrgSource=image).
+  SandboxArchiveNeedsFilesBucket:
+    RuleCondition: !Equals [!Ref SandboxWorkspaceArchive, filestore]
+    Assertions:
+      - Assert: !Not [!Equals [!Ref FilesBucketName, '']]
+        AssertDescription: SandboxWorkspaceArchive=filestore requires FilesBucketName.
 
 Conditions:
   AdminPort: !Equals [!Ref EnableAdminPort, 'true']
@@ -326,240 +320,110 @@ Conditions:
   PrivateTasks: !Or [!Condition UseNat, !Condition UseEndpoints]
   UseEfs: !Equals [!Ref StateStore, efs]
   HasSink: !Not [!Equals [!Ref ToolSinkImageUri, '']]
-  UseBedrock: !Or
-    - !Equals [!Ref EnableBedrock, 'true']
-    - !Equals [!Ref ModelProvider, bedrock]
+  UseBedrock: !Or [!Equals [!Ref EnableBedrock, 'true'], !Equals [!Ref ModelProvider, bedrock]]
   EndpointsBedrock: !And [!Condition UseEndpoints, !Condition UseBedrock]
   ProtectDb: !Equals [!Ref DbDeletionProtection, 'true']
   UseImageOrg: !Equals [!Ref OrgSource, image]
   UseLaunchOrg: !Not [!Condition UseImageOrg]
-  ApiMode: !And
-    - !Condition UseLaunchOrg
-    - !Equals [!Ref OrgSourceUrl, '']
-  UseEfsApiRegistry: !And
-    - !Condition ApiMode
-    - !Condition UseEfs
-  UseBundle: !And
-    - !Condition UseLaunchOrg
-    - !Not [!Condition ApiMode]
-    - !Equals [!Ref OrgKind, orgir]
+  ApiMode: !And [!Condition UseLaunchOrg, !Equals [!Ref OrgSourceUrl, '']]
+  UseEfsApiRegistry: !And [!Condition ApiMode, !Condition UseEfs]
+  UseBundle: !And [!Condition UseLaunchOrg, !Not [!Condition ApiMode], !Equals [!Ref OrgKind, orgir]]
   HasOrgBucket: !Not [!Equals [!Ref OrgBucketName, '']]
-  NeedTaskRole: !Or
-    - !Condition UseBedrock
-    - !Condition HasOrgBucket
+  HasFilesBucket: !Not [!Equals [!Ref FilesBucketName, '']]
+  UseSandboxes: !Not [!Equals [!Ref SandboxBackend, none]]
+  InjectSandboxKey: !And [!Condition UseSandboxes, !Not [!Equals [!Ref SandboxApiKey, '']]]
+  NeedTaskRole: !Or [!Condition UseBedrock, !Condition HasOrgBucket, !Condition HasFilesBucket]
   FoundryProvider: !Equals [!Ref ModelProvider, foundry]
   UseOrleans: !Not [!Equals [!Ref OrleansProvider, none]]
   OrleansPostgres: !Equals [!Ref OrleansProvider, postgres]
   OrleansRedis: !Equals [!Ref OrleansProvider, redis]
-  InjectAzureSecret: !And
-    - !Condition FoundryProvider
-    - !Not [!Equals [!Ref AzureClientSecret, '']]
+  InjectAzureSecret: !And [!Condition FoundryProvider, !Not [!Equals [!Ref AzureClientSecret, '']]]
   InjectBedrockKey: !Not [!Equals [!Ref BedrockApiKey, '']]
 
 Resources:
   Vpc:
     Type: AWS::EC2::VPC
-    Properties:
-      CidrBlock: 10.40.0.0/16
-      EnableDnsHostnames: true
-      EnableDnsSupport: true
-      Tags:
-        - Key: project
-          Value: !Ref ProjectTag
-        - Key: Name
-          Value: aorg-vpc
+    Properties: {CidrBlock: 10.40.0.0/16, EnableDnsHostnames: true, EnableDnsSupport: true, Tags: [{Key: project, Value: !Ref ProjectTag}, {Key: Name, Value: aorg-vpc}]}
   Igw:
     Type: AWS::EC2::InternetGateway
-    Properties:
-      Tags:
-        - Key: project
-          Value: !Ref ProjectTag
+    Properties: {Tags: [{Key: project, Value: !Ref ProjectTag}]}
   IgwAttach:
     Type: AWS::EC2::VPCGatewayAttachment
-    Properties:
-      VpcId: !Ref Vpc
-      InternetGatewayId: !Ref Igw
+    Properties: {VpcId: !Ref Vpc, InternetGatewayId: !Ref Igw}
   PublicA:
     Type: AWS::EC2::Subnet
-    Properties:
-      VpcId: !Ref Vpc
-      CidrBlock: 10.40.0.0/24
-      AvailabilityZone: !Select [0, !GetAZs '']
-      Tags:
-        - Key: project
-          Value: !Ref ProjectTag
-        - Key: Name
-          Value: aorg-public-a
+    Properties: {VpcId: !Ref Vpc, CidrBlock: 10.40.0.0/24, AvailabilityZone: !Select [0, !GetAZs ''], Tags: [{Key: project, Value: !Ref ProjectTag}, {Key: Name, Value: aorg-public-a}]}
   PublicB:
     Type: AWS::EC2::Subnet
-    Properties:
-      VpcId: !Ref Vpc
-      CidrBlock: 10.40.1.0/24
-      AvailabilityZone: !Select [1, !GetAZs '']
-      Tags:
-        - Key: project
-          Value: !Ref ProjectTag
-        - Key: Name
-          Value: aorg-public-b
+    Properties: {VpcId: !Ref Vpc, CidrBlock: 10.40.1.0/24, AvailabilityZone: !Select [1, !GetAZs ''], Tags: [{Key: project, Value: !Ref ProjectTag}, {Key: Name, Value: aorg-public-b}]}
   PrivateA:
     Type: AWS::EC2::Subnet
-    Properties:
-      VpcId: !Ref Vpc
-      CidrBlock: 10.40.10.0/24
-      AvailabilityZone: !Select [0, !GetAZs '']
-      Tags:
-        - Key: project
-          Value: !Ref ProjectTag
-        - Key: Name
-          Value: aorg-private-a
+    Properties: {VpcId: !Ref Vpc, CidrBlock: 10.40.10.0/24, AvailabilityZone: !Select [0, !GetAZs ''], Tags: [{Key: project, Value: !Ref ProjectTag}, {Key: Name, Value: aorg-private-a}]}
   PrivateB:
     Type: AWS::EC2::Subnet
-    Properties:
-      VpcId: !Ref Vpc
-      CidrBlock: 10.40.11.0/24
-      AvailabilityZone: !Select [1, !GetAZs '']
-      Tags:
-        - Key: project
-          Value: !Ref ProjectTag
-        - Key: Name
-          Value: aorg-private-b
+    Properties: {VpcId: !Ref Vpc, CidrBlock: 10.40.11.0/24, AvailabilityZone: !Select [1, !GetAZs ''], Tags: [{Key: project, Value: !Ref ProjectTag}, {Key: Name, Value: aorg-private-b}]}
   PublicRt:
     Type: AWS::EC2::RouteTable
-    Properties:
-      VpcId: !Ref Vpc
-      Tags:
-        - Key: project
-          Value: !Ref ProjectTag
+    Properties: {VpcId: !Ref Vpc, Tags: [{Key: project, Value: !Ref ProjectTag}]}
   PublicDefault:
     Type: AWS::EC2::Route
     DependsOn: IgwAttach
-    Properties:
-      RouteTableId: !Ref PublicRt
-      DestinationCidrBlock: 0.0.0.0/0
-      GatewayId: !Ref Igw
+    Properties: {RouteTableId: !Ref PublicRt, DestinationCidrBlock: 0.0.0.0/0, GatewayId: !Ref Igw}
   PublicARt:
     Type: AWS::EC2::SubnetRouteTableAssociation
-    Properties:
-      SubnetId: !Ref PublicA
-      RouteTableId: !Ref PublicRt
+    Properties: {SubnetId: !Ref PublicA, RouteTableId: !Ref PublicRt}
   PublicBRt:
     Type: AWS::EC2::SubnetRouteTableAssociation
-    Properties:
-      SubnetId: !Ref PublicB
-      RouteTableId: !Ref PublicRt
+    Properties: {SubnetId: !Ref PublicB, RouteTableId: !Ref PublicRt}
   PrivateRt:
     Type: AWS::EC2::RouteTable
-    Properties:
-      VpcId: !Ref Vpc
-      Tags:
-        - Key: project
-          Value: !Ref ProjectTag
+    Properties: {VpcId: !Ref Vpc, Tags: [{Key: project, Value: !Ref ProjectTag}]}
   PrivateARt:
     Type: AWS::EC2::SubnetRouteTableAssociation
-    Properties:
-      SubnetId: !Ref PrivateA
-      RouteTableId: !Ref PrivateRt
+    Properties: {SubnetId: !Ref PrivateA, RouteTableId: !Ref PrivateRt}
   PrivateBRt:
     Type: AWS::EC2::SubnetRouteTableAssociation
-    Properties:
-      SubnetId: !Ref PrivateB
-      RouteTableId: !Ref PrivateRt
+    Properties: {SubnetId: !Ref PrivateB, RouteTableId: !Ref PrivateRt}
   NatEip:
     Type: AWS::EC2::EIP
     Condition: UseNat
-    Properties:
-      Domain: vpc
-      Tags:
-        - Key: project
-          Value: !Ref ProjectTag
+    Properties: {Domain: vpc, Tags: [{Key: project, Value: !Ref ProjectTag}]}
   Nat:
     Type: AWS::EC2::NatGateway
     Condition: UseNat
-    Properties:
-      SubnetId: !Ref PublicA
-      AllocationId: !GetAtt NatEip.AllocationId
-      Tags:
-        - Key: project
-          Value: !Ref ProjectTag
+    Properties: {SubnetId: !Ref PublicA, AllocationId: !GetAtt NatEip.AllocationId, Tags: [{Key: project, Value: !Ref ProjectTag}]}
   PrivateDefault:
     Type: AWS::EC2::Route
     Condition: UseNat
-    Properties:
-      RouteTableId: !Ref PrivateRt
-      DestinationCidrBlock: 0.0.0.0/0
-      NatGatewayId: !Ref Nat
+    Properties: {RouteTableId: !Ref PrivateRt, DestinationCidrBlock: 0.0.0.0/0, NatGatewayId: !Ref Nat}
   EndpointSg:
     Type: AWS::EC2::SecurityGroup
     Condition: UseEndpoints
-    Properties:
-      GroupDescription: aorg VPC interface endpoints. 443 from the tasks.
-      VpcId: !Ref Vpc
-      SecurityGroupIngress:
-        - IpProtocol: tcp
-          FromPort: 443
-          ToPort: 443
-          SourceSecurityGroupId: !Ref TaskSg
-      Tags:
-        - Key: project
-          Value: !Ref ProjectTag
+    Properties: {GroupDescription: aorg VPC interface endpoints. 443 from the tasks., VpcId: !Ref Vpc, SecurityGroupIngress: [{IpProtocol: tcp, FromPort: 443, ToPort: 443, SourceSecurityGroupId: !Ref TaskSg}], Tags: [{Key: project, Value: !Ref ProjectTag}]}
   VpceS3:
     Type: AWS::EC2::VPCEndpoint
     Condition: UseEndpoints
-    Properties:
-      VpcEndpointType: Gateway
-      VpcId: !Ref Vpc
-      ServiceName: !Sub 'com.amazonaws.${AWS::Region}.s3'
-      RouteTableIds: [!Ref PrivateRt]
+    Properties: {VpcEndpointType: Gateway, VpcId: !Ref Vpc, ServiceName: !Sub 'com.amazonaws.${AWS::Region}.s3', RouteTableIds: [!Ref PrivateRt]}
   VpceEcrApi:
     Type: AWS::EC2::VPCEndpoint
     Condition: UseEndpoints
-    Properties:
-      VpcEndpointType: Interface
-      VpcId: !Ref Vpc
-      ServiceName: !Sub 'com.amazonaws.${AWS::Region}.ecr.api'
-      PrivateDnsEnabled: true
-      SubnetIds: [!Ref PrivateA, !Ref PrivateB]
-      SecurityGroupIds: [!Ref EndpointSg]
+    Properties: {VpcEndpointType: Interface, VpcId: !Ref Vpc, ServiceName: !Sub 'com.amazonaws.${AWS::Region}.ecr.api', PrivateDnsEnabled: true, SubnetIds: [!Ref PrivateA, !Ref PrivateB], SecurityGroupIds: [!Ref EndpointSg]}
   VpceEcrDkr:
     Type: AWS::EC2::VPCEndpoint
     Condition: UseEndpoints
-    Properties:
-      VpcEndpointType: Interface
-      VpcId: !Ref Vpc
-      ServiceName: !Sub 'com.amazonaws.${AWS::Region}.ecr.dkr'
-      PrivateDnsEnabled: true
-      SubnetIds: [!Ref PrivateA, !Ref PrivateB]
-      SecurityGroupIds: [!Ref EndpointSg]
+    Properties: {VpcEndpointType: Interface, VpcId: !Ref Vpc, ServiceName: !Sub 'com.amazonaws.${AWS::Region}.ecr.dkr', PrivateDnsEnabled: true, SubnetIds: [!Ref PrivateA, !Ref PrivateB], SecurityGroupIds: [!Ref EndpointSg]}
   VpceLogs:
     Type: AWS::EC2::VPCEndpoint
     Condition: UseEndpoints
-    Properties:
-      VpcEndpointType: Interface
-      VpcId: !Ref Vpc
-      ServiceName: !Sub 'com.amazonaws.${AWS::Region}.logs'
-      PrivateDnsEnabled: true
-      SubnetIds: [!Ref PrivateA, !Ref PrivateB]
-      SecurityGroupIds: [!Ref EndpointSg]
+    Properties: {VpcEndpointType: Interface, VpcId: !Ref Vpc, ServiceName: !Sub 'com.amazonaws.${AWS::Region}.logs', PrivateDnsEnabled: true, SubnetIds: [!Ref PrivateA, !Ref PrivateB], SecurityGroupIds: [!Ref EndpointSg]}
   VpceSecrets:
     Type: AWS::EC2::VPCEndpoint
     Condition: UseEndpoints
-    Properties:
-      VpcEndpointType: Interface
-      VpcId: !Ref Vpc
-      ServiceName: !Sub 'com.amazonaws.${AWS::Region}.secretsmanager'
-      PrivateDnsEnabled: true
-      SubnetIds: [!Ref PrivateA, !Ref PrivateB]
-      SecurityGroupIds: [!Ref EndpointSg]
+    Properties: {VpcEndpointType: Interface, VpcId: !Ref Vpc, ServiceName: !Sub 'com.amazonaws.${AWS::Region}.secretsmanager', PrivateDnsEnabled: true, SubnetIds: [!Ref PrivateA, !Ref PrivateB], SecurityGroupIds: [!Ref EndpointSg]}
   VpceBedrock:
     Type: AWS::EC2::VPCEndpoint
     Condition: EndpointsBedrock
-    Properties:
-      VpcEndpointType: Interface
-      VpcId: !Ref Vpc
-      ServiceName: !Sub 'com.amazonaws.${AWS::Region}.bedrock-runtime'
-      PrivateDnsEnabled: true
-      SubnetIds: [!Ref PrivateA, !Ref PrivateB]
-      SecurityGroupIds: [!Ref EndpointSg]
+    Properties: {VpcEndpointType: Interface, VpcId: !Ref Vpc, ServiceName: !Sub 'com.amazonaws.${AWS::Region}.bedrock-runtime', PrivateDnsEnabled: true, SubnetIds: [!Ref PrivateA, !Ref PrivateB], SecurityGroupIds: [!Ref EndpointSg]}
   NetworkReady:
     Type: AWS::CloudFormation::WaitConditionHandle
     Metadata:
@@ -575,17 +439,7 @@ Resources:
   EfsSg:
     Type: AWS::EC2::SecurityGroup
     Condition: UseEfs
-    Properties:
-      GroupDescription: EFS mount targets. NFS from the tasks only.
-      VpcId: !Ref Vpc
-      SecurityGroupIngress:
-        - IpProtocol: tcp
-          FromPort: 2049
-          ToPort: 2049
-          SourceSecurityGroupId: !Ref TaskSg
-      Tags:
-        - Key: project
-          Value: !Ref ProjectTag
+    Properties: {GroupDescription: EFS mount targets. NFS from the tasks only., VpcId: !Ref Vpc, SecurityGroupIngress: [{IpProtocol: tcp, FromPort: 2049, ToPort: 2049, SourceSecurityGroupId: !Ref TaskSg}], Tags: [{Key: project, Value: !Ref ProjectTag}]}
   StateFs:
     Type: AWS::EFS::FileSystem
     Condition: UseEfs
@@ -593,155 +447,68 @@ Resources:
       Encrypted: true
       PerformanceMode: generalPurpose
       ThroughputMode: elastic
-      FileSystemTags:
-        - Key: Name
-          Value: !Sub '${AWS::StackName}-state'
-        - Key: project
-          Value: !Ref ProjectTag
+      FileSystemTags: [{Key: Name, Value: !Sub '${AWS::StackName}-state'}, {Key: project, Value: !Ref ProjectTag}]
   EfsMountA:
     Type: AWS::EFS::MountTarget
     Condition: UseEfs
-    Properties:
-      FileSystemId: !Ref StateFs
-      SubnetId: !Ref PrivateA
-      SecurityGroups: [!Ref EfsSg]
+    Properties: {FileSystemId: !Ref StateFs, SubnetId: !Ref PrivateA, SecurityGroups: [!Ref EfsSg]}
   EfsMountB:
     Type: AWS::EFS::MountTarget
     Condition: UseEfs
-    Properties:
-      FileSystemId: !Ref StateFs
-      SubnetId: !Ref PrivateB
-      SecurityGroups: [!Ref EfsSg]
+    Properties: {FileSystemId: !Ref StateFs, SubnetId: !Ref PrivateB, SecurityGroups: [!Ref EfsSg]}
   StateAccessPoint:
     Type: AWS::EFS::AccessPoint
     Condition: UseEfs
     Properties:
       FileSystemId: !Ref StateFs
-      PosixUser:
-        Uid: '1654'
-        Gid: '1654'
-      RootDirectory:
-        Path: /aorg-state
-        CreationInfo:
-          OwnerUid: '1654'
-          OwnerGid: '1654'
-          Permissions: '0750'
-      AccessPointTags:
-        - Key: project
-          Value: !Ref ProjectTag
+      PosixUser: {Uid: '1654', Gid: '1654'}
+      RootDirectory: {Path: /aorg-state, CreationInfo: {OwnerUid: '1654', OwnerGid: '1654', Permissions: '0750'}}
+      AccessPointTags: [{Key: project, Value: !Ref ProjectTag}]
   AlbSg:
     Type: AWS::EC2::SecurityGroup
     Properties:
       GroupDescription: aorg ALB
       VpcId: !Ref Vpc
       SecurityGroupIngress:
-        - IpProtocol: tcp
-          FromPort: 80
-          ToPort: 80
-          CidrIp: !Ref AllowedCidr
+        - {IpProtocol: tcp, FromPort: 80, ToPort: 80, CidrIp: !Ref AllowedCidr}
         - !If
           - HasCert
-          - IpProtocol: tcp
-            FromPort: 443
-            ToPort: 443
-            CidrIp: !Ref AllowedCidr
+          - {IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: !Ref AllowedCidr}
           - !Ref AWS::NoValue
-      Tags:
-        - Key: project
-          Value: !Ref ProjectTag
+      Tags: [{Key: project, Value: !Ref ProjectTag}]
   TaskSg:
     Type: AWS::EC2::SecurityGroup
-    Properties:
-      GroupDescription: aorg tasks. 8080 from the ALB only.
-      VpcId: !Ref Vpc
-      SecurityGroupIngress:
-        - IpProtocol: tcp
-          FromPort: 8080
-          ToPort: 8080
-          SourceSecurityGroupId: !Ref AlbSg
-      Tags:
-        - Key: project
-          Value: !Ref ProjectTag
+    Properties: {GroupDescription: aorg tasks. 8080 from the ALB only., VpcId: !Ref Vpc, SecurityGroupIngress: [{IpProtocol: tcp, FromPort: 8080, ToPort: 8080, SourceSecurityGroupId: !Ref AlbSg}], Tags: [{Key: project, Value: !Ref ProjectTag}]}
   TaskSelf8080:
     Type: AWS::EC2::SecurityGroupIngress
-    Properties:
-      GroupId: !Ref TaskSg
-      IpProtocol: tcp
-      FromPort: 8080
-      ToPort: 8081
-      SourceSecurityGroupId: !Ref TaskSg
+    Properties: {GroupId: !Ref TaskSg, IpProtocol: tcp, FromPort: 8080, ToPort: 8081, SourceSecurityGroupId: !Ref TaskSg}
   TaskSelf9000:
     Type: AWS::EC2::SecurityGroupIngress
-    Properties:
-      GroupId: !Ref TaskSg
-      IpProtocol: tcp
-      FromPort: 9000
-      ToPort: 9000
-      SourceSecurityGroupId: !Ref TaskSg
+    Properties: {GroupId: !Ref TaskSg, IpProtocol: tcp, FromPort: 9000, ToPort: 9000, SourceSecurityGroupId: !Ref TaskSg}
   TaskSelfSilo:
     Type: AWS::EC2::SecurityGroupIngress
     Condition: UseOrleans
-    Properties:
-      GroupId: !Ref TaskSg
-      IpProtocol: tcp
-      FromPort: 11111
-      ToPort: 11111
-      SourceSecurityGroupId: !Ref TaskSg
+    Properties: {GroupId: !Ref TaskSg, IpProtocol: tcp, FromPort: 11111, ToPort: 11111, SourceSecurityGroupId: !Ref TaskSg}
   TaskSelfGateway:
     Type: AWS::EC2::SecurityGroupIngress
     Condition: UseOrleans
-    Properties:
-      GroupId: !Ref TaskSg
-      IpProtocol: tcp
-      FromPort: 30000
-      ToPort: 30000
-      SourceSecurityGroupId: !Ref TaskSg
+    Properties: {GroupId: !Ref TaskSg, IpProtocol: tcp, FromPort: 30000, ToPort: 30000, SourceSecurityGroupId: !Ref TaskSg}
   RedisSg:
     Type: AWS::EC2::SecurityGroup
     Condition: OrleansRedis
-    Properties:
-      GroupDescription: aorg Redis. 6379 from the tasks.
-      VpcId: !Ref Vpc
-      SecurityGroupIngress:
-        - IpProtocol: tcp
-          FromPort: 6379
-          ToPort: 6379
-          SourceSecurityGroupId: !Ref TaskSg
-      Tags:
-        - Key: project
-          Value: !Ref ProjectTag
+    Properties: {GroupDescription: aorg Redis. 6379 from the tasks., VpcId: !Ref Vpc, SecurityGroupIngress: [{IpProtocol: tcp, FromPort: 6379, ToPort: 6379, SourceSecurityGroupId: !Ref TaskSg}], Tags: [{Key: project, Value: !Ref ProjectTag}]}
   RedisSubnets:
     Type: AWS::ElastiCache::SubnetGroup
     Condition: OrleansRedis
-    Properties:
-      Description: aorg
-      SubnetIds: [!Ref PrivateA, !Ref PrivateB]
-      Tags:
-        - Key: project
-          Value: !Ref ProjectTag
+    Properties: {Description: aorg, SubnetIds: [!Ref PrivateA, !Ref PrivateB], Tags: [{Key: project, Value: !Ref ProjectTag}]}
   RedisParams:
     Type: AWS::ElastiCache::ParameterGroup
     Condition: OrleansRedis
-    Properties:
-      CacheParameterGroupFamily: redis7
-      Description: aorg Orleans. No eviction.
-      Properties:
-        maxmemory-policy: noeviction
-      Tags:
-        - Key: project
-          Value: !Ref ProjectTag
+    Properties: {CacheParameterGroupFamily: redis7, Description: aorg Orleans., Properties: {maxmemory-policy: noeviction}, Tags: [{Key: project, Value: !Ref ProjectTag}]}
   RedisAuthSecret:
     Type: AWS::SecretsManager::Secret
     Condition: OrleansRedis
-    Properties:
-      Name: !Sub '${AWS::StackName}/redis-auth'
-      Description: ElastiCache AUTH token.
-      GenerateSecretString:
-        PasswordLength: 40
-        ExcludePunctuation: true
-      Tags:
-        - Key: project
-          Value: !Ref ProjectTag
+    Properties: {Name: !Sub '${AWS::StackName}/redis-auth', GenerateSecretString: {PasswordLength: 40, ExcludePunctuation: true}, Tags: [{Key: project, Value: !Ref ProjectTag}]}
   Redis:
     Type: AWS::ElastiCache::ReplicationGroup
     Condition: OrleansRedis
@@ -758,9 +525,7 @@ Resources:
       TransitEncryptionEnabled: true
       AtRestEncryptionEnabled: true
       AuthToken: !Sub '{{resolve:secretsmanager:${RedisAuthSecret}:SecretString}}'
-      Tags:
-        - Key: project
-          Value: !Ref ProjectTag
+      Tags: [{Key: project, Value: !Ref ProjectTag}]
   OrleansConnSecret:
     Type: AWS::SecretsManager::Secret
     Condition: UseOrleans
@@ -771,22 +536,10 @@ Resources:
         - OrleansRedis
         - !Sub '${Redis.PrimaryEndPoint.Address}:${Redis.PrimaryEndPoint.Port},password={{resolve:secretsmanager:${RedisAuthSecret}:SecretString}},ssl=true,abortConnect=false'
         - !Sub 'Host=${Db.Endpoint.Address};Port=5432;Database=${DbName};Username=${DbMasterUsername};Password={{resolve:secretsmanager:${DbSecret}:SecretString:password}};SSL Mode=Require;Trust Server Certificate=true;Maximum Pool Size=${DbMaxPoolSize};Timeout=5'
-      Tags:
-        - Key: project
-          Value: !Ref ProjectTag
+      Tags: [{Key: project, Value: !Ref ProjectTag}]
   DbSg:
     Type: AWS::EC2::SecurityGroup
-    Properties:
-      GroupDescription: aorg RDS. 5432 from the tasks.
-      VpcId: !Ref Vpc
-      SecurityGroupIngress:
-        - IpProtocol: tcp
-          FromPort: 5432
-          ToPort: 5432
-          SourceSecurityGroupId: !Ref TaskSg
-      Tags:
-        - Key: project
-          Value: !Ref ProjectTag
+    Properties: {GroupDescription: aorg RDS. 5432 from the tasks., VpcId: !Ref Vpc, SecurityGroupIngress: [{IpProtocol: tcp, FromPort: 5432, ToPort: 5432, SourceSecurityGroupId: !Ref TaskSg}], Tags: [{Key: project, Value: !Ref ProjectTag}]}
   DbSecret:
     Type: AWS::SecretsManager::Secret
     Properties:
@@ -797,60 +550,28 @@ Resources:
         GenerateStringKey: password
         PasswordLength: 32
         ExcludePunctuation: true
-      Tags:
-        - Key: project
-          Value: !Ref ProjectTag
+      Tags: [{Key: project, Value: !Ref ProjectTag}]
   AdminKeySecret:
     Type: AWS::SecretsManager::Secret
-    Properties:
-      Name: !Sub '${AWS::StackName}/admin-api-key'
-      Description: aorg-server admin API key.
-      GenerateSecretString:
-        PasswordLength: 40
-        ExcludePunctuation: true
-      Tags:
-        - Key: project
-          Value: !Ref ProjectTag
+    Properties: {Name: !Sub '${AWS::StackName}/admin-api-key', GenerateSecretString: {PasswordLength: 40, ExcludePunctuation: true}, Tags: [{Key: project, Value: !Ref ProjectTag}]}
   ClusterSecret:
     Type: AWS::SecretsManager::Secret
-    Properties:
-      Name: !Sub '${AWS::StackName}/cluster-secret'
-      Description: AORG_CLUSTER_SECRET.
-      GenerateSecretString:
-        PasswordLength: 40
-        ExcludePunctuation: true
-      Tags:
-        - Key: project
-          Value: !Ref ProjectTag
+    Properties: {Name: !Sub '${AWS::StackName}/cluster-secret', GenerateSecretString: {PasswordLength: 40, ExcludePunctuation: true}, Tags: [{Key: project, Value: !Ref ProjectTag}]}
   AzureClientSecretResource:
     Type: AWS::SecretsManager::Secret
     Condition: InjectAzureSecret
-    Properties:
-      Name: !Sub '${AWS::StackName}/azure-client-secret'
-      Description: AZURE_CLIENT_SECRET.
-      SecretString: !Ref AzureClientSecret
-      Tags:
-        - Key: project
-          Value: !Ref ProjectTag
+    Properties: {Name: !Sub '${AWS::StackName}/azure-client-secret', SecretString: !Ref AzureClientSecret, Tags: [{Key: project, Value: !Ref ProjectTag}]}
   BedrockKeySecret:
     Type: AWS::SecretsManager::Secret
     Condition: InjectBedrockKey
-    Properties:
-      Name: !Sub '${AWS::StackName}/bedrock-api-key'
-      SecretString: !Ref BedrockApiKey
-      Tags:
-        - Key: project
-          Value: !Ref ProjectTag
+    Properties: {Name: !Sub '${AWS::StackName}/bedrock-api-key', SecretString: !Ref BedrockApiKey, Tags: [{Key: project, Value: !Ref ProjectTag}]}
+  SandboxKeySecret:
+    Type: AWS::SecretsManager::Secret
+    Condition: InjectSandboxKey
+    Properties: {Name: !Sub '${AWS::StackName}/sandbox-api-key', SecretString: !Ref SandboxApiKey, Tags: [{Key: project, Value: !Ref ProjectTag}]}
   DbSubnets:
     Type: AWS::RDS::DBSubnetGroup
-    Properties:
-      DBSubnetGroupDescription: aorg
-      SubnetIds:
-        - !Ref PrivateA
-        - !Ref PrivateB
-      Tags:
-        - Key: project
-          Value: !Ref ProjectTag
+    Properties: {DBSubnetGroupDescription: aorg, SubnetIds: [!Ref PrivateA, !Ref PrivateB], Tags: [{Key: project, Value: !Ref ProjectTag}]}
   Db:
     Type: AWS::RDS::DBInstance
     DeletionPolicy: Delete
@@ -866,156 +587,52 @@ Resources:
       MasterUsername: !Ref DbMasterUsername
       MasterUserPassword: !Sub '{{resolve:secretsmanager:${DbSecret}:SecretString:password}}'
       DBSubnetGroupName: !Ref DbSubnets
-      VPCSecurityGroups:
-        - !Ref DbSg
+      VPCSecurityGroups: [!Ref DbSg]
       PubliclyAccessible: false
       MultiAZ: false
       BackupRetentionPeriod: 1
       DeletionProtection: !If [ProtectDb, true, false]
-      Tags:
-        - Key: project
-          Value: !Ref ProjectTag
+      Tags: [{Key: project, Value: !Ref ProjectTag}]
   LogGroup:
     Type: AWS::Logs::LogGroup
-    Properties:
-      LogGroupName: !Sub '/ecs/${AWS::StackName}'
-      RetentionInDays: 7
-      Tags:
-        - Key: project
-          Value: !Ref ProjectTag
+    Properties: {LogGroupName: !Sub '/ecs/${AWS::StackName}', RetentionInDays: 7, Tags: [{Key: project, Value: !Ref ProjectTag}]}
   ExecRole:
     Type: AWS::IAM::Role
     Properties:
-      AssumeRolePolicyDocument:
-        Version: '2012-10-17'
-        Statement:
-          - Effect: Allow
-            Principal:
-              Service: ecs-tasks.amazonaws.com
-            Action: sts:AssumeRole
+      AssumeRolePolicyDocument: {Version: '2012-10-17', Statement: [{Effect: Allow, Principal: {Service: ecs-tasks.amazonaws.com}, Action: 'sts:AssumeRole'}]}
       ManagedPolicyArns:
         - arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy
       Policies:
         - PolicyName: read-aorg-secrets
-          PolicyDocument:
-            Version: '2012-10-17'
-            Statement:
-              - Effect: Allow
-                Action: secretsmanager:GetSecretValue
-                Resource:
-                  - !Ref DbSecret
-                  - !Ref AdminKeySecret
-                  - !Ref ClusterSecret
-                  - !If [UseOrleans, !Ref OrleansConnSecret, !Ref AWS::NoValue]
-                  - !If [InjectAzureSecret, !Ref AzureClientSecretResource, !Ref AWS::NoValue]
-                  - !If [InjectBedrockKey, !Ref BedrockKeySecret, !Ref AWS::NoValue]
-      Tags:
-        - Key: project
-          Value: !Ref ProjectTag
+          PolicyDocument: {Version: '2012-10-17', Statement: [{Effect: Allow, Action: 'secretsmanager:GetSecretValue', Resource: [!Ref DbSecret, !Ref AdminKeySecret, !Ref ClusterSecret, !If [UseOrleans, !Ref OrleansConnSecret, !Ref 'AWS::NoValue'], !If [InjectAzureSecret, !Ref AzureClientSecretResource, !Ref 'AWS::NoValue'], !If [InjectBedrockKey, !Ref BedrockKeySecret, !Ref 'AWS::NoValue'], !If [InjectSandboxKey, !Ref SandboxKeySecret, !Ref 'AWS::NoValue']]}]}
+      Tags: [{Key: project, Value: !Ref ProjectTag}]
   TaskRole:
     Type: AWS::IAM::Role
     Condition: NeedTaskRole
     Properties:
-      AssumeRolePolicyDocument:
-        Version: '2012-10-17'
-        Statement:
-          - Effect: Allow
-            Principal:
-              Service: ecs-tasks.amazonaws.com
-            Action: sts:AssumeRole
+      AssumeRolePolicyDocument: {Version: '2012-10-17', Statement: [{Effect: Allow, Principal: {Service: ecs-tasks.amazonaws.com}, Action: 'sts:AssumeRole'}]}
       Policies:
-        - !If
-          - UseBedrock
-          - PolicyName: bedrock-invoke
-            PolicyDocument:
-              Version: '2012-10-17'
-              Statement:
-                - Sid: BedrockConverse
-                  Effect: Allow
-                  Action:
-                    - bedrock:InvokeModel
-                    - bedrock:InvokeModelWithResponseStream
-                  Resource:
-                    - arn:aws:bedrock:*::foundation-model/*
-                    - !Sub 'arn:aws:bedrock:*:${AWS::AccountId}:inference-profile/*'
-                    - !Sub 'arn:aws:bedrock:*:${AWS::AccountId}:application-inference-profile/*'
-          - !Ref AWS::NoValue
-        - !If
-          - HasOrgBucket
-          - PolicyName: read-org-bucket
-            PolicyDocument:
-              Version: '2012-10-17'
-              Statement:
-                - Sid: ReadOrgBundle
-                  Effect: Allow
-                  Action: s3:GetObject
-                  Resource: !Sub 'arn:aws:s3:::${OrgBucketName}/*'
-          - !Ref AWS::NoValue
-      Tags:
-        - Key: project
-          Value: !Ref ProjectTag
+        - !If [UseBedrock, {PolicyName: bedrock-invoke, PolicyDocument: {Version: '2012-10-17', Statement: [{Sid: BedrockConverse, Effect: Allow, Action: ['bedrock:InvokeModel', 'bedrock:InvokeModelWithResponseStream'], Resource: ['arn:aws:bedrock:*::foundation-model/*', !Sub 'arn:aws:bedrock:*:${AWS::AccountId}:inference-profile/*', !Sub 'arn:aws:bedrock:*:${AWS::AccountId}:application-inference-profile/*']}]}}, !Ref 'AWS::NoValue']
+        - !If [HasOrgBucket, {PolicyName: read-org-bucket, PolicyDocument: {Version: '2012-10-17', Statement: [{Sid: ReadOrgBundle, Effect: Allow, Action: 's3:GetObject', Resource: !Sub 'arn:aws:s3:::${OrgBucketName}/*'}]}}, !Ref 'AWS::NoValue']
+        - !If [HasFilesBucket, {PolicyName: files-bucket, PolicyDocument: {Version: '2012-10-17', Statement: [{Effect: Allow, Action: ['s3:GetObject', 's3:PutObject', 's3:DeleteObject'], Resource: !Sub 'arn:aws:s3:::${FilesBucketName}/*'}, {Effect: Allow, Action: 's3:ListBucket', Resource: !Sub 'arn:aws:s3:::${FilesBucketName}'}]}}, !Ref 'AWS::NoValue']
+      Tags: [{Key: project, Value: !Ref ProjectTag}]
   Cluster:
     Type: AWS::ECS::Cluster
-    Properties:
-      ClusterName: !Ref AWS::StackName
-      Tags:
-        - Key: project
-          Value: !Ref ProjectTag
+    Properties: {ClusterName: !Ref 'AWS::StackName', Tags: [{Key: project, Value: !Ref ProjectTag}]}
   Namespace:
     Type: AWS::ServiceDiscovery::PrivateDnsNamespace
-    Properties:
-      Name: !Ref NamespaceName
-      Vpc: !Ref Vpc
-      Tags:
-        - Key: project
-          Value: !Ref ProjectTag
+    Properties: {Name: !Ref NamespaceName, Vpc: !Ref Vpc, Tags: [{Key: project, Value: !Ref ProjectTag}]}
   AorgDiscovery:
     Type: AWS::ServiceDiscovery::Service
-    Properties:
-      Name: aorg
-      NamespaceId: !Ref Namespace
-      DnsConfig:
-        RoutingPolicy: MULTIVALUE
-        DnsRecords:
-          - Type: A
-            TTL: 10
-      HealthCheckCustomConfig:
-        FailureThreshold: 1
-      Tags:
-        - Key: project
-          Value: !Ref ProjectTag
+    Properties: {Name: aorg, NamespaceId: !Ref Namespace, DnsConfig: {RoutingPolicy: MULTIVALUE, DnsRecords: [{Type: A, TTL: 10}]}, HealthCheckCustomConfig: {FailureThreshold: 1}, Tags: [{Key: project, Value: !Ref ProjectTag}]}
   SinkDiscovery:
     Type: AWS::ServiceDiscovery::Service
     Condition: HasSink
-    Properties:
-      Name: tool-sink
-      NamespaceId: !Ref Namespace
-      DnsConfig:
-        RoutingPolicy: MULTIVALUE
-        DnsRecords:
-          - Type: A
-            TTL: 10
-      HealthCheckCustomConfig:
-        FailureThreshold: 1
-      Tags:
-        - Key: project
-          Value: !Ref ProjectTag
+    Properties: {Name: tool-sink, NamespaceId: !Ref Namespace, DnsConfig: {RoutingPolicy: MULTIVALUE, DnsRecords: [{Type: A, TTL: 10}]}, HealthCheckCustomConfig: {FailureThreshold: 1}, Tags: [{Key: project, Value: !Ref ProjectTag}]}
   Alb:
     Type: AWS::ElasticLoadBalancingV2::LoadBalancer
     DependsOn: PublicDefault
-    Properties:
-      Scheme: internet-facing
-      Subnets:
-        - !Ref PublicA
-        - !Ref PublicB
-      SecurityGroups:
-        - !Ref AlbSg
-      LoadBalancerAttributes:
-        - Key: idle_timeout.timeout_seconds
-          Value: !Sub '${AlbIdleTimeout}'
-      Tags:
-        - Key: project
-          Value: !Ref ProjectTag
+    Properties: {Scheme: internet-facing, Subnets: [!Ref PublicA, !Ref PublicB], SecurityGroups: [!Ref AlbSg], LoadBalancerAttributes: [{Key: idle_timeout.timeout_seconds, Value: !Sub '${AlbIdleTimeout}'}], Tags: [{Key: project, Value: !Ref ProjectTag}]}
   Tg:
     Type: AWS::ElasticLoadBalancingV2::TargetGroup
     Properties:
@@ -1027,12 +644,8 @@ Resources:
       HealthCheckIntervalSeconds: 10
       HealthyThresholdCount: 2
       UnhealthyThresholdCount: 3
-      TargetGroupAttributes:
-        - Key: deregistration_delay.timeout_seconds
-          Value: '30'
-      Tags:
-        - Key: project
-          Value: !Ref ProjectTag
+      TargetGroupAttributes: [{Key: deregistration_delay.timeout_seconds, Value: '30'}]
+      Tags: [{Key: project, Value: !Ref ProjectTag}]
   Listener:
     Type: AWS::ElasticLoadBalancingV2::Listener
     Properties:
@@ -1052,16 +665,7 @@ Resources:
   HttpsListener:
     Type: AWS::ElasticLoadBalancingV2::Listener
     Condition: HasCert
-    Properties:
-      LoadBalancerArn: !Ref Alb
-      Port: 443
-      Protocol: HTTPS
-      SslPolicy: ELBSecurityPolicy-TLS13-1-2-2021-06
-      Certificates:
-        - CertificateArn: !Ref CertificateArn
-      DefaultActions:
-        - Type: forward
-          TargetGroupArn: !Ref Tg
+    Properties: {LoadBalancerArn: !Ref Alb, Port: 443, Protocol: HTTPS, SslPolicy: ELBSecurityPolicy-TLS13-1-2-2021-06, Certificates: [{CertificateArn: !Ref CertificateArn}], DefaultActions: [{Type: forward, TargetGroupArn: !Ref Tg}]}
   SinkTask:
     Type: AWS::ECS::TaskDefinition
     Condition: HasSink
@@ -1071,57 +675,36 @@ Resources:
       NetworkMode: awsvpc
       Cpu: '256'
       Memory: '512'
-      RuntimePlatform:
-        CpuArchitecture: !Ref CpuArchitecture
-        OperatingSystemFamily: LINUX
+      RuntimePlatform: {CpuArchitecture: !Ref CpuArchitecture, OperatingSystemFamily: LINUX}
       ExecutionRoleArn: !GetAtt ExecRole.Arn
       ContainerDefinitions:
         - Name: tool-sink
           Image: !Ref ToolSinkImageUri
           Essential: true
-          PortMappings:
-            - ContainerPort: 9000
-          LogConfiguration:
-            LogDriver: awslogs
-            Options:
-              awslogs-group: !Ref LogGroup
-              awslogs-region: !Ref AWS::Region
-              awslogs-stream-prefix: tool-sink
-      Tags:
-        - Key: project
-          Value: !Ref ProjectTag
+          PortMappings: [{ContainerPort: 9000}]
+          LogConfiguration: {LogDriver: awslogs, Options: {awslogs-group: !Ref LogGroup, awslogs-region: !Ref 'AWS::Region', awslogs-stream-prefix: tool-sink}}
+      Tags: [{Key: project, Value: !Ref ProjectTag}]
   SinkService:
     Type: AWS::ECS::Service
     Condition: HasSink
-    DependsOn:
-      - PublicDefault
-      - NetworkReady
+    DependsOn: [PublicDefault, NetworkReady]
     Properties:
       Cluster: !Ref Cluster
       LaunchType: FARGATE
       DesiredCount: 1
       TaskDefinition: !Ref SinkTask
-      ServiceRegistries:
-        - RegistryArn: !GetAtt SinkDiscovery.Arn
+      ServiceRegistries: [{RegistryArn: !GetAtt SinkDiscovery.Arn}]
       DeploymentConfiguration:
         MinimumHealthyPercent: 100
         MaximumPercent: 200
-        DeploymentCircuitBreaker:
-          Enable: true
-          Rollback: true
+        DeploymentCircuitBreaker: {Enable: true, Rollback: true}
       NetworkConfiguration:
         AwsvpcConfiguration:
           AssignPublicIp: !If [PrivateTasks, DISABLED, ENABLED]
-          Subnets: !If
-            - PrivateTasks
-            - [!Ref PrivateA, !Ref PrivateB]
-            - [!Ref PublicA, !Ref PublicB]
-          SecurityGroups:
-            - !Ref TaskSg
+          Subnets: !If [PrivateTasks, [!Ref PrivateA, !Ref PrivateB], [!Ref PublicA, !Ref PublicB]]
+          SecurityGroups: [!Ref TaskSg]
       PropagateTags: SERVICE
-      Tags:
-        - Key: project
-          Value: !Ref ProjectTag
+      Tags: [{Key: project, Value: !Ref ProjectTag}]
   AorgTask:
     Type: AWS::ECS::TaskDefinition
     Condition: UseImageOrg
@@ -1131,11 +714,9 @@ Resources:
       NetworkMode: awsvpc
       Cpu: !Ref TaskCpu
       Memory: !Ref TaskMemory
-      RuntimePlatform:
-        CpuArchitecture: !Ref CpuArchitecture
-        OperatingSystemFamily: LINUX
+      RuntimePlatform: {CpuArchitecture: !Ref CpuArchitecture, OperatingSystemFamily: LINUX}
       ExecutionRoleArn: !GetAtt ExecRole.Arn
-      TaskRoleArn: !If [UseBedrock, !GetAtt TaskRole.Arn, !Ref AWS::NoValue]
+      TaskRoleArn: !If [NeedTaskRole, !GetAtt TaskRole.Arn, !Ref 'AWS::NoValue']
       ContainerDefinitions:
         - !If
           - OrleansPostgres
@@ -1143,26 +724,10 @@ Resources:
             Image: public.ecr.aws/docker/library/postgres:16-alpine
             Essential: false
             EntryPoint: [/bin/sh, -c]
-            Command:
-              - !FindInMap [Orleans, Schema, Sh]
-            Environment:
-              - Name: PGHOST
-                Value: !GetAtt Db.Endpoint.Address
-              - Name: PGDATABASE
-                Value: !Ref DbName
-              - Name: PGUSER
-                Value: !Ref DbMasterUsername
-              - Name: PGSSLMODE
-                Value: require
-            Secrets:
-              - Name: PGPASSWORD
-                ValueFrom: !Sub '${DbSecret}:password::'
-            LogConfiguration:
-              LogDriver: awslogs
-              Options:
-                awslogs-group: !Ref LogGroup
-                awslogs-region: !Ref AWS::Region
-                awslogs-stream-prefix: orleans-schema
+            Command: [!FindInMap [Orleans, Schema, Sh]]
+            Environment: [{Name: PGHOST, Value: !GetAtt Db.Endpoint.Address}, {Name: PGDATABASE, Value: !Ref DbName}, {Name: PGUSER, Value: !Ref DbMasterUsername}, {Name: PGSSLMODE, Value: require}]
+            Secrets: [{Name: PGPASSWORD, ValueFrom: !Sub '${DbSecret}:password::'}]
+            LogConfiguration: {LogDriver: awslogs, Options: {awslogs-group: !Ref LogGroup, awslogs-region: !Ref 'AWS::Region', awslogs-stream-prefix: orleans-schema}}
           - !Ref AWS::NoValue
         - Name: aorg-server
           Image: !Ref ImageUri
@@ -1172,76 +737,46 @@ Resources:
             - - ContainerName: orleans-schema
                 Condition: SUCCESS
             - !Ref AWS::NoValue
-          PortMappings:
-            - ContainerPort: 8080
-            - ContainerPort: 8081
+          PortMappings: [{ContainerPort: 8080}, {ContainerPort: 8081}]
           StopTimeout: 30
           Environment:
             - Name: AORG_HOST
               Value: 0.0.0.0
-            - Name: AORG_MODE
-              Value: appliance
-            - Name: AORG_SPEC
-              Value: !Ref SpecPath
-            - Name: AORG_BINDINGS
-              Value: !Ref BindingsPath
-            - Name: AORG_CLUSTER
-              Value: !If [UseOrleans, orleans, !Ref ClusterMode]
+            - {Name: AORG_MODE, Value: appliance}
+            - {Name: AORG_SPEC, Value: !Ref SpecPath}
+            - {Name: AORG_BINDINGS, Value: !Ref BindingsPath}
+            - {Name: AORG_CLUSTER, Value: !If [UseOrleans, orleans, !Ref ClusterMode]}
             - !If
               - UseOrleans
-              - Name: ORLEANS_PROVIDER
-                Value: !Ref OrleansProvider
+              - {Name: ORLEANS_PROVIDER, Value: !Ref OrleansProvider}
               - !Ref AWS::NoValue
-            - Name: AORG_ROLE_TASKS
-              Value: deferred
-            - Name: AORG_UI
-              Value: !If [UseOrleans, 'false', 'true']
-            - Name: AORG_ADMIN_PORT
-              Value: !If [AdminPort, '8081', '']
-            - Name: AWS_REGION
-              Value: !Ref AWS::Region
-            - Name: CLUSTER_HEADLESS_HOST
-              Value: !Sub 'aorg.${NamespaceName}'
-            - Name: PG_HOST
-              Value: !GetAtt Db.Endpoint.Address
-            - Name: PG_DATABASE
-              Value: !Ref DbName
-            - Name: PG_USER
-              Value: !Ref DbMasterUsername
-            - Name: AORG_PG_MAX_POOL_SIZE
-              Value: !Sub '${DbMaxPoolSize}'
+            - {Name: AORG_ROLE_TASKS, Value: deferred}
+            - {Name: AORG_UI, Value: !If [UseOrleans, 'false', 'true']}
+            - {Name: AORG_ADMIN_PORT, Value: !If [AdminPort, '8081', '']}
+            - {Name: AWS_REGION, Value: !Ref 'AWS::Region'}
+            - {Name: CLUSTER_HEADLESS_HOST, Value: !Sub 'aorg.${NamespaceName}'}
+            - {Name: PG_HOST, Value: !GetAtt Db.Endpoint.Address}
+            - {Name: PG_DATABASE, Value: !Ref DbName}
+            - {Name: PG_USER, Value: !Ref DbMasterUsername}
+            - {Name: AORG_PG_MAX_POOL_SIZE, Value: !Sub '${DbMaxPoolSize}'}
             - Name: AORG_LOG_LEVEL
               Value: !Ref LogLevel
-            - Name: TOOL_SINK_URL
-              Value: !Sub 'http://tool-sink.${NamespaceName}:9000'
-            - Name: AORG_BEDROCK_KEY_REVISION
-              Value: !Ref BedrockApiKeyRevision
+            - {Name: TOOL_SINK_URL, Value: !Sub 'http://tool-sink.${NamespaceName}:9000'}
+            - {Name: AORG_BEDROCK_KEY_REVISION, Value: !Ref BedrockApiKeyRevision}
           Secrets:
-            - Name: PG_PASSWORD
-              ValueFrom: !Sub '${DbSecret}:password::'
-            - Name: ADMIN_API_KEY
-              ValueFrom: !Ref AdminKeySecret
-            - Name: AORG_CLUSTER_SECRET
-              ValueFrom: !Ref ClusterSecret
+            - {Name: PG_PASSWORD, ValueFrom: !Sub '${DbSecret}:password::'}
+            - {Name: ADMIN_API_KEY, ValueFrom: !Ref AdminKeySecret}
+            - {Name: AORG_CLUSTER_SECRET, ValueFrom: !Ref ClusterSecret}
             - !If
               - UseOrleans
-              - Name: ORLEANS_STORAGE_CONN
-                ValueFrom: !Ref OrleansConnSecret
+              - {Name: ORLEANS_STORAGE_CONN, ValueFrom: !Ref OrleansConnSecret}
               - !Ref AWS::NoValue
             - !If
               - InjectBedrockKey
-              - Name: AWS_BEARER_TOKEN_BEDROCK
-                ValueFrom: !Ref BedrockKeySecret
+              - {Name: AWS_BEARER_TOKEN_BEDROCK, ValueFrom: !Ref BedrockKeySecret}
               - !Ref AWS::NoValue
-          LogConfiguration:
-            LogDriver: awslogs
-            Options:
-              awslogs-group: !Ref LogGroup
-              awslogs-region: !Ref AWS::Region
-              awslogs-stream-prefix: aorg
-      Tags:
-        - Key: project
-          Value: !Ref ProjectTag
+          LogConfiguration: {LogDriver: awslogs, Options: {awslogs-group: !Ref LogGroup, awslogs-region: !Ref 'AWS::Region', awslogs-stream-prefix: aorg}}
+      Tags: [{Key: project, Value: !Ref ProjectTag}]
   AorgLaunchTask:
     Type: AWS::ECS::TaskDefinition
     Condition: UseLaunchOrg
@@ -1251,11 +786,9 @@ Resources:
       NetworkMode: awsvpc
       Cpu: !Ref TaskCpu
       Memory: !Ref TaskMemory
-      RuntimePlatform:
-        CpuArchitecture: !Ref CpuArchitecture
-        OperatingSystemFamily: LINUX
+      RuntimePlatform: {CpuArchitecture: !Ref CpuArchitecture, OperatingSystemFamily: LINUX}
       ExecutionRoleArn: !GetAtt ExecRole.Arn
-      TaskRoleArn: !If [NeedTaskRole, !GetAtt TaskRole.Arn, !Ref AWS::NoValue]
+      TaskRoleArn: !If [NeedTaskRole, !GetAtt TaskRole.Arn, !Ref 'AWS::NoValue']
       Volumes:
         - Name: config
         - !If
@@ -1272,9 +805,7 @@ Resources:
         - Name: bootstrap
           Image: !Ref BootstrapImageUri
           Essential: false
-          EntryPoint:
-            - /bin/bash
-            - -c
+          EntryPoint: [/bin/bash, -c]
           Command:
             - !Sub |
               set -eu
@@ -1355,188 +886,152 @@ Resources:
                 printf '\n[foundry]\nendpoint = "%s"\n' '${!FOUNDRY_ENDPOINT}' >> /config/aorg.toml
                 write_tiers foundry chat_completions native_decisions "$id" >> /config/aorg.toml
               fi
+              if [ -n "$FILES_BUCKET_NAME" ]; then
+                {
+                  printf '\n[files]\nbackend = "s3"\nbucket = "%s"\nregion = "%s"\n' "$FILES_BUCKET_NAME" '${!AWS_REGION}'
+                } >> /config/aorg.toml
+              fi
+              if [ "$SANDBOX_BACKEND" != "none" ]; then
+                {
+                  printf '\n[threads]\n'
+                  if [ "$STATE_STORE" = "efs" ]; then
+                    echo 'backend = "json_dir"'
+                    echo 'path = "/state/threads"'
+                  else
+                    echo 'backend = "postgres"'
+                    echo 'connection_string = "Host=${!PG_HOST};Port=5432;Database=${!PG_DATABASE};Username=${!PG_USER};Password=${!PG_PASSWORD};SSL Mode=Require;Trust Server Certificate=true"'
+                  fi
+                  printf '\n[sandboxes]\nbackend = "%s"\nworkspace_archive = "%s"\n' "$SANDBOX_BACKEND" "$SANDBOX_WORKSPACE_ARCHIVE"
+                  case "$SANDBOX_BACKEND" in
+                    local_dir)
+                      if [ "$STATE_STORE" = "efs" ]; then echo 'root_dir = "/state/sandboxes"'; else echo 'root_dir = "/tmp/aorg-sandboxes"'; fi
+                      ;;
+                    e2b|daytona)
+                      if [ -n "$SANDBOX_API_URL" ]; then printf 'api_url = "%s"\n' "$SANDBOX_API_URL"; fi
+                      if [ "$HAS_SANDBOX_KEY" = "true" ]; then echo 'api_key = "${!SANDBOX_API_KEY}"'; fi
+                      ;;
+                    k8s_agent_sandbox)
+                      if [ -n "$SANDBOX_API_URL" ]; then printf 'api_endpoint = "%s"\n' "$SANDBOX_API_URL"; fi
+                      if [ -n "$SANDBOX_K8S_NAMESPACE" ]; then printf 'namespace = "%s"\n' "$SANDBOX_K8S_NAMESPACE"; fi
+                      if [ -n "$SANDBOX_K8S_TEMPLATE" ]; then printf 'template = "%s"\n' "$SANDBOX_K8S_TEMPLATE"; fi
+                      if [ "$HAS_SANDBOX_KEY" = "true" ]; then echo 'kube_token = "${!SANDBOX_API_KEY}"'; fi
+                      ;;
+                  esac
+                } >> /config/aorg.toml
+              fi
               chmod 644 /config/aorg.toml
               if [ -f "$dest" ]; then chmod 644 "$dest"; fi
           Environment:
-            - Name: ORG_SOURCE_URL
-              Value: !Ref OrgSourceUrl
-            - Name: STATE_STORE
-              Value: !Ref StateStore
-            - Name: ORG_KIND
-              Value: !Ref OrgKind
-            - Name: MODEL_PROVIDER
-              Value: !Ref ModelProvider
-            - Name: MODEL_ID
-              Value: !Ref ModelId
-            - Name: AWS_REGION
-              Value: !Ref AWS::Region
-            - Name: AWS_DEFAULT_REGION
-              Value: !Ref AWS::Region
-          MountPoints:
-            - SourceVolume: config
-              ContainerPath: /config
-          LogConfiguration:
-            LogDriver: awslogs
-            Options:
-              awslogs-group: !Ref LogGroup
-              awslogs-region: !Ref AWS::Region
-              awslogs-stream-prefix: bootstrap
+            - {Name: ORG_SOURCE_URL, Value: !Ref OrgSourceUrl}
+            - {Name: STATE_STORE, Value: !Ref StateStore}
+            - {Name: ORG_KIND, Value: !Ref OrgKind}
+            - {Name: MODEL_PROVIDER, Value: !Ref ModelProvider}
+            - {Name: MODEL_ID, Value: !Ref ModelId}
+            - {Name: FILES_BUCKET_NAME, Value: !Ref FilesBucketName}
+            - {Name: SANDBOX_BACKEND, Value: !Ref SandboxBackend}
+            - {Name: SANDBOX_API_URL, Value: !Ref SandboxApiUrl}
+            - {Name: SANDBOX_WORKSPACE_ARCHIVE, Value: !Ref SandboxWorkspaceArchive}
+            - {Name: SANDBOX_K8S_NAMESPACE, Value: !Ref SandboxK8sNamespace}
+            - {Name: SANDBOX_K8S_TEMPLATE, Value: !Ref SandboxK8sTemplate}
+            - {Name: HAS_SANDBOX_KEY, Value: !If [InjectSandboxKey, 'true', 'false']}
+            - {Name: AWS_REGION, Value: !Ref 'AWS::Region'}
+            - {Name: AWS_DEFAULT_REGION, Value: !Ref 'AWS::Region'}
+          MountPoints: [{SourceVolume: config, ContainerPath: /config}]
+          LogConfiguration: {LogDriver: awslogs, Options: {awslogs-group: !Ref LogGroup, awslogs-region: !Ref 'AWS::Region', awslogs-stream-prefix: bootstrap}}
         - !If
           - OrleansPostgres
           - Name: orleans-schema
             Image: public.ecr.aws/docker/library/postgres:16-alpine
             Essential: false
             EntryPoint: [/bin/sh, -c]
-            Command:
-              - !FindInMap [Orleans, Schema, Sh]
-            Environment:
-              - Name: PGHOST
-                Value: !GetAtt Db.Endpoint.Address
-              - Name: PGDATABASE
-                Value: !Ref DbName
-              - Name: PGUSER
-                Value: !Ref DbMasterUsername
-              - Name: PGSSLMODE
-                Value: require
-            Secrets:
-              - Name: PGPASSWORD
-                ValueFrom: !Sub '${DbSecret}:password::'
-            LogConfiguration:
-              LogDriver: awslogs
-              Options:
-                awslogs-group: !Ref LogGroup
-                awslogs-region: !Ref AWS::Region
-                awslogs-stream-prefix: orleans-schema
+            Command: [!FindInMap [Orleans, Schema, Sh]]
+            Environment: [{Name: PGHOST, Value: !GetAtt Db.Endpoint.Address}, {Name: PGDATABASE, Value: !Ref DbName}, {Name: PGUSER, Value: !Ref DbMasterUsername}, {Name: PGSSLMODE, Value: require}]
+            Secrets: [{Name: PGPASSWORD, ValueFrom: !Sub '${DbSecret}:password::'}]
+            LogConfiguration: {LogDriver: awslogs, Options: {awslogs-group: !Ref LogGroup, awslogs-region: !Ref 'AWS::Region', awslogs-stream-prefix: orleans-schema}}
           - !Ref AWS::NoValue
         - Name: aorg-server
           Image: !Ref ImageUri
           Essential: true
           DependsOn:
-            - ContainerName: bootstrap
-              Condition: SUCCESS
+            - {ContainerName: bootstrap, Condition: SUCCESS}
             - !If
               - OrleansPostgres
-              - ContainerName: orleans-schema
-                Condition: SUCCESS
+              - {ContainerName: orleans-schema, Condition: SUCCESS}
               - !Ref AWS::NoValue
-          PortMappings:
-            - ContainerPort: 8080
-            - ContainerPort: 8081
+          PortMappings: [{ContainerPort: 8080}, {ContainerPort: 8081}]
           StopTimeout: 30
           MountPoints:
-            - SourceVolume: config
-              ContainerPath: /config
-              ReadOnly: true
-            - !If
-              - UseEfs
-              - SourceVolume: state
-                ContainerPath: /state
-              - !Ref AWS::NoValue
+            - {SourceVolume: config, ContainerPath: /config, ReadOnly: true}
+            - !If [UseEfs, {SourceVolume: state, ContainerPath: /state}, !Ref 'AWS::NoValue']
           Environment:
             - Name: AORG_HOST
               Value: 0.0.0.0
-            - Name: AORG_MODE
-              Value: !If [ApiMode, api, appliance]
-            - Name: AORG_SPEC
-              Value: !If [ApiMode, '', !If [UseBundle, '', '/config/org.aorg']]
-            - Name: AORG_BUNDLE
-              Value: !If [ApiMode, '', !If [UseBundle, '/config/org.orgir.json', '']]
-            - Name: AORG_BINDINGS
-              Value: /config/aorg.toml
+            - {Name: AORG_MODE, Value: !If [ApiMode, api, appliance]}
+            - {Name: AORG_SPEC, Value: !If [ApiMode, '', !If [UseBundle, '', '/config/org.aorg']]}
+            - {Name: AORG_BUNDLE, Value: !If [ApiMode, '', !If [UseBundle, '/config/org.orgir.json', '']]}
+            - {Name: AORG_BINDINGS, Value: /config/aorg.toml}
             - !If
               - UseEfsApiRegistry
-              - Name: AORG_REGISTRY_DIR
-                Value: /state/registry
+              - {Name: AORG_REGISTRY_DIR, Value: /state/registry}
               - !Ref AWS::NoValue
-            - Name: AORG_PROOF_POLICY
-              Value: !Ref ProofPolicy
-            - Name: AORG_MOCK_TOOLS
-              Value: !Ref MockTools
-            - Name: AORG_CLUSTER
-              Value: !If [UseOrleans, orleans, !Ref ClusterMode]
+            - {Name: AORG_PROOF_POLICY, Value: !Ref ProofPolicy}
+            - {Name: AORG_MOCK_TOOLS, Value: !Ref MockTools}
+            - {Name: AORG_CLUSTER, Value: !If [UseOrleans, orleans, !Ref ClusterMode]}
             - !If
               - UseOrleans
-              - Name: ORLEANS_PROVIDER
-                Value: !Ref OrleansProvider
+              - {Name: ORLEANS_PROVIDER, Value: !Ref OrleansProvider}
               - !Ref AWS::NoValue
-            - Name: AORG_ROLE_TASKS
-              Value: deferred
-            - Name: AORG_UI
-              Value: !If [UseOrleans, 'false', 'true']
-            - Name: AORG_ADMIN_PORT
-              Value: !If [AdminPort, '8081', '']
-            - Name: AWS_REGION
-              Value: !Ref AWS::Region
-            - Name: AWS_DEFAULT_REGION
-              Value: !Ref AWS::Region
-            - Name: CLUSTER_HEADLESS_HOST
-              Value: !Sub 'aorg.${NamespaceName}'
-            - Name: PG_HOST
-              Value: !GetAtt Db.Endpoint.Address
-            - Name: PG_DATABASE
-              Value: !Ref DbName
-            - Name: PG_USER
-              Value: !Ref DbMasterUsername
-            - Name: AORG_PG_MAX_POOL_SIZE
-              Value: !Sub '${DbMaxPoolSize}'
+            - {Name: AORG_ROLE_TASKS, Value: deferred}
+            - {Name: AORG_UI, Value: !If [UseOrleans, 'false', 'true']}
+            - {Name: AORG_ADMIN_PORT, Value: !If [AdminPort, '8081', '']}
+            - {Name: AWS_REGION, Value: !Ref 'AWS::Region'}
+            - {Name: AWS_DEFAULT_REGION, Value: !Ref 'AWS::Region'}
+            - {Name: CLUSTER_HEADLESS_HOST, Value: !Sub 'aorg.${NamespaceName}'}
+            - {Name: PG_HOST, Value: !GetAtt Db.Endpoint.Address}
+            - {Name: PG_DATABASE, Value: !Ref DbName}
+            - {Name: PG_USER, Value: !Ref DbMasterUsername}
+            - {Name: AORG_PG_MAX_POOL_SIZE, Value: !Sub '${DbMaxPoolSize}'}
             - Name: AORG_LOG_LEVEL
               Value: !Ref LogLevel
-            - Name: TOOL_SINK_URL
-              Value: !Sub 'http://tool-sink.${NamespaceName}:9000'
+            - {Name: TOOL_SINK_URL, Value: !Sub 'http://tool-sink.${NamespaceName}:9000'}
             - !If
               - FoundryProvider
-              - Name: FOUNDRY_ENDPOINT
-                Value: !Ref FoundryEndpoint
+              - {Name: FOUNDRY_ENDPOINT, Value: !Ref FoundryEndpoint}
               - !Ref AWS::NoValue
             - !If
               - FoundryProvider
-              - Name: AZURE_TENANT_ID
-                Value: !Ref AzureTenantId
+              - {Name: AZURE_TENANT_ID, Value: !Ref AzureTenantId}
               - !Ref AWS::NoValue
             - !If
               - FoundryProvider
-              - Name: AZURE_CLIENT_ID
-                Value: !Ref AzureClientId
+              - {Name: AZURE_CLIENT_ID, Value: !Ref AzureClientId}
               - !Ref AWS::NoValue
-            - Name: AORG_BEDROCK_KEY_REVISION
-              Value: !Ref BedrockApiKeyRevision
+            - {Name: AORG_BEDROCK_KEY_REVISION, Value: !Ref BedrockApiKeyRevision}
           Secrets:
-            - Name: PG_PASSWORD
-              ValueFrom: !Sub '${DbSecret}:password::'
-            - Name: ADMIN_API_KEY
-              ValueFrom: !Ref AdminKeySecret
-            - Name: AORG_CLUSTER_SECRET
-              ValueFrom: !Ref ClusterSecret
+            - {Name: PG_PASSWORD, ValueFrom: !Sub '${DbSecret}:password::'}
+            - {Name: ADMIN_API_KEY, ValueFrom: !Ref AdminKeySecret}
+            - {Name: AORG_CLUSTER_SECRET, ValueFrom: !Ref ClusterSecret}
             - !If
               - UseOrleans
-              - Name: ORLEANS_STORAGE_CONN
-                ValueFrom: !Ref OrleansConnSecret
+              - {Name: ORLEANS_STORAGE_CONN, ValueFrom: !Ref OrleansConnSecret}
               - !Ref AWS::NoValue
             - !If
               - InjectAzureSecret
-              - Name: AZURE_CLIENT_SECRET
-                ValueFrom: !Ref AzureClientSecretResource
+              - {Name: AZURE_CLIENT_SECRET, ValueFrom: !Ref AzureClientSecretResource}
               - !Ref AWS::NoValue
             - !If
               - InjectBedrockKey
-              - Name: AWS_BEARER_TOKEN_BEDROCK
-                ValueFrom: !Ref BedrockKeySecret
+              - {Name: AWS_BEARER_TOKEN_BEDROCK, ValueFrom: !Ref BedrockKeySecret}
               - !Ref AWS::NoValue
-          LogConfiguration:
-            LogDriver: awslogs
-            Options:
-              awslogs-group: !Ref LogGroup
-              awslogs-region: !Ref AWS::Region
-              awslogs-stream-prefix: aorg
-      Tags:
-        - Key: project
-          Value: !Ref ProjectTag
+            - !If
+              - InjectSandboxKey
+              - {Name: SANDBOX_API_KEY, ValueFrom: !Ref SandboxKeySecret}
+              - !Ref AWS::NoValue
+          LogConfiguration: {LogDriver: awslogs, Options: {awslogs-group: !Ref LogGroup, awslogs-region: !Ref 'AWS::Region', awslogs-stream-prefix: aorg}}
+      Tags: [{Key: project, Value: !Ref ProjectTag}]
   AorgService:
     Type: AWS::ECS::Service
-    DependsOn:
-      - Listener
-      - PublicDefault
-      - NetworkReady
+    DependsOn: [Listener, PublicDefault, NetworkReady]
     Properties:
       ServiceName: aorg-server
       Cluster: !Ref Cluster
@@ -1547,60 +1042,28 @@ Resources:
       DeploymentConfiguration:
         MinimumHealthyPercent: !If [UseEfs, 0, 100]
         MaximumPercent: !If [UseEfs, 100, 200]
-        DeploymentCircuitBreaker:
-          Enable: true
-          Rollback: true
-      LoadBalancers:
-        - ContainerName: aorg-server
-          ContainerPort: 8080
-          TargetGroupArn: !Ref Tg
-      ServiceRegistries:
-        - RegistryArn: !GetAtt AorgDiscovery.Arn
+        DeploymentCircuitBreaker: {Enable: true, Rollback: true}
+      LoadBalancers: [{ContainerName: aorg-server, ContainerPort: 8080, TargetGroupArn: !Ref Tg}]
+      ServiceRegistries: [{RegistryArn: !GetAtt AorgDiscovery.Arn}]
       NetworkConfiguration:
         AwsvpcConfiguration:
           AssignPublicIp: !If [PrivateTasks, DISABLED, ENABLED]
-          Subnets: !If
-            - PrivateTasks
-            - [!Ref PrivateA, !Ref PrivateB]
-            - [!Ref PublicA, !Ref PublicB]
-          SecurityGroups:
-            - !Ref TaskSg
+          Subnets: !If [PrivateTasks, [!Ref PrivateA, !Ref PrivateB], [!Ref PublicA, !Ref PublicB]]
+          SecurityGroups: [!Ref TaskSg]
       PropagateTags: SERVICE
-      Tags:
-        - Key: project
-          Value: !Ref ProjectTag
+      Tags: [{Key: project, Value: !Ref ProjectTag}]
 
 Outputs:
-  AppUrl:
-    Description: App URL.
-    Value: !If [HasCert, !Sub 'https://${Alb.DNSName}', !Sub 'http://${Alb.DNSName}']
-  AlbUrl:
-    Description: ALB URL.
-    Value: !Sub 'http://${Alb.DNSName}'
-  ClusterName:
-    Value: !Ref Cluster
-  ServiceName:
-    Value: aorg-server
-  AdminApiKeySecretName:
-    Description: Admin API key secret.
-    Value: !Sub '${AWS::StackName}/admin-api-key'
-  DbSecretName:
-    Description: RDS secret.
-    Value: !Sub '${AWS::StackName}/db'
-  DbEndpoint:
-    Value: !GetAtt Db.Endpoint.Address
-  LogGroup:
-    Value: !Ref LogGroup
-  TaskSecurityGroup:
-    Value: !Ref TaskSg
-  PublicSubnets:
-    Value: !Join [',', [!Ref PublicA, !Ref PublicB]]
-  ExecRoleArn:
-    Value: !GetAtt ExecRole.Arn
-  OrleansConnSecretName:
-    Condition: UseOrleans
-    Description: ORLEANS_STORAGE_CONN secret.
-    Value: !Sub '${AWS::StackName}/orleans-conn'
-  TaskRoleArn:
-    Condition: NeedTaskRole
-    Value: !GetAtt TaskRole.Arn
+  AppUrl: {Description: App URL., Value: !If [HasCert, !Sub 'https://${Alb.DNSName}', !Sub 'http://${Alb.DNSName}']}
+  AlbUrl: {Description: ALB URL., Value: !Sub 'http://${Alb.DNSName}'}
+  ClusterName: {Value: !Ref Cluster}
+  ServiceName: {Value: aorg-server}
+  AdminApiKeySecretName: {Description: Admin API key secret., Value: !Sub '${AWS::StackName}/admin-api-key'}
+  DbSecretName: {Description: RDS secret., Value: !Sub '${AWS::StackName}/db'}
+  DbEndpoint: {Value: !GetAtt Db.Endpoint.Address}
+  LogGroup: {Value: !Ref LogGroup}
+  TaskSecurityGroup: {Value: !Ref TaskSg}
+  PublicSubnets: {Value: !Join [',', [!Ref PublicA, !Ref PublicB]]}
+  ExecRoleArn: {Value: !GetAtt ExecRole.Arn}
+  OrleansConnSecretName: {Condition: UseOrleans, Value: !Sub '${AWS::StackName}/orleans-conn'}
+  TaskRoleArn: {Condition: NeedTaskRole, Value: !GetAtt TaskRole.Arn}

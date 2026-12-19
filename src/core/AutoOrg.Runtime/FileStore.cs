@@ -400,7 +400,7 @@ public static class FileStoreFactory
                 ResolvePath(cfg.Path ?? ".aorg-files", baseDirectory),
                 cfg.MaxBytes, cfg.MaxModelBytes, ttl, cfg.AllowedMediaTypes),
             _ => throw new NotSupportedException(
-                $"Unknown [files].backend '{cfg.Backend}'. Built-in backends: 'in_memory', 'local' (register cloud plugins such as AzureStoragePersistence for 'azure_blob').")
+                $"Unknown [files].backend '{cfg.Backend}'. Built-in backends: 'in_memory', 'local' (register cloud plugins such as S3Persistence for 's3' or AzureStoragePersistence for 'azure_blob').")
         };
     }
 

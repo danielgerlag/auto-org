@@ -458,4 +458,24 @@ def create_file_store(files_cfg: Mapping[str, Any] | None, base_dir: Path | None
         if not p.is_absolute() and base_dir is not None:
             p = (base_dir / p).resolve()
         return LocalFileStore(p, max_bytes=max_bytes, max_model_bytes=max_model_bytes, ttl_hours=ttl_hours, allowed_media_types=allowed)
-    raise ValueError(f"Unknown [files].backend '{backend}'. Expected 'in_memory', 'local', or a registered plugin.")
+    if backend == "s3":
+        from .backends.s3 import S3FileStore
+        raw_fps = cfg.get("force_path_style")
+        fps: bool | None = None
+        if raw_fps is not None:
+            fps = str(raw_fps).strip().lower() == "true" if not isinstance(raw_fps, bool) else raw_fps
+        return S3FileStore(
+            bucket=str(cfg.get("bucket") or ""),
+            prefix=str(cfg["prefix"]) if cfg.get("prefix") is not None else None,
+            region=str(cfg["region"]) if cfg.get("region") is not None else None,
+            endpoint_url=str(cfg.get("endpoint") or cfg.get("endpoint_url") or "") or None,
+            force_path_style=fps,
+            access_key_id=str(cfg["access_key_id"]) if cfg.get("access_key_id") is not None else None,
+            secret_access_key=str(cfg["secret_access_key"]) if cfg.get("secret_access_key") is not None else None,
+            session_token=str(cfg["session_token"]) if cfg.get("session_token") is not None else None,
+            max_bytes=max_bytes,
+            max_model_bytes=max_model_bytes,
+            ttl_hours=ttl_hours,
+            allowed_media_types=allowed,
+        )
+    raise ValueError(f"Unknown [files].backend '{backend}'. Expected 'in_memory', 'local', 's3', or a registered plugin.")
