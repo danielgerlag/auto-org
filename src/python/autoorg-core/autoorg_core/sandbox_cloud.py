@@ -36,6 +36,16 @@ from .sandbox import (
     safe_token,
     utc_now_iso,
 )
+from .sandbox_proxy import (
+    DAYTONA_MAX_NETWORK_ALLOW_LIST_ENTRIES,
+    build_provision_proxy_ca_cmd,
+    extract_provider_error_message,
+    get_configured_cloud_proxy_host,
+    is_loopback_or_unspecified_host,
+    parse_http_proxy_url,
+    resolve_effective_external_proxy_url,
+    resolve_proxy_ipv4_cidrs,
+)
 
 
 _DEFAULT_K8S_SA_DIR = "/var/run/secrets/kubernetes.io/serviceaccount"
@@ -470,9 +480,40 @@ def _validate_cloud_egress(backend: str, cfg: dict[str, Any], profile_cfg: dict[
     egress = str(profile_cfg.get("egress", "deny_all")).strip().lower()
     if egress == "allow_all":
         return
+
+    kind = backend.strip().lower()
     raw_enforced = cfg.get("egress_enforced", False)
     enforced = bool(raw_enforced) if isinstance(raw_enforced, bool) else str(raw_enforced).strip().lower() == "true"
-    has_ext_proxy = bool(str(cfg.get("external_proxy_url") or "").strip())
+
+    proxy_public_url = str(cfg.get("proxy_public_url") or "").strip()
+    external_proxy_url = str(cfg.get("external_proxy_url") or "").strip()
+    if proxy_public_url:
+        parse_http_proxy_url(proxy_public_url, "proxy_public_url")
+    if external_proxy_url:
+        parse_http_proxy_url(external_proxy_url, "external_proxy_url")
+
+    if kind in ("e2b", "daytona"):
+        if egress == "deny_all":
+            return
+        if egress == "proxy_only":
+            configured_host = get_configured_cloud_proxy_host(cfg)
+            if configured_host and not is_loopback_or_unspecified_host(configured_host):
+                return
+            if enforced and not configured_host:
+                return
+            if configured_host:
+                raise SandboxError(
+                    "PROVIDER_ERROR",
+                    f"Cloud sandbox backend '{backend}' with profile egress='proxy_only' cannot route to loopback/unspecified proxy host '{configured_host}'. "
+                    "Configure a routable [sandboxes].proxy_host, [sandboxes].proxy_public_url, or [sandboxes].external_proxy_url.",
+                )
+            raise SandboxError(
+                "PROVIDER_ERROR",
+                f"Cloud sandbox backend '{backend}' with profile egress='proxy_only' requires a routable proxy endpoint so provider firewall rules can restrict egress to the proxy. "
+                "Configure [sandboxes].proxy_host (with optional proxy_port), [sandboxes].proxy_public_url, or [sandboxes].external_proxy_url (or set [sandboxes].egress_enforced = true / use egress='allow_all').",
+            )
+
+    has_ext_proxy = bool(external_proxy_url)
     if not enforced and not (egress == "proxy_only" and has_ext_proxy):
         raise SandboxError(
             "PROVIDER_ERROR",
@@ -496,10 +537,10 @@ def _build_merged_remote_env(
         env[str(k)] = str(v)
     if hooks is not None:
         env.update(hooks.container_env)
-    ext_proxy = str(cfg.get("external_proxy_url") or "").strip()
-    if ext_proxy:
+    effective_proxy = resolve_effective_external_proxy_url(cfg, profile_cfg, hooks)
+    if effective_proxy:
         for pk in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
-            env[pk] = ext_proxy
+            env[pk] = effective_proxy
     for k, v in (extra_env or {}).items():
         env[str(k)] = str(v)
     for cred in profile_cfg.get("credentials") or []:
@@ -967,6 +1008,71 @@ class CloudSandboxProvider:
             hdrs["x-ms-apikey"] = self._api_key
         return hdrs
 
+    def _build_remote_create_payload(
+        self,
+        sandbox_id: str,
+        profile_cfg: dict[str, Any],
+        merged_env: dict[str, str],
+    ) -> dict[str, Any]:
+        egress = str(profile_cfg.get("egress", "deny_all")).strip().lower()
+        payload: dict[str, Any] = {
+            "id": sandbox_id,
+            "image": profile_cfg.get("image") or "python:3.12-slim",
+            "egress": profile_cfg.get("egress", "deny_all"),
+            "allowedHosts": profile_cfg.get("allowed_hosts") or [],
+            "env": merged_env,
+        }
+        resolver = getattr(self, "_proxy_host_resolver", None)
+        if self.backend_name == "e2b":
+            if egress == "deny_all":
+                payload["network"] = {"denyOut": ["0.0.0.0/0"]}
+            elif egress == "proxy_only":
+                proxy_host = get_configured_cloud_proxy_host(self._cfg)
+                if proxy_host:
+                    allow_out = resolve_proxy_ipv4_cidrs(proxy_host, self.backend_name, resolver=resolver)
+                    payload["network"] = {"allowOut": allow_out, "denyOut": ["0.0.0.0/0"]}
+        elif self.backend_name == "daytona":
+            if egress == "deny_all":
+                payload["networkBlockAll"] = True
+            elif egress == "proxy_only":
+                proxy_host = get_configured_cloud_proxy_host(self._cfg)
+                if proxy_host:
+                    cidrs = resolve_proxy_ipv4_cidrs(
+                        proxy_host,
+                        self.backend_name,
+                        max_entries=DAYTONA_MAX_NETWORK_ALLOW_LIST_ENTRIES,
+                        resolver=resolver,
+                    )
+                    payload["networkAllowList"] = ",".join(cidrs)
+                    outbound_proxy = merged_env.get("HTTP_PROXY")
+                    if outbound_proxy:
+                        has_ext_or_pub = bool(str(self._cfg.get("proxy_public_url") or "").strip()) or bool(
+                            str(self._cfg.get("external_proxy_url") or "").strip()
+                        )
+                        if not outbound_proxy.lower().startswith("https://") or has_ext_or_pub:
+                            payload["outboundProxyUrl"] = outbound_proxy
+        return payload
+
+    def _build_create_failure_error(self, status_code: int, response_body: str, egress: str) -> SandboxError:
+        detail = extract_provider_error_message(response_body)
+        suffix = f": {detail}" if detail else ""
+        low = detail.lower()
+        if (
+            self.backend_name == "daytona"
+            and egress.strip().lower() != "allow_all"
+            and (status_code in (400, 403) or "network access is restricted" in low or "cannot be overridden" in low)
+        ):
+            return SandboxError(
+                "PROVIDER_ERROR",
+                f"Daytona rejected sandbox creation with egress='{egress}' (HTTP {status_code}){suffix}. "
+                "Your Daytona organization tier may restrict sandbox-level network allow-lists or overrides (Daytona Tier 3/4 is required for custom networkAllowList/domainAllowList). "
+                "Use a Daytona tier that permits sandbox network overrides, or configure egress='allow_all'.",
+            )
+        return SandboxError(
+            "PROVIDER_ERROR",
+            f"Failed to create {self.backend_name} sandbox (HTTP {status_code}){suffix}",
+        )
+
     def _purge_aca_session_files(self, sandbox_id: str) -> None:
         sep = "&" if "?" in f"/files?identifier={quote(sandbox_id, safe='')}" else "?"
         list_url = f"{self._endpoint.rstrip('/')}/files?identifier={quote(sandbox_id, safe='')}{sep}api-version={quote(self._api_version, safe='')}"
@@ -1038,13 +1144,16 @@ class CloudSandboxProvider:
                     ready_claim = k8s.wait_for_sandbox_claim_ready(resolved_namespace, self._k8s_api_version, claim, timeout_sec=self._k8s_wait_timeout)
                     resolved_sandbox, resolved_pod = k8s.resolve_claim_to_pod(resolved_namespace, self._k8s_api_version, claim, ready_claim=ready_claim)
             elif self.backend_name in ("daytona", "e2b") and created:
-                resp = _http_json("POST", f"{self._endpoint.rstrip('/')}/sandboxes", {
-                    "id": sandbox_id,
-                    "image": profile_cfg.get("image") or "python:3.12-slim",
-                    "egress": profile_cfg.get("egress", "deny_all"),
-                    "allowedHosts": profile_cfg.get("allowed_hosts") or [],
-                    "env": merged_env,
-                }, self._headers())
+                create_payload = self._build_remote_create_payload(sandbox_id, profile_cfg, merged_env)
+                try:
+                    resp = _http_json("POST", f"{self._endpoint.rstrip('/')}/sandboxes", create_payload, self._headers())
+                except HTTPError as err:
+                    body_text = ""
+                    try:
+                        body_text = err.read().decode("utf-8", errors="replace")
+                    except Exception:
+                        pass
+                    raise self._build_create_failure_error(err.code, body_text, str(profile_cfg.get("egress", "deny_all"))) from err
                 if isinstance(resp.get("id"), str) and resp["id"]:
                     sandbox_id = resp["id"]
             elif self.backend_name == "aca_sandbox" and not self._endpoint:
@@ -1075,6 +1184,13 @@ class CloudSandboxProvider:
                 if self.backend_name == "k8s_agent_sandbox"
                 else AcaOrRemoteSandbox(self, profile_cfg, readonly_set, lease, hooks)
             )
+            if hooks is not None and hooks.proxy_ca_pem and self.backend_name in ("k8s_agent_sandbox", "daytona", "e2b"):
+                ca_res = sbx.exec(build_provision_proxy_ca_cmd(hooks.proxy_ca_pem), timeout_sec=30)
+                if ca_res.exit_code != 0:
+                    raise SandboxError(
+                        "PROVIDER_ERROR",
+                        f"Failed to provision proxy CA bundle in {self.backend_name} sandbox: {ca_res.stderr}",
+                    )
             if created and profile_cfg.get("seed_files"):
                 _apply_seed_files_to_remote(sbx, self._base_dir, self._file_store, profile_cfg, readonly_set)
                 if readonly_set:

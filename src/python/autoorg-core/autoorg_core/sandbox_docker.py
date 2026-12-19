@@ -39,6 +39,7 @@ from .sandbox import (
     safe_token,
     utc_now_iso,
 )
+from .sandbox_proxy import build_provision_proxy_ca_cmd, resolve_effective_external_proxy_url
 from .sandbox_local import list_directory_entries
 
 
@@ -841,11 +842,11 @@ class DockerSandbox:
             for k, v in self._hooks.container_env.items():
                 hook_keys.add(k.lower())
                 env_map[k] = v
-        ext_proxy = str(self._provider._cfg.get("external_proxy_url") or "").strip()
-        if ext_proxy:
+        effective_proxy = resolve_effective_external_proxy_url(self._provider._cfg, self._profile, self._hooks)
+        if effective_proxy:
             for pk in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
                 hook_keys.add(pk.lower())
-                env_map[pk] = ext_proxy
+                env_map[pk] = effective_proxy
         for k, v in (extra_env or {}).items():
             if k.lower() not in hook_keys:
                 env_map[k] = v
@@ -1405,7 +1406,9 @@ class DockerSandboxProvider:
 
                 custom_network = str(self._cfg.get("docker_network") or "").strip()
                 external_proxy_url = str(self._cfg.get("external_proxy_url") or "").strip()
+                proxy_public_url = str(self._cfg.get("proxy_public_url") or "").strip()
                 custom_proxy_host = str(self._cfg.get("proxy_host") or "").strip()
+                has_custom_proxy_endpoint = bool(custom_proxy_host or proxy_public_url)
                 egress_enforced = _DockerSdkClient._parse_bool_option(self._cfg, "egress_enforced") is True
 
                 host_config: dict[str, Any] = {
@@ -1433,14 +1436,14 @@ class DockerSandboxProvider:
                                 "Use an internal network ('docker network create --internal ...'), or set [sandboxes].egress_enforced = true if external firewall/network policy enforces egress.",
                             )
                         host_config["NetworkMode"] = custom_network
-                    elif self._is_remote_host and (external_proxy_url or (custom_proxy_host and egress_enforced)):
-                        # Remote Docker host routing to external_proxy_url or an operator-enforced proxy_host cannot use an --internal bridge.
+                    elif self._is_remote_host and (external_proxy_url or (has_custom_proxy_endpoint and egress_enforced)):
+                        # Remote Docker host routing to external_proxy_url or an operator-enforced proxy_host/proxy_public_url cannot use an --internal bridge.
                         pass
-                    elif self._is_remote_host and custom_proxy_host:
+                    elif self._is_remote_host and has_custom_proxy_endpoint:
                         raise SandboxError(
                             "PROVIDER_ERROR",
-                            f"Remote Docker host ({self._docker.endpoint_description}) with egress='proxy_only' and proxy_host='{custom_proxy_host}' cannot reach proxy_host from an '--internal' bridge network. "
-                            "Configure [sandboxes].docker_network with a route to proxy_host, set [sandboxes].egress_enforced = true (when host firewall rules enforce egress), supply [sandboxes].external_proxy_url, or use egress='allow_all'.",
+                            f"Remote Docker host ({self._docker.endpoint_description}) with egress='proxy_only' and proxy_host/proxy_public_url='{custom_proxy_host or proxy_public_url}' cannot reach the proxy from an '--internal' bridge network. "
+                            "Configure [sandboxes].docker_network with a route to the proxy, set [sandboxes].egress_enforced = true (when host firewall rules enforce egress), supply [sandboxes].external_proxy_url, or use egress='allow_all'.",
                         )
                     else:
                         host_config["NetworkMode"] = self._ensure_internal_network_or_raise()
@@ -1453,7 +1456,7 @@ class DockerSandboxProvider:
                         )
                     host_config["NetworkMode"] = custom_network
 
-                if hooks is not None and not custom_proxy_host and egress != "deny_all":
+                if hooks is not None and not has_custom_proxy_endpoint and egress != "deny_all":
                     host_config["ExtraHosts"] = ["host.docker.internal:host-gateway"]
 
                 env_map: dict[str, str] = {}
@@ -1471,9 +1474,10 @@ class DockerSandboxProvider:
                 if hooks is not None:
                     for ek, ev in hooks.container_env.items():
                         env_map[ek] = ev
-                if external_proxy_url:
+                effective_proxy = resolve_effective_external_proxy_url(self._cfg, profile_cfg, hooks)
+                if effective_proxy:
                     for pk in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
-                        env_map[pk] = external_proxy_url
+                        env_map[pk] = effective_proxy
 
                 env_list = [f"{ek}={ev}" for ek, ev in env_map.items()]
 
@@ -1518,6 +1522,19 @@ class DockerSandboxProvider:
 
             if not exists and (created or not vol_existed) and not hydrated and profile_cfg.get("seed_files"):
                 self._seed_files(container, workdir, profile_cfg, readonly_set)
+
+            if hooks is not None and hooks.proxy_ca_pem:
+                ca_res = self._exec_text(
+                    container,
+                    ["sh", "-c", build_provision_proxy_ca_cmd(hooks.proxy_ca_pem)],
+                    working_dir=workdir,
+                    timeout_sec=30,
+                )
+                if ca_res.exit_code != 0:
+                    raise SandboxError(
+                        "PROVIDER_ERROR",
+                        f"Failed to provision proxy CA bundle in Docker sandbox '{container}': {ca_res.stderr}",
+                    )
 
             meta = {"container": container, "volume": volume, "image": image}
             if readonly_set:

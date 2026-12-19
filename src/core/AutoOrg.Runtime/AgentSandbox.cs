@@ -128,7 +128,8 @@ public sealed record SandboxRuntimeHooks(
     string LeaseToken,
     IReadOnlyDictionary<string, string> ContainerEnv,
     IReadOnlyDictionary<string, string> HostEnv,
-    Action Revoke);
+    Action Revoke,
+    string? ProxyCaCertificatePem = null);
 
 public interface IAgentSandboxProvider : IAsyncDisposable
 {

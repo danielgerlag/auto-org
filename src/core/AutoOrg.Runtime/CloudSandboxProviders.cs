@@ -3,7 +3,9 @@ using System.Diagnostics;
 using System.Formats.Tar;
 using System.Globalization;
 using System.IO.Compression;
+using System.Net;
 using System.Net.Http.Headers;
+using System.Net.Sockets;
 using System.Text;
 using System.Text.Json;
 using AutoOrg.Core;
@@ -48,15 +50,271 @@ internal static class CloudSandboxHelpers
     public static string BuildJailedDeleteCmd(string workdir, string target)
         => $"w=$(cd {ShellQuote(workdir)} && pwd -P); f={ShellQuote(target)}; [ -e \"$f\" ] || [ -L \"$f\" ] || exit 44; anc=$(dirname \"$f\"); rp=$(cd \"$anc\" 2>/dev/null && pwd -P) || exit 45; case \"$rp\" in \"$w\"|\"$w\"/*) ;; *) exit 45 ;; esac; rm -rf \"$f\"";
 
+    private const int DaytonaMaxNetworkAllowListEntries = 10;
+    public const string ContainerProxyCaPath = "/tmp/.aorg-proxy-ca.pem";
+    public const string ContainerProxyCaBundlePath = "/tmp/.aorg-proxy-ca-bundle.pem";
+    public const string ContainerProxyCurlHomePath = "/tmp/.aorg-proxy-curl";
+
+    public static void PopulateProxyCaEnv(IDictionary<string, string> env, string caCertPath, string caBundlePath, string curlHomePath)
+    {
+        env["AORG_PROXY_CA_CERT"] = caCertPath;
+        env["AORG_PROXY_CA_BUNDLE"] = caBundlePath;
+        env["SSL_CERT_FILE"] = caBundlePath;
+        env["REQUESTS_CA_BUNDLE"] = caBundlePath;
+        env["CURL_CA_BUNDLE"] = caBundlePath;
+        env["CURL_HOME"] = curlHomePath;
+        env["GIT_SSL_CAINFO"] = caBundlePath;
+        env["GIT_CONFIG_COUNT"] = "2";
+        env["GIT_CONFIG_KEY_0"] = "http.proxySSLCAInfo";
+        env["GIT_CONFIG_VALUE_0"] = caBundlePath;
+        env["GIT_CONFIG_KEY_1"] = "http.proxyAuthMethod";
+        env["GIT_CONFIG_VALUE_1"] = "basic";
+        env["NODE_EXTRA_CA_CERTS"] = caCertPath;
+    }
+
+    public static string BuildProvisionProxyCaCmd(string caPem)
+    {
+        var b64 = Convert.ToBase64String(Encoding.UTF8.GetBytes(caPem.TrimEnd() + "\n"));
+        return $"printf '%s' {ShellQuote(b64)} | base64 -d > {ContainerProxyCaPath}.tmp && mv {ContainerProxyCaPath}.tmp {ContainerProxyCaPath} && " +
+               "sys=''; for p in /etc/ssl/certs/ca-certificates.crt /etc/pki/tls/certs/ca-bundle.crt /etc/ssl/cert.pem /etc/ssl/certs/ca-bundle.crt; do " +
+               "[ -r \"$p\" ] && sys=\"$p\" && break; done; " +
+               $"if [ -n \"$sys\" ]; then {{ cat \"$sys\"; printf '\\n'; cat {ContainerProxyCaPath}; }} > {ContainerProxyCaBundlePath}.tmp; " +
+               $"else cp {ContainerProxyCaPath} {ContainerProxyCaBundlePath}.tmp; fi && " +
+               $"mv {ContainerProxyCaBundlePath}.tmp {ContainerProxyCaBundlePath} && " +
+               $"mkdir -p {ContainerProxyCurlHomePath} && printf 'proxy-cacert = %s\\n' {ShellQuote(ContainerProxyCaBundlePath)} > {ContainerProxyCurlHomePath}/.curlrc && " +
+               $"chmod 644 {ContainerProxyCaPath} {ContainerProxyCaBundlePath} {ContainerProxyCurlHomePath}/.curlrc";
+    }
+
+    public static Uri ParseHttpProxyUri(string rawUrl, string optionName)
+    {
+        if (string.IsNullOrWhiteSpace(rawUrl)
+            || !Uri.TryCreate(rawUrl.Trim(), UriKind.Absolute, out var uri)
+            || (uri.Scheme is not ("http" or "https"))
+            || string.IsNullOrWhiteSpace(uri.Host))
+        {
+            throw new SandboxException(SandboxErrorCode.ProviderError,
+                $"Invalid [sandboxes].{optionName} '{rawUrl}': expected an absolute http:// or https:// URL with a host.");
+        }
+        return uri;
+    }
+
+    public static bool HasUrlUserInfo(string? rawUrl)
+        => !string.IsNullOrWhiteSpace(rawUrl)
+           && Uri.TryCreate(rawUrl.Trim(), UriKind.Absolute, out var uri)
+           && !string.IsNullOrEmpty(uri.UserInfo);
+
+    public static bool IsLoopbackOrUnspecifiedHost(string? host)
+    {
+        if (string.IsNullOrWhiteSpace(host)) return true;
+        var clean = host.Trim().Trim('[', ']').TrimEnd('.');
+        if (string.IsNullOrEmpty(clean) || string.Equals(clean, "localhost", StringComparison.OrdinalIgnoreCase))
+            return true;
+        if (IPAddress.TryParse(clean, out var ip))
+        {
+            if (ip.IsIPv4MappedToIPv6) ip = ip.MapToIPv4();
+            return IPAddress.IsLoopback(ip) || ip.Equals(IPAddress.Any) || ip.Equals(IPAddress.IPv6Any);
+        }
+        return false;
+    }
+
+    public static bool TryGetConfiguredCloudProxyHost(SandboxBindingEntry binding, out string host)
+    {
+        host = "";
+        var opts = binding.Options;
+        if (opts is null) return false;
+        var proxyPublicUrl = opts.GetValueOrDefault("proxy_public_url")?.Trim();
+        if (!string.IsNullOrWhiteSpace(proxyPublicUrl))
+        {
+            host = ParseHttpProxyUri(proxyPublicUrl, "proxy_public_url").Host.Trim('[', ']');
+            return !string.IsNullOrWhiteSpace(host);
+        }
+        var externalProxyUrl = opts.GetValueOrDefault("external_proxy_url")?.Trim();
+        if (!string.IsNullOrWhiteSpace(externalProxyUrl))
+        {
+            host = ParseHttpProxyUri(externalProxyUrl, "external_proxy_url").Host.Trim('[', ']');
+            return !string.IsNullOrWhiteSpace(host);
+        }
+        var proxyHost = opts.GetValueOrDefault("proxy_host")?.Trim();
+        if (!string.IsNullOrWhiteSpace(proxyHost))
+        {
+            host = proxyHost.Trim('[', ']');
+            return !string.IsNullOrWhiteSpace(host);
+        }
+        return false;
+    }
+
+    private static string FormatAuthority(Uri uri)
+    {
+        var host = uri.HostNameType == UriHostNameType.IPv6 && !uri.Host.StartsWith('[')
+            ? $"[{uri.Host}]"
+            : uri.Host;
+        return uri.IsDefaultPort ? host : $"{host}:{uri.Port}";
+    }
+
+    public static string BuildAuthenticatedProxyUrl(string baseUrl, string token, string optionName = "proxy_public_url")
+    {
+        var uri = ParseHttpProxyUri(baseUrl, optionName);
+        var authority = FormatAuthority(uri);
+        if (!string.IsNullOrEmpty(uri.UserInfo))
+            return $"{uri.Scheme}://{uri.UserInfo}@{authority}";
+        return $"{uri.Scheme}://aorg:{Uri.EscapeDataString(token)}@{authority}";
+    }
+
+    public static string BuildGatewayUrlFromBase(string baseUrl, string ruleName, string optionName = "proxy_public_url")
+    {
+        var uri = ParseHttpProxyUri(baseUrl, optionName);
+        var authority = FormatAuthority(uri);
+        var basePath = uri.AbsolutePath.TrimEnd('/');
+        return $"{uri.Scheme}://{authority}{basePath}/_aorg_gateway/{Uri.EscapeDataString(ruleName)}";
+    }
+
+    public static string? TryExtractBuiltInProxyLeaseToken(SandboxRuntimeHooks? hooks)
+    {
+        if (hooks is null) return null;
+        foreach (var key in new[] { "HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy" })
+        {
+            if (hooks.ContainerEnv.TryGetValue(key, out var raw)
+                && Uri.TryCreate(raw, UriKind.Absolute, out var uri)
+                && !string.IsNullOrEmpty(uri.UserInfo))
+            {
+                var idx = uri.UserInfo.IndexOf(':');
+                if (idx > 0
+                    && string.Equals(uri.UserInfo[..idx], "aorg", StringComparison.Ordinal)
+                    && idx + 1 < uri.UserInfo.Length)
+                {
+                    return Uri.UnescapeDataString(uri.UserInfo[(idx + 1)..]);
+                }
+            }
+        }
+        return null;
+    }
+
+    public static string? ResolveEffectiveExternalProxyUrl(
+        SandboxBindingEntry binding,
+        SandboxProfileEntry profile,
+        SandboxRuntimeHooks? hooks)
+    {
+        if (string.Equals(profile.Egress, "deny_all", StringComparison.OrdinalIgnoreCase))
+            return null;
+
+        var proxyPublicUrl = binding.Options?.GetValueOrDefault("proxy_public_url")?.Trim();
+        if (!string.IsNullOrWhiteSpace(proxyPublicUrl))
+        {
+            var token = TryExtractBuiltInProxyLeaseToken(hooks);
+            return token is not null
+                ? BuildAuthenticatedProxyUrl(proxyPublicUrl, token, "proxy_public_url")
+                : null;
+        }
+
+        var extProxy = binding.Options?.GetValueOrDefault("external_proxy_url")?.Trim();
+        if (string.IsNullOrWhiteSpace(extProxy))
+            return null;
+
+        if (!HasUrlUserInfo(extProxy))
+        {
+            var token = TryExtractBuiltInProxyLeaseToken(hooks);
+            if (token is not null)
+                return BuildAuthenticatedProxyUrl(extProxy, token, "external_proxy_url");
+        }
+        return extProxy;
+    }
+
+    public static async Task<IReadOnlyList<string>> ResolveProxyIpv4CidrsAsync(
+        string host,
+        string backend,
+        int? maxEntries,
+        Func<string, CancellationToken, Task<IPAddress[]>>? resolver,
+        CancellationToken ct)
+    {
+        var clean = host.Trim().Trim('[', ']');
+        if (IsLoopbackOrUnspecifiedHost(clean))
+            throw new SandboxException(SandboxErrorCode.ProviderError,
+                $"Cloud sandbox backend '{backend}' cannot add loopback/unspecified proxy host '{host}' to provider egress firewall rules.");
+
+        var ipv4Set = new HashSet<string>(StringComparer.Ordinal);
+        if (IPAddress.TryParse(clean, out var literal))
+        {
+            if (literal.IsIPv4MappedToIPv6) literal = literal.MapToIPv4();
+            if (literal.AddressFamily != AddressFamily.InterNetwork)
+                throw new SandboxException(SandboxErrorCode.ProviderError,
+                    $"Cloud sandbox backend '{backend}' egress firewall rules require an IPv4 address for proxy host '{host}' (IPv6-only literals are not supported by provider CIDR allow-lists).");
+            ipv4Set.Add($"{literal}/32");
+        }
+        else
+        {
+            IPAddress[] resolved;
+            try
+            {
+                resolved = resolver is not null
+                    ? await resolver(clean, ct).ConfigureAwait(false)
+                    : await Dns.GetHostAddressesAsync(clean, ct).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                throw new SandboxException(SandboxErrorCode.ProviderError,
+                    $"Cloud sandbox backend '{backend}' failed to resolve proxy host '{host}' for egress firewall rules: {ex.Message}", ex);
+            }
+
+            foreach (var addr in resolved)
+            {
+                var ip = addr.IsIPv4MappedToIPv6 ? addr.MapToIPv4() : addr;
+                if (ip.AddressFamily != AddressFamily.InterNetwork) continue;
+                if (IPAddress.IsLoopback(ip) || ip.Equals(IPAddress.Any)) continue;
+                ipv4Set.Add($"{ip}/32");
+            }
+        }
+
+        if (ipv4Set.Count == 0)
+            throw new SandboxException(SandboxErrorCode.ProviderError,
+                $"Cloud sandbox backend '{backend}' could not resolve any routable IPv4 address for proxy host '{host}' required by egress firewall rules.");
+
+        var ordered = ipv4Set.OrderBy(x => x, StringComparer.Ordinal).ToList();
+        if (maxEntries is int max && ordered.Count > max)
+            throw new SandboxException(SandboxErrorCode.ProviderError,
+                $"Cloud sandbox backend '{backend}' resolved {ordered.Count} IPv4 addresses for proxy host '{host}', exceeding the provider allow-list limit of {max} CIDR entries. Configure a static proxy IP or dedicated hostname.");
+        return ordered;
+    }
+
     public static void ValidateCloudEgressPolicy(string backend, SandboxBindingEntry binding, SandboxProfileEntry profile)
     {
         var egress = profile.Egress.Trim().ToLowerInvariant();
         if (egress == "allow_all") return;
+
+        var kind = backend.Trim().ToLowerInvariant();
         bool enforcedByCluster = binding.Options is not null
             && binding.Options.TryGetValue("egress_enforced", out var enf)
             && string.Equals(enf.Trim(), "true", StringComparison.OrdinalIgnoreCase);
-        bool hasExternalProxy = binding.Options is not null
-            && !string.IsNullOrWhiteSpace(binding.Options.GetValueOrDefault("external_proxy_url"));
+
+        var proxyPublicUrl = binding.Options?.GetValueOrDefault("proxy_public_url")?.Trim();
+        var externalProxyUrl = binding.Options?.GetValueOrDefault("external_proxy_url")?.Trim();
+        if (!string.IsNullOrWhiteSpace(proxyPublicUrl))
+            ParseHttpProxyUri(proxyPublicUrl, "proxy_public_url");
+        if (!string.IsNullOrWhiteSpace(externalProxyUrl))
+            ParseHttpProxyUri(externalProxyUrl, "external_proxy_url");
+
+        if (kind is "e2b" or "daytona")
+        {
+            if (egress == "deny_all")
+                return;
+
+            if (egress == "proxy_only")
+            {
+                bool hasConfiguredHost = TryGetConfiguredCloudProxyHost(binding, out var configuredHost);
+                if (hasConfiguredHost && !IsLoopbackOrUnspecifiedHost(configuredHost))
+                    return;
+                if (enforcedByCluster && !hasConfiguredHost)
+                    return;
+                if (hasConfiguredHost)
+                    throw new SandboxException(SandboxErrorCode.ProviderError,
+                        $"Cloud sandbox backend '{backend}' with profile egress='proxy_only' cannot route to loopback/unspecified proxy host '{configuredHost}'. " +
+                        "Configure a routable [sandboxes].proxy_host, [sandboxes].proxy_public_url, or [sandboxes].external_proxy_url.");
+                throw new SandboxException(SandboxErrorCode.ProviderError,
+                    $"Cloud sandbox backend '{backend}' with profile egress='proxy_only' requires a routable proxy endpoint so provider firewall rules can restrict egress to the proxy. " +
+                    "Configure [sandboxes].proxy_host (with optional proxy_port), [sandboxes].proxy_public_url, or [sandboxes].external_proxy_url (or set [sandboxes].egress_enforced = true / use egress='allow_all').");
+            }
+        }
+
+        bool hasExternalProxy = !string.IsNullOrWhiteSpace(externalProxyUrl);
         if (!enforcedByCluster && !(egress == "proxy_only" && hasExternalProxy))
             throw new SandboxException(SandboxErrorCode.ProviderError,
                 $"Cloud sandbox backend '{backend}' cannot enforce profile egress='{egress}' without provider-side network policy. " +
@@ -81,12 +339,12 @@ internal static class CloudSandboxHelpers
         if (hooks is not null)
             foreach (var (k, v) in hooks.ContainerEnv)
                 env[k] = v;
-        if (binding.Options?.GetValueOrDefault("external_proxy_url") is { Length: > 0 } extProxy)
+        if (ResolveEffectiveExternalProxyUrl(binding, profile, hooks) is { Length: > 0 } effectiveProxy)
         {
-            env["HTTP_PROXY"] = extProxy;
-            env["HTTPS_PROXY"] = extProxy;
-            env["http_proxy"] = extProxy;
-            env["https_proxy"] = extProxy;
+            env["HTTP_PROXY"] = effectiveProxy;
+            env["HTTPS_PROXY"] = effectiveProxy;
+            env["http_proxy"] = effectiveProxy;
+            env["https_proxy"] = effectiveProxy;
         }
         if (extraEnv is { Count: > 0 })
             foreach (var (k, v) in extraEnv)
@@ -99,6 +357,36 @@ internal static class CloudSandboxHelpers
                     env.Remove(c.SecretEnv);
         return env;
     }
+
+    public static string ExtractProviderErrorMessage(string? responseBody)
+    {
+        if (string.IsNullOrWhiteSpace(responseBody)) return "";
+        var trimmed = responseBody.Trim();
+        if (trimmed.StartsWith('{'))
+        {
+            try
+            {
+                using var doc = JsonDocument.Parse(trimmed);
+                foreach (var key in new[] { "message", "error", "detail" })
+                {
+                    if (doc.RootElement.TryGetProperty(key, out var el))
+                    {
+                        if (el.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(el.GetString()))
+                            return el.GetString()!.Trim();
+                        if (el.ValueKind == JsonValueKind.Object
+                            && el.TryGetProperty("message", out var nested)
+                            && nested.ValueKind == JsonValueKind.String
+                            && !string.IsNullOrWhiteSpace(nested.GetString()))
+                            return nested.GetString()!.Trim();
+                    }
+                }
+            }
+            catch { }
+        }
+        return trimmed.Length > 400 ? trimmed[..400] + "..." : trimmed;
+    }
+
+    public static int DaytonaMaxAllowListCidrs => DaytonaMaxNetworkAllowListEntries;
 
     public static void CheckNotReadOnly(string workdir, string relativePath, HashSet<string> readOnlySet, bool checkDescendants = false)
     {
@@ -548,6 +836,7 @@ public sealed class RemoteApiSandboxProvider : IAgentSandboxProvider
 
     public string BackendName => _providerKind;
     public string BackendDescription => $"{_providerKind} ({_baseUrl})";
+    internal Func<string, CancellationToken, Task<IPAddress[]>>? ProxyHostResolver { get; set; }
 
     public RemoteApiSandboxProvider(string providerKind, SandboxProviderContext ctx)
     {
@@ -574,18 +863,12 @@ public sealed class RemoteApiSandboxProvider : IAgentSandboxProvider
             var mergedEnv = CloudSandboxHelpers.BuildMergedRemoteEnv(profile, _ctx.Binding, hooks, null);
             if (created)
             {
-                using var req = CreateReq(HttpMethod.Post, "/sandboxes", new
-                {
-                    id = sandboxId,
-                    image = profile.Image ?? "python:3.12-slim",
-                    snapshotId = existing?.SnapshotId,
-                    egress = profile.Egress,
-                    allowedHosts = profile.AllowedHosts ?? [],
-                    env = mergedEnv
-                });
+                var payload = await BuildCreatePayloadAsync(sandboxId, existing?.SnapshotId, profile, mergedEnv, ct).ConfigureAwait(false);
+                using var req = CreateReq(HttpMethod.Post, "/sandboxes", payload);
                 using var resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
-                resp.EnsureSuccessStatusCode();
                 var body = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+                if (!resp.IsSuccessStatusCode)
+                    throw BuildCreateFailureException(resp.StatusCode, body, profile.Egress);
                 if (body.TrimStart().StartsWith('{'))
                 {
                     using var doc = JsonDocument.Parse(body);
@@ -602,6 +885,12 @@ public sealed class RemoteApiSandboxProvider : IAgentSandboxProvider
                 existing is not null && existing.HostNode != _ctx.HostNodeId ? existing.MigrationCount + 1 : existing?.MigrationCount ?? 0,
                 existing?.CreatedAtUtc ?? now, now, meta);
             var sbx = new RemoteSandbox(this, _ctx, profile, readOnlySet, lease, hooks);
+            if (!string.IsNullOrWhiteSpace(hooks?.ProxyCaCertificatePem))
+            {
+                var caRes = await sbx.ExecAsync(new SandboxExecRequest(CloudSandboxHelpers.BuildProvisionProxyCaCmd(hooks.ProxyCaCertificatePem)), ct).ConfigureAwait(false);
+                if (caRes.ExitCode != 0)
+                    throw new SandboxException(SandboxErrorCode.ProviderError, $"Failed to provision proxy CA bundle in {_providerKind} sandbox: {caRes.Stderr}");
+            }
             if (created && profile.SeedFiles is { Count: > 0 })
             {
                 await CloudSandboxHelpers.ApplySeedFilesAsync(sbx, _ctx, profile, readOnlySet, ct).ConfigureAwait(false);
@@ -620,6 +909,91 @@ public sealed class RemoteApiSandboxProvider : IAgentSandboxProvider
             try { hooks?.Revoke(); } catch { }
             throw;
         }
+    }
+
+    private async Task<Dictionary<string, object?>> BuildCreatePayloadAsync(
+        string sandboxId,
+        string? snapshotId,
+        SandboxProfileEntry profile,
+        Dictionary<string, string> mergedEnv,
+        CancellationToken ct)
+    {
+        var payload = new Dictionary<string, object?>(StringComparer.Ordinal)
+        {
+            ["id"] = sandboxId,
+            ["image"] = profile.Image ?? "python:3.12-slim",
+            ["snapshotId"] = snapshotId,
+            ["egress"] = profile.Egress,
+            ["allowedHosts"] = profile.AllowedHosts ?? [],
+            ["env"] = mergedEnv
+        };
+
+        var egress = profile.Egress.Trim().ToLowerInvariant();
+        if (string.Equals(_providerKind, "e2b", StringComparison.OrdinalIgnoreCase))
+        {
+            if (egress == "deny_all")
+            {
+                payload["network"] = new Dictionary<string, object>
+                {
+                    ["denyOut"] = new[] { "0.0.0.0/0" }
+                };
+            }
+            else if (egress == "proxy_only"
+                && CloudSandboxHelpers.TryGetConfiguredCloudProxyHost(_ctx.Binding, out var proxyHost))
+            {
+                var allowOut = await CloudSandboxHelpers.ResolveProxyIpv4CidrsAsync(
+                    proxyHost, _providerKind, maxEntries: null, ProxyHostResolver, ct).ConfigureAwait(false);
+                payload["network"] = new Dictionary<string, object>
+                {
+                    ["allowOut"] = allowOut,
+                    ["denyOut"] = new[] { "0.0.0.0/0" }
+                };
+            }
+        }
+        else if (string.Equals(_providerKind, "daytona", StringComparison.OrdinalIgnoreCase))
+        {
+            if (egress == "deny_all")
+            {
+                payload["networkBlockAll"] = true;
+            }
+            else if (egress == "proxy_only"
+                && CloudSandboxHelpers.TryGetConfiguredCloudProxyHost(_ctx.Binding, out var proxyHost))
+            {
+                var cidrs = await CloudSandboxHelpers.ResolveProxyIpv4CidrsAsync(
+                    proxyHost, _providerKind, maxEntries: CloudSandboxHelpers.DaytonaMaxAllowListCidrs, ProxyHostResolver, ct).ConfigureAwait(false);
+                payload["networkAllowList"] = string.Join(",", cidrs);
+                if (mergedEnv.TryGetValue("HTTP_PROXY", out var outboundProxy) && !string.IsNullOrWhiteSpace(outboundProxy))
+                {
+                    // Daytona's control-plane proxy chains to outboundProxyUrl and does not trust a self-signed
+                    // host proxy_tls CA; only pass https:// outboundProxyUrl when backed by proxy_public_url/external_proxy_url.
+                    var hasExternalOrPublicUrl = !string.IsNullOrWhiteSpace(_ctx.Binding.Options?.GetValueOrDefault("proxy_public_url"))
+                        || !string.IsNullOrWhiteSpace(_ctx.Binding.Options?.GetValueOrDefault("external_proxy_url"));
+                    if (!outboundProxy.StartsWith("https://", StringComparison.OrdinalIgnoreCase) || hasExternalOrPublicUrl)
+                        payload["outboundProxyUrl"] = outboundProxy;
+                }
+            }
+        }
+
+        return payload;
+    }
+
+    private SandboxException BuildCreateFailureException(HttpStatusCode statusCode, string? responseBody, string egress)
+    {
+        var detail = CloudSandboxHelpers.ExtractProviderErrorMessage(responseBody);
+        var suffix = string.IsNullOrWhiteSpace(detail) ? "" : $": {detail}";
+        if (string.Equals(_providerKind, "daytona", StringComparison.OrdinalIgnoreCase)
+            && !string.Equals(egress, "allow_all", StringComparison.OrdinalIgnoreCase)
+            && ((int)statusCode is 400 or 403
+                || detail.Contains("network access is restricted", StringComparison.OrdinalIgnoreCase)
+                || detail.Contains("cannot be overridden", StringComparison.OrdinalIgnoreCase)))
+        {
+            return new SandboxException(SandboxErrorCode.ProviderError,
+                $"Daytona rejected sandbox creation with egress='{egress}' (HTTP {(int)statusCode}){suffix}. " +
+                "Your Daytona organization tier may restrict sandbox-level network allow-lists or overrides (Daytona Tier 3/4 is required for custom networkAllowList/domainAllowList). " +
+                "Use a Daytona tier that permits sandbox network overrides, or configure egress='allow_all'.");
+        }
+        return new SandboxException(SandboxErrorCode.ProviderError,
+            $"Failed to create {_providerKind} sandbox (HTTP {(int)statusCode}){suffix}");
     }
 
     internal HttpRequestMessage CreateReq(HttpMethod method, string path, object? body = null)

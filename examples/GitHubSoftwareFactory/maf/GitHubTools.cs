@@ -58,8 +58,11 @@ public sealed class RepoClonePool(string repoSlug, string runtimeTag) : IDisposa
         var hasGateway = _sandboxProfile!.Credentials?.Any(c => string.Equals(c.Name, "github", StringComparison.OrdinalIgnoreCase)) == true;
         if (hasGateway)
         {
-            var cloneCmd =
-                $"git -c \"http.extraHeader=X-Aorg-Proxy-Token: $AORG_CRED_GATEWAY_TOKEN\" clone --depth=1 \"$AORG_CRED_GATEWAY_GITHUB/{repoSlug}.git\" /workspace/repo";
+            var interceptMode = ProxyCertificateAuthority.ParseInterceptMode(
+                _sandboxes!.Binding.Options?.GetValueOrDefault("proxy_tls_intercept"));
+            var cloneCmd = interceptMode != ProxyTlsInterceptMode.Off
+                ? $"git clone --depth=1 \"https://github.com/{repoSlug}.git\" /workspace/repo"
+                : $"git -c \"http.extraHeader=X-Aorg-Proxy-Token: $AORG_CRED_GATEWAY_TOKEN\" clone --depth=1 \"$AORG_CRED_GATEWAY_GITHUB/{repoSlug}.git\" /workspace/repo";
             var res = await sandbox.ExecAsync(new SandboxExecRequest(cloneCmd, TimeoutSeconds: 120), ct);
             if (res.ExitCode != 0)
                 throw new InvalidOperationException($"Sandbox git clone failed (exit {res.ExitCode}): {res.Stderr}\n{res.Stdout}");

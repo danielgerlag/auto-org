@@ -283,6 +283,13 @@ public sealed class KubernetesAgentSandboxProvider : IAgentSandboxProvider
                 Metadata: meta);
 
             var sbx = new K8sSandbox(this, _ctx, profile, resolvedNamespace, claimName, resolvedPodName, endpointBase, readOnlySet, lease, hooks);
+            if (!string.IsNullOrWhiteSpace(hooks?.ProxyCaCertificatePem))
+            {
+                var caRes = await sbx.ExecAsync(new SandboxExecRequest(CloudSandboxHelpers.BuildProvisionProxyCaCmd(hooks.ProxyCaCertificatePem)), ct).ConfigureAwait(false);
+                if (caRes.ExitCode != 0)
+                    throw new SandboxException(SandboxErrorCode.ProviderError,
+                        $"Failed to provision proxy CA bundle in K8s sandbox pod '{resolvedPodName}': {caRes.Stderr}");
+            }
             if (created && profile.SeedFiles is { Count: > 0 })
             {
                 await CloudSandboxHelpers.ApplySeedFilesAsync(sbx, _ctx, profile, readOnlySet, ct).ConfigureAwait(false);
