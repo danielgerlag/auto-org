@@ -21,6 +21,7 @@ const pages = new Map([
   ['flights', ['Flights', 'Evidence', 'evidence', 'M2 12h5l3-9 4 18 3-9h5']],
   ['intelligence', ['Intelligence', 'Evidence', 'evidence', 'M3 20h18M5 16v-5m7 5V4m7 12V8']],
   ['assurance', ['Assurance', 'Evidence', 'evidence', 'M12 2 3 6v5q0 7 9 11 9-4 9-11V6zM8 12l3 3 5-6']],
+  ['whatif', ['What if', 'Evidence', 'counterfactual', 'M6 3v6m0 0a3 3 0 1 0 0 6 3 3 0 1 0 0-6zm0 6v12M18 3a3 3 0 1 0 0 6 3 3 0 1 0 0-6zm0 6q0 6-9 6']],
   ['fleet', ['Fleet', 'Manage', 'fleet', 'M2 7 12 2l10 5-10 5zM2 12l10 5 10-5M2 17l10 5 10-5']],
 ]);
 const icons = {
@@ -167,6 +168,8 @@ function search() {
       option(value, 'Search actor state', pages.get('state')[3], () => go('state', selected, { key: value }));
     if (capabilities.includes('sandboxes'))
       option(value, 'Search agent sandboxes', pages.get('sandboxes')[3], () => go('sandboxes', selected, { q: value }));
+    if (capabilities.includes('counterfactual'))
+      option(value, 'What if… replay this correlation under a changed law', pages.get('whatif')[3], () => go('whatif', selected, { correlation: value }));
   }
   if (results.children.length) highlight(0);
   else results.textContent = 'No matching pages or organizations';
@@ -413,6 +416,9 @@ async function load(background) {
     mounted?.abort();
     mounted = request;
     capabilities = api.info.capabilities;
+    // Hosts without counterfactual replay (Python visualizer, control planes) hide the page; a direct link explains why.
+    const whatIf = nav.querySelector('a[data-page="whatif"]');
+    if (whatIf && !gateway) whatIf.hidden = !(api.has('counterfactual') && api.info.mode !== 'control') && current !== 'whatif';
     orgs = list;
     selected = org?.id ?? id;
     picker.replaceChildren(...list.map(item => new Option(item.name || item.id, item.id)));

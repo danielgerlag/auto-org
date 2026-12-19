@@ -144,6 +144,62 @@ aorg replay examples/MicroSaaSCompany/langgraph/company.orgir.json data/flight-r
 
 Because both `.NET` and `Python` write the identical JSONL schema, a flight trace recorded in Python LangGraph replays directly through the `.NET` `aorg replay` CLI and vice versa.
 
+### Counterfactual replay in Mission Control ("What if")
+
+The **Evidence → What if** page in Mission Control turns the replay log into a counterfactual time machine. An operator picks a recorded request (correlation), forks the law, and sees the baseline and the candidate side by side for that request and for every other request in the recording:
+
+1. **Pick a recorded request** from this host's `replay_log` (most recent first, searchable by correlation ID, message, or actor), or upload a replay JSONL trace. Uploaded traces are processed in memory for that comparison only and are not stored. `#whatif?correlation=TX-103` preselects a request, and the command palette offers *What if…* for any typed correlation ID.
+2. **Fork the law.** Either *tune a rule* (sliders for every declared `tunable`, limited to the bounds the law was proven for) or *edit the law* (a highlighted editor prefilled with the active source). Optionally enter reviewer minutes per approval.
+3. **Compare.** The host replays the trace twice through the real `OrgStepKernel`: once under the active law, once under the candidate. Each run uses its own in-memory state store.
+
+The result answers *does the outcome or the action change for this request*, *how many recorded requests would be affected*, and *what it costs*. Each panel is labelled with the kind of evidence it shows:
+
+| Label | Meaning |
+|---|---|
+| **Recorded input** | What the log contains: external ingress, recorded human responses, and how faithfully the baseline reproduces the recording. |
+| **Replayed outcome** | Computed by the kernel from recorded inputs and recorded pre-commit effect results only. |
+| **Estimate** | Spend and human workload derived from replayed call counts. Judge and agent prices are the mean cost reported by this host's own flights; tool prices come from declared `cost_usd`. Calls with no known price are counted, never guessed. |
+| **Formal proof** | What is formally established. The comparison itself never proves anything. A tunable fork inside proven bounds keeps the existing proof (`tunable_envelope`); a source change needs `aorg verify`. |
+
+Nothing is invented when the recording runs out. Every request gets one of these statuses:
+
+- `replayed`: both sides are fully determined by the recording.
+- `uncertain`: the candidate makes a new or different tool, judge, or extern request, sends an agent different input, or sends an approval request with different arguments. Recorded results and human decisions are reused only for identical requests.
+- `incompatible`: the candidate cannot accept the recorded traffic, because of a missing actor or message, an ACL denial, or a type mismatch. The comparison also shows the `StateMigrator` upgrade classification and the static diagnostics.
+- `incomplete_trace`: the baseline itself cannot be reproduced, for example because effect results are missing.
+
+*Affected* counts replayed requests whose outcome or actions changed. *Could be affected* is an upper bound that also includes uncertain and incompatible requests.
+
+**Safety.** Comparisons are read-only with respect to the running org. Nothing is dispatched: no tools, LLMs, judges, outboxes, or timers. Live state and the replay log are never written.
+
+The endpoint enforces these limits:
+
+| Area | Behavior |
+|---|---|
+| Replay log path | Comes from host bindings, never from a request, and is never returned. Only the last 32 MB of the log and the last 50,000 turns are read. |
+| Candidate source | Must be self-contained. `import`, file-backed `domain … from`, `skill` blocks, and deeply nested input are rejected (HTTP 422, with diagnostics). |
+| Request size | Uploaded traces are capped at 16 MB and candidate source at 512 KB. |
+| Concurrency and time | At most two comparisons run at once, and each times out after 20 s (HTTP 504). |
+| Authorization | `POST` uses the same same-origin and JSON checks as other Mission Control writes. Both verbs honor the host's read authorization. |
+| Responses | Show payload field names, hashed intent keys, and outcomes. They never include payload values or recorded effect results. |
+
+**Hosts.** The page is served by .NET hosts that embed Mission Control: `aorg viz` and `aorg-server` with the UI enabled. Both advertise the `counterfactual` discovery capability. Control planes, fleet gateways, and the Python visualizer do not, so the navigation entry is hidden there and a direct link explains why.
+
+**API.** `GET /api/counterfactual` returns recording metadata, the active law (tunables with bounds, and the source when it is self-contained), up to 500 correlations, and limits. `POST /api/counterfactual` accepts this body:
+
+```json
+{ "correlationId": "TX-103", "candidateTunables": { "FraudRoute#0": 0.55 }, "minutesPerApproval": 10 }
+```
+
+Use `candidateSource` instead of, or in addition to, the tunables. Pass `trace` (JSONL text) to compare against an uploaded recording instead of the host log. The response is an `autoorg.counterfactual.v1` report. The same comparison is available in .NET through `AutoOrg.Verify.CounterfactualComparer.Compare(baseline, candidate, records, options)`.
+
+**Limitations.**
+
+- The replay log does not record which law produced it, so the active law is assumed to be the baseline.
+- Stateless actors and agents are opaque: their recorded outputs are reused only when the candidate gives them the same inputs.
+- Ordering follows turn-completion order in the log.
+- Turns that exist only under the candidate are executed (at most 2,000 per comparison) but have no recorded effect results. Any effect they need makes the request uncertain.
+
 ---
 
 ## 4. Running local emulators (Jaeger, Azurite, Postgres + pgvector)

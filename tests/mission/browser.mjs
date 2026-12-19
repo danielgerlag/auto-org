@@ -16,7 +16,7 @@ const host = '127.0.0.1';
 const adminKey = 'mission-loopback-smoke-fixture-only';
 const all = process.argv.includes('--all');
 const extra = all
-  ? ['map', 'state', 'inbox', 'flights', 'intelligence', 'assurance', 'fleet'] : [];
+  ? ['map', 'state', 'inbox', 'flights', 'intelligence', 'assurance', 'whatif', 'fleet'] : [];
 
 const python = `
 from types import SimpleNamespace

@@ -1000,7 +1000,7 @@ public static class ApplianceHostBuilder
             security.MapUiLogin(app);
             AutoOrgVisualizerHost.MapVisualizerEndpoints(app, vizOpts, uiPath: "/ui");
             MissionHost.Map(app, "appliance", options.ClusterMode.ToLowerInvariant(), options.PodIp,
-                ["bootstrap", "dispatch", "ring", "health", "roleTasks", "state", "stateKeys", "flights", "correlations", "telemetry", "memories", "stream",
+                ["bootstrap", "dispatch", "ring", "health", "roleTasks", "state", "stateKeys", "flights", "correlations", "telemetry", "memories", "stream", "counterfactual",
                     .. engine.Sandboxes is not null ? new[] { "sandboxes" } : Array.Empty<string>(),
                     .. inbox is null ? Array.Empty<string>() : ["inbox"],
                     .. KubernetesScale.MapIfConfigured(app, security)], security.AuthorizeRead, vizOpts.LoginPath,
