@@ -1081,6 +1081,7 @@ public class GcpDeployCommandTests
             Assert.Contains("[threads]", template, StringComparison.Ordinal);
             Assert.Contains("[sandboxes]", template, StringComparison.Ordinal);
             Assert.Contains("k8s_agent_sandbox", template, StringComparison.Ordinal);
+            Assert.Contains("api_token = \"$${SANDBOX_API_KEY}\"", template, StringComparison.Ordinal);
             Assert.Contains("daytona", template, StringComparison.Ordinal);
             Assert.Contains("e2b", template, StringComparison.Ordinal);
             Assert.DoesNotContain("/var/run/docker.sock", File.ReadAllText(Path.Combine(workDir, "templates", "start.sh")), StringComparison.Ordinal);

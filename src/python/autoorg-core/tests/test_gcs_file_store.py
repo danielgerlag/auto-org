@@ -29,6 +29,11 @@ class _FakeBlob:
             raise _FakeNotFoundError(self._key)
         return hit[0]
 
+    def download_to_file(self, file_obj) -> None:
+        data = self.download_as_bytes()
+        for i in range(0, len(data), 4):
+            file_obj.write(data[i : i + 4])
+
     def exists(self) -> bool:
         return (self._bucket, self._key) in self._objects
 
@@ -128,3 +133,17 @@ def test_gcs_file_store_reads_dotnet_metadata_and_ttl() -> None:
     )
     assert store.stat("org:agent", "file_net123") is None
     assert client.objects == {}
+
+
+def test_gcs_file_store_aborts_oversized_download_when_metadata_underreports_size() -> None:
+    client = _FakeGcsClient()
+    store = GcsFileStore("aorg-gcs-files", max_bytes=8, client=client)
+    data_key, meta_key = store.object_keys("org:agent", "file_big")
+    client.objects[("aorg-gcs-files", data_key)] = (b"x" * 64, "application/octet-stream")
+    client.objects[("aorg-gcs-files", meta_key)] = (
+        b'{"descriptor":{"id":"file_big","sha256":"abc","media_type":"application/octet-stream","size_bytes":4,"filename":"big.bin"},"stored_at":1700000000}',
+        "application/json",
+    )
+    with pytest.raises(FileStoreError) as exc:
+        store.read_bytes("org:agent", "file_big")
+    assert exc.value.kind == "too_large"

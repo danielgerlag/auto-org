@@ -92,7 +92,7 @@ namespace = "${sandbox_k8s_namespace}"
 template = "${sandbox_k8s_template}"
 %{ endif ~}
 %{ if sandbox_has_api_key ~}
-kube_token = "$${SANDBOX_API_KEY}"
+api_token = "$${SANDBOX_API_KEY}"
 %{ endif ~}
 %{ endif ~}
 %{ endif ~}

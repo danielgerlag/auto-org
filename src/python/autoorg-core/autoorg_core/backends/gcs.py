@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from datetime import datetime
 import hashlib
+import io
 import json
 import time
 import uuid
@@ -32,6 +33,22 @@ def _is_not_found(exc: Exception) -> bool:
     if getattr(resp, "status_code", None) == 404:
         return True
     return False
+
+
+class _BoundedBuffer(io.BytesIO):
+    def __init__(self, max_bytes: int, file_id: str) -> None:
+        super().__init__()
+        self._max_bytes = max_bytes
+        self._file_id = file_id
+
+    def write(self, b: bytes | bytearray | memoryview) -> int:  # type: ignore[override]
+        n = len(b)
+        if self.tell() + n > self._max_bytes:
+            raise FileStoreError(
+                "too_large",
+                f"File '{self._file_id}' exceeds read limit of {self._max_bytes} bytes.",
+            )
+        return super().write(b)
 
 
 class GcsFileStore(FileStore):
@@ -171,15 +188,16 @@ class GcsFileStore(FileStore):
         if desc.size_bytes > cap:
             raise FileStoreError("too_large", f"File '{file_id}' ({desc.size_bytes} bytes) exceeds read limit of {cap} bytes.")
         data_key, _ = self.object_keys(sc, fid)
+        buf = _BoundedBuffer(cap, file_id)
         try:
-            data = self._blob(data_key).download_as_bytes()
+            self._blob(data_key).download_to_file(buf)
+        except FileStoreError:
+            raise
         except Exception as exc:
             if _is_not_found(exc):
                 return None
             raise
-        if len(data) > cap:
-            raise FileStoreError("too_large", f"File '{file_id}' ({len(data)} bytes) exceeds read limit of {cap} bytes.")
-        return desc, data
+        return desc, buf.getvalue()
 
     def delete(self, scope: str, file_id: str) -> bool:
         data_key, meta_key = self.object_keys(_normalize_scope(scope), _validate_file_id(file_id))
