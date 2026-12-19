@@ -119,8 +119,15 @@ class Verifier:
             "examples/VerificationWalkthrough/03-invariant-fail.aorg": ("WalletSafety",),
             "examples/VerificationWalkthrough/06-outbox-return-fail.aorg": ("AORG012",),
         }
+        # Pass plain `verify`, but fail once `--refine-domains` (needs an SMT solver) adds boundary values.
+        refined_negative_specs = {
+            "examples/VerificationWalkthrough/08-domain-blind-spot.aorg": ("[DOMAIN] CardSafety", "NeverOverdrawn"),
+        }
         for spec in (ROOT / name for name in tracked.stdout.splitlines()):
             relative = str(spec.relative_to(ROOT))
+            if relative in refined_negative_specs:
+                self.run(f"refined-counterexample:{relative}", self.cli + ["verify", str(spec), "--refine-domains"],
+                         expected=refined_negative_specs[relative], code=1)
             if relative in negative_specs:
                 self.run(f"counterexample:{relative}", self.cli + ["verify", str(spec)],
                          expected=negative_specs[relative], code=1)

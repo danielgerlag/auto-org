@@ -115,6 +115,19 @@ public static partial class OrgModelChecker
         });
     }
 
+    /// <summary>A full verification run that also reports every committed actor instance (actor name, fields).</summary>
+    internal static VerificationReport VerifyObservingInstances(OrgSpec spec, VerifyDecl verify, bool failOnVacuity,
+        Action<string, IReadOnlyDictionary<string, object?>> observe, int maxStates = 200_000)
+    {
+        var seen = new HashSet<Instance>();
+        return Verify(spec, verify, maxStates, failOnVacuity, null, state =>
+        {
+            foreach (var (actor, instances) in state.ActorStates)
+                foreach (var instance in instances.Values)
+                    if (seen.Add(instance)) observe(actor, instance.Fields);
+        });
+    }
+
     private static VerificationReport Verify(OrgSpec spec, VerifyDecl verify, int maxStates, bool failOnVacuity,
         int? maxStatesCap, Action<WorldState>? observe)
     {

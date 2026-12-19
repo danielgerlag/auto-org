@@ -5,13 +5,17 @@ Mirrors `.NET` `AutoOrg.Core.OrgBundle.VerifyIntegrity` and `CanHotSwapFrom`:
   2. Validates `lawSha256` format (64-char lowercase hex SHA-256).
   3. Enforces `ProofPolicy` (`unsafe_unverified`, `dev_bfs`, `strict_formal`) on `bundle["attestation"]`.
      `strict_formal` trusts only a DSSE-signed proof certificate from a trusted key that binds this exact contract,
-     law, IR (`irSha256`), and bounded abstraction (`abstractionSha256`) with zero strict-formal blockers.
+     law, IR (`irSha256`), and bounded abstraction (`abstractionSha256`) with zero strict-formal blockers, and then
+     applies the optional trust chain: soundness advisories, transparency-log inclusion, and runtime conformance.
+     A `checked_formal` requirement is always rejected: only `.NET` can check proof evidence.
   4. Validates `can_hot_swap(current, candidate)` (candidate integrity + contract hashes recomputed from both IRs match).
 """
 from __future__ import annotations
 
 from enum import Enum
+import base64
 import hashlib
+import os
 import re
 from typing import Any, Iterable
 
@@ -22,6 +26,21 @@ from .proof import (
     coerce_trusted_keys,
     min_verifier_version_from_env,
     open_envelope,
+)
+from .proof_trust import (
+    CHECKED_FORMAL_UNSUPPORTED,
+    REQUIRE_CHECKED_ENV,
+    REQUIRE_RUNTIME_CONFORMANCE_ENV,
+    REQUIRE_TLOG_ENV,
+    TLOG_KEYS_ENV,
+    advisories_from_env,
+    load_advisories_with_env_trust,
+    affecting_advisories,
+    env_flag,
+    load_advisories,
+    load_trusted_keys,
+    runtime_conformance_errors,
+    verify_transparency,
 )
 
 
@@ -118,11 +137,47 @@ def check_supported_verifications(ir: dict[str, Any]) -> None:
             raise OrgBundleIntegrityError("Conservation claims require the .NET induction verifier and kernel.")
 
 
+def _trust_chain_errors(
+    bundle: dict[str, Any],
+    att: dict[str, Any],
+    cert: dict[str, Any],
+    advisories: dict[str, Any] | None,
+    log_keys: list[TrustedProofKey],
+    require_transparency: bool,
+    require_runtime_conformance: bool,
+    require_checked_evidence: bool,
+) -> list[str]:
+    """Advisory, transparency, runtime-conformance and evidence requirements for an accepted signed certificate."""
+    errors: list[str] = []
+    if require_transparency or (log_keys and att.get("transparency") is not None):
+        payload = base64.b64decode(str(att["envelope"]["payload"]))
+        logged, err = verify_transparency(att.get("transparency"), payload, log_keys)
+        if logged is None:
+            errors.append(f"transparency log: {err}")
+    if advisories is not None:
+        verifier = cert.get("verifier") if isinstance(cert.get("verifier"), dict) else {}
+        for a in affecting_advisories(advisories, cert):
+            errors.append(f"verifier {verifier.get('tool')}/{verifier.get('version')} is affected by soundness advisory "
+                          f"{a['id']}: {a['summary']}")
+    if require_runtime_conformance:
+        conformance, _ = runtime_conformance_errors(bundle, cert)
+        errors.extend(f"runtime conformance: {e}" for e in conformance)
+    if require_checked_evidence:
+        errors.append(CHECKED_FORMAL_UNSUPPORTED)
+    return errors
+
+
 def verify_bundle_integrity(
     bundle: dict[str, Any],
     proof_policy: ProofPolicy | str = ProofPolicy.DEV_BFS,
     trusted_keys: Iterable[TrustedProofKey | str] | None = None,
     min_verifier_version: str | None = None,
+    *,
+    advisories: dict[str, Any] | str | os.PathLike[str] | None = None,
+    transparency_log_keys: Iterable[TrustedProofKey | str] | None = None,
+    require_transparency: bool | None = None,
+    require_runtime_conformance: bool | None = None,
+    require_checked_evidence: bool | None = None,
 ) -> None:
     """
     Verify Plane 1 OrgBundle integrity before execution or hot-swap:
@@ -134,6 +189,12 @@ def verify_bundle_integrity(
         `min_verifier_version` (default `AORG_PROOF_MIN_VERIFIER_VERSION`), and has no strict-formal blockers.
         Unsigned tier fields are ignored. An explicit IR assurance declaration requires this policy
         regardless of the caller's default and adds its own requirements on the same signed certificate.
+      - Under `strict_formal` the signed certificate must also clear the optional trust chain (each defaults to its
+        environment variable): `advisories` (a parsed list or a path; `AORG_PROOF_ADVISORIES`), a verified
+        transparency-log entry when `transparency_log_keys` are set and an entry is present, or always with
+        `require_transparency` (`AORG_PROOF_TLOG_KEYS`, `AORG_PROOF_REQUIRE_TLOG`), and kernel replay of the golden
+        vectors with `require_runtime_conformance` (`AORG_PROOF_REQUIRE_RUNTIME_CONFORMANCE`).
+        `require_checked_evidence` (`AORG_PROOF_REQUIRE_CHECKED`) always rejects: Python cannot check proof evidence.
     """
     policy = _normalize_policy(proof_policy)
     ir = bundle.get("ir")
@@ -174,6 +235,24 @@ def verify_bundle_integrity(
                 f"OrgBundle for '{name}' rejected under ProofPolicy 'strict_formal': cannot load trusted proof keys: {exc}"
             ) from exc
         effective_min_ver = min_verifier_version_from_env() if min_verifier_version is None else min_verifier_version
+        try:
+            if advisories is None:
+                advisory_list = advisories_from_env()
+            else:
+                advisory_list = advisories if isinstance(advisories, dict) else load_advisories_with_env_trust(advisories)
+            if transparency_log_keys is None:
+                raw = os.environ.get(TLOG_KEYS_ENV, "").strip()
+                log_keys = load_trusted_keys([s.strip() for s in raw.split(os.pathsep) if s.strip()]) if raw else []
+            else:
+                log_keys = coerce_trusted_keys(transparency_log_keys)
+        except (OSError, ValueError) as exc:
+            raise OrgBundleIntegrityError(
+                f"OrgBundle for '{name}' rejected under ProofPolicy 'strict_formal': cannot load proof trust settings: {exc}"
+            ) from exc
+        need_tlog = env_flag(REQUIRE_TLOG_ENV) if require_transparency is None else require_transparency
+        need_runtime = (env_flag(REQUIRE_RUNTIME_CONFORMANCE_ENV) if require_runtime_conformance is None
+                        else require_runtime_conformance)
+        need_checked = env_flag(REQUIRE_CHECKED_ENV) if require_checked_evidence is None else require_checked_evidence
         envelope = att.get("envelope") if isinstance(att, dict) else None
         cert, err = open_envelope(envelope, keys)
         if cert is None:
@@ -187,6 +266,8 @@ def verify_bundle_integrity(
                 ir=ir,
                 min_verifier_version=effective_min_ver,
             )
+            if not errors:
+                errors = _trust_chain_errors(bundle, att, cert, advisory_list, log_keys, need_tlog, need_runtime, need_checked)
             if not errors:
                 return
             reason = "signed certificate: " + "; ".join(errors)
@@ -221,14 +302,18 @@ def can_hot_swap(
     proof_policy: ProofPolicy | str = ProofPolicy.DEV_BFS,
     trusted_keys: Iterable[TrustedProofKey | str] | None = None,
     min_verifier_version: str | None = None,
+    **trust: Any,
 ) -> tuple[bool, str]:
-    """Check whether `candidate_bundle` can safely hot-swap over `current_bundle` without redeploy."""
+    """
+    Check whether `candidate_bundle` can safely hot-swap over `current_bundle` without redeploy. `trust` takes the
+    keyword-only trust-chain options of `verify_bundle_integrity`.
+    """
     cur_ir = current_bundle.get("ir")
     if not isinstance(cur_ir, dict) or not cur_ir.get("name"):
         return False, "Active OrgBundle has no valid 'ir' specification object (redeploy required)."
     try:
         check_supported_verifications(cur_ir)
-        verify_bundle_integrity(candidate_bundle, proof_policy, trusted_keys, min_verifier_version=min_verifier_version)
+        verify_bundle_integrity(candidate_bundle, proof_policy, trusted_keys, min_verifier_version=min_verifier_version, **trust)
     except OrgBundleIntegrityError as exc:
         return False, str(exc)
 

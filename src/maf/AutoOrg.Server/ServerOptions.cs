@@ -40,13 +40,35 @@ public sealed record AutoOrgServerOptions
     public bool ProofReverify { get; init; } = !string.Equals(Environment.GetEnvironmentVariable("AORG_PROOF_REVERIFY"), "false", StringComparison.OrdinalIgnoreCase)
         && Environment.GetEnvironmentVariable("AORG_PROOF_REVERIFY") != "0";
 
+    /// <summary>Verifier soundness advisory file (env AORG_PROOF_ADVISORIES; signed with AORG_PROOF_ADVISORY_KEYS or pinned).</summary>
+    public string? ProofAdvisoriesPath { get; init; }
+
+    /// <summary>Transparency-log public keys (env AORG_PROOF_TLOG_KEYS).</summary>
+    public IReadOnlyList<string> ProofTransparencyLogKeyPaths { get; init; } = [];
+
+    public bool ProofRequireTransparency { get; init; }
+    public bool ProofRequireRuntimeConformance { get; init; }
+
+    /// <summary>Require checked_formal: every fuzz-validated unbounded proof re-derived from the IR and discharged on load.</summary>
+    public bool ProofRequireCheckedEvidence { get; init; }
+
     public ProofTrustOptions BuildProofTrust()
     {
-        var trust = new ProofTrustOptions
+        // Environment settings first; explicit options and flags only ever tighten them.
+        var env = ProofTrustOptions.FromEnvironment(includeTrustedKeys: false);
+        var trust = env with
         {
             TrustedKeys = ProofTrustOptions.LoadKeys(ProofTrustedKeyPaths),
-            MinVerifierVersion = ProofMinVerifierVersion
+            MinVerifierVersion = ProofMinVerifierVersion,
+            Advisories = ProofAdvisoriesPath is { } path ? ProofAdvisoryList.Load(path,
+                Environment.GetEnvironmentVariable(ProofTrustOptions.AdvisoryKeysEnvVar) is { Length: > 0 } raw ? ProofTrustOptions.LoadKeys(ProofTrustOptions.SplitPathList(raw)) : null,
+                Environment.GetEnvironmentVariable(ProofTrustOptions.AdvisoriesSha256EnvVar)) : env.Advisories,
+            TransparencyLogKeys = ProofTransparencyLogKeyPaths.Count > 0 ? ProofTrustOptions.LoadKeys(ProofTransparencyLogKeyPaths) : env.TransparencyLogKeys,
+            RequireTransparency = env.RequireTransparency || ProofRequireTransparency,
+            RequireRuntimeConformance = env.RequireRuntimeConformance || ProofRequireRuntimeConformance,
+            RequireCheckedEvidence = env.RequireCheckedEvidence || ProofRequireCheckedEvidence
         };
+        if (trust.RequireCheckedEvidence) trust = trust.WithEvidenceChecking();
         return ProofReverify ? trust.WithReverification() : trust;
     }
 
@@ -210,6 +232,21 @@ public sealed record AutoOrgServerOptions
                 case "--no-proof-reverify":
                     opts = opts with { ProofReverify = false };
                     break;
+                case "--proof-advisories":
+                    opts = opts with { ProofAdvisoriesPath = NextVal() };
+                    break;
+                case "--tlog-key":
+                    opts = opts with { ProofTransparencyLogKeyPaths = [.. opts.ProofTransparencyLogKeyPaths, NextVal()] };
+                    break;
+                case "--require-tlog":
+                    opts = opts with { ProofRequireTransparency = true };
+                    break;
+                case "--require-runtime-conformance":
+                    opts = opts with { ProofRequireRuntimeConformance = true };
+                    break;
+                case "--require-checked-evidence":
+                    opts = opts with { ProofRequireCheckedEvidence = true };
+                    break;
                 case "--cluster":
                     opts = opts with { ClusterMode = NextVal().ToLowerInvariant() };
                     break;
@@ -367,6 +404,11 @@ public sealed record AutoOrgServerOptions
           --trusted-key <pub.pem|dir>           Trust proof certificates signed by this ECDSA P-256 key (repeatable; env AORG_PROOF_TRUSTED_KEYS)
           --min-verifier-version <semver>       Reject strict_formal certificates from older verifiers (env AORG_PROOF_MIN_VERIFIER_VERSION)
           --no-proof-reverify                   Do not re-run the exhaustive BFS verifier on load under strict policy (env AORG_PROOF_REVERIFY=false)
+          --proof-advisories <file>             Reject certificates from verifier builds named in a soundness advisory list (env AORG_PROOF_ADVISORIES)
+          --tlog-key <pub.pem>                  Trust this transparency log; logged signatures must verify (repeatable; env AORG_PROOF_TLOG_KEYS)
+          --require-tlog                        Accept a signature only with a verified transparency-log entry (env AORG_PROOF_REQUIRE_TLOG)
+          --require-runtime-conformance         Require this kernel to reproduce the certificate's golden vectors (env AORG_PROOF_REQUIRE_RUNTIME_CONFORMANCE)
+          --require-checked-evidence            Require checked_formal: re-derive and discharge unbounded-proof evidence on load (env AORG_PROOF_REQUIRE_CHECKED)
           --cluster none|rendezvous|orleans     Clustering mode (default: none)
           --host <ip>                           Bind address for the public port and the admin port (default: 127.0.0.1). Use 0.0.0.0 when another machine must connect.
           --port <port>                         Public data-plane HTTP port (default: 8080)

@@ -429,7 +429,12 @@ def sign_certificate(certificate: dict[str, Any], private_scalar: int) -> dict[s
         "predicate": certificate,
     }
     payload = json.dumps(statement, separators=(",", ":")).encode("utf-8")
-    e = int.from_bytes(hashlib.sha256(pae(PAYLOAD_TYPE, payload)).digest(), "big")
+    return sign_payload(PAYLOAD_TYPE, payload, private_scalar)
+
+
+def sign_payload(payload_type: str, payload: bytes, private_scalar: int) -> dict[str, Any]:
+    """DSSE-sign arbitrary `payload` bytes (for example an advisory list). Intended for tests and tooling."""
+    e = int.from_bytes(hashlib.sha256(pae(payload_type, payload)).digest(), "big")
     while True:
         k = secrets.randbelow(_N - 1) + 1
         pt = _mul(k, _G)
@@ -441,7 +446,7 @@ def sign_certificate(certificate: dict[str, Any], private_scalar: int) -> dict[s
     pub = _mul(private_scalar, _G)
     assert pub is not None
     return {
-        "payloadType": PAYLOAD_TYPE,
+        "payloadType": payload_type,
         "payload": base64.b64encode(payload).decode("ascii"),
         "signatures": [{"keyid": hashlib.sha256(_spki_der(*pub)).hexdigest(), "sig": base64.b64encode(_encode_der_signature(r, s)).decode("ascii")}],
     }

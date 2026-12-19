@@ -100,7 +100,7 @@ public static class ProofReferenceBinder
             foreach (var field in message.Fields.Where(f => f.TypeName is "Int" or "Int64" or "Float" or "Double" or "Decimal"))
             {
                 var names = inputs[message.Name].SelectMany(target =>
-                    verify.ExplicitKeyBound(spec, field, target) is { } keys ? new[] { keys } : new[] { field.Name, field.TypeName });
+                    verify.ExplicitKeyBound(spec, field, target) is { } keys ? new[] { keys } : new[] { field.Name, field.TypeName, $"{message.Name}.{field.Name}" });
                 foreach (var name in names.Distinct(StringComparer.Ordinal))
                 {
                     if (!verify.Bounds.TryGetValue(name, out var values)) continue;
@@ -109,6 +109,17 @@ public static class ProofReferenceBinder
                         errors.Add(new Site(verify, verify.Name, $"verify '{verify.Name}'")
                             .Error($"bound '{name}' for {message.Name}.{field.Name} requires {field.TypeName} values."));
                 }
+            }
+            foreach (var name in verify.Bounds.Keys.Where(k => k.Contains('.')))
+            {
+                // Field names have no dots; message names can (library aliases such as `lib.Order`).
+                int dot = name.LastIndexOf('.');
+                var (owner, field) = (name[..dot], name[(dot + 1)..]);
+                bool known = spec.Messages.Any(m => m.Name == owner && m.Fields.Any(f => f.Name == field))
+                    || spec.RoleTaskDecls.Any(rt => rt.Name == owner && rt.ResponseFields.Any(f => f.Name == field));
+                if (!known)
+                    errors.Add(new Site(verify, verify.Name, $"verify '{verify.Name}'")
+                        .Error($"bound '{name}' names no declared message or role_task response field."));
             }
             foreach (var emit in verify.ExternalEmits)
             {

@@ -2052,7 +2052,8 @@ public sealed class AorgParser
                 Expect("{");
                 while (Peek().Text != "}")
                 {
-                    var bn = ExpectIdent();
+                    // `Msg.field` adds values to one message field's domain.
+                    var bn = ExpectQualifiedIdent();
                     Expect(":");
                     Expect("{");
                     var vals = new List<object>();
