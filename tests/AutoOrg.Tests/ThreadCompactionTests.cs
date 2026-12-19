@@ -252,4 +252,151 @@ public sealed class ThreadCompactionTests
         // Already-ordered element is a no-op.
         Assert.Equal(normalized.GetRawText(), AgentThreadJson.NormalizeMetadataPropertyOrder(normalized).GetRawText());
     }
+
+    [Fact]
+    public async Task CompactingChatClient_CompactsSingleTurnToolLoopAndPrunesOldToolResults()
+    {
+        static List<ChatMessage> MakeSingleTurnToolLoop() =>
+        [
+            new(ChatRole.System, "SYS"),
+            new(ChatRole.User, "Audit this repository"),
+            new(ChatRole.Assistant, [new FunctionCallContent("c1", "RepoWorkspace_read_file")]),
+            new(ChatRole.Tool, [new FunctionResultContent("c1", new string('X', 400))]),
+            new(ChatRole.Assistant, [new FunctionCallContent("c2", "RepoWorkspace_read_file")]),
+            new(ChatRole.Tool, [new FunctionResultContent("c2", new string('Y', 400))]),
+            new(ChatRole.Assistant, [new FunctionCallContent("c3", "RepoWorkspace_read_file")]),
+            new(ChatRole.Tool, [new FunctionResultContent("c3", "RECENT_TOOL_OUTPUT")])
+        ];
+
+        // 1. prune_tools replaces old tool outputs while keeping initial User prompt + recent tool step intact
+        var innerPrune = new RecordingChatClient();
+        string? pruneLog = null;
+        var pruneClient = new CompactingChatClient(
+            innerPrune, "ScannerAgent",
+            new CompactionBindingEntry("prune_tools", TriggerTokens: 50, KeepLastTurns: 1),
+            onCompacted: d => pruneLog = d);
+        await pruneClient.GetResponseAsync(MakeSingleTurnToolLoop());
+        var sentPrune = Assert.Single(innerPrune.CapturedCalls);
+        Assert.Equal("Audit this repository", sentPrune[1].Text);
+        Assert.Contains("Pruned earlier tool result", sentPrune[3].Contents.OfType<FunctionResultContent>().Single().Result?.ToString());
+        Assert.Equal("RECENT_TOOL_OUTPUT", sentPrune[^1].Contents.OfType<FunctionResultContent>().Single().Result?.ToString());
+        Assert.Contains("prune_tools", pruneLog);
+
+        // 2. sliding_window falls back to intra-turn tool step boundaries when only 1 User turn exists
+        var innerWin = new RecordingChatClient();
+        var winClient = new CompactingChatClient(
+            innerWin, "ScannerAgent",
+            new CompactionBindingEntry("sliding_window", TriggerTokens: 50, KeepLastTurns: 1));
+        await winClient.GetResponseAsync(MakeSingleTurnToolLoop());
+        var sentWin = Assert.Single(innerWin.CapturedCalls);
+        Assert.Equal("Audit this repository", sentWin[1].Text);
+        Assert.Contains("Sliding-Window Compaction", sentWin[2].Text);
+        Assert.Equal("RECENT_TOOL_OUTPUT", sentWin[^1].Contents.OfType<FunctionResultContent>().Single().Result?.ToString());
+
+        // 3. TruncateToolResult preserves head & tail with omission marker, and bindings parse max_tool_result_chars
+        var truncated = CompactingChatClient.TruncateToolResult("HEAD_" + new string('M', 200) + "_TAIL", 40);
+        Assert.StartsWith("HEAD_", truncated);
+        Assert.EndsWith("_TAIL", truncated);
+        Assert.Contains("truncated", truncated);
+
+        var parsed = OrgBindingsLoader.Parse("""
+            [threads.compaction]
+            strategy = "prune_tools"
+            max_tool_result_chars = 8000
+            """);
+        Assert.Equal("prune_tools", parsed.ThreadCompaction!.Strategy);
+        Assert.Equal(8000, parsed.ThreadCompaction.MaxToolResultChars);
+    }
+
+    private sealed class OptionsRecordingChatClient : IChatClient
+    {
+        public List<(List<ChatMessage> Messages, ChatOptions? Options)> Calls { get; } = [];
+        public void Dispose() { }
+        public object? GetService(Type serviceType, object? serviceKey = null) => null;
+
+        public Task<ChatResponse> GetResponseAsync(IEnumerable<ChatMessage> messages, ChatOptions? options = null, CancellationToken cancellationToken = default)
+        {
+            Calls.Add((messages.ToList(), options));
+            return Task.FromResult(new ChatResponse(new ChatMessage(ChatRole.Assistant, "ok")));
+        }
+
+        public IAsyncEnumerable<ChatResponseUpdate> GetStreamingResponseAsync(IEnumerable<ChatMessage> messages, ChatOptions? options = null, CancellationToken cancellationToken = default)
+            => throw new NotImplementedException();
+    }
+
+    [Fact]
+    public async Task OrgHarnessEnforcingChatClient_WarnsOnPenultimateTurnAndRestrictsToolsOnFinalTurn()
+    {
+        var inner = new OptionsRecordingChatClient();
+        var harness = new OrgHarnessEnforcingChatClient(inner, "ScannerAgent", maxTurns: 3, maxTotalTokens: 100_000);
+        var opts = new ChatOptions
+        {
+            Tools =
+            [
+                AIFunctionFactory.Create(() => "files", "RepoWorkspace_list_files"),
+                AIFunctionFactory.Create(() => "sent", "emit_KimiReport_to_ScanCoordinator")
+            ]
+        };
+        ChatMessage[] baseMsgs = [new(ChatRole.User, "scan")];
+
+        // Turn 1: normal, all tools available, no warning
+        await harness.GetResponseAsync(baseMsgs, opts);
+        Assert.Equal(2, inner.Calls[0].Options!.Tools!.Count);
+        Assert.Single(inner.Calls[0].Messages);
+
+        // Turn 2 (penultimate): budget notice injected as system message, all tools still available
+        await harness.GetResponseAsync(baseMsgs, opts);
+        Assert.Equal(2, inner.Calls[1].Options!.Tools!.Count);
+        Assert.Equal(ChatRole.System, inner.Calls[1].Messages[0].Role);
+        Assert.Contains("Budget notice", inner.Calls[1].Messages[0].Text);
+
+        // Turn 3 (final): wrap-up notice injected as system message AND tools restricted to emit_*/escalate_*
+        await harness.GetResponseAsync(baseMsgs, opts);
+        var finalTools = Assert.Single(inner.Calls[2].Options!.Tools!);
+        Assert.Equal("emit_KimiReport_to_ScanCoordinator", finalTools.Name);
+        Assert.Equal(ChatRole.System, inner.Calls[2].Messages[0].Role);
+        Assert.Contains("Final turn reached", inner.Calls[2].Messages[0].Text);
+
+        // Turn 4: hard ceiling still throws
+        await Assert.ThrowsAsync<OrgHarnessBudgetExceededException>(() => harness.GetResponseAsync(baseMsgs, opts));
+    }
+
+    private sealed class FlakyRateLimitChatClient(int failCount) : IChatClient
+    {
+        public int Attempts { get; private set; }
+        public void Dispose() { }
+        public object? GetService(Type serviceType, object? serviceKey = null) => null;
+
+        public Task<ChatResponse> GetResponseAsync(IEnumerable<ChatMessage> messages, ChatOptions? options = null, CancellationToken cancellationToken = default)
+        {
+            Attempts++;
+            if (Attempts <= failCount)
+                throw new HttpRequestException("Rate limit exceeded", null, System.Net.HttpStatusCode.TooManyRequests);
+            return Task.FromResult(new ChatResponse(new ChatMessage(ChatRole.Assistant, "recovered")));
+        }
+
+        public IAsyncEnumerable<ChatResponseUpdate> GetStreamingResponseAsync(IEnumerable<ChatMessage> messages, ChatOptions? options = null, CancellationToken cancellationToken = default)
+            => throw new NotImplementedException();
+    }
+
+    [Fact]
+    public async Task OrgHarnessEnforcingChatClient_RetriesHttp429WithoutDoubleCountingTurns()
+    {
+        var flaky = new FlakyRateLimitChatClient(failCount: 2);
+        var retries = new List<(int Status, int Attempt)>();
+        var harness = new OrgHarnessEnforcingChatClient(
+            flaky,
+            "ScannerAgent",
+            maxTurns: 2,
+            maxTotalTokens: 100_000,
+            onRateLimitRetry: (status, _, attempt) => retries.Add((status, attempt)),
+            maxRateLimitRetries: 3,
+            delayAsync: (_, _) => Task.CompletedTask);
+
+        var resp = await harness.GetResponseAsync([new ChatMessage(ChatRole.User, "scan")]);
+        Assert.Equal("recovered", resp.Text);
+        Assert.Equal(3, flaky.Attempts);
+        Assert.Equal(1, harness.TurnsUsed); // Retries must not consume additional turns!
+        Assert.Equal([(429, 1), (429, 2)], retries);
+    }
 }

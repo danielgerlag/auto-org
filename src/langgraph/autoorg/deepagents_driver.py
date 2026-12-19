@@ -510,7 +510,12 @@ def build_capability_jailed_deep_agent(
         def _make_fn(_h=handler, _name=tname):
             def _call(**kwargs: Any) -> str:
                 try:
-                    return str(_h(kwargs))
+                    out = str(_h(kwargs))
+                    max_chars = (compaction_policy or {}).get("max_tool_result_chars")
+                    if isinstance(max_chars, int) and max_chars > 0:
+                        from autoorg_core.compaction import truncate_tool_result
+                        out = truncate_tool_result(out, max_chars)
+                    return out
                 except _RECOVERABLE_TOOL_ERRORS as exc:
                     # Same contract as the standard tool loop: the model sees the error and can retry.
                     if on_tool_error is not None:
@@ -551,7 +556,43 @@ def build_capability_jailed_deep_agent(
                     filtered.append(t)
 
             counters["turns_used"] += 1
-            resp = handler(request.override(tools=filtered))
+            next_turn = counters["turns_used"]
+            is_final_turn = max_turns >= 2 and next_turn == max_turns
+            is_wrap_up = (not is_final_turn) and (
+                (max_turns >= 3 and next_turn == max_turns - 1)
+                or (max_tokens > 0 and counters["tokens_used"] >= int(max_tokens * 0.80))
+            )
+
+            def _with_system_notice(msgs: list[Any], notice: str) -> list[Any]:
+                from langchain_core.messages import SystemMessage
+                out = list(msgs)
+                if out and isinstance(out[0], SystemMessage) and isinstance(out[0].content, str):
+                    out[0] = SystemMessage(content=f"{out[0].content}\n\n{notice}" if out[0].content else notice)
+                else:
+                    out.insert(0, SystemMessage(content=notice))
+                return out
+
+            overrides: dict[str, Any] = {"tools": filtered}
+            if is_final_turn:
+                terminal = [
+                    t for t in filtered
+                    if str(t.get("name") if isinstance(t, dict) else getattr(t, "name", "")).startswith(("emit_", "escalate_"))
+                ]
+                if terminal:
+                    overrides["tools"] = terminal
+                if hasattr(request, "messages") and isinstance(request.messages, list):
+                    overrides["messages"] = _with_system_notice(
+                        request.messages,
+                        "[AutoOrg Harness] Final turn reached. Stop calling exploratory tools and emit your required output message now.",
+                    )
+            elif is_wrap_up and hasattr(request, "messages") and isinstance(request.messages, list):
+                overrides["messages"] = _with_system_notice(
+                    request.messages,
+                    f"[AutoOrg Harness] Budget notice: {max_turns - next_turn} turn(s) remaining "
+                    f"({counters['tokens_used']}/{max_tokens} tokens used). Wrap up exploration and emit your output message soon.",
+                )
+
+            resp = handler(request.override(**overrides))
             counters["tokens_used"] += _extract_tokens_from_response(resp)
             if counters["tokens_used"] > max_tokens:
                 raise DeepAgentBudgetExceeded(

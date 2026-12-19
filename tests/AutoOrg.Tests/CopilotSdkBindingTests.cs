@@ -149,4 +149,79 @@ public sealed class CopilotSdkBindingTests
         Assert.Equal("allow", allowView!.PermissionDecision);
         Assert.Equal("deny", denyEdit!.PermissionDecision);
     }
+
+    [Fact]
+    public void CopilotSdkAgentHost_BuildsByokProviderConfigsForFoundryOpenRouterAndVertex()
+    {
+        const string toml = """
+            [foundry]
+            endpoint = "https://demo.cognitiveservices.azure.com"
+            api_key = "foundry-key"
+
+            [openrouter]
+            api_key = "or-key"
+            site_url = "https://auto-org.example"
+            app_name = "scanner-test"
+
+            [vertex]
+            project = "my-gcp-project"
+            location = "us-central1"
+            api_key = "vertex-key"
+
+            [models.tiers."kimi"]
+            provider = "copilot_sdk"
+            backend_provider = "foundry"
+            deployment = "Kimi-K3.1-Pro"
+            protocol = "chat_completions"
+
+            [models.tiers."or-model"]
+            provider = "copilot_sdk"
+            backend_provider = "openrouter"
+            deployment = "moonshotai/kimi-k2"
+
+            [models.tiers."gemini"]
+            provider = "copilot_sdk"
+            backend_provider = "vertex"
+            deployment = "gemini-2.5-flash"
+            """;
+
+        var parsed = OrgBindingsLoader.Parse(toml);
+        var spec = AorgParser.Parse("org ByokTest version \"1.0.0\"");
+        var rt = OrgRuntimeConfig.FromParsed(parsed, spec, null);
+
+        var driver = new CopilotSdkDriver(rt);
+        driver.Validate(rt);
+
+        var foundryCfg = CopilotSdkAgentHost.BuildByokProviderConfig(rt.ModelTiers["kimi"], rt);
+        Assert.NotNull(foundryCfg);
+        Assert.Equal("openai", foundryCfg!.Type);
+        Assert.Equal("completions", foundryCfg.WireApi);
+        Assert.Equal("https://demo.cognitiveservices.azure.com/openai/v1", foundryCfg.BaseUrl);
+        Assert.Equal("foundry-key", foundryCfg.ApiKey);
+        Assert.Equal("Kimi-K3.1-Pro", foundryCfg.ModelId);
+
+        var orCfg = CopilotSdkAgentHost.BuildByokProviderConfig(rt.ModelTiers["or-model"], rt);
+        Assert.NotNull(orCfg);
+        Assert.Equal("https://openrouter.ai/api/v1", orCfg!.BaseUrl);
+        Assert.Equal("or-key", orCfg.ApiKey);
+        Assert.Equal("moonshotai/kimi-k2", orCfg.ModelId);
+        Assert.Equal("https://auto-org.example", orCfg.Headers!["HTTP-Referer"]);
+        Assert.Equal("scanner-test", orCfg.Headers["X-Title"]);
+
+        var vertexCfg = CopilotSdkAgentHost.BuildByokProviderConfig(rt.ModelTiers["gemini"], rt);
+        Assert.NotNull(vertexCfg);
+        Assert.Equal("https://us-central1-aiplatform.googleapis.com/v1/projects/my-gcp-project/locations/us-central1/endpoints/openapi", vertexCfg!.BaseUrl);
+        Assert.Equal("vertex-key", vertexCfg.ApiKey);
+        Assert.Equal("google/gemini-2.5-flash", vertexCfg.ModelId);
+
+        // Unsupported backend_provider (e.g. bedrock) fails validation with a clear message.
+        var badRt = rt with
+        {
+            ModelTiers = new Dictionary<string, ModelTierBinding>
+            {
+                ["bad"] = new("anthropic.claude", Provider: "copilot_sdk", BackendProvider: "bedrock")
+            }
+        };
+        Assert.Throws<OrgBindingsValidationException>(() => { driver.Validate(badRt); });
+    }
 }

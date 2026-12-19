@@ -11,7 +11,8 @@ public sealed record ModelTierEntry(
     string? SystemMessageMode = null,
     double InputUsdPer1M = 0.0,
     double OutputUsdPer1M = 0.0,
-    double CachedInputUsdPer1M = 0.0);
+    double CachedInputUsdPer1M = 0.0,
+    string? BackendProvider = null);
 public sealed record DecisionTierEntry(
     string Deployment,
     string Mode = "calibrated_logprobs",
@@ -55,11 +56,12 @@ public sealed record ShadowBindingEntry(
     string? DivergenceLogPath = null,
     double SampleRate = 1.0);
 public sealed record CompactionBindingEntry(
-    string Strategy = "none",          // "none" | "sliding_window" | "summarize"
+    string Strategy = "none",          // "none" | "sliding_window" | "summarize" | "prune_tools"
     int TriggerTokens = 60_000,
     double TriggerRatio = 0.80,
     int KeepLastTurns = 6,
-    string? SummarizerTier = null);
+    string? SummarizerTier = null,
+    int? MaxToolResultChars = null);
 public sealed record CopilotBindingEntry(
     string? WorkingDirectory = null,
     string? GitHubToken = null,
@@ -409,7 +411,8 @@ public static class OrgBindingsLoader
                     SystemMessageMode: currentProps.GetValueOrDefault("system_message_mode"),
                     InputUsdPer1M: inUsd,
                     OutputUsdPer1M: outUsd,
-                    CachedInputUsdPer1M: cachedInUsd);
+                    CachedInputUsdPer1M: cachedInUsd,
+                    BackendProvider: currentProps.GetValueOrDefault("backend_provider"));
             }
             else if (section.StartsWith("judges.decision_tiers.", StringComparison.Ordinal))
             {
@@ -1566,9 +1569,9 @@ public static class OrgBindingsLoader
     private static CompactionBindingEntry ParseCompactionProps(Dictionary<string, string> props, string section)
     {
         var strategy = props.GetValueOrDefault("strategy", "none").Trim().ToLowerInvariant();
-        if (strategy is not ("none" or "sliding_window" or "summarize"))
+        if (strategy is not ("none" or "sliding_window" or "summarize" or "prune_tools"))
             throw new OrgBindingsValidationException(
-                $"Invalid compaction strategy '{strategy}' in [{section}]. Expected 'none', 'sliding_window', or 'summarize'.");
+                $"Invalid compaction strategy '{strategy}' in [{section}]. Expected 'none', 'sliding_window', 'summarize', or 'prune_tools'.");
 
         int triggerTokens = props.TryGetValue("trigger_tokens", out var tt)
             ? int.Parse(tt, NumberStyles.Integer, CultureInfo.InvariantCulture)
@@ -1588,12 +1591,22 @@ public static class OrgBindingsLoader
         if (keepLastTurns < 1)
             throw new OrgBindingsValidationException($"[{section}].keep_last_turns must be >= 1 (got {keepLastTurns}).");
 
+        int? maxToolResultChars = null;
+        if (props.TryGetValue("max_tool_result_chars", out var mtr))
+        {
+            int parsedMax = int.Parse(mtr, NumberStyles.Integer, CultureInfo.InvariantCulture);
+            if (parsedMax <= 0)
+                throw new OrgBindingsValidationException($"[{section}].max_tool_result_chars must be > 0 (got {parsedMax}).");
+            maxToolResultChars = parsedMax;
+        }
+
         return new CompactionBindingEntry(
             Strategy: strategy,
             TriggerTokens: triggerTokens,
             TriggerRatio: triggerRatio,
             KeepLastTurns: keepLastTurns,
-            SummarizerTier: props.GetValueOrDefault("summarizer_tier"));
+            SummarizerTier: props.GetValueOrDefault("summarizer_tier"),
+            MaxToolResultChars: maxToolResultChars);
     }
 
     /// <summary>

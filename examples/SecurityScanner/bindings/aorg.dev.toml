@@ -1,0 +1,43 @@
+# SecurityScanner bindings (shared by .NET MAF, Python LangGraph, and `aorg viz`)
+# Set FOUNDRY_ENDPOINT in `.env` and sign in with `az login` (or set FOUNDRY_API_KEY).
+# Update deployment names below if your Microsoft Foundry project uses different names.
+
+[foundry]
+endpoint = "${FOUNDRY_ENDPOINT}"
+
+[models.tiers."kimi-scanner"]
+provider = "foundry"
+deployment = "Kimi-K3.1-Pro"
+protocol = "chat_completions"
+
+[models.tiers."deepseek-scanner"]
+provider = "foundry"
+deployment = "DeepSeek-V4-Flash"
+protocol = "chat_completions"
+
+[models.tiers."collator-llm"]
+provider = "foundry"
+deployment = "gpt-5.4-mini"
+protocol = "chat_completions"
+
+[threads.compaction]
+strategy = "prune_tools"
+trigger_tokens = 20000
+keep_last_turns = 3
+max_tool_result_chars = 6000
+
+# Declarative CLI tool bindings so `aorg-server --ui` (Mission Control) works with ZERO host code or `--mock-tools`.
+# Set `SECURITY_SCANNER_DRY_RUN=1` in the environment to preview issues in Mission Control without creating them on GitHub.
+[tools.RepoWorkspace]
+backend = "cli"
+command = "python3"
+args = ["scanner_cli.py", "--corr", "{correlation_id}", "--caller", "{caller}"]
+cwd = "../tools"
+timeout_sec = 90
+
+[tools.GitHubIssues]
+backend = "cli"
+command = "python3"
+args = ["scanner_cli.py", "--corr", "{correlation_id}", "--caller", "{caller}"]
+cwd = "../tools"
+timeout_sec = 90

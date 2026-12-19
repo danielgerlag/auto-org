@@ -1,4 +1,9 @@
+using System.Diagnostics;
+using System.Net.Http;
+using System.Text.Json;
 using AutoOrg.Core;
+using Azure.Core;
+using Azure.Identity;
 using GitHub.Copilot;
 using GitHub.Copilot.Rpc;
 using Microsoft.Agents.AI;
@@ -61,13 +66,16 @@ public sealed class CopilotSdkAgentHost : IAsyncDisposable
 {
     private readonly CopilotBindingEntry? _binding;
     private readonly string? _baseDirectory;
+    private readonly OrgRuntimeConfig? _runtimeConfig;
+    private readonly Lazy<DefaultAzureCredential> _azureCredential = new(() => new DefaultAzureCredential());
     private readonly SemaphoreSlim _initLock = new(1, 1);
     private CopilotClient? _client;
 
-    public CopilotSdkAgentHost(CopilotBindingEntry? binding, string? baseDirectory)
+    public CopilotSdkAgentHost(CopilotBindingEntry? binding, string? baseDirectory, OrgRuntimeConfig? runtimeConfig = null)
     {
         _binding = binding;
         _baseDirectory = baseDirectory;
+        _runtimeConfig = runtimeConfig;
     }
 
     public async Task<(AIAgent Agent, CopilotSessionBudgetTracker Budget)> CreateAgentAsync(
@@ -84,13 +92,240 @@ public sealed class CopilotSdkAgentHost : IAsyncDisposable
     {
         var client = await EnsureClientAsync(ct).ConfigureAwait(false);
         var budget = new CopilotSessionBudgetTracker(agent.MaxTurns, maxTotalTokens, cancelOnExceed);
-        var sessionConfig = BuildSessionConfig(agent, tierBinding, _binding, _baseDirectory, instructions, boundTools, budget, compaction, sandboxWorkingDirectory, isRemoteSandbox);
+        var byokProvider = BuildByokProviderConfig(tierBinding, _runtimeConfig, _azureCredential);
+        var sessionConfig = BuildSessionConfig(agent, tierBinding, _binding, _baseDirectory, instructions, boundTools, budget, compaction, sandboxWorkingDirectory, isRemoteSandbox, byokProvider);
         var aiAgent = client.AsAIAgent(
             sessionConfig: sessionConfig,
             ownsClient: false,
             name: agent.Name,
             description: $"AutoOrg agent {agent.Name} (GitHub Copilot SDK)");
         return (aiAgent, budget);
+    }
+
+    public static GitHub.Copilot.ProviderConfig? BuildByokProviderConfig(
+        ModelTierBinding tierBinding,
+        OrgRuntimeConfig? config,
+        Lazy<DefaultAzureCredential>? azureCredential = null)
+    {
+        if (string.IsNullOrWhiteSpace(tierBinding.BackendProvider))
+            return null;
+
+        var bp = tierBinding.BackendProvider.Trim().ToLowerInvariant();
+        return bp switch
+        {
+            "foundry" => BuildFoundryByokConfig(tierBinding, config, azureCredential),
+            "openrouter" => BuildOpenRouterByokConfig(tierBinding, config),
+            "vertex" => BuildVertexByokConfig(tierBinding, config),
+            _ => throw new OrgBindingsValidationException(
+                $"Model tier '{tierBinding.Deployment}' uses provider='copilot_sdk' with unsupported backend_provider='{tierBinding.BackendProvider}'. " +
+                "Supported BYOK values are 'foundry', 'openrouter', and 'vertex'.")
+        };
+    }
+
+    private static GitHub.Copilot.ProviderConfig BuildFoundryByokConfig(
+        ModelTierBinding tierBinding,
+        OrgRuntimeConfig? config,
+        Lazy<DefaultAzureCredential>? azureCredential)
+    {
+        var foundryEndpoint = FirstNonEmpty(
+            config?.ProviderValue("foundry", "endpoint"),
+            Environment.GetEnvironmentVariable("FOUNDRY_ENDPOINT"));
+        if (string.IsNullOrWhiteSpace(foundryEndpoint))
+            throw new InvalidOperationException(
+                $"Model tier '{tierBinding.Deployment}' uses provider='copilot_sdk' with backend_provider='foundry', but [foundry].endpoint is empty.");
+
+        var foundryApiKey = config is not null
+            ? FoundryAuthentication.ResolveApiKey(config)
+            : FirstNonEmpty(Environment.GetEnvironmentVariable("FOUNDRY_API_KEY"));
+
+        var wireApi = string.Equals(tierBinding.Protocol, "responses", StringComparison.OrdinalIgnoreCase)
+            ? "responses"
+            : "completions";
+
+        var cfg = new GitHub.Copilot.ProviderConfig
+        {
+            Type = "openai",
+            WireApi = wireApi,
+            BaseUrl = $"{foundryEndpoint.TrimEnd('/')}/openai/v1",
+            ModelId = tierBinding.Deployment
+        };
+
+        if (!string.IsNullOrWhiteSpace(foundryApiKey))
+        {
+            cfg.ApiKey = foundryApiKey;
+        }
+        else
+        {
+            var cred = azureCredential ?? new Lazy<DefaultAzureCredential>(() => new DefaultAzureCredential());
+#pragma warning disable GHCP001
+            cfg.BearerTokenProvider = async _ =>
+            {
+                var token = await cred.Value.GetTokenAsync(
+                    new TokenRequestContext(["https://cognitiveservices.azure.com/.default"]),
+                    CancellationToken.None).ConfigureAwait(false);
+                return token.Token;
+            };
+#pragma warning restore GHCP001
+        }
+
+        return cfg;
+    }
+
+    private static GitHub.Copilot.ProviderConfig BuildOpenRouterByokConfig(ModelTierBinding tierBinding, OrgRuntimeConfig? config)
+    {
+        var apiKey = FirstNonEmpty(
+            config?.ProviderValue("openrouter", "api_key"),
+            Environment.GetEnvironmentVariable("OPENROUTER_API_KEY"));
+        if (string.IsNullOrWhiteSpace(apiKey))
+            throw new InvalidOperationException(
+                $"Model tier '{tierBinding.Deployment}' uses provider='copilot_sdk' with backend_provider='openrouter', " +
+                "but neither [openrouter].api_key nor OPENROUTER_API_KEY is set.");
+
+        var endpoint = FirstNonEmpty(
+            config?.ProviderValue("openrouter", "endpoint"),
+            config?.ProviderValue("openrouter", "base_url"),
+            Environment.GetEnvironmentVariable("OPENROUTER_BASE_URL"),
+            "https://openrouter.ai/api/v1").TrimEnd('/');
+
+        var siteUrl = FirstNonEmpty(
+            config?.ProviderValue("openrouter", "site_url"),
+            config?.ProviderValue("openrouter", "http_referer"),
+            Environment.GetEnvironmentVariable("OPENROUTER_SITE_URL"));
+        var appName = FirstNonEmpty(
+            config?.ProviderValue("openrouter", "app_name"),
+            config?.ProviderValue("openrouter", "x_title"),
+            Environment.GetEnvironmentVariable("OPENROUTER_APP_NAME"),
+            "auto-org");
+
+        var headers = new Dictionary<string, string>(StringComparer.Ordinal);
+        if (!string.IsNullOrEmpty(siteUrl)) headers["HTTP-Referer"] = siteUrl;
+        if (!string.IsNullOrEmpty(appName)) headers["X-Title"] = appName;
+
+        return new GitHub.Copilot.ProviderConfig
+        {
+            Type = "openai",
+            WireApi = "completions",
+            BaseUrl = endpoint,
+            ApiKey = apiKey,
+            ModelId = tierBinding.Deployment,
+            Headers = headers.Count > 0 ? headers : null
+        };
+    }
+
+    private static GitHub.Copilot.ProviderConfig BuildVertexByokConfig(ModelTierBinding tierBinding, OrgRuntimeConfig? config)
+    {
+        var project = FirstNonEmpty(
+            config?.ProviderValue("vertex", "project"),
+            Environment.GetEnvironmentVariable("GOOGLE_CLOUD_PROJECT"),
+            Environment.GetEnvironmentVariable("GCLOUD_PROJECT"));
+        var location = FirstNonEmpty(
+            config?.ProviderValue("vertex", "location"),
+            Environment.GetEnvironmentVariable("GOOGLE_CLOUD_LOCATION"),
+            "global");
+        var explicitEndpoint = FirstNonEmpty(
+            config?.ProviderValue("vertex", "endpoint"),
+            Environment.GetEnvironmentVariable("VERTEX_ENDPOINT"));
+        var apiKey = FirstNonEmpty(
+            config?.ProviderValue("vertex", "api_key"),
+            Environment.GetEnvironmentVariable("VERTEX_API_KEY"));
+
+        string baseUrl;
+        if (!string.IsNullOrEmpty(explicitEndpoint))
+        {
+            baseUrl = explicitEndpoint.TrimEnd('/');
+        }
+        else
+        {
+            if (string.IsNullOrEmpty(project))
+                throw new InvalidOperationException(
+                    $"Model tier '{tierBinding.Deployment}' uses provider='copilot_sdk' with backend_provider='vertex', " +
+                    "but neither [vertex].project / GOOGLE_CLOUD_PROJECT nor [vertex].endpoint is set.");
+            var host = string.Equals(location, "global", StringComparison.OrdinalIgnoreCase)
+                ? "https://aiplatform.googleapis.com"
+                : $"https://{location}-aiplatform.googleapis.com";
+            baseUrl = $"{host}/v1/projects/{project}/locations/{location}/endpoints/openapi";
+        }
+
+        // Vertex's OpenAI-compatible endpoint expects `publisher/model` (e.g. `google/gemini-2.5-flash`).
+        var modelId = tierBinding.Deployment.Contains('/', StringComparison.Ordinal)
+            ? tierBinding.Deployment
+            : $"google/{tierBinding.Deployment}";
+
+        var cfg = new GitHub.Copilot.ProviderConfig
+        {
+            Type = "openai",
+            WireApi = "completions",
+            BaseUrl = baseUrl,
+            ModelId = modelId
+        };
+
+        if (!string.IsNullOrEmpty(apiKey))
+        {
+            cfg.ApiKey = apiKey;
+        }
+        else
+        {
+#pragma warning disable GHCP001
+            cfg.BearerTokenProvider = async _ => await AcquireGoogleAccessTokenAsync().ConfigureAwait(false);
+#pragma warning restore GHCP001
+        }
+
+        return cfg;
+    }
+
+    private static async Task<string> AcquireGoogleAccessTokenAsync()
+    {
+        // 1. Try GCE / Cloud Run / GKE metadata server first when running on GCP.
+        try
+        {
+            using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(2) };
+            using var req = new HttpRequestMessage(
+                HttpMethod.Get,
+                "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token");
+            req.Headers.Add("Metadata-Flavor", "Google");
+            using var resp = await http.SendAsync(req).ConfigureAwait(false);
+            if (resp.IsSuccessStatusCode)
+            {
+                using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync().ConfigureAwait(false));
+                if (doc.RootElement.TryGetProperty("access_token", out var tok) && tok.GetString() is { Length: > 0 } s)
+                    return s;
+            }
+        }
+        catch
+        {
+            // Not running on GCP metadata server; fall back to local gcloud ADC.
+        }
+
+        // 2. Local developer ADC via `gcloud auth application-default print-access-token`.
+        var psi = new ProcessStartInfo("gcloud")
+        {
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false
+        };
+        psi.ArgumentList.Add("auth");
+        psi.ArgumentList.Add("application-default");
+        psi.ArgumentList.Add("print-access-token");
+        using var proc = Process.Start(psi)
+            ?? throw new InvalidOperationException("Failed to start 'gcloud' to acquire a Google Cloud access token for Vertex BYOK.");
+        var stdout = (await proc.StandardOutput.ReadToEndAsync().ConfigureAwait(false)).Trim();
+        var stderr = (await proc.StandardError.ReadToEndAsync().ConfigureAwait(false)).Trim();
+        await proc.WaitForExitAsync().ConfigureAwait(false);
+        if (proc.ExitCode != 0 || string.IsNullOrEmpty(stdout))
+            throw new InvalidOperationException(
+                $"Failed to acquire Google Cloud access token via 'gcloud auth application-default print-access-token' (exit {proc.ExitCode}): {stderr}");
+        return stdout;
+    }
+
+    private static string FirstNonEmpty(params string?[] values)
+    {
+        foreach (var v in values)
+        {
+            var s = (v ?? "").Trim();
+            if (s.Length > 0 && !s.Contains("${", StringComparison.Ordinal))
+                return s;
+        }
+        return "";
     }
 
     private async Task<CopilotClient> EnsureClientAsync(CancellationToken ct)
@@ -198,7 +433,8 @@ public sealed class CopilotSdkAgentHost : IAsyncDisposable
         CopilotSessionBudgetTracker? budget = null,
         CompactionBindingEntry? compaction = null,
         string? sandboxWorkingDirectory = null,
-        bool isRemoteSandbox = false)
+        bool isRemoteSandbox = false,
+        GitHub.Copilot.ProviderConfig? byokProvider = null)
     {
         var tracker = budget ?? new CopilotSessionBudgetTracker(agent.MaxTurns, agent.MaxTokens ?? 250_000);
         var aiFunctions = boundTools.OfType<AIFunctionDeclaration>().ToList();
@@ -237,6 +473,7 @@ public sealed class CopilotSdkAgentHost : IAsyncDisposable
         var cfg = new SessionConfig
         {
             Model = string.IsNullOrWhiteSpace(tierBinding.Deployment) ? null : tierBinding.Deployment,
+            Provider = byokProvider,
             ReasoningEffort = tierBinding.ReasoningEffort,
             WorkingDirectory = !string.IsNullOrWhiteSpace(sandboxWorkingDirectory)
                 ? sandboxWorkingDirectory
@@ -310,6 +547,18 @@ public sealed class CopilotSdkAgentHost : IAsyncDisposable
                         {
                             PermissionDecision = "deny",
                             PermissionDecisionReason = $"Exceeded hard .aorg harness ceiling on agent '{agent.Name}': {exceeded}."
+                        });
+                    }
+
+                    if (agent.MaxTurns >= 2
+                        && tracker.TurnsUsed >= agent.MaxTurns
+                        && allowedCustomToolNames.Any(OrgHarnessEnforcingChatClient.IsTerminalActionTool)
+                        && !OrgHarnessEnforcingChatClient.IsTerminalActionTool(input.ToolName))
+                    {
+                        return Task.FromResult<PreToolUseHookOutput?>(new PreToolUseHookOutput
+                        {
+                            PermissionDecision = "deny",
+                            PermissionDecisionReason = "Final turn reached: stop calling exploratory tools and emit your required output message now."
                         });
                     }
 

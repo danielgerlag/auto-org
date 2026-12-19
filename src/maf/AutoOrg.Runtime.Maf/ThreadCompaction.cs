@@ -63,11 +63,29 @@ public sealed class CompactingChatClient(
             return await base.GetResponseAsync(systemMsgs.Concat(customCompacted), options, cancellationToken).ConfigureAwait(false);
         }
 
+        if (string.Equals(policy.Strategy, "prune_tools", StringComparison.OrdinalIgnoreCase))
+        {
+            var pruned = PruneOlderToolResults(convMsgs, policy.KeepLastTurns, out int prunedCount);
+            if (prunedCount <= 0)
+                return await base.GetResponseAsync(list, options, cancellationToken).ConfigureAwait(false);
+            var outMsgs = systemMsgs.Concat(pruned).ToList();
+            int afterPrune = EstimateTokens(pruned);
+            onCompacted?.Invoke($"prune_tools ({prunedCount} tool result(s) pruned, ~{estTokens} -> ~{afterPrune} tok)");
+            return await base.GetResponseAsync(outMsgs, options, cancellationToken).ConfigureAwait(false);
+        }
+
         int cutIndex = FindSafeCutIndex(convMsgs, policy.KeepLastTurns);
+        bool intraTurn = false;
+        if (cutIndex <= 0)
+        {
+            cutIndex = FindIntraTurnToolCutIndex(convMsgs, policy.KeepLastTurns);
+            intraTurn = cutIndex > 1;
+        }
         if (cutIndex <= 0)
             return await base.GetResponseAsync(list, options, cancellationToken).ConfigureAwait(false);
 
-        var head = convMsgs.Take(cutIndex).ToList();
+        var prefixPreserved = intraTurn ? convMsgs.Take(1).ToList() : [];
+        var head = intraTurn ? convMsgs.Skip(1).Take(cutIndex - 1).ToList() : convMsgs.Take(cutIndex).ToList();
         var tail = convMsgs.Skip(cutIndex).ToList();
 
         ChatMessage headSummaryMsg;
@@ -81,13 +99,14 @@ public sealed class CompactingChatClient(
             headSummaryMsg = new ChatMessage(ChatRole.User, $"[Sliding-Window Compaction: {head.Count} earlier messages trimmed to stay within context budget.]");
         }
 
-        var compacted = new List<ChatMessage>(systemMsgs.Count + 1 + tail.Count);
+        var compacted = new List<ChatMessage>(systemMsgs.Count + prefixPreserved.Count + 1 + tail.Count);
         compacted.AddRange(systemMsgs);
+        compacted.AddRange(prefixPreserved);
         compacted.Add(headSummaryMsg);
         compacted.AddRange(tail);
 
         int afterTokens = EstimateTokens(compacted.Skip(systemMsgs.Count));
-        onCompacted?.Invoke($"{policy.Strategy} ({convMsgs.Count} -> {1 + tail.Count} msgs, ~{estTokens} -> ~{afterTokens} tok)");
+        onCompacted?.Invoke($"{policy.Strategy} ({convMsgs.Count} -> {prefixPreserved.Count + 1 + tail.Count} msgs, ~{estTokens} -> ~{afterTokens} tok)");
         return await base.GetResponseAsync(compacted, options, cancellationToken).ConfigureAwait(false);
     }
 
@@ -151,6 +170,78 @@ public sealed class CompactingChatClient(
         // Never cut directly onto a Tool role message (move left to include its owning assistant tool_call)
         while (cut > 0 && convMsgs[cut].Role == ChatRole.Tool) cut--;
         return cut;
+    }
+
+    /// <summary>
+    /// Fallback for single-turn tool-calling loops: finds an assistant tool-call boundary after index 0
+    /// so the initial User prompt and the last `keepLastSteps` tool-call/result groups are preserved.
+    /// </summary>
+    internal static int FindIntraTurnToolCutIndex(IList<ChatMessage> convMsgs, int keepLastSteps)
+    {
+        if (convMsgs.Count < 4) return 0;
+        var stepStarts = new List<int>();
+        for (int i = 1; i < convMsgs.Count; i++)
+        {
+            if (convMsgs[i].Role == ChatRole.Assistant && convMsgs[i].Contents.OfType<FunctionCallContent>().Any())
+                stepStarts.Add(i);
+        }
+        int keep = Math.Max(1, keepLastSteps);
+        if (stepStarts.Count <= keep) return 0;
+        int cut = stepStarts[stepStarts.Count - keep];
+        return cut > 1 ? cut : 0;
+    }
+
+    internal static List<ChatMessage> PruneOlderToolResults(IList<ChatMessage> convMsgs, int keepLastSteps, out int prunedCount)
+    {
+        prunedCount = 0;
+        int cut = FindIntraTurnToolCutIndex(convMsgs, keepLastSteps);
+        if (cut <= 0)
+            cut = FindSafeCutIndex(convMsgs, keepLastSteps);
+        if (cut <= 0)
+            return convMsgs.ToList();
+
+        var result = new List<ChatMessage>(convMsgs.Count);
+        for (int i = 0; i < convMsgs.Count; i++)
+        {
+            var m = convMsgs[i];
+            if (i < cut && m.Role == ChatRole.Tool && m.Contents.OfType<FunctionResultContent>().Any())
+            {
+                var newContents = new List<AIContent>(m.Contents.Count);
+                bool changed = false;
+                foreach (var c in m.Contents)
+                {
+                    if (c is FunctionResultContent fr)
+                    {
+                        var text = fr.Result?.ToString() ?? "";
+                        if (text.Length > 120)
+                        {
+                            newContents.Add(new FunctionResultContent(fr.CallId, $"[Pruned earlier tool result ({text.Length} chars)]"));
+                            prunedCount++;
+                            changed = true;
+                            continue;
+                        }
+                    }
+                    newContents.Add(c);
+                }
+                result.Add(changed ? new ChatMessage(m.Role, newContents) : m);
+            }
+            else
+            {
+                result.Add(m);
+            }
+        }
+        return result;
+    }
+
+    public static string TruncateToolResult(string result, int maxChars)
+    {
+        if (maxChars <= 0 || result.Length <= maxChars) return result;
+        int headLen = Math.Max(1, (int)(maxChars * 0.75));
+        int tailLen = Math.Max(0, maxChars - headLen);
+        int omitted = result.Length - headLen - tailLen;
+        if (tailLen == 0)
+            return $"{result[..headLen]}\n... [truncated {omitted} chars]";
+        return $"{result[..headLen]}\n... [truncated {omitted} chars] ...\n{result[^tailLen..]}";
     }
 
     private static string FormatTranscript(List<ChatMessage> msgs)

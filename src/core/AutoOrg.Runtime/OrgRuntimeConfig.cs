@@ -12,7 +12,8 @@ public sealed record ModelTierBinding(
     string? SystemMessageMode = null,
     double InputUsdPer1M = 0.0,
     double OutputUsdPer1M = 0.0,
-    double CachedInputUsdPer1M = 0.0);
+    double CachedInputUsdPer1M = 0.0,
+    string? BackendProvider = null);
 
 public sealed record DecisionTierBinding(
     string Deployment,
@@ -174,7 +175,8 @@ public sealed record OrgRuntimeConfig(
                     kv.Value.SystemMessageMode,
                     kv.Value.InputUsdPer1M,
                     kv.Value.OutputUsdPer1M,
-                    kv.Value.CachedInputUsdPer1M),
+                    kv.Value.CachedInputUsdPer1M,
+                    kv.Value.BackendProvider),
                 StringComparer.Ordinal),
             DecisionTiers: parsed.DecisionTiers.ToDictionary(
                 kv => kv.Key,
