@@ -380,12 +380,25 @@ public sealed class ActorFeaturesTests
             => Task.CompletedTask;
     }
 
-    [Fact]
-    public async Task OrleansRuntime_RoutesStatelessWorker_ReentrantGrain_GrainTimer_And_DurableReminder()
+    [Theory]
+    [InlineData(false, "Gateway")]
+    [InlineData(true, "Gateway")]
+    [InlineData(true, "Other")]
+    public async Task OrleansRuntime_RoutesStatelessWorker_ReentrantGrain_GrainTimer_And_DurableReminder(bool handlerOnly, string firstSender)
     {
-        var spec = AorgParser.Parse(FullActorFeaturesSpec);
+        var source = handlerOnly
+            ? FullActorFeaturesSpec.Replace("reentrant actor ConcurrentInspector", "actor ConcurrentInspector")
+                .Replace("on w: CheckWork from Gateway", """
+                    on f: CheckWork from Other {
+                      let res = call SlowApi.inspect(f.tag)
+                      completed = completed + 1
+                    }
+                    reentrant on w: CheckWork from Gateway
+                    """)
+            : FullActorFeaturesSpec;
+        var spec = AorgParser.Parse(source);
         var rep = OrgModelChecker.Verify(spec, spec.Verifications[0]);
-        var bundle = OrgBundle.Build(spec, FullActorFeaturesSpec, new ProofAttestation("dev_bfs", true, rep.ExploredStates, rep.TransitionsExplored, ["NonNegHits"], "test"));
+        var bundle = OrgBundle.Build(spec, source, new ProofAttestation("dev_bfs", true, rep.ExploredStates, rep.TransitionsExplored, ["NonNegHits"], "test"));
 
         var barrierTool = new BarrierToolAdapter();
         var effectHost = new RecordingOrleansHost(barrierTool);
@@ -419,26 +432,40 @@ public sealed class ActorFeaturesTests
             Assert.Equal("Committed", res1);
             Assert.Contains(effectHost.Emits, e => e.MsgType == "PriceNormalized" && e.Args["final_usd"] == "55");
 
-            // 2. [Reentrant] grain interleaving on ConcurrentInspector::OW1
+            // 2. Only a reentrant first handler lets another delivery finish during the tool call.
             var reentrantActor = spec.Actors.First(a => a.Name == "ConcurrentInspector");
             var slowTask = OrleansOrgRouter.DeliverAsync(grains, reentrantActor, "OW1", new OrleansEnvelopeDto
             {
-                EnvelopeId = "o-w-slow", CorrelationId = "OW1", Sender = "Gateway", Target = "ConcurrentInspector", MsgType = "CheckWork",
+                EnvelopeId = "o-w-slow", CorrelationId = "OW1", Sender = firstSender, Target = "ConcurrentInspector", MsgType = "CheckWork",
                 PayloadJson = new Dictionary<string, string> { ["work_id"] = "\"OW1\"", ["tag"] = "\"slow\"" }
             });
             await barrierTool.SlowStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
 
-            var fastRes = await OrleansOrgRouter.DeliverAsync(grains, reentrantActor, "OW1", new OrleansEnvelopeDto
+            bool shouldInterleave = firstSender == "Gateway";
+            var fastTask = OrleansOrgRouter.CommitAsync(grains, reentrantActor, "OW1", new OrleansEnvelopeDto
             {
-                EnvelopeId = "o-w-fast", CorrelationId = "OW1", Sender = "Gateway", Target = "ConcurrentInspector", MsgType = "CheckWork",
+                EnvelopeId = "o-w-fast", CorrelationId = "OW1", Sender = handlerOnly && shouldInterleave ? "Other" : "Gateway", Target = "ConcurrentInspector", MsgType = "CheckWork",
                 PayloadJson = new Dictionary<string, string> { ["work_id"] = "\"OW1\"", ["tag"] = "\"fast\"" }
             });
-            Assert.Equal("Committed", fastRes);
-            barrierTool.ReleaseSlow.TrySetResult();
+            try
+            {
+                if (shouldInterleave)
+                    await fastTask.WaitAsync(TimeSpan.FromSeconds(4));
+                else
+                    await Assert.ThrowsAsync<TimeoutException>(() => fastTask.WaitAsync(TimeSpan.FromMilliseconds(250)));
+            }
+            finally
+            {
+                barrierTool.ReleaseSlow.TrySetResult();
+            }
+            Assert.Equal("Committed", (await fastTask).Outcome);
             Assert.Equal("Committed", await slowTask);
-            Assert.Equal(["fast", "slow"], barrierTool.CompletionOrder.ToArray());
+            Assert.Equal(shouldInterleave ? ["fast", "slow"] : new[] { "slow", "fast" }, barrierTool.CompletionOrder.ToArray());
             // Reentrant grain rebase check: completed == 2 and both envelope IDs preserved!
-            var ow1Snap = await grains.GetGrain<IOrgReentrantActorGrain>("ConcurrentInspector::OW1").InspectStateAsync();
+            IOrgActorGrain grain = handlerOnly
+                ? grains.GetGrain<IOrgActorGrain>("ConcurrentInspector::OW1")
+                : grains.GetGrain<IOrgReentrantActorGrain>("ConcurrentInspector::OW1");
+            var ow1Snap = await grain.InspectStateAsync();
             Assert.Equal("2", ow1Snap.FieldsJson["completed"]);
             Assert.Contains("o-w-fast", ow1Snap.ProcessedEnvelopeIds);
             Assert.Contains("o-w-slow", ow1Snap.ProcessedEnvelopeIds);

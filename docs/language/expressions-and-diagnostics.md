@@ -18,7 +18,7 @@ Listed from **lowest** precedence (binds loosest) to **highest** precedence (bin
 | 1 (lowest) | `implies` | Right | `Bool`, `Bool` | `Bool` (`!a \|\| b`) |
 | 2 | `\|\|` | Left | `Bool`, `Bool` | `Bool` (short-circuit) |
 | 3 | `&&` | Left | `Bool`, `Bool` | `Bool` (short-circuit) |
-| 4 | `==`, `!=`, `<`, `<=`, `>`, `>=`, `in`, `subset_of` | Left | Scalars / `Set<T>` | `Bool` |
+| 4 | `==`, `!=`, `<`, `<=`, `>`, `>=`, `in`, `subset_of` | Left | Scalars / `Set<T>` / `List<T>` | `Bool` |
 | 5 | `+`, `-` | Left | `Int` / `Float` | `Int` (if both `Int`, checked) or `Float` |
 | 6 | `!` | Right (prefix) | `Bool` | `Bool` |
 | 7 | `.` (member access) | Left | Record / `Judgment` / Message | Field value |
@@ -27,8 +27,9 @@ Listed from **lowest** precedence (binds loosest) to **highest** precedence (bin
 ### Equality and set operator semantics
 
 - `==` and `!=`: Compare booleans, numeric values across `Int`/`Float` numerically (`5 == 5.0` is `true`), sets by element equality, and strings/enums by ordinal equality.
-- `in`: `elem in setExpr` returns `true` when `setExpr` is a set containing `elem.ToString()`.
-- `subset_of`: `subSet subset_of superSet` returns `true` when every element of `subSet` is contained in `superSet`.
+- `in`: tests membership in a set or list using the string representation of each member.
+- `subset_of`: tests whether every member of the left set or list occurs in the right set or list. Order and duplicates do not matter.
+- `len`, `size`, and `count` count UTF-16 code units for strings and elements for sets and lists.
 - `is_empty(x)` / `non_empty(x)`: Test whether a set has zero (or nonzero) elements, or whether a string is empty (or non-empty).
 - Integer `+` and `-` use checked arithmetic (`OverflowException` on overflow); non-numeric operands to `<`, `<=`, `>`, `>=`, `+`, `-` raise an error.
 

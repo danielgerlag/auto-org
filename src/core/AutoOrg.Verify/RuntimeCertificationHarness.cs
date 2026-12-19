@@ -209,14 +209,14 @@ public sealed class StdioRuntimeTckAdapter : IRuntimeTckAdapter
 }
 
 /// <summary>
-/// Language-agnostic 12-suite Runtime Certification Harness (TCK) verifying any runtime target
+/// Language-agnostic Runtime Certification Harness (TCK) verifying any runtime target
 /// against `docs/runtime-target-spec.md`.
 /// </summary>
 public static class RuntimeCertificationHarness
 {
     private const string TckActorFeaturesSpec = """
         org TckActorFeaturesOrg version "1.0.0" {
-          msg EchoReq(req_id: Id, raw_val: Int)
+          msg EchoReq(req_id: Id, raw_val: Int, tags: List<Str>, text: Str)
           msg EchoRes(req_id: Id, final_val: Int)
           msg CheckWork(work_id: Id, tag: Str)
           msg OpenTicket(ticket_id: Id)
@@ -227,15 +227,21 @@ public static class RuntimeCertificationHarness
             op inspect(work_id: Id, tag: Str) -> Str
           }
 
+          tool EchoAudit {
+            effect: external_irreversible
+            op record(found: Bool, missing: Bool, included: Bool, units: Int) -> Str
+          }
+
           stateless actor StatelessEcho {
             on r: EchoReq from Client {
+              call EchoAudit.record("A" in r.tags, "B" in r.tags, {"A"} subset_of r.tags, len(r.text))
               emit EchoRes(r.req_id, r.raw_val + 5) -> External
             }
           }
 
-          reentrant actor ConcurrentAcc keyed_by(work_id: Id) {
+          actor ConcurrentAcc keyed_by(work_id: Id) {
             state { completed: Int = 0 }
-            on w: CheckWork from Client {
+            reentrant on w: CheckWork from Client {
               let res = call SlowApi.inspect(w.work_id, w.tag)
               completed = completed + 1
             }
@@ -410,8 +416,8 @@ public static class RuntimeCertificationHarness
         var bundleV3 = OrgBundle.Build(specV3, srcV3, new ProofAttestation(
             "dev_bfs", true, 10, 10, ["NonNegativeSettled"], "TCK"));
 
-        var tmpDir = Path.Combine(Path.GetTempPath(), $"aorg-tck-{Guid.NewGuid():N}");
-        Directory.CreateDirectory(tmpDir);
+        // Leave room for the JSON store's hashed paths and atomic-write suffix on Windows.
+        var tmpDir = Directory.CreateTempSubdirectory("tck-").FullName;
 
         try
         {
@@ -1323,7 +1329,11 @@ public static class RuntimeCertificationHarness
         var rFeat = await adapter.InvokeAsync("actor_features_test", new JsonObject
         {
             ["bundle"] = ParseBundleObj(fBundle),
-            ["bindingsPath"] = featBindings
+            ["bindingsPath"] = featBindings,
+            ["echoPayload"] = new JsonObject
+            {
+                ["req_id"] = "E1", ["raw_val"] = 40, ["tags"] = new JsonArray("A"), ["text"] = "x\U0001F600"
+            }
         }, ct);
 
         bool statelessOk = rFeat.Ok
@@ -1337,7 +1347,7 @@ public static class RuntimeCertificationHarness
             && orderArr.SequenceEqual(["fast", "slow"])
             && (rFeat.Result?["reentrantCompleted"]?.GetValue<int>() ?? -1) == 2
             && (rFeat.Result?["reentrantDedupPreserved"]?.GetValue<bool>() ?? false);
-        checks.Add(new("11.3", "Reentrant actor interleaves turns and rebases state + processedEnvelopeIds", reentrantOk,
+        checks.Add(new("11.3", "Reentrant handler interleaves turns and rebases state + processedEnvelopeIds", reentrantOk,
             reentrantOk ? "order=[fast,slow], completed=2, dedup=preserved" : $"{rFeat.ErrorMessage} {rFeat.Result}"));
 
         bool timerOk = rFeat.Ok
@@ -1373,7 +1383,17 @@ public static class RuntimeCertificationHarness
         checks.Add(new("11.6", "Rejects external spoofing of system __timer__ / __reminder__ handlers", spoofBlocked,
             spoofBlocked ? "acl_denied" : $"{rSpoof.ErrorMessage} {rSpoof.Result}"));
 
-        return new(11, "actor-features", "Stateless, Reentrant, Timers & Durable Reminders", checks.All(c => c.Passed), checks);
+        var key = rFeat.Result?["statelessIdempotencyKey"]?.GetValue<string>();
+        var audit = rFeat.Result?["statelessAudit"];
+        checks.Add(new("11.7", "Stateless irreversible tool uses the canonical execution key",
+            rFeat.Ok && key == "TckActorFeaturesOrg:StatelessEcho:__stateless__:env-echo-1:1", $"key={key}"));
+        checks.Add(new("11.8", "List membership and subset use declared message values",
+            rFeat.Ok && audit?["found"]?.GetValue<bool>() == true && audit?["missing"]?.GetValue<bool>() == false
+            && audit?["included"]?.GetValue<bool>() == true, $"audit={audit}"));
+        checks.Add(new("11.9", "String length counts UTF-16 code units",
+            rFeat.Ok && audit?["units"]?.GetValue<int>() == 3, $"audit={audit}"));
+
+        return new(11, "actor-features", "Actor features & runtime parity", checks.All(c => c.Passed), checks);
     }
 
     private const string TckLaneSpec = """

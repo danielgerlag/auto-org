@@ -171,11 +171,18 @@ public static class ExprEvaluator
             ">=" => ToDouble(l) >= ToDouble(r),
             "+" => l is int li && r is int ri ? checked(li + ri) : (object)(ToDouble(l) + ToDouble(r)),
             "-" => l is int li2 && r is int ri2 ? checked(li2 - ri2) : (object)(ToDouble(l) - ToDouble(r)),
-            "in" => r is IEnumerable<string> set && set.Contains(l?.ToString() ?? ""),
-            "subset_of" => l is IEnumerable<string> sub && r is IEnumerable<string> sup && sub.All(sup.Contains),
+            "in" => Members(r)?.Contains(l?.ToString() ?? "") == true,
+            "subset_of" => Members(l) is { } sub && Members(r) is { } sup && sub.All(sup.Contains),
             _ => throw new InvalidOperationException($"Unknown binary operator '{bin.Op}'")
         };
     }
+
+    private static IEnumerable<string>? Members(object? value) => value switch
+    {
+        IEnumerable<string> strings => strings,
+        System.Collections.IList list => list.Cast<object?>().Select(item => item?.ToString() ?? ""),
+        _ => null
+    };
 
     public static bool ValuesEqual(object? a, object? b)
     {

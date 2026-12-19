@@ -73,7 +73,8 @@ Given `(actorName, entityKey, committedState, envelope)`:
 - **Canonical decision summaries.** Record every `let x = decide D(...)` in `decisionsEvaluated` using canonical string formatting so `learn` and `shadow` logs match across runtimes: `"null"` for null/None, sorted `"{" + ",".join(sorted(items)) + "}"` for sets/collections, and plain stringification for scalars.
 - **Irreversible tool idempotency keys.** Never execute `effect: external_irreversible` tools pre-commit. Enqueue them into the post-commit outbox with deterministic escaped key:
   `escape(orgName) + ":" + escape(actorName) + ":" + escape(entityKey) + ":" + escape(envelopeId) + ":" + seq`
-  where `escape(s)` replaces `%` with `%25` and `:` with `%3A`.
+  where `escape(s)` replaces `%` with `%25` and `:` with `%3A`. Use `__stateless__` for a stateless turn's `entityKey`, not the unkeyed stateful actor key `__singleton__`.
+- **Expressions.** `in` and `subset_of` compare set and list members by their string representations. `len`, `size`, and `count` count UTF-16 code units for strings and elements for collections.
 - **All outbox kinds.** Every runtime must handle all 10 post-commit outbox intents: `irreversible_tool`, `emit`, `assign_role_task`, `escalate`, `append_memory`, `curate_memory`, `schedule_timer`, `cancel_timer`, `schedule_reminder`, and `cancel_reminder`.
 - **Stateless actors (`stateless actor`).** Execute turns without acquiring a per-key persistence lock and without writing to the actor state store. Stateless actors cannot declare `state` fields or schedule timers/reminders (`AORG026`).
 - **Reentrant actors (`reentrant actor` / `reentrant on`).** Release the per-`(actorName, entityKey)` turn lock while awaiting a pre-commit `judge`, non-irreversible `call`, or `extern fn` effect so concurrent envelopes for the same key can interleave. On resume, call `RebaseState(freshCommitted)` to apply pre-yield field mutations onto the latest committed state without clobbering interleaved turns' field writes, `processedEnvelopeIds`, or `stashedEnvelopes`.
@@ -222,7 +223,7 @@ A new runtime target is considered conformant when all 12 suites pass:
 
 ## 10. Automated verification harness (`aorg certify`)
 
-Every runtime target can run the built-in 12-suite, 57-check Technology Compatibility Kit (TCK) directly from the CLI:
+Every runtime target can run the built-in 14-suite Technology Compatibility Kit (TCK) directly from the CLI:
 
 ```bash
 # Certify the built-in .NET 10 runtime
@@ -232,6 +233,8 @@ aorg certify --builtin dotnet
 aorg certify --adapter "python -m autoorg.tck_adapter"
 
 # Certify a single suite or emit machine-readable JSON for CI
+aorg certify --builtin dotnet --suite actor-features
+aorg certify --adapter "python -m autoorg.tck_adapter" --suite 11 --json
 aorg certify --adapter "python -m autoorg_adk.tck_adapter" --suite 2
 aorg certify --adapter "node dist/tck-adapter.js" --json
 ```
@@ -279,7 +282,7 @@ The 19 protocol operations exercised by `aorg certify` are:
 | `build_topology` | 9 | Params: `{bundle}`. Result: `{orgName, nodes: [{id, ...}], edges: [{source, target, label, ...}], domains?: [...]}` including `GateActor`, `SharedPlaybook`, and the `curate` edge. |
 | `budget_test` | 10 | Params: `{bundle, bindingsPath}`. Initialize `CorrelationBudgetTracker`, record one `LedgerApi` tool call exceeding `max_usd_per_correlation`, and return `{breached, totalUsd, onExceededAction, escalateRole}`. |
 | `migrate_test` | 10 | Params: `{v1Bundle, v2Bundle, bindingsPath, policy}` (`migrate_in_place` or `drain_in_flight`). Commit key `"R1"` on `v1Bundle`, upgrade to `v2Bundle`, and return `{migratedAmount, tierLabel}` (`migrate_in_place`) or commit `"R2"` and return `{oldKeyRetainedV1Schema, newKeyUsedV2Schema}` (`drain_in_flight`). |
-| `actor_features_test` | 11 | Params: `{bundle, bindingsPath}`. Against `TckActorFeaturesOrg` with `json_dir` `[actors]`, run `StatelessEcho`, interleave `"fast"` inside blocked `"slow"` on `ConcurrentAcc` (plus duplicate replay check), fire/cancel `fast_tick` timer, schedule `sla_rem` reminder on `"TK3"`, restart a fresh engine against the same `json_dir` to prove reminder survival + one-shot re-schedule without dedup collision, and return `{statelessPersisted, statelessOutputVal, reentrantCompletionOrder, reentrantCompleted, reentrantDedupPreserved, timerHits, cancelledTimerHits, restartedReminderHits, cancelledReminderHits, rescheduledReminderHits}`. |
+| `actor_features_test` | 11 | Params: `{bundle, bindingsPath, echoPayload}`. With `json_dir` actors, send `echoPayload` to `StatelessEcho` as `env-echo-1`. Return the idempotency key and named arguments of the single `EchoAudit.record` invocation, without recomputing them. Interleave `"fast"` inside blocked `"slow"` on `ConcurrentAcc` (`reentrant on`, plus duplicate replay), fire/cancel `fast_tick`, schedule `sla_rem` on `"TK3"` and restart against the same store to check survival and one-shot rescheduling. Return `{statelessPersisted, statelessOutputVal, statelessIdempotencyKey, statelessAudit, reentrantCompletionOrder, reentrantCompleted, reentrantDedupPreserved, timerHits, cancelledTimerHits, restartedReminderHits, cancelledReminderHits, rescheduledReminderHits}`. |
 | `ingress_lane` | 12 | Params: `{bundle, target, payload, envelopeId, correlationId}`. Result: `{lane}`; `ok: false` for an undeclared target or `External`. |
 | `inbox_codec` | 12 | Params: `{entry}` (an `autoorg.ingress.v1` document). Result: `{serialized}`, the runtime's canonical JSON for the parsed entry; `ok: false` for an unknown `schema`. |
 | `inbox_receipt_id` | 12 | Params: `{secretBase64, scope, envelopeId}`. Result: `{receiptId, receiptIdSha256}`. |

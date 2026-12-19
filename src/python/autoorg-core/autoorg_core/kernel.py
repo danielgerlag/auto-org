@@ -19,6 +19,7 @@ from .effects import EffectContracts, EffectEnvironment, effect_hash
 TIMER_SENDER = "__timer__"
 REMINDER_SENDER = "__reminder__"
 SINGLETON_KEY = "__singleton__"
+STATELESS_KEY = "__stateless__"
 
 
 def actor_instance_key(actor: dict[str, Any], payload: dict[str, Any]) -> str:
@@ -364,7 +365,10 @@ def eval_expr(
                 return False
             return len(args[0]) > 0 if _is_str_collection(args[0]) else not (args[0] is None or args[0] == "")
         if fn in ("size", "len", "count") and len(args) == 1:
-            return len(args[0]) if _is_str_collection(args[0]) or isinstance(args[0], str) else 0
+            if isinstance(args[0], str):
+                # .NET string.Length counts UTF-16 code units, not Unicode code points.
+                return len(args[0].encode("utf-16-le", "surrogatepass")) // 2
+            return len(args[0]) if _is_str_collection(args[0]) else 0
         if fn == "min" and len(args) == 2:
             return min(args[0], args[1]) if _is_i32(args[0]) and _is_i32(args[1]) else min(_to_num(args[0]), _to_num(args[1]))
         if fn == "max" and len(args) == 2:
@@ -484,7 +488,7 @@ class TurnSession:
     def __init__(self, kernel: PythonOrgStepKernel, actor: dict[str, Any], entity_key: str, handler: dict[str, Any], committed: ActorInstanceState, env: OrgEnvelope):
         self.kernel = kernel
         self.actor = actor
-        self.entity_key = entity_key
+        self.entity_key = STATELESS_KEY if actor.get("isStateless") else entity_key
         self.handler = handler
         self.env = env
         self.committed = committed

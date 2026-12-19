@@ -1557,7 +1557,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
         OrgStepKernel.TurnSession session;
         try
         {
-            session = activeKernel.BeginTurn(actor, "__stateless__", emptyState, env);
+            session = activeKernel.BeginTurn(actor, OrgStepKernel.StatelessKey, emptyState, env);
         }
         catch (OrgAclDeniedException ex)
         {
@@ -1578,7 +1578,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
         }
 
         sw.Stop();
-        OnActorTurnExecuted?.Invoke(corrId, actor.Name, "__stateless__", env.MsgType, step.GetType().Name);
+        OnActorTurnExecuted?.Invoke(corrId, actor.Name, OrgStepKernel.StatelessKey, env.MsgType, step.GetType().Name);
         switch (step)
         {
             case GuardBlocked gb:
@@ -1589,10 +1589,10 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
                 RecordFlight(corrId, $"{actor.Name}[stateless]", "CONTRACT_VIOLATION", $"{cv.Code}: {cv.Detail}", sw.ElapsedMilliseconds);
                 throw new OrgSecurityViolationException($"{cv.Code}: {cv.Detail}");
             case Committed committed:
-                var batch = ActorStateCodec.Materialize(_spec.Name, actor, "__stateless__", env,
+                var batch = ActorStateCodec.Materialize(_spec.Name, actor, OrgStepKernel.StatelessKey, env,
                     _bundle.LawSha256, actor.MemoryGroups, committed.NewState, committed.Outbox, committed.UnstashedToReplay,
                     hopCount: _currentHopCount.Value);
-                await DeliverBatchAsync(actor, "__stateless__", batch, ct).ConfigureAwait(false);
+                await DeliverBatchAsync(actor, OrgStepKernel.StatelessKey, batch, ct).ConfigureAwait(false);
                 ReportOutcome(env.EnvelopeId, InboxOutcome.StatelessCompleted);
                 RecordFlight(corrId, $"{actor.Name}[stateless]", "ACTOR_TURN", $"on {env.MsgType} from {env.Sender}", sw.ElapsedMilliseconds);
                 break;

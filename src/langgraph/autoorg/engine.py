@@ -40,7 +40,7 @@ from autoorg_core.ingress_admission import IngressAdmissionController
 from autoorg_core.internal_delivery import DeliveryDeferredError, InternalDeliveryController
 from autoorg_core.ingress_inbox import IngressHandoff, InboxOutcome
 from autoorg_core.kernel import (
-    ActorInstanceState, OrgContractViolationError, OrgEnvelope, PythonOrgStepKernel, actor_instance_key,
+    ActorInstanceState, OrgContractViolationError, OrgEnvelope, PythonOrgStepKernel, STATELESS_KEY, actor_instance_key,
 )
 from autoorg_core.value_types import (
     OrgValueTypeError, coerce_payload, coerce_payload_lenient, coerce_state_fields, coerce_tool_args,
@@ -1599,6 +1599,8 @@ class AutoOrgLangGraphEngine:
                             key_field = active_actor["keyBy"]["name"] if active_actor.get("keyBy") else None
 
                         is_stateless = bool(active_actor.get("isStateless"))
+                        if is_stateless:
+                            ekey = STATELESS_KEY
                         # In multi-node cluster mode, forward stateful actor turn to its deterministic owner pod (stateless runs locally!)
                         if not is_stateless and self.cluster_actor_forwarder is not None:
                             # An awaited inbox cascade makes every forwarded hop answer only after the owner's whole cascade;
