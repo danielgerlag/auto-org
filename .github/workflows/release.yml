@@ -1,4 +1,4 @@
-name: Release (NuGet, PyPI & GitHub Binaries)
+name: Release (NuGet, PyPI, GitHub Binaries, Homebrew & winget)
 
 on:
   push:
@@ -370,3 +370,169 @@ jobs:
         shell: bash
         run: |
           npx --yes ovsx publish dist-vscode/aorg.vsix -p "$OVSX_PAT"
+
+  publish-homebrew:
+    needs: publish-github-release
+    if: ${{ github.event_name != 'workflow_dispatch' || !inputs.dry_run }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve release version and tag
+        id: ver
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            VER="$INPUT_VERSION"
+          else
+            VER="${GITHUB_REF_NAME#v}"
+          fi
+          if [[ ! "$VER" =~ ^[0-9A-Za-z.+-]+$ ]]; then
+            echo "Invalid release version: $VER" >&2
+            exit 1
+          fi
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+          echo "tag=v$VER" >> "$GITHUB_OUTPUT"
+
+      - name: Check HOMEBREW_TAP_TOKEN
+        id: token
+        env:
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        shell: bash
+        run: |
+          if [ -z "${HOMEBREW_TAP_TOKEN}" ]; then
+            echo "HOMEBREW_TAP_TOKEN is not configured; skipping Homebrew tap publish."
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Download release binaries artifact
+        if: ${{ steps.token.outputs.configured == 'true' }}
+        uses: actions/download-artifact@v4
+        with:
+          name: release-binaries-${{ steps.ver.outputs.tag }}
+          path: dist-release
+
+      - name: Ensure SHA256SUMS.txt
+        if: ${{ steps.token.outputs.configured == 'true' }}
+        shell: bash
+        run: |
+          if [ ! -f dist-release/SHA256SUMS.txt ]; then
+            echo "SHA256SUMS.txt missing from artifact; computing from dist-release"
+            (cd dist-release && sha256sum aorg-* | sort -k2 > SHA256SUMS.txt)
+          fi
+          cat dist-release/SHA256SUMS.txt
+
+      - name: Check out Homebrew tap
+        if: ${{ steps.token.outputs.configured == 'true' }}
+        uses: actions/checkout@v4
+        with:
+          repository: autonomous-organization/homebrew-tap
+          token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          path: homebrew-tap
+          ref: main
+
+      - name: Render Homebrew formulae
+        if: ${{ steps.token.outputs.configured == 'true' }}
+        shell: bash
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          python3 scripts/render_homebrew_formulae.py \
+            --version "$VERSION" \
+            --sha256sums dist-release/SHA256SUMS.txt \
+            --dist-dir dist-release \
+            --out-dir homebrew-tap/Formula
+
+      - name: Validate Ruby syntax
+        if: ${{ steps.token.outputs.configured == 'true' }}
+        shell: bash
+        run: |
+          ruby -c homebrew-tap/Formula/aorg.rb
+          ruby -c homebrew-tap/Formula/aorg-server.rb
+
+      - name: Commit and push formulae
+        if: ${{ steps.token.outputs.configured == 'true' }}
+        shell: bash
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          cd homebrew-tap
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Formula/aorg.rb Formula/aorg-server.rb
+          if git diff --cached --quiet; then
+            echo "Homebrew formulae already up to date for ${VERSION}."
+            exit 0
+          fi
+          git commit -m "aorg ${VERSION}: update Homebrew formulae"
+          git push origin HEAD:main
+
+  publish-winget:
+    needs: publish-github-release
+    if: ${{ github.event_name != 'workflow_dispatch' || !inputs.dry_run }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Resolve release version and tag
+        id: ver
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            VER="$INPUT_VERSION"
+          else
+            VER="${GITHUB_REF_NAME#v}"
+          fi
+          if [[ ! "$VER" =~ ^[0-9A-Za-z.+-]+$ ]]; then
+            echo "Invalid release version: $VER" >&2
+            exit 1
+          fi
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+          echo "tag=v$VER" >> "$GITHUB_OUTPUT"
+
+      - name: Check WINGET_TOKEN
+        id: token
+        env:
+          WINGET_TOKEN: ${{ secrets.WINGET_TOKEN }}
+        shell: bash
+        run: |
+          if [ -z "${WINGET_TOKEN}" ]; then
+            echo "WINGET_TOKEN is not configured; skipping winget publish."
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Publish AutonomousOrganization.AutoOrg to winget
+        if: ${{ steps.token.outputs.configured == 'true' }}
+        uses: vedantmgoyal9/winget-releaser@v2
+        with:
+          identifier: AutonomousOrganization.AutoOrg
+          version: ${{ steps.ver.outputs.version }}
+          installers-regex: '^aorg-win-x64\.zip$'
+          release-repository: danielgerlag/auto-org
+          release-tag: ${{ steps.ver.outputs.tag }}
+          token: ${{ secrets.WINGET_TOKEN }}
+          fork-user: danielgerlag
+
+      - name: Publish AutonomousOrganization.AutoOrgServer to winget
+        if: ${{ steps.token.outputs.configured == 'true' }}
+        uses: vedantmgoyal9/winget-releaser@v2
+        with:
+          identifier: AutonomousOrganization.AutoOrgServer
+          version: ${{ steps.ver.outputs.version }}
+          installers-regex: '^aorg-server-win-x64\.zip$'
+          release-repository: danielgerlag/auto-org
+          release-tag: ${{ steps.ver.outputs.tag }}
+          token: ${{ secrets.WINGET_TOKEN }}
+          fork-user: danielgerlag
