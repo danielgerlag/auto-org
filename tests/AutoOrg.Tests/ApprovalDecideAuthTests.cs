@@ -17,25 +17,22 @@ namespace AutoOrg.Tests;
 public sealed class ApprovalDecideAuthTests
 {
     private const string GateSpec = """
-        org DeferredGate version "1.0.0" {
+        org DeferredGate version "1.0.0"
           msg Claim(claim_id: Id, amount_usd: Int)
-          role_task ApproveClaim(claim_id: Id) {
-            prompt: "Approve claim over $50"
+          task ApproveClaim(claim_id: Id) {
+            prompt "Approve claim over $50"
             response { approved: Bool }
             authorizes when approved
           }
-          tool PayoutApi {
-            effect: external_irreversible
-            op transfer(claim_id: Id, amount_usd: Int) -> Str
+          irreversible tool PayoutApi {
+            transfer(claim_id: Id, amount_usd: Int) -> Str
           }
-          role FinanceLead {
-            sla: 1h on_timeout -> expire
+          role FinanceLead sla 1h timeout expire
+          decision Tier(amount_usd: Int) -> Str first {
+            amount_usd <= 50 => "Auto"
+            else => "Needs"
           }
-          decision Tier(amount_usd: Int) -> Str by table(first) {
-            when amount_usd <= 50 => "Auto"
-            when true => "Needs"
-          }
-          actor Gate keyed_by(claim_id: Id) {
+          actor Gate[claim_id: Id] {
             state {
               paid: Bool = false
               pending_usd: Int = 0
@@ -43,7 +40,7 @@ public sealed class ApprovalDecideAuthTests
             }
             on c: Claim from Employee {
               require !paid && c.amount_usd > 0
-              let tier = decide Tier(c.amount_usd)
+              let tier = Tier(c.amount_usd)
               if tier == "Auto" {
                 paid = true
                 call PayoutApi.transfer(claim_id, c.amount_usd)
@@ -59,7 +56,6 @@ public sealed class ApprovalDecideAuthTests
               call PayoutApi.transfer(claim_id, pending_usd)
             }
           }
-        }
         """;
 
     [Fact]
@@ -1192,14 +1188,13 @@ public sealed class ApprovalDecideAuthTests
 public sealed class DeferredDecideSignatureReservationTests
 {
     private static readonly OrgSpec MinimalSpec = AorgParser.Parse("""
-        org Org version "1.0.0" {
-          role Lead { sla: 1h on_timeout -> expire }
-          role_task Approve() { prompt: "Approve?" response { approved: Bool } authorizes when approved }
-          actor Gate keyed_by(id: Id) {
+        org Org version "1.0.0"
+          role Lead sla 1h timeout expire
+          task Approve() { prompt "Approve?" response { approved: Bool } authorizes when approved }
+          actor Gate[id: Id] {
             state { done: Bool = false }
             on r: Approve from Lead { done = r.approved }
           }
-        }
         """);
 
     private static DeferredRoleTaskRecord Gate(string taskId, string key) => new(

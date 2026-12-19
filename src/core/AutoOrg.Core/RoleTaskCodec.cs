@@ -20,7 +20,7 @@ public sealed record RoleTaskSchema(
 
 /// <summary>
 /// Pure Plane 1 schema, validation, canonical response hashing, authorization evaluation,
-/// and envelope materialization for declared <c>role_task</c> definitions.
+/// and envelope materialization for declared <c>task</c> definitions.
 /// </summary>
 public static class RoleTaskCodec
 {
@@ -76,7 +76,7 @@ public static class RoleTaskCodec
             {
                 if (!declared.ContainsKey(k))
                 {
-                    error = $"Unknown response field '{k}' for role_task '{task.Name}'.";
+                    error = $"Unknown response field '{k}' for task '{task.Name}'.";
                     return false;
                 }
             }
@@ -94,7 +94,7 @@ public static class RoleTaskCodec
             {
                 if (!f.IsOptional || f.DefaultValue is null)
                 {
-                    error = $"Missing required response field '{f.Name}' ({f.TypeName}) for role_task '{task.Name}'.";
+                    error = $"Missing required response field '{f.Name}' ({f.TypeName}) for task '{task.Name}'.";
                     return false;
                 }
                 val = ExprEvaluator.Evaluate(f.DefaultValue, empty);

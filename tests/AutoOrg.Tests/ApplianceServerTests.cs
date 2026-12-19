@@ -56,37 +56,32 @@ public sealed class ApplianceServerTests
     }
 
     private const string ApplianceSpecV1 = """
-        org ApplianceShop version "1.0.0" {
+        org ApplianceShop version "1.0.0"
           msg PlaceOrder(order_id: Id, amount_usd: Int)
           msg OrderSettled(order_id: Id, net_usd: Int)
-          role_task ApproveOrder(order_id: Id) {
-            prompt: "Approve order over $500"
+          task ApproveOrder(order_id: Id) {
+            prompt "Approve order over $500"
             response { approved: Bool }
             authorizes when approved
           }
 
-          role FinanceLead {
-            sla: 4h on_timeout -> expire
+          role FinanceLead sla 4h timeout expire
+
+          irreversible tool PayoutApi {
+            pay(order_id: Id, net_usd: Int) -> Str
           }
 
-          tool PayoutApi {
-            effect: external_irreversible
-            op pay(order_id: Id, net_usd: Int) -> Str
-          }
-
-          extern fn calc_discount(amount_usd: Int) -> Int
+          extern calc_discount(amount_usd: Int) -> Int
             ensures result >= 0 && result <= amount_usd
 
-          memory OrderLog : log {
-            classification: Public
-          }
+          memory OrderLog: log Public
 
-          memory_group OpsMem {
+          group OpsMem {
             OrderLog: read | append
           }
 
-          actor CheckoutActor keyed_by(order_id: Id) {
-            memory_groups: [OpsMem]
+          actor CheckoutActor[order_id: Id] {
+            memory OpsMem
             state {
               settled: Bool = false
               net_usd: Int = 0
@@ -128,12 +123,11 @@ public sealed class ApplianceServerTests
           }
 
           verify CheckoutProof {
-            bounds { Id: {"O1"} amount_usd: {100, 800} calc_discount: {0, 10, 80} MaxMailboxes: {4} MaxAgentSteps: {0} }
-            world_emit Gateway : PlaceOrder -> CheckoutActor
+            bounds { Id: {"O1"} amount_usd: {100, 800} calc_discount: {0, 10, 80} max_mailboxes: 4 max_agent_steps: 0 }
+            input Gateway: PlaceOrder -> CheckoutActor
             invariant NeverNegativeNet:
-              always forall c in CheckoutActor: c.net_usd >= 0
+              forall c in CheckoutActor: c.net_usd >= 0
           }
-        }
         """;
 
     [Fact]
@@ -400,13 +394,12 @@ public sealed class ApplianceServerTests
         try
         {
             const string simpleSpec = """
-                org ClusterEcho version "1.0.0" {
+                org ClusterEcho version "1.0.0"
                   msg Ping(item_id: Id, value: Int)
-                  tool SinkApi {
-                    effect: external_irreversible
-                    op record(item_id: Id, value: Int) -> Str
+                  irreversible tool SinkApi {
+                    record(item_id: Id, value: Int) -> Str
                   }
-                  actor ItemActor keyed_by(item_id: Id) {
+                  actor ItemActor[item_id: Id] {
                     state { total: Int = 0 }
                     on p: Ping from Client {
                       require p.value >= 0
@@ -415,11 +408,10 @@ public sealed class ApplianceServerTests
                     }
                   }
                   verify EchoProof {
-                    bounds { Id: {"I1"} value: {10} MaxMailboxes: {3} MaxAgentSteps: {0} }
-                    world_emit Client : Ping -> ItemActor
-                    invariant NonNeg: always forall i in ItemActor: i.total >= 0
+                    bounds { Id: {"I1"} value: {10} max_mailboxes: 3 max_agent_steps: 0 }
+                    input Client: Ping -> ItemActor
+                    invariant NonNeg: forall i in ItemActor: i.total >= 0
                   }
-                }
                 """;
 
             var sinkPort = GetFreePort();
@@ -945,7 +937,7 @@ public sealed class ApplianceServerTests
             var resp413 = await http.PostAsync("/v1/ingress/CheckoutActor/PlaceOrder", new StringContent(hugeBody, Encoding.UTF8, "application/json"));
             Assert.Equal(HttpStatusCode.RequestEntityTooLarge, resp413.StatusCode);
 
-            // 3. Anti-spoofing: declared role_task response and internal Role/Actor senders MUST return 403 Forbidden!
+            // 3. Anti-spoofing: declared task response and internal Role/Actor senders MUST return 403 Forbidden!
             var spoofAppr = await http.PostAsync("/v1/ingress/CheckoutActor/ApproveOrder",
                 new StringContent("""{"correlationId":"S1","sender":"Gateway","payload":{"order_id":"S1","role":"FinanceLead","principal":"x","hash":"H1","approved":true}}""", Encoding.UTF8, "application/json"));
             Assert.Equal(HttpStatusCode.Forbidden, spoofAppr.StatusCode);
@@ -1247,13 +1239,12 @@ public sealed class ApplianceServerTests
     public void ServerOpenApi_MapsSetFields_ToUniqueItemArrays()
     {
         const string src = """
-            org Tags version "1.0.0" {
+            org Tags version "1.0.0"
               msg Tagged(id: Id, tags: Set<Str>)
-              actor T keyed_by(id: Id) {
+              actor T[id: Id] {
                 state { n: Int = 0 }
                 on m: Tagged from Client { n = 1 }
               }
-            }
             """;
         var spec = AorgParser.Parse(src);
         var bundle = OrgBundle.Build(spec, src);

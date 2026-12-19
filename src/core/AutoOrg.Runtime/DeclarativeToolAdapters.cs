@@ -1071,7 +1071,7 @@ public sealed class HttpToolAdapter(string toolName, ToolBindingEntry binding, H
 }
 
 /// <summary>
-/// Declarative HTTP dispatcher for `.aorg` `extern fn` declarations (`[externs.&lt;name&gt;] backend = "http"`).
+/// Declarative HTTP dispatcher for `.aorg` `extern` declarations (`[externs.&lt;name&gt;] backend = "http"`).
 /// Preserves typed JSON scalar results (`bool`, `int`, `double`, `string`, `null`) so `.aorg` `ensures`
 /// postconditions still validate and roll back violations cleanly.
 /// </summary>

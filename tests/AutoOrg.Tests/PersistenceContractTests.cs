@@ -10,13 +10,12 @@ public sealed class PersistenceContractTests : IDisposable
 {
     private readonly string _directory = Path.Combine(Directory.GetCurrentDirectory(), ".test-output", Guid.NewGuid().ToString("N"));
     internal static readonly ActorDecl Actor = AorgParser.Parse("""
-        org PersistenceContracts version "1.0" {
+        org PersistenceContracts version "1.0"
           msg Increment(id: Id)
-          actor Counter keyed_by(id: Id) {
+          actor Counter[id: Id] {
             state { count: Int = 0 }
             on m: Increment from Caller { count = count + 1 }
           }
-        }
         """).Actors[0];
     internal static ActorInstanceState State(int value) => new(new() { ["count"] = value });
     internal static ActorDeliveryBatch Batch(string input, int value = 1)

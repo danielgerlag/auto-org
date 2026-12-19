@@ -12,7 +12,7 @@
     "propertiesProved": [
       "NonNegativePublished"
     ],
-    "verifierVersion": "aorg-verify/0.1.0-preview.5\u002B89db21e27e9c877aee6432b241f296cf4030d65a\u002Bbfs",
+    "verifierVersion": "aorg-verify/0.1.0-preview.5\u002B29b9fd91ee4cc78f2dc142ab00f05e373b6a21d4\u002Bbfs",
     "certificate": {
       "schema": "https://auto-org.dev/proof-certificate/v1",
       "orgName": "GitKnowledgeDesk",
@@ -27,8 +27,8 @@
       "passed": true,
       "verifier": {
         "tool": "aorg-verify",
-        "version": "0.1.0-preview.5\u002B89db21e27e9c877aee6432b241f296cf4030d65a",
-        "assemblySha256": "0e37feb8d962866c5eef43665765be3c9fd98609e53fd06354937a13fc08a296"
+        "version": "0.1.0-preview.5\u002B29b9fd91ee4cc78f2dc142ab00f05e373b6a21d4",
+        "assemblySha256": "d37f680bd146501121f73c4c261cc75dc2bbb3247513195f4fa89cb7bb21f8af"
       },
       "bounds": [
         {
@@ -63,7 +63,7 @@
             "partial-order: steps of different \u0060req_id\u0060 correlation keys that commute are not interleaved in every order"
           ],
           "limitsHit": [
-            "World inputs were limited to 2 per key for \u0060world_emit KnowledgeSteward : PublishKnowledge -\u003E StewardActor\u0060; raise \u0060MaxWorldInputsPerKey\u0060 to explore longer input sequences."
+            "World inputs were limited to 2 per key for \u0060input KnowledgeSteward: PublishKnowledge -\u003E StewardActor\u0060; raise \u0060max_world_inputs_per_key\u0060 to explore longer input sequences."
           ],
           "actorKeyCounts": {
             "StewardActor": 1
@@ -73,6 +73,7 @@
             "MaxMailboxes": "3",
             "MaxAgentSteps": "1",
             "MaxRepeatTicks": "2",
+            "MaxSuspendedTurns": "4",
             "MaxWorldInputsPerKey": "2",
             "MaxAgentEmitsPerActivation": "2",
             "AgentKeyPinning": "True",
@@ -143,7 +144,36 @@
           "fuzzValidatedFragment": null
         }
       ],
-      "issuedAt": "2026-12-17T17:44:18.1147560\u002B00:00"
+      "issuedAt": "2026-12-19T18:21:32.0270585\u002B00:00",
+      "runtime": {
+        "suite": "https://auto-org.dev/kernel-conformance/v1",
+        "kernel": "aorg-step-kernel",
+        "vectorsSha256": "9b77e07445d481586189596dabc4b48034edcda1eddda900bf919d8e2b87a035",
+        "vectors": [
+          {
+            "name": "StewardActor_on_PublishKnowledge",
+            "actorName": "StewardActor",
+            "entityKey": "CONF-1",
+            "envelope": {
+              "correlationId": "CONF-1",
+              "envelopeId": "conf_StewardActor_PublishKnowledge_1",
+              "msgType": "PublishKnowledge",
+              "payload": {
+                "fact": "sample",
+                "req_id": "CONF-1"
+              },
+              "sender": "KnowledgeSteward",
+              "target": "StewardActor"
+            },
+            "mockJudgeResult": null,
+            "expectedOutcome": "committed",
+            "expectedFields": {
+              "published_count": 1
+            },
+            "expectedIrreversibleIdempotencyKeys": []
+          }
+        ]
+      }
     }
   },
   "ir": {
@@ -415,5 +445,5 @@
     "migrateDecls": null,
     "roleTasks": null
   },
-  "rawSource": "org GitKnowledgeDesk version \u00221.0.0\u0022 {\n  msg ResearchQuestion(req_id: Id, question: Str)\n  msg PublishKnowledge(req_id: Id, fact: Str)\n  msg KnowledgePublished(req_id: Id, fact: Str)\n\n  memory OrgKnowledge : graph { classification: Internal }\n\n  memory_group ReaderPropose {\n    OrgKnowledge: read | propose\n  }\n\n  memory_group StewardCurate {\n    OrgKnowledge: read | write | curate\n  }\n\n  role KnowledgeSteward {\n    sla: 4h on_timeout -\u003E expire\n  }\n\n  agent ResearcherAgent {\n    harness {\n      model: tier(\u0022standard\u0022)\n      max_turns: 4\n    }\n    memory_groups: [ReaderPropose]\n    receives: [ResearchQuestion]\n    emits: [PublishKnowledge -\u003E StewardActor]\n    escalates_to: KnowledgeSteward\n    directive: \u0022\u0022\u0022\n      Search OrgKnowledge using your graph tools, propose any durable new lessons\n      into quarantine, and emit PublishKnowledge to StewardActor.\n    \u0022\u0022\u0022\n  }\n\n  actor StewardActor keyed_by(req_id: Id) {\n    memory_groups: [StewardCurate]\n    state {\n      published_count: Int = 0\n    }\n\n    on p: PublishKnowledge from KnowledgeSteward | ResearcherAgent {\n      curate OrgKnowledge(p.fact)\n      published_count = published_count \u002B 1\n      emit KnowledgePublished(p.req_id, p.fact) -\u003E External\n    }\n  }\n\n  verify KnowledgeGuarantees {\n    bounds {\n      Id: {\u0022REQ-1\u0022}\n      fact: {\u0022F1\u0022}\n      MaxMailboxes: {3}\n      MaxAgentSteps: {1}\n    }\n    world_emit KnowledgeSteward : PublishKnowledge -\u003E StewardActor\n    invariant NonNegativePublished:\n      always forall s in StewardActor: s.published_count \u003E= 0\n  }\n}\n"
+  "rawSource": "org GitKnowledgeDesk version \u00221.0.0\u0022\r\n\r\nmsg ResearchQuestion(req_id: Id, question: Str)\r\nmsg PublishKnowledge(req_id: Id, fact: Str)\r\nmsg KnowledgePublished(req_id: Id, fact: Str)\r\n\r\nmemory OrgKnowledge: graph Internal\r\n\r\ngroup ReaderPropose {\r\n  OrgKnowledge: read | propose\r\n}\r\n\r\ngroup StewardCurate {\r\n  OrgKnowledge: read | write | curate\r\n}\r\n\r\nrole KnowledgeSteward sla 4h timeout expire\r\n\r\nagent ResearcherAgent {\r\n  model \u0022standard\u0022 turns 4\r\n  memory ReaderPropose\r\n  receives ResearchQuestion\r\n  emits PublishKnowledge -\u003E StewardActor\r\n  escalates KnowledgeSteward\r\n\r\n    \u0022\u0022\u0022\r\n      Search OrgKnowledge using your graph tools, propose any durable new lessons\r\n      into quarantine, and emit PublishKnowledge to StewardActor.\r\n    \u0022\u0022\u0022\r\n}\r\n\r\nactor StewardActor[req_id: Id] {\r\n  memory StewardCurate\r\n  state {\r\n    published_count = 0\r\n  }\r\n\r\n  on p: PublishKnowledge from KnowledgeSteward | ResearcherAgent {\r\n    curate OrgKnowledge(p.fact)\r\n    published_count = published_count \u002B 1\r\n    emit KnowledgePublished(p.req_id, p.fact) -\u003E External\r\n  }\r\n}\r\n\r\nverify KnowledgeGuarantees {\r\n  bounds {\r\n    Id: {\u0022REQ-1\u0022}\r\n    fact: {\u0022F1\u0022}\r\n    max_mailboxes: 3\r\n    max_agent_steps: 1\r\n  }\r\n  input KnowledgeSteward: PublishKnowledge -\u003E StewardActor\r\n  invariant NonNegativePublished: forall s in StewardActor: s.published_count \u003E= 0\r\n}\r\n"
 }

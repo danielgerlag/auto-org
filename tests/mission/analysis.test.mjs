@@ -142,7 +142,7 @@ test('local inspection works without a host and never treats absent digests as m
 });
 
 test('syntax highlighter losslessly tokenizes .aorg and TLA+ source and renders in assurance disclosures', async () => {
-  const aorg = '// header\norg Demo version "1.0.0" {\n  msg Pay(id: Id, n: Int)\n  actor A keyed_by(id: Id) { on m: Pay from C { emit Pay(id, 42) -> External } }\n}';
+  const aorg = '// header\norg Demo version "1.0.0"\nmsg Pay(id: Id, n: Int)\nactor A[id: Id] { on m: Pay from C { emit Pay(id, 42) -> External } }';
   const tla = '---- MODULE Demo ----\nEXTENDS Naturals\n\\* safety\nSpec == Init /\\ [][Next]_vars\n====';
   const aorgTokens = tokenizeCode(aorg, 'aorg');
   const tlaTokens = tokenizeCode(tla, 'tla');

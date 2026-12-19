@@ -1451,7 +1451,7 @@ internal static class PostgresLeaseStore
 }
 
 /// <summary>
-/// PostgreSQL durable reminder store for `.aorg` `schedule_reminder` / `cancel_reminder` / `on reminder`.
+/// PostgreSQL durable reminder store for `.aorg` `reminder` / `cancel reminder` / `on reminder`.
 /// Uses `SELECT ... FOR UPDATE SKIP LOCKED` for multi-pod lease-then-complete claim, O(1) B-tree `MIN(next_due_at)`
 /// for exact-deadline sleep (0 idle QPS), and `LISTEN/NOTIFY autoorg_reminder_changed` for instant cross-pod wakeup.
 /// </summary>

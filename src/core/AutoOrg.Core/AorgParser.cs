@@ -7,7 +7,7 @@ namespace AutoOrg.Core;
 /// <summary>Lexical token. <see cref="Col"/> is 1-based; <see cref="EndLine"/>/<see cref="EndCol"/> point just past the token.</summary>
 public sealed record Token(string Kind, string Text, int Line, int Col = 1, int EndLine = 0, int EndCol = 0);
 
-public sealed class AorgParser
+public sealed partial class AorgParser
 {
     private readonly List<Token> _tokens;
     private readonly string? _baseDirectory;
@@ -111,12 +111,12 @@ public sealed class AorgParser
 
     private Token Peek(int offset = 0) => _pos + offset < _tokens.Count ? _tokens[_pos + offset] : new Token("EOF", "", _tokens.LastOrDefault()?.Line ?? 1);
     private Token Next() => _pos < _tokens.Count ? _tokens[_pos++] : Peek();
-    private bool Match(string text) { if (Peek().Text == text) { _pos++; return true; } return false; }
+    private bool Match(string text) { if (Peek().Kind != "STRING" && Peek().Text == text) { _pos++; return true; } return false; }
 
     private Token Expect(string text)
     {
         var t = Next();
-        if (t.Text != text)
+        if (t.Kind == "STRING" || t.Text != text)
             throw new FormatException($"Line {t.Line}: Expected '{text}', got '{t.Text}' ({t.Kind})");
         return t;
     }
@@ -181,7 +181,6 @@ public sealed class AorgParser
         Expect("lib");
         var name = ExpectIdent();
         var version = Match("version") ? ExpectString() : "0.1.0";
-        Expect("{");
 
         var enums = new List<EnumDecl>();
         var msgs = new List<MsgDecl>();
@@ -196,25 +195,25 @@ public sealed class AorgParser
 
         ResolveImportsInto(imports, enums, msgs, tools, externs, judges, decisions, roles, roleTasks, policies, skills);
 
-        while (Peek().Text != "}" && Peek().Kind != "EOF")
+        while (Peek().Kind != "EOF")
         {
             switch (Peek().Text)
             {
                 case "enum": enums.Add(ParseEnum()); break;
                 case "msg": msgs.Add(ParseMsg()); break;
-                case "tool": tools.Add(ParseTool()); break;
+                case "pure" or "readonly" or "sandboxed" or "irreversible": tools.Add(ParseTool()); break;
                 case "extern": externs.Add(ParseExternFn()); break;
                 case "judge": judges.Add(ParseJudge()); break;
-                case "decision": decisions.Add(ParseDecision()); break;
+                case "decision": decisions.Add(ParseDecision(enums)); break;
                 case "role": roles.Add(ParseRole()); break;
-                case "role_task": { var t0 = Peek(); roleTasks.Add(Mark(ParseRoleTask(), t0)); break; }
+                case "task" or "approval": { var t0 = Peek(); roleTasks.Add(Mark(ParseRoleTask(), t0)); break; }
                 case "policy": policies.Add(ParsePolicy()); break;
                 case "skill": skills.Add(ParseSkill()); break;
                 default:
                     throw new FormatException($"Line {Peek().Line}: Unexpected keyword '{Peek().Text}' inside lib '{name}'");
             }
         }
-        Expect("}");
+        ValidateDecisions(decisions, enums);
         return new ParsedLib(name, version, enums, msgs, tools, externs, judges, decisions, roles, roleTasks, policies, skills);
     }
 
@@ -450,7 +449,6 @@ public sealed class AorgParser
         Expect("org");
         var name = ExpectIdent();
         var version = Match("version") ? ExpectString() : "0.1.0";
-        Expect("{");
 
         var enums = new List<EnumDecl>();
         var msgs = new List<MsgDecl>();
@@ -466,6 +464,7 @@ public sealed class AorgParser
         var agents = new List<AgentDecl>();
         var policies = new List<PolicyDecl>();
         var verifies = new List<VerifyDecl>();
+        var verifyStarts = new List<int>();
         AssuranceDecl? assurance = null;
         var learns = new List<LearnDecl>();
         var budgets = new List<BudgetDecl>();
@@ -476,27 +475,33 @@ public sealed class AorgParser
 
         ResolveImportsInto(imports, enums, msgs, tools, externs, judges, decisions, roles, roleTasks, policies, skills);
 
-        while (Peek().Text != "}" && Peek().Kind != "EOF")
+        while (Peek().Kind != "EOF")
         {
             switch (Peek().Text)
             {
                 case "enum": enums.Add(ParseEnum()); break;
                 case "msg": msgs.Add(ParseMsg()); break;
-                case "tool": tools.Add(ParseTool()); break;
+                case "pure" or "readonly" or "sandboxed" or "irreversible": tools.Add(ParseTool()); break;
                 case "extern": externs.Add(ParseExternFn()); break;
                 case "memory": memories.Add(ParseMemory()); break;
-                case "memory_group": groups.Add(ParseMemoryGroup()); break;
+                case "group": groups.Add(ParseMemoryGroup()); break;
                 case "judge": judges.Add(ParseJudge()); break;
-                case "decision": { var t0 = Peek(); decisions.Add(Mark(ParseDecision(), t0)); break; }
+                case "decision": { var t0 = Peek(); decisions.Add(Mark(ParseDecision(enums), t0)); break; }
                 case "role": { var t0 = Peek(); roles.Add(Mark(ParseRole(), t0)); break; }
-                case "role_task": { var t0 = Peek(); roleTasks.Add(Mark(ParseRoleTask(), t0)); break; }
+                case "task" or "approval": { var t0 = Peek(); roleTasks.Add(Mark(ParseRoleTask(), t0)); break; }
                 case "stateless":
                 case "reentrant":
                 case "actor": actors.Add(ParseActor()); break;
                 case "agent": { var t0 = Peek(); agents.Add(Mark(ParseAgent(), t0)); break; }
                 case "policy": policies.Add(ParsePolicy()); break;
                 case "skill": skills.Add(ParseSkill()); break;
-                case "verify": verifies.Add(ParseVerify()); break;
+                case "verify":
+                    // Scoped assertions bind to declarations that can occur later in this file.
+                    verifyStarts.Add(_pos);
+                    Expect("verify");
+                    ExpectIdent();
+                    SkipBalancedBlock();
+                    break;
                 case "assurance":
                     if (assurance is not null) throw new FormatException($"Line {Peek().Line}: duplicate assurance declaration.");
                     assurance = ParseAssurance();
@@ -514,14 +519,29 @@ public sealed class AorgParser
                     throw new FormatException($"Line {Peek().Line}: Unexpected top-level keyword '{Peek().Text}'");
             }
         }
-        Expect("}");
-
+        CheckNoDuplicates("enum", enums.Select(e => e.Name));
         CheckNoDuplicates("tool", tools.Select(t => t.Name));
         CheckNoDuplicates("skill", skills.Select(s => s.Name));
         CheckNoDuplicates("msg", msgs.Select(m => m.Name));
-        CheckNoDuplicates("role_task", roleTasks.Select(rt => rt.Name));
+        CheckNoDuplicates("task", roleTasks.Select(rt => rt.Name));
+        ValidateDecisions(decisions, enums);
+        foreach (var agent in agents)
+            foreach (var decision in agent.Decisions)
+                if (!decisions.Any(d => d.Name == decision))
+                    throw new FormatException($"Line {AorgSourceMap.Get(agent)?.Line}: Agent '{agent.Name}' references unknown decision '{decision}'.");
+        foreach (var expr in actors.SelectMany(a => a.StateFields).Select(f => f.DefaultValue)
+                     .Concat(roleTasks.SelectMany(t => t.ResponseFields).Select(f => f.DefaultValue).OfType<Expr>())
+                     .Concat(migrations.SelectMany(m => m.ActorRules).SelectMany(a => a.Ops).Select(o => o.InitExpr).OfType<Expr>()))
+            ValidatePureExpression(expr, decisions);
+        foreach (var start in verifyStarts)
+        {
+            _pos = start;
+            verifies.Add(ParseVerify(tools, actors));
+        }
+        _pos = _tokens.Count;
+        ResolveAgentTools(agents, tools);
 
-        return new OrgSpec(
+        var spec = new OrgSpec(
             name, version, enums, msgs, tools, memories, groups, judges, decisions, roles, actors, agents, policies, verifies,
             externs, skills, imports,
             learns.Count > 0 ? learns : null,
@@ -530,6 +550,8 @@ public sealed class AorgParser
             worlds.Count > 0 ? worlds : null,
             migrations.Count > 0 ? migrations : null,
             roleTasks.Count > 0 ? roleTasks : null) { Assurance = assurance };
+        LowerActors(spec, actors);
+        return spec;
     }
 
     private AssuranceDecl ParseAssurance()
@@ -631,51 +653,31 @@ public sealed class AorgParser
 
     private ToolDecl ParseTool()
     {
+        var effect = ExpectIdent() switch
+        {
+            "pure" => EffectKind.Pure,
+            "readonly" => EffectKind.ReadOnly,
+            "sandboxed" => EffectKind.SandboxedMutating,
+            "irreversible" => EffectKind.ExternalIrreversible,
+            var e => throw new FormatException($"Unknown tool effect '{e}'.")
+        };
         Expect("tool");
         var name = ExpectIdent();
         Expect("{");
-        var effect = EffectKind.SandboxedMutating;
         var ops = new List<ToolOpDecl>();
         double costUsd = 0.0;
         while (Peek().Text != "}")
         {
-            if (Match("op"))
-            {
-                var opName = ExpectIdent();
-                var pars = ParseParamList();
-                var retType = Match("->") ? ParseTypeName() : "Str";
-                ops.Add(new ToolOpDecl(opName, pars, retType));
-                continue;
-            }
-
-            var prop = ExpectIdent();
-            Expect(":");
-            if (prop == "effect")
-            {
-                effect = ExpectIdent() switch
-                {
-                    "pure" => EffectKind.Pure,
-                    "read_only" => EffectKind.ReadOnly,
-                    "sandboxed_mutating" => EffectKind.SandboxedMutating,
-                    "external_irreversible" => EffectKind.ExternalIrreversible,
-                    var e => throw new FormatException($"Unknown effect '{e}'")
-                };
-            }
-            else if (prop == "cost_usd")
+            var opName = ExpectIdent();
+            if (opName == "cost_usd" && Match(":"))
             {
                 bool neg = Match("-");
                 costUsd = double.Parse(Next().Text, CultureInfo.InvariantCulture) * (neg ? -1.0 : 1.0);
+                continue;
             }
-            else if (prop == "ops")
-            {
-                Expect("[");
-                while (Peek().Text != "]")
-                {
-                    ops.Add(new ToolOpDecl(ExpectIdent(), [], "Str"));
-                    Match(",");
-                }
-                Expect("]");
-            }
+            var pars = ParseParamList();
+            var retType = Match("->") ? ParseTypeName() : "Str";
+            ops.Add(new ToolOpDecl(opName, pars, retType));
         }
         Expect("}");
         return new ToolDecl(name, effect, ops, costUsd);
@@ -685,7 +687,6 @@ public sealed class AorgParser
     {
         var start = Peek();
         Expect("extern");
-        Expect("fn");
         var name = ExpectIdent();
         var pars = ParseParamList();
         Expect("->");
@@ -694,9 +695,9 @@ public sealed class AorgParser
         return Mark(new ExternFnDecl(name, pars, retType, ensures), start);
     }
 
-    private MemoryDecl ParseMemory()
+    private MemoryDecl ParseMemory(bool isPrivate = false)
     {
-        Expect("memory");
+        if (!isPrivate) Expect("memory");
         var name = ExpectIdent();
         Expect(":");
         var kind = ExpectIdent() switch
@@ -708,24 +709,13 @@ public sealed class AorgParser
             "artifact" => MemoryKind.Artifact,
             var k => throw new FormatException($"Unknown memory kind '{k}'")
         };
-        var classification = "Internal";
-        if (Match("{"))
-        {
-            while (Peek().Text != "}")
-            {
-                var p = ExpectIdent();
-                Expect(":");
-                if (p == "classification") classification = ExpectIdent();
-                else Next();
-            }
-            Expect("}");
-        }
+        var classification = isPrivate ? "Private" : ExpectIdent();
         return new MemoryDecl(name, kind, classification);
     }
 
     private MemoryGroupDecl ParseMemoryGroup()
     {
-        Expect("memory_group");
+        Expect("group");
         var name = ExpectIdent();
         Expect("{");
         var grants = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
@@ -805,34 +795,107 @@ public sealed class AorgParser
         return new JudgeDecl(name, pars, tier, questions);
     }
 
-    private DecisionDecl ParseDecision()
+    private static void ValidateBuiltin(CallExpr call)
+    {
+        var arity = AorgSyntax.ScalarBuiltinArity(call.FuncName);
+        if (call.FuncName == "effect_hash" && call.Args.Count > 0) return;
+        var line = AorgSourceMap.Get(call)?.Line;
+        if (arity == 0)
+            throw new FormatException($"Line {line}: Unknown or invalid function '{call.FuncName}'.");
+        if (call.Args.Count != arity)
+            throw new FormatException($"Line {line}: '{call.FuncName}' expects {arity} argument(s), got {call.Args.Count}.");
+    }
+
+    // Only actor statements can lower decisions to evaluation steps, with their own tunable scope.
+    private static void ValidatePureExpression(Expr expression, IReadOnlyList<DecisionDecl> decisions)
+    {
+        AorgSyntax.Walk(expression, node =>
+        {
+            if (node is not CallExpr call) return;
+            if (decisions.Any(d => d.Name == call.FuncName))
+                throw new FormatException($"Line {AorgSourceMap.Get(call)?.Line}: Call decision '{call.FuncName}' in a handler or action and pass its result as an argument.");
+            ValidateBuiltin(call);
+        });
+    }
+
+    private static bool IsEnumLabel(Expr value, EnumDecl domain) => value switch
+    {
+        IdentExpr id => domain.Values.Contains(id.Name),
+        LiteralExpr { Value: string label } => domain.Values.Contains(label),
+        _ => false
+    };
+
+    private static void ValidateDecisions(List<DecisionDecl> decisions, List<EnumDecl> enums)
+    {
+        CheckNoDuplicates("decision", decisions.Select(d => d.Name));
+        foreach (var decision in decisions)
+        {
+            if (AorgSyntax.ScalarBuiltinArity(decision.Name) != 0 || decision.Name is "effect_hash" or "approved_by" or "tunable")
+                throw new FormatException($"Decision '{decision.Name}' conflicts with a built-in function.");
+            CheckNoDuplicates($"parameter in decision '{decision.Name}'", decision.Params.Select(p => p.Name));
+            foreach (var expression in AorgSyntax.DecisionExpressions(decision))
+                ValidatePureExpression(expression, decisions);
+
+            if (decision.Protocol?.ApproversDecisionName is { } target)
+            {
+                var inner = decisions.FirstOrDefault(d => d.Name == target);
+                if (inner is not { HitPolicy: "collect" } || inner.ReturnType != decision.ReturnType ||
+                    !inner.Params.SequenceEqual(decision.Params))
+                    throw new FormatException($"Protocol '{decision.Name}' requires a collect decision '{target}' with identical parameter names, order, types and return type.");
+            }
+
+            var domain = enums.FirstOrDefault(e => e.Name == decision.ReturnType);
+            if (domain is null) continue;
+            if (decision.HitPolicy is not ("first" or "unique"))
+                throw new FormatException($"Decision '{decision.Name}' cannot return enum '{domain.Name}' with policy '{decision.HitPolicy}'.");
+            foreach (var row in decision.Rows)
+            {
+                bool valid = row.Result is IdentExpr id && decision.Params.FirstOrDefault(p => p.Name == id.Name) is { } param
+                    ? param.TypeName == domain.Name : IsEnumLabel(row.Result, domain);
+                if (!valid)
+                    throw new FormatException($"Line {AorgSourceMap.Get(row)?.Line}: Decision '{decision.Name}' must return a value of '{domain.Name}', got '{AorgSyntax.Print(row.Result)}'.");
+            }
+        }
+    }
+
+    private DecisionDecl ParseDecision(List<EnumDecl> enums)
     {
         Expect("decision");
         var name = ExpectIdent();
         var pars = ParseParamList();
-        Expect("->");
-        var retType = ParseTypeName();
-        Expect("by");
-
-        if (Match("table"))
+        var retType = Match("->") ? ParseTypeName() : null;
+        if (Peek().Text is "first" or "unique" or "collect")
         {
-            Expect("(");
             var hitPolicy = ExpectIdent();
-            Expect(")");
             Expect("{");
             var rows = new List<DecisionRow>();
             while (Peek().Text != "}")
             {
                 var rowStart = Peek();
-                Expect("when");
-                var cond = ParseExpr();
+                var fallback = Match("else");
+                var cond = fallback ? new LiteralExpr(true) : ParseExpr();
                 Expect("=>");
+                _inDecisionResult = true;
                 var res = ParseExpr();
+                _inDecisionResult = false;
                 rows.Add(Mark(new DecisionRow(cond, res), rowStart));
+                if (fallback && (hitPolicy != "first" || Peek().Text != "}"))
+                    throw new FormatException($"Line {rowStart.Line}: 'else' must be the final row of a first decision.");
             }
             Expect("}");
+            if (retType is null)
+            {
+                if (hitPolicy is not ("first" or "unique") || rows.Count == 0 ||
+                    rows.Any(r => r.Result is not IdentExpr id || pars.Any(p => p.Name == id.Name)))
+                    throw new FormatException($"Decision '{name}' needs an explicit return type unless all results are symbolic alternatives of a first or unique decision.");
+                retType = name + "Result";
+                enums.Add(new EnumDecl(retType, rows.Select(r => ((IdentExpr)r.Result).Name).Distinct(StringComparer.Ordinal).ToList()));
+            }
             return new DecisionDecl(name, pars, retType, hitPolicy, rows);
         }
+
+        if (retType is null)
+            throw new FormatException($"Line {Peek().Line}: Expected a result type or 'first' or 'unique' after decision '{name}'.");
 
         if (Match("utility"))
         {
@@ -890,10 +953,13 @@ public sealed class AorgParser
                 Expect(":");
                 if (prop == "approvers")
                 {
-                    if (Match("decide"))
+                    if (Peek().Kind == "IDENT")
                     {
-                        approversDec = ExpectIdent();
-                        ParseArgExprList(); // consume arg list syntax
+                        approversDec = ExpectQualifiedIdent();
+                        var args = ParseArgExprList();
+                        // Protocol evaluation shares the caller's environment, not positional arguments.
+                        if (args.Count != pars.Count || args.Where((arg, i) => arg is not IdentExpr id || id.Name != pars[i].Name).Any())
+                            throw new FormatException($"Protocol '{name}' must forward its parameters unchanged to '{approversDec}'.");
                     }
                     else if (Match("{"))
                     {
@@ -915,7 +981,7 @@ public sealed class AorgParser
                 }
                 else
                 {
-                    Next();
+                    throw new FormatException($"Line {Peek().Line}: Unexpected field '{prop}' in protocol '{name}'.");
                 }
             }
             Expect("}");
@@ -923,82 +989,71 @@ public sealed class AorgParser
                 Protocol: new ProtocolSpec(kind, approversDec, staticApprovers, vetoers, consults));
         }
 
-        throw new FormatException($"Line {Peek().Line}: Expected 'table', 'utility', or 'protocol' after 'by' in decision '{name}'");
+        throw new FormatException($"Line {Peek().Line}: Expected a hit policy, 'utility', or 'protocol' in decision '{name}'.");
     }
 
     private RoleDecl ParseRole()
     {
         Expect("role");
         var name = ExpectIdent();
-        Expect("{");
-        var timeoutAction = "expire";
+        if (!Match("sla")) return new RoleDecl(name, "expire", null);
+        var slaDuration = ParseDurationLiteral();
+        Expect("timeout");
+        var timeoutAction = ExpectIdent();
         string? escalateTarget = null;
-        string? slaDuration = null;
-        while (Peek().Text != "}")
+        if (timeoutAction == "escalate")
         {
-            var k = ExpectIdent();
-            if (k == "sla")
-            {
-                Expect(":");
-                var numTok = Next().Text;
-                var unitTok = (Peek().Kind == "IDENT" && Peek().Text is "s" or "m" or "h" or "d") ? Next().Text : "m";
-                slaDuration = numTok + unitTok;
-                Expect("on_timeout");
-                Expect("->");
-                var act = ExpectIdent();
-                timeoutAction = act;
-                if (act == "escalate")
-                {
-                    Expect("(");
-                    escalateTarget = ExpectQualifiedIdent();
-                    Expect(")");
-                }
-            }
-            else if (Match("{"))
-            {
-                SkipBalancedBlock();
-            }
-            else
-            {
-                Next();
-            }
+            Expect("(");
+            escalateTarget = ExpectQualifiedIdent();
+            Expect(")");
         }
-        Expect("}");
         return new RoleDecl(name, timeoutAction, escalateTarget, slaDuration);
     }
 
     private RoleTaskDecl ParseRoleTask()
     {
-        Expect("role_task");
+        bool approval = Match("approval");
+        if (!approval) Expect("task");
         var name = ExpectIdent();
         var pars = Peek().Text == "(" ? ParseParamList() : [];
         Expect("{");
         var prompt = "";
         var responseFields = new List<RoleTaskResponseFieldDecl>();
         Expr? authorizesWhen = null;
+        if (approval)
+        {
+            responseFields.Add(new("approved", "Bool"));
+            authorizesWhen = new IdentExpr("approved");
+        }
+
+        void ParseResponseField()
+        {
+            bool isOptional = Match("optional");
+            var fname = ExpectIdent();
+            if (approval && fname == "approved")
+                throw new FormatException($"Line {Peek().Line}: Approval '{name}' already declares 'approved'.");
+            Expect(":");
+            var ftype = ParseTypeName();
+            var defVal = Match("=") ? ParseExpr() : null;
+            responseFields.Add(new(fname, ftype, isOptional, defVal));
+            Match(",");
+        }
 
         while (Peek().Text != "}" && Peek().Kind != "EOF")
         {
             if (Match("prompt"))
             {
-                Expect(":");
                 prompt = ExpectString();
+            }
+            else if (approval)
+            {
+                ParseResponseField();
             }
             else if (Match("response"))
             {
                 Expect("{");
                 while (Peek().Text != "}" && Peek().Kind != "EOF")
-                {
-                    bool isOptional = Match("optional");
-                    var fname = ExpectIdent();
-                    Expect(":");
-                    var ftype = ParseTypeName();
-                    Expr? defVal = null;
-                    if (Match("="))
-                        defVal = ParseExpr();
-                    responseFields.Add(new RoleTaskResponseFieldDecl(fname, ftype, isOptional, defVal));
-                    Match(",");
-                }
+                    ParseResponseField();
                 Expect("}");
             }
             else if (Match("authorizes"))
@@ -1008,7 +1063,7 @@ public sealed class AorgParser
             }
             else
             {
-                throw new FormatException($"Line {Peek().Line}: Unexpected field '{Peek().Text}' inside role_task '{name}'.");
+                throw new FormatException($"Line {Peek().Line}: Unexpected field '{Peek().Text}' inside task '{name}'.");
             }
             Match(",");
         }
@@ -1018,12 +1073,15 @@ public sealed class AorgParser
 
     private void SkipBalancedBlock()
     {
+        Expect("{");
         int depth = 1;
-        while (depth > 0 && Peek().Kind != "EOF")
+        while (depth > 0)
         {
-            var t = Next().Text;
-            if (t == "{") depth++;
-            else if (t == "}") depth--;
+            var token = Next();
+            if (token.Kind == "EOF") throw new FormatException($"Line {token.Line}: Expected '}}' before end of file.");
+            if (token.Kind != "SYM") continue;
+            if (token.Text == "{") depth++;
+            else if (token.Text == "}") depth--;
         }
     }
 
@@ -1043,7 +1101,7 @@ public sealed class AorgParser
         var actorStart = Peek();
         bool isStateless = false;
         bool isReentrant = false;
-        while (Peek().Text is "stateless" or "reentrant")
+        while (Peek() is { Kind: "IDENT", Text: "stateless" or "reentrant" })
         {
             if (Match("stateless")) isStateless = true;
             else if (Match("reentrant")) isReentrant = true;
@@ -1051,15 +1109,18 @@ public sealed class AorgParser
         Expect("actor");
         var name = ExpectIdent();
         FieldDecl? keyBy = null;
-        if (Match("keyed_by"))
+        if (Match("["))
         {
-            var kp = ParseParamList();
-            keyBy = kp.FirstOrDefault();
+            var key = ExpectIdent();
+            Expect(":");
+            keyBy = new FieldDecl(key, ParseTypeName());
+            Expect("]");
         }
         Expect("{");
         var stateFields = new List<StateFieldDecl>();
         var memGroups = new List<string>();
         var handlers = new List<ActorHandler>();
+        var actions = new Dictionary<string, ActorAction>(StringComparer.Ordinal);
 
         while (Peek().Text != "}")
         {
@@ -1069,20 +1130,29 @@ public sealed class AorgParser
                 while (Peek().Text != "}")
                 {
                     var fn = ExpectIdent();
-                    Expect(":");
-                    var ft = ParseTypeName();
+                    var ft = Match(":") ? ParseTypeName() : null;
                     Expect("=");
                     var defVal = ParseExpr();
+                    ft ??= ActorLiteralType(defVal) ?? throw new FormatException(
+                        $"Line {Peek().Line}: Cannot infer the type of state field '{fn}'. Add an explicit type annotation.");
                     stateFields.Add(new StateFieldDecl(fn, ft, defVal));
                 }
                 Expect("}");
             }
-            else if (Match("memory_groups"))
+            else if (Match("memory"))
             {
-                Expect(":");
-                Expect("[");
-                while (Peek().Text != "]") { memGroups.Add(ExpectIdent()); Match(","); }
-                Expect("]");
+                memGroups.AddRange(ParseNames());
+            }
+            else if (Match("action"))
+            {
+                var start = Peek();
+                var action = ExpectIdent();
+                var parameters = ParseParamList();
+                if (parameters.Select(p => p.Name).Distinct().Count() != parameters.Count)
+                    throw new FormatException($"Line {start.Line}: Duplicate parameter in action '{action}'.");
+                var body = ParseActorBlock();
+                if (!actions.TryAdd(action, Mark(new ActorAction(action, parameters, body), start)))
+                    throw new FormatException($"Line {start.Line}: Duplicate action '{action}' in actor '{name}'.");
             }
             else if (Peek().Text is "reentrant" or "on")
             {
@@ -1092,28 +1162,22 @@ public sealed class AorgParser
                 if (Match("timer"))
                 {
                     var timerName = ExpectIdent();
-                    Expect("{");
-                    var body = ParseActorStmts();
-                    Expect("}");
                     handlers.Add(new ActorHandler(
                         "_tick",
                         OrgStepKernel.TimerMsgType(timerName),
                         [OrgStepKernel.TimerSender],
-                        body,
+                        ParseActorBlock(),
                         HandlerKind: "timer",
                         IsReentrant: handlerReentrant || isReentrant));
                 }
                 else if (Match("reminder"))
                 {
                     var reminderName = ExpectIdent();
-                    Expect("{");
-                    var body = ParseActorStmts();
-                    Expect("}");
                     handlers.Add(new ActorHandler(
                         "_tick",
                         OrgStepKernel.ReminderMsgType(reminderName),
                         [OrgStepKernel.ReminderSender],
-                        body,
+                        ParseActorBlock(),
                         HandlerKind: "reminder",
                         IsReentrant: handlerReentrant || isReentrant));
                 }
@@ -1131,35 +1195,43 @@ public sealed class AorgParser
                     {
                         taskName = ExpectQualifiedIdent();
                     }
-                    Expect("{");
-                    var body = ParseActorStmts();
-                    Expect("}");
                     handlers.Add(new ActorHandler(
                         pName,
                         OrgStepKernel.RoleTaskTimeoutMsgType(taskName),
                         [OrgStepKernel.RoleTaskTimeoutSender],
-                        body,
+                        ParseActorBlock(),
                         HandlerKind: "role_task_timeout",
                         IsReentrant: handlerReentrant || isReentrant));
                 }
                 else
                 {
-                    var pName = ExpectIdent();
-                    Expect(":");
+                    var pName = Peek(1).Text == ":" ? ExpectIdent() : null;
+                    if (pName is not null) Expect(":");
                     var msgType = ExpectQualifiedIdent();
+                    var fields = new Dictionary<string, string>(StringComparer.Ordinal);
+                    if (pName is null && Match("{"))
+                    {
+                        while (Peek().Text != "}")
+                        {
+                            var field = ExpectIdent();
+                            var alias = Match(":") ? ExpectIdent() : field;
+                            if (fields.ContainsValue(field) || !fields.TryAdd(alias, field))
+                                throw new FormatException($"Line {Peek().Line}: Duplicate field '{field}' or binding '{alias}' in '{msgType}'.");
+                            if (!Match(",")) break;
+                        }
+                        Expect("}");
+                    }
                     Expect("from");
-                    var sources = new List<string> { ExpectQualifiedIdent() };
-                    while (Match("|")) sources.Add(ExpectQualifiedIdent());
-                    Expect("{");
-                    var body = ParseActorStmts();
-                    Expect("}");
+                    var sources = ParseNames("|");
+                    var body = ParseActorBlock();
                     handlers.Add(new ActorHandler(
-                        pName,
+                        pName ?? FreshActorName("msg"),
                         msgType,
                         sources,
                         body,
                         HandlerKind: "message",
                         IsReentrant: handlerReentrant || isReentrant));
+                    if (fields.Count != 0) _actorPatterns.Add(handlers[^1], fields);
                 }
                 Mark(handlers[^1], handlerStart);
             }
@@ -1169,7 +1241,17 @@ public sealed class AorgParser
             }
         }
         Expect("}");
-        return Mark(new ActorDecl(name, keyBy, stateFields, memGroups, handlers, isStateless, isReentrant), actorStart);
+        var actor = Mark(new ActorDecl(name, keyBy, stateFields, memGroups, handlers, isStateless, isReentrant), actorStart);
+        _actorActions.Add(actor, actions);
+        return actor;
+    }
+
+    private List<ActorStmt> ParseActorBlock()
+    {
+        Expect("{");
+        var body = ParseActorStmts();
+        Expect("}");
+        return body;
     }
 
     private List<ActorStmt> ParseActorStmts()
@@ -1203,17 +1285,12 @@ public sealed class AorgParser
                 Expect("=");
                 if (Match("judge"))
                 {
-                    var jn = ExpectIdent();
+                    var jn = ExpectQualifiedIdent();
                     list.Add(new LetJudgeStmt(vname, jn, ParseArgExprList()));
-                }
-                else if (Match("decide"))
-                {
-                    var dn = ExpectIdent();
-                    list.Add(new LetDecideStmt(vname, dn, ParseArgExprList()));
                 }
                 else if (Match("extern"))
                 {
-                    var en = ExpectIdent();
+                    var en = ExpectQualifiedIdent();
                     list.Add(new LetExternStmt(vname, en, ParseArgExprList()));
                 }
                 else if (Match("call"))
@@ -1227,8 +1304,37 @@ public sealed class AorgParser
                 }
                 else
                 {
-                    list.Add(new AssignStmt(vname, ParseExpr()));
+                    list.Add(new ActorLet(vname, ParseExpr()));
                 }
+            }
+            else if (Peek(1).Text is not ("=" or "+=") && Match("do"))
+            {
+                list.Add(new ActorDo(ExpectIdent(), ParseArgExprList()));
+            }
+            else if (Peek(1).Text is not ("=" or "+=") && Match("match"))
+            {
+                var value = ParseExpr();
+                Expect("{");
+                var arms = new List<ActorArm>();
+                while (Peek().Text != "}")
+                {
+                    var start = Peek();
+                    var label = ExpectIdent();
+                    Expect("=>");
+                    List<ActorStmt> body;
+                    if (Peek().Text == "{") body = ParseActorBlock();
+                    else
+                    {
+                        var statement = Peek();
+                        body = [];
+                        ParseOneActorStmt(body);
+                        foreach (var item in body) Mark(item, statement);
+                    }
+                    arms.Add(Mark(new ActorArm(label, body), start));
+                    Match(",");
+                }
+                Expect("}");
+                list.Add(new ActorMatch(value, arms));
             }
             else if (Match("call"))
             {
@@ -1255,7 +1361,7 @@ public sealed class AorgParser
                 Expect(")");
                 list.Add(new CurateMemoryStmt(mem, entry));
             }
-            else if (Match("schedule_timer"))
+            else if (Peek(1).Text is not ("=" or "+=") && Match("timer"))
             {
                 var tname = ExpectIdent();
                 Expect("after");
@@ -1263,11 +1369,7 @@ public sealed class AorgParser
                 string? everyDur = Match("every") ? ParseDurationLiteral() : null;
                 list.Add(new ScheduleTimerStmt(tname, afterDur, everyDur));
             }
-            else if (Match("cancel_timer"))
-            {
-                list.Add(new CancelTimerStmt(ExpectIdent()));
-            }
-            else if (Match("schedule_reminder"))
+            else if (Peek(1).Text is not ("=" or "+=") && Match("reminder"))
             {
                 var rname = ExpectIdent();
                 Expect("after");
@@ -1275,17 +1377,18 @@ public sealed class AorgParser
                 string? everyDur = Match("every") ? ParseDurationLiteral() : null;
                 list.Add(new ScheduleReminderStmt(rname, afterDur, everyDur));
             }
-            else if (Match("cancel_reminder"))
+            else if (Peek(1).Text is not ("=" or "+=") && Match("cancel"))
             {
-                list.Add(new CancelReminderStmt(ExpectIdent()));
+                if (Match("timer")) list.Add(new CancelTimerStmt(ExpectIdent()));
+                else { Expect("reminder"); list.Add(new CancelReminderStmt(ExpectIdent())); }
             }
             else if (Match("emit"))
             {
-                var msgType = ExpectIdent();
+                var msgType = ExpectQualifiedIdent();
                 var args = ParseArgExprList();
                 Expect("->");
                 var targets = new List<string> { ExpectIdent() };
-                while (Match(",")) targets.Add(ExpectIdent());
+                while (Peek(2).Text != "=>" && Match(",")) targets.Add(ExpectIdent());
                 list.Add(new EmitStmt(msgType, args, targets));
             }
             else if (Peek().Text == "assign" && Peek(1).Text is not ("=" or "+="))
@@ -1295,7 +1398,18 @@ public sealed class AorgParser
                 var args = Peek().Text == "(" ? ParseArgExprList() : [];
                 Expect("->");
                 var rolesExpr = ParseExpr();
-                Expr? hashExpr = Match("on_hash") ? ParseExpr() : null;
+                Expr? hashExpr = null;
+                if (Match("for"))
+                {
+                    var operation = Peek();
+                    var name = ExpectQualifiedIdent();
+                    if (!name.Contains('.'))
+                        throw new FormatException($"Line {operation.Line}: Expected Tool.op(...) after 'for'.");
+                    var hash = Mark(new CallExpr("effect_hash", [new LiteralExpr(name), .. ParseArgExprList()]), operation);
+                    _actorOperations.Add(hash, name);
+                    hashExpr = hash;
+                }
+                else if (Match("on_hash")) hashExpr = ParseExpr();
                 list.Add(new AssignRoleTaskStmt(taskName, args, rolesExpr, hashExpr));
             }
             else if (Match("escalate"))
@@ -1305,29 +1419,7 @@ public sealed class AorgParser
                 var reason = ExpectString();
                 list.Add(new EscalateStmt(role, reason));
             }
-            else if (Match("if"))
-            {
-                var cond = ParseExpr();
-                Expect("{");
-                var thenB = ParseActorStmts();
-                Expect("}");
-                var elseB = new List<ActorStmt>();
-                if (Match("else"))
-                {
-                    if (Peek().Text == "if")
-                    {
-                        // nested else if
-                        elseB.AddRange(ParseSingleIfWrapper());
-                    }
-                    else
-                    {
-                        Expect("{");
-                        elseB = ParseActorStmts();
-                        Expect("}");
-                    }
-                }
-                list.Add(new IfStmt(cond, thenB, elseB));
-            }
+            else if (Peek().Text == "if") list.Add(ParseActorIf());
             else
             {
                 var field = ExpectIdent();
@@ -1342,21 +1434,13 @@ public sealed class AorgParser
         }
     }
 
-    private List<ActorStmt> ParseSingleIfWrapper()
+    private IfStmt ParseActorIf()
     {
-        var ifStart = Peek();
-        Expect("if");
+        var ifStart = Expect("if");
         var cond = ParseExpr();
-        Expect("{");
-        var thenB = ParseActorStmts();
-        Expect("}");
-        var elseB = new List<ActorStmt>();
-        if (Match("else"))
-        {
-            if (Peek().Text == "if") elseB.AddRange(ParseSingleIfWrapper());
-            else { Expect("{"); elseB = ParseActorStmts(); Expect("}"); }
-        }
-        return [Mark(new IfStmt(cond, thenB, elseB), ifStart)];
+        var thenB = ParseActorBlock();
+        List<ActorStmt> elseB = !Match("else") ? [] : Peek().Text == "if" ? [ParseActorIf()] : ParseActorBlock();
+        return Mark(new IfStmt(cond, thenB, elseB), ifStart);
     }
 
     private List<Expr> ParseArgExprList()
@@ -1372,17 +1456,30 @@ public sealed class AorgParser
         return args;
     }
 
+    private List<string> ParseNames(string separator = ",")
+    {
+        var names = new List<string> { ExpectQualifiedIdent() };
+        while (Match(separator)) names.Add(ExpectQualifiedIdent());
+        return names;
+    }
+
+    private int ParseAgentLimit(string limit)
+    {
+        var t = Next();
+        if (t.Kind != "NUMBER" || !int.TryParse(t.Text, CultureInfo.InvariantCulture, out int value))
+            throw new FormatException($"Line {t.Line}: Expected an integer for '{limit}'.");
+        return value;
+    }
+
     private AgentDecl ParseAgent()
     {
         Expect("agent");
         var name = ExpectIdent();
         string? threadBy = null;
-        if (Match("thread_by"))
+        if (Match("["))
         {
-            Expect("(");
             threadBy = ExpectIdent();
-            if (Match(":")) ParseTypeName(); // optional `: Type` annotation
-            Expect(")");
+            Expect("]");
         }
         Expect("{");
         var modelTier = "reasoning-high";
@@ -1396,121 +1493,123 @@ public sealed class AorgParser
         var receives = new List<string>();
         var emits = new List<AgentEmitRoute>();
         var escalatesTo = "Admin";
-        var directive = "";
+        string? directive = null;
 
-        while (Peek().Text != "}")
+        while (!Match("}"))
         {
+            if (Peek().Kind == "STRING")
+            {
+                if (directive is not null)
+                    throw new FormatException($"Line {Peek().Line}: Duplicate directive for agent '{name}'.");
+                directive = ExpectString();
+                continue;
+            }
             var k = ExpectIdent();
             switch (k)
             {
-                case "harness":
-                    Expect("{");
-                    while (Peek().Text != "}")
-                    {
-                        var hk = ExpectIdent();
-                        Expect(":");
-                        if (hk == "model") { Expect("tier"); Expect("("); modelTier = ExpectString(); Expect(")"); }
-                        else if (hk == "max_turns") maxTurns = int.Parse(Next().Text, CultureInfo.InvariantCulture);
-                        else if (hk == "max_tokens") maxTokens = int.Parse(Next().Text, CultureInfo.InvariantCulture);
-                        Match(",");
-                    }
-                    Expect("}");
+                case "model":
+                    modelTier = ExpectString();
+                    if (Match("turns")) maxTurns = ParseAgentLimit("turns");
+                    if (Match("tokens")) maxTokens = ParseAgentLimit("tokens");
                     break;
 
                 case "private_memory":
                     Expect("{");
                     while (Peek().Text != "}")
                     {
-                        var pmName = ExpectIdent();
-                        Expect(":");
-                        var pmKind = ExpectIdent() switch
-                        {
-                            "kv" => MemoryKind.Kv,
-                            "log" => MemoryKind.Log,
-                            "semantic" => MemoryKind.Semantic,
-                            "graph" => MemoryKind.Graph,
-                            "artifact" => MemoryKind.Artifact,
-                            var mk => throw new FormatException($"Unknown private_memory kind '{mk}'")
-                        };
-                        privateMems.Add(new MemoryDecl(pmName, pmKind, "Private"));
+                        privateMems.Add(ParseMemory(isPrivate: true));
                         Match(",");
                     }
                     Expect("}");
                     break;
 
-                case "memory_groups":
-                    Expect(":"); Expect("[");
-                    while (Peek().Text != "]")
+                case "memory":
+                    do
                     {
                         var gn = ExpectIdent();
                         List<string>? att = null;
-                        if (Match("(")) { att = []; while (Peek().Text != ")") { att.Add(ExpectIdent()); Match("|"); Match(","); } Expect(")"); }
+                        if (Match("(")) { att = ParseNames("|"); Expect(")"); }
                         memGroups.Add(new MemoryGroupBinding(gn, att));
-                        Match(",");
-                    }
-                    Expect("]");
+                    } while (Match(","));
                     break;
 
                 case "tools":
-                    Expect(":"); Expect("[");
-                    while (Peek().Text != "]")
+                    do
                     {
                         var tn = ExpectQualifiedIdent();
                         List<string>? ops = null;
-                        if (Match("(")) { ops = []; while (Peek().Text != ")") { ops.Add(ExpectIdent()); Match(","); } Expect(")"); }
+                        if (Match("(")) { ops = ParseNames(); Expect(")"); }
                         tools.Add(new ToolBinding(tn, ops));
-                        Match(",");
-                    }
-                    Expect("]");
+                    } while (Match(","));
                     break;
 
                 case "skills":
-                    Expect(":"); Expect("[");
-                    while (Peek().Text != "]")
-                    {
-                        skills.Add(ExpectQualifiedIdent());
-                        Match(",");
-                    }
-                    Expect("]");
+                    skills.AddRange(ParseNames());
                     break;
 
                 case "decisions":
-                    Expect(":"); Expect("[");
-                    while (Peek().Text != "]") { decisions.Add(ExpectQualifiedIdent()); Match(","); }
-                    Expect("]");
+                    decisions.AddRange(ParseNames());
                     break;
 
                 case "receives":
-                    Expect(":"); Expect("[");
-                    while (Peek().Text != "]") { receives.Add(ExpectQualifiedIdent()); Match(","); }
-                    Expect("]");
+                    receives.AddRange(ParseNames());
                     break;
 
                 case "emits":
-                    Expect(":"); Expect("[");
-                    while (Peek().Text != "]")
+                    do
                     {
                         var mt = ExpectQualifiedIdent();
                         Expect("->");
-                        var tgts = new List<string> { ExpectIdent() };
-                        while (Match("|")) tgts.Add(ExpectIdent());
-                        emits.Add(new AgentEmitRoute(mt, tgts));
-                        Match(",");
-                    }
-                    Expect("]");
+                        emits.Add(new AgentEmitRoute(mt, ParseNames("|")));
+                    } while (Match(","));
                     break;
 
-                case "escalates_to":
-                    Expect(":"); escalatesTo = ExpectQualifiedIdent();
+                case "escalates":
+                    escalatesTo = ExpectQualifiedIdent();
                     break;
 
-                case "directive":
-                    Expect(":"); directive = ExpectString();
-                    break;
+                default:
+                    throw new FormatException($"Line {Peek().Line}: Unexpected field '{k}' in agent '{name}'.");
             }
         }
-        Expect("}");
-        return new AgentDecl(name, modelTier, maxTurns, memGroups, tools, decisions, receives, emits, escalatesTo, directive, privateMems, threadBy, maxTokens, skills);
+        return new AgentDecl(name, modelTier, maxTurns, memGroups, tools, decisions, receives, emits, escalatesTo, directive ?? "", privateMems, threadBy, maxTokens, skills);
+    }
+
+    private static void ResolveAgentTools(List<AgentDecl> agents, List<ToolDecl> tools)
+    {
+        // A dotted binding can be either an imported tool or one operation on a tool.
+        var declared = tools.ToDictionary(t => t.Name, StringComparer.Ordinal);
+        for (int i = 0; i < agents.Count; i++)
+        {
+            var agent = agents[i];
+            var bindings = new List<ToolBinding>();
+            foreach (var binding in agent.Tools)
+            {
+                var tool = binding.ToolName;
+                var ops = binding.AllowedOps;
+                var dot = tool.LastIndexOf('.');
+                if (dot > 0 && ops is null && declared.ContainsKey(tool[..dot]))
+                {
+                    if (declared.ContainsKey(tool))
+                        throw new FormatException($"Agent '{agent.Name}': ambiguous tool binding '{tool}'. Use explicit operation lists.");
+                    ops = [tool[(dot + 1)..]];
+                    tool = tool[..dot];
+                }
+                if (ops is not null && declared.TryGetValue(tool, out var declaration))
+                    foreach (var op in ops)
+                        if (!declaration.OpDecls.Any(o => o.Name == op))
+                            throw new FormatException($"Agent '{agent.Name}': unknown operation '{tool}.{op}'.");
+                var existing = bindings.FindIndex(b => b.ToolName == tool);
+                if (existing < 0) bindings.Add(new(tool, ops));
+                else if (ops is not null && bindings[existing].AllowedOps is { } previous)
+                    bindings[existing] = new(tool, previous.Concat(ops).Distinct(StringComparer.Ordinal).ToList());
+                else
+                    throw new FormatException($"Agent '{agent.Name}': duplicate binding for tool '{tool}'.");
+            }
+            if (bindings.SequenceEqual(agent.Tools)) continue;
+            agents[i] = agent with { Tools = bindings };
+            if (AorgSourceMap.Get(agent) is { } span) AorgSourceMap.Record(agents[i], span);
+        }
     }
 
     private PolicyDecl ParsePolicy()
@@ -1968,7 +2067,7 @@ public sealed class AorgParser
         return new MigrateDecl(fromVer, rules);
     }
 
-    private VerifyDecl ParseVerify()
+    private VerifyDecl ParseVerify(IReadOnlyList<ToolDecl> tools, IReadOnlyList<ActorDecl> actors)
     {
         var verifyStart = Peek();
         Expect("verify");
@@ -1996,7 +2095,9 @@ public sealed class AorgParser
                 conservations.Add(Mark(new ConservationDecl(claim, left, ParseConservationSum()), itemStart));
             }
             else if (Match("effect"))
-                effects.Add(Mark(ParseEffectAssertion(), itemStart));
+                ParseEffectBlock(tools, effects);
+            else if (Match("for"))
+                ParseActorProperties(actors, invariants, responses);
             else if (Match("temporal"))
             {
                 var property = ExpectIdent();
@@ -2009,32 +2110,7 @@ public sealed class AorgParser
                 {
                     var (variable, actor, _) = ParseActorQuantifier(property);
                     Expect("whenever");
-                    var trigger = ParseExpr();
-                    Expect("eventually");
-                    var response = ParseExpr();
-                    int? within = null;
-                    if (Match("within"))
-                    {
-                        var n = Next();
-                        if (n.Kind != "NUMBER" || !int.TryParse(n.Text, NumberStyles.None, CultureInfo.InvariantCulture, out int steps))
-                            throw new FormatException($"Line {n.Line}: Expected a non-negative integer step bound.");
-                        Expect("steps");
-                        within = steps;
-                    }
-                    ResponseRanking? ranking = null;
-                    if (Match("decreases"))
-                    {
-                        Expect(variable);
-                        Expect(".");
-                        var field = ExpectIdent();
-                        Expect("under");
-                        Expect("fair_delivery");
-                        ranking = new(field, ExpectIdent());
-                    }
-                    responses.Add(Mark(new ResponseAssertion(property, variable, actor, trigger, response, within)
-                    {
-                        Ranking = ranking
-                    }, itemStart));
+                    responses.Add(Mark(ParseResponse(property, actor, variable), itemStart));
                 }
                 else
                 {
@@ -2048,38 +2124,12 @@ public sealed class AorgParser
                 }
             }
             else if (Match("bounds"))
-            {
-                Expect("{");
-                while (Peek().Text != "}")
-                {
-                    // `Msg.field` adds values to one message field's domain.
-                    var bn = ExpectQualifiedIdent();
-                    Expect(":");
-                    Expect("{");
-                    var vals = new List<object>();
-                    while (Peek().Text != "}")
-                    {
-                        bool neg = Match("-");
-                        var t = Next();
-                        if (t.Kind == "NUMBER")
-                        {
-                            if (int.TryParse(t.Text, CultureInfo.InvariantCulture, out var i)) vals.Add(neg ? -i : i);
-                            else vals.Add((neg ? -1.0 : 1.0) * double.Parse(t.Text, CultureInfo.InvariantCulture));
-                        }
-                        else if (!neg && t.Text is "true" or "false") vals.Add(t.Text == "true");
-                        else vals.Add(neg ? "-" + t.Text : t.Text);
-                        Match(",");
-                    }
-                    Expect("}");
-                    bounds[bn] = vals;
-                }
-                Expect("}");
-            }
-            else if (Match("world_emit"))
+                ParseVerifyBounds(bounds);
+            else if (Match("input"))
             {
                 var extName = ExpectIdent();
                 Expect(":");
-                var msgType = ExpectIdent();
+                var msgType = ExpectQualifiedIdent();
                 Expect("->");
                 var target = ExpectIdent();
                 bool optional = Match("optional");
@@ -2090,7 +2140,8 @@ public sealed class AorgParser
             {
                 var iname = ExpectIdent();
                 Expect(":");
-                Expect("always");
+                if (Peek() is { Kind: "IDENT", Text: "always" })
+                    throw new FormatException($"Line {Peek().Line}: Omit 'always' after invariant '{iname}'.");
                 if (IsKeyRelation()) keyRelations.Add(Mark(ParseKeyRelation(iname), itemStart));
                 else invariants.Add(Mark(ParseAssertion(iname), itemStart));
             }
@@ -2122,30 +2173,6 @@ public sealed class AorgParser
             terms.Add(Mark(new ConservationTerm(owner, field, transit), start));
         } while (Match("+"));
         return terms;
-    }
-
-    private EffectAssertion ParseEffectAssertion()
-    {
-        var name = ExpectIdent();
-        Expect(":");
-        bool once = Match("at_most_once");
-        if (!once) Expect("always");
-        Expect("on");
-        var operation = ExpectQualifiedIdent();
-        int dot = operation.LastIndexOf('.');
-        if (dot <= 0) throw new FormatException($"Line {Peek().Line}: Expected Tool.op in effect '{name}'.");
-        Expect("(");
-        var arguments = new List<string>();
-        if (!Match(")"))
-        {
-            do { arguments.Add(ExpectIdent()); } while (Match(","));
-            Expect(")");
-        }
-        Expect("from");
-        var actor = ExpectIdent();
-        Expect(once ? "by" : ":");
-        return new(name, operation[..dot], operation[(dot + 1)..], actor, arguments,
-            once ? null : ParseExpr(), once ? ExpectIdent() : null);
     }
 
     private (string Variable, string Actor, SourceSpan Target) ParseActorQuantifier(string name)
@@ -2233,10 +2260,14 @@ public sealed class AorgParser
         return left;
     }
 
+    // Without a row prefix, a new line beginning with '-' or '(' can start the next guard.
+    private bool _inDecisionResult;
+    private bool StartsNewGuard => _inDecisionResult && _pos > 0 && Peek().Line > _tokens[_pos - 1].EndLine;
+
     private Expr ParseAdditive()
     {
         var left = ParseUnary();
-        while (Peek().Text is "+" or "-")
+        while (Peek().Text == "+" || (Peek().Text == "-" && !StartsNewGuard))
         {
             var op = Next().Text;
             left = new BinaryExpr(op, left, ParseUnary());
@@ -2274,6 +2305,7 @@ public sealed class AorgParser
         }
 
         var t = Next();
+        if (t.Kind == "STRING") return new LiteralExpr(t.Text);
         if (t.Text == "true") return new LiteralExpr(true);
         if (t.Text == "false") return new LiteralExpr(false);
         if (t.Text == "tunable")
@@ -2293,18 +2325,27 @@ public sealed class AorgParser
                 ? new LiteralExpr(double.Parse(t.Text, CultureInfo.InvariantCulture))
                 : new LiteralExpr(int.Parse(t.Text, CultureInfo.InvariantCulture));
         }
-        if (t.Kind == "STRING") return new LiteralExpr(t.Text);
         if (t.Kind == "IDENT")
         {
-            if (Peek().Text == "(")
-                return Mark(new CallExpr(t.Text, ParseArgExprList()), t);
+            int suffix = 0;
+            while (Peek(suffix).Text == "." && Peek(suffix + 1).Kind == "IDENT") suffix += 2;
+            if (Peek(suffix).Text == "(" && (!_inDecisionResult || Peek(suffix).Line == _tokens[_pos + suffix - 1].EndLine))
+            {
+                var name = t.Text;
+                if (suffix > 0)
+                {
+                    Expect(".");
+                    name += "." + ExpectQualifiedIdent();
+                }
+                return Mark(new CallExpr(name, ParseArgExprList()), t);
+            }
             return Mark(new IdentExpr(t.Text), t);
         }
 
         throw new FormatException($"Line {t.Line}: Unexpected expression token '{t.Text}'");
     }
 
-    private static List<Token> Tokenize(string src)
+    public static List<Token> Tokenize(string src)
     {
         // Multi-line strings (agent directives) must not depend on the checkout's line endings: they feed law_sha256.
         src = src.Replace("\r\n", "\n");
@@ -2335,6 +2376,8 @@ public sealed class AorgParser
                         if (src[i] == '\n') { line++; lineStart = i + 1; }
                         sb.Append(src[i++]);
                     }
+                    if (i + 2 >= src.Length)
+                        throw new FormatException($"Line {startLine}: Unterminated multi-line string.");
                     i += 3;
                     Add("STRING", sb.ToString().Trim(), startLine, tokStart, tokLineStart);
                     continue;
@@ -2346,6 +2389,8 @@ public sealed class AorgParser
                     if (src[i] == '\\' && i + 1 < src.Length) { i++; }
                     sb1.Append(src[i++]);
                 }
+                if (i == src.Length)
+                    throw new FormatException($"Line {line}: Unterminated string.");
                 i++;
                 Add("STRING", sb1.ToString(), line, tokStart, tokLineStart);
                 continue;

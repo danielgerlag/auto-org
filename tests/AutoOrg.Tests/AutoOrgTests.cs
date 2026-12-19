@@ -13,13 +13,12 @@ public class AutoOrgTests
     public void StaticAnalyzer_DetectsIncompleteAndOverlappingUniqueDecisionTables()
     {
         const string src = """
-            org TestOrg {
+            org TestOrg
               enum Tier { Free, Pro, Enterprise }
-              decision BadUnique(t: Tier) -> Str by table(unique) {
-                when t == Free => "A"
-                when t in {Free, Pro} => "B"
+              decision BadUnique(t: Tier) -> Str unique {
+                t == Free => "A"
+                t in {Free, Pro} => "B"
               }
-            }
             """;
 
         var spec = AorgParser.Parse(src);
@@ -31,29 +30,27 @@ public class AutoOrgTests
     public void StaticAnalyzer_EnforcesPolicyToolFirewallAndTaintIsolation()
     {
         const string src = """
-            org TaintOrg {
+            org TaintOrg
               msg OutMsg(text: Str)
-              tool WireTool { effect: external_irreversible ops: [send] }
-              memory Vault : kv { classification: Restricted }
-              memory_group VaultGroup { Vault: read }
-              role Admin { sla: 1h on_timeout -> expire }
+              irreversible tool WireTool { send() }
+              memory Vault: kv Restricted
+              group VaultGroup { Vault: read }
+              role Admin sla 1h timeout expire
 
               agent LeakyAgent {
-                harness { model: tier("fast"), max_turns: 2 }
-                memory_groups: [VaultGroup]
-                tools: [WireTool]
-                decisions: []
-                receives: [OutMsg]
-                emits: [OutMsg -> External]
-                escalates_to: Admin
-                directive: "test"
+                model "fast" turns 2
+                memory VaultGroup
+                tools WireTool
+                receives OutMsg
+                emits OutMsg -> External
+                escalates Admin
+                "test"
               }
 
               policy Controls {
                 deny agent(*) -> tool(WireTool)
                 deny classification(Restricted) ~> external
               }
-            }
             """;
 
         var spec = AorgParser.Parse(src);
@@ -66,10 +63,9 @@ public class AutoOrgTests
     public void ScopedMemoryBroker_QuarantinesProposeWritesUntilCurated()
     {
         const string src = """
-            org MemOrg {
-              memory Playbook : semantic { classification: Internal }
-              memory_group WorkerGrp { Playbook: read | propose }
-            }
+            org MemOrg
+              memory Playbook: semantic Internal
+              group WorkerGrp { Playbook: read | propose }
             """;
 
         var spec = AorgParser.Parse(src);
@@ -116,7 +112,7 @@ public class AutoOrgTests
         var repoRoot = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", ".."));
         var source = File.ReadAllText(Path.Combine(repoRoot, "examples", "MiniSoftwareFactory", "factory.aorg"));
         var spec = AorgParser.Parse(source.Replace("Id: {\"T1\"}",
-            "Id: {\"T1\"} Keys_MergeGateActor: {\"T1\", \"T2\"} AgentKeyPinning: {false}"));
+            "Id: {\"T1\"} Keys_MergeGateActor: {\"T1\", \"T2\"} agent_key_pinning: false"));
         var report = OrgModelChecker.Verify(spec, spec.Verifications.Single());
         Assert.Equal("NoTaskWedgedSilently", report.ViolatedProperty);
         Assert.Equal("MergeGateActor[T1]", report.MonitorViolation!.Instance);
@@ -157,16 +153,15 @@ public class AutoOrgTests
     public void OrgStepKernel_DeduplicatesAtLeastOnceEnvelopes()
     {
         const string src = """
-            org DedupOrg {
+            org DedupOrg
               msg Retry(task_id: Id)
-              role Lead { sla: 1h on_timeout -> expire }
-              actor CounterActor keyed_by(task_id: Id) {
+              role Lead sla 1h timeout expire
+              actor CounterActor[task_id: Id] {
                 state { count: Int = 0 }
                 on r: Retry from Gate {
                   count = count + 1
                 }
               }
-            }
             """;
 
         var spec = AorgParser.Parse(src);
@@ -190,14 +185,13 @@ public class AutoOrgTests
     public void OrgStepKernel_TwoPhaseOutbox_AndEnsuresRollbackBlocksIrreversibleCalls()
     {
         const string src = """
-            org TwoPhaseOrg {
+            org TwoPhaseOrg
               msg PayoutReq(tx_id: Id, captured: Int, days_used: Int)
-              extern fn calc_refund(captured: Int, days_used: Int) -> Int ensures result <= captured
-              tool WireApi {
-                effect: external_irreversible
-                op send_wire(tx_id: Id, amount: Int) -> Str
+              extern calc_refund(captured: Int, days_used: Int) -> Int ensures result <= captured
+              irreversible tool WireApi {
+                send_wire(tx_id: Id, amount: Int) -> Str
               }
-              actor PayoutActor keyed_by(tx_id: Id) {
+              actor PayoutActor[tx_id: Id] {
                 state { paid: Bool = false refunded: Int = 0 }
                 on req: PayoutReq from Client {
                   let amt = extern calc_refund(req.captured, req.days_used)
@@ -206,7 +200,6 @@ public class AutoOrgTests
                   call WireApi.send_wire(tx_id, amt)
                 }
               }
-            }
             """;
 
         var spec = AorgParser.Parse(src);
@@ -217,7 +210,7 @@ public class AutoOrgTests
         var env = new OrgEnvelope("env-wire-1", "TX1", "Client", "PayoutActor", "PayoutReq",
             new Dictionary<string, object?> { ["tx_id"] = "TX1", ["captured"] = 100, ["days_used"] = 10 });
 
-        // Case 1: Buggy Plane 3 extern fn returns 150 (> captured 100) -> violates `ensures` -> rolled back, ZERO outbox!
+        // Case 1: Buggy Plane 3 extern returns 150 (> captured 100) -> violates `ensures` -> rolled back, ZERO outbox!
         var badSession = kernel.BeginTurn(actor, "TX1", initial, env);
         var need1 = Assert.IsType<NeedPreCommitEffect>(badSession.Advance());
         Assert.IsType<InvokeExternFnEffect>(need1.Effect);
@@ -225,7 +218,7 @@ public class AutoOrgTests
         Assert.Equal("ENSURES_VIOLATION", violated.Code);
         Assert.Equal(false, initial.Fields["paid"]); // Original committed state untouched!
 
-        // Case 2: Valid extern fn returns 80 (<= 100) -> commits state AND emits deterministic idempotency-keyed Outbox!
+        // Case 2: Valid extern returns 80 (<= 100) -> commits state AND emits deterministic idempotency-keyed Outbox!
         var goodSession = kernel.BeginTurn(actor, "TX1", initial, env);
         var need2 = Assert.IsType<NeedPreCommitEffect>(goodSession.Advance());
         var committed = Assert.IsType<Committed>(goodSession.Resume(need2.ContinuationId, 80));
@@ -240,15 +233,14 @@ public class AutoOrgTests
     public void StaticAnalyzer_RejectsBindingReturnFromExternalIrreversibleTool()
     {
         const string src = """
-            org BadIrrOrg {
+            org BadIrrOrg
               msg Go(id: Id)
-              tool WireApi { effect: external_irreversible op send_wire(id: Id) -> Str }
-              actor PayActor keyed_by(id: Id) {
+              irreversible tool WireApi { send_wire(id: Id) -> Str }
+              actor PayActor[id: Id] {
                 on m: Go from World {
                   let r = call WireApi.send_wire(id)
                 }
               }
-            }
             """;
 
         var diags = StaticAnalyzer.Analyze(AorgParser.Parse(src));
@@ -259,33 +251,30 @@ public class AutoOrgTests
     public void OrgBundle_VerifiesHashes_AndEnforcesContractHashOnHotSwap()
     {
         const string v1Src = """
-            org SwapOrg version "1.0" {
+            org SwapOrg version "1.0"
               enum Risk { Low, High }
-              decision Gate(r: Risk) -> Str by table(unique) {
-                when r == Low  => "Auto"
-                when r == High => "Human"
+              decision Gate(r: Risk) -> Str unique {
+                r == Low  => "Auto"
+                r == High => "Human"
               }
-            }
             """;
         // Law-only change (different decision output), identical contract surface!
         const string v2LawOnly = """
-            org SwapOrg version "1.1" {
+            org SwapOrg version "1.1"
               enum Risk { Low, High }
-              decision Gate(r: Risk) -> Str by table(unique) {
-                when r == Low  => "AutoFast"
-                when r == High => "Human"
+              decision Gate(r: Risk) -> Str unique {
+                r == Low  => "AutoFast"
+                r == High => "Human"
               }
-            }
             """;
         // Breaking contract change (added enum value)!
         const string v3ContractBreak = """
-            org SwapOrg version "2.0" {
+            org SwapOrg version "2.0"
               enum Risk { Low, Medium, High }
-              decision Gate(r: Risk) -> Str by table(first) {
-                when r == Low => "Auto"
-                when true     => "Human"
+              decision Gate(r: Risk) -> Str first {
+                r == Low => "Auto"
+                else     => "Human"
               }
-            }
             """;
 
         var okAttest = new ProofAttestation("dev_bfs", true, 10, 12, ["P1"], "test");
@@ -347,24 +336,24 @@ public class AutoOrgTests
         // WorkerActor's WorkDone can race ahead of IntakeActor's Init!
         // With `stash_until initialized`, BOTH OrgModelChecker AND OrgStepKernel resolve it cleanly!
         const string src = """
-            org StashRaceOrg {
+            org StashRaceOrg
               msg Start(task_id: Id)
               msg Init(task_id: Id)
               msg WorkDone(task_id: Id)
 
-              actor IntakeActor keyed_by(task_id: Id) {
+              actor IntakeActor[task_id: Id] {
                 on s: Start from World {
                   emit Init(task_id) -> GateActor, WorkerActor
                 }
               }
 
-              actor WorkerActor keyed_by(task_id: Id) {
+              actor WorkerActor[task_id: Id] {
                 on i: Init from IntakeActor {
                   emit WorkDone(task_id) -> GateActor
                 }
               }
 
-              actor GateActor keyed_by(task_id: Id) {
+              actor GateActor[task_id: Id] {
                 state { initialized: Bool = false done: Bool = false }
                 on i: Init from IntakeActor {
                   initialized = true
@@ -376,12 +365,11 @@ public class AutoOrgTests
               }
 
               verify NoWedge {
-                bounds { Id: {"T1"} MaxMailboxes: {5} MaxAgentSteps: {1} }
-                world_emit World : Start -> IntakeActor
+                bounds { Id: {"T1"} max_mailboxes: 5 max_agent_steps: 1 }
+                input World: Start -> IntakeActor
                 temporal AlwaysFinishes:
                   eventually forall g in GateActor: g.done
               }
-            }
             """;
 
         var spec = AorgParser.Parse(src);
@@ -411,25 +399,24 @@ public class AutoOrgTests
     public void Decisions_UtilityAndProtocolDaci_ParseEvaluateAndSerializeToStructuredIr()
     {
         const string src = """
-            org DecisionModesOrg {
-              role CFO { sla: 4h on_timeout -> expire }
-              role GC  { sla: 4h on_timeout -> expire }
+            org DecisionModesOrg
+              role CFO sla 4h timeout expire
+              role GC sla 4h timeout expire
 
-              decision RankBrief(arr: Int, margin: Int, weeks: Int) -> Float by utility {
+              decision RankBrief(arr: Int, margin: Int, weeks: Int) -> Float utility {
                 require margin >= 65
                 maximize + 0.60 * linear(arr, 0..1000) + 0.40 * linear(margin, 65..95) - 0.20 * linear(weeks, 1..52)
               }
 
-              decision RequiredRoles(high_val: Bool, custom_legal: Bool) -> Set<Role> by table(collect) {
-                when high_val     => {CFO}
-                when custom_legal => {GC}
+              decision RequiredRoles(high_val: Bool, custom_legal: Bool) -> Set<Role> collect {
+                high_val     => {CFO}
+                custom_legal => {GC}
               }
 
-              decision ApproveDeal(high_val: Bool, custom_legal: Bool) -> Set<Role> by protocol(daci) {
-                approvers: decide RequiredRoles(high_val, custom_legal)
+              decision ApproveDeal(high_val: Bool, custom_legal: Bool) -> Set<Role> protocol(daci) {
+                approvers: RequiredRoles(high_val, custom_legal)
                 vetoers: {GC}
               }
-            }
             """;
 
         var spec = AorgParser.Parse(src);
@@ -529,13 +516,12 @@ public class AutoOrgTests
 
         // 4. Short-circuiting `&&` advances tunable index structurally so override #1 hits the 2nd tunable!
         const string scSrc = """
-            org ShortCircuitOrg {
-              decision Check(a: Bool, x: Float) -> Str by table(first) {
-                when a && (x >= tunable(0.50, 0.10..0.90)) => "First"
-                when x >= tunable(0.50, 0.10..0.90)       => "Second"
-                when true                                 => "Fallback"
+            org ShortCircuitOrg
+              decision Check(a: Bool, x: Float) -> Str first {
+                a && (x >= tunable(0.50, 0.10..0.90)) => "First"
+                x >= tunable(0.50, 0.10..0.90)       => "Second"
+                else                                 => "Fallback"
               }
-            }
             """;
         var scSpec = AorgParser.Parse(scSrc);
         var dec = scSpec.Decisions[0];

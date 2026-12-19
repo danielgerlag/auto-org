@@ -105,20 +105,15 @@ public class BedrockProviderTests
     public void ProviderChoice_StaysOutsideTheSealedBundle()
     {
         const string src = """
-            org ProofBoundary {
+            org ProofBoundary
               msg Ping(body: Str)
-              role Admin { sla: 1h on_timeout -> expire }
+              role Admin sla 1h timeout expire
               agent EchoAgent {
-                harness { model: tier("writer"), max_turns: 2 }
-                memory_groups: []
-                tools: []
-                decisions: []
-                receives: [Ping]
-                emits: []
-                escalates_to: Admin
-                directive: "echo"
+                model "writer" turns 2
+                receives Ping
+                escalates Admin
+                "echo"
               }
-            }
             """;
         var spec = AorgParser.Parse(src);
         var bundle = OrgBundle.Build(spec, src, new ProofAttestation("dev_bfs", true, 1, 1, [], "test"));
@@ -362,21 +357,17 @@ public class BedrockProviderTests
     public async Task Engine_RunsBedrockAgentThroughConverseWithoutFoundryEndpoint()
     {
         const string src = """
-            org BedrockWire {
+            org BedrockWire
               msg Ping(body: Str)
               msg Pong(body: Str)
-              role Admin { sla: 1h on_timeout -> expire }
+              role Admin sla 1h timeout expire
               agent EchoAgent {
-                harness { model: tier("writer"), max_turns: 3 }
-                memory_groups: []
-                tools: []
-                decisions: []
-                receives: [Ping]
-                emits: [Pong -> External]
-                escalates_to: Admin
-                directive: "echo via the emit tool"
+                model "writer" turns 3
+                receives Ping
+                emits Pong -> External
+                escalates Admin
+                "echo via the emit tool"
               }
-            }
             """;
         var spec = AorgParser.Parse(src);
         var bundle = OrgBundle.Build(spec, src);
@@ -552,20 +543,15 @@ public class BedrockProviderTests
             foreach (var key in keys)
                 Environment.SetEnvironmentVariable(key, null);
             const string src = """
-                org BedrockWire {
+                org BedrockWire
                   msg Ping(body: Str)
-                  role Admin { sla: 1h on_timeout -> expire }
+                  role Admin sla 1h timeout expire
                   agent EchoAgent {
-                    harness { model: tier("writer"), max_turns: 2 }
-                    memory_groups: []
-                    tools: []
-                    decisions: []
-                    receives: [Ping]
-                    emits: []
-                    escalates_to: Admin
-                    directive: "echo"
+                    model "writer" turns 2
+                    receives Ping
+                    escalates Admin
+                    "echo"
                   }
-                }
                 """;
             var spec = AorgParser.Parse(src);
             var bundle = OrgBundle.Build(spec, src);
@@ -689,13 +675,13 @@ public class BedrockProviderTests
     public async Task Engine_BedrockModelError_RecordsFlightAndEscalatesWithoutEscaping()
     {
         const string src = """
-            org BedrockFailureOrg {
+            org BedrockFailureOrg
               msg IssueIn(issue_id: Id, body: Str)
               msg TaskAssigned(issue_id: Id, body: Str)
               msg PatchDone(issue_id: Id, summary: Str)
-              role Maintainer { sla: 1h on_timeout -> expire }
+              role Maintainer sla 1h timeout expire
 
-              actor TriageActor keyed_by(issue_id: Id) {
+              actor TriageActor[issue_id: Id] {
                 state { triaged: Bool = false }
                 on ev: IssueIn from External {
                   require !triaged
@@ -705,16 +691,12 @@ public class BedrockProviderTests
               }
 
               agent FixerAgent {
-                harness { model: tier("writer"), max_turns: 2 }
-                memory_groups: []
-                tools: []
-                decisions: []
-                receives: [TaskAssigned]
-                emits: [PatchDone -> External]
-                escalates_to: Maintainer
-                directive: "fix the issue"
+                model "writer" turns 2
+                receives TaskAssigned
+                emits PatchDone -> External
+                escalates Maintainer
+                "fix the issue"
               }
-            }
             """;
         var spec = AorgParser.Parse(src);
         var bundle = OrgBundle.Build(spec, src);
@@ -778,20 +760,15 @@ public class BedrockProviderTests
     public async Task Engine_AgentCallerCancellation_StillPropagates()
     {
         const string src = """
-            org BedrockCancelOrg {
+            org BedrockCancelOrg
               msg Ping(body: Str)
-              role Admin { sla: 1h on_timeout -> expire }
+              role Admin sla 1h timeout expire
               agent EchoAgent {
-                harness { model: tier("writer"), max_turns: 2 }
-                memory_groups: []
-                tools: []
-                decisions: []
-                receives: [Ping]
-                emits: []
-                escalates_to: Admin
-                directive: "echo"
+                model "writer" turns 2
+                receives Ping
+                escalates Admin
+                "echo"
               }
-            }
             """;
         var spec = AorgParser.Parse(src);
         var bundle = OrgBundle.Build(spec, src);
@@ -827,25 +804,21 @@ public class BedrockProviderTests
     public async Task Engine_BedrockSuccessThenError_RecordsCumulativeTokensAndReconcilesBudget()
     {
         const string src = """
-            org BedrockPartialUsageOrg {
+            org BedrockPartialUsageOrg
               msg Ping(body: Str)
               msg Pong(body: Str)
-              role Admin { sla: 1h on_timeout -> expire }
+              role Admin sla 1h timeout expire
               budget RunCap {
                 max_usd_per_correlation: 5.00
                 on_exceeded: escalate Admin
               }
               agent EchoAgent {
-                harness { model: tier("writer"), max_turns: 4 }
-                memory_groups: []
-                tools: []
-                decisions: []
-                receives: [Ping]
-                emits: [Pong -> External]
-                escalates_to: Admin
-                directive: "echo via the emit tool"
+                model "writer" turns 4
+                receives Ping
+                emits Pong -> External
+                escalates Admin
+                "echo via the emit tool"
               }
-            }
             """;
         var spec = AorgParser.Parse(src);
         var bundle = OrgBundle.Build(spec, src);
@@ -973,20 +946,15 @@ public class BedrockProviderTests
     public void Engine_RejectsTierWithNoRegisteredDriver_AtConstruction()
     {
         const string src = """
-            org NoDriver {
+            org NoDriver
               msg Ping(body: Str)
-              role Admin { sla: 1h on_timeout -> expire }
+              role Admin sla 1h timeout expire
               agent EchoAgent {
-                harness { model: tier("writer"), max_turns: 2 }
-                memory_groups: []
-                tools: []
-                decisions: []
-                receives: [Ping]
-                emits: []
-                escalates_to: Admin
-                directive: "echo"
+                model "writer" turns 2
+                receives Ping
+                escalates Admin
+                "echo"
               }
-            }
             """;
         var spec = AorgParser.Parse(src);
         var bundle = OrgBundle.Build(spec, src);
@@ -1116,12 +1084,12 @@ public class BedrockProviderTests
     public async Task Engine_BedrockThrottling_InActorOutbox_LogsRetriesDeadLettersAndEscalates()
     {
         const string src = """
-            org BedrockThrottleOrg {
+            org BedrockThrottleOrg
               msg Ticket(run_id: Id, body: Str)
               msg Draft(run_id: Id, text: Str)
-              role SupportLead { sla: 1h on_timeout -> expire }
+              role SupportLead sla 1h timeout expire
 
-              actor TriageDesk keyed_by(run_id: Id) {
+              actor TriageDesk[run_id: Id] {
                 state { routed: Bool = false }
                 on t: Ticket from External {
                   require !routed
@@ -1131,16 +1099,12 @@ public class BedrockProviderTests
               }
 
               agent SupportAgent {
-                harness { model: tier("support-llm"), max_turns: 3 }
-                memory_groups: []
-                tools: []
-                decisions: []
-                receives: [Ticket]
-                emits: [Draft -> External]
-                escalates_to: SupportLead
-                directive: "draft a reply"
+                model "support-llm" turns 3
+                receives Ticket
+                emits Draft -> External
+                escalates SupportLead
+                "draft a reply"
               }
-            }
             """;
         var spec = AorgParser.Parse(src);
         var bundle = OrgBundle.Build(spec, src);
@@ -1225,20 +1189,15 @@ public class BedrockProviderTests
     public async Task Engine_BedrockThrottling_DirectAgent_LogsAndEscalates()
     {
         const string src = """
-            org DirectThrottleOrg {
+            org DirectThrottleOrg
               msg Ping(body: Str)
-              role Admin { sla: 1h on_timeout -> expire }
+              role Admin sla 1h timeout expire
               agent EchoAgent {
-                harness { model: tier("writer"), max_turns: 2 }
-                memory_groups: []
-                tools: []
-                decisions: []
-                receives: [Ping]
-                emits: []
-                escalates_to: Admin
-                directive: "echo"
+                model "writer" turns 2
+                receives Ping
+                escalates Admin
+                "echo"
               }
-            }
             """;
         var spec = AorgParser.Parse(src);
         var bundle = OrgBundle.Build(spec, src);

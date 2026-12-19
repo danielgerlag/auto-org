@@ -1,36 +1,32 @@
-org FulfillmentModule version "1.0.0" {
+org FulfillmentModule version "1.0.0"
 
-  msg OrderApproved(order_id: Id, amount: Int)
-  msg ShipmentDispatched(order_id: Id, amount: Int)
+msg OrderApproved(order_id: Id, amount: Int)
+msg ShipmentDispatched(order_id: Id, amount: Int)
 
-  tool ShippingApi {
-    effect: external_irreversible
-    ops: [dispatch_shipment]
-    cost_usd: 0.04
+irreversible tool ShippingApi {
+  dispatch_shipment(order_id: Id, amount: Int) -> Str
+  cost_usd: 0.04
+}
+
+memory OrderLedger: log Internal
+
+group FulfillmentLog {
+  OrderLedger: read | append
+}
+
+actor FulfillmentActor[order_id: Id] {
+  memory FulfillmentLog
+  state {
+    dispatched = false
+    shipped_amount = 0
   }
 
-  memory OrderLedger : log {
-    classification: Internal
-  }
-
-  memory_group FulfillmentLog {
-    OrderLedger: read | append
-  }
-
-  actor FulfillmentActor keyed_by(order_id: Id) {
-    memory_groups: [FulfillmentLog]
-    state {
-      dispatched: Bool = false
-      shipped_amount: Int = 0
-    }
-
-    on ord: OrderApproved from IntakeActor {
-      require !dispatched && ord.amount >= 0
-      dispatched = true
-      shipped_amount = ord.amount
-      append OrderLedger(ord.order_id)
-      call ShippingApi.dispatch_shipment(ord.order_id, ord.amount)
-      emit ShipmentDispatched(ord.order_id, ord.amount) -> External
-    }
+  on ord: OrderApproved from IntakeActor {
+    require !dispatched && ord.amount >= 0
+    dispatched = true
+    shipped_amount = ord.amount
+    append OrderLedger(ord.order_id)
+    call ShippingApi.dispatch_shipment(ord.order_id, ord.amount)
+    emit ShipmentDispatched(ord.order_id, ord.amount) -> External
   }
 }

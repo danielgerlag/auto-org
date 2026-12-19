@@ -12,6 +12,7 @@ Then run **`Developer: Reload Window`** in VS Code (Cmd+Shift+P) and open any `.
 
 ## Features
 
+- **Authoring:** Use declaration snippets such as `actor`, `approval`, `decision`, and `verify`. **Format Document** uses the same formatter as `aorg fmt <file>`; run `aorg fmt <file> --check` in CI to check formatting without writing.
 - **Visual Graph & Formal Debugger (`Auto-Org: Open Visual Graph & Formal Debugger`):** Side-by-side interactive SVG graph of all connected nodes (actors, agents, judges, decisions, roles, tools, memories, externals) with pan/zoom, formal error badges on culprit nodes, and click-to-jump to source.
 - **Step-by-step Counterexample Debugger:** Play, pause, step, and scrub through BFS counterexamples. Each step lights up the active node and message edge on the graph, shows state diffs, evaluated guards, and full actor state snapshots, and highlights the exact `.aorg` handler line in the editor.
 - **In-editor Formal Indicators:** CodeLens verification status above `verify` / `decision` / node blocks, inline formal violation and permissive-guard annotations, inlay hints for tool effects / role SLAs / emit targets, and a live status bar badge.

@@ -68,18 +68,17 @@ public sealed class TlaVerificationTests
         if (!TlcRunner.IsAvailable()) return;
 
         const string deskSrc = """
-            org Desk {
+            org Desk
               msg Pay(id: Id, amount: Int)
-              actor Gate keyed_by(id: Id) {
+              actor Gate[id: Id] {
                 state { total: Int = 0 }
                 on p: Pay from Customer { require p.amount <= 100 total = p.amount }
               }
               verify Safety {
                 bounds { Id: {"T1"} amount: {40, 250} }
-                world_emit Customer : Pay -> Gate
-                invariant Capped: always forall g in Gate: g.total <= 100
+                input Customer: Pay -> Gate
+                invariant Capped: forall g in Gate: g.total <= 100
               }
-            }
             """;
         var deskSpec = AorgParser.Parse(deskSrc);
 
@@ -98,10 +97,10 @@ public sealed class TlaVerificationTests
 
         // 2. Broken spec (removes Manager approval gate on >$100 refund) MUST fail TLC!
         const string brokenSrc = """
-            org BrokenDesk version "0.1.0" {
+            org BrokenDesk version "0.1.0"
               msg Pay(id: Id, amount: Int)
-              role Manager { sla: 1h on_timeout -> expire }
-              actor PayActor keyed_by(id: Id) {
+              role Manager sla 1h timeout expire
+              actor PayActor[id: Id] {
                 state {
                   paid: Bool = false
                   amount: Int = 0
@@ -116,15 +115,14 @@ public sealed class TlaVerificationTests
                 bounds {
                   Id: {"T1"}
                   amount: {50, 250}
-                  MaxMailboxes: {3}
-                  MaxAgentSteps: {1}
+                  max_mailboxes: 3
+                  max_agent_steps: 1
                 }
-                world_emit Customer : Pay -> PayActor
+                input Customer: Pay -> PayActor
                 invariant MustHaveManagerOver100:
-                  always forall p in PayActor:
+                  forall p in PayActor:
                     (p.paid && p.amount > 100) implies (Manager in p.approvals)
               }
-            }
             """;
         var brokenSpec = AorgParser.Parse(brokenSrc);
         var tlcFail = TlcRunner.VerifyOrgSpec(brokenSpec, brokenSpec.Verifications[0]);
@@ -137,10 +135,10 @@ public sealed class TlaVerificationTests
     {
         // A emits the same Hit twice: two identical records in flight, which a set-valued mailbox would collapse into one.
         const string src = """
-            org DupDelivery version "1.0" {
+            org DupDelivery version "1.0"
               msg Start(id: Id)
               msg Hit(id: Id)
-              actor A keyed_by(id: Id) {
+              actor A[id: Id] {
                 state { started: Bool = false }
                 on m: Start from Ext {
                   started = true
@@ -148,16 +146,15 @@ public sealed class TlaVerificationTests
                   emit Hit(m.id) -> B
                 }
               }
-              actor B keyed_by(id: Id) {
+              actor B[id: Id] {
                 state { hits: Int = 0 }
                 on h: Hit from A { hits = hits + 1 }
               }
               verify V {
-                bounds { Id: {"K1"} MaxMailboxes: {4} MaxAgentSteps: {1} }
-                world_emit Ext : Start -> A
-                invariant AtMostOnce: always forall b in B: b.hits <= 1
+                bounds { Id: {"K1"} max_mailboxes: 4 max_agent_steps: 1 }
+                input Ext: Start -> A
+                invariant AtMostOnce: forall b in B: b.hits <= 1
               }
-            }
             """;
         var spec = AorgParser.Parse(src);
         var bfs = OrgModelChecker.Verify(spec, spec.Verifications[0]);
@@ -175,23 +172,22 @@ public sealed class TlaVerificationTests
     {
         if (!TlcRunner.IsAvailable()) return;
         const string src = """
-            org MbOverflow version "1.0" {
+            org MbOverflow version "1.0"
               msg Start(id: Id)
               msg Bad(id: Id)
-              actor A keyed_by(id: Id) {
+              actor A[id: Id] {
                 state { s: Bool = false }
                 on m: Start from Ext { s = true emit Bad(m.id) -> B emit Bad(m.id) -> B }
               }
-              actor B keyed_by(id: Id) {
+              actor B[id: Id] {
                 state { seen: Int = 0 }
                 on m: Bad from A { seen = seen + 1 }
               }
               verify V {
-                bounds { Id: {"K1"} MaxMailboxes: {1} MaxAgentSteps: {1} }
-                world_emit Ext : Start -> A
-                invariant Fine: always forall b in B: b.seen <= 2
+                bounds { Id: {"K1"} max_mailboxes: 1 max_agent_steps: 1 }
+                input Ext: Start -> A
+                invariant Fine: forall b in B: b.seen <= 2
               }
-            }
             """;
         var spec = AorgParser.Parse(src);
         var tlc = TlcRunner.VerifyOrgSpec(spec, spec.Verifications[0]);
@@ -206,11 +202,11 @@ public sealed class TlaVerificationTests
 
         // Toggler loops forever; Target's Finish is only delivered because handler(Target, 0) is weakly fair.
         const string src = """
-            org FairToggle version "1.0" {
+            org FairToggle version "1.0"
               msg Start(id: Id)
               msg Flip(id: Id)
               msg Finish(id: Id)
-              actor Kicker keyed_by(id: Id) {
+              actor Kicker[id: Id] {
                 state { kicked: Bool = false }
                 on m: Start from Ext {
                   kicked = true
@@ -218,23 +214,22 @@ public sealed class TlaVerificationTests
                   emit Finish(m.id) -> Target
                 }
               }
-              actor Toggler keyed_by(id: Id) {
+              actor Toggler[id: Id] {
                 state { lit: Bool = false }
                 on f: Flip from Kicker | Toggler {
                   lit = !lit
                   emit Flip(f.id) -> Toggler
                 }
               }
-              actor Target keyed_by(id: Id) {
+              actor Target[id: Id] {
                 state { done: Bool = false }
                 on f: Finish from Kicker { done = true }
               }
               verify V {
-                bounds { Id: {"K1"} MaxMailboxes: {4} MaxAgentSteps: {1} }
-                world_emit Ext : Start -> Kicker
+                bounds { Id: {"K1"} max_mailboxes: 4 max_agent_steps: 1 }
+                input Ext: Start -> Kicker
                 temporal Finishes: eventually forall t in Target: t.done
               }
-            }
             """;
         var spec = AorgParser.Parse(src);
         var verify = spec.Verifications[0];
@@ -271,14 +266,14 @@ public sealed class TlaVerificationTests
     {
         if (!TlcRunner.IsAvailable()) return;
 
-        // Declared role_task carries [order_id, role, principal, hash, approved] back to the
+        // Declared task carries [order_id, role, principal, hash, approved] back to the
         // requesting instance. Rogue's Order is not accepted by Gate; until it is dropped it fills the one mailbox slot.
         const string src = """
-            org UndeclaredApproval version "1.0" {
+            org UndeclaredApproval version "1.0"
               msg Order(order_id: Id)
-              role_task ApproveOrder(order_id: Id) { prompt: "Approve?" response { approved: Bool } authorizes when approved }
-              role Manager { sla: 1h on_timeout -> expire }
-              actor Gate keyed_by(order_id: Id) {
+              task ApproveOrder(order_id: Id) { prompt "Approve?" response { approved: Bool } authorizes when approved }
+              role Manager sla 1h timeout expire
+              actor Gate[order_id: Id] {
                 state { approved: Bool = false approver: Str = "" routed: Bool = true }
                 on o: Order from Ext { assign ApproveOrder(order_id) -> {Manager} on_hash "H1" }
                 on sig: ApproveOrder from Manager {
@@ -288,13 +283,12 @@ public sealed class TlaVerificationTests
                 }
               }
               verify V {
-                bounds { Id: {"K1"} MaxMailboxes: {1} MaxAgentSteps: {1} }
-                world_emit Rogue : Order -> Gate
-                world_emit Ext : Order -> Gate
-                invariant RoutedBack: always forall g in Gate: g.routed && (g.approved implies g.approver == "Manager")
+                bounds { Id: {"K1"} max_mailboxes: 1 max_agent_steps: 1 }
+                input Rogue: Order -> Gate
+                input Ext: Order -> Gate
+                invariant RoutedBack: forall g in Gate: g.routed && (g.approved implies g.approver == "Manager")
                 temporal Resolved: eventually forall g in Gate: g.approved || g.escalated
               }
-            }
             """;
         var spec = AorgParser.Parse(src);
         var verify = spec.Verifications[0];
@@ -315,19 +309,18 @@ public sealed class TlaVerificationTests
 
         // Every class is weakly fair except losing an ephemeral timer, so only the reminder guarantees completion.
         var src = $$"""
-            org TickDone version "1.0" {
+            org TickDone version "1.0"
               msg Start(id: Id)
-              actor A keyed_by(id: Id) {
+              actor A[id: Id] {
                 state { done: Bool = false }
-                on m: Start from Ext { schedule_{{kind}} t after 10s }
+                on m: Start from Ext { {{kind}} t after 10s }
                 on {{kind}} t { done = true }
               }
               verify V {
-                bounds { Id: {"K1"} MaxMailboxes: {4} MaxAgentSteps: {1} }
-                world_emit Ext : Start -> A
+                bounds { Id: {"K1"} max_mailboxes: 4 max_agent_steps: 1 }
+                input Ext: Start -> A
                 temporal Finishes: eventually forall a in A: a.done
               }
-            }
             """;
         var spec = AorgParser.Parse(src);
         var tlc = TlcRunner.VerifyOrgSpec(spec, spec.Verifications[0]);
@@ -379,9 +372,9 @@ public sealed class TlaVerificationTests
     {
         // A Float field (milli-units in TLA+) compared with an Int literal: 0.5 > 1 used to become 500 > 1.
         AssertTlcAgreesWithBfs($$"""
-            org IntVsFloat version "0.1.0" {
+            org IntVsFloat version "0.1.0"
               msg Score(id: Id, s: Float)
-              actor A keyed_by(id: Id) {
+              actor A[id: Id] {
                 state { high: Bool = false }
                 on m: Score from W {
                   require m.s <= 1.0
@@ -389,11 +382,10 @@ public sealed class TlaVerificationTests
                 }
               }
               verify V {
-                bounds { Id: {"K1"} s: {0.5} MaxMailboxes: {2} MaxAgentSteps: {0} }
-                world_emit W : Score -> A
-                invariant NeverHigh: always forall a in A: !a.high
+                bounds { Id: {"K1"} s: {0.5} max_mailboxes: 2 max_agent_steps: 0 }
+                input W: Score -> A
+                invariant NeverHigh: forall a in A: !a.high
               }
-            }
             """, expectedPass, "NeverHigh");
     }
 
@@ -404,26 +396,25 @@ public sealed class TlaVerificationTests
     {
         // `amount > tunable(100, 50..200)`: the Int side used to stay unscaled against the scaled tunable.
         AssertTlcAgreesWithBfs($$"""
-            org IntVsTunable version "0.1.0" {
+            org IntVsTunable version "0.1.0"
               msg Order(id: Id, amount: Int)
-              decision Tier(amount: Int) -> Str by table(first) {
-                when amount > tunable(100, 50..200) => "High"
-                when true => "Low"
+              decision Tier(amount: Int) -> Str first {
+                amount > tunable(100, 50..200) => "High"
+                else => "Low"
               }
-              actor A keyed_by(id: Id) {
+              actor A[id: Id] {
                 state { low: Bool = false }
                 on m: Order from W {
                   require m.amount >= {{amount}}
-                  let v = decide Tier(m.amount)
+                  let v = Tier(m.amount)
                   if v == "Low" { low = true }
                 }
               }
               verify V {
-                bounds { Id: {"K1"} amount: {{{amount}}} MaxMailboxes: {2} MaxAgentSteps: {0} }
-                world_emit W : Order -> A
-                invariant NeverLow: always forall a in A: !a.low
+                bounds { Id: {"K1"} amount: {{{amount}}} max_mailboxes: 2 max_agent_steps: 0 }
+                input W: Order -> A
+                invariant NeverLow: forall a in A: !a.low
               }
-            }
             """, expectedPass, "NeverLow");
     }
 
@@ -433,9 +424,9 @@ public sealed class TlaVerificationTests
         // Per-spec scaling & pair encoding now handle 3e6 and 0.0005 faithfully; genuinely unrepresentable
         // magnitudes (beyond pair encoding's ~2.1e18 / scale) and sub-1e-12 fractions still refuse cleanly.
         const string bigSrc = """
-            org BigFloat version "0.1.0" {
+            org BigFloat version "0.1.0"
               msg Deal(id: Id, v: Float)
-              actor A keyed_by(id: Id) {
+              actor A[id: Id] {
                 state { lo: Bool = false }
                 on m: Deal from W {
                   require m.v >= 3000000.0
@@ -443,11 +434,10 @@ public sealed class TlaVerificationTests
                 }
               }
               verify V {
-                bounds { Id: {"K1"} v: {3000000.0} MaxMailboxes: {2} MaxAgentSteps: {0} }
-                world_emit W : Deal -> A
-                invariant NeverLo: always forall a in A: !a.lo
+                bounds { Id: {"K1"} v: {3000000.0} max_mailboxes: 2 max_agent_steps: 0 }
+                input W: Deal -> A
+                invariant NeverLo: forall a in A: !a.lo
               }
-            }
             """;
         AssertTlcAgreesWithBfs(bigSrc, expectedPass: true, "NeverLo");
         AssertTlcAgreesWithBfs(bigSrc.Replace("3000000.0", "0.001").Replace("2500000.0", "0.0005"), expectedPass: true, "NeverLo");
@@ -476,20 +466,19 @@ public sealed class TlaVerificationTests
     public void LargeAndWideFloats_UsePerSpecScaleOrPairs_AndAgreeWithBfs(string bound, string threshold, bool expectedPass)
     {
         AssertTlcAgreesWithBfs($$"""
-            org WideFloat version "0.1.0" {
+            org WideFloat version "0.1.0"
               msg Deal(id: Id, v: Float)
-              actor A keyed_by(id: Id) {
+              actor A[id: Id] {
                 state { hit: Bool = false }
                 on m: Deal from W {
                   if m.v > {{threshold}} { hit = true }
                 }
               }
               verify V {
-                bounds { Id: {"K1"} v: {{{bound}}} AutoDomains: {false} MaxMailboxes: {2} MaxAgentSteps: {0} }
-                world_emit W : Deal -> A
-                invariant NoHit: always forall a in A: !a.hit
+                bounds { Id: {"K1"} v: {{{bound}}} auto_domains: false max_mailboxes: 2 max_agent_steps: 0 }
+                input W: Deal -> A
+                invariant NoHit: forall a in A: !a.hit
               }
-            }
             """, expectedPass, "NoHit");
     }
 
@@ -501,20 +490,19 @@ public sealed class TlaVerificationTests
         // 0.1 + 0.2 > 0.3 is TRUE in IEEE double (0.30000000000000004 > 0.3) and FALSE in exact decimal.
         // TLC must refuse at the exact boundary rather than silently passing when BFS fails.
         const string boundarySrc = """
-            org RoundBoundary version "0.1.0" {
+            org RoundBoundary version "0.1.0"
               msg M(id: Id, x: Float)
-              actor A keyed_by(id: Id) {
+              actor A[id: Id] {
                 state { hit: Bool = false }
                 on m: M from W {
                   if m.x + 0.2 > 0.3 { hit = true }
                 }
               }
               verify V {
-                bounds { Id: {"K1"} x: {0.1} AutoDomains: {false} MaxMailboxes: {2} MaxAgentSteps: {0} }
-                world_emit W : M -> A
-                invariant NoHit: always forall a in A: !a.hit
+                bounds { Id: {"K1"} x: {0.1} auto_domains: false max_mailboxes: 2 max_agent_steps: 0 }
+                input W: M -> A
+                invariant NoHit: forall a in A: !a.hit
               }
-            }
             """;
         var bSpec = AorgParser.Parse(boundarySrc);
         var bfs = OrgModelChecker.Verify(bSpec, bSpec.Verifications[0]);
@@ -555,34 +543,32 @@ public sealed class TlaVerificationTests
 
         // 1. 16-digit distinct doubles (1000000000000001.0 vs 1000000000000000.0) must not collapse via 15-digit decimal cast.
         AssertTlcAgreesWithBfs("""
-            org Exact16 version "0.1.0" {
+            org Exact16 version "0.1.0"
               msg M(id: Id, x: Float)
-              actor A keyed_by(id: Id) {
+              actor A[id: Id] {
                 state { hit: Bool = false }
                 on m: M from W { if m.x > 1000000000000000.0 { hit = true } }
               }
               verify V {
-                bounds { Id: {"K1"} x: {1000000000000001.0} AutoDomains: {false} MaxMailboxes: {2} MaxAgentSteps: {0} }
-                world_emit W : M -> A
-                invariant NoHit: always forall a in A: !a.hit
+                bounds { Id: {"K1"} x: {1000000000000001.0} auto_domains: false max_mailboxes: 2 max_agent_steps: 0 }
+                input W: M -> A
+                invariant NoHit: forall a in A: !a.hit
               }
-            }
             """, expectedPass: false, "NoHit");
 
         // 2. Binary64 1e-9 equality tolerance boundary: 1.000000002 - 1.000000001 < 1e-9 in double; TLC must refuse, not falsely pass.
         var eqSpec = AorgParser.Parse("""
-            org EqTol version "0.1.0" {
+            org EqTol version "0.1.0"
               msg M(id: Id, x: Float)
-              actor A keyed_by(id: Id) {
+              actor A[id: Id] {
                 state { hit: Bool = false }
                 on m: M from W { if m.x == 1.000000001 { hit = true } }
               }
               verify V {
-                bounds { Id: {"K1"} x: {1.000000002} AutoDomains: {false} MaxMailboxes: {2} MaxAgentSteps: {0} }
-                world_emit W : M -> A
-                invariant NoHit: always forall a in A: !a.hit
+                bounds { Id: {"K1"} x: {1.000000002} auto_domains: false max_mailboxes: 2 max_agent_steps: 0 }
+                input W: M -> A
+                invariant NoHit: forall a in A: !a.hit
               }
-            }
             """);
         Assert.False(OrgModelChecker.Verify(eqSpec, eqSpec.Verifications[0]).Passed);
         var eqTlc = TlcRunner.VerifyOrgSpec(eqSpec, eqSpec.Verifications[0]);
@@ -592,10 +578,10 @@ public sealed class TlaVerificationTests
 
         // 3. Scale 125_000_000_000 (from 0.000000000008): _ao_FOfCents must encode $0.01 exactly (not truncate to $0.008).
         AssertTlcAgreesWithBfs("""
-            org FineCents version "0.1.0" {
+            org FineCents version "0.1.0"
               msg M(id: Id, x: Float)
-              tool T { effect: read_only cost_usd: 0.01 op run() -> Int }
-              actor A keyed_by(id: Id) {
+              readonly tool T { cost_usd: 0.01 run() -> Int }
+              actor A[id: Id] {
                 state { done: Bool = false }
                 on m: M from W {
                   if m.x > 0.000000000008 {
@@ -605,33 +591,31 @@ public sealed class TlaVerificationTests
                 }
               }
               verify V {
-                bounds { Id: {"K1"} x: {1.0} run: {1} AutoDomains: {false} MaxMailboxes: {2} MaxAgentSteps: {0} }
-                world_emit W : M -> A
-                invariant Budget: always correlation_cost <= 0.009
+                bounds { Id: {"K1"} x: {1.0} run: {1} auto_domains: false max_mailboxes: 2 max_agent_steps: 0 }
+                input W: M -> A
+                invariant Budget: correlation_cost <= 0.009
               }
-            }
             """, expectedPass: false, "Budget");
 
         // 4. Utility score finer than 6 decimals (0.0000001 rounds to 0.0 at runtime via Math.Round(score, 6)): TLC must refuse.
         var utilSpec = AorgParser.Parse("""
-            org UtilRound6 version "0.1.0" {
+            org UtilRound6 version "0.1.0"
               msg M(id: Id, x: Float)
-              decision Rank(x: Float) -> Float by utility {
+              decision Rank(x: Float) -> Float utility {
                 maximize 1.0 * linear(x, 0.0..1.0)
               }
-              actor A keyed_by(id: Id) {
+              actor A[id: Id] {
                 state { hit: Bool = false }
                 on m: M from W {
-                  let r = decide Rank(m.x)
+                  let r = Rank(m.x)
                   if r == 0.0 { hit = true }
                 }
               }
               verify V {
-                bounds { Id: {"K1"} x: {0.0000001} AutoDomains: {false} MaxMailboxes: {2} MaxAgentSteps: {0} }
-                world_emit W : M -> A
-                invariant NoHit: always forall a in A: !a.hit
+                bounds { Id: {"K1"} x: {0.0000001} auto_domains: false max_mailboxes: 2 max_agent_steps: 0 }
+                input W: M -> A
+                invariant NoHit: forall a in A: !a.hit
               }
-            }
             """);
         Assert.False(OrgModelChecker.Verify(utilSpec, utilSpec.Verifications[0]).Passed);
         var utilTlc = TlcRunner.VerifyOrgSpec(utilSpec, utilSpec.Verifications[0]);
@@ -641,30 +625,29 @@ public sealed class TlaVerificationTests
     }
 
     [Theory]
-    [InlineData("when x >= 0 => \"A\"\n when x <= 5 => \"B\"", false, "ContractViolation")]
-    [InlineData("when x > 10 => \"A\"", false, "ContractViolation")]
-    [InlineData("when x < 5 => \"A\"\n when x >= 5 => \"B\"", true, "NoHit")]
+    [InlineData("x >= 0 => \"A\"\n x <= 5 => \"B\"", false, "ContractViolation")]
+    [InlineData("x > 10 => \"A\"", false, "ContractViolation")]
+    [InlineData("x < 5 => \"A\"\n x >= 5 => \"B\"", true, "NoHit")]
     public void UniqueDecisionHitPolicy_MatchesBfsOnViolationsAndValidTables(string rows, bool expectedPass, string expectedKind)
     {
         var src = $$"""
-            org UniqueTable version "0.1.0" {
+            org UniqueTable version "0.1.0"
               msg M(id: Id, x: Int)
-              decision Pick(x: Int) -> Str by table(unique) {
+              decision Pick(x: Int) -> Str unique {
                 {{rows}}
               }
-              actor A keyed_by(id: Id) {
+              actor A[id: Id] {
                 state { hit: Bool = false }
                 on m: M from W {
-                  let r = decide Pick(m.x)
+                  let r = Pick(m.x)
                   if r == "C" { hit = true }
                 }
               }
               verify V {
-                bounds { Id: {"K1"} x: {2} AutoDomains: {false} MaxMailboxes: {2} MaxAgentSteps: {0} }
-                world_emit W : M -> A
-                invariant NoHit: always forall a in A: !a.hit
+                bounds { Id: {"K1"} x: {2} auto_domains: false max_mailboxes: 2 max_agent_steps: 0 }
+                input W: M -> A
+                invariant NoHit: forall a in A: !a.hit
               }
-            }
             """;
         var spec = AorgParser.Parse(src);
         var bfs = OrgModelChecker.Verify(spec, spec.Verifications[0]);
@@ -694,26 +677,25 @@ public sealed class TlaVerificationTests
     {
         // The score is 0.2 (or -1 when the hard constraint fails); TLA+ used to emit `""` for any utility decision.
         AssertTlcAgreesWithBfs($$"""
-            org Utility version "0.1.0" {
+            org Utility version "0.1.0"
               msg Offer(id: Id, price: Int)
-              decision Rank(price: Int) -> Float by utility {
+              decision Rank(price: Int) -> Float utility {
                 require price >= 0
                 maximize 1.0 * linear(price, 0.0..100.0)
               }
-              actor A keyed_by(id: Id) {
+              actor A[id: Id] {
                 state { bad: Bool = false }
                 on m: Offer from W {
                   require m.price == 20
-                  let r = decide Rank(m.price)
+                  let r = Rank(m.price)
                   if {{condition}} { bad = true }
                 }
               }
               verify V {
-                bounds { Id: {"K1"} price: {20} MaxMailboxes: {2} MaxAgentSteps: {0} }
-                world_emit W : Offer -> A
-                invariant NeverBad: always forall a in A: !a.bad
+                bounds { Id: {"K1"} price: {20} max_mailboxes: 2 max_agent_steps: 0 }
+                input W: Offer -> A
+                invariant NeverBad: forall a in A: !a.bad
               }
-            }
             """, expectedPass, "NeverBad");
     }
 
@@ -723,24 +705,23 @@ public sealed class TlaVerificationTests
         if (!TlcRunner.IsAvailable()) return;
         // 1/3 has no exact milli-unit representation: TLC must stop and say so rather than round.
         var tlc = TlcOnly("""
-            org Third version "0.1.0" {
+            org Third version "0.1.0"
               msg Offer(id: Id, price: Int)
-              decision Rank(price: Int) -> Float by utility {
+              decision Rank(price: Int) -> Float utility {
                 maximize 1.0 * linear(price, 0..3)
               }
-              actor A keyed_by(id: Id) {
+              actor A[id: Id] {
                 state { bad: Bool = false }
                 on m: Offer from W {
-                  let r = decide Rank(m.price)
+                  let r = Rank(m.price)
                   if r > 2.0 { bad = true }
                 }
               }
               verify V {
-                bounds { Id: {"K1"} price: {1} AutoDomains: {false} MaxMailboxes: {2} MaxAgentSteps: {0} }
-                world_emit W : Offer -> A
-                invariant NeverBad: always forall a in A: !a.bad
+                bounds { Id: {"K1"} price: {1} auto_domains: false max_mailboxes: 2 max_agent_steps: 0 }
+                input W: Offer -> A
+                invariant NeverBad: forall a in A: !a.bad
               }
-            }
             """);
         Assert.False(tlc.Passed);
         Assert.Contains("utility decision Rank term 1", tlc.BackendError);
@@ -757,9 +738,9 @@ public sealed class TlaVerificationTests
         // is_empty/len on a Str used to be emitted as set operations, which TLC cannot evaluate on strings. The text
         // domain also holds strings of each compared length (here "xxx"), so `size(m.text) > 2` is reachable.
         AssertTlcAgreesWithBfs($$"""
-            org StrOps version "0.1.0" {
+            org StrOps version "0.1.0"
               msg Note(id: Id, text: Str)
-              actor A keyed_by(id: Id) {
+              actor A[id: Id] {
                 state { seen: Bool = false }
                 on m: Note from W {
                   {{guard}}
@@ -767,11 +748,10 @@ public sealed class TlaVerificationTests
                 }
               }
               verify V {
-                bounds { Id: {"K1"} text: {"", "hi"} MaxMailboxes: {2} MaxAgentSteps: {0} }
-                world_emit W : Note -> A
-                invariant Ok: always forall a in A: {{invariant}}
+                bounds { Id: {"K1"} text: {"", "hi"} max_mailboxes: 2 max_agent_steps: 0 }
+                input W: Note -> A
+                invariant Ok: forall a in A: {{invariant}}
               }
-            }
             """, expectedPass, "Ok");
     }
 
@@ -784,19 +764,18 @@ public sealed class TlaVerificationTests
         // Bool/enum/Hash bounds add values to the type's own (TLA+ used to range over the bounds only), and lengths
         // compared with size/len derive long strings, which TLA+ measures with Len.
         AssertTlcAgreesWithBfs($$"""
-            org TypedBounds version "0.1.0" {
+            org TypedBounds version "0.1.0"
               enum Tier { Basic, Gold }
               msg Post(id: Id, tier: Tier, rush: Bool, h: Hash, text: Str)
-              actor A keyed_by(id: Id) {
+              actor A[id: Id] {
                 state { bad: Bool = false }
                 on m: Post from W { if {{cond}} { bad = true } }
               }
               verify V {
-                bounds { Id: {"K1"} tier: {Basic} rush: {false} h: {"H9"} SymmetryReduction: {false} PartialOrderReduction: {false} MaxMailboxes: {2} MaxAgentSteps: {0} }
-                world_emit W : Post -> A
-                invariant NeverBad: always forall a in A: !a.bad
+                bounds { Id: {"K1"} tier: {Basic} rush: {false} h: {"H9"} symmetry_reduction: false partial_order_reduction: false max_mailboxes: 2 max_agent_steps: 0 }
+                input W: Post -> A
+                invariant NeverBad: forall a in A: !a.bad
               }
-            }
             """, expectedPass, "NeverBad", sameStateSpace: expectedPass);
     }
 
@@ -809,11 +788,11 @@ public sealed class TlaVerificationTests
     {
         // Results just inside a tight `ensures` are tried for every argument value, so the step isn't dropped.
         AssertTlcAgreesWithBfs($$"""
-            org TightExtern version "0.1.0" {
+            org TightExtern version "0.1.0"
               msg Req(id: Id, n: Int)
-              extern fn f(x: Int) -> {{ret}}
+              extern f(x: Int) -> {{ret}}
                 ensures {{ensures}}
-              actor A keyed_by(id: Id) {
+              actor A[id: Id] {
                 state { bad: Bool = false }
                 on m: Req from W {
                   let r = extern f(m.n)
@@ -821,29 +800,28 @@ public sealed class TlaVerificationTests
                 }
               }
               verify V {
-                bounds { Id: {"K1"} SymmetryReduction: {false} PartialOrderReduction: {false} MaxMailboxes: {2} MaxAgentSteps: {0} }
-                world_emit W : Req -> A
-                invariant NeverBad: always forall a in A: !a.bad
+                bounds { Id: {"K1"} symmetry_reduction: false partial_order_reduction: false max_mailboxes: 2 max_agent_steps: 0 }
+                input W: Req -> A
+                invariant NeverBad: forall a in A: !a.bad
               }
-            }
             """, expectedPass, "NeverBad", sameStateSpace: expectedPass);
     }
 
     [Theory]
-    [InlineData("extern fn classify(x: Int) -> Verdict", "let v = extern classify(m.x)", "v == Deny", false)]
-    [InlineData("tool Risk { effect: read_only op classify(x: Int) -> Verdict }", "let v = call Risk.classify(m.x)", "v == Deny", false)]
-    [InlineData("extern fn classify(x: Int) -> Hash", "let v = extern classify(m.x)", "v == \"H2\"", false)]
-    [InlineData("extern fn classify(x: Int) -> Verdict", "let v = extern classify(m.x)", "v == Deny && v == Approve", true)]
+    [InlineData("extern classify(x: Int) -> Verdict", "let v = extern classify(m.x)", "v == Deny", false)]
+    [InlineData("readonly tool Risk { classify(x: Int) -> Verdict }", "let v = call Risk.classify(m.x)", "v == Deny", false)]
+    [InlineData("extern classify(x: Int) -> Hash", "let v = extern classify(m.x)", "v == \"H2\"", false)]
+    [InlineData("extern classify(x: Int) -> Verdict", "let v = extern classify(m.x)", "v == Deny && v == Approve", true)]
     public void EnumAndHashResults_RangeOverTheTypesValues(string decl, string call, string cond, bool expectedPass)
     {
         // The checker used to try only a placeholder ("extern_ok", "Passed"/"Failed") for such results, so no branch
         // testing a real value of the type was ever explored.
         AssertTlcAgreesWithBfs($$"""
-            org EnumResult version "0.1.0" {
+            org EnumResult version "0.1.0"
               enum Verdict { Approve, Deny }
               msg Req(id: Id, x: Int)
               {{decl}}
-              actor A keyed_by(id: Id) {
+              actor A[id: Id] {
                 state { bad: Bool = false }
                 on m: Req from W {
                   {{call}}
@@ -851,11 +829,10 @@ public sealed class TlaVerificationTests
                 }
               }
               verify V {
-                bounds { Id: {"K1"} SymmetryReduction: {false} PartialOrderReduction: {false} MaxMailboxes: {2} MaxAgentSteps: {0} }
-                world_emit W : Req -> A
-                invariant NeverBad: always forall a in A: !a.bad
+                bounds { Id: {"K1"} symmetry_reduction: false partial_order_reduction: false max_mailboxes: 2 max_agent_steps: 0 }
+                input W: Req -> A
+                invariant NeverBad: forall a in A: !a.bad
               }
-            }
             """, expectedPass, "NeverBad", sameStateSpace: expectedPass);
     }
 
@@ -863,11 +840,11 @@ public sealed class TlaVerificationTests
     public void ExternWithNoResultSatisfyingEnsures_FailsClosedAsAContractViolation()
     {
         const string src = """
-            org NoResult version "0.1.0" {
+            org NoResult version "0.1.0"
               msg Req(id: Id, n: Int)
-              extern fn f(x: Int) -> Int
+              extern f(x: Int) -> Int
                 ensures result > x && result < x + 1
-              actor A keyed_by(id: Id) {
+              actor A[id: Id] {
                 state { got: Int = 0 }
                 on m: Req from W {
                   let r = extern f(m.n)
@@ -875,11 +852,10 @@ public sealed class TlaVerificationTests
                 }
               }
               verify V {
-                bounds { Id: {"K1"} MaxMailboxes: {2} MaxAgentSteps: {0} }
-                world_emit W : Req -> A
-                invariant Any: always forall a in A: a.got == a.got
+                bounds { Id: {"K1"} max_mailboxes: 2 max_agent_steps: 0 }
+                input W: Req -> A
+                invariant Any: forall a in A: a.got == a.got
               }
-            }
             """;
         var spec = AorgParser.Parse(src);
         var bfs = OrgModelChecker.Verify(spec, spec.Verifications[0]);
@@ -927,17 +903,17 @@ public sealed class TlaVerificationTests
 
     [Theory]
     [InlineData("temporal Fires: eventually forall b in B: b.fired", true, null)]
-    [InlineData("invariant NeverFired: always forall b in B: !b.fired", false, "NeverFired")]
-    [InlineData("invariant NoGreeting: always forall a in A: !a.greeted", false, "NoGreeting")]
+    [InlineData("invariant NeverFired: forall b in B: !b.fired", false, "NeverFired")]
+    [InlineData("invariant NoGreeting: forall a in A: !a.greeted", false, "NoGreeting")]
     public void ActorsKeyedByANonIdField_ReceiveTheirMessages(string property, bool expectedPass, string? name)
     {
         // A is keyed by a Str field with no explicit bound: its routing keys come from the derived payload domain, which
         // the instance domain used to miss, so messages sat unhandled and safety properties held vacuously.
         AssertTlcAgreesWithBfs($$"""
-            org StrKeyed version "0.1.0" {
+            org StrKeyed version "0.1.0"
               msg Hello(name: Str)
               msg Done(ok: Bool)
-              actor A keyed_by(name: Str) {
+              actor A[name: Str] {
                 state { greeted: Bool = false }
                 on m: Hello from W {
                   greeted = true
@@ -949,11 +925,10 @@ public sealed class TlaVerificationTests
                 on d: Done from A { fired = true }
               }
               verify V {
-                bounds { MaxMailboxes: {3} MaxAgentSteps: {0} }
-                world_emit W : Hello -> A
+                bounds { max_mailboxes: 3 max_agent_steps: 0 }
+                input W: Hello -> A
                 {{property}}
               }
-            }
             """, expectedPass, name);
     }
 
@@ -967,15 +942,14 @@ public sealed class TlaVerificationTests
         // The kernel stages an irreversible call in the outbox: a guard-blocked turn never pays for it, and a turn that
         // suspends at a later pre-commit call pays for it only once it commits after resuming.
         AssertTlcAgreesWithBfs($$"""
-            org IrreversibleCost version "0.1.0" {
+            org IrreversibleCost version "0.1.0"
               msg Req(id: Id, ok: Bool)
-              tool Pay {
-                effect: external_irreversible
-                op pay(id: Id) -> Str
+              irreversible tool Pay {
+                pay(id: Id) -> Str
                 cost_usd: 0.60
               }
-              tool Look { effect: read_only op get(id: Id) -> Str }
-              actor A keyed_by(id: Id) {
+              readonly tool Look { get(id: Id) -> Str }
+              actor A[id: Id] {
                 state { done: Bool = false }
                 reentrant on m: Req from W {
                   {{body}}
@@ -983,11 +957,10 @@ public sealed class TlaVerificationTests
                 }
               }
               verify V {
-                bounds { Id: {"K1"} ok: {{{ok}}} AutoDomains: {false} MaxMailboxes: {2} MaxAgentSteps: {0} }
-                world_emit W : Req -> A
-                invariant NoSpend: always correlation_cost <= 0.50
+                bounds { Id: {"K1"} ok: {{{ok}}} auto_domains: false max_mailboxes: 2 max_agent_steps: 0 }
+                input W: Req -> A
+                invariant NoSpend: correlation_cost <= 0.50
               }
-            }
             """, expectedPass, "NoSpend");
     }
 
@@ -996,11 +969,11 @@ public sealed class TlaVerificationTests
     {
         // While Add waits on Lookup, Mark adds "m"; the resumed Add must merge its own addition rather than overwrite the set.
         AssertTlcAgreesWithBfs("""
-            org Rebase version "0.1.0" {
+            org Rebase version "0.1.0"
               msg Add(id: Id, tag: Str)
               msg Mark(id: Id)
-              tool Lookup { effect: read_only op get(id: Id) -> Str }
-              actor A keyed_by(id: Id) {
+              readonly tool Lookup { get(id: Id) -> Str }
+              actor A[id: Id] {
                 state {
                   tags: Set<Str> = {}
                   marked: Bool = false
@@ -1015,12 +988,11 @@ public sealed class TlaVerificationTests
                 }
               }
               verify V {
-                bounds { Id: {"K1"} tag: {"a"} MaxMailboxes: {3} MaxAgentSteps: {0} MaxWorldInputsPerKey: {1} }
-                world_emit W : Add -> A
-                world_emit W : Mark -> A
-                invariant MarkKept: always forall a in A: a.marked implies "m" in a.tags
+                bounds { Id: {"K1"} tag: {"a"} max_mailboxes: 3 max_agent_steps: 0 max_world_inputs_per_key: 1 }
+                input W: Add -> A
+                input W: Mark -> A
+                invariant MarkKept: forall a in A: a.marked implies "m" in a.tags
               }
-            }
             """, expectedPass: true);
     }
 
@@ -1030,11 +1002,11 @@ public sealed class TlaVerificationTests
         // Go writes `flag = false` (already false) before waiting; Raise sets it meanwhile. RebaseState re-applies Go's
         // write, so a finished Go never leaves the flag raised. TLA+ used to skip writes that didn't change the value.
         AssertTlcAgreesWithBfs("""
-            org UnchangedWrite version "0.1.0" {
+            org UnchangedWrite version "0.1.0"
               msg Go(id: Id)
               msg Raise(id: Id)
-              tool T { effect: read_only op get(id: Id) -> Str }
-              actor A keyed_by(id: Id) {
+              readonly tool T { get(id: Id) -> Str }
+              actor A[id: Id] {
                 state { flag: Bool = false done: Bool = false }
                 reentrant on g: Go from W {
                   flag = false
@@ -1047,29 +1019,28 @@ public sealed class TlaVerificationTests
                 }
               }
               verify V {
-                bounds { Id: {"K1"} MaxMailboxes: {3} MaxAgentSteps: {0} MaxWorldInputsPerKey: {1} }
-                world_emit W : Go -> A
-                world_emit W : Raise -> A
-                invariant Lowered: always forall a in A: a.done implies !a.flag
+                bounds { Id: {"K1"} max_mailboxes: 3 max_agent_steps: 0 max_world_inputs_per_key: 1 }
+                input W: Go -> A
+                input W: Raise -> A
+                invariant Lowered: forall a in A: a.done implies !a.flag
               }
-            }
             """, expectedPass: true);
     }
 
     [Theory]
-    [InlineData("SeenCurrent: always forall a in A: a.done implies a.seen == a.cnt", false, "SeenCurrent", "")]
-    [InlineData("Bounded: always forall a in A: a.cnt <= 5", true, null, "SymmetryReduction: {false} PartialOrderReduction: {false} ")]
+    [InlineData("SeenCurrent: forall a in A: a.done implies a.seen == a.cnt", false, "SeenCurrent", "")]
+    [InlineData("Bounded: forall a in A: a.cnt <= 5", true, null, "symmetry_reduction: false partial_order_reduction: false ")]
     public void ReentrantResume_MaySuspendAgain(string invariant, bool expectedPass, string? property, string reductions)
     {
         // Go reads `cnt` after its first wait and may suspend again at its second call, letting Bump change `cnt` before
         // Go commits. The BFS checker allows that second suspension (TLA+ used to run every resumed turn to completion),
         // and identifies a turn parked with the same continuation by different paths: the state spaces match exactly.
         AssertTlcAgreesWithBfs($$"""
-            org ReYield version "0.1.0" {
+            org ReYield version "0.1.0"
               msg Go(id: Id)
               msg Bump(id: Id)
-              tool T { effect: read_only op get(id: Id) -> Str }
-              actor A keyed_by(id: Id) {
+              readonly tool T { get(id: Id) -> Str }
+              actor A[id: Id] {
                 state { cnt: Int = 0 seen: Int = 0 done: Bool = false }
                 reentrant on g: Go from W {
                   call T.get(id)
@@ -1083,12 +1054,11 @@ public sealed class TlaVerificationTests
                 }
               }
               verify V {
-                bounds { {{reductions}}Id: {"K1"} MaxMailboxes: {3} MaxAgentSteps: {0} MaxWorldInputsPerKey: {1} }
-                world_emit W : Go -> A
-                world_emit W : Bump -> A
+                bounds { {{reductions}}Id: {"K1"} max_mailboxes: 3 max_agent_steps: 0 max_world_inputs_per_key: 1 }
+                input W: Go -> A
+                input W: Bump -> A
                 invariant {{invariant}}
               }
-            }
             """, expectedPass, property, sameStateSpace: reductions.Length > 0);
     }
 
@@ -1099,11 +1069,11 @@ public sealed class TlaVerificationTests
     {
         // Ping is staged before the turn waits; it is sent only if the resumed turn commits (TLA+ used to send it on suspend).
         AssertTlcAgreesWithBfs($$"""
-            org StagedOutbox version "0.1.0" {
+            org StagedOutbox version "0.1.0"
               msg Go(id: Id, ok: Bool)
               msg Ping(id: Id)
-              tool T { effect: read_only op get(id: Id) -> Str }
-              actor A keyed_by(id: Id) {
+              readonly tool T { get(id: Id) -> Str }
+              actor A[id: Id] {
                 state { done: Bool = false }
                 reentrant on g: Go from W {
                   emit Ping(id) -> B
@@ -1112,16 +1082,15 @@ public sealed class TlaVerificationTests
                   done = true
                 }
               }
-              actor B keyed_by(id: Id) {
+              actor B[id: Id] {
                 state { got: Bool = false }
                 on p: Ping from A { got = true }
               }
               verify V {
-                bounds { Id: {"K1"} ok: {{{ok}}} AutoDomains: {false} MaxMailboxes: {3} MaxAgentSteps: {0} }
-                world_emit W : Go -> A
-                invariant NeverPinged: always forall b in B: !b.got
+                bounds { Id: {"K1"} ok: {{{ok}}} auto_domains: false max_mailboxes: 3 max_agent_steps: 0 }
+                input W: Go -> A
+                invariant NeverPinged: forall b in B: !b.got
               }
-            }
             """, expectedPass, "NeverPinged");
     }
 }

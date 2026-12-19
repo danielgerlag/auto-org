@@ -405,24 +405,19 @@ public sealed partial class IngressInboxTests
     }
 
     private const string BudgetAgentSource = """
-        org BudgetAgentOrg version "1.0.0" {
+        org BudgetAgentOrg version "1.0.0"
           msg Ask(topic: Str)
-          role Ops { sla: 1h on_timeout -> expire }
+          role Ops sla 1h timeout expire
           budget Cap {
             max_tokens_per_correlation: 10
             on_exceeded: halt
           }
-          agent Helper thread_by(topic) {
-            harness { model: tier("m"), max_turns: 2 }
-            memory_groups: []
-            tools: []
-            decisions: []
-            receives: [Ask]
-            emits: []
-            escalates_to: Ops
-            directive: "answer"
+          agent Helper[topic] {
+            model "m" turns 2
+            receives Ask
+            escalates Ops
+            "answer"
           }
-        }
         """;
 
     [Fact]
@@ -578,10 +573,10 @@ public sealed partial class IngressInboxTests
     }
 
     private const string OrleansInboxSource = """
-        org OrlInboxOrg version "1.0.0" {
+        org OrlInboxOrg version "1.0.0"
           msg Kick(id: Id, n: Int)
           msg Done(id: Id, n: Int)
-          actor Front keyed_by(id: Id) {
+          actor Front[id: Id] {
             state {
               last: Int = 0
               ordered: Int = 0
@@ -594,7 +589,6 @@ public sealed partial class IngressInboxTests
               emit Done(k.id, k.n) -> External
             }
           }
-        }
         """;
 
     [Fact]
@@ -801,7 +795,7 @@ public sealed partial class IngressInboxTests
     }
 
     private const string OrleansJudgeSpecSource = """
-        org OrleansJudgeOrg {
+        org OrleansJudgeOrg
             msg Ticket(run_id: Id, text: Str)
             msg Triaged(run_id: Id, urgent: Bool)
 
@@ -815,7 +809,7 @@ public sealed partial class IngressInboxTests
                 }
             }
 
-            actor TriageDesk keyed_by(run_id: Id) {
+            actor TriageDesk[run_id: Id] {
                 state {
                     routed: Bool = false
                     urgent: Bool = false
@@ -828,7 +822,6 @@ public sealed partial class IngressInboxTests
                     emit Triaged(t.run_id, urgent) -> External
                 }
             }
-        }
         """;
 
     private sealed class TestOrleansJudgeDriverFactory(string providerName) : IOrgModelDriverFactory
@@ -978,7 +971,7 @@ public sealed partial class IngressInboxTests
         OrgModelDriverRegistry.Register(new TestOrleansJudgeDriverFactory(providerName));
 
         const string v2Source = """
-            org OrleansJudgeOrg {
+            org OrleansJudgeOrg
                 msg Ticket(run_id: Id, text: Str)
                 msg Triaged(run_id: Id, urgent: Bool)
 
@@ -992,7 +985,7 @@ public sealed partial class IngressInboxTests
                     }
                 }
 
-                actor TriageDesk keyed_by(run_id: Id) {
+                actor TriageDesk[run_id: Id] {
                     state {
                         routed: Bool = false
                         urgent: Bool = false
@@ -1004,7 +997,6 @@ public sealed partial class IngressInboxTests
                         emit Triaged(t.run_id, urgent) -> External
                     }
                 }
-            }
             """;
 
         var dir = Path.Combine(Path.GetTempPath(), $"aorg-orleans-judge-mig-{Guid.NewGuid():N}");

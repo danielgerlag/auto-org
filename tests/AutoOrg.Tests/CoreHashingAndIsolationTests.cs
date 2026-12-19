@@ -9,10 +9,10 @@ public class CoreHashingAndIsolationTests
     private static string LawHash(string src) => OrgBundle.ComputeHashes(AorgParser.Parse(src)).LawSha256;
 
     private static string GateOrg(string thenBody, string elseBody = "", string emitTargets = "Sink", string tags = "\"a\"") => $$"""
-        org Hashing {
+        org Hashing
           msg G(id: Id, amt: Int)
           msg Out(id: Id, tags: Set<Str>)
-          actor Gate keyed_by(id: Id) {
+          actor Gate[id: Id] {
             state {
               paid: Bool = false
               tags: Set<Str> = {}
@@ -22,15 +22,14 @@ public class CoreHashingAndIsolationTests
               emit Out(g.id, { {{tags}} }) -> {{emitTargets}}
             }
           }
-          actor Sink keyed_by(id: Id) {
+          actor Sink[id: Id] {
             state { n: Int = 0 }
             on o: Out from Gate { n = n + 1 }
           }
-          actor Other keyed_by(id: Id) {
+          actor Other[id: Id] {
             state { n: Int = 0 }
             on o: Out from Gate { n = n + 1 }
           }
-        }
         """;
 
     [Fact]
@@ -48,9 +47,9 @@ public class CoreHashingAndIsolationTests
     public void LawHash_IsCultureInvariantAndStableAcrossManifestRoundTrip()
     {
         const string src = """
-            org Culture {
+            org Culture
               msg Q(id: Id, score: Float)
-              actor A keyed_by(id: Id) {
+              actor A[id: Id] {
                 state {
                   ok: Bool = false
                   w: Float = 0.65
@@ -59,7 +58,6 @@ public class CoreHashingAndIsolationTests
                   if q.score > 0.65 { ok = true }
                 }
               }
-            }
             """;
         var spec = AorgParser.Parse(src);
         var original = CultureInfo.CurrentCulture;
@@ -86,10 +84,10 @@ public class CoreHashingAndIsolationTests
     public void Kernel_EmitPayloadIsNotAliasedToLaterStateMutation()
     {
         const string src = """
-            org Alias {
+            org Alias
               msg Go(id: Id, tag: Str)
               msg Snap(id: Id, tags: Set<Str>)
-              actor A keyed_by(id: Id) {
+              actor A[id: Id] {
                 state { tags: Set<Str> = {} }
                 on g: Go from Src {
                   tags += "first"
@@ -97,11 +95,10 @@ public class CoreHashingAndIsolationTests
                   tags += g.tag
                 }
               }
-              actor B keyed_by(id: Id) {
+              actor B[id: Id] {
                 state { n: Int = 0 }
                 on s: Snap from A { n = n + 1 }
               }
-            }
             """;
         var spec = AorgParser.Parse(src);
         var actor = spec.Actors.Single(a => a.Name == "A");
@@ -166,9 +163,9 @@ public class CoreHashingAndIsolationTests
             var orgPath = Path.Combine(dir, "org.aorg");
             File.WriteAllText(orgPath, """
                 import "http://libs.example.org/lib.aorg" as l
-                org H { }
+                org H
                 """);
-            var inner = new RecordingHandler(_ => new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("lib L { }") });
+            var inner = new RecordingHandler(_ => new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("lib L") });
             using var http = new HttpClient(inner);
 
             var ex = await Assert.ThrowsAsync<FormatException>(() => RemoteSourceResolver.FetchAllForSpecAsync(orgPath, httpClient: http));

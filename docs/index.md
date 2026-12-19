@@ -65,7 +65,7 @@ Click any stage below to inspect the command, artifact, and execution path.
     <span class="home-feature-link">Install →</span>
   </a>
   <a class="home-feature-card" href="/examples">
-    <h3>6-level ladder & 12 dual-runtime apps</h3>
+    <h3>6-level ladder & 13 dual-runtime apps</h3>
     <p>Climb from a zero-LLM actor to human gates, jailed agents, fast judges, concurrency, and full dual-runtime .NET + Python applications.</p>
     <span class="home-feature-link">Explore examples →</span>
   </a>
@@ -81,7 +81,7 @@ Click any stage below to inspect the command, artifact, and execution path.
   </a>
   <a class="home-feature-card" href="/memory">
     <h3>Compartmentalized memory & compaction</h3>
-    <p>Enforce private agent scratchpads, scoped memory_groups, propose quarantine queues, Restricted taint walls, and declarative context compaction.</p>
+    <p>Enforce private agent scratchpads, scoped memory groups, propose quarantine queues, Restricted taint walls, and declarative context compaction.</p>
     <span class="home-feature-link">Memory & bindings →</span>
   </a>
   <a class="home-feature-card" href="/language">

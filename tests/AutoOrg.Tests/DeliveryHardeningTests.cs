@@ -23,14 +23,14 @@ namespace AutoOrg.Tests;
 public sealed class DeliveryHardeningTests
 {
     private const string SlowJudgeSpec = """
-        org SlowJudgeOrg version "1.0.0" {
+        org SlowJudgeOrg version "1.0.0"
           msg Work(id: Id)
           msg Done(id: Id)
           judge SlowJudge(body: Str) {
             model: decision_tier("fast")
             questions { risky: noul("risky") }
           }
-          actor Receiver keyed_by(id: Id) {
+          actor Receiver[id: Id] {
             state { commits: Int = 0 }
             on w: Work from Caller {
               let j = judge SlowJudge(w.id)
@@ -40,31 +40,30 @@ public sealed class DeliveryHardeningTests
               }
             }
           }
-        }
         """;
 
     private const string CascadeAndAgentSpec = """
-        org CascadeMetricsOrg version "1.0.0" {
+        org CascadeMetricsOrg version "1.0.0"
           msg Hop(id: Id)
           msg Ping(id: Id)
           msg Pong(id: Id)
-          role Ops { sla: 1h on_timeout -> expire }
+          role Ops sla 1h timeout expire
 
-          actor StepA keyed_by(id: Id) {
+          actor StepA[id: Id] {
             state { count: Int = 0 }
             on h: Hop from Client {
               count = count + 1
               emit Hop(h.id) -> StepB
             }
           }
-          actor StepB keyed_by(id: Id) {
+          actor StepB[id: Id] {
             state { count: Int = 0 }
             on h: Hop from StepA {
               count = count + 1
               emit Hop(h.id) -> StepC
             }
           }
-          actor StepC keyed_by(id: Id) {
+          actor StepC[id: Id] {
             state { count: Int = 0 }
             on h: Hop from StepB {
               count = count + 1
@@ -72,24 +71,20 @@ public sealed class DeliveryHardeningTests
             }
           }
           agent EchoAgent {
-            harness { model: tier("fast"), max_turns: 1 }
-            memory_groups: []
-            tools: []
-            decisions: []
-            receives: [Ping]
-            emits: [Pong -> External]
-            escalates_to: Ops
-            directive: "echo"
+            model "fast" turns 1
+            receives Ping
+            emits Pong -> External
+            escalates Ops
+            "echo"
           }
           verify CascadeBound {
             bounds {
               Id: {"k1"}
-              MaxMailboxes: {2}
+              max_mailboxes: 2
             }
-            world_emit Client: Hop -> StepA
-            invariant nonneg: always forall s in StepA: s.count >= 0
+            input Client: Hop -> StepA
+            invariant nonneg: forall s in StepA: s.count >= 0
           }
-        }
         """;
 
     private sealed class AutoApproveHandler : IRoleTaskHandler
@@ -348,13 +343,12 @@ public sealed class DeliveryHardeningTests
             var specPath = Path.Combine(tmp, "org.aorg");
             var bindingsPath = Path.Combine(tmp, "aorg.toml");
             await File.WriteAllTextAsync(specPath, """
-                org HealthzDeliveryOrg version "1.0.0" {
+                org HealthzDeliveryOrg version "1.0.0"
                   msg Ping(id: Id)
-                  actor Box keyed_by(id: Id) {
+                  actor Box[id: Id] {
                     state { n: Int = 0 }
                     on p: Ping from Client { n = n + 1 }
                   }
-                }
                 """);
             await File.WriteAllTextAsync(bindingsPath, "[actors]\nbackend = \"in_memory\"\n");
 

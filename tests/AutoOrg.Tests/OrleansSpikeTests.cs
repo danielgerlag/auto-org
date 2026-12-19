@@ -127,7 +127,7 @@ public class OrleansSpikeTests
             var afterRecovery = await grain1.InspectStateAsync();
             Assert.Empty(afterRecovery.PendingOutbox);
 
-            // 2. REAL ORLEANS REMINDER SLA `on_timeout` TEST on `RefundGateActor::T-SLA` ($250 -> Manager)
+            // 2. REAL ORLEANS REMINDER SLA `timeout` TEST on `RefundGateActor::T-SLA` ($250 -> Manager)
             var grain2 = grainFactory.GetGrain<IOrgActorGrain>("RefundGateActor::T-SLA");
             var envPay250 = new OrleansEnvelopeDto
             {
@@ -354,14 +354,14 @@ public class OrleansSpikeTests
     public async Task Issue48_G4_ActorSelfEmitAndMutualCycle_CompleteWellWithinResponseTimeout()
     {
         const string cycleSrc = """
-            org CycleOrg version "1.0.0" {
+            org CycleOrg version "1.0.0"
               msg SelfKick(id: Id)
               msg SelfNext(id: Id)
               msg CycleStart(id: Id)
               msg Ping(id: Id)
               msg Pong(id: Id)
 
-              actor LoopA keyed_by(id: Id) {
+              actor LoopA[id: Id] {
                 state {
                   self_count: Int = 0
                   cycle_count: Int = 0
@@ -382,7 +382,7 @@ public class OrleansSpikeTests
                 }
               }
 
-              actor LoopB keyed_by(id: Id) {
+              actor LoopB[id: Id] {
                 state {
                   ping_count: Int = 0
                 }
@@ -391,7 +391,6 @@ public class OrleansSpikeTests
                   emit Pong(p.id) -> LoopA
                 }
               }
-            }
             """;
 
         var spec = AorgParser.Parse(cycleSrc);
@@ -476,18 +475,17 @@ public class OrleansSpikeTests
     public async Task Issue48_G5_StrandedOutbox_IsDeliveredAfterCrashAndDeactivation_WithoutNewMessage()
     {
         const string outboxSrc = """
-            org OutboxOrg version "1.0.0" {
+            org OutboxOrg version "1.0.0"
               msg Kick(id: Id)
               msg Done(id: Id)
 
-              actor Emitter keyed_by(id: Id) {
+              actor Emitter[id: Id] {
                 state { kicked: Bool = false }
                 on k: Kick from Client {
                   kicked = true
                   emit Done(k.id) -> External
                 }
               }
-            }
             """;
 
         var spec = AorgParser.Parse(outboxSrc);
@@ -607,7 +605,7 @@ public class OrleansSpikeTests
         Action<OrleansActorRecord>? beforeWrite = null)
     {
         const string source = """
-            org Recovery version "1.0.0" {
+            org Recovery version "1.0.0"
               msg Work(id: Id)
               msg Unlock(id: Id)
               msg Lock(id: Id)
@@ -618,15 +616,14 @@ public class OrleansSpikeTests
               msg Notify(id: Id)
               msg Publish(id: Id)
               msg Done(id: Id)
-              role Owner { sla: 1h on_timeout -> expire }
-              tool Ledger {
-                effect: external_irreversible
-                op charge(id: Id) -> Str
+              role Owner sla 1h timeout expire
+              irreversible tool Ledger {
+                charge(id: Id) -> Str
               }
-              actor Producer keyed_by(id: Id) {
+              actor Producer[id: Id] {
                 on f: Forward from Client { emit Work(f.destination) -> Gate }
               }
-              actor Gate keyed_by(id: Id) {
+              actor Gate[id: Id] {
                 state {
                   ready: Bool = false
                   hits: Int = 0
@@ -648,10 +645,9 @@ public class OrleansSpikeTests
                   ready = true
                   hits = i.amount + 1
                 }
-                on a: Arm from Client { schedule_timer pulse after 80ms }
+                on a: Arm from Client { timer pulse after 80ms }
                 on timer pulse { hits = hits + 1 }
               }
-            }
             """;
         var bundle = OrgBundle.Build(AorgParser.Parse(source), source);
         await using var engine = new OrgFabricEngine(bundle, ProofPolicy.UnsafeUnverified,
@@ -899,15 +895,14 @@ public class OrleansSpikeTests
     public async Task Issue48_ReentrantConcurrentReceives_WithDelayedStorage_DoNotOverwriteStateOrProcessedIds()
     {
         const string src = """
-            org ReentrantWriteOrg version "1.0.0" {
+            org ReentrantWriteOrg version "1.0.0"
               msg Inc(id: Id)
-              reentrant actor Counter keyed_by(id: Id) {
+              reentrant actor Counter[id: Id] {
                 state { count: Int = 0 }
                 on m: Inc from Client {
                   count = count + 1
                 }
               }
-            }
             """;
         var spec = AorgParser.Parse(src);
         var bundle = OrgBundle.Build(spec, src, new ProofAttestation("dev_bfs", true, 1, 1, [], "test"));
@@ -970,17 +965,16 @@ public class OrleansSpikeTests
     public async Task Issue48_ReminderRegisteredBeforeWrite_AndFailedWriteDoesNotDispatchOutbox()
     {
         const string src = """
-            org CrashBoundaryOrg version "1.0.0" {
+            org CrashBoundaryOrg version "1.0.0"
               msg Kick(id: Id)
               msg Done(id: Id)
-              actor Emitter keyed_by(id: Id) {
+              actor Emitter[id: Id] {
                 state { count: Int = 0 }
                 on k: Kick from Client {
                   count = count + 1
                   emit Done(k.id) -> External
                 }
               }
-            }
             """;
         var spec = AorgParser.Parse(src);
         var bundle = OrgBundle.Build(spec, src, new ProofAttestation("dev_bfs", true, 1, 1, [], "test"));
@@ -1071,16 +1065,15 @@ public class OrleansSpikeTests
     public async Task OrleansOutbox_TransientFailuresAreRetriedThenDeadLetteredForInspection()
     {
         const string src = """
-            org OutboxDeadLetterOrg version "1.0.0" {
+            org OutboxDeadLetterOrg version "1.0.0"
               msg Kick(id: Id)
               msg Unrelated(id: Id)
               msg Done(id: Id)
               msg UnrelatedDone(id: Id)
-              tool Ledger {
-                effect: external_irreversible
-                op charge(id: Id) -> Str
+              irreversible tool Ledger {
+                charge(id: Id) -> Str
               }
-              actor Emitter keyed_by(id: Id) {
+              actor Emitter[id: Id] {
                 state { kicked: Bool = false }
                 on k: Kick from Client {
                   kicked = true
@@ -1091,7 +1084,6 @@ public class OrleansSpikeTests
                   emit UnrelatedDone(u.id) -> External
                 }
               }
-            }
             """;
         var spec = AorgParser.Parse(src);
         var bundle = OrgBundle.Build(spec, src, new ProofAttestation("dev_bfs", true, 1, 1, [], "test"));
@@ -1167,11 +1159,11 @@ public class OrleansSpikeTests
     public void Issue48_OrleansIngressExecutor_CanReachStatefulActor_CoversTransitiveCascades()
     {
         const string src = """
-            org ReachOrg version "1.0.0" {
+            org ReachOrg version "1.0.0"
               msg Kick(id: Id)
               msg Step(id: Id)
               msg Done(id: Id)
-              role Ops { sla: 1h on_timeout -> expire }
+              role Ops sla 1h timeout expire
 
               stateless actor StatelessToStateful {
                 on k: Kick from Client { emit Step(k.id) -> StatefulSink }
@@ -1181,7 +1173,7 @@ public class OrleansSpikeTests
                 on k: Kick from Client { emit Done(k.id) -> External }
               }
 
-              actor StatefulSink keyed_by(id: Id) {
+              actor StatefulSink[id: Id] {
                 state { count: Int = 0 }
                 on s: Step from StatelessToStateful {
                   count = count + 1
@@ -1194,25 +1186,20 @@ public class OrleansSpikeTests
               }
 
               agent AgentToStateful {
-                harness { model: tier("m"), max_turns: 2 }
-                tools: []
-                decisions: []
-                receives: [Kick]
-                emits: [Step -> StatefulSink]
-                escalates_to: Ops
-                directive: "forward"
+                model "m" turns 2
+                receives Kick
+                emits Step -> StatefulSink
+                escalates Ops
+                "forward"
               }
 
               agent AgentToStatelessOnly {
-                harness { model: tier("m"), max_turns: 2 }
-                tools: []
-                decisions: []
-                receives: [Kick]
-                emits: [Kick -> StatelessOnly]
-                escalates_to: Ops
-                directive: "forward"
+                model "m" turns 2
+                receives Kick
+                emits Kick -> StatelessOnly
+                escalates Ops
+                "forward"
               }
-            }
             """;
         var spec = AorgParser.Parse(src);
 

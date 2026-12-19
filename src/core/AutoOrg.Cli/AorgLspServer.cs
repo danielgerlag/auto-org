@@ -26,15 +26,20 @@ public sealed class AorgLspServer(Stream input, Stream output)
 
     private static readonly string[] Keywords =
     [
-        "org", "lib", "import", "version", "enum", "msg", "tool", "effect", "op",
-        "memory", "memory_group", "classification", "judge", "noul", "choice", "score",
-        "decision", "by", "table", "utility", "protocol", "when", "tunable",
-        "role", "role_task", "prompt", "response", "optional", "authorizes", "sla", "on_timeout", "expire", "escalate",
-        "agent", "thread_by", "harness", "private_memory", "memory_groups", "tools", "decisions",
-        "receives", "emits", "escalates_to", "directive", "skills", "skill",
-        "actor", "keyed_by", "state", "on", "timeout", "from", "require", "stash_until",
-        "let", "decide", "call", "emit", "append", "curate", "assign", "on_hash",
-        "policy", "deny", "extern", "fn", "ensures", "verify", "bounds", "world_emit", "fair", "optional", "invariant", "temporal", "always", "forall", "implies",
+        "org", "lib", "import", "as", "version", "enum", "msg", "tool", "pure", "readonly", "sandboxed", "irreversible", "cost_usd",
+        "memory", "group", "read", "write", "propose", "classification", "judge", "noul", "choice", "score",
+        "decision", "first", "unique", "collect", "utility", "protocol", "when", "tunable",
+        "role", "task", "approval", "prompt", "response", "optional", "authorizes", "sla", "timeout", "expire", "escalate",
+        "agent", "model", "turns", "tokens", "private_memory", "tools", "decisions",
+        "receives", "emits", "escalates", "skills", "skill",
+        "actor", "state", "action", "do", "on", "from", "require", "stash_until", "stateless", "reentrant",
+        "if", "else", "match", "let", "call", "emit", "append", "curate", "assign", "on_hash",
+        "timer", "reminder", "cancel", "after", "every",
+        "policy", "deny", "extern", "ensures", "verify", "bounds", "input", "fair", "invariant", "temporal", "forall", "implies",
+        "for", "effect", "by", "conservation", "same", "key", "in", "subset_of",
+        "max_mailboxes", "max_agent_steps", "max_repeat_ticks", "max_suspended_turns", "max_states", "max_world_inputs_per_key",
+        "max_agent_emits_per_activation", "agent_step_cost_usd", "agent_step_tokens", "agent_key_pinning", "auto_domains",
+        "fail_on_vacuity", "fair_delivery_per_key", "symmetry_reduction", "partial_order_reduction",
         "at_most_once", "approved_by", "effect_hash",
         "whenever", "eventually", "within", "steps", "decreases", "under", "fair_delivery", "must_be_preceded_by", "matching",
         "learn", "targets", "evaluator", "frozen", "metric", "step_size", "require_approval"
@@ -100,6 +105,7 @@ public sealed class AorgLspServer(Stream input, Stream output)
                                 definitionProvider = true,
                                 hoverProvider = true,
                                 documentSymbolProvider = true,
+                                documentFormattingProvider = true,
                                 completionProvider = new { triggerCharacters = new[] { ".", ":" } }
                             },
                             serverInfo = new { name = "aorg-lsp", version = CliTheme.Version }
@@ -179,6 +185,12 @@ public sealed class AorgLspServer(Stream input, Stream output)
                             var uri = pEl.GetProperty("textDocument").GetProperty("uri").GetString() ?? "";
                             var result = HandleDocumentSymbols(uri);
                             await SendResponseAsync(idCopy.Value, result, ct).ConfigureAwait(false);
+                            break;
+                        }
+                        case "textDocument/formatting" when hasParams && idCopy is not null:
+                        {
+                            var uri = pEl.GetProperty("textDocument").GetProperty("uri").GetString() ?? "";
+                            await SendResponseAsync(idCopy.Value, HandleFormatting(uri), ct).ConfigureAwait(false);
                             break;
                         }
                         case "textDocument/completion" when hasParams && idCopy is not null:
@@ -464,12 +476,7 @@ public sealed class AorgLspServer(Stream input, Stream output)
             var callMatch = Regex.Match(raw, @"\bcall\s+([A-Za-z_][A-Za-z0-9_]*)\.([A-Za-z_][A-Za-z0-9_]*)\s*\(");
             if (callMatch.Success && toolEffects.TryGetValue(callMatch.Groups[1].Value, out var eff))
             {
-                var effName = eff switch
-                {
-                    EffectKind.ExternalIrreversible => "external_irreversible",
-                    EffectKind.ReadOnly => "read_only",
-                    _ => eff.ToString().ToLowerInvariant()
-                };
+                var effName = McpAorgGenerator.FormatEffect(eff);
                 var icon = eff == EffectKind.ExternalIrreversible ? "⚡" : eff == EffectKind.ReadOnly ? "◎" : "◈";
                 hints.Add(new { line = i, character = raw.Length, label = $"  {icon} {effName}", tooltip = $"Tool {callMatch.Groups[1].Value} declared effect: {effName}" });
                 continue;
@@ -541,6 +548,18 @@ public sealed class AorgLspServer(Stream input, Stream output)
         }).ToArray();
     }
 
+    private object[] HandleFormatting(string uri)
+    {
+        if (!_docs.TryGetValue(uri, out var doc)) return [];
+        string formatted;
+        try { formatted = AorgFormatter.Format(doc.Text); }
+        catch (FormatException) { return []; } // incomplete edit; diagnostics already published
+        if (formatted == doc.Text) return [];
+        var start = new { line = 0, character = 0 };
+        var end = new { line = doc.Text.Count(c => c == '\n'), character = doc.Text.Length - doc.Text.LastIndexOf('\n') - 1 };
+        return [new { range = new { start, end }, newText = formatted }];
+    }
+
     private object HandleCompletion(string uri)
     {
         var items = new List<object>();
@@ -565,7 +584,16 @@ public sealed class AorgLspServer(Stream input, Stream output)
         }
 
         foreach (var en in spec.Enums)
-            Add("enum", en.Name, "enum", $"```aorg\nenum {en.Name} {{ {string.Join(", ", en.Values)} }}\n```");
+        {
+            var hover = $"```aorg\nenum {en.Name} {{ {string.Join(", ", en.Values)} }}\n```";
+            var resultOf = spec.Decisions.FirstOrDefault(d => d.Name + "Result" == en.Name && d.ReturnType == en.Name);
+            if (resultOf is not null && FindDeclarationPosition(lines, "enum", en.Name) == (0, 0))
+            {
+                var (line, col) = FindDeclarationPosition(lines, "decision", resultOf.Name);
+                list.Add(new(en.Name, "enum", line, col, col + resultOf.Name.Length, hover));
+            }
+            else Add("enum", en.Name, "enum", hover);
+        }
 
         foreach (var m in spec.Messages)
         {
@@ -575,17 +603,17 @@ public sealed class AorgLspServer(Stream input, Stream output)
 
         foreach (var t in spec.Tools)
         {
-            var ops = string.Join("\n  ", t.OpDecls.Select(o => $"op {o.Name}({string.Join(", ", o.Params.Select(p => $"{p.Name}: {p.TypeName}"))}) -> {o.ReturnType}"));
-            Add("tool", t.Name, "tool", $"```aorg\ntool {t.Name} // effect: {t.Effect}\n  {ops}\n```");
+            var ops = string.Join("\n  ", t.OpDecls.Select(o => $"{o.Name}({string.Join(", ", o.Params.Select(p => $"{p.Name}: {p.TypeName}"))}) -> {o.ReturnType}"));
+            Add("tool", t.Name, "tool", $"```aorg\n{McpAorgGenerator.FormatEffect(t.Effect)} tool {t.Name} {{\n  {ops}\n}}\n```");
         }
 
         foreach (var mem in spec.Memories)
-            Add("memory", mem.Name, "memory", $"```aorg\nmemory {mem.Name} : {mem.Kind} {{ classification: {mem.Classification} }}\n```");
+            Add("memory", mem.Name, "memory", $"```aorg\nmemory {mem.Name}: {mem.Kind.ToString().ToLowerInvariant()} {mem.Classification}\n```");
 
         foreach (var mg in spec.MemoryGroups)
         {
-            var grants = string.Join(", ", mg.Grants.Select(g => $"{g.Key}: {string.Join(" | ", g.Value)}"));
-            Add("memory_group", mg.Name, "memory_group", $"```aorg\nmemory_group {mg.Name} {{ {grants} }}\n```");
+            var grants = string.Join("\n  ", mg.Grants.Select(g => $"{g.Key}: {string.Join(" | ", g.Value)}"));
+            Add("group", mg.Name, "group", $"```aorg\ngroup {mg.Name} {{\n  {grants}\n}}\n```");
         }
 
         foreach (var j in spec.Judges)
@@ -594,32 +622,50 @@ public sealed class AorgLspServer(Stream input, Stream output)
         foreach (var d in spec.Decisions)
         {
             var ps = string.Join(", ", d.Params.Select(p => $"{p.Name}: {p.TypeName}"));
-            Add("decision", d.Name, "decision", $"```aorg\ndecision {d.Name}({ps}) -> {d.ReturnType} by {d.HitPolicy}\n```");
+            var policy = d.Protocol is null ? d.HitPolicy : $"protocol({d.Protocol.ProtocolKind})";
+            Add("decision", d.Name, "decision", $"```aorg\ndecision {d.Name}({ps}) -> {d.ReturnType} {policy}\n```");
         }
 
         foreach (var r in spec.Roles)
-            Add("role", r.Name, "role", $"```aorg\nrole {r.Name} {{ sla: {r.SlaDuration ?? "none"}, on_timeout -> {r.TimeoutAction} }}\n```");
+        {
+            var timeout = r.EscalateTarget is null ? r.TimeoutAction : $"escalate({r.EscalateTarget})";
+            var sla = r.SlaDuration is null ? "" : $" sla {r.SlaDuration} timeout {timeout}";
+            Add("role", r.Name, "role", $"```aorg\nrole {r.Name}{sla}\n```");
+        }
+
+        foreach (var task in spec.RoleTaskDecls)
+        {
+            var span = AorgSourceMap.Get(task);
+            var kind = span is { File: null } && lines[span.Line - 1].AsSpan(span.Column - 1).StartsWith("approval") ? "approval" : "task";
+            var ps = string.Join(", ", task.Params.Select(p => $"{p.Name}: {p.TypeName}"));
+            var fields = string.Join(", ", task.ResponseFields.Select(f => $"{f.Name}: {f.TypeName}"));
+            Add(kind, task.Name, kind, $"```aorg\n{kind} {task.Name}({ps})\n// response: {fields}\n```");
+        }
 
         foreach (var ag in spec.Agents)
         {
-            var summary = $"```aorg\nagent {ag.Name} // tier={ag.ModelTier}, max_turns={ag.MaxTurns}\n// tools: [{string.Join(", ", ag.Tools.Select(t => t.ToolName))}]\n// emits: [{string.Join(", ", ag.Emits.Select(e => $"{e.MsgType}->{string.Join("|", e.Targets)}"))}]\n```";
+            var thread = ag.ThreadByField is null ? "" : $"[{ag.ThreadByField}]";
+            var tokens = ag.MaxTokens is null ? "" : $" tokens {ag.MaxTokens}";
+            var tools = ag.Tools.Count == 0 ? "" : $"\n  tools {string.Join(", ", ag.Tools.Select(t => t.AllowedOps is null ? t.ToolName : $"{t.ToolName}({string.Join(", ", t.AllowedOps)})"))}";
+            var emits = ag.Emits.Count == 0 ? "" : $"\n  emits {string.Join(", ", ag.Emits.Select(e => $"{e.MsgType} -> {string.Join(" | ", e.Targets)}"))}";
+            var summary = $"```aorg\nagent {ag.Name}{thread} {{\n  model \"{ag.ModelTier}\" turns {ag.MaxTurns}{tokens}{tools}{emits}\n  escalates {ag.EscalatesToRole}\n}}\n```";
             Add("agent", ag.Name, "agent", summary);
         }
 
         foreach (var ac in spec.Actors)
         {
-            var keyNote = ac.KeyBy is not null ? $" keyed_by({ac.KeyBy.Name}: {ac.KeyBy.TypeName})" : "";
+            var keyNote = ac.KeyBy is not null ? $"[{ac.KeyBy.Name}: {ac.KeyBy.TypeName}]" : "";
             var summary = $"```aorg\nactor {ac.Name}{keyNote}\n// state fields: {ac.StateFields.Count}, handlers: {ac.Handlers.Count}\n```";
             Add("actor", ac.Name, "actor", summary);
         }
 
         foreach (var sk in spec.SkillDecls)
-            Add("skill", sk.Name, "skill", $"```aorg\nskill {sk.Name} from \"{sk.SourcePath}\"\n```");
+            Add("skill", sk.Name, "skill", $"```aorg\nskill {sk.Name} {{ source: \"{sk.SourcePath}\" }}\n```");
 
         foreach (var ex in spec.ExternFunctions)
         {
             var ps = string.Join(", ", ex.Params.Select(p => $"{p.Name}: {p.TypeName}"));
-            Add("fn", ex.Name, "extern fn", $"```aorg\nextern fn {ex.Name}({ps}) -> {ex.ReturnType}\n```");
+            Add("extern", ex.Name, "extern", $"```aorg\nextern {ex.Name}({ps}) -> {ex.ReturnType}\n```");
         }
 
         foreach (var ln in spec.LearnLoops)
@@ -678,8 +724,8 @@ public sealed class AorgLspServer(Stream input, Stream output)
         "msg" => 23,
         "tool" => 11,
         "memory" => 13,
-        "memory_group" => 3,
-        "judge" or "decision" or "extern fn" => 12,
+        "group" => 3,
+        "judge" or "decision" or "extern" or "task" or "approval" => 12,
         "role" => 8,
         "agent" or "actor" => 5,
         _ => 14
@@ -689,7 +735,7 @@ public sealed class AorgLspServer(Stream input, Stream output)
     {
         "msg" or "enum" => 22,
         "tool" => 8,
-        "judge" or "decision" or "extern fn" => 3,
+        "judge" or "decision" or "extern" or "task" or "approval" => 3,
         "agent" or "actor" => 7,
         _ => 6
     };
@@ -717,9 +763,9 @@ public sealed class AorgLspServer(Stream input, Stream output)
 
         if (rep.FailureKind == "StateLimitExceeded")
         {
-            // The editor caps every run at EditorMaxStates, even when the spec's `MaxStates` bound allows more.
+            // The editor caps every run at EditorMaxStates, even when the spec's `max_states` bound allows more.
             var declared = verify.Bounds.TryGetValue("MaxStates", out var ms) && ms.Count > 0 ? Convert.ToInt32(ms[0], System.Globalization.CultureInfo.InvariantCulture) : EditorMaxStates;
-            var truncated = declared > EditorMaxStates ? $" The editor run was truncated at {EditorMaxStates} states; the spec allows MaxStates {declared}." : "";
+            var truncated = declared > EditorMaxStates ? $" The editor run was truncated at {EditorMaxStates} states; the spec allows max_states: {declared}." : "";
             var command = spec.Verifications.Any(v => v.ConservationClaims.Count > 0)
                 ? "aorg verify <spec.aorg> --backend induction" : "aorg verify";
             result.Add(Diag(verifyRange!, 2, "AORG_VERIFY_LIMIT",

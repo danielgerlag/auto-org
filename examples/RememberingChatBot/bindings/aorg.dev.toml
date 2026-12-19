@@ -37,7 +37,7 @@ path = "../data/chat-transcript.jsonl"
 backend = "json_kv"
 path = "../data/private/chat-agent-notes.json"
 
-# --- Persistent Conversation Threads (`agent ChatAgent thread_by(session_id)`) ---
+# --- Persistent Conversation Threads (`agent ChatAgent[session_id]`) ---
 
 [threads]
 backend = "json_dir"

@@ -1,36 +1,36 @@
 # MemoryCompartments — Private, Shared & Concrete Memory Bindings
 
-A runnable `.NET 10` example showing how `.aorg` declares **private memory**, **overlapping shared `memory_group` compartments**, and **4 distinct storage modalities (`kv`, `artifact`, `semantic`, `log`)**, and binds them declaratively via `bindings/aorg.dev.toml` to real concrete backends (disk JSON KV, SHA-256 content-addressed artifacts, live Microsoft Foundry `text-embedding-3-small` vectors, and a SHA-256 hash-chained JSONL audit log).
+A runnable `.NET 10` example showing how `.aorg` declares **private memory**, **overlapping shared `group` compartments**, and **4 distinct storage modalities (`kv`, `artifact`, `semantic`, `log`)**, and binds them declaratively via `bindings/aorg.dev.toml` to real concrete backends (disk JSON KV, SHA-256 content-addressed artifacts, live Microsoft Foundry `text-embedding-3-small` vectors, and a SHA-256 hash-chained JSONL audit log).
 
 ## Memory Topology (`memory-demo.aorg`)
 
 ```aorg
-memory ServiceCatalog    : kv       { classification: Internal }
-memory RunbookArtifacts  : artifact { classification: Internal }
-memory IncidentKnowledge : semantic { classification: Internal }
-memory ThreatIntelVault  : semantic { classification: Restricted }
-memory IncidentAuditLog  : log      { classification: Confidential }
+memory ServiceCatalog: kv Internal
+memory RunbookArtifacts: artifact Internal
+memory IncidentKnowledge: semantic Internal
+memory ThreatIntelVault: semantic Restricted
+memory IncidentAuditLog: log Confidential
 
-memory_group OpsShared {
+group OpsShared {
   ServiceCatalog: read | write
   RunbookArtifacts: read
   IncidentKnowledge: read | propose    // Staged in quarantine until curated!
 }
 
-memory_group SecurityCompartment {
+group SecurityCompartment {
   ThreatIntelVault: read | write       // Exclusive to SecurityAgent
 }
 
 agent TriageAgent {
   private_memory { triage_notes: kv }  // Invisible to SecurityAgent!
-  memory_groups: [OpsShared]
-  ...
+  memory OpsShared
+  // ...
 }
 
 agent SecurityAgent {
   private_memory { threat_scratch: kv } // Invisible to TriageAgent!
-  memory_groups: [OpsShared(read), SecurityCompartment]
-  ...
+  memory OpsShared(read), SecurityCompartment
+  // ...
 }
 ```
 

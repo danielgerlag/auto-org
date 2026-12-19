@@ -15,7 +15,7 @@ End-to-end example demonstrating first-class `.aorg` `File` and `List<File>` att
 msg ReviewRequest(case_id: Id, document: File, attachments: List<File>)
 msg ReviewCompleted(case_id: Id, document_sha: Hash, summary: Str, report: File)
 
-actor IntakeActor keyed_by(case_id: Id) {
+actor IntakeActor[case_id: Id] {
   state { doc_sha: Hash = "" attachment_count: Int = 0 completed: Bool = false }
 
   on req: ReviewRequest from External {

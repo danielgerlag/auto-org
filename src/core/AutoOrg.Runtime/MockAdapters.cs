@@ -57,7 +57,7 @@ internal sealed class FixedOrgSpecSource(OrgSpec spec) : IOrgSpecSource
 }
 
 /// <summary>
-/// Domain-agnostic mock dispatcher for `.aorg` `extern fn ... ensures` hooks (`--mock-tools`).
+/// Domain-agnostic mock dispatcher for `.aorg` `extern ... ensures` hooks (`--mock-tools`).
 /// Picks a deterministic candidate value from `verify.bounds` or scalar defaults that satisfies `ensures`.
 /// Declarations and bounds are read from the spec source on every invocation, so in-place bundle
 /// upgrades that change `ensures` or `verify.bounds` take effect immediately.

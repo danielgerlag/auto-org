@@ -154,4 +154,4 @@ This creates:
 - **[Language Basics](/language-tutorial):** Write your first `.aorg` organization.
 - **[Verification Walkthrough](/verification-walkthrough):** Run static checks, SMT proofs, and bounded model checking.
 - **[Running with `aorg-server`](/server-tutorial):** Start a verified spec as an HTTP service and test human approvals in Mission Control.
-- **[Progressive Examples](/examples):** Clone the repo and try the 6-level learning curve and 12 dual-runtime apps.
+- **[Progressive Examples](/examples):** Clone the repo and try the 6-level learning curve and 13 dual-runtime apps.

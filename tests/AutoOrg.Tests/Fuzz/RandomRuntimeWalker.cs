@@ -13,7 +13,7 @@ public sealed record RandomWalkViolation(string Property, IReadOnlyList<string> 
 /// <summary>
 /// False-pass oracle: random concrete executions of a spec on <see cref="OrgStepKernel"/>, with payloads, judge
 /// outputs and extern/tool results drawn independently of <see cref="ValueDomains"/> (small and large numbers, the
-/// spec's own literals and their neighbours, strings of many lengths; under `AutoDomains: {false}` explicitly bounded
+/// spec's own literals and their neighbours, strings of many lengths; under `auto_domains: false` explicitly bounded
 /// payload fields take only their listed values). It only takes steps the verified scope allows
 /// (world inputs per key, mailbox size, `Id` universes, extern/tool bounds and `ensures`, tunables at the envelope points
 /// the checkers sweep, `MaxSuspendedTurns`), so if the BFS checker passed a spec, no walk may break one of
@@ -44,7 +44,7 @@ public static class RandomRuntimeWalker
         public int MaxMailbox { get; }
         public int MaxSuspendedTurns { get; }
         public int MaxWorldPerKey { get; }
-        /// <summary>`AutoDomains: {false}`: explicitly bounded fields only claim their listed values.</summary>
+        /// <summary>`auto_domains: false`: explicitly bounded fields only claim their listed values.</summary>
         public bool BoundsOnly { get; }
         public List<double> NumPool { get; } = [];
         public List<string> StrPool { get; } = [];

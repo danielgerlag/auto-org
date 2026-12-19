@@ -1,47 +1,52 @@
-org SenderContracts version "1.0.0" {
+org SenderContracts version "1.0.0"
 
-  msg RefundRequested(order_id: Id, amount_usd: Int)
-  msg RefundApproved(order_id: Id, amount_usd: Int)
+msg RefundRequested(order_id: Id, amount_usd: Int)
+msg RefundApproved(order_id: Id, amount_usd: Int)
 
-  // Checks the policy limit in its guard.
-  actor Intake keyed_by(order_id: Id) {
-    state { seen: Bool = false }
-    on r: RefundRequested from Customer {
-      require !seen && r.amount_usd > 0 && r.amount_usd <= 500
-      seen = true
-      emit RefundApproved(order_id, r.amount_usd) -> CheckedRefunds
-    }
+// Checks the policy limit in its guard.
+actor Intake[order_id: Id] {
+  state { seen = false }
+  on r: RefundRequested from Customer {
+    require !seen && r.amount_usd > 0 && r.amount_usd <= 500
+    seen = true
+    emit RefundApproved(order_id, r.amount_usd) -> CheckedRefunds
+  }
+}
+
+// Enforces the same limit through remaining credit, which starts at 500 and only shrinks.
+actor CreditDesk[order_id: Id] {
+  state { credit_usd = 500 }
+  on r: RefundRequested from Customer {
+    require r.amount_usd > 0 && r.amount_usd <= credit_usd
+    credit_usd = credit_usd - r.amount_usd
+    emit RefundApproved(order_id, r.amount_usd) -> CreditRefunds
+  }
+}
+
+actor CheckedRefunds[order_id: Id] {
+  state { last_usd = 0 }
+  on m: RefundApproved from Intake { last_usd = m.amount_usd }
+}
+
+actor CreditRefunds[order_id: Id] {
+  state { last_usd = 0 }
+  on m: RefundApproved from CreditDesk { last_usd = m.amount_usd }
+}
+
+verify RefundLimits {
+  bounds {
+    Id: {"ORD-1"}
+    amount_usd: {100, 500}
+    max_mailboxes: 2
+  }
+  input Customer: RefundRequested -> Intake
+  input Customer: RefundRequested -> CreditDesk
+
+  for CheckedRefunds {
+    invariant CheckedWithinLimit: last_usd >= 0 && last_usd <= 500
   }
 
-  // Enforces the same limit through remaining credit, which starts at 500 and only shrinks.
-  actor CreditDesk keyed_by(order_id: Id) {
-    state { credit_usd: Int = 500 }
-    on r: RefundRequested from Customer {
-      require r.amount_usd > 0 && r.amount_usd <= credit_usd
-      credit_usd = credit_usd - r.amount_usd
-      emit RefundApproved(order_id, r.amount_usd) -> CreditRefunds
-    }
-  }
-
-  actor CheckedRefunds keyed_by(order_id: Id) {
-    state { last_usd: Int = 0 }
-    on m: RefundApproved from Intake { last_usd = m.amount_usd }
-  }
-
-  actor CreditRefunds keyed_by(order_id: Id) {
-    state { last_usd: Int = 0 }
-    on m: RefundApproved from CreditDesk { last_usd = m.amount_usd }
-  }
-
-  verify RefundLimits {
-    bounds {
-      Id: {"ORD-1"}
-      amount_usd: {100, 500}
-      MaxMailboxes: {2}
-    }
-    world_emit Customer : RefundRequested -> Intake
-    world_emit Customer : RefundRequested -> CreditDesk
-    invariant CheckedWithinLimit: always forall c in CheckedRefunds: c.last_usd >= 0 && c.last_usd <= 500
-    invariant CreditWithinLimit: always forall c in CreditRefunds: c.last_usd >= 0 && c.last_usd <= 500
+  for CreditRefunds {
+    invariant CreditWithinLimit: last_usd >= 0 && last_usd <= 500
   }
 }

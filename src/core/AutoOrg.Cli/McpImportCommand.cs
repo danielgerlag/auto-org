@@ -57,10 +57,10 @@ public static class McpImportCommand
         "    --name <ToolName>           Base PascalCase tool name (default: derived from server/tool name)\n" +
         "    --lib-name <LibName>        Override `lib <LibName>` name (default: `<ToolName>Tools`)\n" +
         "    --version <semver>          Library version string (default: `1.0.0`)\n" +
-        "    --snippet                   Emit bare `tool { ... }` blocks instead of wrapping in `lib { ... }`\n" +
+        "    --snippet                   Emit tool declarations without a `lib` header\n" +
         "    --single                    Emit a single `tool <Name>` block instead of splitting by MCP annotations\n" +
-        "    --effect <class>            Force all ops to one effect class (pure|read_only|sandboxed_mutating|external_irreversible)\n" +
-        "    --default-effect <class>    Effect for unannotated ops (default: sandboxed_mutating)\n" +
+        "    --effect <class>            Force all ops to one effect class (pure|readonly|sandboxed|irreversible)\n" +
+        "    --default-effect <class>    Effect for unannotated ops (default: sandboxed)\n" +
         "    --include <pat,...>         Include only MCP tools matching exact name or `*` glob (repeatable)\n" +
         "    --exclude <pat,...>         Exclude MCP tools matching exact name or `*` glob (repeatable)\n" +
         "    -o, --out <file.aorg>       Write generated `.aorg` output to a file (default: stdout)\n" +
@@ -174,12 +174,12 @@ public static class McpImportCommand
                     break;
                 case "--effect":
                     if (!TryParseEffect(NextVal(tok)!, out var fe))
-                        return Fail(stderr, "Invalid --effect. Expected one of: pure, read_only, sandboxed_mutating, external_irreversible.");
+                        return Fail(stderr, "Invalid --effect. Expected one of: pure, readonly, sandboxed, irreversible.");
                     forcedEffect = fe;
                     break;
                 case "--default-effect":
                     if (!TryParseEffect(NextVal(tok)!, out var de))
-                        return Fail(stderr, "Invalid --default-effect. Expected one of: pure, read_only, sandboxed_mutating, external_irreversible.");
+                        return Fail(stderr, "Invalid --default-effect. Expected one of: pure, readonly, sandboxed, irreversible.");
                     defaultEffect = de;
                     break;
                 case "--header":
@@ -530,9 +530,9 @@ public static class McpImportCommand
         switch (raw.Trim().ToLowerInvariant())
         {
             case "pure": effect = EffectKind.Pure; return true;
-            case "read_only": effect = EffectKind.ReadOnly; return true;
-            case "sandboxed_mutating": effect = EffectKind.SandboxedMutating; return true;
-            case "external_irreversible": effect = EffectKind.ExternalIrreversible; return true;
+            case "readonly" or "read_only": effect = EffectKind.ReadOnly; return true;
+            case "sandboxed" or "sandboxed_mutating": effect = EffectKind.SandboxedMutating; return true;
+            case "irreversible" or "external_irreversible": effect = EffectKind.ExternalIrreversible; return true;
             default: effect = EffectKind.SandboxedMutating; return false;
         }
     }
@@ -627,13 +627,14 @@ public static class McpAorgGenerator
 {
     private static readonly HashSet<string> ReservedKeywords = new(StringComparer.Ordinal)
     {
-        "actor", "agent", "always", "append", "as", "budget", "by", "call", "curate", "decide",
+        "action", "actor", "agent", "append", "approval", "as", "budget", "by", "call", "cancel", "curate",
         "decision", "decreases", "deny", "domain", "drop", "effect", "else", "emit", "ensures",
-        "enum", "escalate", "eventually", "extern", "fair_delivery", "false", "fn", "forall",
-        "from", "if", "implies", "import", "in", "init", "invariant", "judge", "keyed_by",
-        "learn", "let", "lib", "map", "matching", "memory", "memory_group", "migrate", "msg",
-        "must_be_preceded_by", "on", "on_hash", "op", "ops", "org", "policy", "propose",
-        "require", "assign", "return", "role", "role_task", "skill", "stash_until", "state",
+        "enum", "escalate", "eventually", "extern", "fair_delivery", "false", "for", "forall",
+        "from", "if", "implies", "import", "in", "init", "input", "invariant", "judge", "do",
+        "learn", "let", "lib", "map", "match", "matching", "memory", "group", "migrate", "msg",
+        "must_be_preceded_by", "on", "on_hash", "org", "policy", "propose",
+        "pure", "readonly", "sandboxed", "irreversible", "cost_usd", "timer", "reminder",
+        "require", "assign", "return", "role", "task", "skill", "stash_until", "state",
         "steps", "temporal", "tool", "true", "tunable", "under", "verify", "version", "when",
         "whenever", "within", "world"
     };
@@ -700,7 +701,6 @@ public static class McpAorgGenerator
         var aorg = new StringBuilder();
         var toml = new StringBuilder();
         var summaries = new List<GeneratedToolSummary>();
-        var indent = options.Snippet ? "" : "  ";
 
         var serverLabel = !string.IsNullOrWhiteSpace(catalog.ServerName)
             ? $"{catalog.ServerName}{(string.IsNullOrWhiteSpace(catalog.ServerVersion) ? "" : $" v{catalog.ServerVersion}")}"
@@ -710,7 +710,8 @@ public static class McpAorgGenerator
 
         if (!options.Snippet)
         {
-            aorg.AppendLine($"lib {libName} version \"{EscapeString(options.Version)}\" {{");
+            aorg.AppendLine($"lib {libName} version \"{EscapeString(options.Version)}\"");
+            aorg.AppendLine();
         }
 
         int totalImported = 0;
@@ -719,8 +720,7 @@ public static class McpAorgGenerator
             var (toolName, effect, ops) = generatedTools[ti];
             if (ti > 0) aorg.AppendLine();
 
-            aorg.AppendLine($"{indent}tool {toolName} {{");
-            aorg.AppendLine($"{indent}  effect: {FormatEffect(effect)}");
+            aorg.AppendLine($"{FormatEffect(effect)} tool {toolName} {{");
 
             var usedOpNames = new HashSet<string>(StringComparer.Ordinal);
             var opMap = new Dictionary<string, string>(StringComparer.Ordinal);
@@ -733,28 +733,25 @@ public static class McpAorgGenerator
                     opMap[aorgOp] = desc.Name;
 
                 if (!string.IsNullOrWhiteSpace(desc.Description))
-                    aorg.AppendLine($"{indent}  // {SanitizeComment(desc.Description, 140)}");
+                    aorg.AppendLine($"  // {SanitizeComment(desc.Description, 140)}");
 
                 var (paramList, notes) = BuildParams(desc.InputSchema);
                 if (notes.Count > 0)
-                    aorg.AppendLine($"{indent}  // schema notes: {SanitizeComment(string.Join("; ", notes), 140)}");
+                    aorg.AppendLine($"  // schema notes: {SanitizeComment(string.Join("; ", notes), 140)}");
 
-                var sig = $"op {aorgOp}({paramList}) -> Str";
-                aorg.AppendLine($"{indent}  {sig}");
+                var sig = $"{aorgOp}({paramList}) -> Str";
+                aorg.AppendLine($"  {sig}");
                 opSummaries.Add(new GeneratedToolOpSummary(aorgOp, desc.Name, sig));
                 totalImported++;
             }
 
-            aorg.AppendLine($"{indent}}}");
+            aorg.AppendLine("}");
 
             summaries.Add(new GeneratedToolSummary(toolName, effect, opSummaries, opMap));
 
             if (ti > 0) toml.AppendLine();
             AppendToolBindingToml(toml, toolName, sourceBinding, opMap);
         }
-
-        if (!options.Snippet)
-            aorg.AppendLine("}");
 
         return new McpImportResult(
             AorgSource: aorg.ToString(),
@@ -961,10 +958,10 @@ public static class McpAorgGenerator
     public static string FormatEffect(EffectKind effect) => effect switch
     {
         EffectKind.Pure => "pure",
-        EffectKind.ReadOnly => "read_only",
-        EffectKind.SandboxedMutating => "sandboxed_mutating",
-        EffectKind.ExternalIrreversible => "external_irreversible",
-        _ => "sandboxed_mutating"
+        EffectKind.ReadOnly => "readonly",
+        EffectKind.SandboxedMutating => "sandboxed",
+        EffectKind.ExternalIrreversible => "irreversible",
+        _ => throw new ArgumentOutOfRangeException(nameof(effect))
     };
 
     public static string ToPascalIdent(string raw)

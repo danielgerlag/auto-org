@@ -543,6 +543,19 @@ async function activate(context) {
         return hints;
       }
     }),
+    vscode.languages.registerDocumentFormattingEditProvider('aorg', {
+      async provideDocumentFormattingEdits(doc, options, token) {
+        const version = doc.version;
+        const edits = await client.request('textDocument/formatting', {
+          textDocument: { uri: doc.uri.toString() },
+          options: { tabSize: options.tabSize, insertSpaces: options.insertSpaces }
+        });
+        if (token.isCancellationRequested || version !== doc.version || !Array.isArray(edits)) return [];
+        return edits.map(({ range, newText }) => vscode.TextEdit.replace(
+          new vscode.Range(range.start.line, range.start.character, range.end.line, range.end.character), newText
+        ));
+      }
+    }),
     vscode.languages.registerDefinitionProvider('aorg', {
       async provideDefinition(doc, pos) {
         const res = await client.request('textDocument/definition', {

@@ -5,7 +5,7 @@ as Microsoft Agent Framework (.NET), orchestrating:
   - Pure Sans-I/O `PythonOrgStepKernel` (two-phase Outbox + idempotency keys + dedup + `stash_until`)
   - Native LangGraph `StateGraph` per agent + outer LangGraph `interrupt()` human approval gates
   - Concrete `ScopedMemoryBroker` (`json_kv`, `artifact_dir`, `foundry_embeddings`, `jsonl_hash_log`, `private_memory`)
-  - Persistent `thread_by(...)` conversation threads
+  - Persistent `agent Name[field]` conversation threads
 """
 from __future__ import annotations
 
@@ -1980,7 +1980,7 @@ class AutoOrgLangGraphEngine:
                 if tdecl is not None:
                     vok, coerced, verr = validate_role_task_response(self.ir, tdecl, raw_resp)
                     if not vok:
-                        raise ValueError(f"Invalid response for role_task '{req['task']}': {verr}")
+                        raise ValueError(f"Invalid response for task '{req['task']}': {verr}")
                     validated = coerced
                 self._record_flight(req["correlation_id"], f"Role:{req['role']}", "ROLE_TASK_RESPONDED",
                                     f"task={req['task']} by={principal}")

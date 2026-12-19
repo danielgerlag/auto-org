@@ -230,20 +230,15 @@ public class VertexProviderTests
     public void ProviderChoice_StaysOutsideTheSealedBundle()
     {
         const string src = """
-            org ProofBoundary {
+            org ProofBoundary
               msg Ping(body: Str)
-              role Admin { sla: 1h on_timeout -> expire }
+              role Admin sla 1h timeout expire
               agent EchoAgent {
-                harness { model: tier("writer"), max_turns: 2 }
-                memory_groups: []
-                tools: []
-                decisions: []
-                receives: [Ping]
-                emits: []
-                escalates_to: Admin
-                directive: "echo"
+                model "writer" turns 2
+                receives Ping
+                escalates Admin
+                "echo"
               }
-            }
             """;
         var spec = AorgParser.Parse(src);
         var bundle = OrgBundle.Build(spec, src, new ProofAttestation("dev_bfs", true, 1, 1, [], "test"));
@@ -373,21 +368,17 @@ public class VertexProviderTests
     public async Task Engine_RunsVertexAgentToolCallWithoutFoundryEndpoint()
     {
         const string src = """
-            org VertexWire {
+            org VertexWire
               msg Ping(body: Str)
               msg Pong(body: Str)
-              role Admin { sla: 1h on_timeout -> expire }
+              role Admin sla 1h timeout expire
               agent EchoAgent {
-                harness { model: tier("writer"), max_turns: 3 }
-                memory_groups: []
-                tools: []
-                decisions: []
-                receives: [Ping]
-                emits: [Pong -> External]
-                escalates_to: Admin
-                directive: "echo via the emit tool"
+                model "writer" turns 3
+                receives Ping
+                emits Pong -> External
+                escalates Admin
+                "echo via the emit tool"
               }
-            }
             """;
         var spec = AorgParser.Parse(src);
         var bundle = OrgBundle.Build(spec, src);

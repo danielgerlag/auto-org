@@ -51,25 +51,23 @@ def _build_bundle(aorg_path: Path, out_path: Path) -> dict:
 
 
 _GRAPH_SPEC = """
-org PyGraphOrg version "1.0.0" {
+org PyGraphOrg version "1.0.0"
   msg CurateFact(fact: Str)
 
-  memory OrgKnowledge : graph { classification: Internal }
+  memory OrgKnowledge: graph Internal
 
-  memory_group OpsReadPropose {
+  group OpsReadPropose {
     OrgKnowledge: read | propose
   }
 
-  memory_group OpsCurator {
+  group OpsCurator {
     OrgKnowledge: read | write | curate
   }
 
-  role Steward {
-    sla: 2h on_timeout -> expire
-  }
+  role Steward sla 2h timeout expire
 
   actor CuratorActor {
-    memory_groups: [OpsCurator]
+    memory OpsCurator
     state { curated_count: Int = 0 }
     on c: CurateFact from Steward {
       curate OrgKnowledge(c.fact)
@@ -78,11 +76,10 @@ org PyGraphOrg version "1.0.0" {
   }
 
   verify V {
-    bounds { fact: {"f1"} MaxMailboxes: {2} MaxAgentSteps: {1} }
-    world_emit Steward : CurateFact -> CuratorActor
-    invariant Ok: always forall c in CuratorActor: c.curated_count >= 0
+    bounds { fact: {"f1"} max_mailboxes: 2 max_agent_steps: 1 }
+    input Steward: CurateFact -> CuratorActor
+    invariant Ok: forall c in CuratorActor: c.curated_count >= 0
   }
-}
 """
 
 
@@ -275,30 +272,29 @@ def test_python_opt_in_graph_capabilities_matrix(tmp_path: Path):
             return []
 
     spec_src = """
-org PyOptInGraphOrg version "1.0.0" {
+org PyOptInGraphOrg version "1.0.0"
   msg Ask(q: Str)
   msg Done(a: Str)
-  memory Knowledge : graph { classification: Internal }
-  memory_group ReaderGrp { Knowledge: read | propose }
-  memory_group WriterGrp { Knowledge: read | write }
-  role Admin { sla: 1h on_timeout -> expire }
+  memory Knowledge: graph Internal
+  group ReaderGrp { Knowledge: read | propose }
+  group WriterGrp { Knowledge: read | write }
+  role Admin sla 1h timeout expire
   agent ReaderAgent {
-    harness { model: tier("fast"), max_turns: 2 }
-    memory_groups: [ReaderGrp]
-    receives: [Ask]
-    emits: [Done -> External]
-    escalates_to: Admin
-    directive: "read"
+    model "fast" turns 2
+    memory ReaderGrp
+    receives Ask
+    emits Done -> External
+    escalates Admin
+    "read"
   }
   agent WriterAgent {
-    harness { model: tier("fast"), max_turns: 2 }
-    memory_groups: [WriterGrp]
-    receives: [Ask]
-    emits: [Done -> External]
-    escalates_to: Admin
-    directive: "write"
+    model "fast" turns 2
+    memory WriterGrp
+    receives Ask
+    emits Done -> External
+    escalates Admin
+    "write"
   }
-}
 """
     spec_path = tmp_path / "optin.aorg"
     spec_path.write_text(spec_src, encoding="utf-8")

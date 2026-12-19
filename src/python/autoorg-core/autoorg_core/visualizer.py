@@ -90,7 +90,7 @@ def build_topology(bundle: dict[str, Any], bindings: dict[str, Any] | None = Non
         kb = a.get("keyBy")
         nodes.append({
             "id": a["name"], "label": a["name"], "kind": "actor",
-            "subtitle": f"keyed_by({kb['name']})" if kb else "singleton actor",
+            "subtitle": f"[{kb['name']}: {_field_type(kb)}]" if kb else "singleton actor",
             "x": x, "y": y,
             "metadata": {
                 "keyBy": kb["name"] if kb else None,

@@ -23,7 +23,7 @@ budget OrderBudget {
 ```
 
 - **Static checks (`AORG022`).** Rejects non-positive limits, invalid `on_exceeded` actions (must be `halt` or `escalate(Role)`), and undeclared escalation roles.
-- **Formal verification.** `OrgModelChecker` tracks `correlation_cost` across agent steps and tool calls (`cost_usd` on `tool` declarations) and checks global invariants such as `always correlation_cost <= 2.0`.
+- **Formal verification.** `OrgModelChecker` tracks `correlation_cost` across agent steps and tool calls (`cost_usd` on `tool` declarations) and checks global invariants such as `correlation_cost <= 2.0`.
 - **Runtime enforcement.** `CorrelationBudgetTracker` in `AutoOrg.Runtime` (.NET) and `autoorg_core.budget` (Python) enforces caps before every agent turn and irreversible tool call using pricing from `bindings/aorg.<env>.toml`:
 
 ```toml

@@ -58,6 +58,9 @@
         "configuration": "./language-configuration.json"
       }
     ],
+    "snippets": [
+      { "language": "aorg", "path": "./snippets/aorg.json" }
+    ],
     "grammars": [
       {
         "language": "aorg",

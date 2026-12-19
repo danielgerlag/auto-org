@@ -11,16 +11,15 @@ namespace AutoOrg.Tests;
 public sealed class ServerMockToolTests
 {
     private const string TypedToolSpec = """
-        org MockTypedTools version "1.0.0" {
+        org MockTypedTools version "1.0.0"
           msg StockCheck(order_id: Id, sku: Str, qty: Int)
           msg StockChecked(order_id: Id, available: Int, in_stock: Bool)
 
-          tool StockLookup {
-            effect: read_only
-            op check_stock(sku: Str) -> Int
+          readonly tool StockLookup {
+            check_stock(sku: Str) -> Int
           }
 
-          actor OrderActor keyed_by(order_id: Id) {
+          actor OrderActor[order_id: Id] {
             state {
               checked: Bool = false
               available: Int = 0
@@ -34,7 +33,6 @@ public sealed class ServerMockToolTests
               emit StockChecked(order_id, available, avail >= s.qty) -> External
             }
           }
-        }
         """;
 
     [Fact]
@@ -81,14 +79,14 @@ public sealed class ServerMockToolTests
     }
 
     private const string ExternSpec = """
-        org MockExternContract version "1.0.0" {
+        org MockExternContract version "1.0.0"
           msg Refund(order_id: Id, amount: Int)
           msg Refunded(order_id: Id, amount: Int)
 
-          extern fn refund_cap(amount: Int) -> Int
+          extern refund_cap(amount: Int) -> Int
             ensures result >= 10
 
-          actor RefundActor keyed_by(order_id: Id) {
+          actor RefundActor[order_id: Id] {
             state {
               done: Bool = false
             }
@@ -100,7 +98,6 @@ public sealed class ServerMockToolTests
               emit Refunded(order_id, cap) -> External
             }
           }
-        }
         """;
 
     [Fact]

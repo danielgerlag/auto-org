@@ -26,7 +26,7 @@ public sealed record ScheduledReminderInfo(
     long TickSeq);
 
 /// <summary>
-/// Backend-agnostic durable reminder store powering `.aorg` `schedule_reminder` / `cancel_reminder` / `on reminder`.
+/// Backend-agnostic durable reminder store powering `.aorg` `reminder` / `cancel reminder` / `on reminder`.
 /// Survives process crashes and scales horizontally across pods without coupling `OrgFabricEngine` to any specific DB:
 ///   - `PeekNextDueAsync`: lets `ReminderScheduler` sleep until the exact earliest deadline (0 idle QPS!)
 ///   - `StartWakeupListenerAsync`: lets push-capable backends (InMemory, JsonDir, Postgres LISTEN/NOTIFY, Cosmos Change Feed)

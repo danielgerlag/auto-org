@@ -801,9 +801,9 @@ def validate_tool_sandbox_for_ir(bindings: dict[str, Any] | None, ir: dict[str, 
                 ):
                     raise OrgBindingsValidationError(
                         f"[tools.{tname}] targets agent '{ws}' via sandbox_workspace = \"{ws}\", "
-                        f"but agent '{ws}' has no thread_by(...) and no explicit [agents.{ws}].sandbox_workspace "
+                        f"but agent '{ws}' has no thread key and no explicit [agents.{ws}].sandbox_workspace "
                         "(stateless agents key their sandbox by inboundEnvelopeId, which cannot be addressed by workspace name). "
-                        f"Add thread_by(...) to '{ws}' or set sandbox_workspace = \"{ws}\" on [agents.{ws}]."
+                        f"Declare agent {ws}[field] or set sandbox_workspace = \"{ws}\" on [agents.{ws}]."
                     )
 
 

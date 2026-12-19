@@ -356,13 +356,9 @@ def eval_expr(
             if not args:
                 raise ValueError("effect_hash requires an operation")
             return effect_hash(*args)
-        if fn == "is_empty":
-            if not args:
-                return False
+        if fn == "is_empty" and len(args) == 1:
             return len(args[0]) == 0 if _is_str_collection(args[0]) else args[0] is None or args[0] == ""
-        if fn in ("non_empty", "not_empty"):
-            if not args:
-                return False
+        if fn in ("non_empty", "not_empty") and len(args) == 1:
             return len(args[0]) > 0 if _is_str_collection(args[0]) else not (args[0] is None or args[0] == "")
         if fn in ("size", "len", "count") and len(args) == 1:
             if isinstance(args[0], str):
@@ -375,7 +371,9 @@ def eval_expr(
             return max(args[0], args[1]) if _is_i32(args[0]) and _is_i32(args[1]) else max(_to_num(args[0]), _to_num(args[1]))
         if fn == "abs" and len(args) == 1:
             return _checked_i32(abs(args[0])) if _is_i32(args[0]) else abs(_to_num(args[0]))
-        return ":".join(net_str(a) for a in args)
+        if fn == "hash":
+            return ":".join(net_str(a) for a in args)
+        raise ValueError(f"Unknown function or invalid arity: '{fn}' ({len(args)} arguments).")
     raise ValueError(f"Unknown expr type {kind}")
 
 
@@ -403,8 +401,13 @@ def eval_decision(
 
     if hp == "protocol" and dec.get("protocol"):
         proto = dec["protocol"]
-        if proto.get("approversDecisionName") in all_decisions:
-            return eval_decision(all_decisions[proto["approversDecisionName"]], args_env, all_decisions, tunable_overrides)
+        target = proto.get("approversDecisionName")
+        if target is not None:
+            inner = all_decisions.get(target)
+            if (not inner or inner["hitPolicy"] != "collect" or inner["returnType"] != dec["returnType"]
+                    or inner["params"] != dec["params"] or any(p["name"] not in args_env for p in inner["params"])):
+                raise ValueError(f"Protocol '{dec['name']}' cannot bind approver decision '{target}'.")
+            return eval_decision(inner, args_env, all_decisions, tunable_overrides)
         return set(proto.get("staticApprovers", []))
 
     if hp == "collect":

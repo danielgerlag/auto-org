@@ -42,14 +42,14 @@ Keep secrets out of `.aorg` and `aorg.prod.toml` by using `${ENV_VAR}` expansion
 
 Never hold an HTTP request open waiting for a human approver in production:
 
-- **.NET (MAF):** Record parked role tasks in a durable store (such as PostgreSQL) and inject the signed `role_task` response when it arrives from your UI, Slack/Teams bot, or webhook.
+- **.NET (MAF):** Record parked role tasks in a durable store (such as PostgreSQL) and inject the signed `task` response when it arrives from your UI, Slack/Teams bot, or webhook.
 - **Python (LangGraph):** Pass `role_task_handler=None` with a PostgreSQL `[checkpointer]`. `submit_external()` returns `__interrupt__` immediately; resume later with `engine.resume_role_task(correlation_id, response)`.
 
 Always authenticate the approving user (OIDC/JWT role claim or signed webhook HMAC) and verify they hold the gate's `RoleName` before resuming the actor.
 
 ## 4. Forward `IdempotencyKey` on irreversible tools
 
-For every `external_irreversible` tool, the runtime commits actor state first and flushes the call from the post-commit durable outbox with a deterministic `IdempotencyKey` (`ctx.IdempotencyKey` in .NET, `ctx["idempotency_key"]` in Python). Forward that key to your payment, email, or external API so crash-replays never double-execute.
+For every `irreversible` tool, the runtime commits actor state first and flushes the call from the post-commit durable outbox with a deterministic `IdempotencyKey` (`ctx.IdempotencyKey` in .NET, `ctx["idempotency_key"]` in Python). Forward that key to your payment, email, or external API so crash-replays never double-execute.
 
 ## 5. Multi-replica clustering and network gotchas
 

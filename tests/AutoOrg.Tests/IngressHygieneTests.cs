@@ -16,10 +16,10 @@ namespace AutoOrg.Tests;
 public sealed class IngressHygieneTests
 {
     private const string EchoSource = """
-        org HygieneOrg version "1.0.0" {
+        org HygieneOrg version "1.0.0"
           msg Ping(id: Id)
           msg Pong(id: Id)
-          actor Echo keyed_by(id: Id) {
+          actor Echo[id: Id] {
             state { hits: Int = 0 }
             on p: Ping from Client {
               hits = hits + 1
@@ -27,11 +27,10 @@ public sealed class IngressHygieneTests
             }
           }
           verify P {
-            bounds { Id: {"1"} MaxMailboxes: {2} MaxAgentSteps: {0} }
-            world_emit Client : Ping -> Echo
-            invariant NonNeg: always forall e in Echo: e.hits >= 0
+            bounds { Id: {"1"} max_mailboxes: 2 max_agent_steps: 0 }
+            input Client: Ping -> Echo
+            invariant NonNeg: forall e in Echo: e.hits >= 0
           }
-        }
         """;
 
     private static OrgBundle Bundle(string source)
@@ -274,12 +273,12 @@ public sealed class IngressHygieneTests
     }
 
     private const string AgentChainSource = """
-        org AgentChain version "1.0" {
+        org AgentChain version "1.0"
           msg Start(id: Id)
           msg Job(id: Id)
           msg Result(id: Id)
-          role Ops { sla: 1h on_timeout -> expire }
-          actor Front keyed_by(id: Id) {
+          role Ops sla 1h timeout expire
+          actor Front[id: Id] {
             state { started: Int = 0 }
             on s: Start from Caller {
               started = started + 1
@@ -287,20 +286,16 @@ public sealed class IngressHygieneTests
             }
           }
           agent Worker {
-            harness { model: tier("m"), max_turns: 3 }
-            memory_groups: []
-            tools: []
-            decisions: []
-            receives: [Job]
-            emits: [Result -> Sink]
-            escalates_to: Ops
-            directive: "emit the result"
+            model "m" turns 3
+            receives Job
+            emits Result -> Sink
+            escalates Ops
+            "emit the result"
           }
-          actor Sink keyed_by(id: Id) {
+          actor Sink[id: Id] {
             state { results: Int = 0 }
             on r: Result from Worker { results = results + 1 }
           }
-        }
         """;
 
     private sealed class EmitResultChatClient : IChatClient

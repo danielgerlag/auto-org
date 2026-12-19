@@ -37,7 +37,7 @@ Amazon Nova (`amazon.nova-lite-v1:0`, `amazon.nova-micro-v1:0`, `amazon.nova-pro
 
 A judge call that fails (legacy model id, missing IAM permission, use-case form not submitted) returns `status = "Uncertain"` with each question's normal shape (`choice` / `score` dictionaries, not a bare `0.5`). The driver logs the Bedrock exception to stderr (`[autoorg.bedrock]`) and to the `autoorg.bedrock` logger, and the same text is included in the judge flight summary.
 
-Per-call output is capped at 4096 tokens unless the harness passes a smaller `max_tokens` remainder. That cap is the Converse `maxTokens` field Claude requires. The `.aorg` `max_tokens` budget is still enforced across the whole turn.
+Per-call output is capped at 4096 tokens unless the harness passes a smaller `tokens` remainder. That cap is the Converse `maxTokens` field Claude requires. The `.aorg` `tokens` budget is still enforced across the whole turn.
 
 ### Judges
 
@@ -141,7 +141,7 @@ On ECS, set the task role and the region. Do not put access keys in the task def
 
 | Target | Flag | Stored as |
 | :--- | :--- | :--- |
-| AWS (ECS or EC2) | `--bedrock-api-key <key>` | Secrets Manager `<stack>/bedrock-api-key` (CloudFormation parameter `BedrockApiKey`). An update without the flag keeps the previous key. Passing a different key restarts the ECS tasks, or recreates the EC2 container, so the new key takes effect (see [rotating the key](./deploy-aws.md#rotating-the-bedrock-api-key)) |
+| AWS (ECS or EC2) | `--bedrock-api-key <key>` | Secrets Manager `<stack>/bedrock-api-key` (CloudFormation parameter `BedrockApiKey`). An update without the flag keeps the previous key. Passing a different key restarts the ECS tasks, or recreates the EC2 container, so the new key takes effect (see [rotating the key](./deploy-aws.md#quick-start-with-aorg-deploy-aws)) |
 | Google Cloud | `--bedrock-api-key <key>` | Secret Manager `<stack>-bedrock-api-key` (Terraform variable `bedrock_api_key`) |
 | Kubernetes | `--bedrock-api-key <key>` | The chart Secret, or your own Secret through `secrets.envFromSecrets` |
 

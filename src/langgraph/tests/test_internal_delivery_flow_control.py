@@ -19,13 +19,13 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 CLI_PROJ = REPO_ROOT / "src" / "core" / "AutoOrg.Cli" / "AutoOrg.Cli.csproj"
 
 FAN_IN_AORG = """
-org PyFanInTest version "1.0.0" {
-  memory AuditLog : log { classification: Internal }
-  memory_group Ops { AuditLog: read | append }
+org PyFanInTest version "1.0.0"
+  memory AuditLog: log Internal
+  group Ops { AuditLog: read | append }
   msg Trigger(src: Id, sink: Id, n: Int)
   msg Deliver(sink: Id, n: Int)
-  actor Producer keyed_by(src: Id) {
-    memory_groups: [Ops]
+  actor Producer[src: Id] {
+    memory Ops
     state { sent: Int = 0 }
     on t: Trigger from Client {
       sent = sent + 1
@@ -33,7 +33,7 @@ org PyFanInTest version "1.0.0" {
       emit Deliver(t.sink, t.n) -> Sink
     }
   }
-  actor Sink keyed_by(sink: Id) {
+  actor Sink[sink: Id] {
     state { count: Int = 0 sum: Int = 0 }
     on d: Deliver from Producer {
       count = count + 1
@@ -41,19 +41,18 @@ org PyFanInTest version "1.0.0" {
     }
   }
   verify V {
-    bounds { Id: {"S1"} MaxMailboxes: {4} MaxAgentSteps: {0} }
-    world_emit Client : Trigger -> Producer
-    invariant NonNeg: always forall s in Sink: s.count >= 0
+    bounds { Id: {"S1"} max_mailboxes: 4 max_agent_steps: 0 }
+    input Client: Trigger -> Producer
+    invariant NonNeg: forall s in Sink: s.count >= 0
   }
-}
 """
 
 TWO_CYCLE_FANOUT2_AORG = """
-org PyCycleFanOut2 version "1.0.0" {
+org PyCycleFanOut2 version "1.0.0"
   msg Kick(id: Id, n: Int)
   msg PingMsg(id: Id, n: Int)
   msg PongMsg(id: Id, n: Int)
-  actor NodeA keyed_by(id: Id) {
+  actor NodeA[id: Id] {
     state { hits: Int = 0 }
     on k: Kick from Client {
       hits = hits + 1
@@ -66,7 +65,7 @@ org PyCycleFanOut2 version "1.0.0" {
       emit PongMsg(p.id, p.n + 1) -> NodeB
     }
   }
-  actor NodeB keyed_by(id: Id) {
+  actor NodeB[id: Id] {
     state { hits: Int = 0 }
     on p: PongMsg from NodeA {
       hits = hits + 1
@@ -75,10 +74,9 @@ org PyCycleFanOut2 version "1.0.0" {
     }
   }
   verify V {
-    bounds { Id: {"K"} MaxMailboxes: {4} MaxAgentSteps: {0} }
-    invariant NonNeg: always forall a in NodeA: a.hits >= 0
+    bounds { Id: {"K"} max_mailboxes: 4 max_agent_steps: 0 }
+    invariant NonNeg: forall a in NodeA: a.hits >= 0
   }
-}
 """
 
 

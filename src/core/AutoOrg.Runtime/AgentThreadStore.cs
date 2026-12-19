@@ -133,7 +133,7 @@ internal sealed class ThreadTurn(IAgentThreadStore store, string key, IAsyncDisp
 
 /// <summary>
 /// Pluggable persistence backend for Microsoft Agent Framework `AgentSession` conversation threads
-/// on agents declaring `thread_by(&lt;field&gt;)`.
+/// on agents declaring `agent Name[field]`.
 /// </summary>
 public interface IAgentThreadStore
 {

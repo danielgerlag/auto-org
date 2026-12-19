@@ -17,16 +17,15 @@ namespace AutoOrg.Tests;
 public sealed class OutboxPoisonAndUnknownTargetTests
 {
     private const string PoisonSpec = """
-        org PoisonOutboxOrg version "0.1.0" {
+        org PoisonOutboxOrg version "0.1.0"
           msg PayOrder(order_id: Id)
           msg Paid(order_id: Id)
 
-          tool PayoutApi {
-            effect: external_irreversible
-            op pay(order_id: Id) -> Str
+          irreversible tool PayoutApi {
+            pay(order_id: Id) -> Str
           }
 
-          actor OrderActor keyed_by(order_id: Id) {
+          actor OrderActor[order_id: Id] {
             state {
               paid: Bool = false
             }
@@ -40,22 +39,21 @@ public sealed class OutboxPoisonAndUnknownTargetTests
           }
 
           verify PayProof {
-            bounds { Id: {"O1"} MaxMailboxes: {3} MaxAgentSteps: {0} }
-            world_emit Client : PayOrder -> OrderActor
+            bounds { Id: {"O1"} max_mailboxes: 3 max_agent_steps: 0 }
+            input Client: PayOrder -> OrderActor
             invariant PaidOk:
-              always forall o in OrderActor:
+              forall o in OrderActor:
                 o.paid || !o.paid
           }
-        }
         """;
 
     private const string HotSwapV1Spec = """
-        org HotSwapTargetOrg version "0.1.0" {
+        org HotSwapTargetOrg version "0.1.0"
           msg Start(item_id: Id)
           msg Forward(item_id: Id)
           msg Done(item_id: Id)
 
-          actor SenderActor keyed_by(item_id: Id) {
+          actor SenderActor[item_id: Id] {
             state {
               sent: Bool = false
             }
@@ -67,7 +65,7 @@ public sealed class OutboxPoisonAndUnknownTargetTests
             }
           }
 
-          actor ReceiverActor keyed_by(item_id: Id) {
+          actor ReceiverActor[item_id: Id] {
             state {
               received: Bool = false
             }
@@ -80,22 +78,21 @@ public sealed class OutboxPoisonAndUnknownTargetTests
           }
 
           verify V1Proof {
-            bounds { Id: {"I1"} MaxMailboxes: {4} MaxAgentSteps: {0} }
-            world_emit Client : Start -> SenderActor
+            bounds { Id: {"I1"} max_mailboxes: 4 max_agent_steps: 0 }
+            input Client: Start -> SenderActor
             invariant SentOk:
-              always forall s in SenderActor:
+              forall s in SenderActor:
                 s.sent || !s.sent
           }
-        }
         """;
 
     private const string HotSwapV2Spec = """
-        org HotSwapTargetOrg version "0.2.0" {
+        org HotSwapTargetOrg version "0.2.0"
           msg Start(item_id: Id)
           msg Forward(item_id: Id)
           msg Done(item_id: Id)
 
-          actor SenderActor keyed_by(item_id: Id) {
+          actor SenderActor[item_id: Id] {
             state {
               sent: Bool = false
             }
@@ -108,13 +105,12 @@ public sealed class OutboxPoisonAndUnknownTargetTests
           }
 
           verify V2Proof {
-            bounds { Id: {"I1"} MaxMailboxes: {4} MaxAgentSteps: {0} }
-            world_emit Client : Start -> SenderActor
+            bounds { Id: {"I1"} max_mailboxes: 4 max_agent_steps: 0 }
+            input Client: Start -> SenderActor
             invariant SentOk:
-              always forall s in SenderActor:
+              forall s in SenderActor:
                 s.sent || !s.sent
           }
-        }
         """;
 
     private sealed class SelectiveFailingTool : IOrgToolAdapter
@@ -383,12 +379,12 @@ public sealed class OutboxPoisonAndUnknownTargetTests
     }
 
     private const string ActorAgentActorSpec = """
-        org CascadeAgentOrg version "0.1.0" {
+        org CascadeAgentOrg version "0.1.0"
           msg Ticket(run_id: Id)
           msg Draft(run_id: Id)
-          role SupportLead { sla: 1h on_timeout -> expire }
+          role SupportLead sla 1h timeout expire
 
-          actor TriageDesk keyed_by(run_id: Id) {
+          actor TriageDesk[run_id: Id] {
             state {
               routed: Bool = false
             }
@@ -400,17 +396,14 @@ public sealed class OutboxPoisonAndUnknownTargetTests
           }
 
           agent SupportAgent {
-            harness { model: tier("support"), max_turns: 4 }
-            memory_groups: []
-            tools: []
-            decisions: []
-            receives: [Ticket]
-            emits: [Draft -> ResolutionGate]
-            escalates_to: SupportLead
-            directive: "Draft a reply and emit Draft to ResolutionGate."
+            model "support" turns 4
+            receives Ticket
+            emits Draft -> ResolutionGate
+            escalates SupportLead
+            "Draft a reply and emit Draft to ResolutionGate."
           }
 
-          actor ResolutionGate keyed_by(run_id: Id) {
+          actor ResolutionGate[run_id: Id] {
             state {
               drafted: Bool = false
             }
@@ -419,7 +412,6 @@ public sealed class OutboxPoisonAndUnknownTargetTests
               drafted = true
             }
           }
-        }
         """;
 
     private sealed class FaultyTargetActorStore(IActorStateStore inner, string failingActor) : IActorStateStore

@@ -1,23 +1,23 @@
-org LlmMockE2E version "0.1.0" {
-  msg Ask(prompt: Str)
-  msg ModelReply(reply: Str)
-  msg Completed(reply: Str)
+org LlmMockE2E version "0.1.0"
 
-  agent ReplyAgent {
-    harness { model: tier("reply"), max_turns: 4 }
-    receives: [Ask]
-    emits: [ModelReply -> ResultActor]
-    directive: "Answer the request by emitting ModelReply."
-  }
+msg Ask(prompt: Str)
+msg ModelReply(reply: Str)
+msg Completed(reply: Str)
 
-  actor ResultActor {
-    on r: ModelReply from ReplyAgent {
-      emit Completed(r.reply) -> External
-    }
-  }
+agent ReplyAgent {
+  model "reply" turns 4
+  receives Ask
+  emits ModelReply -> ResultActor
+  "Answer the request by emitting ModelReply."
+}
 
-  verify LlmMockFlow {
-    bounds { prompt: {"hello"} reply: {"mock"} MaxMailboxes: {2} MaxAgentSteps: {1} }
-    world_emit Client : Ask -> ReplyAgent
+actor ResultActor {
+  on r: ModelReply from ReplyAgent {
+    emit Completed(r.reply) -> External
   }
+}
+
+verify LlmMockFlow {
+  bounds { prompt: {"hello"} reply: {"mock"} max_mailboxes: 2 max_agent_steps: 1 }
+  input Client: Ask -> ReplyAgent
 }

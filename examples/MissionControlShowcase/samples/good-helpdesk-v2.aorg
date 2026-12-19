@@ -1,79 +1,76 @@
-org Helpdesk version "1.1.0" {
+org Helpdesk version "1.1.0"
 
-  msg TicketOpened(ticket_id: Id, priority: Int, summary: Str)
-  msg TicketTriaged(ticket_id: Id, priority: Int)
-  msg TicketClosed(ticket_id: Id, outcome: Str)
-  role_task ApproveTicketClose(ticket_id: Id, priority: Int) {
-    prompt: "Approve closing high-priority support ticket"
-    response { approved: Bool }
-    authorizes when approved
+msg TicketOpened(ticket_id: Id, priority: Int, summary: Str)
+msg TicketTriaged(ticket_id: Id, priority: Int)
+msg TicketClosed(ticket_id: Id, outcome: Str)
+
+approval ApproveTicketClose(ticket_id: Id, priority: Int) {
+  prompt "Approve closing high-priority support ticket"
+}
+
+role SupportManager sla 2h timeout expire
+
+sandboxed tool TicketingApi {
+  close_ticket(ticket_id: Id, outcome: Str) -> Str
+}
+
+memory TicketLog: log Public
+
+group LogAccess {
+  TicketLog: read | append
+}
+
+decision EscalationPolicy(priority: Int) -> Str first {
+  priority >= 5 => "manager_approval"
+  else          => "auto_resolve"
+}
+
+actor TicketIntake[ticket_id: Id] {
+  memory LogAccess
+  state {
+    opened = false
+    priority = 0
   }
-
-  role SupportManager { sla: 2h on_timeout -> expire }
-
-  tool TicketingApi {
-    effect: sandboxed_mutating
-    op close_ticket(ticket_id: Id, outcome: Str) -> Str
+  on m: TicketOpened from Customer {
+    require !opened && m.priority >= 1 && m.priority <= 5
+    opened = true
+    priority = m.priority
+    append TicketLog(ticket_id)
+    emit TicketTriaged(ticket_id, m.priority) -> ResolutionDesk
   }
+}
 
-  memory TicketLog : log { classification: Public }
-
-  memory_group LogAccess {
-    TicketLog: read | append
+actor ResolutionDesk[ticket_id: Id] {
+  state {
+    closed = false
+    priority = 0
   }
-
-  decision EscalationPolicy(priority: Int) -> Str by table(first) {
-    when priority >= 5 => "manager_approval"
-    when true          => "auto_resolve"
-  }
-
-  actor TicketIntake keyed_by(ticket_id: Id) {
-    memory_groups: [LogAccess]
-    state {
-      opened: Bool = false
-      priority: Int = 0
-    }
-    on m: TicketOpened from Customer {
-      require !opened && m.priority >= 1 && m.priority <= 5
-      opened = true
-      priority = m.priority
-      append TicketLog(ticket_id)
-      emit TicketTriaged(ticket_id, m.priority) -> ResolutionDesk
-    }
-  }
-
-  actor ResolutionDesk keyed_by(ticket_id: Id) {
-    state {
-      closed: Bool = false
-      priority: Int = 0
-    }
-    on m: TicketTriaged from TicketIntake {
-      require !closed
-      let route = decide EscalationPolicy(m.priority)
-      priority = m.priority
-      if route == "manager_approval" {
-        assign ApproveTicketClose(ticket_id, priority) -> {SupportManager} on_hash ticket_id
-      } else {
-        call TicketingApi.close_ticket(ticket_id, "auto_resolved_v2")
-        closed = true
-        emit TicketClosed(ticket_id, "auto_resolved_v2") -> External
-      }
-    }
-    on a: ApproveTicketClose from SupportManager {
-      require !closed && a.approved
-      call TicketingApi.close_ticket(ticket_id, "manager_approved_v2")
+  on m: TicketTriaged from TicketIntake {
+    require !closed
+    let route = EscalationPolicy(m.priority)
+    priority = m.priority
+    if route == "manager_approval" {
+      assign ApproveTicketClose(ticket_id, priority) -> SupportManager on_hash ticket_id
+    } else {
+      call TicketingApi.close_ticket(ticket_id, "auto_resolved_v2")
       closed = true
-      emit TicketClosed(ticket_id, "manager_approved_v2") -> External
+      emit TicketClosed(ticket_id, "auto_resolved_v2") -> External
     }
   }
-
-  domain Support {
-    actors: [TicketIntake]
-    agents: []
+  on a: ApproveTicketClose from SupportManager {
+    require !closed && a.approved
+    call TicketingApi.close_ticket(ticket_id, "manager_approved_v2")
+    closed = true
+    emit TicketClosed(ticket_id, "manager_approved_v2") -> External
   }
+}
 
-  domain Escalation {
-    actors: [ResolutionDesk]
-    agents: []
-  }
+domain Support {
+  actors: [TicketIntake]
+  agents: []
+}
+
+domain Escalation {
+  actors: [ResolutionDesk]
+  agents: []
 }

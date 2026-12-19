@@ -7,27 +7,26 @@ namespace AutoOrg.Tests;
 
 public sealed class EffectInductionTests
 {
-    private const string Amount = "effect Amount: always on Bank.pay(id, amount) from Gate: amount == state.total";
-    private const string Once = "effect Once: at_most_once on Bank.pay(id, amount) from Gate by id";
+    private const string Amount = "invariant Amount: amount == state.total";
+    private const string Once = "at_most_once Once by id";
 
     private static OrgSpec Gate(string body, string contracts, string otherHandlers = "") => AorgParser.Parse($$"""
-        org Payments version "1.0.0" {
+        org Payments version "1.0.0"
           msg Pay(id: Id, amount: Int, other: Id)
           msg Reset(id: Id)
-          role Manager { sla: 4h on_timeout -> expire }
-          role_task ApprovePay(id: Id) {
-            prompt: "Approve payment?"
+          role Manager sla 4h timeout expire
+          task ApprovePay(id: Id) {
+            prompt "Approve payment?"
             response { approved: Bool }
             authorizes when approved
           }
-          tool Bank { effect: external_irreversible op pay(id: Id, amount: Int) -> Str }
-          actor Gate keyed_by(id: Id) {
+          irreversible tool Bank { pay(id: Id, amount: Int) -> Str }
+          actor Gate[id: Id] {
             state { total: Int = 0 paid: Bool = false }
             on p: Pay from Customer | Gate { {{body}} }
             {{otherHandlers}}
           }
-          verify V { {{contracts}} }
-        }
+          verify V { effect Bank.pay from Gate { {{contracts}} } }
         """);
 
     [ExternalZ3Fact]
@@ -70,7 +69,7 @@ public sealed class EffectInductionTests
             Assert.Contains(sites, group => group.Key == ("V.Once", "Gate.Bank.pay:witness:paid"));
             Assert.All(sites, group => Assert.Equal(["sat", "unsat"], group.Select(q => q.GetProperty("expected").GetString())));
 
-            var approval = Gate(body, $"{Amount}\n{Once}\neffect Consent: always on Bank.pay(id, amount) from Gate: approved_by(Manager, id, amount)");
+            var approval = Gate(body, $"{Amount}\n{Once}\ninvariant Consent: approved_by(Manager)");
             var unsupported = Path.Combine(temp.FullName, "approval");
             Assert.False(SmtProofArtifacts.Export(approval, unsupported, 30_000).Passed);
             Assert.False(Directory.Exists(unsupported));
@@ -108,7 +107,7 @@ public sealed class EffectInductionTests
             require effect_hash("Bank.pay", id, p.amount) == effect_hash("Bank.pay", id, p.amount)
             call Bank.pay(id, p.amount)
             total = p.amount
-            """, Amount + "\neffect Consent: always on Bank.pay(id, amount) from Gate: amount > 100 implies approved_by(Manager, id, amount)");
+            """, Amount + "\ninvariant Consent: amount > 100 implies approved_by(Manager)");
         var report = InductiveInvariantProver.Prove(spec);
         Assert.True(Assert.Single(report.Obligations, o => o.Subject == "V.Amount").Holds);
         var approval = Assert.Single(report.Obligations, o => o.Subject == "V.Consent");

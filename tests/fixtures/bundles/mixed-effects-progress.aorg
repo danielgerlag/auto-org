@@ -1,30 +1,36 @@
-org Payments version "1" {
-  msg Start(id: Id, amount: Int)
-  msg Settle(id: Id, amount: Int)
-  msg Paid(id: Id, amount: Int)
-  tool Bank {
-    effect: external_irreversible
-    op pay(id: Id, amount: Int) -> Str
+org Payments version "1"
+
+msg Start(id: Id, amount: Int)
+msg Settle(id: Id, amount: Int)
+msg Paid(id: Id, amount: Int)
+
+irreversible tool Bank {
+  pay(id: Id, amount: Int) -> Str
+}
+
+actor Job[id: Id] {
+  state { pending = false paid = false total = 0 }
+  on s: Start from Client {
+    pending = true
+    emit Settle(id, s.amount) -> Job
   }
-  actor Job keyed_by(id: Id) {
-    state { pending: Bool = false paid: Bool = false total: Int = 0 }
-    on s: Start from Client {
-      pending = true
-      emit Settle(id, s.amount) -> Job
-    }
-    on m: Settle from Job {
-      total = m.amount
-      paid = true
-      call Bank.pay(id, m.amount)
-      emit Paid(id, m.amount) -> External
-    }
+  on m: Settle from Job {
+    total = m.amount
+    paid = true
+    call Bank.pay(id, m.amount)
+    emit Paid(id, m.amount) -> External
   }
-  verify Jobs {
-    bounds { Id: {"A"} amount: {40, 80} AutoDomains: {false} MaxWorldInputsPerKey: {1} }
-    world_emit Client : Start -> Job
-    effect Matches: always on Bank.pay(id, amount) from Job: amount == state.total
-    temporal Resolves: forall j in Job: whenever j.pending eventually j.paid within 1 steps
-    effect Once: at_most_once on Bank.pay(id, amount) from Job by id
-    temporal Order: Paid must_be_preceded_by Settle matching id, amount
+}
+
+verify Jobs {
+  bounds { Id: {"A"} amount: {40, 80} auto_domains: false max_world_inputs_per_key: 1 }
+  input Client: Start -> Job
+  effect Bank.pay from Job {
+    invariant Matches: amount == state.total
   }
+  temporal Resolves: forall j in Job: whenever j.pending eventually j.paid within 1 steps
+  effect Bank.pay from Job {
+    at_most_once Once by id
+  }
+  temporal Order: Paid must_be_preceded_by Settle matching id, amount
 }

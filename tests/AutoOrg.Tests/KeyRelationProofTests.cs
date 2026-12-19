@@ -6,13 +6,13 @@ using Xunit;
 namespace AutoOrg.Tests;
 
 /// <summary>
-/// `invariant N: always forall a in A, b in B same key: P`: induction over the closed system of one correlation key,
+/// `invariant N: forall a in A, b in B same key: P`: induction over the closed system of one correlation key,
 /// with ghost in-flight counts and sums of the envelopes the bound actors send each other.
 /// </summary>
 public sealed class KeyRelationProofTests
 {
     private const string Relation = """
-            invariant Consistent: always forall i in Intake, g in PayoutGate same key:
+            invariant Consistent: forall i in Intake, g in PayoutGate same key:
               in_flight(Approve) <= 1
               && (in_flight(Approve) == 1 implies i.approved && !g.paid && in_flight(Approve.amount) == i.approved_amount)
               && (g.paid implies i.approved && in_flight(Approve) == 0 && g.paid_amount == i.approved_amount)
@@ -23,12 +23,12 @@ public sealed class KeyRelationProofTests
         """;
 
     private const string Payouts = """
-        org Payouts version "1.0.0" {
+        org Payouts version "1.0.0"
           msg Order(order_id: Id, amount: Int, other: Id)
           msg Approve(order_id: Id, amount: Int)
           msg Settled(order_id: Id, amount: Int)
 
-          actor Intake keyed_by(order_id: Id) {
+          actor Intake[order_id: Id] {
             state { approved: Bool = false approved_amount: Int = 0 settled: Int = 0 }
             on o: Order from Client {
               require !approved
@@ -42,7 +42,7 @@ public sealed class KeyRelationProofTests
             }
           }
 
-          actor PayoutGate keyed_by(order_id: Id) {
+          actor PayoutGate[order_id: Id] {
             state { paid: Bool = false paid_amount: Int = 0 }
             on a: Approve from Intake {
               if !paid {
@@ -54,10 +54,9 @@ public sealed class KeyRelationProofTests
           }
 
           verify Flow {
-            world_emit Client: Order -> Intake
+            input Client: Order -> Intake
         RELATION
           }
-        }
         """;
 
     private static string Source(string relation = Relation) => Payouts.Replace("RELATION", relation);
@@ -77,8 +76,8 @@ public sealed class KeyRelationProofTests
         Assert.Equal([new KeyBinder("i", "Intake"), new KeyBinder("g", "PayoutGate")], relation.Binders);
         Assert.Empty(verify.BoundedPart().KeyRelationClaims);
 
-        Assert.Throws<FormatException>(() => AorgParser.Parse(Source("invariant X: always forall i in Intake, g in PayoutGate: g.paid implies i.approved")));
-        Assert.Throws<FormatException>(() => AorgParser.Parse(Source("invariant X: always forall i in Intake, j in Intake same key: i.approved")));
+        Assert.Throws<FormatException>(() => AorgParser.Parse(Source("invariant X: forall i in Intake, g in PayoutGate: g.paid implies i.approved")));
+        Assert.Throws<FormatException>(() => AorgParser.Parse(Source("invariant X: forall i in Intake, j in Intake same key: i.approved")));
     }
 
     [SmtSolverFact]
@@ -93,8 +92,8 @@ public sealed class KeyRelationProofTests
 
     [SmtSolverTheory]
     [InlineData("emit Approve(order_id, o.amount) -> PayoutGate", "emit Approve(order_id, o.amount) -> PayoutGate, PayoutGate", InductionStatus.NotInductive, "committed turn")]
-    [InlineData("      require !approved\n", "", InductionStatus.NotInductive, "committed turn")]
-    [InlineData("    on a: Approve from Intake {\n", "    on a: Approve from Intake {\n      require a.amount < 1000\n", InductionStatus.NotInductive, "discarding the delivered Approve")]
+    [InlineData("require !approved", "", InductionStatus.NotInductive, "committed turn")]
+    [InlineData("on a: Approve from Intake {", "on a: Approve from Intake { require a.amount < 1000", InductionStatus.NotInductive, "discarding the delivered Approve")]
     [InlineData("emit Approve(order_id, o.amount)", "emit Approve(o.other, o.amount)", InductionStatus.Unsupported, "different order_id")]
     [InlineData("on a: Approve from Intake", "on a: Approve from Intake | Client", InductionStatus.Unsupported, "only be accepted from bound actors")]
     [InlineData("emit Settled(order_id, a.amount) -> Intake", "emit Settled(order_id, a.amount) -> Intake, Auditor", InductionStatus.Proved, "")]
@@ -102,7 +101,7 @@ public sealed class KeyRelationProofTests
     {
         var source = Source().Replace(from, to);
         if (to.Contains("Auditor", StringComparison.Ordinal))
-            source = source.Replace("  verify Flow", "  actor Auditor keyed_by(order_id: Id) {\n    state { n: Int = 0 }\n    on s: Settled from PayoutGate { n = 1 }\n  }\n\n  verify Flow");
+            source = source.Replace("  verify Flow", "  actor Auditor[order_id: Id] {\n    state { n: Int = 0 }\n    on s: Settled from PayoutGate { n = 1 }\n  }\n\n  verify Flow");
         var proof = Prove(source);
         Assert.True(expected == proof.Status, $"{proof.Status}: {proof.Detail}");
         Assert.Contains(detail, proof.Detail);
@@ -112,7 +111,7 @@ public sealed class KeyRelationProofTests
     [SmtSolverFact]
     public void AFreshKeyThatViolatesTheRelationIsAViolation()
     {
-        var proof = Prove(Source("invariant Approved: always forall i in Intake same key: i.approved"));
+        var proof = Prove(Source("invariant Approved: forall i in Intake same key: i.approved"));
         Assert.Equal(InductionStatus.Violated, proof.Status);
         Assert.Contains(proof.InitialState!, b => b.Name == "i.approved" && b.Value == "false");
     }
@@ -120,7 +119,7 @@ public sealed class KeyRelationProofTests
     [SmtSolverFact]
     public void InFlightOutsideLinearIntComparisonsIsUnsupported()
     {
-        var proof = Prove(Source("invariant Odd: always forall i in Intake, g in PayoutGate same key: in_flight(Approve) in {1}"));
+        var proof = Prove(Source("invariant Odd: forall i in Intake, g in PayoutGate same key: in_flight(Approve) in {1}"));
         Assert.Equal(InductionStatus.Unsupported, proof.Status);
     }
 

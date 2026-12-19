@@ -14,9 +14,9 @@ Every `auto-org` deployment manages four distinct kinds of state. Separating the
 | State layer | What lives here | MAF standalone (`.NET 10`) | MAF + Orleans (`.NET 10`) | LangGraph (`Python 3.12`) |
 | :--- | :--- | :--- | :--- | :--- |
 | Deterministic actor state & outbox | Actor fields, processed envelope IDs, stashed envelopes, pending post-commit outbox | `[actors]` (`in_memory`, `json_dir`, `postgres`, `azure_table`, `cosmos`) or custom `IActorStateStore` | `[PersistentState("orgActor", "AutoOrgStore")]` in Orleans grain storage | `[actors]` (`in_memory`, `json_dir`, `sqlite`, `postgres`, `azure_table`, `cosmos`) |
-| Agent conversation threads (`thread_by`) | Serialized multi-turn LLM sessions, `ttl_hours` expiration, and compacted history | `[threads]` (`in_memory`, `json_dir`, `postgres`, `azure_table`, `cosmos`) via `IAgentThreadStore` | Same `IAgentThreadStore` | `[threads]` (`in_memory`, `json_dir`, `postgres`, `azure_table`, `cosmos`) via `ThreadStore` |
+| Agent conversation threads (`[thread_field]`) | Serialized multi-turn LLM sessions, `ttl_hours` expiration, and compacted history | `[threads]` (`in_memory`, `json_dir`, `postgres`, `azure_table`, `cosmos`) via `IAgentThreadStore` | Same `IAgentThreadStore` | `[threads]` (`in_memory`, `json_dir`, `postgres`, `azure_table`, `cosmos`) via `ThreadStore` |
 | Shared & private memory (`memory`, `private_memory`) | KV stores, SHA-256 hash-chained logs, content-addressed artifacts, `pgvector` / Foundry embeddings + quarantine | `[memories.*]` (`json_kv`, `jsonl_hash_log`, `artifact_dir`, `foundry_embeddings`, `postgres_*`, `azure_blob`, `azure_table`, `cosmos_kv`) | Same `IMemoryStoreBackend` | Same `[memories.*]` backends via `MemoryBackendBase` |
-| Durable actor reminders (`schedule_reminder` / `on reminder`) | Crash-safe one-shot & repeating actor reminders with `schedule_id` + `tick_seq` dedup | `[actors]` via `ReminderStoreFactory` (`in_memory`, `json_dir`, `postgres` `LISTEN/NOTIFY`, `azure_table`, `cosmos`) + `ReminderScheduler` | Native Orleans `IRemindable` (`UseAzureTableReminderService` / Postgres / etc.) | `[actors]` via `resolve_reminder_store` (`in_memory`, `json_dir`, `postgres` `LISTEN/NOTIFY`, `azure_table`, `cosmos`) + `ReminderScheduler` |
+| Durable actor reminders (`reminder` / `on reminder`) | Crash-safe one-shot & repeating actor reminders with `schedule_id` + `tick_seq` dedup | `[actors]` via `ReminderStoreFactory` (`in_memory`, `json_dir`, `postgres` `LISTEN/NOTIFY`, `azure_table`, `cosmos`) + `ReminderScheduler` | Native Orleans `IRemindable` (`UseAzureTableReminderService` / Postgres / etc.) | `[actors]` via `resolve_reminder_store` (`in_memory`, `json_dir`, `postgres` `LISTEN/NOTIFY`, `azure_table`, `cosmos`) + `ReminderScheduler` |
 | Role task pauses & SLA timers | In-flight role tasks and SLA timeouts | In-process `IRoleTaskHandler` (or `InteractiveRoleTaskBroker` in `aorg viz`) | Durable Orleans `IRemindable` timers + grain state | Declarative `[checkpointer]` (`memory`, `sqlite`, `postgres`) persisting native LangGraph `interrupt()` |
 | Agent sandboxes & workspaces (`[sandboxes]`) | Per-`(agent, thread_key)` isolated `/workspace` files, installed toolchains, snapshots, and migration leases | `[sandboxes]` (`local_dir`, `docker`, `k8s_agent_sandbox`, `aca_sandbox`, `daytona`, `e2b`) + leases in `[threads]` + optional archives in `[files]` | Same `AgentSandboxManager` (survives grain migration) | Same `[sandboxes]` backends via `AgentSandboxManager` + DeepAgents `AutoOrgSandboxBackend` |
 
@@ -67,7 +67,7 @@ container = "autoorg-files"
 
 Every deterministic actor runs inside the pure Sans-I/O kernel (`OrgStepKernel` in .NET, `PythonOrgStepKernel` in Python). Every turn executes in two phases so an actor never fires an irreversible side effect without first recording state:
 
-1. **Phase 1 (Pre-commit).** Evaluate `require` guards, `stash_until`, System-1 `judge` calls, `read_only` tools, and `extern fn` helpers against a cloned draft state. If a guard fails or an exception occurs, the draft is discarded with zero side effects.
+1. **Phase 1 (Pre-commit).** Evaluate `require` guards, `stash_until`, System-1 `judge` calls, `readonly` tools, and `extern` helpers against a cloned draft state. If a guard fails or an exception occurs, the draft is discarded with zero side effects.
 2. **Phase 2A (Durable commit).** Persist the committed actor fields, the envelope's `envelope_id` (for idempotent deduplication), any `stashed` envelopes, and the **pending post-commit outbox** (`InvokeIrreversibleToolOutbox`, `EmitMessageOutbox`, `RequestApprovalOutbox`, `AppendMemoryOutbox`) **before** executing side effects.
 3. **Phase 2B (Delivery & acknowledgement).** Deliver the committed batch using its recorded identities and context, then acknowledge that batch only. Acknowledgement does not write actor state or remove another turn's work.
 
@@ -81,7 +81,7 @@ Actor files and database payloads use the same versioned schema in both runtimes
 
 For [committed effect contracts](/verification/model-checking#committed-effect-contracts), preserve `state.effect_ledger` (an optional array of strings) in the same atomic write as state and outbox. Missing means empty; never clear this history when acknowledging a delivery. Use one serialized writer per actor key. The embedded Python test graph requires that key as its `thread_id` and serial invocations on the same checkpoint history. Use `AutoOrgLangGraphEngine` with a durable actor store for production.
 
-**Canonical actor instance keys.** Both runtimes format `keyed_by` values with one shared canonical key function (`OrgStepKernel.ResolveEntityKey` / `IngressLane.CanonicalKey` in .NET, `actor_instance_key` / `canonical_key` in Python; golden vectors in `tests/fixtures/ingress/lane-vectors.json`) across actor state stores, advisory locks, Orleans grain IDs, rendezvous routing, and ingress lanes: booleans serialize as `true`/`false` and floats use invariant .NET round-trip (`"R"`) form (`1.0` -> `1`, `1e20` -> `1E+20`). If an existing database holds pre-unification rows keyed by `True`/`False` or non-canonical float strings (for example `1.0`), update both `actor_key` and the embedded `payload_json.key` in `autoorg_actors` as well as `actor_key` in `autoorg_outbox_claims` and `autoorg_reminders` before upgrading; for `json_dir`, update the embedded `key` inside actor and reminder JSON files and regenerate their hash-qualified filenames using the store's path naming.
+**Canonical actor instance keys.** Both runtimes format key values with one shared canonical key function (`OrgStepKernel.ResolveEntityKey` / `IngressLane.CanonicalKey` in .NET, `actor_instance_key` / `canonical_key` in Python; golden vectors in `tests/fixtures/ingress/lane-vectors.json`) across actor state stores, advisory locks, Orleans grain IDs, rendezvous routing, and ingress lanes: booleans serialize as `true`/`false` and floats use invariant .NET round-trip (`"R"`) form (`1.0` -> `1`, `1e20` -> `1E+20`). If an existing database holds pre-unification rows keyed by `True`/`False` or non-canonical float strings (for example `1.0`), update both `actor_key` and the embedded `payload_json.key` in `autoorg_actors` as well as `actor_key` in `autoorg_outbox_claims` and `autoorg_reminders` before upgrading; for `json_dir`, update the embedded `key` inside actor and reminder JSON files and regenerate their hash-qualified filenames using the store's path naming.
 
 ### Standalone MAF (`.NET 10`)
 
@@ -208,7 +208,7 @@ Pending batches remain inside the actor document. Azure Table property/entity li
 
 ### Durable actor reminders (`IReminderStore` & `ReminderScheduler`)
 
-Actor reminders (`schedule_reminder` / `cancel_reminder` / `on reminder`) automatically follow the `[actors]` backend via `ReminderStoreFactory` (`.NET`) and `resolve_reminder_store` (`Python`) — zero extra infrastructure or separate reminder daemon required. Ephemeral timers (`schedule_timer`) stay in-process inside a single min-heap `ActorTimerScheduler` (`TimeProvider` in `.NET`, `heapq` + `Condition` in `Python`).
+Actor reminders (`reminder` / `cancel reminder` / `on reminder`) automatically follow the `[actors]` backend via `ReminderStoreFactory` (`.NET`) and `resolve_reminder_store` (`Python`) — zero extra infrastructure or separate reminder daemon required. Ephemeral timers (`timer`) stay in-process inside a single min-heap `ActorTimerScheduler` (`TimeProvider` in `.NET`, `heapq` + `Condition` in `Python`).
 
 `ReminderScheduler` avoids busy-polling: it calls `PeekNextDueAsync()` to sleep until the exact next due timestamp, and wakes immediately when `StartWakeupListenerAsync()` delivers a push wakeup (or after `SafetyReconcileInterval` for stores without server-side push). Multi-org `aorg-server --mode api` isolates each tenant's reminders via `NamespacedReminderStore` (`{orgId}::` prefix).
 
@@ -300,7 +300,7 @@ Both runtimes create the current PostgreSQL schema directly. Use a fresh schema 
 
 ## 2. Agent conversation threads (`[threads]` and compaction)
 
-Agents marked `thread_by(key_field)` retain multi-turn conversation history across turns and restarts. Bind storage in `bindings/aorg.<env>.toml`:
+Agents marked `[key_field]` retain multi-turn conversation history across turns and restarts. Bind storage in `bindings/aorg.<env>.toml`:
 
 ```toml
 [threads]

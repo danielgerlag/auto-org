@@ -11,6 +11,13 @@ public static class AorgSyntax
 {
     public static string Print(Expr e) => Print(e, 0);
 
+    internal static int ScalarBuiltinArity(string name) => name switch
+    {
+        "is_empty" or "non_empty" or "not_empty" or "size" or "len" or "count" or "abs" => 1,
+        "min" or "max" => 2,
+        _ => 0
+    };
+
     public static bool ContainsApproval(Expr? predicate) => predicate switch
     {
         CallExpr call => call.FuncName == "approved_by" || call.Args.Any(ContainsApproval),
@@ -64,7 +71,7 @@ public static class AorgSyntax
         StashUntilStmt su => $"stash_until {Print(su.Condition)}",
         AssignStmt a => a.SetAdd ? $"{a.TargetField} += {Print(a.Value)}" : $"{a.TargetField} = {Print(a.Value)}",
         LetJudgeStmt lj => $"let {lj.VarName} = judge {lj.JudgeName}({Args(lj.Args)})",
-        LetDecideStmt ld => $"let {ld.VarName} = decide {ld.DecisionName}({Args(ld.Args)})",
+        LetDecideStmt ld => $"let {ld.VarName} = {ld.DecisionName}({Args(ld.Args)})",
         LetExternStmt le => $"let {le.VarName} = extern {le.ExternName}({Args(le.Args)})",
         LetCallStmt lc => lc.VarName is null
             ? $"call {lc.ToolName}.{lc.OpName}({Args(lc.Args)})"
@@ -77,10 +84,10 @@ public static class AorgSyntax
             : $"assign {rt.TaskName}({Args(rt.Args)}) -> {Print(rt.RolesExpr)} on_hash {Print(rt.PayloadHashExpr)}",
         EscalateStmt es => $"escalate {es.RoleName} reason {Literal(es.Reason)}",
         IfStmt i => $"if {Print(i.Condition)} {{ … }}" + (i.ElseBranch.Count > 0 ? " else { … }" : ""),
-        ScheduleTimerStmt t => $"schedule_timer {t.TimerName} after {t.AfterDuration}" + (t.EveryDuration is null ? "" : $" every {t.EveryDuration}"),
-        CancelTimerStmt ct => $"cancel_timer {ct.TimerName}",
-        ScheduleReminderStmt r => $"schedule_reminder {r.ReminderName} after {r.AfterDuration}" + (r.EveryDuration is null ? "" : $" every {r.EveryDuration}"),
-        CancelReminderStmt cr => $"cancel_reminder {cr.ReminderName}",
+        ScheduleTimerStmt t => $"timer {t.TimerName} after {t.AfterDuration}" + (t.EveryDuration is null ? "" : $" every {t.EveryDuration}"),
+        CancelTimerStmt ct => $"cancel timer {ct.TimerName}",
+        ScheduleReminderStmt r => $"reminder {r.ReminderName} after {r.AfterDuration}" + (r.EveryDuration is null ? "" : $" every {r.EveryDuration}"),
+        CancelReminderStmt cr => $"cancel reminder {cr.ReminderName}",
         _ => st.GetType().Name
     };
 

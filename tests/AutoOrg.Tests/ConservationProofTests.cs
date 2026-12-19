@@ -29,7 +29,7 @@ public sealed class ConservationProofTests
     public async Task AssuranceCannotOmitConservationOrDowngradeToDevelopmentTrust()
     {
         var source = Source.Replace("verify Ledger", "assurance P { require no_vacuity } verify Ledger")
-            .Replace("conservation Balanced:", "invariant Nonnegative: always forall s in Sender: s.debited >= 0 conservation Balanced:");
+            .Replace("conservation Balanced:", "invariant Nonnegative: forall s in Sender: s.debited >= 0 conservation Balanced:");
         var spec = AorgParser.Parse(source);
         Assert.Contains("conservation claims", InductionFuzzFragment.OutsideReasons(spec));
         var plain = spec with { Verifications = [spec.Verifications.Single().BoundedPart()] };
@@ -85,11 +85,11 @@ public sealed class ConservationProofTests
             Assert.Contains("AORG030", Assert.Throws<TlaEmitException>(() => TlaEmitter.EmitTlaModule(spec, v)).Message);
             Assert.Contains(ProofCertifier.Certify(spec, "induction").Failures, f => f.Contains(error.Message));
         }
-        var duplicate = Source.Replace("conservation Balanced:", "invariant Balanced: always true conservation Balanced:");
+        var duplicate = Source.Replace("conservation Balanced:", "invariant Balanced: true conservation Balanced:");
         Assert.Contains(StaticAnalyzer.Analyze(AorgParser.Parse(duplicate)), d => d.Code == "AORG030");
         Assert.Throws<FormatException>(() => AorgParser.Parse(Source.Replace("in_transit(Credit.amount)", "count(Credit)")));
         Assert.Throws<FormatException>(() => AorgParser.Parse(Source.Replace("sum(Sender.debited)", "sum(Sender.debited) - 1")));
-        Assert.Throws<FormatException>(() => AorgParser.Parse("""org Root { domain Sub from "./transfer.aorg" }""", Path.GetDirectoryName(Example)));
+        Assert.Throws<FormatException>(() => AorgParser.Parse("org Root domain Sub from \"./transfer.aorg\"", Path.GetDirectoryName(Example)));
     }
 
     [Fact]
@@ -130,7 +130,7 @@ public sealed class ConservationProofTests
             var path = Path.Combine(temp.FullName, "bad.aorg");
             var trace = Path.Combine(temp.FullName, "trace.json");
             await File.WriteAllTextAsync(path, Source.Replace("conservation Balanced:", """
-                invariant NoDebits: always forall s in Sender: s.debited == 0
+                invariant NoDebits: forall s in Sender: s.debited == 0
                 conservation Balanced:
                 """));
             var error = new StringWriter();
@@ -182,14 +182,13 @@ public sealed class ConservationProofTests
     public void BoxedLongCannotReuseProofOfCheckedIntegerRollback()
     {
         const string source = """
-            org Arithmetic {
+            org Arithmetic
               msg Step(id: Id)
-              actor Store keyed_by(id: Id) {
+              actor Store[id: Id] {
                 state { x: Int = 0 y: Int = 0 }
                 on m: Step from Client { if 2147483647 + 1 > 0 { x = 1 } }
               }
               verify V { conservation Balance: sum(Store.x) == sum(Store.y) }
-            }
             """;
         var spec = AorgParser.Parse(source);
         var cert = Assert.IsType<ProofCertificate>(ProofCertifier.Certify(spec, "induction").Certificate);
@@ -343,7 +342,7 @@ public sealed class ConservationProofTests
             {
                 using var http = new HttpClient { BaseAddress = new Uri(initial.App.Urls.Single()) };
                 (await http.PostAsJsonAsync("/v1/orgs/a/deploy", new { bundleJson, bindingsToml })).EnsureSuccessStatusCode();
-                (await http.PostAsJsonAsync("/v1/orgs/b/deploy", new { aorgSource = "org Healthy {}" })).EnsureSuccessStatusCode();
+                (await http.PostAsJsonAsync("/v1/orgs/b/deploy", new { aorgSource = "org Healthy" })).EnsureSuccessStatusCode();
                 await using var peer = await Start(inbox);
                 using var second = new HttpClient { BaseAddress = new Uri(peer.App.Urls.Single()) };
                 (await second.GetAsync("/v1/orgs/b/state")).EnsureSuccessStatusCode();
@@ -548,7 +547,7 @@ public sealed class ConservationProofTests
         Assert.Equal(System.Net.HttpStatusCode.UnprocessableEntity, localRegistry.StatusCode);
         Assert.Contains("shared PostgreSQL registry", await localRegistry.Content.ReadAsStringAsync());
         Assert.Null(await registry.GetAsync("example"));
-        (await http.PostAsJsonAsync("/v1/orgs/example/deploy", new { aorgSource = "org Ordinary {}" })).EnsureSuccessStatusCode();
+        (await http.PostAsJsonAsync("/v1/orgs/example/deploy", new { aorgSource = "org Ordinary" })).EnsureSuccessStatusCode();
         await server.App.StopAsync();
     }
 
@@ -603,15 +602,14 @@ public sealed class ConservationProofTests
     public async Task EffectProofDoesNotMaskUnsupportedConservationOrPublishPartialEvidence()
     {
         var source = Source.Replace("actor Sender", """
-            tool Audit {
-              effect: external_irreversible
-              op record(id: Id, amount: Int) -> Str
+            irreversible tool Audit {
+              record(id: Id, amount: Int) -> Str
             }
             actor Sender
             """)
             .Replace(Send, $"call Audit.record(id, d.amount) {Send}")
             .Replace("conservation Balanced:", """
-                effect Positive: always on Audit.record(id, amount) from Sender: amount > 0
+                effect Audit.record from Sender { invariant Positive: amount > 0 }
                 conservation Balanced:
                 """);
         var spec = AorgParser.Parse(source);
@@ -650,10 +648,10 @@ public sealed class ConservationProofTests
     public async Task RankedAndConservationProofsKeepSeparateAssumptionsAndReplayQueries()
     {
         const string source = """
-            org Work {
+            org Work
               msg Start(id: Id)
               msg Tick(id: Id)
-              actor Job keyed_by(id: Id) {
+              actor Job[id: Id] {
                 state { remaining: Int = 0 reserved: Int = 0 }
                 on s: Start from Client {
                   if remaining == 0 && reserved == 0 {
@@ -668,14 +666,13 @@ public sealed class ConservationProofTests
                 }
               }
               verify Jobs {
-                bounds { Id: {"A"} MaxWorldInputsPerKey: {1} }
-                world_emit Client : Start -> Job
-                invariant Paired: always forall j in Job: j.remaining == j.reserved
+                bounds { Id: {"A"} max_world_inputs_per_key: 1 }
+                input Client: Start -> Job
+                invariant Paired: forall j in Job: j.remaining == j.reserved
                 conservation Balanced: sum(Job.remaining) == sum(Job.reserved)
                 temporal Drains: forall j in Job: whenever j.remaining > 0 eventually j.remaining == 0
                   decreases j.remaining under fair_delivery Tick
               }
-            }
             """;
         var spec = AorgParser.Parse(source);
         var result = ProofCertifier.Certify(spec, "induction");
@@ -880,10 +877,9 @@ public sealed class ConservationProofTests
             var rejected = Path.Combine(temp.FullName, "rejected");
             Assert.False(SmtProofArtifacts.Export(AorgParser.Parse(Source.Replace(Retry, "")), rejected, 30_000).Passed);
             var empty = AorgParser.Parse("""
-                org Empty {
+                org Empty
                   actor Store { state { x: Int = 0 y: Int = 0 } }
                   verify V { conservation Equal: sum(Store.x) == sum(Store.y) }
-                }
                 """);
             Assert.Throws<NotSupportedException>(() => SmtProofArtifacts.Export(empty, rejected, 30_000));
             Assert.False(Directory.Exists(rejected));
@@ -901,7 +897,7 @@ public sealed class ConservationProofTests
             (Retry, ""), (Retry, "require false"), (Retry, Retry + " require false"),
             (Fits, "true"), (Fits, "c.amount > 0"),
             ("credited = credited + c.amount", "credited = credited + 1"),
-            ("debited: Int = 0", "debited: Int = 1")
+            ("debited = 0", "debited = 1")
         })
         {
             var ob = Prove(Source.Replace(from, to));
@@ -921,12 +917,12 @@ public sealed class ConservationProofTests
         {
             ("from Sender | Receiver", "from Sender | Receiver | Client"),
             ("from Sender | Receiver", "from Receiver"),
-            ("world_emit Client: Debit -> Sender", "world_emit Client: Credit -> Receiver"),
+            ("input Client: Debit -> Sender", "input Client: Credit -> Receiver"),
             (Send, "emit Credit(d.destination, d.amount) -> External"),
             ("require d.amount > 0", ""), (Send, "emit Credit(d.destination) -> Receiver"),
             (Retry, "stash_until false"), ("actor Receiver", "reentrant actor Receiver"),
-            ("conservation Balanced:", "invariant Cap: always forall r in Receiver: r.credited < 42 conservation Balanced:"),
-            ("debited: Int = 0", "debited: Int = 0.0")
+            ("conservation Balanced:", "invariant Cap: forall r in Receiver: r.credited < 42 conservation Balanced:"),
+            ("debited = 0", "debited: Int = 0.0")
         })
         {
             var ob = Prove(Source.Replace(from, to));
@@ -957,7 +953,7 @@ public sealed class ConservationProofTests
         var source = Source.Replace("msg Credit", "msg Hop(id: Id, n: Int) msg Credit")
             .Replace(Send, "emit Hop(d.destination, d.amount) -> Relay")
             .Replace("actor Receiver", """
-                actor Relay keyed_by(id: Id) {
+                actor Relay[id: Id] {
                   state { a: Int = 5 b: Int = 5 }
                   on h: Hop from Sender { emit Credit(id, h.n) -> Receiver }
                 }

@@ -12,7 +12,7 @@
     "propertiesProved": [
       "BoundedRefund"
     ],
-    "verifierVersion": "aorg-verify/0.1.0-preview.5\u002B89db21e27e9c877aee6432b241f296cf4030d65a\u002Bbfs",
+    "verifierVersion": "aorg-verify/0.1.0-preview.5\u002B29b9fd91ee4cc78f2dc142ab00f05e373b6a21d4\u002Bbfs",
     "certificate": {
       "schema": "https://auto-org.dev/proof-certificate/v1",
       "orgName": "ExternContractGate",
@@ -27,8 +27,8 @@
       "passed": true,
       "verifier": {
         "tool": "aorg-verify",
-        "version": "0.1.0-preview.5\u002B89db21e27e9c877aee6432b241f296cf4030d65a",
-        "assemblySha256": "0e37feb8d962866c5eef43665765be3c9fd98609e53fd06354937a13fc08a296"
+        "version": "0.1.0-preview.5\u002B29b9fd91ee4cc78f2dc142ab00f05e373b6a21d4",
+        "assemblySha256": "d37f680bd146501121f73c4c261cc75dc2bbb3247513195f4fa89cb7bb21f8af"
       },
       "bounds": [
         {
@@ -76,7 +76,7 @@
             "partial-order: steps of different \u0060order_id\u0060 correlation keys that commute are not interleaved in every order"
           ],
           "limitsHit": [
-            "World inputs were limited to 2 per key for \u0060world_emit Customer : RefundRequest -\u003E RefundDesk\u0060; raise \u0060MaxWorldInputsPerKey\u0060 to explore longer input sequences."
+            "World inputs were limited to 2 per key for \u0060input Customer: RefundRequest -\u003E RefundDesk\u0060; raise \u0060max_world_inputs_per_key\u0060 to explore longer input sequences."
           ],
           "actorKeyCounts": {
             "RefundDesk": 1
@@ -86,6 +86,7 @@
             "MaxMailboxes": "3",
             "MaxAgentSteps": "1",
             "MaxRepeatTicks": "2",
+            "MaxSuspendedTurns": "4",
             "MaxWorldInputsPerKey": "2",
             "MaxAgentEmitsPerActivation": "2",
             "AgentKeyPinning": "True",
@@ -158,7 +159,39 @@
           "fuzzValidatedFragment": null
         }
       ],
-      "issuedAt": "2026-12-17T17:44:11.9147650\u002B00:00"
+      "issuedAt": "2026-12-19T18:20:50.2639906\u002B00:00",
+      "runtime": {
+        "suite": "https://auto-org.dev/kernel-conformance/v1",
+        "kernel": "aorg-step-kernel",
+        "vectorsSha256": "0bb42e56affccc225426c4e3d363650b05d810167acac36d8f914b191c521e05",
+        "vectors": [
+          {
+            "name": "RefundDesk_on_RefundRequest",
+            "actorName": "RefundDesk",
+            "entityKey": "CONF-1",
+            "envelope": {
+              "correlationId": "CONF-1",
+              "envelopeId": "conf_RefundDesk_RefundRequest_1",
+              "msgType": "RefundRequest",
+              "payload": {
+                "captured_usd": 40,
+                "days_used": 40,
+                "order_id": "CONF-1"
+              },
+              "sender": "Customer",
+              "target": "RefundDesk"
+            },
+            "mockJudgeResult": null,
+            "expectedOutcome": "contract_violation",
+            "expectedFields": {
+              "captured_usd": 0,
+              "refund_usd": 0,
+              "settled": false
+            },
+            "expectedIrreversibleIdempotencyKeys": []
+          }
+        ]
+      }
     }
   },
   "ir": {
@@ -559,5 +592,5 @@
     "migrateDecls": null,
     "roleTasks": null
   },
-  "rawSource": "org ExternContractGate version \u00221.0.0\u0022 {\n  msg RefundRequest(order_id: Id, captured_usd: Int, days_used: Int)\n  msg RefundIssued(order_id: Id, refund_usd: Int)\n\n  tool PaymentApi {\n    effect: external_irreversible\n    op issue_refund(order_id: Id, amount_usd: Int) -\u003E Str\n  }\n\n  // Contract-checked host function:\n  // .NET invokes via async IOrgExternDispatcher.InvokeAsync (Task\u003Cobject?\u003E);\n  // Python invokes via sync externs[\u0022calc_prorated_refund\u0022].\n  // If host code violates \u0060ensures\u0060, OrgStepKernel rolls back the turn BEFORE PaymentApi runs!\n  extern fn calc_prorated_refund(captured_usd: Int, days_used: Int) -\u003E Int\n    ensures result \u003E= 0 \u0026\u0026 result \u003C= captured_usd\n\n  actor RefundDesk keyed_by(order_id: Id) {\n    state {\n      settled: Bool = false\n      captured_usd: Int = 0\n      refund_usd: Int = 0\n    }\n\n    on req: RefundRequest from Customer {\n      require !settled\n      // No refund can satisfy \u0060ensures\u0060 for a negative captured amount, so reject it before calling the host.\n      require req.captured_usd \u003E= 0\n      let refund = extern calc_prorated_refund(req.captured_usd, req.days_used)\n      settled = true\n      captured_usd = req.captured_usd\n      refund_usd = refund\n      if refund \u003E 0 {\n        call PaymentApi.issue_refund(req.order_id, refund)\n      }\n      emit RefundIssued(req.order_id, refund) -\u003E External\n    }\n  }\n\n  verify RefundSafety {\n    bounds {\n      Id: {\u0022ORD-1\u0022}\n      captured_usd: {100, 300}\n      days_used: {0, 5, 30}\n      calc_prorated_refund: {0, 50, 100}\n      MaxMailboxes: {3}\n      MaxAgentSteps: {1}\n    }\n    world_emit Customer : RefundRequest -\u003E RefundDesk\n    invariant BoundedRefund:\n      always forall r in RefundDesk:\n        r.refund_usd \u003E= 0 \u0026\u0026 r.refund_usd \u003C= r.captured_usd\n  }\n}\n"
+  "rawSource": "org ExternContractGate version \u00221.0.0\u0022\r\n\r\nmsg RefundRequest(order_id: Id, captured_usd: Int, days_used: Int)\r\nmsg RefundIssued(order_id: Id, refund_usd: Int)\r\n\r\nirreversible tool PaymentApi {\r\n  issue_refund(order_id: Id, amount_usd: Int) -\u003E Str\r\n}\r\n\r\n// Contract-checked host function:\r\n// .NET invokes via async IOrgExternDispatcher.InvokeAsync (Task\u003Cobject?\u003E);\r\n// Python invokes via sync externs[\u0022calc_prorated_refund\u0022].\r\n// If host code violates \u0060ensures\u0060, OrgStepKernel rolls back the turn BEFORE PaymentApi runs!\r\nextern calc_prorated_refund(captured_usd: Int, days_used: Int) -\u003E Int\r\n  ensures result \u003E= 0 \u0026\u0026 result \u003C= captured_usd\r\n\r\nactor RefundDesk[order_id: Id] {\r\n  state {\r\n    settled = false\r\n    captured_usd = 0\r\n    refund_usd = 0\r\n  }\r\n\r\n  on req: RefundRequest from Customer {\r\n    require !settled\r\n    // No refund can satisfy \u0060ensures\u0060 for a negative captured amount, so reject it before calling the host.\r\n    require req.captured_usd \u003E= 0\r\n    let refund = extern calc_prorated_refund(req.captured_usd, req.days_used)\r\n    settled = true\r\n    captured_usd = req.captured_usd\r\n    refund_usd = refund\r\n    if refund \u003E 0 {\r\n      call PaymentApi.issue_refund(req.order_id, refund)\r\n    }\r\n    emit RefundIssued(req.order_id, refund) -\u003E External\r\n  }\r\n}\r\n\r\nverify RefundSafety {\r\n  bounds {\r\n    Id: {\u0022ORD-1\u0022}\r\n    captured_usd: {100, 300}\r\n    days_used: {0, 5, 30}\r\n    calc_prorated_refund: {0, 50, 100}\r\n    max_mailboxes: 3\r\n    max_agent_steps: 1\r\n  }\r\n  input Customer: RefundRequest -\u003E RefundDesk\r\n  invariant BoundedRefund:\r\n    forall r in RefundDesk:\r\n      r.refund_usd \u003E= 0 \u0026\u0026 r.refund_usd \u003C= r.captured_usd\r\n}\r\n"
 }

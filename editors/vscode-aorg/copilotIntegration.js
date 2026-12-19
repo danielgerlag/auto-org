@@ -25,7 +25,7 @@ function loadAuthoringSkill(vscodeApi, extensionPath) {
       }
     } catch {}
   }
-  return 'Author valid .aorg specifications with org, msg, tool, role, role_task, agent, actor, policy, and verify blocks.';
+  return 'Author valid .aorg specifications with a file-scoped org header and msg, tool, role, task, approval, agent, actor, policy, and verify declarations.';
 }
 
 function formatVerificationReport(state) {
@@ -292,7 +292,7 @@ function registerCopilotIntegration(context, deps) {
 
       const sections = [
         'You are the @aorg assistant for Autonomous Organization Language (.aorg) specifications.',
-        'Follow the .aorg authoring skill strictly. Never invent unsupported syntax or bind external_irreversible tools to agents.',
+        'Follow the .aorg authoring skill strictly. Never invent unsupported syntax or bind irreversible tools to agents.',
         '',
         '## .aorg Authoring Skill',
         skill,

@@ -1,6 +1,6 @@
 ---
 title: Core Declarations
-description: Complete syntax and semantics for import, lib, enum, msg, tool, extern fn, memory, memory_group, skill, role, and policy in .aorg.
+description: Complete syntax and semantics for import, lib, enum, msg, tool, extern, memory, group, skill, role, and policy in .aorg.
 ---
 
 # Core declarations
@@ -9,18 +9,16 @@ This page covers the foundational declarations that define an organization's con
 
 ## Imports and libraries (`import`, `lib`)
 
-Reusable libraries declare a `lib` header and can export `enum`, `msg`, `tool`, `extern fn`, `judge`, `decision`, `role`, `policy`, and `skill` definitions.
+Reusable libraries declare a file-scoped `lib` header and can export enums, messages, tools, externs, judges, decisions, roles, tasks (including approvals), policies, and skills.
 
 ```aorg
 // shared/controls.aorg
-lib SharedControls version "1.0.0" {
-  role SecurityLead {
-    sla: 2h on_timeout -> expire
-  }
+lib SharedControls version "1.0.0"
 
-  policy StrictTaint {
-    deny classification(Restricted) ~> external
-  }
+role SecurityLead sla 2h timeout expire
+
+policy StrictTaint {
+  deny classification(Restricted) ~> external
 }
 ```
 
@@ -30,9 +28,9 @@ Import libraries at the top of an `org` (or another `lib`) file before the heade
 import "./shared/controls.aorg" as Ctrl
 import "github:org/aorg-libs/common.aorg@v1.2.0"
 
-org MyOrg version "1.0.0" {
-  // Refer to Ctrl.SecurityLead, Ctrl.StrictTaint, etc.
-}
+org MyOrg version "1.0.0"
+
+// Refer to Ctrl.SecurityLead, Ctrl.StrictTaint, etc.
 ```
 
 - Local relative paths resolve against the importing file's directory.
@@ -60,17 +58,65 @@ Declares a strongly typed immutable message envelope. Messages are part of `cont
 ```aorg
 msg OrderSubmitted(order_id: Id, amount: Int, risk: Float)
 msg OrderApproved(order_id: Id, amount: Int)
-role_task ApproveOrder(order_id: Id, amount_usd: Int) {
-  prompt: "Review and approve high-value order"
+```
+
+## Tasks and approvals (`task`, `approval`)
+
+Use `task` for a structured response. The prompt describes the work; parameters supply context. Include `authorizes when` if a qualifying response should grant authority for a bound effect.
+
+```aorg
+task ReviewOrder(order_id: Id, amount_usd: Int) {
+  prompt "Choose the outcome and explain any rejection."
   response {
-    approved: Bool
+    outcome: ApprovalOutcome
     optional reason: Str = ""
   }
-  authorizes when approved
+  authorizes when outcome == Approved
+}
+
+```
+
+`approval` supplies `approved: Bool` and `authorizes when approved` automatically. Write extra response fields directly in its body. Both forms support optional fields with defaults and use the same role-task response path. Here is a complete approval gate:
+
+```aorg
+org OrderReview version "1.0.0"
+
+msg ChargeRequested(order_id: Id, amount: Int)
+role Manager sla 4h timeout expire
+approval ApproveOrder(order_id: Id, amount_usd: Int) {
+  prompt "Approve this high-value order?"
+  optional reason: Str = ""
+}
+irreversible tool PaymentApi {
+  charge(order_id: Id, amount: Int) -> Str
+}
+
+actor ChargeGate[order_id: Id] {
+  state { pending = 0 closed = false }
+
+  on ChargeRequested { amount } from Client {
+    require !closed && pending == 0 && amount > 0
+    pending = amount
+    assign ApproveOrder(order_id, amount) -> Manager for PaymentApi.charge(order_id, amount)
+  }
+
+  on r: ApproveOrder from Manager {
+    require !closed && pending > 0
+    closed = true
+    if r.approved { call PaymentApi.charge(order_id, pending) }
+  }
+}
+
+verify PaymentSafety {
+  input Client: ChargeRequested -> ChargeGate
+  effect PaymentApi.charge from ChargeGate {
+    invariant ApprovedCharge: approved_by(Manager)
+    at_most_once SingleCharge by order_id
+  }
 }
 ```
 
-Use `role_task` to define any typed work item assigned to a `role` — binary sign-offs (`Bool`), multiple-choice decisions (`enum`), open-ended questions (`Str`), or structured multi-field forms (with optional fields `optional name: T = <default>`). Include `authorizes when <expr>` when the task authorizes an `approved_by(...)` effect contract.
+The target can be one role or a role set such as `{Manager, FinanceLead}`. `for` binds the full operation and evaluated arguments; it does not execute the operation. For an explicit digest use `on_hash expr` instead. Handle the later response with `on r: ApproveOrder from Manager`, and expiry with `on timeout t: ApproveOrder`. See [committed effect contracts](/verification/model-checking#committed-effect-contracts).
 
 ---
 
@@ -79,40 +125,38 @@ Use `role_task` to define any typed work item assigned to a `role` — binary si
 Declares an external capability boundary, its side-effect class, its operations, and an optional per-call USD cost used by formal budget verification (`OrgModelChecker`) and as the default runtime cost when TOML `[tools.<Name>].cost_usd_per_call` is omitted.
 
 ```aorg
-// Typed op signatures (recommended for agents and Plane 2 interface generation)
-tool WorkspaceSandbox {
-  effect: sandboxed_mutating
+sandboxed tool WorkspaceSandbox {
+  read_code(path: Str) -> Str
+  write_code(path: Str, content: Str) -> Str
+  compute_hash() -> Hash
   cost_usd: 0.01
-  op read_code(path: Str) -> Str
-  op write_code(path: Str, content: Str) -> Str
-  op compute_hash() -> Hash
 }
 
-// Compact ops shorthand (defaults each op to untyped args -> Str)
-tool ShippingApi {
-  effect: external_irreversible
+irreversible tool ShippingApi {
+  dispatch_shipment(order_id: Id) -> Str
   cost_usd: 0.04
-  ops: [dispatch_shipment]
 }
 ```
+
+Put the effect class before `tool`. Each operation starts with its name and a parameter list, even if empty. An omitted return type defaults to `Str`. `cost_usd` applies to each call to the tool.
 
 ### Effect classes
 
 | Effect class | Execution phase | Return binding in actor (`let x = call ...`) | Policy guidance |
 | :--- | :--- | :---: | :--- |
 | `pure` | Pre-commit (no side effects) | Allowed | Safe on agents and actors |
-| `read_only` | Pre-commit (external read) | Allowed | Safe on agents and actors |
-| `sandboxed_mutating` | Pre-commit (isolated container/workspace) | Allowed | Safe on agents and actors |
-| `external_irreversible` | Post-commit durable outbox only | Forbidden (`AORG012`) | Block on agents with `policy`; gate via actor |
+| `readonly` | Pre-commit (external read) | Allowed | Safe on agents and actors |
+| `sandboxed` | Pre-commit (isolated container/workspace) | Allowed | Safe on agents and actors |
+| `irreversible` | Post-commit durable outbox only | Forbidden (`AORG012`) | Block on agents with `policy`; gate via actor |
 
 ---
 
-## Extern functions (`extern fn`)
+## Extern functions (`extern`)
 
 Declares a host-implemented leaf function with an optional `ensures` postcondition:
 
 ```aorg
-extern fn calc_prorated_refund(captured_usd: Int, days_used: Int) -> Int
+extern calc_prorated_refund(captured_usd: Int, days_used: Int) -> Int
   ensures result >= 0 && result <= captured_usd
 ```
 
@@ -135,15 +179,15 @@ let refund = extern calc_prorated_refund(req.captured_usd, req.days_used)
 | `.NET 10` (MAF & Orleans) | `IOrgExternDispatcher.InvokeAsync(...) -> Task<object?>` | Native `async`/`await` supported (awaited before turn commit). |
 | `Python 3.12` (LangGraph) | `externs={"fn_name": Callable[[dict], Any]}` | Synchronous callable inside LangGraph's `dispatch_node` (blocking I/O works; bare `async def` is not awaited). |
 
-Because `extern fn` executes **pre-commit** (before durable actor state or the post-commit outbox is written), a turn that later fails a `require` guard, violates `ensures`, or crashes before commit can be retried. Follow two rules:
+Because `extern` executes **pre-commit** (before durable actor state or the post-commit outbox is written), a turn that later fails a `require` guard, violates `ensures`, or crashes before commit can be retried. Follow two rules:
 
-1. **Read-only and idempotent only.** Async or sync read-only lookups (exchange rates, pricing tables, policy lookups, parsing, math) are safe. Never perform irreversible mutations inside an `extern fn`.
-2. **Use `tool` when you do not need `ensures`.** Declare `read_only` or `external_irreversible` `tool`s for standard external API calls so they participate in `cost_usd` budget accounting, telemetry spans, declarative TOML/MCP/CLI bindings, and visualizer edges.
+1. **Read-only and idempotent only.** Async or sync read-only lookups (exchange rates, pricing tables, policy lookups, parsing, math) are safe. Never perform irreversible mutations inside an `extern`.
+2. **Use `tool` when you do not need `ensures`.** Declare `readonly` or `irreversible` `tool`s for standard external API calls so they participate in `cost_usd` budget accounting, telemetry spans, declarative TOML/MCP/CLI bindings, and visualizer edges.
 
 ### Host wiring snippets
 
 ```csharp
-// .NET 10: async read-only lookup behind `extern fn ... ensures`
+// .NET 10: async read-only lookup behind `extern ... ensures`
 sealed class ProrationExternDispatcher : IOrgExternDispatcher
 {
     public async Task<object?> InvokeAsync(
@@ -175,15 +219,15 @@ See the full runnable offline `.NET` and `Python` example in `examples/ExternCon
 
 ---
 
-## Memory and memory groups (`memory`, `memory_group`)
+## Memory and memory groups (`memory`, `group`)
 
 ### Memory stores
 
 ```aorg
-memory SupportPolicy : artifact { classification: Internal }
-memory FaqLessons    : semantic { classification: Internal }
-memory AuditLog      : log      { classification: Confidential }
-memory CustomerPii   : kv       { classification: Restricted }
+memory SupportPolicy: artifact Internal
+memory FaqLessons: semantic Internal
+memory AuditLog: log Confidential
+memory CustomerPii: kv Restricted
 ```
 
 - **Kinds**: `kv`, `log`, `semantic`, `graph`, `artifact`.
@@ -191,15 +235,15 @@ memory CustomerPii   : kv       { classification: Restricted }
 
 ### Memory groups
 
-Principals (`agent` and `actor`) never access `memory` directly; they bind one or more `memory_group`s:
+Agents and actors access shared stores through named groups. Bind one or more with `memory SupportContext, GovernanceOps` inside the agent or actor body:
 
 ```aorg
-memory_group SupportContext {
+group SupportContext {
   SupportPolicy: read
   FaqLessons: read | propose
 }
 
-memory_group GovernanceOps {
+group GovernanceOps {
   FaqLessons: read | curate
   AuditLog: read | append
 }
@@ -236,20 +280,12 @@ Static analyzer check `AORG017` warns if resolved skill text contains suspicious
 
 ## Roles (`role`)
 
-Declares a human governance authority with an SLA duration and deterministic timeout action.
+Declares an external authority, optionally with an SLA duration and deterministic timeout action.
 
 ```aorg
-role Manager {
-  sla: 4h on_timeout -> expire
-}
-
-role VPFinance {
-  sla: 30m on_timeout -> escalate(CFO)
-}
-
-role CFO {
-  sla: 24h on_timeout -> expire
-}
+role Manager sla 4h timeout expire
+role VPFinance sla 30m timeout escalate(CFO)
+role CFO
 ```
 
 - Duration units: `s` (seconds), `m` (minutes), `h` (hours), `d` (days).

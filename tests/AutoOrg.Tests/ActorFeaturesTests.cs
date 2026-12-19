@@ -20,7 +20,7 @@ namespace AutoOrg.Tests;
 public sealed class ActorFeaturesTests
 {
     private const string FullActorFeaturesSpec = """
-        org ActorFeaturesOrg version "1.0.0" {
+        org ActorFeaturesOrg version "1.0.0"
           msg PriceReq(req_id: Id, raw_usd: Int)
           msg PriceNormalized(req_id: Id, final_usd: Int)
           msg OpenTicket(ticket_id: Id)
@@ -29,9 +29,8 @@ public sealed class ActorFeaturesTests
           msg CheckWork(work_id: Id, tag: Str)
           msg WorkDone(work_id: Id, tag: Str)
 
-          tool SlowApi {
-            effect: read_only
-            op inspect(tag: Str) -> Str
+          readonly tool SlowApi {
+            inspect(tag: Str) -> Str
           }
 
           stateless actor PriceNormalizer {
@@ -41,7 +40,7 @@ public sealed class ActorFeaturesTests
             }
           }
 
-          actor EscalationWatch keyed_by(ticket_id: Id) {
+          actor EscalationWatch[ticket_id: Id] {
             state {
               closed: Bool = false
               timer_hits: Int = 0
@@ -49,8 +48,8 @@ public sealed class ActorFeaturesTests
             }
 
             on o: OpenTicket from Gateway {
-              schedule_timer soft_ping after 80ms
-              schedule_reminder sla_breach after 120ms
+              timer soft_ping after 80ms
+              reminder sla_breach after 120ms
             }
 
             on timer soft_ping {
@@ -67,12 +66,12 @@ public sealed class ActorFeaturesTests
 
             on c: CloseTicket from Gateway {
               closed = true
-              cancel_timer soft_ping
-              cancel_reminder sla_breach
+              cancel timer soft_ping
+              cancel reminder sla_breach
             }
           }
 
-          reentrant actor ConcurrentInspector keyed_by(work_id: Id) {
+          reentrant actor ConcurrentInspector[work_id: Id] {
             state {
               completed: Int = 0
             }
@@ -85,12 +84,11 @@ public sealed class ActorFeaturesTests
           }
 
           verify SafetyCheck {
-            bounds { Id: {"T1"} raw_usd: {100} tag: {"a"} inspect: {"OK"} MaxMailboxes: {6} MaxAgentSteps: {0} }
-            world_emit Gateway : OpenTicket -> EscalationWatch
-            invariant NonNegHits: always forall e in EscalationWatch: e.reminder_hits >= 0 && e.timer_hits >= 0
+            bounds { Id: {"T1"} raw_usd: {100} tag: {"a"} inspect: {"OK"} max_mailboxes: 6 max_agent_steps: 0 }
+            input Gateway: OpenTicket -> EscalationWatch
+            invariant NonNegHits: forall e in EscalationWatch: e.reminder_hits >= 0 && e.timer_hits >= 0
             temporal ReminderEventuallyFires: eventually forall e in EscalationWatch: e.reminder_hits >= 1 || e.closed
           }
-        }
         """;
 
     [Fact]
@@ -108,44 +106,42 @@ public sealed class ActorFeaturesTests
         Assert.True(reentrant.IsReentrant);
         Assert.All(reentrant.Handlers, h => Assert.True(h.IsReentrant));
 
-        // AORG026: stateless actor cannot have state, keyed_by, stash_until, timers, or reminders
+        // AORG026: stateless actor cannot have state, an actor key, stash_until, timers, or reminders
         const string badStateless = """
-            org BadStateless version "1.0.0" {
+            org BadStateless version "1.0.0"
               msg Go(id: Id)
-              stateless actor Bad keyed_by(id: Id) {
+              stateless actor Bad[id: Id] {
                 state { x: Int = 0 }
                 on g: Go from Gateway {
                   stash_until x > 0
-                  schedule_timer t1 after 10s
-                  schedule_reminder r1 after 10s
+                  timer t1 after 10s
+                  reminder r1 after 10s
                 }
                 on timer t1 { x = 1 }
                 on reminder r1 { x = 1 }
               }
-            }
             """;
         var badStatelessDiags = StaticAnalyzer.Analyze(AorgParser.Parse(badStateless));
         Assert.Contains(badStatelessDiags, d => d.Code == "AORG026" && d.Message.Contains("state"));
-        Assert.Contains(badStatelessDiags, d => d.Code == "AORG026" && d.Message.Contains("keyed_by"));
+        Assert.Contains(badStatelessDiags, d => d.Code == "AORG026" && d.Message.Contains("actor key"));
         Assert.Contains(badStatelessDiags, d => d.Code == "AORG026" && d.Message.Contains("stash_until"));
         Assert.Contains(badStatelessDiags, d => d.Code == "AORG026" && d.Message.Contains("timer"));
         Assert.Contains(badStatelessDiags, d => d.Code == "AORG026" && d.Message.Contains("reminder"));
 
         // AORG027 & AORG028 & AORG029: unknown timer/reminder + stash_until inside tick handler
         const string badTicks = """
-            org BadTicks version "1.0.0" {
+            org BadTicks version "1.0.0"
               msg Go(id: Id)
-              actor A keyed_by(id: Id) {
+              actor A[id: Id] {
                 state { ready: Bool = false }
                 on g: Go from Gateway {
-                  schedule_timer missing_timer after 5s
-                  schedule_reminder missing_rem after 5s
+                  timer missing_timer after 5s
+                  reminder missing_rem after 5s
                 }
                 on timer existing_timer {
                   stash_until ready
                 }
               }
-            }
             """;
         var tickDiags = StaticAnalyzer.Analyze(AorgParser.Parse(badTicks));
         Assert.Contains(tickDiags, d => d.Code == "AORG027");
@@ -158,19 +154,18 @@ public sealed class ActorFeaturesTests
     {
         // 1. Ephemeral timer CANNOT guarantee liveness (BFS explores timer loss on crash/deactivation -> FAILS!)
         const string timerLivenessSpec = """
-            org TimerLiveness version "1.0.0" {
+            org TimerLiveness version "1.0.0"
               msg Start(id: Id)
-              actor Watch keyed_by(id: Id) {
+              actor Watch[id: Id] {
                 state { done: Bool = false }
-                on s: Start from Gateway { schedule_timer t1 after 5s }
+                on s: Start from Gateway { timer t1 after 5s }
                 on timer t1 { done = true }
               }
               verify CheckTimer {
-                bounds { Id: {"K1"} MaxMailboxes: {4} MaxAgentSteps: {0} }
-                world_emit Gateway : Start -> Watch
+                bounds { Id: {"K1"} max_mailboxes: 4 max_agent_steps: 0 }
+                input Gateway: Start -> Watch
                 temporal MustFinish: eventually forall w in Watch: w.done
               }
-            }
             """;
         var timerSpec = AorgParser.Parse(timerLivenessSpec);
         var timerRep = OrgModelChecker.Verify(timerSpec, timerSpec.Verifications[0]);
@@ -179,19 +174,18 @@ public sealed class ActorFeaturesTests
 
         // 2. Durable reminder DOES guarantee liveness (survives crash -> PASSES!)
         const string reminderLivenessSpec = """
-            org ReminderLiveness version "1.0.0" {
+            org ReminderLiveness version "1.0.0"
               msg Start(id: Id)
-              actor Watch keyed_by(id: Id) {
+              actor Watch[id: Id] {
                 state { done: Bool = false }
-                on s: Start from Gateway { schedule_reminder r1 after 5s }
+                on s: Start from Gateway { reminder r1 after 5s }
                 on reminder r1 { done = true }
               }
               verify CheckReminder {
-                bounds { Id: {"K1"} MaxMailboxes: {4} MaxAgentSteps: {0} }
-                world_emit Gateway : Start -> Watch
+                bounds { Id: {"K1"} max_mailboxes: 4 max_agent_steps: 0 }
+                input Gateway: Start -> Watch
                 temporal MustFinish: eventually forall w in Watch: w.done
               }
-            }
             """;
         var remSpec = AorgParser.Parse(reminderLivenessSpec);
         var remRep = OrgModelChecker.Verify(remSpec, remSpec.Verifications[0]);
@@ -203,13 +197,12 @@ public sealed class ActorFeaturesTests
 
         // 3. Reentrancy TOCTOU check: non-reentrant Wallet PASSES, reentrant Wallet FAILS balance >= 0!
         const string walletTemplate = """
-            org WalletOrg version "1.0.0" {
+            org WalletOrg version "1.0.0"
               msg Withdraw(acct: Id, amount: Int)
-              tool FraudApi {
-                effect: read_only
-                op check(amount: Int) -> Str
+              readonly tool FraudApi {
+                check(amount: Int) -> Str
               }
-              {MOD}actor Wallet keyed_by(acct: Id) {
+              {MOD}actor Wallet[acct: Id] {
                 state { balance: Int = 100 }
                 on w: Withdraw from Client {
                   require balance >= w.amount
@@ -218,11 +211,10 @@ public sealed class ActorFeaturesTests
                 }
               }
               verify WalletSafety {
-                bounds { Id: {"A1"} amount: {60, 70} check: {"OK"} MaxMailboxes: {6} MaxAgentSteps: {0} }
-                world_emit Client : Withdraw -> Wallet
-                invariant NonNegativeBalance: always forall w in Wallet: w.balance >= 0
+                bounds { Id: {"A1"} amount: {60, 70} check: {"OK"} max_mailboxes: 6 max_agent_steps: 0 }
+                input Client: Withdraw -> Wallet
+                invariant NonNegativeBalance: forall w in Wallet: w.balance >= 0
               }
-            }
             """;
 
         var safeSpec = AorgParser.Parse(walletTemplate.Replace("{MOD}", ""));
@@ -543,19 +535,18 @@ public sealed class ActorFeaturesTests
 
             // Also prove TlaEmitter output for a timer/reminder spec parses & passes real TLC if available!
             var remSpec = AorgParser.Parse("""
-                org TlcRemOrg version "1.0.0" {
+                org TlcRemOrg version "1.0.0"
                   msg Start(id: Id)
-                  actor Watch keyed_by(id: Id) {
+                  actor Watch[id: Id] {
                     state { done: Bool = false }
-                    on s: Start from Gateway { schedule_reminder r1 after 5s }
+                    on s: Start from Gateway { reminder r1 after 5s }
                     on reminder r1 { done = true }
                   }
                   verify CheckRem {
-                    bounds { Id: {"K1"} MaxMailboxes: {4} MaxAgentSteps: {0} }
-                    world_emit Gateway : Start -> Watch
-                    invariant Ok: always forall w in Watch: w.done || !w.done
+                    bounds { Id: {"K1"} max_mailboxes: 4 max_agent_steps: 0 }
+                    input Gateway: Start -> Watch
+                    invariant Ok: forall w in Watch: w.done || !w.done
                   }
-                }
                 """);
             var tlaText = TlaEmitter.EmitTlaModule(remSpec, remSpec.Verifications[0]);
             var cfgText = TlaEmitter.EmitTlcConfig(remSpec, remSpec.Verifications[0]);
@@ -658,21 +649,21 @@ public sealed class ActorFeaturesTests
     {
         // 1. Virtual TimeProvider test: 24h reminder + 4h repeating timer advance instantaneously with ZERO busy polling!
         const string longHorizonSpec = """
-            org LongHorizonOrg version "1.0.0" {
+            org LongHorizonOrg version "1.0.0"
               msg Arm(id: Id)
               msg ArmEarly(id: Id)
               msg Disarm(id: Id)
-              actor Watch keyed_by(id: Id) {
+              actor Watch[id: Id] {
                 state {
                   pings: Int = 0
                   breaches: Int = 0
                 }
                 on a: Arm from Gateway {
-                  schedule_timer heartbeat after 4h every 4h
-                  schedule_reminder sla_24h after 24h
+                  timer heartbeat after 4h every 4h
+                  reminder sla_24h after 24h
                 }
                 on ae: ArmEarly from Gateway {
-                  schedule_reminder sla_24h after 1h
+                  reminder sla_24h after 1h
                 }
                 on timer heartbeat {
                   pings = pings + 1
@@ -681,16 +672,15 @@ public sealed class ActorFeaturesTests
                   breaches = breaches + 1
                 }
                 on d: Disarm from Gateway {
-                  cancel_timer heartbeat
-                  cancel_reminder sla_24h
+                  cancel timer heartbeat
+                  cancel reminder sla_24h
                 }
               }
               verify V {
-                bounds { Id: {"H1"} MaxMailboxes: {4} MaxAgentSteps: {0} }
-                world_emit Gateway : Arm -> Watch
-                invariant NonNeg: always forall w in Watch: w.pings >= 0 && w.breaches >= 0
+                bounds { Id: {"H1"} max_mailboxes: 4 max_agent_steps: 0 }
+                input Gateway: Arm -> Watch
+                invariant NonNeg: forall w in Watch: w.pings >= 0 && w.breaches >= 0
               }
-            }
             """;
 
         var spec = AorgParser.Parse(longHorizonSpec);
@@ -739,19 +729,18 @@ public sealed class ActorFeaturesTests
         try
         {
             const string shortRemSpec = """
-                org RestartRemOrg version "1.0.0" {
+                org RestartRemOrg version "1.0.0"
                   msg Start(id: Id)
-                  actor Watch keyed_by(id: Id) {
+                  actor Watch[id: Id] {
                     state { fired: Int = 0 }
-                    on s: Start from Gateway { schedule_reminder wake after 3s }
+                    on s: Start from Gateway { reminder wake after 3s }
                     on reminder wake { fired = fired + 1 }
                   }
                   verify V {
-                    bounds { Id: {"R1"} MaxMailboxes: {3} MaxAgentSteps: {0} }
-                    world_emit Gateway : Start -> Watch
-                    invariant NonNeg: always forall w in Watch: w.fired >= 0
+                    bounds { Id: {"R1"} max_mailboxes: 3 max_agent_steps: 0 }
+                    input Gateway: Start -> Watch
+                    invariant NonNeg: forall w in Watch: w.fired >= 0
                   }
-                }
                 """;
             var s2 = AorgParser.Parse(shortRemSpec);
             var r2 = OrgModelChecker.Verify(s2, s2.Verifications[0]);

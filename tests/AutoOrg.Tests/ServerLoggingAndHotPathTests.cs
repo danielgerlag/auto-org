@@ -17,11 +17,11 @@ namespace AutoOrg.Tests;
 public sealed class ServerLoggingAndHotPathTests
 {
     private const string PingSpec = """
-        org PingOrg version "1.0.0" {
+        org PingOrg version "1.0.0"
           msg Ping(id: Id, seq: Int)
           msg Pong(id: Id, count: Int)
 
-          actor Pinger keyed_by(id: Id) {
+          actor Pinger[id: Id] {
             state {
               count: Int = 0
             }
@@ -30,7 +30,6 @@ public sealed class ServerLoggingAndHotPathTests
               emit Pong(p.id, count) -> External
             }
           }
-        }
         """;
 
     private static int GetFreePort()
@@ -162,9 +161,9 @@ public sealed class ServerLoggingAndHotPathTests
     public async Task InMemoryActorStateStore_RejectsNonFiniteNumbersInStateAndBatches()
     {
         var spec = AorgParser.Parse("""
-            org FloatOrg version "1.0.0" {
+            org FloatOrg version "1.0.0"
               msg Add(id: Id, delta: Float)
-              actor Acc keyed_by(id: Id) {
+              actor Acc[id: Id] {
                 state {
                   total: Float = 0.0
                 }
@@ -172,7 +171,6 @@ public sealed class ServerLoggingAndHotPathTests
                   total = total + a.delta
                 }
               }
-            }
             """);
         var actor = spec.Actors.Single();
         var store = new InMemoryActorStateStore();

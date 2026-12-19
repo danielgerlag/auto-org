@@ -40,7 +40,7 @@ def documentation_blocks(root: Path) -> list[dict]:
         if not (name.startswith("docs/") or Path(name).name.lower() == "readme.md"):
             continue
         fence = None
-        for line_number, line in enumerate((root / name).read_text().splitlines(), 1):
+        for line_number, line in enumerate((root / name).read_text(encoding="utf-8").splitlines(), 1):
             match = re.match(r"^\s*(?:>\s*)?(`{3,}|~{3,})(.*)$", line)
             if fence is None:
                 if match:
@@ -77,7 +77,7 @@ class Verifier:
         try:
             process = subprocess.Popen(
                 command, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                text=True, start_new_session=True,
+                text=True, encoding="utf-8", errors="replace", start_new_session=True,
             )
         except OSError as error:
             self.results.append(Result(name, "failed", command, str(error)))
@@ -86,7 +86,10 @@ class Verifier:
         try:
             output, _ = process.communicate(timeout=self.timeout)
         except subprocess.TimeoutExpired:
-            os.killpg(process.pid, signal.SIGKILL)
+            if os.name == "nt":
+                process.kill()
+            else:
+                os.killpg(process.pid, signal.SIGKILL)
             output, _ = process.communicate()
             output += f"\nTimed out after {self.timeout}s"
             passed = False
@@ -124,7 +127,7 @@ class Verifier:
             "examples/VerificationWalkthrough/08-domain-blind-spot.aorg": ("[DOMAIN] CardSafety", "NeverOverdrawn"),
         }
         for spec in (ROOT / name for name in tracked.stdout.splitlines()):
-            relative = str(spec.relative_to(ROOT))
+            relative = spec.relative_to(ROOT).as_posix()
             if relative in refined_negative_specs:
                 self.run(f"refined-counterexample:{relative}", self.cli + ["verify", str(spec), "--refine-domains"],
                          expected=refined_negative_specs[relative], code=1)
@@ -141,10 +144,10 @@ class Verifier:
             output = self.work / f"{spec.parent.name}-{spec.stem}.orgir.json"
             if not self.run(f"bundle:{relative}", self.cli + ["build", str(spec), "-o", str(output), *backend]):
                 continue
-            built = json.loads(output.read_text())
+            built = json.loads(output.read_bytes())
             shipped = list(spec.parent.rglob(f"{spec.stem}.orgir.json"))
             for bundle in shipped:
-                existing = json.loads(bundle.read_text())
+                existing = json.loads(bundle.read_bytes())
                 fields = ("contractSha256", "lawSha256")
                 differences = [field for field in fields if existing[field] != built[field]]
                 self.results.append(Result(
@@ -172,13 +175,13 @@ class Verifier:
         for prefix, before, after, expected in (
             ("01", "<= 50", "< 50", ("AORG010", "CheckLimit", "amount_usd=50")),
             ("02", "call PayoutApi.transfer(", "let r = call PayoutApi.transfer(", ("AORG012",)),
-            ("05", "      stash_until initialized\n", "      require initialized\n", ("EveryCancellationSettles",)),
+            ("05", "    stash_until initialized\n", "    require initialized\n", ("EveryCancellationSettles",)),
         ):
-            source = next(levels.glob(f"{prefix}-*.aorg")).read_text()
+            source = next(levels.glob(f"{prefix}-*.aorg")).read_text(encoding="utf-8")
             if before not in source:
                 raise ValueError(f"Level {prefix} no longer contains documented mutation {before!r}")
             mutated = self.work / f"broken-{prefix}.aorg"
-            mutated.write_text(source.replace(before, after, 1))
+            mutated.write_text(source.replace(before, after, 1), encoding="utf-8")
             self.run(f"try-breaking-it:level-{prefix}", self.cli + ["verify", str(mutated)],
                      expected=expected, code=1)
 
@@ -379,31 +382,64 @@ sealed class RoleTaskInbox : IRoleTaskInbox
                 self.results.append(Result(f"snippet-syntax:{source}", "failed", [], str(error)))
             else:
                 block["status"] = "syntax-only"
+        tutorial = [b for b in blocks if b["language"] == "aorg" and b["source"].startswith("docs/language-tutorial.md:")]
+        if tutorial:
+            spec = self.work / "tutorial.aorg"
+            spec.write_text("\n\n".join(b["code"] for b in tutorial), encoding="utf-8")
+            passed = self.run("tutorial:language", self.cli + ["verify", str(spec)], expected=("[OK]",))
+            for block in tutorial:
+                block["status"] = "verified" if passed else "failed"
+        # The reference demonstrates imports and skills with placeholder GitHub repositories.
+        # Resolve the local library as written and use offline files for the placeholder URLs.
+        shared = self.work / "shared"
+        shared.mkdir(exist_ok=True)
+        for block in blocks:
+            if block["language"] == "aorg" and block["code"].startswith("// shared/controls.aorg\n"):
+                (shared / "controls.aorg").write_text(block["code"], encoding="utf-8")
+        (shared / "common.aorg").write_text("lib Common\n", encoding="utf-8")
+        skills = self.work / "skills"
+        skills.mkdir(exist_ok=True)
+        (skills / "code-review.md").write_text("Review the proposed change.\n", encoding="utf-8")
+        declarations: dict[str, list[str]] = {}
         for index, block in enumerate(blocks):
             if block["language"] != "aorg":
                 continue
             code, source = block["code"], block["source"]
-            if any(marker in code for marker in ("...", "<param>", "import ", "source:")):
+            if block in tutorial:
                 continue
+            if "github:org/" in code:
+                code = code.replace("github:org/aorg-libs/common.aorg@v1.2.0", "./shared/common.aorg")
+                code = code.replace("github:org/agent-skills/triage/SKILL.md@main", "./skills/code-review.md")
+                block["execution_context"] = "Placeholder GitHub URLs replaced by local library and skill fixtures."
+            # A reference page can build on a decision or enum introduced in an earlier fence.
+            prior = declarations.setdefault(source.rsplit(":", 1)[0], [])
+            if code.lstrip().startswith(("decision ", "enum ")):
+                prior.append(code)
+            elif not re.search(r"^\s*(org|lib) ", code, re.MULTILINE):
+                for declaration in prior:
+                    name = declaration.split()[1].split("(")[0]
+                    if re.search(rf"\b{re.escape(name)}\b", code):
+                        code = declaration + "\n" + code
             if re.search(r'domain \w+ from "\./domains/', code):
                 domains = self.work / "domains"
                 if not domains.exists():
                     shutil.copytree(ROOT / "examples/EnterpriseOrderFlow/domains", domains)
             if re.search(r"^\s*lib ", code, re.MULTILINE):
-                library = self.work / "controls.aorg"
-                library.write_text(code)
-                code = 'import "./controls.aorg"\norg DocumentationSnippet {}'
+                library = shared / "controls.aorg"
+                library.write_text(code, encoding="utf-8")
+                code = 'import "./shared/controls.aorg"\norg DocumentationSnippet'
             if not re.search(r"^\s*(org|lib) ", code, re.MULTILINE):
-                stripped = code.lstrip()
-                if stripped.startswith(("let ", "if ")):
-                    code = "actor Demo keyed_by(id: Id) { on req: Request from Client {\n" + code + "\n} }"
-                elif stripped.startswith("on "):
-                    code = "actor Demo keyed_by(id: Id) {\n" + code + "\n}"
-                elif stripped.startswith("invariant "):
+                stripped = re.sub(r"^\s*//[^\n]*", "", code, flags=re.MULTILINE).lstrip()
+                if stripped.startswith(("let ", "if ", "require ", "assign ", "call ", "emit ", "do ", "match ")) \
+                        or re.match(r"\w+\s*\+?=", stripped):
+                    code = "actor Demo[id: Id] { on req: Request from Client {\n" + code + "\n} }"
+                elif stripped.startswith(("on ", "action ", "state ")):
+                    code = "actor Demo[id: Id] {\n" + code + "\n}"
+                elif stripped.startswith(("invariant ", "for ", "temporal ", "effect ", "input ", "bounds ", "conservation ")):
                     code = "verify Demo {\n" + code + "\n}"
-                code = "org DocumentationSnippet {\n" + code + "\n}"
+                code = "org DocumentationSnippet\n" + code
             spec = self.work / f"snippet-{index}.aorg"
-            spec.write_text(code)
+            spec.write_text(code, encoding="utf-8")
             passed = self.run(f"snippet-parse:{source}", self.cli + [
                 "contracts", str(spec), "--lang", "python", "-o", str(self.work / f"snippet-{index}.py"),
             ])

@@ -10,7 +10,7 @@
     "exploredStates": 12,
     "transitionsExplored": 18,
     "propertiesProved": [],
-    "verifierVersion": "aorg-verify/0.1.0-preview.5\u002B89db21e27e9c877aee6432b241f296cf4030d65a\u002Bbfs",
+    "verifierVersion": "aorg-verify/0.1.0-preview.5\u002B29b9fd91ee4cc78f2dc142ab00f05e373b6a21d4\u002Bbfs",
     "certificate": {
       "schema": "https://auto-org.dev/proof-certificate/v1",
       "orgName": "LlmMockE2E",
@@ -25,8 +25,8 @@
       "passed": true,
       "verifier": {
         "tool": "aorg-verify",
-        "version": "0.1.0-preview.5\u002B89db21e27e9c877aee6432b241f296cf4030d65a",
-        "assemblySha256": "0e37feb8d962866c5eef43665765be3c9fd98609e53fd06354937a13fc08a296"
+        "version": "0.1.0-preview.5\u002B29b9fd91ee4cc78f2dc142ab00f05e373b6a21d4",
+        "assemblySha256": "d37f680bd146501121f73c4c261cc75dc2bbb3247513195f4fa89cb7bb21f8af"
       },
       "bounds": [
         {
@@ -57,7 +57,7 @@
           },
           "reductions": [],
           "limitsHit": [
-            "World inputs were limited to 2 per key for \u0060world_emit Client : Ask -\u003E ReplyAgent\u0060; raise \u0060MaxWorldInputsPerKey\u0060 to explore longer input sequences."
+            "World inputs were limited to 2 per key for \u0060input Client: Ask -\u003E ReplyAgent\u0060; raise \u0060max_world_inputs_per_key\u0060 to explore longer input sequences."
           ],
           "actorKeyCounts": {
             "ResultActor": 1
@@ -67,6 +67,7 @@
             "MaxMailboxes": "2",
             "MaxAgentSteps": "1",
             "MaxRepeatTicks": "2",
+            "MaxSuspendedTurns": "4",
             "MaxWorldInputsPerKey": "2",
             "MaxAgentEmitsPerActivation": "2",
             "AgentKeyPinning": "True",
@@ -125,7 +126,33 @@
           "fuzzValidatedFragment": null
         }
       ],
-      "issuedAt": "2026-12-17T17:44:36.7075840\u002B00:00"
+      "issuedAt": "2026-12-19T18:23:16.8601509\u002B00:00",
+      "runtime": {
+        "suite": "https://auto-org.dev/kernel-conformance/v1",
+        "kernel": "aorg-step-kernel",
+        "vectorsSha256": "6f365d9be1b3a8cdaec89b0ee247c49f37cbac7550189c71186cbf20438fbf36",
+        "vectors": [
+          {
+            "name": "ResultActor_on_ModelReply",
+            "actorName": "ResultActor",
+            "entityKey": "CONF-1",
+            "envelope": {
+              "correlationId": "CONF-1",
+              "envelopeId": "conf_ResultActor_ModelReply_1",
+              "msgType": "ModelReply",
+              "payload": {
+                "reply": "sample"
+              },
+              "sender": "ReplyAgent",
+              "target": "ResultActor"
+            },
+            "mockJudgeResult": null,
+            "expectedOutcome": "committed",
+            "expectedFields": {},
+            "expectedIrreversibleIdempotencyKeys": []
+          }
+        ]
+      }
     }
   },
   "ir": {
@@ -273,5 +300,5 @@
     "migrateDecls": null,
     "roleTasks": null
   },
-  "rawSource": "org LlmMockE2E version \u00220.1.0\u0022 {\n  msg Ask(prompt: Str)\n  msg ModelReply(reply: Str)\n  msg Completed(reply: Str)\n\n  agent ReplyAgent {\n    harness { model: tier(\u0022reply\u0022), max_turns: 4 }\n    receives: [Ask]\n    emits: [ModelReply -\u003E ResultActor]\n    directive: \u0022Answer the request by emitting ModelReply.\u0022\n  }\n\n  actor ResultActor {\n    on r: ModelReply from ReplyAgent {\n      emit Completed(r.reply) -\u003E External\n    }\n  }\n\n  verify LlmMockFlow {\n    bounds { prompt: {\u0022hello\u0022} reply: {\u0022mock\u0022} MaxMailboxes: {2} MaxAgentSteps: {1} }\n    world_emit Client : Ask -\u003E ReplyAgent\n  }\n}\n"
+  "rawSource": "org LlmMockE2E version \u00220.1.0\u0022\r\n\r\nmsg Ask(prompt: Str)\r\nmsg ModelReply(reply: Str)\r\nmsg Completed(reply: Str)\r\n\r\nagent ReplyAgent {\r\n  model \u0022reply\u0022 turns 4\r\n  receives Ask\r\n  emits ModelReply -\u003E ResultActor\r\n  \u0022Answer the request by emitting ModelReply.\u0022\r\n}\r\n\r\nactor ResultActor {\r\n  on r: ModelReply from ReplyAgent {\r\n    emit Completed(r.reply) -\u003E External\r\n  }\r\n}\r\n\r\nverify LlmMockFlow {\r\n  bounds { prompt: {\u0022hello\u0022} reply: {\u0022mock\u0022} max_mailboxes: 2 max_agent_steps: 1 }\r\n  input Client: Ask -\u003E ReplyAgent\r\n}\r\n"
 }

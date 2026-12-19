@@ -27,30 +27,27 @@ This walkthrough covers `examples/GitHubSoftwareFactory`, an autonomous issue-to
 The `.aorg` spec declares the three tools, restricts `ReviewerAgent` to read-only workspace operations, blocks all agents from touching `GitHubApi`, and proves that no PR can open without matching test and review hashes:
 
 ```aorg
-tool GitWorkspace {
-  effect: sandboxed_mutating
-  op list_files() -> Str
-  op read_file(path: Str) -> Str
-  op write_file(path: Str, content: Str) -> Str
-  op git_diff() -> Str
-  op compute_diff_hash() -> Hash
+sandboxed tool GitWorkspace {
+  list_files() -> Str
+  read_file(path: Str) -> Str
+  write_file(path: Str, content: Str) -> Str
+  git_diff() -> Str
+  compute_diff_hash() -> Hash
 }
 
-tool TestRunner {
-  effect: sandboxed_mutating
-  op run_tests(diff_hash: Hash) -> Str
+sandboxed tool TestRunner {
+  run_tests(diff_hash: Hash) -> Str
 }
 
-tool GitHubApi {
-  effect: external_irreversible
-  op label_and_comment(issue_number: Int, label: Str, comment: Str) -> Str
-  op push_branch_and_open_pr(issue_number: Int, branch: Str, title: Str, body: Str, diff_hash: Hash) -> Str
+irreversible tool GitHubApi {
+  label_and_comment(issue_number: Int, label: Str, comment: Str) -> Str
+  push_branch_and_open_pr(issue_number: Int, branch: Str, title: Str, body: Str, diff_hash: Hash) -> Str
 }
 
 // Builders get full GitWorkspace access; ReviewerAgent gets read-only ops
-agent BugFixerAgent       { tools: [GitWorkspace] ... }
-agent FeatureBuilderAgent { tools: [GitWorkspace] ... }
-agent ReviewerAgent       { tools: [GitWorkspace(read_file, git_diff, compute_diff_hash)] ... }
+agent BugFixerAgent       { tools GitWorkspace }
+agent FeatureBuilderAgent { tools GitWorkspace }
+agent ReviewerAgent       { tools GitWorkspace(read_file, git_diff, compute_diff_hash) }
 
 // Security firewall: no agent can push branches, open PRs, or comment on GitHub
 policy GitHubSafetyPolicy {
@@ -58,11 +55,11 @@ policy GitHubSafetyPolicy {
 }
 
 verify GitHubFactoryProofs {
-  bounds { Id: {"I1"} Hash: {"H1", "H2"} rev: {1, 2} run_tests: {"Passed", "Failed"} MaxMailboxes: {5} MaxAgentSteps: {3} }
-  world_emit GitHubWebhook : GitHubIssueEvent -> TriageActor
+  bounds { Id: {"I1"} Hash: {"H1", "H2"} rev: {1, 2} run_tests: {"Passed", "Failed"} max_mailboxes: 5 max_agent_steps: 3 }
+  input GitHubWebhook: GitHubIssueEvent -> TriageActor
 
   invariant NeverOpenPrWithoutVerifiedTestsAndReview:
-    always forall g in PRGateActor:
+    forall g in PRGateActor:
       g.pr_opened implies (g.tests_ok && g.review_ok && g.pr_hash == g.test_hash && g.pr_hash == g.review_hash)
 }
 ```

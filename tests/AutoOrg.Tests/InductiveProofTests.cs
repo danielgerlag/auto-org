@@ -48,11 +48,11 @@ public sealed class InductiveProofTests
 
     // Payment gate parameterised by the auto-pay threshold. The invariant demands approval above $50.
     private static string PayDesk(int autoPayLimit) => $$"""
-        org PayDesk version "1.0.0" {
+        org PayDesk version "1.0.0"
           msg Pay(id: Id, amount: Int)
-          role_task ApprovePay(id: Id) { prompt: "Approve?" response { approved: Bool } authorizes when approved }
-          role Manager { sla: 4h on_timeout -> expire }
-          actor Gate keyed_by(id: Id) {
+          task ApprovePay(id: Id) { prompt "Approve?" response { approved: Bool } authorizes when approved }
+          role Manager sla 4h timeout expire
+          actor Gate[id: Id] {
             state { paid: Bool = false amount: Int = 0 pending: Int = 0 approvals: Set<Role> = {} }
             on p: Pay from Customer {
               require !paid
@@ -72,10 +72,9 @@ public sealed class InductiveProofTests
             }
           }
           verify V {
-            world_emit Customer : Pay -> Gate
-            invariant ApprovalAbove50: always forall g in Gate: (g.paid && g.amount > 50) implies (Manager in g.approvals)
+            input Customer: Pay -> Gate
+            invariant ApprovalAbove50: forall g in Gate: (g.paid && g.amount > 50) implies (Manager in g.approvals)
           }
-        }
         """;
 
     [ExternalZ3Fact]
@@ -112,21 +111,20 @@ public sealed class InductiveProofTests
     }
 
     private const string Machine = """
-        org Phases version "1.0.0" {
+        org Phases version "1.0.0"
           msg Go(id: Id)
           msg Fire(id: Id)
           msg Disarm(id: Id)
-          actor Machine keyed_by(id: Id) {
+          actor Machine[id: Id] {
             state { armed: Bool = false fired: Bool = false locked: Bool = false }
             on g: Go from Ext { require !armed  armed = true }
             on g: Fire from Ext { require armed && !fired  fired = true  locked = true }
             on g: Disarm from Ext { require !locked  armed = false }
           }
           verify V {
-            invariant FiredOnlyWhenArmed: always forall m in Machine: m.fired implies m.armed
+            invariant FiredOnlyWhenArmed: forall m in Machine: m.fired implies m.armed
             __LEMMA__
           }
-        }
         """;
 
     [ExternalZ3Fact]
@@ -146,7 +144,7 @@ public sealed class InductiveProofTests
         Assert.Equal("forall m in Machine: m.fired implies m.locked", lemma);
 
         // Adding the suggested lemma makes the invariant set inductive as stated.
-        var strengthened = Prove(Machine.Replace("__LEMMA__", $"invariant Lemma: always {lemma}"), new InductionOptions { Strengthen = false });
+        var strengthened = Prove(Machine.Replace("__LEMMA__", $"invariant Lemma: {lemma}"), new InductionOptions { Strengthen = false });
         Assert.True(strengthened.Passed);
         Assert.All(strengthened.Obligations, o => Assert.Equal(InductionStatus.Proved, o.Status));
 
@@ -156,10 +154,10 @@ public sealed class InductiveProofTests
     }
 
     private const string BooleanTriples = """
-        org Triples version "1.0.0" {
+        org Triples version "1.0.0"
           msg Load(id: Id, x: Bool, y: Bool, z: Bool, extra: Bool)
           msg Check(id: Id)
-          actor Register keyed_by(id: Id) {
+          actor Register[id: Id] {
             state { a: Bool = true b: Bool = false c: Bool = false noise: Bool = false failed: Bool = false }
             on m: Load from Ext {
               require !(m.x && m.y && m.z)
@@ -167,8 +165,7 @@ public sealed class InductiveProofTests
             }
             on m: Check from Ext { require a && b && c failed = true }
           }
-          verify V { invariant Safe: always forall r in Register: !r.failed }
-        }
+          verify V { invariant Safe: forall r in Register: !r.failed }
         """;
 
     [SmtSolverFact]
@@ -182,7 +179,7 @@ public sealed class InductiveProofTests
         Assert.NotNull(ob.Cti);
         var clause = Assert.Single(ob.SuggestedLemmas!);
         Assert.Equal("forall r in Register: !r.a || !r.b || !r.c", clause);
-        var direct = BooleanTriples.Replace("invariant Safe:", $"invariant Block: always {clause} invariant Safe:");
+        var direct = BooleanTriples.Replace("invariant Safe:", $"invariant Block: {clause} invariant Safe:");
         Assert.All(Prove(direct, new() { Strengthen = false }).Obligations, o => Assert.Equal(InductionStatus.Proved, o.Status));
 
         var outside = BooleanTriples.Replace("msg Check(id: Id)", "msg Check(id: Id, tags: List<Str>)");
@@ -196,10 +193,10 @@ public sealed class InductiveProofTests
     {
         // 000 can reach 111, so simply excluding the first CTI cannot prove safety.
         const string chain = """
-            org Chain version "1.0.0" {
+            org Chain version "1.0.0"
               msg Load(id: Id, x: Bool, y: Bool, z: Bool)
               msg Check(id: Id)
-              actor Register keyed_by(id: Id) {
+              actor Register[id: Id] {
                 state { a: Bool = true b: Bool = false c: Bool = false failed: Bool = false }
                 on m: Load from Ext {
                   require m.x || m.y || m.z
@@ -211,8 +208,7 @@ public sealed class InductiveProofTests
                   if !a && !b && !c { a = true b = true c = true }
                 }
               }
-              verify V { invariant Safe: always forall r in Register: !r.failed }
-            }
+              verify V { invariant Safe: forall r in Register: !r.failed }
             """;
         var ob = Single(Prove(chain, new() { MaxBlockingQueries = 256 }), "Register.Safe");
         Assert.Equal(InductionStatus.ProvedWithLemmas, ob.Status);
@@ -259,7 +255,7 @@ public sealed class InductiveProofTests
             Assert.Equal(1, await Run("--emit-smt", dir, "--sat-witness"));
             Assert.False(Directory.Exists(dir));
             File.WriteAllText(spec, BooleanTriples.Replace("invariant Safe:",
-                "invariant Block: always forall r in Register: !r.a || !r.b || !r.c invariant Safe:"));
+                "invariant Block: forall r in Register: !r.a || !r.b || !r.c invariant Safe:"));
             Assert.Equal(0, await Run("--emit-smt", dir, "--sat-witness"));
             Assert.Equal(0, await Run("--check-smt", dir, "--sat-witness"));
         }
@@ -289,10 +285,10 @@ public sealed class InductiveProofTests
     }
 
     private const string Reentrant = """
-        org Reent version "1.0.0" {
+        org Reent version "1.0.0"
           msg Ask(id: Id, amount: Int)
-          extern fn quote(x: Int) -> Int ensures result >= 0
-          __RE__ actor Q keyed_by(id: Id) {
+          extern quote(x: Int) -> Int ensures result >= 0
+          __RE__ actor Q[id: Id] {
             state { total: Int = 0 count: Int = 0 }
             on a: Ask from Ext {
               count = count + 1
@@ -300,8 +296,7 @@ public sealed class InductiveProofTests
               total = total + 1
             }
           }
-          verify V { invariant InSync: always forall x in Q: x.total == x.count }
-        }
+          verify V { invariant InSync: forall x in Q: x.total == x.count }
         """;
 
     [ExternalZ3Fact]
@@ -315,10 +310,10 @@ public sealed class InductiveProofTests
     }
 
     private const string Shop = """
-        org Shop version "1.0.0" {
+        org Shop version "1.0.0"
           msg Req(id: Id, total: Int)
           msg Order(id: Id, total: Int)
-          actor Intake keyed_by(id: Id) {
+          actor Intake[id: Id] {
             state { sent: Bool = false }
             on r: Req from Customer {
               require !sent
@@ -327,7 +322,7 @@ public sealed class InductiveProofTests
               emit Order(r.id, r.total) -> Billing
             }
           }
-          actor Billing keyed_by(id: Id) {
+          actor Billing[id: Id] {
             state { billed: Bool = false amount: Int = 0 }
             on o: Order from Intake {
               require !billed
@@ -346,9 +341,8 @@ public sealed class InductiveProofTests
             assume NeedPositive: forall m in Order: m.total > 0
           }
           verify V {
-            invariant BilledPositive: always forall b in Billing: b.billed implies b.amount > 0
+            invariant BilledPositive: forall b in Billing: b.billed implies b.amount > 0
           }
-        }
         """;
 
     [SmtSolverFact]
@@ -379,17 +373,16 @@ public sealed class InductiveProofTests
     }
 
     private const string Latch = """
-        org Latch version "1.0.0" {
+        org Latch version "1.0.0"
           msg Close(id: Id, locked: Bool)
-          actor Gate keyed_by(id: Id) {
+          actor Gate[id: Id] {
             state { closed: Bool = true }
             on m: Close from Client { require m.locked closed = m.locked }
           }
           verify V {
-            world_emit Client : Close -> Gate
-            invariant Safe: always forall g in Gate: g.closed
+            input Client: Close -> Gate
+            invariant Safe: forall g in Gate: g.closed
           }
-        }
         """;
 
     [SmtSolverFact]
@@ -540,21 +533,20 @@ public sealed class InductiveProofTests
         {
             var dir = Path.Combine(temp.FullName, "proof");
             var spec = AorgParser.Parse("""
-                org Guards version "1.0.0" {
+                org Guards version "1.0.0"
                   msg Set(id: Id, x: Bool, y: Bool)
-                  actor Pair keyed_by(id: Id) {
+                  actor Pair[id: Id] {
                     state { x: Bool = true y: Bool = false }
                     on m: Set from Client { require m.x || m.y x = m.x y = m.y }
                   }
-                  actor Name keyed_by(id: Id) {
+                  actor Name[id: Id] {
                     state { label: Str = "a" }
                     on m: Set from Client { if m.x { label = "a" } else { label = "b" } }
                   }
                   verify V {
-                    invariant Nonempty: always forall p in Pair: p.x || p.y
-                    invariant Known: always forall n in Name: n.label == "a" || n.label == "b"
+                    invariant Nonempty: forall p in Pair: p.x || p.y
+                    invariant Known: forall n in Name: n.label == "a" || n.label == "b"
                   }
-                }
                 """);
             Assert.True(SmtProofArtifacts.Export(spec, dir, 30_000, satWitness: true).Passed);
             Assert.True(SmtProofArtifacts.Check(spec, dir, 30_000, satWitness: true).Passed);
@@ -605,7 +597,7 @@ public sealed class InductiveProofTests
             Assert.False(SmtProofArtifacts.Export(unsupported, dir, 30_000).Passed);
             var needsLemma = AorgParser.Parse(Machine.Replace("__LEMMA__", ""));
             Assert.False(SmtProofArtifacts.Export(needsLemma, dir, 30_000).Passed);
-            var empty = AorgParser.Parse(Latch.Replace("invariant Safe: always forall g in Gate: g.closed", ""));
+            var empty = AorgParser.Parse(Latch.Replace("invariant Safe: forall g in Gate: g.closed", ""));
             Assert.Throws<NotSupportedException>(() => SmtProofArtifacts.Export(empty, dir, 30_000));
             Assert.False(Directory.Exists(dir));
         }
@@ -702,11 +694,11 @@ public sealed class InductiveProofTests
 
     // A producer domain whose single actor emits `Out` from an external `In`; `guarantee G` is checked at that emit.
     private static string Emitter(string outField, string decls, string body, string guarantee) => $$"""
-        org T version "1.0.0" {
+        org T version "1.0.0"
           msg In(id: Id, n: Int)
           msg Out(x: {{outField}})
           {{decls}}
-          actor A keyed_by(id: Id) {
+          actor A[id: Id] {
             state { done: Bool = false }
             on m: In from Ext {
               {{body}}
@@ -717,7 +709,6 @@ public sealed class InductiveProofTests
             exports: [Out]
             guarantee G: forall o in Out: {{guarantee}}
           }
-        }
         """;
 
     [SmtSolverFact]
@@ -748,13 +739,13 @@ public sealed class InductiveProofTests
 
     // Regression cases for false proofs found in review: each guarantee is violated by the real runtime.
     [ExternalZ3Theory]
-    [InlineData("Bool", "decision Partial(x: Int) -> Int by table(first) {\n when x > 0 => 1\n }",
-        "let r = decide Partial(m.n)\n emit Out(!r) -> External", "!o.x")] // no row matches => null => !null == true
+    [InlineData("Bool", "decision Partial(x: Int) -> Int first {\n x > 0 => 1\n }",
+        "let r = Partial(m.n)\n emit Out(!r) -> External", "!o.x")] // no row matches => null => !null == true
     [InlineData("Float", "", "emit Out((10000000000000000.0 + 1.0) - 10000000000000000.0) -> External", "o.x == 1")] // IEEE-754 rounding
     [InlineData("Bool", "judge J(t: Str) {\n questions { q: score [\"only\"] }\n }",
         "let j = judge J(m.id)\n emit Out(j.q != 0) -> External", "!o.x")] // score answers are {score, confidence} records
-    [InlineData("Float", "decision D(x: Int) -> Float by table(first) {\n when true => tunable(2.0, 0.0..1.0)\n }",
-        "let r = decide D(m.n)\n emit Out(r) -> External", "o.x <= 1")] // out-of-range default is used without overrides
+    [InlineData("Float", "decision D(x: Int) -> Float first {\n else => tunable(2.0, 0.0..1.0)\n }",
+        "let r = D(m.n)\n emit Out(r) -> External", "o.x <= 1")] // out-of-range default is used without overrides
     [InlineData("Int", "", "emit Out(m.n + 1) -> External", "o.x > m.n")] // `o.x > m.n`: m is not bound in the guarantee
     public void RuntimeBehaviours_TheModelCannotRuleOut_AreNeverReportedAsProved(string outField, string decls, string body, string guarantee)
     {
@@ -776,7 +767,7 @@ public sealed class InductiveProofTests
     public void ScoreJudgeQuestion_ConfidenceAndScoreBranches_AreEncodedConsistently()
     {
         const string guarded = """
-            org ScoreInductionGuarded version "1.0.0" {
+            org ScoreInductionGuarded version "1.0.0"
               msg Sub(id: Id, txt: Str)
               msg Out(score: Float, conf: Float)
               judge SevJ(txt: Str) {
@@ -785,7 +776,7 @@ public sealed class InductiveProofTests
                   sev: score ["None", "Low", "Med", "High"]
                 }
               }
-              actor Gate keyed_by(id: Id) {
+              actor Gate[id: Id] {
                 state { ok: Bool = true }
                 on s: Sub from Ext {
                   let j = judge SevJ(s.txt)
@@ -799,13 +790,12 @@ public sealed class InductiveProofTests
                 exports: [Out]
                 guarantee HighConfidenceScore: forall o in Out: o.score >= 2 && o.conf >= 0.65
               }
-            }
             """;
         var guardedReport = Prove(guarded);
         Assert.Equal(InductionStatus.Proved, Single(guardedReport, "D.HighConfidenceScore").Status);
 
         const string unguarded = """
-            org ScoreInductionUnguarded version "1.0.0" {
+            org ScoreInductionUnguarded version "1.0.0"
               msg Sub(id: Id, txt: Str)
               msg Out(score: Float, conf: Float)
               judge SevJ(txt: Str) {
@@ -814,7 +804,7 @@ public sealed class InductiveProofTests
                   sev: score ["None", "Low", "Med", "High"]
                 }
               }
-              actor Gate keyed_by(id: Id) {
+              actor Gate[id: Id] {
                 state { ok: Bool = true }
                 on s: Sub from Ext {
                   let j = judge SevJ(s.txt)
@@ -828,7 +818,6 @@ public sealed class InductiveProofTests
                 exports: [Out]
                 guarantee HighConfidenceScore: forall o in Out: o.score >= 2 && o.conf >= 0.65
               }
-            }
             """;
         var unguardedReport = Prove(unguarded);
         Assert.False(Single(unguardedReport, "D.HighConfidenceScore").Holds);
@@ -838,10 +827,10 @@ public sealed class InductiveProofTests
     public void UndeclaredDomainMembers_NeverMakeExternalInputTrusted()
     {
         const string ghost = """
-            org Ghost version "1.0.0" {
+            org Ghost version "1.0.0"
               msg Input(id: Id, n: Int)
               msg Out(n: Int)
-              actor Sink keyed_by(id: Id) {
+              actor Sink[id: Id] {
                 state { done: Bool = false }
                 on m: Input from Customer { emit Out(m.n) -> External }
               }
@@ -857,7 +846,6 @@ public sealed class InductiveProofTests
                 assume NeedPositive: forall m in Input: m.n > 0
                 guarantee Safe: forall m in Out: m.n > 0
               }
-            }
             """;
         var report = Prove(ghost);
         Assert.False(report.Passed);

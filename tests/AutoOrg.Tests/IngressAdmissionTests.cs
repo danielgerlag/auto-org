@@ -18,45 +18,38 @@ namespace AutoOrg.Tests;
 public sealed class IngressAdmissionTests
 {
     private const string KeyCapSource = """
-        org KeyCapOrg version "1.0.0" {
+        org KeyCapOrg version "1.0.0"
           msg Work(id: Id)
           msg Kick(id: Id)
-          tool SlowApi {
-            effect: read_only
-            op wait(id: Id) -> Str
+          readonly tool SlowApi {
+            wait(id: Id) -> Str
           }
-          actor Slow keyed_by(id: Id) {
+          actor Slow[id: Id] {
             state { done: Int = 0 }
             on w: Work from Client | Front {
               let ok = call SlowApi.wait(w.id)
               done = done + 1
             }
           }
-          actor Front keyed_by(id: Id) {
+          actor Front[id: Id] {
             state { kicks: Int = 0 }
             on k: Kick from Client {
               kicks = kicks + 1
               emit Work(k.id) -> Slow
             }
           }
-        }
         """;
 
     private const string ThreadCapSource = """
-        org ThreadCapOrg version "1.0.0" {
+        org ThreadCapOrg version "1.0.0"
           msg Ask(topic: Str)
-          role Ops { sla: 1h on_timeout -> expire }
-          agent Helper thread_by(topic) {
-            harness { model: tier("m"), max_turns: 2 }
-            memory_groups: []
-            tools: []
-            decisions: []
-            receives: [Ask]
-            emits: []
-            escalates_to: Ops
-            directive: "answer"
+          role Ops sla 1h timeout expire
+          agent Helper[topic] {
+            model "m" turns 2
+            receives Ask
+            escalates Ops
+            "answer"
           }
-        }
         """;
 
     private static OrgBundle Bundle(string source)

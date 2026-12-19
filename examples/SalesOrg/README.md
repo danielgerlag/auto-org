@@ -4,7 +4,7 @@ An end-to-end autonomous B2B sales organization with **simulated customer person
 
 1. **Marketing (`MarketingAgent` + `CampaignActor` + `ScreenCampaign` judge)**: Drafts personalized outbound emails grounded in `ProductCatalog` and `BrandPlaybook`, screened by a System-1 compliance judge before `CampaignActor` dispatches via `EmailApi`.
 2. **Simulated Customers (`SimulatedCustomerAgent`)**: Roleplays realistic buyer personas (`Elena` eager startup CTO, `Marcus` tough enterprise CFO asking for 25% off, `Priya` ordering more than available stock).
-3. **Sales (`SalesAgent` `thread_by(deal_id)` + `SalesDealActor` + `SalesVP` role)**: Negotiates across turns under `DiscountPolicy` (`<= 15%` auto-approved, `16–30%` requires `SalesVP` approval, `> 30%` forbidden).
+3. **Sales (`agent SalesAgent[deal_id]` + `SalesDealActor` + `SalesVP` role)**: Negotiates across turns under `DiscountPolicy` (`<= 15%` auto-approved, `16–30%` requires `SalesVP` approval, `> 30%` forbidden).
 4. **Finance & Stock (`FinanceAgent` + `FinanceOrderActor`)**: Checks real available inventory (`StockLookup.check_stock`), audits totals, and atomically updates `InventoryApi` + `LedgerApi` + SHA-256 `RevenueAuditLog` in the post-commit Outbox.
 
 ### Formally Verified Invariants (`sales-org.aorg`)

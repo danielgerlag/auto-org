@@ -18,6 +18,8 @@
 
 *Excerpt from [`examples/SimpleSupportDesk/desk.aorg`](./examples/SimpleSupportDesk/desk.aorg).*
 
+**Updating an existing spec?** The source grammar has changed. The `org` or `lib` header now applies to the whole file. See the [migration checklist](./docs/language.md#updating-existing-specs) for declarations, handlers, and proofs. Use a CLI built from the same revision as your examples.
+
 ## Quick start (offline, no API keys)
 
 Install the `aorg` CLI (standalone binary from [GitHub Releases](https://github.com/danielgerlag/auto-org/releases) or `dotnet tool install -g AutoOrg.Cli --prerelease`; see [Installing](https://danielgerlag.github.io/auto-org/installing)), then verify and run a zero-LLM example:

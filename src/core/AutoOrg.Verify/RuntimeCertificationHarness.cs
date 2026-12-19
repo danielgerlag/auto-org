@@ -215,196 +215,186 @@ public sealed class StdioRuntimeTckAdapter : IRuntimeTckAdapter
 public static class RuntimeCertificationHarness
 {
     private const string TckActorFeaturesSpec = """
-        org TckActorFeaturesOrg version "1.0.0" {
-          msg EchoReq(req_id: Id, raw_val: Int, tags: List<Str>, text: Str)
-          msg EchoRes(req_id: Id, final_val: Int)
-          msg CheckWork(work_id: Id, tag: Str)
-          msg OpenTicket(ticket_id: Id)
-          msg CloseTicket(ticket_id: Id)
-          msg Forward(src: Id, sink: Id, amount: Int)
-          msg Credit(sink: Id, amount: Int)
-          msg Increment(sink: Id, amount: Int)
+        org TckActorFeaturesOrg version "1.0.0"
+        msg EchoReq(req_id: Id, raw_val: Int, tags: List<Str>, text: Str)
+        msg EchoRes(req_id: Id, final_val: Int)
+        msg CheckWork(work_id: Id, tag: Str)
+        msg OpenTicket(ticket_id: Id)
+        msg CloseTicket(ticket_id: Id)
+        msg Forward(src: Id, sink: Id, amount: Int)
+        msg Credit(sink: Id, amount: Int)
+        msg Increment(sink: Id, amount: Int)
 
-          actor Producer keyed_by(src: Id) {
-            state { sent: Int = 0 }
-            on f: Forward from Client {
-              sent = sent + 1
-              emit Credit(f.sink, f.amount) -> Sink
-            }
+        actor Producer[src: Id] {
+          state { sent: Int = 0 }
+          on f: Forward from Client {
+            sent = sent + 1
+            emit Credit(f.sink, f.amount) -> Sink
           }
+        }
 
-          actor Sink keyed_by(sink: Id) {
-            state { hits: Int = 0 total: Int = 0 }
-            on c: Credit from Producer {
-              hits = hits + 1
-              total = total + c.amount
-            }
-            on i: Increment from Client {
-              hits = hits + 1
-              total = i.amount + 1
-            }
+        actor Sink[sink: Id] {
+          state { hits: Int = 0 total: Int = 0 }
+          on c: Credit from Producer {
+            hits = hits + 1
+            total = total + c.amount
           }
+          on i: Increment from Client {
+            hits = hits + 1
+            total = i.amount + 1
+          }
+        }
 
-          tool SlowApi {
-            effect: read_only
-            op inspect(work_id: Id, tag: Str) -> Str
-          }
+        readonly tool SlowApi {
+          inspect(work_id: Id, tag: Str) -> Str
+        }
 
-          tool EchoAudit {
-            effect: external_irreversible
-            op record(found: Bool, missing: Bool, included: Bool, units: Int) -> Str
-          }
+        irreversible tool EchoAudit {
+          record(found: Bool, missing: Bool, included: Bool, units: Int) -> Str
+        }
 
-          stateless actor StatelessEcho {
-            on r: EchoReq from Client {
-              call EchoAudit.record("A" in r.tags, "B" in r.tags, {"A"} subset_of r.tags, len(r.text))
-              emit EchoRes(r.req_id, r.raw_val + 5) -> External
-            }
+        stateless actor StatelessEcho {
+          on r: EchoReq from Client {
+            call EchoAudit.record("A" in r.tags, "B" in r.tags, {"A"} subset_of r.tags, len(r.text))
+            emit EchoRes(r.req_id, r.raw_val + 5) -> External
           }
+        }
 
-          actor ConcurrentAcc keyed_by(work_id: Id) {
-            state { completed: Int = 0 }
-            reentrant on w: CheckWork from Client {
-              let res = call SlowApi.inspect(w.work_id, w.tag)
-              completed = completed + 1
-            }
+        actor ConcurrentAcc[work_id: Id] {
+          state { completed: Int = 0 }
+          reentrant on w: CheckWork from Client {
+            let res = call SlowApi.inspect(w.work_id, w.tag)
+            completed = completed + 1
           }
+        }
 
-          actor WatchActor keyed_by(ticket_id: Id) {
-            state {
-              timer_hits: Int = 0
-              reminder_hits: Int = 0
-            }
-            on o: OpenTicket from Client {
-              schedule_timer fast_tick after 150ms
-              schedule_reminder sla_rem after 180ms
-            }
-            on c: CloseTicket from Client {
-              cancel_timer fast_tick
-              cancel_reminder sla_rem
-            }
-            on timer fast_tick {
-              timer_hits = timer_hits + 1
-            }
-            on reminder sla_rem {
-              reminder_hits = reminder_hits + 1
-            }
+        actor WatchActor[ticket_id: Id] {
+          state {
+            timer_hits: Int = 0
+            reminder_hits: Int = 0
           }
+          on o: OpenTicket from Client {
+            timer fast_tick after 150ms
+            reminder sla_rem after 180ms
+          }
+          on c: CloseTicket from Client {
+            cancel timer fast_tick
+            cancel reminder sla_rem
+          }
+          on timer fast_tick {
+            timer_hits = timer_hits + 1
+          }
+          on reminder sla_rem {
+            reminder_hits = reminder_hits + 1
+          }
+        }
 
-          verify FeaturesProof {
-            bounds { Id: {"T1"} raw_val: {40} tag: {"ok"} inspect: {"OK"} MaxMailboxes: {4} MaxAgentSteps: {1} }
-            world_emit Client : OpenTicket -> WatchActor
-            invariant NonNegHits: always forall w in WatchActor: w.timer_hits >= 0 && w.reminder_hits >= 0
-          }
+        verify FeaturesProof {
+          bounds { Id: {"T1"} raw_val: {40} tag: {"ok"} inspect: {"OK"} max_mailboxes: 4 max_agent_steps: 1 }
+          input Client : OpenTicket -> WatchActor
+          invariant NonNegHits: forall w in WatchActor: w.timer_hits >= 0 && w.reminder_hits >= 0
         }
         """;
 
     private const string TckSpecV1 = """
-        org TckCertOrg version "1.0.0" {
-          msg WorkItem(req_id: Id, amount: Int, score: Float, flags: Str)
-          msg ContextReady(req_id: Id)
-          msg CurateNote(req_id: Id, note: Str)
-          msg WorkSettled(req_id: Id, status: Str, amount: Int)
+        org TckCertOrg version "1.0.0"
+        msg WorkItem(req_id: Id, amount: Int, score: Float, flags: Str)
+        msg ContextReady(req_id: Id)
+        msg CurateNote(req_id: Id, note: Str)
+        msg WorkSettled(req_id: Id, status: Str, amount: Int)
 
-          role_task ApproveWork(amount: Int) {
-            prompt: "Approve work item?"
-            response {
-              approved: Bool
-            }
-            authorizes when approved
+        approval ApproveWork(amount: Int) {
+          prompt "Approve work item?"
+        }
+
+        irreversible tool LedgerApi {
+          commit_work(req_id: Id, amount: Int) -> Str
+        }
+
+        readonly tool LookupApi {
+          fetch_meta(req_id: Id) -> Str
+        }
+
+        extern clamp_bonus(amount: Int) -> Int ensures result >= 0 && result <= amount
+
+        memory SharedPlaybook : kv Internal
+        memory AuditTrail : log Internal
+        group OpsFull { SharedPlaybook: read | propose | curate AuditTrail: read | append }
+        group OpsReadOnly { SharedPlaybook: read }
+
+        decision RiskTier(amount: Int, score: Float) -> Str first {
+          amount > 1000                         => "Escalate"
+          score >= tunable(0.80, 0.40..0.90)    => "Escalate"
+          else                                  => "Auto"
+        }
+
+        decision RequiredReviewers(amount: Int, score: Float) -> Set<Role> collect {
+          amount > 500  => RiskLead
+          score >= 0.70 => SecurityLead
+        }
+
+        role RiskLead sla 1h timeout expire
+        role SecurityLead sla 1h timeout expire
+
+        agent WorkerAgent {
+          model "default-llm" turns 3
+          memory OpsReadOnly
+          private_memory {
+            scratch : kv
+          }
+          tools LookupApi
+          decisions RiskTier
+          receives WorkItem
+          emits WorkSettled -> External
+          escalates RiskLead
+          "Inspect WorkItem."
+        }
+
+        actor GateActor[req_id: Id] {
+          memory OpsFull
+          state {
+            ready: Bool = false
+            done: Bool = false
+            settled_amount: Int = 0
+            approvals: Set<Role> = {}
           }
 
-          tool LedgerApi {
-            effect: external_irreversible
-            op commit_work(req_id: Id, amount: Int) -> Str
+          on ctx: ContextReady from Client {
+            ready = true
           }
 
-          tool LookupApi {
-            effect: read_only
-            op fetch_meta(req_id: Id) -> Str
-          }
-
-          extern fn clamp_bonus(amount: Int) -> Int ensures result >= 0 && result <= amount
-
-          memory SharedPlaybook : kv { classification: Internal }
-          memory AuditTrail : log { classification: Internal }
-          memory_group OpsFull { SharedPlaybook: read | propose | curate AuditTrail: read | append }
-          memory_group OpsReadOnly { SharedPlaybook: read }
-
-          decision RiskTier(amount: Int, score: Float) -> Str by table(first) {
-            when amount > 1000                         => "Escalate"
-            when score >= tunable(0.80, 0.40..0.90)    => "Escalate"
-            when true                                  => "Auto"
-          }
-
-          decision RequiredReviewers(amount: Int, score: Float) -> Set<Role> by table(collect) {
-            when amount > 500  => RiskLead
-            when score >= 0.70 => SecurityLead
-          }
-
-          role RiskLead { sla: 1h on_timeout -> expire }
-          role SecurityLead { sla: 1h on_timeout -> expire }
-
-          agent WorkerAgent {
-            harness { model: tier("default-llm"), max_turns: 3 }
-            memory_groups: [OpsReadOnly]
-            private_memory {
-              scratch : kv
-            }
-            tools: [LookupApi]
-            decisions: [RiskTier]
-            receives: [WorkItem]
-            emits: [WorkSettled -> External]
-            escalates_to: RiskLead
-            directive: "Inspect WorkItem."
-          }
-
-          actor GateActor keyed_by(req_id: Id) {
-            memory_groups: [OpsFull]
-            state {
-              ready: Bool = false
-              done: Bool = false
-              settled_amount: Int = 0
-              approvals: Set<Role> = {}
-            }
-
-            on ctx: ContextReady from Client {
-              ready = true
-            }
-
-            on w: WorkItem from Client {
-              stash_until ready
-              require !done
-              let bonus = extern clamp_bonus(w.amount)
-              let tier = decide RiskTier(w.amount, w.score)
-              let reviewers = decide RequiredReviewers(w.amount, w.score)
-              done = true
-              settled_amount = bonus
-              append AuditTrail(req_id)
-              if tier == "Auto" {
-                call LedgerApi.commit_work(req_id, w.amount)
-                emit WorkSettled(req_id, "Auto", w.amount) -> External
-              } else {
-                assign ApproveWork(w.amount) -> {RiskLead} on_hash req_id
-              }
-            }
-
-            on c: CurateNote from RiskLead {
-              curate SharedPlaybook(c.note)
-            }
-
-            on sig: ApproveWork from RiskLead {
-              if sig.approved {
-                approvals += sig.role
-              }
+          on w: WorkItem from Client {
+            stash_until ready
+            require !done
+            let bonus = extern clamp_bonus(w.amount)
+            let tier = RiskTier(w.amount, w.score)
+            let reviewers = RequiredReviewers(w.amount, w.score)
+            done = true
+            settled_amount = bonus
+            append AuditTrail(req_id)
+            if tier == "Auto" {
+              call LedgerApi.commit_work(req_id, w.amount)
+              emit WorkSettled(req_id, "Auto", w.amount) -> External
+            } else {
+              assign ApproveWork(w.amount) -> {RiskLead} on_hash req_id
             }
           }
 
-          verify TckProof {
-            bounds { Id: {"R1"} amount: {100, 1500} score: {0.2, 0.9} MaxMailboxes: {3} MaxAgentSteps: {1} }
-            world_emit Client : ContextReady -> GateActor
-            invariant NonNegativeSettled: always forall g in GateActor: g.settled_amount >= 0
+          on c: CurateNote from RiskLead {
+            curate SharedPlaybook(c.note)
           }
+
+          on sig: ApproveWork from RiskLead {
+            if sig.approved {
+              approvals += sig.role
+            }
+          }
+        }
+
+        verify TckProof {
+          bounds { Id: {"R1"} amount: {100, 1500} score: {0.2, 0.9} max_mailboxes: 3 max_agent_steps: 1 }
+          input Client : ContextReady -> GateActor
+          invariant NonNegativeSettled: forall g in GateActor: g.settled_amount >= 0
         }
         """;
 
@@ -429,7 +419,7 @@ public static class RuntimeCertificationHarness
         var bundleV1 = OrgBundle.Build(specV1, TckSpecV1, new ProofAttestation(
             "dev_bfs", proofV1.Passed, proofV1.ExploredStates, proofV1.TransitionsExplored, ["NonNegativeSettled"], "TCK"));
 
-        var srcV2 = TckSpecV1.Replace("when amount > 1000", "when amount > 2000");
+        var srcV2 = TckSpecV1.Replace("amount > 1000", "amount > 2000");
         var specV2 = AorgParser.Parse(srcV2);
         var bundleV2 = OrgBundle.Build(specV2, srcV2, new ProofAttestation(
             "dev_bfs", true, 10, 10, ["NonNegativeSettled"], "TCK"));
@@ -1233,8 +1223,8 @@ public static class RuntimeCertificationHarness
 
         // Build budget-capped spec for check 10.1
         var budgetSrc = TckSpecV1.Replace(
-            "role RiskLead {",
-            "budget TightCap {\n    max_usd_per_correlation: 0.05\n    on_exceeded: escalate(RiskLead)\n  }\n\n  role RiskLead {");
+            "role RiskLead sla",
+            "budget TightCap {\n    max_usd_per_correlation: 0.05\n    on_exceeded: escalate(RiskLead)\n  }\n\n  role RiskLead sla");
         var budgetSpec = AorgParser.Parse(budgetSrc);
         var budgetBundle = OrgBundle.Build(budgetSpec, budgetSrc, new ProofAttestation("dev_bfs", true, 10, 10, ["NonNegativeSettled"], "TCK"));
         var budgetBindings = Path.Combine(tmpDir, "budget.toml");
@@ -1442,59 +1432,49 @@ public static class RuntimeCertificationHarness
     }
 
     private const string TckLaneSpec = """
-        org TckLaneOrg version "1.0.0" {
-          msg Ping(id: Id)
-          msg Ask(topic: Str)
-          role Ops { sla: 1h on_timeout -> expire }
-          actor Keyed keyed_by(id: Id) {
-            state { n: Int = 0 }
-            on p: Ping from Client { n = n + 1 }
-          }
-          actor Single {
-            state { n: Int = 0 }
-            on p: Ping from Client { n = n + 1 }
-          }
-          stateless actor Free {
-            on p: Ping from Client { emit Ping(p.id) -> External }
-          }
-          agent Threaded thread_by(topic) {
-            harness { model: tier("m"), max_turns: 2 }
-            memory_groups: []
-            tools: []
-            decisions: []
-            receives: [Ask]
-            emits: []
-            escalates_to: Ops
-            directive: "answer"
-          }
-          agent Loose {
-            harness { model: tier("m"), max_turns: 2 }
-            memory_groups: []
-            tools: []
-            decisions: []
-            receives: [Ask]
-            emits: []
-            escalates_to: Ops
-            directive: "answer"
-          }
+        org TckLaneOrg version "1.0.0"
+        msg Ping(id: Id)
+        msg Ask(topic: Str)
+        role Ops sla 1h timeout expire
+        actor Keyed[id: Id] {
+          state { n: Int = 0 }
+          on p: Ping from Client { n = n + 1 }
+        }
+        actor Single {
+          state { n: Int = 0 }
+          on p: Ping from Client { n = n + 1 }
+        }
+        stateless actor Free {
+          on p: Ping from Client { emit Ping(p.id) -> External }
+        }
+        agent Threaded[topic] {
+          model "m" turns 2
+          receives Ask
+          escalates Ops
+          "answer"
+        }
+        agent Loose {
+          model "m" turns 2
+          receives Ask
+          escalates Ops
+          "answer"
         }
         """;
 
     private const string TckInboxSpec = """
-        org TckInboxOrg version "1.0.0" {
-          msg Ping(id: Id, n: Int)
-          msg Pong(id: Id, hits: Int)
-          actor Counter keyed_by(id: Id) {
-            state { hits: Int = 0 }
-            on p: Ping from Client {
-              hits = hits + 1
-              emit Pong(p.id, hits) -> External
-            }
+        org TckInboxOrg version "1.0.0"
+        msg Ping(id: Id, n: Int)
+        msg Pong(id: Id, hits: Int)
+        actor Counter[id: Id] {
+          state { hits: Int = 0 }
+          on p: Ping from Client {
+            hits = hits + 1
+            emit Pong(p.id, hits) -> External
           }
-          stateless actor Echo {
-            on p: Ping from Client {
-              emit Pong(p.id, p.n) -> External
-            }
+        }
+        stateless actor Echo {
+          on p: Ping from Client {
+            emit Pong(p.id, p.n) -> External
           }
         }
         """;
@@ -1675,51 +1655,50 @@ public static class RuntimeCertificationHarness
     }
 
     private const string TckInternalDeliverySpec = """
-        org TckInternalDelivery version "1.0.0" {
-          memory AuditLog : log { classification: Internal }
-          memory_group Ops { AuditLog: read | append }
-          msg Start(id: Id, n: Int)
-          msg Hop(id: Id, n: Int)
-          msg Done(id: Id, count: Int)
-          actor Sender keyed_by(id: Id) {
-            memory_groups: [Ops]
-            state { sent: Int = 0 }
-            on s: Start from Client {
-              sent = sent + 1
-              append AuditLog("sent")
-              emit Hop(s.id, s.n) -> Receiver
-            }
+        org TckInternalDelivery version "1.0.0"
+        memory AuditLog : log Internal
+        group Ops { AuditLog: read | append }
+        msg Start(id: Id, n: Int)
+        msg Hop(id: Id, n: Int)
+        msg Done(id: Id, count: Int)
+        actor Sender[id: Id] {
+          memory Ops
+          state { sent: Int = 0 }
+          on s: Start from Client {
+            sent = sent + 1
+            append AuditLog("sent")
+            emit Hop(s.id, s.n) -> Receiver
           }
-          actor Receiver keyed_by(id: Id) {
-            state { hits: Int = 0 }
-            on h: Hop from Sender {
-              hits = hits + 1
-              emit Done(h.id, hits) -> External
-            }
+        }
+        actor Receiver[id: Id] {
+          state { hits: Int = 0 }
+          on h: Hop from Sender {
+            hits = hits + 1
+            emit Done(h.id, hits) -> External
           }
-          actor Ping keyed_by(id: Id) {
-            state { hits: Int = 0 }
-            on s: Start from Client {
-              hits = hits + 1
-              emit Hop(s.id, hits) -> Pong
-            }
-            on h: Hop from Pong {
-              hits = hits + 1
-              emit Hop(h.id, hits) -> Pong
-            }
+        }
+        actor Ping[id: Id] {
+          state { hits: Int = 0 }
+          on s: Start from Client {
+            hits = hits + 1
+            emit Hop(s.id, hits) -> Pong
           }
-          actor Pong keyed_by(id: Id) {
-            state { hits: Int = 0 }
-            on h: Hop from Ping {
-              hits = hits + 1
-              emit Hop(h.id, hits) -> Ping
-            }
+          on h: Hop from Pong {
+            hits = hits + 1
+            emit Hop(h.id, hits) -> Pong
           }
-          verify V {
-            bounds { Id: {"A"} MaxMailboxes: {4} MaxAgentSteps: {0} }
-            world_emit Client : Start -> Sender
-            invariant NonNeg: always forall r in Receiver: r.hits >= 0
+        }
+        actor Pong[id: Id] {
+          state { hits: Int = 0 }
+          on h: Hop from Ping {
+            hits = hits + 1
+            emit Hop(h.id, hits) -> Ping
           }
+        }
+        verify V {
+          bounds { Id: {"A"} max_mailboxes: 4 max_agent_steps: 0 }
+          input Client : Start -> Sender
+          invariant NonNeg: forall r in Receiver: r.hits >= 0
         }
         """;
 

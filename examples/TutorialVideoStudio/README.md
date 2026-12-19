@@ -4,13 +4,13 @@ An interactive web app built on `auto-org` (available on **both MAF `.NET 10` an
 
 ## Studio Pipeline (`video-studio.aorg`)
 
-1. **`ResearchAgent` (`thread_by(project_id)` + `WebDocs` tool)**: Fetches your tutorial URL, discovers and explores adjacent documentation pages, saves structured research notes, and **asks you clarifying questions** right in the Web UI before scripting begins.
-2. **`ScriptAgent` (`thread_by(project_id)`)**: Plans **whatever number of scenes** naturally fits your `[min_duration_sec .. max_duration_sec]` target (mixing animated HTML5/SVG `diagram`, `code`, and live Playwright `screen_demo` scenes), asks clarifying questions if needed, and iterates with you on revisions until you click **✅ Approve & Render**.
+1. **`ResearchAgent` (`[project_id]` + `WebDocs` tool)**: Fetches your tutorial URL, discovers and explores adjacent documentation pages, saves structured research notes, and **asks you clarifying questions** right in the Web UI before scripting begins.
+2. **`ScriptAgent` (`[project_id]`)**: Plans **whatever number of scenes** naturally fits your `[min_duration_sec .. max_duration_sec]` target (mixing animated HTML5/SVG `diagram`, `code`, and live Playwright `screen_demo` scenes), asks clarifying questions if needed, and iterates with you on revisions until you click **✅ Approve & Render**.
 3. **System-1 `ScreenScript` Judge + Human `Producer` Gate**: Guards script quality and enforces explicit user approval on the exact `script_hash` before rendering starts.
 4. **`ProductionDirectorAgent` (`gpt-6.2-sol`)**: Synthesizes voiceover via **Microsoft Foundry `gpt-4o-mini-tts`** (`nova`, `coral`, `sage`, `alloy`, `ash`—or offline macOS `say`), builds animated HTML5/SVG explainers, and records live Playwright browser walkthroughs.
 5. **`VideoQAAgent` (`DeepSeek-V4-Flash`)**: Verifies all rendered scenes via `ffprobe` + non-blank frame checks before deterministic **`StudioPipelineActor`** stitches the final MP4 via `ffmpeg` in the post-commit Outbox.
 
-### Formally Verified Invariant (`StudioGuarantees`, 41 states)
+### Formally Verified Invariant (`StudioGuarantees`)
 - `NeverPublishWithoutProducerAndQA` — final MP4 assembly is impossible unless `Producer` approved the script and `VideoQAAgent` verified the exact `assets_hash`.
 
 ## Run the Interactive Studio Web App (`http://localhost:8084`)

@@ -271,7 +271,7 @@ public sealed record ConservationDecl(string Name, IReadOnlyList<ConservationTer
 public sealed record KeyBinder(string Variable, string Actor);
 
 /// <summary>
-/// `invariant N: always forall a in A, b in B same key: P`: for every correlation key, the instances of the bound actors at
+/// `invariant N: forall a in A, b in B same key: P`: for every correlation key, the instances of the bound actors at
 /// that key (field defaults before an instance exists) satisfy <c>P</c>. Inside <c>P</c>, <c>in_flight(M)</c> counts the
 /// pending envelopes of message <c>M</c> that a bound actor emitted to a bound actor at the same key, and
 /// <c>in_flight(M.f)</c> sums their <c>Int</c> field <c>f</c> (mathematical integers). Discharged only by induction.

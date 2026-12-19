@@ -1,21 +1,20 @@
-org DecisionSmtDemo version "1.0.0" {
+org DecisionSmtDemo version "1.0.0"
 
-  msg TicketOpened(ticket_id: Id, priority: Int)
-  msg TicketHandled(ticket_id: Id, route: Str)
+msg TicketOpened(ticket_id: Id, priority: Int)
+msg TicketHandled(ticket_id: Id, route: Str)
 
-  decision EscalationPolicy(priority: Int) -> Str by table(first) {
-    when priority >= 4 => "manager_approval"
-    when priority >= 2 => "standard_queue"
-    when true          => "auto_resolve"
-  }
+decision EscalationPolicy(priority: Int) -> Str first {
+  priority >= 4 => "manager_approval"
+  priority >= 2 => "standard_queue"
+  else          => "auto_resolve"
+}
 
-  actor TicketRouter keyed_by(ticket_id: Id) {
-    state { routed: Bool = false }
-    on m: TicketOpened from Customer {
-      require !routed
-      let route = decide EscalationPolicy(m.priority)
-      routed = true
-      emit TicketHandled(ticket_id, route) -> External
-    }
+actor TicketRouter[ticket_id: Id] {
+  state { routed = false }
+  on m: TicketOpened from Customer {
+    require !routed
+    let route = EscalationPolicy(m.priority)
+    routed = true
+    emit TicketHandled(ticket_id, route) -> External
   }
 }

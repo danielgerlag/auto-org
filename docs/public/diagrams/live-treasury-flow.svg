@@ -66,7 +66,7 @@
     <rect width="248" height="92" rx="10" fill="url(#card)" stroke="#38bdf8" stroke-opacity="0.75"/>
     <text x="16" y="24" class="tag" fill="#38bdf8">Deterministic Actor</text>
     <text x="16" y="47" class="title mono">TreasuryGateActor</text>
-    <text x="16" y="66" class="sub">keyed_by(transfer_id)</text>
+    <text x="16" y="66" class="sub">[transfer_id: Id]</text>
     <text x="16" y="82" class="sub">SMT decision: TransferPolicy</text>
   </g>
 

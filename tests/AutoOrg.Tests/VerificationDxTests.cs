@@ -9,10 +9,10 @@ public sealed class VerificationDxTests
 {
     // Line numbers matter: the handler is on line 6, its `require` on line 7, the invariant on line 15.
     private const string GuardDemo = """
-        org GuardDemo version "1.0" {
+        org GuardDemo version "1.0"
           msg Pay(id: Id, amount: Int)
-          role Manager { sla: 1h on_timeout -> expire }
-          actor PayActor keyed_by(id: Id) {
+          role Manager sla 1h timeout expire
+          actor PayActor[id: Id] {
             state { paid: Bool = false  amount: Int = 0  approvals: Set<Str> = {} }
             on ev: Pay from Customer {
               require ev.amount <= 500
@@ -21,11 +21,10 @@ public sealed class VerificationDxTests
             }
           }
           verify V {
-            bounds { Id: {"T1"} amount: {50, 250} MaxMailboxes: {3} MaxAgentSteps: {1} }
-            world_emit Customer : Pay -> PayActor
-            invariant ManagerOver100: always forall p in PayActor: (p.paid && p.amount > 100) implies (Manager in p.approvals)
+            bounds { Id: {"T1"} amount: {50, 250} max_mailboxes: 3 max_agent_steps: 1 }
+            input Customer: Pay -> PayActor
+            invariant ManagerOver100: forall p in PayActor: (p.paid && p.amount > 100) implies (Manager in p.approvals)
           }
-        }
         """;
 
     [Fact]
@@ -44,7 +43,7 @@ public sealed class VerificationDxTests
         var sent = Assert.Single(emit.Sent!);
         Assert.Equal(("Customer", "PayActor", "Pay"), (sent.Sender, sent.Target, sent.Type));
         Assert.Equal("101", sent.Payload["amount"]); // smallest auto-derived value past the invariant's `amount > 100` boundary
-        Assert.Equal(14, emit.Location?.Line); // world_emit line
+        Assert.Equal(14, emit.Location?.Line); // input line
 
         var handle = trace[1];
         Assert.Equal("PayActor", handle.Node);
@@ -74,7 +73,7 @@ public sealed class VerificationDxTests
         var src = GuardDemo
             .Replace("require ev.amount <= 500", "require ev.amount <= 100")
             .Replace("amount: {50, 250}", "amount: {250}")
-            .Replace("invariant ManagerOver100: always forall p in PayActor: (p.paid && p.amount > 100) implies (Manager in p.approvals)",
+            .Replace("invariant ManagerOver100: forall p in PayActor: (p.paid && p.amount > 100) implies (Manager in p.approvals)",
                      "temporal EventuallyPaid: eventually forall p in PayActor: p.paid");
         var spec = AorgParser.Parse(src);
         var rep = OrgModelChecker.Verify(spec, spec.Verifications[0]);
@@ -175,7 +174,7 @@ public sealed class VerificationDxTests
         // `Over100` is declared first and is a `_`-suffix of `Manager_Over100`.
         var spec = AorgParser.Parse(GuardDemo.Replace(
             "invariant ManagerOver100:",
-            "invariant Over100: always forall p in PayActor: p.amount >= 0\n    invariant Manager_Over100:"));
+            "invariant Over100: forall p in PayActor: p.amount >= 0\n    invariant Manager_Over100:"));
         var verify = spec.Verifications[0];
         var output = TlcSafetyOutput.Replace("Inv_ManagerOver100", "Inv_Manager_Over100");
         Assert.Equal("Manager_Over100", TlcTraceParser.Parse(output, spec, verify)!.AorgProperty);
@@ -224,11 +223,11 @@ public sealed class VerificationDxTests
     }
 
     private const string PingPong = """
-        org PingPong version "1.0" {
+        org PingPong version "1.0"
           msg Ping(id: Id)
           msg Pong(id: Id)
           msg Stray(id: Id)
-          actor A keyed_by(id: Id) {
+          actor A[id: Id] {
             state { done: Bool = false  n: Int = 0 }
             on p: Ping from Starter {
               n = 1
@@ -245,12 +244,11 @@ public sealed class VerificationDxTests
             }
           }
           verify V {
-            bounds { Id: {"T1"} MaxMailboxes: {3} }
-            world_emit Starter : Ping -> A
-            world_emit Starter : Stray -> B
+            bounds { Id: {"T1"} max_mailboxes: 3 }
+            input Starter: Ping -> A
+            input Starter: Stray -> B
             temporal EventuallyDone: eventually forall a in A: a.done
           }
-        }
         """;
 
     // Captured TLC 2.19 liveness counterexample for PingPong: a lasso closed by "Back to state 5: <action>",
@@ -397,9 +395,9 @@ public sealed class VerificationDxTests
     }
 
     private const string MutationDemo = """
-        org MutationDemo version "1.0" {
+        org MutationDemo version "1.0"
           msg Pay(id: Id, amount: Int)
-          actor Ledger keyed_by(id: Id) {
+          actor Ledger[id: Id] {
             state { amount: Int = 0 }
             on ev: Pay from Customer {
               require ev.amount <= 100
@@ -408,11 +406,10 @@ public sealed class VerificationDxTests
             }
           }
           verify V {
-            bounds { Id: {"T1"} amount: {50, 250} MaxMailboxes: {3} MaxAgentSteps: {1} }
-            world_emit Customer : Pay -> Ledger
-            invariant Capped: always forall l in Ledger: l.amount <= 100
+            bounds { Id: {"T1"} amount: {50, 250} max_mailboxes: 3 max_agent_steps: 1 }
+            input Customer: Pay -> Ledger
+            invariant Capped: forall l in Ledger: l.amount <= 100
           }
-        }
         """;
 
     [Fact]

@@ -12,10 +12,10 @@ public sealed class DomainRefinementTests
     // Deposits accumulate into an Int balance: the derived domains stay near the compared constants, so two large
     // deposits (an int overflow, which aborts the turn) are never tried.
     private const string Ledger = """
-        org Ledger version "1.0.0" {
+        org Ledger version "1.0.0"
           msg Deposit(acct: Id, amount: Int)
           msg Withdraw(acct: Id, amount: Int, memo_count: Int)
-          actor Account keyed_by(acct: Id) {
+          actor Account[acct: Id] {
             state { balance: Int = 100 }
             on d: Deposit from Client {
               require d.amount > 0
@@ -27,12 +27,11 @@ public sealed class DomainRefinementTests
             }
           }
           verify Safety {
-            bounds { Id: {"A1"} MaxWorldInputsPerKey: {2} }
-            world_emit Client : Deposit -> Account
-            world_emit Client : Withdraw -> Account
-            invariant NonNegative: always forall a in Account: a.balance >= 0
+            bounds { Id: {"A1"} max_world_inputs_per_key: 2 }
+            input Client: Deposit -> Account
+            input Client: Withdraw -> Account
+            invariant NonNegative: forall a in Account: a.balance >= 0
           }
-        }
         """;
 
     private static IReadOnlyList<object> AmountDomain(OrgSpec spec, VerifyDecl verify, string message)
@@ -44,7 +43,7 @@ public sealed class DomainRefinementTests
     [Fact]
     public void QualifiedBound_AddsValuesToThatMessageFieldOnly()
     {
-        var spec = AorgParser.Parse(Ledger.Replace("MaxWorldInputsPerKey: {2}", "MaxWorldInputsPerKey: {2} Deposit.amount: {4242}"));
+        var spec = AorgParser.Parse(Ledger.Replace("max_world_inputs_per_key: 2", "max_world_inputs_per_key: 2 Deposit.amount: {4242}"));
         var verify = spec.Verifications[0];
         Assert.Equal(new object[] { 4242 }, verify.Bounds["Deposit.amount"]);
         Assert.Contains(4242, AmountDomain(spec, verify, "Deposit"));
@@ -55,7 +54,7 @@ public sealed class DomainRefinementTests
     [Fact]
     public void QualifiedBound_ForAnUndeclaredFieldIsRejected()
     {
-        var spec = AorgParser.Parse(Ledger.Replace("MaxWorldInputsPerKey: {2}", "MaxWorldInputsPerKey: {2} Deposit.amout: {1}"));
+        var spec = AorgParser.Parse(Ledger.Replace("max_world_inputs_per_key: 2", "max_world_inputs_per_key: 2 Deposit.amout: {1}"));
         Assert.Contains(ProofReferenceBinder.Analyze(spec), e => e.ToString().Contains("Deposit.amout", StringComparison.Ordinal));
     }
 
@@ -79,17 +78,16 @@ public sealed class DomainRefinementTests
     public void GapDetector_IsSilentForAScalarComparedWithConstants()
     {
         var spec = AorgParser.Parse("""
-            org Gate version "1.0.0" {
+            org Gate version "1.0.0"
               msg Pay(id: Id, amount: Int)
-              actor Payer keyed_by(id: Id) {
+              actor Payer[id: Id] {
                 state { big: Bool = false }
                 on p: Pay from Client { if p.amount > 500 { big = true } }
               }
               verify V {
-                world_emit Client : Pay -> Payer
-                invariant Ok: always forall x in Payer: x.big || !x.big
+                input Client: Pay -> Payer
+                invariant Ok: forall x in Payer: x.big || !x.big
               }
-            }
             """);
         var verify = spec.Verifications[0];
         var msg = spec.Messages[0];
@@ -121,7 +119,7 @@ public sealed class DomainRefinementTests
     public void Refine_ReportsNewlyReachedInvariantBoundaries()
     {
         // With amounts of 60 only, the balance (100, 40, 160, ...) is never exactly 0, so `balance >= 0` is never tight.
-        var spec = AorgParser.Parse(Ledger.Replace("MaxWorldInputsPerKey: {2}", "MaxWorldInputsPerKey: {2} amount: {60} AutoDomains: {false}"));
+        var spec = AorgParser.Parse(Ledger.Replace("max_world_inputs_per_key: 2", "max_world_inputs_per_key: 2 amount: {60} auto_domains: false"));
         var outcome = DomainRefiner.Refine(spec, spec.Verifications[0], Manual("Withdraw.amount", 100));
 
         Assert.False(outcome.VerdictChanged);
@@ -132,7 +130,7 @@ public sealed class DomainRefinementTests
     [Fact]
     public void Plan_SkipsBoundsOnlyBlocks()
     {
-        var spec = AorgParser.Parse(Ledger.Replace("MaxWorldInputsPerKey: {2}", "MaxWorldInputsPerKey: {2} AutoDomains: {false}"));
+        var spec = AorgParser.Parse(Ledger.Replace("max_world_inputs_per_key: 2", "max_world_inputs_per_key: 2 auto_domains: false"));
         var harvest = new DomainHarvest(true, "test", [new("msg:Deposit.amount", 7777, "test")], [], 0);
         var plan = DomainRefiner.Plan(spec, spec.Verifications[0], harvest);
         Assert.True(plan.IsEmpty);
@@ -194,26 +192,25 @@ public sealed class DomainRefinementTests
     public void QualifiedBound_OnlyAddsTunableRepresentatives()
     {
         const string source = """
-            org Tuned version "1.0.0" {
+            org Tuned version "1.0.0"
               msg Pay(id: Id, amount: Int)
-              decision Big(a: Int) -> Bool by table(first) {
-                when a > tunable(50, 0..100) => true
-                when true => false
+              decision Big(a: Int) -> Bool first {
+                a > tunable(50, 0..100) => true
+                else => false
               }
-              actor Payer keyed_by(id: Id) {
+              actor Payer[id: Id] {
                 state { hit: Bool = false }
                 on p: Pay from Client {
                   require p.amount != 40
-                  let big = decide Big(p.amount)
+                  let big = Big(p.amount)
                   if big == true { hit = true }
                 }
               }
               verify V {
                 BOUNDS
-                world_emit Client : Pay -> Payer
-                invariant Ok: always forall x in Payer: x.hit || !x.hit
+                input Client: Pay -> Payer
+                invariant Ok: forall x in Payer: x.hit || !x.hit
               }
-            }
             """;
         IReadOnlyList<double> Tunable(string bounds)
         {
@@ -240,7 +237,7 @@ public sealed class DomainRefinementTests
     public void Certify_KeepsTheDerivedDomainsWhenTheRefinementExceedsMaxStates()
     {
         var baseline = OrgModelChecker.Verify(AorgParser.Parse(Ledger), AorgParser.Parse(Ledger).Verifications[0]);
-        var spec = AorgParser.Parse(Ledger.Replace("MaxWorldInputsPerKey: {2}", $"MaxWorldInputsPerKey: {{2}} MaxStates: {{{baseline.ExploredStates + 1}}}"));
+        var spec = AorgParser.Parse(Ledger.Replace("max_world_inputs_per_key: 2", $"max_world_inputs_per_key: 2 max_states: {baseline.ExploredStates + 1}"));
         Assert.True(OrgModelChecker.Verify(spec, spec.Verifications[0]).Passed);
 
         var result = ProofCertifier.Certify(spec, refineDomains: _ => Manual("Withdraw.amount", 1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 12, 13));

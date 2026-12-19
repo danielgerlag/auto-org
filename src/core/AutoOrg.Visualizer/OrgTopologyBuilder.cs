@@ -143,7 +143,7 @@ public static class OrgTopologyBuilder
         // 3. Deterministic Actors
         PlaceVertical(spec.Actors, colActors, 120, 680, (a, x, y) =>
             nodes.Add(new GraphNode(a.Name, a.Name, "actor",
-                a.KeyBy is not null ? $"keyed_by({a.KeyBy.Name})" : "singleton actor", x, y,
+                a.KeyBy is not null ? $"[{a.KeyBy.Name}: {a.KeyBy.TypeName}]" : "singleton actor", x, y,
                 new Dictionary<string, object?>
                 {
                     ["keyBy"] = a.KeyBy?.Name,

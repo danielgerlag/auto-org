@@ -45,20 +45,17 @@ public sealed class CopilotSdkBindingTests
     public async Task CopilotSdkAgentHost_EnforcesStrictCapabilityJailAndMaxTurns()
     {
         const string src = """
-            org CopilotOrg version "1.0.0" {
+            org CopilotOrg version "1.0.0"
               msg Task(id: Id)
               msg Done(id: Id)
-              role Lead { sla: 1h on_timeout -> expire }
+              role Lead sla 1h timeout expire
               agent Coder {
-                harness { model: tier("coder"), max_turns: 2 }
-                tools: []
-                decisions: []
-                receives: [Task]
-                emits: [Done -> External]
-                escalates_to: Lead
-                directive: "Solve the task."
+                model "coder" turns 2
+                receives Task
+                emits Done -> External
+                escalates Lead
+                "Solve the task."
               }
-            }
             """;
 
         var spec = AorgParser.Parse(src);

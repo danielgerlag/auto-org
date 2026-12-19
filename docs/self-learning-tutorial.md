@@ -24,10 +24,10 @@ Open `examples/SelfTuningFraudDesk/fraud-desk.aorg`. Two constructs separate fix
 
 ```aorg
 // Regulatory ceiling ($5,000) is fixed law. Risk threshold is tunable inside proven [0.45..0.90].
-decision FraudRoute(amount_usd: Int, risk_score: Float) -> Str by table(first) {
-  when amount_usd > 5000                         => "HumanReview"
-  when risk_score >= tunable(0.85, 0.45..0.90)   => "HumanReview"
-  when true                                      => "AutoApprove"
+decision FraudRoute(amount_usd: Int, risk_score: Float) -> Str first {
+  amount_usd > 5000 => "HumanReview"
+  risk_score >= tunable(0.85, 0.45..0.90) => "HumanReview"
+  else => "AutoApprove"
 }
 
 learn TuneFraudRisk {
@@ -43,7 +43,7 @@ The `verify` block proves `HighAmountAlwaysReviewed` across the entire continuou
 
 ```aorg
 invariant HighAmountAlwaysReviewed:
-  always forall g in FraudGateActor:
+  forall g in FraudGateActor:
     (g.settled && g.settled_amount > 5000) implies (RiskLead in g.approvals)
 ```
 

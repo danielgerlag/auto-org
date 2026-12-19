@@ -2397,7 +2397,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
                         if (taskDecl is not null)
                         {
                             if (!RoleTaskCodec.TryValidateResponse(_spec, taskDecl, response.Response, out validated, out var verr))
-                                throw new InvalidOperationException($"Invalid response for role_task '{rt.TaskName}': {verr}");
+                                throw new InvalidOperationException($"Invalid response for task '{rt.TaskName}': {verr}");
                         }
 
                         EmitNodeStatus(corrId, resolvedRole, "success", $"Responded {rt.TaskName}");
@@ -2473,7 +2473,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
     }
 
     /// <summary>
-    /// Reserves a public ingress root's place in a `thread_by` agent's thread-lock queue before any budget or model work,
+    /// Reserves a public ingress root's place in a threaded agent's thread-lock queue before any budget or model work,
     /// so a saturated thread is shed with `429` without side effects. Released once the thread lock is held.
     /// </summary>
     private IDisposable? EnterAgentThreadWait(AgentDecl agent, OrgEnvelope env)
@@ -2657,8 +2657,8 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
         string userPrompt = $"Inbound Message `{msgType}` from `{sender}`:\n{JsonSerializer.Serialize(payload, new JsonSerializerOptions { WriteIndented = true })}";
 
         // Conversation Thread Management:
-        //   - No `thread_by(...)` -> fresh isolated conversation every activation
-        //   - `thread_by(field)`  -> loads & resumes persisted MAF `AgentSession` keyed by `(agent.Name, payload[field])`!
+        //   - No `agent Name[field]` -> fresh isolated conversation every activation
+        //   - `agent Name[field]`  -> loads & resumes persisted MAF `AgentSession` keyed by `(agent.Name, payload[field])`!
         string threadNote = "fresh";
         if (!string.IsNullOrEmpty(inboundEnvelopeId) && !_agentEnvelopeLru.TryRecordFirstSeen($"{agent.Name}\0{inboundEnvelopeId}"))
             OrgTelemetry.AgentReruns.Add(1,
@@ -3346,7 +3346,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
                     var dEnv = new Dictionary<string, object?>(StringComparer.Ordinal);
                     foreach (var p in dec.Params)
                         dEnv[p.Name] = ExtractArg(args, p.Name, p.TypeName);
-                    var res = ExprEvaluator.EvaluateDecision(dec, dEnv, _config.TunableOverrides);
+                    var res = ExprEvaluator.EvaluateDecision(dec, dEnv, _config.TunableOverrides, _decisions);
                     var formatted = res is IEnumerable<string> s ? "[" + string.Join(",", s) + "]" : res?.ToString() ?? "null";
                     EmitPacket(corrId, agent.Name, dec.Name, "sim_decide", "decide");
                     RecordFlight(corrId, $"Agent:{agent.Name}", "AGENT_DECIDE_SIM", $"{dec.Name} => {formatted}");

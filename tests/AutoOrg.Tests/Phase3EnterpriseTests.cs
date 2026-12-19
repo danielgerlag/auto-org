@@ -39,12 +39,11 @@ public class Phase3EnterpriseTests
     public void Budget_StaticAnalysis_Catches_AORG022_For_NegativeCap_And_UndeclaredRole()
     {
         const string badSpec = """
-            org BadBudgetOrg version "1.0.0" {
+            org BadBudgetOrg version "1.0.0"
               budget Broken {
                 max_usd_per_correlation: -1.0
                 on_exceeded: escalate(GhostRole)
               }
-            }
             """;
         var spec = AorgParser.Parse(badSpec);
         var diags = StaticAnalyzer.Analyze(spec);
@@ -56,18 +55,17 @@ public class Phase3EnterpriseTests
     public void Budget_ModelChecker_Rejects_Spec_Exceeding_Formal_Cost_Cap()
     {
         const string expensiveSpec = """
-            org ExpensiveOrg version "1.0.0" {
+            org ExpensiveOrg version "1.0.0"
               msg Go(id: Id)
-              tool ExpensiveApi {
-                effect: external_irreversible
-                ops: [run]
+              irreversible tool ExpensiveApi {
+                run()
                 cost_usd: 5.0
               }
               budget TightCap {
                 max_usd_per_correlation: 1.0
                 on_exceeded: halt
               }
-              actor Runner keyed_by(id: Id) {
+              actor Runner[id: Id] {
                 state { done: Bool = false }
                 on g: Go from Client {
                   require !done
@@ -76,11 +74,10 @@ public class Phase3EnterpriseTests
                 }
               }
               verify CostCheck {
-                bounds { Id: {"C1"} MaxMailboxes: {2} MaxAgentSteps: {1} }
-                world_emit Client : Go -> Runner
-                invariant UnderOneDollar: always correlation_cost <= 1.0
+                bounds { Id: {"C1"} max_mailboxes: 2 max_agent_steps: 1 }
+                input Client: Go -> Runner
+                invariant UnderOneDollar: correlation_cost <= 1.0
               }
-            }
             """;
         var spec = AorgParser.Parse(expensiveSpec);
         var report = OrgModelChecker.Verify(spec, spec.Verifications[0]);
@@ -115,18 +112,15 @@ public class Phase3EnterpriseTests
     public void Domains_StaticAnalysis_Catches_AORG023_And_AORG024()
     {
         const string badDom = """
-            org BadDomainOrg version "1.0.0" {
+            org BadDomainOrg version "1.0.0"
               msg Ping(id: Id)
-              memory SecretVault : kv {
-                classification: Restricted
-              }
+              memory SecretVault: kv Restricted
               domain Alpha {
                 exports: [Ping]
                 exports_memory: [SecretVault]
                 assumes: [UnmetGuarantee]
                 guarantees: [AlphaReady]
               }
-            }
             """;
         var spec = AorgParser.Parse(badDom);
         var diags = StaticAnalyzer.Analyze(spec);
@@ -259,14 +253,13 @@ public class Phase3EnterpriseTests
     {
         // 1. Reentrant suspend/resume emits no Bags module and no RECURSIVE ApplyOutbox.
         const string reentrantSrc = """
-            org ReentrantTyped version "1.0" {
+            org ReentrantTyped version "1.0"
               msg Req(id: Id)
               msg Done(id: Id)
-              tool Lookup {
-                effect: read_only
-                op get(id: Id) -> Str
+              readonly tool Lookup {
+                get(id: Id) -> Str
               }
-              reentrant actor Worker keyed_by(id: Id) {
+              reentrant actor Worker[id: Id] {
                 state { count: Int = 0 }
                 on r: Req from Env {
                   let v = call Lookup.get(r.id)
@@ -274,18 +267,17 @@ public class Phase3EnterpriseTests
                   emit Done(r.id) -> Sink
                 }
               }
-              actor Sink keyed_by(id: Id) {
+              actor Sink[id: Id] {
                 state { seen: Int = 0 }
                 on d: Done from Worker {
                   seen = seen + 1
                 }
               }
               verify V {
-                bounds { Id: {"K1"} MaxMailboxes: {2} MaxWorldInputsPerKey: {2} }
-                world_emit Env : Req -> Worker
-                invariant ZeroDone: always forall s in Sink: s.seen == 0
+                bounds { Id: {"K1"} max_mailboxes: 2 max_world_inputs_per_key: 2 }
+                input Env: Req -> Worker
+                invariant ZeroDone: forall s in Sink: s.seen == 0
               }
-            }
             """;
         var reentrantSpec = AorgParser.Parse(reentrantSrc);
         var typed = SymbolicBackends.EmitTypedTlaModule(reentrantSpec, reentrantSpec.Verifications[0]);
@@ -308,22 +300,21 @@ public class Phase3EnterpriseTests
 
         // 3. Pinning an outbound Id field from a non-string inbound field fails closed with TlaEmitException.
         const string nonStrPinSrc = """
-            org NonStrPin version "1.0" {
+            org NonStrPin version "1.0"
               msg InMsg(k: Int)
               msg OutMsg(k: Id)
               agent Bot {
-                emits: [OutMsg -> Sink]
+                emits OutMsg -> Sink
               }
-              actor Sink keyed_by(k: Id) {
+              actor Sink[k: Id] {
                 state { ok: Bool = false }
                 on m: OutMsg from Bot { ok = true }
               }
               verify V {
-                bounds { Id: {"K1"} MaxMailboxes: {2} MaxAgentSteps: {1} }
-                world_emit Env : InMsg -> Bot
-                invariant Safe: always forall s in Sink: !s.ok
+                bounds { Id: {"K1"} max_mailboxes: 2 max_agent_steps: 1 }
+                input Env: InMsg -> Bot
+                invariant Safe: forall s in Sink: !s.ok
               }
-            }
             """;
         var pinSpec = AorgParser.Parse(nonStrPinSrc);
         var ex = Assert.Throws<TlaEmitException>(() => SymbolicBackends.EmitTypedTlaModule(pinSpec, pinSpec.Verifications[0]));
@@ -336,7 +327,7 @@ public class Phase3EnterpriseTests
     public void Migrate_StaticAnalysis_Catches_AORG025_Invalid_Target_And_Duplicate()
     {
         const string badMig = """
-            org BadMigOrg version "2.0.0" {
+            org BadMigOrg version "2.0.0"
               actor Gate {
                 state { keep_field: Int = 0 }
               }
@@ -348,7 +339,6 @@ public class Phase3EnterpriseTests
                   drop keep_field
                 }
               }
-            }
             """;
         var spec = AorgParser.Parse(badMig);
         var diags = StaticAnalyzer.Analyze(spec);
@@ -395,7 +385,7 @@ public class Phase3EnterpriseTests
     public void Issue2_OrgBundle_Normalizes_Migrate_InitExpr_FromJson_And_Hashes_InitExpr()
     {
         const string specA = """
-            org MigHashOrg version "2.0.0" {
+            org MigHashOrg version "2.0.0"
               actor Gate {
                 state {
                   bonus: Int = 0
@@ -408,7 +398,6 @@ public class Phase3EnterpriseTests
                   init flag = false
                 }
               }
-            }
             """;
         var specB = specA.Replace("init bonus = 100", "init bonus = 999");
 
@@ -431,11 +420,11 @@ public class Phase3EnterpriseTests
     {
         // Two paths reach identical actor state `done = true`, but one path costs $0.10 and the other costs $5.00!
         const string specSrc = """
-            org CostBranchOrg version "1.0.0" {
+            org CostBranchOrg version "1.0.0"
               msg Go(id: Id, branch: Int)
-              tool CheapApi { effect: external_irreversible ops: [run] cost_usd: 0.10 }
-              tool PriceyApi { effect: external_irreversible ops: [run] cost_usd: 5.00 }
-              actor Runner keyed_by(id: Id) {
+              irreversible tool CheapApi { run() cost_usd: 0.10 }
+              irreversible tool PriceyApi { run() cost_usd: 5.00 }
+              actor Runner[id: Id] {
                 state { done: Bool = false }
                 on g: Go from Client {
                   require !done
@@ -448,11 +437,10 @@ public class Phase3EnterpriseTests
                 }
               }
               verify CostSoundness {
-                bounds { Id: {"C1"} branch: {1, 2} MaxMailboxes: {2} MaxAgentSteps: {1} }
-                world_emit Client : Go -> Runner
-                invariant UnderOneDollar: always correlation_cost <= 1.0
+                bounds { Id: {"C1"} branch: {1, 2} max_mailboxes: 2 max_agent_steps: 1 }
+                input Client: Go -> Runner
+                invariant UnderOneDollar: correlation_cost <= 1.0
               }
-            }
             """;
         var spec = AorgParser.Parse(specSrc);
         var report = OrgModelChecker.Verify(spec, spec.Verifications[0]);
@@ -487,12 +475,11 @@ public class Phase3EnterpriseTests
     public void Issue8_StaticAnalyzer_Rejects_SelfDischargedAssume_And_Parser_Rejects_CyclicDomains()
     {
         const string selfAssume = """
-            org SelfAssumeOrg version "1.0.0" {
+            org SelfAssumeOrg version "1.0.0"
               domain Loop {
                 assumes: [Ready]
                 guarantees: [Ready]
               }
-            }
             """;
         var diags = StaticAnalyzer.Analyze(AorgParser.Parse(selfAssume));
         Assert.Contains(diags, d => d.Code == "AORG023" && d.Message.Contains("Ready"));
@@ -504,8 +491,8 @@ public class Phase3EnterpriseTests
         {
             var aPath = Path.Combine(tmpDir, "a.aorg");
             var bPath = Path.Combine(tmpDir, "b.aorg");
-            File.WriteAllText(aPath, "org A version \"1.0.0\" { domain B from \"./b.aorg\" { guarantees: [G1] } }");
-            File.WriteAllText(bPath, "org B version \"1.0.0\" { domain A from \"./a.aorg\" { guarantees: [G2] } }");
+            File.WriteAllText(aPath, "org A version \"1.0.0\" domain B from \"./b.aorg\" { guarantees: [G1] }");
+            File.WriteAllText(bPath, "org B version \"1.0.0\" domain A from \"./a.aorg\" { guarantees: [G2] }");
             Assert.Throws<FormatException>(() => AorgParser.ParseFile(aPath));
         }
         finally
@@ -518,27 +505,24 @@ public class Phase3EnterpriseTests
     public void Issue9_ClassifyUpgrade_Rejects_RemovedStatefulActor_And_IncompleteMigration()
     {
         const string v1 = """
-            org MigClsOrg version "1.0.0" {
+            org MigClsOrg version "1.0.0"
               actor Gate {
                 state { a: Int = 0 b: Int = 0 }
               }
-            }
             """;
         const string v2RemovedActor = """
-            org MigClsOrg version "2.0.0" {
+            org MigClsOrg version "2.0.0"
               actor RenamedGate {
                 state { a: Int = 0 b: Int = 0 }
               }
-            }
             """;
         const string v2EmptyMigrate = """
-            org MigClsOrg version "2.0.0" {
+            org MigClsOrg version "2.0.0"
               actor Gate {
                 state { c: Int = 0 }
               }
               migrate from "1.0.0" {
               }
-            }
             """;
         Assert.Equal("REDEPLOY_REQUIRED", StateMigrator.ClassifyUpgrade(AorgParser.Parse(v1), AorgParser.Parse(v2RemovedActor)).Classification);
         Assert.Equal("REDEPLOY_REQUIRED", StateMigrator.ClassifyUpgrade(AorgParser.Parse(v1), AorgParser.Parse(v2EmptyMigrate)).Classification);

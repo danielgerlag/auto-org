@@ -15,12 +15,12 @@ public sealed class SerialTimingCollection;
 public sealed class PersistenceLifecycleTests
 {
     private const string Source = """
-        org PersistenceLifecycle version "1.0" {
+        org PersistenceLifecycle version "1.0"
           msg Increment(id: Id)
           msg Open(id: Id)
-          role Reviewer { sla: 1h on_timeout -> expire }
-          role_task Approve() { prompt: "Approve?" response { approved: Bool } authorizes when approved }
-          actor Counter keyed_by(id: Id) {
+          role Reviewer sla 1h timeout expire
+          task Approve() { prompt "Approve?" response { approved: Bool } authorizes when approved }
+          actor Counter[id: Id] {
             state { ready: Bool = false count: Int = 0 }
             on m: Increment from Caller {
               stash_until ready
@@ -29,7 +29,6 @@ public sealed class PersistenceLifecycleTests
             on m: Open from Caller { ready = true }
             on r: Approve from Reviewer { require r.approved }
           }
-        }
         """;
     private static OrgBundle Bundle()
         => OrgBundle.Build(AorgParser.Parse(Source), Source, new ProofAttestation("dev_bfs", true, 1, 1, [], "test"));
@@ -39,10 +38,9 @@ public sealed class PersistenceLifecycleTests
     public async Task IdenticalConservationRefreshDoesNotOverwriteANewerReplicaCommit()
     {
         const string source = """
-            org Replica {
-              actor Account keyed_by(id: Id) { state { sent: Int = 0 received: Int = 0 } }
+            org Replica
+              actor Account[id: Id] { state { sent: Int = 0 received: Int = 0 } }
               verify V { conservation Balance: sum(Account.sent) == sum(Account.received) }
-            }
             """;
         var bundle = OrgBundle.Build(AorgParser.Parse(source), source);
         var actor = bundle.Spec.Actors.Single();
@@ -137,19 +135,18 @@ public sealed class PersistenceLifecycleTests
     public async Task ReceiverCommitOnlyReturnsBeforeDescendantDeliveryAndRecoveryCompletes()
     {
         const string source = """
-            org DescendantDelivery version "1.0" {
+            org DescendantDelivery version "1.0"
               msg Start(id: Id)
               msg Next(id: Id)
               msg Done(id: Id)
-              actor A keyed_by(id: Id) {
+              actor A[id: Id] {
                 state { turns: Int = 0 }
                 on m: Start from Caller { turns = turns + 1 emit Next(m.id) -> B }
               }
-              actor B keyed_by(id: Id) {
+              actor B[id: Id] {
                 state { turns: Int = 0 }
                 on m: Next from A { turns = turns + 1 emit Done(m.id) -> External }
               }
-            }
             """;
         var bundle = OrgBundle.Build(AorgParser.Parse(source), source, new ProofAttestation("dev_bfs", true, 1, 1, [], "test"));
         var store = new InMemoryActorStateStore();
@@ -182,10 +179,10 @@ public sealed class PersistenceLifecycleTests
     public async Task LongSelfDeliveryChainUsesBoundedCallStack()
     {
         const string source = """
-            org SelfDelivery version "1.0" {
+            org SelfDelivery version "1.0"
               msg Start(id: Id)
               msg Next(id: Id)
-              actor Counter keyed_by(id: Id) {
+              actor Counter[id: Id] {
                 state { turns: Int = 0 }
                 on m: Start from Caller { emit Next(m.id) -> Counter }
                 on m: Next from Counter {
@@ -193,7 +190,6 @@ public sealed class PersistenceLifecycleTests
                   if turns < 2048 { emit Next(m.id) -> Counter }
                 }
               }
-            }
             """;
         var bundle = OrgBundle.Build(AorgParser.Parse(source), source, new ProofAttestation("dev_bfs", true, 1, 1, [], "test"));
         await using var engine = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, Config, [], new AutoRespondRoleTaskHandler());
@@ -217,14 +213,13 @@ public sealed class PersistenceLifecycleTests
     }
 
     private const string ToolSource = """
-        org UnlockedDelivery version "1.0" {
+        org UnlockedDelivery version "1.0"
           msg Increment(id: Id)
           msg Callback(id: Id)
-          tool CallbackApi {
-            effect: external_irreversible
-            op run(id: Id) -> Str
+          irreversible tool CallbackApi {
+            run(id: Id) -> Str
           }
-          actor Counter keyed_by(id: Id) {
+          actor Counter[id: Id] {
             state { count: Int = 0 }
             on m: Increment from Caller {
               count = count + 1
@@ -232,7 +227,6 @@ public sealed class PersistenceLifecycleTests
             }
             on m: Callback from CallbackService { count = count + 1 }
           }
-        }
         """;
     private static OrgBundle ToolBundle()
         => OrgBundle.Build(AorgParser.Parse(ToolSource), ToolSource, new ProofAttestation("dev_bfs", true, 1, 1, [], "test"));

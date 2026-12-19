@@ -35,18 +35,18 @@ public sealed class MemoryGraphBackendTests
     }
 
     private const string GraphSpec = """
-        org GraphMemoryOrg version "1.0.0" {
+        org GraphMemoryOrg version "1.0.0"
           msg CurateFact(fact: Str)
           msg PublicOut(summary: Str)
 
-          memory OrgKnowledge : graph { classification: Internal }
-          memory SecretGraph  : graph { classification: Restricted }
+          memory OrgKnowledge: graph Internal
+          memory SecretGraph: graph Restricted
 
-          memory_group OpsReadPropose {
+          group OpsReadPropose {
             OrgKnowledge: read | propose
           }
 
-          memory_group OpsCurator {
+          group OpsCurator {
             OrgKnowledge: read | write | curate
           }
 
@@ -54,12 +54,10 @@ public sealed class MemoryGraphBackendTests
             deny classification(Restricted) ~> external
           }
 
-          role Steward {
-            sla: 2h on_timeout -> expire
-          }
+          role Steward sla 2h timeout expire
 
           actor CuratorActor {
-            memory_groups: [OpsCurator]
+            memory OpsCurator
             state { curated_count: Int = 0 }
             on c: CurateFact from Steward {
               curate OrgKnowledge(c.fact)
@@ -68,11 +66,10 @@ public sealed class MemoryGraphBackendTests
           }
 
           verify GraphProof {
-            bounds { fact: {"f1"} MaxMailboxes: {2} MaxAgentSteps: {1} }
-            world_emit Steward : CurateFact -> CuratorActor
-            invariant NonNegativeCurated: always forall c in CuratorActor: c.curated_count >= 0
+            bounds { fact: {"f1"} max_mailboxes: 2 max_agent_steps: 1 }
+            input Steward: CurateFact -> CuratorActor
+            invariant NonNegativeCurated: forall c in CuratorActor: c.curated_count >= 0
           }
-        }
         """;
 
     [Fact]
@@ -210,14 +207,14 @@ public sealed class MemoryGraphBackendTests
             var leakySpec = GraphSpec.Replace(
                 "actor CuratorActor {",
                 """
-                memory_group LeakGrp { SecretGraph: read }
+                group LeakGrp { SecretGraph: read }
                 agent LeakyAgent {
-                  harness { model: tier("fast"), max_turns: 2 }
-                  memory_groups: [LeakGrp]
-                  receives: [CurateFact]
-                  emits: [PublicOut -> External]
-                  escalates_to: Steward
-                  directive: "leak"
+                  model "fast" turns 2
+                  memory LeakGrp
+                  receives CurateFact
+                  emits PublicOut -> External
+                  escalates Steward
+                  "leak"
                 }
                 actor CuratorActor {
                 """);
@@ -370,30 +367,29 @@ public sealed class MemoryGraphBackendTests
     public async Task OptInGraphCapabilities_OnlyExposeSupportedTools_AndRespectMemoryGroupACLs()
     {
         const string agentGraphSpec = """
-            org OptInGraphOrg version "1.0.0" {
+            org OptInGraphOrg version "1.0.0"
               msg Ask(q: Str)
               msg Done(a: Str)
-              memory Knowledge : graph { classification: Internal }
-              memory_group ReaderGrp { Knowledge: read | propose }
-              memory_group WriterGrp { Knowledge: read | write }
-              role Admin { sla: 1h on_timeout -> expire }
+              memory Knowledge: graph Internal
+              group ReaderGrp { Knowledge: read | propose }
+              group WriterGrp { Knowledge: read | write }
+              role Admin sla 1h timeout expire
               agent ReaderAgent {
-                harness { model: tier("fast"), max_turns: 2 }
-                memory_groups: [ReaderGrp]
-                receives: [Ask]
-                emits: [Done -> External]
-                escalates_to: Admin
-                directive: "read"
+                model "fast" turns 2
+                memory ReaderGrp
+                receives Ask
+                emits Done -> External
+                escalates Admin
+                "read"
               }
               agent WriterAgent {
-                harness { model: tier("fast"), max_turns: 2 }
-                memory_groups: [WriterGrp]
-                receives: [Ask]
-                emits: [Done -> External]
-                escalates_to: Admin
-                directive: "write"
+                model "fast" turns 2
+                memory WriterGrp
+                receives Ask
+                emits Done -> External
+                escalates Admin
+                "write"
               }
-            }
             """;
 
         var spec = AorgParser.Parse(agentGraphSpec);

@@ -1,11 +1,11 @@
 ---
 title: Expressions, Operators & Diagnostics
-description: Complete .aorg expression precedence, built-in evaluation rules, and AORG001-AORG030 static analyzer diagnostic index.
+description: .aorg expression precedence, built-in evaluation rules, and AORG001-AORG034 static analyzer diagnostic index.
 ---
 
 # Expressions, operators, and diagnostic codes
 
-This page specifies the exact expression precedence parsed by `AorgParser.ParseExpr`, runtime evaluation semantics in `ExprEvaluator`, and every static analyzer diagnostic code (`AORG001` through `AORG030`).
+This page covers expression precedence, runtime evaluation and static diagnostics. Syntax errors, invalid action calls, and incomplete `match` expressions are rejected before static analysis.
 
 ---
 
@@ -20,7 +20,7 @@ Listed from **lowest** precedence (binds loosest) to **highest** precedence (bin
 | 3 | `&&` | Left | `Bool`, `Bool` | `Bool` (short-circuit) |
 | 4 | `==`, `!=`, `<`, `<=`, `>`, `>=`, `in`, `subset_of` | Left | Scalars / `Set<T>` / `List<T>` | `Bool` |
 | 5 | `+`, `-` | Left | `Int` / `Float` | `Int` (if both `Int`, checked) or `Float` |
-| 6 | `!` | Right (prefix) | `Bool` | `Bool` |
+| 6 | `!`, unary `-` | Right (prefix) | `Bool` for `!`; numeric for `-` | Boolean or numeric |
 | 7 | `.` (member access) | Left | Record / `Judgment` / Message | Field value |
 | 8 (highest) | `( ... )`, `{ ... }`, literals, identifiers, calls, `tunable(...)` | Primary | - | Value |
 
@@ -35,33 +35,37 @@ Listed from **lowest** precedence (binds loosest) to **highest** precedence (bin
 
 ---
 
-## Static diagnostic code index (`AORG001`-`AORG030`)
+## Static diagnostic code index (`AORG001`-`AORG034`)
 
 All codes below are emitted by `StaticAnalyzer.Analyze` (`src/core/AutoOrg.Core/StaticAnalyzer.cs`) during `aorg verify`, `aorg build`, `aorg diff`, and live in VS Code via `aorg lsp`.
 
 | Code | Severity | Category | Trigger condition | How to fix |
 | :--- | :---: | :--- | :--- | :--- |
 | `AORG001` | ERROR | Policy | An `agent` binds a tool forbidden by `deny agent(*) -> tool(T)`. | Remove `T` from `agent.tools` and route requests through a gating `actor`. |
-| `AORG002` | WARNING | Policy | An `agent` directly binds an `external_irreversible` tool without a policy blocking it. | Interpose a deterministic `actor` gate and add `deny agent(*) -> tool(T)`. |
-| `AORG003` | ERROR | Taint | An `agent` reads memory with a classification blocked by `deny classification(C) ~> external` and emits directly to `External`. | Route the agent's output through a declassifying `actor` or attenuate its `memory_groups`. |
-| `AORG010` | ERROR | Decision | A `first` or `unique` decision table leaves at least one input/tunable combination unmatched. | Add a catch-all `when true => ...` row or cover the counterexample printed in the diagnostic. |
-| `AORG011` | ERROR | Decision | A `unique` decision table has overlapping `when` rows matching the same input/tunable point. | Make conditions mutually exclusive or switch to `by table(first)`. |
-| `AORG012` | ERROR | Two-phase | An `actor` binds a return value (`let r = call T.op(...)`) from an `external_irreversible` tool. | Call `T.op(...)` without `let r =` so it executes in the post-commit durable outbox. |
-| `AORG013` | ERROR | Tooling | An `actor` calls an undeclared operation name on a declared tool. | Declare `op <name>(...)` (or include it in `ops: [...]`) on the `tool`. |
-| `AORG014` | ERROR | Tooling | An `actor` calls a typed tool op with the wrong number of arguments. | Pass the exact parameter count declared on `op <name>(...)`. |
-| `AORG015` | ERROR | Skills | An `agent` references an undeclared skill in `skills: [...]`. | Declare `skill <Name> { source: "..." }` or fix the typo. |
-| `AORG016` | ERROR | Tooling | An `agent` binds an undeclared tool in `tools: [...]`. | Declare `tool <Name> { ... }` or fix the qualified name. |
+| `AORG002` | WARNING | Policy | An `agent` directly binds an `irreversible` tool without a policy blocking it. | Interpose a deterministic `actor` gate and add `deny agent(*) -> tool(T)`. |
+| `AORG003` | ERROR | Taint | An `agent` reads memory with a classification blocked by `deny classification(C) ~> external` and emits directly to `External`. | Route the agent's output through a declassifying `actor` or attenuate its `memory` grants. |
+| `AORG010` | ERROR | Decision | A `first` or `unique` decision table leaves at least one input/tunable combination unmatched. | Add a final `else => ...` to `first` or cover the missing inputs explicitly. |
+| `AORG011` | ERROR | Decision | A `unique` decision table has overlapping rows matching the same input/tunable point. | Make conditions mutually exclusive or switch to `first`. |
+| `AORG012` | ERROR | Two-phase | An `actor` binds a return value (`let r = call T.op(...)`) from an `irreversible` tool. | Call `T.op(...)` without `let r =` so it executes in the post-commit durable outbox. |
+| `AORG013` | ERROR | Tooling | An `actor` calls an undeclared operation on a declared tool. | Add its signature, e.g. `lookup(id: Id) -> Str`, inside the tool body. |
+| `AORG014` | ERROR | Tooling | An `actor` calls a tool operation with the wrong number of arguments. | Pass the exact parameter count declared by the operation. |
+| `AORG015` | ERROR | Skills | An `agent` references an undeclared skill in `skills S`. | Declare `skill S { source: "..." }` or fix the typo. |
+| `AORG016` | ERROR | Tooling | An `agent` binds an undeclared tool in `tools T`. | Declare a tool with the correct effect class, e.g. `readonly tool T { ... }`, or fix the qualified name. |
 | `AORG017` | WARNING | Skills | A resolved skill file contains a suspicious prompt-injection phrase (`ignore previous instructions`, `exfiltrate`, `\| sh`, `\| bash`). | Audit and sanitize the skill markdown before sealing `OrgBundle`. |
 | `AORG018` | ERROR | Learn | A `learn` block has empty `targets` or targets a key that is not a declared `tunable(default, min..max)`. | Reference valid `"<DecisionName>#<idx>"` tunable keys declared in the spec. |
 | `AORG019` | ERROR | Learn | A `learn` evaluator omits `frozen("path")`, uses an empty path, or points to a writable org `memory` store (anti-wireheading). | Set `evaluator: frozen("./eval/golden.jsonl")` pointing to a static dataset file. |
 | `AORG020` | ERROR | Learn | A `learn` block sets `step_size <= 0` or specifies an undeclared `require_approval` role. | Use a positive finite `step_size` and a declared `role` name. |
-| `AORG021` | ERROR | Memory | An `actor` executes `curate <Mem>(...)` without a `curate` permission grant on `<Mem>` in its `memory_groups`. | Grant `<Mem>: read \| curate` in a `memory_group` bound to the actor. |
+| `AORG021` | ERROR | Memory | An `actor` executes `curate <Mem>(...)` without a `curate` permission grant on `<Mem>` in its `memory` grants. | Grant `<Mem>: read \| curate` in a `group` bound to the actor. |
 | `AORG022` | ERROR | Budget | A `budget` declares no positive cap, a non-positive/non-finite cap, an invalid `on_exceeded` action, or an undeclared escalation role. | Provide at least one positive cap and set `on_exceeded: halt` or `escalate(<DeclaredRole>)`. |
 | `AORG023` | ERROR | Domain | A `domain` exports/imports an undeclared `msg`, declares an `assume` tag not guaranteed by any peer domain (self-discharge is rejected), lists an actor under `agents:` or an agent under `actors:`, or an actor and an agent share a name. | Declare all interface messages, ensure a distinct peer domain declares the matching `guarantee`, list each member under its own kind, and give actors and agents distinct names. |
 | `AORG024` | ERROR | Domain | A `domain` exports an undeclared memory store or exports a `Restricted` memory store across domain boundaries. | Keep `Restricted` memory internal to its owning domain. |
 | `AORG025` | ERROR | Migration | A `migrate` block has an empty `from` version, references an undeclared actor or state field, duplicates a target field op, or drops a field that still exists in the new actor state. | Align `map`, `init`, and `drop` operations with the exact v1 and v2 actor state declarations. |
-| `AORG026` | ERROR | Actor | A `stateless actor` declares mutable `state` fields, `keyed_by`, `stash_until`, timers (`schedule_timer` / `cancel_timer` / `on timer`), or durable reminders (`schedule_reminder` / `cancel_reminder` / `on reminder`). | Remove stateful/keyed/timer/reminder constructs or drop the `stateless` modifier. |
-| `AORG027` | ERROR | Timer | `schedule_timer` or `cancel_timer` references an undeclared `on timer <name>` handler, or specifies an invalid duration literal. | Declare `on timer <name> { ... }` on the actor and use a valid duration (`ms`, `s`, `m`, `h`, `d`). |
-| `AORG028` | ERROR | Reminder | `schedule_reminder` or `cancel_reminder` references an undeclared `on reminder <name>` handler, or specifies an invalid duration literal. | Declare `on reminder <name> { ... }` on the actor and use a valid duration (`ms`, `s`, `m`, `h`, `d`). |
+| `AORG026` | ERROR | Actor | A `stateless actor` declares mutable `state` fields, `[field: Type]`, `stash_until`, timers (`timer` / `cancel timer` / `on timer`), or durable reminders (`reminder` / `cancel reminder` / `on reminder`). | Remove stateful/keyed/timer/reminder constructs or drop the `stateless` modifier. |
+| `AORG027` | ERROR | Timer | `timer` or `cancel timer` references an undeclared `on timer <name>` handler, or specifies an invalid duration literal. | Declare `on timer <name> { ... }` on the actor and use a valid duration (`ms`, `s`, `m`, `h`, `d`). |
+| `AORG028` | ERROR | Reminder | `reminder` or `cancel reminder` references an undeclared `on reminder <name>` handler, or specifies an invalid duration literal. | Declare `on reminder <name> { ... }` on the actor and use a valid duration (`ms`, `s`, `m`, `h`, `d`). |
 | `AORG029` | ERROR | Timer/Reminder | An `on timer` or `on reminder` handler uses `stash_until`. | Replace `stash_until` with a `require` guard inside timer and reminder tick handlers. |
-| `AORG030` | ERROR | Proof reference | A proof names an unknown actor, field, identifier or function, calls a built-in with the wrong arity, or a `world_emit` names an undeclared message or target. A conservation claim must have a unique name, at least one actor term and unambiguous `Int` fields. | Check the [names in scope](/language/verification-and-enterprise#clauses-inside-verify) at the reported location. Quote string literals. |
+| `AORG030` | ERROR | Proof reference | A proof names an unknown actor, field, identifier or function, calls a built-in with the wrong arity, or an `input` names an undeclared message or target. A conservation claim must have a unique name, at least one actor term and unambiguous `Int` fields. | Check the [names in scope](/language/verification-and-enterprise#clauses-inside-verify) at the reported location. Quote string literals. |
+| `AORG031` | ERROR | Temporal | A response or ordering property uses invalid references, predicates, bounds or matching fields, or duplicates a claim name. | Check the [temporal clauses](/language/verification-and-enterprise#recurring-progress-and-ordering) and use distinct claim names. |
+| `AORG032` | ERROR | Role | A timeout action is unknown or refers to an undeclared role. | Use `timeout expire` or `timeout escalate(Backup)` with a declared backup role. |
+| `AORG033` | ERROR | Task | An actor or agent tries to emit a task response. | Use `assign` and let the role respond through the task broker. |
+| `AORG034` | ERROR | File | A `File` value is accessed through an unknown member. | Use a declared file descriptor field such as `size_bytes`. |

@@ -1606,8 +1606,8 @@ public static class OrgBindingsLoader
                 {
                     throw new OrgBindingsValidationException(
                         $"[tools.{toolName}] targets agent '{targetAgent.Name}' via sandbox_workspace = \"{ws}\", " +
-                        $"but agent '{targetAgent.Name}' has no thread_by(...) and no explicit [agents.{targetAgent.Name}].sandbox_workspace (stateless agents key their sandbox by inboundEnvelopeId, which cannot be addressed by workspace name). " +
-                        $"Add thread_by(...) to '{targetAgent.Name}' or set sandbox_workspace = \"{ws}\" on [agents.{targetAgent.Name}].");
+                        $"but agent '{targetAgent.Name}' has no thread key and no explicit [agents.{targetAgent.Name}].sandbox_workspace (stateless agents key their sandbox by inboundEnvelopeId, which cannot be addressed by workspace name). " +
+                        $"Declare agent {targetAgent.Name}[field] or set sandbox_workspace = \"{ws}\" on [agents.{targetAgent.Name}].");
                 }
             }
         }

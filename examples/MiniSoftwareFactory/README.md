@@ -25,11 +25,11 @@ policy FactorySecurityPolicy {
 
 verify FactoryFormalProofs {
   invariant HashIntegrityInProd:
-    always forall g in MergeGateActor:
+    forall g in MergeGateActor:
       g.merged implies (g.ci_ok && g.review_ok && g.merged_hash == g.ci_hash && g.merged_hash == g.reviewed_hash)
 
   invariant HighRiskRequiresTechLeadOnExactHash:
-    always forall g in MergeGateActor:
+    forall g in MergeGateActor:
       (g.merged && g.risk == High) implies ((TechLead in g.approvals) && g.approved_hash == g.merged_hash)
 
   temporal IssueTriaged:
@@ -43,7 +43,7 @@ verify FactoryFormalProofs {
 
 `IssueTriaged` checks that the issue reaches triage. `NoTaskWedgedSilently` starts a separate obligation when a gate initializes; an idle gate cannot satisfy it. The BFS check exercises one key (`T1`), with agent keys pinned, at most three agent steps and two emits per activation. Escalation means the model recorded an escalation for that key, including rejection or timeout. This is not a guarantee of deployment, human follow-through, or progress beyond these bounds.
 
-**Reproduce a wedge:** add `Keys_MergeGateActor: {"T1", "T2"}` and `AgentKeyPinning: {false}` inside `bounds` and rerun `aorg verify`. The gate initializes `T1` at step 3. The coder can then submit a patch for `T2`; its uninitialized gate blocks the patch at step 6. No work remains and `T1` has neither merged nor escalated. The regression test `Factory_UnpinnedPatchCanLeaveInitializedTaskWedged` runs this variant without changing the factory handlers.
+**Reproduce a wedge:** add `Keys_MergeGateActor: {"T1", "T2"}` and `agent_key_pinning: false` inside `bounds` and rerun `aorg verify`. The gate initializes `T1` at step 3. The coder can then submit a patch for `T2`; its uninitialized gate blocks the patch at step 6. No work remains and `T1` has neither merged nor escalated. The regression test `Factory_UnpinnedPatchCanLeaveInitializedTaskWedged` runs this variant without changing the factory handlers.
 
 ## Run it
 

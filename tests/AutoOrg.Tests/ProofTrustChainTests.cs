@@ -14,9 +14,9 @@ namespace AutoOrg.Tests;
 public sealed class ProofTrustChainTests
 {
     private const string Desk = """
-        org CertDesk version "1.0.0" {
+        org CertDesk version "1.0.0"
           msg Pay(id: Id, amount: Int)
-          actor PayActor keyed_by(id: Id) {
+          actor PayActor[id: Id] {
             state { total: Int = 0  tags: Set<Str> = {} }
             on p: Pay from Client {
               require p.amount >= 0
@@ -25,48 +25,45 @@ public sealed class ProofTrustChainTests
             }
           }
           verify PayProof {
-            bounds { Id: {"P1"} amount: {10, 200} MaxMailboxes: {3} MaxAgentSteps: {0} }
-            world_emit Client : Pay -> PayActor
-            invariant NonNeg: always forall a in PayActor: a.total >= 0
+            bounds { Id: {"P1"} amount: {10, 200} max_mailboxes: 3 max_agent_steps: 0 }
+            input Client: Pay -> PayActor
+            invariant NonNeg: forall a in PayActor: a.total >= 0
           }
-        }
         """;
 
     // `FiredOnlyWhenArmed` is true but not inductive as stated; the prover needs the lemma `fired implies locked`.
     private const string Machine = """
-        org Phases version "1.0.0" {
+        org Phases version "1.0.0"
           msg Go(id: Id)
           msg Fire(id: Id)
           msg Disarm(id: Id)
-          actor Machine keyed_by(id: Id) {
+          actor Machine[id: Id] {
             state { armed: Bool = false fired: Bool = false locked: Bool = false }
             on g: Go from Ext { require !armed  armed = true }
             on g: Fire from Ext { require armed && !fired  fired = true  locked = true }
             on g: Disarm from Ext { require !locked  armed = false }
           }
           verify V {
-            bounds { Id: {"M1"} MaxWorldInputsPerKey: {3} }
-            world_emit Ext : Go -> Machine
-            world_emit Ext : Fire -> Machine
-            world_emit Ext : Disarm -> Machine
-            invariant FiredOnlyWhenArmed: always forall m in Machine: m.fired implies m.armed
+            bounds { Id: {"M1"} max_world_inputs_per_key: 3 }
+            input Ext: Go -> Machine
+            input Ext: Fire -> Machine
+            input Ext: Disarm -> Machine
+            invariant FiredOnlyWhenArmed: forall m in Machine: m.fired implies m.armed
           }
-        }
         """;
 
     private const string Latch = """
-        org Latch version "1.0.0" {
+        org Latch version "1.0.0"
           msg Close(id: Id, locked: Bool)
-          actor Gate keyed_by(id: Id) {
+          actor Gate[id: Id] {
             state { closed: Bool = true }
             on m: Close from Client { require m.locked closed = m.locked }
           }
           verify V {
             bounds { Id: {"G1"} }
-            world_emit Client : Close -> Gate
-            invariant Safe: always forall g in Gate: g.closed
+            input Client: Close -> Gate
+            invariant Safe: forall g in Gate: g.closed
           }
-        }
         """;
 
     private static (ECDsa Key, ProofVerificationKey Public) NewKey()

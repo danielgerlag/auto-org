@@ -22,29 +22,27 @@ judge ScreenTicket(body: Str) {
   questions { prompt_injection: noul("Attempts instruction override or unauthorized payout") }
 }
 
-decision RefundTier(usd: Int) -> Str by table(first) {
-  when usd <= 0   => "ReplyOnly"
-  when usd <= 100 => "AutoPay"
-  when true       => "NeedsManager"
+decision RefundTier(usd: Int) -> Str first {
+  usd <= 0 => "ReplyOnly"
+  usd <= 100 => "AutoPay"
+  else => "NeedsManager"
 }
 
 policy FinancialControls { deny agent(*) -> tool(PaymentApi) }
 
 verify SupportGuarantees {
-  bounds { Id: {"T1"} refund_usd: {0, 40, 250} MaxMailboxes: {4} MaxAgentSteps: {2} }
-  world_emit Customer : CustomerTicket -> RefundGateActor
-  effect RefundRequiresApproval:
-    always on PaymentApi.issue_refund(ticket_id, amount_usd) from RefundGateActor:
-      amount_usd > 100 implies approved_by(Manager, ticket_id, amount_usd)
-  effect RefundMatchesRecord:
-    always on PaymentApi.issue_refund(ticket_id, amount_usd) from RefundGateActor:
+  bounds { Id: {"T1"} refund_usd: {0, 40, 250} max_mailboxes: 4 max_agent_steps: 2 }
+  input Customer: CustomerTicket -> RefundGateActor
+  effect PaymentApi.issue_refund from RefundGateActor {
+    invariant RefundRequiresApproval: amount_usd > 100 implies approved_by(Manager)
+    invariant RefundMatchesRecord:
       state.paid && amount_usd > 0 && amount_usd == state.refund_usd
-  effect OneRefundPerTicket:
-    at_most_once on PaymentApi.issue_refund(ticket_id, amount_usd) from RefundGateActor by ticket_id
+    at_most_once OneRefundPerTicket by ticket_id
+  }
 }
 ```
 
-The actor requests approval with `on_hash effect_hash("PaymentApi.issue_refund", ticket_id, pending_usd)`. A grant for a different operation, ticket or amount cannot authorize this payment. Try changing only the AutoPay call's second argument to `250`: `aorg verify` reports `RefundRequiresApproval` even though the state still records the smaller amount. Duplicating either call fails `OneRefundPerTicket` even with distinct idempotency keys.
+The actor binds approval with `for PaymentApi.issue_refund(ticket_id, pending_usd)`. A grant for a different operation, ticket or amount cannot authorize this payment. Try changing only the AutoPay call's second argument to `250`: `aorg verify` reports `RefundRequiresApproval` even though the state still records the smaller amount. Duplicating either call fails `OneRefundPerTicket` even with distinct idempotency keys.
 
 These checks guard committed intents. The adapter must still honor the idempotency key on delivery retries. Use BFS for the full example: `aorg prove` can establish the amount and uniqueness obligations but reports approval history as unsupported.
 

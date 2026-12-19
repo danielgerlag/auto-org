@@ -1,8 +1,8 @@
-org BrokenSyntax version "1.0.0" {
-  msg Ping(id: Id
-  actor Broken keyed_by(id: Id) {
-    state { ok: Bool = false }
-    on m: Ping from Client {
-      ok = true
-    }
-}
+org BrokenSyntax version "1.0.0"
+
+msg Ping(id: Id
+actor Broken[id: Id] {
+  state { ok = false }
+  on m: Ping from Client {
+    ok = true
+  }

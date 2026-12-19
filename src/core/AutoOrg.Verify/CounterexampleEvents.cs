@@ -21,7 +21,7 @@ public sealed record EffectResult(string Kind, string Name, object? Value, IRead
 /// <summary>How an actor turn ended. <c>Suspended</c> means a reentrant turn yielded at a pre-commit effect.</summary>
 public enum TurnOutcome { Committed, GuardBlocked, Suspended, Dropped, Stashed }
 
-/// <summary>A <c>world_emit</c> input.</summary>
+/// <summary>A world input.</summary>
 public sealed record WorldInputEvent(string ExternalName, TraceMessage Message) : TraceEvent;
 
 /// <summary>An actor handled <c>Message</c>. Timer and reminder ticks use <see cref="TickEvent"/>.</summary>

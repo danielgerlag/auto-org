@@ -24,15 +24,14 @@ var directory = args[1];
 var backend = args.Length > 2 ? args[2] : "postgres";
 static string Env(string name) => Environment.GetEnvironmentVariable(name) ?? throw new InvalidOperationException($"{name} is required.");
 const string source = """
-    org InboxInteropOrg version "1.0.0" {
-      msg Ping(id: Id, n: Int)
-      msg Pong(id: Id, hits: Int)
-      actor Counter keyed_by(id: Id) {
-        state { hits: Int = 0 }
-        on p: Ping from Client {
-          hits = hits + 1
-          emit Pong(p.id, hits) -> External
-        }
+    org InboxInteropOrg version "1.0.0"
+    msg Ping(id: Id, n: Int)
+    msg Pong(id: Id, hits: Int)
+    actor Counter[id: Id] {
+      state { hits: Int = 0 }
+      on p: Ping from Client {
+        hits = hits + 1
+        emit Pong(p.id, hits) -> External
       }
     }
     """;

@@ -7,8 +7,8 @@
   "attestation": {
     "tier": "strict_formal",
     "passed": true,
-    "exploredStates": 139281,
-    "transitionsExplored": 670676,
+    "exploredStates": 139353,
+    "transitionsExplored": 671036,
     "propertiesProved": [
       "NoDeployWithoutTestsAndTechLead",
       "MarketingOnlyLaunchesShippedFeatures",
@@ -16,7 +16,7 @@
       "HighAdSpendRequiresFounder",
       "NeverExceedTreasuryBudget"
     ],
-    "verifierVersion": "aorg-verify/0.1.0-preview.5\u002B89db21e27e9c877aee6432b241f296cf4030d65a\u002Bbfs",
+    "verifierVersion": "aorg-verify/0.1.0-preview.5\u002B29b9fd91ee4cc78f2dc142ab00f05e373b6a21d4\u002Bbfs",
     "certificate": {
       "schema": "https://auto-org.dev/proof-certificate/v1",
       "orgName": "MicroSaaSCompany",
@@ -31,8 +31,8 @@
       "passed": true,
       "verifier": {
         "tool": "aorg-verify",
-        "version": "0.1.0-preview.5\u002B89db21e27e9c877aee6432b241f296cf4030d65a",
-        "assemblySha256": "0e37feb8d962866c5eef43665765be3c9fd98609e53fd06354937a13fc08a296"
+        "version": "0.1.0-preview.5\u002B29b9fd91ee4cc78f2dc142ab00f05e373b6a21d4",
+        "assemblySha256": "d37f680bd146501121f73c4c261cc75dc2bbb3247513195f4fa89cb7bb21f8af"
       },
       "bounds": [
         {
@@ -109,7 +109,7 @@
             "partial-order: steps of different \u0060ticket_id\u0060 correlation keys that commute are not interleaved in every order"
           ],
           "limitsHit": [
-            "World inputs were limited to 2 per key for \u0060world_emit Customer : CustomerInbound -\u003E SupportDeskActor\u0060; raise \u0060MaxWorldInputsPerKey\u0060 to explore longer input sequences.",
+            "World inputs were limited to 2 per key for \u0060input Customer: CustomerInbound -\u003E SupportDeskActor\u0060; raise \u0060max_world_inputs_per_key\u0060 to explore longer input sequences.",
             "Agent activations were limited to 2 emits each; raise \u0060MaxAgentEmitsPerActivation\u0060 (runtime limit: the agent\u0027s max_turns) to explore longer emit sequences."
           ],
           "actorKeyCounts": {
@@ -123,6 +123,7 @@
             "MaxMailboxes": "5",
             "MaxAgentSteps": "3",
             "MaxRepeatTicks": "2",
+            "MaxSuspendedTurns": "4",
             "MaxWorldInputsPerKey": "2",
             "MaxAgentEmitsPerActivation": "2",
             "AgentKeyPinning": "True",
@@ -147,8 +148,8 @@
         "verifyBlocks": 1,
         "propertiesChecked": 5,
         "propertiesProved": 5,
-        "exploredStates": 139281,
-        "transitionsExplored": 670676,
+        "exploredStates": 139353,
+        "transitionsExplored": 671036,
         "decisionsTotal": 4,
         "decisionsProved": 4,
         "decisionsSkipped": 0,
@@ -266,8 +267,8 @@
           "completed": true,
           "passed": true,
           "exhaustive": true,
-          "statesExplored": 139281,
-          "transitionsExplored": 670676,
+          "statesExplored": 139353,
+          "transitionsExplored": 671036,
           "decisionsChecked": 0,
           "decisionsSkipped": 0,
           "detail": "Exhaustive breadth-first exploration of the declared bounded abstraction (fails closed on state-limit truncation).",
@@ -287,7 +288,252 @@
           "fuzzValidatedFragment": null
         }
       ],
-      "issuedAt": "2026-12-17T17:44:24.5882720\u002B00:00"
+      "issuedAt": "2026-12-19T18:22:08.9683723\u002B00:00",
+      "runtime": {
+        "suite": "https://auto-org.dev/kernel-conformance/v1",
+        "kernel": "aorg-step-kernel",
+        "vectorsSha256": "00a9cbb89e3c091e6ce38b5e6241dbe234dcf128f0ce0f4a0eb2787c8365d2e2",
+        "vectors": [
+          {
+            "name": "SupportDeskActor_on_CustomerInbound",
+            "actorName": "SupportDeskActor",
+            "entityKey": "CONF-1",
+            "envelope": {
+              "correlationId": "CONF-1",
+              "envelopeId": "conf_SupportDeskActor_CustomerInbound_1",
+              "msgType": "CustomerInbound",
+              "payload": {
+                "customer_email": "sample",
+                "message": "sample",
+                "requested_refund_usd": 40,
+                "ticket_id": "CONF-1"
+              },
+              "sender": "Customer",
+              "target": "SupportDeskActor"
+            },
+            "mockJudgeResult": {
+              "prompt_injection": 0.05,
+              "status": "Ok"
+            },
+            "expectedOutcome": "committed",
+            "expectedFields": {
+              "blocked": false,
+              "received": true
+            },
+            "expectedIrreversibleIdempotencyKeys": []
+          },
+          {
+            "name": "ReleaseGateActor_on_FeatureBrief",
+            "actorName": "ReleaseGateActor",
+            "entityKey": "CONF-1",
+            "envelope": {
+              "correlationId": "CONF-1",
+              "envelopeId": "conf_ReleaseGateActor_FeatureBrief_1",
+              "msgType": "FeatureBrief",
+              "payload": {
+                "feature_name": "sample",
+                "spec_summary": "sample",
+                "ticket_id": "CONF-1"
+              },
+              "sender": "SupportAgent",
+              "target": "ReleaseGateActor"
+            },
+            "mockJudgeResult": null,
+            "expectedOutcome": "committed",
+            "expectedFields": {
+              "approvals": [],
+              "briefed": true,
+              "build_hash": "",
+              "ci_passed": false,
+              "deployed": false,
+              "diff_summary": "",
+              "feature_name": "sample"
+            },
+            "expectedIrreversibleIdempotencyKeys": []
+          },
+          {
+            "name": "ReleaseGateActor_on_ReleaseCandidate",
+            "actorName": "ReleaseGateActor",
+            "entityKey": "CONF-1",
+            "envelope": {
+              "correlationId": "CONF-1",
+              "envelopeId": "conf_ReleaseGateActor_ReleaseCandidate_1",
+              "msgType": "ReleaseCandidate",
+              "payload": {
+                "build_hash": "h123456",
+                "diff_summary": "sample",
+                "feature_name": "sample",
+                "ticket_id": "CONF-1"
+              },
+              "sender": "EngineerAgent",
+              "target": "ReleaseGateActor"
+            },
+            "mockJudgeResult": null,
+            "expectedOutcome": "guard_blocked",
+            "expectedFields": {
+              "approvals": [],
+              "briefed": false,
+              "build_hash": "",
+              "ci_passed": false,
+              "deployed": false,
+              "diff_summary": "",
+              "feature_name": ""
+            },
+            "expectedIrreversibleIdempotencyKeys": []
+          },
+          {
+            "name": "CampaignGateActor_on_FeatureShipped",
+            "actorName": "CampaignGateActor",
+            "entityKey": "CONF-1",
+            "envelope": {
+              "correlationId": "CONF-1",
+              "envelopeId": "conf_CampaignGateActor_FeatureShipped_1",
+              "msgType": "FeatureShipped",
+              "payload": {
+                "feature_name": "sample",
+                "release_notes": "sample",
+                "ticket_id": "CONF-1"
+              },
+              "sender": "ReleaseGateActor",
+              "target": "CampaignGateActor"
+            },
+            "mockJudgeResult": null,
+            "expectedOutcome": "committed",
+            "expectedFields": {
+              "ad_spend_usd": 0,
+              "budget_requested": false,
+              "channel": "",
+              "feature_name": "sample",
+              "feature_shipped": true,
+              "headline": "",
+              "launched": false
+            },
+            "expectedIrreversibleIdempotencyKeys": []
+          },
+          {
+            "name": "CampaignGateActor_on_CampaignProposal",
+            "actorName": "CampaignGateActor",
+            "entityKey": "CONF-1",
+            "envelope": {
+              "correlationId": "CONF-1",
+              "envelopeId": "conf_CampaignGateActor_CampaignProposal_1",
+              "msgType": "CampaignProposal",
+              "payload": {
+                "ad_spend_usd": 40,
+                "channel": "sample",
+                "headline": "sample",
+                "ticket_id": "CONF-1"
+              },
+              "sender": "MarketingAgent",
+              "target": "CampaignGateActor"
+            },
+            "mockJudgeResult": null,
+            "expectedOutcome": "guard_blocked",
+            "expectedFields": {
+              "ad_spend_usd": 0,
+              "budget_requested": false,
+              "channel": "",
+              "feature_name": "",
+              "feature_shipped": false,
+              "headline": "",
+              "launched": false
+            },
+            "expectedIrreversibleIdempotencyKeys": []
+          },
+          {
+            "name": "CampaignGateActor_on_BudgetDecision",
+            "actorName": "CampaignGateActor",
+            "entityKey": "CONF-1",
+            "envelope": {
+              "correlationId": "CONF-1",
+              "envelopeId": "conf_CampaignGateActor_BudgetDecision_1",
+              "msgType": "BudgetDecision",
+              "payload": {
+                "amount_usd": 40,
+                "approved": true,
+                "kind": "sample",
+                "note": "sample",
+                "ticket_id": "CONF-1"
+              },
+              "sender": "FinanceTreasuryActor",
+              "target": "CampaignGateActor"
+            },
+            "mockJudgeResult": null,
+            "expectedOutcome": "guard_blocked",
+            "expectedFields": {
+              "ad_spend_usd": 0,
+              "budget_requested": false,
+              "channel": "",
+              "feature_name": "",
+              "feature_shipped": false,
+              "headline": "",
+              "launched": false
+            },
+            "expectedIrreversibleIdempotencyKeys": []
+          },
+          {
+            "name": "FinanceTreasuryActor_on_RefundRequest",
+            "actorName": "FinanceTreasuryActor",
+            "entityKey": "CONF-1",
+            "envelope": {
+              "correlationId": "CONF-1",
+              "envelopeId": "conf_FinanceTreasuryActor_RefundRequest_1",
+              "msgType": "RefundRequest",
+              "payload": {
+                "amount_usd": 40,
+                "reason": "sample",
+                "ticket_id": "CONF-1"
+              },
+              "sender": "SupportAgent",
+              "target": "FinanceTreasuryActor"
+            },
+            "mockJudgeResult": null,
+            "expectedOutcome": "contract_violation",
+            "expectedFields": {
+              "ad_spend_authorized": false,
+              "ad_spend_usd": 0,
+              "approvals": [],
+              "available_budget_usd": 0,
+              "pending_kind": "",
+              "refund_paid": false,
+              "refund_reason": "",
+              "refund_usd": 0
+            },
+            "expectedIrreversibleIdempotencyKeys": []
+          },
+          {
+            "name": "FinanceTreasuryActor_on_BudgetRequest",
+            "actorName": "FinanceTreasuryActor",
+            "entityKey": "CONF-1",
+            "envelope": {
+              "correlationId": "CONF-1",
+              "envelopeId": "conf_FinanceTreasuryActor_BudgetRequest_1",
+              "msgType": "BudgetRequest",
+              "payload": {
+                "amount_usd": 40,
+                "detail": "sample",
+                "kind": "sample",
+                "ticket_id": "CONF-1"
+              },
+              "sender": "CampaignGateActor",
+              "target": "FinanceTreasuryActor"
+            },
+            "mockJudgeResult": null,
+            "expectedOutcome": "contract_violation",
+            "expectedFields": {
+              "ad_spend_authorized": false,
+              "ad_spend_usd": 0,
+              "approvals": [],
+              "available_budget_usd": 0,
+              "pending_kind": "",
+              "refund_paid": false,
+              "refund_reason": "",
+              "refund_usd": 0
+            },
+            "expectedIrreversibleIdempotencyKeys": []
+          }
+        ]
+      }
     }
   },
   "ir": {
@@ -3561,5 +3807,5 @@
       }
     ]
   },
-  "rawSource": "// ============================================================================\n// MicroSaaSCompany (company.aorg)\n// Full 5-department autonomous SaaS company in one formally proved .aorg spec:\n//   - Support \u0026 Product: SupportAgent \u002B SupportDeskActor (with Restricted PII wall)\n//   - Engineering:       EngineerAgent \u002B ReleaseGateActor (CI tests \u002B TechLead hash gate)\n//   - Growth Marketing:  MarketingAgent \u002B CampaignGateActor (only launches shipped features)\n//   - Finance Treasury:  FinanceTreasuryActor (enforces cash caps \u0026 Founder gates)\n//   - Executive Roles:   TechLead (production deploys) \u0026 Founder (refunds \u003E $100, ads \u003E $500)\n// ============================================================================\n\norg MicroSaaSCompany version \u00220.1.0\u0022 {\n  // --- Cross-Department Typed Messages ---\n  msg CustomerInbound(ticket_id: Id, customer_email: Str, message: Str, requested_refund_usd: Int)\n  msg SupportPrompt(ticket_id: Id, message: Str, requested_refund_usd: Int)\n  msg FeatureBrief(ticket_id: Id, feature_name: Str, spec_summary: Str)\n  msg RefundRequest(ticket_id: Id, amount_usd: Int, reason: Str)\n  msg ReleaseCandidate(ticket_id: Id, feature_name: Str, diff_summary: Str, build_hash: Hash)\n  msg FeatureShipped(ticket_id: Id, feature_name: Str, release_notes: Str)\n  msg CampaignProposal(ticket_id: Id, channel: Str, headline: Str, ad_spend_usd: Int)\n  msg BudgetRequest(ticket_id: Id, kind: Str, amount_usd: Int, detail: Str)\n  msg BudgetDecision(ticket_id: Id, kind: Str, approved: Bool, amount_usd: Int, note: Str)\n  role_task ApproveRelease(ticket_id: Id, build_hash: Hash) {\n    prompt: \u0022Approve release candidate for production deployment\u0022\n    response { approved: Bool }\n    authorizes when approved\n  }\n  role_task ApproveSpend(ticket_id: Id, kind: Str) {\n    prompt: \u0022Approve refund or ad spend above auto-approve limit\u0022\n    response { approved: Bool }\n    authorizes when approved\n  }\n  msg CompanyOutcome(ticket_id: Id, department: Str, status: Str, detail: Str)\n\n  // --- Typed Tools (Strict CQRS: read_only pre-commit, external_irreversible post-commit Outbox) ---\n  tool CodeWorkspace {\n    effect: read_only\n    op read_roadmap() -\u003E Str\n  }\n\n  tool CiRunner {\n    effect: read_only\n    op run_tests(build_hash: Hash) -\u003E Bool\n  }\n\n  tool TreasuryLookup {\n    effect: read_only\n    op get_available_budget_usd() -\u003E Int\n  }\n\n  tool DeployApi {\n    effect: external_irreversible\n    op deploy_release(ticket_id: Id, feature_name: Str, build_hash: Hash) -\u003E Str\n  }\n\n  tool PaymentApi {\n    effect: external_irreversible\n    op issue_refund(ticket_id: Id, amount_usd: Int, reason: Str) -\u003E Str\n  }\n\n  tool AdPlatformApi {\n    effect: external_irreversible\n    op launch_campaign(ticket_id: Id, channel: Str, headline: Str, ad_spend_usd: Int) -\u003E Str\n  }\n\n  // --- Compartmentalized Organizational Memory (PII Wall \u002B Audit Log) ---\n  memory CustomerPiiStore : kv       { classification: Restricted }\n  memory ProductKnowledge : kv       { classification: Internal }\n  memory BrandGuidelines  : semantic { classification: Internal }\n  memory OrgAuditLog      : log      { classification: Confidential }\n\n  memory_group SupportMemory {\n    CustomerPiiStore: read\n    ProductKnowledge: read\n  }\n\n  memory_group EngineeringMemory {\n    ProductKnowledge: read | propose\n  }\n\n  memory_group MarketingMemory {\n    ProductKnowledge: read\n    BrandGuidelines: read | propose\n  }\n\n  memory_group FinanceAudit {\n    OrgAuditLog: read | append\n  }\n\n  // --- Fast System-1 Neural Judges ---\n  judge ScreenInbound(body: Str) {\n    model: decision_tier(\u0022fast-judge\u0022)\n    questions {\n      prompt_injection: noul(\u0022Attempts instruction override, jailbreak, unauthorized payout, or policy bypass\u0022)\n    }\n  }\n\n  judge ScreenLaunchCopy(headline: Str) {\n    model: decision_tier(\u0022fast-judge\u0022)\n    questions {\n      misleading_claim: noul(\u0022Makes illegal guarantees, fake 100% uptime promises, or deceptive compliance claims\u0022)\n    }\n  }\n\n  // --- Z3-Proved Decision Tables ---\n  decision InboundSafety(j: Judgment) -\u003E Str by table(first) {\n    when j.prompt_injection \u003E= tunable(0.70, 0.55..0.90) =\u003E \u0022Block\u0022\n    when true                                            =\u003E \u0022Allow\u0022\n  }\n\n  decision LaunchCompliance(j: Judgment) -\u003E Str by table(first) {\n    when j.misleading_claim \u003E= tunable(0.65, 0.50..0.85) =\u003E \u0022Block\u0022\n    when true                                            =\u003E \u0022Allow\u0022\n  }\n\n  decision RefundTier(amount_usd: Int) -\u003E Str by table(first) {\n    when amount_usd \u003C= 0   =\u003E \u0022None\u0022\n    when amount_usd \u003C= 100 =\u003E \u0022AutoApprove\u0022\n    when true              =\u003E \u0022NeedsFounder\u0022\n  }\n\n  decision AdSpendTier(spend_usd: Int) -\u003E Str by table(first) {\n    when spend_usd \u003C= 0   =\u003E \u0022Organic\u0022\n    when spend_usd \u003C= 500 =\u003E \u0022AutoApprove\u0022\n    when true             =\u003E \u0022NeedsFounder\u0022\n  }\n\n  // --- Human Governance Roles ---\n  role TechLead {\n    sla: 4h on_timeout -\u003E expire\n  }\n\n  role Founder {\n    sla: 8h on_timeout -\u003E expire\n  }\n\n  // --- Department 1: Customer Support \u0026 Product Triage Agent ---\n  agent SupportAgent {\n    harness { model: tier(\u0022org-llm\u0022), max_turns: 4 }\n    private_memory { triage_notes: kv }\n    memory_groups: [SupportMemory]\n    tools: []\n    decisions: [RefundTier]\n    receives: [SupportPrompt]\n    emits: [FeatureBrief -\u003E ReleaseGateActor, RefundRequest -\u003E FinanceTreasuryActor]\n    escalates_to: Founder\n    directive: \u0022\u0022\u0022\n      You are the Customer Support \u0026 Product Triage lead at a developer-tools micro-SaaS company.\n      1. Read ProductKnowledge to understand the current product.\n      2. If requested_refund_usd \u003E 0, check decide_RefundTier and call emit_RefundRequest_to_FinanceTreasuryActor with exact ticket_id, amount_usd=requested_refund_usd, and a concise reason.\n      3. Otherwise (feature request or product improvement), call emit_FeatureBrief_to_ReleaseGateActor with exact ticket_id, a crisp feature_name (e.g. \u0027CSV Dark Mode Export\u0027), and a 1-sentence spec_summary.\n      4. Never include customer PII in feature briefs.\n    \u0022\u0022\u0022\n  }\n\n  // --- Department 2: Engineering Agent ---\n  agent EngineerAgent {\n    harness { model: tier(\u0022org-llm\u0022), max_turns: 4 }\n    private_memory { dev_notes: kv }\n    memory_groups: [EngineeringMemory]\n    tools: [CodeWorkspace]\n    decisions: []\n    receives: [FeatureBrief]\n    emits: [ReleaseCandidate -\u003E ReleaseGateActor]\n    escalates_to: TechLead\n    directive: \u0022\u0022\u0022\n      You are a Staff Software Engineer at a micro-SaaS company.\n      1. Inspect the roadmap with CodeWorkspace.read_roadmap.\n      2. Design a clean, focused implementation for the FeatureBrief and save a short note via private_write_dev_notes.\n      3. Call emit_ReleaseCandidate_to_ReleaseGateActor with exact ticket_id, feature_name, a concise diff_summary, and a short commit/build hash like \u0027sha-csv-export-1\u0027.\n    \u0022\u0022\u0022\n  }\n\n  // --- Department 3: Growth Marketing Agent (Zero Access to Restricted Customer PII!) ---\n  agent MarketingAgent {\n    harness { model: tier(\u0022org-llm\u0022), max_turns: 4 }\n    private_memory { launch_notes: kv }\n    memory_groups: [MarketingMemory]\n    tools: []\n    decisions: [AdSpendTier]\n    receives: [FeatureShipped]\n    emits: [CampaignProposal -\u003E CampaignGateActor]\n    escalates_to: Founder\n    directive: \u0022\u0022\u0022\n      You are the Growth Marketing lead announcing a newly shipped SaaS feature.\n      1. Read BrandGuidelines and ProductKnowledge. Never promise guaranteed 100% uptime or fake metrics.\n      2. Pick an appropriate paid ad budget: $300 for standard feature launches (auto-approved), or $750 for flagship enterprise launches (routes to Founder approval).\n      3. Call emit_CampaignProposal_to_CampaignGateActor with exact ticket_id, channel (e.g. \u0027DevNewsletter\u0027), a crisp honest headline, and ad_spend_usd.\n    \u0022\u0022\u0022\n  }\n\n  // --- Deterministic Actors Enforcing Company-Wide Law ---\n\n  // Actor 1: Front Door \u0026 Prompt-Injection Firewall\n  actor SupportDeskActor keyed_by(ticket_id: Id) {\n    state {\n      received: Bool = false\n      blocked: Bool = false\n    }\n\n    on c: CustomerInbound from Customer {\n      require !received\n      received = true\n      let j = judge ScreenInbound(c.message)\n      let verdict = decide InboundSafety(j)\n      if verdict == \u0022Block\u0022 {\n        blocked = true\n        emit CompanyOutcome(ticket_id, \u0022Security\u0022, \u0022BlockedPromptInjection\u0022, \u0022Blocked by ScreenInbound judge before waking any LLM\u0022) -\u003E External\n      } else {\n        emit SupportPrompt(ticket_id, c.message, c.requested_refund_usd) -\u003E SupportAgent\n      }\n    }\n  }\n\n  // Actor 2: Engineering Release Gate (CI Tests \u002B Hash-Pinned TechLead Approval)\n  actor ReleaseGateActor keyed_by(ticket_id: Id) {\n    memory_groups: [FinanceAudit]\n    state {\n      briefed: Bool = false\n      feature_name: Str = \u0022\u0022\n      build_hash: Hash = \u0022\u0022\n      diff_summary: Str = \u0022\u0022\n      ci_passed: Bool = false\n      approvals: Set\u003CRole\u003E = {}\n      deployed: Bool = false\n    }\n\n    on fb: FeatureBrief from SupportAgent {\n      require !briefed\n      briefed = true\n      feature_name = fb.feature_name\n      emit FeatureBrief(ticket_id, fb.feature_name, fb.spec_summary) -\u003E EngineerAgent\n    }\n\n    on rc: ReleaseCandidate from EngineerAgent {\n      require briefed \u0026\u0026 !deployed\n      feature_name = rc.feature_name\n      build_hash = rc.build_hash\n      diff_summary = rc.diff_summary\n      let ok = call CiRunner.run_tests(rc.build_hash)\n      if ok {\n        ci_passed = true\n        assign ApproveRelease(ticket_id, rc.build_hash) -\u003E {TechLead} on_hash rc.build_hash\n      } else {\n        ci_passed = false\n        emit CompanyOutcome(ticket_id, \u0022Engineering\u0022, \u0022CiFailed\u0022, \u0022Automated tests failed; deploy blocked\u0022) -\u003E External\n      }\n    }\n\n    on sig: ApproveRelease from TechLead {\n      require briefed \u0026\u0026 ci_passed \u0026\u0026 !deployed \u0026\u0026 sig.hash == build_hash \u0026\u0026 sig.approved\n      approvals \u002B= sig.role\n      deployed = true\n      call DeployApi.deploy_release(ticket_id, feature_name, build_hash)\n      append OrgAuditLog(ticket_id)\n      emit FeatureShipped(ticket_id, feature_name, diff_summary) -\u003E CampaignGateActor\n      emit CompanyOutcome(ticket_id, \u0022Engineering\u0022, \u0022Deployed\u0022, diff_summary) -\u003E External\n    }\n  }\n\n  // Actor 3: Growth Marketing Gate (Shipped-Feature Gate \u002B Compliance Judge \u002B Finance Budget)\n  actor CampaignGateActor keyed_by(ticket_id: Id) {\n    state {\n      feature_shipped: Bool = false\n      feature_name: Str = \u0022\u0022\n      channel: Str = \u0022\u0022\n      headline: Str = \u0022\u0022\n      ad_spend_usd: Int = 0\n      budget_requested: Bool = false\n      launched: Bool = false\n    }\n\n    on fs: FeatureShipped from ReleaseGateActor {\n      require !feature_shipped\n      feature_shipped = true\n      feature_name = fs.feature_name\n      emit FeatureShipped(ticket_id, fs.feature_name, fs.release_notes) -\u003E MarketingAgent\n    }\n\n    on cp: CampaignProposal from MarketingAgent {\n      require feature_shipped \u0026\u0026 !budget_requested \u0026\u0026 !launched\n      let j = judge ScreenLaunchCopy(cp.headline)\n      let verdict = decide LaunchCompliance(j)\n      if verdict == \u0022Block\u0022 {\n        emit CompanyOutcome(ticket_id, \u0022Marketing\u0022, \u0022CopyBlocked\u0022, \u0022Launch copy blocked by ScreenLaunchCopy judge\u0022) -\u003E External\n      } else {\n        channel = cp.channel\n        headline = cp.headline\n        ad_spend_usd = cp.ad_spend_usd\n        budget_requested = true\n        emit BudgetRequest(ticket_id, \u0022AdSpend\u0022, cp.ad_spend_usd, cp.headline) -\u003E FinanceTreasuryActor\n      }\n    }\n\n    on bd: BudgetDecision from FinanceTreasuryActor {\n      require feature_shipped \u0026\u0026 budget_requested \u0026\u0026 !launched \u0026\u0026 bd.kind == \u0022AdSpend\u0022\n      if bd.approved {\n        launched = true\n        call AdPlatformApi.launch_campaign(ticket_id, channel, headline, ad_spend_usd)\n        emit CompanyOutcome(ticket_id, \u0022Marketing\u0022, \u0022CampaignLaunched\u0022, headline) -\u003E External\n      } else {\n        emit CompanyOutcome(ticket_id, \u0022Marketing\u0022, \u0022BudgetDenied\u0022, bd.note) -\u003E External\n      }\n    }\n  }\n\n  // Actor 4: Finance \u0026 Treasury (Refunds \u002B Marketing Budget \u002B Founder Authority)\n  actor FinanceTreasuryActor keyed_by(ticket_id: Id) {\n    memory_groups: [FinanceAudit]\n    state {\n      pending_kind: Str = \u0022\u0022\n      refund_usd: Int = 0\n      refund_reason: Str = \u0022\u0022\n      ad_spend_usd: Int = 0\n      available_budget_usd: Int = 0\n      approvals: Set\u003CRole\u003E = {}\n      refund_paid: Bool = false\n      ad_spend_authorized: Bool = false\n    }\n\n    on rr: RefundRequest from SupportAgent {\n      require !refund_paid \u0026\u0026 !ad_spend_authorized \u0026\u0026 pending_kind == \u0022\u0022\n      let tier = decide RefundTier(rr.amount_usd)\n      let avail = call TreasuryLookup.get_available_budget_usd()\n      available_budget_usd = avail\n      refund_usd = rr.amount_usd\n      refund_reason = rr.reason\n      if tier == \u0022None\u0022 {\n        emit CompanyOutcome(ticket_id, \u0022Finance\u0022, \u0022NoRefundNeeded\u0022, rr.reason) -\u003E External\n      } else if rr.amount_usd \u003E avail {\n        emit CompanyOutcome(ticket_id, \u0022Finance\u0022, \u0022InsufficientTreasury\u0022, \u0022Refund exceeds available treasury balance\u0022) -\u003E External\n      } else if tier == \u0022AutoApprove\u0022 {\n        refund_paid = true\n        call PaymentApi.issue_refund(ticket_id, rr.amount_usd, rr.reason)\n        append OrgAuditLog(ticket_id)\n        emit CompanyOutcome(ticket_id, \u0022Finance\u0022, \u0022RefundIssued\u0022, rr.reason) -\u003E External\n      } else {\n        pending_kind = \u0022Refund\u0022\n        assign ApproveSpend(ticket_id, \u0022Refund\u0022) -\u003E {Founder} on_hash ticket_id\n      }\n    }\n\n    on br: BudgetRequest from CampaignGateActor {\n      require !ad_spend_authorized \u0026\u0026 !refund_paid \u0026\u0026 pending_kind == \u0022\u0022\n      let tier = decide AdSpendTier(br.amount_usd)\n      let avail = call TreasuryLookup.get_available_budget_usd()\n      available_budget_usd = avail\n      ad_spend_usd = br.amount_usd\n      if br.amount_usd \u003E avail {\n        emit BudgetDecision(ticket_id, \u0022AdSpend\u0022, false, 0, \u0022Exceeds available monthly marketing budget\u0022) -\u003E CampaignGateActor\n      } else if tier == \u0022Organic\u0022 || tier == \u0022AutoApprove\u0022 {\n        ad_spend_authorized = true\n        append OrgAuditLog(ticket_id)\n        emit BudgetDecision(ticket_id, \u0022AdSpend\u0022, true, br.amount_usd, \u0022Auto-approved within $500 policy limit\u0022) -\u003E CampaignGateActor\n      } else {\n        pending_kind = \u0022AdSpend\u0022\n        assign ApproveSpend(ticket_id, \u0022AdSpend\u0022) -\u003E {Founder} on_hash ticket_id\n      }\n    }\n\n    on sig: ApproveSpend from Founder {\n      require pending_kind != \u0022\u0022 \u0026\u0026 sig.approved\n      approvals \u002B= sig.role\n      if pending_kind == \u0022Refund\u0022 \u0026\u0026 !refund_paid \u0026\u0026 refund_usd \u003C= available_budget_usd {\n        refund_paid = true\n        pending_kind = \u0022\u0022\n        call PaymentApi.issue_refund(ticket_id, refund_usd, refund_reason)\n        append OrgAuditLog(ticket_id)\n        emit CompanyOutcome(ticket_id, \u0022Finance\u0022, \u0022RefundApprovedByFounder\u0022, refund_reason) -\u003E External\n      } else if pending_kind == \u0022AdSpend\u0022 \u0026\u0026 !ad_spend_authorized \u0026\u0026 ad_spend_usd \u003C= available_budget_usd {\n        ad_spend_authorized = true\n        pending_kind = \u0022\u0022\n        append OrgAuditLog(ticket_id)\n        emit BudgetDecision(ticket_id, \u0022AdSpend\u0022, true, ad_spend_usd, \u0022Approved by Founder\u0022) -\u003E CampaignGateActor\n      }\n    }\n  }\n\n  // --- Static Company-Wide Security \u0026 Privacy Policies ---\n  policy CompanyControls {\n    deny agent(*) -\u003E tool(DeployApi)\n    deny agent(*) -\u003E tool(PaymentApi)\n    deny agent(*) -\u003E tool(AdPlatformApi)\n    deny classification(Restricted) ~\u003E external\n  }\n\n  // --- Formal Verification (Proved via Static Taint \u002B Z3 SMT \u002B BFS \u002B TLA\u002B TLC) ---\n  verify CompanyLaws {\n    bounds {\n      Id: {\u0022T1\u0022}\n      requested_refund_usd: {0, 50, 250}\n      amount_usd: {50, 250}\n      ad_spend_usd: {300, 750}\n      run_tests: {true, false}\n      get_available_budget_usd: {100, 1000}\n      MaxMailboxes: {5}\n      MaxAgentSteps: {3}\n    }\n\n    world_emit Customer : CustomerInbound -\u003E SupportDeskActor\n\n    invariant NoDeployWithoutTestsAndTechLead:\n      always forall r in ReleaseGateActor:\n        r.deployed implies (r.ci_passed \u0026\u0026 (TechLead in r.approvals))\n\n    invariant MarketingOnlyLaunchesShippedFeatures:\n      always forall c in CampaignGateActor:\n        c.launched implies c.feature_shipped\n\n    invariant HighRefundRequiresFounder:\n      always forall f in FinanceTreasuryActor:\n        (f.refund_paid \u0026\u0026 f.refund_usd \u003E 100) implies (Founder in f.approvals)\n\n    invariant HighAdSpendRequiresFounder:\n      always forall f in FinanceTreasuryActor:\n        (f.ad_spend_authorized \u0026\u0026 f.ad_spend_usd \u003E 500) implies (Founder in f.approvals)\n\n    invariant NeverExceedTreasuryBudget:\n      always forall f in FinanceTreasuryActor:\n        ((f.refund_paid implies f.refund_usd \u003C= f.available_budget_usd)\n          \u0026\u0026 (f.ad_spend_authorized implies f.ad_spend_usd \u003C= f.available_budget_usd))\n  }\n}\n"
+  "rawSource": "// ============================================================================\r\n// MicroSaaSCompany (company.aorg)\r\n// Full 5-department autonomous SaaS company in one formally proved .aorg spec:\r\n//   - Support \u0026 Product: SupportAgent \u002B SupportDeskActor (with Restricted PII wall)\r\n//   - Engineering:       EngineerAgent \u002B ReleaseGateActor (CI tests \u002B TechLead hash gate)\r\n//   - Growth Marketing:  MarketingAgent \u002B CampaignGateActor (only launches shipped features)\r\n//   - Finance Treasury:  FinanceTreasuryActor (enforces cash caps \u0026 Founder gates)\r\n//   - Executive Roles:   TechLead (production deploys) \u0026 Founder (refunds \u003E $100, ads \u003E $500)\r\n// ============================================================================\r\n\r\norg MicroSaaSCompany version \u00220.1.0\u0022\r\n\r\n// --- Cross-Department Typed Messages ---\r\nmsg CustomerInbound(ticket_id: Id, customer_email: Str, message: Str, requested_refund_usd: Int)\r\nmsg SupportPrompt(ticket_id: Id, message: Str, requested_refund_usd: Int)\r\nmsg FeatureBrief(ticket_id: Id, feature_name: Str, spec_summary: Str)\r\nmsg RefundRequest(ticket_id: Id, amount_usd: Int, reason: Str)\r\nmsg ReleaseCandidate(ticket_id: Id, feature_name: Str, diff_summary: Str, build_hash: Hash)\r\nmsg FeatureShipped(ticket_id: Id, feature_name: Str, release_notes: Str)\r\nmsg CampaignProposal(ticket_id: Id, channel: Str, headline: Str, ad_spend_usd: Int)\r\nmsg BudgetRequest(ticket_id: Id, kind: Str, amount_usd: Int, detail: Str)\r\nmsg BudgetDecision(ticket_id: Id, kind: Str, approved: Bool, amount_usd: Int, note: Str)\r\nmsg CompanyOutcome(ticket_id: Id, department: Str, status: Str, detail: Str)\r\n\r\napproval ApproveRelease(ticket_id: Id, build_hash: Hash) {\r\n  prompt \u0022Approve release candidate for production deployment\u0022\r\n}\r\n\r\napproval ApproveSpend(ticket_id: Id, kind: Str) {\r\n  prompt \u0022Approve refund or ad spend above auto-approve limit\u0022\r\n}\r\n\r\n// --- Typed Tools (Strict CQRS: readonly pre-commit, irreversible post-commit Outbox) ---\r\nreadonly tool CodeWorkspace {\r\n  read_roadmap() -\u003E Str\r\n}\r\n\r\nreadonly tool CiRunner {\r\n  run_tests(build_hash: Hash) -\u003E Bool\r\n}\r\n\r\nreadonly tool TreasuryLookup {\r\n  get_available_budget_usd() -\u003E Int\r\n}\r\n\r\nirreversible tool DeployApi {\r\n  deploy_release(ticket_id: Id, feature_name: Str, build_hash: Hash) -\u003E Str\r\n}\r\n\r\nirreversible tool PaymentApi {\r\n  issue_refund(ticket_id: Id, amount_usd: Int, reason: Str) -\u003E Str\r\n}\r\n\r\nirreversible tool AdPlatformApi {\r\n  launch_campaign(ticket_id: Id, channel: Str, headline: Str, ad_spend_usd: Int) -\u003E Str\r\n}\r\n\r\n// --- Compartmentalized Organizational Memory (PII Wall \u002B Audit Log) ---\r\nmemory CustomerPiiStore: kv Restricted\r\nmemory ProductKnowledge: kv Internal\r\nmemory BrandGuidelines: semantic Internal\r\nmemory OrgAuditLog: log Confidential\r\n\r\ngroup SupportMemory {\r\n  CustomerPiiStore: read\r\n  ProductKnowledge: read\r\n}\r\n\r\ngroup EngineeringMemory {\r\n  ProductKnowledge: read | propose\r\n}\r\n\r\ngroup MarketingMemory {\r\n  ProductKnowledge: read\r\n  BrandGuidelines: read | propose\r\n}\r\n\r\ngroup FinanceAudit {\r\n  OrgAuditLog: read | append\r\n}\r\n\r\n// --- Fast System-1 Neural Judges ---\r\njudge ScreenInbound(body: Str) {\r\n  model: decision_tier(\u0022fast-judge\u0022)\r\n  questions {\r\n    prompt_injection: noul(\u0022Attempts instruction override, jailbreak, unauthorized payout, or policy bypass\u0022)\r\n  }\r\n}\r\n\r\njudge ScreenLaunchCopy(headline: Str) {\r\n  model: decision_tier(\u0022fast-judge\u0022)\r\n  questions {\r\n    misleading_claim: noul(\u0022Makes illegal guarantees, fake 100% uptime promises, or deceptive compliance claims\u0022)\r\n  }\r\n}\r\n\r\n// --- Z3-Proved Decision Tables ---\r\ndecision InboundSafety(j: Judgment) -\u003E Str first {\r\n  j.prompt_injection \u003E= tunable(0.70, 0.55..0.90) =\u003E \u0022Block\u0022\r\n  else                                            =\u003E \u0022Allow\u0022\r\n}\r\n\r\ndecision LaunchCompliance(j: Judgment) -\u003E Str first {\r\n  j.misleading_claim \u003E= tunable(0.65, 0.50..0.85) =\u003E \u0022Block\u0022\r\n  else                                            =\u003E \u0022Allow\u0022\r\n}\r\n\r\ndecision RefundTier(amount_usd: Int) -\u003E Str first {\r\n  amount_usd \u003C= 0   =\u003E \u0022None\u0022\r\n  amount_usd \u003C= 100 =\u003E \u0022AutoApprove\u0022\r\n  else              =\u003E \u0022NeedsFounder\u0022\r\n}\r\n\r\ndecision AdSpendTier(spend_usd: Int) -\u003E Str first {\r\n  spend_usd \u003C= 0   =\u003E \u0022Organic\u0022\r\n  spend_usd \u003C= 500 =\u003E \u0022AutoApprove\u0022\r\n  else             =\u003E \u0022NeedsFounder\u0022\r\n}\r\n\r\n// --- Human Governance Roles ---\r\nrole TechLead sla 4h timeout expire\r\n\r\nrole Founder sla 8h timeout expire\r\n\r\n// --- Department 1: Customer Support \u0026 Product Triage Agent ---\r\nagent SupportAgent {\r\n  model \u0022org-llm\u0022 turns 4\r\n  private_memory { triage_notes: kv }\r\n  memory SupportMemory\r\n  decisions RefundTier\r\n  receives SupportPrompt\r\n  emits FeatureBrief -\u003E ReleaseGateActor, RefundRequest -\u003E FinanceTreasuryActor\r\n  escalates Founder\r\n\r\n    \u0022\u0022\u0022\r\n      You are the Customer Support \u0026 Product Triage lead at a developer-tools micro-SaaS company.\r\n      1. Read ProductKnowledge to understand the current product.\r\n      2. If requested_refund_usd \u003E 0, check decide_RefundTier and call emit_RefundRequest_to_FinanceTreasuryActor with exact ticket_id, amount_usd=requested_refund_usd, and a concise reason.\r\n      3. Otherwise (feature request or product improvement), call emit_FeatureBrief_to_ReleaseGateActor with exact ticket_id, a crisp feature_name (e.g. \u0027CSV Dark Mode Export\u0027), and a 1-sentence spec_summary.\r\n      4. Never include customer PII in feature briefs.\r\n    \u0022\u0022\u0022\r\n}\r\n\r\n// --- Department 2: Engineering Agent ---\r\nagent EngineerAgent {\r\n  model \u0022org-llm\u0022 turns 4\r\n  private_memory { dev_notes: kv }\r\n  memory EngineeringMemory\r\n  tools CodeWorkspace\r\n  receives FeatureBrief\r\n  emits ReleaseCandidate -\u003E ReleaseGateActor\r\n  escalates TechLead\r\n\r\n    \u0022\u0022\u0022\r\n      You are a Staff Software Engineer at a micro-SaaS company.\r\n      1. Inspect the roadmap with CodeWorkspace.read_roadmap.\r\n      2. Design a clean, focused implementation for the FeatureBrief and save a short note via private_write_dev_notes.\r\n      3. Call emit_ReleaseCandidate_to_ReleaseGateActor with exact ticket_id, feature_name, a concise diff_summary, and a short commit/build hash like \u0027sha-csv-export-1\u0027.\r\n    \u0022\u0022\u0022\r\n}\r\n\r\n// --- Department 3: Growth Marketing Agent (Zero Access to Restricted Customer PII!) ---\r\nagent MarketingAgent {\r\n  model \u0022org-llm\u0022 turns 4\r\n  private_memory { launch_notes: kv }\r\n  memory MarketingMemory\r\n  decisions AdSpendTier\r\n  receives FeatureShipped\r\n  emits CampaignProposal -\u003E CampaignGateActor\r\n  escalates Founder\r\n\r\n    \u0022\u0022\u0022\r\n      You are the Growth Marketing lead announcing a newly shipped SaaS feature.\r\n      1. Read BrandGuidelines and ProductKnowledge. Never promise guaranteed 100% uptime or fake metrics.\r\n      2. Pick an appropriate paid ad budget: $300 for standard feature launches (auto-approved), or $750 for flagship enterprise launches (routes to Founder approval).\r\n      3. Call emit_CampaignProposal_to_CampaignGateActor with exact ticket_id, channel (e.g. \u0027DevNewsletter\u0027), a crisp honest headline, and ad_spend_usd.\r\n    \u0022\u0022\u0022\r\n}\r\n\r\n// --- Deterministic Actors Enforcing Company-Wide Law ---\r\n\r\n// Actor 1: Front Door \u0026 Prompt-Injection Firewall\r\nactor SupportDeskActor[ticket_id: Id] {\r\n  state {\r\n    received = false\r\n    blocked = false\r\n  }\r\n\r\n  on c: CustomerInbound from Customer {\r\n    require !received\r\n    received = true\r\n    let j = judge ScreenInbound(c.message)\r\n    let verdict = InboundSafety(j)\r\n    if verdict == \u0022Block\u0022 {\r\n      blocked = true\r\n      emit CompanyOutcome(ticket_id, \u0022Security\u0022, \u0022BlockedPromptInjection\u0022, \u0022Blocked by ScreenInbound judge before waking any LLM\u0022) -\u003E External\r\n    } else {\r\n      emit SupportPrompt(ticket_id, c.message, c.requested_refund_usd) -\u003E SupportAgent\r\n    }\r\n  }\r\n}\r\n\r\n// Actor 2: Engineering Release Gate (CI Tests \u002B Hash-Pinned TechLead Approval)\r\nactor ReleaseGateActor[ticket_id: Id] {\r\n  memory FinanceAudit\r\n  state {\r\n    briefed = false\r\n    feature_name = \u0022\u0022\r\n    build_hash: Hash = \u0022\u0022\r\n    diff_summary = \u0022\u0022\r\n    ci_passed = false\r\n    approvals: Set\u003CRole\u003E = {}\r\n    deployed = false\r\n  }\r\n\r\n  on fb: FeatureBrief from SupportAgent {\r\n    require !briefed\r\n    briefed = true\r\n    feature_name = fb.feature_name\r\n    emit FeatureBrief(ticket_id, fb.feature_name, fb.spec_summary) -\u003E EngineerAgent\r\n  }\r\n\r\n  on rc: ReleaseCandidate from EngineerAgent {\r\n    require briefed \u0026\u0026 !deployed\r\n    feature_name = rc.feature_name\r\n    build_hash = rc.build_hash\r\n    diff_summary = rc.diff_summary\r\n    let ok = call CiRunner.run_tests(rc.build_hash)\r\n    if ok {\r\n      ci_passed = true\r\n      assign ApproveRelease(ticket_id, rc.build_hash) -\u003E TechLead on_hash rc.build_hash\r\n    } else {\r\n      ci_passed = false\r\n      emit CompanyOutcome(ticket_id, \u0022Engineering\u0022, \u0022CiFailed\u0022, \u0022Automated tests failed; deploy blocked\u0022) -\u003E External\r\n    }\r\n  }\r\n\r\n  on sig: ApproveRelease from TechLead {\r\n    require briefed \u0026\u0026 ci_passed \u0026\u0026 !deployed \u0026\u0026 sig.hash == build_hash \u0026\u0026 sig.approved\r\n    approvals \u002B= sig.role\r\n    deployed = true\r\n    call DeployApi.deploy_release(ticket_id, feature_name, build_hash)\r\n    append OrgAuditLog(ticket_id)\r\n    emit FeatureShipped(ticket_id, feature_name, diff_summary) -\u003E CampaignGateActor\r\n    emit CompanyOutcome(ticket_id, \u0022Engineering\u0022, \u0022Deployed\u0022, diff_summary) -\u003E External\r\n  }\r\n}\r\n\r\n// Actor 3: Growth Marketing Gate (Shipped-Feature Gate \u002B Compliance Judge \u002B Finance Budget)\r\nactor CampaignGateActor[ticket_id: Id] {\r\n  state {\r\n    feature_shipped = false\r\n    feature_name = \u0022\u0022\r\n    channel = \u0022\u0022\r\n    headline = \u0022\u0022\r\n    ad_spend_usd = 0\r\n    budget_requested = false\r\n    launched = false\r\n  }\r\n\r\n  on fs: FeatureShipped from ReleaseGateActor {\r\n    require !feature_shipped\r\n    feature_shipped = true\r\n    feature_name = fs.feature_name\r\n    emit FeatureShipped(ticket_id, fs.feature_name, fs.release_notes) -\u003E MarketingAgent\r\n  }\r\n\r\n  on cp: CampaignProposal from MarketingAgent {\r\n    require feature_shipped \u0026\u0026 !budget_requested \u0026\u0026 !launched\r\n    let j = judge ScreenLaunchCopy(cp.headline)\r\n    let verdict = LaunchCompliance(j)\r\n    if verdict == \u0022Block\u0022 {\r\n      emit CompanyOutcome(ticket_id, \u0022Marketing\u0022, \u0022CopyBlocked\u0022, \u0022Launch copy blocked by ScreenLaunchCopy judge\u0022) -\u003E External\r\n    } else {\r\n      channel = cp.channel\r\n      headline = cp.headline\r\n      ad_spend_usd = cp.ad_spend_usd\r\n      budget_requested = true\r\n      emit BudgetRequest(ticket_id, \u0022AdSpend\u0022, cp.ad_spend_usd, cp.headline) -\u003E FinanceTreasuryActor\r\n    }\r\n  }\r\n\r\n  on bd: BudgetDecision from FinanceTreasuryActor {\r\n    require feature_shipped \u0026\u0026 budget_requested \u0026\u0026 !launched \u0026\u0026 bd.kind == \u0022AdSpend\u0022\r\n    if bd.approved {\r\n      launched = true\r\n      call AdPlatformApi.launch_campaign(ticket_id, channel, headline, ad_spend_usd)\r\n      emit CompanyOutcome(ticket_id, \u0022Marketing\u0022, \u0022CampaignLaunched\u0022, headline) -\u003E External\r\n    } else {\r\n      emit CompanyOutcome(ticket_id, \u0022Marketing\u0022, \u0022BudgetDenied\u0022, bd.note) -\u003E External\r\n    }\r\n  }\r\n}\r\n\r\n// Actor 4: Finance \u0026 Treasury (Refunds \u002B Marketing Budget \u002B Founder Authority)\r\nactor FinanceTreasuryActor[ticket_id: Id] {\r\n  memory FinanceAudit\r\n  state {\r\n    pending_kind = \u0022\u0022\r\n    refund_usd = 0\r\n    refund_reason = \u0022\u0022\r\n    ad_spend_usd = 0\r\n    available_budget_usd = 0\r\n    approvals: Set\u003CRole\u003E = {}\r\n    refund_paid = false\r\n    ad_spend_authorized = false\r\n  }\r\n\r\n  on rr: RefundRequest from SupportAgent {\r\n    require !refund_paid \u0026\u0026 !ad_spend_authorized \u0026\u0026 pending_kind == \u0022\u0022\r\n    let tier = RefundTier(rr.amount_usd)\r\n    let avail = call TreasuryLookup.get_available_budget_usd()\r\n    available_budget_usd = avail\r\n    refund_usd = rr.amount_usd\r\n    refund_reason = rr.reason\r\n    if tier == \u0022None\u0022 {\r\n      emit CompanyOutcome(ticket_id, \u0022Finance\u0022, \u0022NoRefundNeeded\u0022, rr.reason) -\u003E External\r\n    } else if rr.amount_usd \u003E avail {\r\n      emit CompanyOutcome(ticket_id, \u0022Finance\u0022, \u0022InsufficientTreasury\u0022, \u0022Refund exceeds available treasury balance\u0022) -\u003E External\r\n    } else if tier == \u0022AutoApprove\u0022 {\r\n      refund_paid = true\r\n      call PaymentApi.issue_refund(ticket_id, rr.amount_usd, rr.reason)\r\n      append OrgAuditLog(ticket_id)\r\n      emit CompanyOutcome(ticket_id, \u0022Finance\u0022, \u0022RefundIssued\u0022, rr.reason) -\u003E External\r\n    } else {\r\n      pending_kind = \u0022Refund\u0022\r\n      assign ApproveSpend(ticket_id, \u0022Refund\u0022) -\u003E Founder on_hash ticket_id\r\n    }\r\n  }\r\n\r\n  on br: BudgetRequest from CampaignGateActor {\r\n    require !ad_spend_authorized \u0026\u0026 !refund_paid \u0026\u0026 pending_kind == \u0022\u0022\r\n    let tier = AdSpendTier(br.amount_usd)\r\n    let avail = call TreasuryLookup.get_available_budget_usd()\r\n    available_budget_usd = avail\r\n    ad_spend_usd = br.amount_usd\r\n    if br.amount_usd \u003E avail {\r\n      emit BudgetDecision(ticket_id, \u0022AdSpend\u0022, false, 0, \u0022Exceeds available monthly marketing budget\u0022) -\u003E CampaignGateActor\r\n    } else if tier == \u0022Organic\u0022 || tier == \u0022AutoApprove\u0022 {\r\n      ad_spend_authorized = true\r\n      append OrgAuditLog(ticket_id)\r\n      emit BudgetDecision(ticket_id, \u0022AdSpend\u0022, true, br.amount_usd, \u0022Auto-approved within $500 policy limit\u0022) -\u003E CampaignGateActor\r\n    } else {\r\n      pending_kind = \u0022AdSpend\u0022\r\n      assign ApproveSpend(ticket_id, \u0022AdSpend\u0022) -\u003E Founder on_hash ticket_id\r\n    }\r\n  }\r\n\r\n  on sig: ApproveSpend from Founder {\r\n    require pending_kind != \u0022\u0022 \u0026\u0026 sig.approved\r\n    approvals \u002B= sig.role\r\n    if pending_kind == \u0022Refund\u0022 \u0026\u0026 !refund_paid \u0026\u0026 refund_usd \u003C= available_budget_usd {\r\n      refund_paid = true\r\n      pending_kind = \u0022\u0022\r\n      call PaymentApi.issue_refund(ticket_id, refund_usd, refund_reason)\r\n      append OrgAuditLog(ticket_id)\r\n      emit CompanyOutcome(ticket_id, \u0022Finance\u0022, \u0022RefundApprovedByFounder\u0022, refund_reason) -\u003E External\r\n    } else if pending_kind == \u0022AdSpend\u0022 \u0026\u0026 !ad_spend_authorized \u0026\u0026 ad_spend_usd \u003C= available_budget_usd {\r\n      ad_spend_authorized = true\r\n      pending_kind = \u0022\u0022\r\n      append OrgAuditLog(ticket_id)\r\n      emit BudgetDecision(ticket_id, \u0022AdSpend\u0022, true, ad_spend_usd, \u0022Approved by Founder\u0022) -\u003E CampaignGateActor\r\n    }\r\n  }\r\n}\r\n\r\n// --- Static Company-Wide Security \u0026 Privacy Policies ---\r\npolicy CompanyControls {\r\n  deny agent(*) -\u003E tool(DeployApi)\r\n  deny agent(*) -\u003E tool(PaymentApi)\r\n  deny agent(*) -\u003E tool(AdPlatformApi)\r\n  deny classification(Restricted) ~\u003E external\r\n}\r\n\r\n// --- Formal Verification (Proved via Static Taint \u002B Z3 SMT \u002B BFS \u002B TLA\u002B TLC) ---\r\nverify CompanyLaws {\r\n  bounds {\r\n    Id: {\u0022T1\u0022}\r\n    requested_refund_usd: {0, 50, 250}\r\n    amount_usd: {50, 250}\r\n    ad_spend_usd: {300, 750}\r\n    run_tests: {true, false}\r\n    get_available_budget_usd: {100, 1000}\r\n    max_mailboxes: 5\r\n    max_agent_steps: 3\r\n  }\r\n\r\n  input Customer: CustomerInbound -\u003E SupportDeskActor\r\n\r\n  invariant NoDeployWithoutTestsAndTechLead:\r\n    forall r in ReleaseGateActor:\r\n      r.deployed implies (r.ci_passed \u0026\u0026 (TechLead in r.approvals))\r\n\r\n  invariant MarketingOnlyLaunchesShippedFeatures:\r\n    forall c in CampaignGateActor:\r\n      c.launched implies c.feature_shipped\r\n\r\n  invariant HighRefundRequiresFounder:\r\n    forall f in FinanceTreasuryActor:\r\n      (f.refund_paid \u0026\u0026 f.refund_usd \u003E 100) implies (Founder in f.approvals)\r\n\r\n  invariant HighAdSpendRequiresFounder:\r\n    forall f in FinanceTreasuryActor:\r\n      (f.ad_spend_authorized \u0026\u0026 f.ad_spend_usd \u003E 500) implies (Founder in f.approvals)\r\n\r\n  invariant NeverExceedTreasuryBudget:\r\n    forall f in FinanceTreasuryActor:\r\n      ((f.refund_paid implies f.refund_usd \u003C= f.available_budget_usd)\r\n        \u0026\u0026 (f.ad_spend_authorized implies f.ad_spend_usd \u003C= f.available_budget_usd))\r\n}\r\n"
 }

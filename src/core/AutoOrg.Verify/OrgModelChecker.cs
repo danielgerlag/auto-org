@@ -71,7 +71,7 @@ public static partial class OrgModelChecker
     public const string FailOnVacuityBound = "FailOnVacuity";
     /// <summary>Bound key that models agent emits with unpinned correlation `Id` fields (runtime opt-out of key pinning).</summary>
     public const string AgentKeyPinningBound = "AgentKeyPinning";
-    /// <summary>Bound key: how many `world_emit` inputs one correlation key can receive per `world_emit` declaration.</summary>
+    /// <summary>Bound key: how many messages one correlation key can receive per `input` declaration.</summary>
     public const string MaxWorldInputsPerKeyBound = "MaxWorldInputsPerKey";
     /// <summary>Bound key: how many messages one agent activation may emit before it must finish.</summary>
     public const string MaxAgentEmitsPerActivationBound = "MaxAgentEmitsPerActivation";

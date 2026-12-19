@@ -147,7 +147,7 @@ public static class BruteForceOracle
                 attempts++;
                 return interesting(candidate);
             }
-            // A reduction the analyzer accepts can still be malformed for an engine (e.g. a `world_emit` of a dropped message).
+            // A reduction the analyzer accepts can still be malformed for an engine (e.g. an `input` of a dropped message).
             catch (Exception ex) when (ex is not OutOfMemoryException) { return false; }
         }
 
@@ -187,11 +187,11 @@ public static class BruteForceOracle
         var lines = source.Replace("\r\n", "\n").TrimEnd('\n').Split('\n').ToList();
         string Join(IEnumerable<string> ls) => string.Join("\n", ls) + "\n";
         var blocks = new List<(int Start, int End)>();
-        for (int i = 1; i < lines.Count - 1; i++)
+        for (int i = 1; i < lines.Count; i++)
         {
             if (!lines[i].TrimEnd().EndsWith('{')) continue;
             int depth = 0;
-            for (int j = i; j < lines.Count - 1; j++)
+            for (int j = i; j < lines.Count; j++)
             {
                 depth += lines[j].Count(c => c == '{') - lines[j].Count(c => c == '}');
                 if (depth <= 0)
@@ -203,24 +203,24 @@ public static class BruteForceOracle
         }
         foreach (var (s, e) in blocks.OrderByDescending(b => b.End - b.Start))
             yield return Join(lines.Take(s).Concat(lines.Skip(e + 1)));
-        for (int i = 1; i < lines.Count - 1; i++)
+        for (int i = 1; i < lines.Count; i++)
             yield return Join(lines.Take(i).Concat(lines.Skip(i + 1)));
         for (int i = 0; i < lines.Count; i++)
         {
             var m = Regex.Match(lines[i], @"^(\s*bounds \{ )(.*)( \})\s*$");
             if (!m.Success) continue;
-            var entries = Regex.Matches(m.Groups[2].Value, @"\w+: \{[^}]*\}").Select(x => x.Value).ToList();
+            var entries = Regex.Matches(m.Groups[2].Value, @"[\w.]+: (?:\{[^}]*\}|\S+)").Select(x => x.Value).ToList();
             for (int k = 0; k < entries.Count; k++)
             {
                 yield return Replace(lines, i, m.Groups[1].Value + string.Join(" ", entries.Where((_, idx) => idx != k)) + m.Groups[3].Value);
-                var num = Regex.Match(entries[k], @"^(Max\w+): \{(\d+)\}$");
+                var num = Regex.Match(entries[k], @"^(max_\w+): (\d+)$");
                 if (num.Success && int.Parse(num.Groups[2].Value, System.Globalization.CultureInfo.InvariantCulture) > 1)
                 {
                     var lowered = entries.ToList();
-                    lowered[k] = $"{num.Groups[1].Value}: {{{int.Parse(num.Groups[2].Value, System.Globalization.CultureInfo.InvariantCulture) - 1}}}";
+                    lowered[k] = $"{num.Groups[1].Value}: {int.Parse(num.Groups[2].Value, System.Globalization.CultureInfo.InvariantCulture) - 1}";
                     yield return Replace(lines, i, m.Groups[1].Value + string.Join(" ", lowered) + m.Groups[3].Value);
                 }
-                var set = Regex.Match(entries[k], @"^(\w+): \{(.*)\}$");
+                var set = Regex.Match(entries[k], @"^([\w.]+): \{(.*)\}$");
                 var items = set.Groups[2].Value.Split(", ");
                 if (set.Success && items.Length > 1)
                     for (int x = 0; x < items.Length; x++)

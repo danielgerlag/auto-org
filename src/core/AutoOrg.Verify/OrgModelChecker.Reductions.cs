@@ -119,14 +119,9 @@ public static partial class OrgModelChecker
         return ids!;
     }
 
-    /// <summary>Builtins that only compute a number or boolean; any other call reaches the evaluator's string-joining fallback.</summary>
-    private static bool IsValuePreservingBuiltin(CallExpr c) => (c.FuncName, c.Args.Count) switch
-    {
-        ("is_empty" or "non_empty" or "not_empty", _) => true,
-        ("size" or "len" or "count" or "abs", 1) => true,
-        ("min" or "max", 2) => true,
-        _ => false
-    };
+    /// <summary>Builtins that compute only numbers or booleans cannot manufacture a new key.</summary>
+    private static bool IsValuePreservingBuiltin(CallExpr c) =>
+        AorgSyntax.ScalarBuiltinArity(c.FuncName) is > 0 and var arity && arity == c.Args.Count;
 
     /// <summary>
     /// Ample-set partial-order reduction across correlation keys, for safety checking only.

@@ -40,30 +40,30 @@ verify CompanyLaws {
     ad_spend_usd: {300, 750}
     run_tests: {true, false}
     get_available_budget_usd: {100, 1000}
-    MaxMailboxes: {5}
-    MaxAgentSteps: {3}
+    max_mailboxes: 5
+    max_agent_steps: 3
   }
 
-  world_emit Customer : CustomerInbound -> SupportDeskActor
+  input Customer: CustomerInbound -> SupportDeskActor
 
   invariant NoDeployWithoutTestsAndTechLead:
-    always forall r in ReleaseGateActor:
+    forall r in ReleaseGateActor:
       r.deployed implies (r.ci_passed && (TechLead in r.approvals))
 
   invariant MarketingOnlyLaunchesShippedFeatures:
-    always forall c in CampaignGateActor:
+    forall c in CampaignGateActor:
       c.launched implies c.feature_shipped
 
   invariant HighRefundRequiresFounder:
-    always forall f in FinanceTreasuryActor:
+    forall f in FinanceTreasuryActor:
       (f.refund_paid && f.refund_usd > 100) implies (Founder in f.approvals)
 
   invariant HighAdSpendRequiresFounder:
-    always forall f in FinanceTreasuryActor:
+    forall f in FinanceTreasuryActor:
       (f.ad_spend_authorized && f.ad_spend_usd > 500) implies (Founder in f.approvals)
 
   invariant NeverExceedTreasuryBudget:
-    always forall f in FinanceTreasuryActor:
+    forall f in FinanceTreasuryActor:
       ((f.refund_paid implies f.refund_usd <= f.available_budget_usd)
         && (f.ad_spend_authorized implies f.ad_spend_usd <= f.available_budget_usd))
 }

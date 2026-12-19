@@ -735,7 +735,7 @@ public static partial class OrgModelChecker
             return byField.Select(v => v.ToString()!).Distinct(StringComparer.Ordinal).ToList();
         if (verify.Bounds.TryGetValue("Id", out var byId) && byId.Count > 0)
             return byId.Select(v => v.ToString()!).Distinct(StringComparer.Ordinal).ToList();
-        // Check if any world_emit targeting this actor has an explicit bound on its key-like field
+        // Check if any input targeting this actor has an explicit bound on its key-like field
         var inferred = new List<string>();
         foreach (var ext in verify.ExternalEmits.Where(e => e.TargetActor == actor.Name))
         {

@@ -29,9 +29,9 @@ test('package.json declares matching Copilot chat participant and language model
 
 test('loadAuthoringSkill returns bundled skill text with core .aorg grammar', () => {
   const skill = loadAuthoringSkill({ workspace: { workspaceFolders: [] } }, __dirname);
-  assert.match(skill, /role_task/);
-  assert.match(skill, /thread_by/);
-  assert.match(skill, /external_irreversible/);
+  assert.match(skill, /approval \w+\(/);
+  assert.match(skill, /agent \w+\[\w+\]/);
+  assert.match(skill, /irreversible tool/);
 });
 
 test('formatVerificationReport renders counterexample steps and permissive guards', () => {
@@ -99,7 +99,7 @@ test('registerCopilotIntegration wires LM tools and @aorg /verify + /fix handler
     },
     workspace: {
       workspaceFolders: [],
-      textDocuments: [{ uri: { toString: () => docUri, fsPath: '/tmp/demo.aorg' }, getText: () => 'org Demo version "1.0.0" {}' }],
+      textDocuments: [{ uri: { toString: () => docUri, fsPath: '/tmp/demo.aorg' }, getText: () => 'org Demo version "1.0.0"' }],
       getConfiguration: () => ({ get: (_k, def) => def }),
     },
     commands: {

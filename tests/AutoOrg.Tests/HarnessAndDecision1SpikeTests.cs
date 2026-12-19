@@ -158,32 +158,23 @@ public class HarnessAndDecision1SpikeTests
         try
         {
             const string src = """
-                org ThreadOrg {
+                org ThreadOrg
                   msg Ping(turn_id: Id, session_id: Str, text: Str)
-                  role Admin { sla: 1h on_timeout -> expire }
+                  role Admin sla 1h timeout expire
 
-                  agent ThreadedAgent thread_by(session_id) {
-                    harness { model: tier("m"), max_turns: 2 }
-                    memory_groups: []
-                    tools: []
-                    decisions: []
-                    receives: [Ping]
-                    emits: []
-                    escalates_to: Admin
-                    directive: "threaded"
+                  agent ThreadedAgent[session_id] {
+                    model "m" turns 2
+                    receives Ping
+                    escalates Admin
+                    "threaded"
                   }
 
                   agent StatelessAgent {
-                    harness { model: tier("m"), max_turns: 2 }
-                    memory_groups: []
-                    tools: []
-                    decisions: []
-                    receives: [Ping]
-                    emits: []
-                    escalates_to: Admin
-                    directive: "stateless"
+                    model "m" turns 2
+                    receives Ping
+                    escalates Admin
+                    "stateless"
                   }
-                }
                 """;
 
             var spec = AorgParser.Parse(src);
@@ -224,7 +215,7 @@ public class HarnessAndDecision1SpikeTests
                 new Dictionary<string, object?> { ["turn_id"] = "T3", ["session_id"] = "S2", ["text"] = "brand new" });
             Assert.Equal(countTurn1, mockClient.SeenMessageCounts[^1]);
 
-            // StatelessAgent (no `thread_by`) NEVER persists a thread and always starts fresh
+            // StatelessAgent (no thread key) NEVER persists a thread and always starts fresh
             await eng2.SubmitExternalAsync("T4", "User", "StatelessAgent", "Ping",
                 new Dictionary<string, object?> { ["turn_id"] = "T4", ["session_id"] = "S1", ["text"] = "a" });
             await eng2.SubmitExternalAsync("T5", "User", "StatelessAgent", "Ping",
@@ -239,22 +230,45 @@ public class HarnessAndDecision1SpikeTests
     }
 
     [Fact]
+    public async Task AgentSimulationUsesTheDelegatedApproverDecision()
+    {
+        const string source = """
+            org Desk
+            role Lead
+            msg Start()
+            agent Worker { model "m" turns 2 receives Start decisions Govern escalates Lead }
+            decision Govern(big: Bool) -> Set<Role> protocol(daci) { approvers: Roles(big) }
+            decision Roles(big: Bool) -> Set<Role> collect { big => {Lead} }
+            """;
+        var bundle = OrgBundle.Build(AorgParser.Parse(source), source);
+        var config = new OrgRuntimeConfig(new Dictionary<string, ModelTierBinding> { ["m"] = new("fake") },
+            new Dictionary<string, DecisionTierBinding>());
+        await using var engine = new OrgFabricEngine(bundle, ProofPolicy.UnsafeUnverified, config, [], new DummyApproval());
+        AIFunction? simulation = null;
+        engine.RegisterExternalAgent("Worker", shell =>
+        {
+            simulation = shell.BoundTools.OfType<AIFunction>().Single(t => t.Name == "decide_Govern");
+            return new ChatClientAgent(new HistoryCountingChatClient(), instructions: shell.CompiledInstructions, name: shell.AgentName);
+        });
+        await engine.SubmitExternalAsync("case", "Client", "Worker", "Start", new());
+        Assert.NotNull(simulation);
+        Assert.Equal("[Lead]", await simulation.InvokeAsync(new AIFunctionArguments { ["big"] = true }));
+        Assert.Equal("[]", await simulation.InvokeAsync(new AIFunctionArguments { ["big"] = false }));
+    }
+
+    [Fact]
     public void HarnessMaxTokens_ParsesFromSpecAndUpdatesLawHash()
     {
         const string baseSrc = """
-            org TokenCapDemo version "1.0.0" {
+            org TokenCapDemo version "1.0.0"
               msg Ping(id: Id)
-              role Ops { sla: 1h on_timeout -> expire }
+              role Ops sla 1h timeout expire
               agent Worker {
-                harness { model: tier("m"), max_turns: 45, max_tokens: 750000 }
-                tools: []
-                decisions: []
-                receives: [Ping]
-                emits: []
-                escalates_to: Ops
-                directive: "work"
+                model "m" turns 45 tokens 750000
+                receives Ping
+                escalates Ops
+                "work"
               }
-            }
             """;
 
         var spec = AorgParser.Parse(baseSrc);

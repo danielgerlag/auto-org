@@ -147,6 +147,24 @@ def test_payload_int_outside_int32_is_rejected_at_decode_like_dotnet() -> None:
     assert coerce_payload(messages, "In", {"id": "k", "n": 2.0})["n"] == 2
     assert type(coerce_payload(messages, "In", {"id": "k", "n": 2.0})["n"]) is int
 
+def test_decision_binding_rejects_unknown_calls_and_mismatched_protocol_signatures() -> None:
+    import pytest
+    from autoorg_core.kernel import eval_decision, eval_expr
+
+    with pytest.raises(ValueError, match="Alowed"):
+        eval_expr({"$type": "call", "funcName": "Alowed", "args": [_lit(True)]}, {})
+
+    param = {"name": "big", "typeName": "Bool"}
+    protocol = {"name": "Govern", "hitPolicy": "protocol", "returnType": "Set<Role>", "params": [param],
+                "protocol": {"approversDecisionName": "Roles"}}
+    roles = {"name": "Roles", "hitPolicy": "collect", "returnType": "Set<Role>", "params": [param],
+             "rows": [{"condition": {"$type": "ident", "name": "big"}, "result": _lit("Lead")}]}
+    assert eval_decision(protocol, {"big": True}, {"Roles": roles}) == {"Lead"}
+    for decisions in ({}, {"Roles": {**roles, "params": [{**param, "name": "flag"}]}}):
+        with pytest.raises(ValueError, match="Roles"):
+            eval_decision(protocol, {"big": True}, decisions)
+
+
 def test_kernel_string_rendering_roles_and_eval_errors_match_dotnet() -> None:
     from autoorg_core.kernel import net_str
 

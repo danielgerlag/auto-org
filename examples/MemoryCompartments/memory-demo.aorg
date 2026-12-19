@@ -9,124 +9,120 @@
 //   • IncidentAuditLog (`log`)    -> tamper-evident SHA-256 hash-chained JSONL file
 // ============================================================================
 
-org MemoryCompartments version "0.1.0" {
-  msg AlertEvent(alert_id: Id, service: Str, summary: Str)
-  msg TriageReport(alert_id: Id, service: Str, suspected_exploit: Bool, action_plan: Str)
-  msg SecurityAssessment(alert_id: Id, confirmed_threat: Bool, mitigation: Str)
-  msg IncidentClosed(alert_id: Id, outcome: Str)
+org MemoryCompartments version "0.1.0"
 
-  // --- Shared Memory Stores (each bound to a distinct concrete backend in bindings/aorg.dev.toml!) ---
-  memory ServiceCatalog    : kv       { classification: Internal }
-  memory RunbookArtifacts  : artifact { classification: Internal }
-  memory IncidentKnowledge : semantic { classification: Internal }
-  memory ThreatIntelVault  : semantic { classification: Restricted }
-  memory IncidentAuditLog  : log      { classification: Confidential }
+msg AlertEvent(alert_id: Id, service: Str, summary: Str)
+msg TriageReport(alert_id: Id, service: Str, suspected_exploit: Bool, action_plan: Str)
+msg SecurityAssessment(alert_id: Id, confirmed_threat: Bool, mitigation: Str)
+msg IncidentClosed(alert_id: Id, outcome: Str)
 
-  // --- Compartmentalized Memory Groups (Subsets of Agents & Actors) ---
-  memory_group OpsShared {
-    ServiceCatalog: read | write
-    RunbookArtifacts: read
-    IncidentKnowledge: read | propose    // Workers can PROPOSE lessons to quarantine, never raw-write!
+// --- Shared Memory Stores (each bound to a distinct concrete backend in bindings/aorg.dev.toml!) ---
+memory ServiceCatalog: kv Internal
+memory RunbookArtifacts: artifact Internal
+memory IncidentKnowledge: semantic Internal
+memory ThreatIntelVault: semantic Restricted
+memory IncidentAuditLog: log Confidential
+
+// --- Compartmentalized Memory Groups (Subsets of Agents & Actors) ---
+group OpsShared {
+  ServiceCatalog: read | write
+  RunbookArtifacts: read
+  IncidentKnowledge: read | propose    // Workers can PROPOSE lessons to quarantine, never raw-write!
+}
+
+group SecurityCompartment {
+  ThreatIntelVault: read | write       // Exclusive to SecurityAgent — TriageAgent cannot see it!
+}
+
+group AuditGroup {
+  IncidentAuditLog: read | append
+}
+
+role IncidentCommander sla 4h timeout expire
+
+// Agent 1: Sees OpsShared + its own PRIVATE `triage_notes` (cannot see ThreatIntelVault or SecurityAgent's private memory!)
+agent TriageAgent {
+  model "ops-llm" turns 6
+  private_memory {
+    triage_notes: kv
   }
+  memory OpsShared
+  receives AlertEvent
+  emits TriageReport -> IncidentGateActor
+  escalates IncidentCommander
 
-  memory_group SecurityCompartment {
-    ThreatIntelVault: read | write       // Exclusive to SecurityAgent — TriageAgent cannot see it!
-  }
-
-  memory_group AuditGroup {
-    IncidentAuditLog: read | append
-  }
-
-  role IncidentCommander {
-    sla: 4h on_timeout -> expire
-  }
-
-  // Agent 1: Sees OpsShared + its own PRIVATE `triage_notes` (cannot see ThreatIntelVault or SecurityAgent's private memory!)
-  agent TriageAgent {
-    harness { model: tier("ops-llm"), max_turns: 6 }
-    private_memory {
-      triage_notes: kv
-    }
-    memory_groups: [OpsShared]
-    tools: []
-    decisions: []
-    receives: [AlertEvent]
-    emits: [TriageReport -> IncidentGateActor]
-    escalates_to: IncidentCommander
-    directive: """
+    """
       1. Search IncidentKnowledge via `query_memory_IncidentKnowledge` for similar past outages.
       2. Save a brief private hypothesis in your isolated `private_write_triage_notes`.
       3. Record the service's latest status in shared `write_memory_ServiceCatalog`.
       4. Propose one concise postmortem tip via `propose_memory_IncidentKnowledge` (goes to staging quarantine).
       5. Emit `TriageReport` to `IncidentGateActor` (set suspected_exploit=true if auth/credential/token abuse is mentioned).
     """
-  }
+}
 
-  // Agent 2: Sees OpsShared (read-only!) + Restricted ThreatIntelVault + its own PRIVATE `threat_scratch`
-  // Cannot emit to External (enforced statically by `deny classification(Restricted) ~> external`)!
-  agent SecurityAgent {
-    harness { model: tier("ops-llm"), max_turns: 6 }
-    private_memory {
-      threat_scratch: kv
-    }
-    memory_groups: [OpsShared(read), SecurityCompartment]
-    tools: []
-    decisions: []
-    receives: [TriageReport]
-    emits: [SecurityAssessment -> IncidentGateActor]
-    escalates_to: IncidentCommander
-    directive: """
+// Agent 2: Sees OpsShared (read-only!) + Restricted ThreatIntelVault + its own PRIVATE `threat_scratch`
+// Cannot emit to External (enforced statically by `deny classification(Restricted) ~> external`)!
+agent SecurityAgent {
+  model "ops-llm" turns 6
+  private_memory {
+    threat_scratch: kv
+  }
+  memory OpsShared(read), SecurityCompartment
+  receives TriageReport
+  emits SecurityAssessment -> IncidentGateActor
+  escalates IncidentCommander
+
+    """
       1. Search Restricted `ThreatIntelVault` via `query_memory_ThreatIntelVault` for matching attack signatures.
       2. Save a private IOC note via `private_write_threat_scratch`.
       3. Emit `SecurityAssessment` to `IncidentGateActor` with a sanitized mitigation summary (never quote secret vault indicators verbatim).
     """
+}
+
+// Deterministic Gatekeeper Actor owning the append-only SHA-256 hash-chained AuditLog
+actor IncidentGateActor[alert_id: Id] {
+  memory AuditGroup
+  state {
+    closed = false
+    needs_security = false
+    security_checked = false
   }
 
-  // Deterministic Gatekeeper Actor owning the append-only SHA-256 hash-chained AuditLog
-  actor IncidentGateActor keyed_by(alert_id: Id) {
-    memory_groups: [AuditGroup]
-    state {
-      closed: Bool = false
-      needs_security: Bool = false
-      security_checked: Bool = false
-    }
+  on a: AlertEvent from Monitoring {
+    require !closed
+    emit AlertEvent(alert_id, a.service, a.summary) -> TriageAgent
+  }
 
-    on a: AlertEvent from Monitoring {
-      require !closed
-      emit AlertEvent(alert_id, a.service, a.summary) -> TriageAgent
-    }
-
-    on r: TriageReport from TriageAgent {
-      require !closed && !needs_security
-      if r.suspected_exploit {
-        needs_security = true
-        emit TriageReport(alert_id, r.service, true, r.action_plan) -> SecurityAgent
-      } else {
-        closed = true
-        append IncidentAuditLog(alert_id)
-        emit IncidentClosed(alert_id, r.action_plan) -> External
-      }
-    }
-
-    on s: SecurityAssessment from SecurityAgent {
-      require !closed && needs_security
-      security_checked = true
+  on r: TriageReport from TriageAgent {
+    require !closed && !needs_security
+    if r.suspected_exploit {
+      needs_security = true
+      emit TriageReport(alert_id, r.service, true, r.action_plan) -> SecurityAgent
+    } else {
       closed = true
       append IncidentAuditLog(alert_id)
-      emit IncidentClosed(alert_id, s.mitigation) -> External
+      emit IncidentClosed(alert_id, r.action_plan) -> External
     }
   }
 
-  policy MemoryFirewalls {
-    deny classification(Restricted) ~> external
+  on s: SecurityAssessment from SecurityAgent {
+    require !closed && needs_security
+    security_checked = true
+    closed = true
+    append IncidentAuditLog(alert_id)
+    emit IncidentClosed(alert_id, s.mitigation) -> External
   }
+}
 
-  verify CompartmentProof {
-    bounds { Id: {"INC1"} MaxMailboxes: {5} MaxAgentSteps: {3} }
-    world_emit Monitoring : AlertEvent -> IncidentGateActor
+policy MemoryFirewalls {
+  deny classification(Restricted) ~> external
+}
 
-    invariant SuspectedExploitAlwaysCheckedBySecurity:
-      always forall g in IncidentGateActor:
-        (g.closed && g.needs_security) implies g.security_checked
-  }
+verify CompartmentProof {
+  bounds { Id: {"INC1"} max_mailboxes: 5 max_agent_steps: 3 }
+  input Monitoring: AlertEvent -> IncidentGateActor
+
+  invariant SuspectedExploitAlwaysCheckedBySecurity:
+    forall g in IncidentGateActor:
+      (g.closed && g.needs_security) implies g.security_checked
 }

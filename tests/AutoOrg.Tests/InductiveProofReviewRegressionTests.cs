@@ -15,22 +15,21 @@ public sealed class InductiveProofReviewRegressionTests
     public void WitnessReplay_UsesTheSameSolverSelectedTunableOnEveryTurn()
     {
         var spec = AorgParser.Parse("""
-            org Tuning {
+            org Tuning
               msg Input(id: Id)
-              decision Level(enabled: Bool) -> Float by table(first) {
-                when !enabled => tunable(0.0, 0.0..0.1)
-                when true => tunable(0.0, 0.0..1.0)
+              decision Level(enabled: Bool) -> Float first {
+                !enabled => tunable(0.0, 0.0..0.1)
+                else => tunable(0.0, 0.0..1.0)
               }
-              actor A keyed_by(id: Id) {
+              actor A[id: Id] {
                 state { armed: Bool = false hit: Bool = false }
                 on m: Input from Env {
-                  let r = decide Level(true)
+                  let r = Level(true)
                   hit = armed && r > 0.5
                   armed = r > 0.5
                 }
               }
-              verify V { invariant Safe: always forall a in A: !a.hit }
-            }
+              verify V { invariant Safe: forall a in A: !a.hit }
             """);
         var result = Assert.Single(InductiveInvariantProver.Prove(spec, new() { BmcDepth = 2 }).Obligations);
         Assert.True(result.Status == InductionStatus.Violated, result.Detail);
@@ -48,7 +47,7 @@ public sealed class InductiveProofReviewRegressionTests
         Assert.All(result.Trace, step => Assert.Contains(step.Message, m => m.Name == "m.serial" && long.TryParse(m.Value, out _)));
         // With only one bounded tag, certification must still reject the unbounded violation.
         var narrow = AorgParser.Parse(ModelCheckerKernelTests.FilteredTags.Replace(
-            "bounds {", "bounds { AutoDomains: {false} tag: {\"one\"}"));
+            "bounds {", "bounds { auto_domains: false tag: {\"one\"}"));
         Assert.True(OrgModelChecker.Verify(narrow, narrow.Verifications.Single()).Passed);
         Assert.NotNull(ProofCertifier.Certify(narrow, "induction").FailedInduction);
     }
@@ -57,18 +56,17 @@ public sealed class InductiveProofReviewRegressionTests
     public void NumericStrings_ProduceConcreteWitnessesWithinTheRequestedLength()
     {
         var spec = AorgParser.Parse("""
-            org Numeric {
+            org Numeric
               msg Input(id: Id, x: Str)
-              actor A keyed_by(id: Id) {
+              actor A[id: Id] {
                 state { hit: Bool = false }
                 on m: Input from Env { hit = len(m.x) == 1 && m.x > 7 }
               }
               verify V {
-                bounds { AutoDomains: {false} x: {"0"} }
-                world_emit Env : Input -> A
-                invariant Safe: always forall a in A: !a.hit
+                bounds { auto_domains: false x: {"0"} }
+                input Env: Input -> A
+                invariant Safe: forall a in A: !a.hit
               }
-            }
             """);
         var result = Assert.Single(InductiveInvariantProver.Prove(spec).Obligations);
         Assert.Equal(InductionStatus.Violated, result.Status);
@@ -82,9 +80,9 @@ public sealed class InductiveProofReviewRegressionTests
     public void StringLengths_AreConsistentAcrossCallsAndLiteralEquality()
     {
         var spec = AorgParser.Parse("""
-            org Lengths {
+            org Lengths
               msg Input(id: Id, text: Str)
-              actor A keyed_by(id: Id) {
+              actor A[id: Id] {
                 state { hit: Bool = false }
                 on m: Input from Env {
                   hit = (m.text == "ok" && len(m.text) != 2) ||
@@ -93,8 +91,7 @@ public sealed class InductiveProofReviewRegressionTests
                         len(m.text) != size(m.text)
                 }
               }
-              verify V { invariant Safe: always forall a in A: !a.hit }
-            }
+              verify V { invariant Safe: forall a in A: !a.hit }
             """);
         var result = Assert.Single(InductiveInvariantProver.Prove(spec).Obligations);
         Assert.True(result.Holds, result.Detail);
@@ -104,10 +101,10 @@ public sealed class InductiveProofReviewRegressionTests
     public void WitnessReplay_UsesOnlyTheTakenExternBranchAndConcreteStrings()
     {
         var spec = AorgParser.Parse("""
-            org Concrete {
+            org Concrete
               msg Input(id: Id, text: Str)
-              extern fn read(x: Int) -> Int ensures result == x
-              actor A keyed_by(id: Id) {
+              extern read(x: Int) -> Int ensures result == x
+              actor A[id: Id] {
                 state { hit: Bool = false }
                 on m: Input from Env {
                   if len(m.text) == 3 {
@@ -119,8 +116,7 @@ public sealed class InductiveProofReviewRegressionTests
                   }
                 }
               }
-              verify V { invariant Safe: always forall a in A: !a.hit }
-            }
+              verify V { invariant Safe: forall a in A: !a.hit }
             """);
         var result = Assert.Single(InductiveInvariantProver.Prove(spec, new() { BmcDepth = 1 }).Obligations);
         Assert.Equal(InductionStatus.Violated, result.Status);
@@ -134,14 +130,13 @@ public sealed class InductiveProofReviewRegressionTests
     public void AbstractStringParsingWitness_IsNotReportedAsARealBug()
     {
         var spec = AorgParser.Parse("""
-            org Parsing {
+            org Parsing
               msg Input(id: Id, text: Str)
-              actor A keyed_by(id: Id) {
+              actor A[id: Id] {
                 state { hit: Bool = false }
                 on m: Input from Env { hit = len(m.text) == 1 && m.text > 100 }
               }
-              verify V { invariant Safe: always forall a in A: !a.hit }
-            }
+              verify V { invariant Safe: forall a in A: !a.hit }
             """);
         var result = Assert.Single(InductiveInvariantProver.Prove(spec).Obligations);
         Assert.False(result.Holds);
@@ -154,10 +149,10 @@ public sealed class InductiveProofReviewRegressionTests
         {
             // `||` short-circuits: `m.n + 1` (which would overflow) is never evaluated when n == int.MaxValue.
             "short-circuit overflow", "D.NotMax", """
-            org ShortCircuit version "1.0.0" {
+            org ShortCircuit version "1.0.0"
               msg In(id: Id, n: Int)
               msg Out(v: Int)
-              actor A keyed_by(id: Id) {
+              actor A[id: Id] {
                 state { done: Bool = false }
                 on m: In from Ext {
                   require m.n == 2147483647 || m.n + 1 > 0
@@ -165,96 +160,91 @@ public sealed class InductiveProofReviewRegressionTests
                 }
               }
               domain D { actors: [A] exports: [Out] guarantee NotMax: forall o in Out: o.v != 2147483647 }
-            }
             """
         },
         {
-            // `table(first)` never evaluates later rows once an earlier row matches.
+            // `first` never evaluates later rows once an earlier row matches.
             "decision row overflow", "D.NotMax", """
-            org RowGuard version "1.0.0" {
+            org RowGuard version "1.0.0"
               msg In(id: Id, n: Int)
               msg Out(v: Int)
-              decision Next(x: Int) -> Int by table(first) {
-                when x == 2147483647 => 0
-                when true => x + 1
+              decision Next(x: Int) -> Int first {
+                x == 2147483647 => 0
+                else => x + 1
               }
-              actor A keyed_by(id: Id) {
+              actor A[id: Id] {
                 state { done: Bool = false }
                 on m: In from Ext {
-                  let r = decide Next(m.n)
+                  let r = Next(m.n)
                   emit Out(m.n) -> External
                 }
               }
               domain D { actors: [A] exports: [Out] guarantee NotMax: forall o in Out: o.v != 2147483647 }
-            }
             """
         },
         {
             // Decision arguments beyond the declared parameters are never evaluated.
             "extra decision argument", "D.NotMax", """
-            org ExtraArg version "1.0.0" {
+            org ExtraArg version "1.0.0"
               msg In(id: Id, n: Int)
               msg Out(v: Int)
-              decision Id1(x: Int) -> Int by table(first) {
-                when true => x
+              decision Id1(x: Int) -> Int first {
+                else => x
               }
-              actor A keyed_by(id: Id) {
+              actor A[id: Id] {
                 state { done: Bool = false }
                 on m: In from Ext {
-                  let r = decide Id1(m.n, m.n + 1)
+                  let r = Id1(m.n, m.n + 1)
                   emit Out(r) -> External
                 }
               }
               domain D { actors: [A] exports: [Out] guarantee NotMax: forall o in Out: o.v != 2147483647 }
-            }
             """
         },
         {
             // Math.Round(score, 6) moves large scores by far more than 1e-6.
             "utility rounding", "D.Exact", """
-            org BigScore version "1.0.0" {
+            org BigScore version "1.0.0"
               msg In(id: Id)
               msg Out(r: Float)
-              decision Score(a: Int) -> Float by utility {
+              decision Score(a: Int) -> Float utility {
                 maximize 9781603789786624.0 * linear(a, 0.0..1.0)
               }
-              actor A keyed_by(id: Id) {
+              actor A[id: Id] {
                 state { done: Bool = false }
                 on m: In from Ext {
-                  let r = decide Score(1)
+                  let r = Score(1)
                   emit Out(r) -> External
                 }
               }
               domain D { actors: [A] exports: [Out] guarantee Exact: forall o in Out: o.r == 9781603789786624.0 }
-            }
             """
         },
         {
             // A missing emit argument leaves the field absent (null) at runtime.
             "missing emit argument", "D.Typed", """
-            org MissingArg version "1.0.0" {
+            org MissingArg version "1.0.0"
               msg In(id: Id)
               msg Out(id: Id, ok: Bool)
-              actor A keyed_by(id: Id) {
+              actor A[id: Id] {
                 state { done: Bool = false }
                 on m: In from Ext { emit Out(m.id) -> External }
               }
               domain D { actors: [A] exports: [Out] guarantee Typed: forall o in Out: o.ok == true || o.ok == false }
-            }
             """
         },
         {
             // A string emitted into an Int field made the consumer's assumption vacuous (`is_empty` of an Int is false).
             "ill-typed emit makes assumption vacuous", "DC.AlwaysOk", """
-            org IllTyped version "1.0.0" {
+            org IllTyped version "1.0.0"
               msg Go(id: Id)
               msg Mid(id: Id, n: Int)
               msg Res(ok: Bool)
-              actor P keyed_by(id: Id) {
+              actor P[id: Id] {
                 state { done: Bool = false }
                 on g: Go from Ext { emit Mid(g.id, "") -> C }
               }
-              actor C keyed_by(id: Id) {
+              actor C[id: Id] {
                 state { done: Bool = false }
                 on m: Mid from P { emit Res(false) -> External }
               }
@@ -266,41 +256,39 @@ public sealed class InductiveProofReviewRegressionTests
                 assume Blank2: forall m in Mid: is_empty(m.n)
                 guarantee AlwaysOk: forall r in Res: r.ok
               }
-            }
             """
         },
         {
             // An actor named like a role can send ApprovalGranted with any payload.
             "role/actor name collision", "D.FromLead", """
-            org Collide version "1.0.0" {
+            org Collide version "1.0.0"
               msg Go(id: Id)
               msg ApprovalGranted(id: Id, role: Str, payload_hash: Hash)
               msg Out(role: Str)
-              role Lead { sla: 4h on_timeout -> expire }
-              actor Lead keyed_by(id: Id) {
+              role Lead sla 4h timeout expire
+              actor Lead[id: Id] {
                 state { done: Bool = false }
                 on g: Go from Ext { emit ApprovalGranted(g.id, "Intruder", "h") -> Gate }
               }
-              actor Gate keyed_by(id: Id) {
+              actor Gate[id: Id] {
                 state { done: Bool = false }
                 on a: ApprovalGranted from Lead { emit Out(a.role) -> External }
               }
               domain D { actors: [Gate] exports: [Out] guarantee FromLead: forall o in Out: o.role == "Lead" }
-            }
             """
         },
         {
             // Set-typed message fields are delivered as JSON lists, not sets.
             "set-typed payload field", "DC.HasX", """
-            org SetMat version "1.0.0" {
+            org SetMat version "1.0.0"
               msg Go(id: Id)
               msg Mid(id: Id, tags: Set<Str>)
               msg Out(id: Id, tags: Set<Str>)
-              actor P keyed_by(id: Id) {
+              actor P[id: Id] {
                 state { done: Bool = false }
                 on g: Go from Ext { emit Mid(g.id, {"a"}) -> C }
               }
-              actor C keyed_by(id: Id) {
+              actor C[id: Id] {
                 state { s: Set<Str> = {"x"} }
                 on m: Mid from P {
                   s = m.tags
@@ -309,21 +297,20 @@ public sealed class InductiveProofReviewRegressionTests
                 }
               }
               domain DC { actors: [C] exports: [Out] guarantee HasX: forall o in Out: "x" in o.tags }
-            }
             """
         },
         {
             // Conservative legacy case: allow the int.MinValue negation wrap even for delivered Floats.
             "float delivered as int", "DC.Positive", """
-            org FloatNeg version "1.0.0" {
+            org FloatNeg version "1.0.0"
               msg Go(id: Id)
               msg Mid(id: Id, v: Float)
               msg Out(v: Float)
-              actor P keyed_by(id: Id) {
+              actor P[id: Id] {
                 state { done: Bool = false }
                 on g: Go from Ext { emit Mid(g.id, 0.0 - 2147483648.0) -> C }
               }
-              actor C keyed_by(id: Id) {
+              actor C[id: Id] {
                 state { done: Bool = false }
                 on m: Mid from P {
                   require m.v < 0.0
@@ -331,110 +318,102 @@ public sealed class InductiveProofReviewRegressionTests
                 }
               }
               domain DC { actors: [C] exports: [Out] guarantee Positive: forall o in Out: o.v > 0.0 }
-            }
             """
         },
         {
             // Evaluating `o.v + 1` overflows (throws) at int.MaxValue, so the predicate does not hold there.
             "overflow inside a predicate", "D.Grows", """
-            org PredOverflow version "1.0.0" {
+            org PredOverflow version "1.0.0"
               msg In(id: Id, n: Int)
               msg Out(v: Int)
-              actor A keyed_by(id: Id) {
+              actor A[id: Id] {
                 state { done: Bool = false }
                 on m: In from Ext { emit Out(m.n) -> External }
               }
               domain D { actors: [A] exports: [Out] guarantee Grows: forall o in Out: o.v + 1 > o.v }
-            }
             """
         },
         {
             // Found by the differential fuzzer (with lazy-evaluation guards disabled): an overflow in the unevaluated
             // consequent of I1 must not make I1 (a hypothesis for I2) stronger than it is.
             "overflow in an unevaluated invariant consequent", "A.I2", """
-            org LazyInvariant version "1.0.0" {
+            org LazyInvariant version "1.0.0"
               msg In(id: Id)
-              actor A keyed_by(id: Id) {
+              actor A[id: Id] {
                 state { x: Int = 0 y: Int = 0 b: Bool = false s: Str = "A" tags: Set<Str> = {} }
                 on m: In from Ext { tags += s }
               }
               verify V {
-                invariant I1: always forall a in A: (max(a.x, a.y) == 2) implies ((size(a.tags) + 1) >= (51 - (0 - 2147483647 - 1)))
-                invariant I2: always forall a in A: ("A" in a.tags) implies a.b
+                invariant I1: forall a in A: (max(a.x, a.y) == 2) implies ((size(a.tags) + 1) >= (51 - (0 - 2147483647 - 1)))
+                invariant I2: forall a in A: ("A" in a.tags) implies a.b
               }
-            }
             """
         },
         {
             // I1: an actor listed under `agents:` counted as a covered sender, but its emits were never checked.
             "actor listed under agents:", "C.LastPos", """
-            org AgMix version "1.0.0" {
+            org AgMix version "1.0.0"
               msg Go(id: Id, v: Int)
               msg Mid(id: Id, v: Int)
-              actor P keyed_by(id: Id) {
+              actor P[id: Id] {
                 state { done: Bool = false }
                 on g: Go from Ext { emit Mid(g.id, g.v) -> C }
               }
-              actor C keyed_by(id: Id) {
+              actor C[id: Id] {
                 state { last: Int = 1 }
                 on m: Mid from P { last = m.v }
               }
               domain DP { agents: [P] exports: [Mid] guarantee Pos: forall o in Mid: o.v > 0 }
               domain DC { actors: [C] imports: [Mid] assume Pos2: forall m in Mid: m.v > 0 }
-              verify V { invariant LastPos: always forall c in C: c.last > 0 }
-            }
+              verify V { invariant LastPos: forall c in C: c.last > 0 }
             """
         },
         {
             // I1: an agent sharing an actor's name is a sender the domain vouches for; only the actor was checked.
             "actor/agent name collision", "C.LastPos", """
-            org Collide2 version "1.0.0" {
+            org Collide2 version "1.0.0"
               msg Go(id: Id, v: Int)
               msg Mid(id: Id, v: Int)
-              role Boss { sla: 4h on_timeout -> expire }
-              actor P keyed_by(id: Id) {
+              role Boss sla 4h timeout expire
+              actor P[id: Id] {
                 state { done: Bool = false }
                 on g: Go from Ext { emit Mid(g.id, 1) -> C }
               }
               agent P {
-                harness { model: tier("x"), max_turns: 2 }
-                tools: []
-                decisions: []
-                receives: [Go]
-                emits: [Mid -> C]
-                escalates_to: Boss
-                directive: "x"
+                model "x" turns 2
+                receives Go
+                emits Mid -> C
+                escalates Boss
+                "x"
               }
-              actor C keyed_by(id: Id) {
+              actor C[id: Id] {
                 state { last: Int = 1 }
                 on m: Mid from P { last = m.v }
               }
               domain DP { actors: [P] exports: [Mid] guarantee Pos: forall o in Mid: o.v > 0 }
               domain DC { actors: [C] imports: [Mid] assume Pos2: forall m in Mid: m.v > 0 }
-              verify V { invariant LastPos: always forall c in C: c.last > 0 }
-            }
+              verify V { invariant LastPos: forall c in C: c.last > 0 }
             """
         },
         {
             // I2: defaults are not coerced, so `n` starts as the double 1.5 although the step case assumed an Int.
             "default outside the declared type", "Acc.NotTwoAndHalf", """
-            org DefProbe version "1.0.0" {
+            org DefProbe version "1.0.0"
               msg Bump(id: Id)
-              actor Acc keyed_by(id: Id) {
+              actor Acc[id: Id] {
                 state { n: Int = 1.5 }
                 on p: Bump from Ext { n = n + 1 }
               }
-              verify V { invariant NotTwoAndHalf: always forall x in Acc: x.n != 2.5 }
-            }
+              verify V { invariant NotTwoAndHalf: forall x in Acc: x.n != 2.5 }
             """
         },
         {
             // I3: Double values are doubles at runtime, and `==` has a 1e-9 tolerance (not transitive).
             "Double equality is not transitive", "D.Same", """
-            org DoubleEq version "1.0.0" {
+            org DoubleEq version "1.0.0"
               msg Put(id: Id, v: Double, w: Double, u: Double)
               msg Out(a: Double, c: Double)
-              actor A keyed_by(id: Id) {
+              actor A[id: Id] {
                 state { done: Bool = false }
                 on p: Put from Ext {
                   require p.v == p.w && p.w == p.u
@@ -442,16 +421,15 @@ public sealed class InductiveProofReviewRegressionTests
                 }
               }
               domain D { actors: [A] exports: [Out] guarantee Same: forall o in Out: o.a == o.c }
-            }
             """
         },
         {
             // I3: Decimal values are decoded to doubles too.
             "Decimal equality is not transitive", "D.Same", """
-            org DecimalEq version "1.0.0" {
+            org DecimalEq version "1.0.0"
               msg Put(id: Id, v: Decimal, w: Decimal, u: Decimal)
               msg Out(a: Decimal, c: Decimal)
-              actor A keyed_by(id: Id) {
+              actor A[id: Id] {
                 state { done: Bool = false }
                 on p: Put from Ext {
                   require p.v == p.w && p.w == p.u
@@ -459,17 +437,16 @@ public sealed class InductiveProofReviewRegressionTests
                 }
               }
               domain D { actors: [A] exports: [Out] guarantee Same: forall o in Out: o.a == o.c }
-            }
             """
         },
         {
             // I3: Int64 values beyond the int range are longs that compare through doubles (2^53 + 1 == 2^53),
             // while their string forms differ.
             "Int64 compares through doubles", "D.Member", """
-            org LongEq version "1.0.0" {
+            org LongEq version "1.0.0"
               msg Put(id: Id, v: Int64, w: Int64)
               msg Out(ok: Bool)
-              actor A keyed_by(id: Id) {
+              actor A[id: Id] {
                 state { done: Bool = false }
                 on p: Put from Ext {
                   require p.v == p.w
@@ -477,32 +454,30 @@ public sealed class InductiveProofReviewRegressionTests
                 }
               }
               domain D { actors: [A] exports: [Out] guarantee Member: forall o in Out: o.ok }
-            }
             """
         },
         {
             // I4: two large amounts overflow to +∞, which the runtime refuses as a numeric operand.
             "double overflow to infinity", "Acc.NonNeg", """
-            org InfProbe version "1.0.0" {
+            org InfProbe version "1.0.0"
               msg Add(id: Id, amount: Float)
-              actor Acc keyed_by(id: Id) {
+              actor Acc[id: Id] {
                 state { total: Float = 0.0 }
                 on p: Add from Ext {
                   require p.amount >= 0.0
                   total = total + p.amount
                 }
               }
-              verify V { invariant NonNeg: always forall x in Acc: x.total >= 0.0 }
-            }
+              verify V { invariant NonNeg: forall x in Acc: x.total >= 0.0 }
             """
         },
         {
             // I4: an infinite emitted value makes the guarantee's evaluation fail.
             "infinite emitted value", "D.NonNeg", """
-            org InfEmit version "1.0.0" {
+            org InfEmit version "1.0.0"
               msg Add(id: Id, amount: Float)
               msg Out(v: Float)
-              actor A keyed_by(id: Id) {
+              actor A[id: Id] {
                 state { done: Bool = false }
                 on p: Add from Ext {
                   require p.amount >= 0.0
@@ -510,34 +485,31 @@ public sealed class InductiveProofReviewRegressionTests
                 }
               }
               domain D { actors: [A] exports: [Out] guarantee NonNeg: forall o in Out: o.v >= 0.0 }
-            }
             """
         },
         {
             // I4: a string that does not parse as a number fails numeric evaluation.
             "non-numeric string as a number", "Acc.Numeric", """
-            org StrNum version "1.0.0" {
+            org StrNum version "1.0.0"
               msg Rename(id: Id, name: Str)
-              actor Acc keyed_by(id: Id) {
+              actor Acc[id: Id] {
                 state { s: Str = "0" }
                 on p: Rename from Ext { s = p.name }
               }
-              verify V { invariant Numeric: always forall x in Acc: max(x.s, 1.0) >= 1.0 }
-            }
+              verify V { invariant Numeric: forall x in Acc: max(x.s, 1.0) >= 1.0 }
             """
         },
         {
             // I4: a Bool is never a numeric operand.
             "bool as a number", "D.Big", """
-            org BoolNum version "1.0.0" {
+            org BoolNum version "1.0.0"
               msg In(id: Id, flag: Bool)
               msg Out(f: Bool)
-              actor A keyed_by(id: Id) {
+              actor A[id: Id] {
                 state { done: Bool = false }
                 on m: In from Ext { emit Out(m.flag) -> External }
               }
               domain D { actors: [A] exports: [Out] guarantee Big: forall o in Out: max(o.f, 1.0) >= 1.0 }
-            }
             """
         },
     };
@@ -573,31 +545,24 @@ public sealed class InductiveProofReviewRegressionTests
     public void DomainMembersOfTheWrongKind_AndActorAgentNameCollisions_AreRejected()
     {
         const string src = """
-            org Members version "1.0.0" {
+            org Members version "1.0.0"
               msg Go(id: Id)
-              role Boss { sla: 4h on_timeout -> expire }
-              actor P keyed_by(id: Id) { state { done: Bool = false } on g: Go from Ext { done = true } }
-              actor Q keyed_by(id: Id) { state { done: Bool = false } on g: Go from Ext { done = true } }
+              role Boss sla 4h timeout expire
+              actor P[id: Id] { state { done: Bool = false } on g: Go from Ext { done = true } }
+              actor Q[id: Id] { state { done: Bool = false } on g: Go from Ext { done = true } }
               agent Q {
-                harness { model: tier("x"), max_turns: 2 }
-                tools: []
-                decisions: []
-                receives: [Go]
-                emits: []
-                escalates_to: Boss
-                directive: "x"
+                model "x" turns 2
+                receives Go
+                escalates Boss
+                "x"
               }
               agent W {
-                harness { model: tier("x"), max_turns: 2 }
-                tools: []
-                decisions: []
-                receives: [Go]
-                emits: []
-                escalates_to: Boss
-                directive: "x"
+                model "x" turns 2
+                receives Go
+                escalates Boss
+                "x"
               }
               domain D { actors: [W] agents: [P] }
-            }
             """;
         var diags = StaticAnalyzer.Analyze(AorgParser.Parse(src)).Where(d => d.Code == "AORG023").Select(d => d.Message).ToList();
         Assert.Contains(diags, m => m.Contains("'Q' is declared as both an actor and an agent", StringComparison.Ordinal));
@@ -609,24 +574,23 @@ public sealed class InductiveProofReviewRegressionTests
     public void BoxedIntOverflow_BeyondTheBound_CannotCertifyUnboundedSafety()
     {
         const string source = """
-            org Test version "1.0" {
+            org Test version "1.0"
               msg Ping(id: Id, b: Bool)
-              actor A keyed_by(id: Id) {
+              actor A[id: Id] {
                 state { f: Float = 2147483647 n: Int = 0 }
                 on p: Ping from Client { n = n + 1 }
               }
               verify V {
-                bounds { Id: {"K"} MaxWorldInputsPerKey: {1} }
-                world_emit Client : Ping -> A
-                invariant Safe: always forall a in A: a.f >= 0 && (a.n < 2 || a.f + 1 > 0)
+                bounds { Id: {"K"} max_world_inputs_per_key: 1 }
+                input Client: Ping -> A
+                invariant Safe: forall a in A: a.f >= 0 && (a.n < 2 || a.f + 1 > 0)
               }
               assurance Production { require unbounded safety }
-            }
             """;
         var spec = AorgParser.Parse(source);
         Assert.Empty(InductionFuzzFragment.OutsideReasons(spec));
         Assert.True(OrgModelChecker.Verify(spec, spec.Verifications.Single()).Passed);
-        var wider = AorgParser.Parse(source.Replace("MaxWorldInputsPerKey: {1}", "MaxWorldInputsPerKey: {2}"));
+        var wider = AorgParser.Parse(source.Replace("max_world_inputs_per_key: 1", "max_world_inputs_per_key: 2"));
         var failure = OrgModelChecker.Verify(wider, wider.Verifications.Single());
         Assert.False(failure.Passed);
         Assert.Contains("Safe", failure.ViolatedProperty);
@@ -655,14 +619,13 @@ public sealed class InductiveProofReviewRegressionTests
     public void ComputedIntDefaults_KeepCheckedArithmeticThroughNumericOperations(string type, string initial, string predicate)
     {
         var spec = AorgParser.Parse($$"""
-            org Numeric version "1.0" {
+            org Numeric version "1.0"
               msg Go(id: Id)
-              actor A keyed_by(id: Id) {
+              actor A[id: Id] {
                 state { f: {{type}} = {{initial}} done: Bool = false }
                 on g: Go from Client { done = true }
               }
-              verify V { invariant Safe: always forall a in A: !a.done || ({{predicate}}) }
-            }
+              verify V { invariant Safe: forall a in A: !a.done || ({{predicate}}) }
             """);
         var result = Assert.Single(InductiveInvariantProver.Prove(spec).Obligations);
         Assert.Equal(InductionStatus.Unsupported, result.Status);
@@ -673,14 +636,13 @@ public sealed class InductiveProofReviewRegressionTests
     public void BoxedIntRepresentation_CannotLeakIntoDoubleOnlyStateAcrossTurns()
     {
         var spec = AorgParser.Parse("""
-            org Copy version "1.0" {
+            org Copy version "1.0"
               msg Go(id: Id, copy: Bool)
-              actor A keyed_by(id: Id) {
+              actor A[id: Id] {
                 state { f: Double = 2147483647 g: Float = 0.0 }
                 on m: Go from Client { if m.copy { g = f } }
               }
-              verify V { invariant Safe: always forall a in A: a.g >= 0 && a.g + 1 > 0 }
-            }
+              verify V { invariant Safe: forall a in A: a.g >= 0 && a.g + 1 > 0 }
             """);
         var result = Assert.Single(InductiveInvariantProver.Prove(spec).Obligations);
         Assert.Equal(InductionStatus.Unsupported, result.Status);
@@ -691,19 +653,19 @@ public sealed class InductiveProofReviewRegressionTests
     public void MixedResults_ReachEffectPredicatesAndRawMessageContracts()
     {
         var spec = AorgParser.Parse("""
-            org Contracts version "1.0" {
+            org Contracts version "1.0"
               msg Go(id: Id, b: Bool)
               msg Mid(id: Id, n: Float)
               msg Out(n: Float)
-              tool Bank { effect: external_irreversible op pay(id: Id) -> Str }
-              decision Pick(f: Float, b: Bool) -> Float by table(first) {
-                when b => f
-                when true => 0.0
+              irreversible tool Bank { pay(id: Id) -> Str }
+              decision Pick(f: Float, b: Bool) -> Float first {
+                b => f
+                else => 0.0
               }
-              actor A keyed_by(id: Id) {
+              actor A[id: Id] {
                 state { f: Float = 2147483647 }
                 on m: Go from Client {
-                  let n = decide Pick(f, m.b)
+                  let n = Pick(f, m.b)
                   require n >= 0
                   call Bank.pay(id)
                   f = n
@@ -711,7 +673,7 @@ public sealed class InductiveProofReviewRegressionTests
                   emit Out(n) -> External
                 }
               }
-              actor B keyed_by(id: Id) {
+              actor B[id: Id] {
                 state { done: Bool = false }
                 on m: Mid from A { done = true }
               }
@@ -722,8 +684,7 @@ public sealed class InductiveProofReviewRegressionTests
                 guarantee Grows: forall o in Out: o.n + 1 > 0
               }
               domain DB { actors: [B] imports: [Mid] assume Safe: forall m in Mid: m.n + 1 > 0 }
-              verify V { effect SafePay: always on Bank.pay(id) from A: state.f + 1 > 0 }
-            }
+              verify V { effect Bank.pay from A { invariant SafePay: state.f + 1 > 0 } }
             """);
         var report = InductiveInvariantProver.Prove(spec);
         Assert.True(Assert.Single(report.Obligations, o => o.Subject == "DA.Nonneg").Holds);
@@ -739,14 +700,13 @@ public sealed class InductiveProofReviewRegressionTests
     public void IntRangeLongLiteral_DoesNotPruneACommittingHandlerAsIntOverflow()
     {
         var spec = AorgParser.Parse("""
-            org Literal version "1.0" {
+            org Literal version "1.0"
               msg Go(id: Id)
-              actor A keyed_by(id: Id) {
+              actor A[id: Id] {
                 state { done: Bool = false }
                 on m: Go from Client { done = true }
               }
-              verify V { invariant Idle: always forall a in A: !a.done }
-            }
+              verify V { invariant Idle: forall a in A: !a.done }
             """);
         var actor = spec.Actors.Single();
         var handler = actor.Handlers.Single();
@@ -762,9 +722,9 @@ public sealed class InductiveProofReviewRegressionTests
     {
         // The default is boxed as an int, but adding a delivered Float always promotes the result to double.
         const string src = """
-            org NumLits version "1.0.0" {
+            org NumLits version "1.0.0"
               msg Bump(id: Id, amount: Float)
-              actor Acc keyed_by(id: Id) {
+              actor Acc[id: Id] {
                 state { s: Str = "2.5" total: Float = 0 }
                 on p: Bump from Ext {
                   require p.amount >= 0.0 && p.amount <= 1.0
@@ -772,10 +732,9 @@ public sealed class InductiveProofReviewRegressionTests
                 }
               }
               verify V {
-                invariant Parsed: always forall x in Acc: x.s >= 2.5
-                invariant Bounded: always forall x in Acc: x.total >= 0.0 && x.total <= 100.0
+                invariant Parsed: forall x in Acc: x.s >= 2.5
+                invariant Bounded: forall x in Acc: x.total >= 0.0 && x.total <= 100.0
               }
-            }
             """;
         var report = InductiveInvariantProver.Prove(AorgParser.Parse(src));
         Assert.All(report.Obligations, o => Assert.True(o.Status == InductionStatus.Proved, $"{o.Subject}: {o.Status} {o.Detail}"));
@@ -786,15 +745,14 @@ public sealed class InductiveProofReviewRegressionTests
     public void SameNamedInvariantsInDifferentVerifyBlocks_AreAllChecked()
     {
         const string src = """
-            org DupInv version "1.0.0" {
+            org DupInv version "1.0.0"
               msg In(id: Id, n: Int)
-              actor A keyed_by(id: Id) {
+              actor A[id: Id] {
                 state { n: Int = 0 }
                 on m: In from Ext { n = m.n }
               }
-              verify V1 { invariant Inv: always forall a in A: a.n == a.n }
-              verify V2 { invariant Inv: always forall a in A: a.n >= 0 }
-            }
+              verify V1 { invariant Inv: forall a in A: a.n == a.n }
+              verify V2 { invariant Inv: forall a in A: a.n >= 0 }
             """;
         var report = InductiveInvariantProver.Prove(AorgParser.Parse(src));
         Assert.Equal(2, report.Obligations.Count);
@@ -807,10 +765,10 @@ public sealed class InductiveProofReviewRegressionTests
     {
         // The overflow in `m.n + 1` only matters where it is evaluated; here it is guarded and the turn commits.
         const string src = """
-            org Guarded version "1.0.0" {
+            org Guarded version "1.0.0"
               msg In(id: Id, n: Int)
               msg Out(v: Int)
-              actor A keyed_by(id: Id) {
+              actor A[id: Id] {
                 state { done: Bool = false }
                 on m: In from Ext {
                   require m.n < 2147483647 && m.n + 1 > 0
@@ -818,7 +776,6 @@ public sealed class InductiveProofReviewRegressionTests
                 }
               }
               domain D { actors: [A] exports: [Out] guarantee Positive: forall o in Out: o.v > 0 }
-            }
             """;
         var report = InductiveInvariantProver.Prove(AorgParser.Parse(src));
         Assert.Equal(InductionStatus.Proved, Assert.Single(report.Obligations).Status);
@@ -830,15 +787,14 @@ public sealed class InductiveProofReviewRegressionTests
         // Even when both sides of `==` are the same term, NaN/±∞ aborts ToDouble at runtime, so `o.a == o.c` must not
         // be proved without a finiteness guard.
         const string src = """
-            org ReflInf version "1.0.0" {
+            org ReflInf version "1.0.0"
               msg Put(id: Id, v: Float)
               msg Out(a: Float, c: Float)
-              actor A keyed_by(id: Id) {
+              actor A[id: Id] {
                 state { done: Bool = false }
                 on p: Put from Ext { emit Out(p.v, p.v) -> External }
               }
               domain D { actors: [A] exports: [Out] guarantee Refl: forall o in Out: o.a == o.c }
-            }
             """;
         var report = InductiveInvariantProver.Prove(AorgParser.Parse(src));
         // Not proved. The witness needs a non-finite payload, which replay never concretizes, so it is not a confirmed bug.
@@ -849,11 +805,11 @@ public sealed class InductiveProofReviewRegressionTests
     public void FloatEquality_SymmetryAndGuardedReflexivity_Prove()
     {
         const string src = """
-            org SymRefl version "1.0.0" {
+            org SymRefl version "1.0.0"
               msg Put(id: Id, v: Double, w: Double)
               msg OutSym(a: Double, b: Double)
               msg OutRefl(a: Double, b: Double)
-              actor A keyed_by(id: Id) {
+              actor A[id: Id] {
                 state { done: Bool = false }
                 on p: Put from Ext {
                   require p.v == p.w
@@ -867,7 +823,6 @@ public sealed class InductiveProofReviewRegressionTests
                 guarantee Sym: forall o in OutSym: o.a == o.b
                 guarantee Refl: forall o in OutRefl: o.a == o.b
               }
-            }
             """;
         var report = InductiveInvariantProver.Prove(AorgParser.Parse(src));
         Assert.Equal(2, report.Obligations.Count);

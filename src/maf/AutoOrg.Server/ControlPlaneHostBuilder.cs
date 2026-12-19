@@ -1515,7 +1515,7 @@ public static class ControlPlaneHostBuilder
             var activeSpec = m.Engine.ActiveBundle.Spec;
             var taskDecl = activeSpec.RoleTaskDecls.FirstOrDefault(t => t.Name == pendingUi.TaskName);
             if (taskDecl is null)
-                return Results.Json(new { resolved = false, error = $"Unknown role_task '{pendingUi.TaskName}'." }, statusCode: 400);
+                return Results.Json(new { resolved = false, error = $"Unknown task '{pendingUi.TaskName}'." }, statusCode: 400);
             if (!RoleTaskCodec.TryValidateResponse(activeSpec, taskDecl, rawResponse, out var validated, out var verr))
                 return Results.Json(new { resolved = false, error = verr }, statusCode: 400);
             var respSha = RoleTaskCodec.ComputeResponseSha256(taskDecl, validated);

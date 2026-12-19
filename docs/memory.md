@@ -1,6 +1,6 @@
 ---
 title: Memory & Concrete Bindings
-description: Private agent memory, shared memory_group compartments, propose quarantine, and concrete storage bindings.
+description: Private agent memory, shared group compartments, propose quarantine, and concrete storage bindings.
 ---
 
 # Memory scopes and concrete bindings
@@ -21,7 +21,7 @@ Real organizations do not dump every agent into one flat vector database. `auto-
 
 ### Opt-in graph backend capabilities
 
-Not every `graph` backend supports every advanced operation. Backends opt into graph capabilities independently via interface / `Protocol` implementation, and the agent runtime exposes each graph tool **only** when both the concrete backend opts in and the agent's `memory_group` ACL permits it:
+Not every `graph` backend supports every advanced operation. Backends opt into graph capabilities independently via interface / `Protocol` implementation, and the agent runtime exposes each graph tool **only** when both the concrete backend opts in and the agent's `group` ACL permits it:
 
 | Capability (`.NET` / `Python`) | Required ACL | Agent tools exposed |
 | :--- | :---: | :--- |
@@ -47,7 +47,7 @@ Cloud initialization/deletion suppresses only expected already-exists/not-found 
 
 1. **`private_memory { ... }` (agent-isolated).**
    Declared inside an `agent` block and bound via `[memories."AgentName.store_name"]`. The runtime exposes it to that agent as `private_write_<store>` and injects it into the agent's context. `ScopedMemoryBroker` isolates every store so cross-agent reads or writes raise `OrgSecurityViolationException` (.NET) or `OrgSecurityViolationError` (Python).
-2. **Overlapping `memory_group` compartments.**
+2. **Overlapping `group` compartments.**
    Groups shared `memory` stores with per-store capabilities (`read`, `write`, `append`, `propose`, `curate`), optionally narrowed per agent (`OpsShared(read)`). Calls with `propose` write to a staging quarantine that stays invisible to `read` and `query` consumers until explicitly curated, stopping hallucinated lessons from poisoning shared memory.
 3. **Confidentiality taint walls (`classification: Restricted`).**
    `policy { deny classification(Restricted) ~> external }` statically blocks any agent that reads `Restricted` memory from emitting directly to `External`.
@@ -108,7 +108,7 @@ node_kind = "claim"                                # optional; defaults to "clai
 backend = "json_kv"
 path = "../data/private/TriageAgent-notes.json"
 
-# Optional: persist conversation threads for agents declaring `thread_by(<field>)`
+# Optional: persist conversation threads for agents such as `agent Chat[session_id]`
 [threads]
 backend = "json_dir"
 path = "../data/threads"
@@ -129,7 +129,7 @@ strategy = "none"
 Every runtime maps `[threads.compaction]` (and per-agent `[agents.<Name>.compaction]`) to its native mechanism:
 - **Foundry (MAF).** `CompactingChatClient` wraps both Chat Completions and Responses clients with SHA-256 prefix summary caching and tool-pair boundary safety (with an optional `engine.ThreadCompactor = ...` escape hatch).
 - **GitHub Copilot SDK (MAF).** Maps directly to `SessionConfig.InfiniteSessions` (`Enabled`, `BackgroundCompactionThreshold`, `BufferExhaustionThreshold`).
-- **LangGraph (Python).** Compacts `thread_by(...)` history before and after turns (with an optional `compactor=...` escape hatch). For `provider = "deepagents"` with `strategy = "summarize"`, it attaches Deep Agents' native `SummarizationMiddleware`.
+- **LangGraph (Python).** Compacts conversation history before and after turns (with an optional `compactor=...` escape hatch). For `provider = "deepagents"` with `strategy = "summarize"`, it attaches Deep Agents' native `SummarizationMiddleware`.
 
 ## 4. Try the runnable example
 

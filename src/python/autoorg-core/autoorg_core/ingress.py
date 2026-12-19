@@ -91,7 +91,7 @@ def ingress_canonical_bytes(
 
 def validate_external_ingress(ir: dict[str, Any], sender: str | None, msg_type: str | None) -> str | None:
     """Mirrors .NET `ExternalIngressGuard.Validate`; returns an error when an external caller tries to
-    submit a reserved timer/reminder/timeout envelope, a declared `role_task`, or impersonate an internal principal."""
+    submit a reserved timer/reminder/timeout envelope, a declared `task`, or impersonate an internal principal."""
     if sender in (TIMER_SENDER, REMINDER_SENDER, ROLE_TASK_TIMEOUT_SENDER) or (
         msg_type is not None
         and msg_type.startswith((timer_msg_type(""), reminder_msg_type(""), role_task_timeout_msg_type("")))
@@ -519,7 +519,7 @@ class WebhookRoleTaskBroker:
                 return False, f"Role task schema for '{req.get('task')}' is unavailable; configure WebhookRoleTaskBroker with the active OrgIR.", False
             tdecl = next((t for t in (self._ir.get("roleTasks") or []) if t["name"] == req.get("task")), None)
             if tdecl is None:
-                return False, f"Unknown role_task '{req.get('task')}'.", False
+                return False, f"Unknown task '{req.get('task')}'.", False
             vok, coerced, verr = validate_role_task_response(self._ir, tdecl, raw_resp)
             if not vok:
                 return False, verr, False
@@ -610,7 +610,7 @@ class OrgHttpIngressServer:
     """
     Zero-dependency HTTP/Webhook ingress + signed human approval server for `AutoOrgLangGraphEngine`:
       - `GET  /health`
-      - `POST /ingress/{actor}/{msg_type}` (blocks internal principal/timer/reminder spoofing & reserved `role_task` responses; verifies timestamped canonical HMAC)
+      - `POST /ingress/{actor}/{msg_type}` (blocks internal principal/timer/reminder spoofing & reserved `task` responses; verifies timestamped canonical HMAC)
       - `GET  /approvals/pending`
       - `POST /approvals/{correlation_id}/decide` (fails closed without `approval_verifier`, handles multi-stage interrupts)
 

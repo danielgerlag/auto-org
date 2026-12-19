@@ -584,7 +584,7 @@ public static partial class InductiveInvariantProver
         }
 
         /// <summary>
-        /// Declared `role_task` responses from role principals are materialized by the runtime (RoleTaskCodec)
+        /// Declared `task` responses from role principals are materialized by the runtime (RoleTaskCodec)
         /// with the key field, `role`, `principal`, `hash`, and all typed response fields.
         /// </summary>
         private bool IsRoleTaskResponse(ActorHandler h, bool requireAllRoles)
@@ -2286,7 +2286,7 @@ public static partial class InductiveInvariantProver
             sb.AppendLine("    suggested lemmas (solver-checked):");
             int n = 1;
             foreach (var l in o.SuggestedLemmas)
-                sb.AppendLine($"      invariant {o.Subject.Split('.').Last()}_Lemma{n++}: always {l}");
+                sb.AppendLine($"      invariant {o.Subject.Split('.').Last()}_Lemma{n++}: {l}");
         }
         return sb.ToString();
     }

@@ -25,11 +25,11 @@ public sealed class RoleSlaTimeoutTests
     private static readonly string RejectedSha = RoleTaskCodec.ComputeResponseSha256(ApproveDecl, new Dictionary<string, object?> { ["approved"] = false });
 
     private const string DefaultRejectSpec = """
-        org SlaRejectOrg version "1.0.0" {
+        org SlaRejectOrg version "1.0.0"
           msg Ping(run_id: Id)
-          role_task Approve() { prompt: "Approve?" response { approved: Bool } authorizes when approved }
-          role TimeoutDesk { sla: 2s on_timeout -> expire }
-          actor TimeoutProbe keyed_by(run_id: Id) {
+          task Approve() { prompt "Approve?" response { approved: Bool } authorizes when approved }
+          role TimeoutDesk sla 2s timeout expire
+          actor TimeoutProbe[run_id: Id] {
             state { asked: Bool = false granted: Bool = false approvals: Set<Role> = {} }
             on p: Ping from Client {
               require !asked
@@ -42,16 +42,15 @@ public sealed class RoleSlaTimeoutTests
               granted = true
             }
           }
-        }
         """;
 
     private const string EscalateSpec = """
-        org SlaEscalateOrg version "1.0.0" {
+        org SlaEscalateOrg version "1.0.0"
           msg Claim(claim_id: Id)
-          role_task Approve() { prompt: "Approve?" response { approved: Bool } authorizes when approved }
-          role PrimaryDesk { sla: 2s on_timeout -> escalate(BackupDesk) }
-          role BackupDesk  { sla: 30s on_timeout -> expire }
-          actor Gate keyed_by(claim_id: Id) {
+          task Approve() { prompt "Approve?" response { approved: Bool } authorizes when approved }
+          role PrimaryDesk sla 2s timeout escalate(BackupDesk)
+          role BackupDesk sla 30s timeout expire
+          actor Gate[claim_id: Id] {
             state {
               asked: Bool = false
               granted: Bool = false
@@ -68,7 +67,6 @@ public sealed class RoleSlaTimeoutTests
               granted = true
             }
           }
-        }
         """;
 
     [Theory]

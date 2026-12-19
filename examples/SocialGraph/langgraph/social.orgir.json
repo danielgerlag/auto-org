@@ -13,7 +13,7 @@
       "BoundedChatterStorm",
       "NeverTalksToSelf"
     ],
-    "verifierVersion": "aorg-verify/0.1.0-preview.5\u002B89db21e27e9c877aee6432b241f296cf4030d65a\u002Bbfs",
+    "verifierVersion": "aorg-verify/0.1.0-preview.5\u002B29b9fd91ee4cc78f2dc142ab00f05e373b6a21d4\u002Bbfs",
     "certificate": {
       "schema": "https://auto-org.dev/proof-certificate/v1",
       "orgName": "SocialGraph",
@@ -28,8 +28,8 @@
       "passed": true,
       "verifier": {
         "tool": "aorg-verify",
-        "version": "0.1.0-preview.5\u002B89db21e27e9c877aee6432b241f296cf4030d65a",
-        "assemblySha256": "0e37feb8d962866c5eef43665765be3c9fd98609e53fd06354937a13fc08a296"
+        "version": "0.1.0-preview.5\u002B29b9fd91ee4cc78f2dc142ab00f05e373b6a21d4",
+        "assemblySha256": "d37f680bd146501121f73c4c261cc75dc2bbb3247513195f4fa89cb7bb21f8af"
       },
       "bounds": [
         {
@@ -76,7 +76,7 @@
             "partial-order: steps of different \u0060event_id\u0060 correlation keys that commute are not interleaved in every order"
           ],
           "limitsHit": [
-            "World inputs were limited to 2 per key for \u0060world_emit User : UserPrompt -\u003E SocialRouterActor\u0060; raise \u0060MaxWorldInputsPerKey\u0060 to explore longer input sequences.",
+            "World inputs were limited to 2 per key for \u0060input User: UserPrompt -\u003E SocialRouterActor\u0060; raise \u0060max_world_inputs_per_key\u0060 to explore longer input sequences.",
             "Agent activations were limited to 1 emits each; raise \u0060MaxAgentEmitsPerActivation\u0060 (runtime limit: the agent\u0027s max_turns) to explore longer emit sequences."
           ],
           "actorKeyCounts": {
@@ -87,6 +87,7 @@
             "MaxMailboxes": "5",
             "MaxAgentSteps": "4",
             "MaxRepeatTicks": "2",
+            "MaxSuspendedTurns": "4",
             "MaxWorldInputsPerKey": "2",
             "MaxAgentEmitsPerActivation": "1",
             "AgentKeyPinning": "True",
@@ -168,7 +169,67 @@
           "fuzzValidatedFragment": null
         }
       ],
-      "issuedAt": "2026-12-17T17:44:35.7853500\u002B00:00"
+      "issuedAt": "2026-12-19T18:23:11.6354395\u002B00:00",
+      "runtime": {
+        "suite": "https://auto-org.dev/kernel-conformance/v1",
+        "kernel": "aorg-step-kernel",
+        "vectorsSha256": "f327d86821e0e8ec8682e96c12ad3c3beb886b4ad0e6bae21e6c24a1ae355bd5",
+        "vectors": [
+          {
+            "name": "SocialRouterActor_on_UserPrompt",
+            "actorName": "SocialRouterActor",
+            "entityKey": "CONF-1",
+            "envelope": {
+              "correlationId": "CONF-1",
+              "envelopeId": "conf_SocialRouterActor_UserPrompt_1",
+              "msgType": "UserPrompt",
+              "payload": {
+                "event_id": "CONF-1",
+                "target_agent": "sample",
+                "text": "sample"
+              },
+              "sender": "User",
+              "target": "SocialRouterActor"
+            },
+            "mockJudgeResult": null,
+            "expectedOutcome": "contract_violation",
+            "expectedFields": {
+              "hops": 0,
+              "last_listener": "",
+              "last_speaker": "",
+              "started": false
+            },
+            "expectedIrreversibleIdempotencyKeys": []
+          },
+          {
+            "name": "SocialRouterActor_on_AgentReply",
+            "actorName": "SocialRouterActor",
+            "entityKey": "CONF-1",
+            "envelope": {
+              "correlationId": "CONF-1",
+              "envelopeId": "conf_SocialRouterActor_AgentReply_1",
+              "msgType": "AgentReply",
+              "payload": {
+                "event_id": "CONF-1",
+                "ping_friend": "sample",
+                "speaker": "sample",
+                "text": "sample"
+              },
+              "sender": "Alice",
+              "target": "SocialRouterActor"
+            },
+            "mockJudgeResult": null,
+            "expectedOutcome": "guard_blocked",
+            "expectedFields": {
+              "hops": 0,
+              "last_listener": "",
+              "last_speaker": "",
+              "started": false
+            },
+            "expectedIrreversibleIdempotencyKeys": []
+          }
+        ]
+      }
     }
   },
   "ir": {
@@ -1350,5 +1411,5 @@
     "migrateDecls": null,
     "roleTasks": null
   },
-  "rawSource": "// ============================================================================\n// SocialGraph (social.aorg) \u2014 Autonomous Social Graph of 4 Persona Agents\n//   \u2022 Alice (Inventor), Bob (Skeptical Engineer), Cara (Storyteller), Dan (Philosopher)\n//   \u2022 User can talk to ANY agent \u2014 then watch them randomly chat across the social graph!\n//   \u2022 Each agent has its own isolated \u0060private_memory\u0060 diary \u002B persistent \u0060thread_by(thread_id)\u0060\n//   \u2022 Deterministic \u0060SocialRouterActor\u0060 proves chatter ALWAYS terminates (\u0060hops \u003C= 4\u0060)\n//     and an agent NEVER talks to itself (\u0060last_speaker != last_listener\u0060).\n// ============================================================================\n\norg SocialGraph version \u00220.1.0\u0022 {\n  msg UserPrompt(event_id: Id, target_agent: Str, text: Str)\n  msg TurnPrompt(event_id: Id, thread_id: Str, from_name: Str, text: Str, hop: Int)\n  msg AgentReply(event_id: Id, speaker: Str, text: Str, ping_friend: Str)\n  msg ChatterPosted(event_id: Id, speaker: Str, listener: Str, text: Str, hop: Int)\n\n  // Host social-graph random neighbor picker with runtime-checked \u0060ensures\u0060!\n  extern fn pick_next_friend(speaker: Str, preferred: Str) -\u003E Str\n    ensures result != speaker \u0026\u0026 (result == \u0022Alice\u0022 || result == \u0022Bob\u0022 || result == \u0022Cara\u0022 || result == \u0022Dan\u0022)\n\n  memory TownSquare : semantic { classification: Internal }\n  memory ChatterLog : log      { classification: Internal }\n\n  memory_group VillageSquare {\n    TownSquare: read | write\n  }\n\n  memory_group RouterAudit {\n    ChatterLog: read | append\n  }\n\n  role Moderator {\n    sla: 24h on_timeout -\u003E expire\n  }\n\n  agent Alice thread_by(thread_id) {\n    harness { model: tier(\u0022village-llm\u0022), max_turns: 4 }\n    private_memory { diary: kv }\n    memory_groups: [VillageSquare]\n    tools: []\n    decisions: []\n    receives: [TurnPrompt]\n    emits: [AgentReply -\u003E SocialRouterActor]\n    escalates_to: Moderator\n    directive: \u0022\u0022\u0022\n      You are Alice, an optimistic, imaginative inventor in a small social circle with Bob (skeptical engineer), Cara (witty storyteller), and Dan (calm philosopher).\n      Keep replies lively, natural, and short (1\u20132 sentences).\n      Optionally jot a quick personal thought in \u0060private_write_diary\u0060 or share a highlight to \u0060TownSquare\u0060.\n      Always finish by calling \u0060emit_AgentReply_to_SocialRouterActor\u0060 with speaker=\u0027Alice\u0027, your short reply in \u0060text\u0060, and \u0060ping_friend\u0060 set to whoever you\u0027d like to hear from next (\u0027Bob\u0027, \u0027Cara\u0027, \u0027Dan\u0027, or \u0027\u0027 for random).\n    \u0022\u0022\u0022\n  }\n\n  agent Bob thread_by(thread_id) {\n    harness { model: tier(\u0022village-llm\u0022), max_turns: 4 }\n    private_memory { diary: kv }\n    memory_groups: [VillageSquare]\n    tools: []\n    decisions: []\n    receives: [TurnPrompt]\n    emits: [AgentReply -\u003E SocialRouterActor]\n    escalates_to: Moderator\n    directive: \u0022\u0022\u0022\n      You are Bob, a dryly humorous, skeptical systems engineer in a small social circle with Alice (optimistic inventor), Cara (witty storyteller), and Dan (calm philosopher).\n      Keep replies grounded, playful, and short (1\u20132 sentences).\n      Optionally jot a quick personal impression in \u0060private_write_diary\u0060.\n      Always finish by calling \u0060emit_AgentReply_to_SocialRouterActor\u0060 with speaker=\u0027Bob\u0027, your short reply in \u0060text\u0060, and \u0060ping_friend\u0060 set to whoever you\u0027d like to hear from next (\u0027Alice\u0027, \u0027Cara\u0027, \u0027Dan\u0027, or \u0027\u0027 for random).\n    \u0022\u0022\u0022\n  }\n\n  agent Cara thread_by(thread_id) {\n    harness { model: tier(\u0022village-llm\u0022), max_turns: 4 }\n    private_memory { diary: kv }\n    memory_groups: [VillageSquare]\n    tools: []\n    decisions: []\n    receives: [TurnPrompt]\n    emits: [AgentReply -\u003E SocialRouterActor]\n    escalates_to: Moderator\n    directive: \u0022\u0022\u0022\n      You are Cara, an energetic storyteller and friendly village gossip in a small social circle with Alice (inventor), Bob (skeptical engineer), and Dan (philosopher).\n      Keep replies expressive, curious, and short (1\u20132 sentences).\n      Optionally jot a quick personal note in \u0060private_write_diary\u0060 or post gossip to \u0060TownSquare\u0060.\n      Always finish by calling \u0060emit_AgentReply_to_SocialRouterActor\u0060 with speaker=\u0027Cara\u0027, your short reply in \u0060text\u0060, and \u0060ping_friend\u0060 set to whoever you\u0027d like to hear from next (\u0027Alice\u0027, \u0027Bob\u0027, \u0027Dan\u0027, or \u0027\u0027 for random).\n    \u0022\u0022\u0022\n  }\n\n  agent Dan thread_by(thread_id) {\n    harness { model: tier(\u0022village-llm\u0022), max_turns: 4 }\n    private_memory { diary: kv }\n    memory_groups: [VillageSquare]\n    tools: []\n    decisions: []\n    receives: [TurnPrompt]\n    emits: [AgentReply -\u003E SocialRouterActor]\n    escalates_to: Moderator\n    directive: \u0022\u0022\u0022\n      You are Dan, a thoughtful, warm philosopher-mediator in a small social circle with Alice (inventor), Bob (skeptical engineer), and Cara (storyteller).\n      Keep replies insightful, witty, and short (1\u20132 sentences).\n      Optionally jot a quick reflection in \u0060private_write_diary\u0060.\n      Always finish by calling \u0060emit_AgentReply_to_SocialRouterActor\u0060 with speaker=\u0027Dan\u0027, your short reply in \u0060text\u0060, and \u0060ping_friend\u0060 set to whoever you\u0027d like to hear from next (\u0027Alice\u0027, \u0027Bob\u0027, \u0027Cara\u0027, or \u0027\u0027 for random).\n    \u0022\u0022\u0022\n  }\n\n  // Deterministic router enforcing bounded social chatter (\u0060hops \u003C= 4\u0060) \u0026 no self-talk!\n  actor SocialRouterActor keyed_by(event_id: Id) {\n    memory_groups: [RouterAudit]\n    state {\n      started: Bool = false\n      hops: Int = 0\n      last_speaker: Str = \u0022\u0022\n      last_listener: Str = \u0022\u0022\n    }\n\n    on p: UserPrompt from User {\n      require !started\n      started = true\n      let starter = extern pick_next_friend(\u0022User\u0022, p.target_agent)\n      emit ChatterPosted(event_id, \u0022User\u0022, starter, p.text, 0) -\u003E External\n      if starter == \u0022Alice\u0022 {\n        emit TurnPrompt(event_id, \u0022Alice\u0022, \u0022User\u0022, p.text, 0) -\u003E Alice\n      } else if starter == \u0022Bob\u0022 {\n        emit TurnPrompt(event_id, \u0022Bob\u0022, \u0022User\u0022, p.text, 0) -\u003E Bob\n      } else if starter == \u0022Cara\u0022 {\n        emit TurnPrompt(event_id, \u0022Cara\u0022, \u0022User\u0022, p.text, 0) -\u003E Cara\n      } else {\n        emit TurnPrompt(event_id, \u0022Dan\u0022, \u0022User\u0022, p.text, 0) -\u003E Dan\n      }\n    }\n\n    on r: AgentReply from Alice | Bob | Cara | Dan {\n      require started \u0026\u0026 hops \u003C 4\n      let next_friend = extern pick_next_friend(r.speaker, r.ping_friend)\n      hops = hops \u002B 1\n      last_speaker = r.speaker\n      last_listener = next_friend\n      append ChatterLog(r.speaker)\n      emit ChatterPosted(event_id, r.speaker, next_friend, r.text, hops) -\u003E External\n      if hops \u003C 4 {\n        if next_friend == \u0022Alice\u0022 {\n          emit TurnPrompt(event_id, \u0022Alice\u0022, r.speaker, r.text, hops) -\u003E Alice\n        } else if next_friend == \u0022Bob\u0022 {\n          emit TurnPrompt(event_id, \u0022Bob\u0022, r.speaker, r.text, hops) -\u003E Bob\n        } else if next_friend == \u0022Cara\u0022 {\n          emit TurnPrompt(event_id, \u0022Cara\u0022, r.speaker, r.text, hops) -\u003E Cara\n        } else {\n          emit TurnPrompt(event_id, \u0022Dan\u0022, r.speaker, r.text, hops) -\u003E Dan\n        }\n      }\n    }\n  }\n\n  verify SocialGraphGuarantees {\n    bounds {\n      Id: {\u0022E1\u0022}\n      pick_next_friend: {\u0022Alice\u0022, \u0022Bob\u0022, \u0022Cara\u0022, \u0022Dan\u0022}\n      MaxMailboxes: {5}\n      MaxAgentSteps: {4}\n      // Scope bound: each agent activation is modeled as emitting one reply (runtime agents may emit more).\n      MaxAgentEmitsPerActivation: {1}\n    }\n    world_emit User : UserPrompt -\u003E SocialRouterActor\n\n    invariant BoundedChatterStorm:\n      always forall s in SocialRouterActor: s.hops \u003C= 4\n\n    invariant NeverTalksToSelf:\n      always forall s in SocialRouterActor:\n        (s.hops \u003E 0) implies (s.last_speaker != s.last_listener)\n  }\n}\n"
+  "rawSource": "// ============================================================================\r\n// SocialGraph (social.aorg) \u2014 Autonomous Social Graph of 4 Persona Agents\r\n//   \u2022 Alice (Inventor), Bob (Skeptical Engineer), Cara (Storyteller), Dan (Philosopher)\r\n//   \u2022 User can talk to ANY agent \u2014 then watch them randomly chat across the social graph!\r\n//   \u2022 Each agent has its own isolated \u0060private_memory\u0060 diary \u002B persistent thread keyed by \u0060thread_id\u0060\r\n//   \u2022 Deterministic \u0060SocialRouterActor\u0060 proves chatter ALWAYS terminates (\u0060hops \u003C= 4\u0060)\r\n//     and an agent NEVER talks to itself (\u0060last_speaker != last_listener\u0060).\r\n// ============================================================================\r\n\r\norg SocialGraph version \u00220.1.0\u0022\r\n\r\nmsg UserPrompt(event_id: Id, target_agent: Str, text: Str)\r\nmsg TurnPrompt(event_id: Id, thread_id: Str, from_name: Str, text: Str, hop: Int)\r\nmsg AgentReply(event_id: Id, speaker: Str, text: Str, ping_friend: Str)\r\nmsg ChatterPosted(event_id: Id, speaker: Str, listener: Str, text: Str, hop: Int)\r\n\r\n// Host social-graph random neighbor picker with runtime-checked \u0060ensures\u0060!\r\nextern pick_next_friend(speaker: Str, preferred: Str) -\u003E Str\r\n  ensures result != speaker \u0026\u0026 (result == \u0022Alice\u0022 || result == \u0022Bob\u0022 || result == \u0022Cara\u0022 || result == \u0022Dan\u0022)\r\n\r\nmemory TownSquare: semantic Internal\r\nmemory ChatterLog: log Internal\r\n\r\ngroup VillageSquare {\r\n  TownSquare: read | write\r\n}\r\n\r\ngroup RouterAudit {\r\n  ChatterLog: read | append\r\n}\r\n\r\nrole Moderator sla 24h timeout expire\r\n\r\nagent Alice[thread_id] {\r\n  model \u0022village-llm\u0022 turns 4\r\n  private_memory { diary: kv }\r\n  memory VillageSquare\r\n  receives TurnPrompt\r\n  emits AgentReply -\u003E SocialRouterActor\r\n  escalates Moderator\r\n\r\n    \u0022\u0022\u0022\r\n      You are Alice, an optimistic, imaginative inventor in a small social circle with Bob (skeptical engineer), Cara (witty storyteller), and Dan (calm philosopher).\r\n      Keep replies lively, natural, and short (1\u20132 sentences).\r\n      Optionally jot a quick personal thought in \u0060private_write_diary\u0060 or share a highlight to \u0060TownSquare\u0060.\r\n      Always finish by calling \u0060emit_AgentReply_to_SocialRouterActor\u0060 with speaker=\u0027Alice\u0027, your short reply in \u0060text\u0060, and \u0060ping_friend\u0060 set to whoever you\u0027d like to hear from next (\u0027Bob\u0027, \u0027Cara\u0027, \u0027Dan\u0027, or \u0027\u0027 for random).\r\n    \u0022\u0022\u0022\r\n}\r\n\r\nagent Bob[thread_id] {\r\n  model \u0022village-llm\u0022 turns 4\r\n  private_memory { diary: kv }\r\n  memory VillageSquare\r\n  receives TurnPrompt\r\n  emits AgentReply -\u003E SocialRouterActor\r\n  escalates Moderator\r\n\r\n    \u0022\u0022\u0022\r\n      You are Bob, a dryly humorous, skeptical systems engineer in a small social circle with Alice (optimistic inventor), Cara (witty storyteller), and Dan (calm philosopher).\r\n      Keep replies grounded, playful, and short (1\u20132 sentences).\r\n      Optionally jot a quick personal impression in \u0060private_write_diary\u0060.\r\n      Always finish by calling \u0060emit_AgentReply_to_SocialRouterActor\u0060 with speaker=\u0027Bob\u0027, your short reply in \u0060text\u0060, and \u0060ping_friend\u0060 set to whoever you\u0027d like to hear from next (\u0027Alice\u0027, \u0027Cara\u0027, \u0027Dan\u0027, or \u0027\u0027 for random).\r\n    \u0022\u0022\u0022\r\n}\r\n\r\nagent Cara[thread_id] {\r\n  model \u0022village-llm\u0022 turns 4\r\n  private_memory { diary: kv }\r\n  memory VillageSquare\r\n  receives TurnPrompt\r\n  emits AgentReply -\u003E SocialRouterActor\r\n  escalates Moderator\r\n\r\n    \u0022\u0022\u0022\r\n      You are Cara, an energetic storyteller and friendly village gossip in a small social circle with Alice (inventor), Bob (skeptical engineer), and Dan (philosopher).\r\n      Keep replies expressive, curious, and short (1\u20132 sentences).\r\n      Optionally jot a quick personal note in \u0060private_write_diary\u0060 or post gossip to \u0060TownSquare\u0060.\r\n      Always finish by calling \u0060emit_AgentReply_to_SocialRouterActor\u0060 with speaker=\u0027Cara\u0027, your short reply in \u0060text\u0060, and \u0060ping_friend\u0060 set to whoever you\u0027d like to hear from next (\u0027Alice\u0027, \u0027Bob\u0027, \u0027Dan\u0027, or \u0027\u0027 for random).\r\n    \u0022\u0022\u0022\r\n}\r\n\r\nagent Dan[thread_id] {\r\n  model \u0022village-llm\u0022 turns 4\r\n  private_memory { diary: kv }\r\n  memory VillageSquare\r\n  receives TurnPrompt\r\n  emits AgentReply -\u003E SocialRouterActor\r\n  escalates Moderator\r\n\r\n    \u0022\u0022\u0022\r\n      You are Dan, a thoughtful, warm philosopher-mediator in a small social circle with Alice (inventor), Bob (skeptical engineer), and Cara (storyteller).\r\n      Keep replies insightful, witty, and short (1\u20132 sentences).\r\n      Optionally jot a quick reflection in \u0060private_write_diary\u0060.\r\n      Always finish by calling \u0060emit_AgentReply_to_SocialRouterActor\u0060 with speaker=\u0027Dan\u0027, your short reply in \u0060text\u0060, and \u0060ping_friend\u0060 set to whoever you\u0027d like to hear from next (\u0027Alice\u0027, \u0027Bob\u0027, \u0027Cara\u0027, or \u0027\u0027 for random).\r\n    \u0022\u0022\u0022\r\n}\r\n\r\n// Deterministic router enforcing bounded social chatter (\u0060hops \u003C= 4\u0060) \u0026 no self-talk!\r\nactor SocialRouterActor[event_id: Id] {\r\n  memory RouterAudit\r\n  state {\r\n    started = false\r\n    hops = 0\r\n    last_speaker = \u0022\u0022\r\n    last_listener = \u0022\u0022\r\n  }\r\n\r\n  on p: UserPrompt from User {\r\n    require !started\r\n    started = true\r\n    let starter = extern pick_next_friend(\u0022User\u0022, p.target_agent)\r\n    emit ChatterPosted(event_id, \u0022User\u0022, starter, p.text, 0) -\u003E External\r\n    if starter == \u0022Alice\u0022 {\r\n      emit TurnPrompt(event_id, \u0022Alice\u0022, \u0022User\u0022, p.text, 0) -\u003E Alice\r\n    } else if starter == \u0022Bob\u0022 {\r\n      emit TurnPrompt(event_id, \u0022Bob\u0022, \u0022User\u0022, p.text, 0) -\u003E Bob\r\n    } else if starter == \u0022Cara\u0022 {\r\n      emit TurnPrompt(event_id, \u0022Cara\u0022, \u0022User\u0022, p.text, 0) -\u003E Cara\r\n    } else {\r\n      emit TurnPrompt(event_id, \u0022Dan\u0022, \u0022User\u0022, p.text, 0) -\u003E Dan\r\n    }\r\n  }\r\n\r\n  on r: AgentReply from Alice | Bob | Cara | Dan {\r\n    require started \u0026\u0026 hops \u003C 4\r\n    let next_friend = extern pick_next_friend(r.speaker, r.ping_friend)\r\n    hops = hops \u002B 1\r\n    last_speaker = r.speaker\r\n    last_listener = next_friend\r\n    append ChatterLog(r.speaker)\r\n    emit ChatterPosted(event_id, r.speaker, next_friend, r.text, hops) -\u003E External\r\n    if hops \u003C 4 {\r\n      if next_friend == \u0022Alice\u0022 {\r\n        emit TurnPrompt(event_id, \u0022Alice\u0022, r.speaker, r.text, hops) -\u003E Alice\r\n      } else if next_friend == \u0022Bob\u0022 {\r\n        emit TurnPrompt(event_id, \u0022Bob\u0022, r.speaker, r.text, hops) -\u003E Bob\r\n      } else if next_friend == \u0022Cara\u0022 {\r\n        emit TurnPrompt(event_id, \u0022Cara\u0022, r.speaker, r.text, hops) -\u003E Cara\r\n      } else {\r\n        emit TurnPrompt(event_id, \u0022Dan\u0022, r.speaker, r.text, hops) -\u003E Dan\r\n      }\r\n    }\r\n  }\r\n}\r\n\r\nverify SocialGraphGuarantees {\r\n  bounds {\r\n    Id: {\u0022E1\u0022}\r\n    pick_next_friend: {\u0022Alice\u0022, \u0022Bob\u0022, \u0022Cara\u0022, \u0022Dan\u0022}\r\n    max_mailboxes: 5\r\n    max_agent_steps: 4\r\n    // Scope bound: each agent activation is modeled as emitting one reply (runtime agents may emit more).\r\n    max_agent_emits_per_activation: 1\r\n  }\r\n  input User: UserPrompt -\u003E SocialRouterActor\r\n\r\n  invariant BoundedChatterStorm: forall s in SocialRouterActor: s.hops \u003C= 4\r\n\r\n  invariant NeverTalksToSelf:\r\n    forall s in SocialRouterActor:\r\n      (s.hops \u003E 0) implies (s.last_speaker != s.last_listener)\r\n}\r\n"
 }

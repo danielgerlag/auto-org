@@ -12,7 +12,7 @@
     "propertiesProved": [
       "NonNegativeAttachments"
     ],
-    "verifierVersion": "aorg-verify/0.1.0-preview.5\u002B04ab89cd4bdb8a1dc8f85ac8a282c4d2c25ba92f\u002Bbfs",
+    "verifierVersion": "aorg-verify/0.1.0-preview.5\u002B29b9fd91ee4cc78f2dc142ab00f05e373b6a21d4\u002Bbfs",
     "certificate": {
       "schema": "https://auto-org.dev/proof-certificate/v1",
       "orgName": "DocumentReviewDesk",
@@ -27,8 +27,8 @@
       "passed": true,
       "verifier": {
         "tool": "aorg-verify",
-        "version": "0.1.0-preview.5\u002B04ab89cd4bdb8a1dc8f85ac8a282c4d2c25ba92f",
-        "assemblySha256": "a0b0bafdd3ebebb7a094c01186b9dcffe41d20ab0c6da142675951dfa327d684"
+        "version": "0.1.0-preview.5\u002B29b9fd91ee4cc78f2dc142ab00f05e373b6a21d4",
+        "assemblySha256": "d37f680bd146501121f73c4c261cc75dc2bbb3247513195f4fa89cb7bb21f8af"
       },
       "bounds": [
         {
@@ -54,17 +54,17 @@
           "autoDomains": true,
           "derivedDomains": {
             "msg:ReviewCompleted.document_sha": "{\u0022H1\u0022, \u0022H2\u0022}",
-            "msg:ReviewCompleted.report": "{System.Collections.Generic.Dictionary\u00602[System.String,System.Object], System.Collections.Generic.Dictionary\u00602[System.String,System.Object]}",
+            "msg:ReviewCompleted.report": "{File(F1, application/pdf, 1024B), File(F2, application/pdf, 1024B)}",
             "msg:ReviewCompleted.summary": "{\u0022summary_val\u0022}",
-            "msg:ReviewRequest.attachments": "{System.Collections.Generic.List\u00601[System.Object], System.Collections.Generic.List\u00601[System.Object]}",
+            "msg:ReviewRequest.attachments": "{[], [File(F1, application/pdf, 1024B)]}",
             "msg:ReviewRequest.case_id": "{\u0022CASE-1\u0022}",
-            "msg:ReviewRequest.document": "{System.Collections.Generic.Dictionary\u00602[System.String,System.Object], System.Collections.Generic.Dictionary\u00602[System.String,System.Object]}"
+            "msg:ReviewRequest.document": "{File(F1, application/pdf, 1024B), File(F2, application/pdf, 1024B)}"
           },
           "reductions": [
             "partial-order: steps of different \u0060case_id\u0060 correlation keys that commute are not interleaved in every order"
           ],
           "limitsHit": [
-            "World inputs were limited to 2 per key for \u0060world_emit External : ReviewRequest -\u003E IntakeActor\u0060; raise \u0060MaxWorldInputsPerKey\u0060 to explore longer input sequences."
+            "World inputs were limited to 2 per key for \u0060input External: ReviewRequest -\u003E IntakeActor\u0060; raise \u0060max_world_inputs_per_key\u0060 to explore longer input sequences."
           ],
           "actorKeyCounts": {
             "IntakeActor": 1
@@ -74,6 +74,7 @@
             "MaxMailboxes": "4",
             "MaxAgentSteps": "1",
             "MaxRepeatTicks": "2",
+            "MaxSuspendedTurns": "4",
             "MaxWorldInputsPerKey": "2",
             "MaxAgentEmitsPerActivation": "2",
             "AgentKeyPinning": "True",
@@ -144,7 +145,65 @@
           "fuzzValidatedFragment": null
         }
       ],
-      "issuedAt": "2026-12-18T02:47:38.9025500\u002B00:00"
+      "issuedAt": "2026-12-19T18:20:48.2088664\u002B00:00",
+      "runtime": {
+        "suite": "https://auto-org.dev/kernel-conformance/v1",
+        "kernel": "aorg-step-kernel",
+        "vectorsSha256": "9530691c55521561a230fed175ba0e9896bf5baf031b5b2a0ec1e3e2570ff3f5",
+        "vectors": [
+          {
+            "name": "IntakeActor_on_ReviewRequest",
+            "actorName": "IntakeActor",
+            "entityKey": "CONF-1",
+            "envelope": {
+              "correlationId": "CONF-1",
+              "envelopeId": "conf_IntakeActor_ReviewRequest_1",
+              "msgType": "ReviewRequest",
+              "payload": {
+                "attachments": "sample",
+                "case_id": "CONF-1",
+                "document": "sample"
+              },
+              "sender": "External",
+              "target": "IntakeActor"
+            },
+            "mockJudgeResult": null,
+            "expectedOutcome": "contract_violation",
+            "expectedFields": {
+              "attachment_count": 0,
+              "completed": false,
+              "doc_sha": ""
+            },
+            "expectedIrreversibleIdempotencyKeys": []
+          },
+          {
+            "name": "IntakeActor_on_ReviewCompleted",
+            "actorName": "IntakeActor",
+            "entityKey": "CONF-1",
+            "envelope": {
+              "correlationId": "CONF-1",
+              "envelopeId": "conf_IntakeActor_ReviewCompleted_1",
+              "msgType": "ReviewCompleted",
+              "payload": {
+                "case_id": "CONF-1",
+                "document_sha": "h123456",
+                "report": "sample",
+                "summary": "sample"
+              },
+              "sender": "DocumentReviewer",
+              "target": "IntakeActor"
+            },
+            "mockJudgeResult": null,
+            "expectedOutcome": "guard_blocked",
+            "expectedFields": {
+              "attachment_count": 0,
+              "completed": false,
+              "doc_sha": ""
+            },
+            "expectedIrreversibleIdempotencyKeys": []
+          }
+        ]
+      }
     }
   },
   "ir": {
@@ -535,5 +594,5 @@
     "migrateDecls": null,
     "roleTasks": null
   },
-  "rawSource": "org DocumentReviewDesk version \u00221.0.0\u0022 {\n  msg ReviewRequest(case_id: Id, document: File, attachments: List\u003CFile\u003E)\n  msg ReviewCompleted(case_id: Id, document_sha: Hash, summary: Str, report: File)\n\n  role ComplianceOfficer {\n    sla: 4h on_timeout -\u003E expire\n  }\n\n  actor IntakeActor keyed_by(case_id: Id) {\n    state {\n      doc_sha: Hash = \u0022\u0022\n      attachment_count: Int = 0\n      completed: Bool = false\n    }\n\n    on req: ReviewRequest from External {\n      require req.document.size_bytes \u003E 0\n      require req.document.media_type != \u0022\u0022\n      doc_sha = req.document.sha256\n      attachment_count = size(req.attachments)\n      emit ReviewRequest(req.case_id, req.document, req.attachments) -\u003E DocumentReviewer\n    }\n\n    on res: ReviewCompleted from DocumentReviewer {\n      require res.document_sha == doc_sha\n      completed = true\n      emit ReviewCompleted(res.case_id, res.document_sha, res.summary, res.report) -\u003E External\n    }\n  }\n\n  agent DocumentReviewer {\n    harness {\n      model: tier(\u0022doc-llm\u0022)\n      max_turns: 6\n    }\n    receives: [ReviewRequest]\n    emits: [ReviewCompleted -\u003E IntakeActor]\n    escalates_to: ComplianceOfficer\n    directive: \u0022\u0022\u0022\n      You review attached business documents and supporting files.\n      1. Inspect the attached primary document and all supporting attachments.\n      2. Call \u0060create_file\u0060 with filename \u0022review-report.md\u0022, media_type \u0022text/markdown\u0022,\n         and a concise Markdown report summarizing the vendor, line items, total, and attachments inspected.\n      3. Call \u0060emit_ReviewCompleted_to_IntakeActor\u0060 with:\n         - case_id: the inbound case_id\n         - document_sha: the exact sha256 of the inbound \u0060document\u0060\n         - summary: one concise sentence summarizing your findings\n         - report: the \u0060id\u0060 returned by \u0060create_file\u0060\n    \u0022\u0022\u0022\n  }\n\n  verify DeskSafety {\n    bounds {\n      Id: { \u0022CASE-1\u0022 }\n      MaxMailboxes: { 4 }\n      MaxAgentSteps: { 1 }\n    }\n    world_emit External : ReviewRequest -\u003E IntakeActor\n    invariant NonNegativeAttachments: always forall c in IntakeActor: c.attachment_count \u003E= 0\n  }\n}\n"
+  "rawSource": "org DocumentReviewDesk version \u00221.0.0\u0022\r\n\r\nmsg ReviewRequest(case_id: Id, document: File, attachments: List\u003CFile\u003E)\r\nmsg ReviewCompleted(case_id: Id, document_sha: Hash, summary: Str, report: File)\r\n\r\nrole ComplianceOfficer sla 4h timeout expire\r\n\r\nactor IntakeActor[case_id: Id] {\r\n  state {\r\n    doc_sha: Hash = \u0022\u0022\r\n    attachment_count = 0\r\n    completed = false\r\n  }\r\n\r\n  on req: ReviewRequest from External {\r\n    require req.document.size_bytes \u003E 0\r\n    require req.document.media_type != \u0022\u0022\r\n    doc_sha = req.document.sha256\r\n    attachment_count = size(req.attachments)\r\n    emit ReviewRequest(req.case_id, req.document, req.attachments) -\u003E DocumentReviewer\r\n  }\r\n\r\n  on res: ReviewCompleted from DocumentReviewer {\r\n    require res.document_sha == doc_sha\r\n    completed = true\r\n    emit ReviewCompleted(res.case_id, res.document_sha, res.summary, res.report) -\u003E External\r\n  }\r\n}\r\n\r\nagent DocumentReviewer {\r\n  model \u0022doc-llm\u0022 turns 6\r\n  receives ReviewRequest\r\n  emits ReviewCompleted -\u003E IntakeActor\r\n  escalates ComplianceOfficer\r\n\r\n    \u0022\u0022\u0022\r\n      You review attached business documents and supporting files.\r\n      1. Inspect the attached primary document and all supporting attachments.\r\n      2. Call \u0060create_file\u0060 with filename \u0022review-report.md\u0022, media_type \u0022text/markdown\u0022,\r\n         and a concise Markdown report summarizing the vendor, line items, total, and attachments inspected.\r\n      3. Call \u0060emit_ReviewCompleted_to_IntakeActor\u0060 with:\r\n         - case_id: the inbound case_id\r\n         - document_sha: the exact sha256 of the inbound \u0060document\u0060\r\n         - summary: one concise sentence summarizing your findings\r\n         - report: the \u0060id\u0060 returned by \u0060create_file\u0060\r\n    \u0022\u0022\u0022\r\n}\r\n\r\nverify DeskSafety {\r\n  bounds {\r\n    Id: { \u0022CASE-1\u0022 }\r\n    max_mailboxes: 4\r\n    max_agent_steps: 1\r\n  }\r\n  input External: ReviewRequest -\u003E IntakeActor\r\n  invariant NonNegativeAttachments: forall c in IntakeActor: c.attachment_count \u003E= 0\r\n}\r\n"
 }

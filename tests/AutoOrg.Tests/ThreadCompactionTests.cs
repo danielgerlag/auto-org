@@ -136,19 +136,15 @@ public sealed class ThreadCompactionTests
 
         // 4. Copilot SDK maps CompactionBindingEntry onto SessionConfig.InfiniteSessions
         var spec = AorgParser.Parse("""
-            org CompactDemo version "1.0.0" {
+            org CompactDemo version "1.0.0"
               msg Go(id: Id)
-              role Ops { sla: 1h on_timeout -> expire }
+              role Ops sla 1h timeout expire
               agent Coder {
-                harness { model: tier("c"), max_turns: 4 }
-                tools: []
-                decisions: []
-                receives: [Go]
-                emits: []
-                escalates_to: Ops
-                directive: "work"
+                model "c" turns 4
+                receives Go
+                escalates Ops
+                "work"
               }
-            }
             """);
         var tier = new ModelTierBinding("gpt-5.3-codex", Provider: "copilot_sdk");
         var cfgDisabled = CopilotSdkAgentHost.BuildSessionConfig(spec.Agents[0], tier, null, Path.GetTempPath(), "dir", [], compaction: new CompactionBindingEntry("none"));

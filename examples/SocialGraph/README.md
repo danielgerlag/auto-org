@@ -4,8 +4,8 @@ A live interactive web app (available on **both MAF `.NET 10` and LangGraph `Pyt
 
 - **Talk to any agent**: Click an agent node on the live SVG graph and send a message—then watch them reply and pass the conversation randomly across their friends in real time over SSE!
 - **Autonomous random chatter**: Click **Trigger Random Chatter** or toggle **Auto-Chatter** to watch the village socialize on its own.
-- **Private Diaries + Shared TownSquare**: Each agent has its own isolated `private_memory { diary: kv }` plus shared Foundry vector memory (`TownSquare`) and persistent `thread_by(thread_id)` history.
-- **Formally Verified Termination (`social.aorg`)**: Deterministic `SocialRouterActor` + `extern fn pick_next_friend ... ensures` mathematically prove `BoundedChatterStorm` (`hops <= 4`) and `NeverTalksToSelf` even under demonic agents.
+- **Private Diaries + Shared TownSquare**: Each agent has its own isolated `private_memory { diary: kv }` plus shared Foundry vector memory (`TownSquare`) and persistent `[thread_id]` history.
+- **Formally Verified Termination (`social.aorg`)**: Deterministic `SocialRouterActor` + `extern pick_next_friend ... ensures` mathematically prove `BoundedChatterStorm` (`hops <= 4`) and `NeverTalksToSelf` even under demonic agents.
 
 ## Run Locally (Opens Web UI at `http://localhost:8082`)
 

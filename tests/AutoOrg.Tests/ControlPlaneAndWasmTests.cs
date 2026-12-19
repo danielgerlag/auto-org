@@ -25,14 +25,14 @@ public sealed class ControlPlaneAndWasmTests
     }
 
     private const string WasmOrderSpec = """
-        org WasmPricingOrg version "1.0.0" {
+        org WasmPricingOrg version "1.0.0"
           msg PlaceOrder(order_id: Id, amount_usd: Int)
           msg Settled(order_id: Id, net_usd: Int)
 
-          extern fn calc_discount(amount_usd: Int) -> Int
+          extern calc_discount(amount_usd: Int) -> Int
             ensures result >= 0 && result <= amount_usd
 
-          actor CheckoutActor keyed_by(order_id: Id) {
+          actor CheckoutActor[order_id: Id] {
             state {
               settled: Bool = false
               net_usd: Int = 0
@@ -49,11 +49,10 @@ public sealed class ControlPlaneAndWasmTests
           }
 
           verify PricingProof {
-            bounds { Id: {"O1"} amount_usd: {100, 300} calc_discount: {0, 10, 30} MaxMailboxes: {3} MaxAgentSteps: {0} }
-            world_emit Gateway : PlaceOrder -> CheckoutActor
-            invariant NonNegNet: always forall c in CheckoutActor: c.net_usd >= 0
+            bounds { Id: {"O1"} amount_usd: {100, 300} calc_discount: {0, 10, 30} max_mailboxes: 3 max_agent_steps: 0 }
+            input Gateway: PlaceOrder -> CheckoutActor
+            invariant NonNegNet: forall c in CheckoutActor: c.net_usd >= 0
           }
-        }
         """;
 
     // Valid WASM 1.0 binary: (module (func (export "calc_discount") (param i32) (result i32) (i32.div_s (local.get 0) (i32.const 10))))
@@ -192,11 +191,11 @@ public sealed class ControlPlaneAndWasmTests
         try
         {
             const string orgV1 = """
-                org TenantLedger version "1.0.0" {
+                org TenantLedger version "1.0.0"
                   msg Credit(acct_id: Id, amount_usd: Int)
                   msg Credited(acct_id: Id, balance_usd: Int)
 
-                  actor AccountActor keyed_by(acct_id: Id) {
+                  actor AccountActor[acct_id: Id] {
                     state { balance_usd: Int = 0 }
                     on c: Credit from Gateway {
                       require c.amount_usd >= 0
@@ -206,11 +205,10 @@ public sealed class ControlPlaneAndWasmTests
                   }
 
                   verify LedgerProof {
-                    bounds { Id: {"A1"} amount_usd: {10} MaxMailboxes: {3} MaxAgentSteps: {0} }
-                    world_emit Gateway : Credit -> AccountActor
-                    invariant NonNeg: always forall a in AccountActor: a.balance_usd >= 0
+                    bounds { Id: {"A1"} amount_usd: {10} max_mailboxes: 3 max_agent_steps: 0 }
+                    input Gateway: Credit -> AccountActor
+                    invariant NonNeg: forall a in AccountActor: a.balance_usd >= 0
                   }
-                }
                 """;
 
             // Compatible law-only upgrade (adds bonus +1 on credit!)
@@ -463,10 +461,10 @@ public sealed class ControlPlaneAndWasmTests
                 path = "{stateDir}"
                 """);
             const string spec = """
-                org PersistOrg version "1.0.0" {
+                org PersistOrg version "1.0.0"
                   msg Ping(id: Id)
                   msg Pong(id: Id)
-                  actor Echo keyed_by(id: Id) {
+                  actor Echo[id: Id] {
                     state { hits: Int = 0 }
                     on p: Ping from Client {
                       hits = hits + 1
@@ -474,11 +472,10 @@ public sealed class ControlPlaneAndWasmTests
                     }
                   }
                   verify P {
-                    bounds { Id: {"1"} MaxMailboxes: {2} MaxAgentSteps: {0} }
-                    world_emit Client : Ping -> Echo
-                    invariant NonNeg: always forall e in Echo: e.hits >= 0
+                    bounds { Id: {"1"} max_mailboxes: 2 max_agent_steps: 0 }
+                    input Client: Ping -> Echo
+                    invariant NonNeg: forall e in Echo: e.hits >= 0
                   }
-                }
                 """;
 
             var p1 = GetFreePort();
@@ -666,12 +663,12 @@ public sealed class ControlPlaneAndWasmTests
             await stubApp.StartAsync();
 
             const string specSrc = """
-                org BedrockApiOrg version "1.0.0" {
+                org BedrockApiOrg version "1.0.0"
                   msg IssueIn(issue_id: Id, body: Str)
                   msg TaskAssigned(issue_id: Id, body: Str)
-                  role Maintainer { sla: 1h on_timeout -> expire }
+                  role Maintainer sla 1h timeout expire
 
-                  actor TriageActor keyed_by(issue_id: Id) {
+                  actor TriageActor[issue_id: Id] {
                     state { triaged: Bool = false }
                     on ev: IssueIn from External {
                       require !triaged
@@ -681,16 +678,11 @@ public sealed class ControlPlaneAndWasmTests
                   }
 
                   agent FixerAgent {
-                    harness { model: tier("builder-llm"), max_turns: 2 }
-                    memory_groups: []
-                    tools: []
-                    decisions: []
-                    receives: [TaskAssigned]
-                    emits: []
-                    escalates_to: Maintainer
-                    directive: "fix the issue"
+                    model "builder-llm" turns 2
+                    receives TaskAssigned
+                    escalates Maintainer
+                    "fix the issue"
                   }
-                }
                 """;
 
             var bindingsToml = $"""

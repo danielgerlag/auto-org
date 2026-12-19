@@ -24,6 +24,7 @@ public static class AorgCliRunner
 {
     private static readonly Dictionary<string, string> CommandUsage = new(StringComparer.OrdinalIgnoreCase)
     {
+        ["fmt"] = "aorg fmt <file> [--check]\n  Format an .aorg organization or library in place. --check exits 1 if formatting is needed, without writing.",
         ["verify"] = "aorg verify <spec.aorg> [--emit-tla <dir>] [--emit-test <dir>] [--backend bfs|tlc|apalache|z3|induction] [--fail-on-vacuity] [--show-domains] [--refine-domains] [--trace-json <file>] [--mutate] [--json]\n  Run static/taint analysis, tunable interval proofs, assume-guarantee domain composition, and model checking.\n  --emit-test writes invariant and one-shot eventually counterexamples as <Org>_<Verify>.replay.json plus an xUnit test that replays them against the runtime.\n  `--backend induction` adds unbounded SMT proofs (see `aorg prove`).\n  `--refine-domains` asks the SMT encoding for values on the boundaries of every numeric guard and invariant (and CTI/witness values), adds them to the derived domains, re-runs BFS and reports `[DOMAIN]` findings the derived domains missed.\n  Counterexamples show each step's guards, state diff, and `.aorg` source line; `--trace-json` writes the structured trace; `--mutate` runs `aorg mutate`.\n  Ends with an assurance matrix (strongest evidence, main gap and fix per declared property); --json prints only the matrix.",
         ["report"] = ReportCommand.Usage,
         ["prove"] = ProveCommand.Usage,
@@ -113,6 +114,7 @@ public static class AorgCliRunner
 
             int exitCode = cmd switch
             {
+                "fmt" => await CmdFormatAsync(rest, stdout, stderr, ct),
                 "verify" => await CmdVerifyAsync(rest, stdout, stderr, theme, errTheme, jsonFlag),
                 "report" => ReportCommand.Run(rest, stdout, stderr, theme, errTheme),
                 "prove" or "discover" => CmdProof(cmd, rest, stdout, stderr, theme, errTheme, jsonFlag),
@@ -188,6 +190,8 @@ public static class AorgCliRunner
         w.WriteLine($"{t.BoldCyan("aorg")} {t.Bold(CliTheme.Version)} {t.Dim("— Autonomous Organization Language CLI (Three-Plane Architecture)")}");
         w.WriteLine();
         w.WriteLine(t.Bold("Verify & Build"));
+        w.WriteLine(Cmd("fmt", "<file> [--check]"));
+        w.WriteLine("      Format an .aorg file in place or check formatting without writing.");
         w.WriteLine(Cmd("verify", "<spec.aorg> [--emit-tla <dir>] [--emit-test <dir>] [--backend bfs|tlc|apalache|z3|induction] [--trace-json <file>] [--mutate] [--json]"));
         w.WriteLine(Cmd("report", "[path|glob]... [--out <dir>] [--json [file]] [--sarif <file>] [--markdown <file>] [--mutate] [--expected-fail <glob>]"));
         w.WriteLine("      Verify all matching specs and emit a CI report (JSON, SARIF 2.1.0, Markdown summary, and static HTML dashboard).");
@@ -1227,6 +1231,27 @@ public static class AorgCliRunner
         };
     }
 
+    private static async Task<int> CmdFormatAsync(string[] args, TextWriter stdout, TextWriter stderr, CancellationToken ct)
+    {
+        if (args is not ([_] or [_, "--check"]) || args[0].StartsWith('-'))
+        {
+            stderr.WriteLine(CommandUsage["fmt"]);
+            return 1;
+        }
+        var path = Path.GetFullPath(args[0]);
+        var source = await File.ReadAllTextAsync(path, ct);
+        var formatted = AorgFormatter.Format(source);
+        if (source == formatted) return 0;
+        if (args.Length == 2)
+        {
+            stderr.WriteLine($"Needs formatting: {args[0]}");
+            return 1;
+        }
+        WriteFileAtomic(path, formatted);
+        stdout.WriteLine($"Formatted {args[0]}");
+        return 0;
+    }
+
     private static async Task<int> CmdInitAsync(string[] args, TextWriter stdout, TextWriter stderr)
     {
         if (args.Length < 1) { stderr.WriteLine("Usage: aorg init <dir> --target <maf|langgraph>"); return 1; }
@@ -1241,86 +1266,98 @@ public static class AorgCliRunner
         Directory.CreateDirectory(Path.Combine(targetDir, "bindings"));
 
         const string starterSpec = """
-            org StarterOrg version "0.1.0" {
-              msg WorkRequest(req_id: Id, body: Str, amount: Int)
-              msg WorkProposal(req_id: Id, summary: Str, amount: Int)
-              msg WorkDone(req_id: Id, amount: Int)
+            org StarterOrg version "0.1.0"
 
-              role_task ApproveWork(summary: Str, amount: Int) {
-                prompt: "Approve this work request?"
-                response {
-                  approved: Bool
-                  optional reason: Str = ""
-                }
-                authorizes when approved
+            msg WorkRequest(req_id: Id, body: Str, amount: Int)
+            msg WorkProposal(req_id: Id, summary: Str, amount: Int)
+            msg WorkDone(req_id: Id, amount: Int)
+
+            approval ApproveWork(summary: Str, amount: Int) {
+              prompt "Approve this work request?"
+              optional reason: Str = ""
+            }
+
+            irreversible tool ActionApi {
+              execute_action(req_id: Id, amount: Int) -> Str
+            }
+
+            memory OrgRules: artifact Internal
+            group WorkerContext {
+              OrgRules: read
+            }
+
+            decision PolicyTier(amount: Int) first {
+              amount <= 100 => Auto
+              else => RoleReview
+            }
+
+            role Lead sla 4h timeout expire
+
+            agent WorkerAgent {
+              model "default-llm" turns 4
+              memory WorkerContext
+              decisions PolicyTier
+              receives WorkRequest
+              emits WorkProposal -> GateActor
+              escalates Lead
+              "Analyze WorkRequest against OrgRules and emit WorkProposal to GateActor."
+            }
+
+            actor GateActor[req_id: Id] {
+              state {
+                done = false
+                amount = 0
+                pending_amount = 0
+                approvals: Set<Role> = {}
               }
-
-              tool ActionApi {
-                effect: external_irreversible
-                op execute_action(req_id: Id, amount: Int) -> Str
+              action execute(n: Int) {
+                done = true
+                amount = n
+                call ActionApi.execute_action(req_id, n)
+                emit WorkDone(req_id, n) -> External
               }
-
-              memory OrgRules : artifact { classification: Internal }
-              memory_group WorkerContext { OrgRules: read }
-
-              decision PolicyTier(amount: Int) -> Str by table(first) {
-                when amount <= 100 => "Auto"
-                when true          => "RoleReview"
+              on r: WorkRequest from Client {
+                require !done
+                emit WorkRequest(req_id, r.body, r.amount) -> WorkerAgent
               }
-
-              role Lead { sla: 4h on_timeout -> expire }
-
-              agent WorkerAgent {
-                harness { model: tier("default-llm"), max_turns: 4 }
-                memory_groups: [WorkerContext]
-                tools: []
-                decisions: [PolicyTier]
-                receives: [WorkRequest]
-                emits: [WorkProposal -> GateActor]
-                escalates_to: Lead
-                directive: "Analyze WorkRequest against OrgRules and emit WorkProposal to GateActor."
-              }
-
-              actor GateActor keyed_by(req_id: Id) {
-                state { done: Bool = false amount: Int = 0 pending_amount: Int = 0 approvals: Set<Role> = {} }
-                on r: WorkRequest from Client {
-                  require !done
-                  emit WorkRequest(req_id, r.body, r.amount) -> WorkerAgent
-                }
-                on p: WorkProposal from WorkerAgent {
-                  require !done
-                  let tier = decide PolicyTier(p.amount)
-                  if tier == "Auto" {
-                    done = true
-                    amount = p.amount
-                    call ActionApi.execute_action(req_id, p.amount)
-                    emit WorkDone(req_id, p.amount) -> External
-                  } else {
-                    pending_amount = p.amount
-                    assign ApproveWork(p.summary, p.amount) -> {Lead} on_hash req_id
-                  }
-                }
-                on sig: ApproveWork from Lead {
-                  require !done && pending_amount > 0
-                  if sig.approved {
-                    approvals += sig.role
-                    done = true
-                    amount = pending_amount
-                    call ActionApi.execute_action(req_id, pending_amount)
-                    emit WorkDone(req_id, pending_amount) -> External
+              on WorkProposal {summary, amount: proposed} from WorkerAgent {
+                require !done && pending_amount == 0
+                match PolicyTier(proposed) {
+                  Auto => do execute(proposed)
+                  RoleReview => {
+                    pending_amount = proposed
+                    assign ApproveWork(summary, proposed) -> Lead on_hash req_id
                   }
                 }
               }
-
-              policy Controls { deny agent(*) -> tool(ActionApi) }
-
-              verify StarterProof {
-                bounds { Id: {"R1"} amount: {50, 500} MaxMailboxes: {4} MaxAgentSteps: {2} }
-                world_emit Client : WorkRequest -> GateActor
-                invariant HighAmountRequiresLead:
-                  always forall g in GateActor: (g.done && g.amount > 100) implies (Lead in g.approvals)
+              on sig: ApproveWork from Lead {
+                require !done && pending_amount > 0
+                if sig.approved {
+                  approvals += sig.role
+                  do execute(pending_amount)
+                } else {
+                  pending_amount = 0
+                }
               }
             }
+
+            policy Controls {
+              deny agent(*) -> tool(ActionApi)
+            }
+
+            verify StarterProof {
+              bounds {
+                Id: {"R1"}
+                amount: {50, 500}
+                max_mailboxes: 4
+                max_agent_steps: 2
+              }
+              input Client: WorkRequest -> GateActor
+              for GateActor {
+                invariant HighAmountRequiresLead: (done && amount > 100) implies (Lead in approvals)
+              }
+            }
+
             """;
 
         const string starterBindings = """

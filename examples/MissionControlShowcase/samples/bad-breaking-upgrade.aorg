@@ -1,18 +1,17 @@
-org Helpdesk version "2.0.0" {
+org Helpdesk version "2.0.0"
 
-  // Intentional breaking change: TicketOpened changed field type (priority: Str instead of Int)
-  // and removed actor ResolutionDesk. Compare against good-helpdesk.aorg to see hot-swap rejection.
-  msg TicketOpened(ticket_id: Id, priority: Str, summary: Str)
-  msg TicketClosed(ticket_id: Id, outcome: Str)
+// Intentional breaking change: TicketOpened changed field type (priority: Str instead of Int)
+// and removed actor ResolutionDesk. Compare against good-helpdesk.aorg to see hot-swap rejection.
+msg TicketOpened(ticket_id: Id, priority: Str, summary: Str)
+msg TicketClosed(ticket_id: Id, outcome: Str)
 
-  actor TicketIntake keyed_by(ticket_id: Id) {
-    state {
-      opened: Bool = false
-    }
-    on m: TicketOpened from Customer {
-      require !opened
-      opened = true
-      emit TicketClosed(ticket_id, m.priority) -> External
-    }
+actor TicketIntake[ticket_id: Id] {
+  state {
+    opened = false
+  }
+  on m: TicketOpened from Customer {
+    require !opened
+    opened = true
+    emit TicketClosed(ticket_id, m.priority) -> External
   }
 }

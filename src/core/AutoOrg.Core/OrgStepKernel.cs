@@ -119,13 +119,13 @@ public sealed class OrgStepKernel
     public static string ReminderMsgType(string reminderName) => $"__reminder__:{reminderName}";
     public static string RoleTaskTimeoutMsgType(string taskName) => $"__role_task_timeout__:{taskName}";
 
-    /// <summary>The canonical actor instance key an envelope addresses: <see cref="IngressLane.CanonicalKey"/> of its <c>keyed_by</c> payload field, else the singleton instance.</summary>
+    /// <summary>The canonical actor instance key an envelope addresses: <see cref="IngressLane.CanonicalKey"/> of its actor key field, else the singleton instance.</summary>
     public static string ResolveEntityKey(ActorDecl actor, IReadOnlyDictionary<string, object?> payload)
         => actor.KeyBy is not null && payload.TryGetValue(actor.KeyBy.Name, out var kv)
             ? IngressLane.CanonicalKey(kv) ?? SingletonKey
             : SingletonKey;
 
-    /// <summary>The canonical actor instance key for an already-extracted <c>keyed_by</c> value, else the singleton instance.</summary>
+    /// <summary>The canonical actor instance key for an already-extracted key value, else the singleton instance.</summary>
     public static string ResolveEntityKeyFromValue(ActorDecl actor, object? value)
         => actor.KeyBy is not null
             ? IngressLane.CanonicalKey(value) ?? SingletonKey
@@ -154,7 +154,7 @@ public sealed class OrgStepKernel
     private readonly bool _enforceLocalInvariants;
     private readonly EffectContracts? _effects;
 
-    /// <param name="decisionsAsEffects">Yield <see cref="EvalDecisionEffect"/> instead of evaluating `let x = decide ...` inline.</param>
+    /// <param name="decisionsAsEffects">Yield <see cref="EvalDecisionEffect"/> instead of evaluating `let x = Decision(...)` inline.</param>
     /// <param name="enforceLocalInvariants">
     /// Roll back turns that would violate an actor-scoped `invariant`. Model checkers turn this off so they can report the
     /// violating state as a counterexample instead.
