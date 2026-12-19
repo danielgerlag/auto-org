@@ -625,5 +625,6 @@ public static class AwsDeployPlanner
         && (key.Contains("secret", StringComparison.OrdinalIgnoreCase)
         || key.Contains("password", StringComparison.OrdinalIgnoreCase)
         || key.Contains("apikey", StringComparison.OrdinalIgnoreCase)
-        || key.Contains("api-key", StringComparison.OrdinalIgnoreCase));
+        || key.Contains("api-key", StringComparison.OrdinalIgnoreCase)
+        || key.Contains("api_key", StringComparison.OrdinalIgnoreCase));
 }

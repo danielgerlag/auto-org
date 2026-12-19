@@ -18,7 +18,7 @@ Every sandbox is keyed by the exact same canonical `(agent_name, thread_key)` pa
 When Node B picks up a thread previously executed on Node A:
 1. Node B loads `SandboxLeaseRef` from `[threads]`.
 2. For cluster/remote backends (`k8s_agent_sandbox`, `aca_sandbox`, `daytona`, `e2b`), Node B reattaches directly to the existing sandbox claim or wakes its snapshot.
-3. For node-local backends (`docker`, `local_dir`) with `workspace_archive = "filestore"`, Node B pulls the latest `/workspace` archive from `[files]` (Amazon S3, Azure Blob, or shared disk), hydrates `/workspace`, increments `migrationCount`, and resumes with zero lost files or installed packages.
+3. For node-local backends (`docker`, `local_dir`) with `workspace_archive = "filestore"`, Node B pulls the latest `/workspace` archive from `[files]` (Google Cloud Storage, Amazon S3, Azure Blob, or shared disk), hydrates `/workspace`, increments `migrationCount`, and resumes with zero lost files or installed packages.
 
 ---
 
@@ -54,7 +54,7 @@ backend = "postgres"
 connection_string = "${POSTGRES_CONN}"
 
 [files]
-backend = "s3"                    # or "azure_blob" | "local" | "in_memory"
+backend = "s3"                    # or "gcs" | "azure_blob" | "local" | "in_memory"
 bucket = "${FILES_BUCKET}"
 region = "${AWS_REGION}"
 # prefix = "sandboxes"            # optional key prefix

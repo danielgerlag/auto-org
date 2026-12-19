@@ -359,3 +359,76 @@ variable "enable_admin_port" {
   default     = false
   description = "Set AORG_ADMIN_PORT=8081. The load balancer stays on 8080."
 }
+
+variable "files_bucket_name" {
+  type        = string
+  default     = ""
+  description = "Optional Cloud Storage bucket for [files] (backend = \"gcs\"), such as cross-node sandbox workspace archives. Grants the runtime service account roles/storage.objectAdmin on the bucket."
+
+  validation {
+    condition     = var.files_bucket_name == "" || can(regex("^[a-z0-9][a-z0-9._-]{1,61}[a-z0-9]$", var.files_bucket_name))
+    error_message = "files_bucket_name must be empty or a valid Cloud Storage bucket name (3 to 63 lowercase letters, digits, dots, underscores, or hyphens)."
+  }
+}
+
+variable "sandbox_backend" {
+  type        = string
+  default     = "none"
+  description = "Optional agent sandbox backend (none, e2b, daytona, k8s_agent_sandbox, or local_dir). When set, generates [threads] and [sandboxes] in aorg.toml."
+
+  validation {
+    condition     = contains(["none", "e2b", "daytona", "k8s_agent_sandbox", "local_dir"], var.sandbox_backend)
+    error_message = "sandbox_backend must be none, e2b, daytona, k8s_agent_sandbox, or local_dir."
+  }
+}
+
+variable "sandbox_api_url" {
+  type        = string
+  default     = ""
+  description = "Optional sandbox API endpoint (api_url for e2b/daytona, api_endpoint for k8s_agent_sandbox)."
+
+  validation {
+    condition     = var.sandbox_api_url == "" || can(regex("^https?://[^\\s'\"\\\\]+$", var.sandbox_api_url))
+    error_message = "sandbox_api_url must be empty or an http(s):// URL without whitespace or quotes."
+  }
+}
+
+variable "sandbox_api_key" {
+  type        = string
+  default     = ""
+  sensitive   = true
+  description = "Optional sandbox API key or Kubernetes bearer token. Stored in Secret Manager as <name>-sandbox-api-key and injected as SANDBOX_API_KEY."
+}
+
+variable "sandbox_workspace_archive" {
+  type        = string
+  default     = "none"
+  description = "Workspace archive mode for [sandboxes] (none or filestore). Setting filestore requires files_bucket_name so archives persist in Cloud Storage."
+
+  validation {
+    condition     = contains(["none", "filestore"], var.sandbox_workspace_archive)
+    error_message = "sandbox_workspace_archive must be none or filestore."
+  }
+}
+
+variable "sandbox_k8s_namespace" {
+  type        = string
+  default     = ""
+  description = "Optional Kubernetes namespace for k8s_agent_sandbox."
+
+  validation {
+    condition     = can(regex("^[a-z0-9-]*$", var.sandbox_k8s_namespace))
+    error_message = "sandbox_k8s_namespace must contain only lowercase letters, digits, and hyphens."
+  }
+}
+
+variable "sandbox_k8s_template" {
+  type        = string
+  default     = ""
+  description = "Optional SandboxTemplate name for k8s_agent_sandbox."
+
+  validation {
+    condition     = can(regex("^[a-z0-9.-]*$", var.sandbox_k8s_template))
+    error_message = "sandbox_k8s_template must contain only lowercase letters, digits, dots, and hyphens."
+  }
+}

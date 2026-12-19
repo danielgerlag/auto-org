@@ -174,6 +174,7 @@ public static class GcpDeployRunner
                 vars = GcpDeployPlanner.Build(options, project, region, previous, orgFile, orgHash);
             }
 
+            var secretKeys = options.SecretKeys();
             var secretSet = !string.IsNullOrEmpty(options.AzureClientSecret);
             stdout.Write(GcpDeployPlanner.Format(
                 options.StackName,
@@ -183,13 +184,13 @@ public static class GcpDeployRunner
                 moduleLabel,
                 vars,
                 secretSet,
-                options.ProviderApiKeys().Keys));
+                secretKeys.Keys));
             await File.WriteAllTextAsync(
                 Path.Combine(workDir, "terraform.tfvars.json"),
                 vars.ToJsonString(new JsonSerializerOptions { WriteIndented = true }),
                 ct).ConfigureAwait(false);
 
-            var env = TerraformEnvironment(project, options.AzureClientSecret, options.ProviderApiKeys());
+            var env = TerraformEnvironment(project, options.AzureClientSecret, secretKeys);
             var init = new List<string> { "init", "-input=false", "-no-color" };
             if (useBackend)
             {
@@ -285,7 +286,7 @@ public static class GcpDeployRunner
         }
         if (!string.IsNullOrEmpty(azureClientSecret))
             env["TF_VAR_azure_client_secret"] = azureClientSecret;
-        foreach (var name in GcpDeployOptions.ProviderApiKeyVariables)
+        foreach (var name in GcpDeployOptions.SecretKeyVariables)
             env[$"TF_VAR_{name}"] = "";
         foreach (var (name, value) in secretVariables ?? new Dictionary<string, string>())
             env[$"TF_VAR_{name}"] = value;
