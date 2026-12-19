@@ -194,6 +194,7 @@ internal static class AssuranceReport
     public static string Label(InductionStatus status) => status switch
     {
         InductionStatus.NotInductive => "NOT INDUCTIVE",
+        InductionStatus.LocallyReachable => "LOCALLY REACHABLE",
         InductionStatus.ProvedWithLemmas => "PROVED (with lemmas)",
         _ => status.ToString().ToUpperInvariant()
     };

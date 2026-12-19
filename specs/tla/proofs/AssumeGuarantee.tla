@@ -19,6 +19,16 @@
 (* (PropagateAssumptionFailures).  So when everything is reported proven:  *)
 (* TurnOK, AgentOK and Discharge below hold.                               *)
 (*                                                                         *)
+(* Inferred sender contracts (SenderContracts.cs) are per-actor            *)
+(* guarantees SGuar[a][m], proven at every `emit m` of actor a under the   *)
+(* same hypotheses (FilterEmits).  A handler assumes them only when every  *)
+(* allowed sender is an actor with a contract for the message (SGate,      *)
+(* ContractGate), as the disjunction over those senders.  An actor that    *)
+(* never emits m has the empty contract.  Stratum 2 contracts are proven   *)
+(* under the sender's invariants proven with stratum 1 contracts only;     *)
+(* Inv below can be taken as the intersection of those Houdini-closed      *)
+(* sets with the final ones, which is again inductive, so TurnOK holds.    *)
+(*                                                                         *)
 (* No acyclicity is assumed: domains may assume each other's guarantees.   *)
 (* THEOREM Soundness: every committed state satisfies its actor's          *)
 (* invariants, every message an actor sends satisfies its domain's         *)
@@ -45,6 +55,7 @@ CONSTANTS
     GuarMsgs, Guar,               \* messages with all guarantees proven; their conjunction
     AssmMsgs, Assm,               \* messages with assumptions; their conjunction
     AgentEmits,                   \* declared agent emit routes
+    SGuarMsgs, SGuar,             \* per actor: messages with inferred contracts; the contract
     Inv, InitState,               \* per actor
     Turn(_, _, _, _)              \* Turn(h, k, s, p): outcomes <<s2, emitted set>>
 
@@ -65,6 +76,8 @@ ASSUME Types ==
     /\ AssmMsgs \in [Domain -> SUBSET MsgType]
     /\ Assm \in [Domain -> [MsgType -> SUBSET Payload]]
     /\ AgentEmits \in [Agent -> SUBSET MsgType]
+    /\ SGuarMsgs \in [Actor -> SUBSET MsgType]
+    /\ SGuar \in [Actor -> [MsgType -> SUBSET Payload]]
     /\ Inv \in [Actor -> SUBSET State]
     /\ InitState \in [Actor -> State]
     /\ \A h \in Handler, k \in Key, s \in State, p \in Payload :
@@ -83,7 +96,14 @@ Gate(h) ==
           /\ dom[src] # c
           /\ m \in Exports[dom[src]]
 
-Hyp(h, p) == Gate(h) => p \in Assm[dom[HActor[h]]][HMsg[h]]
+(* ContractGate: every allowed sender is an actor with an inferred contract. *)
+SGate(h) ==
+    /\ Allowed[h] # {}
+    /\ \A src \in Allowed[h] : src \in Actor /\ HMsg[h] \in SGuarMsgs[src]
+
+Hyp(h, p) ==
+    /\ Gate(h) => p \in Assm[dom[HActor[h]]][HMsg[h]]
+    /\ SGate(h) => \E src \in Allowed[h] : p \in SGuar[src][HMsg[h]]
 
 ASSUME InitInv == \A a \in Actor : InitState[a] \in Inv[a]
 
@@ -98,6 +118,7 @@ ASSUME TurnOK ==
                 /\ \A e \in o[2] :
                       (dom[a] # NoDomain /\ e[1] \in GuarMsgs[dom[a]])
                           => e[2] \in Guar[dom[a]][e[1]]
+                /\ \A e \in o[2] : e[1] \in SGuarMsgs[a] => e[2] \in SGuar[a][e[1]]
 
 (* ProveGuarantee: no agent of d declares an emit of a guaranteed message. *)
 ASSUME AgentOK ==
@@ -154,6 +175,7 @@ MsgOK(msg) ==
     /\ msg[1] \in Actor /\ dom[msg[1]] # NoDomain /\ msg[2] \in GuarMsgs[dom[msg[1]]]
           => msg[3] \in Guar[dom[msg[1]]][msg[2]]
     /\ msg[1] \in Agent => msg[2] \in AgentEmits[msg[1]]
+    /\ msg[1] \in Actor /\ msg[2] \in SGuarMsgs[msg[1]] => msg[3] \in SGuar[msg[1]][msg[2]]
 
 InvariantsHold == \A a \in Actor, k \in Key : st[a][k] \in Inv[a]
 GuaranteesHold == \A msg \in sent : MsgOK(msg)
@@ -170,21 +192,33 @@ LEMMA GatedInputsSatisfyAssumption ==
     ASSUME TypeOK, GuaranteesHold, NEW h \in Handler, NEW msg \in sent,
            msg[1] \in Allowed[h], msg[2] = HMsg[h]
     PROVE  Hyp(h, msg[3])
-  <1>. SUFFICES ASSUME Gate(h) PROVE msg[3] \in Assm[dom[HActor[h]]][HMsg[h]]
-    BY DEF Hyp
-  <1>. DEFINE c == dom[HActor[h]]  m == HMsg[h]  src == msg[1]  d == dom[src]
-  <1>1. src \in Actor \cup Agent /\ d # NoDomain /\ d # c /\ m \in Exports[d]
-    BY DEF Gate
-  <1>2. d \in Domain
-    BY <1>1, Types
-  <1>3. m \in GuarMsgs[d] /\ Guar[d][m] \subseteq Assm[c][m]
-    BY <1>1, <1>2, Discharge
-  <1>4. src \notin Agent
-    BY <1>1, <1>2, <1>3, AgentOK, Types DEF GuaranteesHold, MsgOK
-  <1>5. msg[3] \in Guar[d][m]
-    BY <1>1, <1>3, <1>4 DEF GuaranteesHold, MsgOK
+  <1>1. Gate(h) => msg[3] \in Assm[dom[HActor[h]]][HMsg[h]]
+    <2>. SUFFICES ASSUME Gate(h) PROVE msg[3] \in Assm[dom[HActor[h]]][HMsg[h]]
+      OBVIOUS
+    <2>. DEFINE c == dom[HActor[h]]  m == HMsg[h]  src == msg[1]  d == dom[src]
+    <2>1. src \in Actor \cup Agent /\ d # NoDomain /\ d # c /\ m \in Exports[d]
+      BY DEF Gate
+    <2>2. d \in Domain
+      BY <2>1, Types
+    <2>3. m \in GuarMsgs[d] /\ Guar[d][m] \subseteq Assm[c][m]
+      BY <2>1, <2>2, Discharge
+    <2>4. src \notin Agent
+      BY <2>1, <2>2, <2>3, AgentOK, Types DEF GuaranteesHold, MsgOK
+    <2>5. msg[3] \in Guar[d][m]
+      BY <2>1, <2>3, <2>4 DEF GuaranteesHold, MsgOK
+    <2>. QED
+      BY <2>3, <2>5
+  <1>2. SGate(h) => \E src \in Allowed[h] : msg[3] \in SGuar[src][HMsg[h]]
+    <2>. SUFFICES ASSUME SGate(h) PROVE \E src \in Allowed[h] : msg[3] \in SGuar[src][HMsg[h]]
+      OBVIOUS
+    <2>1. msg[1] \in Actor /\ msg[2] \in SGuarMsgs[msg[1]]
+      BY DEF SGate
+    <2>2. msg[3] \in SGuar[msg[1]][msg[2]]
+      BY <2>1 DEF GuaranteesHold, MsgOK
+    <2>. QED
+      BY <2>2
   <1>. QED
-    BY <1>3, <1>5
+    BY <1>1, <1>2 DEF Hyp
 
 LEMMA InitIndInv == Init => IndInv
   BY Types, InitInv DEF Init, IndInv, TypeOK, InvariantsHold, GuaranteesHold
@@ -205,11 +239,19 @@ LEMMA DeliverPreserves ==
   <1>4. /\ o[1] \in Inv[a]
         /\ \A e \in o[2] : (dom[a] # NoDomain /\ e[1] \in GuarMsgs[dom[a]])
                               => e[2] \in Guar[dom[a]][e[1]]
+        /\ \A e \in o[2] : e[1] \in SGuarMsgs[a] => e[2] \in SGuar[a][e[1]]
     BY <1>1, <1>2, TurnOK
   <1>5. o \in State \X SUBSET (MsgType \X Payload)
     BY <1>1, Types DEF IndInv, TypeOK
   <1>6. TypeOK'
-    BY <1>1, <1>3, <1>5, Types DEF IndInv, TypeOK, Msg, Sender
+    <2>1. o[1] \in State /\ o[2] \subseteq MsgType \X Payload
+      BY <1>5
+    <2>2. st' \in [Actor -> [Key -> State]]
+      BY <1>1, <1>3, <2>1 DEF IndInv, TypeOK
+    <2>3. sent' \subseteq Msg
+      BY <1>1, <1>3, <2>1 DEF IndInv, TypeOK, Msg, Sender
+    <2>. QED
+      BY <2>2, <2>3 DEF TypeOK
   <1>7. InvariantsHold'
     BY <1>1, <1>3, <1>4, Types DEF IndInv, TypeOK, InvariantsHold
   <1>8. GuaranteesHold'

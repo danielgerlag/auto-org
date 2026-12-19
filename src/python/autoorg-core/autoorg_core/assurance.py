@@ -9,7 +9,7 @@ from ._proof_references import bind_predicate
 _FLAGS = {"unboundedSafety", "verifiedLiveness", "protectedIrreversibleEffects", "noVacuity"}
 _KINDS = {"invariants": "invariant", "temporals": "temporal", "effects": "effect",
           "responses": "response", "precedences": "precedence"}
-_STATE_TYPES = {"Int", "Float", "Double", "Bool", "Str", "Set<Str>", "Set<Role>"}
+_STATE_TYPES = {"Int", "Float", "Double", "Bool", "Str", "Hash", "Set<Str>", "Set<Role>"}
 _MESSAGE_TYPES = {"Id", "Int", "Float", "Double", "Decimal", "Int64", "Bool", "Str", "Hash"}
 _MONITOR_SCALARS = {"Id", "Str", "Hash", "Bool", "Int", "Float"}
 _STATEMENTS = {
@@ -51,8 +51,8 @@ def _records(rows: Any, label: str) -> list[dict]:
     return rows
 
 
-def _calls_effect_hash(ir: dict) -> bool:
-    pending = [ir["actors"], ir["decisions"], ir.get("externFns")]
+def _calls_effect_hash(*nodes: Any) -> bool:
+    pending = list(nodes)
     while pending:
         node = pending.pop()
         if isinstance(node, list):
@@ -64,25 +64,105 @@ def _calls_effect_hash(ir: dict) -> bool:
     return False
 
 
-def _check_induction_fragment(ir: dict) -> None:
-    """Mirror AutoOrg.Core.InductionFragment against the executing IR, not the signer's flags."""
+def _emitted(actor: dict) -> set[str]:
     from .effects import _statements
 
-    actors = _records(ir["actors"], "actor")
+    return {stmt["msgType"] for handler in _records(actor["handlers"], "handler")
+            for stmt in _statements(handler["body"]) if stmt["$type"] == "emit"}
+
+
+def _induction_cone(ir: dict, roots: list[str]) -> list[dict]:
+    """Mirror InductionFragment.Cone: the roots plus, transitively, every actor emitting a message the cone handles."""
+    actors = _index(ir["actors"], "actor")
+    emits = {name: _emitted(actor) for name, actor in actors.items()}
+    cone, pending = [], [r for r in dict.fromkeys(roots) if r in actors]
+    seen = set(pending)
+    while pending:
+        actor = actors[pending.pop(0)]
+        cone.append(actor)
+        for handler in _records(actor["handlers"], "handler"):
+            if handler["handlerKind"] != "message":
+                continue
+            for producer, messages in emits.items():
+                if handler["msgType"] in messages and producer not in seen:
+                    seen.add(producer)
+                    pending.append(producer)
+    return cone
+
+
+def _induction_roots(ir: dict, result: dict) -> list[str] | None:
+    """Mirror InductionFragment.Roots for one fuzz-validated unbounded result (None: no such declaration)."""
+    kind, verify, name = result["kind"], result["verify"], result["name"]
+    emitters = {a["name"]: _emitted(a) for a in _records(ir["actors"], "actor")}
+    domains = ir.get("domainDecls") or []
+    if kind == "inductive_invariant":
+        for block in ir["verifications"]:
+            if block["name"] == verify:
+                for claim in block.get("invariants") or []:
+                    target = claim.get("targetCollection")
+                    if claim["name"] == name and isinstance(target, str) and target != "__global__":
+                        return [target]
+    elif kind == "guarantee":
+        for d in domains:
+            for c in d.get("contracts") or []:
+                if c["kind"] == "guarantee" and f"{d['name']}.{c['name']}" == name:
+                    members = set(d.get("actors") or []) | set(d.get("agents") or [])
+                    return [a for a, ms in emitters.items() if a in members and c["msgType"] in ms]
+    elif kind == "assumption":
+        for d in domains:
+            for c in d.get("contracts") or []:
+                if c["kind"] == "assume" and f"{d['name']}.{c['name']}" == name:
+                    return [a for a, ms in emitters.items() if c["msgType"] in ms]
+            for tag in d.get("assumes") or []:
+                if f"{d['name']}.{tag}" != name:
+                    continue
+                for peer in (p for p in domains if p["name"] != d["name"]):
+                    for c in peer.get("contracts") or []:
+                        if c["kind"] == "guarantee" and c["name"] == tag:
+                            return [a for a, ms in emitters.items() if c["msgType"] in ms]
+    return None
+
+
+def _check_induction_fragment(ir: dict, roots: list[str]) -> None:
+    """Mirror AutoOrg.Core.InductionFragment over the obligation's cone in the executing IR, not the signer's flags."""
+    from .effects import _statements
+
     if any(v.get("conservations") for v in ir["verifications"]):
         raise ValueError("conservation claims are outside fuzz-validated induction")
-    if not actors or _records(ir["enums"], "enum") or any(v.get("effects") for v in ir["verifications"]):
-        raise ValueError("fuzz-validated induction needs actors, no enums and no effect contracts")
-    if _calls_effect_hash(ir):
+    if not _records(ir["actors"], "actor"):
+        raise ValueError("fuzz-validated induction needs actors")
+    cone = _induction_cone(ir, roots)
+    names = {a["name"] for a in cone}
+    enums = {e["name"] for e in _records(ir["enums"], "enum")}
+    if any(e.get("actorName") in names for v in ir["verifications"] for e in v.get("effects") or []):
+        raise ValueError("irreversible effect contracts are outside fuzz-validated induction")
+    statements = [stmt for actor in cone for handler in _records(actor["handlers"], "handler")
+                  for stmt in _statements(handler["body"])]
+    decisions = _index(ir["decisions"], "decision")
+    reached, pending = set(), [s["decisionName"] for s in statements if s["$type"] == "let_decide"]
+    while pending:
+        name = pending.pop()
+        if name in decisions and name not in reached:
+            reached.add(name)
+            inner = (decisions[name].get("protocol") or {}).get("approversDecisionName")
+            if inner:
+                pending.append(inner)
+    externs = {s["externName"] for s in statements if s["$type"] == "let_extern"}
+    used_externs = [f.get("ensures") for f in ir.get("externFns") or [] if f["name"] in externs]
+    if _calls_effect_hash(cone, [decisions[d] for d in reached], used_externs):
         raise ValueError("effect_hash is outside fuzz-validated induction")
-    for decision in _records(ir["decisions"], "decision"):
-        if decision["hitPolicy"] not in {"first", "unique", "utility", "collect", "protocol"}:
-            raise ValueError(f"{decision['name']}: hit policy outside fuzz-validated induction")
+    for name in reached:
+        if decisions[name]["hitPolicy"] not in {"first", "unique", "utility", "collect", "protocol"}:
+            raise ValueError(f"{name}: hit policy outside fuzz-validated induction")
+    messages = {s["msgType"] for s in statements if s["$type"] == "emit"}
+    messages |= {h["msgType"] for actor in cone for h in actor["handlers"] if h["handlerKind"] == "message"}
     for message in _records(ir["messages"], "message"):
-        if any(f["typeName"] not in _MESSAGE_TYPES for f in _records(message["fields"], "field")):
+        if message["name"] in messages and any(f["typeName"] not in _MESSAGE_TYPES and f["typeName"] not in enums
+                                               for f in _records(message["fields"], "field")):
             raise ValueError(f"{message['name']}: message field outside fuzz-validated induction")
-    for actor in actors:
-        if any(f["typeName"] not in _STATE_TYPES for f in _records(actor["stateFields"], "state field")):
+    for actor in cone:
+        if any(f["typeName"] not in _STATE_TYPES and f["typeName"] not in enums
+               for f in _records(actor["stateFields"], "state field")):
             raise ValueError(f"{actor['name']}: state field outside fuzz-validated induction")
         seen = set()
         for handler in _records(actor["handlers"], "handler"):
@@ -345,8 +425,10 @@ def _check_inventory(ir: dict, cert: dict, policy: dict) -> None:
     bounded, induction = {}, {}
     unbounded = set()
     properties = _records(cert["properties"], "property")
-    if any(p.get("scope") == "unbounded" and p.get("fuzzValidated") is True for p in properties):
-        _check_induction_fragment(ir)
+    for p in properties:
+        # Undeclared subjects are rejected with their specific diagnostics below.
+        if p.get("scope") == "unbounded" and p.get("fuzzValidated") is True and (roots := _induction_roots(ir, p)) is not None:
+            _check_induction_fragment(ir, roots)
     for result in properties:
         key = result["verify"], result["name"]
         if result.get("scope") == "unbounded":

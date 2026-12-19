@@ -134,6 +134,19 @@ public static class AorgSyntax
         return false;
     }
 
+    /// <summary>The runtime expressions of one actor: state defaults and handler bodies.</summary>
+    internal static IEnumerable<Expr> ActorExpressions(ActorDecl actor)
+        => actor.StateFields.Select(f => f.DefaultValue).Concat(actor.Handlers.SelectMany(h => StatementExpressions(h.Body)));
+
+    /// <summary>The runtime expressions of one decision: rows and utility terms.</summary>
+    internal static IEnumerable<Expr> DecisionExpressions(DecisionDecl d)
+    {
+        foreach (var r in d.Rows) { yield return r.Condition; yield return r.Result; }
+        if (d.Utility is null) yield break;
+        foreach (var c in d.Utility.HardConstraints) yield return c;
+        foreach (var t in d.Utility.Terms) yield return t.ValueExpr;
+    }
+
     public static IEnumerable<Expr> RuntimeExpressions(OrgSpec spec)
     {
         foreach (var a in spec.Actors)

@@ -1,6 +1,6 @@
 # Verification Walkthrough
 
-This walkthrough uses small `.aorg` specs from [`examples/VerificationWalkthrough/`](https://github.com/danielgerlag/auto-org/tree/main/examples/VerificationWalkthrough) to show how `aorg verify` checks an organization. Each step focuses on a different layer of the verifier: static policy rules, SMT decision completeness, bounded BFS model checking, counterexample traces, coverage reporting, durable outbox safety, and prover-refined value domains.
+This walkthrough uses small `.aorg` specs from [`examples/VerificationWalkthrough/`](https://github.com/danielgerlag/auto-org/tree/main/examples/VerificationWalkthrough) to show how `aorg verify` checks an organization. Each step focuses on a different layer of the verifier: static policy rules, SMT decision completeness, bounded BFS model checking, counterexample traces, coverage reporting, durable outbox safety, unbounded proofs with inferred sender contracts, and prover-refined value domains.
 
 Run the commands below from `examples/VerificationWalkthrough/`. You can also load any of these files into Mission Control under **Deploy -> Verify candidate** to inspect the same results in the browser.
 
@@ -123,7 +123,7 @@ BFS stops after 21 states and 30 transitions as soon as it finds a violation. Th
 
 ## 4. Exhaustive BFS Proof
 
-`04-invariant-pass.aorg` fixes the bug by adding `w.amount <= balance` to the `Withdraw` guard, and introduces concurrent `Deposit` and `Withdraw` inputs. Both `NonNegativeBalance` and `BoundedTx` are checked across every reachable interleaving within the bounds.
+`04-invariant-pass.aorg` fixes the bug by adding `w.amount <= balance` to the `Withdraw` guard, and introduces concurrent `Deposit` and `Withdraw` inputs. `Deposit` also caps each amount: without `d.amount <= 1000000`, two huge deposits overflow the `Int` balance, which rolls the turn back with an evaluation error at runtime. `aorg prove` treats that as a harmless rollback, but a deposit the org silently rejects is still a bug worth ruling out in the guard. Both `NonNegativeBalance` and `BoundedTx` are checked across every reachable interleaving within the bounds.
 
 ```aorg
 actor Wallet keyed_by(acct_id: Id) {
@@ -132,7 +132,7 @@ actor Wallet keyed_by(acct_id: Id) {
     tx_count: Int = 0
   }
   on d: Deposit from Client {
-    require d.amount > 0 && tx_count < 3
+    require d.amount > 0 && d.amount <= 1000000 && tx_count < 3
     balance = balance + d.amount
     tx_count = tx_count + 1
   }
@@ -161,25 +161,27 @@ aorg verify 04-invariant-pass.aorg
 ```
 
 ```aorg-output
-[PARSE]  VerifiedWallet v1.0.0 | contract=2896331bfbe5 | law=592dcb07d560
+[PARSE]  VerifiedWallet v1.0.0 | contract=2896331bfbe5 | law=c62386d75fb6
 [STATIC] PASS (0 warning(s))
-[MODEL]  WalletSafety: PASS (states=8600, transitions=22290, 208ms)
+[MODEL]  WalletSafety: PASS (states=27149, transitions=89154, 1095ms)
   [BOUNDS] WalletSafety: AutoDomains=True Id={A1} amount={25,60}
-  [LIMITS] MaxStates=200000 MaxMailboxes=2 MaxAgentSteps=4 MaxRepeatTicks=2 MaxWorldInputsPerKey=2 MaxAgentEmitsPerActivation=2 AgentKeyPinning=True AgentStepCostUsd=0.25 AgentStepTokens=1000
-  [ASSUME] world inputs: Client:Deposit->Wallet, Client:Withdraw->Wallet
+  [LIMITS] MaxStates=200000 MaxMailboxes=2 MaxAgentSteps=4 MaxRepeatTicks=2 MaxSuspendedTurns=4 MaxWorldInputsPerKey=2 MaxAgentEmitsPerActivation=2 AgentKeyPinning=True AgentStepCostUsd=0.25 AgentStepTokens=1000
+  [ASSUME] world inputs: Client:Deposit->Wallet (fair), Client:Withdraw->Wallet (fair)
+  [ASSUME] delivery: reliable unordered mailbox; fresh inputs, no transport loss or duplication; ephemeral timers may be lost
+  [ASSUME] scheduling: not used for safety
   [PROPERTY] WalletSafety.NonNegativeBalance (invariant, bfs, exhaustive finite): PROVED
   [PROPERTY] WalletSafety.BoundedTx (invariant, bfs, exhaustive finite): PROVED
   Use `aorg verify --show-domains` for the explored value domains.
 [COVER]  handlers=2/2 branches=0/0 decision_rows=0/0 vacuous_invariants=0 vacuous_temporals=0 keys=Wallet:1
 [REDUCE] partial-order: steps of different `acct_id` correlation keys that commute are not interleaved in every order
-  [WARN] Domain for 'msg:Deposit.amount' flows through arithmetic (accumulation `balance = balance + d.amount`; accumulation `balance = balance - w.amount`); its boundary representatives are approximate. Candidate values: `Deposit.amount: {50}` in `bounds`, or run `aorg verify --refine-domains` to search the exact boundaries with SMT.
-  [WARN] Domain for 'msg:Withdraw.amount' flows through arithmetic (accumulation `balance = balance + d.amount`; accumulation `balance = balance - w.amount`); its boundary representatives are approximate. Candidate values: `Withdraw.amount: {50}` in `bounds`, or run `aorg verify --refine-domains` to search the exact boundaries with SMT.
+  [WARN] Domain for 'msg:Deposit.amount' flows through arithmetic (accumulation `balance = balance + d.amount`; accumulation `balance = balance - w.amount`); its boundary representatives are approximate. Candidate values: `Deposit.amount: {50, 499950, 500000, 999900}` in `bounds`, or run `aorg verify --refine-domains` to search the exact boundaries with SMT.
+  [WARN] Domain for 'msg:Withdraw.amount' flows through arithmetic (accumulation `balance = balance + d.amount`; accumulation `balance = balance - w.amount`); its boundary representatives are approximate. Candidate values: `Withdraw.amount: {50, 499950, 500000, 999900}` in `bounds`, or run `aorg verify --refine-domains` to search the exact boundaries with SMT.
   [WARN] Bound: World inputs were limited to 2 per key for `world_emit Client : Deposit -> Wallet`; raise `MaxWorldInputsPerKey` to explore longer input sequences.
   [WARN] Bound: World inputs were limited to 2 per key for `world_emit Client : Withdraw -> Wallet`; raise `MaxWorldInputsPerKey` to explore longer input sequences.
-[OK]     Verification completed. (247ms)
+[OK]     Verification completed. (1192ms)
 ```
 
-Here BFS finishes an exhaustive finite search across 8,600 states and 22,290 transitions, proving both invariants with `handlers=2/2` and `vacuous_invariants=0`.
+Here BFS finishes an exhaustive finite search across 27,149 states and 89,154 transitions, proving both invariants with `handlers=2/2` and `vacuous_invariants=0`.
 
 ## 5. Multi-Actor Approval Gate and Coverage
 
@@ -234,13 +236,15 @@ aorg verify 05-approval-gate-pass.aorg
 ```
 
 ```aorg-output
-[PARSE]  ApprovalGateFlow v1.0.0 | contract=e45be44902da | law=b1de1389ccf3
+[PARSE]  ApprovalGateFlow v1.0.0 | contract=8442db93c169 | law=e64f950aee05
 [STATIC] PASS (0 warning(s))
 [SMT]    PayoutTier.UniversalCompleteness: PROVED
-[MODEL]  PayoutSafety: PASS (states=304, transitions=559, 41ms)
+[MODEL]  PayoutSafety: PASS (states=255, transitions=638, 83ms)
   [BOUNDS] PayoutSafety: AutoDomains=True Id={ORD-1} amount_usd={200,2500}
-  [LIMITS] MaxStates=200000 MaxMailboxes=2 MaxAgentSteps=4 MaxRepeatTicks=2 MaxWorldInputsPerKey=2 MaxAgentEmitsPerActivation=2 AgentKeyPinning=True AgentStepCostUsd=0.25 AgentStepTokens=1000
-  [ASSUME] world inputs: Customer:PayoutRequested->Intake
+  [LIMITS] MaxStates=200000 MaxMailboxes=2 MaxAgentSteps=4 MaxRepeatTicks=2 MaxSuspendedTurns=4 MaxWorldInputsPerKey=2 MaxAgentEmitsPerActivation=2 AgentKeyPinning=True AgentStepCostUsd=0.25 AgentStepTokens=1000
+  [ASSUME] world inputs: Customer:PayoutRequested->Intake (fair)
+  [ASSUME] delivery: reliable unordered mailbox; fresh inputs, no transport loss or duplication; ephemeral timers may be lost
+  [ASSUME] scheduling: not used for safety
   [PROPERTY] PayoutSafety.NeverOverpay (invariant, bfs, exhaustive finite): PROVED
   [PROPERTY] PayoutSafety.PaidImpliesNonZero (invariant, bfs, exhaustive finite): PROVED
   Use `aorg verify --show-domains` for the explored value domains.
@@ -248,7 +252,7 @@ aorg verify 05-approval-gate-pass.aorg
 [REDUCE] partial-order: steps of different `order_id` correlation keys that commute are not interleaved in every order
   [WARN] Bound: World inputs were limited to 2 per key for `world_emit Customer : PayoutRequested -> Intake`; raise `MaxWorldInputsPerKey` to explore longer input sequences.
   [WARN] Coverage: unprotected irreversible operation: BankApi.pay
-[OK]     Verification completed. (88ms)
+[OK]     Verification completed. (200ms)
 ```
 
 The `[COVER]` line confirms that the search exercised the whole workflow rather than passing trivially:
@@ -256,6 +260,27 @@ The `[COVER]` line confirms that the search exercised the whole workflow rather 
 - `branches=2/2`: both the `AutoPay` and `NeedsFinance` branches were taken.
 - `decision_rows=2/2`: both rows of `PayoutTier` matched at least once.
 - `vacuous_invariants=0`: both invariants were evaluated on real reachable states.
+
+### Removing the bounds
+
+BFS proved the invariants for the amounts in `bounds`. `aorg prove` removes the bounds and proves them for every key and every amount:
+
+```sh
+aorg prove 05-approval-gate-pass.aorg
+```
+
+```aorg-output
+[INDUCT] PayoutGate.PaidImpliesNonZero: PROVED (fuzz-validated fragment) Inductive: holds for all keys, all message payloads and all interleavings (2 handler(s)). Assumes inferred sender contract(s): Intake→PayoutReviewed.
+[INDUCT] PayoutGate.NeverOverpay: PROVED (with lemmas) (fuzz-validated fragment) Not inductive as stated, but proven for all reachable states with 4 solver-checked auxiliary lemma(s). ...
+    suggested lemmas (solver-checked):
+      invariant NeverOverpay_Lemma1: always forall g in PayoutGate: g.pending_usd >= 0
+      invariant NeverOverpay_Lemma2: always forall g in PayoutGate: g.pending_usd <= 2500
+      ...
+[NOTE]   Inferred sender contract: Intake emits PayoutReviewed only with `m.amount_usd > 0 && m.amount_usd <= 2500` (1 emit site(s); assumed by PayoutGate).
+[OK]     2/2 obligation(s) proven unboundedly; 2 fuzz-validated; 0 property(ies) bounded-only
+```
+
+`PayoutGate` accepts `PayoutReviewed` only from `Intake`, so its proofs don't have to consider arbitrary amounts. The prover infers what `Intake` guarantees about every `PayoutReviewed` it emits (`Intake`'s `require` bounds the amount), checks that contract at the emit with the solver, and assumes it in `PayoutGate`. Remove the bound from `Intake`'s `require` and both invariants become `VIOLATED`, with a trace that starts at `Intake` and reaches `PayoutGate`. See [inferred sender contracts](/verification/unbounded-proofs#inferred-sender-contracts).
 
 ## 6. Durable Outbox (`AORG012`)
 
@@ -285,6 +310,83 @@ FAIL: Static analysis errors detected.
 ```
 
 Calling `BankRail.transfer(payout_id, m.amount_usd)` as a standalone statement (without `let ref_id = ...`) moves it into the durable outbox and resolves `AORG012`.
+
+## 7. Sender Contracts and Bug Labels (`aorg prove`)
+
+`07-sender-contracts.aorg` sends the same refund message to two receivers. Both promise never to record more than $500, and both senders enforce that limit, in different ways:
+
+```aorg
+actor Intake keyed_by(order_id: Id) {
+  state { seen: Bool = false }
+  on r: RefundRequested from Customer {
+    require !seen && r.amount_usd > 0 && r.amount_usd <= 500
+    seen = true
+    emit RefundApproved(order_id, r.amount_usd) -> CheckedRefunds
+  }
+}
+
+actor CreditDesk keyed_by(order_id: Id) {
+  state { credit_usd: Int = 500 }
+  on r: RefundRequested from Customer {
+    require r.amount_usd > 0 && r.amount_usd <= credit_usd
+    credit_usd = credit_usd - r.amount_usd
+    emit RefundApproved(order_id, r.amount_usd) -> CreditRefunds
+  }
+}
+
+actor CheckedRefunds keyed_by(order_id: Id) {
+  state { last_usd: Int = 0 }
+  on m: RefundApproved from Intake { last_usd = m.amount_usd }
+}
+
+actor CreditRefunds keyed_by(order_id: Id) {
+  state { last_usd: Int = 0 }
+  on m: RefundApproved from CreditDesk { last_usd = m.amount_usd }
+}
+
+verify RefundLimits {
+  ...
+  invariant CheckedWithinLimit: always forall c in CheckedRefunds: c.last_usd >= 0 && c.last_usd <= 500
+  invariant CreditWithinLimit: always forall c in CreditRefunds: c.last_usd >= 0 && c.last_usd <= 500
+}
+```
+
+`aorg verify 07-sender-contracts.aorg` proves both invariants in the bounded scope. `aorg prove` removes the bounds:
+
+```sh
+aorg prove 07-sender-contracts.aorg
+```
+
+```aorg-output
+[INDUCT] CheckedRefunds.CheckedWithinLimit: PROVED (fuzz-validated fragment) Inductive: holds for all keys, all message payloads and all interleavings (1 handler(s)). Assumes inferred sender contract(s): Intake→RefundApproved.
+[INDUCT] CreditRefunds.CreditWithinLimit: LOCALLY REACHABLE Locally reachable: CreditRefunds's own turns reach the violation in 1 step(s), but the trace is not reproduced end-to-end. No trace from world inputs makes CreditDesk emit RefundApproved{order_id: "value0", amount_usd: 629} within 3 step(s) per producer. If CreditDesk must never send it, guard its `emit RefundApproved` so every payload satisfies `amount_usd <= 500`, or declare an invariant of CreditDesk that implies it; the inferred sender contract then rules this trace out. Treat it as a counterexample to induction until a sender trace exists.
+    reachable trace from the initial state:
+      step 1: on m: RefundApproved from CreditDesk
+        message: order_id="value0", m.order_id="value0", m.amount_usd=629
+        state  : last_usd=629
+[NOTE]   Inferred sender contract: CreditDesk emits RefundApproved only with `m.amount_usd > 0` (1 emit site(s); assumed by CreditRefunds).
+[NOTE]   Inferred sender contract: Intake emits RefundApproved only with `m.amount_usd > 0 && m.amount_usd <= 500` (1 emit site(s); assumed by CheckedRefunds).
+FAIL: 1/2 obligation(s) proven unboundedly; 1 fuzz-validated; 0 property(ies) bounded-only
+```
+
+- **`CheckedRefunds` is proved.** Its only sender is the actor `Intake`. The prover infers that `Intake` emits `RefundApproved` only with `0 < amount_usd <= 500`, checks that at the emit, and assumes it in `CheckedRefunds`.
+- **`CreditRefunds` is `LOCALLY REACHABLE`, not `VIOLATED`.** From the emit alone, the prover can only infer `amount_usd > 0`, because the limit lives in `CreditDesk`'s state. A $629 refund would break the invariant locally, but no run from world inputs makes `CreditDesk` send it, so this is not reported as a real bug. The detail suggests the sender bound that would rule it out.
+
+To fix it, state the sender's limit as an invariant. The prover proves it for `CreditDesk` and then uses it to infer the bound on every refund `CreditDesk` emits:
+
+```aorg
+invariant CreditStaysWithinLimit: always forall d in CreditDesk: d.credit_usd >= 0 && d.credit_usd <= 500
+```
+
+```aorg-output
+[INDUCT] CreditDesk.CreditStaysWithinLimit: PROVED (fuzz-validated fragment) ...
+[INDUCT] CheckedRefunds.CheckedWithinLimit: PROVED (fuzz-validated fragment) ... Assumes inferred sender contract(s): Intake→RefundApproved.
+[INDUCT] CreditRefunds.CreditWithinLimit: PROVED (fuzz-validated fragment) ... Assumes inferred sender contract(s): CreditDesk→RefundApproved.
+[NOTE]   Inferred sender contract (using the sender's invariants): CreditDesk emits RefundApproved only with `m.amount_usd > 0 && m.amount_usd <= 500` (1 emit site(s); assumed by CreditRefunds).
+[OK]     3/3 obligation(s) proven unboundedly; 3 fuzz-validated; 0 property(ies) bounded-only
+```
+
+Adding `&& r.amount_usd <= 500` to `CreditDesk`'s `require` works too. If a receiver also accepted the message from an agent or an external sender, no contract would be assumed. Their payloads are unconstrained, and both `aorg verify` and `aorg prove` would report the violation as a real bug.
 
 ## 8. Domain Blind Spot (`--refine-domains`)
 
