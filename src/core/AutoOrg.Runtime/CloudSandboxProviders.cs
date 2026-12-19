@@ -534,7 +534,7 @@ public sealed class AzureAcaSandboxProvider : IAgentSandboxProvider
 }
 
 /// <summary>
-/// Managed SaaS sandbox adapter supporting Daytona (`backend = "daytona"`) and E2B (`backend = "e2b"`).
+/// Managed SaaS sandbox adapter for Daytona (`backend = "daytona"`).
 /// </summary>
 public sealed class RemoteApiSandboxProvider : IAgentSandboxProvider
 {

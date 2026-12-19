@@ -680,7 +680,7 @@ public static class AgentSandboxFactory
                 "Built-in zero-dependency backends: local_dir, aca_sandbox, daytona, e2b."),
             "aca_sandbox" => new AzureAcaSandboxProvider(ctx),
             "daytona" => new RemoteApiSandboxProvider("daytona", ctx),
-            "e2b" => new RemoteApiSandboxProvider("e2b", ctx),
+            "e2b" => new E2BSandboxProvider(ctx),
             _ => throw new OrgBindingsValidationException(
                 $"Unknown [sandboxes].backend '{ctx.Binding.Backend}'. Built-in backends: local_dir, aca_sandbox, daytona, e2b; optional packages: docker (AutoOrg.Sandbox.Docker), k8s_agent_sandbox (AutoOrg.Sandbox.Kubernetes).")
         };
