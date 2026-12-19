@@ -131,7 +131,8 @@ Values you list for a message field are **added** to the derived domain; they ca
 | `Keys_<Actor>` | derived | Explicit key universe for an actor keyed by a non-`Id` field (for example `Keys_Ledger: {"alice", "bob"}`). |
 | `<field>` / `<TypeName>` | derived | Extra values for a message field (merged with the derived domain, or with every value of a `Bool`/enum/`Hash` type). |
 | `<tool op>` / `<extern fn>` | derived | Exact return values for that tool op or extern function. |
-| `MaxMailboxes` | `4` | Pending messages (a multiset: identical messages count separately). World inputs and approvals wait while it's full; an actor, timer, reminder or agent step that exceeds it fails with `MailboxLimitExceeded`. |
+| `MaxMailboxes` | `4` | Pending messages, including stashed envelopes (identical copies count separately). World inputs and approvals wait while it's full; an actor, timer, reminder or agent step that exceeds it fails with `MailboxLimitExceeded`. |
+| `MaxSuspendedTurns` | `4` | Simultaneous reentrant turns waiting on pre-commit effects across all instances. Verification fails if another turn could suspend beyond this limit; raise it to check that schedule. |
 | `MaxAgentSteps` | `4` | Agent steps per correlation before the harness escalates. |
 | `MaxWorldInputsPerKey` | `2` | Total inputs per `world_emit` declaration and key, including repeats. The key is the target actor's instance key or, for an agent, the tuple of `Id` fields (one shared budget if there are none). |
 | `FairDeliveryPerKey` | `false` | Split weak fairness for actor message handlers by instance key in BFS liveness checks. Supply exactly one Boolean. |

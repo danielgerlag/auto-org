@@ -236,6 +236,8 @@ public static partial class OrgModelChecker
             ["costUsd"] = TraceValue.Format(ws.CorrelationCostUsd),
             ["tokens"] = TraceValue.Format(ws.CorrelationTokens)
         };
+        if (ws.Stash.Count > 0)
+            globals["stashed"] = Set(ws.Stash.Select(s => $"{s.Message.Target}[{s.Key}] {s.Message.RenderedCore}"));
         if (ledger.Count > 0) globals["effectLedger"] = Set(ledger);
         return new TraceState(actors, mailbox, globals);
     }

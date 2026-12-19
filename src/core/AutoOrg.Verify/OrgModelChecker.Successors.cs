@@ -47,6 +47,7 @@ public static partial class OrgModelChecker
         public int MaxMailbox { get; init; }
         public int MaxAgentSteps { get; init; }
         public int MaxRepeatTicks { get; init; }
+        public int MaxSuspendedTurns { get; init; }
         public int MaxWorldPerKey { get; init; }
         public int MaxEmitsPerActivation { get; init; }
         public bool PinAgentKeys { get; init; }
@@ -168,6 +169,7 @@ public static partial class OrgModelChecker
             MaxMailbox = IntBound(verify, "MaxMailboxes", VerificationDefaults.MaxMailboxes),
             MaxAgentSteps = IntBound(verify, "MaxAgentSteps", VerificationDefaults.MaxAgentSteps),
             MaxRepeatTicks = IntBound(verify, "MaxRepeatTicks", VerificationDefaults.MaxRepeatTicks),
+            MaxSuspendedTurns = IntBound(verify, "MaxSuspendedTurns", VerificationDefaults.MaxSuspendedTurns),
             MaxWorldPerKey = IntBound(verify, MaxWorldInputsPerKeyBound, DefaultMaxWorldInputsPerKey),
             MaxEmitsPerActivation = IntBound(verify, MaxAgentEmitsPerActivationBound, DefaultMaxAgentEmitsPerActivation),
             PinAgentKeys = !(verify.Bounds.TryGetValue(AgentKeyPinningBound, out var akp) && akp.Count > 0 && !ExprEvaluator.ToBool(akp[0])),
@@ -259,7 +261,7 @@ public static partial class OrgModelChecker
         public required OrgEnvelope Envelope { get; init; }
         public int? SuspendedIndex { get; init; }
         public string TickName { get; init; } = "";
-        public bool AllowYield { get; init; }
+        public bool AllowYield => Actor.IsReentrant || Handler.IsReentrant;
     }
 
     private static void ExpandActorMessage(CheckerContext ctx, WorldState curr, int mi, ActorDecl actor, SuccessorBatch successors)
@@ -317,8 +319,7 @@ public static partial class OrgModelChecker
             Handler = handler,
             Kind = TurnKind.Message,
             ActionPrefix = $"on {env.MsgType} from {env.Sender}",
-            Envelope = orgEnv,
-            AllowYield = (actor.IsReentrant || handler.IsReentrant) && curr.SuspendedTurns.Count < 2
+            Envelope = orgEnv
         };
         StartTurn(ctx, run, successors);
     }
@@ -407,6 +408,12 @@ public static partial class OrgModelChecker
                 }
                 if (run.AllowYield && need.Effect is not EvalDecisionEffect)
                 {
+                    if (run.PreTurn.SuspendedTurns.Count >= ctx.MaxSuspendedTurns)
+                    {
+                        var reason = $"Reentrant turn would exceed MaxSuspendedTurns={ctx.MaxSuspendedTurns}; raise the bound to explore this schedule.";
+                        ctx.Cov?.LimitReached(reason);
+                        throw new ExpansionException(reason);
+                    }
                     var parked = run.PreTurn.Clone();
                     parked.Tunables = stateTunables;
                     parked.CorrelationCostUsd = Math.Round(parked.CorrelationCostUsd + extraCost + cost, 6);
@@ -452,10 +459,17 @@ public static partial class OrgModelChecker
                 break;
             }
 
-            case Stashed:
-                // `stash_until` not yet satisfied: the message stays pending (the runtime replays it after the instance's
-                // next commit, the only thing that can change the condition), so this branch has no successor.
+            case Stashed stashed:
+            {
+                var next = run.PreTurn.Clone();
+                next.Tunables = stateTunables;
+                next.CorrelationCostUsd = Math.Round(next.CorrelationCostUsd + extraCost, 6);
+                var env = stashed.Envelope;
+                next.Stash = next.Stash.Add((run.Key, new MsgEnvelope(env.Sender, env.Target, env.MsgType,
+                    new Dictionary<string, object?>(env.Payload, StringComparer.Ordinal))));
+                Emit(ctx, run, next, $"{desc} [stashed]", effects, TurnOutcome.Stashed, guards, successors);
                 break;
+            }
 
             case ContractViolation cv:
             {
@@ -485,6 +499,13 @@ public static partial class OrgModelChecker
                 next.Tunables = stateTunables;
                 double cost = extraCost;
                 next.ActorStates[run.Actor.Name][run.Key] = new Instance(c.NewState.Fields, c.NewState.EffectLedger);
+                // Only this instance's commit releases its deferred envelopes, including identical copies.
+                if (next.Stash.Count > 0)
+                {
+                    foreach (var (key, message) in next.Stash)
+                        if (message.Target == run.Actor.Name && key == run.Key) next.Mailbox.Add(message);
+                    next.Stash = next.Stash.RemoveAll(s => s.Message.Target == run.Actor.Name && s.Key == run.Key);
+                }
                 ApplyOutbox(ctx, next, run.Actor, run.Key, c.Outbox, ref cost);
                 next.Tunables = PruneDeadTunables(ctx, next);
                 next.CorrelationCostUsd = Math.Round(next.CorrelationCostUsd + cost, 6);
@@ -1057,8 +1078,7 @@ public static partial class OrgModelChecker
             Kind = kind,
             TickName = tick.Name,
             ActionPrefix = kind == TurnKind.Timer ? $"on timer {tick.Name}" : $"on reminder {tick.Name}",
-            Envelope = new OrgEnvelope("m", "c", sender, actor.Name, handler.MsgType, new Dictionary<string, object?>(StringComparer.Ordinal)),
-            AllowYield = (actor.IsReentrant || handler.IsReentrant) && curr.SuspendedTurns.Count < 2
+            Envelope = new OrgEnvelope("m", "c", sender, actor.Name, handler.MsgType, new Dictionary<string, object?>(StringComparer.Ordinal))
         };
         StartTurn(ctx, run, successors);
     }
@@ -1106,8 +1126,7 @@ public static partial class OrgModelChecker
                     Kind = TurnKind.Resume,
                     SuspendedIndex = si,
                     ActionPrefix = $"resume reentrant {session0.Envelope.MsgType} [{(label.Length > 0 ? label.Trim(' ', '[', ']') : name)}]",
-                    Envelope = session0.Envelope,
-                    AllowYield = (actor.IsReentrant || handler.IsReentrant) && resumed.SuspendedTurns.Count < 2
+                    Envelope = session0.Envelope
                 };
                 var guards = ctx.RecordGuards ? new List<GuardEvaluation>() : null;
                 var first = Observe(ctx, guards, () => session.Resume(susp.Pending.ContinuationId, value));

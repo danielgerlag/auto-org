@@ -19,7 +19,7 @@ public sealed record TraceMessage(string Sender, string Target, string MsgType, 
 public sealed record EffectResult(string Kind, string Name, object? Value, IReadOnlyDictionary<string, double>? Tunables = null);
 
 /// <summary>How an actor turn ended. <c>Suspended</c> means a reentrant turn yielded at a pre-commit effect.</summary>
-public enum TurnOutcome { Committed, GuardBlocked, Suspended, Dropped }
+public enum TurnOutcome { Committed, GuardBlocked, Suspended, Dropped, Stashed }
 
 /// <summary>A <c>world_emit</c> input.</summary>
 public sealed record WorldInputEvent(string ExternalName, TraceMessage Message) : TraceEvent;

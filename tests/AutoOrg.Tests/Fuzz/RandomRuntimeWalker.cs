@@ -16,7 +16,7 @@ public sealed record RandomWalkViolation(string Property, IReadOnlyList<string> 
 /// spec's own literals and their neighbours, strings of many lengths; under `AutoDomains: {false}` explicitly bounded
 /// payload fields take only their listed values). It only takes steps the verified scope allows
 /// (world inputs per key, mailbox size, `Id` universes, extern/tool bounds and `ensures`, tunables at the envelope points
-/// the checkers sweep, at most two parked reentrant turns), so if the BFS checker passed a spec, no walk may break one of
+/// the checkers sweep, `MaxSuspendedTurns`), so if the BFS checker passed a spec, no walk may break one of
 /// its invariants (including correlation-cost ones). Reentrant turns may park at a pre-commit effect and later resume
 /// rebased onto the latest state, as at runtime. Agents, approvals and ticks are never delivered: leaving them pending
 /// is a valid prefix of a runtime execution, so the walks stay sound without modelling them.
@@ -42,6 +42,7 @@ public static class RandomRuntimeWalker
         public Dictionary<string, MsgDecl> Msgs { get; }
         public Dictionary<string, DecisionDecl> Decisions { get; }
         public int MaxMailbox { get; }
+        public int MaxSuspendedTurns { get; }
         public int MaxWorldPerKey { get; }
         /// <summary>`AutoDomains: {false}`: explicitly bounded fields only claim their listed values.</summary>
         public bool BoundsOnly { get; }
@@ -57,6 +58,7 @@ public static class RandomRuntimeWalker
             Msgs = spec.Messages.ToDictionary(m => m.Name, StringComparer.Ordinal);
             Decisions = spec.Decisions.ToDictionary(d => d.Name, StringComparer.Ordinal);
             MaxMailbox = Bound("MaxMailboxes", VerificationDefaults.MaxMailboxes);
+            MaxSuspendedTurns = Bound("MaxSuspendedTurns", VerificationDefaults.MaxSuspendedTurns);
             MaxWorldPerKey = Bound(OrgModelChecker.MaxWorldInputsPerKeyBound, 2);
             BoundsOnly = verify.Bounds.TryGetValue(ValueDomains.AutoDomainsBound, out var ad) && ad.Count > 0 && !ExprEvaluator.ToBool(ad[0]);
             CollectLiterals(spec.Actors.SelectMany(a => a.Handlers.SelectMany(h => h.Body)));
@@ -119,7 +121,7 @@ public static class RandomRuntimeWalker
         private readonly List<OrgEnvelope> _mailbox = [];
         private readonly Dictionary<(int, string), int> _firedPerKey = [];
         private readonly List<string> _trace = [];
-        // Reentrant turns parked at a pre-commit effect (at most two, like the checkers), resumed later on the latest state.
+        private int PendingCount => _mailbox.Count + _instances.Values.Sum(i => i.StashedEnvelopes.Count);
         private readonly List<(OrgStepKernel.TurnSession Session, NeedPreCommitEffect Need, string Label)> _parked = [];
         // The runtime fixes each tunable once per deployment; the checkers sweep {min, default, max}.
         private readonly Dictionary<string, double> _tunables = new(StringComparer.Ordinal);
@@ -135,7 +137,7 @@ public static class RandomRuntimeWalker
             for (int step = 0; step < maxSteps; step++)
             {
                 var deliverable = Enumerable.Range(0, _mailbox.Count).Where(i => m.Actors.ContainsKey(_mailbox[i].Target)).ToList();
-                bool canInput = _mailbox.Count < m.MaxMailbox && m.Verify.ExternalEmits.Count > 0;
+                bool canInput = PendingCount < m.MaxMailbox && m.Verify.ExternalEmits.Count > 0;
                 if (!canInput && deliverable.Count == 0 && _parked.Count == 0) return null;
                 if (_parked.Count > 0 && (deliverable.Count == 0 && !canInput || rng.NextDouble() < 0.3))
                 {
@@ -154,7 +156,7 @@ public static class RandomRuntimeWalker
                     if (Deliver(env) is { } v) return v;
                 }
                 // Past the mailbox bound the checker would have stopped this path (or failed it), so stop the walk too.
-                if (_mailbox.Count > m.MaxMailbox) return null;
+                if (PendingCount > m.MaxMailbox) return null;
             }
             return null;
         }
@@ -259,7 +261,7 @@ public static class RandomRuntimeWalker
             while (outcome is NeedPreCommitEffect need)
             {
                 double cost = need.Effect is InvokePreCommitToolEffect te ? ToolCost(te.ToolName) : 0.0;
-                if ((actor.IsReentrant || session.Handler.IsReentrant) && need.Effect is not EvalDecisionEffect && _parked.Count < 2 && rng.NextDouble() < 0.35)
+                if ((actor.IsReentrant || session.Handler.IsReentrant) && need.Effect is not EvalDecisionEffect && _parked.Count < m.MaxSuspendedTurns && rng.NextDouble() < 0.35)
                 {
                     // Charged now, like the checkers: the call is in flight while other turns interleave.
                     _cost += spent + cost;
@@ -293,7 +295,7 @@ public static class RandomRuntimeWalker
                     }
                     _mailbox.AddRange(c.UnstashedToReplay);
                     _trace.Add($"{label} -> committed");
-                    return _mailbox.Count > m.MaxMailbox ? null : CheckInvariants();
+                    return PendingCount > m.MaxMailbox ? null : CheckInvariants();
                 case GuardBlocked:
                     // The outbox is discarded; pre-commit spend stays charged.
                     _cost += spent;
@@ -301,8 +303,9 @@ public static class RandomRuntimeWalker
                     return CheckInvariants();
                 case Stashed s:
                     _instances[(actor.Name, key)] = s.UpdatedState;
+                    _cost += spent;
                     _trace.Add($"{label} -> stashed");
-                    return null;
+                    return PendingCount > m.MaxMailbox ? null : CheckInvariants();
                 case ContractViolation cv:
                     _trace.Add($"{label} -> contract violation {cv.Code}");
                     return new RandomWalkViolation($"ContractViolation:{cv.Code}", _trace.ToList());
