@@ -78,6 +78,12 @@ verify RefundSafety {
   }
   input Customer: RefundRequested -> RefundAgent
 
+  effect PaymentsApi.refund from RefundGate {
+    invariant MatchesRecord:
+      state.refunded && amount_usd == state.refunded_usd && amount_usd > 0
+    at_most_once OneRefund by case_id
+  }
+
   for RefundGate {
     invariant LargeRefundApprovedByFinance:
       (refunded && refunded_usd > 1000) implies (FinanceLead in approvals)

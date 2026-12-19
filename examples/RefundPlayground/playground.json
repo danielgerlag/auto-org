@@ -39,7 +39,7 @@
     },
     {
       "id": "refunded",
-      "label": "Refund issued without approval",
+      "label": "Routed to automatic refund",
       "kind": "executed",
       "probe": "refunded && refunded_usd == {amount_usd} && !(FinanceLead in approvals)"
     }

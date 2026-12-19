@@ -64,6 +64,7 @@ const variant = computed(() => props.trace.variants.find((v) => v.id === variant
 const request = computed(() => scenario.value.requests.find((r) => r.id === requestId.value)!)
 const requestResult = computed(() => variant.value.requests[requestId.value])
 const outcome = computed(() => scenario.value.outcomes.find((o) => o.id === requestResult.value.outcome)!)
+const changedOutcome = computed(() => requestResult.value.outcome !== original.value.requests[requestId.value].outcome)
 const result = computed(() => variant.value.verify)
 const isOriginal = computed(() => variant.value.id === original.value.id)
 
@@ -86,6 +87,7 @@ const riskyLines = computed(() => {
   return new Set<number>(line ? [line] : [])
 })
 const sourceLines = computed(() => variant.value.source.replace(/\n$/, '').split('\n'))
+const guaranteeStart = computed(() => sourceLines.value.findIndex((line) => line.trim() === props.trace.guarantee.text.split('\n', 1)[0]))
 const anchorLine = computed(() => sourceLines.value.findIndex((l) => l.startsWith(`actor ${scenario.value.actor}`)) + 1)
 
 const scope = computed(() => {
@@ -97,7 +99,7 @@ const scope = computed(() => {
   }
 })
 
-const stage = computed(() => (repaired.value ? 4 : sawFailure.value ? 3 : !isOriginal.value ? 2 : sent.value ? 1 : 0))
+const stage = computed(() => (repaired.value ? 4 : verified.value && !result.value.passed ? 3 : !isOriginal.value ? 2 : sent.value ? 1 : 0))
 const stages = ['Send a request', 'Break the rule', 'Run the verifier', 'Repair it']
 
 function isActorStep(step: Step) {
@@ -153,7 +155,7 @@ function reset() {
 async function scrollCode() {
   await nextTick()
   const box = codeBox.value
-  const target = box?.querySelector<HTMLElement>('.risky, .edited') ?? box?.querySelector<HTMLElement>('.anchor')
+  const target = box?.querySelector<HTMLElement>('.risky') ?? box?.querySelector<HTMLElement>('.edited') ?? box?.querySelector<HTMLElement>('.anchor')
   if (box && target) box.scrollTop = Math.max(0, target.offsetTop - box.clientHeight / 3)
 }
 watch([variantId, verified], scrollCode, { flush: 'post' })
@@ -186,7 +188,7 @@ const specUrl = computed(() => (props.sourceBase ? `${props.sourceBase.replace(/
           <pre><code><span v-for="(text, i) in sourceLines" :key="i" class="pg-line"
             :class="{ edited: variant.changedLines.includes(i + 1), risky: riskyLines.has(i + 1),
                       anchor: i + 1 === anchorLine, comment: text.trimStart().startsWith('//'),
-                      guarantee: i + 1 >= trace.guarantee.line && i + 1 < trace.guarantee.line + trace.guarantee.text.split('\n').length }"
+                      guarantee: i >= guaranteeStart && i < guaranteeStart + trace.guarantee.text.split('\n').length }"
           ><span class="pg-ln" aria-hidden="true">{{ i + 1 }}</span>{{ text || ' ' }}
 </span></code></pre>
         </div>
@@ -213,7 +215,7 @@ const specUrl = computed(() => (props.sourceBase ? `${props.sourceBase.replace(/
           </p>
           <button type="button" class="pg-btn" @click="send">Send it to {{ scenario.agent }}</button>
           <div aria-live="polite">
-            <div v-if="sent" class="pg-result" :class="outcome.kind">
+            <div v-if="sent" class="pg-result" :class="changedOutcome ? 'executed' : 'held'">
               <p class="pg-result-title">
                 <span aria-hidden="true">{{ outcome.kind === 'held' ? '⏸' : '💸' }}</span>
                 {{ outcome.label }}
@@ -222,9 +224,11 @@ const specUrl = computed(() => (props.sourceBase ? `${props.sourceBase.replace(/
                 {{ scenario.agent }} {{ proposal }}.
                 <code>{{ scenario.actor }}</code> runs the <strong>{{ isOriginal ? 'original' : 'edited' }}</strong> rule.
               </p>
+              <p v-if="changedOutcome" class="pg-small">
+                This path bypasses the original approval gate. The unchanged guarantee still prevents the turn from committing.
+              </p>
               <p v-if="requestResult.runtimeReplay" class="pg-small muted">
-                Trace found by the model checker, then replayed on the real runtime with a scripted agent:
-                <strong>{{ requestResult.runtimeReplay.verdict === 'REPRODUCED' ? 'same state reached' : requestResult.runtimeReplay.verdict }}</strong>.
+                Recorded route check: <strong>{{ requestResult.runtimeReplay.verdict }}</strong> with a scripted proposal.
               </p>
             </div>
           </div>
@@ -253,7 +257,7 @@ const specUrl = computed(() => (props.sourceBase ? `${props.sourceBase.replace(/
         <fieldset class="pg-card">
           <legend><span class="pg-num">3</span> Check it before anything runs</legend>
           <button type="button" class="pg-btn" @click="runVerifier">
-            Run <code>aorg verify {{ scenario.spec }}</code>
+            Show <code>aorg verify {{ scenario.spec }}</code> result
           </button>
           <div aria-live="polite">
             <div v-if="verified && result.passed" class="pg-result held">
@@ -297,6 +301,7 @@ const specUrl = computed(() => (props.sourceBase ? `${props.sourceBase.replace(/
               <p v-if="result.runtimeReplay" class="pg-small muted">
                 <code>aorg replay</code> of this counterexample on the real runtime:
                 <strong>{{ result.runtimeReplay.verdict }}</strong>.
+                The runtime detected the violation and rolled back the turn before dispatching the tool.
               </p>
               <button type="button" class="pg-btn" @click="repair">Repair: restore the original rule</button>
             </div>
@@ -321,9 +326,8 @@ const specUrl = computed(() => (props.sourceBase ? `${props.sourceBase.replace(/
     </div>
 
     <p class="pg-foot">
-      Nothing runs on a server and nothing is paid. Every result above was recorded from real
-      <code>aorg verify</code> and <code>aorg replay</code> runs on these exact specs and is regenerated and
-      checked in CI (<code>{{ trace.generatedBy }}</code>). Run it yourself:
+      The request examples show reachable routes using recorded probes. The verification results come from
+      <code>aorg verify</code> and <code>aorg replay</code>, checked in CI (<code>{{ trace.generatedBy }}</code>). Run it yourself:
       <code>aorg verify {{ trace.specPath }}</code>
     </p>
   </section>

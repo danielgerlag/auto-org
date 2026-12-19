@@ -40,7 +40,7 @@ import refundDesk from '../examples/RefundPlayground/playground.trace.json'
 
 ## Break an approval gate and watch the verifier catch it {#try-it}
 
-An AI agent handles refund requests. It can be wrong or prompt-injected, so it may only *propose* a refund; a deterministic `RefundGate` actor decides whether money moves, and refunds over $1,000 need FinanceLead's approval. Send the agent a $10,000 request, then weaken the rule and run the verifier. It finds a concrete counterexample and points at the instruction that let it through. Repair the rule and the guarantee holds again.
+Refunds over $1,000 need FinanceLead approval. Send the agent a $10,000 request, then change the rule and see the smallest refund that would slip past the gate. This playground uses a scripted agent and recorded verifier traces. No real money moves.
 
 <VerificationPlayground :trace="refundDesk" source-base="https://github.com/danielgerlag/auto-org/blob/main" />
 </div>

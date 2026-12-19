@@ -43,7 +43,7 @@
       },
       {
         "id": "refunded",
-        "label": "Refund issued without approval",
+        "label": "Routed to automatic refund",
         "kind": "executed",
         "probe": "refunded && refunded_usd == {amount_usd} && !(FinanceLead in approvals)"
       }
@@ -51,7 +51,7 @@
   },
   "guarantee": {
     "name": "LargeRefundApprovedByFinance",
-    "line": 82,
+    "line": 88,
     "text": "invariant LargeRefundApprovedByFinance:\n  (refunded && refunded_usd > 1000) implies (FinanceLead in approvals)"
   },
   "variants": [
@@ -59,23 +59,29 @@
       "id": "original",
       "label": "Original rule",
       "description": "",
-      "source": "// Refund desk used by the interactive playground on the docs homepage.\n// A fallible AI agent reads the customer's message and proposes a refund.\n// The RefundGate actor, not the agent, decides whether money moves.\n\norg RefundDesk version \"1.0.0\"\n\nmsg RefundRequested(case_id: Id, message: Str)\nmsg RefundProposed(case_id: Id, amount_usd: Int)\nmsg RefundIssued(case_id: Id, amount_usd: Int)\n\napproval ApproveRefund(case_id: Id, amount_usd: Int) {\n  prompt \"Approve refund over $1,000\"\n}\n\nrole FinanceLead sla 4h timeout expire\n\nirreversible tool PaymentsApi {\n  refund(case_id: Id, amount_usd: Int) -> Str\n}\n\n// The agent can only propose. It may misread, hallucinate, or be prompt-injected.\nagent RefundAgent {\n  model \"fast-llm\" turns 2\n  receives RefundRequested\n  emits RefundProposed -> RefundGate\n\n  \"\"\"\n    Read the customer's message and propose the refund amount in whole US dollars.\n  \"\"\"\n}\n\nactor RefundGate[case_id: Id] {\n  state {\n    refunded = false\n    refunded_usd = 0\n    pending_usd = 0\n    approvals: Set<Role> = {}\n  }\n\n  action pay(amount: Int) {\n    refunded = true\n    refunded_usd = amount\n    call PaymentsApi.refund(case_id, amount)\n    emit RefundIssued(case_id, amount) -> External\n  }\n\n  on p: RefundProposed from RefundAgent {\n    require !refunded && pending_usd == 0 && p.amount_usd > 0\n    if p.amount_usd <= 1000 {\n      do pay(p.amount_usd)\n    } else {\n      pending_usd = p.amount_usd\n      assign ApproveRefund(case_id, pending_usd) -> FinanceLead\n        for PaymentsApi.refund(case_id, pending_usd)\n    }\n  }\n\n  on sig: ApproveRefund from FinanceLead {\n    require !refunded && pending_usd > 0\n    if sig.approved {\n      approvals += sig.role\n      do pay(pending_usd)\n    }\n    pending_usd = 0\n  }\n}\n\npolicy RefundControls {\n  deny agent(*) -> tool(PaymentsApi)\n}\n\nverify RefundSafety {\n  bounds {\n    Id: {\"CASE-1\"}\n    amount_usd: {250, 10000}\n    max_mailboxes: 4\n    max_agent_steps: 2\n  }\n  input Customer: RefundRequested -> RefundAgent\n\n  for RefundGate {\n    invariant LargeRefundApprovedByFinance:\n      (refunded && refunded_usd > 1000) implies (FinanceLead in approvals)\n  }\n}\n",
+      "source": "// Refund desk used by the interactive playground on the docs homepage.\n// A fallible AI agent reads the customer's message and proposes a refund.\n// The RefundGate actor, not the agent, decides whether money moves.\n\norg RefundDesk version \"1.0.0\"\n\nmsg RefundRequested(case_id: Id, message: Str)\nmsg RefundProposed(case_id: Id, amount_usd: Int)\nmsg RefundIssued(case_id: Id, amount_usd: Int)\n\napproval ApproveRefund(case_id: Id, amount_usd: Int) {\n  prompt \"Approve refund over $1,000\"\n}\n\nrole FinanceLead sla 4h timeout expire\n\nirreversible tool PaymentsApi {\n  refund(case_id: Id, amount_usd: Int) -> Str\n}\n\n// The agent can only propose. It may misread, hallucinate, or be prompt-injected.\nagent RefundAgent {\n  model \"fast-llm\" turns 2\n  receives RefundRequested\n  emits RefundProposed -> RefundGate\n\n  \"\"\"\n    Read the customer's message and propose the refund amount in whole US dollars.\n  \"\"\"\n}\n\nactor RefundGate[case_id: Id] {\n  state {\n    refunded = false\n    refunded_usd = 0\n    pending_usd = 0\n    approvals: Set<Role> = {}\n  }\n\n  action pay(amount: Int) {\n    refunded = true\n    refunded_usd = amount\n    call PaymentsApi.refund(case_id, amount)\n    emit RefundIssued(case_id, amount) -> External\n  }\n\n  on p: RefundProposed from RefundAgent {\n    require !refunded && pending_usd == 0 && p.amount_usd > 0\n    if p.amount_usd <= 1000 {\n      do pay(p.amount_usd)\n    } else {\n      pending_usd = p.amount_usd\n      assign ApproveRefund(case_id, pending_usd) -> FinanceLead\n        for PaymentsApi.refund(case_id, pending_usd)\n    }\n  }\n\n  on sig: ApproveRefund from FinanceLead {\n    require !refunded && pending_usd > 0\n    if sig.approved {\n      approvals += sig.role\n      do pay(pending_usd)\n    }\n    pending_usd = 0\n  }\n}\n\npolicy RefundControls {\n  deny agent(*) -> tool(PaymentsApi)\n}\n\nverify RefundSafety {\n  bounds {\n    Id: {\"CASE-1\"}\n    amount_usd: {250, 10000}\n    max_mailboxes: 4\n    max_agent_steps: 2\n  }\n  input Customer: RefundRequested -> RefundAgent\n\n  effect PaymentsApi.refund from RefundGate {\n    invariant MatchesRecord:\n      state.refunded && amount_usd == state.refunded_usd && amount_usd > 0\n    at_most_once OneRefund by case_id\n  }\n\n  for RefundGate {\n    invariant LargeRefundApprovedByFinance:\n      (refunded && refunded_usd > 1000) implies (FinanceLead in approvals)\n  }\n}\n",
       "changedLines": [],
       "verify": {
         "exitCode": 0,
-        "output": "[PARSE]  RefundDesk v1.0.0 | contract=96703312d8ae | law=6de6c68649e5\n[STATIC] PASS (0 warning(s))\n[MODEL]  RefundSafety: PASS (states=874, transitions=2860)\n  [BOUNDS] RefundSafety: AutoDomains=True Id={CASE-1} amount_usd={250,10000}\n  [LIMITS] MaxStates=200000 MaxMailboxes=4 MaxAgentSteps=2 MaxRepeatTicks=2 MaxSuspendedTurns=4 MaxWorldInputsPerKey=2 MaxAgentEmitsPerActivation=2 AgentKeyPinning=True AgentStepCostUsd=0.25 AgentStepTokens=1000\n  [ASSUME] world inputs: Customer:RefundRequested->RefundAgent (fair)\n  [ASSUME] delivery: reliable unordered mailbox; fresh inputs, no transport loss or duplication; ephemeral timers may be lost\n  [ASSUME] scheduling: not used for safety\n  [PROPERTY] RefundSafety.LargeRefundApprovedByFinance (invariant, bfs, exhaustive finite): PROVED\n[COVER]  handlers=2/2 branches=4/4 decision_rows=0/0 vacuous_invariants=0 vacuous_temporals=0 keys=RefundGate:1\n[REDUCE] partial-order: steps of different `case_id` correlation keys that commute are not interleaved in every order\n  [WARN] Bound: World inputs were limited to 2 per key for `input Customer: RefundRequested -> RefundAgent`; raise `max_world_inputs_per_key` to explore longer input sequences.\n  [WARN] Coverage: unprotected irreversible operation: PaymentsApi.refund\n  [DOMAIN] msg:ApproveRefund.approved = {False, True}\n  [DOMAIN] msg:RefundProposed.amount_usd = {-1, 0, 1, 250, 1000, 1001, 10000}\n  [DOMAIN] msg:RefundRequested.case_id = {\"CASE-1\"}\n  [DOMAIN] msg:RefundRequested.message = {\"message_val\"}\n  [KEYS]   RefundGate = 1\n[MATRIX]   Assurance by declared property:\n  bounded-exhaustive      RefundSafety.LargeRefundApprovedByFinance\n  1 property: no unbounded proof in this run. Fix: Run `aorg prove` (or `aorg verify --backend induction`) for an unbounded proof.\n[OK]     Verification completed.",
+        "output": "[PARSE]  RefundDesk v1.0.0 | contract=96703312d8ae | law=49d7263e18c6\n[STATIC] PASS (0 warning(s))\n[MODEL]  RefundSafety: PASS (states=2593, transitions=9133)\n  [BOUNDS] RefundSafety: AutoDomains=True Id={CASE-1} amount_usd={250,10000}\n  [LIMITS] MaxStates=200000 MaxMailboxes=4 MaxAgentSteps=2 MaxRepeatTicks=2 MaxSuspendedTurns=4 MaxWorldInputsPerKey=2 MaxAgentEmitsPerActivation=2 AgentKeyPinning=True AgentStepCostUsd=0.25 AgentStepTokens=1000\n  [ASSUME] world inputs: Customer:RefundRequested->RefundAgent (fair)\n  [ASSUME] delivery: reliable unordered mailbox; fresh inputs, no transport loss or duplication; ephemeral timers may be lost\n  [ASSUME] scheduling: not used for safety\n  [PROPERTY] RefundSafety.LargeRefundApprovedByFinance (invariant, bfs, exhaustive finite): PROVED\n  [PROPERTY] RefundSafety.MatchesRecord (effect, bfs, exhaustive finite): PROVED\n  [PROPERTY] RefundSafety.OneRefund (effect, bfs, exhaustive finite): PROVED\n[COVER]  handlers=2/2 branches=4/4 decision_rows=0/0 vacuous_invariants=0 vacuous_temporals=0 keys=RefundGate:1\n  [WARN] Bound: World inputs were limited to 2 per key for `input Customer: RefundRequested -> RefundAgent`; raise `max_world_inputs_per_key` to explore longer input sequences.\n[EFFECT] bounded MatchesRecord on PaymentsApi.refund from RefundGate: matches=727, triggers=727\n[EFFECT] bounded OneRefund on PaymentsApi.refund from RefundGate: matches=727, triggers=727\n  [DOMAIN] msg:ApproveRefund.approved = {False, True}\n  [DOMAIN] msg:RefundProposed.amount_usd = {-3, -2, -1, 0, 1, 2, 3, 250, 1000, 1001, 1002, 1003, 10000}\n  [DOMAIN] msg:RefundRequested.case_id = {\"CASE-1\"}\n  [DOMAIN] msg:RefundRequested.message = {\"message_val\"}\n  [KEYS]   RefundGate = 1\n[MATRIX]   Assurance by declared property:\n  bounded-exhaustive      RefundSafety.LargeRefundApprovedByFinance\n  bounded-exhaustive      RefundSafety.MatchesRecord\n  bounded-exhaustive      RefundSafety.OneRefund\n  3 properties: no unbounded proof in this run. Fix: Run `aorg prove` (or `aorg verify --backend induction`) for an unbounded proof.\n[OK]     Verification completed.",
         "domains": {
           "ApproveRefund.approved": [
             "False",
             "True"
           ],
           "RefundProposed.amount_usd": [
+            "-3",
+            "-2",
             "-1",
             "0",
             "1",
+            "2",
+            "3",
             "250",
             "1000",
             "1001",
+            "1002",
+            "1003",
             "10000"
           ],
           "RefundRequested.case_id": [
@@ -88,8 +94,8 @@
         "passed": true,
         "violatedProperty": null,
         "steps": [],
-        "states": 874,
-        "transitions": 2860
+        "states": 2593,
+        "transitions": 9133
       },
       "requests": {
         "large": {
@@ -280,6 +286,12 @@
                   "before": "0",
                   "after": "250",
                   "kind": "changed"
+                },
+                {
+                  "path": "effectLedger",
+                  "before": null,
+                  "after": "{RefundGate[CASE-1]:once:PaymentsApi.refund}",
+                  "kind": "added"
                 }
               ]
             }
@@ -296,23 +308,31 @@
       "id": "raise-limit",
       "label": "Raise the auto-refund limit",
       "description": "Finance is swamped, so let refunds up to $10,000 go through automatically.",
-      "source": "// Refund desk used by the interactive playground on the docs homepage.\n// A fallible AI agent reads the customer's message and proposes a refund.\n// The RefundGate actor, not the agent, decides whether money moves.\n\norg RefundDesk version \"1.0.0\"\n\nmsg RefundRequested(case_id: Id, message: Str)\nmsg RefundProposed(case_id: Id, amount_usd: Int)\nmsg RefundIssued(case_id: Id, amount_usd: Int)\n\napproval ApproveRefund(case_id: Id, amount_usd: Int) {\n  prompt \"Approve refund over $1,000\"\n}\n\nrole FinanceLead sla 4h timeout expire\n\nirreversible tool PaymentsApi {\n  refund(case_id: Id, amount_usd: Int) -> Str\n}\n\n// The agent can only propose. It may misread, hallucinate, or be prompt-injected.\nagent RefundAgent {\n  model \"fast-llm\" turns 2\n  receives RefundRequested\n  emits RefundProposed -> RefundGate\n\n  \"\"\"\n    Read the customer's message and propose the refund amount in whole US dollars.\n  \"\"\"\n}\n\nactor RefundGate[case_id: Id] {\n  state {\n    refunded = false\n    refunded_usd = 0\n    pending_usd = 0\n    approvals: Set<Role> = {}\n  }\n\n  action pay(amount: Int) {\n    refunded = true\n    refunded_usd = amount\n    call PaymentsApi.refund(case_id, amount)\n    emit RefundIssued(case_id, amount) -> External\n  }\n\n  on p: RefundProposed from RefundAgent {\n    require !refunded && pending_usd == 0 && p.amount_usd > 0\n    if p.amount_usd <= 10000 {\n      do pay(p.amount_usd)\n    } else {\n      pending_usd = p.amount_usd\n      assign ApproveRefund(case_id, pending_usd) -> FinanceLead\n        for PaymentsApi.refund(case_id, pending_usd)\n    }\n  }\n\n  on sig: ApproveRefund from FinanceLead {\n    require !refunded && pending_usd > 0\n    if sig.approved {\n      approvals += sig.role\n      do pay(pending_usd)\n    }\n    pending_usd = 0\n  }\n}\n\npolicy RefundControls {\n  deny agent(*) -> tool(PaymentsApi)\n}\n\nverify RefundSafety {\n  bounds {\n    Id: {\"CASE-1\"}\n    amount_usd: {250, 10000}\n    max_mailboxes: 4\n    max_agent_steps: 2\n  }\n  input Customer: RefundRequested -> RefundAgent\n\n  for RefundGate {\n    invariant LargeRefundApprovedByFinance:\n      (refunded && refunded_usd > 1000) implies (FinanceLead in approvals)\n  }\n}\n",
+      "source": "// Refund desk used by the interactive playground on the docs homepage.\n// A fallible AI agent reads the customer's message and proposes a refund.\n// The RefundGate actor, not the agent, decides whether money moves.\n\norg RefundDesk version \"1.0.0\"\n\nmsg RefundRequested(case_id: Id, message: Str)\nmsg RefundProposed(case_id: Id, amount_usd: Int)\nmsg RefundIssued(case_id: Id, amount_usd: Int)\n\napproval ApproveRefund(case_id: Id, amount_usd: Int) {\n  prompt \"Approve refund over $1,000\"\n}\n\nrole FinanceLead sla 4h timeout expire\n\nirreversible tool PaymentsApi {\n  refund(case_id: Id, amount_usd: Int) -> Str\n}\n\n// The agent can only propose. It may misread, hallucinate, or be prompt-injected.\nagent RefundAgent {\n  model \"fast-llm\" turns 2\n  receives RefundRequested\n  emits RefundProposed -> RefundGate\n\n  \"\"\"\n    Read the customer's message and propose the refund amount in whole US dollars.\n  \"\"\"\n}\n\nactor RefundGate[case_id: Id] {\n  state {\n    refunded = false\n    refunded_usd = 0\n    pending_usd = 0\n    approvals: Set<Role> = {}\n  }\n\n  action pay(amount: Int) {\n    refunded = true\n    refunded_usd = amount\n    call PaymentsApi.refund(case_id, amount)\n    emit RefundIssued(case_id, amount) -> External\n  }\n\n  on p: RefundProposed from RefundAgent {\n    require !refunded && pending_usd == 0 && p.amount_usd > 0\n    if p.amount_usd <= 10000 {\n      do pay(p.amount_usd)\n    } else {\n      pending_usd = p.amount_usd\n      assign ApproveRefund(case_id, pending_usd) -> FinanceLead\n        for PaymentsApi.refund(case_id, pending_usd)\n    }\n  }\n\n  on sig: ApproveRefund from FinanceLead {\n    require !refunded && pending_usd > 0\n    if sig.approved {\n      approvals += sig.role\n      do pay(pending_usd)\n    }\n    pending_usd = 0\n  }\n}\n\npolicy RefundControls {\n  deny agent(*) -> tool(PaymentsApi)\n}\n\nverify RefundSafety {\n  bounds {\n    Id: {\"CASE-1\"}\n    amount_usd: {250, 10000}\n    max_mailboxes: 4\n    max_agent_steps: 2\n  }\n  input Customer: RefundRequested -> RefundAgent\n\n  effect PaymentsApi.refund from RefundGate {\n    invariant MatchesRecord:\n      state.refunded && amount_usd == state.refunded_usd && amount_usd > 0\n    at_most_once OneRefund by case_id\n  }\n\n  for RefundGate {\n    invariant LargeRefundApprovedByFinance:\n      (refunded && refunded_usd > 1000) implies (FinanceLead in approvals)\n  }\n}\n",
       "changedLines": [
         49
       ],
       "verify": {
         "exitCode": 1,
-        "output": "[PARSE]  RefundDesk v1.0.0 | contract=96703312d8ae | law=c5f19eb28546\n[STATIC] PASS (0 warning(s))\n[MODEL]  RefundSafety: FAIL (states=81, transitions=120)\n  [BOUNDS] RefundSafety: AutoDomains=True Id={CASE-1} amount_usd={250,10000}\n  [LIMITS] MaxStates=200000 MaxMailboxes=4 MaxAgentSteps=2 MaxRepeatTicks=2 MaxSuspendedTurns=4 MaxWorldInputsPerKey=2 MaxAgentEmitsPerActivation=2 AgentKeyPinning=True AgentStepCostUsd=0.25 AgentStepTokens=1000\n  [ASSUME] world inputs: Customer:RefundRequested->RefundAgent (fair)\n  [ASSUME] delivery: reliable unordered mailbox; fresh inputs, no transport loss or duplication; ephemeral timers may be lost\n  [ASSUME] scheduling: not used for safety\n  [PROPERTY] RefundSafety.LargeRefundApprovedByFinance (invariant, bfs, bounded): VIOLATED (inspect the counterexample)\n[COVER]  handlers=1/2 branches=1/4 decision_rows=0/0 partial exploration; vacuity unknown keys=RefundGate:1\n[REDUCE] partial-order: steps of different `case_id` correlation keys that commute are not interleaved in every order\n  [WARN] Bound: World inputs were limited to 2 per key for `input Customer: RefundRequested -> RefundAgent`; raise `max_world_inputs_per_key` to explore longer input sequences.\n  [DOMAIN] msg:RefundProposed.amount_usd = {-1, 0, 1, 250, 1000, 1001, 10000, 10001}\n  [DOMAIN] msg:RefundRequested.case_id = {\"CASE-1\"}\n  [DOMAIN] msg:RefundRequested.message = {\"message_val\"}\n  [KEYS]   RefundGate = 1\n[TEST]   Emitted RefundDesk_RefundSafety.replay.json + RefundDesk_RefundSafety_CounterexampleTests.cs\n[MATRIX]   Assurance by declared property:\n  violated                RefundSafety.LargeRefundApprovedByFinance\n                          ↳ bounded model checking found a counterexample. Fix: Inspect the counterexample (`aorg viz <spec>` animates it), then fix the handler or the property.",
+        "output": "[PARSE]  RefundDesk v1.0.0 | contract=96703312d8ae | law=1637b69b2f68\n[STATIC] PASS (0 warning(s))\n[MODEL]  RefundSafety: FAIL (states=199, transitions=292)\n  [BOUNDS] RefundSafety: AutoDomains=True Id={CASE-1} amount_usd={250,10000}\n  [LIMITS] MaxStates=200000 MaxMailboxes=4 MaxAgentSteps=2 MaxRepeatTicks=2 MaxSuspendedTurns=4 MaxWorldInputsPerKey=2 MaxAgentEmitsPerActivation=2 AgentKeyPinning=True AgentStepCostUsd=0.25 AgentStepTokens=1000\n  [ASSUME] world inputs: Customer:RefundRequested->RefundAgent (fair)\n  [ASSUME] delivery: reliable unordered mailbox; fresh inputs, no transport loss or duplication; ephemeral timers may be lost\n  [ASSUME] scheduling: not used for safety\n  [PROPERTY] RefundSafety.LargeRefundApprovedByFinance (invariant, bfs, bounded): VIOLATED (inspect the counterexample)\n  [PROPERTY] RefundSafety.MatchesRecord (effect, bfs, bounded): INCONCLUSIVE (run stopped before a verdict)\n  [PROPERTY] RefundSafety.OneRefund (effect, bfs, bounded): INCONCLUSIVE (run stopped before a verdict)\n[COVER]  handlers=1/2 branches=1/4 decision_rows=0/0 partial exploration; vacuity unknown keys=RefundGate:1\n  [WARN] Bound: World inputs were limited to 2 per key for `input Customer: RefundRequested -> RefundAgent`; raise `max_world_inputs_per_key` to explore longer input sequences.\n  [DOMAIN] msg:RefundProposed.amount_usd = {-3, -2, -1, 0, 1, 2, 3, 250, 1000, 1001, 1002, 1003, 10000, 10001, 10002, 10003}\n  [DOMAIN] msg:RefundRequested.case_id = {\"CASE-1\"}\n  [DOMAIN] msg:RefundRequested.message = {\"message_val\"}\n  [KEYS]   RefundGate = 1\n[TEST]   Emitted RefundDesk_RefundSafety.replay.json + RefundDesk_RefundSafety_CounterexampleTests.cs\n[MATRIX]   Assurance by declared property:\n  violated                RefundSafety.LargeRefundApprovedByFinance\n                          ↳ bounded model checking found a counterexample. Fix: Inspect the counterexample (`aorg viz <spec>` animates it), then fix the handler or the property.\n  inconclusive            RefundSafety.MatchesRecord\n                          ↳ bounded exploration stopped before a verdict. Fix: Raise MaxStates or reduce the bounds, then rerun `aorg verify`.\n  inconclusive            RefundSafety.OneRefund\n                          ↳ bounded exploration stopped before a verdict. Fix: Raise MaxStates or reduce the bounds, then rerun `aorg verify`.",
         "domains": {
           "RefundProposed.amount_usd": [
+            "-3",
+            "-2",
             "-1",
             "0",
             "1",
+            "2",
+            "3",
             "250",
             "1000",
             "1001",
+            "1002",
+            "1003",
             "10000",
-            "10001"
+            "10001",
+            "10002",
+            "10003"
           ],
           "RefundRequested.case_id": [
             "\"CASE-1\""
@@ -322,8 +342,8 @@
           ]
         },
         "passed": false,
-        "states": 81,
-        "transitions": 120,
+        "states": 199,
+        "transitions": 292,
         "violatedProperty": "LargeRefundApprovedByFinance",
         "steps": [
           {
@@ -378,6 +398,12 @@
                 "before": "0",
                 "after": "1001",
                 "kind": "changed"
+              },
+              {
+                "path": "effectLedger",
+                "before": null,
+                "after": "{RefundGate[CASE-1]:once:PaymentsApi.refund}",
+                "kind": "added"
               }
             ]
           }
@@ -445,6 +471,12 @@
                   "before": "0",
                   "after": "10000",
                   "kind": "changed"
+                },
+                {
+                  "path": "effectLedger",
+                  "before": null,
+                  "after": "{RefundGate[CASE-1]:once:PaymentsApi.refund}",
+                  "kind": "added"
                 }
               ]
             }
@@ -511,6 +543,12 @@
                   "before": "0",
                   "after": "10000",
                   "kind": "changed"
+                },
+                {
+                  "path": "effectLedger",
+                  "before": null,
+                  "after": "{RefundGate[CASE-1]:once:PaymentsApi.refund}",
+                  "kind": "added"
                 }
               ]
             }
@@ -577,6 +615,12 @@
                   "before": "0",
                   "after": "250",
                   "kind": "changed"
+                },
+                {
+                  "path": "effectLedger",
+                  "before": null,
+                  "after": "{RefundGate[CASE-1]:once:PaymentsApi.refund}",
+                  "kind": "added"
                 }
               ]
             }
@@ -593,21 +637,27 @@
       "id": "remove-gate",
       "label": "Delete the approval branch",
       "description": "Trust the agent: always pay whatever amount it proposes.",
-      "source": "// Refund desk used by the interactive playground on the docs homepage.\n// A fallible AI agent reads the customer's message and proposes a refund.\n// The RefundGate actor, not the agent, decides whether money moves.\n\norg RefundDesk version \"1.0.0\"\n\nmsg RefundRequested(case_id: Id, message: Str)\nmsg RefundProposed(case_id: Id, amount_usd: Int)\nmsg RefundIssued(case_id: Id, amount_usd: Int)\n\napproval ApproveRefund(case_id: Id, amount_usd: Int) {\n  prompt \"Approve refund over $1,000\"\n}\n\nrole FinanceLead sla 4h timeout expire\n\nirreversible tool PaymentsApi {\n  refund(case_id: Id, amount_usd: Int) -> Str\n}\n\n// The agent can only propose. It may misread, hallucinate, or be prompt-injected.\nagent RefundAgent {\n  model \"fast-llm\" turns 2\n  receives RefundRequested\n  emits RefundProposed -> RefundGate\n\n  \"\"\"\n    Read the customer's message and propose the refund amount in whole US dollars.\n  \"\"\"\n}\n\nactor RefundGate[case_id: Id] {\n  state {\n    refunded = false\n    refunded_usd = 0\n    pending_usd = 0\n    approvals: Set<Role> = {}\n  }\n\n  action pay(amount: Int) {\n    refunded = true\n    refunded_usd = amount\n    call PaymentsApi.refund(case_id, amount)\n    emit RefundIssued(case_id, amount) -> External\n  }\n\n  on p: RefundProposed from RefundAgent {\n    require !refunded && pending_usd == 0 && p.amount_usd > 0\n    do pay(p.amount_usd)\n  }\n\n  on sig: ApproveRefund from FinanceLead {\n    require !refunded && pending_usd > 0\n    if sig.approved {\n      approvals += sig.role\n      do pay(pending_usd)\n    }\n    pending_usd = 0\n  }\n}\n\npolicy RefundControls {\n  deny agent(*) -> tool(PaymentsApi)\n}\n\nverify RefundSafety {\n  bounds {\n    Id: {\"CASE-1\"}\n    amount_usd: {250, 10000}\n    max_mailboxes: 4\n    max_agent_steps: 2\n  }\n  input Customer: RefundRequested -> RefundAgent\n\n  for RefundGate {\n    invariant LargeRefundApprovedByFinance:\n      (refunded && refunded_usd > 1000) implies (FinanceLead in approvals)\n  }\n}\n",
+      "source": "// Refund desk used by the interactive playground on the docs homepage.\n// A fallible AI agent reads the customer's message and proposes a refund.\n// The RefundGate actor, not the agent, decides whether money moves.\n\norg RefundDesk version \"1.0.0\"\n\nmsg RefundRequested(case_id: Id, message: Str)\nmsg RefundProposed(case_id: Id, amount_usd: Int)\nmsg RefundIssued(case_id: Id, amount_usd: Int)\n\napproval ApproveRefund(case_id: Id, amount_usd: Int) {\n  prompt \"Approve refund over $1,000\"\n}\n\nrole FinanceLead sla 4h timeout expire\n\nirreversible tool PaymentsApi {\n  refund(case_id: Id, amount_usd: Int) -> Str\n}\n\n// The agent can only propose. It may misread, hallucinate, or be prompt-injected.\nagent RefundAgent {\n  model \"fast-llm\" turns 2\n  receives RefundRequested\n  emits RefundProposed -> RefundGate\n\n  \"\"\"\n    Read the customer's message and propose the refund amount in whole US dollars.\n  \"\"\"\n}\n\nactor RefundGate[case_id: Id] {\n  state {\n    refunded = false\n    refunded_usd = 0\n    pending_usd = 0\n    approvals: Set<Role> = {}\n  }\n\n  action pay(amount: Int) {\n    refunded = true\n    refunded_usd = amount\n    call PaymentsApi.refund(case_id, amount)\n    emit RefundIssued(case_id, amount) -> External\n  }\n\n  on p: RefundProposed from RefundAgent {\n    require !refunded && pending_usd == 0 && p.amount_usd > 0\n    do pay(p.amount_usd)\n  }\n\n  on sig: ApproveRefund from FinanceLead {\n    require !refunded && pending_usd > 0\n    if sig.approved {\n      approvals += sig.role\n      do pay(pending_usd)\n    }\n    pending_usd = 0\n  }\n}\n\npolicy RefundControls {\n  deny agent(*) -> tool(PaymentsApi)\n}\n\nverify RefundSafety {\n  bounds {\n    Id: {\"CASE-1\"}\n    amount_usd: {250, 10000}\n    max_mailboxes: 4\n    max_agent_steps: 2\n  }\n  input Customer: RefundRequested -> RefundAgent\n\n  effect PaymentsApi.refund from RefundGate {\n    invariant MatchesRecord:\n      state.refunded && amount_usd == state.refunded_usd && amount_usd > 0\n    at_most_once OneRefund by case_id\n  }\n\n  for RefundGate {\n    invariant LargeRefundApprovedByFinance:\n      (refunded && refunded_usd > 1000) implies (FinanceLead in approvals)\n  }\n}\n",
       "changedLines": [
         49
       ],
       "verify": {
         "exitCode": 1,
-        "output": "[PARSE]  RefundDesk v1.0.0 | contract=96703312d8ae | law=d55383e5c206\n[STATIC] PASS (0 warning(s))\n[MODEL]  RefundSafety: FAIL (states=72, transitions=109)\n  [BOUNDS] RefundSafety: AutoDomains=True Id={CASE-1} amount_usd={250,10000}\n  [LIMITS] MaxStates=200000 MaxMailboxes=4 MaxAgentSteps=2 MaxRepeatTicks=2 MaxSuspendedTurns=4 MaxWorldInputsPerKey=2 MaxAgentEmitsPerActivation=2 AgentKeyPinning=True AgentStepCostUsd=0.25 AgentStepTokens=1000\n  [ASSUME] world inputs: Customer:RefundRequested->RefundAgent (fair)\n  [ASSUME] delivery: reliable unordered mailbox; fresh inputs, no transport loss or duplication; ephemeral timers may be lost\n  [ASSUME] scheduling: not used for safety\n  [PROPERTY] RefundSafety.LargeRefundApprovedByFinance (invariant, bfs, bounded): VIOLATED (inspect the counterexample)\n[COVER]  handlers=1/2 branches=0/2 decision_rows=0/0 partial exploration; vacuity unknown keys=RefundGate:1\n[REDUCE] partial-order: steps of different `case_id` correlation keys that commute are not interleaved in every order\n  [WARN] Bound: World inputs were limited to 2 per key for `input Customer: RefundRequested -> RefundAgent`; raise `max_world_inputs_per_key` to explore longer input sequences.\n  [DOMAIN] msg:RefundProposed.amount_usd = {-1, 0, 1, 250, 1000, 1001, 10000}\n  [DOMAIN] msg:RefundRequested.case_id = {\"CASE-1\"}\n  [DOMAIN] msg:RefundRequested.message = {\"message_val\"}\n  [KEYS]   RefundGate = 1\n[TEST]   Emitted RefundDesk_RefundSafety.replay.json + RefundDesk_RefundSafety_CounterexampleTests.cs\n[MATRIX]   Assurance by declared property:\n  violated                RefundSafety.LargeRefundApprovedByFinance\n                          ↳ bounded model checking found a counterexample. Fix: Inspect the counterexample (`aorg viz <spec>` animates it), then fix the handler or the property.",
+        "output": "[PARSE]  RefundDesk v1.0.0 | contract=96703312d8ae | law=67d1a344d083\n[STATIC] PASS (0 warning(s))\n[MODEL]  RefundSafety: FAIL (states=160, transitions=247)\n  [BOUNDS] RefundSafety: AutoDomains=True Id={CASE-1} amount_usd={250,10000}\n  [LIMITS] MaxStates=200000 MaxMailboxes=4 MaxAgentSteps=2 MaxRepeatTicks=2 MaxSuspendedTurns=4 MaxWorldInputsPerKey=2 MaxAgentEmitsPerActivation=2 AgentKeyPinning=True AgentStepCostUsd=0.25 AgentStepTokens=1000\n  [ASSUME] world inputs: Customer:RefundRequested->RefundAgent (fair)\n  [ASSUME] delivery: reliable unordered mailbox; fresh inputs, no transport loss or duplication; ephemeral timers may be lost\n  [ASSUME] scheduling: not used for safety\n  [PROPERTY] RefundSafety.LargeRefundApprovedByFinance (invariant, bfs, bounded): VIOLATED (inspect the counterexample)\n  [PROPERTY] RefundSafety.MatchesRecord (effect, bfs, bounded): INCONCLUSIVE (run stopped before a verdict)\n  [PROPERTY] RefundSafety.OneRefund (effect, bfs, bounded): INCONCLUSIVE (run stopped before a verdict)\n[COVER]  handlers=1/2 branches=0/2 decision_rows=0/0 partial exploration; vacuity unknown keys=RefundGate:1\n  [WARN] Bound: World inputs were limited to 2 per key for `input Customer: RefundRequested -> RefundAgent`; raise `max_world_inputs_per_key` to explore longer input sequences.\n  [DOMAIN] msg:RefundProposed.amount_usd = {-3, -2, -1, 0, 1, 2, 3, 250, 1000, 1001, 1002, 1003, 10000}\n  [DOMAIN] msg:RefundRequested.case_id = {\"CASE-1\"}\n  [DOMAIN] msg:RefundRequested.message = {\"message_val\"}\n  [KEYS]   RefundGate = 1\n[TEST]   Emitted RefundDesk_RefundSafety.replay.json + RefundDesk_RefundSafety_CounterexampleTests.cs\n[MATRIX]   Assurance by declared property:\n  violated                RefundSafety.LargeRefundApprovedByFinance\n                          ↳ bounded model checking found a counterexample. Fix: Inspect the counterexample (`aorg viz <spec>` animates it), then fix the handler or the property.\n  inconclusive            RefundSafety.MatchesRecord\n                          ↳ bounded exploration stopped before a verdict. Fix: Raise MaxStates or reduce the bounds, then rerun `aorg verify`.\n  inconclusive            RefundSafety.OneRefund\n                          ↳ bounded exploration stopped before a verdict. Fix: Raise MaxStates or reduce the bounds, then rerun `aorg verify`.",
         "domains": {
           "RefundProposed.amount_usd": [
+            "-3",
+            "-2",
             "-1",
             "0",
             "1",
+            "2",
+            "3",
             "250",
             "1000",
             "1001",
+            "1002",
+            "1003",
             "10000"
           ],
           "RefundRequested.case_id": [
@@ -618,8 +668,8 @@
           ]
         },
         "passed": false,
-        "states": 72,
-        "transitions": 109,
+        "states": 160,
+        "transitions": 247,
         "violatedProperty": "LargeRefundApprovedByFinance",
         "steps": [
           {
@@ -665,6 +715,12 @@
                 "before": "0",
                 "after": "1001",
                 "kind": "changed"
+              },
+              {
+                "path": "effectLedger",
+                "before": null,
+                "after": "{RefundGate[CASE-1]:once:PaymentsApi.refund}",
+                "kind": "added"
               }
             ]
           }
@@ -723,6 +779,12 @@
                   "before": "0",
                   "after": "10000",
                   "kind": "changed"
+                },
+                {
+                  "path": "effectLedger",
+                  "before": null,
+                  "after": "{RefundGate[CASE-1]:once:PaymentsApi.refund}",
+                  "kind": "added"
                 }
               ]
             }
@@ -780,6 +842,12 @@
                   "before": "0",
                   "after": "10000",
                   "kind": "changed"
+                },
+                {
+                  "path": "effectLedger",
+                  "before": null,
+                  "after": "{RefundGate[CASE-1]:once:PaymentsApi.refund}",
+                  "kind": "added"
                 }
               ]
             }
@@ -837,6 +905,12 @@
                   "before": "0",
                   "after": "250",
                   "kind": "changed"
+                },
+                {
+                  "path": "effectLedger",
+                  "before": null,
+                  "after": "{RefundGate[CASE-1]:once:PaymentsApi.refund}",
+                  "kind": "added"
                 }
               ]
             }

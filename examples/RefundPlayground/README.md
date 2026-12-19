@@ -16,14 +16,14 @@ The spec behind the interactive playground on the [docs home page](https://danie
 aorg verify examples/RefundPlayground/refund-desk.aorg   # [OK]: the guarantee holds
 ```
 
-Then change `if p.amount_usd <= 1000 {` to `if p.amount_usd <= 10000 {` in a copy and verify it again. The checker reports a `LargeRefundApprovedByFinance` violation in which the agent proposes $1,001 and the refund is issued without approval. `aorg verify --emit-test <dir>` writes that counterexample as a replay scenario, and `aorg replay <dir>/RefundDesk_RefundSafety.replay.json` reproduces it on the runtime with a scripted agent.
+Then change `if p.amount_usd <= 1000 {` to `if p.amount_usd <= 10000 {` in a copy and verify it again. The checker finds a $1,001 proposal that would take the automatic path without approval. `aorg verify <copy.aorg> --emit-test <dir>` writes that counterexample as a replay scenario. Run `aorg replay <dir>/RefundDesk_RefundSafety.replay.json` to reproduce it with a scripted agent. The runtime's invariant guard rolls the turn back **before** the payment instruction can leave the outbox.
 
 ## How the playground trace is made
 
 The browser does not run the verifier. `python scripts/build_verification_playground.py` applies each edit from `playground.json` to `refund-desk.aorg` in a temporary directory and records:
 
 - `aorg verify --trace-json --show-domains --emit-test` for the original rule and each edit, plus `aorg replay` of every counterexample;
-- for each request, which outcome the edited rule reaches. It replaces the `verify` block with a probe invariant (for example `!(pending_usd == 10000)`), records the checker's shortest trace to that state, and replays it on the runtime.
+- for each request, which path the actor takes for the scripted proposal. It substitutes a probe invariant (for example `!(pending_usd == 10000)`) for the actor invariant, records the checker's shortest trace to that state, and replays it on the runtime. The customer text illustrates why an agent might make that proposal; no model reads it. A probe fires on the proposed state, not an actual payout.
 
 The generator fails unless the original passes and every edit violates `LargeRefundApprovedByFinance`. CI runs `python scripts/build_verification_playground.py --check` and fails when the committed trace differs from what the current CLI produces. Regenerate it after changing the spec, the scenario or the verifier:
 

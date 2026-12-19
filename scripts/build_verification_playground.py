@@ -80,7 +80,7 @@ class Cli:
 
 
 def location_line(item: dict | None) -> int | None:
-    return (item or {}).get("location", {}).get("line") if item else None
+    return ((item or {}).get("location") or {}).get("line")
 
 
 def summarize_trace(trace: dict) -> dict:
@@ -145,6 +145,8 @@ def verify(cli: Cli, folder: Path, name: str, source: str, emit_test: bool = Fal
             "exitCode": replay_code,
             "output": replay_output,
         }
+    if emit_test and result.get("violatedProperty") and result.get("runtimeReplay", {}).get("verdict") != "REPRODUCED":
+        raise ValueError(f"{name}: expected runtime reproduction of {result['violatedProperty']}, got {result.get('runtimeReplay')}")
     return result
 
 
