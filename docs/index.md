@@ -30,17 +30,17 @@ hero:
 ---
 
 <script setup>
-import refundDesk from '../examples/RefundPlayground/playground.trace.json'
+import { data as refundDesk } from './playground.data'
 </script>
 
 <div class="home-showcase vp-doc">
 
 <div class="home-showcase-card">
-<span class="home-badge">Try it now · no install, no keys</span>
+<span class="home-badge">Interactive playground · No install</span>
 
-## Break an approval gate and watch the verifier catch it {#try-it}
+## Can an agent skip approval? {#try-it}
 
-Refunds over $1,000 need FinanceLead approval. Send the agent a $10,000 request, then change the rule and see the smallest refund that would slip past the gate. This playground uses a scripted agent and recorded verifier traces. No real money moves.
+Refunds over $1,000 need FinanceLead approval. Try breaking that rule, then see how the verifier catches it.
 
 <VerificationPlayground :trace="refundDesk" source-base="https://github.com/danielgerlag/auto-org/blob/main" />
 </div>
