@@ -11,7 +11,7 @@ from typing import Any, Callable
 
 from .bindings import OrgBindingsValidationError
 
-VALID_STRATEGIES = {"none", "sliding_window", "summarize"}
+VALID_STRATEGIES = {"none", "sliding_window", "summarize", "prune_tools"}
 
 # Cache summaries by (agent_name, sha256(head_transcript)) so intra-turn tool loops never re-summarize the same prefix.
 _SUMMARY_CACHE: dict[tuple[str, str], str] = {}
@@ -32,12 +32,20 @@ def _parse_compaction_entry(raw: dict[str, Any], section: str) -> dict[str, Any]
     keep_last_turns = int(raw.get("keep_last_turns", 6))
     if keep_last_turns < 1:
         raise OrgBindingsValidationError(f"[{section}].keep_last_turns must be >= 1 (got {keep_last_turns}).")
+    max_tool_result_chars: int | None = None
+    if raw.get("max_tool_result_chars") is not None:
+        max_tool_result_chars = int(raw["max_tool_result_chars"])
+        if max_tool_result_chars <= 0:
+            raise OrgBindingsValidationError(
+                f"[{section}].max_tool_result_chars must be > 0 (got {max_tool_result_chars})."
+            )
     return {
         "strategy": strategy,
         "trigger_tokens": trigger_tokens,
         "trigger_ratio": trigger_ratio,
         "keep_last_turns": keep_last_turns,
         "summarizer_tier": raw.get("summarizer_tier"),
+        "max_tool_result_chars": max_tool_result_chars,
     }
 
 
@@ -118,6 +126,61 @@ def _find_safe_cut_index(messages: list[dict[str, Any]], keep_last_turns: int) -
     return cut
 
 
+def _find_intra_turn_tool_cut_index(messages: list[dict[str, Any]], keep_last_steps: int) -> int:
+    """Fallback for single-turn tool loops: cuts at an assistant/function_call batch boundary after index 0."""
+    if len(messages) < 4:
+        return 0
+    step_starts: list[int] = []
+    for i in range(1, len(messages)):
+        m = messages[i]
+        if m.get("role") == "assistant" and m.get("tool_calls"):
+            step_starts.append(i)
+        elif m.get("type") == "function_call" and messages[i - 1].get("type") != "function_call":
+            step_starts.append(i)
+    keep = max(1, keep_last_steps)
+    if len(step_starts) <= keep:
+        return 0
+    cut = step_starts[len(step_starts) - keep]
+    return cut if cut > 1 else 0
+
+
+def _prune_older_tool_results(messages: list[dict[str, Any]], keep_last_steps: int) -> tuple[list[dict[str, Any]], int]:
+    cut = _find_intra_turn_tool_cut_index(messages, keep_last_steps)
+    if cut <= 0:
+        cut = _find_safe_cut_index(messages, keep_last_steps)
+    if cut <= 0:
+        return messages, 0
+
+    pruned_count = 0
+    out: list[dict[str, Any]] = []
+    for i, m in enumerate(messages):
+        if i < cut and m.get("role") == "tool":
+            content = m.get("content")
+            if isinstance(content, str) and len(content) > 120:
+                out.append({**m, "content": f"[Pruned earlier tool result ({len(content)} chars)]"})
+                pruned_count += 1
+                continue
+        elif i < cut and m.get("type") == "function_call_output":
+            output = m.get("output")
+            if isinstance(output, str) and len(output) > 120:
+                out.append({**m, "output": f"[Pruned earlier tool result ({len(output)} chars)]"})
+                pruned_count += 1
+                continue
+        out.append(m)
+    return out, pruned_count
+
+
+def truncate_tool_result(text: str, max_chars: int) -> str:
+    if max_chars <= 0 or len(text) <= max_chars:
+        return text
+    head_len = max(1, int(max_chars * 0.75))
+    tail_len = max(0, max_chars - head_len)
+    omitted = len(text) - head_len - tail_len
+    if tail_len == 0:
+        return f"{text[:head_len]}\n... [truncated {omitted} chars]"
+    return f"{text[:head_len]}\n... [truncated {omitted} chars] ...\n{text[-tail_len:]}"
+
+
 def _format_transcript(messages: list[dict[str, Any]]) -> str:
     lines: list[str] = []
     for m in messages:
@@ -157,13 +220,27 @@ def compact_messages(
         out = list(custom_compactor(agent_name, list(messages), policy))
         return out, f"custom ({len(messages)} -> {len(out)} msgs, ~{est_before} tok)"
 
-    cut = _find_safe_cut_index(messages, int(policy["keep_last_turns"]))
+    strategy = policy["strategy"]
+    keep_last = int(policy["keep_last_turns"])
+
+    if strategy == "prune_tools":
+        pruned, pruned_count = _prune_older_tool_results(messages, keep_last)
+        if pruned_count <= 0:
+            return messages, None
+        est_after = estimate_messages_tokens(pruned)
+        return pruned, f"prune_tools ({pruned_count} tool result(s) pruned, ~{est_before} -> ~{est_after} tok)"
+
+    cut = _find_safe_cut_index(messages, keep_last)
+    intra_turn = False
+    if cut <= 0:
+        cut = _find_intra_turn_tool_cut_index(messages, keep_last)
+        intra_turn = cut > 1
     if cut <= 0:
         return messages, None
 
-    head = messages[:cut]
+    prefix_preserved = messages[:1] if intra_turn else []
+    head = messages[1:cut] if intra_turn else messages[:cut]
     tail = messages[cut:]
-    strategy = policy["strategy"]
 
     if strategy == "summarize" and summarize_fn is not None:
         transcript = _format_transcript(head)
@@ -176,6 +253,6 @@ def compact_messages(
     else:
         marker = {"role": "user", "content": f"[Sliding-Window Compaction: {len(head)} earlier messages trimmed to stay within context budget.]"}
 
-    compacted = [marker] + tail
+    compacted = prefix_preserved + [marker] + tail
     est_after = estimate_messages_tokens(compacted)
     return compacted, f"{strategy} ({len(messages)} -> {len(compacted)} msgs, ~{est_before} -> ~{est_after} tok)"

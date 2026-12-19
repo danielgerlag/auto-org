@@ -1200,11 +1200,75 @@ class LangGraphAgentRunner:
                 self._budgets.record_model_usage(corr_id, agent_ir["modelTier"], in_t, out_t)
             return in_t + out_t
 
+        def _is_terminal_tool(name: str) -> bool:
+            return name.startswith("emit_") or name.startswith("escalate_")
+
+        def _call_with_rate_limit_retry(fn: Callable[[], Any], max_retries: int = 3) -> Any:
+            import random
+            attempt = 0
+            while True:
+                try:
+                    return fn()
+                except Exception as exc:
+                    status = getattr(exc, "status_code", None)
+                    if status is None and getattr(exc, "response", None) is not None:
+                        status = getattr(exc.response, "status_code", None)
+                    if status not in (429, 503) or attempt >= max_retries:
+                        raise
+                    attempt += 1
+                    delay = float(2 ** attempt)
+                    resp_obj = getattr(exc, "response", None)
+                    headers = getattr(resp_obj, "headers", None) if resp_obj is not None else None
+                    if headers is not None:
+                        ms_hdr = headers.get("retry-after-ms") or headers.get("Retry-After-Ms")
+                        sec_hdr = headers.get("retry-after") or headers.get("Retry-After")
+                        try:
+                            if ms_hdr is not None and float(ms_hdr) > 0:
+                                delay = float(ms_hdr) / 1000.0
+                            elif sec_hdr is not None and float(sec_hdr) > 0:
+                                delay = float(sec_hdr)
+                        except (TypeError, ValueError):
+                            pass
+                    delay = min(60.0, max(0.5, delay) + random.uniform(0.0, 0.5))
+                    self._record_flight(
+                        corr_id,
+                        f"Agent:{agent_name}({deployment})",
+                        "MODEL_RATE_LIMIT_RETRY",
+                        f"HTTP {status} — retrying in {delay:.1f}s (attempt {attempt}/{max_retries})",
+                    )
+                    time.sleep(delay)
+
         def agent_node(st: _AgentTurnState) -> dict[str, Any]:
             if st["turns_used"] >= max_turns:
                 return {"escalated": True, "escalation_reason": f"exceeded hard max_turns={max_turns}", "pending_tool_calls": []}
             if st["tokens_used"] >= max_tokens:
                 return {"escalated": True, "escalation_reason": f"exceeded hard token budget={max_tokens} (used={st['tokens_used']})", "pending_tool_calls": []}
+
+            base_msgs = _apply_compaction(list(st["messages"])) if st["turns_used"] > 0 else list(st["messages"])
+            next_turn = st["turns_used"] + 1
+            is_final_turn = max_turns >= 2 and next_turn == max_turns
+            is_wrap_up = (not is_final_turn) and (
+                (max_turns >= 3 and next_turn == max_turns - 1)
+                or (max_tokens > 0 and st["tokens_used"] >= int(max_tokens * 0.80))
+            )
+
+            outbound_msgs = list(base_msgs)
+            effective_instructions = instructions
+            effective_schemas = tool_schemas
+            if is_final_turn:
+                effective_instructions = (
+                    f"{instructions}\n\n"
+                    "[AutoOrg Harness] Final turn reached. Stop calling exploratory tools and emit your required output message now."
+                )
+                terminal = [t for t in tool_schemas if _is_terminal_tool(t["name"])]
+                if terminal:
+                    effective_schemas = terminal
+            elif is_wrap_up:
+                effective_instructions = (
+                    f"{instructions}\n\n"
+                    f"[AutoOrg Harness] Budget notice: {max_turns - next_turn} turn(s) remaining "
+                    f"({st['tokens_used']}/{max_tokens} tokens used). Wrap up exploration and emit your output message soon."
+                )
 
             if protocol == "generate_content":
                 assert self._vertex is not None
@@ -1212,9 +1276,9 @@ class LangGraphAgentRunner:
                     vturn = run_vertex_turn(
                         self._vertex,
                         model_id=deployment,
-                        instructions=instructions,
-                        messages=st["messages"],
-                        tool_schemas=tool_schemas,
+                        instructions=effective_instructions,
+                        messages=outbound_msgs,
+                        tool_schemas=effective_schemas,
                         max_tokens=min(8192, max(1, max_tokens - st["tokens_used"])),
                     )
                 except VertexError as exc:
@@ -1253,9 +1317,9 @@ class LangGraphAgentRunner:
                     turn = run_converse_turn(
                         self._bedrock,
                         model_id=deployment,
-                        instructions=instructions,
-                        messages=st["messages"],
-                        tool_schemas=tool_schemas,
+                        instructions=effective_instructions,
+                        messages=outbound_msgs,
+                        tool_schemas=effective_schemas,
                         max_tokens=min(4096, max(1, max_tokens - st["tokens_used"])),
                     )
                 except BedrockConverseError as exc:
@@ -1289,18 +1353,20 @@ class LangGraphAgentRunner:
                 }
 
             if protocol == "responses":
-                resp_tools = [{"type": "function", "name": t["name"], "description": t["description"], "parameters": t["parameters"]} for t in tool_schemas]
+                resp_tools = [{"type": "function", "name": t["name"], "description": t["description"], "parameters": t["parameters"]} for t in effective_schemas]
                 response_options: dict[str, Any] = {}
                 if provider_kind == "github_copilot":
                     response_options.update(store=False, include=["reasoning.encrypted_content"])
                     if tier_cfg.get("reasoning_effort"):
                         response_options["reasoning"] = {"effort": tier_cfg["reasoning_effort"]}
-                resp = active_openai_client.responses.create(
-                    model=deployment,
-                    instructions=instructions,
-                    input=st["messages"],
-                    tools=resp_tools if resp_tools else None,
-                    **response_options,
+                resp = _call_with_rate_limit_retry(
+                    lambda: active_openai_client.responses.create(
+                        model=deployment,
+                        instructions=effective_instructions,
+                        input=outbound_msgs,
+                        tools=resp_tools if resp_tools else None,
+                        **response_options,
+                    )
                 )
                 new_tokens = st["tokens_used"] + _record_llm_usage(resp)
                 if new_tokens > max_tokens:
@@ -1324,14 +1390,14 @@ class LangGraphAgentRunner:
                 return {"messages": new_msgs, "turns_used": st["turns_used"] + 1, "tokens_used": new_tokens, "pending_tool_calls": calls}
 
             # Standard Chat Completions protocol (`gpt-5.4-mini`, `DeepSeek-V4-Flash`, OpenRouter models)
-            chat_tools = [{"type": "function", "function": t} for t in tool_schemas]
-            req_msgs = [{"role": "system", "content": instructions}] + st["messages"]
+            chat_tools = [{"type": "function", "function": t} for t in effective_schemas]
+            req_msgs = [{"role": "system", "content": effective_instructions}] + outbound_msgs
             kwargs: dict[str, Any] = {"model": deployment, "messages": req_msgs}
             if chat_tools:
                 kwargs["tools"] = chat_tools
             if provider_kind == "github_copilot" and tier_cfg.get("reasoning_effort"):
                 kwargs["reasoning_effort"] = tier_cfg["reasoning_effort"]
-            resp = active_openai_client.chat.completions.create(**kwargs)
+            resp = _call_with_rate_limit_retry(lambda: active_openai_client.chat.completions.create(**kwargs))
             new_tokens = st["tokens_used"] + _record_llm_usage(resp)
             if new_tokens > max_tokens:
                 return {"tokens_used": new_tokens, "turns_used": st["turns_used"] + 1, "escalated": True, "escalation_reason": f"exceeded hard token budget={max_tokens} (used={new_tokens})", "pending_tool_calls": []}
@@ -1348,13 +1414,18 @@ class LangGraphAgentRunner:
             return {"messages": st["messages"] + [assistant_rec], "turns_used": st["turns_used"] + 1, "tokens_used": new_tokens, "pending_tool_calls": calls}
 
         def tools_node(st: _AgentTurnState) -> dict[str, Any]:
+            from autoorg_core.compaction import truncate_tool_result
+
             new_msgs = list(st["messages"])
+            max_tool_chars = (compaction_policy or {}).get("max_tool_result_chars")
             for call in st["pending_tool_calls"]:
                 try:
                     handler = tool_handlers.get(call["name"])
                     if handler is None:
                         raise _ToolCallError(f"unknown tool '{call['name']}'")
                     out_str = handler(_parse_tool_arguments(call.get("arguments")))
+                    if isinstance(max_tool_chars, int) and max_tool_chars > 0 and isinstance(out_str, str):
+                        out_str = truncate_tool_result(out_str, max_tool_chars)
                 except _RECOVERABLE_TOOL_ERRORS as exc:
                     _log.warning("Agent %s tool call %s failed: %s", agent_name, call.get("name"), exc)
                     self._record_flight(corr_id, f"Agent:{agent_name}", "AGENT_TOOL_ERROR", f"{call.get('name')}: {exc}")

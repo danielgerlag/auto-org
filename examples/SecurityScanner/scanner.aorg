@@ -1,0 +1,186 @@
+// ============================================================================
+// SecurityScanner (scanner.aorg) — Dual-Model GitHub Security Audit Example
+// Points at any GitHub repository (`owner/repo`):
+//   1. `ScanCoordinator` fans out in parallel to TWO independent Foundry models:
+//        • `KimiScannerAgent`     (`Kimi-K3.1-Pro` on Microsoft Foundry)
+//        • `DeepSeekScannerAgent` (`DeepSeek-V4-Flash` on Microsoft Foundry)
+//      Both hold read-only `RepoWorkspace` access and cannot touch GitHub.
+//   2. Once BOTH scanners report back, `ScanCoordinator` sends both reports to
+//      `CollatorAgent`, which deduplicates, drops false positives, and emits
+//      one `FilingCandidate` per confirmed vulnerability.
+//   3. `policy ScannerSafetyPolicy` blocks every agent from calling `GitHubIssues`
+//      directly — only `ScanCoordinator` opens issues in the post-commit Outbox,
+//      capped at 10 issues per scan and formally verified offline!
+// ============================================================================
+
+org SecurityScanner version "0.1.0"
+
+msg ScanRequested(scan_id: Id, repo: Str)
+msg ScanAssigned(scan_id: Id, repo: Str)
+msg KimiReport(scan_id: Id, repo: Str, findings: Str)
+msg DeepSeekReport(scan_id: Id, repo: Str, findings: Str)
+msg CollateFindings(scan_id: Id, repo: Str, kimi_findings: Str, deepseek_findings: Str)
+msg FilingCandidate(scan_id: Id, title: Str, body: Str, severity: Str)
+msg CollationFinished(scan_id: Id, summary: Str)
+msg ScanCompleted(scan_id: Id, repo: Str, issues_opened: Int, summary: Str)
+
+// Read-only repository inspection tools for scanner and collator agents
+readonly tool RepoWorkspace {
+  list_files(repo: Str) -> Str
+  read_file(repo: Str, path: Str) -> Str
+  search_code(repo: Str, query: Str) -> Str
+}
+
+// External irreversible tool: ONLY the deterministic ScanCoordinator actor can invoke this!
+irreversible tool GitHubIssues {
+  open_issue(scan_id: Id, repo: Str, title: Str, body: Str, severity: Str) -> Str
+}
+
+// 1A. First independent security auditor — Kimi K3 on Microsoft Foundry
+agent KimiScannerAgent {
+  model "kimi-scanner" turns 14
+  tools RepoWorkspace
+  receives ScanAssigned
+  emits KimiReport -> ScanCoordinator
+
+    """
+      You are a defensive application security auditor inspecting a read-only clone of a GitHub repository.
+      Be concise and token-efficient so you always finish and emit your report:
+      1. Call RepoWorkspace_list_files ONCE to see the repository layout.
+      2. Make at most 2-3 targeted RepoWorkspace_search_code calls and read at most 3-4 highest-risk
+         source/config files with RepoWorkspace_read_file (looking for injection, auth/authz flaws,
+         hardcoded secrets, path traversal, unsafe deserialization, SSRF, or insecure defaults).
+      3. Stop exploring once you have read 3-4 files and immediately call emit_KimiReport_to_ScanCoordinator
+         with exact scan_id, repo, and concise structured findings (title, file path, severity, impact,
+         defensive remediation; no exploit code) — or "No security concerns identified." if clean.
+    """
+}
+
+// 1B. Second independent security auditor — DeepSeek on Microsoft Foundry
+agent DeepSeekScannerAgent {
+  model "deepseek-scanner" turns 14
+  tools RepoWorkspace
+  receives ScanAssigned
+  emits DeepSeekReport -> ScanCoordinator
+
+    """
+      You are an independent second-opinion defensive security auditor on a separate model family,
+      inspecting a read-only clone of a GitHub repository.
+      Be concise and token-efficient so you always finish and emit your report:
+      1. Call RepoWorkspace_list_files ONCE to map out the repository.
+      2. Make at most 2-3 targeted RepoWorkspace_search_code calls and read at most 3-4 highest-risk
+         files with RepoWorkspace_read_file (focusing on trust boundaries, input validation, auth/authz,
+         secret handling, cryptography, and data exposure).
+      3. Do NOT keep reading more files past 3-4 files — immediately call emit_DeepSeekReport_to_ScanCoordinator
+         with exact scan_id, repo, and concise structured findings (title, file path, severity, impact,
+         defensive remediation; no exploit code) — or "No security concerns identified." if clean.
+    """
+}
+
+// 2. Collator agent: deduplicates both reports and nominates GitHub issues to open
+agent CollatorAgent {
+  model "collator-llm" turns 10
+  tools RepoWorkspace(read_file)
+  receives CollateFindings
+  emits FilingCandidate -> ScanCoordinator
+  emits CollationFinished -> ScanCoordinator
+
+    """
+      You are a security triage lead collating independent audit reports from KimiScannerAgent (Kimi K3)
+      and DeepSeekScannerAgent (DeepSeek).
+      1. Compare both reports, merge duplicate findings into a single clear issue, and drop speculative
+         or low-signal false positives. Use RepoWorkspace_read_file if you need to verify a cited file.
+      2. For each unique confirmed security concern (up to 10 maximum, ordered highest severity first),
+         call emit_FilingCandidate_to_ScanCoordinator with:
+           - scan_id: the exact scan_id from CollateFindings
+           - title: a clear, actionable issue title (e.g. "[Security] SQL injection in src/db.py")
+           - body: Markdown containing Severity, Affected File(s), Reported By (Kimi K3 / DeepSeek / Both),
+             Description, and Recommended Remediation (defensive guidance only, no exploit scripts)
+           - severity: one of "critical", "high", "medium", or "low"
+      3. After emitting all confirmed FilingCandidate messages (or zero if none were confirmed), call
+         emit_CollationFinished_to_ScanCoordinator with exact scan_id and a concise executive summary.
+    """
+}
+
+// 3. Deterministic Scan Coordinator Actor (Fan-Out, Barrier Join & Capped Issue Outbox)
+actor ScanCoordinator[scan_id: Id] {
+  state {
+    started = false
+    repo = ""
+    kimi_done = false
+    kimi_findings = ""
+    deepseek_done = false
+    deepseek_findings = ""
+    collation_started = false
+    completed = false
+    issues_opened = 0
+  }
+
+  on req: ScanRequested from ScanTrigger {
+    require !started
+    started = true
+    repo = req.repo
+    emit ScanAssigned(scan_id, req.repo) -> KimiScannerAgent
+    emit ScanAssigned(scan_id, req.repo) -> DeepSeekScannerAgent
+  }
+
+  on r: KimiReport from KimiScannerAgent {
+    require started && !kimi_done && !completed
+    kimi_done = true
+    kimi_findings = r.findings
+    if deepseek_done && !collation_started {
+      collation_started = true
+      emit CollateFindings(scan_id, repo, kimi_findings, deepseek_findings) -> CollatorAgent
+    }
+  }
+
+  on r: DeepSeekReport from DeepSeekScannerAgent {
+    require started && !deepseek_done && !completed
+    deepseek_done = true
+    deepseek_findings = r.findings
+    if kimi_done && !collation_started {
+      collation_started = true
+      emit CollateFindings(scan_id, repo, kimi_findings, deepseek_findings) -> CollatorAgent
+    }
+  }
+
+  on f: FilingCandidate from CollatorAgent {
+    require collation_started && !completed && issues_opened < 10
+    issues_opened = issues_opened + 1
+    call GitHubIssues.open_issue(scan_id, repo, f.title, f.body, f.severity)
+  }
+
+  on done: CollationFinished from CollatorAgent {
+    require collation_started && !completed
+    completed = true
+    emit ScanCompleted(scan_id, repo, issues_opened, done.summary) -> External
+  }
+}
+
+// 4. Static Capability Firewall + Offline Formal Proof
+policy ScannerSafetyPolicy {
+  deny agent(*) -> tool(GitHubIssues)
+}
+
+verify SecurityScannerProofs {
+  bounds {
+    Id: {"SCAN-1"}
+    max_mailboxes: 6
+    max_agent_steps: 4
+  }
+
+  input ScanTrigger: ScanRequested -> ScanCoordinator
+
+  effect GitHubIssues.open_issue from ScanCoordinator {
+    invariant IssueRequiresBothScanners:
+      state.kimi_done && state.deepseek_done && state.collation_started && state.issues_opened <= 10
+  }
+
+  for ScanCoordinator {
+    invariant CollationRequiresBothScanners:
+      collation_started implies (kimi_done && deepseek_done)
+
+    invariant IssueCountWithinCap:
+      issues_opened <= 10 && (issues_opened > 0 implies collation_started)
+  }
+}

@@ -313,6 +313,18 @@ public sealed class CopilotSdkAgentHost : IAsyncDisposable
                         });
                     }
 
+                    if (agent.MaxTurns >= 2
+                        && tracker.TurnsUsed >= agent.MaxTurns
+                        && allowedCustomToolNames.Any(OrgHarnessEnforcingChatClient.IsTerminalActionTool)
+                        && !OrgHarnessEnforcingChatClient.IsTerminalActionTool(input.ToolName))
+                    {
+                        return Task.FromResult<PreToolUseHookOutput?>(new PreToolUseHookOutput
+                        {
+                            PermissionDecision = "deny",
+                            PermissionDecisionReason = "Final turn reached: stop calling exploratory tools and emit your required output message now."
+                        });
+                    }
+
                     return Task.FromResult<PreToolUseHookOutput?>(new PreToolUseHookOutput { PermissionDecision = "allow" });
                 }
             }

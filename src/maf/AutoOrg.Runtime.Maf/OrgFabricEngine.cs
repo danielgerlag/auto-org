@@ -2704,7 +2704,15 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
 
         IChatClient WrapWithHarness(IChatClient inner)
         {
-            harnessClient = new OrgHarnessEnforcingChatClient(inner, agent.Name, agent.MaxTurns, maxTotalTokens, RecordIncrementalUsage);
+            harnessClient = new OrgHarnessEnforcingChatClient(
+                inner,
+                agent.Name,
+                agent.MaxTurns,
+                maxTotalTokens,
+                RecordIncrementalUsage,
+                onRateLimitRetry: (status, delay, attempt) =>
+                    RecordFlight(corrId, $"Agent:{agent.Name}({deployment})", "MODEL_RATE_LIMIT_RETRY",
+                        $"HTTP {status} — retrying in {delay.TotalSeconds:F1}s (attempt {attempt}/3)"));
             return WrapWithCompaction(harnessClient);
         }
 
@@ -3729,7 +3737,11 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
                         if (res is null) return "OK";
                         if (OrgFile.ContainsFileType(opDecl.ReturnType))
                             return JsonSerializer.Serialize(res);
-                        return res.ToString() ?? "OK";
+                        var rawText = res.ToString() ?? "OK";
+                        var maxToolChars = _config.ResolveCompaction(agent.Name)?.MaxToolResultChars;
+                        return maxToolChars is > 0
+                            ? CompactingChatClient.TruncateToolResult(rawText, maxToolChars.Value)
+                            : rawText;
                     }));
             }
         }
