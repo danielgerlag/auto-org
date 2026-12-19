@@ -123,11 +123,13 @@ public sealed class InductionDifferentialFuzzTests(ITestOutputHelper output)
             Assert.True(roles.SetEquals(["Boss", "Lead"]));
             Assert.True(escalations > 0 && curations > tags.Count);
 
-            // Each probe holds initially but must break on a commit, including either role arriving first.
+            // Each probe holds initially but must break on a commit, including either role arriving first. Nothing in
+            // this family assigns the task, so the runtime would reject the responses: the trace is only local.
             foreach (var probe in probes)
             {
                 var result = Assert.Single(report.Obligations, o => o.Subject == $"A.{probe.Name}");
-                Assert.True(result.Status == InductionStatus.Violated, $"{result.Subject}: {result.Status} {result.Detail}");
+                Assert.True(result.Status == InductionStatus.LocallyReachable && result.Trace is { Count: > 0 },
+                    $"{result.Subject}: {result.Status} {result.Detail}");
                 var falseClaim = new FuzzClaim("invariant", probe.Name, "A", null, "a", AorgParser.ParseExpression(probe.Expr));
                 var probeExecutor = new FuzzExecutor(spec, [falseClaim]);
                 var failureProbe = Enumerable.Range(1, 32).Select(seed => probeExecutor.Run(seed, 1)).FirstOrDefault(b => b is not null);
