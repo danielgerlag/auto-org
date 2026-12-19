@@ -9,6 +9,7 @@ using AutoOrg.Runtime.Maf;
 using AutoOrg.Runtime.OpenRouter;
 using AutoOrg.Runtime.Vertex;
 using AutoOrg.Sandbox.Docker;
+using AutoOrg.Sandbox.E2B;
 using AutoOrg.Sandbox.Kubernetes;
 using AutoOrg.Verify;
 using AutoOrg.Verify.Induction;
@@ -59,6 +60,7 @@ public static class AorgCliRunner
         VertexModelDriver.Register();
         GitHubCopilotModelDriver.Register();
         DockerSandboxProviders.Register();
+        E2BSandboxProviders.Register();
         KubernetesSandboxProviders.Register();
         return await RunCoreAsync(args, stdout, stderr, ct).ConfigureAwait(false);
     }

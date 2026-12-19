@@ -39,6 +39,7 @@
     <ProjectReference Include="..\AutoOrg.Persistence.Gcs\AutoOrg.Persistence.Gcs.csproj" />
     <ProjectReference Include="..\AutoOrg.Persistence.S3\AutoOrg.Persistence.S3.csproj" />
     <ProjectReference Include="..\AutoOrg.Sandbox.Docker\AutoOrg.Sandbox.Docker.csproj" />
+    <ProjectReference Include="..\AutoOrg.Sandbox.E2B\AutoOrg.Sandbox.E2B.csproj" />
     <ProjectReference Include="..\AutoOrg.Sandbox.Kubernetes\AutoOrg.Sandbox.Kubernetes.csproj" />
     <ProjectReference Include="..\AutoOrg.Telemetry.Otlp\AutoOrg.Telemetry.Otlp.csproj" />
   </ItemGroup>
