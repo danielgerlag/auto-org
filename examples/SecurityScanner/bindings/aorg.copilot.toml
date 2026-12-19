@@ -1,0 +1,50 @@
+# SecurityScanner bindings — GitHub Copilot SDK harness (`.NET` MAF & `aorg-server`)
+# Uses `provider = "copilot_sdk"` with BYOK `backend_provider = "foundry"` so the exact same
+# Foundry models (`Kimi-K3.1-Pro`, `DeepSeek-V4-Flash`, `gpt-5.4-mini`) run inside the Copilot SDK harness!
+
+[foundry]
+endpoint = "${FOUNDRY_ENDPOINT}"
+
+[copilot]
+use_logged_in_user = true
+
+[models.tiers."kimi-scanner"]
+provider = "copilot_sdk"
+backend_provider = "foundry"
+deployment = "Kimi-K3.1-Pro"
+protocol = "chat_completions"
+system_message_mode = "replace"
+
+[models.tiers."deepseek-scanner"]
+provider = "copilot_sdk"
+backend_provider = "foundry"
+deployment = "DeepSeek-V4-Flash"
+protocol = "chat_completions"
+system_message_mode = "replace"
+
+[models.tiers."collator-llm"]
+provider = "copilot_sdk"
+backend_provider = "foundry"
+deployment = "gpt-5.4-mini"
+protocol = "chat_completions"
+system_message_mode = "replace"
+
+[threads.compaction]
+strategy = "sliding_window"
+trigger_ratio = 0.75
+keep_last_turns = 3
+max_tool_result_chars = 6000
+
+[tools.RepoWorkspace]
+backend = "cli"
+command = "python3"
+args = ["scanner_cli.py", "--corr", "{correlation_id}", "--caller", "{caller}"]
+cwd = "../tools"
+timeout_sec = 90
+
+[tools.GitHubIssues]
+backend = "cli"
+command = "python3"
+args = ["scanner_cli.py", "--corr", "{correlation_id}", "--caller", "{caller}"]
+cwd = "../tools"
+timeout_sec = 90

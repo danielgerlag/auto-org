@@ -167,11 +167,24 @@ public sealed class CopilotSdkDriver : IOrgModelDriver
 
     public CopilotSdkDriver(OrgRuntimeConfig config)
     {
-        _host = new CopilotSdkAgentHost(config.CopilotBinding, config.BaseDirectory);
+        _host = new CopilotSdkAgentHost(config.CopilotBinding, config.BaseDirectory, config);
     }
 
     public string Name => "copilot_sdk";
-    public void Validate(OrgRuntimeConfig config) { }
+
+    public void Validate(OrgRuntimeConfig config)
+    {
+        foreach (var (tierName, tier) in config.ModelTiers)
+        {
+            if (!string.Equals(tier.Provider, "copilot_sdk", StringComparison.OrdinalIgnoreCase)) continue;
+            if (string.IsNullOrWhiteSpace(tier.BackendProvider)) continue;
+            var bp = tier.BackendProvider.Trim().ToLowerInvariant();
+            if (bp is not ("foundry" or "openrouter" or "vertex"))
+                throw new OrgBindingsValidationException(
+                    $"Model tier '{tierName}' uses provider 'copilot_sdk' with unsupported backend_provider '{tier.BackendProvider}'. " +
+                    "Supported BYOK backend_provider values are 'foundry', 'openrouter', and 'vertex' (or omit backend_provider for native GitHub Copilot models).");
+        }
+    }
     public IChatClient? TryCreateChatClient(ModelTierBinding tier) => null;
     public bool HandlesJudge(DecisionTierBinding tier) => false;
     public Task<JudgeExecutionResult> EvaluateJudgeAsync(JudgeDecl judge, IReadOnlyList<object?> evidence, CancellationToken cancellationToken)

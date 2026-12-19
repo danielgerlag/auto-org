@@ -57,14 +57,22 @@ verify SecurityScannerProofs {
 # Offline formal verification (no Azure or GitHub required)
 aorg verify examples/SecurityScanner/scanner.aorg --fail-on-vacuity
 
-# MAF (.NET 10) — preview collated issues first with --dry-run
+# MAF (.NET 10) — preview collated issues first with --dry-run (Foundry direct)
 dotnet run --project examples/SecurityScanner/maf -- --repo owner/repo --dry-run
+
+# MAF (.NET 10) — GitHub Copilot SDK harness (`provider = "copilot_sdk"`)
+dotnet run --project examples/SecurityScanner/maf -- --repo owner/repo --dry-run \
+  --bindings examples/SecurityScanner/bindings/aorg.copilot.toml
 
 # MAF (.NET 10) — open real GitHub issues
 dotnet run --project examples/SecurityScanner/maf -- --repo owner/repo
 
-# LangGraph (Python 3.12) — runs the exact same verified bundle & bindings
+# LangGraph (Python 3.12) — Foundry direct
 python examples/SecurityScanner/langgraph/app.py --repo owner/repo --dry-run
+
+# LangGraph (Python 3.12) — Deep Agents harness (`provider = "deepagents"` backed by Foundry)
+python examples/SecurityScanner/langgraph/app.py --repo owner/repo --dry-run \
+  --bindings examples/SecurityScanner/bindings/aorg.deepagents.toml
 
 # Mission Control UI (`aorg-server` — no host code or `--mock-tools` needed!)
 # Open http://127.0.0.1:8080/mission and submit ScanRequested(scan_id, repo) to ScanCoordinator.

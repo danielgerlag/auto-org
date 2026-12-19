@@ -1,0 +1,44 @@
+# SecurityScanner bindings — LangChain Deep Agents harness (`Python 3.12` LangGraph)
+# Runs `Kimi-K3.1-Pro`, `DeepSeek-V4-Flash`, and `gpt-5.4-mini` on Microsoft Foundry through
+# `provider = "deepagents"` (`create_deep_agent`) with SummarizationMiddleware + StateBackend.
+
+[foundry]
+endpoint = "${FOUNDRY_ENDPOINT}"
+
+[models.tiers."kimi-scanner"]
+provider = "deepagents"
+backend_provider = "foundry"
+deployment = "Kimi-K3.1-Pro"
+protocol = "chat_completions"
+
+[models.tiers."deepseek-scanner"]
+provider = "deepagents"
+backend_provider = "foundry"
+deployment = "DeepSeek-V4-Flash"
+protocol = "chat_completions"
+
+[models.tiers."collator-llm"]
+provider = "deepagents"
+backend_provider = "foundry"
+deployment = "gpt-5.4-mini"
+protocol = "chat_completions"
+
+[threads.compaction]
+strategy = "summarize"
+trigger_tokens = 20000
+keep_last_turns = 3
+max_tool_result_chars = 6000
+
+[tools.RepoWorkspace]
+backend = "cli"
+command = "python3"
+args = ["scanner_cli.py", "--corr", "{correlation_id}", "--caller", "{caller}"]
+cwd = "../tools"
+timeout_sec = 90
+
+[tools.GitHubIssues]
+backend = "cli"
+command = "python3"
+args = ["scanner_cli.py", "--corr", "{correlation_id}", "--caller", "{caller}"]
+cwd = "../tools"
+timeout_sec = 90

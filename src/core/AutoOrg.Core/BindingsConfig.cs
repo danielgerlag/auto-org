@@ -11,7 +11,8 @@ public sealed record ModelTierEntry(
     string? SystemMessageMode = null,
     double InputUsdPer1M = 0.0,
     double OutputUsdPer1M = 0.0,
-    double CachedInputUsdPer1M = 0.0);
+    double CachedInputUsdPer1M = 0.0,
+    string? BackendProvider = null);
 public sealed record DecisionTierEntry(
     string Deployment,
     string Mode = "calibrated_logprobs",
@@ -410,7 +411,8 @@ public static class OrgBindingsLoader
                     SystemMessageMode: currentProps.GetValueOrDefault("system_message_mode"),
                     InputUsdPer1M: inUsd,
                     OutputUsdPer1M: outUsd,
-                    CachedInputUsdPer1M: cachedInUsd);
+                    CachedInputUsdPer1M: cachedInUsd,
+                    BackendProvider: currentProps.GetValueOrDefault("backend_provider"));
             }
             else if (section.StartsWith("judges.decision_tiers.", StringComparison.Ordinal))
             {
