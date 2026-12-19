@@ -124,4 +124,25 @@ public sealed class SenderContractTests
         Assert.All(report.Obligations, o => Assert.True(o.FuzzValidated));
         Assert.Contains(report.InferredContracts, c => c is { Sender: "Intake", MsgType: "PayoutReviewed" });
     }
+
+    [SmtSolverFact]
+    public void SenderContractsWalkthrough_ProvesTheGuardedFlowAndLocalizesTheOther()
+    {
+        var path = Path.Combine(Root, "examples", "VerificationWalkthrough", "07-sender-contracts.aorg");
+        var spec = AorgParser.ParseFile(path);
+        Assert.True(AutoOrg.Verify.OrgModelChecker.Verify(spec, spec.Verifications.Single()).Passed);
+        var report = InductiveInvariantProver.Prove(spec, new() { Solver = SmtSolverFactAttribute.Info });
+        var checkedRefunds = Assert.Single(report.Obligations, o => o.Subject == "CheckedRefunds.CheckedWithinLimit");
+        Assert.True(checkedRefunds is { Status: InductionStatus.Proved, FuzzValidated: true }, checkedRefunds.Detail);
+        var credit = Assert.Single(report.Obligations, o => o.Subject == "CreditRefunds.CreditWithinLimit");
+        Assert.Equal(InductionStatus.LocallyReachable, credit.Status);
+        Assert.Contains("`amount_usd <= 500`", credit.Detail);
+
+        // Declaring the sender's own limit lets the prover infer the bound from it.
+        var fixedSource = File.ReadAllText(path).Replace("    invariant CheckedWithinLimit",
+            "    invariant CreditStaysWithinLimit: always forall d in CreditDesk: d.credit_usd >= 0 && d.credit_usd <= 500\n    invariant CheckedWithinLimit");
+        var fixedReport = Prove(fixedSource);
+        Assert.True(fixedReport.Passed, string.Join("\n", fixedReport.Obligations.Select(o => $"{o.Subject}: {o.Status} {o.Detail}")));
+        Assert.Contains(fixedReport.InferredContracts, c => c is { Sender: "CreditDesk", Stratum: 2 });
+    }
 }

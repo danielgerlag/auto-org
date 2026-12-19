@@ -1,8 +1,8 @@
 # Verification Walkthrough
 
-This walkthrough uses six small `.aorg` specs from [`examples/VerificationWalkthrough/`](https://github.com/danielgerlag/auto-org/tree/main/examples/VerificationWalkthrough) to show how `aorg verify` checks an organization. Each step focuses on a different layer of the verifier: static policy rules, SMT decision completeness, bounded BFS model checking, counterexample traces, coverage reporting, and durable outbox safety.
+This walkthrough uses small `.aorg` specs from [`examples/VerificationWalkthrough/`](https://github.com/danielgerlag/auto-org/tree/main/examples/VerificationWalkthrough) to show how `aorg verify` checks an organization. Each step focuses on a different layer of the verifier: static policy rules, SMT decision completeness, bounded BFS model checking, counterexample traces, coverage reporting, and durable outbox safety.
 
-Run the commands below from `examples/VerificationWalkthrough/`. You can also load any of the six files into Mission Control under **Deploy -> Verify candidate** to inspect the same results in the browser.
+Run the commands below from `examples/VerificationWalkthrough/`. You can also load any of the files into Mission Control under **Deploy -> Verify candidate** to inspect the same results in the browser.
 
 ## 1. Static Firewall (`AORG001`)
 
@@ -310,6 +310,83 @@ FAIL: Static analysis errors detected.
 ```
 
 Calling `BankRail.transfer(payout_id, m.amount_usd)` as a standalone statement (without `let ref_id = ...`) moves it into the durable outbox and resolves `AORG012`.
+
+## 7. Sender Contracts and Bug Labels (`aorg prove`)
+
+`07-sender-contracts.aorg` sends the same refund message to two receivers. Both promise never to record more than $500, and both senders enforce that limit, in different ways:
+
+```aorg
+actor Intake keyed_by(order_id: Id) {
+  state { seen: Bool = false }
+  on r: RefundRequested from Customer {
+    require !seen && r.amount_usd > 0 && r.amount_usd <= 500
+    seen = true
+    emit RefundApproved(order_id, r.amount_usd) -> CheckedRefunds
+  }
+}
+
+actor CreditDesk keyed_by(order_id: Id) {
+  state { credit_usd: Int = 500 }
+  on r: RefundRequested from Customer {
+    require r.amount_usd > 0 && r.amount_usd <= credit_usd
+    credit_usd = credit_usd - r.amount_usd
+    emit RefundApproved(order_id, r.amount_usd) -> CreditRefunds
+  }
+}
+
+actor CheckedRefunds keyed_by(order_id: Id) {
+  state { last_usd: Int = 0 }
+  on m: RefundApproved from Intake { last_usd = m.amount_usd }
+}
+
+actor CreditRefunds keyed_by(order_id: Id) {
+  state { last_usd: Int = 0 }
+  on m: RefundApproved from CreditDesk { last_usd = m.amount_usd }
+}
+
+verify RefundLimits {
+  ...
+  invariant CheckedWithinLimit: always forall c in CheckedRefunds: c.last_usd >= 0 && c.last_usd <= 500
+  invariant CreditWithinLimit: always forall c in CreditRefunds: c.last_usd >= 0 && c.last_usd <= 500
+}
+```
+
+`aorg verify 07-sender-contracts.aorg` proves both invariants in the bounded scope. `aorg prove` removes the bounds:
+
+```sh
+aorg prove 07-sender-contracts.aorg
+```
+
+```aorg-output
+[INDUCT] CheckedRefunds.CheckedWithinLimit: PROVED (fuzz-validated fragment) Inductive: holds for all keys, all message payloads and all interleavings (1 handler(s)). Assumes inferred sender contract(s): Intake→RefundApproved.
+[INDUCT] CreditRefunds.CreditWithinLimit: LOCALLY REACHABLE Locally reachable: CreditRefunds's own turns reach the violation in 1 step(s), but the trace is not reproduced end-to-end. No trace from world inputs makes CreditDesk emit RefundApproved{order_id: "value0", amount_usd: 629} within 3 step(s) per producer. If CreditDesk must never send it, guard its `emit RefundApproved` so every payload satisfies `amount_usd <= 500`, or declare an invariant of CreditDesk that implies it; the inferred sender contract then rules this trace out. Treat it as a counterexample to induction until a sender trace exists.
+    reachable trace from the initial state:
+      step 1: on m: RefundApproved from CreditDesk
+        message: order_id="value0", m.order_id="value0", m.amount_usd=629
+        state  : last_usd=629
+[NOTE]   Inferred sender contract: CreditDesk emits RefundApproved only with `m.amount_usd > 0` (1 emit site(s); assumed by CreditRefunds).
+[NOTE]   Inferred sender contract: Intake emits RefundApproved only with `m.amount_usd > 0 && m.amount_usd <= 500` (1 emit site(s); assumed by CheckedRefunds).
+FAIL: 1/2 obligation(s) proven unboundedly; 1 fuzz-validated; 0 property(ies) bounded-only
+```
+
+- **`CheckedRefunds` is proved.** Its only sender is the actor `Intake`. The prover infers that `Intake` emits `RefundApproved` only with `0 < amount_usd <= 500`, checks that at the emit, and assumes it in `CheckedRefunds`.
+- **`CreditRefunds` is `LOCALLY REACHABLE`, not `VIOLATED`.** From the emit alone, the prover can only infer `amount_usd > 0`, because the limit lives in `CreditDesk`'s state. A $629 refund would break the invariant locally, but no run from world inputs makes `CreditDesk` send it, so this is not reported as a real bug. The detail suggests the sender bound that would rule it out.
+
+To fix it, state the sender's limit as an invariant. The prover proves it for `CreditDesk` and then uses it to infer the bound on every refund `CreditDesk` emits:
+
+```aorg
+invariant CreditStaysWithinLimit: always forall d in CreditDesk: d.credit_usd >= 0 && d.credit_usd <= 500
+```
+
+```aorg-output
+[INDUCT] CreditDesk.CreditStaysWithinLimit: PROVED (fuzz-validated fragment) ...
+[INDUCT] CheckedRefunds.CheckedWithinLimit: PROVED (fuzz-validated fragment) ... Assumes inferred sender contract(s): Intake→RefundApproved.
+[INDUCT] CreditRefunds.CreditWithinLimit: PROVED (fuzz-validated fragment) ... Assumes inferred sender contract(s): CreditDesk→RefundApproved.
+[NOTE]   Inferred sender contract (using the sender's invariants): CreditDesk emits RefundApproved only with `m.amount_usd > 0 && m.amount_usd <= 500` (1 emit site(s); assumed by CreditRefunds).
+[OK]     3/3 obligation(s) proven unboundedly; 3 fuzz-validated; 0 property(ies) bounded-only
+```
+
+Adding `&& r.amount_usd <= 500` to `CreditDesk`'s `require` works too. If a receiver also accepted the message from an agent or an external sender, no contract would be assumed. Their payloads are unconstrained, and both `aorg verify` and `aorg prove` would report the violation as a real bug.
 
 ## Related Docs
 

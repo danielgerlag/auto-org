@@ -246,7 +246,7 @@ public static partial class InductiveInvariantProver
                           $"within {Math.Max(1, options.BmcDepth)} step(s) per producer.";
             if (SuggestSenderContract(t.Actor, t) is { } suggestion)
                 message += $" If {t.Sender} must never send it, guard its `emit {t.Handler.MsgType}` so every payload satisfies " +
-                           $"`{suggestion}`; the inferred sender contract then rules this trace out.";
+                           $"`{suggestion}`, or declare an invariant of {t.Sender} that implies it; the inferred sender contract then rules this trace out.";
             return message;
         }
 
