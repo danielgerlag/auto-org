@@ -15,7 +15,7 @@
       "IssueTriaged",
       "NoTaskWedgedSilently"
     ],
-    "verifierVersion": "aorg-verify/0.1.0-preview.5\u002B29b9fd91ee4cc78f2dc142ab00f05e373b6a21d4\u002Bbfs",
+    "verifierVersion": "aorg-verify/0.1.0-preview.5\u002B09d54e3a27a72b70d3e4567333b626aaa50f3564\u002Bbfs",
     "certificate": {
       "schema": "https://auto-org.dev/proof-certificate/v1",
       "orgName": "MiniSoftwareFactory",
@@ -30,8 +30,8 @@
       "passed": true,
       "verifier": {
         "tool": "aorg-verify",
-        "version": "0.1.0-preview.5\u002B29b9fd91ee4cc78f2dc142ab00f05e373b6a21d4",
-        "assemblySha256": "d37f680bd146501121f73c4c261cc75dc2bbb3247513195f4fa89cb7bb21f8af"
+        "version": "0.1.0-preview.5\u002B09d54e3a27a72b70d3e4567333b626aaa50f3564",
+        "assemblySha256": "cc9d5b4918b728bedff9f444b59936ca842fe10ce3ee5f667d2a2b4f572713e4"
       },
       "bounds": [
         {
@@ -93,7 +93,7 @@
           "reductions": [],
           "limitsHit": [
             "World inputs were limited to 2 per key for \u0060input IssueReporter: InboundIssue -\u003E IntakeActor\u0060; raise \u0060max_world_inputs_per_key\u0060 to explore longer input sequences.",
-            "Agent activations were limited to 2 emits each; raise \u0060MaxAgentEmitsPerActivation\u0060 (runtime limit: the agent\u0027s max_turns) to explore longer emit sequences."
+            "Agent activations were limited to 2 emits each; raise \u0060max_agent_emits_per_activation\u0060 (runtime limit: the agent\u0027s \u0060turns\u0060) to explore longer emit sequences."
           ],
           "actorKeyCounts": {
             "CoordinatorActor": 1,
@@ -251,7 +251,7 @@
           "fuzzValidatedFragment": null
         }
       ],
-      "issuedAt": "2026-12-19T18:22:36.4973543\u002B00:00",
+      "issuedAt": "2026-12-19T19:32:17.8153755\u002B00:00",
       "runtime": {
         "suite": "https://auto-org.dev/kernel-conformance/v1",
         "kernel": "aorg-step-kernel",

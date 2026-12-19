@@ -840,7 +840,7 @@ public static partial class OrgModelChecker
                     if (keepActive && (spend.Calls + 1 >= remaining || curr.AgentStepCount + 1 >= ctx.MaxAgentSteps)) continue;
                     if (keepActive && env.AgentTurn + 1 >= ctx.MaxEmitsPerActivation)
                     {
-                        ctx.Cov?.LimitReached($"Agent activations were limited to {ctx.MaxEmitsPerActivation} emits each; raise `{MaxAgentEmitsPerActivationBound}` (runtime limit: the agent's max_turns) to explore longer emit sequences.");
+                        ctx.Cov?.LimitReached($"Agent activations were limited to {ctx.MaxEmitsPerActivation} emits each; raise `max_agent_emits_per_activation` (runtime limit: the agent's `turns`) to explore longer emit sequences.");
                         continue;
                     }
                     double toolSpend = spend.Usd;

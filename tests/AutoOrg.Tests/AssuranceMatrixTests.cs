@@ -207,7 +207,7 @@ public sealed class AssuranceMatrixTests
         {
             var dry = new StringWriter();
             Assert.Equal(0, await AorgCliRunner.RunAsync(["prove", path, "--apply"], dry, TextWriter.Null));
-            Assert.Contains("+    invariant NeverAutoApproveOver50_Lemma1:", dry.ToString());
+            Assert.Contains("+  invariant NeverAutoApproveOver50_Lemma1: forall self in ExpenseActor:", dry.ToString());
             Assert.DoesNotContain("_Lemma1", File.ReadAllText(path));
 
             Assert.Equal(0, await AorgCliRunner.RunAsync(["prove", path, "--apply", "--write"], TextWriter.Null, TextWriter.Null));

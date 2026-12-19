@@ -1238,7 +1238,9 @@ public sealed class FormalProofSoundnessTests
         AssertBfsAndTlc(TriageTemplate.Replace("__BOUNDS__", ""), expectedSafe: false, expectedViolation: "NeverClosedWhileSecurityPending");
         // A single emit is sufficient only if repeated alerts cannot start another activation.
         var single = TriageTemplate.Replace("__BOUNDS__", "max_agent_emits_per_activation: 1");
-        Assert.True(VerifyBfs(single).Passed);
+        var limited = VerifyBfs(single);
+        Assert.True(limited.Passed);
+        Assert.Contains(limited.Warnings!, warning => warning.Contains("`max_agent_emits_per_activation`") && warning.Contains("`turns`"));
         Assert.Equal("NeverClosedWhileSecurityPending", VerifyBfs(single.Replace(" && !requested", "")).ViolatedProperty);
     }
 

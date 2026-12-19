@@ -252,8 +252,17 @@ public class HarnessAndDecision1SpikeTests
         });
         await engine.SubmitExternalAsync("case", "Client", "Worker", "Start", new());
         Assert.NotNull(simulation);
-        Assert.Equal("[Lead]", await simulation.InvokeAsync(new AIFunctionArguments { ["big"] = true }));
-        Assert.Equal("[]", await simulation.InvokeAsync(new AIFunctionArguments { ["big"] = false }));
+        var original = simulation;
+        var updated = source.Replace("Roles(big", "NewRoles(big").Replace("big => {Lead}", "!big => {Lead}");
+        engine.HotSwapBundle(OrgBundle.Build(AorgParser.Parse(updated), updated));
+
+        // A tool already handed to a model must keep the original delegate, even after a rename.
+        Assert.Equal("[Lead]", await original.InvokeAsync(new AIFunctionArguments { ["big"] = true }));
+        Assert.Equal("[]", await original.InvokeAsync(new AIFunctionArguments { ["big"] = false }));
+        await engine.SubmitExternalAsync("next", "Client", "Worker", "Start", new());
+        Assert.NotSame(original, simulation);
+        Assert.Equal("[]", await simulation.InvokeAsync(new AIFunctionArguments { ["big"] = true }));
+        Assert.Equal("[Lead]", await simulation.InvokeAsync(new AIFunctionArguments { ["big"] = false }));
     }
 
     [Fact]
