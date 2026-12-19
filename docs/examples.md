@@ -9,7 +9,9 @@ description: Full dual-runtime .NET and Python applications, dedicated walkthrou
 
 - **[6-Level Learning Curve](/learning-curve):** Progressive specs (`examples/learning-curve/`) from a 45-line zero-LLM actor to DACI protocols and taint walls.
 - **[Live Treasury Bank](/live-treasury-bank):** Standalone Python bank UI + `/mcp` server wired to vanilla `aorg-server` with capability-jailed MCP tools and a `FinanceController` approval gate.
-- **[GitHub Software Factory](/github-factory-tutorial):** Issue triage, coding/review agents, unit tests, and automated PRs against a real GitHub repo.
+- **[MicroSaaS Company](/micro-saas-company):** 5-department autonomous SaaS company with PII walls, CI + `TechLead` hash-pinned release gates, and `Founder` spend caps.
+- **[Memory Compartments](/memory-compartments):** Private agent scratchpads, overlapping `memory_group` ACLs, `Restricted` taint walls, and 4 concrete storage backends.
+- **[GitHub Software Factory](/github-factory-tutorial):** Issue triage, coding/review agents, unit tests, sandboxes, and automated PRs against a real GitHub repo.
 - **[Self-Learning Loop](/self-learning-tutorial):** Offline quarantine curation (`aorg curate`), bounded threshold optimization (`aorg learn`), and shadow testing (`aorg shadow-report`).
 
 ---
@@ -30,13 +32,13 @@ Every app below ships side-by-side `.NET 10` (`maf/`) and `Python 3.12` (`langgr
 | 2 | `SelfTuningFraudDesk` | Offline | Quarantine `aorg curate` + in-spec `curate`, offline `aorg learn`, `[shadow]` + `aorg shadow-report` ([Walkthrough](/self-learning-tutorial)) | `dotnet run --project examples/SelfTuningFraudDesk/maf` | `python examples/SelfTuningFraudDesk/langgraph/app.py` |
 | 3 | `SimpleSupportDesk` | Foundry | Starter org: 1 judge, 2 decisions, 1 agent, 1 actor, `Manager` gate, outbox payout | `dotnet run --project examples/SimpleSupportDesk/maf` | `python examples/SimpleSupportDesk/langgraph/app.py` |
 | 4 | `RememberingChatBot` | Foundry | Azure-deployable web chat app, cross-session KV + vector memory, `thread_by`, secret guard | `dotnet run --project examples/RememberingChatBot/maf` (`:8080`) | `python examples/RememberingChatBot/langgraph/app.py` (`:8080`) |
-| 5 | `MemoryCompartments` | Foundry | `private_memory`, overlapping groups, `Restricted` wall, SHA-256 artifacts, hash-chained log | `dotnet run --project examples/MemoryCompartments/maf` | `python examples/MemoryCompartments/langgraph/app.py` |
+| 5 | `MemoryCompartments` | Foundry | `private_memory`, overlapping groups, `Restricted` wall, SHA-256 artifacts, hash-chained log ([Walkthrough](/memory-compartments)) | `dotnet run --project examples/MemoryCompartments/maf` | `python examples/MemoryCompartments/langgraph/app.py` |
 | 6 | `SocialGraph` | Foundry | Live SVG web app of 4 persona agents chatting randomly with proven `hops <= 4` termination | `dotnet run --project examples/SocialGraph/maf` (`:8082`) | `python examples/SocialGraph/langgraph/app.py` (`:8082`) |
 | 7 | `MiniSoftwareFactory` | Foundry | Multi-model coding & review (configurable in TOML), real `.NET 10` CI, hash-pinned `TechLead` gate | `dotnet run --project examples/MiniSoftwareFactory/maf` | `python examples/MiniSoftwareFactory/langgraph/app.py` |
 | 8 | `GitHubSoftwareFactory` | Foundry + GitHub | Connected to a real GitHub repo: issue triage -> bug/feature agents -> `unittest` -> review -> PR ([Walkthrough](/github-factory-tutorial)) | `dotnet run --project examples/GitHubSoftwareFactory/maf -- --repo owner/repo --issue 1` | `python examples/GitHubSoftwareFactory/langgraph/app.py --repo owner/repo --issue 2` |
 | 9 | `GitKnowledgeDesk` | Foundry + GitHub | Git-backed `memory-graph` remote sync with quarantined knowledge proposals | `dotnet run --project examples/GitKnowledgeDesk/maf` | `python examples/GitKnowledgeDesk/langgraph/app.py` |
 | 10 | `SalesOrg` | Foundry | Marketing -> simulated customer -> sales negotiation (`SalesVP` gate) -> finance ledger and stock | `dotnet run --project examples/SalesOrg/maf` | `python examples/SalesOrg/langgraph/app.py` |
-| 11 | `MicroSaaSCompany` | Foundry | Full 5-department SaaS company: Support (PII wall) -> Engineering (CI + `TechLead` gate) -> Marketing -> Finance (`Founder` gate + cash cap) | `dotnet run --project examples/MicroSaaSCompany/maf` | `python examples/MicroSaaSCompany/langgraph/app.py` |
+| 11 | `MicroSaaSCompany` | Foundry | Full 5-department SaaS company: Support (PII wall) -> Engineering (CI + `TechLead` gate) -> Marketing -> Finance (`Founder` gate + cash cap) ([Walkthrough](/micro-saas-company)) | `dotnet run --project examples/MicroSaaSCompany/maf` | `python examples/MicroSaaSCompany/langgraph/app.py` |
 | 12 | `TutorialVideoStudio` | Foundry | Storyboard -> script + Producer gate -> voiceover + animated SVG diagrams + live Playwright recording -> QA -> `ffmpeg` MP4 | `dotnet run --project examples/TutorialVideoStudio/maf` | `python examples/TutorialVideoStudio/langgraph/app.py` |
 
 Plus **`examples/EnterpriseOrderFlow/`** (Offline CLI): covers cost/token `budget`s, multi-domain composition, Monte Carlo `aorg simulate`, and zero-downtime `migrate` upgrades (see [Enterprise-scale composition](/enterprise-scale)).
@@ -69,15 +71,3 @@ aorg-server --spec examples/LiveTreasuryBank/treasury.aorg \
 ```
 
 All other examples declare `tool` or `extern fn` handlers implemented in C# or Python. Pass `--mock-tools` to stub them in `aorg-server`, or bind them declaratively in TOML. See [No-code server (`aorg-server`)](/server) for `curl` ingress examples and declarative tool bindings.
-
----
-
-## MicroSaaSCompany demos
-
-**Feature request → Engineering → `TechLead` hash-pinned sign-off → Marketing launch:**
-
-![MicroSaaSCompany feature request to launch demo](/demos/microsaas-demo-1.gif)
-
-**Enterprise $250 refund → `FinanceTreasuryActor` → `Founder` approval gate:**
-
-![MicroSaaSCompany enterprise refund Founder gate demo](/demos/microsaas-demo-2.gif)
