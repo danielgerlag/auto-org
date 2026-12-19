@@ -1133,6 +1133,80 @@ public sealed class E2BSandboxProviderTests
         Assert.Equal("running", (await leaseStore.LoadAsync("agent", "thread"))?.State);
     }
 
+    [Fact]
+    public async Task ConcurrentCommandsAfterIdlePause_ReuseSingleReconnectWithoutCreatingReplacement()
+    {
+        var createCount = 0;
+        var connectCount = 0;
+        var connectEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseConnect = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var revokedHooks = new List<string>();
+        var hookSeq = 0;
+
+        var handler = new MockHandler(async (request, ct) =>
+        {
+            var captured = await CaptureAsync(request, ct);
+            if (captured.Uri.AbsolutePath == "/v2/sandboxes")
+            {
+                var id = Interlocked.Increment(ref createCount);
+                return JsonResponse($$"""{"sandboxID":"sbx-paused-{{id}}","envdAccessToken":"tok-init"}""");
+            }
+            if (captured.Uri.AbsolutePath == "/sandboxes/sbx-paused-1/pause")
+                return new HttpResponseMessage(HttpStatusCode.NoContent);
+            if (captured.Uri.AbsolutePath == "/v2/sandboxes/sbx-paused-1/connect")
+            {
+                Interlocked.Increment(ref connectCount);
+                connectEntered.TrySetResult();
+                await releaseConnect.Task.WaitAsync(ct);
+                return JsonResponse("""{"sandboxID":"sbx-paused-1","envdAccessToken":"tok-resumed"}""");
+            }
+            if (captured.Uri.AbsolutePath == "/process.Process/Start")
+                return ProcessResponse(
+                    """{"event":{"start":{"pid":1}}}""",
+                    """{"event":{"data":{"stdout":"b2s="}}}""",
+                    """{"event":{"end":{"exited":true,"status":"exit status 0"}}}""");
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        });
+        using var http = new HttpClient(handler);
+        var leaseStore = new TestLeaseStore();
+        var context = new SandboxProviderContext(
+            new SandboxBindingEntry("e2b", Options: new Dictionary<string, string> { ["api_key"] = "key" }),
+            null, leaseStore, null, "node",
+            AttachRuntimeHooks: (_, _, _) =>
+            {
+                var hid = $"hook-{Interlocked.Increment(ref hookSeq)}";
+                return new SandboxRuntimeHooks(hid, new Dictionary<string, string>(), new Dictionary<string, string>(),
+                    () => { lock (revokedHooks) revokedHooks.Add(hid); });
+            });
+        await using var provider = new E2BSandboxProvider(context, http);
+
+        var acquired = await provider.AcquireAsync("agent", "thread",
+            new SandboxProfileEntry("profile", Image: "base", Egress: "allow_all"));
+        var oldTime = DateTimeOffset.UtcNow - TimeSpan.FromMinutes(30);
+        await leaseStore.SaveAsync(acquired.Lease with { CreatedAtUtc = oldTime, LastActiveUtc = oldTime });
+
+        Assert.Equal(1, await provider.ReapIdleAsync(TimeSpan.FromMinutes(5), snapshotOnIdle: true));
+
+        var first = acquired.Sandbox.ExecAsync(new SandboxExecRequest("echo one"));
+        await connectEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        // Second command enters while the handle is still reaped and queues on the lifecycle lock.
+        var second = acquired.Sandbox.ExecAsync(new SandboxExecRequest("echo two"));
+        await Task.Delay(50);
+        releaseConnect.TrySetResult();
+
+        var results = await Task.WhenAll(first, second);
+        Assert.All(results, r =>
+        {
+            Assert.Equal(0, r.ExitCode);
+            Assert.Equal("ok", r.Stdout);
+        });
+        Assert.Equal(1, createCount);
+        Assert.Equal(1, connectCount);
+        Assert.Equal("sbx-paused-1", acquired.Sandbox.SandboxId);
+        Assert.Equal("running", (await leaseStore.LoadAsync("agent", "thread"))?.State);
+        Assert.DoesNotContain("hook-2", revokedHooks);
+    }
+
     private sealed class ThrowingSaveLeaseStore : ISandboxLeaseStore
     {
         public string BackendDescription => "throwing-test";

@@ -334,10 +334,11 @@ class E2BSandboxProvider:
         sandbox: E2BSandbox,
         profile_cfg: dict[str, Any],
         failed_sandbox_id: str,
+        expected_recovery_generation: int,
     ) -> None:
         lock = self._get_sandbox_lock(sandbox.agent_name, sandbox.thread_key)
         with lock:
-            if sandbox.sandbox_id != failed_sandbox_id:
+            if sandbox._get_recovery_generation() != expected_recovery_generation or sandbox.sandbox_id != failed_sandbox_id:
                 return
             active_key = (sandbox.agent_name, sandbox.thread_key)
             current_active = self._active.get(active_key)
@@ -383,6 +384,7 @@ class E2BSandboxProvider:
                 target_sandbox=sandbox,
             )
             self._active[active_key] = sandbox
+            sandbox._advance_recovery_generation()
             self._record_audit(
                 "lifecycle",
                 sandbox.agent_name,
@@ -763,6 +765,15 @@ class E2BSandbox(_BaseRemoteSandbox):
         self._activity_lock = threading.Lock()
         self._in_flight_execs = 0
         self._reaped = False
+        self._recovery_generation = 0
+
+    def _get_recovery_generation(self) -> int:
+        with self._activity_lock:
+            return self._recovery_generation
+
+    def _advance_recovery_generation(self) -> None:
+        with self._activity_lock:
+            self._recovery_generation += 1
 
     def _try_begin_reap(self) -> bool:
         with self._activity_lock:
@@ -852,15 +863,16 @@ class E2BSandbox(_BaseRemoteSandbox):
 
             exec_dir = resolve_jailed_posix_path(self.workdir, working_directory)[0]
         env = _build_merged_remote_env(self._profile, self._provider._cfg, self._hooks, extra_env)
-        current_sandbox_id = self.sandbox_id
         entered = False
         with self._activity_lock:
+            current_sandbox_id = self.sandbox_id
+            recovery_generation = self._recovery_generation
             if not self._reaped:
                 self._in_flight_execs += 1
                 entered = True
         if not entered:
             if allow_recovery:
-                self._provider._recover_stale_sandbox(self, self._profile, current_sandbox_id)
+                self._provider._recover_stale_sandbox(self, self._profile, current_sandbox_id, recovery_generation)
                 return self._exec_internal(
                     command,
                     working_directory=working_directory,
@@ -893,7 +905,7 @@ class E2BSandbox(_BaseRemoteSandbox):
             _exit_exec()
             if not allow_recovery:
                 raise
-            self._provider._recover_stale_sandbox(self, self._profile, current_sandbox_id)
+            self._provider._recover_stale_sandbox(self, self._profile, current_sandbox_id, recovery_generation)
             return self._exec_internal(
                 command,
                 working_directory=working_directory,

@@ -877,3 +877,97 @@ def test_e2b_retained_handle_after_idle_pause_reconnects_snapshotted_sandbox() -
         assert lease_store.load("Agent", "thread").state == "running"
     finally:
         provider.close()
+
+
+def test_e2b_concurrent_commands_after_idle_pause_reuse_single_reconnect() -> None:
+    import threading
+    from datetime import datetime, timedelta, timezone
+    from autoorg_core.sandbox import SandboxRuntimeHooks
+
+    create_count = 0
+    connect_count = 0
+    connect_entered = threading.Event()
+    release_connect = threading.Event()
+    revoked: list[str] = []
+    hook_seq = 0
+    counter_lock = threading.Lock()
+
+    def opener(request, timeout=0):
+        nonlocal create_count, connect_count
+        path = urlparse(request.full_url).path
+        if path == "/v2/sandboxes":
+            with counter_lock:
+                create_count += 1
+                cid = create_count
+            return _Response(json.dumps({"sandboxID": f"sbx-paused-{cid}", "envdAccessToken": "tok-init"}).encode())
+        if path == "/sandboxes/sbx-paused-1/pause":
+            return _Response()
+        if path == "/v2/sandboxes/sbx-paused-1/connect":
+            with counter_lock:
+                connect_count += 1
+            connect_entered.set()
+            assert release_connect.wait(timeout=5.0)
+            return _Response(b'{"sandboxID":"sbx-paused-1","envdAccessToken":"tok-resumed"}')
+        if path == "/process.Process/Start":
+            return _Response(_start_response(
+                {"start": {"pid": 1}},
+                {"data": {"stdout": base64.b64encode(b"ok").decode()}},
+                {"end": {"exited": True, "status": "exit status 0"}},
+                terminal={},
+            ))
+        raise AssertionError(path)
+
+    def make_hooks(*_args):
+        nonlocal hook_seq
+        with counter_lock:
+            hook_seq += 1
+            hid = f"hook-{hook_seq}"
+        return SandboxRuntimeHooks(hid, {}, {}, lambda hid=hid: revoked.append(hid))
+
+    lease_store = ThreadBackedSandboxLeaseStore(InMemoryThreadStore())
+    provider = E2BSandboxProvider(
+        {"backend": "e2b", "api_key": "test-key", "profiles": {}},
+        base_dir=None,
+        lease_store=lease_store,
+        host_node="tests",
+        attach_runtime_hooks=make_hooks,
+        http_open=opener,
+    )
+    try:
+        sbx, lease, _, _ = provider.acquire("Agent", "thread", "profile", {"image": "base", "egress": "allow_all"})
+        old_iso = (datetime.now(timezone.utc) - timedelta(minutes=30)).isoformat().replace("+00:00", "Z")
+        lease.created_at_utc = old_iso
+        lease.last_active_utc = old_iso
+        lease_store.save(lease)
+
+        assert provider.reap_idle(300.0, snapshot_on_idle=True) == 1
+
+        results: list = []
+        errors: list[BaseException] = []
+
+        def run_cmd(cmd: str) -> None:
+            try:
+                results.append(sbx.exec(cmd))
+            except BaseException as exc:
+                errors.append(exc)
+
+        t1 = threading.Thread(target=run_cmd, args=("echo one",))
+        t2 = threading.Thread(target=run_cmd, args=("echo two",))
+        t1.start()
+        assert connect_entered.wait(timeout=5.0)
+        t2.start()
+        threading.Event().wait(0.05)
+        release_connect.set()
+        t1.join(timeout=5.0)
+        t2.join(timeout=5.0)
+
+        assert errors == []
+        assert len(results) == 2
+        assert all(r.exit_code == 0 and r.stdout == "ok" for r in results)
+        assert create_count == 1
+        assert connect_count == 1
+        assert sbx.sandbox_id == "sbx-paused-1"
+        assert lease_store.load("Agent", "thread").state == "running"
+        assert "hook-2" not in revoked
+    finally:
+        provider.close()

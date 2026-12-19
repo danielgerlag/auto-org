@@ -158,13 +158,15 @@ public sealed class E2BSandboxProvider : IAgentSandboxProvider
         E2BSandbox sandbox,
         SandboxProfileEntry profile,
         string failedSandboxId,
+        long expectedRecoveryGeneration,
         CancellationToken ct)
     {
         var gate = GetSandboxLock(sandbox.AgentName, sandbox.ThreadKey);
         await gate.WaitAsync(ct).ConfigureAwait(false);
         try
         {
-            if (!string.Equals(sandbox.SandboxId, failedSandboxId, StringComparison.Ordinal))
+            if (sandbox.RecoveryGeneration != expectedRecoveryGeneration
+                || !string.Equals(sandbox.SandboxId, failedSandboxId, StringComparison.Ordinal))
                 return;
 
             var activeKey = Key(sandbox.AgentName, sandbox.ThreadKey);
@@ -204,6 +206,7 @@ public sealed class E2BSandboxProvider : IAgentSandboxProvider
                 ct).ConfigureAwait(false);
 
             _active[activeKey] = sandbox;
+            sandbox.AdvanceRecoveryGeneration();
             RecordAudit("lifecycle", sandbox.AgentName, sandbox.ThreadKey,
                 !created && reconnectSnapshotted
                     ? $"Reconnected paused E2B sandbox '{newLease.SandboxId}'."
@@ -796,6 +799,26 @@ public sealed class E2BSandboxProvider : IAgentSandboxProvider
         private readonly object _activityLock = new();
         private int _inFlightExecs;
         private bool _reaped;
+        private long _recoveryGeneration;
+
+        internal long RecoveryGeneration
+        {
+            get
+            {
+                lock (_activityLock)
+                {
+                    return _recoveryGeneration;
+                }
+            }
+        }
+
+        internal void AdvanceRecoveryGeneration()
+        {
+            lock (_activityLock)
+            {
+                _recoveryGeneration++;
+            }
+        }
 
         internal bool TryBeginReap()
         {
@@ -912,10 +935,13 @@ public sealed class E2BSandboxProvider : IAgentSandboxProvider
                 ? Workdir
                 : SandboxConventions.ResolveJailedPosixPath(Workdir, request.WorkingDirectory).AbsolutePath;
             var env = CloudSandboxHelpers.BuildMergedRemoteEnv(profile, ctx.Binding, _hooks, request.ExtraEnv);
-            var currentSandboxId = SandboxId;
+            string currentSandboxId;
+            long recoveryGeneration;
             bool entered = false;
             lock (_activityLock)
             {
+                currentSandboxId = SandboxId;
+                recoveryGeneration = _recoveryGeneration;
                 if (!_reaped)
                 {
                     _inFlightExecs++;
@@ -926,7 +952,7 @@ public sealed class E2BSandboxProvider : IAgentSandboxProvider
             {
                 if (allowRecovery)
                 {
-                    await provider.RecoverStaleSandboxAsync(this, profile, currentSandboxId, ct).ConfigureAwait(false);
+                    await provider.RecoverStaleSandboxAsync(this, profile, currentSandboxId, recoveryGeneration, ct).ConfigureAwait(false);
                     return await ExecInternalAsync(request, allowRecovery: false, ct).ConfigureAwait(false);
                 }
                 throw new SandboxException(SandboxErrorCode.ProviderError,
@@ -965,7 +991,7 @@ public sealed class E2BSandboxProvider : IAgentSandboxProvider
             catch (E2BStaleSandboxException) when (allowRecovery)
             {
                 ExitExec();
-                await provider.RecoverStaleSandboxAsync(this, profile, currentSandboxId, ct).ConfigureAwait(false);
+                await provider.RecoverStaleSandboxAsync(this, profile, currentSandboxId, recoveryGeneration, ct).ConfigureAwait(false);
                 return await ExecInternalAsync(request, allowRecovery: false, ct).ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (timeout.IsCancellationRequested && !ct.IsCancellationRequested)
