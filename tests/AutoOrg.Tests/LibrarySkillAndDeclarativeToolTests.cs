@@ -384,5 +384,113 @@ public sealed class LibrarySkillAndDeclarativeToolTests
         }
     }
 
+    [Fact]
+    public void ResolveLockedOffline_RejectsCachePathTraversalAndAbsolutePaths()
+    {
+        var tmp = Path.Combine(Path.GetTempPath(), $"aorg-cache-path-test-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tmp);
+        try
+        {
+            const string uri = "https://example.test/skill.md";
+            const string digest = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+            var invalidPaths = new[]
+            {
+                "../outside.txt",
+                @"..\outside.txt",
+                Path.Combine(tmp, "outside.txt"),
+                @"C:\outside.txt",
+                $".aorg\\cache\\..\\..\\outside.txt"
+            };
+
+            foreach (var cacheFile in invalidPaths)
+            {
+                RemoteSourceResolver.SaveLockfile(tmp, new AorgLockfile("1.0", new Dictionary<string, AorgLockEntry>
+                {
+                    [uri] = new AorgLockEntry(uri, "skill", uri, null, digest, cacheFile, DateTimeOffset.UtcNow)
+                }));
+
+                Assert.Throws<InvalidDataException>(() => RemoteSourceResolver.ResolveLockedOffline(uri, tmp, "skill"));
+            }
+        }
+        finally
+        {
+            Directory.Delete(tmp, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task FetchLockedRemote_RejectsCachePathTraversalBeforeNetworkOrWrite()
+    {
+        var tmp = Path.Combine(Path.GetTempPath(), $"aorg-cache-fetch-test-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tmp);
+        try
+        {
+            const string uri = "https://example.test/skill.md";
+            var entry = new AorgLockEntry(uri, "skill", uri, null,
+                "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                "../outside.txt", DateTimeOffset.UtcNow);
+            var lockfile = new AorgLockfile("1.0", new Dictionary<string, AorgLockEntry> { [uri] = entry });
+            var handler = new FakeRemoteHttpHandler(new Dictionary<string, string> { [uri] = "content" });
+            using var http = new HttpClient(handler);
+
+            await Assert.ThrowsAsync<InvalidDataException>(() =>
+                RemoteSourceResolver.FetchSingleUriAsync(uri, "skill", tmp, lockfile, false, http));
+
+            Assert.Empty(handler.RequestedUrls);
+            Assert.False(File.Exists(Path.Combine(tmp, "outside.txt")));
+        }
+        finally
+        {
+            Directory.Delete(tmp, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void ResolveLockedOffline_RejectsCacheSymlinkEscapes()
+    {
+        var tmp = Path.Combine(Path.GetTempPath(), $"aorg-cache-link-test-{Guid.NewGuid():N}");
+        var outside = Path.Combine(tmp, "outside");
+        var cacheRoot = Path.Combine(tmp, ".aorg", "cache");
+        Directory.CreateDirectory(cacheRoot);
+        Directory.CreateDirectory(outside);
+        try
+        {
+            const string uri = "https://example.test/skill.md";
+            const string content = "outside cache content";
+            var digest = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(content))).ToLowerInvariant();
+            var cacheFile = $".aorg/cache/{digest}.txt";
+            var outsideFile = Path.Combine(outside, $"{digest}.txt");
+            File.WriteAllText(outsideFile, content);
+
+            var fileLink = Path.Combine(cacheRoot, $"{digest}.txt");
+            try
+            {
+                File.CreateSymbolicLink(fileLink, outsideFile);
+                RemoteSourceResolver.SaveLockfile(tmp, new AorgLockfile("1.0", new Dictionary<string, AorgLockEntry>
+                {
+                    [uri] = new AorgLockEntry(uri, "skill", uri, null, digest, cacheFile, DateTimeOffset.UtcNow)
+                }));
+                Assert.Throws<InvalidDataException>(() => RemoteSourceResolver.ResolveLockedOffline(uri, tmp, "skill"));
+                File.Delete(fileLink);
+
+                Directory.Delete(cacheRoot);
+                Directory.CreateSymbolicLink(cacheRoot, outside);
+                Assert.Throws<InvalidDataException>(() => RemoteSourceResolver.ResolveLockedOffline(uri, tmp, "skill"));
+            }
+            catch (UnauthorizedAccessException)
+            {
+                // Symlink creation may require elevated privileges on Windows.
+            }
+            catch (PlatformNotSupportedException)
+            {
+                // Symlinks are unavailable on some filesystems.
+            }
+        }
+        finally
+        {
+            Directory.Delete(tmp, recursive: true);
+        }
+    }
+
     private static string WriteFile(string path, string content) { File.WriteAllText(path, content); return path; }
 }
