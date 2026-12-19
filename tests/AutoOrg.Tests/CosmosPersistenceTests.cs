@@ -1,6 +1,9 @@
+using System.Text.Json;
 using AutoOrg.Core;
 using AutoOrg.Persistence.Cosmos;
 using AutoOrg.Runtime;
+using Newtonsoft.Json;
+using Newtonsoft.Json.Linq;
 using Xunit;
 
 namespace AutoOrg.Tests;
@@ -132,5 +135,49 @@ public sealed class CosmosPersistenceTests
         Assert.IsType<CosmosKvMemoryBackend>(memStore);
         Assert.Contains("autoorg-threads", threadStore.BackendDescription);
         Assert.Contains("autoorg-memories", memStore.BackendDescription);
+    }
+
+    [Fact]
+    public void ThreadDoc_WhenTtlIsNull_OmitsTtlPropertyInJson()
+    {
+        var (client, db, container, _) = CosmosPersistence.BuildClient(
+            new Dictionary<string, string> { ["endpoint"] = "https://autoorg-ttl-test.documents.azure.com:443/" },
+            "autoorg-threads");
+        var store = new CosmosAgentThreadStore(client, db, container, ttl: null, ensureCreated: false);
+        using var session = JsonDocument.Parse("""{"messages":["hi"]}""");
+
+        var doc = store.BuildThreadDoc("Support", "thread-1", session.RootElement);
+
+        Assert.Null(doc.ttl);
+        var newtonsoftJson = JsonConvert.SerializeObject(doc);
+        var jObj = JObject.Parse(newtonsoftJson);
+        Assert.False(jObj.ContainsKey("ttl"), $"Expected 'ttl' to be omitted when null, got: {newtonsoftJson}");
+
+        var stjJson = System.Text.Json.JsonSerializer.Serialize(doc);
+        using var stjDoc = JsonDocument.Parse(stjJson);
+        Assert.False(stjDoc.RootElement.TryGetProperty("ttl", out _), $"Expected 'ttl' to be omitted in STJ when null, got: {stjJson}");
+    }
+
+    [Fact]
+    public void ThreadDoc_WhenTtlIsConfigured_EmitsPositiveIntegerTtlInJson()
+    {
+        var (client, db, container, _) = CosmosPersistence.BuildClient(
+            new Dictionary<string, string> { ["endpoint"] = "https://autoorg-ttl-test.documents.azure.com:443/" },
+            "autoorg-threads");
+        var store = new CosmosAgentThreadStore(client, db, container, ttl: TimeSpan.FromHours(24), ensureCreated: false);
+        using var session = JsonDocument.Parse("""{"messages":["hi"]}""");
+
+        var doc = store.BuildThreadDoc("Support", "thread-2", session.RootElement);
+
+        Assert.Equal(86400, doc.ttl);
+        var newtonsoftJson = JsonConvert.SerializeObject(doc);
+        var jObj = JObject.Parse(newtonsoftJson);
+        Assert.True(jObj.ContainsKey("ttl"));
+        Assert.Equal(86400, jObj["ttl"]!.Value<int>());
+
+        var stjJson = System.Text.Json.JsonSerializer.Serialize(doc);
+        using var stjDoc = JsonDocument.Parse(stjJson);
+        Assert.True(stjDoc.RootElement.TryGetProperty("ttl", out var ttlProp));
+        Assert.Equal(86400, ttlProp.GetInt32());
     }
 }
