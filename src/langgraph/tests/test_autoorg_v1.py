@@ -2,19 +2,21 @@
 v1 Python/LangGraph Test Suite:
   1. Replays golden conformance vectors exported by the .NET `aorg conformance` CLI bit-for-bit!
   2. Validates `aorg.dev.toml` tunable bounds enforcement.
-  3. Runs native LangGraph StateGraph + BaseStore quarantine + interrupt() human gate.
+  3. Runs the LangGraph engine with memory quarantine and an interrupt() human gate.
   4. Runs Z3 SMT universal decision-table completeness proofs on the .NET-compiled OrgBundle.
 """
 import json
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
 import pytest
-from langgraph.types import Command
 
 from autoorg import (
+    AutoOrgLangGraphEngine,
     OrgEnvelope,
     PythonOrgStepKernel,
+    RoleTaskNotFoundError,
     load_bindings,
-    materialize_langgraph_org,
     validate_tunables,
     verify_decision_table_z3,
 )
@@ -84,117 +86,106 @@ def test_toml_bindings_and_tunable_bounds_enforcement():
         validate_tunables(bad, bundle)
 
 
-def test_langgraph_interrupt_and_quarantined_memory_end_to_end():
+def _desk_engine(monkeypatch, draft, payouts):
     bundle = json.loads((BINDINGS_PATH.parents[1] / "langgraph/desk.orgir.json").read_text())
+    client = Mock()
+    calls = [
+        SimpleNamespace(id="lesson", function=SimpleNamespace(
+            name="propose_memory_FaqLessons", arguments=json.dumps({"lesson": "Staged lesson"}))),
+        SimpleNamespace(id="draft", function=SimpleNamespace(
+            name="emit_DraftResolution_to_RefundGateActor", arguments=json.dumps(draft))),
+    ]
+    client.chat.completions.create.side_effect = [
+        SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="", tool_calls=tools))], usage=None)
+        for tools in (calls, [])
+    ]
+    monkeypatch.setattr("autoorg.engine.resolve_foundry_connection", lambda _: ("https://offline.invalid", None))
+    monkeypatch.setattr("autoorg.engine.create_foundry_openai_client", lambda *_: client)
+    engine = AutoOrgLangGraphEngine(bundle, BINDINGS_PATH, tools={
+        "PaymentApi": lambda op, ctx, args: payouts.append(args) or "OK",
+    })
+    engine.judge_driver = Mock()
+    engine.judge_driver.evaluate.return_value = ({"status": "Ok", "prompt_injection": 0.01}, "safe", 0)
+    return engine
+
+
+def test_langgraph_interrupt_and_quarantined_memory_end_to_end(monkeypatch):
     payouts = []
-
-    def judge_fn(_name, evidence):
-        return {"status": "Ok", "prompt_injection": 0.01}
-
-    def agent_fn(agent_name, raw_env, mem_proxy):
-        mem_proxy.propose(agent_name, ["SupportContext"], "FaqLessons", "Staged lesson from LangGraph")
-        return [{
-            "envelope_id": "ag_1",
-            "sender": agent_name,
-            "target": "RefundGateActor",
-            "msg_type": "DraftResolution",
-            "payload": {"ticket_id": raw_env["payload"]["ticket_id"], "reply": "Escalating $250", "refund_usd": 250},
-        }]
-
-    def tool_fn(tool, op, args, idem_key):
-        payouts.append((tool, op, args, idem_key))
-        return "OK"
-
-    graph, mem_proxy, store = materialize_langgraph_org(
-        bundle, judge_fn=judge_fn, agent_fn=agent_fn, tool_fn=tool_fn
-    )
-    cfg = {"configurable": {"thread_id": "T-LG-250"}}
-
-    paused = graph.invoke({
-        "correlation_id": "T-LG-250",
-        "queue": [{
-            "envelope_id": "ext_lg_1",
-            "sender": "Customer",
-            "target": "RefundGateActor",
-            "msg_type": "CustomerTicket",
-            "payload": {"ticket_id": "T-LG-250", "body": "3-day outage, refund $250"},
-        }],
-        "actor_states": {},
-        "processed_ids": {},
-        "external_outputs": [],
-        "pending_role_task": None,
-    }, config=cfg)
-
-    assert "__interrupt__" in paused
-    digest = paused["pending_role_task"]["bound_hash"]
-    assert paused["effect_ledgers"]["RefundGateActor:T-LG-250"] == [f"gate:Manager:ApproveRefund:{digest}"]
-    assert len(payouts) == 0
-    assert mem_proxy.read_canonical("SupportAgent", ["SupportContext"], "FaqLessons") == []
-
-    resumed = graph.invoke(Command(resume={"response": {"approved": True}, "principal": "manager@example.com"}), config=cfg)
-    assert resumed["effect_ledgers"]["RefundGateActor:T-LG-250"] == ["once:PaymentApi.issue_refund"]
-    assert len(payouts) == 1
-    assert payouts[0][2] == {"ticket_id": "T-LG-250", "amount_usd": 250}
-    assert resumed["external_outputs"][0]["msg_type"] == "TicketResolved"
+    ticket = "T-LG-250"
+    draft = {"ticket_id": ticket, "reply": "Escalating $250", "refund_usd": 250}
+    with _desk_engine(monkeypatch, draft, payouts) as engine:
+        paused = engine.submit_external(ticket, "Customer", "RefundGateActor", "CustomerTicket",
+                                        {"ticket_id": ticket, "body": "3-day outage, refund $250"})
+        request, = engine.pending_role_task_requests(ticket)
+        assert paused["__interrupt__"][0].value == request
+        assert not engine.get_external_outputs(ticket)
+        state = engine.actor_store.load_one("RefundGateActor", ticket).state
+        assert state.effect_ledger == {f"gate:Manager:ApproveRefund:{request['bound_hash']}"}
+        assert len(engine.memory.peek_staged("FaqLessons")) == 1
+        assert engine.memory.read_canonical("SupportAgent", [{"groupName": "SupportContext"}], "FaqLessons") == []
+        decision = {"response": {"approved": True}, "principal": "manager@example.com"}
+        with pytest.raises(RoleTaskNotFoundError):
+            engine.resume_role_task("other", decision)
+        assert not payouts
+        engine.resume_role_task(ticket, decision)
+        assert engine.actor_store.load_one("RefundGateActor", ticket).state.effect_ledger == {"once:PaymentApi.issue_refund"}
+        assert payouts == [{"ticket_id": ticket, "amount_usd": 250}]
+        assert engine.get_external_outputs(ticket)[0]["msg_type"] == "TicketResolved"
 
 
 @pytest.mark.parametrize("new_input,request_approval", [(False, False), (True, False), (True, True)])
-def test_embedded_effect_commit_precedes_adapter_and_cannot_move_threads(new_input, request_approval):
-    from autoorg_core.kernel import OrgContractViolationError
-
+def test_engine_commits_before_adapter_and_recovers_pending_effects(tmp_path, new_input, request_approval):
     bundle = json.loads((BINDINGS_PATH.parents[1] / "langgraph/desk.orgir.json").read_text())
     if request_approval:
         handler = next(h for h in bundle["ir"]["actors"][0]["handlers"] if h["msgType"] == "DraftResolution")
-        handler["body"].append({"$type": "assign_role_task", "taskName": "ApproveRefund",
-                                "contextArgs": [{"$type": "ident", "name": "ticket_id"}, {"$type": "lit", "value": 40}],
-                                "rolesExpr": {"$type": "lit", "value": "Manager"},
-                                "payloadHashExpr": {"$type": "lit", "value": "follow-up"}})
+        auto_pay = handler["body"][-1]["elseBranch"][0]["thenBranch"]
+        auto_pay.insert(-1, {
+            "$type": "assign_role_task", "taskName": "ApproveRefund",
+            "contextArgs": [{"$type": "ident", "name": "ticket_id"}, {"$type": "lit", "value": 40}],
+            "rolesExpr": {"$type": "lit", "value": "Manager"},
+            "payloadHashExpr": {"$type": "lit", "value": "follow-up"},
+        })
     attempts = []
 
-    def deliver(_tool, _op, _args, idem):
-        attempts.append(idem)
+    def deliver(_op, ctx, _args):
+        attempts.append(ctx["idempotency_key"])
         if len(attempts) == 1:
             raise IOError("simulated adapter outage")
 
-    graph, _, _ = materialize_langgraph_org(bundle, judge_fn=None, agent_fn=None, tool_fn=deliver)
-    initial = {
-        "correlation_id": "A", "actor_states": {}, "processed_ids": {}, "external_outputs": [],
-        "queue": [{"envelope_id": "draft", "sender": "SupportAgent", "target": "RefundGateActor",
-                   "msg_type": "DraftResolution", "payload": {"ticket_id": "A", "reply": "ok", "refund_usd": 40}}],
-    }
-    with pytest.raises(OrgContractViolationError, match="thread_id"):
-        graph.invoke(initial, config={"configurable": {"thread_id": "other"}})
-    assert not attempts
-    config = {"configurable": {"thread_id": "A"}}
-    with pytest.raises(IOError, match="adapter outage"):
-        graph.invoke(initial, config=config)
-    committed = graph.get_state(config).values
-    assert committed["actor_states"]["RefundGateActor:A"]["paid"]
-    ledger = ["once:PaymentApi.issue_refund"]
-    if request_approval:
-        ledger.insert(0, "gate:Manager:ApproveRefund:follow-up")
-    assert committed["effect_ledgers"]["RefundGateActor:A"] == ledger
-    assert committed["pending_tools"][0]["idempotency_key"] == attempts[0]
-    followup = {
-        "queue": [dict(initial["queue"][0], envelope_id="new-draft"),
-                  {"envelope_id": "next", "sender": "RefundGateActor", "target": "External",
-                   "msg_type": "TicketResolved", "payload": {"ticket_id": "B", "reply": "next", "refund_usd": 0}}],
-        "pending_tools": [], "pending_queue": [], "effect_ledgers": {}, "pending_role_task": None,
-    } if new_input else None
-    resumed = graph.invoke(followup, config=config)
-    if request_approval:
-        assert resumed["__interrupt__"][0].value == committed["pending_role_task"]
-        assert resumed["pending_role_task"]["bound_hash"] == "follow-up"
-        assert not resumed["external_outputs"]
-        resumed = graph.invoke(Command(resume={"response": {"approved": False}}), config=config)
-        assert resumed["pending_role_task"] is None
-    assert not resumed["pending_tools"]
-    assert resumed["effect_ledgers"] == committed["effect_ledgers"]
-    expected = [("TicketResolved", 40)]
-    if new_input:
-        expected.append(("TicketResolved", 0))
-    assert [(out["msg_type"], out["payload"]["refund_usd"]) for out in resumed["external_outputs"]] == expected
-    assert attempts == [attempts[0], attempts[0]]
+    bindings = tmp_path / "bindings.toml"
+    bindings.write_text("")
+    with AutoOrgLangGraphEngine(bundle, bindings, tools={"PaymentApi": deliver}) as engine:
+        draft = {"ticket_id": "A", "reply": "ok", "refund_usd": 40}
+        with pytest.raises(IOError, match="adapter outage"):
+            engine.submit_external("A", "SupportAgent", "RefundGateActor", "DraftResolution", draft, "draft")
+        committed = engine.actor_store.load_one("RefundGateActor", "A")
+        assert committed.state.fields["paid"]
+        ledger = {"once:PaymentApi.issue_refund"}
+        if request_approval:
+            ledger.add("gate:Manager:ApproveRefund:follow-up")
+        assert committed.state.effect_ledger == ledger
+        batch, = committed.pending_batches
+        assert batch["effects"][0]["idempotency_key"] == attempts[0]
+        assert not engine.get_external_outputs()
+        if new_input:
+            engine.submit_external("A", "SupportAgent", "RefundGateActor", "DraftResolution", draft, "new-draft")
+            engine.submit_external("B", "SupportAgent", "RefundGateActor", "DraftResolution",
+                                   dict(draft, ticket_id="B", refund_usd=0))
+            assert engine.get_external_outputs("B")[0]["payload"]["refund_usd"] == 0
+        engine.recover_pending_outboxes()
+        if request_approval:
+            request, = engine.pending_role_task_requests("A")
+            assert request["batch_id"] == batch["batch_id"]
+            assert request["bound_hash"] == "follow-up"
+            assert not engine.get_external_outputs("A")
+            engine.resume_role_task("A", {"response": {"approved": False}})
+            assert not engine.pending_role_task_requests("A")
+        recovered = engine.actor_store.load_one("RefundGateActor", "A")
+        assert not recovered.pending_batches
+        assert recovered.state.effect_ledger == ledger
+        output, = engine.get_external_outputs("A")
+        assert (output["msg_type"], output["payload"]["refund_usd"]) == ("TicketResolved", 40)
+        assert attempts == [attempts[0], attempts[0]]
 
 
 def test_z3_formal_proofs_on_v1_bundle():
@@ -545,7 +536,6 @@ def test_deepagents_driver_enforces_capability_jail_and_budgets():
 
 
 def test_engine_boots_without_foundry_endpoint_for_non_foundry_deepagents(tmp_path: Path):
-    from autoorg import AutoOrgLangGraphEngine
 
     bpath = tmp_path / "aorg.anthropic.toml"
     bpath.write_text(
@@ -749,25 +739,18 @@ def test_deepagents_recoverable_tool_error_returns_to_model():
 
 
 @pytest.mark.parametrize("emitted_ticket,expect_error", [("T-OTHER", True), (None, False)])
-def test_embedded_graph_pins_agent_emit_correlation_keys(emitted_ticket, expect_error):
-    def agent_fn(agent_name, raw_env, mem_proxy):
-        payload = {"reply": "r", "refund_usd": 5}
-        if emitted_ticket is not None:
-            payload["ticket_id"] = emitted_ticket
-        return [{"envelope_id": "ag_1", "sender": agent_name, "target": "RefundGateActor",
-                 "msg_type": "DraftResolution", "payload": payload}]
-
-    graph, _, _ = materialize_langgraph_org(
-        load_bundle(), judge_fn=lambda _n, _e: {"status": "Ok", "prompt_injection": 0.01},
-        agent_fn=agent_fn, tool_fn=lambda *a: "OK")
-    state = {"correlation_id": "T-PIN", "queue": [{
-        "envelope_id": "ext_pin", "sender": "Customer", "target": "RefundGateActor", "msg_type": "CustomerTicket",
-        "payload": {"ticket_id": "T-PIN", "body": "refund $5"}}],
-        "actor_states": {}, "processed_ids": {}, "external_outputs": [], "pending_role_task": None}
-    cfg = {"configurable": {"thread_id": "T-PIN"}}
-    if expect_error:
-        with pytest.raises(PermissionError, match="pinned to the inbound correlation key 'T-PIN'"):
-            graph.invoke(state, config=cfg)
-    else:
-        out = graph.invoke(state, config=cfg)
-        assert "RefundGateActor:T-PIN" in out["actor_states"]
+def test_engine_pins_agent_emit_correlation_keys(monkeypatch, emitted_ticket, expect_error):
+    draft = {"reply": "r", "refund_usd": 5}
+    if emitted_ticket is not None:
+        draft["ticket_id"] = emitted_ticket
+    payouts = []
+    with _desk_engine(monkeypatch, draft, payouts) as engine:
+        engine.submit_external("T-PIN", "Customer", "RefundGateActor", "CustomerTicket",
+                               {"ticket_id": "T-PIN", "body": "refund $5"})
+        if expect_error:
+            rejected, = [e for e in engine.flight_log if e["event_kind"] == "AGENT_EMIT_REJECTED"]
+            assert "pinned to the inbound correlation key 'T-PIN'" in rejected["detail"]
+            assert engine.get_actor_state("RefundGateActor", emitted_ticket) is None
+            assert not payouts
+        else:
+            assert payouts == [{"ticket_id": "T-PIN", "amount_usd": 5}]

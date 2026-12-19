@@ -11,6 +11,13 @@ public static class ProofTiers
 {
     public const string DevBfs = "dev_bfs";
     public const string StrictFormal = "strict_formal";
+
+    /// <summary>
+    /// Admission outcome, never minted by the certifier: a `strict_formal` certificate whose every fuzz-validated
+    /// unbounded proof (at least one) was independently re-derived from the IR and discharged by the loader.
+    /// Bounded BFS results are still trusted via the signer or on-load re-verification.
+    /// </summary>
+    public const string CheckedFormal = "checked_formal";
 }
 
 public static class ProofPropertyResults
@@ -177,6 +184,17 @@ public sealed record ProofCertificate(
 
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public MutationEvidence? Mutation { get; init; }
+
+    /// <summary>
+    /// Checkable evidence for unbounded results (see <see cref="ProofEvidence"/>). Optional and never consulted by
+    /// <see cref="StrictFormalBlockers"/>; a loader-side checker uses it to establish <see cref="ProofTiers.CheckedFormal"/>.
+    /// </summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public ProofEvidence? Evidence { get; init; }
+
+    /// <summary>Golden kernel conformance vectors computed by the verifier's kernel for this IR (runtime binding).</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public ProofRuntimeBinding? Runtime { get; init; }
 
     /// <summary>Reasons this certificate cannot support `strict_formal`, ignoring its own tier claim.</summary>
     public IReadOnlyList<string> StrictFormalBlockers()
@@ -462,25 +480,77 @@ public sealed record ProofTrustOptions
     /// </summary>
     public string? MinVerifierVersion { get; init; }
 
+    public const string RequireCheckedEnvVar = "AORG_PROOF_REQUIRE_CHECKED";
+    public const string AdvisoriesEnvVar = "AORG_PROOF_ADVISORIES";
+    public const string AdvisoryKeysEnvVar = "AORG_PROOF_ADVISORY_KEYS";
+    public const string AdvisoriesSha256EnvVar = "AORG_PROOF_ADVISORIES_SHA256";
+    public const string TransparencyLogKeysEnvVar = "AORG_PROOF_TLOG_KEYS";
+    public const string RequireTransparencyEnvVar = "AORG_PROOF_REQUIRE_TLOG";
+    public const string RequireRuntimeConformanceEnvVar = "AORG_PROOF_REQUIRE_RUNTIME_CONFORMANCE";
+
+    /// <summary>
+    /// Optional loader-side checker for <see cref="ProofCertificate.Evidence"/> (for example
+    /// <c>AutoOrg.Verify.ProofCertifier.CheckEvidence</c>). It must re-derive every query from the spec, never from the
+    /// certificate. Its verdicts are reported in <see cref="AcceptedProof.Admission"/>.
+    /// </summary>
+    public Func<OrgSpec, ProofCertificate, IReadOnlyList<ProofEvidenceCheck>>? EvidenceChecker { get; init; }
+
+    /// <summary>
+    /// Require <see cref="ProofTiers.CheckedFormal"/>: an <see cref="EvidenceChecker"/> must confirm every fuzz-validated
+    /// unbounded proof (at least one) in the accepted certificate (env <c>AORG_PROOF_REQUIRE_CHECKED</c>).
+    /// </summary>
+    public bool RequireCheckedEvidence { get; init; }
+
+    /// <summary>Verifier soundness advisories; certificates from affected builds are rejected (env <c>AORG_PROOF_ADVISORIES</c>).</summary>
+    public ProofAdvisoryList? Advisories { get; init; }
+
+    /// <summary>Trusted transparency-log keys (env <c>AORG_PROOF_TLOG_KEYS</c>). When set, a present log entry must verify.</summary>
+    public IReadOnlyList<ProofVerificationKey> TransparencyLogKeys { get; init; } = [];
+
+    /// <summary>Accept a signature only with a verified transparency-log entry (env <c>AORG_PROOF_REQUIRE_TLOG</c>).</summary>
+    public bool RequireTransparency { get; init; }
+
+    /// <summary>
+    /// Require the executing kernel to reproduce the certificate's golden conformance vectors
+    /// (env <c>AORG_PROOF_REQUIRE_RUNTIME_CONFORMANCE</c>).
+    /// </summary>
+    public bool RequireRuntimeConformance { get; init; }
+
     public static ProofTrustOptions None { get; } = new();
 
     /// <summary>
-    /// Loads trusted keys from <c>AORG_PROOF_TRUSTED_KEYS</c> (PEM files or directories, path-separator delimited) and
-    /// optional minimum verifier version from <c>AORG_PROOF_MIN_VERIFIER_VERSION</c>.
+    /// Loads trusted keys from <c>AORG_PROOF_TRUSTED_KEYS</c> (PEM files or directories, path-separator delimited),
+    /// optional minimum verifier version from <c>AORG_PROOF_MIN_VERIFIER_VERSION</c>, and the evidence, advisory,
+    /// transparency and runtime-conformance settings from their environment variables.
     /// </summary>
-    public static ProofTrustOptions FromEnvironment()
+    public static ProofTrustOptions FromEnvironment() => FromEnvironment(includeTrustedKeys: true);
+
+    /// <summary>As <see cref="FromEnvironment()"/>; with <paramref name="includeTrustedKeys"/> false, ignores <c>AORG_PROOF_TRUSTED_KEYS</c>.</summary>
+    public static ProofTrustOptions FromEnvironment(bool includeTrustedKeys)
     {
-        var rawKeys = Environment.GetEnvironmentVariable(TrustedKeysEnvVar);
+        var rawKeys = includeTrustedKeys ? Environment.GetEnvironmentVariable(TrustedKeysEnvVar) : null;
         var minVer = Environment.GetEnvironmentVariable(MinVerifierVersionEnvVar);
-        var hasKeys = !string.IsNullOrWhiteSpace(rawKeys);
-        var hasMinVer = !string.IsNullOrWhiteSpace(minVer);
-        if (!hasKeys && !hasMinVer) return None;
-        return new ProofTrustOptions
+        var advisories = Environment.GetEnvironmentVariable(AdvisoriesEnvVar);
+        var advisoryKeys = Environment.GetEnvironmentVariable(AdvisoryKeysEnvVar);
+        var tlogKeys = Environment.GetEnvironmentVariable(TransparencyLogKeysEnvVar);
+        var trust = new ProofTrustOptions
         {
-            TrustedKeys = hasKeys ? LoadKeys(SplitPathList(rawKeys!)) : [],
-            MinVerifierVersion = hasMinVer ? minVer!.Trim() : null
+            TrustedKeys = string.IsNullOrWhiteSpace(rawKeys) ? [] : LoadKeys(SplitPathList(rawKeys)),
+            MinVerifierVersion = string.IsNullOrWhiteSpace(minVer) ? null : minVer.Trim(),
+            RequireCheckedEvidence = EnvFlag(RequireCheckedEnvVar),
+            Advisories = string.IsNullOrWhiteSpace(advisories) ? null : ProofAdvisoryList.Load(advisories.Trim(),
+                string.IsNullOrWhiteSpace(advisoryKeys) ? null : LoadKeys(SplitPathList(advisoryKeys)),
+                Environment.GetEnvironmentVariable(AdvisoriesSha256EnvVar)),
+            TransparencyLogKeys = string.IsNullOrWhiteSpace(tlogKeys) ? [] : LoadKeys(SplitPathList(tlogKeys)),
+            RequireTransparency = EnvFlag(RequireTransparencyEnvVar),
+            RequireRuntimeConformance = EnvFlag(RequireRuntimeConformanceEnvVar)
         };
+        bool configured = trust.TrustedKeys.Count > 0 || trust.MinVerifierVersion is not null || trust.RequireCheckedEvidence ||
+            trust.Advisories is not null || trust.TransparencyLogKeys.Count > 0 || trust.RequireTransparency || trust.RequireRuntimeConformance;
+        return configured ? trust : None;
     }
+
+    private static bool EnvFlag(string name) => Environment.GetEnvironmentVariable(name)?.Trim().ToLowerInvariant() is "1" or "true" or "yes";
 
     public static IReadOnlyList<string> SplitPathList(string raw)
         => raw.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
@@ -555,8 +625,7 @@ public static class ProofSigning
             ProofCertificate.SchemaV1,
             certificate);
         var payload = JsonSerializer.SerializeToUtf8Bytes(statement, JsonOptions);
-        var sig = privateKey.SignData(Pae(PayloadType, payload), HashAlgorithmName.SHA256, DSASignatureFormat.Rfc3279DerSequence);
-        return new DsseEnvelope(PayloadType, Convert.ToBase64String(payload), [new DsseSignature(KeyId(privateKey), Convert.ToBase64String(sig))]);
+        return SignPayload(PayloadType, payload, privateKey);
     }
 
     /// <summary>
@@ -568,41 +637,8 @@ public static class ProofSigning
 
     internal static ProofCertificate? TryOpen(DsseEnvelope? envelope, IReadOnlyList<ProofVerificationKey> trustedKeys, out string error, out string keyId)
     {
-        keyId = "";
-        error = "";
-        if (envelope is null) { error = "attestation carries no signed certificate envelope"; return null; }
-        if (trustedKeys.Count == 0) { error = "no trusted proof keys are configured"; return null; }
-        if (!string.Equals(envelope.PayloadType, PayloadType, StringComparison.Ordinal))
-        {
-            error = $"unexpected DSSE payloadType '{envelope.PayloadType}'";
-            return null;
-        }
-
-        byte[] payload;
-        try { payload = Convert.FromBase64String(envelope.Payload ?? ""); }
-        catch (FormatException) { error = "DSSE payload is not valid base64"; return null; }
-
-        var pae = Pae(envelope.PayloadType, payload);
-        bool verified = false;
-        foreach (var s in envelope.Signatures ?? [])
-        {
-            if (s is null) continue;
-            byte[] sig;
-            try { sig = Convert.FromBase64String(s.Sig ?? ""); }
-            catch (FormatException) { continue; }
-            foreach (var k in trustedKeys)
-            {
-                if (!string.IsNullOrEmpty(s.Keyid) && !string.Equals(s.Keyid, k.KeyId, StringComparison.Ordinal)) continue;
-                if (k.Key.VerifyData(pae, sig, HashAlgorithmName.SHA256, DSASignatureFormat.Rfc3279DerSequence))
-                {
-                    keyId = k.KeyId;
-                    verified = true;
-                    break;
-                }
-            }
-            if (verified) break;
-        }
-        if (!verified) { error = "no DSSE signature verifies against a trusted proof key"; return null; }
+        var payload = VerifyEnvelope(envelope, PayloadType, trustedKeys, out error, out keyId);
+        if (payload is null) return null;
 
         try
         {
@@ -624,6 +660,55 @@ public static class ProofSigning
             error = $"signed payload is malformed: {ex.Message}";
             return null;
         }
+    }
+
+    /// <summary>DSSE-signs arbitrary <paramref name="payload"/> bytes of <paramref name="payloadType"/>.</summary>
+    public static DsseEnvelope SignPayload(string payloadType, byte[] payload, ECDsa privateKey)
+    {
+        var sig = privateKey.SignData(Pae(payloadType, payload), HashAlgorithmName.SHA256, DSASignatureFormat.Rfc3279DerSequence);
+        return new DsseEnvelope(payloadType, Convert.ToBase64String(payload), [new DsseSignature(KeyId(privateKey), Convert.ToBase64String(sig))]);
+    }
+
+    /// <summary>
+    /// Verifies that a trusted key signed <paramref name="envelope"/> with <paramref name="payloadType"/> and returns
+    /// the signed payload bytes, or null with <paramref name="error"/>.
+    /// </summary>
+    public static byte[]? VerifyEnvelope(DsseEnvelope? envelope, string payloadType, IReadOnlyList<ProofVerificationKey> trustedKeys,
+        out string error, out string keyId)
+    {
+        keyId = "";
+        error = "";
+        if (envelope is null) { error = "attestation carries no signed certificate envelope"; return null; }
+        if (trustedKeys.Count == 0) { error = "no trusted proof keys are configured"; return null; }
+        if (!string.Equals(envelope.PayloadType, payloadType, StringComparison.Ordinal))
+        {
+            error = $"unexpected DSSE payloadType '{envelope.PayloadType}'";
+            return null;
+        }
+
+        byte[] payload;
+        try { payload = Convert.FromBase64String(envelope.Payload ?? ""); }
+        catch (FormatException) { error = "DSSE payload is not valid base64"; return null; }
+
+        var pae = Pae(envelope.PayloadType, payload);
+        foreach (var s in envelope.Signatures ?? [])
+        {
+            if (s is null) continue;
+            byte[] sig;
+            try { sig = Convert.FromBase64String(s.Sig ?? ""); }
+            catch (FormatException) { continue; }
+            foreach (var k in trustedKeys)
+            {
+                if (!string.IsNullOrEmpty(s.Keyid) && !string.Equals(s.Keyid, k.KeyId, StringComparison.Ordinal)) continue;
+                if (k.Key.VerifyData(pae, sig, HashAlgorithmName.SHA256, DSASignatureFormat.Rfc3279DerSequence))
+                {
+                    keyId = k.KeyId;
+                    return payload;
+                }
+            }
+        }
+        error = "no DSSE signature verifies against a trusted proof key";
+        return null;
     }
 
     public static ECDsa LoadPrivateKeyPem(string pem)

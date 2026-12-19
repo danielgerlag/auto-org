@@ -135,40 +135,34 @@ Assert.Equal("ExternContractGate:RefundDesk:TX1:env-1:1", outbox.IdempotencyKey)
 ```python
 import json
 from pathlib import Path
-from langgraph.types import Command
-from autoorg import materialize_langgraph_org
+from types import SimpleNamespace
+from autoorg import AutoOrgLangGraphEngine
 
 bundle = json.loads(Path("examples/SimpleSupportDesk/langgraph/desk.orgir.json").read_text())
 payouts = []
-graph, mem_proxy, _ = materialize_langgraph_org(
-    bundle,
-    judge_fn=lambda _name, _ev: {"status": "Ok", "prompt_injection": 0.01},
-    agent_fn=lambda ag, raw, mem: [{
-        "envelope_id": "ag_1", "sender": ag, "target": "RefundGateActor",
+
+def draft(corr, sender, agent, message, payload, **kwargs):
+    return [{
+        "envelope_id": "ag_1", "sender": agent["name"], "target": "RefundGateActor",
         "msg_type": "DraftResolution",
-        "payload": {"ticket_id": raw["payload"]["ticket_id"], "reply": "Escalating $250", "refund_usd": 250},
-    }],
-    tool_fn=lambda tool, op, args, idem: payouts.append((tool, op, args, idem)) or "OK",
-)
+        "payload": {"ticket_id": payload["ticket_id"], "reply": "Escalating $250", "refund_usd": 250},
+    }], False
 
-cfg = {"configurable": {"thread_id": "T-250"}}
-initial_state = {
-    "correlation_id": "T-250",
-    "queue": [{
-        "envelope_id": "ticket-250", "sender": "Customer", "target": "RefundGateActor",
-        "msg_type": "CustomerTicket",
-        "payload": {"ticket_id": "T-250", "body": "3-day outage, refund $250"},
-    }],
-    "actor_states": {},
-    "processed_ids": {},
-    "external_outputs": [],
-    "pending_role_task": None,
-}
-paused = graph.invoke(initial_state, config=cfg)
-assert "__interrupt__" in paused and len(payouts) == 0  # Paused on Manager gate
-
-resumed = graph.invoke(Command(resume={"response": {"approved": True}, "principal": "mgr@example.com"}), config=cfg)
-assert len(payouts) == 1  # Executed only after Manager approval
+with AutoOrgLangGraphEngine(
+    bundle, "examples/SimpleSupportDesk/bindings/aorg.dev.toml",
+    tools={"PaymentApi": lambda op, ctx, args: payouts.append(args) or "OK"},
+) as engine:
+    engine.judge_driver = SimpleNamespace(
+        evaluate=lambda *args: ({"status": "Ok", "prompt_injection": 0.01}, "safe", 0),
+    )
+    engine.agent_runner = SimpleNamespace(run_agent=draft)
+    paused = engine.submit_external(
+        "T-250", "Customer", "RefundGateActor", "CustomerTicket",
+        {"ticket_id": "T-250", "body": "3-day outage, refund $250"},
+    )
+    assert "__interrupt__" in paused and not payouts
+    engine.resume_role_task("T-250", {"response": {"approved": True}, "principal": "mgr@example.com"})
+    assert payouts == [{"ticket_id": "T-250", "amount_usd": 250}]
 ```
 
 ---

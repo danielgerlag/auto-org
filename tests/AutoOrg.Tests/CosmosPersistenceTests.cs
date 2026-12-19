@@ -13,6 +13,13 @@ public sealed class CosmosPersistenceTests
     private const string DummyAccountKey = "C2y6yDjf5/R+ob0N8A7Cgv30VRDJIWEHLM+4QDU5DE2nQ9nDuVTqobD4b8mGGyPMbIZnqyMsEcaGQy67XIw/Jw==";
 
     [Fact]
+    public void ReminderIdsUseThePythonSeparatorAndDoNotAlias()
+    {
+        Assert.Equal(CosmosKvMemoryBackend.SanitizeId("a__b\u001fc"), CosmosReminderStore.DocId("a__b", "c"));
+        Assert.NotEqual(CosmosReminderStore.DocId("a__b", "c"), CosmosReminderStore.DocId("a", "b__c"));
+    }
+
+    [Fact]
     public void BuildClient_Endpoint_UsesEntraIdAndCachesByEndpointAndClientId()
     {
         var ep = "https://autoorg-test-1.documents.azure.com:443/";

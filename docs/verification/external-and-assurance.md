@@ -85,6 +85,8 @@ aorg conformance examples/SimpleSupportDesk/desk.aorg -o src/langgraph/tests/fix
 cd src/langgraph && .venv/bin/pytest -v
 ```
 
+Every proof certificate also carries these vectors for its own IR, with the verifier kernel's outputs. A runtime started with `--require-runtime-conformance` (or `AORG_PROOF_REQUIRE_RUNTIME_CONFORMANCE`) replays them on its own kernel before admitting the bundle. See [Runtime binding](/verification/certificates-and-trust#runtime-binding).
+
 ---
 
 ## Testing the verifiers
@@ -163,3 +165,5 @@ What remains trusted:
 - **Derived value domains.** The scalar proof covers one finite ordered interval with supplied cuts. It does not prove cut discovery, binary64 equality-boundary computation, integer sampling, tunable optimization or `ValueDomains` as a whole. The random runtime walker and the brute-force TLC oracle test domain derivation independently.
 - **Runtime facts the contracts rest on.** Sender names are authentic, agents emit only their declared routes, and payloads carry values of their declared types.
 - **The tools themselves.** The SMT solver, TLC and `tlapm` are trusted, and 128-bit state fingerprints are assumed not to collide.
+
+Certificates can reduce what a *deployment* trusts. [Checked evidence](/verification/certificates-and-trust#checkable-evidence-and-checked_formal) lets a loader re-derive each unbounded invariant proof from the IR and discharge it with its own solver, or with Carcara for an embedded Alethe proof, instead of trusting the signer. The encoder remains trusted. [Soundness advisories](/verification/certificates-and-trust#verifier-soundness-advisories) revoke certificates from builds later found unsound. [Transparency logs](/verification/certificates-and-trust#transparency-logs) make every signed certificate publicly auditable.

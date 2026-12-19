@@ -1,0 +1,608 @@
+[
+ {
+  "name": "enum-outside-fragment",
+  "rawSource": "// ============================================================================\n// Level 01: Hello Actor & Pure Decision Table (Zero LLMs)\n// Concepts: msg, enum, decision by table(unique), actor, verify invariant\n// ============================================================================\n\norg Level01ExpenseCheck version \"0.1.0\" {\n  enum Verdict { AutoApprove, Deny }\n\n  msg ExpenseClaim(claim_id: Id, amount_usd: Int)\n  msg ClaimDecided(claim_id: Id, verdict: Verdict)\n\n  // Exhaustive, mutually-exclusive decision table (verified for gaps & overlaps!)\n  decision CheckLimit(amount_usd: Int) -> Verdict by table(unique) {\n    when amount_usd > 0 && amount_usd <= 50 => AutoApprove\n    when amount_usd <= 0 || amount_usd > 50 => Deny\n  }\n\n  actor ExpenseActor keyed_by(claim_id: Id) {\n    state {\n      decided: Bool = false\n      approved: Bool = false\n      amount: Int = 0\n    }\n\n    on c: ExpenseClaim from Employee {\n      require !decided\n      decided = true\n      amount = c.amount_usd\n      let v = decide CheckLimit(c.amount_usd)\n      if v == AutoApprove {\n        approved = true\n      }\n      emit ClaimDecided(claim_id, v) -> External\n    }\n  }\n\n  verify LimitProof {\n    bounds { Id: {\"C1\"} amount_usd: {0, 25, 100} MaxMailboxes: {3} MaxAgentSteps: {0} }\n    world_emit Employee : ExpenseClaim -> ExpenseActor\n\n    invariant NeverAutoApproveOver50:\n      always forall e in ExpenseActor:\n        e.approved implies (e.amount > 0 && e.amount <= 50)\n  }\n}\n",
+  "certificate": {
+   "schema": "https://auto-org.dev/proof-certificate/v1",
+   "orgName": "Level01ExpenseCheck",
+   "orgVersion": "0.1.0",
+   "contractSha256": "d21e11ddd49d50594987ae85d41b838cec2a7bf308b56a7a31aa6b8c58bee1c3",
+   "lawSha256": "2b93258d69f58c5e2603aae300a0ea9a1e38314580a8a3e4e1083da5f465de16",
+   "irSha256": "c9d386f34e3f36801a98de9a7ada0194190c3c5b0f2412a4c283b996a0d64f47",
+   "abstractionSha256": "592cd5ecee3acd1c97c72f99613a110f9823fe36e28d984f5689adf648b4863e",
+   "tier": "strict_formal",
+   "engine": "bfs+induction",
+   "exhaustive": true,
+   "passed": true,
+   "verifier": {
+    "tool": "aorg-verify",
+    "version": "0.1.0-preview.5+318aee981c4f25f8be123f131d743ec7100679a4",
+    "assemblySha256": null
+   },
+   "bounds": [
+    {
+     "verify": "LimitProof",
+     "bounds": {
+      "Id": [
+       "C1"
+      ],
+      "MaxAgentSteps": [
+       "0"
+      ],
+      "MaxMailboxes": [
+       "3"
+      ],
+      "amount_usd": [
+       "0",
+       "25",
+       "100"
+      ]
+     },
+     "externalEmits": [
+      "Employee:ExpenseClaim->ExpenseActor"
+     ],
+     "invariants": [
+      "NeverAutoApproveOver50"
+     ],
+     "temporals": [],
+     "autoDomains": true,
+     "derivedDomains": {
+      "msg:ExpenseClaim.amount_usd": "{-1, 0, 1, 25, 50, 51, 100}",
+      "msg:ExpenseClaim.claim_id": "{\"C1\"}"
+     },
+     "reductions": [
+      "partial-order: steps of different `claim_id` correlation keys that commute are not interleaved in every order"
+     ],
+     "limitsHit": [
+      "World inputs were limited to 2 per key for `world_emit Employee : ExpenseClaim -> ExpenseActor`; raise `MaxWorldInputsPerKey` to explore longer input sequences."
+     ],
+     "actorKeyCounts": {
+      "ExpenseActor": 1
+     },
+     "effectiveLimits": {
+      "MaxStates": "200000",
+      "MaxMailboxes": "3",
+      "MaxAgentSteps": "0",
+      "MaxRepeatTicks": "2",
+      "MaxSuspendedTurns": "4",
+      "MaxWorldInputsPerKey": "2",
+      "MaxAgentEmitsPerActivation": "2",
+      "AgentKeyPinning": "True",
+      "AgentStepCostUsd": "0.25",
+      "AgentStepTokens": "1000"
+     },
+     "assumptions": {
+      "delivery": "reliable unordered mailbox; fresh inputs, no transport loss or duplication; ephemeral timers may be lost",
+      "fairness": "not used for safety",
+      "worldInputs": [
+       "Employee:ExpenseClaim->ExpenseActor (fair)"
+      ]
+     },
+     "unprotectedOperations": []
+    }
+   ],
+   "coverage": {
+    "verifyBlocks": 1,
+    "propertiesChecked": 1,
+    "propertiesProved": 1,
+    "exploredStates": 99,
+    "transitionsExplored": 217,
+    "decisionsTotal": 1,
+    "decisionsProved": 1,
+    "decisionsSkipped": 0,
+    "truncated": false,
+    "vacuousProperties": [],
+    "unreachableHandlers": []
+   },
+   "properties": [
+    {
+     "verify": "",
+     "name": "CheckLimit.UniversalCompleteness",
+     "kind": "decision",
+     "result": "proved",
+     "engine": "decision-interval",
+     "scope": null,
+     "fuzzValidated": null,
+     "isUnbounded": false,
+     "isValidatedUnboundedProof": false
+    },
+    {
+     "verify": "",
+     "name": "CheckLimit.UniversalMutualExclusion",
+     "kind": "decision",
+     "result": "proved",
+     "engine": "decision-interval",
+     "scope": null,
+     "fuzzValidated": null,
+     "isUnbounded": false,
+     "isValidatedUnboundedProof": false
+    },
+    {
+     "verify": "LimitProof",
+     "name": "NeverAutoApproveOver50",
+     "kind": "invariant",
+     "result": "proved",
+     "engine": "bfs",
+     "scope": null,
+     "fuzzValidated": null,
+     "isUnbounded": false,
+     "isValidatedUnboundedProof": false
+    },
+    {
+     "verify": "LimitProof",
+     "name": "NeverAutoApproveOver50",
+     "kind": "inductive_invariant",
+     "result": "proved",
+     "engine": "induction",
+     "scope": "unbounded",
+     "fuzzValidated": false,
+     "inductionStatus": "ProvedWithLemmas",
+     "detail": "Not inductive as stated, but proven for all reachable states with 1 solver-checked auxiliary lemma(s). Add them to the verify block to make the proof self-contained.",
+     "isUnbounded": true,
+     "isValidatedUnboundedProof": false
+    }
+   ],
+   "engines": [
+    {
+     "name": "bfs",
+     "required": false,
+     "completed": true,
+     "passed": true,
+     "exhaustive": true,
+     "statesExplored": 99,
+     "transitionsExplored": 217,
+     "decisionsChecked": 0,
+     "decisionsSkipped": 0,
+     "detail": "Exhaustive breadth-first exploration of the declared bounded abstraction (fails closed on state-limit truncation).",
+     "fuzzValidatedFragment": null
+    },
+    {
+     "name": "decision-interval",
+     "required": false,
+     "completed": true,
+     "passed": true,
+     "exhaustive": false,
+     "statesExplored": 0,
+     "transitionsExplored": 0,
+     "decisionsChecked": 1,
+     "decisionsSkipped": 0,
+     "detail": "Universal completeness and mutual exclusion by threshold intervals or structural proof.",
+     "fuzzValidatedFragment": null
+    },
+    {
+     "name": "induction",
+     "required": true,
+     "completed": true,
+     "passed": true,
+     "exhaustive": false,
+     "statesExplored": 0,
+     "transitionsExplored": 0,
+     "decisionsChecked": 0,
+     "decisionsSkipped": 0,
+     "detail": "Unbounded inductive proofs (z3): 1 obligation(s) proved (0 in the fuzz-validated fragment), 0 skipped; outside the fuzz-validated fragment: enums; message field ClaimDecided.verdict has type Verdict",
+     "fuzzValidatedFragment": false,
+     "boundedOnly": []
+    }
+   ],
+   "issuedAt": "2026-12-19T15:17:39.0378020+00:00"
+  },
+  "expected": [
+   {
+    "property": "LimitProof.NeverAutoApproveOver50",
+    "level": "unbounded-not-counted",
+    "reasonKind": "enum"
+   }
+  ]
+ },
+ {
+  "name": "validated-with-lemmas",
+  "rawSource": "// ============================================================================\n// Level 05: Parallel Fan-Out (`stash_until`), `extern fn ... ensures`, & Liveness\n// New Concepts: stash_until, extern fn with runtime postcondition, temporal liveness\n// ============================================================================\n\norg Level05ConcurrencyAndExtern version \"0.1.0\" {\n  msg CancelOrder(order_id: Id, captured_usd: Int, days_used: Int)\n  msg OrderContext(order_id: Id, captured_usd: Int, days_used: Int)\n  msg EligibilityReady(order_id: Id, eligible: Bool)\n  msg RefundPaid(order_id: Id, amount_usd: Int)\n\n  // Host-language math hook: TLA+ & OrgStepKernel enforce `result <= captured_usd`!\n  extern fn calc_prorated_refund(captured_usd: Int, days_used: Int) -> Int\n    ensures result >= 0 && result <= captured_usd\n\n  tool RefundApi {\n    effect: external_irreversible\n    op refund_card(order_id: Id, amount_usd: Int) -> Str\n  }\n\n  // Parallel fan-out: emits to SettlementActor AND EligibilityActor simultaneously!\n  actor IntakeActor keyed_by(order_id: Id) {\n    on c: CancelOrder from Customer {\n      emit OrderContext(order_id, c.captured_usd, c.days_used) -> SettlementActor, EligibilityActor\n    }\n  }\n\n  actor EligibilityActor keyed_by(order_id: Id) {\n    on ctx: OrderContext from IntakeActor {\n      emit EligibilityReady(order_id, ctx.days_used <= 30) -> SettlementActor\n    }\n  }\n\n  actor SettlementActor keyed_by(order_id: Id) {\n    state {\n      initialized: Bool = false\n      settled: Bool = false\n      captured_usd: Int = 0\n      days_used: Int = 0\n      refunded_usd: Int = 0\n    }\n\n    on ctx: OrderContext from IntakeActor {\n      require !initialized\n      initialized = true\n      // Inputs are untrusted: a negative captured amount must never become a negative refund ceiling.\n      captured_usd = max(ctx.captured_usd, 0)\n      days_used = ctx.days_used\n    }\n\n    on el: EligibilityReady from EligibilityActor {\n      // Without `stash_until initialized`, parallel fan-out races drop EligibilityReady and wedge liveness!\n      stash_until initialized\n      require !settled\n      settled = true\n      if el.eligible {\n        let amt = extern calc_prorated_refund(captured_usd, days_used)\n        refunded_usd = amt\n        call RefundApi.refund_card(order_id, amt)\n        emit RefundPaid(order_id, amt) -> External\n      }\n    }\n  }\n\n  verify ConservationAndLiveness {\n    bounds {\n      Id: {\"O1\"}\n      captured_usd: {100}\n      days_used: {10, 45}\n      calc_prorated_refund: {0, 65, 100}\n      MaxMailboxes: {5}\n      MaxAgentSteps: {1}\n    }\n    world_emit Customer : CancelOrder -> IntakeActor\n\n    // Safety: never refund more than captured (guaranteed by `extern fn ... ensures`)\n    invariant NeverOverRefund:\n      always forall s in SettlementActor:\n        s.refunded_usd <= s.captured_usd\n\n    // The bounded order starts unsettled and must reach settlement despite the race.\n    temporal EveryCancellationSettles:\n      eventually forall s in SettlementActor: s.settled\n  }\n}\n",
+  "certificate": {
+   "schema": "https://auto-org.dev/proof-certificate/v1",
+   "orgName": "Level05ConcurrencyAndExtern",
+   "orgVersion": "0.1.0",
+   "contractSha256": "2c04b23300b0709e2c818d683089370e2ff0720aae2f07505b91c3f56f1c3f29",
+   "lawSha256": "564b0b0dd10bbb37f8d93bc4184b8b00c1b28d482ad2fac49225740381da7983",
+   "irSha256": "de9a980e3758cb03ac1a5aa963334a8895297304766fc868c5bea3e2b4a18d59",
+   "abstractionSha256": "6cbfd6432f03a39e480bba1181b993596476ca2ae60a372f58bd0567766321c7",
+   "tier": "strict_formal",
+   "engine": "bfs+induction",
+   "exhaustive": true,
+   "passed": true,
+   "verifier": {
+    "tool": "aorg-verify",
+    "version": "0.1.0-preview.5+318aee981c4f25f8be123f131d743ec7100679a4",
+    "assemblySha256": null
+   },
+   "bounds": [
+    {
+     "verify": "ConservationAndLiveness",
+     "bounds": {
+      "Id": [
+       "O1"
+      ],
+      "MaxAgentSteps": [
+       "1"
+      ],
+      "MaxMailboxes": [
+       "5"
+      ],
+      "calc_prorated_refund": [
+       "0",
+       "65",
+       "100"
+      ],
+      "captured_usd": [
+       "100"
+      ],
+      "days_used": [
+       "10",
+       "45"
+      ]
+     },
+     "externalEmits": [
+      "Customer:CancelOrder->IntakeActor"
+     ],
+     "invariants": [
+      "NeverOverRefund"
+     ],
+     "temporals": [
+      "EveryCancellationSettles"
+     ],
+     "autoDomains": true,
+     "derivedDomains": {
+      "extret:calc_prorated_refund": "{0, 65, 100}",
+      "msg:CancelOrder.captured_usd": "{-4, -3, -2, -1, 0, 1, 2, 3, 4, 100}",
+      "msg:CancelOrder.days_used": "{10, 29, 30, 31, 45}",
+      "msg:CancelOrder.order_id": "{\"O1\"}"
+     },
+     "reductions": [],
+     "limitsHit": [
+      "World inputs were limited to 2 per key for `world_emit Customer : CancelOrder -> IntakeActor`; raise `MaxWorldInputsPerKey` to explore longer input sequences."
+     ],
+     "actorKeyCounts": {
+      "EligibilityActor": 1,
+      "IntakeActor": 1,
+      "SettlementActor": 1
+     },
+     "effectiveLimits": {
+      "MaxStates": "200000",
+      "MaxMailboxes": "5",
+      "MaxAgentSteps": "1",
+      "MaxRepeatTicks": "2",
+      "MaxSuspendedTurns": "4",
+      "MaxWorldInputsPerKey": "2",
+      "MaxAgentEmitsPerActivation": "2",
+      "AgentKeyPinning": "True",
+      "AgentStepCostUsd": "0.25",
+      "AgentStepTokens": "1000"
+     },
+     "assumptions": {
+      "delivery": "reliable unordered mailbox; fresh inputs, no transport loss or duplication; ephemeral timers may be lost",
+      "fairness": "weak fairness per message handler across keys (including resumes), per timer/reminder handler, actor drop, agent, role and fair world declaration; not per payload or envelope",
+      "worldInputs": [
+       "Customer:CancelOrder->IntakeActor (fair)"
+      ]
+     },
+     "unprotectedOperations": [
+      "RefundApi.refund_card"
+     ]
+    }
+   ],
+   "coverage": {
+    "verifyBlocks": 1,
+    "propertiesChecked": 2,
+    "propertiesProved": 2,
+    "exploredStates": 48626,
+    "transitionsExplored": 136419,
+    "decisionsTotal": 0,
+    "decisionsProved": 0,
+    "decisionsSkipped": 0,
+    "truncated": false,
+    "vacuousProperties": [],
+    "unreachableHandlers": []
+   },
+   "properties": [
+    {
+     "verify": "ConservationAndLiveness",
+     "name": "NeverOverRefund",
+     "kind": "invariant",
+     "result": "proved",
+     "engine": "bfs",
+     "scope": null,
+     "fuzzValidated": null,
+     "isUnbounded": false,
+     "isValidatedUnboundedProof": false
+    },
+    {
+     "verify": "ConservationAndLiveness",
+     "name": "EveryCancellationSettles",
+     "kind": "temporal",
+     "result": "proved",
+     "engine": "bfs",
+     "scope": null,
+     "fuzzValidated": null,
+     "holdsInitially": false,
+     "isUnbounded": false,
+     "isValidatedUnboundedProof": false
+    },
+    {
+     "verify": "ConservationAndLiveness",
+     "name": "NeverOverRefund",
+     "kind": "inductive_invariant",
+     "result": "proved",
+     "engine": "induction",
+     "scope": "unbounded",
+     "fuzzValidated": true,
+     "inductionStatus": "ProvedWithLemmas",
+     "detail": "Not inductive as stated, but proven for all reachable states with 4 solver-checked auxiliary lemma(s). Add them to the verify block to make the proof self-contained.",
+     "isUnbounded": true,
+     "isValidatedUnboundedProof": true
+    }
+   ],
+   "engines": [
+    {
+     "name": "bfs",
+     "required": false,
+     "completed": true,
+     "passed": true,
+     "exhaustive": true,
+     "statesExplored": 48626,
+     "transitionsExplored": 136419,
+     "decisionsChecked": 0,
+     "decisionsSkipped": 0,
+     "detail": "Exhaustive breadth-first exploration of the declared bounded abstraction (fails closed on state-limit truncation).",
+     "fuzzValidatedFragment": null
+    },
+    {
+     "name": "decision-interval",
+     "required": false,
+     "completed": true,
+     "passed": true,
+     "exhaustive": false,
+     "statesExplored": 0,
+     "transitionsExplored": 0,
+     "decisionsChecked": 0,
+     "decisionsSkipped": 0,
+     "detail": "Universal completeness and mutual exclusion by threshold intervals or structural proof.",
+     "fuzzValidatedFragment": null
+    },
+    {
+     "name": "induction",
+     "required": true,
+     "completed": true,
+     "passed": true,
+     "exhaustive": false,
+     "statesExplored": 0,
+     "transitionsExplored": 0,
+     "decisionsChecked": 0,
+     "decisionsSkipped": 0,
+     "detail": "Unbounded inductive proofs (z3): 1 obligation(s) proved (1 in the fuzz-validated fragment), 0 skipped; 1 property(ies) bounded-only",
+     "fuzzValidatedFragment": true,
+     "boundedOnly": [
+      "ConservationAndLiveness.EveryCancellationSettles: liveness (`eventually`) property \u2014 bounded model checking only"
+     ]
+    }
+   ],
+   "issuedAt": "2026-12-19T15:05:41.6771590+00:00"
+  },
+  "expected": [
+   {
+    "property": "ConservationAndLiveness.NeverOverRefund",
+    "level": "unbounded-validated"
+   },
+   {
+    "property": "ConservationAndLiveness.EveryCancellationSettles",
+    "level": "bounded-exhaustive",
+    "reasonKind": "bounded-kind"
+   }
+  ]
+ },
+ {
+  "name": "ranked-response",
+  "rawSource": "org Countdown version \"1.0.0\" {\n  msg Start(id: Id, count: Int)\n  msg Tick(id: Id)\n\n  actor Job keyed_by(id: Id) {\n    state { remaining: Int = 0 }\n    on s: Start from Client {\n      if remaining == 0 && s.count > 0 {\n        remaining = s.count\n        emit Tick(id) -> Job\n      }\n    }\n    on t: Tick from Job {\n      if remaining > 0 {\n        remaining = remaining - 1\n        if remaining > 0 { emit Tick(id) -> Job }\n      }\n    }\n  }\n\n  verify Jobs {\n    bounds { Id: {\"A\", \"B\"} count: {0, 3} AutoDomains: {false} MaxWorldInputsPerKey: {1} }\n    world_emit Client : Start -> Job\n    invariant Natural: always forall j in Job: j.remaining >= 0\n    temporal Drains: forall j in Job: whenever j.remaining > 0 eventually j.remaining == 0\n      decreases j.remaining under fair_delivery Tick\n  }\n}\n",
+  "certificate": {
+   "schema": "https://auto-org.dev/proof-certificate/v1",
+   "orgName": "Countdown",
+   "orgVersion": "1.0.0",
+   "contractSha256": "0e6565602211f9e930f66b76731ca70103ad01dbd6aa52cdec3ded05f277f261",
+   "lawSha256": "c49270c25c882fbdab692d2a06532a9372703d069f4aab44d024fe32365493a6",
+   "irSha256": "d90279d493d839ee4849457fec9f81409e3072fbaa138333bb767423325f76a7",
+   "abstractionSha256": "cf66022316e0950d4f26e0c5e95f6bd3d98e00f361c49141e1121135ab187b33",
+   "tier": "strict_formal",
+   "engine": "bfs+induction",
+   "exhaustive": true,
+   "passed": true,
+   "verifier": {
+    "tool": "aorg-verify",
+    "version": "0.1.0-preview.5+318aee981c4f25f8be123f131d743ec7100679a4",
+    "assemblySha256": null
+   },
+   "bounds": [
+    {
+     "verify": "Jobs",
+     "bounds": {
+      "AutoDomains": [
+       "False"
+      ],
+      "Id": [
+       "A",
+       "B"
+      ],
+      "MaxWorldInputsPerKey": [
+       "1"
+      ],
+      "count": [
+       "0",
+       "3"
+      ]
+     },
+     "externalEmits": [
+      "Client:Start->Job"
+     ],
+     "invariants": [
+      "Natural"
+     ],
+     "temporals": [],
+     "autoDomains": false,
+     "derivedDomains": {
+      "msg:Start.count": "{0, 3}",
+      "msg:Start.id": "{\"A\", \"B\"}"
+     },
+     "reductions": [],
+     "limitsHit": [
+      "World inputs were limited to 1 per key for `world_emit Client : Start -> Job`; raise `MaxWorldInputsPerKey` to explore longer input sequences."
+     ],
+     "actorKeyCounts": {
+      "Job": 2
+     },
+     "responses": [
+      "Drains"
+     ],
+     "effectiveLimits": {
+      "MaxStates": "200000",
+      "MaxMailboxes": "4",
+      "MaxAgentSteps": "4",
+      "MaxRepeatTicks": "2",
+      "MaxSuspendedTurns": "4",
+      "MaxWorldInputsPerKey": "1",
+      "MaxAgentEmitsPerActivation": "2",
+      "AgentKeyPinning": "True",
+      "AgentStepCostUsd": "0.25",
+      "AgentStepTokens": "1000"
+     },
+     "assumptions": {
+      "delivery": "reliable unordered mailbox; fresh inputs, no transport loss or duplication; ephemeral timers may be lost",
+      "fairness": "weak fairness per message handler across keys (including resumes), per timer/reminder handler, actor drop, agent, role and fair world declaration; not per payload or envelope",
+      "worldInputs": [
+       "Client:Start->Job (fair)"
+      ]
+     },
+     "unprotectedOperations": []
+    }
+   ],
+   "coverage": {
+    "verifyBlocks": 1,
+    "propertiesChecked": 2,
+    "propertiesProved": 2,
+    "exploredStates": 49,
+    "transitionsExplored": 98,
+    "decisionsTotal": 0,
+    "decisionsProved": 0,
+    "decisionsSkipped": 0,
+    "truncated": false,
+    "vacuousProperties": [],
+    "unreachableHandlers": []
+   },
+   "properties": [
+    {
+     "verify": "Jobs",
+     "name": "Natural",
+     "kind": "invariant",
+     "result": "proved",
+     "engine": "bfs",
+     "scope": null,
+     "fuzzValidated": null,
+     "isUnbounded": false,
+     "isValidatedUnboundedProof": false
+    },
+    {
+     "verify": "Jobs",
+     "name": "Drains",
+     "kind": "response",
+     "result": "proved",
+     "engine": "bfs",
+     "scope": null,
+     "fuzzValidated": null,
+     "triggerCount": 2,
+     "isUnbounded": false,
+     "isValidatedUnboundedProof": false
+    },
+    {
+     "verify": "Jobs",
+     "name": "Drains",
+     "kind": "ranked_response",
+     "result": "proved",
+     "engine": "induction",
+     "scope": "unbounded",
+     "fuzzValidated": false,
+     "inductionStatus": "Proved",
+     "detail": "Rank j.remaining is nonnegative while pending; under reliable per-key fair_delivery Tick, each enabled self-delivery strictly decreases it or discharges the response.",
+     "ranking": {
+      "field": "remaining",
+      "fairDelivery": "Tick"
+     },
+     "isUnbounded": true,
+     "isValidatedUnboundedProof": false
+    },
+    {
+     "verify": "Jobs",
+     "name": "Natural",
+     "kind": "inductive_invariant",
+     "result": "proved",
+     "engine": "induction",
+     "scope": "unbounded",
+     "fuzzValidated": true,
+     "inductionStatus": "Proved",
+     "detail": "Inductive: holds for all keys, all message payloads and all interleavings (2 handler(s)).",
+     "isUnbounded": true,
+     "isValidatedUnboundedProof": true
+    }
+   ],
+   "engines": [
+    {
+     "name": "bfs",
+     "required": false,
+     "completed": true,
+     "passed": true,
+     "exhaustive": true,
+     "statesExplored": 49,
+     "transitionsExplored": 98,
+     "decisionsChecked": 0,
+     "decisionsSkipped": 0,
+     "detail": "Exhaustive breadth-first exploration of the declared bounded abstraction (fails closed on state-limit truncation).",
+     "fuzzValidatedFragment": null
+    },
+    {
+     "name": "decision-interval",
+     "required": false,
+     "completed": true,
+     "passed": true,
+     "exhaustive": false,
+     "statesExplored": 0,
+     "transitionsExplored": 0,
+     "decisionsChecked": 0,
+     "decisionsSkipped": 0,
+     "detail": "Universal completeness and mutual exclusion by threshold intervals or structural proof.",
+     "fuzzValidatedFragment": null
+    },
+    {
+     "name": "induction",
+     "required": true,
+     "completed": true,
+     "passed": true,
+     "exhaustive": false,
+     "statesExplored": 0,
+     "transitionsExplored": 0,
+     "decisionsChecked": 0,
+     "decisionsSkipped": 0,
+     "detail": "Unbounded inductive proofs (z3): 2 obligation(s) proved (1 in the fuzz-validated fragment), 0 skipped",
+     "fuzzValidatedFragment": false,
+     "boundedOnly": []
+    }
+   ],
+   "issuedAt": "2026-12-19T15:18:53.0425090+00:00"
+  },
+  "expected": [
+   {
+    "property": "Jobs.Natural",
+    "level": "unbounded-validated"
+   },
+   {
+    "property": "Jobs.Drains",
+    "level": "unbounded-not-counted",
+    "reasonKind": "conditional"
+   }
+  ]
+ }
+]

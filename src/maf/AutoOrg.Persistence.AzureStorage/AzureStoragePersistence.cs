@@ -798,6 +798,7 @@ public sealed class AzureTableReminderStore : IReminderStore
     private readonly List<Action<DateTimeOffset?>> _wakeupListeners = [];
 
     public TimeSpan SafetyReconcileInterval => TimeSpan.FromSeconds(2);
+    public TimeSpan LeaseDuration { get; set; } = TimeSpan.FromSeconds(60);
 
     public AzureTableReminderStore(string connectionString, string tableName = "AutoOrgReminders")
         : this(new TableClient(connectionString, tableName)) { }
@@ -892,17 +893,10 @@ public sealed class AzureTableReminderStore : IReminderStore
 
             try
             {
-                if (periodMs > 0)
-                {
-                    e["TickSeq"] = nextSeq;
-                    e["NextDueEpochMs"] = nowMs + periodMs;
-                    await _table.UpdateEntityAsync(e, e.ETag, TableUpdateMode.Replace, ct).ConfigureAwait(false);
-                }
-                else
-                {
-                    await _table.DeleteEntityAsync(e.PartitionKey, e.RowKey, e.ETag, ct).ConfigureAwait(false);
-                }
-                claimed.Add(new DueReminderTick(actorName, key, rName, corr, nextSeq, schedId));
+                e["NextDueEpochMs"] = (now + LeaseDuration).ToUnixTimeMilliseconds();
+                await _table.UpdateEntityAsync(e, e.ETag, TableUpdateMode.Replace, ct).ConfigureAwait(false);
+                claimed.Add(new DueReminderTick(actorName, key, rName, corr, nextSeq, schedId,
+                    DateTimeOffset.FromUnixTimeMilliseconds(nowMs), periodMs > 0 ? TimeSpan.FromMilliseconds(periodMs) : null));
             }
             catch (RequestFailedException ex) when (ex.Status is 404 or 412)
             {
@@ -910,6 +904,29 @@ public sealed class AzureTableReminderStore : IReminderStore
             }
         }
         return claimed;
+    }
+
+    public async Task CompleteAsync(DueReminderTick tick, CancellationToken ct = default)
+    {
+        var current = await _table.GetEntityIfExistsAsync<TableEntity>(
+            AzureTableMemoryBackend.EncodeKey(tick.ActorName), RowKeyFor(tick.Key, tick.ReminderName),
+            cancellationToken: ct).ConfigureAwait(false);
+        if (!current.HasValue) return;
+        var e = current.Value!;
+        if ((e.GetString("ScheduleId") ?? "") != tick.ScheduleId || (e.GetInt64("TickSeq") ?? 0L) != tick.TickSeq - 1)
+            return;
+        try
+        {
+            if (tick.Period is { } period)
+            {
+                e["TickSeq"] = tick.TickSeq;
+                e["NextDueEpochMs"] = (tick.ClaimedAt + period).ToUnixTimeMilliseconds();
+                await _table.UpdateEntityAsync(e, e.ETag, TableUpdateMode.Replace, ct).ConfigureAwait(false);
+            }
+            else
+                await _table.DeleteEntityAsync(e.PartitionKey, e.RowKey, e.ETag, ct).ConfigureAwait(false);
+        }
+        catch (RequestFailedException ex) when (ex.Status is 404 or 412) { }
     }
 
     public async Task<IReadOnlyList<ScheduledReminderInfo>> ListActiveAsync(string? actorPrefix = null, CancellationToken ct = default)

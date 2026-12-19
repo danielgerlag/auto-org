@@ -1,0 +1,536 @@
+{
+  "bundleVersion": "1.0",
+  "orgName": "TrustDesk",
+  "orgVersion": "1.0.0",
+  "contractSha256": "28582f38420a25f7768cc10a0788caae8e8ee66de252c3550bdcba7d516fa53e",
+  "lawSha256": "b3c8291fb876bf53f61285ae1c4c1f12440936df8224cd945560bd0887b34d23",
+  "attestation": {
+    "tier": "strict_formal",
+    "passed": true,
+    "exploredStates": 118,
+    "transitionsExplored": 217,
+    "propertiesProved": [
+      "NonNeg"
+    ],
+    "verifierVersion": "aorg-verify/0.1.0-preview.5\u002B318aee981c4f25f8be123f131d743ec7100679a4\u002Bbfs\u002Binduction",
+    "certificate": {
+      "schema": "https://auto-org.dev/proof-certificate/v1",
+      "orgName": "TrustDesk",
+      "orgVersion": "1.0.0",
+      "contractSha256": "28582f38420a25f7768cc10a0788caae8e8ee66de252c3550bdcba7d516fa53e",
+      "lawSha256": "b3c8291fb876bf53f61285ae1c4c1f12440936df8224cd945560bd0887b34d23",
+      "irSha256": "333ae051d3382a959caeeff8d1acc3d1885eaf93ffc9aae4229641d03f1cab95",
+      "abstractionSha256": "37e33eb6619c6e113dc8086bf02c05f73129e6b6103633b837df69229618a172",
+      "tier": "strict_formal",
+      "engine": "bfs\u002Binduction",
+      "exhaustive": true,
+      "passed": true,
+      "verifier": {
+        "tool": "aorg-verify",
+        "version": "0.1.0-preview.5\u002B318aee981c4f25f8be123f131d743ec7100679a4",
+        "assemblySha256": "5778cb8a6a1a5106add11a48d3f054b2ce334985b00e9ae3b48e5f20493ff834"
+      },
+      "bounds": [
+        {
+          "verify": "PayProof",
+          "bounds": {
+            "Id": [
+              "P1"
+            ],
+            "MaxAgentSteps": [
+              "0"
+            ],
+            "MaxMailboxes": [
+              "3"
+            ],
+            "amount": [
+              "10",
+              "200"
+            ]
+          },
+          "externalEmits": [
+            "Client:Pay-\u003EPayActor"
+          ],
+          "invariants": [
+            "NonNeg"
+          ],
+          "temporals": [],
+          "autoDomains": true,
+          "derivedDomains": {
+            "msg:Pay.amount": "{-1, 0, 1, 10, 100, 101, 200}",
+            "msg:Pay.id": "{\u0022P1\u0022}"
+          },
+          "reductions": [
+            "partial-order: steps of different \u0060id\u0060 correlation keys that commute are not interleaved in every order"
+          ],
+          "limitsHit": [
+            "World inputs were limited to 2 per key for \u0060world_emit Client : Pay -\u003E PayActor\u0060; raise \u0060MaxWorldInputsPerKey\u0060 to explore longer input sequences."
+          ],
+          "actorKeyCounts": {
+            "PayActor": 1
+          },
+          "effectiveLimits": {
+            "MaxStates": "200000",
+            "MaxMailboxes": "3",
+            "MaxAgentSteps": "0",
+            "MaxRepeatTicks": "2",
+            "MaxSuspendedTurns": "4",
+            "MaxWorldInputsPerKey": "2",
+            "MaxAgentEmitsPerActivation": "2",
+            "AgentKeyPinning": "True",
+            "AgentStepCostUsd": "0.25",
+            "AgentStepTokens": "1000"
+          },
+          "assumptions": {
+            "delivery": "reliable unordered mailbox; fresh inputs, no transport loss or duplication; ephemeral timers may be lost",
+            "fairness": "not used for safety",
+            "worldInputs": [
+              "Client:Pay-\u003EPayActor (fair)"
+            ]
+          },
+          "unprotectedOperations": []
+        }
+      ],
+      "coverage": {
+        "verifyBlocks": 1,
+        "propertiesChecked": 1,
+        "propertiesProved": 1,
+        "exploredStates": 118,
+        "transitionsExplored": 217,
+        "decisionsTotal": 1,
+        "decisionsProved": 1,
+        "decisionsSkipped": 0,
+        "truncated": false,
+        "vacuousProperties": [],
+        "unreachableHandlers": []
+      },
+      "properties": [
+        {
+          "verify": "",
+          "name": "Route.UniversalCompleteness",
+          "kind": "decision",
+          "result": "proved",
+          "engine": "decision-interval",
+          "scope": null,
+          "fuzzValidated": null,
+          "isUnbounded": false,
+          "isValidatedUnboundedProof": false
+        },
+        {
+          "verify": "PayProof",
+          "name": "NonNeg",
+          "kind": "invariant",
+          "result": "proved",
+          "engine": "bfs",
+          "scope": null,
+          "fuzzValidated": null,
+          "isUnbounded": false,
+          "isValidatedUnboundedProof": false
+        },
+        {
+          "verify": "PayProof",
+          "name": "NonNeg",
+          "kind": "inductive_invariant",
+          "result": "proved",
+          "engine": "induction",
+          "scope": "unbounded",
+          "fuzzValidated": true,
+          "inductionStatus": "Proved",
+          "detail": "Inductive: holds for all keys, all message payloads and all interleavings (1 handler(s)).",
+          "isUnbounded": true,
+          "isValidatedUnboundedProof": true
+        }
+      ],
+      "engines": [
+        {
+          "name": "bfs",
+          "required": false,
+          "completed": true,
+          "passed": true,
+          "exhaustive": true,
+          "statesExplored": 118,
+          "transitionsExplored": 217,
+          "decisionsChecked": 0,
+          "decisionsSkipped": 0,
+          "detail": "Exhaustive breadth-first exploration of the declared bounded abstraction (fails closed on state-limit truncation).",
+          "fuzzValidatedFragment": null
+        },
+        {
+          "name": "decision-interval",
+          "required": false,
+          "completed": true,
+          "passed": true,
+          "exhaustive": false,
+          "statesExplored": 0,
+          "transitionsExplored": 0,
+          "decisionsChecked": 1,
+          "decisionsSkipped": 0,
+          "detail": "Universal completeness and mutual exclusion by threshold intervals or structural proof.",
+          "fuzzValidatedFragment": null
+        },
+        {
+          "name": "induction",
+          "required": true,
+          "completed": true,
+          "passed": true,
+          "exhaustive": false,
+          "statesExplored": 0,
+          "transitionsExplored": 0,
+          "decisionsChecked": 0,
+          "decisionsSkipped": 0,
+          "detail": "Unbounded inductive proofs (z3 5.5.0 via Python z3-solver (/tmp/aorg-z3/python)): 1 obligation(s) proved (1 in the fuzz-validated fragment), 0 skipped; checkable evidence for 1 actor(s)",
+          "fuzzValidatedFragment": true,
+          "boundedOnly": []
+        }
+      ],
+      "issuedAt": "2026-12-19T15:23:03.9876690\u002B00:00",
+      "evidence": {
+        "format": "https://auto-org.dev/proof-evidence/v1",
+        "encoder": {
+          "tool": "aorg-induction-encoder",
+          "version": "0.1.0-preview.5\u002B318aee981c4f25f8be123f131d743ec7100679a4",
+          "smtFormat": "aorg-smt-v1",
+          "assemblySha256": "5778cb8a6a1a5106add11a48d3f054b2ce334985b00e9ae3b48e5f20493ff834"
+        },
+        "obligations": [
+          {
+            "kind": "inductive_step",
+            "subject": "PayActor",
+            "covers": [
+              "PayProof.NonNeg"
+            ],
+            "invariants": [
+              {
+                "verify": "PayProof",
+                "name": "NonNeg"
+              }
+            ],
+            "queries": [
+              {
+                "expected": "sat",
+                "sha256": "c9edec5b3853359933d431ce6144e07b65053887723e5d0171f0c3bba0ee4c8b"
+              },
+              {
+                "expected": "unsat",
+                "sha256": "62f923bcf5abf9caaf583adbab95b175ab68c34bbf80073a59d7baaf9046680f"
+              }
+            ]
+          }
+        ]
+      },
+      "runtime": {
+        "suite": "https://auto-org.dev/kernel-conformance/v1",
+        "kernel": "aorg-step-kernel",
+        "vectorsSha256": "be610f702e4ffa9408ca9d2f8f49f83ae9fee26b3cad894c3c17a37bf0d75b93",
+        "vectors": [
+          {
+            "name": "PayActor_on_Pay",
+            "actorName": "PayActor",
+            "entityKey": "CONF-1",
+            "envelope": {
+              "correlationId": "CONF-1",
+              "envelopeId": "conf_PayActor_Pay_1",
+              "msgType": "Pay",
+              "payload": {
+                "amount": 40,
+                "id": "CONF-1"
+              },
+              "sender": "Client",
+              "target": "PayActor"
+            },
+            "mockJudgeResult": null,
+            "expectedOutcome": "committed",
+            "expectedFields": {
+              "route": "Auto",
+              "tags": [
+                "paid"
+              ],
+              "total": 40
+            },
+            "expectedIrreversibleIdempotencyKeys": []
+          }
+        ]
+      }
+    },
+    "envelope": {
+      "payloadType": "application/vnd.in-toto\u002Bjson",
+      "payload": "eyJfdHlwZSI6Imh0dHBzOi8vaW4tdG90by5pby9TdGF0ZW1lbnQvdjEiLCJzdWJqZWN0IjpbeyJuYW1lIjoiVHJ1c3REZXNrQDEuMC4wL2lyIiwiZGlnZXN0Ijp7InNoYTI1NiI6IjMzM2FlMDUxZDMzODJhOTU5Y2FlZWZmOGQxYWNjM2QxODg1ZWFmOTNmZmM5YWFlNDIyOTY0MWQwM2YxY2FiOTUifX0seyJuYW1lIjoiVHJ1c3REZXNrQDEuMC4wL2NvbnRyYWN0IiwiZGlnZXN0Ijp7InNoYTI1NiI6IjI4NTgyZjM4NDIwYTI1Zjc3NjhjYzEwYTA3ODhjYWFlOGU4ZWU2NmRlMjUyYzM1NTBiZGNiYTdkNTE2ZmE1M2UifX0seyJuYW1lIjoiVHJ1c3REZXNrQDEuMC4wL2xhdyIsImRpZ2VzdCI6eyJzaGEyNTYiOiJiM2M4MjkxZmI4NzZiZjUzZjYxMjg1YWUxYzRjMWYxMjQ0MDkzNmRmODIyNGNkOTQ1NTYwYmQwODg3YjM0ZDIzIn19XSwicHJlZGljYXRlVHlwZSI6Imh0dHBzOi8vYXV0by1vcmcuZGV2L3Byb29mLWNlcnRpZmljYXRlL3YxIiwicHJlZGljYXRlIjp7InNjaGVtYSI6Imh0dHBzOi8vYXV0by1vcmcuZGV2L3Byb29mLWNlcnRpZmljYXRlL3YxIiwib3JnTmFtZSI6IlRydXN0RGVzayIsIm9yZ1ZlcnNpb24iOiIxLjAuMCIsImNvbnRyYWN0U2hhMjU2IjoiMjg1ODJmMzg0MjBhMjVmNzc2OGNjMTBhMDc4OGNhYWU4ZThlZTY2ZGUyNTJjMzU1MGJkY2JhN2Q1MTZmYTUzZSIsImxhd1NoYTI1NiI6ImIzYzgyOTFmYjg3NmJmNTNmNjEyODVhZTFjNGMxZjEyNDQwOTM2ZGY4MjI0Y2Q5NDU1NjBiZDA4ODdiMzRkMjMiLCJpclNoYTI1NiI6IjMzM2FlMDUxZDMzODJhOTU5Y2FlZWZmOGQxYWNjM2QxODg1ZWFmOTNmZmM5YWFlNDIyOTY0MWQwM2YxY2FiOTUiLCJhYnN0cmFjdGlvblNoYTI1NiI6IjM3ZTMzZWI2NjE5YzZlMTEzZGM4MDg2YmYwMmMwNWY3MzEyOWU2YjYxMDM2MzNiODM3ZGY2OTIyOTYxOGExNzIiLCJ0aWVyIjoic3RyaWN0X2Zvcm1hbCIsImVuZ2luZSI6ImJmc1x1MDAyQmluZHVjdGlvbiIsImV4aGF1c3RpdmUiOnRydWUsInBhc3NlZCI6dHJ1ZSwidmVyaWZpZXIiOnsidG9vbCI6ImFvcmctdmVyaWZ5IiwidmVyc2lvbiI6IjAuMS4wLXByZXZpZXcuNVx1MDAyQjMxOGFlZTk4MWM0ZjI1ZjhiZTEyM2YxMzFkNzQzZWM3MTAwNjc5YTQiLCJhc3NlbWJseVNoYTI1NiI6IjU3NzhjYjhhNmExYTUxMDZhZGQxMWE0OGQzZjA1NGIyY2UzMzQ5ODViMDBlOWFlM2I0OGU1ZjIwNDkzZmY4MzQifSwiYm91bmRzIjpbeyJ2ZXJpZnkiOiJQYXlQcm9vZiIsImJvdW5kcyI6eyJJZCI6WyJQMSJdLCJNYXhBZ2VudFN0ZXBzIjpbIjAiXSwiTWF4TWFpbGJveGVzIjpbIjMiXSwiYW1vdW50IjpbIjEwIiwiMjAwIl19LCJleHRlcm5hbEVtaXRzIjpbIkNsaWVudDpQYXktXHUwMDNFUGF5QWN0b3IiXSwiaW52YXJpYW50cyI6WyJOb25OZWciXSwidGVtcG9yYWxzIjpbXSwiYXV0b0RvbWFpbnMiOnRydWUsImRlcml2ZWREb21haW5zIjp7Im1zZzpQYXkuYW1vdW50Ijoiey0xLCAwLCAxLCAxMCwgMTAwLCAxMDEsIDIwMH0iLCJtc2c6UGF5LmlkIjoie1x1MDAyMlAxXHUwMDIyfSJ9LCJyZWR1Y3Rpb25zIjpbInBhcnRpYWwtb3JkZXI6IHN0ZXBzIG9mIGRpZmZlcmVudCBcdTAwNjBpZFx1MDA2MCBjb3JyZWxhdGlvbiBrZXlzIHRoYXQgY29tbXV0ZSBhcmUgbm90IGludGVybGVhdmVkIGluIGV2ZXJ5IG9yZGVyIl0sImxpbWl0c0hpdCI6WyJXb3JsZCBpbnB1dHMgd2VyZSBsaW1pdGVkIHRvIDIgcGVyIGtleSBmb3IgXHUwMDYwd29ybGRfZW1pdCBDbGllbnQgOiBQYXkgLVx1MDAzRSBQYXlBY3Rvclx1MDA2MDsgcmFpc2UgXHUwMDYwTWF4V29ybGRJbnB1dHNQZXJLZXlcdTAwNjAgdG8gZXhwbG9yZSBsb25nZXIgaW5wdXQgc2VxdWVuY2VzLiJdLCJhY3RvcktleUNvdW50cyI6eyJQYXlBY3RvciI6MX0sImVmZmVjdGl2ZUxpbWl0cyI6eyJNYXhTdGF0ZXMiOiIyMDAwMDAiLCJNYXhNYWlsYm94ZXMiOiIzIiwiTWF4QWdlbnRTdGVwcyI6IjAiLCJNYXhSZXBlYXRUaWNrcyI6IjIiLCJNYXhTdXNwZW5kZWRUdXJucyI6IjQiLCJNYXhXb3JsZElucHV0c1BlcktleSI6IjIiLCJNYXhBZ2VudEVtaXRzUGVyQWN0aXZhdGlvbiI6IjIiLCJBZ2VudEtleVBpbm5pbmciOiJUcnVlIiwiQWdlbnRTdGVwQ29zdFVzZCI6IjAuMjUiLCJBZ2VudFN0ZXBUb2tlbnMiOiIxMDAwIn0sImFzc3VtcHRpb25zIjp7ImRlbGl2ZXJ5IjoicmVsaWFibGUgdW5vcmRlcmVkIG1haWxib3g7IGZyZXNoIGlucHV0cywgbm8gdHJhbnNwb3J0IGxvc3Mgb3IgZHVwbGljYXRpb247IGVwaGVtZXJhbCB0aW1lcnMgbWF5IGJlIGxvc3QiLCJmYWlybmVzcyI6Im5vdCB1c2VkIGZvciBzYWZldHkiLCJ3b3JsZElucHV0cyI6WyJDbGllbnQ6UGF5LVx1MDAzRVBheUFjdG9yIChmYWlyKSJdfSwidW5wcm90ZWN0ZWRPcGVyYXRpb25zIjpbXX1dLCJjb3ZlcmFnZSI6eyJ2ZXJpZnlCbG9ja3MiOjEsInByb3BlcnRpZXNDaGVja2VkIjoxLCJwcm9wZXJ0aWVzUHJvdmVkIjoxLCJleHBsb3JlZFN0YXRlcyI6MTE4LCJ0cmFuc2l0aW9uc0V4cGxvcmVkIjoyMTcsImRlY2lzaW9uc1RvdGFsIjoxLCJkZWNpc2lvbnNQcm92ZWQiOjEsImRlY2lzaW9uc1NraXBwZWQiOjAsInRydW5jYXRlZCI6ZmFsc2UsInZhY3VvdXNQcm9wZXJ0aWVzIjpbXSwidW5yZWFjaGFibGVIYW5kbGVycyI6W119LCJwcm9wZXJ0aWVzIjpbeyJ2ZXJpZnkiOiIiLCJuYW1lIjoiUm91dGUuVW5pdmVyc2FsQ29tcGxldGVuZXNzIiwia2luZCI6ImRlY2lzaW9uIiwicmVzdWx0IjoicHJvdmVkIiwiZW5naW5lIjoiZGVjaXNpb24taW50ZXJ2YWwiLCJzY29wZSI6bnVsbCwiZnV6elZhbGlkYXRlZCI6bnVsbCwiaXNVbmJvdW5kZWQiOmZhbHNlLCJpc1ZhbGlkYXRlZFVuYm91bmRlZFByb29mIjpmYWxzZX0seyJ2ZXJpZnkiOiJQYXlQcm9vZiIsIm5hbWUiOiJOb25OZWciLCJraW5kIjoiaW52YXJpYW50IiwicmVzdWx0IjoicHJvdmVkIiwiZW5naW5lIjoiYmZzIiwic2NvcGUiOm51bGwsImZ1enpWYWxpZGF0ZWQiOm51bGwsImlzVW5ib3VuZGVkIjpmYWxzZSwiaXNWYWxpZGF0ZWRVbmJvdW5kZWRQcm9vZiI6ZmFsc2V9LHsidmVyaWZ5IjoiUGF5UHJvb2YiLCJuYW1lIjoiTm9uTmVnIiwia2luZCI6ImluZHVjdGl2ZV9pbnZhcmlhbnQiLCJyZXN1bHQiOiJwcm92ZWQiLCJlbmdpbmUiOiJpbmR1Y3Rpb24iLCJzY29wZSI6InVuYm91bmRlZCIsImZ1enpWYWxpZGF0ZWQiOnRydWUsImluZHVjdGlvblN0YXR1cyI6IlByb3ZlZCIsImRldGFpbCI6IkluZHVjdGl2ZTogaG9sZHMgZm9yIGFsbCBrZXlzLCBhbGwgbWVzc2FnZSBwYXlsb2FkcyBhbmQgYWxsIGludGVybGVhdmluZ3MgKDEgaGFuZGxlcihzKSkuIiwiaXNVbmJvdW5kZWQiOnRydWUsImlzVmFsaWRhdGVkVW5ib3VuZGVkUHJvb2YiOnRydWV9XSwiZW5naW5lcyI6W3sibmFtZSI6ImJmcyIsInJlcXVpcmVkIjpmYWxzZSwiY29tcGxldGVkIjp0cnVlLCJwYXNzZWQiOnRydWUsImV4aGF1c3RpdmUiOnRydWUsInN0YXRlc0V4cGxvcmVkIjoxMTgsInRyYW5zaXRpb25zRXhwbG9yZWQiOjIxNywiZGVjaXNpb25zQ2hlY2tlZCI6MCwiZGVjaXNpb25zU2tpcHBlZCI6MCwiZGV0YWlsIjoiRXhoYXVzdGl2ZSBicmVhZHRoLWZpcnN0IGV4cGxvcmF0aW9uIG9mIHRoZSBkZWNsYXJlZCBib3VuZGVkIGFic3RyYWN0aW9uIChmYWlscyBjbG9zZWQgb24gc3RhdGUtbGltaXQgdHJ1bmNhdGlvbikuIiwiZnV6elZhbGlkYXRlZEZyYWdtZW50IjpudWxsfSx7Im5hbWUiOiJkZWNpc2lvbi1pbnRlcnZhbCIsInJlcXVpcmVkIjpmYWxzZSwiY29tcGxldGVkIjp0cnVlLCJwYXNzZWQiOnRydWUsImV4aGF1c3RpdmUiOmZhbHNlLCJzdGF0ZXNFeHBsb3JlZCI6MCwidHJhbnNpdGlvbnNFeHBsb3JlZCI6MCwiZGVjaXNpb25zQ2hlY2tlZCI6MSwiZGVjaXNpb25zU2tpcHBlZCI6MCwiZGV0YWlsIjoiVW5pdmVyc2FsIGNvbXBsZXRlbmVzcyBhbmQgbXV0dWFsIGV4Y2x1c2lvbiBieSB0aHJlc2hvbGQgaW50ZXJ2YWxzIG9yIHN0cnVjdHVyYWwgcHJvb2YuIiwiZnV6elZhbGlkYXRlZEZyYWdtZW50IjpudWxsfSx7Im5hbWUiOiJpbmR1Y3Rpb24iLCJyZXF1aXJlZCI6dHJ1ZSwiY29tcGxldGVkIjp0cnVlLCJwYXNzZWQiOnRydWUsImV4aGF1c3RpdmUiOmZhbHNlLCJzdGF0ZXNFeHBsb3JlZCI6MCwidHJhbnNpdGlvbnNFeHBsb3JlZCI6MCwiZGVjaXNpb25zQ2hlY2tlZCI6MCwiZGVjaXNpb25zU2tpcHBlZCI6MCwiZGV0YWlsIjoiVW5ib3VuZGVkIGluZHVjdGl2ZSBwcm9vZnMgKHozIDUuNS4wIHZpYSBQeXRob24gejMtc29sdmVyICgvdG1wL2FvcmctejMvcHl0aG9uKSk6IDEgb2JsaWdhdGlvbihzKSBwcm92ZWQgKDEgaW4gdGhlIGZ1enotdmFsaWRhdGVkIGZyYWdtZW50KSwgMCBza2lwcGVkOyBjaGVja2FibGUgZXZpZGVuY2UgZm9yIDEgYWN0b3IocykiLCJmdXp6VmFsaWRhdGVkRnJhZ21lbnQiOnRydWUsImJvdW5kZWRPbmx5IjpbXX1dLCJpc3N1ZWRBdCI6IjIwMjYtMTItMTlUMTU6MjM6MDMuOTg3NjY5MFx1MDAyQjAwOjAwIiwiZXZpZGVuY2UiOnsiZm9ybWF0IjoiaHR0cHM6Ly9hdXRvLW9yZy5kZXYvcHJvb2YtZXZpZGVuY2UvdjEiLCJlbmNvZGVyIjp7InRvb2wiOiJhb3JnLWluZHVjdGlvbi1lbmNvZGVyIiwidmVyc2lvbiI6IjAuMS4wLXByZXZpZXcuNVx1MDAyQjMxOGFlZTk4MWM0ZjI1ZjhiZTEyM2YxMzFkNzQzZWM3MTAwNjc5YTQiLCJzbXRGb3JtYXQiOiJhb3JnLXNtdC12MSIsImFzc2VtYmx5U2hhMjU2IjoiNTc3OGNiOGE2YTFhNTEwNmFkZDExYTQ4ZDNmMDU0YjJjZTMzNDk4NWIwMGU5YWUzYjQ4ZTVmMjA0OTNmZjgzNCJ9LCJvYmxpZ2F0aW9ucyI6W3sia2luZCI6ImluZHVjdGl2ZV9zdGVwIiwic3ViamVjdCI6IlBheUFjdG9yIiwiY292ZXJzIjpbIlBheVByb29mLk5vbk5lZyJdLCJpbnZhcmlhbnRzIjpbeyJ2ZXJpZnkiOiJQYXlQcm9vZiIsIm5hbWUiOiJOb25OZWcifV0sInF1ZXJpZXMiOlt7ImV4cGVjdGVkIjoic2F0Iiwic2hhMjU2IjoiYzllZGVjNWIzODUzMzU5OTMzZDQzMWNlNjE0NGUwN2I2NTA1Mzg4NzcyM2U1ZDAxNzFmMGMzYmJhMGVlNGM4YiJ9LHsiZXhwZWN0ZWQiOiJ1bnNhdCIsInNoYTI1NiI6IjYyZjkyM2JjZjVhYmY5Y2FhZjU4M2FkYmFiOTViMTc1YWI2OGMzNGJiZjgwMDczYTU5ZDdiYWFmOTA0NjY4MGYifV19XX0sInJ1bnRpbWUiOnsic3VpdGUiOiJodHRwczovL2F1dG8tb3JnLmRldi9rZXJuZWwtY29uZm9ybWFuY2UvdjEiLCJrZXJuZWwiOiJhb3JnLXN0ZXAta2VybmVsIiwidmVjdG9yc1NoYTI1NiI6ImJlNjEwZjcwMmU0ZmZhOTQwOGNhOWQyZjhmNDlmODNhZTlmZWUyNmIzY2FkODk0YzNjMTdhMzdiZjBkNzViOTMiLCJ2ZWN0b3JzIjpbeyJuYW1lIjoiUGF5QWN0b3Jfb25fUGF5IiwiYWN0b3JOYW1lIjoiUGF5QWN0b3IiLCJlbnRpdHlLZXkiOiJDT05GLTEiLCJlbnZlbG9wZSI6eyJjb3JyZWxhdGlvbklkIjoiQ09ORi0xIiwiZW52ZWxvcGVJZCI6ImNvbmZfUGF5QWN0b3JfUGF5XzEiLCJtc2dUeXBlIjoiUGF5IiwicGF5bG9hZCI6eyJhbW91bnQiOjQwLCJpZCI6IkNPTkYtMSJ9LCJzZW5kZXIiOiJDbGllbnQiLCJ0YXJnZXQiOiJQYXlBY3RvciJ9LCJtb2NrSnVkZ2VSZXN1bHQiOm51bGwsImV4cGVjdGVkT3V0Y29tZSI6ImNvbW1pdHRlZCIsImV4cGVjdGVkRmllbGRzIjp7InJvdXRlIjoiQXV0byIsInRhZ3MiOlsicGFpZCJdLCJ0b3RhbCI6NDB9LCJleHBlY3RlZElycmV2ZXJzaWJsZUlkZW1wb3RlbmN5S2V5cyI6W119XX19fQ==",
+      "signatures": [
+        {
+          "keyid": "4918dbfbea63daf52d6b960b7e0c0aabee8812675e3757ee57a71e39e075a415",
+          "sig": "MEQCID56t30jrRBNWUiAzyUyhjwvY/xCuwFdn7m\u002B7zvVlf9gAiBwIyL6jAjMJtx3gEmo7NkPu8w\u002BZKQ5Q4JPGZXuQiIJgw=="
+        }
+      ]
+    },
+    "transparency": {
+      "logId": "20ee79dd822d76896444f8f3f3ce5749f869a0cc370204d6e8519a35af24d644",
+      "logIndex": 0,
+      "integratedTime": 1797693784,
+      "body": "eyJhcGlWZXJzaW9uIjoiMC4wLjEiLCJraW5kIjoiZHNzZSIsInNwZWMiOnsiZW52ZWxvcGVIYXNoIjp7ImFsZ29yaXRobSI6InNoYTI1NiIsInZhbHVlIjoiYmE1M2VlMzZmMDE5N2RkYzU0M2Q0Y2EzOTIyYjdmZmVhYWRkODk3NWExZWIwYjBmYzliNjg0NmZjMmEzMWFiNiJ9LCJwYXlsb2FkSGFzaCI6eyJhbGdvcml0aG0iOiJzaGEyNTYiLCJ2YWx1ZSI6IjFiOWY5ZDA0YTA2YjdlODdhNjQ4MzFmMjZlNzQzMWMxZjNjNWY4NTg3YWIzYjdkZTg2ZTkzNTFmM2NjN2JmYzkifSwic2lnbmF0dXJlcyI6W3sia2V5aWQiOiI0OTE4ZGJmYmVhNjNkYWY1MmQ2Yjk2MGI3ZTBjMGFhYmVlODgxMjY3NWUzNzU3ZWU1N2E3MWUzOWUwNzVhNDE1Iiwic2lnbmF0dXJlIjoiTUVRQ0lENTZ0MzBqclJCTldVaUF6eVV5aGp3dlkveEN1d0ZkbjdtKzd6dlZsZjlnQWlCd0l5TDZqQWpNSnR4M2dFbW83TmtQdTh3K1pLUTVRNEpQR1pYdVFpSUpndz09In1dfX0=",
+      "inclusionProof": {
+        "logIndex": 0,
+        "rootHash": "170419bc6d8e2bada77c360f7268c9dbb434e76cf4469e4beda36d4e0f6ebe3b",
+        "treeSize": 1,
+        "hashes": [],
+        "checkpoint": "aorg-fixture-log\n1\nFwQZvG2OK62nfDYPcmjJ27Q052z0Rp5L7aNtTg9uvjs=\n\n\u2014 aorg-fixture-log IO553TBGAiEAvkyTcm80w0kwmsVyZdbNz3VIApxX8ECTufDJTQdtsfcCIQC3Hv2AA3koahJVdnjB9Vuf9\u002BV2SXnz94onna64qMOExw==\n"
+      }
+    }
+  },
+  "ir": {
+    "name": "TrustDesk",
+    "version": "1.0.0",
+    "enums": [],
+    "messages": [
+      {
+        "name": "Pay",
+        "fields": [
+          {
+            "name": "id",
+            "typeName": "Id"
+          },
+          {
+            "name": "amount",
+            "typeName": "Int"
+          }
+        ]
+      }
+    ],
+    "tools": [],
+    "memories": [],
+    "memoryGroups": [],
+    "judges": [],
+    "decisions": [
+      {
+        "name": "Route",
+        "params": [
+          {
+            "name": "amount",
+            "typeName": "Int"
+          }
+        ],
+        "returnType": "Str",
+        "hitPolicy": "first",
+        "rows": [
+          {
+            "condition": {
+              "$type": "binary",
+              "op": "\u003E",
+              "left": {
+                "$type": "ident",
+                "name": "amount"
+              },
+              "right": {
+                "$type": "lit",
+                "value": 100
+              }
+            },
+            "result": {
+              "$type": "lit",
+              "value": "Review"
+            }
+          },
+          {
+            "condition": {
+              "$type": "lit",
+              "value": true
+            },
+            "result": {
+              "$type": "lit",
+              "value": "Auto"
+            }
+          }
+        ],
+        "utility": null,
+        "protocol": null
+      }
+    ],
+    "roles": [],
+    "actors": [
+      {
+        "name": "PayActor",
+        "keyBy": {
+          "name": "id",
+          "typeName": "Id"
+        },
+        "stateFields": [
+          {
+            "name": "total",
+            "typeName": "Int",
+            "defaultValue": {
+              "$type": "lit",
+              "value": 0
+            }
+          },
+          {
+            "name": "route",
+            "typeName": "Str",
+            "defaultValue": {
+              "$type": "lit",
+              "value": ""
+            }
+          },
+          {
+            "name": "tags",
+            "typeName": "Set\u003CStr\u003E",
+            "defaultValue": {
+              "$type": "set",
+              "elements": []
+            }
+          }
+        ],
+        "memoryGroups": [],
+        "handlers": [
+          {
+            "paramName": "p",
+            "msgType": "Pay",
+            "allowedSources": [
+              "Client"
+            ],
+            "body": [
+              {
+                "$type": "require",
+                "condition": {
+                  "$type": "binary",
+                  "op": "\u003E=",
+                  "left": {
+                    "$type": "member",
+                    "target": {
+                      "$type": "ident",
+                      "name": "p"
+                    },
+                    "member": "amount"
+                  },
+                  "right": {
+                    "$type": "lit",
+                    "value": 0
+                  }
+                }
+              },
+              {
+                "$type": "let_decide",
+                "varName": "r",
+                "decisionName": "Route",
+                "args": [
+                  {
+                    "$type": "member",
+                    "target": {
+                      "$type": "ident",
+                      "name": "p"
+                    },
+                    "member": "amount"
+                  }
+                ]
+              },
+              {
+                "$type": "assign",
+                "targetField": "route",
+                "value": {
+                  "$type": "ident",
+                  "name": "r"
+                },
+                "setAdd": false
+              },
+              {
+                "$type": "assign",
+                "targetField": "total",
+                "value": {
+                  "$type": "binary",
+                  "op": "\u002B",
+                  "left": {
+                    "$type": "ident",
+                    "name": "total"
+                  },
+                  "right": {
+                    "$type": "member",
+                    "target": {
+                      "$type": "ident",
+                      "name": "p"
+                    },
+                    "member": "amount"
+                  }
+                },
+                "setAdd": false
+              },
+              {
+                "$type": "assign",
+                "targetField": "tags",
+                "value": {
+                  "$type": "lit",
+                  "value": "paid"
+                },
+                "setAdd": true
+              }
+            ],
+            "handlerKind": "message",
+            "isReentrant": false
+          }
+        ],
+        "isStateless": false,
+        "isReentrant": false
+      }
+    ],
+    "agents": [],
+    "policies": [],
+    "verifications": [
+      {
+        "name": "PayProof",
+        "bounds": {
+          "Id": [
+            "P1"
+          ],
+          "amount": [
+            10,
+            200
+          ],
+          "MaxMailboxes": [
+            3
+          ],
+          "MaxAgentSteps": [
+            0
+          ]
+        },
+        "externalEmits": [
+          {
+            "externalName": "Client",
+            "msgType": "Pay",
+            "targetActor": "PayActor"
+          }
+        ],
+        "invariants": [
+          {
+            "name": "NonNeg",
+            "quantifierVar": "a",
+            "targetCollection": "PayActor",
+            "predicate": {
+              "$type": "binary",
+              "op": "\u003E=",
+              "left": {
+                "$type": "member",
+                "target": {
+                  "$type": "ident",
+                  "name": "a"
+                },
+                "member": "total"
+              },
+              "right": {
+                "$type": "lit",
+                "value": 0
+              }
+            }
+          }
+        ],
+        "temporals": []
+      }
+    ],
+    "externFns": [],
+    "skills": [],
+    "imports": [],
+    "learnDecls": null,
+    "budgetDecls": null,
+    "domainDecls": null,
+    "worldDecls": null,
+    "migrateDecls": null,
+    "roleTasks": null
+  },
+  "rawSource": "org TrustDesk version \u00221.0.0\u0022 {\n  msg Pay(id: Id, amount: Int)\n  decision Route(amount: Int) -\u003E Str by table(first) {\n    when amount \u003E 100 =\u003E \u0022Review\u0022\n    when true         =\u003E \u0022Auto\u0022\n  }\n  actor PayActor keyed_by(id: Id) {\n    state { total: Int = 0  route: Str = \u0022\u0022  tags: Set\u003CStr\u003E = {} }\n    on p: Pay from Client {\n      require p.amount \u003E= 0\n      let r = decide Route(p.amount)\n      route = r\n      total = total \u002B p.amount\n      tags \u002B= \u0022paid\u0022\n    }\n  }\n  verify PayProof {\n    bounds { Id: {\u0022P1\u0022} amount: {10, 200} MaxMailboxes: {3} MaxAgentSteps: {0} }\n    world_emit Client : Pay -\u003E PayActor\n    invariant NonNeg: always forall a in PayActor: a.total \u003E= 0\n  }\n}\n"
+}

@@ -102,7 +102,7 @@ public sealed class RuntimeCertificationTests
         var errBuf = new StringWriter();
         int rc = await AorgCliRunner.RunAsync(["certify", "--builtin", "dotnet"], outBuf, errBuf);
         Assert.Equal(0, rc);
-        Assert.Contains("CERTIFIED (75/75 checks passed", outBuf.ToString());
+        Assert.Contains("CERTIFIED (79/79 checks passed", outBuf.ToString());
 
         // Also verify --json machine-readable certification report
         var jsonOut = new StringWriter();
@@ -110,8 +110,13 @@ public sealed class RuntimeCertificationTests
         Assert.Equal(0, jrc);
         using var doc = JsonDocument.Parse(jsonOut.ToString());
         Assert.True(doc.RootElement.GetProperty("passed").GetBoolean());
-        Assert.Equal(75, doc.RootElement.GetProperty("passedChecks").GetInt32());
-        Assert.Equal(75, doc.RootElement.GetProperty("totalChecks").GetInt32());
+        Assert.Equal(79, doc.RootElement.GetProperty("passedChecks").GetInt32());
+        Assert.Equal(79, doc.RootElement.GetProperty("totalChecks").GetInt32());
+        var passedIds = doc.RootElement.GetProperty("suites").EnumerateArray()
+            .SelectMany(s => s.GetProperty("checks").EnumerateArray())
+            .Where(c => c.GetProperty("passed").GetBoolean())
+            .Select(c => c.GetProperty("id").GetString()).ToHashSet();
+        Assert.Subset(passedIds, new HashSet<string?> { "11.10", "11.11", "11.12", "11.13" });
     }
 
     [PythonLangGraphVenvFact]
@@ -126,7 +131,7 @@ public sealed class RuntimeCertificationTests
             outBuf, errBuf);
         Assert.Equal(0, rc);
         Assert.Contains("autoorg-langgraph/python", outBuf.ToString());
-        Assert.Contains("CERTIFIED (75/75 checks passed", outBuf.ToString());
+        Assert.Contains("CERTIFIED (79/79 checks passed", outBuf.ToString());
     }
 
     [PythonLangGraphVenvFact]

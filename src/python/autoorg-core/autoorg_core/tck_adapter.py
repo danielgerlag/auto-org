@@ -407,6 +407,8 @@ def handle_tck_request(
         import threading
         import time
         from .actor_store import create_actor_state_store
+        from .kernel import OrgContractViolationError
+        from .value_types import OrgValueTypeError
 
         bundle = p["bundle"]
         bpath = Path(p["bindingsPath"])
@@ -461,15 +463,19 @@ def handle_tck_request(
 
         tools = {"SlowApi": slow_api, "EchoAudit": echo_audit}
         stateless_val = -1
-        timer_hits = 0
         reentrant_completed = -1
         reentrant_dedup = False
+        paused_at = time.time()
+
+        def clock() -> float:
+            return paused_at if paused_at is not None else time.time()
 
         with engine_factory(
             bundle,
             bpath,
             tools=tools,
             actor_store=_SpyStore(),
+            clock=clock,
         ) as eng:
             # 1. Stateless actor: output without persisting state
             eng.submit_external("E1", "Client", "StatelessEcho", "EchoReq", p["echoPayload"], envelope_id="env-echo-1")
@@ -502,27 +508,56 @@ def handle_tck_request(
             w1_after = eng.get_actor_state("ConcurrentAcc", "W1") or {}
             reentrant_dedup = int(w1_after.get("completed", -1)) == 2
 
-            # 3. Timer fires on TK1; cancelled on TK2
-            eng.submit_external("TK1", "Client", "WatchActor", "OpenTicket", {"ticket_id": "TK1"}, envelope_id="env-tk1-open")
+            for payload in p["fanIn"]:
+                eng.submit_external(f"forward-{payload['src']}", "Client", "Producer", "Forward", payload, envelope_id="first")
+            fan_in_state = eng.get_actor_state("Sink", "S")
+
+            def increment(eid: str, amount: int) -> None:
+                eng.submit_external(eid, "Client", "Sink", "Increment", {"sink": "S", "amount": amount}, envelope_id=eid)
+
+            rejected_ints = 0
+            for amount in p["invalidInts"]:
+                try:
+                    increment(f"invalid-{amount}", amount)
+                except OrgValueTypeError as exc:
+                    if (exc.msg_type, exc.field) != ("Increment", "amount"):
+                        raise
+                    rejected_ints += 1
+            after_invalid = eng.get_actor_state("Sink", "S")
+            overflow_raised = False
+            try:
+                increment("overflow", p["overflow"])
+            except OrgContractViolationError:
+                overflow_raised = True
+            overflow_codes = [
+                e["detail"].partition(":")[0] for e in eng.flight_log
+                if e["correlation_id"] == "overflow" and e["principal"] == "Sink[S]"
+                and e["event_kind"] == "CONTRACT_VIOLATION"
+            ]
+            after_overflow = eng.get_actor_state("Sink", "S")
+
+            # Schedule the live control last so both cancelled deadlines pass before disposal.
             eng.submit_external("TK2", "Client", "WatchActor", "OpenTicket", {"ticket_id": "TK2"}, envelope_id="env-tk2-open")
             eng.submit_external("TK2", "Client", "WatchActor", "CloseTicket", {"ticket_id": "TK2"}, envelope_id="env-tk2-close")
+            eng.submit_external("TK1", "Client", "WatchActor", "OpenTicket", {"ticket_id": "TK1"}, envelope_id="env-tk1-open")
+            paused_at = None
 
             deadline = time.monotonic() + 5.0
             while time.monotonic() < deadline:
                 st = eng.get_actor_state("WatchActor", "TK1") or {}
-                if int(st.get("timer_hits", 0)) >= 1:
+                if st.get("timer_hits", 0) >= 1 and st.get("reminder_hits", 0) >= 1:
                     break
                 time.sleep(0.025)
-            timer_hits = int((eng.get_actor_state("WatchActor", "TK1") or {}).get("timer_hits", 0))
+            live = eng.get_actor_state("WatchActor", "TK1")
+            cancelled = eng.get_actor_state("WatchActor", "TK2")
 
             # Schedule durable reminder on TK3, then close engine before it fires
+            paused_at = time.time()
             eng.submit_external("TK3", "Client", "WatchActor", "OpenTicket", {"ticket_id": "TK3"}, envelope_id="env-tk3-open")
 
         # 4. Restart engine against same json_dir -> TK3 reminder survives & fires, then re-schedules cleanly!
         restarted_rem_hits = 0
         rescheduled_rem_hits = 0
-        cancelled_timer_hits = 0
-        cancelled_rem_hits = 0
         with engine_factory(bundle, bpath, tools=tools) as restarted:
             deadline2 = time.monotonic() + 5.0
             while time.monotonic() < deadline2:
@@ -531,17 +566,17 @@ def handle_tck_request(
                     break
                 time.sleep(0.025)
             restarted_rem_hits = int((restarted.get_actor_state("WatchActor", "TK3") or {}).get("reminder_hits", 0))
-            cancelled_timer_hits = int((restarted.get_actor_state("WatchActor", "TK2") or {}).get("timer_hits", 0))
-            cancelled_rem_hits = int((restarted.get_actor_state("WatchActor", "TK2") or {}).get("reminder_hits", 0))
+            restarted_timer_hits = restarted.get_actor_state("WatchActor", "TK3")["timer_hits"]
 
             restarted.submit_external("TK3-reopen", "Client", "WatchActor", "OpenTicket", {"ticket_id": "TK3"}, envelope_id="env-tk3-reopen")
             deadline3 = time.monotonic() + 5.0
             while time.monotonic() < deadline3:
                 st3 = restarted.get_actor_state("WatchActor", "TK3") or {}
-                if int(st3.get("reminder_hits", 0)) >= 2:
+                if st3.get("reminder_hits", 0) >= 2 and st3.get("timer_hits", 0) >= 1:
                     break
                 time.sleep(0.025)
             rescheduled_rem_hits = int((restarted.get_actor_state("WatchActor", "TK3") or {}).get("reminder_hits", 0))
+            rescheduled_timer_hits = restarted.get_actor_state("WatchActor", "TK3")["timer_hits"]
 
         return {
             "statelessPersisted": "StatelessEcho" in written_actors,
@@ -551,10 +586,19 @@ def handle_tck_request(
             "reentrantCompletionOrder": list(completion_order),
             "reentrantCompleted": reentrant_completed,
             "reentrantDedupPreserved": reentrant_dedup,
-            "timerHits": timer_hits,
-            "cancelledTimerHits": cancelled_timer_hits,
+            "fanInState": fan_in_state,
+            "rejectedInts": rejected_ints,
+            "afterInvalid": after_invalid,
+            "overflowRaised": overflow_raised,
+            "overflowCode": overflow_codes[0] if len(overflow_codes) == 1 else None,
+            "afterOverflow": after_overflow,
+            "timerHits": live["timer_hits"],
+            "reminderHits": live["reminder_hits"],
+            "cancelledTimerHits": cancelled["timer_hits"],
+            "restartedTimerHits": restarted_timer_hits,
+            "rescheduledTimerHits": rescheduled_timer_hits,
             "restartedReminderHits": restarted_rem_hits,
-            "cancelledReminderHits": cancelled_rem_hits,
+            "cancelledReminderHits": cancelled["reminder_hits"],
             "rescheduledReminderHits": rescheduled_rem_hits,
         }
 
