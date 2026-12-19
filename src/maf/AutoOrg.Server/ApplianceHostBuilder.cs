@@ -655,6 +655,20 @@ public static class ApplianceHostBuilder
         if (inbox is not null)
             InboxHttp.MapEndpoints(app, inbox, security);
         OutboxHttp.MapEndpoints(app, engine, security);
+        McpGateway.Create(config.McpServerBinding, config.ServerBinding, () => engine.ActiveBundle.Spec, inbox, security, options.PodIp,
+            async (correlationId, approvalsCt) =>
+            {
+                var pending = new List<McpPendingApproval>();
+                if (webhookBroker is not null)
+                    pending.AddRange(webhookBroker.ListPending().Where(r => r.CorrelationId == correlationId)
+                        .Select(r => new McpPendingApproval(r.RoleName, r.TaskName, null, r.ExpiresAt)));
+                if (deferredInbox is not null)
+                    pending.AddRange((await deferredInbox.ListAsync(approvalsCt).ConfigureAwait(false)).Where(r => r.CorrelationId == correlationId)
+                        .Select(r => new McpPendingApproval(r.RoleName, r.TaskName, r.RequestedAt, r.ExpiresAt)));
+                pending.AddRange(roleTaskBroker.GetPending().Where(r => r.CorrelationId == correlationId)
+                    .Select(r => new McpPendingApproval(r.RoleName, r.TaskName, r.RequestedAt, null)));
+                return pending;
+            }, app.Logger)?.Map(app);
 
         if (rendezvousEnabled)
         {
@@ -1407,6 +1421,11 @@ public static class ApplianceHostBuilder
         });
 
         var roleTaskGateway = app.Services.GetRequiredService<OrleansRoleTaskGateway>();
+        McpGateway.Create(config.McpServerBinding, config.ServerBinding, () => bundle.Spec, inbox, security, options.PodIp,
+            async (correlationId, approvalsCt) => (await roleTaskGateway.Inbox.ListAsync(approvalsCt).ConfigureAwait(false))
+                .Where(r => r.CorrelationId == correlationId)
+                .Select(r => new McpPendingApproval(r.RoleName, r.TaskName, r.RequestedAt, r.ExpiresAt))
+                .ToList(), app.Logger)?.Map(app);
         roleTaskGateway.Inbox.OnTimeout = ev =>
         {
             _ = engine.RecordRoleTaskSlaTimeoutAsync(

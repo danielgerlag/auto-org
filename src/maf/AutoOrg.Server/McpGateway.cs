@@ -1,0 +1,602 @@
+using System.Globalization;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using AutoOrg.Core;
+using AutoOrg.Runtime;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Http;
+using Microsoft.Extensions.Logging;
+
+namespace AutoOrg.Server;
+
+/// <summary>A role task the workflow is parked on. Only who must act is disclosed; never the task context or a way to answer it.</summary>
+internal sealed record McpPendingApproval(string Role, string Task, DateTimeOffset? RequestedAt, DateTimeOffset? ExpiresAt);
+
+/// <summary>
+/// Inbound MCP service (`[mcp_server]`, `docs/server.md` section 9): a stateless Streamable HTTP endpoint at <c>POST /mcp</c>
+/// that lists each explicitly configured, verified external route as a typed MCP tool and runs every call through the same
+/// durable-inbox ingress path as <c>POST /v1/ingress/{target}/{msgType}</c>: the spoof guard, the target check, route ACL
+/// preflight, idempotent admission, lanes, contracts and approvals. The sender of each tool is fixed by configuration, so a
+/// client can neither pick another identity nor reach raw tools, arbitrary actor messages or role-task responses.
+/// </summary>
+internal sealed class McpGateway
+{
+    public const string Route = "/mcp";
+    public const string StatusToolName = "autoorg_workflow_status";
+    public const string IdempotencyArgument = "idempotency_key";
+    /// <summary>Envelope ids minted by the gateway; the status tool only follows these.</summary>
+    public const string EnvelopePrefix = "mcp_";
+    public static readonly string[] SupportedProtocolVersions = ["2025-06-18", "2025-03-26", "2024-11-05"];
+    private const int MaxIdempotencyKeyLength = 200;
+
+    private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
+
+    private readonly McpServerBindingEntry _binding;
+    private readonly Func<OrgSpec> _spec;
+    private readonly IngressInbox _inbox;
+    private readonly ServerSecurityPolicy _security;
+    private readonly string _ingressPod;
+    private readonly Func<string, CancellationToken, Task<IReadOnlyList<McpPendingApproval>>>? _approvals;
+    private readonly ILogger? _logger;
+
+    private McpGateway(McpServerBindingEntry binding, Func<OrgSpec> spec, IngressInbox inbox, ServerSecurityPolicy security, string ingressPod,
+        Func<string, CancellationToken, Task<IReadOnlyList<McpPendingApproval>>>? approvals, ILogger? logger)
+    {
+        _binding = binding;
+        _spec = spec;
+        _inbox = inbox;
+        _security = security;
+        _ingressPod = ingressPod;
+        _approvals = approvals;
+        _logger = logger;
+    }
+
+    /// <summary>
+    /// Validates `[mcp_server]` against the verified spec and the server's security posture. Returns null when the section is
+    /// absent or disabled; throws <see cref="InvalidOperationException"/> for any tool that is not a verified external route
+    /// or an auth configuration that would weaken the server.
+    /// </summary>
+    public static McpGateway? Create(
+        McpServerBindingEntry? binding,
+        ServerBindingEntry? server,
+        Func<OrgSpec> spec,
+        IngressInbox? inbox,
+        ServerSecurityPolicy security,
+        string ingressPod,
+        Func<string, CancellationToken, Task<IReadOnlyList<McpPendingApproval>>>? approvals,
+        ILogger? logger = null)
+    {
+        if (binding is null || !binding.Enabled) return null;
+        if (binding.ToolMap.Count == 0)
+            throw new InvalidOperationException("[mcp_server] exposes no tools. Add a [mcp_server.tools.<name>] section with target, message and sender, or set enabled = false.");
+        if (inbox is null)
+            throw new InvalidOperationException("[mcp_server] needs the durable ingress inbox (receipts, dedup and follow-up). Remove [ingress] inbox = \"off\" or use an [actors] backend with an inbox store.");
+
+        if (binding.Token is { } token)
+        {
+            if (token.Contains("${", StringComparison.Ordinal))
+                throw new InvalidOperationException("[mcp_server].token references an environment variable that is not set.");
+            if (token.Length < 16)
+                throw new InvalidOperationException("[mcp_server].token must be at least 16 characters.");
+            foreach (var (key, other) in new[]
+            {
+                ("admin_api_key", server?.AdminApiKey), ("ingress_hmac_secret", server?.IngressHmacSecret),
+                ("jwt_hmac_secret", server?.JwtHmacSecret), ("role_task_hmac_secret", server?.RoleTaskHmacSecret)
+            })
+                if (!string.IsNullOrEmpty(other) && string.Equals(token, other, StringComparison.Ordinal))
+                    throw new InvalidOperationException($"[mcp_server].token must not reuse [server].{key}; give MCP clients their own credential.");
+        }
+        if (binding.JwtRole is not null && !security.JwtEnabled)
+            throw new InvalidOperationException("[mcp_server].jwt_role needs a JWT issuer ([server] oidc_authority or jwt_hmac_secret).");
+        if (binding.Token is null && binding.JwtRole is null)
+        {
+            if (security.IngressAuthRequired || security.ReadAuthRequired)
+                throw new InvalidOperationException("[mcp_server] needs token or jwt_role when the server requires ingress signatures or read credentials; MCP must not be an unauthenticated way around them.");
+            if (!security.LoopbackListenersOnly)
+                throw new InvalidOperationException("[mcp_server] needs token or jwt_role unless every listener is bound to localhost.");
+            Console.Error.WriteLine("[aorg-server] WARNING: [mcp_server] has no token or jwt_role; /mcp is unauthenticated (allowed because the server is bound to loopback).");
+        }
+
+        var current = spec();
+        var errors = new List<string>();
+        foreach (var (name, entry) in binding.ToolMap)
+            if (!TryResolve(current, name, entry, out _, out var error))
+                errors.Add(error);
+        if (errors.Count > 0)
+            throw new InvalidOperationException("[mcp_server] tool validation failed:\n" + string.Join("\n", errors.Select(e => "  " + e)));
+
+        return new McpGateway(binding, spec, inbox, security, ingressPod, approvals, logger);
+    }
+
+    private sealed record ResolvedTool(string Name, McpServerToolEntry Entry, MsgDecl Message, JsonObject InputSchema);
+
+    /// <summary>
+    /// A tool is exposable only when its route is an `input sender: message -> target` of a `verify` block and passes the
+    /// same external-ingress checks as HTTP. Re-run per request, so a hot reload that drops the route also drops the tool.
+    /// </summary>
+    private static bool TryResolve(OrgSpec spec, string name, McpServerToolEntry entry, out ResolvedTool? tool, out string error)
+    {
+        tool = null;
+        var where = $"[mcp_server.tools.{name}]";
+        var route = $"`{entry.Sender}: {entry.Message} -> {entry.Target}`";
+        if (string.Equals(name, StatusToolName, StringComparison.Ordinal))
+        {
+            error = $"{where}: '{StatusToolName}' is reserved for following receipts.";
+            return false;
+        }
+        var msg = spec.Messages.FirstOrDefault(m => string.Equals(m.Name, entry.Message, StringComparison.Ordinal));
+        if (msg is null)
+        {
+            error = $"{where}: message '{entry.Message}' is not declared in org '{spec.Name}'.";
+            return false;
+        }
+        if (!ExternalIngressGuard.Validate(spec, entry.Sender, entry.Message, out var guardErr)
+            || !ExternalIngressGuard.ValidateTarget(spec, entry.Target, out guardErr)
+            || !ExternalIngressGuard.ValidateRoute(spec, entry.Target, entry.Sender, entry.Message, out guardErr))
+        {
+            error = $"{where}: route {route} is not a permitted external route: {guardErr}";
+            return false;
+        }
+        if (!spec.Verifications.Any(v => v.ExternalEmits.Any(e =>
+                string.Equals(e.ExternalName, entry.Sender, StringComparison.Ordinal)
+                && string.Equals(e.MsgType, entry.Message, StringComparison.Ordinal)
+                && string.Equals(e.TargetActor, entry.Target, StringComparison.Ordinal))))
+        {
+            error = $"{where}: route {route} is not an `input` of any `verify` block. Only verified external routes can be exposed.";
+            return false;
+        }
+        if (msg.Fields.Any(f => f.TypeName.Contains("File", StringComparison.Ordinal)))
+        {
+            error = $"{where}: message '{msg.Name}' has File fields; send it with multipart HTTP ingress instead.";
+            return false;
+        }
+        if (msg.Fields.Any(f => string.Equals(f.Name, IdempotencyArgument, StringComparison.Ordinal)))
+        {
+            error = $"{where}: message '{msg.Name}' declares a field named '{IdempotencyArgument}', which MCP reserves.";
+            return false;
+        }
+
+        var enums = spec.Enums.ToDictionary(e => e.Name, e => e.Values, StringComparer.Ordinal);
+        var schema = ServerOpenApi.BuildMessageSchema(msg, enums);
+        schema["properties"]!.AsObject()[IdempotencyArgument] = new JsonObject
+        {
+            ["type"] = "string",
+            ["minLength"] = 1,
+            ["maxLength"] = MaxIdempotencyKeyLength,
+            ["description"] = "Optional. Reuse the same key when retrying the same request so it is applied at most once."
+        };
+        tool = new ResolvedTool(name, entry, msg, schema);
+        error = "";
+        return true;
+    }
+
+    private IReadOnlyList<ResolvedTool> CurrentTools()
+    {
+        var spec = _spec();
+        var tools = new List<ResolvedTool>();
+        foreach (var (name, entry) in _binding.ToolMap.OrderBy(kv => kv.Key, StringComparer.Ordinal))
+            if (TryResolve(spec, name, entry, out var tool, out _))
+                tools.Add(tool!);
+        return tools;
+    }
+
+    public void Map(WebApplication app)
+    {
+        // Cast so the IResult is executed (a bare HttpContext -> Task<IResult> binds as a RequestDelegate and is dropped).
+        app.MapPost(Route, (Delegate)((HttpContext ctx) => HandlePostAsync(ctx)));
+        // Stateless: no server-initiated SSE stream and no sessions to delete.
+        app.MapMethods(Route, ["GET", "DELETE", "PUT", "PATCH"], (HttpContext ctx) =>
+        {
+            ctx.Response.Headers.Allow = "POST";
+            return Results.Json(new { ok = false, error = "This MCP endpoint is stateless; send JSON-RPC requests with POST." }, statusCode: 405);
+        });
+    }
+
+    private async Task<IResult> HandlePostAsync(HttpContext ctx)
+    {
+        var origin = ctx.Request.Headers.Origin.FirstOrDefault();
+        if (!string.IsNullOrEmpty(origin)
+            && !(_binding.AllowedOrigins ?? []).Contains(origin, StringComparer.OrdinalIgnoreCase))
+            return RpcError(null, -32000, "Origin not allowed.", 403);
+
+        var principal = Authenticate(ctx);
+        if (principal is null)
+        {
+            ctx.Response.Headers.WWWAuthenticate = "Bearer";
+            return RpcError(null, -32001, "Unauthorized. Send Authorization: Bearer <[mcp_server] token> or a JWT with the configured role.", 401);
+        }
+
+        var version = ctx.Request.Headers["MCP-Protocol-Version"].FirstOrDefault();
+        if (!string.IsNullOrEmpty(version) && !SupportedProtocolVersions.Contains(version, StringComparer.Ordinal))
+            return RpcError(null, -32600, $"Unsupported MCP-Protocol-Version '{version}'. Supported: {string.Join(", ", SupportedProtocolVersions)}.", 400);
+        var accept = ctx.Request.Headers.Accept.ToString();
+        if (!string.IsNullOrWhiteSpace(accept)
+            && !accept.Contains("application/json", StringComparison.OrdinalIgnoreCase)
+            && !accept.Contains("application/*", StringComparison.OrdinalIgnoreCase)
+            && !accept.Contains("*/*", StringComparison.Ordinal))
+            return RpcError(null, -32600, "Accept must allow application/json.", 406);
+        if (ctx.Request.ContentType is not { } contentType || !contentType.StartsWith("application/json", StringComparison.OrdinalIgnoreCase))
+            return RpcError(null, -32600, "Content-Type must be application/json.", 415);
+
+        var (tooLarge, raw) = await ServerSecurityPolicy.TryReadBoundedBodyAsync(ctx, ctx.RequestAborted).ConfigureAwait(false);
+        if (tooLarge)
+            return RpcError(null, -32600, $"Request body exceeds {ServerSecurityPolicy.MaxIngressBodyBytes} bytes.", 413);
+
+        JsonNode? node;
+        try { node = JsonNode.Parse(raw); }
+        catch (JsonException) { return RpcError(null, -32700, "Parse error.", 400); }
+        if (node is JsonArray)
+            return RpcError(null, -32600, "JSON-RPC batches are not supported; send one request per POST.", 400);
+        if (node is not JsonObject request || request["jsonrpc"]?.GetValueKind() != JsonValueKind.String
+            || request["jsonrpc"]!.GetValue<string>() != "2.0")
+            return RpcError(null, -32600, "Invalid JSON-RPC 2.0 request.", 400);
+
+        var id = request["id"]?.DeepClone();
+        var method = request["method"] is JsonValue m && m.TryGetValue<string>(out var ms) ? ms : null;
+        if (id is null || id.GetValueKind() is not (JsonValueKind.String or JsonValueKind.Number))
+        {
+            // Notifications (e.g. notifications/initialized) and client responses need no answer.
+            return request.ContainsKey("id") && method is not null
+                ? RpcError(null, -32600, "JSON-RPC id must be a string or number.", 400)
+                : Results.StatusCode(StatusCodes.Status202Accepted);
+        }
+        if (method is null)
+            return RpcError(id, -32600, "Missing method.", 400);
+        var parameters = request["params"] as JsonObject;
+
+        switch (method)
+        {
+            case "initialize":
+                return RpcResult(id, Initialize(parameters));
+            case "ping":
+                return RpcResult(id, new JsonObject());
+            case "tools/list":
+                return RpcResult(id, ListTools());
+            case "tools/call":
+                var name = parameters?["name"] is JsonValue n && n.TryGetValue<string>(out var ns) ? ns : null;
+                if (string.IsNullOrEmpty(name))
+                    return RpcError(id, -32602, "tools/call needs params.name.");
+                if (parameters!["arguments"] is { } args && args is not JsonObject)
+                    return RpcError(id, -32602, "tools/call params.arguments must be an object.");
+                var arguments = parameters["arguments"] as JsonObject ?? new JsonObject();
+                if (name == StatusToolName)
+                    return RpcResult(id, await StatusAsync(arguments, ctx.RequestAborted).ConfigureAwait(false));
+                var tool = CurrentTools().FirstOrDefault(t => t.Name == name);
+                if (tool is null)
+                    return RpcError(id, -32602, $"Unknown tool '{name}'.");
+                var result = await CallAsync(tool, arguments, principal, ctx.Request.Headers["Idempotency-Key"].FirstOrDefault(), ctx.RequestAborted).ConfigureAwait(false);
+                return result is null ? Results.Empty : RpcResult(id, result);
+            default:
+                return RpcError(id, -32601, $"Method '{method}' is not supported.");
+        }
+    }
+
+    private string? Authenticate(HttpContext ctx)
+    {
+        if (_binding.Token is null && _binding.JwtRole is null)
+            return "local";
+        if (_binding.Token is { } token)
+        {
+            var auth = ctx.Request.Headers.Authorization.FirstOrDefault();
+            if (!string.IsNullOrWhiteSpace(auth) && auth.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase)
+                && ServerSecurityPolicy.FixedTimeEquals(auth["Bearer ".Length..].Trim(), token))
+                return "token";
+        }
+        if (_binding.JwtRole is { } role && _security.JwtPrincipalWithRole(ctx, role) is { } sub)
+            return "jwt:" + sub;
+        return null;
+    }
+
+    private JsonObject Initialize(JsonObject? parameters)
+    {
+        var requested = parameters?["protocolVersion"] is JsonValue v && v.TryGetValue<string>(out var s) ? s : null;
+        var spec = _spec();
+        var instructions = _binding.Instructions
+            ?? $"Tools of the verified AutoOrg org '{spec.Name}'. Each tool submits one message through the org's ingress pipeline "
+               + "(ACLs, contracts, approvals). If a call returns status 'pending' or 'awaiting_approval', follow it with "
+               + $"{StatusToolName} and the returned receipt_id.";
+        return new JsonObject
+        {
+            ["protocolVersion"] = requested is not null && SupportedProtocolVersions.Contains(requested, StringComparer.Ordinal)
+                ? requested : SupportedProtocolVersions[0],
+            ["capabilities"] = new JsonObject { ["tools"] = new JsonObject { ["listChanged"] = false } },
+            ["serverInfo"] = new JsonObject { ["name"] = $"aorg-{spec.Name}", ["title"] = $"{spec.Name} (AutoOrg)", ["version"] = spec.Version },
+            ["instructions"] = instructions
+        };
+    }
+
+    private JsonObject ListTools()
+    {
+        var tools = new JsonArray();
+        var orgName = _spec().Name;
+        foreach (var t in CurrentTools())
+        {
+            var description = (t.Entry.Description ?? $"Send '{t.Entry.Message}' to '{t.Entry.Target}' as '{t.Entry.Sender}' in org '{orgName}'.")
+                + $" Runs the verified route `{t.Entry.Sender}: {t.Entry.Message} -> {t.Entry.Target}` through the org's ingress, policies and approvals."
+                + $" Returns the outcome, or a receipt_id to follow with {StatusToolName}.";
+            var tool = new JsonObject
+            {
+                ["name"] = t.Name,
+                ["description"] = description,
+                ["inputSchema"] = t.InputSchema.DeepClone(),
+                ["annotations"] = new JsonObject
+                {
+                    ["readOnlyHint"] = false,
+                    ["destructiveHint"] = t.Entry.Destructive,
+                    ["idempotentHint"] = false,
+                    ["openWorldHint"] = false
+                }
+            };
+            if (t.Entry.Title is { } title)
+            {
+                tool["title"] = title;
+                tool["annotations"]!["title"] = title;
+            }
+            tools.Add(tool);
+        }
+        tools.Add(new JsonObject
+        {
+            ["name"] = StatusToolName,
+            ["title"] = "Follow a workflow receipt",
+            ["description"] = "Returns the current status, outputs and any pending approvals of a workflow started by one of this server's tools. "
+                + "Pass the receipt_id from that call; wait_sec long-polls until it finishes.",
+            ["inputSchema"] = new JsonObject
+            {
+                ["type"] = "object",
+                ["properties"] = new JsonObject
+                {
+                    ["receipt_id"] = new JsonObject { ["type"] = "string", ["description"] = "The receipt_id returned by a workflow tool." },
+                    ["wait_sec"] = new JsonObject { ["type"] = "number", ["minimum"] = 0, ["description"] = "Optional. Seconds to wait for the workflow to finish." }
+                },
+                ["required"] = new JsonArray("receipt_id"),
+                ["additionalProperties"] = false
+            },
+            ["annotations"] = new JsonObject { ["readOnlyHint"] = true, ["idempotentHint"] = true, ["openWorldHint"] = false }
+        });
+        return new JsonObject { ["tools"] = tools };
+    }
+
+    private async Task<JsonObject?> CallAsync(ResolvedTool tool, JsonObject arguments, string principal, string? headerKey, CancellationToken clientAborted)
+    {
+        var payloadNode = (JsonObject)arguments.DeepClone();
+        string? idempotencyKey = null;
+        if (payloadNode.Remove(IdempotencyArgument, out var keyNode) && keyNode is not null)
+        {
+            if (keyNode is not JsonValue kv || !kv.TryGetValue<string>(out idempotencyKey) || idempotencyKey.Length is 0 or > MaxIdempotencyKeyLength)
+                return ToolError("invalid_arguments", $"{IdempotencyArgument} must be a string of 1-{MaxIdempotencyKeyLength} characters.");
+        }
+        // An `Idempotency-Key` header (sent by AutoOrg's own MCP tool adapter for every effect) works the same way.
+        if (idempotencyKey is null && !string.IsNullOrWhiteSpace(headerKey) && headerKey.Length <= MaxIdempotencyKeyLength)
+            idempotencyKey = headerKey;
+        if (McpArgumentValidator.Validate(tool.InputSchema, payloadNode) is { } argError)
+            return ToolError("invalid_arguments", argError);
+
+        // The client never picks the envelope or correlation id: both are minted here (derived from the key so a retry
+        // with the same key and arguments is a duplicate of the first call, not a conflict). The sender is configuration.
+        var scope = _inbox.Scope;
+        string envelopeId, correlationId;
+        if (idempotencyKey is not null)
+        {
+            var digest = Hash("autoorg.mcp_env.v1", scope, tool.Name, principal, idempotencyKey);
+            envelopeId = EnvelopePrefix + digest[..32];
+            correlationId = "mcp_corr_" + digest[32..64];
+        }
+        else
+        {
+            envelopeId = EnvelopePrefix + Guid.NewGuid().ToString("N");
+            correlationId = "mcp_corr_" + Guid.NewGuid().ToString("N");
+        }
+        var rawBody = new JsonObject
+        {
+            ["tool"] = tool.Name,
+            ["sender"] = tool.Entry.Sender,
+            ["target"] = tool.Entry.Target,
+            ["msgType"] = tool.Entry.Message,
+            ["payload"] = payloadNode.DeepClone()
+        }.ToJsonString();
+        var env = new OrgEnvelope(envelopeId, correlationId, tool.Entry.Sender, tool.Entry.Target, tool.Entry.Message,
+            ServerJsonHelpers.ConvertPayload(payloadNode));
+
+        var wait = TimeSpan.FromSeconds(_binding.WaitSeconds);
+        var result = await InboxHttp.SubmitCoreAsync(_inbox, env, rawBody, explicitEnvelopeId: idempotencyKey is not null,
+            authenticated: principal == "local" ? "none" : principal.StartsWith("jwt:", StringComparison.Ordinal) ? "mcp-jwt" : "mcp-token",
+            ingressPod: _ingressPod, wait: wait, clientAborted: clientAborted).ConfigureAwait(false);
+        if (result.ClientGone) return null;
+        _logger?.LogInformation("MCP tool {Tool} -> {Target}/{MsgType} envelope={EnvelopeId} status={Status}",
+            tool.Name, tool.Entry.Target, tool.Entry.Message, envelopeId, result.StatusCode);
+
+        var body = result.Body ?? new Dictionary<string, object?>();
+        if (!result.Admitted)
+        {
+            var rejected = new JsonObject
+            {
+                ["status"] = "rejected",
+                ["code"] = body.GetValueOrDefault("code") as string ?? (result.StatusCode == 422 ? "route_denied" : "rejected"),
+                ["error"] = body.GetValueOrDefault("error") as string
+            };
+            if (result.Headers.TryGetValue("Retry-After", out var retry)) rejected["retry_after_sec"] = int.Parse(retry, CultureInfo.InvariantCulture);
+            return ToolResult(rejected, isError: true);
+        }
+
+        var entry = result.Entry!;
+        var receiptId = result.Admission!.ReceiptId;
+        if (result.StatusCode == StatusCodes.Status202Accepted)
+            return ToolResult(await DescribeAsync(entry, receiptId, outputs: null, clientAborted).ConfigureAwait(false), isError: false);
+        if (result.StatusCode == 200)
+        {
+            var outputs = JsonSerializer.SerializeToNode(body.GetValueOrDefault("externalOutputs"), Json) as JsonArray ?? [];
+            return ToolResult(await DescribeAsync(entry, receiptId, outputs, clientAborted).ConfigureAwait(false), isError: false);
+        }
+        var failed = await DescribeAsync(entry, receiptId, outputs: [], clientAborted).ConfigureAwait(false);
+        failed["code"] = body.GetValueOrDefault("code") as string;
+        failed["error"] = body.GetValueOrDefault("error") as string;
+        return ToolResult(failed, isError: true);
+    }
+
+    private async Task<JsonObject> StatusAsync(JsonObject arguments, CancellationToken ct)
+    {
+        var receiptId = arguments["receipt_id"] is JsonValue r && r.TryGetValue<string>(out var rs) ? rs : null;
+        if (string.IsNullOrWhiteSpace(receiptId))
+            return ToolError("invalid_arguments", "receipt_id is required.");
+        double waitSec = 0;
+        if (arguments["wait_sec"] is { } w && (w is not JsonValue wv || !wv.TryGetValue(out waitSec) || !double.IsFinite(waitSec) || waitSec < 0))
+            return ToolError("invalid_arguments", "wait_sec must be a number >= 0.");
+        if (arguments.Any(p => p.Key is not ("receipt_id" or "wait_sec")))
+            return ToolError("invalid_arguments", "Only receipt_id and wait_sec are accepted.");
+
+        var entry = await _inbox.FindByReceiptAsync(receiptId, ct).ConfigureAwait(false);
+        // Only work this gateway started, on a route it still exposes, is visible here; anything else looks unknown.
+        if (entry is null || !entry.EnvelopeId.StartsWith(EnvelopePrefix, StringComparison.Ordinal)
+            || !CurrentTools().Any(t => t.Entry.Sender == entry.Envelope.Sender && t.Entry.Target == entry.Envelope.Target && t.Entry.Message == entry.Envelope.MsgType))
+            return ToolError("unknown_receipt", "Unknown or expired receipt.");
+
+        if (waitSec > 0 && !InboxStatus.IsTerminal(entry.Status))
+        {
+            var capped = TimeSpan.FromSeconds(Math.Min(waitSec, _inbox.Options.MaxPreferWait.TotalSeconds));
+            entry = await _inbox.WaitForTerminalAsync(entry.EnvelopeId, capped, ct).ConfigureAwait(false) ?? entry;
+        }
+        var described = await DescribeAsync(entry, receiptId, outputs: null, ct).ConfigureAwait(false);
+        var failed = InboxStatus.IsTerminal(entry.Status) && entry.Status != InboxStatus.Completed;
+        if (failed)
+        {
+            described["code"] = entry.Outcome ?? entry.Status;
+            described["error"] = IngressInbox.PublicError(entry) ?? $"The message ended {entry.Status}.";
+        }
+        return ToolResult(described, isError: failed);
+    }
+
+    /// <summary>
+    /// The honest state of one workflow: <c>pending</c> (queued or running), <c>awaiting_approval</c> (finished its turn and
+    /// parked on a role task), <c>completed</c>, or <c>failed</c>, with every output its correlation has produced so far.
+    /// </summary>
+    private async Task<JsonObject> DescribeAsync(InboxEntry entry, string receiptId, JsonArray? outputs, CancellationToken ct)
+    {
+        var correlationId = entry.Envelope.CorrelationId;
+        if (outputs is null && entry.Status is InboxStatus.HandedOff or InboxStatus.Completed)
+        {
+            var all = await _inbox.Store.ListOutputsAsync(_inbox.Scope, correlationId, entry.Admission.AdmittedAtUtc, ct).ConfigureAwait(false);
+            outputs = JsonSerializer.SerializeToNode(all.Select(o => new { o.Sender, o.MsgType, o.Payload }).ToList(), Json) as JsonArray;
+        }
+        outputs ??= [];
+
+        IReadOnlyList<McpPendingApproval> approvals = [];
+        if (_approvals is not null && !(InboxStatus.IsTerminal(entry.Status) && entry.Status != InboxStatus.Completed))
+        {
+            try { approvals = await _approvals(correlationId, ct).ConfigureAwait(false); }
+            catch (Exception ex) when (ex is not OperationCanceledException) { _logger?.LogWarning(ex, "Could not list pending approvals for {CorrelationId}", correlationId); }
+        }
+
+        string status = entry.Status switch
+        {
+            InboxStatus.Completed or InboxStatus.HandedOff when approvals.Count > 0 => "awaiting_approval",
+            InboxStatus.Completed => "completed",
+            _ when InboxStatus.IsTerminal(entry.Status) => "failed",
+            _ => "pending"
+        };
+        var result = new JsonObject
+        {
+            ["status"] = status,
+            ["receipt_id"] = receiptId,
+            ["correlation_id"] = correlationId,
+            ["inbox_status"] = entry.Status,
+            ["outcome"] = entry.Outcome,
+            ["outputs"] = outputs
+        };
+        if (approvals.Count > 0)
+            result["pending_approvals"] = new JsonArray(approvals.Select(a => (JsonNode)new JsonObject
+            {
+                ["role"] = a.Role,
+                ["task"] = a.Task,
+                ["requested_at"] = a.RequestedAt?.ToString("O", CultureInfo.InvariantCulture),
+                ["expires_at"] = a.ExpiresAt?.ToString("O", CultureInfo.InvariantCulture)
+            }).ToArray());
+        if (status is "pending" or "awaiting_approval")
+            result["next"] = $"Call {StatusToolName} with receipt_id '{receiptId}' to follow this workflow"
+                + (status == "awaiting_approval" ? "; it continues once the listed role responds through the org's approval inbox." : ".");
+        return result;
+    }
+
+    private static JsonObject ToolResult(JsonObject structured, bool isError) => new()
+    {
+        ["content"] = new JsonArray(new JsonObject { ["type"] = "text", ["text"] = structured.ToJsonString() }),
+        ["structuredContent"] = structured,
+        ["isError"] = isError
+    };
+
+    private static JsonObject ToolError(string code, string error) =>
+        ToolResult(new JsonObject { ["status"] = "rejected", ["code"] = code, ["error"] = error }, isError: true);
+
+    private static IResult RpcResult(JsonNode id, JsonObject result) => Results.Text(
+        new JsonObject { ["jsonrpc"] = "2.0", ["id"] = id.DeepClone(), ["result"] = result }.ToJsonString(), "application/json", Encoding.UTF8);
+
+    private static IResult RpcError(JsonNode? id, int code, string message, int httpStatus = 200) => Results.Text(
+        new JsonObject { ["jsonrpc"] = "2.0", ["id"] = id?.DeepClone(), ["error"] = new JsonObject { ["code"] = code, ["message"] = message } }.ToJsonString(),
+        "application/json", Encoding.UTF8, httpStatus);
+
+    private static string Hash(params string[] fields) =>
+        Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(IngressLane.EncodeLengthPrefixed(fields)))).ToLowerInvariant();
+}
+
+/// <summary>
+/// Checks tool arguments against the message schema built by <see cref="ServerOpenApi.BuildMessageSchema"/> so an agent gets a
+/// precise, correctable error. The engine still coerces and enforces declared types and contracts after admission.
+/// </summary>
+internal static class McpArgumentValidator
+{
+    public static string? Validate(JsonObject schema, JsonObject value) => ValidateNode(schema, value, "arguments");
+
+    private static string? ValidateNode(JsonObject schema, JsonNode? value, string path)
+    {
+        var types = schema["type"] switch
+        {
+            JsonArray a => a.Select(t => t!.GetValue<string>()).ToArray(),
+            JsonValue v => [v.GetValue<string>()],
+            _ => []
+        };
+        if (value is null)
+            return types.Contains("null") ? null : $"{path} must not be null.";
+        var kind = value.GetValueKind();
+        bool Matches(string t) => t switch
+        {
+            "object" => kind == JsonValueKind.Object,
+            "array" => kind == JsonValueKind.Array,
+            "string" => kind == JsonValueKind.String,
+            "boolean" => kind is JsonValueKind.True or JsonValueKind.False,
+            "number" => kind == JsonValueKind.Number,
+            "integer" => kind == JsonValueKind.Number && value.AsValue().TryGetValue<decimal>(out var d) && decimal.Truncate(d) == d,
+            _ => false
+        };
+        if (types.Length > 0 && !types.Any(Matches))
+            return $"{path} must be {string.Join(" or ", types)}.";
+
+        if (schema["enum"] is JsonArray allowed && kind == JsonValueKind.String
+            && !allowed.Any(a => a is JsonValue av && av.TryGetValue<string>(out var s) && s == value.GetValue<string>()))
+            return $"{path} must be one of: {string.Join(", ", allowed.Where(a => a is not null).Select(a => a!.ToJsonString()))}.";
+
+        if (kind == JsonValueKind.Object && schema["properties"] is JsonObject props)
+        {
+            var obj = value.AsObject();
+            if (schema["additionalProperties"] is JsonValue ap && ap.GetValueKind() == JsonValueKind.False)
+                foreach (var (k, _) in obj)
+                    if (!props.ContainsKey(k))
+                        return $"{path}.{k} is not a field of this message. Expected: {string.Join(", ", props.Select(p => p.Key))}.";
+            if (schema["required"] is JsonArray required)
+                foreach (var r in required)
+                    if (r is JsonValue rv && rv.TryGetValue<string>(out var name) && !obj.ContainsKey(name))
+                        return $"{path}.{name} is required.";
+            foreach (var (k, v) in obj)
+                if (props[k] is JsonObject propSchema && ValidateNode(propSchema, v, $"{path}.{k}") is { } err)
+                    return err;
+        }
+        if (kind == JsonValueKind.Array && schema["items"] is JsonObject items)
+        {
+            var i = 0;
+            foreach (var item in value.AsArray())
+                if (ValidateNode(items, item, $"{path}[{i++}]") is { } err)
+                    return err;
+        }
+        return null;
+    }
+}

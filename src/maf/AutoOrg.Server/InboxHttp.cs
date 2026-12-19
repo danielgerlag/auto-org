@@ -8,6 +8,35 @@ using Microsoft.AspNetCore.Http;
 
 namespace AutoOrg.Server;
 
+/// <summary>
+/// Outcome of <see cref="InboxHttp.SubmitCoreAsync"/>: the status and body an HTTP client would get, the headers to send,
+/// and the admitted entry (null when the request was refused before admission). <see cref="ClientGone"/> means the caller
+/// disconnected while waiting; the admitted work continues.
+/// </summary>
+internal sealed record InboxSubmitResult(
+    int StatusCode,
+    Dictionary<string, object?>? Body,
+    Dictionary<string, string> Headers,
+    IngressAdmitted? Admission,
+    InboxEntry? Entry,
+    bool ClientGone = false)
+{
+    public bool Admitted => Admission is not null;
+
+    public static InboxSubmitResult Of(int status, Dictionary<string, object?> body) =>
+        new(status, body, new Dictionary<string, string>(StringComparer.Ordinal), null, null);
+
+    public static InboxSubmitResult Gone(IngressAdmitted admitted) =>
+        new(0, null, new Dictionary<string, string>(StringComparer.Ordinal), admitted, admitted.Entry, ClientGone: true);
+
+    public IResult ToHttp(HttpContext ctx)
+    {
+        if (ClientGone) return Results.Empty;
+        foreach (var (k, v) in Headers) ctx.Response.Headers[k] = v;
+        return Results.Json(Body, statusCode: StatusCode);
+    }
+}
+
 /// <summary>The inbox a receipt or admin request addresses, the policy that verifies its ingress signatures, or the error to return.</summary>
 internal sealed record InboxRouteTarget(IngressInbox? Inbox, ServerSecurityPolicy? IngressSecurity, IResult? Error)
 {
@@ -40,15 +69,31 @@ internal static class InboxHttp
         HttpContext ctx, IngressInbox inbox, OrgEnvelope env, string rawBody, bool explicitEnvelopeId, string authenticated, string ingressPod,
         string receiptBase = ReceiptRoute, bool answerAtOnce = false, IReadOnlyDictionary<string, object?>? extra = null)
     {
-        var corrId = env.CorrelationId;
-        if (inbox.Options.RequireIdempotencyKey && !explicitEnvelopeId)
-            return Results.Json(Body(extra, ("ok", false), ("code", "idempotency_key_required"),
-                ("error", "An envelopeId or Idempotency-Key is required."), ("correlationId", corrId)), statusCode: 400);
-        if (!ExternalIngressGuard.ValidateRoute(inbox.Engine.ActiveBundle.Spec, env.Target, env.Sender, env.MsgType, out var routeErr))
-            return Results.Json(Body(extra, ("ok", false), ("error", routeErr), ("correlationId", corrId)), statusCode: 422);
-
         var (wait, applied) = inbox.Options.ResolveWait(ctx.Request.Headers["Prefer"].ToString());
         if (answerAtOnce) wait = TimeSpan.Zero;
+        var result = await SubmitCoreAsync(inbox, env, rawBody, explicitEnvelopeId, authenticated, ingressPod, wait, receiptBase, extra, ctx.RequestAborted)
+            .ConfigureAwait(false);
+        if (result.Admitted && applied is not null) result.Headers["Preference-Applied"] = applied;
+        return result.ToHttp(ctx);
+    }
+
+    /// <summary>
+    /// The transport-neutral half of <see cref="SubmitAsync"/>: idempotency-key policy, route preflight, durable
+    /// admission, the bounded wait (<paramref name="wait"/> null = until terminal, zero = answer at once) and the
+    /// response body/headers. HTTP ingress and the MCP gateway both run exactly this path.
+    /// </summary>
+    public static async Task<InboxSubmitResult> SubmitCoreAsync(
+        IngressInbox inbox, OrgEnvelope env, string rawBody, bool explicitEnvelopeId, string authenticated, string ingressPod,
+        TimeSpan? wait, string receiptBase = ReceiptRoute, IReadOnlyDictionary<string, object?>? extra = null,
+        CancellationToken clientAborted = default)
+    {
+        var corrId = env.CorrelationId;
+        if (inbox.Options.RequireIdempotencyKey && !explicitEnvelopeId)
+            return InboxSubmitResult.Of(400, Body(extra, ("ok", false), ("code", "idempotency_key_required"),
+                ("error", "An envelopeId or Idempotency-Key is required."), ("correlationId", corrId)));
+        if (!ExternalIngressGuard.ValidateRoute(inbox.Engine.ActiveBundle.Spec, env.Target, env.Sender, env.MsgType, out var routeErr))
+            return InboxSubmitResult.Of(422, Body(extra, ("ok", false), ("error", routeErr), ("correlationId", corrId)));
+
         IngressAdmitted admitted;
         try
         {
@@ -58,58 +103,57 @@ internal static class InboxHttp
         }
         catch (IngressRejectedException ex)
         {
-            return Rejected(ctx, ex, corrId, extra);
+            return RejectedResult(ex, corrId, extra);
         }
 
-        ctx.Response.Headers["X-AutoOrg-Ingress-Pod"] = ingressPod;
-        if (applied is not null) ctx.Response.Headers["Preference-Applied"] = applied;
-        if (admitted.Duplicate) ctx.Response.Headers["X-AutoOrg-Idempotent-Replay"] = "true";
+        var headers = new Dictionary<string, string>(StringComparer.Ordinal) { ["X-AutoOrg-Ingress-Pod"] = ingressPod };
+        if (admitted.Duplicate) headers["X-AutoOrg-Idempotent-Replay"] = "true";
 
         var entry = admitted.Entry;
         if (!InboxStatus.IsTerminal(entry.Status) && wait != TimeSpan.Zero)
         {
-            try { entry = await inbox.WaitForTerminalAsync(entry.EnvelopeId, wait, ctx.RequestAborted).ConfigureAwait(false) ?? entry; }
-            catch (OperationCanceledException) when (ctx.RequestAborted.IsCancellationRequested) { return Results.Empty; }
+            try { entry = await inbox.WaitForTerminalAsync(entry.EnvelopeId, wait, clientAborted).ConfigureAwait(false) ?? entry; }
+            catch (OperationCanceledException) when (clientAborted.IsCancellationRequested) { return InboxSubmitResult.Gone(admitted); }
             catch (Exception ex)
             {
                 Console.Error.WriteLine($"[ingress] wait failed after admission for {inbox.Scope}/{entry.EnvelopeId}; returning 202 receipt: {ex.Message}");
-                return AcceptedReceiptResult(ctx, inbox, entry, admitted.ReceiptId, admitted.LanePosition, receiptBase, extra);
+                return AcceptedReceiptResult(inbox, entry, admitted, admitted.LanePosition, receiptBase, extra, headers);
             }
         }
         try
         {
-            return await EntryResponseAsync(ctx, inbox, entry, admitted.ReceiptId, ingressPod, receiptBase, extra).ConfigureAwait(false);
+            return await EntryResponseAsync(inbox, entry, admitted, ingressPod, receiptBase, extra, headers).ConfigureAwait(false);
         }
-        catch (OperationCanceledException) when (ctx.RequestAborted.IsCancellationRequested)
+        catch (OperationCanceledException) when (clientAborted.IsCancellationRequested)
         {
-            return Results.Empty;
+            return InboxSubmitResult.Gone(admitted);
         }
         catch (Exception ex)
         {
             Console.Error.WriteLine($"[ingress] response read failed after admission for {inbox.Scope}/{entry.EnvelopeId}; returning 202 receipt: {ex.Message}");
-            return AcceptedReceiptResult(ctx, inbox, entry, admitted.ReceiptId, admitted.LanePosition, receiptBase, extra);
+            return AcceptedReceiptResult(inbox, entry, admitted, admitted.LanePosition, receiptBase, extra, headers);
         }
     }
 
-    private static IResult AcceptedReceiptResult(
-        HttpContext ctx,
+    private static InboxSubmitResult AcceptedReceiptResult(
         IngressInbox inbox,
         InboxEntry entry,
-        string receiptId,
+        IngressAdmitted admitted,
         long? lanePosition,
         string receiptBase,
-        IReadOnlyDictionary<string, object?>? extra)
+        IReadOnlyDictionary<string, object?>? extra,
+        Dictionary<string, string> headers)
     {
-        ctx.Response.Headers.Location = $"{receiptBase}/{receiptId}";
-        ctx.Response.Headers.RetryAfter = inbox.ReceiptRetryAfterSeconds(lanePosition).ToString(CultureInfo.InvariantCulture);
-        return Results.Json(Body(extra,
+        headers["Location"] = $"{receiptBase}/{admitted.ReceiptId}";
+        headers["Retry-After"] = inbox.ReceiptRetryAfterSeconds(lanePosition).ToString(CultureInfo.InvariantCulture);
+        return new InboxSubmitResult(StatusCodes.Status202Accepted, Body(extra,
             ("ok", true),
             ("accepted", true),
-            ("receiptId", receiptId),
+            ("receiptId", admitted.ReceiptId),
             ("status", entry.Status),
             ("correlationId", entry.Envelope.CorrelationId),
             ("envelopeId", entry.EnvelopeId),
-            ("lanePosition", lanePosition)), statusCode: StatusCodes.Status202Accepted);
+            ("lanePosition", lanePosition)), headers, admitted, entry);
     }
 
     private static Dictionary<string, object?> Body(IReadOnlyDictionary<string, object?>? extra, params (string Key, object? Value)[] fields)
@@ -121,8 +165,8 @@ internal static class InboxHttp
         return body;
     }
 
-    private static async Task<IResult> EntryResponseAsync(HttpContext ctx, IngressInbox inbox, InboxEntry entry, string receiptId, string ingressPod,
-        string receiptBase, IReadOnlyDictionary<string, object?>? extra)
+    private static async Task<InboxSubmitResult> EntryResponseAsync(IngressInbox inbox, InboxEntry entry, IngressAdmitted admitted, string ingressPod,
+        string receiptBase, IReadOnlyDictionary<string, object?>? extra, Dictionary<string, string> headers)
     {
         var corrId = entry.Envelope.CorrelationId;
         if (InboxStatus.IsTerminal(entry.Status))
@@ -131,29 +175,38 @@ internal static class InboxHttp
             if (status == 200)
             {
                 var outputs = await inbox.OutputsForAsync(entry).ConfigureAwait(false);
-                return Results.Json(Body(extra,
+                return new InboxSubmitResult(200, Body(extra,
                     ("ok", true),
                     ("correlationId", corrId),
                     ("envelopeId", entry.EnvelopeId),
                     ("ingressPod", ingressPod),
                     ("externalOutputs", outputs.Select(o => new { o.Sender, o.MsgType, o.Payload }).ToList()),
-                    ("receiptId", receiptId),
+                    ("receiptId", admitted.ReceiptId),
                     ("status", entry.Status),
-                    ("outcome", entry.Outcome)));
+                    ("outcome", entry.Outcome)), headers, admitted, entry);
             }
-            return Results.Json(Body(extra,
+            return new InboxSubmitResult(status, Body(extra,
                 ("ok", false),
                 ("code", entry.Outcome ?? entry.Status),
                 ("error", IngressInbox.PublicError(entry) ?? $"The message ended {entry.Status}."),
                 ("correlationId", corrId),
                 ("envelopeId", entry.EnvelopeId),
-                ("receiptId", receiptId),
+                ("receiptId", admitted.ReceiptId),
                 ("status", entry.Status),
-                ("outcome", entry.Outcome)), statusCode: status);
+                ("outcome", entry.Outcome)), headers, admitted, entry);
         }
 
         var position = await inbox.Store.LanePositionAsync(inbox.Scope, entry.EnvelopeId).ConfigureAwait(false);
-        return AcceptedReceiptResult(ctx, inbox, entry, receiptId, position, receiptBase, extra);
+        return AcceptedReceiptResult(inbox, entry, admitted, position, receiptBase, extra, headers);
+    }
+
+    private static InboxSubmitResult RejectedResult(IngressRejectedException ex, string? correlationId, IReadOnlyDictionary<string, object?>? extra)
+    {
+        var headers = new Dictionary<string, string>(StringComparer.Ordinal);
+        if (ex.RetryAfterSeconds is { } retry)
+            headers["Retry-After"] = retry.ToString(CultureInfo.InvariantCulture);
+        return new InboxSubmitResult(ex.StatusCode,
+            Body(extra, ("ok", false), ("code", ex.Code), ("error", ex.Message), ("correlationId", correlationId)), headers, null, null);
     }
 
     public static IResult Rejected(HttpContext ctx, IngressRejectedException ex, string? correlationId, IReadOnlyDictionary<string, object?>? extra = null)

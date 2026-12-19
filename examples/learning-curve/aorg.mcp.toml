@@ -1,0 +1,23 @@
+# Expose Level 02's verified expense workflow to MCP clients (Copilot, Claude, VS Code, other orgs).
+#
+#   aorg-server --spec examples/learning-curve/02-human-gate.aorg \
+#     --bindings examples/learning-curve/aorg.mcp.toml --mock-tools
+#
+# Then point an MCP client at http://127.0.0.1:8080/mcp (Streamable HTTP). See docs/server.md, section 9.
+#
+# Only the route below is exposed. It is the verified `input Employee: ExpenseClaim -> ExpenseGateActor`
+# of `verify HumanGateProof`, so the server refuses to start if the route is removed from the spec.
+# Claims over $50 still wait for FinanceLead in the approval inbox; MCP clients can only follow them.
+
+[mcp_server]
+# Without token or jwt_role the endpoint is open, which the server allows only on a loopback bind.
+# For anything else, set a dedicated credential:
+# token = "${AORG_MCP_TOKEN}"
+wait_sec = 10
+
+[mcp_server.tools.submit_expense_claim]
+target = "ExpenseGateActor"
+message = "ExpenseClaim"
+sender = "Employee"
+title = "Submit expense claim"
+description = "Submit an employee expense claim. Claims over $50 need FinanceLead approval before they are paid."

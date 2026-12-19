@@ -499,6 +499,7 @@ Every `aorg-server` instance serves a live, **spec-aware OpenAPI 3.1.0** documen
 | `GET /v1/flights` | Flight log of recent turns, tool calls, and decisions |
 | `GET /v1/inbox/{receiptId}` | Inbox receipt (unless `[ingress] inbox = "off"`). See "Durable ingress inbox" |
 | `GET /v1/inbox`, `GET /v1/inbox/stats`, `POST /v1/inbox/{envelopeId}/requeue`, `POST /v1/inbox/{envelopeId}/cancel`, `DELETE /v1/inbox/{envelopeId}` | Inbox administration (admin credential, admin port) |
+| `POST /mcp` | MCP (Streamable HTTP) service for the verified routes listed in `[mcp_server]` (only when configured). See section 9 |
 | `GET /ui` | Embedded live SVG Visualizer UI (when `--ui` is enabled) |
 
 ### Ingress request signing
@@ -769,6 +770,7 @@ curl -sS -X POST http://127.0.0.1:8081/v1/memories/FaqLessons/curate \
 | :--- | :--- | :--- |
 | `GET /healthz` | Public (`:8080`) & Admin (`:8081`) | None (K8s readiness/liveness probe; returns non-PII org/hash metadata only) |
 | `POST /v1/ingress/{target}/{msgType}` | Public (`:8080`) | Timestamped `X-AutoOrg-Signature` HMAC-SHA256 (`ingress_hmac_secret`) over method, path, sender, correlation id, idempotency key, timestamp, and body, with `ingress_max_skew_sec` (default 300s) against replay (see "Ingress request signing") + 1 MiB body limit (`413`) + internal principal/`__timer__`/`__reminder__`/`task` anti-spoofing (`403`) |
+| `POST /mcp` | Public (`:8080`) | Only when `[mcp_server]` is configured. `Authorization: Bearer` `[mcp_server] token` and/or a verified JWT with `jwt_role` (the admin key and ingress HMAC are not accepted; open only on a loopback bind with no ingress/read auth configured) + `Origin` allow-list + 1 MiB body limit. Calls run the same anti-spoofing, ACL and inbox path as ingress with a fixed, configured sender per tool (section 9) |
 | `POST /v1/role-tasks/{id}/respond` | Public (`:8080`) and Admin | `signatureHex` HMAC when `role_task_hmac_secret` is set. Otherwise a verified OIDC/JWT (`roles` claim, or `preferred_username`/`upn`/`email` matching `role_principal.<Role>`) when an issuer or `jwt_hmac_secret` is set. When neither is set, `admin_api_key` (`Authorization: Bearer`, `X-AutoOrg-Api-Key`, or the `aorg_admin_session` cookie). With none of those configured, accepted only when every listener is bound to `127.0.0.1`, `::1`, or `localhost`. A bind of `0.0.0.0`, `::`, or any other address returns 401 naming `admin_api_key`, `role_task_hmac_secret`, an OIDC/JWT issuer, or a localhost bind. The same handler serves both ports |
 | `POST /v1/role-tasks/callback` | Public (`:8080`) and Admin | Role-task HMAC signature over the response body. Used by `--role-tasks webhook` |
 | `POST /internal/deliver` | Admin (`:8081`) only | Mounted only with `--cluster rendezvous`; constant-time `X-AutoOrg-Cluster-Secret` (`--cluster-secret` / `AORG_CLUSTER_SECRET`, decoupled from `ingress_hmac_secret`). The server refuses to start rendezvous mode without the secret unless it is bound to loopback. Peers that hold the secret are trusted to forward envelopes from any sender, including actor-to-actor messages and `task` responses |
@@ -783,7 +785,7 @@ All visualizer `POST /api/*` endpoints also require `Content-Type: application/j
 ### Split public and internal/admin ports (`--admin-port`)
 
 Pass `--admin-port 8081` (or `AORG_ADMIN_PORT=8081`) in production so Kestrel listens on two ports:
-- **`:8080` (public data plane):** accepts only `/healthz`, `/v1/ingress/{target}/{msgType}`, `/ingress/{target}/{msgType}`, `GET /v1/inbox/rcpt_…` and `GET /v1/orgs/{orgId}/inbox/rcpt_…` (receipt reads), `/v1/role-tasks/{id}/respond`, `/v1/role-tasks/callback`, and the `/v1/orgs/{orgId}/` forms of ingress, respond, and callback. Every other path returns `404 Not Found` on `:8080` **only when `--admin-port` is set**. The check is deny-by-default and runs on the normalized path (case-insensitive, empty `//` segments and a trailing `/` ignored), so `/v1/flights/` or `//ring` are refused like `/v1/flights` and `/ring`. Without `--admin-port`, those routes stay on `:8080` and return 401 until the caller sends the admin key. A browser `Accept: text/html` request to `/` or `/ui` is redirected to `/ui/login`. `POST /ui/login` checks the admin API key and sets `aorg_admin_session`, an HttpOnly, SameSite=Lax cookie for 12 hours. The cookie is not marked Secure, because the Launch Stack ALB is HTTP. Clients that do not send `text/html` still receive 401 JSON. `GET /v1/state` is the actors of the replica that handled the request when the process is not in a cluster.
+- **`:8080` (public data plane):** accepts only `/healthz`, `/mcp` (when `[mcp_server]` is configured; section 9), `/v1/ingress/{target}/{msgType}`, `/ingress/{target}/{msgType}`, `GET /v1/inbox/rcpt_…` and `GET /v1/orgs/{orgId}/inbox/rcpt_…` (receipt reads), `/v1/role-tasks/{id}/respond`, `/v1/role-tasks/callback`, and the `/v1/orgs/{orgId}/` forms of ingress, respond, and callback. Every other path returns `404 Not Found` on `:8080` **only when `--admin-port` is set**. The check is deny-by-default and runs on the normalized path (case-insensitive, empty `//` segments and a trailing `/` ignored), so `/v1/flights/` or `//ring` are refused like `/v1/flights` and `/ring`. Without `--admin-port`, those routes stay on `:8080` and return 401 until the caller sends the admin key. A browser `Accept: text/html` request to `/` or `/ui` is redirected to `/ui/login`. `POST /ui/login` checks the admin API key and sets `aorg_admin_session`, an HttpOnly, SameSite=Lax cookie for 12 hours. The cookie is not marked Secure, because the Launch Stack ALB is HTTP. Clients that do not send `text/html` still receive 401 JSON. `GET /v1/state` is the actors of the replica that handled the request when the process is not in a cluster.
 - **`:8081` (private admin/cluster plane):** serves peer-to-peer Rendezvous forwarding (`OrgClusterRouter` automatically targets `AdminPort` when set), state/memory inspection, curation, and the optional Visualizer UI. Point your external LoadBalancer/Ingress only at `:8080`, and point your headless peer Service (`myorg-headless`) at `:8081`.
 
 ### Kubernetes `NetworkPolicy` and TLS termination
@@ -909,3 +911,131 @@ fuel = 50000               # instruction fuel ceiling (aborts infinite loops cle
 
 Each invocation runs in a fresh `Wasmtime.Store` with zero WASI/host imports and strict fuel metering. If the WASM export returns a value that violates the `.aorg` `ensures` clause, `OrgStepKernel` rolls back the actor turn and returns `422 ENSURES_VIOLATION` with zero side effects.
 
+
+---
+
+## 9. Verified workflows as MCP tools (`[mcp_server]`)
+
+`aorg-server` can expose chosen workflows of the org to existing agents (GitHub Copilot, Claude, VS Code, another AutoOrg org) as typed MCP tools. It is the inbound counterpart of `aorg mcp import` and `backend = "mcp"` tools, which let an org *call* MCP servers; nothing about those changes.
+
+Each tool is one external route that a `verify` block already declares as an `input` (`input Employee: ExpenseClaim -> ExpenseGateActor`). A tool call is a normal ingress request: it runs the spoof guard, the target check, route ACL preflight, durable inbox admission (dedup, lanes, retries), the actor's contracts, `ensures`, budgets and approvals exactly as `POST /v1/ingress/{target}/{msgType}` does. The client never chooses the sender, the target, the envelope id or the correlation id, and it gets no access to raw `.aorg` tools, other messages or role-task responses. Irreversible tools still run only in the originating actor's post-commit outbox.
+
+### Configure
+
+```toml
+[mcp_server]
+token = "${AORG_MCP_TOKEN}"      # Bearer credential for MCP clients (>= 16 chars, not reused from [server])
+# jwt_role = "aorg-mcp"          # or/also: accept a verified JWT ([server] oidc_* / jwt_*) carrying this role
+# allowed_origins = ["http://localhost:6274"]   # browser Origins allowed to call /mcp (default: none)
+wait_sec = 20                    # how long a call waits before answering with a receipt (0-300, default 20)
+# enabled = false                # keep the config but turn the endpoint off
+
+[mcp_server.tools.submit_expense_claim]   # MCP tool name: 1-64 of A-Z a-z 0-9 _ -
+target = "ExpenseGateActor"
+message = "ExpenseClaim"
+sender = "Employee"                       # fixed identity of every call through this tool
+title = "Submit expense claim"            # optional
+description = "Submit an employee expense claim."   # optional
+# destructive = false                     # MCP destructiveHint (default true)
+```
+
+Startup fails, and nothing is served, when:
+
+- a tool's `sender: message -> target` is not an `input` of any `verify` block, is refused by the ACL, names an internal role/actor/agent as sender, targets `External`, or uses a `File` message (use multipart HTTP ingress for files);
+- `[ingress] inbox = "off"` (MCP needs receipts and dedup);
+- neither `token` nor `jwt_role` is set and the server requires ingress signatures or read credentials, or any listener is not loopback;
+- `token` reuses `admin_api_key`, `ingress_hmac_secret`, `jwt_hmac_secret` or `role_task_hmac_secret`, or `jwt_role` is set without a JWT issuer.
+
+A `--watch` reload that removes a route also removes its tool. `[mcp_server]` is supported by the appliance (`--cluster none`, `rendezvous` and `orleans`); `--mode api` rejects it for now.
+
+### Protocol
+
+`POST /mcp` speaks MCP over stateless Streamable HTTP (protocol versions `2025-06-18`, `2025-03-26`, `2024-11-05`): `initialize`, `ping`, `tools/list` and `tools/call`, one JSON-RPC request per POST, answered with `application/json`. Notifications get `202`. There are no sessions and no server-to-client stream, so `GET`/`DELETE /mcp` return `405`. `/mcp` is on the public data plane (`:8080`) when `--admin-port` is set.
+
+| Situation | Answer |
+| :--- | :--- |
+| Missing or wrong credential (the admin key is not accepted) | HTTP `401`, `WWW-Authenticate: Bearer` |
+| `Origin` header not in `allowed_origins` | HTTP `403` |
+| Unsupported `MCP-Protocol-Version`, batch, malformed JSON-RPC | HTTP `400` |
+| Body over 1 MiB / not `application/json` | HTTP `413` / `415` |
+| Unknown tool, non-object `arguments` | JSON-RPC `-32602` |
+| Unknown method | JSON-RPC `-32601` |
+| Arguments that do not match the message schema | Tool result, `isError: true`, `code: "invalid_arguments"` |
+
+`tools/list` returns every configured tool with the message's JSON Schema as `inputSchema` (the same schema as `Msg_<Name>` in `/openapi.json`, plus an optional `idempotency_key`), and the built-in `autoorg_workflow_status` tool.
+
+Every tool result carries `structuredContent` (and the same JSON as text):
+
+| `status` | Meaning |
+| :--- | :--- |
+| `completed` | The entry finished; `outputs` lists the `emit … -> External` messages of its correlation |
+| `awaiting_approval` | The turn committed and the workflow is parked on a role task; `pending_approvals` lists `role`, `task`, `requested_at`, `expires_at`. Only that role can answer, through the usual role-task endpoints |
+| `pending` | Admitted but not finished within `wait_sec` |
+| `failed` | Ended `failed`/`dead`/`cancelled` (ACL, contract, `ensures`, budget, internal error); `isError: true` with `code` and `error` |
+| `rejected` | Refused before admission (`lane_full`, `scope_full`, `idempotency_conflict`, `invalid_payload`, …); `isError: true`, `retry_after_sec` when the inbox gave one |
+
+Admitted calls also return `receipt_id` and `correlation_id`; `pending` and `awaiting_approval` add a `next` hint. Call `autoorg_workflow_status` with `{ "receipt_id": "...", "wait_sec": 10 }` to follow the workflow until it completes; it reports outputs emitted after the approval too. The status tool only knows receipts of calls made through `/mcp` on routes it still exposes; any other receipt reads as `unknown_receipt`.
+
+Retries: send the same `idempotency_key` argument (or an `Idempotency-Key` header, which AutoOrg's own MCP tool adapter sends for every effect) with the same arguments to get the same receipt; the work is applied once. Keys are scoped to the tool and the authenticated caller. Without a key every call is a new envelope.
+
+### End-to-end example
+
+`examples/learning-curve/aorg.mcp.toml` exposes Level 02's verified expense route:
+
+```bash
+aorg-server --spec examples/learning-curve/02-human-gate.aorg \
+  --bindings examples/learning-curve/aorg.mcp.toml --mock-tools
+
+curl -sS http://127.0.0.1:8080/mcp -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"submit_expense_claim","arguments":{"claim_id":"C-9","amount_usd":300}}}'
+# -> result.structuredContent: { "status": "awaiting_approval", "receipt_id": "rcpt_…",
+#      "pending_approvals": [{ "role": "FinanceLead", "task": "ApproveExpense", … }], "outputs": [], "next": "Call autoorg_workflow_status …" }
+
+# FinanceLead approves through the approval inbox (UI, signed respond, or JWT), never through MCP:
+curl -sS http://127.0.0.1:8080/v1/role-tasks/pending
+curl -sS -X POST http://127.0.0.1:8080/v1/role-tasks/<taskId>/respond -H 'Content-Type: application/json' \
+  -d '{"response":{"approved":true},"principal":"cfo@corp"}'
+
+curl -sS http://127.0.0.1:8080/mcp -H 'Content-Type: application/json' \
+  -d '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"autoorg_workflow_status","arguments":{"receipt_id":"rcpt_…"}}}'
+# -> { "status": "completed", "outputs": [{ "sender": "ExpenseGateActor", "msgType": "ExpensePaid", "payload": { "claim_id": "C-9", "amount_usd": 300 } }] }
+```
+
+A claim of $50 or less answers `completed` with the `ExpensePaid` output in the same call.
+
+### Client setup
+
+VS Code / GitHub Copilot (`.vscode/mcp.json`):
+
+```json
+{
+  "inputs": [{ "id": "aorg-token", "type": "promptString", "description": "aorg-server MCP token", "password": true }],
+  "servers": {
+    "expenses": {
+      "type": "http",
+      "url": "https://expenses.example.com/mcp",
+      "headers": { "Authorization": "Bearer ${input:aorg-token}" }
+    }
+  }
+}
+```
+
+Claude Code: `claude mcp add --transport http expenses https://expenses.example.com/mcp --header "Authorization: Bearer $AORG_MCP_TOKEN"`.
+
+Another AutoOrg org: declare the binding, then let `aorg mcp import` generate the `.aorg` tool declaration from `tools/list` (see [CLI](/cli)):
+
+```toml
+[tools.Expenses]
+backend = "mcp"
+transport = "http"
+url = "https://expenses.example.com/mcp"
+header.Authorization = "Bearer ${AORG_MCP_TOKEN}"
+```
+
+```bash
+aorg mcp import --bindings aorg.prod.toml --tool Expenses -o expenses.aorg
+```
+
+Because the exposed tools carry `destructiveHint`, they are imported as an irreversible tool, so the calling org only invokes them from its post-commit outbox. Its effect idempotency key travels as `Idempotency-Key`, so a retried call is applied once.
+
+Put TLS in front of `/mcp` as for ingress (section 6). Leave `allowed_origins` empty unless a browser-based client needs it.
