@@ -2339,21 +2339,18 @@ class CloudSandboxProvider:
                     if snapshot_on_idle and not snapshotted:
                         if is_k8s and self._file_store is not None:
                             try:
-                                if active_sbx is not None:
-                                    latest_lease = active_sbx.snapshot()
+                                reaped_lease, claim_missing = self._snapshot_k8s_from_lease(lease)
+                                if claim_missing:
+                                    snapshotted = False
+                                else:
+                                    assert reaped_lease is not None
+                                    latest_lease = reaped_lease
                                     snapshotted = bool(latest_lease.workspace_archive_file_id)
                                     if not snapshotted:
                                         continue
-                                else:
-                                    reaped_lease, claim_missing = self._snapshot_k8s_from_lease(lease)
-                                    if claim_missing:
-                                        snapshotted = False
-                                    else:
-                                        assert reaped_lease is not None
-                                        latest_lease = reaped_lease
-                                        snapshotted = bool(latest_lease.workspace_archive_file_id)
-                                        if not snapshotted:
-                                            continue
+                                    if active_sbx is not None:
+                                        active_sbx.current_lease = latest_lease
+                                        active_sbx._last_exec_ts = None
                             except Exception as exc:
                                 self._record_audit(
                                     "lifecycle",

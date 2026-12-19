@@ -1262,6 +1262,23 @@ def test_k8s_agent_sandbox_router_explicit_creation_exec404_stale_handle_and_act
             reacquired_tl = tl_r2.lease_store.load("ThreadlessBot", "env-42")
             assert reacquired_tl is not None
             assert reacquired_tl.metadata.get("turnLockAgent") == "__agent_processed__:ThreadlessBot"
+
+            # 13. Local-handle idle reap with snapshot_on_idle must NOT deadlock on non-reentrant _LockingThreadStore
+            _, local_lease, _, _ = r1.acquire("K8sCoder", "t-local-nonreentrant", "k8s-ok", ok_profile)
+            local_lease.last_active_utc = old_iso
+            r1.lease_store.save(local_lease)
+            local_reap_out: list[int] = []
+            local_reap_done = threading.Event()
+
+            def _run_local_reap() -> None:
+                local_reap_out.append(r1.reap_idle())
+                local_reap_done.set()
+
+            lrt = threading.Thread(target=_run_local_reap, daemon=True)
+            lrt.start()
+            assert local_reap_done.wait(timeout=5.0), "Local-handle reap_idle deadlocked on non-reentrant distributed lock"
+            assert local_reap_out == [1]
+            assert r1.lease_store.load("K8sCoder", "t-local-nonreentrant").state == "archived"
         finally:
             tl_r1.close()
             tl_r2.close()

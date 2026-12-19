@@ -1283,11 +1283,41 @@ public sealed class DirectSandboxApiTests
             Assert.NotNull(afterRace);
             Assert.Equal("archived", afterRace!.State);
             Assert.Equal("arch-123", afterRace.WorkspaceArchiveFileId);
+
+            // 9. Local-handle idle reap with snapshot_on_idle must NOT deadlock on a non-reentrant distributed thread lock
+            var nonReentrantThreads = new NonReentrantLockThreadStore();
+            await using var lockedMgr = AgentSandboxManager.TryCreate(binding, Path.GetTempPath(), nonReentrantThreads, sharedFiles, "r-locked")!;
+            var localAcq = await lockedMgr.AcquireAsync("K8sCoder", "t-local-nonreentrant", okProfile);
+            await lockedMgr.LeaseStore.SaveAsync(localAcq.Lease with { LastActiveUtc = oldTime });
+            using var reapTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            Assert.Equal(1, await lockedMgr.ReapIdleAsync(reapTimeout.Token));
+            Assert.Equal("archived", (await lockedMgr.LeaseStore.LoadAsync("K8sCoder", "t-local-nonreentrant"))!.State);
         }
         finally
         {
             await app.StopAsync();
             await app.DisposeAsync();
+        }
+    }
+
+    private sealed class NonReentrantLockThreadStore : IAgentThreadStore
+    {
+        private readonly InMemoryAgentThreadStore _inner = new();
+        private readonly ConcurrentDictionary<string, SemaphoreSlim> _locks = new(StringComparer.Ordinal);
+        public string BackendDescription => "non_reentrant_in_memory";
+        public Task<JsonElement?> LoadAsync(string agentName, string threadKey, CancellationToken ct = default) => _inner.LoadAsync(agentName, threadKey, ct);
+        public Task SaveAsync(string agentName, string threadKey, JsonElement serializedSession, CancellationToken ct = default) => _inner.SaveAsync(agentName, threadKey, serializedSession, ct);
+        public Task DeleteAsync(string agentName, string threadKey, CancellationToken ct = default) => _inner.DeleteAsync(agentName, threadKey, ct);
+        public IReadOnlyList<string> ListThreadKeys(string agentName) => _inner.ListThreadKeys(agentName);
+        public async Task<IAsyncDisposable> AcquireDistributedLockAsync(string agentName, string threadKey, CancellationToken ct = default)
+        {
+            var sem = _locks.GetOrAdd($"{agentName}::{threadKey}", _ => new SemaphoreSlim(1, 1));
+            await sem.WaitAsync(ct).ConfigureAwait(false);
+            return new SemRelease(sem);
+        }
+        private sealed class SemRelease(SemaphoreSlim sem) : IAsyncDisposable
+        {
+            public ValueTask DisposeAsync() { sem.Release(); return ValueTask.CompletedTask; }
         }
     }
 

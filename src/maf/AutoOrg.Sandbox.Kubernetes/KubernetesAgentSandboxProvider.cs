@@ -889,27 +889,19 @@ public sealed class KubernetesAgentSandboxProvider : IAgentSandboxProvider
                 {
                     try
                     {
-                        if (activeSbx is not null)
+                        var (reapedLease, claimMissing) = await SnapshotFromLeaseAsync(lease, ct).ConfigureAwait(false);
+                        if (claimMissing)
                         {
-                            latestLease = await activeSbx.SnapshotAsync(ct).ConfigureAwait(false);
-                            snapshotted = !string.IsNullOrWhiteSpace(latestLease.WorkspaceArchiveFileId);
-                            if (!snapshotted)
-                                continue;
+                            snapshotted = false;
                         }
                         else
                         {
-                            var (reapedLease, claimMissing) = await SnapshotFromLeaseAsync(lease, ct).ConfigureAwait(false);
-                            if (claimMissing)
-                            {
-                                snapshotted = false;
-                            }
-                            else
-                            {
-                                latestLease = reapedLease!;
-                                snapshotted = !string.IsNullOrWhiteSpace(latestLease.WorkspaceArchiveFileId);
-                                if (!snapshotted)
-                                    continue;
-                            }
+                            latestLease = reapedLease!;
+                            snapshotted = !string.IsNullOrWhiteSpace(latestLease.WorkspaceArchiveFileId);
+                            if (!snapshotted)
+                                continue;
+                            activeSbx?.UpdateLease(latestLease);
+                            activeSbx?.ResetLastExecUtc();
                         }
                     }
                     catch (Exception ex) when (ex is not OperationCanceledException)
