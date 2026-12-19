@@ -302,21 +302,40 @@ public sealed class ValueDomains
         if (_flowNums.TryGetValue(root, out var fnums))
             foreach (var c in fnums)
                 if (c > tunable.MinVal && c < tunable.MaxVal) pts.Add(c);
+        var qualified = new SortedSet<double>();
         foreach (var msg in _spec.Messages)
         {
             foreach (var f in msg.Fields)
             {
                 if (f.TypeName is not ("Int" or "Int64" or "Float" or "Double" or "Decimal")) continue;
                 if (Find($"msg:{msg.Name}.{f.Name}") != root) continue;
-                foreach (var u in Concat(Concat(UserBound(f.Name), UserBound(f.TypeName)), UserBound(QualifiedBound(msg.Name, f.Name))))
+                void Cut(IReadOnlyList<object>? bound, SortedSet<double> into)
                 {
-                    if (!ExprEvaluator.IsNumeric(u)) continue;
-                    var d = ExprEvaluator.ToDouble(u);
-                    if (d > tunable.MinVal && d < tunable.MaxVal) pts.Add(d);
+                    foreach (var u in bound ?? [])
+                    {
+                        if (!ExprEvaluator.IsNumeric(u)) continue;
+                        var d = ExprEvaluator.ToDouble(u);
+                        if (d > tunable.MinVal && d < tunable.MaxVal) into.Add(d);
+                    }
                 }
+                Cut(UserBound(f.Name), pts);
+                Cut(UserBound(f.TypeName), pts);
+                Cut(UserBound(QualifiedBound(msg.Name, f.Name)), qualified);
             }
         }
 
+        // `Msg.field` bounds (and so `--refine-domains`) only add cuts: keep every representative of the domain without them.
+        var reps = TunableRepresentatives(root, tunable, thresholds, pts);
+        if (!qualified.IsSubsetOf(pts))
+            reps.UnionWith(TunableRepresentatives(root, tunable, thresholds, new SortedSet<double>(pts.Union(qualified))));
+
+        var result = reps.ToList();
+        Record(key, result.Cast<object>().ToList());
+        return result;
+    }
+
+    private SortedSet<double> TunableRepresentatives(string root, TunableExpr tunable, SortedSet<double> thresholds, SortedSet<double> pts)
+    {
         var p = pts.ToList();
         var reps = new SortedSet<double>(pts);
         for (int i = 0; i + 1 < p.Count; i++)
@@ -327,10 +346,7 @@ public sealed class ValueDomains
         reps.Add(tunable.DefaultVal);
         if (_equality.Contains(root) && tunable.MinVal <= tunable.MaxVal)
             NumericPartition.Complete(reps, thresholds.Union(pts), true, tunable.MinVal, tunable.MaxVal);
-
-        var result = reps.ToList();
-        Record(key, result.Cast<object>().ToList());
-        return result;
+        return reps;
     }
 
     private IReadOnlyList<object>? ExplicitActorKeyBound(FieldDecl f, string? targetActor)
@@ -556,7 +572,13 @@ public sealed class ValueDomains
         }
     }
 
-    public static string FormatValue(object v) => v is IFormattable f ? f.ToString(null, CultureInfo.InvariantCulture) : v.ToString() ?? "";
+    /// <summary>A value as `.aorg` bound syntax (doubles without exponents, which the tokenizer does not accept).</summary>
+    public static string FormatValue(object v) => v switch
+    {
+        double d when double.IsFinite(d) => Induction.AorgExprPrinter.FormatDouble(d),
+        IFormattable f => f.ToString(null, CultureInfo.InvariantCulture),
+        _ => v.ToString() ?? ""
+    };
 
     private IReadOnlyList<object> Strings(string key, IReadOnlyList<object> user, string otherValue)
     {

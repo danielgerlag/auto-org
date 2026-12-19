@@ -112,9 +112,11 @@ public static class ProofReferenceBinder
             }
             foreach (var name in verify.Bounds.Keys.Where(k => k.Contains('.')))
             {
-                var parts = name.Split('.', 2);
-                bool known = spec.Messages.Any(m => m.Name == parts[0] && m.Fields.Any(f => f.Name == parts[1]))
-                    || spec.RoleTaskDecls.Any(rt => rt.Name == parts[0] && rt.ResponseFields.Any(f => f.Name == parts[1]));
+                // Field names have no dots; message names can (library aliases such as `lib.Order`).
+                int dot = name.LastIndexOf('.');
+                var (owner, field) = (name[..dot], name[(dot + 1)..]);
+                bool known = spec.Messages.Any(m => m.Name == owner && m.Fields.Any(f => f.Name == field))
+                    || spec.RoleTaskDecls.Any(rt => rt.Name == owner && rt.ResponseFields.Any(f => f.Name == field));
                 if (!known)
                     errors.Add(new Site(verify, verify.Name, $"verify '{verify.Name}'")
                         .Error($"bound '{name}' names no declared message or role_task response field."));

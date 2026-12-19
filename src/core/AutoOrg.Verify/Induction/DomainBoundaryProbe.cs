@@ -269,7 +269,7 @@ public static partial class InductiveInvariantProver
     /// <summary>
     /// Which payload fields can matter for a comparison, so a boundary model's don't-care fields (arbitrary solver
     /// values) are not harvested. Per handler, a syntactic dataflow records which payload fields and state fields each
-    /// local and state write depends on; a comparison depends on the fields it mentions in its own turn, and on the payload
+    /// local (at each program point) and state write depends on; a comparison depends on the fields it mentions in its own turn, and on the payload
     /// fields earlier turns wrote into the (transitively) mentioned state fields. Anything unresolved counts as relevant.
     /// </summary>
     private sealed class ProbeRelevance
@@ -288,11 +288,12 @@ public static partial class InductiveInvariantProver
             }
         }
 
+        // Deps stored in a locals map are never mutated, so snapshots can share them.
         private sealed class Flow
         {
-            public Dictionary<string, Deps> Locals { get; } = new(StringComparer.Ordinal);
             public Dictionary<string, Deps> Writes { get; } = new(StringComparer.Ordinal);
-            public HashSet<Expr> Exprs { get; } = new(ReferenceEqualityComparer.Instance);
+            /// <summary>Every expression of the handler body, with the locals in scope where it is evaluated.</summary>
+            public Dictionary<Expr, Dictionary<string, Deps>> LocalsAt { get; } = new(ReferenceEqualityComparer.Instance);
             public List<LetDecideStmt> Decides { get; } = [];
         }
 
@@ -315,7 +316,7 @@ public static partial class InductiveInvariantProver
             foreach (var h in actor.Handlers)
             {
                 var flow = new Flow();
-                Stmts(h.Body, h, flow);
+                Stmts(h.Body, h, flow, new Dictionary<string, Deps>(StringComparer.Ordinal));
                 _flows[h] = flow;
             }
         }
@@ -325,7 +326,7 @@ public static partial class InductiveInvariantProver
         {
             Deps deps;
             if (handler is null) deps = Mentions(comparison, null, null, quantVar);
-            else if (_flows[handler].Exprs.Contains(comparison)) deps = Mentions(comparison, _flows[handler], handler.ParamName, null);
+            else if (_flows[handler].LocalsAt.TryGetValue(comparison, out var locals)) deps = Mentions(comparison, locals, handler.ParamName, null);
             else if (DecisionDeps(_flows[handler], handler, comparison) is { } viaDecision) deps = viaDecision;
             else
             {
@@ -363,20 +364,24 @@ public static partial class InductiveInvariantProver
             foreach (var call in calls)
                 for (int i = 0; i < decision.Params.Count && i < call.Args.Count; i++)
                     if (mentioned.Contains(decision.Params[i].Name))
-                        deps.Merge(Mentions(call.Args[i], flow, h.ParamName, null));
+                        deps.Merge(Mentions(call.Args[i], flow.LocalsAt[call.Args[i]], h.ParamName, null));
             return deps;
         }
 
-        private void Stmts(IReadOnlyList<ActorStmt> stmts, ActorHandler h, Flow flow)
+        /// <summary>Walks statements in order; returns the locals after them. Branches join by union (either may run).</summary>
+        private Dictionary<string, Deps> Stmts(IReadOnlyList<ActorStmt> stmts, ActorHandler h, Flow flow, Dictionary<string, Deps> locals)
         {
             foreach (var stmt in stmts)
             {
-                foreach (var e in TopExprs(stmt)) Collect(e, flow.Exprs);
+                var here = new Dictionary<string, Deps>(locals, StringComparer.Ordinal);
+                var exprs = new HashSet<Expr>(ReferenceEqualityComparer.Instance);
+                foreach (var e in TopExprs(stmt)) Collect(e, exprs);
+                foreach (var e in exprs) flow.LocalsAt[e] = here;
                 switch (stmt)
                 {
                     case AssignStmt a:
                     {
-                        var d = Mentions(a.Value, flow, h.ParamName, null);
+                        var d = Mentions(a.Value, here, h.ParamName, null);
                         if (_state.Contains(a.TargetField))
                         {
                             if (!flow.Writes.TryGetValue(a.TargetField, out var w)) flow.Writes[a.TargetField] = w = new Deps();
@@ -384,28 +389,42 @@ public static partial class InductiveInvariantProver
                             if (!_stateFromState.TryGetValue(a.TargetField, out var from)) _stateFromState[a.TargetField] = from = new(StringComparer.Ordinal);
                             from.UnionWith(d.State);
                         }
-                        else flow.Locals[a.TargetField] = d;
+                        else locals[a.TargetField] = d;
                         break;
                     }
-                    case LetJudgeStmt j: flow.Locals[j.VarName] = Union(j.Args, flow, h); break;
+                    case LetJudgeStmt j: locals[j.VarName] = Union(j.Args, here, h); break;
                     case LetDecideStmt d:
-                        flow.Locals[d.VarName] = Union(d.Args, flow, h);
+                        locals[d.VarName] = Union(d.Args, here, h);
                         flow.Decides.Add(d);
                         break;
-                    case LetExternStmt x: flow.Locals[x.VarName] = Union(x.Args, flow, h); break;
-                    case LetCallStmt { VarName: { } name } c: flow.Locals[name] = Union(c.Args, flow, h); break;
+                    case LetExternStmt x: locals[x.VarName] = Union(x.Args, here, h); break;
+                    case LetCallStmt { VarName: { } name } c: locals[name] = Union(c.Args, here, h); break;
                     case IfStmt i:
-                        Stmts(i.ThenBranch, h, flow);
-                        Stmts(i.ElseBranch, h, flow);
+                    {
+                        var then = Stmts(i.ThenBranch, h, flow, new Dictionary<string, Deps>(locals, StringComparer.Ordinal));
+                        var other = Stmts(i.ElseBranch, h, flow, new Dictionary<string, Deps>(locals, StringComparer.Ordinal));
+                        locals = new Dictionary<string, Deps>(StringComparer.Ordinal);
+                        foreach (var name in then.Keys.Union(other.Keys))
+                        {
+                            var a = then.GetValueOrDefault(name);
+                            var b = other.GetValueOrDefault(name);
+                            if (ReferenceEquals(a, b)) { locals[name] = a!; continue; }
+                            var joined = new Deps();
+                            if (a is not null) joined.Merge(a);
+                            if (b is not null) joined.Merge(b);
+                            locals[name] = joined;
+                        }
                         break;
+                    }
                 }
             }
+            return locals;
         }
 
-        private Deps Union(IEnumerable<Expr> args, Flow flow, ActorHandler h)
+        private Deps Union(IEnumerable<Expr> args, Dictionary<string, Deps> locals, ActorHandler h)
         {
             var d = new Deps();
-            foreach (var a in args) d.Merge(Mentions(a, flow, h.ParamName, null));
+            foreach (var a in args) d.Merge(Mentions(a, locals, h.ParamName, null));
             return d;
         }
 
@@ -442,7 +461,7 @@ public static partial class InductiveInvariantProver
             _ => []
         };
 
-        private Deps Mentions(Expr e, Flow? flow, string? param, string? quantVar)
+        private Deps Mentions(Expr e, Dictionary<string, Deps>? locals, string? param, string? quantVar)
         {
             var d = new Deps();
             void Walk(Expr x)
@@ -450,7 +469,7 @@ public static partial class InductiveInvariantProver
                 switch (x)
                 {
                     case IdentExpr id:
-                        if (flow?.Locals.TryGetValue(id.Name, out var local) == true) d.Merge(local);
+                        if (locals?.TryGetValue(id.Name, out var local) == true) d.Merge(local);
                         else if (quantVar is null && _state.Contains(id.Name)) d.State.Add(id.Name);
                         else if (id.Name == param) d.AllPayload = true;
                         break;

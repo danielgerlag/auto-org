@@ -175,6 +175,100 @@ public sealed class DomainRefinementTests
         Assert.False(bounds.Bounds.ContainsKey("Withdraw.amount"));
     }
 
+    [Fact]
+    public void QualifiedBound_SplitsAtTheLastDotForAliasedMessages()
+    {
+        var spec = AorgParser.Parse(Ledger);
+        var aliased = spec with
+        {
+            Messages = spec.Messages.Select(m => m.Name == "Deposit" ? m with { Name = "lib.Deposit" } : m).ToList(),
+            Verifications = [spec.Verifications[0] with
+            {
+                Bounds = new Dictionary<string, IReadOnlyList<object>>(spec.Verifications[0].Bounds) { ["lib.Deposit.amount"] = [5] }
+            }]
+        };
+        Assert.DoesNotContain(ProofReferenceBinder.Analyze(aliased), e => e.ToString().Contains("lib.Deposit.amount", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void QualifiedBound_OnlyAddsTunableRepresentatives()
+    {
+        const string source = """
+            org Tuned version "1.0.0" {
+              msg Pay(id: Id, amount: Int)
+              decision Big(a: Int) -> Bool by table(first) {
+                when a > tunable(50, 0..100) => true
+                when true => false
+              }
+              actor Payer keyed_by(id: Id) {
+                state { hit: Bool = false }
+                on p: Pay from Client {
+                  require p.amount != 40
+                  let big = decide Big(p.amount)
+                  if big == true { hit = true }
+                }
+              }
+              verify V {
+                BOUNDS
+                world_emit Client : Pay -> Payer
+                invariant Ok: always forall x in Payer: x.hit || !x.hit
+              }
+            }
+            """;
+        IReadOnlyList<double> Tunable(string bounds)
+        {
+            var spec = AorgParser.Parse(source.Replace("BOUNDS", bounds));
+            var verify = spec.Verifications[0];
+            var tunable = ExprEvaluator.TunablesInEvaluationOrder(spec.Decisions[0].Rows[0].Condition).Single();
+            return ValueDomains.For(spec, verify).TunableDomain("Big", 0, tunable);
+        }
+        var derived = Tunable("");
+        var refined = Tunable("bounds { Pay.amount: {10} }");
+        Assert.Contains(10.0, refined);
+        Assert.All(derived, v => Assert.Contains(v, refined));
+    }
+
+    [Fact]
+    public void FormatValue_WritesBoundSyntaxWithoutExponents()
+    {
+        Assert.Equal("0.00001", ValueDomains.FormatValue(1e-5));
+        Assert.Equal("-2.5", ValueDomains.FormatValue(-2.5));
+        Assert.Equal("7", ValueDomains.FormatValue(7));
+    }
+
+    [Fact]
+    public void Certify_KeepsTheDerivedDomainsWhenTheRefinementExceedsMaxStates()
+    {
+        var baseline = OrgModelChecker.Verify(AorgParser.Parse(Ledger), AorgParser.Parse(Ledger).Verifications[0]);
+        var spec = AorgParser.Parse(Ledger.Replace("MaxWorldInputsPerKey: {2}", $"MaxWorldInputsPerKey: {{2}} MaxStates: {{{baseline.ExploredStates + 1}}}"));
+        Assert.True(OrgModelChecker.Verify(spec, spec.Verifications[0]).Passed);
+
+        var result = ProofCertifier.Certify(spec, refineDomains: _ => Manual("Withdraw.amount", 1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 12, 13));
+
+        Assert.True(result.Passed, string.Join("; ", result.Failures));
+        Assert.Empty(result.AppliedRefinements);
+        Assert.Null(Assert.Single(result.Certificate!.Bounds).RefinedBounds);
+    }
+
+    [SmtSolverFact]
+    public void Harvest_UsesTheLocalBindingAtTheComparison()
+    {
+        var spec = AorgParser.Parse(Ledger.Replace("""
+                  require w.amount > 0 && w.amount <= balance
+                  balance = balance - w.amount
+            """, """
+                  x = w.amount
+                  require x > 0 && x <= balance
+                  balance = balance - x
+                  x = w.memo_count
+            """));
+        var harvest = InductiveInvariantProver.HarvestDomainValues(spec, new DomainHarvestOptions { Solver = SmtSolverFactAttribute.Info });
+
+        Assert.Contains(harvest.Values, v => v.Origin == "msg:Withdraw.amount" && Equals(v.Value, 100)
+            && v.Source.Contains("`x <= balance`", StringComparison.Ordinal));
+        Assert.DoesNotContain(harvest.Values, v => v.Origin == "msg:Withdraw.memo_count");
+    }
+
     [SmtSolverFact]
     public void Harvest_FindsTheJointBoundaryAndSkipsDontCareFields()
     {

@@ -491,10 +491,15 @@ public static class AorgCliRunner
                     foreach (var (actor, count) in ak.OrderBy(kv => kv.Key, StringComparer.Ordinal))
                         stdout.WriteLine($"  {t.Dim("[KEYS]")}   {actor} = {count}");
             }
-            if (refineDomains && assured is not null && refinements.TryGetValue(v, out var certified))
+            if (refineDomains && assured is not null)
             {
-                PrintRefinement(stdout, t, v, certified);
-                checkedVerify = certified.Apply(v);
+                if (assured.AppliedRefinements.TryGetValue(v.Name, out var certified))
+                {
+                    PrintRefinement(stdout, t, v, certified);
+                    checkedVerify = certified.Apply(v);
+                }
+                else if (refinements.TryGetValue(v, out var planned) && !planned.IsEmpty)
+                    stdout.WriteLine($"  [{t.Warn("DOMAIN")}] {v.Name}: refined domains exceed the state budget; checked and certified the derived domains. Planned {planned.Describe()}.");
             }
             else if (refineDomains && rep.Passed)
             {
@@ -510,12 +515,10 @@ public static class AorgCliRunner
                     if (!outcome.Changed)
                         stdout.WriteLine(t.Dim($"  [DOMAIN] {v.Name}: refined domains reached no new branch, invariant boundary or verdict."));
                     // A larger state space that no longer fits MaxStates is reported above, not a failure of the spec.
-                    if (refined.FailureKind != "StateLimitExceeded")
-                    {
-                        // The other backends (and emitted TLA+) check the same refined abstraction.
-                        checkedVerify = outcome.Refined;
-                        if (!refined.Passed) rep = refined;
-                    }
+                    // The other backends (and emitted TLA+) check the same refined abstraction. A refined space that no
+                    // longer fits MaxStates is reported above and keeps the derived domains' verdict.
+                    checkedVerify = outcome.Refined;
+                    if (!refined.Passed && refined.FailureKind != "StateLimitExceeded") rep = refined;
                 }
             }
             if (emitTlaDir is not null)

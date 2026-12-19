@@ -13,6 +13,8 @@ public sealed record ProofCertificationResult(ProofCertificate? Certificate, IRe
     public InductionReport? FailedInduction { get; init; }
     public ProofCertificate? RejectedEvidence { get; init; }
     public MutationReport? Mutations { get; init; }
+    /// <summary>Domain refinements the BFS evidence actually used, by verify block (see <see cref="DomainRefiner"/>).</summary>
+    public IReadOnlyDictionary<string, DomainRefinement> AppliedRefinements { get; init; } = new Dictionary<string, DomainRefinement>();
 }
 
 /// <summary>
@@ -34,6 +36,15 @@ public static class ProofCertifier
     public static ProofCertificationResult Certify(OrgSpec spec, string backend = "bfs", string? emitDir = null,
         Action<string>? progress = null, InductionOptions? inductionOptions = null, bool failOnVacuity = false,
         Action<VerifyDecl, VerificationReport>? onModel = null, Func<VerifyDecl, DomainRefinement>? refineDomains = null)
+    {
+        var applied = new Dictionary<string, DomainRefinement>(StringComparer.Ordinal);
+        return CertifyCore(spec, backend, emitDir, progress, inductionOptions, failOnVacuity, onModel, refineDomains, applied)
+            with { AppliedRefinements = applied };
+    }
+
+    private static ProofCertificationResult CertifyCore(OrgSpec spec, string backend, string? emitDir, Action<string>? progress,
+        InductionOptions? inductionOptions, bool failOnVacuity, Action<VerifyDecl, VerificationReport>? onModel,
+        Func<VerifyDecl, DomainRefinement>? refineDomains, Dictionary<string, DomainRefinement> applied)
     {
         backend = backend.ToLowerInvariant();
         if (!Backends.Contains(backend))
@@ -106,6 +117,13 @@ public static class ProofCertifier
 
             progress?.Invoke($"Model checking {v.Name} (BFS)...");
             var rep = OrgModelChecker.Verify(spec, bounded, failOnVacuity: failOnVacuity);
+            if (refinement is not null && rep.FailureKind == "StateLimitExceeded")
+            {
+                // Refinement only adds representatives; when they no longer fit MaxStates, certify the derived domains.
+                refinement = null;
+                rep = OrgModelChecker.Verify(spec, v.BoundedPart(), failOnVacuity: failOnVacuity);
+            }
+            if (refinement is not null) applied[v.Name] = refinement;
             onModel?.Invoke(v, rep);
             truncated |= rep.FailureKind == "StateLimitExceeded";
             if (!rep.Passed)
