@@ -15,7 +15,7 @@ Download the archive for your platform (`linux-x64`, `linux-arm64`, `osx-arm64`,
 
 ```bash
 # macOS / Linux (set RID to osx-arm64, osx-x64, linux-x64, or linux-arm64)
-VERSION="v0.1.0-preview.4"
+VERSION="v0.1.0-preview.10"
 RID="osx-arm64"
 mkdir -p ~/.local/bin
 curl -fsSL "https://github.com/danielgerlag/auto-org/releases/download/${VERSION}/aorg-${RID}.tar.gz" \
@@ -27,7 +27,7 @@ chmod +x ~/.local/bin/aorg
 
 ```powershell
 # Windows (PowerShell, win-x64)
-$Version = "v0.1.0-preview.4"
+$Version = "v0.1.0-preview.10"
 New-Item -ItemType Directory -Force "$HOME\.local\bin" | Out-Null
 Invoke-WebRequest "https://github.com/danielgerlag/auto-org/releases/download/$Version/aorg-win-x64.zip" -OutFile aorg.zip
 Expand-Archive aorg.zip -DestinationPath "$HOME\.local\bin" -Force
@@ -42,6 +42,8 @@ dotnet tool install -g AutoOrg.Cli --prerelease
 ```
 
 Or run from source with `dotnet run --project src/core/AutoOrg.Cli -- <command>`.
+
+A release reads the `.aorg` grammar of its own tag, and the examples on `main` can use newer syntax. Clone the examples at the tag that matches your `aorg --version` (for example `git clone --branch v0.1.0-preview.10 ...`), or run the CLI from source in a clone of `main`. See [Match the CLI to the examples](/installing#match-the-cli-to-the-examples).
 
 ### Commands
 

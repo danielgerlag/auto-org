@@ -13,6 +13,9 @@ hero:
     alt: auto-org verified organization topology
   actions:
     - theme: brand
+      text: Try it in your browser
+      link: '#try-it'
+    - theme: alt
       text: Install aorg
       link: /installing
     - theme: alt
@@ -26,7 +29,21 @@ hero:
       link: https://github.com/danielgerlag/auto-org
 ---
 
+<script setup>
+import refundDesk from '../examples/RefundPlayground/playground.trace.json'
+</script>
+
 <div class="home-showcase vp-doc">
+
+<div class="home-showcase-card">
+<span class="home-badge">Try it now · no install, no keys</span>
+
+## Break an approval gate and watch the verifier catch it {#try-it}
+
+An AI agent handles refund requests. It can be wrong or prompt-injected, so it may only *propose* a refund; a deterministic `RefundGate` actor decides whether money moves, and refunds over $1,000 need FinanceLead's approval. Send the agent a $10,000 request, then weaken the rule and run the verifier. It finds a concrete counterexample and points at the instruction that let it through. Repair the rule and the guarantee holds again.
+
+<VerificationPlayground :trace="refundDesk" source-base="https://github.com/danielgerlag/auto-org/blob/main" />
+</div>
 
 <div class="home-showcase-card">
 <span class="home-badge">Start here</span>
@@ -40,6 +57,8 @@ Choose the track that matches your machine. The first two need **no Azure accoun
 | **1. Verify & visualize rules offline** | `.NET 10 SDK` + git clone | `aorg verify examples/learning-curve/01-hello-actor.aorg` then `aorg viz examples/learning-curve/02-human-gate.aorg --mock-tools --port 5180` |
 | **2. Run a shipped Python bundle** | `Python 3.12+` + git clone (no `.NET` needed until you edit `.aorg`) | `pip install --pre autoorg-langgraph` then `python examples/ExternContractGate/langgraph/app.py` |
 | **3. Run live AI agents & judges** | Microsoft Foundry + `az login` + `.env` | `aorg viz examples/SimpleSupportDesk/desk.aorg --bindings examples/SimpleSupportDesk/bindings/aorg.dev.toml --mock-tools --port 5180` |
+
+In a clone of `main`, run `aorg` as `dotnet run --project src/core/AutoOrg.Cli --` so the CLI matches the examples' grammar; with an installed release, clone the matching tag instead ([details](/installing#match-the-cli-to-the-examples)).
 
 <div class="home-cta-row">
   <a class="home-cta-link" href="/installing">Install aorg →</a>

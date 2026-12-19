@@ -27,7 +27,7 @@ Each [GitHub Release](https://github.com/danielgerlag/auto-org/releases) publish
 
 ```bash
 # macOS / Linux (set RID to osx-arm64, osx-x64, linux-x64, or linux-arm64)
-VERSION="v0.1.0-preview.4"
+VERSION="v0.1.0-preview.10"
 RID="osx-arm64"
 mkdir -p ~/.local/bin
 curl -fsSL "https://github.com/danielgerlag/auto-org/releases/download/${VERSION}/aorg-${RID}.tar.gz" \
@@ -39,7 +39,7 @@ chmod +x ~/.local/bin/aorg
 
 ```powershell
 # Windows (PowerShell, win-x64)
-$Version = "v0.1.0-preview.4"
+$Version = "v0.1.0-preview.10"
 Invoke-WebRequest "https://github.com/danielgerlag/auto-org/releases/download/$Version/aorg-win-x64.zip" -OutFile aorg.zip
 Expand-Archive aorg.zip -DestinationPath "$HOME\.local\bin" -Force
 # Add $HOME\.local\bin to your PATH
@@ -63,6 +63,15 @@ Check your installation:
 aorg --version
 ```
 
+### Match the CLI to the examples
+
+Each release reads the `.aorg` grammar of its own tag, and the examples on `main` can use newer syntax than the latest release. Use one of these pairings:
+
+- **Installed release (any option above):** clone the examples at the same tag, for example `git clone --branch v0.1.0-preview.10 https://github.com/danielgerlag/auto-org.git` for `aorg` `0.1.0-preview.10`.
+- **Fresh clone of `main`:** run the CLI built from that clone, for example `dotnet run --project src/core/AutoOrg.Cli -- verify examples/learning-curve/01-hello-actor.aorg`, or use a `binaries-<rid>` artifact from the same commit's CI run.
+
+To try verification without installing anything, use the [interactive playground](/#try-it) on the home page.
+
 ---
 
 ## `aorg-server` (No-code HTTP server)
@@ -84,7 +93,7 @@ winget install AutonomousOrganization.AutoOrgServer
 **Standalone binary (no `.NET SDK` required):**
 
 ```bash
-VERSION="v0.1.0-preview.4"
+VERSION="v0.1.0-preview.10"
 RID="osx-arm64" # or osx-x64, linux-x64, linux-arm64
 mkdir -p ~/.local/bin
 curl -fsSL "https://github.com/danielgerlag/auto-org/releases/download/${VERSION}/aorg-server-${RID}.tar.gz" \

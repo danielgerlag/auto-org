@@ -208,6 +208,16 @@
   background: linear-gradient(180deg, rgba(15, 23, 42, 0.85) 0%, rgba(11, 17, 32, 0.92) 100%);
 }
 
+@media (max-width: 639px) {
+  .home-showcase {
+    padding: 0 12px 32px;
+  }
+
+  .home-showcase-card {
+    padding: 20px 14px;
+  }
+}
+
 .home-showcase-card h2 {
   margin-top: 0 !important;
   border-top: none !important;
