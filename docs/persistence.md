@@ -193,7 +193,19 @@ In both .NET (`IReminderStore.ClaimDueAsync` / `CompleteAsync` for `in_memory`, 
 | `json_dir` | Single-writer atomic SHA-256-suffixed files under `<path>/_reminders/` | Immediate in-process callback | `path` |
 | `postgres` | `FOR UPDATE SKIP LOCKED` + `pg_advisory_xact_lock` cold-boot DDL | Shared `LISTEN/NOTIFY autoorg_reminder_changed` fan-out | `connection_string` |
 | `azure_table` | ETag optimistic concurrency (`HTTP 412` retry) + OData `NextDueEpochMs le <ms>L` | Exact-deadline sleep + safety reconcile | `connection_string`, `reminders_table` (default `autoorgreminders`) |
-| `cosmos` | `_etag` optimistic concurrency (`412`) + `nextDueEpochMs` query | Exact-deadline sleep + safety reconcile | `connection_string`, `database`, `reminders_container` (default `reminders`) |
+| `cosmos` | `_etag` optimistic concurrency (`412`) + `nextDueEpochMs` query | Exact-deadline sleep + safety reconcile | `connection_string` or `endpoint` (+ optional `managed_identity_client_id`), `database`, `reminders_container` (default `autoorg-reminders`) |
+
+**Cosmos DB Entra ID / Managed Identity.** Both .NET (`AutoOrg.Persistence.Cosmos`) and Python (`autoorg-core[cosmos]` / `autoorg-langgraph[cosmos]`) support key-based `connection_string` as well as Microsoft Entra ID (`DefaultAzureCredential`) via `endpoint` (and optional `managed_identity_client_id` for user-assigned managed identities) across `[actors]`, `[threads]`, `[memories.*]` (`cosmos_kv`), reminders, and inbox:
+
+```toml
+[actors]
+backend = "cosmos"
+endpoint = "https://<account>.documents.azure.com:443/"
+# managed_identity_client_id = "${AZURE_CLIENT_ID}"   # optional, for user-assigned MI
+database = "autoorg"
+```
+
+When authenticating via `endpoint` against accounts with `disableLocalAuth: true`, pre-provision the database and containers (partition key `/pk`; enable TTL with `defaultTtl = -1` on the threads container) via ARM/Bicep/Terraform and assign the identity `Cosmos DB Built-in Data Contributor` (`00000000-0000-0000-0000-000000000002`); the backend binds directly to the containers without invoking control-plane `CreateDatabaseIfNotExists` / `CreateContainerIfNotExists`.
 
 ### Durable ingress inbox (`IInboxStore`)
 

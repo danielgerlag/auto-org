@@ -47,7 +47,7 @@ spec:
 apiVersion: extensions.agents.x-k8s.io/v1beta1
 kind: SandboxWarmPool
 metadata:
-  name: {{ .Values.sandboxes.templateName }}-pool
+  name: {{ .Values.sandboxes.warmPoolName | default .Values.sandboxes.templateName }}
   labels:
     app.kubernetes.io/managed-by: {{ .Release.Service }}
     app.kubernetes.io/instance: {{ .Release.Name }}
@@ -75,7 +75,7 @@ metadata:
   name: {{ .Release.Name }}-agent-sandbox-claimer
 subjects:
   - kind: ServiceAccount
-    name: {{ .Values.sandboxes.serviceAccountName | default "default" }}
+    name: {{ .Values.sandboxes.serviceAccountName | default (include "aorg.serviceAccountName" .) }}
 roleRef:
   kind: Role
   name: {{ .Release.Name }}-agent-sandbox-claimer
