@@ -9,7 +9,19 @@ Install the `aorg` CLI to verify and compile `.aorg` specs, `aorg-server` to run
 
 ## `aorg` CLI
 
-### Option A: Prebuilt standalone binary (no `.NET SDK` required)
+### Option A: Homebrew (macOS / Linux)
+
+```bash
+brew install autonomous-organization/tap/aorg
+```
+
+### Option B: winget (Windows)
+
+```powershell
+winget install AutonomousOrganization.AutoOrg
+```
+
+### Option C: Prebuilt standalone binary (no `.NET SDK` required)
 
 Each [GitHub Release](https://github.com/danielgerlag/auto-org/releases) publishes self-contained binaries for `linux-x64`, `linux-arm64`, `osx-arm64`, `osx-x64`, and `win-x64` alongside `SHA256SUMS.txt`.
 
@@ -35,7 +47,7 @@ Expand-Archive aorg.zip -DestinationPath "$HOME\.local\bin" -Force
 
 Verify downloads against `SHA256SUMS.txt` with `sha256sum -c SHA256SUMS.txt --ignore-missing` (or `shasum -a 256 -c` on macOS). Unpublished builds from `main` are available as `binaries-<rid>` artifacts on [GitHub Actions](https://github.com/danielgerlag/auto-org/actions/workflows/ci.yml).
 
-### Option B: `.NET 10` global tool (NuGet.org)
+### Option D: `.NET 10` global tool (NuGet.org)
 
 Requires the [`.NET 10 SDK`](https://dotnet.microsoft.com/download):
 
@@ -56,6 +68,18 @@ aorg --version
 ## `aorg-server` (No-code HTTP server)
 
 Install `aorg-server` to host `.aorg` specs or compiled `.orgir.json` bundles directly as an HTTP service with Mission Control.
+
+**Homebrew (macOS / Linux):**
+
+```bash
+brew install autonomous-organization/tap/aorg-server
+```
+
+**winget (Windows):**
+
+```powershell
+winget install AutonomousOrganization.AutoOrgServer
+```
 
 **Standalone binary (no `.NET SDK` required):**
 
