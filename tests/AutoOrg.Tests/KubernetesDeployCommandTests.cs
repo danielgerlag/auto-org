@@ -814,12 +814,15 @@ public class KubernetesDeployCommandTests
         Assert.Contains("sandboxTemplateRef:\n    name: aorg-agent-sandbox", zeroPool);
 
         // Negative warmPoolReplicas fails with an actionable template error.
-        var negEx = await Assert.ThrowsAsync<InvalidOperationException>(() =>
-            RenderAsync("t", "--set", "sandboxes.enabled=true", "--set", "sandboxes.warmPoolReplicas=-1"));
-        Assert.Contains("warmPoolReplicas must be >= 0", negEx.Message, StringComparison.Ordinal);
+        var (negCode, negOutput) = await RunHelmAsync(
+            "template", "t", ChartDir,
+            "--set", "sandboxes.enabled=true",
+            "--set", "sandboxes.warmPoolReplicas=-1");
+        Assert.NotEqual(0, negCode);
+        Assert.Contains("warmPoolReplicas must be >= 0", negOutput, StringComparison.Ordinal);
 
         // Example standalone manifest includes both SandboxTemplate and matching v1beta1 SandboxWarmPool.
-        var exampleManifest = File.ReadAllText(Path.Combine(RepoRoot, "examples", "GitHubSoftwareFactory", "k8s", "sandbox-template.yaml"));
+        var exampleManifest = File.ReadAllText(Path.Combine(RepoRoot, "examples", "GitHubSoftwareFactory", "k8s", "sandbox-template.yaml")).Replace("\r\n", "\n");
         Assert.Contains("kind: SandboxTemplate", exampleManifest);
         Assert.Contains("kind: SandboxWarmPool", exampleManifest);
         Assert.Contains("sandboxTemplateRef:\n    name: gh-builder-sandbox", exampleManifest);
