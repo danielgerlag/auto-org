@@ -141,7 +141,7 @@ public sealed class E2BSandboxProvider : IAgentSandboxProvider
 
         var (sandbox, lease, created) = await ProvisionSandboxAsync(
             agentName, threadKey, profile, network, profileHash, networkPolicyHash,
-            existingIsLive ? existing : null, needsCreate: !existingIsLive, targetSandbox: null, ct).ConfigureAwait(false);
+            existingIsLive ? existing : null, needsCreate: !existingIsLive, ct).ConfigureAwait(false);
 
         _active.AddOrUpdate(Key(agentName, threadKey), sandbox, (_, previous) =>
         {
@@ -198,15 +198,14 @@ public sealed class E2BSandboxProvider : IAgentSandboxProvider
                 ? CloudSandboxHelpers.ComputeNetworkPolicyHash(BackendName, requestedEgress, network.AllowOut, network.DenyOut)
                 : null;
 
-            var (_, newLease, created) = await ProvisionSandboxAsync(
+            var (provisional, newLease, created) = await ProvisionSandboxAsync(
                 sandbox.AgentName, sandbox.ThreadKey, profile, network, profileHash, networkPolicyHash,
                 existing: reconnectSnapshotted ? stored : null,
                 needsCreate: !reconnectSnapshotted,
-                targetSandbox: sandbox,
                 ct).ConfigureAwait(false);
 
+            sandbox.ApplyRecoveredState(provisional);
             _active[activeKey] = sandbox;
-            sandbox.AdvanceRecoveryGeneration();
             RecordAudit("lifecycle", sandbox.AgentName, sandbox.ThreadKey,
                 !created && reconnectSnapshotted
                     ? $"Reconnected paused E2B sandbox '{newLease.SandboxId}'."
@@ -227,7 +226,6 @@ public sealed class E2BSandboxProvider : IAgentSandboxProvider
         string? networkPolicyHash,
         SandboxLeaseRef? existing,
         bool needsCreate,
-        E2BSandbox? targetSandbox,
         CancellationToken ct)
     {
         var now = DateTimeOffset.UtcNow;
@@ -325,9 +323,7 @@ public sealed class E2BSandboxProvider : IAgentSandboxProvider
                 LastActiveUtc: now,
                 Metadata: metadata);
 
-            var sandbox = targetSandbox is not null
-                ? targetSandbox.ApplyRecoveredState(lease, hooks, accessToken, readOnlySet)
-                : new E2BSandbox(this, _ctx, profile, readOnlySet, lease, hooks, accessToken);
+            var sandbox = new E2BSandbox(this, _ctx, profile, readOnlySet, lease, hooks, accessToken);
 
             using (sandbox.SuppressRecovery())
             {
@@ -345,7 +341,7 @@ public sealed class E2BSandboxProvider : IAgentSandboxProvider
                         $"Detected stale E2B sandbox '{sandboxId}' during setup (HTTP {(int)staleEx.StatusCode}); provisioning replacement.");
                     return await ProvisionSandboxAsync(
                         agentName, threadKey, profile, network, profileHash, networkPolicyHash,
-                        existing: null, needsCreate: true, targetSandbox: targetSandbox, ct).ConfigureAwait(false);
+                        existing: null, needsCreate: true, ct).ConfigureAwait(false);
                 }
 
                 if (!string.IsNullOrWhiteSpace(hooks?.ProxyCaCertificatePem))
@@ -812,14 +808,6 @@ public sealed class E2BSandboxProvider : IAgentSandboxProvider
             }
         }
 
-        internal void AdvanceRecoveryGeneration()
-        {
-            lock (_activityLock)
-            {
-                _recoveryGeneration++;
-            }
-        }
-
         internal bool TryBeginReap()
         {
             lock (_activityLock)
@@ -877,21 +865,18 @@ public sealed class E2BSandboxProvider : IAgentSandboxProvider
 
         internal void UpdateLease(SandboxLeaseRef value) => _lease = value;
 
-        internal E2BSandbox ApplyRecoveredState(
-            SandboxLeaseRef newLease,
-            SandboxRuntimeHooks? newHooks,
-            string newAccessToken,
-            HashSet<string> newReadOnlySet)
+        internal void ApplyRecoveredState(E2BSandbox provisional)
         {
-            _lease = newLease;
-            _hooks = newHooks;
-            _accessToken = newAccessToken;
-            _readOnlySet = newReadOnlySet;
+            var transferredHooks = Interlocked.Exchange(ref provisional._hooks, null);
             lock (_activityLock)
             {
+                _lease = provisional._lease;
+                _hooks = transferredHooks;
+                _accessToken = provisional._accessToken;
+                _readOnlySet = provisional._readOnlySet;
                 _reaped = false;
+                _recoveryGeneration++;
             }
-            return this;
         }
 
         internal void RevokeHooks()

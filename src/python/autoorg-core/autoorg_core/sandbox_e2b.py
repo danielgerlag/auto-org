@@ -320,7 +320,6 @@ class E2BSandboxProvider:
             network_policy_hash,
             existing if existing_is_live else None,
             needs_create=not existing_is_live,
-            target_sandbox=None,
         )
         previous = self._active.get((agent_name, thread_key))
         if previous is not None and previous is not sandbox:
@@ -371,7 +370,7 @@ class E2BSandboxProvider:
                 else None
             )
 
-            _, new_lease, created = self._provision_sandbox(
+            provisional, new_lease, created = self._provision_sandbox(
                 sandbox.agent_name,
                 sandbox.thread_key,
                 sandbox.profile_name,
@@ -381,10 +380,9 @@ class E2BSandboxProvider:
                 network_policy_hash,
                 existing=stored if reconnect_snapshotted else None,
                 needs_create=not reconnect_snapshotted,
-                target_sandbox=sandbox,
             )
+            sandbox._apply_recovered_state(provisional)
             self._active[active_key] = sandbox
-            sandbox._advance_recovery_generation()
             self._record_audit(
                 "lifecycle",
                 sandbox.agent_name,
@@ -406,7 +404,6 @@ class E2BSandboxProvider:
         existing: SandboxLeaseRef | None,
         *,
         needs_create: bool,
-        target_sandbox: E2BSandbox | None,
     ) -> tuple[E2BSandbox, SandboxLeaseRef, bool]:
         created = needs_create or existing is None
         sandbox_id = (
@@ -512,10 +509,7 @@ class E2BSandboxProvider:
                 last_active_utc=now,
                 metadata=lease_meta,
             )
-            if target_sandbox is not None:
-                sandbox = target_sandbox._apply_recovered_state(lease, hooks, token, readonly_set)
-            else:
-                sandbox = E2BSandbox(self, profile_cfg, readonly_set, lease, hooks, token)
+            sandbox = E2BSandbox(self, profile_cfg, readonly_set, lease, hooks, token)
 
             with sandbox._suppress_recovery():
                 try:
@@ -548,7 +542,6 @@ class E2BSandboxProvider:
                         network_policy_hash,
                         existing=None,
                         needs_create=True,
-                        target_sandbox=target_sandbox,
                     )
 
                 if hooks is not None and hooks.proxy_ca_pem:
@@ -771,10 +764,6 @@ class E2BSandbox(_BaseRemoteSandbox):
         with self._activity_lock:
             return self._recovery_generation
 
-    def _advance_recovery_generation(self) -> None:
-        with self._activity_lock:
-            self._recovery_generation += 1
-
     def _try_begin_reap(self) -> bool:
         with self._activity_lock:
             if self._in_flight_execs > 0 or self._reaped:
@@ -794,22 +783,17 @@ class E2BSandbox(_BaseRemoteSandbox):
         finally:
             self._suppress_recovery_depth -= 1
 
-    def _apply_recovered_state(
-        self,
-        lease: SandboxLeaseRef,
-        hooks: SandboxRuntimeHooks | None,
-        access_token: str,
-        readonly_set: set[str],
-    ) -> E2BSandbox:
-        self.current_lease = lease
-        self.sandbox_id = lease.sandbox_id
-        self._hooks = hooks
-        self._hooks_attached_monotonic = time.monotonic()
-        self._access_token = access_token
-        self._readonly = readonly_set
+    def _apply_recovered_state(self, provisional: E2BSandbox) -> None:
         with self._activity_lock:
+            self.current_lease = provisional.current_lease
+            self.sandbox_id = provisional.sandbox_id
+            self._hooks = provisional._hooks
+            provisional._hooks = None
+            self._hooks_attached_monotonic = provisional._hooks_attached_monotonic
+            self._access_token = provisional._access_token
+            self._readonly = provisional._readonly
             self._reaped = False
-        return self
+            self._recovery_generation += 1
 
     def _request_timeout(self, response: Any, deadline: float) -> None:
         remaining = max(0.01, deadline - time.monotonic())

@@ -1207,6 +1207,69 @@ public sealed class E2BSandboxProviderTests
         Assert.DoesNotContain("hook-2", revokedHooks);
     }
 
+    [Fact]
+    public async Task ConcurrentCommandDuringRecoveryWorkdirSetup_WaitsUntilProvisioningCommits()
+    {
+        var mkdirEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseMkdir = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var setupPhase = false;
+        var executedDuringSetup = false;
+
+        var handler = new MockHandler(async (request, ct) =>
+        {
+            var captured = await CaptureAsync(request, ct);
+            if (captured.Uri.AbsolutePath == "/v2/sandboxes")
+                return JsonResponse("""{"sandboxID":"sbx-gated","envdAccessToken":"tok-1"}""");
+            if (captured.Uri.AbsolutePath == "/sandboxes/sbx-gated/pause")
+                return new HttpResponseMessage(HttpStatusCode.NoContent);
+            if (captured.Uri.AbsolutePath == "/v2/sandboxes/sbx-gated/connect")
+            {
+                Volatile.Write(ref setupPhase, true);
+                return JsonResponse("""{"sandboxID":"sbx-gated","envdAccessToken":"tok-2"}""");
+            }
+            if (captured.Uri.AbsolutePath == "/process.Process/Start")
+            {
+                using var frame = DecodeRequestFrame(captured.Body);
+                var cmd = frame.RootElement.GetProperty("process").GetProperty("cmd").GetString();
+                if (cmd == "/bin/mkdir" && Volatile.Read(ref setupPhase))
+                {
+                    mkdirEntered.TrySetResult();
+                    await releaseMkdir.Task.WaitAsync(ct);
+                    Volatile.Write(ref setupPhase, false);
+                }
+                else if (cmd == "/bin/sh" && Volatile.Read(ref setupPhase))
+                {
+                    executedDuringSetup = true;
+                }
+                return ProcessResponse("""{"event":{"start":{"pid":1}}}""", """{"event":{"end":{"exited":true}}}""");
+            }
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        });
+        using var http = new HttpClient(handler);
+        var leaseStore = new TestLeaseStore();
+        await using var provider = new E2BSandboxProvider(new SandboxProviderContext(
+            new SandboxBindingEntry("e2b", Options: new Dictionary<string, string> { ["api_key"] = "key" }),
+            null, leaseStore, null, "node"), http);
+
+        var acquired = await provider.AcquireAsync("agent", "thread",
+            new SandboxProfileEntry("profile", Image: "base", Egress: "allow_all"));
+        var oldTime = DateTimeOffset.UtcNow - TimeSpan.FromMinutes(30);
+        await leaseStore.SaveAsync(acquired.Lease with { CreatedAtUtc = oldTime, LastActiveUtc = oldTime });
+        Assert.Equal(1, await provider.ReapIdleAsync(TimeSpan.FromMinutes(5), snapshotOnIdle: true));
+
+        var first = acquired.Sandbox.ExecAsync(new SandboxExecRequest("echo one"));
+        await mkdirEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        // Second command arrives after /connect returned while EnsureWorkdirAsync is still running.
+        var second = acquired.Sandbox.ExecAsync(new SandboxExecRequest("echo two"));
+        await Task.Delay(50);
+        Assert.False(executedDuringSetup);
+        releaseMkdir.TrySetResult();
+
+        var results = await Task.WhenAll(first, second);
+        Assert.All(results, r => Assert.Equal(0, r.ExitCode));
+        Assert.False(executedDuringSetup);
+    }
+
     private sealed class ThrowingSaveLeaseStore : ISandboxLeaseStore
     {
         public string BackendDescription => "throwing-test";

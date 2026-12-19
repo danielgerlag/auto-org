@@ -971,3 +971,74 @@ def test_e2b_concurrent_commands_after_idle_pause_reuse_single_reconnect() -> No
         assert "hook-2" not in revoked
     finally:
         provider.close()
+
+
+def test_e2b_concurrent_command_during_recovery_workdir_setup_waits_until_commit() -> None:
+    import threading
+    from datetime import datetime, timedelta, timezone
+
+    mkdir_entered = threading.Event()
+    release_mkdir = threading.Event()
+    state = {"setup_phase": False, "executed_during_setup": False}
+
+    def opener(request, timeout=0):
+        path = urlparse(request.full_url).path
+        if path == "/v2/sandboxes":
+            return _Response(b'{"sandboxID":"sbx-gated","envdAccessToken":"tok-1"}')
+        if path == "/sandboxes/sbx-gated/pause":
+            return _Response()
+        if path == "/v2/sandboxes/sbx-gated/connect":
+            state["setup_phase"] = True
+            return _Response(b'{"sandboxID":"sbx-gated","envdAccessToken":"tok-2"}')
+        if path == "/process.Process/Start":
+            cmd = json.loads(request.data[5:].decode())["process"]["cmd"]
+            if cmd == "/bin/mkdir" and state["setup_phase"]:
+                mkdir_entered.set()
+                assert release_mkdir.wait(timeout=5.0)
+                state["setup_phase"] = False
+            elif cmd == "/bin/sh" and state["setup_phase"]:
+                state["executed_during_setup"] = True
+            return _Response(_start_response({"start": {"pid": 1}}, {"end": {"exited": True}}, terminal={}))
+        raise AssertionError(path)
+
+    lease_store = ThreadBackedSandboxLeaseStore(InMemoryThreadStore())
+    provider = E2BSandboxProvider(
+        {"backend": "e2b", "api_key": "test-key", "profiles": {}},
+        base_dir=None,
+        lease_store=lease_store,
+        host_node="tests",
+        http_open=opener,
+    )
+    try:
+        sbx, lease, _, _ = provider.acquire("Agent", "thread", "profile", {"image": "base", "egress": "allow_all"})
+        old_iso = (datetime.now(timezone.utc) - timedelta(minutes=30)).isoformat().replace("+00:00", "Z")
+        lease.created_at_utc = old_iso
+        lease.last_active_utc = old_iso
+        lease_store.save(lease)
+        assert provider.reap_idle(300.0, snapshot_on_idle=True) == 1
+
+        results: list = []
+        errors: list[BaseException] = []
+
+        def run_cmd(cmd: str) -> None:
+            try:
+                results.append(sbx.exec(cmd))
+            except BaseException as exc:
+                errors.append(exc)
+
+        t1 = threading.Thread(target=run_cmd, args=("echo one",))
+        t2 = threading.Thread(target=run_cmd, args=("echo two",))
+        t1.start()
+        assert mkdir_entered.wait(timeout=5.0)
+        t2.start()
+        threading.Event().wait(0.05)
+        assert state["executed_during_setup"] is False
+        release_mkdir.set()
+        t1.join(timeout=5.0)
+        t2.join(timeout=5.0)
+
+        assert errors == []
+        assert len(results) == 2 and all(r.exit_code == 0 for r in results)
+        assert state["executed_during_setup"] is False
+    finally:
+        provider.close()
