@@ -1270,6 +1270,155 @@ public sealed class E2BSandboxProviderTests
         Assert.False(executedDuringSetup);
     }
 
+    [Fact]
+    public async Task Recovery_RejectsPurgedLeaseOnLate404WithoutRecreatingSandbox()
+    {
+        var createCount = 0;
+        var handler = new MockHandler(async (request, ct) =>
+        {
+            var captured = await CaptureAsync(request, ct);
+            if (captured.Uri.AbsolutePath == "/v2/sandboxes")
+            {
+                createCount++;
+                return JsonResponse("""{"sandboxID":"sbx-purged","envdAccessToken":"tok-1"}""");
+            }
+            if (captured.Method == HttpMethod.Delete && captured.Uri.AbsolutePath == "/sandboxes/sbx-purged")
+                return new HttpResponseMessage(HttpStatusCode.NoContent);
+            if (captured.Uri.AbsolutePath == "/process.Process/Start")
+            {
+                using var frame = DecodeRequestFrame(captured.Body);
+                if (frame.RootElement.GetProperty("process").GetProperty("cmd").GetString() == "/bin/mkdir")
+                    return ProcessResponse("""{"event":{"start":{"pid":1}}}""", """{"event":{"end":{"exited":true}}}""");
+                return new HttpResponseMessage(HttpStatusCode.NotFound) { Content = new StringContent("purged") };
+            }
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        });
+        using var http = new HttpClient(handler);
+        var leaseStore = new TestLeaseStore();
+        await using var provider = new E2BSandboxProvider(new SandboxProviderContext(
+            new SandboxBindingEntry("e2b", Options: new Dictionary<string, string> { ["api_key"] = "key" }),
+            null, leaseStore, null, "node"), http);
+
+        var acquired = await provider.AcquireAsync("agent", "thread",
+            new SandboxProfileEntry("profile", Image: "base", Egress: "allow_all"));
+        // Remove the persisted lease (as happens on purge) while handle still has its token.
+        await leaseStore.DeleteAsync("agent", "thread");
+
+        var ex = await Assert.ThrowsAsync<SandboxException>(() => acquired.Sandbox.ExecAsync(new SandboxExecRequest("echo late")));
+        Assert.Contains("removed", ex.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(1, createCount);
+        Assert.Null(await leaseStore.LoadAsync("agent", "thread"));
+    }
+
+    [Fact]
+    public async Task RecoveryOn502_GatesConcurrentCommands_UsesFreshHookEnv_AndSignalsCapturedIdentity()
+    {
+        var createCount = 0;
+        var hookSeq = 0;
+        var secondCreateEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseSecondCreate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var slowStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var slowBlocked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var concurrentCmdSandboxIds = new List<string>();
+        var concurrentCmdHookEnvs = new List<string?>();
+        var signalHeaders = new List<(string SandboxId, string Token)>();
+
+        var handler = new MockHandler(async (request, ct) =>
+        {
+            var captured = await CaptureAsync(request, ct);
+            if (captured.Uri.AbsolutePath == "/v2/sandboxes")
+            {
+                var id = Interlocked.Increment(ref createCount);
+                if (id == 2)
+                {
+                    secondCreateEntered.TrySetResult();
+                    await releaseSecondCreate.Task.WaitAsync(ct);
+                }
+                return JsonResponse($$"""{"sandboxID":"sbx-{{id}}","envdAccessToken":"tok-{{id}}"}""");
+            }
+            if (captured.Uri.AbsolutePath == "/process.Process/Start")
+            {
+                var sbxId = Header(captured, "E2b-Sandbox-Id")!;
+                using var frame = DecodeRequestFrame(captured.Body);
+                var proc = frame.RootElement.GetProperty("process");
+                var cmd = proc.GetProperty("cmd").GetString();
+                if (cmd == "/bin/mkdir")
+                    return ProcessResponse("""{"event":{"start":{"pid":1}}}""", """{"event":{"end":{"exited":true}}}""");
+                var shellCmd = proc.GetProperty("args")[1].GetString();
+                if (shellCmd == "slow-cmd")
+                {
+                    slowStarted.TrySetResult();
+                    return new HttpResponseMessage(HttpStatusCode.OK)
+                    {
+                        Content = new StreamContent(new BlockingAfterPrefixStream(
+                            EncodeFrame(Encoding.UTF8.GetBytes("""{"event":{"start":{"pid":77}}}""")), slowBlocked))
+                    };
+                }
+                if (shellCmd == "trigger-502" && sbxId == "sbx-1")
+                    return new HttpResponseMessage(HttpStatusCode.BadGateway) { Content = new StringContent("bad gateway") };
+                if (shellCmd == "concurrent-cmd")
+                {
+                    lock (concurrentCmdSandboxIds)
+                    {
+                        concurrentCmdSandboxIds.Add(sbxId);
+                        var hookEnv = proc.GetProperty("envs").TryGetProperty("HOOK_CRED", out var val) ? val.GetString() : null;
+                        concurrentCmdHookEnvs.Add(hookEnv);
+                    }
+                }
+                return ProcessResponse("""{"event":{"start":{"pid":2}}}""", """{"event":{"end":{"exited":true}}}""");
+            }
+            if (captured.Uri.AbsolutePath == "/process.Process/SendSignal")
+            {
+                lock (signalHeaders)
+                    signalHeaders.Add((Header(captured, "E2b-Sandbox-Id")!, Header(captured, "X-Access-Token")!));
+                return JsonResponse("{}");
+            }
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        });
+        using var http = new HttpClient(handler);
+        var context = new SandboxProviderContext(
+            new SandboxBindingEntry("e2b", Options: new Dictionary<string, string> { ["api_key"] = "key" }),
+            null, new TestLeaseStore(), null, "node",
+            AttachRuntimeHooks: (_, _, _) =>
+            {
+                var seq = Interlocked.Increment(ref hookSeq);
+                return new SandboxRuntimeHooks($"lease-{seq}",
+                    new Dictionary<string, string> { ["HOOK_CRED"] = $"cred-{seq}" },
+                    new Dictionary<string, string>(), () => { });
+            });
+        await using var provider = new E2BSandboxProvider(context, http);
+
+        var acquired = await provider.AcquireAsync("agent", "thread",
+            new SandboxProfileEntry("profile", Image: "base", Egress: "allow_all"));
+
+        // Start a slow command on sbx-1 with tok-1.
+        using var slowCts = new CancellationTokenSource();
+        var slowTask = acquired.Sandbox.ExecAsync(new SandboxExecRequest("slow-cmd", TimeoutSeconds: 30), slowCts.Token);
+        await slowStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await slowBlocked.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        // Trigger 502 recovery on a second command; pause while replacement sbx-2 is being provisioned.
+        var triggerTask = acquired.Sandbox.ExecAsync(new SandboxExecRequest("trigger-502"));
+        await secondCreateEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        // A concurrent command arriving during 502 recovery must be gated until sbx-2 commits and receive cred-2.
+        var concurrentTask = acquired.Sandbox.ExecAsync(new SandboxExecRequest("concurrent-cmd"));
+        await Task.Delay(50);
+        Assert.Empty(concurrentCmdSandboxIds);
+
+        releaseSecondCreate.TrySetResult();
+        Assert.Equal(0, (await triggerTask).ExitCode);
+        Assert.Equal(0, (await concurrentTask).ExitCode);
+        Assert.Equal(["sbx-2"], concurrentCmdSandboxIds);
+        Assert.Equal(["cred-2"], concurrentCmdHookEnvs);
+
+        // Now cancel slowTask (started on sbx-1); SendSignal must target sbx-1 / tok-1, NOT sbx-2 / tok-2.
+        slowCts.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => slowTask);
+        Assert.NotEmpty(signalHeaders);
+        Assert.All(signalHeaders, h => Assert.Equal(("sbx-1", "tok-1"), h));
+    }
+
     private sealed class ThrowingSaveLeaseStore : ISandboxLeaseStore
     {
         public string BackendDescription => "throwing-test";

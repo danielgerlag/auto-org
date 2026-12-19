@@ -1042,3 +1042,146 @@ def test_e2b_concurrent_command_during_recovery_workdir_setup_waits_until_commit
         assert state["executed_during_setup"] is False
     finally:
         provider.close()
+
+
+def test_e2b_recovery_rejects_purged_lease_on_late_404_without_recreating() -> None:
+    create_count = 0
+
+    def opener(request, timeout=0):
+        nonlocal create_count
+        path = urlparse(request.full_url).path
+        if path == "/v2/sandboxes":
+            create_count += 1
+            return _Response(b'{"sandboxID":"sbx-purged","envdAccessToken":"tok-1"}')
+        if path == "/process.Process/Start":
+            cmd = json.loads(request.data[5:].decode())["process"]["cmd"]
+            if cmd == "/bin/mkdir":
+                return _Response(_start_response({"start": {"pid": 1}}, {"end": {"exited": True}}, terminal={}))
+            raise HTTPError(request.full_url, 404, "purged", None, None)
+        raise AssertionError(path)
+
+    lease_store = ThreadBackedSandboxLeaseStore(InMemoryThreadStore())
+    provider = E2BSandboxProvider(
+        {"backend": "e2b", "api_key": "test-key", "profiles": {}},
+        base_dir=None,
+        lease_store=lease_store,
+        host_node="tests",
+        http_open=opener,
+    )
+    try:
+        sbx, _, _, _ = provider.acquire("Agent", "thread", "profile", {"image": "base", "egress": "allow_all"})
+        lease_store.delete("Agent", "thread")
+        with pytest.raises(SandboxError, match="removed"):
+            sbx.exec("echo late")
+        assert create_count == 1
+        assert lease_store.load("Agent", "thread") is None
+    finally:
+        provider.close()
+
+
+def test_e2b_recovery_on_502_gates_concurrent_commands_uses_fresh_hooks_and_signals_captured_identity() -> None:
+    import threading
+    from autoorg_core.sandbox import SandboxRuntimeHooks
+
+    create_count = 0
+    hook_seq = 0
+    counter_lock = threading.Lock()
+    second_create_entered = threading.Event()
+    release_second_create = threading.Event()
+    slow_started = threading.Event()
+    release_slow_timeout = threading.Event()
+    concurrent_sandbox_ids: list[str] = []
+    concurrent_hook_envs: list[str | None] = []
+    signal_headers: list[tuple[str, str]] = []
+
+    class _GatedTimeoutResponse(_Response):
+        def read(self, size: int = -1) -> bytes:
+            if self.offset >= len(self.data):
+                slow_started.set()
+                release_slow_timeout.wait(timeout=5.0)
+                raise socket.timeout("mock timeout")
+            return super().read(size)
+
+    def opener(request, timeout=0):
+        nonlocal create_count
+        path = urlparse(request.full_url).path
+        if path == "/v2/sandboxes":
+            with counter_lock:
+                create_count += 1
+                cid = create_count
+            if cid == 2:
+                second_create_entered.set()
+                assert release_second_create.wait(timeout=5.0)
+            return _Response(json.dumps({"sandboxID": f"sbx-{cid}", "envdAccessToken": f"tok-{cid}"}).encode())
+        if path == "/process.Process/Start":
+            hdrs = _headers(request)
+            sbx_id = hdrs["e2b-sandbox-id"]
+            proc = json.loads(request.data[5:].decode())["process"]
+            if proc["cmd"] == "/bin/mkdir":
+                return _Response(_start_response({"start": {"pid": 1}}, {"end": {"exited": True}}, terminal={}))
+            shell_cmd = proc["args"][1]
+            if shell_cmd == "slow-cmd":
+                return _GatedTimeoutResponse(_frame({"event": {"start": {"pid": 77}}}))
+            if shell_cmd == "trigger-502" and sbx_id == "sbx-1":
+                raise HTTPError(request.full_url, 502, "bad gateway", None, None)
+            if shell_cmd == "concurrent-cmd":
+                with counter_lock:
+                    concurrent_sandbox_ids.append(sbx_id)
+                    concurrent_hook_envs.append((proc.get("envs") or {}).get("HOOK_CRED"))
+            return _Response(_start_response({"start": {"pid": 2}}, {"end": {"exited": True}}, terminal={}))
+        if path == "/process.Process/SendSignal":
+            hdrs = _headers(request)
+            with counter_lock:
+                signal_headers.append((hdrs["e2b-sandbox-id"], hdrs["x-access-token"]))
+            return _Response(b"{}")
+        raise AssertionError(path)
+
+    def make_hooks(*_args):
+        nonlocal hook_seq
+        with counter_lock:
+            hook_seq += 1
+            seq = hook_seq
+        return SandboxRuntimeHooks(f"lease-{seq}", {"HOOK_CRED": f"cred-{seq}"}, {}, lambda: None)
+
+    provider = E2BSandboxProvider(
+        {"backend": "e2b", "api_key": "test-key", "profiles": {}},
+        base_dir=None,
+        lease_store=ThreadBackedSandboxLeaseStore(InMemoryThreadStore()),
+        host_node="tests",
+        attach_runtime_hooks=make_hooks,
+        http_open=opener,
+    )
+    try:
+        sbx, _, _, _ = provider.acquire("Agent", "thread", "profile", {"image": "base", "egress": "allow_all"})
+
+        slow_res: list = []
+        t_slow = threading.Thread(target=lambda: slow_res.append(sbx.exec("slow-cmd", timeout_sec=5)))
+        t_slow.start()
+        assert slow_started.wait(timeout=5.0)
+
+        trigger_res: list = []
+        t_trigger = threading.Thread(target=lambda: trigger_res.append(sbx.exec("trigger-502")))
+        t_trigger.start()
+        assert second_create_entered.wait(timeout=5.0)
+
+        concurrent_res: list = []
+        t_concurrent = threading.Thread(target=lambda: concurrent_res.append(sbx.exec("concurrent-cmd")))
+        t_concurrent.start()
+        threading.Event().wait(0.05)
+        assert concurrent_sandbox_ids == []
+
+        release_second_create.set()
+        t_trigger.join(timeout=5.0)
+        t_concurrent.join(timeout=5.0)
+        assert trigger_res[0].exit_code == 0
+        assert concurrent_res[0].exit_code == 0
+        assert concurrent_sandbox_ids == ["sbx-2"]
+        assert concurrent_hook_envs == ["cred-2"]
+
+        release_slow_timeout.set()
+        t_slow.join(timeout=5.0)
+        assert slow_res[0].timed_out is True
+        assert len(signal_headers) == 2
+        assert all(h == ("sbx-1", "tok-1") for h in signal_headers)
+    finally:
+        provider.close()

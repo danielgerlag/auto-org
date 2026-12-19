@@ -247,12 +247,12 @@ class E2BSandboxProvider:
             "X-Access-Token": token,
         }
 
-    def _send_signal(self, sandbox: E2BSandbox, pid: int, signal: str) -> None:
+    def _send_signal(self, sandbox_id: str, access_token: str, pid: int, signal: str) -> None:
         body = json.dumps({"process": {"pid": pid}, "signal": signal}).encode("utf-8")
         request = Request(
             f"{_SANDBOX_API}/process.Process/SendSignal",
             data=body,
-            headers=self._process_headers(sandbox.sandbox_id, sandbox._access_token, "application/json"),
+            headers=self._process_headers(sandbox_id, access_token, "application/json"),
             method="POST",
         )
         try:
@@ -348,49 +348,59 @@ class E2BSandboxProvider:
                 )
 
             stored = self._lease_store.load(sandbox.agent_name, sandbox.thread_key)
-            if stored is not None and stored.sandbox_id != failed_sandbox_id:
+            if stored is None:
+                raise SandboxError(
+                    "PROVIDER_ERROR",
+                    f"E2B sandbox lease for '{failed_sandbox_id}' was removed and cannot be recovered.",
+                )
+            if stored.sandbox_id != failed_sandbox_id:
                 raise SandboxError(
                     "PROVIDER_ERROR",
                     f"E2B sandbox handle for '{failed_sandbox_id}' is obsolete; persisted lease references '{stored.sandbox_id}'.",
                 )
 
-            reconnect_snapshotted = stored is not None and str(stored.state or "").lower() == "snapshotted"
+            reconnect_snapshotted = str(stored.state or "").lower() == "snapshotted"
 
-            if current_active is sandbox:
-                self._active.pop(active_key, None)
-            sandbox.revoke_hooks()
+            sandbox._begin_recovery()
+            try:
+                if current_active is sandbox:
+                    self._active.pop(active_key, None)
+                sandbox.revoke_hooks()
 
-            network = _network_policy(profile_cfg, self._cfg, resolver=getattr(self, "_proxy_host_resolver", None))
-            profile_hash = compute_profile_hash(profile_cfg, self._base_dir)
-            requested_egress = str(profile_cfg.get("egress", "deny_all")).strip().lower()
-            net_cfg = network.get("network") or {}
-            network_policy_hash = (
-                compute_network_policy_hash("e2b", requested_egress, list(net_cfg.get("allowOut") or []), list(net_cfg.get("denyOut") or []))
-                if requested_egress in ("deny_all", "proxy_only")
-                else None
-            )
+                network = _network_policy(profile_cfg, self._cfg, resolver=getattr(self, "_proxy_host_resolver", None))
+                profile_hash = compute_profile_hash(profile_cfg, self._base_dir)
+                requested_egress = str(profile_cfg.get("egress", "deny_all")).strip().lower()
+                net_cfg = network.get("network") or {}
+                network_policy_hash = (
+                    compute_network_policy_hash("e2b", requested_egress, list(net_cfg.get("allowOut") or []), list(net_cfg.get("denyOut") or []))
+                    if requested_egress in ("deny_all", "proxy_only")
+                    else None
+                )
 
-            provisional, new_lease, created = self._provision_sandbox(
-                sandbox.agent_name,
-                sandbox.thread_key,
-                sandbox.profile_name,
-                profile_cfg,
-                network,
-                profile_hash,
-                network_policy_hash,
-                existing=stored if reconnect_snapshotted else None,
-                needs_create=not reconnect_snapshotted,
-            )
-            sandbox._apply_recovered_state(provisional)
-            self._active[active_key] = sandbox
-            self._record_audit(
-                "lifecycle",
-                sandbox.agent_name,
-                sandbox.thread_key,
-                f"Reconnected paused E2B sandbox '{new_lease.sandbox_id}'."
-                if (not created and reconnect_snapshotted)
-                else f"Recovered stale E2B sandbox '{failed_sandbox_id}' -> '{new_lease.sandbox_id}'.",
-            )
+                provisional, new_lease, created = self._provision_sandbox(
+                    sandbox.agent_name,
+                    sandbox.thread_key,
+                    sandbox.profile_name,
+                    profile_cfg,
+                    network,
+                    profile_hash,
+                    network_policy_hash,
+                    existing=stored if reconnect_snapshotted else None,
+                    needs_create=not reconnect_snapshotted,
+                )
+                sandbox._apply_recovered_state(provisional)
+                self._active[active_key] = sandbox
+                self._record_audit(
+                    "lifecycle",
+                    sandbox.agent_name,
+                    sandbox.thread_key,
+                    f"Reconnected paused E2B sandbox '{new_lease.sandbox_id}'."
+                    if (not created and reconnect_snapshotted)
+                    else f"Recovered stale E2B sandbox '{failed_sandbox_id}' -> '{new_lease.sandbox_id}'.",
+                )
+            except Exception:
+                sandbox._abort_recovery()
+                raise
 
     def _provision_sandbox(
         self,
@@ -758,15 +768,25 @@ class E2BSandbox(_BaseRemoteSandbox):
         self._activity_lock = threading.Lock()
         self._in_flight_execs = 0
         self._reaped = False
+        self._recovering = False
         self._recovery_generation = 0
 
     def _get_recovery_generation(self) -> int:
         with self._activity_lock:
             return self._recovery_generation
 
+    def _begin_recovery(self) -> None:
+        with self._activity_lock:
+            self._recovering = True
+
+    def _abort_recovery(self) -> None:
+        with self._activity_lock:
+            self._recovering = False
+            self._reaped = True
+
     def _try_begin_reap(self) -> bool:
         with self._activity_lock:
-            if self._in_flight_execs > 0 or self._reaped:
+            if self._in_flight_execs > 0 or self._reaped or self._recovering:
                 return False
             self._reaped = True
             return True
@@ -793,6 +813,7 @@ class E2BSandbox(_BaseRemoteSandbox):
             self._access_token = provisional._access_token
             self._readonly = provisional._readonly
             self._reaped = False
+            self._recovering = False
             self._recovery_generation += 1
 
     def _request_timeout(self, response: Any, deadline: float) -> None:
@@ -846,12 +867,13 @@ class E2BSandbox(_BaseRemoteSandbox):
             from .sandbox import resolve_jailed_posix_path
 
             exec_dir = resolve_jailed_posix_path(self.workdir, working_directory)[0]
-        env = _build_merged_remote_env(self._profile, self._provider._cfg, self._hooks, extra_env)
         entered = False
         with self._activity_lock:
             current_sandbox_id = self.sandbox_id
+            captured_token = self._access_token
+            captured_hooks = self._hooks
             recovery_generation = self._recovery_generation
-            if not self._reaped:
+            if not self._reaped and not self._recovering:
                 self._in_flight_execs += 1
                 entered = True
         if not entered:
@@ -877,7 +899,16 @@ class E2BSandbox(_BaseRemoteSandbox):
 
         self._last_exec_ts = time.time()
         try:
-            result = self._run_process("/bin/sh", ["-c", command], env, exec_dir, timeout_sec)
+            env = _build_merged_remote_env(self._profile, self._provider._cfg, captured_hooks, extra_env)
+            result = self._run_process(
+                "/bin/sh",
+                ["-c", command],
+                env,
+                exec_dir,
+                timeout_sec,
+                sandbox_id=current_sandbox_id,
+                access_token=captured_token,
+            )
             if (
                 not self._reaped
                 and self.current_lease.state == "running"
@@ -914,7 +945,12 @@ class E2BSandbox(_BaseRemoteSandbox):
         env: dict[str, str],
         cwd: str,
         timeout_sec: int,
+        *,
+        sandbox_id: str | None = None,
+        access_token: str | None = None,
     ) -> SandboxExecResult:
+        target_sandbox_id = sandbox_id if sandbox_id is not None else self.sandbox_id
+        target_token = access_token if access_token is not None else self._access_token
         timeout = max(1, int(timeout_sec))
         started = time.monotonic()
         deadline = started + timeout
@@ -926,7 +962,7 @@ class E2BSandbox(_BaseRemoteSandbox):
                     "stdin": False,
                 }
             ),
-            headers=self._provider._process_headers(self.sandbox_id, self._access_token, "application/connect+json"),
+            headers=self._provider._process_headers(target_sandbox_id, target_token, "application/connect+json"),
             method="POST",
         )
         stdout = bytearray()
@@ -1001,14 +1037,14 @@ class E2BSandbox(_BaseRemoteSandbox):
             if pid is None:
                 raise SandboxError("PROVIDER_ERROR", "E2B process timed out before its PID was returned; it could not be stopped safely.") from exc
             try:
-                self._provider._send_signal(self, pid, "SIGNAL_SIGTERM")
+                self._provider._send_signal(target_sandbox_id, target_token, pid, "SIGNAL_SIGTERM")
                 time.sleep(0.1)
             except Exception as signal_exc:
                 term_error = signal_exc
             else:
                 term_error = None
             try:
-                self._provider._send_signal(self, pid, "SIGNAL_SIGKILL")
+                self._provider._send_signal(target_sandbox_id, target_token, pid, "SIGNAL_SIGKILL")
             except Exception as signal_exc:
                 if term_error is None:
                     term_error = signal_exc

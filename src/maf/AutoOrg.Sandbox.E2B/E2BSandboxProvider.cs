@@ -179,37 +179,50 @@ public sealed class E2BSandboxProvider : IAgentSandboxProvider
             }
 
             var stored = await _ctx.LeaseStore.LoadAsync(sandbox.AgentName, sandbox.ThreadKey, ct).ConfigureAwait(false);
-            if (stored is not null && !string.Equals(stored.SandboxId, failedSandboxId, StringComparison.Ordinal))
+            if (stored is null)
+            {
+                throw new SandboxException(SandboxErrorCode.ProviderError,
+                    $"E2B sandbox lease for '{failedSandboxId}' was removed and cannot be recovered.");
+            }
+            if (!string.Equals(stored.SandboxId, failedSandboxId, StringComparison.Ordinal))
             {
                 throw new SandboxException(SandboxErrorCode.ProviderError,
                     $"E2B sandbox handle for '{failedSandboxId}' is obsolete; persisted lease references '{stored.SandboxId}'.");
             }
 
-            var reconnectSnapshotted = stored is not null
-                && string.Equals(stored.State, "snapshotted", StringComparison.OrdinalIgnoreCase);
+            var reconnectSnapshotted = string.Equals(stored.State, "snapshotted", StringComparison.OrdinalIgnoreCase);
 
-            _active.TryRemove(new KeyValuePair<string, E2BSandbox>(activeKey, sandbox));
-            sandbox.RevokeHooks();
+            sandbox.BeginRecovery();
+            try
+            {
+                _active.TryRemove(new KeyValuePair<string, E2BSandbox>(activeKey, sandbox));
+                sandbox.RevokeHooks();
 
-            var network = await BuildNetworkPolicyAsync(profile, _ctx.Binding, ct).ConfigureAwait(false);
-            var profileHash = SandboxConventions.ComputeProfileHash(profile, _ctx.BaseDirectory);
-            var requestedEgress = profile.Egress.Trim().ToLowerInvariant();
-            string? networkPolicyHash = requestedEgress is "deny_all" or "proxy_only"
-                ? CloudSandboxHelpers.ComputeNetworkPolicyHash(BackendName, requestedEgress, network.AllowOut, network.DenyOut)
-                : null;
+                var network = await BuildNetworkPolicyAsync(profile, _ctx.Binding, ct).ConfigureAwait(false);
+                var profileHash = SandboxConventions.ComputeProfileHash(profile, _ctx.BaseDirectory);
+                var requestedEgress = profile.Egress.Trim().ToLowerInvariant();
+                string? networkPolicyHash = requestedEgress is "deny_all" or "proxy_only"
+                    ? CloudSandboxHelpers.ComputeNetworkPolicyHash(BackendName, requestedEgress, network.AllowOut, network.DenyOut)
+                    : null;
 
-            var (provisional, newLease, created) = await ProvisionSandboxAsync(
-                sandbox.AgentName, sandbox.ThreadKey, profile, network, profileHash, networkPolicyHash,
-                existing: reconnectSnapshotted ? stored : null,
-                needsCreate: !reconnectSnapshotted,
-                ct).ConfigureAwait(false);
+                var (provisional, newLease, created) = await ProvisionSandboxAsync(
+                    sandbox.AgentName, sandbox.ThreadKey, profile, network, profileHash, networkPolicyHash,
+                    existing: reconnectSnapshotted ? stored : null,
+                    needsCreate: !reconnectSnapshotted,
+                    ct).ConfigureAwait(false);
 
-            sandbox.ApplyRecoveredState(provisional);
-            _active[activeKey] = sandbox;
-            RecordAudit("lifecycle", sandbox.AgentName, sandbox.ThreadKey,
-                !created && reconnectSnapshotted
-                    ? $"Reconnected paused E2B sandbox '{newLease.SandboxId}'."
-                    : $"Recovered stale E2B sandbox '{failedSandboxId}' -> '{newLease.SandboxId}'.");
+                sandbox.ApplyRecoveredState(provisional);
+                _active[activeKey] = sandbox;
+                RecordAudit("lifecycle", sandbox.AgentName, sandbox.ThreadKey,
+                    !created && reconnectSnapshotted
+                        ? $"Reconnected paused E2B sandbox '{newLease.SandboxId}'."
+                        : $"Recovered stale E2B sandbox '{failedSandboxId}' -> '{newLease.SandboxId}'.");
+            }
+            catch
+            {
+                sandbox.AbortRecovery();
+                throw;
+            }
         }
         finally
         {
@@ -795,6 +808,7 @@ public sealed class E2BSandboxProvider : IAgentSandboxProvider
         private readonly object _activityLock = new();
         private int _inFlightExecs;
         private bool _reaped;
+        private bool _recovering;
         private long _recoveryGeneration;
 
         internal long RecoveryGeneration
@@ -808,11 +822,28 @@ public sealed class E2BSandboxProvider : IAgentSandboxProvider
             }
         }
 
+        internal void BeginRecovery()
+        {
+            lock (_activityLock)
+            {
+                _recovering = true;
+            }
+        }
+
+        internal void AbortRecovery()
+        {
+            lock (_activityLock)
+            {
+                _recovering = false;
+                _reaped = true;
+            }
+        }
+
         internal bool TryBeginReap()
         {
             lock (_activityLock)
             {
-                if (_inFlightExecs > 0 || _reaped)
+                if (_inFlightExecs > 0 || _reaped || _recovering)
                     return false;
                 _reaped = true;
                 return true;
@@ -875,6 +906,7 @@ public sealed class E2BSandboxProvider : IAgentSandboxProvider
                 _accessToken = provisional._accessToken;
                 _readOnlySet = provisional._readOnlySet;
                 _reaped = false;
+                _recovering = false;
                 _recoveryGeneration++;
             }
         }
@@ -891,13 +923,16 @@ public sealed class E2BSandboxProvider : IAgentSandboxProvider
 
         internal async Task EnsureWorkdirAsync(bool detectStale, CancellationToken ct)
         {
+            var sandboxId = SandboxId;
+            var accessToken = GetAccessToken();
             var env = CloudSandboxHelpers.BuildMergedRemoteEnv(profile, ctx.Binding, _hooks, null);
-            var result = await StartProcessAsync("/bin/mkdir", ["-p", Workdir],
+            var result = await StartProcessAsync(sandboxId, accessToken, "/bin/mkdir", ["-p", Workdir],
                 env, "/", 30, ct, _ => { }, detectStale).ConfigureAwait(false);
             if (result.ExitCode == 0)
                 return;
 
             var sudoResult = await StartProcessAsync(
+                sandboxId, accessToken,
                 "/bin/sh",
                 ["-c", "sudo -n mkdir -p -- \"$1\" && sudo -n chown \"$(id -u):$(id -g)\" -- \"$1\"", "--", Workdir],
                 env, "/", 30, ct, _ => { }, detectStale).ConfigureAwait(false);
@@ -919,15 +954,18 @@ public sealed class E2BSandboxProvider : IAgentSandboxProvider
             var execDir = string.IsNullOrWhiteSpace(request.WorkingDirectory)
                 ? Workdir
                 : SandboxConventions.ResolveJailedPosixPath(Workdir, request.WorkingDirectory).AbsolutePath;
-            var env = CloudSandboxHelpers.BuildMergedRemoteEnv(profile, ctx.Binding, _hooks, request.ExtraEnv);
             string currentSandboxId;
+            string? capturedToken;
+            SandboxRuntimeHooks? capturedHooks;
             long recoveryGeneration;
             bool entered = false;
             lock (_activityLock)
             {
                 currentSandboxId = SandboxId;
+                capturedToken = _accessToken;
+                capturedHooks = _hooks;
                 recoveryGeneration = _recoveryGeneration;
-                if (!_reaped)
+                if (!_reaped && !_recovering)
                 {
                     _inFlightExecs++;
                     entered = true;
@@ -959,10 +997,14 @@ public sealed class E2BSandboxProvider : IAgentSandboxProvider
             uint? processId = null;
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(Math.Max(1, request.TimeoutSeconds)));
             using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, timeout.Token);
+            string accessToken = "";
 
             try
             {
-                var result = await StartProcessAsync("/bin/sh", ["-c", request.Command], env, execDir,
+                accessToken = capturedToken ?? throw new SandboxException(SandboxErrorCode.ProviderError,
+                    "E2B sandbox access token is no longer available.");
+                var env = CloudSandboxHelpers.BuildMergedRemoteEnv(profile, ctx.Binding, capturedHooks, request.ExtraEnv);
+                var result = await StartProcessAsync(currentSandboxId, accessToken, "/bin/sh", ["-c", request.Command], env, execDir,
                     request.TimeoutSeconds, linked.Token, pid => processId = pid, detectStale: allowRecovery).ConfigureAwait(false);
                 stopwatch.Stop();
                 provider.RecordAudit("exec", AgentName, ThreadKey, "Executed command in E2B sandbox.",
@@ -983,7 +1025,7 @@ public sealed class E2BSandboxProvider : IAgentSandboxProvider
             {
                 stopwatch.Stop();
                 if (processId is { } pid)
-                    await StopProcessAsync(pid).ConfigureAwait(false);
+                    await StopProcessAsync(currentSandboxId, accessToken, pid).ConfigureAwait(false);
                 var timeoutMessage = $"Command timed out after {Math.Max(1, request.TimeoutSeconds)}s.";
                 provider.RecordAudit("exec", AgentName, ThreadKey, "Command timed out in E2B sandbox.",
                     new Dictionary<string, string> { ["timedOut"] = "true" });
@@ -993,7 +1035,7 @@ public sealed class E2BSandboxProvider : IAgentSandboxProvider
             {
                 stopwatch.Stop();
                 if (processId is { } pid)
-                    await StopProcessAsync(pid).ConfigureAwait(false);
+                    await StopProcessAsync(currentSandboxId, accessToken, pid).ConfigureAwait(false);
                 provider.RecordAudit("exec", AgentName, ThreadKey, "Command cancelled in E2B sandbox.",
                     new Dictionary<string, string> { ["cancelled"] = "true" });
                 throw;
@@ -1005,6 +1047,8 @@ public sealed class E2BSandboxProvider : IAgentSandboxProvider
         }
 
         private async Task<SandboxExecResult> StartProcessAsync(
+            string sandboxId,
+            string accessToken,
             string command,
             string[] args,
             IReadOnlyDictionary<string, string> env,
@@ -1021,9 +1065,9 @@ public sealed class E2BSandboxProvider : IAgentSandboxProvider
             }));
             using var request = new HttpRequestMessage(HttpMethod.Post, $"{ProcessUrl}/process.Process/Start");
             request.Headers.TryAddWithoutValidation("Connect-Protocol-Version", "1");
-            request.Headers.TryAddWithoutValidation("E2b-Sandbox-Id", SandboxId);
+            request.Headers.TryAddWithoutValidation("E2b-Sandbox-Id", sandboxId);
             request.Headers.TryAddWithoutValidation("E2b-Sandbox-Port", "49983");
-            request.Headers.TryAddWithoutValidation("X-Access-Token", GetAccessToken());
+            request.Headers.TryAddWithoutValidation("X-Access-Token", accessToken);
             request.Headers.TryAddWithoutValidation("Connect-Timeout-Ms",
                 (Math.Max(1, timeoutSeconds) * 1000L).ToString(System.Globalization.CultureInfo.InvariantCulture));
             request.Content = new ByteArrayContent(frame);
@@ -1233,21 +1277,21 @@ public sealed class E2BSandboxProvider : IAgentSandboxProvider
             return (header[0], payload);
         }
 
-        private async Task StopProcessAsync(uint pid)
+        private async Task StopProcessAsync(string sandboxId, string accessToken, uint pid)
         {
-            await SendSignalAsync(pid, "SIGNAL_SIGTERM").ConfigureAwait(false);
+            await SendSignalAsync(sandboxId, accessToken, pid, "SIGNAL_SIGTERM").ConfigureAwait(false);
             await Task.Delay(TimeSpan.FromMilliseconds(250)).ConfigureAwait(false);
-            await SendSignalAsync(pid, "SIGNAL_SIGKILL").ConfigureAwait(false);
+            await SendSignalAsync(sandboxId, accessToken, pid, "SIGNAL_SIGKILL").ConfigureAwait(false);
         }
 
-        private async Task SendSignalAsync(uint pid, string signal)
+        private async Task SendSignalAsync(string sandboxId, string accessToken, uint pid, string signal)
         {
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
             using var request = new HttpRequestMessage(HttpMethod.Post, $"{ProcessUrl}/process.Process/SendSignal");
             request.Headers.TryAddWithoutValidation("Connect-Protocol-Version", "1");
-            request.Headers.TryAddWithoutValidation("E2b-Sandbox-Id", SandboxId);
+            request.Headers.TryAddWithoutValidation("E2b-Sandbox-Id", sandboxId);
             request.Headers.TryAddWithoutValidation("E2b-Sandbox-Port", "49983");
-            request.Headers.TryAddWithoutValidation("X-Access-Token", GetAccessToken());
+            request.Headers.TryAddWithoutValidation("X-Access-Token", accessToken);
             request.Content = new StringContent(JsonSerializer.Serialize(new
             {
                 process = new { pid },
