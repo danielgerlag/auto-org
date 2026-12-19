@@ -117,6 +117,57 @@ internal static class CloudSandboxHelpers
         return false;
     }
 
+    public static IReadOnlyList<string> GetConfiguredCloudFirewallHosts(SandboxBindingEntry binding, SandboxProfileEntry profile)
+    {
+        var hosts = new List<string>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (TryGetConfiguredCloudProxyHost(binding, out var primaryHost) && seen.Add(primaryHost))
+            hosts.Add(primaryHost);
+
+        if (profile.Credentials is { Count: > 0 }
+            && binding.Options?.GetValueOrDefault("proxy_host")?.Trim() is { Length: > 0 } rawProxyHost)
+        {
+            var cleanProxyHost = rawProxyHost.Trim('[', ']');
+            if (!IsLoopbackOrUnspecifiedHost(cleanProxyHost) && seen.Add(cleanProxyHost))
+                hosts.Add(cleanProxyHost);
+        }
+        return hosts;
+    }
+
+    public static async Task<IReadOnlyList<string>> ResolveProxyIpv4CidrsForHostsAsync(
+        IEnumerable<string> hosts,
+        string backend,
+        int? maxEntries,
+        Func<string, CancellationToken, Task<IPAddress[]>>? resolver,
+        CancellationToken ct)
+    {
+        var combined = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var host in hosts)
+        {
+            var cidrs = await ResolveProxyIpv4CidrsAsync(host, backend, maxEntries: null, resolver, ct).ConfigureAwait(false);
+            foreach (var c in cidrs)
+                combined.Add(c);
+        }
+        var ordered = combined.OrderBy(x => x, StringComparer.Ordinal).ToList();
+        if (maxEntries is int max && ordered.Count > max)
+            throw new SandboxException(SandboxErrorCode.ProviderError,
+                $"Cloud sandbox backend '{backend}' resolved {ordered.Count} IPv4 addresses across configured proxy/gateway hosts, exceeding the provider allow-list limit of {max} CIDR entries.");
+        return ordered;
+    }
+
+    public static string ComputeNetworkPolicyHash(
+        string backend,
+        string egress,
+        IEnumerable<string> allowList,
+        IEnumerable<string> denyList)
+    {
+        var normEgress = egress.Trim().ToLowerInvariant();
+        var allowStr = string.Join(",", allowList.OrderBy(x => x, StringComparer.OrdinalIgnoreCase));
+        var denyStr = string.Join(",", denyList.OrderBy(x => x, StringComparer.OrdinalIgnoreCase));
+        var raw = $"v1|backend={backend.Trim().ToLowerInvariant()}|egress={normEgress}|allow={allowStr}|deny={denyStr}";
+        return Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(raw))).ToLowerInvariant()[..24];
+    }
+
     public static bool TryGetConfiguredCloudProxyHost(SandboxBindingEntry binding, out string host)
     {
         host = "";
@@ -1502,14 +1553,43 @@ public sealed class RemoteApiSandboxProvider : IAgentSandboxProvider
         var existing = await _ctx.LeaseStore.LoadAsync(agentName, threadKey, ct).ConfigureAwait(false);
         var profileHash = SandboxConventions.ComputeProfileHash(profile, _ctx.BaseDirectory);
         var requestedEgress = profile.Egress.Trim().ToLowerInvariant();
+        var (networkPolicyHash, resolvedFirewallCidrs) = await ComputeDesiredNetworkPolicyAsync(profile, ct).ConfigureAwait(false);
+
+        if (existing is not null && requestedEgress is "deny_all" or "proxy_only")
+        {
+            var storedNetHash = existing.Metadata?.GetValueOrDefault("networkPolicyHash");
+            if (!string.Equals(existing.ProfileHash, profileHash, StringComparison.Ordinal)
+                || !string.Equals(storedNetHash, networkPolicyHash, StringComparison.Ordinal))
+            {
+                throw new SandboxException(SandboxErrorCode.ProviderError,
+                    $"Existing {_providerKind} sandbox '{existing.SandboxId}' does not match the requested profile/network policy under egress='{requestedEgress}'. " +
+                    "Destroy the existing sandbox lease before re-acquiring with the updated egress policy.");
+            }
+        }
+
+        var activeKey = $"{agentName}::{threadKey}";
         if (existing is not null
-            && requestedEgress is "deny_all" or "proxy_only"
-            && !string.Equals(existing.ProfileHash, profileHash, StringComparison.Ordinal))
+            && _active.TryGetValue(activeKey, out var activeSbx)
+            && string.Equals(activeSbx.SandboxId, existing.SandboxId, StringComparison.Ordinal)
+            && string.Equals(activeSbx.CurrentLease.ProfileHash, profileHash, StringComparison.Ordinal)
+            && (requestedEgress == "allow_all"
+                || string.Equals(activeSbx.CurrentLease.Metadata?.GetValueOrDefault("networkPolicyHash"), networkPolicyHash, StringComparison.Ordinal)))
+        {
+            var refreshedLease = activeSbx.CurrentLease with { LastActiveUtc = DateTimeOffset.UtcNow };
+            activeSbx.UpdateLease(refreshedLease);
+            await _ctx.LeaseStore.SaveAsync(refreshedLease, ct).ConfigureAwait(false);
+            return new SandboxAcquireResult(activeSbx, refreshedLease, Created: false, Hydrated: false);
+        }
+
+        if (existing is not null
+            && string.Equals(_providerKind, "daytona", StringComparison.OrdinalIgnoreCase)
+            && string.Equals(existing.Metadata?.GetValueOrDefault("daytonaProxyTokenBound"), "true", StringComparison.OrdinalIgnoreCase))
         {
             throw new SandboxException(SandboxErrorCode.ProviderError,
-                $"Existing {_providerKind} sandbox '{existing.SandboxId}' was provisioned with a different profile (hash={existing.ProfileHash}) and cannot be safely reused under egress='{requestedEgress}'. " +
-                "Destroy the existing sandbox lease before re-acquiring with the updated egress policy.");
+                $"Existing Daytona sandbox '{existing.SandboxId}' was created with a host-scoped outboundProxyUrl lease token that is no longer active in this process. " +
+                "Destroy and recreate the sandbox lease so Daytona receives a fresh outboundProxyUrl.");
         }
+
         var now = DateTimeOffset.UtcNow;
         var sandboxId = existing?.SandboxId ?? SandboxConventions.ComputeSandboxId(_providerKind, agentName, threadKey, _ctx.OrgScope);
         bool created = existing is null;
@@ -1517,9 +1597,10 @@ public sealed class RemoteApiSandboxProvider : IAgentSandboxProvider
         try
         {
             var mergedEnv = CloudSandboxHelpers.BuildMergedRemoteEnv(profile, _ctx.Binding, hooks, null);
+            bool boundDaytonaLeaseToken = false;
             if (created)
             {
-                var payload = await BuildCreatePayloadAsync(sandboxId, existing?.SnapshotId, profile, mergedEnv, ct).ConfigureAwait(false);
+                var payload = BuildCreatePayload(sandboxId, existing?.SnapshotId, profile, mergedEnv, resolvedFirewallCidrs, out boundDaytonaLeaseToken);
                 using var req = CreateReq(HttpMethod.Post, "/sandboxes", payload);
                 using var resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
                 var body = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
@@ -1533,9 +1614,15 @@ public sealed class RemoteApiSandboxProvider : IAgentSandboxProvider
                 }
             }
             var readOnlySet = CloudSandboxHelpers.LoadReadOnlyPaths(existing);
-            var meta = new Dictionary<string, string>();
+            var meta = existing?.Metadata is null
+                ? new Dictionary<string, string>(StringComparer.Ordinal)
+                : new Dictionary<string, string>(existing.Metadata, StringComparer.Ordinal);
+            if (!string.IsNullOrWhiteSpace(networkPolicyHash))
+                meta["networkPolicyHash"] = networkPolicyHash;
+            if (boundDaytonaLeaseToken)
+                meta["daytonaProxyTokenBound"] = "true";
             var lease = new SandboxLeaseRef(1, agentName, threadKey, profile.Name,
-                SandboxConventions.ComputeProfileHash(profile, _ctx.BaseDirectory),
+                profileHash,
                 _providerKind, sandboxId, _ctx.HostNodeId, "running",
                 existing?.SnapshotId, existing?.WorkspaceArchiveFileId, existing?.WorkspaceArchiveScope,
                 existing is not null && existing.HostNode != _ctx.HostNodeId ? existing.MigrationCount + 1 : existing?.MigrationCount ?? 0,
@@ -1554,10 +1641,11 @@ public sealed class RemoteApiSandboxProvider : IAgentSandboxProvider
                 {
                     meta["readonlyPaths"] = JsonSerializer.Serialize(readOnlySet.OrderBy(x => x, StringComparer.Ordinal));
                     lease = lease with { Metadata = meta };
+                    sbx.UpdateLease(lease);
                 }
             }
             await _ctx.LeaseStore.SaveAsync(lease, ct).ConfigureAwait(false);
-            _active.AddOrUpdate($"{agentName}::{threadKey}", sbx, (_, prev) => { prev.RevokeHooks(); return sbx; });
+            _active.AddOrUpdate(activeKey, sbx, (_, prev) => { prev.RevokeHooks(); return sbx; });
             return new SandboxAcquireResult(sbx, lease, created, false);
         }
         catch
@@ -1567,13 +1655,41 @@ public sealed class RemoteApiSandboxProvider : IAgentSandboxProvider
         }
     }
 
-    private async Task<Dictionary<string, object?>> BuildCreatePayloadAsync(
+    private async Task<(string? NetworkPolicyHash, IReadOnlyList<string> FirewallCidrs)> ComputeDesiredNetworkPolicyAsync(
+        SandboxProfileEntry profile,
+        CancellationToken ct)
+    {
+        var egress = profile.Egress.Trim().ToLowerInvariant();
+        if (egress == "allow_all")
+            return (null, []);
+        if (egress == "deny_all")
+            return (CloudSandboxHelpers.ComputeNetworkPolicyHash(_providerKind, egress, [], ["0.0.0.0/0"]), []);
+        if (egress == "proxy_only")
+        {
+            var firewallHosts = CloudSandboxHelpers.GetConfiguredCloudFirewallHosts(_ctx.Binding, profile);
+            if (firewallHosts.Count > 0)
+            {
+                int? maxCidrs = string.Equals(_providerKind, "daytona", StringComparison.OrdinalIgnoreCase)
+                    ? CloudSandboxHelpers.DaytonaMaxAllowListCidrs
+                    : null;
+                var cidrs = await CloudSandboxHelpers.ResolveProxyIpv4CidrsForHostsAsync(
+                    firewallHosts, _providerKind, maxCidrs, ProxyHostResolver, ct).ConfigureAwait(false);
+                return (CloudSandboxHelpers.ComputeNetworkPolicyHash(_providerKind, egress, cidrs, ["0.0.0.0/0"]), cidrs);
+            }
+            return (CloudSandboxHelpers.ComputeNetworkPolicyHash(_providerKind, egress, [], ["0.0.0.0/0"]), []);
+        }
+        return (null, []);
+    }
+
+    private Dictionary<string, object?> BuildCreatePayload(
         string sandboxId,
         string? snapshotId,
         SandboxProfileEntry profile,
         Dictionary<string, string> mergedEnv,
-        CancellationToken ct)
+        IReadOnlyList<string> firewallCidrs,
+        out bool boundDaytonaLeaseToken)
     {
+        boundDaytonaLeaseToken = false;
         var payload = new Dictionary<string, object?>(StringComparer.Ordinal)
         {
             ["id"] = sandboxId,
@@ -1594,14 +1710,11 @@ public sealed class RemoteApiSandboxProvider : IAgentSandboxProvider
                     ["denyOut"] = new[] { "0.0.0.0/0" }
                 };
             }
-            else if (egress == "proxy_only"
-                && CloudSandboxHelpers.TryGetConfiguredCloudProxyHost(_ctx.Binding, out var proxyHost))
+            else if (egress == "proxy_only" && firewallCidrs.Count > 0)
             {
-                var allowOut = await CloudSandboxHelpers.ResolveProxyIpv4CidrsAsync(
-                    proxyHost, _providerKind, maxEntries: null, ProxyHostResolver, ct).ConfigureAwait(false);
                 payload["network"] = new Dictionary<string, object>
                 {
-                    ["allowOut"] = allowOut,
+                    ["allowOut"] = firewallCidrs,
                     ["denyOut"] = new[] { "0.0.0.0/0" }
                 };
             }
@@ -1612,20 +1725,19 @@ public sealed class RemoteApiSandboxProvider : IAgentSandboxProvider
             {
                 payload["networkBlockAll"] = true;
             }
-            else if (egress == "proxy_only"
-                && CloudSandboxHelpers.TryGetConfiguredCloudProxyHost(_ctx.Binding, out var proxyHost))
+            else if (egress == "proxy_only" && firewallCidrs.Count > 0)
             {
-                var cidrs = await CloudSandboxHelpers.ResolveProxyIpv4CidrsAsync(
-                    proxyHost, _providerKind, maxEntries: CloudSandboxHelpers.DaytonaMaxAllowListCidrs, ProxyHostResolver, ct).ConfigureAwait(false);
-                payload["networkAllowList"] = string.Join(",", cidrs);
+                payload["networkAllowList"] = string.Join(",", firewallCidrs);
                 if (mergedEnv.TryGetValue("HTTP_PROXY", out var outboundProxy) && !string.IsNullOrWhiteSpace(outboundProxy))
                 {
-                    // Daytona's control-plane proxy chains to outboundProxyUrl and does not trust a self-signed
-                    // host proxy_tls CA; only pass https:// outboundProxyUrl when backed by proxy_public_url/external_proxy_url.
                     var hasExternalOrPublicUrl = !string.IsNullOrWhiteSpace(_ctx.Binding.Options?.GetValueOrDefault("proxy_public_url"))
                         || !string.IsNullOrWhiteSpace(_ctx.Binding.Options?.GetValueOrDefault("external_proxy_url"));
                     if (!outboundProxy.StartsWith("https://", StringComparison.OrdinalIgnoreCase) || hasExternalOrPublicUrl)
+                    {
                         payload["outboundProxyUrl"] = outboundProxy;
+                        if (outboundProxy.Contains("://aorg:aorg_px_", StringComparison.Ordinal))
+                            boundDaytonaLeaseToken = true;
+                    }
                 }
             }
         }
@@ -1702,6 +1814,7 @@ public sealed class RemoteApiSandboxProvider : IAgentSandboxProvider
         public string SandboxId => _lease.SandboxId;
         public string Workdir => profile.Workdir;
         public SandboxLeaseRef CurrentLease => _lease;
+        internal void UpdateLease(SandboxLeaseRef updated) => _lease = updated;
         internal void RevokeHooks() { var h = Interlocked.Exchange(ref _hooks, null); try { h?.Revoke(); } catch { } }
 
         public async Task<SandboxExecResult> ExecAsync(SandboxExecRequest request, CancellationToken ct = default)

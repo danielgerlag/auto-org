@@ -48,13 +48,6 @@ def is_valid_tls_host(host: str | None) -> bool:
 
 
 def _read_bounded_response(resp: Any, max_bytes: int = MAX_PROXY_RESPONSE_BYTES) -> bytes | None:
-    raw_cl = resp.headers.get("Content-Length") if getattr(resp, "headers", None) else None
-    if raw_cl is not None:
-        try:
-            if int(str(raw_cl).strip()) > max_bytes:
-                return None
-        except ValueError:
-            pass
     chunks: list[bytes] = []
     total = 0
     while True:
@@ -798,7 +791,7 @@ def _read_http_request_from_bio(
     while len(body) < cl:
         more = stream.recv(min(16384, cl - len(body)))
         if not more:
-            break
+            return None, 400, "Unexpected EOF while reading request body"
         body.extend(more)
     return (method, target, headers, bytes(body)), None, None
 
@@ -859,6 +852,54 @@ def is_loopback_or_unspecified_host(host: str | None) -> bool:
         return ip.is_loopback or ip.is_unspecified
     except ValueError:
         return False
+
+
+def get_configured_cloud_firewall_hosts(cfg: dict[str, Any], profile_cfg: dict[str, Any]) -> list[str]:
+    hosts: list[str] = []
+    seen: set[str] = set()
+    primary = get_configured_cloud_proxy_host(cfg)
+    if primary:
+        hosts.append(primary)
+        seen.add(primary.lower())
+    if profile_cfg.get("credentials"):
+        raw_proxy_host = str(cfg.get("proxy_host") or "").strip().strip("[]")
+        if raw_proxy_host and not is_loopback_or_unspecified_host(raw_proxy_host) and raw_proxy_host.lower() not in seen:
+            hosts.append(raw_proxy_host)
+            seen.add(raw_proxy_host.lower())
+    return hosts
+
+
+def resolve_proxy_ipv4_cidrs_for_hosts(
+    hosts: list[str],
+    backend: str,
+    *,
+    max_entries: int | None = None,
+    resolver: Callable[[str], list[str]] | None = None,
+) -> list[str]:
+    combined: set[str] = set()
+    for host in hosts:
+        for cidr in resolve_proxy_ipv4_cidrs(host, backend, max_entries=None, resolver=resolver):
+            combined.add(cidr)
+    ordered = sorted(combined)
+    if max_entries is not None and len(ordered) > max_entries:
+        raise SandboxError(
+            "PROVIDER_ERROR",
+            f"Cloud sandbox backend '{backend}' resolved {len(ordered)} IPv4 addresses across configured proxy/gateway hosts, exceeding the provider allow-list limit of {max_entries} CIDR entries.",
+        )
+    return ordered
+
+
+def compute_network_policy_hash(
+    backend: str,
+    egress: str,
+    allow_list: list[str],
+    deny_list: list[str],
+) -> str:
+    import hashlib
+    allow_str = ",".join(sorted(allow_list, key=str.lower))
+    deny_str = ",".join(sorted(deny_list, key=str.lower))
+    raw = f"v1|backend={backend.strip().lower()}|egress={egress.strip().lower()}|allow={allow_str}|deny={deny_str}"
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
 
 
 def get_configured_cloud_proxy_host(cfg: dict[str, Any]) -> str | None:
@@ -1378,29 +1419,53 @@ class SandboxEgressProxy:
                     req = Request(target_url, data=req_data, headers=out_headers, method=method)
                     try:
                         with parent._opener.open(req, timeout=30) as resp:
-                            rbody = _read_bounded_response(resp)
+                            is_head = method.upper() == "HEAD"
+                            is_bodyless = is_head or resp.status in (204, 304) or (100 <= resp.status < 200)
+                            rbody = b"" if is_bodyless else _read_bounded_response(resp)
                             if rbody is None:
                                 _write_bio_text_response(bio_stream, 502, "Bad Gateway", f"Upstream response exceeded maximum allowed size ({MAX_PROXY_RESPONSE_BYTES} bytes).")
                                 return
                             head_lines = [f"HTTP/1.1 {resp.status} {getattr(resp, 'reason', 'OK') or 'OK'}"]
+                            head_cl: str | None = None
                             for k, v in resp.headers.items():
-                                if k.lower() in ("transfer-encoding", "connection", "content-length"):
+                                kl = k.lower()
+                                if kl in ("transfer-encoding", "connection"):
+                                    continue
+                                if kl == "content-length":
+                                    if is_head:
+                                        head_cl = v
                                     continue
                                 head_lines.append(f"{k}: {v}")
-                            head_lines.append(f"Content-Length: {len(rbody)}")
+                            if is_head:
+                                if head_cl is not None:
+                                    head_lines.append(f"Content-Length: {head_cl}")
+                            elif not is_bodyless:
+                                head_lines.append(f"Content-Length: {len(rbody)}")
                             head_lines.append("Connection: close")
                             bio_stream.sendall(("\r\n".join(head_lines) + "\r\n\r\n").encode("latin-1") + rbody)
                     except HTTPError as err:
-                        rbody = _read_bounded_response(err)
+                        is_head = method.upper() == "HEAD"
+                        is_bodyless = is_head or err.code in (204, 304) or (100 <= err.code < 200)
+                        rbody = b"" if is_bodyless else _read_bounded_response(err)
                         if rbody is None:
                             _write_bio_text_response(bio_stream, 502, "Bad Gateway", f"Upstream response exceeded maximum allowed size ({MAX_PROXY_RESPONSE_BYTES} bytes).")
                             return
                         head_lines = [f"HTTP/1.1 {err.code} {getattr(err, 'reason', 'Error') or 'Error'}"]
+                        head_cl = None
                         for k, v in (err.headers.items() if err.headers else []):
-                            if k.lower() in ("transfer-encoding", "connection", "content-length"):
+                            kl = k.lower()
+                            if kl in ("transfer-encoding", "connection"):
+                                continue
+                            if kl == "content-length":
+                                if is_head:
+                                    head_cl = v
                                 continue
                             head_lines.append(f"{k}: {v}")
-                        head_lines.append(f"Content-Length: {len(rbody)}")
+                        if is_head:
+                            if head_cl is not None:
+                                head_lines.append(f"Content-Length: {head_cl}")
+                        elif not is_bodyless:
+                            head_lines.append(f"Content-Length: {len(rbody)}")
                         head_lines.append("Connection: close")
                         bio_stream.sendall(("\r\n".join(head_lines) + "\r\n\r\n").encode("latin-1") + rbody)
                     except URLError as err:
@@ -1539,7 +1604,13 @@ class SandboxEgressProxy:
                     if length > MAX_PROXY_BODY_BYTES:
                         self._send_text(413, f"Payload Too Large (max {MAX_PROXY_BODY_BYTES} bytes).")
                         return
-                body = self.rfile.read(length) if length > 0 else (b"" if self.command.upper() in ("POST", "PUT", "PATCH") else None)
+                if length > 0:
+                    body = self.rfile.read(length)
+                    if len(body) < length:
+                        self._send_text(400, "Unexpected EOF while reading request body.")
+                        return
+                else:
+                    body = b"" if self.command.upper() in ("POST", "PUT", "PATCH") else None
                 out_headers: dict[str, str] = {}
                 for k, v in self.headers.items():
                     if k.lower() in (
@@ -1575,33 +1646,59 @@ class SandboxEgressProxy:
                 req = Request(target_url, data=body, headers=out_headers, method=self.command)
                 try:
                     with parent._opener.open(req, timeout=30) as resp:
-                        rbody = _read_bounded_response(resp)
+                        is_head = self.command.upper() == "HEAD"
+                        is_bodyless = is_head or resp.status in (204, 304) or (100 <= resp.status < 200)
+                        rbody = b"" if is_bodyless else _read_bounded_response(resp)
                         if rbody is None:
                             self._send_text(502, f"Upstream response exceeded maximum allowed size ({MAX_PROXY_RESPONSE_BYTES} bytes).")
                             return
                         self.send_response(resp.status)
+                        head_cl: str | None = None
                         for k, v in resp.headers.items():
-                            if k.lower() in ("transfer-encoding", "connection", "content-length"):
+                            kl = k.lower()
+                            if kl in ("transfer-encoding", "connection"):
+                                continue
+                            if kl == "content-length":
+                                if is_head:
+                                    head_cl = v
                                 continue
                             self.send_header(k, v)
-                        self.send_header("Content-Length", str(len(rbody)))
+                        if is_head:
+                            if head_cl is not None:
+                                self.send_header("Content-Length", head_cl)
+                        elif not is_bodyless:
+                            self.send_header("Content-Length", str(len(rbody)))
                         self.send_header("Connection", "close")
                         self.end_headers()
-                        self.wfile.write(rbody)
+                        if not is_bodyless and rbody:
+                            self.wfile.write(rbody)
                 except HTTPError as err:
-                    rbody = _read_bounded_response(err)
+                    is_head = self.command.upper() == "HEAD"
+                    is_bodyless = is_head or err.code in (204, 304) or (100 <= err.code < 200)
+                    rbody = b"" if is_bodyless else _read_bounded_response(err)
                     if rbody is None:
                         self._send_text(502, f"Upstream response exceeded maximum allowed size ({MAX_PROXY_RESPONSE_BYTES} bytes).")
                         return
                     self.send_response(err.code)
+                    head_cl = None
                     for k, v in (err.headers.items() if err.headers else []):
-                        if k.lower() in ("transfer-encoding", "connection", "content-length"):
+                        kl = k.lower()
+                        if kl in ("transfer-encoding", "connection"):
+                            continue
+                        if kl == "content-length":
+                            if is_head:
+                                head_cl = v
                             continue
                         self.send_header(k, v)
-                    self.send_header("Content-Length", str(len(rbody)))
+                    if is_head:
+                        if head_cl is not None:
+                            self.send_header("Content-Length", head_cl)
+                    elif not is_bodyless:
+                        self.send_header("Content-Length", str(len(rbody)))
                     self.send_header("Connection", "close")
                     self.end_headers()
-                    self.wfile.write(rbody)
+                    if not is_bodyless and rbody:
+                        self.wfile.write(rbody)
                 except URLError as err:
                     self._send_text(502, f"Upstream error: {err}")
 

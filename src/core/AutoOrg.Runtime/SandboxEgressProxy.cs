@@ -609,45 +609,50 @@ public sealed class SandboxEgressProxy : IAsyncDisposable
 
         using (resp)
         {
-            if (resp.Content.Headers.ContentLength is long cl && cl > MaxProxyResponseBytes)
+            bool isHead = string.Equals(req.Method, "HEAD", StringComparison.OrdinalIgnoreCase);
+            bool isBodyless = isHead || (int)resp.StatusCode is 204 or 304 or (>= 100 and < 200);
+            if (!isBodyless && resp.Content.Headers.ContentLength is long cl && cl > MaxProxyResponseBytes)
             {
                 await WriteSimpleResponseAsync(clientStream, 502, "Bad Gateway",
                     $"Upstream response exceeded maximum allowed size ({MaxProxyResponseBytes} bytes).", "", ct).ConfigureAwait(false);
                 return;
             }
-            byte[] respBody;
-            try
+            byte[] respBody = [];
+            if (!isBodyless)
             {
-                using var readCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                readCts.CancelAfter(TimeSpan.FromSeconds(60));
-                await using var upStream = await resp.Content.ReadAsStreamAsync(readCts.Token).ConfigureAwait(false);
-                using var ms = new MemoryStream();
-                var copyBuf = new byte[32 * 1024];
-                long total = 0;
-                while (true)
+                try
                 {
-                    int n = await upStream.ReadAsync(copyBuf, readCts.Token).ConfigureAwait(false);
-                    if (n <= 0) break;
-                    total += n;
-                    if (total > MaxProxyResponseBytes)
+                    using var readCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                    readCts.CancelAfter(TimeSpan.FromSeconds(60));
+                    await using var upStream = await resp.Content.ReadAsStreamAsync(readCts.Token).ConfigureAwait(false);
+                    using var ms = new MemoryStream();
+                    var copyBuf = new byte[32 * 1024];
+                    long total = 0;
+                    while (true)
                     {
-                        await WriteSimpleResponseAsync(clientStream, 502, "Bad Gateway",
-                            $"Upstream response exceeded maximum allowed size ({MaxProxyResponseBytes} bytes).", "", ct).ConfigureAwait(false);
-                        return;
+                        int n = await upStream.ReadAsync(copyBuf, readCts.Token).ConfigureAwait(false);
+                        if (n <= 0) break;
+                        total += n;
+                        if (total > MaxProxyResponseBytes)
+                        {
+                            await WriteSimpleResponseAsync(clientStream, 502, "Bad Gateway",
+                                $"Upstream response exceeded maximum allowed size ({MaxProxyResponseBytes} bytes).", "", ct).ConfigureAwait(false);
+                            return;
+                        }
+                        ms.Write(copyBuf, 0, n);
                     }
-                    ms.Write(copyBuf, 0, n);
+                    respBody = ms.ToArray();
                 }
-                respBody = ms.ToArray();
-            }
-            catch (OperationCanceledException) when (!ct.IsCancellationRequested)
-            {
-                await WriteSimpleResponseAsync(clientStream, 504, "Gateway Timeout", "Timed out reading upstream response body.", "", ct).ConfigureAwait(false);
-                return;
-            }
-            catch (Exception ex)
-            {
-                await WriteSimpleResponseAsync(clientStream, 502, "Bad Gateway", $"Upstream read error: {ex.Message}", "", ct).ConfigureAwait(false);
-                return;
+                catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+                {
+                    await WriteSimpleResponseAsync(clientStream, 504, "Gateway Timeout", "Timed out reading upstream response body.", "", ct).ConfigureAwait(false);
+                    return;
+                }
+                catch (Exception ex)
+                {
+                    await WriteSimpleResponseAsync(clientStream, 502, "Bad Gateway", $"Upstream read error: {ex.Message}", "", ct).ConfigureAwait(false);
+                    return;
+                }
             }
             var sb = new StringBuilder();
             sb.Append($"HTTP/1.1 {(int)resp.StatusCode} {resp.ReasonPhrase ?? resp.StatusCode.ToString()}\r\n");
@@ -657,15 +662,30 @@ public sealed class SandboxEgressProxy : IAsyncDisposable
                     || h.Key.Equals("Connection", StringComparison.OrdinalIgnoreCase)) continue;
                 sb.Append($"{h.Key}: {string.Join(", ", h.Value)}\r\n");
             }
+            long? headContentLength = null;
             foreach (var h in resp.Content.Headers)
             {
-                if (h.Key.Equals("Content-Length", StringComparison.OrdinalIgnoreCase)) continue;
+                if (h.Key.Equals("Content-Length", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (isHead && resp.Content.Headers.ContentLength is long hcl)
+                        headContentLength = hcl;
+                    continue;
+                }
                 sb.Append($"{h.Key}: {string.Join(", ", h.Value)}\r\n");
             }
-            sb.Append($"Content-Length: {respBody.Length}\r\nConnection: close\r\n\r\n");
+            if (isHead)
+            {
+                if (headContentLength is long hcl)
+                    sb.Append($"Content-Length: {hcl}\r\n");
+            }
+            else if (!isBodyless)
+            {
+                sb.Append($"Content-Length: {respBody.Length}\r\n");
+            }
+            sb.Append("Connection: close\r\n\r\n");
             var headBytes = Encoding.ASCII.GetBytes(sb.ToString());
             await clientStream.WriteAsync(headBytes, ct).ConfigureAwait(false);
-            if (respBody.Length > 0)
+            if (!isBodyless && respBody.Length > 0)
                 await clientStream.WriteAsync(respBody, ct).ConfigureAwait(false);
             await clientStream.FlushAsync(ct).ConfigureAwait(false);
         }
@@ -854,7 +874,8 @@ public sealed class SandboxEgressProxy : IAsyncDisposable
         {
             int toRead = (int)Math.Min(chunk.Length, contentLength - ms.Length);
             int n = await stream.ReadAsync(chunk.AsMemory(0, toRead), ct).ConfigureAwait(false);
-            if (n <= 0) break;
+            if (n <= 0)
+                return (null, 400, "Unexpected EOF while reading request body");
             ms.Write(chunk, 0, n);
         }
         return (ms.ToArray(), null, null);

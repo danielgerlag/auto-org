@@ -32,8 +32,9 @@ from .sandbox_cloud import (
 )
 from .sandbox_proxy import (
     build_provision_proxy_ca_cmd,
-    get_configured_cloud_proxy_host,
-    resolve_proxy_ipv4_cidrs,
+    compute_network_policy_hash,
+    get_configured_cloud_firewall_hosts,
+    resolve_proxy_ipv4_cidrs_for_hosts,
 )
 from .file_store import FileStore
 
@@ -79,9 +80,9 @@ def _network_policy(
         "denyOut": ["0.0.0.0/0", "::/0"] if egress != "allow_all" else [],
     }
     if egress == "proxy_only":
-        proxy_host = get_configured_cloud_proxy_host(cfg)
-        if proxy_host:
-            network["allowOut"] = resolve_proxy_ipv4_cidrs(proxy_host, "e2b", resolver=resolver)
+        firewall_hosts = get_configured_cloud_firewall_hosts(cfg, profile_cfg)
+        if firewall_hosts:
+            network["allowOut"] = resolve_proxy_ipv4_cidrs_for_hosts(firewall_hosts, "e2b", resolver=resolver)
         else:
             allowed: list[str] = []
             hosts = profile_cfg.get("allowed_hosts") or []
@@ -219,15 +220,23 @@ class E2BSandboxProvider:
         existing = self._lease_store.load(agent_name, thread_key)
         profile_hash = compute_profile_hash(profile_cfg, self._base_dir)
         requested_egress = str(profile_cfg.get("egress", "deny_all")).strip().lower()
+        net_cfg = network.get("network") or {}
+        network_policy_hash = (
+            compute_network_policy_hash("e2b", requested_egress, list(net_cfg.get("allowOut") or []), list(net_cfg.get("denyOut") or []))
+            if requested_egress in ("deny_all", "proxy_only")
+            else None
+        )
         if (
             existing is not None
             and requested_egress in ("deny_all", "proxy_only")
-            and existing.profile_hash != profile_hash
+            and (
+                existing.profile_hash != profile_hash
+                or existing.metadata.get("networkPolicyHash") != network_policy_hash
+            )
         ):
             raise SandboxError(
                 "PROVIDER_ERROR",
-                f"Existing E2B sandbox '{existing.sandbox_id}' was provisioned with a different profile (hash={existing.profile_hash}) "
-                f"and cannot be safely reused under egress='{requested_egress}'. "
+                f"Existing E2B sandbox '{existing.sandbox_id}' does not match the requested profile/network policy under egress='{requested_egress}'. "
                 "Destroy the existing sandbox lease before re-acquiring with the updated egress policy.",
             )
         created = existing is None
@@ -283,11 +292,14 @@ class E2BSandboxProvider:
             token = response.get("envdAccessToken")
             if not isinstance(token, str) or not token:
                 raise SandboxError("PROVIDER_ERROR", "E2B sandbox response did not include envdAccessToken.")
+            lease_meta = dict(existing.metadata) if existing and existing.metadata else {}
+            if network_policy_hash:
+                lease_meta["networkPolicyHash"] = network_policy_hash
             lease = SandboxLeaseRef(
                 agent_name=agent_name,
                 thread_key=thread_key,
                 profile_name=profile_name,
-                profile_hash=compute_profile_hash(profile_cfg, self._base_dir),
+                profile_hash=profile_hash,
                 backend="e2b",
                 sandbox_id=sandbox_id,
                 host_node=self._host_node,
@@ -302,6 +314,7 @@ class E2BSandboxProvider:
                 ),
                 created_at_utc=existing.created_at_utc if existing else now,
                 last_active_utc=now,
+                metadata=lease_meta,
             )
             sandbox = E2BSandbox(self, profile_cfg, readonly_set, lease, hooks, token)
             sandbox._ensure_workdir(merged_env)

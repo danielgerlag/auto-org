@@ -89,13 +89,19 @@ public sealed class E2BSandboxProvider : IAgentSandboxProvider
         var existing = await _ctx.LeaseStore.LoadAsync(agentName, threadKey, ct).ConfigureAwait(false);
         var profileHash = SandboxConventions.ComputeProfileHash(profile, _ctx.BaseDirectory);
         var requestedEgress = profile.Egress.Trim().ToLowerInvariant();
-        if (existing is not null
-            && requestedEgress is "deny_all" or "proxy_only"
-            && !string.Equals(existing.ProfileHash, profileHash, StringComparison.Ordinal))
+        string? networkPolicyHash = requestedEgress is "deny_all" or "proxy_only"
+            ? CloudSandboxHelpers.ComputeNetworkPolicyHash(BackendName, requestedEgress, network.AllowOut, network.DenyOut)
+            : null;
+        if (existing is not null && requestedEgress is "deny_all" or "proxy_only")
         {
-            throw new SandboxException(SandboxErrorCode.ProviderError,
-                $"Existing E2B sandbox '{existing.SandboxId}' was provisioned with a different profile (hash={existing.ProfileHash}) and cannot be safely reused under egress='{requestedEgress}'. " +
-                "Destroy the existing sandbox lease before re-acquiring with the updated egress policy.");
+            var storedNetHash = existing.Metadata?.GetValueOrDefault("networkPolicyHash");
+            if (!string.Equals(existing.ProfileHash, profileHash, StringComparison.Ordinal)
+                || !string.Equals(storedNetHash, networkPolicyHash, StringComparison.Ordinal))
+            {
+                throw new SandboxException(SandboxErrorCode.ProviderError,
+                    $"Existing E2B sandbox '{existing.SandboxId}' does not match the requested profile/network policy under egress='{requestedEgress}'. " +
+                    "Destroy the existing sandbox lease before re-acquiring with the updated egress policy.");
+            }
         }
         if (existing is null && string.IsNullOrWhiteSpace(profile.Image))
             throw new SandboxException(SandboxErrorCode.ProviderError,
@@ -152,6 +158,8 @@ public sealed class E2BSandboxProvider : IAgentSandboxProvider
             var metadata = existing?.Metadata is null
                 ? new Dictionary<string, string>(StringComparer.Ordinal)
                 : new Dictionary<string, string>(existing.Metadata, StringComparer.Ordinal);
+            if (!string.IsNullOrWhiteSpace(networkPolicyHash))
+                metadata["networkPolicyHash"] = networkPolicyHash;
             var lease = new SandboxLeaseRef(
                 SchemaVersion: 1,
                 AgentName: agentName,
@@ -244,10 +252,11 @@ public sealed class E2BSandboxProvider : IAgentSandboxProvider
             throw new SandboxException(SandboxErrorCode.ProviderError,
                 $"E2B cannot map profile egress policy '{profile.Egress}'.");
 
-        if (CloudSandboxHelpers.TryGetConfiguredCloudProxyHost(binding, out var proxyHost))
+        var firewallHosts = CloudSandboxHelpers.GetConfiguredCloudFirewallHosts(binding, profile);
+        if (firewallHosts.Count > 0)
         {
-            var cidrs = await CloudSandboxHelpers.ResolveProxyIpv4CidrsAsync(
-                proxyHost, BackendName, maxEntries: null, ProxyHostResolver, ct).ConfigureAwait(false);
+            var cidrs = await CloudSandboxHelpers.ResolveProxyIpv4CidrsForHostsAsync(
+                firewallHosts, BackendName, maxEntries: null, ProxyHostResolver, ct).ConfigureAwait(false);
             return new E2BNetworkPolicy(
                 false,
                 cidrs.ToArray(),

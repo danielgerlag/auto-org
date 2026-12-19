@@ -112,7 +112,7 @@ def test_e2b_create_connect_execution_pause_delete_and_daytona_routing() -> None
         sandbox, lease, created, resumed = provider.acquire("Agent", "thread-1", "profile", profile)
         assert created and not resumed
         assert lease.sandbox_id == "sbx-1"
-        assert lease.metadata == {}
+        assert set(lease.metadata.keys()) == {"networkPolicyHash"}
         assert "envdAccessToken" not in str(lease.to_dict())
 
         create_request = requests[0][0]

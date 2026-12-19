@@ -1525,6 +1525,24 @@ public sealed class DirectSandboxApiTests
                 }
             }
 
+            // 4c. Authenticated external_proxy_url + separate proxy_host with credentials includes both IPs in firewall allow-list
+            var dualHostBinding = new SandboxBindingEntry(
+                Backend: "daytona",
+                Profiles: new Dictionary<string, SandboxProfileEntry> { ["e2b-proxy"] = e2bProxyProfile },
+                Options: new Dictionary<string, string>
+                {
+                    ["api_url"] = mockUrl,
+                    ["external_proxy_url"] = "http://corp:secret@203.0.113.66:3128",
+                    ["proxy_host"] = "198.51.100.88"
+                });
+            await using (var mgr = AgentSandboxManager.TryCreate(dualHostBinding, null, new InMemoryAgentThreadStore(), null, "node-dual")!)
+            {
+                await mgr.AcquireAsync("DualHost", "t-4c", e2bProxyProfile);
+                Assert.True(capturedBodies.TryDequeue(out var doc));
+                using (doc)
+                    Assert.Equal("198.51.100.88/32,203.0.113.66/32", doc.RootElement.GetProperty("networkAllowList").GetString());
+            }
+
             // 5. Standalone external_proxy_url (no proxy_host/proxy_port/proxy_public_url) on cloud backend keeps URL verbatim, omits unreachable 127.0.0.1 gateway, scrubs secret
             var standaloneExtBinding = new SandboxBindingEntry(
                 Backend: "daytona",
@@ -1579,15 +1597,30 @@ public sealed class DirectSandboxApiTests
             {
                 await mgr.AcquireAsync("DayProxy", "t-7", e2bProxyProfile);
                 Assert.True(capturedBodies.TryDequeue(out var doc));
+                string? boundOutbound = null;
                 using (doc)
                 {
                     Assert.Equal("203.0.113.77/32", doc.RootElement.GetProperty("networkAllowList").GetString());
-                    var outbound = doc.RootElement.GetProperty("outboundProxyUrl").GetString()!;
-                    Assert.StartsWith("http://aorg:aorg_px_", outbound, StringComparison.Ordinal);
-                    Assert.Contains("@203.0.113.77:", outbound, StringComparison.Ordinal);
+                    boundOutbound = doc.RootElement.GetProperty("outboundProxyUrl").GetString()!;
+                    Assert.StartsWith("http://aorg:aorg_px_", boundOutbound, StringComparison.Ordinal);
+                    Assert.Contains("@203.0.113.77:", boundOutbound, StringComparison.Ordinal);
                     Assert.False(doc.RootElement.TryGetProperty("networkBlockAll", out _));
                     Assert.False(doc.RootElement.TryGetProperty("domainAllowList", out _));
                 }
+
+                // Same-thread reacquisition must keep the existing live lease token active (no 407 revocation)
+                var reAcq = await mgr.AcquireAsync("DayProxy", "t-7", e2bProxyProfile);
+                Assert.False(reAcq.Created);
+                Assert.False(capturedBodies.TryDequeue(out _));
+                var boundTok = new Uri(boundOutbound!).UserInfo["aorg:".Length..];
+                using (var handler = new SocketsHttpHandler { Proxy = new WebProxy($"http://127.0.0.1:{mgr.EgressProxy!.Port}") { Credentials = new NetworkCredential("aorg", boundTok) }, UseProxy = true })
+                using (var proxiedClient = new HttpClient(handler))
+                using (var resp = await proxiedClient.GetAsync("http://blocked.invalid/"))
+                    Assert.Equal(HttpStatusCode.Forbidden, resp.StatusCode);
+
+                // Reacquiring with a different profile/network policy must fail closed
+                var changedProfile = e2bProxyProfile with { Egress = "deny_all" };
+                await Assert.ThrowsAsync<SandboxException>(() => mgr.AcquireAsync("DayProxy", "t-7", changedProfile));
 
                 // Simulate Daytona Tier 1/2 rejecting sandbox-level network override
                 Volatile.Write(ref nextStatusCode, 403);

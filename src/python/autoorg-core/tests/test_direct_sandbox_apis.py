@@ -1177,6 +1177,23 @@ def test_cloud_sandbox_egress_e2b_daytona_firewall_proxy_tokens_and_tier_errors(
             assert "networkBlockAll" not in payload
             assert "domainAllowList" not in payload
 
+            # Same-thread reacquire preserves the active Daytona proxy lease token (no 407 revocation)
+            _, _, created2, _ = mgr.acquire("DayPxPy", "t-7", "p", proxy_profile)
+            assert created2 is False
+            assert not captured
+            from urllib.error import HTTPError as _HTTPError
+            from urllib.parse import urlsplit as _urlsplit
+            from urllib.request import ProxyHandler as _ProxyHandler, build_opener as _build_opener
+            px_parts = _urlsplit(payload["outboundProxyUrl"])
+            re_opener = _build_opener(_ProxyHandler({"http": f"http://{px_parts.username}:{px_parts.password}@127.0.0.1:{mgr.egress_proxy.port}"}))
+            with pytest.raises(_HTTPError) as blk_err:
+                re_opener.open("http://blocked.invalid/", timeout=5)
+            assert blk_err.value.code == 403
+
+            # Reacquire with changed egress/network policy fails closed
+            with pytest.raises(SandboxError):
+                mgr.acquire("DayPxPy", "t-7", "d", deny_profile)
+
             state["status"] = 403
             state["error_body"] = json.dumps({"message": "Network access is restricted and cannot be overridden at the sandbox level."})
             with pytest.raises(SandboxError) as tier_exc:
