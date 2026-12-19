@@ -79,7 +79,7 @@ public static class AutoOrgVisualizerHost
             : null);
         SandboxHttp.Map(app, "/v1", () => options.Engine.Sandboxes, options.AuthorizeRead, sandboxAdminAuth);
         MissionHost.Map(app, "visualizer", "none", Environment.MachineName,
-            ["bootstrap", "dispatch", "roleTasks", "roleTaskQueue", "state", "stateKeys", "flights", "correlations", "telemetry", "memories", "stream",
+            ["bootstrap", "dispatch", "roleTasks", "roleTaskQueue", "state", "stateKeys", "flights", "correlations", "telemetry", "memories", "stream", "counterfactual",
                 .. options.Engine.Sandboxes is not null ? new[] { "sandboxes" } : Array.Empty<string>()],
             options.AuthorizeRead, options.LoginPath);
         return app;
@@ -422,6 +422,9 @@ public static class AutoOrgVisualizerHost
             options.Engine.BroadcastMemorySnapshot(storeName, "curator");
             return Results.Ok(new { action, promoted = count });
         });
+
+        CounterfactualHttp.Map(app, "/api/counterfactual", () => options.Engine, () => options.FoundryConfig.TunableOverrides,
+            () => options.GetRawAorgSource?.Invoke() ?? options.RawAorgSource, options.AuthorizeRead);
     }
 
     /// <summary>

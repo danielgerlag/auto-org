@@ -48,7 +48,8 @@ public sealed record OrgRuntimeConfig(
     DeliveryBindingEntry? DeliveryBinding = null,
     FileStoreBindingEntry? FileBinding = null,
     SandboxBindingEntry? SandboxBinding = null,
-    IReadOnlyDictionary<string, AgentSandboxBindingEntry>? AgentSandboxBindings = null)
+    IReadOnlyDictionary<string, AgentSandboxBindingEntry>? AgentSandboxBindings = null,
+    McpServerBindingEntry? McpServerBinding = null)
 {
     /// <summary>
     /// When true (default), an agent's <c>emit_*</c> tool pins every outbound <c>Id</c> field to the
@@ -199,7 +200,8 @@ public sealed record OrgRuntimeConfig(
             DeliveryBinding: parsed.Delivery,
             FileBinding: parsed.Files,
             SandboxBinding: parsed.Sandboxes,
-            AgentSandboxBindings: parsed.AgentSandboxBindings.Count > 0 ? parsed.AgentSandboxBindings : null);
+            AgentSandboxBindings: parsed.AgentSandboxBindings.Count > 0 ? parsed.AgentSandboxBindings : null,
+            McpServerBinding: parsed.McpServer);
     }
 }
 

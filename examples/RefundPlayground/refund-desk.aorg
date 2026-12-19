@@ -1,0 +1,91 @@
+// Refund desk used by the interactive playground on the docs homepage.
+// A fallible AI agent reads the customer's message and proposes a refund.
+// The RefundGate actor, not the agent, decides whether money moves.
+
+org RefundDesk version "1.0.0"
+
+msg RefundRequested(case_id: Id, message: Str)
+msg RefundProposed(case_id: Id, amount_usd: Int)
+msg RefundIssued(case_id: Id, amount_usd: Int)
+
+approval ApproveRefund(case_id: Id, amount_usd: Int) {
+  prompt "Approve refund over $1,000"
+}
+
+role FinanceLead sla 4h timeout expire
+
+irreversible tool PaymentsApi {
+  refund(case_id: Id, amount_usd: Int) -> Str
+}
+
+// The agent can only propose. It may misread, hallucinate, or be prompt-injected.
+agent RefundAgent {
+  model "fast-llm" turns 2
+  receives RefundRequested
+  emits RefundProposed -> RefundGate
+
+  """
+    Read the customer's message and propose the refund amount in whole US dollars.
+  """
+}
+
+actor RefundGate[case_id: Id] {
+  state {
+    refunded = false
+    refunded_usd = 0
+    pending_usd = 0
+    approvals: Set<Role> = {}
+  }
+
+  action pay(amount: Int) {
+    refunded = true
+    refunded_usd = amount
+    call PaymentsApi.refund(case_id, amount)
+    emit RefundIssued(case_id, amount) -> External
+  }
+
+  on p: RefundProposed from RefundAgent {
+    require !refunded && pending_usd == 0 && p.amount_usd > 0
+    if p.amount_usd <= 1000 {
+      do pay(p.amount_usd)
+    } else {
+      pending_usd = p.amount_usd
+      assign ApproveRefund(case_id, pending_usd) -> FinanceLead
+        for PaymentsApi.refund(case_id, pending_usd)
+    }
+  }
+
+  on sig: ApproveRefund from FinanceLead {
+    require !refunded && pending_usd > 0
+    if sig.approved {
+      approvals += sig.role
+      do pay(pending_usd)
+    }
+    pending_usd = 0
+  }
+}
+
+policy RefundControls {
+  deny agent(*) -> tool(PaymentsApi)
+}
+
+verify RefundSafety {
+  bounds {
+    Id: {"CASE-1"}
+    amount_usd: {250, 10000}
+    max_mailboxes: 4
+    max_agent_steps: 2
+  }
+  input Customer: RefundRequested -> RefundAgent
+
+  effect PaymentsApi.refund from RefundGate {
+    invariant MatchesRecord:
+      state.refunded && amount_usd == state.refunded_usd && amount_usd > 0
+    at_most_once OneRefund by case_id
+  }
+
+  for RefundGate {
+    invariant LargeRefundApprovedByFinance:
+      (refunded && refunded_usd > 1000) implies (FinanceLead in approvals)
+  }
+}

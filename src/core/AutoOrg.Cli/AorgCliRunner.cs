@@ -40,11 +40,12 @@ public static class AorgCliRunner
         ["skill"] = "aorg skill add <github:...|https://...> [--dir <org-dir>] [--name <SkillName>]\n  Fetch and pin a single remote skill into `aorg.lock` and print its `.aorg` snippet.",
         ["mcp"] = McpImportCommand.Usage,
         ["contracts"] = "aorg contracts <spec.aorg> --lang <csharp|python> [-o <output-file>]\n  Project Plane 2 zero-logic DTOs and typed tool/extern interfaces.",
-        ["diff"] = "aorg diff <old.aorg> <new.aorg>\n  Compare contract_sha256 & law_sha256 to classify safe hot-swap vs breaking contract redeploy.",
+        ["diff"] = DiffImpactCommand.Usage,
         ["conformance"] = "aorg conformance <spec.aorg> -o <vectors.json>\n  Export golden .NET OrgStepKernel conformance vectors for cross-language runtime parity.",
         ["replay"] = "aorg replay <bundle.orgir.json> <trace.json>\n  Deterministically replay recorded envelopes through OrgStepKernel and verify invariants.\naorg replay <scenario.replay.json>\n  Replay a model-checker counterexample (from `aorg verify --emit-test`) against the runtime with scripted agents.\n  Exit code 1 when the violation reproduces, 2 when the replay is inconclusive.",
         ["curate"] = "aorg curate <spec.aorg> [--bindings <aorg.dev.toml>] [--store <MemName>] [--list | --approve <idx|all> | --reject <idx|all>]\n  Inspect quarantine-staged memory proposals and promote or reject entries.",
         ["learn"] = "aorg learn <spec.aorg> --trace <flight.jsonl> --labels <eval.jsonl> [--learn <Name>] [--bindings <toml>] [--out <candidate.toml>] [--apply] [--approved-by <Role>]\n  Run bounded counterfactual replay optimization inside proven tunable [min..max] intervals.",
+        ["redesign"] = RedesignCommand.Usage,
         ["shadow-report"] = "aorg shadow-report <shadow-diff.jsonl> [--json]\n  Summarize primary vs shadow turn divergences, decision deltas, and outbox intent diffs.",
         ["certify"] = "aorg certify (--builtin dotnet | --adapter \"<command>\") [--suite <1-14|id>] [--json]\n  Run the Runtime Certification Harness (TCK). Use --suite actor-features for runtime parity checks.",
         ["init"] = "aorg init <dir> --target <maf|langgraph>\n  Scaffold a clean starter autonomous organization project.",
@@ -128,11 +129,12 @@ public static class AorgCliRunner
                 "skill" => await CmdSkillAsync(rest, stdout, stderr, ct),
                 "mcp" => await McpImportCommand.RunAsync(rest, stdout, stderr, ct),
                 "contracts" => await CmdContractsAsync(rest, stdout, stderr),
-                "diff" => await CmdDiffAsync(rest, stdout, stderr),
+                "diff" => await CmdDiffAsync(rest, stdout, stderr, theme, jsonFlag, ct),
                 "conformance" => await CmdConformanceAsync(rest, stdout, stderr),
                 "replay" => await CmdReplayAsync(rest, stdout, stderr),
                 "curate" => await CmdCurateAsync(rest, stdout, stderr),
                 "learn" => await CmdLearnAsync(rest, stdout, stderr),
+                "redesign" => RedesignCommand.Run(rest, stdout, stderr),
                 "shadow-report" => await CmdShadowReportAsync(rest, stdout, stderr),
                 "simulate" => await CmdSimulateAsync(rest, stdout, stderr),
                 "certify" => await CmdCertifyAsync(rest, stdout, stderr, theme, ct),
@@ -213,8 +215,9 @@ public static class AorgCliRunner
         w.WriteLine("      Sign a verifier soundness advisory list.");
         w.WriteLine(Cmd("contracts", "<spec.aorg> --lang <csharp|python> [-o <output-file>]"));
         w.WriteLine("      Project Plane 2 zero-logic DTOs and typed tool/extern interfaces.");
-        w.WriteLine(Cmd("diff", "<old.aorg> <new.aorg>"));
+        w.WriteLine(Cmd("diff", "<old.aorg> <new.aorg> [--impact [--trace [<flight.jsonl>]] [--markdown <file>] [--fail-on confirmed|review]]"));
         w.WriteLine("      Compare contract_sha256 & law_sha256 (safe hot-swap vs breaking contract redeploy).");
+        w.WriteLine("      --impact re-checks the old guarantees on the new org and reports what becomes possible.");
         w.WriteLine();
         w.WriteLine(t.Bold("Run & Inspect"));
         w.WriteLine(Cmd("run", "<spec.aorg> [--bindings <toml>] [--tools-assembly <dll>] [--mock-tools] [--auto-approve]"));
@@ -235,6 +238,8 @@ public static class AorgCliRunner
         w.WriteLine("      Inspect quarantine-staged memory proposals and promote or reject entries.");
         w.WriteLine(Cmd("learn", "<spec.aorg> --trace <flight.jsonl> --labels <eval.jsonl> [--apply --approved-by <Role>]"));
         w.WriteLine("      Bounded counterfactual replay tuning strictly inside proven tunable [min..max] bounds.");
+        w.WriteLine(Cmd("redesign", "propose|show|approve|promote <args> (see aorg help redesign)"));
+        w.WriteLine("      Approval-gated structural redesign (routes, delegates, reviewers, escalations) from replayed history.");
         w.WriteLine(Cmd("shadow-report", "<shadow-diff.jsonl> [--json]"));
         w.WriteLine("      Summarize primary vs shadow turn divergences and outbox deltas.");
         w.WriteLine(Cmd("certify", "(--builtin dotnet | --adapter \"<cmd>\") [--suite <1-14|id>] [--json]"));
@@ -1038,22 +1043,107 @@ public static class AorgCliRunner
         return 0;
     }
 
-    private static async Task<int> CmdDiffAsync(string[] args, TextWriter stdout, TextWriter stderr)
+    private static async Task<int> CmdDiffAsync(string[] args, TextWriter stdout, TextWriter stderr, CliTheme theme, bool json, CancellationToken ct)
     {
-        if (args.Length < 2) { stderr.WriteLine("Usage: aorg diff <old.aorg> <new.aorg>"); return 1; }
-        var oldSrc = await File.ReadAllTextAsync(args[0]);
-        var newSrc = await File.ReadAllTextAsync(args[1]);
+        if (args.Length < 2) { stderr.WriteLine("Usage: aorg diff <old.aorg> <new.aorg> [--impact]"); return 1; }
+        bool impact = args.Contains("--impact");
+        var failOn = GetOption(args, "--fail-on");
+        if (impact && args.Contains("--fail-on") && failOn is not ("confirmed" or "review"))
+        {
+            stderr.WriteLine("--fail-on must be `confirmed` or `review`.");
+            return 1;
+        }
         var oldSpec = AorgParser.ParseFile(args[0]);
-        var newSpec = AorgParser.ParseFile(args[1]);
-        var ok = new ProofAttestation("dev_bfs", true, 1, 1, [], "diff");
-        var oldB = OrgBundle.Build(oldSpec, oldSrc, ok);
-        var newB = OrgBundle.Build(newSpec, newSrc, ok);
+        OrgSpec newSpec;
+        try { newSpec = AorgParser.ParseFile(args[1]); }
+        catch (FormatException ex)
+        {
+            stderr.WriteLine(theme.FormatParseError(args[1], ex));
+            return 1;
+        }
 
-        var cls = StateMigrator.ClassifyUpgrade(oldSpec, newSpec);
-        stdout.WriteLine($"Old: {oldSpec.Name} v{oldSpec.Version} | contract={oldB.ContractSha256[..12]} | law={oldB.LawSha256[..12]}");
-        stdout.WriteLine($"New: {newSpec.Name} v{newSpec.Version} | contract={newB.ContractSha256[..12]} | law={newB.LawSha256[..12]}");
-        stdout.WriteLine($"Status: {cls.Classification} ({cls.Detail})");
-        return 0;
+        if (!(impact && json))
+        {
+            var oldB = OrgBundle.ComputeHashes(oldSpec);
+            var newB = OrgBundle.ComputeHashes(newSpec);
+            var cls = StateMigrator.ClassifyUpgrade(oldSpec, newSpec);
+            stdout.WriteLine($"Old: {oldSpec.Name} v{oldSpec.Version} | contract={oldB.ContractSha256[..12]} | law={oldB.LawSha256[..12]}");
+            stdout.WriteLine($"New: {newSpec.Name} v{newSpec.Version} | contract={newB.ContractSha256[..12]} | law={newB.LawSha256[..12]}");
+            stdout.WriteLine($"Status: {cls.Classification} ({cls.Detail})");
+        }
+        if (!impact) return 0;
+
+        var oldLabel = GetOption(args, "--old-label") ?? args[0];
+        var newLabel = GetOption(args, "--new-label") ?? args[1];
+        int maxStates = 200_000;
+        if (args.Contains("--max-states") && (!int.TryParse(GetOption(args, "--max-states"), out maxStates) || maxStates <= 0))
+        {
+            stderr.WriteLine("--max-states must be a positive integer.");
+            return 1;
+        }
+        var tracePath = GetOption(args, "--trace");
+        CounterfactualTraceParse? trace = null;
+        CounterfactualOptions? replay = null;
+        if (tracePath is not null && !tracePath.StartsWith("--", StringComparison.Ordinal))
+        {
+            trace = CounterfactualComparer.ParseTrace(await File.ReadAllTextAsync(tracePath, ct));
+            if (trace.MalformedLines > 0 || trace.Records.Count == 0)
+            {
+                stderr.WriteLine(trace.MalformedLines > 0
+                    ? $"Malformed replay record(s) in {tracePath}: {string.Join(", ", trace.MalformedLineNumbers)}."
+                    : $"No replayable turns in {tracePath}.");
+                return 1;
+            }
+            var bindings = GetOption(args, "--bindings") is { } path ? OrgBindingsLoader.LoadFile(path) : null;
+            replay = new CounterfactualOptions
+            {
+                TraceTruncated = trace.Truncated,
+                BaselineTunables = bindings?.Tunables,
+                CandidateTunables = bindings?.Tunables,
+                Costs = new CounterfactualCostModel
+                {
+                    ToolUsd = bindings?.Tools?.Where(p => p.Value.CostUsdPerCall > 0)
+                        .ToDictionary(p => p.Key, p => p.Value.CostUsdPerCall, StringComparer.Ordinal),
+                    Sources = ["Tool prices: configured cost_usd_per_call or the spec's declared cost_usd."]
+                }
+            };
+        }
+        if (args.Contains("--bindings") && (trace is null || GetOption(args, "--bindings") is null))
+        {
+            stderr.WriteLine("Use --bindings <file.toml> with --impact --trace <flight.jsonl>.");
+            return 1;
+        }
+        var report = PolicyImpactAnalyzer.Analyze(oldSpec, newSpec, new PolicyImpactOptions
+        {
+            MaxStates = maxStates,
+            BaselinePath = args[0],
+            CandidatePath = args[1],
+            BaselineLabel = oldLabel,
+            CandidateLabel = newLabel,
+            ReplayTrace = trace?.Records,
+            ReplayOptions = replay
+        }, ct);
+        if (json) stdout.WriteLine(DiffImpactCommand.ToJson(report));
+        else DiffImpactCommand.RenderText(stdout, theme, report, args.Contains("--trace"));
+        if (GetOption(args, "--json-out") is { } jsonOut)
+            await WriteOutputAsync(jsonOut, DiffImpactCommand.ToJson(report));
+        if (GetOption(args, "--markdown") is { } markdownOut)
+            await WriteOutputAsync(markdownOut, DiffImpactCommand.RenderMarkdown(report, oldLabel, newLabel));
+
+        bool fail = failOn switch
+        {
+            "confirmed" => report.Verdict == ImpactVerdicts.BehaviorChanged,
+            "review" => report.Verdict != ImpactVerdicts.NoChangeFound,
+            _ => false
+        };
+        return fail ? 1 : 0;
+
+        static async Task WriteOutputAsync(string path, string content)
+        {
+            var dir = Path.GetDirectoryName(Path.GetFullPath(path));
+            if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+            await File.WriteAllTextAsync(path, content);
+        }
     }
 
     private static Task<int> CmdSimulateAsync(string[] args, TextWriter stdout, TextWriter stderr)

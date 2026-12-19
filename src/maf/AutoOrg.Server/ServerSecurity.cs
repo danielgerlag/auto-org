@@ -191,8 +191,8 @@ public sealed class ServerSecurityPolicy
         switch (segs.Length)
         {
             case 1:
-                // GET /healthz
-                return Is(0, "healthz");
+                // GET /healthz, POST /mcp (the MCP gateway answers other methods with 405 itself)
+                return Is(0, "healthz") || Is(0, "mcp");
             case 2:
                 // POST /v1/files
                 return HttpMethods.IsPost(method ?? "") && Is(0, "v1") && Is(1, "files");
@@ -563,6 +563,15 @@ public sealed class ServerSecurityPolicy
             .Concat(ctx.User.FindAll("role"))
             .Select(c => c.Value)
             .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>The verified JWT subject when JWT auth is configured and the caller carries <paramref name="role"/>; otherwise null.</summary>
+    public string? JwtPrincipalWithRole(HttpContext ctx, string role)
+    {
+        if (!_jwtEnabled || ctx.User.Identity?.IsAuthenticated != true || !JwtRoles(ctx).Contains(role))
+            return null;
+        var subject = ctx.User.FindFirst("sub")?.Value;
+        return string.IsNullOrWhiteSpace(subject) ? null : subject;
+    }
 
     private static bool MatchesPrincipalPattern(string pattern, string principalId)
     {

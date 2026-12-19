@@ -170,6 +170,8 @@ public static class ControlPlaneHostBuilder
         string? baseBindingsDir = !string.IsNullOrWhiteSpace(options.BindingsPath)
             ? Path.GetDirectoryName(Path.GetFullPath(options.BindingsPath))
             : Directory.GetCurrentDirectory();
+        if (baseBindings?.McpServer is not null)
+            throw new NotSupportedException("[mcp_server] is not supported in --mode api yet; run the org as an appliance (`--mode appliance`) to expose MCP tools.");
         // [ingress] is host-level: the inbox settings come from the server bindings only (deployed bindings are rejected).
         var ingressBinding = options.ApplyIngressOverrides(baseBindings?.Ingress);
         var inboxEnabled = InboxStoreFactory.IsEnabled(ingressBinding, baseBindings?.Actors);
@@ -1885,6 +1887,9 @@ public static class ControlPlaneHostBuilder
 
     private static void ValidateApiModeBindings(OrgBindingsConfig parsed, string? baseDir)
     {
+        if (parsed.McpServer is not null)
+            throw new UnauthorizedAccessException(
+                "[mcp_server] is not supported in --mode api; expose MCP tools from an appliance (`--mode appliance`).");
         if (parsed.Ingress is not null)
             throw new UnauthorizedAccessException(
                 "[ingress] cannot be set in deployed bindings; configure ingress limits in the server's --bindings file.");

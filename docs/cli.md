@@ -9,13 +9,30 @@ description: Complete aorg CLI reference and AI agent authoring/implementation s
 
 ### Install
 
-**Option 1: Prebuilt standalone binary (no `.NET SDK` required)**
+The examples on `main` use the current `.aorg` grammar, which can be newer than a released CLI. Use a CLI built from the same clone as your examples, or pair a released CLI with that release's examples. See [Installing](/installing#aorg-cli) for Homebrew, winget, and Windows commands.
 
-Download the archive for your platform (`linux-x64`, `linux-arm64`, `osx-arm64`, `osx-x64`, or `win-x64`) and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/danielgerlag/auto-org/releases) (or the `binaries-<rid>` workflow artifact on [CI runs](https://github.com/danielgerlag/auto-org/actions/workflows/ci.yml)):
+**Option 1: Standalone binary built from your clone (matches the current examples)**
+
+Building needs the `.NET 10 SDK` once. The resulting self-contained `aorg` runs without `.NET`:
 
 ```bash
 # macOS / Linux (set RID to osx-arm64, osx-x64, linux-x64, or linux-arm64)
-VERSION="v0.1.0-preview.4"
+git clone https://github.com/danielgerlag/auto-org.git && cd auto-org
+RID="osx-arm64"
+dotnet publish src/core/AutoOrg.Cli -c Release -r "$RID" --self-contained \
+  -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:DebugType=None \
+  -o ~/.local/bin
+```
+
+Rebuild after `git pull`. To skip installing, run from source with `dotnet run --project src/core/AutoOrg.Cli -- <command>`.
+
+**Option 2: Prebuilt release binary (no `.NET SDK` required)**
+
+Download the archive for your platform (`linux-x64`, `linux-arm64`, `osx-arm64`, `osx-x64`, or `win-x64`) and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/danielgerlag/auto-org/releases). Each block also clones the examples from the same release:
+
+```bash
+# macOS / Linux (set RID to osx-arm64, osx-x64, linux-x64, or linux-arm64)
+VERSION="v0.1.0-preview.10"
 RID="osx-arm64"
 mkdir -p ~/.local/bin
 curl -fsSL "https://github.com/danielgerlag/auto-org/releases/download/${VERSION}/aorg-${RID}.tar.gz" \
@@ -23,25 +40,27 @@ curl -fsSL "https://github.com/danielgerlag/auto-org/releases/download/${VERSION
 chmod +x ~/.local/bin/aorg
 # macOS only (if Gatekeeper blocks the unsigned binary):
 # xattr -d com.apple.quarantine ~/.local/bin/aorg
+git clone --depth 1 --branch "$VERSION" https://github.com/danielgerlag/auto-org.git "auto-org-$VERSION"
 ```
 
 ```powershell
 # Windows (PowerShell, win-x64)
-$Version = "v0.1.0-preview.4"
+$Version = "v0.1.0-preview.10"
 New-Item -ItemType Directory -Force "$HOME\.local\bin" | Out-Null
 Invoke-WebRequest "https://github.com/danielgerlag/auto-org/releases/download/$Version/aorg-win-x64.zip" -OutFile aorg.zip
 Expand-Archive aorg.zip -DestinationPath "$HOME\.local\bin" -Force
+git clone --depth 1 --branch $Version https://github.com/danielgerlag/auto-org.git "auto-org-$Version"
 ```
 
-Verify checksums against `SHA256SUMS.txt` using `sha256sum -c` (Linux) or `shasum -a 256 -c` (macOS). For stable (non-prerelease) releases you can also use `/releases/latest/download/aorg-<rid>.tar.gz`.
+Verify checksums against `SHA256SUMS.txt` using `sha256sum -c` (Linux) or `shasum -a 256 -c` (macOS). For stable (non-prerelease) releases you can also use `/releases/latest/download/aorg-<rid>.tar.gz`, then clone the tag reported by `aorg --version`.
 
-**Option 2: `.NET 10` global tool (NuGet.org)**
+**Option 3: `.NET 10` global tool (NuGet.org)**
 
 ```bash
 dotnet tool install -g AutoOrg.Cli --prerelease
 ```
 
-Or run from source with `dotnet run --project src/core/AutoOrg.Cli -- <command>`.
+This installs a released CLI, so clone the tag that matches `aorg --version`, as in Option 2.
 
 ### Commands
 
@@ -63,12 +82,13 @@ Use `aorg ui [--connect <origin>]... [--config fleet.json] [--port 5180]` for a 
 | `aorg skill add <github:...\|https://...> [--dir <dir>] [--name <SkillName>]` | Fetches and pins a remote skill into `aorg.lock` and prints its `.aorg` declaration snippet. |
 | `aorg mcp import (--url <url> \| --cmd <cmd> \| --stdio "<cmd>" \| --bindings <toml> --tool <Name> \| --mcp-json <json> [--server <name>] \| -- <cmd> <args...>) [--name <Name>] [--snippet] [--single] [--effect <class>] [-o <file.aorg>] [--emit-bindings <file.toml>] [--json]` | Introspects any stdio or Streamable HTTP MCP server via JSON-RPC `tools/list` (with pagination) and generates an importable `.aorg` `lib` (or bare `--snippet` `tool` blocks) plus matching `[tools.<Name>]` TOML bindings (including `map.*` entries for sanitized op names). Splits tools by MCP `annotations` (`readOnlyHint` → `<Name>Read`, `destructiveHint` → `<Name>Irreversible`, otherwise `<Name>Mutate`) when annotations differ, unless `--single` or `--effect` is passed. |
 | `aorg contracts <spec.aorg> --lang csharp\|python [-o <file>]` | Generates zero-logic typed message DTOs, enums, name constants, and tool interfaces (`I*Tool` in C# or `Protocol` in Python). |
-| `aorg diff <old.aorg> <new.aorg>` | Compares `contract_sha256`, `law_sha256`, and actor state schemas to classify an upgrade as `NO_SEMANTIC_CHANGE`, `HOT_SWAP_SAFE`, `MIGRATION_SAFE`, or `REDEPLOY_REQUIRED`. |
+| `aorg diff <old.aorg> <new.aorg> [--impact [--trace [<flight.jsonl> [--bindings <file.toml>]]] [--json] [--json-out <file>] [--markdown <file>] [--max-states N] [--fail-on confirmed\|review] [--old-label <name>] [--new-label <name>]]` | Compares `contract_sha256`, `law_sha256`, and actor state schemas to classify an upgrade as `NO_SEMANTIC_CHANGE`, `HOT_SWAP_SAFE`, `MIGRATION_SAFE`, or `REDEPLOY_REQUIRED`. `--impact` adds a [behavioral policy diff](#behavioral-policy-diffs): re-check the old guarantees, flag changed authority or coverage, and optionally replay historical requests. |
 | `aorg conformance <spec.aorg> -o <vectors.json>` | Exports golden deterministic step-kernel execution vectors for cross-language runtime parity tests. |
 | `aorg replay <bundle.orgir.json> <trace.json\|trace.jsonl>` | Deterministically replays recorded execution traces (including pre-commit judge/tool results) to verify invariants and deduplication offline. |
 | `aorg replay <scenario.replay.json>` | Replays a model-checker counterexample written by `aorg verify --emit-test` against the real `OrgFabricEngine` with scripted agents, tools, judges, and approvals, and prints whether the violation reproduces plus a step-by-step log. Exits `1` when it reproduces, `2` when the replay is inconclusive, `0` otherwise. |
 | `aorg curate <spec.aorg> [--bindings <file.toml>] [--store <Mem>] [--list \| --approve <idx\|all> \| --reject <idx\|all>]` | Inspects quarantine-staged memory proposals with closest-canonical diff previews and promotes or discards entries. |
 | `aorg learn <spec.aorg> --trace <flight.jsonl> --labels <eval.jsonl> [--learn <Name>] [--bindings <file.toml>] [--out <candidate.toml>] [--apply] [--approved-by <Role>]` | Runs bounded counterfactual replay optimization strictly inside proven tunable `[min..max]` intervals against a frozen evaluator, enforcing `require_approval` before promotion. |
+| `aorg redesign propose <spec.aorg> --space <space.json> --trace <flight.jsonl> [--labels <eval.jsonl>] [--bindings <toml>] [-o <proposal.json>]`<br>`aorg redesign show\|approve\|promote ...` | Proposes structural changes (routes, delegates, reviewers, escalations) permitted by a human-authored space, gated on conclusive replay improvement against a frozen objective, unchanged protected law, bounded verification and mutation testing; promotion requires a signed approval from a trusted key for the space's approval role. See [Structural Redesign](/structural-redesign). |
 | `aorg shadow-report <shadow-diff.jsonl> [--json]` | Summarizes primary vs shadow turn divergence counts, rate, decision deltas, and outbox intent diffs from `.NET` or `Python` shadow logs. |
 | `aorg certify (--builtin dotnet \| --adapter "<cmd>") [--suite <1-14\|id>] [--json]` | Runs the Runtime Certification Harness (TCK) against .NET or a JSON-lines stdio adapter. Use `--suite actor-features` (suite 11) for actor and expression parity. |
 | `aorg run <spec.aorg> [--bindings <file.toml>] [--tools-assembly <path.dll>] [--opt k=v] [--mock-tools] [--auto-approve]` | Executes scenarios in the terminal using either a compiled `.NET` tool plugin (`--tools-assembly`) or recording stubs for `tool` and `extern` calls (`--mock-tools`). Note: `--mock-tools` stubs tools/externs only; specs containing LLM `judge` or `agent` blocks still call the provider in `--bindings`. |
@@ -86,6 +106,58 @@ Use `aorg ui [--connect <origin>]... [--config fleet.json] [--port 5180]` for a 
 | `aorg undeploy kubernetes` / `aorg deploy kubernetes --destroy` | Uninstalls the release, deletes its persistent volume claims unless `--keep-volumes`, and deletes the namespace when `aorg deploy kubernetes` created it. |
 
 `aorg deploy aws` uses the AWS SDK for .NET credential chain (`--profile`, `--region`, or the environment). `aorg deploy azure` uses `Azure.Identity.DefaultAzureCredential` (`az login`, Managed Identity, or service principal env vars). `aorg deploy gcp` uses Google application default credentials (`gcloud auth application-default login` or `GOOGLE_APPLICATION_CREDENTIALS`) and a local `terraform`. All three mask secret parameters as `***` and require an explicit client IPv4 CIDR (`--allowed-cidr`) because `admin_api_key` does not authenticate `POST /v1/ingress`. `aorg deploy kubernetes` uses your kubeconfig and keeps the service `ClusterIP` unless you add an Ingress or a LoadBalancer, which needs `--allowed-cidr`. Hosting details are in [Deploying to AWS](./deploy-aws.md), [Deploying to Azure](./deploy-azure.md), [Deploying to Google Cloud](./deploy-gcp.md), and [Deploying to Kubernetes](./deploy-kubernetes.md).
+
+### Behavioral policy diffs
+
+Both versions of an org can pass `aorg verify` while the new one allows something the old one forbade: a pull request can relax a threshold and rewrite the matching invariant in the same edit. `aorg diff <old.aorg> <new.aorg> --impact` keeps the old version's guarantees, taken from the old file, and checks them against the new org with the same model checker as `aorg verify`. The legacy classification is printed first and is unchanged.
+
+The check uses the original scenario's limits and the combined numeric representatives for matching input fields on both sides. This avoids blaming the candidate for an older bug that only became visible at a new boundary. `--max-states N` caps each search, including scenarios with a higher `max_states` declaration.
+
+```bash
+aorg diff desk-main.aorg desk.aorg --impact
+# Status: HOT_SWAP_SAFE (...)
+# Behavioral impact: BEHAVIOR_CHANGED (confirmed=2, potential=2, unsupported=0, bounded=2)
+#   CONFIRMED SupportGuarantees.RefundRequiresApproval [effect] (desk-main.aorg:161)
+#       baseline: PaymentApi.issue_refund from RefundGateActor: (amount_usd > 100) implies approved_by(Manager, ...)
+#       candidate now declares: PaymentApi.issue_refund from RefundGateActor: (amount_usd > 500) implies approved_by(Manager, ...)
+#       Step 3: [Agent:SupportAgent] nondet emit DraftResolution(..., refund_usd=101) -> RefundGateActor (desk.aorg:67)
+#       Step 4: [RefundGateActor[T1]] on DraftResolution from SupportAgent [effect violation RefundRequiresApproval ...] (desk.aorg:107)
+#   POTENTIAL   [routing] Decision `RefundTier` row 2 changed: `usd <= 100 => "AutoPay"` -> `usd <= 500 => "AutoPay"`
+```
+
+Every result has one of four statuses, and anything that could not be compared is reported rather than passed:
+
+| Status | Meaning |
+| --- | --- |
+| `confirmed` | The old version held the guarantee and the new one violates it. A counterexample trace links each step to its `.aorg` source line (`--trace` adds the guards and state changes of every step). |
+| `potential` | A structural change that widens what can happen, without a confirming trace: a withdrawn or rewritten guarantee that still holds only because nothing exercises the difference, a claim that became vacuous, an agent that gained a tool, memory permission, message route or higher limit, a removed `policy` rule, a new sender accepted by an actor, an irreversible tool no longer declared irreversible, a removed or weakened approval (`assign`, `escalate`, approval declaration, role or prompt), a changed decision row, and narrowed bounds, removed inputs, lost coverage or newly unprotected irreversible operations. |
+| `bounded` | The old guarantee still holds on the new org within the old verify block's finite bounds. This is bounded evidence, not an unbounded proof. |
+| `unsupported` | The comparison could not be made: the guarantee no longer binds to the new spec (for example a renamed actor or field), the old version did not establish it either, the state budget ran out (raise `--max-states`), or the claim needs induction (`conservation` and `same key` claims; use `aorg prove`). |
+
+The verdict is `BEHAVIOR_CHANGED` when anything is confirmed, `REVIEW_REQUIRED` when anything is potential or unsupported, and `NO_BEHAVIOR_CHANGE_FOUND` otherwise. The command exits 0 unless `--fail-on confirmed` (fail on confirmed changes) or `--fail-on review` (fail on anything but `NO_BEHAVIOR_CHANGE_FOUND`) is passed. `--json` prints the structured report instead of text; `--json-out` and `--markdown` write it, the Markdown as a pull-request summary in which every name and expression from the specs is escaped. `--old-label` and `--new-label` set the file names shown in output.
+
+To estimate operational impact too, supply a [recorded replay log](/observability#counterfactual-replay-in-mission-control-what-if):
+
+```bash
+aorg diff old.aorg new.aorg --impact --trace flight.jsonl --markdown impact.md
+```
+
+With a file, `--trace` replays both laws in isolation and adds changed, uncertain, incompatible and incomplete request counts, approval workload and priced versus unpriced calls. No effects are dispatched. The old spec is assumed to match the recording. By default each side uses its own declared tunables and tool prices; `--bindings <file.toml>` supplies shared tunable overrides and tool prices for both. Invalid recordings fail; a trace longer than 50,000 turns is flagged as partial. Replay differences or partial results require review, **not** a confirmed proof violation. Markdown shows aggregate estimates only; JSON also contains the detailed `replay` report, so treat it as sensitive.
+
+In GitHub Actions, set `impact-base-ref` on `danielgerlag/auto-org/actions/verify-dashboard` (with `fetch-depth: 0` on checkout) to run `--impact` on every modified or renamed `.aorg` file under `paths` and append the results to the job summary:
+
+```yaml
+- uses: actions/checkout@v4
+  with:
+    fetch-depth: 0
+- uses: danielgerlag/auto-org/actions/verify-dashboard@main
+  with:
+    paths: specs
+    impact-base-ref: ${{ github.event.pull_request.base.sha }}
+    impact-fail-on: never   # or confirmed / review
+```
+
+The base commit is checked out in a temporary worktree so relative imports resolve. New, deleted and uncomparable specs are flagged for review in the summary. The action writes `impact/summary.md` and one JSON report per compared spec to the dashboard directory, and exposes `impact-summary-file` and `impact-verdict` outputs.
 
 ### Assurance policies
 

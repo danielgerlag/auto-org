@@ -20,20 +20,26 @@
 
 **Updating an existing spec?** The source grammar has changed. The `org` or `lib` header now applies to the whole file. See the [migration checklist](./docs/language.md#updating-existing-specs) for declarations, handlers, and proofs. Use a CLI built from the same revision as your examples.
 
+## Try it in your browser (no install)
+
+**[Break an approval gate in the playground →](https://danielgerlag.github.io/auto-org/#try-it)** Send a scripted agent a $10,000 refund request and watch the gate hold it for approval. Then weaken the rule, inspect the verifier's counterexample, and repair it. Every result is recorded from real `aorg verify` and `aorg replay` runs of [`examples/RefundPlayground`](./examples/RefundPlayground/README.md).
+
 ## Quick start (offline, no API keys)
 
-Install the `aorg` CLI (standalone binary from [GitHub Releases](https://github.com/danielgerlag/auto-org/releases) or `dotnet tool install -g AutoOrg.Cli --prerelease`; see [Installing](https://danielgerlag.github.io/auto-org/installing)), then verify and run a zero-LLM example:
+The examples on `main` use the newest grammar, which can be ahead of the latest release. Run them with a CLI built from the same clone (requires the [`.NET 10 SDK`](https://dotnet.microsoft.com/download)):
 
 ```bash
 git clone https://github.com/danielgerlag/auto-org.git
 cd auto-org
 
 # Verify a 45-line zero-LLM expense checker (static checks + SMT + BFS)
-aorg verify examples/learning-curve/01-hello-actor.aorg
+dotnet run --project src/core/AutoOrg.Cli -- verify examples/learning-curve/01-hello-actor.aorg
 
 # Run an interactive human approval gate in the browser at http://127.0.0.1:5180
-aorg viz examples/learning-curve/02-human-gate.aorg --mock-tools --port 5180
+dotnet run --project src/core/AutoOrg.Cli -- viz examples/learning-curve/02-human-gate.aorg --mock-tools --port 5180
 ```
+
+To get a standalone `aorg` that matches this clone, build it with `dotnet publish` ([Installing, Option A](https://danielgerlag.github.io/auto-org/installing#option-a-standalone-binary-built-from-your-clone)). With a released `aorg` (standalone binary from [GitHub Releases](https://github.com/danielgerlag/auto-org/releases) or `dotnet tool install -g AutoOrg.Cli --prerelease`; see [Installing](https://danielgerlag.github.io/auto-org/installing)), clone the examples from the matching release tag instead, for example `git clone --branch v0.1.0-preview.10 https://github.com/danielgerlag/auto-org.git` for `aorg` `0.1.0-preview.10`, and run the same commands with `aorg`.
 
 Running pre-compiled bundles in Python requires no `.NET SDK`:
 
@@ -41,6 +47,15 @@ Running pre-compiled bundles in Python requires no `.NET SDK`:
 pip install --pre autoorg-langgraph
 python examples/ExternContractGate/langgraph/app.py
 ```
+
+## Put one workflow under review
+
+| Goal | Start here |
+| --- | --- |
+| Give an existing agent access to the expense workflow, not the payout tool | [Expose a verified input over MCP](https://danielgerlag.github.io/auto-org/server#_9-verified-workflows-as-mcp-tools-mcp-server) |
+| Find out what a pull request allows that the old rules forbade | [`aorg diff --impact`](https://danielgerlag.github.io/auto-org/cli#behavioral-policy-diffs) |
+| Try a different rule on recorded traffic without making new tool or model calls | [Mission Control → What if](https://danielgerlag.github.io/auto-org/observability#counterfactual-replay-in-mission-control-what-if) |
+| Propose a better route, preserve the original guarantees and require signed approval | [Offline redesign example](./examples/RefundDeskRedesign/README.md) |
 
 ## Runtimes and providers
 

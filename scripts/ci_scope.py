@@ -73,6 +73,7 @@ RULES = (
      {"persistence"}),
     (("scripts/*verify_persistence_tla.py",), {"persistence_tla"}),
     (("scripts/*verify_examples.py",), {"dotnet_examples", "python", "snippets"}),
+    (("scripts/*build_verification_playground.py",), {"dotnet_examples"}),
     (("scripts/publish_binaries.sh",), {"binaries"}),
 )
 

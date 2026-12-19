@@ -771,7 +771,7 @@ public static class ServerOpenApi
             """;
     }
 
-    private static JsonObject BuildMessageSchema(MsgDecl msg, IReadOnlyDictionary<string, IReadOnlyList<string>> enums)
+    internal static JsonObject BuildMessageSchema(MsgDecl msg, IReadOnlyDictionary<string, IReadOnlyList<string>> enums)
     {
         var props = new JsonObject();
         var req = new JsonArray();

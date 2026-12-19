@@ -184,6 +184,32 @@ public sealed record DeliveryBindingEntry(
 /// <summary>`[delivery.targets.&lt;Target&gt;]`: per-target receiver concurrency cap for internal delivery.</summary>
 public sealed record DeliveryTargetEntry(int MaxConcurrency = 0);
 
+/// <summary>
+/// `[mcp_server]`: opt-in inbound MCP (Streamable HTTP) service that exposes explicitly listed, verified ingress
+/// routes as typed MCP tools. Nothing is exposed unless a `[mcp_server.tools.&lt;name&gt;]` section names it.
+/// </summary>
+public sealed record McpServerBindingEntry(
+    bool Enabled = true,
+    string? Token = null,
+    string? JwtRole = null,
+    IReadOnlyList<string>? AllowedOrigins = null,
+    double WaitSeconds = 20,
+    string? Instructions = null,
+    IReadOnlyDictionary<string, McpServerToolEntry>? Tools = null)
+{
+    public IReadOnlyDictionary<string, McpServerToolEntry> ToolMap =>
+        Tools ?? new Dictionary<string, McpServerToolEntry>(StringComparer.Ordinal);
+}
+
+/// <summary>`[mcp_server.tools.&lt;name&gt;]`: one MCP tool bound to one verified external route (`sender: message -> target`).</summary>
+public sealed record McpServerToolEntry(
+    string Target,
+    string Message,
+    string Sender,
+    string? Description = null,
+    string? Title = null,
+    bool Destructive = true);
+
 public sealed record SkillBindingEntry(string SourcePath);
 
 public sealed record SandboxSeedFileEntry(
@@ -270,7 +296,8 @@ public sealed record OrgBindingsConfig(
     DeliveryBindingEntry? Delivery = null,
     FileStoreBindingEntry? Files = null,
     SandboxBindingEntry? Sandboxes = null,
-    IReadOnlyDictionary<string, AgentSandboxBindingEntry>? AgentSandboxes = null)
+    IReadOnlyDictionary<string, AgentSandboxBindingEntry>? AgentSandboxes = null,
+    McpServerBindingEntry? McpServer = null)
 {
     public string? ProviderValue(string provider, string key)
     {
@@ -343,6 +370,8 @@ public static class OrgBindingsLoader
         var ingressTargets = new Dictionary<string, IngressTargetEntry>(StringComparer.Ordinal);
         DeliveryBindingEntry? deliveryBinding = null;
         var deliveryTargets = new Dictionary<string, DeliveryTargetEntry>(StringComparer.Ordinal);
+        McpServerBindingEntry? mcpServerBinding = null;
+        var mcpServerTools = new Dictionary<string, McpServerToolEntry>(StringComparer.Ordinal);
         CompactionBindingEntry? threadCompaction = null;
         CopilotBindingEntry? copilotBinding = null;
         SandboxBindingEntry? sandboxBinding = null;
@@ -556,6 +585,21 @@ public static class OrgBindingsLoader
                 var targetName = Unquote(section["ingress.targets.".Length..]);
                 ingressTargets[targetName] = ParseIngressTargetSection(targetName, currentRawProps);
             }
+            else if (section == "mcp_server")
+            {
+                if (mcpServerBinding is not null || sectionIsArrayTable)
+                    throw new OrgBindingsValidationException("Only one [mcp_server] section is allowed.");
+                mcpServerBinding = ParseMcpServerSection(currentRawProps, currentProps, Expand);
+            }
+            else if (section.StartsWith("mcp_server.tools.", StringComparison.Ordinal))
+            {
+                var toolName = Unquote(section["mcp_server.tools.".Length..]);
+                if (sectionIsArrayTable || mcpServerTools.ContainsKey(toolName))
+                    throw new OrgBindingsValidationException($"[mcp_server.tools.{toolName}] is declared more than once.");
+                mcpServerTools[toolName] = ParseMcpServerToolSection(toolName, currentRawProps, currentProps);
+            }
+            else if (section.StartsWith("mcp_server.", StringComparison.Ordinal))
+                throw new OrgBindingsValidationException($"Unknown section [{section}]. Expected [mcp_server.tools.<name>].");
             else if (section == "delivery")
             {
                 deliveryBinding = ParseDeliverySection(currentRawProps);
@@ -768,6 +812,8 @@ public static class OrgBindingsLoader
                 tunables[key] = double.Parse(val, CultureInfo.InvariantCulture);
             else
             {
+                if ((section == "mcp_server" || section.StartsWith("mcp_server.tools.", StringComparison.Ordinal)) && currentRawProps.ContainsKey(key))
+                    throw new OrgBindingsValidationException($"Duplicate key '{key}' in [{section}].");
                 currentProps[key] = Expand(Unquote(val));
                 currentRawProps[key] = val;
             }
@@ -777,6 +823,8 @@ public static class OrgBindingsLoader
             ingressBinding = (ingressBinding ?? new IngressBindingEntry()) with { Targets = ingressTargets };
         if (deliveryTargets.Count > 0)
             deliveryBinding = (deliveryBinding ?? new DeliveryBindingEntry()) with { Targets = deliveryTargets };
+        if (mcpServerTools.Count > 0)
+            mcpServerBinding = (mcpServerBinding ?? new McpServerBindingEntry()) with { Tools = mcpServerTools };
 
         if (sandboxBinding is not null || sandboxProfiles.Count > 0 || sandboxProfileEnvs.Count > 0
             || sandboxProfileSeeds.Count > 0 || sandboxProfileCreds.Count > 0 || sandboxProfileIdentities.Count > 0)
@@ -829,8 +877,67 @@ public static class OrgBindingsLoader
             deliveryBinding,
             fileBinding,
             sandboxBinding,
-            agentSandboxes.Count > 0 ? agentSandboxes : null);
+            agentSandboxes.Count > 0 ? agentSandboxes : null,
+            mcpServerBinding);
     }
+
+    private static readonly string[] McpServerKeys = ["enabled", "token", "jwt_role", "allowed_origins", "wait_sec", "instructions"];
+    private static readonly string[] McpServerToolKeys = ["target", "message", "sender", "description", "title", "destructive"];
+
+    private static McpServerBindingEntry ParseMcpServerSection(
+        Dictionary<string, string> raw, Dictionary<string, string> expanded, Func<string, string> expand)
+    {
+        foreach (var pk in raw.Keys)
+            if (!McpServerKeys.Contains(pk, StringComparer.Ordinal))
+                throw new OrgBindingsValidationException($"Unknown key '{pk}' in [mcp_server]. Expected one of: {string.Join(", ", McpServerKeys)}.");
+
+        double wait = 20;
+        if (raw.TryGetValue("wait_sec", out var rawWait)
+            && (!double.TryParse(rawWait, NumberStyles.Float, CultureInfo.InvariantCulture, out wait) || !double.IsFinite(wait) || wait < 0 || wait > 300))
+            throw new OrgBindingsValidationException($"[mcp_server].wait_sec must be a number in [0, 300] (got '{rawWait}').");
+
+        string? Text(string key) => expanded.TryGetValue(key, out var v) && !string.IsNullOrWhiteSpace(v) ? v.Trim() : null;
+        foreach (var credential in new[] { "token", "jwt_role" })
+            if (raw.ContainsKey(credential) && Text(credential) is null)
+                throw new OrgBindingsValidationException($"[mcp_server].{credential} is empty. Is its environment variable set?");
+        return new McpServerBindingEntry(
+            Enabled: ParseBool(raw, "enabled", "mcp_server", fallback: true),
+            Token: Text("token"),
+            JwtRole: Text("jwt_role"),
+            AllowedOrigins: raw.TryGetValue("allowed_origins", out var rawOrigins) ? ParseStringArray(rawOrigins, expand) : null,
+            WaitSeconds: wait,
+            Instructions: Text("instructions"));
+    }
+
+    private static McpServerToolEntry ParseMcpServerToolSection(
+        string toolName, Dictionary<string, string> raw, Dictionary<string, string> expanded)
+    {
+        var where = $"[mcp_server.tools.{toolName}]";
+        if (toolName.Length is 0 or > 64 || !toolName.All(c => char.IsAsciiLetterOrDigit(c) || c is '_' or '-'))
+            throw new OrgBindingsValidationException($"{where}: MCP tool names must be 1-64 characters of A-Z, a-z, 0-9, '_' or '-'.");
+        foreach (var pk in raw.Keys)
+            if (!McpServerToolKeys.Contains(pk, StringComparer.Ordinal))
+                throw new OrgBindingsValidationException($"Unknown key '{pk}' in {where}. Expected one of: {string.Join(", ", McpServerToolKeys)}.");
+        string Required(string key) => expanded.TryGetValue(key, out var v) && !string.IsNullOrWhiteSpace(v)
+            ? v.Trim()
+            : throw new OrgBindingsValidationException($"{where}.{key} is required.");
+        string? Optional(string key) => expanded.TryGetValue(key, out var v) && !string.IsNullOrWhiteSpace(v) ? v.Trim() : null;
+        return new McpServerToolEntry(
+            Target: Required("target"),
+            Message: Required("message"),
+            Sender: Required("sender"),
+            Description: Optional("description"),
+            Title: Optional("title"),
+            Destructive: ParseBool(raw, "destructive", where.Trim('[', ']'), fallback: true));
+    }
+
+    private static bool ParseBool(Dictionary<string, string> raw, string key, string section, bool fallback)
+        => !raw.TryGetValue(key, out var v) ? fallback : v.Trim() switch
+        {
+            "true" => true,
+            "false" => false,
+            _ => throw new OrgBindingsValidationException($"[{section}].{key} must be true or false (got '{v}').")
+        };
 
     private static readonly string[] IngressKeys =
     [
@@ -1044,7 +1151,7 @@ public static class OrgBindingsLoader
     private static bool IsProviderSection(string section) =>
         section.Length > 0
         && !section.Contains('.', StringComparison.Ordinal)
-        && section is not ("tunables" or "threads" or "actors" or "files" or "checkpointer" or "telemetry" or "shadow" or "copilot" or "server" or "ingress" or "delivery" or "sandboxes" or "agents");
+        && section is not ("tunables" or "threads" or "actors" or "files" or "checkpointer" or "telemetry" or "shadow" or "copilot" or "server" or "ingress" or "delivery" or "sandboxes" or "agents" or "mcp_server");
 
     private static SandboxBindingEntry ParseSandboxesSection(
         Dictionary<string, string> raw,

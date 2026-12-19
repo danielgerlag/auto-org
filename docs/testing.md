@@ -185,6 +185,12 @@ Check whether an edit to your `.aorg` spec requires redeploying Plane 3 tool ada
 aorg diff main-desk.aorg new-desk.aorg
 ```
 
+Add `--impact` to also re-check the old version's guarantees against the new spec and report what the edit makes possible, even when both versions pass their own proofs (see [Behavioral policy diffs](/cli#behavioral-policy-diffs)):
+
+```bash
+aorg diff main-desk.aorg new-desk.aorg --impact --fail-on confirmed
+```
+
 ### Cross-language golden parity (`aorg conformance`)
 
 Export golden .NET kernel execution vectors and replay them in Python to prove both runtimes produce identical state fields and outbox idempotency keys:

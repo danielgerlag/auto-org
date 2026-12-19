@@ -1,0 +1,6 @@
+{"correlationId": "R-101", "expectedVerdict": "Refunded", "weight": 1.0}
+{"correlationId": "R-102", "expectedVerdict": "SpecialistReview", "weight": 1.0}
+{"correlationId": "R-103", "expectedVerdict": "SpecialistReview", "weight": 1.0}
+{"correlationId": "R-104", "expectedVerdict": "SpecialistReview", "weight": 1.0}
+{"correlationId": "R-105", "expectedVerdict": "Refunded", "weight": 1.0}
+{"correlationId": "R-106", "expectedVerdict": "Refunded", "weight": 1.0}

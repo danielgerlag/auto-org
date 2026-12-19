@@ -31,6 +31,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          # The behavioral policy diff checks out the PR base commit next to the change.
+          fetch-depth: 0
 
       - uses: actions/setup-dotnet@v4
         with:
@@ -60,6 +63,8 @@ jobs:
           dashboard-dir: verification-dashboard
           sarif-file: verification-dashboard/results.sarif
           upload-sarif: 'true'
+          # On pull requests, re-check the base branch's guarantees against every changed spec (aorg diff --impact).
+          impact-base-ref: ${{ github.event.pull_request.base.sha }}
           expected-fail: |
             **/bad-invariant-violation.aorg
             **/bad-irreversible-return.aorg

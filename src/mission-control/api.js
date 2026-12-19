@@ -79,14 +79,16 @@ export async function connect(signal, base = '') {
         signal?.throwIfAborted();
         if (!response.ok) {
             let detail = text;
+            let diagnostics;
             try {
                 const data = JSON.parse(text);
                 detail = data.error ?? data.detail ?? data.title ?? text;
+                if (Array.isArray(data.diagnostics)) diagnostics = data.diagnostics;
             } catch {
                 // Proxies can return plain text instead of JSON.
             }
             throw Object.assign(new Error(`HTTP ${response.status}: ${detail || response.statusText}`),
-                { status: response.status });
+                diagnostics ? { status: response.status, diagnostics } : { status: response.status });
         }
         return text ? JSON.parse(text) : null;
     }
@@ -228,6 +230,22 @@ export async function connect(signal, base = '') {
         return get(queryUrl(orgId, `state/${segment(actor)}/keys`, params), signal);
     }
 
+    // Served by the embedded host (visualizer and appliance UI) for its single org; control planes do not offer it.
+    function counterfactualUrl() {
+        requireCapability('counterfactual');
+        if (control) throw new Error('Unsupported capability: counterfactual');
+        return '/api/counterfactual';
+    }
+
+    async function counterfactualInfo(orgId, signal) {
+        return get(counterfactualUrl(), signal);
+    }
+
+    async function counterfactual(orgId, body, signal) {
+        if (!body || typeof body !== 'object' || Array.isArray(body)) throw new TypeError('Expected a comparison request object');
+        return post(counterfactualUrl(), body, signal);
+    }
+
     function remove(path, signal) {
         initialBootstrap = undefined;
         return request('DELETE', path, undefined, signal);
@@ -291,7 +309,7 @@ export async function connect(signal, base = '') {
 
     return {
         base: prefix, info, has, orgs, snapshot, health, ring, get, post, remove, path, respondRoleTask, curate,
-        telemetry, correlations, queryFlights, stateKeys,
+        telemetry, correlations, queryFlights, stateKeys, counterfactualInfo, counterfactual,
         listSandboxes, getSandbox, listSandboxFiles, sandboxFileUrl, readSandboxFileText,
         snapshotSandbox, revokeSandboxIdentity, destroySandbox,
     };

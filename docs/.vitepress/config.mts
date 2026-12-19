@@ -156,6 +156,7 @@ export default defineConfig({
               { text: 'Portable Agent Sandboxes', link: '/sandboxes' },
               { text: 'OpenTelemetry & Replay', link: '/observability' },
               { text: 'Learning, Curation & Shadow Mode', link: '/learning-and-curation' },
+              { text: 'Structural Redesign', link: '/structural-redesign' },
               { text: 'Enterprise-Scale Composition', link: '/enterprise-scale' },
               { text: 'Testing & Simulation', link: '/testing' },
               { text: 'Runtimes Overview', link: '/runtimes' },
@@ -237,6 +238,7 @@ export default defineConfig({
           { text: 'Portable Agent Sandboxes', link: '/sandboxes' },
           { text: 'OpenTelemetry & Replay', link: '/observability' },
           { text: 'Learning, Curation & Shadow Mode', link: '/learning-and-curation' },
+          { text: 'Structural Redesign', link: '/structural-redesign' },
           { text: 'Enterprise-Scale Composition', link: '/enterprise-scale' },
           { text: 'Testing & Simulation', link: '/testing' }
         ]
