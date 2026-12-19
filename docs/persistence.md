@@ -38,6 +38,26 @@ Core runtimes (`AutoOrg.Runtime.Foundry` and `autoorg-langgraph`) stay lean with
 
 All string values in `bindings/aorg.<env>.toml` support `${ENV_VAR}` expansion so connection strings and keys never need to be committed to source control.
 
+### Azure Storage authentication (Shared Key vs. Entra ID / Managed Identity)
+
+Both .NET (`AutoOrg.Persistence.AzureStorage`) and Python (`autoorg-core` / `autoorg-langgraph[azure]`) support Shared Key / SAS via `connection_string` **and** passwordless Microsoft Entra ID / Managed Identity authentication (`DefaultAzureCredential`) for Storage Accounts with `allowSharedKeyAccess = false`:
+
+- **Table Storage** (`[actors]`, `[threads]`, `[memories.*]` with `backend = "azure_table"`, plus its reminder and inbox stores): supply `connection_string`, **or** one of `table_endpoint`, `account_url`, or `account_name` (derives `https://<account_name>.table.core.windows.net`).
+- **Blob Storage** (`[memories.*]` and `[files]` with `backend = "azure_blob"`): supply `connection_string`, **or** one of `blob_endpoint`, `account_url`, or `account_name` (derives `https://<account_name>.blob.core.windows.net`).
+- **User-assigned Managed Identity**: optionally set `managed_identity_client_id` (or `azure_managed_identity_client_id`) to pass `ManagedIdentityClientId` to `DefaultAzureCredential`; omit it for system-assigned Managed Identity, workload identity, or `AZURE_CLIENT_ID`.
+
+```toml
+[actors]
+backend = "azure_table"
+table_endpoint = "https://mystorageaccount.table.core.windows.net"
+managed_identity_client_id = "${AZURE_CLIENT_ID}"
+
+[files]
+backend = "azure_blob"
+blob_endpoint = "https://mystorageaccount.blob.core.windows.net"
+container = "autoorg-files"
+```
+
 ---
 
 ## 1. Deterministic actor state and two-phase outbox (`[actors]`)
@@ -190,7 +210,7 @@ In both .NET (`IReminderStore.ClaimDueAsync` / `CompleteAsync` for `in_memory`, 
 | `in_memory` | Process-local lock | Immediate in-process callback | — |
 | `json_dir` | Single-writer atomic SHA-256-suffixed files under `<path>/_reminders/` | Immediate in-process callback | `path` |
 | `postgres` | `FOR UPDATE SKIP LOCKED` + `pg_advisory_xact_lock` cold-boot DDL | Shared `LISTEN/NOTIFY autoorg_reminder_changed` fan-out | `connection_string` |
-| `azure_table` | ETag optimistic concurrency (`HTTP 412` retry) + OData `NextDueEpochMs le <ms>L` | Exact-deadline sleep + safety reconcile | `connection_string`, `reminders_table` (default `autoorgreminders`) |
+| `azure_table` | ETag optimistic concurrency (`HTTP 412` retry) + OData `NextDueEpochMs le <ms>L` | Exact-deadline sleep + safety reconcile | `connection_string` or `table_endpoint` / `account_url` / `account_name` (+ optional `managed_identity_client_id`), `reminders_table` (default `AutoOrgReminders`) |
 | `cosmos` | `_etag` optimistic concurrency (`412`) + `nextDueEpochMs` query | Exact-deadline sleep + safety reconcile | `connection_string`, `database`, `reminders_container` (default `reminders`) |
 
 ### Durable ingress inbox (`IInboxStore`)

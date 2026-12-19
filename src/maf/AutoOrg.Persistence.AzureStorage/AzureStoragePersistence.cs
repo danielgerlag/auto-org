@@ -4,10 +4,106 @@ using System.Text.Json;
 using AutoOrg.Core;
 using AutoOrg.Runtime;
 using Azure;
+using Azure.Core;
 using Azure.Data.Tables;
+using Azure.Identity;
 using Azure.Storage.Blobs;
 
 namespace AutoOrg.Persistence.AzureStorage;
+
+public static class AzureStorageClientFactory
+{
+    public static TableServiceClient CreateTableServiceClient(
+        IReadOnlyDictionary<string, string>? options,
+        string context,
+        TokenCredential? credentialOverride = null)
+    {
+        if (TryGetOption(options, "connection_string", out var conn))
+            return new TableServiceClient(conn);
+
+        var endpoint = ResolveTableEndpoint(options, context);
+        return new TableServiceClient(endpoint, credentialOverride ?? CreateCredential(options));
+    }
+
+    public static BlobServiceClient CreateBlobServiceClient(
+        IReadOnlyDictionary<string, string>? options,
+        string context,
+        TokenCredential? credentialOverride = null)
+    {
+        if (TryGetOption(options, "connection_string", out var conn))
+            return new BlobServiceClient(conn);
+
+        var endpoint = ResolveBlobEndpoint(options, context);
+        return new BlobServiceClient(endpoint, credentialOverride ?? CreateCredential(options));
+    }
+
+    public static DefaultAzureCredential CreateCredential(IReadOnlyDictionary<string, string>? options)
+    {
+        var clientId = GetManagedIdentityClientId(options);
+        return clientId is null
+            ? new DefaultAzureCredential()
+            : new DefaultAzureCredential(new DefaultAzureCredentialOptions { ManagedIdentityClientId = clientId });
+    }
+
+    public static Uri ResolveTableEndpoint(IReadOnlyDictionary<string, string>? options, string context)
+        => ResolveEndpoint(options, "table_endpoint", "table", "Azure Table Storage", context);
+
+    public static Uri ResolveBlobEndpoint(IReadOnlyDictionary<string, string>? options, string context)
+        => ResolveEndpoint(options, "blob_endpoint", "blob", "Azure Blob Storage", context);
+
+    internal static string? GetManagedIdentityClientId(IReadOnlyDictionary<string, string>? options)
+    {
+        if (TryGetOption(options, "managed_identity_client_id", out var clientId))
+            return clientId;
+        if (TryGetOption(options, "azure_managed_identity_client_id", out var aliasClientId))
+            return aliasClientId;
+        return null;
+    }
+
+    private static Uri ResolveEndpoint(
+        IReadOnlyDictionary<string, string>? options,
+        string serviceEndpointKey,
+        string serviceSubdomain,
+        string serviceLabel,
+        string context)
+    {
+        if (TryGetOption(options, serviceEndpointKey, out var specificUrl))
+            return ParseAbsoluteHttpUri(specificUrl, serviceEndpointKey, context);
+
+        if (TryGetOption(options, "account_url", out var accountUrl))
+            return ParseAbsoluteHttpUri(accountUrl, "account_url", context);
+
+        if (TryGetOption(options, "account_name", out var accountName))
+        {
+            var normalized = accountName.ToLowerInvariant();
+            if (normalized.Length is < 3 or > 24 || !normalized.All(c => c is >= 'a' and <= 'z' or >= '0' and <= '9'))
+                throw new InvalidOperationException(
+                    $"Invalid 'account_name' value '{accountName}' for {context} backend: expected 3-24 lowercase alphanumeric characters.");
+            return new Uri($"https://{normalized}.{serviceSubdomain}.core.windows.net");
+        }
+
+        throw new InvalidOperationException(
+            $"Missing {serviceLabel} configuration for {context} backend: specify 'connection_string', or '{serviceEndpointKey}' / 'account_url' / 'account_name' for Entra ID (DefaultAzureCredential) authentication.");
+    }
+
+    private static Uri ParseAbsoluteHttpUri(string raw, string key, string context)
+    {
+        if (!Uri.TryCreate(raw, UriKind.Absolute, out var uri) || (uri.Scheme != Uri.UriSchemeHttps && uri.Scheme != Uri.UriSchemeHttp))
+            throw new InvalidOperationException($"Invalid '{key}' URI '{raw}' for {context} backend: expected an absolute http/https URL.");
+        return uri;
+    }
+
+    private static bool TryGetOption(IReadOnlyDictionary<string, string>? options, string key, out string value)
+    {
+        if (options is not null && options.TryGetValue(key, out var raw) && !string.IsNullOrWhiteSpace(raw))
+        {
+            value = raw.Trim();
+            return true;
+        }
+        value = "";
+        return false;
+    }
+}
 
 public static class AzureStoragePersistence
 {
@@ -15,60 +111,55 @@ public static class AzureStoragePersistence
     {
         MemoryBackendFactory.Register("azure_blob", (storeName, kind, binding, _, _) =>
         {
-            var conn = RequireOption(binding.Options, "connection_string", "azure_blob");
+            var serviceClient = AzureStorageClientFactory.CreateBlobServiceClient(binding.Options, "azure_blob");
             var container = binding.Options?.GetValueOrDefault("container") ?? SanitizeContainer($"autoorg-{storeName}");
-            return new AzureBlobMemoryBackend(storeName, kind, conn, container);
+            return new AzureBlobMemoryBackend(storeName, kind, serviceClient, container);
         });
 
         MemoryBackendFactory.Register("azure_table", (storeName, kind, binding, _, _) =>
         {
-            var conn = RequireOption(binding.Options, "connection_string", "azure_table");
+            var serviceClient = AzureStorageClientFactory.CreateTableServiceClient(binding.Options, "azure_table");
             var table = binding.Options?.GetValueOrDefault("table") ?? SanitizeTable($"AutoOrgMem{storeName}");
-            return new AzureTableMemoryBackend(storeName, kind, conn, table);
+            return new AzureTableMemoryBackend(storeName, kind, serviceClient, table);
         });
 
         ActorStateStoreFactory.Register("azure_table", (binding, _) =>
         {
-            var conn = RequireOption(binding.Options, "connection_string", "actors.azure_table");
+            var serviceClient = AzureStorageClientFactory.CreateTableServiceClient(binding.Options, "actors.azure_table");
             var table = binding.Options?.GetValueOrDefault("table") ?? "AutoOrgActors";
-            return new AzureTableActorStateStore(conn, table);
+            return new AzureTableActorStateStore(serviceClient, table);
         });
 
         ReminderStoreFactory.Register("azure_table", (binding, _) =>
         {
-            var conn = RequireOption(binding.Options, "connection_string", "reminders.azure_table");
+            var serviceClient = AzureStorageClientFactory.CreateTableServiceClient(binding.Options, "reminders.azure_table");
             var table = binding.Options?.GetValueOrDefault("reminders_table") ?? "AutoOrgReminders";
-            return new AzureTableReminderStore(conn, table);
+            return new AzureTableReminderStore(serviceClient, table);
         });
 
         InboxStoreFactory.Register("azure_table", (binding, _) =>
         {
-            var conn = RequireOption(binding.Options, "connection_string", "inbox.azure_table");
+            var serviceClient = AzureStorageClientFactory.CreateTableServiceClient(binding.Options, "inbox.azure_table");
             var table = binding.Options?.GetValueOrDefault("inbox_table") ?? "AutoOrgInbox";
-            return new DocumentInboxStore(new AzureTableInboxDocumentStore(conn, table));
+            return new DocumentInboxStore(new AzureTableInboxDocumentStore(serviceClient, table));
         });
 
         AgentThreadStoreFactory.Register("azure_table", (binding, _) =>
         {
-            var conn = RequireOption(binding.Options, "connection_string", "threads.azure_table");
+            var serviceClient = AzureStorageClientFactory.CreateTableServiceClient(binding.Options, "threads.azure_table");
             var table = binding.Options?.GetValueOrDefault("table") ?? "AutoOrgThreads";
             var ttl = binding.TtlHours is { } h ? TimeSpan.FromHours(h) : (TimeSpan?)null;
-            return new AzureTableAgentThreadStore(conn, table, ttl);
+            return new AzureTableAgentThreadStore(serviceClient, table, ttl);
         });
 
         FileStoreFactory.Register("azure_blob", (binding, _) =>
         {
-            var conn = RequireOption(binding.Options, "connection_string", "files.azure_blob");
+            var serviceClient = AzureStorageClientFactory.CreateBlobServiceClient(binding.Options, "files.azure_blob");
             var container = binding.Options?.GetValueOrDefault("container") ?? "autoorg-files";
             var ttl = binding.TtlHours is { } h ? TimeSpan.FromHours(h) : (TimeSpan?)null;
-            return new AzureBlobFileStore(conn, SanitizeContainer(container), binding.MaxBytes, binding.MaxModelBytes, ttl, binding.AllowedMediaTypes);
+            return new AzureBlobFileStore(serviceClient, SanitizeContainer(container), binding.MaxBytes, binding.MaxModelBytes, ttl, binding.AllowedMediaTypes);
         });
     }
-
-    private static string RequireOption(IReadOnlyDictionary<string, string>? options, string key, string context)
-        => options is not null && options.TryGetValue(key, out var v) && !string.IsNullOrWhiteSpace(v)
-            ? v
-            : throw new InvalidOperationException($"Missing required '{key}' option for {context} backend.");
 
     private static string SanitizeContainer(string raw)
     {
@@ -97,13 +188,22 @@ public sealed class AzureBlobMemoryBackend : IMemoryStoreBackend
     public string Capabilities => "durable namespaced blobs; quarantined proposals; retry-idempotent canonical-first promotion; single-writer curation";
 
     public AzureBlobMemoryBackend(string storeName, MemoryKind kind, string connectionString, string containerName)
+        : this(storeName, kind, new BlobContainerClient(connectionString, containerName)) { }
+
+    public AzureBlobMemoryBackend(string storeName, MemoryKind kind, Uri blobServiceUri, TokenCredential credential, string containerName)
+        : this(storeName, kind, new BlobServiceClient(blobServiceUri, credential), containerName) { }
+
+    public AzureBlobMemoryBackend(string storeName, MemoryKind kind, BlobServiceClient serviceClient, string containerName)
+        : this(storeName, kind, serviceClient.GetBlobContainerClient(containerName)) { }
+
+    private AzureBlobMemoryBackend(string storeName, MemoryKind kind, BlobContainerClient container)
     {
         StoreName = storeName;
         Kind = kind;
         var prefix = $"stores/{Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(storeName))).ToLowerInvariant()}/";
         _entries = prefix + "entries/";
         _staging = prefix + "staged/";
-        _container = new BlobContainerClient(connectionString, containerName);
+        _container = container;
         _container.CreateIfNotExists();
     }
 
@@ -243,11 +343,20 @@ public sealed class AzureTableMemoryBackend : IMemoryStoreBackend
     public string Capabilities => "durable Table entities; quarantined proposals; retry-idempotent canonical-first promotion; single-writer curation";
 
     public AzureTableMemoryBackend(string storeName, MemoryKind kind, string connectionString, string tableName)
+        : this(storeName, kind, new TableClient(connectionString, tableName)) { }
+
+    public AzureTableMemoryBackend(string storeName, MemoryKind kind, Uri tableServiceUri, TokenCredential credential, string tableName)
+        : this(storeName, kind, new TableServiceClient(tableServiceUri, credential), tableName) { }
+
+    public AzureTableMemoryBackend(string storeName, MemoryKind kind, TableServiceClient serviceClient, string tableName)
+        : this(storeName, kind, serviceClient.GetTableClient(tableName)) { }
+
+    private AzureTableMemoryBackend(string storeName, MemoryKind kind, TableClient table)
     {
         StoreName = storeName;
         Kind = kind;
         _partition = EncodeKey(storeName);
-        _table = new TableClient(connectionString, tableName);
+        _table = table;
         _table.CreateIfNotExists();
     }
 
@@ -365,8 +474,17 @@ public sealed class AzureTableActorStateStore : IActorStateStore
     public string Capabilities => "durable Azure Table; conditional atomic record mutation; ETag-conditional outbox leases; single-writer turns; at-least-once delivery";
 
     public AzureTableActorStateStore(string connectionString, string tableName = "AutoOrgActors")
+        : this(new TableClient(connectionString, tableName)) { }
+
+    public AzureTableActorStateStore(Uri tableServiceUri, TokenCredential credential, string tableName = "AutoOrgActors")
+        : this(new TableServiceClient(tableServiceUri, credential), tableName) { }
+
+    public AzureTableActorStateStore(TableServiceClient serviceClient, string tableName = "AutoOrgActors")
+        : this(serviceClient.GetTableClient(tableName)) { }
+
+    private AzureTableActorStateStore(TableClient table)
     {
-        _table = new TableClient(connectionString, tableName);
+        _table = table;
         _table.CreateIfNotExists();
         _leases = new ConditionalBatchLeases(new AzureTableBatchLeaseRecords(_table));
     }
@@ -589,9 +707,18 @@ public sealed class AzureTableAgentThreadStore : IAgentThreadStore
     public string Capabilities => "durable framework-specific session JSON; no distributed turn coordination; application TTL";
 
     public AzureTableAgentThreadStore(string connectionString, string tableName = "AutoOrgThreads", TimeSpan? ttl = null)
+        : this(new TableClient(connectionString, tableName), ttl) { }
+
+    public AzureTableAgentThreadStore(Uri tableServiceUri, TokenCredential credential, string tableName = "AutoOrgThreads", TimeSpan? ttl = null)
+        : this(new TableServiceClient(tableServiceUri, credential), tableName, ttl) { }
+
+    public AzureTableAgentThreadStore(TableServiceClient serviceClient, string tableName = "AutoOrgThreads", TimeSpan? ttl = null)
+        : this(serviceClient.GetTableClient(tableName), ttl) { }
+
+    private AzureTableAgentThreadStore(TableClient table, TimeSpan? ttl)
     {
         _ttl = ttl;
-        _table = new TableClient(connectionString, tableName);
+        _table = table;
         _table.CreateIfNotExists();
     }
 
@@ -673,8 +800,17 @@ public sealed class AzureTableReminderStore : IReminderStore
     public TimeSpan SafetyReconcileInterval => TimeSpan.FromSeconds(2);
 
     public AzureTableReminderStore(string connectionString, string tableName = "AutoOrgReminders")
+        : this(new TableClient(connectionString, tableName)) { }
+
+    public AzureTableReminderStore(Uri tableServiceUri, TokenCredential credential, string tableName = "AutoOrgReminders")
+        : this(new TableServiceClient(tableServiceUri, credential), tableName) { }
+
+    public AzureTableReminderStore(TableServiceClient serviceClient, string tableName = "AutoOrgReminders")
+        : this(serviceClient.GetTableClient(tableName)) { }
+
+    private AzureTableReminderStore(TableClient table)
     {
-        _table = new TableClient(connectionString, tableName);
+        _table = table;
         _table.CreateIfNotExists();
     }
 
@@ -816,8 +952,17 @@ public sealed class AzureTableInboxDocumentStore : IInboxDocumentStore
     private readonly TableClient _table;
 
     public AzureTableInboxDocumentStore(string connectionString, string tableName = "AutoOrgInbox")
+        : this(new TableClient(connectionString, tableName)) { }
+
+    public AzureTableInboxDocumentStore(Uri tableServiceUri, TokenCredential credential, string tableName = "AutoOrgInbox")
+        : this(new TableServiceClient(tableServiceUri, credential), tableName) { }
+
+    public AzureTableInboxDocumentStore(TableServiceClient serviceClient, string tableName = "AutoOrgInbox")
+        : this(serviceClient.GetTableClient(tableName)) { }
+
+    private AzureTableInboxDocumentStore(TableClient table)
     {
-        _table = new TableClient(connectionString, tableName);
+        _table = table;
         _table.CreateIfNotExists();
     }
 
@@ -965,8 +1110,35 @@ public sealed class AzureBlobFileStore : IFileStore
         long maxModelBytes = FileStoreGuards.DefaultMaxModelBytes,
         TimeSpan? ttl = null,
         IReadOnlyList<string>? allowedMediaTypes = null)
+        : this(new BlobContainerClient(connectionString, containerName), maxBytes, maxModelBytes, ttl, allowedMediaTypes) { }
+
+    public AzureBlobFileStore(
+        Uri blobServiceUri,
+        TokenCredential credential,
+        string containerName = "autoorg-files",
+        long maxBytes = FileStoreGuards.DefaultMaxBytes,
+        long maxModelBytes = FileStoreGuards.DefaultMaxModelBytes,
+        TimeSpan? ttl = null,
+        IReadOnlyList<string>? allowedMediaTypes = null)
+        : this(new BlobServiceClient(blobServiceUri, credential), containerName, maxBytes, maxModelBytes, ttl, allowedMediaTypes) { }
+
+    public AzureBlobFileStore(
+        BlobServiceClient serviceClient,
+        string containerName = "autoorg-files",
+        long maxBytes = FileStoreGuards.DefaultMaxBytes,
+        long maxModelBytes = FileStoreGuards.DefaultMaxModelBytes,
+        TimeSpan? ttl = null,
+        IReadOnlyList<string>? allowedMediaTypes = null)
+        : this(serviceClient.GetBlobContainerClient(containerName), maxBytes, maxModelBytes, ttl, allowedMediaTypes) { }
+
+    private AzureBlobFileStore(
+        BlobContainerClient container,
+        long maxBytes,
+        long maxModelBytes,
+        TimeSpan? ttl,
+        IReadOnlyList<string>? allowedMediaTypes)
     {
-        _container = new BlobContainerClient(connectionString, containerName);
+        _container = container;
         _container.CreateIfNotExists();
         _maxBytes = maxBytes;
         _maxModelBytes = maxModelBytes;
