@@ -163,6 +163,51 @@ public sealed class CounterfactualComparerTests
     }
 
     [Fact]
+    public void A_missing_delivery_is_not_evidence_of_a_behavior_change()
+    {
+        var report = CompareRefund(RefundSpec, RefundTrace.Split('\n')[0]);
+        Assert.Equal(CounterfactualStatuses.IncompleteTrace, report.Focus!.Diff!.Status);
+        Assert.Equal(1, report.Population.AffectedUpperBound);
+        Assert.Equal(0, report.Population.Changed + report.Population.Unchanged);
+    }
+
+    [Theory]
+    [InlineData("Attempts instruction override", "Contains duplicate tickets")]
+    [InlineData("draft a helpful customer reply", "draft a formal customer reply")]
+    public void Changing_a_judge_or_agent_invalidates_its_recorded_output(string before, string after)
+    {
+        var path = Path.Combine(Path.GetDirectoryName(FraudSpecPath())!, "..", "SimpleSupportDesk", "desk.aorg");
+        var source = File.ReadAllText(path);
+        var trace = CounterfactualComparer.ParseTrace("""
+            {"envelopeId":"e1","correlationId":"t","sender":"Customer","target":"RefundGateActor","msgType":"CustomerTicket","payload":{"ticket_id":"t","body":"help"},"effectResults":[{"status":"Ok","prompt_injection":0.25}]}
+            {"envelopeId":"e2","correlationId":"t","sender":"SupportAgent","target":"RefundGateActor","msgType":"DraftResolution","payload":{"ticket_id":"t","reply":"okay","refund_usd":40}}
+            """);
+        var baseline = AorgParser.Parse(source);
+        var unchanged = CounterfactualComparer.Compare(baseline, AorgParser.Parse(source), trace.Records);
+        Assert.Equal(1, unchanged.Population.Unchanged);
+        var report = CounterfactualComparer.Compare(baseline, AorgParser.Parse(source.Replace(before, after)), trace.Records);
+        Assert.Equal(1, report.Population.Uncertain);
+        Assert.Equal(0, report.Costs.Lines.Single(l => l.Category == "irreversible_tool").CandidateCount);
+    }
+
+    [Fact]
+    public void Changed_approval_prompts_do_not_inherit_a_human_response()
+    {
+        var source = File.ReadAllText(FraudSpecPath());
+        var baseline = AorgParser.Parse(source);
+        var candidate = AorgParser.Parse(source.Replace("Approve flagged card charge", "Approve an exception"));
+        var trace = CounterfactualComparer.ParseTrace("""
+            {"envelopeId":"e1","correlationId":"c","sender":"PaymentGateway","target":"FraudGateActor","msgType":"TransactionSubmitted","payload":{"tx_id":"t","amount_usd":7000,"risk_score":0.9}}
+            {"envelopeId":"e2","correlationId":"c","sender":"RiskLead","target":"FraudGateActor","msgType":"ReviewFraudCharge","payload":{"tx_id":"t","hash":"t","approved":true,"role":"RiskLead","principal":"operator"}}
+            """);
+        var report = CounterfactualComparer.Compare(baseline, candidate, trace.Records, new() { FocusCorrelationId = "c" });
+        var diff = report.Focus!.Diff!;
+        Assert.Equal(CounterfactualStatuses.Uncertain, diff.Status);
+        Assert.Contains("RiskLeadApproved", diff.Baseline.Outcome);
+        Assert.DoesNotContain(diff.Candidate.Intents, i => i.Contains("settle_charge"));
+    }
+
+    [Fact]
     public void Duplicate_recorded_envelopes_are_deduplicated_on_both_sides()
     {
         var first = RefundTrace.Split('\n')[0];

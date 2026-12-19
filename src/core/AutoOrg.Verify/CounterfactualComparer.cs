@@ -35,6 +35,7 @@ public static class CounterfactualComparer
         ArgumentNullException.ThrowIfNull(text);
         maxRecords = Math.Max(1, maxRecords);
         var records = new Queue<ReplayTraceRecord>();
+        var json = new JsonDocumentOptions { AllowDuplicateProperties = false };
         var badLines = new List<int>();
         int bad = 0;
         bool truncated = false;
@@ -54,7 +55,7 @@ public static class CounterfactualComparer
         {
             try
             {
-                using var doc = JsonDocument.Parse(trimmed, new JsonDocumentOptions { MaxDepth = 128 });
+                using var doc = JsonDocument.Parse(trimmed, json);
                 int n = 0;
                 foreach (var item in doc.RootElement.EnumerateArray())
                 {
@@ -80,7 +81,7 @@ public static class CounterfactualComparer
             ReplayTraceRecord? rec = null;
             try
             {
-                using var doc = JsonDocument.Parse(line, new JsonDocumentOptions { MaxDepth = 128 });
+                using var doc = JsonDocument.Parse(line, json);
                 rec = TryReadRecord(doc.RootElement);
             }
             catch (JsonException) { }
@@ -96,8 +97,10 @@ public static class CounterfactualComparer
         string? envelopeId = null, correlationId = null, sender = null, target = null, msgType = null;
         Dictionary<string, object?>? payload = null;
         List<object?>? effects = null;
+        var fields = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var p in e.EnumerateObject())
         {
+            if (!fields.Add(p.Name)) return null;
             switch (p.Name.ToLowerInvariant())
             {
                 case "envelopeid": envelopeId = p.Value.ValueKind == JsonValueKind.String ? p.Value.GetString() : null; break;
@@ -292,7 +295,6 @@ public static class CounterfactualComparer
         public readonly List<string> Incompatible = [];
         public readonly List<string> TraceGaps = [];
         public readonly List<string> Open = [];
-        public bool MissingEffect;
 
         public static void Note(List<string> list, string note)
         {
@@ -337,9 +339,7 @@ public static class CounterfactualComparer
 
     private sealed class Side
     {
-        public readonly string Label;
         public readonly bool IsBaseline;
-        public readonly OrgSpec Spec;
         public readonly OrgStepKernel Kernel;
         public readonly Dictionary<string, ActorDecl> Actors;
         public readonly HashSet<string> Opaque;
@@ -349,8 +349,11 @@ public static class CounterfactualComparer
         public readonly Dictionary<string, ActorInstanceState> States = new(StringComparer.Ordinal);
         public readonly HashSet<string> Tainted = new(StringComparer.Ordinal);
         public readonly Dictionary<string, int> EmitCredits = new(StringComparer.Ordinal);
-        public readonly Dictionary<string, Queue<string>> Tasks = new(StringComparer.Ordinal);
-        public readonly Dictionary<string, List<string>> OpaqueInputs = new(StringComparer.Ordinal);
+        public readonly Dictionary<(string Correlation, string Role, string Task, string Actor, string Key, string Hash), Queue<string>> Tasks = [];
+        public readonly Dictionary<(string Correlation, string Target), List<string>> OpaqueInputs = [];
+        public readonly Dictionary<string, string> TaskDefinitions;
+        public readonly Dictionary<string, string> OpaqueDefinitions;
+        public readonly Dictionary<string, string> JudgeDefinitions;
         public readonly Dictionary<string, bool> Timers = new(StringComparer.Ordinal);
         public readonly Dictionary<string, int> UnstashCredits = new(StringComparer.Ordinal);
         public readonly HashSet<string> Stashed = new(StringComparer.Ordinal);
@@ -360,17 +363,28 @@ public static class CounterfactualComparer
         public int MissingEffects;
         public int UnrecordedEmits;
 
-        public Side(string label, bool isBaseline, OrgSpec spec, IReadOnlyDictionary<string, double> tunables)
+        public Side(bool isBaseline, OrgSpec spec, IReadOnlyDictionary<string, double> tunables)
         {
-            Label = label;
             IsBaseline = isBaseline;
-            Spec = spec;
             Kernel = new OrgStepKernel(spec, tunables.Count > 0 ? tunables : null);
             Actors = spec.Actors.Where(a => !a.IsStateless).ToDictionary(a => a.Name, StringComparer.Ordinal);
             AgentNames = spec.Agents.Select(a => a.Name).ToHashSet(StringComparer.Ordinal);
             Opaque = spec.Agents.Select(a => a.Name).Concat(spec.Actors.Where(a => a.IsStateless).Select(a => a.Name)).ToHashSet(StringComparer.Ordinal);
             Messages = spec.Messages.GroupBy(m => m.Name).ToDictionary(g => g.Key, g => g.First(), StringComparer.Ordinal);
             Tools = spec.Tools.GroupBy(t => t.Name).ToDictionary(g => g.Key, g => g.First(), StringComparer.Ordinal);
+            TaskDefinitions = spec.RoleTaskDecls.ToDictionary(t => t.Name, t => Fingerprint(t), StringComparer.Ordinal);
+            JudgeDefinitions = spec.Judges.ToDictionary(j => j.Name, j => Fingerprint(j), StringComparer.Ordinal);
+            OpaqueDefinitions = spec.Agents.ToDictionary(a => a.Name, a => Fingerprint(new
+            {
+                Agent = a,
+                Decisions = spec.Decisions.Where(d => a.Decisions.Contains(d.Name)),
+                Tunables = tunables.Where(kv => a.Decisions.Contains(kv.Key.Split('#')[0])).OrderBy(kv => kv.Key, StringComparer.Ordinal),
+                Skills = spec.SkillDecls.Where(s => a.SkillNames.Contains(s.Name))
+            }), StringComparer.Ordinal);
+            foreach (var actor in spec.Actors.Where(a => a.IsStateless))
+                OpaqueDefinitions[actor.Name] = Fingerprint(actor);
+
+            static string Fingerprint<T>(T value) => CanonicalJson.Sha256(JsonSerializer.SerializeToElement(value));
         }
 
         public CorrAcc Acc(string corr)
@@ -419,8 +433,8 @@ public static class CounterfactualComparer
             _records = records;
             _options = options;
             _ct = ct;
-            _base = new Side("baseline", true, baseline, baseTunables);
-            _cand = new Side("candidate", false, candidate, candTunables);
+            _base = new Side(true, baseline, baseTunables);
+            _cand = new Side(false, candidate, candTunables);
             _roles = baseline.Roles.Select(r => r.Name).ToHashSet(StringComparer.Ordinal);
             _roleTasks = baseline.RoleTaskDecls.Select(t => t.Name).ToHashSet(StringComparer.Ordinal);
             _origins = new Origin[records.Count];
@@ -544,19 +558,23 @@ public static class CounterfactualComparer
                     var task = origin == Origin.Approval || !r.MsgType.StartsWith(timeoutPrefix, StringComparison.Ordinal)
                         ? r.MsgType
                         : r.MsgType[timeoutPrefix.Length..];
-                    var role = origin == Origin.Approval ? r.Sender : null;
-                    var bArg = TakeTask(_base, corr, role, task, r.Target);
-                    var cArg = TakeTask(_cand, corr, role, task, r.Target);
+                    var role = origin == Origin.Approval ? r.Sender : r.Payload.GetValueOrDefault("role")?.ToString();
+                    var bArg = TakeTask(_base, r, role, task);
                     var what = origin == Origin.Approval ? $"{r.Sender}'s recorded {task} response" : $"the recorded {task} timeout";
                     if (bArg is null)
                     {
                         _unreproducedDeliveries++;
-                        var note = $"The baseline replay never requested {task}; {what} is treated as a recorded input.";
+                        var note = $"No matching baseline request for {what} was recorded.";
                         CorrAcc.Note(_base.Acc(corr).TraceGaps, note);
-                        return (true, note, true, note, false);
+                        return (true, note, false, note, true);
                     }
+                    var cArg = TakeTask(_cand, r, role, task);
                     if (cArg is null)
+                    {
+                        if (_cand.Tasks.Any(p => p.Key.Correlation == corr && p.Key.Actor == r.Target && p.Key.Task == task && p.Key.Role == role && p.Value.Count > 0))
+                            return (true, null, false, $"The candidate changed the key or binding of {task}; {what} does not apply.", true);
                         return (true, null, false, $"The candidate never requests {task}, so {what} would not happen.", false);
+                    }
                     if (cArg != bArg)
                         return (true, null, false, $"The candidate requests {task} with different content; {what} may not apply.", true);
                     return (true, null, true, null, false);
@@ -564,13 +582,21 @@ public static class CounterfactualComparer
 
                 case Origin.Opaque:
                 {
-                    var key = corr + "\u0001" + r.Sender;
+                    var key = (corr, r.Sender);
                     var bIn = _base.OpaqueInputs.GetValueOrDefault(key) ?? [];
                     var cIn = _cand.OpaqueInputs.GetValueOrDefault(key) ?? [];
-                    if (Contains(cIn, bIn)) return (true, null, true, null, false);
                     var kind = _base.AgentNames.Contains(r.Sender) ? "agent" : "stateless actor";
+                    if (bIn.Count == 0)
+                    {
+                        var note = $"The recording does not contain the input to {kind} {r.Sender}.";
+                        CorrAcc.Note(_base.Acc(corr).TraceGaps, note);
+                        return (true, note, false, note, true);
+                    }
                     if (cIn.Count == 0)
                         return (true, null, false, $"The candidate never invokes {kind} {r.Sender}, so its recorded output would not exist.", false);
+                    if (_base.OpaqueDefinitions[r.Sender] != _cand.OpaqueDefinitions.GetValueOrDefault(r.Sender))
+                        return (true, null, false, $"The candidate changes {kind} {r.Sender}; its reply is unknown.", true);
+                    if (cIn.SequenceEqual(bIn)) return (true, null, true, null, false);
                     return (true, null, false, $"The candidate gives {kind} {r.Sender} different input; its recorded output does not apply.", true);
                 }
 
@@ -618,16 +644,13 @@ public static class CounterfactualComparer
             return $"{r.Target}\u0001{OrgStepKernel.ResolveEntityKey(actor, payload)}\u0001{r.MsgType}";
         }
 
-        private static string? TakeTask(Side side, string corr, string? role, string task, string actor)
+        private static string? TakeTask(Side side, ReplayTraceRecord record, string? role, string task)
         {
-            foreach (var (key, queue) in side.Tasks)
-            {
-                if (queue.Count == 0) continue;
-                var parts = key.Split('\u0001');
-                if (parts[0] == corr && (role is null || parts[1] == role) && parts[2] == task && parts[3] == actor)
-                    return queue.Dequeue();
-            }
-            return null;
+            if (role is null || !side.Actors.TryGetValue(record.Target, out var actor)) return null;
+            var key = OrgStepKernel.ResolveEntityKey(actor, record.Payload);
+            var hash = record.Payload.GetValueOrDefault("hash")?.ToString() ?? "";
+            return side.Tasks.TryGetValue((record.CorrelationId, role, task, actor.Name, key, hash), out var queue)
+                && queue.TryDequeue(out var content) ? content : null;
         }
 
         private static bool Take(Dictionary<string, int> credits, string key)
@@ -760,7 +783,7 @@ public static class CounterfactualComparer
                 int idx = 0;
                 while (step is NeedPreCommitEffect need)
                 {
-                    var (sig, kindName, display) = EffectSig(need.Effect);
+                    var (sig, kindName, display) = EffectSig(side, need.Effect);
                     CountEffect(side, need.Effect);
                     object? value;
                     if (side.IsBaseline)
@@ -787,6 +810,11 @@ public static class CounterfactualComparer
                             : $"Requests {display}, which the recording never made; its result is unknown.");
                     }
                     step = session.Resume(need.ContinuationId, value);
+                }
+                if (side.IsBaseline && idx != recorded.Count)
+                {
+                    pool.BaselineKnown = false;
+                    CorrAcc.Note(acc.TraceGaps, "The recorded turn contains effect results not requested by the baseline.");
                 }
             }
             catch (Exception ex) when (ex is InvalidOperationException or KeyNotFoundException or OverflowException
@@ -841,11 +869,7 @@ public static class CounterfactualComparer
             result.Detail = reason;
             side.Tainted.Add(skey);
             CorrAcc.Note(acc.Uncertain, reason);
-            if (baselineGap)
-            {
-                acc.MissingEffect = true;
-                CorrAcc.Note(acc.TraceGaps, reason);
-            }
+            if (baselineGap) CorrAcc.Note(acc.TraceGaps, reason);
             return result;
         }
 
@@ -883,7 +907,7 @@ public static class CounterfactualComparer
                     case EmitMessageOutbox em when side.Opaque.Contains(em.Target):
                     {
                         var sig = EmitSig(corr, actor.Name, em.Target, em.MsgType, em.Payload);
-                        var k = corr + "\u0001" + em.Target;
+                        var k = (corr, em.Target);
                         if (!side.OpaqueInputs.TryGetValue(k, out var list)) side.OpaqueInputs[k] = list = [];
                         list.Add(sig);
                         if (side.AgentNames.Contains(em.Target))
@@ -923,8 +947,8 @@ public static class CounterfactualComparer
                     case RoleTaskOutbox rt:
                     {
                         Usage.Bump(side.Usage.Approvals, rt.RoleName);
-                        var argHash = Hash(Canon(rt.ContextArgs) + "|" + rt.BoundHash);
-                        var k = string.Join('\u0001', corr, rt.RoleName, rt.TaskName, actor.Name);
+                        var argHash = Hash(Canon(rt.ContextArgs) + "|" + side.TaskDefinitions[rt.TaskName] + "|" + rt.BoundHash);
+                        var k = (corr, rt.RoleName, rt.TaskName, actor.Name, key, rt.BoundHash);
                         if (!side.Tasks.TryGetValue(k, out var q)) side.Tasks[k] = q = new Queue<string>();
                         q.Enqueue(argHash);
                         AddIntent(result, acc, $"request approval {rt.TaskName} from {rt.RoleName}", $"task|{rt.RoleName}|{rt.TaskName}|{argHash}");
@@ -981,9 +1005,8 @@ public static class CounterfactualComparer
             foreach (var (k, q) in side.Tasks)
             {
                 if (q.Count == 0) continue;
-                var parts = k.Split('\u0001');
-                var acc = side.Acc(parts[0]);
-                CorrAcc.Note(acc.Open, $"Awaiting {parts[2]} from {parts[1]} (no recorded response).");
+                var acc = side.Acc(k.Correlation);
+                CorrAcc.Note(acc.Open, $"Awaiting {k.Task} from {k.Role} (no recorded response).");
             }
         }
 
@@ -998,9 +1021,10 @@ public static class CounterfactualComparer
             foreach (var (k, cIn) in _cand.OpaqueInputs)
             {
                 var bIn = _base.OpaqueInputs.GetValueOrDefault(k) ?? [];
-                if (Contains(bIn, cIn)) continue;
-                var parts = k.Split('\u0001');
-                CorrAcc.Note(_cand.Acc(parts[0]).Uncertain, $"{parts[1]} receives input the recording never saw; its reply is unknown.");
+                if (_base.OpaqueDefinitions.GetValueOrDefault(k.Target) != _cand.OpaqueDefinitions[k.Target])
+                    CorrAcc.Note(_cand.Acc(k.Correlation).Uncertain, $"{k.Target} changed; its reply is unknown.");
+                else if (!Contains(bIn, cIn))
+                    CorrAcc.Note(_cand.Acc(k.Correlation).Uncertain, $"{k.Target} receives input the recording never saw; its reply is unknown.");
             }
 
             var diffs = new List<CounterfactualCorrelationDiff>();
@@ -1039,7 +1063,7 @@ public static class CounterfactualComparer
             var listed = interesting.Take(_options.MaxListedCorrelations).ToList();
 
             var population = new CounterfactualPopulation(diffs.Count, unchanged, changed, outcomeChanged, intentChanged,
-                uncertain, incompatible, incomplete, changed + uncertain + incompatible, listed, interesting.Count > listed.Count);
+                uncertain, incompatible, incomplete, changed + uncertain + incompatible + incomplete, listed, interesting.Count > listed.Count);
 
             CounterfactualFocus? focus = null;
             if (_options.FocusCorrelationId is { } fid)
@@ -1087,7 +1111,7 @@ public static class CounterfactualComparer
                 population,
                 BuildCosts(),
                 focus,
-                BuildProof(bl, cl),
+                BuildProof(),
                 assumptions,
                 limits.Count > 0,
                 limits);
@@ -1102,21 +1126,23 @@ public static class CounterfactualComparer
             }
         }
 
-        private CounterfactualProof BuildProof(string baseLaw, string candLaw)
+        private CounterfactualProof BuildProof()
         {
             var notes = new List<string>
             {
                 "Replay agreement on recorded traffic is evidence, not a proof: unseen inputs and orderings are not covered.",
                 "Run `aorg verify` / `aorg prove` on the candidate before deploying it."
             };
+            bool sameSpec = ReferenceEquals(_baselineSpec, _candidateSpec)
+                || OrgBundle.ComputeIrSha256(_baselineSpec) == OrgBundle.ComputeIrSha256(_candidateSpec);
             bool tunablesChanged = !_baseTunables.OrderBy(kv => kv.Key).SequenceEqual(_candTunables.OrderBy(kv => kv.Key));
-            if (baseLaw == candLaw && tunablesChanged)
+            if (sameSpec && tunablesChanged)
             {
                 return new CounterfactualProof(false, "tunable_envelope",
                     "The candidate keeps the active law and only moves tunables inside their declared tunable(min..max) bounds. Properties the active bundle proved over its whole tunable envelope still apply; this comparison did not re-check them.",
                     notes);
             }
-            if (baseLaw == candLaw)
+            if (sameSpec)
                 return new CounterfactualProof(false, "identical_law", "The candidate law is identical to the active law.", notes);
             return new CounterfactualProof(false, "none",
                 "The candidate changes the law. No formal property of the candidate was established by this comparison.", notes);
@@ -1178,9 +1204,10 @@ public static class CounterfactualComparer
             var cs = Summary(c);
             var reasons = new List<string>();
             string status;
-            if (b.Incompatible.Count > 0 || b.MissingEffect)
+            if (b.Incompatible.Count > 0 || b.TraceGaps.Count > 0)
             {
                 status = CounterfactualStatuses.IncompleteTrace;
+                reasons.AddRange(b.TraceGaps);
                 reasons.AddRange(b.Incompatible);
                 reasons.AddRange(b.Uncertain);
             }
@@ -1242,9 +1269,9 @@ public static class CounterfactualComparer
     private static string EmitSig(string corr, string sender, string target, string msgType, IReadOnlyDictionary<string, object?> payload)
         => string.Join('\u0001', "emit", corr, sender, target, msgType, Canon(payload));
 
-    private static (string Sig, string KindName, string Display) EffectSig(PreCommitEffect effect) => effect switch
+    private static (string Sig, string KindName, string Display) EffectSig(Side side, PreCommitEffect effect) => effect switch
     {
-        EvalJudgeEffect je => ($"judge\u0001{je.JudgeName}\u0001{Canon(je.Evidence)}", $"judge\u0001{je.JudgeName}", $"judge {je.JudgeName}"),
+        EvalJudgeEffect je => ($"judge\u0001{je.JudgeName}\u0001{side.JudgeDefinitions[je.JudgeName]}\u0001{Canon(je.Evidence)}", $"judge\u0001{je.JudgeName}", $"judge {je.JudgeName}"),
         InvokePreCommitToolEffect te => ($"tool\u0001{te.ToolName}.{te.OpName}\u0001{Canon(te.NamedArgs)}", $"tool\u0001{te.ToolName}.{te.OpName}", $"tool {te.ToolName}.{te.OpName}"),
         InvokeExternFnEffect ee => ($"extern\u0001{ee.ExternDecl.Name}\u0001{Canon(ee.NamedArgs)}", $"extern\u0001{ee.ExternDecl.Name}", $"extern {ee.ExternDecl.Name}"),
         EvalDecisionEffect de => ($"decision\u0001{de.Decision.Name}\u0001{Canon(de.Args)}", $"decision\u0001{de.Decision.Name}", $"decision {de.Decision.Name}"),
@@ -1281,7 +1308,10 @@ public static class CounterfactualComparer
             case JsonElement je: Write(sb, OrgValueTypes.FromJson(je), depth); break;
             case string s: sb.Append(JsonSerializer.Serialize(s)); break;
             case bool b: sb.Append(b ? "true" : "false"); break;
-            case int or long or double or float or decimal or short or byte or uint or ulong:
+            case int or long or decimal or short or byte or uint or ulong:
+                sb.Append(Convert.ToString(v, CultureInfo.InvariantCulture));
+                break;
+            case double or float:
                 sb.Append(Convert.ToDouble(v, CultureInfo.InvariantCulture).ToString("R", CultureInfo.InvariantCulture));
                 break;
             case HashSet<string> hs:
