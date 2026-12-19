@@ -1232,6 +1232,36 @@ def test_k8s_agent_sandbox_router_explicit_creation_exec404_stale_handle_and_act
             r1.lease_store.save(legacy_lease)
             assert r2.reap_idle() == 0
             assert legacy_claim in claim_pods
+
+            # 11. Direct exec() completing after another replica archived the lease must NOT overwrite "archived" or drop workspace_archive_file_id
+            race_sbx, race_lease, _, _ = r1.acquire("K8sCoder", "t-exec-archived-race", "k8s-ok", ok_profile)
+            race_lease.state = "archived"
+            race_lease.workspace_archive_file_id = "arch-123"
+            r2.lease_store.save(race_lease)
+            race_sbx.exec("echo late-exec")
+            after_race = r2.lease_store.load("K8sCoder", "t-exec-archived-race")
+            assert after_race is not None
+            assert after_race.state == "archived"
+            assert after_race.workspace_archive_file_id == "arch-123"
+
+            # 12. Resolver-less replacement manager (tl_r2) direct acquire() uses persisted turnLockAgent and preserves it
+            tl_acq_started = threading.Event()
+            tl_acq_done = threading.Event()
+
+            def _run_resolverless_acquire() -> None:
+                tl_acq_started.set()
+                tl_r2.acquire("ThreadlessBot", "env-42", "k8s-ok", ok_profile)
+                tl_acq_done.set()
+
+            with shared_threads.acquire_distributed_lock("__agent_processed__:ThreadlessBot", "env-42"):
+                tat = threading.Thread(target=_run_resolverless_acquire, daemon=True)
+                tat.start()
+                assert tl_acq_started.wait(timeout=2.0)
+                assert not tl_acq_done.wait(timeout=0.2)
+            assert tl_acq_done.wait(timeout=3.0)
+            reacquired_tl = tl_r2.lease_store.load("ThreadlessBot", "env-42")
+            assert reacquired_tl is not None
+            assert reacquired_tl.metadata.get("turnLockAgent") == "__agent_processed__:ThreadlessBot"
         finally:
             tl_r1.close()
             tl_r2.close()

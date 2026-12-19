@@ -1274,6 +1274,15 @@ public sealed class DirectSandboxApiTests
             await r1.LeaseStore.SaveAsync(acqLegacy.Lease with { LastActiveUtc = oldTime, ProfileHash = "stale-hash", Metadata = legacyMeta });
             Assert.Equal(0, await r2.ReapIdleAsync());
             Assert.True(claimPods.ContainsKey(acqLegacy.Lease.Metadata!["claimName"]));
+
+            // 8. Direct ExecAsync completing after another replica archived the lease must NOT overwrite "archived" or drop WorkspaceArchiveFileId
+            var acqRace = await r1.AcquireAsync("K8sCoder", "t-exec-archived-race", okProfile);
+            await r2.LeaseStore.SaveAsync(acqRace.Lease with { State = "archived", WorkspaceArchiveFileId = "arch-123" });
+            await acqRace.Sandbox.ExecAsync(new SandboxExecRequest("echo late-exec"));
+            var afterRace = await r2.LeaseStore.LoadAsync("K8sCoder", "t-exec-archived-race");
+            Assert.NotNull(afterRace);
+            Assert.Equal("archived", afterRace!.State);
+            Assert.Equal("arch-123", afterRace.WorkspaceArchiveFileId);
         }
         finally
         {

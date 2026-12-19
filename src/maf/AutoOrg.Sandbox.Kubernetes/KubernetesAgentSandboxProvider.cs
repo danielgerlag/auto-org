@@ -1237,11 +1237,28 @@ public sealed class KubernetesAgentSandboxProvider : IAgentSandboxProvider
         {
             var now = DateTimeOffset.UtcNow;
             _lastExecUtc = now;
-            if (provider._active.TryGetValue($"{AgentName}::{ThreadKey}", out var cur) && ReferenceEquals(cur, this))
+            if (!provider._active.TryGetValue($"{AgentName}::{ThreadKey}", out var cur) || !ReferenceEquals(cur, this))
+                return;
+            try
             {
-                _lease = _lease with { LastActiveUtc = now };
-                try { await ctx.LeaseStore.SaveAsync(_lease, ct).ConfigureAwait(false); } catch { }
+                await using var ownership = ctx.IsTurnActive?.Invoke(AgentName, ThreadKey) == true
+                    ? NoopAsyncDisposable.Instance
+                    : await provider.LockSandboxAsync(AgentName, ThreadKey, ct).ConfigureAwait(false);
+                var persisted = await ctx.LeaseStore.LoadAsync(AgentName, ThreadKey, ct).ConfigureAwait(false);
+                if (persisted is null
+                    || !string.Equals(persisted.State, "running", StringComparison.OrdinalIgnoreCase)
+                    || !string.Equals(persisted.SandboxId, SandboxId, StringComparison.Ordinal))
+                {
+                    return;
+                }
+                var persistedPod = persisted.Metadata?.GetValueOrDefault("podName");
+                if (!string.IsNullOrWhiteSpace(persistedPod) && !string.Equals(persistedPod, podName, StringComparison.Ordinal))
+                    return;
+                var updated = persisted with { LastActiveUtc = now };
+                await ctx.LeaseStore.SaveAsync(updated, ct).ConfigureAwait(false);
+                _lease = updated;
             }
+            catch { }
         }
 
         public async Task<IReadOnlyList<SandboxFileEntry>> ListFilesAsync(string relativePath = ".", CancellationToken ct = default)

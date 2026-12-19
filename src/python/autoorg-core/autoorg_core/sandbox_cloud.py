@@ -847,12 +847,35 @@ class KubernetesAgentSandbox(_BaseRemoteSandbox):
 
     def _record_exec_activity(self) -> None:
         self._last_exec_ts = datetime.now(timezone.utc).timestamp()
-        if self._provider._active.get((self.agent_name, self.thread_key)) is self:
-            self.current_lease.last_active_utc = utc_now_iso()
+        if self._provider._active.get((self.agent_name, self.thread_key)) is not self:
+            return
+        try:
+            skip_dist_lock = self._provider._is_turn_active is not None and self._provider._is_turn_active(self.agent_name, self.thread_key)
+            lock_ctx = None
+            if not skip_dist_lock and hasattr(self._provider._lease_store, "lock_sandbox"):
+                lock_agent = self._provider._resolve_lock_agent(self.agent_name, self.thread_key, self.current_lease)
+                lock_ctx = self._provider._lease_store.lock_sandbox(lock_agent, self.thread_key)
+            if lock_ctx is not None:
+                lock_ctx.__enter__()
             try:
-                self._provider._lease_store.save(self.current_lease)
-            except Exception:
-                pass
+                persisted = self._provider._lease_store.load(self.agent_name, self.thread_key)
+                if (
+                    persisted is None
+                    or str(persisted.state or "").lower() != "running"
+                    or persisted.sandbox_id != self.sandbox_id
+                ):
+                    return
+                persisted_pod = str(persisted.metadata.get("podName") or "").strip()
+                if persisted_pod and persisted_pod != self._pod_name:
+                    return
+                persisted.last_active_utc = utc_now_iso()
+                self._provider._lease_store.save(persisted)
+                self.current_lease = persisted
+            finally:
+                if lock_ctx is not None:
+                    lock_ctx.__exit__(None, None, None)
+        except Exception:
+            pass
 
     def snapshot(self) -> SandboxLeaseRef:
         if self._provider._file_store is None:
@@ -1746,15 +1769,27 @@ class CloudSandboxProvider:
                 if err.code != 404:
                     raise SandboxError("PROVIDER_ERROR", f"Failed to purge ACA session file '{entry.path}' (HTTP {err.code}).") from err
 
+    def _resolve_lock_agent(self, agent_name: str, thread_key: str, lease: SandboxLeaseRef | None = None) -> str:
+        persisted_lock = str(lease.metadata.get("turnLockAgent") or "").strip() if lease is not None else ""
+        if persisted_lock:
+            return persisted_lock
+        if self._resolve_turn_lock_agent is not None:
+            resolved = str(self._resolve_turn_lock_agent(agent_name) or "").strip()
+            if resolved:
+                return resolved
+        if lease is None:
+            existing = self._lease_store.load(agent_name, thread_key)
+            if existing is not None:
+                existing_lock = str(existing.metadata.get("turnLockAgent") or "").strip()
+                if existing_lock:
+                    return existing_lock
+        return agent_name
+
     def acquire(self, agent_name: str, thread_key: str, profile_name: str, profile_cfg: dict[str, Any]) -> tuple[Any, SandboxLeaseRef, bool, bool]:
         skip_dist_lock = self._is_turn_active is not None and self._is_turn_active(agent_name, thread_key)
         lock_ctx = None
         if not skip_dist_lock and hasattr(self._lease_store, "lock_sandbox"):
-            lock_agent = (
-                self._resolve_turn_lock_agent(agent_name)
-                if self._resolve_turn_lock_agent is not None
-                else agent_name
-            ) or agent_name
+            lock_agent = self._resolve_lock_agent(agent_name, thread_key)
             lock_ctx = self._lease_store.lock_sandbox(lock_agent, thread_key)
         if lock_ctx is not None:
             lock_ctx.__enter__()
@@ -1953,6 +1988,8 @@ class CloudSandboxProvider:
                 resolved_lock_agent = self._resolve_turn_lock_agent(agent_name)
                 if resolved_lock_agent and resolved_lock_agent != agent_name:
                     meta["turnLockAgent"] = resolved_lock_agent
+            elif existing is not None and existing.metadata.get("turnLockAgent"):
+                meta["turnLockAgent"] = existing.metadata["turnLockAgent"]
             if network_policy_hash:
                 meta["networkPolicyHash"] = network_policy_hash
             meta["runtimePolicyHash"] = runtime_policy_hash
@@ -2250,11 +2287,7 @@ class CloudSandboxProvider:
             if is_turn_active is not None and is_turn_active(candidate.agent_name, candidate.thread_key):
                 continue
 
-            lock_agent = (
-                candidate.metadata.get("turnLockAgent")
-                or (self._resolve_turn_lock_agent(candidate.agent_name) if self._resolve_turn_lock_agent is not None else None)
-                or candidate.agent_name
-            )
+            lock_agent = self._resolve_lock_agent(candidate.agent_name, candidate.thread_key, candidate)
             lock_ctx = (
                 self._lease_store.lock_sandbox(lock_agent, candidate.thread_key)
                 if hasattr(self._lease_store, "lock_sandbox")
