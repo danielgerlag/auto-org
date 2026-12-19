@@ -178,6 +178,11 @@ public sealed class E2BSandboxProvider : IAgentSandboxProvider
         await gate.WaitAsync(ct).ConfigureAwait(false);
         try
         {
+            if (sandbox.IsDestroyed)
+            {
+                throw new SandboxException(SandboxErrorCode.ProviderError,
+                    $"E2B sandbox '{failedSandboxId}' has been destroyed and cannot be recovered.");
+            }
             if (sandbox.RecoveryGeneration != expectedRecoveryGeneration
                 || !string.Equals(sandbox.SandboxId, failedSandboxId, StringComparison.Ordinal))
                 return;
@@ -812,6 +817,7 @@ public sealed class E2BSandboxProvider : IAgentSandboxProvider
         SandboxRuntimeHooks? hooks,
         string accessToken) : IAgentSandbox
     {
+        private SandboxProfileEntry _profile = profile;
         private HashSet<string> _readOnlySet = readOnlySet;
         private SandboxLeaseRef _lease = lease;
         private SandboxRuntimeHooks? _hooks = hooks;
@@ -822,7 +828,28 @@ public sealed class E2BSandboxProvider : IAgentSandboxProvider
         private int _inFlightExecs;
         private bool _reaped;
         private bool _recovering;
+        private bool _destroyed;
         private long _recoveryGeneration;
+
+        internal bool IsDestroyed
+        {
+            get
+            {
+                lock (_activityLock)
+                {
+                    return _destroyed;
+                }
+            }
+        }
+
+        internal void MarkDestroyed()
+        {
+            lock (_activityLock)
+            {
+                _destroyed = true;
+                _reaped = true;
+            }
+        }
 
         internal long RecoveryGeneration
         {
@@ -892,7 +919,7 @@ public sealed class E2BSandboxProvider : IAgentSandboxProvider
         public string ProfileName => _lease.ProfileName;
         public string Backend => _lease.Backend;
         public string SandboxId => _lease.SandboxId;
-        public string Workdir => profile.Workdir;
+        public string Workdir => _profile.Workdir;
         public SandboxLeaseRef CurrentLease => _lease;
 
         internal DateTimeOffset? LastExecUtc
@@ -916,6 +943,7 @@ public sealed class E2BSandboxProvider : IAgentSandboxProvider
             lock (_activityLock)
             {
                 previousHooks = _hooks;
+                _profile = provisional._profile;
                 _lease = provisional._lease;
                 _hooks = transferredHooks;
                 _accessToken = provisional._accessToken;
@@ -944,8 +972,9 @@ public sealed class E2BSandboxProvider : IAgentSandboxProvider
         {
             var sandboxId = SandboxId;
             var accessToken = GetAccessToken();
-            var env = CloudSandboxHelpers.BuildMergedRemoteEnv(profile, ctx.Binding, _hooks, null);
-            var result = await StartProcessAsync(sandboxId, accessToken, "/bin/mkdir", ["-p", Workdir],
+            var workdir = Workdir;
+            var env = CloudSandboxHelpers.BuildMergedRemoteEnv(_profile, ctx.Binding, _hooks, null);
+            var result = await StartProcessAsync(sandboxId, accessToken, "/bin/mkdir", ["-p", workdir],
                 env, "/", 30, ct, _ => { }, detectStale).ConfigureAwait(false);
             if (result.ExitCode == 0)
                 return;
@@ -953,11 +982,11 @@ public sealed class E2BSandboxProvider : IAgentSandboxProvider
             var sudoResult = await StartProcessAsync(
                 sandboxId, accessToken,
                 "/bin/sh",
-                ["-c", "sudo -n mkdir -p -- \"$1\" && sudo -n chown \"$(id -u):$(id -g)\" -- \"$1\"", "--", Workdir],
+                ["-c", "sudo -n mkdir -p -- \"$1\" && sudo -n chown \"$(id -u):$(id -g)\" -- \"$1\"", "--", workdir],
                 env, "/", 30, ct, _ => { }, detectStale).ConfigureAwait(false);
             if (sudoResult.ExitCode != 0)
                 throw new SandboxException(SandboxErrorCode.ProviderError,
-                    $"Could not create E2B workdir '{Workdir}': {result.Stderr}" +
+                    $"Could not create E2B workdir '{workdir}': {result.Stderr}" +
                     (string.IsNullOrWhiteSpace(sudoResult.Stderr) ? "" : $" (sudo fallback: {sudoResult.Stderr})"));
         }
 
@@ -970,31 +999,37 @@ public sealed class E2BSandboxProvider : IAgentSandboxProvider
             CancellationToken ct)
         {
             var stopwatch = Stopwatch.StartNew();
-            var execDir = string.IsNullOrWhiteSpace(request.WorkingDirectory)
-                ? Workdir
-                : SandboxConventions.ResolveJailedPosixPath(Workdir, request.WorkingDirectory).AbsolutePath;
             string currentSandboxId;
             string? capturedToken;
             SandboxRuntimeHooks? capturedHooks;
+            SandboxProfileEntry capturedProfile;
             long recoveryGeneration;
+            bool isDestroyed;
             bool entered = false;
             lock (_activityLock)
             {
                 currentSandboxId = SandboxId;
                 capturedToken = _accessToken;
                 capturedHooks = _hooks;
+                capturedProfile = _profile;
                 recoveryGeneration = _recoveryGeneration;
-                if (!_reaped && !_recovering)
+                isDestroyed = _destroyed;
+                if (!_destroyed && !_reaped && !_recovering)
                 {
                     _inFlightExecs++;
                     entered = true;
                 }
             }
+            if (isDestroyed)
+            {
+                throw new SandboxException(SandboxErrorCode.ProviderError,
+                    $"E2B sandbox '{currentSandboxId}' has been destroyed.");
+            }
             if (!entered)
             {
                 if (allowRecovery)
                 {
-                    await provider.RecoverStaleSandboxAsync(this, profile, currentSandboxId, recoveryGeneration, ct).ConfigureAwait(false);
+                    await provider.RecoverStaleSandboxAsync(this, capturedProfile, currentSandboxId, recoveryGeneration, ct).ConfigureAwait(false);
                     return await ExecInternalAsync(request, allowRecovery: false, ct).ConfigureAwait(false);
                 }
                 throw new SandboxException(SandboxErrorCode.ProviderError,
@@ -1022,7 +1057,10 @@ public sealed class E2BSandboxProvider : IAgentSandboxProvider
             {
                 accessToken = capturedToken ?? throw new SandboxException(SandboxErrorCode.ProviderError,
                     "E2B sandbox access token is no longer available.");
-                var env = CloudSandboxHelpers.BuildMergedRemoteEnv(profile, ctx.Binding, capturedHooks, request.ExtraEnv);
+                var execDir = string.IsNullOrWhiteSpace(request.WorkingDirectory)
+                    ? capturedProfile.Workdir
+                    : SandboxConventions.ResolveJailedPosixPath(capturedProfile.Workdir, request.WorkingDirectory).AbsolutePath;
+                var env = CloudSandboxHelpers.BuildMergedRemoteEnv(capturedProfile, ctx.Binding, capturedHooks, request.ExtraEnv);
                 var result = await StartProcessAsync(currentSandboxId, accessToken, "/bin/sh", ["-c", request.Command], env, execDir,
                     request.TimeoutSeconds, linked.Token, pid => processId = pid, detectStale: allowRecovery).ConfigureAwait(false);
                 stopwatch.Stop();
@@ -1037,7 +1075,7 @@ public sealed class E2BSandboxProvider : IAgentSandboxProvider
             catch (E2BStaleSandboxException) when (allowRecovery)
             {
                 ExitExec();
-                await provider.RecoverStaleSandboxAsync(this, profile, currentSandboxId, recoveryGeneration, ct).ConfigureAwait(false);
+                await provider.RecoverStaleSandboxAsync(this, capturedProfile, currentSandboxId, recoveryGeneration, ct).ConfigureAwait(false);
                 return await ExecInternalAsync(request, allowRecovery: false, ct).ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (timeout.IsCancellationRequested && !ct.IsCancellationRequested)
@@ -1415,6 +1453,8 @@ public sealed class E2BSandboxProvider : IAgentSandboxProvider
 
         public async Task DestroyAsync(bool purgeWorkspace = false, CancellationToken ct = default)
         {
+            MarkDestroyed();
+            provider._active.TryRemove(new KeyValuePair<string, E2BSandbox>(Key(AgentName, ThreadKey), this));
             RevokeHooks();
             await provider.DeleteRemoteAsync(SandboxId, ct).ConfigureAwait(false);
             _accessToken = null;

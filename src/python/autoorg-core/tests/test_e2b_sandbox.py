@@ -1312,3 +1312,108 @@ def test_e2b_delayed_command_completion_does_not_overwrite_recovered_lease() -> 
         assert saved_ids[saves_after_recovery:] == []
     finally:
         provider.close()
+
+
+def test_e2b_explicit_destroy_without_purge_rejects_late_404_and_allows_fresh_acquire() -> None:
+    import threading
+
+    create_count = 0
+    counter_lock = threading.Lock()
+    exec_started = threading.Event()
+    release_404 = threading.Event()
+
+    def opener(request, timeout=0):
+        nonlocal create_count
+        path = urlparse(request.full_url).path
+        if path == "/v2/sandboxes":
+            with counter_lock:
+                create_count += 1
+                cid = create_count
+            return _Response(json.dumps({"sandboxID": f"sbx-{cid}", "envdAccessToken": f"tok-{cid}"}).encode())
+        if request.get_method() == "DELETE" and path == "/sandboxes/sbx-1":
+            return _Response()
+        if path == "/process.Process/Start":
+            proc = json.loads(request.data[5:].decode())["process"]
+            if proc["cmd"] == "/bin/mkdir":
+                return _Response(_start_response({"start": {"pid": 1}}, {"end": {"exited": True}}, terminal={}))
+            if proc["args"][1] == "late-404":
+                exec_started.set()
+                assert release_404.wait(timeout=5.0)
+                raise HTTPError(request.full_url, 404, "destroyed", None, None)
+            return _Response(_start_response({"start": {"pid": 2}}, {"end": {"exited": True}}, terminal={}))
+        raise AssertionError(path)
+
+    lease_store = ThreadBackedSandboxLeaseStore(InMemoryThreadStore())
+    provider = E2BSandboxProvider(
+        {"backend": "e2b", "api_key": "test-key", "profiles": {}},
+        base_dir=None,
+        lease_store=lease_store,
+        host_node="tests",
+        http_open=opener,
+    )
+    try:
+        profile = {"image": "base", "egress": "allow_all"}
+        sbx, _, _, _ = provider.acquire("Agent", "thread", "profile", profile)
+
+        errors: list[BaseException] = []
+
+        def run_late():
+            try:
+                sbx.exec("late-404")
+            except BaseException as exc:
+                errors.append(exc)
+
+        worker = threading.Thread(target=run_late)
+        worker.start()
+        assert exec_started.wait(timeout=5.0)
+
+        assert provider.destroy("Agent", "thread", purge_workspace=False) is True
+        assert lease_store.load("Agent", "thread").state == "terminated"
+
+        release_404.set()
+        worker.join(timeout=5.0)
+        assert len(errors) == 1 and isinstance(errors[0], SandboxError)
+        assert "destroyed" in str(errors[0]).lower()
+        assert create_count == 1
+        assert lease_store.load("Agent", "thread").state == "terminated"
+
+        fresh_sbx, _, created, _ = provider.acquire("Agent", "thread", "profile", profile)
+        assert created is True
+        assert fresh_sbx.sandbox_id == "sbx-2"
+    finally:
+        provider.close()
+
+
+def test_e2b_reacquire_allow_all_with_updated_profile_updates_reused_handle_workdir_and_env() -> None:
+    observed: dict[str, str | None] = {"cwd": None, "ver": None}
+
+    def opener(request, timeout=0):
+        path = urlparse(request.full_url).path
+        if path == "/v2/sandboxes":
+            return _Response(b'{"sandboxID":"sbx-reuse","envdAccessToken":"tok-1"}')
+        if path == "/v2/sandboxes/sbx-reuse/connect":
+            return _Response(b'{"sandboxID":"sbx-reuse","envdAccessToken":"tok-2"}')
+        if path == "/process.Process/Start":
+            proc = json.loads(request.data[5:].decode())["process"]
+            if proc["cmd"] == "/bin/sh":
+                observed["cwd"] = proc["cwd"]
+                observed["ver"] = (proc.get("envs") or {}).get("VER")
+            return _Response(_start_response({"start": {"pid": 1}}, {"end": {"exited": True}}, terminal={}))
+        raise AssertionError(path)
+
+    provider = _provider(opener)
+    try:
+        p1 = {"image": "base", "workdir": "/workspace/v1", "egress": "allow_all", "env": {"VER": "1"}}
+        p2 = {"image": "base", "workdir": "/workspace/v2", "egress": "allow_all", "env": {"VER": "2"}}
+
+        first_sbx, _, _, _ = provider.acquire("Agent", "thread", "profile-v1", p1)
+        second_sbx, _, _, _ = provider.acquire("Agent", "thread", "profile-v2", p2)
+        assert second_sbx is first_sbx
+        assert second_sbx.workdir == "/workspace/v2"
+        assert second_sbx.profile_name == "profile-v2"
+
+        res = second_sbx.exec("echo hi")
+        assert res.exit_code == 0
+        assert observed == {"cwd": "/workspace/v2", "ver": "2"}
+    finally:
+        provider.close()

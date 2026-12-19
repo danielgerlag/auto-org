@@ -1477,6 +1477,113 @@ public sealed class E2BSandboxProviderTests
         Assert.Equal(0, (await inFlight).ExitCode);
     }
 
+    [Fact]
+    public async Task ExplicitDestroyWithoutPurge_RejectsLate404RecoveryAndAllowsFreshAcquire()
+    {
+        var createCount = 0;
+        var execStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release404 = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        var handler = new MockHandler(async (request, ct) =>
+        {
+            var captured = await CaptureAsync(request, ct);
+            if (captured.Uri.AbsolutePath == "/v2/sandboxes")
+            {
+                var id = Interlocked.Increment(ref createCount);
+                return JsonResponse($$"""{"sandboxID":"sbx-{{id}}","envdAccessToken":"tok-{{id}}"}""");
+            }
+            if (captured.Method == HttpMethod.Delete && captured.Uri.AbsolutePath == "/sandboxes/sbx-1")
+                return new HttpResponseMessage(HttpStatusCode.NoContent);
+            if (captured.Uri.AbsolutePath == "/process.Process/Start")
+            {
+                using var frame = DecodeRequestFrame(captured.Body);
+                var proc = frame.RootElement.GetProperty("process");
+                if (proc.GetProperty("cmd").GetString() == "/bin/mkdir")
+                    return ProcessResponse("""{"event":{"start":{"pid":1}}}""", """{"event":{"end":{"exited":true}}}""");
+                if (proc.GetProperty("args")[1].GetString() == "late-404")
+                {
+                    execStarted.TrySetResult();
+                    await release404.Task.WaitAsync(ct);
+                    return new HttpResponseMessage(HttpStatusCode.NotFound) { Content = new StringContent("destroyed") };
+                }
+                return ProcessResponse("""{"event":{"start":{"pid":2}}}""", """{"event":{"end":{"exited":true}}}""");
+            }
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        });
+        using var http = new HttpClient(handler);
+        var leaseStore = new TestLeaseStore();
+        await using var provider = new E2BSandboxProvider(new SandboxProviderContext(
+            new SandboxBindingEntry("e2b", Options: new Dictionary<string, string> { ["api_key"] = "key" }),
+            null, leaseStore, null, "node"), http);
+        var profile = new SandboxProfileEntry("profile", Image: "base", Egress: "allow_all");
+
+        var acquired = await provider.AcquireAsync("agent", "thread", profile);
+        var lateCmd = acquired.Sandbox.ExecAsync(new SandboxExecRequest("late-404"));
+        await execStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.True(await provider.DestroyAsync("agent", "thread", purgeWorkspace: false));
+        Assert.Equal("terminated", (await leaseStore.LoadAsync("agent", "thread"))?.State);
+
+        release404.TrySetResult();
+        var ex = await Assert.ThrowsAsync<SandboxException>(() => lateCmd);
+        Assert.Contains("destroyed", ex.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(1, createCount);
+        Assert.Equal("terminated", (await leaseStore.LoadAsync("agent", "thread"))?.State);
+
+        // Fresh acquisition after explicit destroy succeeds with a new sandbox.
+        var fresh = await provider.AcquireAsync("agent", "thread", profile);
+        Assert.True(fresh.Created);
+        Assert.Equal("sbx-2", fresh.Sandbox.SandboxId);
+    }
+
+    [Fact]
+    public async Task ReacquireAllowAllWithUpdatedProfile_UpdatesReusedHandleWorkdirProfileNameAndEnv()
+    {
+        string? observedCwd = null;
+        string? observedVer = null;
+
+        var handler = new MockHandler(async (request, ct) =>
+        {
+            var captured = await CaptureAsync(request, ct);
+            if (captured.Uri.AbsolutePath == "/v2/sandboxes")
+                return JsonResponse("""{"sandboxID":"sbx-reuse","envdAccessToken":"tok-1"}""");
+            if (captured.Uri.AbsolutePath == "/v2/sandboxes/sbx-reuse/connect")
+                return JsonResponse("""{"sandboxID":"sbx-reuse","envdAccessToken":"tok-2"}""");
+            if (captured.Uri.AbsolutePath == "/process.Process/Start")
+            {
+                using var frame = DecodeRequestFrame(captured.Body);
+                var proc = frame.RootElement.GetProperty("process");
+                if (proc.GetProperty("cmd").GetString() == "/bin/sh")
+                {
+                    observedCwd = proc.GetProperty("cwd").GetString();
+                    observedVer = proc.GetProperty("envs").GetProperty("VER").GetString();
+                }
+                return ProcessResponse("""{"event":{"start":{"pid":1}}}""", """{"event":{"end":{"exited":true}}}""");
+            }
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        });
+        using var http = new HttpClient(handler);
+        await using var provider = new E2BSandboxProvider(new SandboxProviderContext(
+            new SandboxBindingEntry("e2b", Options: new Dictionary<string, string> { ["api_key"] = "key" }),
+            null, new TestLeaseStore(), null, "node"), http);
+
+        var p1 = new SandboxProfileEntry("profile-v1", Image: "base", Workdir: "/workspace/v1", Egress: "allow_all",
+            Env: new Dictionary<string, string> { ["VER"] = "1" });
+        var p2 = new SandboxProfileEntry("profile-v2", Image: "base", Workdir: "/workspace/v2", Egress: "allow_all",
+            Env: new Dictionary<string, string> { ["VER"] = "2" });
+
+        var first = await provider.AcquireAsync("agent", "thread", p1);
+        var second = await provider.AcquireAsync("agent", "thread", p2);
+        Assert.Same(first.Sandbox, second.Sandbox);
+        Assert.Equal("/workspace/v2", second.Sandbox.Workdir);
+        Assert.Equal("profile-v2", second.Sandbox.ProfileName);
+
+        var res = await second.Sandbox.ExecAsync(new SandboxExecRequest("echo hi"));
+        Assert.Equal(0, res.ExitCode);
+        Assert.Equal("/workspace/v2", observedCwd);
+        Assert.Equal("2", observedVer);
+    }
+
     private sealed class ThrowingSaveLeaseStore : ISandboxLeaseStore
     {
         public string BackendDescription => "throwing-test";

@@ -343,6 +343,11 @@ class E2BSandboxProvider:
     ) -> None:
         lock = self._get_sandbox_lock(sandbox.agent_name, sandbox.thread_key)
         with lock:
+            if sandbox._is_destroyed():
+                raise SandboxError(
+                    "PROVIDER_ERROR",
+                    f"E2B sandbox '{failed_sandbox_id}' has been destroyed and cannot be recovered.",
+                )
             if sandbox._get_recovery_generation() != expected_recovery_generation or sandbox.sandbox_id != failed_sandbox_id:
                 return
             active_key = (sandbox.agent_name, sandbox.thread_key)
@@ -775,7 +780,17 @@ class E2BSandbox(_BaseRemoteSandbox):
         self._in_flight_execs = 0
         self._reaped = False
         self._recovering = False
+        self._destroyed = False
         self._recovery_generation = 0
+
+    def _is_destroyed(self) -> bool:
+        with self._activity_lock:
+            return self._destroyed
+
+    def _mark_destroyed(self) -> None:
+        with self._activity_lock:
+            self._destroyed = True
+            self._reaped = True
 
     def _get_recovery_generation(self) -> int:
         with self._activity_lock:
@@ -817,6 +832,8 @@ class E2BSandbox(_BaseRemoteSandbox):
             self.current_lease = provisional.current_lease
             self.sandbox_id = provisional.sandbox_id
             self._profile = provisional._profile
+            self.workdir = provisional.workdir
+            self.profile_name = provisional.profile_name
             self._hooks = transferred_hooks
             self._hooks_attached_monotonic = provisional._hooks_attached_monotonic
             self._access_token = provisional._access_token
@@ -876,23 +893,23 @@ class E2BSandbox(_BaseRemoteSandbox):
         extra_env: dict[str, str] | None = None,
         allow_recovery: bool = True,
     ) -> SandboxExecResult:
-        exec_dir = self.workdir
-        if working_directory:
-            from .sandbox import resolve_jailed_posix_path
-
-            exec_dir = resolve_jailed_posix_path(self.workdir, working_directory)[0]
         entered = False
         with self._activity_lock:
             current_sandbox_id = self.sandbox_id
             captured_token = self._access_token
             captured_hooks = self._hooks
+            captured_profile = self._profile
+            captured_workdir = self.workdir
             recovery_generation = self._recovery_generation
-            if not self._reaped and not self._recovering:
+            is_destroyed = self._destroyed
+            if not self._destroyed and not self._reaped and not self._recovering:
                 self._in_flight_execs += 1
                 entered = True
+        if is_destroyed:
+            raise SandboxError("PROVIDER_ERROR", f"E2B sandbox '{current_sandbox_id}' has been destroyed.")
         if not entered:
             if allow_recovery:
-                self._provider._recover_stale_sandbox(self, self._profile, current_sandbox_id, recovery_generation)
+                self._provider._recover_stale_sandbox(self, captured_profile, current_sandbox_id, recovery_generation)
                 return self._exec_internal(
                     command,
                     working_directory=working_directory,
@@ -913,7 +930,12 @@ class E2BSandbox(_BaseRemoteSandbox):
 
         self._last_exec_ts = time.time()
         try:
-            env = _build_merged_remote_env(self._profile, self._provider._cfg, captured_hooks, extra_env)
+            exec_dir = captured_workdir
+            if working_directory:
+                from .sandbox import resolve_jailed_posix_path
+
+                exec_dir = resolve_jailed_posix_path(captured_workdir, working_directory)[0]
+            env = _build_merged_remote_env(captured_profile, self._provider._cfg, captured_hooks, extra_env)
             result = self._run_process(
                 "/bin/sh",
                 ["-c", command],
@@ -928,7 +950,8 @@ class E2BSandbox(_BaseRemoteSandbox):
                 with lock:
                     with self._activity_lock:
                         same_gen = (
-                            not self._reaped
+                            not self._destroyed
+                            and not self._reaped
                             and not self._recovering
                             and self._recovery_generation == recovery_generation
                             and self.sandbox_id == current_sandbox_id
@@ -942,7 +965,7 @@ class E2BSandbox(_BaseRemoteSandbox):
             _exit_exec()
             if not allow_recovery:
                 raise
-            self._provider._recover_stale_sandbox(self, self._profile, current_sandbox_id, recovery_generation)
+            self._provider._recover_stale_sandbox(self, captured_profile, current_sandbox_id, recovery_generation)
             return self._exec_internal(
                 command,
                 working_directory=working_directory,
@@ -1112,6 +1135,9 @@ class E2BSandbox(_BaseRemoteSandbox):
         return self.current_lease
 
     def destroy(self, purge_workspace: bool = False) -> None:
+        self._mark_destroyed()
+        if self._provider._active.get((self.agent_name, self.thread_key)) is self:
+            self._provider._active.pop((self.agent_name, self.thread_key), None)
         self.revoke_hooks()
         self._provider._delete_remote(self.sandbox_id)
         if purge_workspace:
