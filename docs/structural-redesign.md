@@ -36,7 +36,9 @@ every gate, in this order:
    truncated traces (more than 50,000 turns) are rejected.
 3. **Measured improvement.** The candidate's score against the **frozen objective** (labels pinned by hash; the `learn` block's
    `evaluator: frozen(...)` when declared) must exceed the baseline by more than `minImprovement`, and by default no previously
-   correct label may regress.
+   correct label may regress. A frozen `learn` evaluator scores the last decision per correlation, falling back to the first
+   external output if there was no decision. Without a `learn` evaluator, explicit `--labels` score the last external output,
+   falling back to the last decision. Outputs use `status` if present, otherwise the message type.
 4. **Adversarial verification.** The candidate is checked against the *baseline's* `verify` blocks with `ProofCertifier`
    (decision proofs, exhaustive bounded model checking, vacuity) and must prove everything the baseline proves at the same tier,
    then pass spec mutation testing with a score no lower than the baseline's. These are bounded results: exhaustive only within

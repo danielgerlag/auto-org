@@ -43,6 +43,8 @@ public sealed class PolicyImpactTests
         var approval = Assert.Single(report.Guarantees, g => g.Name == "RefundRequiresApproval");
         Assert.Equal(ImpactStatus.Confirmed, approval.Status);
         Assert.Equal("changed", approval.Declaration);
+        Assert.Contains("violates it in 4 steps", approval.Detail);
+        Assert.EndsWith("The candidate declares a different guarantee.", approval.Detail);
         Assert.Contains("> 100", approval.BaselineText);
         var trace = Assert.IsType<ImpactTrace>(approval.Trace);
         Assert.Equal(4, trace.Steps.Count);
@@ -89,6 +91,7 @@ public sealed class PolicyImpactTests
         Assert.Equal(ImpactVerdicts.BehaviorChanged, report.Verdict);
         var withdrawn = report.Guarantees.Single(g => g.Name == "Over50RequiresFinanceLead");
         Assert.Equal(("withdrawn", ImpactStatus.Confirmed), (withdrawn.Declaration, withdrawn.Status));
+        Assert.EndsWith("The candidate no longer declares it.", withdrawn.Detail);
         Assert.Equal(ImpactStatus.Confirmed, report.Guarantees.Single(g => g.Name == "ExactApproval").Status);
         Assert.Contains(report.Findings, f => f.Category == "approval-gate" && f.Detail.Contains("assign ApproveExpense"));
     }

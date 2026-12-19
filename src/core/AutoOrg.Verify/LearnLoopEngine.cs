@@ -230,11 +230,8 @@ public static class LearnLoopEngine
             if (step is Committed c)
             {
                 states[skey] = c.NewState;
-                if (c.DecisionsEvaluated.Count > 0)
-                    outcomes[env.CorrelationId] = c.DecisionsEvaluated[^1].ResultSummary;
-                else if (!outcomes.ContainsKey(env.CorrelationId)
-                    && c.Outbox.OfType<EmitMessageOutbox>().FirstOrDefault(e => e.Target == "External") is { } ext)
-                    outcomes[env.CorrelationId] = ext.Payload.TryGetValue("status", out var s) && s is not null ? s.ToString()! : ext.MsgType;
+                if (SelectVerdict(c, outcomes.GetValueOrDefault(env.CorrelationId)) is { } verdict)
+                    outcomes[env.CorrelationId] = verdict;
                 foreach (var unstashed in c.UnstashedToReplay)
                     queue.Enqueue((unstashed, null));
             }
@@ -263,6 +260,14 @@ public static class LearnLoopEngine
 
         double score = totalWeight > 0 ? matchedWeight / totalWeight : 0.0;
         return (score, exactMatches, violations, outcomes);
+    }
+
+    internal static string? SelectVerdict(Committed turn, string? previous)
+    {
+        if (turn.DecisionsEvaluated.Count > 0) return turn.DecisionsEvaluated[^1].ResultSummary;
+        if (previous is not null) return previous;
+        var output = turn.Outbox.OfType<EmitMessageOutbox>().FirstOrDefault(e => e.Target == ExternalIngressGuard.ExternalTarget);
+        return output?.Payload.GetValueOrDefault("status")?.ToString() ?? output?.MsgType;
     }
 
     private static object? Unwrap(object? v) => v is JsonElement je

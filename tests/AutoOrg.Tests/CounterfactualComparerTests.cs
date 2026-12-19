@@ -196,15 +196,168 @@ public sealed class CounterfactualComparerTests
         var source = File.ReadAllText(FraudSpecPath());
         var baseline = AorgParser.Parse(source);
         var candidate = AorgParser.Parse(source.Replace("Approve flagged card charge", "Approve an exception"));
-        var trace = CounterfactualComparer.ParseTrace("""
-            {"envelopeId":"e1","correlationId":"c","sender":"PaymentGateway","target":"FraudGateActor","msgType":"TransactionSubmitted","payload":{"tx_id":"t","amount_usd":7000,"risk_score":0.9}}
-            {"envelopeId":"e2","correlationId":"c","sender":"RiskLead","target":"FraudGateActor","msgType":"ReviewFraudCharge","payload":{"tx_id":"t","hash":"t","approved":true,"role":"RiskLead","principal":"operator"}}
+        var trace = CounterfactualComparer.ParseTrace(ReviewedCharge + "\n" + """
+            {"envelopeId":"e3","correlationId":"later","sender":"PaymentGateway","target":"FraudGateActor","msgType":"TransactionSubmitted","payload":{"tx_id":"t","amount_usd":20,"risk_score":0.1}}
+            {"envelopeId":"e4","correlationId":"independent","sender":"PaymentGateway","target":"FraudGateActor","msgType":"TransactionSubmitted","payload":{"tx_id":"other","amount_usd":20,"risk_score":0.1}}
             """);
         var report = CounterfactualComparer.Compare(baseline, candidate, trace.Records, new() { FocusCorrelationId = "c" });
         var diff = report.Focus!.Diff!;
         Assert.Equal(CounterfactualStatuses.Uncertain, diff.Status);
         Assert.Contains("RiskLeadApproved", diff.Baseline.Outcome);
         Assert.DoesNotContain(diff.Candidate.Intents, i => i.Contains("settle_charge"));
+        Assert.Contains(report.Population.Differences, d => d.CorrelationId == "later" && d.Status == CounterfactualStatuses.Uncertain);
+        Assert.Equal(1, report.Population.Unchanged);
+    }
+
+    private const string ReviewedCharge = """
+        {"envelopeId":"e1","correlationId":"c","sender":"PaymentGateway","target":"FraudGateActor","msgType":"TransactionSubmitted","payload":{"tx_id":"t","amount_usd":7000,"risk_score":0.9}}
+        {"envelopeId":"e2","correlationId":"c","sender":"RiskLead","target":"FraudGateActor","msgType":"ReviewFraudCharge","payload":{"tx_id":"t","hash":"t","approved":true,"role":"RiskLead","principal":"operator"}}
+        """;
+
+    [Fact]
+    public void Redesign_preserves_the_frozen_learn_verdict_instead_of_scoring_the_final_payment()
+    {
+        var spec = AorgParser.ParseFile(FraudSpecPath());
+        var records = CounterfactualComparer.ParseTrace(ReviewedCharge).Records;
+        FrozenEvalLabel[] labels = [new("c", "HumanReview")];
+        var learned = LearnLoopEngine.Optimize(spec, records, labels, learnDecl: spec.LearnLoops.Single());
+        var inherited = CounterfactualComparer.ReplayStructural(spec, spec, records, labels, null);
+        Assert.Equal("HumanReview", inherited.Outcomes["c"]);
+        Assert.Equal(learned.BaselineScore, inherited.Score);
+
+        var standalone = spec with { LearnDecls = null };
+        var explicitLabels = CounterfactualComparer.ReplayStructural(standalone, standalone, records, [new("c", "RiskLeadApproved")], null);
+        Assert.Equal(1, explicitLabels.Matches);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Opaque_replies_depend_on_delegated_decisions_and_their_tunables(bool stateless)
+    {
+        const string source = """
+            org Desk
+            msg Ask(id: Id, score: Float)
+            msg Answer(id: Id, flagged: Bool)
+            msg Inspect(id: Id)
+            role Lead
+            decision Govern(score: Float) -> Set<Role> protocol(daci) { approvers: Roles(score) }
+            decision Roles(score: Float) -> Set<Role> collect { score >= tunable(0.5, 0.1..0.9) => {Lead} }
+            decision Other(score: Float) -> Bool first { else => score >= tunable(0.5, 0.1..0.9) }
+            actor DeskActor[id: Id] {
+              state { flagged = false }
+              on q: Ask from Client { emit Ask(id, q.score) -> Worker }
+              on a: Answer from Worker { flagged = a.flagged }
+              on Inspect from Client { emit Answer(id, flagged) -> External }
+            }
+            """;
+        var law = source + "\n" + (stateless ? """
+            stateless actor Worker {
+              on q: Ask from DeskActor {
+                if q.score > 0 {
+                  let roles = Govern(q.score)
+                  emit Answer(q.id, Lead in roles) -> DeskActor
+                }
+              }
+            }
+            """ : """
+            agent Worker {
+              model "m" turns 2
+              receives Ask
+              decisions Govern
+              emits Answer -> DeskActor
+              escalates Lead
+            }
+            """);
+        var baseline = AorgParser.Parse(law);
+        var records = CounterfactualComparer.ParseTrace("""
+            {"envelopeId":"a","correlationId":"first","sender":"Client","target":"DeskActor","msgType":"Ask","payload":{"id":"k","score":0.6}}
+            {"envelopeId":"b","correlationId":"first","sender":"Worker","target":"DeskActor","msgType":"Answer","payload":{"id":"k","flagged":true}}
+            {"envelopeId":"c","correlationId":"later","sender":"Client","target":"DeskActor","msgType":"Inspect","payload":{"id":"k"}}
+            """).Records;
+        CounterfactualReport Run(string candidate, string tunable) =>
+            CounterfactualComparer.Compare(baseline, AorgParser.Parse(candidate), records, new()
+            {
+                FocusCorrelationId = "first",
+                CandidateTunables = new Dictionary<string, double> { [tunable] = 0.8 }
+            });
+
+        Assert.Equal(2, Run(law, "Other#0").Population.Unchanged);
+        foreach (var report in new[] { Run(law.Replace("score >= tunable(0.5, 0.1..0.9) =>", "score < tunable(0.5, 0.1..0.9) =>"), "Other#0"),
+                                         Run(law, "Roles#0") })
+        {
+            Assert.Equal("unknown", report.Focus!.Steps[^1].Candidate.Outcome);
+            Assert.Equal(2, report.Population.Uncertain);
+            Assert.Equal(0, report.Population.Changed + report.Population.Unchanged);
+        }
+    }
+
+    [Fact]
+    public void Later_contract_violation_overrides_an_earlier_external_output()
+    {
+        const string source = """
+            org Orders
+            msg Start(id: Id)
+            msg Ack(id: Id)
+            msg Finish(id: Id)
+            actor Job[id: Id] {
+              state { count = 0 }
+              on Start from Client { emit Ack(id) -> External }
+              on Finish from Client { count = 1 }
+            }
+            verify Safety { for Job { invariant Nonnegative: count >= 0 } }
+            """;
+        var trace = CounterfactualComparer.ParseTrace("""
+            {"envelopeId":"e1","correlationId":"x","sender":"Client","target":"Job","msgType":"Start","payload":{"id":"A"}}
+            {"envelopeId":"e2","correlationId":"x","sender":"Client","target":"Job","msgType":"Finish","payload":{"id":"A"}}
+            """);
+        var report = CounterfactualComparer.Compare(AorgParser.Parse(source),
+            AorgParser.Parse(source.Replace("count = 1", "count = 0 - 1")), trace.Records, new() { FocusCorrelationId = "x" });
+        var diff = report.Focus!.Diff!;
+        Assert.Equal("Ack", diff.Baseline.Outcome);
+        Assert.Equal("Contract violation", diff.Candidate.Outcome);
+        Assert.Equal(1, report.Population.OutcomeChanged);
+        Assert.False(diff.IntentChanged);
+    }
+
+    [Fact]
+    public void Removed_precommit_requests_change_the_actions_even_with_the_same_output()
+    {
+        const string source = """
+            org Lookup
+            msg Start(id: Id)
+            msg Ack(id: Id)
+            readonly tool Catalog { read(id: Id) -> Str }
+            extern price(id: Id) -> Int
+            judge Screen(body: Str) {
+              model: decision_tier("fast")
+              questions { valid: noul("Valid") }
+            }
+            actor Job[id: Id] {
+              on Start from Client {
+                let title = call Catalog.read(id)
+                let cost = extern price(id)
+                let result = judge Screen(title)
+                emit Ack(id) -> External
+              }
+            }
+            """;
+        var candidate = source.Remove(source.IndexOf("let title", StringComparison.Ordinal),
+            source.IndexOf("emit Ack", StringComparison.Ordinal) - source.IndexOf("let title", StringComparison.Ordinal));
+        var trace = CounterfactualComparer.ParseTrace("""
+            {"envelopeId":"e1","correlationId":"x","sender":"Client","target":"Job","msgType":"Start","payload":{"id":"A"},"effectResults":["private-title",10,{"status":"Ok","valid":0.8}]}
+            """);
+        var report = CounterfactualComparer.Compare(AorgParser.Parse(source), AorgParser.Parse(candidate), trace.Records,
+            new() { FocusCorrelationId = "x" });
+        var diff = report.Focus!.Diff!;
+        Assert.Equal(1, report.Population.IntentChanged);
+        Assert.Equal(1, report.Population.Changed);
+        Assert.False(diff.OutcomeChanged);
+        Assert.True(Assert.Single(report.Focus.Steps).Diverged);
+        Assert.Contains(diff.Baseline.Intents, i => i.Contains("Catalog.read"));
+        Assert.Contains(diff.Baseline.Intents, i => i.Contains("price"));
+        Assert.Contains(diff.Baseline.Intents, i => i.Contains("Screen"));
+        Assert.DoesNotContain(diff.Baseline.Intents, i => i.Contains("private-title"));
     }
 
     [Fact]

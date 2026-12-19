@@ -168,7 +168,7 @@ Nothing is invented when the recording runs out. Every request gets one of these
 - `incompatible`: the candidate cannot accept the recorded traffic, because of a missing actor or message, an ACL denial, or a type mismatch. The comparison also shows the `StateMigrator` upgrade classification and the static diagnostics.
 - `incomplete_trace`: the baseline itself cannot be reproduced, for example because effect results are missing.
 
-*Affected* counts replayed requests whose outcome or actions changed. *Could be affected* is an upper bound that also includes uncertain, incompatible and incomplete requests.
+*Affected* counts replayed requests whose outcome or actions changed. Actions include pre-commit judge, tool and extern requests, even if their results were unused. A contract violation takes precedence over earlier outputs in the same request. *Could be affected* also includes uncertain, incompatible and incomplete requests.
 
 **Safety.** Comparisons are read-only with respect to the running org. Nothing is dispatched: no tools, LLMs, judges, outboxes, or timers. Live state and the replay log are never written.
 
@@ -196,7 +196,7 @@ Use `candidateSource` instead of, or in addition to, the tunables. Pass `trace` 
 **Limitations.**
 
 - The replay log does not record which law produced it, so the active law is assumed to be the baseline.
-- Stateless actors and agents are opaque: their recorded outputs are reused only when the candidate gives them the same inputs.
+- Stateless actors and agents are opaque: reusing a reply requires matching inputs, declarations, decisions (including delegated approver decisions) and tunable overrides. When a reply or approval cannot be replayed, later requests using that receiver's state at the same key are uncertain too.
 - Ordering follows turn-completion order in the log.
 - Turns that exist only under the candidate are executed (at most 2,000 per comparison) but have no recorded effect results. Any effect they need makes the request uncertain.
 

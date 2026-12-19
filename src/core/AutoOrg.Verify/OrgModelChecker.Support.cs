@@ -5,39 +5,29 @@ namespace AutoOrg.Verify;
 
 public static partial class OrgModelChecker
 {
+    internal static IEnumerable<string> ActorDecisionNames(ActorDecl actor) =>
+        actor.Handlers.SelectMany(h => StaticAnalyzer.FlattenStmts(h.Body)).OfType<LetDecideStmt>().Select(d => d.DecisionName);
+
+    internal static HashSet<string> DecisionClosure(IReadOnlyDictionary<string, DecisionDecl> decisions, IEnumerable<string> roots)
+    {
+        var reached = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var root in roots)
+        {
+            var name = root;
+            while (name is not null && reached.Add(name))
+                name = decisions.GetValueOrDefault(name)?.Protocol?.ApproversDecisionName;
+        }
+        return reached;
+    }
+
     /// <summary>
     /// Active decision tunables reachable from actor `decide` statements (including `protocol` inner decisions),
     /// ordered deterministically by declaration and evaluation order.
     /// </summary>
     internal static List<(string DecisionName, int Index, string Key, TunableExpr Expr)> CollectActiveDecisionTunables(OrgSpec spec)
     {
-        var referenced = new HashSet<string>(StringComparer.Ordinal);
-        void ScanStmts(IReadOnlyList<ActorStmt> stmts)
-        {
-            foreach (var s in stmts)
-            {
-                switch (s)
-                {
-                    case LetDecideStmt ld: referenced.Add(ld.DecisionName); break;
-                    case IfStmt ifs: ScanStmts(ifs.ThenBranch); ScanStmts(ifs.ElseBranch); break;
-                }
-            }
-        }
-        foreach (var a in spec.Actors)
-            foreach (var h in a.Handlers)
-                ScanStmts(h.Body);
-
         var decByName = spec.Decisions.ToDictionary(d => d.Name, StringComparer.Ordinal);
-        bool added = true;
-        while (added)
-        {
-            added = false;
-            foreach (var dn in referenced.ToList())
-            {
-                if (decByName.TryGetValue(dn, out var d) && d.Protocol?.ApproversDecisionName is { } inner && referenced.Add(inner))
-                    added = true;
-            }
-        }
+        var referenced = DecisionClosure(decByName, spec.Actors.SelectMany(ActorDecisionNames));
 
         var result = new List<(string DecisionName, int Index, string Key, TunableExpr Expr)>();
         foreach (var dec in spec.Decisions)

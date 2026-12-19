@@ -300,7 +300,7 @@ public static class CounterfactualComparer
         public string? LastOutput;
         public string? LastDecision;
         public string? OutputValue;
-        public string? DecisionValue;
+        public string? LearnVerdict;
         public string? LastTurnOutcome;
         public readonly List<string> Violations = [];
         public int Turns;
@@ -359,8 +359,8 @@ public static class CounterfactualComparer
         public readonly HashSet<string> AgentNames;
         public readonly Dictionary<string, MsgDecl> Messages;
         public readonly Dictionary<string, ToolDecl> Tools;
-        public readonly Dictionary<string, ActorInstanceState> States = new(StringComparer.Ordinal);
-        public readonly HashSet<string> Tainted = new(StringComparer.Ordinal);
+        public readonly Dictionary<(string Actor, string Key), ActorInstanceState> States = [];
+        public readonly HashSet<(string Actor, string Key)> Tainted = [];
         public readonly Dictionary<string, int> EmitCredits = new(StringComparer.Ordinal);
         public readonly Dictionary<(string Correlation, string Role, string Task, string Actor, string Key, string Hash), Queue<string>> Tasks = [];
         public readonly Dictionary<(string Correlation, string Target), List<string>> OpaqueInputs = [];
@@ -387,15 +387,24 @@ public static class CounterfactualComparer
             Tools = spec.Tools.GroupBy(t => t.Name).ToDictionary(g => g.Key, g => g.First(), StringComparer.Ordinal);
             TaskDefinitions = spec.RoleTaskDecls.ToDictionary(t => t.Name, t => Fingerprint(t), StringComparer.Ordinal);
             JudgeDefinitions = spec.Judges.ToDictionary(j => j.Name, j => Fingerprint(j), StringComparer.Ordinal);
+            var decisions = spec.Decisions.ToDictionary(d => d.Name, StringComparer.Ordinal);
+            var overrides = tunables.OrderBy(p => p.Key, StringComparer.Ordinal).ToLookup(p => p.Key.Split('#')[0], StringComparer.Ordinal);
+            string DecisionInputs(IEnumerable<string> roots) => Fingerprint(OrgModelChecker.DecisionClosure(decisions, roots)
+                .Order(StringComparer.Ordinal)
+                .Select(name => new { Decision = decisions[name], Tunables = overrides[name] }));
+
             OpaqueDefinitions = spec.Agents.ToDictionary(a => a.Name, a => Fingerprint(new
             {
                 Agent = a,
-                Decisions = spec.Decisions.Where(d => a.Decisions.Contains(d.Name)),
-                Tunables = tunables.Where(kv => a.Decisions.Contains(kv.Key.Split('#')[0])).OrderBy(kv => kv.Key, StringComparer.Ordinal),
+                Decisions = DecisionInputs(a.Decisions),
                 Skills = spec.SkillDecls.Where(s => a.SkillNames.Contains(s.Name))
             }), StringComparer.Ordinal);
             foreach (var actor in spec.Actors.Where(a => a.IsStateless))
-                OpaqueDefinitions[actor.Name] = Fingerprint(actor);
+                OpaqueDefinitions[actor.Name] = Fingerprint(new
+                {
+                    Actor = actor,
+                    Decisions = DecisionInputs(OrgModelChecker.ActorDecisionNames(actor))
+                });
 
             static string Fingerprint<T>(T value) => CanonicalJson.Sha256(JsonSerializer.SerializeToElement(value));
         }
@@ -527,8 +536,17 @@ public static class CounterfactualComparer
                 else
                 {
                     candTurn = new TurnResult { Outcome = candUncertain ? "unknown" : "suppressed", Note = candNote };
-                    var acc = _cand.Acc(r.CorrelationId);
-                    if (candUncertain) CorrAcc.Note(acc.Uncertain, candNote ?? "Recorded input does not apply to the candidate.");
+                    if (candUncertain)
+                    {
+                        CorrAcc.Note(_cand.Acc(r.CorrelationId).Uncertain, candNote ?? "Recorded input does not apply to the candidate.");
+                        // A skipped reply could have changed the receiver's state across correlations.
+                        if (_cand.Actors.TryGetValue(env.Target, out var receiver))
+                        {
+                            var payload = TryCoerce(_cand, env.MsgType, env.Payload) ?? env.Payload;
+                            candTurn.Key = OrgStepKernel.ResolveEntityKey(receiver, payload);
+                            _cand.Tainted.Add((receiver.Name, candTurn.Key));
+                        }
+                    }
                 }
 
                 if (Focus(r.CorrelationId)) AddStep(i, origin, env, baseTurn, candTurn);
@@ -776,7 +794,7 @@ public static class CounterfactualComparer
 
             var key = OrgStepKernel.ResolveEntityKey(actor, env.Payload);
             result.Key = key;
-            var skey = actor.Name + "\u0001" + key;
+            var skey = (actor.Name, key);
             var state = side.States.TryGetValue(skey, out var st) ? st : ActorInstanceState.CreateInitial(actor);
             if (side.Tainted.Contains(skey))
                 CorrAcc.Note(acc.Uncertain, $"{actor.Name}[{key}] state depends on an earlier turn that could not be replayed.");
@@ -806,6 +824,7 @@ public static class CounterfactualComparer
                 {
                     var (sig, kindName, display) = EffectSig(side, need.Effect);
                     CountEffect(side, need.Effect);
+                    AddIntent(result, acc, display, $"pre|{Hash(sig)}");
                     object? value;
                     if (side.IsBaseline)
                     {
@@ -871,13 +890,13 @@ public static class CounterfactualComparer
                 case Committed c:
                     result.Outcome = "committed";
                     side.States[skey] = c.NewState;
+                    acc.LearnVerdict = LearnLoopEngine.SelectVerdict(c, acc.LearnVerdict);
                     foreach (var d in c.DecisionsEvaluated)
                     {
                         var text = $"{d.DecisionName} → {d.ResultSummary}";
                         result.Decisions.Add(text);
                         acc.Decisions.Add(text);
                         acc.LastDecision = text;
-                        acc.DecisionValue = d.ResultSummary;
                     }
                     ProcessOutbox(side, actor, key, env, c, result, acc, depth, novel);
                     break;
@@ -886,7 +905,7 @@ public static class CounterfactualComparer
             return result;
         }
 
-        private static TurnResult Unknown(Side side, CorrAcc acc, string skey, TurnResult result, string reason, bool baselineGap = false)
+        private static TurnResult Unknown(Side side, CorrAcc acc, (string Actor, string Key) skey, TurnResult result, string reason, bool baselineGap = false)
         {
             result.Outcome = "unknown";
             result.Detail = reason;
@@ -1038,6 +1057,8 @@ public static class CounterfactualComparer
 
         public StructuralReplayReport Score(IReadOnlyList<FrozenEvalLabel> labels)
         {
+            // ResolveObjective requires any supplied labels to match the declared frozen evaluator.
+            bool inherited = _baselineSpec.LearnLoops.Any(l => l.EvaluatorIsFrozen);
             var outcomes = new Dictionary<string, string>(StringComparer.Ordinal);
             var inconclusive = new SortedDictionary<string, string>(StringComparer.Ordinal);
             var violations = new List<string>();
@@ -1052,7 +1073,7 @@ public static class CounterfactualComparer
                     inconclusive[corr] = string.Join("; ", diff.Reasons);
                 else if (acc.Open.Count > 0 || acc.LastTurnOutcome == "stashed")
                     inconclusive[corr] = acc.Open.FirstOrDefault() ?? "Waiting for an unrecorded delivery.";
-                else if ((acc.OutputValue ?? acc.DecisionValue) is { } outcome)
+                else if ((inherited ? acc.LearnVerdict : acc.OutputValue ?? acc.LearnVerdict) is { } outcome)
                     outcomes[corr] = outcome;
             }
 
@@ -1293,7 +1314,8 @@ public static class CounterfactualComparer
 
         private static CounterfactualSideSummary Summary(CorrAcc acc)
         {
-            string outcome = acc.LastOutput is { } o ? o
+            string outcome = acc.Violations.Count > 0 ? "Contract violation"
+                : acc.LastOutput is { } o ? o
                 : acc.Open.FirstOrDefault(n => n.StartsWith("Awaiting ", StringComparison.Ordinal)) is { } open ? open.Split(" (", 2)[0]
                 : acc.LastDecision is { } d ? d
                 : acc.LastTurnOutcome switch
@@ -1301,7 +1323,6 @@ public static class CounterfactualComparer
                     null => "Not reached",
                     "guard_blocked" => "Guard blocked",
                     "stashed" => "Waiting (stashed)",
-                    "violation" => "Contract violation",
                     "rejected" => "Rejected by routing ACL",
                     "unknown" => "Unknown",
                     "incompatible" => "Incompatible",
@@ -1319,7 +1340,7 @@ public static class CounterfactualComparer
     private static Dictionary<string, object?> ToPayload(IReadOnlyDictionary<string, object?> payload)
         => payload.ToDictionary(kv => kv.Key, kv => kv.Value is JsonElement je ? OrgValueTypes.FromJson(je) : kv.Value, StringComparer.Ordinal);
 
-    private static Dictionary<string, object?>? TryCoerce(Side side, string msgType, Dictionary<string, object?> payload)
+    private static Dictionary<string, object?>? TryCoerce(Side side, string msgType, IReadOnlyDictionary<string, object?> payload)
     {
         if (!side.Messages.TryGetValue(msgType, out var decl)) return null;
         try { return OrgValueTypes.CoercePayload(payload, decl); }

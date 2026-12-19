@@ -394,12 +394,12 @@ public static class PolicyImpactAnalyzer
                 var steps = rep.CounterexampleTrace?.Count ?? 0;
                 detail = $"The baseline held this guarantee; the candidate violates it in {steps} step{(steps == 1 ? "" : "s")}"
                     + (trace.Bindings.Count > 0 ? $" ({string.Join(", ", trace.Bindings.Select(kv => $"{kv.Key}={kv.Value}"))})" : "")
-                    + declaration switch
+                    + (declaration switch
                     {
                         "changed" => ". The candidate declares a different guarantee.",
                         "withdrawn" => ". The candidate no longer declares it.",
                         _ => "."
-                    };
+                    });
             }
             else
             {
