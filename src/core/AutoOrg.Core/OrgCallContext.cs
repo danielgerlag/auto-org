@@ -7,4 +7,5 @@ namespace AutoOrg.Core;
 public sealed record OrgCallContext(
     string CorrelationId,
     string CallerPrincipal,
-    string? IdempotencyKey = null);
+    string? IdempotencyKey = null,
+    string? CallerKey = null);

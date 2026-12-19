@@ -36,9 +36,35 @@ from .sandbox_proxy import (
     parse_proxy_tls_intercept_mode,
     populate_proxy_ca_env,
     scrub_credential_secrets,
+    scrub_json_line,
     write_host_ca_bundle_files,
 )
 from .thread_store import ThreadStore
+
+
+class _SecretScrubbingProcess:
+    def __init__(self, inner: Any, profile_cfg: dict[str, Any]) -> None:
+        self._inner = inner
+        self._profile_cfg = profile_cfg
+
+    @property
+    def has_exited(self) -> bool:
+        return bool(self._inner.has_exited)
+
+    def write_line(self, line: str, timeout_sec: float | None = None) -> None:
+        self._inner.write_line(line, timeout_sec=timeout_sec)
+
+    def read_line(self, timeout_sec: float | None = None) -> str | None:
+        line = self._inner.read_line(timeout_sec=timeout_sec)
+        if line is None:
+            return None
+        return scrub_json_line(line, self._profile_cfg)
+
+    def kill(self) -> None:
+        self._inner.kill()
+
+    def close(self) -> None:
+        self._inner.close()
 
 
 class _SecretScrubbingSandbox:
@@ -48,8 +74,33 @@ class _SecretScrubbingSandbox:
         self._inner = inner
         self._profile_cfg = profile_cfg
 
-    def exec(self, command: str, working_directory: str | None = None, timeout_sec: int = 60, extra_env: dict[str, str] | None = None) -> Any:
-        res = self._inner.exec(command, working_directory=working_directory, timeout_sec=timeout_sec, extra_env=extra_env)
+    def _strip_secret_env(self, extra_env: dict[str, str] | None) -> dict[str, str] | None:
+        if not extra_env:
+            return extra_env
+        secret_keys = {
+            str(c["secret_env"])
+            for c in (self._profile_cfg.get("credentials") or [])
+            if isinstance(c, dict) and c.get("secret_env")
+        }
+        if not secret_keys:
+            return extra_env
+        return {k: v for k, v in extra_env.items() if k not in secret_keys}
+
+    def exec(
+        self,
+        command: str,
+        working_directory: str | None = None,
+        timeout_sec: int = 60,
+        extra_env: dict[str, str] | None = None,
+        **kwargs: Any,
+    ) -> Any:
+        res = self._inner.exec(
+            command,
+            working_directory=working_directory,
+            timeout_sec=timeout_sec,
+            extra_env=self._strip_secret_env(extra_env),
+            **kwargs,
+        )
         stdout = scrub_credential_secrets(getattr(res, "stdout", ""), self._profile_cfg)
         stderr = scrub_credential_secrets(getattr(res, "stderr", ""), self._profile_cfg)
         if stdout == getattr(res, "stdout", "") and stderr == getattr(res, "stderr", ""):
@@ -58,6 +109,24 @@ class _SecretScrubbingSandbox:
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._inner, name)
+
+
+class _SecretScrubbingInteractiveSandbox(_SecretScrubbingSandbox):
+    def start_process(
+        self,
+        command: str,
+        args: list[str] | None = None,
+        *,
+        working_directory: str | None = None,
+        extra_env: dict[str, str] | None = None,
+    ) -> Any:
+        proc = self._inner.start_process(
+            command,
+            args=args,
+            working_directory=working_directory,
+            extra_env=self._strip_secret_env(extra_env),
+        )
+        return _SecretScrubbingProcess(proc, self._profile_cfg)
 
 
 class AgentSandboxManager:
@@ -198,7 +267,10 @@ class AgentSandboxManager:
         effective_profile = profile_cfg if profile_cfg.get("name") else {**profile_cfg, "name": profile_name}
         sbx, lease, created, hydrated = self.provider.acquire(agent_name, thread_key, profile_name, effective_profile)
         if effective_profile.get("credentials"):
-            sbx = _SecretScrubbingSandbox(sbx, effective_profile)
+            if callable(getattr(sbx, "start_process", None)):
+                sbx = _SecretScrubbingInteractiveSandbox(sbx, effective_profile)
+            else:
+                sbx = _SecretScrubbingSandbox(sbx, effective_profile)
         return sbx, lease, created, hydrated
 
     def snapshot(self, agent_name: str, thread_key: str) -> SandboxLeaseRef | None:

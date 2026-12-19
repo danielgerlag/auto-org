@@ -6,6 +6,7 @@ using System.Net.Http.Headers;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Text.Json;
+using System.Threading.Channels;
 using AutoOrg.Core;
 using AutoOrg.Runtime;
 using k8s;
@@ -182,8 +183,8 @@ public sealed class KubernetesAgentSandboxProvider : IAgentSandboxProvider
 
     public async Task<SandboxAcquireResult> AcquireAsync(string agentName, string threadKey, SandboxProfileEntry profile, CancellationToken ct = default)
     {
-        // Fabric turns already hold the distributed thread lock before marking the sandbox active.
-        await using var ownership = _ctx.IsTurnActive?.Invoke(agentName, threadKey) == true
+        // Only skip LockSandboxAsync when the current async flow actually holds this workspace's distributed lock.
+        await using var ownership = _ctx.IsOwnershipLockHeld?.Invoke(agentName, threadKey) == true
             ? NoopAsyncDisposable.Instance
             : await LockSandboxAsync(agentName, threadKey, ct).ConfigureAwait(false);
         var gate = _sandboxLocks.GetOrAdd($"{agentName}::{threadKey}", _ => new SemaphoreSlim(1, 1));
@@ -221,7 +222,10 @@ public sealed class KubernetesAgentSandboxProvider : IAgentSandboxProvider
         string resolvedSandboxName = existing?.Metadata?.GetValueOrDefault("sandboxName") ?? claimName;
         string resolvedPodName = existing?.Metadata?.GetValueOrDefault("podName") ?? resolvedSandboxName;
         string resolvedNamespace = ResolveNamespace();
+        var profileHash = SandboxConventions.ComputeProfileHash(profile, _ctx.BaseDirectory);
+        var activeKey = $"{agentName}::{threadKey}";
         SandboxRuntimeHooks? hooks = null;
+        bool hooksMinted = false;
 
         try
         {
@@ -304,7 +308,19 @@ public sealed class KubernetesAgentSandboxProvider : IAgentSandboxProvider
                 migrations++;
 
             var readOnlySet = CloudSandboxHelpers.LoadReadOnlyPaths(existing);
-            hooks = _ctx.AttachRuntimeHooks?.Invoke(profile, agentName, threadKey);
+            if (!created && !claimCreated
+                && _active.TryGetValue(activeKey, out var existingActive)
+                && existingActive.ActiveHooks is { } reusableHooks
+                && string.Equals(existingActive.CurrentLease.ProfileHash, profileHash, StringComparison.Ordinal)
+                && string.Equals(existingActive.SandboxId, sandboxId, StringComparison.Ordinal))
+            {
+                hooks = reusableHooks;
+            }
+            else
+            {
+                hooks = _ctx.AttachRuntimeHooks?.Invoke(profile, agentName, threadKey);
+                hooksMinted = hooks is not null;
+            }
 
             var meta = new Dictionary<string, string>
             {
@@ -321,7 +337,7 @@ public sealed class KubernetesAgentSandboxProvider : IAgentSandboxProvider
                 AgentName: agentName,
                 ThreadKey: threadKey,
                 ProfileName: profile.Name,
-                ProfileHash: SandboxConventions.ComputeProfileHash(profile, _ctx.BaseDirectory),
+                ProfileHash: profileHash,
                 Backend: BackendName,
                 SandboxId: sandboxId,
                 HostNode: _ctx.HostNodeId,
@@ -385,13 +401,21 @@ public sealed class KubernetesAgentSandboxProvider : IAgentSandboxProvider
 
             await _ctx.LeaseStore.SaveAsync(lease, ct).ConfigureAwait(false);
             leaseSaved = true;
-            _active.AddOrUpdate($"{agentName}::{threadKey}", sbx, (_, prev) => { prev.RevokeHooks(); return sbx; });
+            _active.AddOrUpdate(activeKey, sbx, (_, prev) =>
+            {
+                if (!ReferenceEquals(prev.ActiveHooks, hooks))
+                    prev.RevokeHooks();
+                return sbx;
+            });
             RecordAudit("lifecycle", agentName, threadKey, $"Acquired K8s Agent Sandbox claim '{claimName}' -> pod '{resolvedPodName}' in ns '{resolvedNamespace}' (hydrated={hydrated}).");
             return new SandboxAcquireResult(sbx, lease, created, hydrated);
         }
         catch
         {
-            try { hooks?.Revoke(); } catch { }
+            if (hooksMinted)
+            {
+                try { hooks?.Revoke(); } catch { }
+            }
             if (claimCreatedByCall && !leaseSaved)
                 await CleanupFailedClaimAsync(endpointBase, resolvedNamespace, claimName, agentName, threadKey).ConfigureAwait(false);
             throw;
@@ -1158,7 +1182,7 @@ public sealed class KubernetesAgentSandboxProvider : IAgentSandboxProvider
         string? endpointBase,
         HashSet<string> readOnlySet,
         SandboxLeaseRef lease,
-        SandboxRuntimeHooks? hooks) : IAgentSandbox
+        SandboxRuntimeHooks? hooks) : IInteractiveExecSandbox
     {
         private SandboxLeaseRef _lease = lease;
         private SandboxRuntimeHooks? _hooks = hooks;
@@ -1174,6 +1198,8 @@ public sealed class KubernetesAgentSandboxProvider : IAgentSandboxProvider
         internal DateTimeOffset? LastExecUtc => _lastExecUtc;
         internal void ResetLastExecUtc() => _lastExecUtc = null;
         internal void UpdateLease(SandboxLeaseRef updated) => _lease = updated;
+
+        internal SandboxRuntimeHooks? ActiveHooks => Volatile.Read(ref _hooks);
 
         internal void RevokeHooks() { var h = Interlocked.Exchange(ref _hooks, null); try { h?.Revoke(); } catch { } }
 
@@ -1235,7 +1261,7 @@ public sealed class KubernetesAgentSandboxProvider : IAgentSandboxProvider
                 return;
             try
             {
-                await using var ownership = ctx.IsTurnActive?.Invoke(AgentName, ThreadKey) == true
+                await using var ownership = ctx.IsOwnershipLockHeld?.Invoke(AgentName, ThreadKey) == true
                     ? NoopAsyncDisposable.Instance
                     : await provider.LockSandboxAsync(AgentName, ThreadKey, ct).ConfigureAwait(false);
                 var persisted = await ctx.LeaseStore.LoadAsync(AgentName, ThreadKey, ct).ConfigureAwait(false);
@@ -1253,6 +1279,163 @@ public sealed class KubernetesAgentSandboxProvider : IAgentSandboxProvider
                 _lease = updated;
             }
             catch { }
+        }
+
+        public async Task<ISandboxProcess> StartProcessAsync(SandboxProcessRequest request, CancellationToken ct = default)
+        {
+            if (!string.IsNullOrWhiteSpace(endpointBase))
+                throw new SandboxException(SandboxErrorCode.ProviderError,
+                    "k8s_agent_sandbox HTTP api_endpoint does not support persistent stdio streams; use direct Kubernetes API (in-cluster/kubeconfig) or transport='http'.");
+
+            var execDir = string.IsNullOrWhiteSpace(request.WorkingDirectory)
+                ? Workdir
+                : SandboxConventions.ResolveJailedPosixPath(Workdir, request.WorkingDirectory).AbsolutePath;
+            var mergedEnv = CloudSandboxHelpers.BuildMergedRemoteEnv(profile, ctx.Binding, _hooks, request.ExtraEnv);
+
+            var envPrefix = new StringBuilder();
+            foreach (var (ek, ev) in mergedEnv)
+                if (ek.All(c => char.IsAsciiLetterOrDigit(c) || c == '_') && ek.Length > 0 && !char.IsDigit(ek[0]))
+                    envPrefix.Append($"export {ek}={CloudSandboxHelpers.ShellQuote(ev)}; ");
+
+            var cmd = new List<string>
+            {
+                "sh",
+                "-c",
+                $"cd {CloudSandboxHelpers.ShellQuote(execDir)} && {envPrefix}exec \"$@\"",
+                "_",
+                request.Command
+            };
+            if (request.Args is not null)
+                cmd.AddRange(request.Args);
+
+            var client = provider.GetOrCreateK8sClient();
+            System.Net.WebSockets.WebSocket webSocket;
+            try
+            {
+                webSocket = await client.WebSocketNamespacedPodExecAsync(
+                    name: podName,
+                    @namespace: podNamespace,
+                    command: cmd,
+                    container: provider._containerName,
+                    stderr: true,
+                    stdin: true,
+                    stdout: true,
+                    tty: false,
+                    cancellationToken: ct).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is not SandboxException)
+            {
+                throw new SandboxException(SandboxErrorCode.ProviderError,
+                    $"Kubernetes pod interactive exec failed for pod '{podName}' in namespace '{podNamespace}': {ex.Message}", ex);
+            }
+
+            await RecordExecActivityAsync(ct).ConfigureAwait(false);
+            provider.RecordAudit("exec", AgentName, ThreadKey, $"k8s stdio process started in pod={podName}: {request.Command}");
+            return new K8sSandboxProcess(webSocket);
+        }
+
+        private sealed class K8sSandboxProcess : ISandboxProcess
+        {
+            private readonly System.Net.WebSockets.WebSocket _webSocket;
+            private readonly StreamDemuxer _demux;
+            private readonly Stream _inStream;
+            private readonly Stream _outStream;
+            private readonly Stream _errStream;
+            private readonly Stream _statusStream;
+            private readonly Channel<string> _lines = Channel.CreateUnbounded<string>(new UnboundedChannelOptions { SingleReader = false, SingleWriter = true });
+            private readonly SemaphoreSlim _writeGate = new(1, 1);
+            private readonly CancellationTokenSource _cts = new();
+            private volatile bool _exited;
+            private int _disposed;
+
+            public K8sSandboxProcess(System.Net.WebSockets.WebSocket webSocket)
+            {
+                _webSocket = webSocket;
+                _demux = new StreamDemuxer(webSocket);
+                _inStream = _demux.GetStream(null, ChannelIndex.StdIn);
+                _outStream = _demux.GetStream(ChannelIndex.StdOut, null);
+                _errStream = _demux.GetStream(ChannelIndex.StdErr, null);
+                _statusStream = _demux.GetStream(ChannelIndex.Error, null);
+                _demux.Start();
+
+                _ = Task.Run(PumpStdoutAsync);
+                _ = Task.Run(async () => { try { await _errStream.CopyToAsync(Stream.Null, _cts.Token).ConfigureAwait(false); } catch { } });
+                _ = Task.Run(async () => { try { await _statusStream.CopyToAsync(Stream.Null, _cts.Token).ConfigureAwait(false); } catch { } });
+            }
+
+            public bool HasExited => _exited || Volatile.Read(ref _disposed) != 0;
+
+            private async Task PumpStdoutAsync()
+            {
+                try
+                {
+                    using var reader = new StreamReader(_outStream, Encoding.UTF8, detectEncodingFromByteOrderMarks: false, leaveOpen: true);
+                    while (!_cts.IsCancellationRequested)
+                    {
+                        var line = await reader.ReadLineAsync(_cts.Token).ConfigureAwait(false);
+                        if (line is null) break;
+                        _lines.Writer.TryWrite(line);
+                    }
+                }
+                catch
+                {
+                    // Stream closed or cancelled.
+                }
+                finally
+                {
+                    _exited = true;
+                    _lines.Writer.TryComplete();
+                }
+            }
+
+            public async Task WriteLineAsync(string line, CancellationToken ct = default)
+            {
+                if (HasExited)
+                    throw new IOException("Kubernetes sandbox process has already exited.");
+                var bytes = Encoding.UTF8.GetBytes(line + "\n");
+                await _writeGate.WaitAsync(ct).ConfigureAwait(false);
+                try
+                {
+                    using var cancelReg = ct.Register(() => { _ = KillAsync(); });
+                    await _inStream.WriteAsync(bytes, 0, bytes.Length, ct).ConfigureAwait(false);
+                    await _inStream.FlushAsync(ct).ConfigureAwait(false);
+                }
+                finally
+                {
+                    _writeGate.Release();
+                }
+            }
+
+            public async Task<string?> ReadLineAsync(CancellationToken ct = default)
+            {
+                while (await _lines.Reader.WaitToReadAsync(ct).ConfigureAwait(false))
+                {
+                    if (_lines.Reader.TryRead(out var line))
+                        return line;
+                }
+                return null;
+            }
+
+            public Task KillAsync(CancellationToken ct = default)
+            {
+                _exited = true;
+                try { _cts.Cancel(); } catch { }
+                try { _webSocket.Abort(); } catch { }
+                return Task.CompletedTask;
+            }
+
+            public async ValueTask DisposeAsync()
+            {
+                if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+                await KillAsync().ConfigureAwait(false);
+                try { await _inStream.DisposeAsync().ConfigureAwait(false); } catch { }
+                try { await _outStream.DisposeAsync().ConfigureAwait(false); } catch { }
+                try { await _errStream.DisposeAsync().ConfigureAwait(false); } catch { }
+                try { await _statusStream.DisposeAsync().ConfigureAwait(false); } catch { }
+                try { _demux.Dispose(); } catch { }
+                try { _webSocket.Dispose(); } catch { }
+                try { _cts.Dispose(); } catch { }
+            }
         }
 
         public async Task<IReadOnlyList<SandboxFileEntry>> ListFilesAsync(string relativePath = ".", CancellationToken ct = default)
