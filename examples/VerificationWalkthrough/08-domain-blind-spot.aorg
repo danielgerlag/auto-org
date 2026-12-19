@@ -1,0 +1,30 @@
+org PrepaidCard version "1.0.0" {
+
+  msg TopUp(card_id: Id, amount: Int)
+  msg Withdraw(card_id: Id, amount: Int)
+
+  // Every top-up earns a $10 bonus; every withdrawal costs a $2 fee.
+  // Bug: the withdrawal guard checks the amount but forgets the fee.
+  actor Card keyed_by(card_id: Id) {
+    state {
+      balance: Int = 0
+    }
+    on t: TopUp from Customer {
+      require t.amount >= 50 && t.amount <= 1000
+      balance = balance + t.amount + 10
+    }
+    on w: Withdraw from Customer {
+      require w.amount >= 20 && w.amount <= balance
+      balance = balance - w.amount - 2
+    }
+  }
+
+  verify CardSafety {
+    bounds {
+      Id: {"C1"}
+    }
+    world_emit Customer : TopUp -> Card
+    world_emit Customer : Withdraw -> Card
+    invariant NeverOverdrawn: always forall c in Card: c.balance >= 0
+  }
+}

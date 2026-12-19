@@ -283,6 +283,19 @@ public sealed class DomainRefinementTests
     }
 
     [SmtSolverFact]
+    public async Task WalkthroughBlindSpot_PassesPlainVerifyAndFailsWithRefinement()
+    {
+        var dir = new DirectoryInfo(AppContext.BaseDirectory);
+        while (dir is not null && !File.Exists(Path.Combine(dir.FullName, "AutoOrg.slnx"))) dir = dir.Parent;
+        var path = Path.Combine(dir!.FullName, "examples", "VerificationWalkthrough", "08-domain-blind-spot.aorg");
+
+        Assert.Equal(0, await AorgCliRunner.RunAsync(["verify", path], new StringWriter(), new StringWriter()));
+        var output = new StringWriter();
+        Assert.Equal(1, await AorgCliRunner.RunAsync(["verify", path, "--refine-domains"], output, new StringWriter()));
+        Assert.Contains("refined domains change the verdict PASS -> VIOLATION (NeverOverdrawn)", output.ToString(), StringComparison.Ordinal);
+    }
+
+    [SmtSolverFact]
     public async Task Cli_RefineDomains_ReportsTheRefinement()
     {
         var path = Path.Combine(Path.GetTempPath(), $"refine-{Guid.NewGuid():N}.aorg");
