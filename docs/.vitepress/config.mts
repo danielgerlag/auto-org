@@ -1,11 +1,7 @@
-import { readFileSync } from 'node:fs'
-import { dirname, resolve } from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { bundledThemes } from 'shiki'
 import { defineConfig } from 'vitepress'
-
-const __dirname = dirname(fileURLToPath(import.meta.url))
-const aorgGrammarPath = resolve(__dirname, '../../editors/vscode-aorg/syntaxes/aorg.tmLanguage.json')
-const rawAorgGrammar = JSON.parse(readFileSync(aorgGrammarPath, 'utf-8'))
+// Imported (not read from disk) so the dev server restarts when the grammar changes.
+import rawAorgGrammar from '../../editors/vscode-aorg/syntaxes/aorg.tmLanguage.json'
 
 const aorgLanguage = {
   ...rawAorgGrammar,
@@ -30,6 +26,24 @@ const aorgOutputLanguage = {
   ]
 }
 
+// github-light leaves punctuation uncolored; give .aorg brackets and separators their own colors.
+const githubLight = (await bundledThemes['github-light']()).default
+const aorgLightTheme = {
+  ...githubLight,
+  name: 'github-light-aorg',
+  tokenColors: [
+    ...(githubLight.tokenColors ?? []),
+    {
+      scope: ['source.aorg punctuation.section', 'source.aorg punctuation.definition.typeparameters'],
+      settings: { foreground: '#e36209' }
+    },
+    {
+      scope: ['source.aorg punctuation.separator', 'source.aorg punctuation.terminator', 'source.aorg punctuation.accessor'],
+      settings: { foreground: '#6a737d' }
+    }
+  ]
+}
+
 export default defineConfig({
   title: 'auto-org',
   description: 'Autonomous Organization Language (.aorg). Prompting is advice. Topology is law.',
@@ -46,7 +60,7 @@ export default defineConfig({
 
   markdown: {
     theme: {
-      light: 'github-light',
+      light: aorgLightTheme,
       dark: 'tokyo-night'
     },
     languages: [aorgLanguage, aorgOutputLanguage]

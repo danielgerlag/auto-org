@@ -12,6 +12,7 @@
     { "include": "#constants" },
     { "include": "#numbers" },
     { "include": "#operators" },
+    { "include": "#punctuation" },
     { "include": "#calls" }
   ],
   "repository": {
@@ -105,6 +106,21 @@
     "types": {
       "patterns": [
         {
+          "begin": "\\b(Set|Option|List)\\s*(<)",
+          "beginCaptures": {
+            "1": { "name": "support.type.primitive.aorg" },
+            "2": { "name": "punctuation.definition.typeparameters.begin.aorg" }
+          },
+          "end": ">",
+          "endCaptures": {
+            "0": { "name": "punctuation.definition.typeparameters.end.aorg" }
+          },
+          "patterns": [
+            { "include": "#types" },
+            { "include": "#punctuation" }
+          ]
+        },
+        {
           "name": "support.type.primitive.aorg",
           "match": "\\b(Id|Hash|Str|Int|Float|Bool|File|Judgment|Set|Role|Option|List)\\b"
         }
@@ -138,8 +154,22 @@
         },
         {
           "name": "keyword.operator.comparison.aorg",
-          "match": "(==|!=|<=|>=|<|>|&&|\\|\\||\\||\\+=|!|=|\\+|\\-|\\*)"
+          "match": "(==|!=|<=|>=|<|>|&&|\\|\\||\\||\\+=|!|=|\\+|\\-|\\*|/|%)"
         }
+      ]
+    },
+    "punctuation": {
+      "patterns": [
+        { "name": "punctuation.section.braces.begin.aorg", "match": "\\{" },
+        { "name": "punctuation.section.braces.end.aorg", "match": "\\}" },
+        { "name": "punctuation.section.brackets.begin.aorg", "match": "\\[" },
+        { "name": "punctuation.section.brackets.end.aorg", "match": "\\]" },
+        { "name": "punctuation.section.parens.begin.aorg", "match": "\\(" },
+        { "name": "punctuation.section.parens.end.aorg", "match": "\\)" },
+        { "name": "punctuation.separator.comma.aorg", "match": "," },
+        { "name": "punctuation.separator.key-value.aorg", "match": ":" },
+        { "name": "punctuation.terminator.statement.aorg", "match": ";" },
+        { "name": "punctuation.accessor.aorg", "match": "\\." }
       ]
     },
     "calls": {
