@@ -779,9 +779,12 @@ public static class AorgCliRunner
             if (keyPaths.Count > 0) trust = trust with { TrustedKeys = ProofTrustOptions.LoadKeys(keyPaths) };
             if (GetOption(args, "--advisories") is { } advisories)
             {
+                // Flags override, but never drop, the environment's advisory authentication and pin.
                 var advisoryKeys = GetOptions(args, "--advisory-key");
+                if (advisoryKeys.Count == 0 && NullIfEmpty(Environment.GetEnvironmentVariable(ProofTrustOptions.AdvisoryKeysEnvVar)) is { } envKeys)
+                    advisoryKeys = [.. ProofTrustOptions.SplitPathList(envKeys)];
                 trust = trust with { Advisories = ProofAdvisoryList.Load(advisories, advisoryKeys.Count > 0 ? ProofTrustOptions.LoadKeys(advisoryKeys) : null,
-                    GetOption(args, "--advisories-sha256")) };
+                    GetOption(args, "--advisories-sha256") ?? Environment.GetEnvironmentVariable(ProofTrustOptions.AdvisoriesSha256EnvVar)) };
             }
             if (GetOptions(args, "--tlog-key") is { Count: > 0 } logKeys) trust = trust with { TransparencyLogKeys = ProofTrustOptions.LoadKeys(logKeys) };
         }

@@ -44,6 +44,10 @@ public static class KernelConformance
         try
         {
             if (Digest(recorded) != binding.VectorsSha256) return ["runtime conformance vectors do not match their digest"];
+            var covered = recorded.Select(v => (Actor: v.GetProperty("actorName").GetString(),
+                Msg: v.GetProperty("envelope").GetProperty("msgType").GetString())).ToHashSet();
+            var missing = MessageHandlers(spec).Where(h => !covered.Contains(h)).Select(h => $"{h.Actor}.{h.Msg}").ToList();
+            if (missing.Count > 0) return [$"no conformance vector for handler(s) {string.Join(", ", missing)}"];
             var actual = Run(spec, recorded);
             var errors = new List<string>();
             for (int i = 0; i < recorded.Count; i++)
@@ -61,6 +65,12 @@ public static class KernelConformance
             return [$"runtime conformance vectors are malformed: {ex.Message}"];
         }
     }
+
+    /// <summary>Handlers the golden vectors must cover: one per message handler whose message is declared.</summary>
+    private static IEnumerable<(string? Actor, string? Msg)> MessageHandlers(OrgSpec spec)
+        => spec.Actors.SelectMany(a => a.Handlers
+            .Where(h => h.HandlerKind == "message" && spec.Messages.Any(m => m.Name == h.MsgType))
+            .Select(h => ((string?)a.Name, (string?)h.MsgType)));
 
     private static string Name(JsonElement v) =>
         v.ValueKind == JsonValueKind.Object && v.TryGetProperty("name", out var n) && n.ValueKind == JsonValueKind.String ? n.GetString()! : "?";
@@ -191,8 +201,9 @@ public static class KernelConformance
         JsonValueKind.String => e.GetString(),
         JsonValueKind.True => true,
         JsonValueKind.False => false,
-        JsonValueKind.Number => e.GetRawText().IndexOfAny(['.', 'e', 'E']) >= 0 ? e.GetDouble()
-            : e.TryGetInt32(out var i) ? i : e.TryGetInt64(out var l) ? l : e.GetDouble(),
+        // Box each branch: a numeric conditional would otherwise widen JSON integers to double.
+        JsonValueKind.Number => e.GetRawText().IndexOfAny(['.', 'e', 'E']) >= 0 ? (object)e.GetDouble()
+            : e.TryGetInt32(out var i) ? (object)i : e.TryGetInt64(out var l) ? (object)l : (object)e.GetDouble(),
         JsonValueKind.Array => e.EnumerateArray().Select(Clr).ToList(),
         JsonValueKind.Object => e.EnumerateObject().ToDictionary(p => p.Name, p => Clr(p.Value), StringComparer.Ordinal),
         _ => null

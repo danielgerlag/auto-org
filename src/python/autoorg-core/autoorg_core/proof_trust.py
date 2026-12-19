@@ -140,13 +140,16 @@ def load_advisories(path: str | os.PathLike[str], advisory_keys: Iterable[Truste
     return parse_advisories(doc)
 
 
-def advisories_from_env() -> dict[str, Any] | None:
-    path = os.environ.get(ADVISORIES_ENV, "").strip()
-    if not path:
-        return None
+def load_advisories_with_env_trust(path: str | os.PathLike[str]) -> dict[str, Any]:
+    """Load `path` with the advisory keys and pin configured in the environment."""
     raw_keys = os.environ.get(ADVISORY_KEYS_ENV, "").strip()
     keys = load_trusted_keys(_paths(raw_keys)) if raw_keys else None
     return load_advisories(path, keys, os.environ.get(ADVISORIES_SHA256_ENV))
+
+
+def advisories_from_env() -> dict[str, Any] | None:
+    path = os.environ.get(ADVISORIES_ENV, "").strip()
+    return load_advisories_with_env_trust(path) if path else None
 
 
 def certificate_features(cert: dict[str, Any]) -> set[str]:
@@ -313,7 +316,9 @@ def _output_value(v: Any) -> Any:
             raise ValueError("non-finite value in conformance vector")
         return int(v) if v == math.floor(v) and abs(v) <= 2**53 else v
     if isinstance(v, (set, frozenset)):
-        return sorted(_output_value(x) for x in v)
+        # Match .NET StringComparer.Ordinal: UTF-16 code units, not code points.
+        return sorted((_output_value(x) for x in v),
+                      key=lambda x: x.encode("utf-16-be", "surrogatepass") if isinstance(x, str) else x)
     if isinstance(v, dict):
         return {str(k): _output_value(x) for k, x in v.items()}
     if isinstance(v, (list, tuple)):
@@ -374,6 +379,13 @@ def runtime_conformance_errors(bundle: dict[str, Any], cert: dict[str, Any]) -> 
     try:
         if canonical_sha256(recorded) != binding.get("vectorsSha256"):
             return ["runtime conformance vectors do not match their digest"], 0
+        covered = {(v["actorName"], v["envelope"]["msgType"]) for v in recorded}
+        declared = {m.get("name") for m in bundle["ir"].get("messages") or []}
+        missing = [f"{a['name']}.{h['msgType']}" for a in bundle["ir"].get("actors") or [] for h in a.get("handlers") or []
+                   if h.get("handlerKind") == "message" and h.get("msgType") in declared
+                   and (a["name"], h["msgType"]) not in covered]
+        if missing:
+            return [f"no conformance vector for handler(s) {', '.join(missing)}"], 0
         actual = run_conformance_vectors(bundle, recorded)
     except (KeyError, TypeError, ValueError) as exc:
         return [f"runtime conformance vectors are malformed: {exc}"], 0

@@ -36,7 +36,7 @@ public static partial class InductionEvidence
                      .Where(o => o.Kind == "invariant" && o.Holds && o.Covers is { Count: > 0 })
                      .GroupBy(o => o.Subject.Split('.')[0], StringComparer.Ordinal))
         {
-            var refs = group.Select(o => Declared(o.Covers![0]))
+            var refs = group.Select(o => Declared(spec, o.Covers![0]))
                 .Concat(group.SelectMany(o => o.SuggestedLemmas ?? []).Distinct(StringComparer.Ordinal).Select(l => new ProofInvariantRef { Lemma = l }))
                 .ToList();
             var covers = group.SelectMany(o => o.Covers!).Distinct(StringComparer.Ordinal).ToList();
@@ -176,10 +176,12 @@ public static partial class InductionEvidence
     private static IEnumerable<NamedAssertion> Invariants(OrgSpec spec, string verify, string name)
         => spec.Verifications.Where(v => v.Name == verify).SelectMany(v => v.Invariants).Where(i => i.Name == name);
 
-    private static ProofInvariantRef Declared(string cover)
+    // Covers are reported as `Verify.Name`; names may contain dots, so take the declaring pair from the IR.
+    private static ProofInvariantRef Declared(OrgSpec spec, string cover)
     {
-        var parts = cover.Split('.', 2);
-        return new ProofInvariantRef { Verify = parts[0], Name = parts[1] };
+        var (verify, name) = spec.Verifications.SelectMany(v => v.Invariants.Select(i => (v.Name, i.Name)))
+            .First(p => $"{p.Item1}.{p.Item2}" == cover);
+        return new ProofInvariantRef { Verify = verify, Name = name };
     }
 
     private static IEnumerable<(string Expected, string Sha256)> Hashes(StepProblem p) => [("sat", Sha(p.Sat)), ("unsat", Sha(p.Unsat))];

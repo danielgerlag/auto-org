@@ -10,10 +10,11 @@ from pathlib import Path
 import pytest
 
 from autoorg_core.bundle import OrgBundleIntegrityError, ProofPolicy, can_hot_swap, verify_bundle_integrity
-from autoorg_core.proof import generate_key_pair, load_public_key_pem, open_envelope, sign_certificate, sign_payload
+from autoorg_core.proof import canonical_sha256, generate_key_pair, load_public_key_pem, open_envelope, sign_certificate, sign_payload
 from autoorg_core.proof_trust import (
     ADVISORIES_PAYLOAD_TYPE,
     ADVISORIES_SCHEMA_V1,
+    RUNTIME_SUITE_V1,
     affecting_advisories,
     leaf_hash,
     load_advisories,
@@ -79,11 +80,14 @@ def test_runtime_conformance_rejects_divergent_or_tampered_vectors(change, expec
     runtime = cert["runtime"]
     change(runtime)
     if expected.startswith("kernel"):
-        from autoorg_core.proof import canonical_sha256
         runtime["vectorsSha256"] = canonical_sha256(runtime["vectors"])
     keys = _resign(bundle, cert)
     _verify(bundle, keys)
     with pytest.raises(OrgBundleIntegrityError, match=expected):
+        _verify(bundle, keys, require_runtime_conformance=True)
+    cert["runtime"] = {**runtime, "suite": RUNTIME_SUITE_V1, "vectors": [], "vectorsSha256": canonical_sha256([])}
+    keys = _resign(bundle, cert)
+    with pytest.raises(OrgBundleIntegrityError, match="no conformance vector for handler"):
         _verify(bundle, keys, require_runtime_conformance=True)
     del cert["runtime"]
     keys = _resign(bundle, cert)
@@ -194,6 +198,26 @@ def test_advisory_files_must_be_signed_or_pinned(tmp_path: Path) -> None:
         load_advisories(plain)
     with pytest.raises(OrgBundleIntegrityError, match="cannot load proof trust settings"):
         _verify(_bundle(), advisories=plain)
+
+
+def test_explicit_advisory_path_keeps_environment_authentication(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _, pub = generate_key_pair()
+    keyfile = tmp_path / "advisory.pub.pem"
+    keyfile.write_text(pub)
+    plain = tmp_path / "plain.json"
+    plain.write_text(json.dumps(_advisories(versions=[{"fixed": "0.0.1"}])))
+    monkeypatch.setenv("AORG_PROOF_ADVISORY_KEYS", str(keyfile))
+    with pytest.raises(OrgBundleIntegrityError, match="must be a DSSE envelope"):
+        _verify(_bundle(), advisories=plain)
+    monkeypatch.delenv("AORG_PROOF_ADVISORY_KEYS")
+    monkeypatch.setenv("AORG_PROOF_ADVISORIES_SHA256", "a" * 64)
+    with pytest.raises(OrgBundleIntegrityError, match="pinned"):
+        _verify(_bundle(), advisories=plain)
+
+
+def test_set_outputs_sort_by_utf16_code_units_like_dotnet() -> None:
+    from autoorg_core.proof_trust import _output_value
+    assert _output_value({"\U00010000", "\ue000"}) == ["\U00010000", "\ue000"]
 
 
 def test_advisory_envelope_without_a_trusted_signature_is_rejected(tmp_path: Path) -> None:

@@ -216,7 +216,7 @@ A signed certificate is an **attestation**: it says what a trusted verifier buil
 | [Checked evidence](#checkable-evidence-and-checked_formal) (`checked_formal`) | The signer's unbounded induction results | The `.aorg` SMT encoder, concrete base-case evaluation, and either the SMT solver (replay) or Carcara (Alethe proofs). Bounded BFS results still rest on the signature or on-load re-verification. |
 | [Soundness advisories](#verifier-soundness-advisories) | Builds with known soundness bugs | Whoever publishes or pins the advisory list |
 | [Transparency log](#transparency-logs) | A signer that signs privately | The log's key. A single inclusion proof does not prove the log is append-only; monitors must compare checkpoints. |
-| [Runtime binding](#runtime-binding) | The executing kernel agreeing with the verifier's kernel | One sample input per handler; a match is parity on those inputs, not semantic equivalence |
+| [Runtime binding](#runtime-binding) | The executing kernel agreeing with the verifier's kernel | One sample input per message handler; a match is parity on those inputs, not semantic equivalence |
 
 | Setting | `aorg verify-bundle` | `aorg-server` | Environment | .NET `ProofTrustOptions` | Python `verify_bundle_integrity` |
 | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -318,7 +318,7 @@ Each entry proves inclusion in the tree head its checkpoint signs. The local log
 
 ### Runtime binding
 
-`certificate.runtime` records golden conformance vectors: the same shape as `aorg conformance`, one sample payload per handler, with the outcome, state fields and irreversible idempotency keys computed by the **verifier's** kernel.
+`certificate.runtime` records golden conformance vectors: the same shape as `aorg conformance`, one sample payload per message handler, with the outcome, state fields and irreversible idempotency keys computed by the **verifier's** kernel.
 
 ```json
 {
@@ -328,5 +328,5 @@ Each entry proves inclusion in the tree head its checkpoint signs. The local log
 }
 ```
 
-With `--require-runtime-conformance`, admission replays every vector's inputs through the **executing** kernel (`OrgStepKernel` in .NET, `PythonOrgStepKernel` in Python) and requires the canonical digest of the results to equal `vectorsSha256`. A certificate without a binding is rejected. Outputs compare by value: set fields are sorted, and a whole-number result is written as an integer, because runtimes may box an `Int` result as a double. A certificate minted by the .NET verifier is therefore checked against the kernel that will actually run it, including the Python kernel. Coverage is one input per handler. This is evidence of parity on those inputs, not a proof that the kernels are equivalent.
+With `--require-runtime-conformance`, admission replays every vector's inputs through the **executing** kernel (`OrgStepKernel` in .NET, `PythonOrgStepKernel` in Python) and requires the canonical digest of the results to equal `vectorsSha256`. A certificate without a binding, or without a vector for every message handler in the executing IR, is rejected. Outputs compare by value: set fields are sorted, and a whole-number result is written as an integer, because runtimes may box an `Int` result as a double. A certificate minted by the .NET verifier is therefore checked against the kernel that will actually run it, including the Python kernel. Coverage is one input per message handler; timer and reminder handlers have no vectors. This is evidence of parity on those inputs, not a proof that the kernels are equivalent.
 

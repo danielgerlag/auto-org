@@ -344,6 +344,12 @@ public sealed class ProofTrustChainTests
         Assert.Contains("kernel diverges on vector 'PayActor_on_Pay'", Reject(ProofCertifier.Seal(spec, Desk, cert with { Runtime = drifted }, key), trust));
         Assert.Contains("do not match their digest", Reject(ProofCertifier.Seal(spec, Desk, cert with { Runtime = runtime with { Vectors = [diverged] } }, key), trust));
         Assert.Contains("no runtime conformance binding", Reject(ProofCertifier.Seal(spec, Desk, cert with { Runtime = null }, key), trust));
+        var empty = runtime with { Vectors = [], VectorsSha256 = KernelConformance.Digest([]) };
+        Assert.Contains("no conformance vector for handler(s) PayActor.Pay", Reject(ProofCertifier.Seal(spec, Desk, cert with { Runtime = empty }, key), trust));
+
+        // Integer inputs stay Int32 on replay, so checked overflow reaches the kernel exactly as in execution.
+        var nearMax = AorgParser.Parse(Desk.Replace("total: Int = 0", "total: Int = 2147483640"));
+        Assert.NotEqual("committed", Assert.Single(KernelConformance.Run(nearMax, runtime.Vectors)).GetProperty("expectedOutcome").GetString());
         // Reverification derives the vectors from the executing kernel itself.
         Assert.NotNull(Admit(ProofCertifier.Seal(spec, Desk, cert with { Runtime = null }), (trust with { TrustedKeys = [] }).WithReverification()));
     }

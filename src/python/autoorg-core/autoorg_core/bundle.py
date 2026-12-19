@@ -34,6 +34,7 @@ from .proof_trust import (
     REQUIRE_TLOG_ENV,
     TLOG_KEYS_ENV,
     advisories_from_env,
+    load_advisories_with_env_trust,
     affecting_advisories,
     env_flag,
     load_advisories,
@@ -236,7 +237,7 @@ def verify_bundle_integrity(
             if advisories is None:
                 advisory_list = advisories_from_env()
             else:
-                advisory_list = advisories if isinstance(advisories, dict) else load_advisories(advisories)
+                advisory_list = advisories if isinstance(advisories, dict) else load_advisories_with_env_trust(advisories)
             if transparency_log_keys is None:
                 raw = os.environ.get(TLOG_KEYS_ENV, "").strip()
                 log_keys = load_trusted_keys([s.strip() for s in raw.split(os.pathsep) if s.strip()]) if raw else []
