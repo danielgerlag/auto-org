@@ -1,3 +1,4 @@
+using AutoOrg.Cli;
 using AutoOrg.Core;
 using AutoOrg.Verify;
 using AutoOrg.Verify.Redesign;
@@ -60,7 +61,8 @@ public sealed class RedesignTests(RedesignExampleFixture fx) : IClassFixture<Red
         Assert.Contains("AutoRefundsStaySmall", law.Detail);
         Assert.Equal(RedesignCandidateStatus.Inconclusive, Only(p, "chargeback-route", "large-refund-reviewer").Status);
         Assert.Equal(RedesignCandidateStatus.NoImprovement, Only(p, "specialist-escalation").Status);
-        Assert.Equal(RedesignCandidateStatus.NoImprovement, Only(p, "specialist-delegate").Status);
+        Assert.Equal(RedesignCandidateStatus.Inconclusive, Only(p, "specialist-delegate").Status);
+        Assert.Contains("no recorded response", Only(p, "specialist-delegate").Detail);
     }
 
     [Fact]
@@ -96,6 +98,7 @@ public sealed class RedesignTests(RedesignExampleFixture fx) : IClassFixture<Red
         Assert.Contains("signature rejected", Fails(Promotion(approval, trust: ("FinanceController", fx.Other.Public))));
         Assert.Contains("No approver keys are trusted for role FinanceController", Fails(Promotion(approval, trust: ("SupportManager", fx.Finance.Public))));
         Assert.Contains("expired", Fails(Promotion(approval, now: T0.AddHours(2))));
+        Assert.Contains("expired", Fails(Promotion(approval, now: T0.AddHours(1))));
         Assert.Contains("future", Fails(Promotion(Approve(fx.Proposal, at: T0.AddHours(1)), now: T0)));
 
         // An approval only covers the exact proposal digest it signed.
@@ -119,6 +122,38 @@ public sealed class RedesignTests(RedesignExampleFixture fx) : IClassFixture<Red
             Assert.Contains("Stale proposal", Fails(Promotion(approval) with { SpecPath = Path.Combine(stale, "refund-desk.aorg") }));
         }
         finally { Directory.Delete(stale, recursive: true); }
+    }
+
+    [Fact]
+    public async Task Incomplete_export_options_do_not_fall_back_to_overwriting_the_spec()
+    {
+        var before = await File.ReadAllBytesAsync(fx.Spec);
+        foreach (var option in new[] { "--out", "-o", "--output" })
+        {
+            var error = new StringWriter();
+            var code = await AorgCliRunner.RunAsync(["redesign", "promote", fx.Spec, "--proposal", "plan.json",
+                "--approval", "approval.json", "--trust", "FinanceController=role.pem", option], new StringWriter(), error);
+            Assert.Equal(1, code);
+            Assert.Contains(option == "-o" ? "--out" : option, error.ToString());
+        }
+        Assert.Equal(before, await File.ReadAllBytesAsync(fx.Spec));
+    }
+
+    [Fact]
+    public void Reviewer_edit_keeps_the_payment_binding_and_changes_the_matching_response_handler()
+    {
+        var source = File.ReadAllText(Path.Combine(RepoRoot(), "examples", "learning-curve", "02-human-gate.aorg"))
+            .Replace("role FinanceLead", "role Delegate sla 1h timeout expire\nrole FinanceLead");
+        var space = RedesignSpace.Parse(Space("""
+            { "id": "review", "kind": "reviewer", "actor": "ExpenseGateActor", "handler": "ExpenseClaim",
+              "task": "ApproveExpense", "alternatives": ["Delegate"] }
+            """));
+        var slot = Assert.Single(RedesignSites.Resolve(AorgParser.Parse(source), source, space));
+        var updated = RedesignSites.ApplyText(source, [(slot, "Delegate")]);
+        Assert.Contains("-> Delegate", updated);
+        Assert.Contains("for PayoutApi.transfer(claim_id, pending_usd)", updated);
+        Assert.Contains("on sig: ApproveExpense from Delegate", updated);
+        Assert.Single(slot.Change("Delegate").ResponseHandlerLines);
     }
 
     [Fact]
@@ -146,7 +181,9 @@ public sealed class RedesignTests(RedesignExampleFixture fx) : IClassFixture<Red
             File.WriteAllText(Path.Combine(dir, "space.json"), Space("""{ "id": "damaged-route", "kind": "route", "decision": "Route", "row": 1, "alternatives": ["Auto"] }"""));
             File.WriteAllText(Path.Combine(dir, "trace.jsonl"), string.Join("\n",
                 """{"envelopeId":"P-1","correlationId":"P-1","sender":"Gateway","target":"Intake","msgType":"Pay","payload":{"id":"P-1","amount":40,"damaged":true}}""",
-                """{"envelopeId":"P-2","correlationId":"P-2","sender":"Gateway","target":"Intake","msgType":"Pay","payload":{"id":"P-2","amount":60,"damaged":false}}"""));
+                """{"envelopeId":"J-1","correlationId":"P-1","sender":"Intake","target":"ManualQueue","msgType":"Job","payload":{"id":"P-1","amount":40}}""",
+                """{"envelopeId":"P-2","correlationId":"P-2","sender":"Gateway","target":"Intake","msgType":"Pay","payload":{"id":"P-2","amount":60,"damaged":false}}""",
+                """{"envelopeId":"J-2","correlationId":"P-2","sender":"Intake","target":"AutoPay","msgType":"Job","payload":{"id":"P-2","amount":60}}"""));
             File.WriteAllText(Path.Combine(dir, "labels.jsonl"), string.Join("\n",
                 """{"correlationId":"P-1","expectedVerdict":"Paid"}""",
                 """{"correlationId":"P-2","expectedVerdict":"Paid"}"""));
@@ -203,7 +240,7 @@ public sealed class RedesignTests(RedesignExampleFixture fx) : IClassFixture<Red
         var (role, pem) = trust ?? ("FinanceController", fx.Finance.Public);
         return new RedesignPromotionRequest(fx.Spec, proposal ?? fx.Proposal, approval,
             new Dictionary<string, IReadOnlyList<ProofVerificationKey>> { [role] = [ProofVerificationKey.FromPem(pem)] },
-            outPath ?? Path.Combine(Scratch(), "out.aorg"), Now: now ?? T0.AddMinutes(1));
+            outPath ?? Path.Combine(fx.Dir, "out.aorg"), Now: now ?? T0.AddMinutes(1));
     }
 
     internal static RedesignRequest Request(string dir) => new(

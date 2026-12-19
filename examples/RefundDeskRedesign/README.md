@@ -34,7 +34,7 @@ Other candidates are rejected with a reason, for example:
   the `AutoRefundsStaySmall` law — the objective never overrides protected guarantees.
 - `large-refund-reviewer: FinanceController -> SupportManager` is **inconclusive**: history only records `FinanceController`'s
   answer, so what a `SupportManager` would have decided is unknown.
-- `specialist-delegate` and `specialist-escalation` do not improve the objective.
+- `specialist-delegate` requires an unrecorded approval and is inconclusive. Changing only `specialist-escalation` does not improve the objective.
 
 Approve and promote (keys are generated locally; nothing is deployed):
 

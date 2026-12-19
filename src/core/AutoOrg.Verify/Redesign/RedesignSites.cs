@@ -5,6 +5,7 @@ namespace AutoOrg.Verify.Redesign;
 /// <summary>One structural change a candidate makes: which slot, where, and from what to what.</summary>
 public sealed record RedesignChange(string Slot, string Kind, string Site, int Line, string From, string To)
 {
+    public IReadOnlyList<int> ResponseHandlerLines { get; init; } = [];
     public override string ToString() => $"{Slot} ({Kind}) {Site} [line {Line}]: {From} -> {To}";
 }
 
@@ -21,8 +22,10 @@ internal sealed class ResolvedSlot
     public required Func<string, IReadOnlyList<TextEdit>> Edits { get; init; }
     public required Func<OrgSpec, string, OrgSpec> Apply { get; init; }
     public required string SiteKey { get; init; }
+    public IReadOnlyList<int> ResponseHandlerLines { get; init; } = [];
 
-    public RedesignChange Change(string option) => new(Slot.Id, Slot.Kind, Site, Line, Current, option);
+    public RedesignChange Change(string option) => new(Slot.Id, Slot.Kind, Site, Line, Current, option)
+        { ResponseHandlerLines = ResponseHandlerLines };
 }
 
 /// <summary>
@@ -110,14 +113,7 @@ internal static class RedesignSites
             Line = span.Line,
             Current = current,
             Options = options,
-            Edits = option =>
-            {
-                var (s, e) = text.Range(span);
-                int arrow = Scanner.Find(text.Text, s, e, "=>");
-                if (arrow < 0) throw new RedesignException($"Slot '{slot.Id}': cannot locate `=>` in {current}.");
-                int start = Scanner.SkipWs(text.Text, arrow + 2, e);
-                return [new TextEdit(start, e - start, option)];
-            },
+            Edits = option => [text.ReplaceAfter(span, "=>", option)],
             Apply = (cur, option) =>
             {
                 var d = cur.Decisions[di];
@@ -155,14 +151,7 @@ internal static class RedesignSites
             Line = span.Line,
             Current = current,
             Options = options,
-            Edits = option =>
-            {
-                var (s, e) = text.Range(span);
-                int arrow = Scanner.Find(text.Text, s, e, "->", last: true);
-                if (arrow < 0) throw new RedesignException($"Slot '{slot.Id}': cannot locate `->` in emit.");
-                int start = Scanner.SkipWs(text.Text, arrow + 2, e);
-                return [Expect(text, slot, start, e, current, option)];
-            },
+            Edits = option => [text.ReplaceAfter(span, "->", option, current)],
             Apply = (cur, option) => ReplaceStmt(cur, ai, hi, stmt, stmt with { Targets = [option] })
         };
     }
@@ -186,6 +175,9 @@ internal static class RedesignSites
             throw new RedesignException($"Slot '{slot.Id}': {actor.Name} has no handler for {stmt.TaskName} responses.");
         if (responders.Any(x => x.h.AllowedSources.Count != 1 || x.h.AllowedSources[0] != current))
             throw new RedesignException($"Slot '{slot.Id}': every {stmt.TaskName} response handler must accept exactly `from {current}`.");
+        if (actor.Handlers.SelectMany(h => StaticAnalyzer.FlattenStmts(h.Body)).OfType<AssignRoleTaskStmt>()
+            .Any(other => other.TaskName == stmt.TaskName && !ReferenceEquals(other, stmt)))
+            throw new RedesignException($"Slot '{slot.Id}': other assignments share the {stmt.TaskName} response handler.");
         var options = ValidateRoles(spec, slot, current);
         var span = RootSpan(stmt, slot);
         var handlerSpans = responders.Select(x => RootSpan(x.h, slot)).ToList();
@@ -195,27 +187,11 @@ internal static class RedesignSites
             Site = $"{actor.Name}.on {slot.Handler}: assign {stmt.TaskName}",
             SiteKey = $"stmt:{span.Line}:{span.Column}",
             Line = span.Line,
+            ResponseHandlerLines = handlerSpans.Select(h => h.Line).ToList(),
             Current = current,
             Options = options,
-            Edits = option =>
-            {
-                var edits = new List<TextEdit>();
-                var (s, e) = text.Range(span);
-                int arrow = Scanner.Find(text.Text, s, e, "->");
-                if (arrow < 0) throw new RedesignException($"Slot '{slot.Id}': cannot locate `->` in assign.");
-                int start = Scanner.SkipWs(text.Text, arrow + 2, e);
-                int onHash = Scanner.Find(text.Text, start, e, "on_hash", word: true);
-                edits.Add(Expect(text, slot, start, onHash < 0 ? e : onHash, current, option));
-                foreach (var hs in handlerSpans)
-                {
-                    var (hStart, hEnd) = text.Range(hs);
-                    int brace = Scanner.Find(text.Text, hStart, hEnd, "{");
-                    int from = brace < 0 ? -1 : Scanner.Find(text.Text, hStart, brace, "from", word: true);
-                    if (from < 0) throw new RedesignException($"Slot '{slot.Id}': cannot locate `from` in the {stmt.TaskName} handler.");
-                    edits.Add(Expect(text, slot, Scanner.SkipWs(text.Text, from + 4, brace), brace, current, option));
-                }
-                return edits;
-            },
+            Edits = option => [text.ReplaceAfter(span, "->", option, current),
+                .. handlerSpans.Select(h => text.ReplaceAfter(h, "from", option, current))],
             Apply = (cur, option) =>
             {
                 var roles = stmt.RolesExpr is SetLiteralExpr ? new SetLiteralExpr([new IdentExpr(option)]) : (Expr)new IdentExpr(option);
@@ -245,14 +221,7 @@ internal static class RedesignSites
             Line = span.Line,
             Current = current,
             Options = options,
-            Edits = option =>
-            {
-                var (s, e) = text.Range(span);
-                int kw = Scanner.Find(text.Text, s, e, "escalate", word: true);
-                if (kw != s) throw new RedesignException($"Slot '{slot.Id}': cannot locate `escalate`.");
-                int start = Scanner.SkipWs(text.Text, kw + "escalate".Length, e);
-                return [Expect(text, slot, start, Math.Min(e, start + current.Length), current, option)];
-            },
+            Edits = option => [text.ReplaceAfter(span, "escalate", option, current)],
             Apply = (cur, option) => ReplaceStmt(cur, ai, hi, stmt, stmt with { RoleName = option })
         };
     }
@@ -269,16 +238,6 @@ internal static class RedesignSites
         return options;
     }
 
-    private static TextEdit Expect(SourceText text, RedesignSlot slot, int start, int end, string current, string option)
-    {
-        int trimmedEnd = end;
-        while (trimmedEnd > start && char.IsWhiteSpace(text.Text[trimmedEnd - 1])) trimmedEnd--;
-        var original = text.Text[start..trimmedEnd];
-        if (original != current)
-            throw new RedesignException($"Slot '{slot.Id}': expected `{current}` at line {text.LineOf(start)}, found `{original}`.");
-        return new TextEdit(start, trimmedEnd - start, option);
-    }
-
     private static (int ActorIndex, int HandlerIndex, T Stmt) FindStmt<T>(OrgSpec spec, RedesignSlot slot, Func<T, bool> match, string what)
         where T : ActorStmt
     {
@@ -288,7 +247,7 @@ internal static class RedesignSites
         if (handlers.Count != 1)
             throw new RedesignException($"Slot '{slot.Id}': expected exactly one `on {slot.Handler}` handler in {actor.Name}, found {handlers.Count}.");
         var (handler, hi) = handlers[0];
-        var found = Flatten(handler.Body).OfType<T>().Where(match).ToList();
+        var found = StaticAnalyzer.FlattenStmts(handler.Body).OfType<T>().Where(match).ToList();
         if (found.Count == 0) throw new RedesignException($"Slot '{slot.Id}': no `{what}` in {actor.Name}.on {slot.Handler}.");
         if (slot.Occurrence is null && found.Count > 1)
             throw new RedesignException($"Slot '{slot.Id}': {found.Count} `{what}` statements in {actor.Name}.on {slot.Handler}; set `occurrence`.");
@@ -296,19 +255,6 @@ internal static class RedesignSites
         if (oi >= found.Count)
             throw new RedesignException($"Slot '{slot.Id}': only {found.Count} `{what}` statement(s) in {actor.Name}.on {slot.Handler}.");
         return (ai, hi, found[oi]);
-    }
-
-    private static IEnumerable<ActorStmt> Flatten(IReadOnlyList<ActorStmt> body)
-    {
-        foreach (var st in body)
-        {
-            yield return st;
-            if (st is IfStmt i)
-            {
-                foreach (var x in Flatten(i.ThenBranch)) yield return x;
-                foreach (var x in Flatten(i.ElseBranch)) yield return x;
-            }
-        }
     }
 
     private static OrgSpec ReplaceStmt(OrgSpec spec, int ai, int hi, ActorStmt target, ActorStmt replacement)
@@ -374,67 +320,37 @@ internal static class RedesignSites
     private sealed class SourceText
     {
         private readonly List<int> _lineStarts = [0];
-        public string Text { get; }
+        private readonly List<Token> _tokens;
 
         public SourceText(string text)
         {
-            Text = text;
+            _tokens = AorgParser.Tokenize(text);
             for (int i = 0; i < text.Length; i++)
                 if (text[i] == '\n') _lineStarts.Add(i + 1);
         }
 
-        public int Offset(int line, int col)
+        private int Offset(int line, int col)
         {
             if (line < 1 || line > _lineStarts.Count) throw new RedesignException($"Source location line {line} is out of range.");
-            return Math.Min(Text.Length, _lineStarts[line - 1] + col - 1);
+            return _lineStarts[line - 1] + col - 1;
         }
 
-        public (int Start, int End) Range(SourceSpan span) => (Offset(span.Line, span.Column), Offset(span.EndLine, span.EndColumn));
-
-        public int LineOf(int offset)
+        // A route changes a whole expression. Other edits change just one name, preserving e.g.
+        // `for Tool.op(...)`, `on_hash`, role-set braces, and intervening comments.
+        public TextEdit ReplaceAfter(SourceSpan span, string marker, string replacement, string? identifier = null)
         {
-            int idx = _lineStarts.BinarySearch(offset);
-            return idx >= 0 ? idx + 1 : ~idx;
+            var start = Offset(span.Line, span.Column);
+            var end = Offset(span.EndLine, span.EndColumn);
+            var i = _tokens.FindIndex(t => t.Kind != "STRING" && t.Text == marker && Offset(t.Line, t.Col) >= start);
+            if (i < 0 || ++i >= _tokens.Count) throw new RedesignException($"Missing `{marker}` at {span}.");
+            if (identifier is not null && _tokens[i].Text == "{") i++;
+            if (i >= _tokens.Count || Offset(_tokens[i].Line, _tokens[i].Col) >= end)
+                throw new RedesignException($"No value following `{marker}` at {span}.");
+            var token = _tokens[i];
+            start = Offset(token.Line, token.Col);
+            if (identifier is not null && (token.Kind != "IDENT" || token.Text != identifier))
+                throw new RedesignException($"Expected `{identifier}` at {span}, found `{token.Text}`.");
+            return new TextEdit(start, identifier?.Length ?? end - start, replacement);
         }
-    }
-
-    /// <summary>Finds top-level tokens, skipping string literals, `//` comments and bracketed sub-expressions.</summary>
-    private static class Scanner
-    {
-        public static int Find(string text, int start, int end, string token, bool last = false, bool word = false)
-        {
-            int depth = 0, hit = -1;
-            for (int i = start; i < end; i++)
-            {
-                char c = text[i];
-                if (c == '"')
-                {
-                    for (i++; i < end && text[i] != '"'; i++) if (text[i] == '\\') i++;
-                    continue;
-                }
-                if (c == '/' && i + 1 < end && text[i + 1] == '/')
-                {
-                    while (i < end && text[i] != '\n') i++;
-                    continue;
-                }
-                if (depth == 0 && string.CompareOrdinal(text, i, token, 0, token.Length) == 0 && i + token.Length <= end
-                    && (!word || (IsBoundary(text, i - 1) && IsBoundary(text, i + token.Length))))
-                {
-                    hit = i;
-                    if (!last) return hit;
-                }
-                if (c is '(' or '[' or '{') depth++;
-                else if (c is ')' or ']' or '}') depth--;
-            }
-            return hit;
-        }
-
-        public static int SkipWs(string text, int i, int end)
-        {
-            while (i < end && char.IsWhiteSpace(text[i])) i++;
-            return i;
-        }
-
-        private static bool IsBoundary(string text, int i) => i < 0 || i >= text.Length || !(char.IsLetterOrDigit(text[i]) || text[i] == '_');
     }
 }

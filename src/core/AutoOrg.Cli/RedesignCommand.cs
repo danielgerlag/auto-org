@@ -17,7 +17,7 @@ internal static class RedesignCommand
         "  Print a proposal's changes, evidence, source diff and digest for review.\n" +
         "aorg redesign approve <proposal.json> --key <approver.key.pem> --approver <id> --role <Role> [--expires-in 72h] -o <approval.json>\n" +
         "  Sign an approval bound to the exact proposal digest (keys from `aorg keygen`). The proposer cannot approve.\n" +
-        "aorg redesign promote <spec.aorg> --proposal <proposal.json> --approval <approval.json> --trust <Role>=<pub.pem>... [--out <file.aorg>]\n" +
+        "aorg redesign promote <spec.aorg> --proposal <proposal.json> --approval <approval.json> --trust <Role>=<pub.pem>... [-o <file.aorg>]\n" +
         "      [--space <space.json>] [--trace <flight.jsonl>] [--labels <eval.jsonl>] [--bindings <toml>]\n" +
         "  Check the approval (trusted key for the role, unexpired, not self-approved), re-run the search over the pinned inputs,\n" +
         "  and write the candidate only if it is exactly what was approved and the spec has not changed. No deployment happens.";
@@ -31,6 +31,25 @@ internal static class RedesignCommand
         }
         try
         {
+            // A misspelled output option must never turn an export into an in-place promotion.
+            string[] allowed = args[0] switch
+            {
+                "propose" => ["--space", "--trace", "--labels", "--bindings", "--proposed-by", "--out", "--json"],
+                "approve" => ["--key", "--approver", "--role", "--expires-in", "--out"],
+                "promote" => ["--proposal", "--approval", "--trust", "--out", "--space", "--trace", "--labels", "--bindings"],
+                _ => []
+            };
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            for (int i = 2; i < args.Length; i++)
+            {
+                if (args[i] == "-o") args[i] = "--out";
+                var flag = args[i];
+                if (!allowed.Contains(flag)) return Fail(stderr, $"Unexpected argument '{flag}' for redesign {args[0]}.");
+                if (!seen.Add(flag) && flag != "--trust") return Fail(stderr, $"Duplicate option '{flag}'.");
+                if (flag == "--json") continue;
+                if (++i >= args.Length || string.IsNullOrWhiteSpace(args[i]) || args[i].StartsWith('-'))
+                    return Fail(stderr, $"Missing value for {flag}.");
+            }
             return args[0] switch
             {
                 "propose" => Propose(args[1..], stdout, stderr),
@@ -53,7 +72,7 @@ internal static class RedesignCommand
         var trace = Opt(args, "--trace");
         if (space is null || trace is null) return Fail(stderr, "propose requires --space <space.json> and --trace <flight.jsonl>.");
         bool json = args.Contains("--json");
-        var outPath = Opt(args, "-o") ?? Opt(args, "--out");
+        var outPath = Opt(args, "--out");
 
         var result = RedesignEngine.Propose(new RedesignRequest(
             args[0], space, trace, Opt(args, "--labels"), Opt(args, "--bindings"),
@@ -93,9 +112,7 @@ internal static class RedesignCommand
         if (!json) PrintSummary(result.Proposal, stdout);
         if (outPath is not null)
         {
-            var full = Path.GetFullPath(outPath);
-            Directory.CreateDirectory(Path.GetDirectoryName(full)!);
-            File.WriteAllText(full, JsonSerializer.Serialize(result.Proposal, RedesignApproval.Json));
+            WriteNew(outPath, JsonSerializer.Serialize(result.Proposal, RedesignApproval.Json));
             if (!json) stdout.WriteLine($"Wrote proposal to {outPath}. Review with `aorg redesign show`, then approve as {result.Proposal.ApprovalRole}.");
         }
         return 0;
@@ -113,7 +130,7 @@ internal static class RedesignCommand
         var keyPath = Opt(args, "--key");
         var approver = Opt(args, "--approver");
         var role = Opt(args, "--role");
-        var outPath = Opt(args, "-o") ?? Opt(args, "--out");
+        var outPath = Opt(args, "--out");
         if (keyPath is null || approver is null || role is null || outPath is null)
             return Fail(stderr, "approve requires --key <approver.key.pem> --approver <id> --role <Role> -o <approval.json>.");
         var validity = TimeSpan.FromHours(72);
@@ -124,9 +141,7 @@ internal static class RedesignCommand
         PrintSummary(proposal, stdout);
         using var key = ProofSigning.LoadPrivateKeyPem(File.ReadAllText(keyPath));
         var envelope = RedesignApproval.Approve(proposal, approver, role, key, validity);
-        var full = Path.GetFullPath(outPath);
-        Directory.CreateDirectory(Path.GetDirectoryName(full)!);
-        File.WriteAllText(full, JsonSerializer.Serialize(envelope, ProofSigning.JsonOptions));
+        WriteNew(outPath, JsonSerializer.Serialize(envelope, ProofSigning.JsonOptions));
         stdout.WriteLine($"Signed approval by {approver} ({role}, key {ProofSigning.KeyId(key)[..16]}...) to {outPath}; valid for {validity.TotalHours.ToString("0.#", CultureInfo.InvariantCulture)}h.");
         return 0;
     }
@@ -190,14 +205,24 @@ internal static class RedesignCommand
     {
         var candidate = p.CandidateSource.Replace("\r\n", "\n").Split('\n');
         foreach (var c in p.Changes.OrderBy(c => c.Line))
-            if (c.Line >= 1 && c.Line <= candidate.Length)
-                yield return $"{c.Line,4}: {candidate[c.Line - 1].Trim()}    // {c.Slot}: was {c.From}";
+            foreach (var line in c.ResponseHandlerLines.Prepend(c.Line))
+                if (line >= 1 && line <= candidate.Length)
+                    yield return $"{line,4}: {candidate[line - 1].Trim()}    // {c.Slot}: was {c.From}";
     }
 
     private static string? Opt(string[] args, string flag)
     {
         var i = Array.IndexOf(args, flag);
         return i >= 0 && i + 1 < args.Length ? args[i + 1] : null;
+    }
+
+    private static void WriteNew(string path, string json)
+    {
+        var full = Path.GetFullPath(path);
+        Directory.CreateDirectory(Path.GetDirectoryName(full)!);
+        using var file = new FileStream(full, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+        using var writer = new StreamWriter(file);
+        writer.Write(json);
     }
 
     private static int Fail(TextWriter stderr, string message)

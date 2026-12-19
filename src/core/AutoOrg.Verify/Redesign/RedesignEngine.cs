@@ -52,6 +52,8 @@ public sealed record RedesignProposal(
     string ApprovalRole,
     RedesignInputs Inputs,
     string ProtectedSha256,
+    string BaselineIrSha256,
+    string CandidateIrSha256,
     IReadOnlyList<RedesignChange> Changes,
     string CandidateSha256,
     string CandidateSource,
@@ -114,17 +116,8 @@ public static class RedesignEngine
 
     public static string Sha256Hex(string text) => Sha256Hex(Encoding.UTF8.GetBytes(text));
 
-    /// <summary>Digest of everything a redesign may never change: contract, law outside actors/decisions, and learn blocks.</summary>
-    public static string ProtectedSha256(OrgSpec spec)
-    {
-        var (contract, law) = OrgBundle.ComputeHashes(spec with { Actors = [], Decisions = [] });
-        var sb = new StringBuilder().Append(contract).Append('\n').Append(law).Append('\n');
-        foreach (var l in spec.LearnLoops.OrderBy(l => l.Name, StringComparer.Ordinal))
-            sb.Append("LEARN:").Append(l.Name).Append(':').Append(string.Join(",", l.Targets)).Append(':')
-                .Append(l.FrozenEvaluatorPath).Append(':').Append(l.EvaluatorIsFrozen).Append(':').Append(l.Metric).Append(':')
-                .Append(l.StepSize.ToString("R", CultureInfo.InvariantCulture)).Append(':').Append(l.RequireApprovalRole ?? "").Append('\n');
-        return Sha256Hex(sb.ToString());
-    }
+    /// <summary>Include verification inputs and bounds, not just the runtime's upgrade hashes.</summary>
+    public static string ProtectedSha256(OrgSpec spec) => OrgBundle.ComputeIrSha256(spec with { Actors = [], Decisions = [] });
 
     public static RedesignResult Propose(RedesignRequest request)
     {
@@ -134,17 +127,17 @@ public static class RedesignEngine
         var specFull = Path.GetFullPath(request.SpecPath);
         var specDir = Path.GetDirectoryName(specFull)!;
         var specBytes = ReadInput(specFull, "spec");
-        var source = File.ReadAllText(specFull);
+        var source = Text(specBytes);
         var baseline = AorgParser.Parse(source, specDir);
         var errors = StaticAnalyzer.Analyze(baseline).Where(d => d.Severity.Equals("error", StringComparison.OrdinalIgnoreCase)).ToList();
         if (errors.Count > 0)
             throw new RedesignException($"Baseline has static errors: {string.Join("; ", errors.Select(e => $"{e.Code}: {e.Message}"))}");
-        if (baseline.Verifications.Count == 0)
-            throw new RedesignException("Baseline declares no `verify` blocks; there are no protected guarantees to preserve.");
+        if (!baseline.Verifications.Any(v => v.BoundedClaims().Any()))
+            throw new RedesignException("Baseline declares no bounded `verify` properties; there are no protected guarantees to preserve.");
 
         var spaceFull = Path.GetFullPath(request.SpacePath);
         var spaceBytes = ReadInput(spaceFull, "redesign space");
-        var space = RedesignSpace.Parse(Encoding.UTF8.GetString(spaceBytes));
+        var space = RedesignSpace.Parse(Text(spaceBytes));
         if (baseline.Roles.All(r => r.Name != space.ApprovalRole))
             throw new RedesignException($"`approvalRole` '{space.ApprovalRole}' is not a declared role of {baseline.Name}.");
         foreach (var l in baseline.LearnLoops)
@@ -162,12 +155,17 @@ public static class RedesignEngine
 
         var objectiveFull = ResolveObjective(baseline, specDir, request.LabelsPath);
         var traceFull = Path.GetFullPath(request.TracePath);
-        if (string.Equals(objectiveFull, traceFull, StringComparison.OrdinalIgnoreCase))
+        if (SamePath(objectiveFull, traceFull))
             throw new RedesignException("The objective must be independent of the replayed history (labels and trace are the same file).");
         var traceBytes = ReadInput(traceFull, "trace");
         var objectiveBytes = ReadInput(objectiveFull, "objective");
-        var traces = LoadOrFail(() => LearnLoopEngine.LoadTraces(traceFull), "trace");
-        var labels = LoadOrFail(() => LearnLoopEngine.LoadFrozenLabels(objectiveFull), "objective");
+        var trace = CounterfactualComparer.ParseTrace(Text(traceBytes));
+        if (trace.MalformedLines > 0)
+            throw new RedesignException($"Malformed trace record(s): {string.Join(", ", trace.MalformedLineNumbers)}.");
+        if (trace.Truncated)
+            throw new RedesignException($"The trace exceeds the {trace.Records.Count}-record replay limit. Supply a complete, smaller recording.");
+        var traces = trace.Records;
+        var labels = LoadOrFail(() => LearnLoopEngine.ParseFrozenLabels(Text(objectiveBytes), strict: true), "objective");
         ValidateEvidence(baseline, traces, labels);
 
         RedesignInput? bindingsInput = null;
@@ -175,8 +173,9 @@ public static class RedesignEngine
         if (request.BindingsPath is not null)
         {
             var bindingsFull = Path.GetFullPath(request.BindingsPath);
-            bindingsInput = new(Rel(specDir, bindingsFull), Sha256Hex(ReadInput(bindingsFull, "bindings")));
-            var cfg = OrgBindingsLoader.LoadFile(bindingsFull);
+            var bindingsBytes = ReadInput(bindingsFull, "bindings");
+            bindingsInput = new(Rel(specDir, bindingsFull), Sha256Hex(bindingsBytes));
+            var cfg = OrgBindingsLoader.ParseRaw(Text(bindingsBytes));
             OrgBindingsLoader.ValidateAgainstSpec(cfg, baseline);
             tunables = cfg.Tunables;
         }
@@ -191,11 +190,11 @@ public static class RedesignEngine
         var baselineIr = OrgBundle.ComputeIrSha256(baseline);
 
         Log($"Replaying {traces.Count} recorded turn(s) against {labels.Count} frozen label(s)...");
-        var baseReplay = LearnLoopEngine.ReplayStructural(baseline, traces, labels, tunables);
+        var baseReplay = CounterfactualComparer.ReplayStructural(baseline, baseline, traces, labels, tunables);
         if (baseReplay.Inconclusive.Count > 0)
             throw new RedesignException("Baseline replay is inconclusive (stale or incomplete history): " +
                 string.Join("; ", baseReplay.Inconclusive.Select(kv => $"{kv.Key}: {kv.Value}")));
-        if (baseReplay.ContractViolations > 0)
+        if (baseReplay.Violations.Count > 0)
             throw new RedesignException($"Baseline replay hit contract violations; the history does not fit this spec: {string.Join("; ", baseReplay.Violations)}");
 
         Log("Verifying baseline (bounded model checking + mutation testing)...");
@@ -210,7 +209,7 @@ public static class RedesignEngine
         foreach (var choice in Enumerate(slots))
         {
             var changes = choice.Select(c => c.Slot.Change(c.Option)).ToList();
-            var cand = new Candidate(choice, changes);
+            var cand = new Candidate(changes);
             candidates.Add(cand);
             try
             {
@@ -223,9 +222,9 @@ public static class RedesignEngine
                     throw new RedesignException("edited source does not parse to exactly the permitted structural change");
                 if (ProtectedSha256(reparsed) != protectedSha)
                     throw new RedesignException("edit touches the protected surface");
-                var static_ = StaticAnalyzer.Analyze(reparsed).Where(d => d.Severity.Equals("error", StringComparison.OrdinalIgnoreCase)).ToList();
-                if (static_.Count > 0)
-                    throw new RedesignException(string.Join("; ", static_.Select(e => $"{e.Code}: {e.Message}")));
+                var diagnostics = StaticAnalyzer.Analyze(reparsed).Where(d => d.Severity == "ERROR").ToList();
+                if (diagnostics.Count > 0)
+                    throw new RedesignException(string.Join("; ", diagnostics.Select(e => $"{e.Code}: {e.Message}")));
                 cand.Spec = reparsed with { Verifications = baseline.Verifications, Assurance = baseline.Assurance };
             }
             catch (Exception ex) when (ex is RedesignException or FormatException or InvalidOperationException)
@@ -235,18 +234,18 @@ public static class RedesignEngine
             }
 
             StructuralReplayReport replay;
-            try { replay = LearnLoopEngine.ReplayStructural(cand.Spec, traces, labels, tunables); }
-            catch (Exception ex) when (ex is not OutOfMemoryException)
+            try { replay = CounterfactualComparer.ReplayStructural(baseline, cand.Spec, traces, labels, tunables); }
+            catch (Exception ex) when (ex is CounterfactualInputException or InvalidOperationException or ArgumentException or FormatException)
             {
                 cand.Reject(RedesignCandidateStatus.Inconclusive, $"replay failed: {ex.Message}");
                 continue;
             }
             cand.Replay = replay;
             cand.Score = replay.Score;
-            if (replay.Inconclusive.Count > 0)
-                cand.Reject(RedesignCandidateStatus.Inconclusive, string.Join("; ", replay.Inconclusive.Select(kv => $"{kv.Key}: {kv.Value}")));
-            else if (replay.ContractViolations > 0)
+            if (replay.Violations.Count > 0)
                 cand.Reject(RedesignCandidateStatus.ContractViolation, string.Join("; ", replay.Violations));
+            else if (replay.Inconclusive.Count > 0)
+                cand.Reject(RedesignCandidateStatus.Inconclusive, string.Join("; ", replay.Inconclusive.Select(kv => $"{kv.Key}: {kv.Value}")));
             else if (replay.Score <= baseReplay.Score + space.MinImprovement + 1e-9)
                 cand.Reject(RedesignCandidateStatus.NoImprovement,
                     $"score {Pct(replay.Score)} does not exceed baseline {Pct(baseReplay.Score)} + {Pct(space.MinImprovement)}");
@@ -283,7 +282,7 @@ public static class RedesignEngine
                 cand.Reject(RedesignCandidateStatus.Mutation, mutationFailure);
                 continue;
             }
-            if (mutation.Score < baseMutation.Score)
+            if ((long)mutation.Killed * baseMutation.Total < (long)baseMutation.Killed * mutation.Total)
             {
                 cand.Reject(RedesignCandidateStatus.Mutation,
                     $"mutation score {mutation.Score}% is below the baseline's {baseMutation.Score}%: the protected properties lose their teeth");
@@ -312,6 +311,8 @@ public static class RedesignEngine
             space.ApprovalRole,
             inputs,
             protectedSha,
+            baselineIr,
+            OrgBundle.ComputeIrSha256(selected.Spec!),
             selected.Changes,
             Sha256Hex(selected.Source!),
             selected.Source!,
@@ -352,7 +353,7 @@ public static class RedesignEngine
         failure = "";
         ProofCertificationResult result;
         try { result = ProofCertifier.Certify(spec, "bfs", failOnVacuity: true); }
-        catch (Exception ex) when (ex is not OutOfMemoryException)
+        catch (Exception ex) when (ex is InvalidOperationException or ArgumentException or NotSupportedException or FormatException)
         {
             failure = $"verifier error: {ex.Message}";
             return null;
@@ -362,9 +363,9 @@ public static class RedesignEngine
             failure = result.Failures.Count > 0 ? string.Join("; ", result.Failures) : "verification did not pass";
             return null;
         }
-        if (cert.Coverage.Truncated)
+        if (cert.Coverage.Truncated || cert.Coverage.DecisionsSkipped != 0)
         {
-            failure = "state-space exploration was truncated (inconclusive)";
+            failure = "inconclusive verification: truncated state exploration or skipped decision proof";
             return null;
         }
         return new RedesignVerification(
@@ -391,7 +392,7 @@ public static class RedesignEngine
         failure = "";
         MutationReport report;
         try { report = MutationTester.Run(spec); }
-        catch (Exception ex) when (ex is not OutOfMemoryException)
+        catch (Exception ex) when (ex is InvalidOperationException or ArgumentException or NotSupportedException or FormatException)
         {
             failure = $"mutation tester error: {ex.Message}";
             return null;
@@ -413,12 +414,13 @@ public static class RedesignEngine
         var seen = new HashSet<string>(StringComparer.Ordinal);
         foreach (var l in labels)
         {
-            if (string.IsNullOrWhiteSpace(l.CorrelationId) || string.IsNullOrWhiteSpace(l.ExpectedVerdict))
+            if (l is null || string.IsNullOrWhiteSpace(l.CorrelationId) || string.IsNullOrWhiteSpace(l.ExpectedVerdict))
                 throw new RedesignException("Every objective label needs a correlationId and expectedVerdict.");
             if (!double.IsFinite(l.Weight) || l.Weight < 0) throw new RedesignException($"Label {l.CorrelationId} has an invalid weight.");
             if (!seen.Add(l.CorrelationId)) throw new RedesignException($"Label {l.CorrelationId} is duplicated.");
         }
-        if (labels.Sum(l => l.Weight) <= 0) throw new RedesignException("The objective's label weights sum to zero.");
+        var total = labels.Sum(l => l.Weight);
+        if (total <= 0 || !double.IsFinite(total)) throw new RedesignException("The objective's label weights must have a finite, positive sum.");
         var actors = spec.Actors.Select(a => a.Name).ToHashSet(StringComparer.Ordinal);
         var stimulated = traces.Where(t => !actors.Contains(t.Sender)).Select(t => t.CorrelationId).ToHashSet(StringComparer.Ordinal);
         var missing = labels.Where(l => !stimulated.Contains(l.CorrelationId)).Select(l => l.CorrelationId).ToList();
@@ -428,7 +430,11 @@ public static class RedesignEngine
 
     private static string ResolveObjective(OrgSpec spec, string specDir, string? labelsPath)
     {
-        var learn = spec.LearnLoops.FirstOrDefault(l => !string.IsNullOrWhiteSpace(l.FrozenEvaluatorPath));
+        var evaluators = spec.LearnLoops.Where(l => !string.IsNullOrWhiteSpace(l.FrozenEvaluatorPath))
+            .DistinctBy(l => l.FrozenEvaluatorPath).ToList();
+        if (evaluators.Count > 1)
+            throw new RedesignException("Redesign needs a single frozen objective; the learn blocks specify different evaluators.");
+        var learn = evaluators.SingleOrDefault();
         string? declared = null;
         if (learn is not null)
         {
@@ -437,13 +443,22 @@ public static class RedesignEngine
             declared = Path.GetFullPath(Path.Combine(specDir, learn.FrozenEvaluatorPath));
         }
         var given = labelsPath is null ? null : Path.GetFullPath(labelsPath);
-        if (given is not null && declared is not null && !string.Equals(given, declared, StringComparison.OrdinalIgnoreCase))
+        if (given is not null && declared is not null && !SamePath(given, declared))
             throw new RedesignException($"--labels {labelsPath} differs from the frozen evaluator `{learn!.FrozenEvaluatorPath}` declared by learn block `{learn.Name}`.");
         return given ?? declared ?? throw new RedesignException("No objective: pass --labels <eval.jsonl> or declare `evaluator: frozen(\"...\")` in a learn block.");
     }
 
     private static byte[] ReadInput(string path, string what) =>
         File.Exists(path) ? File.ReadAllBytes(path) : throw new RedesignException($"Missing {what} file: {path}");
+
+    private static string Text(byte[] bytes)
+    {
+        using var reader = new StreamReader(new MemoryStream(bytes), new UTF8Encoding(false, true));
+        return reader.ReadToEnd();
+    }
+
+    internal static bool SamePath(string a, string b) =>
+        string.Equals(a, b, OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal);
 
     private static T LoadOrFail<T>(Func<T> load, string what)
     {
@@ -455,9 +470,8 @@ public static class RedesignEngine
 
     public static string Pct(double v) => (v * 100.0).ToString("0.0", CultureInfo.InvariantCulture) + "%";
 
-    private sealed class Candidate(IReadOnlyList<(ResolvedSlot Slot, string Option)> choice, IReadOnlyList<RedesignChange> changes)
+    private sealed class Candidate(IReadOnlyList<RedesignChange> changes)
     {
-        public IReadOnlyList<(ResolvedSlot Slot, string Option)> Choice { get; } = choice;
         public IReadOnlyList<RedesignChange> Changes { get; } = changes;
         public string? Source { get; set; }
         public OrgSpec? Spec { get; set; }

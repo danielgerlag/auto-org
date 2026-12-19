@@ -41,7 +41,7 @@ public sealed record LearnLoopReport(
 /// Replays historical flight traces against a frozen labeled evaluator, searching candidate `[tunables]`
 /// strictly clamped inside `.aorg`-verified `tunable(default, min..max)` bounds with zero LLM calls.
 /// </summary>
-public static partial class LearnLoopEngine
+public static class LearnLoopEngine
 {
     public static List<ReplayTraceRecord> LoadTraces(string path)
     {
@@ -61,10 +61,12 @@ public static partial class LearnLoopEngine
         return list;
     }
 
-    public static List<FrozenEvalLabel> LoadFrozenLabels(string path)
+    public static List<FrozenEvalLabel> LoadFrozenLabels(string path) => ParseFrozenLabels(File.ReadAllText(path));
+
+    internal static List<FrozenEvalLabel> ParseFrozenLabels(string source, bool strict = false)
     {
-        var raw = File.ReadAllText(path).Trim();
-        var opts = new JsonSerializerOptions { PropertyNameCaseInsensitive = true };
+        var raw = source.Trim();
+        var opts = new JsonSerializerOptions { PropertyNameCaseInsensitive = true, AllowDuplicateProperties = !strict };
         if (raw.StartsWith('['))
             return JsonSerializer.Deserialize<List<FrozenEvalLabel>>(raw, opts) ?? [];
 
@@ -75,6 +77,7 @@ public static partial class LearnLoopEngine
             if (trimmed.Length == 0) continue;
             var rec = JsonSerializer.Deserialize<FrozenEvalLabel>(trimmed, opts);
             if (rec is not null) list.Add(rec);
+            else if (strict) throw new JsonException("Null objective label.");
         }
         return list;
     }

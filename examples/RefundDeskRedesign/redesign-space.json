@@ -1,5 +1,4 @@
 {
-  // Human-authored redesign space: the only structural changes `aorg redesign` may propose.
   "schema": "autoorg.redesign.space/v1",
   "approvalRole": "FinanceController",
   "minImprovement": 0.0,

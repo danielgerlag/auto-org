@@ -252,6 +252,16 @@ public static class CounterfactualComparer
         return run.BuildReport(truncated, limits);
     }
 
+    /// <summary>Score only fully reproduced evidence; a redesign may not guess the answer to a new approval request.</summary>
+    internal static StructuralReplayReport ReplayStructural(OrgSpec baseline, OrgSpec candidate,
+        IReadOnlyList<ReplayTraceRecord> trace, IReadOnlyList<FrozenEvalLabel> labels, IReadOnlyDictionary<string, double>? tunables)
+    {
+        var run = new Run(baseline, candidate, ValidateTunables(baseline, tunables), ValidateTunables(candidate, tunables),
+            trace, new CounterfactualOptions(), CancellationToken.None);
+        run.Execute();
+        return run.Score(labels);
+    }
+
     // ---------------------------------------------------------------- Internals
 
     private enum Origin { Ingress, ActorEmit, Approval, ApprovalTimeout, Opaque, Timer, Redelivery }
@@ -289,7 +299,10 @@ public static class CounterfactualComparer
         public readonly List<string> Decisions = [];
         public string? LastOutput;
         public string? LastDecision;
+        public string? OutputValue;
+        public string? DecisionValue;
         public string? LastTurnOutcome;
+        public readonly List<string> Violations = [];
         public int Turns;
         public readonly List<string> Uncertain = [];
         public readonly List<string> Incompatible = [];
@@ -524,6 +537,14 @@ public static class CounterfactualComparer
 
             FinishOpenWork(_base);
             FinishOpenWork(_cand);
+            foreach (var (k, cIn) in _cand.OpaqueInputs)
+            {
+                var bIn = _base.OpaqueInputs.GetValueOrDefault(k) ?? [];
+                if (_base.OpaqueDefinitions.GetValueOrDefault(k.Target) != _cand.OpaqueDefinitions[k.Target])
+                    CorrAcc.Note(_cand.Acc(k.Correlation).Uncertain, $"{k.Target} changed; its reply is unknown.");
+                else if (!Contains(bIn, cIn))
+                    CorrAcc.Note(_cand.Acc(k.Correlation).Uncertain, $"{k.Target} receives input the recording never saw; its reply is unknown.");
+            }
         }
 
         private (bool Base, string? BaseNote, bool Cand, string? CandNote, bool CandUncertain) Route(int index, ReplayTraceRecord r, Origin origin)
@@ -845,6 +866,7 @@ public static class CounterfactualComparer
                 case ContractViolation cv:
                     result.Outcome = "violation";
                     result.Detail = $"{cv.Code}: {cv.Detail}";
+                    acc.Violations.Add($"{actor.Name} on {env.MsgType}: {result.Detail}");
                     break;
                 case Committed c:
                     result.Outcome = "committed";
@@ -855,6 +877,7 @@ public static class CounterfactualComparer
                         result.Decisions.Add(text);
                         acc.Decisions.Add(text);
                         acc.LastDecision = text;
+                        acc.DecisionValue = d.ResultSummary;
                     }
                     ProcessOutbox(side, actor, key, env, c, result, acc, depth, novel);
                     break;
@@ -902,6 +925,7 @@ public static class CounterfactualComparer
                         var label = OutputLabel(em.MsgType, em.Payload);
                         AddIntent(result, acc, $"output {label}", $"out|{em.MsgType}|{Hash(Canon(em.Payload))}");
                         acc.LastOutput = label;
+                        acc.OutputValue = em.Payload.GetValueOrDefault("status")?.ToString() ?? em.MsgType;
                         break;
                     }
                     case EmitMessageOutbox em when side.Opaque.Contains(em.Target):
@@ -1012,20 +1036,47 @@ public static class CounterfactualComparer
 
         // ------------------------------------------------------------ Report
 
+        public StructuralReplayReport Score(IReadOnlyList<FrozenEvalLabel> labels)
+        {
+            var outcomes = new Dictionary<string, string>(StringComparer.Ordinal);
+            var inconclusive = new SortedDictionary<string, string>(StringComparer.Ordinal);
+            var violations = new List<string>();
+            int turns = 0;
+            foreach (var corr in _corrOrder)
+            {
+                var diff = BuildDiff(corr);
+                var acc = _cand.Acc(corr);
+                turns += acc.Turns;
+                violations.AddRange(acc.Violations.Select(v => $"{corr}: {v}"));
+                if (diff.Status != CounterfactualStatuses.Replayed)
+                    inconclusive[corr] = string.Join("; ", diff.Reasons);
+                else if (acc.Open.Count > 0 || acc.LastTurnOutcome == "stashed")
+                    inconclusive[corr] = acc.Open.FirstOrDefault() ?? "Waiting for an unrecorded delivery.";
+                else if ((acc.OutputValue ?? acc.DecisionValue) is { } outcome)
+                    outcomes[corr] = outcome;
+            }
+
+            double weight = 0;
+            int matches = 0;
+            foreach (var label in labels)
+            {
+                if (!outcomes.TryGetValue(label.CorrelationId, out var outcome))
+                {
+                    if (_cand.Acc(label.CorrelationId).Violations.Count == 0)
+                        inconclusive.TryAdd(label.CorrelationId, "No recorded outcome for the frozen label.");
+                    continue;
+                }
+                if (!StringComparer.OrdinalIgnoreCase.Equals(outcome, label.ExpectedVerdict)) continue;
+                matches++;
+                weight += label.Weight;
+            }
+            return new(weight / labels.Sum(l => l.Weight), labels.Count, matches, turns, outcomes, inconclusive, violations);
+        }
+
         public CounterfactualReport BuildReport(bool truncated, List<string> limits)
         {
             if (_novelLimitHit)
                 limits.Add($"Candidate-only follow-up turns were capped at {_options.MaxNovelTurns} (depth {_options.MaxNovelDepth}).");
-
-            // An agent (or unrecorded stateless actor) given input the recording never saw has an unknown reply.
-            foreach (var (k, cIn) in _cand.OpaqueInputs)
-            {
-                var bIn = _base.OpaqueInputs.GetValueOrDefault(k) ?? [];
-                if (_base.OpaqueDefinitions.GetValueOrDefault(k.Target) != _cand.OpaqueDefinitions[k.Target])
-                    CorrAcc.Note(_cand.Acc(k.Correlation).Uncertain, $"{k.Target} changed; its reply is unknown.");
-                else if (!Contains(bIn, cIn))
-                    CorrAcc.Note(_cand.Acc(k.Correlation).Uncertain, $"{k.Target} receives input the recording never saw; its reply is unknown.");
-            }
 
             var diffs = new List<CounterfactualCorrelationDiff>();
             foreach (var corr in _corrOrder)

@@ -55,6 +55,15 @@ public sealed record CounterfactualTraceParse(
     IReadOnlyList<int> MalformedLineNumbers,
     bool Truncated);
 
+internal sealed record StructuralReplayReport(
+    double Score,
+    int TotalLabeled,
+    int Matches,
+    int Turns,
+    IReadOnlyDictionary<string, string> Outcomes,
+    IReadOnlyDictionary<string, string> Inconclusive,
+    IReadOnlyList<string> Violations);
+
 public sealed record CounterfactualCorrelationSummary(
     string CorrelationId,
     int Turns,

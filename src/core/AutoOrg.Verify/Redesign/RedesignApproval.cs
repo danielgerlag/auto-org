@@ -58,6 +58,7 @@ public static class RedesignApproval
     public static readonly JsonSerializerOptions Json = new()
     {
         PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+        AllowDuplicateProperties = false,
         WriteIndented = true,
         UnmappedMemberHandling = System.Text.Json.Serialization.JsonUnmappedMemberHandling.Disallow,
         RespectNullableAnnotations = true,
@@ -161,13 +162,29 @@ public static class RedesignApproval
                 "The proposal does not match a fresh run over the pinned inputs (tampered proposal, or changed space, trace, objective or bindings).");
 
         var outFull = Path.GetFullPath(request.OutPath ?? specFull);
+        var outDir = Path.GetDirectoryName(outFull)!;
+        var inPlace = RedesignEngine.SamePath(outFull, specFull);
+        if (!inPlace && File.Exists(outFull))
+            throw new RedesignException($"Output already exists: {outFull}. Choose a new --out path.");
+        if (!RedesignEngine.SamePath(outDir, specDir) &&
+            OrgBundle.ComputeIrSha256(AorgParser.Parse(proposal.CandidateSource, outDir)) != proposal.CandidateIrSha256)
+            throw new RedesignException("The approved source resolves to different declarations in the output directory.");
         var bytes = new UTF8Encoding(false).GetBytes(proposal.CandidateSource);
-        if (RedesignEngine.Sha256Hex(File.ReadAllBytes(specFull)) != proposal.Inputs.Spec.Sha256)
-            throw new RedesignException("Stale proposal: the spec changed during promotion.");
-        Directory.CreateDirectory(Path.GetDirectoryName(outFull)!);
-        var tmp = outFull + ".redesign.tmp";
-        File.WriteAllBytes(tmp, bytes);
-        File.Move(tmp, outFull, overwrite: true);
+        Directory.CreateDirectory(outDir);
+        // Serialize local promotions and re-check freshness after the (potentially long) search.
+        using var promotionLock = new FileStream(outFull + ".redesign.lock", FileMode.CreateNew,
+            FileAccess.Write, FileShare.None, 1, FileOptions.DeleteOnClose);
+        var tmp = Path.Combine(outDir, Path.GetRandomFileName());
+        try
+        {
+            using (var output = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                output.Write(bytes);
+            if (RedesignEngine.Sha256Hex(File.ReadAllBytes(specFull)) != proposal.Inputs.Spec.Sha256)
+                throw new RedesignException("Stale proposal: the spec changed during promotion.");
+            OpenApproval(request, proposal, digest);
+            File.Move(tmp, outFull, overwrite: inPlace);
+        }
+        finally { File.Delete(tmp); }
         if (RedesignEngine.Sha256Hex(File.ReadAllBytes(outFull)) != proposal.CandidateSha256)
             throw new RedesignException($"Post-write check failed for {outFull}.");
 
@@ -201,7 +218,7 @@ public static class RedesignApproval
         var now = request.Now ?? DateTimeOffset.UtcNow;
         if (expiresAt <= approvedAt || expiresAt - approvedAt > MaxValidity) throw new RedesignException("Approval validity window is invalid.");
         if (approvedAt > now + ClockSkew) throw new RedesignException("Approval is dated in the future.");
-        if (now > expiresAt) throw new RedesignException($"Approval expired at {s.ExpiresAt}.");
+        if (now >= expiresAt) throw new RedesignException($"Approval expired at {s.ExpiresAt}.");
         return (s, keyId);
     }
 
