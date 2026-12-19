@@ -1004,6 +1004,8 @@ public sealed class PortableSandboxTests
                     : """{"value":[{"name":"top.txt","type":"File","sizeInBytes":3,"lastModifiedAt":"2026-01-01T00:00:00Z"},{"name":"sub","type":"Directory","lastModifiedAt":"2026-01-01T00:00:00Z"}]}""";
                 return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(listPayload, Encoding.UTF8, "application/json") };
             }
+            if (req.Method == HttpMethod.Get && req.RequestUri.AbsolutePath.EndsWith("/files/top.txt/content", StringComparison.Ordinal))
+                return new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(Encoding.UTF8.GetBytes("top")) };
             if (req.Method == HttpMethod.Get && req.RequestUri.AbsolutePath.EndsWith("/files/a.txt/content", StringComparison.Ordinal))
                 return new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(Encoding.UTF8.GetBytes("hello")) };
             if (req.Method == HttpMethod.Delete && req.RequestUri.AbsolutePath.Contains("/files/", StringComparison.Ordinal))
@@ -1012,79 +1014,99 @@ public sealed class PortableSandboxTests
             return new HttpResponseMessage(HttpStatusCode.NotFound);
         });
 
-        var profile = new SandboxProfileEntry("aca-shell", Egress: "allow_all", PersistUserToolchains: false,
-            Env: new Dictionary<string, string> { ["MY_VAR"] = "val1" });
-        var binding = new SandboxBindingEntry("aca_sandbox",
-            Options: new Dictionary<string, string>
-            {
-                ["pool_management_endpoint"] = "https://westus2.dynamicsessions.io/subscriptions/s/resourceGroups/rg/sessionPools/pool",
-                ["api_key"] = "static-override-key"
-            },
-            Profiles: new Dictionary<string, SandboxProfileEntry> { ["aca-shell"] = profile });
-        var ctx = new SandboxProviderContext(binding, null, new ThreadBackedSandboxLeaseStore(new InMemoryAgentThreadStore()), null, "node-1");
+        var tmpSeed = Path.Combine(Path.GetTempPath(), $"aorg-aca-seed-{Guid.NewGuid():N}.txt");
+        await File.WriteAllTextAsync(tmpSeed, "seeded");
+        try
+        {
+            var profile = new SandboxProfileEntry("aca-shell", Egress: "allow_all", PersistUserToolchains: false,
+                Env: new Dictionary<string, string> { ["MY_VAR"] = "val1" },
+                SeedFiles: [new SandboxSeedFileEntry(SourcePath: tmpSeed, DestinationPath: "/workspace/seed.txt", ReadOnly: false)]);
+            var binding = new SandboxBindingEntry("aca_sandbox",
+                Options: new Dictionary<string, string>
+                {
+                    ["pool_management_endpoint"] = "https://westus2.dynamicsessions.io/subscriptions/s/resourceGroups/rg/sessionPools/pool",
+                    ["api_key"] = "static-override-key"
+                },
+                Profiles: new Dictionary<string, SandboxProfileEntry> { ["aca-shell"] = profile });
+            var ctx = new SandboxProviderContext(binding, null, new ThreadBackedSandboxLeaseStore(new InMemoryAgentThreadStore()), null, "node-1");
 
-        await using var provider = new AzureAcaSandboxProvider(ctx, handler);
-        Assert.Equal("2025-02-02-preview", provider.ApiVersion);
-        Assert.False(provider.IsCodePool);
-        Assert.True(provider.IsV2025OrNewerApi);
+            await using var provider = new AzureAcaSandboxProvider(ctx, handler);
+            Assert.Equal("2025-02-02-preview", provider.ApiVersion);
+            Assert.False(provider.IsCodePool);
+            Assert.True(provider.IsV2025OrNewerApi);
 
-        var acq = await provider.AcquireAsync("ShellAgent", "t-1", profile);
-        Assert.Equal("/mnt/data", acq.Sandbox.Workdir);
+            var acq = await provider.AcquireAsync("ShellAgent", "t-1", profile);
+            Assert.Equal("/mnt/data", acq.Sandbox.Workdir);
 
-        var okRes = await acq.Sandbox.ExecAsync(new SandboxExecRequest("echo hi", WorkingDirectory: "sub"));
-        Assert.Equal(0, okRes.ExitCode);
-        Assert.Equal(7, okRes.DurationMs);
-        Assert.Contains("cd '/mnt/data/sub' && export MY_VAR='val1'; echo hi", okRes.Stdout);
+            var okRes = await acq.Sandbox.ExecAsync(new SandboxExecRequest("echo hi", WorkingDirectory: "sub"));
+            Assert.Equal(0, okRes.ExitCode);
+            Assert.Equal(7, okRes.DurationMs);
+            Assert.Contains("cd '/mnt/data/sub' || exit $?; export MY_VAR='val1'; echo hi", okRes.Stdout);
 
-        var failRes = await acq.Sandbox.ExecAsync(new SandboxExecRequest("fail-me"));
-        Assert.Equal(2, failRes.ExitCode);
-        Assert.Equal("boom", failRes.Stderr);
+            var failRes = await acq.Sandbox.ExecAsync(new SandboxExecRequest("fail-me"));
+            Assert.Equal(2, failRes.ExitCode);
+            Assert.Equal("boom", failRes.Stderr);
 
-        await acq.Sandbox.WriteFileTextAsync("sub/a.txt", "hello");
-        var subFiles = await acq.Sandbox.ListFilesAsync("sub");
-        Assert.Single(subFiles);
-        Assert.Equal("sub/a.txt", subFiles[0].Path);
-        Assert.Equal(5, subFiles[0].SizeBytes);
-        Assert.Equal("hello", await acq.Sandbox.ReadFileTextAsync("sub/a.txt"));
-        Assert.True(await acq.Sandbox.DeleteFileAsync("sub/a.txt"));
+            await acq.Sandbox.WriteFileTextAsync("sub/a.txt", "hello");
+            var subFiles = await acq.Sandbox.ListFilesAsync("sub");
+            Assert.Single(subFiles);
+            Assert.Equal("sub/a.txt", subFiles[0].Path);
+            Assert.Equal(5, subFiles[0].SizeBytes);
+            Assert.Equal("hello", await acq.Sandbox.ReadFileTextAsync("sub/a.txt"));
 
-        // Verify exact wire paths and api-version=2025-02-02-preview
-        Assert.Contains(requests, r => r.Method == HttpMethod.Post && r.PathAndQuery.Contains("/executions?") && r.PathAndQuery.Contains("api-version=2025-02-02-preview") && r.Auth == "Bearer static-override-key" && r.HasApiKeyHeader);
-        Assert.Contains(requests, r => r.Method == HttpMethod.Post && r.PathAndQuery.Contains("/files?") && r.PathAndQuery.Contains("path=sub") && r.PathAndQuery.Contains("api-version=2025-02-02-preview"));
-        Assert.Contains(requests, r => r.Method == HttpMethod.Get && r.PathAndQuery.Contains("/files/a.txt/content?") && r.PathAndQuery.Contains("path=sub"));
-        Assert.Contains(requests, r => r.Method == HttpMethod.Delete && r.PathAndQuery.Contains("/files/a.txt?") && r.PathAndQuery.Contains("path=sub"));
+            // Recursive export includes both top-level and nested subdirectory files
+            var archive = await acq.Sandbox.ExportWorkspaceTarGzAsync();
+            Assert.NotEmpty(archive);
 
-        // Purge skips directory entries and deletes regular files
-        await acq.Sandbox.DestroyAsync(purgeWorkspace: true);
-        Assert.Contains(requests, r => r.Method == HttpMethod.Delete && r.PathAndQuery.Contains("/files/top.txt?"));
+            Assert.True(await acq.Sandbox.DeleteFileAsync("sub/a.txt"));
+
+            // Verify exact wire paths and api-version=2025-02-02-preview
+            Assert.Contains(requests, r => r.Method == HttpMethod.Post && r.PathAndQuery.Contains("/executions?") && r.PathAndQuery.Contains("api-version=2025-02-02-preview") && r.Auth == "Bearer static-override-key" && r.HasApiKeyHeader);
+            Assert.Contains(requests, r => r.Method == HttpMethod.Post && r.PathAndQuery.Contains("/files?") && r.PathAndQuery.Contains("path=sub") && r.PathAndQuery.Contains("api-version=2025-02-02-preview"));
+            Assert.Contains(requests, r => r.Method == HttpMethod.Get && r.PathAndQuery.Contains("/files/a.txt/content?") && r.PathAndQuery.Contains("path=sub"));
+            Assert.Contains(requests, r => r.Method == HttpMethod.Delete && r.PathAndQuery.Contains("/files/a.txt?") && r.PathAndQuery.Contains("path=sub"));
+
+            // Recursive purge deletes both top-level files and nested subdirectory files
+            requests.Clear();
+            await acq.Sandbox.DestroyAsync(purgeWorkspace: true);
+            Assert.Contains(requests, r => r.Method == HttpMethod.Delete && r.PathAndQuery.Contains("/files/top.txt?"));
+            Assert.Contains(requests, r => r.Method == HttpMethod.Delete && r.PathAndQuery.Contains("/files/a.txt?") && r.PathAndQuery.Contains("path=sub"));
+        }
+        finally
+        {
+            if (File.Exists(tmpSeed)) File.Delete(tmpSeed);
+        }
     }
 
     [Fact]
     public async Task AzureAcaSandbox_PythonPool_CodeExecuteSchema_AndFilesV2024()
     {
         var paths = new List<(HttpMethod Method, string PathAndQuery)>();
-        var handler = new StubHttpMessageHandler((req, _) =>
+        string? capturedCodeBody = null;
+        var handler = new StubHttpMessageHandler(async (req, ct) =>
         {
             paths.Add((req.Method, req.RequestUri!.PathAndQuery));
             if (req.Method == HttpMethod.Post && req.RequestUri.AbsolutePath.EndsWith("/code/execute", StringComparison.Ordinal))
             {
-                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                capturedCodeBody = await req.Content!.ReadAsStringAsync(ct);
+                return new HttpResponseMessage(HttpStatusCode.OK)
                 {
                     Content = new StringContent("""{"properties":{"status":"Succeeded","stdout":"42","stderr":"","executionTimeInMilliseconds":12}}""", Encoding.UTF8, "application/json")
-                });
+                };
             }
             if (req.Method == HttpMethod.Post && req.RequestUri.AbsolutePath.EndsWith("/files/upload", StringComparison.Ordinal))
-                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("{}", Encoding.UTF8, "application/json") });
+                return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("{}", Encoding.UTF8, "application/json") };
             if (req.Method == HttpMethod.Get && req.RequestUri.AbsolutePath.EndsWith("/files", StringComparison.Ordinal))
-                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("""{"value":[{"properties":{"filename":"hello.txt","size":5}}]}""", Encoding.UTF8, "application/json") });
+                return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("""{"value":[{"properties":{"filename":"hello.txt","size":5}}]}""", Encoding.UTF8, "application/json") };
             if (req.Method == HttpMethod.Get && req.RequestUri.AbsolutePath.EndsWith("/files/content/hello.txt", StringComparison.Ordinal))
-                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(Encoding.UTF8.GetBytes("world")) });
+                return new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(Encoding.UTF8.GetBytes("world")) };
             if (req.Method == HttpMethod.Delete && req.RequestUri.AbsolutePath.EndsWith("/files/hello.txt", StringComparison.Ordinal))
-                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NoContent));
-            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound));
+                return new HttpResponseMessage(HttpStatusCode.NoContent);
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
         });
 
-        var profile = new SandboxProfileEntry("aca-py", Egress: "allow_all");
+        var profile = new SandboxProfileEntry("aca-py", Egress: "allow_all", PersistUserToolchains: false,
+            Env: new Dictionary<string, string> { ["PY_MODE"] = "test" });
         var binding = new SandboxBindingEntry("aca_sandbox",
             Options: new Dictionary<string, string>
             {
@@ -1105,6 +1127,8 @@ public sealed class PortableSandboxTests
         Assert.Equal(0, res.ExitCode);
         Assert.Equal("42", res.Stdout);
         Assert.Equal(12, res.DurationMs);
+        Assert.NotNull(capturedCodeBody);
+        Assert.Contains("PY_MODE", capturedCodeBody);
 
         await acq.Sandbox.WriteFileTextAsync("hello.txt", "world");
         var files = await acq.Sandbox.ListFilesAsync(".");

@@ -294,12 +294,33 @@ public sealed class AzureAcaSandboxProvider : IAgentSandboxProvider
         return s.TrimEnd('/');
     }
 
-    internal string ResolveEffectiveWorkdir(SandboxProfileEntry profile)
+    internal SandboxProfileEntry ResolveEffectiveProfile(SandboxProfileEntry profile)
     {
         var raw = (profile.Workdir ?? "").Trim();
-        if (string.IsNullOrEmpty(raw) || string.Equals(raw, "/workspace", StringComparison.Ordinal))
-            return _defaultWorkdir;
-        return raw;
+        var effectiveWorkdir = (string.IsNullOrEmpty(raw) || string.Equals(raw, "/workspace", StringComparison.Ordinal))
+            ? _defaultWorkdir
+            : raw;
+        if (string.Equals(profile.Workdir, effectiveWorkdir, StringComparison.Ordinal))
+            return profile;
+
+        IReadOnlyList<SandboxSeedFileEntry>? remappedSeeds = profile.SeedFiles;
+        if (profile.SeedFiles is { Count: > 0 } && (string.IsNullOrEmpty(raw) || string.Equals(raw, "/workspace", StringComparison.Ordinal)))
+        {
+            var list = new List<SandboxSeedFileEntry>(profile.SeedFiles.Count);
+            foreach (var sf in profile.SeedFiles)
+            {
+                var dest = (sf.DestinationPath ?? "").Replace('\\', '/').Trim();
+                if (string.Equals(dest, "/workspace", StringComparison.Ordinal))
+                    list.Add(sf with { DestinationPath = effectiveWorkdir });
+                else if (dest.StartsWith("/workspace/", StringComparison.Ordinal))
+                    list.Add(sf with { DestinationPath = $"{effectiveWorkdir}/{dest["/workspace/".Length..]}" });
+                else
+                    list.Add(sf);
+            }
+            remappedSeeds = list;
+        }
+
+        return profile with { Workdir = effectiveWorkdir, SeedFiles = remappedSeeds };
     }
 
     public async Task<SandboxAcquireResult> AcquireAsync(string agentName, string threadKey, SandboxProfileEntry profile, CancellationToken ct = default)
@@ -316,10 +337,7 @@ public sealed class AzureAcaSandboxProvider : IAgentSandboxProvider
             ? existing.MigrationCount + 1
             : existing?.MigrationCount ?? 0;
 
-        var effectiveWorkdir = ResolveEffectiveWorkdir(profile);
-        var effectiveProfile = string.Equals(profile.Workdir, effectiveWorkdir, StringComparison.Ordinal)
-            ? profile
-            : profile with { Workdir = effectiveWorkdir };
+        var effectiveProfile = ResolveEffectiveProfile(profile);
 
         var readOnlySet = CloudSandboxHelpers.LoadReadOnlyPaths(existing);
         var hooks = _ctx.AttachRuntimeHooks?.Invoke(effectiveProfile, agentName, threadKey);
@@ -841,16 +859,43 @@ public sealed class AzureAcaSandboxProvider : IAgentSandboxProvider
         return true;
     }
 
+    internal async Task<List<SandboxFileEntry>> ListAllRegularFilesRecursiveAsync(string sandboxId, HashSet<string> readOnlySet, CancellationToken ct)
+    {
+        var files = new List<SandboxFileEntry>();
+        var queue = new Queue<string>();
+        var visited = new HashSet<string>(StringComparer.Ordinal) { "." };
+        queue.Enqueue(".");
+
+        while (queue.Count > 0)
+        {
+            var dir = queue.Dequeue();
+            var listUrl = BuildUrl(BuildListPathAndQuery(sandboxId, dir));
+            using var listResp = await SendAuthenticatedAsync(() => new HttpRequestMessage(HttpMethod.Get, listUrl), ct).ConfigureAwait(false);
+            listResp.EnsureSuccessStatusCode();
+            using var doc = JsonDocument.Parse(await listResp.Content.ReadAsStringAsync(ct).ConfigureAwait(false));
+            var entries = ParseFileListResponse(doc.RootElement, dir, _isV2025OrNewerApi, readOnlySet);
+            foreach (var entry in entries)
+            {
+                if (string.IsNullOrWhiteSpace(entry.Path)) continue;
+                if (entry.IsDirectory)
+                {
+                    if (_isV2025OrNewerApi && visited.Add(entry.Path))
+                        queue.Enqueue(entry.Path);
+                }
+                else
+                {
+                    files.Add(entry);
+                }
+            }
+        }
+        return files;
+    }
+
     internal async Task PurgeRemoteAcaSessionFilesAsync(string sandboxId, CancellationToken ct)
     {
-        var listUrl = BuildUrl(BuildListPathAndQuery(sandboxId, "."));
-        using var listResp = await SendAuthenticatedAsync(() => new HttpRequestMessage(HttpMethod.Get, listUrl), ct).ConfigureAwait(false);
-        listResp.EnsureSuccessStatusCode();
-        using var doc = JsonDocument.Parse(await listResp.Content.ReadAsStringAsync(ct).ConfigureAwait(false));
-        var entries = ParseFileListResponse(doc.RootElement, ".", _isV2025OrNewerApi, new HashSet<string>(StringComparer.Ordinal));
-        foreach (var entry in entries)
+        var files = await ListAllRegularFilesRecursiveAsync(sandboxId, new HashSet<string>(StringComparer.Ordinal), ct).ConfigureAwait(false);
+        foreach (var entry in files)
         {
-            if (entry.IsDirectory || string.IsNullOrWhiteSpace(entry.Path)) continue;
             var delUrl = BuildUrl(BuildDeletePathAndQuery(sandboxId, entry.Path));
             using var delResp = await SendAuthenticatedAsync(() => new HttpRequestMessage(HttpMethod.Delete, delUrl), ct).ConfigureAwait(false);
             if (!delResp.IsSuccessStatusCode && delResp.StatusCode != System.Net.HttpStatusCode.NotFound)
@@ -921,11 +966,11 @@ public sealed class AzureAcaSandboxProvider : IAgentSandboxProvider
                 if (!string.IsNullOrWhiteSpace(request.WorkingDirectory))
                 {
                     var (execDir, _) = SandboxConventions.ResolveJailedPosixPath(Workdir, request.WorkingDirectory);
-                    sb.Append("cd ").Append(CloudSandboxHelpers.ShellQuote(execDir)).Append(" && ");
+                    sb.Append("cd ").Append(CloudSandboxHelpers.ShellQuote(execDir)).Append(" || exit $?; ");
                 }
                 else if (!string.Equals(Workdir, DefaultSessionWorkdir, StringComparison.Ordinal))
                 {
-                    sb.Append("cd ").Append(CloudSandboxHelpers.ShellQuote(Workdir)).Append(" && ");
+                    sb.Append("cd ").Append(CloudSandboxHelpers.ShellQuote(Workdir)).Append(" || exit $?; ");
                 }
 
                 foreach (var (ek, ev) in mergedEnv)
@@ -938,23 +983,36 @@ public sealed class AzureAcaSandboxProvider : IAgentSandboxProvider
                 url = provider.BuildUrl($"/executions?identifier={Uri.EscapeDataString(SandboxId)}");
                 payloadJson = JsonSerializer.Serialize(new { shellCommand = sb.ToString() });
             }
-            else if (provider._isV2025OrNewerApi)
-            {
-                url = provider.BuildUrl($"/executions?identifier={Uri.EscapeDataString(SandboxId)}");
-                payloadJson = JsonSerializer.Serialize(new
-                {
-                    codeInputType = "inline",
-                    executionType = "synchronous",
-                    code = request.Command
-                });
-            }
             else
             {
-                url = provider.BuildUrl($"/code/execute?identifier={Uri.EscapeDataString(SandboxId)}");
-                payloadJson = JsonSerializer.Serialize(new
+                var codePrelude = new StringBuilder();
+                if (mergedEnv.Count > 0)
+                    codePrelude.Append("import os as _aorg_os; _aorg_os.environ.update(").Append(JsonSerializer.Serialize(mergedEnv)).Append(")\n");
+                if (!string.IsNullOrWhiteSpace(request.WorkingDirectory))
                 {
-                    properties = new { codeInputType = "inline", executionType = "synchronous", code = request.Command }
-                });
+                    var (execDir, _) = SandboxConventions.ResolveJailedPosixPath(Workdir, request.WorkingDirectory);
+                    codePrelude.Append("import os as _aorg_os; _aorg_os.chdir(").Append(JsonSerializer.Serialize(execDir)).Append(")\n");
+                }
+                var fullCode = codePrelude.Length > 0 ? codePrelude.Append(request.Command).ToString() : request.Command;
+
+                if (provider._isV2025OrNewerApi)
+                {
+                    url = provider.BuildUrl($"/executions?identifier={Uri.EscapeDataString(SandboxId)}");
+                    payloadJson = JsonSerializer.Serialize(new
+                    {
+                        codeInputType = "inline",
+                        executionType = "synchronous",
+                        code = fullCode
+                    });
+                }
+                else
+                {
+                    url = provider.BuildUrl($"/code/execute?identifier={Uri.EscapeDataString(SandboxId)}");
+                    payloadJson = JsonSerializer.Serialize(new
+                    {
+                        properties = new { codeInputType = "inline", executionType = "synchronous", code = fullCode }
+                    });
+                }
             }
 
             using var resp = await provider.SendAuthenticatedAsync(() => new HttpRequestMessage(HttpMethod.Post, url)
@@ -1050,7 +1108,7 @@ public sealed class AzureAcaSandboxProvider : IAgentSandboxProvider
 
         public async Task<byte[]> ExportWorkspaceTarGzAsync(CancellationToken ct = default)
         {
-            var entries = await ListFilesAsync(".", ct).ConfigureAwait(false);
+            var entries = await provider.ListAllRegularFilesRecursiveAsync(SandboxId, readOnlySet, ct).ConfigureAwait(false);
             using var ms = new MemoryStream();
             await using (var gz = new GZipStream(ms, CompressionLevel.Fastest, leaveOpen: true))
             await using (var writer = new TarWriter(gz, TarEntryFormat.Pax, leaveOpen: true))

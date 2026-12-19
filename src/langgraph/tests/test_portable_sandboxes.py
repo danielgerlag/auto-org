@@ -698,8 +698,10 @@ def test_aca_sandbox_shell_python_files_and_entra_auth_refresh(tmp_path: Path) -
             if "/files?" in self.path:
                 if "api-version=2024-02-02-preview" in self.path:
                     self._send_json(200, {"value": [{"properties": {"filename": "hello.txt", "size": 10}}]})
-                else:
+                elif "path=sub" in self.path:
                     self._send_json(200, {"value": [{"name": "a.txt", "type": "File", "sizeInBytes": 10, "lastModifiedAt": "2026-01-01T00:00:00Z"}]})
+                else:
+                    self._send_json(200, {"value": [{"name": "sub", "type": "Directory", "lastModifiedAt": "2026-01-01T00:00:00Z"}]})
                 return
             self._send_json(404, {})
 
@@ -738,7 +740,7 @@ def test_aca_sandbox_shell_python_files_and_entra_auth_refresh(tmp_path: Path) -
 
             r1 = sbx.exec("echo hi", working_directory="sub")
             assert r1.exit_code == 0 and r1.duration_ms == 6
-            assert "cd /mnt/data/sub && export MY_ENV=abc; echo hi" in r1.stdout
+            assert "cd /mnt/data/sub || exit $?; export MY_ENV=abc; echo hi" in r1.stdout
             assert tok_calls["n"] == 1
             assert tok_calls["scope"] == "https://dynamicsessions.io/.default"
             assert tok_calls["cid"] == "mi-py-123"
@@ -752,7 +754,9 @@ def test_aca_sandbox_shell_python_files_and_entra_auth_refresh(tmp_path: Path) -
             entries = sbx.list_files("sub")
             assert len(entries) == 1 and entries[0].path == "sub/a.txt" and entries[0].size_bytes == 10
             assert sbx.read_file_text("sub/a.txt") == "file-bytes"
+            assert len(sbx.export_workspace_tar_gz()) > 0
             assert sbx.delete_file("sub/a.txt") is True
+            sbx.destroy(purge_workspace=True)
 
             assert any(m == "POST" and "/executions?" in p and "api-version=2025-02-02-preview" in p and a == "Bearer entra-tok-1" and not has_key for m, p, a, has_key, _ in seen_requests)
             assert any(m == "POST" and "/executions?" in p and a == "Bearer entra-tok-2" and not has_key for m, p, a, has_key, _ in seen_requests)

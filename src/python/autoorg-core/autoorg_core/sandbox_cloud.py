@@ -947,7 +947,7 @@ class AcaOrRemoteSandbox(_BaseRemoteSandbox):
     def export_workspace_tar_gz(self) -> bytes:
         if self.backend != "aca_sandbox":
             return super().export_workspace_tar_gz()
-        entries = self.list_files(".")
+        entries = self._provider._list_aca_regular_files_recursive(self.sandbox_id, self._readonly)
         buf = io.BytesIO()
         with tarfile.open(fileobj=buf, mode="w:gz") as tf:
             for e in entries:
@@ -968,21 +968,29 @@ class AcaOrRemoteSandbox(_BaseRemoteSandbox):
                 parts: list[str] = []
                 if working_directory:
                     exec_dir = resolve_jailed_posix_path(self.workdir, working_directory)[0]
-                    parts.append(f"cd {shlex.quote(exec_dir)} && ")
+                    parts.append(f"cd {shlex.quote(exec_dir)} || exit $?; ")
                 elif self.workdir != _ACA_DEFAULT_WORKDIR:
-                    parts.append(f"cd {shlex.quote(self.workdir)} && ")
+                    parts.append(f"cd {shlex.quote(self.workdir)} || exit $?; ")
                 for ek, ev in merged_env.items():
                     if ek and ek.isidentifier():
                         parts.append(f"export {ek}={shlex.quote(str(ev))}; ")
                 parts.append(command)
                 url = self._aca_url(f"/executions?identifier={quote(self.sandbox_id, safe='')}")
                 r = self._provider._aca_json("POST", url, {"shellCommand": "".join(parts)})
-            elif self._provider._aca_is_v2025:
-                url = self._aca_url(f"/executions?identifier={quote(self.sandbox_id, safe='')}")
-                r = self._provider._aca_json("POST", url, {"codeInputType": "inline", "executionType": "synchronous", "code": command})
             else:
-                url = self._aca_url(f"/code/execute?identifier={quote(self.sandbox_id, safe='')}")
-                r = self._provider._aca_json("POST", url, {"properties": {"codeInputType": "inline", "executionType": "synchronous", "code": command}})
+                prelude_lines: list[str] = []
+                if merged_env:
+                    prelude_lines.append(f"import os as _aorg_os; _aorg_os.environ.update({json.dumps(merged_env)})")
+                if working_directory:
+                    exec_dir = resolve_jailed_posix_path(self.workdir, working_directory)[0]
+                    prelude_lines.append(f"import os as _aorg_os; _aorg_os.chdir({json.dumps(exec_dir)})")
+                full_code = ("\n".join(prelude_lines) + "\n" + command) if prelude_lines else command
+                if self._provider._aca_is_v2025:
+                    url = self._aca_url(f"/executions?identifier={quote(self.sandbox_id, safe='')}")
+                    r = self._provider._aca_json("POST", url, {"codeInputType": "inline", "executionType": "synchronous", "code": full_code})
+                else:
+                    url = self._aca_url(f"/code/execute?identifier={quote(self.sandbox_id, safe='')}")
+                    r = self._provider._aca_json("POST", url, {"properties": {"codeInputType": "inline", "executionType": "synchronous", "code": full_code}})
             return _parse_aca_exec_response(r, int((time.monotonic() - t0) * 1000))
         hdrs = self._provider._headers()
         exec_dir = resolve_jailed_posix_path(self.workdir, working_directory)[0] if working_directory else self.workdir
@@ -1151,6 +1159,26 @@ class CloudSandboxProvider:
             return self._aca_default_workdir
         return raw
 
+    def _normalize_aca_profile(self, profile_cfg: dict[str, Any]) -> dict[str, Any]:
+        raw = str(profile_cfg.get("workdir") or "").strip()
+        effective_workdir = self._resolve_aca_workdir(profile_cfg)
+        normalized = {**profile_cfg, "workdir": effective_workdir}
+        if (not raw or raw == "/workspace") and profile_cfg.get("seed_files"):
+            remapped = []
+            for sf in profile_cfg.get("seed_files") or []:
+                if not isinstance(sf, dict):
+                    remapped.append(sf)
+                    continue
+                dest = str(sf.get("dest") or "/workspace").replace("\\", "/").strip()
+                if dest == "/workspace":
+                    remapped.append({**sf, "dest": effective_workdir})
+                elif dest.startswith("/workspace/"):
+                    remapped.append({**sf, "dest": f"{effective_workdir}/{dest[len('/workspace/'):]}"})
+                else:
+                    remapped.append(sf)
+            normalized["seed_files"] = remapped
+        return normalized
+
     def _build_aca_list_path(self, sandbox_id: str, rel: str) -> str:
         id_esc = quote(sandbox_id, safe="")
         if self._aca_is_v2025 and rel != ".":
@@ -1241,7 +1269,30 @@ class CloudSandboxProvider:
             except Exception as exc:
                 errors.append(f"ServicePrincipal: {exc}")
 
-        # 4. Azure VM IMDS
+        # 4. Azure Workload Identity (AZURE_FEDERATED_TOKEN_FILE + AZURE_TENANT_ID + AZURE_CLIENT_ID)
+        fed_file = os.environ.get("AZURE_FEDERATED_TOKEN_FILE", "").strip()
+        if fed_file and tenant_id and client_id and os.path.isfile(fed_file):
+            try:
+                assertion = Path(fed_file).read_text(encoding="utf-8").strip()
+                form = urlencode({
+                    "grant_type": "client_credentials",
+                    "client_id": client_id,
+                    "client_assertion_type": "urn:ietf:params:oauth:client-assertion-type:jwt-bearer",
+                    "client_assertion": assertion,
+                    "scope": self._aca_auth_scope,
+                }).encode("utf-8")
+                req = Request(
+                    f"{authority}/{quote(tenant_id, safe='')}/oauth2/v2.0/token",
+                    data=form,
+                    headers={"Content-Type": "application/x-www-form-urlencoded"},
+                    method="POST",
+                )
+                with urlopen(req, timeout=15) as resp:
+                    return _parse_oauth_token_response(json.loads(resp.read().decode("utf-8")))
+            except Exception as exc:
+                errors.append(f"WorkloadIdentity: {exc}")
+
+        # 5. Azure VM IMDS
         try:
             imds_url = f"http://169.254.169.254/metadata/identity/oauth2/token?api-version=2018-02-01&resource={quote(resource, safe='')}"
             if self._aca_mi_client_id:
@@ -1329,15 +1380,29 @@ class CloudSandboxProvider:
         ).decode("utf-8")
         return json.loads(raw) if raw.strip() else {}
 
+    def _list_aca_regular_files_recursive(self, sandbox_id: str, readonly_set: set[str]) -> list[SandboxFileEntry]:
+        files: list[SandboxFileEntry] = []
+        queue: deque[str] = deque(["."])
+        visited: set[str] = {"."}
+        while queue:
+            cur_dir = queue.popleft()
+            list_path = self._build_aca_list_path(sandbox_id, cur_dir)
+            sep = "&" if "?" in list_path else "?"
+            list_url = f"{self._endpoint.rstrip('/')}{list_path}{sep}api-version={quote(self._api_version, safe='')}"
+            data = self._aca_json("GET", list_url)
+            for entry in _parse_aca_file_list(data, cur_dir, self._aca_is_v2025, readonly_set):
+                if not entry.path:
+                    continue
+                if entry.is_directory:
+                    if self._aca_is_v2025 and entry.path not in visited:
+                        visited.add(entry.path)
+                        queue.append(entry.path)
+                else:
+                    files.append(entry)
+        return files
+
     def _purge_aca_session_files(self, sandbox_id: str) -> None:
-        list_path = self._build_aca_list_path(sandbox_id, ".")
-        sep = "&" if "?" in list_path else "?"
-        list_url = f"{self._endpoint.rstrip('/')}{list_path}{sep}api-version={quote(self._api_version, safe='')}"
-        data = self._aca_json("GET", list_url)
-        entries = _parse_aca_file_list(data, ".", self._aca_is_v2025, set())
-        for entry in entries:
-            if entry.is_directory or not entry.path:
-                continue
+        for entry in self._list_aca_regular_files_recursive(sandbox_id, set()):
             del_path = self._build_aca_delete_path(sandbox_id, entry.path)
             del_sep = "&" if "?" in del_path else "?"
             del_url = f"{self._endpoint.rstrip('/')}{del_path}{del_sep}api-version={quote(self._api_version, safe='')}"
@@ -1348,6 +1413,8 @@ class CloudSandboxProvider:
                     raise SandboxError("PROVIDER_ERROR", f"Failed to purge ACA session file '{entry.path}' (HTTP {err.code}).") from err
 
     def acquire(self, agent_name: str, thread_key: str, profile_name: str, profile_cfg: dict[str, Any]) -> tuple[Any, SandboxLeaseRef, bool, bool]:
+        if self.backend_name == "aca_sandbox":
+            profile_cfg = self._normalize_aca_profile(profile_cfg)
         _validate_cloud_egress(self.backend_name, self._cfg, profile_cfg)
         existing = self._lease_store.load(agent_name, thread_key)
         now = utc_now_iso()
