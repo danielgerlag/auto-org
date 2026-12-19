@@ -179,31 +179,148 @@ internal static class CloudSandboxHelpers
 }
 
 /// <summary>
+/// Token acquisition callback for <see cref="AzureAcaSandboxProvider"/> (returns a Bearer token and its UTC expiration).
+/// </summary>
+public delegate Task<(string AccessToken, DateTimeOffset ExpiresOnUtc)> AcaTokenAcquirer(
+    string scope,
+    string? managedIdentityClientId,
+    CancellationToken ct);
+
+/// <summary>
 /// Azure Container Apps Sandboxes (`Microsoft.App/SandboxGroups`) &amp; Dynamic Sessions provider (`backend = "aca_sandbox"`).
+/// Supports live ACA Dynamic Sessions `Shell` (`2025-02-02-preview`, `POST /executions`) and `PythonLTS`/code
+/// (`2024-02-02-preview`, `POST /code/execute`) pools, Entra ID / Managed Identity Bearer auth for
+/// `https://dynamicsessions.io/.default`, and version-aware file operations under `/mnt/data`.
 /// </summary>
 public sealed class AzureAcaSandboxProvider : IAgentSandboxProvider
 {
+    public const string DefaultAuthScope = "https://dynamicsessions.io/.default";
+    public const string DefaultShellApiVersion = "2025-02-02-preview";
+    public const string DefaultCodeApiVersion = "2024-02-02-preview";
+    public const string DefaultSessionWorkdir = "/mnt/data";
+
+    private static readonly TimeSpan TokenRefreshBuffer = TimeSpan.FromMinutes(5);
+    private static volatile AcaTokenAcquirer? s_defaultTokenAcquirer;
+
     private readonly SandboxProviderContext _ctx;
     private readonly string _endpoint;
     private readonly string? _apiKey;
+    private readonly string _poolType;
+    private readonly bool _isCodePool;
     private readonly string _apiVersion;
-    private readonly HttpClient _http = new() { Timeout = TimeSpan.FromSeconds(120) };
+    private readonly bool _isV2025OrNewerApi;
+    private readonly string _authScope;
+    private readonly string? _managedIdentityClientId;
+    private readonly string _defaultWorkdir;
+    private readonly HttpClient _http;
+    private readonly AcaTokenAcquirer? _tokenAcquirer;
+    private readonly bool _useDefaultTokenAcquirer;
+    private readonly Func<string, string?> _getEnv;
+    private readonly SemaphoreSlim _tokenLock = new(1, 1);
+    private string? _cachedAccessToken;
+    private DateTimeOffset _cachedTokenExpiry = DateTimeOffset.MinValue;
     private readonly ConcurrentDictionary<string, AcaSandbox> _active = new(StringComparer.Ordinal);
     private readonly ConcurrentQueue<SandboxAuditEvent> _audit = new();
 
     public string BackendName => "aca_sandbox";
     public string BackendDescription => $"aca_sandbox ({_endpoint})";
+    internal string ApiVersion => _apiVersion;
+    internal bool IsCodePool => _isCodePool;
+    internal bool IsV2025OrNewerApi => _isV2025OrNewerApi;
+
+    /// <summary>
+    /// Registers a process-wide Entra ID token acquirer (e.g. backed by <c>Azure.Identity.DefaultAzureCredential</c>
+    /// from <c>AutoOrg.Runtime.Foundry</c>) while keeping <c>AutoOrg.Runtime</c> zero-dependency.
+    /// </summary>
+    public static void RegisterDefaultTokenAcquirer(AcaTokenAcquirer acquirer)
+        => s_defaultTokenAcquirer = acquirer;
 
     public AzureAcaSandboxProvider(SandboxProviderContext ctx)
+        : this(ctx, httpHandler: null, tokenAcquirer: null, getEnv: null)
+    {
+    }
+
+    internal AzureAcaSandboxProvider(
+        SandboxProviderContext ctx,
+        HttpMessageHandler? httpHandler,
+        AcaTokenAcquirer? tokenAcquirer = null,
+        Func<string, string?>? getEnv = null,
+        bool useDefaultTokenAcquirer = true)
     {
         _ctx = ctx;
+        _getEnv = getEnv ?? Environment.GetEnvironmentVariable;
+        _tokenAcquirer = tokenAcquirer;
+        _useDefaultTokenAcquirer = useDefaultTokenAcquirer;
+        _http = httpHandler is not null
+            ? new HttpClient(httpHandler, disposeHandler: true) { Timeout = TimeSpan.FromSeconds(120) }
+            : new HttpClient { Timeout = TimeSpan.FromSeconds(120) };
+
         var opts = ctx.Binding.Options;
         _endpoint = (opts?.GetValueOrDefault("pool_management_endpoint")
                      ?? opts?.GetValueOrDefault("endpoint")
-                     ?? Environment.GetEnvironmentVariable("AZURE_ACA_SANDBOX_ENDPOINT")
+                     ?? _getEnv("AZURE_ACA_SANDBOX_ENDPOINT")
                      ?? "").TrimEnd('/');
-        _apiKey = opts?.GetValueOrDefault("api_key") ?? Environment.GetEnvironmentVariable("AZURE_ACA_SANDBOX_KEY");
-        _apiVersion = opts?.GetValueOrDefault("api_version") ?? "2024-02-02-preview";
+        _apiKey = FirstNonEmpty(opts?.GetValueOrDefault("api_key"), _getEnv("AZURE_ACA_SANDBOX_KEY"));
+        _poolType = (FirstNonEmpty(opts?.GetValueOrDefault("pool_type"), opts?.GetValueOrDefault("container_type")) ?? "shell")
+            .Trim()
+            .ToLowerInvariant();
+        _isCodePool = _poolType is "python" or "pythonlts" or "code" or "codeinterpreter" or "code_interpreter";
+        _apiVersion = FirstNonEmpty(opts?.GetValueOrDefault("api_version"))
+            ?? (_isCodePool ? DefaultCodeApiVersion : DefaultShellApiVersion);
+        _isV2025OrNewerApi = IsApiVersionAtLeast2025(_apiVersion);
+        _authScope = FirstNonEmpty(opts?.GetValueOrDefault("auth_scope")) ?? DefaultAuthScope;
+        _managedIdentityClientId = FirstNonEmpty(opts?.GetValueOrDefault("managed_identity_client_id"), _getEnv("AZURE_CLIENT_ID"));
+        _defaultWorkdir = FirstNonEmpty(opts?.GetValueOrDefault("workdir")) ?? DefaultSessionWorkdir;
+    }
+
+    private static string? FirstNonEmpty(params string?[] values)
+    {
+        foreach (var v in values)
+            if (!string.IsNullOrWhiteSpace(v))
+                return v.Trim();
+        return null;
+    }
+
+    internal static bool IsApiVersionAtLeast2025(string apiVersion)
+        => apiVersion.Length >= 4
+           && int.TryParse(apiVersion.AsSpan(0, 4), NumberStyles.Integer, CultureInfo.InvariantCulture, out var year)
+           && year >= 2025;
+
+    private static string ScopeToResource(string scope)
+    {
+        var s = scope.Trim();
+        if (s.EndsWith("/.default", StringComparison.OrdinalIgnoreCase))
+            return s[..^"/.default".Length];
+        return s.TrimEnd('/');
+    }
+
+    internal SandboxProfileEntry ResolveEffectiveProfile(SandboxProfileEntry profile)
+    {
+        var raw = (profile.Workdir ?? "").Trim();
+        var effectiveWorkdir = (string.IsNullOrEmpty(raw) || string.Equals(raw, "/workspace", StringComparison.Ordinal))
+            ? _defaultWorkdir
+            : raw;
+        if (string.Equals(profile.Workdir, effectiveWorkdir, StringComparison.Ordinal))
+            return profile;
+
+        IReadOnlyList<SandboxSeedFileEntry>? remappedSeeds = profile.SeedFiles;
+        if (profile.SeedFiles is { Count: > 0 } && (string.IsNullOrEmpty(raw) || string.Equals(raw, "/workspace", StringComparison.Ordinal)))
+        {
+            var list = new List<SandboxSeedFileEntry>(profile.SeedFiles.Count);
+            foreach (var sf in profile.SeedFiles)
+            {
+                var dest = (sf.DestinationPath ?? "").Replace('\\', '/').Trim();
+                if (string.Equals(dest, "/workspace", StringComparison.Ordinal))
+                    list.Add(sf with { DestinationPath = effectiveWorkdir });
+                else if (dest.StartsWith("/workspace/", StringComparison.Ordinal))
+                    list.Add(sf with { DestinationPath = $"{effectiveWorkdir}/{dest["/workspace/".Length..]}" });
+                else
+                    list.Add(sf);
+            }
+            remappedSeeds = list;
+        }
+
+        return profile with { Workdir = effectiveWorkdir, SeedFiles = remappedSeeds };
     }
 
     public async Task<SandboxAcquireResult> AcquireAsync(string agentName, string threadKey, SandboxProfileEntry profile, CancellationToken ct = default)
@@ -220,17 +337,25 @@ public sealed class AzureAcaSandboxProvider : IAgentSandboxProvider
             ? existing.MigrationCount + 1
             : existing?.MigrationCount ?? 0;
 
+        var effectiveProfile = ResolveEffectiveProfile(profile);
+
         var readOnlySet = CloudSandboxHelpers.LoadReadOnlyPaths(existing);
-        var hooks = _ctx.AttachRuntimeHooks?.Invoke(profile, agentName, threadKey);
+        var hooks = _ctx.AttachRuntimeHooks?.Invoke(effectiveProfile, agentName, threadKey);
         try
         {
-            var meta = new Dictionary<string, string> { ["endpoint"] = _endpoint, ["identifier"] = sandboxId };
+            var meta = new Dictionary<string, string>
+            {
+                ["endpoint"] = _endpoint,
+                ["identifier"] = sandboxId,
+                ["poolType"] = _poolType,
+                ["apiVersion"] = _apiVersion
+            };
             var lease = new SandboxLeaseRef(
                 SchemaVersion: 1,
                 AgentName: agentName,
                 ThreadKey: threadKey,
-                ProfileName: profile.Name,
-                ProfileHash: SandboxConventions.ComputeProfileHash(profile, _ctx.BaseDirectory),
+                ProfileName: effectiveProfile.Name,
+                ProfileHash: SandboxConventions.ComputeProfileHash(effectiveProfile, _ctx.BaseDirectory),
                 Backend: BackendName,
                 SandboxId: sandboxId,
                 HostNode: _ctx.HostNodeId,
@@ -243,10 +368,10 @@ public sealed class AzureAcaSandboxProvider : IAgentSandboxProvider
                 LastActiveUtc: now,
                 Metadata: meta);
 
-            var sbx = new AcaSandbox(this, _ctx, profile, readOnlySet, lease, hooks);
-            if (created && profile.SeedFiles is { Count: > 0 })
+            var sbx = new AcaSandbox(this, _ctx, effectiveProfile, readOnlySet, lease, hooks);
+            if (created && effectiveProfile.SeedFiles is { Count: > 0 })
             {
-                await CloudSandboxHelpers.ApplySeedFilesAsync(sbx, _ctx, profile, readOnlySet, ct).ConfigureAwait(false);
+                await CloudSandboxHelpers.ApplySeedFilesAsync(sbx, _ctx, effectiveProfile, readOnlySet, ct).ConfigureAwait(false);
                 if (readOnlySet.Count > 0)
                 {
                     meta["readonlyPaths"] = JsonSerializer.Serialize(readOnlySet.OrderBy(x => x, StringComparer.Ordinal));
@@ -256,7 +381,7 @@ public sealed class AzureAcaSandboxProvider : IAgentSandboxProvider
 
             await _ctx.LeaseStore.SaveAsync(lease, ct).ConfigureAwait(false);
             _active.AddOrUpdate($"{agentName}::{threadKey}", sbx, (_, prev) => { prev.RevokeHooks(); return sbx; });
-            RecordAudit("lifecycle", agentName, threadKey, $"Acquired ACA Sandbox '{sandboxId}' on {_endpoint}.");
+            RecordAudit("lifecycle", agentName, threadKey, $"Acquired ACA Sandbox '{sandboxId}' on {_endpoint} (pool={_poolType}, api={_apiVersion}).");
             return new SandboxAcquireResult(sbx, lease, created, false);
         }
         catch
@@ -274,36 +399,507 @@ public sealed class AzureAcaSandboxProvider : IAgentSandboxProvider
         _ctx.OnAuditEvent?.Invoke(ev);
     }
 
-    internal HttpRequestMessage CreateRequest(HttpMethod method, string pathAndQuery)
+    internal string BuildUrl(string pathAndQuery)
     {
         var sep = pathAndQuery.Contains('?') ? "&" : "?";
-        var req = new HttpRequestMessage(method, $"{_endpoint}{pathAndQuery}{sep}api-version={Uri.EscapeDataString(_apiVersion)}");
+        return $"{_endpoint}{pathAndQuery}{sep}api-version={Uri.EscapeDataString(_apiVersion)}";
+    }
+
+    internal async Task<string> GetBearerTokenAsync(bool forceRefresh, CancellationToken ct)
+    {
         if (!string.IsNullOrWhiteSpace(_apiKey))
+            return _apiKey;
+
+        if (!forceRefresh && _cachedAccessToken is { Length: > 0 } cached && DateTimeOffset.UtcNow < _cachedTokenExpiry - TokenRefreshBuffer)
+            return cached;
+
+        await _tokenLock.WaitAsync(ct).ConfigureAwait(false);
+        try
         {
-            req.Headers.TryAddWithoutValidation("x-ms-apikey", _apiKey);
-            req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _apiKey);
+            if (!forceRefresh && _cachedAccessToken is { Length: > 0 } again && DateTimeOffset.UtcNow < _cachedTokenExpiry - TokenRefreshBuffer)
+                return again;
+
+            if (forceRefresh)
+            {
+                _cachedAccessToken = null;
+                _cachedTokenExpiry = DateTimeOffset.MinValue;
+            }
+
+            var acquirer = _tokenAcquirer ?? (_useDefaultTokenAcquirer ? s_defaultTokenAcquirer : null);
+            var (token, expiresOn) = acquirer is not null
+                ? await acquirer(_authScope, _managedIdentityClientId, ct).ConfigureAwait(false)
+                : await AcquireEntraTokenBuiltInAsync(ct).ConfigureAwait(false);
+
+            if (string.IsNullOrWhiteSpace(token))
+                throw new SandboxException(SandboxErrorCode.ProviderError, $"Entra ID token acquirer returned an empty access token for scope '{_authScope}'.");
+
+            _cachedAccessToken = token;
+            _cachedTokenExpiry = expiresOn;
+            return token;
         }
-        return req;
+        finally
+        {
+            _tokenLock.Release();
+        }
+    }
+
+    private async Task<(string AccessToken, DateTimeOffset ExpiresOnUtc)> AcquireEntraTokenBuiltInAsync(CancellationToken ct)
+    {
+        var resource = ScopeToResource(_authScope);
+        var errors = new List<string>();
+
+        // 1. Azure Container Apps / App Service Managed Identity (IDENTITY_ENDPOINT + IDENTITY_HEADER)
+        var identityEndpoint = _getEnv("IDENTITY_ENDPOINT");
+        var identityHeader = _getEnv("IDENTITY_HEADER");
+        if (!string.IsNullOrWhiteSpace(identityEndpoint) && !string.IsNullOrWhiteSpace(identityHeader))
+        {
+            try
+            {
+                var sep = identityEndpoint.Contains('?') ? "&" : "?";
+                var url = $"{identityEndpoint}{sep}api-version=2019-08-01&resource={Uri.EscapeDataString(resource)}";
+                if (!string.IsNullOrWhiteSpace(_managedIdentityClientId))
+                    url += $"&client_id={Uri.EscapeDataString(_managedIdentityClientId)}";
+                using var req = new HttpRequestMessage(HttpMethod.Get, url);
+                req.Headers.TryAddWithoutValidation("X-IDENTITY-HEADER", identityHeader);
+                using var resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
+                resp.EnsureSuccessStatusCode();
+                return ParseOAuthTokenResponse(await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false));
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                errors.Add($"IDENTITY_ENDPOINT: {ex.Message}");
+            }
+        }
+
+        // 2. Service Principal (AZURE_TENANT_ID + AZURE_CLIENT_ID + AZURE_CLIENT_SECRET)
+        var tenantId = _getEnv("AZURE_TENANT_ID");
+        var clientId = _getEnv("AZURE_CLIENT_ID");
+        var clientSecret = _getEnv("AZURE_CLIENT_SECRET");
+        var authority = (_getEnv("AZURE_AUTHORITY_HOST") ?? "https://login.microsoftonline.com").TrimEnd('/');
+        if (!string.IsNullOrWhiteSpace(tenantId) && !string.IsNullOrWhiteSpace(clientId) && !string.IsNullOrWhiteSpace(clientSecret))
+        {
+            try
+            {
+                using var req = new HttpRequestMessage(HttpMethod.Post, $"{authority}/{Uri.EscapeDataString(tenantId)}/oauth2/v2.0/token")
+                {
+                    Content = new FormUrlEncodedContent(new Dictionary<string, string>
+                    {
+                        ["grant_type"] = "client_credentials",
+                        ["client_id"] = clientId,
+                        ["client_secret"] = clientSecret,
+                        ["scope"] = _authScope
+                    })
+                };
+                using var resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
+                resp.EnsureSuccessStatusCode();
+                return ParseOAuthTokenResponse(await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false));
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                errors.Add($"ServicePrincipal: {ex.Message}");
+            }
+        }
+
+        // 3. Azure Workload Identity (AZURE_FEDERATED_TOKEN_FILE + AZURE_TENANT_ID + AZURE_CLIENT_ID)
+        var fedFile = _getEnv("AZURE_FEDERATED_TOKEN_FILE");
+        if (!string.IsNullOrWhiteSpace(fedFile) && !string.IsNullOrWhiteSpace(tenantId) && !string.IsNullOrWhiteSpace(clientId) && File.Exists(fedFile))
+        {
+            try
+            {
+                var assertion = (await File.ReadAllTextAsync(fedFile, ct).ConfigureAwait(false)).Trim();
+                using var req = new HttpRequestMessage(HttpMethod.Post, $"{authority}/{Uri.EscapeDataString(tenantId)}/oauth2/v2.0/token")
+                {
+                    Content = new FormUrlEncodedContent(new Dictionary<string, string>
+                    {
+                        ["grant_type"] = "client_credentials",
+                        ["client_id"] = clientId,
+                        ["client_assertion_type"] = "urn:ietf:params:oauth:client-assertion-type:jwt-bearer",
+                        ["client_assertion"] = assertion,
+                        ["scope"] = _authScope
+                    })
+                };
+                using var resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
+                resp.EnsureSuccessStatusCode();
+                return ParseOAuthTokenResponse(await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false));
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                errors.Add($"WorkloadIdentity: {ex.Message}");
+            }
+        }
+
+        // 4. Azure VM IMDS
+        try
+        {
+            var imdsUrl = $"http://169.254.169.254/metadata/identity/oauth2/token?api-version=2018-02-01&resource={Uri.EscapeDataString(resource)}";
+            if (!string.IsNullOrWhiteSpace(_managedIdentityClientId))
+                imdsUrl += $"&client_id={Uri.EscapeDataString(_managedIdentityClientId)}";
+            using var imdsCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            imdsCts.CancelAfter(TimeSpan.FromSeconds(2));
+            using var req = new HttpRequestMessage(HttpMethod.Get, imdsUrl);
+            req.Headers.TryAddWithoutValidation("Metadata", "true");
+            using var resp = await _http.SendAsync(req, imdsCts.Token).ConfigureAwait(false);
+            resp.EnsureSuccessStatusCode();
+            return ParseOAuthTokenResponse(await resp.Content.ReadAsStringAsync(imdsCts.Token).ConfigureAwait(false));
+        }
+        catch (Exception ex) when (!ct.IsCancellationRequested)
+        {
+            errors.Add($"IMDS: {ex.Message}");
+        }
+
+        // 5. Azure CLI local-dev fallback
+        try
+        {
+            var psi = new ProcessStartInfo
+            {
+                FileName = OperatingSystem.IsWindows() ? "az.cmd" : "az",
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false,
+                CreateNoWindow = true
+            };
+            psi.ArgumentList.Add("account");
+            psi.ArgumentList.Add("get-access-token");
+            psi.ArgumentList.Add("--resource");
+            psi.ArgumentList.Add(resource);
+            psi.ArgumentList.Add("--output");
+            psi.ArgumentList.Add("json");
+            using var proc = Process.Start(psi) ?? throw new InvalidOperationException("Failed to start 'az' CLI.");
+            using var cliCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            cliCts.CancelAfter(TimeSpan.FromSeconds(15));
+            var stdoutTask = proc.StandardOutput.ReadToEndAsync(cliCts.Token);
+            var stderrTask = proc.StandardError.ReadToEndAsync(cliCts.Token);
+            await proc.WaitForExitAsync(cliCts.Token).ConfigureAwait(false);
+            var stdout = await stdoutTask.ConfigureAwait(false);
+            var stderr = await stderrTask.ConfigureAwait(false);
+            if (proc.ExitCode == 0 && !string.IsNullOrWhiteSpace(stdout))
+                return ParseOAuthTokenResponse(stdout);
+            errors.Add($"az CLI (exit {proc.ExitCode}): {stderr.Trim()}");
+        }
+        catch (Exception ex) when (!ct.IsCancellationRequested)
+        {
+            errors.Add($"az CLI: {ex.Message}");
+        }
+
+        throw new SandboxException(
+            SandboxErrorCode.ProviderError,
+            $"Failed to acquire Entra ID token for ACA Dynamic Sessions scope '{_authScope}'. " +
+            "Configure Managed Identity, Service Principal env vars, Azure CLI ('az login'), register DefaultAzureCredential via FoundryModelDriver.Register(), or set [sandboxes].api_key / AZURE_ACA_SANDBOX_KEY. " +
+            $"Attempts: {string.Join("; ", errors)}");
+    }
+
+    internal static (string AccessToken, DateTimeOffset ExpiresOnUtc) ParseOAuthTokenResponse(string json)
+    {
+        using var doc = JsonDocument.Parse(json);
+        var root = doc.RootElement;
+        var token = (root.TryGetProperty("access_token", out var at) ? at.GetString() : null)
+                    ?? (root.TryGetProperty("accessToken", out var at2) ? at2.GetString() : null)
+                    ?? "";
+        if (string.IsNullOrWhiteSpace(token))
+            throw new InvalidOperationException("Token response did not contain 'access_token' or 'accessToken'.");
+
+        DateTimeOffset expiresOn = DateTimeOffset.UtcNow.AddMinutes(45);
+        if (TryReadExpiry(root, "expires_on", out var parsed)
+            || TryReadExpiry(root, "expiresOn", out parsed))
+        {
+            expiresOn = parsed;
+        }
+        else if (root.TryGetProperty("expires_in", out var ei))
+        {
+            if (ei.ValueKind == JsonValueKind.Number && ei.TryGetInt64(out var secs))
+                expiresOn = DateTimeOffset.UtcNow.AddSeconds(secs);
+            else if (ei.ValueKind == JsonValueKind.String && long.TryParse(ei.GetString(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var secsStr))
+                expiresOn = DateTimeOffset.UtcNow.AddSeconds(secsStr);
+        }
+        return (token, expiresOn);
+    }
+
+    private static bool TryReadExpiry(JsonElement root, string propName, out DateTimeOffset expiresOn)
+    {
+        expiresOn = default;
+        if (!root.TryGetProperty(propName, out var el)) return false;
+        if (el.ValueKind == JsonValueKind.Number && el.TryGetInt64(out var unixNum))
+        {
+            expiresOn = DateTimeOffset.FromUnixTimeSeconds(unixNum);
+            return true;
+        }
+        if (el.ValueKind == JsonValueKind.String && el.GetString() is { Length: > 0 } str)
+        {
+            if (long.TryParse(str, NumberStyles.Integer, CultureInfo.InvariantCulture, out var unixStr))
+            {
+                expiresOn = DateTimeOffset.FromUnixTimeSeconds(unixStr);
+                return true;
+            }
+            if (DateTimeOffset.TryParse(str, CultureInfo.InvariantCulture, DateTimeStyles.AssumeLocal, out var dto))
+            {
+                expiresOn = dto.ToUniversalTime();
+                return true;
+            }
+        }
+        return false;
+    }
+
+    internal async Task<HttpResponseMessage> SendAuthenticatedAsync(
+        Func<HttpRequestMessage> createRequest,
+        CancellationToken ct,
+        HttpCompletionOption completionOption = HttpCompletionOption.ResponseContentRead)
+    {
+        async Task<HttpResponseMessage> SendOnceAsync(bool forceRefresh)
+        {
+            using var req = createRequest();
+            var token = await GetBearerTokenAsync(forceRefresh, ct).ConfigureAwait(false);
+            req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
+            if (!string.IsNullOrWhiteSpace(_apiKey))
+                req.Headers.TryAddWithoutValidation("x-ms-apikey", _apiKey);
+            return await _http.SendAsync(req, completionOption, ct).ConfigureAwait(false);
+        }
+
+        var resp = await SendOnceAsync(forceRefresh: false).ConfigureAwait(false);
+        if (resp.StatusCode == System.Net.HttpStatusCode.Unauthorized && string.IsNullOrWhiteSpace(_apiKey))
+        {
+            resp.Dispose();
+            resp = await SendOnceAsync(forceRefresh: true).ConfigureAwait(false);
+        }
+        return resp;
+    }
+
+    internal static (string? Dir, string Name) SplitAcaPath(string rel)
+    {
+        var idx = rel.LastIndexOf('/');
+        return idx < 0 ? (null, rel) : (rel[..idx], rel[(idx + 1)..]);
+    }
+
+    internal static string EscapePathSegments(string rel)
+        => string.Join("/", rel.Split('/').Select(Uri.EscapeDataString));
+
+    internal string BuildUploadPathAndQuery(string sandboxId, string rel)
+    {
+        var idEsc = Uri.EscapeDataString(sandboxId);
+        if (!_isV2025OrNewerApi)
+            return $"/files/upload?identifier={idEsc}";
+        var (dir, _) = SplitAcaPath(rel);
+        return dir is not null
+            ? $"/files?identifier={idEsc}&path={Uri.EscapeDataString(dir)}"
+            : $"/files?identifier={idEsc}";
+    }
+
+    internal string BuildDownloadPathAndQuery(string sandboxId, string rel)
+    {
+        var idEsc = Uri.EscapeDataString(sandboxId);
+        if (!_isV2025OrNewerApi)
+            return $"/files/content/{EscapePathSegments(rel)}?identifier={idEsc}";
+        var (dir, name) = SplitAcaPath(rel);
+        return dir is not null
+            ? $"/files/{Uri.EscapeDataString(name)}/content?identifier={idEsc}&path={Uri.EscapeDataString(dir)}"
+            : $"/files/{Uri.EscapeDataString(name)}/content?identifier={idEsc}";
+    }
+
+    internal string BuildDeletePathAndQuery(string sandboxId, string rel)
+    {
+        var idEsc = Uri.EscapeDataString(sandboxId);
+        if (!_isV2025OrNewerApi)
+            return $"/files/{EscapePathSegments(rel)}?identifier={idEsc}";
+        var (dir, name) = SplitAcaPath(rel);
+        return dir is not null
+            ? $"/files/{Uri.EscapeDataString(name)}?identifier={idEsc}&path={Uri.EscapeDataString(dir)}"
+            : $"/files/{Uri.EscapeDataString(name)}?identifier={idEsc}";
+    }
+
+    internal string BuildListPathAndQuery(string sandboxId, string rel)
+    {
+        var idEsc = Uri.EscapeDataString(sandboxId);
+        if (_isV2025OrNewerApi && rel != ".")
+            return $"/files?identifier={idEsc}&path={Uri.EscapeDataString(rel)}";
+        return $"/files?identifier={idEsc}";
+    }
+
+    internal static IReadOnlyList<SandboxFileEntry> ParseFileListResponse(
+        JsonElement root,
+        string requestedRel,
+        bool isV2025Api,
+        HashSet<string> readOnlySet)
+    {
+        var list = new List<SandboxFileEntry>();
+        if (!root.TryGetProperty("value", out var arr) || arr.ValueKind != JsonValueKind.Array)
+            return list;
+
+        foreach (var item in arr.EnumerateArray())
+        {
+            var p = item.TryGetProperty("properties", out var pr) && pr.ValueKind == JsonValueKind.Object ? pr : item;
+            var rawName = (p.TryGetProperty("filename", out var fnEl) ? fnEl.GetString() : null)
+                          ?? (p.TryGetProperty("name", out var nameEl) ? nameEl.GetString() : null)
+                          ?? "";
+            rawName = rawName.TrimStart('/');
+            if (string.IsNullOrWhiteSpace(rawName)) continue;
+
+            var fullPath = (isV2025Api && requestedRel != "." && !rawName.Contains('/'))
+                ? $"{requestedRel}/{rawName}"
+                : rawName;
+
+            if (!isV2025Api && requestedRel != ".")
+            {
+                if (!string.Equals(fullPath, requestedRel, StringComparison.Ordinal)
+                    && !fullPath.StartsWith(requestedRel + "/", StringComparison.Ordinal))
+                    continue;
+            }
+
+            bool isDir = p.TryGetProperty("type", out var typeEl)
+                && string.Equals(typeEl.GetString(), "directory", StringComparison.OrdinalIgnoreCase);
+
+            long size = 0;
+            if (p.TryGetProperty("size", out var szEl) && szEl.ValueKind == JsonValueKind.Number)
+                size = szEl.GetInt64();
+            else if (p.TryGetProperty("sizeInBytes", out var szbEl) && szbEl.ValueKind == JsonValueKind.Number)
+                size = szbEl.GetInt64();
+
+            var modified = DateTimeOffset.UtcNow;
+            var modStr = (p.TryGetProperty("lastModifiedAt", out var lm1) ? lm1.GetString() : null)
+                         ?? (p.TryGetProperty("lastModifiedTime", out var lm2) ? lm2.GetString() : null);
+            if (!string.IsNullOrWhiteSpace(modStr) && DateTimeOffset.TryParse(modStr, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out var parsedMod))
+                modified = parsedMod.ToUniversalTime();
+
+            list.Add(new SandboxFileEntry(fullPath, isDir, isDir ? 0 : size, modified, readOnlySet.Contains(fullPath)));
+        }
+        return list;
+    }
+
+    internal static SandboxExecResult ParseExecResponse(JsonElement root, long fallbackDurationMs)
+    {
+        JsonElement? resultObj = root.TryGetProperty("result", out var rEl) && rEl.ValueKind == JsonValueKind.Object ? rEl : null;
+        JsonElement? propsObj = root.TryGetProperty("properties", out var pEl) && pEl.ValueKind == JsonValueKind.Object ? pEl : null;
+
+        string stdout = TryGetString(resultObj, "stdout")
+                        ?? TryGetString(propsObj, "stdout")
+                        ?? TryGetString(root, "stdout")
+                        ?? "";
+        string stderr = TryGetString(resultObj, "stderr")
+                        ?? TryGetString(propsObj, "stderr")
+                        ?? TryGetString(root, "stderr")
+                        ?? "";
+
+        long durationMs = TryGetInt64(resultObj, "executionTimeInMilliseconds")
+                          ?? TryGetInt64(propsObj, "executionTimeInMilliseconds")
+                          ?? TryGetInt64(root, "executionTimeInMilliseconds")
+                          ?? fallbackDurationMs;
+
+        bool timedOut = false;
+        int exitCode = 0;
+        if (TryGetExitCodeValue(resultObj, "exitCode", out var ec, out _)
+            || TryGetExitCodeValue(propsObj, "exitCode", out ec, out _)
+            || TryGetExitCodeValue(root, "exitCode", out ec, out _)
+            || TryGetExitCodeValue(root, "status", out ec, out timedOut)
+            || TryGetExitCodeValue(propsObj, "status", out ec, out timedOut)
+            || TryGetExitCodeValue(resultObj, "status", out ec, out timedOut))
+        {
+            exitCode = ec;
+        }
+
+        return new SandboxExecResult(exitCode, stdout, stderr, durationMs, timedOut);
+    }
+
+    private static string? TryGetString(JsonElement? obj, string name)
+        => obj is { ValueKind: JsonValueKind.Object } o && o.TryGetProperty(name, out var el) && el.ValueKind == JsonValueKind.String
+            ? el.GetString()
+            : null;
+
+    private static long? TryGetInt64(JsonElement? obj, string name)
+    {
+        if (obj is not { ValueKind: JsonValueKind.Object } o || !o.TryGetProperty(name, out var el)) return null;
+        if (el.ValueKind == JsonValueKind.Number && el.TryGetInt64(out var n)) return n;
+        if (el.ValueKind == JsonValueKind.Number && el.TryGetDouble(out var d)) return (long)d;
+        return null;
+    }
+
+    private static bool TryGetExitCodeValue(JsonElement? obj, string name, out int exitCode, out bool timedOut)
+    {
+        exitCode = 0;
+        timedOut = false;
+        if (obj is not { ValueKind: JsonValueKind.Object } o || !o.TryGetProperty(name, out var el))
+            return false;
+        if (el.ValueKind == JsonValueKind.Number && el.TryGetInt32(out var num))
+        {
+            exitCode = num;
+            return true;
+        }
+        if (el.ValueKind == JsonValueKind.String && el.GetString() is { Length: > 0 } s)
+        {
+            var trimmed = s.Trim();
+            if (int.TryParse(trimmed, NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsed))
+            {
+                exitCode = parsed;
+                return true;
+            }
+            if (string.Equals(trimmed, "Succeeded", StringComparison.OrdinalIgnoreCase))
+            {
+                exitCode = 0;
+                return true;
+            }
+            if (string.Equals(trimmed, "TimedOut", StringComparison.OrdinalIgnoreCase))
+            {
+                exitCode = 124;
+                timedOut = true;
+                return true;
+            }
+            if (string.Equals(trimmed, "Failed", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(trimmed, "Error", StringComparison.OrdinalIgnoreCase))
+            {
+                exitCode = 1;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    internal static bool IsPosixIdentifier(string name)
+    {
+        if (string.IsNullOrEmpty(name)) return false;
+        if (!(char.IsAsciiLetter(name[0]) || name[0] == '_')) return false;
+        for (int i = 1; i < name.Length; i++)
+            if (!(char.IsAsciiLetterOrDigit(name[i]) || name[i] == '_')) return false;
+        return true;
+    }
+
+    internal async Task<List<SandboxFileEntry>> ListAllRegularFilesRecursiveAsync(string sandboxId, HashSet<string> readOnlySet, CancellationToken ct)
+    {
+        var files = new List<SandboxFileEntry>();
+        var queue = new Queue<string>();
+        var visited = new HashSet<string>(StringComparer.Ordinal) { "." };
+        queue.Enqueue(".");
+
+        while (queue.Count > 0)
+        {
+            var dir = queue.Dequeue();
+            var listUrl = BuildUrl(BuildListPathAndQuery(sandboxId, dir));
+            using var listResp = await SendAuthenticatedAsync(() => new HttpRequestMessage(HttpMethod.Get, listUrl), ct).ConfigureAwait(false);
+            listResp.EnsureSuccessStatusCode();
+            using var doc = JsonDocument.Parse(await listResp.Content.ReadAsStringAsync(ct).ConfigureAwait(false));
+            var entries = ParseFileListResponse(doc.RootElement, dir, _isV2025OrNewerApi, readOnlySet);
+            foreach (var entry in entries)
+            {
+                if (string.IsNullOrWhiteSpace(entry.Path)) continue;
+                if (entry.IsDirectory)
+                {
+                    if (_isV2025OrNewerApi && visited.Add(entry.Path))
+                        queue.Enqueue(entry.Path);
+                }
+                else
+                {
+                    files.Add(entry);
+                }
+            }
+        }
+        return files;
     }
 
     internal async Task PurgeRemoteAcaSessionFilesAsync(string sandboxId, CancellationToken ct)
     {
-        using var listReq = CreateRequest(HttpMethod.Get, $"/files?identifier={Uri.EscapeDataString(sandboxId)}");
-        using var listResp = await _http.SendAsync(listReq, ct).ConfigureAwait(false);
-        listResp.EnsureSuccessStatusCode();
-        using var doc = JsonDocument.Parse(await listResp.Content.ReadAsStringAsync(ct).ConfigureAwait(false));
-        if (doc.RootElement.TryGetProperty("value", out var arr) && arr.ValueKind == JsonValueKind.Array)
+        var files = await ListAllRegularFilesRecursiveAsync(sandboxId, new HashSet<string>(StringComparer.Ordinal), ct).ConfigureAwait(false);
+        foreach (var entry in files)
         {
-            foreach (var item in arr.EnumerateArray())
-            {
-                var p = item.TryGetProperty("properties", out var pr) ? pr : item;
-                var name = p.TryGetProperty("filename", out var fn) ? fn.GetString() : null;
-                if (string.IsNullOrWhiteSpace(name)) continue;
-                using var delReq = CreateRequest(HttpMethod.Delete, $"/files/{Uri.EscapeDataString(name)}?identifier={Uri.EscapeDataString(sandboxId)}");
-                using var delResp = await _http.SendAsync(delReq, ct).ConfigureAwait(false);
-                if (!delResp.IsSuccessStatusCode && delResp.StatusCode != System.Net.HttpStatusCode.NotFound)
-                    throw new SandboxException(SandboxErrorCode.ProviderError, $"Failed to purge ACA session file '{name}' (HTTP {(int)delResp.StatusCode}).");
-            }
+            var delUrl = BuildUrl(BuildDeletePathAndQuery(sandboxId, entry.Path));
+            using var delResp = await SendAuthenticatedAsync(() => new HttpRequestMessage(HttpMethod.Delete, delUrl), ct).ConfigureAwait(false);
+            if (!delResp.IsSuccessStatusCode && delResp.StatusCode != System.Net.HttpStatusCode.NotFound)
+                throw new SandboxException(SandboxErrorCode.ProviderError, $"Failed to purge ACA session file '{entry.Path}' (HTTP {(int)delResp.StatusCode}).");
         }
     }
 
@@ -342,7 +938,7 @@ public sealed class AzureAcaSandboxProvider : IAgentSandboxProvider
     public IReadOnlyList<SandboxAuditEvent> GetAuditEvents(string? agentName = null, string? threadKey = null, int limit = 200)
         => _audit.Where(e => (string.IsNullOrWhiteSpace(agentName) || e.AgentName == agentName) && (string.IsNullOrWhiteSpace(threadKey) || e.ThreadKey == threadKey)).TakeLast(limit).ToList();
     public bool RevokeActiveIdentity(string agentName, string threadKey) { if (!_active.TryGetValue($"{agentName}::{threadKey}", out var sbx)) return false; sbx.RevokeHooks(); return true; }
-    public ValueTask DisposeAsync() { foreach (var s in _active.Values) s.RevokeHooks(); _http.Dispose(); return ValueTask.CompletedTask; }
+    public ValueTask DisposeAsync() { foreach (var s in _active.Values) s.RevokeHooks(); _http.Dispose(); _tokenLock.Dispose(); return ValueTask.CompletedTask; }
 
     private sealed class AcaSandbox(AzureAcaSandboxProvider provider, SandboxProviderContext ctx, SandboxProfileEntry profile, HashSet<string> readOnlySet, SandboxLeaseRef lease, SandboxRuntimeHooks? hooks) : IAgentSandbox
     {
@@ -361,49 +957,93 @@ public sealed class AzureAcaSandboxProvider : IAgentSandboxProvider
         {
             var sw = Stopwatch.StartNew();
             var mergedEnv = CloudSandboxHelpers.BuildMergedRemoteEnv(profile, ctx.Binding, _hooks, request.ExtraEnv);
-            using var req = provider.CreateRequest(HttpMethod.Post, $"/code/execute?identifier={Uri.EscapeDataString(SandboxId)}");
-            req.Content = new StringContent(JsonSerializer.Serialize(new
+            string url;
+            string payloadJson;
+
+            if (!provider._isCodePool)
             {
-                properties = new { codeInputType = "inline", executionType = "synchronous", code = request.Command, environment = mergedEnv }
-            }), Encoding.UTF8, "application/json");
-            using var resp = await provider._http.SendAsync(req, ct).ConfigureAwait(false);
+                var sb = new StringBuilder();
+                if (!string.IsNullOrWhiteSpace(request.WorkingDirectory))
+                {
+                    var (execDir, _) = SandboxConventions.ResolveJailedPosixPath(Workdir, request.WorkingDirectory);
+                    sb.Append("cd ").Append(CloudSandboxHelpers.ShellQuote(execDir)).Append(" || exit $?; ");
+                }
+                else if (!string.Equals(Workdir, DefaultSessionWorkdir, StringComparison.Ordinal))
+                {
+                    sb.Append("cd ").Append(CloudSandboxHelpers.ShellQuote(Workdir)).Append(" || exit $?; ");
+                }
+
+                foreach (var (ek, ev) in mergedEnv)
+                {
+                    if (IsPosixIdentifier(ek))
+                        sb.Append("export ").Append(ek).Append('=').Append(CloudSandboxHelpers.ShellQuote(ev)).Append("; ");
+                }
+                sb.Append(request.Command);
+
+                url = provider.BuildUrl($"/executions?identifier={Uri.EscapeDataString(SandboxId)}");
+                payloadJson = JsonSerializer.Serialize(new { shellCommand = sb.ToString() });
+            }
+            else
+            {
+                var codePrelude = new StringBuilder();
+                if (mergedEnv.Count > 0)
+                    codePrelude.Append("import os as _aorg_os; _aorg_os.environ.update(").Append(JsonSerializer.Serialize(mergedEnv)).Append(")\n");
+                if (!string.IsNullOrWhiteSpace(request.WorkingDirectory))
+                {
+                    var (execDir, _) = SandboxConventions.ResolveJailedPosixPath(Workdir, request.WorkingDirectory);
+                    codePrelude.Append("import os as _aorg_os; _aorg_os.chdir(").Append(JsonSerializer.Serialize(execDir)).Append(")\n");
+                }
+                var fullCode = codePrelude.Length > 0 ? codePrelude.Append(request.Command).ToString() : request.Command;
+
+                if (provider._isV2025OrNewerApi)
+                {
+                    url = provider.BuildUrl($"/executions?identifier={Uri.EscapeDataString(SandboxId)}");
+                    payloadJson = JsonSerializer.Serialize(new
+                    {
+                        codeInputType = "inline",
+                        executionType = "synchronous",
+                        code = fullCode
+                    });
+                }
+                else
+                {
+                    url = provider.BuildUrl($"/code/execute?identifier={Uri.EscapeDataString(SandboxId)}");
+                    payloadJson = JsonSerializer.Serialize(new
+                    {
+                        properties = new { codeInputType = "inline", executionType = "synchronous", code = fullCode }
+                    });
+                }
+            }
+
+            using var resp = await provider.SendAuthenticatedAsync(() => new HttpRequestMessage(HttpMethod.Post, url)
+            {
+                Content = new StringContent(payloadJson, Encoding.UTF8, "application/json")
+            }, ct).ConfigureAwait(false);
             resp.EnsureSuccessStatusCode();
             using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false));
             sw.Stop();
-            var root = doc.RootElement.TryGetProperty("properties", out var props) ? props : doc.RootElement;
-            return new SandboxExecResult(
-                root.TryGetProperty("exitCode", out var ec) ? ec.GetInt32() : 0,
-                root.TryGetProperty("stdout", out var so) ? so.GetString() ?? "" : "",
-                root.TryGetProperty("stderr", out var se) ? se.GetString() ?? "" : "",
-                sw.ElapsedMilliseconds);
+            return ParseExecResponse(doc.RootElement, sw.ElapsedMilliseconds);
         }
 
         public async Task<IReadOnlyList<SandboxFileEntry>> ListFilesAsync(string relativePath = ".", CancellationToken ct = default)
         {
-            SandboxConventions.ResolveJailedPosixPath(Workdir, relativePath);
-            using var req = provider.CreateRequest(HttpMethod.Get, $"/files?identifier={Uri.EscapeDataString(SandboxId)}");
-            using var resp = await provider._http.SendAsync(req, ct).ConfigureAwait(false);
+            var (_, rel) = SandboxConventions.ResolveJailedPosixPath(Workdir, relativePath);
+            var url = provider.BuildUrl(provider.BuildListPathAndQuery(SandboxId, rel));
+            using var resp = await provider.SendAuthenticatedAsync(() => new HttpRequestMessage(HttpMethod.Get, url), ct).ConfigureAwait(false);
             resp.EnsureSuccessStatusCode();
             using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false));
-            var list = new List<SandboxFileEntry>();
-            if (doc.RootElement.TryGetProperty("value", out var arr) && arr.ValueKind == JsonValueKind.Array)
-            {
-                foreach (var item in arr.EnumerateArray())
-                {
-                    var p = item.TryGetProperty("properties", out var pr) ? pr : item;
-                    var fn = p.TryGetProperty("filename", out var fnEl) ? fnEl.GetString() ?? "" : "";
-                    list.Add(new SandboxFileEntry(fn, false, p.TryGetProperty("size", out var sz) ? sz.GetInt64() : 0, DateTimeOffset.UtcNow, readOnlySet.Contains(fn)));
-                }
-            }
-            return list;
+            return ParseFileListResponse(doc.RootElement, rel, provider._isV2025OrNewerApi, readOnlySet);
         }
 
         public async Task<byte[]> ReadFileBytesAsync(string relativePath, long maxBytes = 10 * 1024 * 1024, CancellationToken ct = default)
         {
             var (_, rel) = SandboxConventions.ResolveJailedPosixPath(Workdir, relativePath);
             if (rel == ".") throw new SandboxException(SandboxErrorCode.PathJailViolation, "Cannot read workspace root as file.");
-            using var req = provider.CreateRequest(HttpMethod.Get, $"/files/content/{Uri.EscapeDataString(rel)}?identifier={Uri.EscapeDataString(SandboxId)}");
-            using var resp = await provider._http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
+            var url = provider.BuildUrl(provider.BuildDownloadPathAndQuery(SandboxId, rel));
+            using var resp = await provider.SendAuthenticatedAsync(
+                () => new HttpRequestMessage(HttpMethod.Get, url),
+                ct,
+                HttpCompletionOption.ResponseHeadersRead).ConfigureAwait(false);
             if (resp.StatusCode == System.Net.HttpStatusCode.NotFound) throw new SandboxException(SandboxErrorCode.NotFound, $"File '{relativePath}' not found.");
             resp.EnsureSuccessStatusCode();
             if (resp.Content.Headers.ContentLength is { } cl && cl > maxBytes)
@@ -432,11 +1072,17 @@ public sealed class AzureAcaSandboxProvider : IAgentSandboxProvider
             CloudSandboxHelpers.CheckNotReadOnly(Workdir, relativePath, readOnlySet);
             var (_, rel) = SandboxConventions.ResolveJailedPosixPath(Workdir, relativePath);
             if (rel == ".") throw new SandboxException(SandboxErrorCode.PathJailViolation, "Cannot write workspace root as file.");
-            using var req = provider.CreateRequest(HttpMethod.Post, $"/files?identifier={Uri.EscapeDataString(SandboxId)}");
-            using var form = new MultipartFormDataContent();
-            form.Add(new ByteArrayContent(bytes.ToArray()), "file", rel);
-            req.Content = form;
-            using var resp = await provider._http.SendAsync(req, ct).ConfigureAwait(false);
+            var url = provider.BuildUrl(provider.BuildUploadPathAndQuery(SandboxId, rel));
+            var uploadFileName = provider._isV2025OrNewerApi ? SplitAcaPath(rel).Name : rel;
+            var payload = bytes.ToArray();
+            using var resp = await provider.SendAuthenticatedAsync(() =>
+            {
+                var req = new HttpRequestMessage(HttpMethod.Post, url);
+                var form = new MultipartFormDataContent();
+                form.Add(new ByteArrayContent(payload), "file", uploadFileName);
+                req.Content = form;
+                return req;
+            }, ct).ConfigureAwait(false);
             resp.EnsureSuccessStatusCode();
         }
 
@@ -455,14 +1101,14 @@ public sealed class AzureAcaSandboxProvider : IAgentSandboxProvider
             CloudSandboxHelpers.CheckNotReadOnly(Workdir, relativePath, readOnlySet, checkDescendants: true);
             var (_, rel) = SandboxConventions.ResolveJailedPosixPath(Workdir, relativePath);
             if (rel == ".") throw new SandboxException(SandboxErrorCode.PathJailViolation, "Cannot delete workspace root.");
-            using var req = provider.CreateRequest(HttpMethod.Delete, $"/files/{Uri.EscapeDataString(rel)}?identifier={Uri.EscapeDataString(SandboxId)}");
-            using var resp = await provider._http.SendAsync(req, ct).ConfigureAwait(false);
+            var url = provider.BuildUrl(provider.BuildDeletePathAndQuery(SandboxId, rel));
+            using var resp = await provider.SendAuthenticatedAsync(() => new HttpRequestMessage(HttpMethod.Delete, url), ct).ConfigureAwait(false);
             return resp.IsSuccessStatusCode;
         }
 
         public async Task<byte[]> ExportWorkspaceTarGzAsync(CancellationToken ct = default)
         {
-            var entries = await ListFilesAsync(".", ct).ConfigureAwait(false);
+            var entries = await provider.ListAllRegularFilesRecursiveAsync(SandboxId, readOnlySet, ct).ConfigureAwait(false);
             using var ms = new MemoryStream();
             await using (var gz = new GZipStream(ms, CompressionLevel.Fastest, leaveOpen: true))
             await using (var writer = new TarWriter(gz, TarEntryFormat.Pax, leaveOpen: true))

@@ -120,6 +120,22 @@ token_ttl_sec = 600
 sandbox_profile = "python-builder"
 ```
 
+### Azure Container Apps Dynamic Sessions (`backend = "aca_sandbox"`)
+
+```toml
+[sandboxes]
+backend = "aca_sandbox"
+pool_management_endpoint = "${AZURE_ACA_SANDBOX_ENDPOINT}" # e.g. https://<region>.dynamicsessions.io/subscriptions/<sub>/resourceGroups/<rg>/sessionPools/<pool>
+pool_type = "shell"                                        # "shell" (default, 2025-02-02-preview POST /executions) | "python" / "pythonlts" (2024-02-02-preview POST /code/execute)
+# api_version = "2025-02-02-preview"                       # optional override (defaults to 2025-02-02-preview for shell, 2024-02-02-preview for python)
+# managed_identity_client_id = "${AZURE_CLIENT_ID}"        # optional user-assigned Managed Identity client ID
+# api_key = "${AZURE_ACA_SANDBOX_KEY}"                     # optional static key override (tests/proxies); omit to use Entra ID tokens
+egress_enforced = true                                     # required when profile egress != "allow_all" (configure sessionNetworkConfiguration on the pool)
+```
+
+- **Authentication:** Acquires and caches Entra ID Bearer tokens scoped to `https://dynamicsessions.io/.default` (overridable via `auth_scope`), refreshing proactively before expiry and retrying once on `401 Unauthorized`. `aorg-server` and `aorg` CLI use `Azure.Identity.DefaultAzureCredential` (via `FoundryModelDriver.Register()`), and Python uses `azure.identity.DefaultAzureCredential` when installed; both runtimes also include a built-in zero-dependency fallback chain (`IDENTITY_ENDPOINT`/`IDENTITY_HEADER`, Service Principal env vars, IMDS, and `az account get-access-token`). Grant the app's Managed Identity the **Azure ContainerApps Session Executor** role on the session pool.
+- **Endpoints & Working Directory:** `pool_type = "shell"` defaults to `api_version = "2025-02-02-preview"`, executes via `POST /executions` (`{"shellCommand": "..."}`), and uses `2025-*` file routes (`POST /files`, `GET /files/{name}/content`, `DELETE /files/{name}` with `&path=<dir>`). `pool_type = "python"` / `"pythonlts"` defaults to `api_version = "2024-02-02-preview"` (`POST /code/execute`, `POST /files/upload`, `GET /files/content/{rel}`). The default session working directory is `/mnt/data` (used automatically when a profile leaves `workdir` at the generic `/workspace` default).
+
 ---
 
 ## Preinstalled & Runtime-Installed Software
