@@ -124,6 +124,8 @@ internal static class AssuranceReport
         var declared = b.Bounds.Where(kv => b.EffectiveLimits?.ContainsKey(kv.Key) != true && kv.Key != ValueDomains.AutoDomainsBound)
             .Select(kv => $"{kv.Key}={{{string.Join(",", kv.Value)}}}");
         output.WriteLine($"  [BOUNDS] {b.Verify}: AutoDomains={b.AutoDomains} {string.Join(" ", declared)}");
+        if (b.RefinedBounds is { Count: > 0 } refined)
+            output.WriteLine($"  [REFINE] {b.Verify}: {string.Join(" ", refined.Select(kv => $"{kv.Key}={{{string.Join(",", kv.Value)}}}"))} (added by --refine-domains)");
         if (b.EffectiveLimits is { } limits)
             output.WriteLine($"  [LIMITS] {string.Join(" ", limits.Select(kv => $"{kv.Key}={kv.Value}"))}");
         var inputs = b.Assumptions?.WorldInputs ?? b.ExternalEmits;

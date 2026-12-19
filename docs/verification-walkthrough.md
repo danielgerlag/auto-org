@@ -1,8 +1,8 @@
 # Verification Walkthrough
 
-This walkthrough uses small `.aorg` specs from [`examples/VerificationWalkthrough/`](https://github.com/danielgerlag/auto-org/tree/main/examples/VerificationWalkthrough) to show how `aorg verify` checks an organization. Each step focuses on a different layer of the verifier: static policy rules, SMT decision completeness, bounded BFS model checking, counterexample traces, coverage reporting, and durable outbox safety.
+This walkthrough uses small `.aorg` specs from [`examples/VerificationWalkthrough/`](https://github.com/danielgerlag/auto-org/tree/main/examples/VerificationWalkthrough) to show how `aorg verify` checks an organization. Each step focuses on a different layer of the verifier: static policy rules, SMT decision completeness, bounded BFS model checking, counterexample traces, coverage reporting, durable outbox safety, unbounded proofs with inferred sender contracts, and prover-refined value domains.
 
-Run the commands below from `examples/VerificationWalkthrough/`. You can also load any of the files into Mission Control under **Deploy -> Verify candidate** to inspect the same results in the browser.
+Run the commands below from `examples/VerificationWalkthrough/`. You can also load any of these files into Mission Control under **Deploy -> Verify candidate** to inspect the same results in the browser.
 
 ## 1. Static Firewall (`AORG001`)
 
@@ -107,7 +107,7 @@ aorg verify 03-invariant-fail.aorg
   Use `aorg verify --show-domains` for the explored value domains.
 [COVER]  handlers=1/1 branches=0/0 decision_rows=0/0 partial exploration; vacuity unknown keys=Wallet:1
 [REDUCE] partial-order: steps of different `acct_id` correlation keys that commute are not interleaved in every order
-  [WARN] Domain for 'msg:Withdraw.amount' flows through arithmetic; its boundary representatives are approximate. Add `bounds` values for critical sums/differences if they matter.
+  [WARN] Domain for 'msg:Withdraw.amount' flows through arithmetic (accumulation `balance = balance - w.amount`); its boundary representatives are approximate. Candidate values: `Withdraw.amount: {25, 50}` in `bounds`, or run `aorg verify --refine-domains` to search the exact boundaries with SMT.
 VIOLATION: [SafetyInvariant] NonNegativeBalance
   Wallet[A1] violates w.balance >= 0  [w.balance=-10]  (03-invariant-fail.aorg:25)
   Step 1: [World:Client] emit Withdraw(acct_id=A1, amount=60) -> Wallet  (03-invariant-fail.aorg:24)
@@ -174,8 +174,8 @@ aorg verify 04-invariant-pass.aorg
   Use `aorg verify --show-domains` for the explored value domains.
 [COVER]  handlers=2/2 branches=0/0 decision_rows=0/0 vacuous_invariants=0 vacuous_temporals=0 keys=Wallet:1
 [REDUCE] partial-order: steps of different `acct_id` correlation keys that commute are not interleaved in every order
-  [WARN] Domain for 'msg:Deposit.amount' flows through arithmetic; its boundary representatives are approximate. Add `bounds` values for critical sums/differences if they matter.
-  [WARN] Domain for 'msg:Withdraw.amount' flows through arithmetic; its boundary representatives are approximate. Add `bounds` values for critical sums/differences if they matter.
+  [WARN] Domain for 'msg:Deposit.amount' flows through arithmetic (accumulation `balance = balance + d.amount`; accumulation `balance = balance - w.amount`); its boundary representatives are approximate. Candidate values: `Deposit.amount: {50, 499950, 500000, 999900}` in `bounds`, or run `aorg verify --refine-domains` to search the exact boundaries with SMT.
+  [WARN] Domain for 'msg:Withdraw.amount' flows through arithmetic (accumulation `balance = balance + d.amount`; accumulation `balance = balance - w.amount`); its boundary representatives are approximate. Candidate values: `Withdraw.amount: {50, 499950, 500000, 999900}` in `bounds`, or run `aorg verify --refine-domains` to search the exact boundaries with SMT.
   [WARN] Bound: World inputs were limited to 2 per key for `world_emit Client : Deposit -> Wallet`; raise `MaxWorldInputsPerKey` to explore longer input sequences.
   [WARN] Bound: World inputs were limited to 2 per key for `world_emit Client : Withdraw -> Wallet`; raise `MaxWorldInputsPerKey` to explore longer input sequences.
 [OK]     Verification completed. (1192ms)
@@ -387,6 +387,83 @@ invariant CreditStaysWithinLimit: always forall d in CreditDesk: d.credit_usd >=
 ```
 
 Adding `&& r.amount_usd <= 500` to `CreditDesk`'s `require` works too. If a receiver also accepted the message from an agent or an external sender, no contract would be assumed. Their payloads are unconstrained, and both `aorg verify` and `aorg prove` would report the violation as a real bug.
+
+## 8. Domain Blind Spot (`--refine-domains`)
+
+A bounded `PASS` only covers the values BFS tries. The verifier derives those values from the literals each field is compared with. That is exact for one value compared with constants, but not when values accumulate in state. In `08-domain-blind-spot.aorg`, every top-up earns a $10 bonus and every withdrawal costs a $2 fee, but the withdrawal guard forgets the fee.
+
+```aorg
+// Every top-up earns a $10 bonus; every withdrawal costs a $2 fee.
+// Bug: the withdrawal guard checks the amount but forgets the fee.
+actor Card keyed_by(card_id: Id) {
+  state {
+    balance: Int = 0
+  }
+  on t: TopUp from Customer {
+    require t.amount >= 50 && t.amount <= 1000
+    balance = balance + t.amount + 10
+  }
+  on w: Withdraw from Customer {
+    require w.amount >= 20 && w.amount <= balance
+    balance = balance - w.amount - 2
+  }
+}
+```
+
+Plain `aorg verify` passes. The derived amounts sit around `0`, `20`, `50` and `1000`, so no tried withdrawal equals a top-up plus its bonus (for example `50 + 10`). The `[WARN]` line flags the accumulation:
+
+```sh
+aorg verify 08-domain-blind-spot.aorg
+```
+
+```aorg-output
+[PARSE]  PrepaidCard v1.0.0 | contract=3e8b2da3e035 | law=1558d43cb063
+[STATIC] PASS (0 warning(s))
+[MODEL]  CardSafety: PASS (states=33402, transitions=190414, 1051ms)
+  [PROPERTY] CardSafety.NeverOverdrawn (invariant, bfs, exhaustive finite): PROVED
+[COVER]  handlers=2/2 branches=0/0 decision_rows=0/0 vacuous_invariants=0 vacuous_temporals=0 keys=Card:1
+  [WARN] Domain for 'msg:Withdraw.amount' flows through arithmetic (accumulation `balance = balance + t.amount + 10`; accumulation `balance = balance - w.amount - 2`); its boundary representatives are approximate. Candidate values: `Withdraw.amount: {10, 15, 25, 30}` in `bounds`, or run `aorg verify --refine-domains` to search the exact boundaries with SMT.
+[OK]     Verification completed. (1098ms)
+```
+
+`--refine-domains` asks an SMT solver for values that put each comparison exactly on its boundary after earlier turns, adds them to the domains and checks again. Withdrawing the whole balance after a top-up (`160` after a `150` top-up) is such a boundary, and the fee then overdraws the card:
+
+```sh
+aorg verify 08-domain-blind-spot.aorg --refine-domains
+```
+
+```aorg-output
+[MODEL]  CardSafety: PASS (states=33402, transitions=190414, 1062ms)
+...
+[REFINE] harvested 17 value(s) with z3 5.5.0 via Python z3-solver (30 SMT queries, depth 2)
+[REFINE] CardSafety: added TopUp.amount={641, 999, 150, 280} Withdraw.amount={1073741823, 651, 160, 289}
+  [REFINE] TopUp.amount=641: witness trace for Card.NeverOverdrawn
+  [REFINE] TopUp.amount=999: next to the boundary of `t.amount <= 1000` (Card on t: TopUp from Customer, turn 1)
+  [REFINE] TopUp.amount=150: boundary of `w.amount <= balance` (Card on w: Withdraw from Customer, turn 2)
+  [REFINE] TopUp.amount=280: next to the boundary of `w.amount <= balance` (Card on w: Withdraw from Customer, turn 2)
+  [REFINE] Withdraw.amount=1073741823: counterexample to induction for Card.NeverOverdrawn
+  [REFINE] Withdraw.amount=651: witness trace for Card.NeverOverdrawn
+  [REFINE] Withdraw.amount=160: boundary of `w.amount <= balance` (Card on w: Withdraw from Customer, turn 2)
+  [REFINE] Withdraw.amount=289: next to the boundary of `w.amount <= balance` (Card on w: Withdraw from Customer, turn 2)
+[MODEL]  CardSafety (refined domains): FAIL (states=36617, transitions=126405, 389ms)
+  [DOMAIN] CardSafety: refined domains change the verdict PASS -> VIOLATION (NeverOverdrawn); the derived domains missed it. Added TopUp.amount={641, 999, 150, 280} Withdraw.amount={1073741823, 651, 160, 289}.
+VIOLATION: [SafetyInvariant] NeverOverdrawn
+  Card[C1] violates c.balance >= 0  [c.balance=-2]  (08-domain-blind-spot.aorg:28)
+  Step 1: [World:Customer] emit TopUp(card_id=C1, amount=150) -> Card  (08-domain-blind-spot.aorg:26)
+      + mailbox = Customer -> Card: TopUp(card_id="C1", amount=150)
+  Step 2: [World:Customer] emit Withdraw(card_id=C1, amount=160) -> Card  (08-domain-blind-spot.aorg:27)
+      + mailbox = Customer -> Card: Withdraw(card_id="C1", amount=160)
+  Step 3: [Card[C1]] on TopUp from Customer  (08-domain-blind-spot.aorg:12)
+      ✓ require t.amount >= 50 && t.amount <= 1000  [t.amount=150]  (08-domain-blind-spot.aorg:13)
+      ~ Card[C1].balance: 0 -> 160
+      - mailbox = Customer -> Card: TopUp(card_id="C1", amount=150)
+  Step 4: [Card[C1]] on Withdraw from Customer  (08-domain-blind-spot.aorg:16)
+      ✓ require w.amount >= 20 && w.amount <= balance  [w.amount=160, balance=160]  (08-domain-blind-spot.aorg:17)
+      ~ Card[C1].balance: 160 -> -2
+      - mailbox = Customer -> Card: Withdraw(card_id="C1", amount=160)
+```
+
+The `[DOMAIN]` line reports that the refined domains changed the verdict, so the run exits with code 1. Requiring `w.amount + 2 <= balance` fixes the bug. Refinement needs an SMT solver (`z3`, `cvc5`, or Python `z3-solver`; see [Refining domains with the prover](/verification/model-checking#refining-domains-with-the-prover)).
 
 ## Related Docs
 

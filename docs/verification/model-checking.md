@@ -47,6 +47,31 @@ Every run, including one that finds a counterexample, ends with the [assurance m
   - *Partial order*: for verify blocks without `temporal` or global invariants, where every actor shares one `keyed_by` field carried first on every message and copied by every emit, the checker can explore one key's steps alone when they commute with everything else (no agent, world input, or approval steps, pending-message count unchanged, no pending approval or remaining world input on that key, and no cycle closed). Preserves per-instance invariants, coverage, and vacuity. Skipped when symmetry applies.
   - Disable either reduction in `bounds` with `SymmetryReduction: {false}` or `PartialOrderReduction: {false}`.
 
+### Refining domains with the prover
+
+Derived domains are exact for one value compared with constants ([`NumericPartition.tla`](https://github.com/danielgerlag/auto-org/blob/main/specs/tla/proofs/NumericPartition.tla)). Accumulated state, joint sums and offsets are approximations, so a `PASS` is only as good as the domains. TLC shares them, so agreeing with TLC cannot expose an omission. `aorg verify` flags such fields statically:
+
+```aorg-output
+  [WARN] Domain for 'msg:Withdraw.amount' flows through arithmetic (accumulation `balance = balance - w.amount`); its boundary representatives are approximate. Candidate values: `Withdraw.amount: {25, 50}` in `bounds`, or run `aorg verify --refine-domains` to search the exact boundaries with SMT.
+```
+
+`--refine-domains` (also on `aorg build`) uses the SMT encoding of `aorg prove`, which models every comparison and arithmetic step. It needs an SMT solver; without one it falls back to the static candidates.
+
+1. **Harvest.** For each actor, it unrolls up to `--refine-depth` turns (default 2) from the initial state and asks for executions that put each numeric comparison in a handler, decision row, or per-actor invariant on its boundary (`l == r`), and one step off it (`± 1` for `Int`, `± 0.01` otherwise). It also collects payload and pre-state values from counterexamples to induction and witness traces. Only payload fields the comparison can depend on are kept, so the solver's arbitrary don't-care values are discarded. Comparisons with a `tunable` are skipped because BFS already cuts the field at each tunable value it tries.
+2. **Plan.** Values found for a world or agent input field come first, then values of fields in the same domain class (for example a downstream message field the input flows into), then the static candidates. Values already in the domain are dropped, and each field is limited to 4 new values. Blocks with `AutoDomains: {false}` are not refined.
+3. **Re-check.** BFS runs again with the extra values merged in as `Msg.field` bounds. Other backends and `--emit-tla` check the same refined abstraction.
+
+```aorg-output
+[REFINE] harvested 6 value(s) with z3 (42 SMT queries, depth 2)
+[REFINE] WalletSafety: added Deposit.amount={1073741724, 99, 1073741823, 50} Withdraw.amount={99, 1073741823, 1073741724, 50}
+  [REFINE] Withdraw.amount=99: next to the boundary of `w.amount <= balance` (Wallet on w: Withdraw from Client, turn 1)
+  ...
+[MODEL]  WalletSafety (refined domains): FAIL (states=6947, transitions=12200, 75ms)
+  [DOMAIN] WalletSafety: refined domains change the verdict PASS -> VIOLATION (EVAL_ERROR: ... Arithmetic operation resulted in an overflow.); the derived domains missed it. Added ...
+```
+
+Here two large deposits overflow the `Int` balance, a schedule the derived domains never tried. `[DOMAIN]` warnings report a changed verdict, a branch, handler or decision row that only the refined domains reach, and per-actor invariant comparisons that the refined domains put exactly on their boundary for the first time. A refined violation fails `aorg verify` with the usual counterexample. A refined run that exceeds `MaxStates` is reported as inconclusive and keeps the original verdict. Refinement only adds representatives, so it can turn a bounded `PASS` into a violation, never the reverse. Harvested values are hints, not evidence. To keep a value, copy the `Msg.field` bound into the `verify` block. Certificates record refined values in each block's `refinedBounds`, next to the `derivedDomains` they produced. If the refined domains exceed `MaxStates`, the certificate covers the derived domains instead and has no `refinedBounds`.
+
 ---
 
 ## Example: catching a stale-approval TOCTOU bug in 10 ms
