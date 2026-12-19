@@ -804,6 +804,31 @@ public class KubernetesDeployCommandTests
         Assert.Contains("name: custom-sa\n", Section(overridden, "kind: RoleBinding", "roleRef:"));
     }
 
+    [Fact]
+    public async Task Chart_AgentSandbox_SetsUnmanagedNetworkPolicyAndClusterFirstDns()
+    {
+        var templateText = File.ReadAllText(Path.Combine(ChartDir, "templates", "agent-sandbox.yaml"));
+        Assert.Contains("networkPolicyManagement: Unmanaged", templateText);
+        Assert.Contains("dnsPolicy: ClusterFirst", templateText);
+
+        if (!HelmAvailable())
+            return;
+
+        var defaultNetPol = await RenderAsync("t", "--set", "sandboxes.enabled=true") + "\n---";
+        var defaultTemplate = Section(defaultNetPol, "kind: SandboxTemplate", "---");
+        Assert.Contains("networkPolicyManagement: Unmanaged", defaultTemplate);
+        Assert.Contains("dnsPolicy: ClusterFirst", defaultTemplate);
+        Assert.Contains("name: sandbox-proxy\n              containerPort: 18080", defaultNetPol);
+
+        var disabledNetPol = await RenderAsync(
+            "t",
+            "--set", "sandboxes.enabled=true",
+            "--set", "sandboxes.networkPolicy.enabled=false") + "\n---";
+        var disabledTemplate = Section(disabledNetPol, "kind: SandboxTemplate", "---");
+        Assert.DoesNotContain("networkPolicyManagement: Unmanaged", disabledTemplate);
+        Assert.Contains("dnsPolicy: ClusterFirst", disabledTemplate);
+    }
+
     private static string OwnedNamespace(string release) =>
         new JsonObject
         {

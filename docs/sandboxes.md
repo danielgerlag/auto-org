@@ -70,8 +70,9 @@ root_dir = "../data/sandboxes"    # local_dir only (local disk or NFS/SMB mount)
 # docker_client_cert = "./certs/cert.pem"     # optional explicit client cert PEM path (pair with docker_client_key)
 # docker_client_key = "./certs/key.pem"       # optional explicit client private key PEM path
 # docker_network = "aorg-sandboxes"           # optional pre-existing Docker network on local or remote daemon
-# proxy_host = "10.0.1.10"                    # routable host IP/DNS for remote Docker containers reaching the runtime egress proxy / identity broker
-# proxy_port = 18080                          # optional fixed port for the egress proxy (0 = ephemeral)
+# proxy_host = "10.0.1.10"                    # routable host IP/DNS for remote Docker / k8s sandbox pods reaching the runtime egress proxy / identity broker
+# proxy_port = 18080                          # optional fixed port for the egress proxy (0 = ephemeral); starts eagerly on all replicas when set
+# proxy_signing_secret = "${AORG_CLUSTER_SECRET}" # optional HMAC-SHA256 secret for stateless cross-replica proxy lease tokens (defaults to AORG_CLUSTER_SECRET)
 # identity_port = 18081                       # optional fixed port for the cloud identity broker (0 = ephemeral)
 # external_proxy_url = "http://proxy:3128"    # optional external proxy URL for remote Docker / cloud backends
 # egress_enforced = true                      # confirm external firewall/network policy when routing remote proxy_only traffic to proxy_host
@@ -154,9 +155,11 @@ egress_enforced = true                                     # required when profi
 
 Agents executing shell commands **never receive real API keys or long-lived cloud credentials in their environment**:
 
-1. **Secret scrubbing:** Any variable named in `credentials[].secret_env` is explicitly stripped from sandbox process environments (after all profile, toolchain, and hook env merges).
+1. **Secret scrubbing & output redaction:** Any variable named in `credentials[].secret_env` is explicitly stripped from sandbox process environments (after all profile, toolchain, and hook env merges). As defense-in-depth, configured credential secret values (and their `Basic:` base64 encodings) are also redacted (`[REDACTED]`) from `sandbox_exec` stdout/stderr if an upstream echoes injected headers back in its response body.
 2. **Host-side Egress Credential Proxy & HTTPS Gateway (`egress = "proxy_only"`):**
    - Each sandbox receives an ephemeral, per-lease `Proxy-Authorization` token in `HTTP_PROXY` / `HTTPS_PROXY` (plus `NO_PROXY=127.0.0.1,localhost,host.docker.internal`).
+   - **Multi-replica Kubernetes ClusterIP Service support:** When `[sandboxes].proxy_port` is configured (matching the Helm chart's `<release>-sandbox-proxy` Service), `AgentSandboxManager` starts `SandboxEgressProxy` eagerly on every replica at startup. When `AORG_CLUSTER_SECRET` (automatically injected by the Helm chart) or `[sandboxes].proxy_signing_secret` is set, lease tokens are stateless HMAC-SHA256 signed tokens (`aorg_pxs1.<payload>.<sig>`, containing only policy metadata and `secret_env` names — never secret values) so any replica behind the ClusterIP Service validates and enforces the lease without local in-memory state.
+   - **Kubernetes `SandboxTemplate` DNS & `NetworkPolicy`:** When using `kubernetes-sigs/agent-sandbox` with `auto-org`'s egress `NetworkPolicy`, set `spec.networkPolicyManagement: Unmanaged` on `SandboxTemplate` (so `agent-sandbox-controller` does not auto-create a permissive `<template>-network-policy`) and `spec.podTemplate.spec.dnsPolicy: ClusterFirst` (so sandbox pods resolve in-cluster Services via cluster DNS instead of public DNS). Both are configured automatically by the `auto-org` Helm chart when `sandboxes.enabled=true`.
    - Unlisted domains receive `403 Forbidden` and emit a `SANDBOX_EGRESS_DENIED` audit event surfaced in Mission Control.
    - For plaintext HTTP requests matching `credentials[].hosts`, the proxy injects the configured header (`Authorization: Bearer ...`) directly on the wire.
    - For **HTTPS** targets (where `CONNECT` is an opaque TLS tunnel), the host proxy exposes an explicit **HTTPS Credential Gateway** via `AORG_CRED_GATEWAY_<RULE>` and `AORG_CRED_GATEWAY_TOKEN` (e.g. `http://host.docker.internal:<port>/_aorg_gateway/github/<path>` with header `X-Aorg-Proxy-Token: $AORG_CRED_GATEWAY_TOKEN`). The host verifies the target host against `rule.hosts`, opens the upstream TLS connection, injects the secret header, and disables redirects so credentials never leak to a third host. Use `scheme = "Bearer"` for REST APIs or `scheme = "Basic:<username>"` (e.g. `scheme = "Basic:x-access-token"`) for HTTP Basic upstreams such as Git Smart HTTP (`git clone`).

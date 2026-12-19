@@ -9,8 +9,13 @@ metadata:
   name: gh-builder-sandbox
   namespace: default
 spec:
+  # Prevent agent-sandbox-controller from creating a permissive default NetworkPolicy
+  # that overrides auto-org's egress NetworkPolicy.
+  networkPolicyManagement: Unmanaged
   podTemplate:
     spec:
+      # Use cluster DNS so sandbox pods can resolve in-cluster Services (e.g. sandbox-proxy).
+      dnsPolicy: ClusterFirst
       automountServiceAccountToken: false
       securityContext:
         runAsNonRoot: true

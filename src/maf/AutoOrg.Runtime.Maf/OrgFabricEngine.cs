@@ -2742,7 +2742,8 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
                     Files,
                     FileScope,
                     onAudit: (kind, detail) => RecordFlight(corrId, $"Sandbox:{agent.Name}", kind, detail),
-                    onFileCreated: f => RegisterCorrelationFiles(corrId, [f]));
+                    onFileCreated: f => RegisterCorrelationFiles(corrId, [f]),
+                    profile: sandboxProfile);
                 foreach (var st in sbxTools) aiTools.Add(st);
                 instructions += $"\n\nPORTABLE SANDBOX WORKSPACE:\n- Profile: {sandboxProfile.Name} (backend={boundSandbox.Backend}, id={boundSandbox.SandboxId}, workdir={boundSandbox.Workdir})\n- Use your `sandbox_*` tools to read, write, edit, list files, and run commands inside your persistent workspace.";
             }

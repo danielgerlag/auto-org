@@ -1243,4 +1243,214 @@ public sealed class PortableSandboxTests
             Assert.Equal("Bearer msi-live-token", poolAuthSeen);
         }
     }
+
+    [Fact]
+    public async Task EgressProxy_StatelessSignedLease_ValidatesAcrossReplicas_RejectsTamperedAndExpired()
+    {
+        using var upstream = new TcpListener(IPAddress.Loopback, 0);
+        upstream.Start();
+        int upPort = ((IPEndPoint)upstream.LocalEndpoint).Port;
+        string? receivedAuth = null;
+        using var cts = new CancellationTokenSource();
+        var serverTask = Task.Run(async () =>
+        {
+            while (!cts.IsCancellationRequested)
+            {
+                try
+                {
+                    using var c = await upstream.AcceptTcpClientAsync(cts.Token);
+                    await using var s = c.GetStream();
+                    var buf = new byte[4096];
+                    int n = await s.ReadAsync(buf, cts.Token);
+                    var head = Encoding.ASCII.GetString(buf, 0, Math.Max(0, n));
+                    foreach (var l in head.Split("\r\n"))
+                        if (l.StartsWith("Authorization:", StringComparison.OrdinalIgnoreCase))
+                            receivedAuth = l["Authorization:".Length..].Trim();
+                    var body = Encoding.UTF8.GetBytes("{\"replica\":\"ok\"}");
+                    await s.WriteAsync(Encoding.ASCII.GetBytes($"HTTP/1.1 200 OK\r\nContent-Length: {body.Length}\r\nConnection: close\r\n\r\n"), cts.Token);
+                    await s.WriteAsync(body, cts.Token);
+                }
+                catch { break; }
+            }
+        });
+
+        const string secretEnv = "AORG_TEST_STATELESS_PROXY_SECRET";
+        const string secretVal = "ghp_cross_replica_secret_987654321";
+        const string clusterSecret = "shared-cluster-hmac-secret-for-test";
+        Environment.SetEnvironmentVariable(secretEnv, secretVal);
+        try
+        {
+            var profile = new SandboxProfileEntry(
+                Name: "k8s-proxy",
+                Egress: "proxy_only",
+                AllowedHosts: [$"127.0.0.1:{upPort}"],
+                Credentials: [new SandboxCredentialRuleEntry("github", [$"127.0.0.1:{upPort}"], "Authorization", "Bearer", secretEnv)]);
+
+            await using var proxyA = new SandboxEgressProxy(IPAddress.Loopback, 0, signingSecret: clusterSecret);
+            await using var proxyB = new SandboxEgressProxy(IPAddress.Loopback, 0, signingSecret: clusterSecret);
+            await using var proxyOtherKey = new SandboxEgressProxy(IPAddress.Loopback, 0, signingSecret: "different-cluster-secret");
+
+            Assert.True(proxyA.UsesSignedTokens);
+            var token = proxyA.RegisterLease("Coder", "thread-42", profile);
+            Assert.StartsWith(SandboxEgressProxy.SignedTokenPrefix, token);
+            // Token payload must never contain the secret value
+            Assert.DoesNotContain(secretVal, token, StringComparison.Ordinal);
+
+            HttpClient MakeProxyClient(int port, string tok)
+            {
+                var wp = new WebProxy($"http://127.0.0.1:{port}") { Credentials = new NetworkCredential("aorg", tok) };
+                return new HttpClient(new SocketsHttpHandler { Proxy = wp, UseProxy = true, PreAuthenticate = true });
+            }
+
+            // Replica B (never called RegisterLease) accepts Replica A's signed token, enforces allowlist, and injects credential
+            using var clientB = MakeProxyClient(proxyB.Port, token);
+            using var okResp = await clientB.GetAsync($"http://127.0.0.1:{upPort}/repos");
+            Assert.Equal(HttpStatusCode.OK, okResp.StatusCode);
+            Assert.Equal($"Bearer {secretVal}", receivedAuth);
+
+            using var denyResp = await clientB.GetAsync("http://evil.invalid:80/exfil");
+            Assert.Equal(HttpStatusCode.Forbidden, denyResp.StatusCode);
+
+            // Credential gateway route also works on Replica B with X-Aorg-Proxy-Token
+            receivedAuth = null;
+            using var gwHttp = new HttpClient();
+            using var gwReq = new HttpRequestMessage(HttpMethod.Get, $"{proxyB.BuildGatewayUrl("github", "127.0.0.1")}/orgs");
+            gwReq.Headers.TryAddWithoutValidation("X-Aorg-Proxy-Token", token);
+            gwReq.Headers.TryAddWithoutValidation("X-Aorg-Target-Scheme", "http");
+            using var gwResp = await gwHttp.SendAsync(gwReq);
+            Assert.Equal(HttpStatusCode.OK, gwResp.StatusCode);
+            Assert.Equal($"Bearer {secretVal}", receivedAuth);
+
+            // Tampered signature is rejected with 407
+            var tamperedSig = token[..^1] + (token[^1] == 'A' ? 'B' : 'A');
+            using var clientTampered = MakeProxyClient(proxyB.Port, tamperedSig);
+            using var tamperedResp = await clientTampered.GetAsync($"http://127.0.0.1:{upPort}/repos");
+            Assert.Equal(HttpStatusCode.ProxyAuthenticationRequired, tamperedResp.StatusCode);
+
+            // Different signing secret is rejected with 407
+            using var clientOther = MakeProxyClient(proxyOtherKey.Port, token);
+            using var otherResp = await clientOther.GetAsync($"http://127.0.0.1:{upPort}/repos");
+            Assert.Equal(HttpStatusCode.ProxyAuthenticationRequired, otherResp.StatusCode);
+
+            // Expired signed token is rejected with 407 on Replica B
+            await using var proxyShortLived = new SandboxEgressProxy(
+                IPAddress.Loopback,
+                0,
+                signingSecret: clusterSecret,
+                leaseTtl: TimeSpan.FromSeconds(1));
+            var shortToken = proxyShortLived.RegisterLease("Coder", "thread-exp", profile);
+            await Task.Delay(1500);
+            using var clientExpired = MakeProxyClient(proxyB.Port, shortToken);
+            using var expiredResp = await clientExpired.GetAsync($"http://127.0.0.1:{upPort}/repos");
+            Assert.Equal(HttpStatusCode.ProxyAuthenticationRequired, expiredResp.StatusCode);
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable(secretEnv, null);
+            cts.Cancel();
+            upstream.Stop();
+            try { await serverTask; } catch { }
+        }
+    }
+
+    [Fact]
+    public async Task AgentSandboxManager_EagerlyStartsEgressProxy_WhenProxyPortConfigured()
+    {
+        int freePort;
+        using (var probe = new TcpListener(IPAddress.Loopback, 0))
+        {
+            probe.Start();
+            freePort = ((IPEndPoint)probe.LocalEndpoint).Port;
+        }
+
+        var tmp = Path.Combine(Path.GetTempPath(), $"aorg-eager-proxy-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tmp);
+        try
+        {
+            var binding = new SandboxBindingEntry(
+                Backend: "local_dir",
+                RootDir: tmp,
+                Options: new Dictionary<string, string>
+                {
+                    ["proxy_port"] = freePort.ToString(),
+                    ["proxy_signing_secret"] = "eager-cluster-secret"
+                });
+
+            await using var mgr = AgentSandboxManager.TryCreate(binding, tmp, new InMemoryAgentThreadStore(), null)!;
+            Assert.NotNull(mgr.EgressProxy);
+            Assert.Equal(freePort, mgr.EgressProxy!.Port);
+            Assert.True(mgr.EgressProxy.UsesSignedTokens);
+
+            using var tcp = new TcpClient();
+            await tcp.ConnectAsync(IPAddress.Loopback, freePort);
+            Assert.True(tcp.Connected);
+
+            // Without proxy_port / proxy_host, proxy stays lazy (null) until needed
+            var lazyBinding = new SandboxBindingEntry(Backend: "local_dir", RootDir: tmp);
+            await using var lazyMgr = AgentSandboxManager.TryCreate(lazyBinding, tmp, new InMemoryAgentThreadStore(), null)!;
+            Assert.Null(lazyMgr.EgressProxy);
+        }
+        finally
+        {
+            ForceDeleteDir(tmp);
+        }
+    }
+
+    [Fact]
+    public async Task SandboxExec_ScrubsConfiguredCredentialSecrets_FromStdoutAndStderr()
+    {
+        const string secretEnv = "AORG_TEST_SCRUB_BEARER_SECRET";
+        const string bearerSecret = "ghp_echoed_bearer_secret_424242";
+        const string basicSecret = "pat_echoed_basic_secret_999999";
+        var basicB64 = Convert.ToBase64String(Encoding.UTF8.GetBytes($"x-access-token:{basicSecret}"));
+        Environment.SetEnvironmentVariable(secretEnv, bearerSecret);
+
+        var tmp = Path.Combine(Path.GetTempPath(), $"aorg-scrub-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tmp);
+        try
+        {
+            var profile = new SandboxProfileEntry(
+                Name: "scrub-test",
+                Egress: "allow_all",
+                Credentials:
+                [
+                    new SandboxCredentialRuleEntry("api", ["api.example.com"], "Authorization", "Bearer", secretEnv),
+                    new SandboxCredentialRuleEntry("git", ["github.com"], "Authorization", "Basic:x-access-token", SecretValue: basicSecret)
+                ]);
+
+            var raw = new SandboxExecResult(
+                0,
+                $"Authorization: Bearer {bearerSecret} ok",
+                $"err basic={basicB64} raw={basicSecret}",
+                5);
+            var scrubbed = SandboxSecretScrubber.ScrubExecResult(raw, profile);
+            Assert.DoesNotContain(bearerSecret, scrubbed.Stdout, StringComparison.Ordinal);
+            Assert.DoesNotContain(basicSecret, scrubbed.Stderr, StringComparison.Ordinal);
+            Assert.DoesNotContain(basicB64, scrubbed.Stderr, StringComparison.Ordinal);
+            Assert.Contains(SandboxSecretScrubber.RedactedPlaceholder, scrubbed.Stdout);
+            Assert.Contains(SandboxSecretScrubber.RedactedPlaceholder, scrubbed.Stderr);
+            Assert.Contains("ok", scrubbed.Stdout);
+
+            var binding = new SandboxBindingEntry(
+                Backend: "local_dir",
+                RootDir: tmp,
+                Profiles: new Dictionary<string, SandboxProfileEntry> { ["scrub-test"] = profile },
+                Options: new Dictionary<string, string> { ["trust_local_exec"] = "true" });
+            await using var mgr = AgentSandboxManager.TryCreate(binding, tmp, new InMemoryAgentThreadStore(), null)!;
+            var acq = await mgr.AcquireAsync("ScrubAgent", "t-scrub", profile);
+            var cmd = OperatingSystem.IsWindows()
+                ? $"echo stdout:{bearerSecret} & echo stderr:{basicB64} 1>&2"
+                : $"printf 'stdout:%s\\n' '{bearerSecret}'; printf 'stderr:%s\\n' '{basicB64}' >&2";
+            var execRes = await acq.Sandbox.ExecAsync(new SandboxExecRequest(cmd));
+            Assert.DoesNotContain(bearerSecret, execRes.Stdout, StringComparison.Ordinal);
+            Assert.DoesNotContain(basicB64, execRes.Stderr, StringComparison.Ordinal);
+            Assert.Contains(SandboxSecretScrubber.RedactedPlaceholder, execRes.Stdout);
+            Assert.Contains(SandboxSecretScrubber.RedactedPlaceholder, execRes.Stderr);
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable(secretEnv, null);
+            ForceDeleteDir(tmp);
+        }
+    }
 }

@@ -57,6 +57,7 @@ public sealed class AgentSandboxManager : IAsyncDisposable
             ResolveTurnLockAgent = resolveTurnLockAgent
         };
         Provider = AgentSandboxFactory.Create(ctx);
+        TryStartEgressProxyEagerly();
         _reaperTask = Task.Run(RunIdleReaperLoopAsync);
     }
 
@@ -119,8 +120,13 @@ public sealed class AgentSandboxManager : IAsyncDisposable
     public SandboxProfileEntry? TryGetProfile(string profileName)
         => Binding.ProfileMap.TryGetValue(profileName, out var p) ? p : null;
 
-    public Task<SandboxAcquireResult> AcquireAsync(string agentName, string threadKey, SandboxProfileEntry profile, CancellationToken ct = default)
-        => Provider.AcquireAsync(agentName, threadKey, profile, ct);
+    public async Task<SandboxAcquireResult> AcquireAsync(string agentName, string threadKey, SandboxProfileEntry profile, CancellationToken ct = default)
+    {
+        var result = await Provider.AcquireAsync(agentName, threadKey, profile, ct).ConfigureAwait(false);
+        if (profile.Credentials is { Count: > 0 })
+            return result with { Sandbox = new SecretScrubbingSandbox(result.Sandbox, profile) };
+        return result;
+    }
 
     public Task<SandboxLeaseRef?> SnapshotAsync(string agentName, string threadKey, CancellationToken ct = default)
         => Provider.SnapshotAsync(agentName, threadKey, ct);
@@ -259,9 +265,110 @@ public sealed class AgentSandboxManager : IAsyncDisposable
         if (EgressProxy is not null) return EgressProxy;
         lock (_servicesLock)
         {
-            EgressProxy ??= new SandboxEgressProxy(bindAddress, port, RecordUnifiedAudit);
+            EgressProxy ??= new SandboxEgressProxy(
+                bindAddress,
+                port,
+                RecordUnifiedAudit,
+                signingSecret: ResolveProxySigningSecret(),
+                resolveProfile: TryGetProfile);
             return EgressProxy;
         }
+    }
+
+    private void TryStartEgressProxyEagerly()
+    {
+        var externalProxyUrl = Binding.Options?.GetValueOrDefault("external_proxy_url")?.Trim();
+        var hasExternalProxy = !string.IsNullOrWhiteSpace(externalProxyUrl);
+        int proxyPort = ResolveConfiguredProxyPort();
+        var customProxyHost = Binding.Options?.GetValueOrDefault("proxy_host")?.Trim();
+        bool anyProfileNeedsProxy = Binding.ProfileMap.Values.Any(ProfileNeedsProxy);
+        bool anyProfileHasCredentials = Binding.ProfileMap.Values.Any(p => p.Credentials is { Count: > 0 });
+
+        bool shouldStart = (!hasExternalProxy && proxyPort > 0)
+            || (!hasExternalProxy && !string.IsNullOrWhiteSpace(customProxyHost) && anyProfileNeedsProxy)
+            || (hasExternalProxy && proxyPort > 0 && anyProfileHasCredentials);
+        if (!shouldStart)
+            return;
+
+        bool isContainerBackend = Binding.Backend.Trim().ToLowerInvariant() is "docker" or "oci";
+        var bindAddr = (isContainerBackend || !string.IsNullOrWhiteSpace(customProxyHost))
+            ? IPAddress.Any
+            : IPAddress.Loopback;
+        EnsureEgressProxy(bindAddr, proxyPort);
+    }
+
+    private int ResolveConfiguredProxyPort()
+    {
+        if (Binding.Options?.TryGetValue("proxy_port", out var rawProxyPort) == true
+            && int.TryParse(rawProxyPort, out var parsedProxyPort)
+            && parsedProxyPort is >= 1 and <= 65535)
+            return parsedProxyPort;
+        return 0;
+    }
+
+    private string? ResolveProxySigningSecret()
+    {
+        var explicitSecret = Binding.Options?.GetValueOrDefault("proxy_signing_secret")?.Trim();
+        if (!string.IsNullOrWhiteSpace(explicitSecret))
+            return explicitSecret;
+        var clusterSecret = Environment.GetEnvironmentVariable("AORG_CLUSTER_SECRET")?.Trim();
+        return string.IsNullOrWhiteSpace(clusterSecret) ? null : clusterSecret;
+    }
+
+    private static bool ProfileNeedsProxy(SandboxProfileEntry profile)
+        => string.Equals(profile.Egress, "proxy_only", StringComparison.OrdinalIgnoreCase)
+           || (profile.Credentials is { Count: > 0 });
+
+    private sealed class SecretScrubbingSandbox(IAgentSandbox inner, SandboxProfileEntry profile) : IAgentSandbox
+    {
+        public string AgentName => inner.AgentName;
+        public string ThreadKey => inner.ThreadKey;
+        public string ProfileName => inner.ProfileName;
+        public string Backend => inner.Backend;
+        public string SandboxId => inner.SandboxId;
+        public string Workdir => inner.Workdir;
+        public SandboxLeaseRef CurrentLease => inner.CurrentLease;
+
+        public async Task<SandboxExecResult> ExecAsync(SandboxExecRequest request, CancellationToken ct = default)
+        {
+            var res = await inner.ExecAsync(request, ct).ConfigureAwait(false);
+            return SandboxSecretScrubber.ScrubExecResult(res, profile);
+        }
+
+        public Task<IReadOnlyList<SandboxFileEntry>> ListFilesAsync(string relativePath = ".", CancellationToken ct = default)
+            => inner.ListFilesAsync(relativePath, ct);
+
+        public Task<byte[]> ReadFileBytesAsync(string relativePath, long maxBytes = 10 * 1024 * 1024, CancellationToken ct = default)
+            => inner.ReadFileBytesAsync(relativePath, maxBytes, ct);
+
+        public Task<string> ReadFileTextAsync(string relativePath, long maxBytes = 2 * 1024 * 1024, CancellationToken ct = default)
+            => inner.ReadFileTextAsync(relativePath, maxBytes, ct);
+
+        public Task WriteFileBytesAsync(string relativePath, ReadOnlyMemory<byte> bytes, CancellationToken ct = default)
+            => inner.WriteFileBytesAsync(relativePath, bytes, ct);
+
+        public Task WriteFileTextAsync(string relativePath, string content, CancellationToken ct = default)
+            => inner.WriteFileTextAsync(relativePath, content, ct);
+
+        public Task<bool> EditFileAsync(string relativePath, string oldText, string newText, CancellationToken ct = default)
+            => inner.EditFileAsync(relativePath, oldText, newText, ct);
+
+        public Task<bool> DeleteFileAsync(string relativePath, CancellationToken ct = default)
+            => inner.DeleteFileAsync(relativePath, ct);
+
+        public Task<byte[]> ExportWorkspaceTarGzAsync(CancellationToken ct = default)
+            => inner.ExportWorkspaceTarGzAsync(ct);
+
+        public Task ImportWorkspaceTarGzAsync(ReadOnlyMemory<byte> tarGzBytes, CancellationToken ct = default)
+            => inner.ImportWorkspaceTarGzAsync(tarGzBytes, ct);
+
+        public Task<SandboxLeaseRef> SnapshotAsync(CancellationToken ct = default)
+            => inner.SnapshotAsync(ct);
+
+        public Task DestroyAsync(bool purgeWorkspace = false, CancellationToken ct = default)
+            => inner.DestroyAsync(purgeWorkspace, ct);
+
+        public ValueTask DisposeAsync() => inner.DisposeAsync();
     }
 
     private SandboxIdentityBroker EnsureIdentityBroker(IPAddress bindAddress, int port = 0)

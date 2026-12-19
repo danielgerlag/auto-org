@@ -17,7 +17,8 @@ public static class SandboxAiTools
         IFileStore? fileStore,
         string fileScope,
         Action<string, string>? onAudit = null,
-        Action<OrgFile>? onFileCreated = null)
+        Action<OrgFile>? onFileCreated = null,
+        SandboxProfileEntry? profile = null)
     {
         var tools = new List<AITool>();
 
@@ -35,14 +36,15 @@ public static class SandboxAiTools
                     var res = await sandbox.ExecAsync(
                         new SandboxExecRequest(command, working_directory, Math.Clamp(timeout_sec ?? 60, 1, 300)),
                         ct).ConfigureAwait(false);
-                    onAudit?.Invoke("SANDBOX_EXEC", $"exit={res.ExitCode} ms={res.DurationMs} cmd={command}");
+                    var scrubbed = SandboxSecretScrubber.ScrubExecResult(res, profile);
+                    onAudit?.Invoke("SANDBOX_EXEC", $"exit={scrubbed.ExitCode} ms={scrubbed.DurationMs} cmd={command}");
                     return JsonSerializer.Serialize(new
                     {
-                        exit_code = res.ExitCode,
-                        stdout = res.Stdout,
-                        stderr = res.Stderr,
-                        duration_ms = res.DurationMs,
-                        timed_out = res.TimedOut
+                        exit_code = scrubbed.ExitCode,
+                        stdout = scrubbed.Stdout,
+                        stderr = scrubbed.Stderr,
+                        duration_ms = scrubbed.DurationMs,
+                        timed_out = scrubbed.TimedOut
                     });
                 }
                 catch (SandboxException ex)
