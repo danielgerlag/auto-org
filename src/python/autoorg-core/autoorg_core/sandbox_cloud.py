@@ -9,12 +9,13 @@ import json
 import os
 from pathlib import Path
 import shlex
+import subprocess
 import tarfile
 import threading
 import time
 from typing import Any, Callable
 from urllib.error import HTTPError
-from urllib.parse import quote
+from urllib.parse import quote, urlencode
 from urllib.request import Request, urlopen
 import uuid
 
@@ -772,7 +773,158 @@ class KubernetesAgentSandbox(_BaseRemoteSandbox):
             self._provider._lease_store.delete(self.agent_name, self.thread_key)
 
 
+_ACA_DEFAULT_SCOPE = "https://dynamicsessions.io/.default"
+_ACA_DEFAULT_SHELL_API_VERSION = "2025-02-02-preview"
+_ACA_DEFAULT_CODE_API_VERSION = "2024-02-02-preview"
+_ACA_DEFAULT_WORKDIR = "/mnt/data"
+_ACA_TOKEN_REFRESH_BUFFER_SEC = 300.0
+
+
+def _is_aca_v2025_or_newer(api_version: str) -> bool:
+    v = (api_version or "").strip()
+    return len(v) >= 4 and v[:4].isdigit() and int(v[:4]) >= 2025
+
+
+def _aca_scope_to_resource(scope: str) -> str:
+    s = scope.strip()
+    if s.lower().endswith("/.default"):
+        return s[: -len("/.default")]
+    return s.rstrip("/")
+
+
+def _split_aca_path(rel: str) -> tuple[str | None, str]:
+    idx = rel.rfind("/")
+    return (None, rel) if idx < 0 else (rel[:idx], rel[idx + 1 :])
+
+
+def _escape_path_segments(rel: str) -> str:
+    return "/".join(quote(seg, safe="") for seg in rel.split("/"))
+
+
+def _parse_oauth_token_response(payload: dict[str, Any]) -> tuple[str, float]:
+    token = str(payload.get("access_token") or payload.get("accessToken") or "").strip()
+    if not token:
+        raise ValueError("Token response did not contain 'access_token' or 'accessToken'.")
+    now = time.time()
+    expires_on = now + 2700.0
+    raw_exp = payload.get("expires_on") if payload.get("expires_on") is not None else payload.get("expiresOn")
+    if raw_exp is not None:
+        if isinstance(raw_exp, (int, float)):
+            expires_on = float(raw_exp)
+        elif isinstance(raw_exp, str) and raw_exp.strip():
+            s = raw_exp.strip()
+            try:
+                expires_on = float(int(s))
+            except ValueError:
+                try:
+                    dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+                    if dt.tzinfo is None:
+                        dt = dt.replace(tzinfo=timezone.utc)
+                    expires_on = dt.timestamp()
+                except ValueError:
+                    pass
+    elif payload.get("expires_in") is not None:
+        try:
+            expires_on = now + float(payload["expires_in"])
+        except (TypeError, ValueError):
+            pass
+    return token, expires_on
+
+
+def _try_parse_aca_exit_code(obj: Any, key: str) -> tuple[bool, int, bool]:
+    if not isinstance(obj, dict) or key not in obj or obj[key] is None:
+        return False, 0, False
+    val = obj[key]
+    if isinstance(val, bool):
+        return False, 0, False
+    if isinstance(val, int):
+        return True, val, False
+    if isinstance(val, str):
+        s = val.strip()
+        if not s:
+            return False, 0, False
+        try:
+            return True, int(s), False
+        except ValueError:
+            pass
+        low = s.lower()
+        if low == "succeeded":
+            return True, 0, False
+        if low == "timedout":
+            return True, 124, True
+        if low in ("failed", "error"):
+            return True, 1, False
+    return False, 0, False
+
+
+def _parse_aca_exec_response(data: dict[str, Any], fallback_duration_ms: int) -> SandboxExecResult:
+    result_obj = data.get("result") if isinstance(data.get("result"), dict) else None
+    props_obj = data.get("properties") if isinstance(data.get("properties"), dict) else None
+
+    def _pick_str(key: str) -> str:
+        for src in (result_obj, props_obj, data):
+            if isinstance(src, dict) and isinstance(src.get(key), str):
+                return src[key]
+        return ""
+
+    duration_ms = fallback_duration_ms
+    for src in (result_obj, props_obj, data):
+        if isinstance(src, dict) and isinstance(src.get("executionTimeInMilliseconds"), (int, float)):
+            duration_ms = int(src["executionTimeInMilliseconds"])
+            break
+
+    exit_code = 0
+    timed_out = False
+    for src, key in (
+        (result_obj, "exitCode"),
+        (props_obj, "exitCode"),
+        (data, "exitCode"),
+        (data, "status"),
+        (props_obj, "status"),
+        (result_obj, "status"),
+    ):
+        found, code, to = _try_parse_aca_exit_code(src, key)
+        if found:
+            exit_code = code
+            timed_out = to
+            break
+
+    return SandboxExecResult(exit_code, _pick_str("stdout"), _pick_str("stderr"), duration_ms, timed_out)
+
+
+def _parse_aca_file_list(
+    data: dict[str, Any],
+    requested_rel: str,
+    is_v2025: bool,
+    readonly_set: set[str],
+) -> list[SandboxFileEntry]:
+    now = utc_now_iso()
+    out: list[SandboxFileEntry] = []
+    for item in data.get("value") or []:
+        if not isinstance(item, dict):
+            continue
+        p = item.get("properties") if isinstance(item.get("properties"), dict) else item
+        raw_name = str(p.get("filename") or p.get("name") or "").lstrip("/")
+        if not raw_name:
+            continue
+        full_path = f"{requested_rel}/{raw_name}" if (is_v2025 and requested_rel != "." and "/" not in raw_name) else raw_name
+        if not is_v2025 and requested_rel != ".":
+            if full_path != requested_rel and not full_path.startswith(requested_rel + "/"):
+                continue
+        is_dir = str(p.get("type") or "").strip().lower() == "directory"
+        raw_size = p.get("size") if p.get("size") is not None else p.get("sizeInBytes")
+        size = 0 if is_dir else int(raw_size or 0)
+        modified = str(p.get("lastModifiedAt") or p.get("lastModifiedTime") or now)
+        out.append(SandboxFileEntry(full_path, is_dir, size, modified, full_path in readonly_set))
+    return out
+
+
 class AcaOrRemoteSandbox(_BaseRemoteSandbox):
+    def __init__(self, provider: Any, profile_cfg: dict[str, Any], readonly_set: set[str], lease: SandboxLeaseRef, hooks: SandboxRuntimeHooks | None) -> None:
+        super().__init__(provider, profile_cfg, readonly_set, lease, hooks)
+        if self.backend == "aca_sandbox":
+            self.workdir = provider._resolve_aca_workdir(profile_cfg)
+
     def _aca_url(self, path_and_query: str) -> str:
         sep = "&" if "?" in path_and_query else "?"
         return f"{self._provider._endpoint.rstrip('/')}{path_and_query}{sep}api-version={quote(self._provider._api_version, safe='')}"
@@ -780,15 +932,10 @@ class AcaOrRemoteSandbox(_BaseRemoteSandbox):
     def list_files(self, relative_path: str = ".") -> list[SandboxFileEntry]:
         if self.backend != "aca_sandbox":
             return super().list_files(relative_path)
-        resolve_jailed_posix_path(self.workdir, relative_path)
-        data = _http_json("GET", self._aca_url(f"/files?identifier={quote(self.sandbox_id, safe='')}"), headers=self._provider._headers())
-        now = utc_now_iso()
-        out: list[SandboxFileEntry] = []
-        for item in data.get("value") or []:
-            p = item.get("properties") if isinstance(item.get("properties"), dict) else item
-            fn = str(p.get("filename") or "")
-            out.append(SandboxFileEntry(fn, False, int(p.get("size") or 0), now, fn in self._readonly))
-        return out
+        _, rel = resolve_jailed_posix_path(self.workdir, relative_path)
+        url = self._aca_url(self._provider._build_aca_list_path(self.sandbox_id, rel))
+        data = self._provider._aca_json("GET", url)
+        return _parse_aca_file_list(data, rel, self._provider._aca_is_v2025, self._readonly)
 
     def read_file_bytes(self, relative_path: str, max_bytes: int = 10 * 1024 * 1024) -> bytes:
         if self.backend != "aca_sandbox":
@@ -796,13 +943,12 @@ class AcaOrRemoteSandbox(_BaseRemoteSandbox):
         _, rel = resolve_jailed_posix_path(self.workdir, relative_path)
         if rel == ".":
             raise SandboxError("PATH_JAIL_VIOLATION", "Cannot read workspace root as file.")
-        req = Request(self._aca_url(f"/files/content/{quote(rel, safe='')}?identifier={quote(self.sandbox_id, safe='')}"), headers=self._provider._headers(), method="GET")
+        url = self._aca_url(self._provider._build_aca_download_path(self.sandbox_id, rel))
         try:
-            with urlopen(req, timeout=120) as resp:
-                data = resp.read(max_bytes + 1)
-                if len(data) > max_bytes:
-                    raise SandboxError("PROVIDER_ERROR", f"File '{relative_path}' exceeds max {max_bytes} bytes.")
-                return data
+            data = self._provider._aca_request_bytes("GET", url, max_bytes=max_bytes)
+            if len(data) > max_bytes:
+                raise SandboxError("PROVIDER_ERROR", f"File '{relative_path}' exceeds max {max_bytes} bytes.")
+            return data
         except HTTPError as err:
             if err.code == 404:
                 raise SandboxError("NOT_FOUND", f"File '{relative_path}' not found.") from err
@@ -815,16 +961,15 @@ class AcaOrRemoteSandbox(_BaseRemoteSandbox):
         _, rel = resolve_jailed_posix_path(self.workdir, relative_path)
         if rel == ".":
             raise SandboxError("PATH_JAIL_VIOLATION", "Cannot write workspace root as file.")
+        upload_name = _split_aca_path(rel)[1] if self._provider._aca_is_v2025 else rel
         boundary = f"----AorgBoundary{uuid.uuid4().hex}"
         body = (
             f"--{boundary}\r\n"
-            f'Content-Disposition: form-data; name="file"; filename="{rel}"\r\n'
+            f'Content-Disposition: form-data; name="file"; filename="{upload_name}"\r\n'
             f"Content-Type: application/octet-stream\r\n\r\n"
         ).encode("utf-8") + data + f"\r\n--{boundary}--\r\n".encode("utf-8")
-        hdrs = {**self._provider._headers(), "Content-Type": f"multipart/form-data; boundary={boundary}"}
-        req = Request(self._aca_url(f"/files?identifier={quote(self.sandbox_id, safe='')}"), data=body, headers=hdrs, method="POST")
-        with urlopen(req, timeout=120):
-            pass
+        url = self._aca_url(self._provider._build_aca_upload_path(self.sandbox_id, rel))
+        self._provider._aca_request_bytes("POST", url, body=body, content_type=f"multipart/form-data; boundary={boundary}")
 
     def delete_file(self, relative_path: str) -> bool:
         if self.backend != "aca_sandbox":
@@ -833,17 +978,17 @@ class AcaOrRemoteSandbox(_BaseRemoteSandbox):
         _, rel = resolve_jailed_posix_path(self.workdir, relative_path)
         if rel == ".":
             raise SandboxError("PATH_JAIL_VIOLATION", "Cannot delete workspace root.")
-        req = Request(self._aca_url(f"/files/{quote(rel, safe='')}?identifier={quote(self.sandbox_id, safe='')}"), headers=self._provider._headers(), method="DELETE")
+        url = self._aca_url(self._provider._build_aca_delete_path(self.sandbox_id, rel))
         try:
-            with urlopen(req, timeout=60):
-                return True
+            self._provider._aca_request_bytes("DELETE", url, timeout=60)
+            return True
         except HTTPError:
             return False
 
     def export_workspace_tar_gz(self) -> bytes:
         if self.backend != "aca_sandbox":
             return super().export_workspace_tar_gz()
-        entries = self.list_files(".")
+        entries = self._provider._list_aca_regular_files_recursive(self.sandbox_id, self._readonly)
         buf = io.BytesIO()
         with tarfile.open(fileobj=buf, mode="w:gz") as tf:
             for e in entries:
@@ -857,13 +1002,38 @@ class AcaOrRemoteSandbox(_BaseRemoteSandbox):
 
     def exec(self, command: str, working_directory: str | None = None, timeout_sec: int = 60, extra_env: dict[str, str] | None = None) -> SandboxExecResult:
         t0 = time.monotonic()
-        hdrs = self._provider._headers()
-        merged_env = _build_merged_remote_env(self._profile, self._provider._cfg, self._hooks, extra_env)
+        effective_profile = {**self._profile, "workdir": self.workdir}
+        merged_env = _build_merged_remote_env(effective_profile, self._provider._cfg, self._hooks, extra_env)
         if self.backend == "aca_sandbox":
-            url = self._aca_url(f"/code/execute?identifier={quote(self.sandbox_id, safe='')}")
-            r = _http_json("POST", url, {"properties": {"codeInputType": "inline", "executionType": "synchronous", "code": command, "environment": merged_env}}, hdrs)
-            p = r.get("properties") if isinstance(r.get("properties"), dict) else r
-            return SandboxExecResult(int(p.get("exitCode", 0)), str(p.get("stdout", "")), str(p.get("stderr", "")), int((time.monotonic() - t0) * 1000))
+            if not self._provider._aca_is_code_pool:
+                parts: list[str] = []
+                if working_directory:
+                    exec_dir = resolve_jailed_posix_path(self.workdir, working_directory)[0]
+                    parts.append(f"cd {shlex.quote(exec_dir)} || exit $?; ")
+                elif self.workdir != _ACA_DEFAULT_WORKDIR:
+                    parts.append(f"cd {shlex.quote(self.workdir)} || exit $?; ")
+                for ek, ev in merged_env.items():
+                    if ek and ek.isidentifier():
+                        parts.append(f"export {ek}={shlex.quote(str(ev))}; ")
+                parts.append(command)
+                url = self._aca_url(f"/executions?identifier={quote(self.sandbox_id, safe='')}")
+                r = self._provider._aca_json("POST", url, {"shellCommand": "".join(parts)})
+            else:
+                prelude_lines: list[str] = []
+                if merged_env:
+                    prelude_lines.append(f"import os as _aorg_os; _aorg_os.environ.update({json.dumps(merged_env)})")
+                if working_directory:
+                    exec_dir = resolve_jailed_posix_path(self.workdir, working_directory)[0]
+                    prelude_lines.append(f"import os as _aorg_os; _aorg_os.chdir({json.dumps(exec_dir)})")
+                full_code = ("\n".join(prelude_lines) + "\n" + command) if prelude_lines else command
+                if self._provider._aca_is_v2025:
+                    url = self._aca_url(f"/executions?identifier={quote(self.sandbox_id, safe='')}")
+                    r = self._provider._aca_json("POST", url, {"codeInputType": "inline", "executionType": "synchronous", "code": full_code})
+                else:
+                    url = self._aca_url(f"/code/execute?identifier={quote(self.sandbox_id, safe='')}")
+                    r = self._provider._aca_json("POST", url, {"properties": {"codeInputType": "inline", "executionType": "synchronous", "code": full_code}})
+            return _parse_aca_exec_response(r, int((time.monotonic() - t0) * 1000))
+        hdrs = self._provider._headers()
         exec_dir = resolve_jailed_posix_path(self.workdir, working_directory)[0] if working_directory else self.workdir
         url = f"{self._provider._endpoint.rstrip('/')}/sandboxes/{quote(self.sandbox_id, safe='')}/exec"
         r = _http_json("POST", url, {"command": command, "workdir": exec_dir, "timeoutSec": timeout_sec, "env": merged_env}, hdrs)
@@ -942,7 +1112,7 @@ class CloudSandboxProvider:
         explicit_ns = str(sandboxes_cfg.get("namespace") or "").strip()
         env_ns = os.environ.get("AORG_K8S_NAMESPACE", "").strip()
         self._configured_namespace: str | None = explicit_ns or env_ns or None
-        self._template = str(sandboxes_cfg.get("template") or "aorg-agent-sandbox")
+        self._template = str(sandboxes_cfg.get("template") or "").strip() or "aorg-agent-sandbox"
         self._k8s_api_version = str(sandboxes_cfg.get("api_version") or "extensions.agents.x-k8s.io/v1beta1")
         self._k8s_container: str | None = str(sandboxes_cfg.get("container") or "").strip() or None
         raw_wait = sandboxes_cfg.get("wait_timeout_sec")
@@ -967,7 +1137,23 @@ class CloudSandboxProvider:
             or os.environ.get("AZURE_ACA_SANDBOX_KEY" if backend_name == "aca_sandbox" else f"{env_prefix}_API_KEY")
             or ""
         ).strip()
-        self._api_version = str(sandboxes_cfg.get("api_version") or "2024-02-02-preview")
+        self._aca_pool_type = str(
+            sandboxes_cfg.get("pool_type")
+            or sandboxes_cfg.get("container_type")
+            or "shell"
+        ).strip().lower()
+        self._aca_is_code_pool = self._aca_pool_type in ("python", "pythonlts", "code", "codeinterpreter", "code_interpreter")
+        explicit_api_ver = str(sandboxes_cfg.get("api_version") or "").strip()
+        self._api_version = explicit_api_ver or (_ACA_DEFAULT_CODE_API_VERSION if self._aca_is_code_pool else _ACA_DEFAULT_SHELL_API_VERSION)
+        self._aca_is_v2025 = _is_aca_v2025_or_newer(self._api_version)
+        self._aca_auth_scope = str(sandboxes_cfg.get("auth_scope") or _ACA_DEFAULT_SCOPE).strip()
+        self._aca_mi_client_id = str(sandboxes_cfg.get("managed_identity_client_id") or os.environ.get("AZURE_CLIENT_ID") or "").strip() or None
+        self._aca_default_workdir = str(sandboxes_cfg.get("workdir") or _ACA_DEFAULT_WORKDIR).strip() or _ACA_DEFAULT_WORKDIR
+        self._aca_token_acquirer: Callable[[str, str | None], tuple[str, float]] | None = sandboxes_cfg.get("_token_acquirer")
+        self._aca_token_lock = threading.Lock()
+        self._aca_cached_token: str | None = None
+        self._aca_cached_expiry: float = 0.0
+        self._aca_azure_cred: Any = None
         self.backend_description = f"{backend_name} ({self._endpoint or self._resolve_k8s_namespace()})"
         self._active: dict[tuple[str, str], Any] = {}
         self._audit: deque[SandboxAuditEvent] = deque(maxlen=1000)
@@ -1073,25 +1259,268 @@ class CloudSandboxProvider:
             f"Failed to create {self.backend_name} sandbox (HTTP {status_code}){suffix}",
         )
 
-    def _purge_aca_session_files(self, sandbox_id: str) -> None:
-        sep = "&" if "?" in f"/files?identifier={quote(sandbox_id, safe='')}" else "?"
-        list_url = f"{self._endpoint.rstrip('/')}/files?identifier={quote(sandbox_id, safe='')}{sep}api-version={quote(self._api_version, safe='')}"
-        data = _http_json("GET", list_url, headers=self._headers())
-        for item in data.get("value") or []:
-            p = item.get("properties") if isinstance(item.get("properties"), dict) else item
-            fname = str(p.get("filename") or "").strip()
-            if not fname:
-                continue
-            del_url = f"{self._endpoint.rstrip('/')}/files/{quote(fname, safe='')}?identifier={quote(sandbox_id, safe='')}&api-version={quote(self._api_version, safe='')}"
-            req = Request(del_url, headers=self._headers(), method="DELETE")
+    def _resolve_aca_workdir(self, profile_cfg: dict[str, Any]) -> str:
+        raw = str(profile_cfg.get("workdir") or "").strip()
+        if not raw or raw == "/workspace":
+            return self._aca_default_workdir
+        return raw
+
+    def _normalize_aca_profile(self, profile_cfg: dict[str, Any]) -> dict[str, Any]:
+        raw = str(profile_cfg.get("workdir") or "").strip()
+        effective_workdir = self._resolve_aca_workdir(profile_cfg)
+        normalized = {**profile_cfg, "workdir": effective_workdir}
+        if (not raw or raw == "/workspace") and profile_cfg.get("seed_files"):
+            remapped = []
+            for sf in profile_cfg.get("seed_files") or []:
+                if not isinstance(sf, dict):
+                    remapped.append(sf)
+                    continue
+                dest = str(sf.get("dest") or "/workspace").replace("\\", "/").strip()
+                if dest == "/workspace":
+                    remapped.append({**sf, "dest": effective_workdir})
+                elif dest.startswith("/workspace/"):
+                    remapped.append({**sf, "dest": f"{effective_workdir}/{dest[len('/workspace/'):]}"})
+                else:
+                    remapped.append(sf)
+            normalized["seed_files"] = remapped
+        return normalized
+
+    def _build_aca_list_path(self, sandbox_id: str, rel: str) -> str:
+        id_esc = quote(sandbox_id, safe="")
+        if self._aca_is_v2025 and rel != ".":
+            return f"/files?identifier={id_esc}&path={quote(rel, safe='')}"
+        return f"/files?identifier={id_esc}"
+
+    def _build_aca_upload_path(self, sandbox_id: str, rel: str) -> str:
+        id_esc = quote(sandbox_id, safe="")
+        if not self._aca_is_v2025:
+            return f"/files/upload?identifier={id_esc}"
+        parent, _ = _split_aca_path(rel)
+        return f"/files?identifier={id_esc}&path={quote(parent, safe='')}" if parent else f"/files?identifier={id_esc}"
+
+    def _build_aca_download_path(self, sandbox_id: str, rel: str) -> str:
+        id_esc = quote(sandbox_id, safe="")
+        if not self._aca_is_v2025:
+            return f"/files/content/{_escape_path_segments(rel)}?identifier={id_esc}"
+        parent, name = _split_aca_path(rel)
+        if parent:
+            return f"/files/{quote(name, safe='')}/content?identifier={id_esc}&path={quote(parent, safe='')}"
+        return f"/files/{quote(name, safe='')}/content?identifier={id_esc}"
+
+    def _build_aca_delete_path(self, sandbox_id: str, rel: str) -> str:
+        id_esc = quote(sandbox_id, safe="")
+        if not self._aca_is_v2025:
+            return f"/files/{_escape_path_segments(rel)}?identifier={id_esc}"
+        parent, name = _split_aca_path(rel)
+        if parent:
+            return f"/files/{quote(name, safe='')}/?identifier={id_esc}&path={quote(parent, safe='')}".replace("/?", "?")
+        return f"/files/{quote(name, safe='')}?identifier={id_esc}"
+
+    def _acquire_aca_entra_token(self) -> tuple[str, float]:
+        if self._aca_token_acquirer is not None:
+            return self._aca_token_acquirer(self._aca_auth_scope, self._aca_mi_client_id)
+
+        errors: list[str] = []
+        resource = _aca_scope_to_resource(self._aca_auth_scope)
+
+        # 1. Optional azure.identity.DefaultAzureCredential
+        try:
+            from azure.identity import DefaultAzureCredential  # type: ignore[import-not-found]
+            if self._aca_azure_cred is None:
+                kwargs = {"managed_identity_client_id": self._aca_mi_client_id} if self._aca_mi_client_id else {}
+                self._aca_azure_cred = DefaultAzureCredential(**kwargs)
+            tok = self._aca_azure_cred.get_token(self._aca_auth_scope)
+            return str(tok.token), float(tok.expires_on)
+        except ImportError:
+            pass
+        except Exception as exc:
+            errors.append(f"DefaultAzureCredential: {exc}")
+
+        # 2. ACA / App Service Managed Identity (IDENTITY_ENDPOINT + IDENTITY_HEADER)
+        id_ep = os.environ.get("IDENTITY_ENDPOINT", "").strip()
+        id_hdr = os.environ.get("IDENTITY_HEADER", "").strip()
+        if id_ep and id_hdr:
             try:
-                with urlopen(req, timeout=60):
-                    pass
+                sep = "&" if "?" in id_ep else "?"
+                url = f"{id_ep}{sep}api-version=2019-08-01&resource={quote(resource, safe='')}"
+                if self._aca_mi_client_id:
+                    url += f"&client_id={quote(self._aca_mi_client_id, safe='')}"
+                req = Request(url, headers={"X-IDENTITY-HEADER": id_hdr}, method="GET")
+                with urlopen(req, timeout=15) as resp:
+                    return _parse_oauth_token_response(json.loads(resp.read().decode("utf-8")))
+            except Exception as exc:
+                errors.append(f"IDENTITY_ENDPOINT: {exc}")
+
+        # 3. Service Principal (AZURE_TENANT_ID + AZURE_CLIENT_ID + AZURE_CLIENT_SECRET)
+        tenant_id = os.environ.get("AZURE_TENANT_ID", "").strip()
+        client_id = os.environ.get("AZURE_CLIENT_ID", "").strip()
+        client_secret = os.environ.get("AZURE_CLIENT_SECRET", "").strip()
+        authority = os.environ.get("AZURE_AUTHORITY_HOST", "https://login.microsoftonline.com").strip().rstrip("/")
+        if tenant_id and client_id and client_secret:
+            try:
+                form = urlencode({
+                    "grant_type": "client_credentials",
+                    "client_id": client_id,
+                    "client_secret": client_secret,
+                    "scope": self._aca_auth_scope,
+                }).encode("utf-8")
+                req = Request(
+                    f"{authority}/{quote(tenant_id, safe='')}/oauth2/v2.0/token",
+                    data=form,
+                    headers={"Content-Type": "application/x-www-form-urlencoded"},
+                    method="POST",
+                )
+                with urlopen(req, timeout=15) as resp:
+                    return _parse_oauth_token_response(json.loads(resp.read().decode("utf-8")))
+            except Exception as exc:
+                errors.append(f"ServicePrincipal: {exc}")
+
+        # 4. Azure Workload Identity (AZURE_FEDERATED_TOKEN_FILE + AZURE_TENANT_ID + AZURE_CLIENT_ID)
+        fed_file = os.environ.get("AZURE_FEDERATED_TOKEN_FILE", "").strip()
+        if fed_file and tenant_id and client_id and os.path.isfile(fed_file):
+            try:
+                assertion = Path(fed_file).read_text(encoding="utf-8").strip()
+                form = urlencode({
+                    "grant_type": "client_credentials",
+                    "client_id": client_id,
+                    "client_assertion_type": "urn:ietf:params:oauth:client-assertion-type:jwt-bearer",
+                    "client_assertion": assertion,
+                    "scope": self._aca_auth_scope,
+                }).encode("utf-8")
+                req = Request(
+                    f"{authority}/{quote(tenant_id, safe='')}/oauth2/v2.0/token",
+                    data=form,
+                    headers={"Content-Type": "application/x-www-form-urlencoded"},
+                    method="POST",
+                )
+                with urlopen(req, timeout=15) as resp:
+                    return _parse_oauth_token_response(json.loads(resp.read().decode("utf-8")))
+            except Exception as exc:
+                errors.append(f"WorkloadIdentity: {exc}")
+
+        # 5. Azure VM IMDS
+        try:
+            imds_url = f"http://169.254.169.254/metadata/identity/oauth2/token?api-version=2018-02-01&resource={quote(resource, safe='')}"
+            if self._aca_mi_client_id:
+                imds_url += f"&client_id={quote(self._aca_mi_client_id, safe='')}"
+            req = Request(imds_url, headers={"Metadata": "true"}, method="GET")
+            with urlopen(req, timeout=2) as resp:
+                return _parse_oauth_token_response(json.loads(resp.read().decode("utf-8")))
+        except Exception as exc:
+            errors.append(f"IMDS: {exc}")
+
+        # 5. Azure CLI local-dev fallback
+        try:
+            proc = subprocess.run(
+                ["az", "account", "get-access-token", "--resource", resource, "--output", "json"],
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=False,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                return _parse_oauth_token_response(json.loads(proc.stdout))
+            errors.append(f"az CLI (exit {proc.returncode}): {proc.stderr.strip()}")
+        except Exception as exc:
+            errors.append(f"az CLI: {exc}")
+
+        raise SandboxError(
+            "PROVIDER_ERROR",
+            f"Failed to acquire Entra ID token for ACA Dynamic Sessions scope '{self._aca_auth_scope}'. "
+            "Configure Managed Identity, Service Principal env vars, Azure CLI ('az login'), install 'azure-identity', "
+            f"or set [sandboxes].api_key / AZURE_ACA_SANDBOX_KEY. Attempts: {'; '.join(errors)}",
+        )
+
+    def _get_aca_auth_headers(self, force_refresh: bool = False) -> dict[str, str]:
+        if self._api_key:
+            return {"Authorization": f"Bearer {self._api_key}", "x-ms-apikey": self._api_key}
+        now = time.time()
+        if not force_refresh and self._aca_cached_token and now < self._aca_cached_expiry - _ACA_TOKEN_REFRESH_BUFFER_SEC:
+            return {"Authorization": f"Bearer {self._aca_cached_token}"}
+        with self._aca_token_lock:
+            now = time.time()
+            if not force_refresh and self._aca_cached_token and now < self._aca_cached_expiry - _ACA_TOKEN_REFRESH_BUFFER_SEC:
+                return {"Authorization": f"Bearer {self._aca_cached_token}"}
+            if force_refresh:
+                self._aca_cached_token = None
+                self._aca_cached_expiry = 0.0
+            token, expires_on = self._acquire_aca_entra_token()
+            if not token:
+                raise SandboxError("PROVIDER_ERROR", f"Entra ID token acquirer returned an empty access token for scope '{self._aca_auth_scope}'.")
+            self._aca_cached_token = token
+            self._aca_cached_expiry = expires_on
+            return {"Authorization": f"Bearer {token}"}
+
+    def _aca_request_bytes(
+        self,
+        method: str,
+        url: str,
+        *,
+        body: bytes | None = None,
+        content_type: str | None = None,
+        timeout: int = 120,
+        max_bytes: int | None = None,
+    ) -> bytes:
+        for attempt in range(2):
+            hdrs = self._get_aca_auth_headers(force_refresh=(attempt == 1))
+            if content_type:
+                hdrs["Content-Type"] = content_type
+            req = Request(url, data=body, headers=hdrs, method=method)
+            try:
+                with urlopen(req, timeout=timeout) as resp:
+                    return resp.read(max_bytes + 1) if max_bytes is not None else resp.read()
+            except HTTPError as err:
+                if err.code == 401 and attempt == 0 and not self._api_key:
+                    continue
+                raise
+        raise SandboxError("PROVIDER_ERROR", f"ACA request failed for {method} {url}")
+
+    def _aca_json(self, method: str, url: str, body: dict[str, Any] | None = None, timeout: int = 120) -> dict[str, Any]:
+        raw_body = json.dumps(body).encode("utf-8") if body is not None else None
+        raw = self._aca_request_bytes(
+            method,
+            url,
+            body=raw_body,
+            content_type="application/json" if raw_body is not None else None,
+            timeout=timeout,
+        ).decode("utf-8")
+        return json.loads(raw) if raw.strip() else {}
+
+    def _list_aca_regular_files_recursive(self, sandbox_id: str, readonly_set: set[str]) -> list[SandboxFileEntry]:
+        files: list[SandboxFileEntry] = []
+        queue: deque[str] = deque(["."])
+        visited: set[str] = {"."}
+        while queue:
+            cur_dir = queue.popleft()
+            list_path = self._build_aca_list_path(sandbox_id, cur_dir)
+            sep = "&" if "?" in list_path else "?"
+            list_url = f"{self._endpoint.rstrip('/')}{list_path}{sep}api-version={quote(self._api_version, safe='')}"
+            data = self._aca_json("GET", list_url)
+            for entry in _parse_aca_file_list(data, cur_dir, self._aca_is_v2025, readonly_set):
+                if not entry.path:
+                    continue
+                if entry.is_directory:
+                    if self._aca_is_v2025 and entry.path not in visited:
+                        visited.add(entry.path)
+                        queue.append(entry.path)
+                else:
+                    files.append(entry)
+        return files
+
+    def _purge_aca_session_files(self, sandbox_id: str) -> None:
+        for entry in self._list_aca_regular_files_recursive(sandbox_id, set()):
+            del_path = self._build_aca_delete_path(sandbox_id, entry.path)
+            del_sep = "&" if "?" in del_path else "?"
+            del_url = f"{self._endpoint.rstrip('/')}{del_path}{del_sep}api-version={quote(self._api_version, safe='')}"
+            try:
+                self._aca_request_bytes("DELETE", del_url, timeout=60)
             except HTTPError as err:
                 if err.code != 404:
-                    raise SandboxError("PROVIDER_ERROR", f"Failed to purge ACA session file '{fname}' (HTTP {err.code}).") from err
+                    raise SandboxError("PROVIDER_ERROR", f"Failed to purge ACA session file '{entry.path}' (HTTP {err.code}).") from err
 
     def acquire(self, agent_name: str, thread_key: str, profile_name: str, profile_cfg: dict[str, Any]) -> tuple[Any, SandboxLeaseRef, bool, bool]:
+        if self.backend_name == "aca_sandbox":
+            profile_cfg = self._normalize_aca_profile(profile_cfg)
         _validate_cloud_egress(self.backend_name, self._cfg, profile_cfg)
         existing = self._lease_store.load(agent_name, thread_key)
         now = utc_now_iso()
@@ -1107,11 +1536,16 @@ class CloudSandboxProvider:
             resolved_namespace = self._resolve_k8s_namespace()
             if self.backend_name == "k8s_agent_sandbox":
                 claim = sandbox_id.lower()
-                tpl = str(profile_cfg.get("k8s_template") or self._template)
+                tpl = str(profile_cfg.get("k8s_template") or "").strip() or self._template
+                warm_pool = (
+                    str(profile_cfg.get("k8s_warm_pool") or "").strip()
+                    or str(self._cfg.get("warm_pool") or "").strip()
+                    or tpl
+                )
                 if self._api_endpoint:
                     hdrs = {"Authorization": f"Bearer {self._api_token}"} if self._api_token else {}
                     resp = _http_json("POST", f"{self._api_endpoint.rstrip('/')}/sandboxes/claims", {
-                        "claimName": claim, "namespace": resolved_namespace, "template": tpl,
+                        "claimName": claim, "namespace": resolved_namespace, "template": tpl, "warmPool": warm_pool,
                         "agentName": agent_name, "threadKey": thread_key,
                         "egress": profile_cfg.get("egress", "deny_all"),
                         "allowedHosts": profile_cfg.get("allowed_hosts") or [],
@@ -1121,7 +1555,6 @@ class CloudSandboxProvider:
                 else:
                     k8s = self._get_or_create_k8s_client()
                     resolved_namespace = self._resolve_k8s_namespace(k8s)
-                    warm_pool = str(self._cfg.get("warm_pool") or tpl)
                     claim_spec = (
                         {"sandboxTemplateRef": {"name": tpl}}
                         if self._k8s_api_version.lower().endswith("/v1alpha1")

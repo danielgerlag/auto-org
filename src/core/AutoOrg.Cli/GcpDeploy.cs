@@ -53,6 +53,16 @@ public static class GcpDeploy
                                          AWS_BEARER_TOKEN_BEDROCK. Model keys are never read from your environment
                                          or saved with the stack variables, so pass them on every deploy that
                                          should keep them. Printed as ***
+          --files-bucket <name>          Optional Cloud Storage bucket for [files] (backend = "gcs"), e.g. cross-node
+                                         sandbox workspace archives. Grants the runtime service account object access
+          --sandbox-backend <name>       Optional sandbox backend: none, e2b, daytona, k8s_agent_sandbox, or local_dir
+          --sandbox-api-url <url>        Optional sandbox API endpoint (api_url or api_endpoint)
+          --sandbox-api-key <key>        Optional sandbox API key or Kubernetes bearer token. Passed via Terraform
+                                         environment only (never saved), stored in Secret Manager as <name>-sandbox-api-key,
+                                         and printed as ***
+          --sandbox-workspace-archive <mode>  Workspace archive mode: none or filestore (requires --files-bucket)
+          --sandbox-k8s-namespace <ns>   Optional Kubernetes namespace for k8s_agent_sandbox
+          --sandbox-k8s-template <name>  Optional SandboxTemplate name for k8s_agent_sandbox
           --allowed-cidr <cidr>          Client IPv4 CIDR that Cloud Armor admits. Required by the stack.
                                          On create, the default is this machine's public IPv4 /32 when four checks agree.
                                          On update, omit it to keep the previous value.
@@ -203,6 +213,7 @@ public static class GcpDeploy
         string? project = null, region = null, platform = null, image = null, orleansProvider = null, serverMode = null;
         string? modelProvider = null, modelId = null, vertexLocation = null, foundryEndpoint = null, azureTenantId = null, azureClientId = null, azureClientSecret = null;
         string? vertexApiKey = null, bedrockApiKey = null;
+        string? filesBucketName = null, sandboxBackend = null, sandboxApiUrl = null, sandboxApiKey = null, sandboxWorkspaceArchive = null, sandboxK8sNamespace = null, sandboxK8sTemplate = null;
         string? cloudRunCpu = null, cloudRunMemory = null;
         string? allowedCidr = null, domain = null, stateBucket = null, module = null, terraform = null, orgPath = null;
         int? instanceCount = null, cloudRunConcurrency = null, dbMaxPoolSize = null;
@@ -267,6 +278,13 @@ public static class GcpDeploy
                     case "--azure-client-secret": azureClientSecret = Next(arg); break;
                     case "--vertex-api-key": vertexApiKey = Next(arg); break;
                     case "--bedrock-api-key": bedrockApiKey = Next(arg); break;
+                    case "--files-bucket": filesBucketName = Next(arg); break;
+                    case "--sandbox-backend": sandboxBackend = Next(arg).ToLowerInvariant(); break;
+                    case "--sandbox-api-url": sandboxApiUrl = Next(arg); break;
+                    case "--sandbox-api-key": sandboxApiKey = Next(arg); break;
+                    case "--sandbox-workspace-archive": sandboxWorkspaceArchive = Next(arg).ToLowerInvariant(); break;
+                    case "--sandbox-k8s-namespace": sandboxK8sNamespace = Next(arg); break;
+                    case "--sandbox-k8s-template": sandboxK8sTemplate = Next(arg); break;
                     case "--allowed-cidr": allowedCidr = Next(arg); break;
                     case "--domain": domain = Next(arg); break;
                     case "--state-bucket": stateBucket = Next(arg); break;
@@ -286,7 +304,7 @@ public static class GcpDeploy
                         var key = pair[..eq];
                         if (key is "azure_client_secret")
                             return new GcpDeployParseResult.Error("Pass the client secret with --azure-client-secret or AZURE_CLIENT_SECRET, not --var.");
-                        if (key is "vertex_api_key" or "bedrock_api_key")
+                        if (key is "vertex_api_key" or "bedrock_api_key" or "sandbox_api_key")
                             return new GcpDeployParseResult.Error($"Pass {key} with --{key.Replace('_', '-')}, not --var.");
                         extra[key] = TypedValue(key, pair[(eq + 1)..]);
                         break;
@@ -328,6 +346,10 @@ public static class GcpDeploy
             return new GcpDeployParseResult.Error(OrleansApiMessage);
         if (modelProvider is not (null or "none" or "foundry" or "vertex"))
             return new GcpDeployParseResult.Error("--model-provider must be none, foundry, or vertex.");
+        if (sandboxBackend is not (null or "none" or "e2b" or "daytona" or "k8s_agent_sandbox" or "local_dir"))
+            return new GcpDeployParseResult.Error("--sandbox-backend must be none, e2b, daytona, k8s_agent_sandbox, or local_dir.");
+        if (sandboxWorkspaceArchive is not (null or "none" or "filestore"))
+            return new GcpDeployParseResult.Error("--sandbox-workspace-archive must be none or filestore.");
         if (string.IsNullOrWhiteSpace(stack) || stack.Length < 2 || stack.Length > 20
             || !char.IsAsciiLetterLower(stack[0]) || stack[^1] == '-'
             || stack.Any(ch => !char.IsAsciiLetterLower(ch) && !char.IsAsciiDigit(ch) && ch != '-'))
@@ -379,7 +401,14 @@ public static class GcpDeploy
             CloudRunCpu = cloudRunCpu,
             CloudRunMemory = cloudRunMemory,
             CloudRunConcurrency = cloudRunConcurrency,
-            DbMaxPoolSize = dbMaxPoolSize
+            DbMaxPoolSize = dbMaxPoolSize,
+            FilesBucketName = filesBucketName,
+            SandboxBackend = sandboxBackend,
+            SandboxApiUrl = sandboxApiUrl,
+            SandboxApiKey = sandboxApiKey,
+            SandboxWorkspaceArchive = sandboxWorkspaceArchive,
+            SandboxK8sNamespace = sandboxK8sNamespace,
+            SandboxK8sTemplate = sandboxK8sTemplate
         });
     }
 }
@@ -444,8 +473,32 @@ public sealed record GcpDeployOptions(
     /// <summary>Maximum PostgreSQL connection pool size per instance (db_max_pool_size).</summary>
     public int? DbMaxPoolSize { get; init; }
 
+    /// <summary>Optional Cloud Storage bucket for [files] (files_bucket_name).</summary>
+    public string? FilesBucketName { get; init; }
+
+    /// <summary>Optional sandbox backend (sandbox_backend).</summary>
+    public string? SandboxBackend { get; init; }
+
+    /// <summary>Optional sandbox API URL (sandbox_api_url).</summary>
+    public string? SandboxApiUrl { get; init; }
+
+    /// <summary>Optional sandbox API key or Kubernetes bearer token (sandbox_api_key). Passed via Terraform env only.</summary>
+    public string? SandboxApiKey { get; init; }
+
+    /// <summary>Optional sandbox workspace archive mode (sandbox_workspace_archive).</summary>
+    public string? SandboxWorkspaceArchive { get; init; }
+
+    /// <summary>Optional Kubernetes namespace for k8s_agent_sandbox (sandbox_k8s_namespace).</summary>
+    public string? SandboxK8sNamespace { get; init; }
+
+    /// <summary>Optional SandboxTemplate name for k8s_agent_sandbox (sandbox_k8s_template).</summary>
+    public string? SandboxK8sTemplate { get; init; }
+
     /// <summary>Terraform variables that carry model provider API keys. Only the flags may set them.</summary>
     public static readonly string[] ProviderApiKeyVariables = ["vertex_api_key", "bedrock_api_key"];
+
+    /// <summary>All Terraform secret key variables passed via TF_VAR_* and never persisted in tfvars.</summary>
+    public static readonly string[] SecretKeyVariables = ["vertex_api_key", "bedrock_api_key", "sandbox_api_key"];
 
     /// <summary>Terraform variable name => value for the model provider API keys that are set.</summary>
     public IReadOnlyDictionary<string, string> ProviderApiKeys()
@@ -456,13 +509,22 @@ public sealed record GcpDeployOptions(
         return keys;
     }
 
+    /// <summary>Terraform variable name => value for all secret key variables (model provider + sandbox) that are set.</summary>
+    public IReadOnlyDictionary<string, string> SecretKeys()
+    {
+        var keys = new Dictionary<string, string>(ProviderApiKeys(), StringComparer.Ordinal);
+        if (!string.IsNullOrWhiteSpace(SandboxApiKey)) keys["sandbox_api_key"] = SandboxApiKey.Trim();
+        return keys;
+    }
+
     /// <summary>Keeps secrets out of logs and diagnostics.</summary>
     private bool PrintMembers(StringBuilder builder)
     {
         builder.Append("StackName = ").Append(StackName)
             .Append(", AzureClientSecret = ").Append(AzureClientSecret is null ? "" : "***")
             .Append(", VertexApiKey = ").Append(VertexApiKey is null ? "" : "***")
-            .Append(", BedrockApiKey = ").Append(BedrockApiKey is null ? "" : "***");
+            .Append(", BedrockApiKey = ").Append(BedrockApiKey is null ? "" : "***")
+            .Append(", SandboxApiKey = ").Append(SandboxApiKey is null ? "" : "***");
         return true;
     }
 }
@@ -479,6 +541,7 @@ public static class GcpDeployPlanner
         vars.Remove("azure_client_secret");
         vars.Remove("vertex_api_key");
         vars.Remove("bedrock_api_key");
+        vars.Remove("sandbox_api_key");
 
         void Set(string key, JsonNode? value)
         {
@@ -511,6 +574,12 @@ public static class GcpDeployPlanner
             vars["cloudrun_concurrency"] = concurrency;
         if (options.DbMaxPoolSize is int dbMaxPoolSize)
             vars["db_max_pool_size"] = dbMaxPoolSize;
+        Set("files_bucket_name", options.FilesBucketName);
+        Set("sandbox_backend", options.SandboxBackend);
+        Set("sandbox_api_url", options.SandboxApiUrl);
+        Set("sandbox_workspace_archive", options.SandboxWorkspaceArchive);
+        Set("sandbox_k8s_namespace", options.SandboxK8sNamespace);
+        Set("sandbox_k8s_template", options.SandboxK8sTemplate);
         vars["org_file"] = orgFile ?? "";
         vars["org_hash"] = orgHash ?? "";
         if (vars["proof_policy"] is null
@@ -550,6 +619,13 @@ public static class GcpDeployPlanner
             var effectiveCpu = (string?)vars["cloudrun_cpu"] ?? "1";
             var effectiveMemory = (string?)vars["cloudrun_memory"] ?? "1Gi";
             ValidateCloudRunResources(effectiveCpu, effectiveMemory);
+        }
+        var archiveMode = (string?)vars["sandbox_workspace_archive"] ?? "none";
+        var filesBucket = (string?)vars["files_bucket_name"];
+        if (string.Equals(archiveMode, "filestore", StringComparison.OrdinalIgnoreCase)
+            && string.IsNullOrWhiteSpace(filesBucket))
+        {
+            throw new InvalidOperationException("sandbox_workspace_archive=filestore requires files_bucket_name.");
         }
         return vars;
     }

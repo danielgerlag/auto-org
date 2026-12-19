@@ -488,6 +488,7 @@ public sealed class DockerSandboxProvider : IAgentSandboxProvider
                 var egressEnforced = TryParseBoolOption(_ctx.Binding.Options, "egress_enforced") == true;
 
                 string? networkMode = null;
+                string? internalNetworkGateway = null;
                 if (string.Equals(profile.Egress, "deny_all", StringComparison.OrdinalIgnoreCase))
                 {
                     networkMode = "none";
@@ -496,15 +497,17 @@ public sealed class DockerSandboxProvider : IAgentSandboxProvider
                 {
                     if (!string.IsNullOrEmpty(customNetwork))
                     {
-                        var (netExists, netInternal) = await InspectNetworkAsync(customNetwork, ct).ConfigureAwait(false);
-                        if (!netExists)
+                        var network = await InspectNetworkAsync(customNetwork, ct).ConfigureAwait(false);
+                        if (!network.Exists)
                             throw new SandboxException(SandboxErrorCode.ProviderError,
                                 $"Configured [sandboxes].docker_network '{customNetwork}' does not exist on Docker host ({_endpointDescription}).");
-                        if (!netInternal && !egressEnforced)
+                        if (!network.IsInternal && !egressEnforced)
                             throw new SandboxException(SandboxErrorCode.ProviderError,
                                 $"Configured [sandboxes].docker_network '{customNetwork}' is not an '--internal' Docker network and cannot enforce egress='proxy_only' without external network policy. " +
                                 "Use an internal network ('docker network create --internal ...'), or set [sandboxes].egress_enforced = true if external firewall/network policy enforces egress.");
                         networkMode = customNetwork;
+                        if (UsesLocalLinuxDockerHostGateway(hooks, customProxyHost) && network.IsInternal)
+                            internalNetworkGateway = RequireInternalNetworkGateway(customNetwork, network.Gateway);
                     }
                     else if (_isRemoteHost && (!string.IsNullOrEmpty(externalProxyUrl) || (hasCustomProxyEndpoint && egressEnforced)))
                     {
@@ -520,13 +523,16 @@ public sealed class DockerSandboxProvider : IAgentSandboxProvider
                     else
                     {
                         // Fail closed if the isolated internal network cannot be created or inspected!
-                        networkMode = await EnsureInternalNetworkOrThrowAsync(ct).ConfigureAwait(false);
+                        var network = await EnsureInternalNetworkOrThrowAsync(ct).ConfigureAwait(false);
+                        networkMode = network.Name;
+                        if (UsesLocalLinuxDockerHostGateway(hooks, customProxyHost))
+                            internalNetworkGateway = RequireInternalNetworkGateway(network.Name, network.Gateway);
                     }
                 }
                 else if (!string.IsNullOrEmpty(customNetwork))
                 {
-                    var (netExists, _) = await InspectNetworkAsync(customNetwork, ct).ConfigureAwait(false);
-                    if (!netExists)
+                    var network = await InspectNetworkAsync(customNetwork, ct).ConfigureAwait(false);
+                    if (!network.Exists)
                         throw new SandboxException(SandboxErrorCode.ProviderError,
                             $"Configured [sandboxes].docker_network '{customNetwork}' does not exist on Docker host ({_endpointDescription}).");
                     networkMode = customNetwork;
@@ -536,7 +542,12 @@ public sealed class DockerSandboxProvider : IAgentSandboxProvider
                 if (hooks is not null
                     && !hasCustomProxyEndpoint
                     && !string.Equals(profile.Egress, "deny_all", StringComparison.OrdinalIgnoreCase))
-                    extraHosts = ["host.docker.internal:host-gateway"];
+                    extraHosts =
+                    [
+                        internalNetworkGateway is null
+                            ? "host.docker.internal:host-gateway"
+                            : $"host.docker.internal:{internalNetworkGateway}"
+                    ];
 
                 var envMap = new Dictionary<string, string>(StringComparer.Ordinal);
                 if (profile.PersistUserToolchains)
@@ -762,21 +773,23 @@ public sealed class DockerSandboxProvider : IAgentSandboxProvider
         catch (DockerApiException ex) when (ex.StatusCode == HttpStatusCode.NotFound) { }
     }
 
-    private async Task<(bool Exists, bool IsInternal)> InspectNetworkAsync(string networkName, CancellationToken ct)
+    private async Task<(bool Exists, bool IsInternal, string? Gateway)> InspectNetworkAsync(string networkName, CancellationToken ct)
     {
         using var cts = LinkedTimeout(ct, 10);
         try
         {
             var resp = await _docker.Networks.InspectNetworkAsync(networkName, cts.Token).ConfigureAwait(false);
-            return (true, resp.Internal);
+            var gateway = resp.IPAM?.Config?.Select(config => config.Gateway)
+                .FirstOrDefault(value => !string.IsNullOrWhiteSpace(value));
+            return (true, resp.Internal, gateway);
         }
         catch (DockerNetworkNotFoundException)
         {
-            return (false, false);
+            return (false, false, null);
         }
         catch (DockerApiException ex) when (ex.StatusCode == HttpStatusCode.NotFound)
         {
-            return (false, false);
+            return (false, false, null);
         }
         catch (Exception ex) when (ex is not SandboxException)
         {
@@ -784,8 +797,14 @@ public sealed class DockerSandboxProvider : IAgentSandboxProvider
         }
     }
 
-    private async Task<bool> NetworkExistsAsync(string networkName, CancellationToken ct)
-        => (await InspectNetworkAsync(networkName, ct).ConfigureAwait(false)).Exists;
+    private bool UsesLocalLinuxDockerHostGateway(SandboxRuntimeHooks? hooks, string? customProxyHost)
+        => OperatingSystem.IsLinux() && !_isRemoteHost && hooks is not null && string.IsNullOrWhiteSpace(customProxyHost);
+
+    private static string RequireInternalNetworkGateway(string networkName, string? gateway)
+        => !string.IsNullOrWhiteSpace(gateway)
+            ? gateway
+            : throw new SandboxException(SandboxErrorCode.ProviderError,
+                $"Docker internal network '{networkName}' has no gateway address; cannot route sandbox requests to the host proxy or identity broker.");
 
     private async Task EnsureRemoteReadOnlySeedVolumeAsync(string volumeName, string hostDir, string image, CancellationToken ct)
     {
@@ -836,25 +855,37 @@ public sealed class DockerSandboxProvider : IAgentSandboxProvider
         }
     }
 
-    private async Task<string> EnsureInternalNetworkOrThrowAsync(CancellationToken ct)
+    private async Task<(string Name, string? Gateway)> EnsureInternalNetworkOrThrowAsync(CancellationToken ct)
     {
-        if (await NetworkExistsAsync(InternalNetworkName, ct).ConfigureAwait(false))
-            return InternalNetworkName;
+        var existing = await InspectNetworkAsync(InternalNetworkName, ct).ConfigureAwait(false);
+        if (existing.Exists)
+        {
+            if (!existing.IsInternal)
+                throw new SandboxException(SandboxErrorCode.ProviderError,
+                    $"Docker network '{InternalNetworkName}' exists but is not internal; refusing to use it for egress='proxy_only'.");
+            return (InternalNetworkName, existing.Gateway);
+        }
+
         string? createErr = null;
         try
         {
             using var cts = LinkedTimeout(ct, 15);
             await _docker.Networks.CreateNetworkAsync(
                 new NetworksCreateParameters { Name = InternalNetworkName, Internal = true, CheckDuplicate = true }, cts.Token).ConfigureAwait(false);
-            return InternalNetworkName;
         }
         catch (Exception ex)
         {
             createErr = ex.Message;
         }
         // Handle concurrent create race by re-inspecting before failing closed.
-        if (await NetworkExistsAsync(InternalNetworkName, ct).ConfigureAwait(false))
-            return InternalNetworkName;
+        var created = await InspectNetworkAsync(InternalNetworkName, ct).ConfigureAwait(false);
+        if (created.Exists)
+        {
+            if (!created.IsInternal)
+                throw new SandboxException(SandboxErrorCode.ProviderError,
+                    $"Docker network '{InternalNetworkName}' exists but is not internal; refusing to use it for egress='proxy_only'.");
+            return (InternalNetworkName, created.Gateway);
+        }
         throw new SandboxException(SandboxErrorCode.ProviderError,
             $"Failed to create or inspect isolated Docker internal network '{InternalNetworkName}'; refusing to fall back to default bridge for egress='proxy_only'. Detail: {createErr}");
     }

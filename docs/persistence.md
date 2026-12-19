@@ -31,6 +31,7 @@ Core runtimes (`AutoOrg.Runtime.Foundry` and `autoorg-langgraph`) stay lean with
 | Backend family | .NET 10 NuGet package | One-line registration | Python 3.12 extra |
 | :--- | :--- | :--- | :--- |
 | Azure Blob & Table Storage | `AutoOrg.Persistence.AzureStorage` | `AzureStoragePersistence.Register();` | `autoorg-langgraph[azure]` |
+| Google Cloud Storage (`[files]`) | `AutoOrg.Persistence.Gcs` | `GcsPersistence.Register();` | `autoorg-core[gcs]` |
 | Amazon S3 (`[files]`) | `AutoOrg.Persistence.S3` | `S3Persistence.Register();` | `autoorg-core[s3]` |
 | PostgreSQL & `pgvector` | `AutoOrg.Persistence.Postgres` | `PostgresPersistence.Register();` | `autoorg-langgraph[postgres]` |
 | Azure Cosmos DB | `AutoOrg.Persistence.Cosmos` | `CosmosPersistence.Register();` | `autoorg-langgraph[cosmos]` |
@@ -38,6 +39,27 @@ Core runtimes (`AutoOrg.Runtime.Foundry` and `autoorg-langgraph`) stay lean with
 | OpenTelemetry OTLP exporter | `AutoOrg.Telemetry.Otlp` | `AutoOrgOtlpTelemetry.StartFromBindings(...)` | `autoorg-langgraph[otel]` |
 
 All string values in `bindings/aorg.<env>.toml` support `${ENV_VAR}` expansion so connection strings and keys never need to be committed to source control.
+
+### Azure Storage authentication (Shared Key vs. Entra ID / Managed Identity)
+
+Both .NET (`AutoOrg.Persistence.AzureStorage`) and Python (`autoorg-core` / `autoorg-langgraph[azure]`) support Shared Key / SAS via `connection_string` **and** passwordless Microsoft Entra ID / Managed Identity authentication (`DefaultAzureCredential`) for Storage Accounts with `allowSharedKeyAccess = false`:
+
+- **Table Storage** (`[actors]`, `[threads]`, `[memories.*]` with `backend = "azure_table"`, plus its reminder and inbox stores): supply `connection_string`, **or** one of `table_endpoint`, `account_url`, or `account_name` (derives `https://<account_name>.table.core.windows.net`).
+- **Blob Storage** (`[memories.*]` with `backend = "azure_blob"`, plus `[files]` with `backend = "azure_blob"` on .NET): supply `connection_string`, **or** one of `blob_endpoint`, `account_url`, or `account_name` (derives `https://<account_name>.blob.core.windows.net`).
+- **User-assigned Managed Identity**: optionally set `managed_identity_client_id` (or `azure_managed_identity_client_id`) to pass `ManagedIdentityClientId` to `DefaultAzureCredential`; omit it for system-assigned Managed Identity, workload identity, or `AZURE_CLIENT_ID`.
+
+```toml
+[actors]
+backend = "azure_table"
+table_endpoint = "https://mystorageaccount.table.core.windows.net"
+managed_identity_client_id = "${AZURE_CLIENT_ID}"
+
+# .NET only (Python's built-in [files] store supports in_memory and local_dir)
+[files]
+backend = "azure_blob"
+blob_endpoint = "https://mystorageaccount.blob.core.windows.net"
+container = "autoorg-files"
+```
 
 ---
 
@@ -191,8 +213,20 @@ In both .NET (`IReminderStore.ClaimDueAsync` / `CompleteAsync` for `in_memory`, 
 | `in_memory` | Process-local lock | Immediate in-process callback | — |
 | `json_dir` | Single-writer atomic SHA-256-suffixed files under `<path>/_reminders/` | Immediate in-process callback | `path` |
 | `postgres` | `FOR UPDATE SKIP LOCKED` + `pg_advisory_xact_lock` cold-boot DDL | Shared `LISTEN/NOTIFY autoorg_reminder_changed` fan-out | `connection_string` |
-| `azure_table` | ETag optimistic concurrency (`HTTP 412` retry) + OData `NextDueEpochMs le <ms>L` | Exact-deadline sleep + safety reconcile | `connection_string`, `reminders_table` (default `autoorgreminders`) |
-| `cosmos` | `_etag` optimistic concurrency (`412`) + `nextDueEpochMs` query | Exact-deadline sleep + safety reconcile | `connection_string`, `database`, `reminders_container` (default `reminders`) |
+| `azure_table` | ETag optimistic concurrency (`HTTP 412` retry) + OData `NextDueEpochMs le <ms>L` | Exact-deadline sleep + safety reconcile | `connection_string` or `table_endpoint` / `account_url` / `account_name` (+ optional `managed_identity_client_id`), `reminders_table` (default `AutoOrgReminders`) |
+| `cosmos` | `_etag` optimistic concurrency (`412`) + `nextDueEpochMs` query | Exact-deadline sleep + safety reconcile | `connection_string` or `endpoint` (+ optional `managed_identity_client_id`), `database`, `reminders_container` (default `autoorg-reminders`) |
+
+**Cosmos DB Entra ID / Managed Identity.** Both .NET (`AutoOrg.Persistence.Cosmos`) and Python (`autoorg-core[cosmos]` / `autoorg-langgraph[cosmos]`) support key-based `connection_string` as well as Microsoft Entra ID (`DefaultAzureCredential`) via `endpoint` (and optional `managed_identity_client_id` for user-assigned managed identities) across `[actors]`, `[threads]`, `[memories.*]` (`cosmos_kv`), reminders, and inbox:
+
+```toml
+[actors]
+backend = "cosmos"
+endpoint = "https://<account>.documents.azure.com:443/"
+# managed_identity_client_id = "${AZURE_CLIENT_ID}"   # optional, for user-assigned MI
+database = "autoorg"
+```
+
+When authenticating via `endpoint` against accounts with `disableLocalAuth: true`, pre-provision the database and containers (partition key `/pk`; enable TTL with `defaultTtl = -1` on the threads container) via ARM/Bicep/Terraform and assign the identity `Cosmos DB Built-in Data Contributor` (`00000000-0000-0000-0000-000000000002`); the backend binds directly to the containers without invoking control-plane `CreateDatabaseIfNotExists` / `CreateContainerIfNotExists`.
 
 ### Durable ingress inbox (`IInboxStore`)
 

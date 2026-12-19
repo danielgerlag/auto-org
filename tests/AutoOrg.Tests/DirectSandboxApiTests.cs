@@ -50,6 +50,7 @@ public sealed class DirectSandboxApiTests
         var committedTags = new ConcurrentBag<string>();
         var capturedStdin = new ConcurrentBag<byte[]>();
         var createdNetworks = new ConcurrentBag<string>();
+        var containerCreatePayloads = new ConcurrentBag<JsonElement>();
         var deletedContainers = new ConcurrentBag<string>();
         var deletedVolumes = new ConcurrentBag<string>();
         var images = new ConcurrentDictionary<string, bool>(StringComparer.Ordinal);
@@ -156,6 +157,7 @@ public sealed class DirectSandboxApiTests
                                 var qs = ParseQuery(query);
                                 var name = qs.GetValueOrDefault("name", "c1");
                                 using var doc = JsonDocument.Parse(body);
+                                containerCreatePayloads.Add(doc.RootElement.Clone());
                                 var img = doc.RootElement.GetProperty("Image").GetString()!;
                                 if (!images.ContainsKey(img))
                                 {
@@ -212,7 +214,13 @@ public sealed class DirectSandboxApiTests
                             else if (method == "GET" && path.StartsWith("/networks/"))
                             {
                                 var net = Uri.UnescapeDataString(path["/networks/".Length..]);
-                                if (networks.ContainsKey(net)) await WriteJsonAsync(200, $"{{\"Name\":\"{net}\"}}");
+                                if (networks.ContainsKey(net))
+                                    await WriteJsonAsync(200, JsonSerializer.Serialize(new
+                                    {
+                                        Name = net,
+                                        Internal = true,
+                                        IPAM = new { Config = new[] { new { Gateway = "172.30.0.1" } } }
+                                    }));
                                 else await WriteJsonAsync(404, """{"message":"No such network"}""");
                             }
                             else if (method == "POST" && path == "/networks/create")
@@ -323,6 +331,16 @@ public sealed class DirectSandboxApiTests
             Assert.Contains("python:3.12-alpine", pulledImages);
             Assert.Contains(committedTags, t => t.StartsWith("aorg-sbx-profile:", StringComparison.Ordinal));
             Assert.Contains("aorg-sbx-internal", createdNetworks);
+            var sandboxConfig = Assert.Single(containerCreatePayloads, payload =>
+                payload.TryGetProperty("HostConfig", out var hostConfig)
+                && hostConfig.TryGetProperty("NetworkMode", out var mode)
+                && mode.GetString() == "aorg-sbx-internal");
+            var extraHost = sandboxConfig.GetProperty("HostConfig").GetProperty("ExtraHosts")[0].GetString();
+            Assert.Equal(
+                OperatingSystem.IsLinux()
+                    ? "host.docker.internal:172.30.0.1"
+                    : "host.docker.internal:host-gateway",
+                extraHost);
 
             // Exec stdout + stderr demuxing & exit codes over hijacked Unix socket
             var okRes = await acq.Sandbox.ExecAsync(new SandboxExecRequest("echo hello"));
@@ -534,6 +552,7 @@ public sealed class DirectSandboxApiTests
     public async Task KubernetesAgentSandboxProvider_DirectApi_ClaimApply_ReadyPoll_PodResolve_WebSocketExec_And_Delete()
     {
         var claims = new ConcurrentDictionary<string, int>(StringComparer.Ordinal);
+        var observedWarmPools = new ConcurrentDictionary<string, string>(StringComparer.Ordinal);
         var patchCalls = 0;
         var deleteCalls = 0;
         string? observedAuth = null;
@@ -572,6 +591,13 @@ public sealed class DirectSandboxApiTests
             observedAuth = ctx.Request.Headers.Authorization.ToString();
             using var doc = await JsonDocument.ParseAsync(ctx.Request.Body);
             var name = doc.RootElement.GetProperty("metadata").GetProperty("name").GetString()!;
+            if (doc.RootElement.TryGetProperty("spec", out var spec)
+                && spec.TryGetProperty("warmPoolRef", out var wpr)
+                && wpr.TryGetProperty("name", out var wpName)
+                && wpName.GetString() is { } wp)
+            {
+                observedWarmPools[name] = wp;
+            }
             claims[name] = 0;
             return Results.Json(new { metadata = new { name } }, statusCode: 201);
         });
@@ -656,8 +682,54 @@ public sealed class DirectSandboxApiTests
             var acq = await mgr.AcquireAsync("K8sCoder", "t-k8s", profile);
             Assert.True(acq.Created);
             Assert.Equal("Bearer k8s-test-token-123", observedAuth);
+            Assert.Equal("warm-tpl", observedWarmPools[acq.Lease.Metadata!["claimName"]]);
             Assert.Equal("warm-sbx-7", acq.Lease.Metadata!["sandboxName"]);
             Assert.Equal("warm-pod-7", acq.Lease.Metadata!["podName"]);
+
+            // Explicit warm_pool and per-profile k8s_warm_pool overrides, plus blank warm_pool fallback
+            var defaultBinding = new SandboxBindingEntry(
+                Backend: "k8s_agent_sandbox",
+                Profiles: new Dictionary<string, SandboxProfileEntry> { ["k8s-dev"] = profile },
+                Options: new Dictionary<string, string>
+                {
+                    ["namespace"] = "sbx-ns",
+                    ["warm_pool"] = "   ",
+                    ["kube_api_server"] = serverUrl,
+                    ["kube_token"] = "k8s-test-token-123"
+                });
+            await using (var defaultMgr = AgentSandboxManager.TryCreate(defaultBinding, null, new InMemoryAgentThreadStore(), null, "node-k8s")!)
+            {
+                var defAcq = await defaultMgr.AcquireAsync("K8sCoder", "t-default", profile);
+                Assert.Equal("aorg-agent-sandbox", observedWarmPools[defAcq.Lease.Metadata!["claimName"]]);
+            }
+
+            var profileWithOverride = new SandboxProfileEntry(
+                "k8s-override",
+                Egress: "allow_all",
+                Options: new Dictionary<string, string> { ["k8s_warm_pool"] = "profile-pool" });
+            var explicitPoolBinding = new SandboxBindingEntry(
+                Backend: "k8s_agent_sandbox",
+                Profiles: new Dictionary<string, SandboxProfileEntry>
+                {
+                    ["k8s-dev"] = profile,
+                    ["k8s-override"] = profileWithOverride
+                },
+                Options: new Dictionary<string, string>
+                {
+                    ["namespace"] = "sbx-ns",
+                    ["template"] = "warm-tpl",
+                    ["warm_pool"] = "explicit-pool",
+                    ["kube_api_server"] = serverUrl,
+                    ["kube_token"] = "k8s-test-token-123"
+                });
+            await using (var poolMgr = AgentSandboxManager.TryCreate(explicitPoolBinding, null, new InMemoryAgentThreadStore(), null, "node-k8s")!)
+            {
+                var explicitAcq = await poolMgr.AcquireAsync("K8sCoder", "t-explicit", profile);
+                Assert.Equal("explicit-pool", observedWarmPools[explicitAcq.Lease.Metadata!["claimName"]]);
+
+                var profileAcq = await poolMgr.AcquireAsync("K8sCoder", "t-profile", profileWithOverride);
+                Assert.Equal("profile-pool", observedWarmPools[profileAcq.Lease.Metadata!["claimName"]]);
+            }
 
             var ok = await acq.Sandbox.ExecAsync(new SandboxExecRequest("echo hi"));
             Assert.Equal(0, ok.ExitCode);
@@ -1305,7 +1377,7 @@ public sealed class DirectSandboxApiTests
 
         try
         {
-            // 1. E2B proxy_only with proxy_host + proxy_port (NO egress_enforced): passes validation, wires E2B network allowOut/denyOut, keeps lease token
+            // 1. Daytona proxy_only with proxy_host + proxy_port (NO egress_enforced): passes validation, wires networkAllowList + outboundProxyUrl, keeps lease token
             var e2bProxyProfile = new SandboxProfileEntry(
                 Name: "e2b-proxy",
                 Egress: "proxy_only",
@@ -1314,7 +1386,7 @@ public sealed class DirectSandboxApiTests
                 Env: new Dictionary<string, string> { ["TEST_E2B_GH_TOKEN"] = "ghp_secret_should_be_scrubbed" });
 
             var e2bBinding = new SandboxBindingEntry(
-                Backend: "e2b",
+                Backend: "daytona",
                 Profiles: new Dictionary<string, SandboxProfileEntry> { ["e2b-proxy"] = e2bProxyProfile },
                 Options: new Dictionary<string, string>
                 {
@@ -1328,23 +1400,22 @@ public sealed class DirectSandboxApiTests
                 Assert.True(capturedBodies.TryDequeue(out var doc));
                 using (doc)
                 {
-                    var net = doc.RootElement.GetProperty("network");
-                    Assert.Equal(["203.0.113.10/32"], net.GetProperty("allowOut").EnumerateArray().Select(e => e.GetString()!).ToArray());
-                    Assert.Equal(["0.0.0.0/0"], net.GetProperty("denyOut").EnumerateArray().Select(e => e.GetString()!).ToArray());
+                    Assert.Equal("203.0.113.10/32", doc.RootElement.GetProperty("networkAllowList").GetString());
 
                     var env = doc.RootElement.GetProperty("env");
                     var httpProxy = env.GetProperty("HTTP_PROXY").GetString()!;
                     Assert.StartsWith("http://aorg:aorg_px_", httpProxy, StringComparison.Ordinal);
                     Assert.Contains("@203.0.113.10:", httpProxy, StringComparison.Ordinal);
+                    Assert.Equal(httpProxy, doc.RootElement.GetProperty("outboundProxyUrl").GetString());
                     Assert.StartsWith("http://203.0.113.10:", env.GetProperty("AORG_CRED_GATEWAY_GITHUB").GetString()!, StringComparison.Ordinal);
                     Assert.Contains("203.0.113.10", env.GetProperty("NO_PROXY").GetString()!, StringComparison.Ordinal);
                     Assert.False(env.TryGetProperty("TEST_E2B_GH_TOKEN", out _));
                 }
             }
 
-            // 2. E2B with TLS proxy_public_url + DNS hostname resolution -> multiple /32 allowOut + https:// proxy & gateway URLs with lease token
+            // 2. TLS proxy_public_url + DNS hostname resolution -> multiple /32 allow list + https:// proxy & gateway URLs with lease token
             var e2bTlsBinding = new SandboxBindingEntry(
-                Backend: "e2b",
+                Backend: "daytona",
                 Profiles: new Dictionary<string, SandboxProfileEntry> { ["e2b-proxy"] = e2bProxyProfile },
                 Options: new Dictionary<string, string>
                 {
@@ -1365,23 +1436,22 @@ public sealed class DirectSandboxApiTests
                 Assert.True(capturedBodies.TryDequeue(out var doc));
                 using (doc)
                 {
-                    var net = doc.RootElement.GetProperty("network");
-                    Assert.Equal(["198.51.100.10/32", "198.51.100.20/32"], net.GetProperty("allowOut").EnumerateArray().Select(e => e.GetString()!).ToArray());
-                    Assert.Equal(["0.0.0.0/0"], net.GetProperty("denyOut").EnumerateArray().Select(e => e.GetString()!).ToArray());
+                    Assert.Equal("198.51.100.10/32,198.51.100.20/32", doc.RootElement.GetProperty("networkAllowList").GetString());
 
                     var env = doc.RootElement.GetProperty("env");
                     var httpProxy = env.GetProperty("HTTP_PROXY").GetString()!;
                     Assert.StartsWith("https://aorg:aorg_px_", httpProxy, StringComparison.Ordinal);
                     Assert.EndsWith("@proxy.example.test", httpProxy, StringComparison.Ordinal);
+                    Assert.Equal(httpProxy, doc.RootElement.GetProperty("outboundProxyUrl").GetString());
                     Assert.Equal("https://proxy.example.test/_aorg_gateway/github", env.GetProperty("AORG_CRED_GATEWAY_GITHUB").GetString());
                     Assert.Contains("proxy.example.test", env.GetProperty("NO_PROXY").GetString()!, StringComparison.Ordinal);
                 }
             }
 
-            // 3. E2B deny_all (no egress_enforced) wires network.denyOut=["0.0.0.0/0"] and never injects HTTP_PROXY even when external_proxy_url is set
+            // 3. deny_all never injects HTTP_PROXY even when external_proxy_url is set
             var denyProfile = new SandboxProfileEntry(Name: "e2b-deny", Egress: "deny_all");
             var e2bDenyBinding = new SandboxBindingEntry(
-                Backend: "e2b",
+                Backend: "daytona",
                 Profiles: new Dictionary<string, SandboxProfileEntry> { ["e2b-deny"] = denyProfile },
                 Options: new Dictionary<string, string>
                 {
@@ -1394,9 +1464,7 @@ public sealed class DirectSandboxApiTests
                 Assert.True(capturedBodies.TryDequeue(out var doc));
                 using (doc)
                 {
-                    var net = doc.RootElement.GetProperty("network");
-                    Assert.False(net.TryGetProperty("allowOut", out _));
-                    Assert.Equal(["0.0.0.0/0"], net.GetProperty("denyOut").EnumerateArray().Select(e => e.GetString()!).ToArray());
+                    Assert.True(doc.RootElement.GetProperty("networkBlockAll").GetBoolean());
                     Assert.False(doc.RootElement.GetProperty("env").TryGetProperty("HTTP_PROXY", out _));
                 }
             }
@@ -1409,7 +1477,7 @@ public sealed class DirectSandboxApiTests
                 probeListener.Stop();
 
                 var extBuiltInBinding = new SandboxBindingEntry(
-                    Backend: "e2b",
+                    Backend: "daytona",
                     Profiles: new Dictionary<string, SandboxProfileEntry> { ["e2b-proxy"] = e2bProxyProfile },
                     Options: new Dictionary<string, string>
                     {
@@ -1439,7 +1507,7 @@ public sealed class DirectSandboxApiTests
 
             // 4b. external_proxy_url with explicit userinfo preserves its own credentials verbatim
             var authExtBinding = new SandboxBindingEntry(
-                Backend: "e2b",
+                Backend: "daytona",
                 Profiles: new Dictionary<string, SandboxProfileEntry> { ["e2b-proxy"] = e2bProxyProfile },
                 Options: new Dictionary<string, string>
                 {
@@ -1453,7 +1521,7 @@ public sealed class DirectSandboxApiTests
                 using (doc)
                 {
                     Assert.Equal("http://corp:secret@203.0.113.66:3128", doc.RootElement.GetProperty("env").GetProperty("HTTP_PROXY").GetString());
-                    Assert.Equal(["203.0.113.66/32"], doc.RootElement.GetProperty("network").GetProperty("allowOut").EnumerateArray().Select(e => e.GetString()!).ToArray());
+                    Assert.Equal("203.0.113.66/32", doc.RootElement.GetProperty("networkAllowList").GetString());
                 }
             }
 

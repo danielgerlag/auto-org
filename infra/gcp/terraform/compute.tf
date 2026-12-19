@@ -10,6 +10,7 @@ locals {
     google_secret_manager_secret_version.db_password[*].name,
     google_secret_manager_secret_version.orleans_conn[*].name,
     google_secret_manager_secret_version.azure_client_secret[*].name,
+    google_secret_manager_secret_version.sandbox_api_key[*].name,
     [for version in google_secret_manager_secret_version.provider_key : version.name],
   ))
   config_hash = sha256(join("\n", [local.bindings, local.org_hash, local.secret_versions]))
@@ -94,9 +95,11 @@ resource "google_compute_instance_template" "server" {
     google_secret_manager_secret_version.db_password,
     google_secret_manager_secret_version.orleans_conn,
     google_secret_manager_secret_version.azure_client_secret,
+    google_secret_manager_secret_version.sandbox_api_key,
     google_secret_manager_secret_version.provider_key,
     google_secret_manager_secret_iam_member.runtime,
     google_storage_bucket_iam_member.config_reader,
+    google_storage_bucket_iam_member.files_writer,
     google_storage_bucket_object.bindings,
     google_storage_bucket_object.org,
     google_sql_user.aorg,

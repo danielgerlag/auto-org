@@ -568,19 +568,26 @@ def create_sandbox_provider(
             attach_runtime_hooks=attach_runtime_hooks,
             org_scope=org_scope,
         )
-    if backend in ("k8s_agent_sandbox", "aca_sandbox", "daytona", "e2b"):
+    provider_kwargs = {
+        "base_dir": base_dir,
+        "lease_store": lease_store,
+        "file_store": file_store,
+        "host_node": node,
+        "on_audit_event": on_audit_event,
+        "attach_runtime_hooks": attach_runtime_hooks,
+        "org_scope": org_scope,
+    }
+    if backend == "e2b":
+        from .sandbox_e2b import create_e2b_sandbox_provider
+
+        return create_e2b_sandbox_provider(sandboxes_cfg, **provider_kwargs)
+    if backend in ("k8s_agent_sandbox", "aca_sandbox", "daytona"):
         from .sandbox_cloud import create_cloud_sandbox_provider
 
         return create_cloud_sandbox_provider(
             backend,
             sandboxes_cfg,
-            base_dir=base_dir,
-            lease_store=lease_store,
-            file_store=file_store,
-            host_node=node,
-            on_audit_event=on_audit_event,
-            attach_runtime_hooks=attach_runtime_hooks,
-            org_scope=org_scope,
+            **provider_kwargs,
         )
     raise ValueError(
         f"Unknown [sandboxes].backend '{backend}'. Built-in backends: local_dir, docker, k8s_agent_sandbox, aca_sandbox, daytona, e2b."

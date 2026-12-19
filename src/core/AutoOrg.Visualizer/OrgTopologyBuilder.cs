@@ -119,7 +119,7 @@ public static class OrgTopologyBuilder
         var judgeAndDecisions = new List<(string Id, string Kind, string Sub, Dictionary<string, object?> Meta)>();
         foreach (var j in spec.Judges)
         {
-            var dep = config.DecisionTiers.TryGetValue(j.DecisionTier, out var dt) ? dt.Deployment : j.DecisionTier;
+            var dep = config.TryResolveDecisionTier(j.DecisionTier, out var dt) ? dt.Deployment : j.DecisionTier;
             judgeAndDecisions.Add((j.Name, "judge", $"System-1 · {dep}", new Dictionary<string, object?>
             {
                 ["tier"] = j.DecisionTier,
@@ -153,7 +153,7 @@ public static class OrgTopologyBuilder
         // 4. LLM Harness Agents
         PlaceVertical(spec.Agents, colAgents, 190, 560, (ag, x, y) =>
         {
-            var dep = config.ModelTiers.TryGetValue(ag.ModelTier, out var mt) ? $"{mt.Deployment} ({mt.Protocol})" : ag.ModelTier;
+            var dep = config.TryResolveModelTier(ag.ModelTier, out var mt) ? $"{mt.Deployment} ({mt.Protocol})" : ag.ModelTier;
             nodes.Add(new GraphNode(ag.Name, ag.Name, "agent", dep, x, y,
                 new Dictionary<string, object?>
                 {

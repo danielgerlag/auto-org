@@ -81,6 +81,21 @@ resource "google_secret_manager_secret_version" "azure_client_secret" {
   secret_data = var.azure_client_secret
 }
 
+resource "google_secret_manager_secret" "sandbox_api_key" {
+  count     = local.sandbox_secret ? 1 : 0
+  secret_id = "${var.name}-sandbox-api-key"
+  replication {
+    auto {}
+  }
+  depends_on = [google_project_service.apis]
+}
+
+resource "google_secret_manager_secret_version" "sandbox_api_key" {
+  count       = local.sandbox_secret ? 1 : 0
+  secret      = google_secret_manager_secret.sandbox_api_key[0].id
+  secret_data = var.sandbox_api_key
+}
+
 resource "google_secret_manager_secret" "provider_key" {
   for_each  = local.provider_keys
   secret_id = "${var.name}-${each.value}"
@@ -108,6 +123,7 @@ resource "google_secret_manager_secret_iam_member" "runtime" {
     google_secret_manager_secret.db_password,
     google_secret_manager_secret.orleans_conn,
     google_secret_manager_secret.azure_client_secret,
+    google_secret_manager_secret.sandbox_api_key,
     google_secret_manager_secret.provider_key,
   ]
 }

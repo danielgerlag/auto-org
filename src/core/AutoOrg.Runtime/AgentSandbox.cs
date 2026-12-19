@@ -646,8 +646,8 @@ public sealed class ThreadBackedSandboxLeaseStore(IAgentThreadStore threads, str
 }
 
 /// <summary>
-/// Pluggable registry &amp; factory for `[sandboxes]` providers (`local_dir`, `aca_sandbox`, `daytona`, `e2b` built in;
-/// `docker`/`oci` via `AutoOrg.Sandbox.Docker` and `k8s_agent_sandbox` via `AutoOrg.Sandbox.Kubernetes`).
+/// Pluggable registry &amp; factory for `[sandboxes]` providers (`local_dir`, `aca_sandbox`, and `daytona` built in;
+/// `docker`/`oci`, `e2b`, and `k8s_agent_sandbox` via optional sandbox packages).
 /// </summary>
 public static class AgentSandboxFactory
 {
@@ -660,7 +660,7 @@ public static class AgentSandboxFactory
     public static bool IsRegistered(string backendName)
     {
         var b = backendName.Trim().ToLowerInvariant();
-        return b is "local_dir" or "aca_sandbox" or "daytona" or "e2b"
+        return b is "local_dir" or "aca_sandbox" or "daytona"
             || _plugins.ContainsKey(b);
     }
 
@@ -675,15 +675,17 @@ public static class AgentSandboxFactory
             "local_dir" => new LocalDirSandboxProvider(ctx),
             "docker" or "oci" => throw new OrgBindingsValidationException(
                 "Sandbox backend 'docker' requires package AutoOrg.Sandbox.Docker (call DockerSandboxProviders.Register() at startup). " +
-                "Built-in zero-dependency backends: local_dir, aca_sandbox, daytona, e2b."),
+                "Built-in zero-dependency backends: local_dir, aca_sandbox, daytona."),
             "k8s_agent_sandbox" => throw new OrgBindingsValidationException(
                 "Sandbox backend 'k8s_agent_sandbox' requires package AutoOrg.Sandbox.Kubernetes (call KubernetesSandboxProviders.Register() at startup). " +
-                "Built-in zero-dependency backends: local_dir, aca_sandbox, daytona, e2b."),
+                "Built-in zero-dependency backends: local_dir, aca_sandbox, daytona."),
             "aca_sandbox" => new AzureAcaSandboxProvider(ctx),
             "daytona" => new RemoteApiSandboxProvider("daytona", ctx),
-            "e2b" => new RemoteApiSandboxProvider("e2b", ctx),
+            "e2b" => throw new OrgBindingsValidationException(
+                "Sandbox backend 'e2b' requires package AutoOrg.Sandbox.E2B (call E2BSandboxProviders.Register() at startup). " +
+                "Built-in zero-dependency backends: local_dir, aca_sandbox, daytona."),
             _ => throw new OrgBindingsValidationException(
-                $"Unknown [sandboxes].backend '{ctx.Binding.Backend}'. Built-in backends: local_dir, aca_sandbox, daytona, e2b; optional packages: docker (AutoOrg.Sandbox.Docker), k8s_agent_sandbox (AutoOrg.Sandbox.Kubernetes).")
+                $"Unknown [sandboxes].backend '{ctx.Binding.Backend}'. Built-in backends: local_dir, aca_sandbox, daytona; optional packages: docker (AutoOrg.Sandbox.Docker), e2b (AutoOrg.Sandbox.E2B), k8s_agent_sandbox (AutoOrg.Sandbox.Kubernetes).")
         };
     }
 }

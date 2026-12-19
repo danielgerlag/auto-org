@@ -6,6 +6,7 @@ using System.Text.Json.Nodes;
 using AutoOrg.Core;
 using AutoOrg.Persistence.AzureStorage;
 using AutoOrg.Persistence.Cosmos;
+using AutoOrg.Persistence.Gcs;
 using AutoOrg.Persistence.Postgres;
 using AutoOrg.Persistence.S3;
 using AutoOrg.Runtime;
@@ -17,6 +18,7 @@ using AutoOrg.Runtime.OpenRouter;
 using AutoOrg.Runtime.Orleans;
 using AutoOrg.Runtime.Vertex;
 using AutoOrg.Sandbox.Docker;
+using AutoOrg.Sandbox.E2B;
 using AutoOrg.Sandbox.Kubernetes;
 using AutoOrg.Telemetry.Otlp;
 using AutoOrg.Verify;
@@ -72,6 +74,7 @@ public static class ApplianceHostBuilder
             PostgresPersistence.Register();
             AzureStoragePersistence.Register();
             CosmosPersistence.Register();
+            GcsPersistence.Register();
             S3Persistence.Register();
             FoundryModelDriver.Register();
             BedrockModelDriver.Register();
@@ -79,6 +82,7 @@ public static class ApplianceHostBuilder
             VertexModelDriver.Register();
             GitHubCopilotModelDriver.Register();
             DockerSandboxProviders.Register();
+            E2BSandboxProviders.Register();
             KubernetesSandboxProviders.Register();
         }
     }
@@ -1506,7 +1510,7 @@ public static class ApplianceHostBuilder
     {
         foreach (var judge in spec.Judges)
         {
-            if (!config.DecisionTiers.TryGetValue(judge.DecisionTier, out var tier)
+            if (!config.TryResolveDecisionTier(judge.DecisionTier, out var tier)
                 || string.IsNullOrWhiteSpace(tier.Deployment))
             {
                 throw new OrgConfigurationException(

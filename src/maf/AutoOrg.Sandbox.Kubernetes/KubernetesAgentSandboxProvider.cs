@@ -60,7 +60,8 @@ public sealed class KubernetesAgentSandboxProvider : IAgentSandboxProvider
         _configuredNamespace = !string.IsNullOrEmpty(explicitNs)
             ? explicitNs
             : (!string.IsNullOrEmpty(envNs) ? envNs : null);
-        _templateName = opts?.GetValueOrDefault("template") ?? "aorg-agent-sandbox";
+        var rawTemplate = opts?.GetValueOrDefault("template")?.Trim();
+        _templateName = string.IsNullOrEmpty(rawTemplate) ? "aorg-agent-sandbox" : rawTemplate;
         _apiVersion = opts?.GetValueOrDefault("api_version") ?? "extensions.agents.x-k8s.io/v1beta1";
         var container = opts?.GetValueOrDefault("container")?.Trim();
         _containerName = string.IsNullOrEmpty(container) ? null : container;
@@ -180,7 +181,13 @@ public sealed class KubernetesAgentSandboxProvider : IAgentSandboxProvider
         var now = DateTimeOffset.UtcNow;
         var sandboxId = existing?.SandboxId ?? SandboxConventions.ComputeSandboxId(BackendName, agentName, threadKey, _ctx.OrgScope);
         var claimName = sandboxId.ToLowerInvariant();
-        var template = profile.Options?.GetValueOrDefault("k8s_template") ?? _templateName;
+        var profileTemplate = profile.Options?.GetValueOrDefault("k8s_template")?.Trim();
+        var template = string.IsNullOrEmpty(profileTemplate) ? _templateName : profileTemplate;
+        var profileWarmPool = profile.Options?.GetValueOrDefault("k8s_warm_pool")?.Trim();
+        var configuredWarmPool = _ctx.Binding.Options?.GetValueOrDefault("warm_pool")?.Trim();
+        var warmPool = !string.IsNullOrEmpty(profileWarmPool)
+            ? profileWarmPool
+            : (!string.IsNullOrEmpty(configuredWarmPool) ? configuredWarmPool : template);
         var endpointBase = _ctx.Binding.Options?.GetValueOrDefault("api_endpoint");
         bool created = existing is null;
         int migrations = existing?.MigrationCount ?? 0;
@@ -195,6 +202,7 @@ public sealed class KubernetesAgentSandboxProvider : IAgentSandboxProvider
                 claimName,
                 @namespace = resolvedNamespace,
                 template,
+                warmPool,
                 agentName,
                 threadKey,
                 image = profile.Image,
@@ -222,7 +230,6 @@ public sealed class KubernetesAgentSandboxProvider : IAgentSandboxProvider
             var client = GetOrCreateK8sClient();
             resolvedNamespace = ResolveNamespace();
             var (group, version) = ParseGroupVersion(_apiVersion);
-            var warmPool = _ctx.Binding.Options?.GetValueOrDefault("warm_pool") ?? template;
             object claimSpec = _apiVersion.EndsWith("/v1alpha1", StringComparison.OrdinalIgnoreCase)
                 ? new { sandboxTemplateRef = new { name = template } }
                 : new { warmPoolRef = new { name = warmPool } };

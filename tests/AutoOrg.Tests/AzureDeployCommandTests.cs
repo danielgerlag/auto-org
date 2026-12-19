@@ -259,4 +259,78 @@ public class AzureDeployCommandTests
         Assert.Equal(0, await AorgCliRunner.RunAsync(["deploy", "--help"], swBoth, swErr));
         Assert.Contains("aws|azure", swBoth.ToString());
     }
+
+    [Fact]
+    public void AzureArmTemplates_EmitWildcardModelAndDecisionTiers_ForCustomSpecTiers()
+    {
+        var embedded = AzureDeploy.ReadEmbeddedTemplate();
+        var acaFile = File.ReadAllText(Path.Combine(RepoRoot, "infra/azure/aca/azuredeploy.json"));
+        Assert.Equal(acaFile, embedded);
+
+        foreach (var rel in new[] { "infra/azure/aca/azuredeploy.json", "infra/azure/vm/azuredeploy.json" })
+        {
+            var raw = File.ReadAllText(Path.Combine(RepoRoot, rel));
+            using var doc = JsonDocument.Parse(raw);
+            var vars = doc.RootElement.GetProperty("variables");
+            var script = vars.TryGetProperty("initScript", out var initEl)
+                ? initEl.GetString()!
+                : vars.GetProperty("cloudInit").GetString()!;
+
+            Assert.Contains("[models.tiers.\"*\"]", script, StringComparison.Ordinal);
+            Assert.Contains("[judges.decision_tiers.\"*\"]", script, StringComparison.Ordinal);
+            Assert.DoesNotContain("[models.tiers.\"fast-llm\"]", script, StringComparison.Ordinal);
+            Assert.DoesNotContain("[models.tiers.\"support-llm\"]", script, StringComparison.Ordinal);
+            Assert.DoesNotContain("[judges.decision_tiers.\"fast-judge\"]", script, StringComparison.Ordinal);
+        }
+
+        // Verify the emitted wildcard TOML shape parses and resolves arbitrary custom tiers (e.g., chat-llm, org-llm, fast-judge)
+        var parsed = AutoOrg.Core.OrgBindingsLoader.Parse("""
+            [foundry]
+            endpoint = "https://example.cognitiveservices.azure.com"
+
+            [models.tiers."*"]
+            provider = "foundry"
+            deployment = "gpt-5.4-mini"
+
+            [judges.decision_tiers."*"]
+            provider = "foundry"
+            deployment = "Decision-1.1"
+            mode = "native_decisions"
+            """);
+        var spec = AutoOrg.Core.AorgParser.Parse("""
+            org CustomTiers version "0.1.0" {
+              msg Req(id: Id, body: Str)
+              msg Out(id: Id, body: Str)
+              judge Screen(body: Str) {
+                model: decision_tier("custom-judge")
+                questions { ok: noul("ok") }
+              }
+              agent ChatAgent {
+                harness { model: tier("chat-llm"), max_turns: 2 }
+                receives: [Req]
+                emits: [Out -> Gate]
+                directive: "reply"
+              }
+              actor Gate keyed_by(id: Id) {
+                state { done: Bool = false }
+                on r: Req from Customer {
+                  let j = judge Screen(r.body)
+                  emit Req(id, r.body) -> ChatAgent
+                }
+                on o: Out from ChatAgent { done = true }
+              }
+            }
+            """);
+        var cfg = AutoOrg.Runtime.OrgRuntimeConfig.FromParsed(parsed, spec, baseDirectory: null);
+
+        Assert.True(cfg.TryResolveModelTier("chat-llm", out var chatTier));
+        Assert.Equal("gpt-5.4-mini", chatTier.Deployment);
+        Assert.True(cfg.TryResolveModelTier("org-llm", out var orgTier));
+        Assert.Equal("gpt-5.4-mini", orgTier.Deployment);
+        Assert.True(cfg.TryResolveDecisionTier("custom-judge", out var judgeTier));
+        Assert.Equal("Decision-1.1", judgeTier.Deployment);
+
+        // Judge startup validation passes via wildcard decision tier
+        AutoOrg.Server.ApplianceHostBuilder.ValidateJudgeBindings(spec, cfg);
+    }
 }

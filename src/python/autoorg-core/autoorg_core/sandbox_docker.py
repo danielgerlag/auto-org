@@ -434,14 +434,16 @@ class _DockerSdkClient:
             if not self._is_not_found(exc):
                 raise SandboxError("PROVIDER_ERROR", f"Failed to remove volume '{volume_name}': {exc}") from exc
 
-    def inspect_network(self, network_name: str) -> tuple[bool, bool]:
+    def inspect_network(self, network_name: str) -> tuple[bool, bool, str | None]:
         client = self._get_client()
         try:
             info = client.api.inspect_network(network_name)
-            return True, bool(info.get("Internal", False))
+            configs = (info.get("IPAM") or {}).get("Config") or []
+            gateway = next((str(config["Gateway"]) for config in configs if config.get("Gateway")), None)
+            return True, bool(info.get("Internal", False)), gateway
         except Exception as exc:
             if self._is_not_found(exc):
-                return False, False
+                return False, False, None
             raise SandboxError("PROVIDER_ERROR", f"Failed to inspect network '{network_name}': {exc}") from exc
 
     def network_exists(self, network_name: str) -> bool:
@@ -1411,6 +1413,7 @@ class DockerSandboxProvider:
                 has_custom_proxy_endpoint = bool(custom_proxy_host or proxy_public_url)
                 egress_enforced = _DockerSdkClient._parse_bool_option(self._cfg, "egress_enforced") is True
 
+                internal_network_gateway: str | None = None
                 host_config: dict[str, Any] = {
                     "CapDrop": ["ALL"],
                     "SecurityOpt": ["no-new-privileges"],
@@ -1423,7 +1426,7 @@ class DockerSandboxProvider:
                     host_config["NetworkMode"] = "none"
                 elif egress == "proxy_only":
                     if custom_network:
-                        net_exists, net_internal = self._docker.inspect_network(custom_network)
+                        net_exists, net_internal, net_gateway = self._docker.inspect_network(custom_network)
                         if not net_exists:
                             raise SandboxError(
                                 "PROVIDER_ERROR",
@@ -1436,6 +1439,8 @@ class DockerSandboxProvider:
                                 "Use an internal network ('docker network create --internal ...'), or set [sandboxes].egress_enforced = true if external firewall/network policy enforces egress.",
                             )
                         host_config["NetworkMode"] = custom_network
+                        if self._uses_local_linux_docker_host_gateway(hooks, custom_proxy_host or proxy_public_url) and net_internal:
+                            internal_network_gateway = self._require_internal_network_gateway(custom_network, net_gateway)
                     elif self._is_remote_host and (external_proxy_url or (has_custom_proxy_endpoint and egress_enforced)):
                         # Remote Docker host routing to external_proxy_url or an operator-enforced proxy_host/proxy_public_url cannot use an --internal bridge.
                         pass
@@ -1446,9 +1451,12 @@ class DockerSandboxProvider:
                             "Configure [sandboxes].docker_network with a route to the proxy, set [sandboxes].egress_enforced = true (when host firewall rules enforce egress), supply [sandboxes].external_proxy_url, or use egress='allow_all'.",
                         )
                     else:
-                        host_config["NetworkMode"] = self._ensure_internal_network_or_raise()
+                        network_name, network_gateway = self._ensure_internal_network_or_raise()
+                        host_config["NetworkMode"] = network_name
+                        if self._uses_local_linux_docker_host_gateway(hooks, custom_proxy_host or proxy_public_url):
+                            internal_network_gateway = self._require_internal_network_gateway(network_name, network_gateway)
                 elif custom_network:
-                    net_exists, _ = self._docker.inspect_network(custom_network)
+                    net_exists, _, _ = self._docker.inspect_network(custom_network)
                     if not net_exists:
                         raise SandboxError(
                             "PROVIDER_ERROR",
@@ -1457,7 +1465,11 @@ class DockerSandboxProvider:
                     host_config["NetworkMode"] = custom_network
 
                 if hooks is not None and not has_custom_proxy_endpoint and egress != "deny_all":
-                    host_config["ExtraHosts"] = ["host.docker.internal:host-gateway"]
+                    host_config["ExtraHosts"] = [
+                        f"host.docker.internal:{internal_network_gateway}"
+                        if internal_network_gateway is not None
+                        else "host.docker.internal:host-gateway"
+                    ]
 
                 env_map: dict[str, str] = {}
                 if bool(profile_cfg.get("persist_user_toolchains", True)):
@@ -1582,15 +1594,37 @@ class DockerSandboxProvider:
                     pass
             raise
 
-    def _ensure_internal_network_or_raise(self) -> str:
+    def _uses_local_linux_docker_host_gateway(self, hooks: SandboxRuntimeHooks | None, custom_proxy_host: str) -> bool:
+        return sys.platform == "linux" and not self._is_remote_host and hooks is not None and not custom_proxy_host
+
+    @staticmethod
+    def _require_internal_network_gateway(network_name: str, gateway: str | None) -> str:
+        if gateway:
+            return gateway
+        raise SandboxError(
+            "PROVIDER_ERROR",
+            f"Docker internal network '{network_name}' has no gateway address; cannot route sandbox requests to the host proxy or identity broker.",
+        )
+
+    def _ensure_internal_network_or_raise(self) -> tuple[str, str | None]:
         net = "aorg-sbx-internal"
-        if self._docker.network_exists(net):
-            return net
-        created, err = self._docker.create_internal_network(net)
-        if created:
-            return net
-        if self._docker.network_exists(net):
-            return net
+        exists, is_internal, gateway = self._docker.inspect_network(net)
+        if exists:
+            if not is_internal:
+                raise SandboxError(
+                    "PROVIDER_ERROR",
+                    f"Docker network '{net}' exists but is not internal; refusing to use it for egress='proxy_only'.",
+                )
+            return net, gateway
+        _, err = self._docker.create_internal_network(net)
+        exists, is_internal, gateway = self._docker.inspect_network(net)
+        if exists:
+            if not is_internal:
+                raise SandboxError(
+                    "PROVIDER_ERROR",
+                    f"Docker network '{net}' exists but is not internal; refusing to use it for egress='proxy_only'.",
+                )
+            return net, gateway
         raise SandboxError(
             "PROVIDER_ERROR",
             f"Failed to create or inspect isolated Docker internal network '{net}'; refusing to fall back to default bridge for egress='proxy_only'. Detail: {err}",

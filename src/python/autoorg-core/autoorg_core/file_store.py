@@ -458,6 +458,26 @@ def create_file_store(files_cfg: Mapping[str, Any] | None, base_dir: Path | None
         if not p.is_absolute() and base_dir is not None:
             p = (base_dir / p).resolve()
         return LocalFileStore(p, max_bytes=max_bytes, max_model_bytes=max_model_bytes, ttl_hours=ttl_hours, allowed_media_types=allowed)
+    if backend == "gcs":
+        from .backends.gcs import GcsFileStore
+        raw_unauth = cfg.get("unauthenticated")
+        unauth = (
+            raw_unauth
+            if isinstance(raw_unauth, bool)
+            else str(raw_unauth or "").strip().lower() == "true"
+        )
+        return GcsFileStore(
+            bucket=str(cfg.get("bucket") or ""),
+            prefix=str(cfg["prefix"]) if cfg.get("prefix") is not None else None,
+            project=str(cfg["project"]) if cfg.get("project") is not None else None,
+            endpoint_url=str(cfg.get("endpoint") or cfg.get("endpoint_url") or "") or None,
+            credentials_path=str(cfg.get("credentials_path") or cfg.get("credentials_file") or "") or None,
+            unauthenticated=unauth,
+            max_bytes=max_bytes,
+            max_model_bytes=max_model_bytes,
+            ttl_hours=ttl_hours,
+            allowed_media_types=allowed,
+        )
     if backend == "s3":
         from .backends.s3 import S3FileStore
         raw_fps = cfg.get("force_path_style")
@@ -478,4 +498,4 @@ def create_file_store(files_cfg: Mapping[str, Any] | None, base_dir: Path | None
             ttl_hours=ttl_hours,
             allowed_media_types=allowed,
         )
-    raise ValueError(f"Unknown [files].backend '{backend}'. Expected 'in_memory', 'local', 's3', or a registered plugin.")
+    raise ValueError(f"Unknown [files].backend '{backend}'. Expected 'in_memory', 'local', 'gcs', 's3', or a registered plugin.")

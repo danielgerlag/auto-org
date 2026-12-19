@@ -19,9 +19,12 @@ locals {
   need_sql    = var.state_store == "postgres" || var.orleans_provider == "postgres" || local.api_mode
   use_nat     = local.is_vm || var.vpc_egress == "all-traffic"
   use_https    = var.load_balancer && var.domain != ""
-  foundry      = var.model_provider == "foundry"
-  vertex       = var.model_provider == "vertex"
-  azure_secret = local.foundry && nonsensitive(var.azure_client_secret != "")
+  foundry          = var.model_provider == "foundry"
+  vertex           = var.model_provider == "vertex"
+  azure_secret     = local.foundry && nonsensitive(var.azure_client_secret != "")
+  has_files_bucket = var.files_bucket_name != ""
+  use_sandboxes    = var.sandbox_backend != "none"
+  sandbox_secret   = local.use_sandboxes && nonsensitive(var.sandbox_api_key != "")
 
   # Model provider API keys: environment variable name => Secret Manager secret suffix, for keys that are set.
   provider_keys = {
@@ -48,10 +51,17 @@ locals {
   ]
 
   bindings = templatefile("${path.module}/templates/aorg.toml.tftpl", {
-    state_store    = var.state_store
-    model_provider = var.model_provider
-    model_id       = local.model_id
-    tiers          = local.tiers
+    state_store               = var.state_store
+    model_provider            = var.model_provider
+    model_id                  = local.model_id
+    tiers                     = local.tiers
+    files_bucket_name         = var.files_bucket_name
+    sandbox_backend           = var.sandbox_backend
+    sandbox_api_url           = var.sandbox_api_url
+    sandbox_has_api_key       = local.sandbox_secret
+    sandbox_workspace_archive = var.sandbox_workspace_archive
+    sandbox_k8s_namespace     = var.sandbox_k8s_namespace
+    sandbox_k8s_template      = var.sandbox_k8s_template
   })
 
   # Cloud SQL PostgreSQL default max_connections scales with RAM:
@@ -111,6 +121,7 @@ locals {
     local.need_sql ? { PG_PASSWORD = google_secret_manager_secret.db_password[0].secret_id } : {},
     local.use_orleans ? { ORLEANS_STORAGE_CONN = google_secret_manager_secret.orleans_conn[0].secret_id } : {},
     local.azure_secret ? { AZURE_CLIENT_SECRET = google_secret_manager_secret.azure_client_secret[0].secret_id } : {},
+    local.sandbox_secret ? { SANDBOX_API_KEY = google_secret_manager_secret.sandbox_api_key[0].secret_id } : {},
     { for env, secret in google_secret_manager_secret.provider_key : env => secret.secret_id },
   )
 }
@@ -158,6 +169,10 @@ resource "terraform_data" "checks" {
     precondition {
       condition     = !local.is_run || (local.cloudrun_memory_mib >= local.cloudrun_memory_bounds[var.cloudrun_cpu].min && local.cloudrun_memory_mib <= local.cloudrun_memory_bounds[var.cloudrun_cpu].max)
       error_message = "cloudrun_memory (${var.cloudrun_memory}) is out of range for cloudrun_cpu=${var.cloudrun_cpu} on Cloud Run Gen2 (allowed: ${local.cloudrun_memory_bounds[var.cloudrun_cpu].min}Mi to ${local.cloudrun_memory_bounds[var.cloudrun_cpu].max / 1024}Gi)."
+    }
+    precondition {
+      condition     = var.sandbox_workspace_archive != "filestore" || local.has_files_bucket
+      error_message = "sandbox_workspace_archive=filestore requires files_bucket_name."
     }
   }
 }

@@ -16,7 +16,7 @@ from ..memory_backends import MemoryBackendBase
 from .azure_storage import encode_azure_key
 from ..thread_store import ThreadStore
 
-_COSMOS_CLIENT_CACHE: dict[tuple[str, bool], Any] = {}
+_COSMOS_CLIENT_CACHE: dict[tuple[str, str, str, bool], Any] = {}
 
 
 def _cosmos_container(cfg: dict[str, Any], default_container: str, enable_ttl: bool = False):
@@ -24,17 +24,54 @@ def _cosmos_container(cfg: dict[str, Any], default_container: str, enable_ttl: b
         from azure.cosmos import CosmosClient, PartitionKey  # type: ignore[import-not-found]
     except ImportError as exc:
         raise ImportError("Cosmos DB backend requires [cosmos] extra: pip install 'autoorg-langgraph[cosmos]'") from exc
-    conn = cfg.get("connection_string")
-    if not conn:
-        raise ValueError("Cosmos DB backend requires 'connection_string'")
+    conn = str(cfg.get("connection_string") or "").strip()
+    endpoint = str(cfg.get("endpoint") or "").strip()
+    if not conn and not endpoint:
+        raise ValueError("Cosmos DB backend requires 'connection_string' or 'endpoint'")
+    if conn and endpoint:
+        raise ValueError("Specify either 'connection_string' or 'endpoint' for Cosmos DB backend, not both")
+    uses_entra_id = not conn
+    client_id = str(cfg.get("managed_identity_client_id") or "").strip()
+    if not uses_entra_id and client_id:
+        raise ValueError("'managed_identity_client_id' cannot be combined with 'connection_string'; use 'endpoint'")
+    normalized_endpoint = endpoint
+    if uses_entra_id:
+        from urllib.parse import urlparse, urlunparse
+        parsed = urlparse(endpoint)
+        if parsed.scheme.lower() not in ("https", "http") or not parsed.netloc:
+            raise ValueError(f"Invalid Cosmos DB 'endpoint' URI: '{endpoint}'")
+        scheme = parsed.scheme.lower()
+        host = (parsed.hostname or "").lower()
+        port = parsed.port
+        if (scheme == "https" and port == 443) or (scheme == "http" and port == 80):
+            port = None
+        netloc = f"{host}:{port}" if port is not None else host
+        normalized_endpoint = urlunparse((scheme, netloc, parsed.path or "/", "", "", ""))
     db_name = cfg.get("database", "autoorg")
     cont_name = cfg.get("container", default_container)
     verify_ssl = str(cfg.get("disable_ssl_verify", "false")).lower() != "true"
-    cache_key = (str(conn), verify_ssl)
+    cache_key = (
+        "endpoint" if uses_entra_id else "connection_string",
+        normalized_endpoint if uses_entra_id else conn,
+        client_id,
+        verify_ssl,
+    )
     client = _COSMOS_CLIENT_CACHE.get(cache_key)
     if client is None:
-        client = CosmosClient.from_connection_string(conn, connection_verify=verify_ssl)
+        if uses_entra_id:
+            try:
+                from azure.identity import DefaultAzureCredential  # type: ignore[import-not-found]
+            except ImportError as exc:
+                raise ImportError(
+                    "Cosmos DB Entra ID authentication requires azure-identity: pip install 'autoorg-langgraph[cosmos]'"
+                ) from exc
+            cred = DefaultAzureCredential(managed_identity_client_id=client_id) if client_id else DefaultAzureCredential()
+            client = CosmosClient(url=endpoint, credential=cred, connection_verify=verify_ssl)
+        else:
+            client = CosmosClient.from_connection_string(conn, connection_verify=verify_ssl)
         _COSMOS_CLIENT_CACHE[cache_key] = client
+    if uses_entra_id:
+        return client.get_database_client(db_name).get_container_client(cont_name)
     db = client.create_database_if_not_exists(id=db_name)
     kwargs: dict[str, Any] = {"id": cont_name, "partition_key": PartitionKey(path="/pk")}
     if enable_ttl:

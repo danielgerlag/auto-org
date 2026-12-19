@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import socket
 import struct
+import sys
 import threading
 import tempfile
 from urllib.parse import parse_qs, unquote, urlparse
@@ -77,6 +78,7 @@ def test_docker_engine_client_unix_socket_full_lifecycle(tmp_path: Path) -> None
     committed: list[str] = []
     stdin_chunks: list[bytes] = []
     created_nets: list[str] = []
+    container_create_payloads: list[dict] = []
     deleted_containers: list[str] = []
     deleted_volumes: list[str] = []
     images: set[str] = set()
@@ -143,6 +145,7 @@ def test_docker_engine_client_unix_socket_full_lifecycle(tmp_path: Path) -> None
             elif method == "POST" and path == "/containers/create":
                 name = qs.get("name", "c1")
                 spec = json.loads(body.decode("utf-8"))
+                container_create_payloads.append(spec)
                 if spec["Image"] not in images:
                     _send_json(conn, 404, {"message": "No such image"})
                     return
@@ -181,7 +184,11 @@ def test_docker_engine_client_unix_socket_full_lifecycle(tmp_path: Path) -> None
             elif method == "GET" and path.startswith("/networks/"):
                 net = unquote(path[len("/networks/") :])
                 if net in networks:
-                    _send_json(conn, 200, {"Name": net})
+                    _send_json(
+                        conn,
+                        200,
+                        {"Name": net, "Internal": True, "IPAM": {"Config": [{"Gateway": "172.30.0.1"}]}},
+                    )
                 else:
                     _send_json(conn, 404, {"message": "No such network"})
             elif method == "POST" and path == "/networks/create":
@@ -273,6 +280,16 @@ def test_docker_engine_client_unix_socket_full_lifecycle(tmp_path: Path) -> None
         assert "python:3.12-alpine" in pulled
         assert any(tag.startswith("aorg-sbx-profile:") for tag in committed)
         assert "aorg-sbx-internal" in created_nets
+        sandbox_config = next(
+            p for p in container_create_payloads
+            if p.get("HostConfig", {}).get("NetworkMode") == "aorg-sbx-internal"
+        )
+        expected_host = (
+            "host.docker.internal:172.30.0.1"
+            if sys.platform == "linux"
+            else "host.docker.internal:host-gateway"
+        )
+        assert sandbox_config["HostConfig"]["ExtraHosts"] == [expected_host]
 
         ok = sbx.exec("echo hello")
         assert ok.exit_code == 0 and ok.stdout == "hello-from-py-api\n" and ok.stderr == "warn-py\n"
@@ -302,6 +319,7 @@ def test_docker_engine_client_unix_socket_full_lifecycle(tmp_path: Path) -> None
 def test_k8s_agent_sandbox_direct_api_and_websocket_exec() -> None:
     pytest.importorskip("kubernetes")
     claims: dict[str, int] = {}
+    observed_warm_pools: dict[str, str] = {}
     patch_calls = 0
     delete_calls = 0
     observed_auth: list[str] = []
@@ -357,6 +375,9 @@ def test_k8s_agent_sandbox_direct_api_and_websocket_exec() -> None:
             elif method == "POST" and path == claim_prefix:
                 obj = json.loads(body.decode("utf-8"))
                 name = obj["metadata"]["name"]
+                wp = ((obj.get("spec") or {}).get("warmPoolRef") or {}).get("name")
+                if isinstance(wp, str):
+                    observed_warm_pools[name] = wp
                 claims[name] = 0
                 _send_json(conn, 201, {"metadata": {"name": name}})
             elif method == "PATCH" and path.startswith(claim_prefix + "/"):
@@ -426,9 +447,55 @@ def test_k8s_agent_sandbox_direct_api_and_websocket_exec() -> None:
     try:
         sbx, lease, created, _ = mgr.acquire("K8sCoder", "t-k8s", "k8s-dev", profile)
         assert created
+        assert observed_warm_pools[lease.metadata["claimName"]] == "warm-tpl"
         assert lease.metadata["sandboxName"] == "warm-sbx-7"
         assert lease.metadata["podName"] == "warm-pod-7"
         assert "Bearer py-k8s-token" in observed_auth
+
+        # Blank warm_pool falls back to default template; explicit warm_pool and per-profile k8s_warm_pool override it.
+        default_mgr = AgentSandboxManager(
+            {
+                "backend": "k8s_agent_sandbox",
+                "namespace": "sbx-ns",
+                "warm_pool": "   ",
+                "kube_api_server": f"http://127.0.0.1:{port}",
+                "kube_token": "py-k8s-token",
+                "profiles": {"k8s-dev": profile},
+            },
+            base_dir=None,
+            threads=InMemoryThreadStore(),
+            file_store=None,
+            host_node="py-k8s",
+        )
+        try:
+            _, def_lease, _, _ = default_mgr.acquire("K8sCoder", "t-default", "k8s-dev", profile)
+            assert observed_warm_pools[def_lease.metadata["claimName"]] == "aorg-agent-sandbox"
+        finally:
+            default_mgr.close()
+
+        override_profile = {"egress": "allow_all", "k8s_warm_pool": "profile-pool"}
+        pool_mgr = AgentSandboxManager(
+            {
+                "backend": "k8s_agent_sandbox",
+                "namespace": "sbx-ns",
+                "template": "warm-tpl",
+                "warm_pool": "explicit-pool",
+                "kube_api_server": f"http://127.0.0.1:{port}",
+                "kube_token": "py-k8s-token",
+                "profiles": {"k8s-dev": profile, "k8s-override": override_profile},
+            },
+            base_dir=None,
+            threads=InMemoryThreadStore(),
+            file_store=None,
+            host_node="py-k8s",
+        )
+        try:
+            _, exp_lease, _, _ = pool_mgr.acquire("K8sCoder", "t-explicit", "k8s-dev", profile)
+            assert observed_warm_pools[exp_lease.metadata["claimName"]] == "explicit-pool"
+            _, prof_lease, _, _ = pool_mgr.acquire("K8sCoder", "t-profile", "k8s-override", override_profile)
+            assert observed_warm_pools[prof_lease.metadata["claimName"]] == "profile-pool"
+        finally:
+            pool_mgr.close()
 
         ok = sbx.exec("echo hi")
         assert ok.exit_code == 0 and ok.stdout == "hello-from-py-k8s-ws\n"
@@ -969,45 +1036,47 @@ def test_cloud_sandbox_egress_e2b_daytona_firewall_proxy_tokens_and_tier_errors(
         }
         deny_profile = {"egress": "deny_all"}
 
-        # 1. E2B proxy_only with proxy_host (no egress_enforced): passes validation, wires E2B network allowOut/denyOut, keeps lease token
-        e2b_cfg = {"backend": "e2b", "api_url": mock_url, "proxy_host": "203.0.113.10", "profiles": {"p": proxy_profile}}
-        mgr = AgentSandboxManager(e2b_cfg, base_dir=tmp_path, threads=InMemoryThreadStore())
+        # 1. Daytona proxy_only with proxy_host (no egress_enforced): passes validation, wires networkAllowList + outboundProxyUrl, keeps lease token
+        day_host_cfg = {"backend": "daytona", "api_url": mock_url, "proxy_host": "203.0.113.10", "profiles": {"p": proxy_profile}}
+        mgr = AgentSandboxManager(day_host_cfg, base_dir=tmp_path, threads=InMemoryThreadStore())
         try:
-            mgr.acquire("E2bPy", "t-1", "p", proxy_profile)
+            mgr.acquire("DayHostPy", "t-1", "p", proxy_profile)
             payload = captured.pop(0)
-            assert payload["network"] == {"allowOut": ["203.0.113.10/32"], "denyOut": ["0.0.0.0/0"]}
+            assert payload["networkAllowList"] == "203.0.113.10/32"
             env = payload["env"]
             assert env["HTTP_PROXY"].startswith("http://aorg:aorg_px_")
             assert "@203.0.113.10:" in env["HTTP_PROXY"]
+            assert payload["outboundProxyUrl"] == env["HTTP_PROXY"]
             assert env["AORG_CRED_GATEWAY_GITHUB"].startswith("http://203.0.113.10:")
             assert "203.0.113.10" in env["NO_PROXY"]
             assert "TEST_PY_E2B_GH_TOKEN" not in env
         finally:
             mgr.close()
 
-        # 2. E2B with TLS proxy_public_url + DNS hostname resolution -> sorted IPv4 CIDRs & https:// proxy + gateway URLs
-        e2b_tls_cfg = {"backend": "e2b", "api_url": mock_url, "proxy_public_url": "https://proxy.example.test", "profiles": {"p": proxy_profile}}
-        mgr = AgentSandboxManager(e2b_tls_cfg, base_dir=tmp_path, threads=InMemoryThreadStore())
+        # 2. TLS proxy_public_url + DNS hostname resolution -> sorted IPv4 CIDRs & https:// proxy + gateway URLs
+        day_tls_cfg = {"backend": "daytona", "api_url": mock_url, "proxy_public_url": "https://proxy.example.test", "profiles": {"p": proxy_profile}}
+        mgr = AgentSandboxManager(day_tls_cfg, base_dir=tmp_path, threads=InMemoryThreadStore())
         try:
             mgr.provider._proxy_host_resolver = lambda _h: ["198.51.100.20", "198.51.100.10", "127.0.0.1"]
-            mgr.acquire("E2bPyTls", "t-2", "p", proxy_profile)
+            mgr.acquire("DayPyTls", "t-2", "p", proxy_profile)
             payload = captured.pop(0)
-            assert payload["network"] == {"allowOut": ["198.51.100.10/32", "198.51.100.20/32"], "denyOut": ["0.0.0.0/0"]}
+            assert payload["networkAllowList"] == "198.51.100.10/32,198.51.100.20/32"
             env = payload["env"]
             assert env["HTTP_PROXY"].startswith("https://aorg:aorg_px_")
             assert env["HTTP_PROXY"].endswith("@proxy.example.test")
+            assert payload["outboundProxyUrl"] == env["HTTP_PROXY"]
             assert env["AORG_CRED_GATEWAY_GITHUB"] == "https://proxy.example.test/_aorg_gateway/github"
             assert "proxy.example.test" in env["NO_PROXY"]
         finally:
             mgr.close()
 
-        # 3. E2B deny_all wires network.denyOut and omits HTTP_PROXY even if external_proxy_url is configured
-        e2b_deny_cfg = {"backend": "e2b", "api_url": mock_url, "external_proxy_url": "http://203.0.113.99:3128", "profiles": {"d": deny_profile}}
-        mgr = AgentSandboxManager(e2b_deny_cfg, base_dir=tmp_path, threads=InMemoryThreadStore())
+        # 3. deny_all omits HTTP_PROXY even if external_proxy_url is configured
+        day_deny_ext_cfg = {"backend": "daytona", "api_url": mock_url, "external_proxy_url": "http://203.0.113.99:3128", "profiles": {"d": deny_profile}}
+        mgr = AgentSandboxManager(day_deny_ext_cfg, base_dir=tmp_path, threads=InMemoryThreadStore())
         try:
-            mgr.acquire("E2bPyDeny", "t-3", "d", deny_profile)
+            mgr.acquire("DayPyDenyExt", "t-3", "d", deny_profile)
             payload = captured.pop(0)
-            assert payload["network"] == {"denyOut": ["0.0.0.0/0"]}
+            assert payload["networkBlockAll"] is True
             assert "HTTP_PROXY" not in payload["env"]
         finally:
             mgr.close()
@@ -1019,7 +1088,7 @@ def test_cloud_sandbox_egress_e2b_daytona_firewall_proxy_tokens_and_tier_errors(
         probe.close()
 
         ext_bi_cfg = {
-            "backend": "e2b",
+            "backend": "daytona",
             "api_url": mock_url,
             "proxy_port": free_port,
             "external_proxy_url": f"http://203.0.113.44:{free_port}",
@@ -1050,7 +1119,7 @@ def test_cloud_sandbox_egress_e2b_daytona_firewall_proxy_tokens_and_tier_errors(
 
         # 4b. external_proxy_url with explicit userinfo preserves its credentials verbatim
         auth_ext_cfg = {
-            "backend": "e2b",
+            "backend": "daytona",
             "api_url": mock_url,
             "external_proxy_url": "http://corp:secret@203.0.113.66:3128",
             "profiles": {"p": proxy_profile},
@@ -1060,7 +1129,7 @@ def test_cloud_sandbox_egress_e2b_daytona_firewall_proxy_tokens_and_tier_errors(
             mgr.acquire("AuthExtPy", "t-4b", "p", proxy_profile)
             payload = captured.pop(0)
             assert payload["env"]["HTTP_PROXY"] == "http://corp:secret@203.0.113.66:3128"
-            assert payload["network"] == {"allowOut": ["203.0.113.66/32"], "denyOut": ["0.0.0.0/0"]}
+            assert payload["networkAllowList"] == "203.0.113.66/32"
         finally:
             mgr.close()
 

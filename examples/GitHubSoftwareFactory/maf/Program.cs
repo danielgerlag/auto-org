@@ -3,12 +3,14 @@ using AutoOrg.Core;
 using AutoOrg.Runtime;
 using AutoOrg.Runtime.Maf;
 using AutoOrg.Sandbox.Docker;
+using AutoOrg.Sandbox.E2B;
 using AutoOrg.Sandbox.Kubernetes;
 using AutoOrg.Verify;
 using GitHubSoftwareFactory;
 using GitHubSoftwareFactory.Contracts;
 
 DockerSandboxProviders.Register();
+E2BSandboxProviders.Register();
 KubernetesSandboxProviders.Register();
 
 var dir = File.Exists(Path.Combine(Directory.GetCurrentDirectory(), "github-factory.aorg"))

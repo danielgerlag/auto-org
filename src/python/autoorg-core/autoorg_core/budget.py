@@ -65,8 +65,7 @@ class CorrelationBudgetTracker:
                 if isinstance(cfg, dict):
                     inp = float(cfg.get("input_usd_per_1m") or 0.0)
                     out = float(cfg.get("output_usd_per_1m") or 0.0)
-                    if inp > 0.0 or out > 0.0:
-                        self._tier_pricing[name] = (inp, out)
+                    self._tier_pricing[name] = (inp, out)
             for name, cfg in (bindings.get("tools") or {}).items():
                 if isinstance(cfg, dict) and cfg.get("cost_usd_per_call") is not None:
                     self._tool_pricing[name] = float(cfg["cost_usd_per_call"])
@@ -95,6 +94,14 @@ class CorrelationBudgetTracker:
             snap = self._to_snapshot(correlation_id, ledger)
             return (not ledger.breached), snap
 
+    def _resolve_tier_pricing(self, model_tier: str) -> tuple[float, float] | None:
+        if model_tier in self._tier_pricing:
+            return self._tier_pricing[model_tier]
+        for fb in ("*", "default", "default-llm"):
+            if fb in self._tier_pricing:
+                return self._tier_pricing[fb]
+        return None
+
     def record_model_usage(
         self,
         correlation_id: str,
@@ -104,9 +111,11 @@ class CorrelationBudgetTracker:
         explicit_usd: float | None = None,
     ) -> tuple[bool, BudgetSnapshot]:
         usd = explicit_usd if explicit_usd is not None else 0.0
-        if explicit_usd is None and model_tier in self._tier_pricing:
-            in_p, out_p = self._tier_pricing[model_tier]
-            usd = (max(0, input_tokens) / 1_000_000.0) * in_p + (max(0, output_tokens) / 1_000_000.0) * out_p
+        if explicit_usd is None:
+            pricing = self._resolve_tier_pricing(model_tier)
+            if pricing is not None:
+                in_p, out_p = pricing
+                usd = (max(0, input_tokens) / 1_000_000.0) * in_p + (max(0, output_tokens) / 1_000_000.0) * out_p
         return self.record_usage(correlation_id, max(0, input_tokens) + max(0, output_tokens), usd)
 
     def record_tool_call(

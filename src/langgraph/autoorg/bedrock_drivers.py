@@ -675,8 +675,9 @@ class BedrockJudgeDriver:
         self._tiers = decision_tiers
 
     def evaluate(self, judge_ir: dict[str, Any], evidence_values: list[Any]) -> tuple[dict[str, Any], str, int]:
+        from autoorg_core.bindings import require_decision_tier
         t0 = time.monotonic()
-        tier_cfg = self._tiers[judge_ir["decisionTier"]]
+        tier_cfg = require_decision_tier(self._tiers, judge_ir["decisionTier"])
         provider = str(tier_cfg.get("provider") or "foundry").lower()
         if provider != "bedrock":
             raise ValueError(f"Decision tier '{judge_ir['decisionTier']}' is not a Bedrock tier.")
@@ -772,7 +773,8 @@ class RoutingJudgeDriver:
         self._providers = {str(k).strip().lower(): v for k, v in (providers or {}).items()}
 
     def evaluate(self, judge_ir: dict[str, Any], evidence_values: list[Any]) -> tuple[dict[str, Any], str, int]:
-        tier = self._tiers[judge_ir["decisionTier"]]
+        from autoorg_core.bindings import require_decision_tier
+        tier = require_decision_tier(self._tiers, judge_ir["decisionTier"])
         provider = str(tier.get("provider") or "foundry").strip().lower()
         if provider == "bedrock":
             if self._bedrock is None:
