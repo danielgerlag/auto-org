@@ -34,6 +34,10 @@ public sealed record ProofAttestation(
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public DsseEnvelope? Envelope { get; init; }
 
+    /// <summary>Optional transparency-log inclusion proof for <see cref="Envelope"/>; self-verifying against trusted log keys.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public ProofTransparencyEntry? Transparency { get; init; }
+
     public static ProofAttestation FromCertificate(ProofCertificate certificate, DsseEnvelope? envelope = null)
         => new(
             certificate.Tier,
@@ -57,6 +61,12 @@ public abstract record AcceptedProof(ProofCertificate Certificate)
 {
     public sealed record Signed(ProofCertificate Certificate, string KeyId) : AcceptedProof(Certificate);
     public sealed record Reverified(ProofCertificate Certificate, string? SignatureFailure) : AcceptedProof(Certificate);
+
+    /// <summary>Evidence, transparency, advisory and runtime-conformance checks admission performed.</summary>
+    public ProofAdmissionDetails Admission { get; init; } = new();
+
+    /// <summary><see cref="ProofTiers.CheckedFormal"/> when the loader checked every validated unbounded proof, else the certificate tier.</summary>
+    public string Tier => Admission.Evidence?.CheckedFormal == true ? ProofTiers.CheckedFormal : Certificate.Tier;
 }
 
 public sealed record OrgBundle(
@@ -430,7 +440,7 @@ public sealed record OrgBundle(
         {
             ProofTrustOptions effective;
             try { effective = trust ?? ProofTrustOptions.FromEnvironment(); }
-            catch (Exception ex) when (ex is IOException or System.Security.Cryptography.CryptographicException or ArgumentException)
+            catch (Exception ex) when (ex is IOException or InvalidDataException or System.Security.Cryptography.CryptographicException or ArgumentException)
             {
                 throw new OrgBundleIntegrityException($"OrgBundle '{Spec.Name}' rejected under ProofPolicy.StrictFormal: cannot load {ProofTrustOptions.TrustedKeysEnvVar}: {ex.Message}");
             }
@@ -462,8 +472,16 @@ public sealed record OrgBundle(
             }
             else
             {
-                var bindErrors = CertificateBindingErrors(signed, trust.MinVerifierVersion);
-                if (bindErrors.Count == 0) return new AcceptedProof.Signed(signed, keyId);
+                var bindErrors = CertificateBindingErrors(signed, trust.MinVerifierVersion).ToList();
+                ProofTransparencyVerification? logged = null;
+                if (bindErrors.Count == 0 && (trust.RequireTransparency || trust.TransparencyLogKeys.Count > 0 && Attestation!.Transparency is not null))
+                {
+                    logged = ProofTransparency.Verify(Attestation!.Transparency, Convert.FromBase64String(Attestation.Envelope!.Payload),
+                        trust.TransparencyLogKeys, out var logError);
+                    if (logged is null) bindErrors.Add($"transparency log: {logError}");
+                }
+                var details = bindErrors.Count == 0 ? AdmissionChecks(signed, trust, bindErrors) : null;
+                if (bindErrors.Count == 0) return new AcceptedProof.Signed(signed, keyId) { Admission = details! with { Transparency = logged } };
                 reasons.Add($"signed certificate: {string.Join("; ", bindErrors)}");
             }
         }
@@ -475,8 +493,9 @@ public sealed record OrgBundle(
             catch (Exception ex) { reasons.Add($"re-verification failed: {ex.Message}"); }
             if (local is not null)
             {
-                var bindErrors = ReverifiedCertificateErrors(local, trust.MinVerifierVersion);
-                if (bindErrors.Count == 0) return new AcceptedProof.Reverified(local, reasons.FirstOrDefault());
+                var bindErrors = ReverifiedCertificateErrors(local, trust.MinVerifierVersion).ToList();
+                var details = bindErrors.Count == 0 ? AdmissionChecks(local, trust, bindErrors) : null;
+                if (bindErrors.Count == 0) return new AcceptedProof.Reverified(local, reasons.FirstOrDefault()) { Admission = details! };
                 reasons.Add($"re-verification: {string.Join("; ", bindErrors)}");
             }
         }
@@ -490,6 +509,48 @@ public sealed record OrgBundle(
         throw new OrgBundleIntegrityException(
             $"OrgBundle '{Spec.Name}' rejected under ProofPolicy.StrictFormal: {string.Join(" | ", reasons)}. " +
             $"Unsigned tier claims are never trusted; {remedy}");
+    }
+
+    /// <summary>
+    /// Checks a certificate that already binds this bundle against the configured advisories, runtime conformance and
+    /// evidence requirements. Appends failures to <paramref name="errors"/>.
+    /// </summary>
+    private ProofAdmissionDetails AdmissionChecks(ProofCertificate cert, ProofTrustOptions trust, List<string> errors)
+    {
+        int advisories = 0;
+        if (trust.Advisories is { } list)
+        {
+            advisories = list.Advisories.Count;
+            foreach (var a in list.Affecting(cert))
+                errors.Add($"verifier {cert.Verifier?.Tool}/{cert.Verifier?.Version} is affected by soundness advisory {a.Id}: {a.Summary}");
+        }
+
+        int? matched = null;
+        if (trust.RequireRuntimeConformance)
+        {
+            var conformance = KernelConformance.Check(Spec, cert.Runtime, out var n);
+            if (conformance.Count == 0) matched = n;
+            else errors.AddRange(conformance.Select(e => $"runtime conformance: {e}"));
+        }
+
+        ProofEvidenceReport? evidence = null;
+        if (trust.EvidenceChecker is { } checker)
+        {
+            try { evidence = ProofEvidenceReport.Summarize(cert, checker(Spec, cert)); }
+            catch (Exception ex)
+            {
+                evidence = ProofEvidenceReport.Summarize(cert, [new ProofEvidenceCheck("checker", Spec.Name, false, "error", [], ex.Message)]);
+            }
+        }
+        if (trust.RequireCheckedEvidence)
+        {
+            if (trust.EvidenceChecker is null) errors.Add("checked_formal required but no proof evidence checker is configured");
+            else if (evidence is { ValidatedClaims: 0 }) errors.Add("checked_formal requires at least one fuzz-validated unbounded proof");
+            else if (evidence is { CheckedFormal: false } report)
+                errors.Add($"checked_formal requires checked evidence for: {string.Join(", ", report.UncheckedValidatedClaims)}" +
+                    (report.Obligations.FirstOrDefault(o => !o.Checked) is { } failed ? $" ({failed.Subject}: {failed.Detail})" : ""));
+        }
+        return new ProofAdmissionDetails { Evidence = evidence, RuntimeVectorsMatched = matched, AdvisoriesChecked = advisories };
     }
 
     /// <summary>Checks that a certificate proves exactly this bundle and supports `strict_formal`.</summary>
