@@ -669,16 +669,17 @@ public static class ApplianceHostBuilder
             InboxHttp.MapEndpoints(app, inbox, security);
         OutboxHttp.MapEndpoints(app, engine, security);
         McpGateway.Create(config.McpServerBinding, () => engine.ActiveBundle.Spec, inbox, security, options.PodIp,
-            async (correlationId, approvalsCt) =>
+            async (correlationId, rootEnvelopeId, approvalsCt) =>
             {
                 var pending = new List<McpPendingApproval>();
                 if (webhookBroker is not null)
-                    pending.AddRange(webhookBroker.ListPending().Where(r => r.CorrelationId == correlationId)
+                    pending.AddRange(webhookBroker.ListPending().Where(r => r.CorrelationId == correlationId && r.RootEnvelopeId == rootEnvelopeId)
                         .Select(r => new McpPendingApproval(r.RoleName, r.TaskName, null, r.ExpiresAt)));
                 if (deferredInbox is not null)
-                    pending.AddRange((await deferredInbox.ListAsync(approvalsCt).ConfigureAwait(false)).Where(r => r.CorrelationId == correlationId)
+                    pending.AddRange((await deferredInbox.ListAsync(approvalsCt).ConfigureAwait(false))
+                        .Where(r => r.CorrelationId == correlationId && r.RootEnvelopeId == rootEnvelopeId)
                         .Select(r => new McpPendingApproval(r.RoleName, r.TaskName, r.RequestedAt, r.ExpiresAt)));
-                pending.AddRange(roleTaskBroker.GetPending().Where(r => r.CorrelationId == correlationId)
+                pending.AddRange(roleTaskBroker.GetPending().Where(r => r.CorrelationId == correlationId && r.RootEnvelopeId == rootEnvelopeId)
                     .Select(r => new McpPendingApproval(r.RoleName, r.TaskName, r.RequestedAt, null)));
                 return pending;
             }, app.Logger)?.Map(app);
@@ -1435,8 +1436,8 @@ public static class ApplianceHostBuilder
 
         var roleTaskGateway = app.Services.GetRequiredService<OrleansRoleTaskGateway>();
         McpGateway.Create(config.McpServerBinding, () => bundle.Spec, inbox, security, options.PodIp,
-            async (correlationId, approvalsCt) => (await roleTaskGateway.Inbox.ListAsync(approvalsCt).ConfigureAwait(false))
-                .Where(r => r.CorrelationId == correlationId)
+            async (correlationId, rootEnvelopeId, approvalsCt) => (await roleTaskGateway.Inbox.ListAsync(approvalsCt).ConfigureAwait(false))
+                .Where(r => r.CorrelationId == correlationId && r.RootEnvelopeId == rootEnvelopeId)
                 .Select(r => new McpPendingApproval(r.RoleName, r.TaskName, r.RequestedAt, r.ExpiresAt))
                 .ToList(), app.Logger)?.Map(app);
         roleTaskGateway.Inbox.OnTimeout = ev =>
@@ -1777,7 +1778,8 @@ internal sealed class DeclarativeOrleansEffectHost(
                     rtSchema,
                     entityKey,
                     _actors.TryGetValue(actorName, out var gated) ? gated.KeyBy?.Name : null,
-                    string.IsNullOrWhiteSpace(item.IdempotencyKey) ? null : item.IdempotencyKey), ct).ConfigureAwait(false);
+                    string.IsNullOrWhiteSpace(item.IdempotencyKey) ? null : item.IdempotencyKey,
+                    RootEnvelopeId: item.InboxRootEnvelopeId), ct).ConfigureAwait(false);
                 break;
 
             default:

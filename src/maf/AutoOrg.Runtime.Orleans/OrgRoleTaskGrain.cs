@@ -27,6 +27,8 @@ public sealed class PendingRoleTaskDto
     [Id(12)] public string? ClaimedResponseJson { get; set; }
     [Id(13)] public string? ClaimedPrincipalId { get; set; }
     [Id(14)] public DateTimeOffset? ExpiresAt { get; set; }
+    [Id(15)] public string? EffectId { get; set; }
+    [Id(16)] public string? RootEnvelopeId { get; set; }
 
     public PendingRoleTaskDto Copy() => new()
     {
@@ -44,7 +46,9 @@ public sealed class PendingRoleTaskDto
         Resolving = Resolving,
         ClaimedResponseJson = ClaimedResponseJson,
         ClaimedPrincipalId = ClaimedPrincipalId,
-        ExpiresAt = ExpiresAt
+        ExpiresAt = ExpiresAt,
+        EffectId = EffectId,
+        RootEnvelopeId = RootEnvelopeId
     };
 }
 

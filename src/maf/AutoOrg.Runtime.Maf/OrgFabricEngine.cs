@@ -2381,7 +2381,8 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
                         var taskDecl = _spec.RoleTaskDecls.FirstOrDefault(t => t.Name == rt.TaskName);
                         var schema = taskDecl is null ? null : RoleTaskCodec.BuildSchema(_spec, taskDecl);
                         var response = await _roleTaskHandler.AssignRoleTaskAsync(
-                            new RoleTaskRequest(corrId, actor.Name, rt.RoleName, rt.TaskName, rt.BoundHash, rt.ContextArgs, schema, key, actor.KeyBy?.Name, delivery.EffectId, ActorStateSnapshot: batch.ApprovalFields), ct);
+                            new RoleTaskRequest(corrId, actor.Name, rt.RoleName, rt.TaskName, rt.BoundHash, rt.ContextArgs, schema, key, actor.KeyBy?.Name, delivery.EffectId, ActorStateSnapshot: batch.ApprovalFields,
+                                RootEnvelopeId: delivery.Envelope?.RootEnvelopeId ?? _inboxRoot.Value), ct);
                         taskActivity?.SetTag("org.parked", response.Parked);
                         taskActivity?.SetTag("org.timed_out", response.TimedOut);
                         taskActivity?.SetTag("org.principal", response.PrincipalId);

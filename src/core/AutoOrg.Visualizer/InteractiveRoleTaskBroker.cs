@@ -15,7 +15,8 @@ public sealed record PendingUiRoleTask(
     RoleTaskSchema? Schema,
     IReadOnlyDictionary<string, object?> ActorStateSnapshot,
     DateTimeOffset RequestedAt,
-    string ActorKey = "__singleton__");
+    string ActorKey = "__singleton__",
+    string? RootEnvelopeId = null);
 
 public sealed class InteractiveRoleTaskBroker : IRoleTaskHandler
 {
@@ -55,7 +56,8 @@ public sealed class InteractiveRoleTaskBroker : IRoleTaskHandler
             request.Schema,
             request.ActorStateSnapshot ?? new Dictionary<string, object?>(StringComparer.Ordinal),
             DateTimeOffset.UtcNow,
-            request.ActorKey);
+            request.ActorKey,
+            request.RootEnvelopeId);
 
         var tcs = new TaskCompletionSource<RoleTaskResponse>(TaskCreationOptions.RunContinuationsAsynchronously);
         var existing = _pending.GetOrAdd(taskId, (info, tcs));

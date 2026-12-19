@@ -26,8 +26,10 @@ internal sealed class McpGateway
     public const string Route = "/mcp";
     public const string StatusToolName = "autoorg_workflow_status";
     public const string IdempotencyArgument = "idempotency_key";
-    /// <summary>Envelope ids minted by the gateway; the status tool only follows these.</summary>
+    /// <summary>Envelope ids minted by the gateway. Only a naming convention: provenance is <see cref="Attribution"/>.</summary>
     public const string EnvelopePrefix = "mcp_";
+    /// <summary>Prefix of the durable admission attribution (<see cref="InboxAdmissionInfo.Authenticated"/>) of MCP calls.</summary>
+    public const string AttributionPrefix = "mcp:";
     public static readonly string[] SupportedProtocolVersions = ["2025-06-18", "2025-03-26", "2024-11-05"];
     private const int MaxIdempotencyKeyLength = 200;
 
@@ -38,11 +40,11 @@ internal sealed class McpGateway
     private readonly IngressInbox _inbox;
     private readonly ServerSecurityPolicy _security;
     private readonly string _ingressPod;
-    private readonly Func<string, CancellationToken, Task<IReadOnlyList<McpPendingApproval>>>? _approvals;
+    private readonly Func<string, string, CancellationToken, Task<IReadOnlyList<McpPendingApproval>>>? _approvals;
     private readonly ILogger? _logger;
 
     private McpGateway(McpServerBindingEntry binding, Func<OrgSpec> spec, IngressInbox inbox, ServerSecurityPolicy security, string ingressPod,
-        Func<string, CancellationToken, Task<IReadOnlyList<McpPendingApproval>>>? approvals, ILogger? logger)
+        Func<string, string, CancellationToken, Task<IReadOnlyList<McpPendingApproval>>>? approvals, ILogger? logger)
     {
         _binding = binding;
         _spec = spec;
@@ -59,7 +61,7 @@ internal sealed class McpGateway
         IngressInbox? inbox,
         ServerSecurityPolicy security,
         string ingressPod,
-        Func<string, CancellationToken, Task<IReadOnlyList<McpPendingApproval>>>? approvals,
+        Func<string, string, CancellationToken, Task<IReadOnlyList<McpPendingApproval>>>? approvals,
         ILogger? logger = null)
     {
         if (binding is null || !binding.Enabled) return null;
@@ -263,7 +265,7 @@ internal sealed class McpGateway
                     return RpcError(id, -32602, "tools/call params.arguments must be an object.");
                 var arguments = parameters["arguments"] as JsonObject ?? new JsonObject();
                 if (name == StatusToolName)
-                    return RpcResult(id, await StatusAsync(arguments, ctx.RequestAborted).ConfigureAwait(false));
+                    return RpcResult(id, await StatusAsync(arguments, principal, ctx.RequestAborted).ConfigureAwait(false));
                 var tool = CurrentTools().FirstOrDefault(t => t.Name == name);
                 if (tool is null)
                     return RpcError(id, -32602, $"Unknown tool '{name}'.");
@@ -407,10 +409,13 @@ internal sealed class McpGateway
             ServerJsonHelpers.ConvertPayload(payloadNode));
 
         var wait = TimeSpan.FromSeconds(_binding.WaitSeconds);
+        var attribution = Attribution(tool.Name, principal);
         var result = await InboxHttp.SubmitCoreAsync(_inbox, env, rawBody, explicitEnvelopeId: idempotencyKey is not null,
-            authenticated: principal == "local" ? "none" : principal.StartsWith("jwt:", StringComparison.Ordinal) ? "mcp-jwt" : "mcp-token",
-            ingressPod: _ingressPod, wait: wait, clientAborted: clientAborted).ConfigureAwait(false);
+            authenticated: attribution, ingressPod: _ingressPod, wait: wait, clientAborted: clientAborted).ConfigureAwait(false);
         if (result.ClientGone) return null;
+        // An entry admitted by plain HTTP ingress under the same envelope id is never adopted as this call.
+        if (result.Entry is { } existing && existing.Admission.Authenticated != attribution)
+            return ToolError("idempotency_conflict", "This idempotency key was already used for a different request.");
         _logger?.LogInformation("MCP tool {Tool} -> {Target}/{MsgType} envelope={EnvelopeId} status={Status}",
             tool.Name, tool.Entry.Target, tool.Entry.Message, envelopeId, result.StatusCode);
 
@@ -429,20 +434,15 @@ internal sealed class McpGateway
 
         var entry = result.Entry!;
         var receiptId = result.Admission!.ReceiptId;
-        if (result.StatusCode == StatusCodes.Status202Accepted)
-            return ToolResult(await DescribeAsync(entry, receiptId, outputs: null, clientAborted).ConfigureAwait(false), isError: false);
-        if (result.StatusCode == 200)
-        {
-            var outputs = JsonSerializer.SerializeToNode(body.GetValueOrDefault("externalOutputs"), Json) as JsonArray ?? [];
-            return ToolResult(await DescribeAsync(entry, receiptId, outputs, clientAborted).ConfigureAwait(false), isError: false);
-        }
-        var failed = await DescribeAsync(entry, receiptId, outputs: [], clientAborted).ConfigureAwait(false);
+        if (result.StatusCode is StatusCodes.Status202Accepted or 200)
+            return ToolResult(await DescribeAsync(entry, receiptId, clientAborted).ConfigureAwait(false), isError: false);
+        var failed = await DescribeAsync(entry, receiptId, clientAborted).ConfigureAwait(false);
         failed["code"] = body.GetValueOrDefault("code") as string;
         failed["error"] = body.GetValueOrDefault("error") as string;
         return ToolResult(failed, isError: true);
     }
 
-    private async Task<JsonObject> StatusAsync(JsonObject arguments, CancellationToken ct)
+    private async Task<JsonObject> StatusAsync(JsonObject arguments, string principal, CancellationToken ct)
     {
         var receiptId = arguments["receipt_id"] is JsonValue r && r.TryGetValue<string>(out var rs) ? rs : null;
         if (string.IsNullOrWhiteSpace(receiptId))
@@ -454,9 +454,11 @@ internal sealed class McpGateway
             return ToolError("invalid_arguments", "Only receipt_id and wait_sec are accepted.");
 
         var entry = await _inbox.FindByReceiptAsync(receiptId, ct).ConfigureAwait(false);
-        // Only work this gateway started, on a route it still exposes, is visible here; anything else looks unknown.
-        if (entry is null || !entry.EnvelopeId.StartsWith(EnvelopePrefix, StringComparison.Ordinal)
-            || !CurrentTools().Any(t => t.Entry.Sender == entry.Envelope.Sender && t.Entry.Target == entry.Envelope.Target && t.Entry.Message == entry.Envelope.MsgType))
+        // Only work this caller started through a tool still exposed on the same route is visible here, by the attribution
+        // durably recorded at admission (never the client-choosable envelope id); anything else looks unknown.
+        if (entry is null || !entry.Admission.Authenticated.StartsWith(AttributionPrefix, StringComparison.Ordinal)
+            || !CurrentTools().Any(t => t.Entry.Sender == entry.Envelope.Sender && t.Entry.Target == entry.Envelope.Target
+                && t.Entry.Message == entry.Envelope.MsgType && entry.Admission.Authenticated == Attribution(t.Name, principal)))
             return ToolError("unknown_receipt", "Unknown or expired receipt.");
 
         if (waitSec > 0 && !InboxStatus.IsTerminal(entry.Status))
@@ -464,7 +466,7 @@ internal sealed class McpGateway
             var capped = TimeSpan.FromSeconds(Math.Min(waitSec, _inbox.Options.MaxPreferWait.TotalSeconds));
             entry = await _inbox.WaitForTerminalAsync(entry.EnvelopeId, capped, ct).ConfigureAwait(false) ?? entry;
         }
-        var described = await DescribeAsync(entry, receiptId, outputs: null, ct).ConfigureAwait(false);
+        var described = await DescribeAsync(entry, receiptId, ct).ConfigureAwait(false);
         var failed = InboxStatus.IsTerminal(entry.Status) && entry.Status != InboxStatus.Completed;
         if (failed)
         {
@@ -476,30 +478,51 @@ internal sealed class McpGateway
 
     /// <summary>
     /// The honest state of one workflow: <c>pending</c> (queued or running), <c>awaiting_approval</c> (finished its turn and
-    /// parked on a role task), <c>completed</c>, or <c>failed</c>, with every output its correlation has produced so far.
+    /// parked on a role task), <c>completed</c>, <c>incomplete</c> (finished, but some of its outputs cannot be confirmed),
+    /// <c>failed</c>, or <c>unknown</c> (its outputs or approvals could not be read right now). Outputs and approvals are only
+    /// this entry's own (attributed to its envelope id), never other work sharing the correlation.
     /// </summary>
-    private async Task<JsonObject> DescribeAsync(InboxEntry entry, string receiptId, JsonArray? outputs, CancellationToken ct)
+    private async Task<JsonObject> DescribeAsync(InboxEntry entry, string receiptId, CancellationToken ct)
     {
         var correlationId = entry.Envelope.CorrelationId;
-        if (outputs is null && entry.Status is InboxStatus.HandedOff or InboxStatus.Completed)
+        var finished = entry.Status is InboxStatus.HandedOff or InboxStatus.Completed;
+        JsonArray outputs = [];
+        var outputsComplete = true;
+        string? unavailable = null;
+        if (finished)
         {
-            var all = await _inbox.Store.ListOutputsAsync(_inbox.Scope, correlationId, entry.Admission.AdmittedAtUtc, ct).ConfigureAwait(false);
-            outputs = JsonSerializer.SerializeToNode(all.Select(o => new { o.Sender, o.MsgType, o.Payload }).ToList(), Json) as JsonArray;
+            try
+            {
+                var own = await _inbox.EntryOutputsAsync(entry, ct).ConfigureAwait(false);
+                outputs = JsonSerializer.SerializeToNode(own.Outputs.Select(o => new { o.Sender, o.MsgType, o.Payload }).ToList(), Json) as JsonArray ?? [];
+                outputsComplete = own.Complete;
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                _logger?.LogWarning(ex, "Could not read outputs of {EnvelopeId}", entry.EnvelopeId);
+                unavailable = "outputs";
+            }
         }
-        outputs ??= [];
 
         IReadOnlyList<McpPendingApproval> approvals = [];
-        if (_approvals is not null && !(InboxStatus.IsTerminal(entry.Status) && entry.Status != InboxStatus.Completed))
+        if (finished && _approvals is not null)
         {
-            try { approvals = await _approvals(correlationId, ct).ConfigureAwait(false); }
-            catch (Exception ex) when (ex is not OperationCanceledException) { _logger?.LogWarning(ex, "Could not list pending approvals for {CorrelationId}", correlationId); }
+            try { approvals = await _approvals(correlationId, entry.EnvelopeId, ct).ConfigureAwait(false); }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                _logger?.LogWarning(ex, "Could not list pending approvals for {EnvelopeId}", entry.EnvelopeId);
+                unavailable ??= "approvals";
+            }
         }
 
         string status = entry.Status switch
         {
-            InboxStatus.Completed or InboxStatus.HandedOff when approvals.Count > 0 => "awaiting_approval",
-            InboxStatus.Completed => "completed",
-            _ when InboxStatus.IsTerminal(entry.Status) => "failed",
+            _ when !finished && InboxStatus.IsTerminal(entry.Status) => "failed",
+            _ when !finished => "pending",
+            _ when unavailable is not null => "unknown",
+            _ when approvals.Count > 0 => "awaiting_approval",
+            InboxStatus.Completed when outputsComplete => "completed",
+            InboxStatus.Completed => "incomplete",
             _ => "pending"
         };
         var result = new JsonObject
@@ -509,8 +532,16 @@ internal sealed class McpGateway
             ["correlation_id"] = correlationId,
             ["inbox_status"] = entry.Status,
             ["outcome"] = entry.Outcome,
-            ["outputs"] = outputs
+            ["outputs"] = outputs,
+            ["outputs_complete"] = finished && unavailable is null && outputsComplete
         };
+        if (unavailable is not null)
+        {
+            result["code"] = "status_unavailable";
+            result["error"] = $"The workflow's {unavailable} could not be read right now; call {StatusToolName} again.";
+        }
+        else if (status == "incomplete")
+            result["error"] = "The workflow finished, but not all of its outputs could be confirmed; the outputs listed may be partial.";
         if (approvals.Count > 0)
             result["pending_approvals"] = new JsonArray(approvals.Select(a => (JsonNode)new JsonObject
             {
@@ -519,7 +550,7 @@ internal sealed class McpGateway
                 ["requested_at"] = a.RequestedAt?.ToString("O", CultureInfo.InvariantCulture),
                 ["expires_at"] = a.ExpiresAt?.ToString("O", CultureInfo.InvariantCulture)
             }).ToArray());
-        if (status is "pending" or "awaiting_approval")
+        if (status is "pending" or "awaiting_approval" or "unknown")
             result["next"] = $"Call {StatusToolName} with receipt_id '{receiptId}' to follow this workflow"
                 + (status == "awaiting_approval" ? "; it continues once the listed role responds through the org's approval inbox." : ".");
         return result;
@@ -541,6 +572,16 @@ internal sealed class McpGateway
     private static IResult RpcError(JsonNode? id, int code, string message, int httpStatus = 200) => Results.Text(
         new JsonObject { ["jsonrpc"] = "2.0", ["id"] = id?.DeepClone(), ["error"] = new JsonObject { ["code"] = code, ["message"] = message } }.ToJsonString(),
         "application/json", Encoding.UTF8, httpStatus);
+
+    /// <summary>
+    /// The durable provenance of an MCP admission: which tool and which caller (bearer token holder, JWT subject, or the
+    /// loopback client) admitted it. Plain HTTP ingress records <c>none</c>/<c>hmac</c>/... here, so it never matches.
+    /// </summary>
+    private string Attribution(string toolName, string principal)
+    {
+        var kind = principal == "local" ? "local" : principal.StartsWith("jwt:", StringComparison.Ordinal) ? "jwt" : "token";
+        return $"{AttributionPrefix}{kind}:{Hash("autoorg.mcp_attr.v1", _inbox.Scope, toolName, principal)[..32]}";
+    }
 
     private static string Hash(params string[] fields) =>
         Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(IngressLane.EncodeLengthPrefixed(fields)))).ToLowerInvariant();

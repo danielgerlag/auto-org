@@ -212,6 +212,57 @@ public sealed class McpGatewayTests
     }
 
     [Fact]
+    public async Task Status_IsScopedToTheMcpEntry_NotItsCorrelation_OrAnEnvelopeIdPrefix()
+    {
+        var root = RepoRoot();
+        await using var app = await Start(
+            Path.Combine(root, "examples", "learning-curve", "02-human-gate.aorg"),
+            File.ReadAllText(Path.Combine(root, "examples", "learning-curve", "aorg.mcp.toml")));
+
+        var big = (await Call(app.Http, "submit_expense_claim", new JsonObject { ["claim_id"] = "C-ROOT", ["amount_usd"] = 300 }))["structuredContent"]!;
+        Assert.Equal("awaiting_approval", big["status"]!.GetValue<string>());
+        var receiptId = big["receipt_id"]!.GetValue<string>();
+        var correlationId = big["correlation_id"]!.GetValue<string>();
+
+        // Unrelated HTTP work on the same correlation, while the MCP approval is pending: one paid claim and one parked claim.
+        foreach (var (claim, amount) in new[] { ("C-HTTP-SMALL", 7), ("C-HTTP-BIG", 400) })
+        {
+            using var http = await app.Http.PostAsync("/v1/ingress/ExpenseGateActor/ExpenseClaim", new StringContent(
+                $$$"""{"sender":"Employee","correlationId":"{{{correlationId}}}","payload":{"claim_id":"{{{claim}}}","amount_usd":{{{amount}}}}}""",
+                Encoding.UTF8, "application/json"));
+            Assert.True(http.IsSuccessStatusCode, await http.Content.ReadAsStringAsync());
+        }
+        var stillPending = (await Call(app.Http, McpGateway.StatusToolName, new JsonObject { ["receipt_id"] = receiptId }))["structuredContent"]!;
+        Assert.Equal("awaiting_approval", stillPending["status"]!.GetValue<string>());
+        Assert.Single(stillPending["pending_approvals"]!.AsArray());
+        Assert.Empty(stillPending["outputs"]!.AsArray());
+
+        // Approving the MCP claim attributes the resumed cascade to the original MCP entry, not to the fresh rtr_ envelope.
+        var pending = JsonNode.Parse(await app.Http.GetStringAsync("/v1/role-tasks/pending"))!["pending"]!.AsArray();
+        var task = pending.Single(p => p!["contextArgs"]?.ToJsonString().Contains("C-ROOT") == true
+            || p!.ToJsonString().Contains("C-ROOT"))!;
+        using (var respond = await app.Http.PostAsync($"/v1/role-tasks/{task["taskId"]!.GetValue<string>()}/respond",
+                   new StringContent("""{"response":{"approved":true},"principal":"cfo@corp"}""", Encoding.UTF8, "application/json")))
+            respond.EnsureSuccessStatusCode();
+        var done = (await Call(app.Http, McpGateway.StatusToolName, new JsonObject { ["receipt_id"] = receiptId, ["wait_sec"] = 1 }))["structuredContent"]!;
+        Assert.Equal("completed", done["status"]!.GetValue<string>());
+        Assert.True(done["outputs_complete"]!.GetValue<bool>());
+        var paid = Assert.Single(done["outputs"]!.AsArray())!;
+        Assert.Equal("C-ROOT", paid["payload"]!["claim_id"]!.GetValue<string>());
+
+        // An HTTP admission whose client chose an mcp_ envelope id is still HTTP work.
+        using (var spoof = await app.Http.PostAsync("/v1/ingress/ExpenseGateActor/ExpenseClaim", new StringContent(
+                   """{"sender":"Employee","envelopeId":"mcp_0123456789abcdef0123456789abcdef","payload":{"claim_id":"C-PREFIX","amount_usd":3}}""",
+                   Encoding.UTF8, "application/json")))
+        {
+            Assert.True(spoof.IsSuccessStatusCode, await spoof.Content.ReadAsStringAsync());
+            var spoofReceipt = JsonNode.Parse(await spoof.Content.ReadAsStringAsync())!["receiptId"]!.GetValue<string>();
+            var foreign = await Call(app.Http, McpGateway.StatusToolName, new JsonObject { ["receipt_id"] = spoofReceipt });
+            Assert.Equal("unknown_receipt", foreign["structuredContent"]!["code"]!.GetValue<string>());
+        }
+    }
+
+    [Fact]
     public async Task Token_IsRequired_AndTheAdminKeyIsNotAccepted_OnThePublicPort()
     {
         var dir = TempDir();

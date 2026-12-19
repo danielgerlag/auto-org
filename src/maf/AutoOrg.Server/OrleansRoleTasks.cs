@@ -129,7 +129,9 @@ internal sealed class OrleansDeferredRoleTaskStore(IGrainFactory grains, OrgSpec
         Resolving = r.Resolving,
         ClaimedResponseJson = r.ClaimedResponseJson,
         ClaimedPrincipalId = r.ClaimedPrincipalId,
-        ExpiresAt = r.ExpiresAt
+        ExpiresAt = r.ExpiresAt,
+        EffectId = r.EffectId,
+        RootEnvelopeId = r.RootEnvelopeId
     };
 
     internal static DeferredRoleTaskRecord FromDto(string scope, PendingRoleTaskDto g, OrgSpec spec)
@@ -153,7 +155,9 @@ internal sealed class OrleansDeferredRoleTaskStore(IGrainFactory grains, OrgSpec
             g.Resolving,
             g.ClaimedResponseJson,
             g.ClaimedPrincipalId,
-            g.ExpiresAt);
+            g.ExpiresAt,
+            EffectId: g.EffectId,
+            RootEnvelopeId: g.RootEnvelopeId);
     }
 }
 
@@ -251,7 +255,8 @@ internal sealed class OrleansRoleTaskGateway : IOrleansRoleTaskDeliverer
             Sender = gate.RoleName,
             Target = gate.ActorName,
             MsgType = gate.TaskName,
-            PayloadJson = payload.ToDictionary(kv => kv.Key, kv => JsonSerializer.Serialize(kv.Value), StringComparer.Ordinal)
+            PayloadJson = payload.ToDictionary(kv => kv.Key, kv => JsonSerializer.Serialize(kv.Value), StringComparer.Ordinal),
+            InboxRootEnvelopeId = gate.RootEnvelopeId
         };
         var outcome = await OrleansOrgRouter.DeliverAsync(_grains, actor, gate.ActorKey, dto).ConfigureAwait(false);
         if (outcome == "RoleTaskGateExpired")

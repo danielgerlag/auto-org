@@ -29,7 +29,8 @@ public sealed record RoleTaskRequest(
     string? KeyField = null,
     string? EffectId = null,
     DateTimeOffset? ExpiresAt = null,
-    IReadOnlyDictionary<string, object?>? ActorStateSnapshot = null)
+    IReadOnlyDictionary<string, object?>? ActorStateSnapshot = null,
+    string? RootEnvelopeId = null)
 {
     /// <summary>
     /// Stable identity of this role task gate: the outbox effect id when known, otherwise a digest of the tuple.

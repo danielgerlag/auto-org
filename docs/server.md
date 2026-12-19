@@ -969,13 +969,15 @@ Every tool result carries `structuredContent` (and the same JSON as text):
 
 | `status` | Meaning |
 | :--- | :--- |
-| `completed` | The entry finished; `outputs` lists the `emit … -> External` messages of its correlation |
+| `completed` | The entry finished and `outputs` lists every `emit … -> External` message of this call's own cascade (`outputs_complete: true`). Other requests that reuse its correlation id never appear |
 | `awaiting_approval` | The turn committed and the workflow is parked on a role task; `pending_approvals` lists `role`, `task`, `requested_at`, `expires_at`. Only that role can answer, through the usual role-task endpoints |
 | `pending` | Admitted but not finished within `wait_sec` |
+| `incomplete` | The entry finished but not all of its outputs could be confirmed (see `outputsComplete` under "Durable ingress inbox", section 5); `outputs` may be partial and `outputs_complete` is `false` |
+| `unknown` | The entry finished, but its outputs or pending approvals could not be read right now (`code: "status_unavailable"`); call `autoorg_workflow_status` again |
 | `failed` | Ended `failed`/`dead`/`cancelled` (ACL, contract, `ensures`, budget, internal error); `isError: true` with `code` and `error` |
 | `rejected` | Refused before admission (`lane_full`, `scope_full`, `idempotency_conflict`, `invalid_payload`, …); `isError: true`, `retry_after_sec` when the inbox gave one |
 
-Admitted calls also return `receipt_id` and `correlation_id`; `pending` and `awaiting_approval` add a `next` hint. Call `autoorg_workflow_status` with `{ "receipt_id": "...", "wait_sec": 10 }` to follow the workflow until it completes; it reports outputs emitted after the approval too. The status tool only knows receipts of calls made through `/mcp` on routes it still exposes; any other receipt reads as `unknown_receipt`.
+Admitted calls also return `receipt_id` and `correlation_id`; `pending` and `awaiting_approval` add a `next` hint. Call `autoorg_workflow_status` with `{ "receipt_id": "...", "wait_sec": 10 }` to follow the workflow until it completes; it reports outputs emitted after the approval too, because a deferred role task keeps the root envelope id of the request that parked it (also across SLA escalation, stalled-response recovery and Orleans), so the resumed cascade is still attributed to this call. Pending approvals are likewise only the ones this call's cascade parked. The status tool only knows receipts that were admitted through `/mcp` by the same caller (the same token, the same JWT subject, or the loopback client when there are no credentials) and a tool that still exposes the route. This provenance is recorded durably with the inbox entry at admission, so envelope ids are irrelevant: an HTTP ingress request that picks an `mcp_…` envelope id stays HTTP work, and any other receipt reads as `unknown_receipt`. If an idempotency key maps to an envelope that plain HTTP ingress already admitted, the call is refused with `idempotency_conflict` rather than adopting that work.
 
 Retries: send the same `idempotency_key` argument (or, if omitted, an `Idempotency-Key` header) with the same arguments to get the same receipt during inbox retention. Object member order does not matter. Keys must be nonblank strings of at most 200 characters and are scoped to the tool and authenticated caller. Without a key every call is a new envelope.
 

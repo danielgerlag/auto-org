@@ -31,8 +31,13 @@ public sealed record DeferredRoleTaskRecord(
     DateTimeOffset? ExpiresAt = null,
     string? EffectId = null,
     DateTimeOffset? ResolvingSince = null,
-    bool RecoveryStarted = false)
+    bool RecoveryStarted = false,
+    string? RootEnvelopeId = null)
 {
+    /// <summary>The response envelope, attributed to the inbox entry whose cascade parked this task so its receipt sees the outputs.</summary>
+    public OrgEnvelope ResponseEnvelope(string envelopeId, Dictionary<string, object?> payload)
+        => new(envelopeId, CorrelationId, RoleName, ActorName, TaskName, payload, RootEnvelopeId);
+
     public bool CanClaim(string responseJson, string principalId)
         => !Resolving || (string.Equals(ClaimedResponseJson, responseJson, StringComparison.Ordinal)
             && string.Equals(ClaimedPrincipalId, principalId, StringComparison.Ordinal));
@@ -172,7 +177,8 @@ public sealed class DeferredRoleTaskInbox : IRoleTaskHandler
             request.ActorStateSnapshot ?? new Dictionary<string, object?>(StringComparer.Ordinal),
             now,
             ExpiresAt: ComputeExpiresAt(request.RoleName, now),
-            EffectId: request.EffectId);
+            EffectId: request.EffectId,
+            RootEnvelopeId: request.RootEnvelopeId);
         await _store.UpsertAsync(record, ct).ConfigureAwait(false);
         return new RoleTaskResponse(new Dictionary<string, object?>(StringComparer.Ordinal), "deferred", TimedOut: false, Reason: "PARKED") { Parked = true };
     }
@@ -232,13 +238,7 @@ public sealed class DeferredRoleTaskInbox : IRoleTaskHandler
                 }
                 var respDict = DeserializeResponseDict(gate.ClaimedResponseJson);
                 var payload = BuildResponsePayload(engine.ActiveBundle.Spec, gate, respDict, gate.ClaimedPrincipalId ?? "operator");
-                var envelope = new OrgEnvelope(
-                    ResponseEnvelopeId(gate.TaskId),
-                    gate.CorrelationId,
-                    gate.RoleName,
-                    gate.ActorName,
-                    gate.TaskName,
-                    payload);
+                var envelope = gate.ResponseEnvelope(ResponseEnvelopeId(gate.TaskId), payload);
                 var handoff = await engine.SubmitExternalWithHandoffAsync(envelope, ct).ConfigureAwait(false);
                 await engine.DeliverPendingAsync(handoff, ct).ConfigureAwait(false);
                 await _store.TryRemoveAsync(_scope, gate.TaskId, CancellationToken.None).ConfigureAwait(false);
@@ -323,7 +323,8 @@ public sealed class DeferredRoleTaskInbox : IRoleTaskHandler
                 ClaimedResponseJson: null,
                 ClaimedPrincipalId: null,
                 ExpiresAt: ComputeExpiresAt(target, now),
-                EffectId: gate.EffectId);
+                EffectId: gate.EffectId,
+                RootEnvelopeId: gate.RootEnvelopeId);
             action = "escalate";
         }
 
@@ -440,7 +441,7 @@ public sealed class DeferredRoleTaskInbox : IRoleTaskHandler
             engine.ActiveBundle.Spec,
             async (record, envelopeId, payload, submitCt) =>
             {
-                var env = new OrgEnvelope(envelopeId, record.CorrelationId, record.RoleName, record.ActorName, record.TaskName, payload);
+                var env = record.ResponseEnvelope(envelopeId, payload);
                 var handoff = await engine.SubmitExternalWithHandoffAsync(env, submitCt).ConfigureAwait(false);
                 return cascadeCt => engine.DeliverPendingAsync(handoff, cascadeCt);
             },
