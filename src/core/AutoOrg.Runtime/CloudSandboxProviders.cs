@@ -155,6 +155,44 @@ internal static class CloudSandboxHelpers
         return ordered;
     }
 
+    public static bool HasCloudIdentity(SandboxProfileEntry profile)
+        => profile.CloudIdentity is not null
+           && (!string.IsNullOrWhiteSpace(profile.CloudIdentity.AwsRoleArn)
+               || !string.IsNullOrWhiteSpace(profile.CloudIdentity.AzureManagedIdentityClientId)
+               || !string.IsNullOrWhiteSpace(profile.CloudIdentity.GcpServiceAccount));
+
+    public static string ComputeRuntimePolicyHash(SandboxProfileEntry profile)
+    {
+        var sb = new StringBuilder();
+        sb.Append("v1|eg=").Append(profile.Egress.Trim().ToLowerInvariant());
+        if (profile.AllowedHosts is { Count: > 0 })
+        {
+            sb.Append("|ah=").Append(string.Join(",",
+                profile.AllowedHosts.Select(h => h.Trim().ToLowerInvariant()).OrderBy(h => h, StringComparer.Ordinal)));
+        }
+        if (profile.Credentials is { Count: > 0 })
+        {
+            var creds = profile.Credentials
+                .Select(c =>
+                {
+                    var hosts = string.Join(",", (c.Hosts ?? []).Select(h => h.Trim().ToLowerInvariant()).OrderBy(h => h, StringComparer.Ordinal));
+                    return $"{c.Name.Trim().ToLowerInvariant()}|{hosts}|{c.Header.Trim().ToLowerInvariant()}|{c.Scheme.Trim()}|{c.SecretEnv?.Trim() ?? ""}";
+                })
+                .OrderBy(s => s, StringComparer.Ordinal);
+            sb.Append("|creds=").Append(string.Join(";", creds));
+        }
+        if (profile.CloudIdentity is { } cid)
+        {
+            sb.Append("|cid=")
+              .Append(cid.AwsRoleArn?.Trim() ?? "").Append('|')
+              .Append(cid.AwsRegion?.Trim() ?? "").Append('|')
+              .Append(cid.AzureManagedIdentityClientId?.Trim() ?? "").Append('|')
+              .Append(cid.GcpServiceAccount?.Trim() ?? "").Append('|')
+              .Append(cid.TokenTtlSeconds);
+        }
+        return Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(sb.ToString()))).ToLowerInvariant()[..24];
+    }
+
     public static string ComputeNetworkPolicyHash(
         string backend,
         string egress,
@@ -1552,6 +1590,7 @@ public sealed class RemoteApiSandboxProvider : IAgentSandboxProvider
         CloudSandboxHelpers.ValidateCloudEgressPolicy(_providerKind, _ctx.Binding, profile);
         var existing = await _ctx.LeaseStore.LoadAsync(agentName, threadKey, ct).ConfigureAwait(false);
         var profileHash = SandboxConventions.ComputeProfileHash(profile, _ctx.BaseDirectory);
+        var runtimePolicyHash = CloudSandboxHelpers.ComputeRuntimePolicyHash(profile);
         var requestedEgress = profile.Egress.Trim().ToLowerInvariant();
         var (networkPolicyHash, resolvedFirewallCidrs) = await ComputeDesiredNetworkPolicyAsync(profile, ct).ConfigureAwait(false);
 
@@ -1568,25 +1607,38 @@ public sealed class RemoteApiSandboxProvider : IAgentSandboxProvider
         }
 
         var activeKey = $"{agentName}::{threadKey}";
-        if (existing is not null
-            && _active.TryGetValue(activeKey, out var activeSbx)
-            && string.Equals(activeSbx.SandboxId, existing.SandboxId, StringComparison.Ordinal)
-            && string.Equals(activeSbx.CurrentLease.ProfileHash, profileHash, StringComparison.Ordinal)
-            && (requestedEgress == "allow_all"
-                || string.Equals(activeSbx.CurrentLease.Metadata?.GetValueOrDefault("networkPolicyHash"), networkPolicyHash, StringComparison.Ordinal)))
-        {
-            var refreshedLease = activeSbx.CurrentLease with { LastActiveUtc = DateTimeOffset.UtcNow };
-            activeSbx.UpdateLease(refreshedLease);
-            await _ctx.LeaseStore.SaveAsync(refreshedLease, ct).ConfigureAwait(false);
-            return new SandboxAcquireResult(activeSbx, refreshedLease, Created: false, Hydrated: false);
-        }
-
-        if (existing is not null
+        bool isDaytonaTokenBound = existing is not null
             && string.Equals(_providerKind, "daytona", StringComparison.OrdinalIgnoreCase)
-            && string.Equals(existing.Metadata?.GetValueOrDefault("daytonaProxyTokenBound"), "true", StringComparison.OrdinalIgnoreCase))
+            && string.Equals(existing.Metadata?.GetValueOrDefault("daytonaProxyTokenBound"), "true", StringComparison.OrdinalIgnoreCase);
+
+        if (isDaytonaTokenBound)
         {
+            bool hasCloudIdentity = CloudSandboxHelpers.HasCloudIdentity(profile);
+            if (_active.TryGetValue(activeKey, out var activeSbx)
+                && activeSbx.HasLiveHooks
+                && string.Equals(activeSbx.SandboxId, existing!.SandboxId, StringComparison.Ordinal)
+                && string.Equals(activeSbx.CurrentLease.ProfileHash, profileHash, StringComparison.Ordinal)
+                && string.Equals(activeSbx.CurrentLease.Metadata?.GetValueOrDefault("networkPolicyHash"), networkPolicyHash, StringComparison.Ordinal)
+                && string.Equals(activeSbx.CurrentLease.Metadata?.GetValueOrDefault("runtimePolicyHash"), runtimePolicyHash, StringComparison.Ordinal))
+            {
+                bool identityStillFresh = !hasCloudIdentity;
+                if (hasCloudIdentity)
+                {
+                    var ttlSec = Math.Max(60, profile.CloudIdentity?.TokenTtlSeconds ?? 600);
+                    var maxReuseSec = Math.Max(10, ttlSec - 60);
+                    identityStillFresh = (DateTimeOffset.UtcNow - activeSbx.HooksAttachedAtUtc).TotalSeconds < maxReuseSec;
+                }
+                if (identityStillFresh)
+                {
+                    var refreshedLease = activeSbx.CurrentLease with { LastActiveUtc = DateTimeOffset.UtcNow };
+                    activeSbx.UpdateLease(refreshedLease);
+                    await _ctx.LeaseStore.SaveAsync(refreshedLease, ct).ConfigureAwait(false);
+                    return new SandboxAcquireResult(activeSbx, refreshedLease, Created: false, Hydrated: false);
+                }
+            }
+
             throw new SandboxException(SandboxErrorCode.ProviderError,
-                $"Existing Daytona sandbox '{existing.SandboxId}' was created with a host-scoped outboundProxyUrl lease token that is no longer active in this process. " +
+                $"Existing Daytona sandbox '{existing!.SandboxId}' was created with an immutable outboundProxyUrl lease token whose runtime policy, live hook state, or identity TTL can no longer be reused safely. " +
                 "Destroy and recreate the sandbox lease so Daytona receives a fresh outboundProxyUrl.");
         }
 
@@ -1619,6 +1671,7 @@ public sealed class RemoteApiSandboxProvider : IAgentSandboxProvider
                 : new Dictionary<string, string>(existing.Metadata, StringComparer.Ordinal);
             if (!string.IsNullOrWhiteSpace(networkPolicyHash))
                 meta["networkPolicyHash"] = networkPolicyHash;
+            meta["runtimePolicyHash"] = runtimePolicyHash;
             if (boundDaytonaLeaseToken)
                 meta["daytonaProxyTokenBound"] = "true";
             var lease = new SandboxLeaseRef(1, agentName, threadKey, profile.Name,
@@ -1814,6 +1867,8 @@ public sealed class RemoteApiSandboxProvider : IAgentSandboxProvider
         public string SandboxId => _lease.SandboxId;
         public string Workdir => profile.Workdir;
         public SandboxLeaseRef CurrentLease => _lease;
+        internal DateTimeOffset HooksAttachedAtUtc { get; } = DateTimeOffset.UtcNow;
+        internal bool HasLiveHooks => Volatile.Read(ref _hooks) is not null;
         internal void UpdateLease(SandboxLeaseRef updated) => _lease = updated;
         internal void RevokeHooks() { var h = Interlocked.Exchange(ref _hooks, null); try { h?.Revoke(); } catch { } }
 

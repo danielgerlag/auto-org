@@ -1190,9 +1190,16 @@ def test_cloud_sandbox_egress_e2b_daytona_firewall_proxy_tokens_and_tier_errors(
                 re_opener.open("http://blocked.invalid/", timeout=5)
             assert blk_err.value.code == 403
 
-            # Reacquire with changed egress/network policy fails closed
+            # Reacquire with changed egress/network policy or narrower allowed_hosts fails closed
             with pytest.raises(SandboxError):
                 mgr.acquire("DayPxPy", "t-7", "d", deny_profile)
+            with pytest.raises(SandboxError):
+                mgr.acquire("DayPxPy", "t-7", "p", {**proxy_profile, "allowed_hosts": []})
+
+            # After revoke_active_identity, reacquiring the bound Daytona sandbox must fail closed
+            assert mgr.provider.revoke_active_identity("DayPxPy", "t-7") is True
+            with pytest.raises(SandboxError):
+                mgr.acquire("DayPxPy", "t-7", "p", proxy_profile)
 
             state["status"] = 403
             state["error_body"] = json.dumps({"message": "Network access is restricted and cannot be overridden at the sandbox level."})

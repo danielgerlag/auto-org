@@ -41,9 +41,11 @@ from .sandbox_proxy import (
     DAYTONA_MAX_NETWORK_ALLOW_LIST_ENTRIES,
     build_provision_proxy_ca_cmd,
     compute_network_policy_hash,
+    compute_runtime_policy_hash,
     extract_provider_error_message,
     get_configured_cloud_firewall_hosts,
     get_configured_cloud_proxy_host,
+    has_cloud_identity,
     is_loopback_or_unspecified_host,
     parse_http_proxy_url,
     resolve_effective_external_proxy_url,
@@ -615,6 +617,7 @@ class _BaseRemoteSandbox:
         self._readonly = readonly_set
         self.current_lease = lease
         self._hooks = hooks
+        self._hooks_attached_monotonic = time.monotonic()
         self.agent_name = lease.agent_name
         self.thread_key = lease.thread_key
         self.profile_name = lease.profile_name
@@ -1537,6 +1540,7 @@ class CloudSandboxProvider:
         _validate_cloud_egress(self.backend_name, self._cfg, profile_cfg)
         existing = self._lease_store.load(agent_name, thread_key)
         profile_hash = compute_profile_hash(profile_cfg, self._base_dir)
+        runtime_policy_hash = compute_runtime_policy_hash(profile_cfg)
         requested_egress = str(profile_cfg.get("egress", "deny_all")).strip().lower()
         network_policy_hash, firewall_cidrs = self._compute_desired_network_policy(profile_cfg)
         if (
@@ -1554,26 +1558,38 @@ class CloudSandboxProvider:
                 "Destroy the existing sandbox lease before re-acquiring with the updated egress policy.",
             )
 
-        if self.backend_name == "daytona" and existing is not None:
+        is_daytona_token_bound = (
+            self.backend_name == "daytona"
+            and existing is not None
+            and str(existing.metadata.get("daytonaProxyTokenBound") or "").lower() == "true"
+        )
+        if is_daytona_token_bound:
+            assert existing is not None
             active_sbx = self._active.get((agent_name, thread_key))
             if (
                 active_sbx is not None
+                and active_sbx._hooks is not None
                 and active_sbx.sandbox_id == existing.sandbox_id
                 and active_sbx.current_lease.profile_hash == profile_hash
-                and (
-                    requested_egress == "allow_all"
-                    or active_sbx.current_lease.metadata.get("networkPolicyHash") == network_policy_hash
-                )
+                and active_sbx.current_lease.metadata.get("networkPolicyHash") == network_policy_hash
+                and active_sbx.current_lease.metadata.get("runtimePolicyHash") == runtime_policy_hash
             ):
-                active_sbx.current_lease.last_active_utc = utc_now_iso()
-                self._lease_store.save(active_sbx.current_lease)
-                return active_sbx, active_sbx.current_lease, False, False
-            if str(existing.metadata.get("daytonaProxyTokenBound") or "").lower() == "true":
-                raise SandboxError(
-                    "PROVIDER_ERROR",
-                    f"Existing Daytona sandbox '{existing.sandbox_id}' was created with a host-scoped outboundProxyUrl lease token that is no longer active in this process. "
-                    "Destroy and recreate the sandbox lease so Daytona receives a fresh outboundProxyUrl.",
-                )
+                needs_id = has_cloud_identity(profile_cfg)
+                id_fresh = not needs_id
+                if needs_id:
+                    cid = profile_cfg.get("cloud_identity") or {}
+                    ttl_sec = max(60, int(cid.get("token_ttl_sec") or 600))
+                    max_reuse_sec = max(10, ttl_sec - 60)
+                    id_fresh = (time.monotonic() - active_sbx._hooks_attached_monotonic) < max_reuse_sec
+                if id_fresh:
+                    active_sbx.current_lease.last_active_utc = utc_now_iso()
+                    self._lease_store.save(active_sbx.current_lease)
+                    return active_sbx, active_sbx.current_lease, False, False
+            raise SandboxError(
+                "PROVIDER_ERROR",
+                f"Existing Daytona sandbox '{existing.sandbox_id}' was created with an immutable outboundProxyUrl lease token whose runtime policy, live hook state, or identity TTL can no longer be reused safely. "
+                "Destroy and recreate the sandbox lease so Daytona receives a fresh outboundProxyUrl.",
+            )
 
         now = utc_now_iso()
         sandbox_id = existing.sandbox_id if existing else compute_sandbox_id(self.backend_name, agent_name, thread_key, self._org_scope)
@@ -1656,6 +1672,7 @@ class CloudSandboxProvider:
                 meta.update({"claimName": sandbox_id.lower(), "sandboxName": str(resolved_sandbox), "podName": str(resolved_pod), "namespace": resolved_namespace})
             if network_policy_hash:
                 meta["networkPolicyHash"] = network_policy_hash
+            meta["runtimePolicyHash"] = runtime_policy_hash
             if bound_daytona_lease_token:
                 meta["daytonaProxyTokenBound"] = "true"
 

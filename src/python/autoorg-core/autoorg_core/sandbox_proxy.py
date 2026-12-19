@@ -889,6 +889,44 @@ def resolve_proxy_ipv4_cidrs_for_hosts(
     return ordered
 
 
+def has_cloud_identity(profile_cfg: dict[str, Any]) -> bool:
+    cid = profile_cfg.get("cloud_identity")
+    return isinstance(cid, dict) and bool(
+        cid.get("aws_role_arn") or cid.get("azure_managed_identity_client_id") or cid.get("gcp_service_account")
+    )
+
+
+def compute_runtime_policy_hash(profile_cfg: dict[str, Any]) -> str:
+    import hashlib
+    parts = [f"v1|eg={str(profile_cfg.get('egress', 'deny_all')).strip().lower()}"]
+    ah = sorted(str(h).strip().lower() for h in (profile_cfg.get("allowed_hosts") or []) if str(h).strip())
+    if ah:
+        parts.append("|ah=" + ",".join(ah))
+    creds = []
+    for c in profile_cfg.get("credentials") or []:
+        if not isinstance(c, dict):
+            continue
+        hosts = ",".join(sorted(str(h).strip().lower() for h in (c.get("hosts") or []) if str(h).strip()))
+        creds.append(
+            f"{str(c.get('name') or '').strip().lower()}|{hosts}|"
+            f"{str(c.get('header') or 'Authorization').strip().lower()}|"
+            f"{str(c.get('scheme') if c.get('scheme') is not None else 'Bearer').strip()}|"
+            f"{str(c.get('secret_env') or '').strip()}"
+        )
+    if creds:
+        parts.append("|creds=" + ";".join(sorted(creds)))
+    cid = profile_cfg.get("cloud_identity")
+    if isinstance(cid, dict):
+        parts.append(
+            f"|cid={str(cid.get('aws_role_arn') or '').strip()}|"
+            f"{str(cid.get('aws_region') or '').strip()}|"
+            f"{str(cid.get('azure_managed_identity_client_id') or '').strip()}|"
+            f"{str(cid.get('gcp_service_account') or '').strip()}|"
+            f"{int(cid.get('token_ttl_sec') or 600)}"
+        )
+    return hashlib.sha256("".join(parts).encode("utf-8")).hexdigest()[:24]
+
+
 def compute_network_policy_hash(
     backend: str,
     egress: str,

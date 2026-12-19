@@ -1618,9 +1618,15 @@ public sealed class DirectSandboxApiTests
                 using (var resp = await proxiedClient.GetAsync("http://blocked.invalid/"))
                     Assert.Equal(HttpStatusCode.Forbidden, resp.StatusCode);
 
-                // Reacquiring with a different profile/network policy must fail closed
+                // Reacquiring with a different profile/network policy or narrower allowed_hosts must fail closed
                 var changedProfile = e2bProxyProfile with { Egress = "deny_all" };
                 await Assert.ThrowsAsync<SandboxException>(() => mgr.AcquireAsync("DayProxy", "t-7", changedProfile));
+                var narrowedProfile = e2bProxyProfile with { AllowedHosts = [] };
+                await Assert.ThrowsAsync<SandboxException>(() => mgr.AcquireAsync("DayProxy", "t-7", narrowedProfile));
+
+                // After RevokeActiveIdentity, reacquiring the bound Daytona sandbox must fail closed (not return revoked hooks)
+                Assert.True(mgr.Provider.RevokeActiveIdentity("DayProxy", "t-7"));
+                await Assert.ThrowsAsync<SandboxException>(() => mgr.AcquireAsync("DayProxy", "t-7", e2bProxyProfile));
 
                 // Simulate Daytona Tier 1/2 rejecting sandbox-level network override
                 Volatile.Write(ref nextStatusCode, 403);
