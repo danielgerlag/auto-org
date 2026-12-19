@@ -496,37 +496,7 @@ class CosmosReminderStore:
 
     @staticmethod
     def _doc_id(key: str, reminder_name: str) -> str:
-        # \x1f cannot be confused with user text, unlike the legacy "__" join ("a__b"+"c" == "a"+"b__c").
         return encode_azure_key(f"{key}\x1f{reminder_name}")
-
-    @staticmethod
-    def _legacy_doc_id(key: str, reminder_name: str) -> str:
-        return encode_azure_key(f"{key}__{reminder_name}")
-
-    def _read_doc(self, actor_name: str, key: str, reminder_name: str) -> dict[str, Any] | None:
-        """Reads the reminder under its current id, falling back to a legacy id that belongs to it."""
-        from azure.cosmos.exceptions import CosmosResourceNotFoundError
-        for doc_id in (self._doc_id(key, reminder_name), self._legacy_doc_id(key, reminder_name)):
-            try:
-                doc = self._container.read_item(item=doc_id, partition_key=actor_name)
-            except CosmosResourceNotFoundError:
-                continue
-            if doc.get("actorKey") == key and doc.get("reminderName") == reminder_name:
-                return doc
-        return None
-
-    def _delete_legacy(self, actor_name: str, key: str, reminder_name: str) -> None:
-        from azure.cosmos.exceptions import CosmosResourceNotFoundError
-        legacy_id = self._legacy_doc_id(key, reminder_name)
-        try:
-            doc = self._container.read_item(item=legacy_id, partition_key=actor_name)
-        except CosmosResourceNotFoundError:
-            return
-        if doc.get("actorKey") == key and doc.get("reminderName") == reminder_name:
-            try:
-                self._container.delete_item(item=legacy_id, partition_key=actor_name)
-            except CosmosResourceNotFoundError:
-                pass
 
     def schedule(
         self, actor_name: str, key: str, reminder_name: str,
@@ -546,7 +516,6 @@ class CosmosReminderStore:
             "periodMs": int(every_sec * 1000) if (every_sec and every_sec > 0) else None,
             "tickSeq": 0,
         })
-        self._delete_legacy(actor_name, key, reminder_name)
         with self._lock:
             listeners = list(self._listeners)
         for cb in listeners:
@@ -561,7 +530,6 @@ class CosmosReminderStore:
             self._container.delete_item(item=self._doc_id(key, reminder_name), partition_key=actor_name)
         except CosmosResourceNotFoundError:
             pass
-        self._delete_legacy(actor_name, key, reminder_name)
 
     def peek_next_due(self, actor_prefix: str | None = None) -> float | None:
         q = (
@@ -577,6 +545,7 @@ class CosmosReminderStore:
 
     def claim_due(self, actor_prefix: str | None = None) -> list[Any]:
         import time
+        from azure.cosmos.exceptions import CosmosAccessConditionFailedError, CosmosResourceNotFoundError
         from ..schedulers import DueReminderTick
         now_ms = int(time.time() * 1000)
         q = (
@@ -595,7 +564,7 @@ class CosmosReminderStore:
             doc["nextDueEpochMs"] = now_ms + int(self.lease_sec * 1000)
             try:
                 self._container.replace_item(item=doc["id"], body=doc, etag=etag, match_condition=self._match_conditions.IfNotModified)
-            except Exception:
+            except (CosmosAccessConditionFailedError, CosmosResourceNotFoundError):
                 # Another claimer leased it first (ETag mismatch) or it was cancelled.
                 continue
             claimed.append(DueReminderTick(
@@ -607,17 +576,18 @@ class CosmosReminderStore:
 
     def complete(self, tick: Any) -> None:
         from azure.cosmos.exceptions import CosmosAccessConditionFailedError, CosmosResourceNotFoundError
-        doc = self._read_doc(tick.actor_name, tick.key, tick.reminder_name)
-        if doc is None or str(doc.get("scheduleId") or "") != tick.schedule_id or int(doc.get("tickSeq") or 0) != tick.tick_seq - 1:
-            return
-        etag = doc.get("_etag")
+        doc_id = self._doc_id(tick.key, tick.reminder_name)
         try:
+            doc = self._container.read_item(item=doc_id, partition_key=tick.actor_name)
+            if str(doc.get("scheduleId") or "") != tick.schedule_id or int(doc.get("tickSeq") or 0) != tick.tick_seq - 1:
+                return
+            etag = doc["_etag"]
             if tick.period_sec:
                 doc["tickSeq"] = tick.tick_seq
-                doc["nextDueEpochMs"] = int((tick.claimed_at + tick.period_sec) * 1000)
-                self._container.replace_item(item=doc["id"], body=doc, etag=etag, match_condition=self._match_conditions.IfNotModified)
+                doc["nextDueEpochMs"] = round(tick.claimed_at * 1000) + round(tick.period_sec * 1000)
+                self._container.replace_item(item=doc_id, body=doc, etag=etag, match_condition=self._match_conditions.IfNotModified)
             else:
-                self._container.delete_item(item=doc["id"], partition_key=doc["pk"], etag=etag, match_condition=self._match_conditions.IfNotModified)
+                self._container.delete_item(item=doc_id, partition_key=tick.actor_name, etag=etag, match_condition=self._match_conditions.IfNotModified)
         except (CosmosAccessConditionFailedError, CosmosResourceNotFoundError):
             return
 

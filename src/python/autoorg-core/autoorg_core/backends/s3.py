@@ -1,6 +1,7 @@
 """Amazon S3 `[files]` backend for `autoorg-core` (mirrors .NET `AutoOrg.Persistence.S3.S3FileStore`)."""
 from __future__ import annotations
 
+from contextlib import closing
 from datetime import datetime
 import hashlib
 import json
@@ -150,7 +151,8 @@ class S3FileStore(FileStore):
         data_key, meta_key = self.object_keys(scope, file_id)
         try:
             resp = self._client.get_object(Bucket=self._bucket, Key=meta_key)
-            body = resp["Body"].read()
+            with closing(resp["Body"]) as stream:
+                body = stream.read()
             raw = json.loads(body.decode("utf-8"))
         except Exception as exc:
             if _is_not_found(exc) or isinstance(exc, json.JSONDecodeError):
@@ -187,14 +189,17 @@ class S3FileStore(FileStore):
         data_key, _ = self.object_keys(sc, fid)
         try:
             resp = self._client.get_object(Bucket=self._bucket, Key=data_key)
-            data = resp["Body"].read()
+            with closing(resp["Body"]) as stream:
+                data = bytearray()
+                while chunk := stream.read(min(64 * 1024, cap - len(data) + 1)):
+                    if len(data) + len(chunk) > cap:
+                        raise FileStoreError("too_large", f"File '{file_id}' exceeds read limit of {cap} bytes.")
+                    data.extend(chunk)
         except Exception as exc:
             if _is_not_found(exc):
                 return None
             raise
-        if len(data) > cap:
-            raise FileStoreError("too_large", f"File '{file_id}' ({len(data)} bytes) exceeds read limit of {cap} bytes.")
-        return desc, data
+        return desc, bytes(data)
 
     def delete(self, scope: str, file_id: str) -> bool:
         data_key, meta_key = self.object_keys(_normalize_scope(scope), _validate_file_id(file_id))

@@ -780,6 +780,54 @@ public sealed class PersistenceProviderContractTests
     }
 
     [PersistenceProviderFact]
+    public async Task AzureTableRemindersLeaseUntilDispatchCompletes()
+    {
+        var connection = Required("AUTOORG_PERSISTENCE_AZURE");
+        var tableName = "Reminders" + Guid.NewGuid().ToString("N");
+        var a = new AzureTableReminderStore(connection, tableName);
+        try
+        {
+            await ReminderLeaseContract(a, new AzureTableReminderStore(connection, tableName), async () =>
+            {
+                var table = new TableClient(connection, tableName);
+                await foreach (var e in table.QueryAsync<TableEntity>())
+                {
+                    e["NextDueEpochMs"] = 1L;
+                    await table.UpdateEntityAsync(e, e.ETag, TableUpdateMode.Replace);
+                }
+            });
+        }
+        finally { await new TableServiceClient(connection).DeleteTableAsync(tableName); }
+    }
+
+    internal static async Task ReminderLeaseContract(IReminderStore a, IReminderStore b, Func<Task> expire)
+    {
+        await a.ScheduleAsync("Actor", "key", "once", "corr", TimeSpan.Zero);
+        await a.ScheduleAsync("Actor", "key", "repeat", "corr", TimeSpan.Zero, TimeSpan.FromHours(1));
+        Assert.NotNull(await b.PeekNextDueAsync());
+        var first = (await a.ClaimDueAsync()).OrderBy(t => t.ReminderName).ToArray();
+        Assert.Equal(new[] { "once", "repeat" }, first.Select(t => t.ReminderName));
+        Assert.Empty(await b.ClaimDueAsync());
+        Assert.All(await b.ListActiveAsync(), info => Assert.Equal(0L, info.TickSeq));
+
+        await expire();
+        var recovered = (await b.ClaimDueAsync()).OrderBy(t => t.ReminderName).ToArray();
+        Assert.Equal(first.Select(t => (t.ScheduleId, t.TickSeq)), recovered.Select(t => (t.ScheduleId, t.TickSeq)));
+        foreach (var tick in recovered)
+            await b.CompleteAsync(tick);
+        var repeat = Assert.Single(await a.ListActiveAsync());
+        Assert.Equal(("repeat", 1L, recovered[1].ClaimedAt.AddHours(1)), (repeat.ReminderName, repeat.TickSeq, repeat.NextDueAt));
+
+        await a.ScheduleAsync("Actor", "key", "once", "old", TimeSpan.Zero);
+        var stale = Assert.Single(await a.ClaimDueAsync());
+        await b.ScheduleAsync("Actor", "key", "once", "new", TimeSpan.Zero);
+        await a.CompleteAsync(stale);
+        var replacement = Assert.Single(await b.ClaimDueAsync());
+        Assert.Equal("new", replacement.CorrelationId);
+        Assert.NotEqual(stale.ScheduleId, replacement.ScheduleId);
+    }
+
+    [PersistenceProviderFact]
     public async Task AzureTableInboxStorePassesTheInboxContractAcrossReplicas()
     {
         var connection = Required("AUTOORG_PERSISTENCE_AZURE");
@@ -932,6 +980,37 @@ public sealed class PersistenceProviderContractTests
 // PersistenceProviderContractTests set that scripts/verify_persistence.py demands all execute.
 public sealed class CosmosProviderContractTests
 {
+    [CosmosProviderFact]
+    public async Task CosmosRemindersLeaseUntilDispatchCompletesAndDoNotAlias()
+    {
+        var connection = Environment.GetEnvironmentVariable("AUTOORG_PERSISTENCE_COSMOS")!;
+        using var client = new CosmosClient(connection, new CosmosClientOptions { ConnectionMode = ConnectionMode.Gateway, LimitToEndpoint = true });
+        const string database = "autoorg";
+        var containerName = "reminders-" + Guid.NewGuid().ToString("N");
+        var a = new CosmosReminderStore(client, database, containerName);
+        var container = client.GetContainer(database, containerName);
+        var pk = new PartitionKey("Actor");
+        try
+        {
+            await PersistenceProviderContractTests.ReminderLeaseContract(a, new CosmosReminderStore(client, database, containerName), async () =>
+            {
+                foreach (var name in new[] { "once", "repeat" })
+                    await container.PatchItemAsync<object>(CosmosReminderStore.DocId("key", name), pk,
+                        [PatchOperation.Set("/nextDueEpochMs", 1L)]);
+            });
+
+            await a.ScheduleAsync("Actor", "a__b", "c", "first", TimeSpan.FromHours(1));
+            await a.ScheduleAsync("Actor", "a", "b__c", "second", TimeSpan.FromHours(1));
+            await a.CancelAsync("Actor", "a", "b__c");
+            var missing = await Assert.ThrowsAsync<CosmosException>(() =>
+                container.ReadItemAsync<object>(CosmosReminderStore.DocId("a", "b__c"), pk));
+            Assert.Equal(System.Net.HttpStatusCode.NotFound, missing.StatusCode);
+            Assert.Equal(System.Net.HttpStatusCode.OK,
+                (await container.ReadItemAsync<object>(CosmosReminderStore.DocId("a__b", "c"), pk)).StatusCode);
+        }
+        finally { await container.DeleteContainerAsync(); }
+    }
+
     [CosmosProviderFact]
     public async Task CosmosConditionalActorAcknowledgementsAndBatchLeases()
     {

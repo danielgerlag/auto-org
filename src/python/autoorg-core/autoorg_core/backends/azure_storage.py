@@ -190,7 +190,8 @@ def create_table_service_client(
 
 def encode_azure_key(s: str) -> str:
     h = hashlib.sha256(s.encode("utf-8")).hexdigest()
-    prefix = "".join(c if c.isascii() and (c.isalnum() or c in "-_") else "_" for c in s)[:40]
+    # Match .NET's UTF-16 prefix, including both surrogate code units.
+    prefix = "".join(c if c.isascii() and (c.isalnum() or c in "-_") else "__" if ord(c) > 0xFFFF else "_" for c in s)[:40]
     return f"{prefix}_{h}"
 
 
@@ -879,6 +880,7 @@ class AzureTableReminderStore:
 
     def claim_due(self, actor_prefix: str | None = None) -> list[Any]:
         import time
+        from azure.core.exceptions import ResourceModifiedError, ResourceNotFoundError
         from ..schedulers import DueReminderTick
         now_ms = int(time.time() * 1000)
         claimed: list[DueReminderTick] = []
@@ -894,7 +896,7 @@ class AzureTableReminderStore:
                     self._entity_with(e, now_ms + int(self.lease_sec * 1000), seq),
                     etag=etag, match_condition=self._match_conditions.IfNotModified,
                 )
-            except Exception:
+            except (ResourceModifiedError, ResourceNotFoundError):
                 # Another claimer leased it first (ETag mismatch) or it was cancelled.
                 continue
             claimed.append(DueReminderTick(
@@ -929,7 +931,7 @@ class AzureTableReminderStore:
         etag = e.metadata.get("etag")
         try:
             if tick.period_sec:
-                next_ms = int((tick.claimed_at + tick.period_sec) * 1000)
+                next_ms = round(tick.claimed_at * 1000) + round(tick.period_sec * 1000)
                 self._table.update_entity(self._entity_with(e, next_ms, tick.tick_seq),
                                           etag=etag, match_condition=self._match_conditions.IfNotModified)
             else:
