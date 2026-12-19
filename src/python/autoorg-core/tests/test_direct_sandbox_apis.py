@@ -911,6 +911,217 @@ def test_k8s_agent_sandbox_failed_acquisition_cleans_up_only_newly_created_claim
         t.join(timeout=2)
 
 
+def test_k8s_agent_sandbox_router_explicit_creation_exec404_stale_handle_and_active_owner_lock(tmp_path: Path) -> None:
+    from contextlib import contextmanager
+    from datetime import datetime, timedelta, timezone
+    from autoorg_core.file_store import InMemoryFileStore
+    from autoorg_core.sandbox import SandboxLeaseRef, compute_sandbox_id, utc_now_iso
+
+    class _LockingThreadStore(InMemoryThreadStore):
+        def __init__(self) -> None:
+            super().__init__()
+            self._dist_locks: dict[tuple[str, str], threading.Lock] = {}
+            self._dist_guard = threading.Lock()
+
+        @contextmanager
+        def acquire_distributed_lock(self, agent_name: str, thread_key: str):
+            with self._dist_guard:
+                lk = self._dist_locks.setdefault((agent_name, thread_key), threading.Lock())
+            lk.acquire()
+            try:
+                yield
+            finally:
+                lk.release()
+
+    claim_pods: dict[str, str] = {}
+    deleted_claims: list[str] = []
+    execed_pods: list[str] = []
+    state = {"post_status": 200, "explicit_created": False, "claim_get_status": 200}
+    stop_ev = threading.Event()
+
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(("127.0.0.1", 0))
+    port = srv.getsockname()[1]
+    srv.listen(32)
+    srv.settimeout(0.2)
+
+    def _send_json(conn: socket.socket, status: int, obj: object) -> None:
+        raw = json.dumps(obj).encode("utf-8")
+        conn.sendall(
+            f"HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {len(raw)}\r\nConnection: close\r\n\r\n".encode("ascii")
+            + raw
+        )
+
+    def _handle(conn: socket.socket) -> None:
+        with conn:
+            try:
+                method, target, _hdrs, body, _leftover = _read_raw_http_request(conn)
+            except EOFError:
+                return
+            path = urlparse(target).path
+            if method == "POST" and path == "/sandboxes/claims":
+                obj = json.loads(body.decode("utf-8"))
+                cname = obj["claimName"]
+                prev = claim_pods.get(cname)
+                pod = f"pod-{cname}-2" if (prev and prev.endswith("-1")) else (prev or f"pod-{cname}-1")
+                claim_pods[cname] = pod
+                resp_obj: dict[str, object] = {"sandboxName": cname, "podName": pod}
+                if state["explicit_created"] is not None:
+                    resp_obj["created"] = state["explicit_created"]
+                _send_json(conn, int(state["post_status"]), resp_obj)
+            elif method == "GET" and path.startswith("/sandboxes/claims/"):
+                cname = unquote(path[len("/sandboxes/claims/") :])
+                if state["claim_get_status"] == 500:
+                    _send_json(conn, 500, {"message": "internal error"})
+                elif cname not in claim_pods:
+                    _send_json(conn, 404, {"message": "claim not found"})
+                else:
+                    _send_json(conn, 200, {"claimName": cname, "podName": claim_pods[cname]})
+            elif method == "DELETE" and path.startswith("/sandboxes/claims/"):
+                cname = unquote(path[len("/sandboxes/claims/") :])
+                claim_pods.pop(cname, None)
+                deleted_claims.append(cname)
+                _send_json(conn, 200, {"status": "Success"})
+            elif method == "POST" and path.startswith("/sandboxes/") and path.endswith("/exec"):
+                pod = unquote(path[len("/sandboxes/") : -len("/exec")])
+                execed_pods.append(pod)
+                if pod not in claim_pods.values():
+                    _send_json(conn, 404, {"message": "pod not found"})
+                else:
+                    _send_json(conn, 200, {"exitCode": 0, "stdout": base64.b64encode(b"fake-tar").decode("ascii"), "stderr": "", "timedOut": False})
+            else:
+                _send_json(conn, 404, {"message": f"unhandled {method} {path}"})
+
+    def _serve() -> None:
+        while not stop_ev.is_set():
+            try:
+                conn, _ = srv.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            threading.Thread(target=_handle, args=(conn,), daemon=True).start()
+
+    t = threading.Thread(target=_serve, daemon=True)
+    t.start()
+
+    fail_profile = {"egress": "allow_all", "seed_files": [{"src": "nonexistent-seed.txt", "dest": "/workspace/missing.txt"}]}
+    ok_profile = {"egress": "allow_all"}
+    cfg = {
+        "backend": "k8s_agent_sandbox",
+        "namespace": "sbx-ns",
+        "template": "warm-tpl",
+        "idle_ttl_minutes": 1.0,
+        "snapshot_on_idle": True,
+        "api_endpoint": f"http://127.0.0.1:{port}",
+        "api_token": "router-tok",
+        "profiles": {"k8s-fail": fail_profile, "k8s-ok": ok_profile},
+    }
+    shared_threads = _LockingThreadStore()
+    shared_files = InMemoryFileStore()
+    r1 = AgentSandboxManager(cfg, base_dir=tmp_path, threads=shared_threads, file_store=shared_files, host_node="r1")
+    r2 = AgentSandboxManager(cfg, base_dir=tmp_path, threads=shared_threads, file_store=shared_files, host_node="r2")
+    try:
+        old_iso = (datetime.now(timezone.utc) - timedelta(minutes=10)).isoformat().replace("+00:00", "Z")
+
+        # 1. Router adopts existing claim (created: false, 200) -> setup failure must NOT delete claim
+        state["post_status"] = 200
+        state["explicit_created"] = False
+        adopted_id = compute_sandbox_id("k8s_agent_sandbox", "K8sCoder", "t-router-adopted").lower()
+        with pytest.raises(SandboxError):
+            r1.acquire("K8sCoder", "t-router-adopted", "k8s-fail", fail_profile)
+        assert adopted_id not in deleted_claims
+
+        # 2. Router explicitly creates claim (201, created: true) even with stale running lease -> setup failure MUST delete claim
+        state["post_status"] = 201
+        state["explicit_created"] = True
+        created_id = compute_sandbox_id("k8s_agent_sandbox", "K8sCoder", "t-router-created").lower()
+        r1.lease_store.save(
+            SandboxLeaseRef(
+                agent_name="K8sCoder",
+                thread_key="t-router-created",
+                profile_name="k8s-fail",
+                profile_hash="h",
+                backend="k8s_agent_sandbox",
+                sandbox_id=created_id,
+                host_node="old-pod",
+                state="running",
+                created_at_utc=utc_now_iso(),
+                last_active_utc=utc_now_iso(),
+            )
+        )
+        with pytest.raises(SandboxError):
+            r1.acquire("K8sCoder", "t-router-created", "k8s-fail", fail_profile)
+        assert created_id in deleted_claims
+
+        # 3. Stale local handle on r1 after r2 reaps and recreates on a new pod -> r1 evicts stale handle and snapshots replacement pod
+        _, lease1, _, _ = r1.acquire("K8sCoder", "t-stale-handle", "k8s-ok", ok_profile)
+        stale_claim = lease1.metadata["claimName"]
+        lease1.last_active_utc = old_iso
+        r1.lease_store.save(lease1)
+        assert r2.reap_idle() == 1
+        claim_pods[stale_claim] = f"pod-{stale_claim}-1"
+        _, lease2, _, _ = r2.acquire("K8sCoder", "t-stale-handle", "k8s-ok", ok_profile)
+        assert lease2.metadata["podName"] == f"pod-{stale_claim}-2"
+        lease2.last_active_utc = old_iso
+        r2.lease_store.save(lease2)
+        assert r1.reap_idle() == 1
+        assert f"pod-{stale_claim}-2" in execed_pods
+        assert r1.lease_store.load("K8sCoder", "t-stale-handle").state == "archived"
+
+        # 4. Router exec 404 on cached pod: unconfirmed GET 500 retains claim; GET 200 with replacement pod retries & archives
+        _, rep_lease, _, _ = r1.acquire("K8sCoder", "t-pod-replaced", "k8s-ok", ok_profile)
+        rep_claim = rep_lease.metadata["claimName"]
+        claim_pods[rep_claim] = f"pod-{rep_claim}-replaced"
+        rep_lease.last_active_utc = old_iso
+        r1.lease_store.save(rep_lease)
+        state["claim_get_status"] = 500
+        assert r2.reap_idle() == 0
+        assert rep_claim in claim_pods
+        state["claim_get_status"] = 200
+        assert r2.reap_idle() == 1
+        assert f"pod-{rep_claim}-replaced" in execed_pods
+        assert r2.lease_store.load("K8sCoder", "t-pod-replaced").state == "archived"
+
+        # 5. Two-replica active-owner regression: r2 waits on distributed thread lock held by r1's active turn and sees refreshed lease
+        _, owner_lease, _, _ = r1.acquire("K8sCoder", "t-active-owner", "k8s-ok", ok_profile)
+        owner_claim = owner_lease.metadata["claimName"]
+        owner_lease.last_active_utc = old_iso
+        r1.lease_store.save(owner_lease)
+
+        reap_result: list[int] = []
+        reap_started = threading.Event()
+        reap_done = threading.Event()
+
+        def _run_r2_reap() -> None:
+            reap_started.set()
+            reap_result.append(r2.reap_idle())
+            reap_done.set()
+
+        with shared_threads.acquire_distributed_lock("K8sCoder", "t-active-owner"):
+            rt = threading.Thread(target=_run_r2_reap, daemon=True)
+            rt.start()
+            assert reap_started.wait(timeout=2.0)
+            # r2 must block on the distributed lock while r1's turn is active and must not delete the claim
+            assert not reap_done.wait(timeout=0.25)
+            assert owner_claim in claim_pods
+            # r1 refreshes lease activity before releasing the turn lock
+            owner_lease.last_active_utc = utc_now_iso()
+            r1.lease_store.save(owner_lease)
+
+        assert reap_done.wait(timeout=3.0)
+        assert reap_result == [0]
+        assert owner_claim in claim_pods
+        assert r1.lease_store.load("K8sCoder", "t-active-owner").state == "running"
+    finally:
+        r1.close()
+        r2.close()
+        stop_ev.set()
+        srv.close()
+        t.join(timeout=2)
+
+
 def test_k8s_config_resolution_kubeconfig_and_explicit_server(tmp_path: Path) -> None:
     pytest.importorskip("kubernetes")
     yaml_kc = tmp_path / "kubeconfig.yaml"

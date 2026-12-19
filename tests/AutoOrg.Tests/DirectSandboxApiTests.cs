@@ -1120,6 +1120,134 @@ public sealed class DirectSandboxApiTests
     }
 
     [Fact]
+    public async Task KubernetesAgentSandboxProvider_RouterExplicitCreation_Exec404Verification_And_StaleHandleReap()
+    {
+        var claimPods = new ConcurrentDictionary<string, string>(StringComparer.Ordinal);
+        var deletedClaims = new ConcurrentBag<string>();
+        var execedPods = new ConcurrentBag<string>();
+        int routerPostStatus = 200;
+        bool? routerExplicitCreated = false;
+        int claimGetStatus = 200;
+
+        var builder = WebApplication.CreateBuilder();
+        builder.WebHost.UseUrls("http://127.0.0.1:0");
+        var app = builder.Build();
+
+        app.MapPost("/sandboxes/claims", async (HttpContext ctx) =>
+        {
+            using var doc = await JsonDocument.ParseAsync(ctx.Request.Body);
+            var claimName = doc.RootElement.GetProperty("claimName").GetString()!;
+            var podName = claimPods.AddOrUpdate(claimName, _ => $"pod-{claimName}-1", (_, prev) => prev.EndsWith("-1", StringComparison.Ordinal) ? $"pod-{claimName}-2" : prev);
+            object payload = routerExplicitCreated is { } createdVal
+                ? new { sandboxName = claimName, podName, created = createdVal }
+                : new { sandboxName = claimName, podName };
+            return Results.Json(payload, statusCode: routerPostStatus);
+        });
+
+        app.MapGet("/sandboxes/claims/{claimName}", (string claimName) =>
+        {
+            if (claimGetStatus == 500)
+                return Results.StatusCode(500);
+            if (!claimPods.TryGetValue(claimName, out var podName))
+                return Results.NotFound(new { message = "claim not found" });
+            return Results.Json(new { claimName, podName });
+        });
+
+        app.MapDelete("/sandboxes/claims/{claimName}", (string claimName) =>
+        {
+            claimPods.TryRemove(claimName, out _);
+            deletedClaims.Add(claimName);
+            return Results.Json(new { status = "Success" });
+        });
+
+        app.MapPost("/sandboxes/{podName}/exec", (string podName) =>
+        {
+            execedPods.Add(podName);
+            if (!claimPods.Values.Contains(podName, StringComparer.Ordinal))
+                return Results.NotFound(new { message = "pod not found" });
+            return Results.Json(new { exitCode = 0, stdout = Convert.ToBase64String(Encoding.UTF8.GetBytes("fake-tar")), stderr = "", timedOut = false });
+        });
+
+        await app.StartAsync();
+        var routerUrl = app.Urls.First();
+        try
+        {
+            var missingSeedProfile = new SandboxProfileEntry(
+                "k8s-fail",
+                Egress: "allow_all",
+                SeedFiles: [new SandboxSeedFileEntry(SourcePath: "nonexistent-seed-file.txt", DestinationPath: "/workspace/missing.txt")]);
+            var okProfile = new SandboxProfileEntry("k8s-ok", Egress: "allow_all");
+            var binding = new SandboxBindingEntry(
+                Backend: "k8s_agent_sandbox",
+                IdleTtlMinutes: 1.0,
+                SnapshotOnIdle: true,
+                Profiles: new Dictionary<string, SandboxProfileEntry> { ["k8s-fail"] = missingSeedProfile, ["k8s-ok"] = okProfile },
+                Options: new Dictionary<string, string>
+                {
+                    ["namespace"] = "sbx-ns",
+                    ["template"] = "warm-tpl",
+                    ["api_endpoint"] = routerUrl,
+                    ["api_token"] = "router-tok"
+                });
+
+            var sharedThreads = new InMemoryAgentThreadStore();
+            var sharedFiles = new InMemoryFileStore();
+            await using var r1 = AgentSandboxManager.TryCreate(binding, Path.GetTempPath(), sharedThreads, sharedFiles, "r1")!;
+            await using var r2 = AgentSandboxManager.TryCreate(binding, Path.GetTempPath(), sharedThreads, sharedFiles, "r2")!;
+
+            // 1. Router adopts an existing claim (created: false, 200) -> later setup failure must NOT delete the claim
+            routerPostStatus = 200;
+            routerExplicitCreated = false;
+            var adoptedId = SandboxConventions.ComputeSandboxId("k8s_agent_sandbox", "K8sCoder", "t-router-adopted").ToLowerInvariant();
+            await Assert.ThrowsAsync<SandboxException>(() => r1.AcquireAsync("K8sCoder", "t-router-adopted", missingSeedProfile));
+            Assert.DoesNotContain(adoptedId, deletedClaims);
+
+            // 2. Router explicitly creates a claim (201, created: true) even when a stale running lease exists -> setup failure MUST delete it
+            routerPostStatus = 201;
+            routerExplicitCreated = true;
+            var createdId = SandboxConventions.ComputeSandboxId("k8s_agent_sandbox", "K8sCoder", "t-router-created").ToLowerInvariant();
+            await r1.LeaseStore.SaveAsync(new SandboxLeaseRef(1, "K8sCoder", "t-router-created", "k8s-fail", "h", "k8s_agent_sandbox", createdId, "old-pod", "running", null, null, null, 0, DateTimeOffset.UtcNow, DateTimeOffset.UtcNow));
+            await Assert.ThrowsAsync<SandboxException>(() => r1.AcquireAsync("K8sCoder", "t-router-created", missingSeedProfile));
+            Assert.Contains(createdId, deletedClaims);
+
+            // 3. Stale local handle on r1 after r2 reaps and recreates on a new pod -> r1 evicts stale handle and snapshots the replacement pod
+            routerPostStatus = 201;
+            routerExplicitCreated = true;
+            var oldTime = DateTimeOffset.UtcNow.AddMinutes(-10);
+            var acq1 = await r1.AcquireAsync("K8sCoder", "t-stale-handle", okProfile);
+            var staleClaim = acq1.Lease.Metadata!["claimName"];
+            await r1.LeaseStore.SaveAsync(acq1.Lease with { LastActiveUtc = oldTime });
+            Assert.Equal(1, await r2.ReapIdleAsync());
+            // r2 recreates on a new pod (-2) while r1 still holds stale handle to (-1)
+            claimPods[staleClaim] = $"pod-{staleClaim}-1";
+            var acq2 = await r2.AcquireAsync("K8sCoder", "t-stale-handle", okProfile);
+            Assert.Equal($"pod-{staleClaim}-2", acq2.Lease.Metadata!["podName"]);
+            await r2.LeaseStore.SaveAsync(acq2.Lease with { LastActiveUtc = oldTime });
+            Assert.Equal(1, await r1.ReapIdleAsync());
+            Assert.Contains($"pod-{staleClaim}-2", execedPods);
+            Assert.Equal("archived", (await r1.LeaseStore.LoadAsync("K8sCoder", "t-stale-handle"))!.State);
+
+            // 4. Router exec 404 on cached pod: GET claim returns replacement pod -> retries exec and archives; unconfirmed GET error retains claim
+            var acqReplace = await r1.AcquireAsync("K8sCoder", "t-pod-replaced", okProfile);
+            var replaceClaim = acqReplace.Lease.Metadata!["claimName"];
+            claimPods[replaceClaim] = $"pod-{replaceClaim}-replaced";
+            await r1.LeaseStore.SaveAsync(acqReplace.Lease with { LastActiveUtc = oldTime });
+            claimGetStatus = 500;
+            Assert.Equal(0, await r2.ReapIdleAsync());
+            Assert.True(claimPods.ContainsKey(replaceClaim));
+            claimGetStatus = 200;
+            Assert.Equal(1, await r2.ReapIdleAsync());
+            Assert.Contains($"pod-{replaceClaim}-replaced", execedPods);
+            Assert.Equal("archived", (await r2.LeaseStore.LoadAsync("K8sCoder", "t-pod-replaced"))!.State);
+        }
+        finally
+        {
+            await app.StopAsync();
+            await app.DisposeAsync();
+        }
+    }
+
+    [Fact]
     public async Task KubernetesAgentSandboxProvider_ConfigResolution_Kubeconfig_YamlAndExplicitServer()
     {
         var tmp = Path.Combine(Path.GetTempPath(), $"aorg-k8s-cfg-{Guid.NewGuid():N}");

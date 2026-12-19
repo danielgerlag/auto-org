@@ -249,14 +249,21 @@ public sealed class KubernetesAgentSandboxProvider : IAgentSandboxProvider
                 resp.EnsureSuccessStatusCode();
                 if (existing is not null && existing.State is "archived" or "terminated")
                     claimCreated = true;
-                claimCreatedByCall = claimCreated;
+                bool? routerExplicitCreated = null;
                 var body = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
                 if (body.TrimStart().StartsWith('{'))
                 {
                     using var doc = JsonDocument.Parse(body);
                     if (doc.RootElement.TryGetProperty("sandboxName", out var sn) && sn.GetString() is { Length: > 0 } s) resolvedSandboxName = s;
                     if (doc.RootElement.TryGetProperty("podName", out var pn) && pn.GetString() is { Length: > 0 } p) resolvedPodName = p;
+                    if (doc.RootElement.TryGetProperty("created", out var cr) && cr.ValueKind is JsonValueKind.True or JsonValueKind.False)
+                        routerExplicitCreated = cr.GetBoolean();
+                    else if (doc.RootElement.TryGetProperty("adopted", out var ad) && ad.ValueKind is JsonValueKind.True or JsonValueKind.False)
+                        routerExplicitCreated = !ad.GetBoolean();
                 }
+                claimCreatedByCall = routerExplicitCreated ?? (resp.StatusCode == HttpStatusCode.Created);
+                if (claimCreatedByCall)
+                    claimCreated = true;
             }
             else
             {
@@ -854,6 +861,18 @@ public sealed class KubernetesAgentSandboxProvider : IAgentSandboxProvider
                     continue;
 
                 _active.TryGetValue(key, out var activeSbx);
+                var leasePodName = lease.Metadata?.GetValueOrDefault("podName");
+                bool localHandleMatchesLease = activeSbx is not null
+                    && string.Equals(activeSbx.SandboxId, lease.SandboxId, StringComparison.Ordinal)
+                    && (string.IsNullOrWhiteSpace(leasePodName)
+                        || string.Equals(activeSbx.PodName, leasePodName, StringComparison.Ordinal));
+                if (activeSbx is not null && !localHandleMatchesLease)
+                {
+                    if (_active.TryRemove(key, out var stale))
+                        stale.RevokeHooks();
+                    activeSbx = null;
+                }
+
                 var storedLast = lease.LastActiveUtc ?? lease.CreatedAtUtc;
                 var activeExec = activeSbx?.LastExecUtc;
                 var lastActive = (activeExec is not null && (storedLast is null || activeExec > storedLast))
@@ -954,26 +973,66 @@ public sealed class KubernetesAgentSandboxProvider : IAgentSandboxProvider
         byte[] tar;
         if (!string.IsNullOrWhiteSpace(endpointBase))
         {
+            var token = _ctx.Binding.Options?.GetValueOrDefault("api_token") ?? Environment.GetEnvironmentVariable("AORG_SANDBOX_TOKEN");
             var targetPod = !string.IsNullOrWhiteSpace(podName)
                 ? podName
                 : (lease.Metadata?.GetValueOrDefault("sandboxName") ?? claimName);
-            using var req = new HttpRequestMessage(HttpMethod.Post, $"{endpointBase.TrimEnd('/')}/sandboxes/{Uri.EscapeDataString(targetPod)}/exec")
+
+            async Task<HttpResponseMessage> PostRouterExecAsync(string execPod)
             {
-                Content = new StringContent(JsonSerializer.Serialize(new { command = exportCmd, workdir, timeoutSec = 60, env = new Dictionary<string, string>() }), Encoding.UTF8, "application/json")
-            };
-            ApplyBearerAuth(req, _ctx.Binding.Options?.GetValueOrDefault("api_token") ?? Environment.GetEnvironmentVariable("AORG_SANDBOX_TOKEN"));
-            using var resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
-            if (resp.StatusCode == HttpStatusCode.NotFound)
-                return (null, true);
-            resp.EnsureSuccessStatusCode();
-            using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false));
-            var root = doc.RootElement;
-            var exitCode = root.TryGetProperty("exitCode", out var ec) ? ec.GetInt32() : 0;
-            var stdout = root.TryGetProperty("stdout", out var so) ? so.GetString() ?? "" : "";
-            var stderr = root.TryGetProperty("stderr", out var se) ? se.GetString() ?? "" : "";
-            if (exitCode != 0)
-                throw new SandboxException(SandboxErrorCode.ProviderError, $"Export failed: {stderr}");
-            tar = Convert.FromBase64String(stdout.Trim());
+                using var req = new HttpRequestMessage(HttpMethod.Post, $"{endpointBase.TrimEnd('/')}/sandboxes/{Uri.EscapeDataString(execPod)}/exec")
+                {
+                    Content = new StringContent(JsonSerializer.Serialize(new { command = exportCmd, workdir, timeoutSec = 60, env = new Dictionary<string, string>() }), Encoding.UTF8, "application/json")
+                };
+                ApplyBearerAuth(req, token);
+                return await _http.SendAsync(req, ct).ConfigureAwait(false);
+            }
+
+            using var firstResp = await PostRouterExecAsync(targetPod).ConfigureAwait(false);
+            HttpResponseMessage execResp = firstResp;
+            HttpResponseMessage? retryResp = null;
+            try
+            {
+                if (firstResp.StatusCode == HttpStatusCode.NotFound)
+                {
+                    // A 404 on cached pod exec does not prove the SandboxClaim is missing; confirm claim status separately.
+                    using var claimReq = new HttpRequestMessage(HttpMethod.Get, $"{endpointBase.TrimEnd('/')}/sandboxes/claims/{Uri.EscapeDataString(claimName)}");
+                    ApplyBearerAuth(claimReq, token);
+                    using var claimResp = await _http.SendAsync(claimReq, ct).ConfigureAwait(false);
+                    if (claimResp.StatusCode == HttpStatusCode.NotFound)
+                        return (null, true);
+                    if (claimResp.IsSuccessStatusCode)
+                    {
+                        var claimBody = await claimResp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+                        string? resolvedPod = null;
+                        if (claimBody.TrimStart().StartsWith('{'))
+                        {
+                            using var claimDoc = JsonDocument.Parse(claimBody);
+                            if (claimDoc.RootElement.TryGetProperty("podName", out var pn) && pn.GetString() is { Length: > 0 } p)
+                                resolvedPod = p;
+                        }
+                        if (!string.IsNullOrWhiteSpace(resolvedPod) && !string.Equals(resolvedPod, targetPod, StringComparison.Ordinal))
+                        {
+                            retryResp = await PostRouterExecAsync(resolvedPod).ConfigureAwait(false);
+                            execResp = retryResp;
+                        }
+                    }
+                }
+
+                execResp.EnsureSuccessStatusCode();
+                using var doc = JsonDocument.Parse(await execResp.Content.ReadAsStringAsync(ct).ConfigureAwait(false));
+                var root = doc.RootElement;
+                var exitCode = root.TryGetProperty("exitCode", out var ec) ? ec.GetInt32() : 0;
+                var stdout = root.TryGetProperty("stdout", out var so) ? so.GetString() ?? "" : "";
+                var stderr = root.TryGetProperty("stderr", out var se) ? se.GetString() ?? "" : "";
+                if (exitCode != 0)
+                    throw new SandboxException(SandboxErrorCode.ProviderError, $"Export failed: {stderr}");
+                tar = Convert.FromBase64String(stdout.Trim());
+            }
+            finally
+            {
+                retryResp?.Dispose();
+            }
         }
         else
         {
@@ -1096,6 +1155,7 @@ public sealed class KubernetesAgentSandboxProvider : IAgentSandboxProvider
         public string SandboxId => _lease.SandboxId;
         public string Workdir => profile.Workdir;
         public SandboxLeaseRef CurrentLease => _lease;
+        internal string PodName => podName;
         internal DateTimeOffset? LastExecUtc => _lastExecUtc;
         internal void ResetLastExecUtc() => _lastExecUtc = null;
         internal void UpdateLease(SandboxLeaseRef updated) => _lease = updated;

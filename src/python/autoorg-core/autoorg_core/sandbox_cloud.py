@@ -427,13 +427,13 @@ class _KubernetesSdkClient:
             self._api_client = None
 
 
-def _http_json(
+def _http_json_with_status(
     method: str,
     url: str,
     payload: dict[str, Any] | None = None,
     headers: dict[str, str] | None = None,
     timeout: int = 120,
-) -> dict[str, Any]:
+) -> tuple[int, dict[str, Any]]:
     hdrs = dict(headers or {})
     data = None
     if payload is not None:
@@ -441,8 +441,21 @@ def _http_json(
         hdrs.setdefault("Content-Type", "application/json")
     req = Request(url, data=data, headers=hdrs, method=method)
     with urlopen(req, timeout=timeout) as resp:
+        status = int(getattr(resp, "status", 200) or 200)
         raw = resp.read().decode("utf-8")
-        return json.loads(raw) if raw.strip().startswith("{") else {"raw": raw}
+        parsed = json.loads(raw) if raw.strip().startswith("{") else {"raw": raw}
+        return status, parsed
+
+
+def _http_json(
+    method: str,
+    url: str,
+    payload: dict[str, Any] | None = None,
+    headers: dict[str, str] | None = None,
+    timeout: int = 120,
+) -> dict[str, Any]:
+    _, parsed = _http_json_with_status(method, url, payload=payload, headers=headers, timeout=timeout)
+    return parsed
 
 
 def _jailed_list_cmd(workdir: str, target: str) -> str:
@@ -1817,7 +1830,7 @@ class CloudSandboxProvider:
                 )
                 if self._api_endpoint:
                     hdrs = {"Authorization": f"Bearer {self._api_token}"} if self._api_token else {}
-                    resp = _http_json("POST", f"{self._api_endpoint.rstrip('/')}/sandboxes/claims", {
+                    resp_status, resp = _http_json_with_status("POST", f"{self._api_endpoint.rstrip('/')}/sandboxes/claims", {
                         "claimName": claim, "namespace": resolved_namespace, "template": tpl, "warmPool": warm_pool,
                         "agentName": agent_name, "threadKey": thread_key,
                         "egress": profile_cfg.get("egress", "deny_all"),
@@ -1825,8 +1838,14 @@ class CloudSandboxProvider:
                     }, hdrs)
                     if existing is not None and str(existing.state or "").lower() in ("archived", "terminated"):
                         claim_created = True
-                    if claim_created:
-                        k8s_claim_created_by_call = True
+                    router_explicit_created: bool | None = None
+                    if isinstance(resp.get("created"), bool):
+                        router_explicit_created = bool(resp["created"])
+                    elif isinstance(resp.get("adopted"), bool):
+                        router_explicit_created = not bool(resp["adopted"])
+                    k8s_claim_created_by_call = router_explicit_created if router_explicit_created is not None else (resp_status == 201)
+                    if k8s_claim_created_by_call:
+                        claim_created = True
                         k8s_claim_name = claim
                         k8s_claim_namespace = resolved_namespace
                     resolved_sandbox = str(resp.get("sandboxName") or claim)
@@ -2089,17 +2108,25 @@ class CloudSandboxProvider:
         if self._api_endpoint:
             target_pod = pod_name or lease.metadata.get("sandboxName") or claim_name
             hdrs = {"Authorization": f"Bearer {self._api_token}"} if self._api_token else {}
+            ep = self._api_endpoint.rstrip("/")
+            exec_payload = {"command": export_cmd, "workdir": workdir, "timeoutSec": 60, "env": {}}
             try:
-                r = _http_json(
-                    "POST",
-                    f"{self._api_endpoint.rstrip('/')}/sandboxes/{quote(str(target_pod), safe='')}/exec",
-                    {"command": export_cmd, "workdir": workdir, "timeoutSec": 60, "env": {}},
-                    hdrs,
-                )
+                r = _http_json("POST", f"{ep}/sandboxes/{quote(str(target_pod), safe='')}/exec", exec_payload, hdrs)
             except HTTPError as err:
-                if err.code == 404:
-                    return None, True
-                raise
+                if err.code != 404:
+                    raise
+                # A 404 on cached pod exec does not prove the SandboxClaim is missing; confirm claim status separately.
+                try:
+                    claim_obj = _http_json("GET", f"{ep}/sandboxes/claims/{quote(claim_name, safe='')}", headers=hdrs)
+                except HTTPError as claim_err:
+                    if claim_err.code == 404:
+                        return None, True
+                    raise
+                resolved_pod = str(claim_obj.get("podName") or "").strip()
+                if resolved_pod and resolved_pod != str(target_pod):
+                    r = _http_json("POST", f"{ep}/sandboxes/{quote(resolved_pod, safe='')}/exec", exec_payload, hdrs)
+                else:
+                    raise
             if int(r.get("exitCode", 0)) != 0:
                 raise SandboxError("PROVIDER_ERROR", f"Export failed: {r.get('stderr', '')}")
             tar_bytes = base64.b64decode(str(r.get("stdout", "")).strip())
@@ -2163,138 +2190,158 @@ class CloudSandboxProvider:
             if is_turn_active is not None and is_turn_active(candidate.agent_name, candidate.thread_key):
                 continue
 
-            lock = self._get_sandbox_lock(candidate.agent_name, candidate.thread_key)
-            if not lock.acquire(blocking=False):
-                continue
+            lock_ctx = (
+                self._lease_store.lock_sandbox(candidate.agent_name, candidate.thread_key)
+                if hasattr(self._lease_store, "lock_sandbox")
+                else None
+            )
+            if lock_ctx is not None:
+                lock_ctx.__enter__()
             try:
-                if is_turn_active is not None and is_turn_active(candidate.agent_name, candidate.thread_key):
+                lock = self._get_sandbox_lock(candidate.agent_name, candidate.thread_key)
+                if not lock.acquire(blocking=False):
                     continue
+                try:
+                    if is_turn_active is not None and is_turn_active(candidate.agent_name, candidate.thread_key):
+                        continue
 
-                lease = self._lease_store.load(candidate.agent_name, candidate.thread_key)
-                if lease is None or lease.backend != self.backend_name or not self._is_live_claim_state(lease.state):
-                    continue
+                    lease = self._lease_store.load(candidate.agent_name, candidate.thread_key)
+                    if lease is None or lease.backend != self.backend_name or not self._is_live_claim_state(lease.state):
+                        continue
 
-                active_sbx = self._active.get((lease.agent_name, lease.thread_key))
-                stored_ts: float | None = None
-                last_iso = lease.last_active_utc or lease.created_at_utc
-                if last_iso:
-                    try:
-                        stored_ts = datetime.fromisoformat(last_iso.replace("Z", "+00:00")).timestamp()
-                    except ValueError:
-                        stored_ts = None
-                exec_ts = getattr(active_sbx, "_last_exec_ts", None) if active_sbx is not None else None
-                last_ts = exec_ts if (exec_ts is not None and (stored_ts is None or exec_ts > stored_ts)) else stored_ts
-                if last_ts is None or last_ts >= cutoff:
-                    continue
+                    is_k8s = self.backend_name == "k8s_agent_sandbox"
+                    active_sbx = self._active.get((lease.agent_name, lease.thread_key))
+                    if is_k8s and active_sbx is not None:
+                        lease_pod = str(lease.metadata.get("podName") or "").strip()
+                        active_pod = str(getattr(active_sbx, "_pod_name", "") or "").strip()
+                        if active_sbx.sandbox_id != lease.sandbox_id or (lease_pod and active_pod != lease_pod):
+                            stale = self._active.pop((lease.agent_name, lease.thread_key), None)
+                            if stale is not None:
+                                stale.revoke_hooks()
+                            active_sbx = None
 
-                is_k8s = self.backend_name == "k8s_agent_sandbox"
-                snapshotted = (
-                    (str(lease.state or "").lower() == "snapshotted" and bool(lease.workspace_archive_file_id))
-                    if is_k8s
-                    else False
-                )
-                latest_lease = lease
-                if snapshot_on_idle and not snapshotted:
-                    if is_k8s and self._file_store is not None:
+                    stored_ts: float | None = None
+                    last_iso = lease.last_active_utc or lease.created_at_utc
+                    if last_iso:
                         try:
-                            if active_sbx is not None:
-                                latest_lease = active_sbx.snapshot()
-                                snapshotted = bool(latest_lease.workspace_archive_file_id)
-                                if not snapshotted:
-                                    continue
-                            else:
-                                reaped_lease, claim_missing = self._snapshot_k8s_from_lease(lease)
-                                if claim_missing:
-                                    snapshotted = False
-                                else:
-                                    assert reaped_lease is not None
-                                    latest_lease = reaped_lease
+                            stored_ts = datetime.fromisoformat(last_iso.replace("Z", "+00:00")).timestamp()
+                        except ValueError:
+                            stored_ts = None
+                    exec_ts = getattr(active_sbx, "_last_exec_ts", None) if active_sbx is not None else None
+                    last_ts = exec_ts if (exec_ts is not None and (stored_ts is None or exec_ts > stored_ts)) else stored_ts
+                    if last_ts is None or last_ts >= cutoff:
+                        continue
+
+                    snapshotted = (
+                        (str(lease.state or "").lower() == "snapshotted" and bool(lease.workspace_archive_file_id))
+                        if is_k8s
+                        else False
+                    )
+                    latest_lease = lease
+                    if snapshot_on_idle and not snapshotted:
+                        if is_k8s and self._file_store is not None:
+                            try:
+                                if active_sbx is not None:
+                                    latest_lease = active_sbx.snapshot()
                                     snapshotted = bool(latest_lease.workspace_archive_file_id)
                                     if not snapshotted:
                                         continue
-                        except Exception as exc:
-                            self._record_audit(
-                                "lifecycle",
-                                lease.agent_name,
-                                lease.thread_key,
-                                f"Snapshot before idle reap failed for K8s sandbox '{lease.sandbox_id}'; retaining claim: {exc}",
-                            )
-                            continue
-                    elif not is_k8s:
-                        try:
-                            if active_sbx is not None:
-                                latest_lease = active_sbx.snapshot()
-                            else:
-                                resp = _http_json(
-                                    "POST",
-                                    f"{self._endpoint.rstrip('/')}/sandboxes/{quote(lease.sandbox_id, safe='')}/snapshot",
-                                    {},
-                                    self._headers(),
+                                else:
+                                    reaped_lease, claim_missing = self._snapshot_k8s_from_lease(lease)
+                                    if claim_missing:
+                                        snapshotted = False
+                                    else:
+                                        assert reaped_lease is not None
+                                        latest_lease = reaped_lease
+                                        snapshotted = bool(latest_lease.workspace_archive_file_id)
+                                        if not snapshotted:
+                                            continue
+                            except Exception as exc:
+                                self._record_audit(
+                                    "lifecycle",
+                                    lease.agent_name,
+                                    lease.thread_key,
+                                    f"Snapshot before idle reap failed for K8s sandbox '{lease.sandbox_id}'; retaining claim: {exc}",
                                 )
-                                snap_id = resp.get("snapshotId") or resp.get("id")
-                                if not isinstance(snap_id, str) or not snap_id.strip():
-                                    continue
-                                lease.snapshot_id = snap_id.strip()
-                                lease.state = "snapshotted"
-                                lease.last_active_utc = utc_now_iso()
-                                self._lease_store.save(lease)
-                                latest_lease = lease
-                            snapshotted = bool(latest_lease.snapshot_id)
-                            if not snapshotted:
                                 continue
-                        except Exception as exc:
-                            self._record_audit(
-                                "lifecycle",
-                                lease.agent_name,
-                                lease.thread_key,
-                                f"Snapshot before idle reap failed for {self.backend_name} sandbox '{lease.sandbox_id}'; retaining sandbox: {exc}",
-                            )
-                            continue
+                        elif not is_k8s:
+                            try:
+                                if active_sbx is not None:
+                                    latest_lease = active_sbx.snapshot()
+                                else:
+                                    resp = _http_json(
+                                        "POST",
+                                        f"{self._endpoint.rstrip('/')}/sandboxes/{quote(lease.sandbox_id, safe='')}/snapshot",
+                                        {},
+                                        self._headers(),
+                                    )
+                                    snap_id = resp.get("snapshotId") or resp.get("id")
+                                    if not isinstance(snap_id, str) or not snap_id.strip():
+                                        continue
+                                    lease.snapshot_id = snap_id.strip()
+                                    lease.state = "snapshotted"
+                                    lease.last_active_utc = utc_now_iso()
+                                    self._lease_store.save(lease)
+                                    latest_lease = lease
+                                snapshotted = bool(latest_lease.snapshot_id)
+                                if not snapshotted:
+                                    continue
+                            except Exception as exc:
+                                self._record_audit(
+                                    "lifecycle",
+                                    lease.agent_name,
+                                    lease.thread_key,
+                                    f"Snapshot before idle reap failed for {self.backend_name} sandbox '{lease.sandbox_id}'; retaining sandbox: {exc}",
+                                )
+                                continue
 
-                if is_k8s:
-                    claim_name = latest_lease.metadata.get("claimName") or latest_lease.sandbox_id.lower()
-                    if self._api_endpoint:
-                        hdrs = {"Authorization": f"Bearer {self._api_token}"} if self._api_token else {}
+                    if is_k8s:
+                        claim_name = latest_lease.metadata.get("claimName") or latest_lease.sandbox_id.lower()
+                        if self._api_endpoint:
+                            hdrs = {"Authorization": f"Bearer {self._api_token}"} if self._api_token else {}
+                            try:
+                                _http_json(
+                                    "DELETE",
+                                    f"{self._api_endpoint.rstrip('/')}/sandboxes/claims/{quote(claim_name, safe='')}?purge=false",
+                                    headers=hdrs,
+                                )
+                            except HTTPError as err:
+                                if err.code != 404:
+                                    raise
+                        else:
+                            k8s = self._get_or_create_k8s_client()
+                            ns = latest_lease.metadata.get("namespace") or self._resolve_k8s_namespace(k8s)
+                            k8s.delete_sandbox_claim(ns, self._k8s_api_version, claim_name)
+                    else:
                         try:
                             _http_json(
                                 "DELETE",
-                                f"{self._api_endpoint.rstrip('/')}/sandboxes/claims/{quote(claim_name, safe='')}?purge=false",
-                                headers=hdrs,
+                                f"{self._endpoint.rstrip('/')}/sandboxes/{quote(latest_lease.sandbox_id, safe='')}",
+                                headers=self._headers(),
                             )
                         except HTTPError as err:
                             if err.code != 404:
                                 raise
-                    else:
-                        k8s = self._get_or_create_k8s_client()
-                        ns = latest_lease.metadata.get("namespace") or self._resolve_k8s_namespace(k8s)
-                        k8s.delete_sandbox_claim(ns, self._k8s_api_version, claim_name)
-                else:
-                    try:
-                        _http_json(
-                            "DELETE",
-                            f"{self._endpoint.rstrip('/')}/sandboxes/{quote(latest_lease.sandbox_id, safe='')}",
-                            headers=self._headers(),
-                        )
-                    except HTTPError as err:
-                        if err.code != 404:
-                            raise
 
-                removed = self._active.pop((latest_lease.agent_name, latest_lease.thread_key), None)
-                if removed is not None:
-                    removed.revoke_hooks()
+                    removed = self._active.pop((latest_lease.agent_name, latest_lease.thread_key), None)
+                    if removed is not None:
+                        removed.revoke_hooks()
 
-                latest_lease.state = "archived" if snapshotted else "terminated"
-                latest_lease.last_active_utc = utc_now_iso()
-                self._lease_store.save(latest_lease)
-                self._record_audit(
-                    "lifecycle",
-                    latest_lease.agent_name,
-                    latest_lease.thread_key,
-                    f"Reaped idle {self.backend_name} sandbox '{latest_lease.sandbox_id}' (idle_ttl_sec={idle_ttl_sec}, snapshotted={snapshotted}).",
-                )
-                reaped += 1
+                    latest_lease.state = "archived" if snapshotted else "terminated"
+                    latest_lease.last_active_utc = utc_now_iso()
+                    self._lease_store.save(latest_lease)
+                    self._record_audit(
+                        "lifecycle",
+                        latest_lease.agent_name,
+                        latest_lease.thread_key,
+                        f"Reaped idle {self.backend_name} sandbox '{latest_lease.sandbox_id}' (idle_ttl_sec={idle_ttl_sec}, snapshotted={snapshotted}).",
+                    )
+                    reaped += 1
+                finally:
+                    lock.release()
             finally:
-                lock.release()
+                if lock_ctx is not None:
+                    lock_ctx.__exit__(None, None, None)
         return reaped
 
     def list_leases(self, agent_name: str | None = None) -> list[SandboxLeaseRef]:

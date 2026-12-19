@@ -426,6 +426,9 @@ class ThreadBackedSandboxLeaseStore:
         self._index_agent = f"{LEASE_INDEX_AGENT}:{scope}" if scope else LEASE_INDEX_AGENT
         self.backend_description = f"thread_backed ({threads.backend_description})"
 
+    def lock_sandbox(self, lock_agent: str, thread_key: str):
+        return self._threads.acquire_distributed_lock(lock_agent, thread_key)
+
     def load(self, agent_name: str, thread_key: str) -> SandboxLeaseRef | None:
         raw = self._threads.load(self._agent_prefix + agent_name, thread_key)
         if not raw:
