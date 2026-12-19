@@ -19,12 +19,6 @@ from .bindings import effective_tool_sandbox_scope, resolve_tool_sandbox_profile
 from .sandbox import get_caller_sandbox
 
 
-def _quote_windows_arg(arg: str) -> str:
-    if not arg:
-        return '""'
-    return '"' + arg.replace('"', '\\"') + '"'
-
-
 def _acquire_tool_sandbox(
     tool_name: str,
     cfg: dict[str, Any],
@@ -146,7 +140,7 @@ class McpToolDriver:
         self._bindings = bindings
         self._lock = threading.Lock()
         self._sandbox_sessions_lock = threading.Lock()
-        self._sandbox_sessions: dict[str, _SandboxMcpSession] = {}
+        self._sandbox_sessions: dict[tuple[str, str, str], _SandboxMcpSession] = {}
         self._proc: subprocess.Popen[str] | None = None
         self._next_id = 0
         self._initialized = False
@@ -184,24 +178,28 @@ class McpToolDriver:
                     "because it does not support persistent bidirectional stdio streams. "
                     "Use transport='http' or a streaming sandbox backend (docker, k8s_agent_sandbox, local_dir)."
                 )
-            session_key = f"{owner}::{key}::{sbx.sandbox_id}"
-            prefix = f"{owner}::{key}::"
+            session_key = (owner, key, sbx.sandbox_id)
+            to_dispose: list[_SandboxMcpSession] = []
             with self._sandbox_sessions_lock:
                 stale_keys = [
                     k for k, s in self._sandbox_sessions.items()
                     if k != session_key and (
-                        k.startswith(prefix)
+                        (k[0] == owner and k[1] == key)
                         or (s.proc is not None and s.proc.has_exited and not s.lock.locked())
                     )
                 ]
                 for sk in stale_keys:
                     removed = self._sandbox_sessions.pop(sk, None)
                     if removed is not None:
-                        removed.reset()
+                        to_dispose.append(removed)
                 session = self._sandbox_sessions.get(session_key)
                 if session is None:
                     session = _SandboxMcpSession()
                     self._sandbox_sessions[session_key] = session
+
+            for removed in to_dispose:
+                with removed.lock:
+                    removed.reset()
 
             timeout = max(5, int(self.cfg.get("timeout_sec") or 120))
             with session.lock:
@@ -265,7 +263,10 @@ class McpToolDriver:
             )
             if "error" in init_resp:
                 raise RuntimeError(f"MCP stdio server '{self.tool_name}' initialize error: {init_resp['error']}")
-            session.proc.write_line(json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}))
+            session.proc.write_line(
+                json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+                timeout_sec=float(timeout),
+            )
             session.initialized = True
         except Exception:
             session.reset()
@@ -274,7 +275,10 @@ class McpToolDriver:
     def _send_sandbox_req(self, session: _SandboxMcpSession, payload: dict[str, Any], expected_id: int, timeout: int) -> dict[str, Any]:
         assert session.proc is not None
         deadline = time.monotonic() + float(timeout)
-        session.proc.write_line(json.dumps(payload))
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError(f"Sandboxed MCP server for '{self.tool_name}' timed out after {timeout}s.")
+        session.proc.write_line(json.dumps(payload), timeout_sec=remaining)
         while True:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -488,16 +492,25 @@ class CliToolDriver:
                 self.tool_name, self.cfg, ctx, self._sandboxes, self._bindings
             )
             try:
-                use_win_quote = os.name == "nt" and str(getattr(sbx, "backend", "")).lower() == "local_dir"
-                quoted_cmd = " ".join(_quote_windows_arg(a) if use_win_quote else shlex.quote(a) for a in argv)
+                is_local_dir = str(getattr(sbx, "backend", "")).lower() == "local_dir"
+                quoted_cmd = " ".join(shlex.quote(a) for a in argv)
                 extra_env = {str(k): str(v) for k, v in (self.cfg.get("env") or {}).items()} or None
                 timeout = max(5, int(self.cfg.get("timeout_sec") or 120))
-                res = sbx.exec(
-                    quoted_cmd,
-                    working_directory=self.cfg.get("cwd"),
-                    timeout_sec=timeout,
-                    extra_env=extra_env,
-                )
+                if is_local_dir:
+                    res = sbx.exec(
+                        quoted_cmd,
+                        working_directory=self.cfg.get("cwd"),
+                        timeout_sec=timeout,
+                        extra_env=extra_env,
+                        argv=argv,
+                    )
+                else:
+                    res = sbx.exec(
+                        quoted_cmd,
+                        working_directory=self.cfg.get("cwd"),
+                        timeout_sec=timeout,
+                        extra_env=extra_env,
+                    )
                 if getattr(res, "timed_out", False):
                     raise TimeoutError(f"Sandboxed CLI tool '{self.tool_name}.{op_name}' timed out after {timeout}s.")
                 if int(getattr(res, "exit_code", 0)) != 0:

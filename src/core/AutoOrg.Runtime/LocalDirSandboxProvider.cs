@@ -147,7 +147,21 @@ public sealed class LocalDirSandboxProvider : IAgentSandboxProvider
             }
         }
 
-        var hooks = _ctx.AttachRuntimeHooks?.Invoke(profile, agentName, threadKey);
+        SandboxRuntimeHooks? hooks = null;
+        bool hooksMinted = false;
+        if (!created && !hydrated
+            && _active.TryGetValue(key, out var existingActive)
+            && existingActive.ActiveHooks is { } reusableHooks
+            && string.Equals(existingActive.CurrentLease.ProfileHash, profileHash, StringComparison.Ordinal)
+            && string.Equals(existingActive.SandboxId, existingLease?.SandboxId ?? sandboxId, StringComparison.Ordinal))
+        {
+            hooks = reusableHooks;
+        }
+        else
+        {
+            hooks = _ctx.AttachRuntimeHooks?.Invoke(profile, agentName, threadKey);
+            hooksMinted = hooks is not null;
+        }
         try
         {
             var lease = new SandboxLeaseRef(
@@ -171,7 +185,12 @@ public sealed class LocalDirSandboxProvider : IAgentSandboxProvider
             await _ctx.LeaseStore.SaveAsync(lease, ct).ConfigureAwait(false);
 
             var sbx = new LocalDirSandbox(this, _ctx, profile, workspaceDir, metaDir, readOnlyRelPaths, lease, hooks);
-            _active.AddOrUpdate(key, sbx, (_, prev) => { prev.RevokeHooks(); return sbx; });
+            _active.AddOrUpdate(key, sbx, (_, prev) =>
+            {
+                if (!ReferenceEquals(prev.ActiveHooks, hooks))
+                    prev.RevokeHooks();
+                return sbx;
+            });
             RecordAudit("lifecycle", agentName, threadKey,
                 created ? $"Created local_dir sandbox '{lease.SandboxId}' (profile={profile.Name})."
                         : hydrated ? $"Migrated & hydrated local_dir sandbox '{lease.SandboxId}' on node '{_ctx.HostNodeId}'."
@@ -182,7 +201,10 @@ public sealed class LocalDirSandboxProvider : IAgentSandboxProvider
         }
         catch
         {
-            try { hooks?.Revoke(); } catch { }
+            if (hooksMinted)
+            {
+                try { hooks?.Revoke(); } catch { }
+            }
             throw;
         }
     }
@@ -516,12 +538,21 @@ public sealed class LocalDirSandboxProvider : IAgentSandboxProvider
         IReadOnlyDictionary<string, string>? extraEnv,
         SandboxRuntimeHooks? hooks,
         CancellationToken ct,
-        string posixShellPath = "/bin/sh")
+        string posixShellPath = "/bin/sh",
+        IReadOnlyList<string>? argv = null)
     {
         var sw = Stopwatch.StartNew();
         string shellExecutable;
         ProcessStartInfo psi;
-        if (OperatingSystem.IsWindows())
+        bool directArgv = argv is { Count: > 0 };
+        if (directArgv)
+        {
+            shellExecutable = argv![0];
+            psi = new ProcessStartInfo(shellExecutable);
+            for (int i = 1; i < argv.Count; i++)
+                psi.ArgumentList.Add(argv[i]);
+        }
+        else if (OperatingSystem.IsWindows())
         {
             shellExecutable = "cmd.exe";
             psi = new ProcessStartInfo(shellExecutable) { ArgumentList = { "/c", command } };
@@ -591,7 +622,10 @@ public sealed class LocalDirSandboxProvider : IAgentSandboxProvider
         }
         catch (Exception ex) when (ex is Win32Exception or FileNotFoundException)
         {
-            throw new SandboxException(SandboxErrorCode.ProviderError, BuildMissingShellMessage(shellExecutable), ex);
+            throw new SandboxException(
+                SandboxErrorCode.ProviderError,
+                directArgv ? $"Failed to start local sandbox command '{shellExecutable}': {ex.Message}" : BuildMissingShellMessage(shellExecutable),
+                ex);
         }
         using var proc = startedProc ?? throw new SandboxException(SandboxErrorCode.ProviderError, "Failed to start local sandbox command.");
         var stdoutTask = proc.StandardOutput.ReadToEndAsync(ct);
@@ -666,6 +700,8 @@ public sealed class LocalDirSandboxProvider : IAgentSandboxProvider
         public string Workdir => _workspaceDir;
         public SandboxLeaseRef CurrentLease => _lease;
 
+        internal SandboxRuntimeHooks? ActiveHooks => Volatile.Read(ref _hooks);
+
         internal void RevokeHooks()
         {
             var h = Interlocked.Exchange(ref _hooks, null);
@@ -709,7 +745,7 @@ public sealed class LocalDirSandboxProvider : IAgentSandboxProvider
             if (!Directory.Exists(wd))
                 throw new SandboxException(SandboxErrorCode.NotFound, $"Working directory '{request.WorkingDirectory}' not found.");
 
-            var res = await RunLocalCommandAsync(request.Command, _workspaceDir, wd, _profile, request.TimeoutSeconds, request.ExtraEnv, _hooks, ct, _provider.PosixShellPath).ConfigureAwait(false);
+            var res = await RunLocalCommandAsync(request.Command, _workspaceDir, wd, _profile, request.TimeoutSeconds, request.ExtraEnv, _hooks, ct, _provider.PosixShellPath, request.Argv).ConfigureAwait(false);
             _provider.RecordAudit("exec", AgentName, ThreadKey,
                 $"exec exit={res.ExitCode} ({res.DurationMs}ms): {Truncate(request.Command, 120)}",
                 new Dictionary<string, string> { ["exitCode"] = res.ExitCode.ToString(), ["durationMs"] = res.DurationMs.ToString() });
@@ -826,8 +862,14 @@ public sealed class LocalDirSandboxProvider : IAgentSandboxProvider
                 }
             }
 
-            public Task WriteLineAsync(string line, CancellationToken ct = default)
-                => _stdin.WriteLineAsync(line.AsMemory(), ct);
+            public async Task WriteLineAsync(string line, CancellationToken ct = default)
+            {
+                using var cancelReg = ct.Register(() =>
+                {
+                    try { if (!_proc.HasExited) _proc.Kill(entireProcessTree: true); } catch { }
+                });
+                await _stdin.WriteLineAsync(line.AsMemory(), ct).ConfigureAwait(false);
+            }
 
             public async Task<string?> ReadLineAsync(CancellationToken ct = default)
                 => await _stdout.ReadLineAsync(ct).ConfigureAwait(false);

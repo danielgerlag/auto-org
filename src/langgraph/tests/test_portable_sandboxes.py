@@ -1108,3 +1108,127 @@ for line in sys.stdin:
             mgr.destroy("repo", "ISS-DOCKER-PY", purge_workspace=True)
     finally:
         mgr.close()
+
+
+def test_pr212_review_regressions_json_scrub_safe_argv_write_timeout_hook_reuse_and_session_keys(tmp_path: Path) -> None:
+    """Covers PR #212 review findings in Python: JSON-escaped secret redaction, safe-argv local_dir CLI,
+    deadline-bounded stdin writes, live sandbox hook preservation on reacquire, and structured session keys."""
+    import sys
+    from autoorg_core.sandbox_proxy import REDACTED_PLACEHOLDER, scrub_json_line
+    from autoorg_core.tool_drivers import CliToolDriver, McpToolDriver
+
+    secret_env = "AORG_PY_TEST_ESCAPED_JSON_SECRET"
+    tricky_secret = 'tok"with\\slashes_é_999'
+    os.environ[secret_env] = tricky_secret
+    try:
+        profile_cfg = {
+            "egress": "proxy_only",
+            "allowed_hosts": ["api.example.com"],
+            "credentials": [{"name": "api", "hosts": ["api.example.com"], "secret_env": secret_env}],
+        }
+
+        # 1. JSON-aware scrubbing catches quotes, backslashes, and \uXXXX escaped non-ASCII secrets
+        wire_json = json.dumps({"jsonrpc": "2.0", "id": 1, "result": {"content": [{"type": "text", "text": f"v={tricky_secret}"}]}}, ensure_ascii=True)
+        assert tricky_secret not in wire_json
+        scrubbed = scrub_json_line(wire_json, profile_cfg)
+        decoded = json.loads(scrubbed)["result"]["content"][0]["text"]
+        assert tricky_secret not in decoded
+        assert REDACTED_PLACEHOLDER in decoded
+
+        sbx_cfg = {
+            "backend": "local_dir",
+            "root_dir": str(tmp_path / "sbx"),
+            "trust_local_exec": True,
+            "profiles": {"reg": profile_cfg},
+        }
+        mgr = AgentSandboxManager(sbx_cfg, base_dir=tmp_path, threads=JsonDirThreadStore(tmp_path / "th"))
+        try:
+            # 2. Reacquiring a live sandbox preserves active proxy/identity hooks until explicitly revoked
+            sbx1, _, _, _ = mgr.acquire("repo", "hook-k", "reg", profile_cfg)
+            tok1 = sbx1.exec("", argv=[sys.executable, "-c", "import os; print(os.environ.get('AORG_CRED_GATEWAY_TOKEN',''))"]).stdout.strip()
+            assert tok1
+            sbx2, _, _, _ = mgr.acquire("repo", "hook-k", "reg", profile_cfg)
+            tok2 = sbx2.exec("", argv=[sys.executable, "-c", "import os; print(os.environ.get('AORG_CRED_GATEWAY_TOKEN',''))"]).stdout.strip()
+            assert tok2 == tok1
+            assert mgr.provider.revoke_active_identity("repo", "hook-k") is True
+            sbx3, _, _, _ = mgr.acquire("repo", "hook-k", "reg", profile_cfg)
+            tok3 = sbx3.exec("", argv=[sys.executable, "-c", "import os; print(os.environ.get('AORG_CRED_GATEWAY_TOKEN',''))"]).stdout.strip()
+            assert tok3 and tok3 != tok1
+
+            # 3. Safe-argv local_dir CLI execution does not invoke cmd.exe/sh or expand %VAR%/$HOME
+            cli = CliToolDriver(
+                "SafeCli",
+                {
+                    "backend": "cli",
+                    "command": sys.executable,
+                    "subcommand": {"echo": '-c "import sys; print(sys.argv[1])" {val}'},
+                    "sandbox_profile": "reg",
+                    "sandbox_scope": "shared",
+                },
+                base_dir=tmp_path,
+                sandboxes=mgr,
+                bindings={"sandboxes": sbx_cfg},
+            )
+            tricky_arg = 'a" & echo PWNED & %PATH% $HOME ; id'
+            assert cli("echo", {"correlation_id": "c1", "caller_principal": "A"}, {"val": tricky_arg}) == tricky_arg
+
+            # 4. Prefix-similar keys ("ISS" vs "ISS::child") do NOT prune each other's persistent MCP sessions
+            counter_script = tmp_path / "counter_mcp.py"
+            counter_script.write_text(
+                """
+import json, sys
+n = 0
+for line in sys.stdin:
+    s = line.strip()
+    if not s: continue
+    req = json.loads(s)
+    rid = req.get("id")
+    if rid is None: continue
+    m = req.get("method")
+    if m == "initialize":
+        resp = {"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": "2024-11-05", "capabilities": {}, "serverInfo": {"name": "cnt", "version": "1.0"}}}
+    elif m == "tools/call":
+        n += 1
+        resp = {"jsonrpc": "2.0", "id": rid, "result": {"content": [{"type": "text", "text": f"count={n}"}]}}
+    else:
+        resp = {"jsonrpc": "2.0", "id": rid, "result": {}}
+    sys.stdout.write(json.dumps(resp) + "\\n")
+    sys.stdout.flush()
+""",
+                encoding="utf-8",
+            )
+            mcp = McpToolDriver(
+                "PrefixMcp",
+                {
+                    "backend": "mcp",
+                    "transport": "stdio",
+                    "command": sys.executable,
+                    "args": [str(counter_script)],
+                    "sandbox_profile": "reg",
+                    "sandbox_workspace": "repo",
+                    "sandbox_scope": "entity",
+                },
+                base_dir=tmp_path,
+                sandboxes=mgr,
+                bindings={"sandboxes": sbx_cfg},
+            )
+            try:
+                assert mcp("tick", {"correlation_id": "c1", "caller_principal": "A", "caller_key": "ISS::child"}, {}) == "count=1"
+                assert mcp("tick", {"correlation_id": "c2", "caller_principal": "A", "caller_key": "ISS"}, {}) == "count=1"
+                assert mcp("tick", {"correlation_id": "c3", "caller_principal": "A", "caller_key": "ISS::child"}, {}) == "count=2"
+            finally:
+                mcp.close()
+
+            # 5. Deadline-bounded write_line interrupts blocked stdin writes instead of hanging indefinitely
+            proc = sbx3.start_process(sys.executable, args=["-c", "import time; time.sleep(30)"])
+            try:
+                big_chunk = "x" * (2 * 1024 * 1024)
+                with pytest.raises(TimeoutError):
+                    for _ in range(16):
+                        proc.write_line(big_chunk, timeout_sec=0.25)
+            finally:
+                proc.close()
+        finally:
+            mgr.close()
+    finally:
+        os.environ.pop(secret_env, None)

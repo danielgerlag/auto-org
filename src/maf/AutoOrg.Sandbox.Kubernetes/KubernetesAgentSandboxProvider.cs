@@ -183,8 +183,8 @@ public sealed class KubernetesAgentSandboxProvider : IAgentSandboxProvider
 
     public async Task<SandboxAcquireResult> AcquireAsync(string agentName, string threadKey, SandboxProfileEntry profile, CancellationToken ct = default)
     {
-        // Fabric turns already hold the distributed thread lock before marking the sandbox active.
-        await using var ownership = _ctx.IsTurnActive?.Invoke(agentName, threadKey) == true
+        // Only skip LockSandboxAsync when the current async flow actually holds this workspace's distributed lock.
+        await using var ownership = _ctx.IsOwnershipLockHeld?.Invoke(agentName, threadKey) == true
             ? NoopAsyncDisposable.Instance
             : await LockSandboxAsync(agentName, threadKey, ct).ConfigureAwait(false);
         var gate = _sandboxLocks.GetOrAdd($"{agentName}::{threadKey}", _ => new SemaphoreSlim(1, 1));
@@ -288,7 +288,23 @@ public sealed class KubernetesAgentSandboxProvider : IAgentSandboxProvider
             migrations++;
 
         var readOnlySet = CloudSandboxHelpers.LoadReadOnlyPaths(existing);
-        var hooks = _ctx.AttachRuntimeHooks?.Invoke(profile, agentName, threadKey);
+        var profileHash = SandboxConventions.ComputeProfileHash(profile, _ctx.BaseDirectory);
+        var activeKey = $"{agentName}::{threadKey}";
+        SandboxRuntimeHooks? hooks = null;
+        bool hooksMinted = false;
+        if (!created && !claimCreated
+            && _active.TryGetValue(activeKey, out var existingActive)
+            && existingActive.ActiveHooks is { } reusableHooks
+            && string.Equals(existingActive.CurrentLease.ProfileHash, profileHash, StringComparison.Ordinal)
+            && string.Equals(existingActive.SandboxId, sandboxId, StringComparison.Ordinal))
+        {
+            hooks = reusableHooks;
+        }
+        else
+        {
+            hooks = _ctx.AttachRuntimeHooks?.Invoke(profile, agentName, threadKey);
+            hooksMinted = hooks is not null;
+        }
         try
         {
             var meta = new Dictionary<string, string>
@@ -305,7 +321,7 @@ public sealed class KubernetesAgentSandboxProvider : IAgentSandboxProvider
                 AgentName: agentName,
                 ThreadKey: threadKey,
                 ProfileName: profile.Name,
-                ProfileHash: SandboxConventions.ComputeProfileHash(profile, _ctx.BaseDirectory),
+                ProfileHash: profileHash,
                 Backend: BackendName,
                 SandboxId: sandboxId,
                 HostNode: _ctx.HostNodeId,
@@ -368,13 +384,21 @@ public sealed class KubernetesAgentSandboxProvider : IAgentSandboxProvider
             }
 
             await _ctx.LeaseStore.SaveAsync(lease, ct).ConfigureAwait(false);
-            _active.AddOrUpdate($"{agentName}::{threadKey}", sbx, (_, prev) => { prev.RevokeHooks(); return sbx; });
+            _active.AddOrUpdate(activeKey, sbx, (_, prev) =>
+            {
+                if (!ReferenceEquals(prev.ActiveHooks, hooks))
+                    prev.RevokeHooks();
+                return sbx;
+            });
             RecordAudit("lifecycle", agentName, threadKey, $"Acquired K8s Agent Sandbox claim '{claimName}' -> pod '{resolvedPodName}' in ns '{resolvedNamespace}' (hydrated={hydrated}).");
             return new SandboxAcquireResult(sbx, lease, created, hydrated);
         }
         catch
         {
-            try { hooks?.Revoke(); } catch { }
+            if (hooksMinted)
+            {
+                try { hooks?.Revoke(); } catch { }
+            }
             throw;
         }
     }
@@ -950,6 +974,8 @@ public sealed class KubernetesAgentSandboxProvider : IAgentSandboxProvider
         internal void ResetLastExecUtc() => _lastExecUtc = null;
         internal void UpdateLease(SandboxLeaseRef updated) => _lease = updated;
 
+        internal SandboxRuntimeHooks? ActiveHooks => Volatile.Read(ref _hooks);
+
         internal void RevokeHooks() { var h = Interlocked.Exchange(ref _hooks, null); try { h?.Revoke(); } catch { } }
 
         public async Task<SandboxExecResult> ExecAsync(SandboxExecRequest request, CancellationToken ct = default)
@@ -1117,6 +1143,7 @@ public sealed class KubernetesAgentSandboxProvider : IAgentSandboxProvider
                 await _writeGate.WaitAsync(ct).ConfigureAwait(false);
                 try
                 {
+                    using var cancelReg = ct.Register(() => { _ = KillAsync(); });
                     await _inStream.WriteAsync(bytes, 0, bytes.Length, ct).ConfigureAwait(false);
                     await _inStream.FlushAsync(ct).ConfigureAwait(false);
                 }

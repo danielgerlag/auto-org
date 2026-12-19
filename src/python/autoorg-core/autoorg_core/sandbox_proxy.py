@@ -1250,6 +1250,84 @@ def scrub_credential_secrets(text: str, profile_cfg: dict[str, Any] | None) -> s
     return out
 
 
+def _collect_credential_secrets(profile_cfg: dict[str, Any] | None) -> list[str]:
+    if not isinstance(profile_cfg, dict):
+        return []
+    creds = profile_cfg.get("credentials") or []
+    if not creds:
+        return []
+    secrets_set: set[str] = set()
+    for rule in creds:
+        if not isinstance(rule, dict):
+            continue
+        secret = _resolve_secret(rule)
+        if not secret or len(secret) < 4:
+            continue
+        secrets_set.add(secret)
+        raw_scheme = rule.get("scheme")
+        scheme = "Bearer" if raw_scheme is None else str(raw_scheme).strip()
+        if scheme.lower().startswith("basic:"):
+            user = scheme[6:]
+            encoded = base64.b64encode(f"{user}:{secret}".encode("utf-8")).decode("ascii")
+            if len(encoded) >= 4:
+                secrets_set.add(encoded)
+    return sorted(secrets_set, key=len, reverse=True)
+
+
+def _scrub_with_secrets(text: str, secrets: list[str]) -> str:
+    out = text
+    for s in secrets:
+        out = out.replace(s, REDACTED_PLACEHOLDER)
+    return out
+
+
+def _scrub_json_obj(obj: Any, secrets: list[str]) -> tuple[Any, bool]:
+    if isinstance(obj, str):
+        scrubbed = _scrub_with_secrets(obj, secrets)
+        return scrubbed, scrubbed != obj
+    if isinstance(obj, list):
+        changed = False
+        out_list = []
+        for item in obj:
+            new_item, item_changed = _scrub_json_obj(item, secrets)
+            changed = changed or item_changed
+            out_list.append(new_item)
+        return out_list, changed
+    if isinstance(obj, dict):
+        changed = False
+        out_dict = {}
+        for k, v in obj.items():
+            new_k = _scrub_with_secrets(k, secrets) if isinstance(k, str) else k
+            if new_k != k:
+                changed = True
+            new_v, v_changed = _scrub_json_obj(v, secrets)
+            changed = changed or v_changed
+            out_dict[new_k] = new_v
+        return out_dict, changed
+    return obj, False
+
+
+def scrub_json_line(line: str, profile_cfg: dict[str, Any] | None) -> str:
+    """Scrub secrets from a streaming line that may contain serialized JSON (such as JSON-RPC 2.0 MCP frames).
+    Decodes JSON string values before redacting so escaped quotes, backslashes, or \\uXXXX sequences cannot bypass scrubbing."""
+    if not line or not isinstance(profile_cfg, dict):
+        return line
+    secrets = _collect_credential_secrets(profile_cfg)
+    if not secrets:
+        return line
+    stripped = line.lstrip()
+    if stripped.startswith("{") or stripped.startswith("["):
+        try:
+            parsed = json.loads(line)
+            scrubbed_obj, changed = _scrub_json_obj(parsed, secrets)
+            if changed:
+                return json.dumps(scrubbed_obj, ensure_ascii=False)
+            return line
+        except Exception:
+            pass
+    return _scrub_with_secrets(line, secrets)
+
+
 def _derive_signing_key(signing_secret: str) -> bytes:
     return hashlib.sha256(f"aorg-sandbox-proxy-lease-v1:{signing_secret}".encode("utf-8")).digest()
 

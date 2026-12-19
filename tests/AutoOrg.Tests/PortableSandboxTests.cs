@@ -1901,6 +1901,127 @@ public sealed class PortableSandboxTests
         }
     }
 
+    [Fact]
+    public async Task SandboxedTools_Pr212ReviewRegressions_JsonSecretScrubSafeArgvHookReuseLockOwnershipAndSessionKeys()
+    {
+        var pythonExe = OperatingSystem.IsWindows() ? "python" : "python3";
+        var tmp = Path.Combine(Path.GetTempPath(), $"aorg-pr212-reg-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tmp);
+        const string secretEnv = "AORG_TEST_ESCAPED_JSON_SECRET";
+        // Secret with quotes and backslashes that JSON escapes as \" and \\ on the wire.
+        const string trickySecret = "tok\"with\\slashes_999";
+        Environment.SetEnvironmentVariable(secretEnv, trickySecret);
+        try
+        {
+            // 1. JSON-aware scrubbing catches secrets with quotes/backslashes inside JSON-RPC frames
+            var profile = new SandboxProfileEntry(
+                Name: "reg",
+                Egress: "proxy_only",
+                AllowedHosts: ["api.example.com"],
+                Credentials: [new SandboxCredentialRuleEntry("api", ["api.example.com"], "Authorization", "Bearer", secretEnv)]);
+            var rawJson = JsonSerializer.Serialize(new
+            {
+                jsonrpc = "2.0",
+                id = 1,
+                result = new { content = new[] { new { type = "text", text = $"echo={trickySecret}" } } }
+            });
+            Assert.DoesNotContain(trickySecret, rawJson, StringComparison.Ordinal); // proves literal Scrub would miss it!
+            var scrubbedJson = SandboxSecretScrubber.ScrubJsonLine(rawJson, profile);
+            using (var doc = JsonDocument.Parse(scrubbedJson))
+            {
+                var decodedText = doc.RootElement.GetProperty("result").GetProperty("content")[0].GetProperty("text").GetString()!;
+                Assert.DoesNotContain(trickySecret, decodedText, StringComparison.Ordinal);
+                Assert.Contains(SandboxSecretScrubber.RedactedPlaceholder, decodedText);
+            }
+
+            var sbxBinding = new SandboxBindingEntry(
+                Backend: "local_dir",
+                RootDir: Path.Combine(tmp, "sbx"),
+                Profiles: new Dictionary<string, SandboxProfileEntry> { ["reg"] = profile },
+                Options: new Dictionary<string, string> { ["trust_local_exec"] = "true" });
+            await using var mgr = AgentSandboxManager.TryCreate(sbxBinding, tmp, new InMemoryAgentThreadStore(), null)!;
+
+            // 2. BeginTurn alone does NOT claim distributed lock ownership; WithWorkspaceLockAsync does
+            mgr.BeginTurn("repo", "lock-k");
+            Assert.True(mgr.IsTurnActive("repo", "lock-k"));
+            Assert.False(mgr.IsOwnershipLockHeld("repo", "lock-k"));
+            var heldInside = await mgr.WithWorkspaceLockAsync("repo", "lock-k", () =>
+                Task.FromResult(mgr.IsOwnershipLockHeld("repo", "lock-k")));
+            Assert.True(heldInside);
+            Assert.False(mgr.IsOwnershipLockHeld("repo", "lock-k"));
+            mgr.EndTurn("repo", "lock-k");
+
+            // 3. Reacquiring a live sandbox preserves active proxy/identity hooks instead of revoking them
+            var acq1 = await mgr.AcquireAsync("repo", "hook-k", profile);
+            var tok1 = (await acq1.Sandbox.ExecAsync(new SandboxExecRequest(
+                Command: "", Argv: [pythonExe, "-c", "import os; print(os.environ.get('AORG_CRED_GATEWAY_TOKEN',''))"]))).Stdout.Trim();
+            Assert.False(string.IsNullOrEmpty(tok1));
+            var acq2 = await mgr.AcquireAsync("repo", "hook-k", profile);
+            var tok2 = (await acq2.Sandbox.ExecAsync(new SandboxExecRequest(
+                Command: "", Argv: [pythonExe, "-c", "import os; print(os.environ.get('AORG_CRED_GATEWAY_TOKEN',''))"]))).Stdout.Trim();
+            Assert.Equal(tok1, tok2);
+            Assert.True(mgr.Provider.RevokeActiveIdentity("repo", "hook-k"));
+            var acq3 = await mgr.AcquireAsync("repo", "hook-k", profile);
+            var tok3 = (await acq3.Sandbox.ExecAsync(new SandboxExecRequest(
+                Command: "", Argv: [pythonExe, "-c", "import os; print(os.environ.get('AORG_CRED_GATEWAY_TOKEN',''))"]))).Stdout.Trim();
+            Assert.False(string.IsNullOrEmpty(tok3));
+            Assert.NotEqual(tok1, tok3);
+
+            // 4. Safe-argv local_dir CLI execution never interprets shell metacharacters or %VAR%
+            var cliBinding = new ToolBindingEntry(
+                Backend: "cli",
+                Command: pythonExe,
+                Subcommands: new Dictionary<string, string> { ["echo"] = "-c \"import sys; print(sys.argv[1])\" {val}" },
+                SandboxProfile: "reg",
+                SandboxScope: "shared");
+            var cli = new CliToolAdapter("SafeCli", cliBinding, tmp, mgr);
+            var trickyArg = "a\" & echo PWNED & %PATH% $HOME ; id";
+            var cliOut = (await cli.InvokeAsync("echo", new OrgCallContext("c1", "Actor"), new Dictionary<string, object?> { ["val"] = trickyArg }))?.ToString();
+            Assert.Equal(trickyArg, cliOut);
+
+            // 5. Prefix-similar keys ("ISS" vs "ISS::child") do NOT prune each other's persistent MCP sessions
+            var counterScript = Path.Combine(tmp, "counter_mcp.py");
+            await File.WriteAllTextAsync(counterScript, """
+                import json, sys
+                n = 0
+                for line in sys.stdin:
+                    s = line.strip()
+                    if not s: continue
+                    req = json.loads(s)
+                    rid = req.get("id")
+                    if rid is None: continue
+                    m = req.get("method")
+                    if m == "initialize":
+                        resp = {"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": "2024-11-05", "capabilities": {}, "serverInfo": {"name": "cnt", "version": "1.0"}}}
+                    elif m == "tools/call":
+                        n += 1
+                        resp = {"jsonrpc": "2.0", "id": rid, "result": {"content": [{"type": "text", "text": f"count={n}"}]}}
+                    else:
+                        resp = {"jsonrpc": "2.0", "id": rid, "result": {}}
+                    sys.stdout.write(json.dumps(resp) + "\n")
+                    sys.stdout.flush()
+                """);
+            var mcpBinding = new ToolBindingEntry(
+                Backend: "mcp",
+                Transport: "stdio",
+                Command: pythonExe,
+                Args: [counterScript],
+                SandboxProfile: "reg",
+                SandboxWorkspace: "repo",
+                SandboxScope: "entity");
+            using var mcp = new McpToolAdapter("PrefixMcp", mcpBinding, tmp, mgr);
+            Assert.Equal("count=1", (await mcp.InvokeAsync("tick", new OrgCallContext("c1", "A", CallerKey: "ISS::child"), new Dictionary<string, object?>()))?.ToString());
+            Assert.Equal("count=1", (await mcp.InvokeAsync("tick", new OrgCallContext("c2", "A", CallerKey: "ISS"), new Dictionary<string, object?>()))?.ToString());
+            // ISS::child must still be warm at count=2 (was NOT pruned by "ISS"!)
+            Assert.Equal("count=2", (await mcp.InvokeAsync("tick", new OrgCallContext("c3", "A", CallerKey: "ISS::child"), new Dictionary<string, object?>()))?.ToString());
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable(secretEnv, null);
+            ForceDeleteDir(tmp);
+        }
+    }
+
     private sealed class FakeNonInteractiveSandbox : IAgentSandbox
     {
         public string AgentName => "Coder";

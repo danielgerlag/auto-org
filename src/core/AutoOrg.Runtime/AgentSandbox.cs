@@ -47,7 +47,8 @@ public sealed record SandboxExecRequest(
     string Command,
     string? WorkingDirectory = null,
     int TimeoutSeconds = 60,
-    IReadOnlyDictionary<string, string>? ExtraEnv = null);
+    IReadOnlyDictionary<string, string>? ExtraEnv = null,
+    IReadOnlyList<string>? Argv = null);
 
 public sealed record SandboxProcessRequest(
     string Command,
@@ -183,6 +184,7 @@ public sealed record SandboxProviderContext(
     string? OrgScope = null)
 {
     internal Func<string, string, bool>? IsTurnActive { get; init; }
+    internal Func<string, string, bool>? IsOwnershipLockHeld { get; init; }
     internal Func<string, string>? ResolveTurnLockAgent { get; init; }
 }
 

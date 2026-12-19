@@ -2599,6 +2599,8 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
         IAgentSandbox? boundSandbox = null;
         string? activeSandboxOwner = null;
         string? activeSandboxKey = null;
+        IAsyncDisposable? explicitWorkspaceLock = null;
+        IDisposable? ownedSandboxLockScope = null;
         ActiveCallerSandbox? activeCallerSandbox = null;
 
         var aiTools = BuildAgentCapabilityTools(
@@ -2809,6 +2811,11 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
                 // When sharing a named sandbox_workspace, key by threadKey ?? corrId so actors and sibling agents resolve the same lease;
                 // otherwise keep per-envelope isolation for stateless agents so concurrent envelopes in one correlation never race.
                 var sbxKey = threadKey ?? (hasExplicitWorkspace ? corrId : (!string.IsNullOrEmpty(inboundEnvelopeId) ? inboundEnvelopeId : corrId));
+                bool holdsMatchingDistLock = !hasExplicitWorkspace
+                    || (threadKey is not null && string.Equals(sbxOwner, agent.Name, StringComparison.Ordinal));
+                if (!holdsMatchingDistLock)
+                    explicitWorkspaceLock = await Sandboxes.AcquireDistributedLockAsync(sbxOwner, sbxKey, ct).ConfigureAwait(false);
+                ownedSandboxLockScope = Sandboxes.MarkOwnershipLockHeld(sbxOwner, sbxKey);
                 activeSandboxOwner = sbxOwner;
                 activeSandboxKey = sbxKey;
                 Sandboxes.BeginTurn(sbxOwner, sbxKey);
@@ -2973,6 +2980,11 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
         {
             if (activeSandboxOwner is not null && activeSandboxKey is not null && Sandboxes is not null)
                 Sandboxes.EndTurn(activeSandboxOwner, activeSandboxKey);
+            ownedSandboxLockScope?.Dispose();
+            if (explicitWorkspaceLock is not null)
+            {
+                try { await explicitWorkspaceLock.DisposeAsync().ConfigureAwait(false); } catch { }
+            }
             if (mafAgent is IAsyncDisposable asyncDisposableAgent)
             {
                 try { await asyncDisposableAgent.DisposeAsync().ConfigureAwait(false); } catch { }

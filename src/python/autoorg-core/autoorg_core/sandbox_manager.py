@@ -35,6 +35,7 @@ from .sandbox_proxy import (
     parse_proxy_tls_intercept_mode,
     populate_proxy_ca_env,
     scrub_credential_secrets,
+    scrub_json_line,
     write_host_ca_bundle_files,
 )
 from .thread_store import ThreadStore
@@ -49,14 +50,14 @@ class _SecretScrubbingProcess:
     def has_exited(self) -> bool:
         return bool(self._inner.has_exited)
 
-    def write_line(self, line: str) -> None:
-        self._inner.write_line(line)
+    def write_line(self, line: str, timeout_sec: float | None = None) -> None:
+        self._inner.write_line(line, timeout_sec=timeout_sec)
 
     def read_line(self, timeout_sec: float | None = None) -> str | None:
         line = self._inner.read_line(timeout_sec=timeout_sec)
         if line is None:
             return None
-        return scrub_credential_secrets(line, self._profile_cfg)
+        return scrub_json_line(line, self._profile_cfg)
 
     def kill(self) -> None:
         self._inner.kill()
@@ -84,12 +85,20 @@ class _SecretScrubbingSandbox:
             return extra_env
         return {k: v for k, v in extra_env.items() if k not in secret_keys}
 
-    def exec(self, command: str, working_directory: str | None = None, timeout_sec: int = 60, extra_env: dict[str, str] | None = None) -> Any:
+    def exec(
+        self,
+        command: str,
+        working_directory: str | None = None,
+        timeout_sec: int = 60,
+        extra_env: dict[str, str] | None = None,
+        **kwargs: Any,
+    ) -> Any:
         res = self._inner.exec(
             command,
             working_directory=working_directory,
             timeout_sec=timeout_sec,
             extra_env=self._strip_secret_env(extra_env),
+            **kwargs,
         )
         stdout = scrub_credential_secrets(getattr(res, "stdout", ""), self._profile_cfg)
         stderr = scrub_credential_secrets(getattr(res, "stderr", ""), self._profile_cfg)

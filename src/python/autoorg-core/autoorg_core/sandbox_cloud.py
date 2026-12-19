@@ -910,7 +910,7 @@ class _K8sSandboxProcess:
         self._resp = resp
         self._api_client = api_client
         self._lines: queue.Queue[str | None] = queue.Queue()
-        self._outgoing: queue.Queue[str | None] = queue.Queue()
+        self._outgoing: queue.Queue[tuple[str, threading.Event, list[BaseException]] | None] = queue.Queue()
         self._exited = False
         self._io_thread = threading.Thread(target=self._io_loop, daemon=True)
         self._io_thread.start()
@@ -921,13 +921,19 @@ class _K8sSandboxProcess:
             while not self._exited and self._resp.is_open():
                 while True:
                     try:
-                        out_line = self._outgoing.get_nowait()
+                        item = self._outgoing.get_nowait()
                     except queue.Empty:
                         break
-                    if out_line is None:
+                    if item is None:
                         self._exited = True
                         break
-                    self._resp.write_stdin(out_line)
+                    out_line, done, err_box = item
+                    try:
+                        self._resp.write_stdin(out_line)
+                    except BaseException as exc:  # noqa: BLE001
+                        err_box.append(exc)
+                    finally:
+                        done.set()
                 if self._exited:
                     break
                 self._resp.update(timeout=0.05)
@@ -944,6 +950,15 @@ class _K8sSandboxProcess:
             pass
         finally:
             self._exited = True
+            while True:
+                try:
+                    pending = self._outgoing.get_nowait()
+                except queue.Empty:
+                    break
+                if pending is not None:
+                    _, done, err_box = pending
+                    err_box.append(RuntimeError("Kubernetes sandbox process has already exited."))
+                    done.set()
             self._lines.put(None)
             try:
                 self._resp.close()
@@ -958,10 +973,17 @@ class _K8sSandboxProcess:
     def has_exited(self) -> bool:
         return self._exited or not self._io_thread.is_alive()
 
-    def write_line(self, line: str) -> None:
+    def write_line(self, line: str, timeout_sec: float | None = None) -> None:
         if self.has_exited:
             raise RuntimeError("Kubernetes sandbox process has already exited.")
-        self._outgoing.put(line + "\n")
+        done = threading.Event()
+        err_box: list[BaseException] = []
+        self._outgoing.put((line + "\n", done, err_box))
+        if not done.wait(timeout=timeout_sec):
+            self.kill()
+            raise TimeoutError(f"Timed out writing to Kubernetes sandbox process stdin after {timeout_sec}s.")
+        if err_box:
+            raise err_box[0]
 
     def read_line(self, timeout_sec: float | None = None) -> str | None:
         try:
@@ -1920,7 +1942,22 @@ class CloudSandboxProvider:
         resolved_sandbox = existing.metadata.get("sandboxName") if existing else sandbox_id.lower()
         resolved_pod = existing.metadata.get("podName") if existing else resolved_sandbox
 
-        hooks = self._attach_hooks(profile_cfg, agent_name, thread_key) if self._attach_hooks else None
+        hooks: SandboxRuntimeHooks | None = None
+        hooks_minted = False
+        existing_active = self._active.get((agent_name, thread_key))
+        if (
+            self.backend_name == "k8s_agent_sandbox"
+            and not created
+            and not claim_created
+            and existing_active is not None
+            and existing_active._hooks is not None
+            and existing_active.current_lease.profile_hash == profile_hash
+            and existing_active.sandbox_id == sandbox_id
+        ):
+            hooks = existing_active._hooks
+        elif self._attach_hooks:
+            hooks = self._attach_hooks(profile_cfg, agent_name, thread_key)
+            hooks_minted = hooks is not None
         try:
             merged_env = _build_merged_remote_env(profile_cfg, self._cfg, hooks, None)
             resolved_namespace = self._resolve_k8s_namespace()
@@ -2067,14 +2104,14 @@ class CloudSandboxProvider:
 
             self._lease_store.save(lease)
             prev = self._active.get((agent_name, thread_key))
-            if prev is not None:
+            if prev is not None and prev._hooks is not hooks:
                 prev.revoke_hooks()
             self._active[(agent_name, thread_key)] = sbx
             if self.backend_name == "k8s_agent_sandbox":
                 self._record_audit("lifecycle", agent_name, thread_key, f"Acquired K8s Agent Sandbox claim '{sandbox_id.lower()}' -> pod '{resolved_pod}' in ns '{resolved_namespace}' (hydrated={hydrated}).")
             return sbx, lease, created, hydrated
         except _StaleRemoteSandboxError:
-            if hooks is not None:
+            if hooks_minted and hooks is not None:
                 try:
                     hooks.revoke()
                 except Exception:
@@ -2084,7 +2121,7 @@ class CloudSandboxProvider:
                 return self._acquire_locked(agent_name, thread_key, profile_name, profile_cfg, force_recreate=True)
             raise
         except Exception:
-            if hooks is not None:
+            if hooks_minted and hooks is not None:
                 try:
                     hooks.revoke()
                 except Exception:

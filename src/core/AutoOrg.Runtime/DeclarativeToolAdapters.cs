@@ -17,15 +17,15 @@ internal static class ToolSandboxResolver
     public readonly record struct AcquiredToolSandbox(
         IAgentSandbox Sandbox,
         string Owner,
-        string Key,
-        bool EnteredTurn);
+        string Key);
 
-    public static async Task<AcquiredToolSandbox> AcquireForCallAsync(
+    public static async Task<T> ExecuteWithSandboxAsync<T>(
         string toolName,
         ToolBindingEntry binding,
         OrgCallContext ctx,
         AgentSandboxManager? sandboxes,
         OrgRuntimeConfig? config,
+        Func<AcquiredToolSandbox, Task<T>> action,
         CancellationToken ct)
     {
         var scope = binding.EffectiveSandboxScope ?? "shared";
@@ -34,7 +34,7 @@ internal static class ToolSandboxResolver
             var active = SandboxToolExecutionContext.Current
                 ?? throw new InvalidOperationException(
                     $"Tool '{toolName}' is configured with sandbox_scope='caller' and requires an active calling agent sandbox (caller='{ctx.CallerPrincipal}').");
-            return new AcquiredToolSandbox(active.Sandbox, active.OwnerName, active.LeaseKey, EnteredTurn: false);
+            return await action(new AcquiredToolSandbox(active.Sandbox, active.OwnerName, active.LeaseKey)).ConfigureAwait(false);
         }
 
         if (sandboxes is null)
@@ -60,17 +60,19 @@ internal static class ToolSandboxResolver
             _ => throw new InvalidOperationException($"Unsupported sandbox_scope '{scope}' on tool '{toolName}'.")
         };
 
-        sandboxes.BeginTurn(owner, key);
-        try
+        return await sandboxes.WithWorkspaceLockAsync(owner, key, async () =>
         {
-            var acq = await sandboxes.AcquireAsync(owner, key, profile, ct).ConfigureAwait(false);
-            return new AcquiredToolSandbox(acq.Sandbox, owner, key, EnteredTurn: true);
-        }
-        catch
-        {
-            sandboxes.EndTurn(owner, key);
-            throw;
-        }
+            sandboxes.BeginTurn(owner, key);
+            try
+            {
+                var acq = await sandboxes.AcquireAsync(owner, key, profile, ct).ConfigureAwait(false);
+                return await action(new AcquiredToolSandbox(acq.Sandbox, owner, key)).ConfigureAwait(false);
+            }
+            finally
+            {
+                sandboxes.EndTurn(owner, key);
+            }
+        }, ct).ConfigureAwait(false);
     }
 }
 
@@ -105,10 +107,12 @@ public sealed class McpToolAdapter(
 {
     public string ToolName => toolName;
 
+    private readonly record struct SandboxSessionKey(string Owner, string Key, string SandboxId);
+
     private AgentSandboxManager? _sandboxes = sandboxes;
     private OrgRuntimeConfig? _config = config;
     private readonly SemaphoreSlim _gate = new(1, 1);
-    private readonly ConcurrentDictionary<string, SandboxMcpSession> _sandboxSessions = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<SandboxSessionKey, SandboxMcpSession> _sandboxSessions = new();
     private Process? _proc;
     private StreamWriter? _stdin;
     private StreamReader? _stdout;
@@ -283,18 +287,17 @@ public sealed class McpToolAdapter(
         }
     }
 
-    private async Task<McpServerCatalog> ListToolsSandboxedAsync(CancellationToken ct)
+    private Task<McpServerCatalog> ListToolsSandboxedAsync(CancellationToken ct)
     {
-        var acquired = await ToolSandboxResolver.AcquireForCallAsync(
-            toolName, binding, new OrgCallContext("list_tools", toolName), _sandboxes, _config, ct).ConfigureAwait(false);
-        try
+        return ToolSandboxResolver.ExecuteWithSandboxAsync(
+            toolName, binding, new OrgCallContext("list_tools", toolName), _sandboxes, _config, async acquired =>
         {
             if (acquired.Sandbox is not IInteractiveExecSandbox interactive)
                 throw new InvalidOperationException(
                     $"MCP stdio tool '{toolName}' cannot execute inside sandbox backend '{acquired.Sandbox.Backend}' because it does not support persistent bidirectional stdio streams.");
 
-            var sessionKey = $"{acquired.Owner}::{acquired.Key}::{acquired.Sandbox.SandboxId}";
-            PruneStaleSandboxSessions($"{acquired.Owner}::{acquired.Key}::", sessionKey);
+            var sessionKey = new SandboxSessionKey(acquired.Owner, acquired.Key, acquired.Sandbox.SandboxId);
+            PruneStaleSandboxSessions(sessionKey);
             var session = _sandboxSessions.GetOrAdd(sessionKey, _ => new SandboxMcpSession());
 
             await session.Gate.WaitAsync(ct).ConfigureAwait(false);
@@ -360,30 +363,25 @@ public sealed class McpToolAdapter(
             {
                 session.Gate.Release();
             }
-        }
-        finally
-        {
-            if (acquired.EnteredTurn && _sandboxes is not null)
-                _sandboxes.EndTurn(acquired.Owner, acquired.Key);
-        }
+        }, ct);
     }
 
-    private async Task<string> InvokeSandboxedStdioAsync(
+    private Task<string> InvokeSandboxedStdioAsync(
         string remoteName,
         OrgCallContext ctx,
         IReadOnlyDictionary<string, object?> args,
         CancellationToken ct)
     {
-        var acquired = await ToolSandboxResolver.AcquireForCallAsync(toolName, binding, ctx, _sandboxes, _config, ct).ConfigureAwait(false);
-        try
+        return ToolSandboxResolver.ExecuteWithSandboxAsync(
+            toolName, binding, ctx, _sandboxes, _config, async acquired =>
         {
             if (acquired.Sandbox is not IInteractiveExecSandbox interactive)
                 throw new InvalidOperationException(
                     $"MCP stdio tool '{toolName}' cannot execute inside sandbox backend '{acquired.Sandbox.Backend}' because it does not support persistent bidirectional stdio streams. " +
                     "Use transport='http' or a streaming sandbox backend (docker, k8s_agent_sandbox, local_dir).");
 
-            var sessionKey = $"{acquired.Owner}::{acquired.Key}::{acquired.Sandbox.SandboxId}";
-            PruneStaleSandboxSessions($"{acquired.Owner}::{acquired.Key}::", sessionKey);
+            var sessionKey = new SandboxSessionKey(acquired.Owner, acquired.Key, acquired.Sandbox.SandboxId);
+            PruneStaleSandboxSessions(sessionKey);
             var session = _sandboxSessions.GetOrAdd(sessionKey, _ => new SandboxMcpSession());
 
             await session.Gate.WaitAsync(ct).ConfigureAwait(false);
@@ -415,24 +413,26 @@ public sealed class McpToolAdapter(
             {
                 session.Gate.Release();
             }
-        }
-        finally
-        {
-            if (acquired.EnteredTurn && _sandboxes is not null)
-                _sandboxes.EndTurn(acquired.Owner, acquired.Key);
-        }
+        }, ct);
     }
 
-    private void PruneStaleSandboxSessions(string prefix, string keepKey)
+    private void PruneStaleSandboxSessions(SandboxSessionKey keepKey)
     {
         foreach (var (k, s) in _sandboxSessions)
         {
             if (k == keepKey) continue;
-            bool staleForLease = k.StartsWith(prefix, StringComparison.Ordinal);
+            bool staleForLease = string.Equals(k.Owner, keepKey.Owner, StringComparison.Ordinal)
+                && string.Equals(k.Key, keepKey.Key, StringComparison.Ordinal);
             bool idleExited = s.Process is { HasExited: true } && s.Gate.CurrentCount > 0;
             if ((staleForLease || idleExited) && _sandboxSessions.TryRemove(k, out var removed))
             {
-                _ = Task.Run(async () => { try { await removed.DisposeAsync().ConfigureAwait(false); } catch { } });
+                _ = Task.Run(async () =>
+                {
+                    await removed.Gate.WaitAsync().ConfigureAwait(false);
+                    try { await removed.DisposeAsync().ConfigureAwait(false); }
+                    catch { }
+                    finally { removed.Gate.Release(); }
+                });
             }
         }
     }
@@ -495,11 +495,13 @@ public sealed class McpToolAdapter(
                 if (info.TryGetProperty("version", out var v) && v.ValueKind == JsonValueKind.String)
                     session.ServerVersion = v.GetString();
             }
+            using var notifyCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            notifyCts.CancelAfter(TimeSpan.FromSeconds(Math.Max(5, binding.TimeoutSeconds)));
             await session.Process.WriteLineAsync(JsonSerializer.Serialize(new
             {
                 jsonrpc = "2.0",
                 method = "notifications/initialized"
-            }), ct).ConfigureAwait(false);
+            }), notifyCts.Token).ConfigureAwait(false);
             session.Initialized = true;
         }
         catch
@@ -905,32 +907,25 @@ public sealed class CliToolAdapter(
 
         if (binding.UsesSandbox)
         {
-            var acquired = await ToolSandboxResolver.AcquireForCallAsync(toolName, binding, ctx, _sandboxes, _config, ct).ConfigureAwait(false);
-            try
+            return await ToolSandboxResolver.ExecuteWithSandboxAsync<object?>(
+                toolName, binding, ctx, _sandboxes, _config, async acquired =>
             {
-                var useWindowsQuote = OperatingSystem.IsWindows()
-                    && string.Equals(acquired.Sandbox.Backend, "local_dir", StringComparison.OrdinalIgnoreCase);
-                var quotedCmd = useWindowsQuote
-                    ? string.Join(" ", argv.Select(QuoteWindowsArg))
-                    : string.Join(" ", argv.Select(CloudSandboxHelpers.ShellQuote));
+                var isLocalDir = string.Equals(acquired.Sandbox.Backend, "local_dir", StringComparison.OrdinalIgnoreCase);
+                var quotedCmd = string.Join(" ", argv.Select(CloudSandboxHelpers.ShellQuote));
                 var res = await acquired.Sandbox.ExecAsync(
                     new SandboxExecRequest(
                         Command: quotedCmd,
                         WorkingDirectory: binding.WorkingDirectory,
                         TimeoutSeconds: Math.Max(5, binding.TimeoutSeconds),
-                        ExtraEnv: binding.Env),
+                        ExtraEnv: binding.Env,
+                        Argv: isLocalDir ? argv : null),
                     ct).ConfigureAwait(false);
                 if (res.TimedOut)
                     throw new TimeoutException($"Sandboxed CLI tool '{toolName}.{opName}' timed out after {binding.TimeoutSeconds}s.");
                 if (res.ExitCode != 0)
                     throw new InvalidOperationException($"Sandboxed CLI tool '{toolName}.{opName}' exited {res.ExitCode}: {res.Stderr.Trim()}");
                 return res.Stdout.Trim();
-            }
-            finally
-            {
-                if (acquired.EnteredTurn && _sandboxes is not null)
-                    _sandboxes.EndTurn(acquired.Owner, acquired.Key);
-            }
+            }, ct).ConfigureAwait(false);
         }
 
         var psi = new ProcessStartInfo(argv[0])
@@ -967,12 +962,6 @@ public sealed class CliToolAdapter(
             throw new InvalidOperationException($"CLI tool '{toolName}.{opName}' exited {proc.ExitCode}: {stderr}");
 
         return stdout;
-    }
-
-    private static string QuoteWindowsArg(string arg)
-    {
-        if (arg.Length == 0) return "\"\"";
-        return "\"" + arg.Replace("\"", "\\\"", StringComparison.Ordinal) + "\"";
     }
 
     private static string Substitute(string token, OrgCallContext ctx, IReadOnlyDictionary<string, object?> args)

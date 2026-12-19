@@ -815,12 +815,30 @@ class _DockerSandboxProcess:
     def has_exited(self) -> bool:
         return self._exited
 
-    def write_line(self, line: str) -> None:
+    def write_line(self, line: str, timeout_sec: float | None = None) -> None:
         if self._exited:
             raise RuntimeError("Docker sandbox process has already exited.")
         payload = (line + "\n").encode("utf-8")
         with self._write_lock:
-            self._raw.sendall(payload)
+            prev_timeout = None
+            has_timeout_api = hasattr(self._raw, "settimeout") and hasattr(self._raw, "gettimeout")
+            if has_timeout_api and timeout_sec is not None:
+                try:
+                    prev_timeout = self._raw.gettimeout()
+                    self._raw.settimeout(max(0.05, float(timeout_sec)))
+                except OSError:
+                    has_timeout_api = False
+            try:
+                self._raw.sendall(payload)
+            except (TimeoutError, socket.timeout) as exc:
+                self.kill()
+                raise TimeoutError(f"Timed out writing to Docker sandbox process stdin after {timeout_sec}s.") from exc
+            finally:
+                if has_timeout_api and timeout_sec is not None and not self._exited:
+                    try:
+                        self._raw.settimeout(prev_timeout)
+                    except OSError:
+                        pass
 
     def read_line(self, timeout_sec: float | None = None) -> str | None:
         try:
@@ -1476,10 +1494,25 @@ class DockerSandboxProvider:
         migration_count = existing.migration_count if existing is not None else 0
 
         image = self._ensure_profile_image(profile_cfg, profile_hash)
-        hooks = self._attach_hooks(profile_cfg, agent_name, thread_key) if self._attach_hooks else None
+        exists, running = self._docker.inspect_container_running(container)
+        hooks: SandboxRuntimeHooks | None = None
+        hooks_minted = False
+        with self._lock:
+            existing_active = self._active.get((agent_name, thread_key))
+        if (
+            not created
+            and exists
+            and running
+            and existing_active is not None
+            and existing_active._hooks is not None
+            and existing_active.current_lease.profile_hash == profile_hash
+            and existing_active.sandbox_id == sandbox_id
+        ):
+            hooks = existing_active._hooks
+        elif self._attach_hooks:
+            hooks = self._attach_hooks(profile_cfg, agent_name, thread_key)
+            hooks_minted = hooks is not None
         try:
-            exists, running = self._docker.inspect_container_running(container)
-
             if exists and not running:
                 started, _ = self._docker.start_container(container, timeout_sec=30)
                 if not started:
@@ -1699,7 +1732,7 @@ class DockerSandboxProvider:
             sbx = DockerSandbox(self, profile_cfg, container, volume, workdir, readonly_set, ro_mount_rels, lease, hooks)
             with self._lock:
                 prev = self._active.get((agent_name, thread_key))
-                if prev is not None:
+                if prev is not None and prev._hooks is not hooks:
                     prev.revoke_hooks()
                 self._active[(agent_name, thread_key)] = sbx
             self._record_audit(
@@ -1711,7 +1744,7 @@ class DockerSandboxProvider:
             )
             return sbx, lease, created, hydrated
         except Exception:
-            if hooks is not None:
+            if hooks_minted and hooks is not None:
                 try:
                     hooks.revoke()
                 except Exception:

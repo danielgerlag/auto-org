@@ -379,8 +379,8 @@ public sealed class DockerSandboxProvider : IAgentSandboxProvider
         SandboxProfileEntry profile,
         CancellationToken ct = default)
     {
-        // Fabric turns already hold the distributed thread lock before marking the sandbox active.
-        await using var ownership = _ctx.IsTurnActive?.Invoke(agentName, threadKey) == true
+        // Only skip LockSandboxAsync when the current async flow actually holds this workspace's distributed lock.
+        await using var ownership = _ctx.IsOwnershipLockHeld?.Invoke(agentName, threadKey) == true
             ? NoopAsyncDisposable.Instance
             : await LockSandboxAsync(agentName, threadKey, ct).ConfigureAwait(false);
         var gate = _sandboxLocks.GetOrAdd(ActiveKey(agentName, threadKey), _ => new SemaphoreSlim(1, 1));
@@ -412,11 +412,24 @@ public sealed class DockerSandboxProvider : IAgentSandboxProvider
         int migrationCount = existingLease?.MigrationCount ?? 0;
 
         var image = await EnsureProfileImageAsync(profile, profileHash, ct).ConfigureAwait(false);
-        var hooks = _ctx.AttachRuntimeHooks?.Invoke(profile, agentName, threadKey);
+        var (containerExists, containerRunning) = await InspectContainerRunningAsync(containerName, ct).ConfigureAwait(false);
+        SandboxRuntimeHooks? hooks = null;
+        bool hooksMinted = false;
+        if (!created && containerExists && containerRunning
+            && _active.TryGetValue(key, out var existingActive)
+            && existingActive.ActiveHooks is { } reusableHooks
+            && string.Equals(existingActive.CurrentLease.ProfileHash, profileHash, StringComparison.Ordinal)
+            && string.Equals(existingActive.SandboxId, sandboxId, StringComparison.Ordinal))
+        {
+            hooks = reusableHooks;
+        }
+        else
+        {
+            hooks = _ctx.AttachRuntimeHooks?.Invoke(profile, agentName, threadKey);
+            hooksMinted = hooks is not null;
+        }
         try
         {
-            var (containerExists, containerRunning) = await InspectContainerRunningAsync(containerName, ct).ConfigureAwait(false);
-
             if (containerExists && !containerRunning)
             {
                 try
@@ -691,7 +704,12 @@ public sealed class DockerSandboxProvider : IAgentSandboxProvider
 
             await _ctx.LeaseStore.SaveAsync(lease, ct).ConfigureAwait(false);
             var sbx = new DockerSandbox(this, _ctx, profile, containerName, volumeName, workdir, readOnlySet, roMountRels, lease, hooks);
-            _active.AddOrUpdate(key, sbx, (_, prev) => { prev.RevokeHooks(); return sbx; });
+            _active.AddOrUpdate(key, sbx, (_, prev) =>
+            {
+                if (!ReferenceEquals(prev.ActiveHooks, hooks))
+                    prev.RevokeHooks();
+                return sbx;
+            });
             RecordAudit("lifecycle", agentName, threadKey,
                 created ? $"Created Docker sandbox '{containerName}' (image={image})."
                         : hydrated ? $"Migrated & hydrated Docker sandbox '{containerName}' on node '{_ctx.HostNodeId}'."
@@ -701,7 +719,10 @@ public sealed class DockerSandboxProvider : IAgentSandboxProvider
         }
         catch
         {
-            try { hooks?.Revoke(); } catch { }
+            if (hooksMinted)
+            {
+                try { hooks?.Revoke(); } catch { }
+            }
             throw;
         }
     }
@@ -1814,6 +1835,8 @@ public sealed class DockerSandboxProvider : IAgentSandboxProvider
         public string Workdir => _workdir;
         public SandboxLeaseRef CurrentLease => _lease;
 
+        internal SandboxRuntimeHooks? ActiveHooks => Volatile.Read(ref _hooks);
+
         internal void RevokeHooks()
         {
             var h = Interlocked.Exchange(ref _hooks, null);
@@ -2039,6 +2062,7 @@ public sealed class DockerSandboxProvider : IAgentSandboxProvider
                 await _writeGate.WaitAsync(ct).ConfigureAwait(false);
                 try
                 {
+                    using var cancelReg = ct.Register(() => { _ = KillAsync(); });
                     await _stream.WriteAsync(bytes, 0, bytes.Length, ct).ConfigureAwait(false);
                 }
                 finally
