@@ -410,7 +410,10 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
             config.BaseDirectory,
             Threads,
             Files,
+            hostNodeId: null,
             orgScope: _spec.Name,
+            resolveTurnLockAgent: name => _spec.Agents.FirstOrDefault(candidate => candidate.Name == name) is { } agent
+                && string.IsNullOrWhiteSpace(agent.ThreadByField) ? $"__agent_processed__:{name}" : name,
             onAudit: ev =>
             {
                 var kind = ev.Kind switch

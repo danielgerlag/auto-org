@@ -118,7 +118,11 @@ public sealed record SandboxProviderContext(
     string HostNodeId,
     Action<SandboxAuditEvent>? OnAuditEvent = null,
     Func<SandboxProfileEntry, string, string, SandboxRuntimeHooks?>? AttachRuntimeHooks = null,
-    string? OrgScope = null);
+    string? OrgScope = null)
+{
+    internal Func<string, string, bool>? IsTurnActive { get; init; }
+    internal Func<string, string>? ResolveTurnLockAgent { get; init; }
+}
 
 public sealed record SandboxRuntimeHooks(
     string LeaseToken,
@@ -541,6 +545,9 @@ public sealed class ThreadBackedSandboxLeaseStore(IAgentThreadStore threads, str
         : $"{SandboxConventions.LeaseIndexAgent}:{orgScope.Trim()}";
 
     public string BackendDescription => $"thread_backed ({threads.BackendDescription})";
+
+    internal Task<IAsyncDisposable> LockSandboxAsync(string lockAgent, string threadKey, CancellationToken ct)
+        => threads.AcquireDistributedLockAsync(lockAgent, threadKey, ct);
 
     public async Task<SandboxLeaseRef?> LoadAsync(string agentName, string threadKey, CancellationToken ct = default)
     {
