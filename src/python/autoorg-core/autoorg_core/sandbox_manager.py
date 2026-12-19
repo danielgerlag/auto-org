@@ -151,10 +151,10 @@ class AgentSandboxManager:
                 self.egress_proxy = SandboxEgressProxy(bind_host=bind_host, port=port, on_audit=self._record_audit)
             return self.egress_proxy
 
-    def _ensure_identity_broker(self, bind_host: str) -> SandboxIdentityBroker:
+    def _ensure_identity_broker(self, bind_host: str, port: int = 0) -> SandboxIdentityBroker:
         with self._lock:
             if self.identity_broker is None:
-                self.identity_broker = SandboxIdentityBroker(bind_host=bind_host, port=0, on_audit=self._record_audit)
+                self.identity_broker = SandboxIdentityBroker(bind_host=bind_host, port=port, on_audit=self._record_audit)
             return self.identity_broker
 
     def _attach_hooks(self, profile_cfg: dict[str, Any], agent_name: str, thread_key: str) -> SandboxRuntimeHooks | None:
@@ -199,7 +199,13 @@ class AgentSandboxManager:
                         h_env[f"AORG_CRED_GATEWAY_{suffix}"] = proxy.build_gateway_url(rname, "127.0.0.1")
 
         if needs_id and cid is not None:
-            broker = self._ensure_identity_broker(bind_host)
+            raw_id_port = self.cfg.get("identity_port")
+            identity_port = (
+                int(raw_id_port)
+                if raw_id_port is not None and str(raw_id_port).isdigit() and 1 <= int(raw_id_port) <= 65535
+                else 0
+            )
+            broker = self._ensure_identity_broker(bind_host, identity_port)
             id_tok = broker.register_lease(agent_name, thread_key, cid)
             c_env.update(broker.build_sandbox_env(id_tok, cid, container_host))
             h_env.update(broker.build_sandbox_env(id_tok, cid, "127.0.0.1"))
