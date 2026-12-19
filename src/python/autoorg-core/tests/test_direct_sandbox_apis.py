@@ -1114,6 +1114,80 @@ def test_k8s_agent_sandbox_router_explicit_creation_exec404_stale_handle_and_act
         assert reap_result == [0]
         assert owner_claim in claim_pods
         assert r1.lease_store.load("K8sCoder", "t-active-owner").state == "running"
+
+        # 6. Export command creates temp archive and checks tar exit status before base64|tr (never pipes tar directly into tr)
+        from autoorg_core.sandbox_cloud import _build_export_tar_gz_cmd
+
+        export_cmd = _build_export_tar_gz_cmd("/workspace")
+        assert 'tar -czf "$_tmp"' in export_cmd
+        assert '&& base64 "$_tmp" | tr -d "\\n"' in export_cmd
+        assert "tar -czf -" not in export_cmd
+
+        # 7. With workspace_archive="none", exec() and end_turn(touch_lease=True) persist last_active_utc so r2 honors idle TTL
+        sbx_act, act_lease, _, _ = r1.acquire("K8sCoder", "t-exec-activity", "k8s-ok", ok_profile)
+        act_claim = act_lease.metadata["claimName"]
+        act_lease.last_active_utc = old_iso
+        r1.lease_store.save(act_lease)
+        sbx_act.exec("echo hi")
+        assert r2.reap_idle() == 0
+        assert act_claim in claim_pods
+
+        act_lease = r1.lease_store.load("K8sCoder", "t-exec-activity")
+        act_lease.last_active_utc = old_iso
+        r1.lease_store.save(act_lease)
+        r1.begin_turn("K8sCoder", "t-exec-activity")
+        r1.end_turn("K8sCoder", "t-exec-activity", touch_lease=True)
+        assert r2.reap_idle() == 0
+        assert act_claim in claim_pods
+
+        # 8. Threadless-agent regression: reaper locks __agent_processed__:{agent_name} matching agent_runner.py
+        tl_r1 = AgentSandboxManager(
+            cfg,
+            base_dir=tmp_path,
+            threads=shared_threads,
+            file_store=shared_files,
+            host_node="tl-r1",
+            resolve_turn_lock_agent=lambda name: f"__agent_processed__:{name}" if name == "ThreadlessBot" else name,
+        )
+        tl_r2 = AgentSandboxManager(
+            cfg,
+            base_dir=tmp_path,
+            threads=shared_threads,
+            file_store=shared_files,
+            host_node="tl-r2",
+        )
+        try:
+            _, tl_lease, _, _ = tl_r1.acquire("ThreadlessBot", "env-42", "k8s-ok", ok_profile)
+            tl_claim = tl_lease.metadata["claimName"]
+            assert tl_lease.metadata.get("turnLockAgent") == "__agent_processed__:ThreadlessBot"
+            tl_lease.last_active_utc = old_iso
+            tl_r1.lease_store.save(tl_lease)
+
+            tl_reap_result: list[int] = []
+            tl_started = threading.Event()
+            tl_done = threading.Event()
+
+            def _run_tl_r2_reap() -> None:
+                tl_started.set()
+                tl_reap_result.append(tl_r2.reap_idle())
+                tl_done.set()
+
+            with shared_threads.acquire_distributed_lock("__agent_processed__:ThreadlessBot", "env-42"):
+                tl_r1.begin_turn("ThreadlessBot", "env-42")
+                trt = threading.Thread(target=_run_tl_r2_reap, daemon=True)
+                trt.start()
+                assert tl_started.wait(timeout=2.0)
+                assert not tl_done.wait(timeout=0.25)
+                assert tl_claim in claim_pods
+                tl_r1.end_turn("ThreadlessBot", "env-42", touch_lease=True)
+
+            assert tl_done.wait(timeout=3.0)
+            assert tl_reap_result == [0]
+            assert tl_claim in claim_pods
+            assert tl_r1.lease_store.load("ThreadlessBot", "env-42").state == "running"
+        finally:
+            tl_r1.close()
+            tl_r2.close()
     finally:
         r1.close()
         r2.close()

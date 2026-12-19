@@ -734,7 +734,7 @@ class _BaseRemoteSandbox:
         return res.exit_code == 0
 
     def export_workspace_tar_gz(self) -> bytes:
-        res = self.exec(f'tar -czf - -C {shlex.quote(self.workdir)} . | base64 | tr -d "\\n"')
+        res = self.exec(_build_export_tar_gz_cmd(self.workdir))
         if res.exit_code != 0:
             raise SandboxError("PROVIDER_ERROR", f"Export failed: {res.stderr}")
         return base64.b64decode(res.stdout.strip())
@@ -744,6 +744,15 @@ class _BaseRemoteSandbox:
         res = self.exec(f'printf "%s" {shlex.quote(b64)} | base64 -d | tar -xzf - -C {shlex.quote(self.workdir)}')
         if res.exit_code != 0:
             raise SandboxError("PROVIDER_ERROR", f"Import failed: {res.stderr}")
+
+
+def _build_export_tar_gz_cmd(workdir: str) -> str:
+    return (
+        '_tmp=$(mktemp /tmp/.aorg-export-XXXXXX.tar.gz 2>/dev/null || printf \'/tmp/.aorg-export-%s.tar.gz\' "$$") && '
+        'trap \'rm -f "$_tmp"\' EXIT && '
+        f'tar -czf "$_tmp" -C {shlex.quote(workdir)} . && '
+        'base64 "$_tmp" | tr -d "\\n"'
+    )
 
 
 def _build_timed_shell_command(full_cmd: str, timeout_sec: int, timeout_sentinel: str) -> str:
@@ -804,7 +813,7 @@ class KubernetesAgentSandbox(_BaseRemoteSandbox):
                 {"command": command, "workdir": exec_dir, "timeoutSec": timeout_sec, "env": merged_env},
                 hdrs,
             )
-            self._last_exec_ts = datetime.now(timezone.utc).timestamp()
+            self._record_exec_activity()
             return SandboxExecResult(
                 int(r.get("exitCode", 0)),
                 str(r.get("stdout", "")),
@@ -832,9 +841,18 @@ class KubernetesAgentSandbox(_BaseRemoteSandbox):
             cleaned = res.stderr.replace(timeout_sentinel, "").strip()
             msg = f"Kubernetes pod exec timed out after {clamped}s."
             res = SandboxExecResult(-1, res.stdout, f"{cleaned}\n{msg}" if cleaned else msg, res.duration_ms, True)
-        self._last_exec_ts = datetime.now(timezone.utc).timestamp()
+        self._record_exec_activity()
         self._provider._record_audit("exec", self.agent_name, self.thread_key, f"k8s exec pod={self._pod_name} exit={res.exit_code} timedOut={res.timed_out} ({res.duration_ms}ms)")
         return res
+
+    def _record_exec_activity(self) -> None:
+        self._last_exec_ts = datetime.now(timezone.utc).timestamp()
+        if self._provider._active.get((self.agent_name, self.thread_key)) is self:
+            self.current_lease.last_active_utc = utc_now_iso()
+            try:
+                self._provider._lease_store.save(self.current_lease)
+            except Exception:
+                pass
 
     def snapshot(self) -> SandboxLeaseRef:
         if self._provider._file_store is None:
@@ -1284,6 +1302,7 @@ class CloudSandboxProvider:
         on_audit_event: Callable[[SandboxAuditEvent], None] | None = None,
         attach_runtime_hooks: Callable[[dict[str, Any], str, str], SandboxRuntimeHooks | None] | None = None,
         org_scope: str | None = None,
+        resolve_turn_lock_agent: Callable[[str], str] | None = None,
     ) -> None:
         self.backend_name = backend_name
         self._cfg = sandboxes_cfg
@@ -1294,6 +1313,7 @@ class CloudSandboxProvider:
         self._on_audit_event = on_audit_event
         self._attach_hooks = attach_runtime_hooks
         self._org_scope = (org_scope or "").strip() or None
+        self._resolve_turn_lock_agent = resolve_turn_lock_agent
         explicit_ns = str(sandboxes_cfg.get("namespace") or "").strip()
         env_ns = os.environ.get("AORG_K8S_NAMESPACE", "").strip()
         self._configured_namespace: str | None = explicit_ns or env_ns or None
@@ -1906,6 +1926,10 @@ class CloudSandboxProvider:
             meta: dict[str, str] = dict(existing.metadata) if (existing and not created and existing.metadata) else {}
             if self.backend_name == "k8s_agent_sandbox":
                 meta.update({"claimName": sandbox_id.lower(), "sandboxName": str(resolved_sandbox), "podName": str(resolved_pod), "namespace": resolved_namespace})
+            if self._resolve_turn_lock_agent is not None:
+                resolved_lock_agent = self._resolve_turn_lock_agent(agent_name)
+                if resolved_lock_agent and resolved_lock_agent != agent_name:
+                    meta["turnLockAgent"] = resolved_lock_agent
             if network_policy_hash:
                 meta["networkPolicyHash"] = network_policy_hash
             meta["runtimePolicyHash"] = runtime_policy_hash
@@ -2103,7 +2127,7 @@ class CloudSandboxProvider:
         claim_name = lease.metadata.get("claimName") or lease.sandbox_id.lower()
         ns = lease.metadata.get("namespace") or self._resolve_k8s_namespace()
         pod_name = str(lease.metadata.get("podName") or "").strip()
-        export_cmd = f'tar -czf - -C {shlex.quote(workdir)} . | base64 | tr -d "\\n"'
+        export_cmd = _build_export_tar_gz_cmd(workdir)
 
         if self._api_endpoint:
             target_pod = pod_name or lease.metadata.get("sandboxName") or claim_name
@@ -2190,8 +2214,13 @@ class CloudSandboxProvider:
             if is_turn_active is not None and is_turn_active(candidate.agent_name, candidate.thread_key):
                 continue
 
+            lock_agent = (
+                candidate.metadata.get("turnLockAgent")
+                or (self._resolve_turn_lock_agent(candidate.agent_name) if self._resolve_turn_lock_agent is not None else None)
+                or candidate.agent_name
+            )
             lock_ctx = (
-                self._lease_store.lock_sandbox(candidate.agent_name, candidate.thread_key)
+                self._lease_store.lock_sandbox(lock_agent, candidate.thread_key)
                 if hasattr(self._lease_store, "lock_sandbox")
                 else None
             )

@@ -531,6 +531,7 @@ def create_sandbox_provider(
     on_audit_event: Callable[[SandboxAuditEvent], None] | None = None,
     attach_runtime_hooks: Callable[[dict[str, Any], str, str], SandboxRuntimeHooks | None] | None = None,
     org_scope: str | None = None,
+    resolve_turn_lock_agent: Callable[[str], str] | None = None,
 ) -> Any:
     backend = str(sandboxes_cfg.get("backend", "local_dir")).strip().lower()
     node = host_node or default_host_node()
@@ -594,6 +595,7 @@ def create_sandbox_provider(
         return create_cloud_sandbox_provider(
             backend,
             sandboxes_cfg,
+            resolve_turn_lock_agent=resolve_turn_lock_agent,
             **provider_kwargs,
         )
     raise ValueError(

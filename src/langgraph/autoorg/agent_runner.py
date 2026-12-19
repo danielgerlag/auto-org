@@ -1587,7 +1587,7 @@ class LangGraphAgentRunner:
                 return res_st, elapsed
             finally:
                 if bound_sandbox is not None and self._sandboxes is not None:
-                    self._sandboxes.end_turn(agent_name, bound_sandbox.thread_key)
+                    self._sandboxes.end_turn(agent_name, bound_sandbox.thread_key, touch_lease=True)
 
         if thread_key is not None:
             from autoorg_core.telemetry import delivery_metrics

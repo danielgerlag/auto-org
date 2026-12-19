@@ -1239,6 +1239,25 @@ public sealed class DirectSandboxApiTests
             Assert.Equal(1, await r2.ReapIdleAsync());
             Assert.Contains($"pod-{replaceClaim}-replaced", execedPods);
             Assert.Equal("archived", (await r2.LeaseStore.LoadAsync("K8sCoder", "t-pod-replaced"))!.State);
+
+            // 5. Export command creates temp archive and checks tar exit status before base64|tr (never pipes tar directly into tr)
+            var exportCmd = KubernetesAgentSandboxProvider.BuildExportTarGzCommand("/workspace");
+            Assert.Contains("tar -czf \"$_tmp\"", exportCmd, StringComparison.Ordinal);
+            Assert.Contains("&& base64 \"$_tmp\" | tr -d '\\n'", exportCmd, StringComparison.Ordinal);
+            Assert.DoesNotContain("tar -czf -", exportCmd, StringComparison.Ordinal);
+
+            // 6. With workspace_archive="none", ExecAsync and EndTurnAsync persist LastActiveUtc so a second replica honors idle TTL
+            var acqExec = await r1.AcquireAsync("K8sCoder", "t-exec-activity", okProfile);
+            await r1.LeaseStore.SaveAsync(acqExec.Lease with { LastActiveUtc = oldTime });
+            await acqExec.Sandbox.ExecAsync(new SandboxExecRequest("echo hi"));
+            Assert.Equal(0, await r2.ReapIdleAsync());
+            Assert.True(claimPods.ContainsKey(acqExec.Lease.Metadata!["claimName"]));
+
+            await r1.LeaseStore.SaveAsync((await r1.LeaseStore.LoadAsync("K8sCoder", "t-exec-activity"))! with { LastActiveUtc = oldTime });
+            r1.BeginTurn("K8sCoder", "t-exec-activity");
+            await r1.EndTurnAsync("K8sCoder", "t-exec-activity");
+            Assert.Equal(0, await r2.ReapIdleAsync());
+            Assert.True(claimPods.ContainsKey(acqExec.Lease.Metadata!["claimName"]));
         }
         finally
         {

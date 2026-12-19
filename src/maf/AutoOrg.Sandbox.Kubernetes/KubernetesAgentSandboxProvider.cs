@@ -968,7 +968,7 @@ public sealed class KubernetesAgentSandboxProvider : IAgentSandboxProvider
         var ns = lease.Metadata?.GetValueOrDefault("namespace") ?? ResolveNamespace();
         var podName = lease.Metadata?.GetValueOrDefault("podName");
         var endpointBase = _ctx.Binding.Options?.GetValueOrDefault("api_endpoint");
-        var exportCmd = $"tar -czf - -C {CloudSandboxHelpers.ShellQuote(workdir)} . | base64 | tr -d '\\n'";
+        var exportCmd = BuildExportTarGzCommand(workdir);
 
         byte[] tar;
         if (!string.IsNullOrWhiteSpace(endpointBase))
@@ -1096,6 +1096,12 @@ public sealed class KubernetesAgentSandboxProvider : IAgentSandboxProvider
         return (updated, false);
     }
 
+    internal static string BuildExportTarGzCommand(string workdir)
+        => $"_tmp=$(mktemp /tmp/.aorg-export-XXXXXX.tar.gz 2>/dev/null || printf '/tmp/.aorg-export-%s.tar.gz' \"$$\") && " +
+           "trap 'rm -f \"$_tmp\"' EXIT && " +
+           $"tar -czf \"$_tmp\" -C {CloudSandboxHelpers.ShellQuote(workdir)} . && " +
+           "base64 \"$_tmp\" | tr -d '\\n'";
+
     private static bool IsLiveClaimState(string? state)
         => string.Equals(state, "running", StringComparison.OrdinalIgnoreCase)
            || string.Equals(state, "snapshotted", StringComparison.OrdinalIgnoreCase);
@@ -1181,7 +1187,7 @@ public sealed class KubernetesAgentSandboxProvider : IAgentSandboxProvider
                 resp.EnsureSuccessStatusCode();
                 using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false));
                 sw.Stop();
-                _lastExecUtc = DateTimeOffset.UtcNow;
+                await RecordExecActivityAsync(ct).ConfigureAwait(false);
                 var r = doc.RootElement;
                 return new SandboxExecResult(
                     r.TryGetProperty("exitCode", out var ec) ? ec.GetInt32() : 0,
@@ -1207,9 +1213,20 @@ public sealed class KubernetesAgentSandboxProvider : IAgentSandboxProvider
                 var finalStderr = string.IsNullOrEmpty(cleanedStderr) ? timeoutMsg : $"{cleanedStderr}\n{timeoutMsg}";
                 res = res with { ExitCode = -1, Stderr = finalStderr, TimedOut = true };
             }
-            _lastExecUtc = DateTimeOffset.UtcNow;
+            await RecordExecActivityAsync(ct).ConfigureAwait(false);
             provider.RecordAudit("exec", AgentName, ThreadKey, $"k8s exec pod={podName} exit={res.ExitCode} timedOut={res.TimedOut} ({res.DurationMs}ms)");
             return res;
+        }
+
+        private async Task RecordExecActivityAsync(CancellationToken ct)
+        {
+            var now = DateTimeOffset.UtcNow;
+            _lastExecUtc = now;
+            if (provider._active.TryGetValue($"{AgentName}::{ThreadKey}", out var cur) && ReferenceEquals(cur, this))
+            {
+                _lease = _lease with { LastActiveUtc = now };
+                try { await ctx.LeaseStore.SaveAsync(_lease, ct).ConfigureAwait(false); } catch { }
+            }
         }
 
         public async Task<IReadOnlyList<SandboxFileEntry>> ListFilesAsync(string relativePath = ".", CancellationToken ct = default)
@@ -1272,7 +1289,7 @@ public sealed class KubernetesAgentSandboxProvider : IAgentSandboxProvider
 
         public async Task<byte[]> ExportWorkspaceTarGzAsync(CancellationToken ct = default)
         {
-            var r = await ExecAsync(new SandboxExecRequest($"tar -czf - -C {CloudSandboxHelpers.ShellQuote(Workdir)} . | base64 | tr -d '\\n'"), ct).ConfigureAwait(false);
+            var r = await ExecAsync(new SandboxExecRequest(BuildExportTarGzCommand(Workdir)), ct).ConfigureAwait(false);
             if (r.ExitCode != 0) throw new SandboxException(SandboxErrorCode.ProviderError, $"Export failed: {r.Stderr}");
             return Convert.FromBase64String(r.Stdout.Trim());
         }

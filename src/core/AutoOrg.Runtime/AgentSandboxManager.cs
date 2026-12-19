@@ -124,6 +124,21 @@ public sealed class AgentSandboxManager : IAsyncDisposable
         _activeTurns.AddOrUpdate(k, 0, (_, c) => Math.Max(0, c - 1));
     }
 
+    public async Task EndTurnAsync(string agentName, string threadKey, CancellationToken ct = default)
+    {
+        try
+        {
+            var lease = await LeaseStore.LoadAsync(agentName, threadKey, ct).ConfigureAwait(false);
+            if (lease is not null && string.Equals(lease.State, "running", StringComparison.OrdinalIgnoreCase))
+                await LeaseStore.SaveAsync(lease with { LastActiveUtc = DateTimeOffset.UtcNow }, ct).ConfigureAwait(false);
+        }
+        catch { /* best-effort activity persistence before releasing distributed turn lock */ }
+        finally
+        {
+            EndTurn(agentName, threadKey);
+        }
+    }
+
     public bool IsTurnActive(string agentName, string threadKey)
         => _activeTurns.TryGetValue(TurnKey(agentName, threadKey), out var c) && c > 0;
 
