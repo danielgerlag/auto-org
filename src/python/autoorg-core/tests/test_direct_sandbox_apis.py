@@ -1449,13 +1449,29 @@ def test_cloud_sandbox_egress_e2b_daytona_firewall_proxy_tokens_and_tier_errors(
                 method, target, _hdrs, body, _left = _read_raw_http_request(conn)
             except Exception:
                 return
-            if method == "POST" and target == "/sandboxes":
+            if method == "POST" and target == "/sandbox":
                 captured.append(json.loads(body.decode("utf-8")))
                 st = int(state["status"])
-                resp_str = state["error_body"] if st >= 400 and state["error_body"] else json.dumps({"id": "sbx-py-1"})
+                resp_str = (
+                    state["error_body"]
+                    if st >= 400 and state["error_body"]
+                    else json.dumps({"id": "sbx-py-1", "state": "started", "toolboxProxyUrl": f"{mock_url}/toolbox"})
+                )
                 raw = resp_str.encode("utf-8")
                 conn.sendall(
                     f"HTTP/1.1 {st} Status\r\nContent-Type: application/json\r\nContent-Length: {len(raw)}\r\nConnection: close\r\n\r\n".encode("ascii")
+                    + raw
+                )
+            elif method == "GET" and target == "/sandbox/sbx-py-1":
+                raw = json.dumps({"id": "sbx-py-1", "state": "started", "toolboxProxyUrl": f"{mock_url}/toolbox"}).encode("utf-8")
+                conn.sendall(
+                    f"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {len(raw)}\r\nConnection: close\r\n\r\n".encode("ascii")
+                    + raw
+                )
+            elif method == "POST" and target.endswith("/process/execute"):
+                raw = json.dumps({"exitCode": 0, "result": ""}).encode("utf-8")
+                conn.sendall(
+                    f"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {len(raw)}\r\nConnection: close\r\n\r\n".encode("ascii")
                     + raw
                 )
             else:
@@ -2091,3 +2107,331 @@ def test_egress_proxy_proxy_hop_tls_and_ca_tls_intercept_sni_host_and_shared_ca(
             bad_mgr.close()
     finally:
         os.environ.pop(secret_env, None)
+
+
+def test_daytona_native_api_create_poll_exec_delete_snapshot_zsh_safe_workdir_and_readonly_seeds(tmp_path: Path) -> None:
+    from autoorg_core.sandbox import safe_token
+    from autoorg_core.sandbox_daytona import DaytonaSandboxProvider
+
+    requests_log: list[tuple[str, str, str]] = []
+    exec_payloads: list[dict] = []
+    poll_count = {"n": 0}
+    stop_ev = threading.Event()
+
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(("127.0.0.1", 0))
+    port = srv.getsockname()[1]
+    srv.listen(16)
+    srv.settimeout(0.2)
+    base_url = f"http://127.0.0.1:{port}"
+
+    def _handle(conn: socket.socket) -> None:
+        with conn:
+            try:
+                method, target, _hdrs, body, _left = _read_raw_http_request(conn)
+            except Exception:
+                return
+            body_text = body.decode("utf-8", errors="replace")
+            requests_log.append((method, target, body_text))
+            status = 200
+            resp_obj: dict = {}
+
+            if method == "POST" and target == "/sandbox":
+                resp_obj = {"id": "daytona-py-42", "state": "creating"}
+            elif method == "GET" and target == "/sandbox/daytona-py-42":
+                poll_count["n"] += 1
+                resp_obj = (
+                    {"id": "daytona-py-42", "state": "starting"}
+                    if poll_count["n"] < 2
+                    else {"id": "daytona-py-42", "state": "started"}
+                )
+            elif method == "GET" and target == "/sandbox/daytona-py-42/toolbox-proxy-url":
+                resp_obj = {"url": f"{base_url}/toolbox"}
+            elif method == "POST" and target == "/toolbox/daytona-py-42/process/execute":
+                doc = json.loads(body_text)
+                exec_payloads.append(doc)
+                cmd = str(doc.get("command") or "")
+                if "wc -c" in cmd and "printf" in cmd:
+                    resp_obj = {"exitCode": 0, "result": "f\t12\treadme.txt\nf\t5\tsecret.ro\n"}
+                elif "echo hello-daytona" in cmd:
+                    resp_obj = {"exitCode": 0, "result": "hello-daytona\n"}
+                else:
+                    resp_obj = {"exitCode": 0, "result": ""}
+            elif method == "POST" and target == "/sandbox/daytona-py-42/snapshot":
+                resp_obj = {"snapshotId": "snap-daytona-py-99"}
+            elif method == "DELETE" and target == "/sandbox/daytona-py-42":
+                resp_obj = {}
+            else:
+                status = 404
+                resp_obj = {"message": "not found"}
+
+            raw = json.dumps(resp_obj).encode("utf-8")
+            conn.sendall(
+                f"HTTP/1.1 {status} Status\r\nContent-Type: application/json\r\nContent-Length: {len(raw)}\r\nConnection: close\r\n\r\n".encode("ascii")
+                + raw
+            )
+
+    def _serve() -> None:
+        while not stop_ev.is_set():
+            try:
+                c, _ = srv.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            threading.Thread(target=_handle, args=(c,), daemon=True).start()
+
+    srv_thread = threading.Thread(target=_serve, daemon=True)
+    srv_thread.start()
+
+    ro_seed = tmp_path / "secret.ro"
+    ro_seed.write_text("readonly-data", encoding="utf-8")
+
+    try:
+        profile = {
+            "image": "python:3.12-slim",
+            "workdir": "/workspace",
+            "egress": "allow_all",
+            "seed_files": [{"src": str(ro_seed), "dest": "secret.ro", "readonly": True}],
+        }
+        cfg = {
+            "backend": "daytona",
+            "api_url": base_url,
+            "api_key": "day-py-key",
+            "target": "eu",
+            "profiles": {"dev": profile},
+        }
+        mgr = AgentSandboxManager(cfg, base_dir=tmp_path, threads=InMemoryThreadStore())
+        try:
+            assert isinstance(mgr.provider, DaytonaSandboxProvider)
+            sbx, lease, created, _ = mgr.acquire("Worker", "th-1", "dev", profile)
+            assert created is True
+            assert lease.sandbox_id == "daytona-py-42"
+            assert poll_count["n"] >= 2
+
+            create_body = next(json.loads(b) for m, t, b in requests_log if m == "POST" and t == "/sandbox")
+            assert create_body["target"] == "eu"
+            dockerfile = create_body["buildInfo"]["dockerfileContent"]
+            assert "FROM python:3.12-slim" in dockerfile
+            assert "WORKDIR /workspace" in dockerfile
+            assert create_body["labels"]["autoorg.dev/agent"] == safe_token("Worker")
+            assert any(m == "GET" and t == "/sandbox/daytona-py-42/toolbox-proxy-url" for m, t, _ in requests_log)
+
+            res = sbx.exec("echo hello-daytona", timeout_sec=15)
+            assert res.exit_code == 0
+            assert res.stdout == "hello-daytona\n"
+            assert res.timed_out is False
+
+            files = sbx.list_files(".")
+            assert len(files) == 2
+            assert any(f.path == "secret.ro" and f.readonly for f in files)
+
+            assert len(exec_payloads) >= 5
+            assert all(str(p["command"]).startswith("/bin/sh -c ") for p in exec_payloads)
+            assert any(p.get("cwd") == "/" and "mkdir -p" in str(p["command"]) for p in exec_payloads)
+            assert any("chmod a-w" in str(p["command"]) and "/workspace/secret.ro" in str(p["command"]) for p in exec_payloads)
+
+            with pytest.raises(SandboxError) as ro_exc:
+                sbx.write_file_text("secret.ro", "mutated")
+            assert ro_exc.value.code == "READ_ONLY_VIOLATION"
+
+            snap_lease = mgr.snapshot("Worker", "th-1")
+            assert snap_lease is not None and snap_lease.snapshot_id == "snap-daytona-py-99"
+            assert any(m == "POST" and t == "/sandbox/daytona-py-42/snapshot" for m, t, _ in requests_log)
+
+            assert mgr.destroy("Worker", "th-1", purge_workspace=True) is True
+            assert any(m == "DELETE" and t == "/sandbox/daytona-py-42" for m, t, _ in requests_log)
+        finally:
+            mgr.close()
+    finally:
+        stop_ev.set()
+        srv.close()
+        srv_thread.join(timeout=2)
+
+
+def test_daytona_and_remote_api_stale_lease_recovery_reap_idle_and_timed_out(tmp_path: Path) -> None:
+    from datetime import datetime, timedelta, timezone
+    from autoorg_core.sandbox import ThreadBackedSandboxLeaseStore
+    from autoorg_core.sandbox_cloud import CloudSandboxProvider
+
+    counters = {"day": 0, "rem": 0}
+    dead_day: set[str] = set()
+    dead_rem: set[str] = set()
+    deleted_day: list[str] = []
+    snapshotted_day: list[str] = []
+    deleted_rem: list[str] = []
+    stop_ev = threading.Event()
+
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(("127.0.0.1", 0))
+    port = srv.getsockname()[1]
+    srv.listen(16)
+    srv.settimeout(0.2)
+    base_url = f"http://127.0.0.1:{port}"
+
+    def _handle(conn: socket.socket) -> None:
+        with conn:
+            try:
+                method, target, _hdrs, body, _left = _read_raw_http_request(conn)
+            except Exception:
+                return
+            body_text = body.decode("utf-8", errors="replace")
+            status = 200
+            resp_obj: dict = {}
+
+            if method == "POST" and target == "/sandbox":
+                counters["day"] += 1
+                sid = f"day-{counters['day']}"
+                resp_obj = {"id": sid, "state": "started", "toolboxProxyUrl": f"{base_url}/toolbox"}
+            elif method == "POST" and target.startswith("/toolbox/") and target.endswith("/process/execute"):
+                sid = target.split("/")[2]
+                if sid in dead_day:
+                    status = 404
+                    resp_obj = {"message": "The sandbox was not found"}
+                else:
+                    doc = json.loads(body_text)
+                    cmd = str(doc.get("command") or "")
+                    if "HANG_CLIENT" in cmd:
+                        stop_ev.wait(timeout=6.0)
+                        return
+                    if "SERVER_TIMEOUT_JSON" in cmd:
+                        resp_obj = {"exitCode": 124, "result": "command timed out", "timedOut": True}
+                    elif "SERVER_TIMEOUT_504" in cmd:
+                        status = 504
+                        resp_obj = {"message": "Gateway Timeout"}
+                    else:
+                        resp_obj = {"exitCode": 0, "result": f"ok:{sid}"}
+            elif method == "POST" and target.startswith("/sandbox/") and target.endswith("/snapshot"):
+                sid = target.split("/")[2]
+                snapshotted_day.append(sid)
+                resp_obj = {"snapshotId": f"snap-{sid}"}
+            elif method == "DELETE" and target.startswith("/sandbox/"):
+                sid = target.split("/")[2]
+                deleted_day.append(sid)
+                resp_obj = {}
+            elif method == "POST" and target == "/sandboxes":
+                counters["rem"] += 1
+                sid = f"rem-{counters['rem']}"
+                resp_obj = {"id": sid}
+            elif method == "POST" and target.startswith("/sandboxes/") and target.endswith("/exec"):
+                sid = target.split("/")[2]
+                if sid in dead_rem:
+                    status = 502
+                    resp_obj = {"message": "Bad Gateway: sandbox gone"}
+                else:
+                    doc = json.loads(body_text)
+                    cmd = str(doc.get("command") or "")
+                    if "REMOTE_TIMEOUT" in cmd:
+                        resp_obj = {"exitCode": 0, "stdout": "", "stderr": "timed out", "timed_out": True}
+                    else:
+                        resp_obj = {"exitCode": 0, "stdout": f"ok:{sid}", "stderr": ""}
+            elif method == "DELETE" and target.startswith("/sandboxes/"):
+                sid = target.split("/")[2]
+                deleted_rem.append(sid)
+                resp_obj = {}
+
+            raw = json.dumps(resp_obj).encode("utf-8")
+            conn.sendall(
+                f"HTTP/1.1 {status} Status\r\nContent-Type: application/json\r\nContent-Length: {len(raw)}\r\nConnection: close\r\n\r\n".encode("ascii")
+                + raw
+            )
+
+    def _serve() -> None:
+        while not stop_ev.is_set():
+            try:
+                c, _ = srv.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            threading.Thread(target=_handle, args=(c,), daemon=True).start()
+
+    srv_thread = threading.Thread(target=_serve, daemon=True)
+    srv_thread.start()
+
+    try:
+        profile = {"image": "python:3.12-slim", "egress": "allow_all"}
+        day_cfg = {
+            "backend": "daytona",
+            "api_url": base_url,
+            "idle_ttl_minutes": 10,
+            "snapshot_on_idle": True,
+            "profiles": {"p": profile},
+        }
+        mgr = AgentSandboxManager(day_cfg, base_dir=tmp_path, threads=InMemoryThreadStore())
+        try:
+            sbx, _, _, _ = mgr.acquire("Worker", "th-rec", "p", profile)
+            assert sbx.sandbox_id == "day-1"
+            assert sbx.exec("echo hi").stdout == "ok:day-1"
+
+            # Stale-lease 404 recovery
+            dead_day.add("day-1")
+            rec = sbx.exec("echo recovered")
+            assert rec.exit_code == 0
+            assert rec.stdout == "ok:day-2"
+            assert sbx.sandbox_id == "day-2"
+            assert mgr.lease_store.load("Worker", "th-rec").sandbox_id == "day-2"
+
+            # timed_out propagation: JSON, HTTP 504, and client timeout
+            to_json = sbx.exec("SERVER_TIMEOUT_JSON", timeout_sec=2)
+            assert to_json.timed_out is True and to_json.exit_code != 0
+
+            to_504 = sbx.exec("SERVER_TIMEOUT_504", timeout_sec=2)
+            assert to_504.timed_out is True and to_504.exit_code != 0
+
+            to_client = sbx.exec("HANG_CLIENT", timeout_sec=1)
+            assert to_client.timed_out is True and to_client.exit_code != 0
+
+            # reap_idle respects active turns and snapshots before deleting
+            sbx_idle, idle_lease, _, _ = mgr.acquire("Worker", "th-idle", "p", profile)
+            assert sbx_idle.sandbox_id == "day-3"
+            idle_lease.last_active_utc = (datetime.now(timezone.utc) - timedelta(hours=2)).isoformat().replace("+00:00", "Z")
+            mgr.lease_store.save(idle_lease)
+
+            mgr.begin_turn("Worker", "th-idle")
+            assert mgr.reap_idle() == 0
+            mgr.end_turn("Worker", "th-idle")
+
+            assert mgr.reap_idle() == 1
+            assert "day-3" in snapshotted_day
+            assert "day-3" in deleted_day
+            archived = mgr.lease_store.load("Worker", "th-idle")
+            assert archived is not None and archived.state == "archived" and archived.snapshot_id == "snap-day-3"
+        finally:
+            mgr.close()
+
+        # Generic remote provider (CloudSandboxProvider) stale-lease 502 recovery, timed_out, and reap_idle
+        rem_store = ThreadBackedSandboxLeaseStore(InMemoryThreadStore())
+        rem_prov = CloudSandboxProvider(
+            "e2b",
+            {"api_url": base_url, "idle_ttl_minutes": 5, "snapshot_on_idle": False},
+            base_dir=tmp_path,
+            lease_store=rem_store,
+        )
+        try:
+            r_sbx, _, _, _ = rem_prov.acquire("RemAgent", "t-1", "p", profile)
+            assert r_sbx.sandbox_id == "rem-1"
+
+            dead_rem.add("rem-1")
+            r_rec = r_sbx.exec("echo after-502")
+            assert r_rec.exit_code == 0 and r_rec.stdout == "ok:rem-2"
+            assert r_sbx.sandbox_id == "rem-2"
+
+            r_to = r_sbx.exec("REMOTE_TIMEOUT", timeout_sec=2)
+            assert r_to.timed_out is True and r_to.exit_code != 0
+
+            _, r_idle_lease, _, _ = rem_prov.acquire("RemAgent", "t-idle", "p", profile)
+            r_idle_lease.last_active_utc = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat().replace("+00:00", "Z")
+            rem_store.save(r_idle_lease)
+            assert rem_prov.reap_idle(300.0, False) == 1
+            assert "rem-3" in deleted_rem
+            assert rem_store.load("RemAgent", "t-idle").state == "terminated"
+        finally:
+            rem_prov.close()
+    finally:
+        stop_ev.set()
+        srv.close()
+        srv_thread.join(timeout=2)
+

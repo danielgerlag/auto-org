@@ -38,6 +38,7 @@
     <ProjectReference Include="..\..\src\maf\AutoOrg.Persistence.Gcs\AutoOrg.Persistence.Gcs.csproj" />
     <ProjectReference Include="..\..\src\maf\AutoOrg.Persistence.S3\AutoOrg.Persistence.S3.csproj" />
     <ProjectReference Include="..\..\src\maf\AutoOrg.Sandbox.Docker\AutoOrg.Sandbox.Docker.csproj" />
+    <ProjectReference Include="..\..\src\maf\AutoOrg.Sandbox.Daytona\AutoOrg.Sandbox.Daytona.csproj" />
     <ProjectReference Include="..\..\src\maf\AutoOrg.Sandbox.E2B\AutoOrg.Sandbox.E2B.csproj" />
     <ProjectReference Include="..\..\src\maf\AutoOrg.Sandbox.Kubernetes\AutoOrg.Sandbox.Kubernetes.csproj" />
     <ProjectReference Include="..\..\src\maf\AutoOrg.Telemetry.Otlp\AutoOrg.Telemetry.Otlp.csproj" />

@@ -8,6 +8,7 @@ using System.Text.Json;
 using AutoOrg.Core;
 using AutoOrg.Runtime;
 using AutoOrg.Runtime.Maf;
+using AutoOrg.Sandbox.Daytona;
 using AutoOrg.Sandbox.Docker;
 using AutoOrg.Sandbox.Kubernetes;
 using Microsoft.AspNetCore.Builder;
@@ -22,6 +23,7 @@ public sealed class DirectSandboxApiTests
 {
     public DirectSandboxApiTests()
     {
+        DaytonaSandboxProviders.Register();
         DockerSandboxProviders.Register();
         KubernetesSandboxProviders.Register();
     }
@@ -1614,15 +1616,30 @@ public sealed class DirectSandboxApiTests
                     await using (var s = tcp.GetStream())
                     {
                         var (method, target, _, body, _) = await ReadRawHttpRequestAsync(s, cts.Token);
-                        if (method == "POST" && target == "/sandboxes")
+                        if (method == "POST" && target == "/sandbox")
                         {
                             capturedBodies.Enqueue(JsonDocument.Parse(body));
                             var st = Volatile.Read(ref nextStatusCode);
                             var respBody = st >= 400
                                 ? (nextErrorBody ?? """{"message":"provider error"}""")
-                                : """{"id":"sbx-remote-1"}""";
+                                : $$"""{"id":"sbx-remote-1","state":"started","toolboxProxyUrl":"{{mockUrl}}/toolbox"}""";
                             var bytes = Encoding.UTF8.GetBytes(respBody);
                             var hdr = $"HTTP/1.1 {st} Status\r\nContent-Type: application/json\r\nContent-Length: {bytes.Length}\r\nConnection: close\r\n\r\n";
+                            await s.WriteAsync(Encoding.ASCII.GetBytes(hdr));
+                            await s.WriteAsync(bytes);
+                        }
+                        else if (method == "GET" && target == "/sandbox/sbx-remote-1")
+                        {
+                            var respBody = $$"""{"id":"sbx-remote-1","state":"started","toolboxProxyUrl":"{{mockUrl}}/toolbox"}""";
+                            var bytes = Encoding.UTF8.GetBytes(respBody);
+                            var hdr = $"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {bytes.Length}\r\nConnection: close\r\n\r\n";
+                            await s.WriteAsync(Encoding.ASCII.GetBytes(hdr));
+                            await s.WriteAsync(bytes);
+                        }
+                        else if (method == "POST" && target.EndsWith("/process/execute", StringComparison.Ordinal))
+                        {
+                            var bytes = Encoding.UTF8.GetBytes("""{"exitCode":0,"result":""}""");
+                            var hdr = $"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {bytes.Length}\r\nConnection: close\r\n\r\n";
                             await s.WriteAsync(Encoding.ASCII.GetBytes(hdr));
                             await s.WriteAsync(bytes);
                         }
@@ -1686,7 +1703,7 @@ public sealed class DirectSandboxApiTests
                 });
             await using (var mgr = AgentSandboxManager.TryCreate(e2bTlsBinding, null, new InMemoryAgentThreadStore(), null, "node-e2b-tls")!)
             {
-                var remoteProvider = Assert.IsType<RemoteApiSandboxProvider>(mgr.Provider);
+                var remoteProvider = Assert.IsType<DaytonaSandboxProvider>(mgr.Provider);
                 remoteProvider.ProxyHostResolver = (_, _) => Task.FromResult(new[]
                 {
                     IPAddress.Parse("198.51.100.20"),
@@ -2347,6 +2364,407 @@ public sealed class DirectSandboxApiTests
         var leftover = new byte[leftoverLen];
         if (leftoverLen > 0) buf.CopyTo(leftoverStart, leftover, 0, leftoverLen);
         return (reqLine[0], reqLine[1], headers, Encoding.UTF8.GetString(bodyBytes), leftover);
+    }
+
+    [Fact]
+    public async Task Daytona_NativeApi_CreatePollExecDeleteSnapshot_ZshSafeSh_Workdir_And_ReadOnlySeeds()
+    {
+        var requests = new ConcurrentQueue<(string Method, string Target, string Body)>();
+        var execBodies = new ConcurrentQueue<JsonDocument>();
+        int pollCount = 0;
+        var cts = new CancellationTokenSource();
+        var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        var baseUrl = $"http://127.0.0.1:{port}";
+
+        var srvTask = Task.Run(async () =>
+        {
+            while (!cts.IsCancellationRequested)
+            {
+                TcpClient tcp;
+                try { tcp = await listener.AcceptTcpClientAsync(cts.Token); }
+                catch { break; }
+                _ = Task.Run(async () =>
+                {
+                    using (tcp)
+                    await using (var s = tcp.GetStream())
+                    {
+                        var (method, target, _, body, _) = await ReadRawHttpRequestAsync(s, cts.Token);
+                        requests.Enqueue((method, target, body));
+                        string respBody;
+                        int status = 200;
+
+                        if (method == "POST" && target == "/sandbox")
+                        {
+                            respBody = """{"id":"daytona-sbx-42","state":"creating"}""";
+                        }
+                        else if (method == "GET" && target == "/sandbox/daytona-sbx-42")
+                        {
+                            int n = Interlocked.Increment(ref pollCount);
+                            respBody = n < 2
+                                ? """{"id":"daytona-sbx-42","state":"starting"}"""
+                                : """{"id":"daytona-sbx-42","state":"started"}""";
+                        }
+                        else if (method == "GET" && target == "/sandbox/daytona-sbx-42/toolbox-proxy-url")
+                        {
+                            respBody = $$"""{"url":"{{baseUrl}}/toolbox"}""";
+                        }
+                        else if (method == "POST" && target == "/toolbox/daytona-sbx-42/process/execute")
+                        {
+                            var doc = JsonDocument.Parse(body);
+                            execBodies.Enqueue(doc);
+                            var cmd = doc.RootElement.GetProperty("command").GetString() ?? "";
+                            if (cmd.Contains("wc -c", StringComparison.Ordinal) && cmd.Contains("printf", StringComparison.Ordinal))
+                                respBody = """{"exitCode":0,"result":"f\t12\treadme.txt\nf\t5\tsecret.ro\n"}""";
+                            else if (cmd.Contains("echo hello-daytona", StringComparison.Ordinal))
+                                respBody = """{"exitCode":0,"result":"hello-daytona\n"}""";
+                            else
+                                respBody = """{"exitCode":0,"result":""}""";
+                        }
+                        else if (method == "POST" && target == "/sandbox/daytona-sbx-42/snapshot")
+                        {
+                            respBody = """{"snapshotId":"snap-daytona-99"}""";
+                        }
+                        else if (method == "DELETE" && target == "/sandbox/daytona-sbx-42")
+                        {
+                            respBody = """{}""";
+                        }
+                        else
+                        {
+                            status = 404;
+                            respBody = """{"message":"not found"}""";
+                        }
+
+                        var bytes = Encoding.UTF8.GetBytes(respBody);
+                        var hdr = $"HTTP/1.1 {status} Status\r\nContent-Type: application/json\r\nContent-Length: {bytes.Length}\r\nConnection: close\r\n\r\n";
+                        await s.WriteAsync(Encoding.ASCII.GetBytes(hdr));
+                        await s.WriteAsync(bytes);
+                        await s.FlushAsync();
+                    }
+                });
+            }
+        });
+
+        var tempSeedDir = Path.Combine(Path.GetTempPath(), $"aorg-daytona-seed-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempSeedDir);
+        var roSeedPath = Path.Combine(tempSeedDir, "secret.ro");
+        await File.WriteAllTextAsync(roSeedPath, "readonly-data");
+
+        try
+        {
+            var profile = new SandboxProfileEntry(
+                Name: "dev",
+                Image: "python:3.12-slim",
+                Workdir: "/workspace",
+                Egress: "allow_all",
+                SeedFiles: [new SandboxSeedFileEntry(SourcePath: roSeedPath, DestinationPath: "secret.ro", ReadOnly: true)]);
+            var binding = new SandboxBindingEntry(
+                Backend: "daytona",
+                Profiles: new Dictionary<string, SandboxProfileEntry> { ["dev"] = profile },
+                Options: new Dictionary<string, string>
+                {
+                    ["api_url"] = baseUrl,
+                    ["api_key"] = "day-test-key",
+                    ["target"] = "us"
+                });
+
+            await using var mgr = AgentSandboxManager.TryCreate(binding, tempSeedDir, new InMemoryAgentThreadStore(), null, "node-day-1")!;
+            Assert.IsType<DaytonaSandboxProvider>(mgr.Provider);
+
+            var acq = await mgr.AcquireAsync("Worker", "th-1", profile);
+            Assert.True(acq.Created);
+            Assert.Equal("daytona-sbx-42", acq.Lease.SandboxId);
+            Assert.True(pollCount >= 2);
+
+            // Verify native POST /sandbox payload (buildInfo.dockerfileContent, labels, target, env)
+            var createReq = requests.First(r => r.Method == "POST" && r.Target == "/sandbox");
+            using (var createDoc = JsonDocument.Parse(createReq.Body))
+            {
+                var root = createDoc.RootElement;
+                Assert.Equal("us", root.GetProperty("target").GetString());
+                var dockerfile = root.GetProperty("buildInfo").GetProperty("dockerfileContent").GetString()!;
+                Assert.Contains("FROM python:3.12-slim", dockerfile, StringComparison.Ordinal);
+                Assert.Contains("WORKDIR /workspace", dockerfile, StringComparison.Ordinal);
+                Assert.Equal(SandboxConventions.SafeToken("Worker"), root.GetProperty("labels").GetProperty("autoorg.dev/agent").GetString());
+            }
+
+            // Verify toolbox-proxy-url was discovered
+            Assert.Contains(requests, r => r.Method == "GET" && r.Target == "/sandbox/daytona-sbx-42/toolbox-proxy-url");
+
+            // Execute command & list files
+            var execRes = await acq.Sandbox.ExecAsync(new SandboxExecRequest("echo hello-daytona", TimeoutSeconds: 15));
+            Assert.Equal(0, execRes.ExitCode);
+            Assert.Equal("hello-daytona\n", execRes.Stdout);
+            Assert.False(execRes.TimedOut);
+
+            var files = await acq.Sandbox.ListFilesAsync(".");
+            Assert.Equal(2, files.Count);
+            Assert.Contains(files, f => f.Path == "secret.ro" && f.ReadOnly);
+
+            // Verify all exec commands were wrapped in /bin/sh -c, workdir mkdir ran at cwd="/", and chmod a-w ran on read-only seed
+            var allExecs = execBodies.ToList();
+            Assert.True(allExecs.Count >= 5);
+            Assert.All(allExecs, d => Assert.StartsWith("/bin/sh -c ", d.RootElement.GetProperty("command").GetString()!, StringComparison.Ordinal));
+            Assert.Contains(allExecs, d =>
+                d.RootElement.GetProperty("cwd").GetString() == "/"
+                && d.RootElement.GetProperty("command").GetString()!.Contains("mkdir -p", StringComparison.Ordinal));
+            Assert.Contains(allExecs, d =>
+                d.RootElement.GetProperty("command").GetString()!.Contains("chmod a-w", StringComparison.Ordinal)
+                && d.RootElement.GetProperty("command").GetString()!.Contains("/workspace/secret.ro", StringComparison.Ordinal));
+
+            // Read-only file tool enforcement still blocks writes
+            await Assert.ThrowsAsync<SandboxException>(() => acq.Sandbox.WriteFileTextAsync("secret.ro", "mutated"));
+
+            // Snapshot & Destroy use native /sandbox/{id}/snapshot and DELETE /sandbox/{id}
+            var snapLease = await mgr.SnapshotAsync("Worker", "th-1");
+            Assert.NotNull(snapLease);
+            Assert.Equal("snap-daytona-99", snapLease!.SnapshotId);
+            Assert.Contains(requests, r => r.Method == "POST" && r.Target == "/sandbox/daytona-sbx-42/snapshot");
+
+            Assert.True(await mgr.DestroyAsync("Worker", "th-1", purgeWorkspace: true));
+            Assert.Contains(requests, r => r.Method == "DELETE" && r.Target == "/sandbox/daytona-sbx-42");
+
+            foreach (var d in allExecs) d.Dispose();
+        }
+        finally
+        {
+            cts.Cancel();
+            listener.Stop();
+            try { await srvTask; } catch { }
+            try { Directory.Delete(tempSeedDir, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public async Task Daytona_And_RemoteApi_StaleLeaseRecovery_ReapIdle_And_TimedOut()
+    {
+        int daytonaSeq = 0;
+        int remoteSeq = 0;
+        var deletedDaytonaIds = new ConcurrentBag<string>();
+        var snapshottedDaytonaIds = new ConcurrentBag<string>();
+        var deletedRemoteIds = new ConcurrentBag<string>();
+        var deadDaytonaIds = new ConcurrentDictionary<string, byte>(StringComparer.Ordinal);
+        var deadRemoteIds = new ConcurrentDictionary<string, byte>(StringComparer.Ordinal);
+
+        var cts = new CancellationTokenSource();
+        var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        var baseUrl = $"http://127.0.0.1:{port}";
+
+        var srvTask = Task.Run(async () =>
+        {
+            while (!cts.IsCancellationRequested)
+            {
+                TcpClient tcp;
+                try { tcp = await listener.AcceptTcpClientAsync(cts.Token); }
+                catch { break; }
+                _ = Task.Run(async () =>
+                {
+                    using (tcp)
+                    await using (var s = tcp.GetStream())
+                    {
+                        var (method, target, _, body, _) = await ReadRawHttpRequestAsync(s, cts.Token);
+                        int status = 200;
+                        string respBody = "{}";
+
+                        if (method == "POST" && target == "/sandbox")
+                        {
+                            var id = $"day-{Interlocked.Increment(ref daytonaSeq)}";
+                            respBody = $$"""{"id":"{{id}}","state":"started","toolboxProxyUrl":"{{baseUrl}}/toolbox"}""";
+                        }
+                        else if (method == "POST" && target.StartsWith("/toolbox/", StringComparison.Ordinal) && target.EndsWith("/process/execute", StringComparison.Ordinal))
+                        {
+                            var id = target.Split('/')[2];
+                            if (deadDaytonaIds.ContainsKey(id))
+                            {
+                                status = 404;
+                                respBody = """{"message":"The sandbox was not found"}""";
+                            }
+                            else
+                            {
+                                using var doc = JsonDocument.Parse(body);
+                                var cmd = doc.RootElement.GetProperty("command").GetString() ?? "";
+                                if (cmd.Contains("HANG_CLIENT", StringComparison.Ordinal))
+                                {
+                                    try { await Task.Delay(TimeSpan.FromSeconds(10), cts.Token); } catch { return; }
+                                    respBody = """{"exitCode":0,"result":"late"}""";
+                                }
+                                else if (cmd.Contains("SERVER_TIMEOUT_JSON", StringComparison.Ordinal))
+                                {
+                                    respBody = """{"exitCode":124,"result":"command timed out","timedOut":true}""";
+                                }
+                                else if (cmd.Contains("SERVER_TIMEOUT_504", StringComparison.Ordinal))
+                                {
+                                    status = 504;
+                                    respBody = """{"message":"Gateway Timeout"}""";
+                                }
+                                else
+                                {
+                                    respBody = $$"""{"exitCode":0,"result":"ok:{{id}}"}""";
+                                }
+                            }
+                        }
+                        else if (method == "POST" && target.StartsWith("/sandbox/", StringComparison.Ordinal) && target.EndsWith("/snapshot", StringComparison.Ordinal))
+                        {
+                            var id = target.Split('/')[2];
+                            snapshottedDaytonaIds.Add(id);
+                            respBody = $$"""{"snapshotId":"snap-{{id}}"}""";
+                        }
+                        else if (method == "DELETE" && target.StartsWith("/sandbox/", StringComparison.Ordinal))
+                        {
+                            var id = target.Split('/')[2];
+                            deletedDaytonaIds.Add(id);
+                            respBody = "{}";
+                        }
+                        else if (method == "POST" && target == "/sandboxes")
+                        {
+                            var id = $"rem-{Interlocked.Increment(ref remoteSeq)}";
+                            respBody = $$"""{"id":"{{id}}"}""";
+                        }
+                        else if (method == "POST" && target.StartsWith("/sandboxes/", StringComparison.Ordinal) && target.EndsWith("/exec", StringComparison.Ordinal))
+                        {
+                            var id = target.Split('/')[2];
+                            if (deadRemoteIds.ContainsKey(id))
+                            {
+                                status = 502;
+                                respBody = """{"message":"Bad Gateway: sandbox gone"}""";
+                            }
+                            else
+                            {
+                                using var doc = JsonDocument.Parse(body);
+                                var cmd = doc.RootElement.GetProperty("command").GetString() ?? "";
+                                if (cmd.Contains("REMOTE_TIMEOUT", StringComparison.Ordinal))
+                                {
+                                    respBody = """{"exitCode":0,"stdout":"","stderr":"timed out","timed_out":true}""";
+                                }
+                                else
+                                {
+                                    respBody = $$"""{"exitCode":0,"stdout":"ok:{{id}}","stderr":""}""";
+                                }
+                            }
+                        }
+                        else if (method == "DELETE" && target.StartsWith("/sandboxes/", StringComparison.Ordinal))
+                        {
+                            var id = target.Split('/')[2];
+                            deletedRemoteIds.Add(id);
+                            respBody = "{}";
+                        }
+
+                        var bytes = Encoding.UTF8.GetBytes(respBody);
+                        var hdr = $"HTTP/1.1 {status} Status\r\nContent-Type: application/json\r\nContent-Length: {bytes.Length}\r\nConnection: close\r\n\r\n";
+                        await s.WriteAsync(Encoding.ASCII.GetBytes(hdr));
+                        await s.WriteAsync(bytes);
+                        await s.FlushAsync();
+                    }
+                });
+            }
+        });
+
+        try
+        {
+            // 1. Daytona: stale-lease 404 recovery + timed_out propagation + ReapIdleAsync (respecting active turns & snapshot_on_idle)
+            var profile = new SandboxProfileEntry(Name: "p", Image: "python:3.12-slim", Egress: "allow_all");
+            var dayBinding = new SandboxBindingEntry(
+                Backend: "daytona",
+                IdleTtlMinutes: 10,
+                SnapshotOnIdle: true,
+                Profiles: new Dictionary<string, SandboxProfileEntry> { ["p"] = profile },
+                Options: new Dictionary<string, string> { ["api_url"] = baseUrl });
+
+            var threads = new InMemoryAgentThreadStore();
+            await using (var mgr = AgentSandboxManager.TryCreate(dayBinding, null, threads, null, "node-day-rec")!)
+            {
+                var acq = await mgr.AcquireAsync("Worker", "th-rec", profile);
+                Assert.Equal("day-1", acq.Sandbox.SandboxId);
+                var ok1 = await acq.Sandbox.ExecAsync(new SandboxExecRequest("echo hi"));
+                Assert.Equal("ok:day-1", ok1.Stdout);
+
+                // Externally kill day-1 -> next ExecAsync hits 404, recovers to day-2, and succeeds
+                deadDaytonaIds["day-1"] = 1;
+                var ok2 = await acq.Sandbox.ExecAsync(new SandboxExecRequest("echo recovered"));
+                Assert.Equal(0, ok2.ExitCode);
+                Assert.Equal("ok:day-2", ok2.Stdout);
+                Assert.Equal("day-2", acq.Sandbox.SandboxId);
+                var updatedLease = await mgr.LeaseStore.LoadAsync("Worker", "th-rec");
+                Assert.Equal("day-2", updatedLease?.SandboxId);
+
+                // Timeout propagation: JSON timedOut, HTTP 504, and client-side timeout
+                var toJson = await acq.Sandbox.ExecAsync(new SandboxExecRequest("SERVER_TIMEOUT_JSON", TimeoutSeconds: 2));
+                Assert.True(toJson.TimedOut);
+                Assert.NotEqual(0, toJson.ExitCode);
+
+                var to504 = await acq.Sandbox.ExecAsync(new SandboxExecRequest("SERVER_TIMEOUT_504", TimeoutSeconds: 2));
+                Assert.True(to504.TimedOut);
+                Assert.NotEqual(0, to504.ExitCode);
+
+                var toClient = await acq.Sandbox.ExecAsync(new SandboxExecRequest("HANG_CLIENT", TimeoutSeconds: 1));
+                Assert.True(toClient.TimedOut);
+                Assert.NotEqual(0, toClient.ExitCode);
+
+                // ReapIdleAsync respects active turns
+                var oldLease = (await mgr.LeaseStore.LoadAsync("Worker", "th-rec"))! with { LastActiveUtc = DateTimeOffset.UtcNow.AddHours(-2) };
+                await mgr.LeaseStore.SaveAsync(oldLease);
+                // Reset in-memory lastExec via a fresh provider or pass negative idleTtl? Better: test via negative/zero TTL?
+                // Let's acquire a second sandbox on th-idle that hasn't exec'd, backdate its lease, and test both active-turn guard and idle reap!
+                var acqIdle = await mgr.AcquireAsync("Worker", "th-idle", profile);
+                Assert.Equal("day-3", acqIdle.Sandbox.SandboxId);
+                var idleLease = (await mgr.LeaseStore.LoadAsync("Worker", "th-idle"))! with { LastActiveUtc = DateTimeOffset.UtcNow.AddHours(-2) };
+                await mgr.LeaseStore.SaveAsync(idleLease);
+
+                mgr.BeginTurn("Worker", "th-idle");
+                Assert.Equal(0, await mgr.ReapIdleAsync());
+                mgr.EndTurn("Worker", "th-idle");
+
+                int reaped = await mgr.ReapIdleAsync();
+                Assert.Equal(1, reaped);
+                Assert.Contains("day-3", snapshottedDaytonaIds);
+                Assert.Contains("day-3", deletedDaytonaIds);
+                var archivedLease = await mgr.LeaseStore.LoadAsync("Worker", "th-idle");
+                Assert.Equal("archived", archivedLease?.State);
+                Assert.Equal("snap-day-3", archivedLease?.SnapshotId);
+            }
+
+            // 2. Generic RemoteApiSandboxProvider: stale-lease 502 recovery, timed_out, and ReapIdleAsync
+            var remThreads = new InMemoryAgentThreadStore();
+            var remLeaseStore = new ThreadBackedSandboxLeaseStore(remThreads, null);
+            var remBinding = new SandboxBindingEntry(
+                Backend: "remote_custom",
+                IdleTtlMinutes: 5,
+                SnapshotOnIdle: false,
+                Profiles: new Dictionary<string, SandboxProfileEntry> { ["p"] = profile },
+                Options: new Dictionary<string, string> { ["api_url"] = baseUrl });
+            var remCtx = new SandboxProviderContext(remBinding, null, remLeaseStore, null, "node-rem", null, null, null);
+            await using (var remProvider = new RemoteApiSandboxProvider("remote_custom", remCtx))
+            {
+                var rAcq = await remProvider.AcquireAsync("RemAgent", "t-1", profile);
+                Assert.Equal("rem-1", rAcq.Sandbox.SandboxId);
+
+                deadRemoteIds["rem-1"] = 1;
+                var rRec = await rAcq.Sandbox.ExecAsync(new SandboxExecRequest("echo after-502"));
+                Assert.Equal(0, rRec.ExitCode);
+                Assert.Equal("ok:rem-2", rRec.Stdout);
+                Assert.Equal("rem-2", rAcq.Sandbox.SandboxId);
+
+                var rTo = await rAcq.Sandbox.ExecAsync(new SandboxExecRequest("REMOTE_TIMEOUT", TimeoutSeconds: 2));
+                Assert.True(rTo.TimedOut);
+                Assert.NotEqual(0, rTo.ExitCode);
+
+                var rIdleAcq = await remProvider.AcquireAsync("RemAgent", "t-idle", profile);
+                var rIdleLease = (await remLeaseStore.LoadAsync("RemAgent", "t-idle"))! with { LastActiveUtc = DateTimeOffset.UtcNow.AddHours(-1) };
+                await remLeaseStore.SaveAsync(rIdleLease);
+                Assert.Equal(1, await remProvider.ReapIdleAsync(TimeSpan.FromMinutes(5), snapshotOnIdle: false));
+                Assert.Contains("rem-3", deletedRemoteIds);
+                Assert.Equal("terminated", (await remLeaseStore.LoadAsync("RemAgent", "t-idle"))?.State);
+            }
+        }
+        finally
+        {
+            cts.Cancel();
+            listener.Stop();
+            try { await srvTask; } catch { }
+        }
     }
 
     private static Dictionary<string, string> ParseQuery(string query)

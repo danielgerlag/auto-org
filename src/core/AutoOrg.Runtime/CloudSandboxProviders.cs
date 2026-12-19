@@ -553,6 +553,98 @@ internal static class CloudSandboxHelpers
             }
         }
     }
+
+    public static bool IsTimeoutMessage(string? text)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return false;
+        return text.Contains("timed out", StringComparison.OrdinalIgnoreCase)
+               || text.Contains("deadline exceeded", StringComparison.OrdinalIgnoreCase)
+               || text.Contains("execution timeout", StringComparison.OrdinalIgnoreCase)
+               || text.Contains("command timeout", StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>
+    /// Temporarily makes existing seed destination targets writable during trusted provisioning
+    /// (for example when restoring from a snapshot that already contains <c>chmod a-w</c> seeds).
+    /// </summary>
+    public static async Task PrepareSeedTargetsWritableAsync(
+        IAgentSandbox sandbox,
+        SandboxProviderContext ctx,
+        SandboxProfileEntry profile,
+        CancellationToken ct)
+    {
+        if (profile.SeedFiles is null || profile.SeedFiles.Count == 0) return;
+        var targets = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var sf in profile.SeedFiles)
+        {
+            var (_, destRel) = SandboxConventions.ResolveJailedPosixPath(profile.Workdir, sf.DestinationPath);
+            if (!string.IsNullOrWhiteSpace(sf.SourcePath))
+            {
+                var srcFull = SandboxConventions.ResolvePath(sf.SourcePath, ctx.BaseDirectory);
+                if (Directory.Exists(srcFull))
+                {
+                    foreach (var file in Directory.EnumerateFiles(srcFull, "*", SearchOption.AllDirectories))
+                    {
+                        var sub = Path.GetRelativePath(srcFull, file).Replace('\\', '/');
+                        var relOut = destRel == "." ? sub : $"{destRel}/{sub}";
+                        targets.Add(SandboxConventions.ResolveJailedPosixPath(profile.Workdir, relOut).AbsolutePath);
+                    }
+                }
+                else if (File.Exists(srcFull))
+                {
+                    var relOut = destRel == "." ? Path.GetFileName(srcFull) : destRel;
+                    targets.Add(SandboxConventions.ResolveJailedPosixPath(profile.Workdir, relOut).AbsolutePath);
+                }
+            }
+            else if (!string.IsNullOrWhiteSpace(sf.FileStoreScope) && !string.IsNullOrWhiteSpace(sf.FileId) && destRel != ".")
+            {
+                targets.Add(SandboxConventions.ResolveJailedPosixPath(profile.Workdir, destRel).AbsolutePath);
+            }
+        }
+        if (targets.Count == 0) return;
+        var quoted = targets.OrderBy(p => p, StringComparer.Ordinal).Select(ShellQuote);
+        var cmd = $"for p in {string.Join(" ", quoted)}; do [ -e \"$p\" ] && chmod u+w \"$p\" 2>/dev/null || true; done";
+        await sandbox.ExecAsync(new SandboxExecRequest(cmd, TimeoutSeconds: 30), ct).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Best-effort <c>chmod a-w</c> on read-only seed files inside remote sandboxes to deter accidental overwrites.
+    /// Strict read-only enforcement for remote backends is guaranteed at the sandbox file-tools layer
+    /// (<c>WriteFileBytesAsync</c>, <c>EditFileAsync</c>, <c>DeleteFileAsync</c>); shell commands running as the
+    /// file owner can still change permissions or replace files in writable parent directories.
+    /// </summary>
+    public static async Task EnforceReadOnlySeedFilesAsync(
+        IAgentSandbox sandbox,
+        string workdir,
+        IReadOnlyCollection<string> readOnlyPaths,
+        CancellationToken ct)
+    {
+        if (readOnlyPaths.Count == 0) return;
+        var quotedPaths = readOnlyPaths
+            .OrderBy(p => p, StringComparer.Ordinal)
+            .Select(rel => ShellQuote(SandboxConventions.ResolveJailedPosixPath(workdir, rel).AbsolutePath))
+            .ToList();
+        var cmd = $"chmod a-w {string.Join(" ", quotedPaths)}";
+        var res = await sandbox.ExecAsync(new SandboxExecRequest(cmd, TimeoutSeconds: 30), ct).ConfigureAwait(false);
+        if (res.ExitCode != 0)
+        {
+            var detail = !string.IsNullOrWhiteSpace(res.Stderr) ? res.Stderr : res.Stdout;
+            throw new SandboxException(SandboxErrorCode.ProviderError,
+                $"Failed to apply read-only permissions on seed files: {detail}");
+        }
+    }
+
+    public static string BuildDaytonaDockerfile(string image, string workdir)
+    {
+        var cleanImage = image.Trim();
+        var cleanWorkdir = string.IsNullOrWhiteSpace(workdir) ? "/workspace" : workdir.Trim();
+        if (cleanImage.IndexOfAny(['\r', '\n']) >= 0)
+            throw new SandboxException(SandboxErrorCode.ProviderError, "Sandbox profile 'image' must not contain newline characters.");
+        if (cleanWorkdir.IndexOfAny(['\r', '\n']) >= 0)
+            throw new SandboxException(SandboxErrorCode.ProviderError, "Sandbox profile 'workdir' must not contain newline characters.");
+        var qDir = ShellQuote(cleanWorkdir);
+        return $"FROM {cleanImage}\nRUN mkdir -p {qDir} && chmod 777 {qDir}\nWORKDIR {cleanWorkdir}\n";
+    }
 }
 
 /// <summary>
@@ -1557,16 +1649,21 @@ public sealed class AzureAcaSandboxProvider : IAgentSandboxProvider
 }
 
 /// <summary>
-/// Managed SaaS sandbox adapter for Daytona (`backend = "daytona"`).
+/// Generic remote HTTP sandbox adapter (`POST /sandboxes`, `POST /sandboxes/{id}/exec`,
+/// `POST /sandboxes/{id}/snapshot`, `DELETE /sandboxes/{id}`).
 /// </summary>
 public sealed class RemoteApiSandboxProvider : IAgentSandboxProvider
 {
+    private const int ControlPlaneTimeoutSeconds = 120;
+    private const int MaxAuditEvents = 1000;
+
     private readonly string _providerKind;
     private readonly SandboxProviderContext _ctx;
     private readonly string _baseUrl;
     private readonly string? _apiKey;
-    private readonly HttpClient _http = new() { Timeout = TimeSpan.FromSeconds(120) };
+    private readonly HttpClient _http = new() { Timeout = Timeout.InfiniteTimeSpan };
     private readonly ConcurrentDictionary<string, RemoteSandbox> _active = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, SemaphoreSlim> _sandboxLocks = new(StringComparer.Ordinal);
     private readonly ConcurrentQueue<SandboxAuditEvent> _audit = new();
 
     public string BackendName => _providerKind;
@@ -1585,18 +1682,54 @@ public sealed class RemoteApiSandboxProvider : IAgentSandboxProvider
         _apiKey = opts?.GetValueOrDefault("api_key") ?? Environment.GetEnvironmentVariable($"{envPrefix}_API_KEY");
     }
 
+    private static string Key(string agentName, string threadKey) => $"{agentName}::{threadKey}";
+
+    private SemaphoreSlim GetSandboxLock(string agentName, string threadKey)
+        => _sandboxLocks.GetOrAdd(Key(agentName, threadKey), _ => new SemaphoreSlim(1, 1));
+
+    private static bool IsLiveLeaseState(string? state)
+        => string.Equals(state, "running", StringComparison.OrdinalIgnoreCase)
+           || string.Equals(state, "snapshotted", StringComparison.OrdinalIgnoreCase);
+
+    internal static bool IsStaleStatus(HttpStatusCode statusCode)
+        => statusCode is HttpStatusCode.NotFound or HttpStatusCode.BadGateway;
+
+    internal void RecordAudit(string kind, string agentName, string threadKey, string summary, IReadOnlyDictionary<string, string>? attrs = null)
+    {
+        var ev = new SandboxAuditEvent(DateTimeOffset.UtcNow, kind, agentName, threadKey, summary, attrs);
+        _audit.Enqueue(ev);
+        while (_audit.Count > MaxAuditEvents && _audit.TryDequeue(out _)) { }
+        _ctx.OnAuditEvent?.Invoke(ev);
+    }
+
     public async Task<SandboxAcquireResult> AcquireAsync(string agentName, string threadKey, SandboxProfileEntry profile, CancellationToken ct = default)
     {
         CloudSandboxHelpers.ValidateCloudEgressPolicy(_providerKind, _ctx.Binding, profile);
+        var gate = GetSandboxLock(agentName, threadKey);
+        await gate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            return await AcquireUnderLockAsync(agentName, threadKey, profile, ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            gate.Release();
+        }
+    }
+
+    private async Task<SandboxAcquireResult> AcquireUnderLockAsync(string agentName, string threadKey, SandboxProfileEntry profile, CancellationToken ct)
+    {
         var existing = await _ctx.LeaseStore.LoadAsync(agentName, threadKey, ct).ConfigureAwait(false);
         var profileHash = SandboxConventions.ComputeProfileHash(profile, _ctx.BaseDirectory);
         var runtimePolicyHash = CloudSandboxHelpers.ComputeRuntimePolicyHash(profile);
         var requestedEgress = profile.Egress.Trim().ToLowerInvariant();
         var (networkPolicyHash, resolvedFirewallCidrs) = await ComputeDesiredNetworkPolicyAsync(profile, ct).ConfigureAwait(false);
 
-        if (existing is not null && requestedEgress is "deny_all" or "proxy_only")
+        bool existingIsLive = existing is not null && IsLiveLeaseState(existing.State);
+
+        if (existingIsLive && requestedEgress is "deny_all" or "proxy_only")
         {
-            var storedNetHash = existing.Metadata?.GetValueOrDefault("networkPolicyHash");
+            var storedNetHash = existing!.Metadata?.GetValueOrDefault("networkPolicyHash");
             if (!string.Equals(existing.ProfileHash, profileHash, StringComparison.Ordinal)
                 || !string.Equals(storedNetHash, networkPolicyHash, StringComparison.Ordinal))
             {
@@ -1606,10 +1739,10 @@ public sealed class RemoteApiSandboxProvider : IAgentSandboxProvider
             }
         }
 
-        var activeKey = $"{agentName}::{threadKey}";
-        bool isDaytonaTokenBound = existing is not null
+        var activeKey = Key(agentName, threadKey);
+        bool isDaytonaTokenBound = existingIsLive
             && string.Equals(_providerKind, "daytona", StringComparison.OrdinalIgnoreCase)
-            && string.Equals(existing.Metadata?.GetValueOrDefault("daytonaProxyTokenBound"), "true", StringComparison.OrdinalIgnoreCase);
+            && string.Equals(existing!.Metadata?.GetValueOrDefault("daytonaProxyTokenBound"), "true", StringComparison.OrdinalIgnoreCase);
 
         if (isDaytonaTokenBound)
         {
@@ -1642,19 +1775,98 @@ public sealed class RemoteApiSandboxProvider : IAgentSandboxProvider
                 "Destroy and recreate the sandbox lease so Daytona receives a fresh outboundProxyUrl.");
         }
 
+        bool needsCreate = !existingIsLive;
+        try
+        {
+            var (sbx, lease, hydrated) = await ProvisionSandboxAsync(
+                agentName, threadKey, profile, existing, needsCreate,
+                profileHash, runtimePolicyHash, networkPolicyHash, resolvedFirewallCidrs,
+                targetSandbox: null, ct).ConfigureAwait(false);
+            return new SandboxAcquireResult(sbx, lease, needsCreate, hydrated);
+        }
+        catch (StaleRemoteSandboxException) when (!needsCreate)
+        {
+            _active.TryRemove(activeKey, out _);
+            var staleLease = existing! with { State = "terminated" };
+            RecordAudit("lifecycle", agentName, threadKey,
+                $"Detected stale {_providerKind} sandbox '{existing.SandboxId}' during acquire setup; provisioning replacement.");
+            var (sbx, lease, hydrated) = await ProvisionSandboxAsync(
+                agentName, threadKey, profile, staleLease, needsCreate: true,
+                profileHash, runtimePolicyHash, networkPolicyHash, resolvedFirewallCidrs,
+                targetSandbox: null, ct).ConfigureAwait(false);
+            return new SandboxAcquireResult(sbx, lease, Created: true, hydrated);
+        }
+        catch (StaleRemoteSandboxException ex)
+        {
+            throw new SandboxException(SandboxErrorCode.ProviderError, ex.Message, ex);
+        }
+    }
+
+    private sealed class StaleRemoteSandboxException(HttpStatusCode statusCode, string sandboxId)
+        : Exception($"Remote sandbox '{sandboxId}' is no longer available (HTTP {(int)statusCode}).");
+
+    internal async Task RecoverStaleSandboxAsync(RemoteSandbox sandbox, SandboxProfileEntry profile, string failedSandboxId, CancellationToken ct)
+    {
+        var gate = GetSandboxLock(sandbox.AgentName, sandbox.ThreadKey);
+        await gate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            if (!string.Equals(sandbox.SandboxId, failedSandboxId, StringComparison.Ordinal))
+                return;
+
+            var activeKey = Key(sandbox.AgentName, sandbox.ThreadKey);
+            _active.TryRemove(activeKey, out _);
+            sandbox.RevokeHooks();
+
+            var stored = await _ctx.LeaseStore.LoadAsync(sandbox.AgentName, sandbox.ThreadKey, ct).ConfigureAwait(false)
+                         ?? sandbox.CurrentLease;
+            var staleCleared = stored with { State = "terminated" };
+            var profileHash = SandboxConventions.ComputeProfileHash(profile, _ctx.BaseDirectory);
+            var runtimePolicyHash = CloudSandboxHelpers.ComputeRuntimePolicyHash(profile);
+            var (networkPolicyHash, resolvedFirewallCidrs) = await ComputeDesiredNetworkPolicyAsync(profile, ct).ConfigureAwait(false);
+
+            var (_, newLease, hydrated) = await ProvisionSandboxAsync(
+                sandbox.AgentName, sandbox.ThreadKey, profile, staleCleared, needsCreate: true,
+                profileHash, runtimePolicyHash, networkPolicyHash, resolvedFirewallCidrs,
+                targetSandbox: sandbox, ct).ConfigureAwait(false);
+
+            RecordAudit("lifecycle", sandbox.AgentName, sandbox.ThreadKey,
+                $"Recovered stale {_providerKind} sandbox '{failedSandboxId}' -> '{newLease.SandboxId}' (hydrated={hydrated}).");
+        }
+        finally
+        {
+            gate.Release();
+        }
+    }
+
+    private async Task<(RemoteSandbox Sandbox, SandboxLeaseRef Lease, bool Hydrated)> ProvisionSandboxAsync(
+        string agentName,
+        string threadKey,
+        SandboxProfileEntry profile,
+        SandboxLeaseRef? existing,
+        bool needsCreate,
+        string profileHash,
+        string runtimePolicyHash,
+        string? networkPolicyHash,
+        IReadOnlyList<string> resolvedFirewallCidrs,
+        RemoteSandbox? targetSandbox,
+        CancellationToken ct)
+    {
+        var activeKey = Key(agentName, threadKey);
         var now = DateTimeOffset.UtcNow;
-        var sandboxId = existing?.SandboxId ?? SandboxConventions.ComputeSandboxId(_providerKind, agentName, threadKey, _ctx.OrgScope);
-        bool created = existing is null;
+        var sandboxId = (!needsCreate && existing is not null)
+            ? existing.SandboxId
+            : SandboxConventions.ComputeSandboxId(_providerKind, agentName, threadKey, _ctx.OrgScope);
         var hooks = _ctx.AttachRuntimeHooks?.Invoke(profile, agentName, threadKey);
         try
         {
             var mergedEnv = CloudSandboxHelpers.BuildMergedRemoteEnv(profile, _ctx.Binding, hooks, null);
             bool boundDaytonaLeaseToken = false;
-            if (created)
+            if (needsCreate)
             {
                 var payload = BuildCreatePayload(sandboxId, existing?.SnapshotId, profile, mergedEnv, resolvedFirewallCidrs, out boundDaytonaLeaseToken);
                 using var req = CreateReq(HttpMethod.Post, "/sandboxes", payload);
-                using var resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
+                using var resp = await SendControlPlaneAsync(req, ct).ConfigureAwait(false);
                 var body = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
                 if (!resp.IsSuccessStatusCode)
                     throw BuildCreateFailureException(resp.StatusCode, body, profile.Egress);
@@ -1665,41 +1877,93 @@ public sealed class RemoteApiSandboxProvider : IAgentSandboxProvider
                         sandboxId = remoteId;
                 }
             }
-            var readOnlySet = CloudSandboxHelpers.LoadReadOnlyPaths(existing);
-            var meta = existing?.Metadata is null
-                ? new Dictionary<string, string>(StringComparer.Ordinal)
-                : new Dictionary<string, string>(existing.Metadata, StringComparer.Ordinal);
+            var readOnlySet = needsCreate
+                ? new HashSet<string>(StringComparer.Ordinal)
+                : CloudSandboxHelpers.LoadReadOnlyPaths(existing);
+            var meta = (!needsCreate && existing?.Metadata is not null)
+                ? new Dictionary<string, string>(existing.Metadata, StringComparer.Ordinal)
+                : new Dictionary<string, string>(StringComparer.Ordinal);
             if (!string.IsNullOrWhiteSpace(networkPolicyHash))
                 meta["networkPolicyHash"] = networkPolicyHash;
+            else
+                meta.Remove("networkPolicyHash");
             meta["runtimePolicyHash"] = runtimePolicyHash;
             if (boundDaytonaLeaseToken)
                 meta["daytonaProxyTokenBound"] = "true";
+            else if (needsCreate)
+                meta.Remove("daytonaProxyTokenBound");
             var lease = new SandboxLeaseRef(1, agentName, threadKey, profile.Name,
                 profileHash,
                 _providerKind, sandboxId, _ctx.HostNodeId, "running",
                 existing?.SnapshotId, existing?.WorkspaceArchiveFileId, existing?.WorkspaceArchiveScope,
                 existing is not null && existing.HostNode != _ctx.HostNodeId ? existing.MigrationCount + 1 : existing?.MigrationCount ?? 0,
                 existing?.CreatedAtUtc ?? now, now, meta);
-            var sbx = new RemoteSandbox(this, _ctx, profile, readOnlySet, lease, hooks);
-            if (!string.IsNullOrWhiteSpace(hooks?.ProxyCaCertificatePem))
+
+            RemoteSandbox sbx;
+            if (targetSandbox is not null)
             {
-                var caRes = await sbx.ExecAsync(new SandboxExecRequest(CloudSandboxHelpers.BuildProvisionProxyCaCmd(hooks.ProxyCaCertificatePem)), ct).ConfigureAwait(false);
-                if (caRes.ExitCode != 0)
-                    throw new SandboxException(SandboxErrorCode.ProviderError, $"Failed to provision proxy CA bundle in {_providerKind} sandbox: {caRes.Stderr}");
+                targetSandbox.ApplyRecoveredState(lease, hooks, readOnlySet);
+                sbx = targetSandbox;
             }
-            if (created && profile.SeedFiles is { Count: > 0 })
+            else
             {
-                await CloudSandboxHelpers.ApplySeedFilesAsync(sbx, _ctx, profile, readOnlySet, ct).ConfigureAwait(false);
-                if (readOnlySet.Count > 0)
+                sbx = new RemoteSandbox(this, _ctx, profile, readOnlySet, lease, hooks);
+            }
+
+            bool hydrated = false;
+            using (sbx.SuppressRecovery())
+            {
+                if (!string.IsNullOrWhiteSpace(hooks?.ProxyCaCertificatePem))
                 {
-                    meta["readonlyPaths"] = JsonSerializer.Serialize(readOnlySet.OrderBy(x => x, StringComparer.Ordinal));
-                    lease = lease with { Metadata = meta };
-                    sbx.UpdateLease(lease);
+                    var caRes = await sbx.ExecInternalAsync(new SandboxExecRequest(CloudSandboxHelpers.BuildProvisionProxyCaCmd(hooks.ProxyCaCertificatePem), TimeoutSeconds: 30), allowRecovery: false, ct).ConfigureAwait(false);
+                    if (caRes.ExitCode != 0)
+                        throw new SandboxException(SandboxErrorCode.ProviderError, $"Failed to provision proxy CA bundle in {_providerKind} sandbox: {(!string.IsNullOrWhiteSpace(caRes.Stderr) ? caRes.Stderr : caRes.Stdout)}");
+                }
+
+                if (needsCreate
+                    && existing is not null
+                    && !string.IsNullOrWhiteSpace(existing.WorkspaceArchiveFileId)
+                    && _ctx.FileStore is not null)
+                {
+                    var scope = existing.WorkspaceArchiveScope ?? SandboxConventions.ArchiveScope(agentName, _ctx.OrgScope);
+                    var loaded = await _ctx.FileStore.ReadBytesAsync(scope, existing.WorkspaceArchiveFileId, ct: ct).ConfigureAwait(false);
+                    if (loaded is { } archive)
+                    {
+                        await sbx.ImportWorkspaceTarGzAsync(archive.Bytes, ct).ConfigureAwait(false);
+                        hydrated = true;
+                    }
+                }
+
+                if (needsCreate && profile.SeedFiles is { Count: > 0 })
+                {
+                    var seedProfile = hydrated
+                        ? profile with { SeedFiles = profile.SeedFiles.Where(sf => sf.ReadOnly).ToList() }
+                        : profile;
+                    if (seedProfile.SeedFiles is { Count: > 0 })
+                    {
+                        await CloudSandboxHelpers.PrepareSeedTargetsWritableAsync(sbx, _ctx, seedProfile, ct).ConfigureAwait(false);
+                        readOnlySet.Clear();
+                        await CloudSandboxHelpers.ApplySeedFilesAsync(sbx, _ctx, seedProfile, readOnlySet, ct).ConfigureAwait(false);
+                    }
+
+                    if (readOnlySet.Count > 0)
+                    {
+                        await CloudSandboxHelpers.EnforceReadOnlySeedFilesAsync(sbx, profile.Workdir, readOnlySet, ct).ConfigureAwait(false);
+                        meta["readonlyPaths"] = JsonSerializer.Serialize(readOnlySet.OrderBy(x => x, StringComparer.Ordinal));
+                        lease = lease with { Metadata = meta };
+                        sbx.UpdateLease(lease);
+                    }
                 }
             }
+
+            sbx.ResetLastExecUtc();
             await _ctx.LeaseStore.SaveAsync(lease, ct).ConfigureAwait(false);
-            _active.AddOrUpdate(activeKey, sbx, (_, prev) => { prev.RevokeHooks(); return sbx; });
-            return new SandboxAcquireResult(sbx, lease, created, false);
+            _active.AddOrUpdate(activeKey, sbx, (_, prev) =>
+            {
+                if (!ReferenceEquals(prev, sbx)) prev.RevokeHooks();
+                return sbx;
+            });
+            return (sbx, lease, hydrated);
         }
         catch
         {
@@ -1827,39 +2091,184 @@ public sealed class RemoteApiSandboxProvider : IAgentSandboxProvider
         return req;
     }
 
+    internal async Task<HttpResponseMessage> SendControlPlaneAsync(HttpRequestMessage req, CancellationToken ct)
+    {
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeoutCts.CancelAfter(TimeSpan.FromSeconds(ControlPlaneTimeoutSeconds));
+        return await _http.SendAsync(req, timeoutCts.Token).ConfigureAwait(false);
+    }
+
+    internal async Task DeleteRemoteSandboxAsync(string sandboxId, CancellationToken ct)
+    {
+        using var req = CreateReq(HttpMethod.Delete, $"/sandboxes/{Uri.EscapeDataString(sandboxId)}");
+        using var resp = await SendControlPlaneAsync(req, ct).ConfigureAwait(false);
+        if (!resp.IsSuccessStatusCode && resp.StatusCode != HttpStatusCode.NotFound)
+            throw new SandboxException(SandboxErrorCode.ProviderError, $"Failed to destroy {_providerKind} sandbox '{sandboxId}' (HTTP {(int)resp.StatusCode}).");
+    }
+
+    internal async Task<string> SnapshotRemoteSandboxAsync(string sandboxId, CancellationToken ct)
+    {
+        using var req = CreateReq(HttpMethod.Post, $"/sandboxes/{Uri.EscapeDataString(sandboxId)}/snapshot");
+        using var resp = await SendControlPlaneAsync(req, ct).ConfigureAwait(false);
+        if (!resp.IsSuccessStatusCode)
+            throw new SandboxException(SandboxErrorCode.ProviderError,
+                $"{_providerKind} snapshot failed (HTTP {(int)resp.StatusCode}); refusing to fabricate a snapshot ID.");
+        var body = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+        string? snapId = null;
+        if (body.TrimStart().StartsWith('{'))
+        {
+            using var doc = JsonDocument.Parse(body);
+            if (doc.RootElement.TryGetProperty("snapshotId", out var s)) snapId = s.GetString();
+            else if (doc.RootElement.TryGetProperty("id", out var idEl)) snapId = idEl.GetString();
+        }
+        if (string.IsNullOrWhiteSpace(snapId))
+            throw new SandboxException(SandboxErrorCode.ProviderError, $"{_providerKind} snapshot response did not return a snapshotId.");
+        return snapId;
+    }
+
     public async Task<SandboxLeaseRef?> SnapshotAsync(string agentName, string threadKey, CancellationToken ct = default)
-        => _active.TryGetValue($"{agentName}::{threadKey}", out var sbx)
+        => _active.TryGetValue(Key(agentName, threadKey), out var sbx)
             ? await sbx.SnapshotAsync(ct).ConfigureAwait(false)
             : await _ctx.LeaseStore.LoadAsync(agentName, threadKey, ct).ConfigureAwait(false);
 
     public async Task<bool> DestroyAsync(string agentName, string threadKey, bool purgeWorkspace = false, CancellationToken ct = default)
     {
-        if (_active.TryRemove($"{agentName}::{threadKey}", out var sbx)) { await sbx.DestroyAsync(purgeWorkspace, ct).ConfigureAwait(false); return true; }
-        var existing = await _ctx.LeaseStore.LoadAsync(agentName, threadKey, ct).ConfigureAwait(false);
-        if (existing is null) return false;
-        using var req = CreateReq(HttpMethod.Delete, $"/sandboxes/{Uri.EscapeDataString(existing.SandboxId)}");
-        using var resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
-        if (!resp.IsSuccessStatusCode && resp.StatusCode != System.Net.HttpStatusCode.NotFound)
-            throw new SandboxException(SandboxErrorCode.ProviderError, $"Failed to destroy {_providerKind} sandbox '{existing.SandboxId}' (HTTP {(int)resp.StatusCode}).");
-        if (purgeWorkspace) await _ctx.LeaseStore.DeleteAsync(agentName, threadKey, ct).ConfigureAwait(false);
-        else await _ctx.LeaseStore.SaveAsync(existing with { State = "terminated", LastActiveUtc = DateTimeOffset.UtcNow }, ct).ConfigureAwait(false);
-        return true;
+        var gate = GetSandboxLock(agentName, threadKey);
+        await gate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            if (_active.TryRemove(Key(agentName, threadKey), out var sbx)) { await sbx.DestroyAsync(purgeWorkspace, ct).ConfigureAwait(false); return true; }
+            var existing = await _ctx.LeaseStore.LoadAsync(agentName, threadKey, ct).ConfigureAwait(false);
+            if (existing is null) return false;
+            await DeleteRemoteSandboxAsync(existing.SandboxId, ct).ConfigureAwait(false);
+            if (purgeWorkspace) await _ctx.LeaseStore.DeleteAsync(agentName, threadKey, ct).ConfigureAwait(false);
+            else await _ctx.LeaseStore.SaveAsync(existing with { State = "terminated", LastActiveUtc = DateTimeOffset.UtcNow }, ct).ConfigureAwait(false);
+            return true;
+        }
+        finally
+        {
+            gate.Release();
+        }
     }
 
-    public Task<int> ReapIdleAsync(TimeSpan idleTtl, bool snapshotOnIdle, CancellationToken ct = default) => Task.FromResult(0);
+    public async Task<int> ReapIdleAsync(TimeSpan idleTtl, bool snapshotOnIdle, CancellationToken ct = default)
+    {
+        var cutoff = DateTimeOffset.UtcNow - idleTtl;
+        var candidates = await _ctx.LeaseStore.ListAsync(null, ct).ConfigureAwait(false);
+        int reaped = 0;
+
+        foreach (var candidate in candidates)
+        {
+            ct.ThrowIfCancellationRequested();
+            if (!string.Equals(candidate.Backend, _providerKind, StringComparison.OrdinalIgnoreCase))
+                continue;
+            if (!IsLiveLeaseState(candidate.State))
+                continue;
+            if (_ctx.IsTurnActive?.Invoke(candidate.AgentName, candidate.ThreadKey) == true)
+                continue;
+
+            var gate = GetSandboxLock(candidate.AgentName, candidate.ThreadKey);
+            if (!gate.Wait(0, ct))
+                continue;
+            try
+            {
+                if (_ctx.IsTurnActive?.Invoke(candidate.AgentName, candidate.ThreadKey) == true)
+                    continue;
+
+                var lease = await _ctx.LeaseStore.LoadAsync(candidate.AgentName, candidate.ThreadKey, ct).ConfigureAwait(false);
+                if (lease is null || !string.Equals(lease.Backend, _providerKind, StringComparison.OrdinalIgnoreCase) || !IsLiveLeaseState(lease.State))
+                    continue;
+
+                var activeKey = Key(lease.AgentName, lease.ThreadKey);
+                _active.TryGetValue(activeKey, out var activeSbx);
+                var storedLast = lease.LastActiveUtc != default ? lease.LastActiveUtc : lease.CreatedAtUtc;
+                var execLast = activeSbx?.LastExecUtc;
+                var lastActive = execLast is { } execTs && execTs > storedLast ? execTs : storedLast;
+                if (lastActive >= cutoff)
+                    continue;
+
+                bool snapshotted = false;
+                var latestLease = lease;
+                if (snapshotOnIdle)
+                {
+                    try
+                    {
+                        if (activeSbx is not null)
+                        {
+                            latestLease = await activeSbx.SnapshotAsync(ct).ConfigureAwait(false);
+                        }
+                        else
+                        {
+                            var snapId = await SnapshotRemoteSandboxAsync(lease.SandboxId, ct).ConfigureAwait(false);
+                            latestLease = lease with { State = "snapshotted", SnapshotId = snapId, LastActiveUtc = DateTimeOffset.UtcNow };
+                            await _ctx.LeaseStore.SaveAsync(latestLease, ct).ConfigureAwait(false);
+                        }
+                        snapshotted = !string.IsNullOrWhiteSpace(latestLease.SnapshotId);
+                        if (!snapshotted) continue;
+                    }
+                    catch (Exception ex) when (ex is not OperationCanceledException)
+                    {
+                        RecordAudit("lifecycle", lease.AgentName, lease.ThreadKey,
+                            $"Snapshot before idle reap failed for {_providerKind} sandbox '{lease.SandboxId}'; retaining sandbox: {ex.Message}");
+                        continue;
+                    }
+                }
+
+                await DeleteRemoteSandboxAsync(latestLease.SandboxId, ct).ConfigureAwait(false);
+                if (_active.TryRemove(activeKey, out var removed))
+                    removed.RevokeHooks();
+
+                var finalLease = latestLease with
+                {
+                    State = snapshotted ? "archived" : "terminated",
+                    LastActiveUtc = DateTimeOffset.UtcNow
+                };
+                await _ctx.LeaseStore.SaveAsync(finalLease, ct).ConfigureAwait(false);
+                RecordAudit("lifecycle", finalLease.AgentName, finalLease.ThreadKey,
+                    $"Reaped idle {_providerKind} sandbox '{finalLease.SandboxId}' (idleTtl={idleTtl.TotalMinutes:F1}m, snapshotted={snapshotted}).");
+                reaped++;
+            }
+            finally
+            {
+                gate.Release();
+            }
+        }
+
+        return reaped;
+    }
+
     public Task<IReadOnlyList<SandboxLeaseRef>> ListLeasesAsync(string? agentName = null, CancellationToken ct = default) => _ctx.LeaseStore.ListAsync(agentName, ct);
     public async Task<IReadOnlyList<SandboxFileEntry>?> ListWorkspaceFilesAsync(string agentName, string threadKey, string relativePath = ".", CancellationToken ct = default)
-        => _active.TryGetValue($"{agentName}::{threadKey}", out var sbx) ? await sbx.ListFilesAsync(relativePath, ct).ConfigureAwait(false) : null;
+        => _active.TryGetValue(Key(agentName, threadKey), out var sbx) ? await sbx.ListFilesAsync(relativePath, ct).ConfigureAwait(false) : null;
     public async Task<(byte[] Bytes, string FileName)?> ReadWorkspaceFileAsync(string agentName, string threadKey, string relativePath, long maxBytes = 256 * 1024, CancellationToken ct = default)
-        => _active.TryGetValue($"{agentName}::{threadKey}", out var sbx) ? (await sbx.ReadFileBytesAsync(relativePath, maxBytes, ct).ConfigureAwait(false), Path.GetFileName(relativePath)) : null;
+        => _active.TryGetValue(Key(agentName, threadKey), out var sbx) ? (await sbx.ReadFileBytesAsync(relativePath, maxBytes, ct).ConfigureAwait(false), Path.GetFileName(relativePath)) : null;
     public IReadOnlyList<SandboxAuditEvent> GetAuditEvents(string? agentName = null, string? threadKey = null, int limit = 200) => _audit.TakeLast(limit).ToList();
-    public bool RevokeActiveIdentity(string agentName, string threadKey) { if (!_active.TryGetValue($"{agentName}::{threadKey}", out var sbx)) return false; sbx.RevokeHooks(); return true; }
+    public bool RevokeActiveIdentity(string agentName, string threadKey) { if (!_active.TryGetValue(Key(agentName, threadKey), out var sbx)) return false; sbx.RevokeHooks(); return true; }
     public ValueTask DisposeAsync() { foreach (var s in _active.Values) s.RevokeHooks(); _http.Dispose(); return ValueTask.CompletedTask; }
 
-    private sealed class RemoteSandbox(RemoteApiSandboxProvider provider, SandboxProviderContext ctx, SandboxProfileEntry profile, HashSet<string> readOnlySet, SandboxLeaseRef lease, SandboxRuntimeHooks? hooks) : IAgentSandbox
+    internal sealed class RemoteSandbox(RemoteApiSandboxProvider provider, SandboxProviderContext ctx, SandboxProfileEntry profile, HashSet<string> readOnlySet, SandboxLeaseRef lease, SandboxRuntimeHooks? hooks) : IAgentSandbox
     {
         private SandboxLeaseRef _lease = lease;
         private SandboxRuntimeHooks? _hooks = hooks;
+        private HashSet<string> _readOnlySet = readOnlySet;
+        private long _lastExecTicks;
+        private int _suppressRecoveryDepth;
+
+        internal IDisposable SuppressRecovery()
+        {
+            Interlocked.Increment(ref _suppressRecoveryDepth);
+            return new RecoveryScope(this);
+        }
+
+        private sealed class RecoveryScope(RemoteSandbox owner) : IDisposable
+        {
+            private int _disposed;
+            public void Dispose()
+            {
+                if (Interlocked.Exchange(ref _disposed, 1) == 0)
+                    Interlocked.Decrement(ref owner._suppressRecoveryDepth);
+            }
+        }
         public string AgentName => _lease.AgentName;
         public string ThreadKey => _lease.ThreadKey;
         public string ProfileName => _lease.ProfileName;
@@ -1867,30 +2276,104 @@ public sealed class RemoteApiSandboxProvider : IAgentSandboxProvider
         public string SandboxId => _lease.SandboxId;
         public string Workdir => profile.Workdir;
         public SandboxLeaseRef CurrentLease => _lease;
-        internal DateTimeOffset HooksAttachedAtUtc { get; } = DateTimeOffset.UtcNow;
+        internal DateTimeOffset HooksAttachedAtUtc { get; private set; } = DateTimeOffset.UtcNow;
         internal bool HasLiveHooks => Volatile.Read(ref _hooks) is not null;
+        internal DateTimeOffset? LastExecUtc
+        {
+            get
+            {
+                var ticks = Interlocked.Read(ref _lastExecTicks);
+                return ticks == 0 ? null : new DateTimeOffset(ticks, TimeSpan.Zero);
+            }
+        }
+        internal void ResetLastExecUtc() => Interlocked.Exchange(ref _lastExecTicks, 0);
+        internal void TouchLastExecUtc() => Interlocked.Exchange(ref _lastExecTicks, DateTimeOffset.UtcNow.UtcTicks);
         internal void UpdateLease(SandboxLeaseRef updated) => _lease = updated;
         internal void RevokeHooks() { var h = Interlocked.Exchange(ref _hooks, null); try { h?.Revoke(); } catch { } }
 
-        public async Task<SandboxExecResult> ExecAsync(SandboxExecRequest request, CancellationToken ct = default)
+        internal void ApplyRecoveredState(SandboxLeaseRef newLease, SandboxRuntimeHooks? newHooks, HashSet<string> newReadOnlySet)
+        {
+            _lease = newLease;
+            Interlocked.Exchange(ref _hooks, newHooks);
+            HooksAttachedAtUtc = DateTimeOffset.UtcNow;
+            _readOnlySet = newReadOnlySet;
+        }
+
+        public Task<SandboxExecResult> ExecAsync(SandboxExecRequest request, CancellationToken ct = default)
+            => ExecInternalAsync(request, allowRecovery: Volatile.Read(ref _suppressRecoveryDepth) == 0, ct);
+
+        internal async Task<SandboxExecResult> ExecInternalAsync(SandboxExecRequest request, bool allowRecovery, CancellationToken ct)
         {
             var sw = Stopwatch.StartNew();
+            var clampedTimeout = Math.Clamp(request.TimeoutSeconds, 1, 600);
             var execDir = string.IsNullOrWhiteSpace(request.WorkingDirectory)
                 ? Workdir
                 : SandboxConventions.ResolveJailedPosixPath(Workdir, request.WorkingDirectory).AbsolutePath;
-            var mergedEnv = CloudSandboxHelpers.BuildMergedRemoteEnv(profile, ctx.Binding, _hooks, request.ExtraEnv);
-            using var req = provider.CreateReq(HttpMethod.Post, $"/sandboxes/{Uri.EscapeDataString(SandboxId)}/exec",
-                new { command = request.Command, workdir = execDir, timeoutSec = request.TimeoutSeconds, env = mergedEnv });
-            using var resp = await provider._http.SendAsync(req, ct).ConfigureAwait(false);
-            resp.EnsureSuccessStatusCode();
-            using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false));
-            sw.Stop();
-            var r = doc.RootElement;
-            return new SandboxExecResult(
-                r.TryGetProperty("exitCode", out var ec) ? ec.GetInt32() : 0,
-                r.TryGetProperty("stdout", out var so) ? so.GetString() ?? "" : "",
-                r.TryGetProperty("stderr", out var se) ? se.GetString() ?? "" : "",
-                sw.ElapsedMilliseconds);
+            var mergedEnv = CloudSandboxHelpers.BuildMergedRemoteEnv(profile, ctx.Binding, Volatile.Read(ref _hooks), request.ExtraEnv);
+            var currentSandboxId = SandboxId;
+            using var req = provider.CreateReq(HttpMethod.Post, $"/sandboxes/{Uri.EscapeDataString(currentSandboxId)}/exec",
+                new { command = request.Command, workdir = execDir, timeoutSec = clampedTimeout, env = mergedEnv });
+            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeoutCts.CancelAfter(TimeSpan.FromSeconds(clampedTimeout + 2));
+
+            HttpResponseMessage resp;
+            try
+            {
+                resp = await provider._http.SendAsync(req, timeoutCts.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+            {
+                sw.Stop();
+                TouchLastExecUtc();
+                return new SandboxExecResult(-1, "", $"Command timed out after {clampedTimeout}s.", sw.ElapsedMilliseconds, TimedOut: true);
+            }
+
+            using (resp)
+            {
+                if (IsStaleStatus(resp.StatusCode))
+                {
+                    if (allowRecovery)
+                    {
+                        await provider.RecoverStaleSandboxAsync(this, profile, currentSandboxId, ct).ConfigureAwait(false);
+                        return await ExecInternalAsync(request, allowRecovery: false, ct).ConfigureAwait(false);
+                    }
+                    throw new StaleRemoteSandboxException(resp.StatusCode, currentSandboxId);
+                }
+
+                var rawBody = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+                sw.Stop();
+                TouchLastExecUtc();
+
+                if (resp.StatusCode is HttpStatusCode.RequestTimeout or HttpStatusCode.GatewayTimeout)
+                {
+                    var detail = CloudSandboxHelpers.ExtractProviderErrorMessage(rawBody);
+                    return new SandboxExecResult(-1, "",
+                        string.IsNullOrWhiteSpace(detail) ? $"Command timed out after {clampedTimeout}s." : detail,
+                        sw.ElapsedMilliseconds, TimedOut: true);
+                }
+
+                if (!resp.IsSuccessStatusCode)
+                {
+                    var detail = CloudSandboxHelpers.ExtractProviderErrorMessage(rawBody);
+                    if (CloudSandboxHelpers.IsTimeoutMessage(detail))
+                        return new SandboxExecResult(-1, "", detail, sw.ElapsedMilliseconds, TimedOut: true);
+                    throw new SandboxException(SandboxErrorCode.ProviderError,
+                        $"{provider._providerKind} exec failed for sandbox '{currentSandboxId}' (HTTP {(int)resp.StatusCode}){(string.IsNullOrWhiteSpace(detail) ? "" : $": {detail}")}.");
+                }
+
+                using var doc = JsonDocument.Parse(rawBody);
+                var r = doc.RootElement;
+                int exitCode = r.TryGetProperty("exitCode", out var ec) && ec.ValueKind == JsonValueKind.Number ? ec.GetInt32() : 0;
+                string stdout = r.TryGetProperty("stdout", out var so) && so.ValueKind == JsonValueKind.String ? so.GetString() ?? "" : "";
+                string stderr = r.TryGetProperty("stderr", out var se) && se.ValueKind == JsonValueKind.String ? se.GetString() ?? "" : "";
+                bool timedOut = (r.TryGetProperty("timedOut", out var to1) && to1.ValueKind == JsonValueKind.True)
+                                || (r.TryGetProperty("timed_out", out var to2) && to2.ValueKind == JsonValueKind.True);
+                if (!timedOut && exitCode == 124 && (CloudSandboxHelpers.IsTimeoutMessage(stderr) || CloudSandboxHelpers.IsTimeoutMessage(stdout)))
+                    timedOut = true;
+                if (timedOut && exitCode == 0)
+                    exitCode = -1;
+                return new SandboxExecResult(exitCode, stdout, stderr, sw.ElapsedMilliseconds, TimedOut: timedOut);
+            }
         }
 
         public async Task<IReadOnlyList<SandboxFileEntry>> ListFilesAsync(string relativePath = ".", CancellationToken ct = default)
@@ -1899,8 +2382,8 @@ public sealed class RemoteApiSandboxProvider : IAgentSandboxProvider
             var r = await ExecAsync(new SandboxExecRequest(CloudSandboxHelpers.BuildJailedListCmd(Workdir, target)), ct).ConfigureAwait(false);
             if (r.ExitCode == 44) throw new SandboxException(SandboxErrorCode.NotFound, $"Directory '{relativePath}' not found.");
             if (r.ExitCode == 45) throw new SandboxException(SandboxErrorCode.PathJailViolation, $"Directory '{relativePath}' escapes workspace.");
-            if (r.ExitCode != 0) throw new SandboxException(SandboxErrorCode.ProviderError, r.Stderr);
-            return CloudSandboxHelpers.ParseListOutput(r.Stdout, readOnlySet);
+            if (r.ExitCode != 0) throw new SandboxException(SandboxErrorCode.ProviderError, !string.IsNullOrWhiteSpace(r.Stderr) ? r.Stderr : r.Stdout);
+            return CloudSandboxHelpers.ParseListOutput(r.Stdout, _readOnlySet);
         }
         public async Task<byte[]> ReadFileBytesAsync(string relativePath, long maxBytes = 10 * 1024 * 1024, CancellationToken ct = default)
         {
@@ -1909,23 +2392,23 @@ public sealed class RemoteApiSandboxProvider : IAgentSandboxProvider
             if (r.ExitCode == 44) throw new SandboxException(SandboxErrorCode.NotFound, $"File '{relativePath}' not found.");
             if (r.ExitCode == 45) throw new SandboxException(SandboxErrorCode.PathJailViolation, $"File '{relativePath}' escapes workspace.");
             if (r.ExitCode == 47) throw new SandboxException(SandboxErrorCode.ProviderError, $"File '{relativePath}' exceeds max {maxBytes} bytes.");
-            if (r.ExitCode != 0) throw new SandboxException(SandboxErrorCode.ProviderError, r.Stderr);
+            if (r.ExitCode != 0) throw new SandboxException(SandboxErrorCode.ProviderError, !string.IsNullOrWhiteSpace(r.Stderr) ? r.Stderr : r.Stdout);
             return Convert.FromBase64String(r.Stdout.Trim());
         }
         public async Task<string> ReadFileTextAsync(string relativePath, long maxBytes = 2 * 1024 * 1024, CancellationToken ct = default)
             => Encoding.UTF8.GetString(await ReadFileBytesAsync(relativePath, maxBytes, ct).ConfigureAwait(false));
         public async Task WriteFileBytesAsync(string relativePath, ReadOnlyMemory<byte> bytes, CancellationToken ct = default)
         {
-            CloudSandboxHelpers.CheckNotReadOnly(Workdir, relativePath, readOnlySet);
+            CloudSandboxHelpers.CheckNotReadOnly(Workdir, relativePath, _readOnlySet);
             var (target, _) = SandboxConventions.ResolveJailedPosixPath(Workdir, relativePath);
             var r = await ExecAsync(new SandboxExecRequest(CloudSandboxHelpers.BuildJailedWriteCmd(Workdir, target, Convert.ToBase64String(bytes.Span))), ct).ConfigureAwait(false);
             if (r.ExitCode == 45) throw new SandboxException(SandboxErrorCode.PathJailViolation, $"Write '{relativePath}' escapes workspace.");
-            if (r.ExitCode != 0) throw new SandboxException(SandboxErrorCode.ProviderError, r.Stderr);
+            if (r.ExitCode != 0) throw new SandboxException(SandboxErrorCode.ProviderError, !string.IsNullOrWhiteSpace(r.Stderr) ? r.Stderr : r.Stdout);
         }
         public Task WriteFileTextAsync(string relativePath, string content, CancellationToken ct = default) => WriteFileBytesAsync(relativePath, Encoding.UTF8.GetBytes(content), ct);
         public async Task<bool> EditFileAsync(string relativePath, string oldText, string newText, CancellationToken ct = default)
         {
-            CloudSandboxHelpers.CheckNotReadOnly(Workdir, relativePath, readOnlySet);
+            CloudSandboxHelpers.CheckNotReadOnly(Workdir, relativePath, _readOnlySet);
             var cur = await ReadFileTextAsync(relativePath, ct: ct).ConfigureAwait(false);
             int idx = cur.IndexOf(oldText, StringComparison.Ordinal);
             if (idx < 0) return false;
@@ -1934,7 +2417,7 @@ public sealed class RemoteApiSandboxProvider : IAgentSandboxProvider
         }
         public async Task<bool> DeleteFileAsync(string relativePath, CancellationToken ct = default)
         {
-            CloudSandboxHelpers.CheckNotReadOnly(Workdir, relativePath, readOnlySet, checkDescendants: true);
+            CloudSandboxHelpers.CheckNotReadOnly(Workdir, relativePath, _readOnlySet, checkDescendants: true);
             var (target, rel) = SandboxConventions.ResolveJailedPosixPath(Workdir, relativePath);
             if (rel == ".") throw new SandboxException(SandboxErrorCode.PathJailViolation, "Cannot delete workspace root.");
             var r = await ExecAsync(new SandboxExecRequest(CloudSandboxHelpers.BuildJailedDeleteCmd(Workdir, target)), ct).ConfigureAwait(false);
@@ -1949,21 +2432,7 @@ public sealed class RemoteApiSandboxProvider : IAgentSandboxProvider
 
         public async Task<SandboxLeaseRef> SnapshotAsync(CancellationToken ct = default)
         {
-            using var req = provider.CreateReq(HttpMethod.Post, $"/sandboxes/{Uri.EscapeDataString(SandboxId)}/snapshot");
-            using var resp = await provider._http.SendAsync(req, ct).ConfigureAwait(false);
-            if (!resp.IsSuccessStatusCode)
-                throw new SandboxException(SandboxErrorCode.ProviderError,
-                    $"{provider._providerKind} snapshot failed (HTTP {(int)resp.StatusCode}); refusing to fabricate a snapshot ID.");
-            var body = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
-            string? snapId = null;
-            if (body.TrimStart().StartsWith('{'))
-            {
-                using var doc = JsonDocument.Parse(body);
-                if (doc.RootElement.TryGetProperty("snapshotId", out var s)) snapId = s.GetString();
-                else if (doc.RootElement.TryGetProperty("id", out var idEl)) snapId = idEl.GetString();
-            }
-            if (string.IsNullOrWhiteSpace(snapId))
-                throw new SandboxException(SandboxErrorCode.ProviderError, $"{provider._providerKind} snapshot response did not return a snapshotId.");
+            var snapId = await provider.SnapshotRemoteSandboxAsync(SandboxId, ct).ConfigureAwait(false);
             _lease = _lease with { State = "snapshotted", SnapshotId = snapId, LastActiveUtc = DateTimeOffset.UtcNow };
             await ctx.LeaseStore.SaveAsync(_lease, ct).ConfigureAwait(false);
             return _lease;
@@ -1972,11 +2441,13 @@ public sealed class RemoteApiSandboxProvider : IAgentSandboxProvider
         public async Task DestroyAsync(bool purgeWorkspace = false, CancellationToken ct = default)
         {
             RevokeHooks();
-            using var req = provider.CreateReq(HttpMethod.Delete, $"/sandboxes/{Uri.EscapeDataString(SandboxId)}");
-            using var resp = await provider._http.SendAsync(req, ct).ConfigureAwait(false);
-            if (!resp.IsSuccessStatusCode && resp.StatusCode != System.Net.HttpStatusCode.NotFound)
-                throw new SandboxException(SandboxErrorCode.ProviderError, $"Failed to destroy {provider._providerKind} sandbox '{SandboxId}' (HTTP {(int)resp.StatusCode}).");
+            await provider.DeleteRemoteSandboxAsync(SandboxId, ct).ConfigureAwait(false);
             if (purgeWorkspace) await ctx.LeaseStore.DeleteAsync(AgentName, ThreadKey, ct).ConfigureAwait(false);
+            else
+            {
+                _lease = _lease with { State = "terminated", LastActiveUtc = DateTimeOffset.UtcNow };
+                await ctx.LeaseStore.SaveAsync(_lease, ct).ConfigureAwait(false);
+            }
         }
         public ValueTask DisposeAsync() { RevokeHooks(); return ValueTask.CompletedTask; }
     }

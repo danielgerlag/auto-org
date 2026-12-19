@@ -180,12 +180,14 @@ def test_e2b_create_connect_execution_pause_delete_and_daytona_routing() -> None
         assert urlparse(delete_request.full_url).path == "/sandboxes/sbx-1"
         assert _headers(delete_request)["x-api-key"] == "test-key"
 
+        from autoorg_core.sandbox_daytona import DaytonaSandboxProvider
+
         daytona = create_sandbox_provider(
             {"backend": "daytona"},
             base_dir=None,
             lease_store=ThreadBackedSandboxLeaseStore(InMemoryThreadStore()),
         )
-        assert isinstance(daytona, CloudSandboxProvider)
+        assert isinstance(daytona, DaytonaSandboxProvider)
         assert daytona.backend_name == "daytona"
         daytona.close()
         e2b_route = create_sandbox_provider(

@@ -10,6 +10,7 @@
     <ProjectReference Include="..\..\maf\AutoOrg.Runtime.OpenRouter\AutoOrg.Runtime.OpenRouter.csproj" />
     <ProjectReference Include="..\..\maf\AutoOrg.Runtime.Vertex\AutoOrg.Runtime.Vertex.csproj" />
     <ProjectReference Include="..\..\maf\AutoOrg.Runtime.GitHubCopilot\AutoOrg.Runtime.GitHubCopilot.csproj" />
+    <ProjectReference Include="..\..\maf\AutoOrg.Sandbox.Daytona\AutoOrg.Sandbox.Daytona.csproj" />
     <ProjectReference Include="..\..\maf\AutoOrg.Sandbox.Docker\AutoOrg.Sandbox.Docker.csproj" />
     <ProjectReference Include="..\..\maf\AutoOrg.Sandbox.E2B\AutoOrg.Sandbox.E2B.csproj" />
     <ProjectReference Include="..\..\maf\AutoOrg.Sandbox.Kubernetes\AutoOrg.Sandbox.Kubernetes.csproj" />

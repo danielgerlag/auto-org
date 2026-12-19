@@ -581,7 +581,11 @@ def create_sandbox_provider(
         from .sandbox_e2b import create_e2b_sandbox_provider
 
         return create_e2b_sandbox_provider(sandboxes_cfg, **provider_kwargs)
-    if backend in ("k8s_agent_sandbox", "aca_sandbox", "daytona"):
+    if backend == "daytona":
+        from .sandbox_daytona import create_daytona_sandbox_provider
+
+        return create_daytona_sandbox_provider(sandboxes_cfg, **provider_kwargs)
+    if backend in ("k8s_agent_sandbox", "aca_sandbox"):
         from .sandbox_cloud import create_cloud_sandbox_provider
 
         return create_cloud_sandbox_provider(

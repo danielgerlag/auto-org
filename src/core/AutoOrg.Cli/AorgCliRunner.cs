@@ -8,6 +8,7 @@ using AutoOrg.Runtime.GitHubCopilot;
 using AutoOrg.Runtime.Maf;
 using AutoOrg.Runtime.OpenRouter;
 using AutoOrg.Runtime.Vertex;
+using AutoOrg.Sandbox.Daytona;
 using AutoOrg.Sandbox.Docker;
 using AutoOrg.Sandbox.E2B;
 using AutoOrg.Sandbox.Kubernetes;
@@ -59,6 +60,7 @@ public static class AorgCliRunner
         OpenRouterModelDriver.Register();
         VertexModelDriver.Register();
         GitHubCopilotModelDriver.Register();
+        DaytonaSandboxProviders.Register();
         DockerSandboxProviders.Register();
         E2BSandboxProviders.Register();
         KubernetesSandboxProviders.Register();
