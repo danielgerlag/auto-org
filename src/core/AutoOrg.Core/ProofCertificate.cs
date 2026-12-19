@@ -139,13 +139,17 @@ public sealed record ProofPropertyResult(
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public ResponseRanking? Ranking { get; init; }
 
+    /// <summary>Unbounded results: per-spec kernel-vs-encoding sampling evidence (an additional basis, not a proof).</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public TranslationValidationEvidence? TranslationValidation { get; init; }
+
     public bool IsUnbounded => string.Equals(Scope, ProofScopes.Unbounded, StringComparison.Ordinal);
 
     internal bool IsBoundedClaim => !IsUnbounded && Kind is "invariant" or "temporal" or "effect" or "response" or "precedence";
 
     /// <summary>An unbounded proof that counts toward `strict_formal`: proved, and inside the fuzz-validated fragment.</summary>
     public bool IsValidatedUnboundedProof =>
-        Kind is not ("ranked_response" or "conservation") && IsUnbounded && FuzzValidated == true && string.Equals(Result, ProofPropertyResults.Proved, StringComparison.Ordinal);
+        Kind is not ("ranked_response" or "conservation" or "key_invariant") && IsUnbounded && FuzzValidated == true && string.Equals(Result, ProofPropertyResults.Proved, StringComparison.Ordinal);
 }
 
 /// <summary>
@@ -211,6 +215,8 @@ public sealed record ProofCertificate(
         }
         if (props.Any(p => p.Kind == "conservation"))
             b.Add("conservation proofs are outside the fuzz-validated fragment");
+        if (props.Any(p => p.Kind == "key_invariant"))
+            b.Add("same-key relational invariants have no bounded evidence and are outside the fuzz-validated fragment");
         // Induction can discharge an invariant, never a same-named progress obligation.
         var unboundedProofs = props.Where(p => p.Kind == "inductive_invariant" && p.Engine == "induction" && p.IsValidatedUnboundedProof)
             .Select(p => $"{p.Verify}.{p.Name}").ToHashSet(StringComparer.Ordinal);

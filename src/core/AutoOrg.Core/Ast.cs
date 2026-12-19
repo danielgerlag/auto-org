@@ -267,6 +267,24 @@ public sealed record ConservationDecl(string Name, IReadOnlyList<ConservationTer
     public override string ToString() => $"{string.Join(" + ", Left)} == {string.Join(" + ", Right)}";
 }
 
+/// <summary>One `variable in Actor` binder of a <see cref="KeyRelationDecl"/>.</summary>
+public sealed record KeyBinder(string Variable, string Actor);
+
+/// <summary>
+/// `invariant N: always forall a in A, b in B same key: P`: for every correlation key, the instances of the bound actors at
+/// that key (field defaults before an instance exists) satisfy <c>P</c>. Inside <c>P</c>, <c>in_flight(M)</c> counts the
+/// pending envelopes of message <c>M</c> that a bound actor emitted to a bound actor at the same key, and
+/// <c>in_flight(M.f)</c> sums their <c>Int</c> field <c>f</c> (mathematical integers). Discharged only by induction.
+/// </summary>
+public sealed record KeyRelationDecl(string Name, IReadOnlyList<KeyBinder> Binders, Expr Predicate)
+{
+    public const string RequiresInduction = "Same-key relational invariants (`forall ... same key`) require `aorg prove` or `--backend induction`.";
+    public const string InFlight = "in_flight";
+
+    public override string ToString() =>
+        $"forall {string.Join(", ", Binders.Select(b => $"{b.Variable} in {b.Actor}"))} same key";
+}
+
 public sealed record VerifyDecl(
     string Name,
     IReadOnlyDictionary<string, IReadOnlyList<object>> Bounds,
@@ -281,9 +299,14 @@ public sealed record VerifyDecl(
     public IReadOnlyList<ConservationDecl>? Conservations { get; init; }
     [JsonIgnore]
     public IReadOnlyList<ConservationDecl> ConservationClaims => Conservations ?? [];
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public IReadOnlyList<KeyRelationDecl>? KeyRelations { get; init; }
+    [JsonIgnore]
+    public IReadOnlyList<KeyRelationDecl> KeyRelationClaims => KeyRelations ?? [];
 
     /// <summary>For callers that separately discharge or explicitly report the induction-only claims.</summary>
-    public VerifyDecl BoundedPart() => ConservationClaims.Count == 0 ? this : this with { Conservations = null };
+    public VerifyDecl BoundedPart() => ConservationClaims.Count == 0 && KeyRelationClaims.Count == 0
+        ? this : this with { Conservations = null, KeyRelations = null };
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public IReadOnlyList<ResponseAssertion>? Responses { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]

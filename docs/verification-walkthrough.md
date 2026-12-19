@@ -1,8 +1,8 @@
 # Verification Walkthrough
 
-This walkthrough uses six small `.aorg` specs from [`examples/VerificationWalkthrough/`](https://github.com/danielgerlag/auto-org/tree/main/examples/VerificationWalkthrough) to show how `aorg verify` checks an organization. Each step focuses on a different layer of the verifier: static policy rules, SMT decision completeness, bounded BFS model checking, counterexample traces, coverage reporting, and durable outbox safety.
+This walkthrough uses small `.aorg` specs from [`examples/VerificationWalkthrough/`](https://github.com/danielgerlag/auto-org/tree/main/examples/VerificationWalkthrough) to show how `aorg verify` checks an organization. Each step focuses on a different layer of the verifier: static policy rules, SMT decision completeness, bounded BFS model checking, counterexample traces, coverage reporting, and durable outbox safety, and an unbounded cross-actor proof.
 
-Run the commands below from `examples/VerificationWalkthrough/`. You can also load any of the six files into Mission Control under **Deploy -> Verify candidate** to inspect the same results in the browser.
+Run the commands below from `examples/VerificationWalkthrough/`. You can also load any of the files into Mission Control under **Deploy -> Verify candidate** to inspect the same results in the browser.
 
 ## 1. Static Firewall (`AORG001`)
 
@@ -285,6 +285,61 @@ FAIL: Static analysis errors detected.
 ```
 
 Calling `BankRail.transfer(payout_id, m.amount_usd)` as a standalone statement (without `let ref_id = ...`) moves it into the durable outbox and resolves `AORG012`.
+
+## 10. Cross-Actor Invariant per Order (`aorg prove`)
+
+Business rules often span two actors that share a correlation key. In `10-cross-actor-invariant.aorg`, `OrderDesk` approves an order once and sends `ApprovePayout` to `PayoutDesk` for the same `order_id`. The rule: an approved order gets exactly one payout, either still in flight or done, and an unapproved order gets none.
+
+```aorg
+org PayoutFlow version "1.0.0" {
+
+  msg PlaceOrder(order_id: Id, amount_usd: Int)
+  msg ApprovePayout(order_id: Id, amount_usd: Int)
+
+  actor OrderDesk keyed_by(order_id: Id) {
+    state { approved: Bool = false }
+    on o: PlaceOrder from Client {
+      require !approved && o.amount_usd > 0
+      approved = true
+      emit ApprovePayout(order_id, o.amount_usd) -> PayoutDesk
+    }
+  }
+
+  actor PayoutDesk keyed_by(order_id: Id) {
+    state { payouts: Int = 0 }
+    on a: ApprovePayout from OrderDesk {
+      payouts = payouts + 1
+    }
+  }
+
+  verify PayoutSafety {
+    bounds { Id: {"O1", "O2"} amount_usd: {40} }
+    world_emit Client : PlaceOrder -> OrderDesk
+    // For every order: an approved order has exactly one payout, in flight or done; an unapproved one has none.
+    invariant OnePayoutPerApprovedOrder: always forall o in OrderDesk, p in PayoutDesk same key:
+      (o.approved implies in_flight(ApprovePayout) + p.payouts == 1)
+      && (!o.approved implies in_flight(ApprovePayout) + p.payouts == 0)
+  }
+}
+```
+
+`forall o in OrderDesk, p in PayoutDesk same key` binds both actors' instances for the same order. `in_flight(ApprovePayout)` counts the `ApprovePayout` messages between them that have not been delivered yet.
+
+```sh
+aorg prove 10-cross-actor-invariant.aorg
+```
+
+```aorg-output
+[PROVE]  PayoutFlow — unbounded proofs (solver: z3 (/usr/local/bin/z3))
+  [ASSUME] Per-actor induction over all keys, typed payloads and interleavings; judge answers are present, extern results respect ensures.
+  Solver timeout=30000ms; counterexample search depth=3 (not a proof bound).
+[KEYREL] PayoutSafety.OnePayoutPerApprovedOrder: PROVED (outside the fuzz-validated fragment; does not count toward strict_formal) Inductive for every key: holds for fresh keys and 2 handler(s) of OrderDesk, PayoutDesk preserve it for all payloads, interleavings and pending-message counts. Ghost in-flight state: in_flight(ApprovePayout).
+  Declarations: PayoutSafety.OnePayoutPerApprovedOrder
+  Translation validation: agrees 51 kernel turn(s) (27 committed, 24 rolled back, 3 solver-generated), branches 2/2, 0 mismatch(es), seed 5782719369103945375
+[OK]     1/1 obligation(s) proven unboundedly; 0 fuzz-validated; 0 property(ies) bounded-only (90 solver queries, 443ms).
+```
+
+The proof covers every order, every amount and every interleaving, not just the two orders and one amount in `bounds`. Before same-key relations, the closest claim was the single-actor `forall p in PayoutDesk: p.payouts <= 1`: BFS passes it within the bounds, but per-actor induction cannot prove it because it sees only `PayoutDesk` and treats `ApprovePayout` as arbitrary input. Relations are induction-only, so `aorg verify` needs `--backend induction` for this file (it runs BFS on the rest of the block, then the proof). See [Same-key relations](/verification/unbounded-proofs#same-key-relations) for the supported fragment.
 
 ## Related Docs
 

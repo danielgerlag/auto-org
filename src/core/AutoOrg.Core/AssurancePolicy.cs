@@ -4,11 +4,13 @@ namespace AutoOrg.Core;
 public static class AssurancePolicy
 {
     public const string ConservationUnsupported = "Assurance requires strict_formal. Conservation is outside the fuzz-validated fragment; use `aorg prove` for separate conditional evidence.";
+    public const string KeyRelationsUnsupported = "Assurance requires strict_formal. Same-key relational invariants have no bounded evidence and are outside the fuzz-validated fragment; use `aorg prove` for separate evidence.";
 
     public static IReadOnlyList<string> Blockers(OrgSpec spec, ProofCertificate cert)
     {
         if (spec.Assurance is not { } policy) return [];
         if (spec.Verifications.Any(v => v.ConservationClaims.Count > 0)) return [ConservationUnsupported];
+        if (spec.Verifications.Any(v => v.KeyRelationClaims.Count > 0)) return [KeyRelationsUnsupported];
         var errors = new List<string>();
         if (string.IsNullOrWhiteSpace(policy.Name) || policy.MutationScore is < 0 or > 100 ||
             !(policy.UnboundedSafety || policy.VerifiedLiveness || policy.ProtectedIrreversibleEffects ||

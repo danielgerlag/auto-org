@@ -1,0 +1,30 @@
+org PayoutFlow version "1.0.0" {
+
+  msg PlaceOrder(order_id: Id, amount_usd: Int)
+  msg ApprovePayout(order_id: Id, amount_usd: Int)
+
+  actor OrderDesk keyed_by(order_id: Id) {
+    state { approved: Bool = false }
+    on o: PlaceOrder from Client {
+      require !approved && o.amount_usd > 0
+      approved = true
+      emit ApprovePayout(order_id, o.amount_usd) -> PayoutDesk
+    }
+  }
+
+  actor PayoutDesk keyed_by(order_id: Id) {
+    state { payouts: Int = 0 }
+    on a: ApprovePayout from OrderDesk {
+      payouts = payouts + 1
+    }
+  }
+
+  verify PayoutSafety {
+    bounds { Id: {"O1", "O2"} amount_usd: {40} }
+    world_emit Client : PlaceOrder -> OrderDesk
+    // For every order: an approved order has exactly one payout, in flight or done; an unapproved one has none.
+    invariant OnePayoutPerApprovedOrder: always forall o in OrderDesk, p in PayoutDesk same key:
+      (o.approved implies in_flight(ApprovePayout) + p.payouts == 1)
+      && (!o.approved implies in_flight(ApprovePayout) + p.payouts == 0)
+  }
+}

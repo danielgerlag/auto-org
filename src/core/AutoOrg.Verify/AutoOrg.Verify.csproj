@@ -2,6 +2,7 @@
 
   <ItemGroup>
     <ProjectReference Include="..\AutoOrg.Core\AutoOrg.Core.csproj" />
+    <InternalsVisibleTo Include="AutoOrg.Tests" />
   </ItemGroup>
 
   <PropertyGroup>

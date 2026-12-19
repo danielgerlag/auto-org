@@ -25,9 +25,26 @@ FAIL: 3/4 obligation(s) proven unboundedly; 0 fuzz-validated; 1 property(ies) bo
 
 This example exits nonzero: the approval rule has a bounded proof, not an unbounded one. The symbolic checker retains each call's path and argument values through handler completion. For `at_most_once` it requires a non-reentrant writer, checks the actual key and same-turn exclusion, and proves a Boolean field permanently marks a spent instance across every handler. Unsupported or inconclusive obligations do not count as proof. Effect induction is outside the differential fuzzer's allow-list and cannot rescue a vacuous bounded certificate.
 
-Options: `--depth N` (real-bug search depth, default 3), `--no-strengthen`, `--learn-clauses`, `--propose-cmd "<cmd>"`, `--timeout-ms N` (default 30000) and `--json`.
+Options: `--depth N` (real-bug search depth, default 3), `--no-strengthen`, `--learn-clauses`, `--propose-cmd "<cmd>"`, `--timeout-ms N` (default 30000), `--validate-samples N` (default 24; 0 skips [translation validation](#translation-validation)), `--validate-seed S` and `--json`.
 
-`prove --json` retains the obligation status, details and `Covers` declarations. `FuzzValidated` is true or false for proved obligations and null otherwise. `OutsideFragmentReasons` lists structural exclusions when the solver ran, and `AssuranceMatrix` holds the [assurance matrix](#assurance-matrix) rows. Fragment membership describes the independent differential tests of the prover, not a score or a claim that this particular spec was fuzzed.
+`prove --json` retains the obligation status, details and `Covers` declarations. `FuzzValidated` is true or false for proved obligations and null otherwise. `OutsideFragmentReasons` lists structural exclusions when the solver ran, and `AssuranceMatrix` holds the [assurance matrix](#assurance-matrix) rows. Fragment membership describes the independent differential tests of the prover, not a score or a claim that this particular spec was fuzzed. `Validation` carries the per-spec [translation validation](#translation-validation) evidence for that obligation.
+
+### Translation validation
+
+Proofs are only as good as the SMT encoding of the handlers. For every proved invariant, guarantee, effect and [same-key relation](#same-key-relations), `aorg prove` checks the encoding of **this spec's** handlers against the runtime kernel:
+
+```text
+[INDUCT] RefundGateActor.HighRefundRequiresManager: PROVED ...
+  Translation validation: agrees 82 kernel turn(s) (24 committed, 58 rolled back, 10 solver-generated), branches 13/14, 0 mismatch(es), seed 956923332072376803
+```
+
+1. Each handler gets `--validate-samples` random inputs: pre-states, payloads, decision tunings and judge, extern and tool results, biased to the spec's literals and the Int32/double edges. Reentrant turns are rebased onto random committed states at their suspension points.
+2. For every `if`/`require`/`stash_until` outcome, `emit`, abort and effect request the random samples miss, the solver supplies an input that reaches it in the encoding (more samples). An outcome the solver proves unreachable is not counted as feasible.
+3. Each input runs as a real `OrgStepKernel` turn. The solver then checks, with exactly those inputs, that the encoding admits the kernel's outcome: the same branch decisions, effect requests in order (and resumed states), post-state and emitted messages, or an execution the encoding marks as unmodelled.
+
+A committed kernel turn outside the encoding is a **mismatch**: a likely encoder bug. The obligation keeps its status but `fuzzValidated` becomes false, and a note gives the reproducing inputs. A turn the kernel rolls back cannot refute a state proof (the state is unchanged), so it is only counted. The evidence (sample counts, branch coverage, seed, first mismatch) is in `prove --json` and in the certificate's unbounded property results (`translationValidation`). The same seed reproduces the same samples.
+
+This is sampling, not proof. It shows that this spec's handlers do not exercise a known divergence on the sampled inputs; a divergence only at an unsampled boundary can still slip through. It therefore never relaxes the static fragment for `strict_formal`, only withdraws `fuzzValidated`.
 
 ### How it works
 
@@ -287,9 +304,36 @@ Fixes come from a fixed mapping of reason kinds (fragment exclusions such as `st
 
 `aorg verify --json` prints only the matrix. In `aorg prove --json` it is the `AssuranceMatrix` field. Rows have `Property`, `Kind`, `Level`, `Engines`, `Assumptions` and, where applicable, `Reason`, `ReasonKind`, `Fix`, `OtherReasons` and `Hint`. Mission Control's **Assurance** page shows the same matrix for the loaded org's certificate and for a local bundle (see [Unbounded results](/verification/certificates-and-trust#unbounded-results-backend-induction)).
 
+### Same-key relations
+
+Most business rules span several actors that share a correlation key. Bind them with `same key`:
+
+```aorg
+verify Flow {
+  world_emit Client: Order -> Intake
+  invariant Consistent: always forall i in Intake, g in PayoutGate same key:
+    in_flight(Approve) <= 1
+    && (in_flight(Approve) == 1 implies i.approved && !g.paid && in_flight(Approve.amount) == i.approved_amount)
+    && (g.paid implies i.approved && in_flight(Approve) == 0 && g.paid_amount == i.approved_amount)
+    && (i.approved implies in_flight(Approve) == 1 || g.paid)
+}
+```
+
+For every key, the instances of `Intake` and `PayoutGate` at that key (their defaults before they exist) satisfy the predicate. `in_flight(M)` counts the pending envelopes of `M` that a bound actor emitted to a bound actor at the same key; `in_flight(M.f)` sums their `Int` field `f`. Both are mathematical integers, so no count, key or interleaving is bounded. Without `same key`, a multi-actor `forall` is a parse error.
+
+**Proof rule.** The bound instances at one key plus their in-flight envelopes form a closed system. The solver checks that the claim holds for a fresh key (defaults, nothing in flight) and that every handler of every bound actor preserves it: for any pre-state satisfying the claim and every proven per-actor invariant (proved without assume/guarantee contracts), any payload routed to that key, and the aggregates updated by the consumed envelope and the turn's emits. A delivery that can roll back may discard its envelope, which must also preserve the claim. Soundness for every interleaving is machine-checked in `specs/tla/proofs/KeyedRelationInduction.tla`. A failure is `NOT INDUCTIVE` with a counterexample-to-induction, not necessarily a reachable bug; a violation by a fresh key is `VIOLATED`.
+
+**Fragment** (anything else is `UNSUPPORTED`, never proved):
+
+- Bound actors are distinct, stateful, non-reentrant and `keyed_by` an `Id` or `Str` field; no `migrate` blocks.
+- `in_flight` appears only in comparisons of `Int` literals, `Int` fields of bound actors and `in_flight` terms combined with `+`, `-` and unary `-`, under `&&`, `||`, `!` and `implies`. The rest of the predicate is any expression the encoder supports.
+- A tracked message (one `in_flight` reads) is accepted by bound actors only from bound actors. Every emit of it to a bound actor has an authorized route and carries the sender's key in the receiver's `keyed_by` field on every committed path (checked by the solver). External inputs must not claim an internal sender name.
+
+The rule assumes reliable logical transport (one delivery per committed envelope, no loss), like conservation, and the [trust assumptions](#numeric-and-type-semantics) of per-actor induction: in particular, message fields carry values of their declared types (a missing or `null` field is not modelled). Relations are induction-only: BFS, TLA+, Apalache, Z3 and domain composition reject them, `aorg verify --backend induction` checks the rest with BFS and proves them, and the certificate records them as `kind: "key_invariant"`, `scope: "unbounded"`, `fuzzValidated: false`. They have no bounded evidence, so a spec with relations cannot be `strict_formal` (.NET and Python agree).
+
 ### What stays bounded
 
-`aorg prove` reports global `always <expr>` invariants over `correlation_cost`/`correlation_tokens`, plain `eventually`, unranked responses, deadlines and message precedence as bounded-only. Invariants with unsupported constructs (for example `<var>.escalated`) are `UNSUPPORTED`, never proven.
+`aorg prove` reports global `always <expr>` invariants over `correlation_cost`/`correlation_tokens`, plain `eventually`, unranked responses, deadlines and message precedence as bounded-only. Relations across actors of the same key are proved as [same-key relations](#same-key-relations). Invariants with unsupported constructs (for example `<var>.escalated`) are `UNSUPPORTED`, never proven.
 
 ### Solver
 

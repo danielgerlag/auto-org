@@ -111,6 +111,8 @@ def check_supported_verifications(ir: dict[str, Any]) -> None:
     for block in verifications:
         if any(key != "conservations" and key.casefold() == "conservations" for key in block):
             raise OrgBundleIntegrityError("Expected canonical spelling 'conservations' in verification block.")
+        if any(key != "keyRelations" and key.casefold() == "keyrelations" for key in block):
+            raise OrgBundleIntegrityError("Expected canonical spelling 'keyRelations' in verification block.")
         claims = block.get("conservations", [])
         if not isinstance(claims, list) or claims:
             raise OrgBundleIntegrityError("Conservation claims require the .NET induction verifier and kernel.")

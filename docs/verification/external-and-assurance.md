@@ -139,6 +139,12 @@ The test runs whenever a solver is available. The budget is set with `AORG_FUZZ_
 AORG_FUZZ_SPECS=2000 AORG_FUZZ_SEED=11 dotnet test tests/AutoOrg.Tests --filter InductionDifferentialFuzz
 ```
 
+### Per-spec translation validation
+
+The fragment above says which *kinds* of spec the fuzzer exercises; it says nothing about the spec being proved. `aorg prove` therefore also validates the encoding of the **actual handlers** behind each proved obligation (see [Translation validation](/verification/unbounded-proofs#translation-validation)): real `OrgStepKernel` turns on random, boundary and solver-generated inputs must be outcomes the SMT encoding admits on exactly those inputs. A mismatch is reported as a likely encoder bug and the obligation stops counting as fuzz-validated. `TranslationValidationTests.GeneratedSpecs_KernelTurnsStayInsideTheEncoding` runs the same check on the fuzzer's generated specs (`AORG_TV_SPECS`, `AORG_TV_SEED`, `AORG_TV_FIRST`; `AORG_TV_DUMP=<dir>` writes the specs).
+
+It is sampling evidence, not a proof. A divergence on inputs no sample reaches, for example a `>` that should be `>=` exactly at the boundary, can go unnoticed. It does not replace or relax the static fragment for `strict_formal`; it can only withdraw `fuzzValidated`.
+
 ---
 
 ## What is machine-proven about the verifier itself
@@ -149,6 +155,7 @@ The fuzzers above test the engines against each other and against the runtime. T
 | :--- | :--- | :--- |
 | Given exact threshold and equality-band boundaries, sampling each scalar cell preserves all matching-row patterns for Boolean combinations of those comparisons | `NumericPartition.Complete` in `DecisionTableAnalysis.Floats` | `NumericPartition.Completeness`, `NumericPartition.RowPatterns` |
 | Per-key induction: if every turn, split at its suspension points and resumed on an arbitrary invariant state with its writes rebased, preserves `Inv`, every interleaving does | `aorg prove` | `PerKeyInduction.Soundness`, plus `RebaseIdempotent`, `RebaseFrame` and `RebaseNoLostAdd` for `TurnSession.RebaseState` |
+| Same-key relations: if fresh keys satisfy the relation and every committed turn (and every discarded rolled-back delivery) at a key preserves it, with ghost in-flight counts and sums updated by that turn's consumption and same-key emissions, every interleaving does | `aorg prove` | `KeyedRelationInduction.Soundness`, `AggUpdate`, `CountIsAdditive` |
 | Circular assume/guarantee, under exactly the prover's gate (every allowed sender is an actor or agent of a peer domain exporting the message), agent check and discharge | `aorg prove` | `AssumeGuarantee.Soundness` |
 | Ample sets per correlation key (safety only, pending-count-neutral steps only, cycle proviso) preserve verdicts | BFS checker | `PartialOrderReduction.VerdictPreserved` |
 | One state per renaming of interchangeable `Id`s preserves safety and liveness verdicts | BFS checker | `SymmetrySafety.NoMissedViolation`, `NoMissedFailure`, `SymmetryLiveness.Lift`/`Project` |
@@ -159,7 +166,7 @@ The kernel's suspend → rebase → resume protocol is model-checked with TLC in
 What remains trusted:
 
 - **The step from C# to model.** Each assumption names the code that establishes it, for example `Select`'s checks for partial-order reduction or `SymmetricIds`' syntactic checks for symmetry. The C# itself is not proven to meet them.
-- **The symbolic encoding.** That `SymbolicEncoder` encodes handler semantics faithfully is tested by prover soundness fuzzing, not proven.
+- **The symbolic encoding.** That `SymbolicEncoder` encodes handler semantics faithfully is tested by prover soundness fuzzing and per-spec translation validation, not proven.
 - **Derived value domains.** The scalar proof covers one finite ordered interval with supplied cuts. It does not prove cut discovery, binary64 equality-boundary computation, integer sampling, tunable optimization or `ValueDomains` as a whole. The random runtime walker and the brute-force TLC oracle test domain derivation independently.
 - **Runtime facts the contracts rest on.** Sender names are authentic, agents emit only their declared routes, and payloads carry values of their declared types.
 - **The tools themselves.** The SMT solver, TLC and `tlapm` are trusted, and 128-bit state fingerprints are assumed not to collide.

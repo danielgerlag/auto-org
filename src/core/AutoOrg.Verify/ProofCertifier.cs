@@ -47,6 +47,8 @@ public static class ProofCertifier
             else if (backend != "induction")
                 failures.Add(ConservationDecl.RequiresInduction);
         }
+        if (spec.Verifications.Any(v => v.KeyRelationClaims.Count > 0) && backend != "induction")
+            failures.Add(KeyRelationDecl.RequiresInduction);
         foreach (var d in StaticAnalyzer.Analyze(spec).Where(d => d.Severity == "ERROR"))
             failures.Add($"[{d.Severity}] {d.Code}: {d.Message}");
         if (failures.Count > 0) return new(null, failures);
@@ -191,6 +193,13 @@ public static class ProofCertifier
                     var proof = report.Obligations.FirstOrDefault(o => o.Kind == "conservation" && o.Subject == subject);
                     if (proof?.Holds != true)
                         failures.Add($"[CONSERVATION FAIL] {subject}: {proof?.Detail ?? "no proof (SMT unavailable)"}");
+                }
+                foreach (var relation in block.KeyRelationClaims)
+                {
+                    var subject = $"{block.Name}.{relation.Name}";
+                    var proof = report.Obligations.FirstOrDefault(o => o.Kind == "key_invariant" && o.Subject == subject);
+                    if (proof?.Holds != true)
+                        failures.Add($"[KEY RELATION FAIL] {subject}: {proof?.Detail ?? "no proof (SMT unavailable)"}");
                 }
                 foreach (var effect in block.EffectList)
                 {
@@ -391,7 +400,8 @@ public static class ProofCertifier
                 {
                     Ranking = o.Ranking,
                     InductionStatus = o.Status.ToString(),
-                    Detail = o.Detail
+                    Detail = o.Detail,
+                    TranslationValidation = o.Validation
                 });
         }
 

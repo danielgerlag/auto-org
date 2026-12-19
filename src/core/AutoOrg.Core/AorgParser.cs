@@ -1719,6 +1719,8 @@ public sealed class AorgParser
                     throw new FormatException($"Domain '{name}' declares assurance; place assurance and its verify blocks in the root org.");
                 if (sub.Verifications.Any(v => v.ConservationClaims.Count > 0))
                     throw new FormatException($"Domain '{name}' contains a conservation claim. Declare it in the root org's verify block so it covers all actors.");
+                if (sub.Verifications.Any(v => v.KeyRelationClaims.Count > 0))
+                    throw new FormatException($"Domain '{name}' contains a same-key relational invariant. Declare it in the root org's verify block.");
                 if (sub.Verifications.Any(v => v.HasMonitors))
                     throw new FormatException($"Domain '{name}' cannot import recurring response or precedence claims. Verify the module directly with BFS.");
                 if (sub.Verifications.Any(v => v.EffectList.Count > 0))
@@ -1977,6 +1979,7 @@ public sealed class AorgParser
         var invariants = new List<NamedAssertion>();
         var temporals = new List<NamedAssertion>();
         var conservations = new List<ConservationDecl>();
+        var keyRelations = new List<KeyRelationDecl>();
         var effects = new List<EffectAssertion>();
         var responses = new List<ResponseAssertion>();
         var precedences = new List<PrecedenceAssertion>();
@@ -2087,7 +2090,8 @@ public sealed class AorgParser
                 var iname = ExpectIdent();
                 Expect(":");
                 Expect("always");
-                invariants.Add(Mark(ParseAssertion(iname), itemStart));
+                if (IsKeyRelation()) keyRelations.Add(Mark(ParseKeyRelation(iname), itemStart));
+                else invariants.Add(Mark(ParseAssertion(iname), itemStart));
             }
             else throw new FormatException($"Line {Peek().Line}: Unexpected verify item '{Peek().Text}'.");
         }
@@ -2095,6 +2099,7 @@ public sealed class AorgParser
         return Mark(new VerifyDecl(name, bounds, extEmits, invariants, temporals, effects.Count == 0 ? null : effects)
         {
             Conservations = conservations.Count == 0 ? null : conservations,
+            KeyRelations = keyRelations.Count == 0 ? null : keyRelations,
             Responses = responses.Count == 0 ? null : responses,
             Precedences = precedences.Count == 0 ? null : precedences
         }, verifyStart);
@@ -2162,6 +2167,34 @@ public sealed class AorgParser
         var assertion = new NamedAssertion(name, variable, actor, ParseExpr());
         AorgSourceMap.RecordTarget(assertion, target);
         return assertion;
+    }
+
+    // `forall a in A, b in B same key:` or `forall a in A same key:`
+    private bool IsKeyRelation() =>
+        Peek().Text == "forall" && Peek(2).Text == "in" && (Peek(4).Text == "," || Peek(4).Text == "same" && Peek(5).Text == "key");
+
+    private KeyRelationDecl ParseKeyRelation(string name)
+    {
+        Expect("forall");
+        var binders = new List<KeyBinder>();
+        do
+        {
+            var variable = ExpectIdent();
+            Expect("in");
+            var target = Peek();
+            var actor = ExpectIdent();
+            if (actor == "__global__")
+                throw new FormatException($"Line {target.Line}: '{name}' cannot quantify over reserved target '__global__'.");
+            if (binders.Any(b => b.Variable == variable))
+                throw new FormatException($"Line {target.Line}: '{name}' binds '{variable}' twice.");
+            if (binders.Any(b => b.Actor == actor))
+                throw new FormatException($"Line {target.Line}: '{name}' binds actor '{actor}' twice; one key has one instance of each actor.");
+            binders.Add(new KeyBinder(variable, actor));
+        } while (Match(","));
+        if (!Match("same") || !Match("key"))
+            throw new FormatException($"Line {Peek().Line}: '{name}' quantifies over several actors; end the binders with `same key:` (instances sharing one correlation key).");
+        Expect(":");
+        return new KeyRelationDecl(name, binders, ParseExpr());
     }
 
     // --- Precedence-Climbing Expression Parser ---

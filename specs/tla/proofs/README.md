@@ -6,6 +6,7 @@ These TLA+ modules prove the rules that auto-org's verification engines rely on.
 | :--- | ---: | :--- |
 | `NumericPartition.tla` | 166 | Scalar comparison cells preserve every attainable set of matching rows |
 | `PerKeyInduction.tla` | 91 | Per-key induction, including reentrant turns, is sound for every interleaving |
+| `KeyedRelationInduction.tla` | 123 | Same-key relational induction with ghost in-flight counts and sums is sound for every interleaving |
 | `AssumeGuarantee.tla` | 94 | Circular assume/guarantee contracts are sound under the prover's conditions |
 | `PartialOrderReduction.tla` | 330 | Ample sets per correlation key preserve safety verdicts |
 | `SymmetrySafety.tla` | 59 | Exploring one state per `Id` renaming misses no safety violation |
@@ -74,6 +75,20 @@ Part 2 proves properties of the kernel's concrete rebase (`TurnSession.RebaseSta
 - `RebaseWriteWins`: a plain write made before the yield wins.
 
 `invariant` here means the conjunction of the invariants proven together (the Houdini survivors).
+
+### Same-key relations (`aorg prove`)
+
+`KeyedRelationInduction.tla` proves `THEOREM Soundness == Spec => []AllRel`: at every key, the bound actors' instances and the aggregates of the pending tracked envelopes addressed to them satisfy the relation, whatever the interleaving and however many keys and envelopes exist.
+
+The rule is in `src/core/AutoOrg.Verify/Induction/CorrelationKeyProver.cs`. The prover checks:
+
+- `InitOK`: the relation holds with every bound instance at its defaults and nothing in flight.
+- `StepOK`: a committed turn of a bound actor at key `k` that consumes at most one pending tracked envelope `C` and emits envelopes `E` addressed to `k` preserves the relation, with each aggregate updated to `a - Delta(C) + Delta(E)`. The check may use any fact true of the aggregates of a finite pending set, and the proven per-actor invariants (`LocalInv`).
+- `DiscardOK`: a delivery that can roll back may also discard its envelope; that must preserve the relation too.
+
+Part 2 proves the ghost-state abstraction. `AggUpdate`: for any measure additive over disjoint finite sets, a turn at `k` changes key `k`'s aggregate by exactly `- Delta(C) + Delta(E)` and leaves every other key's aggregate unchanged. `CountIsAdditive`: `Cardinality` (`in_flight(M)`) is such a measure. `in_flight(M.f)` is a sum of an `Int` field, which is additive (`MuAdditive`).
+
+What stays trusted is the mapping from runtime steps to `BoundTurn`, `Discard` and stutters. The C# checks it as fragment conditions: every handler of a tracked message on a bound actor accepts only bound actors; every tracked emit to a bound actor carries the sender's key in the receiver's `keyed_by` field on every path (solver-checked) and has an authorized route; untracked deliveries consume nothing tracked. Transport is assumed reliable and exactly-once per logical envelope, as for conservation.
 
 ### Circular assume/guarantee contracts
 
