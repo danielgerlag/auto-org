@@ -573,13 +573,15 @@ public sealed class CosmosAgentThreadStore : IAgentThreadStore
     public string BackendDescription => _ttl is { } t ? $"cosmos ({_container.Id}, ttl={t.TotalHours:0.##}h)" : $"cosmos ({_container.Id})";
     public string Capabilities => "durable framework-specific session JSON; no distributed turn coordination; item/application TTL";
 
-    private sealed class ThreadDoc
+    internal sealed class ThreadDoc
     {
         public string id { get; set; } = "";
         public string pk { get; set; } = "";
         public string threadKey { get; set; } = "";
         public string sessionJson { get; set; } = "";
         public string savedAtUtc { get; set; } = "";
+        [Newtonsoft.Json.JsonProperty(NullValueHandling = Newtonsoft.Json.NullValueHandling.Ignore)]
+        [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
         public int? ttl { get; set; }
     }
 
@@ -613,17 +615,19 @@ public sealed class CosmosAgentThreadStore : IAgentThreadStore
         }
     }
 
+    internal ThreadDoc BuildThreadDoc(string agentName, string threadKey, JsonElement serializedSession) => new()
+    {
+        id = CosmosKvMemoryBackend.SanitizeId(threadKey),
+        pk = agentName,
+        threadKey = threadKey,
+        sessionJson = serializedSession.GetRawText(),
+        savedAtUtc = DateTimeOffset.UtcNow.ToString("O"),
+        ttl = _ttl is { } t ? Math.Max(1, (int)Math.Ceiling(t.TotalSeconds)) : null
+    };
+
     public async Task SaveAsync(string agentName, string threadKey, JsonElement serializedSession, CancellationToken ct = default)
     {
-        var doc = new ThreadDoc
-        {
-            id = CosmosKvMemoryBackend.SanitizeId(threadKey),
-            pk = agentName,
-            threadKey = threadKey,
-            sessionJson = serializedSession.GetRawText(),
-            savedAtUtc = DateTimeOffset.UtcNow.ToString("O"),
-            ttl = _ttl is { } t ? Math.Max(1, (int)Math.Ceiling(t.TotalSeconds)) : null
-        };
+        var doc = BuildThreadDoc(agentName, threadKey, serializedSession);
         await _container.UpsertItemAsync(doc, new PartitionKey(agentName), cancellationToken: ct).ConfigureAwait(false);
     }
 
