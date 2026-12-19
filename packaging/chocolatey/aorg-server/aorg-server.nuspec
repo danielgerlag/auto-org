@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://schemas.microsoft.com/packaging/2015/06/nuspec.xsd">
+  <metadata>
+    <id>aorg-server</id>
+    <version>__VERSION__</version>
+    <title>aorg-server host</title>
+    <authors>Daniel Gerlag</authors>
+    <owners>Daniel Gerlag</owners>
+    <copyright>Copyright Daniel Gerlag</copyright>
+    <projectUrl>https://danielgerlag.github.io/auto-org/</projectUrl>
+    <licenseUrl>https://github.com/danielgerlag/auto-org/blob/main/LICENSE</licenseUrl>
+    <requireLicenseAcceptance>false</requireLicenseAcceptance>
+    <packageSourceUrl>https://github.com/danielgerlag/auto-org/tree/main/packaging/chocolatey/aorg-server</packageSourceUrl>
+    <projectSourceUrl>https://github.com/danielgerlag/auto-org</projectSourceUrl>
+    <docsUrl>https://danielgerlag.github.io/auto-org/server</docsUrl>
+    <bugTrackerUrl>https://github.com/danielgerlag/auto-org/issues</bugTrackerUrl>
+    <tags>aorg-server auto-org server verification actors formal-verification</tags>
+    <summary>No-code HTTP host for auto-org (.aorg) specifications</summary>
+    <description>aorg-server hosts .aorg specifications and compiled .orgir.json bundles as an HTTP service with Mission Control, without custom host code.
+
+This package installs the self-contained Windows x64 aorg-server.exe from the matching GitHub Release. The download is verified with the SHA-256 checksum published in SHA256SUMS.txt.</description>
+    <releaseNotes>https://github.com/danielgerlag/auto-org/releases/tag/v__VERSION__</releaseNotes>
+  </metadata>
+  <files>
+    <file src="tools\**" target="tools" />
+  </files>
+</package>

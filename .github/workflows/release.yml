@@ -1,4 +1,4 @@
-name: Release (NuGet, PyPI, GitHub Binaries, Homebrew & winget)
+name: Release (NuGet, PyPI, GitHub Binaries, Homebrew, winget, Scoop & Chocolatey)
 
 on:
   push:
@@ -536,3 +536,211 @@ jobs:
           release-tag: ${{ steps.ver.outputs.tag }}
           token: ${{ secrets.WINGET_TOKEN }}
           fork-user: danielgerlag
+
+  publish-scoop:
+    needs: publish-github-release
+    if: ${{ github.event_name != 'workflow_dispatch' || !inputs.dry_run }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve release version and tag
+        id: ver
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            VER="$INPUT_VERSION"
+          else
+            VER="${GITHUB_REF_NAME#v}"
+          fi
+          if [[ ! "$VER" =~ ^[0-9A-Za-z.+-]+$ ]]; then
+            echo "Invalid release version: $VER" >&2
+            exit 1
+          fi
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+          echo "tag=v$VER" >> "$GITHUB_OUTPUT"
+
+      - name: Check Scoop bucket token
+        id: token
+        env:
+          SCOOP_BUCKET_TOKEN: ${{ secrets.SCOOP_BUCKET_TOKEN }}
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        shell: bash
+        run: |
+          if [ -z "${SCOOP_BUCKET_TOKEN}" ] && [ -z "${HOMEBREW_TAP_TOKEN}" ]; then
+            echo "SCOOP_BUCKET_TOKEN and HOMEBREW_TAP_TOKEN are not configured; skipping Scoop bucket publish."
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Download release binaries artifact
+        if: ${{ steps.token.outputs.configured == 'true' }}
+        uses: actions/download-artifact@v4
+        with:
+          name: release-binaries-${{ steps.ver.outputs.tag }}
+          path: dist-release
+
+      - name: Ensure SHA256SUMS.txt
+        if: ${{ steps.token.outputs.configured == 'true' }}
+        shell: bash
+        run: |
+          if [ ! -f dist-release/SHA256SUMS.txt ]; then
+            echo "SHA256SUMS.txt missing from artifact; computing from dist-release"
+            (cd dist-release && sha256sum aorg-* | sort -k2 > SHA256SUMS.txt)
+          fi
+          cat dist-release/SHA256SUMS.txt
+
+      - name: Check out Scoop bucket
+        if: ${{ steps.token.outputs.configured == 'true' }}
+        uses: actions/checkout@v4
+        with:
+          repository: autonomous-organization/scoop-bucket
+          token: ${{ secrets.SCOOP_BUCKET_TOKEN || secrets.HOMEBREW_TAP_TOKEN }}
+          path: scoop-bucket
+          ref: main
+
+      - name: Update Scoop manifests
+        if: ${{ steps.token.outputs.configured == 'true' }}
+        shell: bash
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          python3 scripts/update_scoop_manifests.py \
+            --version "$VERSION" \
+            --sha256sums dist-release/SHA256SUMS.txt \
+            --bucket-dir scoop-bucket
+
+      - name: Validate JSON
+        if: ${{ steps.token.outputs.configured == 'true' }}
+        shell: bash
+        run: |
+          python3 -m json.tool scoop-bucket/bucket/aorg.json > /dev/null
+          python3 -m json.tool scoop-bucket/bucket/aorg-server.json > /dev/null
+
+      - name: Commit and push manifests
+        if: ${{ steps.token.outputs.configured == 'true' }}
+        shell: bash
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          cd scoop-bucket
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add bucket/aorg.json bucket/aorg-server.json
+          if git diff --cached --quiet; then
+            echo "Scoop manifests already up to date for ${VERSION}."
+            exit 0
+          fi
+          git commit -m "aorg ${VERSION}: update Scoop manifests"
+          git push origin HEAD:main
+
+  publish-chocolatey:
+    needs: publish-github-release
+    if: ${{ github.event_name != 'workflow_dispatch' || !inputs.dry_run }}
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Resolve release version and tag
+        id: ver
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            VER="$INPUT_VERSION"
+          else
+            VER="${GITHUB_REF_NAME#v}"
+          fi
+          if [[ ! "$VER" =~ ^[0-9A-Za-z.+-]+$ ]]; then
+            echo "Invalid release version: $VER" >&2
+            exit 1
+          fi
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+          echo "tag=v$VER" >> "$GITHUB_OUTPUT"
+
+      - name: Check CHOCOLATEY_API_KEY
+        id: token
+        env:
+          CHOCOLATEY_API_KEY: ${{ secrets.CHOCOLATEY_API_KEY }}
+        shell: bash
+        run: |
+          if [ -z "${CHOCOLATEY_API_KEY}" ]; then
+            echo "CHOCOLATEY_API_KEY is not configured; skipping Chocolatey publish."
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Download release checksums and Windows archives
+        if: ${{ steps.token.outputs.configured == 'true' }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.ver.outputs.tag }}
+        run: |
+          mkdir -p dist-release
+          for attempt in 1 2 3 4 5; do
+            if gh release download "$TAG" \
+              --repo danielgerlag/auto-org \
+              --pattern SHA256SUMS.txt \
+              --pattern aorg-win-x64.zip \
+              --pattern aorg-server-win-x64.zip \
+              --dir dist-release \
+              --clobber; then
+              break
+            fi
+            if [ "$attempt" -eq 5 ]; then
+              echo "Failed to download release assets for ${TAG}." >&2
+              exit 1
+            fi
+            sleep $((attempt * 4))
+          done
+          test -f dist-release/SHA256SUMS.txt
+          test -f dist-release/aorg-win-x64.zip
+          test -f dist-release/aorg-server-win-x64.zip
+          cat dist-release/SHA256SUMS.txt
+
+      - name: Render and pack Chocolatey packages
+        if: ${{ steps.token.outputs.configured == 'true' }}
+        shell: bash
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          python scripts/render_chocolatey_packages.py \
+            --version "$VERSION" \
+            --sha256sums dist-release/SHA256SUMS.txt \
+            --dist-dir dist-release \
+            --out-dir dist-choco \
+            --pack \
+            --nupkg-dir dist-nupkg
+          ls -la dist-nupkg
+
+      - name: Push packages to the Chocolatey Community Repository
+        if: ${{ steps.token.outputs.configured == 'true' }}
+        shell: pwsh
+        env:
+          CHOCOLATEY_API_KEY: ${{ secrets.CHOCOLATEY_API_KEY }}
+        run: |
+          $packages = Get-ChildItem -Path dist-nupkg -Filter *.nupkg
+          if (-not $packages) {
+            throw "No Chocolatey packages were produced."
+          }
+          foreach ($package in $packages) {
+            choco push $package.FullName --source https://push.chocolatey.org/ --api-key $env:CHOCOLATEY_API_KEY --yes
+            if ($LASTEXITCODE -ne 0) {
+              throw "choco push failed for $($package.Name)"
+            }
+          }
