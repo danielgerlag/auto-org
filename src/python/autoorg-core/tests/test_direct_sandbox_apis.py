@@ -640,6 +640,9 @@ def test_k8s_agent_sandbox_timeout_readonly_cross_replica_and_idle_reaping(tmp_p
                         0x2,
                         b'\x03{"status":"Failure","reason":"NonZeroExitCode","details":{"causes":[{"reason":"ExitCode","message":"124"}]}}',
                     )
+                elif "tar -czf" in full_cmd:
+                    _send_ws_server_frame(conn, 0x2, b"\x01" + base64.b64encode(b"fake-tar-gz") + b"\n")
+                    _send_ws_server_frame(conn, 0x2, b'\x03{"status":"Success"}')
                 else:
                     _send_ws_server_frame(conn, 0x2, b"\x01ok\n")
                     _send_ws_server_frame(conn, 0x2, b'\x03{"status":"Success"}')
@@ -683,9 +686,7 @@ def test_k8s_agent_sandbox_timeout_readonly_cross_replica_and_idle_reaping(tmp_p
     try:
         sbx1, lease1, created1, _ = r1.acquire("K8sCoder", "t-ro", "k8s-dev", profile)
         assert created1
-        lifecycle = claim_specs[lease1.metadata["claimName"]].get("lifecycle") or {}
-        assert lifecycle.get("shutdownPolicy") == "Delete"
-        assert lifecycle.get("shutdownTime")
+        assert "lifecycle" not in claim_specs[lease1.metadata["claimName"]]
 
         # Readonly survives multiple cross-replica reattachments
         with pytest.raises(SandboxError) as exc1:
@@ -712,7 +713,8 @@ def test_k8s_agent_sandbox_timeout_readonly_cross_replica_and_idle_reaping(tmp_p
         assert to_res.exit_code == -1
         assert "timed out" in to_res.stderr.lower()
         hang_cmd = next(c for c in observed_exec_cmds if "hang-forever" in c)
-        assert "setsid" in hang_cmd and "kill -TERM -$_pid" in hang_cmd and "kill -KILL -$_pid" in hang_cmd
+        assert "setsid" in hang_cmd and "trap '' TERM INT" in hang_cmd and "kill -0 -$_pid" in hang_cmd
+        assert "kill -TERM -$_pid" in hang_cmd and "kill -KILL -$_pid" in hang_cmd
 
         wd_res = sbx1.exec("in-pod-watchdog-timeout", timeout_sec=2)
         assert wd_res.timed_out is True
@@ -744,6 +746,42 @@ def test_k8s_agent_sandbox_timeout_readonly_cross_replica_and_idle_reaping(tmp_p
         r1.end_turn("K8sCoder", "t-active")
         assert r1.reap_idle() == 1
         assert active_lease.metadata["claimName"] in deleted_claims
+
+        # With FileStore + snapshot_on_idle: missing local handle retains claim; active handle archives & next acquire hydrates
+        from autoorg_core.file_store import InMemoryFileStore
+
+        fs = InMemoryFileStore()
+        snap_threads = InMemoryThreadStore()
+        sr1 = AgentSandboxManager(cfg, base_dir=tmp_path, threads=snap_threads, file_store=fs, host_node="snap-1")
+        sr2 = AgentSandboxManager(cfg, base_dir=tmp_path, threads=snap_threads, file_store=fs, host_node="snap-2")
+        try:
+            _, snap_lease, _, _ = sr1.acquire("K8sCoder", "t-snap", "k8s-dev", profile)
+            snap_lease.last_active_utc = old_iso
+            sr1.lease_store.save(snap_lease)
+            assert sr2.reap_idle() == 0
+            assert snap_lease.metadata["claimName"] not in deleted_claims
+
+            assert sr1.reap_idle() == 1
+            assert snap_lease.metadata["claimName"] in deleted_claims
+            archived = sr1.lease_store.load("K8sCoder", "t-snap")
+            assert archived is not None and archived.state == "archived" and archived.workspace_archive_file_id
+
+            re_sbx, _, _, hydrated = sr2.acquire("K8sCoder", "t-snap", "k8s-dev", profile)
+            assert hydrated is True
+            assert any("tar -xzf" in c for c in observed_exec_cmds)
+            with pytest.raises(SandboxError) as exc_h:
+                re_sbx.write_file_text("seed/readonly.txt", "tamper-after-hydrate")
+            assert exc_h.value.code == "READ_ONLY_VIOLATION"
+
+            cp_lease = re_sbx.snapshot()
+            assert cp_lease.state == "snapshotted"
+            cp_lease.last_active_utc = old_iso
+            sr2.lease_store.save(cp_lease)
+            assert sr2.reap_idle() == 1
+            assert sr2.lease_store.load("K8sCoder", "t-snap").state == "archived"
+        finally:
+            sr1.close()
+            sr2.close()
     finally:
         r1.close()
         r2.close()

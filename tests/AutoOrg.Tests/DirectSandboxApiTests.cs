@@ -860,6 +860,11 @@ public sealed class DirectSandboxApiTests
             {
                 await SendChannelAsync(3, """{"status":"Failure","reason":"NonZeroExitCode","details":{"causes":[{"reason":"ExitCode","message":"124"}]}}""");
             }
+            else if (fullCmd.Contains("tar -czf", StringComparison.Ordinal))
+            {
+                await SendChannelAsync(1, Convert.ToBase64String(Encoding.UTF8.GetBytes("fake-tar-gz")) + "\n");
+                await SendChannelAsync(3, """{"status":"Success"}""");
+            }
             else
             {
                 await SendChannelAsync(1, "ok\n");
@@ -899,15 +904,12 @@ public sealed class DirectSandboxApiTests
             await using var replica2 = AgentSandboxManager.TryCreate(binding, tmp, sharedThreads, null, "replica-2")!;
             await using var replica3 = AgentSandboxManager.TryCreate(binding, tmp, sharedThreads, null, "replica-3")!;
 
-            // 1. Acquire on replica 1: verify lifecycle.shutdownTime + shutdownPolicy on SandboxClaim
+            // 1. Acquire on replica 1: SandboxClaim delegates idle deletion to the idle-aware reaper (no un-renewed lifecycle.shutdownTime)
             var acq1 = await replica1.AcquireAsync("K8sCoder", "t-ro", profile);
             Assert.True(acq1.Created);
             var claimName = acq1.Lease.Metadata!["claimName"];
             Assert.True(claimSpecs.TryGetValue(claimName, out var spec));
-            var lifecycle = spec.GetProperty("lifecycle");
-            Assert.Equal("Delete", lifecycle.GetProperty("shutdownPolicy").GetString());
-            Assert.True(DateTimeOffset.TryParse(lifecycle.GetProperty("shutdownTime").GetString(), out var shutdownAt));
-            Assert.True(shutdownAt > DateTimeOffset.UtcNow.AddSeconds(30));
+            Assert.False(spec.TryGetProperty("lifecycle", out _));
 
             // 2. Read-only seed file protection survives cross-replica reattachment across multiple turns
             var ex1 = await Assert.ThrowsAsync<SandboxException>(() => acq1.Sandbox.WriteFileTextAsync("seed/readonly.txt", "tamper-1"));
@@ -932,6 +934,8 @@ public sealed class DirectSandboxApiTests
             Assert.Contains("timed out", timedOutRes.Stderr, StringComparison.OrdinalIgnoreCase);
             var hangCmd = observedExecCommands.First(c => c.Contains("hang-forever", StringComparison.Ordinal));
             Assert.Contains("setsid", hangCmd, StringComparison.Ordinal);
+            Assert.Contains("trap '' TERM INT", hangCmd, StringComparison.Ordinal);
+            Assert.Contains("kill -0 -$_pid", hangCmd, StringComparison.Ordinal);
             Assert.Contains("kill -TERM -$_pid", hangCmd, StringComparison.Ordinal);
             Assert.Contains("kill -KILL -$_pid", hangCmd, StringComparison.Ordinal);
 
@@ -969,6 +973,40 @@ public sealed class DirectSandboxApiTests
             replica1.EndTurn("K8sCoder", "t-active");
             Assert.Equal(1, await replica1.ReapIdleAsync());
             Assert.Contains(activeAcq.Lease.Metadata!["claimName"], deletedClaims);
+
+            // 5. With FileStore + snapshot_on_idle: missing local handle retains claim; active handle snapshots -> archives -> hydrates on next acquire
+            var fileStore = new InMemoryFileStore();
+            var snapThreads = new InMemoryAgentThreadStore();
+            await using var snapReplica1 = AgentSandboxManager.TryCreate(binding, tmp, snapThreads, fileStore, "snap-1")!;
+            await using var snapReplica2 = AgentSandboxManager.TryCreate(binding, tmp, snapThreads, fileStore, "snap-2")!;
+            var snapAcq = await snapReplica1.AcquireAsync("K8sCoder", "t-snap", profile);
+            await snapReplica1.LeaseStore.SaveAsync(snapAcq.Lease with { LastActiveUtc = oldTime });
+
+            // Replica 2 has no local sandbox handle, so snapshot_on_idle retains the claim instead of destroying unarchived state
+            Assert.Equal(0, await snapReplica2.ReapIdleAsync());
+            Assert.DoesNotContain(snapAcq.Lease.Metadata!["claimName"], deletedClaims);
+
+            // Replica 1 has the active handle: snapshots to FileStore, deletes claim, and marks state archived
+            Assert.Equal(1, await snapReplica1.ReapIdleAsync());
+            Assert.Contains(snapAcq.Lease.Metadata!["claimName"], deletedClaims);
+            var archivedLease = await snapReplica1.LeaseStore.LoadAsync("K8sCoder", "t-snap");
+            Assert.NotNull(archivedLease);
+            Assert.Equal("archived", archivedLease!.State);
+            Assert.False(string.IsNullOrWhiteSpace(archivedLease.WorkspaceArchiveFileId));
+
+            // Re-acquiring after archive recreates claim, hydrates workspace from FileStore, and preserves readonly seed protection
+            var rehydrated = await snapReplica2.AcquireAsync("K8sCoder", "t-snap", profile);
+            Assert.True(rehydrated.Hydrated);
+            Assert.Contains(observedExecCommands, c => c.Contains("tar -xzf", StringComparison.Ordinal));
+            var exHydrated = await Assert.ThrowsAsync<SandboxException>(() => rehydrated.Sandbox.WriteFileTextAsync("seed/readonly.txt", "tamper-after-hydrate"));
+            Assert.Equal(SandboxErrorCode.ReadOnlyViolation, exHydrated.Code);
+
+            // Live checkpointed ("snapshotted") claim remains eligible for idle reaping
+            var snapLease = await rehydrated.Sandbox.SnapshotAsync();
+            Assert.Equal("snapshotted", snapLease.State);
+            await snapReplica2.LeaseStore.SaveAsync(snapLease with { LastActiveUtc = oldTime });
+            Assert.Equal(1, await snapReplica2.ReapIdleAsync());
+            Assert.Equal("archived", (await snapReplica2.LeaseStore.LoadAsync("K8sCoder", "t-snap"))!.State);
         }
         finally
         {

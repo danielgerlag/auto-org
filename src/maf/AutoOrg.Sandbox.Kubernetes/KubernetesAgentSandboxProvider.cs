@@ -46,6 +46,7 @@ public sealed class KubernetesAgentSandboxProvider : IAgentSandboxProvider
     private k8s.Kubernetes? _k8sClient;
     private string? _configDefaultNamespace;
     private readonly ConcurrentDictionary<string, K8sSandbox> _active = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, SemaphoreSlim> _sandboxLocks = new(StringComparer.Ordinal);
     private readonly ConcurrentQueue<SandboxAuditEvent> _audit = new();
 
     public string BackendName => "k8s_agent_sandbox";
@@ -174,7 +175,30 @@ public sealed class KubernetesAgentSandboxProvider : IAgentSandboxProvider
         _ctx.OnAuditEvent?.Invoke(ev);
     }
 
+    private Task<IAsyncDisposable> LockSandboxAsync(string agentName, string threadKey, CancellationToken ct)
+        => _ctx.LeaseStore is ThreadBackedSandboxLeaseStore threads
+            ? threads.LockSandboxAsync(_ctx.ResolveTurnLockAgent?.Invoke(agentName) ?? agentName, threadKey, ct)
+            : Task.FromResult<IAsyncDisposable>(NoopAsyncDisposable.Instance);
+
     public async Task<SandboxAcquireResult> AcquireAsync(string agentName, string threadKey, SandboxProfileEntry profile, CancellationToken ct = default)
+    {
+        // Fabric turns already hold the distributed thread lock before marking the sandbox active.
+        await using var ownership = _ctx.IsTurnActive?.Invoke(agentName, threadKey) == true
+            ? NoopAsyncDisposable.Instance
+            : await LockSandboxAsync(agentName, threadKey, ct).ConfigureAwait(false);
+        var gate = _sandboxLocks.GetOrAdd($"{agentName}::{threadKey}", _ => new SemaphoreSlim(1, 1));
+        await gate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            return await AcquireLockedAsync(agentName, threadKey, profile, ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            gate.Release();
+        }
+    }
+
+    private async Task<SandboxAcquireResult> AcquireLockedAsync(string agentName, string threadKey, SandboxProfileEntry profile, CancellationToken ct)
     {
         CloudSandboxHelpers.ValidateCloudEgressPolicy(BackendName, _ctx.Binding, profile);
         var existing = await _ctx.LeaseStore.LoadAsync(agentName, threadKey, ct).ConfigureAwait(false);
@@ -190,6 +214,7 @@ public sealed class KubernetesAgentSandboxProvider : IAgentSandboxProvider
             : (!string.IsNullOrEmpty(configuredWarmPool) ? configuredWarmPool : template);
         var endpointBase = _ctx.Binding.Options?.GetValueOrDefault("api_endpoint");
         bool created = existing is null;
+        bool claimCreated = created;
         int migrations = existing?.MigrationCount ?? 0;
         string resolvedSandboxName = existing?.Metadata?.GetValueOrDefault("sandboxName") ?? claimName;
         string resolvedPodName = existing?.Metadata?.GetValueOrDefault("podName") ?? resolvedSandboxName;
@@ -224,25 +249,17 @@ public sealed class KubernetesAgentSandboxProvider : IAgentSandboxProvider
                 if (doc.RootElement.TryGetProperty("sandboxName", out var sn) && sn.GetString() is { Length: > 0 } s) resolvedSandboxName = s;
                 if (doc.RootElement.TryGetProperty("podName", out var pn) && pn.GetString() is { Length: > 0 } p) resolvedPodName = p;
             }
+            if (existing is not null && existing.State is "archived" or "terminated")
+                claimCreated = true;
         }
         else
         {
             var client = GetOrCreateK8sClient();
             resolvedNamespace = ResolveNamespace();
             var (group, version) = ParseGroupVersion(_apiVersion);
-            var claimSpec = new Dictionary<string, object>(StringComparer.Ordinal);
-            if (_apiVersion.EndsWith("/v1alpha1", StringComparison.OrdinalIgnoreCase))
-                claimSpec["sandboxTemplateRef"] = new { name = template };
-            else
-                claimSpec["warmPoolRef"] = new { name = warmPool };
-            if (_ctx.Binding.IdleTtlMinutes > 0)
-            {
-                claimSpec["lifecycle"] = new
-                {
-                    shutdownTime = now.AddMinutes(_ctx.Binding.IdleTtlMinutes).UtcDateTime.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", CultureInfo.InvariantCulture),
-                    shutdownPolicy = "Delete"
-                };
-            }
+            object claimSpec = _apiVersion.EndsWith("/v1alpha1", StringComparison.OrdinalIgnoreCase)
+                ? new { sandboxTemplateRef = new { name = template } }
+                : new { warmPoolRef = new { name = warmPool } };
             var manifest = new
             {
                 apiVersion = _apiVersion,
@@ -260,7 +277,7 @@ public sealed class KubernetesAgentSandboxProvider : IAgentSandboxProvider
                 spec = claimSpec
             };
 
-            var claimCreated = await ApplySandboxClaimAsync(client, group, version, resolvedNamespace, claimName, manifest, ct).ConfigureAwait(false);
+            claimCreated = await ApplySandboxClaimAsync(client, group, version, resolvedNamespace, claimName, manifest, ct).ConfigureAwait(false);
             if (claimCreated) created = true;
             var readyClaim = await WaitForSandboxClaimReadyAsync(client, group, version, resolvedNamespace, claimName, _waitTimeoutSec, ct).ConfigureAwait(false);
             (resolvedSandboxName, resolvedPodName) = await ResolveClaimToPodAsync(client, resolvedNamespace, claimName, readyClaim, ct).ConfigureAwait(false);
@@ -301,12 +318,38 @@ public sealed class KubernetesAgentSandboxProvider : IAgentSandboxProvider
                 Metadata: meta);
 
             var sbx = new K8sSandbox(this, _ctx, profile, resolvedNamespace, claimName, resolvedPodName, endpointBase, readOnlySet, lease, hooks);
-            if (created && profile.SeedFiles is { Count: > 0 })
+            bool hydrated = false;
+            if (claimCreated && existing is not null && !string.IsNullOrWhiteSpace(existing.WorkspaceArchiveFileId) && _ctx.FileStore is not null)
             {
-                readOnlySet.Clear();
-                await CloudSandboxHelpers.ApplySeedFilesAsync(sbx, _ctx, profile, readOnlySet, ct).ConfigureAwait(false);
-                sbx.ResetLastExecUtc();
+                var scope = existing.WorkspaceArchiveScope ?? SandboxConventions.ArchiveScope(agentName, _ctx.OrgScope);
+                var archive = await _ctx.FileStore.ReadBytesAsync(scope, existing.WorkspaceArchiveFileId, ct: ct).ConfigureAwait(false);
+                if (archive is not null)
+                {
+                    await sbx.ImportWorkspaceTarGzAsync(archive.Value.Bytes, ct).ConfigureAwait(false);
+                    hydrated = true;
+                }
             }
+
+            if ((created || claimCreated) && profile.SeedFiles is { Count: > 0 })
+            {
+                if (hydrated)
+                {
+                    var roSeeds = profile.SeedFiles.Where(sf => sf.ReadOnly).ToList();
+                    if (roSeeds.Count > 0)
+                    {
+                        readOnlySet.Clear();
+                        await CloudSandboxHelpers.ApplySeedFilesAsync(sbx, _ctx, profile with { SeedFiles = roSeeds }, readOnlySet, ct).ConfigureAwait(false);
+                    }
+                }
+                else
+                {
+                    readOnlySet.Clear();
+                    await CloudSandboxHelpers.ApplySeedFilesAsync(sbx, _ctx, profile, readOnlySet, ct).ConfigureAwait(false);
+                }
+            }
+            if (hydrated || created || claimCreated)
+                sbx.ResetLastExecUtc();
+
             if (readOnlySet.Count > 0)
             {
                 meta["readonlyPaths"] = JsonSerializer.Serialize(readOnlySet.OrderBy(x => x, StringComparer.Ordinal));
@@ -316,8 +359,8 @@ public sealed class KubernetesAgentSandboxProvider : IAgentSandboxProvider
 
             await _ctx.LeaseStore.SaveAsync(lease, ct).ConfigureAwait(false);
             _active.AddOrUpdate($"{agentName}::{threadKey}", sbx, (_, prev) => { prev.RevokeHooks(); return sbx; });
-            RecordAudit("lifecycle", agentName, threadKey, $"Acquired K8s Agent Sandbox claim '{claimName}' -> pod '{resolvedPodName}' in ns '{resolvedNamespace}'.");
-            return new SandboxAcquireResult(sbx, lease, created, false);
+            RecordAudit("lifecycle", agentName, threadKey, $"Acquired K8s Agent Sandbox claim '{claimName}' -> pod '{resolvedPodName}' in ns '{resolvedNamespace}' (hydrated={hydrated}).");
+            return new SandboxAcquireResult(sbx, lease, created, hydrated);
         }
         catch
         {
@@ -593,12 +636,10 @@ public sealed class KubernetesAgentSandboxProvider : IAgentSandboxProvider
                 "trap 'test -n \"$_sp\" && kill $_sp 2>/dev/null; exit 0' TERM INT; " +
                 $"sleep {clamped} & _sp=$!; " +
                 "wait $_sp 2>/dev/null; " +
-                "_sp2=''; " +
-                "trap 'test -n \"$_sp2\" && kill $_sp2 2>/dev/null; exit 124' TERM INT; " +
+                "trap '' TERM INT; " +
                 "kill -TERM -$_pid $_pid 2>/dev/null; " +
-                "if kill -0 $_pid 2>/dev/null; then " +
-                    "sleep 1 & _sp2=$!; " +
-                    "wait $_sp2 2>/dev/null; " +
+                "if kill -0 -$_pid 2>/dev/null || kill -0 $_pid 2>/dev/null; then " +
+                    "sleep 1; " +
                     "kill -KILL -$_pid $_pid 2>/dev/null; " +
                 "fi; " +
                 "exit 124" +
@@ -739,73 +780,106 @@ public sealed class KubernetesAgentSandboxProvider : IAgentSandboxProvider
         var leases = await _ctx.LeaseStore.ListAsync(null, ct).ConfigureAwait(false);
         var endpointBase = _ctx.Binding.Options?.GetValueOrDefault("api_endpoint");
 
-        foreach (var lease in leases)
+        foreach (var candidate in leases)
         {
             ct.ThrowIfCancellationRequested();
-            if (!string.Equals(lease.Backend, BackendName, StringComparison.Ordinal))
+            if (!string.Equals(candidate.Backend, BackendName, StringComparison.Ordinal))
                 continue;
-            if (!string.Equals(lease.State, "running", StringComparison.OrdinalIgnoreCase))
+            if (!IsLiveClaimState(candidate.State))
                 continue;
-            if (_ctx.IsTurnActive?.Invoke(lease.AgentName, lease.ThreadKey) == true)
-                continue;
-
-            var key = $"{lease.AgentName}::{lease.ThreadKey}";
-            _active.TryGetValue(key, out var activeSbx);
-            var storedLast = lease.LastActiveUtc ?? lease.CreatedAtUtc;
-            var activeExec = activeSbx?.LastExecUtc;
-            var lastActive = (activeExec is not null && (storedLast is null || activeExec > storedLast))
-                ? activeExec
-                : storedLast;
-            if (lastActive is null || lastActive >= cutoff)
+            if (_ctx.IsTurnActive?.Invoke(candidate.AgentName, candidate.ThreadKey) == true)
                 continue;
 
-            bool snapshotted = false;
-            var latestLease = lease;
-            if (snapshotOnIdle && _ctx.FileStore is not null && activeSbx is not null)
+            var key = $"{candidate.AgentName}::{candidate.ThreadKey}";
+            await using var ownership = await LockSandboxAsync(candidate.AgentName, candidate.ThreadKey, ct).ConfigureAwait(false);
+            var gate = _sandboxLocks.GetOrAdd(key, _ => new SemaphoreSlim(1, 1));
+            if (!await gate.WaitAsync(0, ct).ConfigureAwait(false))
+                continue;
+
+            try
             {
-                try
+                if (_ctx.IsTurnActive?.Invoke(candidate.AgentName, candidate.ThreadKey) == true)
+                    continue;
+
+                var lease = await _ctx.LeaseStore.LoadAsync(candidate.AgentName, candidate.ThreadKey, ct).ConfigureAwait(false);
+                if (lease is null || !string.Equals(lease.Backend, BackendName, StringComparison.Ordinal) || !IsLiveClaimState(lease.State))
+                    continue;
+
+                _active.TryGetValue(key, out var activeSbx);
+                var storedLast = lease.LastActiveUtc ?? lease.CreatedAtUtc;
+                var activeExec = activeSbx?.LastExecUtc;
+                var lastActive = (activeExec is not null && (storedLast is null || activeExec > storedLast))
+                    ? activeExec
+                    : storedLast;
+                if (lastActive is null || lastActive >= cutoff)
+                    continue;
+
+                bool snapshotted = string.Equals(lease.State, "snapshotted", StringComparison.OrdinalIgnoreCase)
+                    && !string.IsNullOrWhiteSpace(lease.WorkspaceArchiveFileId);
+                var latestLease = lease;
+                if (snapshotOnIdle && _ctx.FileStore is not null && !snapshotted)
                 {
-                    latestLease = await activeSbx.SnapshotAsync(ct).ConfigureAwait(false);
-                    snapshotted = true;
+                    if (activeSbx is null)
+                    {
+                        RecordAudit("lifecycle", lease.AgentName, lease.ThreadKey,
+                            $"Deferring idle reap for K8s sandbox '{lease.SandboxId}': snapshot_on_idle requires an active local sandbox handle.");
+                        continue;
+                    }
+                    try
+                    {
+                        latestLease = await activeSbx.SnapshotAsync(ct).ConfigureAwait(false);
+                        snapshotted = !string.IsNullOrWhiteSpace(latestLease.WorkspaceArchiveFileId);
+                        if (!snapshotted)
+                            continue;
+                    }
+                    catch (Exception ex) when (ex is not OperationCanceledException)
+                    {
+                        RecordAudit("lifecycle", lease.AgentName, lease.ThreadKey,
+                            $"Snapshot before idle reap failed for K8s sandbox '{lease.SandboxId}'; retaining claim: {ex.Message}");
+                        continue;
+                    }
                 }
-                catch (Exception ex) when (ex is not OperationCanceledException)
+
+                var claimName = latestLease.Metadata?.GetValueOrDefault("claimName") ?? latestLease.SandboxId.ToLowerInvariant();
+                if (!string.IsNullOrWhiteSpace(endpointBase))
                 {
-                    RecordAudit("lifecycle", lease.AgentName, lease.ThreadKey,
-                        $"Snapshot before idle reap failed for K8s sandbox '{lease.SandboxId}': {ex.Message}");
+                    using var req = new HttpRequestMessage(HttpMethod.Delete, $"{endpointBase.TrimEnd('/')}/sandboxes/claims/{Uri.EscapeDataString(claimName)}?purge=false");
+                    ApplyBearerAuth(req, _ctx.Binding.Options?.GetValueOrDefault("api_token") ?? Environment.GetEnvironmentVariable("AORG_SANDBOX_TOKEN"));
+                    using var resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
+                    if (resp.StatusCode != HttpStatusCode.NotFound)
+                        resp.EnsureSuccessStatusCode();
                 }
-            }
+                else
+                {
+                    var ns = latestLease.Metadata?.GetValueOrDefault("namespace") ?? ResolveNamespace();
+                    await DeleteSandboxClaimAsync(ns, claimName, ct).ConfigureAwait(false);
+                }
 
-            var claimName = lease.Metadata?.GetValueOrDefault("claimName") ?? lease.SandboxId.ToLowerInvariant();
-            if (!string.IsNullOrWhiteSpace(endpointBase))
-            {
-                using var req = new HttpRequestMessage(HttpMethod.Delete, $"{endpointBase.TrimEnd('/')}/sandboxes/claims/{Uri.EscapeDataString(claimName)}?purge=false");
-                ApplyBearerAuth(req, _ctx.Binding.Options?.GetValueOrDefault("api_token") ?? Environment.GetEnvironmentVariable("AORG_SANDBOX_TOKEN"));
-                using var resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
-                if (resp.StatusCode != HttpStatusCode.NotFound)
-                    resp.EnsureSuccessStatusCode();
-            }
-            else
-            {
-                var ns = lease.Metadata?.GetValueOrDefault("namespace") ?? ResolveNamespace();
-                await DeleteSandboxClaimAsync(ns, claimName, ct).ConfigureAwait(false);
-            }
+                if (_active.TryRemove(key, out var removed))
+                    removed.RevokeHooks();
 
-            if (_active.TryRemove(key, out var removed))
-                removed.RevokeHooks();
-
-            var updated = latestLease with
+                var updated = latestLease with
+                {
+                    State = snapshotted ? "archived" : "terminated",
+                    LastActiveUtc = DateTimeOffset.UtcNow
+                };
+                await _ctx.LeaseStore.SaveAsync(updated, ct).ConfigureAwait(false);
+                RecordAudit("lifecycle", latestLease.AgentName, latestLease.ThreadKey,
+                    $"Reaped idle K8s Agent Sandbox claim '{claimName}' (idleTtl={idleTtl}, snapshotted={snapshotted}).");
+                reaped++;
+            }
+            finally
             {
-                State = snapshotted ? "snapshotted" : "terminated",
-                LastActiveUtc = DateTimeOffset.UtcNow
-            };
-            await _ctx.LeaseStore.SaveAsync(updated, ct).ConfigureAwait(false);
-            RecordAudit("lifecycle", lease.AgentName, lease.ThreadKey,
-                $"Reaped idle K8s Agent Sandbox claim '{claimName}' (idleTtl={idleTtl}, snapshotted={snapshotted}).");
-            reaped++;
+                gate.Release();
+            }
         }
 
         return reaped;
     }
+
+    private static bool IsLiveClaimState(string? state)
+        => string.Equals(state, "running", StringComparison.OrdinalIgnoreCase)
+           || string.Equals(state, "snapshotted", StringComparison.OrdinalIgnoreCase);
     public Task<IReadOnlyList<SandboxLeaseRef>> ListLeasesAsync(string? agentName = null, CancellationToken ct = default) => _ctx.LeaseStore.ListAsync(agentName, ct);
     public async Task<IReadOnlyList<SandboxFileEntry>?> ListWorkspaceFilesAsync(string agentName, string threadKey, string relativePath = ".", CancellationToken ct = default)
         => _active.TryGetValue($"{agentName}::{threadKey}", out var sbx) ? await sbx.ListFilesAsync(relativePath, ct).ConfigureAwait(false) : null;
@@ -1006,6 +1080,7 @@ public sealed class KubernetesAgentSandboxProvider : IAgentSandboxProvider
                 LastActiveUtc = DateTimeOffset.UtcNow
             };
             await ctx.LeaseStore.SaveAsync(_lease, ct).ConfigureAwait(false);
+            _lastExecUtc = null;
             return _lease;
         }
 
