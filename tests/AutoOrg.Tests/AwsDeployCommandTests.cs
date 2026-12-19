@@ -200,7 +200,7 @@ public class AwsDeployCommandTests
         Assert.Equal("dev", AwsDeploy.RegionProfileName("dev", "prod"));
         Assert.Equal("default", AwsDeploy.RegionProfileName(null, " "));
         Assert.Equal(
-            ["auto-org/db", "auto-org/admin-api-key", "auto-org/cluster-secret", "auto-org/azure-client-secret", "auto-org/bedrock-api-key", "auto-org/orleans-conn", "auto-org/redis-auth"],
+            ["auto-org/db", "auto-org/admin-api-key", "auto-org/cluster-secret", "auto-org/azure-client-secret", "auto-org/bedrock-api-key", "auto-org/sandbox-api-key", "auto-org/orleans-conn", "auto-org/redis-auth"],
             AwsDeploy.SecretIds("auto-org"));
         Assert.False(AwsDeploy.NeedsTemplateUpload(new string('a', 100)));
         Assert.True(AwsDeploy.NeedsTemplateUpload(new string('a', AwsDeploy.TemplateBodyLimit + 1)));
@@ -280,6 +280,55 @@ public class AwsDeployCommandTests
         Assert.DoesNotContain("OrgKind:", ec2);
         Assert.DoesNotContain("01-hello-actor.aorg", ec2);
         Assert.DoesNotContain("03-add-an-agent.aorg", ec2);
+    }
+
+    [Theory]
+    [InlineData("ecs")]
+    [InlineData("ec2")]
+    public void AwsTemplates_ExposeS3FilesAndSandboxParameters_WithoutEc2DockerSocket(string target)
+    {
+        var yaml = AwsDeploy.ReadEmbeddedTemplate(target);
+        var paramNames = AwsDeploy.ReadParameterNames(yaml);
+        foreach (var name in new[]
+        {
+            "FilesBucketName",
+            "SandboxBackend",
+            "SandboxApiUrl",
+            "SandboxApiKey",
+            "SandboxWorkspaceArchive",
+            "SandboxK8sNamespace",
+            "SandboxK8sTemplate"
+        })
+        {
+            Assert.Contains(name, paramNames);
+        }
+
+        Assert.Contains("backend = \"s3\"", yaml);
+        Assert.Contains("k8s_agent_sandbox", yaml);
+        Assert.Contains("daytona", yaml);
+        Assert.Contains("e2b", yaml);
+        Assert.Contains("SANDBOX_API_KEY", yaml);
+        Assert.Contains("SandboxArchiveNeedsFilesBucket:", yaml);
+        Assert.DoesNotContain("/var/run/docker.sock", yaml);
+
+        var options = SampleOptions() with
+        {
+            Target = target,
+            ExtraParameters = new Dictionary<string, string>
+            {
+                ["FilesBucketName"] = "my-aorg-files",
+                ["SandboxBackend"] = "e2b",
+                ["SandboxApiKey"] = "e2b-secret-token",
+                ["SandboxWorkspaceArchive"] = "filestore"
+            }
+        };
+        var plan = AwsDeployPlanner.Build(options, "us-west-2", yaml, "embedded", stackExists: false, null, null, null, yaml);
+        var formatted = AwsDeployPlanner.Format(plan);
+        Assert.Contains("FilesBucketName=my-aorg-files", formatted);
+        Assert.Contains("SandboxBackend=e2b", formatted);
+        Assert.Contains("SandboxWorkspaceArchive=filestore", formatted);
+        Assert.Contains("SandboxApiKey=***", formatted);
+        Assert.DoesNotContain("e2b-secret-token", formatted);
     }
 
     [Fact]

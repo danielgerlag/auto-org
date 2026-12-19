@@ -18,7 +18,7 @@ Every sandbox is keyed by the exact same canonical `(agent_name, thread_key)` pa
 When Node B picks up a thread previously executed on Node A:
 1. Node B loads `SandboxLeaseRef` from `[threads]`.
 2. For cluster/remote backends (`k8s_agent_sandbox`, `aca_sandbox`, `daytona`, `e2b`), Node B reattaches directly to the existing sandbox claim or wakes its snapshot.
-3. For node-local backends (`docker`, `local_dir`) with `workspace_archive = "filestore"`, Node B pulls the latest `/workspace` archive from `[files]` (Azure Blob, PostgreSQL, or shared disk), hydrates `/workspace`, increments `migrationCount`, and resumes with zero lost files or installed packages.
+3. For node-local backends (`docker`, `local_dir`) with `workspace_archive = "filestore"`, Node B pulls the latest `/workspace` archive from `[files]` (Amazon S3, Azure Blob, or shared disk), hydrates `/workspace`, increments `migrationCount`, and resumes with zero lost files or installed packages.
 
 ---
 
@@ -40,7 +40,7 @@ The published `aorg-server` image stays minimal/chiseled (no `/bin/sh`, no `dock
   - `AutoOrg.Sandbox.Docker` (`Docker.DotNet` SDK) — call `DockerSandboxProviders.Register()`.
   - `AutoOrg.Sandbox.Kubernetes` (`KubernetesClient` SDK) — call `KubernetesSandboxProviders.Register()`.
 - **`Python` optional extras:** `pip install 'autoorg-core[docker]'`, `'autoorg-core[kubernetes]'`, or `'autoorg-core[sandboxes]'` (also exposed on `autoorg-langgraph`).
-- **`docker`:** Talks directly to the Docker Engine API over `/var/run/docker.sock` (or `DOCKER_HOST` / `[sandboxes].docker_host` / Windows named pipe `npipe://./pipe/docker_engine`). Mount `-v /var/run/docker.sock:/var/run/docker.sock` into `aorg-server` — no `docker` CLI is required.
+- **`docker`:** Talks directly to the Docker Engine API over local sockets/pipes (`/var/run/docker.sock`, Windows named pipe `npipe://./pipe/docker_engine`) or **remote Docker hosts** (`tcp://`, `http://`, `https://` with TLS/mTLS, plus `ssh://` in Python). Mount `-v /var/run/docker.sock:/var/run/docker.sock` or configure `[sandboxes].docker_host` (or `DOCKER_HOST`) — no `docker` CLI is required.
 - **`k8s_agent_sandbox`:** Calls the Kubernetes API directly via the pod's mounted ServiceAccount, a `kubeconfig` file (`[sandboxes].kubeconfig` / `KUBECONFIG` / `~/.kube/config`, including exec credential plugins and mTLS), `[sandboxes].kube_api_server`, or an HTTP router (`[sandboxes].api_endpoint`), executing commands over Kubernetes Pod Exec WebSockets — no `kubectl` is required.
 - **`local_dir`:** File tools (`sandbox_list_files`, `sandbox_read_file`, `sandbox_write_file`, `sandbox_edit_file`, `sandbox_delete_file`, `sandbox_publish_file`) work without a shell, but **`sandbox_exec` is local-development only** and returns an explicit `ProviderError` when `/bin/sh` is unavailable (such as inside the chiseled `aorg-server` image). Use `docker`, `k8s_agent_sandbox`, `aca_sandbox`, `daytona`, or `e2b` for containerized command execution.
 
@@ -54,13 +54,26 @@ backend = "postgres"
 connection_string = "${POSTGRES_CONN}"
 
 [files]
-backend = "azure_blob"
-connection_string = "${AZURE_STORAGE_CONN}"
+backend = "s3"                    # or "azure_blob" | "local" | "in_memory"
+bucket = "${FILES_BUCKET}"
+region = "${AWS_REGION}"
+# prefix = "sandboxes"            # optional key prefix
 
 [sandboxes]
 backend = "docker"                # "local_dir" | "docker" | "k8s_agent_sandbox" | "aca_sandbox" | "daytona" | "e2b"
 root_dir = "../data/sandboxes"    # local_dir only (local disk or NFS/SMB mount)
-# docker_host = "unix:///var/run/docker.sock" # optional override (defaults to DOCKER_HOST or platform socket/pipe; no docker CLI needed)
+# docker_host = "unix:///var/run/docker.sock" # optional override: unix://, npipe://, tcp://, http://, https:// (or ssh:// in Python); defaults to DOCKER_HOST or platform socket/pipe
+# docker_tls_verify = true                    # enable TLS + server cert verification (defaults to DOCKER_TLS_VERIFY; default true for https://)
+# docker_cert_path = "./certs/docker"         # directory containing ca.pem, cert.pem, key.pem (defaults to DOCKER_CERT_PATH or ~/.docker)
+# docker_ca_cert = "./certs/ca.pem"           # optional explicit CA PEM path (supports one-way TLS without client cert)
+# docker_client_cert = "./certs/cert.pem"     # optional explicit client cert PEM path (pair with docker_client_key)
+# docker_client_key = "./certs/key.pem"       # optional explicit client private key PEM path
+# docker_network = "aorg-sandboxes"           # optional pre-existing Docker network on local or remote daemon
+# proxy_host = "10.0.1.10"                    # routable host IP/DNS for remote Docker containers reaching the runtime egress proxy / identity broker
+# proxy_port = 18080                          # optional fixed port for the egress proxy (0 = ephemeral)
+# identity_port = 18081                       # optional fixed port for the cloud identity broker (0 = ephemeral)
+# external_proxy_url = "http://proxy:3128"    # optional external proxy URL for remote Docker / cloud backends
+# egress_enforced = true                      # confirm external firewall/network policy when routing remote proxy_only traffic to proxy_host
 # kubeconfig = "/path/to/kubeconfig"          # optional k8s_agent_sandbox override (defaults to in-cluster ServiceAccount, KUBECONFIG, or ~/.kube/config; no kubectl needed)
 idle_ttl_minutes = 30
 snapshot_on_idle = true
@@ -129,7 +142,7 @@ Agents executing shell commands **never receive real API keys or long-lived clou
    - For plaintext HTTP requests matching `credentials[].hosts`, the proxy injects the configured header (`Authorization: Bearer ...`) directly on the wire.
    - For **HTTPS** targets (where `CONNECT` is an opaque TLS tunnel), the host proxy exposes an explicit **HTTPS Credential Gateway** via `AORG_CRED_GATEWAY_<RULE>` and `AORG_CRED_GATEWAY_TOKEN` (e.g. `http://host.docker.internal:<port>/_aorg_gateway/github/<path>` with header `X-Aorg-Proxy-Token: $AORG_CRED_GATEWAY_TOKEN`). The host verifies the target host against `rule.hosts`, opens the upstream TLS connection, injects the secret header, and disables redirects so credentials never leak to a third host. Use `scheme = "Bearer"` for REST APIs or `scheme = "Basic:<username>"` (e.g. `scheme = "Basic:x-access-token"`) for HTTP Basic upstreams such as Git Smart HTTP (`git clone`).
 3. **Fail-closed network isolation:**
-   - `docker` creates an explicit `--internal` bridge network for `proxy_only` sandboxes (failing closed if unavailable) and mounts host `readonly = true` seed files as kernel `:ro` bind mounts so `sandbox_exec` cannot overwrite or delete them. *(On macOS/Windows VM-based Docker/Podman where `--internal` strips the route to `host.docker.internal`, use `egress = "allow_all"` with `[[credentials]]` during local dev—the host proxy still runs, scrubs `secret_env`, and injects credentials via `$AORG_CRED_GATEWAY_*`.)*
+   - `docker` creates an explicit `--internal` bridge network for `proxy_only` sandboxes (failing closed if unavailable). On local Docker daemons (`unix://`, `npipe://`), host `readonly = true` seed files are mounted as kernel `:ro` bind mounts so `sandbox_exec` cannot overwrite or delete them; on **remote Docker hosts** (`tcp://`, `http://`, `https://`, `ssh://`), readonly seed directories are populated into a daemon-side named volume and mounted `:ro` (preserving kernel-enforced immutability and local↔remote workspace archive parity; single-file readonly seeds fail closed because Docker named volumes require directory mount targets). *(On macOS/Windows VM-based Docker/Podman where `--internal` strips the route to `host.docker.internal`, use `egress = "allow_all"` with `[[credentials]]` during local dev—the host proxy still runs, scrubs `secret_env`, and injects credentials via `$AORG_CRED_GATEWAY_*`. For remote Docker hosts using `egress = "proxy_only"`, attach a `--internal` `docker_network` (or a firewall-enforced `docker_network` with `egress_enforced = true`), supply `external_proxy_url`, or set `proxy_host` + `egress_enforced = true`.)*
    - `local_dir` cannot enforce OS-level egress firewalls on arbitrary child shells; under `egress = "deny_all"` or `"proxy_only"`, `sandbox_exec` fails closed unless you explicitly opt in with `trust_local_exec = true` in `[sandboxes]` (for local dev/CI only).
    - Cloud backends (`k8s_agent_sandbox`, `aca_sandbox`, `daytona`, `e2b`) fail closed under `deny_all` / `proxy_only` unless `egress_enforced = true` (or `external_proxy_url` for `proxy_only`) confirms cluster/network policy enforcement.
 4. **Short-Lived Cloud Workload Identity Broker (`cloud_identity`):**

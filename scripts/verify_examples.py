@@ -240,7 +240,7 @@ class Verifier:
         self.run("enterprise-migrate", self.cli + [
             "diff", str(enterprise / "order-flow.aorg"), str(enterprise / "order-flow-v2.aorg"),
         ], expected=("MIGRATION_SAFE",))
-        for target in ("foundry", "langgraph"):
+        for target in ("maf", "langgraph"):
             scaffold = self.work / target
             if self.run(f"init:{target}", self.cli + ["init", str(scaffold), "--target", target]):
                 self.run(f"init-verify:{target}", self.cli + ["verify", str(scaffold / "specs/org.aorg")],
