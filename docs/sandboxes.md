@@ -34,10 +34,11 @@ When Node B picks up a thread previously executed on Node A:
 
 ### Minimal / Chiseled Container Images (`ghcr.io/danielgerlag/aorg-server`)
 
-The published `aorg-server` image stays minimal/chiseled (no `/bin/sh`, no `docker` CLI, no `kubectl`). Both `.NET` and `Python` runtimes use the official Docker and Kubernetes SDKs packaged as optional providers (while keeping `AutoOrg.Runtime` and `autoorg-core` core zero-dependency):
+The published `aorg-server` image stays minimal/chiseled (no `/bin/sh`, no `docker` CLI, no `kubectl`). Both `.NET` and `Python` runtimes use the official Docker and Kubernetes SDKs as optional dependencies, keeping `AutoOrg.Runtime` and `autoorg-core` free of third-party dependencies:
 
 - **`.NET` optional packages** (bundled automatically in `aorg-server` and `aorg` CLI; custom hosts reference and register them at startup):
   - `AutoOrg.Sandbox.Docker` (`Docker.DotNet` SDK) — call `DockerSandboxProviders.Register()`.
+  - `AutoOrg.Sandbox.E2B` (E2B platform and envd APIs) — call `E2BSandboxProviders.Register()` from `AutoOrg.Sandbox.E2B`.
   - `AutoOrg.Sandbox.Kubernetes` (`KubernetesClient` SDK) — call `KubernetesSandboxProviders.Register()`.
 - **`Python` optional extras:** `pip install 'autoorg-core[docker]'`, `'autoorg-core[kubernetes]'`, or `'autoorg-core[sandboxes]'` (also exposed on `autoorg-langgraph`).
 - **`docker`:** Talks directly to the Docker Engine API over local sockets/pipes (`/var/run/docker.sock`, Windows named pipe `npipe://./pipe/docker_engine`) or **remote Docker hosts** (`tcp://`, `http://`, `https://` with TLS/mTLS, plus `ssh://` in Python). Mount `-v /var/run/docker.sock:/var/run/docker.sock` or configure `[sandboxes].docker_host` (or `DOCKER_HOST`) — no `docker` CLI is required.

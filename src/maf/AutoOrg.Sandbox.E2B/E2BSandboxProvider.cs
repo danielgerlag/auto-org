@@ -5,8 +5,15 @@ using System.Net;
 using System.Text;
 using System.Text.Json;
 using AutoOrg.Core;
+using AutoOrg.Runtime;
 
-namespace AutoOrg.Runtime;
+namespace AutoOrg.Sandbox.E2B;
+
+public static class E2BSandboxProviders
+{
+    public static void Register()
+        => AgentSandboxFactory.Register("e2b", ctx => new E2BSandboxProvider(ctx));
+}
 
 /// <summary>
 /// E2B platform API and envd adapter. Platform credentials and per-sandbox envd tokens are kept

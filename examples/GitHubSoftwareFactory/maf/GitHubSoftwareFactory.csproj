@@ -7,6 +7,7 @@
     <ProjectReference Include="..\..\..\src\core\AutoOrg.Runtime\AutoOrg.Runtime.csproj" />
     <ProjectReference Include="..\..\..\src\maf\AutoOrg.Runtime.Foundry\AutoOrg.Runtime.Foundry.csproj" />
     <ProjectReference Include="..\..\..\src\maf\AutoOrg.Sandbox.Docker\AutoOrg.Sandbox.Docker.csproj" />
+    <ProjectReference Include="..\..\..\src\maf\AutoOrg.Sandbox.E2B\AutoOrg.Sandbox.E2B.csproj" />
     <ProjectReference Include="..\..\..\src\maf\AutoOrg.Sandbox.Kubernetes\AutoOrg.Sandbox.Kubernetes.csproj" />
     <ProjectReference Include="..\..\..\src\maf\AutoOrg.Contracts.Generator\AutoOrg.Contracts.Generator.csproj"
                       OutputItemType="Analyzer"

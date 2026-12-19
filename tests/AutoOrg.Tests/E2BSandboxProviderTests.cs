@@ -4,6 +4,7 @@ using System.Text;
 using System.Text.Json;
 using AutoOrg.Core;
 using AutoOrg.Runtime;
+using AutoOrg.Sandbox.E2B;
 using Xunit;
 
 namespace AutoOrg.Tests;
@@ -370,10 +371,18 @@ public sealed class E2BSandboxProviderTests
             new TestLeaseStore(), null, "node");
         await using var provider = AgentSandboxFactory.Create(context);
         Assert.IsType<RemoteApiSandboxProvider>(provider);
+    }
 
-        var e2bContext = context with { Binding = new SandboxBindingEntry("e2b") };
-        await using var e2bProvider = AgentSandboxFactory.Create(e2bContext);
-        Assert.IsType<E2BSandboxProvider>(e2bProvider);
+    [Fact]
+    public async Task RegisteredE2BBackendUsesTheE2BProvider()
+    {
+        E2BSandboxProviders.Register();
+
+        var context = new SandboxProviderContext(new SandboxBindingEntry("e2b"), null,
+            new TestLeaseStore(), null, "node");
+        Assert.True(AgentSandboxFactory.IsRegistered(context.Binding.Backend));
+        await using var provider = AgentSandboxFactory.Create(context);
+        Assert.IsType<E2BSandboxProvider>(provider);
     }
 
     private static string? Header(CapturedRequest request, string name)
