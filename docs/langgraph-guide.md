@@ -137,7 +137,7 @@ for ev in engine.get_external_outputs("T-250"):
 
 ## 5. Async pause and resume over HTTP (FastAPI and native `interrupt()`)
 
-In a web API where a role fulfills a task hours later instead of synchronously in-process, omit `role_task_handler` (or use `materialize_langgraph_org` with a persistent checkpointer like `PostgresSaver`). The graph returns `__interrupt__` right away and resumes on a later HTTP request:
+When a role fulfills a task hours later, omit `role_task_handler`. `engine.submit_external()` returns `__interrupt__` at the gate. Use `engine.pending_role_task_requests(ticket_id)` to inspect outstanding tasks and `engine.resume_role_task()` to respond on a later HTTP request:
 
 Install `fastapi`, `uvicorn`, and `autoorg-langgraph[postgres]`. Add this to `bindings/aorg.prod.toml` and set `POSTGRES_URL` to your PostgreSQL connection string:
 
@@ -248,7 +248,7 @@ For Gemini on Vertex AI, set `provider = "vertex"` (`protocol = "generate_conten
 
 ## 8. Multi-replica clustering, routing, and AI agent state
 
-In a single-process deployment, LangGraph's `thread_id` isolates execution per correlation ID (`ticket_id`, `task_id`, `session_id`). If your `.aorg` spec contains a singleton actor shared across different correlation IDs (such as a global metrics or budget ledger), `assert_embedded_graph_safe(bundle)` flags it at startup so you back it with a distributed store rather than unserialized in-memory state.
+The engine selects LangGraph checkpoint threads for each correlation ID (`ticket_id`, `task_id`, `session_id`). Actor state lives separately in the actor store, keyed by actor name and entity key. In one process, the engine serializes turns for each key, including a singleton shared across correlations. Across replicas, use a shared actor store with distributed locking.
 
 ### Multi-pod clustering with `OrgClusterRouter` + PostgreSQL
 

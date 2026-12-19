@@ -13,6 +13,7 @@ using Orleans.Hosting;
 
 namespace AutoOrg.Tests;
 
+[Trait("Category", "OrleansCertification")]
 public class OrleansSpikeTests
 {
     private sealed class FaultInjectingEffectHost : IOrleansEffectHost
@@ -600,6 +601,240 @@ public class OrleansSpikeTests
         }
     }
 
+    private static async Task WithRecoveryGrainAsync(
+        Func<IOrgActorGrain, IGrainFactory, OrgFabricEngine, Task> test,
+        Func<ExternalOutputEvent, CancellationToken, Task>? outputLog = null)
+    {
+        const string source = """
+            org Recovery version "1.0.0" {
+              msg Work(id: Id)
+              msg Unlock(id: Id)
+              msg Lock(id: Id)
+              msg Arm(id: Id)
+              msg Forward(id: Id, destination: Id)
+              msg Increment(id: Id, amount: Int)
+              msg Charge(id: Id)
+              msg Notify(id: Id)
+              msg Publish(id: Id)
+              msg Done(id: Id)
+              role Owner { sla: 1h on_timeout -> expire }
+              tool Ledger {
+                effect: external_irreversible
+                op charge(id: Id) -> Str
+              }
+              actor Producer keyed_by(id: Id) {
+                on f: Forward from Client { emit Work(f.destination) -> Gate }
+              }
+              actor Gate keyed_by(id: Id) {
+                state {
+                  ready: Bool = false
+                  hits: Int = 0
+                }
+                on w: Work from Client | Producer {
+                  stash_until ready
+                  hits = hits + 1
+                }
+                on u: Unlock from Client { ready = true }
+                on c: Charge from Client {
+                  ready = true
+                  call Ledger.charge(c.id)
+                  emit Done(c.id) -> External
+                }
+                on n: Notify from Client { escalate Owner reason "review" }
+                on p: Publish from Client { emit Done(p.id) -> External }
+                on l: Lock from Client { ready = false }
+                on i: Increment from Client {
+                  ready = true
+                  hits = i.amount + 1
+                }
+                on a: Arm from Client { schedule_timer pulse after 80ms }
+                on timer pulse { hits = hits + 1 }
+              }
+            }
+            """;
+        var bundle = OrgBundle.Build(AorgParser.Parse(source), source);
+        await using var engine = new OrgFabricEngine(bundle, ProofPolicy.UnsafeUnverified,
+            new OrgRuntimeConfig(new Dictionary<string, ModelTierBinding>(), new Dictionary<string, DecisionTierBinding>()),
+            [], new AutoRespondRoleTaskHandler());
+        using var host = Host.CreateDefaultBuilder()
+            .UseOrleans(silo => silo.UseLocalhostClustering(siloPort: GetFreePort(), gatewayPort: GetFreePort())
+                .AddMemoryGrainStorage("AutoOrgStore")
+                .UseInMemoryReminderService())
+            .ConfigureServices(services =>
+            {
+                services.AddSingleton(bundle);
+                services.AddSingleton<IOrleansEffectHost>(sp => new DeclarativeOrleansEffectHost(
+                    bundle, sp.GetRequiredService<IGrainFactory>(), [], null, new ScopedMemoryBroker(bundle.Spec),
+                    agentEngine: engine, outputLog: outputLog));
+            })
+            .Build();
+        await host.StartAsync();
+        try
+        {
+            var grains = host.Services.GetRequiredService<IGrainFactory>();
+            await test(grains.GetGrain<IOrgActorGrain>("Gate::k"), grains, engine);
+        }
+        finally { await host.StopAsync(); }
+    }
+
+    private static OrleansEnvelopeDto Input(string type, string id) => new()
+    {
+        EnvelopeId = id, CorrelationId = id, InboxRootEnvelopeId = id, Sender = "Client",
+        Target = "Gate", MsgType = type, PayloadJson = new() { ["id"] = "\"k\"" }
+    };
+
+    private static Task DeactivateAsync(IGrainFactory grains)
+    {
+        var mgmt = grains.GetGrain<Orleans.Runtime.IManagementGrain>(0);
+        return EventuallyAsync(async () =>
+        {
+            await mgmt.ForceActivationCollection(TimeSpan.Zero);
+            return !(await mgmt.GetSimpleGrainStatistics()).Any(s =>
+                s.GrainType.Contains(nameof(OrgActorGrain), StringComparison.Ordinal) && s.ActivationCount > 0);
+        }, "grain deactivation");
+    }
+
+    [Fact]
+    public Task Replay_SurvivesLostHandoffAndReactivation() => WithRecoveryGrainAsync(async (grain, grains, _) =>
+    {
+        Assert.Equal("Stashed", await grain.ReceiveEnvelopeAsync(Input("Work", "work")));
+        var handoff = await grain.CommitEnvelopeAsync(Input("Unlock", "unlock"));
+        var committed = await grain.InspectStateAsync();
+        Assert.Empty(committed.StashedEnvelopes);
+        Assert.Equal("work", Assert.Single(committed.PendingOutbox).ReplayEnvelope?.InboxRootEnvelopeId);
+        await DeactivateAsync(grains);
+        await EventuallyAsync(async () =>
+        {
+            var state = await grain.InspectStateAsync();
+            return state.ProcessedEnvelopeIds.Contains("work") && state.PendingOutbox.Count == 0;
+        }, "replay recovered on activation without resubmission");
+        await grain.FlushAndReplayAsync(handoff.UnstashedToReplay);
+        Assert.Equal("1", (await grain.InspectStateAsync()).FieldsJson["hits"]);
+    });
+
+    [Fact]
+    public Task Replay_RestashesOnceWhenHandoffIsRetried() => WithRecoveryGrainAsync(async (grain, _, _) =>
+    {
+        await grain.ReceiveEnvelopeAsync(Input("Work", "work"));
+        var handoff = await grain.CommitEnvelopeAsync(Input("Lock", "lock"));
+        await grain.FlushAndReplayAsync(handoff.UnstashedToReplay);
+        await grain.FlushAndReplayAsync(handoff.UnstashedToReplay);
+        var state = await grain.InspectStateAsync();
+        Assert.Empty(state.PendingOutbox);
+        Assert.Equal("work", Assert.Single(state.StashedEnvelopes).EnvelopeId);
+    });
+
+    [Fact]
+    public Task Timer_RescheduledAfterReactivation_IsNotADuplicate() => WithRecoveryGrainAsync(async (grain, grains, _) =>
+    {
+        await grain.ReceiveEnvelopeAsync(Input("Arm", "arm-1"));
+        await EventuallyAsync(async () => (await grain.InspectStateAsync()).FieldsJson["hits"] == "1", "first timer tick");
+        await DeactivateAsync(grains);
+        await grain.ReceiveEnvelopeAsync(Input("Arm", "arm-2"));
+        await EventuallyAsync(async () => (await grain.InspectStateAsync()).FieldsJson["hits"] == "2", "fresh timer tick after reactivation");
+    });
+
+    [Fact]
+    public Task InvalidIntAndOverflow_RejectBeforeCommit() => WithRecoveryGrainAsync(async (grain, _, _) =>
+    {
+        await grain.ReceiveEnvelopeAsync(Input("Lock", "lock"));
+        var input = Input("Increment", "increment");
+        foreach (long amount in new[] { (long)int.MinValue - 1, (long)int.MaxValue + 1 })
+        {
+            input.PayloadJson["amount"] = JsonSerializer.Serialize(amount);
+            await Assert.ThrowsAsync<OrgValueTypeException>(() => grain.ReceiveEnvelopeAsync(input));
+        }
+        input.PayloadJson["amount"] = JsonSerializer.Serialize(int.MaxValue);
+        var failure = await Assert.ThrowsAsync<OrgSecurityViolationException>(() => grain.ReceiveEnvelopeAsync(input));
+        Assert.Contains("EVAL_ERROR", failure.Message);
+        var state = await grain.InspectStateAsync();
+        Assert.Equal("false", state.FieldsJson["ready"]);
+        Assert.DoesNotContain("increment", state.ProcessedEnvelopeIds);
+        Assert.Empty(state.PendingOutbox);
+    });
+
+    [Fact]
+    public Task FanIn_DistinguishesSourceKeysWithTheSameLocalInputId() => WithRecoveryGrainAsync(async (grain, grains, _) =>
+    {
+        await grain.ReceiveEnvelopeAsync(Input("Unlock", "unlock"));
+        foreach (var key in new[] { "a", "b" })
+        {
+            var producer = grains.GetGrain<IOrgActorGrain>($"Producer::{key}");
+            var forward = Input("Forward", "first");
+            forward.Target = "Producer";
+            forward.PayloadJson = new() { ["id"] = JsonSerializer.Serialize(key), ["destination"] = "\"k\"" };
+            await producer.ReceiveEnvelopeAsync(forward);
+            await producer.FlushPendingOutboxAsync();
+        }
+        Assert.Equal("2", (await grain.InspectStateAsync()).FieldsJson["hits"]);
+    });
+
+    [Fact]
+    public Task Replay_DeadLettersWithFailedReleasingTurn() => WithRecoveryGrainAsync(async (grain, _, _) =>
+    {
+        Assert.Equal("Stashed", await grain.ReceiveEnvelopeAsync(Input("Work", "work")));
+        await grain.CommitEnvelopeAsync(Input("Charge", "charge"));
+        // No Ledger binding: the production effect host fails every attempt.
+        for (int attempt = 1; attempt < 8; attempt++)
+            await Assert.ThrowsAsync<OrgConfigurationException>(() => grain.FlushPendingOutboxAsync());
+        await grain.FlushPendingOutboxAsync();
+        var state = await grain.InspectStateAsync();
+        Assert.Equal("0", state.FieldsJson["hits"]);
+        Assert.DoesNotContain("work", state.ProcessedEnvelopeIds);
+        Assert.Empty(state.PendingOutbox);
+        var replay = Assert.Single(state.DeadOutbox, item => item.Kind == "stash_replay");
+        Assert.Equal("charge", replay.TurnEnvelopeId);
+        Assert.Equal("work", replay.InboxRootEnvelopeId);
+        Assert.Equal("work", replay.ReplayEnvelope?.EnvelopeId);
+    });
+
+    [Fact]
+    public Task ExplicitEscalation_IsRecordedBeforeAcknowledgement() => WithRecoveryGrainAsync(async (grain, _, engine) =>
+    {
+        await grain.CommitEnvelopeAsync(Input("Notify", "notify"));
+        await grain.FlushPendingOutboxAsync();
+        Assert.Contains("Owner:k:review", engine.Escalations);
+        Assert.Contains(engine.FlightLog, e => e.CorrelationId == "notify" && e.EventKind == "ESCALATED" && e.Detail == "review");
+        var state = await grain.InspectStateAsync();
+        Assert.Contains("Owner:k:review", state.Escalations);
+        Assert.Empty(state.PendingOutbox);
+    });
+
+    [Fact]
+    public async Task IngressAndRecovery_ShareOneDrainWithoutBlockingCommits()
+    {
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        int deliveries = 0;
+        await WithRecoveryGrainAsync(async (grain, grains, engine) =>
+        {
+            var executor = new OrleansIngressExecutor(grains, engine, "silo");
+            var entry = new InboxEntry(engine.ActiveBundle.Spec.Name,
+                new OrgEnvelope("publish", "corr", "Client", "Gate", "Publish", new Dictionary<string, object?> { ["id"] = "k" }),
+                "gate-k", 0, new InboxAdmissionInfo(DateTimeOffset.UtcNow, "silo", "body"), "receipt");
+            var handoff = await executor.ExecuteAsync(entry, CancellationToken.None);
+            var flush = handoff.DeferredFlush!(CancellationToken.None);
+            await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            var recovery = grain.FlushPendingOutboxAsync();
+            try
+            {
+                var later = await grain.CommitEnvelopeAsync(Input("Lock", "lock")).WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.Equal("Committed", later.Outcome);
+                Assert.False(later.HasPendingWork);
+            }
+            finally { release.TrySetResult(); }
+            await Task.WhenAll(flush, recovery).WaitAsync(TimeSpan.FromSeconds(5));
+            await handoff.DeferredFlush(CancellationToken.None);
+            Assert.Equal(1, Volatile.Read(ref deliveries));
+            Assert.Empty((await grain.InspectStateAsync()).PendingOutbox);
+        }, async (_, ct) =>
+        {
+            Interlocked.Increment(ref deliveries);
+            started.TrySetResult();
+            await release.Task.WaitAsync(TimeSpan.FromSeconds(10), ct);
+        });
+    }
+
     private sealed class InterceptingGrainStorage(Orleans.Storage.IGrainStorage inner) : Orleans.Storage.IGrainStorage
     {
         public Func<string, Orleans.Runtime.GrainId, object?, Task>? OnBeforeWrite { get; set; }
@@ -841,7 +1076,7 @@ public class OrleansSpikeTests
             await using var engine = new OrgFabricEngine(bundle, ProofPolicy.DevBfs,
                 new OrgRuntimeConfig(new Dictionary<string, ModelTierBinding>(), new Dictionary<string, DecisionTierBinding>()),
                 [], new AutoRespondRoleTaskHandler());
-            var executor = new OrleansIngressExecutor(grains, engine, "silo-1", effectHost: effectHost);
+            var executor = new OrleansIngressExecutor(grains, engine, "silo-1");
             var entry = new InboxEntry(spec.Name,
                 new OrgEnvelope("outbox-dead-1", "DLQ", "Client", "Emitter", "Kick",
                     new Dictionary<string, object?> { ["id"] = "DLQ" }),

@@ -45,33 +45,33 @@ Instead of generating a grain class per `.aorg` actor, one domain-agnostic grain
 
 ## Target 2: Python 3.12 with LangGraph (`src/langgraph`)
 
-`autoorg-langgraph` loads the .NET-exported `OrgBundle` JSON directly, with no Python `.aorg` parser required:
+`autoorg-langgraph` loads the .NET-exported `OrgBundle` JSON directly, with no Python `.aorg` parser required. If you used the former embedded graph API, replace `graph.invoke()` with `engine.submit_external()` and `Command(resume=...)` with `engine.resume_role_task()`. The engine owns the queue and checkpoints; callers no longer pass actor state or processed IDs.
 
 ```python
-import json
-from langgraph.types import Command
-from autoorg import load_bindings, materialize_langgraph_org, validate_tunables
+from autoorg import AutoOrgLangGraphEngine
 
-bundle = json.loads(open("desk.orgir.json").read())
-tunables = validate_tunables(load_bindings("bindings/aorg.dev.toml"), bundle)
-
-graph, mem_proxy, store = materialize_langgraph_org(
-    bundle, judge_fn=..., agent_fn=..., tool_fn=...
-)
-
-# Runs Judge -> Agent -> Actor and pauses at native LangGraph interrupt() on the Manager gate
-paused = graph.invoke(initial_state, config={"configurable": {"thread_id": "T-250"}})
-
-# Resume after human approval via native Command(resume=...)
-done = graph.invoke(Command(resume={"approved": True, "principal": "manager@example.com"}),
-                    config={"configurable": {"thread_id": "T-250"}})
+with AutoOrgLangGraphEngine.from_files(
+    bundle_path="langgraph/desk.orgir.json",
+    bindings_path="bindings/aorg.dev.toml",
+    tools={"PaymentApi": payment_api_tool},
+) as engine:
+    result = engine.submit_external(
+        "T-250", "Customer", "RefundGateActor", "CustomerTicket",
+        {"ticket_id": "T-250", "body": "Please refund $250"},
+    )
+    if "__interrupt__" in result:
+        # Obtain the decision from an authenticated, authorized manager.
+        request, = engine.pending_role_task_requests("T-250")
+        decision = ask_manager(request)
+        engine.resume_role_task("T-250", decision, match={"task_id": request["task_id"]})
+    print(engine.get_external_outputs("T-250"))
 ```
 
-- **`CapabilityStoreProxy`.** Wraps LangGraph's native `BaseStore`, routing `propose` writes into `("staging", store_name)` until curated.
-- **Pinned correlation keys.** `materialize_langgraph_org` fills an omitted outbound `Id` field from the same-named inbound field and raises `PermissionError` if `agent_fn` emits a different value. Pass `pin_agent_correlation_keys=False` to opt out.
+- **Memory quarantine.** `engine.memory` uses `ScopedMemoryBroker` to keep proposals separate from canonical reads until curated.
+- **Pinned correlation keys.** The agent runner fills an omitted outbound `Id` from the same-named inbound field. A conflicting value is rejected back to the model and logged as `AGENT_EMIT_REJECTED`. Pass `pin_agent_correlation_keys=False` to the engine constructor to opt out.
 - **GitHub Copilot models.** Use `provider = "github_copilot"` for Claude or GPT models through your Copilot account. See [setup instructions](/copilot).
 - **Declarative Deep Agents (`provider = "deepagents"`).** Install `autoorg-langgraph[deepagents]` and set `provider = "deepagents"` on any model tier in `bindings/aorg.<env>.toml`. The runtime executes that agent on `create_deep_agent(...)` with `.aorg` tool filtering (`AgentMiddleware`), an ephemeral `StateBackend`, and hard `max_turns`/`max_tokens` ceilings, without changing the `.aorg` file. Set `backend_provider = "bedrock"`, `backend_provider = "openrouter"`, or `backend_provider = "vertex"` to run that harness on Bedrock Converse, OpenRouter, or Vertex AI Gemini instead of Foundry.
-- **Cross-correlation guard.** `assert_embedded_graph_safe(bundle)` statically rejects single-thread LangGraph embedding if an org contains singleton actors, which require Ray or Dapr actor backends instead.
+- **Actor isolation.** The engine serializes turns by actor name and entity key, so a singleton shares state across correlations. See the [LangGraph guide](/langgraph-guide) for distributed deployments and adapter examples.
 
 ---
 

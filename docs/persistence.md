@@ -112,7 +112,11 @@ siloBuilder
     .UseAzureTableReminderService(opts => { /* durable SLA timeouts */ });
 ```
 
-Because `storage.WriteStateAsync()` runs before the outbox flushes asynchronously on an interleaving grain timer, actor emit cycles (`A→A` and `A→B→A`) never block the grain turn. `OnActivateAsync` flushes any surviving `PendingOutbox` items on reactivation, a durable `aorg-outbox` Orleans Reminder stays registered while `PendingOutbox` is non-empty (so idle or deactivated grains drain without waiting for another message), and Orleans Reminders fire `on_timeout -> expire | escalate` even if the silo restarts while waiting for a role.
+`WriteStateAsync()` moves released stashed envelopes into `PendingOutbox` in the same write that removes them from the stash. The grain replays them after the releasing turn's effects. If an irreversible tool exhausts its retries, the remaining effects and replays from that turn go to `DeadOutbox` together. Each replay retains its original input and correlation. If a condition is still false, the grain restores the envelope to the stash and removes its pending replay in one write.
+
+Ingress handoffs, reminders, and recovery share one outbox drain per grain. A slow delivery does not prevent another turn from committing. Explicit `escalate` actions produce the same `ESCALATED` event as standalone MAF, and the grain persists the escalation with its outbox acknowledgement.
+
+An interleaving grain timer flushes the outbox asynchronously so actor emit cycles (`A→A` and `A→B→A`) do not block the grain turn. `OnActivateAsync` resumes pending work, and a durable `aorg-outbox` reminder wakes idle grains. Ephemeral timers do not survive deactivation; scheduling the same timer again creates a new schedule ID so its first tick is not mistaken for a duplicate.
 
 ### LangGraph (`Python 3.12`)
 

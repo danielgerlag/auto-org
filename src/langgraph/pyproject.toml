@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "autoorg-langgraph"
 version = "0.1.0a1"
-description = "LangGraph Materializer, Foundry Agent/Judge Drivers, and Deep Agents harness built on autoorg-core for auto-org (.aorg) OrgBundles"
+description = "LangGraph runtime, Foundry Agent/Judge Drivers, and Deep Agents harness built on autoorg-core for auto-org (.aorg) OrgBundles"
 readme = "README.md"
 license = "MIT"
 authors = [{ name = "Daniel Gerlag" }]

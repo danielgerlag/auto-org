@@ -19,7 +19,6 @@ public sealed class OrleansIngressExecutor(
     OrgFabricEngine engine,
     string podId,
     OrleansInboxSettings? settings = null,
-    IOrleansEffectHost? effectHost = null,
     ILogger<OrleansIngressExecutor>? logger = null) : IIngressLaneExecutor
 {
     public async Task<IngressExecution> ExecuteAsync(InboxEntry entry, CancellationToken ct)
@@ -56,47 +55,11 @@ public sealed class OrleansIngressExecutor(
                     var commit = await OrleansOrgRouter.CommitAsync(grains, actor, key, dto).ConfigureAwait(false);
                     if (commit.HasPendingWork)
                     {
-                        var replay = commit.UnstashedToReplay;
-                        var outbox = commit.CommittedOutbox;
+                        // The interleavable grain drain serializes handoff, reminder and recovery delivery.
+                        var grain = OrleansOrgRouter.GetStatefulActor(grains, actor, key);
                         return IngressExecution.HandedOff(
                             MapOutcome(commit.Outcome, actor), podId,
-                            async flushCt =>
-                            {
-                                // Dispatch external outbox effects off-grain so slow flushes never block subsequent
-                                // same-key commits on a non-reentrant OrgActorGrain.
-                                var canDispatchOffGrain = effectHost is not null
-                                    && outbox.Count > 0
-                                    && outbox.All(i => i.ItemId != Guid.Empty && i.Kind is not ("schedule_reminder" or "cancel_reminder"));
-                                if (canDispatchOffGrain)
-                                {
-                                    var grain = OrleansOrgRouter.GetStatefulActor(grains, actor, key);
-                                    foreach (var item in outbox)
-                                    {
-                                        var corr = string.IsNullOrEmpty(item.CorrelationId) ? key : item.CorrelationId;
-                                        try
-                                        {
-                                            await effectHost!.DispatchOutboxItemAsync(corr, actor.Name, key, item, flushCt).ConfigureAwait(false);
-                                        }
-                                        catch (UnknownEmitTargetException ex)
-                                        {
-                                            await grain.RecordOutboxDispatchFailureAsync(item.ItemId, ex.Message, permanent: true).ConfigureAwait(false);
-                                            continue;
-                                        }
-                                        catch (Exception ex) when (ex is not OperationCanceledException || !flushCt.IsCancellationRequested)
-                                        {
-                                            await grain.RecordOutboxDispatchFailureAsync(item.ItemId, ex.Message, permanent: false).ConfigureAwait(false);
-                                            throw;
-                                        }
-                                        await grain.AcknowledgeOutboxItemAsync(item.ItemId).ConfigureAwait(false);
-                                    }
-                                    if (replay.Count > 0)
-                                        await OrleansOrgRouter.FlushAndReplayAsync(grains, actor, key, replay).ConfigureAwait(false);
-                                }
-                                else
-                                {
-                                    await OrleansOrgRouter.FlushAndReplayAsync(grains, actor, key, replay).ConfigureAwait(false);
-                                }
-                            });
+                            flushCt => grain.FlushPendingOutboxAsync().WaitAsync(flushCt));
                     }
                     return IngressExecution.Completed(MapOutcome(commit.Outcome, actor), podId);
                 }

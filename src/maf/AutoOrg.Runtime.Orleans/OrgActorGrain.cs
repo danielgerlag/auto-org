@@ -35,6 +35,7 @@ public sealed class PendingOutboxItemDto
     [Id(8)] public string? LastError { get; set; }
     [Id(9)] public string? TurnEnvelopeId { get; set; }
     [Id(10)] public Guid ItemId { get; set; }
+    [Id(11)] public OrleansEnvelopeDto? ReplayEnvelope { get; set; }
 }
 
 [GenerateSerializer]
@@ -196,7 +197,6 @@ public abstract class OrgActorGrainBase(
     private readonly Dictionary<string, IGrainTimer> _grainTimers = new(StringComparer.Ordinal);
     private readonly SemaphoreSlim _stateLock = new(1, 1);
     private IGrainTimer? _outboxFlushTimer;
-    private long _timerSeq;
     private Task<int>? _activeFlushTask;
     private bool _outboxReminderRegistered;
     private int _outboxConsecutiveFailures;
@@ -309,30 +309,26 @@ public abstract class OrgActorGrainBase(
         Attempts = item.Attempts,
         LastError = item.LastError,
         TurnEnvelopeId = item.TurnEnvelopeId,
-        ItemId = item.ItemId
+        ItemId = item.ItemId,
+        ReplayEnvelope = item.ReplayEnvelope
     };
 
-    public Task<string> ReceiveEnvelopeAsync(OrleansEnvelopeDto dto)
-        => ReceiveEnvelopeCoreAsync(dto, allowLegacyUnverifiedPayload: false);
+    public async Task<string> ReceiveEnvelopeAsync(OrleansEnvelopeDto dto)
+    {
+        var commit = await CommitEnvelopeAsync(dto);
+        if (commit.HasPendingWork)
+            ScheduleOutboxFlush(TimeSpan.Zero);
+        return commit.Outcome;
+    }
 
     public Task<string> ReceiveMixedAsync(OrleansEnvelopeDto dto) => ReceiveEnvelopeAsync(dto);
 
     public Task<OrleansCommitResult> CommitMixedAsync(OrleansEnvelopeDto dto) => CommitEnvelopeAsync(dto);
 
-    private async Task<string> ReceiveEnvelopeCoreAsync(OrleansEnvelopeDto dto, bool allowLegacyUnverifiedPayload)
-    {
-        var commit = await CommitEnvelopeCoreAsync(dto, allowLegacyUnverifiedPayload);
-        if (commit.HasPendingWork && (commit.CommittedOutbox.Count > 0 || commit.Outcome == "DuplicateIgnored"))
-            ScheduleOutboxFlush(TimeSpan.Zero);
-        foreach (var unstashed in commit.UnstashedToReplay)
-            await ReceiveEnvelopeCoreAsync(unstashed, allowLegacyUnverifiedPayload: true);
-        return commit.Outcome;
-    }
-
     public Task<OrleansCommitResult> CommitEnvelopeAsync(OrleansEnvelopeDto dto)
-        => CommitEnvelopeCoreAsync(dto, allowLegacyUnverifiedPayload: false);
+        => CommitEnvelopeCoreAsync(dto, replay: null);
 
-    private async Task<OrleansCommitResult> CommitEnvelopeCoreAsync(OrleansEnvelopeDto dto, bool allowLegacyUnverifiedPayload)
+    private async Task<OrleansCommitResult> CommitEnvelopeCoreAsync(OrleansEnvelopeDto dto, PendingOutboxItemDto? replay)
     {
         var (actorName, entityKey, decl) = ResolveIdentity();
 
@@ -341,7 +337,7 @@ public abstract class OrgActorGrainBase(
         {
             decodedPayload = OrleansWire.DecodePayload(_activeBundle.Spec, dto.MsgType, dto.PayloadJson);
         }
-        catch (OrgValueTypeException) when (allowLegacyUnverifiedPayload)
+        catch (OrgValueTypeException) when (replay is not null)
         {
             await effectHost.OnTurnExecutedAsync(dto.CorrelationId, actorName, entityKey, dto.MsgType, "LegacyUnverifiedReplay");
             decodedPayload = OrleansWire.DecodeStoredPayload(_activeBundle.Spec, dto.MsgType, dto.PayloadJson);
@@ -364,6 +360,7 @@ public abstract class OrgActorGrainBase(
         bool hasPendingOutbox = false;
         bool roleTaskGateExpired = false;
         List<PendingOutboxItemDto> committedOutbox = [];
+        List<OrleansEnvelopeDto> unstashed = [];
 
         // Coordinate snapshot-to-commit evaluation under _stateLock so concurrent [Reentrant] turns
         // never evaluate from the same state snapshot and overwrite each other's writes.
@@ -418,6 +415,8 @@ public abstract class OrgActorGrainBase(
                             storage.State.FieldsJson = SerializeFields(stashed.UpdatedState.Fields);
                             storage.State.ProcessedEnvelopeIds = stashed.UpdatedState.ProcessedEnvelopeIds;
                             storage.State.StashedEnvelopes = stashed.UpdatedState.StashedEnvelopes.Select(ToEnvelopeDto).ToList();
+                            // A re-stash has no processed ID. Consume its replay in the same write.
+                            if (replay is not null) storage.State.PendingOutbox.Remove(replay);
                             await PersistStateOrRestoreAsync(before);
                             break;
                         }
@@ -425,13 +424,16 @@ public abstract class OrgActorGrainBase(
                     case Committed committed:
                         {
                             var newOutboxItems = committed.Outbox
-                                .Where(o => o is not (ScheduleTimerOutbox or CancelTimerOutbox))
-                                .Select((o, idx) => WithRoot(ToOutboxDto(o, dto.CorrelationId, dto.EnvelopeId, idx, committed.NewState.Fields), dto))
+                                .Select((effect, ordinal) => (effect, ordinal))
+                                .Where(x => x.effect is not (ScheduleTimerOutbox or CancelTimerOutbox))
+                                .Select(x => WithRoot(ToOutboxDto(x.effect, _activeBundle.Spec.Name, actorName, entityKey, dto, x.ordinal), dto))
                                 .ToList();
+                            unstashed = committed.UnstashedToReplay.Select(ToEnvelopeDto).ToList();
 
                             // Register durable wake-up BEFORE persisting pending outbox items so a crash between
                             // WriteStateAsync and reminder registration can never strand durable work.
-                            if (newOutboxItems.Count > 0)
+                            hasPendingOutbox = newOutboxItems.Count > 0 || unstashed.Count > 0;
+                            if (hasPendingOutbox)
                                 await EnsureOutboxReminderAsync();
 
                             // Phase 2A: Persist NewState + ProcessedEnvelopeId + PendingOutbox ATOMICALLY BEFORE external side effects!
@@ -441,11 +443,22 @@ public abstract class OrgActorGrainBase(
                             storage.State.ProcessedEnvelopeIds = committed.NewState.ProcessedEnvelopeIds;
                             storage.State.EffectLedger = committed.NewState.EffectLedger;
                             storage.State.StashedEnvelopes = committed.NewState.StashedEnvelopes.Select(ToEnvelopeDto).ToList();
+                            if (replay is not null) storage.State.PendingOutbox.Remove(replay);
                             storage.State.PendingOutbox.AddRange(newOutboxItems);
+                            foreach (var envelope in unstashed)
+                                storage.State.PendingOutbox.Add(new PendingOutboxItemDto
+                                {
+                                    Kind = "stash_replay",
+                                    ItemId = Guid.NewGuid(),
+                                    // The releasing turn owns failure ordering, not the stashed input.
+                                    TurnEnvelopeId = dto.EnvelopeId,
+                                    InboxRootEnvelopeId = envelope.InboxRootEnvelopeId,
+                                    CorrelationId = envelope.CorrelationId,
+                                    ReplayEnvelope = envelope
+                                });
                             if (roleTaskGateId is not null)
                                 storage.State.ResolvedRoleTaskGates[roleTaskGateId] = "RESPONDED";
                             await PersistStateOrRestoreAsync(before);
-                            hasPendingOutbox = storage.State.PendingOutbox.Count > 0;
                             committedOutbox = newOutboxItems;
                             break;
                         }
@@ -513,12 +526,11 @@ public abstract class OrgActorGrainBase(
                         CancelOrleansTimer(ctOut.TimerName);
                 }
 
-                var replay = committed.UnstashedToReplay.Select(ToEnvelopeDto).ToList();
                 return new OrleansCommitResult
                 {
                     Outcome = "Committed",
-                    HasPendingWork = hasPendingOutbox || replay.Count > 0,
-                    UnstashedToReplay = replay,
+                    HasPendingWork = hasPendingOutbox,
+                    UnstashedToReplay = unstashed,
                     CommittedOutbox = committedOutbox
                 };
 
@@ -527,15 +539,9 @@ public abstract class OrgActorGrainBase(
         }
     }
 
-    public async Task FlushAndReplayAsync(List<OrleansEnvelopeDto> unstashedToReplay)
-    {
-        // Phase 2B: Flush persisted Outbox (if this crashes, WriteStateAsync already committed safely for replay!)
-        await FlushPendingOutboxAsync();
-
-        // Phase 2C: Replay any unstashed envelopes whose condition may now be satisfied!
-        foreach (var unstashed in unstashedToReplay)
-            await ReceiveEnvelopeCoreAsync(unstashed, allowLegacyUnverifiedPayload: true);
-    }
+    // The handoff can be retried after recovery. Only the durable queue owns replay work.
+    public Task FlushAndReplayAsync(List<OrleansEnvelopeDto> unstashedToReplay)
+        => FlushPendingOutboxAsync();
 
     public async Task AcknowledgeOutboxItemAsync(Guid itemId)
     {
@@ -576,30 +582,18 @@ public abstract class OrgActorGrainBase(
         try
         {
             await FlushPendingOutboxAsync();
-            _outboxConsecutiveFailures = 0;
         }
         catch (Exception ex)
         {
             _logger?.LogWarning(ex, "Background outbox flush failed for grain {GrainId}; pending items will be retried", this.GetGrainId());
-            bool hasPending;
-            await _stateLock.WaitAsync();
-            try
-            {
-                hasPending = storage.State.PendingOutbox.Count > 0;
-                if (hasPending)
-                {
-                    try { await EnsureOutboxReminderAsync(); } catch { }
-                }
-            }
-            finally { _stateLock.Release(); }
-
-            if (hasPending)
-            {
-                _outboxConsecutiveFailures = Math.Min(_outboxConsecutiveFailures + 1, 6);
-                var delayMs = Math.Min(5000, 100 * (1 << (_outboxConsecutiveFailures - 1)));
-                ScheduleOutboxFlush(TimeSpan.FromMilliseconds(delayMs));
-            }
         }
+    }
+
+    private void ScheduleOutboxRetry()
+    {
+        _outboxConsecutiveFailures = Math.Min(_outboxConsecutiveFailures + 1, 6);
+        var delayMs = Math.Min(5000, 100 * (1 << (_outboxConsecutiveFailures - 1)));
+        ScheduleOutboxFlush(TimeSpan.FromMilliseconds(delayMs));
     }
 
     private async Task EnsureOutboxReminderAsync()
@@ -632,7 +626,15 @@ public abstract class OrgActorGrainBase(
         _activeFlushTask = task;
         try
         {
-            return await task;
+            var flushed = await task;
+            _outboxConsecutiveFailures = 0;
+            return flushed;
+        }
+        catch
+        {
+            if (storage.State.PendingOutbox.Count > 0)
+                ScheduleOutboxRetry();
+            throw;
         }
         finally
         {
@@ -664,7 +666,12 @@ public abstract class OrgActorGrainBase(
             var corr = string.IsNullOrEmpty(next.CorrelationId) ? entityKey : next.CorrelationId;
             try
             {
-                if (next.Kind == "schedule_reminder")
+                if (next.Kind == "stash_replay")
+                {
+                    await CommitEnvelopeCoreAsync(next.ReplayEnvelope
+                        ?? throw new InvalidOperationException("Missing stashed envelope in Orleans outbox."), next);
+                }
+                else if (next.Kind == "schedule_reminder")
                 {
                     var due = DurationParser.Parse(next.OpOrMsgType);
                     var hasEvery = !string.IsNullOrWhiteSpace(next.IdempotencyKey);
@@ -707,6 +714,8 @@ public abstract class OrgActorGrainBase(
                 if (storage.State.PendingOutbox.Count > 0 && ReferenceEquals(storage.State.PendingOutbox[0], next))
                 {
                     var before = CloneRecord(storage.State);
+                    if (next.Kind == "escalate")
+                        storage.State.Escalations.Add($"{next.TargetOrTool}:{entityKey}:{next.OpOrMsgType}");
                     storage.State.PendingOutbox.RemoveAt(0);
                     await PersistStateOrRestoreAsync(before);
                 }
@@ -721,11 +730,7 @@ public abstract class OrgActorGrainBase(
         if (itemId == Guid.Empty) throw new ArgumentException("Outbox item ID is required.", nameof(itemId));
         var dead = await RecordOutboxFailureAsync(null, itemId, error, permanent);
         if (!dead && storage.State.PendingOutbox.Count > 0)
-        {
-            _outboxConsecutiveFailures = Math.Min(_outboxConsecutiveFailures + 1, 6);
-            var delayMs = Math.Min(5000, 100 * (1 << (_outboxConsecutiveFailures - 1)));
-            ScheduleOutboxFlush(TimeSpan.FromMilliseconds(delayMs));
-        }
+            ScheduleOutboxRetry();
     }
 
     private async Task<bool> RecordOutboxFailureAsync(PendingOutboxItemDto? item, Guid itemId, string error, bool permanent)
@@ -867,23 +872,25 @@ public abstract class OrgActorGrainBase(
         CancelOrleansTimer(st.TimerName);
         var due = DurationParser.Parse(st.AfterDuration);
         var period = st.EveryDuration is not null ? DurationParser.Parse(st.EveryDuration) : Timeout.InfiniteTimeSpan;
+        var scheduleId = Guid.NewGuid();
+        long tick = 0;
         var timer = this.RegisterGrainTimer(
             async ct =>
             {
+                if (st.EveryDuration is null)
+                    CancelOrleansTimer(st.TimerName);
                 var payloadJson = new Dictionary<string, string>(StringComparer.Ordinal);
                 if (decl.KeyBy is not null)
                     payloadJson[decl.KeyBy.Name] = System.Text.Json.JsonSerializer.Serialize(entityKey);
                 await ReceiveEnvelopeAsync(new OrleansEnvelopeDto
                 {
-                    EnvelopeId = $"tmr_{st.TimerName}_{++_timerSeq}",
+                    EnvelopeId = $"tmr_{st.TimerName}_{scheduleId:N}_{++tick}",
                     CorrelationId = corrId,
                     Sender = OrgStepKernel.TimerSender,
                     Target = actorName,
                     MsgType = OrgStepKernel.TimerMsgType(st.TimerName),
                     PayloadJson = payloadJson
                 });
-                if (st.EveryDuration is null)
-                    CancelOrleansTimer(st.TimerName);
             },
             new GrainTimerCreationOptions { DueTime = due, Period = period, Interleave = decl.IsReentrant || OrleansOrgRouter.HasReentrantHandlers(decl) });
         _grainTimers[st.TimerName] = timer;
@@ -1031,8 +1038,8 @@ public abstract class OrgActorGrainBase(
         return item;
     }
 
-    private static PendingOutboxItemDto ToOutboxDto(
-        OutboxEffect eff, string correlationId, string sourceEnvelopeId, int ordinal, Dictionary<string, object?> stateFields) => eff switch
+    internal static PendingOutboxItemDto ToOutboxDto(
+        OutboxEffect eff, string orgName, string actorName, string key, OrleansEnvelopeDto source, int ordinal) => eff switch
     {
         InvokeIrreversibleToolOutbox irr => new PendingOutboxItemDto
         {
@@ -1041,46 +1048,46 @@ public abstract class OrgActorGrainBase(
             TargetOrTool = irr.ToolName,
             OpOrMsgType = irr.OpName,
             ArgsJson = SerializeFields(irr.NamedArgs.ToDictionary(k => k.Key, k => k.Value, StringComparer.Ordinal)),
-            CorrelationId = correlationId
+            CorrelationId = source.CorrelationId
         },
         EmitMessageOutbox em => new PendingOutboxItemDto
         {
             Kind = "emit",
-            IdempotencyKey = $"emit:{sourceEnvelopeId}:{ordinal}:{em.Target}:{em.MsgType}",
+            IdempotencyKey = ActorStateCodec.EmitEnvelopeId(orgName, actorName, key, source.EnvelopeId, ordinal),
             TargetOrTool = em.Target,
             OpOrMsgType = em.MsgType,
             ArgsJson = SerializeFields(em.Payload),
-            CorrelationId = correlationId
+            CorrelationId = source.CorrelationId
         },
         RoleTaskOutbox rt => new PendingOutboxItemDto
         {
             Kind = "assign_role_task",
-            IdempotencyKey = $"roletask:{sourceEnvelopeId}:{ordinal}",
+            IdempotencyKey = $"roletask:{source.EnvelopeId}:{ordinal}",
             TargetOrTool = rt.RoleName,
             OpOrMsgType = $"{rt.TaskName}|{rt.BoundHash}",
             ArgsJson = SerializeFields(rt.ContextArgs.ToDictionary(k => k.Key, k => k.Value, StringComparer.Ordinal)),
-            CorrelationId = correlationId
+            CorrelationId = source.CorrelationId
         },
         AppendMemoryOutbox am => new PendingOutboxItemDto
         {
             Kind = "append_memory",
             TargetOrTool = am.MemoryName,
             OpOrMsgType = am.Entry,
-            CorrelationId = correlationId
+            CorrelationId = source.CorrelationId
         },
         CurateMemoryOutbox cm => new PendingOutboxItemDto
         {
             Kind = "curate_memory",
             TargetOrTool = cm.MemoryName,
             OpOrMsgType = cm.Entry,
-            CorrelationId = correlationId
+            CorrelationId = source.CorrelationId
         },
         EscalateOutbox esc => new PendingOutboxItemDto
         {
             Kind = "escalate",
             TargetOrTool = esc.RoleName,
             OpOrMsgType = esc.Reason,
-            CorrelationId = correlationId
+            CorrelationId = source.CorrelationId
         },
         ScheduleReminderOutbox sr => new PendingOutboxItemDto
         {
@@ -1088,14 +1095,14 @@ public abstract class OrgActorGrainBase(
             IdempotencyKey = sr.EveryDuration ?? "",
             TargetOrTool = sr.ReminderName,
             OpOrMsgType = sr.AfterDuration,
-            CorrelationId = correlationId
+            CorrelationId = source.CorrelationId
         },
         CancelReminderOutbox cr => new PendingOutboxItemDto
         {
             Kind = "cancel_reminder",
             TargetOrTool = cr.ReminderName,
             OpOrMsgType = "",
-            CorrelationId = correlationId
+            CorrelationId = source.CorrelationId
         },
         _ => throw new NotSupportedException(eff.GetType().Name)
     };
@@ -1172,7 +1179,7 @@ public sealed class OrgStatelessWorkerGrain(
                 {
                     if (eff is ScheduleTimerOutbox or CancelTimerOutbox or ScheduleReminderOutbox or CancelReminderOutbox)
                         continue;
-                    var item = ToStatelessOutboxDto(eff, dto.CorrelationId, dto.EnvelopeId, ordinal++);
+                    var item = OrgActorGrainBase.ToOutboxDto(eff, bundle.Spec.Name, actorName, OrgStepKernel.StatelessKey, dto, ordinal++);
                     item.InboxRootEnvelopeId = dto.InboxRootEnvelopeId;
                     await effectHost.DispatchOutboxItemAsync(dto.CorrelationId, actorName, OrgStepKernel.StatelessKey, item);
                 }
@@ -1182,36 +1189,4 @@ public sealed class OrgStatelessWorkerGrain(
         }
     }
 
-    private static PendingOutboxItemDto ToStatelessOutboxDto(OutboxEffect eff, string correlationId, string sourceEnvelopeId, int ordinal) => eff switch
-    {
-        InvokeIrreversibleToolOutbox irr => new PendingOutboxItemDto
-        {
-            Kind = "irreversible_tool",
-            IdempotencyKey = irr.IdempotencyKey,
-            TargetOrTool = irr.ToolName,
-            OpOrMsgType = irr.OpName,
-            ArgsJson = irr.NamedArgs.ToDictionary(k => k.Key, k => System.Text.Json.JsonSerializer.Serialize(k.Value), StringComparer.Ordinal),
-            CorrelationId = correlationId
-        },
-        EmitMessageOutbox em => new PendingOutboxItemDto
-        {
-            Kind = "emit",
-            IdempotencyKey = $"emit:{sourceEnvelopeId}:{ordinal}:{em.Target}:{em.MsgType}",
-            TargetOrTool = em.Target,
-            OpOrMsgType = em.MsgType,
-            ArgsJson = em.Payload.ToDictionary(k => k.Key, k => System.Text.Json.JsonSerializer.Serialize(k.Value), StringComparer.Ordinal),
-            CorrelationId = correlationId
-        },
-        AppendMemoryOutbox am => new PendingOutboxItemDto { Kind = "append_memory", TargetOrTool = am.MemoryName, OpOrMsgType = am.Entry, CorrelationId = correlationId },
-        CurateMemoryOutbox cm => new PendingOutboxItemDto { Kind = "curate_memory", TargetOrTool = cm.MemoryName, OpOrMsgType = cm.Entry, CorrelationId = correlationId },
-        EscalateOutbox esc => new PendingOutboxItemDto { Kind = "escalate", TargetOrTool = esc.RoleName, OpOrMsgType = esc.Reason, CorrelationId = correlationId },
-        RoleTaskOutbox rt => new PendingOutboxItemDto
-        {
-            Kind = "assign_role_task", IdempotencyKey = $"roletask:{sourceEnvelopeId}:{ordinal}",
-            TargetOrTool = rt.RoleName, OpOrMsgType = $"{rt.TaskName}|{rt.BoundHash}",
-            ArgsJson = rt.ContextArgs.ToDictionary(k => k.Key, k => System.Text.Json.JsonSerializer.Serialize(k.Value), StringComparer.Ordinal),
-            CorrelationId = correlationId
-        },
-        _ => throw new NotSupportedException(eff.GetType().Name)
-    };
 }
