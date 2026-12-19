@@ -197,8 +197,14 @@ jobs:
           AUTOORG_RUN_Z3: "1"
         run: |
           dotnet build AutoOrg.slnx -c Release
-          dotnet test AutoOrg.slnx -c Release --no-build --verbosity normal
+          dotnet test AutoOrg.slnx -c Release --no-build --verbosity normal --filter "Category!=OrleansCertification"
+
+      - name: Certify MAF and Orleans grain behavior
+        env:
+          AUTOORG_RUN_Z3: "1"
+        run: |
           dotnet run --no-build -c Release --project src/core/AutoOrg.Cli -- certify --builtin dotnet
+          dotnet test tests/AutoOrg.Tests -c Release --no-build --filter "Category=OrleansCertification" -- RunConfiguration.TreatNoTestsAsError=true
 
       - name: Dry-run NuGet pack
         run: |

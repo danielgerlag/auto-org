@@ -101,7 +101,16 @@ public sealed record CtiReport(
     IReadOnlyList<ModelBinding> PreState,
     IReadOnlyList<ModelBinding> Message,
     IReadOnlyList<ModelBinding> Effects,
-    IReadOnlyList<ModelBinding> PostState);
+    IReadOnlyList<ModelBinding> PostState)
+{
+    /// <summary>The actor whose turn the counterexample executes, when it is a single actor instance.</summary>
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public string? Actor { get; init; }
+
+    /// <summary>That instance's actor key, as rendered in the bindings.</summary>
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public string? Key { get; init; }
+}
 
 public sealed record CounterexampleStep(
     string Handler,
@@ -159,6 +168,8 @@ public sealed class InductionOptions
     public int TimeoutMs { get; init; } = 30_000;
     public SmtSolverInfo? Solver { get; init; }
     internal SmtProofArtifacts? Artifacts { get; init; }
+    /// <summary>Solver-independent SMT-LIB (no Z3 array-map extension), as used for portable proof evidence.</summary>
+    internal bool PortableEncoding { get; init; }
     /// <summary>Optional external proposer (one `.aorg` boolean expression per returned string).</summary>
     public Func<StrengtheningRequest, IEnumerable<string>>? CandidateProposer { get; init; }
 }
@@ -195,6 +206,22 @@ public static partial class InductiveInvariantProver
 
     public static InductionReport Prove(OrgSpec spec, InductionOptions? options = null)
         => Prove(spec, options, null);
+
+    /// <summary>
+    /// Encodes, without solving, the portable inductive-step problem for <paramref name="actor"/> and exactly the given
+    /// predicates (each <c>forall QuantVar in actor: Expr</c>). Used to mint and to check proof-carrying evidence.
+    /// </summary>
+    internal static (string Premises, string Violation) EncodeInductiveStep(OrgSpec spec, ActorDecl actor,
+        IReadOnlyList<(string QuantVar, Expr Expr)> set, SmtSolverInfo solver)
+    {
+        var (_, assumptions, _) = CollectContracts(spec);
+        using var ctx = new ProverContext(spec, new InductionOptions { PortableEncoding = true, Strengthen = false }, solver)
+        {
+            Assumptions = assumptions
+        };
+        ctx.CollectIllTypedMessages();
+        return ctx.InductiveStep(actor, set.Select((p, i) => new Pred($"e{i}", p.QuantVar, p.Expr, true)).ToList());
+    }
 
     internal static InductionReport Prove(OrgSpec spec, InductionOptions? options, VerifyDecl? candidates)
     {
@@ -418,7 +445,7 @@ public static partial class InductiveInvariantProver
     private sealed partial class ProverContext(OrgSpec spec, InductionOptions options, SmtSolverInfo solver) : IDisposable
     {
         // Portable artifacts must not depend on Z3's (_ map and) extension.
-        private bool UseArrayMaps => options.Artifacts is null && solver.Kind != "cvc5";
+        private bool UseArrayMaps => options.Artifacts is null && !options.PortableEncoding && solver.Kind != "cvc5";
 
         private SmtSession? _session;
         private int _closedQueries;
@@ -619,7 +646,7 @@ public static partial class InductiveInvariantProver
         /// predicates as indicator-guarded hypotheses on the pre-state and on every reentrant resume state, and a goal
         /// literal per (handler, predicate) meaning "this committed turn falsifies the predicate".
         /// </summary>
-        private ActorEnc EncodeActor(ActorDecl actor, IReadOnlyList<Pred> preds, List<Pred> unsupported, bool allowOneShot = true)
+        private ActorEnc EncodeActor(ActorDecl actor, IReadOnlyList<Pred> preds, List<Pred> unsupported, bool allowOneShot = true, bool solve = true)
         {
             var script = new SmtScript();
             var enc = new SymbolicEncoder(spec, script, UseArrayMaps);
@@ -685,7 +712,7 @@ public static partial class InductiveInvariantProver
                 OneShot = oneShot
             };
 
-            if (!oneShot)
+            if (!oneShot && solve)
             {
                 Session.Reset();
                 Session.Send(script.Flush());
@@ -875,6 +902,34 @@ public static partial class InductiveInvariantProver
                     if (byIndicator.TryGetValue(lit, out var name)) deps.Add(name);
             }
             return deps;
+        }
+
+        /// <summary>
+        /// The inductive-step problem for exactly <paramref name="preds"/>: premises (encoding plus every predicate on
+        /// the pre-state) and the violation (some handler falsifies some predicate). Throws
+        /// <see cref="EncodingUnsupportedException"/> when the set is not a self-contained, unconditional proof candidate.
+        /// </summary>
+        public (string Premises, string Violation) InductiveStep(ActorDecl actor, List<Pred> preds)
+        {
+            if (InitialStateOutsideEncoding(actor) is { } outside)
+                throw new EncodingUnsupportedException("the initial state lies outside the encoded state space: " + outside);
+            var initial = ActorInstanceState.CreateInitial(actor);
+            foreach (var p in preds)
+            {
+                if (!initial.Fields.ContainsKey("escalated") && AorgSyntax.ReferencedPaths(p.Expr).Any(path =>
+                        path is MemberExpr { Target: IdentExpr target, Member: "escalated" } && target.Name == p.QuantVar))
+                    throw new EncodingUnsupportedException("synthetic 'escalated' depends on correlation-scoped transitions");
+                if (!HoldsInState(p, initial))
+                    throw new EncodingUnsupportedException($"`{LemmaText(actor, p)}` does not hold in the initial state");
+            }
+            var unsupported = new List<Pred>();
+            var enc = EncodeActor(actor, preds, unsupported, allowOneShot: false, solve: false);
+            if (unsupported.Count > 0 || enc.Preds.Count != preds.Count)
+                throw new EncodingUnsupportedException("a predicate uses a construct the SMT encoding does not support");
+            if (AppliedAssumptions.TryGetValue(actor.Name, out var applied) && applied.Count > 0)
+                throw new EncodingUnsupportedException($"the proof is conditional on domain assumptions ({string.Join(", ", applied)})");
+            var goals = enc.Handlers.SelectMany(h => enc.Preds.Select(p => h.Goals[p.Name]));
+            return (SmtProofArtifacts.Premises(enc.Script, enc.Preds.Select(p => enc.Indicators[p.Name])), Smt.Or(goals));
         }
 
         // ------------------------------------------------------------ per-actor analysis
@@ -1106,7 +1161,7 @@ public static partial class InductiveInvariantProver
                 var msg = ReadValues(enc.Script, new[] { (keyName, enc.Key) }.Concat(h.Payload.Fields!.Select(kv => ($"{h.Handler.ParamName}.{kv.Key}", kv.Value))), universe);
                 var effects = ReadValues(enc.Script, h.Run.Observables.Where(o => o.Value.Sort != SSort.Record || o.Value.Fields!.Count > 0), universe);
                 var post = ReadValues(enc.Script, h.Run.Final.Fields.Select(kv => (kv.Key, kv.Value)), universe);
-                return new CtiReport(Describe(h.Handler), pre, msg, effects, post);
+                return new CtiReport(Describe(h.Handler), pre, msg, effects, post) { Actor = actor.Name, Key = msg[0].Value };
             }
             return null;
         }
@@ -1758,6 +1813,7 @@ public static partial class InductiveInvariantProver
                                 ReadValues(enc.Script, h.Payload.Fields!.Select(p => ($"{h.Handler.ParamName}.{p.Key}", p.Value)), universe),
                                 ReadValues(enc.Script, args.Select(p => ($"{operation}.{p.Key}", p.Value)).Append(("actor key", enc.Key)), universe),
                                 ReadValues(enc.Script, h.Run.Final.Fields.Select(p => (p.Key, p.Value)), universe));
+                            cti = cti with { Actor = actor.Name, Key = cti.Effects.LastOrDefault(b => b.Name == "actor key")?.Value };
                             return Result(InductionStatus.NotInductive, effect.KeyArgument is null
                                 ? $"Cannot establish the {operation} predicate against the committed state."
                                 : $"Cannot establish that {operation} uses the actor key and occurs at most once per turn.", cti);
@@ -1984,7 +2040,10 @@ public static partial class InductiveInvariantProver
                         var msg = ReadValues(enc.Script, h.Payload.Fields!.Select(kv => ($"{h.Handler.ParamName}.{kv.Key}", kv.Value)), universe);
                         var emitted = ReadValues(enc.Script, h.Run.Observables.Concat(site.Payload.Select(kv => ($"emit {g.MsgType}.{kv.Key}", kv.Value))), universe);
                         var post = ReadValues(enc.Script, h.Run.Final.Fields.Select(kv => (kv.Key, kv.Value)), universe);
-                        cti = new CtiReport(Describe(h.Handler), pre, msg, emitted, post);
+                        cti = new CtiReport(Describe(h.Handler), pre, msg, emitted, post)
+                        {
+                            Actor = actor.Name, Key = ReadValues(enc.Script, [("key", enc.Key)], universe)[0].Value
+                        };
                     }
                     return r;
                 }

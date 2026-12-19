@@ -4,11 +4,13 @@ Install optional extra: `pip install 'autoorg-core[docker]'` (or `'autoorg-core[
 from __future__ import annotations
 
 import base64
+import codecs
 from collections import deque
 from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
+import queue
 import shutil
 import socket
 import sys
@@ -778,6 +780,88 @@ class _DockerSdkClient:
                 self._client = None
 
 
+class _DockerSandboxProcess:
+    def __init__(self, sock: Any, frames_iter_fn: Any) -> None:
+        self._sock = sock
+        self._raw = getattr(sock, "_sock", sock)
+        self._frames_iter = frames_iter_fn
+        self._lines: queue.Queue[str | None] = queue.Queue()
+        self._write_lock = threading.Lock()
+        self._exited = False
+        self._reader = threading.Thread(target=self._pump_stdout, daemon=True)
+        self._reader.start()
+
+    def _pump_stdout(self) -> None:
+        decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        buf = ""
+        try:
+            for stream_type, chunk in self._frames_iter(self._sock, tty=False):
+                if stream_type == 2:
+                    continue
+                buf += decoder.decode(chunk)
+                while "\n" in buf:
+                    line, buf = buf.split("\n", 1)
+                    self._lines.put(line.rstrip("\r"))
+            buf += decoder.decode(b"", final=True)
+            if buf:
+                self._lines.put(buf.rstrip("\r"))
+        except Exception:
+            pass
+        finally:
+            self._exited = True
+            self._lines.put(None)
+
+    @property
+    def has_exited(self) -> bool:
+        return self._exited
+
+    def write_line(self, line: str, timeout_sec: float | None = None) -> None:
+        if self._exited:
+            raise RuntimeError("Docker sandbox process has already exited.")
+        payload = (line + "\n").encode("utf-8")
+        with self._write_lock:
+            prev_timeout = None
+            has_timeout_api = hasattr(self._raw, "settimeout") and hasattr(self._raw, "gettimeout")
+            if has_timeout_api and timeout_sec is not None:
+                try:
+                    prev_timeout = self._raw.gettimeout()
+                    self._raw.settimeout(max(0.05, float(timeout_sec)))
+                except OSError:
+                    has_timeout_api = False
+            try:
+                self._raw.sendall(payload)
+            except (TimeoutError, socket.timeout) as exc:
+                self.kill()
+                raise TimeoutError(f"Timed out writing to Docker sandbox process stdin after {timeout_sec}s.") from exc
+            finally:
+                if has_timeout_api and timeout_sec is not None and not self._exited:
+                    try:
+                        self._raw.settimeout(prev_timeout)
+                    except OSError:
+                        pass
+
+    def read_line(self, timeout_sec: float | None = None) -> str | None:
+        try:
+            return self._lines.get(timeout=timeout_sec)
+        except queue.Empty as exc:
+            raise TimeoutError(f"Timed out waiting for Docker sandbox process output after {timeout_sec}s.") from exc
+
+    def kill(self) -> None:
+        self._exited = True
+        try:
+            if hasattr(self._raw, "shutdown"):
+                try:
+                    self._raw.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+            self._sock.close()
+        except Exception:
+            pass
+
+    def close(self) -> None:
+        self.kill()
+
+
 class DockerSandbox:
     def __init__(
         self,
@@ -874,6 +958,64 @@ class DockerSandbox:
         )
         self._touch()
         return res
+
+    def start_process(
+        self,
+        command: str,
+        args: list[str] | None = None,
+        *,
+        working_directory: str | None = None,
+        extra_env: dict[str, str] | None = None,
+    ) -> _DockerSandboxProcess:
+        from docker.utils.socket import frames_iter  # type: ignore[import-not-found]
+
+        exec_dir = _resolve_container_path(self.workdir, working_directory) if working_directory else self.workdir
+        env_map: dict[str, str] = {}
+        hook_keys: set[str] = set()
+        if self._hooks is not None:
+            for k, v in self._hooks.container_env.items():
+                hook_keys.add(k.lower())
+                env_map[k] = v
+        effective_proxy = resolve_effective_external_proxy_url(self._provider._cfg, self._profile, self._hooks)
+        if effective_proxy:
+            for pk in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
+                hook_keys.add(pk.lower())
+                env_map[pk] = effective_proxy
+        for k, v in (extra_env or {}).items():
+            if k.lower() not in hook_keys:
+                env_map[k] = v
+        for cred in self._profile.get("credentials") or []:
+            if isinstance(cred, dict) and cred.get("secret_env"):
+                env_map.pop(str(cred["secret_env"]), None)
+        env_list = [f"{k}={v}" for k, v in env_map.items()]
+
+        cmd: list[str] = []
+        if bool(self._profile.get("persist_user_toolchains", True)):
+            cmd.extend(["sh", "-c", 'export PATH="${AORG_TOOLS_PATH_PREFIX}:$PATH"; exec "$@"', "_"])
+        cmd.append(str(command))
+        if args:
+            cmd.extend(str(a) for a in args)
+
+        client = self._provider._docker._get_client()
+        try:
+            created = client.api.exec_create(
+                self._container,
+                cmd,
+                stdout=True,
+                stderr=True,
+                stdin=True,
+                tty=False,
+                workdir=exec_dir,
+                environment=env_list or None,
+            )
+            exec_id = created["Id"]
+            sock = client.api.exec_start(exec_id, socket=True, demux=False)
+        except Exception as exc:
+            raise SandboxError("PROVIDER_ERROR", f"Failed to start interactive Docker sandbox process: {exc}") from exc
+
+        self._provider._record_audit("exec", self.agent_name, self.thread_key, f"docker stdio process started: {command[:120]}")
+        self._touch()
+        return _DockerSandboxProcess(sock, frames_iter)
 
     def list_files(self, relative_path: str = ".") -> list[SandboxFileEntry]:
         cpath = _resolve_container_path(self.workdir, relative_path)
@@ -1352,10 +1494,25 @@ class DockerSandboxProvider:
         migration_count = existing.migration_count if existing is not None else 0
 
         image = self._ensure_profile_image(profile_cfg, profile_hash)
-        hooks = self._attach_hooks(profile_cfg, agent_name, thread_key) if self._attach_hooks else None
+        exists, running = self._docker.inspect_container_running(container)
+        hooks: SandboxRuntimeHooks | None = None
+        hooks_minted = False
+        with self._lock:
+            existing_active = self._active.get((agent_name, thread_key))
+        if (
+            not created
+            and exists
+            and running
+            and existing_active is not None
+            and existing_active._hooks is not None
+            and existing_active.current_lease.profile_hash == profile_hash
+            and existing_active.sandbox_id == sandbox_id
+        ):
+            hooks = existing_active._hooks
+        elif self._attach_hooks:
+            hooks = self._attach_hooks(profile_cfg, agent_name, thread_key)
+            hooks_minted = hooks is not None
         try:
-            exists, running = self._docker.inspect_container_running(container)
-
             if exists and not running:
                 started, _ = self._docker.start_container(container, timeout_sec=30)
                 if not started:
@@ -1575,7 +1732,7 @@ class DockerSandboxProvider:
             sbx = DockerSandbox(self, profile_cfg, container, volume, workdir, readonly_set, ro_mount_rels, lease, hooks)
             with self._lock:
                 prev = self._active.get((agent_name, thread_key))
-                if prev is not None:
+                if prev is not None and prev._hooks is not hooks:
                     prev.revoke_hooks()
                 self._active[(agent_name, thread_key)] = sbx
             self._record_audit(
@@ -1587,7 +1744,7 @@ class DockerSandboxProvider:
             )
             return sbx, lease, created, hydrated
         except Exception:
-            if hooks is not None:
+            if hooks_minted and hooks is not None:
                 try:
                     hooks.revoke()
                 except Exception:

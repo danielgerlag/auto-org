@@ -384,6 +384,7 @@ public sealed class ActorFeaturesTests
     [InlineData(false, "Gateway")]
     [InlineData(true, "Gateway")]
     [InlineData(true, "Other")]
+    [Trait("Category", "OrleansCertification")]
     public async Task OrleansRuntime_RoutesStatelessWorker_ReentrantGrain_GrainTimer_And_DurableReminder(bool handlerOnly, string firstSender)
     {
         var source = handlerOnly

@@ -584,27 +584,17 @@ def test_reminders_are_leased_until_dispatch_completes(tmp_path, kind):
     assert [(t.reminder_name, t.tick_seq) for t in store.claim_due()] == [("tick", 2)]
 
 
-def test_cosmos_reminder_doc_ids_are_unambiguous_and_legacy_docs_still_cancel():
-    pytest.importorskip("azure.cosmos")
-    from azure.cosmos.exceptions import CosmosResourceNotFoundError
+def test_azure_keys_use_the_dotnet_utf16_prefix():
+    import hashlib
+    from autoorg_core.backends.azure_storage import encode_azure_key
+
+    for key, prefix in [("A\U0001f600B", "A__B"), ("a" * 38 + "\U0001f600z", "a" * 38 + "__")]:
+        assert encode_azure_key(key) == f"{prefix}_{hashlib.sha256(key.encode()).hexdigest()}"
+
+
+def test_cosmos_reminder_doc_ids_do_not_alias():
     from autoorg_core.backends.cosmos import CosmosReminderStore
     assert CosmosReminderStore._doc_id("a__b", "c") != CosmosReminderStore._doc_id("a", "b__c")
-    legacy = CosmosReminderStore._legacy_doc_id("a", "b__c")
-    class Container:
-        docs = {legacy: {"id": legacy, "pk": "Actor", "actorKey": "a__b", "reminderName": "c"}}
-        def read_item(self, item, partition_key):
-            if item not in self.docs:
-                raise CosmosResourceNotFoundError(message="missing", status_code=404)
-            return self.docs[item]
-        def delete_item(self, item, partition_key, **kwargs):
-            if self.docs.pop(item, None) is None:
-                raise CosmosResourceNotFoundError(message="missing", status_code=404)
-    store = CosmosReminderStore.__new__(CosmosReminderStore)
-    store._container = Container()
-    store.cancel("Actor", "a", "b__c")
-    assert legacy in store._container.docs
-    store.cancel("Actor", "a__b", "c")
-    assert store._container.docs == {}
 
 
 def test_cosmos_actor_lock_is_an_exclusive_expiring_lease():

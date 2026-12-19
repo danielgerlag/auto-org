@@ -827,7 +827,11 @@ public sealed class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
         var spyStore = new SpyPersistActorStateStore(baseStore);
 
         int statelessOutputVal = -1;
-        int timerHits = 0, cancelledTimerHits = 0, cancelledRemHits = 0;
+        int timerHits, reminderHits, cancelledTimerHits, cancelledRemHits, restartedTimerHits, rescheduledTimerHits;
+        JsonNode? fanInState, afterInvalid, afterOverflow;
+        int rejectedInts = 0;
+        bool overflowRaised = false;
+        string? overflowCode;
         int reentrantCompleted = 0;
         bool reentrantDedupPreserved = false;
         string[] completionOrder;
@@ -865,23 +869,48 @@ public sealed class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
             var w1After = engine.GetActorState("ConcurrentAcc", "W1");
             reentrantDedupPreserved = w1After is not null && w1After.TryGetValue("completed", out var c2) && Convert.ToInt32(c2) == 2;
 
-            // 3. Timer fires on TK1; cancelled immediately on TK2
-            await engine.SubmitExternalAsync("TK1", "Client", "WatchActor", "OpenTicket",
-                new Dictionary<string, object?> { ["ticket_id"] = "TK1" }, "env-tk1-open", ct).ConfigureAwait(false);
+            JsonNode? SinkState() => JsonSerializer.SerializeToNode(engine.GetActorState("Sink", "S"));
+            foreach (var item in p["fanIn"]!.AsArray())
+            {
+                var payload = DeserializeMap(item!.AsObject());
+                await engine.SubmitExternalAsync($"forward-{payload["src"]}", "Client", "Producer", "Forward", payload, "first", ct).ConfigureAwait(false);
+            }
+            fanInState = SinkState();
+
+            Task Increment(string id, object amount) => engine.SubmitExternalAsync(id, "Client", "Sink", "Increment",
+                new Dictionary<string, object?> { ["sink"] = "S", ["amount"] = amount }, id, ct);
+            foreach (var value in p["invalidInts"]!.AsArray())
+            {
+                try { await Increment($"invalid-{value}", value!.GetValue<long>()).ConfigureAwait(false); }
+                catch (OrgValueTypeException ex) when (ex.MsgType == "Increment" && ex.Field == "amount") { rejectedInts++; }
+            }
+            afterInvalid = SinkState();
+            try { await Increment("overflow", p["overflow"]!.GetValue<int>()).ConfigureAwait(false); }
+            catch (OrgSecurityViolationException) { overflowRaised = true; }
+            overflowCode = engine.FlightLog.SingleOrDefault(e => e.CorrelationId == "overflow"
+                && e.Principal == "Sink[S]" && e.EventKind == "CONTRACT_VIOLATION")?.Detail.Split(':')[0];
+            afterOverflow = SinkState();
+
+            // Schedule the live control last so both cancelled deadlines pass before disposal.
             await engine.SubmitExternalAsync("TK2", "Client", "WatchActor", "OpenTicket",
                 new Dictionary<string, object?> { ["ticket_id"] = "TK2" }, "env-tk2-open", ct).ConfigureAwait(false);
             await engine.SubmitExternalAsync("TK2", "Client", "WatchActor", "CloseTicket",
                 new Dictionary<string, object?> { ["ticket_id"] = "TK2" }, "env-tk2-close", ct).ConfigureAwait(false);
+            await engine.SubmitExternalAsync("TK1", "Client", "WatchActor", "OpenTicket",
+                new Dictionary<string, object?> { ["ticket_id"] = "TK1" }, "env-tk1-open", ct).ConfigureAwait(false);
             clock.Resume();
 
             var deadline = DateTime.UtcNow.AddSeconds(15);
             while (DateTime.UtcNow < deadline)
             {
                 var tk1 = engine.GetActorState("WatchActor", "TK1");
-                if (tk1 is not null && Convert.ToInt32(tk1["timer_hits"]) >= 1) break;
+                if (tk1 is not null && Convert.ToInt32(tk1["timer_hits"]) >= 1 && Convert.ToInt32(tk1["reminder_hits"]) >= 1) break;
                 await Task.Delay(25, ct).ConfigureAwait(false);
             }
             timerHits = Convert.ToInt32(engine.GetActorState("WatchActor", "TK1")?["timer_hits"] ?? 0);
+            reminderHits = Convert.ToInt32(engine.GetActorState("WatchActor", "TK1")?["reminder_hits"] ?? 0);
+            cancelledTimerHits = Convert.ToInt32(engine.GetActorState("WatchActor", "TK2")?["timer_hits"] ?? -1);
+            cancelledRemHits = Convert.ToInt32(engine.GetActorState("WatchActor", "TK2")?["reminder_hits"] ?? -1);
 
             // Schedule durable reminder on TK3, then immediately dispose engine BEFORE it fires!
             clock.Pause();
@@ -904,8 +933,7 @@ public sealed class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
                 await Task.Delay(25, ct).ConfigureAwait(false);
             }
             restartedRemHits = Convert.ToInt32(restarted.GetActorState("WatchActor", "TK3")?["reminder_hits"] ?? 0);
-            cancelledTimerHits = Convert.ToInt32(restarted.GetActorState("WatchActor", "TK2")?["timer_hits"] ?? 0);
-            cancelledRemHits = Convert.ToInt32(restarted.GetActorState("WatchActor", "TK2")?["reminder_hits"] ?? 0);
+            restartedTimerHits = Convert.ToInt32(restarted.GetActorState("WatchActor", "TK3")?["timer_hits"] ?? -1);
 
             // Re-schedule one-shot reminder on TK3 -> must fire a 2nd time (schedule_id prevents dedup collision!)
             await restarted.SubmitExternalAsync("TK3-reopen", "Client", "WatchActor", "OpenTicket",
@@ -914,10 +942,11 @@ public sealed class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
             while (DateTime.UtcNow < deadline3)
             {
                 var tk3 = restarted.GetActorState("WatchActor", "TK3");
-                if (tk3 is not null && Convert.ToInt32(tk3["reminder_hits"]) >= 2) break;
+                if (tk3 is not null && Convert.ToInt32(tk3["reminder_hits"]) >= 2 && Convert.ToInt32(tk3["timer_hits"]) >= 1) break;
                 await Task.Delay(25, ct).ConfigureAwait(false);
             }
             rescheduledRemHits = Convert.ToInt32(restarted.GetActorState("WatchActor", "TK3")?["reminder_hits"] ?? 0);
+            rescheduledTimerHits = Convert.ToInt32(restarted.GetActorState("WatchActor", "TK3")?["timer_hits"] ?? -1);
         }
 
         var audit = auditTool.Calls.SingleOrDefault();
@@ -930,6 +959,15 @@ public sealed class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
             ["reentrantCompletionOrder"] = new JsonArray(completionOrder.Select(s => (JsonNode)JsonValue.Create(s)!).ToArray()),
             ["reentrantCompleted"] = reentrantCompleted,
             ["reentrantDedupPreserved"] = reentrantDedupPreserved,
+            ["fanInState"] = fanInState,
+            ["rejectedInts"] = rejectedInts,
+            ["afterInvalid"] = afterInvalid,
+            ["overflowRaised"] = overflowRaised,
+            ["overflowCode"] = overflowCode,
+            ["afterOverflow"] = afterOverflow,
+            ["reminderHits"] = reminderHits,
+            ["restartedTimerHits"] = restartedTimerHits,
+            ["rescheduledTimerHits"] = rescheduledTimerHits,
             ["timerHits"] = timerHits,
             ["cancelledTimerHits"] = cancelledTimerHits,
             ["restartedReminderHits"] = restartedRemHits,

@@ -218,7 +218,8 @@ Sandbox backends in the chiseled image (powered by the official `Docker.DotNet` 
 
 - **`docker`:** Connects directly to the Docker Engine API over `/var/run/docker.sock` (mount `-v /var/run/docker.sock:/var/run/docker.sock`) or a remote Docker host (`DOCKER_HOST` / `[sandboxes].docker_host` with `https://` / `tcp://` + `docker_tls_verify`, `docker_cert_path`, or explicit CA/client PEM paths); no `docker` CLI is needed.
 - **`k8s_agent_sandbox`:** Calls the Kubernetes API directly using the pod's mounted ServiceAccount (or `kubeconfig` / `kube_api_server` / `api_endpoint`) with WebSocket Pod exec; no `kubectl` is needed.
-- **`local_dir`:** File tools work without a shell, while `sandbox_exec` is local-development only (returns an explicit error because `/bin/sh` is intentionally omitted from the chiseled image). See [Portable Agent Sandboxes](/sandboxes).
+- **`local_dir`:** File tools work without a shell, while `sandbox_exec` is local-development only (returns an explicit error because `/bin/sh` is intentionally omitted from the chiseled image).
+- **Sandboxed `stdio` MCP & CLI tools:** Because the chiseled image has no `node`/`npx`/`python3`/`uvx`, configure `sandbox_profile` (or `sandbox_workspace`) on `[tools.<Name>]` to run `stdio` MCP servers inside `docker` or `k8s_agent_sandbox` containers for both actors and agents—or use `transport = "http"` for remote/sidecar MCP servers. See [Portable Agent Sandboxes](/sandboxes).
 
 `GET /api/stream` writes an SSE comment (`: ping`) every `AORG_SSE_HEARTBEAT_SEC` seconds (default 15, `0` disables, or `--sse-heartbeat-sec`). That keeps idle streams alive through load balancers whose idle timeout is about 60 seconds.
 

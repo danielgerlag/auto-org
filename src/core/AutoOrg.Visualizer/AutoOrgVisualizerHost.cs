@@ -35,7 +35,8 @@ public sealed record VisualizerOptions(
     string? LoginPath = null,
     TimeSpan? SseHeartbeatInterval = null,
     IngressInbox? Inbox = null,
-    Func<HttpContext, bool>? AuthorizeAdmin = null);
+    Func<HttpContext, bool>? AuthorizeAdmin = null,
+    object? InductionCounterexample = null);
 
 public static class AutoOrgVisualizerHost
 {
@@ -175,7 +176,8 @@ public static class AutoOrgVisualizerHost
                 aorgSource = options.GetRawAorgSource?.Invoke() ?? options.RawAorgSource,
                 tlaSource = originalSpec ? options.EmittedTlaSource : "",
                 counterexampleDemo = options.CounterexampleDemoReport,
-                counterexample = BuildCounterexamplePayload(activeSpec, report, options.CounterexampleDemoReport),
+                counterexample = BuildCounterexamplePayload(activeSpec, report, options.CounterexampleDemoReport)
+                    ?? (originalSpec ? options.InductionCounterexample : null),
                 scenarios,
                 interactiveRoleTasks = options.RoleTaskBroker.InteractiveMode,
                 pendingRoleTasks = options.RoleTaskBroker.GetPending(),

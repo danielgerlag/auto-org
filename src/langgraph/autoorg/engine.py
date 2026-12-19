@@ -420,6 +420,11 @@ class AutoOrgLangGraphEngine:
             on_audit_event=_on_sandbox_audit,
             resolve_turn_lock_agent=_resolve_turn_lock_agent,
         )
+        if self.sandboxes is not None:
+            for _tool_fn in self.tools.values():
+                attach = getattr(_tool_fn, "attach_sandbox_manager", None)
+                if callable(attach):
+                    attach(self.sandboxes, self.bindings)
         self.agent_runner = LangGraphAgentRunner(
             bundle=bundle,
             client=self.openai_client,
@@ -491,6 +496,13 @@ class AutoOrgLangGraphEngine:
                 self.reminders.close()
             except Exception:
                 pass
+        for _tool_fn in self.tools.values():
+            close_fn = getattr(_tool_fn, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    pass
         if self.sandboxes is not None:
             try:
                 self.sandboxes.close()
@@ -916,7 +928,13 @@ class AutoOrgLangGraphEngine:
                         "org.tool": f"{ob['tool_name']}.{ob['op_name']}",
                         "org.idempotency_key": ob["idempotency_key"],
                     }):
-                        ctx = {"correlation_id": corr_id, "caller_principal": target, "idempotency_key": ob["idempotency_key"]}
+                        actor_decl = self.kernel.actors.get(target) or {}
+                        ctx = {
+                            "correlation_id": corr_id,
+                            "caller_principal": target,
+                            "idempotency_key": ob["idempotency_key"],
+                            "caller_key": ekey if actor_decl.get("keyBy") else None,
+                        }
                         res = self.tools[ob["tool_name"]](ob["op_name"], ctx, coerce_tool_args(self.kernel.tools, ob["tool_name"], ob["op_name"], deepcopy(ob["args"])))
                         self.budgets.record_tool_call(corr_id, ob["tool_name"])
                         self._record_flight(corr_id, f"Tool:{ob['tool_name']}.{ob['op_name']}", "OUTBOX_IRREVERSIBLE_CALL", f"idem={ob['idempotency_key']} => {res}")
@@ -1808,7 +1826,12 @@ class AutoOrgLangGraphEngine:
                                                 if bsnap.on_exceeded_action == "escalate" and bsnap.escalate_role:
                                                     self.escalations.append(f"{bsnap.escalate_role}:{corr_id}:BudgetExceeded")
                                                 raise PermissionError(f"Budget '{bsnap.breached_budget_name}' exceeded before tool '{eff['tool']}.{eff['op']}': {bsnap.breach_reason}")
-                                            ctx = {"correlation_id": corr_id, "caller_principal": target, "idempotency_key": None}
+                                            ctx = {
+                                                "correlation_id": corr_id,
+                                                "caller_principal": target,
+                                                "idempotency_key": None,
+                                                "caller_key": ekey if active_actor.get("keyBy") else None,
+                                            }
                                             val = self.tools[eff["tool"]](eff["op"], ctx, eff["args"])
                                             self.budgets.record_tool_call(corr_id, eff["tool"])
                                             tdecl = active_kernel.tools.get(eff["tool"]) or {}

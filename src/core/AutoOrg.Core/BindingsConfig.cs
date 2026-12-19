@@ -78,7 +78,23 @@ public sealed record ToolBindingEntry(
     IReadOnlyDictionary<string, string>? Subcommands = null,
     IReadOnlyDictionary<string, string>? Env = null,
     double CostUsdPerCall = 0.0,
-    IReadOnlyDictionary<string, string>? Headers = null);
+    IReadOnlyDictionary<string, string>? Headers = null,
+    string? SandboxProfile = null,
+    string? SandboxScope = null,
+    string? SandboxWorkspace = null)
+{
+    public bool UsesSandbox =>
+        !string.IsNullOrWhiteSpace(SandboxProfile)
+        || !string.IsNullOrWhiteSpace(SandboxScope)
+        || !string.IsNullOrWhiteSpace(SandboxWorkspace);
+
+    public string? EffectiveSandboxScope =>
+        !string.IsNullOrWhiteSpace(SandboxScope)
+            ? SandboxScope.Trim().ToLowerInvariant()
+            : (!string.IsNullOrWhiteSpace(SandboxWorkspace)
+                ? "entity"
+                : (!string.IsNullOrWhiteSpace(SandboxProfile) ? "shared" : null));
+}
 public sealed record ExternBindingEntry(
     string Backend,
     string? Url = null,
@@ -228,7 +244,8 @@ public sealed record SandboxBindingEntry(
 }
 
 public sealed record AgentSandboxBindingEntry(
-    string? SandboxProfile = null);
+    string? SandboxProfile = null,
+    string? SandboxWorkspace = null);
 
 public sealed record OrgBindingsConfig(
     IReadOnlyDictionary<string, IReadOnlyDictionary<string, string>> Providers,
@@ -410,6 +427,31 @@ public static class OrgBindingsLoader
                 double toolCost = currentProps.TryGetValue("cost_usd_per_call", out var tcStr) && double.TryParse(tcStr, CultureInfo.InvariantCulture, out var tcv) ? tcv : 0.0;
                 if (!double.IsFinite(toolCost) || toolCost < 0)
                     throw new OrgBindingsValidationException($"[tools.\"{toolKey}\"].cost_usd_per_call must be finite and >= 0.");
+                string? toolSandboxProfile = null;
+                if (currentProps.TryGetValue("sandbox_profile", out var tsp))
+                {
+                    var trimmed = tsp.Trim();
+                    if (string.IsNullOrWhiteSpace(trimmed))
+                        throw new OrgBindingsValidationException($"[tools.{toolKey}].sandbox_profile cannot be empty.");
+                    toolSandboxProfile = trimmed;
+                }
+                string? toolSandboxScope = null;
+                if (currentProps.TryGetValue("sandbox_scope", out var tss))
+                {
+                    var trimmed = tss.Trim().ToLowerInvariant();
+                    if (trimmed is not ("shared" or "correlation" or "entity" or "caller"))
+                        throw new OrgBindingsValidationException(
+                            $"[tools.{toolKey}].sandbox_scope must be \"shared\", \"correlation\", \"entity\", or \"caller\" (got '{tss}').");
+                    toolSandboxScope = trimmed;
+                }
+                string? toolSandboxWorkspace = null;
+                if (currentProps.TryGetValue("sandbox_workspace", out var tsw))
+                {
+                    var trimmed = tsw.Trim();
+                    if (string.IsNullOrWhiteSpace(trimmed))
+                        throw new OrgBindingsValidationException($"[tools.{toolKey}].sandbox_workspace cannot be empty.");
+                    toolSandboxWorkspace = trimmed;
+                }
                 toolBindings[toolKey] = new ToolBindingEntry(
                     Backend: currentProps.GetValueOrDefault("backend", "native"),
                     Transport: currentProps.GetValueOrDefault("transport"),
@@ -422,7 +464,10 @@ public static class OrgBindingsLoader
                     Subcommands: subcommands.Count > 0 ? subcommands : null,
                     Env: env.Count > 0 ? env : null,
                     CostUsdPerCall: toolCost,
-                    Headers: headers.Count > 0 ? headers : null);
+                    Headers: headers.Count > 0 ? headers : null,
+                    SandboxProfile: toolSandboxProfile,
+                    SandboxScope: toolSandboxScope,
+                    SandboxWorkspace: toolSandboxWorkspace);
             }
             else if (section.StartsWith("externs.", StringComparison.Ordinal))
             {
@@ -656,12 +701,27 @@ public static class OrgBindingsLoader
             else if (section.StartsWith("agents.", StringComparison.Ordinal) && !section.EndsWith(".compaction", StringComparison.Ordinal))
             {
                 var agentKey = Unquote(section["agents.".Length..]);
+                string? trimmedProfile = null;
                 if (currentProps.TryGetValue("sandbox_profile", out var profileName))
                 {
-                    var trimmed = profileName.Trim();
-                    if (string.IsNullOrWhiteSpace(trimmed))
+                    trimmedProfile = profileName.Trim();
+                    if (string.IsNullOrWhiteSpace(trimmedProfile))
                         throw new OrgBindingsValidationException($"[agents.{agentKey}].sandbox_profile cannot be empty.");
-                    agentSandboxes[agentKey] = new AgentSandboxBindingEntry(SandboxProfile: trimmed);
+                }
+                string? trimmedWorkspace = null;
+                if (currentProps.TryGetValue("sandbox_workspace", out var workspaceName))
+                {
+                    trimmedWorkspace = workspaceName.Trim();
+                    if (string.IsNullOrWhiteSpace(trimmedWorkspace))
+                        throw new OrgBindingsValidationException($"[agents.{agentKey}].sandbox_workspace cannot be empty.");
+                    if (trimmedProfile is null)
+                        throw new OrgBindingsValidationException($"[agents.{agentKey}].sandbox_workspace requires sandbox_profile to be set.");
+                }
+                if (trimmedProfile is not null)
+                {
+                    agentSandboxes[agentKey] = new AgentSandboxBindingEntry(
+                        SandboxProfile: trimmedProfile,
+                        SandboxWorkspace: trimmedWorkspace);
                 }
             }
             currentProps.Clear();
@@ -751,7 +811,7 @@ public static class OrgBindingsLoader
             sandboxBinding = (sandboxBinding ?? new SandboxBindingEntry()) with { Profiles = mergedProfiles };
         }
 
-        ValidateSandboxBindings(sandboxBinding, agentSandboxes);
+        ValidateSandboxBindings(sandboxBinding, agentSandboxes, toolBindings);
 
         var providers = new Dictionary<string, IReadOnlyDictionary<string, string>>(StringComparer.OrdinalIgnoreCase);
         foreach (var (name, bag) in providerSections)
@@ -1207,18 +1267,100 @@ public static class OrgBindingsLoader
             TokenTtlSeconds: ttl);
     }
 
+    public static string? ResolveEffectiveToolSandboxProfileName(
+        ToolBindingEntry tool,
+        IReadOnlyDictionary<string, AgentSandboxBindingEntry>? agentSandboxes)
+    {
+        if (!string.IsNullOrWhiteSpace(tool.SandboxProfile))
+            return tool.SandboxProfile.Trim();
+        if (string.IsNullOrWhiteSpace(tool.SandboxWorkspace) || agentSandboxes is null)
+            return null;
+        var ws = tool.SandboxWorkspace.Trim();
+        if (agentSandboxes.TryGetValue(ws, out var directAgent)
+            && !string.IsNullOrWhiteSpace(directAgent.SandboxProfile)
+            && (string.IsNullOrWhiteSpace(directAgent.SandboxWorkspace) || string.Equals(directAgent.SandboxWorkspace, ws, StringComparison.Ordinal)))
+        {
+            return directAgent.SandboxProfile;
+        }
+        foreach (var (_, ab) in agentSandboxes)
+        {
+            if (string.Equals(ab.SandboxWorkspace, ws, StringComparison.Ordinal) && !string.IsNullOrWhiteSpace(ab.SandboxProfile))
+                return ab.SandboxProfile;
+        }
+        return null;
+    }
+
     private static void ValidateSandboxBindings(
         SandboxBindingEntry? sandboxes,
-        Dictionary<string, AgentSandboxBindingEntry> agentSandboxes)
+        Dictionary<string, AgentSandboxBindingEntry> agentSandboxes,
+        Dictionary<string, ToolBindingEntry> toolBindings)
     {
-        if (agentSandboxes.Count == 0) return;
         var profiles = sandboxes?.ProfileMap;
+        var workspaceProfiles = new Dictionary<string, (string Profile, string Source)>(StringComparer.Ordinal);
+
+        void RegisterWorkspace(string workspace, string profile, string source)
+        {
+            if (workspaceProfiles.TryGetValue(workspace, out var existing)
+                && !string.Equals(existing.Profile, profile, StringComparison.Ordinal))
+            {
+                throw new OrgBindingsValidationException(
+                    $"Shared sandbox_workspace '{workspace}' has conflicting sandbox_profile bindings: " +
+                    $"'{existing.Profile}' ({existing.Source}) vs '{profile}' ({source}).");
+            }
+            workspaceProfiles[workspace] = (profile, source);
+        }
+
         foreach (var (agentName, binding) in agentSandboxes)
         {
             if (string.IsNullOrWhiteSpace(binding.SandboxProfile)) continue;
             if (profiles is null || !profiles.ContainsKey(binding.SandboxProfile))
                 throw new OrgBindingsValidationException(
                     $"[agents.{agentName}].sandbox_profile '{binding.SandboxProfile}' is not defined under [sandboxes.profiles.*].");
+            var ws = string.IsNullOrWhiteSpace(binding.SandboxWorkspace) ? agentName : binding.SandboxWorkspace;
+            RegisterWorkspace(ws, binding.SandboxProfile, $"[agents.{agentName}]");
+        }
+
+        foreach (var (toolName, tool) in toolBindings)
+        {
+            if (!tool.UsesSandbox) continue;
+
+            var backend = (tool.Backend ?? "native").Trim().ToLowerInvariant();
+            var transport = (tool.Transport ?? (string.IsNullOrWhiteSpace(tool.Url) ? "stdio" : "http")).Trim().ToLowerInvariant();
+            bool supportsSandbox = backend == "cli" || (backend == "mcp" && transport == "stdio");
+            if (!supportsSandbox)
+                throw new OrgBindingsValidationException(
+                    $"[tools.{toolName}] sandbox options are only supported for backend='cli' or backend='mcp' with transport='stdio' (got backend='{backend}', transport='{transport}').");
+
+            if (sandboxes is null)
+                throw new OrgBindingsValidationException(
+                    $"[tools.{toolName}] specifies sandbox execution, but no [sandboxes] section is configured.");
+
+            var scope = tool.EffectiveSandboxScope;
+            if (scope is not ("shared" or "correlation" or "entity" or "caller"))
+                throw new OrgBindingsValidationException(
+                    $"[tools.{toolName}].sandbox_scope must be \"shared\", \"correlation\", \"entity\", or \"caller\" (got '{tool.SandboxScope}').");
+
+            if (scope == "caller")
+            {
+                if (!string.IsNullOrWhiteSpace(tool.SandboxWorkspace))
+                    throw new OrgBindingsValidationException(
+                        $"[tools.{toolName}] cannot combine sandbox_scope = \"caller\" with sandbox_workspace.");
+                if (!string.IsNullOrWhiteSpace(tool.SandboxProfile))
+                    throw new OrgBindingsValidationException(
+                        $"[tools.{toolName}] cannot combine sandbox_scope = \"caller\" with sandbox_profile (the calling agent's own sandbox profile is always used).");
+                continue;
+            }
+
+            var resolvedProfile = ResolveEffectiveToolSandboxProfileName(tool, agentSandboxes);
+            if (string.IsNullOrWhiteSpace(resolvedProfile))
+                throw new OrgBindingsValidationException(
+                    $"[tools.{toolName}] requires sandbox_profile (or a sandbox_workspace referencing an agent with sandbox_profile).");
+            if (profiles is null || !profiles.ContainsKey(resolvedProfile))
+                throw new OrgBindingsValidationException(
+                    $"[tools.{toolName}].sandbox_profile '{resolvedProfile}' is not defined under [sandboxes.profiles.*].");
+
+            if (!string.IsNullOrWhiteSpace(tool.SandboxWorkspace))
+                RegisterWorkspace(tool.SandboxWorkspace, resolvedProfile, $"[tools.{toolName}]");
         }
     }
 
@@ -1388,6 +1530,87 @@ public static class OrgBindingsLoader
                     $"Tunable override '{key}={val}' violates proven bounds [{bounds.MinVal}..{bounds.MaxVal}]! Refusing to violate formal proof envelope.");
         }
         ValidateIngressTargets(config.Ingress, spec);
+        ValidateToolSandboxSpecCompatibility(config, spec);
+    }
+
+    private static void ValidateToolSandboxSpecCompatibility(OrgBindingsConfig config, OrgSpec spec)
+    {
+        if (config.ToolBindings.Count == 0) return;
+
+        var actorCallers = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
+        void ScanStmts(string actorName, IReadOnlyList<ActorStmt> stmts)
+        {
+            foreach (var stmt in stmts)
+            {
+                switch (stmt)
+                {
+                    case LetCallStmt call:
+                        if (!actorCallers.TryGetValue(call.ToolName, out var set))
+                            actorCallers[call.ToolName] = set = new HashSet<string>(StringComparer.Ordinal);
+                        set.Add(actorName);
+                        break;
+                    case IfStmt ifs:
+                        ScanStmts(actorName, ifs.ThenBranch);
+                        ScanStmts(actorName, ifs.ElseBranch);
+                        break;
+                }
+            }
+        }
+        foreach (var actor in spec.Actors)
+            foreach (var h in actor.Handlers)
+                ScanStmts(actor.Name, h.Body);
+
+        var agentCallers = new Dictionary<string, List<AgentDecl>>(StringComparer.Ordinal);
+        foreach (var agent in spec.Agents)
+        {
+            foreach (var tb in agent.Tools)
+            {
+                if (!agentCallers.TryGetValue(tb.ToolName, out var list))
+                    agentCallers[tb.ToolName] = list = [];
+                list.Add(agent);
+            }
+        }
+
+        foreach (var (toolName, tool) in config.ToolBindings)
+        {
+            if (!tool.UsesSandbox) continue;
+            var scope = tool.EffectiveSandboxScope;
+            actorCallers.TryGetValue(toolName, out var callingActors);
+            agentCallers.TryGetValue(toolName, out var callingAgents);
+
+            if (scope == "caller")
+            {
+                if (callingActors is { Count: > 0 })
+                    throw new OrgBindingsValidationException(
+                        $"[tools.{toolName}] uses sandbox_scope = \"caller\" (agent-only), but actor(s) [{string.Join(", ", callingActors.OrderBy(x => x, StringComparer.Ordinal))}] call it. " +
+                        "Use sandbox_workspace + sandbox_scope = \"correlation\" or \"entity\" so actors and agents share the workspace.");
+
+                if (callingAgents is not null)
+                {
+                    foreach (var ag in callingAgents)
+                    {
+                        if (!config.AgentSandboxBindings.TryGetValue(ag.Name, out var ab) || string.IsNullOrWhiteSpace(ab.SandboxProfile))
+                            throw new OrgBindingsValidationException(
+                                $"[tools.{toolName}] uses sandbox_scope = \"caller\", but agent '{ag.Name}' has no [agents.{ag.Name}].sandbox_profile.");
+                    }
+                }
+            }
+            else if (!string.IsNullOrWhiteSpace(tool.SandboxWorkspace))
+            {
+                var ws = tool.SandboxWorkspace.Trim();
+                var targetAgent = spec.Agents.FirstOrDefault(a => string.Equals(a.Name, ws, StringComparison.Ordinal));
+                if (targetAgent is not null
+                    && config.AgentSandboxBindings.TryGetValue(targetAgent.Name, out var ab)
+                    && string.IsNullOrWhiteSpace(ab.SandboxWorkspace)
+                    && string.IsNullOrWhiteSpace(targetAgent.ThreadByField))
+                {
+                    throw new OrgBindingsValidationException(
+                        $"[tools.{toolName}] targets agent '{targetAgent.Name}' via sandbox_workspace = \"{ws}\", " +
+                        $"but agent '{targetAgent.Name}' has no thread_by(...) and no explicit [agents.{targetAgent.Name}].sandbox_workspace (stateless agents key their sandbox by inboundEnvelopeId, which cannot be addressed by workspace name). " +
+                        $"Add thread_by(...) to '{targetAgent.Name}' or set sandbox_workspace = \"{ws}\" on [agents.{targetAgent.Name}].");
+                }
+            }
+        }
     }
 
     public static void ValidateIngressTargets(IngressBindingEntry? ingress, OrgSpec spec)

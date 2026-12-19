@@ -1471,4 +1471,590 @@ public sealed class PortableSandboxTests
             ForceDeleteDir(tmp);
         }
     }
+
+    [Fact]
+    public void SandboxedToolBindings_Validation_EnforcesScopesWorkspacesAndActorCompatibility()
+    {
+        var spec = AorgParser.Parse("""
+            org SandboxToolOrg version "0.1.0" {
+              msg WorkReq(issue_id: Id, note: Str)
+              msg WorkDone(issue_id: Id, result: Str)
+
+              tool SharedMcp {
+                effect: read_only
+                op read_note() -> Str
+              }
+              tool CallerOnlyMcp {
+                effect: read_only
+                op inspect() -> Str
+              }
+
+              actor GateActor keyed_by(issue_id: Id) {
+                state { done: Bool = false }
+                on r: WorkReq from External {
+                  let x = call SharedMcp.read_note()
+                  done = true
+                  emit WorkDone(issue_id, x) -> External
+                }
+              }
+
+              agent ThreadedCoder thread_by(issue_id) {
+                harness { model: tier("fast"), max_turns: 4 }
+                tools: [SharedMcp, CallerOnlyMcp]
+                decisions: []
+                receives: [WorkReq]
+                emits: [WorkDone -> External]
+                directive: "Test"
+              }
+
+              agent StatelessCoder {
+                harness { model: tier("fast"), max_turns: 4 }
+                tools: [SharedMcp]
+                decisions: []
+                receives: [WorkReq]
+                emits: [WorkDone -> External]
+                directive: "Test"
+              }
+            }
+            """);
+
+        // 1. Valid: shared workspace across actor + threaded agent + inherited profile + caller-only agent tool
+        var valid = OrgBindingsLoader.Parse("""
+            [sandboxes]
+            backend = "local_dir"
+            trust_local_exec = true
+
+            [sandboxes.profiles.dev]
+            egress = "allow_all"
+
+            [agents.ThreadedCoder]
+            sandbox_profile = "dev"
+            sandbox_workspace = "repo"
+
+            [tools.SharedMcp]
+            backend = "mcp"
+            transport = "stdio"
+            command = "python3"
+            args = ["server.py"]
+            sandbox_workspace = "repo"
+            sandbox_scope = "entity"
+
+            [tools.CallerOnlyMcp]
+            backend = "mcp"
+            transport = "stdio"
+            command = "python3"
+            args = ["helper.py"]
+            sandbox_scope = "caller"
+            """);
+        OrgBindingsLoader.ValidateAgainstSpec(valid, spec);
+        Assert.Equal("dev", OrgBindingsLoader.ResolveEffectiveToolSandboxProfileName(valid.ToolBindings["SharedMcp"], valid.AgentSandboxBindings));
+        // Omitting sandbox_scope when sandbox_workspace is set defaults to "entity" so actor keyed_by and agent thread_by align
+        var defaultWsScope = new ToolBindingEntry(Backend: "mcp", Transport: "stdio", Command: "python3", SandboxWorkspace: "repo");
+        Assert.Equal("entity", defaultWsScope.EffectiveSandboxScope);
+
+        // 2. Reject sandbox_scope="caller" when an actor calls the tool
+        var callerUsedByActor = OrgBindingsLoader.Parse("""
+            [sandboxes]
+            backend = "local_dir"
+
+            [sandboxes.profiles.dev]
+            egress = "allow_all"
+
+            [agents.ThreadedCoder]
+            sandbox_profile = "dev"
+
+            [agents.StatelessCoder]
+            sandbox_profile = "dev"
+
+            [tools.SharedMcp]
+            backend = "mcp"
+            transport = "stdio"
+            command = "python3"
+            sandbox_scope = "caller"
+            """);
+        var exActorCaller = Assert.Throws<OrgBindingsValidationException>(() => OrgBindingsLoader.ValidateAgainstSpec(callerUsedByActor, spec));
+        Assert.Contains("GateActor", exActorCaller.Message);
+
+        // 3. Reject targeting a stateless agent without explicit sandbox_workspace when an actor calls the tool
+        var statelessTarget = OrgBindingsLoader.Parse("""
+            [sandboxes]
+            backend = "local_dir"
+
+            [sandboxes.profiles.dev]
+            egress = "allow_all"
+
+            [agents.StatelessCoder]
+            sandbox_profile = "dev"
+
+            [tools.SharedMcp]
+            backend = "mcp"
+            transport = "stdio"
+            command = "python3"
+            sandbox_workspace = "StatelessCoder"
+            sandbox_scope = "entity"
+            """);
+        var exStateless = Assert.Throws<OrgBindingsValidationException>(() => OrgBindingsLoader.ValidateAgainstSpec(statelessTarget, spec));
+        Assert.Contains("StatelessCoder", exStateless.Message);
+
+        // 4. Reject conflicting sandbox_profile on the same sandbox_workspace
+        Assert.Throws<OrgBindingsValidationException>(() => OrgBindingsLoader.Parse("""
+            [sandboxes]
+            backend = "local_dir"
+
+            [sandboxes.profiles.p1]
+            egress = "allow_all"
+
+            [sandboxes.profiles.p2]
+            egress = "allow_all"
+
+            [agents.ThreadedCoder]
+            sandbox_profile = "p1"
+            sandbox_workspace = "repo"
+
+            [tools.SharedMcp]
+            backend = "mcp"
+            transport = "stdio"
+            command = "python3"
+            sandbox_profile = "p2"
+            sandbox_workspace = "repo"
+            """));
+
+        // 5. Reject sandbox options on HTTP MCP transport
+        Assert.Throws<OrgBindingsValidationException>(() => OrgBindingsLoader.Parse("""
+            [sandboxes]
+            backend = "local_dir"
+
+            [sandboxes.profiles.dev]
+            egress = "allow_all"
+
+            [tools.SharedMcp]
+            backend = "mcp"
+            transport = "http"
+            url = "http://127.0.0.1:9000/mcp"
+            sandbox_profile = "dev"
+            """));
+    }
+
+    [Fact]
+    public async Task SandboxedMcpAndCliTools_RunInsideSandbox_ForActorsAndSharedAgentWorkspaces()
+    {
+        var pythonExe = OperatingSystem.IsWindows() ? "python" : "python3";
+        var tmp = Path.Combine(Path.GetTempPath(), $"aorg-sbx-mcp-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tmp);
+        const string secretEnv = "AORG_TEST_MCP_SBX_SECRET";
+        const string secretVal = "sk-never-leak-into-sandboxed-mcp-987654";
+        Environment.SetEnvironmentVariable(secretEnv, secretVal);
+
+        try
+        {
+            var mcpScript = Path.Combine(tmp, "ws_mcp.py");
+            await File.WriteAllTextAsync(mcpScript, """
+                import json, os, sys
+                for line in sys.stdin:
+                    s = line.strip()
+                    if not s: continue
+                    req = json.loads(s)
+                    rid = req.get("id")
+                    if rid is None: continue
+                    m = req.get("method")
+                    if m == "initialize":
+                        resp = {"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": "2024-11-05", "capabilities": {}, "serverInfo": {"name": "ws-mcp", "version": "1.0"}}}
+                    elif m == "tools/call":
+                        name = (req.get("params") or {}).get("name")
+                        args = (req.get("params") or {}).get("arguments") or {}
+                        if name == "read_ws":
+                            p = os.path.join(os.getcwd(), args["path"])
+                            with open(p, "r", encoding="utf-8") as f:
+                                text = f.read()
+                            leaked = os.environ.get("AORG_TEST_MCP_SBX_SECRET", "")
+                            resp = {"jsonrpc": "2.0", "id": rid, "result": {"content": [{"type": "text", "text": f"{text}|cwd={os.getcwd()}|secret={leaked}"}]}}
+                        elif name == "write_ws":
+                            p = os.path.join(os.getcwd(), args["path"])
+                            with open(p, "w", encoding="utf-8") as f:
+                                f.write(args["content"])
+                            resp = {"jsonrpc": "2.0", "id": rid, "result": {"content": [{"type": "text", "text": "written"}]}}
+                        else:
+                            resp = {"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": name}}
+                    else:
+                        resp = {"jsonrpc": "2.0", "id": rid, "result": {}}
+                    sys.stdout.write(json.dumps(resp) + "\n")
+                    sys.stdout.flush()
+                """);
+
+            const string orgSrc = """
+                org ActorSandboxMcp version "0.1.0" {
+                  msg CheckIssue(issue_id: Id, path: Str)
+                  msg Checked(issue_id: Id, content: Str, cli_out: Str)
+
+                  tool RepoMcp {
+                    effect: read_only
+                    op read_ws(path: Str) -> Str
+                  }
+                  tool RepoCli {
+                    effect: read_only
+                    op cat_file(path: Str) -> Str
+                  }
+
+                  actor VerifierActor keyed_by(issue_id: Id) {
+                    state { count: Int = 0 }
+                    on req: CheckIssue from External {
+                      let mcp_res = call RepoMcp.read_ws(req.path)
+                      let cli_res = call RepoCli.cat_file(req.path)
+                      count = count + 1
+                      emit Checked(issue_id, mcp_res, cli_res) -> External
+                    }
+                  }
+                }
+                """;
+            var spec = AorgParser.Parse(orgSrc);
+            var bundle = OrgBundle.Build(spec, orgSrc, new ProofAttestation("dev_bfs", true, 1, 0, [], "test"));
+            var bindingsToml = $$"""
+                [sandboxes]
+                backend = "local_dir"
+                root_dir = "{{tmp.Replace("\\", "/")}}/sbx"
+                trust_local_exec = true
+
+                [sandboxes.profiles.dev]
+                egress = "allow_all"
+
+                [[sandboxes.profiles.dev.credentials]]
+                name = "api"
+                hosts = ["api.example.com"]
+                secret_env = "{{secretEnv}}"
+
+                [tools.RepoMcp]
+                backend = "mcp"
+                transport = "stdio"
+                command = "{{pythonExe}}"
+                args = ["{{mcpScript.Replace("\\", "/")}}"]
+                sandbox_profile = "dev"
+                sandbox_workspace = "repo"
+                sandbox_scope = "entity"
+
+                [tools.RepoCli]
+                backend = "cli"
+                command = "{{pythonExe}}"
+                subcommand.cat_file = '-c "import sys; print(open(sys.argv[1]).read())" {path}'
+                sandbox_profile = "dev"
+                sandbox_workspace = "repo"
+                sandbox_scope = "entity"
+                """;
+
+            var parsed = OrgBindingsLoader.Parse(bindingsToml);
+            var config = OrgRuntimeConfig.FromParsed(parsed, spec, tmp);
+            var tools = DeclarativeToolFactory.CreateFromBindings(config).ToList();
+
+            await using var engine = new OrgFabricEngine(
+                bundle,
+                ProofPolicy.DevBfs,
+                config,
+                tools,
+                new AutoRespondRoleTaskHandler(spec));
+
+            // Simulate an agent (or prior step) writing a file into the shared workspace ("repo", "ISS-42")
+            var profile = config.SandboxBinding!.ProfileMap["dev"];
+            var agentAcq = await engine.Sandboxes!.AcquireAsync("repo", "ISS-42", profile);
+            await agentAcq.Sandbox.WriteFileTextAsync("patch.txt", "verified-from-shared-workspace");
+
+            // Keyed actor executes with a DIFFERENT CorrelationId ("req-uuid-999"), yet sandbox_scope="entity"
+            // resolves to ("repo", "ISS-42") via CallerKey!
+            await engine.SubmitExternalAsync("req-uuid-999", "External", "VerifierActor", "CheckIssue",
+                new Dictionary<string, object?> { ["issue_id"] = "ISS-42", ["path"] = "patch.txt" });
+
+            var outs = engine.GetExternalOutputs("req-uuid-999");
+            Assert.Single(outs);
+            var mcpOut = outs[0].Payload["content"]?.ToString() ?? "";
+            var cliOut = outs[0].Payload["cli_out"]?.ToString() ?? "";
+            Assert.StartsWith("verified-from-shared-workspace|cwd=", mcpOut, StringComparison.Ordinal);
+            Assert.Contains(Path.GetFullPath(agentAcq.Sandbox.Workdir), mcpOut, StringComparison.OrdinalIgnoreCase);
+            Assert.EndsWith("|secret=", mcpOut, StringComparison.Ordinal);
+            Assert.DoesNotContain(secretVal, mcpOut, StringComparison.Ordinal);
+            Assert.Equal("verified-from-shared-workspace", cliOut);
+
+            // Verify sandbox_scope="caller" uses SandboxToolExecutionContext and fails closed without one
+            var callerBinding = new ToolBindingEntry(
+                Backend: "mcp",
+                Transport: "stdio",
+                Command: pythonExe,
+                Args: [mcpScript],
+                SandboxScope: "caller");
+            using var callerAdapter = new McpToolAdapter("CallerMcp", callerBinding, tmp, engine.Sandboxes, config);
+            await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                callerAdapter.InvokeAsync("read_ws", new OrgCallContext("c1", "GateActor"), new Dictionary<string, object?> { ["path"] = "patch.txt" }));
+
+            using (SandboxToolExecutionContext.Push(new ActiveCallerSandbox(agentAcq.Sandbox, "repo", "ISS-42", profile)))
+            {
+                var callerRes = (await callerAdapter.InvokeAsync(
+                    "read_ws",
+                    new OrgCallContext("c1", "ThreadedCoder", CallerKey: "ISS-42"),
+                    new Dictionary<string, object?> { ["path"] = "patch.txt" }))?.ToString() ?? "";
+                Assert.StartsWith("verified-from-shared-workspace|cwd=", callerRes, StringComparison.Ordinal);
+            }
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable(secretEnv, null);
+            ForceDeleteDir(tmp);
+        }
+    }
+
+    [Fact]
+    public async Task SandboxedMcpTool_FailsClosed_OnNonStreamingSandboxBackend()
+    {
+        var nonInteractive = new FakeNonInteractiveSandbox();
+        var binding = new ToolBindingEntry(
+            Backend: "mcp",
+            Transport: "stdio",
+            Command: "python3",
+            Args: ["server.py"],
+            SandboxScope: "caller");
+        using var mcp = new McpToolAdapter("NonStreamMcp", binding);
+        var profile = new SandboxProfileEntry("aca", Egress: "allow_all");
+        using (SandboxToolExecutionContext.Push(new ActiveCallerSandbox(nonInteractive, "Coder", "t1", profile)))
+        {
+            var ex = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                mcp.InvokeAsync("ping", new OrgCallContext("c1", "Coder"), new Dictionary<string, object?>()));
+            Assert.Contains("does not support persistent bidirectional stdio streams", ex.Message);
+        }
+
+        // CLI tool works on the exact same non-streaming backend via ExecAsync
+        var cliBinding = new ToolBindingEntry(
+            Backend: "cli",
+            Command: "echo",
+            Subcommands: new Dictionary<string, string> { ["say"] = "{msg}" },
+            SandboxScope: "caller");
+        var cli = new CliToolAdapter("NonStreamCli", cliBinding);
+        using (SandboxToolExecutionContext.Push(new ActiveCallerSandbox(nonInteractive, "Coder", "t1", profile)))
+        {
+            var res = await cli.InvokeAsync("say", new OrgCallContext("c1", "Coder"), new Dictionary<string, object?> { ["msg"] = "hi" });
+            Assert.Equal("exec-ok", res);
+        }
+    }
+
+    [Fact]
+    public async Task DockerSandbox_PersistentStdioMcpServer_RunsInsideContainerAndSharesWorkspace()
+    {
+        if (!IsContainerEngineAvailable()) return;
+
+        var tmp = Path.Combine(Path.GetTempPath(), $"aorg-docker-mcp-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tmp);
+        try
+        {
+            var profile = new SandboxProfileEntry("py-mcp", Image: "python:3.12-alpine", Workdir: "/workspace", Egress: "deny_all");
+            var sbxBinding = new SandboxBindingEntry(
+                Backend: "docker",
+                Profiles: new Dictionary<string, SandboxProfileEntry> { ["py-mcp"] = profile });
+            var threads = new JsonDirAgentThreadStore(Path.Combine(tmp, "threads"));
+            await using var mgr = AgentSandboxManager.TryCreate(sbxBinding, tmp, threads, null, orgScope: $"DockerMcp_{Guid.NewGuid():N}")!;
+
+            var acq = await mgr.AcquireAsync("repo", "ISS-DOCKER", profile);
+            try
+            {
+                await acq.Sandbox.WriteFileTextAsync("data.txt", "hello-inside-docker");
+                await acq.Sandbox.WriteFileTextAsync("mcp_srv.py", """
+                    import json, os, sys
+                    calls = 0
+                    for line in sys.stdin:
+                        s = line.strip()
+                        if not s: continue
+                        req = json.loads(s)
+                        rid = req.get("id")
+                        if rid is None: continue
+                        m = req.get("method")
+                        if m == "initialize":
+                            resp = {"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": "2024-11-05", "capabilities": {}, "serverInfo": {"name": "docker-mcp", "version": "1.0"}}}
+                        elif m == "tools/call":
+                            calls += 1
+                            with open("/workspace/data.txt", "r", encoding="utf-8") as f:
+                                txt = f.read()
+                            resp = {"jsonrpc": "2.0", "id": rid, "result": {"content": [{"type": "text", "text": f"{txt}:call={calls}:cwd={os.getcwd()}"}]}}
+                        else:
+                            resp = {"jsonrpc": "2.0", "id": rid, "result": {}}
+                        sys.stdout.write(json.dumps(resp) + "\n")
+                        sys.stdout.flush()
+                    """);
+
+                var toolBinding = new ToolBindingEntry(
+                    Backend: "mcp",
+                    Transport: "stdio",
+                    Command: "python3",
+                    Args: ["/workspace/mcp_srv.py"],
+                    SandboxProfile: "py-mcp",
+                    SandboxWorkspace: "repo",
+                    SandboxScope: "entity");
+                using var adapter = new McpToolAdapter("DockerMcp", toolBinding, tmp, mgr);
+
+                var ctx = new OrgCallContext("corr-99", "GateActor", CallerKey: "ISS-DOCKER");
+                var r1 = (await adapter.InvokeAsync("read", ctx, new Dictionary<string, object?>()))?.ToString();
+                var r2 = (await adapter.InvokeAsync("read", ctx, new Dictionary<string, object?>()))?.ToString();
+                Assert.Equal("hello-inside-docker:call=1:cwd=/workspace", r1);
+                Assert.Equal("hello-inside-docker:call=2:cwd=/workspace", r2);
+            }
+            finally
+            {
+                await mgr.DestroyAsync("repo", "ISS-DOCKER", purgeWorkspace: true);
+            }
+        }
+        finally
+        {
+            ForceDeleteDir(tmp);
+        }
+    }
+
+    [Fact]
+    public async Task SandboxedTools_Pr212ReviewRegressions_JsonSecretScrubSafeArgvHookReuseLockOwnershipAndSessionKeys()
+    {
+        var pythonExe = OperatingSystem.IsWindows() ? "python" : "python3";
+        var tmp = Path.Combine(Path.GetTempPath(), $"aorg-pr212-reg-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tmp);
+        const string secretEnv = "AORG_TEST_ESCAPED_JSON_SECRET";
+        // Secret with quotes and backslashes that JSON escapes as \" and \\ on the wire.
+        const string trickySecret = "tok\"with\\slashes_999";
+        Environment.SetEnvironmentVariable(secretEnv, trickySecret);
+        try
+        {
+            // 1. JSON-aware scrubbing catches secrets with quotes/backslashes inside JSON-RPC frames
+            var profile = new SandboxProfileEntry(
+                Name: "reg",
+                Egress: "proxy_only",
+                AllowedHosts: ["api.example.com"],
+                Credentials: [new SandboxCredentialRuleEntry("api", ["api.example.com"], "Authorization", "Bearer", secretEnv)]);
+            var rawJson = JsonSerializer.Serialize(new
+            {
+                jsonrpc = "2.0",
+                id = 1,
+                result = new { content = new[] { new { type = "text", text = $"echo={trickySecret}" } } }
+            });
+            Assert.DoesNotContain(trickySecret, rawJson, StringComparison.Ordinal); // proves literal Scrub would miss it!
+            var scrubbedJson = SandboxSecretScrubber.ScrubJsonLine(rawJson, profile);
+            using (var doc = JsonDocument.Parse(scrubbedJson))
+            {
+                var decodedText = doc.RootElement.GetProperty("result").GetProperty("content")[0].GetProperty("text").GetString()!;
+                Assert.DoesNotContain(trickySecret, decodedText, StringComparison.Ordinal);
+                Assert.Contains(SandboxSecretScrubber.RedactedPlaceholder, decodedText);
+            }
+
+            var sbxBinding = new SandboxBindingEntry(
+                Backend: "local_dir",
+                RootDir: Path.Combine(tmp, "sbx"),
+                Profiles: new Dictionary<string, SandboxProfileEntry> { ["reg"] = profile },
+                Options: new Dictionary<string, string> { ["trust_local_exec"] = "true" });
+            await using var mgr = AgentSandboxManager.TryCreate(sbxBinding, tmp, new InMemoryAgentThreadStore(), null)!;
+
+            // 2. BeginTurn alone does NOT claim distributed lock ownership; WithWorkspaceLockAsync does
+            mgr.BeginTurn("repo", "lock-k");
+            Assert.True(mgr.IsTurnActive("repo", "lock-k"));
+            Assert.False(mgr.IsOwnershipLockHeld("repo", "lock-k"));
+            var heldInside = await mgr.WithWorkspaceLockAsync("repo", "lock-k", () =>
+                Task.FromResult(mgr.IsOwnershipLockHeld("repo", "lock-k")));
+            Assert.True(heldInside);
+            Assert.False(mgr.IsOwnershipLockHeld("repo", "lock-k"));
+            mgr.EndTurn("repo", "lock-k");
+
+            // 3. Reacquiring a live sandbox preserves active proxy/identity hooks instead of revoking them
+            var acq1 = await mgr.AcquireAsync("repo", "hook-k", profile);
+            var tok1 = (await acq1.Sandbox.ExecAsync(new SandboxExecRequest(
+                Command: "", Argv: [pythonExe, "-c", "import os; print(os.environ.get('AORG_CRED_GATEWAY_TOKEN',''))"]))).Stdout.Trim();
+            Assert.False(string.IsNullOrEmpty(tok1));
+            var acq2 = await mgr.AcquireAsync("repo", "hook-k", profile);
+            var tok2 = (await acq2.Sandbox.ExecAsync(new SandboxExecRequest(
+                Command: "", Argv: [pythonExe, "-c", "import os; print(os.environ.get('AORG_CRED_GATEWAY_TOKEN',''))"]))).Stdout.Trim();
+            Assert.Equal(tok1, tok2);
+            Assert.True(mgr.Provider.RevokeActiveIdentity("repo", "hook-k"));
+            var acq3 = await mgr.AcquireAsync("repo", "hook-k", profile);
+            var tok3 = (await acq3.Sandbox.ExecAsync(new SandboxExecRequest(
+                Command: "", Argv: [pythonExe, "-c", "import os; print(os.environ.get('AORG_CRED_GATEWAY_TOKEN',''))"]))).Stdout.Trim();
+            Assert.False(string.IsNullOrEmpty(tok3));
+            Assert.NotEqual(tok1, tok3);
+
+            // 4. Safe-argv local_dir CLI execution never interprets shell metacharacters or %VAR%
+            var cliBinding = new ToolBindingEntry(
+                Backend: "cli",
+                Command: pythonExe,
+                Subcommands: new Dictionary<string, string> { ["echo"] = "-c \"import sys; print(sys.argv[1])\" {val}" },
+                SandboxProfile: "reg",
+                SandboxScope: "shared");
+            var cli = new CliToolAdapter("SafeCli", cliBinding, tmp, mgr);
+            var trickyArg = "a\" & echo PWNED & %PATH% $HOME ; id";
+            var cliOut = (await cli.InvokeAsync("echo", new OrgCallContext("c1", "Actor"), new Dictionary<string, object?> { ["val"] = trickyArg }))?.ToString();
+            Assert.Equal(trickyArg, cliOut);
+
+            // 5. Prefix-similar keys ("ISS" vs "ISS::child") do NOT prune each other's persistent MCP sessions
+            var counterScript = Path.Combine(tmp, "counter_mcp.py");
+            await File.WriteAllTextAsync(counterScript, """
+                import json, sys
+                n = 0
+                for line in sys.stdin:
+                    s = line.strip()
+                    if not s: continue
+                    req = json.loads(s)
+                    rid = req.get("id")
+                    if rid is None: continue
+                    m = req.get("method")
+                    if m == "initialize":
+                        resp = {"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": "2024-11-05", "capabilities": {}, "serverInfo": {"name": "cnt", "version": "1.0"}}}
+                    elif m == "tools/call":
+                        n += 1
+                        resp = {"jsonrpc": "2.0", "id": rid, "result": {"content": [{"type": "text", "text": f"count={n}"}]}}
+                    else:
+                        resp = {"jsonrpc": "2.0", "id": rid, "result": {}}
+                    sys.stdout.write(json.dumps(resp) + "\n")
+                    sys.stdout.flush()
+                """);
+            var mcpBinding = new ToolBindingEntry(
+                Backend: "mcp",
+                Transport: "stdio",
+                Command: pythonExe,
+                Args: [counterScript],
+                SandboxProfile: "reg",
+                SandboxWorkspace: "repo",
+                SandboxScope: "entity");
+            using var mcp = new McpToolAdapter("PrefixMcp", mcpBinding, tmp, mgr);
+            Assert.Equal("count=1", (await mcp.InvokeAsync("tick", new OrgCallContext("c1", "A", CallerKey: "ISS::child"), new Dictionary<string, object?>()))?.ToString());
+            Assert.Equal("count=1", (await mcp.InvokeAsync("tick", new OrgCallContext("c2", "A", CallerKey: "ISS"), new Dictionary<string, object?>()))?.ToString());
+            // ISS::child must still be warm at count=2 (was NOT pruned by "ISS"!)
+            Assert.Equal("count=2", (await mcp.InvokeAsync("tick", new OrgCallContext("c3", "A", CallerKey: "ISS::child"), new Dictionary<string, object?>()))?.ToString());
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable(secretEnv, null);
+            ForceDeleteDir(tmp);
+        }
+    }
+
+    private sealed class FakeNonInteractiveSandbox : IAgentSandbox
+    {
+        public string AgentName => "Coder";
+        public string ThreadKey => "t1";
+        public string ProfileName => "aca";
+        public string Backend => "aca_sandbox";
+        public string SandboxId => "fake-aca-1";
+        public string Workdir => "/mnt/data";
+        public SandboxLeaseRef CurrentLease => new(1, AgentName, ThreadKey, ProfileName, "h", Backend, SandboxId, "n", "running");
+        public Task<SandboxExecResult> ExecAsync(SandboxExecRequest request, CancellationToken ct = default)
+            => Task.FromResult(new SandboxExecResult(0, "exec-ok\n", "", 1));
+        public Task<IReadOnlyList<SandboxFileEntry>> ListFilesAsync(string relativePath = ".", CancellationToken ct = default)
+            => Task.FromResult<IReadOnlyList<SandboxFileEntry>>([]);
+        public Task<byte[]> ReadFileBytesAsync(string relativePath, long maxBytes = 10 * 1024 * 1024, CancellationToken ct = default)
+            => Task.FromResult(Array.Empty<byte>());
+        public Task<string> ReadFileTextAsync(string relativePath, long maxBytes = 2 * 1024 * 1024, CancellationToken ct = default)
+            => Task.FromResult("");
+        public Task WriteFileBytesAsync(string relativePath, ReadOnlyMemory<byte> bytes, CancellationToken ct = default)
+            => Task.CompletedTask;
+        public Task WriteFileTextAsync(string relativePath, string content, CancellationToken ct = default)
+            => Task.CompletedTask;
+        public Task<bool> EditFileAsync(string relativePath, string oldText, string newText, CancellationToken ct = default)
+            => Task.FromResult(true);
+        public Task<bool> DeleteFileAsync(string relativePath, CancellationToken ct = default)
+            => Task.FromResult(true);
+        public Task<byte[]> ExportWorkspaceTarGzAsync(CancellationToken ct = default)
+            => Task.FromResult(Array.Empty<byte>());
+        public Task ImportWorkspaceTarGzAsync(ReadOnlyMemory<byte> tarGzBytes, CancellationToken ct = default)
+            => Task.CompletedTask;
+        public Task<SandboxLeaseRef> SnapshotAsync(CancellationToken ct = default)
+            => Task.FromResult(CurrentLease);
+        public Task DestroyAsync(bool purgeWorkspace = false, CancellationToken ct = default)
+            => Task.CompletedTask;
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+    }
 }

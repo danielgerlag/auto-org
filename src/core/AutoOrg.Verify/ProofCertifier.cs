@@ -35,15 +35,16 @@ public static class ProofCertifier
 
     public static ProofCertificationResult Certify(OrgSpec spec, string backend = "bfs", string? emitDir = null,
         Action<string>? progress = null, InductionOptions? inductionOptions = null, bool failOnVacuity = false,
-        Action<VerifyDecl, VerificationReport>? onModel = null, Func<VerifyDecl, DomainRefinement>? refineDomains = null)
+        Action<VerifyDecl, VerificationReport>? onModel = null, bool aletheEvidence = false,
+        Func<VerifyDecl, DomainRefinement>? refineDomains = null)
     {
         var applied = new Dictionary<string, DomainRefinement>(StringComparer.Ordinal);
-        return CertifyCore(spec, backend, emitDir, progress, inductionOptions, failOnVacuity, onModel, refineDomains, applied)
+        return CertifyCore(spec, backend, emitDir, progress, inductionOptions, failOnVacuity, onModel, aletheEvidence, refineDomains, applied)
             with { AppliedRefinements = applied };
     }
 
     private static ProofCertificationResult CertifyCore(OrgSpec spec, string backend, string? emitDir, Action<string>? progress,
-        InductionOptions? inductionOptions, bool failOnVacuity, Action<VerifyDecl, VerificationReport>? onModel,
+        InductionOptions? inductionOptions, bool failOnVacuity, Action<VerifyDecl, VerificationReport>? onModel, bool aletheEvidence,
         Func<VerifyDecl, DomainRefinement>? refineDomains, Dictionary<string, DomainRefinement> applied)
     {
         backend = backend.ToLowerInvariant();
@@ -194,6 +195,7 @@ public static class ProofCertifier
         }
 
         ProofEngineRun? inductionRun = null;
+        ProofEvidence? evidence = null;
         if (backend == "induction" || spec.Assurance?.UnboundedSafety == true)
         {
             progress?.Invoke("Running unbounded inductive proofs...");
@@ -222,6 +224,17 @@ public static class ProofCertifier
             }
             if (failures.Count > 0) return new(null, failures) { FailedInduction = report };
             inductionRun = RecordInduction(report, properties);
+            if (report.SolverAvailable && (inductionOptions?.Solver ?? SmtSolverLocator.Locate(out _)) is { } solver)
+            {
+                progress?.Invoke("Recording checkable evidence for unbounded proofs...");
+                var notes = new List<string>();
+                evidence = InductionEvidence.Build(spec, report, solver, inductionOptions?.TimeoutMs ?? 30_000, aletheEvidence, notes);
+                inductionRun = inductionRun with
+                {
+                    Detail = inductionRun.Detail + $"; checkable evidence for {evidence?.Obligations.Count ?? 0} actor(s)" +
+                        (notes.Count > 0 ? $" ({string.Join("; ", notes)})" : "")
+                };
+            }
         }
 
         var engines = new List<ProofEngineRun>
@@ -278,7 +291,11 @@ public static class ProofCertifier
             Coverage: coverage,
             Properties: properties,
             Engines: engines,
-            IssuedAt: DateTimeOffset.UtcNow.ToString("O", CultureInfo.InvariantCulture));
+            IssuedAt: DateTimeOffset.UtcNow.ToString("O", CultureInfo.InvariantCulture))
+        {
+            Evidence = evidence,
+            Runtime = RuntimeBinding(spec)
+        };
         cert = cert with { Tier = ProofCertificate.ClassifyTier(cert.StrictFormalBlockers()) };
         MutationReport? mutations = null;
         if (spec.Assurance is { } assurance)
@@ -431,6 +448,47 @@ public static class ProofCertifier
 
     /// <summary>Adds on-load re-verification (<see cref="Reverify"/>) to a trust configuration.</summary>
     public static ProofTrustOptions WithReverification(this ProofTrustOptions trust) => trust with { Reverifier = Reverify };
+
+    /// <summary>
+    /// Checks a certificate's proof evidence against <paramref name="spec"/> with the locally configured SMT solver and,
+    /// for embedded Alethe proofs, Carcara when it is on PATH. Never consults BFS or the signer.
+    /// </summary>
+    public static IReadOnlyList<ProofEvidenceCheck> CheckEvidence(OrgSpec spec, ProofCertificate certificate)
+        => InductionEvidence.Check(spec, certificate, SmtSolverLocator.Locate(out _));
+
+    /// <summary>Adds the loader-side evidence checker (<see cref="CheckEvidence"/>) to a trust configuration.</summary>
+    public static ProofTrustOptions WithEvidenceChecking(this ProofTrustOptions trust) => trust with { EvidenceChecker = CheckEvidence };
+
+    /// <summary>Golden conformance vectors for every handler, with this build's kernel outputs; null if they cannot be generated.</summary>
+    public static ProofRuntimeBinding? RuntimeBinding(OrgSpec spec)
+    {
+        try
+        {
+            var suite = ConformanceExporter.GenerateForSpec(OrgBundle.Build(spec, ""));
+            var inputs = suite.Vectors.Select(v => KernelConformance.ToElement(new Dictionary<string, object?>
+            {
+                ["name"] = v.Name,
+                ["actorName"] = v.ActorName,
+                ["entityKey"] = v.EntityKey,
+                ["envelope"] = new Dictionary<string, object?>
+                {
+                    ["envelopeId"] = v.Envelope.EnvelopeId,
+                    ["correlationId"] = v.Envelope.CorrelationId,
+                    ["sender"] = v.Envelope.Sender,
+                    ["target"] = v.Envelope.Target,
+                    ["msgType"] = v.Envelope.MsgType,
+                    ["payload"] = v.Envelope.Payload.ToDictionary(kv => kv.Key, kv => kv.Value, StringComparer.Ordinal)
+                },
+                ["mockJudgeResult"] = v.MockJudgeResult
+            })).ToList();
+            return KernelConformance.Bind(spec, inputs);
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or ArgumentException or FormatException
+                                       or KeyNotFoundException or NotSupportedException or OrgBundleIntegrityException)
+        {
+            return null;
+        }
+    }
 
     /// <summary>Builds a bundle whose attestation carries <paramref name="certificate"/>, signed when a key is given.</summary>
     public static OrgBundle Seal(OrgSpec spec, string rawSource, ProofCertificate certificate, ECDsa? signingKey = null)

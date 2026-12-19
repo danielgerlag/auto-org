@@ -657,17 +657,26 @@ public static class ActorStateCodec
         }
         return Convert.ToHexString(SHA256.HashData(stream.ToArray())).ToLowerInvariant();
     }
+    private static string BatchId(string orgName, string actor, string key, string inputId)
+        => "batch_" + Digest("autoorg.batch.v1", orgName, actor, key, inputId);
+
+    private static string EffectDigest(string batchId, int index)
+        => Digest("autoorg.effect.v1", batchId, index.ToString(CultureInfo.InvariantCulture));
+
+    public static string EmitEnvelopeId(string orgName, string actor, string key, string inputId, int index)
+        => "emit_" + EffectDigest(BatchId(orgName, actor, key, inputId), index);
+
     public static ActorDeliveryBatch Materialize(string orgName, ActorDecl actor, string key, OrgEnvelope input,
         string lawSha256, IReadOnlyList<string> memoryGroups, ActorInstanceState state,
         IReadOnlyList<OutboxEffect> effects, IReadOnlyList<OrgEnvelope> replays, int hopCount = 0)
     {
-        var id = "batch_" + Digest("autoorg.batch.v1", orgName, actor.Name, key, input.EnvelopeId);
+        var id = BatchId(orgName, actor.Name, key, input.EnvelopeId);
         var rootId = input.RootEnvelopeId;
         var materialized = new ActorDeliveryEffect[effects.Count];
         for (int index = 0; index < effects.Count; index++)
         {
             var effect = effects[index];
-            var digest = Digest("autoorg.effect.v1", id, index.ToString(CultureInfo.InvariantCulture));
+            var digest = EffectDigest(id, index);
             OrgEnvelope? envelope = null;
             OutboxEffect clonedEffect = effect;
             switch (effect)

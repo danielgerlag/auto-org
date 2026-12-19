@@ -43,6 +43,105 @@ public static class SandboxSecretScrubber
         return scrubbed;
     }
 
+    /// <summary>
+    /// Scrubs secrets from a streaming line that may contain serialized JSON (such as JSON-RPC 2.0 MCP frames).
+    /// Decodes JSON string values before redacting so secrets containing escaped quotes, backslashes, or
+    /// <c>\uXXXX</c> sequences cannot bypass literal substring matching.
+    /// </summary>
+    public static string ScrubJsonLine(string line, SandboxProfileEntry? profile)
+    {
+        if (string.IsNullOrEmpty(line) || profile?.Credentials is not { Count: > 0 })
+            return line;
+
+        var secrets = CollectSecrets(profile.Credentials);
+        if (secrets.Count == 0)
+            return line;
+
+        var trimmed = line.TrimStart();
+        if (trimmed.StartsWith('{') || trimmed.StartsWith('['))
+        {
+            try
+            {
+                var node = System.Text.Json.Nodes.JsonNode.Parse(line);
+                if (node is not null)
+                {
+                    bool changed = ScrubJsonNode(node, secrets);
+                    if (changed)
+                        return node.ToJsonString();
+                    return line;
+                }
+            }
+            catch (JsonException)
+            {
+                // Fall back to plain-text scrubbing for non-JSON lines.
+            }
+        }
+
+        return ScrubWithSecrets(line, secrets);
+    }
+
+    private static string ScrubWithSecrets(string text, List<string> secrets)
+    {
+        var scrubbed = text;
+        foreach (var secret in secrets)
+            scrubbed = scrubbed.Replace(secret, RedactedPlaceholder, StringComparison.Ordinal);
+        return scrubbed;
+    }
+
+    private static bool ScrubJsonNode(System.Text.Json.Nodes.JsonNode node, List<string> secrets)
+    {
+        bool changed = false;
+        if (node is System.Text.Json.Nodes.JsonObject obj)
+        {
+            var keys = obj.Select(kv => kv.Key).ToList();
+            foreach (var key in keys)
+            {
+                var child = obj[key];
+                var scrubbedKey = ScrubWithSecrets(key, secrets);
+                if (!string.Equals(scrubbedKey, key, StringComparison.Ordinal))
+                {
+                    obj.Remove(key);
+                    obj[scrubbedKey] = child;
+                    changed = true;
+                }
+                if (child is System.Text.Json.Nodes.JsonValue val && val.TryGetValue<string>(out var s))
+                {
+                    var scrubbedVal = ScrubWithSecrets(s, secrets);
+                    if (!string.Equals(scrubbedVal, s, StringComparison.Ordinal))
+                    {
+                        obj[scrubbedKey] = scrubbedVal;
+                        changed = true;
+                    }
+                }
+                else if (child is not null && ScrubJsonNode(child, secrets))
+                {
+                    changed = true;
+                }
+            }
+        }
+        else if (node is System.Text.Json.Nodes.JsonArray arr)
+        {
+            for (int i = 0; i < arr.Count; i++)
+            {
+                var child = arr[i];
+                if (child is System.Text.Json.Nodes.JsonValue val && val.TryGetValue<string>(out var s))
+                {
+                    var scrubbedVal = ScrubWithSecrets(s, secrets);
+                    if (!string.Equals(scrubbedVal, s, StringComparison.Ordinal))
+                    {
+                        arr[i] = scrubbedVal;
+                        changed = true;
+                    }
+                }
+                else if (child is not null && ScrubJsonNode(child, secrets))
+                {
+                    changed = true;
+                }
+            }
+        }
+        return changed;
+    }
+
     public static SandboxExecResult ScrubExecResult(SandboxExecResult result, SandboxProfileEntry? profile)
     {
         if (profile?.Credentials is not { Count: > 0 })

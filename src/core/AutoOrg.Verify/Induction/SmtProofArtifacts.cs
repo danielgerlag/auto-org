@@ -17,11 +17,20 @@ public sealed class SmtProofArtifacts
 
     internal void Add(string kind, IEnumerable<string> subjects, string site, SmtScript script,
         IEnumerable<string> hypotheses, string violation)
+        => _problems.Add(new(kind, subjects.ToArray(), site, Premises(script, hypotheses), violation));
+
+    internal static string Premises(SmtScript script, IEnumerable<string> hypotheses)
     {
         var premises = new StringBuilder(script.Snapshot());
         foreach (var term in hypotheses) premises.Append($"(assert {term})\n");
-        _problems.Add(new(kind, subjects.ToArray(), site, premises.ToString().ReplaceLineEndings("\n"), violation));
+        return premises.ToString().ReplaceLineEndings("\n");
     }
+
+    /// <summary>The standalone query file: the premises, plus the violation for an <c>unsat</c> obligation.</summary>
+    internal static byte[] QueryBytes(string premises, string? violation)
+        => Encoding.UTF8.GetBytes($"(set-logic ALL)\n{Body(premises, violation)}(check-sat)\n");
+
+    internal static string Body(string premises, string? violation) => premises + (violation is null ? "" : $"(assert {violation})\n");
 
     public static InductionReport Export(OrgSpec spec, string directory, int timeoutMs, bool alethe = false,
         int bmcDepth = 3, bool satWitness = false)
@@ -82,8 +91,9 @@ public sealed class SmtProofArtifacts
             {
                 var stem = $"{queries.Count:D4}-{expected}";
                 var file = stem + ".smt2";
-                var body = problem.Premises + (expected == "sat" ? "" : $"(assert {problem.Violation})\n");
-                var smt = Encoding.UTF8.GetBytes($"(set-logic ALL)\n{body}(check-sat)\n");
+                var violation = expected == "sat" ? null : problem.Violation;
+                var body = Body(problem.Premises, violation);
+                var smt = QueryBytes(problem.Premises, violation);
                 var hash = Hash(smt);
                 WriteOrCompare(file, smt);
                 replay.Replay(body, expected, file);

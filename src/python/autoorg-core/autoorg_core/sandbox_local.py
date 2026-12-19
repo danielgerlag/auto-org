@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
+import queue
 import shutil
 import stat
 import subprocess
@@ -102,6 +103,84 @@ def list_directory_entries(
     return entries
 
 
+class _LocalSandboxProcess:
+    def __init__(self, proc: subprocess.Popen[str]) -> None:
+        self._proc = proc
+        self._lines: queue.Queue[str | None] = queue.Queue()
+        self._outgoing: queue.Queue[tuple[str, threading.Event, list[BaseException]] | None] = queue.Queue()
+        self._closed = False
+        self._reader = threading.Thread(target=self._pump_stdout, daemon=True)
+        self._writer = threading.Thread(target=self._pump_stdin, daemon=True)
+        self._reader.start()
+        self._writer.start()
+
+    def _pump_stdout(self) -> None:
+        try:
+            assert self._proc.stdout is not None
+            for line in self._proc.stdout:
+                self._lines.put(line.rstrip("\r\n"))
+        except Exception:
+            pass
+        finally:
+            self._lines.put(None)
+
+    def _pump_stdin(self) -> None:
+        try:
+            while True:
+                item = self._outgoing.get()
+                if item is None:
+                    break
+                payload, done, err_box = item
+                try:
+                    if self._closed or self._proc.stdin is None:
+                        raise RuntimeError("Local sandbox process has already exited.")
+                    self._proc.stdin.write(payload)
+                    self._proc.stdin.flush()
+                except BaseException as exc:  # noqa: BLE001
+                    err_box.append(exc)
+                finally:
+                    done.set()
+        except Exception:
+            pass
+
+    @property
+    def has_exited(self) -> bool:
+        return self._closed or self._proc.poll() is not None
+
+    def write_line(self, line: str, timeout_sec: float | None = None) -> None:
+        if self.has_exited or self._proc.stdin is None:
+            raise RuntimeError("Local sandbox process has already exited.")
+        done = threading.Event()
+        err_box: list[BaseException] = []
+        self._outgoing.put((line + "\n", done, err_box))
+        if not done.wait(timeout=timeout_sec):
+            self.kill()
+            raise TimeoutError(f"Timed out writing to local sandbox process stdin after {timeout_sec}s.")
+        if err_box:
+            raise err_box[0]
+
+    def read_line(self, timeout_sec: float | None = None) -> str | None:
+        try:
+            return self._lines.get(timeout=timeout_sec)
+        except queue.Empty as exc:
+            raise TimeoutError(f"Timed out waiting for local sandbox process output after {timeout_sec}s.") from exc
+
+    def kill(self) -> None:
+        self._closed = True
+        self._outgoing.put(None)
+        try:
+            self._proc.terminate()
+            self._proc.wait(timeout=3)
+        except Exception:
+            try:
+                self._proc.kill()
+            except Exception:
+                pass
+
+    def close(self) -> None:
+        self.kill()
+
+
 class LocalDirSandbox:
     def __init__(
         self,
@@ -163,6 +242,7 @@ class LocalDirSandbox:
         working_directory: str | None = None,
         timeout_sec: int = 60,
         extra_env: dict[str, str] | None = None,
+        argv: list[str] | None = None,
     ) -> SandboxExecResult:
         egress = str(self._profile.get("egress", "deny_all")).strip().lower()
         if not self._provider._trust_local_exec and egress != "allow_all":
@@ -180,7 +260,7 @@ class LocalDirSandbox:
         if not wd.is_dir():
             raise SandboxError("NOT_FOUND", f"Working directory '{working_directory}' not found.")
         res = self._provider._run_local_command(
-            command, self._workspace_dir, wd, self._profile, timeout_sec, extra_env=extra_env, hooks=self._hooks
+            command, self._workspace_dir, wd, self._profile, timeout_sec, extra_env=extra_env, hooks=self._hooks, argv=argv
         )
         self._provider._record_audit(
             "exec",
@@ -191,6 +271,71 @@ class LocalDirSandbox:
         )
         self._touch()
         return res
+
+    def start_process(
+        self,
+        command: str,
+        args: list[str] | None = None,
+        *,
+        working_directory: str | None = None,
+        extra_env: dict[str, str] | None = None,
+    ) -> _LocalSandboxProcess:
+        egress = str(self._profile.get("egress", "deny_all")).strip().lower()
+        if not self._provider._trust_local_exec and egress != "allow_all":
+            raise SandboxError(
+                "PROVIDER_ERROR",
+                f"local_dir cannot enforce OS/network isolation for child processes under egress='{egress}'. "
+                "Use backend='docker' (or k8s_agent_sandbox) for isolated process execution, "
+                "or set [sandboxes].trust_local_exec = true for trusted local development.",
+            )
+        wd = (
+            resolve_jailed_path(self._workspace_dir, working_directory, self._virtual_workdir())
+            if working_directory
+            else self._workspace_dir
+        )
+        if not wd.is_dir():
+            raise SandboxError("NOT_FOUND", f"Working directory '{working_directory}' not found.")
+
+        env = os.environ.copy()
+        for cred in self._profile.get("credentials") or []:
+            if isinstance(cred, dict) and cred.get("secret_env"):
+                env.pop(str(cred["secret_env"]), None)
+        if bool(self._profile.get("persist_user_toolchains", True)):
+            tc = build_workspace_toolchain_env(str(self._workspace_dir), is_windows=(os.name == "nt"))
+            for k, v in tc.items():
+                if k == "AORG_TOOLS_PATH_PREFIX":
+                    cur = env.get("PATH", "")
+                    env["PATH"] = f"{v}{os.pathsep}{cur}" if cur else v
+                else:
+                    env[k] = v
+        for k, v in (self._profile.get("env") or {}).items():
+            env[str(k)] = str(v)
+        if self._hooks is not None:
+            env.update(self._hooks.host_env)
+        for k, v in (extra_env or {}).items():
+            env[str(k)] = str(v)
+        for cred in self._profile.get("credentials") or []:
+            if isinstance(cred, dict) and cred.get("secret_env"):
+                env.pop(str(cred["secret_env"]), None)
+
+        argv = [str(command)] + [str(a) for a in (args or [])]
+        try:
+            proc = subprocess.Popen(
+                argv,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                encoding="utf-8",
+                cwd=str(wd),
+                env=env,
+            )
+        except OSError as exc:
+            raise SandboxError("PROVIDER_ERROR", f"Failed to start local sandbox process '{command}': {exc}") from exc
+
+        self._provider._record_audit("exec", self.agent_name, self.thread_key, f"local stdio process started: {command[:120]}")
+        self._touch()
+        return _LocalSandboxProcess(proc)
 
     def list_files(self, relative_path: str = ".") -> list[SandboxFileEntry]:
         return list_directory_entries(self._workspace_dir, relative_path, self._virtual_workdir(), self._readonly)
@@ -406,7 +551,22 @@ class LocalDirSandboxProvider:
                     raise SandboxError("PROVIDER_ERROR", f"setup_script failed (exit={res.exit_code}): {res.stderr}")
                 setup_marker.write_text(now, encoding="utf-8")
 
-        hooks = self._attach_hooks(profile_cfg, agent_name, thread_key) if self._attach_hooks else None
+        hooks: SandboxRuntimeHooks | None = None
+        hooks_minted = False
+        with self._lock:
+            existing_active = self._active.get((agent_name, thread_key))
+        if (
+            not created
+            and not hydrated
+            and existing_active is not None
+            and existing_active._hooks is not None
+            and existing_active.current_lease.profile_hash == profile_hash
+            and existing_active.sandbox_id == sandbox_id
+        ):
+            hooks = existing_active._hooks
+        elif self._attach_hooks:
+            hooks = self._attach_hooks(profile_cfg, agent_name, thread_key)
+            hooks_minted = hooks is not None
         try:
             lease = SandboxLeaseRef(
                 agent_name=agent_name,
@@ -429,7 +589,7 @@ class LocalDirSandboxProvider:
             sbx = LocalDirSandbox(self, profile_cfg, workspace_dir, meta_dir, ro_set, lease, hooks)
             with self._lock:
                 prev = self._active.get((agent_name, thread_key))
-                if prev is not None:
+                if prev is not None and prev._hooks is not hooks:
                     prev.revoke_hooks()
                 self._active[(agent_name, thread_key)] = sbx
             self._record_audit(
@@ -441,7 +601,7 @@ class LocalDirSandboxProvider:
             )
             return sbx, lease, created, hydrated
         except Exception:
-            if hooks is not None:
+            if hooks_minted and hooks is not None:
                 try:
                     hooks.revoke()
                 except Exception:
@@ -529,6 +689,7 @@ class LocalDirSandboxProvider:
         timeout_sec: int = 60,
         extra_env: dict[str, str] | None = None,
         hooks: SandboxRuntimeHooks | None = None,
+        argv: list[str] | None = None,
     ) -> SandboxExecResult:
         env = dict(os.environ)
         for cred in profile_cfg.get("credentials") or []:
@@ -555,27 +716,33 @@ class LocalDirSandboxProvider:
             if isinstance(cred, dict) and cred.get("secret_env"):
                 env.pop(str(cred["secret_env"]), None)
 
-        if os.name == "nt":
+        direct_argv = bool(argv)
+        if direct_argv:
+            exec_argv = [str(a) for a in (argv or [])]
+            shell_path = exec_argv[0]
+        elif os.name == "nt":
             shell_path = "cmd.exe"
-            argv = [shell_path, "/c", command]
+            exec_argv = [shell_path, "/c", command]
         else:
             shell_path = self._posix_shell
             if not os.path.isfile(shell_path):
                 raise SandboxError("PROVIDER_ERROR", self._missing_shell_message(shell_path))
-            argv = [shell_path, "-c", command]
+            exec_argv = [shell_path, "-c", command]
         t0 = time.monotonic()
         try:
             cp = subprocess.run(
-                argv,
+                exec_argv,
                 cwd=str(working_dir),
                 env=env,
                 capture_output=True,
                 text=True,
                 timeout=max(1, min(int(timeout_sec), 600)),
+                shell=False,
             )
             return SandboxExecResult(cp.returncode, cp.stdout, cp.stderr, int((time.monotonic() - t0) * 1000), False)
         except FileNotFoundError as exc:
-            raise SandboxError("PROVIDER_ERROR", self._missing_shell_message(shell_path)) from exc
+            msg = f"Failed to start local sandbox command '{shell_path}': {exc}" if direct_argv else self._missing_shell_message(shell_path)
+            raise SandboxError("PROVIDER_ERROR", msg) from exc
         except subprocess.TimeoutExpired:
             return SandboxExecResult(-1, "", f"Command timed out after {timeout_sec}s.", int((time.monotonic() - t0) * 1000), True)
 

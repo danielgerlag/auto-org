@@ -177,7 +177,8 @@ def verify(report_dir: Path, only: str, with_cosmos: bool = False) -> None:
                 "--filter", "FullyQualifiedName~PersistenceProviderContractTests"
                 "|FullyQualifiedName~PostgresBackpressureAndHttpErrorTests.PostgresAcceptedCascade"
                 # The pre-existing Cosmos actor contract uses typed queries the vnext emulator cannot serve to this SDK.
-                + ("|FullyQualifiedName~CosmosProviderContractTests.CosmosInbox" if with_cosmos else ""),
+                + ("|FullyQualifiedName~CosmosProviderContractTests.CosmosInbox"
+                   "|FullyQualifiedName~CosmosProviderContractTests.CosmosReminders" if with_cosmos else ""),
                 "--logger", "trx;LogFileName=dotnet-persistence.trx",
                 "--results-directory", str(report_dir), "--verbosity", "quiet", "--nologo",
             ], env=env, timeout=1200)

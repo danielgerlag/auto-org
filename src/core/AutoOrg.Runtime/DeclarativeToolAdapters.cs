@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Net.Http.Headers;
 using System.Text;
@@ -5,6 +6,75 @@ using System.Text.Json;
 using AutoOrg.Core;
 
 namespace AutoOrg.Runtime;
+
+public interface ISandboxAwareToolAdapter : IOrgToolAdapter
+{
+    void AttachSandboxManager(AgentSandboxManager sandboxes, OrgRuntimeConfig config);
+}
+
+internal static class ToolSandboxResolver
+{
+    public readonly record struct AcquiredToolSandbox(
+        IAgentSandbox Sandbox,
+        string Owner,
+        string Key);
+
+    public static async Task<T> ExecuteWithSandboxAsync<T>(
+        string toolName,
+        ToolBindingEntry binding,
+        OrgCallContext ctx,
+        AgentSandboxManager? sandboxes,
+        OrgRuntimeConfig? config,
+        Func<AcquiredToolSandbox, Task<T>> action,
+        CancellationToken ct)
+    {
+        var scope = binding.EffectiveSandboxScope ?? "shared";
+        if (scope == "caller")
+        {
+            var active = SandboxToolExecutionContext.Current
+                ?? throw new InvalidOperationException(
+                    $"Tool '{toolName}' is configured with sandbox_scope='caller' and requires an active calling agent sandbox (caller='{ctx.CallerPrincipal}').");
+            return await action(new AcquiredToolSandbox(active.Sandbox, active.OwnerName, active.LeaseKey)).ConfigureAwait(false);
+        }
+
+        if (sandboxes is null)
+            throw new InvalidOperationException(
+                $"Tool '{toolName}' requires sandbox execution, but no AgentSandboxManager is configured on this runtime.");
+
+        var profile = config?.ResolveToolSandboxProfile(binding)
+            ?? (!string.IsNullOrWhiteSpace(binding.SandboxProfile) ? sandboxes.TryGetProfile(binding.SandboxProfile!) : null)
+            ?? throw new InvalidOperationException(
+                $"Tool '{toolName}' could not resolve sandbox_profile '{binding.SandboxProfile ?? "(inherited)"}' under [sandboxes.profiles.*].");
+
+        var owner = !string.IsNullOrWhiteSpace(binding.SandboxWorkspace)
+            ? binding.SandboxWorkspace!.Trim()
+            : $"__tool__:{toolName}";
+
+        var key = scope switch
+        {
+            "shared" => "default",
+            "correlation" => !string.IsNullOrWhiteSpace(ctx.CorrelationId) ? ctx.CorrelationId : "default",
+            "entity" => !string.IsNullOrWhiteSpace(ctx.CallerKey)
+                ? ctx.CallerKey!
+                : (!string.IsNullOrWhiteSpace(ctx.CorrelationId) ? ctx.CorrelationId : "default"),
+            _ => throw new InvalidOperationException($"Unsupported sandbox_scope '{scope}' on tool '{toolName}'.")
+        };
+
+        return await sandboxes.WithWorkspaceLockAsync(owner, key, async () =>
+        {
+            sandboxes.BeginTurn(owner, key);
+            try
+            {
+                var acq = await sandboxes.AcquireAsync(owner, key, profile, ct).ConfigureAwait(false);
+                return await action(new AcquiredToolSandbox(acq.Sandbox, owner, key)).ConfigureAwait(false);
+            }
+            finally
+            {
+                await sandboxes.EndTurnAsync(owner, key, CancellationToken.None).ConfigureAwait(false);
+            }
+        }, ct).ConfigureAwait(false);
+    }
+}
 
 public sealed record McpToolAnnotations(
     bool? ReadOnlyHint = null,
@@ -27,12 +97,22 @@ public sealed record McpServerCatalog(
 /// Generic declarative MCP (Model Context Protocol) tool adapter supporting stdio and Streamable HTTP JSON-RPC 2.0.
 /// Enforces `.aorg` capability jailing: only ops declared on the `.aorg` tool and mapped via `[tools.&lt;Name&gt;]` can be called.
 /// </summary>
-public sealed class McpToolAdapter(string toolName, ToolBindingEntry binding, string? baseDirectory = null)
-    : IOrgToolAdapter, IDisposable
+public sealed class McpToolAdapter(
+    string toolName,
+    ToolBindingEntry binding,
+    string? baseDirectory = null,
+    AgentSandboxManager? sandboxes = null,
+    OrgRuntimeConfig? config = null)
+    : ISandboxAwareToolAdapter, IDisposable
 {
     public string ToolName => toolName;
 
+    private readonly record struct SandboxSessionKey(string Owner, string Key, string SandboxId);
+
+    private AgentSandboxManager? _sandboxes = sandboxes;
+    private OrgRuntimeConfig? _config = config;
     private readonly SemaphoreSlim _gate = new(1, 1);
+    private readonly ConcurrentDictionary<SandboxSessionKey, SandboxMcpSession> _sandboxSessions = new();
     private Process? _proc;
     private StreamWriter? _stdin;
     private StreamReader? _stdout;
@@ -43,9 +123,42 @@ public sealed class McpToolAdapter(string toolName, ToolBindingEntry binding, st
     private int _nextId;
     private bool _initialized;
 
+    public void AttachSandboxManager(AgentSandboxManager manager, OrgRuntimeConfig runtimeConfig)
+    {
+        _sandboxes = manager;
+        _config = runtimeConfig;
+    }
+
+    private sealed class SandboxMcpSession : IAsyncDisposable
+    {
+        public SemaphoreSlim Gate { get; } = new(1, 1);
+        public ISandboxProcess? Process { get; set; }
+        public bool Initialized { get; set; }
+        public string? ServerName { get; set; }
+        public string? ServerVersion { get; set; }
+        public int NextId;
+
+        public async ValueTask DisposeAsync()
+        {
+            Initialized = false;
+            var p = Process;
+            Process = null;
+            if (p is not null)
+            {
+                try { await p.DisposeAsync().ConfigureAwait(false); } catch { }
+            }
+        }
+    }
+
     public async Task<McpServerCatalog> ListToolsAsync(CancellationToken ct = default)
     {
         var transport = (binding.Transport ?? (string.IsNullOrWhiteSpace(binding.Url) ? "stdio" : "http")).ToLowerInvariant();
+        if (binding.UsesSandbox)
+        {
+            if (transport != "stdio")
+                throw new InvalidOperationException($"MCP tool '{toolName}' only supports sandbox execution with transport='stdio' (got '{transport}').");
+            return await ListToolsSandboxedAsync(ct).ConfigureAwait(false);
+        }
         await _gate.WaitAsync(ct).ConfigureAwait(false);
         try
         {
@@ -154,6 +267,13 @@ public sealed class McpToolAdapter(string toolName, ToolBindingEntry binding, st
             : opName;
 
         var transport = (binding.Transport ?? (string.IsNullOrWhiteSpace(binding.Url) ? "stdio" : "http")).ToLowerInvariant();
+        if (binding.UsesSandbox)
+        {
+            if (transport != "stdio")
+                throw new InvalidOperationException($"MCP tool '{toolName}' only supports sandbox execution with transport='stdio' (got '{transport}').");
+            return await InvokeSandboxedStdioAsync(remoteName, ctx, args, ct).ConfigureAwait(false);
+        }
+
         await _gate.WaitAsync(ct).ConfigureAwait(false);
         try
         {
@@ -164,6 +284,256 @@ public sealed class McpToolAdapter(string toolName, ToolBindingEntry binding, st
         finally
         {
             _gate.Release();
+        }
+    }
+
+    private Task<McpServerCatalog> ListToolsSandboxedAsync(CancellationToken ct)
+    {
+        return ToolSandboxResolver.ExecuteWithSandboxAsync(
+            toolName, binding, new OrgCallContext("list_tools", toolName), _sandboxes, _config, async acquired =>
+        {
+            if (acquired.Sandbox is not IInteractiveExecSandbox interactive)
+                throw new InvalidOperationException(
+                    $"MCP stdio tool '{toolName}' cannot execute inside sandbox backend '{acquired.Sandbox.Backend}' because it does not support persistent bidirectional stdio streams.");
+
+            var sessionKey = new SandboxSessionKey(acquired.Owner, acquired.Key, acquired.Sandbox.SandboxId);
+            PruneStaleSandboxSessions(sessionKey);
+            var session = _sandboxSessions.GetOrAdd(sessionKey, _ => new SandboxMcpSession());
+
+            await session.Gate.WaitAsync(ct).ConfigureAwait(false);
+            try
+            {
+                await EnsureSandboxSessionInitializedAsync(session, interactive, ct).ConfigureAwait(false);
+                var tools = new List<McpToolDescriptor>();
+                string? cursor = null;
+                var seenCursors = new HashSet<string>(StringComparer.Ordinal);
+                for (int page = 0; page < 100; page++)
+                {
+                    var id = Interlocked.Increment(ref session.NextId);
+                    object payload = cursor is null
+                        ? new { jsonrpc = "2.0", id, method = "tools/list", @params = new { } }
+                        : new { jsonrpc = "2.0", id, method = "tools/list", @params = new { cursor } };
+                    JsonElement resp;
+                    try
+                    {
+                        resp = await SendSandboxRequestAsync(session, payload, id, ct).ConfigureAwait(false);
+                    }
+                    catch
+                    {
+                        await ResetSandboxSessionAsync(session).ConfigureAwait(false);
+                        throw;
+                    }
+                    if (resp.TryGetProperty("error", out var err))
+                        throw new InvalidOperationException($"MCP server '{toolName}' tools/list error: {err}");
+                    if (!resp.TryGetProperty("result", out var result) || result.ValueKind != JsonValueKind.Object)
+                        break;
+                    if (result.TryGetProperty("tools", out var toolsEl) && toolsEl.ValueKind == JsonValueKind.Array)
+                    {
+                        foreach (var item in toolsEl.EnumerateArray())
+                        {
+                            if (item.ValueKind != JsonValueKind.Object) continue;
+                            if (!item.TryGetProperty("name", out var nameEl) || nameEl.ValueKind != JsonValueKind.String) continue;
+                            var name = nameEl.GetString();
+                            if (string.IsNullOrWhiteSpace(name)) continue;
+                            string? desc = item.TryGetProperty("description", out var descEl) && descEl.ValueKind == JsonValueKind.String ? descEl.GetString() : null;
+                            JsonElement? schema = item.TryGetProperty("inputSchema", out var schemaEl) && schemaEl.ValueKind == JsonValueKind.Object ? schemaEl.Clone() : null;
+                            McpToolAnnotations? annotations = null;
+                            if (item.TryGetProperty("annotations", out var annEl) && annEl.ValueKind == JsonValueKind.Object)
+                            {
+                                annotations = new McpToolAnnotations(
+                                    ReadOnlyHint: ReadOptionalBool(annEl, "readOnlyHint"),
+                                    DestructiveHint: ReadOptionalBool(annEl, "destructiveHint"),
+                                    IdempotentHint: ReadOptionalBool(annEl, "idempotentHint"),
+                                    OpenWorldHint: ReadOptionalBool(annEl, "openWorldHint"));
+                            }
+                            tools.Add(new McpToolDescriptor(name, desc, schema, annotations));
+                        }
+                    }
+                    if (result.TryGetProperty("nextCursor", out var nextEl) && nextEl.ValueKind == JsonValueKind.String)
+                    {
+                        var next = nextEl.GetString();
+                        if (string.IsNullOrWhiteSpace(next) || !seenCursors.Add(next)) break;
+                        cursor = next;
+                    }
+                    else break;
+                }
+                return new McpServerCatalog(session.ServerName, session.ServerVersion, tools);
+            }
+            finally
+            {
+                session.Gate.Release();
+            }
+        }, ct);
+    }
+
+    private Task<string> InvokeSandboxedStdioAsync(
+        string remoteName,
+        OrgCallContext ctx,
+        IReadOnlyDictionary<string, object?> args,
+        CancellationToken ct)
+    {
+        return ToolSandboxResolver.ExecuteWithSandboxAsync(
+            toolName, binding, ctx, _sandboxes, _config, async acquired =>
+        {
+            if (acquired.Sandbox is not IInteractiveExecSandbox interactive)
+                throw new InvalidOperationException(
+                    $"MCP stdio tool '{toolName}' cannot execute inside sandbox backend '{acquired.Sandbox.Backend}' because it does not support persistent bidirectional stdio streams. " +
+                    "Use transport='http' or a streaming sandbox backend (docker, k8s_agent_sandbox, local_dir).");
+
+            var sessionKey = new SandboxSessionKey(acquired.Owner, acquired.Key, acquired.Sandbox.SandboxId);
+            PruneStaleSandboxSessions(sessionKey);
+            var session = _sandboxSessions.GetOrAdd(sessionKey, _ => new SandboxMcpSession());
+
+            await session.Gate.WaitAsync(ct).ConfigureAwait(false);
+            try
+            {
+                await EnsureSandboxSessionInitializedAsync(session, interactive, ct).ConfigureAwait(false);
+                var id = Interlocked.Increment(ref session.NextId);
+                var req = new
+                {
+                    jsonrpc = "2.0",
+                    id,
+                    method = "tools/call",
+                    @params = new { name = remoteName, arguments = CleanArgs(args) }
+                };
+                JsonElement resp;
+                try
+                {
+                    resp = await SendSandboxRequestAsync(session, req, id, ct).ConfigureAwait(false);
+                }
+                catch
+                {
+                    // Transport/timeout/framing failure may leave the stdio pipe desynchronized or wedged; reset cleanly.
+                    await ResetSandboxSessionAsync(session).ConfigureAwait(false);
+                    throw;
+                }
+                return ExtractToolResult(resp, remoteName);
+            }
+            finally
+            {
+                session.Gate.Release();
+            }
+        }, ct);
+    }
+
+    private void PruneStaleSandboxSessions(SandboxSessionKey keepKey)
+    {
+        foreach (var (k, s) in _sandboxSessions)
+        {
+            if (k == keepKey) continue;
+            bool staleForLease = string.Equals(k.Owner, keepKey.Owner, StringComparison.Ordinal)
+                && string.Equals(k.Key, keepKey.Key, StringComparison.Ordinal);
+            bool idleExited = s.Process is { HasExited: true } && s.Gate.CurrentCount > 0;
+            if ((staleForLease || idleExited) && _sandboxSessions.TryRemove(k, out var removed))
+            {
+                _ = Task.Run(async () =>
+                {
+                    await removed.Gate.WaitAsync().ConfigureAwait(false);
+                    try { await removed.DisposeAsync().ConfigureAwait(false); }
+                    catch { }
+                    finally { removed.Gate.Release(); }
+                });
+            }
+        }
+    }
+
+    private static async Task ResetSandboxSessionAsync(SandboxMcpSession session)
+    {
+        session.Initialized = false;
+        var p = session.Process;
+        session.Process = null;
+        if (p is not null)
+        {
+            try { await p.DisposeAsync().ConfigureAwait(false); } catch { }
+        }
+    }
+
+    private async Task EnsureSandboxSessionInitializedAsync(
+        SandboxMcpSession session,
+        IInteractiveExecSandbox sandbox,
+        CancellationToken ct)
+    {
+        if (session.Initialized && session.Process is { HasExited: false }) return;
+        await ResetSandboxSessionAsync(session).ConfigureAwait(false);
+
+        if (string.IsNullOrWhiteSpace(binding.Command))
+            throw new InvalidOperationException($"MCP stdio tool '{toolName}' requires 'command' in bindings.");
+
+        var expandedArgs = binding.Args?.Select(a => ExpandPathTokens(a, baseDirectory)).ToList();
+        var procReq = new SandboxProcessRequest(
+            Command: ExpandPathTokens(binding.Command, baseDirectory),
+            Args: expandedArgs,
+            WorkingDirectory: binding.WorkingDirectory,
+            ExtraEnv: binding.Env);
+        session.Process = await sandbox.StartProcessAsync(procReq, ct).ConfigureAwait(false);
+
+        try
+        {
+            var initId = Interlocked.Increment(ref session.NextId);
+            var initReq = new
+            {
+                jsonrpc = "2.0",
+                id = initId,
+                method = "initialize",
+                @params = new
+                {
+                    protocolVersion = "2024-11-05",
+                    capabilities = new { },
+                    clientInfo = new { name = "auto-org-maf", version = "1.0.0" }
+                }
+            };
+            var initResp = await SendSandboxRequestAsync(session, initReq, initId, ct).ConfigureAwait(false);
+            if (initResp.TryGetProperty("error", out var initErr))
+                throw new InvalidOperationException($"MCP stdio server '{toolName}' initialize error: {initErr}");
+            if (initResp.TryGetProperty("result", out var res)
+                && res.ValueKind == JsonValueKind.Object
+                && res.TryGetProperty("serverInfo", out var info)
+                && info.ValueKind == JsonValueKind.Object)
+            {
+                if (info.TryGetProperty("name", out var n) && n.ValueKind == JsonValueKind.String)
+                    session.ServerName = n.GetString();
+                if (info.TryGetProperty("version", out var v) && v.ValueKind == JsonValueKind.String)
+                    session.ServerVersion = v.GetString();
+            }
+            using var notifyCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            notifyCts.CancelAfter(TimeSpan.FromSeconds(Math.Max(5, binding.TimeoutSeconds)));
+            await session.Process.WriteLineAsync(JsonSerializer.Serialize(new
+            {
+                jsonrpc = "2.0",
+                method = "notifications/initialized"
+            }), notifyCts.Token).ConfigureAwait(false);
+            session.Initialized = true;
+        }
+        catch
+        {
+            await ResetSandboxSessionAsync(session).ConfigureAwait(false);
+            throw;
+        }
+    }
+
+    private async Task<JsonElement> SendSandboxRequestAsync(
+        SandboxMcpSession session,
+        object payload,
+        int expectedId,
+        CancellationToken ct)
+    {
+        var proc = session.Process
+            ?? throw new InvalidOperationException($"MCP sandbox process for '{toolName}' is not running.");
+        var line = JsonSerializer.Serialize(payload);
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeoutCts.CancelAfter(TimeSpan.FromSeconds(Math.Max(5, binding.TimeoutSeconds)));
+
+        await proc.WriteLineAsync(line, timeoutCts.Token).ConfigureAwait(false);
+        while (true)
+        {
+            var respLine = await proc.ReadLineAsync(timeoutCts.Token).ConfigureAwait(false)
+                ?? throw new InvalidOperationException($"Sandboxed MCP server for '{toolName}' closed stdout unexpectedly.");
+            if (string.IsNullOrWhiteSpace(respLine)) continue;
+            if (!respLine.TrimStart().StartsWith('{')) continue;
+
+            using var doc = JsonDocument.Parse(respLine);
+            if (doc.RootElement.TryGetProperty("id", out var idProp) && idProp.ValueKind == JsonValueKind.Number && idProp.GetInt32() == expectedId)
+                return doc.RootElement.Clone();
         }
     }
 
@@ -473,6 +843,11 @@ public sealed class McpToolAdapter(string toolName, ToolBindingEntry binding, st
     public void Dispose()
     {
         DisposeStdio();
+        foreach (var (_, session) in _sandboxSessions)
+        {
+            try { session.DisposeAsync().AsTask().GetAwaiter().GetResult(); } catch { }
+        }
+        _sandboxSessions.Clear();
         _http?.Dispose();
         _gate.Dispose();
     }
@@ -481,10 +856,24 @@ public sealed class McpToolAdapter(string toolName, ToolBindingEntry binding, st
 /// <summary>
 /// Generic safe-argv CLI tool adapter (`backend = "cli"` in `[tools.&lt;Name&gt;]`).
 /// Uses `ProcessStartInfo.ArgumentList` directly (never invokes a shell) and maps `.aorg` ops via allowlisted `subcommand.&lt;op&gt;` templates.
+/// Supports optional sandbox execution (`sandbox_profile` / `sandbox_workspace` / `sandbox_scope`) across all sandbox backends.
 /// </summary>
-public sealed class CliToolAdapter(string toolName, ToolBindingEntry binding, string? baseDirectory = null) : IOrgToolAdapter
+public sealed class CliToolAdapter(
+    string toolName,
+    ToolBindingEntry binding,
+    string? baseDirectory = null,
+    AgentSandboxManager? sandboxes = null,
+    OrgRuntimeConfig? config = null) : ISandboxAwareToolAdapter
 {
     public string ToolName => toolName;
+    private AgentSandboxManager? _sandboxes = sandboxes;
+    private OrgRuntimeConfig? _config = config;
+
+    public void AttachSandboxManager(AgentSandboxManager manager, OrgRuntimeConfig runtimeConfig)
+    {
+        _sandboxes = manager;
+        _config = runtimeConfig;
+    }
 
     public async Task<object?> InvokeAsync(
         string opName,
@@ -495,7 +884,51 @@ public sealed class CliToolAdapter(string toolName, ToolBindingEntry binding, st
         if (string.IsNullOrWhiteSpace(binding.Command))
             throw new InvalidOperationException($"CLI tool '{toolName}' requires 'command' in bindings.");
 
-        var psi = new ProcessStartInfo(McpToolAdapter.ExpandPathTokens(binding.Command, baseDirectory))
+        var argv = new List<string> { McpToolAdapter.ExpandPathTokens(binding.Command, baseDirectory) };
+        if (binding.Args is not null)
+            foreach (var a in binding.Args)
+                argv.Add(Substitute(McpToolAdapter.ExpandPathTokens(a, baseDirectory), ctx, args));
+
+        if (binding.Subcommands is not null && binding.Subcommands.TryGetValue(opName, out var template))
+        {
+            foreach (var tok in SplitArgTemplate(template))
+                argv.Add(Substitute(McpToolAdapter.ExpandPathTokens(tok, baseDirectory), ctx, args));
+        }
+        else
+        {
+            argv.Add(opName);
+            foreach (var (k, v) in args)
+            {
+                if (v is null) continue;
+                argv.Add($"--{k.Replace('_', '-')}");
+                argv.Add(Convert.ToString(v, System.Globalization.CultureInfo.InvariantCulture) ?? "");
+            }
+        }
+
+        if (binding.UsesSandbox)
+        {
+            return await ToolSandboxResolver.ExecuteWithSandboxAsync<object?>(
+                toolName, binding, ctx, _sandboxes, _config, async acquired =>
+            {
+                var isLocalDir = string.Equals(acquired.Sandbox.Backend, "local_dir", StringComparison.OrdinalIgnoreCase);
+                var quotedCmd = string.Join(" ", argv.Select(CloudSandboxHelpers.ShellQuote));
+                var res = await acquired.Sandbox.ExecAsync(
+                    new SandboxExecRequest(
+                        Command: quotedCmd,
+                        WorkingDirectory: binding.WorkingDirectory,
+                        TimeoutSeconds: Math.Max(5, binding.TimeoutSeconds),
+                        ExtraEnv: binding.Env,
+                        Argv: isLocalDir ? argv : null),
+                    ct).ConfigureAwait(false);
+                if (res.TimedOut)
+                    throw new TimeoutException($"Sandboxed CLI tool '{toolName}.{opName}' timed out after {binding.TimeoutSeconds}s.");
+                if (res.ExitCode != 0)
+                    throw new InvalidOperationException($"Sandboxed CLI tool '{toolName}.{opName}' exited {res.ExitCode}: {res.Stderr.Trim()}");
+                return res.Stdout.Trim();
+            }, ct).ConfigureAwait(false);
+        }
+
+        var psi = new ProcessStartInfo(argv[0])
         {
             RedirectStandardOutput = true,
             RedirectStandardError = true,
@@ -504,26 +937,8 @@ public sealed class CliToolAdapter(string toolName, ToolBindingEntry binding, st
         };
         if (binding.Env is not null)
             foreach (var (k, v) in binding.Env) psi.Environment[k] = v;
-
-        if (binding.Args is not null)
-            foreach (var a in binding.Args)
-                psi.ArgumentList.Add(Substitute(McpToolAdapter.ExpandPathTokens(a, baseDirectory), ctx, args));
-
-        if (binding.Subcommands is not null && binding.Subcommands.TryGetValue(opName, out var template))
-        {
-            foreach (var tok in SplitArgTemplate(template))
-                psi.ArgumentList.Add(Substitute(McpToolAdapter.ExpandPathTokens(tok, baseDirectory), ctx, args));
-        }
-        else
-        {
-            psi.ArgumentList.Add(opName);
-            foreach (var (k, v) in args)
-            {
-                if (v is null) continue;
-                psi.ArgumentList.Add($"--{k.Replace('_', '-')}");
-                psi.ArgumentList.Add(Convert.ToString(v, System.Globalization.CultureInfo.InvariantCulture) ?? "");
-            }
-        }
+        for (int i = 1; i < argv.Count; i++)
+            psi.ArgumentList.Add(argv[i]);
 
         using var proc = Process.Start(psi) ?? throw new InvalidOperationException($"Failed to launch CLI '{binding.Command}'.");
         using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -743,15 +1158,17 @@ internal static class DeclarativeJsonHelpers
 
 public static class DeclarativeToolFactory
 {
-    public static IReadOnlyList<IOrgToolAdapter> CreateFromBindings(OrgRuntimeConfig config)
+    public static IReadOnlyList<IOrgToolAdapter> CreateFromBindings(
+        OrgRuntimeConfig config,
+        AgentSandboxManager? sandboxes = null)
     {
         if (config.ToolBindings is null || config.ToolBindings.Count == 0) return [];
         var list = new List<IOrgToolAdapter>();
         foreach (var (name, entry) in config.ToolBindings)
         {
             var kind = (entry.Backend ?? "native").ToLowerInvariant();
-            if (kind == "mcp") list.Add(new McpToolAdapter(name, entry, config.BaseDirectory));
-            else if (kind == "cli") list.Add(new CliToolAdapter(name, entry, config.BaseDirectory));
+            if (kind == "mcp") list.Add(new McpToolAdapter(name, entry, config.BaseDirectory, sandboxes, config));
+            else if (kind == "cli") list.Add(new CliToolAdapter(name, entry, config.BaseDirectory, sandboxes, config));
             else if (kind == "http") list.Add(new HttpToolAdapter(name, entry));
         }
         return list;

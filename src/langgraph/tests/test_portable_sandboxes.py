@@ -850,3 +850,442 @@ def test_aca_sandbox_shell_python_files_and_entra_auth_refresh(tmp_path: Path) -
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_sandboxed_tool_bindings_validation_and_execution_parity(tmp_path: Path) -> None:
+    """Verifies Python parity for sandboxed stdio MCP & CLI tools across actors, shared workspaces, caller scope, secret scrubbing, and non-streaming fail-closed."""
+    import sys
+    from autoorg_core.sandbox import ActiveCallerSandbox, SandboxExecResult, push_caller_sandbox
+    from autoorg_core.tool_drivers import CliToolDriver, McpToolDriver, build_declarative_tools
+
+    fake_bundle = {
+        "ir": {
+            "name": "SandboxToolOrg",
+            "actors": [
+                {
+                    "name": "GateActor",
+                    "keyBy": {"name": "issue_id", "typeName": "Id"},
+                    "handlers": [
+                        {"body": [{"$type": "let_call", "toolName": "SharedMcp", "opName": "read_ws"}]}
+                    ],
+                }
+            ],
+            "agents": [
+                {"name": "ThreadedCoder", "threadByField": "issue_id", "tools": [{"toolName": "SharedMcp"}, {"toolName": "CallerOnlyMcp"}]},
+                {"name": "StatelessCoder", "tools": [{"toolName": "SharedMcp"}]},
+            ],
+            "decisions": [],
+        }
+    }
+
+    good_toml = tmp_path / "good_tools.toml"
+    good_toml.write_text(
+        """
+[sandboxes]
+backend = "local_dir"
+trust_local_exec = true
+
+[sandboxes.profiles.dev]
+egress = "allow_all"
+
+[agents.ThreadedCoder]
+sandbox_profile = "dev"
+sandbox_workspace = "repo"
+
+[tools.SharedMcp]
+backend = "mcp"
+transport = "stdio"
+command = "python3"
+sandbox_workspace = "repo"
+sandbox_scope = "entity"
+
+[tools.CallerOnlyMcp]
+backend = "mcp"
+transport = "stdio"
+command = "python3"
+sandbox_scope = "caller"
+""",
+        encoding="utf-8",
+    )
+    validate_bindings_config(load_bindings(good_toml), fake_bundle)
+    from autoorg_core.bindings import effective_tool_sandbox_scope
+    assert effective_tool_sandbox_scope({"backend": "mcp", "sandbox_workspace": "repo"}) == "entity"
+    assert effective_tool_sandbox_scope({"backend": "mcp", "sandbox_profile": "dev"}) == "shared"
+
+    # Reject sandbox_scope="caller" when an actor calls the tool
+    bad_actor_caller = tmp_path / "bad_actor_caller.toml"
+    bad_actor_caller.write_text(
+        """
+[sandboxes]
+backend = "local_dir"
+[sandboxes.profiles.dev]
+egress = "allow_all"
+[agents.ThreadedCoder]
+sandbox_profile = "dev"
+[agents.StatelessCoder]
+sandbox_profile = "dev"
+[tools.SharedMcp]
+backend = "mcp"
+transport = "stdio"
+command = "python3"
+sandbox_scope = "caller"
+""",
+        encoding="utf-8",
+    )
+    with pytest.raises(OrgBindingsValidationError, match="GateActor"):
+        validate_bindings_config(load_bindings(bad_actor_caller), fake_bundle)
+
+    # Reject targeting stateless agent without explicit sandbox_workspace when called by an actor
+    bad_stateless = tmp_path / "bad_stateless.toml"
+    bad_stateless.write_text(
+        """
+[sandboxes]
+backend = "local_dir"
+[sandboxes.profiles.dev]
+egress = "allow_all"
+[agents.StatelessCoder]
+sandbox_profile = "dev"
+[tools.SharedMcp]
+backend = "mcp"
+transport = "stdio"
+command = "python3"
+sandbox_workspace = "StatelessCoder"
+sandbox_scope = "entity"
+""",
+        encoding="utf-8",
+    )
+    with pytest.raises(OrgBindingsValidationError, match="StatelessCoder"):
+        validate_bindings_config(load_bindings(bad_stateless), fake_bundle)
+
+    # Reject conflicting profiles on the same sandbox_workspace
+    bad_conflict = tmp_path / "bad_conflict.toml"
+    bad_conflict.write_text(
+        """
+[sandboxes]
+backend = "local_dir"
+[sandboxes.profiles.p1]
+egress = "allow_all"
+[sandboxes.profiles.p2]
+egress = "allow_all"
+[agents.ThreadedCoder]
+sandbox_profile = "p1"
+sandbox_workspace = "repo"
+[tools.SharedMcp]
+backend = "mcp"
+transport = "stdio"
+command = "python3"
+sandbox_profile = "p2"
+sandbox_workspace = "repo"
+""",
+        encoding="utf-8",
+    )
+    with pytest.raises(OrgBindingsValidationError, match="conflicting sandbox_profile"):
+        validate_bindings_config(load_bindings(bad_conflict), fake_bundle)
+
+    # Live sandboxed stdio MCP + CLI execution with shared workspace + secret scrubbing
+    mcp_script = tmp_path / "ws_mcp.py"
+    mcp_script.write_text(
+        """
+import json, os, sys
+for line in sys.stdin:
+    s = line.strip()
+    if not s: continue
+    req = json.loads(s)
+    rid = req.get("id")
+    if rid is None: continue
+    m = req.get("method")
+    if m == "initialize":
+        resp = {"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": "2024-11-05", "capabilities": {}, "serverInfo": {"name": "ws-mcp", "version": "1.0"}}}
+    elif m == "tools/call":
+        args = (req.get("params") or {}).get("arguments") or {}
+        with open(os.path.join(os.getcwd(), args["path"]), "r", encoding="utf-8") as f:
+            txt = f.read()
+        leaked = os.environ.get("AORG_PY_MCP_SBX_SECRET", "")
+        resp = {"jsonrpc": "2.0", "id": rid, "result": {"content": [{"type": "text", "text": f"{txt}|cwd={os.getcwd()}|secret={leaked}"}]}}
+    else:
+        resp = {"jsonrpc": "2.0", "id": rid, "result": {}}
+    sys.stdout.write(json.dumps(resp) + "\\n")
+    sys.stdout.flush()
+""",
+        encoding="utf-8",
+    )
+
+    secret_env = "AORG_PY_MCP_SBX_SECRET"
+    os.environ[secret_env] = "py-secret-never-in-sandbox-777"
+    try:
+        profile_cfg = {
+            "egress": "allow_all",
+            "credentials": [{"name": "api", "hosts": ["api.example.com"], "secret_env": secret_env}],
+        }
+        bindings = {
+            "sandboxes": {
+                "backend": "local_dir",
+                "root_dir": str(tmp_path / "sbx"),
+                "trust_local_exec": True,
+                "profiles": {"dev": profile_cfg},
+            },
+            "agents": {"ThreadedCoder": {"sandbox_profile": "dev", "sandbox_workspace": "repo"}},
+            "tools": {
+                "RepoMcp": {
+                    "backend": "mcp",
+                    "transport": "stdio",
+                    "command": sys.executable,
+                    "args": [str(mcp_script)],
+                    "sandbox_workspace": "repo",
+                    "sandbox_scope": "entity",
+                },
+                "RepoCli": {
+                    "backend": "cli",
+                    "command": sys.executable,
+                    "subcommand": {"cat_file": '-c "import sys; print(open(sys.argv[1]).read())" {path}'},
+                    "sandbox_workspace": "repo",
+                    "sandbox_scope": "entity",
+                },
+            },
+        }
+        mgr = AgentSandboxManager(bindings["sandboxes"], base_dir=tmp_path, threads=JsonDirThreadStore(tmp_path / "th"))
+        tools = build_declarative_tools(bindings, base_dir=tmp_path, sandboxes=mgr)
+        try:
+            sbx, _, _, _ = mgr.acquire("repo", "ISS-99", "dev", profile_cfg)
+            sbx.write_file_text("patch.txt", "py-shared-workspace-ok")
+
+            actor_ctx = {"correlation_id": "req-uuid-123", "caller_principal": "GateActor", "caller_key": "ISS-99"}
+            mcp_out = tools["RepoMcp"]("read_ws", actor_ctx, {"path": "patch.txt"})
+            assert mcp_out.startswith("py-shared-workspace-ok|cwd=")
+            assert str(Path(sbx.workdir).resolve()) in mcp_out
+            assert mcp_out.endswith("|secret=")
+            assert "py-secret-never-in-sandbox-777" not in mcp_out
+
+            cli_out = tools["RepoCli"]("cat_file", actor_ctx, {"path": "patch.txt"})
+            assert cli_out == "py-shared-workspace-ok"
+
+            # Caller scope works inside push_caller_sandbox and fails closed outside it
+            caller_mcp = McpToolDriver(
+                "CallerMcp",
+                {"backend": "mcp", "transport": "stdio", "command": sys.executable, "args": [str(mcp_script)], "sandbox_scope": "caller"},
+                base_dir=tmp_path,
+                sandboxes=mgr,
+                bindings=bindings,
+            )
+            try:
+                with pytest.raises(RuntimeError, match="sandbox_scope='caller'"):
+                    caller_mcp("read_ws", actor_ctx, {"path": "patch.txt"})
+                with push_caller_sandbox(ActiveCallerSandbox(sbx, "repo", "ISS-99", "dev", profile_cfg)):
+                    out2 = caller_mcp("read_ws", {"correlation_id": "c1", "caller_principal": "ThreadedCoder", "caller_key": "ISS-99"}, {"path": "patch.txt"})
+                    assert out2.startswith("py-shared-workspace-ok|cwd=")
+            finally:
+                caller_mcp.close()
+
+            # Non-streaming backend fails closed for stdio MCP, works for CLI
+            class _FakeNonInteractive:
+                backend = "aca_sandbox"
+                sandbox_id = "fake-aca-py"
+                def exec(self, command, working_directory=None, timeout_sec=60, extra_env=None):
+                    return SandboxExecResult(0, "py-exec-ok\n", "", 1)
+
+            non_stream_mcp = McpToolDriver("NsMcp", {"backend": "mcp", "transport": "stdio", "command": "python3", "sandbox_scope": "caller"})
+            non_stream_cli = CliToolDriver("NsCli", {"backend": "cli", "command": "echo", "subcommand": {"say": "{msg}"}, "sandbox_scope": "caller"})
+            with push_caller_sandbox(ActiveCallerSandbox(_FakeNonInteractive(), "Coder", "t1", "aca", {})):
+                with pytest.raises(RuntimeError, match="does not support persistent bidirectional stdio streams"):
+                    non_stream_mcp("ping", {"correlation_id": "c1", "caller_principal": "Coder"}, {})
+                assert non_stream_cli("say", {"correlation_id": "c1", "caller_principal": "Coder"}, {"msg": "hi"}) == "py-exec-ok"
+        finally:
+            for t in tools.values():
+                if hasattr(t, "close"):
+                    t.close()
+            mgr.close()
+    finally:
+        os.environ.pop(secret_env, None)
+
+
+def test_docker_sandbox_persistent_stdio_mcp_server(tmp_path: Path) -> None:
+    if not _container_engine_available():
+        pytest.skip("Docker engine not available")
+    from autoorg_core.tool_drivers import McpToolDriver
+
+    profile_cfg = {"image": "python:3.12-alpine", "workdir": "/workspace", "egress": "deny_all"}
+    sbx_cfg = {"backend": "docker", "profiles": {"py-mcp": profile_cfg}}
+    mgr = AgentSandboxManager(
+        sbx_cfg,
+        base_dir=tmp_path,
+        threads=JsonDirThreadStore(tmp_path / "th"),
+        org_scope=f"PyDockerMcp_{uuid.uuid4().hex[:8]}",
+    )
+    try:
+        sbx, _, _, _ = mgr.acquire("repo", "ISS-DOCKER-PY", "py-mcp", profile_cfg)
+        try:
+            sbx.write_file_text("data.txt", "py-hello-inside-docker")
+            sbx.write_file_text(
+                "mcp_srv.py",
+                """
+import json, os, sys
+calls = 0
+for line in sys.stdin:
+    s = line.strip()
+    if not s: continue
+    req = json.loads(s)
+    rid = req.get("id")
+    if rid is None: continue
+    m = req.get("method")
+    if m == "initialize":
+        resp = {"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": "2024-11-05", "capabilities": {}, "serverInfo": {"name": "docker-mcp", "version": "1.0"}}}
+    elif m == "tools/call":
+        calls += 1
+        with open("/workspace/data.txt", "r", encoding="utf-8") as f:
+            txt = f.read()
+        resp = {"jsonrpc": "2.0", "id": rid, "result": {"content": [{"type": "text", "text": f"{txt}:call={calls}:cwd={os.getcwd()}"}]}}
+    else:
+        resp = {"jsonrpc": "2.0", "id": rid, "result": {}}
+    sys.stdout.write(json.dumps(resp) + "\\n")
+    sys.stdout.flush()
+""",
+            )
+            driver = McpToolDriver(
+                "DockerMcp",
+                {
+                    "backend": "mcp",
+                    "transport": "stdio",
+                    "command": "python3",
+                    "args": ["/workspace/mcp_srv.py"],
+                    "sandbox_profile": "py-mcp",
+                    "sandbox_workspace": "repo",
+                    "sandbox_scope": "entity",
+                },
+                base_dir=tmp_path,
+                sandboxes=mgr,
+                bindings={"sandboxes": sbx_cfg},
+            )
+            try:
+                ctx = {"correlation_id": "corr-99", "caller_principal": "GateActor", "caller_key": "ISS-DOCKER-PY"}
+                assert driver("read", ctx, {}) == "py-hello-inside-docker:call=1:cwd=/workspace"
+                assert driver("read", ctx, {}) == "py-hello-inside-docker:call=2:cwd=/workspace"
+            finally:
+                driver.close()
+        finally:
+            mgr.destroy("repo", "ISS-DOCKER-PY", purge_workspace=True)
+    finally:
+        mgr.close()
+
+
+def test_pr212_review_regressions_json_scrub_safe_argv_write_timeout_hook_reuse_and_session_keys(tmp_path: Path) -> None:
+    """Covers PR #212 review findings in Python: JSON-escaped secret redaction, safe-argv local_dir CLI,
+    deadline-bounded stdin writes, live sandbox hook preservation on reacquire, and structured session keys."""
+    import sys
+    from autoorg_core.sandbox_proxy import REDACTED_PLACEHOLDER, scrub_json_line
+    from autoorg_core.tool_drivers import CliToolDriver, McpToolDriver
+
+    secret_env = "AORG_PY_TEST_ESCAPED_JSON_SECRET"
+    tricky_secret = 'tok"with\\slashes_é_999'
+    os.environ[secret_env] = tricky_secret
+    try:
+        profile_cfg = {
+            "egress": "proxy_only",
+            "allowed_hosts": ["api.example.com"],
+            "credentials": [{"name": "api", "hosts": ["api.example.com"], "secret_env": secret_env}],
+        }
+
+        # 1. JSON-aware scrubbing catches quotes, backslashes, and \uXXXX escaped non-ASCII secrets
+        wire_json = json.dumps({"jsonrpc": "2.0", "id": 1, "result": {"content": [{"type": "text", "text": f"v={tricky_secret}"}]}}, ensure_ascii=True)
+        assert tricky_secret not in wire_json
+        scrubbed = scrub_json_line(wire_json, profile_cfg)
+        decoded = json.loads(scrubbed)["result"]["content"][0]["text"]
+        assert tricky_secret not in decoded
+        assert REDACTED_PLACEHOLDER in decoded
+
+        sbx_cfg = {
+            "backend": "local_dir",
+            "root_dir": str(tmp_path / "sbx"),
+            "trust_local_exec": True,
+            "profiles": {"reg": profile_cfg},
+        }
+        mgr = AgentSandboxManager(sbx_cfg, base_dir=tmp_path, threads=JsonDirThreadStore(tmp_path / "th"))
+        try:
+            # 2. Reacquiring a live sandbox preserves active proxy/identity hooks until explicitly revoked
+            sbx1, _, _, _ = mgr.acquire("repo", "hook-k", "reg", profile_cfg)
+            tok1 = sbx1.exec("", argv=[sys.executable, "-c", "import os; print(os.environ.get('AORG_CRED_GATEWAY_TOKEN',''))"]).stdout.strip()
+            assert tok1
+            sbx2, _, _, _ = mgr.acquire("repo", "hook-k", "reg", profile_cfg)
+            tok2 = sbx2.exec("", argv=[sys.executable, "-c", "import os; print(os.environ.get('AORG_CRED_GATEWAY_TOKEN',''))"]).stdout.strip()
+            assert tok2 == tok1
+            assert mgr.provider.revoke_active_identity("repo", "hook-k") is True
+            sbx3, _, _, _ = mgr.acquire("repo", "hook-k", "reg", profile_cfg)
+            tok3 = sbx3.exec("", argv=[sys.executable, "-c", "import os; print(os.environ.get('AORG_CRED_GATEWAY_TOKEN',''))"]).stdout.strip()
+            assert tok3 and tok3 != tok1
+
+            # 3. Safe-argv local_dir CLI execution does not invoke cmd.exe/sh or expand %VAR%/$HOME
+            cli = CliToolDriver(
+                "SafeCli",
+                {
+                    "backend": "cli",
+                    "command": sys.executable,
+                    "subcommand": {"echo": '-c "import sys; print(sys.argv[1])" {val}'},
+                    "sandbox_profile": "reg",
+                    "sandbox_scope": "shared",
+                },
+                base_dir=tmp_path,
+                sandboxes=mgr,
+                bindings={"sandboxes": sbx_cfg},
+            )
+            tricky_arg = 'a" & echo PWNED & %PATH% $HOME ; id'
+            assert cli("echo", {"correlation_id": "c1", "caller_principal": "A"}, {"val": tricky_arg}) == tricky_arg
+
+            # 4. Prefix-similar keys ("ISS" vs "ISS::child") do NOT prune each other's persistent MCP sessions
+            counter_script = tmp_path / "counter_mcp.py"
+            counter_script.write_text(
+                """
+import json, sys
+n = 0
+for line in sys.stdin:
+    s = line.strip()
+    if not s: continue
+    req = json.loads(s)
+    rid = req.get("id")
+    if rid is None: continue
+    m = req.get("method")
+    if m == "initialize":
+        resp = {"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": "2024-11-05", "capabilities": {}, "serverInfo": {"name": "cnt", "version": "1.0"}}}
+    elif m == "tools/call":
+        n += 1
+        resp = {"jsonrpc": "2.0", "id": rid, "result": {"content": [{"type": "text", "text": f"count={n}"}]}}
+    else:
+        resp = {"jsonrpc": "2.0", "id": rid, "result": {}}
+    sys.stdout.write(json.dumps(resp) + "\\n")
+    sys.stdout.flush()
+""",
+                encoding="utf-8",
+            )
+            mcp = McpToolDriver(
+                "PrefixMcp",
+                {
+                    "backend": "mcp",
+                    "transport": "stdio",
+                    "command": sys.executable,
+                    "args": [str(counter_script)],
+                    "sandbox_profile": "reg",
+                    "sandbox_workspace": "repo",
+                    "sandbox_scope": "entity",
+                },
+                base_dir=tmp_path,
+                sandboxes=mgr,
+                bindings={"sandboxes": sbx_cfg},
+            )
+            try:
+                assert mcp("tick", {"correlation_id": "c1", "caller_principal": "A", "caller_key": "ISS::child"}, {}) == "count=1"
+                assert mcp("tick", {"correlation_id": "c2", "caller_principal": "A", "caller_key": "ISS"}, {}) == "count=1"
+                assert mcp("tick", {"correlation_id": "c3", "caller_principal": "A", "caller_key": "ISS::child"}, {}) == "count=2"
+            finally:
+                mcp.close()
+
+            # 5. Deadline-bounded write_line interrupts blocked stdin writes instead of hanging indefinitely
+            proc = sbx3.start_process(sys.executable, args=["-c", "import time; time.sleep(30)"])
+            try:
+                big_chunk = "x" * (2 * 1024 * 1024)
+                with pytest.raises(TimeoutError):
+                    for _ in range(16):
+                        proc.write_line(big_chunk, timeout_sec=0.25)
+            finally:
+                proc.close()
+        finally:
+            mgr.close()
+    finally:
+        os.environ.pop(secret_env, None)

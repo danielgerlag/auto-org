@@ -1057,7 +1057,7 @@ public static class ApplianceHostBuilder
             builder.Services.AddSingleton(sp => new OrleansInboxStore(sp.GetRequiredService<IGrainFactory>(), inboxSettings));
             builder.Services.AddSingleton<IIngressLaneExecutor>(sp => new OrleansIngressExecutor(
                 sp.GetRequiredService<IGrainFactory>(), engine, options.PodIp,
-                sp.GetRequiredService<OrleansInboxSettings>(), sp.GetRequiredService<IOrleansEffectHost>(),
+                sp.GetRequiredService<OrleansInboxSettings>(),
                 sp.GetService<ILogger<OrleansIngressExecutor>>()));
         }
         builder.Services.AddSingleton<IOrleansEffectHost>(sp =>
@@ -1656,6 +1656,12 @@ internal sealed class DeclarativeOrleansEffectHost(
                 await tool.InvokeAsync(item.OpOrMsgType, new OrgCallContext(correlationId, actorName, item.IdempotencyKey), args, ct).ConfigureAwait(false);
                 break;
 
+            case "escalate":
+                if (agentEngine is null)
+                    throw new OrgConfigurationException($"No engine configured to record escalation to '{item.TargetOrTool}'.");
+                agentEngine.RecordActorEscalation(correlationId, actorName, entityKey, item.TargetOrTool, item.OpOrMsgType);
+                break;
+
             case "append_memory":
                 memory.AppendDirect(actorName, _actors[actorName].MemoryGroups, item.TargetOrTool, item.OpOrMsgType);
                 break;
@@ -1737,6 +1743,9 @@ internal sealed class DeclarativeOrleansEffectHost(
                     _actors.TryGetValue(actorName, out var gated) ? gated.KeyBy?.Name : null,
                     string.IsNullOrWhiteSpace(item.IdempotencyKey) ? null : item.IdempotencyKey), ct).ConfigureAwait(false);
                 break;
+
+            default:
+                throw new NotSupportedException($"Unsupported Orleans outbox kind '{item.Kind}'.");
         }
     }
 

@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Collections.Immutable;
 using System.Net;
 using AutoOrg.Core;
 
@@ -28,6 +29,8 @@ public sealed class AgentSandboxManager : IAsyncDisposable
     private readonly Action<SandboxAuditEvent>? _externalOnAudit;
     private readonly ConcurrentQueue<SandboxAuditEvent> _auditEvents = new();
     private readonly ConcurrentDictionary<string, int> _activeTurns = new(StringComparer.Ordinal);
+    private readonly AsyncLocal<ImmutableHashSet<string>?> _heldOwnershipLocks = new();
+    private readonly Func<string, string>? _resolveTurnLockAgent;
     private readonly CancellationTokenSource _reaperCts = new();
     private readonly Task _reaperTask;
     private string? _hostCaTempDir;
@@ -52,6 +55,7 @@ public sealed class AgentSandboxManager : IAsyncDisposable
         HostNodeId = hostNodeId;
         OrgScope = string.IsNullOrWhiteSpace(orgScope) ? null : orgScope.Trim();
         _externalOnAudit = onAudit;
+        _resolveTurnLockAgent = resolveTurnLockAgent;
 
         var ctx = new SandboxProviderContext(
             Binding: binding,
@@ -64,6 +68,7 @@ public sealed class AgentSandboxManager : IAsyncDisposable
             OrgScope: OrgScope)
         {
             IsTurnActive = IsTurnActive,
+            IsOwnershipLockHeld = IsOwnershipLockHeld,
             ResolveTurnLockAgent = resolveTurnLockAgent
         };
         Provider = AgentSandboxFactory.Create(ctx);
@@ -142,6 +147,68 @@ public sealed class AgentSandboxManager : IAsyncDisposable
     public bool IsTurnActive(string agentName, string threadKey)
         => _activeTurns.TryGetValue(TurnKey(agentName, threadKey), out var c) && c > 0;
 
+    public bool IsOwnershipLockHeld(string agentName, string threadKey)
+        => _heldOwnershipLocks.Value?.Contains(TurnKey(agentName, threadKey)) == true;
+
+    /// <summary>
+    /// Marks that the current async flow already holds the distributed lock for <c>(owner, key)</c>
+    /// (for example, an <see cref="AutoOrg.Runtime.Maf.OrgFabricEngine"/> turn holding its per-thread lock).
+    /// </summary>
+    public IDisposable MarkOwnershipLockHeld(string owner, string key)
+    {
+        var token = TurnKey(owner, key);
+        var prev = _heldOwnershipLocks.Value;
+        _heldOwnershipLocks.Value = (prev ?? ImmutableHashSet<string>.Empty).Add(token);
+        return new LockScope(this, prev);
+    }
+
+    /// <summary>
+    /// Acquires the raw distributed workspace ownership lock for <c>(owner, key)</c> when backed by a
+    /// <see cref="ThreadBackedSandboxLeaseStore"/>. Pair synchronously with <see cref="MarkOwnershipLockHeld"/>
+    /// in the caller's execution context, or prefer <see cref="WithWorkspaceLockAsync{T}"/>.
+    /// </summary>
+    public async Task<IAsyncDisposable> AcquireDistributedLockAsync(string owner, string key, CancellationToken ct = default)
+    {
+        if (IsOwnershipLockHeld(owner, key))
+            return NoopWorkspaceLock.Instance;
+        if (LeaseStore is ThreadBackedSandboxLeaseStore threads)
+        {
+            var lockAgent = _resolveTurnLockAgent?.Invoke(owner) ?? owner;
+            return await threads.LockSandboxAsync(lockAgent, key, ct).ConfigureAwait(false);
+        }
+        return NoopWorkspaceLock.Instance;
+    }
+
+    /// <summary>
+    /// Executes <paramref name="action"/> while holding the distributed workspace ownership lock for
+    /// <c>(owner, key)</c> and flowing <see cref="IsOwnershipLockHeld"/> downward into the callback's async context.
+    /// </summary>
+    public async Task<T> WithWorkspaceLockAsync<T>(string owner, string key, Func<Task<T>> action, CancellationToken ct = default)
+    {
+        if (IsOwnershipLockHeld(owner, key))
+            return await action().ConfigureAwait(false);
+
+        await using var distLock = await AcquireDistributedLockAsync(owner, key, ct).ConfigureAwait(false);
+        using var scope = MarkOwnershipLockHeld(owner, key);
+        return await action().ConfigureAwait(false);
+    }
+
+    private sealed class LockScope(AgentSandboxManager mgr, ImmutableHashSet<string>? prev) : IDisposable
+    {
+        private int _disposed;
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) == 0)
+                mgr._heldOwnershipLocks.Value = prev;
+        }
+    }
+
+    private sealed class NoopWorkspaceLock : IAsyncDisposable
+    {
+        public static readonly NoopWorkspaceLock Instance = new();
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+    }
+
     public SandboxProfileEntry? TryGetProfile(string profileName)
         => Binding.ProfileMap.TryGetValue(profileName, out var p) ? p : null;
 
@@ -149,7 +216,12 @@ public sealed class AgentSandboxManager : IAsyncDisposable
     {
         var result = await Provider.AcquireAsync(agentName, threadKey, profile, ct).ConfigureAwait(false);
         if (profile.Credentials is { Count: > 0 })
-            return result with { Sandbox = new SecretScrubbingSandbox(result.Sandbox, profile) };
+        {
+            IAgentSandbox wrapped = result.Sandbox is IInteractiveExecSandbox interactive
+                ? new SecretScrubbingInteractiveSandbox(interactive, profile)
+                : new SecretScrubbingSandbox(result.Sandbox, profile);
+            return result with { Sandbox = wrapped };
+        }
         return result;
     }
 
@@ -502,8 +574,9 @@ public sealed class AgentSandboxManager : IAsyncDisposable
         => string.Equals(profile.Egress, "proxy_only", StringComparison.OrdinalIgnoreCase)
            || (profile.Credentials is { Count: > 0 });
 
-    private sealed class SecretScrubbingSandbox(IAgentSandbox inner, SandboxProfileEntry profile) : IAgentSandbox
+    private class SecretScrubbingSandbox(IAgentSandbox inner, SandboxProfileEntry profile) : IAgentSandbox
     {
+        protected SandboxProfileEntry Profile => profile;
         public string AgentName => inner.AgentName;
         public string ThreadKey => inner.ThreadKey;
         public string ProfileName => inner.ProfileName;
@@ -514,8 +587,9 @@ public sealed class AgentSandboxManager : IAsyncDisposable
 
         public async Task<SandboxExecResult> ExecAsync(SandboxExecRequest request, CancellationToken ct = default)
         {
-            var res = await inner.ExecAsync(request, ct).ConfigureAwait(false);
-            return SandboxSecretScrubber.ScrubExecResult(res, profile);
+            var sanitized = request with { ExtraEnv = StripSecretEnvKeys(request.ExtraEnv, Profile) };
+            var res = await inner.ExecAsync(sanitized, ct).ConfigureAwait(false);
+            return SandboxSecretScrubber.ScrubExecResult(res, Profile);
         }
 
         public Task<IReadOnlyList<SandboxFileEntry>> ListFilesAsync(string relativePath = ".", CancellationToken ct = default)
@@ -532,6 +606,23 @@ public sealed class AgentSandboxManager : IAsyncDisposable
 
         public Task WriteFileTextAsync(string relativePath, string content, CancellationToken ct = default)
             => inner.WriteFileTextAsync(relativePath, content, ct);
+
+        protected static IReadOnlyDictionary<string, string>? StripSecretEnvKeys(
+            IReadOnlyDictionary<string, string>? extraEnv,
+            SandboxProfileEntry profile)
+        {
+            if (extraEnv is not { Count: > 0 } || profile.Credentials is not { Count: > 0 })
+                return extraEnv;
+            var secretKeys = new HashSet<string>(
+                profile.Credentials.Where(c => !string.IsNullOrWhiteSpace(c.SecretEnv)).Select(c => c.SecretEnv!),
+                StringComparer.Ordinal);
+            if (secretKeys.Count == 0) return extraEnv;
+            var filtered = new Dictionary<string, string>(StringComparer.Ordinal);
+            foreach (var (k, v) in extraEnv)
+                if (!secretKeys.Contains(k))
+                    filtered[k] = v;
+            return filtered;
+        }
 
         public Task<bool> EditFileAsync(string relativePath, string oldText, string newText, CancellationToken ct = default)
             => inner.EditFileAsync(relativePath, oldText, newText, ct);
@@ -550,6 +641,35 @@ public sealed class AgentSandboxManager : IAsyncDisposable
 
         public Task DestroyAsync(bool purgeWorkspace = false, CancellationToken ct = default)
             => inner.DestroyAsync(purgeWorkspace, ct);
+
+        public ValueTask DisposeAsync() => inner.DisposeAsync();
+    }
+
+    private sealed class SecretScrubbingInteractiveSandbox(IInteractiveExecSandbox inner, SandboxProfileEntry profile)
+        : SecretScrubbingSandbox(inner, profile), IInteractiveExecSandbox
+    {
+        public async Task<ISandboxProcess> StartProcessAsync(SandboxProcessRequest request, CancellationToken ct = default)
+        {
+            var sanitized = request with { ExtraEnv = StripSecretEnvKeys(request.ExtraEnv, Profile) };
+            var proc = await inner.StartProcessAsync(sanitized, ct).ConfigureAwait(false);
+            return new SecretScrubbingProcess(proc, Profile);
+        }
+    }
+
+    private sealed class SecretScrubbingProcess(ISandboxProcess inner, SandboxProfileEntry profile) : ISandboxProcess
+    {
+        public bool HasExited => inner.HasExited;
+
+        public Task WriteLineAsync(string line, CancellationToken ct = default)
+            => inner.WriteLineAsync(line, ct);
+
+        public async Task<string?> ReadLineAsync(CancellationToken ct = default)
+        {
+            var line = await inner.ReadLineAsync(ct).ConfigureAwait(false);
+            return line is null ? null : SandboxSecretScrubber.ScrubJsonLine(line, profile);
+        }
+
+        public Task KillAsync(CancellationToken ct = default) => inner.KillAsync(ct);
 
         public ValueTask DisposeAsync() => inner.DisposeAsync();
     }
