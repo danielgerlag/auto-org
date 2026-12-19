@@ -20,6 +20,7 @@ from .sandbox import (
     create_sandbox_provider,
     default_host_node,
     resolve_path,
+    utc_now_iso,
 )
 from .sandbox_identity import SandboxIdentityBroker
 from .sandbox_proxy import (
@@ -70,6 +71,7 @@ class AgentSandboxManager:
         host_node: str | None = None,
         org_scope: str | None = None,
         on_audit_event: Callable[[SandboxAuditEvent], None] | None = None,
+        resolve_turn_lock_agent: Callable[[str], str] | None = None,
     ) -> None:
         self.cfg = sandboxes_cfg
         self._base_dir = base_dir
@@ -95,6 +97,8 @@ class AgentSandboxManager:
             on_audit_event=self._record_audit,
             attach_runtime_hooks=self._attach_hooks,
             org_scope=self.org_scope,
+            resolve_turn_lock_agent=resolve_turn_lock_agent,
+            is_turn_active=self.is_turn_active,
         )
         self._try_start_egress_proxy_eagerly()
         self._stop_reaper = threading.Event()
@@ -112,6 +116,7 @@ class AgentSandboxManager:
         host_node: str | None = None,
         org_scope: str | None = None,
         on_audit_event: Callable[[SandboxAuditEvent], None] | None = None,
+        resolve_turn_lock_agent: Callable[[str], str] | None = None,
     ) -> AgentSandboxManager | None:
         if not isinstance(bindings, dict) or not isinstance(bindings.get("sandboxes"), dict):
             return None
@@ -123,6 +128,7 @@ class AgentSandboxManager:
             host_node=host_node,
             org_scope=org_scope,
             on_audit_event=on_audit_event,
+            resolve_turn_lock_agent=resolve_turn_lock_agent,
         )
 
     def _record_audit(self, ev: SandboxAuditEvent) -> None:
@@ -145,7 +151,15 @@ class AgentSandboxManager:
             k = (agent_name, thread_key)
             self._active_turns[k] = self._active_turns.get(k, 0) + 1
 
-    def end_turn(self, agent_name: str, thread_key: str) -> None:
+    def end_turn(self, agent_name: str, thread_key: str, *, touch_lease: bool = False) -> None:
+        if touch_lease:
+            try:
+                lease = self.lease_store.load(agent_name, thread_key)
+                if lease is not None and str(lease.state or "").lower() == "running":
+                    lease.last_active_utc = utc_now_iso()
+                    self.lease_store.save(lease)
+            except Exception:
+                pass
         with self._lock:
             k = (agent_name, thread_key)
             cur = self._active_turns.get(k, 0)
