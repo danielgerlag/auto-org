@@ -16,7 +16,7 @@ public static class AwsDeploy
         "https://auto-org-templates.s3.us-west-2.amazonaws.com/aws/ec2/latest/aorg-ec2.yaml";
     public const int TemplateBodyLimit = 51200;
 
-    public static readonly string[] SecretSuffixes = ["db", "admin-api-key", "cluster-secret", "azure-client-secret", "bedrock-api-key", "orleans-conn", "redis-auth"];
+    public static readonly string[] SecretSuffixes = ["db", "admin-api-key", "cluster-secret", "azure-client-secret", "bedrock-api-key", "sandbox-api-key", "orleans-conn", "redis-auth"];
 
     public const string Usage =
         """

@@ -46,6 +46,13 @@ Publish templates to S3 first if hosting your own copy (`AWS_REGION=us-west-2 sc
 | `OrleansProvider` | `none` | `postgres` (RDS) or `redis` (ElastiCache) runs tasks as an Orleans silo mesh (`AORG_CLUSTER=orleans`). |
 | `AllowedCidr` | required | IPv4 CIDR allowed to reach the ALB (port 80) or EC2 port `8080` (no `0.0.0.0/0` default). |
 | `AlbIdleTimeout` | `3600` | Keeps SSE `/api/stream` open (server sends heartbeat comments every 15s). |
+| `FilesBucketName` | empty | Optional S3 bucket for `[files]` (`backend = "s3"`), e.g., cross-node sandbox workspace archives. Grants task/instance role S3 access. |
+| `SandboxBackend` | `none` | Optional agent sandbox backend (`e2b`, `daytona`, `k8s_agent_sandbox`, `local_dir`). Emits `[threads]` and `[sandboxes]` in `aorg.toml`. |
+| `SandboxApiUrl` | empty | Optional API URL (`api_url` for `e2b`/`daytona`, `api_endpoint` for `k8s_agent_sandbox`). |
+| `SandboxApiKey` | empty | Optional sandbox API key or Kubernetes bearer token. Stored in Secrets Manager as `<stack>/sandbox-api-key` and injected as `SANDBOX_API_KEY`. |
+| `SandboxWorkspaceArchive` | `none` | `none` or `filestore`. Setting `filestore` requires `FilesBucketName` so archives persist in S3. |
+| `SandboxK8sNamespace` | empty | Optional Kubernetes namespace for `k8s_agent_sandbox`. |
+| `SandboxK8sTemplate` | empty | Optional `SandboxTemplate` name for `k8s_agent_sandbox`. |
 
 ## AWS service mapping
 
@@ -53,7 +60,8 @@ Publish templates to S3 first if hosting your own copy (`AWS_REGION=us-west-2 sc
 | :--- | :--- | :--- |
 | Compute | ECS Fargate + ALB (or EC2 / EKS) | `AORG_HOST=0.0.0.0`; ALB checks `GET /healthz`. |
 | Database | RDS PostgreSQL 16 (`db.t4g.micro`) | Direct connection (`SSL Mode=Require`); do not put RDS Proxy in front. |
-| Secrets | AWS Secrets Manager | `<stack>/admin-api-key`, `<stack>/db`, `<stack>/cluster-secret`, `<stack>/bedrock-api-key`. |
+| Secrets | AWS Secrets Manager | `<stack>/admin-api-key`, `<stack>/db`, `<stack>/cluster-secret`, `<stack>/bedrock-api-key`, `<stack>/sandbox-api-key`. |
+| Files / archives | Amazon S3 (`[files] backend = "s3"`) | Optional `FilesBucketName` for cross-node workspace archives and claim-check `File` payloads. |
 | Logs | CloudWatch Logs | `/ecs/<stack>`. |
 | Models | Amazon Bedrock | Uses ECS task IAM role (or `AWS_BEARER_TOKEN_BEDROCK` via `--bedrock-api-key`). See [Amazon Bedrock](/bedrock). |
 

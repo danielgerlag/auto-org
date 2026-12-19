@@ -7,6 +7,7 @@ using AutoOrg.Core;
 using AutoOrg.Persistence.AzureStorage;
 using AutoOrg.Persistence.Cosmos;
 using AutoOrg.Persistence.Postgres;
+using AutoOrg.Persistence.S3;
 using AutoOrg.Runtime;
 using AutoOrg.Runtime.Bedrock;
 using AutoOrg.Runtime.Foundry;
@@ -71,6 +72,7 @@ public static class ApplianceHostBuilder
             PostgresPersistence.Register();
             AzureStoragePersistence.Register();
             CosmosPersistence.Register();
+            S3Persistence.Register();
             FoundryModelDriver.Register();
             BedrockModelDriver.Register();
             OpenRouterModelDriver.Register();
