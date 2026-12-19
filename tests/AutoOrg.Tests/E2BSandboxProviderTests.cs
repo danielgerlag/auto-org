@@ -1419,6 +1419,64 @@ public sealed class E2BSandboxProviderTests
         Assert.All(signalHeaders, h => Assert.Equal(("sbx-1", "tok-1"), h));
     }
 
+    [Fact]
+    public async Task InFlightCommandSpanningReacquire_BlocksReapIdleAsync()
+    {
+        var deleted = new List<string>();
+        var execStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseExec = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        var handler = new MockHandler(async (request, ct) =>
+        {
+            var captured = await CaptureAsync(request, ct);
+            if (captured.Uri.AbsolutePath == "/v2/sandboxes")
+                return JsonResponse("""{"sandboxID":"sbx-span","envdAccessToken":"tok-1"}""");
+            if (captured.Uri.AbsolutePath == "/v2/sandboxes/sbx-span/connect")
+                return JsonResponse("""{"sandboxID":"sbx-span","envdAccessToken":"tok-2"}""");
+            if (captured.Uri.AbsolutePath == "/process.Process/Start")
+            {
+                using var frame = DecodeRequestFrame(captured.Body);
+                var proc = frame.RootElement.GetProperty("process");
+                if (proc.GetProperty("cmd").GetString() == "/bin/mkdir")
+                    return ProcessResponse("""{"event":{"start":{"pid":1}}}""", """{"event":{"end":{"exited":true}}}""");
+                if (proc.GetProperty("args")[1].GetString() == "span-cmd")
+                {
+                    execStarted.TrySetResult();
+                    await releaseExec.Task.WaitAsync(ct);
+                    return ProcessResponse("""{"event":{"start":{"pid":2}}}""", """{"event":{"end":{"exited":true}}}""");
+                }
+            }
+            if (captured.Method == HttpMethod.Delete && captured.Uri.AbsolutePath.StartsWith("/sandboxes/", StringComparison.Ordinal))
+            {
+                deleted.Add(captured.Uri.AbsolutePath["/sandboxes/".Length..]);
+                return new HttpResponseMessage(HttpStatusCode.NoContent);
+            }
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        });
+        using var http = new HttpClient(handler);
+        var leaseStore = new TestLeaseStore();
+        await using var provider = new E2BSandboxProvider(new SandboxProviderContext(
+            new SandboxBindingEntry("e2b", Options: new Dictionary<string, string> { ["api_key"] = "key" }),
+            null, leaseStore, null, "node"), http);
+        var profile = new SandboxProfileEntry("profile", Image: "base", Egress: "allow_all");
+
+        var first = await provider.AcquireAsync("agent", "thread", profile);
+        var inFlight = first.Sandbox.ExecAsync(new SandboxExecRequest("span-cmd", TimeoutSeconds: 30));
+        await execStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        var second = await provider.AcquireAsync("agent", "thread", profile);
+        Assert.Same(first.Sandbox, second.Sandbox);
+
+        var oldTime = DateTimeOffset.UtcNow - TimeSpan.FromMinutes(30);
+        await leaseStore.SaveAsync(second.Lease with { CreatedAtUtc = oldTime, LastActiveUtc = oldTime });
+
+        Assert.Equal(0, await provider.ReapIdleAsync(TimeSpan.Zero, snapshotOnIdle: false));
+        Assert.Empty(deleted);
+
+        releaseExec.TrySetResult();
+        Assert.Equal(0, (await inFlight).ExitCode);
+    }
+
     private sealed class ThrowingSaveLeaseStore : ISandboxLeaseStore
     {
         public string BackendDescription => "throwing-test";

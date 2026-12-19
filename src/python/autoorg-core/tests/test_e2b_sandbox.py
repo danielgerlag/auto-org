@@ -1185,3 +1185,130 @@ def test_e2b_recovery_on_502_gates_concurrent_commands_uses_fresh_hooks_and_sign
         assert all(h == ("sbx-1", "tok-1") for h in signal_headers)
     finally:
         provider.close()
+
+
+def test_e2b_inflight_command_spanning_reacquire_blocks_reap_idle() -> None:
+    import threading
+    from datetime import datetime, timedelta, timezone
+
+    deleted: list[str] = []
+    exec_started = threading.Event()
+    release_exec = threading.Event()
+
+    def opener(request, timeout=0):
+        path = urlparse(request.full_url).path
+        if path == "/v2/sandboxes":
+            return _Response(b'{"sandboxID":"sbx-span","envdAccessToken":"tok-1"}')
+        if path == "/v2/sandboxes/sbx-span/connect":
+            return _Response(b'{"sandboxID":"sbx-span","envdAccessToken":"tok-2"}')
+        if path == "/process.Process/Start":
+            proc = json.loads(request.data[5:].decode())["process"]
+            if proc["cmd"] == "/bin/mkdir":
+                return _Response(_start_response({"start": {"pid": 1}}, {"end": {"exited": True}}, terminal={}))
+            if proc["args"][1] == "span-cmd":
+                exec_started.set()
+                assert release_exec.wait(timeout=5.0)
+                return _Response(_start_response({"start": {"pid": 2}}, {"end": {"exited": True}}, terminal={}))
+        if request.get_method() == "DELETE" and path.startswith("/sandboxes/"):
+            deleted.append(path[len("/sandboxes/"):])
+            return _Response()
+        raise AssertionError(path)
+
+    lease_store = ThreadBackedSandboxLeaseStore(InMemoryThreadStore())
+    provider = E2BSandboxProvider(
+        {"backend": "e2b", "api_key": "test-key", "profiles": {}},
+        base_dir=None,
+        lease_store=lease_store,
+        host_node="tests",
+        http_open=opener,
+    )
+    try:
+        profile = {"image": "base", "egress": "allow_all"}
+        first_sbx, _, _, _ = provider.acquire("Agent", "thread", "profile", profile)
+        results: list = []
+        worker = threading.Thread(target=lambda: results.append(first_sbx.exec("span-cmd", timeout_sec=10)))
+        worker.start()
+        assert exec_started.wait(timeout=5.0)
+
+        second_sbx, second_lease, _, _ = provider.acquire("Agent", "thread", "profile", profile)
+        assert second_sbx is first_sbx
+
+        old_iso = (datetime.now(timezone.utc) - timedelta(minutes=30)).isoformat().replace("+00:00", "Z")
+        second_lease.created_at_utc = old_iso
+        second_lease.last_active_utc = old_iso
+        lease_store.save(second_lease)
+
+        assert provider.reap_idle(0.0, snapshot_on_idle=False) == 0
+        assert deleted == []
+
+        release_exec.set()
+        worker.join(timeout=5.0)
+        assert len(results) == 1 and results[0].exit_code == 0
+    finally:
+        provider.close()
+
+
+def test_e2b_delayed_command_completion_does_not_overwrite_recovered_lease() -> None:
+    import threading
+
+    create_count = 0
+    counter_lock = threading.Lock()
+    slow_started = threading.Event()
+    release_slow = threading.Event()
+    saved_ids: list[str] = []
+
+    class _TrackingLeaseStore(ThreadBackedSandboxLeaseStore):
+        def save(self, lease) -> None:
+            saved_ids.append(lease.sandbox_id)
+            super().save(lease)
+
+    def opener(request, timeout=0):
+        nonlocal create_count
+        path = urlparse(request.full_url).path
+        if path == "/v2/sandboxes":
+            with counter_lock:
+                create_count += 1
+                cid = create_count
+            return _Response(json.dumps({"sandboxID": f"sbx-{cid}", "envdAccessToken": f"tok-{cid}"}).encode())
+        if path == "/process.Process/Start":
+            sbx_id = _headers(request)["e2b-sandbox-id"]
+            proc = json.loads(request.data[5:].decode())["process"]
+            if proc["cmd"] == "/bin/mkdir":
+                return _Response(_start_response({"start": {"pid": 1}}, {"end": {"exited": True}}, terminal={}))
+            shell_cmd = proc["args"][1]
+            if shell_cmd == "slow-ok":
+                slow_started.set()
+                assert release_slow.wait(timeout=5.0)
+                return _Response(_start_response({"start": {"pid": 10}}, {"end": {"exited": True}}, terminal={}))
+            if shell_cmd == "trigger-502" and sbx_id == "sbx-1":
+                raise HTTPError(request.full_url, 502, "bad gateway", None, None)
+            return _Response(_start_response({"start": {"pid": 11}}, {"end": {"exited": True}}, terminal={}))
+        raise AssertionError(path)
+
+    lease_store = _TrackingLeaseStore(InMemoryThreadStore())
+    provider = E2BSandboxProvider(
+        {"backend": "e2b", "api_key": "test-key", "profiles": {}},
+        base_dir=None,
+        lease_store=lease_store,
+        host_node="tests",
+        http_open=opener,
+    )
+    try:
+        sbx, _, _, _ = provider.acquire("Agent", "thread", "profile", {"image": "base", "egress": "allow_all"})
+        slow_res: list = []
+        t_slow = threading.Thread(target=lambda: slow_res.append(sbx.exec("slow-ok", timeout_sec=10)))
+        t_slow.start()
+        assert slow_started.wait(timeout=5.0)
+
+        rec_res = sbx.exec("trigger-502")
+        assert rec_res.exit_code == 0
+        assert lease_store.load("Agent", "thread").sandbox_id == "sbx-2"
+        saves_after_recovery = len(saved_ids)
+
+        release_slow.set()
+        t_slow.join(timeout=5.0)
+        assert slow_res[0].exit_code == 0
+        assert lease_store.load("Agent", "thread").sandbox_id == "sbx-2"
+        assert saved_ids[saves_after_recovery:] == []
+    finally:
+        provider.close()

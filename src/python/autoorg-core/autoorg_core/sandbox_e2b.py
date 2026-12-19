@@ -310,7 +310,7 @@ class E2BSandboxProvider:
                 "Destroy the existing sandbox lease before re-acquiring with the updated egress policy.",
             )
 
-        sandbox, lease, created = self._provision_sandbox(
+        provisional, lease, created = self._provision_sandbox(
             agent_name,
             thread_key,
             profile_name,
@@ -321,10 +321,16 @@ class E2BSandboxProvider:
             existing if existing_is_live else None,
             needs_create=not existing_is_live,
         )
-        previous = self._active.get((agent_name, thread_key))
-        if previous is not None and previous is not sandbox:
-            previous.revoke_hooks()
-        self._active[(agent_name, thread_key)] = sandbox
+        active_key = (agent_name, thread_key)
+        previous = self._active.get(active_key)
+        if not created and previous is not None and previous.sandbox_id == lease.sandbox_id:
+            previous._apply_recovered_state(provisional)
+            sandbox = previous
+        else:
+            sandbox = provisional
+            if previous is not None and previous is not sandbox:
+                previous.revoke_hooks()
+            self._active[active_key] = sandbox
         self._record_audit("lifecycle", agent_name, thread_key, f"Acquired E2B sandbox '{lease.sandbox_id}' (created={created}).")
         return sandbox, lease, created, False
 
@@ -805,16 +811,24 @@ class E2BSandbox(_BaseRemoteSandbox):
 
     def _apply_recovered_state(self, provisional: E2BSandbox) -> None:
         with self._activity_lock:
+            previous_hooks = self._hooks
+            transferred_hooks = provisional._hooks
+            provisional._hooks = None
             self.current_lease = provisional.current_lease
             self.sandbox_id = provisional.sandbox_id
-            self._hooks = provisional._hooks
-            provisional._hooks = None
+            self._profile = provisional._profile
+            self._hooks = transferred_hooks
             self._hooks_attached_monotonic = provisional._hooks_attached_monotonic
             self._access_token = provisional._access_token
             self._readonly = provisional._readonly
             self._reaped = False
             self._recovering = False
             self._recovery_generation += 1
+        if previous_hooks is not None and previous_hooks is not transferred_hooks:
+            try:
+                previous_hooks.revoke()
+            except Exception:
+                pass
 
     def _request_timeout(self, response: Any, deadline: float) -> None:
         remaining = max(0.01, deadline - time.monotonic())
@@ -909,13 +923,21 @@ class E2BSandbox(_BaseRemoteSandbox):
                 sandbox_id=current_sandbox_id,
                 access_token=captured_token,
             )
-            if (
-                not self._reaped
-                and self.current_lease.state == "running"
-                and self._provider._active.get((self.agent_name, self.thread_key)) is self
-            ):
-                self.current_lease.last_active_utc = utc_now_iso()
-                self._provider._lease_store.save(self.current_lease)
+            if self._suppress_recovery_depth == 0:
+                lock = self._provider._get_sandbox_lock(self.agent_name, self.thread_key)
+                with lock:
+                    with self._activity_lock:
+                        same_gen = (
+                            not self._reaped
+                            and not self._recovering
+                            and self._recovery_generation == recovery_generation
+                            and self.sandbox_id == current_sandbox_id
+                            and self.current_lease.state == "running"
+                            and self._provider._active.get((self.agent_name, self.thread_key)) is self
+                        )
+                    if same_gen:
+                        self.current_lease.last_active_utc = utc_now_iso()
+                        self._provider._lease_store.save(self.current_lease)
         except _E2BStaleSandboxError:
             _exit_exec()
             if not allow_recovery:

@@ -139,16 +139,29 @@ public sealed class E2BSandboxProvider : IAgentSandboxProvider
             }
         }
 
-        var (sandbox, lease, created) = await ProvisionSandboxAsync(
+        var (provisional, lease, created) = await ProvisionSandboxAsync(
             agentName, threadKey, profile, network, profileHash, networkPolicyHash,
             existingIsLive ? existing : null, needsCreate: !existingIsLive, ct).ConfigureAwait(false);
 
-        _active.AddOrUpdate(Key(agentName, threadKey), sandbox, (_, previous) =>
+        var activeKey = Key(agentName, threadKey);
+        E2BSandbox sandbox;
+        if (!created
+            && _active.TryGetValue(activeKey, out var previous)
+            && string.Equals(previous.SandboxId, lease.SandboxId, StringComparison.Ordinal))
         {
-            if (!ReferenceEquals(previous, sandbox))
-                previous.RevokeHooks();
-            return sandbox;
-        });
+            previous.ApplyRecoveredState(provisional);
+            sandbox = previous;
+        }
+        else
+        {
+            sandbox = provisional;
+            _active.AddOrUpdate(activeKey, sandbox, (_, old) =>
+            {
+                if (!ReferenceEquals(old, sandbox))
+                    old.RevokeHooks();
+                return sandbox;
+            });
+        }
         RecordAudit("lifecycle", agentName, threadKey,
             $"Acquired E2B sandbox '{lease.SandboxId}' (created={created}).");
         return new SandboxAcquireResult(sandbox, lease, created, false);
@@ -899,8 +912,10 @@ public sealed class E2BSandboxProvider : IAgentSandboxProvider
         internal void ApplyRecoveredState(E2BSandbox provisional)
         {
             var transferredHooks = Interlocked.Exchange(ref provisional._hooks, null);
+            SandboxRuntimeHooks? previousHooks;
             lock (_activityLock)
             {
+                previousHooks = _hooks;
                 _lease = provisional._lease;
                 _hooks = transferredHooks;
                 _accessToken = provisional._accessToken;
@@ -908,6 +923,10 @@ public sealed class E2BSandboxProvider : IAgentSandboxProvider
                 _reaped = false;
                 _recovering = false;
                 _recoveryGeneration++;
+            }
+            if (previousHooks is not null && !ReferenceEquals(previousHooks, transferredHooks))
+            {
+                try { previousHooks.Revoke(); } catch { }
             }
         }
 
