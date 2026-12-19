@@ -214,6 +214,14 @@ class AgentSandboxManager:
                 parsed_ppu = parse_http_proxy_url(ppu, "proxy_public_url")
                 if parsed_ppu.hostname:
                     extra_sans.append(parsed_ppu.hostname)
+            epu = str(self.cfg.get("external_proxy_url") or "").strip()
+            if epu and not has_url_userinfo(epu):
+                raw_p = self.cfg.get("proxy_port")
+                has_port = raw_p is not None and str(raw_p).isdigit() and 1 <= int(raw_p) <= 65535
+                if has_port or ph:
+                    parsed_epu = parse_http_proxy_url(epu, "external_proxy_url")
+                    if parsed_epu.hostname:
+                        extra_sans.append(parsed_epu.hostname)
             raw_sans = str(self.cfg.get("proxy_tls_sans") or "").strip()
             if raw_sans:
                 extra_sans.extend(s.strip() for s in raw_sans.split(",") if s.strip())

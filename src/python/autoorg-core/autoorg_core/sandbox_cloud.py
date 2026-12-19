@@ -1523,6 +1523,20 @@ class CloudSandboxProvider:
             profile_cfg = self._normalize_aca_profile(profile_cfg)
         _validate_cloud_egress(self.backend_name, self._cfg, profile_cfg)
         existing = self._lease_store.load(agent_name, thread_key)
+        profile_hash = compute_profile_hash(profile_cfg, self._base_dir)
+        requested_egress = str(profile_cfg.get("egress", "deny_all")).strip().lower()
+        if (
+            self.backend_name in ("daytona", "e2b")
+            and existing is not None
+            and requested_egress in ("deny_all", "proxy_only")
+            and existing.profile_hash != profile_hash
+        ):
+            raise SandboxError(
+                "PROVIDER_ERROR",
+                f"Existing {self.backend_name} sandbox '{existing.sandbox_id}' was provisioned with a different profile (hash={existing.profile_hash}) "
+                f"and cannot be safely reused under egress='{requested_egress}'. "
+                "Destroy the existing sandbox lease before re-acquiring with the updated egress policy.",
+            )
         now = utc_now_iso()
         sandbox_id = existing.sandbox_id if existing else compute_sandbox_id(self.backend_name, agent_name, thread_key, self._org_scope)
         created = existing is None

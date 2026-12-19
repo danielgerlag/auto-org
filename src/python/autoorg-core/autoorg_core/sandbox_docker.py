@@ -1439,7 +1439,7 @@ class DockerSandboxProvider:
                                 "Use an internal network ('docker network create --internal ...'), or set [sandboxes].egress_enforced = true if external firewall/network policy enforces egress.",
                             )
                         host_config["NetworkMode"] = custom_network
-                        if self._uses_local_linux_docker_host_gateway(hooks, custom_proxy_host or proxy_public_url) and net_internal:
+                        if self._uses_local_linux_docker_host_gateway(hooks, custom_proxy_host) and net_internal:
                             internal_network_gateway = self._require_internal_network_gateway(custom_network, net_gateway)
                     elif self._is_remote_host and (external_proxy_url or (has_custom_proxy_endpoint and egress_enforced)):
                         # Remote Docker host routing to external_proxy_url or an operator-enforced proxy_host/proxy_public_url cannot use an --internal bridge.
@@ -1453,7 +1453,7 @@ class DockerSandboxProvider:
                     else:
                         network_name, network_gateway = self._ensure_internal_network_or_raise()
                         host_config["NetworkMode"] = network_name
-                        if self._uses_local_linux_docker_host_gateway(hooks, custom_proxy_host or proxy_public_url):
+                        if self._uses_local_linux_docker_host_gateway(hooks, custom_proxy_host):
                             internal_network_gateway = self._require_internal_network_gateway(network_name, network_gateway)
                 elif custom_network:
                     net_exists, _, _ = self._docker.inspect_network(custom_network)
@@ -1464,7 +1464,7 @@ class DockerSandboxProvider:
                         )
                     host_config["NetworkMode"] = custom_network
 
-                if hooks is not None and not has_custom_proxy_endpoint and egress != "deny_all":
+                if hooks is not None and not custom_proxy_host and egress != "deny_all":
                     host_config["ExtraHosts"] = [
                         f"host.docker.internal:{internal_network_gateway}"
                         if internal_network_gateway is not None

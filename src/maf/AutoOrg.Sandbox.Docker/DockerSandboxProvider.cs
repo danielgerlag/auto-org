@@ -540,7 +540,7 @@ public sealed class DockerSandboxProvider : IAgentSandboxProvider
 
                 List<string>? extraHosts = null;
                 if (hooks is not null
-                    && !hasCustomProxyEndpoint
+                    && string.IsNullOrEmpty(customProxyHost)
                     && !string.Equals(profile.Egress, "deny_all", StringComparison.OrdinalIgnoreCase))
                     extraHosts =
                     [

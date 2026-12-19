@@ -86,7 +86,8 @@ public sealed partial class ProxyCertificateAuthority : IDisposable
 
         var now = DateTimeOffset.UtcNow;
         var cert = req.CreateSelfSigned(now.AddMinutes(-5), now.AddDays(30));
-        return new ProxyCertificateAuthority(EnsureSChannelCompatible(cert), ExtractSkiBytes(cert));
+        var skiBytes = ExtractSkiBytes(cert);
+        return new ProxyCertificateAuthority(EnsureSChannelCompatible(cert), skiBytes);
     }
 
     public static ProxyCertificateAuthority LoadFromPemFiles(string certPath, string keyPath)
@@ -120,7 +121,8 @@ public sealed partial class ProxyCertificateAuthority : IDisposable
                 throw new SandboxException(SandboxErrorCode.ProviderError,
                     $"Configured [sandboxes].proxy_ca_cert '{certPath}' has expired (NotAfter={loaded.NotAfter.ToUniversalTime():O}).");
             }
-            return new ProxyCertificateAuthority(EnsureSChannelCompatible(loaded), ExtractSkiBytes(loaded));
+            var skiBytes = ExtractSkiBytes(loaded);
+            return new ProxyCertificateAuthority(EnsureSChannelCompatible(loaded), skiBytes);
         }
         catch (SandboxException)
         {
@@ -231,6 +233,8 @@ public sealed partial class ProxyCertificateAuthority : IDisposable
 
         var now = DateTimeOffset.UtcNow;
         var notBefore = now.AddMinutes(-5);
+        var caNotBefore = new DateTimeOffset(_caCert.NotBefore.ToUniversalTime(), TimeSpan.Zero);
+        if (notBefore < caNotBefore) notBefore = caNotBefore;
         var notAfter = now.AddDays(7);
         var caNotAfter = new DateTimeOffset(_caCert.NotAfter.ToUniversalTime(), TimeSpan.Zero);
         if (notAfter > caNotAfter) notAfter = caNotAfter;
@@ -238,9 +242,26 @@ public sealed partial class ProxyCertificateAuthority : IDisposable
             throw new SandboxException(SandboxErrorCode.ProviderError,
                 $"Proxy CA certificate has expired or expires too soon (NotAfter={caNotAfter:O}); cannot mint leaf certificate.");
 
-        using var pubCert = req.Create(_caCert, notBefore, notAfter, serial);
-        var withKey = pubCert.CopyWithPrivateKey(leafKey);
-        return EnsureSChannelCompatible(withKey);
+        X509Certificate2 pubCert;
+        using (var caEcdsa = _caCert.GetECDsaPrivateKey())
+        {
+            if (caEcdsa is not null)
+            {
+                pubCert = req.Create(_caCert.SubjectName, X509SignatureGenerator.CreateForECDsa(caEcdsa), notBefore, notAfter, serial);
+            }
+            else
+            {
+                using var caRsa = _caCert.GetRSAPrivateKey()
+                    ?? throw new SandboxException(SandboxErrorCode.ProviderError,
+                        "Proxy CA certificate must use an ECDSA or RSA private key.");
+                pubCert = req.Create(_caCert.SubjectName, X509SignatureGenerator.CreateForRSA(caRsa, RSASignaturePadding.Pkcs1), notBefore, notAfter, serial);
+            }
+        }
+        using (pubCert)
+        {
+            var withKey = pubCert.CopyWithPrivateKey(leafKey);
+            return EnsureSChannelCompatible(withKey);
+        }
     }
 
     private static X509Certificate2 EnsureSChannelCompatible(X509Certificate2 cert)

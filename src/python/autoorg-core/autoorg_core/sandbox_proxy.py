@@ -358,6 +358,7 @@ class ProxyCertificateAuthority:
                     "PROVIDER_ERROR",
                     f"Configured [sandboxes].proxy_ca_cert '{cp}' is not a CA certificate (missing BasicConstraints CA=true).",
                 ) from exc
+            ca_not_before = getattr(crypto_ca_cert, "not_valid_before_utc", None) or crypto_ca_cert.not_valid_before.replace(tzinfo=timezone.utc)
             ca_not_after = getattr(crypto_ca_cert, "not_valid_after_utc", None) or crypto_ca_cert.not_valid_after.replace(tzinfo=timezone.utc)
             if ca_not_after <= datetime.now(timezone.utc):
                 raise SandboxError(
@@ -471,6 +472,10 @@ class ProxyCertificateAuthority:
     def _mint_leaf(self, primary_host: str, sans: list[str], cert_file: Path, key_file: Path) -> datetime:
         now = datetime.now(timezone.utc)
         not_before = now - timedelta(minutes=5)
+        if self._crypto_ca_cert is not None:
+            ca_nb = getattr(self._crypto_ca_cert, "not_valid_before_utc", None) or self._crypto_ca_cert.not_valid_before.replace(tzinfo=timezone.utc)
+            if not_before < ca_nb:
+                not_before = ca_nb
         not_after = now + timedelta(days=7)
         if self._ca_not_after is not None and not_after > self._ca_not_after:
             not_after = self._ca_not_after
@@ -785,6 +790,9 @@ def _read_http_request_from_bio(
                 buf.extend(more)
             decoded.extend(buf[offset : offset + chunk_sz])
             offset += chunk_sz + 2
+            if offset > 0:
+                del buf[:offset]
+                offset = 0
 
     body = bytearray(buf[offset : offset + cl])
     while len(body) < cl:

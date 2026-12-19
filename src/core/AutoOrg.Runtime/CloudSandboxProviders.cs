@@ -1500,6 +1500,16 @@ public sealed class RemoteApiSandboxProvider : IAgentSandboxProvider
     {
         CloudSandboxHelpers.ValidateCloudEgressPolicy(_providerKind, _ctx.Binding, profile);
         var existing = await _ctx.LeaseStore.LoadAsync(agentName, threadKey, ct).ConfigureAwait(false);
+        var profileHash = SandboxConventions.ComputeProfileHash(profile, _ctx.BaseDirectory);
+        var requestedEgress = profile.Egress.Trim().ToLowerInvariant();
+        if (existing is not null
+            && requestedEgress is "deny_all" or "proxy_only"
+            && !string.Equals(existing.ProfileHash, profileHash, StringComparison.Ordinal))
+        {
+            throw new SandboxException(SandboxErrorCode.ProviderError,
+                $"Existing {_providerKind} sandbox '{existing.SandboxId}' was provisioned with a different profile (hash={existing.ProfileHash}) and cannot be safely reused under egress='{requestedEgress}'. " +
+                "Destroy the existing sandbox lease before re-acquiring with the updated egress policy.");
+        }
         var now = DateTimeOffset.UtcNow;
         var sandboxId = existing?.SandboxId ?? SandboxConventions.ComputeSandboxId(_providerKind, agentName, threadKey, _ctx.OrgScope);
         bool created = existing is null;

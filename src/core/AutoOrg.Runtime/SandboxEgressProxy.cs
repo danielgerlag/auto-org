@@ -618,13 +618,15 @@ public sealed class SandboxEgressProxy : IAsyncDisposable
             byte[] respBody;
             try
             {
-                await using var upStream = await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+                using var readCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                readCts.CancelAfter(TimeSpan.FromSeconds(60));
+                await using var upStream = await resp.Content.ReadAsStreamAsync(readCts.Token).ConfigureAwait(false);
                 using var ms = new MemoryStream();
                 var copyBuf = new byte[32 * 1024];
                 long total = 0;
                 while (true)
                 {
-                    int n = await upStream.ReadAsync(copyBuf, ct).ConfigureAwait(false);
+                    int n = await upStream.ReadAsync(copyBuf, readCts.Token).ConfigureAwait(false);
                     if (n <= 0) break;
                     total += n;
                     if (total > MaxProxyResponseBytes)
@@ -636,6 +638,11 @@ public sealed class SandboxEgressProxy : IAsyncDisposable
                     ms.Write(copyBuf, 0, n);
                 }
                 respBody = ms.ToArray();
+            }
+            catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+            {
+                await WriteSimpleResponseAsync(clientStream, 504, "Gateway Timeout", "Timed out reading upstream response body.", "", ct).ConfigureAwait(false);
+                return;
             }
             catch (Exception ex)
             {
@@ -901,6 +908,11 @@ public sealed class SandboxEgressProxy : IAsyncDisposable
             }
             decoded.Write(buf.GetRange(offset, chunkSize).ToArray(), 0, chunkSize);
             offset += chunkSize + 2;
+            if (offset > 0)
+            {
+                buf.RemoveRange(0, offset);
+                offset = 0;
+            }
         }
     }
 

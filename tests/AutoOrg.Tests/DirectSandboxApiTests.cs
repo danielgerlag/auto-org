@@ -1850,6 +1850,26 @@ public sealed class DirectSandboxApiTests
                 Assert.Throws<SandboxException>(() => ProxyCertificateAuthority.LoadFromPemFiles(nonCaCertPath, nonCaKeyPath));
             }
 
+            // 1i. RSA shared CA with NotBefore == UtcNow (not backdated) can still mint ECDSA leaf certs cleanly
+            using (var rsaCaKey = System.Security.Cryptography.RSA.Create(2048))
+            {
+                var rsaCaReq = new System.Security.Cryptography.X509Certificates.CertificateRequest(
+                    "CN=RSA Shared Egress CA", rsaCaKey, System.Security.Cryptography.HashAlgorithmName.SHA256, System.Security.Cryptography.RSASignaturePadding.Pkcs1);
+                rsaCaReq.CertificateExtensions.Add(new System.Security.Cryptography.X509Certificates.X509BasicConstraintsExtension(true, true, 0, true));
+                rsaCaReq.CertificateExtensions.Add(new System.Security.Cryptography.X509Certificates.X509KeyUsageExtension(
+                    System.Security.Cryptography.X509Certificates.X509KeyUsageFlags.KeyCertSign | System.Security.Cryptography.X509Certificates.X509KeyUsageFlags.CrlSign, true));
+                var nowUtc = DateTimeOffset.UtcNow;
+                using var rsaCaCert = rsaCaReq.CreateSelfSigned(nowUtc, nowUtc.AddDays(5));
+                var rsaCertPath = Path.Combine(tmp, "rsa-ca.pem");
+                var rsaKeyPath = Path.Combine(tmp, "rsa-ca-key.pem");
+                await File.WriteAllTextAsync(rsaCertPath, rsaCaCert.ExportCertificatePem());
+                await File.WriteAllTextAsync(rsaKeyPath, rsaCaKey.ExportPkcs8PrivateKeyPem());
+                using var rsaCa = ProxyCertificateAuthority.LoadFromPemFiles(rsaCertPath, rsaKeyPath);
+                using var leaf = rsaCa.GetOrCreateServerCertificate("api.rsa-test.example");
+                Assert.True(leaf.HasPrivateKey);
+                Assert.True(leaf.NotBefore.ToUniversalTime() >= rsaCaCert.NotBefore.ToUniversalTime().AddSeconds(-1));
+            }
+
             // 2. Shared pre-provisioned CA loaded via proxy_ca_cert + proxy_ca_key across two AgentSandboxManagers, and unpaired config fails closed
             using var sharedKey = System.Security.Cryptography.ECDsa.Create(System.Security.Cryptography.ECCurve.NamedCurves.nistP256);
             var caReq = new System.Security.Cryptography.X509Certificates.CertificateRequest(

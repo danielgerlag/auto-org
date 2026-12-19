@@ -87,6 +87,16 @@ public sealed class E2BSandboxProvider : IAgentSandboxProvider
 
         var network = await BuildNetworkPolicyAsync(profile, _ctx.Binding, ct).ConfigureAwait(false);
         var existing = await _ctx.LeaseStore.LoadAsync(agentName, threadKey, ct).ConfigureAwait(false);
+        var profileHash = SandboxConventions.ComputeProfileHash(profile, _ctx.BaseDirectory);
+        var requestedEgress = profile.Egress.Trim().ToLowerInvariant();
+        if (existing is not null
+            && requestedEgress is "deny_all" or "proxy_only"
+            && !string.Equals(existing.ProfileHash, profileHash, StringComparison.Ordinal))
+        {
+            throw new SandboxException(SandboxErrorCode.ProviderError,
+                $"Existing E2B sandbox '{existing.SandboxId}' was provisioned with a different profile (hash={existing.ProfileHash}) and cannot be safely reused under egress='{requestedEgress}'. " +
+                "Destroy the existing sandbox lease before re-acquiring with the updated egress policy.");
+        }
         if (existing is null && string.IsNullOrWhiteSpace(profile.Image))
             throw new SandboxException(SandboxErrorCode.ProviderError,
                 $"E2B profile '{profile.Name}' requires image to name its E2B templateID.");

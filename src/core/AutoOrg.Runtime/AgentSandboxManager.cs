@@ -366,6 +366,15 @@ public sealed class AgentSandboxManager : IAsyncDisposable
                 extraSans.Add(ph);
             if (opts?.GetValueOrDefault("proxy_public_url")?.Trim() is { Length: > 0 } ppu)
                 extraSans.Add(CloudSandboxHelpers.ParseHttpProxyUri(ppu, "proxy_public_url").Host);
+            if (opts?.GetValueOrDefault("external_proxy_url")?.Trim() is { Length: > 0 } epu
+                && !CloudSandboxHelpers.HasUrlUserInfo(epu))
+            {
+                var hasProxyPort = opts.TryGetValue("proxy_port", out var rawPort)
+                    && int.TryParse(rawPort, out var parsedPort)
+                    && parsedPort is >= 1 and <= 65535;
+                if (hasProxyPort || !string.IsNullOrWhiteSpace(opts.GetValueOrDefault("proxy_host")))
+                    extraSans.Add(CloudSandboxHelpers.ParseHttpProxyUri(epu, "external_proxy_url").Host);
+            }
             if (opts?.GetValueOrDefault("proxy_tls_sans")?.Trim() is { Length: > 0 } rawSans)
             {
                 foreach (var s in rawSans.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))

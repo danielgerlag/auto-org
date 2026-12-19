@@ -217,6 +217,19 @@ class E2BSandboxProvider:
     ) -> tuple[Any, SandboxLeaseRef, bool, bool]:
         network = _network_policy(profile_cfg, self._cfg, resolver=getattr(self, "_proxy_host_resolver", None))
         existing = self._lease_store.load(agent_name, thread_key)
+        profile_hash = compute_profile_hash(profile_cfg, self._base_dir)
+        requested_egress = str(profile_cfg.get("egress", "deny_all")).strip().lower()
+        if (
+            existing is not None
+            and requested_egress in ("deny_all", "proxy_only")
+            and existing.profile_hash != profile_hash
+        ):
+            raise SandboxError(
+                "PROVIDER_ERROR",
+                f"Existing E2B sandbox '{existing.sandbox_id}' was provisioned with a different profile (hash={existing.profile_hash}) "
+                f"and cannot be safely reused under egress='{requested_egress}'. "
+                "Destroy the existing sandbox lease before re-acquiring with the updated egress policy.",
+            )
         created = existing is None
         sandbox_id = existing.sandbox_id if existing else compute_sandbox_id("e2b", agent_name, thread_key, self._org_scope)
         now = utc_now_iso()
