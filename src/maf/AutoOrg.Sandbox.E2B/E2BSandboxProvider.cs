@@ -270,6 +270,7 @@ public sealed class E2BSandboxProvider : IAgentSandboxProvider
         var activeKey = Key(agentName, threadKey);
         var hooks = _ctx.AttachRuntimeHooks?.Invoke(profile, agentName, threadKey);
         string? remoteCreatedId = null;
+        E2BSandbox? gatedStale = null;
 
         try
         {
@@ -289,7 +290,11 @@ public sealed class E2BSandboxProvider : IAgentSandboxProvider
                 catch (E2BStaleSandboxException staleEx)
                 {
                     if (_active.TryRemove(activeKey, out var staleSbx))
+                    {
+                        staleSbx.BeginRecovery();
+                        gatedStale = staleSbx;
                         staleSbx.RevokeHooks();
+                    }
                     RecordAudit("lifecycle", agentName, threadKey,
                         $"Detected stale E2B sandbox '{sandboxId}' during connect (HTTP {(int)staleEx.StatusCode}); provisioning replacement.");
                     created = true;
@@ -373,7 +378,11 @@ public sealed class E2BSandboxProvider : IAgentSandboxProvider
                     try { hooks?.Revoke(); } catch { }
                     hooks = null;
                     if (_active.TryRemove(activeKey, out var staleSbx))
+                    {
+                        staleSbx.BeginRecovery();
+                        gatedStale = staleSbx;
                         staleSbx.RevokeHooks();
+                    }
                     RecordAudit("lifecycle", agentName, threadKey,
                         $"Detected stale E2B sandbox '{sandboxId}' during setup (HTTP {(int)staleEx.StatusCode}); provisioning replacement.");
                     return await ProvisionSandboxAsync(
@@ -426,6 +435,10 @@ public sealed class E2BSandboxProvider : IAgentSandboxProvider
             }
 
             throw;
+        }
+        finally
+        {
+            gatedStale?.AbortRecovery();
         }
     }
 
@@ -631,7 +644,7 @@ public sealed class E2BSandboxProvider : IAgentSandboxProvider
         {
             if (_active.TryRemove(Key(agentName, threadKey), out var sandbox))
             {
-                await sandbox.DestroyAsync(purgeWorkspace, ct).ConfigureAwait(false);
+                await sandbox.DestroyUnderLockAsync(purgeWorkspace, ct).ConfigureAwait(false);
                 return true;
             }
 
@@ -1466,10 +1479,48 @@ public sealed class E2BSandboxProvider : IAgentSandboxProvider
 
         public async Task DestroyAsync(bool purgeWorkspace = false, CancellationToken ct = default)
         {
-            MarkDestroyed();
-            provider._active.TryRemove(new KeyValuePair<string, E2BSandbox>(Key(AgentName, ThreadKey), this));
+            var gate = provider.GetSandboxLock(AgentName, ThreadKey);
+            await gate.WaitAsync(ct).ConfigureAwait(false);
+            try
+            {
+                await DestroyUnderLockAsync(purgeWorkspace, ct).ConfigureAwait(false);
+            }
+            finally
+            {
+                gate.Release();
+            }
+        }
+
+        internal async Task DestroyUnderLockAsync(bool purgeWorkspace, CancellationToken ct)
+        {
+            string targetSandboxId;
+            lock (_activityLock)
+            {
+                targetSandboxId = SandboxId;
+                _destroyed = true;
+                _reaped = true;
+            }
+
+            var activeKey = Key(AgentName, ThreadKey);
+            if (provider._active.TryGetValue(activeKey, out var currentActive)
+                && !ReferenceEquals(currentActive, this))
+            {
+                RevokeHooks();
+                _accessToken = null;
+                return;
+            }
+
+            var stored = await ctx.LeaseStore.LoadAsync(AgentName, ThreadKey, ct).ConfigureAwait(false);
+            if (stored is not null && !string.Equals(stored.SandboxId, targetSandboxId, StringComparison.Ordinal))
+            {
+                RevokeHooks();
+                _accessToken = null;
+                return;
+            }
+
+            provider._active.TryRemove(new KeyValuePair<string, E2BSandbox>(activeKey, this));
             RevokeHooks();
-            await provider.DeleteRemoteAsync(SandboxId, ct).ConfigureAwait(false);
+            await provider.DeleteRemoteAsync(targetSandboxId, ct).ConfigureAwait(false);
             _accessToken = null;
             if (purgeWorkspace)
                 await ctx.LeaseStore.DeleteAsync(AgentName, ThreadKey, ct).ConfigureAwait(false);
@@ -1483,7 +1534,7 @@ public sealed class E2BSandboxProvider : IAgentSandboxProvider
                 await ctx.LeaseStore.SaveAsync(_lease, ct).ConfigureAwait(false);
             }
             provider.RecordAudit("lifecycle", AgentName, ThreadKey,
-                $"Destroyed E2B sandbox '{SandboxId}' (purge={purgeWorkspace}).");
+                $"Destroyed E2B sandbox '{targetSandboxId}' (purge={purgeWorkspace}).");
         }
 
         public ValueTask DisposeAsync()

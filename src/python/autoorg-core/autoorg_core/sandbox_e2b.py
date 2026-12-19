@@ -441,6 +441,7 @@ class E2BSandboxProvider:
         now = utc_now_iso()
         hooks = self._attach_hooks(profile_cfg, agent_name, thread_key) if self._attach_hooks else None
         remote_created_id: str | None = None
+        gated_stale: E2BSandbox | None = None
         try:
             merged_env = _build_merged_remote_env(profile_cfg, self._cfg, hooks, None)
             response: dict[str, Any] = {}
@@ -453,6 +454,8 @@ class E2BSandboxProvider:
                 except _E2BStaleSandboxError as stale_exc:
                     stale_sbx = self._active.pop((agent_name, thread_key), None)
                     if stale_sbx is not None:
+                        stale_sbx._begin_recovery()
+                        gated_stale = stale_sbx
                         stale_sbx.revoke_hooks()
                     self._record_audit(
                         "lifecycle",
@@ -552,6 +555,8 @@ class E2BSandboxProvider:
                         hooks = None
                     stale_sbx = self._active.pop((agent_name, thread_key), None)
                     if stale_sbx is not None:
+                        stale_sbx._begin_recovery()
+                        gated_stale = stale_sbx
                         stale_sbx.revoke_hooks()
                     self._record_audit(
                         "lifecycle",
@@ -603,6 +608,9 @@ class E2BSandboxProvider:
                     [acquisition_error, *cleanup_errors],
                 )
             raise
+        finally:
+            if gated_stale is not None:
+                gated_stale._abort_recovery()
 
     def snapshot(self, agent_name: str, thread_key: str) -> SandboxLeaseRef | None:
         sandbox = self._active.get((agent_name, thread_key))
@@ -613,7 +621,7 @@ class E2BSandboxProvider:
         with lock:
             sandbox = self._active.pop((agent_name, thread_key), None)
             if sandbox is not None:
-                sandbox.destroy(purge_workspace=purge_workspace)
+                sandbox._destroy_under_lock(purge_workspace=purge_workspace)
                 return True
             lease = self._lease_store.load(agent_name, thread_key)
             if lease is None:
@@ -1142,11 +1150,28 @@ class E2BSandbox(_BaseRemoteSandbox):
         return self.current_lease
 
     def destroy(self, purge_workspace: bool = False) -> None:
-        self._mark_destroyed()
-        if self._provider._active.get((self.agent_name, self.thread_key)) is self:
-            self._provider._active.pop((self.agent_name, self.thread_key), None)
+        lock = self._provider._get_sandbox_lock(self.agent_name, self.thread_key)
+        with lock:
+            self._destroy_under_lock(purge_workspace=purge_workspace)
+
+    def _destroy_under_lock(self, purge_workspace: bool = False) -> None:
+        with self._activity_lock:
+            target_sandbox_id = self.sandbox_id
+            self._destroyed = True
+            self._reaped = True
+        active_key = (self.agent_name, self.thread_key)
+        current_active = self._provider._active.get(active_key)
+        if current_active is not None and current_active is not self:
+            self.revoke_hooks()
+            return
+        stored = self._provider._lease_store.load(self.agent_name, self.thread_key)
+        if stored is not None and stored.sandbox_id != target_sandbox_id:
+            self.revoke_hooks()
+            return
+        if current_active is self:
+            self._provider._active.pop(active_key, None)
         self.revoke_hooks()
-        self._provider._delete_remote(self.sandbox_id)
+        self._provider._delete_remote(target_sandbox_id)
         if purge_workspace:
             self._provider._lease_store.delete(self.agent_name, self.thread_key)
         else:
@@ -1154,7 +1179,7 @@ class E2BSandbox(_BaseRemoteSandbox):
             self.current_lease.last_active_utc = utc_now_iso()
             self.current_lease.metadata["explicitlyDestroyed"] = "true"
             self._provider._lease_store.save(self.current_lease)
-        self._provider._record_audit("lifecycle", self.agent_name, self.thread_key, f"Deleted E2B sandbox '{self.sandbox_id}'.")
+        self._provider._record_audit("lifecycle", self.agent_name, self.thread_key, f"Deleted E2B sandbox '{target_sandbox_id}'.")
 
 
 def create_e2b_sandbox_provider(sandboxes_cfg: dict[str, Any], **kwargs: Any) -> E2BSandboxProvider:

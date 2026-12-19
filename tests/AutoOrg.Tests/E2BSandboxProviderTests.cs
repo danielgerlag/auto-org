@@ -1635,6 +1635,83 @@ public sealed class E2BSandboxProviderTests
         Assert.Equal("sbx-pd-2", fresh.Sandbox.SandboxId);
     }
 
+    [Fact]
+    public async Task Connect502Replacement_GatesOldHandleCommands_AndObsoleteHandleDestroyPreservesReplacementLease()
+    {
+        var createCount = 0;
+        var secondCreateEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseSecondCreate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var executedOnOldAfter502 = false;
+        var deletedIds = new List<string>();
+
+        var handler = new MockHandler(async (request, ct) =>
+        {
+            var captured = await CaptureAsync(request, ct);
+            if (captured.Uri.AbsolutePath == "/v2/sandboxes")
+            {
+                var id = Interlocked.Increment(ref createCount);
+                if (id == 2)
+                {
+                    secondCreateEntered.TrySetResult();
+                    await releaseSecondCreate.Task.WaitAsync(ct);
+                }
+                return JsonResponse($$"""{"sandboxID":"sbx-{{id}}","envdAccessToken":"tok-{{id}}"}""");
+            }
+            if (captured.Uri.AbsolutePath == "/v2/sandboxes/sbx-1/connect")
+                return new HttpResponseMessage(HttpStatusCode.BadGateway) { Content = new StringContent("bad gateway") };
+            if (captured.Uri.AbsolutePath == "/process.Process/Start")
+            {
+                var sbxId = Header(captured, "E2b-Sandbox-Id");
+                using var frame = DecodeRequestFrame(captured.Body);
+                var proc = frame.RootElement.GetProperty("process");
+                if (sbxId == "sbx-1" && proc.GetProperty("cmd").GetString() == "/bin/sh")
+                    executedOnOldAfter502 = true;
+                return ProcessResponse("""{"event":{"start":{"pid":1}}}""", """{"event":{"end":{"exited":true}}}""");
+            }
+            if (captured.Method == HttpMethod.Delete && captured.Uri.AbsolutePath.StartsWith("/sandboxes/", StringComparison.Ordinal))
+            {
+                deletedIds.Add(captured.Uri.AbsolutePath["/sandboxes/".Length..]);
+                return new HttpResponseMessage(HttpStatusCode.NoContent);
+            }
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        });
+        using var http = new HttpClient(handler);
+        var leaseStore = new TestLeaseStore();
+        await using var provider = new E2BSandboxProvider(new SandboxProviderContext(
+            new SandboxBindingEntry("e2b", Options: new Dictionary<string, string> { ["api_key"] = "key" }),
+            null, leaseStore, null, "node"), http);
+        var profile = new SandboxProfileEntry("profile", Image: "base", Egress: "allow_all");
+
+        var first = await provider.AcquireAsync("agent", "thread", profile);
+        Assert.Equal("sbx-1", first.Sandbox.SandboxId);
+
+        // Second acquire gets 502 on /connect and pauses during replacement creation.
+        var reacquireTask = provider.AcquireAsync("agent", "thread", profile);
+        await secondCreateEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        // Command on old handle arriving during replacement must be gated and never hit sbx-1.
+        var oldExecTask = first.Sandbox.ExecAsync(new SandboxExecRequest("echo write-old"));
+        await Task.Delay(50);
+        Assert.False(executedOnOldAfter502);
+
+        releaseSecondCreate.TrySetResult();
+        var replacement = await reacquireTask;
+        Assert.Equal("sbx-2", replacement.Sandbox.SandboxId);
+
+        var ex = await Assert.ThrowsAsync<SandboxException>(() => oldExecTask);
+        Assert.Contains("obsolete", ex.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.False(executedOnOldAfter502);
+
+        // Destroying the retained obsolete handle must NOT delete or overwrite sbx-2's lease.
+        await first.Sandbox.DestroyAsync(purgeWorkspace: true);
+        await first.Sandbox.DestroyAsync(purgeWorkspace: false);
+        var persisted = await leaseStore.LoadAsync("agent", "thread");
+        Assert.NotNull(persisted);
+        Assert.Equal("sbx-2", persisted!.SandboxId);
+        Assert.Equal("running", persisted.State);
+        Assert.Empty(deletedIds);
+    }
+
     private sealed class ThrowingSaveLeaseStore : ISandboxLeaseStore
     {
         public string BackendDescription => "throwing-test";

@@ -1470,3 +1470,89 @@ def test_e2b_pause_then_destroy_without_purge_rejects_retained_handle_execution(
         assert fresh_sbx.sandbox_id == "sbx-pd-2"
     finally:
         provider.close()
+
+
+def test_e2b_connect_502_replacement_gates_old_handle_and_obsolete_destroy_preserves_lease() -> None:
+    import threading
+
+    create_count = 0
+    counter_lock = threading.Lock()
+    second_create_entered = threading.Event()
+    release_second_create = threading.Event()
+    state = {"executed_on_old": False}
+    deleted_ids: list[str] = []
+
+    def opener(request, timeout=0):
+        nonlocal create_count
+        path = urlparse(request.full_url).path
+        if path == "/v2/sandboxes":
+            with counter_lock:
+                create_count += 1
+                cid = create_count
+            if cid == 2:
+                second_create_entered.set()
+                assert release_second_create.wait(timeout=5.0)
+            return _Response(json.dumps({"sandboxID": f"sbx-{cid}", "envdAccessToken": f"tok-{cid}"}).encode())
+        if path == "/v2/sandboxes/sbx-1/connect":
+            raise HTTPError(request.full_url, 502, "bad gateway", None, None)
+        if path == "/process.Process/Start":
+            sbx_id = _headers(request)["e2b-sandbox-id"]
+            proc = json.loads(request.data[5:].decode())["process"]
+            if sbx_id == "sbx-1" and proc["cmd"] == "/bin/sh":
+                state["executed_on_old"] = True
+            return _Response(_start_response({"start": {"pid": 1}}, {"end": {"exited": True}}, terminal={}))
+        if request.get_method() == "DELETE" and path.startswith("/sandboxes/"):
+            deleted_ids.append(path[len("/sandboxes/"):])
+            return _Response()
+        raise AssertionError(path)
+
+    lease_store = ThreadBackedSandboxLeaseStore(InMemoryThreadStore())
+    provider = E2BSandboxProvider(
+        {"backend": "e2b", "api_key": "test-key", "profiles": {}},
+        base_dir=None,
+        lease_store=lease_store,
+        host_node="tests",
+        http_open=opener,
+    )
+    try:
+        profile = {"image": "base", "egress": "allow_all"}
+        first_sbx, _, _, _ = provider.acquire("Agent", "thread", "profile", profile)
+        assert first_sbx.sandbox_id == "sbx-1"
+
+        reacquire_res: list = []
+        t_reacquire = threading.Thread(target=lambda: reacquire_res.append(provider.acquire("Agent", "thread", "profile", profile)))
+        t_reacquire.start()
+        assert second_create_entered.wait(timeout=5.0)
+
+        old_errors: list[BaseException] = []
+
+        def run_old():
+            try:
+                first_sbx.exec("echo write-old")
+            except BaseException as exc:
+                old_errors.append(exc)
+
+        t_old = threading.Thread(target=run_old)
+        t_old.start()
+        threading.Event().wait(0.05)
+        assert state["executed_on_old"] is False
+
+        release_second_create.set()
+        t_reacquire.join(timeout=5.0)
+        t_old.join(timeout=5.0)
+
+        assert reacquire_res[0][0].sandbox_id == "sbx-2"
+        assert len(old_errors) == 1 and isinstance(old_errors[0], SandboxError)
+        assert "obsolete" in str(old_errors[0]).lower()
+        assert state["executed_on_old"] is False
+
+        # Destroying the retained obsolete handle must NOT delete or overwrite sbx-2's lease.
+        first_sbx.destroy(purge_workspace=True)
+        first_sbx.destroy(purge_workspace=False)
+        persisted = lease_store.load("Agent", "thread")
+        assert persisted is not None
+        assert persisted.sandbox_id == "sbx-2"
+        assert persisted.state == "running"
+        assert deleted_ids == []
+    finally:
+        provider.close()
