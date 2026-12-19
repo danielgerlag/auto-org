@@ -696,3 +696,74 @@ def test_e2b_lease_save_failure_after_create_deletes_remote_sandbox_and_revokes_
         assert deleted == ["sbx-save-fail"]
     finally:
         provider.close()
+
+
+def test_e2b_reap_idle_skips_other_host_nodes_inflight_commands_and_recent_timeouts() -> None:
+    import threading
+    from datetime import datetime, timedelta, timezone
+    from autoorg_core.sandbox import SandboxLeaseRef
+
+    deleted = []
+    exec_started = threading.Event()
+    release_exec = threading.Event()
+
+    def opener(request, timeout=0):
+        path = urlparse(request.full_url).path
+        if path == "/v2/sandboxes":
+            return _Response(b'{"sandboxID":"sbx-inflight","envdAccessToken":"token"}')
+        if path == "/process.Process/Start":
+            proc = json.loads(request.data[5:].decode())["process"]
+            if proc["cmd"] == "/bin/mkdir":
+                return _Response(_start_response({"start": {"pid": 1}}, {"end": {"exited": True}}, terminal={}))
+            if proc["args"][1] == "hold":
+                exec_started.set()
+                release_exec.wait(timeout=5.0)
+                return _Response(_start_response({"start": {"pid": 2}}, {"end": {"exited": True}}, terminal={}))
+            if proc["args"][1] == "timeout-me":
+                start = _frame({"event": {"start": {"pid": 3}}})
+                return _Response(start, timeout_after=2)
+        if path == "/process.Process/SendSignal":
+            return _Response(b"{}")
+        if request.get_method() == "DELETE" and path.startswith("/sandboxes/"):
+            deleted.append(path[len("/sandboxes/"):])
+            return _Response()
+        raise AssertionError(f"unhandled {request.get_method()} {path}")
+
+    lease_store = ThreadBackedSandboxLeaseStore(InMemoryThreadStore())
+    old_iso = (datetime.now(timezone.utc) - timedelta(minutes=30)).isoformat().replace("+00:00", "Z")
+    lease_store.save(SandboxLeaseRef("Agent", "remote-node", "p", "h", "e2b", "sbx-other-node",
+                                     "other-node", "running", created_at_utc=old_iso, last_active_utc=old_iso))
+
+    provider = E2BSandboxProvider(
+        {"backend": "e2b", "api_key": "test-key", "profiles": {}},
+        base_dir=None,
+        lease_store=lease_store,
+        host_node="node-a",
+        http_open=opener,
+    )
+    try:
+        sandbox, lease, _, _ = provider.acquire("Agent", "local-thread", "profile", {"image": "base", "egress": "allow_all"})
+        lease.created_at_utc = old_iso
+        lease.last_active_utc = old_iso
+        lease_store.save(lease)
+
+        results = []
+        worker = threading.Thread(target=lambda: results.append(sandbox.exec("hold", timeout_sec=10)))
+        worker.start()
+        assert exec_started.wait(timeout=5.0)
+        assert provider.reap_idle(0.0, snapshot_on_idle=False) == 0
+        assert deleted == []
+        release_exec.set()
+        worker.join(timeout=5.0)
+        assert len(results) == 1 and results[0].exit_code == 0
+
+        lease.created_at_utc = old_iso
+        lease.last_active_utc = old_iso
+        lease_store.save(lease)
+        timed_out = sandbox.exec("timeout-me", timeout_sec=1)
+        assert timed_out.timed_out is True
+        assert provider.reap_idle(300.0, snapshot_on_idle=False) == 0
+        assert deleted == []
+        assert lease_store.load("Agent", "remote-node").state == "running"
+    finally:
+        provider.close()

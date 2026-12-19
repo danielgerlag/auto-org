@@ -596,6 +596,8 @@ class E2BSandboxProvider:
         for candidate in self._lease_store.list_leases(None):
             if str(candidate.backend or "").lower() != self.backend_name:
                 continue
+            if candidate.host_node and candidate.host_node != self._host_node:
+                continue
             if snapshot_on_idle:
                 if str(candidate.state or "").lower() != "running":
                     continue
@@ -614,6 +616,8 @@ class E2BSandboxProvider:
                 lease = self._lease_store.load(candidate.agent_name, candidate.thread_key)
                 if lease is None or str(lease.backend or "").lower() != self.backend_name:
                     continue
+                if lease.host_node and lease.host_node != self._host_node:
+                    continue
                 if snapshot_on_idle:
                     if str(lease.state or "").lower() != "running":
                         continue
@@ -631,6 +635,9 @@ class E2BSandboxProvider:
                 exec_ts = getattr(active_sbx, "_last_exec_ts", None) if active_sbx is not None else None
                 last_ts = exec_ts if (exec_ts is not None and (stored_ts is None or exec_ts > stored_ts)) else stored_ts
                 if last_ts is None or last_ts >= cutoff:
+                    continue
+
+                if active_sbx is not None and not active_sbx._try_begin_reap():
                     continue
 
                 if snapshot_on_idle:
@@ -652,6 +659,8 @@ class E2BSandboxProvider:
                             else f"Reaped already-missing idle E2B sandbox '{lease.sandbox_id}' (idle_ttl_sec={idle_ttl_sec}).",
                         )
                     except Exception as exc:
+                        if active_sbx is not None:
+                            active_sbx._cancel_reap()
                         self._record_audit(
                             "lifecycle",
                             lease.agent_name,
@@ -675,6 +684,8 @@ class E2BSandboxProvider:
                             f"Reaped idle E2B sandbox '{lease.sandbox_id}' (idle_ttl_sec={idle_ttl_sec}).",
                         )
                     except Exception as exc:
+                        if active_sbx is not None:
+                            active_sbx._cancel_reap()
                         self._record_audit(
                             "lifecycle",
                             lease.agent_name,
@@ -729,6 +740,20 @@ class E2BSandbox(_BaseRemoteSandbox):
         self._access_token = access_token
         self._last_exec_ts: float | None = None
         self._suppress_recovery_depth = 0
+        self._activity_lock = threading.Lock()
+        self._in_flight_execs = 0
+        self._reaped = False
+
+    def _try_begin_reap(self) -> bool:
+        with self._activity_lock:
+            if self._in_flight_execs > 0 or self._reaped:
+                return False
+            self._reaped = True
+            return True
+
+    def _cancel_reap(self) -> None:
+        with self._activity_lock:
+            self._reaped = False
 
     @contextmanager
     def _suppress_recovery(self):
@@ -751,6 +776,8 @@ class E2BSandbox(_BaseRemoteSandbox):
         self._hooks_attached_monotonic = time.monotonic()
         self._access_token = access_token
         self._readonly = readonly_set
+        with self._activity_lock:
+            self._reaped = False
         return self
 
     def _request_timeout(self, response: Any, deadline: float) -> None:
@@ -806,9 +833,44 @@ class E2BSandbox(_BaseRemoteSandbox):
             exec_dir = resolve_jailed_posix_path(self.workdir, working_directory)[0]
         env = _build_merged_remote_env(self._profile, self._provider._cfg, self._hooks, extra_env)
         current_sandbox_id = self.sandbox_id
+        entered = False
+        with self._activity_lock:
+            if not self._reaped:
+                self._in_flight_execs += 1
+                entered = True
+        if not entered:
+            if allow_recovery:
+                self._provider._recover_stale_sandbox(self, self._profile, current_sandbox_id)
+                return self._exec_internal(
+                    command,
+                    working_directory=working_directory,
+                    timeout_sec=timeout_sec,
+                    extra_env=extra_env,
+                    allow_recovery=False,
+                )
+            raise SandboxError("PROVIDER_ERROR", f"E2B sandbox '{current_sandbox_id}' is no longer active.")
+
+        def _exit_exec() -> None:
+            nonlocal entered
+            if not entered:
+                return
+            entered = False
+            self._last_exec_ts = time.time()
+            with self._activity_lock:
+                self._in_flight_execs -= 1
+
+        self._last_exec_ts = time.time()
         try:
             result = self._run_process("/bin/sh", ["-c", command], env, exec_dir, timeout_sec)
+            if (
+                not self._reaped
+                and self.current_lease.state == "running"
+                and self._provider._active.get((self.agent_name, self.thread_key)) is self
+            ):
+                self.current_lease.last_active_utc = utc_now_iso()
+                self._provider._lease_store.save(self.current_lease)
         except _E2BStaleSandboxError:
+            _exit_exec()
             if not allow_recovery:
                 raise
             self._provider._recover_stale_sandbox(self, self._profile, current_sandbox_id)
@@ -819,9 +881,8 @@ class E2BSandbox(_BaseRemoteSandbox):
                 extra_env=extra_env,
                 allow_recovery=False,
             )
-        self._last_exec_ts = time.time()
-        self.current_lease.last_active_utc = utc_now_iso()
-        self._provider._lease_store.save(self.current_lease)
+        finally:
+            _exit_exec()
         self._provider._record_audit(
             "exec",
             self.agent_name,

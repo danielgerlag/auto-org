@@ -605,6 +605,9 @@ public sealed class E2BSandboxProvider : IAgentSandboxProvider
             ct.ThrowIfCancellationRequested();
             if (!string.Equals(candidate.Backend, BackendName, StringComparison.OrdinalIgnoreCase))
                 continue;
+            if (!string.IsNullOrWhiteSpace(candidate.HostNode)
+                && !string.Equals(candidate.HostNode, _ctx.HostNodeId, StringComparison.Ordinal))
+                continue;
             if (snapshotOnIdle
                 ? !string.Equals(candidate.State, "running", StringComparison.OrdinalIgnoreCase)
                 : !IsLiveLeaseState(candidate.State))
@@ -623,6 +626,8 @@ public sealed class E2BSandboxProvider : IAgentSandboxProvider
                 var lease = await _ctx.LeaseStore.LoadAsync(candidate.AgentName, candidate.ThreadKey, ct).ConfigureAwait(false);
                 if (lease is null
                     || !string.Equals(lease.Backend, BackendName, StringComparison.OrdinalIgnoreCase)
+                    || (!string.IsNullOrWhiteSpace(lease.HostNode)
+                        && !string.Equals(lease.HostNode, _ctx.HostNodeId, StringComparison.Ordinal))
                     || (snapshotOnIdle
                         ? !string.Equals(lease.State, "running", StringComparison.OrdinalIgnoreCase)
                         : !IsLiveLeaseState(lease.State)))
@@ -634,6 +639,9 @@ public sealed class E2BSandboxProvider : IAgentSandboxProvider
                 var execLast = activeSbx?.LastExecUtc;
                 var lastActive = execLast is { } execTs && execTs > storedLast ? execTs : storedLast;
                 if (lastActive >= cutoff)
+                    continue;
+
+                if (activeSbx is not null && !activeSbx.TryBeginReap())
                     continue;
 
                 if (snapshotOnIdle)
@@ -657,8 +665,14 @@ public sealed class E2BSandboxProvider : IAgentSandboxProvider
                     }
                     catch (Exception ex) when (ex is not OperationCanceledException)
                     {
+                        activeSbx?.CancelReap();
                         RecordAudit("lifecycle", lease.AgentName, lease.ThreadKey,
                             $"Pause before idle reap failed for E2B sandbox '{lease.SandboxId}'; retaining sandbox: {ex.Message}");
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        activeSbx?.CancelReap();
+                        throw;
                     }
                 }
                 else
@@ -680,8 +694,14 @@ public sealed class E2BSandboxProvider : IAgentSandboxProvider
                     }
                     catch (Exception ex) when (ex is not OperationCanceledException)
                     {
+                        activeSbx?.CancelReap();
                         RecordAudit("lifecycle", lease.AgentName, lease.ThreadKey,
                             $"Delete during idle reap failed for E2B sandbox '{lease.SandboxId}'; retaining sandbox: {ex.Message}");
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        activeSbx?.CancelReap();
+                        throw;
                     }
                 }
             }
@@ -750,6 +770,28 @@ public sealed class E2BSandboxProvider : IAgentSandboxProvider
         private string? _accessToken = accessToken;
         private long _lastExecUtcTicks;
         private int _suppressRecoveryDepth;
+        private readonly object _activityLock = new();
+        private int _inFlightExecs;
+        private bool _reaped;
+
+        internal bool TryBeginReap()
+        {
+            lock (_activityLock)
+            {
+                if (_inFlightExecs > 0 || _reaped)
+                    return false;
+                _reaped = true;
+                return true;
+            }
+        }
+
+        internal void CancelReap()
+        {
+            lock (_activityLock)
+            {
+                _reaped = false;
+            }
+        }
 
         internal IDisposable SuppressRecovery()
         {
@@ -799,6 +841,10 @@ public sealed class E2BSandboxProvider : IAgentSandboxProvider
             _hooks = newHooks;
             _accessToken = newAccessToken;
             _readOnlySet = newReadOnlySet;
+            lock (_activityLock)
+            {
+                _reaped = false;
+            }
             return this;
         }
 
@@ -844,6 +890,38 @@ public sealed class E2BSandboxProvider : IAgentSandboxProvider
                 : SandboxConventions.ResolveJailedPosixPath(Workdir, request.WorkingDirectory).AbsolutePath;
             var env = CloudSandboxHelpers.BuildMergedRemoteEnv(profile, ctx.Binding, _hooks, request.ExtraEnv);
             var currentSandboxId = SandboxId;
+            bool entered = false;
+            lock (_activityLock)
+            {
+                if (!_reaped)
+                {
+                    _inFlightExecs++;
+                    entered = true;
+                }
+            }
+            if (!entered)
+            {
+                if (allowRecovery)
+                {
+                    await provider.RecoverStaleSandboxAsync(this, profile, currentSandboxId, ct).ConfigureAwait(false);
+                    return await ExecInternalAsync(request, allowRecovery: false, ct).ConfigureAwait(false);
+                }
+                throw new SandboxException(SandboxErrorCode.ProviderError,
+                    $"E2B sandbox '{currentSandboxId}' is no longer active.");
+            }
+
+            void ExitExec()
+            {
+                if (!entered) return;
+                entered = false;
+                TouchLastExecUtc();
+                lock (_activityLock)
+                {
+                    _inFlightExecs--;
+                }
+            }
+
+            TouchLastExecUtc();
             uint? processId = null;
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(Math.Max(1, request.TimeoutSeconds)));
             using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, timeout.Token);
@@ -853,7 +931,6 @@ public sealed class E2BSandboxProvider : IAgentSandboxProvider
                 var result = await StartProcessAsync("/bin/sh", ["-c", request.Command], env, execDir,
                     request.TimeoutSeconds, linked.Token, pid => processId = pid, detectStale: allowRecovery).ConfigureAwait(false);
                 stopwatch.Stop();
-                TouchLastExecUtc();
                 provider.RecordAudit("exec", AgentName, ThreadKey, "Executed command in E2B sandbox.",
                     new Dictionary<string, string>
                     {
@@ -864,6 +941,7 @@ public sealed class E2BSandboxProvider : IAgentSandboxProvider
             }
             catch (E2BStaleSandboxException) when (allowRecovery)
             {
+                ExitExec();
                 await provider.RecoverStaleSandboxAsync(this, profile, currentSandboxId, ct).ConfigureAwait(false);
                 return await ExecInternalAsync(request, allowRecovery: false, ct).ConfigureAwait(false);
             }
@@ -885,6 +963,10 @@ public sealed class E2BSandboxProvider : IAgentSandboxProvider
                 provider.RecordAudit("exec", AgentName, ThreadKey, "Command cancelled in E2B sandbox.",
                     new Dictionary<string, string> { ["cancelled"] = "true" });
                 throw;
+            }
+            finally
+            {
+                ExitExec();
             }
         }
 

@@ -948,6 +948,82 @@ public sealed class E2BSandboxProviderTests
         Assert.Equal(["sbx-save-fail"], deleted);
     }
 
+    [Fact]
+    public async Task ReapIdleAsync_SkipsOtherHostNodes_InFlightCommands_AndRecentTimeouts()
+    {
+        var deleted = new List<string>();
+        var execStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseExec = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var handler = new MockHandler(async (request, ct) =>
+        {
+            var path = request.RequestUri!.AbsolutePath;
+            if (path == "/v2/sandboxes")
+                return JsonResponse("""{"sandboxID":"sbx-inflight","envdAccessToken":"token"}""");
+            if (path == "/process.Process/Start")
+            {
+                var captured = await CaptureAsync(request, ct);
+                using var frame = DecodeRequestFrame(captured.Body);
+                var cmd = frame.RootElement.GetProperty("process").GetProperty("cmd").GetString();
+                if (cmd == "/bin/mkdir")
+                    return ProcessResponse("""{"event":{"start":{"pid":1}}}""", """{"event":{"end":{"exited":true}}}""");
+                var arg = frame.RootElement.GetProperty("process").GetProperty("args")[1].GetString();
+                if (arg == "hold")
+                {
+                    execStarted.TrySetResult();
+                    await releaseExec.Task.WaitAsync(ct);
+                    return ProcessResponse("""{"event":{"start":{"pid":2}}}""", """{"event":{"end":{"exited":true}}}""");
+                }
+                if (arg == "timeout-me")
+                {
+                    var blocked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                    return new HttpResponseMessage(HttpStatusCode.OK)
+                    {
+                        Content = new StreamContent(new BlockingAfterPrefixStream(
+                            EncodeFrame(Encoding.UTF8.GetBytes("""{"event":{"start":{"pid":3}}}""")), blocked))
+                    };
+                }
+            }
+            if (path == "/process.Process/SendSignal")
+                return JsonResponse("{}");
+            if (request.Method == HttpMethod.Delete && path.StartsWith("/sandboxes/", StringComparison.Ordinal))
+            {
+                deleted.Add(path["/sandboxes/".Length..]);
+                return new HttpResponseMessage(HttpStatusCode.NoContent);
+            }
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        });
+        using var http = new HttpClient(handler);
+        var leaseStore = new TestLeaseStore();
+        var oldTime = DateTimeOffset.UtcNow - TimeSpan.FromMinutes(30);
+        await leaseStore.SaveAsync(new SandboxLeaseRef(1, "agent", "remote-node", "p", "h", "e2b", "sbx-other-node",
+            "other-node", "running", CreatedAtUtc: oldTime, LastActiveUtc: oldTime));
+
+        await using var provider = new E2BSandboxProvider(new SandboxProviderContext(
+            new SandboxBindingEntry("e2b", Options: new Dictionary<string, string> { ["api_key"] = "key" }),
+            null, leaseStore, null, "node-a"), http);
+
+        var acquired = await provider.AcquireAsync("agent", "local-thread",
+            new SandboxProfileEntry("profile", Image: "base", Egress: "allow_all"));
+        // Backdate stored lease so only in-flight tracking / timeout refresh prevents reaping.
+        await leaseStore.SaveAsync(acquired.Lease with { CreatedAtUtc = oldTime, LastActiveUtc = oldTime });
+
+        // 1. In-flight command blocks reaping (even without IsTurnActive) and other-node lease is skipped.
+        var inFlight = acquired.Sandbox.ExecAsync(new SandboxExecRequest("hold", TimeoutSeconds: 30));
+        await execStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(0, await provider.ReapIdleAsync(TimeSpan.Zero, snapshotOnIdle: false));
+        Assert.Empty(deleted);
+        releaseExec.TrySetResult();
+        Assert.Equal(0, (await inFlight).ExitCode);
+
+        // 2. Timeout updates LastExecUtc so a sandbox whose command just timed out is not treated as idle.
+        await leaseStore.SaveAsync(acquired.Lease with { CreatedAtUtc = oldTime, LastActiveUtc = oldTime });
+        var timedOut = await acquired.Sandbox.ExecAsync(new SandboxExecRequest("timeout-me", TimeoutSeconds: 1));
+        Assert.True(timedOut.TimedOut);
+        Assert.Equal(0, await provider.ReapIdleAsync(TimeSpan.FromMinutes(5), snapshotOnIdle: false));
+        Assert.Empty(deleted);
+        Assert.Equal("running", (await leaseStore.LoadAsync("agent", "remote-node"))?.State);
+    }
+
     private sealed class ThrowingSaveLeaseStore : ISandboxLeaseStore
     {
         public string BackendDescription => "throwing-test";
