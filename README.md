@@ -10,32 +10,13 @@
 
 `auto-org` separates organizational rules (tool permissions, human approval gates, memory compartments, and state invariants) from prompts and application code. Write the rules in one `.aorg` file, verify them offline before spending an LLM token, and run the same compiled bundle (`*.orgir.json`) on `aorg-server`, `.NET 10` (MAF / Orleans), or `Python 3.12` (LangGraph / Deep Agents).
 
+![SimpleSupportDesk flow: CustomerTicket through ScreenTicket judge, SupportAgent, RefundGateActor, Manager approval gate, and PaymentApi outbox](./docs/public/diagrams/support-desk-flow.svg)
+
 ## What `.aorg` looks like
 
-```aorg
-// Statically blocks every AI agent from calling PaymentApi directly
-policy FinancialControls {
-  deny agent(*) -> tool(PaymentApi)
-}
+![Syntax-highlighted desk.aorg snippet showing FinancialControls policy, RefundTier decision table, and SupportGuarantees verification block](./docs/public/diagrams/aorg-snippet.svg)
 
-// Pure deterministic routing table (completeness proved by SMT)
-decision RefundTier(usd: Int) -> Str by table(first) {
-  when usd <= 0   => "ReplyOnly"
-  when usd <= 100 => "AutoPay"
-  when true       => "NeedsManager"
-}
-
-// Checked offline assuming SupportAgent can emit any valid message (even if prompt-injected)
-verify SupportGuarantees {
-  bounds { Id: {"T1"} refund_usd: {0, 40, 250} MaxMailboxes: {4} MaxAgentSteps: {2} }
-  world_emit Customer : CustomerTicket -> RefundGateActor
-  effect RefundRequiresApproval:
-    always on PaymentApi.issue_refund(ticket_id, amount_usd) from RefundGateActor:
-      amount_usd > 100 implies approved_by(Manager, ticket_id, amount_usd)
-  effect OneRefundPerTicket:
-    at_most_once on PaymentApi.issue_refund(ticket_id, amount_usd) from RefundGateActor by ticket_id
-}
-```
+*Excerpt from [`examples/SimpleSupportDesk/desk.aorg`](./examples/SimpleSupportDesk/desk.aorg).*
 
 ## Quick start (offline, no API keys)
 
