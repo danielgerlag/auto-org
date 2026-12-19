@@ -33,7 +33,7 @@ public static class ProofCertifier
 
     public static ProofCertificationResult Certify(OrgSpec spec, string backend = "bfs", string? emitDir = null,
         Action<string>? progress = null, InductionOptions? inductionOptions = null, bool failOnVacuity = false,
-        Action<VerifyDecl, VerificationReport>? onModel = null)
+        Action<VerifyDecl, VerificationReport>? onModel = null, Func<VerifyDecl, DomainRefinement>? refineDomains = null)
     {
         backend = backend.ToLowerInvariant();
         if (!Backends.Contains(backend))
@@ -89,7 +89,9 @@ public static class ProofCertifier
 
         foreach (var v in spec.Verifications)
         {
-            var bounded = v.BoundedPart();
+            // Refined domains only add representatives; the certificate records them next to the derived domains.
+            var refinement = refineDomains?.Invoke(v) is { IsEmpty: false } r ? r : null;
+            var bounded = refinement?.Apply(v.BoundedPart()) ?? v.BoundedPart();
             if (spec.Domains.Count > 0)
             {
                 var comp = CompositionalVerifier.Verify(spec, bounded);
@@ -113,7 +115,7 @@ public static class ProofCertifier
             }
             bfsStates += rep.ExploredStates;
             bfsTrans += rep.TransitionsExplored;
-            bounds.Add(DescribeBounds(v, rep));
+            bounds.Add(DescribeBounds(v, rep) with { RefinedBounds = refinement?.AsBounds() });
             foreach (var property in BoundedResults(v, rep))
             {
                 properties.Add(property);
@@ -130,7 +132,7 @@ public static class ProofCertifier
                 case "tlc":
                 {
                     progress?.Invoke($"Verifying {v.Name} with TLA+ TLC...");
-                    var tlc = TlcRunner.VerifyOrgSpec(spec, v, emitDir);
+                    var tlc = TlcRunner.VerifyOrgSpec(spec, refinement?.Apply(v) ?? v, emitDir);
                     if (!tlc.Passed)
                     {
                         failures.Add(tlc.BackendError is { } err ? $"[TLC ERROR] {v.Name}: {err}" : $"[TLC FAIL] {v.Name}: {tlc.ViolatedProperty}");
@@ -144,7 +146,7 @@ public static class ProofCertifier
                 case "apalache":
                 {
                     progress?.Invoke($"Verifying {v.Name} with Apalache...");
-                    var apa = SymbolicBackends.RunApalache(spec, v, emitDir);
+                    var apa = SymbolicBackends.RunApalache(spec, refinement?.Apply(v) ?? v, emitDir);
                     if (!apa.Passed)
                     {
                         failures.Add($"[APALACHE FAIL] {v.Name}: {apa.Summary}");

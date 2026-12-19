@@ -174,7 +174,7 @@ public sealed class InductionOptions
 /// suspension points and resumed on an arbitrary invariant-satisfying state with their pending writes rebased.
 /// </para>
 /// </summary>
-public static class InductiveInvariantProver
+public static partial class InductiveInvariantProver
 {
     private sealed record Pred(string Name, string QuantVar, Expr Expr, bool Original);
 
@@ -415,7 +415,7 @@ public static class InductiveInvariantProver
 
     // ==================================================================================================
 
-    private sealed class ProverContext(OrgSpec spec, InductionOptions options, SmtSolverInfo solver) : IDisposable
+    private sealed partial class ProverContext(OrgSpec spec, InductionOptions options, SmtSolverInfo solver) : IDisposable
     {
         // Portable artifacts must not depend on Z3's (_ map and) extension.
         private bool UseArrayMaps => options.Artifacts is null && solver.Kind != "cvc5";

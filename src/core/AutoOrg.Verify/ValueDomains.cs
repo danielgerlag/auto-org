@@ -55,6 +55,8 @@ public sealed class ValueDomains
     private readonly Dictionary<string, string> _lenClass = new(StringComparer.Ordinal);
     private readonly HashSet<string> _equality = new(StringComparer.Ordinal);
     private readonly HashSet<string> _approx = new(StringComparer.Ordinal);
+    // Constructs that made a class approximate (class key at the time, description); resolve with Find.
+    private readonly List<(string Class, string Construct)> _gapSites = [];
     private readonly Dictionary<(string Decision, string Param), SortedSet<string>> _paramJudges = new();
     private readonly Dictionary<string, DecisionDecl> _decisions;
     private readonly Dictionary<string, string> _derived = new(StringComparer.Ordinal);
@@ -148,6 +150,8 @@ public sealed class ValueDomains
         }
         var byName = UserBound(f.Name);
         var byType = UserBound(f.TypeName);
+        // `Msg.field` bounds add values to one message's field only (and are how `--refine-domains` records its values).
+        var byField = UserBound(QualifiedBound(msg.Name, f.Name));
         IReadOnlyList<object> result;
         switch (f.TypeName)
         {
@@ -156,10 +160,10 @@ public sealed class ValueDomains
             case "Float":
             case "Double":
             case "Decimal":
-                result = Numeric(key, f.TypeName, Concat(byName, byType));
+                result = Numeric(key, f.TypeName, Concat(Concat(byName, byType), byField));
                 break;
             case "Str":
-                result = Strings(key, Concat(byName, byType), $"{f.Name}_val");
+                result = Strings(key, Concat(Concat(byName, byType), byField), $"{f.Name}_val");
                 break;
             case "Id":
                 // `Id` bounds are the verified key universe (same default as the TLA+ emitter's `Ids` constant).
@@ -168,7 +172,7 @@ public sealed class ValueDomains
             default:
             {
                 // Like numeric and string bounds, bounds on Bool/enum/Hash fields add values but never remove any.
-                var user = Concat(byName, byType);
+                var user = Concat(Concat(byName, byType), byField);
                 if (!AutoDerive && user.Count > 0) { result = user; break; }
                 IReadOnlyList<object> full;
                 if (f.TypeName == "Bool") full = [false, true];
@@ -275,6 +279,12 @@ public sealed class ValueDomains
 
     // ---------------------------------------------------------------- domain construction
 
+    /// <summary>The `bounds` name that adds values to one message (or role task response) field.</summary>
+    public static string QualifiedBound(string message, string field) => $"{message}.{field}";
+
+    /// <summary>The union-find class of a domain key (e.g. `msg:Order.amount`, `state:Wallet.balance`).</summary>
+    internal string ClassOf(string key) { lock (_lock) return Find(key); }
+
     private IReadOnlyList<object>? UserBound(string name) =>
         _verify.Bounds.TryGetValue(name, out var vals) && vals.Count > 0 ? vals : null;
 
@@ -298,7 +308,7 @@ public sealed class ValueDomains
             {
                 if (f.TypeName is not ("Int" or "Int64" or "Float" or "Double" or "Decimal")) continue;
                 if (Find($"msg:{msg.Name}.{f.Name}") != root) continue;
-                foreach (var u in Concat(UserBound(f.Name), UserBound(f.TypeName)))
+                foreach (var u in Concat(Concat(UserBound(f.Name), UserBound(f.TypeName)), UserBound(QualifiedBound(msg.Name, f.Name))))
                 {
                     if (!ExprEvaluator.IsNumeric(u)) continue;
                     var d = ExprEvaluator.ToDouble(u);
@@ -397,8 +407,6 @@ public sealed class ValueDomains
         if (!AutoDerive && user.Count > 0) return user;
         var root = Find(key);
         var consts = ConstsOf(key).Nums;
-        if (_approx.Contains(root))
-            AddNote($"Domain for '{key}' flows through arithmetic; its boundary representatives are approximate. Add `bounds` values for critical sums/differences if they matter.");
 
         var vals = new List<object>();
         int width = RegionWidth(root);
@@ -493,8 +501,62 @@ public sealed class ValueDomains
                 if (ExprEvaluator.IsNumeric(u)) reps.Add(ExprEvaluator.ToDouble(u));
             vals.AddRange(reps.Select(r => (object)r));
         }
+        if (_approx.Contains(root)) AddNote(GapOf(key, type, vals)!.Note);
         return vals;
     }
+
+    // ---------------------------------------------------------------- domain gaps (static detector)
+
+    /// <summary>
+    /// Why a numeric domain is approximate: the constructs (accumulation into state, joint sums or comparisons of
+    /// several values, constant offsets, `abs`/`min`/`max`) through which its class reaches a comparison. The partition
+    /// rule (specs/tla/proofs/NumericPartition.tla) only covers one scalar compared with constants, so boundaries of
+    /// these constructs need not lie between the representatives. <paramref name="Suggested"/> are cheap candidates
+    /// (differences and half-differences of the class's constants) not already in the domain.
+    /// </summary>
+    public sealed record DomainGap(string Key, IReadOnlyList<string> Constructs, IReadOnlyList<object> Suggested, string Note);
+
+    /// <summary>The gap of a numeric domain key that flows through arithmetic, or null when the domain is exact.</summary>
+    public DomainGap? GapOf(string key, string type, IReadOnlyList<object> domain)
+    {
+        lock (_lock)
+        {
+            var root = Find(key);
+            if (!_approx.Contains(root)) return null;
+            var constructs = _gapSites.Where(g => Find(g.Class) == root).Select(g => g.Construct).Distinct(StringComparer.Ordinal).ToList();
+
+            var anchors = new SortedSet<double>(ConstsOf(key).Nums);
+            anchors.UnionWith(_flowNums.GetValueOrDefault(root) ?? []);
+            anchors.UnionWith(_tunableDefaults.GetValueOrDefault(root) ?? []);
+            var present = domain.Where(ExprEvaluator.IsNumeric).Select(ExprEvaluator.ToDouble).ToHashSet();
+            bool integral = type is "Int" or "Int64";
+            var suggested = new SortedSet<double>(Comparer<double>.Create((a, b) =>
+                Math.Abs(a).CompareTo(Math.Abs(b)) is var c && c != 0 ? c : b.CompareTo(a)));
+            foreach (var a in anchors)
+                foreach (var b in anchors)
+                {
+                    if (a <= b) continue;
+                    foreach (var d in new[] { a - b, (a - b) / 2 })
+                        if (double.IsFinite(d) && !present.Contains(d) && (!integral || (double.IsInteger(d) && d is >= int.MinValue and <= int.MaxValue)))
+                            suggested.Add(d);
+                }
+            var values = suggested.Take(4).Select(d => integral ? (object)(int)d : d).ToList();
+
+            var why = constructs.Count == 0 ? "" : $" ({string.Join("; ", constructs.Take(3))}{(constructs.Count > 3 ? "; ..." : "")})";
+            var note = $"Domain for '{key}' flows through arithmetic{why}; its boundary representatives are approximate.";
+            if (key.StartsWith("msg:", StringComparison.Ordinal))
+            {
+                var bound = key["msg:".Length..];
+                note += values.Count > 0
+                    ? $" Candidate values: `{bound}: {{{string.Join(", ", values.Select(FormatValue))}}}` in `bounds`, or run `aorg verify --refine-domains` to search the exact boundaries with SMT."
+                    : $" Add `{bound}: {{...}}` values in `bounds` for critical sums/differences, or run `aorg verify --refine-domains` to search the exact boundaries with SMT.";
+            }
+            else note += " Add `bounds` values for critical sums/differences if they matter.";
+            return new(key, constructs, values, note);
+        }
+    }
+
+    public static string FormatValue(object v) => v is IFormattable f ? f.ToString(null, CultureInfo.InvariantCulture) : v.ToString() ?? "";
 
     private IReadOnlyList<object> Strings(string key, IReadOnlyList<object> user, string otherValue)
     {
@@ -794,7 +856,7 @@ public sealed class ValueDomains
             foreach (var row in dec.Rows)
             {
                 Walk(row.Condition, ctx);
-                Flow($"dres:{dec.Name}", Collect(row.Result, ctx));
+                Flow($"dres:{dec.Name}", Collect(row.Result, ctx), () => $"decision {dec.Name} => {Print(row.Result)}");
             }
             if (dec.Utility is not null)
             {
@@ -867,7 +929,7 @@ public sealed class ValueDomains
                             c.Locals[a.TargetField] = target = $"local:{c.HandlerKey}.{a.TargetField}";
                     }
                     Walk(a.Value, c);
-                    Flow(target, Collect(a.Value, c));
+                    Flow(target, Collect(a.Value, c), () => $"{a.TargetField} = {Print(a.Value)}");
                     break;
                 }
                 case LetJudgeStmt lj:
@@ -892,7 +954,7 @@ public sealed class ValueDomains
                             else
                             {
                                 Walk(arg, c);
-                                Flow($"dparam:{dec.Name}.{pname}", Collect(arg, c));
+                                Flow($"dparam:{dec.Name}.{pname}", Collect(arg, c), () => $"decide {dec.Name}({pname}: {Print(arg)})");
                             }
                         }
                     }
@@ -907,7 +969,7 @@ public sealed class ValueDomains
                     {
                         Walk(le.Args[i], c);
                         if (ext is not null && i < ext.Params.Count)
-                            Flow($"extparam:{ext.Name}.{ext.Params[i].Name}", Collect(le.Args[i], c));
+                            Flow($"extparam:{ext.Name}.{ext.Params[i].Name}", Collect(le.Args[i], c), () => $"extern {ext.Name}({ext.Params[i].Name}: {Print(le.Args[i])})");
                     }
                     c.JudgeLocals.Remove(le.VarName);
                     c.Locals[le.VarName] = $"extret:{le.ExternName}";
@@ -944,7 +1006,7 @@ public sealed class ValueDomains
                         var field = mdecl.Fields[i].Name;
                         if (delivered || _verify.Precedences?.Any(p =>
                             (p.Message == em.MsgType || p.Prerequisite == em.MsgType) && p.Matching.Contains(field)) == true)
-                            Flow($"msg:{mdecl.Name}.{field}", Collect(em.Args[i], c));
+                            Flow($"msg:{mdecl.Name}.{field}", Collect(em.Args[i], c), () => $"emit {mdecl.Name}({field}: {Print(em.Args[i])})");
                     }
                     break;
                 }
@@ -965,13 +1027,28 @@ public sealed class ValueDomains
     }
 
     /// <summary>`target = value`: the target's class joins the value's classes and inherits literal constants.</summary>
-    private void Flow(string target, Info value)
+    private void Flow(string target, Info value, Func<string>? describe = null)
     {
+        // `s = s + x` makes the reachable values of `s` sums of inputs over turns.
+        bool accumulates = target.StartsWith("state:", StringComparison.Ordinal) && value.Classes.Any(cls => Find(cls) == Find(target));
         Find(target);
         foreach (var cls in value.Classes) Union(target, cls);
         if (value.Classes.Count == 0)
             foreach (var k in value.Consts) AddConst(target, k, flow: true);
-        if (value.Approx || value.Negated || value.Abs || value.Offsets.Any(o => o != 0.0)) _approx.Add(Find(target));
+        if (value.Approx || value.Negated || value.Abs || value.Offsets.Any(o => o != 0.0))
+        {
+            var kind = accumulates ? "accumulation" : value.Abs ? "abs" : value.Classes.Distinct().Count() > 1 ? "joint" : "offset";
+            MarkApprox(target, kind, describe);
+        }
+    }
+
+    private static string Print(Expr e) => Induction.AorgExprPrinter.Print(e);
+
+    /// <summary>Records that a class's domain is approximate, and the construct that made it so.</summary>
+    private void MarkApprox(string cls, string kind, Func<string>? describe)
+    {
+        _approx.Add(Find(cls));
+        if (describe is not null) _gapSites.Add((cls, $"{kind} `{describe()}`"));
     }
 
     private List<string> Resolve(Expr e, Ctx c)
@@ -1214,7 +1291,7 @@ public sealed class ValueDomains
                     _relational.Add(root);
                     if (b.Left is IdentExpr or MemberExpr && b.Right is IdentExpr or MemberExpr)
                         _comparedValues.UnionWith(l.Classes.Concat(r.Classes));
-                    if (l.Abs || r.Abs) _approx.Add(root);
+                    if (l.Abs || r.Abs) MarkApprox(root, "abs", () => Print(b));
                     else if (!l.Approx && !r.Approx)
                     {
                         // (±x + lo) op (±y + ro): the comparison flips where x - y (same signs) or x + y (opposite
@@ -1235,7 +1312,7 @@ public sealed class ValueDomains
                     foreach (var k in l.Consts)
                         foreach (var o in r.Offsets) AddSolved(cls, k, r, o);
                 if ((l.Approx || r.Approx) && l.Classes.Concat(r.Classes).FirstOrDefault() is { } any)
-                    _approx.Add(Find(any));
+                    MarkApprox(any, l.Abs || r.Abs ? "abs" : l.Classes.Concat(r.Classes).Select(Find).Distinct().Count() > 1 ? "joint" : "arithmetic", () => Print(b));
                 break;
             }
             case BinaryExpr { Op: "in" or "subset_of" } b:

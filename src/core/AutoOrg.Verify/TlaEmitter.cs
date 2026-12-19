@@ -3347,7 +3347,7 @@ public static class TlaEmitter
         }
         foreach (var (k, vals) in verify.Bounds)
         {
-            bool isFloatBound = TypeOfDecl(k).Kind == VKind.Fix || floatFieldNames.Contains(k);
+            bool isFloatBound = TypeOfDecl(k).Kind == VKind.Fix || floatFieldNames.Contains(k[(k.IndexOf('.') + 1)..]);
             foreach (var v in vals)
             {
                 if (v is double or float)

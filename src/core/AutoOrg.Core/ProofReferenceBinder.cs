@@ -100,7 +100,7 @@ public static class ProofReferenceBinder
             foreach (var field in message.Fields.Where(f => f.TypeName is "Int" or "Int64" or "Float" or "Double" or "Decimal"))
             {
                 var names = inputs[message.Name].SelectMany(target =>
-                    verify.ExplicitKeyBound(spec, field, target) is { } keys ? new[] { keys } : new[] { field.Name, field.TypeName });
+                    verify.ExplicitKeyBound(spec, field, target) is { } keys ? new[] { keys } : new[] { field.Name, field.TypeName, $"{message.Name}.{field.Name}" });
                 foreach (var name in names.Distinct(StringComparer.Ordinal))
                 {
                     if (!verify.Bounds.TryGetValue(name, out var values)) continue;
@@ -109,6 +109,15 @@ public static class ProofReferenceBinder
                         errors.Add(new Site(verify, verify.Name, $"verify '{verify.Name}'")
                             .Error($"bound '{name}' for {message.Name}.{field.Name} requires {field.TypeName} values."));
                 }
+            }
+            foreach (var name in verify.Bounds.Keys.Where(k => k.Contains('.')))
+            {
+                var parts = name.Split('.', 2);
+                bool known = spec.Messages.Any(m => m.Name == parts[0] && m.Fields.Any(f => f.Name == parts[1]))
+                    || spec.RoleTaskDecls.Any(rt => rt.Name == parts[0] && rt.ResponseFields.Any(f => f.Name == parts[1]));
+                if (!known)
+                    errors.Add(new Site(verify, verify.Name, $"verify '{verify.Name}'")
+                        .Error($"bound '{name}' names no declared message or role_task response field."));
             }
             foreach (var emit in verify.ExternalEmits)
             {

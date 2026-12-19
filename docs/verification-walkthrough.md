@@ -107,7 +107,7 @@ aorg verify 03-invariant-fail.aorg
   Use `aorg verify --show-domains` for the explored value domains.
 [COVER]  handlers=1/1 branches=0/0 decision_rows=0/0 partial exploration; vacuity unknown keys=Wallet:1
 [REDUCE] partial-order: steps of different `acct_id` correlation keys that commute are not interleaved in every order
-  [WARN] Domain for 'msg:Withdraw.amount' flows through arithmetic; its boundary representatives are approximate. Add `bounds` values for critical sums/differences if they matter.
+  [WARN] Domain for 'msg:Withdraw.amount' flows through arithmetic (accumulation `balance = balance - w.amount`); its boundary representatives are approximate. Candidate values: `Withdraw.amount: {25, 50}` in `bounds`, or run `aorg verify --refine-domains` to search the exact boundaries with SMT.
 VIOLATION: [SafetyInvariant] NonNegativeBalance
   Wallet[A1] violates w.balance >= 0  [w.balance=-10]  (03-invariant-fail.aorg:25)
   Step 1: [World:Client] emit Withdraw(acct_id=A1, amount=60) -> Wallet  (03-invariant-fail.aorg:24)
@@ -172,8 +172,8 @@ aorg verify 04-invariant-pass.aorg
   Use `aorg verify --show-domains` for the explored value domains.
 [COVER]  handlers=2/2 branches=0/0 decision_rows=0/0 vacuous_invariants=0 vacuous_temporals=0 keys=Wallet:1
 [REDUCE] partial-order: steps of different `acct_id` correlation keys that commute are not interleaved in every order
-  [WARN] Domain for 'msg:Deposit.amount' flows through arithmetic; its boundary representatives are approximate. Add `bounds` values for critical sums/differences if they matter.
-  [WARN] Domain for 'msg:Withdraw.amount' flows through arithmetic; its boundary representatives are approximate. Add `bounds` values for critical sums/differences if they matter.
+  [WARN] Domain for 'msg:Deposit.amount' flows through arithmetic (accumulation `balance = balance + d.amount`; accumulation `balance = balance - w.amount`); its boundary representatives are approximate. Candidate values: `Deposit.amount: {50}` in `bounds`, or run `aorg verify --refine-domains` to search the exact boundaries with SMT.
+  [WARN] Domain for 'msg:Withdraw.amount' flows through arithmetic (accumulation `balance = balance + d.amount`; accumulation `balance = balance - w.amount`); its boundary representatives are approximate. Candidate values: `Withdraw.amount: {50}` in `bounds`, or run `aorg verify --refine-domains` to search the exact boundaries with SMT.
   [WARN] Bound: World inputs were limited to 2 per key for `world_emit Client : Deposit -> Wallet`; raise `MaxWorldInputsPerKey` to explore longer input sequences.
   [WARN] Bound: World inputs were limited to 2 per key for `world_emit Client : Withdraw -> Wallet`; raise `MaxWorldInputsPerKey` to explore longer input sequences.
 [OK]     Verification completed. (247ms)
