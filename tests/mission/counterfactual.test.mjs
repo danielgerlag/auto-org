@@ -54,7 +54,7 @@ function report(focusDiff) {
     ok: true, traceSource: 'host', malformedLines: 0, malformedLineNumbers: [], sourceChanged: false,
     report: {
       schema: 'autoorg.counterfactual.v1', baseline: spec, candidate: spec,
-      compatibility: { classification: 'SAFE_RECONFIGURE', detail: 'same law', staticDiagnostics: [], incompatibilities: [] },
+      compatibility: { classification: 'NO_SEMANTIC_CHANGE', detail: 'same law', staticDiagnostics: [], incompatibilities: [] },
       trace: { records: 4, correlations: 2, ingressRecords: 2, derivedRecords: 2, redeliveries: 0, truncated: false,
         baselineMissingEffects: 0, baselineUnreproducedDeliveries: 0, baselineUnrecordedEmits: 0, notes: [] },
       population: { correlations: 2, unchanged: 1, changed: 1, outcomeChanged: 1, intentChanged: 0, uncertain: 0, incompatible: 0,
@@ -120,8 +120,10 @@ test('selecting a recorded request and tuning a rule renders a separated side-by
   assert.deepEqual(sent[0], { correlationId: 'TX-1', candidateTunables: { 'Route#0': 0.55 } });
   const text = root.textContent;
   assert.match(text, /Outcome changes: Approved → Awaiting Review from Analyst/);
-  for (const label of ['Recorded input', 'Replayed outcome', 'Estimate', 'Formal proof', 'Within the tunable bounds the active law was verified for', 'Unpriced'])
+  for (const label of ['Recorded input', 'Replayed outcome', 'Estimate', 'Formal proof', 'Tunables inside the bounds aorg verify covers', 'Deploy: same bundle', 'Unpriced'])
     assert.ok(text.includes(label), label);
+  // The deployment classification must never read as a verdict on behaviour next to a changed outcome.
+  assert.doesNotMatch(text, /no semantic change/i);
   assert.match(text, /fields: amount/);
   assert.equal(await update([{ eventType: 'flight' }]), true);
   assert.match(root.textContent, /Outcome changes/);

@@ -318,6 +318,10 @@ public sealed class CounterfactualComparerTests
             Assert.Equal(report.Costs.BaselineHumanMinutes + 20, report.Costs.CandidateHumanMinutes);
             Assert.Equal(report.Costs.BaselinePricedUsd - 0.5, report.Costs.CandidatePricedUsd, 6);
             Assert.Equal("tunable_envelope", report.Proof.Kind);
+            // Proof scope must not read as "nothing changes" when the replay shows changes.
+            Assert.Contains("2 of 5 recorded request(s)", report.Proof.Statement);
+            Assert.Equal("NO_SEMANTIC_CHANGE", report.Compatibility.Classification);
+            Assert.Contains("not behaviour", report.Compatibility.Detail);
         }
         finally
         {

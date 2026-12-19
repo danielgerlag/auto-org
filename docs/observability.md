@@ -159,7 +159,7 @@ The result answers *does the outcome or the action change for this request*, *ho
 | **Recorded input** | What the log contains: external ingress, recorded human responses, and how faithfully the baseline reproduces the recording. |
 | **Replayed outcome** | Computed by the kernel from recorded inputs and recorded pre-commit effect results only. |
 | **Estimate** | Spend and human workload derived from replayed call counts. Judge and agent prices are the mean cost reported by this host's own flights; tool prices come from declared `cost_usd`. Calls with no known price are counted, never guessed. |
-| **Formal proof** | What is formally established. The comparison itself never proves anything. A tunable fork inside proven bounds keeps the existing proof (`tunable_envelope`); a source change needs `aorg verify`. |
+| **Formal proof** | What is formally established. The comparison itself never proves anything. A tunable fork inside the declared bounds keeps the properties the active law was verified for (`tunable_envelope`), but that covers the declared properties only, not unchanged behaviour; the statement always repeats how many replayed requests changed. A source change needs `aorg verify`. The *Deploy:* chip is the `StateMigrator` upgrade classification (for example *Deploy: same bundle* for a tunable-only fork). It describes how the candidate deploys, not whether behaviour changes. |
 
 Nothing is invented when the recording runs out. Every request gets one of these statuses:
 

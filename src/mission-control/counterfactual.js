@@ -206,17 +206,28 @@ function costView(costs) {
 }
 
 const proofChips = {
-  tunable_envelope: ['Within the tunable bounds the active law was verified for', 'accent'],
-  identical_law: ['Same law as the active bundle', 'accent'],
+  tunable_envelope: ['Tunables inside the bounds aorg verify covers', 'accent'],
+  identical_law: ['Same law and tunables as the active bundle', 'accent'],
 };
+
+// The StateMigrator classification is about how a candidate deploys, never about whether behaviour changes.
+const deployChips = {
+  NO_SEMANTIC_CHANGE: ['Deploy: same bundle', 'accent'],
+  HOT_SWAP_SAFE: ['Deploy: hot-swap safe', 'accent'],
+  MIGRATION_SAFE: ['Deploy: verified state migration', 'accent'],
+  REDEPLOY_REQUIRED: ['Deploy: full redeploy required', 'amber'],
+};
+
+export function deployChip(classification) {
+  return deployChips[classification] ?? [`Deploy: ${String(classification).replaceAll('_', ' ').toLowerCase()}`, 'amber'];
+}
 
 function proofView(report) {
   const { proof, compatibility } = report;
   const [label, tone] = proof.established ? ['Established', 'green']
     : proofChips[proof.kind] ?? ['Not proven: verify the candidate before deploying', 'amber'];
   return el('div', 'stack',
-    el('div', 'row', chip(label, tone),
-      chip(compatibility.classification.replaceAll('_', ' ').toLowerCase(), compatibility.classification === 'REDEPLOY_REQUIRED' ? 'amber' : 'accent')),
+    el('div', 'row', chip(label, tone), chip(...deployChip(compatibility.classification))),
     el('p', '', proof.statement),
     el('small', 'muted', compatibility.detail),
     compatibility.incompatibilities.length ? el('div', '', el('h4', '', 'Incompatibilities'), lines(compatibility.incompatibilities)) : null,

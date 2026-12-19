@@ -1075,6 +1075,12 @@ public static class CounterfactualComparer
             var (bc, bl) = OrgBundle.ComputeHashes(_baselineSpec);
             var (cc, cl) = OrgBundle.ComputeHashes(_candidateSpec);
             var classification = SafeClassify();
+            // Tunable overrides are not part of the bundle hashes, so StateMigrator sees an identical bundle.
+            if (classification.Classification == "NO_SEMANTIC_CHANGE" && TunablesChanged)
+                classification = classification with
+                {
+                    Detail = "Same bundle (contract_sha256 and law_sha256 identical); only tunable overrides differ, so it deploys as a configuration change. This is about deployment, not behaviour: see the replayed outcomes."
+                };
             var diagnostics = StaticAnalyzer.Analyze(_candidateSpec)
                 .Where(d => d.Severity is "ERROR" or "WARNING")
                 .Take(20)
@@ -1111,9 +1117,9 @@ public static class CounterfactualComparer
                 population,
                 BuildCosts(),
                 focus,
-                BuildProof(),
+                BuildProof(population),
                 assumptions,
-                limits.Count > 0,
+                truncated || limits.Count > 0,
                 limits);
         }
 
@@ -1126,7 +1132,9 @@ public static class CounterfactualComparer
             }
         }
 
-        private CounterfactualProof BuildProof()
+        private bool TunablesChanged => !_baseTunables.OrderBy(kv => kv.Key).SequenceEqual(_candTunables.OrderBy(kv => kv.Key));
+
+        private CounterfactualProof BuildProof(CounterfactualPopulation population)
         {
             var notes = new List<string>
             {
@@ -1135,15 +1143,16 @@ public static class CounterfactualComparer
             };
             bool sameSpec = ReferenceEquals(_baselineSpec, _candidateSpec)
                 || OrgBundle.ComputeIrSha256(_baselineSpec) == OrgBundle.ComputeIrSha256(_candidateSpec);
-            bool tunablesChanged = !_baseTunables.OrderBy(kv => kv.Key).SequenceEqual(_candTunables.OrderBy(kv => kv.Key));
-            if (sameSpec && tunablesChanged)
+            if (sameSpec && TunablesChanged)
             {
+                int undecided = population.Correlations - population.Unchanged - population.Changed;
                 return new CounterfactualProof(false, "tunable_envelope",
-                    "The candidate keeps the active law and only moves tunables inside their declared tunable(min..max) bounds. Properties the active bundle proved over its whole tunable envelope still apply; this comparison did not re-check them.",
+                    "Only tunables changed, within their declared bounds. Existing proofs apply only within the scope they actually covered. "
+                    + $"Replay found changes in {population.Changed} of {population.Correlations} recorded request(s); {undecided} undecided.",
                     notes);
             }
             if (sameSpec)
-                return new CounterfactualProof(false, "identical_law", "The candidate law is identical to the active law.", notes);
+                return new CounterfactualProof(false, "identical_law", "The candidate law and tunables are identical to the active law.", notes);
             return new CounterfactualProof(false, "none",
                 "The candidate changes the law. No formal property of the candidate was established by this comparison.", notes);
         }
