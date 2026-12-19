@@ -1303,7 +1303,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
                 using var targetPermit = await InternalDelivery.AcquireTargetPermitOrDeferAsync(
                     coerced.Target, isInternal, _isRetryDelivery.Value, ct).ConfigureAwait(false);
                 using var threadWaiter = ingressRoot ? EnterAgentThreadWait(agent, coerced) : null;
-                await DispatchToAgentAsync(coerced.CorrelationId, coerced.EnvelopeId, coerced.Sender, agent, coerced.MsgType, coerced.Payload, ct, threadWaiter, descendants);
+                await DispatchToAgentAsync(coerced.CorrelationId, coerced.EnvelopeId, coerced.Sender, agent, coerced.MsgType, coerced.Payload, ct, threadWaiter, descendants, targetPermit);
                 ReportOutcome(coerced.EnvelopeId, InboxOutcome.AgentCompleted);
             }
             else if (env.Target == "External")
@@ -2530,7 +2530,8 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
         IReadOnlyDictionary<string, object?> payload,
         CancellationToken ct,
         IDisposable? ingressThreadWaiter = null,
-        List<(ActorDecl Actor, string Key, ActorDeliveryBatch Batch)>? descendants = null)
+        List<(ActorDecl Actor, string Key, ActorDeliveryBatch Batch)>? descendants = null,
+        IDisposable? targetPermit = null)
     {
         if (!agent.Receives.Contains(msgType))
             throw new OrgSecurityViolationException(
@@ -2742,7 +2743,6 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
         var processedKey = threadKey ?? inboundEnvelopeId;
         bool completedRun = false;
         bool persistedProcessed = false;
-        JsonElement? serializedSession = null;
 
         try
         {
@@ -2930,20 +2930,25 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
                     {
                         await boundSandbox.SnapshotAsync(ct).ConfigureAwait(false);
                     }
-                    if (threadKey is not null && session is not null)
-                        serializedSession = await mafAgent.SerializeSessionAsync(session, cancellationToken: ct);
-                    // Defer persisting inboundEnvelopeId as processed until after the turn's in-memory emits are
-                    // delivered to their downstream receivers; otherwise a transient downstream failure causes the
-                    // outbox retry to hit AGENT_DUPLICATE_IGNORED and acknowledge a lost run.
                     if (turnEmits.Count == 0)
                     {
                         priorProcessed.Add(inboundEnvelopeId);
                         var processed = SerializeAgentProcessedIds(priorProcessed);
-                        if (threadKey is not null && serializedSession is { } serialized)
+                        if (threadKey is not null && session is not null)
+                        {
+                            var serialized = await mafAgent.SerializeSessionAsync(session, cancellationToken: ct);
                             await distThreadLock.SaveWithProcessedAsync(agent.Name, serialized, processed, ct).ConfigureAwait(false);
+                        }
                         else
                             await distThreadLock.SaveAsync(processedNs, processed, ct).ConfigureAwait(false);
                         persistedProcessed = true;
+                    }
+                    else if (threadKey is not null && session is not null)
+                    {
+                        // Save the updated thread session under the original lock so concurrent turns on the same
+                        // thread_by key build on it in order; only the processed marker waits for downstream delivery.
+                        var serialized = await mafAgent.SerializeSessionAsync(session, cancellationToken: ct);
+                        await distThreadLock.SaveAsync(agent.Name, serialized, ct).ConfigureAwait(false);
                     }
                 }
             }
@@ -3039,6 +3044,10 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
             }
         }
 
+        // Release the originating agent's target-concurrency permit before draining captured emits so a self-emit
+        // or cyclic A -> B -> A route with max_concurrency = 1 cannot deadlock waiting on its own permit.
+        targetPermit?.Dispose();
+
         if (turnEmits.Count > 0)
         {
             var savedInternal = _isInternalHop.Value;
@@ -3070,10 +3079,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
                 var latestProcessed = await LoadAgentProcessedIdsAsync(postLock, processedNs, ct).ConfigureAwait(false);
                 latestProcessed.Add(inboundEnvelopeId);
                 var processed = SerializeAgentProcessedIds(latestProcessed);
-                if (threadKey is not null && serializedSession is { } serialized)
-                    await postLock.SaveWithProcessedAsync(agent.Name, serialized, processed, ct).ConfigureAwait(false);
-                else
-                    await postLock.SaveAsync(processedNs, processed, ct).ConfigureAwait(false);
+                await postLock.SaveAsync(processedNs, processed, ct).ConfigureAwait(false);
             }
             finally { sem.Release(); }
         }
