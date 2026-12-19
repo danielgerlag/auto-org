@@ -128,6 +128,29 @@ public sealed class PolicyImpactTests
     }
 
     [Fact]
+    public void ComparisonBudget_IsACapEvenWhenTheSpecRequestsMore()
+    {
+        var source = Example("learning-curve", "01-hello-actor.aorg").Replace("bounds {", "bounds { max_states: 1000");
+        var spec = AorgParser.Parse(source);
+        var report = PolicyImpactAnalyzer.Analyze(spec, spec, new PolicyImpactOptions { MaxStates = 2 });
+
+        Assert.Equal(ImpactVerdicts.ReviewRequired, report.Verdict);
+        Assert.Equal("inconclusive", Assert.Single(report.Guarantees).CandidateResult);
+    }
+
+    [Fact]
+    public void CandidateBoundaryThatExposesAnExistingFailure_IsNotANewViolation()
+    {
+        var baseline = Example("VerificationWalkthrough", "08-domain-blind-spot.aorg");
+        var candidate = baseline.Replace("w.amount >= 20", "(w.amount == 30 || w.amount >= 20)");
+        var claim = Assert.Single(Analyze(baseline, candidate).Guarantees);
+
+        Assert.Equal("violated", claim.CandidateResult);
+        Assert.Equal("violated", claim.BaselineResult);
+        Assert.Equal(ImpactStatus.Unsupported, claim.Status);
+    }
+
+    [Fact]
     public void WidenedPermissionsAndNarrowedScope_ArePotentialFindings()
     {
         const string Baseline = """
@@ -157,12 +180,16 @@ public sealed class PolicyImpactTests
               input Client: Job -> Gate
               for Gate { invariant Sane: done implies done }
             }
+            assurance Production { require no_vacuity }
             """;
         var candidate = Baseline
             .Replace("group NotesRead { Notes: read }", "group NotesRead { Notes: read | append }")
             .Replace("tools Search", "tools Search, Bank")
+            .Replace("find(q: Str) -> Str", "find(q: Str) -> Str\n  inspect(id: Id) -> Str")
             .Replace("policy Controls { deny agent(*) -> tool(Bank) }", "")
             .Replace("on j: Job from Client {", "on j: Job from Client | Worker {")
+            .Replace("assurance Production { require no_vacuity }", "")
+            .Replace("max_mailboxes: 3", "max_mailboxes: 3 max_world_inputs_per_key: 1")
             .Replace("n: {1, 2, 3}", "n: {1}");
 
         var report = Analyze(Baseline, candidate);
@@ -170,10 +197,13 @@ public sealed class PolicyImpactTests
         string[] expected =
         [
             "Agent `Worker` gained tool `Bank`",
+            "Agent `Worker` gained `Search` operations",
+            "Assurance `Production` weakened",
             "Memory group `NotesRead` grants more on `Notes`",
             "Policy `Controls` rule removed",
             "`Gate` accepts `Job` from Worker",
             "`V` domain `n` narrowed",
+            "`V` bound `MaxWorldInputsPerKey` reduced",
         ];
         foreach (var title in expected)
             Assert.Contains(report.Findings, f => f.Title == title && f.Status == ImpactStatus.Potential);

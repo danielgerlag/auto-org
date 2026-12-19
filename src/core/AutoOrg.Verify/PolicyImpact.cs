@@ -119,11 +119,25 @@ public static class PolicyImpactAnalyzer
         var findings = new List<ImpactFinding>();
         var guarantees = new List<GuaranteeImpact>();
 
-        if (baseline.Verifications.Count == 0)
-            findings.Add(new("comparison", ImpactStatus.Unsupported, "Baseline declares no verify blocks",
+        if (!baseline.Verifications.Any(v => Claims(v).Any()))
+            findings.Add(new("comparison", ImpactStatus.Unsupported, "Baseline declares no guarantees",
                 "There are no baseline guarantees to retain, so behavior changes can only be reported structurally."));
 
         var loc = new Locator(options);
+        if (baseline.Assurance is { } required)
+        {
+            var actual = candidate.Assurance;
+            var removed = new List<string>();
+            if (required.UnboundedSafety && actual?.UnboundedSafety != true) removed.Add("unbounded safety");
+            if (required.VerifiedLiveness && actual?.VerifiedLiveness != true) removed.Add("verified liveness");
+            if (required.ProtectedIrreversibleEffects && actual?.ProtectedIrreversibleEffects != true) removed.Add("protected irreversible effects");
+            if (required.NoVacuity && actual?.NoVacuity != true) removed.Add("no vacuity");
+            if (required.MutationScore is int score && (actual?.MutationScore is not int min || min < score))
+                removed.Add($"mutation score >= {score}%");
+            if (removed.Count > 0)
+                findings.Add(new("proof-scope", ImpactStatus.Potential, $"Assurance `{required.Name}` weakened",
+                    $"The candidate no longer requires: {string.Join(", ", removed)}.", loc.Baseline(required), loc.Candidate(actual)));
+        }
         foreach (var bv in baseline.Verifications)
         {
             var cv = candidate.Verifications.FirstOrDefault(v => v.Name == bv.Name);
@@ -134,8 +148,9 @@ public static class PolicyImpactAnalyzer
             else
                 findings.AddRange(CompareScope(bv, cv, loc));
 
-            var onBaseline = CheckAll(baseline, bv, options.MaxStates);
-            var onCandidate = CheckAll(candidate, bv, options.MaxStates);
+            var scenario = SharedDomain(baseline, candidate, bv);
+            var onBaseline = CheckAll(baseline, scenario, options.MaxStates);
+            var onCandidate = CheckAll(candidate, scenario, options.MaxStates);
             if (onCandidate.Blocker is { } blocker)
                 findings.Add(new("comparison", ImpactStatus.Unsupported, $"Baseline `{bv.Name}` could not be fully checked on the candidate", blocker));
 
@@ -153,7 +168,7 @@ public static class PolicyImpactAnalyzer
 
         if (guarantees.Any(g => g.Kind is "conservation" or "key_relation"))
             limitations.Add("Conservation and same-key relational claims need induction (`aorg prove`); --impact lists them but does not re-check them.");
-        limitations.Add("Structural findings (permissions, approval gates, routing) are potential changes: they show widened capability, not a reachable violation.");
+        limitations.Add("Structural findings flag changes to review, not necessarily a reachable violation. This comparison is not a proof of equivalence or a certification of the candidate.");
 
         var all = guarantees.Select(g => g.Status).Concat(findings.Select(f => f.Status)).ToList();
         var verdict = all.Contains(ImpactStatus.Confirmed) ? ImpactVerdicts.BehaviorChanged
@@ -165,6 +180,24 @@ public static class PolicyImpactAnalyzer
     }
 
     // ------------------------------------------------------------------ guarantees
+
+    // Keep the same numeric input representatives on both sides. Otherwise a changed comparison
+    // can expose a pre-existing arithmetic bug only on the candidate and get blamed for it.
+    private static VerifyDecl SharedDomain(OrgSpec baseline, OrgSpec candidate, VerifyDecl block)
+    {
+        var oldDomains = ValueDomains.For(baseline, block);
+        if (!oldDomains.AutoDerive) return block;
+        var oldFields = DomainRefiner.InputFields(baseline, block, oldDomains)
+            .ToLookup(f => (f.Msg, f.Field));
+        var bounds = new Dictionary<string, IReadOnlyList<object>>(block.Bounds, StringComparer.Ordinal);
+        foreach (var field in DomainRefiner.InputFields(candidate, block, ValueDomains.For(candidate, block)))
+        {
+            var previous = oldFields[(field.Msg, field.Field)].FirstOrDefault().Domain;
+            if (previous is null || previous.SequenceEqual(field.Domain)) continue;
+            bounds[ValueDomains.QualifiedBound(field.Msg, field.Field.Name)] = previous.Union(field.Domain).ToList();
+        }
+        return block with { Bounds = bounds };
+    }
 
     internal sealed record Claim(string Kind, string Name, string Text, object Declaration);
 
@@ -235,12 +268,10 @@ public static class PolicyImpactAnalyzer
             .ToDictionary(kv => kv.Key, kv => kv.Value, StringComparer.Ordinal);
         var scenario = verify.BoundedPart() with { Bounds = bounds };
         var none = Without(scenario, bounded.Select(c => (c.Kind, c.Name)).ToHashSet());
-        var baseErrors = ProofReferenceBinder.Analyze(spec, none).Select(e => e.ToString()).ToHashSet(StringComparer.Ordinal);
-        var specErrors = ProofReferenceBinder.Analyze(spec, none with { ExternalEmits = [] }).Select(e => e.ToString()).ToHashSet(StringComparer.Ordinal);
-        var scopeErrors = baseErrors.Except(specErrors).ToList();
-        if (specErrors.Count > 0 || scopeErrors.Count > 0)
+        var baseErrors = ProofReferenceBinder.Analyze(spec, none);
+        if (baseErrors.Count > 0)
         {
-            outcome.Blocker = $"the verify block's bounds or inputs do not bind: {string.Join("; ", specErrors.Concat(scopeErrors).Take(3))}";
+            outcome.Blocker = $"the verify block's bounds or inputs do not bind: {string.Join("; ", baseErrors.Take(3))}";
             foreach (var c in bounded) { outcome.Results[(c.Kind, c.Name)] = NotChecked; outcome.Reasons[(c.Kind, c.Name)] = outcome.Blocker; }
             return outcome;
         }
@@ -248,7 +279,7 @@ public static class PolicyImpactAnalyzer
         foreach (var c in bounded)
         {
             var only = Without(scenario, bounded.Where(o => o != c).Select(o => (o.Kind, o.Name)).ToHashSet());
-            var extra = ProofReferenceBinder.Analyze(spec, only).Select(e => e.ToString()).Where(e => !baseErrors.Contains(e)).ToList();
+            var extra = ProofReferenceBinder.Analyze(spec, only);
             if (extra.Count == 0) continue;
             drop.Add((c.Kind, c.Name));
             outcome.Results[(c.Kind, c.Name)] = NotChecked;
@@ -259,7 +290,7 @@ public static class PolicyImpactAnalyzer
         while (remaining.Count > 0)
         {
             var current = Without(scenario, drop);
-            var rep = OrgModelChecker.Verify(spec, current, maxStates);
+            var rep = OrgModelChecker.Verify(spec, current, maxStatesCap: maxStates);
             if (rep.Passed)
             {
                 foreach (var c in remaining) outcome.Results[(c.Kind, c.Name)] = Held;
@@ -345,7 +376,7 @@ public static class PolicyImpactAnalyzer
                     + (trace.Bindings.Count > 0 ? $" ({string.Join(", ", trace.Bindings.Select(kv => $"{kv.Key}={kv.Value}"))})" : "")
                     + declaration switch
                     {
-                        "changed" => ". The candidate rewrote the guarantee, so its own proofs pass.",
+                        "changed" => ". The candidate declares a different guarantee.",
                         "withdrawn" => ". The candidate no longer declares it.",
                         _ => "."
                     };
@@ -381,7 +412,7 @@ public static class PolicyImpactAnalyzer
                 status = ImpactStatus.Potential;
                 detail = declaration == "changed"
                     ? "The candidate changed this guarantee. The baseline version still holds within the baseline bounds, but the candidate no longer proves it."
-                    : "The candidate withdrew this guarantee. It still holds within the baseline bounds, but nothing enforces it going forward.";
+                    : "The candidate withdrew this guarantee. It still holds within the baseline bounds, but is no longer checked under this name.";
             }
         }
         else
@@ -399,6 +430,21 @@ public static class PolicyImpactAnalyzer
 
     private static IEnumerable<ImpactFinding> CompareScope(VerifyDecl bv, VerifyDecl cv, Locator loc)
     {
+        foreach (var (key, limit) in new (string, int)[]
+        {
+            ("MaxMailboxes", VerificationDefaults.MaxMailboxes),
+            ("MaxAgentSteps", VerificationDefaults.MaxAgentSteps),
+            ("MaxRepeatTicks", VerificationDefaults.MaxRepeatTicks),
+            ("MaxSuspendedTurns", VerificationDefaults.MaxSuspendedTurns),
+            (OrgModelChecker.MaxWorldInputsPerKeyBound, OrgModelChecker.DefaultMaxWorldInputsPerKey),
+            (OrgModelChecker.MaxAgentEmitsPerActivationBound, OrgModelChecker.DefaultMaxAgentEmitsPerActivation)
+        })
+        {
+            if (bv.Bounds.ContainsKey(key) || !cv.Bounds.TryGetValue(key, out var values) || values.Count != 1) continue;
+            if (Num(values[0]) is { } n && n < limit)
+                yield return new("proof-scope", ImpactStatus.Potential, $"`{bv.Name}` bound `{key}` reduced",
+                    $"{limit} (default) -> {n}: the candidate explores less behavior.", loc.Baseline(bv), loc.Candidate(cv));
+        }
         foreach (var (key, oldValues) in bv.Bounds.OrderBy(kv => kv.Key, StringComparer.Ordinal))
         {
             if (!cv.Bounds.TryGetValue(key, out var newValues))
@@ -461,9 +507,9 @@ public static class PolicyImpactAnalyzer
                 if (old is null)
                     yield return new("permission", ImpactStatus.Potential, $"Agent `{ca.Name}` gained tool `{tool.ToolName}`",
                         tool.AllowedOps is null ? "All operations." : $"Operations: {string.Join(", ", tool.AllowedOps)}.", loc.Baseline(ba), loc.Candidate(ca));
-                else if (old.AllowedOps is not null)
+                else
                 {
-                    var gained = tool.AllowedOps is null ? ["all operations"] : tool.AllowedOps.Except(old.AllowedOps).ToList();
+                    var gained = Operations(c, tool).Except(Operations(b, old), StringComparer.Ordinal).ToList();
                     if (gained.Count > 0)
                         yield return new("permission", ImpactStatus.Potential, $"Agent `{ca.Name}` gained `{tool.ToolName}` operations",
                             string.Join(", ", gained), loc.Baseline(ba), loc.Candidate(ca));
@@ -530,21 +576,24 @@ public static class PolicyImpactAnalyzer
                 yield return new("permission", ImpactStatus.Potential, $"Tool `{bt.Name}` no longer declared irreversible",
                     $"{bt.Effect} -> {ct.Effect}: outbox, approval and effect-contract protections no longer apply.", loc.Baseline(bt), loc.Candidate(ct));
 
-        var cActors = c.Actors.ToDictionary(a => a.Name, StringComparer.Ordinal);
-        foreach (var ba in b.Actors)
+        var bActors = b.Actors.ToDictionary(a => a.Name, StringComparer.Ordinal);
+        foreach (var ca in c.Actors)
         {
-            if (!cActors.TryGetValue(ba.Name, out var ca)) continue;
-            foreach (var group in ca.Handlers.GroupBy(h => (h.MsgType, h.HandlerKind)))
+            bActors.TryGetValue(ca.Name, out var ba);
+            foreach (var group in ca.MemoryGroups.Except(ba?.MemoryGroups ?? []))
+                yield return new("permission", ImpactStatus.Potential, $"Actor `{ca.Name}` gained memory group `{group}`",
+                    "", loc.Baseline(ba), loc.Candidate(ca));
+            foreach (var group in ca.Handlers.Where(h => h.HandlerKind == "message").GroupBy(h => h.MsgType))
             {
-                var oldHandlers = ba.Handlers.Where(o => (o.MsgType, o.HandlerKind) == group.Key).ToList();
-                if (oldHandlers.Count == 0) continue;
+                var oldHandlers = ba?.Handlers.Where(o => o.HandlerKind == "message" && o.MsgType == group.Key).ToList() ?? [];
                 var oldSources = oldHandlers.SelectMany(o => o.AllowedSources).ToHashSet(StringComparer.Ordinal);
+                if (oldSources.Contains("*")) continue;
                 var gained = group.SelectMany(h => h.AllowedSources).Distinct(StringComparer.Ordinal).Where(s => !oldSources.Contains(s)).ToList();
                 if (gained.Count > 0)
-                    yield return new("permission", ImpactStatus.Potential, $"`{ca.Name}` accepts `{group.Key.MsgType}` from {string.Join(", ", gained)}",
-                        "New sender allowed by the routing ACL.", loc.Baseline(oldHandlers[0]), loc.Candidate(group.First(h => h.AllowedSources.Intersect(gained).Any())));
+                    yield return new("permission", ImpactStatus.Potential, $"`{ca.Name}` accepts `{group.Key}` from {string.Join(", ", gained)}",
+                        "New sender allowed by the routing ACL.", loc.Baseline(oldHandlers.FirstOrDefault()), loc.Candidate(group.First(h => h.AllowedSources.Intersect(gained).Any())));
             }
-            var oldCalls = Calls(ba).Select(x => x.Call).ToHashSet(StringComparer.Ordinal);
+            var oldCalls = ba is null ? [] : Calls(ba).Select(x => x.Call).ToHashSet(StringComparer.Ordinal);
             foreach (var (call, handler) in Calls(ca).Where(x => !oldCalls.Contains(x.Call) && IsIrreversible(c, x.Call)))
                 yield return new("permission", ImpactStatus.Potential, $"`{ca.Name}` gained irreversible call `{call}`",
                     $"Called from `on {handler.MsgType}`.", null, loc.Candidate(handler));
@@ -573,18 +622,11 @@ public static class PolicyImpactAnalyzer
     private static bool IsIrreversible(OrgSpec spec, string call) =>
         spec.Tools.Any(t => t.Effect == EffectKind.ExternalIrreversible && call.StartsWith(t.Name + ".", StringComparison.Ordinal));
 
-    private static IEnumerable<(string Call, ActorHandler Handler)> Calls(ActorDecl actor) =>
-        actor.Handlers.SelectMany(h => Flatten(h.Body).OfType<LetCallStmt>().Select(s => ($"{s.ToolName}.{s.OpName}", h)));
+    private static IEnumerable<string> Operations(OrgSpec spec, ToolBinding grant) =>
+        grant.AllowedOps is { Count: > 0 } ops ? ops : spec.Tools.FirstOrDefault(t => t.Name == grant.ToolName)?.Ops ?? [];
 
-    private static IEnumerable<ActorStmt> Flatten(IEnumerable<ActorStmt> body)
-    {
-        foreach (var s in body)
-        {
-            yield return s;
-            if (s is IfStmt i)
-                foreach (var n in Flatten(i.ThenBranch).Concat(Flatten(i.ElseBranch))) yield return n;
-        }
-    }
+    private static IEnumerable<(string Call, ActorHandler Handler)> Calls(ActorDecl actor) =>
+        actor.Handlers.SelectMany(h => StaticAnalyzer.FlattenStmts(h.Body).OfType<LetCallStmt>().Select(s => ($"{s.ToolName}.{s.OpName}", h)));
 
     // ------------------------------------------------------------------ approval gates
 
@@ -609,12 +651,12 @@ public static class PolicyImpactAnalyzer
         var cActors = c.Actors.ToDictionary(a => a.Name, StringComparer.Ordinal);
         foreach (var ba in b.Actors)
         {
-            if (!cActors.TryGetValue(ba.Name, out var ca)) continue;
+            cActors.TryGetValue(ba.Name, out var ca);
             foreach (var group in ba.Handlers.GroupBy(h => (h.MsgType, h.HandlerKind)))
             {
                 var oldGates = group.SelectMany(Gates).ToList();
                 if (oldGates.Count == 0) continue;
-                var candidates = ca.Handlers.Where(h => (h.MsgType, h.HandlerKind) == group.Key).ToList();
+                var candidates = ca?.Handlers.Where(h => (h.MsgType, h.HandlerKind) == group.Key).ToList() ?? [];
                 if (candidates.Count == 0)
                 {
                     yield return new("approval-gate", ImpactStatus.Potential, $"`{ba.Name}` handler `on {group.Key.MsgType}` with approval gates removed",
@@ -643,9 +685,9 @@ public static class PolicyImpactAnalyzer
 
     private sealed record Gate(string Describe, ActorStmt Stmt);
 
-    private static IEnumerable<Gate> Gates(ActorHandler h) => Flatten(h.Body).Select(s => s switch
+    private static IEnumerable<Gate> Gates(ActorHandler h) => StaticAnalyzer.FlattenStmts(h.Body).Select(s => s switch
     {
-        AssignRoleTaskStmt a => new Gate($"assign {a.TaskName} -> {AorgSyntax.Print(a.RolesExpr)}", s),
+        AssignRoleTaskStmt a => new Gate(AorgSyntax.Print(a), s),
         EscalateStmt e => new Gate($"escalate {e.RoleName}", s),
         _ => null
     }).OfType<Gate>();
@@ -685,16 +727,8 @@ public static class PolicyImpactAnalyzer
         {
             var cv = c.Verifications.FirstOrDefault(v => v.Name == bv.Name);
             if (cv is null) continue;
-            VerificationReport br, cr;
-            try
-            {
-                br = OrgModelChecker.Verify(b, bv.BoundedPart(), maxStates);
-                cr = OrgModelChecker.Verify(c, cv.BoundedPart(), maxStates);
-            }
-            catch (Exception ex) when (ex is InvalidOperationException or FormatException or ArgumentException)
-            {
-                yield break;
-            }
+            var br = OrgModelChecker.Verify(b, bv.BoundedPart(), maxStatesCap: maxStates);
+            var cr = OrgModelChecker.Verify(c, cv.BoundedPart(), maxStatesCap: maxStates);
             if (br.Passed && !cr.Passed)
             {
                 yield return new("coverage", cr.FailureKind == "StateLimitExceeded" ? ImpactStatus.Unsupported : ImpactStatus.Potential,
@@ -710,6 +744,9 @@ public static class PolicyImpactAnalyzer
             if (newlyVacuous.Count > 0)
                 yield return new("coverage", ImpactStatus.Potential, $"`{cv.Name}` has newly vacuous claims",
                     $"{string.Join(", ", newlyVacuous)} pass without ever being exercised.", loc.Baseline(bv), loc.Candidate(cv));
+            if (Ratio(cc.HandlersCompleted, cc.HandlersTotal) < Ratio(bc.HandlersCompleted, bc.HandlersTotal))
+                yield return new("coverage", ImpactStatus.Potential, $"`{cv.Name}` handler coverage dropped",
+                    $"{bc.HandlersCompleted}/{bc.HandlersTotal} -> {cc.HandlersCompleted}/{cc.HandlersTotal}", loc.Baseline(bv), loc.Candidate(cv));
             if (Ratio(cc.BranchesTaken, cc.BranchesTotal) < Ratio(bc.BranchesTaken, bc.BranchesTotal))
                 yield return new("coverage", ImpactStatus.Potential, $"`{cv.Name}` branch coverage dropped",
                     $"{bc.BranchesTaken}/{bc.BranchesTotal} -> {cc.BranchesTaken}/{cc.BranchesTotal}", loc.Baseline(bv), loc.Candidate(cv));

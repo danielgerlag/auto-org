@@ -1044,7 +1044,7 @@ public static class AorgCliRunner
         if (args.Length < 2) { stderr.WriteLine("Usage: aorg diff <old.aorg> <new.aorg> [--impact]"); return 1; }
         bool impact = args.Contains("--impact");
         var failOn = GetOption(args, "--fail-on");
-        if (impact && failOn is not (null or "confirmed" or "review"))
+        if (impact && args.Contains("--fail-on") && failOn is not ("confirmed" or "review"))
         {
             stderr.WriteLine("--fail-on must be `confirmed` or `review`.");
             return 1;
@@ -1068,7 +1068,12 @@ public static class AorgCliRunner
 
         var oldLabel = GetOption(args, "--old-label") ?? args[0];
         var newLabel = GetOption(args, "--new-label") ?? args[1];
-        int maxStates = int.TryParse(GetOption(args, "--max-states"), out var ms) && ms > 0 ? ms : 200_000;
+        int maxStates = 200_000;
+        if (args.Contains("--max-states") && (!int.TryParse(GetOption(args, "--max-states"), out maxStates) || maxStates <= 0))
+        {
+            stderr.WriteLine("--max-states must be a positive integer.");
+            return 1;
+        }
         var report = PolicyImpactAnalyzer.Analyze(oldSpec, newSpec, new PolicyImpactOptions
         {
             MaxStates = maxStates,

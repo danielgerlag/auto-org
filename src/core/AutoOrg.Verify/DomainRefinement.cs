@@ -125,7 +125,7 @@ public static class DomainRefiner
     }
 
     /// <summary>Numeric input fields the bounded search enumerates for this block, with their current domains.</summary>
-    private static IEnumerable<(string Msg, FieldDecl Field, IReadOnlyList<object> Domain)> InputFields(OrgSpec spec, VerifyDecl verify, ValueDomains domains)
+    internal static IEnumerable<(string Msg, FieldDecl Field, IReadOnlyList<object> Domain)> InputFields(OrgSpec spec, VerifyDecl verify, ValueDomains domains)
     {
         foreach (var route in verify.InputRoutes(spec).GroupBy(r => r.MsgType, StringComparer.Ordinal))
         {

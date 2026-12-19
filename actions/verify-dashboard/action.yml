@@ -241,7 +241,7 @@ runs:
         INPUT_DASHBOARD_DIR: ${{ inputs.dashboard-dir }}
         INPUT_WRITE_SUMMARY: ${{ inputs.write-summary }}
       run: |
-        set -uo pipefail
+        set -euo pipefail
         # File names and spec contents come from the pull request: they are only ever passed as quoted arguments,
         # names with control characters are skipped, and workflow commands are disabled while aorg prints.
         OUT_DIR="${INPUT_DASHBOARD_DIR}/impact"
@@ -249,22 +249,23 @@ runs:
         mkdir -p "$OUT_DIR"
         echo "summary-file=$SUMMARY" >> "$GITHUB_OUTPUT"
         case "$IMPACT_FAIL_ON" in never|confirmed|review) ;; *) echo "::error::impact-fail-on must be never, confirmed or review"; exit 1 ;; esac
-        if ! [[ "$IMPACT_MAX_STATES" =~ ^[0-9]+$ ]]; then echo "::error::impact-max-states must be an integer"; exit 1; fi
+        if ! [[ "$IMPACT_MAX_STATES" =~ ^[1-9][0-9]{0,9}$ ]] || (( IMPACT_MAX_STATES > 2147483647 )); then
+          echo "::error::impact-max-states must be a positive 32-bit integer"; exit 1
+        fi
 
-        if ! BASE_SHA=$(git rev-parse --verify --quiet "${IMPACT_BASE}^{commit}"); then
-          git fetch --no-tags --quiet origin "$IMPACT_BASE" 2>/dev/null || true
-          if ! BASE_SHA=$(git rev-parse --verify --quiet "${IMPACT_BASE}^{commit}"); then
-            echo "::error::impact-base-ref commit is not available; check out with fetch-depth: 0"
-            exit 1
-          fi
+        if ! BASE_SHA=$(git rev-parse --verify --quiet --end-of-options "${IMPACT_BASE}^{commit}"); then
+          echo "::error::impact-base-ref commit is not available; check out with fetch-depth: 0"
+          exit 1
         fi
         BASE_SHORT="${BASE_SHA:0:12}"
-        BASE_TREE="$(mktemp -d "${RUNNER_TEMP:-/tmp}/aorg-base.XXXXXX")/tree"
+        BASE_TREE=$(mktemp -d "${RUNNER_TEMP:-/tmp}/aorg-base.XXXXXX")
+        CHANGES=$(mktemp "${RUNNER_TEMP:-/tmp}/aorg-changes.XXXXXX")
         git worktree add --detach --quiet "$BASE_TREE" "$BASE_SHA"
-        trap 'git worktree remove --force "$BASE_TREE" >/dev/null 2>&1 || true' EXIT
+        trap 'rm -f "$CHANGES"; git worktree remove --force "$BASE_TREE"' EXIT
 
         read -r -a PATH_LIST <<< "$INPUT_PATHS"
         [ "${#PATH_LIST[@]}" -eq 0 ] && PATH_LIST=(.)
+        git diff -z --name-status --find-renames "$BASE_SHA" HEAD -- "${PATH_LIST[@]}" > "$CHANGES"
         EXCLUDES=()
         while IFS= read -r pat; do
           pat="${pat#"${pat%%[![:space:]]*}"}"
@@ -292,9 +293,14 @@ runs:
             R*|C*) IFS= read -r -d '' OLD; IFS= read -r -d '' NEW ;;
             *) IFS= read -r -d '' NEW; OLD="$NEW" ;;
           esac
-          case "$NEW" in *.aorg) ;; *) continue ;; esac
+          case "$NEW" in
+            *.aorg) ;;
+            *) [[ "$OLD" == *.aorg ]] || continue; STATUS=D; NEW="$OLD" ;;
+          esac
           if [[ "$OLD$NEW" == *[[:cntrl:]]* ]]; then
             echo "- ⚠️ Skipped a spec whose file name contains control characters." >> "$SUMMARY"
+            [ "$(rank REVIEW_REQUIRED)" -gt "$(rank "$WORST")" ] && WORST=REVIEW_REQUIRED
+            [ "$IMPACT_FAIL_ON" = review ] && GATE_FAILED=1
             continue
           fi
           SKIP=0
@@ -315,19 +321,21 @@ runs:
           IDX=$((IDX + 1))
           MD="${OUT_DIR}/${IDX}.md"
           JSON="${OUT_DIR}/${IDX}.json"
+          rm -f -- "$MD" "$JSON"
           ARGS=(diff "$BASE_TREE/$OLD" "./$NEW" --impact --no-color --old-label "$OLD@$BASE_SHORT" --new-label "$NEW"
                 --markdown "$MD" --json-out "$JSON" --max-states "$IMPACT_MAX_STATES")
           [ "$IMPACT_FAIL_ON" != never ] && ARGS+=(--fail-on "$IMPACT_FAIL_ON")
           echo "::stop-commands::${STOP_TOKEN}"
+          RC=0
           # shellcheck disable=SC2086
-          $AORG_CMD "${ARGS[@]}" < /dev/null
-          RC=$?
+          $AORG_CMD "${ARGS[@]}" < /dev/null || RC=$?
           echo "::${STOP_TOKEN}::"
 
-          if [ -f "$MD" ]; then
+          if [ -f "$MD" ] && [ -f "$JSON" ]; then
             COMPARED=$((COMPARED + 1))
             cat "$MD" >> "$SUMMARY"
-            VERDICT=$(grep -o '"verdict": *"[A-Z_]*"' "$JSON" | head -n1 | sed 's/.*"\([A-Z_]*\)"$/\1/')
+            VERDICT=$(sed -n 's/^  "verdict": *"\([A-Z_]*\)".*/\1/p' "$JSON")
+            if [ "$(rank "$VERDICT")" -eq 0 ]; then echo "::error::Unknown impact report verdict"; exit 1; fi
             [ "$(rank "$VERDICT")" -gt "$(rank "$WORST")" ] && WORST="$VERDICT"
             [ "$RC" -ne 0 ] && GATE_FAILED=1
           else
@@ -335,7 +343,7 @@ runs:
             [ "$(rank REVIEW_REQUIRED)" -gt "$(rank "$WORST")" ] && WORST=REVIEW_REQUIRED
             [ "$IMPACT_FAIL_ON" = review ] && GATE_FAILED=1
           fi
-        done < <(git diff -z --name-status --find-renames "$BASE_SHA" -- "${PATH_LIST[@]}")
+        done < "$CHANGES"
 
         if [ "$WORST" = NO_CHANGED_SPECS ]; then
           echo "No modified \`.aorg\` specs." >> "$SUMMARY"
