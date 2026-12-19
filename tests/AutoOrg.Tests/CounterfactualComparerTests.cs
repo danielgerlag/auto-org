@@ -392,6 +392,12 @@ public sealed class CounterfactualComparerTests
 
             var outOfBounds = await http.PostAsJsonAsync("/api/counterfactual", new { candidateTunables = new Dictionary<string, double> { ["FraudRoute#0"] = 5 } });
             Assert.Equal((System.Net.HttpStatusCode)422, outOfBounds.StatusCode);
+            var stale = await http.PostAsJsonAsync("/api/counterfactual", new { baselineIrSha256 = "old" });
+            Assert.Equal(System.Net.HttpStatusCode.Conflict, stale.StatusCode);
+            var emptyUpload = await http.PostAsJsonAsync("/api/counterfactual", new { trace = "" });
+            Assert.Equal((System.Net.HttpStatusCode)422, emptyUpload.StatusCode);
+            var badMinutes = await http.PostAsJsonAsync("/api/counterfactual", new { minutesPerApproval = -1 });
+            Assert.Equal((System.Net.HttpStatusCode)422, badMinutes.StatusCode);
             var import = await http.PostAsJsonAsync("/api/counterfactual", new { candidateSource = "import \"../secrets.aorg\"\n" + source });
             Assert.Equal((System.Net.HttpStatusCode)422, import.StatusCode);
             Assert.Equal(System.Net.HttpStatusCode.NotFound,

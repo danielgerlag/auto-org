@@ -13,7 +13,7 @@ namespace AutoOrg.Visualizer;
 /// Mission Control counterfactual endpoints (<c>GET|POST /api/counterfactual</c>). Read-only with respect to the org:
 /// comparisons run <see cref="CounterfactualComparer"/> over the host's own replay recording (the operator-configured
 /// <c>[telemetry].replay_log</c>) or over a trace uploaded in the request body, against a self-contained candidate. Request
-/// data never names files, the response never echoes payload values or recorded effect results, and work is bounded.
+/// data never names files, the response omits raw envelopes and effect results, and work is bounded.
 /// </summary>
 public static class CounterfactualHttp
 {
@@ -24,7 +24,7 @@ public static class CounterfactualHttp
     private const int MaxBodyBytes = MaxUploadBytes + MaxSourceBytes + 64 * 1024;
     private static readonly TimeSpan Timeout = TimeSpan.FromSeconds(20);
     private static readonly SemaphoreSlim Gate = new(2, 2);
-    private static readonly JsonSerializerOptions Json = new() { PropertyNamingPolicy = JsonNamingPolicy.CamelCase };
+    private static readonly JsonSerializerOptions Json = new() { PropertyNamingPolicy = JsonNamingPolicy.CamelCase, AllowDuplicateProperties = false };
 
     public static void Map(WebApplication app, string path, Func<OrgFabricEngine> engine,
         Func<IReadOnlyDictionary<string, double>?> baselineTunables, Func<string?> rawSource, Func<HttpContext, bool>? authorizeRead)
@@ -35,15 +35,24 @@ public static class CounterfactualHttp
                 return Results.Json(new { ok = false, error = "Unauthorized." }, statusCode: 401);
             ctx.Response.Headers.CacheControl = "no-store";
             var eng = engine();
-            var spec = eng.ActiveBundle.Spec;
-            var recording = ReadRecording(eng);
-            var tunables = SafeTunables(spec, baselineTunables());
+            var bundle = eng.ActiveBundle;
+            var spec = bundle.Spec;
+            var recording = ReadRecording(eng, out var issue);
+            IReadOnlyDictionary<string, double> tunables;
+            try { tunables = CounterfactualComparer.ValidateTunables(spec, baselineTunables()); }
+            catch (CounterfactualInputException ex) { return Error(409, $"Active tunables cannot be replayed: {ex.Message}"); }
             var source = rawSource();
             string? sourceIssue = null;
             if (string.IsNullOrWhiteSpace(source)) sourceIssue = "The active .aorg source is not available on this host.";
+            else if (Encoding.UTF8.GetByteCount(source) > MaxSourceBytes) sourceIssue = "The active source exceeds the editor limit.";
             else
             {
-                try { CounterfactualComparer.ParseCandidateSource(source); }
+                try
+                {
+                    var parsed = CounterfactualComparer.ParseCandidateSource(source);
+                    if (OrgBundle.ComputeIrSha256(parsed) != OrgBundle.ComputeIrSha256(spec))
+                        sourceIssue = "The available source does not match the active bundle.";
+                }
                 catch (CounterfactualInputException ex) { sourceIssue = ex.Message; }
             }
 
@@ -53,6 +62,7 @@ public static class CounterfactualHttp
                 recording = new
                 {
                     configured = eng.ReplayRecorder is not null,
+                    issue,
                     records = recording?.Parse.Records.Count ?? 0,
                     malformedLines = recording?.Parse.MalformedLines ?? 0,
                     truncated = recording is { } r && (r.Truncated || r.Parse.Truncated),
@@ -62,7 +72,8 @@ public static class CounterfactualHttp
                 {
                     orgName = spec.Name,
                     version = spec.Version,
-                    lawSha256 = eng.ActiveBundle.LawSha256,
+                    lawSha256 = bundle.LawSha256,
+                    irSha256 = OrgBundle.ComputeIrSha256(spec),
                     tunables = OrgBindingsLoader.ExtractTunableBounds(spec)
                         .OrderBy(kv => kv.Key, StringComparer.Ordinal)
                         .Select(kv => new
@@ -86,6 +97,7 @@ public static class CounterfactualHttp
             if (AutoOrgVisualizerHost.RejectUnsafeBrowserWrite(ctx.Request) is { } unsafeWrite) return unsafeWrite;
             if (authorizeRead is not null && !authorizeRead(ctx))
                 return Results.Json(new { ok = false, error = "Unauthorized." }, statusCode: 401);
+            ctx.Response.Headers.CacheControl = "no-store";
             if (ctx.Request.ContentLength > MaxBodyBytes)
                 return Error(413, "Request is too large.");
             if (!await Gate.WaitAsync(0, ctx.RequestAborted))
@@ -120,31 +132,43 @@ public static class CounterfactualHttp
         string? CandidateSource,
         Dictionary<string, double>? CandidateTunables,
         string? Trace,
-        double? MinutesPerApproval);
+        double? MinutesPerApproval,
+        string? BaselineIrSha256);
 
     private static IResult Compare(OrgFabricEngine engine, CompareRequest request, IReadOnlyDictionary<string, double>? activeTunables, CancellationToken ct)
     {
         var baseline = engine.ActiveBundle.Spec;
-        var baseTunables = SafeTunables(baseline, activeTunables);
+        if (request.BaselineIrSha256 is not null && request.BaselineIrSha256 != OrgBundle.ComputeIrSha256(baseline))
+            return Error(409, "The active organization changed. Refresh before comparing this draft.");
+        if (request.MinutesPerApproval is { } minutes && (!double.IsFinite(minutes) || minutes is < 0 or > 10_000))
+            return Error(422, "Reviewer minutes per approval must be between 0 and 10000.");
+        IReadOnlyDictionary<string, double> baseTunables;
+        try { baseTunables = CounterfactualComparer.ValidateTunables(baseline, activeTunables); }
+        catch (CounterfactualInputException ex) { return Error(409, $"Active tunables cannot be replayed: {ex.Message}"); }
 
         OrgSpec candidate = baseline;
         bool sourceChanged = false;
-        if (!string.IsNullOrWhiteSpace(request.CandidateSource))
+        if (request.CandidateSource is not null)
         {
+            if (string.IsNullOrWhiteSpace(request.CandidateSource)) return Error(422, "Candidate source is empty.");
             if (Encoding.UTF8.GetByteCount(request.CandidateSource) > MaxSourceBytes)
                 return Error(413, $"Candidate source exceeds {MaxSourceBytes / 1024} KB.");
-            try { candidate = CounterfactualComparer.ParseCandidateSource(request.CandidateSource); }
+            try
+            {
+                candidate = CounterfactualComparer.ParseCandidateSource(request.CandidateSource);
+                sourceChanged = OrgBundle.ComputeIrSha256(candidate) != OrgBundle.ComputeIrSha256(baseline);
+            }
             catch (CounterfactualInputException ex)
             {
                 return Results.Json(new { ok = false, stage = "candidate", error = ex.Message, diagnostics = ex.Diagnostics }, Json, statusCode: 422);
             }
-            sourceChanged = true;
+            catch (JsonException) { return Error(422, "Candidate is too deeply nested to compare."); }
         }
 
         var declared = OrgBindingsLoader.ExtractTunableBounds(candidate);
         var candTunables = new Dictionary<string, double>(StringComparer.Ordinal);
         foreach (var (k, v) in baseTunables)
-            if (declared.ContainsKey(k) && (!sourceChanged || declared[k] is var b && v >= Math.Min(b.MinVal, b.MaxVal) && v <= Math.Max(b.MinVal, b.MaxVal)))
+            if (declared.ContainsKey(k))
                 candTunables[k] = v;
         foreach (var (k, v) in request.CandidateTunables ?? []) candTunables[k] = v;
         try { CounterfactualComparer.ValidateTunables(candidate, candTunables); }
@@ -156,7 +180,7 @@ public static class CounterfactualHttp
         CounterfactualTraceParse parse;
         bool truncated;
         string traceSource;
-        if (!string.IsNullOrEmpty(request.Trace))
+        if (request.Trace is not null)
         {
             if (Encoding.UTF8.GetByteCount(request.Trace) > MaxUploadBytes)
                 return Error(413, $"Uploaded trace exceeds {MaxUploadBytes / (1024 * 1024)} MB.");
@@ -164,7 +188,7 @@ public static class CounterfactualHttp
             truncated = parse.Truncated;
             traceSource = "upload";
         }
-        else if (ReadRecording(engine) is { } recording)
+        else if (ReadRecording(engine, out var issue) is { } recording)
         {
             parse = recording.Parse;
             truncated = recording.Truncated || parse.Truncated;
@@ -172,20 +196,20 @@ public static class CounterfactualHttp
         }
         else
         {
-            return Error(409, "This host has no replay recording ([telemetry].replay_log). Upload a replay JSONL trace instead.");
+            return issue is null ? Error(409, "This host has no replay recording ([telemetry].replay_log). Upload a replay JSONL trace instead.")
+                : Error(503, issue);
         }
         if (parse.Records.Count == 0)
             return Error(422, "The trace contains no replayable turns.");
         if (request.CorrelationId is { } focus && !parse.Records.Any(r => r.CorrelationId == focus))
             return Error(404, $"Correlation '{focus}' is not in the selected trace.");
 
-        var minutes = request.MinutesPerApproval is { } m && double.IsFinite(m) && m is >= 0 and <= 10_000 ? m : (double?)null;
         var report = CounterfactualComparer.Compare(baseline, candidate, parse.Records, new CounterfactualOptions
         {
             FocusCorrelationId = request.CorrelationId,
             BaselineTunables = baseTunables,
             CandidateTunables = candTunables,
-            Costs = BuildCostModel(engine, minutes),
+            Costs = BuildCostModel(engine, request.MinutesPerApproval),
             TraceTruncated = truncated,
             MaxRecords = MaxRecords
         }, ct);
@@ -234,42 +258,34 @@ public static class CounterfactualHttp
         }
     }
 
-    private static IReadOnlyDictionary<string, double> SafeTunables(OrgSpec spec, IReadOnlyDictionary<string, double>? tunables)
-    {
-        try { return CounterfactualComparer.ValidateTunables(spec, tunables); }
-        catch (CounterfactualInputException) { return new Dictionary<string, double>(StringComparer.Ordinal); }
-    }
-
     private sealed record Recording(CounterfactualTraceParse Parse, bool Truncated, long Bytes);
 
     /// <summary>Reads (the tail of) the engine's configured replay log. The path comes from host bindings, never from a request.</summary>
-    private static Recording? ReadRecording(OrgFabricEngine engine)
+    private static Recording? ReadRecording(OrgFabricEngine engine, out string? issue)
     {
-        if (engine.ReplayRecorder?.FilePath is not { } path || !File.Exists(path)) return null;
+        issue = null;
+        if (engine.ReplayRecorder?.FilePath is not { } path) return null;
         try
         {
             using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
             long length = fs.Length;
             bool truncated = length > MaxRecordingBytes;
             if (truncated) fs.Seek(length - MaxRecordingBytes, SeekOrigin.Begin);
-            using var reader = new StreamReader(fs, Encoding.UTF8);
-            var text = reader.ReadToEnd();
+            var bytes = new byte[Math.Min(length, MaxRecordingBytes)];
+            fs.ReadExactly(bytes);
+            var text = Encoding.UTF8.GetString(bytes).TrimStart('\uFEFF');
             if (truncated)
             {
                 int nl = text.IndexOf('\n');
                 text = nl >= 0 ? text[(nl + 1)..] : "";
             }
-            // A line being appended right now is incomplete; drop it rather than reporting it malformed.
-            int lastNl = text.LastIndexOf('\n');
-            if (lastNl >= 0 && lastNl < text.Length - 1) text = text[..(lastNl + 1)];
             return new Recording(CounterfactualComparer.ParseTrace(text, MaxRecords), truncated, length);
         }
-        catch (IOException)
+        catch (FileNotFoundException) { return null; }
+        catch (DirectoryNotFoundException) { return null; }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            return null;
-        }
-        catch (UnauthorizedAccessException)
-        {
+            issue = "The host replay log could not be read. Retry or upload a replay trace.";
             return null;
         }
     }

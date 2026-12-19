@@ -168,7 +168,7 @@ Nothing is invented when the recording runs out. Every request gets one of these
 - `incompatible`: the candidate cannot accept the recorded traffic, because of a missing actor or message, an ACL denial, or a type mismatch. The comparison also shows the `StateMigrator` upgrade classification and the static diagnostics.
 - `incomplete_trace`: the baseline itself cannot be reproduced, for example because effect results are missing.
 
-*Affected* counts replayed requests whose outcome or actions changed. *Could be affected* is an upper bound that also includes uncertain and incompatible requests.
+*Affected* counts replayed requests whose outcome or actions changed. *Could be affected* is an upper bound that also includes uncertain, incompatible and incomplete requests.
 
 **Safety.** Comparisons are read-only with respect to the running org. Nothing is dispatched: no tools, LLMs, judges, outboxes, or timers. Live state and the replay log are never written.
 
@@ -181,7 +181,7 @@ The endpoint enforces these limits:
 | Request size | Uploaded traces are capped at 16 MB and candidate source at 512 KB. |
 | Concurrency and time | At most two comparisons run at once, and each times out after 20 s (HTTP 504). |
 | Authorization | `POST` uses the same same-origin and JSON checks as other Mission Control writes. Both verbs honor the host's read authorization. |
-| Responses | Show payload field names, hashed intent keys, and outcomes. They never include payload values or recorded effect results. |
+| Responses | Omit raw envelopes and recorded effect results. Treat reports as sensitive: they can include correlation IDs, actor keys, decision results, status values, and diagnostics. |
 
 **Hosts.** The page is served by .NET hosts that embed Mission Control: `aorg viz` and `aorg-server` with the UI enabled. Both advertise the `counterfactual` discovery capability. Control planes, fleet gateways, and the Python visualizer do not, so the navigation entry is hidden there and a direct link explains why.
 

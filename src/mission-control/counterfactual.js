@@ -45,14 +45,26 @@ const originText = {
 export function summarizeTrace(text) {
   const map = new Map();
   let records = 0, malformed = 0, index = 0;
-  for (const line of String(text).split('\n')) {
-    if (!line.trim()) continue;
-    let raw;
-    try { raw = JSON.parse(line); } catch { malformed++; continue; }
+  const array = text.trimStart().startsWith('[');
+  let rows;
+  try { rows = array ? JSON.parse(text) : text.split('\n'); }
+  catch { return { records: 0, malformed: 1, correlations: [] }; }
+  for (const row of rows) {
+    if (!array && !row.trim()) continue;
+    let raw = row;
+    if (!array) {
+      try { raw = JSON.parse(row); } catch { malformed++; continue; }
+    }
     const fields = new Map(Object.entries(raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {})
       .map(([k, v]) => [k.toLowerCase(), v]));
     const corr = fields.get('correlationid'), msg = fields.get('msgtype'), target = fields.get('target');
-    if (typeof corr !== 'string' || !corr || typeof msg !== 'string' || typeof target !== 'string') { malformed++; continue; }
+    const payload = fields.get('payload');
+    if (![corr, msg, target, fields.get('envelopeid'), fields.get('sender')].every(v => typeof v === 'string' && v)
+      || !payload || typeof payload !== 'object' || Array.isArray(payload)
+      || (fields.get('effectresults') != null && !Array.isArray(fields.get('effectresults')))) {
+      malformed++;
+      continue;
+    }
     records++;
     const entry = map.get(corr) ?? { correlationId: corr, turns: 0, firstMsgType: msg, actors: new Set(), lastIndex: 0 };
     entry.turns++;
@@ -159,7 +171,7 @@ function populationView(pop, select) {
     metric('Requests replayed', String(pop.correlations)),
     metric('Affected', String(pop.changed), `${pct}% · outcome ${pop.outcomeChanged} · actions ${pop.intentChanged}`),
     metric('Unchanged', String(pop.unchanged)),
-    metric('Could be affected', String(pop.affectedUpperBound), 'upper bound incl. uncertain and incompatible'),
+    metric('Could be affected', String(pop.affectedUpperBound), 'Includes uncertain, incompatible and incomplete requests'),
     metric('Uncertain', String(pop.uncertain)),
     metric('Incompatible', String(pop.incompatible)),
     metric('Incomplete trace', String(pop.incompleteTrace)));
@@ -327,9 +339,9 @@ export async function render(ctx) {
   file.type = 'file';
   file.accept = '.jsonl,.json,application/json,text/plain';
   const fileNote = el('small', 'muted', 'Processed in memory by this host for this comparison only; not stored.');
-  const recordingNote = info.recording.configured
+  const recordingNote = info.recording.issue ?? (info.recording.configured
     ? `${countLabel(info.recording.records, 'recorded turn')}${info.recording.truncated ? ' (most recent part)' : ''}`
-    : 'No replay log configured on this host ([telemetry].replay_log).';
+    : 'No replay log configured on this host ([telemetry].replay_log).');
 
   const filter = el('input');
   filter.type = 'search';
@@ -346,13 +358,19 @@ export async function render(ctx) {
     const term = (filter.value ?? '').trim().toLowerCase();
     const items = correlations().filter(c => !term ||
       [c.correlationId, c.firstMsgType, c.lastMsgType, ...(c.actors ?? [])].some(v => String(v).toLowerCase().includes(term)));
-    if (!items.some(c => c.correlationId === selected)) selected = items[0]?.correlationId ?? (term ? selected : '');
-    list.replaceChildren(...items.slice(0, 200).map(c => {
-      const item = button('', () => { selected = c.correlationId; drawList(); }, 'cf-incident');
+    // A deep link or a report row may refer to an older incident outside the recent list.
+    if (!term && selected && traceMode === 'host' && !items.some(c => c.correlationId === selected))
+      items.unshift({ correlationId: selected, firstMsgType: 'Outside the recent list' });
+    if (!items.some(c => c.correlationId === selected)) selected = items[0]?.correlationId ?? '';
+    const visible = items.slice(0, 200);
+    const chosen = items.find(c => c.correlationId === selected);
+    if (chosen && !visible.includes(chosen)) visible.unshift(chosen);
+    list.replaceChildren(...visible.map(c => {
+      const item = button('', () => { invalidate(); selected = c.correlationId; drawList(); }, 'cf-incident');
       item.setAttribute('role', 'option');
       item.setAttribute('aria-selected', String(c.correlationId === selected));
       item.append(el('strong', '', c.correlationId),
-        el('small', 'muted', `${countLabel(c.turns, 'turn')} · ${c.firstMsgType}${c.lastMsgType && c.lastMsgType !== c.firstMsgType ? ` → ${c.lastMsgType}` : ''}`),
+        el('small', 'muted', `${c.turns == null ? '' : `${countLabel(c.turns, 'turn')} · `}${c.firstMsgType}${c.lastMsgType && c.lastMsgType !== c.firstMsgType ? ` → ${c.lastMsgType}` : ''}`),
         el('small', 'muted', (c.actors ?? []).join(', ')));
       return item;
     }));
@@ -360,24 +378,31 @@ export async function render(ctx) {
       ? 'Choose a replay JSONL file to list its requests.' : 'No recorded requests match.'));
     runButton.disabled = !!running || !selected || (traceMode === 'upload' && !upload);
   }
-  filter.oninput = drawList;
-  hostChoice.onchange = () => { traceMode = 'host'; drawList(); };
-  uploadChoice.onchange = () => { traceMode = 'upload'; drawList(); };
+  filter.oninput = () => { invalidate(); drawList(); };
+  hostChoice.onchange = () => { invalidate(); selected = ''; traceMode = 'host'; drawList(); };
+  uploadChoice.onchange = () => { invalidate(); selected = ''; traceMode = 'upload'; drawList(); };
   file.onchange = async () => {
     const chosen = file.files?.[0];
     if (!chosen) return;
+    invalidate();
+    upload = null;
+    selected = '';
+    traceMode = 'upload';
+    uploadChoice.checked = true;
+    fileNote.textContent = '';
+    drawList();
     if (chosen.size > info.limits.maxUploadBytes) {
       notify(`Trace is larger than ${Math.round(info.limits.maxUploadBytes / 1048576)} MB.`);
       return;
     }
-    const text = await chosen.text();
-    if (signal.aborted) return;
+    let text;
+    try { text = await chosen.text(); }
+    catch (error) { notify(`Cannot read this trace: ${error.message}`); return; }
+    if (signal.aborted || file.files?.[0] !== chosen) return;
     const summary = summarizeTrace(text);
     upload = { name: chosen.name, text, summary };
     fileNote.textContent = `${chosen.name}: ${countLabel(summary.records, 'turn')} in ${countLabel(summary.correlations.length, 'request')}` +
       (summary.malformed ? `, ${summary.malformed} malformed line(s) skipped` : '') + '. Not stored.';
-    traceMode = 'upload';
-    uploadChoice.checked = true;
     drawList();
   };
 
@@ -389,7 +414,7 @@ export async function render(ctx) {
     filter, list);
 
   // --- Candidate -------------------------------------------------------------------------------
-  let candidateMode = info.baseline.tunables.length ? 'tunables' : info.baseline.source ? 'source' : 'tunables';
+  let candidateMode = info.baseline.tunables.length ? 'tunables' : 'source';
   const tunableInputs = new Map();
   const tunableRows = info.baseline.tunables.map(t => {
     const input = el('input');
@@ -410,7 +435,7 @@ export async function render(ctx) {
     range.oninput = () => { input.value = range.value; };
     input.oninput = () => { range.value = input.value; };
     return el('div', 'cf-tunable', el('div', 'row', el('code', '', t.key),
-      el('small', 'muted', `active ${t.current} · default ${t.defaultValue} · proven bounds ${t.min}..${t.max}`)), el('div', 'row', range, input));
+      el('small', 'muted', `active ${t.current} · default ${t.defaultValue} · declared bounds ${t.min}..${t.max}`)), el('div', 'row', range, input));
   });
 
   const source = el('textarea');
@@ -432,7 +457,8 @@ export async function render(ctx) {
   highlight();
   const changedLines = el('small', 'muted');
   function countChanges() {
-    const a = (info.baseline.source ?? '').split('\n'), b = source.value.split('\n');
+    if (!info.baseline.source) return;
+    const a = info.baseline.source.split(/\r?\n/), b = source.value.split(/\r?\n/);
     let n = Math.abs(a.length - b.length);
     for (let i = 0; i < Math.min(a.length, b.length); i++) if (a[i] !== b[i]) n++;
     changedLines.textContent = n ? `${countLabel(n, 'line')} changed from the active law.` : 'Identical to the active law — edit a rule to fork it.';
@@ -443,14 +469,14 @@ export async function render(ctx) {
   const tunablesPane = el('div', 'stack',
     tunableRows.length ? el('div', 'stack', ...tunableRows)
       : el('p', 'muted', 'The active law declares no tunables. Edit the source instead.'),
-    el('small', 'muted', 'Values must stay inside the bounds the law was proven for.'));
-  const sourcePane = info.baseline.source
-    ? el('div', 'stack', editor, el('div', 'row', changedLines,
-      button('Reset to active law', () => { source.value = info.baseline.source; highlight(); countChanges(); })),
-      el('small', 'muted', 'Must be self-contained: imports, file-backed domains and skills are refused.'))
-    : el('p', 'cf-warn', info.baseline.sourceIssue ?? 'The active source is not available.');
-  const tunablesTab = button('Tune a rule', () => setMode('tunables'), 'cf-tab');
-  const sourceTab = button('Edit the law', () => setMode('source'), 'cf-tab');
+    el('small', 'muted', 'Values must stay inside the declared bounds.'));
+  const sourcePane = el('div', 'stack',
+    info.baseline.source ? null : el('p', 'cf-warn', `${info.baseline.sourceIssue ?? 'The active source is not available.'} Paste a self-contained candidate below.`),
+    editor, info.baseline.source ? el('div', 'row', changedLines,
+      button('Reset to active law', () => { invalidate(); source.value = info.baseline.source; highlight(); countChanges(); })) : null,
+    el('small', 'muted', 'Must be self-contained: imports, file-backed domains and skills are refused.'));
+  const tunablesTab = button('Tune a rule', () => { invalidate(); setMode('tunables'); }, 'cf-tab');
+  const sourceTab = button('Edit the law', () => { invalidate(); setMode('source'); }, 'cf-tab');
   function setMode(mode) {
     candidateMode = mode;
     tunablesTab.setAttribute('aria-pressed', String(mode === 'tunables'));
@@ -463,6 +489,7 @@ export async function render(ctx) {
   const minutes = el('input');
   minutes.type = 'number';
   minutes.min = '0';
+  minutes.max = '10000';
   minutes.step = 'any';
   minutes.placeholder = 'optional';
   minutes.setAttribute('aria-label', 'Reviewer minutes per approval');
@@ -482,8 +509,16 @@ export async function render(ctx) {
   failure.setAttribute('role', 'alert');
   failure.hidden = true;
 
+  function invalidate() {
+    running?.abort();
+    results.replaceChildren();
+    failure.hidden = true;
+  }
+  candidate.addEventListener?.('input', invalidate);
+
   function request() {
     const body = { correlationId: selected };
+    if (info.baseline.irSha256) body.baselineIrSha256 = info.baseline.irSha256;
     if (candidateMode === 'source') {
       if (!source.value.trim()) throw new Error('The candidate source is empty.');
       body.candidateSource = source.value;
@@ -491,7 +526,7 @@ export async function render(ctx) {
       const tunables = {};
       for (const [key, { input, spec }] of tunableInputs) {
         const value = Number(input.value);
-        if (!Number.isFinite(value) || value < spec.min || value > spec.max)
+        if (input.value === '' || !Number.isFinite(value) || value < spec.min || value > spec.max)
           throw new Error(`${key} must be between ${spec.min} and ${spec.max}.`);
         tunables[key] = value;
       }
@@ -502,12 +537,16 @@ export async function render(ctx) {
       body.trace = upload.text;
     }
     const m = Number(minutes.value);
-    if (minutes.value !== '' && Number.isFinite(m) && m >= 0) body.minutesPerApproval = m;
+    if (minutes.value) {
+      if (!Number.isFinite(m) || m < 0 || m > 10000) throw new Error('Reviewer minutes must be between 0 and 10000.');
+      body.minutesPerApproval = m;
+    }
     return body;
   }
 
   async function run() {
-    failure.hidden = true;
+    if (running) return;
+    invalidate();
     let body;
     try { body = request(); }
     catch (error) {
@@ -515,16 +554,18 @@ export async function render(ctx) {
       failure.hidden = false;
       return;
     }
-    running = new AbortController();
-    const abort = () => running?.abort();
+    const controller = new AbortController();
+    running = controller;
+    const abort = () => controller.abort();
     signal.addEventListener('abort', abort, { once: true });
     runButton.disabled = true;
     runButton.textContent = 'Replaying…';
     try {
-      const response = await api.counterfactual(org?.id, body, running.signal);
-      if (signal.aborted) return;
+      const response = await api.counterfactual(org?.id, body, controller.signal);
+      if (controller.signal.aborted) return;
       results.replaceChildren(renderReport(response, {
         select: id => {
+          filter.value = '';
           selected = id;
           drawList();
           run();
@@ -532,7 +573,7 @@ export async function render(ctx) {
       }));
       results.scrollIntoView?.({ behavior: 'smooth', block: 'start' });
     } catch (error) {
-      if (signal.aborted) return;
+      if (controller.signal.aborted) return;
       failure.replaceChildren(el('strong', '', error.message),
         error.diagnostics?.length ? lines(error.diagnostics.slice(0, 20).map(d => `${d.severity} ${d.code}: ${d.message}`)) : '');
       failure.hidden = false;

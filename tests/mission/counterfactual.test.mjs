@@ -33,6 +33,8 @@ test('trace summary lists correlations newest first without keeping payloads and
   assert.deepEqual(summary.correlations.map(c => [c.correlationId, c.turns, c.firstMsgType, c.lastMsgType, c.actors]),
     [['a', 2, 'Tx', 'Flag', ['Desk', 'Review']], ['b', 1, 'Tx', 'Tx', ['Desk']]]);
   assert.doesNotMatch(JSON.stringify(summary), /secret/);
+  assert.deepEqual(summarizeTrace(JSON.stringify(rows, null, 2)).correlations, summary.correlations);
+  assert.equal(summarizeTrace(JSON.stringify([{ ...rows[1], payload: null }])).malformed, 1);
 });
 
 test('verdict never presents uncertain, incompatible or incomplete replays as answers', () => {
@@ -99,7 +101,7 @@ test('selecting a recorded request and tuning a rule renders a separated side-by
     has: cap => cap === 'counterfactual', info: { mode: 'appliance' },
     counterfactualInfo: async () => ({
       recording: { configured: true, records: 4, malformedLines: 0, truncated: false, bytes: 100 },
-      baseline: { orgName: 'Desk', version: '1', lawSha256: 'abcdef0123456789', source: null, sourceIssue: 'Not self-contained.',
+      baseline: { orgName: 'Desk', version: '1', lawSha256: 'abcdef0123456789', irSha256: 'initial', source: null, sourceIssue: 'Not self-contained.',
         tunables: [{ key: 'Route#0', defaultValue: 0.85, min: 0.45, max: 0.9, current: 0.85 }] },
       correlations: [{ correlationId: 'TX-2', turns: 1, firstMsgType: 'Tx', lastMsgType: 'Tx', actors: ['Desk'] },
         { correlationId: 'TX-1', turns: 3, firstMsgType: 'Tx', lastMsgType: 'Flag', actors: ['Desk'] }],
@@ -117,7 +119,7 @@ test('selecting a recorded request and tuning a rule renders a separated side-by
   assert.match(root.textContent, /between 0.45 and 0.9/);
   input.value = '0.55';
   await root.button('Compare baseline and candidate').click();
-  assert.deepEqual(sent[0], { correlationId: 'TX-1', candidateTunables: { 'Route#0': 0.55 } });
+  assert.deepEqual(sent[0], { correlationId: 'TX-1', baselineIrSha256: 'initial', candidateTunables: { 'Route#0': 0.55 } });
   const text = root.textContent;
   assert.match(text, /Outcome changes: Approved → Awaiting Review from Analyst/);
   for (const label of ['Recorded input', 'Replayed outcome', 'Estimate', 'Formal proof', 'Tunables inside the bounds aorg verify covers', 'Deploy: same bundle', 'Unpriced'])
@@ -127,6 +129,15 @@ test('selecting a recorded request and tuning a rule renders a separated side-by
   assert.match(text, /fields: amount/);
   assert.equal(await update([{ eventType: 'flight' }]), true);
   assert.match(root.textContent, /Outcome changes/);
+  const filter = root.all('input').find(i => i.type === 'search');
+  filter.value = 'not in the list';
+  filter.oninput();
+  assert.ok(root.button('Compare baseline and candidate').disabled);
+  assert.doesNotMatch(root.textContent, /Outcome changes/);
+
+  const older = await page(api, 'correlation=TX-OLD');
+  await older.root.button('Compare baseline and candidate').click();
+  assert.equal(sent.at(-1).correlationId, 'TX-OLD');
 });
 
 test('candidate diagnostics from the host are listed', async () => {

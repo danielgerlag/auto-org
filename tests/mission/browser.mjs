@@ -16,7 +16,7 @@ const host = '127.0.0.1';
 const adminKey = 'mission-loopback-smoke-fixture-only';
 const all = process.argv.includes('--all');
 const extra = all
-  ? ['map', 'state', 'inbox', 'flights', 'intelligence', 'assurance', 'whatif', 'fleet'] : [];
+  ? ['map', 'state', 'inbox', 'flights', 'intelligence', 'assurance', 'fleet'] : [];
 
 const python = `
 from types import SimpleNamespace
@@ -277,6 +277,8 @@ async function smoke(page, url, mode, upstream, stdin) {
     }
     const initial = mode === 'Python visualizer' ? 'map' : 'overview';
     await rendered(initial);
+    // Neither this control plane nor the Python visualizer exposes the .NET-only replay endpoint.
+    assert.ok(await page.locator('nav [data-page="whatif"]').isHidden());
     if (initial !== 'overview') await navigate('overview');
     await page.getByRole('heading', { name: /^Organizations · / }).waitFor();
     await navigate('orgs');

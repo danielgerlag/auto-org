@@ -153,8 +153,10 @@ function search() {
     };
     results.append(item);
   }
-  for (const [page, [title, section, , path]] of pages)
-    option(title, section, path, () => go(page, selected));
+  for (const [page, [title, section, , path]] of pages) {
+    if (page !== 'whatif' || capabilities.includes('counterfactual'))
+      option(title, section, path, () => go(page, selected));
+  }
   for (const org of orgs) {
     const fingerprint = [org.lawSha256, org.contractSha256].find(value => term && value?.toLowerCase().includes(term));
     option(org.name || org.id, fingerprint || [org.id, org.version].filter(Boolean).join(' · '),
