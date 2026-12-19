@@ -28,6 +28,16 @@ Metadata:
           - BedrockApiKeyRevision
           - ToolSinkImageUri
       - Label:
+          default: Sandboxes and files
+        Parameters:
+          - FilesBucketName
+          - SandboxBackend
+          - SandboxApiUrl
+          - SandboxApiKey
+          - SandboxWorkspaceArchive
+          - SandboxK8sNamespace
+          - SandboxK8sTemplate
+      - Label:
           default: Instance
         Parameters:
           - AllowedCidr
@@ -167,11 +177,60 @@ Parameters:
     Description: >
       Non-secret token that changes whenever the Bedrock key changes. On a change the instance re-reads
       the key and recreates aorg-server. The CLI sets it from the key.
+  FilesBucketName:
+    Type: String
+    Default: ''
+    AllowedPattern: '^$|^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$'
+    Description: Optional S3 bucket for [files] (backend = "s3"), such as cross-node sandbox workspace archives.
+  SandboxBackend:
+    Type: String
+    Default: none
+    AllowedValues: [none, e2b, daytona, k8s_agent_sandbox, local_dir]
+    Description: Optional agent sandbox backend. When set, generates [threads] and [sandboxes] in aorg.toml.
+  SandboxApiUrl:
+    Type: String
+    Default: ''
+    AllowedPattern: '^$|^https?://[^\s''"\\]+$'
+    Description: Optional sandbox API endpoint (api_url for e2b/daytona, api_endpoint for k8s_agent_sandbox).
+  SandboxApiKey:
+    Type: String
+    NoEcho: true
+    Default: ''
+    Description: >
+      Optional sandbox API key or Kubernetes bearer token. Stored in Secrets Manager as <stack>/sandbox-api-key
+      and injected as SANDBOX_API_KEY.
+  SandboxWorkspaceArchive:
+    Type: String
+    Default: none
+    AllowedValues: [none, filestore]
+    Description: Workspace archive mode for [sandboxes]. Set filestore with FilesBucketName to archive workspaces in S3.
+  SandboxK8sNamespace:
+    Type: String
+    Default: ''
+    AllowedPattern: '^[a-z0-9-]*$'
+    Description: Optional Kubernetes namespace for k8s_agent_sandbox.
+  SandboxK8sTemplate:
+    Type: String
+    Default: ''
+    AllowedPattern: '^[a-z0-9.-]*$'
+    Description: Optional SandboxTemplate name for k8s_agent_sandbox.
+
+Rules:
+  SandboxArchiveNeedsFilesBucket:
+    RuleCondition: !Equals [!Ref SandboxWorkspaceArchive, filestore]
+    Assertions:
+      - Assert: !Not [!Equals [!Ref FilesBucketName, '']]
+        AssertDescription: SandboxWorkspaceArchive=filestore requires FilesBucketName.
 
 Conditions:
   IsArm64: !Equals [!Ref Architecture, arm64]
   UseBedrock: !Equals [!Ref ModelProvider, bedrock]
   HasOrgBucket: !Not [!Equals [!Ref OrgBucketName, '']]
+  HasFilesBucket: !Not [!Equals [!Ref FilesBucketName, '']]
+  UseSandboxes: !Not [!Equals [!Ref SandboxBackend, none]]
+  InjectSandboxKey: !And
+    - !Condition UseSandboxes
+    - !Not [!Equals [!Ref SandboxApiKey, '']]
   FoundryProvider: !Equals [!Ref ModelProvider, foundry]
   InjectAzureSecret: !And
     - !Condition FoundryProvider
@@ -315,6 +374,35 @@ Resources:
                   Action: secretsmanager:GetSecretValue
                   Resource: !Ref BedrockKeySecret
           - !Ref AWS::NoValue
+        - !If
+          - HasFilesBucket
+          - PolicyName: files-bucket
+            PolicyDocument:
+              Version: '2012-10-17'
+              Statement:
+                - Sid: FilesBucketObjects
+                  Effect: Allow
+                  Action:
+                    - s3:GetObject
+                    - s3:PutObject
+                    - s3:DeleteObject
+                  Resource: !Sub 'arn:aws:s3:::${FilesBucketName}/*'
+                - Sid: FilesBucketList
+                  Effect: Allow
+                  Action: s3:ListBucket
+                  Resource: !Sub 'arn:aws:s3:::${FilesBucketName}'
+          - !Ref AWS::NoValue
+        - !If
+          - InjectSandboxKey
+          - PolicyName: read-sandbox-api-key
+            PolicyDocument:
+              Version: '2012-10-17'
+              Statement:
+                - Sid: ReadSandboxApiKey
+                  Effect: Allow
+                  Action: secretsmanager:GetSecretValue
+                  Resource: !Ref SandboxKeySecret
+          - !Ref AWS::NoValue
       Tags:
         - Key: project
           Value: !Ref ProjectTag
@@ -335,6 +423,16 @@ Resources:
       Name: !Sub '${AWS::StackName}/bedrock-api-key'
       Description: AWS_BEARER_TOKEN_BEDROCK for the EC2 quick start. Not written into user data.
       SecretString: !Ref BedrockApiKey
+      Tags:
+        - Key: project
+          Value: !Ref ProjectTag
+  SandboxKeySecret:
+    Type: AWS::SecretsManager::Secret
+    Condition: InjectSandboxKey
+    Properties:
+      Name: !Sub '${AWS::StackName}/sandbox-api-key'
+      Description: SANDBOX_API_KEY for the EC2 quick start. Not written into user data.
+      SecretString: !Ref SandboxApiKey
       Tags:
         - Key: project
           Value: !Ref ProjectTag
@@ -465,14 +563,19 @@ Resources:
                   umask 077
                   tmp="$(mktemp /opt/aorg/.env.XXXXXX)"
                   trap 'rm -f "$tmp"' EXIT
-                  grep -v '^AWS_BEARER_TOKEN_BEDROCK=' /opt/aorg/.env > "$tmp" || true
+                  grep -vE '^(AWS_BEARER_TOKEN_BEDROCK|SANDBOX_API_KEY)=' /opt/aorg/.env > "$tmp" || true
                   if [ "${Inject}" = "true" ]; then
                     key="$(aws secretsmanager get-secret-value --secret-id '${AWS::StackName}/bedrock-api-key' --query SecretString --output text)"
                     printf 'AWS_BEARER_TOKEN_BEDROCK=%s\n' "$key" >> "$tmp"
                   fi
+                  if [ "${InjectSandbox}" = "true" ]; then
+                    skey="$(aws secretsmanager get-secret-value --secret-id '${AWS::StackName}/sandbox-api-key' --query SecretString --output text)"
+                    printf 'SANDBOX_API_KEY=%s\n' "$skey" >> "$tmp"
+                  fi
                   chmod 600 "$tmp"
                   mv "$tmp" /opt/aorg/.env
                 - Inject: !If [InjectBedrockKey, 'true', 'false']
+                  InjectSandbox: !If [InjectSandboxKey, 'true', 'false']
             02_org:
               cwd: /opt/aorg
               command: !Sub |
@@ -537,6 +640,39 @@ Resources:
                   printf '\n[foundry]\nendpoint = "%s"\n' '${!FOUNDRY_ENDPOINT}' >> /opt/aorg/config/aorg.toml
                   write_tiers foundry chat_completions native_decisions "$id" >> /opt/aorg/config/aorg.toml
                 fi
+                if [ -n '${FilesBucketName}' ]; then
+                  {
+                    printf '\n[files]\n'
+                    printf 'backend = "s3"\n'
+                    printf 'bucket = "%s"\n' '${FilesBucketName}'
+                    printf 'region = "%s"\n' '${!AWS_REGION}'
+                  } >> /opt/aorg/config/aorg.toml
+                fi
+                if [ '${SandboxBackend}' != "none" ]; then
+                  {
+                    printf '\n[threads]\n'
+                    printf 'backend = "postgres"\n'
+                    printf 'connection_string = "Host=postgres;Port=5432;Database=aorg;Username=aorg;Password=${!PG_PASSWORD}"\n'
+                    printf '\n[sandboxes]\n'
+                    printf 'backend = "%s"\n' '${SandboxBackend}'
+                    printf 'workspace_archive = "%s"\n' '${SandboxWorkspaceArchive}'
+                    case '${SandboxBackend}' in
+                      local_dir)
+                        printf 'root_dir = "/tmp/aorg-sandboxes"\n'
+                        ;;
+                      e2b|daytona)
+                        if [ -n '${SandboxApiUrl}' ]; then printf 'api_url = "%s"\n' '${SandboxApiUrl}'; fi
+                        if grep -q '^SANDBOX_API_KEY=' /opt/aorg/.env 2>/dev/null; then printf 'api_key = "${!SANDBOX_API_KEY}"\n'; fi
+                        ;;
+                      k8s_agent_sandbox)
+                        if [ -n '${SandboxApiUrl}' ]; then printf 'api_endpoint = "%s"\n' '${SandboxApiUrl}'; fi
+                        if [ -n '${SandboxK8sNamespace}' ]; then printf 'namespace = "%s"\n' '${SandboxK8sNamespace}'; fi
+                        if [ -n '${SandboxK8sTemplate}' ]; then printf 'template = "%s"\n' '${SandboxK8sTemplate}'; fi
+                        if grep -q '^SANDBOX_API_KEY=' /opt/aorg/.env 2>/dev/null; then printf 'kube_token = "${!SANDBOX_API_KEY}"\n'; fi
+                        ;;
+                    esac
+                  } >> /opt/aorg/config/aorg.toml
+                fi
                 {
                   cat <<'EOF'
                 services:
@@ -589,6 +725,7 @@ Resources:
                       AZURE_CLIENT_ID: "${!AZURE_CLIENT_ID}"
                       AZURE_CLIENT_SECRET: "${!AZURE_CLIENT_SECRET}"
                       AWS_BEARER_TOKEN_BEDROCK: "${!AWS_BEARER_TOKEN_BEDROCK}"
+                      SANDBOX_API_KEY: "${!SANDBOX_API_KEY}"
                     volumes:
                       - ./config/aorg.toml:/config/aorg.toml:ro
                 EOF
