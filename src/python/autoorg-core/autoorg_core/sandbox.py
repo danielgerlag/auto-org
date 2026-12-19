@@ -465,6 +465,9 @@ class ThreadBackedSandboxLeaseStore:
         self._index_agent = f"{LEASE_INDEX_AGENT}:{scope}" if scope else LEASE_INDEX_AGENT
         self.backend_description = f"thread_backed ({threads.backend_description})"
 
+    def lock_sandbox(self, lock_agent: str, thread_key: str):
+        return self._threads.acquire_distributed_lock(lock_agent, thread_key)
+
     def load(self, agent_name: str, thread_key: str) -> SandboxLeaseRef | None:
         raw = self._threads.load(self._agent_prefix + agent_name, thread_key)
         if not raw:
@@ -567,6 +570,8 @@ def create_sandbox_provider(
     on_audit_event: Callable[[SandboxAuditEvent], None] | None = None,
     attach_runtime_hooks: Callable[[dict[str, Any], str, str], SandboxRuntimeHooks | None] | None = None,
     org_scope: str | None = None,
+    resolve_turn_lock_agent: Callable[[str], str] | None = None,
+    is_turn_active: Callable[[str, str], bool] | None = None,
 ) -> Any:
     backend = str(sandboxes_cfg.get("backend", "local_dir")).strip().lower()
     node = host_node or default_host_node()
@@ -630,6 +635,8 @@ def create_sandbox_provider(
         return create_cloud_sandbox_provider(
             backend,
             sandboxes_cfg,
+            resolve_turn_lock_agent=resolve_turn_lock_agent,
+            is_turn_active=is_turn_active,
             **provider_kwargs,
         )
     raise ValueError(

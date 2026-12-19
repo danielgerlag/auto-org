@@ -1,0 +1,37 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 560" width="900" height="560" role="img" aria-label="Syntax-highlighted .aorg specification showing FinancialControls policy, RefundTier decision table, and SupportGuarantees verification block">
+  <defs>
+    <style>
+      .title { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, sans-serif; font-size: 12px; font-weight: 600; fill: #94a3b8; }
+      .code { font-family: ui-monospace, "SFMono-Regular", Menlo, Monaco, Consolas, monospace; font-size: 13px; }
+    </style>
+  </defs>
+  <rect width="900" height="560" rx="12" fill="#1a1b26" stroke="#1e293b"/>
+  <path d="M 1 12 Q 1 1 12 1 L 888 1 Q 899 1 899 12 L 899 40 L 1 40 Z" fill="#131624"/>
+  <line x1="1" y1="40" x2="899" y2="40" stroke="#1e293b"/>
+  <circle cx="20" cy="20" r="5.5" fill="#f87171" fill-opacity="0.8"/>
+  <circle cx="38" cy="20" r="5.5" fill="#fbbf24" fill-opacity="0.8"/>
+  <circle cx="56" cy="20" r="5.5" fill="#34d399" fill-opacity="0.8"/>
+  <text x="450" y="24" text-anchor="middle" class="title">desk.aorg</text>
+  <text x="24" y="73" xml:space="preserve" class="code"><tspan fill="#51597D" font-style="italic">// Statically blocks every AI agent from calling PaymentApi directly</tspan></text>
+  <text x="24" y="95" xml:space="preserve" class="code"><tspan fill="#BB9AF7">policy</tspan><tspan fill="#A9B1D6"> </tspan><tspan fill="#C0CAF5">FinancialControls</tspan><tspan fill="#A9B1D6"> {</tspan></text>
+  <text x="24" y="117" xml:space="preserve" class="code"><tspan fill="#A9B1D6">  </tspan><tspan fill="#BB9AF7">deny</tspan><tspan fill="#A9B1D6"> </tspan><tspan fill="#7AA2F7">agent</tspan><tspan fill="#A9B1D6">(</tspan><tspan fill="#BB9AF7">*</tspan><tspan fill="#A9B1D6">) </tspan><tspan fill="#89DDFF">-&gt;</tspan><tspan fill="#A9B1D6"> </tspan><tspan fill="#7AA2F7">tool</tspan><tspan fill="#A9B1D6">(PaymentApi)</tspan></text>
+  <text x="24" y="139" xml:space="preserve" class="code"><tspan fill="#A9B1D6">}</tspan></text>
+  <text x="24" y="161" xml:space="preserve" class="code"> </text>
+  <text x="24" y="183" xml:space="preserve" class="code"><tspan fill="#51597D" font-style="italic">// Pure deterministic routing table (completeness proved by SMT)</tspan></text>
+  <text x="24" y="205" xml:space="preserve" class="code"><tspan fill="#BB9AF7">decision</tspan><tspan fill="#A9B1D6"> </tspan><tspan fill="#C0CAF5">RefundTier</tspan><tspan fill="#A9B1D6">(usd: </tspan><tspan fill="#0DB9D7">Int</tspan><tspan fill="#A9B1D6">) </tspan><tspan fill="#89DDFF">-&gt;</tspan><tspan fill="#A9B1D6"> </tspan><tspan fill="#0DB9D7">Str</tspan><tspan fill="#A9B1D6"> </tspan><tspan fill="#BB9AF7">by</tspan><tspan fill="#A9B1D6"> </tspan><tspan fill="#89DDFF">table</tspan><tspan fill="#A9B1D6">(</tspan><tspan fill="#FF9E64">first</tspan><tspan fill="#A9B1D6">) {</tspan></text>
+  <text x="24" y="227" xml:space="preserve" class="code"><tspan fill="#A9B1D6">  </tspan><tspan fill="#BB9AF7">when</tspan><tspan fill="#A9B1D6"> usd </tspan><tspan fill="#BB9AF7">&lt;=</tspan><tspan fill="#A9B1D6"> </tspan><tspan fill="#FF9E64">0</tspan><tspan fill="#A9B1D6">   </tspan><tspan fill="#89DDFF">=&gt;</tspan><tspan fill="#A9B1D6"> </tspan><tspan fill="#9ECE6A">&quot;ReplyOnly&quot;</tspan></text>
+  <text x="24" y="249" xml:space="preserve" class="code"><tspan fill="#A9B1D6">  </tspan><tspan fill="#BB9AF7">when</tspan><tspan fill="#A9B1D6"> usd </tspan><tspan fill="#BB9AF7">&lt;=</tspan><tspan fill="#A9B1D6"> </tspan><tspan fill="#FF9E64">100</tspan><tspan fill="#A9B1D6"> </tspan><tspan fill="#89DDFF">=&gt;</tspan><tspan fill="#A9B1D6"> </tspan><tspan fill="#9ECE6A">&quot;AutoPay&quot;</tspan></text>
+  <text x="24" y="271" xml:space="preserve" class="code"><tspan fill="#A9B1D6">  </tspan><tspan fill="#BB9AF7">when</tspan><tspan fill="#A9B1D6"> </tspan><tspan fill="#FF9E64">true</tspan><tspan fill="#A9B1D6">       </tspan><tspan fill="#89DDFF">=&gt;</tspan><tspan fill="#A9B1D6"> </tspan><tspan fill="#9ECE6A">&quot;NeedsManager&quot;</tspan></text>
+  <text x="24" y="293" xml:space="preserve" class="code"><tspan fill="#A9B1D6">}</tspan></text>
+  <text x="24" y="315" xml:space="preserve" class="code"> </text>
+  <text x="24" y="337" xml:space="preserve" class="code"><tspan fill="#51597D" font-style="italic">// Checked offline assuming SupportAgent can emit any valid message (even if prompt-injected)</tspan></text>
+  <text x="24" y="359" xml:space="preserve" class="code"><tspan fill="#BB9AF7">verify</tspan><tspan fill="#A9B1D6"> </tspan><tspan fill="#C0CAF5">SupportGuarantees</tspan><tspan fill="#A9B1D6"> {</tspan></text>
+  <text x="24" y="381" xml:space="preserve" class="code"><tspan fill="#A9B1D6">  </tspan><tspan fill="#89DDFF">bounds</tspan><tspan fill="#A9B1D6"> { </tspan><tspan fill="#0DB9D7">Id</tspan><tspan fill="#A9B1D6">: {</tspan><tspan fill="#9ECE6A">&quot;T1&quot;</tspan><tspan fill="#A9B1D6">} refund_usd: {</tspan><tspan fill="#FF9E64">0</tspan><tspan fill="#A9B1D6">, </tspan><tspan fill="#FF9E64">40</tspan><tspan fill="#A9B1D6">, </tspan><tspan fill="#FF9E64">250</tspan><tspan fill="#A9B1D6">} MaxMailboxes: {</tspan><tspan fill="#FF9E64">4</tspan><tspan fill="#A9B1D6">} MaxAgentSteps: {</tspan><tspan fill="#FF9E64">2</tspan><tspan fill="#A9B1D6">} }</tspan></text>
+  <text x="24" y="403" xml:space="preserve" class="code"><tspan fill="#A9B1D6">  </tspan><tspan fill="#BB9AF7">world_emit</tspan><tspan fill="#A9B1D6"> Customer : CustomerTicket </tspan><tspan fill="#89DDFF">-&gt;</tspan><tspan fill="#A9B1D6"> RefundGateActor</tspan></text>
+  <text x="24" y="425" xml:space="preserve" class="code"><tspan fill="#A9B1D6">  </tspan><tspan fill="#BB9AF7">effect</tspan><tspan fill="#A9B1D6"> </tspan><tspan fill="#7AA2F7">RefundRequiresApproval</tspan><tspan fill="#A9B1D6">:</tspan></text>
+  <text x="24" y="447" xml:space="preserve" class="code"><tspan fill="#A9B1D6">    </tspan><tspan fill="#BB9AF7">always</tspan><tspan fill="#A9B1D6"> </tspan><tspan fill="#BB9AF7">on</tspan><tspan fill="#A9B1D6"> PaymentApi.</tspan><tspan fill="#7AA2F7">issue_refund</tspan><tspan fill="#A9B1D6">(ticket_id, amount_usd) </tspan><tspan fill="#BB9AF7">from</tspan><tspan fill="#A9B1D6"> RefundGateActor:</tspan></text>
+  <text x="24" y="469" xml:space="preserve" class="code"><tspan fill="#A9B1D6">      amount_usd </tspan><tspan fill="#BB9AF7">&gt;</tspan><tspan fill="#A9B1D6"> </tspan><tspan fill="#FF9E64">100</tspan><tspan fill="#A9B1D6"> </tspan><tspan fill="#BB9AF7">implies</tspan><tspan fill="#A9B1D6"> </tspan><tspan fill="#0DB9D7">approved_by</tspan><tspan fill="#A9B1D6">(Manager, ticket_id, amount_usd)</tspan></text>
+  <text x="24" y="491" xml:space="preserve" class="code"><tspan fill="#A9B1D6">  </tspan><tspan fill="#BB9AF7">effect</tspan><tspan fill="#A9B1D6"> </tspan><tspan fill="#7AA2F7">OneRefundPerTicket</tspan><tspan fill="#A9B1D6">:</tspan></text>
+  <text x="24" y="513" xml:space="preserve" class="code"><tspan fill="#A9B1D6">    </tspan><tspan fill="#0DB9D7">at_most_once</tspan><tspan fill="#A9B1D6"> </tspan><tspan fill="#BB9AF7">on</tspan><tspan fill="#A9B1D6"> PaymentApi.</tspan><tspan fill="#7AA2F7">issue_refund</tspan><tspan fill="#A9B1D6">(ticket_id, amount_usd) </tspan><tspan fill="#BB9AF7">from</tspan><tspan fill="#A9B1D6"> RefundGateActor </tspan><tspan fill="#BB9AF7">by</tspan><tspan fill="#A9B1D6"> ticket_id</tspan></text>
+  <text x="24" y="535" xml:space="preserve" class="code"><tspan fill="#A9B1D6">}</tspan></text>
+</svg>

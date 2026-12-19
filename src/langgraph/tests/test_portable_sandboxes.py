@@ -639,6 +639,63 @@ def test_pr152_review_regressions_fail_closed_aba_symlinks_org_scope_gateway_and
         os.environ.pop(secret_env, None)
 
 
+def test_org_engine_wires_threadless_agent_turn_lock_from_ir(tmp_path: Path) -> None:
+    """Regression test: AutoOrgLangGraphEngine reads agents from bundle['ir']['agents'] when wiring resolve_turn_lock_agent."""
+    from autoorg.engine import AutoOrgLangGraphEngine
+    from autoorg_core.bundle import ProofPolicy, compute_contract_sha256
+
+    ir = {
+        "name": "TestOrg",
+        "messages": [],
+        "actors": [],
+        "decisions": [],
+        "judges": [],
+        "tools": [],
+        "gates": [],
+        "roles": [],
+        "timers": [],
+        "reminders": [],
+        "memories": [],
+        "memoryGroups": [],
+        "externs": [],
+        "agents": [
+            {"name": "ThreadlessBot", "subscriptions": [], "emits": []},
+            {"name": "ThreadedBot", "threadByField": "ticketId", "subscriptions": [], "emits": []},
+        ],
+        "routes": [],
+        "signals": [],
+    }
+    bundle = {
+        "orgName": "TestOrg",
+        "contractSha256": compute_contract_sha256(ir),
+        "lawSha256": "0" * 64,
+        "ir": ir,
+    }
+    bpath = tmp_path / "aorg.toml"
+    bpath.write_text(
+        """
+[sandboxes]
+backend = "k8s_agent_sandbox"
+namespace = "sbx-ns"
+template = "warm-tpl"
+
+[sandboxes.profiles.dev]
+egress = "allow_all"
+""",
+        encoding="utf-8",
+    )
+    engine = AutoOrgLangGraphEngine(bundle, bpath, proof_policy=ProofPolicy.UNSAFE_UNVERIFIED)
+    try:
+        assert engine.sandboxes is not None
+        resolver = getattr(engine.sandboxes.provider, "_resolve_turn_lock_agent", None)
+        assert resolver is not None
+        assert resolver("ThreadlessBot") == "__agent_processed__:ThreadlessBot"
+        assert resolver("ThreadedBot") == "ThreadedBot"
+    finally:
+        if engine.sandboxes is not None:
+            engine.sandboxes.close()
+
+
 def test_aca_sandbox_shell_python_files_and_entra_auth_refresh(tmp_path: Path) -> None:
     """Verifies ACA Dynamic Sessions parity: Shell /executions (2025-02-02-preview), Python /code/execute (2024-02-02-preview), file ops, /mnt/data workdir, and Entra token caching + 401 refresh."""
     seen_requests: list[tuple[str, str, str | None, bool, bytes]] = []

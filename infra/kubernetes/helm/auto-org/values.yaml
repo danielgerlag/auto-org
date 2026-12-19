@@ -189,6 +189,8 @@ sandboxes:
   image: python:3.12-slim
   # Optional kernel isolation runtime class (e.g. gvisor or kata).
   runtimeClassName: ""
+  # Standby pre-warmed sandbox replicas (>= 0). Setting 0 still provisions the required v1beta1
+  # SandboxWarmPool object with 0 standby pods so SandboxClaim.spec.warmPoolRef resolves on demand.
   warmPoolReplicas: 2
   workspaceSizeLimit: 10Gi
   runAsUser: 1000

@@ -976,7 +976,7 @@ public sealed class DirectSandboxApiTests
             Assert.Equal(1, await replica1.ReapIdleAsync());
             Assert.Contains(activeAcq.Lease.Metadata!["claimName"], deletedClaims);
 
-            // 5. With FileStore + snapshot_on_idle: missing local handle retains claim; active handle snapshots -> archives -> hydrates on next acquire
+            // 5. With FileStore + snapshot_on_idle: a surviving/replacement replica without a local handle snapshots -> archives -> deletes claim, and next acquire hydrates
             var fileStore = new InMemoryFileStore();
             var snapThreads = new InMemoryAgentThreadStore();
             await using var snapReplica1 = AgentSandboxManager.TryCreate(binding, tmp, snapThreads, fileStore, "snap-1")!;
@@ -984,14 +984,10 @@ public sealed class DirectSandboxApiTests
             var snapAcq = await snapReplica1.AcquireAsync("K8sCoder", "t-snap", profile);
             await snapReplica1.LeaseStore.SaveAsync(snapAcq.Lease with { LastActiveUtc = oldTime });
 
-            // Replica 2 has no local sandbox handle, so snapshot_on_idle retains the claim instead of destroying unarchived state
-            Assert.Equal(0, await snapReplica2.ReapIdleAsync());
-            Assert.DoesNotContain(snapAcq.Lease.Metadata!["claimName"], deletedClaims);
-
-            // Replica 1 has the active handle: snapshots to FileStore, deletes claim, and marks state archived
-            Assert.Equal(1, await snapReplica1.ReapIdleAsync());
+            // Replica 2 has no local sandbox handle (simulating snap-1 crash/replacement): it snapshots via pod exec, deletes claim, and marks state archived
+            Assert.Equal(1, await snapReplica2.ReapIdleAsync());
             Assert.Contains(snapAcq.Lease.Metadata!["claimName"], deletedClaims);
-            var archivedLease = await snapReplica1.LeaseStore.LoadAsync("K8sCoder", "t-snap");
+            var archivedLease = await snapReplica2.LeaseStore.LoadAsync("K8sCoder", "t-snap");
             Assert.NotNull(archivedLease);
             Assert.Equal("archived", archivedLease!.State);
             Assert.False(string.IsNullOrWhiteSpace(archivedLease.WorkspaceArchiveFileId));
@@ -1009,12 +1005,350 @@ public sealed class DirectSandboxApiTests
             await snapReplica2.LeaseStore.SaveAsync(snapLease with { LastActiveUtc = oldTime });
             Assert.Equal(1, await snapReplica2.ReapIdleAsync());
             Assert.Equal("archived", (await snapReplica2.LeaseStore.LoadAsync("K8sCoder", "t-snap"))!.State);
+
+            // If an orphaned lease's SandboxClaim is already gone (404), a replacement replica marks it terminated instead of deferring forever
+            var orphanAcq = await snapReplica1.AcquireAsync("K8sCoder", "t-orphan", profile);
+            claims.TryRemove(orphanAcq.Lease.Metadata!["claimName"], out _);
+            await snapReplica1.LeaseStore.SaveAsync(orphanAcq.Lease with { LastActiveUtc = oldTime, Metadata = new Dictionary<string, string>(orphanAcq.Lease.Metadata) { ["podName"] = "" } });
+            Assert.Equal(1, await snapReplica2.ReapIdleAsync());
+            Assert.Equal("terminated", (await snapReplica2.LeaseStore.LoadAsync("K8sCoder", "t-orphan"))!.State);
         }
         finally
         {
             await app.StopAsync();
             await app.DisposeAsync();
             if (Directory.Exists(tmp)) Directory.Delete(tmp, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task KubernetesAgentSandboxProvider_FailedOrCancelledAcquisition_CleansUpOnlyNewlyCreatedClaims()
+    {
+        var claims = new ConcurrentDictionary<string, bool>(StringComparer.Ordinal);
+        var deletedClaims = new ConcurrentBag<string>();
+        var firstPoll = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var cancelClaim = SandboxConventions.ComputeSandboxId("k8s_agent_sandbox", "K8sCoder", "t-cancel").ToLowerInvariant();
+
+        var builder = WebApplication.CreateBuilder();
+        builder.WebHost.UseUrls("http://127.0.0.1:0");
+        var app = builder.Build();
+
+        app.MapGet("/apis/extensions.agents.x-k8s.io/v1beta1/namespaces/sbx-ns/sandboxclaims/{name}", (string name) =>
+        {
+            if (!claims.ContainsKey(name))
+                return Results.NotFound(new { message = "not found" });
+            if (string.Equals(name, cancelClaim, StringComparison.Ordinal))
+                firstPoll.TrySetResult();
+            return Results.Json(new
+            {
+                apiVersion = "extensions.agents.x-k8s.io/v1beta1",
+                kind = "SandboxClaim",
+                metadata = new { name, @namespace = "sbx-ns" },
+                status = new
+                {
+                    conditions = new[] { new { type = "Ready", status = "False", reason = "DependenciesNotReady", message = "Too many pods" } }
+                }
+            });
+        });
+
+        app.MapPost("/apis/extensions.agents.x-k8s.io/v1beta1/namespaces/sbx-ns/sandboxclaims", async (HttpContext ctx) =>
+        {
+            using var doc = await JsonDocument.ParseAsync(ctx.Request.Body);
+            var name = doc.RootElement.GetProperty("metadata").GetProperty("name").GetString()!;
+            claims[name] = true;
+            return Results.Json(new { metadata = new { name } }, statusCode: 201);
+        });
+
+        app.MapPatch("/apis/extensions.agents.x-k8s.io/v1beta1/namespaces/sbx-ns/sandboxclaims/{name}", (string name) =>
+            Results.Json(new { metadata = new { name } }));
+
+        app.MapDelete("/apis/extensions.agents.x-k8s.io/v1beta1/namespaces/sbx-ns/sandboxclaims/{name}", (string name) =>
+        {
+            claims.TryRemove(name, out _);
+            deletedClaims.Add(name);
+            return Results.Json(new { status = "Success" });
+        });
+
+        await app.StartAsync();
+        var serverUrl = app.Urls.First();
+        try
+        {
+            var profile = new SandboxProfileEntry("k8s-dev", Egress: "allow_all");
+            var binding = new SandboxBindingEntry(
+                Backend: "k8s_agent_sandbox",
+                Profiles: new Dictionary<string, SandboxProfileEntry> { ["k8s-dev"] = profile },
+                Options: new Dictionary<string, string>
+                {
+                    ["namespace"] = "sbx-ns",
+                    ["template"] = "warm-tpl",
+                    ["wait_timeout_sec"] = "1",
+                    ["kube_api_server"] = serverUrl,
+                    ["kube_token"] = "k8s-test-token"
+                });
+
+            await using var mgr = AgentSandboxManager.TryCreate(binding, null, new InMemoryAgentThreadStore(), null, "k8s-cleanup")!;
+
+            // 1. Timed-out newly created claim is cleaned up automatically and leaves no untracked claim or lease
+            var timeoutClaim = SandboxConventions.ComputeSandboxId("k8s_agent_sandbox", "K8sCoder", "t-timeout").ToLowerInvariant();
+            var timeoutEx = await Assert.ThrowsAsync<SandboxException>(() => mgr.AcquireAsync("K8sCoder", "t-timeout", profile));
+            Assert.Contains("DependenciesNotReady", timeoutEx.Message, StringComparison.Ordinal);
+            Assert.Contains(timeoutClaim, deletedClaims);
+            Assert.False(claims.ContainsKey(timeoutClaim));
+            Assert.Null(await mgr.LeaseStore.LoadAsync("K8sCoder", "t-timeout"));
+
+            // 2. Cancelled newly created claim is cleaned up using a fresh cleanup token
+            using var cts = new CancellationTokenSource();
+            var cancelTask = mgr.AcquireAsync("K8sCoder", "t-cancel", profile, cts.Token);
+            await firstPoll.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            cts.Cancel();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => cancelTask);
+            Assert.Contains(cancelClaim, deletedClaims);
+            Assert.False(claims.ContainsKey(cancelClaim));
+
+            // 3. Pre-existing / adopted claim is NOT deleted when readiness polling times out
+            var adoptedClaim = SandboxConventions.ComputeSandboxId("k8s_agent_sandbox", "K8sCoder", "t-adopted").ToLowerInvariant();
+            claims[adoptedClaim] = true;
+            await Assert.ThrowsAsync<SandboxException>(() => mgr.AcquireAsync("K8sCoder", "t-adopted", profile));
+            Assert.DoesNotContain(adoptedClaim, deletedClaims);
+            Assert.True(claims.ContainsKey(adoptedClaim));
+        }
+        finally
+        {
+            await app.StopAsync();
+            await app.DisposeAsync();
+        }
+    }
+
+    [Fact]
+    public async Task KubernetesAgentSandboxProvider_RouterExplicitCreation_Exec404Verification_And_StaleHandleReap()
+    {
+        var claimPods = new ConcurrentDictionary<string, string>(StringComparer.Ordinal);
+        var deletedClaims = new ConcurrentBag<string>();
+        var execedPods = new ConcurrentBag<string>();
+        int routerPostStatus = 200;
+        bool? routerExplicitCreated = false;
+        int claimGetStatus = 200;
+        bool execTimedOut = false;
+
+        var builder = WebApplication.CreateBuilder();
+        builder.WebHost.UseUrls("http://127.0.0.1:0");
+        var app = builder.Build();
+
+        app.MapPost("/sandboxes/claims", async (HttpContext ctx) =>
+        {
+            using var doc = await JsonDocument.ParseAsync(ctx.Request.Body);
+            var claimName = doc.RootElement.GetProperty("claimName").GetString()!;
+            var podName = claimPods.AddOrUpdate(claimName, _ => $"pod-{claimName}-1", (_, prev) => prev.EndsWith("-1", StringComparison.Ordinal) ? $"pod-{claimName}-2" : prev);
+            object payload = routerExplicitCreated is { } createdVal
+                ? new { sandboxName = claimName, podName, created = createdVal }
+                : new { sandboxName = claimName, podName };
+            return Results.Json(payload, statusCode: routerPostStatus);
+        });
+
+        app.MapGet("/sandboxes/claims/{claimName}", (string claimName) =>
+        {
+            if (claimGetStatus == 500)
+                return Results.StatusCode(500);
+            if (!claimPods.TryGetValue(claimName, out var podName))
+                return Results.NotFound(new { message = "claim not found" });
+            return Results.Json(new { claimName, podName });
+        });
+
+        app.MapDelete("/sandboxes/claims/{claimName}", (string claimName) =>
+        {
+            claimPods.TryRemove(claimName, out _);
+            deletedClaims.Add(claimName);
+            return Results.Json(new { status = "Success" });
+        });
+
+        app.MapPost("/sandboxes/{podName}/exec", (string podName) =>
+        {
+            execedPods.Add(podName);
+            if (!claimPods.Values.Contains(podName, StringComparer.Ordinal))
+                return Results.NotFound(new { message = "pod not found" });
+            return Results.Json(new { exitCode = 0, stdout = execTimedOut ? "" : Convert.ToBase64String(Encoding.UTF8.GetBytes("fake-tar")), stderr = "", timedOut = execTimedOut });
+        });
+
+        await app.StartAsync();
+        var routerUrl = app.Urls.First();
+        try
+        {
+            var missingSeedProfile = new SandboxProfileEntry(
+                "k8s-fail",
+                Egress: "allow_all",
+                SeedFiles: [new SandboxSeedFileEntry(SourcePath: "nonexistent-seed-file.txt", DestinationPath: "/workspace/missing.txt")]);
+            var okProfile = new SandboxProfileEntry("k8s-ok", Egress: "allow_all");
+            var binding = new SandboxBindingEntry(
+                Backend: "k8s_agent_sandbox",
+                IdleTtlMinutes: 1.0,
+                SnapshotOnIdle: true,
+                Profiles: new Dictionary<string, SandboxProfileEntry> { ["k8s-fail"] = missingSeedProfile, ["k8s-ok"] = okProfile },
+                Options: new Dictionary<string, string>
+                {
+                    ["namespace"] = "sbx-ns",
+                    ["template"] = "warm-tpl",
+                    ["api_endpoint"] = routerUrl,
+                    ["api_token"] = "router-tok"
+                });
+
+            var sharedThreads = new InMemoryAgentThreadStore();
+            var sharedFiles = new InMemoryFileStore();
+            await using var r1 = AgentSandboxManager.TryCreate(binding, Path.GetTempPath(), sharedThreads, sharedFiles, "r1")!;
+            await using var r2 = AgentSandboxManager.TryCreate(binding, Path.GetTempPath(), sharedThreads, sharedFiles, "r2")!;
+
+            // 1. Router adopts an existing claim (created: false, 200) -> later setup failure must NOT delete the claim
+            routerPostStatus = 200;
+            routerExplicitCreated = false;
+            var adoptedId = SandboxConventions.ComputeSandboxId("k8s_agent_sandbox", "K8sCoder", "t-router-adopted").ToLowerInvariant();
+            await Assert.ThrowsAsync<SandboxException>(() => r1.AcquireAsync("K8sCoder", "t-router-adopted", missingSeedProfile));
+            Assert.DoesNotContain(adoptedId, deletedClaims);
+
+            // 2. Router explicitly creates a claim (201, created: true) even when a stale running lease exists -> setup failure MUST delete it
+            routerPostStatus = 201;
+            routerExplicitCreated = true;
+            var createdId = SandboxConventions.ComputeSandboxId("k8s_agent_sandbox", "K8sCoder", "t-router-created").ToLowerInvariant();
+            await r1.LeaseStore.SaveAsync(new SandboxLeaseRef(1, "K8sCoder", "t-router-created", "k8s-fail", "h", "k8s_agent_sandbox", createdId, "old-pod", "running", null, null, null, 0, DateTimeOffset.UtcNow, DateTimeOffset.UtcNow));
+            await Assert.ThrowsAsync<SandboxException>(() => r1.AcquireAsync("K8sCoder", "t-router-created", missingSeedProfile));
+            Assert.Contains(createdId, deletedClaims);
+
+            // 3. Stale local handle on r1 after r2 reaps and recreates on a new pod -> r1 evicts stale handle and snapshots the replacement pod
+            routerPostStatus = 201;
+            routerExplicitCreated = true;
+            var oldTime = DateTimeOffset.UtcNow.AddMinutes(-10);
+            var acq1 = await r1.AcquireAsync("K8sCoder", "t-stale-handle", okProfile);
+            var staleClaim = acq1.Lease.Metadata!["claimName"];
+            await r1.LeaseStore.SaveAsync(acq1.Lease with { LastActiveUtc = oldTime });
+            Assert.Equal(1, await r2.ReapIdleAsync());
+            // r2 recreates on a new pod (-2) while r1 still holds stale handle to (-1)
+            claimPods[staleClaim] = $"pod-{staleClaim}-1";
+            var acq2 = await r2.AcquireAsync("K8sCoder", "t-stale-handle", okProfile);
+            Assert.Equal($"pod-{staleClaim}-2", acq2.Lease.Metadata!["podName"]);
+            await r2.LeaseStore.SaveAsync(acq2.Lease with { LastActiveUtc = oldTime });
+            Assert.Equal(1, await r1.ReapIdleAsync());
+            Assert.Contains($"pod-{staleClaim}-2", execedPods);
+            Assert.Equal("archived", (await r1.LeaseStore.LoadAsync("K8sCoder", "t-stale-handle"))!.State);
+
+            // 4. Router exec 404 on cached pod: GET claim returns replacement pod -> retries exec and archives; unconfirmed GET error retains claim
+            var acqReplace = await r1.AcquireAsync("K8sCoder", "t-pod-replaced", okProfile);
+            var replaceClaim = acqReplace.Lease.Metadata!["claimName"];
+            claimPods[replaceClaim] = $"pod-{replaceClaim}-replaced";
+            await r1.LeaseStore.SaveAsync(acqReplace.Lease with { LastActiveUtc = oldTime });
+            claimGetStatus = 500;
+            Assert.Equal(0, await r2.ReapIdleAsync());
+            Assert.True(claimPods.ContainsKey(replaceClaim));
+            claimGetStatus = 200;
+            Assert.Equal(1, await r2.ReapIdleAsync());
+            Assert.Contains($"pod-{replaceClaim}-replaced", execedPods);
+            Assert.Equal("archived", (await r2.LeaseStore.LoadAsync("K8sCoder", "t-pod-replaced"))!.State);
+
+            // 5. Export command creates temp archive and checks tar exit status before base64|tr (never pipes tar directly into tr)
+            var exportCmd = KubernetesAgentSandboxProvider.BuildExportTarGzCommand("/workspace");
+            Assert.Contains("tar -czf \"$_tmp\"", exportCmd, StringComparison.Ordinal);
+            Assert.Contains("&& base64 \"$_tmp\" | tr -d '\\n'", exportCmd, StringComparison.Ordinal);
+            Assert.DoesNotContain("tar -czf -", exportCmd, StringComparison.Ordinal);
+
+            // 6. With workspace_archive="none", ExecAsync and EndTurnAsync persist LastActiveUtc so a second replica honors idle TTL
+            var acqExec = await r1.AcquireAsync("K8sCoder", "t-exec-activity", okProfile);
+            await r1.LeaseStore.SaveAsync(acqExec.Lease with { LastActiveUtc = oldTime });
+            await acqExec.Sandbox.ExecAsync(new SandboxExecRequest("echo hi"));
+            Assert.Equal(0, await r2.ReapIdleAsync());
+            Assert.True(claimPods.ContainsKey(acqExec.Lease.Metadata!["claimName"]));
+
+            await r1.LeaseStore.SaveAsync((await r1.LeaseStore.LoadAsync("K8sCoder", "t-exec-activity"))! with { LastActiveUtc = oldTime });
+            r1.BeginTurn("K8sCoder", "t-exec-activity");
+            await r1.EndTurnAsync("K8sCoder", "t-exec-activity");
+            Assert.Equal(0, await r2.ReapIdleAsync());
+            Assert.True(claimPods.ContainsKey(acqExec.Lease.Metadata!["claimName"]));
+
+            // 7. Persisted workdir is used even if profile changed/removed; legacy lease without workdir & mismatched ProfileHash retains claim
+            var customProfile = new SandboxProfileEntry("k8s-custom", Workdir: "/custom/work", Egress: "allow_all");
+            var acqCustom = await r1.AcquireAsync("K8sCoder", "t-workdir", customProfile);
+            Assert.Equal("/custom/work", acqCustom.Lease.Metadata!["workdir"]);
+            await r1.LeaseStore.SaveAsync(acqCustom.Lease with { LastActiveUtc = oldTime });
+            // r2 does not have "k8s-custom" in its binding.Profiles, yet persisted workdir lets r2 snapshot & archive safely
+            Assert.Equal(1, await r2.ReapIdleAsync());
+            Assert.Equal("archived", (await r2.LeaseStore.LoadAsync("K8sCoder", "t-workdir"))!.State);
+
+            var acqLegacy = await r1.AcquireAsync("K8sCoder", "t-legacy-mismatch", okProfile);
+            var legacyMeta = new Dictionary<string, string>(acqLegacy.Lease.Metadata!);
+            legacyMeta.Remove("workdir");
+            await r1.LeaseStore.SaveAsync(acqLegacy.Lease with { LastActiveUtc = oldTime, ProfileHash = "stale-hash", Metadata = legacyMeta });
+            Assert.Equal(0, await r2.ReapIdleAsync());
+            Assert.True(claimPods.ContainsKey(acqLegacy.Lease.Metadata!["claimName"]));
+
+            // 8. Direct ExecAsync completing after another replica archived the lease must NOT overwrite "archived" or drop WorkspaceArchiveFileId
+            var acqRace = await r1.AcquireAsync("K8sCoder", "t-exec-archived-race", okProfile);
+            await r2.LeaseStore.SaveAsync(acqRace.Lease with { State = "archived", WorkspaceArchiveFileId = "arch-123" });
+            await acqRace.Sandbox.ExecAsync(new SandboxExecRequest("echo late-exec"));
+            var afterRace = await r2.LeaseStore.LoadAsync("K8sCoder", "t-exec-archived-race");
+            Assert.NotNull(afterRace);
+            Assert.Equal("archived", afterRace!.State);
+            Assert.Equal("arch-123", afterRace.WorkspaceArchiveFileId);
+
+            // 9. Local-handle idle reap with snapshot_on_idle must NOT deadlock on a non-reentrant distributed thread lock
+            var nonReentrantThreads = new NonReentrantLockThreadStore();
+            await using var lockedMgr = AgentSandboxManager.TryCreate(binding, Path.GetTempPath(), nonReentrantThreads, sharedFiles, "r-locked")!;
+            var localAcq = await lockedMgr.AcquireAsync("K8sCoder", "t-local-nonreentrant", okProfile);
+            await lockedMgr.LeaseStore.SaveAsync(localAcq.Lease with { LastActiveUtc = oldTime });
+            using var reapTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            Assert.Equal(1, await lockedMgr.ReapIdleAsync(reapTimeout.Token));
+            Assert.Equal("archived", (await lockedMgr.LeaseStore.LoadAsync("K8sCoder", "t-local-nonreentrant"))!.State);
+
+            // 10. Router snapshot export reporting timedOut=true with exitCode=0 retains claim instead of archiving partial/empty output
+            var acqTimedOut = await r1.AcquireAsync("K8sCoder", "t-router-export-timeout", okProfile);
+            var timedOutClaim = acqTimedOut.Lease.Metadata!["claimName"];
+            await r1.LeaseStore.SaveAsync(acqTimedOut.Lease with { LastActiveUtc = oldTime });
+            execTimedOut = true;
+            try
+            {
+                Assert.Equal(0, await r2.ReapIdleAsync());
+                Assert.True(claimPods.ContainsKey(timedOutClaim));
+                Assert.Equal("running", (await r2.LeaseStore.LoadAsync("K8sCoder", "t-router-export-timeout"))!.State);
+            }
+            finally
+            {
+                execTimedOut = false;
+            }
+            Assert.Equal(1, await r2.ReapIdleAsync());
+
+            // 11. ExecAsync after SnapshotAsync transitions "snapshotted" lease back to "running" and refreshes LastActiveUtc
+            var acqSnapExec = await r1.AcquireAsync("K8sCoder", "t-snap-then-exec", okProfile);
+            var snappedLease = await acqSnapExec.Sandbox.SnapshotAsync();
+            Assert.Equal("snapshotted", snappedLease.State);
+            await r1.LeaseStore.SaveAsync(snappedLease with { LastActiveUtc = oldTime });
+            await acqSnapExec.Sandbox.ExecAsync(new SandboxExecRequest("echo mutate-after-snap"));
+            var afterSnapExec = await r1.LeaseStore.LoadAsync("K8sCoder", "t-snap-then-exec");
+            Assert.NotNull(afterSnapExec);
+            Assert.Equal("running", afterSnapExec!.State);
+            Assert.True(afterSnapExec.LastActiveUtc > oldTime);
+            Assert.Equal(0, await r2.ReapIdleAsync());
+            Assert.True(claimPods.ContainsKey(acqSnapExec.Lease.Metadata!["claimName"]));
+        }
+        finally
+        {
+            await app.StopAsync();
+            await app.DisposeAsync();
+        }
+    }
+
+    private sealed class NonReentrantLockThreadStore : IAgentThreadStore
+    {
+        private readonly InMemoryAgentThreadStore _inner = new();
+        private readonly ConcurrentDictionary<string, SemaphoreSlim> _locks = new(StringComparer.Ordinal);
+        public string BackendDescription => "non_reentrant_in_memory";
+        public Task<JsonElement?> LoadAsync(string agentName, string threadKey, CancellationToken ct = default) => _inner.LoadAsync(agentName, threadKey, ct);
+        public Task SaveAsync(string agentName, string threadKey, JsonElement serializedSession, CancellationToken ct = default) => _inner.SaveAsync(agentName, threadKey, serializedSession, ct);
+        public Task DeleteAsync(string agentName, string threadKey, CancellationToken ct = default) => _inner.DeleteAsync(agentName, threadKey, ct);
+        public IReadOnlyList<string> ListThreadKeys(string agentName) => _inner.ListThreadKeys(agentName);
+        public async Task<IAsyncDisposable> AcquireDistributedLockAsync(string agentName, string threadKey, CancellationToken ct = default)
+        {
+            var sem = _locks.GetOrAdd($"{agentName}::{threadKey}", _ => new SemaphoreSlim(1, 1));
+            await sem.WaitAsync(ct).ConfigureAwait(false);
+            return new SemRelease(sem);
+        }
+        private sealed class SemRelease(SemaphoreSlim sem) : IAsyncDisposable
+        {
+            public ValueTask DisposeAsync() { sem.Release(); return ValueTask.CompletedTask; }
         }
     }
 
@@ -2758,6 +3092,232 @@ public sealed class DirectSandboxApiTests
                 Assert.Contains("rem-3", deletedRemoteIds);
                 Assert.Equal("terminated", (await remLeaseStore.LoadAsync("RemAgent", "t-idle"))?.State);
             }
+        }
+        finally
+        {
+            cts.Cancel();
+            listener.Stop();
+            try { await srvTask; } catch { }
+        }
+    }
+
+    [Fact]
+    public async Task Daytona_StoppedSandbox_RestartsOrReplaces_OnAcquireAndExec()
+    {
+        int seq = 0;
+        var states = new ConcurrentDictionary<string, string>(StringComparer.Ordinal);
+        var failStartIds = new ConcurrentDictionary<string, byte>(StringComparer.Ordinal);
+        var omitToolboxUrlIds = new ConcurrentDictionary<string, byte>(StringComparer.Ordinal);
+        var toolboxPrefixes = new ConcurrentDictionary<string, string>(StringComparer.Ordinal);
+        var startCalls = new ConcurrentBag<string>();
+        var deletedIds = new ConcurrentBag<string>();
+        var toolboxFetchCalls = new ConcurrentBag<string>();
+        var execTargets = new ConcurrentBag<string>();
+        var startingPolls = new ConcurrentDictionary<string, int>(StringComparer.Ordinal);
+        var stoppingPolls = new ConcurrentDictionary<string, int>(StringComparer.Ordinal);
+
+        var cts = new CancellationTokenSource();
+        var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        var baseUrl = $"http://127.0.0.1:{port}";
+
+        var srvTask = Task.Run(async () =>
+        {
+            while (!cts.IsCancellationRequested)
+            {
+                TcpClient tcp;
+                try { tcp = await listener.AcceptTcpClientAsync(cts.Token); }
+                catch { break; }
+                _ = Task.Run(async () =>
+                {
+                    using (tcp)
+                    await using (var s = tcp.GetStream())
+                    {
+                        var (method, target, _, _, _) = await ReadRawHttpRequestAsync(s, cts.Token);
+                        int status = 200;
+                        string respBody = "{}";
+
+                        if (method == "POST" && target == "/sandbox")
+                        {
+                            var id = $"day-stop-{Interlocked.Increment(ref seq)}";
+                            states[id] = "started";
+                            toolboxPrefixes[id] = "/toolbox";
+                            respBody = $$"""{"id":"{{id}}","state":"started","toolboxProxyUrl":"{{baseUrl}}/toolbox"}""";
+                        }
+                        else if (method == "GET" && target.StartsWith("/sandbox/", StringComparison.Ordinal) && target.EndsWith("/toolbox-proxy-url", StringComparison.Ordinal))
+                        {
+                            var id = target.Split('/')[2];
+                            toolboxFetchCalls.Add(id);
+                            var prefix = toolboxPrefixes.GetValueOrDefault(id, "/toolbox");
+                            respBody = $$"""{"url":"{{baseUrl}}{{prefix}}"}""";
+                        }
+                        else if (method == "GET" && target.StartsWith("/sandbox/", StringComparison.Ordinal))
+                        {
+                            var id = target.Split('/')[2];
+                            if (!states.TryGetValue(id, out var st))
+                            {
+                                status = 404;
+                                respBody = """{"message":"not found"}""";
+                            }
+                            else
+                            {
+                                if (st == "starting")
+                                {
+                                    var p = startingPolls.AddOrUpdate(id, 1, (_, c) => c + 1);
+                                    if (p >= 2)
+                                    {
+                                        st = "started";
+                                        states[id] = st;
+                                    }
+                                }
+                                else if (st == "stopping")
+                                {
+                                    var p = stoppingPolls.AddOrUpdate(id, 1, (_, c) => c + 1);
+                                    if (p >= 2)
+                                    {
+                                        st = "stopped";
+                                        states[id] = st;
+                                    }
+                                }
+                                var prefix = toolboxPrefixes.GetValueOrDefault(id, "/toolbox");
+                                respBody = omitToolboxUrlIds.ContainsKey(id)
+                                    ? $$"""{"id":"{{id}}","state":"{{st}}"}"""
+                                    : $$"""{"id":"{{id}}","state":"{{st}}","toolboxProxyUrl":"{{baseUrl}}{{prefix}}"}""";
+                            }
+                        }
+                        else if (method == "POST" && target.StartsWith("/sandbox/", StringComparison.Ordinal) && target.EndsWith("/start", StringComparison.Ordinal))
+                        {
+                            var id = target.Split('/')[2];
+                            startCalls.Add(id);
+                            if (failStartIds.ContainsKey(id))
+                            {
+                                status = 500;
+                                respBody = """{"message":"cannot start stopped sandbox"}""";
+                            }
+                            else
+                            {
+                                startingPolls[id] = 0;
+                                states[id] = "starting";
+                                var prefix = toolboxPrefixes.GetValueOrDefault(id, "/toolbox");
+                                respBody = omitToolboxUrlIds.ContainsKey(id)
+                                    ? $$"""{"id":"{{id}}","state":"starting"}"""
+                                    : $$"""{"id":"{{id}}","state":"starting","toolboxProxyUrl":"{{baseUrl}}{{prefix}}"}""";
+                            }
+                        }
+                        else if (method == "DELETE" && target.StartsWith("/sandbox/", StringComparison.Ordinal))
+                        {
+                            var id = target.Split('/')[2];
+                            deletedIds.Add(id);
+                            states.TryRemove(id, out _);
+                            respBody = "{}";
+                        }
+                        else if (method == "POST" && target.EndsWith("/process/execute", StringComparison.Ordinal))
+                        {
+                            execTargets.Add(target);
+                            var id = target.Split('/')[2];
+                            if (states.TryGetValue(id, out var st) && st != "started")
+                            {
+                                status = 400;
+                                respBody = """{"message":"bad request: failed to resolve container IP after 3 attempts: no IP address found. Is the Sandbox started?"}""";
+                            }
+                            else
+                            {
+                                respBody = $$"""{"exitCode":0,"result":"ok:{{id}}"}""";
+                            }
+                        }
+
+                        var bytes = Encoding.UTF8.GetBytes(respBody);
+                        var hdr = $"HTTP/1.1 {status} Status\r\nContent-Type: application/json\r\nContent-Length: {bytes.Length}\r\nConnection: close\r\n\r\n";
+                        await s.WriteAsync(Encoding.ASCII.GetBytes(hdr));
+                        await s.WriteAsync(bytes);
+                        await s.FlushAsync();
+                    }
+                });
+            }
+        });
+
+        try
+        {
+            var profile = new SandboxProfileEntry(Name: "p", Image: "python:3.12-slim", Egress: "allow_all");
+            var denyProfile = new SandboxProfileEntry(Name: "p", Image: "python:3.12-slim", Egress: "deny_all");
+            var binding = new SandboxBindingEntry(
+                Backend: "daytona",
+                Profiles: new Dictionary<string, SandboxProfileEntry> { ["p"] = profile },
+                Options: new Dictionary<string, string> { ["api_url"] = baseUrl });
+
+            var threads = new InMemoryAgentThreadStore();
+            await using var mgr = AgentSandboxManager.TryCreate(binding, null, threads, null, "node-day-stop")!;
+
+            // 1. Initial acquire creates day-stop-1
+            var acq1 = await mgr.AcquireAsync("Worker", "th-stop", profile);
+            Assert.True(acq1.Created);
+            Assert.Equal("day-stop-1", acq1.Sandbox.SandboxId);
+            Assert.Equal("ok:day-stop-1", (await acq1.Sandbox.ExecAsync(new SandboxExecRequest("echo 1"))).Stdout);
+
+            // 2. Policy mismatch on a stopped sandbox rejects BEFORE calling POST /sandbox/{id}/start
+            states["day-stop-1"] = "stopped";
+            await Assert.ThrowsAsync<SandboxException>(() => mgr.AcquireAsync("Worker", "th-stop", denyProfile));
+            Assert.DoesNotContain("day-stop-1", startCalls);
+            Assert.Equal("stopped", states["day-stop-1"]);
+
+            // 3. Sandbox stops externally and start/poll omit toolboxProxyUrl -> restarts via POST /sandbox/{id}/start and refreshes URL via /toolbox-proxy-url
+            omitToolboxUrlIds["day-stop-1"] = 1;
+            toolboxPrefixes["day-stop-1"] = "/toolbox-v2";
+            var acq2 = await mgr.AcquireAsync("Worker", "th-stop", profile);
+            Assert.False(acq2.Created);
+            Assert.Equal("day-stop-1", acq2.Sandbox.SandboxId);
+            Assert.Contains("day-stop-1", startCalls);
+            Assert.Contains("day-stop-1", toolboxFetchCalls);
+            Assert.Equal("started", states["day-stop-1"]);
+            Assert.Equal("ok:day-stop-1", (await acq2.Sandbox.ExecAsync(new SandboxExecRequest("echo 2"))).Stdout);
+            Assert.Contains("/toolbox-v2/day-stop-1/process/execute", execTargets);
+
+            // 4. Already-starting sandbox whose poll omits toolboxProxyUrl also refreshes via /toolbox-proxy-url
+            startingPolls["day-stop-1"] = 0;
+            states["day-stop-1"] = "starting";
+            toolboxPrefixes["day-stop-1"] = "/toolbox-v3";
+            var acqStarting = await mgr.AcquireAsync("Worker", "th-stop", profile);
+            Assert.False(acqStarting.Created);
+            Assert.Equal("ok:day-stop-1", (await acqStarting.Sandbox.ExecAsync(new SandboxExecRequest("echo 2b"))).Stdout);
+            Assert.Contains("/toolbox-v3/day-stop-1/process/execute", execTargets);
+
+            // 5. Sandbox stops and cannot be started -> Acquire replaces with day-stop-2 and deletes old day-stop-1
+            states["day-stop-1"] = "stopped";
+            failStartIds["day-stop-1"] = 1;
+            var acq3 = await mgr.AcquireAsync("Worker", "th-stop", profile);
+            Assert.True(acq3.Created);
+            Assert.Equal("day-stop-2", acq3.Sandbox.SandboxId);
+            Assert.Equal("day-stop-2", (await mgr.LeaseStore.LoadAsync("Worker", "th-stop"))?.SandboxId);
+            Assert.Contains("day-stop-1", deletedIds);
+            Assert.Equal("ok:day-stop-2", (await acq3.Sandbox.ExecAsync(new SandboxExecRequest("echo 3"))).Stdout);
+
+            // 6. Sandbox stops mid-turn -> Exec hits HTTP 400 "Is the Sandbox started?", restarts day-stop-2, and retries on same sandbox
+            states["day-stop-2"] = "stopped";
+            var execRestarted = await acq3.Sandbox.ExecAsync(new SandboxExecRequest("echo 4"));
+            Assert.Equal(0, execRestarted.ExitCode);
+            Assert.Equal("ok:day-stop-2", execRestarted.Stdout);
+            Assert.Equal("day-stop-2", acq3.Sandbox.SandboxId);
+            Assert.Contains("day-stop-2", startCalls);
+
+            // 7. Sandbox stops mid-turn and start fails -> Exec replaces with day-stop-3, deletes old day-stop-2, and retries
+            states["day-stop-2"] = "stopped";
+            failStartIds["day-stop-2"] = 1;
+            var execReplaced = await acq3.Sandbox.ExecAsync(new SandboxExecRequest("echo 5"));
+            Assert.Equal(0, execReplaced.ExitCode);
+            Assert.Equal("ok:day-stop-3", execReplaced.Stdout);
+            Assert.Equal("day-stop-3", acq3.Sandbox.SandboxId);
+            Assert.Equal("day-stop-3", (await mgr.LeaseStore.LoadAsync("Worker", "th-stop"))?.SandboxId);
+            Assert.Contains("day-stop-2", deletedIds);
+
+            // 8. Sandbox in transitional "stopping" state during Acquire waits until stopped, then starts day-stop-3
+            stoppingPolls["day-stop-3"] = 0;
+            states["day-stop-3"] = "stopping";
+            var acq4 = await mgr.AcquireAsync("Worker", "th-stop", profile);
+            Assert.False(acq4.Created);
+            Assert.Equal("day-stop-3", acq4.Sandbox.SandboxId);
+            Assert.Equal("started", states["day-stop-3"]);
+            Assert.Equal("ok:day-stop-3", (await acq4.Sandbox.ExecAsync(new SandboxExecRequest("echo 6"))).Stdout);
         }
         finally
         {

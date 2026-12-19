@@ -70,7 +70,7 @@ internal static class ToolSandboxResolver
             }
             finally
             {
-                sandboxes.EndTurn(owner, key);
+                await sandboxes.EndTurnAsync(owner, key, CancellationToken.None).ConfigureAwait(false);
             }
         }, ct).ConfigureAwait(false);
     }

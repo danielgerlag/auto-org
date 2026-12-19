@@ -225,7 +225,7 @@ class McpToolDriver:
                 return self._extract_result(resp, remote_name)
         finally:
             if entered_turn and self._sandboxes is not None:
-                self._sandboxes.end_turn(owner, key)
+                self._sandboxes.end_turn(owner, key, touch_lease=True)
 
     def _ensure_sandbox_session(self, session: _SandboxMcpSession, sbx: Any, timeout: int) -> None:
         if session.initialized and session.proc is not None and not session.proc.has_exited:

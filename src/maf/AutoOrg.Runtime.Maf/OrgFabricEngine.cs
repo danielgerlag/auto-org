@@ -2979,7 +2979,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
         finally
         {
             if (activeSandboxOwner is not null && activeSandboxKey is not null && Sandboxes is not null)
-                Sandboxes.EndTurn(activeSandboxOwner, activeSandboxKey);
+                await Sandboxes.EndTurnAsync(activeSandboxOwner, activeSandboxKey, CancellationToken.None).ConfigureAwait(false);
             ownedSandboxLockScope?.Dispose();
             if (explicitWorkspaceLock is not null)
             {

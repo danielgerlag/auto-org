@@ -19,8 +19,9 @@ public static class DaytonaSandboxProviders
 /// <summary>
 /// Native Daytona cloud sandbox provider (`backend = "daytona"`).
 /// Uses Daytona's `/sandbox` control-plane API (`POST /sandbox`, `GET /sandbox/{id}`,
-/// `GET /sandbox/{id}/toolbox-proxy-url`, `POST /sandbox/{id}/snapshot`, `DELETE /sandbox/{id}`)
-/// and executes commands through `{toolboxProxyUrl}/{sandboxId}/process/execute` under `/bin/sh -c`.
+/// `POST /sandbox/{id}/start`, `GET /sandbox/{id}/toolbox-proxy-url`, `POST /sandbox/{id}/snapshot`,
+/// `DELETE /sandbox/{id}`) and executes commands through `{toolboxProxyUrl}/{sandboxId}/process/execute`
+/// under `/bin/sh -c`.
 /// </summary>
 public sealed class DaytonaSandboxProvider : IAgentSandboxProvider
 {
@@ -81,6 +82,24 @@ public sealed class DaytonaSandboxProvider : IAgentSandboxProvider
     internal static bool IsStaleStatus(HttpStatusCode statusCode)
         => statusCode is HttpStatusCode.NotFound or HttpStatusCode.BadGateway;
 
+    internal static bool IsStoppedSandboxExecError(HttpStatusCode statusCode, string? detail)
+    {
+        if (statusCode is not (HttpStatusCode.BadRequest
+                or HttpStatusCode.Conflict
+                or HttpStatusCode.PreconditionFailed
+                or HttpStatusCode.ServiceUnavailable))
+            return false;
+        if (string.IsNullOrWhiteSpace(detail))
+            return false;
+        return detail.Contains("is the sandbox started", StringComparison.OrdinalIgnoreCase)
+               || detail.Contains("no ip address found", StringComparison.OrdinalIgnoreCase)
+               || detail.Contains("failed to resolve container ip", StringComparison.OrdinalIgnoreCase)
+               || detail.Contains("sandbox is stopped", StringComparison.OrdinalIgnoreCase)
+               || detail.Contains("sandbox is not started", StringComparison.OrdinalIgnoreCase)
+               || detail.Contains("sandbox not started", StringComparison.OrdinalIgnoreCase)
+               || detail.Contains("sandbox is not running", StringComparison.OrdinalIgnoreCase);
+    }
+
     internal void RecordAudit(string kind, string agentName, string threadKey, string summary, IReadOnlyDictionary<string, string>? attrs = null)
     {
         var ev = new SandboxAuditEvent(DateTimeOffset.UtcNow, kind, agentName, threadKey, summary, attrs);
@@ -119,7 +138,11 @@ public sealed class DaytonaSandboxProvider : IAgentSandboxProvider
         var activeKey = Key(agentName, threadKey);
         bool existingIsLive = existing is not null && IsLiveLeaseState(existing.State);
 
-        // Probe live leases even when cached in _active so externally deleted sandboxes are recreated before setup.
+        // Probe live leases even when cached in _active so externally deleted or stopped sandboxes are handled before setup.
+        string? probedState = null;
+        string? probedToolboxUrl = null;
+        bool restartedOnAcquire = false;
+        string? failedStartSandboxId = null;
         if (existingIsLive)
         {
             var probe = await ProbeRemoteSandboxAsync(existing!.SandboxId, ct).ConfigureAwait(false);
@@ -131,6 +154,11 @@ public sealed class DaytonaSandboxProvider : IAgentSandboxProvider
                     $"Detected stale Daytona sandbox '{existing.SandboxId}' during acquire; provisioning replacement.");
                 existingIsLive = false;
                 existing = existing with { State = "terminated" };
+            }
+            else
+            {
+                probedState = probe.State;
+                probedToolboxUrl = probe.ToolboxProxyUrl;
             }
         }
 
@@ -148,6 +176,7 @@ public sealed class DaytonaSandboxProvider : IAgentSandboxProvider
 
         bool isDaytonaTokenBound = existingIsLive
             && string.Equals(existing!.Metadata?.GetValueOrDefault("daytonaProxyTokenBound"), "true", StringComparison.OrdinalIgnoreCase);
+        DaytonaSandbox? reusableTokenBoundSbx = null;
 
         if (isDaytonaTokenBound)
         {
@@ -167,23 +196,95 @@ public sealed class DaytonaSandboxProvider : IAgentSandboxProvider
                     identityStillFresh = (DateTimeOffset.UtcNow - activeSbx.HooksAttachedAtUtc).TotalSeconds < maxReuseSec;
                 }
                 if (identityStillFresh)
-                {
-                    var refreshedLease = activeSbx.CurrentLease with { LastActiveUtc = DateTimeOffset.UtcNow };
-                    activeSbx.UpdateLease(refreshedLease);
-                    await _ctx.LeaseStore.SaveAsync(refreshedLease, ct).ConfigureAwait(false);
-                    return new SandboxAcquireResult(activeSbx, refreshedLease, Created: false, Hydrated: false);
-                }
+                    reusableTokenBoundSbx = activeSbx;
             }
 
-            throw new SandboxException(SandboxErrorCode.ProviderError,
-                $"Existing Daytona sandbox '{existing!.SandboxId}' was created with an immutable outboundProxyUrl lease token whose runtime policy, live hook state, or identity TTL can no longer be reused safely. " +
-                "Destroy and recreate the sandbox lease so Daytona receives a fresh outboundProxyUrl.");
+            if (reusableTokenBoundSbx is null)
+            {
+                throw new SandboxException(SandboxErrorCode.ProviderError,
+                    $"Existing Daytona sandbox '{existing!.SandboxId}' was created with an immutable outboundProxyUrl lease token whose runtime policy, live hook state, or identity TTL can no longer be reused safely. " +
+                    "Destroy and recreate the sandbox lease so Daytona receives a fresh outboundProxyUrl.");
+            }
+        }
+
+        if (existingIsLive
+            && !string.IsNullOrWhiteSpace(probedState)
+            && !probedState.Equals("started", StringComparison.OrdinalIgnoreCase))
+        {
+            var (started, startedUrl, restarted, startError) = await TryEnsureRemoteSandboxStartedAsync(
+                existing!.SandboxId, probedState, probedToolboxUrl, ct).ConfigureAwait(false);
+            if (started)
+            {
+                probedToolboxUrl = startedUrl ?? probedToolboxUrl;
+                restartedOnAcquire = restarted;
+                if (restarted)
+                {
+                    RecordAudit("lifecycle", agentName, threadKey,
+                        $"Restarted stopped Daytona sandbox '{existing.SandboxId}' during acquire.");
+                }
+            }
+            else
+            {
+                failedStartSandboxId = existing.SandboxId;
+                if (_active.TryRemove(activeKey, out var staleSbx))
+                    staleSbx.RevokeHooks();
+                RecordAudit("lifecycle", agentName, threadKey,
+                    $"Failed to start stopped Daytona sandbox '{existing.SandboxId}' during acquire ({startError ?? "unknown error"}); provisioning replacement.");
+                existingIsLive = false;
+                isDaytonaTokenBound = false;
+                reusableTokenBoundSbx = null;
+                existing = existing with { State = "terminated" };
+            }
+        }
+
+        if (isDaytonaTokenBound && reusableTokenBoundSbx is not null)
+        {
+            var refreshedMeta = reusableTokenBoundSbx.CurrentLease.Metadata is not null
+                ? new Dictionary<string, string>(reusableTokenBoundSbx.CurrentLease.Metadata, StringComparer.Ordinal)
+                : new Dictionary<string, string>(StringComparer.Ordinal);
+            if (!string.IsNullOrWhiteSpace(probedToolboxUrl))
+            {
+                reusableTokenBoundSbx.UpdateToolboxProxyUrl(probedToolboxUrl);
+                refreshedMeta["toolboxProxyUrl"] = probedToolboxUrl;
+            }
+            if (restartedOnAcquire && !string.IsNullOrWhiteSpace(reusableTokenBoundSbx.CurrentHooks?.ProxyCaCertificatePem))
+            {
+                using (reusableTokenBoundSbx.SuppressRecovery())
+                {
+                    var caRes = await reusableTokenBoundSbx.ExecInternalAsync(
+                        new SandboxExecRequest(CloudSandboxHelpers.BuildProvisionProxyCaCmd(reusableTokenBoundSbx.CurrentHooks.ProxyCaCertificatePem), TimeoutSeconds: 30),
+                        cwdOverride: null,
+                        allowRecovery: false,
+                        ct).ConfigureAwait(false);
+                    if (caRes.ExitCode != 0)
+                    {
+                        var detail = !string.IsNullOrWhiteSpace(caRes.Stderr) ? caRes.Stderr : caRes.Stdout;
+                        throw new SandboxException(SandboxErrorCode.ProviderError,
+                            $"Failed to provision proxy CA bundle in Daytona sandbox '{reusableTokenBoundSbx.SandboxId}': {detail}");
+                    }
+                }
+            }
+            var refreshedLease = reusableTokenBoundSbx.CurrentLease with
+            {
+                State = "running",
+                LastActiveUtc = DateTimeOffset.UtcNow,
+                Metadata = refreshedMeta
+            };
+            reusableTokenBoundSbx.UpdateLease(refreshedLease);
+            await _ctx.LeaseStore.SaveAsync(refreshedLease, ct).ConfigureAwait(false);
+            return new SandboxAcquireResult(reusableTokenBoundSbx, refreshedLease, Created: false, Hydrated: false);
         }
 
         bool needsCreate = !existingIsLive;
         var (sbx, lease, hydrated) = await ProvisionSandboxAsync(
             agentName, threadKey, profile, existing, needsCreate,
-            profileHash, runtimePolicyHash, networkPolicyHash, resolvedFirewallCidrs, ct).ConfigureAwait(false);
+            profileHash, runtimePolicyHash, networkPolicyHash, resolvedFirewallCidrs,
+            probedToolboxUrl, ct).ConfigureAwait(false);
+        if (!string.IsNullOrWhiteSpace(failedStartSandboxId)
+            && !string.Equals(failedStartSandboxId, lease.SandboxId, StringComparison.Ordinal))
+        {
+            await TryDeleteReplacedSandboxAsync(failedStartSandboxId, agentName, threadKey, ct).ConfigureAwait(false);
+        }
         return new SandboxAcquireResult(sbx, lease, needsCreate, hydrated);
     }
 
@@ -196,32 +297,134 @@ public sealed class DaytonaSandboxProvider : IAgentSandboxProvider
             if (!string.Equals(sandbox.SandboxId, failedSandboxId, StringComparison.Ordinal))
                 return;
 
-            var activeKey = Key(sandbox.AgentName, sandbox.ThreadKey);
-            _active.TryRemove(activeKey, out _);
-            sandbox.RevokeHooks();
-
-            var stored = await _ctx.LeaseStore.LoadAsync(sandbox.AgentName, sandbox.ThreadKey, ct).ConfigureAwait(false)
-                         ?? sandbox.CurrentLease;
-            var staleCleared = stored with { State = "terminated" };
-            var profileHash = SandboxConventions.ComputeProfileHash(profile, _ctx.BaseDirectory);
-            var runtimePolicyHash = CloudSandboxHelpers.ComputeRuntimePolicyHash(profile);
-            var (networkPolicyHash, resolvedFirewallCidrs) = await ComputeDesiredNetworkPolicyAsync(profile, ct).ConfigureAwait(false);
-
-            var (_, newLease, hydrated, newHooks, newToolboxUrl, newReadOnlySet) = await ProvisionSandboxCoreAsync(
-                sandbox.AgentName, sandbox.ThreadKey, profile, staleCleared, needsCreate: true,
-                profileHash, runtimePolicyHash, networkPolicyHash, resolvedFirewallCidrs,
-                targetSandbox: sandbox, ct).ConfigureAwait(false);
-
-            sandbox.ApplyRecoveredState(newLease, newHooks, newToolboxUrl, newReadOnlySet);
-            await _ctx.LeaseStore.SaveAsync(newLease, ct).ConfigureAwait(false);
-            _active[activeKey] = sandbox;
-            RecordAudit("lifecycle", sandbox.AgentName, sandbox.ThreadKey,
-                $"Recovered stale Daytona sandbox '{failedSandboxId}' -> '{newLease.SandboxId}' (hydrated={hydrated}).");
+            await ReplaceStaleSandboxUnderLockAsync(sandbox, profile, failedSandboxId, ct).ConfigureAwait(false);
         }
         finally
         {
             gate.Release();
         }
+    }
+
+    internal async Task RecoverStoppedSandboxAsync(DaytonaSandbox sandbox, SandboxProfileEntry profile, string failedSandboxId, CancellationToken ct)
+    {
+        var gate = GetSandboxLock(sandbox.AgentName, sandbox.ThreadKey);
+        await gate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            if (!string.Equals(sandbox.SandboxId, failedSandboxId, StringComparison.Ordinal))
+                return;
+
+            var shouldDeleteOldSandbox = false;
+            var probe = await ProbeRemoteSandboxAsync(failedSandboxId, ct).ConfigureAwait(false);
+            if (probe.Exists)
+            {
+                if (!string.IsNullOrWhiteSpace(probe.State)
+                    && probe.State.Equals("started", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (!string.IsNullOrWhiteSpace(probe.ToolboxProxyUrl))
+                        sandbox.UpdateToolboxProxyUrl(probe.ToolboxProxyUrl);
+                    return;
+                }
+
+                var startState = string.IsNullOrWhiteSpace(probe.State) ? "stopped" : probe.State;
+                var (started, startedUrl, restarted, startError) = await TryEnsureRemoteSandboxStartedAsync(
+                    failedSandboxId, startState, probe.ToolboxProxyUrl, ct).ConfigureAwait(false);
+                if (started)
+                {
+                    var updatedMeta = sandbox.CurrentLease.Metadata is not null
+                        ? new Dictionary<string, string>(sandbox.CurrentLease.Metadata, StringComparer.Ordinal)
+                        : new Dictionary<string, string>(StringComparer.Ordinal);
+                    if (!string.IsNullOrWhiteSpace(startedUrl))
+                    {
+                        sandbox.UpdateToolboxProxyUrl(startedUrl);
+                        updatedMeta["toolboxProxyUrl"] = startedUrl;
+                    }
+                    var updatedLease = sandbox.CurrentLease with
+                    {
+                        State = "running",
+                        LastActiveUtc = DateTimeOffset.UtcNow,
+                        Metadata = updatedMeta
+                    };
+                    sandbox.UpdateLease(updatedLease);
+                    await _ctx.LeaseStore.SaveAsync(updatedLease, ct).ConfigureAwait(false);
+
+                    if (restarted && !string.IsNullOrWhiteSpace(sandbox.CurrentHooks?.ProxyCaCertificatePem))
+                    {
+                        using (sandbox.SuppressRecovery())
+                        {
+                            var caRes = await sandbox.ExecInternalAsync(
+                                new SandboxExecRequest(CloudSandboxHelpers.BuildProvisionProxyCaCmd(sandbox.CurrentHooks.ProxyCaCertificatePem), TimeoutSeconds: 30),
+                                cwdOverride: null,
+                                allowRecovery: false,
+                                ct).ConfigureAwait(false);
+                            if (caRes.ExitCode != 0)
+                            {
+                                var detail = !string.IsNullOrWhiteSpace(caRes.Stderr) ? caRes.Stderr : caRes.Stdout;
+                                throw new SandboxException(SandboxErrorCode.ProviderError,
+                                    $"Failed to provision proxy CA bundle in Daytona sandbox '{failedSandboxId}': {detail}");
+                            }
+                        }
+                    }
+
+                    RecordAudit("lifecycle", sandbox.AgentName, sandbox.ThreadKey,
+                        $"Restarted stopped Daytona sandbox '{failedSandboxId}' during exec.");
+                    return;
+                }
+
+                shouldDeleteOldSandbox = true;
+                RecordAudit("lifecycle", sandbox.AgentName, sandbox.ThreadKey,
+                    $"Failed to start stopped Daytona sandbox '{failedSandboxId}' during exec ({startError ?? "unknown error"}); provisioning replacement.");
+            }
+
+            await ReplaceStaleSandboxUnderLockAsync(sandbox, profile, failedSandboxId, ct).ConfigureAwait(false);
+            if (shouldDeleteOldSandbox
+                && !string.Equals(failedSandboxId, sandbox.SandboxId, StringComparison.Ordinal))
+            {
+                await TryDeleteReplacedSandboxAsync(failedSandboxId, sandbox.AgentName, sandbox.ThreadKey, ct).ConfigureAwait(false);
+            }
+        }
+        finally
+        {
+            gate.Release();
+        }
+    }
+
+    private async Task TryDeleteReplacedSandboxAsync(string oldSandboxId, string agentName, string threadKey, CancellationToken ct)
+    {
+        try
+        {
+            await DeleteRemoteSandboxAsync(oldSandboxId, ct).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
+        {
+            RecordAudit("lifecycle", agentName, threadKey,
+                $"Best-effort cleanup of replaced Daytona sandbox '{oldSandboxId}' failed: {ex.Message}");
+        }
+    }
+
+    private async Task ReplaceStaleSandboxUnderLockAsync(DaytonaSandbox sandbox, SandboxProfileEntry profile, string failedSandboxId, CancellationToken ct)
+    {
+        var activeKey = Key(sandbox.AgentName, sandbox.ThreadKey);
+        _active.TryRemove(activeKey, out _);
+        sandbox.RevokeHooks();
+
+        var stored = await _ctx.LeaseStore.LoadAsync(sandbox.AgentName, sandbox.ThreadKey, ct).ConfigureAwait(false)
+                     ?? sandbox.CurrentLease;
+        var staleCleared = stored with { State = "terminated" };
+        var profileHash = SandboxConventions.ComputeProfileHash(profile, _ctx.BaseDirectory);
+        var runtimePolicyHash = CloudSandboxHelpers.ComputeRuntimePolicyHash(profile);
+        var (networkPolicyHash, resolvedFirewallCidrs) = await ComputeDesiredNetworkPolicyAsync(profile, ct).ConfigureAwait(false);
+
+        var (_, newLease, hydrated, newHooks, newToolboxUrl, newReadOnlySet) = await ProvisionSandboxCoreAsync(
+            sandbox.AgentName, sandbox.ThreadKey, profile, staleCleared, needsCreate: true,
+            profileHash, runtimePolicyHash, networkPolicyHash, resolvedFirewallCidrs,
+            overrideToolboxProxyUrl: null, targetSandbox: sandbox, ct).ConfigureAwait(false);
+
+        sandbox.ApplyRecoveredState(newLease, newHooks, newToolboxUrl, newReadOnlySet);
+        await _ctx.LeaseStore.SaveAsync(newLease, ct).ConfigureAwait(false);
+        _active[activeKey] = sandbox;
+        RecordAudit("lifecycle", sandbox.AgentName, sandbox.ThreadKey,
+            $"Recovered stale Daytona sandbox '{failedSandboxId}' -> '{newLease.SandboxId}' (hydrated={hydrated}).");
     }
 
     private async Task<(DaytonaSandbox Sandbox, SandboxLeaseRef Lease, bool Hydrated)> ProvisionSandboxAsync(
@@ -234,12 +437,13 @@ public sealed class DaytonaSandboxProvider : IAgentSandboxProvider
         string runtimePolicyHash,
         string? networkPolicyHash,
         IReadOnlyList<string> resolvedFirewallCidrs,
+        string? overrideToolboxProxyUrl,
         CancellationToken ct)
     {
         var (sbx, lease, hydrated, _, _, _) = await ProvisionSandboxCoreAsync(
             agentName, threadKey, profile, existing, needsCreate,
             profileHash, runtimePolicyHash, networkPolicyHash, resolvedFirewallCidrs,
-            targetSandbox: null, ct).ConfigureAwait(false);
+            overrideToolboxProxyUrl, targetSandbox: null, ct).ConfigureAwait(false);
         var activeKey = Key(agentName, threadKey);
         await _ctx.LeaseStore.SaveAsync(lease, ct).ConfigureAwait(false);
         _active.AddOrUpdate(activeKey, sbx, (_, prev) =>
@@ -260,6 +464,7 @@ public sealed class DaytonaSandboxProvider : IAgentSandboxProvider
         string runtimePolicyHash,
         string? networkPolicyHash,
         IReadOnlyList<string> resolvedFirewallCidrs,
+        string? overrideToolboxProxyUrl,
         DaytonaSandbox? targetSandbox,
         CancellationToken ct)
     {
@@ -273,7 +478,9 @@ public sealed class DaytonaSandboxProvider : IAgentSandboxProvider
         {
             var mergedEnv = CloudSandboxHelpers.BuildMergedRemoteEnv(profile, _ctx.Binding, hooks, null);
             bool boundDaytonaLeaseToken = false;
-            string? toolboxProxyUrl = (!needsCreate ? existing?.Metadata?.GetValueOrDefault("toolboxProxyUrl") : null);
+            string? toolboxProxyUrl = !needsCreate
+                ? (overrideToolboxProxyUrl ?? existing?.Metadata?.GetValueOrDefault("toolboxProxyUrl"))
+                : null;
 
             if (needsCreate)
             {
@@ -462,9 +669,133 @@ public sealed class DaytonaSandboxProvider : IAgentSandboxProvider
 
     private static bool IsTerminalDeadState(string state)
         => state.Equals("destroyed", StringComparison.OrdinalIgnoreCase)
+           || state.Equals("destroying", StringComparison.OrdinalIgnoreCase)
            || state.Equals("archived", StringComparison.OrdinalIgnoreCase)
+           || state.Equals("archiving", StringComparison.OrdinalIgnoreCase)
            || state.Equals("error", StringComparison.OrdinalIgnoreCase)
            || state.Equals("build_failed", StringComparison.OrdinalIgnoreCase);
+
+    private async Task<(bool Started, string? ToolboxProxyUrl, bool Restarted, string? Error)> TryEnsureRemoteSandboxStartedAsync(
+        string sandboxId,
+        string initialState,
+        string? initialToolboxUrl,
+        CancellationToken ct)
+    {
+        try
+        {
+            var state = initialState;
+
+            if (state.Equals("started", StringComparison.OrdinalIgnoreCase))
+                return (true, initialToolboxUrl, false, null);
+            if (IsTerminalDeadState(state))
+                return (false, null, false, $"sandbox is in terminal state '{state}'");
+
+            if (state.Equals("stopping", StringComparison.OrdinalIgnoreCase))
+            {
+                var (settledState, settledUrl) = await WaitWhileStoppingAsync(sandboxId, ct).ConfigureAwait(false);
+                if (string.IsNullOrWhiteSpace(settledState) || IsTerminalDeadState(settledState))
+                    return (false, null, false, $"sandbox entered terminal state '{settledState ?? "unknown"}'");
+                if (settledState.Equals("started", StringComparison.OrdinalIgnoreCase))
+                {
+                    var resolvedUrl = !string.IsNullOrWhiteSpace(settledUrl)
+                        ? settledUrl
+                        : await FetchToolboxProxyUrlAsync(sandboxId, ct).ConfigureAwait(false);
+                    return (true, resolvedUrl, false, null);
+                }
+                state = settledState;
+            }
+
+            if (state.Equals("stopped", StringComparison.OrdinalIgnoreCase))
+            {
+                var startedUrl = await StartRemoteSandboxAsync(sandboxId, ct).ConfigureAwait(false);
+                return (true, startedUrl, true, null);
+            }
+
+            var readyUrl = await WaitForSandboxStartedAsync(sandboxId, state, ct).ConfigureAwait(false);
+            if (string.IsNullOrWhiteSpace(readyUrl))
+                readyUrl = await FetchToolboxProxyUrlAsync(sandboxId, ct).ConfigureAwait(false);
+            return (true, readyUrl, false, null);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
+        {
+            return (false, null, false, ex.Message);
+        }
+    }
+
+    private async Task<(string? State, string? ToolboxProxyUrl)> WaitWhileStoppingAsync(string sandboxId, CancellationToken ct)
+    {
+        var deadline = DateTimeOffset.UtcNow.AddSeconds(_waitTimeoutSeconds);
+        int attempt = 0;
+
+        while (true)
+        {
+            ct.ThrowIfCancellationRequested();
+            if (DateTimeOffset.UtcNow >= deadline)
+                throw new SandboxException(SandboxErrorCode.ProviderError,
+                    $"Timed out waiting for Daytona sandbox '{sandboxId}' to finish stopping after {_waitTimeoutSeconds}s.");
+
+            var delayMs = attempt < 5 ? 200 : attempt < 15 ? 500 : 1000;
+            attempt++;
+            var remaining = deadline - DateTimeOffset.UtcNow;
+            if (remaining > TimeSpan.Zero)
+                await Task.Delay(TimeSpan.FromMilliseconds(Math.Min(delayMs, remaining.TotalMilliseconds)), ct).ConfigureAwait(false);
+
+            using var req = CreateReq(HttpMethod.Get, $"/sandbox/{Uri.EscapeDataString(sandboxId)}");
+            using var resp = await SendControlPlaneAsync(req, ct).ConfigureAwait(false);
+            var body = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+            if (!resp.IsSuccessStatusCode)
+            {
+                var detail = CloudSandboxHelpers.ExtractProviderErrorMessage(body);
+                throw new SandboxException(SandboxErrorCode.ProviderError,
+                    $"Failed to poll stopping Daytona sandbox '{sandboxId}' (HTTP {(int)resp.StatusCode}){(string.IsNullOrWhiteSpace(detail) ? "" : $": {detail}")}.");
+            }
+            if (body.TrimStart().StartsWith('{'))
+            {
+                using var doc = JsonDocument.Parse(body);
+                var root = doc.RootElement;
+                var state = root.TryGetProperty("state", out var st) && st.ValueKind == JsonValueKind.String ? st.GetString() : null;
+                if (!string.IsNullOrWhiteSpace(state) && !state.Equals("stopping", StringComparison.OrdinalIgnoreCase))
+                    return (state, TryExtractToolboxUrl(root));
+            }
+        }
+    }
+
+    private async Task<string?> StartRemoteSandboxAsync(string sandboxId, CancellationToken ct)
+    {
+        using var req = CreateReq(HttpMethod.Post, $"/sandbox/{Uri.EscapeDataString(sandboxId)}/start");
+        using var resp = await SendControlPlaneAsync(req, ct).ConfigureAwait(false);
+        var body = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+        if (!resp.IsSuccessStatusCode)
+        {
+            var detail = CloudSandboxHelpers.ExtractProviderErrorMessage(body);
+            throw new SandboxException(SandboxErrorCode.ProviderError,
+                $"Failed to start Daytona sandbox '{sandboxId}' (HTTP {(int)resp.StatusCode}){(string.IsNullOrWhiteSpace(detail) ? "" : $": {detail}")}.");
+        }
+
+        string? state = null;
+        string? toolboxProxyUrl = null;
+        if (body.TrimStart().StartsWith('{'))
+        {
+            using var doc = JsonDocument.Parse(body);
+            var root = doc.RootElement;
+            if (root.TryGetProperty("state", out var stEl) && stEl.ValueKind == JsonValueKind.String)
+                state = stEl.GetString();
+            toolboxProxyUrl = TryExtractToolboxUrl(root);
+        }
+
+        if (string.Equals(state, "started", StringComparison.OrdinalIgnoreCase))
+        {
+            return !string.IsNullOrWhiteSpace(toolboxProxyUrl)
+                ? toolboxProxyUrl
+                : await FetchToolboxProxyUrlAsync(sandboxId, ct).ConfigureAwait(false);
+        }
+
+        var readyUrl = await WaitForSandboxStartedAsync(sandboxId, string.IsNullOrWhiteSpace(state) ? "starting" : state, ct).ConfigureAwait(false);
+        var resolvedUrl = readyUrl ?? toolboxProxyUrl;
+        return !string.IsNullOrWhiteSpace(resolvedUrl)
+            ? resolvedUrl
+            : await FetchToolboxProxyUrlAsync(sandboxId, ct).ConfigureAwait(false);
+    }
 
     private async Task<string?> WaitForSandboxStartedAsync(string sandboxId, string initialState, CancellationToken ct)
     {
@@ -918,6 +1249,7 @@ public sealed class DaytonaSandboxProvider : IAgentSandboxProvider
         public SandboxLeaseRef CurrentLease => _lease;
         internal DateTimeOffset HooksAttachedAtUtc { get; private set; } = DateTimeOffset.UtcNow;
         internal bool HasLiveHooks => Volatile.Read(ref _hooks) is not null;
+        internal SandboxRuntimeHooks? CurrentHooks => Volatile.Read(ref _hooks);
         internal DateTimeOffset? LastExecUtc
         {
             get
@@ -930,6 +1262,7 @@ public sealed class DaytonaSandboxProvider : IAgentSandboxProvider
         internal void ResetLastExecUtc() => Interlocked.Exchange(ref _lastExecTicks, 0);
         internal void TouchLastExecUtc() => Interlocked.Exchange(ref _lastExecTicks, DateTimeOffset.UtcNow.UtcTicks);
         internal void UpdateLease(SandboxLeaseRef updated) => _lease = updated;
+        internal void UpdateToolboxProxyUrl(string? url) { if (!string.IsNullOrWhiteSpace(url)) _toolboxProxyUrl = url; }
         internal void RevokeHooks() { var h = Interlocked.Exchange(ref _hooks, null); try { h?.Revoke(); } catch { } }
 
         internal void ApplyRecoveredState(
@@ -1035,6 +1368,11 @@ public sealed class DaytonaSandboxProvider : IAgentSandboxProvider
                 if (!resp.IsSuccessStatusCode)
                 {
                     var detail = CloudSandboxHelpers.ExtractProviderErrorMessage(rawBody);
+                    if (allowRecovery && IsStoppedSandboxExecError(resp.StatusCode, detail))
+                    {
+                        await provider.RecoverStoppedSandboxAsync(this, profile, currentSandboxId, ct).ConfigureAwait(false);
+                        return await ExecInternalAsync(request, cwdOverride, allowRecovery: false, ct).ConfigureAwait(false);
+                    }
                     if (IsTimeoutMessage(detail))
                     {
                         return new SandboxExecResult(-1, "", detail, sw.ElapsedMilliseconds, TimedOut: true);

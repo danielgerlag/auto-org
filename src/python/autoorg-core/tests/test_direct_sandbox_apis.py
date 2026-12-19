@@ -747,7 +747,7 @@ def test_k8s_agent_sandbox_timeout_readonly_cross_replica_and_idle_reaping(tmp_p
         assert r1.reap_idle() == 1
         assert active_lease.metadata["claimName"] in deleted_claims
 
-        # With FileStore + snapshot_on_idle: missing local handle retains claim; active handle archives & next acquire hydrates
+        # With FileStore + snapshot_on_idle: surviving/replacement replica without a local handle snapshots, archives, deletes claim, and next acquire hydrates
         from autoorg_core.file_store import InMemoryFileStore
 
         fs = InMemoryFileStore()
@@ -758,12 +758,10 @@ def test_k8s_agent_sandbox_timeout_readonly_cross_replica_and_idle_reaping(tmp_p
             _, snap_lease, _, _ = sr1.acquire("K8sCoder", "t-snap", "k8s-dev", profile)
             snap_lease.last_active_utc = old_iso
             sr1.lease_store.save(snap_lease)
-            assert sr2.reap_idle() == 0
-            assert snap_lease.metadata["claimName"] not in deleted_claims
-
-            assert sr1.reap_idle() == 1
+            # sr2 has no local sandbox handle (simulating sr1 crash/replacement): snapshots via pod exec, deletes claim, and marks state archived
+            assert sr2.reap_idle() == 1
             assert snap_lease.metadata["claimName"] in deleted_claims
-            archived = sr1.lease_store.load("K8sCoder", "t-snap")
+            archived = sr2.lease_store.load("K8sCoder", "t-snap")
             assert archived is not None and archived.state == "archived" and archived.workspace_archive_file_id
 
             re_sbx, _, _, hydrated = sr2.acquire("K8sCoder", "t-snap", "k8s-dev", profile)
@@ -779,6 +777,15 @@ def test_k8s_agent_sandbox_timeout_readonly_cross_replica_and_idle_reaping(tmp_p
             sr2.lease_store.save(cp_lease)
             assert sr2.reap_idle() == 1
             assert sr2.lease_store.load("K8sCoder", "t-snap").state == "archived"
+
+            # Orphaned lease whose SandboxClaim is already 404 is marked terminated instead of deferring forever
+            _, orphan_lease, _, _ = sr1.acquire("K8sCoder", "t-orphan", "k8s-dev", profile)
+            claims.pop(orphan_lease.metadata["claimName"], None)
+            orphan_lease.last_active_utc = old_iso
+            orphan_lease.metadata["podName"] = ""
+            sr1.lease_store.save(orphan_lease)
+            assert sr2.reap_idle() == 1
+            assert sr2.lease_store.load("K8sCoder", "t-orphan").state == "terminated"
         finally:
             sr1.close()
             sr2.close()
@@ -786,6 +793,527 @@ def test_k8s_agent_sandbox_timeout_readonly_cross_replica_and_idle_reaping(tmp_p
         r1.close()
         r2.close()
         r3.close()
+        stop_ev.set()
+        srv.close()
+        t.join(timeout=2)
+
+
+def test_k8s_agent_sandbox_failed_acquisition_cleans_up_only_newly_created_claims() -> None:
+    pytest.importorskip("kubernetes")
+    from autoorg_core.sandbox import compute_sandbox_id
+
+    claims: dict[str, bool] = {}
+    deleted_claims: list[str] = []
+    stop_ev = threading.Event()
+
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(("127.0.0.1", 0))
+    port = srv.getsockname()[1]
+    srv.listen(32)
+    srv.settimeout(0.2)
+
+    def _send_json(conn: socket.socket, status: int, obj: object) -> None:
+        raw = json.dumps(obj).encode("utf-8")
+        conn.sendall(
+            f"HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {len(raw)}\r\nConnection: close\r\n\r\n".encode("ascii")
+            + raw
+        )
+
+    def _handle(conn: socket.socket) -> None:
+        with conn:
+            try:
+                method, target, _hdrs, body, _leftover = _read_raw_http_request(conn)
+            except EOFError:
+                return
+            path = urlparse(target).path
+            claim_prefix = "/apis/extensions.agents.x-k8s.io/v1beta1/namespaces/sbx-ns/sandboxclaims"
+            if method == "GET" and path.startswith(claim_prefix + "/"):
+                name = unquote(path[len(claim_prefix) + 1 :])
+                if name not in claims:
+                    _send_json(conn, 404, {"message": "not found"})
+                    return
+                _send_json(
+                    conn,
+                    200,
+                    {
+                        "apiVersion": "extensions.agents.x-k8s.io/v1beta1",
+                        "kind": "SandboxClaim",
+                        "metadata": {"name": name, "namespace": "sbx-ns"},
+                        "status": {
+                            "conditions": [
+                                {"type": "Ready", "status": "False", "reason": "DependenciesNotReady", "message": "Too many pods"}
+                            ]
+                        },
+                    },
+                )
+            elif method == "POST" and path == claim_prefix:
+                obj = json.loads(body.decode("utf-8"))
+                name = obj["metadata"]["name"]
+                claims[name] = True
+                _send_json(conn, 201, {"metadata": {"name": name}})
+            elif method == "PATCH" and path.startswith(claim_prefix + "/"):
+                name = unquote(path[len(claim_prefix) + 1 :])
+                _send_json(conn, 200, {"metadata": {"name": name}})
+            elif method == "DELETE" and path.startswith(claim_prefix + "/"):
+                name = unquote(path[len(claim_prefix) + 1 :])
+                claims.pop(name, None)
+                deleted_claims.append(name)
+                _send_json(conn, 200, {"status": "Success"})
+            else:
+                _send_json(conn, 404, {"message": f"unhandled {method} {path}"})
+
+    def _serve() -> None:
+        while not stop_ev.is_set():
+            try:
+                conn, _ = srv.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            threading.Thread(target=_handle, args=(conn,), daemon=True).start()
+
+    t = threading.Thread(target=_serve, daemon=True)
+    t.start()
+
+    profile = {"egress": "allow_all"}
+    cfg = {
+        "backend": "k8s_agent_sandbox",
+        "namespace": "sbx-ns",
+        "template": "warm-tpl",
+        "wait_timeout_sec": 1,
+        "kube_api_server": f"http://127.0.0.1:{port}",
+        "kube_token": "py-k8s-token",
+        "profiles": {"k8s-dev": profile},
+    }
+    mgr = AgentSandboxManager(cfg, base_dir=None, threads=InMemoryThreadStore(), file_store=None, host_node="py-cleanup")
+    try:
+        # 1. Newly created claim that times out is cleaned up automatically and leaves no untracked claim or lease
+        timeout_claim = compute_sandbox_id("k8s_agent_sandbox", "K8sCoder", "t-timeout").lower()
+        with pytest.raises(SandboxError) as exc_to:
+            mgr.acquire("K8sCoder", "t-timeout", "k8s-dev", profile)
+        assert "DependenciesNotReady" in str(exc_to.value)
+        assert timeout_claim in deleted_claims
+        assert timeout_claim not in claims
+        assert mgr.lease_store.load("K8sCoder", "t-timeout") is None
+
+        # 2. Pre-existing / adopted claim is NOT deleted when readiness polling times out
+        adopted_claim = compute_sandbox_id("k8s_agent_sandbox", "K8sCoder", "t-adopted").lower()
+        claims[adopted_claim] = True
+        with pytest.raises(SandboxError):
+            mgr.acquire("K8sCoder", "t-adopted", "k8s-dev", profile)
+        assert adopted_claim not in deleted_claims
+        assert adopted_claim in claims
+    finally:
+        mgr.close()
+        stop_ev.set()
+        srv.close()
+        t.join(timeout=2)
+
+
+def test_k8s_agent_sandbox_router_explicit_creation_exec404_stale_handle_and_active_owner_lock(tmp_path: Path) -> None:
+    from contextlib import contextmanager
+    from datetime import datetime, timedelta, timezone
+    from autoorg_core.file_store import InMemoryFileStore
+    from autoorg_core.sandbox import SandboxLeaseRef, compute_sandbox_id, utc_now_iso
+
+    class _LockingThreadStore(InMemoryThreadStore):
+        def __init__(self) -> None:
+            super().__init__()
+            self._dist_locks: dict[tuple[str, str], threading.Lock] = {}
+            self._dist_guard = threading.Lock()
+
+        @contextmanager
+        def acquire_distributed_lock(self, agent_name: str, thread_key: str):
+            with self._dist_guard:
+                lk = self._dist_locks.setdefault((agent_name, thread_key), threading.Lock())
+            lk.acquire()
+            try:
+                yield
+            finally:
+                lk.release()
+
+    claim_pods: dict[str, str] = {}
+    deleted_claims: list[str] = []
+    execed_pods: list[str] = []
+    state = {"post_status": 200, "explicit_created": False, "claim_get_status": 200, "exec_timed_out": False}
+    stop_ev = threading.Event()
+
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(("127.0.0.1", 0))
+    port = srv.getsockname()[1]
+    srv.listen(32)
+    srv.settimeout(0.2)
+
+    def _send_json(conn: socket.socket, status: int, obj: object) -> None:
+        raw = json.dumps(obj).encode("utf-8")
+        conn.sendall(
+            f"HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {len(raw)}\r\nConnection: close\r\n\r\n".encode("ascii")
+            + raw
+        )
+
+    def _handle(conn: socket.socket) -> None:
+        with conn:
+            try:
+                method, target, _hdrs, body, _leftover = _read_raw_http_request(conn)
+            except EOFError:
+                return
+            path = urlparse(target).path
+            if method == "POST" and path == "/sandboxes/claims":
+                obj = json.loads(body.decode("utf-8"))
+                cname = obj["claimName"]
+                prev = claim_pods.get(cname)
+                pod = f"pod-{cname}-2" if (prev and prev.endswith("-1")) else (prev or f"pod-{cname}-1")
+                claim_pods[cname] = pod
+                resp_obj: dict[str, object] = {"sandboxName": cname, "podName": pod}
+                if state["explicit_created"] is not None:
+                    resp_obj["created"] = state["explicit_created"]
+                _send_json(conn, int(state["post_status"]), resp_obj)
+            elif method == "GET" and path.startswith("/sandboxes/claims/"):
+                cname = unquote(path[len("/sandboxes/claims/") :])
+                if state["claim_get_status"] == 500:
+                    _send_json(conn, 500, {"message": "internal error"})
+                elif cname not in claim_pods:
+                    _send_json(conn, 404, {"message": "claim not found"})
+                else:
+                    _send_json(conn, 200, {"claimName": cname, "podName": claim_pods[cname]})
+            elif method == "DELETE" and path.startswith("/sandboxes/claims/"):
+                cname = unquote(path[len("/sandboxes/claims/") :])
+                claim_pods.pop(cname, None)
+                deleted_claims.append(cname)
+                _send_json(conn, 200, {"status": "Success"})
+            elif method == "POST" and path.startswith("/sandboxes/") and path.endswith("/exec"):
+                pod = unquote(path[len("/sandboxes/") : -len("/exec")])
+                execed_pods.append(pod)
+                if pod not in claim_pods.values():
+                    _send_json(conn, 404, {"message": "pod not found"})
+                else:
+                    timed_out = bool(state["exec_timed_out"])
+                    _send_json(conn, 200, {"exitCode": 0, "stdout": "" if timed_out else base64.b64encode(b"fake-tar").decode("ascii"), "stderr": "", "timedOut": timed_out})
+            else:
+                _send_json(conn, 404, {"message": f"unhandled {method} {path}"})
+
+    def _serve() -> None:
+        while not stop_ev.is_set():
+            try:
+                conn, _ = srv.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            threading.Thread(target=_handle, args=(conn,), daemon=True).start()
+
+    t = threading.Thread(target=_serve, daemon=True)
+    t.start()
+
+    fail_profile = {"egress": "allow_all", "seed_files": [{"src": "nonexistent-seed.txt", "dest": "/workspace/missing.txt"}]}
+    ok_profile = {"egress": "allow_all"}
+    cfg = {
+        "backend": "k8s_agent_sandbox",
+        "namespace": "sbx-ns",
+        "template": "warm-tpl",
+        "idle_ttl_minutes": 1.0,
+        "snapshot_on_idle": True,
+        "api_endpoint": f"http://127.0.0.1:{port}",
+        "api_token": "router-tok",
+        "profiles": {"k8s-fail": fail_profile, "k8s-ok": ok_profile},
+    }
+    shared_threads = _LockingThreadStore()
+    shared_files = InMemoryFileStore()
+    r1 = AgentSandboxManager(cfg, base_dir=tmp_path, threads=shared_threads, file_store=shared_files, host_node="r1")
+    r2 = AgentSandboxManager(cfg, base_dir=tmp_path, threads=shared_threads, file_store=shared_files, host_node="r2")
+    try:
+        old_iso = (datetime.now(timezone.utc) - timedelta(minutes=10)).isoformat().replace("+00:00", "Z")
+
+        # 1. Router adopts existing claim (created: false, 200) -> setup failure must NOT delete claim
+        state["post_status"] = 200
+        state["explicit_created"] = False
+        adopted_id = compute_sandbox_id("k8s_agent_sandbox", "K8sCoder", "t-router-adopted").lower()
+        with pytest.raises(SandboxError):
+            r1.acquire("K8sCoder", "t-router-adopted", "k8s-fail", fail_profile)
+        assert adopted_id not in deleted_claims
+
+        # 2. Router explicitly creates claim (201, created: true) even with stale running lease -> setup failure MUST delete claim
+        state["post_status"] = 201
+        state["explicit_created"] = True
+        created_id = compute_sandbox_id("k8s_agent_sandbox", "K8sCoder", "t-router-created").lower()
+        r1.lease_store.save(
+            SandboxLeaseRef(
+                agent_name="K8sCoder",
+                thread_key="t-router-created",
+                profile_name="k8s-fail",
+                profile_hash="h",
+                backend="k8s_agent_sandbox",
+                sandbox_id=created_id,
+                host_node="old-pod",
+                state="running",
+                created_at_utc=utc_now_iso(),
+                last_active_utc=utc_now_iso(),
+            )
+        )
+        with pytest.raises(SandboxError):
+            r1.acquire("K8sCoder", "t-router-created", "k8s-fail", fail_profile)
+        assert created_id in deleted_claims
+
+        # 3. Stale local handle on r1 after r2 reaps and recreates on a new pod -> r1 evicts stale handle and snapshots replacement pod
+        _, lease1, _, _ = r1.acquire("K8sCoder", "t-stale-handle", "k8s-ok", ok_profile)
+        stale_claim = lease1.metadata["claimName"]
+        lease1.last_active_utc = old_iso
+        r1.lease_store.save(lease1)
+        assert r2.reap_idle() == 1
+        claim_pods[stale_claim] = f"pod-{stale_claim}-1"
+        _, lease2, _, _ = r2.acquire("K8sCoder", "t-stale-handle", "k8s-ok", ok_profile)
+        assert lease2.metadata["podName"] == f"pod-{stale_claim}-2"
+        lease2.last_active_utc = old_iso
+        r2.lease_store.save(lease2)
+        assert r1.reap_idle() == 1
+        assert f"pod-{stale_claim}-2" in execed_pods
+        assert r1.lease_store.load("K8sCoder", "t-stale-handle").state == "archived"
+
+        # 4. Router exec 404 on cached pod: unconfirmed GET 500 retains claim; GET 200 with replacement pod retries & archives
+        _, rep_lease, _, _ = r1.acquire("K8sCoder", "t-pod-replaced", "k8s-ok", ok_profile)
+        rep_claim = rep_lease.metadata["claimName"]
+        claim_pods[rep_claim] = f"pod-{rep_claim}-replaced"
+        rep_lease.last_active_utc = old_iso
+        r1.lease_store.save(rep_lease)
+        state["claim_get_status"] = 500
+        assert r2.reap_idle() == 0
+        assert rep_claim in claim_pods
+        state["claim_get_status"] = 200
+        assert r2.reap_idle() == 1
+        assert f"pod-{rep_claim}-replaced" in execed_pods
+        assert r2.lease_store.load("K8sCoder", "t-pod-replaced").state == "archived"
+
+        # 5. Two-replica active-owner regression: r2 waits on distributed thread lock held by r1's active turn and sees refreshed lease
+        _, owner_lease, _, _ = r1.acquire("K8sCoder", "t-active-owner", "k8s-ok", ok_profile)
+        owner_claim = owner_lease.metadata["claimName"]
+        owner_lease.last_active_utc = old_iso
+        r1.lease_store.save(owner_lease)
+
+        reap_result: list[int] = []
+        reap_started = threading.Event()
+        reap_done = threading.Event()
+
+        def _run_r2_reap() -> None:
+            reap_started.set()
+            reap_result.append(r2.reap_idle())
+            reap_done.set()
+
+        with shared_threads.acquire_distributed_lock("K8sCoder", "t-active-owner"):
+            rt = threading.Thread(target=_run_r2_reap, daemon=True)
+            rt.start()
+            assert reap_started.wait(timeout=2.0)
+            # r2 must block on the distributed lock while r1's turn is active and must not delete the claim
+            assert not reap_done.wait(timeout=0.25)
+            assert owner_claim in claim_pods
+            # r1 refreshes lease activity before releasing the turn lock
+            owner_lease.last_active_utc = utc_now_iso()
+            r1.lease_store.save(owner_lease)
+
+        assert reap_done.wait(timeout=3.0)
+        assert reap_result == [0]
+        assert owner_claim in claim_pods
+        assert r1.lease_store.load("K8sCoder", "t-active-owner").state == "running"
+
+        # 6. Export command creates temp archive and checks tar exit status before base64|tr (never pipes tar directly into tr)
+        from autoorg_core.sandbox_cloud import _build_export_tar_gz_cmd
+
+        export_cmd = _build_export_tar_gz_cmd("/workspace")
+        assert 'tar -czf "$_tmp"' in export_cmd
+        assert '&& base64 "$_tmp" | tr -d "\\n"' in export_cmd
+        assert "tar -czf -" not in export_cmd
+
+        # 7. With workspace_archive="none", exec() and end_turn(touch_lease=True) persist last_active_utc so r2 honors idle TTL
+        sbx_act, act_lease, _, _ = r1.acquire("K8sCoder", "t-exec-activity", "k8s-ok", ok_profile)
+        act_claim = act_lease.metadata["claimName"]
+        act_lease.last_active_utc = old_iso
+        r1.lease_store.save(act_lease)
+        sbx_act.exec("echo hi")
+        assert r2.reap_idle() == 0
+        assert act_claim in claim_pods
+
+        act_lease = r1.lease_store.load("K8sCoder", "t-exec-activity")
+        act_lease.last_active_utc = old_iso
+        r1.lease_store.save(act_lease)
+        r1.begin_turn("K8sCoder", "t-exec-activity")
+        r1.end_turn("K8sCoder", "t-exec-activity", touch_lease=True)
+        assert r2.reap_idle() == 0
+        assert act_claim in claim_pods
+
+        # 8. Threadless-agent regression: reaper locks __agent_processed__:{agent_name} matching agent_runner.py
+        tl_r1 = AgentSandboxManager(
+            cfg,
+            base_dir=tmp_path,
+            threads=shared_threads,
+            file_store=shared_files,
+            host_node="tl-r1",
+            resolve_turn_lock_agent=lambda name: f"__agent_processed__:{name}" if name == "ThreadlessBot" else name,
+        )
+        tl_r2 = AgentSandboxManager(
+            cfg,
+            base_dir=tmp_path,
+            threads=shared_threads,
+            file_store=shared_files,
+            host_node="tl-r2",
+        )
+        try:
+            _, tl_lease, _, _ = tl_r1.acquire("ThreadlessBot", "env-42", "k8s-ok", ok_profile)
+            tl_claim = tl_lease.metadata["claimName"]
+            assert tl_lease.metadata.get("turnLockAgent") == "__agent_processed__:ThreadlessBot"
+            tl_lease.last_active_utc = old_iso
+            tl_r1.lease_store.save(tl_lease)
+
+            tl_reap_result: list[int] = []
+            tl_started = threading.Event()
+            tl_done = threading.Event()
+
+            def _run_tl_r2_reap() -> None:
+                tl_started.set()
+                tl_reap_result.append(tl_r2.reap_idle())
+                tl_done.set()
+
+            with shared_threads.acquire_distributed_lock("__agent_processed__:ThreadlessBot", "env-42"):
+                tl_r1.begin_turn("ThreadlessBot", "env-42")
+                trt = threading.Thread(target=_run_tl_r2_reap, daemon=True)
+                trt.start()
+                assert tl_started.wait(timeout=2.0)
+                assert not tl_done.wait(timeout=0.25)
+                assert tl_claim in claim_pods
+                tl_r1.end_turn("ThreadlessBot", "env-42", touch_lease=True)
+
+            assert tl_done.wait(timeout=3.0)
+            assert tl_reap_result == [0]
+            assert tl_claim in claim_pods
+            assert tl_r1.lease_store.load("ThreadlessBot", "env-42").state == "running"
+
+            # 9. Direct acquire() outside begin_turn coordinates via the same distributed lock as reap_idle(); inside begin_turn it does not re-enter
+            _, direct_lease, _, _ = r1.acquire("K8sCoder", "t-direct-lock", "k8s-ok", ok_profile)
+            direct_claim = direct_lease.metadata["claimName"]
+            direct_lease.last_active_utc = old_iso
+            r1.lease_store.save(direct_lease)
+            acq_started = threading.Event()
+            acq_done = threading.Event()
+
+            def _run_direct_acquire() -> None:
+                acq_started.set()
+                r1.acquire("K8sCoder", "t-direct-lock", "k8s-ok", ok_profile)
+                acq_done.set()
+
+            with shared_threads.acquire_distributed_lock("K8sCoder", "t-direct-lock"):
+                at = threading.Thread(target=_run_direct_acquire, daemon=True)
+                at.start()
+                assert acq_started.wait(timeout=2.0)
+                assert not acq_done.wait(timeout=0.2)
+            assert acq_done.wait(timeout=3.0)
+            assert direct_claim in claim_pods
+
+            # Inside an active turn (where runner already holds the distributed lock), acquire() does not deadlock
+            with shared_threads.acquire_distributed_lock("K8sCoder", "t-direct-lock"):
+                r1.begin_turn("K8sCoder", "t-direct-lock")
+                try:
+                    r1.acquire("K8sCoder", "t-direct-lock", "k8s-ok", ok_profile)
+                finally:
+                    r1.end_turn("K8sCoder", "t-direct-lock", touch_lease=True)
+
+            # 10. Persisted workdir is used even if profile is missing/changed; legacy lease without workdir & mismatched profile_hash retains claim
+            custom_profile = {"egress": "allow_all", "workdir": "/custom/work"}
+            _, custom_lease, _, _ = r1.acquire("K8sCoder", "t-workdir", "k8s-custom", custom_profile)
+            assert custom_lease.metadata.get("workdir") == "/custom/work"
+            custom_lease.last_active_utc = old_iso
+            r1.lease_store.save(custom_lease)
+            assert r2.reap_idle() == 1
+            assert r2.lease_store.load("K8sCoder", "t-workdir").state == "archived"
+
+            _, legacy_lease, _, _ = r1.acquire("K8sCoder", "t-legacy-mismatch", "k8s-ok", ok_profile)
+            legacy_claim = legacy_lease.metadata["claimName"]
+            legacy_lease.metadata.pop("workdir", None)
+            legacy_lease.profile_hash = "stale-hash"
+            legacy_lease.last_active_utc = old_iso
+            r1.lease_store.save(legacy_lease)
+            assert r2.reap_idle() == 0
+            assert legacy_claim in claim_pods
+
+            # 11. Direct exec() completing after another replica archived the lease must NOT overwrite "archived" or drop workspace_archive_file_id
+            race_sbx, race_lease, _, _ = r1.acquire("K8sCoder", "t-exec-archived-race", "k8s-ok", ok_profile)
+            race_lease.state = "archived"
+            race_lease.workspace_archive_file_id = "arch-123"
+            r2.lease_store.save(race_lease)
+            race_sbx.exec("echo late-exec")
+            after_race = r2.lease_store.load("K8sCoder", "t-exec-archived-race")
+            assert after_race is not None
+            assert after_race.state == "archived"
+            assert after_race.workspace_archive_file_id == "arch-123"
+
+            # 12. Resolver-less replacement manager (tl_r2) direct acquire() uses persisted turnLockAgent and preserves it
+            tl_acq_started = threading.Event()
+            tl_acq_done = threading.Event()
+
+            def _run_resolverless_acquire() -> None:
+                tl_acq_started.set()
+                tl_r2.acquire("ThreadlessBot", "env-42", "k8s-ok", ok_profile)
+                tl_acq_done.set()
+
+            with shared_threads.acquire_distributed_lock("__agent_processed__:ThreadlessBot", "env-42"):
+                tat = threading.Thread(target=_run_resolverless_acquire, daemon=True)
+                tat.start()
+                assert tl_acq_started.wait(timeout=2.0)
+                assert not tl_acq_done.wait(timeout=0.2)
+            assert tl_acq_done.wait(timeout=3.0)
+            reacquired_tl = tl_r2.lease_store.load("ThreadlessBot", "env-42")
+            assert reacquired_tl is not None
+            assert reacquired_tl.metadata.get("turnLockAgent") == "__agent_processed__:ThreadlessBot"
+
+            # 13. Local-handle idle reap with snapshot_on_idle must NOT deadlock on non-reentrant _LockingThreadStore
+            _, local_lease, _, _ = r1.acquire("K8sCoder", "t-local-nonreentrant", "k8s-ok", ok_profile)
+            local_lease.last_active_utc = old_iso
+            r1.lease_store.save(local_lease)
+            local_reap_out: list[int] = []
+            local_reap_done = threading.Event()
+
+            def _run_local_reap() -> None:
+                local_reap_out.append(r1.reap_idle())
+                local_reap_done.set()
+
+            lrt = threading.Thread(target=_run_local_reap, daemon=True)
+            lrt.start()
+            assert local_reap_done.wait(timeout=5.0), "Local-handle reap_idle deadlocked on non-reentrant distributed lock"
+            assert local_reap_out == [1]
+            assert r1.lease_store.load("K8sCoder", "t-local-nonreentrant").state == "archived"
+
+            # 14. Router snapshot export reporting timedOut=True with exitCode=0 retains claim instead of archiving partial/empty output
+            _, to_lease, _, _ = r1.acquire("K8sCoder", "t-router-export-timeout", "k8s-ok", ok_profile)
+            to_claim = to_lease.metadata["claimName"]
+            to_lease.last_active_utc = old_iso
+            r1.lease_store.save(to_lease)
+            state["exec_timed_out"] = True
+            try:
+                assert r2.reap_idle() == 0
+                assert to_claim in claim_pods
+                assert r2.lease_store.load("K8sCoder", "t-router-export-timeout").state == "running"
+            finally:
+                state["exec_timed_out"] = False
+            assert r2.reap_idle() == 1
+
+            # 15. exec() after snapshot() transitions "snapshotted" lease back to "running" and refreshes last_active_utc
+            se_sbx, se_lease, _, _ = r1.acquire("K8sCoder", "t-snap-then-exec", "k8s-ok", ok_profile)
+            se_snap = se_sbx.snapshot()
+            assert se_snap.state == "snapshotted"
+            se_snap.last_active_utc = old_iso
+            r1.lease_store.save(se_snap)
+            se_sbx.exec("echo mutate-after-snap")
+            after_se = r1.lease_store.load("K8sCoder", "t-snap-then-exec")
+            assert after_se is not None
+            assert after_se.state == "running"
+            assert after_se.last_active_utc != old_iso
+            assert r2.reap_idle() == 0
+            assert se_lease.metadata["claimName"] in claim_pods
+        finally:
+            tl_r1.close()
+            tl_r2.close()
+    finally:
+        r1.close()
+        r2.close()
         stop_ev.set()
         srv.close()
         t.join(timeout=2)
@@ -2430,6 +2958,205 @@ def test_daytona_and_remote_api_stale_lease_recovery_reap_idle_and_timed_out(tmp
             assert rem_store.load("RemAgent", "t-idle").state == "terminated"
         finally:
             rem_prov.close()
+    finally:
+        stop_ev.set()
+        srv.close()
+        srv_thread.join(timeout=2)
+
+
+def test_daytona_stopped_sandbox_restarts_or_replaces_on_acquire_and_exec(tmp_path: Path) -> None:
+    counters = {"seq": 0}
+    states: dict[str, str] = {}
+    fail_start_ids: set[str] = set()
+    omit_toolbox_url_ids: set[str] = set()
+    toolbox_prefixes: dict[str, str] = {}
+    start_calls: list[str] = []
+    deleted_ids: list[str] = []
+    toolbox_fetch_calls: list[str] = []
+    exec_targets: list[str] = []
+    starting_polls: dict[str, int] = {}
+    stopping_polls: dict[str, int] = {}
+    stop_ev = threading.Event()
+
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(("127.0.0.1", 0))
+    port = srv.getsockname()[1]
+    srv.listen(16)
+    srv.settimeout(0.2)
+    base_url = f"http://127.0.0.1:{port}"
+
+    def _handle(conn: socket.socket) -> None:
+        with conn:
+            try:
+                method, target, _hdrs, _body, _left = _read_raw_http_request(conn)
+            except Exception:
+                return
+            status = 200
+            resp_obj: dict = {}
+
+            if method == "POST" and target == "/sandbox":
+                counters["seq"] += 1
+                sid = f"day-stop-{counters['seq']}"
+                states[sid] = "started"
+                toolbox_prefixes[sid] = "/toolbox"
+                resp_obj = {"id": sid, "state": "started", "toolboxProxyUrl": f"{base_url}/toolbox"}
+            elif method == "GET" and target.startswith("/sandbox/") and target.endswith("/toolbox-proxy-url"):
+                sid = target.split("/")[2]
+                toolbox_fetch_calls.append(sid)
+                prefix = toolbox_prefixes.get(sid, "/toolbox")
+                resp_obj = {"url": f"{base_url}{prefix}"}
+            elif method == "GET" and target.startswith("/sandbox/"):
+                sid = target.split("/")[2]
+                st = states.get(sid)
+                if st is None:
+                    status = 404
+                    resp_obj = {"message": "not found"}
+                else:
+                    if st == "starting":
+                        starting_polls[sid] = starting_polls.get(sid, 0) + 1
+                        if starting_polls[sid] >= 2:
+                            st = "started"
+                            states[sid] = st
+                    elif st == "stopping":
+                        stopping_polls[sid] = stopping_polls.get(sid, 0) + 1
+                        if stopping_polls[sid] >= 2:
+                            st = "stopped"
+                            states[sid] = st
+                    resp_obj = {"id": sid, "state": st}
+                    if sid not in omit_toolbox_url_ids:
+                        prefix = toolbox_prefixes.get(sid, "/toolbox")
+                        resp_obj["toolboxProxyUrl"] = f"{base_url}{prefix}"
+            elif method == "POST" and target.startswith("/sandbox/") and target.endswith("/start"):
+                sid = target.split("/")[2]
+                start_calls.append(sid)
+                if sid in fail_start_ids:
+                    status = 500
+                    resp_obj = {"message": "cannot start stopped sandbox"}
+                else:
+                    starting_polls[sid] = 0
+                    states[sid] = "starting"
+                    resp_obj = {"id": sid, "state": "starting"}
+                    if sid not in omit_toolbox_url_ids:
+                        prefix = toolbox_prefixes.get(sid, "/toolbox")
+                        resp_obj["toolboxProxyUrl"] = f"{base_url}{prefix}"
+            elif method == "DELETE" and target.startswith("/sandbox/"):
+                sid = target.split("/")[2]
+                deleted_ids.append(sid)
+                states.pop(sid, None)
+                resp_obj = {}
+            elif method == "POST" and target.endswith("/process/execute"):
+                exec_targets.append(target)
+                sid = target.split("/")[2]
+                if states.get(sid) != "started":
+                    status = 400
+                    resp_obj = {
+                        "message": "bad request: failed to resolve container IP after 3 attempts: no IP address found. Is the Sandbox started?"
+                    }
+                else:
+                    resp_obj = {"exitCode": 0, "result": f"ok:{sid}"}
+
+            raw = json.dumps(resp_obj).encode("utf-8")
+            conn.sendall(
+                f"HTTP/1.1 {status} Status\r\nContent-Type: application/json\r\nContent-Length: {len(raw)}\r\nConnection: close\r\n\r\n".encode("ascii")
+                + raw
+            )
+
+    def _serve() -> None:
+        while not stop_ev.is_set():
+            try:
+                c, _ = srv.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            threading.Thread(target=_handle, args=(c,), daemon=True).start()
+
+    srv_thread = threading.Thread(target=_serve, daemon=True)
+    srv_thread.start()
+
+    try:
+        profile = {"image": "python:3.12-slim", "egress": "allow_all"}
+        deny_profile = {"image": "python:3.12-slim", "egress": "deny_all"}
+        cfg = {
+            "backend": "daytona",
+            "api_url": base_url,
+            "profiles": {"p": profile},
+        }
+        mgr = AgentSandboxManager(cfg, base_dir=tmp_path, threads=InMemoryThreadStore())
+        try:
+            # 1. Initial acquire creates day-stop-1
+            sbx1, _, created1, _ = mgr.acquire("Worker", "th-stop", "p", profile)
+            assert created1 is True
+            assert sbx1.sandbox_id == "day-stop-1"
+            assert sbx1.exec("echo 1").stdout == "ok:day-stop-1"
+
+            # 2. Policy mismatch on a stopped sandbox rejects BEFORE calling POST /sandbox/{id}/start
+            states["day-stop-1"] = "stopped"
+            with pytest.raises(SandboxError):
+                mgr.acquire("Worker", "th-stop", "p", deny_profile)
+            assert "day-stop-1" not in start_calls
+            assert states["day-stop-1"] == "stopped"
+
+            # 3. Sandbox stops externally and start/poll omit toolboxProxyUrl -> restarts via POST /sandbox/{id}/start and refreshes URL via /toolbox-proxy-url
+            omit_toolbox_url_ids.add("day-stop-1")
+            toolbox_prefixes["day-stop-1"] = "/toolbox-v2"
+            sbx2, _, created2, _ = mgr.acquire("Worker", "th-stop", "p", profile)
+            assert created2 is False
+            assert sbx2.sandbox_id == "day-stop-1"
+            assert "day-stop-1" in start_calls
+            assert "day-stop-1" in toolbox_fetch_calls
+            assert states["day-stop-1"] == "started"
+            assert sbx2.exec("echo 2").stdout == "ok:day-stop-1"
+            assert "/toolbox-v2/day-stop-1/process/execute" in exec_targets
+
+            # 4. Already-starting sandbox whose poll omits toolboxProxyUrl also refreshes via /toolbox-proxy-url
+            starting_polls["day-stop-1"] = 0
+            states["day-stop-1"] = "starting"
+            toolbox_prefixes["day-stop-1"] = "/toolbox-v3"
+            sbx_starting, _, created_starting, _ = mgr.acquire("Worker", "th-stop", "p", profile)
+            assert created_starting is False
+            assert sbx_starting.exec("echo 2b").stdout == "ok:day-stop-1"
+            assert "/toolbox-v3/day-stop-1/process/execute" in exec_targets
+
+            # 5. Sandbox stops and cannot be started -> acquire replaces with day-stop-2 and deletes old day-stop-1
+            states["day-stop-1"] = "stopped"
+            fail_start_ids.add("day-stop-1")
+            sbx3, _, created3, _ = mgr.acquire("Worker", "th-stop", "p", profile)
+            assert created3 is True
+            assert sbx3.sandbox_id == "day-stop-2"
+            assert mgr.lease_store.load("Worker", "th-stop").sandbox_id == "day-stop-2"
+            assert "day-stop-1" in deleted_ids
+            assert sbx3.exec("echo 3").stdout == "ok:day-stop-2"
+
+            # 6. Sandbox stops mid-turn -> exec hits HTTP 400 "Is the Sandbox started?", restarts day-stop-2, and retries on same sandbox
+            states["day-stop-2"] = "stopped"
+            res_restarted = sbx3.exec("echo 4")
+            assert res_restarted.exit_code == 0
+            assert res_restarted.stdout == "ok:day-stop-2"
+            assert sbx3.sandbox_id == "day-stop-2"
+            assert "day-stop-2" in start_calls
+
+            # 7. Sandbox stops mid-turn and start fails -> exec replaces with day-stop-3, deletes old day-stop-2, and retries
+            states["day-stop-2"] = "stopped"
+            fail_start_ids.add("day-stop-2")
+            res_replaced = sbx3.exec("echo 5")
+            assert res_replaced.exit_code == 0
+            assert res_replaced.stdout == "ok:day-stop-3"
+            assert sbx3.sandbox_id == "day-stop-3"
+            assert mgr.lease_store.load("Worker", "th-stop").sandbox_id == "day-stop-3"
+            assert "day-stop-2" in deleted_ids
+
+            # 8. Sandbox in transitional "stopping" state during acquire waits until stopped, then starts day-stop-3
+            stopping_polls["day-stop-3"] = 0
+            states["day-stop-3"] = "stopping"
+            sbx4, _, created4, _ = mgr.acquire("Worker", "th-stop", "p", profile)
+            assert created4 is False
+            assert sbx4.sandbox_id == "day-stop-3"
+            assert states["day-stop-3"] == "started"
+            assert sbx4.exec("echo 6").stdout == "ok:day-stop-3"
+        finally:
+            mgr.close()
     finally:
         stop_ev.set()
         srv.close()
