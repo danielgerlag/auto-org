@@ -96,6 +96,36 @@ public sealed partial class IngressInboxTests
         public void Dispose() { }
     }
 
+    [Fact]
+    public async Task ApiMode_BindingChangeAppliesNewSlaToRetainedTasks()
+    {
+        await using var cp = await StartControlPlane("");
+        const string source = """
+            org DeskOrg version "1.0.0" {
+              role Desk { }
+              msg Ping(id: Id)
+              actor Probe keyed_by(id: Id) {
+                state { seen: Bool = false }
+                on p: Ping from Client { seen = true }
+              }
+            }
+            """;
+        const string bindings = "[actors]\nbackend = \"json_dir\"\npath = \"tasks\"\n";
+        using var first = await cp.Admin.PostAsync("/v1/orgs/desk/deploy", Json(new { aorgSource = source, bindingsToml = bindings }));
+        Assert.True(first.IsSuccessStatusCode, await first.Content.ReadAsStringAsync());
+        var store = new JsonFileDeferredRoleTaskStore(Path.Combine(cp.Dir, "tasks"));
+        var requested = DateTimeOffset.UtcNow;
+        await store.UpsertAsync(new DeferredRoleTaskRecord("task", "desk", "c", "Probe", "k", "id", "Desk",
+            "Review", "hash", new Dictionary<string, object?>(), null, new Dictionary<string, object?>(), requested), default);
+        using var second = await cp.Admin.PostAsync("/v1/orgs/desk/deploy", Json(new
+        {
+            aorgSource = source.Replace("role Desk { }", "role Desk { sla: 10m on_timeout -> expire }"),
+            bindingsToml = bindings + "\n[server]\nrole_task_mode = \"deferred\"\n"
+        }));
+        Assert.True(second.IsSuccessStatusCode, await second.Content.ReadAsStringAsync());
+        Assert.Equal(requested.AddMinutes(10), Assert.Single(await store.ListAsync("desk", default)).ExpiresAt);
+    }
+
     private sealed class ControlPlane : IAsyncDisposable
     {
         public required BuiltApplianceServer Server { get; init; }

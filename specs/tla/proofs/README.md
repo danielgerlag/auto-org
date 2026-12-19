@@ -7,7 +7,7 @@ These TLA+ modules prove the rules that auto-org's verification engines rely on.
 | `NumericPartition.tla` | 166 | Scalar comparison cells preserve every attainable set of matching rows |
 | `PerKeyInduction.tla` | 91 | Per-key induction, including reentrant turns, is sound for every interleaving |
 | `KeyedRelationInduction.tla` | 123 | Same-key relational induction with ghost in-flight counts and sums is sound for every interleaving |
-| `AssumeGuarantee.tla` | 94 | Circular assume/guarantee contracts are sound under the prover's conditions |
+| `AssumeGuarantee.tla` | 111 | Circular assume/guarantee contracts (domain and inferred sender contracts) are sound under the prover's conditions |
 | `PartialOrderReduction.tla` | 330 | Ample sets per correlation key preserve safety verdicts |
 | `SymmetrySafety.tla` | 59 | Exploring one state per `Id` renaming misses no safety violation |
 | `FairSccWalks.tla` | 178 | Walk lemmas used by `FairSccLiveness` |
@@ -101,6 +101,8 @@ The conditions match `InductiveInvariantProver.cs` exactly:
 | `Gate(h)`: an assumption constrains handler `h` | `ApplicableAssumptions`. The consumer domain imports the message and has an assumption on it. `h` has at least one allowed sender. Every allowed sender is a declared actor or agent whose `DomainOf` is a peer domain that exports the message. |
 | `TurnOK`: invariants preserved, guarantees hold at every emit | `AnalyzeActor` and `ProveGuarantee`/`CheckEmits`, both under the handler's applicable assumptions |
 | `AgentOK`: no agent of the domain emits a guaranteed message | `ProveGuarantee` reports the guarantee violated otherwise |
+| `SGate(h)`: inferred sender contracts constrain handler `h` | `ContractGate` in `SenderContracts.cs`. `h` has at least one allowed sender, and every allowed sender is a declared actor (not an agent or role) with a contract for the message. The hypothesis is the disjunction of those contracts. |
+| `TurnOK`, third conjunct: every emit of an actor satisfies its inferred contract | `FilterEmits`: the greatest fixpoint over all contracts (stratum 1), then stratum 2 under the sender's invariants proven with stratum 1 contracts. Take `Inv` as the intersection of those Houdini sets with the final ones, which is again inductive. |
 | `Discharge`: every peer exporter has proven guarantees that entail the assumption | `DischargeAssumption`; `PropagateAssumptionFailures` downgrades any proof that rests on an assumption that isn't discharged |
 
 What stays trusted is listed in the module header:

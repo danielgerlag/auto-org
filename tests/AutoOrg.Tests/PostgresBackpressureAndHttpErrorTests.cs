@@ -681,8 +681,8 @@ public class PostgresBackpressureAndHttpErrorTests
             => inner.TryClaimAsync(scope, taskId, responseJson, responseSha256, ct);
         public Task<DeferredRoleTaskRecord?> TryResolveExpiredAsync(string scope, string taskId, DateTimeOffset now, DeferredRoleTaskRecord? replacement, CancellationToken ct)
             => inner.TryResolveExpiredAsync(scope, taskId, now, replacement, ct);
-        public Task BackfillExpiresAtAsync(string scope, IReadOnlyDictionary<string, TimeSpan> roleSlas, CancellationToken ct)
-            => inner.BackfillExpiresAtAsync(scope, roleSlas, ct);
+        public Task ApplyRoleSlasAsync(string scope, IReadOnlyDictionary<string, TimeSpan?> roleSlas, CancellationToken ct)
+            => inner.ApplyRoleSlasAsync(scope, roleSlas, ct);
         public Task ReleaseClaimAsync(string scope, string taskId, CancellationToken ct)
             => inner.ReleaseClaimAsync(scope, taskId, ct);
         public Task<DeferredRoleTaskRecord?> TryRemoveAsync(string scope, string taskId, CancellationToken ct)

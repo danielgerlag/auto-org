@@ -412,7 +412,6 @@ public static class ControlPlaneHostBuilder
                     var inboxRoot = engine.IsForwardingInboxRoot;
                     var inboxRootEnvelopeId = engine.InboxRootEnvelopeId;
                     var awaitCascade = engine.IsAwaitingForwardedCascade;
-                    var stashReplay = engine.IsForwardingStashReplay;
                     var hopCount = engine.CurrentHopCount;
                     var ingress = currentIngressPod.Value ?? options.PodIp;
                     var (forwarded, executedOn) = await router.RouteOrForwardAsync(
@@ -421,7 +420,7 @@ public static class ControlPlaneHostBuilder
                         ingressRoot: ingressRoot,
                         onOutcome: outcome => engine.ReportForwardedOutcome(env.EnvelopeId, outcome, null),
                         awaitCascade: awaitCascade, inboxRoot: inboxRoot, inboxRootEnvelopeId: inboxRootEnvelopeId,
-                        stashReplay: stashReplay, hopCount: hopCount).ConfigureAwait(false);
+                        hopCount: hopCount).ConfigureAwait(false);
                     if (forwarded) engine.ReportForwardedOutcome(env.EnvelopeId, null, executedOn);
                     return forwarded;
                 };
@@ -561,12 +560,22 @@ public static class ControlPlaneHostBuilder
             await PurgePendingAsync().ConfigureAwait(false);
         }
 
-        async Task<MountedOrg> StartMountAsync(OrgDeploymentRecord record, CancellationToken startCt)
+        async Task<MountedOrg> StartMountAsync(OrgDeploymentRecord record, CancellationToken startCt, MountedOrg? previous = null)
         {
             var m = await BuildMountedOrgAsync(record, startCt).ConfigureAwait(false);
-            await m.Engine.RecoverPendingOutboxesAsync(startCt, isolateFailures: true).ConfigureAwait(false);
-            m.Inbox?.Start();
-            return m;
+            try
+            {
+                if (previous?.DeferredInbox is { } oldInbox && m.DeferredInbox is { } inbox)
+                    await inbox.ApplyChangesFromAsync(oldInbox, startCt).ConfigureAwait(false);
+                await m.Engine.RecoverPendingOutboxesAsync(startCt, isolateFailures: true).ConfigureAwait(false);
+                m.Inbox?.Start();
+                return m;
+            }
+            catch
+            {
+                await m.DisposeAsync().ConfigureAwait(false);
+                throw;
+            }
         }
 
         // Version-fenced sync (matches ExecuteFencedTurn + PollRegistry + ReceiveNotify in MultiOrgControlPlane.tla!)
@@ -615,7 +624,8 @@ public static class ControlPlaneHostBuilder
                         && nextBundle.CanHotSwapFrom(existing.Engine.ActiveBundle, policy, proofTrust, out _))
                     {
                         await existing.Engine.UpgradeBundleAsync(nextBundle, upgPolicy, syncCt).ConfigureAwait(false);
-                        existing.DeferredInbox?.UpdateRoles(nextBundle.Spec.Roles);
+                        if (existing.DeferredInbox is { } inbox)
+                            await inbox.UpdateRolesAsync(nextBundle.Spec.Roles, syncCt).ConfigureAwait(false);
                         existing.WebhookBroker?.UpdateRoles(nextBundle.Spec.Roles);
                         existing.Generation = rec.Generation;
                         existing.Status = rec.Status;
@@ -625,7 +635,7 @@ public static class ControlPlaneHostBuilder
                     }
 
                     // Otherwise remount cleanly with new bindings/bundle
-                    var replacement = await StartMountAsync(rec, syncCt).ConfigureAwait(false);
+                    var replacement = await StartMountAsync(rec, syncCt, existing).ConfigureAwait(false);
                     existing.DetachStream();
                     replacement.AttachStream(stream);
                     mounted[orgId] = replacement;

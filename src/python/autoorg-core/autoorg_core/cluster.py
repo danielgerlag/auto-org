@@ -157,7 +157,6 @@ class OrgClusterRouter:
                 "awaitCascade": bool(envelope.get("await_cascade", False)),
                 "inboxRoot": bool(envelope.get("inbox_root", False)),
                 "inboxRootEnvelopeId": root_env_id,
-                "stashReplay": bool(envelope.get("stash_replay", False)),
                 "ingressPod": ingress_pod,
                 "routedBy": self.self_peer_id,
             }).encode("utf-8")

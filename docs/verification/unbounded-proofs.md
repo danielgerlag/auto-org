@@ -27,7 +27,9 @@ This example exits nonzero: the approval rule has a bounded proof, not an unboun
 
 Options: `--depth N` (real-bug search depth, default 3), `--no-strengthen`, `--learn-clauses`, `--propose-cmd "<cmd>"`, `--timeout-ms N` (default 30000), `--validate-samples N` (default 24; 0 skips [translation validation](#translation-validation)), `--validate-seed S` and `--json`.
 
-`prove --json` retains the obligation status, details and `Covers` declarations. `FuzzValidated` is true or false for proved obligations and null otherwise. `OutsideFragmentReasons` lists structural exclusions when the solver ran, and `AssuranceMatrix` holds the [assurance matrix](#assurance-matrix) rows. Fragment membership describes the independent differential tests of the prover, not a score or a claim that this particular spec was fuzzed. `Validation` carries the per-spec [translation validation](#translation-validation) evidence for that obligation.
+`prove --json` retains the obligation status, details and `Covers` declarations. `FuzzValidated` is true or false for proved obligations and null otherwise. `OutsideFragmentReasons` lists structural exclusions when the solver ran, `InferredContracts` lists the [sender contracts](#inferred-sender-contracts) the proofs could assume, and `AssuranceMatrix` holds the [assurance matrix](#assurance-matrix) rows. Fragment membership describes the independent differential tests of the prover, not a score or a claim that this particular spec was fuzzed. `Validation` carries the per-spec [translation validation](#translation-validation) evidence for that obligation.
+
+Membership is decided **per obligation**, over its cone of influence: the actors the proof reads (the invariant's actor, or the actors emitting a guaranteed or assumed message), transitively every actor that emits a message one of them handles, the messages they handle or emit, and the decisions and externs they reach. An `Int64` state field or an effect contract on an unrelated actor no longer excludes the obligation. Conservation claims still exclude every obligation in the spec.
 
 ### Translation validation
 
@@ -59,7 +61,7 @@ Step 2 is checked by an SMT solver over a symbolic pre-state and a symbolic mess
 
 | Construct | Unbounded model |
 | :--- | :--- |
-| Message payloads (agents, external senders, other actors) | Every field can hold **any** value of its type, assuming agents emit the worst possible payload. |
+| Message payloads (agents, external senders, other actors) | Every field can hold **any** value of its type, assuming agents emit the worst possible payload. A handler that accepts the message only from actors also assumes their solver-checked [sender contracts](#inferred-sender-contracts). |
 | `role_task` responses from roles | `role` is one of the allowed roles and the key field is the actor key (matching how the runtime materializes signed role-task responses). |
 | `judge` | Every value is unconstrained because drivers do not validate model output: `status` and each `choice.value` can be any string, and each `noul`, `confidence`, and `score` can be any double. |
 | `extern fn` | Any result satisfying `ensures` (a failed `ensures` rolls the turn back). |
@@ -110,17 +112,34 @@ An invariant can be true but not inductive. `aorg prove` then prints a **counter
 
 If strengthening fails, the prover searches from the initial state (unbounded payload values, `--depth` steps, default 3). For actor invariants, it replays a candidate trace on `OrgStepKernel`, using concrete inputs and simulated effect results, without calling providers. Replay supplies type-correct values for unused fields outside the encoding. If an abstract numeric string fails replay, the prover retries with concrete spellings constrained by the comparisons and lengths. This limited retry can find a witness, never prove safety.
 
-Only a reproduced violation is reported as a **real bug**. This checks local actor turns, not end-to-end scheduling or whether a particular producer will send those messages. A symbolic trace that cannot be reproduced leaves reachability inconclusive, not proved:
+A violation that replays on the actor's own turns is a **real bug** only if the whole org can produce its inputs. The prover replays the trace on the whole-org kernel. Every input must come from one of these:
+
+- an external sender that external ingress accepts (role-task messages and internal principals are rejected there);
+- an agent on a declared route;
+- a timer or reminder the trace scheduled;
+- a role answering a role task the trace assigned (with the task's bound hash);
+- an actor that a concrete producer trace makes emit exactly that payload.
+
+Producer traces are found by the same symbolic search over the sender (`--depth` steps, at most three producer levels) and must replay too. If a witness's inputs can't be delivered, the search tries up to four handler schedules before giving up:
 
 ```text
-[INDUCT] Gate.ApprovalAbove50: VIOLATED Real bug: reachable from the initial state in 1 step(s) with unbounded payload values.
+[INDUCT] PayoutGate.NeverOverpay: VIOLATED Real bug: reproduced end-to-end on the whole-org kernel in 3 turn(s) from world inputs, including 1 producer turn(s) (payload values unbounded).
     reachable trace from the initial state:
-      step 1: on p: Pay from Customer
-        message: id="", p.id="", p.amount=51
-        state  : paid=true, amount=51, pending=0, approvals={}
+      step 1: Intake on m: PayoutRequested from Customer
+        message: order_id="value3", m.order_id="value3", m.amount_usd=524288
+      step 2: PayoutGate on m: PayoutReviewed from Intake
+        message: order_id="value3", m.order_id="value3", m.amount_usd=524288
+      step 3: PayoutGate on a: ApprovePayout from FinanceLead
+        ...
 ```
 
-Otherwise the result is `NOT INDUCTIVE` with the CTI. Optional external proposers (for example an LLM) can add candidates with `--propose-cmd "<command>"`: the command receives the actor, its fields, the invariants and the CTI as JSON on stdin and prints one `.aorg` expression per line. The prover ignores proposals with syntax errors or unbound [proof references](/language/verification-and-enterprise#clauses-inside-verify) and reports why. It encodes and solver-checks the remaining proposals like every other candidate.
+If the local trace replays but the org cannot deliver one of its inputs, the result is `LOCALLY REACHABLE`, not `VIOLATED`. It is neither a proof nor a confirmed bug, and it does not fail `aorg build --backend induction` the way a violation does. The detail names the missing input and, where the receiver's constants suggest one, a bound for the sender to establish:
+
+```text
+[INDUCT] PayoutGate.NeverOverpay: LOCALLY REACHABLE Locally reachable: PayoutGate's own turns reach the violation in 2 step(s), but the trace is not reproduced end-to-end. No trace from world inputs makes Intake emit PayoutReviewed{order_id: "value3", amount_usd: 524288} within 3 step(s) per producer. If Intake must never send it, guard its `emit PayoutReviewed` so every payload satisfies `amount_usd <= 2500`; the inferred sender contract then rules this trace out. ...
+```
+
+A symbolic trace that cannot be reproduced even locally leaves reachability inconclusive, not proved. Otherwise the result is `NOT INDUCTIVE` with the CTI. Optional external proposers (for example an LLM) can add candidates with `--propose-cmd "<command>"`: the command receives the actor, its fields, the invariants and the CTI as JSON on stdin and prints one `.aorg` expression per line. The prover ignores proposals with syntax errors or unbound [proof references](/language/verification-and-enterprise#clauses-inside-verify) and reports why. It encodes and solver-checks the remaining proposals like every other candidate.
 
 ### Declaring suggested lemmas
 
@@ -177,12 +196,28 @@ domain Fulfillment from "./domains/fulfillment.aorg" {
 }
 ```
 
-- A **guarantee** is proven at every `emit` of the message by the domain's actors (with the actors' proven invariants as hypotheses). If an agent of the domain emits it, the guarantee is reported as violated: LLM payloads are unconstrained.
+- A **guarantee** is proven at every `emit` of the message by the domain's actors (with the actors' proven invariants as hypotheses). If an agent of the domain emits it, the guarantee is reported as violated: LLM payloads are unconstrained. When an actor's emit can break it, the counterexample starts from an arbitrary invariant-satisfying state, so the prover searches for that emit from the actor's initial state and classifies it like an invariant: `VIOLATED` only if reproduced end-to-end, `LOCALLY REACHABLE` if only the actor's own turns reach it, and otherwise `NOT INDUCTIVE`.
 - An **assumption** constrains the payloads of imported messages in the consumer's proofs, but only for handlers whose every allowed sender lives in a peer domain that exports the message.
 - An assumption is **discharged** when the proven guarantees of every peer domain exporting the message entail it (checked by the solver). Anything proven under an undischarged assumption is reported as `UNDISCHARGED`, not proven.
 - Circular contracts are allowed: guarantees are per-message safety predicates, so mutual assumptions compose soundly by induction over message causality (machine-checked in `specs/tla/proofs/AssumeGuarantee.tla`; see [What is machine-proven about the verifier itself](/verification/external-and-assurance#what-is-machine-proven-about-the-verifier-itself)).
 
 Legacy tag-only `assumes: [X]` / `guarantees: [X]` keep working for `aorg verify`; `aorg prove` treats `assumes: [X]` as the predicate of a peer `guarantee X: ...` when one exists, and otherwise reports the tag as not semantically checked.
+
+### Inferred sender contracts
+
+Without domains, an actor-to-actor message would reach the receiver's proof with arbitrary field values, even when the sender always validates them. `aorg prove` therefore infers what each sender guarantees about every message it emits to another actor, and assumes it at the receiver:
+
+```text
+[NOTE]   Inferred sender contract: Intake emits PayoutReviewed only with `m.amount_usd > 0 && m.amount_usd <= 2500` (1 emit site(s); assumed by PayoutGate).
+```
+
+- **Candidates** are generic payload atoms built from the message's declared field types and the constants and string literals in the sender's handlers and the receivers' handlers and invariants: bounds and (dis)equalities against those constants, Boolean fields, valid enum variants, non-empty strings and orderings between numeric fields. Nothing is specific to a spec.
+- **Stratum 1** is a greatest fixpoint over every (sender, message) pair: each round assumes the surviving atoms on every gated input, and the solver drops every atom that some emit can falsify (under the same encoding as invariant proofs, including reentrant resumes). Any execution the encoding does not model faithfully (for example a `first` table with no matching row, which yields `null`) drops every atom of the handler's emits, whichever path it takes. At the fixpoint, every surviving atom holds at every emit under the surviving contracts. Circular contracts between actors, including a sender's own inputs, are sound by induction over message causality: the first violating message would have been emitted by a turn whose inputs all satisfied their contracts.
+- **Stratum 2** rechecks the remaining atoms with the sender's declared invariants as hypotheses, proven under stratum 1 contracts only (reported as `using the sender's invariants`). It adds no circularity.
+- **Gate.** A handler assumes contracts only if every allowed sender is a declared actor (not an agent, role or external name) with a contract for the message. It then assumes the disjunction of those senders' contracts. A sender that never emits the message contributes `false`. Agent, role and external inputs stay unconstrained.
+- Inference never uses domain assumptions, so the contracts don't depend on their discharge. Messages some actor emits ill-typed are excluded. Artifact mode (`--emit-smt`/`--check-smt`) disables inference, like lemma search.
+
+Proofs that used a contract say so (`Assumes inferred sender contract(s): Intake→PayoutReviewed`). The `InferredContracts` entries in `prove --json` list the readable `Predicate`, every proven conjunct in `Atoms`, the stratum, the emit sites and the receivers. Sender authenticity is the same trust assumption as for domain contracts: external ingress cannot use an internal principal's name. The rule is machine-checked together with domain contracts in `specs/tla/proofs/AssumeGuarantee.tla`, and the differential fuzzer checks every inferred contract on every payload the sender emits at runtime.
 
 ### Cross-actor conservation
 
@@ -356,7 +391,7 @@ An `approved_by` obligation needs committed approval history. It prevents export
 
 For a ranked response the violation is the disjunction of all initial and per-handler failures. Export and replay rerun the concrete start witness separately. SMT does not prove the scheduler's fairness or the reliability of a deployment.
 
-Artifact mode disables lemma search and rejects `--propose-cmd`. If an invariant needs strengthening, add the suggested lemmas as explicit invariants first. A failed, unknown, unsupported or query-free induction obligation prevents export; bounded-only properties and tag-only notes are outside the package. The artifact options also work with `verify --backend induction`. They do not change certificate policy or proof tiers. With `--json`, stdout remains the induction report; check the exit code and the `[SMT]` message on stderr for the artifact result.
+Artifact mode disables lemma search and sender contract inference, and rejects `--propose-cmd`. If an invariant needs strengthening, add the suggested lemmas as explicit invariants first. A failed, unknown, unsupported or query-free induction obligation prevents export; bounded-only properties and tag-only notes are outside the package. The artifact options also work with `verify --backend induction`. They do not change certificate policy or proof tiers. With `--json`, stdout remains the induction report; check the exit code and the `[SMT]` message on stderr for the artifact result.
 
 **Independent UNSAT proof checking.** Put `cvc5` and `carcara` on `PATH` (tested with [cvc5 1.5.0](https://github.com/cvc5/cvc5/releases/tag/cvc5-1.5.0) and [Carcara 1.1.0](https://github.com/ufmg-smite/carcara/releases/tag/carcara-1.1.0) **with the `aorg` root check below**). Save this Boolean example as `latch.aorg`:
 

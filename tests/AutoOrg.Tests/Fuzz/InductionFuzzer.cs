@@ -159,9 +159,9 @@ internal sealed class FuzzGenerator(int seed)
 
     private sealed class Scope
     {
-        public List<string> Ints = [], Floats = [], Bools = [], Strs = [], Sets = [];
+        public List<string> Ints = [], Floats = [], Bools = [], Strs = [], Sets = [], Lvls = [];
         public string? Long;
-        public Scope Clone() => new() { Ints = [.. Ints], Floats = [.. Floats], Bools = [.. Bools], Strs = [.. Strs], Sets = [.. Sets], Long = Long };
+        public Scope Clone() => new() { Ints = [.. Ints], Floats = [.. Floats], Bools = [.. Bools], Strs = [.. Strs], Sets = [.. Sets], Lvls = [.. Lvls], Long = Long };
     }
 
     private sealed class GenCtx
@@ -220,6 +220,10 @@ internal sealed class FuzzGenerator(int seed)
 
     private string Str(Scope s) => s.Strs.Count > 0 && P(0.6) ? Pick(s.Strs) : Pick(StrLits);
 
+    // Values of `enum Lvl`: variants, enum state and message fields. Payloads may still carry any string.
+    private static readonly string[] LvlLits = ["Low", "Mid", "High"];
+    private string Lvl(Scope s) => s.Lvls.Count > 0 && P(0.6) ? Pick(s.Lvls) : Pick(LvlLits);
+
     private string Bool(Scope s, int d)
     {
         if (d <= 0 || P(0.3))
@@ -240,6 +244,7 @@ internal sealed class FuzzGenerator(int seed)
                 }
                 case 6: return P(0.5) ? "true" : "false";
                 case 7 when s.Strs.Count > 0: return $"{Pick(Emptiness)}({Str(s)})";
+                case 8 when s.Lvls.Count > 0 && P(0.6): return $"({Pick(s.Lvls)} {(P(0.5) ? "==" : "!=")} {Lvl(s)})";
                 default: return $"({Int(s, 1)} {Pick(Cmp)} {Pick(IntLits)})";
             }
         }
@@ -289,8 +294,9 @@ internal sealed class FuzzGenerator(int seed)
         if (P(0.1)) return RoleTurns(Pick(Sizes), Pick(Emptiness));
         var decls = new StringBuilder();
         decls.AppendLine("  msg M0(id: Id, a: Int, b: Int, f: Float, s: Str, flag: Bool, dv: Double, dc: Decimal)");
-        decls.AppendLine("  msg M1(id: Id, a: Int, s: Str, n: Int64)");
-        decls.AppendLine("  msg Bridge(id: Id, v: Int, ok: Bool, s: Str)");
+        decls.AppendLine("  enum Lvl { Low, Mid, High }");
+        decls.AppendLine("  msg M1(id: Id, a: Int, s: Str, n: Int64, lv: Lvl, h: Hash)");
+        decls.AppendLine("  msg Bridge(id: Id, v: Int, ok: Bool, s: Str, lv: Lvl, h: Hash)");
         decls.AppendLine("  msg Back(id: Id, v: Int, ok: Bool)");
         decls.Append(RoleDecls);
         decls.AppendLine("  msg Out(v: Int, ok: Bool)");
@@ -378,7 +384,8 @@ internal sealed class FuzzGenerator(int seed)
             var wDefault = P(0.15) ? "0" : "0.0";
             var state = $"x: Int = {xDefault} y: Int = {Pick(ints)} z: Float = {zDefault} w: Double = {wDefault} b: Bool = {(P(0.5) ? "true" : "false")} " +
                         $"s: Str = {(P(0.5) ? "\"\"" : "\"A\"")} tags: Set<Str> = {(P(0.7) ? "{}" : "{\"A\"}")} " +
-                        $"roles: Set<Role> = {(P(0.75) ? "{}" : "{Lead}")}";
+                        $"roles: Set<Role> = {(P(0.75) ? "{}" : "{Lead}")} " +
+                        $"lv: Lvl = {(P(0.7) ? "Low" : "Mid")} hs: Hash = {(P(0.7) ? "\"\"" : "\"A\"")}";
 
             var handlers = new List<FHandler>();
             var usedRoutes = new HashSet<(string Msg, string Src)>();
@@ -388,8 +395,9 @@ internal sealed class FuzzGenerator(int seed)
                 Ints = ["x", "y"],
                 Floats = ["z", "w"],
                 Bools = ["b"],
-                Strs = keyed ? ["s", "id"] : ["s"],
-                Sets = ["tags", "roles"]
+                Strs = keyed ? ["s", "id", "hs"] : ["s", "hs"],
+                Sets = ["tags", "roles"],
+                Lvls = ["lv"]
             };
 
             // For actor B in a 2-actor spec, always include a handler for Bridge from A (or A | Ext / A | Ag / *).
@@ -398,7 +406,8 @@ internal sealed class FuzzGenerator(int seed)
                 var scope = BaseScope();
                 scope.Ints.Add("m.v");
                 scope.Bools.Add("m.ok");
-                scope.Strs.AddRange(["m.s", "m.id"]);
+                scope.Strs.AddRange(["m.s", "m.id", "m.h"]);
+                scope.Lvls.Add("m.lv");
                 var src = _r.Next(10) switch
                 {
                     < 6 => "A",
@@ -424,7 +433,7 @@ internal sealed class FuzzGenerator(int seed)
                 else if (kind == 3 && agentName is not null && name == "A")
                 {
                     param = "m"; msg = "M1"; from = P(0.7) ? agentName : $"{agentName} | Ext";
-                    scope.Ints.Add("m.a"); scope.Strs.AddRange(["m.s", "m.id"]); scope.Long = "m.n";
+                    scope.Ints.Add("m.a"); scope.Strs.AddRange(["m.s", "m.id", "m.h"]); scope.Long = "m.n"; scope.Lvls.Add("m.lv");
                 }
                 else if (kind == 4 && name == "A" && numActors == 2)
                 {
@@ -440,7 +449,7 @@ internal sealed class FuzzGenerator(int seed)
                 else
                 {
                     param = "m"; msg = "M1"; from = "Ext";
-                    scope.Ints.Add("m.a"); scope.Strs.AddRange(["m.s", "m.id"]); scope.Long = "m.n";
+                    scope.Ints.Add("m.a"); scope.Strs.AddRange(["m.s", "m.id", "m.h"]); scope.Long = "m.n"; scope.Lvls.Add("m.lv");
                 }
                 if (handlers.Any(h => h.Kind == "message" && h.Msg == msg && SourcesOverlap(h.From, from))) continue;
                 usedRoutes.Add((msg, from));
@@ -473,14 +482,17 @@ internal sealed class FuzzGenerator(int seed)
                 Ints = [$"{qv}.x", $"{qv}.y"],
                 Floats = [$"{qv}.z", $"{qv}.w"],
                 Bools = [$"{qv}.b"],
-                Strs = [$"{qv}.s"],
-                Sets = [$"{qv}.tags", $"{qv}.roles"]
+                Strs = [$"{qv}.s", $"{qv}.hs"],
+                Sets = [$"{qv}.tags", $"{qv}.roles"],
+                Lvls = [$"{qv}.lv"]
             };
             int ni = _r.Next(2, numActors == 1 ? 6 : 4);
             for (int i = 0; i < ni; i++)
             {
-                var e = _r.Next(11) switch
+                var e = _r.Next(13) switch
                 {
+                    11 => $"({qv}.lv {(P(0.5) ? "==" : "!=")} {Pick(LvlLits)}) implies {Bool(st, 1)}",
+                    12 => $"({qv}.hs == {Pick(StrLits)}) implies ({qv}.x >= {Pick(IntLits)})",
                     0 => $"{qv}.x >= {Pick(IntLits)}",
                     1 => $"{qv}.x <= {qv}.y",
                     2 => $"{qv}.b implies ({qv}.x > {Pick(IntLits)})",
@@ -502,9 +514,14 @@ internal sealed class FuzzGenerator(int seed)
         var domains = new List<FDomain>();
         string MsgPred(string msgVar, bool hasStr)
         {
-            var s = new Scope { Ints = [$"{msgVar}.v"], Bools = [$"{msgVar}.ok"], Strs = hasStr ? [$"{msgVar}.s"] : [] };
-            return _r.Next(6) switch
+            var s = new Scope
             {
+                Ints = [$"{msgVar}.v"], Bools = [$"{msgVar}.ok"], Strs = hasStr ? [$"{msgVar}.s", $"{msgVar}.h"] : [],
+                Lvls = hasStr ? [$"{msgVar}.lv"] : []
+            };
+            return _r.Next(7) switch
+            {
+                6 when hasStr => $"({msgVar}.lv != {Pick(LvlLits)}) || {msgVar}.ok",
                 0 => $"{msgVar}.v >= {Pick(IntLits)}",
                 1 => $"{msgVar}.ok implies ({msgVar}.v > {Pick(IntLits)})",
                 2 => $"{msgVar}.v != 2147483647",
@@ -612,7 +629,11 @@ internal sealed class FuzzGenerator(int seed)
             else if (k < 29) list.Add(new FSimple($"z = {Float(s, 2)}"));
             else if (k < 31) list.Add(new FSimple($"w = {Float(s, 2)}"));
             else if (k < 36) list.Add(new FSimple($"b = {Bool(s, 2)}"));
-            else if (k < 39) list.Add(new FSimple($"s = {Str(s)}"));
+            else if (k < 39)
+            {
+                var pick = _r.Next(4);
+                list.Add(new FSimple(pick == 0 ? $"lv = {Lvl(s)}" : pick == 1 ? $"hs = {Str(s)}" : $"s = {Str(s)}"));
+            }
             else if (k < 44) list.Add(new FSimple($"tags += {Str(s)}"));
             else if (k < 47 && s.Sets.Count > 1) list.Add(new FSimple($"tags = {Pick(s.Sets.Where(x => x != "tags").ToList())}"));
             else if (k < 56 && depth < 2)
@@ -650,9 +671,9 @@ internal sealed class FuzzGenerator(int seed)
                 {
                     ctx.EmitsBridge = true;
                     // Occasionally emit an ill-typed Bridge payload (wrong type or missing arg) to test CollectIllTypedMessages.
-                    if (P(0.04)) list.Add(new FSimple($"emit Bridge({idExpr}, {Str(s)}, {Bool(s, 1)}, {Str(s)}) -> B"));
+                    if (P(0.04)) list.Add(new FSimple($"emit Bridge({idExpr}, {Str(s)}, {Bool(s, 1)}, {Str(s)}, {Lvl(s)}, {Str(s)}) -> B"));
                     else if (P(0.03)) list.Add(new FSimple($"emit Bridge({idExpr}, {Int(s, 1)}) -> B"));
-                    else list.Add(new FSimple($"emit Bridge({idExpr}, {Int(s, 2)}, {Bool(s, 1)}, {Str(s)}) -> B"));
+                    else list.Add(new FSimple($"emit Bridge({idExpr}, {Int(s, 2)}, {Bool(s, 1)}, {Str(s)}, {Lvl(s)}, {Str(s)}) -> B"));
                 }
                 else if (ctx.ActorName == "B" && ctx.PeerActors.Contains("A") && P(0.35))
                 {
@@ -699,6 +720,7 @@ internal sealed class FuzzGenerator(int seed)
 /// - `invariant` / `lemma`: checked on <see cref="Owner"/> (actor name) state after initial and every committed/stashed turn.
 /// - `guarantee`: checked on <see cref="MsgType"/> emitted by any member of <see cref="Owner"/> (domain name).
 /// - `assumption`: checked on <see cref="MsgType"/> emitted by any member of a peer domain exporting <see cref="MsgType"/>.
+/// - `contract`: an inferred sender contract, checked on every <see cref="MsgType"/> the actor <see cref="Owner"/> emits.
 /// </summary>
 internal sealed record FuzzClaim(string Kind, string Subject, string Owner, string? MsgType, string QuantVar, Expr Predicate);
 
@@ -736,9 +758,11 @@ internal sealed class FuzzExecutor
     private readonly Dictionary<string, HashSet<string>> _domainExports;
     private readonly List<(string Key, double Min, double Max)> _tunables = [];
     private readonly HashSet<string> _internalNames;
+    private readonly Dictionary<string, IReadOnlyList<string>> _enums;
 
     public FuzzExecutor(OrgSpec spec, IReadOnlyList<FuzzClaim> claims)
     {
+        _enums = spec.Enums.ToDictionary(e => e.Name, e => e.Values, StringComparer.Ordinal);
         _spec = spec with { Verifications = [] }; // no runtime invariant rollback: proofs must not depend on it
         _actors = spec.Actors.ToDictionary(a => a.Name, StringComparer.Ordinal);
         _agents = spec.Agents.ToDictionary(a => a.Name, StringComparer.Ordinal);
@@ -1023,6 +1047,9 @@ internal sealed class FuzzExecutor
 
     private FuzzBreak? CheckEmit(string senderName, string msgType, IReadOnlyDictionary<string, object?> payload, string at, List<string> trace)
     {
+        foreach (var c in _claims.Where(c => c.Kind == "contract" && c.Owner == senderName && c.MsgType == msgType))
+            if (!Holds(c, payload, out var why))
+                return new FuzzBreak(c, $"inferred contract {c.Subject} breaks on emitted {msgType}{Fmt(payload)} in {at}: {why}", [.. trace]);
         if (!_domainOf.TryGetValue(senderName, out var senderDomain)) return null;
         foreach (var c in _claims)
         {
@@ -1069,7 +1096,9 @@ internal sealed class FuzzExecutor
     {
         var p = new Dictionary<string, object?>(StringComparer.Ordinal);
         foreach (var f in _msgs[msgType].Fields)
-            p[f.Name] = Value(r, f.TypeName, key);
+            p[f.Name] = _enums.TryGetValue(f.TypeName, out var variants) && r.NextDouble() < 0.7
+                ? Pick(r, variants)
+                : Value(r, f.TypeName, key); // senders outside the org may put any string in an enum field
         return p;
     }
 
@@ -1160,12 +1189,12 @@ internal sealed record FuzzFailure(int Seed, FuzzBreak Break, string MinimizedSp
 
 internal sealed class FuzzStats
 {
-    public int Specs, HarnessErrors, ParseErrors, ProverErrors, ProvedInvariants, ProvedGuarantees, ProvedAssumptions, ProvedLemmas, Executions;
+    public int Specs, HarnessErrors, ParseErrors, ProverErrors, ProvedInvariants, ProvedGuarantees, ProvedAssumptions, ProvedLemmas, InferredContracts, Executions;
     public Dictionary<string, int> Statuses { get; } = new(StringComparer.Ordinal);
 
     public override string ToString()
         => $"specs={Specs} harnessErrors={HarnessErrors} parseErrors={ParseErrors} proverErrors={ProverErrors} provedInvariants={ProvedInvariants} " +
-           $"provedLemmas={ProvedLemmas} provedGuarantees={ProvedGuarantees} provedAssumptions={ProvedAssumptions} executions={Executions} " +
+           $"provedLemmas={ProvedLemmas} provedGuarantees={ProvedGuarantees} provedAssumptions={ProvedAssumptions} inferredContracts={InferredContracts} executions={Executions} " +
            $"statuses=[{string.Join(", ", Statuses.OrderBy(kv => kv.Key).Select(kv => $"{kv.Key}:{kv.Value}"))}]";
 }
 
@@ -1210,6 +1239,14 @@ internal static class InductionFuzzer
                     claims.Add(new FuzzClaim("lemma", $"{o.Subject} lemma `{l}`", parts[3].TrimEnd(':'), null, parts[1], AorgParser.ParseExpression(parts[4])));
                 }
             }
+        }
+        // Inferred sender contracts: every proven atom, checked on each payload the sender actually emits.
+        foreach (var c in report.InferredContracts)
+        {
+            var predicate = c.Atoms.Count == 0
+                ? new LiteralExpr(false)
+                : c.Atoms.Select(AorgParser.ParseExpression).Aggregate((a, b) => new BinaryExpr("&&", a, b));
+            claims.Add(new FuzzClaim("contract", $"{c.Sender}→{c.MsgType}", c.Sender, c.MsgType, "m", predicate));
         }
         return claims;
     }
@@ -1257,6 +1294,7 @@ internal static class InductionFuzzer
                 stats.ProvedLemmas += result.Claims.Count(c => c.Kind == "lemma");
                 stats.ProvedGuarantees += result.Claims.Count(c => c.Kind == "guarantee");
                 stats.ProvedAssumptions += result.Claims.Count(c => c.Kind == "assumption");
+                stats.InferredContracts += result.Claims.Count(c => c.Kind == "contract");
             }
             if (result.Break is not null)
             {

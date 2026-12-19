@@ -603,7 +603,8 @@ public class OrleansSpikeTests
 
     private static async Task WithRecoveryGrainAsync(
         Func<IOrgActorGrain, IGrainFactory, OrgFabricEngine, Task> test,
-        Func<ExternalOutputEvent, CancellationToken, Task>? outputLog = null)
+        Func<ExternalOutputEvent, CancellationToken, Task>? outputLog = null,
+        Action<OrleansActorRecord>? beforeWrite = null)
     {
         const string source = """
             org Recovery version "1.0.0" {
@@ -658,11 +659,20 @@ public class OrleansSpikeTests
             [], new AutoRespondRoleTaskHandler());
         using var host = Host.CreateDefaultBuilder()
             .UseOrleans(silo => silo.UseLocalhostClustering(siloPort: GetFreePort(), gatewayPort: GetFreePort())
-                .AddMemoryGrainStorage("AutoOrgStore")
+                .AddMemoryGrainStorage("RecoveryStore")
                 .UseInMemoryReminderService())
             .ConfigureServices(services =>
             {
                 services.AddSingleton(bundle);
+                services.AddKeyedSingleton<Orleans.Storage.IGrainStorage>("AutoOrgStore", (sp, _) =>
+                    new InterceptingGrainStorage(sp.GetRequiredKeyedService<Orleans.Storage.IGrainStorage>("RecoveryStore"))
+                    {
+                        OnBeforeWrite = (_, _, state) =>
+                        {
+                            if (state is OrleansActorRecord actor) beforeWrite?.Invoke(actor);
+                            return Task.CompletedTask;
+                        }
+                    });
                 services.AddSingleton<IOrleansEffectHost>(sp => new DeclarativeOrleansEffectHost(
                     bundle, sp.GetRequiredService<IGrainFactory>(), [], null, new ScopedMemoryBroker(bundle.Spec),
                     agentEngine: engine, outputLog: outputLog));
@@ -693,6 +703,28 @@ public class OrleansSpikeTests
                 s.GrainType.Contains(nameof(OrgActorGrain), StringComparison.Ordinal) && s.ActivationCount > 0);
         }, "grain deactivation");
     }
+
+    [Fact]
+    public Task Replay_InvalidStoredIntDoesNotBlockUnlock() => WithRecoveryGrainAsync(async (grain, _, _) =>
+    {
+        Assert.Equal("Stashed", await grain.ReceiveEnvelopeAsync(Input("Work", "work")));
+        await grain.CommitEnvelopeAsync(Input("Unlock", "unlock"));
+        var state = await grain.InspectStateAsync();
+        Assert.Equal("true", state.FieldsJson["ready"]);
+        Assert.Contains("unlock", state.ProcessedEnvelopeIds);
+        Assert.Equal("work", Assert.Single(state.PendingOutbox).ReplayEnvelope?.EnvelopeId);
+        await Assert.ThrowsAsync<OrgValueTypeException>(() => grain.FlushAndReplayAsync([]));
+        state = await grain.InspectStateAsync();
+        Assert.DoesNotContain("work", state.ProcessedEnvelopeIds);
+        Assert.Contains("32-bit", Assert.Single(state.PendingOutbox.Concat(state.DeadOutbox)).LastError);
+    }, beforeWrite: state =>
+    {
+        foreach (var envelope in state.StashedEnvelopes)
+        {
+            envelope.MsgType = "Increment";
+            envelope.PayloadJson["amount"] = "3000000000";
+        }
+    });
 
     [Fact]
     public Task Replay_SurvivesLostHandoffAndReactivation() => WithRecoveryGrainAsync(async (grain, grains, _) =>

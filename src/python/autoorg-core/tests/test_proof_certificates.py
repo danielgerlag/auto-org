@@ -469,11 +469,27 @@ def test_assurance_induction_must_cover_every_invariant_and_can_only_rescue_allo
         verify_bundle_integrity(bundle, trusted_keys=_sign(bundle, cert))
 
 
+def _use_decision(ir: dict) -> None:
+    ir["actors"][0]["handlers"][0]["body"].append(
+        {"$type": "let_decide", "varName": "route", "decisionName": ir["decisions"][0]["name"], "args": []})
+
+
+def _producer(ir: dict, change) -> None:
+    """A second actor feeding the proved actor, so it lies in the obligation's cone."""
+    producer = copy.deepcopy(ir["actors"][0])
+    message = ir["actors"][0]["handlers"][0]["msgType"]
+    producer.update(name="Feeder")
+    producer["handlers"][0]["body"].append({"$type": "emit", "msgType": message, "args": [], "targets": ["PayActor"]})
+    ir["actors"].append(producer)
+    change(producer)
+
+
 @pytest.mark.parametrize("change", [
-    lambda ir: ir["enums"].append({"name": "Phase", "values": ["Idle", "Active"]}),
     lambda ir: ir["actors"][0]["stateFields"][0].update(typeName="Set<Int>"),
     lambda ir: ir["messages"][0]["fields"][0].update(typeName="List<Str>"),
-    lambda ir: ir["decisions"][0].update(hitPolicy="unsupported"),
+    lambda ir: (_use_decision(ir), ir["decisions"][0].update(hitPolicy="unsupported")),
+    lambda ir: _producer(ir, lambda a: a["stateFields"][0].update(typeName="Set<Int>")),
+    lambda ir: _producer(ir, lambda a: a["handlers"][0].update(allowedSources=["*"])),
     lambda ir: ir["actors"][0]["handlers"][0].update(allowedSources=["*"]),
     lambda ir: ir["actors"][0]["handlers"][0].update(allowedSources=[]),
     lambda ir: ir["actors"][0]["handlers"][0].update(handlerKind="unsupported"),
@@ -491,6 +507,21 @@ def test_assurance_rechecks_fuzz_fragment_for_signed_induction(change):
         verify_bundle_integrity(bundle, trusted_keys=_sign(bundle, cert))
 
 
+@pytest.mark.parametrize("change", [
+    lambda ir: ir["enums"].append({"name": "Phase", "values": ["Idle", "Active"]}),
+    lambda ir: ir["actors"][0]["stateFields"].append(dict(
+        name="digest", typeName="Hash", defaultValue={"$type": "lit", "value": ""})),
+    lambda ir: ir["actors"].append(dict(copy.deepcopy(ir["actors"][0]), name="Unrelated", stateFields=[
+        dict(name="seen", typeName="Set<Int>", defaultValue={"$type": "set", "elements": []})])),
+])
+def test_assurance_fuzz_fragment_ignores_constructs_outside_the_obligation_cone(change):
+    bundle, cert = _assured(unboundedSafety=True)
+    change(bundle["ir"])
+    cert["engines"].append(dict(name="induction", completed=True, passed=True, decisionsSkipped=0))
+    cert["properties"].append(dict(_unbounded("proved", True), inductionStatus="Proved"))
+    verify_bundle_integrity(bundle, trusted_keys=_sign(bundle, cert))
+
+
 @pytest.mark.parametrize("site", ["default", "nested", "decision", "extern"])
 def test_effect_hash_without_effect_contract_cannot_support_signed_induction(site):
     bundle, cert = _assured(unboundedSafety=True)
@@ -505,9 +536,12 @@ def test_effect_hash_without_effect_contract_cannot_support_signed_induction(sit
                                                  "$type": "call", "funcName": "non_empty", "args": [call]}}]})
     elif site == "decision":
         ir["decisions"][0]["rows"][0]["result"] = call
+        _use_decision(ir)
     else:
         ir["externFns"] = [dict(name="Digest", params=[], returnType="Str", ensures={
             "$type": "binary", "op": "==", "left": {"$type": "ident", "name": "result"}, "right": call})]
+        actor["handlers"][0]["body"].append(
+            {"$type": "let_extern", "varName": "digest", "externName": "Digest", "args": []})
     cert["engines"].append(dict(name="induction", completed=True, passed=True, decisionsSkipped=0))
     cert["properties"].append(dict(_unbounded("proved", True), inductionStatus="Proved"))
     with pytest.raises(OrgBundleIntegrityError, match="effect_hash"):
@@ -1063,13 +1097,7 @@ def test_unbounded_results_count_only_inside_the_fuzz_validated_fragment() -> No
     assert strict_formal_blockers(replaced)
 
 
-def _with_contract_hash(bundle: dict, newline: str) -> dict:
-    out = copy.deepcopy(bundle)
-    out["contractSha256"] = compute_contract_sha256(out["ir"], newline=newline)
-    return out
-
-
-def test_bundles_built_before_this_version_still_load_and_hot_swap_across_line_ending_forms() -> None:
+def test_pre_certificate_bundle_still_loads_and_hot_swaps() -> None:
     """Python counterpart of ProofCertificateTests.StrictFormal_ReverifyOnLoad_AcceptsBundlesBuiltBeforeThisVersion."""
     pre = json.loads(PRE_CERTIFICATE.read_text(encoding="utf-8"))
     verify_bundle_integrity(pre, ProofPolicy.DEV_BFS)
@@ -1077,30 +1105,36 @@ def test_bundles_built_before_this_version_still_load_and_hot_swap_across_line_e
     with pytest.raises(OrgBundleIntegrityError, match="Unsigned tier claims are never trusted"):
         verify_bundle_integrity(pre, ProofPolicy.STRICT_FORMAL, trusted_keys=[])
 
-    lf, legacy = _with_contract_hash(pre, "\n"), _with_contract_hash(pre, "\r\n")
-    assert lf["contractSha256"] != legacy["contractSha256"]
-    for current, candidate in ((legacy, lf), (lf, legacy), (pre, lf), (legacy, pre)):
-        verify_bundle_integrity(current, ProofPolicy.DEV_BFS)
-        ok, reason = can_hot_swap(current, candidate, ProofPolicy.DEV_BFS)
-        assert ok, reason
-
-    # A running legacy bundle upgrades to a signed strict_formal build of the same contract.
-    signed = _signed_bundle()
-    ok, reason = can_hot_swap(_with_contract_hash(signed, "\r\n"), signed, ProofPolicy.STRICT_FORMAL, _trusted())
+    ok, reason = can_hot_swap(pre, pre, ProofPolicy.DEV_BFS)
     assert ok, reason
 
-    # A real contract change is still refused, and so is a candidate whose IR no longer matches its claimed hash.
-    breaking = copy.deepcopy(lf)
+    breaking = copy.deepcopy(pre)
     breaking["ir"]["messages"][0]["fields"].append({"name": "extra", "typeName": "Str"})
-    ok, reason = can_hot_swap(legacy, _with_contract_hash(breaking, "\n"), ProofPolicy.DEV_BFS)
+    ok, reason = can_hot_swap(pre, breaking, ProofPolicy.DEV_BFS)
+    assert not ok and "contract_sha256 mismatch" in reason
+    breaking["contractSha256"] = compute_contract_sha256(breaking["ir"])
+    ok, reason = can_hot_swap(pre, breaking, ProofPolicy.DEV_BFS)
     assert not ok and "Contract mismatch" in reason
-    ok, reason = can_hot_swap(legacy, breaking, ProofPolicy.DEV_BFS)
+
+
+def test_legacy_crlf_contract_rejected_on_load_and_as_hot_swap_candidate() -> None:
+    from autoorg_core.bundle import _build_contract_canonical
+
+    signed = _signed_bundle()
+    legacy = copy.deepcopy(signed)
+    lines = _build_contract_canonical(signed["ir"]).replace("\n", "\r\n")
+    legacy["contractSha256"] = hashlib.sha256(lines.encode()).hexdigest()
+    with pytest.raises(OrgBundleIntegrityError, match="contract_sha256 mismatch"):
+        verify_bundle_integrity(legacy, ProofPolicy.UNSAFE_UNVERIFIED)
+    ok, reason = can_hot_swap(signed, legacy, ProofPolicy.UNSAFE_UNVERIFIED)
     assert not ok and "contract_sha256 mismatch" in reason
 
+    # A running deployment can still upgrade to a verified build of the same contract.
+    ok, reason = can_hot_swap(legacy, signed, ProofPolicy.STRICT_FORMAL, _trusted())
+    assert ok, reason
 
-def test_legacy_crlf_directive_ir_sha256_accepted_with_deprecation_warning() -> None:
-    from autoorg_core.proof import compute_legacy_crlf_ir_sha256
 
+def test_legacy_crlf_directive_ir_sha256_rejected() -> None:
     priv, pub = generate_key_pair()
     bundle = _signed_bundle()
     bundle["ir"]["agents"] = [{
@@ -1114,21 +1148,19 @@ def test_legacy_crlf_directive_ir_sha256_accepted_with_deprecation_warning() -> 
         "escalatesTo": "Boss",
         "directive": "line one\nline two",
     }]
-    legacy_ir = compute_legacy_crlf_ir_sha256(bundle["ir"])
-    assert legacy_ir is not None
+    legacy_ir = copy.deepcopy(bundle["ir"])
+    legacy_ir["agents"][0]["directive"] = "line one\r\nline two"
     cert = copy.deepcopy(_signed_cert(bundle))
-    cert["irSha256"] = legacy_ir
+    cert["irSha256"] = compute_ir_sha256(legacy_ir)
     bundle["attestation"]["certificate"] = cert
     bundle["attestation"]["envelope"] = sign_certificate(cert, priv)
 
-    with pytest.warns(DeprecationWarning, match="legacy CRLF irSha256"):
+    with pytest.raises(OrgBundleIntegrityError, match="ir_sha256 mismatch"):
         verify_bundle_integrity(bundle, ProofPolicy.STRICT_FORMAL, trusted_keys=[pub])
 
-    # Unrelated IR tampering still fails even with the legacy CRLF hash.
-    tampered = copy.deepcopy(bundle)
-    tampered["ir"]["agents"][0]["maxTurns"] = 99
-    with pytest.raises(OrgBundleIntegrityError, match="ir_sha256 mismatch"):
-        verify_bundle_integrity(tampered, ProofPolicy.STRICT_FORMAL, trusted_keys=[pub])
+    cert["irSha256"] = compute_ir_sha256(bundle["ir"])
+    bundle["attestation"]["envelope"] = sign_certificate(cert, priv)
+    verify_bundle_integrity(bundle, ProofPolicy.STRICT_FORMAL, trusted_keys=[pub])
 
 
 def test_min_verifier_version_enforced_under_strict_formal(monkeypatch: pytest.MonkeyPatch) -> None:

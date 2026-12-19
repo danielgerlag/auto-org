@@ -19,7 +19,6 @@ import math
 import os
 import re
 import secrets
-import warnings
 from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
@@ -142,26 +141,6 @@ def canonical_sha256(value: Any) -> str:
 
 def compute_ir_sha256(ir: dict[str, Any]) -> str:
     return canonical_sha256(ir)
-
-
-def compute_legacy_crlf_ir_sha256(ir: dict[str, Any]) -> str | None:
-    """Legacy canonical SHA-256 of `ir` with CRLF line endings in agent directives (Windows pre-normalization builds)."""
-    agents = ir.get("agents")
-    if not isinstance(agents, list):
-        return None
-    changed = False
-    new_agents: list[Any] = []
-    for ag in agents:
-        if isinstance(ag, dict) and isinstance(ag.get("directive"), str):
-            d = ag["directive"]
-            crlf = d.replace("\r\n", "\n").replace("\n", "\r\n")
-            if crlf != d:
-                changed = True
-                ag = {**ag, "directive": crlf}
-        new_agents.append(ag)
-    if not changed:
-        return None
-    return canonical_sha256({**ir, "agents": new_agents})
 
 
 def compute_abstraction_sha256(ir: dict[str, Any]) -> str:
@@ -837,15 +816,7 @@ def certificate_binding_errors(
         errors.append("law_sha256 mismatch")
     try:
         if cert.get("irSha256") != compute_ir_sha256(ir):
-            legacy_ir = compute_legacy_crlf_ir_sha256(ir)
-            if legacy_ir is not None and cert.get("irSha256") == legacy_ir:
-                warnings.warn(
-                    f"OrgBundle '{org_name}' uses a legacy CRLF irSha256 certificate; rebuild with `aorg build`.",
-                    DeprecationWarning,
-                    stacklevel=3,
-                )
-            else:
-                errors.append("ir_sha256 mismatch (IR was modified after proving)")
+            errors.append("ir_sha256 mismatch (IR was modified after proving)")
         if cert.get("abstractionSha256") != compute_abstraction_sha256(ir):
             errors.append("abstraction_sha256 mismatch (verify bounds changed)")
     except (ValueError, UnicodeEncodeError) as exc:

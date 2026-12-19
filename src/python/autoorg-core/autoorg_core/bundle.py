@@ -67,7 +67,7 @@ def _field_type_name(f: dict[str, Any]) -> str:
     return ""
 
 
-def _build_contract_canonical(ir: dict[str, Any], newline: str = "\n") -> str:
+def _build_contract_canonical(ir: dict[str, Any]) -> str:
     lines: list[str] = [f"ORG:{ir['name']}"]
 
     for e in sorted(ir.get("enums") or [], key=lambda x: x["name"]):
@@ -100,12 +100,12 @@ def _build_contract_canonical(ir: dict[str, Any], newline: str = "\n") -> str:
     if ir.get("assurance") is not None:
         lines.append(f"ASSURANCE:{canonical_sha256(ir['assurance'])}")
 
-    return newline.join(lines) + newline
+    return "\n".join(lines) + "\n"
 
 
-def compute_contract_sha256(ir: dict[str, Any], newline: str = "\n") -> str:
+def compute_contract_sha256(ir: dict[str, Any]) -> str:
     """Compute canonical Plane 2 contract SHA-256 matching `.NET` `OrgBundle.ComputeHashes`."""
-    return hashlib.sha256(_build_contract_canonical(ir, newline=newline).encode("utf-8")).hexdigest()
+    return hashlib.sha256(_build_contract_canonical(ir).encode("utf-8")).hexdigest()
 
 
 def _normalize_policy(policy: ProofPolicy | str) -> ProofPolicy:
@@ -181,7 +181,7 @@ def verify_bundle_integrity(
 ) -> None:
     """
     Verify Plane 1 OrgBundle integrity before execution or hot-swap:
-      - `contractSha256` must match recomputed canonical IR contract hash (Unix LF or Windows CRLF).
+      - `contractSha256` must match the canonical IR contract hash (LF on every platform).
       - `lawSha256` must be a valid 64-char hex SHA-256 digest.
       - `dev_bfs` requires an attestation with `passed=True` and tier `dev_bfs|strict_formal` (an unsigned claim).
       - `strict_formal` requires `attestation.envelope` signed by one of `trusted_keys` (PEM strings or
@@ -207,13 +207,12 @@ def verify_bundle_integrity(
         policy = ProofPolicy.STRICT_FORMAL
     claimed_contract = str(bundle.get("contractSha256") or "").strip().lower()
     try:
-        expected_lf = compute_contract_sha256(ir, newline="\n")
-        expected_crlf = compute_contract_sha256(ir, newline="\r\n")
+        expected_contract = compute_contract_sha256(ir)
     except (KeyError, ValueError, TypeError, AttributeError) as exc:
         raise OrgBundleIntegrityError(f"Malformed IR contract for '{name}': {exc}") from exc
-    if claimed_contract not in (expected_lf, expected_crlf):
+    if claimed_contract != expected_contract:
         raise OrgBundleIntegrityError(
-            f"OrgBundle contract_sha256 mismatch for '{name}': expected {expected_lf}, got '{claimed_contract}'."
+            f"OrgBundle contract_sha256 mismatch for '{name}': expected {expected_contract}, got '{claimed_contract}'."
         )
 
     claimed_law = str(bundle.get("lawSha256") or "").strip().lower()
@@ -317,10 +316,9 @@ def can_hot_swap(
     except OrgBundleIntegrityError as exc:
         return False, str(exc)
 
-    # Compare hashes recomputed from both IRs (always LF), like .NET `CanHotSwapFrom`: a bundle built on Windows before
-    # canonical lines were pinned to LF claims the legacy CRLF hash for the same contract.
+    # Only the candidate was verified here. Compare against the contract actually running.
     cur_c = compute_contract_sha256(cur_ir)
-    new_c = compute_contract_sha256(candidate_bundle["ir"])
+    new_c = str(candidate_bundle["contractSha256"]).strip().lower()
     if cur_c != new_c:
         return False, f"Contract mismatch (redeploy required): active={cur_c[:12]} vs candidate={new_c[:12]}."
     return True, "HOT_SWAP_SAFE"

@@ -27,7 +27,10 @@ public static class AssurancePolicy
         var bounded = cert.Properties.Where(p => !p.IsUnbounded && p.Kind != "decision").ToList();
         var results = bounded.ToLookup(p => (p.Verify, p.Kind, p.Name));
         var induction = cert.Properties.Where(p => p.Kind == "inductive_invariant").ToLookup(p => (p.Verify, p.Name));
-        var outsideFragment = InductionFragment.OutsideReasons(spec);
+        IReadOnlyList<string> OutsideFragment(string kind, string verify, string name) =>
+            InductionFragment.Roots(spec, kind, verify, name) is { } roots
+                ? InductionFragment.OutsideReasons(spec, roots)
+                : [$"{kind} {verify}.{name} names no declaration"];
         bool ranInduction = cert.Engines.Any(e => e is { Name: "induction", Completed: true, Passed: true });
         var unbounded = new HashSet<(string Verify, string Kind, string Name)>();
         if (cert.Engines.Select(e => e.Name).Distinct().Count() != cert.Engines.Count)
@@ -40,7 +43,7 @@ public static class AssurancePolicy
             if (!ranInduction || p.Engine != "induction" || p.Result != ProofPropertyResults.Proved ||
                 p.InductionStatus is not ("Proved" or "ProvedWithLemmas"))
                 errors.Add($"{subject}: {p.Kind} {p.Result}; resolve the incomplete induction obligation before certification");
-            if (p.FuzzValidated == true && outsideFragment.Count > 0)
+            if (p.FuzzValidated == true && OutsideFragment(p.Kind, p.Verify, p.Name) is { Count: > 0 } outsideFragment)
                 errors.Add($"{subject}: outside fuzz-validated induction: {string.Join("; ", outsideFragment)}");
             bool supported = p.Kind switch
             {
@@ -85,7 +88,7 @@ public static class AssurancePolicy
                 expected++;
                 var subject = $"{v.Name}.{name}";
                 if (!names.Add(name)) errors.Add($"{subject}: ambiguous property name; give each property a unique name");
-                bool validated = kind == "invariant" && ranInduction && outsideFragment.Count == 0 &&
+                bool validated = kind == "invariant" && ranInduction && OutsideFragment(kind, v.Name, name).Count == 0 &&
                     induction[(v.Name, name)].ToArray() is [{ Engine: "induction", IsValidatedUnboundedProof: true,
                         InductionStatus: "Proved" or "ProvedWithLemmas" }];
                 if (kind == "invariant" && policy.UnboundedSafety && !validated)

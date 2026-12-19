@@ -144,15 +144,6 @@ def coerce_payload(messages: Mapping[str, Mapping[str, Any]], msg_type: str, pay
     return result
 
 
-def coerce_payload_lenient(messages: Mapping[str, Mapping[str, Any]], msg_type: str, payload: Mapping[str, Any]) -> dict[str, Any]:
-    """Coerces a persisted payload to its declared field types without rejecting out-of-range `Int` values.
-    Used only when replaying legacy stashed envelopes persisted before the int32 boundary check."""
-    decl = messages.get(msg_type)
-    if decl is None:
-        return dict(payload)
-    return coerce_fields(payload, decl["fields"])
-
-
 def coerce_return_value(subject: str, return_type: str, value: Any) -> Any:
     """Coerces an extern or pre-commit tool return value to its declared return type and validates that a declared
     `Int` return holds a 32-bit integer (None is allowed for nullable or absent results)."""

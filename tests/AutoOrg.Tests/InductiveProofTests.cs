@@ -185,7 +185,7 @@ public sealed class InductiveProofTests
         var direct = BooleanTriples.Replace("invariant Safe:", $"invariant Block: always {clause} invariant Safe:");
         Assert.All(Prove(direct, new() { Strengthen = false }).Obligations, o => Assert.Equal(InductionStatus.Proved, o.Status));
 
-        var outside = BooleanTriples.Replace("msg Load", "enum Tier { Basic, Gold } msg Load");
+        var outside = BooleanTriples.Replace("msg Check(id: Id)", "msg Check(id: Id, tags: List<Str>)");
         var unvalidated = Single(Prove(outside, new() { MaxBlockingQueries = 256 }), "Register.Safe");
         Assert.Equal(InductionStatus.ProvedWithLemmas, unvalidated.Status);
         Assert.False(unvalidated.FuzzValidated);

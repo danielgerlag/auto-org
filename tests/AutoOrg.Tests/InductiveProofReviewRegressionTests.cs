@@ -841,7 +841,8 @@ public sealed class InductiveProofReviewRegressionTests
             }
             """;
         var report = InductiveInvariantProver.Prove(AorgParser.Parse(src));
-        Assert.Equal(InductionStatus.Violated, Assert.Single(report.Obligations).Status);
+        // Not proved. The witness needs a non-finite payload, which replay never concretizes, so it is not a confirmed bug.
+        Assert.Equal(InductionStatus.NotInductive, Assert.Single(report.Obligations).Status);
     }
 
     [ExternalZ3Fact]

@@ -120,13 +120,6 @@ public static class OrgValueTypes
         => messages.TryGetValue(env.MsgType, out var decl) ? env with { Payload = CoercePayload(env.Payload, decl) } : env;
 
     /// <summary>
-    /// Coerces a persisted envelope's payload to its declared field types without rejecting out-of-range `Int` values.
-    /// Used only when replaying legacy stashed envelopes persisted before the int32 boundary check.
-    /// </summary>
-    public static OrgEnvelope CoerceEnvelopeLenient(OrgEnvelope env, IReadOnlyDictionary<string, MsgDecl> messages)
-        => messages.TryGetValue(env.MsgType, out var decl) ? env with { Payload = CoerceFields(env.Payload, decl.Fields) } : env;
-
-    /// <summary>
     /// Coerces an extern or pre-commit tool return value to its declared return type and validates that a declared
     /// `Int` return holds a 32-bit integer (null is allowed for nullable or absent results).
     /// </summary>

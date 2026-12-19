@@ -3,6 +3,7 @@ using System.Net.Sockets;
 using System.Text;
 using System.Text.Json;
 using AutoOrg.Core;
+using AutoOrg.Persistence.Postgres;
 using AutoOrg.Runtime;
 using AutoOrg.Runtime.Maf;
 using AutoOrg.Runtime.Orleans;
@@ -215,27 +216,20 @@ public sealed class RoleSlaTimeoutTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public async Task DeferredInbox_RecoversStalledApprovedDecision(bool legacyWithoutSla)
+    public async Task DeferredInbox_RecoversStalledApprovedDecision(bool withoutSla)
     {
         var clock = new ManualTimeProvider(TimeProvider.System.GetUtcNow());
         var spec = AorgParser.Parse(DefaultRejectSpec);
         var bundle = OrgBundle.Build(spec, DefaultRejectSpec, new ProofAttestation("dev_bfs", true, 1, 1, [], "test"));
         var store = new InMemoryDeferredRoleTaskStore();
-        var inbox = new DeferredRoleTaskInbox(store, spec.Name, roles: spec.Roles, timeProvider: clock);
+        var inbox = new DeferredRoleTaskInbox(store, spec.Name, roles: withoutSla ? [new RoleDecl("TimeoutDesk", "expire", null)] : spec.Roles, timeProvider: clock);
         await using var engine = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, EmptyConfig(), [], inbox);
 
         await engine.SubmitExternalAsync("corr-recovery", "Client", "TimeoutProbe", "Ping",
             new Dictionary<string, object?> { ["run_id"] = "run-recovery" });
         var pending = Assert.Single(await inbox.ListAsync());
-        if (legacyWithoutSla)
-        {
-            await store.TryRemoveAsync(spec.Name, pending.TaskId, CancellationToken.None);
-            await store.UpsertAsync(pending with { Resolving = true, ClaimedResponseJson = ApprovedJson, ClaimedPrincipalId = "recovery@local", ExpiresAt = null }, CancellationToken.None);
-        }
-        else
-        {
-            Assert.NotNull(await store.TryClaimAsync(spec.Name, pending.TaskId, ApprovedJson, "recovery@local", CancellationToken.None));
-        }
+        Assert.Equal(withoutSla, pending.ExpiresAt is null);
+        Assert.NotNull(await store.TryClaimAsync(spec.Name, pending.TaskId, ApprovedJson, "recovery@local", CancellationToken.None));
 
         var envelope = new OrgEnvelope(
             DeferredRoleTaskInbox.ResponseEnvelopeId(pending.TaskId),
@@ -422,7 +416,106 @@ public sealed class RoleSlaTimeoutTests
     }
 
     [Fact]
-    public async Task DeferredInbox_PreservesDeadlineOnRedelivery_BackfillsLegacyGates_HandlesSelfEscalation_AndAllowsHumanClaimRetry()
+    public async Task DeferredInbox_InMemoryReloadCoversStaleAssignmentsAndEscalations()
+    {
+        var store = new InMemoryDeferredRoleTaskStore();
+        await CheckStaleWriter(() => store);
+    }
+
+    [Fact]
+    public async Task DeferredInbox_JsonReloadCoversStaleAssignmentsAndEscalations()
+    {
+        var dir = NewDir();
+        try { await CheckStaleWriter(() => new JsonFileDeferredRoleTaskStore(dir)); }
+        finally { TryDelete(dir); }
+    }
+
+    [PersistenceProviderFact]
+    public async Task DeferredInbox_PostgresReloadCoversStaleAssignmentsAndEscalations()
+    {
+        var db = PostgresConnectionSource.ForConnectionString(Environment.GetEnvironmentVariable("AUTOORG_PERSISTENCE_POSTGRES")!);
+        await CheckStaleWriter(() => new PostgresDeferredRoleTaskStore(db));
+    }
+
+    private static async Task CheckStaleWriter(Func<IDeferredRoleTaskStore> createStore)
+    {
+        var clock = new ManualTimeProvider(TimeProvider.System.GetUtcNow());
+        var scope = Guid.NewGuid().ToString("N");
+        var primary = new RoleDecl("Primary", "escalate", "Desk", "1m");
+        var desk = new RoleDecl("Desk", "expire", null);
+        var writer = new DeferredRoleTaskInbox(createStore(), scope, roles: [primary, desk], timeProvider: clock);
+        var updater = new DeferredRoleTaskInbox(createStore(), scope, roles: [primary, desk], timeProvider: clock);
+        var req = new RoleTaskRequest("c", "Probe", "Primary", "Approve", "h",
+            new Dictionary<string, object?>(), null, "k", "id", "e");
+        await writer.AssignRoleTaskAsync(req);
+        await writer.AssignRoleTaskAsync(req with { CorrelationId = "before", RoleName = "Desk" });
+        clock.Advance(TimeSpan.FromMinutes(2));
+        await updater.UpdateRolesAsync([primary, desk with { SlaDuration = "10m" }]);
+        // The old writer is still using its pre-reload roles after the store scan.
+        await writer.AssignRoleTaskAsync(req with { CorrelationId = "other", RoleName = "Desk" });
+        Assert.Single(await writer.SweepExpiredAsync());
+        var tasks = await updater.ListAsync();
+        Assert.Equal(3, tasks.Count);
+        Assert.All(tasks, task => Assert.Equal(task.RequestedAt.AddMinutes(10), task.ExpiresAt));
+        await updater.UpdateRolesAsync([primary, desk]);
+        await updater.AssignRoleTaskAsync(req with { CorrelationId = "removed", RoleName = "Desk" });
+        Assert.Null(Assert.Single(await updater.ListAsync(), t => t.CorrelationId == "removed").ExpiresAt);
+    }
+
+    [Fact]
+    public async Task DeferredInbox_ReloadPersistsDeadlineBeforeFirstSweep()
+    {
+        var dir = NewDir();
+        try
+        {
+            var clock = new ManualTimeProvider(TimeProvider.System.GetUtcNow());
+            var desk = new RoleDecl("Desk", "expire", null);
+            var timed = desk with { SlaDuration = "10m" };
+            var inbox = new DeferredRoleTaskInbox(new JsonFileDeferredRoleTaskStore(dir), "scope", roles: [desk], timeProvider: clock);
+            await inbox.AssignRoleTaskAsync(new RoleTaskRequest("c", "Probe", "Desk", "Approve", "h",
+                new Dictionary<string, object?>(), null, "k", "id", "e"));
+            var original = Assert.Single(await inbox.ListAsync());
+            clock.Advance(TimeSpan.FromMinutes(3));
+            await inbox.UpdateRolesAsync([timed]);
+
+            var restarted = new DeferredRoleTaskInbox(new JsonFileDeferredRoleTaskStore(dir), "scope", roles: [timed], timeProvider: clock);
+            Assert.Equal(original.RequestedAt.AddMinutes(10), Assert.Single(await restarted.ListAsync()).ExpiresAt);
+            clock.Advance(TimeSpan.FromMinutes(7));
+            Assert.Equal(original.TaskId, Assert.Single(await restarted.SweepExpiredAsync()).ExpiredTask.TaskId);
+        }
+        finally { TryDelete(dir); }
+    }
+
+    [Fact]
+    public async Task DeferredInbox_OnlyAppliesChangedSlasOnLiveReload()
+    {
+        var clock = new ManualTimeProvider(TimeProvider.System.GetUtcNow());
+        var store = new InMemoryDeferredRoleTaskStore();
+        var desk = new RoleDecl("TimeoutDesk", "expire", null);
+        var req = new RoleTaskRequest("c", "Probe", desk.Name, "Approve", "h", new Dictionary<string, object?>(), null, "k", "id", "e");
+        var inbox = new DeferredRoleTaskInbox(store, "scope", roles: [desk], timeProvider: clock);
+        await inbox.AssignRoleTaskAsync(req);
+        var original = Assert.Single(await inbox.ListAsync());
+        clock.Advance(TimeSpan.FromMinutes(2));
+
+        var timed = desk with { SlaDuration = "1m" };
+        var restarted = new DeferredRoleTaskInbox(store, "scope", roles: [timed], timeProvider: clock);
+        Assert.Null(Assert.Single(await restarted.ListAsync()).ExpiresAt);
+        await restarted.UpdateRolesAsync([timed]);
+        Assert.Null(Assert.Single(await restarted.ListAsync()).ExpiresAt);
+
+        await inbox.UpdateRolesAsync([desk with { SlaDuration = "3m" }]);
+        var updated = Assert.Single(await inbox.ListAsync());
+        Assert.Equal(original.RequestedAt + TimeSpan.FromMinutes(3), updated.ExpiresAt);
+        await inbox.UpdateRolesAsync([timed]);
+        await inbox.AssignRoleTaskAsync(req);
+        Assert.Equal(updated.ExpiresAt, Assert.Single(await inbox.ListAsync()).ExpiresAt);
+        clock.Advance(TimeSpan.FromMinutes(1));
+        Assert.Equal(original.TaskId, Assert.Single(await inbox.SweepExpiredAsync()).ExpiredTask.TaskId);
+    }
+
+    [Fact]
+    public async Task DeferredInbox_PreservesDeadlineOnRedelivery_HandlesSelfEscalation_AndAllowsHumanClaimRetry()
     {
         var clock = new ManualTimeProvider(new DateTimeOffset(2026, 12, 15, 18, 0, 0, TimeSpan.Zero));
         var spec = AorgParser.Parse(DefaultRejectSpec);
@@ -436,16 +529,7 @@ public sealed class RoleSlaTimeoutTests
                 new RoleDecl("LoopDesk", "escalate", "LoopDesk", "1m")
             };
 
-            var legacyId = DeferredRoleTaskInbox.TaskIdFor("scope", "c-legacy", "Probe", "k-legacy", "TimeoutDesk", "Approve", "h-legacy", "e-legacy");
-            await store.UpsertAsync(new DeferredRoleTaskRecord(
-                legacyId, "scope", "c-legacy", "Probe", "k-legacy", "id", "TimeoutDesk", "Approve", "h-legacy",
-                new Dictionary<string, object?>(), null, new Dictionary<string, object?>(), clock.GetUtcNow() - TimeSpan.FromMinutes(2), ExpiresAt: null, EffectId: "e-legacy"),
-                CancellationToken.None);
-
             var inbox = new DeferredRoleTaskInbox(store, "scope", roles: roles, timeProvider: clock);
-            var swept = await inbox.SweepExpiredAsync();
-            Assert.Contains(swept, e => e.ExpiredTask.TaskId == legacyId && e.Action == "expire");
-            Assert.Null(await store.FindAsync("scope", legacyId, CancellationToken.None));
 
             var req = new RoleTaskRequest("c-dup", "Probe", "TimeoutDesk", "Approve", "h-dup", new Dictionary<string, object?>(), null, "k-dup", "id", "e-dup");
             await inbox.AssignRoleTaskAsync(req);

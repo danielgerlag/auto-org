@@ -9,7 +9,7 @@ org VerifiedWallet version "1.0.0" {
       tx_count: Int = 0
     }
     on d: Deposit from Client {
-      require d.amount > 0 && tx_count < 3
+      require d.amount > 0 && d.amount <= 1000000 && tx_count < 3
       balance = balance + d.amount
       tx_count = tx_count + 1
     }

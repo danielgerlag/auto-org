@@ -23,7 +23,6 @@ internal static class ClusterDeliverHop
         var forwardedIngressRoot = obj["ingressRoot"]?.GetValue<bool>() ?? false;
         var awaitCascade = obj["awaitCascade"]?.GetValue<bool>() ?? false;
         var inboxRoot = obj["inboxRoot"]?.GetValue<bool>() ?? false;
-        var stashReplay = obj["stashReplay"]?.GetValue<bool>() ?? false;
         var hopCount = Math.Max(0, obj["hopCount"]?.GetValue<int>() ?? obj["hop_count"]?.GetValue<int>() ?? 0);
         // Outputs of this hop's cascade belong to the inbox entry that started it on another pod.
         var rootEnvelopeId = obj["rootEnvelopeId"]?.GetValue<string>() is { Length: > 0 } explicitRoot
@@ -38,7 +37,7 @@ internal static class ClusterDeliverHop
         if (awaitCascade && !forwardedIngressRoot)
         {
             // A durable inbox waits for this hop's whole cascade, including hops this pod forwards on.
-            var handoff = await engine.SubmitExternalWithHandoffAsync(env, ctx.RequestAborted, awaitForwardedCascade: true, stashReplay: stashReplay, hopCount: hopCount).ConfigureAwait(false);
+            var handoff = await engine.SubmitExternalWithHandoffAsync(env, ctx.RequestAborted, awaitForwardedCascade: true, hopCount: hopCount).ConfigureAwait(false);
             ctx.Response.Headers["X-AutoOrg-Outcome"] = handoff.Outcome;
             await engine.DeliverPendingAsync(handoff, ctx.RequestAborted, awaitForwardedCascade: true).ConfigureAwait(false);
             return;
@@ -48,7 +47,7 @@ internal static class ClusterDeliverHop
             // Run on the application-stopping token rather than RequestAborted: if the forwarder times out and retries,
             // letting the owner finish and commit avoids re-running pre-commit work (judges, tools, externs), and the
             // retry dedups via ProcessedEnvelopeIds.
-            var handoff = await engine.SubmitExternalWithHandoffAsync(env, stopping, awaitForwardedCascade: false, stashReplay: stashReplay, hopCount: hopCount).ConfigureAwait(false);
+            var handoff = await engine.SubmitExternalWithHandoffAsync(env, stopping, awaitForwardedCascade: false, hopCount: hopCount).ConfigureAwait(false);
             if (!ctx.RequestAborted.IsCancellationRequested && !ctx.Response.HasStarted)
                 ctx.Response.Headers["X-AutoOrg-Outcome"] = handoff.Outcome;
             // A forwarded inbox root is completed here, once its cascade really drained (the shared store's
@@ -75,6 +74,6 @@ internal static class ClusterDeliverHop
         }
         await engine.SubmitExternalAsync(env.CorrelationId, env.Sender, env.Target, env.MsgType, payload, env.EnvelopeId,
             receiverCommitOnly ? stopping : ctx.RequestAborted,
-            receiverCommitOnly: receiverCommitOnly, ingressRoot: forwardedIngressRoot, stashReplay: stashReplay, hopCount: hopCount).ConfigureAwait(false);
+            receiverCommitOnly: receiverCommitOnly, ingressRoot: forwardedIngressRoot, hopCount: hopCount).ConfigureAwait(false);
     }
 }
